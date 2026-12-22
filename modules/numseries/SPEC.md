@@ -6,7 +6,7 @@
 
 **Scope:** core — Frappe naming series, Odoo `ir.sequence` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-17 · mutation 2026-12-21 (224/227, 3 eq) · src dbd9513ea390cf4c
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (296/300, 4 eq) · src be4db80170b82565
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret
 
@@ -44,8 +44,8 @@ documents above says its gapless mode can be defeated by calling it in the wrong
 repeating pattern (a day without its month) is refused at `parse`, where Fakturoid and iDoklad
 leave the format to the user. A counter has a fixed width and refuses to grow
 (`CounterExhausted`), which keeps a number ≤ 10 digits a variabilní symbol. · **Where we are
-behind:** no fiscal-year start month, no step (deliberate; → Backlog items); setting the counter and the
-check that two series would produce the same number were added 2026-12-21.
+behind:** no step (deliberate; → Backlog items). The fiscal-year start month and the reasons for explained gaps were added 2026-12-22, setting the counter and the
+check that two series would produce the same number 2026-12-21.
 
 ## What this module is, and what it is not
 
@@ -55,8 +55,7 @@ many writers. Business frameworks all have this (Frappe's naming series, Odoo's 
 the číselné řady of every Czech ERP); a database sequence alone gives neither the pattern nor
 the gapless option.
 
-**Not here (not now):** a fiscal year that does not start in January (Fakturoid, Flexi have it:
-a series option "year starts in month m"); a series table with the patterns themselves (the
+**Not here (not now):** a series table with the patterns themselves (the
 consumer keeps its series definitions; the module keeps only counters); reserving a number before
 the document exists. **Never:** reading the clock — the date is the document's, passed in.
 
@@ -81,6 +80,35 @@ the document exists. **Never:** reading the clock — the date is the document's
 - **Sequence = outside any transaction.** The same statement in autocommit: no lock held, gaps
   on rollback. `next` refuses to run inside a transaction (`InTransaction`), where it would hold
   the lock after all.
+- **Fiscal year = a series option, `fiscal_start_month` (a `Month`, default `.january` = the calendar
+  year, output unchanged) and `fiscal_label` (`.start` default, `.end`).** `{YYYY}`/`{YY}` show
+  `Series.numberYear`; `{MM}` and `{DD}` stay the calendar month and day. The label is the year the
+  fiscal year **starts** in: Fakturoid's help says so (a year starting in October 2026 is 2026 until
+  September 2027; checked 2026-12-22), Money S3's year placeholder is filled from the accounting year
+  named by the year it starts in (a reading of its manual, not stated outright), and the Czech systems
+  surveyed offer no other. `.end` is there for a consumer whose books name the year by its end (SAP
+  fiscal-year variants differ per company). A month is an enum, so a start month outside 1…12 cannot
+  be written and `Store.Error` gained nothing.
+- **A fiscal year's key is its start, not its label.** A yearly reset of a series starting in April is
+  keyed `FY2026-04` (the year and month it starts in): the label option does not change which counter a
+  date uses, and a series whose start month is changed gets **counters of its own** (`FY2026-04`
+  against the calendar `2026`) instead of silently sharing one. A monthly or daily reset keeps its
+  calendar key (`2026-03`, `2026-03-09`), which is already unique. The leap day needs no rebuilt date:
+  the year is computed from the real date, so 2028-02-29 in a year labelled 2027 works.
+- **Changing the start month of a series that has numbers: the new setting starts fresh counters, the
+  old ones stay untouched** (nothing refuses it, the module does not know the series' history: the
+  consumer owns the series definition). Numbers can repeat across the change (calendar `2026-0001`,
+  then fiscal `2026-0001`): change it at a year boundary with a short transition year, and carry the
+  counter over with `setCounter` or `adopt`. The reset is the one place a year token can be wrong, and
+  the label past 9999 or before year 0 is `InvalidDate`.
+- **Reasons for gaps are a table of their own, kept by `Store`:** `numseries_gap (series, period,
+  number, reason)`, created by `ensure` (`CREATE TABLE IF NOT EXISTS`: an installation from before it
+  needs no ALTER, only `ensure` again; the counter table is unchanged). `explainGap` does not know the
+  documents, so the caller passes the counters in use (`NumberUsed`), as for `gaps`; it refuses a number
+  the counter never reached (`NotTaken`, decided by one statement against the counter table, so a
+  rollback that gave a number back leaves it unexplainable) and an empty reason; a second call
+  replaces the reason. `Store.gaps` returns the gaps with their reasons, `null` where there is none.
+  Their errors are `Store.GapError`, a superset of `Error`, so `Error` itself did not change.
 - **The period key is the full date.** "2026-12-16" even for a `{YY}` pattern, so two centuries
   never share a counter; a two-digit year in the number repeats after 100 years, by the pattern's
   choice.
@@ -123,6 +151,8 @@ state.
   (baseline and a negative control first); the other 136 by the test binary.
 - The card's `**Audit:**` line is the current review/mutation state.
 
+**Delta mutation 2026-12-22 (fiscal year and gap reasons: `Series.startYear`/`numberYear`/`periodKey`/`format`, `Pattern.formatYear`, the year line of `next`/`setCounter`/`adopt`/`last`, the gap table's DDL in `ensure`, `Store.explainGap`, `Store.gaps`; 73 mutants, 72 killed, 1 equivalent, 0 open).** One schemata copy: the pure ones by the unit tests (the oracle does not reach `Series` guards on their own: 9 survived there and fell to the unit tests), the rest by the live oracle against the pinned PostgreSQL, one process per mutant on one container (the tables emptied per mutant, baseline first; an in-process panic is a kill, so one process each). Every SQL clause of `explainGap` and `gaps` is a mutant (`>=`, `<=`, a dropped `series`/`period` predicate, `DO NOTHING`, `NOT EXISTS`, `ORDER BY`, the `BETWEEN` bounds, the primary key, the two CHECKs). Three survived at first and tests followed: the order of reasons (a sequential scan over rows written in descending order, `SET enable_indexscan = off`), a stale reason between two gaps, and a year 1 date before the start month. The equivalent: dropping `if (at == list.items.len) break` in `gaps` (the rows are bounded by `BETWEEN lo AND hi` and `hi` is the last gap, so the walk never passes the last index). Verdicts: the campaign's `numseries-fy-mut/verdicts.tsv`.
+
 **Delta mutation 2026-12-21 (`mayCollide`, `firstCollision`, `Store.setCounter`, `Store.adopt`, `requireState`; 56 mutants, 56 killed, 0 open).** One mutant schemata copy: the 28 pure ones (every byte class of a cell, the cell walk, the length rule, the collision loop, the pair loop) by the unit tests, the 28 `Store` ones (each guard and error of the three functions, each clause of the `INSERT … ON CONFLICT` statement: `<` against `<=`/`>`/dropped, the `SET` value, `DO NOTHING`, the bound value, the row loop, `requireState`'s four arms) by the live oracle in one process and one container (the counter table emptied per mutant, baseline first). Three survived at first and tests followed: a letter against a digit field (302), only the last byte differing (325), and an invalid date with a number that does not read back (371, a unit test with a connection that is never used). Verdicts: the campaign's `survey-gaps-mut/numseries-delta.tsv`.
 
 **Mutation 2026-12-17 (delta: the review fixes, 8/9, 1 equivalent).** One mutant per condition and operator class over `periodKey`'s `date.valid()` guard, `Store.next`'s `out.len < series.pattern.len` guard (dropped, `<=`, `>`) and its `try` on `periodKey`, `Store.last`'s `try` on `periodKey` and the `NoRow` mapping of a NULL and of a non-number counter. The two `periodKey` mutants were killed by the unit tests; the other six by the live oracle `tools/interop.zig` (one build with a runtime switch, one container per mutant). Two survived at first and `tools/interop.zig` gained, with expected values from the DDL and the documented contract: `next` with a buffer of exactly the pattern's length (`2612160001` for `{YY}{MM}{DD}{####}`; kills `<=`), and `last` on a table whose counter is NULL or the text `abc` (`NoRow`; the table's declared column is `bigint NOT NULL`) and on one holding `7` (reads 7). The equivalent: `next`'s `try` on `periodKey` (`next` returns `InvalidDate` on the same `Date.valid` predicate before it, so the error cannot reach it).
@@ -164,6 +194,8 @@ state.
   byte of the equal-length numbers admits a byte both patterns allow; a month or day is cut to its
   leading digit, so "may": a true answer can be for numbers no date produces, a false one is
   certain) and `firstCollision(list)` over series of different codes (one code is one counter).
-- **Fiscal year start month** (confirmed by the 2026-12-21 survey: Fakturoid and Money have it as a setting, POHODA
-  as the series' validity, SAP as a fiscal-year sub-object), **a reason table for explained gaps** (Flexi, Money): when a
-  consumer asks.
+- ~~**Fiscal year start month**~~ — done 2026-12-22 (Fakturoid and Money have it as a setting, POHODA as the
+  series' validity, SAP as a fiscal-year sub-object): `Series.fiscal_start_month`, `fiscal_label`,
+  `Series.numberYear`/`periodKey`/`format`.
+- ~~**A reason table for explained gaps**~~ (Flexi, Money) — done 2026-12-22: `Store.explainGap`,
+  `Store.gaps`, the table `numseries_gap` (`Store.gap_table`).

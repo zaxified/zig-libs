@@ -20,6 +20,16 @@
 //!   - **A full counter.** `{#}` hands out 1…9, then `CounterExhausted`, and
 //!     the counter stays at 9.
 //!   - **Wrong state.** Gapless outside a transaction is refused.
+//!   - **Fiscal year.** A year that starts in April: the last day before and the
+//!     first day of the year, a leap day in a year labelled by the year it
+//!     starts in, the label by the year it ends in, a monthly reset (calendar
+//!     month in the number), a series whose start month changed (its own
+//!     counter), `adopt` of a fiscal year's number, the end of the year range.
+//!   - **Gap reasons.** `explainGap` refuses a used number, one never taken
+//!     (also one a rollback gave back) and an empty reason, replaces a reason;
+//!     `gaps` lists the gaps with their reasons, per fiscal period; an
+//!     installation with only the counter table gains the reasons table from
+//!     `ensure`; the table itself refuses an empty reason and a number below 1.
 //!   - **The table.** An invalid date takes no number; the counter table refuses
 //!     a counter of 0 (23514); a table name needing quotes works in all three
 //!     calls and one with a NUL byte is `BadTableName` in each.
@@ -280,6 +290,8 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     if (bad.last(a, fv, dec16)) |_| check(false, "last took a NUL table name", .{}) else |e| check(e == error.BadTableName, "last, bad table: {t}", .{e});
 
     try counterSteps(a, &buf);
+    try fiscalSteps(a, &buf);
+    try gapSteps(a, gpa, &buf);
 
     if (failures.load(.monotonic) != 0) {
         std.debug.print("interop-numseries: {d} failure(s)\n", .{failures.load(.monotonic)});
@@ -366,6 +378,227 @@ fn counterSteps(a: *pg.conn.Conn, buf: *[32]u8) !void {
     check((try store.adopt(a, yy, dec16, "26-0010")) == true, "a two-digit year", .{});
     expectErr("a two-digit year of another year", store.adopt(a, yy, dec16, "27-0010"), error.WrongPeriod);
     try exec(a, "ROLLBACK");
+}
+
+/// Fiscal-year series. Expected numbers follow from the contract: the year is the one the fiscal
+/// year starts in (or ends in, by `fiscal_label`), the month stays the calendar month, and the counter
+/// restarts with each fiscal year.
+fn fiscalSteps(a: *pg.conn.Conn, buf: *[32]u8) !void {
+    std.debug.print("interop-numseries: step fiscal year\n", .{});
+    const fy: numseries.Series = .{ .code = "FY", .pattern = try .parse("{YYYY}-{####}"), .fiscal_start_month = .april };
+    const d = struct {
+        fn at(y: u16, m: u8, day: u8) numseries.Date {
+            return .{ .year = y, .month = m, .day = day };
+        }
+    }.at;
+    try exec(a, "BEGIN");
+    check(eqNum(store.next(a, fy, d(2026, 3, 31), buf), "2025-0001"), "the day before the start is the old year", .{});
+    check(eqNum(store.next(a, fy, d(2026, 3, 31), buf), "2025-0002"), "the old year goes on", .{});
+    check(eqNum(store.next(a, fy, d(2026, 4, 1), buf), "2026-0001"), "the first day of the year restarts the counter", .{});
+    check(eqNum(store.next(a, fy, d(2027, 3, 31), buf), "2026-0002"), "the last day of the fiscal year", .{});
+    check(eqNum(store.next(a, fy, d(2027, 4, 1), buf), "2027-0001"), "the next year", .{});
+    check((try store.last(a, fy, d(2026, 12, 1))) == 2, "last of the year that started in 2026", .{});
+    check((try store.last(a, fy, d(2024, 5, 1))) == 0, "a year without numbers", .{});
+    {
+        var rows = try a.query("SELECT period FROM numseries_counter WHERE series = 'FY' ORDER BY period", .{});
+        defer rows.deinit();
+        const want = [_][]const u8{ "FY2025-04", "FY2026-04", "FY2027-04" };
+        var i: usize = 0;
+        while (try rows.next()) |r| : (i += 1) {
+            check(i < want.len and std.mem.eql(u8, r.get(0) orelse "", want[i]), "fiscal period key {d}: {s}", .{ i, r.get(0) orelse "" });
+        }
+        check(i == want.len, "{d} fiscal periods", .{i});
+    }
+    // the same code on the calendar year is another period: the fiscal counters are not shared
+    const cal: numseries.Series = .{ .code = "FY", .pattern = fy.pattern };
+    check(eqNum(store.next(a, cal, d(2026, 4, 1), buf), "2026-0001"), "a changed start month has a counter of its own", .{});
+    check((try store.last(a, fy, d(2026, 4, 1))) == 2, "the fiscal counter is untouched", .{});
+    // the label by the year it ends in
+    const fe: numseries.Series = .{ .code = "FE", .pattern = fy.pattern, .fiscal_start_month = .april, .fiscal_label = .end };
+    check(eqNum(store.next(a, fe, d(2026, 3, 31), buf), "2026-0001"), "end label: the old year", .{});
+    check(eqNum(store.next(a, fe, d(2026, 4, 1), buf), "2027-0001"), "end label: the new year", .{});
+    check((try store.last(a, fe, d(2027, 3, 31))) == 1, "end label: the key is the year's start", .{});
+    // a leap day in a year labelled by the year it starts in, which has no February 29th
+    const lf: numseries.Series = .{ .code = "LF", .pattern = try .parse("{YYYY}/{##}"), .fiscal_start_month = .march };
+    check(eqNum(store.next(a, lf, d(2028, 2, 29), buf), "2027/01"), "a leap day", .{});
+    check(eqNum(store.next(a, lf, d(2028, 3, 1), buf), "2028/01"), "the day after the leap day", .{});
+    check(eqNum(store.next(a, lf, d(2029, 2, 28), buf), "2028/02"), "the end of the year after", .{});
+    expectErr("February 29th of a common year", store.next(a, lf, d(2027, 2, 29), buf), error.InvalidDate);
+    // a monthly reset keeps the calendar month in the number and in the period
+    const mo: numseries.Series = .{ .code = "MO", .pattern = try .parse("{YYYY}{MM}{##}"), .fiscal_start_month = .april };
+    check(eqNum(store.next(a, mo, d(2026, 3, 9), buf), "20250301"), "monthly, March of the old year", .{});
+    check(eqNum(store.next(a, mo, d(2026, 3, 20), buf), "20250302"), "monthly, the same month", .{});
+    check(eqNum(store.next(a, mo, d(2026, 4, 1), buf), "20260401"), "monthly, a new month", .{});
+    check(eqNum(store.next(a, mo, d(2027, 3, 9), buf), "20260301"), "monthly, March a year later has its own counter", .{});
+    // the ends of the year range: no number is taken
+    const top: numseries.Series = .{ .code = "TOP", .pattern = fy.pattern, .fiscal_start_month = .march, .fiscal_label = .end };
+    expectErr("a label of 10000", store.next(a, top, d(9999, 3, 1), buf), error.InvalidDate);
+    check((try store.last(a, top, d(9999, 3, 1))) == 0, "a refused label took a number", .{});
+    check(eqNum(store.next(a, top, d(9999, 2, 1), buf), "9999-0001"), "the last label", .{});
+    const zero: numseries.Series = .{ .code = "ZERO", .pattern = fy.pattern, .fiscal_start_month = .march };
+    expectErr("a fiscal year before year 0", store.next(a, zero, d(0, 1, 1), buf), error.InvalidDate);
+    check(eqNum(store.next(a, zero, d(0, 3, 1), buf), "0000-0001"), "year 0", .{});
+    // set and adopt follow the fiscal year
+    check((try store.adopt(a, fy, d(2026, 3, 31), "2025-0010")) == true, "adopt an old-year number", .{});
+    check((try store.last(a, fy, d(2025, 6, 1))) == 10, "adopt moved the fiscal counter", .{});
+    expectErr("a calendar year's number for a fiscal date", store.adopt(a, fy, d(2026, 3, 31), "2026-0010"), error.WrongPeriod);
+    check((try store.setCounter(a, fy, d(2026, 4, 1), 7)) == true, "setCounter in a fiscal year", .{});
+    check(eqNum(store.next(a, fy, d(2027, 3, 31), buf), "2026-0008"), "numbering goes on after setCounter", .{});
+    try exec(a, "ROLLBACK");
+    check((try store.last(a, fy, d(2026, 4, 1))) == 0, "a rollback gives the fiscal numbers back", .{});
+}
+
+/// `explainGap` and `gaps`. The documents are a list in the program: the counters it committed.
+fn gapSteps(a: *pg.conn.Conn, gpa: std.mem.Allocator, buf: *[32]u8) !void {
+    std.debug.print("interop-numseries: step gap reasons\n", .{});
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gp: numseries.Series = .{ .code = "GP", .pattern = try .parse("G{###}") };
+    for (0..5) |_| {
+        try exec(a, "BEGIN");
+        _ = try store.next(a, gp, dec16, buf);
+        try exec(a, "COMMIT");
+    }
+    const used = [_]u64{ 1, 3, 5 };
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and g[0].number == 2 and g[1].number == 4 and g[0].reason == null and g[1].reason == null, "unexplained gaps: {any}", .{g});
+    }
+    try store.explainGap(a, gp, dec16, 2, "cancelled", &used);
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and g[0].number == 2 and g[1].number == 4, "gaps after one explanation: {any}", .{g});
+        check(g.len == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "cancelled") and g[1].reason == null, "the reason belongs to gap 2 only", .{});
+    }
+    expectErr("a used number", store.explainGap(a, gp, dec16, 3, "x", &used), error.NumberUsed);
+    expectErr("a number never taken", store.explainGap(a, gp, dec16, 6, "x", &used), error.NotTaken);
+    expectErr("number 0", store.explainGap(a, gp, dec16, 0, "x", &used), error.NotTaken);
+    expectErr("a number past the counter's width", store.explainGap(a, gp, dec16, 1000, "x", &used), error.NotTaken);
+    expectErr("an empty reason", store.explainGap(a, gp, dec16, 4, "", &used), error.EmptyReason);
+    expectErr("an invalid date", store.explainGap(a, gp, .{ .year = 2026, .month = 2, .day = 30 }, 4, "x", &used), error.InvalidDate);
+    expectErr("another series", store.explainGap(a, .{ .code = "OTHER", .pattern = gp.pattern }, dec16, 4, "x", &used), error.NotTaken);
+    // a second explanation replaces the first; a reason with quotes and non-ASCII text is kept as it is
+    try store.explainGap(a, gp, dec16, 2, "voided: 'test' \u{10d}ek", &used);
+    try store.explainGap(a, gp, dec16, 4, "test", &used);
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "voided: 'test' \u{10d}ek"), "a reason is replaced", .{});
+        check(g.len == 2 and g[1].reason != null and std.mem.eql(u8, g[1].reason.?, "test"), "the second gap's reason", .{});
+        const one = try store.gaps(a, arena, gp, dec16, &used, 1);
+        check(one.len == 1 and one[0].number == 2, "at most max_gaps", .{});
+        check((try store.gaps(a, arena, gp, dec16, &used, 0)).len == 0, "max_gaps 0", .{});
+        const all = [_]u64{ 1, 2, 3, 4, 5 };
+        check((try store.gaps(a, arena, gp, dec16, &all, 10)).len == 0, "no gaps", .{});
+        // the reason of a number that is later used is not listed
+        const later = [_]u64{ 1, 2, 3, 5 };
+        const l = try store.gaps(a, arena, gp, dec16, &later, 10);
+        check(l.len == 1 and l[0].number == 4, "an explained number now in use is no gap", .{});
+    }
+    // the listing sorts its rows itself: with a sequential scan the replaced reason of gap 2 comes after gap 4's
+    try exec(a, "SET enable_indexscan = off");
+    try exec(a, "SET enable_bitmapscan = off");
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and std.mem.eql(u8, g[0].reason orelse "", "voided: 'test' \u{10d}ek") and std.mem.eql(u8, g[1].reason orelse "", "test"), "reasons read in table order", .{});
+    }
+    // reasons written in descending order are stored in descending order: a sequential scan returns them so
+    const go: numseries.Series = .{ .code = "GO", .pattern = try .parse("O{###}") };
+    for (0..3) |_| {
+        try exec(a, "BEGIN");
+        _ = try store.next(a, go, dec16, buf);
+        try exec(a, "COMMIT");
+    }
+    try store.explainGap(a, go, dec16, 3, "third", &.{2});
+    try store.explainGap(a, go, dec16, 1, "first", &.{2});
+    {
+        const g = try store.gaps(a, arena, go, dec16, &.{2}, 10);
+        check(g.len == 2 and std.mem.eql(u8, g[0].reason orelse "", "first") and std.mem.eql(u8, g[1].reason orelse "", "third"), "reasons written in descending order", .{});
+    }
+    try exec(a, "RESET enable_indexscan");
+    try exec(a, "RESET enable_bitmapscan");
+    // a reason written for a number that is used afterwards (3 here) stays in the table but is no gap's
+    try store.explainGap(a, gp, dec16, 3, "temporary", &.{});
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and g[0].number == 2 and g[1].number == 4, "gaps around a stale reason: {any}", .{g});
+        check(g.len == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "voided: 'test' \u{10d}ek") and g[1].reason != null and std.mem.eql(u8, g[1].reason.?, "test"), "a stale reason between two gaps shifted the others", .{});
+    }
+    // the largest counter and the smallest, and a number no bigint holds
+    const tiny: numseries.Series = .{ .code = "GTINY", .pattern = try .parse("T{#}"), .mode = .sequence };
+    for (1..10) |_| _ = try store.next(a, tiny, dec16, buf);
+    const tiny_used = [_]u64{ 2, 3, 4, 5, 6, 7, 8 };
+    try store.explainGap(a, tiny, dec16, 9, "last", &tiny_used);
+    try store.explainGap(a, tiny, dec16, 1, "first", &tiny_used);
+    {
+        const g = try store.gaps(a, arena, tiny, dec16, &tiny_used, 10);
+        check(g.len == 2 and g[0].number == 1 and g[1].number == 9 and std.mem.eql(u8, g[0].reason orelse "", "first") and std.mem.eql(u8, g[1].reason orelse "", "last"), "the smallest and the largest counter", .{});
+    }
+    expectErr("a number above every bigint", store.explainGap(a, tiny, dec16, std.math.maxInt(u64), "x", &tiny_used), error.NotTaken);
+    // a number a rollback gave back was never taken; one taken in this transaction can be explained
+    try exec(a, "BEGIN");
+    _ = try store.next(a, gp, dec16, buf);
+    check((try store.last(a, gp, dec16)) == 6, "number 6 taken", .{});
+    try exec(a, "ROLLBACK");
+    expectErr("a rolled-back number", store.explainGap(a, gp, dec16, 6, "x", &used), error.NotTaken);
+    // a failed transaction is named
+    try exec(a, "BEGIN");
+    _ = a.exec("SELECT 1/0", .{}) catch {};
+    expectErr("explainGap in a failed transaction", store.explainGap(a, gp, dec16, 4, "x", &used), error.TransactionFailed);
+    try exec(a, "ROLLBACK");
+    // the periods of a fiscal series: the reason belongs to the fiscal year, not the calendar one
+    const fy: numseries.Series = .{ .code = "GFY", .pattern = try .parse("{YYYY}-{###}"), .fiscal_start_month = .april };
+    try exec(a, "BEGIN");
+    for (0..3) |_| _ = try store.next(a, fy, .{ .year = 2026, .month = 5, .day = 1 }, buf);
+    _ = try store.next(a, fy, .{ .year = 2027, .month = 5, .day = 1 }, buf);
+    try exec(a, "COMMIT");
+    const fused = [_]u64{ 1, 3 };
+    try store.explainGap(a, fy, .{ .year = 2027, .month = 3, .day = 31 }, 2, "voided", &fused); // same fiscal year as May 2026
+    {
+        const g = try store.gaps(a, arena, fy, .{ .year = 2026, .month = 12, .day = 1 }, &fused, 10);
+        check(g.len == 1 and g[0].number == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "voided"), "a fiscal year's gap and reason", .{});
+        const next_year = try store.gaps(a, arena, fy, .{ .year = 2027, .month = 4, .day = 1 }, &.{}, 10);
+        check(next_year.len == 1 and next_year[0].number == 1 and next_year[0].reason == null, "the next fiscal year has its own gaps", .{});
+    }
+    // one number, two fiscal years: each keeps its own reason
+    try store.explainGap(a, fy, .{ .year = 2026, .month = 6, .day = 1 }, 1, "first year", &.{});
+    try store.explainGap(a, fy, .{ .year = 2027, .month = 6, .day = 1 }, 1, "second year", &.{});
+    {
+        const g1 = try store.gaps(a, arena, fy, .{ .year = 2026, .month = 12, .day = 1 }, &.{3}, 10);
+        const g2 = try store.gaps(a, arena, fy, .{ .year = 2027, .month = 12, .day = 1 }, &.{}, 10);
+        check(g1.len == 2 and std.mem.eql(u8, g1[0].reason orelse "", "first year"), "the first year's reason", .{});
+        check(g2.len == 1 and std.mem.eql(u8, g2[0].reason orelse "", "second year"), "the second year's reason", .{});
+    }
+    expectErr("a number of the other fiscal year", store.explainGap(a, fy, .{ .year = 2027, .month = 4, .day = 1 }, 2, "x", &.{}), error.NotTaken);
+    // the table itself
+    if (a.exec("INSERT INTO numseries_gap VALUES ('Z', '', 1, '')", .{})) |_| check(false, "the gap table took an empty reason", .{}) else |e| {
+        const state: []const u8 = if (a.serverError()) |se| &se.sqlstate.code else "";
+        check(e == error.ServerError and std.mem.eql(u8, state, "23514"), "empty reason: {t} {s}", .{ e, state });
+    }
+    if (a.exec("INSERT INTO numseries_gap VALUES ('Z', '', 0, 'x')", .{})) |_| check(false, "the gap table took number 0", .{}) else |e| {
+        const state: []const u8 = if (a.serverError()) |se| &se.sqlstate.code else "";
+        check(e == error.ServerError and std.mem.eql(u8, state, "23514"), "number 0: {t} {s}", .{ e, state });
+    }
+    // an installation from before the reasons: only the counter table exists; `ensure` adds the other
+    try exec(a, "CREATE TABLE ns_old (series text NOT NULL, period text NOT NULL, last_value bigint NOT NULL CHECK (last_value > 0), PRIMARY KEY (series, period))");
+    try exec(a, "INSERT INTO ns_old VALUES ('GP', '', 4)");
+    const old: numseries.Store = .{ .table = "ns_old", .gap_table = "ns_old_gap" };
+    try old.ensure(a);
+    try old.explainGap(a, gp, dec16, 2, "carried over", &used);
+    check((try old.last(a, gp, dec16)) == 4, "the old counter table is as it was", .{});
+    {
+        const g = try old.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "carried over"), "the gap table of an upgraded installation", .{});
+    }
+    // odd and NUL table names
+    const odd: numseries.Store = .{ .gap_table = "odd \"gap\" ;--" };
+    try odd.ensure(a);
+    try odd.explainGap(a, gp, dec16, 4, "quoted", &used);
+    check((try odd.gaps(a, arena, gp, dec16, &used, 10))[1].reason != null, "a gap table that needs quoting", .{});
+    const bad: numseries.Store = .{ .gap_table = "a\x00b" };
+    expectErr("ensure, NUL gap table", bad.ensure(a), error.BadTableName);
+    expectErr("explainGap, NUL gap table", bad.explainGap(a, gp, dec16, 4, "x", &used), error.BadTableName);
+    if (bad.gaps(a, arena, gp, dec16, &used, 10)) |_| check(false, "gaps took a NUL gap table", .{}) else |e| check(e == error.BadTableName, "gaps, NUL gap table: {t}", .{e});
 }
 
 fn connect(gpa: std.mem.Allocator, io: std.Io, port: u16) !*pg.conn.Conn {

@@ -41,6 +41,14 @@ A gapless series hands out its numbers one transaction at a time (the counter ro
 COMMIT or ROLLBACK): take the number last, keep the transaction short, and never delete a numbered
 document — void it. `sequence` series (orders, quotes) take no lock and may have gaps.
 
+**Fiscal year.** `.fiscal_start_month = .april` makes `{YYYY}`/`{YY}` and the yearly reset follow a year
+that starts in April and is named by the year it starts in (`.fiscal_label = .end`: the year it ends in);
+`{MM}` stays the calendar month. Changing the start month of a running series gives it fresh counters.
+
+**Explained gaps.** `store.explainGap(conn, series, date, number, "cancelled", used)` records why a number
+taken earlier is not in use (`used`: the counters your documents carry); `store.gaps(conn, arena, series,
+date, used, max)` lists the gaps with their reasons. `ensure` creates the table `numseries_gap` for them.
+
 ## Verify
 
 ```
