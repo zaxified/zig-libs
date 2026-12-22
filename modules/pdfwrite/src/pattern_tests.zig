@@ -119,6 +119,28 @@ test "one pattern object for each page height, a name for each; equal tiles are 
     const a2 = try redTile(&d, .{ .width = 10, .height = 20 });
     try testing.expectEqual(a, a2);
     try testing.expectEqual(@as(usize, 1), d.patterns.items.len);
+    // the same cell with the same steps written out is the same pattern, and a pattern made
+    // later is found again as itself, not as the first one
+    const s1 = try redTile(&d, .{ .width = 10, .height = 20, .x_step = 12, .y_step = 22 });
+    try testing.expectEqual(s1, try redTile(&d, .{ .width = 10, .height = 20, .x_step = 12, .y_step = 22 }));
+    try testing.expect(s1 != a);
+    // the steps are the same, the height or one step differs: another pattern each time
+    try testing.expect(s1 != try redTile(&d, .{ .width = 10, .height = 21, .x_step = 12, .y_step = 22 }));
+    try testing.expect(s1 != try redTile(&d, .{ .width = 10, .height = 20, .x_step = 12, .y_step = 23 }));
+    try testing.expect(s1 != try redTile(&d, .{ .width = 10, .height = 20, .x_step = 13, .y_step = 22 }));
+    // a cell as high as another but for its height, drawn the same (the bottom row of the cell in
+    // both): the content bytes are equal, the height alone tells them apart
+    {
+        var low20 = try d.beginPattern(.{ .width = 6, .height = 20, .x_step = 6, .y_step = 20 });
+        try low20.page.fillRect(.{ .x = 0, .y = 15, .w = 5, .h = 5 }, red);
+        const l20 = try low20.finish();
+        low20.deinit();
+        var low21 = try d.beginPattern(.{ .width = 6, .height = 21, .x_step = 6, .y_step = 20 });
+        try low21.page.fillRect(.{ .x = 0, .y = 16, .w = 5, .h = 5 }, red);
+        const l21 = try low21.finish();
+        low21.deinit();
+        try testing.expect(l20 != l21);
+    }
     // each thing that differs makes another pattern
     const b = try redTile(&d, .{ .width = 10, .height = 20, .x_step = 11 });
     const c = try redTile(&d, .{ .width = 10, .height = 20, .matrix = .{ .e = 1 } });
@@ -141,6 +163,7 @@ test "one pattern object for each page height, a name for each; equal tiles are 
     try p1.fillPattern(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, a);
     try p1.fillPattern(.{ .x = 20, .y = 0, .w = 10, .h = 10 }, a);
     try p1.fillPattern(.{ .x = 40, .y = 0, .w = 10, .h = 10 }, b);
+    try p1.fillPattern(.{ .x = 60, .y = 0, .w = 10, .h = 10 }, s1);
     try p1.end();
     var p2 = try d.addPage(.{ .w = 100, .h = 100 }); // same height: the same objects
     defer p2.deinit();
@@ -151,20 +174,29 @@ test "one pattern object for each page height, a name for each; equal tiles are 
     try p3.fillPattern(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, a);
     try p3.end();
     try d.finish();
-    try testing.expectEqual(@as(usize, 3), d.pattern_uses.items.len);
+    try testing.expectEqual(@as(usize, 4), d.pattern_uses.items.len);
     const f: tests.File = try .read(testing.allocator, out.written());
     defer f.deinit(testing.allocator);
+    // the page names the pattern by the order of its first use on a page height
+    const c0 = try f.page(testing.allocator, 0);
+    defer testing.allocator.free(c0);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, c0, "/P0 scn"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c0, "/P1 scn"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c0, "/P2 scn"));
+    const c2 = try f.page(testing.allocator, 2);
+    defer testing.allocator.free(c2);
+    try testing.expect(std.mem.find(u8, c2, "/P3 scn") != null);
     var n: usize = 0;
     for (1..f.offsets.len) |i| {
         if (f.offsets[i] != 0 and std.mem.find(u8, f.object(i), "/PatternType 1") != null) n += 1;
     }
-    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqual(@as(usize, 4), n);
     try testing.expect(find(f, "/Matrix [1 0 0 1 0 80]") != null); // 100 - 20
     try testing.expect(find(f, "/Matrix [1 0 0 1 0 130]") != null); // 150 - 20
     const names = f.object(3);
     try testing.expect(std.mem.find(u8, names, "/Pattern << /P0 ") != null);
-    try testing.expect(std.mem.find(u8, names, " /P2 ") != null);
-    try testing.expect(std.mem.find(u8, names, " /P3 ") == null);
+    try testing.expect(std.mem.find(u8, names, " /P3 ") != null);
+    try testing.expect(std.mem.find(u8, names, " /P4 ") == null);
 }
 
 test "the same calls make the same bytes" {
@@ -237,6 +269,9 @@ test "what a tile cannot hold, and what the geometry must be" {
     const nan = std.math.nan(f64);
     try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 0, .height = 10 }));
     try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 10, .height = -1 }));
+    try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 0, .height = 10, .x_step = 5 }));
+    try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 10, .height = 0, .y_step = 5 }));
+    try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 10, .height = 10, .y_step = 0 }));
     try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 10, .height = 10, .x_step = 0 }));
     try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 10, .height = 10, .y_step = -5 }));
     try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 10, .height = 10, .matrix = .{ .a = 0 } }));
@@ -274,6 +309,8 @@ test "what a tile cannot hold, and what the geometry must be" {
     const seg = [_]pdf.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 5, .y = 5 } }, .{ .line = .{ .x = 0, .y = 5 } } };
     try testing.expectError(error.BadPattern, p.path(&seg, .{ .fill = red, .pattern = id }));
     const not_made: pdf.PatternId = @fromBackingInt(7);
+    const next_one: pdf.PatternId = @fromBackingInt(@intCast(d.patterns.items.len)); // one past the last made
+    try testing.expectError(error.BadPattern, p.path(&seg, .{ .pattern = next_one }));
     try testing.expectError(error.BadPattern, p.path(&seg, .{ .pattern = not_made }));
     try testing.expectError(error.BadPattern, p.fillPattern(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, not_made));
     try testing.expectError(error.BadNumber, p.fillPattern(.{ .x = nan, .y = 0, .w = 5, .h = 5 }, id));
