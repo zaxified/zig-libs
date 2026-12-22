@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-15 · mutation 2026-12-22 (420/439, 19 eq) · src 432dcc72bfc20fc6
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BULLETPROOFS_FUZZ; rp-decode at 1/4, prove-verify at 1/40 of it) · ct 2026-09-15 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BULLETPROOFS_FUZZ; rp-decode at 1/4, prove-verify at 1/40 of it) · ct 2026-09-15 (ctgrind) · panic 2026-12-22 (every pub entry point read; an `mpc` party refuses bad, repeated and out-of-order challenges and keeps nothing after a refusal, hand-built generators are errors; 3 LOW noted)
 
 **Performance:** not measured
 
@@ -98,6 +98,14 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   and each of the three rounds runs its body one frame down under `prove`'s
   128 KiB stack burn (before 2026-11-23 the dead stack kept `gamma` and the
   blinding scalars after `init`: `stackprobe2_test.zig`). ctgrind row `party`.
+  **What a party accepts from the dealer (2026-12-22).** The share is `l(x) = a_L - z + s_L x`,
+  `e_blinding = alpha + rho x` and `t_x_blinding = z^{2+j} gamma + tau1 x + tau2 x²`: every blinding term is a
+  multiple of `x`, and the blinding is drawn once. So a zero `x`, or a second answer for another `x`, would take the
+  blinding away; a second round 2 would do it for `T1`, `T2`. dalek refuses a zero `x` (`MPCError::MaliciousDealer`,
+  `range_proof/party.rs`) and rules out repetition by types that each transition consumes; `Party.stage` does the
+  same at run time. `y` and `z` get the same check: no transcript gives zero, and with `z = 0` the audit equation no
+  longer contains `V_j`. A refusal is final (secrets wiped); only `OutOfMemory` in round 3 may be retried, since
+  nothing was sent. Tests: `src/sweep_test.zig`.
 - **`v` is a plain `u64`**, not a bignum. Every realistic Bulletproofs
   range width (8/16/32/64 bits — the paper's own running example is `n =
   64`, "prove a value fits in a `uint64`") fits in a `u64` witness. A
@@ -397,6 +405,27 @@ cannot see an error both sides share.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 102 mutants over the whole of the new `mpc.zig` (multi-party aggregated range proof; additive, ~24 % of production lines, so a delta rather than a whole-module run; `rangeproof.zig` only gained two `pub`); 96 killed, 6 equivalent; new tests in `src/mpc_mutation_test.zig`.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Generators.init` / `initParties` / `deinit`; `Transcript.init`,
+`appendMessage`, `appendU64`, `appendScalar`, `appendPoint`, `validateAndAppendPoint`, `challengeBytes`,
+`challengeScalar`; the `scalarvec` helpers; `InnerProductProof` codec, `proveIpa`, `verifyIpa`; `commit`, `deltaYZ`,
+`deltaYZMultiple`, `RangeProof` codec, `prove`, `proveMultiple`, `verify`, `verifyMultiple`, `verifyBatch` and the traced
+forms; `mpc.Party` and `mpc.Dealer`) was read for `assert` / `unreachable` on caller values, unchecked arithmetic,
+missing length and identity checks, and secrets a protocol partner can ask for twice. The verifiers were compared with
+the paper (§4.1, §4.2, §4.3, §3) and dalek: every public value (`n`, `m`, each `V_j`, `A`, `S`, `T1`, `T2`, `t_x`, both
+blindings, each `L`, `R`) is absorbed before the challenge that depends on it and enters the equation. Fixed: the `mpc`
+party (above), rounds out of order at the dealer, hand-built generator sets, an encoding of unequal `L` / `R`. In order
+before: counts, value range, proof length and round count, identity points and non-canonical scalars are errors or
+`false`; the batch weights come from `io.randomSecure`. The remaining `unreachable` are length errors of vectors the
+functions themselves made with one length. `verifyIpa` proves a statement about the `P` it is given; binding `P` to the
+transcript is the caller's, as its comment says.
+
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Transcript.appendMessage` / `challengeBytes` cast the length to
+  `u32`** — a message of 4 GiB or more panics in safe builds; Merlin's own framing has a 32-bit length, so there is no
+  correct answer to give, and the function has no error to return.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Generators.initParties(0, huge)`** — walks `huge` chains for no
+  output until the 32-bit party index runs out. The caller's own number.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): widths of 256 bits and more** — a power of two above the field size
+  makes the range claim empty (every scalar has such a representation). `prove` takes `u64` values, so only a verifier
+  with its own oversized generators would see it; dalek allows 8, 16, 32 and 64.

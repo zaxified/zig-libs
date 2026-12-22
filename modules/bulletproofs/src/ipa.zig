@@ -165,11 +165,14 @@ pub const InnerProductProof = struct {
         allocator.free(self.r_vec);
     }
 
+    pub const ToBytesError = error{ InvalidEncoding, OutOfMemory };
+
     /// `(L_i(32) || R_i(32)) * rounds || a(32) || b(32)` — dalek's
     /// `InnerProductProof::to_bytes`. The round count is implied by the
-    /// length.
-    pub fn toBytesAlloc(self: InnerProductProof, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        std.debug.assert(self.l_vec.len == self.r_vec.len);
+    /// length. A hand-built proof whose `l_vec` and `r_vec` differ in length
+    /// has no encoding: `error.InvalidEncoding`.
+    pub fn toBytesAlloc(self: InnerProductProof, allocator: std.mem.Allocator) ToBytesError![]u8 {
+        if (self.l_vec.len != self.r_vec.len) return error.InvalidEncoding;
         const rounds = self.l_vec.len;
         const out = try allocator.alloc(u8, rounds * 64 + 64);
         var off: usize = 0;

@@ -351,7 +351,7 @@ pub const RangeProof = struct {
     /// mu(32) || <ipa.toBytesAlloc() bytes>` — dalek's
     /// `RangeProof::to_bytes` (there `t_x`, `t_x_blinding`, `e_blinding`).
     /// The IPA tail's round count is implied by the remaining length.
-    pub fn toBytesAlloc(self: RangeProof, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    pub fn toBytesAlloc(self: RangeProof, allocator: std.mem.Allocator) InnerProductProof.ToBytesError![]u8 {
         const ipa_bytes = try self.ipa.toBytesAlloc(allocator);
         defer allocator.free(ipa_bytes);
         const fixed_len = 32 * 7;
@@ -424,7 +424,19 @@ pub const ProveError = error{
     EntropyUnavailable,
     /// The `Io` operation was canceled (same transcript caveat).
     Canceled,
+    /// `gens` is hand-built and unusable: `n` is zero or not a power of two,
+    /// `parties` is zero, or a generator vector is shorter than the values
+    /// need. Checked before the transcript is touched.
+    InvalidGenerators,
 };
+
+/// Whether `gens` can carry `m` values: `n` a nonzero power of two (the
+/// inner-product argument halves it), both vectors at least `n * m` long.
+pub fn generatorsCover(gens: Generators, m: usize) bool {
+    if (!std.math.isPowerOfTwo(@max(gens.n, 1)) or gens.n == 0) return false;
+    const nm = std.math.mul(usize, gens.n, m) catch return false;
+    return gens.g_vec.len >= nm and gens.h_vec.len >= nm;
+}
 
 /// **FABLE CORE — implemented.** See the module doc comment for the full
 /// 10-step construction. `v`'s range guard is checked first — see
@@ -459,8 +471,9 @@ pub fn prove(
         error.OutOfMemory => return error.OutOfMemory,
         error.EntropyUnavailable => return error.EntropyUnavailable,
         error.Canceled => return error.Canceled,
-        // One value, and every Generators set holds at least one party.
-        error.InvalidAggregation => unreachable,
+        error.InvalidGenerators => return error.InvalidGenerators,
+        // One value: only a set for zero parties refuses it.
+        error.InvalidAggregation => return error.InvalidGenerators,
     };
 }
 
@@ -542,6 +555,7 @@ noinline fn proveInner(
     const m = values.len;
     if (m == 0 or !std.math.isPowerOfTwo(m) or gammas.len != m or m > gens.parties)
         return error.InvalidAggregation;
+    if (!generatorsCover(gens, m)) return error.InvalidGenerators;
     if (gens.n < 64) {
         // One branch for the whole batch, not one per value: an early
         // return would time WHICH value was out of range.
@@ -561,14 +575,9 @@ noinline fn proveInner(
     defer std.crypto.secureZero(u8, std.mem.asBytes(&v_val));
 
     const n = gens.n;
-    // The IPA reduction needs a nonzero power-of-two length. A Generators
-    // set is caller-constructed (non-adversarial) input, so this is a
-    // contract assertion, not an error variant (mirrors proveIpa's own
-    // unreachable below). `m` is a power of two (checked above), so `n*m`
-    // is one too.
-    std.debug.assert(n != 0 and std.math.isPowerOfTwo(n));
+    // `n` and `m` are powers of two and the generator vectors cover `n * m`
+    // (checked above), so the IPA reduction below cannot refuse the lengths.
     const nm = n * m;
-    std.debug.assert(gens.g_vec.len >= nm and gens.h_vec.len >= nm);
     const g_vec = gens.g_vec[0..nm];
     const h_vec = gens.h_vec[0..nm];
 

@@ -21,9 +21,22 @@
 //!    generators) and `error.MalformedProofShares` reports the culprits in
 //!    `bad` (dalek's `MPCError::MalformedProofShares { bad_shares }`).
 //!
-//! The dealer is a role, not a trusted party: it learns only public values.
-//! What it must not do is reuse a challenge; the dealer here derives every
-//! challenge from the transcript, as dalek's.
+//! The dealer is a role, not a trusted party. A party therefore checks what the
+//! dealer sends and answers each round once, in order:
+//!
+//! - A challenge that is zero or not a canonical scalar is
+//!   `error.MaliciousDealer`. The transcript gives one with probability about
+//!   2^-252; dalek refuses a zero `x` for the same reason (its
+//!   `MPCError::MaliciousDealer`), since the blinding terms of the share are
+//!   multiples of it. `y` and `z` are held to the same rule: a zero there takes
+//!   terms out of the equations the audit relies on.
+//! - A round that is repeated or out of order is `error.WrongStage`. The
+//!   blinding is drawn once, in `init`, so it covers one answer per round.
+//!   dalek gets this from its types (each state is consumed by its transition);
+//!   here `Party.stage` holds it.
+//!
+//! Both refusals are final: the party wipes its secrets and answers nothing
+//! more. After the share is out the secrets are wiped as well.
 
 const std = @import("std");
 const rp = @import("rangeproof.zig");
@@ -47,6 +60,15 @@ pub const MpcError = error{
     MalformedProofShares,
     /// A share's vectors are not `gens.n` long.
     MalformedShare,
+    /// A challenge from the dealer is zero or not a canonical scalar. The
+    /// party has wiped its secrets; start over with a new `Party.init`.
+    MaliciousDealer,
+    /// A round was repeated or called out of order. A `Party` has wiped its
+    /// secrets; a `Dealer` is unchanged.
+    WrongStage,
+    /// `gens.n` is zero or not a power of two, or the generator vectors are
+    /// shorter than the parties need (a hand-built `Generators`).
+    InvalidGenerators,
     OutOfMemory,
     EntropyUnavailable,
     Canceled,
@@ -73,8 +95,14 @@ pub const ProofShare = struct {
 };
 
 /// One party's secret state across the three rounds. Holds the witness and
-/// the blinding scalars: `deinit` wipes and frees them.
+/// the blinding scalars until the share is made or a round is refused;
+/// `deinit` wipes and frees them. One `Party` is one run: it answers each
+/// round once.
 pub const Party = struct {
+    /// What the party answers next.
+    pub const Stage = enum { bit_challenge, poly_challenge, done, failed };
+
+    stage: Stage = .bit_challenge,
     allocator: std.mem.Allocator,
     gens: Generators,
     j: usize,
@@ -109,6 +137,7 @@ pub const Party = struct {
     noinline fn initBody(out: *Party, allocator: std.mem.Allocator, io: std.Io, gens: Generators, j: usize, v: u64, gamma: *const [32]u8) MpcError!BitCommitment {
         const n = gens.n;
         if (j >= gens.parties) return error.InvalidPosition;
+        if (!rp.generatorsCover(gens, j + 1)) return error.InvalidGenerators;
         if (n < 64 and v >= (@as(u64, 1) << @intCast(n))) return error.ValueOutOfRange;
         var bufs: [7][][32]u8 = undefined;
         var made: usize = 0;
@@ -135,6 +164,7 @@ pub const Party = struct {
             .r0 = bufs[5],
             .r1 = bufs[6],
         };
+        errdefer out.wipeScalars();
         for (out.a_l, out.a_r, 0..) |*al, *ar, i| {
             const bit: u8 = if (i < 64) @truncate((v >> @intCast(i)) & 1) else 0;
             al.* = scalarvec.zero;
@@ -167,7 +197,14 @@ pub const Party = struct {
 
     /// Round 2: the party's slice of `l(X)`, `r(X)` (offset `y^{jn}`,
     /// weight `z^{2+j}`), `T1_j = t1_j G + tau1_j H`, `T2_j` likewise.
-    pub fn applyBitChallenge(self: *Party, c: BitChallenge) PolyCommitment {
+    ///
+    /// `error.WrongStage` unless this is the first call after `init`,
+    /// `error.MaliciousDealer` for a zero or non-canonical `y` or `z`; both
+    /// wipe the party's secrets and end the run.
+    pub fn applyBitChallenge(self: *Party, c: BitChallenge) error{ MaliciousDealer, WrongStage }!PolyCommitment {
+        if (self.stage != .bit_challenge) return self.abort(error.WrongStage);
+        if (!validChallenge(c.y) or !validChallenge(c.z)) return self.abort(error.MaliciousDealer);
+        self.stage = .poly_challenge;
         const r = applyBitChallengeBody(self, c);
         rp.burnStack();
         return r;
@@ -199,12 +236,20 @@ pub const Party = struct {
         };
     }
 
-    /// Round 3: the share. The party's secrets are no longer needed after
-    /// it; `deinit` wipes them.
-    pub fn applyPolyChallenge(self: *Party, c: PolyChallenge, out: *ProofShare) error{OutOfMemory}!void {
+    /// Round 3: the share, once. The party's secrets are wiped after it.
+    ///
+    /// `error.WrongStage` unless round 2 was answered and this one was not,
+    /// `error.MaliciousDealer` for a zero or non-canonical `x`; both wipe the
+    /// secrets and end the run. After `error.OutOfMemory` nothing was
+    /// answered and the call may be repeated.
+    pub fn applyPolyChallenge(self: *Party, c: PolyChallenge, out: *ProofShare) error{ MaliciousDealer, WrongStage, OutOfMemory }!void {
+        if (self.stage != .poly_challenge) return self.abort(error.WrongStage);
+        if (!validChallenge(c.x)) return self.abort(error.MaliciousDealer);
         const r = applyPolyChallengeBody(self, c, out);
         rp.burnStack();
-        return r;
+        try r;
+        self.stage = .done;
+        self.wipe();
     }
 
     noinline fn applyPolyChallengeBody(self: *Party, c: PolyChallenge, out: *ProofShare) error{OutOfMemory}!void {
@@ -228,11 +273,28 @@ pub const Party = struct {
         };
     }
 
+    /// End the run: nothing more is answered and no secret stays behind.
+    fn abort(self: *Party, err: anytype) @TypeOf(err) {
+        if (self.stage != .done) self.stage = .failed;
+        self.wipe();
+        return err;
+    }
+
+    fn vectors(self: *const Party) [7][][32]u8 {
+        return .{ self.a_l, self.a_r, self.s_l, self.s_r, self.l0, self.r0, self.r1 };
+    }
+
+    fn wipe(self: *Party) void {
+        for (self.vectors()) |b| std.crypto.secureZero(u8, std.mem.sliceAsBytes(b));
+        self.wipeScalars();
+    }
+
     pub fn deinit(self: *Party) void {
-        for ([_][][32]u8{ self.a_l, self.a_r, self.s_l, self.s_r, self.l0, self.r0, self.r1 }) |b| {
-            std.crypto.secureZero(u8, std.mem.sliceAsBytes(b));
-            self.allocator.free(b);
-        }
+        self.wipe();
+        for (self.vectors()) |b| self.allocator.free(b);
+    }
+
+    fn wipeScalars(self: *Party) void {
         std.crypto.secureZero(u8, &self.gamma);
         std.crypto.secureZero(u8, &self.alpha);
         std.crypto.secureZero(u8, &self.rho);
@@ -240,6 +302,12 @@ pub const Party = struct {
         std.crypto.secureZero(u8, &self.tau2);
     }
 };
+
+/// A challenge the transcript can have produced: canonical and not zero.
+fn validChallenge(c: [32]u8) bool {
+    scalar.rejectNonCanonical(c) catch return false;
+    return !std.mem.eql(u8, &c, &scalarvec.zero);
+}
 
 fn zPow(z: [32]u8, e: usize) [32]u8 {
     return powUsize(z, e);
@@ -258,8 +326,14 @@ fn powUsize(b: [32]u8, e: usize) [32]u8 {
 
 /// The dealer of one aggregated proof over `m` parties. Public state only.
 /// `transcript` is the one the verifier will use (in the state the verifier
-/// starts from); the dealer advances it.
+/// starts from); the dealer advances it. The three rounds are called once each,
+/// in order (`error.WrongStage` otherwise); a call refused for its arguments
+/// changes nothing and may be repeated.
 pub const Dealer = struct {
+    /// What the dealer receives next.
+    pub const Stage = enum { bit_commitments, poly_commitments, shares, done };
+
+    stage: Stage = .bit_commitments,
     gens: Generators,
     transcript: *Transcript,
     initial: Transcript,
@@ -272,13 +346,16 @@ pub const Dealer = struct {
 
     pub fn init(gens: Generators, transcript: *Transcript, m: usize) MpcError!Dealer {
         if (m == 0 or !std.math.isPowerOfTwo(m) or m > gens.parties) return error.InvalidAggregation;
+        if (!rp.generatorsCover(gens, m)) return error.InvalidGenerators;
         return .{ .gens = gens, .transcript = transcript, .initial = transcript.*, .m = m };
     }
 
     /// Round 1 → the bit challenge. `bcs[j]` is party `j`'s; the slice must
     /// stay alive until `receiveShares` returns.
     pub fn receiveBitCommitments(self: *Dealer, bcs: []const BitCommitment) MpcError!BitChallenge {
+        if (self.stage != .bit_commitments) return error.WrongStage;
         if (bcs.len != self.m) return error.InvalidAggregation;
+        self.stage = .poly_commitments;
         self.bcs = bcs;
         rp.appendDomainSepMultiple(self.transcript, self.gens.n, self.m);
         var a = bcs[0].a;
@@ -297,7 +374,9 @@ pub const Dealer = struct {
 
     /// Round 2 → the polynomial challenge (same lifetime rule as above).
     pub fn receivePolyCommitments(self: *Dealer, pcs: []const PolyCommitment) MpcError!PolyChallenge {
+        if (self.stage != .poly_commitments) return error.WrongStage;
         if (pcs.len != self.m) return error.InvalidAggregation;
+        self.stage = .shares;
         self.pcs = pcs;
         var t1 = pcs[0].t1;
         var t2 = pcs[0].t2;
@@ -313,12 +392,16 @@ pub const Dealer = struct {
 
     /// Round 3 → the aggregated proof, checked with `verifyMultiple`
     /// against the commitments. On failure every share is audited and
-    /// `bad[j]` (`bad.len == m`) set for each one that fails.
+    /// `bad[j]` (`bad.len == m`) set for each one that fails. Once the counts
+    /// and lengths are right the transcript is advanced, so the call is not
+    /// repeatable after `MalformedProofShares` or `OutOfMemory`.
     pub fn receiveShares(self: *Dealer, allocator: std.mem.Allocator, shares: []const ProofShare, bad: []bool) MpcError!rp.RangeProof {
         const n = self.gens.n;
         const m = self.m;
+        if (self.stage != .shares) return error.WrongStage;
         if (shares.len != m or bad.len != m) return error.InvalidAggregation;
         for (shares) |sh| if (sh.l_vec.len != n or sh.r_vec.len != n) return error.MalformedShare;
+        self.stage = .done;
         var t_x = scalarvec.zero;
         var t_x_blinding = scalarvec.zero;
         var e_blinding = scalarvec.zero;
@@ -354,6 +437,7 @@ pub const Dealer = struct {
         }
         const ipa_proof = ipa.proveIpa(allocator, self.transcript, self.gens.g_vec[0..nm], h_prime, q, l, r) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            // `n` and `m` are powers of two and the vectors `n * m` long (`init`).
             error.LengthMismatch, error.NotPowerOfTwo => unreachable,
         };
         var t1 = self.pcs[0].t1;
@@ -386,8 +470,10 @@ pub const Dealer = struct {
     }
 
     /// dalek's `ProofShare::audit_share` for party `j` (public values only).
+    /// False before both rounds of commitments are in and for `j >= m`.
     pub fn auditShare(self: *const Dealer, j: usize, sh: ProofShare) bool {
         const n = self.gens.n;
+        if (j >= self.bcs.len or j >= self.pcs.len) return false;
         if (sh.l_vec.len != n or sh.r_vec.len != n) return false;
         const bc = self.bcs[j];
         const pc = self.pcs[j];
@@ -470,7 +556,7 @@ fn runMpc(gens: Generators, values: []const u64, corrupt: ?usize, bad: []bool) M
     }
     const bit_c = try dealer.receiveBitCommitments(bcs[0..m]);
     var pcs: [8]PolyCommitment = undefined;
-    for (parties[0..m], 0..) |*p, j| pcs[j] = p.applyBitChallenge(bit_c);
+    for (parties[0..m], 0..) |*p, j| pcs[j] = try p.applyBitChallenge(bit_c);
     const poly_c = try dealer.receivePolyCommitments(pcs[0..m]);
     var shares: [8]ProofShare = undefined;
     var nshares: usize = 0;
@@ -528,7 +614,7 @@ test "mpc: honest shares pass the audit" {
     defer for (&parties) |*p| p.deinit();
     const bit_c = try dealer.receiveBitCommitments(&bcs);
     var pcs: [2]PolyCommitment = undefined;
-    for (&parties, 0..) |*p, j| pcs[j] = p.applyBitChallenge(bit_c);
+    for (&parties, 0..) |*p, j| pcs[j] = try p.applyBitChallenge(bit_c);
     const poly_c = try dealer.receivePolyCommitments(&pcs);
     var shares: [2]ProofShare = undefined;
     for (&parties, 0..) |*p, j| try p.applyPolyChallenge(poly_c, &shares[j]);

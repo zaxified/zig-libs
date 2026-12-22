@@ -63,6 +63,8 @@ pub fn main(init: std.process.Init) !void {
         // No OS entropy, or a canceled `Io`: no proof rather than one with
         // weak blinding, which would leak the amount.
         error.OutOfMemory, error.EntropyUnavailable, error.Canceled => return err,
+        // Only for a generator set not made by `Generators.init`.
+        error.InvalidGenerators => return err,
         // A wallet that lets a user type an amount wider than the ledger's
         // range must report that as a user-facing refusal, not a crash — so
         // the variant has to be nameable from out here.

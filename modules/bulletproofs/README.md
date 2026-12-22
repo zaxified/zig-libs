@@ -99,7 +99,10 @@ that do not trust each other use `bp.mpc` (dalek's dealer/party protocol):
 → `Dealer.receivePolyCommitments` → `Party.applyPolyChallenge` →
 `Dealer.receiveShares` (the same aggregated `RangeProof`, checked before it is
 returned; `error.MalformedProofShares` names the parties whose shares fail
-the audit).
+the audit). A party does not trust the dealer: a zero or non-canonical
+challenge is `error.MaliciousDealer`, a repeated or out-of-order round
+`error.WrongStage`, and either one wipes the party's secrets and ends its run
+(start over with a new `Party.init`). One `Party` makes one share.
 
 ## Caveats
 

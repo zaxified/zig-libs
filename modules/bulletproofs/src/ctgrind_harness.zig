@@ -293,7 +293,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var party: bulletproofs.mpc.Party = undefined;
             _ = try bulletproofs.mpc.Party.init(&party, allocator, threaded.io(), gens, 0, v, &gamma);
             defer party.deinit();
-            _ = party.applyBitChallenge(.{
+            _ = try party.applyBitChallenge(.{
                 .y = secretScalarBytes("ctgrind-bulletproofs-harness-party-y-v1"),
                 .z = secretScalarBytes("ctgrind-bulletproofs-harness-party-z-v1"),
             });
