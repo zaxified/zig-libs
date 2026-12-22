@@ -38,8 +38,8 @@
 //!   free thread — which only makes the run slower, never different.)
 //! * Memory: the stack is LIFO, so it holds the not yet started
 //!   subdirectories of the directories on the workers' current paths — the
-//!   widest listings, not the whole tree; each queued node is a name and
-//!   (only when a callback can read it) a path copy. A directory fd stays
+//!   widest listings, not the whole tree; each queued node is a name, and a
+//!   path is rebuilt from the names when a callback reads it. A directory fd stays
 //!   open until its last child has been opened, so open descriptors are also
 //!   bounded by the depth of the active paths, as in the sequential walk.
 //! * Every callback (`on_directory`, `on_error`, `should_descend`) runs under

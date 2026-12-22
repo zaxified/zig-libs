@@ -240,8 +240,8 @@ pushes the subdirectories it wants entered.
 threads: `Io.async` then runs the worker inline, which is slower, never
 different). Memory: the stack is LIFO, so it holds the unstarted subdirectories
 of the directories on the workers' current paths — the widest listings, as in
-`fts`'s directory build — each a name plus, only when a callback can read it,
-a path copy; not the whole tree. A directory fd stays open until its last
+`fts`'s directory build — each a name; a path is rebuilt from the ancestors'
+names when a callback reads it. Not the whole tree. A directory fd stays open until its last
 child is opened and no longer, so open descriptors track the depth of the
 active paths, as the sequential walk's stack does.
 
@@ -360,11 +360,10 @@ Not applicable — no secret material is handled anywhere in this module.
   about a shorter path than the one it actually gave. Each of the two entry
   points carries its own check (see *Verification*).
 - Traversal depth is bounded only by memory: one frame per open directory,
-  plus one owned path copy per open directory **only when a sink can read
-  it** (`on_directory` or `on_error` set). `entry.path` is relative to the
-  scan root, so its LENGTH grows with depth: `n` frames x O(n) bytes each
-  would be O(n^2) live bytes held simultaneously, which is why the copy is
-  skipped when nothing can read it, leaving memory linear in depth.
+  and one buffer holding the deepest open directory's path **only when a sink
+  can read it** (`on_directory` or `on_error` set), of which every frame's
+  path is a prefix. A path copy per frame, as before 2026-12-22, was O(n^2)
+  live bytes over `n` levels.
 - Every total saturates rather than wraps (`+|=`): `FileStat.allocatedBytes`,
   `Totals.add`, `Totals.addEntry` and the `entries` counter, each held by a test.
   A negative `st_size` or

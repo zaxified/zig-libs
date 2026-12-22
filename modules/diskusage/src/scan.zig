@@ -1088,14 +1088,9 @@ test "allocation failure at any point leaks nothing and is reported" {
 }
 
 test "allocation failure on a DEEP tree with a sink leaks nothing" {
-    // TEETH for `errdefer gpa.free(owned)` on the frame path copy. That
-    // errdefer only matters when `frames.append` fails AFTER the `dupe`
-    // succeeded, and `frames` is an `ArrayList` whose very first append
-    // already buys capacity — so over the 3-level `Fixture` the list never
-    // grows again, the failing branch is never taken, and deleting the
-    // errdefer left all 25 tests green while a 24-level tree reported
-    // "1 tests leaked memory". A sink is required as well, since the copy is
-    // skipped outright when neither sink is set.
+    // `frames` and the path buffer grow only on a tree deeper than their
+    // first capacity, so a failing growth is reachable only on a deep one. A
+    // sink is required: without one no path is built.
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
