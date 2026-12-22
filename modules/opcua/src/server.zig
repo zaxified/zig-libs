@@ -1805,7 +1805,12 @@ pub const Connection = struct {
             c.sec_mode,
             keys,
             .server_to_client,
-        );
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // As above: the mode is a secured one here and the body has its
+            // headers, so this arm has no path to it.
+            error.InvalidSecureMessage => return error.ResponseTooLarge,
+        };
         defer c.server.allocator.free(sealed);
         std.crypto.secureZero(u8, body.writer.buffered());
         try out.writeAll(sealed);
@@ -7425,7 +7430,7 @@ test "secure negatives: tampered signature, wrong keys, malformed padding" {
         std.mem.writeInt(u32, raw[20..24], 5, .little);
         @memset(raw[24..][0..24], 0xEE); // PaddingSize = 238, far past the body
         std.crypto.auth.hmac.sha2.HmacSha256.create(raw[raw.len - 32 ..][0..32], raw[0 .. raw.len - 32], &keys.client_signing_key);
-        security.aes256CbcEncrypt(&keys.client_encrypting_key, &keys.client_iv, raw[16..]);
+        try security.aes256CbcEncrypt(&keys.client_encrypting_key, &keys.client_iv, raw[16..]);
         try rig.conn.feed(&raw, &rig.server_out.writer, rig.now_ms);
         try rig.expectTransportError(status.bad_security_checks_failed);
     }
