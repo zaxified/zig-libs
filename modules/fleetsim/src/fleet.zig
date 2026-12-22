@@ -265,6 +265,16 @@ pub const Fleet = struct {
 
     scratch: []u8 = &.{},
 
+    // Who asked (internal, used by the socket bindings in `tcp.zig`). A frame
+    // submitted while `origin` is non-zero keeps that value through delivery,
+    // faults and delay: `out_origin[i]` is the origin of `outbound()[i]`.
+    // Zero is nobody: a direct `submit`, or a frame a `tick` produced.
+    origin: u64 = 0,
+    /// The last origin number a binding took.
+    origin_seq: u64 = 0,
+    slot_origin: []u64 = &.{},
+    out_origin: std.ArrayList(u64) = .empty,
+
     link_prng: std.Random.DefaultPrng,
     signal_prng: std.Random.DefaultPrng,
 
@@ -304,6 +314,7 @@ pub const Fleet = struct {
         f.trace_buf = try gpa.alloc(u8, opts.trace_bytes);
         f.out_buf = try gpa.alloc(u8, opts.outbox_bytes);
         f.scratch = try gpa.alloc(u8, opts.max_frame_len);
+        f.slot_origin = try gpa.alloc(u64, opts.inflight_capacity);
         return f;
     }
 
@@ -314,6 +325,8 @@ pub const Fleet = struct {
         self.partitions.deinit(self.gpa);
         self.heap.deinit(self.gpa);
         self.out_frames.deinit(self.gpa);
+        self.out_origin.deinit(self.gpa);
+        if (self.slot_origin.len != 0) self.gpa.free(self.slot_origin);
         if (self.slot_bytes.len != 0) self.gpa.free(self.slot_bytes);
         if (self.slot_len.len != 0) self.gpa.free(self.slot_len);
         if (self.slot_delayed.len != 0) self.gpa.free(self.slot_delayed);
@@ -450,6 +463,7 @@ pub const Fleet = struct {
                 self.noteCapacity(at, node);
                 return;
             };
+            self.slot_origin[slot] = self.origin;
             try self.push(at + delay, .{ .deliver = .{ .node = node, .slot = slot } });
         }
     }
@@ -477,6 +491,7 @@ pub const Fleet = struct {
     /// stay valid until the next `advance`.
     pub fn advance(self: *Fleet, to_ms: Time) Error!usize {
         self.out_frames.clearRetainingCapacity();
+        self.out_origin.clearRetainingCapacity();
         self.out_used = 0;
         var fired: usize = 0;
         while (self.heap.items.len != 0 and self.heap.items[0].time <= to_ms) {
@@ -552,6 +567,7 @@ pub const Fleet = struct {
         e.stats.delivered += 1;
         self.record(t, node, .delivered, frame);
 
+        const origin = self.slot_origin[slot]; // before `sendOut` can reuse the slot
         const reply = e.node.deliver(frame, self.scratch, t) catch |err| {
             e.stats.responder_errors += 1;
             self.record(t, node, switch (err) {
@@ -566,7 +582,7 @@ pub const Fleet = struct {
         if (reply) |bytes| {
             e.stats.replied += 1;
             self.record(t, node, .replied, bytes);
-            try self.sendOut(t, node, bytes);
+            try self.sendOut(t, node, bytes, origin);
         }
         try self.rescheduleTick(node, t);
     }
@@ -589,7 +605,7 @@ pub const Fleet = struct {
             if (reply) |bytes| {
                 e.stats.replied += 1;
                 self.record(t, node, .tick_replied, bytes);
-                try self.sendOut(t, node, bytes);
+                try self.sendOut(t, node, bytes, 0);
             }
         }
         try self.rescheduleTick(node, t);
@@ -667,11 +683,11 @@ pub const Fleet = struct {
 
     /// Cut a responder's output back into wire frames, apply the outbound link
     /// faults per frame, and schedule each one's arrival at the far end.
-    fn sendOut(self: *Fleet, t: Time, node: NodeId, bytes: []const u8) Error!void {
+    fn sendOut(self: *Fleet, t: Time, node: NodeId, bytes: []const u8, origin: u64) Error!void {
         const e = &self.nodes.items[node];
         const framing = e.node.framing;
         var it = node_mod.FrameIterator.init(framing, bytes);
-        while (it.next()) |frame| try self.sendFrame(t, node, frame);
+        while (it.next()) |frame| try self.sendFrame(t, node, frame, origin);
         // Whatever the framing could not parse is the unconsumed remainder: the
         // whole reply when nothing parsed, the tail after the frames already
         // sent otherwise. Ship it rather than swallow it (a fleet that hides a
@@ -679,11 +695,11 @@ pub const Fleet = struct {
         // already went out.
         if (it.rest().len != 0) {
             self.record(t, node, .bad_framing, it.rest());
-            try self.sendFrame(t, node, it.rest());
+            try self.sendFrame(t, node, it.rest(), origin);
         }
     }
 
-    fn sendFrame(self: *Fleet, t: Time, node: NodeId, frame: []const u8) Error!void {
+    fn sendFrame(self: *Fleet, t: Time, node: NodeId, frame: []const u8, origin: u64) Error!void {
         const e = &self.nodes.items[node];
         const rand = self.link_prng.random();
         if (permille(rand, e.link.loss_permille)) {
@@ -704,6 +720,7 @@ pub const Fleet = struct {
                 self.noteCapacity(t, node);
                 return;
             };
+            self.slot_origin[slot] = origin;
             try self.push(t + delay, .{ .emit = .{ .node = node, .slot = slot } });
         }
     }
@@ -719,6 +736,11 @@ pub const Fleet = struct {
         const off: u32 = @intCast(self.out_used);
         @memcpy(self.out_buf[self.out_used..][0..bytes.len], bytes);
         self.out_used += bytes.len;
+        self.out_origin.ensureUnusedCapacity(self.gpa, 1) catch {
+            self.noteCapacity(t, node);
+            self.freeSlot(slot);
+            return;
+        };
         self.out_frames.append(self.gpa, .{
             .node = node,
             .time = t,
@@ -730,6 +752,7 @@ pub const Fleet = struct {
             self.freeSlot(slot);
             return;
         };
+        self.out_origin.appendAssumeCapacity(self.slot_origin[slot]);
         e.stats.emitted += 1;
         self.record(t, node, .emitted, bytes);
         self.freeSlot(slot);

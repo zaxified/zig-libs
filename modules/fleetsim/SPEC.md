@@ -157,7 +157,7 @@ sinks and a period, and the fleet schedules it as an ordinary event.
 destination buffer is full unless the stream ends, which on a request/response protocol
 blocks for bytes a master will never send. `poll(2)` bounds both the read and the accept so the `run_ms`
 budget means something and the fleet's timers still fire on a quiet link.
-`serveUdp` is the same for BACnet, replying to the last peer seen.
+`serveUdp` is the same for BACnet, one datagram per frame.
 
 `serveTcpMulti` binds **several** listeners and services **several peers at
 once**, still from one thread: build a readiness set (every listener that can
@@ -171,14 +171,23 @@ buffers), so the steady state never touches the allocator. The listeners bound s
 closed by one `defer` over `listeners[0..bound]`, so the "no peer connected" path closes
 each of them once.
 
-Routing: a node's reply goes to the peer that most recently sent it something;
-when nothing was asked (unsolicited traffic) it goes to every peer on that
-node's listener, which is what a device with several connected masters does.
-Closing a peer clears any `last_peer` entry pointing at its slot, so a reply can
-never be routed to a slot a *different* master has since been given. A
-connection beyond `max_peers` is accepted and immediately closed rather than
-left in the backlog: an unserviceable connection that looks alive is a worse lie
-than a refusal.
+Routing: a reply (what a node's `deliver` returned) goes to whoever sent the frame
+that caused it. The binding numbers each connection (`Fleet.origin_seq`, never reused,
+so also not across two runs on one fleet), sets the number while it submits that
+connection's bytes, and the fleet carries it through the queue to `out_origin`, the
+array beside `outbound()`. So the answer is right when several masters speak in one
+poll round, when a delayed, slow or duplicating link lets it leave rounds later, and
+when the asker has gone by then (dropped; also for `serveTcp`'s next session).
+`serveUdp` numbers source addresses and remembers the last `inflight_capacity` of
+them; a reply to one pushed out by that many newer ones is dropped.
+
+A frame a `tick` produced has no asker: it goes to the peer that last sent something
+to that listener, and to every peer on it when nobody has yet or that peer has left.
+A frame the caller `submit`ted directly is treated the same way.
+
+Closing a peer clears any `last_peer` entry pointing at its slot. A connection beyond
+`max_peers` is accepted and immediately closed rather than left in the backlog: an
+unserviceable connection that looks alive is a worse lie than a refusal.
 
 `serveTcpMulti` is also the right binding whenever a fault *schedule* matters:
 `serveTcp` restarts its clock at every accept (each `serveTcpOn` measures from
@@ -480,9 +489,10 @@ would break the total order that makes replay work).
 - **RTU framing is `opaque_whole`** (`node.zig`): a Modbus RTU node cannot be fed a concatenated
   stream, only whole frames, because RTU has no length field (real RTU uses inter-character timing).
   `serial_rtu.Framer` cuts a byte stream into frames by silence (below); the fleet itself still takes whole frames.
-- **`serveTcpMulti` fans a node's unsolicited traffic to every peer on that node's listener.** For a
-  device with several masters subscribed that is the right behaviour; where the masters are meant to
-  be isolated it is not, and the binding cannot tell the difference.
+- **A `tick`'s frames have no asker** (see "Routing"): before anybody has asked anything they go to
+  every peer on the listener, afterwards to the last speaker. A protocol that finishes an answer from
+  `tick` (DNP3's further fragments, IEC 104 data held back by the window) therefore sends the rest to
+  the last speaker, who with several masters on one listener may not be the one who asked.
 - **The `iec104.OutstationServer` shape** (single `Transport`, single `state.Connection`) was not
   exercised beyond one peer.
 - **`OpcuaNode`'s `trouble` degrades the Variables the caller nominates** (`trouble_nodes`), not
@@ -556,7 +566,8 @@ two programs exchanging messages defined by public specifications (MODBUS Applic
 
 ## Backlog / deferred
 
-None open.
+- **A deferred continuation of an answer is not tied to its asker** (LOW): needs one responder
+  session per connection, see "Per-peer session identity" above.
 
 ## Roadmap
 
