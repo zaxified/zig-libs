@@ -167,6 +167,12 @@ state.
 
 ## Backlog / deferred
 
+- **Detect a changed fiscal start month** (review 2026-12-22): a series whose `fiscal_start_month` changes while it has
+  numbers starts fresh counters (`FY2026-04` beside `FY2026-01`), so the same number can be issued twice under
+  one year label unless the consumer carries the counter over (`setCounter`/`adopt`). Uniqueness is what the
+  module promises, so `next` could refuse (or report) a take whose period overlaps a counter of the same series
+  under another start month, found by a key query without a stored marker. Owner decision: refuse, or keep the
+  documented carry-over.
 - ~~**Survey**~~ — done 2026-12-21 (`## Compared with`, Scope `core`). Adopted gaps follow; the
   rest of the verdicts:
   - **Deliberately not: reuse of the freed number when the last document is deleted** (POHODA).
