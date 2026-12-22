@@ -794,10 +794,8 @@ const Ctx = struct {
                 return .{ .text = out };
             },
             .sign => return .{ .numeric = try fixed(c.a, a.numeric.signum(), 0) },
-            .div => {
-                if (b.numeric.isZero()) return error.DivisionByZero;
-                return .{ .numeric = try c.bounded(BigDecimal.div(c.a, a.numeric, b.numeric, 0, .down) catch |e| return decErr(e)) };
-            },
+            // a zero divisor is BigDecimal's DivisionByZero
+            .div => return .{ .numeric = try c.bounded(BigDecimal.div(c.a, a.numeric, b.numeric, 0, .down) catch |e| return decErr(e)) },
             .gcd, .lcm => {
                 if (a == .int) return .{ .int = try gcdInt(a.int, b.int, f == .lcm, args[0].type) };
                 return .{ .numeric = try c.bounded(try gcdNumeric(c.a, a.numeric, b.numeric, f == .lcm)) };
@@ -1244,7 +1242,7 @@ fn gcdInt(x: i64, y: i64, lcm: bool, t: Type) Error!i64 {
         p = q;
         q = r;
     }
-    const r: u128 = if (!lcm) p else if (ax == 0 or ay == 0) 0 else @as(u128, ax / p) * ay;
+    const r: u128 = if (!lcm) p else if (ay == 0) 0 else @as(u128, ax / p) * ay;
     return inRange(std.math.cast(i64, r) orelse return error.OutOfRange, t);
 }
 
@@ -1428,7 +1426,7 @@ fn pad(a: Allocator, s: []const u8, len_in: i64, fill: []const u8, left: bool) E
     const len: u64 = @intCast(@max(len_in, 0));
     const keep = prefix(s, len);
     const missing = len - characters(keep);
-    if (fill.len == 0 or missing == 0) return keep;
+    if (fill.len == 0) return keep;
     const per = characters(fill);
     const rest = prefix(fill, missing % per);
     const fill_bytes = missing / per * fill.len + rest.len;
@@ -1448,7 +1446,6 @@ fn pad(a: Allocator, s: []const u8, len_in: i64, fill: []const u8, left: bool) E
 /// the end, one that does not exist is empty, 0 is the server's 22023.
 fn splitPart(s: []const u8, sep: []const u8, field: i64) Error![]const u8 {
     if (field == 0) return error.Unsupported;
-    if (s.len == 0) return "";
     var fields: i64 = 1;
     if (sep.len > 0) {
         var at: usize = 0;

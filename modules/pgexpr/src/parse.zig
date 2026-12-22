@@ -1599,7 +1599,6 @@ pub const Parser = struct {
             .to_hex => {
                 try p.count(args, 1, 1);
                 // a literal fits int4 and int8 alike: the server's 42725
-                if (args[0].unknown) return p.fail(error.TypeMismatch, "TO_HEX of a literal without a type");
                 if (!args[0].type.isInt()) return p.fail(if (args[0].type == .other) error.Unsupported else error.TypeMismatch, "an integer is expected");
                 // integer and bigint both take a smallint: the server calls it ambiguous (42725)
                 if (args[0].type == .int2) return p.fail(error.TypeMismatch, "TO_HEX of a smallint is ambiguous");
@@ -1620,7 +1619,6 @@ pub const Parser = struct {
             .gcd, .lcm => {
                 try p.count(args, 2, 2);
                 // two literals fit every form: the server's 42725
-                if (args[0].unknown and args[1].unknown) return p.fail(error.TypeMismatch, "two literals without a type");
                 var t = try p.common(args);
                 if (!t.isNumber()) return p.fail(error.TypeMismatch, "a number is expected");
                 // no operand of integer, bigint or numeric: three forms fit equally (42725)
@@ -1647,12 +1645,12 @@ pub const Parser = struct {
                 args[3] = try p.coerce(args[3], .int4);
                 // a numeric operand chooses the numeric form, else the server takes double precision
                 var numeric_form = false;
-                for (args[0..3]) |a| if (!a.unknown and a.type == .numeric) {
+                for (args[0..3]) |a| if (a.type == .numeric) {
                     numeric_form = true;
                 };
                 if (numeric_form) {
                     for (args[0..3]) |*a| a.* = try p.coerce(a.*, .numeric);
-                } else for (args[0..3]) |a| if (a.unknown or !a.type.isInt() and !isFloat8(a))
+                } else for (args[0..3]) |a| if (!a.type.isInt() and !isFloat8(a))
                     return p.fail(if (a.unknown or a.type == .other) error.Unsupported else error.TypeMismatch, "WIDTH_BUCKET of double precision takes integers or numbers cast to it");
                 return p.callNode(.int4, .width_bucket, args);
             },

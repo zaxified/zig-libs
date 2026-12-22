@@ -249,6 +249,8 @@ test "gcd and lcm of integers: the type's smallest value and the overflow of lcm
     try testing.expectEqual(root.Type.int4, e.type);
     try expectRefused(error.TypeMismatch, "gcd('4', '6')");
     try expectRefused(error.TypeMismatch, "gcd(t, 1)");
+    try expectRefused(error.TypeMismatch, "gcd(t, t)");
+    try expectRefused(error.TypeMismatch, "lcm(o, o)");
 }
 
 test "gcd and lcm of numerics, factorial, the scales" {
@@ -268,6 +270,10 @@ test "gcd and lcm of numerics, factorial, the scales" {
     try expect("0", "trim_scale(0.000)", empty);
     try expect("100", "trim_scale(100.00)", empty);
     try expect("2", "min_scale(-1.250)", empty);
+    try expect("0", "min_scale(100)", empty);
+    try expect("1", "min_scale(100.10)", empty);
+    try expect("2", "factorial(2)", empty);
+    try expect("120", "factorial(5)", empty);
     try expectRefused(error.Unsupported, "sign(1)");
     try expectRefused(error.Unsupported, "sign('1')");
     try expectRefused(error.TypeMismatch, "factorial(1.5)");
@@ -291,6 +297,10 @@ test "width_bucket: the numeric form rounds its quotient as the server does" {
     try expect("2147483647", "width_bucket(1.9999999999, 1, 2, 2147483647)", empty);
     try expect("0", "width_bucket(3.0, 2, 1, 5)", empty);
     try expect("6", "width_bucket(1.0, 2, 1, 5)", empty);
+    // a quotient that rounds up to the count, below the upper bound: the last bucket, not the one past it
+    try expect("1", "width_bucket(10000000000000000000, 0, 10000000000000000001, 1)", empty);
+    // no double holds these: the numeric form computes them
+    try expect("2", "width_bucket(1e400, 0, 1e401, 10)", empty);
 }
 
 test "width_bucket: the double precision form, with the server's order of operations" {
@@ -308,6 +318,10 @@ test "width_bucket: the double precision form, with the server's order of operat
     try expect("0", "width_bucket(1, 2, 3, 3)", empty);
     try expect("0", "width_bucket(4, 3, 2, 3)", empty);
     try expect("4", "width_bucket(2, 3, 2, 3)", empty);
+    // the upper bound of a descending range is in the first bucket
+    try expect("1", "width_bucket(3, 3, 2, 3)", empty);
+    // the span rounds to 1: the quotient is 1 below the upper bound, the last bucket
+    try expect("5", "width_bucket(0, -1, (1e-17)::double precision, 5)", empty);
     try expectRefused(error.Unsupported, "width_bucket('1', 0, 10, 2)");
     try expectRefused(error.TypeMismatch, "width_bucket(t, 0, 10, 2)");
     try expectRefused(error.TypeMismatch, "width_bucket(1, 0, 10, 2::bigint)");
@@ -315,10 +329,10 @@ test "width_bucket: the double precision form, with the server's order of operat
 
 test "the functions refuse what the server refuses, by the number and the types of the arguments" {
     for ([_][]const u8{
-        "lpad(t)",           "lpad(n, 2)",      "lpad(t, 2::bigint)", "repeat(t)",    "reverse(n)",            "split_part(t, '-')",
-        "translate(t, 'a')", "octet_length(n)", "bit_length()",       "ascii(n)",     "chr(2147483648)",       "chr(t)",
-        "div(t, 1)",         "gcd(1)",          "scale(t)",           "factorial(t)", "width_bucket(1, 2, 3)", "sign(t)",
-        "initcap(n)",        "min_scale(1, 2)", "trim_scale(t)",
+        "lpad(t)",           "lpad(n, 2)",      "lpad(t, 2::bigint)", "repeat(t)",                "reverse(n)",            "split_part(t, '-')",
+        "translate(t, 'a')", "octet_length(n)", "bit_length()",       "ascii(n)",                 "chr(2147483648)",       "chr(t)",
+        "div(t, 1)",         "gcd(1)",          "scale(t)",           "factorial(t)",             "width_bucket(1, 2, 3)", "sign(t)",
+        "initcap(n)",        "min_scale(1, 2)", "trim_scale(t)",      "overlay(t, 'X', 1, 1, 1)", "concat_ws(',')",
     }) |src| try expectRefused(error.TypeMismatch, src);
     for ([_][]const u8{ "reverse(x)", "lpad(x, 2)", "div(x, 1)", "gcd(x, 1)", "scale(x)", "sign(x)", "width_bucket(x, 1, 2, 3)", "num_nulls(VARIADIC t)" }) |src|
         try expectRefused(error.Unsupported, src);
