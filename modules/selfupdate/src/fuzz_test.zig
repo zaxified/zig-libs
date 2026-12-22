@@ -182,7 +182,9 @@ fn dmark(comptime l: DLabel) void {
 const pay_text = "selfupdate fuzz payload: the quick brown fox jumps over the lazy dog; ";
 
 fn dpayload(comptime S: type, src: *S, a: std.mem.Allocator) ![]u8 {
-    const n = 1 + src.index(@as(usize, 1) << @intCast(4 + src.index(12)));
+    // Full-range `value(u64)` reduced by hand for the first draw, not a ranged one (check-fuzz-reach R1).
+    const shift: u64 = 4 + src.value(u64) % 12;
+    const n = 1 + src.index(@as(usize, 1) << @intCast(shift));
     const out = try a.alloc(u8, n);
     switch (src.index(3)) {
         0 => for (out, 0..) |*b, i| {

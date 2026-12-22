@@ -52,7 +52,8 @@ pub fn fuzzParse(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
     var good_name = true;
     var version: u64 = 0;
     // the digits: usually a number of 1..9 digits, sometimes with zeros before it, 0, or too large
-    const digits_kind = src.index(8);
+    // Full-range `value(u64)` reduced by hand, not a ranged draw (check-fuzz-reach R1).
+    const digits_kind: usize = @intCast(src.value(u64) % 8);
     var ndigits: usize = switch (digits_kind) {
         0 => 0,
         1 => 11 + src.index(15),
@@ -287,7 +288,8 @@ fn caseOf(gpa: std.mem.Allocator, name: []const u8, how: usize) ![]u8 {
 }
 
 pub fn fuzzPlaceholders(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
-    const pair = pairs[src.index(pairs.len)];
+    // Full-range `value(u64)` reduced by hand, not a ranged draw (check-fuzz-reach R1).
+    const pair = pairs[@intCast(src.value(u64) % pairs.len)];
     const custom = !std.mem.eql(u8, pair.prefix, "${");
 
     // the values, in the order the caller gives them
@@ -299,10 +301,10 @@ pub fn fuzzPlaceholders(comptime S: type, src: *S, gpa: std.mem.Allocator) anyer
         owned.deinit(gpa);
     }
     var current: [known_names.len]?[]const u8 = @splat(null);
-    const nvalues: usize = if (src.index(8) == 0) 0 else 1 + src.index(4);
+    const nvalues: usize = if (src.value(u64) % 8 == 0) 0 else 1 + @as(usize, @intCast(src.value(u64) % 4));
     var overridden = false;
     for (0..nvalues) |_| {
-        const ni = src.index(known_names.len);
+        const ni: usize = @intCast(src.value(u64) % known_names.len); // full-range draw (check-fuzz-reach R2)
         const value = known_values[src.index(known_values.len)];
         const name = try caseOf(gpa, known_names[ni], src.index(3));
         try owned.append(gpa, name);
@@ -337,7 +339,7 @@ pub fn fuzzPlaceholders(comptime S: type, src: *S, gpa: std.mem.Allocator) anyer
                 }
             },
             4, 5, 6 => {
-                const ni = src.index(known_names.len);
+                const ni: usize = @intCast(src.value(u64) % known_names.len); // full-range draw (check-fuzz-reach R2)
                 const name = try caseOf(gpa, known_names[ni], src.index(3));
                 defer gpa.free(name);
                 try text.appendSlice(gpa, pair.prefix);

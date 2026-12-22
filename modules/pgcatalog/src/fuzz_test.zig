@@ -221,7 +221,8 @@ pub fn fuzzSort(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const n = src.index(max_tables + 1);
+    // Full-range `value(u64)` reduced by hand, not a ranged draw (check-fuzz-reach R1).
+    const n: usize = @intCast(src.value(u64) % (max_tables + 1));
     // key j of table i points to table `to[i][j]`; `n` is a table that is not in the input
     var to: [max_tables][max_keys]usize = undefined;
     var nkeys: [max_tables]usize = @splat(0);
