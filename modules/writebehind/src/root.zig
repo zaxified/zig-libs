@@ -5820,6 +5820,7 @@ test "sweep: a read while the only trace of a write is its flight does not cache
     // The dirty entry is gone and no orphan stands for it, as after an eviction
     // whose orphan registration could not allocate.
     _ = c.cache.remove("k");
+    c.removeKeySet(&c.orphans, "k");
     try testing.expectEqualStrings("old", (try c.get("k")).?);
     hs.open.store(true, .release);
     try c.flushAll();

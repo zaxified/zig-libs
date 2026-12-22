@@ -2146,3 +2146,19 @@ test "sweep-panic: out-of-range options are clamped, not asserted" {
         try testing.expect(t.limit() >= 1 and t.limit() <= 4);
     }
 }
+
+test "sweep: gradient2 replaces an out-of-range tolerance and smoothing" {
+    var t = Throttle.init(.{ .max_in_flight = 200, .adaptive = .{ .initial_limit = 50, .rtt_tolerance = -1, .smoothing = -1 } });
+    defer t.deinit();
+    // A flat round trip must grow the estimate, as with the default values.
+    t.sample(10_000_000, 100, false);
+    try testing.expect(t.est_limit > 50);
+}
+
+test "sweep: a min_limit of 0 keeps the gradient2 estimate at 1 or more" {
+    var t = Throttle.init(.{ .max_in_flight = 8, .adaptive = .{ .initial_limit = 1, .min_limit = 0, .smoothing = 1, .queue_size = 0 } });
+    defer t.deinit();
+    t.sample(10_000_000, 8, false);
+    t.sample(500_000_000, 8, false);
+    try testing.expect(t.est_limit >= 1);
+}
