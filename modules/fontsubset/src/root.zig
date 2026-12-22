@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: MIT
 
-//! TrueType fonts (`glyf` outlines) read for embedding: the character map,
-//! advance widths and the metrics a document format needs, and a **subset**
-//! that holds only the glyphs used, renumbered from 0.
+//! OpenType fonts read for embedding, with TrueType (`glyf`) or PostScript
+//! (`CFF `) outlines: the character map, advance widths and the metrics a
+//! document format needs, and a **subset** that holds only the glyphs used,
+//! renumbered from 0.
 //!
 //! The order of use decides the new glyph ids, so a writer can emit text while
 //! it still collects glyphs: `GlyphSet.add` answers the id the glyph will have
 //! in the subset. The glyphs that composites are made of are added behind them
 //! by `subset`.
 //!
-//! The result is a font program for embedding (PDF `FontFile2`), not a font to
-//! install: it has no `cmap`, `name`, `OS/2`, `post` or layout tables.
+//! The result is a font program for embedding, not a font to install: it has
+//! no `cmap`, `name`, `OS/2`, `post` or layout tables. A TrueType subset is
+//! PDF's `FontFile2`; of a CFF one, the `CFF ` table (`Font.cff` of the
+//! subset parsed again) is a CID-keyed font for `FontFile3` /CIDFontType0C.
+//! `Options.cmap` makes a web font instead: with a `cmap` of the characters
+//! kept, `name`, `OS/2` and `post`.
 //! Every read is checked: a damaged or hostile font is an error, never a crash.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const cff = @import("cff.zig");
 
 pub const meta = .{
-    .doc = "TrueType (glyf) font reader and subsetter for embedding fonts in documents: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; typst's subsetter as the model, fontTools as the oracle",
+    .doc = "OpenType font reader and subsetter for embedding fonts in documents, TrueType (glyf) and CFF outlines: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; CFF subsets CID-keyed with their subroutines pruned and renumbered; optionally a cmap of the characters kept, for web fonts; typst's subsetter as the model, fontTools as the oracle",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -28,9 +34,9 @@ pub const meta = .{
 };
 
 pub const Error = error{
-    /// The bytes are not a TrueType font or collection.
+    /// The bytes are not an OpenType font or collection.
     NotAFont,
-    /// PostScript (CFF) outlines; only `glyf` outlines are read.
+    /// CFF2 outlines (a variable font's); `glyf` and CFF (version 1) are read.
     CffOutlines,
     /// A variable font: its glyphs depend on axes.
     VariableFont,
@@ -47,6 +53,9 @@ pub const SubsetError = Error || Allocator.Error || error{
     NoSuchGlyph,
     /// The font's OS/2 `fsType` forbids embedding or subsetting.
     EmbeddingForbidden,
+    /// A CFF glyph of the set is an accented one built by `seac`, which a
+    /// CID-keyed subset cannot express.
+    SeacGlyph,
 };
 
 /// What the font's OS/2 `fsType` allows.
@@ -79,10 +88,15 @@ const Cmap = struct {
     format: enum { segments, groups },
 };
 
-/// One face of a TrueType font. It points into the bytes it was parsed from,
+/// One face of an OpenType font. It points into the bytes it was parsed from,
 /// which must outlive it. All measures are in font units, `units_per_em` to
 /// the em; y goes up.
 pub const Font = struct {
+    /// What the glyphs are drawn with.
+    outlines: Outlines,
+    /// The `CFF ` table of a font with CFF outlines; of a subset, the font
+    /// program PDF embeds as `FontFile3` /CIDFontType0C.
+    cff: ?[]const u8,
     head: []const u8,
     hhea: []const u8,
     hmtx: []const u8,
@@ -93,6 +107,8 @@ pub const Font = struct {
     fpgm: ?[]const u8,
     prep: ?[]const u8,
     name_table: ?[]const u8,
+    os2: ?[]const u8,
+    post: ?[]const u8,
     cmap: ?Cmap,
     long_loca: bool,
     /// Entries of `hmtx` with an advance of their own.
@@ -116,52 +132,65 @@ pub const Font = struct {
     fixed_pitch: bool,
     embedding: Embedding,
 
+    pub const Outlines = enum { truetype, cff };
+
     /// Reads the face `index` of a collection, or a plain font with index 0.
     pub fn parse(data: []const u8, index: u32) Error!Font {
         const start = try faceOffset(data, index);
         const version = at(u32, data, start) catch return error.NotAFont;
         switch (version) {
-            0x00010000, tag("true") => {},
-            tag("OTTO") => return error.CffOutlines,
+            0x00010000, tag("true"), tag("OTTO") => {},
             else => return error.NotAFont,
         }
         const dir: Directory = .{ .data = data, .start = start + 12, .count = try at(u16, data, start + 4) };
         if (try dir.find("fvar") != null) return error.VariableFont;
-        if (try dir.find("glyf") == null and (try dir.find("CFF ") != null or try dir.find("CFF2") != null)) return error.CffOutlines;
+        const glyf = try dir.find("glyf");
+        const cff_table = if (glyf == null) try dir.find("CFF ") else null;
+        if (glyf == null and cff_table == null) return if (try dir.find("CFF2") != null) error.CffOutlines else error.MissingTable;
 
         const head = try dir.need("head");
         const hhea = try dir.need("hhea");
         const maxp = try dir.need("maxp");
         const hmtx = try dir.need("hmtx");
-        const loca = try dir.need("loca");
-        const glyf = try dir.need("glyf");
         if (head.len < 54 or hhea.len < 36) return error.Malformed;
         const glyph_count = try at(u16, maxp, 4);
         const upem = try at(u16, head, 18);
-        if (upem < 16 or upem > 16384) return error.Malformed;
-        const long_loca = switch (try at(i16, head, 50)) {
-            0 => false,
-            1 => true,
-            else => return error.Malformed,
-        };
-        const loca_need = (@as(usize, glyph_count) + 1) * @as(usize, if (long_loca) 4 else 2);
-        if (glyph_count == 0 or loca.len < loca_need) return error.Malformed;
+        if (upem < 16 or upem > 16384 or glyph_count == 0) return error.Malformed;
+        var loca: []const u8 = &.{};
+        var long_loca = false;
+        if (cff_table) |t| {
+            const c = try cff.Cff.parse(t);
+            if (c.charstrings.count < glyph_count) return error.Malformed;
+        } else {
+            loca = try dir.need("loca");
+            long_loca = switch (try at(i16, head, 50)) {
+                0 => false,
+                1 => true,
+                else => return error.Malformed,
+            };
+            const loca_need = (@as(usize, glyph_count) + 1) * @as(usize, if (long_loca) 4 else 2);
+            if (loca.len < loca_need) return error.Malformed;
+        }
         const metric_count = try at(u16, hhea, 34);
         if (metric_count == 0 or metric_count > glyph_count or hmtx.len < @as(usize, metric_count) * 4) return error.Malformed;
 
         const os2 = try dir.find("OS/2");
         const post = try dir.find("post");
         return .{
+            .outlines = if (cff_table == null) .truetype else .cff,
+            .cff = cff_table,
             .head = head,
             .hhea = hhea,
             .hmtx = hmtx,
             .maxp = maxp,
             .loca = loca,
-            .glyf = glyf,
+            .glyf = glyf orelse &.{},
             .cvt = try dir.find("cvt "),
             .fpgm = try dir.find("fpgm"),
             .prep = try dir.find("prep"),
             .name_table = try dir.find("name"),
+            .os2 = os2,
+            .post = post,
             .cmap = if (try dir.find("cmap")) |t| try pickCmap(t) else null,
             .long_loca = long_loca,
             .metric_count = metric_count,
@@ -283,23 +312,118 @@ pub const GlyphSet = struct {
 };
 
 pub const Options = struct {
-    /// Keep the instructions that fit outlines to a coarse pixel grid. Paper
-    /// and today's screens do without; a subset is then often half the size.
+    /// Keep the instructions that fit TrueType outlines to a coarse pixel
+    /// grid. Paper and today's screens do without; a subset is then often half
+    /// the size. CFF subsets keep their hints either way: they are small.
     hinting: bool = true,
     /// Subset although the font's `fsType` forbids it (the caller has a licence
     /// that says otherwise).
     ignore_embedding: bool = false,
+    /// Write a web font: a `cmap` of every character of the font's map whose
+    /// glyph is in the set (format 4, and format 12 when one lies beyond the
+    /// basic plane), and the `name`, `OS/2` and `post` (version 3, no glyph
+    /// names) a browser's font sanitizer asks for. Off for PDF, where text is
+    /// shown by glyph id (Identity-H) and those tables are dead weight.
+    cmap: bool = false,
 };
+
+/// A table of the subset.
+const Table = struct { name: *const [4]u8, data: []const u8 };
 
 /// A font with only the glyphs of `set` and the components they are made of;
 /// the caller frees it. Ids: first `set`'s, then the components in the order
-/// they were met.
+/// they were met. A CFF font becomes CID-keyed, CID = glyph id.
 pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Options) SubsetError![]u8 {
     if (!opts.ignore_embedding and !font.embedding.allowsSubset()) return error.EmbeddingForbidden;
     var all = try set.clone(gpa);
     defer all.deinit(gpa);
     for (all.order.items) |gid| if (gid >= font.glyph_count) return error.NoSuchGlyph;
 
+    var tables: std.ArrayList(Table) = .empty;
+    defer tables.deinit(gpa);
+    var glyf: std.ArrayList(u8) = .empty;
+    defer glyf.deinit(gpa);
+    var loca: []u8 = &.{};
+    defer gpa.free(loca);
+    var program: []u8 = &.{};
+    defer gpa.free(program);
+    var long_loca = false;
+    switch (font.outlines) {
+        .truetype => {
+            long_loca = try glyfSubset(gpa, font, &all, opts.hinting, &glyf, &loca);
+            try tables.appendSlice(gpa, &.{ .{ .name = "glyf", .data = glyf.items }, .{ .name = "loca", .data = loca } });
+            if (opts.hinting) for ([_]Table{
+                .{ .name = "cvt ", .data = font.cvt orelse &.{} },
+                .{ .name = "fpgm", .data = font.fpgm orelse &.{} },
+                .{ .name = "prep", .data = font.prep orelse &.{} },
+            }) |t| if (t.data.len > 0) try tables.append(gpa, t);
+        },
+        .cff => {
+            const c: cff.Cff = try .parse(font.cff.?);
+            program = try cff.subset(gpa, &c, all.order.items);
+            try tables.append(gpa, .{ .name = "CFF ", .data = program });
+        },
+    }
+    const order = all.order.items;
+
+    // the last advances, when equal, are written once
+    var metrics = order.len;
+    while (metrics > 1 and font.advance(order[metrics - 1]) == font.advance(order[metrics - 2])) metrics -= 1;
+    const hmtx = try gpa.alloc(u8, metrics * 4 + (order.len - metrics) * 2);
+    defer gpa.free(hmtx);
+    for (order, 0..) |old, n| {
+        const lsb = font.leftSideBearing(old);
+        if (n < metrics) {
+            put(u16, hmtx, n * 4, font.advance(old));
+            put(i16, hmtx, n * 4 + 2, lsb);
+        } else put(i16, hmtx, metrics * 4 + (n - metrics) * 2, lsb);
+    }
+
+    var new_head = font.head[0..54].*;
+    put(u32, &new_head, 8, 0); // the whole file's check sum, below
+    put(i16, &new_head, 50, @intFromBool(long_loca));
+    var new_hhea = font.hhea[0..36].*;
+    put(u16, &new_hhea, 34, @intCast(metrics));
+    const maxp = try gpa.dupe(u8, font.maxp);
+    defer gpa.free(maxp);
+    put(u16, maxp, 4, @intCast(order.len));
+    try tables.appendSlice(gpa, &.{
+        .{ .name = "head", .data = &new_head },
+        .{ .name = "hhea", .data = &new_hhea },
+        .{ .name = "hmtx", .data = hmtx },
+        .{ .name = "maxp", .data = maxp },
+    });
+
+    var cmap: std.ArrayList(u8) = .empty;
+    defer cmap.deinit(gpa);
+    var os2: []u8 = &.{};
+    defer gpa.free(os2);
+    var post: [32]u8 = @splat(0);
+    if (opts.cmap) {
+        const chars = try keptCharacters(gpa, font, set);
+        defer gpa.free(chars);
+        try writeCmap(gpa, &cmap, chars);
+        try tables.append(gpa, .{ .name = "cmap", .data = cmap.items });
+        if (font.name_table) |t| try tables.append(gpa, .{ .name = "name", .data = t });
+        if (font.os2) |t| {
+            os2 = try gpa.dupe(u8, t);
+            if (os2.len >= 68 and chars.len > 0) { // the first and the last character
+                put(u16, os2, 64, @intCast(@min(chars[0].cp, 0xffff)));
+                put(u16, os2, 66, @intCast(@min(chars[chars.len - 1].cp, 0xffff)));
+            }
+            try tables.append(gpa, .{ .name = "OS/2", .data = os2 });
+        }
+        // version 3: the header without glyph names
+        if (font.post) |t| @memcpy(post[0..@min(t.len, 32)], t[0..@min(t.len, 32)]);
+        put(u32, &post, 0, 0x00030000);
+        try tables.append(gpa, .{ .name = "post", .data = &post });
+    }
+    return writeFont(gpa, if (font.outlines == .cff) tag("OTTO") else 0x00010000, tables.items);
+}
+
+/// The outlines of `all`, which grows by the components of composites, and
+/// their offsets; answers whether the offsets are long.
+fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, glyf: *std.ArrayList(u8), loca_out: *[]u8) SubsetError!bool {
     // components may have components: the list grows while it is read
     var i: usize = 0;
     var raw_len: usize = 0;
@@ -316,73 +440,41 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         }
     }
     const order = all.order.items;
-
-    var glyf: std.ArrayList(u8) = .empty;
-    defer glyf.deinit(gpa);
     const ends = try gpa.alloc(u32, order.len + 1);
     defer gpa.free(ends);
     ends[0] = 0;
     try glyf.ensureTotalCapacity(gpa, raw_len + order.len);
     for (order, ends[1..]) |old, *end| {
-        try writeOutline(gpa, &glyf, try font.outline(old), &all, opts.hinting);
+        try writeOutline(gpa, glyf, try font.outline(old), all, hinting);
         if (glyf.items.len % 2 != 0) try glyf.append(gpa, 0);
         end.* = std.math.cast(u32, glyf.items.len) orelse return error.Malformed;
     }
     const long_loca = glyf.items.len > 2 * 0xffff;
     const loca = try gpa.alloc(u8, ends.len * @as(usize, if (long_loca) 4 else 2));
-    defer gpa.free(loca);
     for (ends, 0..) |end, n| {
         if (long_loca) put(u32, loca, n * 4, end) else put(u16, loca, n * 2, @intCast(end / 2));
     }
+    loca_out.* = loca;
+    return long_loca;
+}
 
-    // the last advances, when equal, are written once
-    var metrics = order.len;
-    while (metrics > 1 and font.advance(order[metrics - 1]) == font.advance(order[metrics - 2])) metrics -= 1;
-    const hmtx = try gpa.alloc(u8, metrics * 4 + (order.len - metrics) * 2);
-    defer gpa.free(hmtx);
-    for (order, 0..) |old, n| {
-        const lsb = font.leftSideBearing(old);
-        if (n < metrics) {
-            put(u16, hmtx, n * 4, font.advance(old));
-            put(i16, hmtx, n * 4 + 2, lsb);
-        } else put(i16, hmtx, metrics * 4 + (n - metrics) * 2, lsb);
-    }
-
-    const head = font.head[0..54].*;
-    var new_head = head;
-    put(u32, &new_head, 8, 0); // the whole file's check sum, below
-    put(i16, &new_head, 50, @intFromBool(long_loca));
-    var new_hhea = font.hhea[0..36].*;
-    put(u16, &new_hhea, 34, @intCast(metrics));
-    const maxp = try gpa.dupe(u8, font.maxp);
-    defer gpa.free(maxp);
-    put(u16, maxp, 4, @intCast(order.len));
-
-    const hint: bool = opts.hinting;
-    const tables = [_]struct { name: *const [4]u8, data: ?[]const u8 }{ // sorted by name
-        .{ .name = "cvt ", .data = if (hint) font.cvt else null },
-        .{ .name = "fpgm", .data = if (hint) font.fpgm else null },
-        .{ .name = "glyf", .data = glyf.items },
-        .{ .name = "head", .data = &new_head },
-        .{ .name = "hhea", .data = &new_hhea },
-        .{ .name = "hmtx", .data = hmtx },
-        .{ .name = "loca", .data = loca },
-        .{ .name = "maxp", .data = maxp },
-        .{ .name = "prep", .data = if (hint) font.prep else null },
-    };
-    var count: u16 = 0;
+/// A font file of `tables`, its directory sorted, its sums right.
+fn writeFont(gpa: Allocator, version: u32, tables: []Table) SubsetError![]u8 {
+    std.sort.pdq(Table, tables, {}, struct {
+        fn less(_: void, a: Table, b: Table) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.less);
+    const count: u16 = @intCast(tables.len);
     var size: usize = 12;
-    for (tables) |t| if (t.data) |d| {
-        count += 1;
-        size += 16 + std.mem.alignForward(usize, d.len, 4);
-    };
+    for (tables) |t| size += 16 + std.mem.alignForward(usize, t.data.len, 4);
     if (size > std.math.maxInt(u32)) return error.Malformed;
     const out = try gpa.alloc(u8, size);
     errdefer gpa.free(out);
     @memset(out, 0);
     const exp = std.math.log2_int(u16, count);
     const range = @as(u16, 16) << exp;
-    put(u32, out, 0, 0x00010000);
+    put(u32, out, 0, version);
     put(u16, out, 4, count);
     put(u16, out, 6, range);
     put(u16, out, 8, exp);
@@ -391,7 +483,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     var pos: usize = 12 + @as(usize, count) * 16;
     var head_at: usize = 0;
     for (tables) |t| {
-        const d = t.data orelse continue;
+        const d = t.data;
         @memcpy(out[pos..][0..d.len], d);
         if (std.mem.eql(u8, t.name, "head")) head_at = pos;
         const padded = std.mem.alignForward(usize, d.len, 4);
@@ -404,6 +496,164 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     }
     put(u32, out, head_at + 8, file_checksum -% checksum(out));
     return out;
+}
+
+/// A character of the subset's map and its glyph's new id.
+const Char = struct { cp: u21, gid: u16 };
+
+/// Every character of the font's map whose glyph `set` holds, in order. The
+/// map is read through `Font.glyph`, so it answers what a lookup answers.
+fn keptCharacters(gpa: Allocator, font: *const Font, set: *const GlyphSet) SubsetError![]Char {
+    var chars: std.ArrayList(Char) = .empty;
+    defer chars.deinit(gpa);
+    const map = font.cmap orelse return chars.toOwnedSlice(gpa);
+    switch (map.format) {
+        .segments => for (0..0x10000) |cp| {
+            const g = font.glyph(@intCast(cp)) orelse continue;
+            if (set.get(g)) |new| try chars.append(gpa, .{ .cp = @intCast(cp), .gid = new });
+        },
+        .groups => {
+            // each group's glyphs of the set, found in the set's sorted ids
+            const ids = try gpa.dupe(u16, set.glyphs());
+            defer gpa.free(ids);
+            std.sort.pdq(u16, ids, {}, std.sort.asc(u16));
+            const t = map.table;
+            const groups = try at(u32, t, 12);
+            if (groups > (t.len -| 16) / 12) return error.Malformed;
+            for (0..groups) |i| {
+                const first = try at(u32, t, 16 + i * 12);
+                const last = try at(u32, t, 20 + i * 12);
+                const g0 = try at(u32, t, 24 + i * 12);
+                if (last < first or first > 0x10ffff or g0 > 0xffff) continue;
+                const g_end = @min(@as(u64, g0) + (last - first), 0xffff);
+                const from = std.sort.lowerBound(u16, ids, @as(u16, @intCast(g0)), orderU16);
+                for (ids[from..]) |g| {
+                    if (g > g_end) break;
+                    const cp = @as(u64, first) + (g - g0);
+                    if (cp > 0x10ffff or font.glyph(@intCast(cp)) != g) continue;
+                    if (chars.items.len == 0x110000) return error.Malformed; // groups over each other
+                    try chars.append(gpa, .{ .cp = @intCast(cp), .gid = set.get(g).? });
+                }
+            }
+            std.sort.pdq(Char, chars.items, {}, struct {
+                fn less(_: void, a: Char, b: Char) bool {
+                    return a.cp < b.cp;
+                }
+            }.less);
+            // a character met in two groups is kept once
+            var n: usize = 0;
+            for (chars.items) |c| {
+                if (n > 0 and chars.items[n - 1].cp == c.cp) continue;
+                chars.items[n] = c;
+                n += 1;
+            }
+            chars.shrinkRetainingCapacity(n);
+        },
+    }
+    return chars.toOwnedSlice(gpa);
+}
+
+fn orderU16(key: u16, x: u16) std.math.Order {
+    return std.math.order(key, x);
+}
+
+/// A `cmap` of `chars` (sorted): format 4 for the basic plane, as platforms
+/// (0, 3) and (3, 1); format 12 for all planes, as (0, 4) and (3, 10), when a
+/// character lies beyond the basic plane or format 4 cannot hold them.
+fn writeCmap(gpa: Allocator, out: *std.ArrayList(u8), chars: []const Char) SubsetError!void {
+    // format 4: runs of characters whose glyphs follow them, one delta each
+    var four: std.ArrayList(u8) = .empty;
+    defer four.deinit(gpa);
+    var segments: std.ArrayList([3]u16) = .empty; // start, end, delta
+    defer segments.deinit(gpa);
+    var wide = false;
+    for (chars) |c| {
+        if (c.cp > 0xffff) {
+            wide = true;
+            continue;
+        }
+        const cp: u16 = @intCast(c.cp);
+        const delta = c.gid -% cp;
+        if (segments.items.len > 0) {
+            const s = &segments.items[segments.items.len - 1];
+            if (s[1] +% 1 == cp and s[1] != 0xffff and s[2] == delta) {
+                s[1] = cp;
+                continue;
+            }
+        }
+        try segments.append(gpa, .{ cp, cp, delta });
+    }
+    if (segments.items.len == 0 or segments.items[segments.items.len - 1][1] != 0xffff)
+        try segments.append(gpa, .{ 0xffff, 0xffff, 1 }); // the end, to glyph 0
+    const seg_count = segments.items.len;
+    const four_len = 16 + seg_count * 8;
+    const has_four = four_len <= 0xffff;
+    if (has_four) {
+        const n: u16 = @intCast(seg_count);
+        const exp = std.math.log2_int(u16, n);
+        const search: u16 = @as(u16, 2) << exp;
+        const t = try four.addManyAsSlice(gpa, four_len);
+        @memset(t, 0);
+        put(u16, t, 0, 4);
+        put(u16, t, 2, @intCast(four_len));
+        put(u16, t, 6, n * 2);
+        put(u16, t, 8, search);
+        put(u16, t, 10, exp);
+        put(u16, t, 12, n * 2 - search);
+        for (segments.items, 0..) |s, i| {
+            put(u16, t, 14 + i * 2, s[1]);
+            put(u16, t, 16 + seg_count * 2 + i * 2, s[0]);
+            put(u16, t, 16 + seg_count * 4 + i * 2, s[2]);
+        }
+    }
+
+    // format 12: runs of characters and glyphs that both go up by one
+    var twelve: std.ArrayList(u8) = .empty;
+    defer twelve.deinit(gpa);
+    if (wide or !has_four) {
+        try twelve.appendSlice(gpa, &(@as([16]u8, @splat(0))));
+        var groups: u32 = 0;
+        var prev: ?Char = null;
+        for (chars) |c| {
+            if (prev) |p| if (p.cp + 1 == c.cp and p.gid +% 1 == c.gid and p.gid != 0xffff) {
+                put(u32, twelve.items, twelve.items.len - 8, c.cp);
+                prev = c;
+                continue;
+            };
+            var g: [12]u8 = undefined;
+            put(u32, &g, 0, c.cp);
+            put(u32, &g, 4, c.cp);
+            put(u32, &g, 8, c.gid);
+            try twelve.appendSlice(gpa, &g);
+            groups += 1;
+            prev = c;
+        }
+        put(u16, twelve.items, 0, 12);
+        put(u32, twelve.items, 4, @intCast(twelve.items.len));
+        put(u32, twelve.items, 12, groups);
+    }
+
+    const records: u16 = 2 * (@as(u16, @intFromBool(has_four)) + @intFromBool(twelve.items.len > 0));
+    const four_at: u32 = 4 + @as(u32, records) * 8;
+    const twelve_at: u32 = four_at + @as(u32, @intCast(four.items.len));
+    var head: [4]u8 = undefined;
+    put(u16, &head, 0, 0);
+    put(u16, &head, 2, records);
+    try out.appendSlice(gpa, &head);
+    const all = [_]struct { u16, u16, bool, u32 }{
+        .{ 0, 3, true, four_at }, .{ 0, 4, false, twelve_at }, .{ 3, 1, true, four_at }, .{ 3, 10, false, twelve_at },
+    };
+    for (all) |r| {
+        const platform, const encoding, const is_four, const off = r;
+        if (if (is_four) !has_four else twelve.items.len == 0) continue;
+        var rec: [8]u8 = undefined;
+        put(u16, &rec, 0, platform);
+        put(u16, &rec, 2, encoding);
+        put(u32, &rec, 4, off);
+        try out.appendSlice(gpa, &rec);
+    }
+    try out.appendSlice(gpa, four.items);
+    try out.appendSlice(gpa, twelve.items);
 }
 
 /// What the 32-bit words of a whole font add up to.
@@ -656,6 +906,7 @@ const fixture = @embedFile("testdata/fixture.ttf");
 
 test {
     _ = @import("fuzz_test.zig");
+    _ = @import("cff.zig");
 }
 
 fn tableOf(data: []const u8, name: *const [4]u8) ![]const u8 {
@@ -696,8 +947,10 @@ test "the limits of a font's numbers" {
     try testing.expect(f.metric_count > 2);
     try testing.expectError(error.Malformed, parsePatched("maxp", 4, f.metric_count - 1));
     _ = try parsePatched("maxp", 4, f.metric_count);
-    // either of the PostScript tables names the reason
-    for ([_]*const [4]u8{ "CFF ", "CFF2" }) |name| try testing.expectError(error.CffOutlines, parseRecord("glyf", name, 0));
+    // CFF2 is refused by name; outlines of `glyf` read as CFF are damaged
+    try testing.expectError(error.CffOutlines, parseRecord("glyf", "CFF2", 0));
+    try testing.expectError(error.Malformed, parseRecord("glyf", "CFF ", 0));
+    try testing.expectError(error.MissingTable, parseRecord("glyf", "xxxx", 0));
     // the heights came with version 2 of OS/2
     const two = try parsePatched("OS/2", 0, 2);
     try testing.expectEqual(f.x_height.?, two.x_height.?);
@@ -1012,7 +1265,7 @@ test "what is not a TrueType font is refused by name" {
     const gpa = testing.allocator;
     try testing.expectError(error.NotAFont, Font.parse("", 0));
     try testing.expectError(error.NotAFont, Font.parse("wOFFxxxxxxxxxxxx", 0));
-    try testing.expectError(error.CffOutlines, Font.parse("OTTO\x00\x00\x00\x00\x00\x00\x00\x00", 0));
+    try testing.expectError(error.MissingTable, Font.parse("OTTO\x00\x00\x00\x00\x00\x00\x00\x00", 0));
     try testing.expectError(error.NoSuchFace, Font.parse(fixture, 1));
     try testing.expectError(error.MissingTable, Font.parse("\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 0));
     const bytes = try gpa.dupe(u8, fixture);
@@ -1124,4 +1377,265 @@ test "out of memory frees everything" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
+}
+
+// ── CFF outlines and the web font ───────────────────────────────────────────
+
+const fixture_cff = @embedFile("testdata/fixture_cff.otf");
+const fixture_cid = @embedFile("testdata/fixture_cid.otf");
+
+/// The glyphs of `text`, in its order.
+fn setOf(f: *const Font, text: []const u21) !GlyphSet {
+    var set: GlyphSet = try .init(testing.allocator);
+    errdefer set.deinit(testing.allocator);
+    for (text) |cp| _ = try set.add(testing.allocator, f.glyph(cp).?);
+    return set;
+}
+
+fn subsetText(bytes: []const u8, text: []const u21, opts: Options) ![]u8 {
+    const f: Font = try .parse(bytes, 0);
+    var set = try setOf(&f, text);
+    defer set.deinit(testing.allocator);
+    return subset(testing.allocator, &f, &set, opts);
+}
+
+/// The CFF of a font and its first font dict.
+fn cffOf(f: *const Font) !struct { cff.Cff, cff.Fd } {
+    const c: cff.Cff = try .parse(f.cff.?);
+    return .{ c, try c.fd(0) };
+}
+
+test "a font with CFF outlines is read" {
+    const f: Font = try .parse(fixture_cff, 0);
+    try testing.expectEqual(.cff, f.outlines);
+    try testing.expectEqual(10, f.glyph_count);
+    try testing.expectEqual(2048, f.units_per_em);
+    try testing.expectEqual(@as(?u16, 2), f.glyph('A'));
+    try testing.expectEqual(f.glyph('A'), f.glyph(0x391)); // two characters, one glyph
+    try testing.expectEqual(@as(?u16, 9), f.glyph(0x1f600));
+    try testing.expectEqual(440, f.advance(2));
+    try testing.expectEqual(0, f.glyf.len);
+    var buf: [63]u8 = undefined;
+    try testing.expectEqualStrings("FixtureCFF-Regular", f.postscriptName(&buf).?);
+    const c, const fd = try cffOf(&f);
+    try testing.expect(!c.cid);
+    try testing.expectEqual(1300, fd.subrs.count);
+    try testing.expectEqual(5, c.global.count);
+    try testing.expect(fd.matrix != null); // 1/2048, from the Top DICT
+    try testing.expectEqual(.truetype, (try Font.parse(fixture, 0)).outlines);
+    try testing.expectEqual(@as(?[]const u8, null), (try Font.parse(fixture, 0)).cff);
+}
+
+test "a CFF subset is CID-keyed, its subroutines the used ones, numbered anew" {
+    const got = try subsetText(fixture_cff, &.{ 'D', 'C', 'B', 'A' }, .{});
+    defer testing.allocator.free(got);
+    const s: Font = try .parse(got, 0);
+    try testing.expectEqual(5, s.glyph_count);
+    try testing.expectEqual(@as(?Cmap, null), s.cmap);
+    try testing.expectEqual(tag("OTTO"), try at(u32, got, 0));
+    try testing.expectEqual(file_checksum, checksum(got));
+    const c, const fd = try cffOf(&s);
+    try testing.expect(c.cid);
+    try testing.expectEqual(1, c.fdCount());
+    try testing.expectEqual(5, c.charstrings.count);
+    try testing.expectEqualStrings("FixtureCFF-Regular", c.name);
+    // local 3 and 700 of 1300 (bias 1131) are now 0 and 1 (bias 107)
+    try testing.expectEqual(2, fd.subrs.count);
+    try testing.expectEqualSlices(u8, &.{ 139, 189, 1, 239, 139, 21, 33, 10, 14 }, try c.charstrings.get(4)); // A
+    try testing.expectEqualSlices(u8, &.{ 32, 10, 189, 189, 5, 11 }, try fd.subrs.get(1));
+    // global 0 and 1 stay, 1 calls 0
+    try testing.expectEqual(2, c.global.count);
+    try testing.expectEqualSlices(u8, &.{ 32, 29, 11 }, try c.global.get(1));
+    // the Private DICT as it was, the matrix of the Top DICT in the font dict
+    const src_c, const src_fd = try cffOf(&(try Font.parse(fixture_cff, 0)));
+    try testing.expectEqualSlices(u8, src_fd.matrix.?, fd.matrix.?);
+    try testing.expectEqual(null, c.matrix);
+    try testing.expectEqualSlices(u8, src_c.bbox.?, c.bbox.?);
+    try testing.expect(std.mem.startsWith(u8, fd.private, src_fd.private[0 .. src_fd.private.len - 6]));
+    // CID = glyph id: charset format 2 from 1
+    for (0..5) |g| try testing.expectEqual(0, c.fdOf(@intCast(g)));
+}
+
+test "a call whose number another subroutine left keeps the local subroutines as they are" {
+    const src: Font = try .parse(fixture_cff, 0);
+    const got = try subsetText(fixture_cff, &.{ 'F', 'A' }, .{});
+    defer testing.allocator.free(got);
+    const s: Font = try .parse(got, 0);
+    const c, const fd = try cffOf(&s);
+    const src_c, const src_fd = try cffOf(&src);
+    try testing.expectEqual(1300, fd.subrs.count);
+    for (0..1300) |i| try testing.expectEqualSlices(u8, try src_fd.subrs.get(i), try fd.subrs.get(i));
+    try testing.expectEqualSlices(u8, try src_c.charstrings.get(src.glyph('F').?), try c.charstrings.get(1));
+    try testing.expectEqualSlices(u8, try src_c.charstrings.get(src.glyph('A').?), try c.charstrings.get(2));
+    try testing.expectEqual(0, c.global.count); // the globals are still pruned: none used
+}
+
+test "a glyph built by seac is refused when it is asked for, not when it is in the font" {
+    try testing.expectError(error.SeacGlyph, subsetText(fixture_cff, &.{0xc1}, .{}));
+    const got = try subsetText(fixture_cff, &.{ 'A', 0xb4 }, .{});
+    testing.allocator.free(got);
+}
+
+test "a CID-keyed subset keeps the font dicts in use, in their order" {
+    const src: Font = try .parse(fixture_cid, 0);
+    const src_c: cff.Cff = try .parse(src.cff.?);
+    // glyphs 9 (FD2), 4 (FD2), 5 (FD0); FD1 goes
+    const got = try subsetText(fixture_cid, &.{ 0x4e09, 0x4e04, 0x4e05 }, .{});
+    defer testing.allocator.free(got);
+    const s: Font = try .parse(got, 0);
+    const c: cff.Cff = try .parse(s.cff.?);
+    try testing.expectEqual(2, c.fdCount());
+    for ([_]u8{ 0, 1, 1, 0 }, 0..) |fd, g| try testing.expectEqual(fd, c.fdOf(@intCast(g)));
+    try testing.expectEqualSlices(u8, (try src_c.fd(2)).matrix.?, (try c.fd(1)).matrix.?);
+    try testing.expectEqual(null, (try c.fd(0)).matrix);
+    try testing.expectEqual(0, (try c.fd(1)).subrs.count);
+    // .notdef calls local 0, glyph 5 local 1, which calls global 0
+    try testing.expectEqual(2, (try c.fd(0)).subrs.count);
+    try testing.expectEqual(1, c.global.count);
+}
+
+test "a global subroutine's local calls are renumbered only for one font dict" {
+    // global 2 calls local 0 of the caller's font dict: glyph 8 is in FD0, 11 in FD1
+    const one = try subsetText(fixture_cid, &.{0x4e08}, .{});
+    defer testing.allocator.free(one);
+    const c1: cff.Cff = try .parse((try Font.parse(one, 0)).cff.?);
+    try testing.expectEqual(1, (try c1.fd(0)).subrs.count);
+    const two = try subsetText(fixture_cid, &.{ 0x4e08, 0x4e0b }, .{});
+    defer testing.allocator.free(two);
+    const c2: cff.Cff = try .parse((try Font.parse(two, 0)).cff.?);
+    try testing.expectEqual(3, (try c2.fd(0)).subrs.count);
+    try testing.expectEqual(2, (try c2.fd(1)).subrs.count);
+}
+
+test "a subset of a whole subset is the same file" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ fixture_cff, fixture_cid, fixture }, [_][]const u21{ &.{ 'B', 'F', 'D' }, &.{ 0x4e0b, 0x4e01, 0x4e08 }, &.{ 'A', 0x1fa } }) |bytes, text| {
+        for ([_]bool{ false, true }) |web| {
+            const once = try subsetText(bytes, text, .{ .cmap = web });
+            defer gpa.free(once);
+            const s: Font = try .parse(once, 0);
+            var all: GlyphSet = try .init(gpa);
+            defer all.deinit(gpa);
+            for (0..s.glyph_count) |g| _ = try all.add(gpa, @intCast(g));
+            const twice = try subset(gpa, &s, &all, .{ .cmap = web });
+            defer gpa.free(twice);
+            try testing.expectEqualSlices(u8, once, twice);
+        }
+    }
+}
+
+test "the web font: a map of the characters kept, name, OS/2 and post 3" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ fixture, fixture_cff }) |bytes| {
+        const f: Font = try .parse(bytes, 0);
+        for ([_][]const u21{ &.{ 'B', 'A', 0x1f600 }, &.{ 'B', 'A' } }) |text| {
+            var set = try setOf(&f, text);
+            defer set.deinit(gpa);
+            const got = try subset(gpa, &f, &set, .{ .cmap = true });
+            defer gpa.free(got);
+            const s: Font = try .parse(got, 0);
+            // every character of the source whose glyph was asked for, nothing else
+            var n: usize = 0;
+            for (0..0x110000) |cp| {
+                const want: ?u16 = if (f.glyph(@intCast(cp))) |g| set.get(g) else null;
+                try testing.expectEqual(want, s.glyph(@intCast(cp)));
+                n += @intFromBool(want != null);
+            }
+            try testing.expect(n >= text.len);
+            const wide = text.len == 3;
+            try testing.expectEqual(@as(@TypeOf(s.cmap.?.format), if (wide) .groups else .segments), s.cmap.?.format);
+            const cmap = try tableOf(got, "cmap");
+            try testing.expectEqual(@as(u16, if (wide) 4 else 2), try at(u16, cmap, 2));
+            try testing.expectEqualSlices(u8, f.name_table.?, s.name_table.?);
+            try testing.expectEqual(0x00030000, try at(u32, s.post.?, 0));
+            try testing.expectEqual(f.italic_angle, s.italic_angle);
+            try testing.expectEqual(32, s.post.?.len);
+            try testing.expectEqual(f.os2.?.len, s.os2.?.len);
+            try testing.expectEqual(@as(u16, 'A'), try at(u16, s.os2.?, 64));
+            try testing.expectEqual(@as(u16, if (wide) 0xffff else if (bytes.ptr == fixture.ptr) 'B' else 0x391), try at(u16, s.os2.?, 66));
+            try testing.expectEqualSlices(u8, f.os2.?[0..64], s.os2.?[0..64]);
+        }
+    }
+}
+
+test "a font without a map, OS/2 or post still gives a web font" {
+    const gpa = testing.allocator;
+    var f: Font = try .parse(fixture, 0);
+    f.cmap = null;
+    f.os2 = null;
+    f.post = null;
+    f.name_table = null;
+    var set: GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    _ = try set.add(gpa, 2);
+    const got = try subset(gpa, &f, &set, .{ .cmap = true });
+    defer gpa.free(got);
+    const s: Font = try .parse(got, 0);
+    try testing.expectEqual(@as(?u16, null), s.glyph('A'));
+    try testing.expectEqual(null, s.os2);
+    try testing.expectEqual(null, s.name_table);
+    try testing.expectEqual(0x00030000, try at(u32, s.post.?, 0));
+}
+
+test "characters the basic plane's format cannot hold go to format 12 alone" {
+    const gpa = testing.allocator;
+    // every other character: a segment each, more than 65 535 bytes of them
+    var chars: std.ArrayList(Char) = .empty;
+    defer chars.deinit(gpa);
+    for (0..9000) |i| try chars.append(gpa, .{ .cp = @intCast(i * 2), .gid = @intCast(1 + i % 7) });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try writeCmap(gpa, &out, chars.items);
+    try testing.expectEqual(2, try at(u16, out.items, 2));
+    const map = (try pickCmap(out.items)).?;
+    try testing.expectEqual(.groups, map.format);
+    var f: Font = try .parse(fixture, 0);
+    f.cmap = map;
+    f.glyph_count = 8;
+    for (chars.items) |c| try testing.expectEqual(@as(?u16, c.gid), f.glyph(c.cp));
+    try testing.expectEqual(@as(?u16, null), f.glyph(1));
+    // 8000 such segments still fit: format 4 and 12 (characters beyond the plane need it)
+    out.clearRetainingCapacity();
+    try writeCmap(gpa, &out, chars.items[0..8000]);
+    try testing.expectEqual(2, try at(u16, out.items, 2));
+    try testing.expectEqual(4, try at(u16, out.items, try at(u32, out.items, 8)));
+    // characters at the end of the plane, glyphs that wrap
+    out.clearRetainingCapacity();
+    try writeCmap(gpa, &out, &.{ .{ .cp = 0xfffe, .gid = 0xfffe }, .{ .cp = 0xffff, .gid = 0xffff }, .{ .cp = 0x10000, .gid = 0 }, .{ .cp = 0x10001, .gid = 1 } });
+    f.cmap = (try pickCmap(out.items)).?;
+    f.glyph_count = 0xffff;
+    try testing.expectEqual(@as(?u16, 0xfffe), f.glyph(0xfffe));
+    try testing.expectEqual(@as(?u16, null), f.glyph(0xffff)); // not below glyph_count
+    try testing.expectEqual(@as(?u16, 1), f.glyph(0x10001));
+    // one group across the end of the plane, a new one where the glyphs wrap
+    try testing.expectEqual(16 + 2 * 12, try at(u32, out.items, try at(u32, out.items, 16) + 4));
+}
+
+test "a damaged CFF font is refused" {
+    // every truncation
+    for (0..fixture_cff.len) |n| if (Font.parse(fixture_cff[0..n], 0)) |_| return error.TruncatedFontParsed else |_| {};
+    // fewer charstrings than glyphs
+    const bytes = try testing.allocator.dupe(u8, fixture_cid);
+    defer testing.allocator.free(bytes);
+    const maxp = @intFromPtr((try tableOf(fixture_cid, "maxp")).ptr) - @intFromPtr(fixture_cid.ptr);
+    put(u16, bytes, maxp + 4, 13);
+    try testing.expectError(error.Malformed, Font.parse(bytes, 0));
+    put(u16, bytes, maxp + 4, 12);
+    _ = try Font.parse(bytes, 0);
+}
+
+test "out of memory frees everything: CFF and the web font" {
+    const Run = struct {
+        fn run(gpa: Allocator, bytes: []const u8) !void {
+            const f: Font = try .parse(bytes, 0);
+            var set: GlyphSet = try .init(gpa);
+            defer set.deinit(gpa);
+            for ([_]u21{ 'D', 'B', 0x1f600, 0x4e08, 0x4e0b }) |cp| if (f.glyph(cp)) |g| {
+                _ = try set.add(gpa, g);
+            };
+            gpa.free(try subset(gpa, &f, &set, .{ .cmap = true }));
+        }
+    };
+    for ([_][]const u8{ fixture_cff, fixture_cid, fixture }) |bytes|
+        try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{bytes});
 }

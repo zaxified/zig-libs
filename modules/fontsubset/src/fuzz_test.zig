@@ -3,24 +3,35 @@
 //! Deterministic fuzz harness (`FONTSUBSET_FUZZ=<runs>[,<seed>]`, testkit's
 //! driver; harness name `fontsubset-damaged`).
 //!
-//! The fixture font with some bytes changed, some offsets and counts replaced
-//! by values at their limits, or its end cut off. Properties:
+//! One of the fixture fonts (TrueType, name-keyed CFF with 1300 subroutines,
+//! CID-keyed CFF with three font dicts) with some bytes changed, some offsets
+//! and counts replaced by values at their limits, or its end cut off; the
+//! subset made for PDF or as a web font. Properties:
 //!   - reading answers an `Error` or a font, never a crash;
 //!   - any character and any glyph id can be asked for;
 //!   - a subset is refused or is a font again: with every glyph asked for in
 //!     its place, its advance kept, its sums right, and no more outline bytes
-//!     than the source has (plus padding);
+//!     than the source has (plus padding; a CFF one at most twice the source's
+//!     and its new header); a CFF subset is CID-keyed and adds no glyphs;
+//!   - a web font maps each character asked for to the glyph's new id; a
+//!     subset for PDF has no map;
 //!   - a subset of the whole subset is the same file.
 
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
 const fs = @import("root.zig");
+const cff = @import("cff.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const fixture = @embedFile("testdata/fixture.ttf");
+const fixtures = [_][]const u8{
+    @embedFile("testdata/fixture.ttf"),
+    @embedFile("testdata/fixture_cff.otf"),
+    @embedFile("testdata/fixture_cid.otf"),
+};
+const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len);
 
-const Label = enum { refused, parsed, no_cmap, found, not_found, subset_refused, subset_made, components_added };
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -30,7 +41,10 @@ fn mark(comptime l: Label) void {
 }
 
 pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
-    var buf: [fixture.len]u8 = fixture.*;
+    const fixture = fixtures[src.index(fixtures.len)];
+    var whole: [longest]u8 = undefined;
+    const buf = whole[0..fixture.len];
+    @memcpy(buf, fixture);
     const edges = [_]u16{ 0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x20, 0x100 };
     for (0..src.index(6)) |_| {
         const off = src.index(buf.len - 1);
@@ -40,17 +54,18 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
             else => std.mem.writeInt(u16, buf[off & ~@as(usize, 1) ..][0..2], edges[src.index(edges.len)], .big),
         }
     }
-    const data: []const u8 = if (src.index(8) == 0) buf[0..src.index(buf.len)] else &buf;
+    const data: []const u8 = if (src.index(8) == 0) buf[0..src.index(buf.len)] else buf;
 
     const f = fs.Font.parse(data, 0) catch return mark(.refused);
     mark(.parsed);
+    if (f.outlines == .cff) mark(.cff_parsed);
     if (f.cmap == null) mark(.no_cmap);
     var name: [63]u8 = undefined;
     _ = f.postscriptName(&name);
 
     var set: fs.GlyphSet = try .init(gpa);
     defer set.deinit(gpa);
-    const near = [_]u21{ 0x20, 0x41, 0xc1, 0xbd, 0x1f9, 0x300, 0x410, 0x2200, 0x1f5ff, 0x10ffff };
+    const near = [_]u21{ 0x20, 0x41, 0xb4, 0xc1, 0xbd, 0x1f9, 0x300, 0x391, 0x410, 0x2200, 0x4e00, 0x1f5ff, 0x10ffff };
     for (0..src.index(12)) |_| {
         const cp: u21 = @intCast(@min(0x10ffff, @as(u32, near[src.index(near.len)]) + @as(u32, @intCast(src.index(12)))));
         if (f.glyph(cp)) |g| {
@@ -61,17 +76,34 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     }
     _ = f.advance(src.value(u16));
 
-    const opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0 };
+    const opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0, .cmap = src.index(3) == 0 };
     const out = fs.subset(gpa, &f, &set, opts) catch |err| switch (err) {
         error.OutOfMemory, error.NoSuchGlyph => return err,
+        error.SeacGlyph => return mark(.seac_refused),
         else => return mark(.subset_refused),
     };
     defer gpa.free(out);
     mark(.subset_made);
     const s = try fs.Font.parse(out, 0);
+    if (s.outlines != f.outlines) return error.OutlinesChanged;
     if (s.glyph_count < set.glyphs().len) return error.GlyphsLost;
     if (s.glyph_count > set.glyphs().len) mark(.components_added);
     if (s.glyf.len > f.glyf.len + s.glyph_count) return error.OutlinesGrew;
+    if (f.outlines == .cff) {
+        mark(.cff_subset_made);
+        if (s.glyph_count != set.glyphs().len) return error.CffGlyphsAdded;
+        if (s.cff.?.len > 2 * f.cff.?.len + 256) return error.OutlinesGrew;
+        const c: cff.Cff = try .parse(s.cff.?);
+        if (!c.cid or c.charstrings.count != s.glyph_count) return error.NotCidKeyed;
+    }
+    if (opts.cmap) {
+        mark(.web_font);
+        for (near) |base| for (0..12) |d| {
+            const cp: u21 = @intCast(@min(0x10ffff, @as(u32, base) + @as(u32, @intCast(d))));
+            const want = if (f.glyph(cp)) |g| set.get(g) else null;
+            if (want != s.glyph(cp)) return error.MapWrong;
+        };
+    } else if (s.cmap != null) return error.MapWithoutOption;
     for (set.glyphs(), 0..) |old, new| if (f.advance(old) != s.advance(@intCast(new))) return error.AdvanceChanged;
     var sum: u32 = 0;
     for (std.mem.bytesAsSlice([4]u8, out)) |w| sum +%= std.mem.readInt(u32, &w, .big);
@@ -97,9 +129,9 @@ test "fuzz driver: FONTSUBSET_FUZZ" {
     try fuzz_driver.runAll(.{.{ fuzzDamaged, .{ .prefix = "FONTSUBSET_FUZZ", .name = "fontsubset-damaged" } }});
 }
 
-test "fuzz harness: 2000 seeds reach every label" {
+test "fuzz harness: 3000 seeds reach every label" {
     counts = @splat(0);
-    for (0..2000) |seed| {
+    for (0..3000) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         fuzzDamaged(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
@@ -108,7 +140,7 @@ test "fuzz harness: 2000 seeds reach every label" {
         };
     }
     for (counts, 0..) |c, i| if (c == 0) {
-        std.debug.print("reach: label {t} never hit in 2000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        std.debug.print("reach: label {t} never hit in 3000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
         return error.HarnessDoesNotReach;
     };
 }
