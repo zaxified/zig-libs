@@ -907,7 +907,8 @@ test "the backslash escapes of an E'' string, as the server's lexer reads them" 
         .{ error.Syntax, "E'\\uD83D'" },              .{ error.Syntax, "E'\\uD83Dx'" },                .{ error.Syntax, "E'\\uD83D\\x41'" },
         .{ error.Syntax, "E'\\uDE00'" },              .{ error.Syntax, "E'\\uD83D\\uD83D'" },          .{ error.Syntax, "E'\\U00110000'" },
         .{ error.Syntax, "E'\\u0000'" },              .{ error.Syntax, "E'\\UFFFFFFFF'" },             .{ error.Syntax, "E'\\uD83D\\U0001F600'" },
-        .{ error.Syntax, "E'\\uDBFF\\uE000'" },       .{ error.Syntax, "E'\\uDBFF\\uDBFF'" },          .{ error.Syntax, "E'\\uD83D" },
+        .{ error.Syntax, "E'\\uDBFF\\uE000'" },       .{ error.Syntax, "E'\\uDC00'" },                 .{ error.Syntax, "E'\\uDFFF'" },
+        .{ error.Syntax, "E'\\uD83DxuDE00'" },        .{ error.Syntax, "E'\\uDBFF\\uDBFF'" },          .{ error.Syntax, "E'\\uD83D" },
         .{ error.Syntax, "E'\\uD83D\\" },             .{ error.Syntax, "E'\\x4" },                     .{ error.Syntax, "E'\\12" },
     };
     for (refused) |c| {

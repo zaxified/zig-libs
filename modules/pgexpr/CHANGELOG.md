@@ -11,7 +11,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   character after a backslash is itself (`\q` is `q`). Before, only `\\`, `\'`, `\n`, `\r`, `\t` were read and every
   other escape was `Unsupported`; those literals now evaluate. The server's errors are refusals: a zero byte or bytes
   that are no UTF-8 (22021) and `\u`/`\U` with too few digits (22025) are `InvalidLiteral`, a surrogate without its
-  other half, `\u0000` and a code point past U+10FFFF (42601) are `Syntax`. 11,338 vectors (PostgreSQL 17.12).
+  other half, `\u0000` and a code point past U+10FFFF (42601) are `Syntax`. 11,356 vectors (PostgreSQL 17.12).
 - **2026-12-22** — **FIX:** in the regular expressions of the entry below (not yet released), a bound with leading zeros
   (`a{0001}`) is read as PostgreSQL's `scannum` reads it (before: taken for the server's error), and a range ending with a
   collating element (`[a-[.z.]]`, valid on the server) is `Unsupported` instead of the server's error. Found by the delta

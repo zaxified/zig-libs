@@ -378,7 +378,7 @@ EDGES = [
     r"'' || E'\u017e\U0001F600'", r"E'\uD83D\uDE00' = E'\U0001F600'", r"E'\uD83D\U0000DE00' = E'\U0001F600'", r"E'\U0000D83D\uDE00' = E'\U0001F600'",
     r"E'\uD800\uDC00' = E'\U00010000'", r"E'\uD7FF\uE000' = E'\xed\x9f\xbf\xee\x80\x80'", r"E'\u00015' = E'\0015'", r"E'\uD83D'", r"E'\uD83Dx'",
     r"E'\uD83D\x41'", r"E'\uDE00'", r"E'\uD83D\uD83D'", r"E'\U00110000'", r"E'\u0000'", r"E'\UFFFFFFFF'", r"E'\uD83D\U0001F600'",
-    r"E'\uDBFF\uE000'", r"E'\u12'", r"E'\u'", r"E'\U0001F60'", r"E'\uD83D\u12'", r"E'\uD83D''x'", r"E'\b\f\r\t\v' = E'\010\014\015\011\013'",
+    r"E'\uDBFF\uE000'", r"E'\uDC00'", r"E'\uDFFF'", r"E'\uD83DxuDE00'", r"E'\u12'", r"E'\u'", r"E'\U0001F60'", r"E'\uD83D\u12'", r"E'\uD83D''x'", r"E'\b\f\r\t\v' = E'\010\014\015\011\013'",
     r"length(E'\b\f\n\r\t\v')", r"'' || E'\q\8\'\\'", r"'' || E'\ž'", r"t || E'\x41\u017e'", r"E'\x41' = 'A' AND t IS NULL", r"E'\v' = 'v'",
     r"E'\x41' || E'\xc5' || E'\xbe'", r"E'\1' = E'\x1'", r"E'\U0001f600' = E'\U0001F600'",
 ]
