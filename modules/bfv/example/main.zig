@@ -101,7 +101,7 @@ pub fn main() !void {
     // A raw product has THREE components and can no longer be multiplied
     // again or decrypted by an ordinary two-component path; relinearisation
     // folds it back to two using the key the customer supplied.
-    const ct_raw_product = engine.mul(&ct_usage, &ct_rate);
+    const ct_raw_product = try engine.mul(&ct_usage, &ct_rate);
     if (ct_raw_product.numComponents() != 3) return error.UnexpectedCiphertextShape;
     const ct_product = engine.relinearize(&ct_raw_product, &relin_key);
     if (ct_product.numComponents() != 2) return error.RelinearizationDidNotReduce;
@@ -117,7 +117,7 @@ pub fn main() !void {
     if (budget_after < budget_floor) {
         std.debug.print("depth exhausted — returning the depth-1 result only\n", .{});
     } else {
-        const ct_squared = engine.relinearize(&engine.mul(&ct_product, &ct_product), &relin_key);
+        const ct_squared = engine.relinearize(&try engine.mul(&ct_product, &ct_product), &relin_key);
         std.debug.print("depth 2 affordable: {d} bits left\n", .{
             engine.noiseBudget(&keys.sk, &ct_squared),
         });
