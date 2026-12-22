@@ -1765,6 +1765,15 @@ test "times and counts as large as they go saturate instead of overflowing" {
     try g.submit(id2, "c", 0);
     _ = try g.advance(top);
     try testing.expectEqual(@as(usize, 1), g.outbound().len);
+    // A tick's frame leaves over the same link: delay, jitter and reorder add up on the way out.
+    var h = try Fleet.init(testing.allocator, .{});
+    defer h.deinit();
+    var e3: Echo = .{ .tick_payload = "t" };
+    _ = try h.addNode(.{ .node = e3.node(), .link = link, .tick_period_ms = 1 });
+    _ = try h.advance(1);
+    try testing.expectEqual(@as(usize, 1), e3.ticks);
+    try testing.expectEqual(@as(usize, 0), h.outbound().len);
+    try testing.expectEqual(@as(?Time, 2), h.nextEventTime());
 }
 
 test "at the end of time a periodic signal and tick fire once and stop" {
@@ -1773,21 +1782,31 @@ test "at the end of time a periodic signal and tick fire once and stop" {
     defer f.deinit();
     var e: Echo = .{};
     _ = try f.addNode(.{ .node = e.node() });
-    var signal: Signal = .{ .driver = .{ .constant = .{ .value = 1 } }, .sinks = &.{}, .period_ms = 7, .start_ms = top };
+    var signal: Signal = .{ .driver = .{ .constant = .{ .value = 1 } }, .sinks = &.{}, .period_ms = 7, .start_ms = top - 3 };
     try f.addSignal(&signal);
     _ = try f.advance(top);
-    try testing.expectEqual(@as(u64, 1), signal.fires);
+    // At `top - 3`, then once more at the end of time itself.
+    try testing.expectEqual(@as(u64, 2), signal.fires);
     // A node that joins now: its first tick is due at the end of time, and it is the last.
     var e2: Echo = .{};
     _ = try f.addNode(.{ .node = e2.node(), .tick_period_ms = 5 });
     _ = try f.advance(top);
     try testing.expectEqual(@as(usize, 1), e2.ticks);
+    // A node with its own deadline, always overdue, submitted to at the end of time.
+    var due: Overdue = .{};
+    const id = try f.addNode(.{ .node = due.node() });
+    try f.submit(id, "x", top);
+    _ = try f.advance(top);
+    try testing.expectEqual(@as(usize, 0), due.ticks);
 }
 
 test "a pool that does not fit, a node or a frame that does not exist: no panic" {
     const huge = std.math.maxInt(usize);
     try testing.expectError(error.OutOfMemory, Fleet.init(testing.allocator, .{ .inflight_capacity = 3, .max_frame_len = huge / 2 }));
     try testing.expectError(error.OutOfMemory, Fleet.init(testing.allocator, .{ .inflight_capacity = huge, .max_frame_len = 1 }));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, Fleet.init(failing.allocator(), .{ .inflight_capacity = @as(usize, std.math.maxInt(u32)) + 1, .max_frame_len = 0 }));
+    try testing.expect(!failing.has_induced_failure);
     var f = try Fleet.init(testing.allocator, .{ .outbox_bytes = 16, .trace_bytes = 16 });
     defer f.deinit();
     try testing.expectEqual(NodeStats{}, f.stats(0));
@@ -1815,3 +1834,26 @@ test "submitStream: junk behind a good frame does not deliver the good frame twi
     try testing.expectEqualSlices(u8, &good, f.frameBytes(f.outbound()[0]));
     try testing.expectEqual(@as(usize, 9), f.frameBytes(f.outbound()[1]).len);
 }
+
+/// A node whose deadline is always now or earlier.
+const Overdue = struct {
+    ticks: usize = 0,
+
+    fn node(self: *Overdue) Node {
+        return .{ .ctx = self, .vtable = &.{ .deliver = deliverFn, .tick = tickFn, .nextDeadline = deadlineFn } };
+    }
+
+    fn deliverFn(_: *anyopaque, _: []const u8, _: []u8, _: Time) node_mod.NodeError!?[]const u8 {
+        return null;
+    }
+
+    fn tickFn(ctx: *anyopaque, _: []u8, _: Time) node_mod.NodeError!?[]const u8 {
+        const self: *Overdue = @ptrCast(@alignCast(ctx));
+        self.ticks += 1;
+        return null;
+    }
+
+    fn deadlineFn(_: *anyopaque, _: Time) ?Time {
+        return 0;
+    }
+};
