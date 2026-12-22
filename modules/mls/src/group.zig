@@ -4341,8 +4341,8 @@ fn commonAncestor(t: *const tree.RatchetTree, a: usize, b: usize) !usize {
     const n = t.nLeaves();
     var buf_a: [treemath.max_path_len]usize = undefined;
     var buf_b: [treemath.max_path_len]usize = undefined;
-    const pa = try treemath.direct_path(a * 2, n, &buf_a);
-    const pb = try treemath.direct_path(b * 2, n, &buf_b);
+    const pa = treemath.direct_path(a *| 2, n, &buf_a) catch return error.Malformed;
+    const pb = treemath.direct_path(b *| 2, n, &buf_b) catch return error.Malformed;
     for (pa) |x| {
         for (pb) |y| if (x == y) return x;
     }
@@ -4383,7 +4383,7 @@ fn derivePathSecretsUp(
     out: *std.ArrayList(treekem.PathSecretEntry),
 ) !void {
     var buf: [treemath.max_path_len]usize = undefined;
-    const dp = try treemath.direct_path(leaf * 2, t.nLeaves(), &buf);
+    const dp = treemath.direct_path(leaf *| 2, t.nLeaves(), &buf) catch return error.Malformed;
     var secret: [S.Nh]u8 = undefined;
     @memcpy(&secret, path_secret);
     var seen_start = false;

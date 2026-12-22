@@ -228,6 +228,7 @@ fn resolutionInto(
     excluded: []const u32,
     list: *std.ArrayList(usize),
 ) Error!void {
+    if (index >= t.nodes.len) return error.Malformed;
     if (t.nodes[index]) |node| {
         // Non-blank node: itself, then (parent nodes only) its unmerged
         // leaves — each a LEAF index on the wire, DOUBLED to the array/node
@@ -266,15 +267,20 @@ fn resolutionInto(
 /// span `[y - (2^level(y) - 1), y + (2^level(y) - 1)]` (RFC 9420 Appendix
 /// C's layout).
 pub fn inSubtree(x: usize, y: usize) bool {
-    const span = (@as(usize, 1) << @intCast(treemath.level(y))) - 1;
-    return x + span >= y and x <= y + span;
+    // `shl` gives 0 for a level of 64, and `-% 1` then spans every index.
+    const span = std.math.shl(usize, 1, treemath.level(y)) -% 1;
+    return x +| span >= y and x <= y +| span;
 }
 
 /// RFC 9420 §7.9's `original_sibling_tree_hash`: the tree hash of the
-/// subtree rooted at `s_index`, computed over a COPY of the tree in which
-/// every leaf in `exclude` (a `ParentNode.unmerged_leaves` list, LEAF
-/// indices) is blanked and removed from every remaining parent node's own
-/// `unmerged_leaves` — never a mutation of the live `t`.
+/// subtree rooted at `s_index` as if every leaf in `exclude` (a
+/// `ParentNode.unmerged_leaves` list, LEAF indices) were blank and absent
+/// from every remaining parent node's own `unmerged_leaves`.
+///
+/// The cost is the subtree's own hash (`treehash.treeHashExcluding`). It used
+/// to copy and scan the WHOLE tree for every parent node with unmerged
+/// leaves, which made `validateParentHashes` quadratic in a tree a stranger
+/// sends.
 fn originalSiblingTreeHash(
     comptime S: type,
     allocator: std.mem.Allocator,
@@ -293,48 +299,12 @@ fn originalSiblingTreeHash(
         }
     }
     if (!any_inside) return treehash.treeHash(S, allocator, t, s_index);
-
-    const scratch = try allocator.dupe(?tree.Node, t.nodes);
-    defer allocator.free(scratch);
-    var owned_lists: std.ArrayList([]u32) = .empty;
-    defer {
-        for (owned_lists.items) |l| allocator.free(l);
-        owned_lists.deinit(allocator);
-    }
-    for (exclude) |li| {
-        const idx = 2 * @as(usize, li);
-        if (idx < scratch.len) scratch[idx] = null;
-    }
-    var idx: usize = 1;
-    while (idx < scratch.len) : (idx += 2) {
-        const node = scratch[idx] orelse continue;
-        const p = switch (node) {
-            .parent => |p| p,
-            .leaf => continue,
-        };
-        var keep: usize = 0;
-        for (p.unmerged_leaves) |ul| {
-            if (std.mem.findScalar(u32, exclude, ul) == null) keep += 1;
-        }
-        if (keep == p.unmerged_leaves.len) continue;
-        const filtered = try allocator.alloc(u32, keep);
-        owned_lists.append(allocator, filtered) catch |e| {
-            allocator.free(filtered);
-            return e;
-        };
-        var w: usize = 0;
-        for (p.unmerged_leaves) |ul| {
-            if (std.mem.findScalar(u32, exclude, ul) == null) {
-                filtered[w] = ul;
-                w += 1;
-            }
-        }
-        var np = p;
-        np.unmerged_leaves = filtered;
-        scratch[idx] = .{ .parent = np };
-    }
-    const view = tree.RatchetTree{ .allocator = t.allocator, .nodes = scratch };
-    return treehash.treeHash(S, allocator, &view, s_index);
+    if (std.sort.isSorted(u32, exclude, {}, std.sort.asc(u32))) return treehash.treeHashExcluding(S, allocator, t, s_index, exclude);
+    // A tree built in memory rather than decoded may hold the list unsorted.
+    const sorted = try allocator.dupe(u32, exclude);
+    defer allocator.free(sorted);
+    std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
+    return treehash.treeHashExcluding(S, allocator, t, s_index, sorted);
 }
 
 /// `Hash(ParentHashInput)` for parent node `p` with copath child `s_index`,
@@ -361,6 +331,13 @@ fn parentHashRaw(
     try w.writeVector(ph);
     try w.writeVector(&orig);
     return S.hash(w.finish());
+}
+
+/// The node index of a leaf of `t`. Checked before the doubling, which wraps
+/// for a leaf index past half of `usize`.
+fn leafNodeIndex(t: *const tree.RatchetTree, leaf_index: usize) error{InvalidLeafIndex}!usize {
+    if (leaf_index >= t.nLeaves()) return error.InvalidLeafIndex;
+    return 2 * leaf_index;
 }
 
 /// The next NON-BLANK parent node above `index`, plus that node's copath
@@ -393,7 +370,7 @@ fn nextNonBlankAncestor(t: *const tree.RatchetTree, index: usize) ?FilteredLink 
     while (prev != r) {
         const q = treemath.parent(prev, n_leaves) orelse return null;
         const sib = treemath.sibling(prev, n_leaves) orelse return null;
-        if (t.nodes[q] != null) return .{ .p = q, .s = sib };
+        if (q < t.nodes.len and t.nodes[q] != null) return .{ .p = q, .s = sib };
         prev = q;
     }
     return null;
@@ -579,10 +556,16 @@ pub fn validateParentHashes(comptime S: type, allocator: std.mem.Allocator, t: *
             const expected = try parentHashRaw(S, allocator, t, p, s_idx, p.parent_hash);
             const res_c = try resolution(allocator, t, c_idx);
             defer allocator.free(res_c);
-            for (res_c, 0..) |d_idx, di| {
+            // `resolution(C)` minus `P.unmerged_leaves ∩ subtree(C)`, when that
+            // is exactly one node: the only candidate for D. Computed once per
+            // side, and only when some field matches at all — a hostile tree
+            // can repeat one parent hash in every leaf.
+            var gap: ??usize = null;
+            for (res_c) |d_idx| {
                 const d_ph = parentHashField(t, d_idx) orelse continue;
                 if (!std.mem.eql(u8, d_ph, &expected)) continue;
-                if (!try unmergedMatchesResolution(allocator, p.unmerged_leaves, c_idx, res_c, di)) continue;
+                if (gap == null) gap = @as(?usize, try resolutionGap(allocator, p.unmerged_leaves, c_idx, res_c));
+                if (gap.? != d_idx) continue;
                 matches += 1;
             }
         }
@@ -591,31 +574,30 @@ pub fn validateParentHashes(comptime S: type, allocator: std.mem.Allocator, t: *
 }
 
 /// The third §7.9.2 link criterion: `P.unmerged_leaves ∩ subtree(C)` (leaf
-/// indices doubled to node indices) equals `resolution(C)` with the entry
-/// at `d_pos` removed — i.e. everything the sender encrypted to besides D
-/// was an unmerged leaf of P, so nothing else could hold P's secret.
-fn unmergedMatchesResolution(
+/// indices doubled to node indices) equals `resolution(C)` with D removed —
+/// i.e. everything the sender encrypted to besides D was an unmerged leaf of
+/// P, so nothing else could hold P's secret. Returns the one entry of
+/// `resolution(C)` for which that holds, or `null` when there is none.
+fn resolutionGap(
     allocator: std.mem.Allocator,
     unmerged: []const u32,
     c_idx: usize,
     res_c: []const usize,
-    d_pos: usize,
-) Error!bool {
+) Error!?usize {
     var lhs: std.ArrayList(usize) = .empty;
     defer lhs.deinit(allocator);
     for (unmerged) |li| {
         const n = 2 * @as(usize, li);
         if (inSubtree(n, c_idx)) try lhs.append(allocator, n);
     }
-    if (lhs.items.len != res_c.len - 1) return false;
-    var rhs: std.ArrayList(usize) = .empty;
-    defer rhs.deinit(allocator);
-    for (res_c, 0..) |n, i| {
-        if (i != d_pos) try rhs.append(allocator, n);
-    }
+    if (res_c.len != lhs.items.len + 1) return null;
+    const rhs = try allocator.dupe(usize, res_c);
+    defer allocator.free(rhs);
     std.mem.sort(usize, lhs.items, {}, std.sort.asc(usize));
-    std.mem.sort(usize, rhs.items, {}, std.sort.asc(usize));
-    return std.mem.eql(usize, lhs.items, rhs.items);
+    std.mem.sort(usize, rhs, {}, std.sort.asc(usize));
+    const at = std.mem.findDiff(usize, lhs.items, rhs) orelse return null;
+    if (!std.mem.eql(usize, lhs.items[at..], rhs[at + 1 ..])) return null;
+    return rhs[at];
 }
 
 // ── Fable core #4/#5: UpdatePath processing (RFC 9420 §7.4-§7.6) ─────────
@@ -712,8 +694,6 @@ fn processUpdatePathBody(
     group_context: []const u8,
     added_this_commit: []const u32,
 ) Error!ProcessedUpdatePath {
-    const sender_node = 2 * sender_leaf_index;
-    const receiver_node = 2 * receiver.leaf_index;
     // A receiver whose own leaf the SAME Commit removed can land past the end
     // here — §7.7 truncates the trailing blanks that removal creates, and if
     // the removed leaf was the highest occupied one the array shrinks below
@@ -722,7 +702,8 @@ fn processUpdatePathBody(
     // gets this far, because a removed member has no path secret to decrypt
     // regardless of whether its index still fits. What is left for this line
     // is a leaf index that was never in this tree.
-    if (sender_node >= t.nodes.len or receiver_node >= t.nodes.len) return error.InvalidLeafIndex;
+    const sender_node = try leafNodeIndex(t, sender_leaf_index);
+    const receiver_node = try leafNodeIndex(t, receiver.leaf_index);
 
     // §7.6: UpdatePath.nodes mirrors the sender's filtered direct path,
     // leaf-to-root, one entry per surviving direct-path node.
@@ -882,8 +863,7 @@ pub fn applyUpdatePath(
 ) Error!void {
     // Step 3's parent hashes are the suite's hash (`S`), not a fixed SHA-256:
     // a SHA-384/SHA-512 suite would reject every genuine path otherwise.
-    const sender_node = 2 * sender_leaf_index;
-    if (sender_node >= t.nodes.len) return error.InvalidLeafIndex;
+    const sender_node = try leafNodeIndex(t, sender_leaf_index);
     if (update_path.leaf_node.leaf_node_source != .commit) return error.Malformed;
     const leaf_claimed_ph = update_path.leaf_node.parent_hash orelse return error.Malformed;
 
@@ -1112,8 +1092,7 @@ fn stageUpdatePathBody(
     params: StageParams(S),
     out: *Staged(S),
 ) !void {
-    const sender_node = 2 * sender_leaf_index;
-    if (sender_node >= t.nodes.len) return error.InvalidLeafIndex;
+    const sender_node = try leafNodeIndex(t, sender_leaf_index);
 
     // The §4.1.2 filter, computed BEFORE the direct path is blanked. Copath
     // subtrees are disjoint from the direct path, so blanking cannot change
@@ -1366,6 +1345,147 @@ fn dupLeafNodeLists(gpa: std.mem.Allocator, l: tree.LeafNode) Error!tree.LeafNod
         .x509 => |certs| .{ .x509 = try gpa.dupe([]const u8, certs) },
     };
     return out;
+}
+
+// ── tests ─────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+const TestSuite = @import("suite.zig").default;
+
+fn testLeaf(source: tree.LeafNodeSource, parent_hash: ?[]const u8) tree.LeafNode {
+    return .{
+        .encryption_key = "e",
+        .signature_key = "s",
+        .credential = .{ .basic = "c" },
+        .capabilities = .{ .versions = &.{}, .cipher_suites = &.{}, .extensions = &.{}, .proposals = &.{}, .credentials = &.{} },
+        .leaf_node_source = source,
+        .lifetime = if (source == .key_package) .{ .not_before = 0, .not_after = 1 } else null,
+        .parent_hash = parent_hash,
+        .extensions = &.{},
+        .signature = &.{},
+    };
+}
+
+test "no-panic sweep: node and leaf indices outside the tree are errors in every tree function" {
+    const gpa = testing.allocator;
+    const max = std.math.maxInt(usize);
+    var nodes = [_]?tree.Node{ .{ .leaf = testLeaf(.key_package, null) }, null, .{ .leaf = testLeaf(.key_package, null) } };
+    var t: tree.RatchetTree = .{ .allocator = gpa, .nodes = &nodes };
+    for ([_]usize{ 3, 4, max - 1, max }) |i| {
+        try testing.expectError(error.Malformed, resolution(gpa, &t, i));
+        try testing.expectError(error.Malformed, filteredDirectPath(gpa, &t, i));
+        try testing.expectError(error.Malformed, parentHash(TestSuite, gpa, &t, i));
+    }
+    try testing.expect(inSubtree(max, max) and inSubtree(0, max));
+    try testing.expect(inSubtree(max - 1, max - 1) and !inSubtree(0, max - 1));
+    try testing.expect(inSubtree(2, 1) and !inSubtree(3, 1));
+
+    // `2 * leaf` wraps to a node that exists.
+    const huge = (1 << 63) + 1;
+    const path: UpdatePath = .{ .leaf_node = testLeaf(.commit, ""), .nodes = &.{} };
+    try testing.expectError(error.InvalidLeafIndex, applyUpdatePath(TestSuite, gpa, &t, huge, path));
+    for ([_][2]usize{ .{ 0, huge }, .{ huge, 0 }, .{ 0, 2 }, .{ 2, 0 } }) |rs| {
+        try testing.expectError(error.InvalidLeafIndex, processUpdatePath(TestSuite, gpa, &t, .{
+            .leaf_index = rs[0],
+            .encryption_priv = "",
+            .known_path_secrets = &.{},
+        }, rs[1], path, "", &.{}));
+    }
+    // An array that ends before the path does (a hand-built tree).
+    const cut: tree.RatchetTree = .{ .allocator = gpa, .nodes = nodes[0..1] };
+    try testing.expectError(error.Malformed, parentHash(TestSuite, gpa, &cut, 0));
+    var five = [_]?tree.Node{ nodes[0], null, null, null, nodes[2] };
+    const odd: tree.RatchetTree = .{ .allocator = gpa, .nodes = &five };
+    try testing.expectError(error.Malformed, parentHash(TestSuite, gpa, &odd, 4));
+}
+
+test "no-panic sweep: one parent hash costs its sibling subtree, not a copy of the tree" {
+    const gpa = testing.allocator;
+    const n_leaves = 1024;
+    const nodes = try gpa.alloc(?tree.Node, 2 * n_leaves - 1);
+    defer gpa.free(nodes);
+    for (nodes, 0..) |*slot, i| slot.* = if (i % 2 == 0) .{ .leaf = testLeaf(.key_package, null) } else null;
+    // Leaf 1 is unmerged at node 1, so the original hash of node 2 is that of
+    // a blank leaf.
+    nodes[1] = .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = &.{1} } };
+    const t: tree.RatchetTree = .{ .allocator = gpa, .nodes = nodes };
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    const got = try parentHash(TestSuite, counting.allocator(), &t, 0);
+    try testing.expect(counting.allocated_bytes < 4096);
+
+    nodes[2] = null;
+    const blanked = try treehash.treeHash(TestSuite, gpa, &t, 2);
+    var want: [1 + 1 + 1 + 1 + blanked.len]u8 = undefined;
+    want[0..4].* = .{ 1, 'k', 0, blanked.len };
+    want[4..].* = blanked;
+    try testing.expectEqualSlices(u8, &TestSuite.hash(&want), &got);
+
+    // An unsorted list, which only an in-memory tree can hold, counts the same.
+    for (0..4) |i| nodes[2 * i] = .{ .leaf = testLeaf(.key_package, null) };
+    nodes[1] = null;
+    nodes[3] = .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = &.{ 2, 3 } } };
+    const sorted = try parentHash(TestSuite, gpa, &t, 0);
+    nodes[3] = .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = &.{ 3, 2 } } };
+    const unsorted = try parentHash(TestSuite, gpa, &t, 0);
+    try testing.expectEqualSlices(u8, &sorted, &unsorted);
+}
+
+test "no-panic sweep: §7.9.2 over a tree whose leaves all carry the matching parent hash" {
+    const gpa = testing.allocator;
+    const half = 512;
+    const nodes = try gpa.alloc(?tree.Node, 4 * half - 1);
+    defer gpa.free(nodes);
+    // The root lists every leaf on its left except leaf 7; everything between
+    // is blank, so resolution(left) is all of those leaves.
+    const unmerged = try gpa.alloc(u32, half - 1);
+    defer gpa.free(unmerged);
+    for (unmerged, 0..) |*u, i| u.* = @intCast(if (i < 7) i else i + 1);
+    for (nodes, 0..) |*slot, i| slot.* = if (i % 2 == 0) .{ .leaf = testLeaf(.key_package, null) } else null;
+    const root = 2 * half - 1;
+    nodes[root] = .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = unmerged } };
+    const t: tree.RatchetTree = .{ .allocator = gpa, .nodes = nodes };
+    const ph = try parentHash(TestSuite, gpa, &t, 0);
+    for (0..half) |i| nodes[2 * i] = .{ .leaf = testLeaf(.commit, &ph) };
+
+    // Exactly one of them, leaf 7, is the D of §7.9.2: the tree is valid, and
+    // the per-leaf set comparison ran once and not 512 times.
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    try validateParentHashes(TestSuite, counting.allocator(), &t);
+    try testing.expect(counting.allocated_bytes < 2_000_000);
+
+    // Leaf 7 without the hash: nobody is D.
+    nodes[14] = .{ .leaf = testLeaf(.key_package, null) };
+    try testing.expectError(error.Malformed, validateParentHashes(TestSuite, gpa, &t));
+    // Two leaves the root does not list: no single D either.
+    nodes[14] = .{ .leaf = testLeaf(.commit, &ph) };
+    nodes[root].?.parent.unmerged_leaves = unmerged[1..];
+    try testing.expectError(error.Malformed, validateParentHashes(TestSuite, gpa, &t));
+    // As many entries as there should be, but one of them twice.
+    nodes[root].?.parent.unmerged_leaves = unmerged;
+    unmerged[half - 2] = 100;
+    try testing.expectError(error.Malformed, validateParentHashes(TestSuite, gpa, &t));
+}
+
+test "§7.9.2: the unmerged leaves are compared as a set, whatever their order in an in-memory tree" {
+    const gpa = testing.allocator;
+    var nodes: [15]?tree.Node = @splat(null);
+    for (0..8) |i| nodes[2 * i] = .{ .leaf = testLeaf(.key_package, null) };
+    nodes[2] = null;
+    const P = struct {
+        fn node(parent_hash: []const u8, unmerged: []const u32) tree.Node {
+            return .{ .parent = .{ .encryption_key = "k", .parent_hash = parent_hash, .unmerged_leaves = unmerged } };
+        }
+    };
+    const t: tree.RatchetTree = .{ .allocator = gpa, .nodes = &nodes };
+    // Leaf 0 committed over node 3 and the root; leaves 2 and 3 joined later.
+    for ([_][]const u32{ &.{ 2, 3 }, &.{ 3, 2 } }) |unmerged| {
+        nodes[7] = P.node("", unmerged);
+        const root_hash = try parentHash(TestSuite, gpa, &t, 3);
+        nodes[3] = P.node(&root_hash, unmerged);
+        const inner_hash = try parentHash(TestSuite, gpa, &t, 0);
+        nodes[0] = .{ .leaf = testLeaf(.commit, &inner_hash) };
+        try validateParentHashes(TestSuite, gpa, &t);
+    }
 }
 
 test {

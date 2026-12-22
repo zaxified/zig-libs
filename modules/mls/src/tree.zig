@@ -616,11 +616,17 @@ pub const RatchetTree = struct {
         }
         while (!sub.atEnd()) {
             if (try sub.readPresence()) {
-                try list.append(allocator, try Node.decode(allocator, &sub));
+                // Room first, so a decoded node always has an owner.
+                try list.ensureUnusedCapacity(allocator, 1);
+                list.appendAssumeCapacity(try Node.decode(allocator, &sub));
             } else {
                 try list.append(allocator, null);
             }
         }
+        // §12.4.3.3: "The receiver MUST check that the last node in
+        // ratchet_tree is non-blank" — which also refuses the empty vector:
+        // no group has a tree of zero nodes.
+        if (list.items.len == 0 or list.items[list.items.len - 1] == null) return error.Malformed;
         const target = paddedWidth(list.items.len);
         while (list.items.len < target) try list.append(allocator, null);
         var t: RatchetTree = .{ .allocator = allocator, .nodes = try list.toOwnedSlice(allocator) };
@@ -644,6 +650,14 @@ pub const RatchetTree = struct {
     /// credential or leaf signature has been looked at — a remote panic in
     /// safe builds, and in ReleaseFast a wild read whose result decides
     /// whether the tree is accepted.
+    ///
+    /// §12.4.3.1's two bullets about the entries are checked here too: each
+    /// "represents a non-blank leaf node that is a descendant of the parent
+    /// node", and "every non-blank intermediate node between the leaf node and
+    /// the parent node contains the entry for the leaf node in its own
+    /// unmerged_leaves". A blank leaf in a list would sit in every resolution
+    /// above it with no key to encrypt to, so every Commit whose path reaches
+    /// it would fail.
     pub fn validateUnmergedLeaves(self: RatchetTree) !void {
         const n_leaves = self.nLeaves();
         for (self.nodes) |maybe| {
@@ -664,6 +678,46 @@ pub const RatchetTree = struct {
                 prev = li;
             }
         }
+        // A second pass: it searches OTHER nodes' lists, all known to be
+        // ascending only now.
+        for (self.nodes, 0..) |maybe, idx| {
+            const node = maybe orelse continue;
+            const p = switch (node) {
+                .parent => |pn| pn,
+                .leaf => continue,
+            };
+            for (p.unmerged_leaves) |li| {
+                var at = 2 * @as(usize, li);
+                if (self.nodes[at] == null) return error.Malformed;
+                while (true) {
+                    // Null at the root: `idx` is not above this leaf.
+                    at = treemath.parent(at, n_leaves) orelse return error.Malformed;
+                    if (at == idx) break;
+                    if (at >= self.nodes.len) continue;
+                    switch (self.nodes[at] orelse continue) {
+                        .parent => |between| if (!containsAscending(between.unmerged_leaves, li)) return error.Malformed,
+                        .leaf => return error.Malformed,
+                    }
+                }
+            }
+        }
+    }
+
+    fn containsAscending(list: []const u32, li: u32) bool {
+        return std.sort.binarySearch(u32, list, li, struct {
+            fn order(want: u32, have: u32) std.math.Order {
+                return std.math.order(want, have);
+            }
+        }.order) != null;
+    }
+
+    /// `treemath.direct_path` of a leaf inside this tree, in this file's
+    /// error names.
+    fn directPath(leaf_node: usize, n_leaves: usize, buf: []usize) error{ BufferTooShort, InvalidLeafIndex }![]usize {
+        return treemath.direct_path(leaf_node, n_leaves, buf) catch |e| switch (e) {
+            error.BufferTooShort => error.BufferTooShort,
+            error.InvalidNodeIndex => error.InvalidLeafIndex,
+        };
     }
 
     /// The mirror of `decode`: trims trailing blanks (RFC 9420 §12.4.3.3:
@@ -775,7 +829,7 @@ pub const RatchetTree = struct {
         self.nodes[li * 2] = .{ .leaf = leaf };
 
         var path_buf: [treemath.max_path_len]usize = undefined;
-        const path = try treemath.direct_path(li * 2, n_leaves, &path_buf);
+        const path = try directPath(li * 2, n_leaves, &path_buf);
         for (path) |idx| {
             if (self.nodes[idx]) |node| switch (node) {
                 .parent => |p| {
@@ -792,13 +846,13 @@ pub const RatchetTree = struct {
     /// RFC 9420 §12.1.2 Update proposal application: replace the sender's
     /// `LeafNode`, blank the direct path. Takes ownership of `new_leaf`.
     pub fn updateLeaf(self: *RatchetTree, sender_index: usize, new_leaf: LeafNode) !void {
+        if (sender_index >= self.nLeaves()) return error.InvalidLeafIndex;
         const li = sender_index * 2;
-        if (li >= self.nodes.len) return error.InvalidLeafIndex;
         self.blank(li);
         self.nodes[li] = .{ .leaf = new_leaf };
         const n_leaves = self.nLeaves();
         var path_buf: [treemath.max_path_len]usize = undefined;
-        const path = try treemath.direct_path(li, n_leaves, &path_buf);
+        const path = try directPath(li, n_leaves, &path_buf);
         for (path) |idx| self.blank(idx);
     }
 
@@ -812,12 +866,12 @@ pub const RatchetTree = struct {
     /// blank the removed leaf and its direct path, then repeatedly drop
     /// the tree's right subtree while it holds no non-blank leaf.
     pub fn removeLeaf(self: *RatchetTree, removed_index: usize) !void {
+        if (removed_index >= self.nLeaves()) return error.InvalidLeafIndex;
         const li = removed_index * 2;
-        if (li >= self.nodes.len) return error.InvalidLeafIndex;
         self.blank(li);
         var n_leaves = self.nLeaves();
         var path_buf: [treemath.max_path_len]usize = undefined;
-        const path = try treemath.direct_path(li, n_leaves, &path_buf);
+        const path = try directPath(li, n_leaves, &path_buf);
         for (path) |idx| self.blank(idx);
 
         while (n_leaves > 1) {
@@ -830,15 +884,17 @@ pub const RatchetTree = struct {
             // `n_leaves`-leaf tree always has exactly `n_leaves/2` leaves,
             // so its width is `2*left_idx + 1` (`node_width(n_leaves/2)`,
             // which for power-of-two `n_leaves` equals `2*left_idx+1`
-            // algebraically: `left_idx = n_leaves/2 - 1`). `right_subtree`
+            // algebraically: `left_idx = n_leaves/2 - 1`). The right subtree
             // starts one slot after the ROOT (`root_idx`, at index
             // `2*left_idx+1`), i.e. at `2*left_idx+2`.
-            const right_subtree = self.nodes[2 * left_idx + 2 ..];
-            if (hasNonBlankLeaf(right_subtree)) break;
-            for (right_subtree) |m| if (m) |n| n.deinit(self.allocator);
+            const right_start = 2 * left_idx + 2;
+            if (hasNonBlankLeaf(self.nodes[right_start..])) break;
+            // `blank`, not a bare `deinit`: the realloc below can fail, and
+            // the caller's `deinit` must then find these slots empty.
+            for (right_start..self.nodes.len) |idx| self.blank(idx);
             // ⭐ The current ROOT (index `2*left_idx+1`) is dropped by the
             // realloc too — it sits between the left subtree and
-            // `right_subtree`, so the loop above steps over it. On the FIRST
+            // the right one, so the loop above steps over it. On the FIRST
             // iteration it is already blank, because the removed leaf's
             // direct path ends at the root; on a LATER one the node being
             // dropped need never have been on that path, and its
@@ -1028,6 +1084,8 @@ test "§7.1: a peer-supplied unmerged leaf index outside the tree is refused at 
     try std.testing.expectError(error.Malformed, RatchetTree.decode(gpa, &r2));
 
     // A well-formed tree with an in-range, ascending list still decodes.
+    // (The leaf an entry names is non-blank, §12.4.3.1, and so is the last
+    // node of the vector, §12.4.3.3.)
     var body3: [512]u8 = undefined;
     var bw3 = codec.Writer.init(&body3);
     try bw3.writePresence(false);
@@ -1036,7 +1094,8 @@ test "§7.1: a peer-supplied unmerged leaf index outside the tree is refused at 
     try bw3.writeVector(&.{});
     try bw3.writeVector(&.{});
     try wire.encodeU32Vec(&bw3, &[_]u32{1});
-    try bw3.writePresence(false);
+    try bw3.writePresence(true);
+    try (Node{ .leaf = fuzzLeaf(.key_package, "one") }).encode(&bw3);
     var buf3: [512]u8 = undefined;
     var w3 = codec.Writer.init(&buf3);
     try w3.writeVector(bw3.finish());
@@ -1095,10 +1154,8 @@ fn fuzzLeaf(source: LeafNodeSource, identity: []const u8) LeafNode {
 /// guard below both build it from HERE — a guard measuring a different corpus
 /// from the one the harness gets is not a guard.
 ///
-/// ⛔ Note the FIRST entry: a zero-length `ratchet_tree<V>` is a legal frame
-/// and `decode` accepts it, with zero nodes. That is exactly why the guard
-/// pins a second number — an accepted count would have counted this seed the
-/// same as a tree with three real nodes in it.
+/// The FIRST entry is a zero-length `ratchet_tree<V>`: a legal frame, refused
+/// since 2026-12-22 because the tree has no last node (§12.4.3.3).
 const TreeCorpus = struct {
     stores: [6][4 + 1024]u8 = undefined,
     entries: [6][]const u8 = undefined,
@@ -1107,7 +1164,7 @@ const TreeCorpus = struct {
         var body: [1024]u8 = undefined;
         var frame: [1024]u8 = undefined;
 
-        // 0. The empty vector: legal, accepted, and it walks nothing.
+        // 0. The empty vector: a legal frame, refused as a tree.
         self.entries[0] = testkit.fuzz.seedInto(&self.stores[0], &[_]u8{0x00});
 
         // 1. A real 3-leaf tree through `RatchetTree.encode`: leaves 0 and 2
@@ -1116,13 +1173,15 @@ const TreeCorpus = struct {
         const parent: ParentNode = .{
             .encryption_key = &@as([32]u8, @splat(0x20)),
             .parent_hash = &@as([32]u8, @splat(0x21)),
-            .unmerged_leaves = &.{2},
+            .unmerged_leaves = &.{},
         };
+        var root_node = parent;
+        root_node.unmerged_leaves = &.{2};
         var nodes = [_]?Node{
             .{ .leaf = fuzzLeaf(.key_package, "leaf-zero") },
             .{ .parent = parent },
             null,
-            .{ .parent = parent },
+            .{ .parent = root_node },
             .{ .leaf = fuzzLeaf(.commit, "leaf-two") },
         };
         const t: RatchetTree = .{ .allocator = gpa, .nodes = &nodes };
@@ -1192,11 +1251,9 @@ fn fuzzRatchetTreeDecode(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "corpus: the RatchetTree seeds reach the decoder, and the counts are pinned" {
-    // ⛔ `nonempty` and `accepted` are not enough here and the corpus proves
-    // it: a zero-length `ratchet_tree<V>` is LEGAL, so `accepted` counts a
-    // seed that walks not one node. `populated` — non-blank nodes actually
-    // decoded — is the number the collapse cannot hold up. It was 0 before,
-    // because the single input this target ever ran was the empty slice.
+    // `populated` — non-blank nodes actually decoded — is the number a
+    // collapsed corpus cannot hold up. It was 0 before, because the single
+    // input this target ever ran was the empty slice.
     var nonempty: usize = 0;
     var accepted: usize = 0;
     var populated: usize = 0;
@@ -1216,7 +1273,7 @@ test "corpus: the RatchetTree seeds reach the decoder, and the counts are pinned
         };
     }
     try testing.expectEqual(entries.len - 1, nonempty); // all but the empty seed
-    try testing.expectEqual(@as(usize, 3), accepted);
+    try testing.expectEqual(@as(usize, 2), accepted);
     try testing.expectEqual(@as(usize, 8), populated);
 }
 
@@ -1301,4 +1358,134 @@ test "corpus: the LeafNode seeds reach the decoder, and the counts are pinned" {
     try testing.expectEqual(entries.len - 1, nonempty); // all but the empty seed
     try testing.expectEqual(@as(usize, 3), accepted);
     try testing.expectEqual(@as(usize, 3), sources.count());
+}
+
+/// The tree of `nodes` as its wire vector, WITHOUT `RatchetTree.encode`'s
+/// trimming of trailing blanks.
+fn testTreeVector(gpa: std.mem.Allocator, nodes: []const ?Node) ![]u8 {
+    const body = try gpa.alloc(u8, 8192);
+    defer gpa.free(body);
+    var bw = codec.Writer.init(body);
+    for (nodes) |m| {
+        try bw.writePresence(m != null);
+        if (m) |n| try n.encode(&bw);
+    }
+    const out = try gpa.alloc(u8, varintLen(bw.finish().len) + bw.finish().len);
+    errdefer gpa.free(out);
+    var w = codec.Writer.init(out);
+    try w.writeVector(bw.finish());
+    return out;
+}
+
+fn testParent(unmerged: []const u32) Node {
+    return .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = unmerged } };
+}
+
+fn expectTreeDecode(nodes: []const ?Node, ok: bool) !void {
+    const gpa = testing.allocator;
+    const bytes = try testTreeVector(gpa, nodes);
+    defer gpa.free(bytes);
+    var r = codec.Reader.init(bytes);
+    if (RatchetTree.decode(gpa, &r)) |got| {
+        var t = got;
+        t.deinit();
+        try testing.expect(ok);
+    } else |e| {
+        try testing.expectEqual(error.Malformed, e);
+        try testing.expect(!ok);
+    }
+}
+
+test "§12.4.3.3: a ratchet_tree whose last node is blank, or with no node at all, is refused" {
+    const leaf: Node = .{ .leaf = fuzzLeaf(.key_package, "l") };
+    try expectTreeDecode(&.{}, false);
+    try expectTreeDecode(&.{null}, false);
+    try expectTreeDecode(&.{ leaf, null }, false);
+    try expectTreeDecode(&.{ leaf, null, null }, false);
+    try expectTreeDecode(&.{leaf}, true);
+    try expectTreeDecode(&.{ null, null, leaf }, true);
+}
+
+test "§12.4.3.1: every unmerged leaf is a non-blank descendant, listed by each non-blank node in between" {
+    const l: Node = .{ .leaf = fuzzLeaf(.key_package, "l") };
+    const p = testParent;
+    //                 0  1          2  3              4  5          6
+    try expectTreeDecode(&.{ l, p(&.{1}), l, p(&.{ 1, 2 }), l, p(&.{2}), l }, true);
+    // A blank node in between has no list to be missing from.
+    try expectTreeDecode(&.{ l, null, l, p(&.{ 1, 2 }), l, p(&.{2}), l }, true);
+    // Leaf 1 is blank.
+    try expectTreeDecode(&.{ l, p(&.{1}), null, p(&.{ 1, 2 }), l, p(&.{2}), l }, false);
+    // Leaf 2 is not under node 1, leaf 0 not under node 5.
+    try expectTreeDecode(&.{ l, p(&.{2}), l, p(&.{2}), l, p(&.{2}), l }, false);
+    try expectTreeDecode(&.{ l, p(&.{}), l, p(&.{}), l, p(&.{0}), l }, false);
+    // Node 1, node 5 lie in between and do not list the leaf.
+    try expectTreeDecode(&.{ l, p(&.{}), l, p(&.{1}), l, p(&.{}), l }, false);
+    try expectTreeDecode(&.{ l, p(&.{}), l, p(&.{2}), l, p(&.{3}), l }, false);
+    // A leaf in a parent's slot.
+    try expectTreeDecode(&.{ l, l, l, p(&.{1}), l, p(&.{}), l }, false);
+}
+
+test "no-panic sweep: a leaf index past the tree is InvalidLeafIndex at every size" {
+    const gpa = testing.allocator;
+    var t: RatchetTree = .{ .allocator = gpa, .nodes = try gpa.alloc(?Node, 3) };
+    @memset(t.nodes, null);
+    defer t.deinit();
+    for ([_]usize{ 2, 1 << 63, (1 << 63) + 1, std.math.maxInt(usize) }) |i| {
+        try testing.expectError(error.InvalidLeafIndex, t.updateLeaf(i, fuzzLeaf(.update, "x")));
+        try testing.expectError(error.InvalidLeafIndex, t.removeLeaf(i));
+    }
+}
+
+/// Refuses every resize and remap, and every allocation once `armed`.
+const NoShrink = struct {
+    armed: bool = false,
+
+    fn allocator(self: *NoShrink) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *NoShrink = @ptrCast(@alignCast(ctx));
+        return if (self.armed) null else testing.allocator.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};
+
+fn decodeOwned(a: std.mem.Allocator, bytes: []const u8) !void {
+    var r = codec.Reader.init(bytes);
+    var t = try RatchetTree.decode(a, &r);
+    t.deinit();
+}
+
+test "RatchetTree.decode: running out of memory frees the nodes already decoded" {
+    const l: Node = .{ .leaf = fuzzLeaf(.key_package, "l") };
+    const bytes = try testTreeVector(testing.allocator, &.{ l, testParent(&.{1}), l, testParent(&.{ 1, 2 }), l });
+    defer testing.allocator.free(bytes);
+    try testing.checkAllAllocationFailures(testing.allocator, decodeOwned, .{bytes});
+}
+
+test "removeLeaf: an allocation failure in §7.7's truncation leaves a tree that deinit frees once" {
+    var ns: NoShrink = .{};
+    const a = ns.allocator();
+    var t: RatchetTree = .{ .allocator = a, .nodes = try a.alloc(?Node, 7) };
+    @memset(t.nodes, null);
+    defer t.deinit();
+    var store: [512]u8 = undefined;
+    var w = codec.Writer.init(&store);
+    try fuzzLeaf(.key_package, "zero").encode(&w);
+    var r = codec.Reader.init(w.finish());
+    t.nodes[0] = .{ .leaf = try LeafNode.decode(a, &r) };
+    t.nodes[3] = .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = try a.dupe(u32, &.{0}) } };
+    t.nodes[5] = .{ .parent = .{ .encryption_key = "k", .parent_hash = "", .unmerged_leaves = try a.dupe(u32, &.{3}) } };
+    ns.armed = true;
+    // Removing leaf 1 blanks nodes 2, 1 and 3; the right subtree has no leaf
+    // but node 5 still owns a list.
+    try testing.expectError(error.OutOfMemory, t.removeLeaf(1));
 }
