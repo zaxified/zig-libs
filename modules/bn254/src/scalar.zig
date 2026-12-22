@@ -18,6 +18,7 @@
 //! compatibility; no arithmetic uses ff.
 
 const std = @import("std");
+const entropy = @import("entropy");
 const montint = @import("montint");
 const burn = @import("burn.zig");
 
@@ -155,10 +156,16 @@ pub const Fr = struct {
 
     /// A uniformly random scalar. Same rejection-sampling shape as
     /// `fp.zig`'s `Fp.random`.
+    ///
+    /// Fail-closed (`entropy.fill`, not `io.random`): a Groth16 prover's
+    /// randomizers and a setup's secrets are drawn here, and a degraded seed
+    /// would give them away. `Fr` is a value, not an error union: there is no
+    /// channel to report a weak draw on, so it aborts instead. A test that
+    /// needs a repeatable scalar uses `fromBytes` or `reduceWide`.
     pub fn random(io: std.Io) Fr {
         var buf: [encoded_bytes]u8 = undefined;
         while (true) {
-            io.random(&buf);
+            entropy.fill(io, &buf);
             return Fr.fromBytes(buf) catch continue; // >= r: reject, redraw
         }
     }
@@ -166,7 +173,7 @@ pub const Fr = struct {
     /// `random` written straight into `out`, the drawn bytes wiped: a
     /// prover's nonce or a key drawn here is never returned by value through
     /// the caller's frame, so a consumer that burns its own frames has only
-    /// `out` to wipe.
+    /// `out` to wipe. Fail-closed like `random`.
     pub fn randomInto(out: *Fr, io: std.Io) void {
         burn.run(burn.random_burn, void, randomIntoBody, .{ out, io });
     }
@@ -185,7 +192,7 @@ pub const Fr = struct {
     fn randomIntoBuf(out: *Fr, io: std.Io, buf: *[encoded_bytes]u8) void {
         defer std.crypto.secureZero(u8, buf);
         while (true) {
-            io.random(buf);
+            entropy.fill(io, buf);
             out.* = Fr.fromBytes(buf.*) catch continue; // >= r: reject, redraw
             return;
         }
@@ -319,6 +326,48 @@ test "Fr.randomInto produces canonical, distinct draws in place" {
     _ = try Fr.fromBytes(a.toBytes());
     _ = try Fr.fromBytes(b.toBytes());
     try std.testing.expect(!a.eql(b));
+}
+
+/// An `Io` whose secure random gives the bytes 1, 2, …, and whose plain
+/// `random` gives zeros. `entropy.fill` needs the cancel-protection slot.
+const SecureOnlyIo = struct {
+    vtable: std.Io.VTable,
+    var secure_calls: usize = 0;
+
+    fn init() SecureOnlyIo {
+        var vt = std.Io.failing.vtable.*;
+        vt.random = weak;
+        vt.randomSecure = secure;
+        vt.swapCancelProtection = swap;
+        secure_calls = 0;
+        return .{ .vtable = vt };
+    }
+    fn io(self: *const SecureOnlyIo) std.Io {
+        return .{ .userdata = null, .vtable = &self.vtable };
+    }
+    fn weak(_: ?*anyopaque, buffer: []u8) void {
+        @memset(buffer, 0);
+    }
+    fn secure(_: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+        secure_calls += 1;
+        for (buffer, 1..) |*b, i| b.* = @truncate(i);
+    }
+    fn swap(_: ?*anyopaque, _: std.Io.CancelProtection) std.Io.CancelProtection {
+        return .unblocked;
+    }
+};
+
+test "Fr.random and Fr.randomInto draw from the secure source, never from io.random" {
+    const source = SecureOnlyIo.init();
+    var bytes: [Fr.encoded_bytes]u8 = undefined;
+    for (&bytes, 1..) |*b, i| b.* = @truncate(i);
+    const want = try Fr.fromBytes(bytes);
+    try std.testing.expect(Fr.random(source.io()).eql(want));
+    try std.testing.expectEqual(@as(usize, 1), SecureOnlyIo.secure_calls);
+    var out: Fr = undefined;
+    Fr.randomInto(&out, source.io());
+    try std.testing.expect(out.eql(want));
+    try std.testing.expectEqual(@as(usize, 2), SecureOnlyIo.secure_calls);
 }
 
 test "Fr.randomInto wipes the drawn bytes" {

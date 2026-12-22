@@ -35,5 +35,6 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 }
 
 /// `Fr.randomInto` (the drawn bytes, the by-value `fromBytes` argument and the
-/// Montgomery conversion temporaries) dirtied 0.4 KiB in ReleaseFast.
-pub const random_burn = 2 * 1024;
+/// Montgomery conversion temporaries dirtied 0.4 KiB in ReleaseFast; the
+/// fail-closed `entropy.fill` frames lie below it) -- sized as in `bls12_381`.
+pub const random_burn = 8 * 1024;

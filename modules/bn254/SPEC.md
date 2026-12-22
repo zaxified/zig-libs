@@ -722,13 +722,15 @@ and the scalar 2^253 (top window); empty input, length mismatch, all-zero scalar
 unchecked lengths and unbounded work: `Fp` / `Fp2` / `Fp6` / `Fp12` / `Fr` codecs and arithmetic, the `G1` and `G2` decoders
 (EIP and compressed), `scalarMul`, the subgroup check, `msm`, `hash_to_curve`, `multiMillerLoop`, `pairing`, `pairingCheck`,
 `finalExponentiation`, `ecAdd` / `ecMul` / `ecPairing`, `groth16.verify`. Fixed: the asserts of the Miller steps, which an
-off-curve `Q` (hand-built only) reached, and the length assert of `Fr.reduceWide`. The affine `doublingStep` / `additionStep`
+off-curve `Q` (hand-built only) reached, and the length assert of `Fr.reduceWide`. `Fr.random` and
+`Fr.randomInto` now draw through `entropy.fill`, which aborts when there is no entropy; `io.random` fell back to a weak seed
+without a word. The affine `doublingStep` / `additionStep`
 keep their `unreachable`: only the oracle walk of the tests and the benchmark runs them. The pairing checks no subgroup:
 a twist point outside `G2` gives a value, and refusing it is the caller's duty (`ecPairing` and `groth16.verify` do it).
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fr.random`, `Fr.randomInto` and `Fp.random` draw from `io.random`** — it falls back to a weak seed without an error, and `Fr.randomInto` makes secret prover randomizers (`CONVENTIONS.md` §2.2). `bls12_381` draws through `entropy`; the same here adds that dependency and an error to the signatures.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fp.random` draws from `io.random`** — it has no error channel for missing entropy; no secret comes from it today.
 
 ## Anchoring
 
