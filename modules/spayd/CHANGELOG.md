@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — The "QR Faktura" descriptor as a text of its own (the content of a `.sind` file or of a QR code).
+  **Additive, not breaking:** `Sid` (an `Invoice` plus `ACC`, `AM` signed, `CC`, `DT`, `VS`), `parseSid`, `writeSid`,
+  `checkSid`, `sind_extension`, `sind_mime`; the invoice type and its key handling are the ones `X-INV` uses. No
+  new `Error` or `ParseError` member, so no exhaustive `switch` changes. Its values are not percent-coded (the
+  form's own, unlike `X-INV`); its `CRC32` is read for its shape only and not written: no published example with a
+  sum was found that says which bytes it covers (see the SPEC). `parse` of a payment is unchanged: shared keys
+  inside `X-INV` are still passed over, even twice.
 - **2026-12-22** — Custom `X-` keys and the QR invoice. **Additive:** `Payment` gains `extra` (up to eight keys of
   your own, `Extra{key, value}`, written after the format's keys and returned by `parse`) and `invoice`
   (`Invoice`: the Chamber of Tax Advisors' "QR Faktura" descriptor, written as `X-INV` and read back; the keys it
