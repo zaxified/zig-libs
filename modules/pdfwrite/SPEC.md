@@ -6,7 +6,7 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (726/734, 8 eq) · src 33e04cf979b05141
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (795/803, 8 eq) · src e702abd9c525c2c0
 
 **Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
 
@@ -384,6 +384,8 @@ file; the TrueType `/Length1` where the CFF subtype goes; `/FontFile2` for CFF; 
 `/CIDToGIDMap` for CFF; the kind of outlines inverted; the subset's `cff` missing. All killed by the CFF tests
 (`a font with CFF outlines is embedded as a CIDFontType0C`, the TrueType dictionary test). Not mutated: the
 literals of the dictionaries (compared whole), the allocation-failure paths, the harness's choice of font.
+
+**Mutation 2026-12-22 (delta: caps, joins and miter limit, page labels, graphics states, internal links and named destinations, 69/69, 0 equivalent).** `checkStroke`'s miter limit (both bounds, the number check), `beginStroke`'s three operators (each guard, each value) and `endStroke`'s four resets and their three callers; `setPageLabel` (the bounds, UTF-8, the replacement), `writeLabels` (the sort, the page filter, the default for page 0, each style letter, prefix, start) and its call; `pushGraphicsState` (both opacity bounds, the check, the three-way empty test, the stack count), `gstateIndex` (the factor, deduplication), the `/ExtGState` entries (guard, `CA`, `ca`, the divisors); `linkToPage` (the bounds, which page and which height), `linkToName`/`destination` (name checks, duplicates, the height), `destName`'s four conditions, `addLink`'s name list, `finish`'s dangling-name check, the `/Names` guard and the destinations' sort, the page heights. Two survivors on the first run (a stroke-only state counted as empty; the largest page index refused) got their tests and died. Not mutated: the literals of the dictionaries (compared whole), the blend names (a test lists all sixteen), the allocation-failure paths. The table is `verdicts.tsv`, the list `mutants.tsv`.
 
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
