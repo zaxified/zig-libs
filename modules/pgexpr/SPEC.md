@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (3082/3207, 125 eq) · src 55fe78ccaac77f00
+**Audit:** review 2026-12-19 · mutation 2026-12-23 (3090/3215, 125 eq) · src e32c8992dcb6db57
 
 **Hardening:** fuzz 2026-12-22 (20,000-run driver verdict clean with arrays, after 160,000 clean with the escapes of `E''` strings and 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret · panic 2026-12-22 (the pub entry points and the parser's and evaluator's bounds read; functions that multiply a text bounded by `max_built_text`; LOW noted)
 
@@ -698,6 +698,10 @@ the scale of a product (`p::numeric(4,-1) * 2.5` is `50.0`, not `50`). The equiv
 the zero test, the sign, the digit count of a small and of a long coefficient, the bit-length bound (its slack, its constant, the `bits - 1`), the cut, the padding and the shift of the leading digits, `take`, the group's floor division, `decimalDigits` (start and compare) and `top`. The 78914 constant needed a test with a 200 000 digit coefficient (the widest `BigDecimal` makes), a zero dividend with an exponent a second one. Equivalent: a cut one digit shorter (the quotient keeps four digits or more, `take` is at most four), `bits` for `bits - 1` (the same slack), `kept > take` (at equality the padding multiplies by 10^0), and `rest > 10` in `decimalDigits` (an exact power of ten read one digit short lands in the same group with the same digits, or at a group edge in the group below with digit 10000, which compares like the true digit 1).
 
 **Source re-pin 2026-12-22 (no run, `b044efe21abf754d` → `82440df0d2dff407`):** tests only. The 100 000 digit test of the quotient scale no longer bounds the measured time against a text read of the operands (an upper bound on measured time would make the module a `timing` one); it checks the answer at 25 000, 50 000 and 100 000 digits, and the measured numbers stay in its comment. No mutant above was killed by the time bound.
+
+**Delta mutation 2026-12-23** (`columnBoundsIn` and the `timestamptz` arm of `bounds`): 8 mutants, 8 killed, 0 open. One
+survived the first run (the refusal of a column of another type): only an explicit cast of the column reaches it, the
+implicit one already makes `isColumn` false; a test with `(w)::timestamp with time zone` kills it.
 
 **No-panic sweep 2026-12-22.** The entry points (`compile`, `compileWith`, `columnBounds`, `checkCondition`, `Expr.value`/`text`/`isTrue`/`holds`/`deinit`) were read with the parser's limits (depth 250 for nesting and for chains, operands used twice computed once). One defect fixed: `replace`, `regexp_replace`, `overlay`, `like_escape`, `similar_to_escape`, `array_to_string` and an array written as text had no size limit, so a short expression asked for any amount of memory. A row shorter than the column list is `Unsupported`. The `unreachable`s left are over node kinds the parser does not produce. Dates, numbers, regular expressions and `jsonb` were settled by the earlier reviews and the fuzz driver and were not read again.
 

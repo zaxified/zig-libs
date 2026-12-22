@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — on 15 inputs whose validity the RFC 3339 §5.6 / RFC 5322 §3.3 grammar decides, ours answers as the grammar on every one, while humantime 2.4.0 departs on 2 (accepts an empty fraction `37.Z`, refuses the lower-case `t`/`z` the RFC allows), jiff 0.2.38 on 4 (accepts a `+24:00` offset, a time without seconds, zone `UTC`; refuses a 10-digit fraction) and chrono 0.4.45 on 1 (refuses the trailing CFWS RFC 5322 allows); outside the count, the leap second `:60` the crates take as `:59` is refused by design (test `lead: RFC 3339 / RFC 5322 grammar …`; `tools/rust_fast_bench --probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-21 (1645/1765, 120 eq) · src eab431c5aee80913
+**Audit:** review 2026-11-07 · mutation 2026-12-23 (1664/1785, 121 eq) · src 4e38fffb9adf7272
 
 **Hardening:** fuzz 2026-10-25 (400,000 runs clean, DATEFMT_FUZZ; reach on every label) · ct n/a — date formatting (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; `isoWeek`, `isoWeekday` and `diffInYears` total at the i32/i64 edges)
 
@@ -269,6 +269,13 @@ Known limits a consumer relies on:
   ASCII shortcut before the canonical comparison (cost-only); the `CanonIter` buffer bound (a decomposition of over 24 code
   points does not exist); `periodAt`'s Turkic flag (no day period name of tr or az holds `i`, `I`, `İ` or `ı`). Verdict table
   kept with the campaign, not here.
+- **Delta mutation 2026-12-23 (no punctuation before the date: the `started` flag and its condition, `isPunctuation`,
+  `skipPunctuation`, `inLeadingLiterals`, the two time-first call sites):** 20 mutants, 19 killed, 1 equivalent, 0 open.
+  Four survived the first run: three are killed by new cases (`\x0b`/`\x0c` before the date, a bidi mark and a dash
+  between an ee time and date, a leading `'` in every locale); `skipPunctuation` lost a space-and-tab condition that
+  `isSpaceOrMark` covers. Equivalent: ignoring the quote state where `inLeadingLiterals` looks for the first field
+  (it differs only for punctuation after quoted letters, and the only punctuation before a first field is dz's unquoted
+  tsheg).
 
 ## Performance
 `zig build bench-datefmt`, ReleaseFast, against Go `time` (reference, `tools/go_bench`) and, per task, the fastest of
