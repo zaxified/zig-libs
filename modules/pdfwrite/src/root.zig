@@ -90,6 +90,10 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// An annotation the module cannot make: a markup without a rectangle, or
     /// with one whose width or height is not above zero.
     BadAnnotation,
+    /// A `FontId` that is not this document's.
+    BadFont,
+    /// `end` of a page that has ended, `finish` of a finished document.
+    Finished,
 };
 
 pub const Color = struct {
@@ -664,6 +668,8 @@ pub const Document = struct {
     /// A free-text annotation names a font in its `/DA`: the catalog then has
     /// an `/AcroForm` whose `/DR` holds the fonts.
     has_free_text: bool = false,
+    /// `finish` has written the file.
+    finished: bool = false,
 
     /// Starts the document. `out` and the strings of `opts` must outlive it.
     /// A call refused for what it was given (any error but `OutOfMemory` and
@@ -757,8 +763,10 @@ pub const Document = struct {
         return @fromBackingInt(@intCast(d.fonts.items.len - 1));
     }
 
-    /// The font as read: its metrics, and whether it has a character.
+    /// The font as read: its metrics, and whether it has a character. `id` is one
+    /// this document's `addFont` gave; another panics, in every build mode.
     pub fn fontInfo(d: *const Document, id: FontId) *const fontsubset.Font {
+        if (@backingInt(id) >= d.fonts.items.len) @panic("pdfwrite: FontId of another document");
         return &d.fonts.items[@backingInt(id)].font;
     }
 
@@ -777,7 +785,8 @@ pub const Document = struct {
     }
 
     /// How wide the text will be, in points.
-    pub fn textWidth(d: *const Document, style: TextStyle, text: []const u8) error{InvalidUtf8}!f64 {
+    pub fn textWidth(d: *const Document, style: TextStyle, text: []const u8) error{ InvalidUtf8, BadFont }!f64 {
+        if (@backingInt(style.font) >= d.fonts.items.len) return error.BadFont;
         const f = d.fontInfo(style.font);
         var units: u64 = 0;
         var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -944,6 +953,11 @@ pub const Document = struct {
         const ys = spec.y_step orelse spec.height;
         if (!(spec.width > 0 and spec.height > 0 and xs > 0 and ys > 0)) return error.BadPattern;
         if (!(@abs(m.a * m.d - m.b * m.c) > 1e-9)) return error.BadPattern;
+        // `patternUse` writes these two. A product of two checked numbers can pass
+        // what `writeNumber` converts (about 9e14); 1e14 leaves room for the page height.
+        for ([_]f64{ m.c * spec.height + m.e, m.d * spec.height + m.f }) |v| {
+            if (@abs(v) > 1e14) return error.BadNumber;
+        }
         const res = try d.gpa.create(TileResources);
         res.* = .{};
         return .{
@@ -1146,6 +1160,7 @@ pub const Document = struct {
     /// the writer. The document is complete then; only `deinit` may follow.
     pub fn finish(d: *Document) Error!void {
         const gpa = d.gpa;
+        if (d.finished) return error.Finished;
         // before anything is written: a link to a name nobody defined is the caller's slip
         for (d.dest_refs.items) |ref| {
             var found = false;
@@ -1294,6 +1309,7 @@ pub const Document = struct {
         });
         try d.emit(d.scratch.written());
         try d.out.flush();
+        d.finished = true;
     }
 
     // ── objects ─────────────────────────────────────────────────────────────
@@ -1666,6 +1682,7 @@ pub const Page = struct {
     tile: ?*TileResources = null,
 
     pub fn deinit(p: *Page) void {
+        if (p.tile != null) return; // `Tile.deinit` frees a tile's page
         const d = p.doc;
         if (d.offsets.items[p.id - 1] == 0) while (d.bookmarks.getLastOrNull()) |b| {
             if (b.page != p.id) break;
@@ -1698,6 +1715,7 @@ pub const Page = struct {
         try checkNumbers(&.{ style.size, x, y });
         if (p.tile != null) return error.BadPattern; // the fonts' objects do not exist before `finish`
         const d = p.doc;
+        if (@backingInt(style.font) >= d.fonts.items.len) return error.BadFont;
         const f = &d.fonts.items[@backingInt(style.font)];
         var it = (try std.unicode.Utf8View.init(s)).iterator();
         if (s.len == 0) return;
@@ -1915,9 +1933,14 @@ pub const Page = struct {
     /// 32000-1 8.7.4.2, `sh`). Its coordinates are the page's, y down: the
     /// page is turned for the call.
     pub fn shade(p: *Page, id: ShadingId) Error!void {
+        try p.checkShading(id);
         const marked = try p.beginContent();
         try p.shadeOps(id);
         try p.endContent(marked);
+    }
+
+    fn checkShading(p: *const Page, id: ShadingId) error{BadShading}!void {
+        if (@backingInt(id) >= p.doc.shadings.items.len) return error.BadShading;
     }
 
     fn shadeOps(p: *Page, id: ShadingId) Error!void {
@@ -1931,6 +1954,7 @@ pub const Page = struct {
     /// The gradient inside the rectangle only.
     pub fn fillShading(p: *Page, r: Rect, id: ShadingId) Error!void {
         try checkRect(r);
+        try p.checkShading(id);
         const marked = try p.beginContent();
         const w = &p.content.writer;
         try w.writeAll("q ");
@@ -2000,6 +2024,7 @@ pub const Page = struct {
 
     pub fn image(p: *Page, id: ImageId, r: Rect) Error!void {
         try checkRect(r);
+        if (@backingInt(id) >= p.doc.images.items.len) return error.BadImage;
         if (p.tile) |t| try t.note(p.doc.gpa, &t.images, @backingInt(id));
         const marked = try p.beginContent();
         const w = &p.content.writer;
@@ -2615,6 +2640,7 @@ pub const Page = struct {
     pub fn end(p: *Page) Error!void {
         if (p.tile != null) return error.BadPattern; // `Tile.finish` ends a tile
         const d = p.doc;
+        if (d.offsets.items[p.id - 1] != 0) return error.Finished;
         while (p.clips > 0) try p.popClip();
         p.artifact = null;
         try d.pages.ensureUnusedCapacity(d.gpa, 1);
@@ -3814,5 +3840,6 @@ test {
     _ = @import("features_tests.zig");
     _ = @import("png_tests.zig");
     _ = @import("pattern_tests.zig");
+    _ = @import("sweep_tests.zig");
     _ = @import("fuzz_test.zig");
 }
