@@ -6,7 +6,7 @@
 
 **Scope:** core — tokio-rs/turmoil 0.7.2, TigerBeetle VOPR methodology, protocol-level; real `std.Io` code and disk faults are the sibling `simio` (surveyed 2026-10-05)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-22 (182/184, 2 eq) · src d61e0c6094535a9b
+**Audit:** review 2026-09-15 · mutation 2026-12-22 (180/182, 2 eq) · src d61e0c6094535a9b
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — network simulation (keyword review, 2026-10-07) · panic 2026-12-22 (unknown node ids, time overflow)
 
