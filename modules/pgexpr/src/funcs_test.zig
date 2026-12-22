@@ -412,6 +412,40 @@ test "quotient scale: the estimate of select_div_scale, by hand" {
     try testing.expectEqual(1000, try scaleOf("1e-5000", "3"));
 }
 
+test "quotient scale: a zero dividend has weight 0 whatever its exponent" {
+    try testing.expectEqual(20, try scaleOf("0.0000", "3"));
+    try testing.expectEqual(20, try scaleOf("0e12", "3"));
+}
+
+test "quotient scale: a coefficient of 200 000 digits, a product of two operands of 100 000" {
+    // The largest coefficient the module builds. The estimate of its digit count
+    // from the bit length may be 2 digits short at this size; the first group
+    // must still be read exactly: 1236 against 1235 in the same group is weight 0.
+    const a = testing.allocator;
+    const xs = try a.alloc(u8, 100_002);
+    defer a.free(xs);
+    @memset(xs, '0');
+    @memcpy(xs[0..4], "1236");
+    xs[100_000] = 'e';
+    xs[100_001] = '1';
+    const ys = try a.alloc(u8, 100_000);
+    defer a.free(ys);
+    @memset(ys, '0');
+    ys[0] = '1';
+    var bx = try BigDec.parse(a, xs);
+    defer bx.deinit();
+    var by = try BigDec.parse(a, ys);
+    defer by.deinit();
+    var prod = try BigDec.mul(a, bx, by);
+    defer prod.deinit();
+    var y = try BigDec.parse(a, "1235e199996");
+    defer y.deinit();
+    try testing.expectEqual(16, try eval.quotientScale(a, prod, y));
+    var y2 = try BigDec.parse(a, "1237e199996");
+    defer y2.deinit();
+    try testing.expectEqual(20, try eval.quotientScale(a, prod, y2));
+}
+
 test "quotient scale: the same as reading the text, over digit counts around each group edge" {
     var prng: std.Random.DefaultPrng = .init(0x5ca1e);
     const r = prng.random();
