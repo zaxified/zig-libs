@@ -56,6 +56,9 @@ const Case = struct {
     /// is run with the same two and every charstring compared.
     hinting: bool = true,
     desubroutinize: bool = false,
+    /// False where fontTools is no reference for the charstrings: the outlines
+    /// drawn are still compared with the source's.
+    same_charstrings: bool = true,
     /// A variable font's location; `variable` says the job is one.
     axes: []const fontsubset.AxisValue = &.{},
     variable: bool = false,
@@ -112,6 +115,10 @@ const fixtures = [_]Case{
     .{ .name = "cid-nohint", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e09}\u{4e04}\u{4e05}\u{4e0a}", .hinting = false },
     .{ .name = "cid-nohint-desub", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e09}\u{4e04}\u{4e05}\u{4e0a}", .hinting = false, .desubroutinize = true },
     .{ .name = "cid-all", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e0b}\u{4e0a}\u{4e09}\u{4e08}\u{4e07}\u{4e06}\u{4e05}\u{4e04}\u{4e03}\u{4e02}\u{4e01}", .cmap = true },
+    // glyphs 8 and 11 call a global subroutine that calls their dict's local one;
+    // fontTools keeps the first dict's inlined body for both, so its charstrings
+    // are not the reference here
+    .{ .name = "cid-all-desub", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e0b}\u{4e0a}\u{4e09}\u{4e08}\u{4e07}\u{4e06}\u{4e05}\u{4e04}\u{4e03}\u{4e02}\u{4e01}", .cmap = true, .desubroutinize = true, .same_charstrings = false },
     .{ .name = "ttf-web", .path = testdata ++ "fixture.ttf", .text = "AÁǺ½x😀\u{2201}", .cmap = true },
     .{ .name = "layout-web", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT A\u{301}e\u{323} \u{628}1", .cmap = true },
     .{ .name = "layout-pdf", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT" },
@@ -249,8 +256,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             },
         }
         const job = try arena.print(
-            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\",\"hinting\":{},\"desubroutinize\":{}{s}{s}{s}{s}}}",
-            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, c.hinting, c.desubroutinize, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "", choice.written() },
+            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\",\"hinting\":{},\"desubroutinize\":{},\"same_charstrings\":{}{s}{s}{s}{s}}}",
+            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, c.hinting, c.desubroutinize, c.same_charstrings, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "", choice.written() },
         );
         const base = try arena.print("{s}/{s}", .{ scratch, c.name });
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.font", .{base}), .data = out });

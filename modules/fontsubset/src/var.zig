@@ -1205,3 +1205,33 @@ test "sweep: more axes than a font has are refused, not compared with each other
         if (ok) _ = try Tables.read(&fvar, null, null, null, null, 1) else try testing.expectError(error.Malformed, Tables.read(&fvar, null, null, null, null, 1));
     }
 }
+
+test "sweep: a tuple's own points are paid for, a step a point and value" {
+    var buf: [128]u8 = undefined;
+    // private points 0 and 1, two values each, outside the region at 0
+    const tuple: [2][]const u8 = .{ &(.{ 0, 0, 0xa0, 0 } ++ f2(1)), &.{ 2, 0x01, 0, 1, 0x81, 0x81 } };
+    const store = storeOf(&buf, null, &.{ tuple, tuple });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var acc: [8]f64 = @splat(0);
+    for ([_]u64{ 8, 7 }, [_]bool{ true, false }) |steps, ok| {
+        var budget = steps;
+        const got = apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 2 }, &acc, &budget);
+        if (ok) {
+            try got;
+            try testing.expectEqual(0, budget);
+        } else try testing.expectError(error.Malformed, got);
+    }
+}
+
+test "sweep: an fvar whose axes and instances sum past 32 bits is refused" {
+    var fvar: [16 + 20]u8 = @splat(0);
+    std.mem.writeInt(u16, fvar[0..2], 1, .big);
+    std.mem.writeInt(u16, fvar[4..6], 16, .big);
+    std.mem.writeInt(u16, fvar[6..8], 2, .big);
+    std.mem.writeInt(u16, fvar[8..10], max_axes, .big);
+    std.mem.writeInt(u16, fvar[10..12], 0xffff, .big); // axis size
+    std.mem.writeInt(u16, fvar[12..14], 0xffff, .big); // instances
+    std.mem.writeInt(u16, fvar[14..16], 0xffff, .big); // instance size
+    try testing.expectError(error.Malformed, Tables.read(&fvar, null, null, null, null, 1));
+}

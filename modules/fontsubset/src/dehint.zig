@@ -97,8 +97,6 @@ const Cs = struct {
     /// A glyph's width: whether it was found, and the number that gave it.
     got_width: bool = false,
     width_tok: ?Tok = null,
-    /// Desubroutinized: the tokens with every call inlined.
-    flat: ?[]const Tok = null,
 };
 
 const Info = struct { fd: cff.Fd, nominal: i32, default: i32 };
@@ -120,6 +118,10 @@ const Engine = struct {
     map: std.AutoHashMapUnmanaged(u32, *Cs) = .empty,
     css: std.ArrayList(*Cs) = .empty,
     infos: [cff.max_fds]?Info = @splat(null),
+    /// A subroutine must give the same hints to every caller, or dropping them
+    /// is not safe. Not asked when the calls are inlined: the hints then go
+    /// from each glyph's own copy.
+    one_reading: bool = true,
 
     fn info(e: *Engine, f: u8) Error!Info {
         if (e.infos[f]) |i| return i;
@@ -229,7 +231,7 @@ const Engine = struct {
             }
             h.last_checked = n;
         }
-        if (prev) |p| if (!p.equal(h.*)) return error.Unsupported; // fontTools asserts here
+        if (e.one_reading) if (prev) |p| if (!p.equal(h.*)) return error.Unsupported; // fontTools asserts here
         if (x.in_css and prev == null) try e.css.append(e.arena, x);
     }
 
@@ -311,35 +313,35 @@ const Engine = struct {
         }
     }
 
-    /// The glyph's tokens with every call replaced by what it calls (without its
-    /// `return`), cut after the first `endchar`.
-    fn flatten(e: *Engine, x: *Cs, f: u8, depth: u8) Error![]const Tok {
-        if (x.flat) |t| return t;
+    /// Appends the charstring's tokens with every call replaced by what it
+    /// calls (without its `return`), cut after the first `endchar`. Not kept
+    /// for a next caller: a global subroutine's local calls are those of the
+    /// glyph's own font dict. The tokens are no more than `execute` has run.
+    fn flatten(e: *Engine, x: *Cs, f: u8, depth: u8, out: *std.ArrayList(Tok)) Error!void {
         if (depth > cff.max_depth) return error.Malformed;
-        var out: std.ArrayList(Tok) = .empty;
+        const start = out.items.len;
         for (x.toks.items) |t| {
             if (t.kind != .op or (t.op != 10 and t.op != 29)) {
                 try out.append(e.arena, t);
                 continue;
             }
-            // a number just before it, as fontTools asserts
-            const num = out.pop() orelse return error.Malformed;
+            // a number just before it in this charstring, as fontTools asserts
+            if (out.items.len == start) return error.Malformed;
+            const num = out.pop().?;
             if (num.kind != .number or num.fraction) return error.Malformed;
             const local = t.op == 10;
             const subrs = if (local) (try e.info(f)).fd.subrs else e.c.global;
             const n = num.value + cff.bias(subrs.count);
             if (n < 0 or n >= subrs.count) return error.Malformed;
             const sub = e.map.get(cff.csId(if (local) .local else .global, f, @intCast(n))) orelse return error.Malformed;
-            const body = try e.flatten(sub, f, depth + 1);
-            const stop = if (body.len > 0 and body[body.len - 1].kind == .op and body[body.len - 1].op == 11) body.len - 1 else body.len;
-            try out.appendSlice(e.arena, body[0..stop]);
+            const body = out.items.len;
+            try e.flatten(sub, f, depth + 1, out);
+            if (out.items.len > body and out.items[out.items.len - 1].kind == .op and out.items[out.items.len - 1].op == 11) _ = out.pop();
         }
-        for (out.items, 0..) |t, k| if (t.kind == .op and t.op == 14) {
+        for (out.items[start..], start..) |t, k| if (t.kind == .op and t.op == 14) {
             out.shrinkRetainingCapacity(k + 1);
             break;
         };
-        x.flat = out.items;
-        return out.items;
     }
 
     /// `_cs_drop_hints`: the program of a charstring without its hints.
@@ -415,7 +417,7 @@ pub fn run(gpa: Allocator, c: *const cff.Cff, order: []const u16, opts: Options)
 }
 
 fn runIn(gpa: Allocator, arena: Allocator, c: *const cff.Cff, order: []const u16, opts: Options) Error!?Overrides {
-    var e: Engine = .{ .arena = arena, .c = c, .ops_left = cff.opsBudget(c.data.len) };
+    var e: Engine = .{ .arena = arena, .c = c, .ops_left = cff.opsBudget(c.data.len), .one_reading = !opts.desubroutinize };
     const glyphs = try arena.alloc(*Cs, order.len);
     for (order, glyphs, 0..) |old, *g, new| {
         const f = c.fdOf(old);
@@ -433,9 +435,8 @@ fn runIn(gpa: Allocator, arena: Allocator, c: *const cff.Cff, order: []const u16
         const all = try arena.alloc(*Cs, order.len);
         for (order, glyphs, all, 0..) |old, g, *slot, new| {
             const f = c.fdOf(old);
-            const toks = try e.flatten(g, f, 0);
             const x = try flat.cs(@intCast(new), &.{}, true, f);
-            try x.toks.appendSlice(arena, toks);
+            try e.flatten(g, f, 0, &x.toks);
             slot.* = x;
             if (!opts.hinting) {
                 var r: Run = .{};

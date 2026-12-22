@@ -595,3 +595,26 @@ test "the transformed glyf is fontTools' byte for byte" {
         try testing.expectEqualSlices(u8, want, t.data);
     }
 }
+
+test "a glyf bound past 32 bits is exact on 64 and saturates on 32" {
+    const gpa = testing.allocator;
+    // one contour of 65 536 points: the bound is 5 bytes a point
+    var glyph: [14]u8 = @splat(0);
+    std.mem.writeInt(u16, glyph[0..2], 1, .big);
+    std.mem.writeInt(u16, glyph[10..12], 0xffff, .big);
+    const n = 13_200;
+    // and behind them a composite, its bound its own length and three
+    const glyf = try gpa.alloc(u8, (n + 1) * glyph.len);
+    defer gpa.free(glyf);
+    const ends = try gpa.alloc(u32, n + 2);
+    defer gpa.free(ends);
+    ends[0] = 0;
+    for (ends[1 .. n + 1], 0..) |*e, i| {
+        @memcpy(glyf[i * glyph.len ..][0..glyph.len], &glyph);
+        e.* = @intCast((i + 1) * glyph.len);
+    }
+    ends[n + 1] = @intCast(glyf.len);
+    @memset(glyf[n * glyph.len ..], 0xff);
+    const one = 10 + 2 + 2 + 5 * 65_536 + 3;
+    try testing.expectEqual(@as(usize, @intCast(@min(@as(u64, n) * one + glyph.len + 3, std.math.maxInt(usize)))), try glyfBound(glyf, ends));
+}

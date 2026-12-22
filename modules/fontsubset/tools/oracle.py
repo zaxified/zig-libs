@@ -540,7 +540,7 @@ def check(job_path):
         except Exception as e:  # it renumbers only numbers written before the call
             theirs = "fails, %s" % type(e).__name__
         size = ", CFF %d bytes (fontTools' subsetter: %s)" % (len(ours.reader["CFF "]), theirs)
-    if cff and (not job.get("hinting", True) or job.get("desubroutinize", False)):
+    if cff and job.get("same_charstrings", True) and (not job.get("hinting", True) or job.get("desubroutinize", False)):
         extra += "; " + check_hints(name, job, ours, font_path)
     print("ok %s: %d glyphs drawn equal, %s%s" % (name, len(requested), extra, size))
 

@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests of the no-panic work limits and of CFF
+  dehinting and desubroutinizing against fontTools' bytes (delta mutation run, SPEC).
+- **2026-12-22** — **Fix:** `Options.desubroutinize` on a CID-keyed font whose global subroutine calls
+  a local one. A local call now resolves in the font dict of the glyph being inlined; before, the
+  font was refused as `error.Malformed` when the dicts' local subroutines gave different hints, and
+  where they gave the same ones every glyph got the body of the first dict that reached the global
+  subroutine, a wrong outline without an error.
 - **2026-12-22** — **BEHAVIOURAL, not breaking:** with `Options.hinting` off (the default of the PDF
   path, so `pdfwrite` output changes for CFF fonts) a CFF subset drops its hints the way fontTools'
   `remove_hints` does: stems, hint masks and their mask bytes from every charstring and

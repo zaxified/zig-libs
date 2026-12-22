@@ -1457,8 +1457,11 @@ test "desubroutinize inlines local and global calls with their bias" {
 
 test "hinting off drops the Private DICT's hint values only" {
     const gpa = testing.allocator;
-    const hint_keys = [_][]const u8{ &.{ 139, 6 }, &.{ 139, 7 }, &.{ 139, 10 }, &.{ 139, 11 }, &.{ 139, 12, 9 }, &.{ 139, 12, 12 }, &.{ 139, 12, 14 }, &.{ 139, 12, 17 } };
-    const keep = [_]u8{ 139, 20 }; // defaultWidthX
+    // #5176 table 23: BlueValues to FamilyOtherBlues, StdHW, StdVW, BlueScale to
+    // StemSnapV, ForceBold, LanguageGroup, ExpansionFactor
+    const hint_keys = [_][]const u8{ &.{ 139, 6 }, &.{ 139, 7 }, &.{ 139, 8 }, &.{ 139, 9 }, &.{ 139, 10 }, &.{ 139, 11 }, &.{ 139, 12, 9 }, &.{ 139, 12, 10 }, &.{ 139, 12, 11 }, &.{ 139, 12, 12 }, &.{ 139, 12, 13 }, &.{ 139, 12, 14 }, &.{ 139, 12, 17 }, &.{ 139, 12, 18 } };
+    // initialRandomSeed, defaultWidthX, nominalWidthX
+    const keep = [_]u8{ 139, 12, 19, 139, 20, 139, 21 };
     var extra: std.ArrayList(u8) = .empty;
     defer extra.deinit(gpa);
     for (hint_keys) |k| try extra.appendSlice(gpa, k);
@@ -1471,5 +1474,419 @@ test "hinting off drops the Private DICT's hint values only" {
         defer gpa.free(font);
         try testing.expect(std.mem.find(u8, font, &keep) != null);
         for (hint_keys) |k| try testing.expectEqual(hinting, std.mem.find(u8, font, k) != null);
+    }
+}
+
+// ── dehinting and desubroutinizing against fontTools ────────────────────────
+
+const Crafted = struct {
+    name: []const u8,
+    glyphs: []const []const u8,
+    locals: []const []const u8 = &.{},
+    globals: []const []const u8 = &.{},
+    /// defaultWidthX and nominalWidthX of the Private DICT.
+    default: i32 = 0,
+    nominal: i32 = 0,
+    /// The charstrings with hinting off; desubroutinized; both.
+    off: []const []const u8,
+    off_locals: []const []const u8 = &.{},
+    off_globals: []const []const u8 = &.{},
+    flat: []const []const u8,
+    both: []const []const u8,
+};
+
+/// What fontTools 4.61.1 writes for the same charstrings: `remove_hints`
+/// (without removing unused subroutines) and `desubroutinize`.
+const crafted = [_]Crafted{
+    .{ .name = "hstem", .glyphs = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "vstem", .glyphs = &.{&.{ 149, 159, 3, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 3, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "hstemhm", .glyphs = &.{&.{ 149, 159, 18, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "vstemhm", .glyphs = &.{&.{ 149, 159, 23, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 23, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "only hints then endchar", .glyphs = &.{&.{ 149, 159, 1, 14 }}, .off = &.{&.{14}}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 14 }}, .both = &.{&.{14}} },
+    .{ .name = "hints and nothing after", .glyphs = &.{&.{ 149, 159, 1 }}, .off = &.{&.{14}}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1 }}, .both = &.{&.{14}} },
+    .{ .name = "width with a stem", .glyphs = &.{&.{ 189, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 189, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "width equal to the default is dropped", .glyphs = &.{&.{ 89, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .default = 50, .nominal = 100, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 89, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "no width, default is not zero", .glyphs = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "width before rmoveto only, a stem never", .glyphs = &.{&.{ 146, 139, 139, 21, 140, 141, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 146, 139, 139, 21, 140, 141, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 146, 139, 139, 21, 140, 141, 5, 14 }}, .both = &.{&.{ 146, 139, 139, 21, 140, 141, 5, 14 }} },
+    .{ .name = "width before hintmask", .glyphs = &.{&.{ 189, 149, 159, 19, 128, 139, 139, 21, 144, 145, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 189, 149, 159, 19, 128, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "width in front of endchar", .glyphs = &.{&.{ 189, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 189, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 189, 14 }}, .both = &.{&.{ 189, 14 }} },
+    .{ .name = "two stems take no width", .glyphs = &.{&.{ 149, 159, 169, 179, 1, 139, 139, 21, 144, 145, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 169, 179, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "vstem implied by a hintmask", .glyphs = &.{&.{ 149, 159, 1, 169, 179, 19, 192, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 169, 179, 19, 192, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "hintmask first", .glyphs = &.{&.{ 19, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 19, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "cntrmask", .glyphs = &.{&.{ 149, 159, 18, 169, 179, 23, 20, 192, 19, 128, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 169, 179, 23, 20, 192, 19, 128, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "eight stems, one mask byte", .glyphs = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 19, 255, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 19, 255, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "nine stems, two mask bytes", .glyphs = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 19, 255, 128, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 19, 255, 128, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "hintmask between paths", .glyphs = &.{&.{ 149, 159, 18, 19, 128, 139, 139, 21, 19, 128, 144, 145, 5, 20, 128, 140, 141, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 140, 141, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 19, 128, 139, 139, 21, 19, 128, 144, 145, 5, 20, 128, 140, 141, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 140, 141, 5, 14 }} },
+    .{ .name = "numbers, then a hintmask after a path", .glyphs = &.{&.{ 149, 159, 18, 139, 139, 21, 140, 141, 142, 143, 19, 128, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 140, 141, 142, 143, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 139, 139, 21, 140, 141, 142, 143, 19, 128, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 140, 141, 142, 143, 144, 145, 5, 14 }} },
+    .{ .name = "hints after hints", .glyphs = &.{&.{ 149, 159, 1, 169, 179, 3, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 169, 179, 3, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "hmoveto ends the width", .glyphs = &.{&.{ 149, 159, 1, 142, 22, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 142, 22, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 142, 22, 14 }}, .both = &.{&.{ 142, 22, 14 }} },
+    .{ .name = "hmoveto with a width", .glyphs = &.{&.{ 146, 142, 22, 149, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 146, 142, 22, 149, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 146, 142, 22, 149, 5, 14 }}, .both = &.{&.{ 146, 142, 22, 149, 5, 14 }} },
+    .{ .name = "vmoveto with a width", .glyphs = &.{&.{ 146, 142, 4, 149, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 146, 142, 4, 149, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 146, 142, 4, 149, 5, 14 }}, .both = &.{&.{ 146, 142, 4, 149, 5, 14 }} },
+    .{ .name = "vmoveto without", .glyphs = &.{&.{ 142, 4, 140, 141, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 142, 4, 140, 141, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 142, 4, 140, 141, 5, 14 }}, .both = &.{&.{ 142, 4, 140, 141, 5, 14 }} },
+    .{ .name = "every path operator", .glyphs = &.{&.{ 149, 159, 1, 139, 139, 21, 140, 141, 5, 142, 6, 143, 7, 140, 141, 142, 143, 144, 145, 8, 140, 141, 142, 143, 144, 145, 140, 141, 24, 140, 141, 140, 141, 142, 143, 144, 145, 25, 140, 141, 142, 143, 26, 140, 141, 142, 143, 27, 140, 141, 142, 143, 30, 140, 141, 142, 143, 31, 12, 0, 140, 141, 142, 143, 144, 145, 146, 12, 34, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 12, 35, 140, 141, 142, 143, 144, 145, 146, 147, 148, 12, 36, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 12, 37, 14 }}, .off = &.{&.{ 139, 139, 21, 140, 141, 5, 142, 6, 143, 7, 140, 141, 142, 143, 144, 145, 8, 140, 141, 142, 143, 144, 145, 140, 141, 24, 140, 141, 140, 141, 142, 143, 144, 145, 25, 140, 141, 142, 143, 26, 140, 141, 142, 143, 27, 140, 141, 142, 143, 30, 140, 141, 142, 143, 31, 12, 0, 140, 141, 142, 143, 144, 145, 146, 12, 34, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 12, 35, 140, 141, 142, 143, 144, 145, 146, 147, 148, 12, 36, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 12, 37, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 140, 141, 5, 142, 6, 143, 7, 140, 141, 142, 143, 144, 145, 8, 140, 141, 142, 143, 144, 145, 140, 141, 24, 140, 141, 140, 141, 142, 143, 144, 145, 25, 140, 141, 142, 143, 26, 140, 141, 142, 143, 27, 140, 141, 142, 143, 30, 140, 141, 142, 143, 31, 12, 0, 140, 141, 142, 143, 144, 145, 146, 12, 34, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 12, 35, 140, 141, 142, 143, 144, 145, 146, 147, 148, 12, 36, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 12, 37, 14 }}, .both = &.{&.{ 139, 139, 21, 140, 141, 5, 142, 6, 143, 7, 140, 141, 142, 143, 144, 145, 8, 140, 141, 142, 143, 144, 145, 140, 141, 24, 140, 141, 140, 141, 142, 143, 144, 145, 25, 140, 141, 142, 143, 26, 140, 141, 142, 143, 27, 140, 141, 142, 143, 30, 140, 141, 142, 143, 31, 12, 0, 140, 141, 142, 143, 144, 145, 146, 12, 34, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 12, 35, 140, 141, 142, 143, 144, 145, 146, 147, 148, 12, 36, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 12, 37, 14 }} },
+    .{ .name = "path operator clears the stack before a stem", .glyphs = &.{&.{ 139, 139, 21, 140, 141, 5, 149, 159, 1, 144, 145, 5, 14 }}, .off = &.{&.{ 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 139, 139, 21, 140, 141, 5, 149, 159, 1, 144, 145, 5, 14 }}, .both = &.{&.{ 144, 145, 5, 14 }} },
+    .{ .name = "path first, stem never removed", .glyphs = &.{&.{ 139, 139, 21, 149, 159, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 149, 159, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 139, 139, 21, 149, 159, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 149, 159, 5, 14 }} },
+    .{ .name = "subr of hints only", .glyphs = &.{&.{ 32, 10, 139, 139, 21, 144, 145, 5, 14 }}, .locals = &.{&.{ 149, 159, 1, 11 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "subr of hints only, global", .glyphs = &.{&.{ 32, 29, 139, 139, 21, 144, 145, 5, 14 }}, .globals = &.{&.{ 149, 159, 1, 11 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{&.{11}}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "hint subr called after the path", .glyphs = &.{&.{ 139, 139, 21, 32, 10, 144, 145, 5, 14 }}, .locals = &.{&.{ 149, 159, 1, 11 }}, .off = &.{&.{ 139, 139, 21, 32, 10, 144, 145, 5, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 139, 139, 21, 149, 159, 1, 144, 145, 5, 14 }}, .both = &.{&.{ 144, 145, 5, 14 }} },
+    .{ .name = "hint subr called after the path, global", .glyphs = &.{&.{ 139, 139, 21, 32, 29, 144, 145, 5, 14 }}, .globals = &.{&.{ 149, 159, 1, 11 }}, .off = &.{&.{ 139, 139, 21, 32, 29, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{&.{11}}, .flat = &.{&.{ 139, 139, 21, 149, 159, 1, 144, 145, 5, 14 }}, .both = &.{&.{ 144, 145, 5, 14 }} },
+    .{ .name = "subr leaves numbers behind the stem", .glyphs = &.{&.{ 32, 10, 21, 144, 145, 5, 14 }}, .locals = &.{&.{ 149, 159, 1, 139, 139, 11 }}, .off = &.{&.{ 32, 10, 21, 144, 145, 5, 14 }}, .off_locals = &.{&.{ 139, 139, 11 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "subr draws after the stem", .glyphs = &.{&.{ 32, 10, 144, 145, 5, 14 }}, .locals = &.{&.{ 149, 159, 1, 139, 139, 21, 11 }}, .off = &.{&.{ 32, 10, 144, 145, 5, 14 }}, .off_locals = &.{&.{ 139, 139, 21, 11 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "subr of numbers only before a stem", .glyphs = &.{&.{ 32, 10, 1, 139, 139, 21, 144, 145, 5, 14 }}, .locals = &.{&.{ 149, 159, 11 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{&.{ 149, 159, 11 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "subr of numbers, stem in the glyph, then another subr", .glyphs = &.{&.{ 32, 10, 1, 33, 10, 144, 145, 5, 14 }}, .locals = &.{ &.{ 149, 159, 11 }, &.{ 139, 139, 21, 11 } }, .off = &.{&.{ 33, 10, 144, 145, 5, 14 }}, .off_locals = &.{ &.{ 149, 159, 11 }, &.{ 139, 139, 21, 11 } }, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "empty subr", .glyphs = &.{&.{ 149, 159, 1, 32, 10, 139, 139, 21, 14 }}, .locals = &.{&.{11}}, .off = &.{&.{ 32, 10, 139, 139, 21, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "empty subr after the path", .glyphs = &.{&.{ 149, 159, 1, 139, 139, 21, 32, 10, 144, 145, 5, 14 }}, .locals = &.{&.{11}}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "two deleted calls", .glyphs = &.{&.{ 149, 159, 1, 139, 139, 21, 32, 10, 144, 145, 5, 33, 10, 14 }}, .locals = &.{ &.{ 149, 159, 1, 11 }, &.{11} }, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{ &.{11}, &.{11} }, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 149, 159, 1, 144, 145, 5, 14 }}, .both = &.{&.{ 144, 145, 5, 14 }} },
+    .{ .name = "a subr calls a subr of hints", .glyphs = &.{&.{ 32, 10, 139, 139, 21, 144, 145, 5, 14 }}, .locals = &.{ &.{ 33, 10, 11 }, &.{ 149, 159, 1, 11 } }, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{ &.{11}, &.{11} }, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "a subr calls a subr of hints, after a path", .glyphs = &.{&.{ 32, 10, 144, 145, 5, 14 }}, .locals = &.{ &.{ 139, 139, 21, 33, 10, 11 }, &.{ 149, 159, 1, 11 } }, .off = &.{&.{ 32, 10, 144, 145, 5, 14 }}, .off_locals = &.{ &.{ 139, 139, 21, 33, 10, 11 }, &.{11} }, .off_globals = &.{}, .flat = &.{&.{ 139, 139, 21, 149, 159, 1, 144, 145, 5, 14 }}, .both = &.{&.{ 144, 145, 5, 14 }} },
+    .{ .name = "stem, then subr that draws", .glyphs = &.{&.{ 149, 159, 1, 32, 10, 14 }}, .locals = &.{&.{ 139, 139, 21, 144, 145, 5, 11 }}, .off = &.{&.{ 32, 10, 14 }}, .off_locals = &.{&.{ 139, 139, 21, 144, 145, 5, 11 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "subr with a hintmask", .glyphs = &.{&.{ 149, 159, 18, 32, 10, 144, 145, 5, 14 }}, .locals = &.{&.{ 19, 128, 139, 139, 21, 11 }}, .off = &.{&.{ 32, 10, 144, 145, 5, 14 }}, .off_locals = &.{&.{ 139, 139, 21, 11 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 19, 128, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "subr that is a hintmask only", .glyphs = &.{&.{ 149, 159, 18, 32, 10, 139, 139, 21, 14 }}, .locals = &.{&.{ 19, 128, 11 }}, .off = &.{&.{ 139, 139, 21, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 19, 128, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "subr with numbers before hintmask", .glyphs = &.{&.{ 32, 10, 139, 139, 21, 14 }}, .locals = &.{&.{ 149, 159, 19, 128, 11 }}, .off = &.{&.{ 139, 139, 21, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 19, 128, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "stems in the glyph, hintmask in a subr", .glyphs = &.{&.{ 149, 159, 18, 169, 179, 32, 10, 139, 139, 21, 14 }}, .locals = &.{&.{ 19, 192, 11 }}, .off = &.{&.{ 139, 139, 21, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 169, 179, 19, 192, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "subr ends the glyph", .glyphs = &.{&.{ 149, 159, 1, 32, 10 }}, .locals = &.{&.{ 139, 139, 21, 14 }}, .off = &.{&.{ 32, 10 }}, .off_locals = &.{&.{ 139, 139, 21, 14 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "subr ends the glyph before junk", .glyphs = &.{&.{ 32, 10, 140, 141, 5 }}, .locals = &.{&.{ 139, 139, 21, 14 }}, .off = &.{&.{ 32, 10, 140, 141, 5 }}, .off_locals = &.{&.{ 139, 139, 21, 14 }}, .off_globals = &.{}, .flat = &.{&.{ 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "local and global", .glyphs = &.{&.{ 32, 10, 32, 29, 14 }}, .locals = &.{&.{ 149, 159, 1, 11 }}, .globals = &.{&.{ 139, 139, 21, 144, 145, 5, 11 }}, .off = &.{&.{ 32, 29, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{&.{ 139, 139, 21, 144, 145, 5, 11 }}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "local by number one", .glyphs = &.{&.{ 33, 10, 14 }}, .locals = &.{ &.{ 140, 141, 5, 11 }, &.{ 149, 159, 1, 139, 139, 21, 11 } }, .off = &.{&.{ 33, 10, 14 }}, .off_locals = &.{ &.{ 140, 141, 5, 11 }, &.{ 139, 139, 21, 11 } }, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+    .{ .name = "width, then a subr of stems", .glyphs = &.{&.{ 189, 32, 10, 139, 139, 21, 144, 145, 5, 14 }}, .locals = &.{&.{ 149, 159, 1, 11 }}, .default = 500, .nominal = 100, .off = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 189, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "width and stem inside a subr", .glyphs = &.{&.{ 32, 10, 139, 139, 21, 144, 145, 5, 14 }}, .locals = &.{&.{ 189, 149, 159, 1, 11 }}, .default = 500, .nominal = 100, .off = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{&.{ 189, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 189, 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "shared by two glyphs", .glyphs = &.{ &.{ 32, 10, 139, 139, 21, 144, 145, 5, 14 }, &.{ 32, 10, 140, 141, 5, 14 } }, .locals = &.{&.{ 149, 159, 1, 11 }}, .off = &.{ &.{ 139, 139, 21, 144, 145, 5, 14 }, &.{ 140, 141, 5, 14 } }, .off_locals = &.{&.{11}}, .off_globals = &.{}, .flat = &.{ &.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }, &.{ 149, 159, 1, 140, 141, 5, 14 } }, .both = &.{ &.{ 139, 139, 21, 144, 145, 5, 14 }, &.{ 140, 141, 5, 14 } } },
+    .{ .name = "two glyphs with widths", .glyphs = &.{ &.{ 189, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }, &.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 } }, .default = 500, .nominal = 100, .off = &.{ &.{ 189, 139, 139, 21, 144, 145, 5, 14 }, &.{ 139, 139, 21, 144, 145, 5, 14 } }, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{ &.{ 189, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }, &.{ 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 } }, .both = &.{ &.{ 189, 139, 139, 21, 144, 145, 5, 14 }, &.{ 139, 139, 21, 144, 145, 5, 14 } } },
+    .{ .name = "large width", .glyphs = &.{&.{ 250, 124, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .default = 2000, .nominal = -108, .off = &.{&.{ 250, 124, 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 250, 124, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 250, 124, 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "a number of three bytes", .glyphs = &.{&.{ 28, 7, 208, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 28, 7, 208, 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 28, 7, 208, 149, 159, 1, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 28, 7, 208, 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "odd operands after the width is taken", .glyphs = &.{&.{ 149, 159, 1, 144, 145, 146, 21, 14 }}, .default = 500, .nominal = 100, .off = &.{&.{ 144, 145, 146, 21, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 1, 144, 145, 146, 21, 14 }}, .both = &.{&.{ 144, 145, 146, 21, 14 }} },
+    .{ .name = "hintmask in a subr after a path", .glyphs = &.{&.{ 149, 159, 18, 32, 10, 14 }}, .locals = &.{&.{ 139, 139, 21, 19, 128, 144, 145, 5, 11 }}, .off = &.{&.{ 32, 10, 14 }}, .off_locals = &.{&.{ 139, 139, 21, 144, 145, 5, 11 }}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 139, 139, 21, 19, 128, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "nine stems counted before a path", .glyphs = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 139, 139, 21, 19, 255, 128, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 139, 139, 21, 19, 255, 128, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "numbers between two hintmasks", .glyphs = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 19, 255, 140, 141, 19, 255, 139, 139, 21, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 140, 141, 18, 19, 255, 140, 141, 19, 255, 139, 139, 21, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "two hintmasks after a path", .glyphs = &.{&.{ 149, 159, 18, 139, 139, 21, 19, 128, 19, 128, 144, 145, 5, 14 }}, .off = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }}, .off_locals = &.{}, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 139, 139, 21, 19, 128, 19, 128, 144, 145, 5, 14 }}, .both = &.{&.{ 139, 139, 21, 144, 145, 5, 14 }} },
+    .{ .name = "a subr of stems then a hintmask, called", .glyphs = &.{&.{ 33, 10, 139, 139, 21, 14 }}, .locals = &.{ &.{ 149, 159, 18, 169, 179, 11 }, &.{ 32, 10, 19, 192, 11 } }, .off = &.{&.{ 139, 139, 21, 14 }}, .off_locals = &.{ &.{ 169, 179, 11 }, &.{11} }, .off_globals = &.{}, .flat = &.{&.{ 149, 159, 18, 169, 179, 19, 192, 139, 139, 21, 14 }}, .both = &.{&.{ 139, 139, 21, 14 }} },
+};
+
+/// A Private DICT integer and its operator.
+fn dictWidth(v: i32, op: u8) [6]u8 {
+    var b: [6]u8 = .{ 29, 0, 0, 0, 0, op };
+    put(i32, &b, 1, v);
+    return b;
+}
+
+fn charstring(over: *const dehint.Overrides, id: u32, src: []const u8) []const u8 {
+    return over.get(id) orelse src;
+}
+
+test "crafted charstrings dehinted and desubroutinized as fontTools writes them" {
+    const gpa = testing.allocator;
+    for (crafted) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const widths = dictWidth(case.default, 20) ++ dictWidth(case.nominal, 21);
+        var t: TestFont = .{ .extra = &widths };
+        defer t.deinit();
+        try t.init(case.glyphs, case.locals, case.globals);
+        var order: [4]u16 = .{ 0, 1, 2, 3 };
+        const all = order[0..case.glyphs.len];
+        for ([_]Options{ .{ .hinting = false }, .{ .desubroutinize = true }, .{ .hinting = false, .desubroutinize = true } }, [_][]const []const u8{ case.off, case.flat, case.both }) |opts, want| {
+            var over = (try dehint.run(gpa, &t.cff, all, opts)).?;
+            defer over.deinit(gpa);
+            for (want, case.glyphs, 0..) |w, src, i| try testing.expectEqualSlices(u8, w, charstring(&over, @intCast(i), src));
+            if (opts.desubroutinize) continue;
+            for (case.off_locals, case.locals, 0..) |w, src, i| try testing.expectEqualSlices(u8, w, charstring(&over, csId(.local, 0, i), src));
+            for (case.off_globals, case.globals, 0..) |w, src, i| try testing.expectEqualSlices(u8, w, charstring(&over, csId(.global, 0, i), src));
+        }
+    }
+}
+
+test "the subset writes the dehinted glyph, global and local subroutine" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    // local 0: a stem, 0 0 rmoveto; global 0: a stem, 5 6 rlineto
+    const local = [_]u8{ 149, 159, 1, 139, 139, 21, 11 };
+    const global = [_]u8{ 149, 159, 1, 144, 145, 5, 11 };
+    try t.init(&.{&.{ 149, 159, 1, 32, 10, 32, 29, 14 }}, &.{&local}, &.{&global});
+    const font = try subset(gpa, &t.cff, &.{0}, .{ .hinting = false });
+    defer gpa.free(font);
+    const c: Cff = try .parse(font);
+    try testing.expectEqualSlices(u8, &.{ 32, 10, 32, 29, 14 }, try c.charstrings.get(0));
+    try testing.expectEqualSlices(u8, &.{ 139, 139, 21, 11 }, try (try c.fd(0)).subrs.get(0));
+    try testing.expectEqualSlices(u8, &.{ 144, 145, 5, 11 }, try c.global.get(0));
+}
+
+test "a call behind dropped hints is renumbered where it now stands" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    // local 0 unused; local 1: a stem, call local 2; local 2 draws. fontTools'
+    // `remove_hints` leaves the glyph calling the first of two subroutines,
+    // which calls the second
+    try t.init(&.{&.{ 33, 10, 14 }}, &.{ &.{11}, &.{ 149, 159, 1, 34, 10, 11 }, &.{ 139, 139, 21, 144, 145, 5, 11 } }, &.{});
+    const font = try subset(gpa, &t.cff, &.{0}, .{ .hinting = false });
+    defer gpa.free(font);
+    const c: Cff = try .parse(font);
+    const subrs = (try c.fd(0)).subrs;
+    try testing.expectEqual(2, subrs.count);
+    try testing.expectEqualSlices(u8, &.{ 32, 10, 14 }, try c.charstrings.get(0));
+    try testing.expectEqualSlices(u8, &.{ 33, 10, 11 }, try subrs.get(0));
+    try testing.expectEqualSlices(u8, &.{ 139, 139, 21, 144, 145, 5, 11 }, try subrs.get(1));
+}
+
+/// Whether the charstrings are followed: false when everything is kept as it
+/// is (`dehint.run` answers null).
+fn followed(glyphs: []const []const u8, locals: []const []const u8, globals: []const []const u8, extra: []const u8, opts: Options) !bool {
+    const gpa = testing.allocator;
+    var t: TestFont = .{ .extra = extra };
+    defer t.deinit();
+    try t.init(glyphs, locals, globals);
+    var order: [8]u16 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var over = (try dehint.run(gpa, &t.cff, order[0..glyphs.len], opts)) orelse return false;
+    over.deinit(gpa);
+    return true;
+}
+
+const no_hints: Options = .{ .hinting = false };
+const inlined: Options = .{ .desubroutinize = true };
+
+fn expectRefused(glyph: []const u8, locals: []const []const u8) !void {
+    try testing.expectError(error.Malformed, followed(&.{glyph}, locals, &.{}, &.{}, no_hints));
+}
+
+test "arithmetic keeps the hints, reserved operators are refused" {
+    // Type 2 (#5177) appendix A: and or not abs add sub div neg eq drop put get
+    // ifelse random mul sqrt dup exch index roll
+    for ([_]u8{ 3, 4, 5, 9, 10, 11, 12, 14, 15, 18, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30 }) |op| {
+        const glyph = [_]u8{ 139, 139, 12, op, 14 };
+        try testing.expect(!try followed(&.{&glyph}, &.{}, &.{}, &.{}, no_hints));
+        try testing.expectError(error.Malformed, followed(&.{&glyph}, &.{}, &.{}, &.{}, inlined));
+    }
+    for ([_]u8{ 0, 2, 9, 13, 15, 16, 17 }) |op| try expectRefused(&.{ 139, op, 14 }, &.{});
+    try expectRefused(&.{ 139, 12, 1, 14 }, &.{});
+    // the escape's second byte is missing
+    try expectRefused(&.{ 139, 139, 21, 12 }, &.{});
+}
+
+test "every path operator clears the argument stack; the stack holds 48" {
+    const forty: [40]u8 = @splat(139);
+    for ([_][]const u8{ &.{5}, &.{6}, &.{7}, &.{8}, &.{24}, &.{25}, &.{26}, &.{27}, &.{30}, &.{31}, &.{ 12, 0 }, &.{ 12, 34 }, &.{ 12, 35 }, &.{ 12, 36 }, &.{ 12, 37 } }) |op| {
+        var glyph: std.ArrayList(u8) = .empty;
+        defer glyph.deinit(testing.allocator);
+        for (0..2) |_| {
+            try glyph.appendSlice(testing.allocator, &forty);
+            try glyph.appendSlice(testing.allocator, op);
+        }
+        try glyph.append(testing.allocator, 14);
+        try testing.expect(try followed(&.{glyph.items}, &.{}, &.{}, &.{}, no_hints));
+    }
+    const full: [48]u8 = @splat(139);
+    try testing.expect(try followed(&.{&(full ++ [_]u8{ 5, 14 })}, &.{}, &.{}, &.{}, no_hints));
+    try expectRefused(&(full ++ [_]u8{ 139, 5, 14 }), &.{});
+}
+
+test "calls, masks and widths that cannot be followed" {
+    const sub = [_]u8{11};
+    // no number, a fraction, one before the first, one past the last
+    try expectRefused(&.{ 10, 14 }, &.{&sub});
+    try expectRefused(&.{ 255, 0, 0, 0, 1, 10, 14 }, &.{&sub});
+    try expectRefused(&.{ 251, 0, 10, 14 }, &.{&sub}); // -108
+    try expectRefused(&.{ 33, 10, 14 }, &.{&sub});
+    try testing.expect(try followed(&.{&.{ 32, 10, 14 }}, &.{&sub}, &.{}, &.{}, no_hints));
+    // one mask byte for one stem: there, and cut off; two for nine stems, one there
+    try testing.expect(try followed(&.{&.{ 149, 159, 1, 19, 0x80 }}, &.{}, &.{}, &.{}, no_hints));
+    try expectRefused(&.{ 149, 159, 1, 19 }, &.{});
+    try expectRefused(&(@as([18]u8, @splat(139)) ++ [_]u8{ 1, 19, 0x80 }), &.{});
+    // hmoveto takes an operand; rmoveto with none is read
+    try expectRefused(&.{ 22, 14 }, &.{});
+    try testing.expect(try followed(&.{&.{ 21, 14 }}, &.{}, &.{}, &.{}, no_hints));
+    // a width with a fraction, before a stem and before endchar
+    for ([_][]const u8{ &.{ 255, 0, 1, 0x80, 0, 149, 159, 1, 14 }, &.{ 255, 0, 1, 0x80, 0, 14 } }) |g| {
+        try testing.expect(!try followed(&.{g}, &.{}, &.{}, &.{}, no_hints));
+    }
+    // defaultWidthX with two operands
+    const two = [_]u8{ 139, 139, 20 };
+    try testing.expect(!try followed(&.{&.{ 149, 159, 1, 14 }}, &.{}, &.{}, &two, no_hints));
+}
+
+test "a subroutine number is a whole number, written in the charstring that calls" {
+    const sub = [_]u8{11};
+    // 108 subroutines: a number read as 0 would name the last one
+    var locals: [108][]const u8 = @splat(&sub);
+    try testing.expect(try followed(&.{&.{ 139, 10, 14 }}, &locals, &.{}, &.{}, no_hints));
+    try expectRefused(&.{ 255, 0, 0, 0, 1, 10, 14 }, &locals);
+    // local 0: `return`, call local 1 (empty), then call the subroutine whose
+    // number the glyph pushed: what stands before that call when inlined is the
+    // `return`, not a number. The glyph runs local 107 first.
+    const by_caller = [_]u8{ 11, 33, 10, 10, 11 };
+    locals[0] = &by_caller;
+    const glyph = [_]u8{ 139, 10, 34, 32, 10, 14 };
+    try testing.expect(try followed(&.{&glyph}, &locals, &.{}, &.{}, no_hints));
+    try testing.expectError(error.Malformed, followed(&.{&glyph}, &locals, &.{}, &.{}, inlined));
+}
+
+test "a stem before a call that has no number of its own is refused" {
+    // local 0 calls what its caller pushed, local 1: a stem and numbers behind
+    // it, so the hints would end two tokens before the call, and there are none
+    const by_caller = [_]u8{ 10, 11 };
+    const stem = [_]u8{ 149, 159, 1, 139, 139, 11 };
+    try expectRefused(&.{ 33, 32, 10, 14 }, &.{ &by_caller, &stem });
+}
+
+test "an empty charstring stays empty, dehinted and inlined" {
+    try testing.expect(try followed(&.{""}, &.{}, &.{}, &.{}, .{ .hinting = false, .desubroutinize = true }));
+}
+
+test "a subroutine that reads differently from two places keeps the hints" {
+    // local 0: a hintmask and its byte, then a number with one stem before (one
+    // mask byte) but the second mask byte with nine
+    const masked = [_]u8{ 19, 0x80, 0x8b, 11 };
+    const one = [_]u8{ 139, 149, 1, 32, 10, 14 };
+    const nine = @as([18]u8, @splat(139)) ++ [_]u8{ 1, 32, 10, 14 };
+    try testing.expect(try followed(&.{ &one, &one }, &.{&masked}, &.{}, &.{}, no_hints));
+    try testing.expect(!try followed(&.{ &one, &nine }, &.{&masked}, &.{}, &.{}, no_hints));
+    try testing.expectError(error.Malformed, followed(&.{ &one, &nine }, &.{&masked}, &.{}, &.{}, inlined));
+    // local 0 calls the subroutine whose number its caller pushed: local 1 has a
+    // stem, local 2 draws
+    const by_caller = [_]u8{ 10, 11 };
+    const stem = [_]u8{ 149, 159, 1, 11 };
+    const draw = [_]u8{ 139, 139, 21, 11 };
+    const a = [_]u8{ 33, 32, 10, 14 }; // local 1 by way of local 0
+    const b = [_]u8{ 34, 32, 10, 14 }; // local 2
+    try testing.expect(try followed(&.{ &a, &a }, &.{ &by_caller, &stem, &draw }, &.{}, &.{}, no_hints));
+    try testing.expect(!try followed(&.{ &a, &b }, &.{ &by_caller, &stem, &draw }, &.{}, &.{}, no_hints));
+    // and it cannot be inlined: the call has no number in its own charstring
+    try testing.expectError(error.Malformed, followed(&.{&a}, &.{ &by_caller, &stem, &draw }, &.{}, &.{}, inlined));
+    const after_call = [_]u8{ 33, 10, 10, 11 }; // call local 1, then call again
+    const empty = [_]u8{11};
+    try testing.expectError(error.Malformed, followed(&.{&.{ 34, 32, 10, 14 }}, &.{ &after_call, &empty, &draw }, &.{}, &.{}, inlined));
+    // a hint behind a call that would be deleted (fontTools asserts)
+    const late = [_]u8{ 149, 159, 1, 139, 139, 21, 32, 10, 149, 159, 3, 139, 139, 21, 14 };
+    try testing.expect(!try followed(&.{&late}, &.{&empty}, &.{}, &.{}, no_hints));
+}
+
+test "ten subroutines deep, not eleven; 65 536 tokens a glyph, not one more" {
+    const gpa = testing.allocator;
+    var bodies: [11][3]u8 = undefined;
+    var locals: [11][]const u8 = undefined;
+    for ([_]usize{ 10, 11 }, [_]bool{ true, false }) |n, ok| {
+        for (bodies[0..n], locals[0..n], 0..) |*b, *l, i| {
+            b.* = .{ @intCast(32 + i + 1), 10, 11 };
+            l.* = b;
+        }
+        locals[n - 1] = &.{11};
+        for ([_]Options{ no_hints, inlined }) |opts| {
+            const got = followed(&.{&.{ 32, 10, 14 }}, locals[0..n], &.{}, &.{}, opts);
+            if (ok) try testing.expect(try got) else try testing.expectError(error.Malformed, got);
+        }
+    }
+    const long = try gpa.alloc(u8, (1 << 16) + 1);
+    defer gpa.free(long);
+    @memset(long, 5);
+    long[(1 << 16) - 1] = 14;
+    try testing.expect(try followed(&.{long[0 .. 1 << 16]}, &.{}, &.{}, &.{}, no_hints));
+    long[(1 << 16) - 1] = 5;
+    long[1 << 16] = 14;
+    try expectRefused(long, &.{});
+}
+
+/// Subroutines that call each other: level 0 is a `return`, each level above
+/// calls the one below twenty times. Level 3 runs 1 + 20 * (2 + (1 + 20 * (2 +
+/// (1 + 20 * 3)))) ... 25 261 tokens, a glyph that calls it 25 264.
+const Fan = struct {
+    subs: [4][41]u8 = undefined,
+    items: [4][]const u8 = undefined,
+    const tokens = 25264;
+
+    fn init(f: *Fan) void {
+        for (&f.subs, &f.items, 0..) |*s, *item, k| {
+            if (k == 0) {
+                s[0] = 11;
+                item.* = s[0..1];
+                continue;
+            }
+            for (0..20) |j| s[j * 2 ..][0..2].* = .{ @intCast(139 - 107 + k - 1), 10 };
+            s[40] = 11;
+            item.* = s;
+        }
+    }
+
+    const glyph = [_]u8{ 139 - 107 + 3, 10, 14 };
+};
+
+test "all glyphs together run 2^24 tokens and 64 a byte of the table, not more" {
+    try testing.expectEqual(1 << 24, opsBudget(0));
+    try testing.expectEqual((1 << 24) + 64 * 1000, opsBudget(1000));
+    var fan: Fan = .{};
+    fan.init();
+    var glyphs: [700][]const u8 = @splat(&Fan.glyph);
+    var order: [700]u16 = undefined;
+    for (&order, 0..) |*o, i| o.* = @intCast(i);
+    // the most glyphs the budget pays for, by the table's size
+    var most: usize = 600;
+    while (most < glyphs.len - 1) : (most += 1) {
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(glyphs[0 .. most + 1], &fan.items, &.{});
+        if ((most + 1) * Fan.tokens > opsBudget(t.cff.data.len)) break;
+    }
+    try testing.expect(most > 600 and most < glyphs.len - 1);
+    for ([_]usize{ most, most + 1 }, [_]bool{ true, false }) |n, ok| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(glyphs[0..n], &fan.items, &.{});
+        const got = dehint.run(testing.allocator, &t.cff, order[0..n], no_hints);
+        if (ok) {
+            var over = (try got).?;
+            over.deinit(testing.allocator);
+        } else try testing.expectError(error.Malformed, got);
+    }
+    // the analysis that follows: exactly the tokens there are, not one fewer
+    for ([_]u64{ Fan.tokens, Fan.tokens - 1 }, [_]bool{ true, false }) |left, ok| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(glyphs[0..1], &fan.items, &.{});
+        t.analysis.ops_left = left;
+        if (ok) {
+            try t.run(order[0..1]);
+            try testing.expectEqual(0, t.analysis.ops_left);
+        } else try testing.expectError(error.Malformed, t.run(order[0..1]));
+    }
+}
+
+test "the Private DICTs and subroutines of the font dicts may be 64 KiB longer than the table" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    const glyph = [_]u8{ 139, 139, 21, 14 };
+    try t.init(&.{ &glyph, &glyph }, &.{}, &.{});
+    const font = try subset(gpa, &t.cff, &.{ 0, 1 }, .{});
+    defer gpa.free(font);
+    // two font dicts naming one Private DICT of `p` bytes and its subroutine of
+    // `s` bytes: held 2 * (p + 4 + s) in a table of the font, p, the Subrs
+    // INDEX (7 + s) and the FDArray (28)
+    const s = 40_000;
+    const limit_p = font.len + 28 + 3 + (1 << 16) - 4 - s;
+    for ([_]usize{ limit_p, limit_p + 1 }, [_]bool{ true, false }) |p, ok| {
+        var extra: std.ArrayList(u8) = .empty;
+        defer extra.deinit(gpa);
+        // operand 0 and operator `version`, one of them three bytes long when p is odd
+        const pad = p - 6;
+        if (pad % 2 == 1) try extra.appendSlice(gpa, &.{ 247, 0, 0 });
+        while (extra.items.len < pad) try extra.appendSlice(gpa, &.{ 139, 0 });
+        var subrs_entry: [6]u8 = .{ 29, 0, 0, 0, 0, op_subrs };
+        put(i32, &subrs_entry, 1, @intCast(p));
+        try extra.appendSlice(gpa, &subrs_entry);
+        const body = try gpa.alloc(u8, s);
+        defer gpa.free(body);
+        @memset(body, 11);
+        try appendIndex(gpa, &extra, body, &.{s});
+        const fd_at = extra.items.len;
+        var fd: [11]u8 = .{ 29, 0, 0, 0, 0, 29, 0, 0, 0, 0, op_private };
+        put(i32, &fd, 1, @intCast(p));
+        put(i32, &fd, 6, @intCast(font.len));
+        try appendIndex(gpa, &extra, &(fd ++ fd), &.{ 11, 22 });
+        try testing.expectEqual(28, extra.items.len - fd_at);
+        const bytes = try gpa.alloc(u8, font.len + extra.items.len);
+        defer gpa.free(bytes);
+        @memcpy(bytes[0..font.len], font);
+        @memcpy(bytes[font.len..], extra.items);
+        const e = try topEntry(font, op_fd_array);
+        put(i32, bytes, offsetOf(font, e) + 1, @intCast(font.len + fd_at));
+        if (ok) _ = try Cff.parse(bytes) else try testing.expectError(error.Malformed, Cff.parse(bytes));
     }
 }

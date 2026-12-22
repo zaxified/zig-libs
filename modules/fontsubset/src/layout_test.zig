@@ -1928,3 +1928,23 @@ test "sweep: a context by classes pays a step for each glyph of its coverage" {
         return error.TestUnexpectedResult;
     }
 }
+
+test "a context by classes keeps no rules for a class its coverage no longer meets" {
+    const gpa = testing.allocator;
+    // format 2: coverage glyph 1; glyph 1 class 1, glyph 2 class 2; a rule of
+    // one glyph and no lookups for each of the two classes. Glyph 2 is kept,
+    // but the coverage does not have it: its class's rules cannot apply, and
+    // fontTools drops them, so two sets are left (class 0 has none).
+    const ctx = be(&.{ 2, 30, 36, 3, 0, 14, 22, 1, 4, 1, 0, 1, 4, 1, 0, 1, 1, 1, 1, 1, 2, 1, 2 });
+    const gsub = try buildGsub(gpa, &.{5}, &.{&ctx}, 1);
+    defer gpa.free(gsub);
+    const map = [_]u16{ 0, 1, 2, 3 };
+    var out = try layout.subset(gpa, .{ .gsub = gsub }, &map, .{});
+    defer out.deinit(gpa);
+    const o = out.gsub.?;
+    const st = subtableAt(o, 0, 0);
+    try testing.expectEqual(2, rd(o, st));
+    try testing.expectEqual(2, rd(o, st + 6));
+    try testing.expectEqual(0, rd(o, st + 8));
+    try testing.expect(rd(o, st + 10) != 0);
+}
