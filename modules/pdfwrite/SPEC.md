@@ -301,6 +301,9 @@ file; the TrueType `/Length1` where the CFF subtype goes; `/FontFile2` for CFF; 
 (`a font with CFF outlines is embedded as a CIDFontType0C`, the TrueType dictionary test). Not mutated: the
 literals of the dictionaries (compared whole), the allocation-failure paths, the harness's choice of font.
 
+**Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
+changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
+
 CFF fonts (2026-12-22): `src/tests.zig` (the dictionaries a CIDFontType0 needs and none a Type 2 does; the font
 file is the bare table, version 1, not `OTTO`; one document with both kinds) and the fuzz harness (a third of the
 documents carry the CFF fixture; 800,000 driver runs clean, `cff_font` reached in 1/3 of them). Oracles with the
