@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL, not breaking:** with `Options.hinting` off (the default of the PDF
+  path, so `pdfwrite` output changes for CFF fonts) a CFF subset drops its hints the way fontTools'
+  `remove_hints` does: stems, hint masks and their mask bytes from every charstring and
+  subroutine, and the Private DICT's blue values, stem widths and snaps. A charstring with stack
+  arithmetic before a hint operator keeps its hints. Hinting on is unchanged.
+- **2026-12-22** — New option `Options.desubroutinize` (default off), additive: inline every
+  subroutine call of a CFF subset so the file has none (fontTools' `desubroutinize`); a call whose
+  number is not a literal is `error.Malformed`.
 - **2026-12-22** — **BEHAVIOURAL, not breaking (no-panic sweep: newly refused input, `error.Malformed`
   in every case):** a variable font with more than 1 024 axes (a real one has a dozen); a variation
   store whose tuples, read whether they count at the location or not, ask for more points than the

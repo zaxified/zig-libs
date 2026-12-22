@@ -377,9 +377,18 @@ pub const GlyphSet = struct {
 
 pub const Options = struct {
     /// Keep the instructions that fit TrueType outlines to a coarse pixel
-    /// grid. Paper and today's screens do without; a subset is then often half
-    /// the size. CFF subsets keep their hints either way: they are small.
+    /// grid, and the hints of CFF outlines (stems, hint masks, the Private
+    /// DICT's blue values and stem snaps). Paper and today's screens do
+    /// without; a TrueType subset is then often half the size. Off, a CFF
+    /// charstring loses its hint operators the way fontTools' `remove_hints`
+    /// does; a charstring that cannot be dehinted safely (stack arithmetic
+    /// before a hint operator) keeps its hints.
     hinting: bool = true,
+    /// CFF only: inline every subroutine call, so the subset has no
+    /// subroutines (fontTools' `desubroutinize`). Larger, but needs no
+    /// subroutine bias or nesting limit at the reader. A charstring whose
+    /// subroutine number is not a literal is refused as `Malformed`.
+    desubroutinize: bool = false,
     /// Subset although the font's `fsType` forbids it (the caller has a licence
     /// that says otherwise).
     ignore_embedding: bool = false,
@@ -510,7 +519,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         },
         .cff => {
             const c: cff.Cff = try .parse(font.cff.?);
-            program = try cff.subset(gpa, &c, all.order.items);
+            program = try cff.subset(gpa, &c, all.order.items, .{ .hinting = opts.hinting, .desubroutinize = opts.desubroutinize });
             try tables.append(gpa, .{ .name = "CFF ", .data = program });
         },
     }
@@ -1645,6 +1654,7 @@ const fixture = @embedFile("testdata/fixture.ttf");
 test {
     _ = @import("fuzz_test.zig");
     _ = @import("cff.zig");
+    _ = @import("dehint.zig");
     _ = @import("woff_test.zig");
     _ = @import("layout_test.zig");
     _ = @import("var.zig");
