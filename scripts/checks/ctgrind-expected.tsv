@@ -398,13 +398,14 @@ ecvrf	ReleaseFast	prove	1	0	4ee511666bbe0b29	f676793e0800a787
 ecvrf	ReleaseFast	verify	1	>=1	4ee511666bbe0b29	087c8ff4d336d9b1
 # ecvrf P-256 suites (2026-11-21): x = SK tainted through KeyPair.init + prove, Y declassified.
 # 10 in-file contexts each, all verdicts, none a branch on a digit of x or k (--stacks):
-# init: Scalar.fromBytes range verdict on SK (:85), isZero (:87), Y = x*B rejectIdentity
-# (p256 group.zig comb); prove: rejectIdentity of Gamma (windowed), k*B (comb), k*H
-# (windowed); p256 sign.rfc6979Nonce's candidate range + zero verdicts (RFC 6979's
-# re-derive loop, as p256's own sign row); fromBytes range verdicts on the validated SK
-# (:173) and on the published challenge c (:150). Lines as of the 2026-11-23 out-param init.
-ecvrf	ReleaseFast	p256_tai	1	10	21ba4add458d6872	663bc7677e9568a2
-ecvrf	ReleaseFast	p256_sswu	1	10	21ba4add458d6872	f76f0676dd5adaed
+# init: Scalar.fromBytes range verdict on SK (:86), isZero (:88), Y = x*B rejectIdentity
+# (p256 group.zig comb); prove: fromBytes range verdict on SK (:158), rejectIdentity of Gamma
+# (windowed), k*B (comb), k*H (windowed); p256 sign.rfc6979Nonce's candidate range + zero
+# verdicts (RFC 6979's re-derive loop, as p256's own sign row); fromBytes range verdict on the
+# published challenge c (:154). Lines as of 2026-12-22, when the SK check of prove moved to its
+# start and became an error (contexts re-read with --stacks: the same ten).
+ecvrf	ReleaseFast	p256_tai	1	10	3b2145797e2de579	663bc7677e9568a2
+ecvrf	ReleaseFast	p256_sswu	1	10	3b2145797e2de579	f76f0676dd5adaed
 ed448	ReleaseFast	full	1	3	0cddbe27f24c4815	5853bb35135afb85
 ed448	ReleaseFast	ladder	1	0	76021f6217987e2f	43db8426e0d6c6e7
 # ed448 condsub (2026-12-16): `scalar.add` on two tainted canonical scalars, i.e. one `condSubBy`.
@@ -688,8 +689,8 @@ slhdsa	ReleaseFast	seed	1	4	960caaf9efdcbd42	e0fdde7f5c62a2d6
 # them only as the harness doc says (an honest consequence, not a secret the signature hides).
 # Signing is not constant-time hardened (SPEC.md); seed 4 SAME.
 slhdsa	ReleaseFast	prf	1	9	960caaf9efdcbd42	e0fdde7f5c62a2d6
-falcon	ReleaseFast	sign	1	<=133	63787693d6e8ffac	3f5a6dbb61a76d9d
-falcon	ReleaseFast	sign_expanded	1	<=133	63787693d6e8ffac	3f5a6dbb61a76d9d
+falcon	ReleaseFast	sign	1	<=133	dfb5610ceef96982	3f5a6dbb61a76d9d
+falcon	ReleaseFast	sign_expanded	1	<=133	dfb5610ceef96982	3f5a6dbb61a76d9d
 bls12_381	ReleaseFast	field	1	1	34554e58b5249b0f	c1e8a3c184eada53
 # 2026-10-02 — Fr off std.crypto.ff, bls12_381 ctSelect + Fp2.isZero barriers.
 # `Fr` (bls12_381, bn254) is now `montint.Field`; ff branched on secrets in
@@ -2692,8 +2693,8 @@ webhooksig	ReleaseFast	sign	1	61	99ebf741d5c4c50b	854ae236c5fea038	cpu=x86_64
 # falcon -- the OPEN fpr question (SPEC Threat model: 112 of 133 native contexts in fpr.zig), larger
 # on x86_64: pack +67, add +88, half -26, sampler -12 vs native. A bound, as the native row; not a
 # resolution.
-falcon	ReleaseFast	sign	1	<=222	63787693d6e8ffac	3f5a6dbb61a76d9d	cpu=x86_64
-falcon	ReleaseFast	sign_expanded	1	<=222	63787693d6e8ffac	3f5a6dbb61a76d9d	cpu=x86_64
+falcon	ReleaseFast	sign	1	<=222	dfb5610ceef96982	3f5a6dbb61a76d9d	cpu=x86_64
+falcon	ReleaseFast	sign_expanded	1	<=222	dfb5610ceef96982	3f5a6dbb61a76d9d	cpu=x86_64
 #
 # chachapoly ReleaseSafe -- the poly1305 positive control (>=1) exists only on the AVX2 lane path; the
 # scalar MAC has no checked lane arithmetic. Dropped for x86_64 with this reason; the other controls

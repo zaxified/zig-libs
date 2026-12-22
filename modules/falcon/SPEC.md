@@ -6,7 +6,7 @@
 
 **Scope:** core — Falcon Round-3 reference as shipped in liboqs 0.16.0 / PQClean (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-11 (1298/1439, 141 eq) · src 3712801cec904e63
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (1309/1450, 141 eq) · src 24ebebc90c2f7526
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FALCON_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; key generation with a stuck random source and the signer PRNG's counter overflow fixed; 4 LOW noted)
 
@@ -201,6 +201,8 @@ is executed).
   *Threat model / limits*), `src/stackprobe_test.zig`, `src/stackprobe2_test.zig`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-22** (the limits of key generation, its error path, the PRNG counter): 11 mutants, 11 killed
+  (1 as a hang, the behaviour before the fix), 0 open.
 - **Delta mutation 2026-12-11** (expanded key): 13 mutants over the tree builder, the tree sampler, the expanded target/map-back, the Gram product and the wipe: 13 killed (3 as hangs), by the sign-KAT replay through the expanded key and the expanded/plain byte-equality test.
 - **Delta mutation 2026-11-25** (padded signatures): 26 mutants, 26 killed, 0 open; one new test in `padded_test.zig`.
 
