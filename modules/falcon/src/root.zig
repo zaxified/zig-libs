@@ -284,7 +284,7 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
         /// precomputed ffSampling tree. See `keygen.zig`.
         pub const SigningKey = Self.Keygen.SigningKey;
 
-        pub const KeygenError = error{NotInvertible};
+        pub const KeygenError = Self.Keygen.KeygenError;
 
         /// Generate a fresh Falcon key pair into the caller's `sk_out` /
         /// `pk_out` (`sk_out` is zeroed on error). `rng` is the entropy
@@ -293,7 +293,8 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
         /// `crypto_sign_keypair` for byte-exact KAT reproduction (see
         /// `keygen_sign_test.zig`). The signing key is never returned by
         /// value, and the stack the generation dirtied is zeroed
-        /// (`burn.zig`).
+        /// (`burn.zig`). `error.EntropyFailure`: `rng` returned the same
+        /// bytes again and again (a `std.Random` has no other way to fail).
         pub fn generateKeyPair(
             rng: std.Random,
             sk_out: *Self.SigningKey,

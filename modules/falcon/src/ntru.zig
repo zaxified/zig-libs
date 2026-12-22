@@ -911,12 +911,20 @@ fn mkgauss(rng: std.Random, logn: u5) i32 {
 /// Fill f with Gaussian coefficients, restarting any coefficient outside
 /// -127..127 and forcing the coefficient sum odd (so Res(f, x^n+1) is
 /// odd, as the binary GCD requires) — reference poly_small_mkgauss.
-fn polySmallMkgauss(rng: std.Random, f: []i8, logn: u5) void {
+///
+/// The reference redraws without a limit. A source that repeats one 8-byte
+/// block gives n equal coefficients, whose sum is even, so the last one is
+/// redrawn forever; `max_redraws` turns that into an error. A working source
+/// redraws the last coefficient with probability 1/2 and the others almost
+/// never, so it meets the limit with probability 2^-256.
+fn polySmallMkgauss(rng: std.Random, f: []i8, logn: u5) error{EntropyFailure}!void {
     const n = @as(usize, 1) << logn;
     var mod2: u32 = 0;
     for (0..n) |u| {
         var s: i32 = undefined;
-        while (true) {
+        var redraws: usize = 0;
+        while (true) : (redraws += 1) {
+            if (redraws == max_redraws) return error.EntropyFailure;
             s = mkgauss(rng, logn);
             if (s < -127 or s > 127) continue;
             if (u == n - 1) {
@@ -929,6 +937,14 @@ fn polySmallMkgauss(rng: std.Random, f: []i8, logn: u5) void {
         f[u] = @intCast(s);
     }
 }
+
+/// Draws per coefficient before `polySmallMkgauss` gives up.
+const max_redraws = 256;
+
+/// (f, g) candidates before `Ntru.generate` gives up. One in 10.3 is accepted
+/// at n = 512 and one in 20.7 at n = 1024 (measured, 300 and 150 keys), so a
+/// working source meets the limit with probability below 2^-250.
+const max_candidates = 1 << 12;
 
 // ---- NTRUSolve: the tower-of-number-fields recursion ----
 
@@ -1799,13 +1815,16 @@ pub fn Ntru(comptime Ring: type) type {
         /// acceptance loop (encoding-width limit, ||(g,-f)||^2 bound,
         /// FP Gram-Schmidt bnorm bound, f invertible mod q, NTRU
         /// equation solvable) retries internally until a valid basis is
-        /// found — the spec's own analysis says a few tries suffice, so
-        /// no iteration cap is exposed here.
+        /// found: about 10 tries at n = 512, 20 at n = 1024. `error.EntropyFailure` when
+        /// `max_candidates` of them fail, or one coefficient cannot be drawn
+        /// (`polySmallMkgauss`): `rng` repeats itself. A `std.Random` cannot
+        /// report a failure, so this is how a stuck one shows.
         ///
         /// The basis is written into the caller's `out` (a secret, so it is
         /// not returned by value); `out` holds rejected candidates while the
-        /// loop runs and the accepted basis on return.
-        pub fn generate(rng: std.Random, out: *Basis) void {
+        /// loop runs and the accepted basis on return. On error it holds the
+        /// last rejected candidate; the caller wipes it.
+        pub fn generate(rng: std.Random, out: *Basis) error{EntropyFailure}!void {
             const logn = Ring.logn;
             const n = Ring.n;
             comptime std.debug.assert(Ring.n == @as(usize, 1) << Ring.logn);
@@ -1830,9 +1849,9 @@ pub fn Ntru(comptime Ring: type) type {
             defer std.crypto.secureZero(f64, &rt3);
             const fg_lim: i32 = @as(i32, 1) << (max_fg_bits[logn] - 1);
 
-            outer: while (true) {
-                polySmallMkgauss(rng, &basis.f, logn);
-                polySmallMkgauss(rng, &basis.g, logn);
+            outer: for (0..max_candidates) |_| {
+                try polySmallMkgauss(rng, &basis.f, logn);
+                try polySmallMkgauss(rng, &basis.g, logn);
 
                 // Coefficients must fit the trimmed sk encoding.
                 for (0..n) |u| {
@@ -1882,6 +1901,7 @@ pub fn Ntru(comptime Ring: type) type {
 
                 return;
             }
+            return error.EntropyFailure;
         }
     };
 }

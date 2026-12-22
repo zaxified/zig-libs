@@ -55,7 +55,8 @@ pub fn Codec(comptime Ring: type) type {
         }
 
         /// Encode a polynomial with coefficients in [0, q) as 14-bit packed
-        /// bytes.
+        /// bytes. The range is asserted, not returned as an error: every
+        /// polynomial this module hands out is reduced.
         pub fn modqEncode(out: *[Self.modq_encoded_len]u8, in: *const Ring.Poly) void {
             var acc: u32 = 0;
             var acc_len: u5 = 0;
@@ -110,8 +111,9 @@ pub fn Codec(comptime Ring: type) type {
         /// in the valid range `trimI8Decode` accepts (i.e. NOT the
         /// forbidden minimum -2^(bits-1)); this is an encoder for
         /// coefficients this module itself produced (keygen's sampled
-        /// f/g/F), not a decoder for untrusted bytes, so it asserts
-        /// rather than errors. `out.len` must be exactly n*bits/8.
+        /// f/g/F), not a decoder for untrusted bytes, so it reports
+        /// nothing: a value outside the range keeps only its low `bits`
+        /// bits and the encoding is that of another key.
         pub fn trimI8Encode(comptime bits: u4, out: *[Ring.n * bits / 8]u8, in: *const [Ring.n]i8) void {
             const mask1: u32 = (@as(u32, 1) << bits) - 1;
             var acc: u32 = 0;

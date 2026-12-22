@@ -944,3 +944,103 @@ test "berExp: a mid-range exponent (33 ln 2) never accepts" {
     const x = fpr.mul(fpr.of(33), fpr.log2);
     for (0..400) |_| try std.testing.expect(!gaussian.berExp(&prng, x, 0.5));
 }
+
+// ---- no-panic sweep 2026-12-22 ---------------------------------------------
+
+test "sweep 2026-12-22: the signer PRNG's block counter wraps at 2^64 instead of overflowing" {
+    // Seed bytes 48..56 are the counter. Four blocks before the wrap the first
+    // refill runs over it: its blocks 4..7 are the blocks 0..3 of counter 0.
+    var seed: [56]u8 = @splat(0x5c);
+    std.mem.writeInt(u64, seed[48..56], 0, .little);
+    const zero = gaussian.Prng.init(&seed);
+    std.mem.writeInt(u64, seed[48..56], std.math.maxInt(u64) - 3, .little);
+    var wrapped = gaussian.Prng.init(&seed);
+    for (0..4) |blk| {
+        for (0..16) |word| {
+            const at = (blk << 2) + (word << 5);
+            try std.testing.expectEqualSlices(u8, zero.buf[at..][0..4], wrapped.buf[at + 16 ..][0..4]);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 4), std.mem.readInt(u64, wrapped.state[48..56], .little));
+    seed = @splat(0xff);
+    var ones = gaussian.Prng.init(&seed);
+    _ = ones.getU64();
+    try std.testing.expectEqual(@as(u64, 7), std.mem.readInt(u64, ones.state[48..56], .little));
+}
+
+/// A stuck entropy source: `pattern` over and over after `prefix`. Counts what
+/// it gave.
+const StuckRng = struct {
+    prefix: []const u8 = &.{},
+    pattern: []const u8,
+    pos: usize = 0,
+
+    fn fill(self: *StuckRng, buf: []u8) void {
+        for (buf) |*b| {
+            b.* = if (self.pos < self.prefix.len)
+                self.prefix[self.pos]
+            else
+                self.pattern[(self.pos - self.prefix.len) % self.pattern.len];
+            self.pos += 1;
+        }
+    }
+    fn random(self: *StuckRng) std.Random {
+        return std.Random.init(self, fill);
+    }
+};
+
+test "sweep 2026-12-22: generateKeyPair refuses a constant entropy source instead of drawing forever" {
+    for ([_]u8{ 0x00, 0x01, 0x5a, 0x7f, 0x80, 0xff }) |byte| {
+        var rng = StuckRng{ .pattern = &.{byte} };
+        var sk: falcon.SigningKey = undefined;
+        var pk: falcon.PublicKey = undefined;
+        try std.testing.expectError(error.EntropyFailure, falcon.generateKeyPair(rng.random(), &sk, &pk));
+        try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sk), 0));
+        // 511 coefficients drawn once, the last one 256 times; 32 bytes each.
+        try std.testing.expectEqual(@as(usize, (511 + 256) * 32), rng.pos);
+
+        rng.pos = 0;
+        var sk10: falcon.SigningKey1024 = undefined;
+        var pk10: falcon.PublicKey1024 = undefined;
+        try std.testing.expectError(error.EntropyFailure, falcon.generateKeyPair1024(rng.random(), &sk10, &pk10));
+        try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sk10), 0));
+        try std.testing.expectEqual(@as(usize, (1023 + 256) * 16), rng.pos);
+    }
+}
+
+/// The entropy of one Falcon-512 polynomial drawn without a redraw and refused:
+/// coefficient 0 is 32 (two table draws of 16, over the 6-bit key encoding),
+/// the last is 1, the rest 0.
+fn refusedPoly() [poly.Ring512.n * 32]u8 {
+    const n = poly.Ring512.n;
+    var pattern: [n * 32]u8 = @splat(0); // a zero draw samples 0
+    const nonzero: u64 = 1 << 62; // the sample is not 0; the next draw says which
+    const is16: u64 = 77391054539; // P(x >= 17 | x > 0) scaled: samples 16
+    const is1: u64 = (1 << 63) - 1;
+    for ([_]usize{ 0, 16 }) |at| {
+        std.mem.writeInt(u64, pattern[at..][0..8], nonzero, .little);
+        std.mem.writeInt(u64, pattern[at + 8 ..][0..8], is16, .little);
+    }
+    std.mem.writeInt(u64, pattern[(n - 1) * 32 ..][0..8], nonzero, .little);
+    std.mem.writeInt(u64, pattern[(n - 1) * 32 + 8 ..][0..8], is1, .little);
+    return pattern;
+}
+
+test "sweep 2026-12-22: generateKeyPair refuses a source that gets stuck between f and g" {
+    const f = refusedPoly();
+    var rng = StuckRng{ .prefix = &f, .pattern = &.{0} };
+    var sk: falcon.SigningKey = undefined;
+    var pk: falcon.PublicKey = undefined;
+    try std.testing.expectError(error.EntropyFailure, falcon.generateKeyPair(rng.random(), &sk, &pk));
+    try std.testing.expectEqual(@as(usize, f.len + (511 + 256) * 32), rng.pos);
+}
+
+test "sweep 2026-12-22: generateKeyPair gives up on a source that repeats one refused candidate" {
+    const pattern = refusedPoly();
+    var rng = StuckRng{ .pattern = &pattern };
+    var sk: falcon.SigningKey = undefined;
+    var pk: falcon.PublicKey = undefined;
+    try std.testing.expectError(error.EntropyFailure, falcon.generateKeyPair(rng.random(), &sk, &pk));
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sk), 0));
+    try std.testing.expectEqual(@as(usize, 4096 * 2 * pattern.len), rng.pos);
+}

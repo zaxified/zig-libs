@@ -86,7 +86,8 @@ try pk10.verify(message, nonce, sig_field); // 0x2a header byte on sig_field
 const msg10 = try falcon.openNistSignedMessage1024(&pk10, sm);
 
 // Keygen + sign (see the constant-time caveat above before production
-// signing). `rng` is any std.Random backed by a CSPRNG.
+// signing). `rng` is any std.Random backed by a CSPRNG. One that repeats itself is
+// error.EntropyFailure in key generation; signing cannot notice it.
 var signing_key: falcon.SigningKey = undefined;
 var public_key: falcon.PublicKey = undefined;
 try falcon.generateKeyPair(rng, &signing_key, &public_key);
