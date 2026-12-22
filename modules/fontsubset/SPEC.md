@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-19 · mutation 2026-12-22 (1003/1044, 41 eq) · src 8a3f8a11146604a1
 
-**Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public · panic 2026-12-22 (sweep of every pub entry point, `Font`, `GlyphSet`, `subset` and the readers behind them: five MED and one HIGH fixed, each shown by a test that failed before: a tangle of composites over empty glyphs walked 2^depth times from 1 KB, unused tuples of `gvar` read unbudgeted, overlapping `cmap` format 12 groups, a CFF glyph set running 65 536 tokens a glyph, 256 font dicts naming one Private DICT, a class context walking its coverage once a glyph; plus a 1 024-axis cap and 32-bit arithmetic)
+**Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public · panic 2026-12-22 (sweep of every pub entry point, `Font`, `GlyphSet`, `subset` and the readers behind them: one HIGH and six MED fixed, each shown by a test that failed before: a tangle of composites over empty glyphs walked 2^depth times from 1 KB, unused tuples of `gvar` read unbudgeted, overlapping `cmap` format 12 groups, a CFF glyph set running 65 536 tokens a glyph, 256 font dicts naming one Private DICT, a class context walking its coverage once a glyph; plus a 1 024-axis cap and 32-bit arithmetic)
 
 **Performance:** not measured
 
@@ -150,8 +150,11 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
   Top DICT's when a dict has none), as pdf.js normalises it, so readers that combine the two
   levels differently agree. The Top DICT keeps `FontBBox`; names, notice, UniqueID/XUID,
   PaintType and the like are not written.
-- **CFF hints are always kept**: `Options.hinting` drops TrueType instructions only; CFF hints
-  are small, and dropping them needs fontTools' dehinting decompiler (backlog).
+- **CFF hints follow `Options.hinting`** (since 2026-12-22): off, `dehint.zig` ports fontTools'
+  `remove_hints` (stems, hint masks and their bytes, the Private DICT's blue values, stem
+  widths and snaps); a charstring with stack arithmetic before a hint operator keeps its hints.
+  `Options.desubroutinize` inlines every call (a non-literal subroutine number is `Malformed`).
+  Checked against fontTools' subsetter (`--no-hinting`, `--desubroutinize`) in `interop-fontsubset`.
 - **The web font (`Options.cmap`)**: a `cmap` of every character of the source's map whose
   glyph the caller's set holds (fontTools' rule for a glyph request: components added by the
   closure bring no characters), read through `Font.glyph` so it says what a lookup says.
@@ -699,8 +702,7 @@ None.
   subset as `/FontFile3` `/CIDFontType0C` under a `CIDFontType0`; see its SPEC, Design decisions "CFF fonts").
 - Decompose `seac` glyphs (base and accent charstrings merged, the accent moved by adx/ady,
   hints dropped or merged) instead of refusing them (`SeacGlyph`). No font on hand uses it.
-- Drop CFF hints when `Options.hinting` is off (fontTools' `remove_hints`: stems, hintmasks,
-  the Private DICT's blue values), and optionally desubroutinize.
+- ~~Drop CFF hints when `Options.hinting` is off, and optionally desubroutinize~~ **Done 2026-12-22.**
 - Kerning from `GPOS` for a document writer (pair adjustments read for the glyphs of a run):
   none of the writers here shapes text. (The web font keeps GPOS since 2026-12-22.)
 - ~~**Variable fonts to static instances**~~ **Done 2026-12-22** for TrueType outlines:

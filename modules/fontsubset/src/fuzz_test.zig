@@ -103,7 +103,7 @@ fn layoutRange(which: usize) struct { usize, usize } {
     return .{ lo, hi };
 }
 
-const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced, feature_variations_damaged, store_damaged, layout_var_refused, layout_var_kept, features_chosen, no_features, scripts_chosen };
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced, feature_variations_damaged, store_damaged, layout_var_refused, layout_var_kept, features_chosen, no_features, scripts_chosen, cff_dehinted, cff_desubroutinized };
 
 const feature_pool = [_][4]u8{ "liga".*, "kern".*, "mark".*, "mkmk".*, "rvrn".*, "locl".*, "calt".*, "curs".*, "rlig".*, "init".*, "zzzz".* };
 const script_pool = [_]fs.LayoutScript{
@@ -177,7 +177,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     }
     _ = f.advance(src.value(u16));
 
-    var opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0, .cmap = src.index(3) == 0 };
+    var opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0, .cmap = src.index(3) == 0, .desubroutinize = src.index(3) == 0 };
     if (opts.cmap) opts.flavor = switch (src.index(4)) {
         0 => .woff,
         1 => .woff2,
@@ -321,6 +321,8 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (!opts.cmap and has_layout) return error.LayoutInPdfSubset;
     if (f.outlines == .cff) {
         mark(.cff_subset_made);
+        if (!opts.hinting) mark(.cff_dehinted);
+        if (opts.desubroutinize) mark(.cff_desubroutinized);
         // no fixture of CFF outlines has GSUB: no closure adds glyphs
         if (s.glyph_count != set.glyphs().len) return error.CffGlyphsAdded;
         if (s.cff.?.len > 2 * f.cff.?.len + 256) return error.OutlinesGrew;
