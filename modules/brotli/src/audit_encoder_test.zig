@@ -348,3 +348,31 @@ test "A1 m101: a job size below min_job_size counts as min_job_size" {
     defer gpa.free(back);
     try testing.expectEqualSlices(u8, input, back);
 }
+
+// ---------------------------------------------------------------------------
+// `.q11` out of memory while the candidate parses are trial-written
+// ---------------------------------------------------------------------------
+
+test "compressWith .q11: every allocation failing in turn gives OutOfMemory or the same bytes, nothing freed twice" {
+    // Regression: a failed allocation inside the trial writes of the
+    // candidate parses left `Core.cmds` aliasing one of them, and `deinit`
+    // freed that parse twice (found on a 2 KiB WOFF2 table stream).
+    const gpa = testing.allocator;
+    const inputs = [_][]const u8{ @embedFile("testdata/monkey"), @embedFile("testdata/cp1251-utf16le") };
+    for (inputs) |input| {
+        for ([_]encoder.Mode{ .generic, .font }) |m| {
+            const opts: encoder.CompressOptions = .{ .effort = .q11, .mode = m };
+            const want = try encoder.compressWith(gpa, input, opts);
+            defer gpa.free(want);
+            var fail_at: usize = 0;
+            while (true) : (fail_at += 1) {
+                var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+                if (encoder.compressWith(failing.allocator(), input, opts)) |got| {
+                    defer failing.allocator().free(got);
+                    try testing.expectEqualSlices(u8, want, got);
+                    break;
+                } else |err| try testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+    }
+}
