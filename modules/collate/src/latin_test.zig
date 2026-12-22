@@ -226,6 +226,9 @@ test "primary words: what they leave to the table's entries" {
     try expectWords(root.withOptions(.{ .numeric = true }), "ab", 2);
     // a mark or a character past the table after a letter: the entry, which bails out
     try expectWords(root, "e\u{301}", null);
+    // even where the letter alone would already decide: Danish "a" + U+030A is "å", after "z"
+    try expectPair(init("da", .{}), "a\u{30A}", "b", false);
+    try testing.expectEqual(std.math.Order.gt, init("da", .{}).compare("a\u{30A}", "b"));
     try expectWords(root, "a\u{3B3}", null);
     // a lead byte without its continuation, an overlong form, a stray continuation byte
     try expectWords(root, "\xc3A", null);
@@ -265,6 +268,10 @@ test "primary words: a table's own [reorder] is left out where it keeps the orde
     const ru = init("ru", .{});
     try expectWords(ru, "abc", 3);
     try expectWords(ru, "a1-", 3);
+    // and `compare` itself uses them there
+    const before = hooks.prim_steps;
+    try testing.expectEqual(std.math.Order.lt, hooks.latinCompare(ru, "abc", "bcd").?);
+    try testing.expectEqual(before + 2, hooks.prim_steps); // "a" and "b" decide
     // Greek moves U+00B5 (micro sign, a Greek letter) before the Latin letters: the words, which
     // hold unmoved weights, stay unused, and the table's entries weigh every character, moved
     const el = init("el", .{});
