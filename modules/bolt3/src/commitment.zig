@@ -79,8 +79,9 @@ pub fn htlcTxFee(feerate_per_kw: u32, offered: bool, format: Format) u64 {
 /// `feerate_per_kw * (724 | 1124 + 172 * n) / 1000`, 0 under zero-fee commitments.
 pub fn commitmentFee(feerate_per_kw: u32, untrimmed_htlcs: usize, format: Format) u64 {
     if (format.zero_fee_commitments) return 0;
-    const weight: u64 = (if (format.anchors) @as(u64, 1124) else 724) + 172 * @as(u64, untrimmed_htlcs);
-    return @as(u64, feerate_per_kw) * weight / 1000;
+    // Saturating: the count is the caller's, and no count a transaction can hold comes near the limit.
+    const weight: u64 = (if (format.anchors) @as(u64, 1124) else 724) +| 172 *| @as(u64, untrimmed_htlcs);
+    return (@as(u64, feerate_per_kw) *| weight) / 1000;
 }
 
 // ── commitment number obscuring ─────────────────────────────────────────
@@ -462,7 +463,8 @@ pub fn htlcWitnessScript(allocator: Allocator, p: CommitmentParams, h: Htlc) All
 pub fn htlcUntrimmed(p: CommitmentParams, h: Htlc) bool {
     const sat: u64 = h.amount_msat / 1000;
     const fee = htlcTxFee(p.feerate_per_kw, h.offered, p.format);
-    return sat >= p.dust_limit_satoshis + fee;
+    // Not `sat >= dust_limit + fee`: the dust limit is the peer's `u64` and the sum can overflow.
+    return sat >= fee and sat - fee >= p.dust_limit_satoshis;
 }
 
 /// BOLT#3 §Commitment Transaction Construction: the owner's commitment transaction with its
@@ -524,7 +526,8 @@ pub fn buildCommitment(allocator: Allocator, p: CommitmentParams) Error!Commitme
     }
     if (f.zero_fee_commitments) {
         var others: i64 = 0;
-        for (pending.items) |o| others += o.value;
+        // HTLC amounts are the peer's; a sum past i64 is past any funding amount too, so it may saturate.
+        for (pending.items) |o| others +|= o.value;
         const diff = @max(funding - others, 0);
         try pending.append(a, .{
             .value = @min(diff, shared_anchor_max_sat),
@@ -604,12 +607,15 @@ pub const HtlcTx = struct {
 /// of the commitment built from `p`): version as the commitment, locktime `cltv_expiry` for a timeout
 /// and 0 for a success, sequence 1 under anchors and 0 otherwise, one output of the HTLC amount minus
 /// the fee into the `to_local`-style script.
+/// `error.NotAnHtlcOutput` also when `output_index` or the HTLC it names does not exist, which a `p` or a
+/// `c` that do not go together can cause.
 pub fn buildHtlcTx(allocator: Allocator, p: CommitmentParams, c: Commitment, output_index: usize) Error!HtlcTx {
     if (output_index >= c.kinds.len) return error.NotAnHtlcOutput;
     const hi = switch (c.kinds[output_index]) {
         .htlc => |i| i,
         else => return error.NotAnHtlcOutput,
     };
+    if (hi >= p.htlcs.len or output_index >= c.tx.vout.len) return error.NotAnHtlcOutput;
     const h = p.htlcs[hi];
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();

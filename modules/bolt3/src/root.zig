@@ -402,6 +402,7 @@ const hex32 = testkit.hex.literal;
 const hex33 = testkit.hex.literal;
 
 test {
+    _ = @import("panic_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("commitment.zig");
     _ = @import("commitment_vectors.zig");

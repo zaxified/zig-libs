@@ -5,6 +5,7 @@
 const std = @import("std");
 const bip340 = @import("bip340");
 const tree = @import("tree.zig");
+const root = @import("root.zig");
 
 const testing = std.testing;
 
@@ -81,4 +82,26 @@ test "panic sweep: exactly max_leaves leaves still build" {
     var info = try tree.buildFromLeaves(testing.allocator, k, list);
     defer info.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1 << 16), info.leaves.len);
+}
+
+/// The output x and parity a block with this path commits to, computed with the public fold itself, so that only
+/// the path-shape guards of `verifyCommitment` can turn it down.
+fn verifiesOwnRoot(path: []const u8) !bool {
+    const k = try bip340.XOnlyPublicKey.fromBytes(.{
+        0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
+        0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+    });
+    var cb: tree.ControlBlock = .{ .leaf_version = 0xc0, .output_parity = 0, .internal_key = k.toBytes(), .path = path };
+    const q = try root.tweakPublicKey(k, cb.merkleRoot(tree.tapLeafHash(0xc0, "\x51")));
+    cb.output_parity = q.output.parity;
+    return cb.verifyCommitment(q.output.x, "\x51");
+}
+
+test "panic sweep: verifyCommitment refuses a ragged path and a 129th node, and takes 128 nodes" {
+    const bytes: [32 * 129]u8 = @splat(0x5a);
+    try testing.expect(try verifiesOwnRoot(bytes[0..32]));
+    // The fold ignores the stray byte, so the commitment itself matches: only the shape check says no.
+    try testing.expect(!try verifiesOwnRoot(bytes[0..33]));
+    try testing.expect(try verifiesOwnRoot(bytes[0 .. 32 * 128]));
+    try testing.expect(!try verifiesOwnRoot(bytes[0 .. 32 * 129]));
 }

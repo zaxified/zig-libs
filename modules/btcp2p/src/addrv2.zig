@@ -102,8 +102,10 @@ pub const Entry = struct {
     /// `IsRoutable`-independent validity): false for TorV2, an unknown
     /// network, a CJDNS address without the 0xFC prefix, and an IPv6 address
     /// in the IPv4-mapped, 6to4, Teredo, OnionCat or Core-internal ranges
-    /// (those must travel under their own network id, or not at all).
+    /// (those must travel under their own network id, or not at all). False
+    /// also for a hand-built entry whose `addr` has the wrong length.
     pub fn usable(self: Entry) bool {
+        if (self.network.addrLen()) |want| if (self.addr.len != want) return false;
         return switch (self.network) {
             .ipv4, .torv3, .i2p => true,
             .cjdns => self.addr[0] == 0xFC,
@@ -123,8 +125,10 @@ pub const Entry = struct {
 
     /// The legacy `addr` form of an IPv4 or IPv6 entry (an IPv4 one is
     /// mapped into the 16-byte slot); null for the other networks, which the
-    /// old format cannot carry.
+    /// old format cannot carry, and for a hand-built entry whose `addr` has
+    /// the wrong length.
     pub fn toTimedNetAddr(self: Entry) ?net_addr.TimedNetAddr {
+        if (self.network.addrLen()) |want| if (self.addr.len != want) return null;
         const ip: [16]u8 = switch (self.network) {
             .ipv4 => net_addr.NetAddr.fromIpv4(self.addr[0..4].*),
             .ipv6 => self.addr[0..16].*,
