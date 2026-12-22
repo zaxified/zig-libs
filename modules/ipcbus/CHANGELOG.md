@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL:** a socket path that is empty, holds a NUL or is longer than 107 bytes (new
+  `max_path_len`) is now refused (`ConnectFailed` / `BindFailed`). Before, it was cut to fit, so `connectUnix` could
+  reach another socket and `listenUnix` bind another file; an empty or NUL-led path made an abstract socket, which no
+  file permission protects.
+- **2026-12-22** — **Fix:** `Bus.set` of a new key at capacity evicted before copying, so a `key` or `value` borrowed
+  from the evicted entry (`get`, `list`) was read after free; a `set` that ran out of memory had already dropped an
+  entry without bumping `version`.
+
 - **2026-11-26** — Fix: a peer that sends a request and closes without reading the reply no longer raises SIGPIPE in the server. `Mux` replies and the blocking path of `writeAllFd` send with `MSG_NOSIGNAL` (a non-socket fd falls back to `write`), so the peer costs an `EPIPE` (counted, dropped) instead of ending a process that keeps SIGPIPE's default action (Zig programs ignore it by default; a `keep_sigpipe` program or a C host did not).
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** tests in `src/root.zig` from the 2026-11-25 whole-module mutation run (deadlines, `Server.admit`, `refillReadVec`, accept after a refusal, a 2 MiB write drain, the `Mux` reply paths); no production code changed.
 - **2026-11-21** — ADDED `Mux` and `MuxOptions`: a single-threaded poll loop serving many connections at once with per-connection deadlines, `max_conns`, a bad/slow/failing client closing only itself; `dispatch` still runs one request at a time. `acceptOne`/`handleOne` are unchanged. Tests in `root.zig`.
