@@ -1415,6 +1415,13 @@ test "publish: a zstd level this build leaves out is LevelUnsupported, for a fil
             try testing.expectError(error.LevelUnsupported, publishDelta(&t, p, whole, true, level));
             try testing.expectError(error.FileNotFound, t.read("source/manifest.json"));
         }
+        // an empty file: nothing is compressed before the end of the frame
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        var p = try fixtureFiles(t.a());
+        p.new = &.{};
+        try testing.expectError(error.LevelUnsupported, publishDelta(&t, p, true, true, level));
     }
 }
 
