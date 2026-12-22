@@ -134,7 +134,47 @@ pub fn main(init: std.process.Init) !u8 {
     // behaviour: a locale with data orders its own tailored strings differently from root.
     for (collate.tailoredLocales()) |t| {
         const coll = collate.Collator.init(t.name, .{}) catch unreachable;
-        if (try icuSameAsRoot(arena, c, coll)) fail("{s}: tailored here, but ICU 76 orders it as root (add it to NOT_IN_ICU in gen.py)", .{t.name});
+        if (try icuSameAs(arena, c, coll, t.name, "und")) fail("{s}: tailored here, but ICU 76 orders it as root (add it to NOT_IN_ICU in gen.py)", .{t.name});
+    }
+    // each variant: ICU applies it. The witnesses are the pairs this module orders differently
+    // from the locale's standard order, out of random pairs over the variant's strings and each
+    // tailored string against every code point of its block, alone and before "a"/"z" (a variant
+    // often differs only against the letter its rule resets on: ar "ة" against "ت", si "ඥ" against "ඣ")
+    for (collate.collationVariants()) |t| {
+        const tag = try arena.print("{s}-u-co-{s}", .{ t.name, t.co });
+        const coll = collate.Collator.init(tag, .{}) catch unreachable;
+        const standard = collate.Collator.init(t.name, .{}) catch unreachable;
+        var prng: std.Random.DefaultPrng = .init(0x3A41A47 ^ std.hash.Wyhash.hash(0, tag));
+        const units = try repertoire(arena, coll);
+        var cands: std.ArrayList([2][]const u8) = .empty;
+        try cands.appendSlice(arena, try makePairs(arena, prng.random(), units, 3000));
+        for (t.entries) |e| {
+            const key = t.cps[e.key_off..][0..e.key_len];
+            var kb: [64]u8 = undefined;
+            var kn: usize = 0;
+            for (key) |cp| kn += try std.unicode.utf8Encode(cp, kb[kn..]);
+            const block = key[0] & ~@as(u21, 0x7F);
+            for (block..block + 0x80) |i| {
+                const cp: u21 = @intCast(i);
+                // left out: controls below U+0020 (U+0000 is no text for the server, U+001F splits
+                // the pairs) and surrogates (not UTF-8); noncharacters stay, ICU orders them
+                if (cp < 0x20 or (cp >= 0xD800 and cp <= 0xDFFF)) continue;
+                var cb: [4]u8 = undefined;
+                const cn = try std.unicode.utf8Encode(cp, &cb);
+                try cands.append(arena, .{ try arena.dupe(u8, kb[0..kn]), try arena.dupe(u8, cb[0..cn]) });
+                try cands.append(arena, .{ try arena.print("{s}a", .{kb[0..kn]}), try arena.print("{s}z", .{cb[0..cn]}) });
+                try cands.append(arena, .{ try arena.print("{s}z", .{kb[0..kn]}), try arena.print("{s}a", .{cb[0..cn]}) });
+            }
+        }
+        var witness: std.ArrayList([2][]const u8) = .empty;
+        for (cands.items) |p| if (coll.compare(p[0], p[1]) != standard.compare(p[0], p[1])) try witness.append(arena, p);
+        if (witness.items.len == 0) {
+            fail("{s}: no pair here tells it from {s}", .{ tag, t.name });
+            continue;
+        }
+        const v = try icuOrder(arena, c, try createCollation(arena, c, tag, settings[2]), witness.items);
+        const st = try icuOrder(arena, c, try createCollation(arena, c, t.name, settings[2]), witness.items);
+        if (std.mem.eql(std.math.Order, v, st)) fail("{s}: built here, but ICU 76 orders it as {s}", .{ tag, t.name });
     }
 
     std.debug.print("interop-collate: step locales\n", .{});
@@ -142,6 +182,7 @@ pub fn main(init: std.process.Init) !u8 {
     var locales: std.ArrayList([]const u8) = .empty;
     try locales.append(arena, "und");
     for (collate.tailoredLocales()) |t| try locales.append(arena, t.name);
+    for (collate.collationVariants()) |t| try locales.append(arena, try arena.print("{s}-u-co-{s}", .{ t.name, t.co }));
     for (locales.items) |loc| {
         const coll = collate.Collator.init(loc, .{}) catch unreachable;
         const units = try repertoire(arena, coll);
@@ -170,8 +211,12 @@ pub fn main(init: std.process.Init) !u8 {
                 try noCommonDigits(arena, pairs)
             else
                 pairs;
-            const fast_latin = st.kr != null or st.options.max_variable != .punct;
-            const asked = if (fast_latin) try noFastLatin(arena, asked_icu) else asked_icu;
+            const asked = if (identical)
+                asked_icu
+            else if (st.kr != null or st.options.max_variable != .punct)
+                try noFastLatin(arena, asked_icu, .all)
+            else
+                try noFastLatin(arena, asked_icu, .merge_separator);
             const want = try icuOrder(arena, c, name, asked);
             const mine = coll.withOptions(opts);
             var bad: usize = 0;
@@ -202,6 +247,24 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
+    std.debug.print("interop-collate: step unbuilt variants\n", .{});
+    // the variants CLDR has and ICU applies that the module refuses (size: SPEC Backlog), and a
+    // locale whose chain reaches the root's `search`
+    for ([_][2][]const u8{
+        .{ "de-u-co-search", "de" }, .{ "cs-u-co-search", "cs" }, .{ "en-u-co-search", "und" },
+        .{ "de-u-co-eor", "de" },    .{ "en-u-co-eor", "und" },   .{ "bn-u-co-trad", "bn" },
+        .{ "kn-u-co-trad", "kn" },   .{ "sv-u-co-search", "sv" }, .{ "sr-Latn-u-co-search", "sr-Latn" },
+    }) |v| {
+        if (collate.Collator.init(v[0], .{})) |_| fail("{s}: accepted, should be refused", .{v[0]}) else |_| {}
+        const base = collate.Collator.init(v[1], .{}) catch unreachable;
+        const units = try repertoire(arena, base);
+        var prng: std.Random.DefaultPrng = .init(0x7A71A47 ^ std.hash.Wyhash.hash(0, v[0]));
+        const pairs = try makePairs(arena, prng.random(), units, 1500);
+        const want = try icuOrder(arena, c, try createCollation(arena, c, v[0], settings[2]), pairs);
+        const std_order = try icuOrder(arena, c, try createCollation(arena, c, v[1], settings[2]), pairs);
+        if (std.mem.eql(std.math.Order, want, std_order)) std.debug.print("interop-collate: note: {s} orders this repertoire as {s}\n", .{ v[0], v[1] });
+    }
+
     std.debug.print("interop-collate: step refused tags\n", .{});
     // every tag here is refused by the module; ICU refuses the first group too, and applies the
     // second (where the module refuses rather than approximates)
@@ -222,6 +285,8 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .tag = "en-u-kc-yes", .icu_refuses = false },
         .{ .tag = "en-u-kn-yes", .icu_refuses = false },
         .{ .tag = "en-u-co-foo", .icu_refuses = false },
+        .{ .tag = "de-u-co-pinyin", .icu_refuses = false },
+        .{ .tag = "en-u-co-emoji", .icu_refuses = false },
     }) |r| {
         if (collate.Collator.init(r.tag, .{})) |_| fail("{s}: accepted, should be refused", .{r.tag}) else |_| {}
         refused_seq += 1;
@@ -484,12 +549,17 @@ fn noCommonPrefix(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]con
 /// ICU's `ucol_strcoll` compares Latin letters, ASCII digits and punctuation on a fast path whose
 /// table does not move ASCII digits a `kr` list moves ("1" < "a" under `kr-latn-digit`, while its
 /// sort keys, and ORDER BY, put 1 after a), nor does it make U+00A0 variable under `kv-space`
-/// (the key ignores it in "a\u{A0}b" against "ab", the fast path does not); a code point outside
+/// (the key ignores it in "a\u{A0}b" against "ab", the fast path does not), and it gives U+FFFE a
+/// quaternary weight below a variable element's (",r0\u{FFFE}" < ",r0-\u{FFFE}" there, > in its
+/// keys; `.merge_separator` breaks only the pairs with U+FFFE); a code point outside
 /// that table, U+034F, makes it take the full path, whose order is that of its sort keys. Not for
 /// the identical level.
-fn noFastLatin(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
+fn noFastLatin(arena: std.mem.Allocator, pairs: []const [2][]const u8, which: enum { all, merge_separator }) ![]const [2][]const u8 {
     const out = try arena.alloc([2][]const u8, pairs.len);
-    for (pairs, out) |p, *o| o.* = .{ try arena.print("\u{34F}{s}", .{p[0]}), p[1] };
+    for (pairs, out) |p, *o| {
+        const fffe = std.mem.find(u8, p[0], "\u{FFFE}") != null or std.mem.find(u8, p[1], "\u{FFFE}") != null;
+        o.* = if (which == .all or fffe) .{ try arena.print("\u{34F}{s}", .{p[0]}), p[1] } else p;
+    }
     return out;
 }
 
@@ -542,11 +612,14 @@ fn foreignDigits(s: []const u8) bool {
 
 fn icuLocale(buf: []u8, loc: []const u8, keywords: []const u8) ![]const u8 {
     if (std.mem.eql(u8, loc, "en-US-POSIX")) return std.mem.print(buf, "en-US-u-kk-true-{s}-va-posix", .{keywords});
-    return std.mem.print(buf, "{s}-u-kk-true-{s}", .{ loc, keywords });
+    // a variant ("de-u-co-phonebk") already opens the -u- extension
+    const sep = if (std.mem.find(u8, loc, "-u-") != null) "" else "-u";
+    return std.mem.print(buf, "{s}{s}-kk-true-{s}", .{ loc, sep, keywords });
 }
 
-/// Whether ICU orders the locale's tailored strings (and a few letters) exactly as root.
-fn icuSameAsRoot(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: collate.Collator) !bool {
+/// Whether ICU orders the tailored strings of `coll` (and a few letters) under `tag` exactly as
+/// under `base` (root for a locale, the locale's standard order for a variant).
+fn icuSameAs(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: collate.Collator, tag: []const u8, base: []const u8) !bool {
     const t = coll.tailoring.?;
     var units: std.ArrayList([]const u8) = .empty;
     for (t.entries) |e| {
@@ -567,9 +640,9 @@ fn icuSameAsRoot(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: collate.Colla
     // a setting shows on pairs that differ below the primary level: backwards accents, case
     // first, a suppressed contraction
     for ([_][2][]const u8{ .{ "côte", "coté" }, .{ "A", "a" }, .{ "Aa", "aA" }, .{ "йа", "иб" } }) |p| try pairs.append(arena, p);
-    const loc = try icuOrder(arena, c, try createCollation(arena, c, t.name, settings[2]), pairs.items);
-    const root = try icuOrder(arena, c, try createCollation(arena, c, "und", settings[2]), pairs.items);
-    return std.mem.eql(std.math.Order, loc, root);
+    const loc = try icuOrder(arena, c, try createCollation(arena, c, tag, settings[2]), pairs.items);
+    const other = try icuOrder(arena, c, try createCollation(arena, c, base, settings[2]), pairs.items);
+    return std.mem.eql(std.math.Order, loc, other);
 }
 
 var coll_seq: usize = 0;

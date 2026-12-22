@@ -33,6 +33,13 @@
 //! its own, so `.primary` with it tells "a" from "A" but not from "á"; `reorder` (`-u-kr`) is a
 //! script order of the caller's own ("Grek Latn": Greek first).
 //!
+//! Collation variants: `-u-co-` (or ICU's `@collation=`) picks a locale's other collation type,
+//! for the nine built in (`collationVariants`: de and de-AT `phonebk`, es, fi, sv and vi `trad`, ar
+//! `compat`, si `dict`, ln `phonetic`), along the locale's fallback chain as in ICU (de-CH takes
+//! de's). Where no locale of the chain has the type, the standard order applies, as in ICU; a
+//! variant CLDR has but this module does not build (`search`, `eor`, bn/kn `trad`) and a type CLDR
+//! does not have are `error.UnsupportedLocale`.
+//!
 //! A locale is a BCP 47 tag or a POSIX name (`cs`, `cs-CZ`, `cs_CZ.UTF-8`, `nb-NO`); unknown
 //! languages sort as root, as in ICU. A tailoring's settings apply as in ICU: `[reorder]` (the
 //! locale's scripts before Latin, by ICU's script groups), `[caseFirst upper]` (Danish, Maltese),
@@ -56,7 +63,8 @@
 //! of a number written in digits outside ASCII; with backwards accents it compares what follows
 //! an identical prefix alone (pa-u-kb: U+0A3C < U+0A3C U+0A70 there, > in ICU's sort keys).
 //! `ucol_strcoll`'s fast path for Latin text also ignores a `kr` list's move of ASCII digits
-//! ("1" < "a" under `kr-latn-digit`) and does not make U+00A0 variable under `kv-space`. This
+//! ("1" < "a" under `kr-latn-digit`), does not make U+00A0 variable under `kv-space` and puts
+//! U+FFFE below variable elements at the quaternary level. This
 //! module follows UTS #10 and ICU's sort keys (and so `ORDER BY`).
 //!
 //! Input is UTF-8; an ill-formed sequence counts as U+FFFD per maximal subpart (ICU does the
@@ -71,7 +79,7 @@ const tl = @import("tailorings.zig");
 pub const not_in_icu = tl.not_in_icu;
 
 pub const meta = .{
-    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 97 locales (cs, sk, pl, ru, el, he, ar, hi, my, th, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted with max variable, numbers by value, script reordering (the locale's or the caller's), case first, case level, backwards accents; CLDR 46 = ICU 76",
+    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 97 locales (cs, sk, pl, ru, el, he, ar, hi, my, th, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted with max variable, numbers by value, script reordering (the locale's or the caller's), case first, case level, backwards accents, collation variants (phonebook, traditional …); CLDR 46 = ICU 76",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -283,6 +291,12 @@ pub fn tailoredLocales() []const tl.Tailoring {
     return &tl.all;
 }
 
+/// The collation variants built in (`-u-co-`): each a locale's (`name`) other collation type
+/// (`co`: `phonebk`, `trad`, …). The other variants CLDR has are refused (`-u-co-search`).
+pub fn collationVariants() []const tl.Tailoring {
+    return &tl.variants;
+}
+
 pub const Collator = struct {
     tailoring: ?*const tl.Tailoring = null,
     options: Options = .{},
@@ -300,21 +314,28 @@ pub const Collator = struct {
     /// `max_variable`, `kc` (`true`, `false`; no value is `true`) `case_level`, `kr` (script codes,
     /// as many values as `Reorder.init` takes) `reorder`, `kn` (`true`, `false`; no value is `true`)
     /// `numeric`, `kf` (`upper`, `lower`, `false`) `case_first`, `kb` (`true`, `false`; no value is
-    /// `true`) `backwards`. Keywords naming a setting this module does not apply, and values ICU
-    /// refuses (a `kr` list `Reorder.init` refuses), are `UnsupportedLocale`, never approximated:
-    /// `co` other than `standard`, `kh` other than `false`, `vt`. Other
+    /// `true`) `backwards`, `co` the collation type (`standard` or a variant, see the module doc;
+    /// ICU's `@collation=` takes CLDR's long names, `phonebook`). Keywords naming a setting this
+    /// module does not apply, and values ICU refuses (a `kr` list `Reorder.init` refuses), are
+    /// `UnsupportedLocale`, never approximated: `co` with a variant not built here or a type CLDR
+    /// does not have, `kh` other than `false`, `vt`. Other
     /// `-u-` keys (`ca`, `nu`, …), `-t-` and `-x-` (`cs-CZ-x-icu`) do not change the order and are
-    /// ignored. ICU's `@key=value` form takes only `collation=standard`; a glibc modifier
-    /// (`@euro`) is ignored.
+    /// ignored. ICU's `@key=value` form takes only `collation`; a glibc modifier (`@euro`) is
+    /// ignored.
     pub fn init(locale_name: []const u8, options: Options) Error!Collator {
         var opts = options;
-        try applyKeywords(locale_name, &opts);
-        return .{ .tailoring = try resolve(locale_name), .options = opts };
+        const co = try applyKeywords(locale_name, &opts);
+        return .{ .tailoring = try resolve(locale_name, co), .options = opts };
     }
 
     /// The CLDR locale whose rules apply ("cs"), or "root".
     pub fn locale(self: Collator) []const u8 {
         return if (self.tailoring) |t| t.name else "root";
+    }
+
+    /// The collation type of those rules: "standard", or the variant `-u-co-` chose ("phonebk").
+    pub fn collation(self: Collator) []const u8 {
+        return if (self.tailoring) |t| t.co else "standard";
     }
 
     pub fn withOptions(self: Collator, options: Options) Collator {
@@ -452,7 +473,15 @@ fn writeWeight(w: *std.Io.Writer, v: u32, width: usize) !void {
 
 // ── locale names ────────────────────────────────────────────────────────────
 
-fn resolve(name: []const u8) Error!?*const tl.Tailoring {
+/// The tailoring of `name` with the collation type `co` (null: the default). Like ICU, a type
+/// is looked for along the locale's fallback chain, then in the root; where no locale of the chain
+/// has it, the locale's default applies (ICU: "en-u-co-phonebk" is "en"). A variant CLDR has but
+/// this module does not build (`unbuilt_variants`, the root's `search` and `eor` among them) is
+/// refused, as is a type CLDR does not have (`collation_types`), where ICU falls back silently.
+fn resolve(name: []const u8, co: ?[]const u8) Error!?*const tl.Tailoring {
+    if (co) |want| {
+        if (!std.mem.eql(u8, want, "standard")) return resolveVariant(name, want);
+    }
     var fb: localeid.Fallback = .init(name, '-', &tl.parents);
     while (fb.next()) |tag| {
         if (find(tag)) |t| return t;
@@ -461,20 +490,41 @@ fn resolve(name: []const u8) Error!?*const tl.Tailoring {
     return null;
 }
 
+fn resolveVariant(name: []const u8, co: []const u8) Error!?*const tl.Tailoring {
+    const eql = std.mem.eql;
+    for (tl.collation_types) |t| {
+        if (eql(u8, t, co)) break;
+    } else return error.UnsupportedLocale;
+    var fb: localeid.Fallback = .init(name, '-', &tl.parents);
+    while (fb.next()) |tag| {
+        for (&tl.variants) |*t| if (eql(u8, t.name, tag) and eql(u8, t.co, co)) return t;
+        if (unbuilt(tag, co)) return error.UnsupportedLocale;
+    }
+    if (unbuilt("root", co)) return error.UnsupportedLocale;
+    return resolve(name, null);
+}
+
+fn unbuilt(tag: []const u8, co: []const u8) bool {
+    for (tl.unbuilt_variants) |u| if (std.mem.eql(u8, u[0], tag) and std.mem.eql(u8, u[1], co)) return true;
+    return false;
+}
+
 fn find(tag: []const u8) ?*const tl.Tailoring {
     for (&tl.all) |*t| if (std.mem.eql(u8, t.name, tag)) return t;
     return null;
 }
 
-/// The collation keywords of `name` (see `Collator.init`) applied to `opts`.
-fn applyKeywords(name: []const u8, opts: *Options) Error!void {
+/// The collation keywords of `name` (see `Collator.init`) applied to `opts`; returns the collation
+/// type they name (`-u-co-`, `@collation=`), null for none.
+fn applyKeywords(name: []const u8, opts: *Options) Error!?[]const u8 {
+    var co: ?[]const u8 = null;
     // ICU's `@key=value;…` (and glibc's `@modifier`)
     if (std.mem.findScalar(u8, name, '@')) |at| {
         var kws = std.mem.tokenizeScalar(u8, name[at + 1 ..], ';');
         while (kws.next()) |kw| {
             const eq = std.mem.findScalar(u8, kw, '=') orelse continue; // `@euro`
-            if (!std.ascii.eqlIgnoreCase(kw[0..eq], "collation") or
-                !std.ascii.eqlIgnoreCase(kw[eq + 1 ..], "standard")) return error.UnsupportedLocale;
+            if (!std.ascii.eqlIgnoreCase(kw[0..eq], "collation")) return error.UnsupportedLocale;
+            co = longType(kw[eq + 1 ..]) orelse return error.UnsupportedLocale;
         }
     }
     const end = std.mem.findAny(u8, name, ".@") orelse name.len;
@@ -484,23 +534,35 @@ fn applyKeywords(name: []const u8, opts: *Options) Error!void {
     var kw: Keyword = .{};
     while (it.next()) |sub| {
         if (sub.len == 1) { // a singleton: `u`, `t`, `x`, …
-            if (key) |k| try applyKeyword(k, null, &kw, opts);
+            if (key) |k| try applyKeyword(k, null, &kw, opts, &co);
             key = null;
-            if (std.ascii.toLower(sub[0]) == 'x') return; // private use: the rest is opaque
+            if (std.ascii.toLower(sub[0]) == 'x') return co; // private use: the rest is opaque
             in_u = std.ascii.toLower(sub[0]) == 'u';
             continue;
         }
         if (!in_u) continue;
         if (sub.len == 2) { // a new key
-            if (key) |k| try applyKeyword(k, null, &kw, opts);
+            if (key) |k| try applyKeyword(k, null, &kw, opts, &co);
             key = sub;
             kw = .{};
         } else if (key) |k| { // a value of the open key (an attribute before any key is skipped)
-            try applyKeyword(k, sub, &kw, opts);
+            try applyKeyword(k, sub, &kw, opts, &co);
             kw.values += 1;
         }
     }
-    if (key) |k| try applyKeyword(k, null, &kw, opts);
+    if (key) |k| try applyKeyword(k, null, &kw, opts, &co);
+    return co;
+}
+
+/// The BCP 47 name of an ICU `@collation=` type (CLDR's long names, any case), null if unknown.
+fn longType(v: []const u8) ?[]const u8 {
+    const names = [_][2][]const u8{
+        .{ "standard", "standard" }, .{ "phonebook", "phonebk" }, .{ "traditional", "trad" },
+        .{ "dictionary", "dict" },   .{ "search", "search" },     .{ "eor", "eor" },
+        .{ "compat", "compat" },     .{ "phonetic", "phonetic" },
+    };
+    for (names) |n| if (std.ascii.eqlIgnoreCase(v, n[0])) return n[1];
+    return null;
 }
 
 /// The values of the open `-u-` key seen so far.
@@ -511,7 +573,7 @@ const Keyword = struct {
 };
 
 /// One `-u-` keyword: `value` null closes the key (`kw.values` values were seen; none means `true`).
-fn applyKeyword(key: []const u8, value: ?[]const u8, kw: *Keyword, opts: *Options) Error!void {
+fn applyKeyword(key: []const u8, value: ?[]const u8, kw: *Keyword, opts: *Options, co: *?[]const u8) Error!void {
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(key, "kr")) { // a list of codes
         if (value) |v| {
@@ -540,7 +602,10 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, kw: *Keyword, opts: *Option
         return;
     }
     if (eq(key, "co")) {
-        if (!eq(v, "standard")) return error.UnsupportedLocale;
+        // the type's own spelling (lowercase) for `resolve`: BCP 47 values are case-insensitive
+        co.* = for (tl.collation_types) |t| {
+            if (eq(v, t)) break t;
+        } else return error.UnsupportedLocale;
     } else if (eq(key, "ks")) {
         opts.strength = if (eq(v, "level1")) .primary else if (eq(v, "level2")) .secondary else if (eq(v, "level3"))
             .tertiary
@@ -1203,6 +1268,9 @@ fn implicit(cp: u21, out: *[40]Ce) usize {
 
 // ── tests of the private tables ─────────────────────────────────────────────
 
+/// Every generated table: the default collations and the variants.
+const tables = tl.all ++ tl.variants;
+
 test "data bounds the code relies on: decomposition length, combining classes, weights" {
     var d: [8]u21 = undefined;
     var cp: u21 = 0;
@@ -1227,7 +1295,7 @@ test "data bounds the code relies on: decomposition length, combining classes, w
         try std.testing.expect(ceS(ce) != 1 and ceT(ce) < 1 << 14);
         try std.testing.expect(ceP(ce) != var_lo and ceP(ce) != var_hi);
     }
-    for (&tl.all) |*t| for (t.ces) |ce| {
+    for (&tables) |*t| for (t.ces) |ce| {
         try std.testing.expect(ceS(ce) != 1 and ceT(ce) < 1 << 14);
         try std.testing.expect(ceP(ce) != var_lo and ceP(ce) != var_hi);
     };
@@ -1243,7 +1311,7 @@ test "data bounds the code relies on: a key that starts with a mark is made of m
         if (ccc(key[0]) != 0) for (key) |k| try std.testing.expect(ccc(k) != 0);
     }
     var mixed: usize = 0;
-    for (&tl.all) |*t| for (t.entries) |e| {
+    for (&tables) |*t| for (t.entries) |e| {
         const key = t.cps[e.key_off..][0..e.key_len];
         if (ccc(key[0]) == 0) continue;
         const marks = for (key) |k| {
@@ -1274,12 +1342,12 @@ test "data bounds the code relies on: digits and the primaries of numbers" {
     }
     try std.testing.expectEqual(@as(usize, 760), digits); // Nd of Unicode 16
     for (rt.contraction_cps) |k| try std.testing.expect(digitOf(k) == null);
-    for (&tl.all) |*t| for (t.entries) |e| {
+    for (&tables) |*t| for (t.entries) |e| {
         if (e.key_len > 1) for (t.cps[e.key_off..][0..e.key_len]) |k| try std.testing.expect(digitOf(k) == null);
     };
     // no other element uses the primaries of the numbers
     for (rt.ces) |v| try std.testing.expect(ceP(fromRoot(v)) <= number_base or ceP(fromRoot(v)) > number_base + max_digits);
-    for (&tl.all) |*t| for (t.ces) |ce| try std.testing.expect(ceP(ce) <= number_base or ceP(ce) > number_base + max_digits);
+    for (&tables) |*t| for (t.ces) |ce| try std.testing.expect(ceP(ce) <= number_base or ceP(ce) > number_base + max_digits);
     // the numbers lie after the last currency sign, so `max_variable = .currency` ends before them,
     // and their first primary moves with the digit group, which starts at "0"
     try std.testing.expectEqual(zero_primary - 1, @as(u32, rt.groups[3].hi));
@@ -1300,7 +1368,7 @@ test "data bounds the code relies on: the shape of locale names" {
             while (it.next()) |sub| try std.testing.expect(sub.len != 3);
         }
     };
-    for (&tl.all) |*t| try check.name(t.name);
+    for (&tables) |*t| try check.name(t.name);
     for (tl.unsupported) |u| try check.name(u);
     for (tl.parents) |p| {
         try check.name(p[0]);

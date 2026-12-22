@@ -317,7 +317,7 @@ test "-u- keywords: ks and ka are applied and win over options, the rest is refu
     for ([_][]const u8{ "cs-u-co-standard", "cs-u-kn-false", "cs-u-kf-false", "cs-u-kc-false", "cs-u-kb-false", "cs-u-kh-false", "cs-u-kv-punct", "cs-u-kk", "cs-u-kk-true", "cs-u-nu-latn", "cs-CZ-x-icu", "cs-t-en-x-icu", "cs-x-u-co-phonebk" }) |name|
         try testing.expectEqualStrings("cs", (try Collator.init(name, .{})).locale());
     // settings this module does not apply are refused, never approximated
-    for ([_][]const u8{ "de-u-co-phonebk", "cs-u-co-search", "sv-u-co-eor", "cs-u-kn-yes", "cs-u-kf-true", "cs-u-kc-yes", "fr-u-kb-yes", "cs-u-kh-true", "cs-u-kr-latn-latn", "cs-u-kv-digit", "cs-u-vt-0041", "cs-u-ks-level5", "cs-u-ka-blanked", "cs-u-ks", "cs-u-ka", "cs-u-co-standard-phonebk" }) |name|
+    for ([_][]const u8{ "de-u-co-foo", "cs-u-co-search", "sv-u-co-eor", "cs-u-kn-yes", "cs-u-kf-true", "cs-u-kc-yes", "fr-u-kb-yes", "cs-u-kh-true", "cs-u-kr-latn-latn", "cs-u-kv-digit", "cs-u-vt-0041", "cs-u-ks-level5", "cs-u-ka-blanked", "cs-u-ks", "cs-u-ka", "cs-u-co-standard-phonebk" }) |name|
         try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
 }
 
@@ -328,7 +328,7 @@ test "-u- keywords: the extension grammar (singletons, case, attributes, a langu
         _ = try Collator.init(name, .{});
     _ = try Collator.init("cs-u-ks-level2-t-kn-x-co", .{});
     // the singleton `u` is case-insensitive, an attribute before the first key is skipped, `x` ends the parse in any case
-    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-U-co-phonebk", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-U-co-search", .{}));
     try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs-u-abc-ks-level2", .{})).options.strength);
     _ = try Collator.init("cs-X-u-co-phonebk", .{});
     _ = try Collator.init("cs-u-ks-level2-x-co-phonebk", .{});
@@ -367,13 +367,16 @@ test "-u- keywords: the extension grammar (singletons, case, attributes, a langu
     try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs-u-ks-level2.UTF-8", .{})).options.strength);
     try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs-u-ks-level2@euro", .{})).options.strength);
     try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs_u_ks_level2", .{})).options.strength);
-    // ICU's @key=value form: collation=standard only, names and values in any case, `;` separates
+    // ICU's @key=value form: collation= with CLDR's long type names, names and values in any case, `;` separates
     try testing.expectEqualStrings("cs", (try Collator.init("cs@COLLATION=Standard", .{})).locale());
     try testing.expectEqualStrings("cs", (try Collator.init("cs@collation=standard;collation=standard", .{})).locale());
     try testing.expectEqualStrings("cs", (try Collator.init("cs_CZ@euro", .{})).locale());
     try testing.expectError(error.UnsupportedLocale, Collator.init("cs@foo=standard", .{}));
     try testing.expectError(error.UnsupportedLocale, Collator.init("cs@foo=bar;collation=phonebook", .{}));
-    try testing.expectError(error.UnsupportedLocale, Collator.init("cs@euro;collation=phonebook", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("cs@euro;collation=search", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("de@collation=phonebk", .{}));
+    try testing.expectEqualStrings("phonebk", (try Collator.init("de@euro;Collation=PhoneBook", .{})).collation());
+    try testing.expectEqualStrings("standard", (try Collator.init("de@collation=phonebook;collation=standard", .{})).collation());
     try testing.expectError(error.UnsupportedLocale, Collator.init("cs@collation=standard;collation=search", .{}));
     // a key that is given no value means `true`: refused for every other collation key
     for ([_][]const u8{ "co", "ks", "ka", "kf", "kh", "kr", "kv", "vt" }) |key| {
@@ -417,4 +420,40 @@ test "-u- keywords: the extension grammar (singletons, case, attributes, a langu
     // the keyword reaches the order itself
     try testing.expectEqual(Order.eq, (try Collator.init("und-u-ks-level1", .{})).compare("a", "A"));
     try testing.expectEqual(Order.lt, (try Collator.init("und-u-ks-level3", .{})).compare("a", "A"));
+}
+
+test "collation variants: -u-co- along the locale's chain, the unbuilt ones refused" {
+    const Order = std.math.Order;
+    // phonebook German: "ä" is "ae"
+    const pb = try Collator.init("de-u-co-phonebk", .{});
+    try testing.expectEqualStrings("de", pb.locale());
+    try testing.expectEqualStrings("phonebk", pb.collation());
+    try testing.expectEqual(Order.gt, pb.compare("\u{E4}", "ad"));
+    try testing.expectEqual(Order.lt, (try Collator.init("de", .{})).compare("\u{E4}", "ad"));
+    // a locale without its own variant takes its parent's (ICU's fallback chain), a variant of its own first
+    try testing.expectEqualStrings("de", (try Collator.init("de-CH-u-co-phonebk", .{})).locale());
+    try testing.expectEqualStrings("de-AT", (try Collator.init("de-AT-u-co-phonebk", .{})).locale());
+    try testing.expectEqualStrings("de-AT", (try Collator.init("de_AT@collation=phonebook", .{})).locale());
+    // no locale of the chain has it: the locale's standard order, as in ICU ("en-u-co-phonebk" is "en")
+    for ([_][2][]const u8{ .{ "fr-u-co-phonebk", "root" }, .{ "cs-u-co-trad", "cs" }, .{ "de-AT-u-co-trad", "root" }, .{ "es-u-co-dict", "es" } }) |c| {
+        const coll = try Collator.init(c[0], .{});
+        try testing.expectEqualStrings(c[1], coll.locale());
+        try testing.expectEqualStrings("standard", coll.collation());
+    }
+    // traditional Spanish: "ch" after "c", "ll" after "l"
+    const trad = try Collator.init("es-u-co-trad", .{});
+    try testing.expectEqualStrings("trad", trad.collation());
+    try testing.expectEqual(Order.gt, trad.compare("chico", "cuna"));
+    try testing.expectEqual(Order.lt, (try Collator.init("es", .{})).compare("chico", "cuna"));
+    try testing.expectEqualStrings("trad", (try Collator.init("es-MX-u-co-TRAD", .{})).collation());
+    for ([_][]const u8{ "fi-u-co-trad", "sv-u-co-trad", "vi-u-co-trad", "ar-u-co-compat", "si-u-co-dict", "ln-u-co-phonetic" }) |name|
+        try testing.expect(!std.mem.eql(u8, "standard", (try Collator.init(name, .{})).collation()));
+    // CLDR has these, the module does not build them (search and eor fall back to the root's)
+    for ([_][]const u8{ "cs-u-co-search", "de-u-co-search", "en-u-co-search", "de-u-co-eor", "en-u-co-eor", "bn-u-co-trad", "kn-u-co-trad", "ko-u-co-search", "sr-Latn-u-co-search", "sr-Latn-RS-u-co-search", "cs@collation=search" }) |name|
+        try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
+    // a type CLDR does not have, where ICU falls back to the standard order silently
+    for ([_][]const u8{ "de-u-co-pinyin", "en-u-co-emoji", "de-u-co-foo", "de@collation=pinyin", "de-u-co-phonebook" }) |name|
+        try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
+    // variants keep their locale's settings and take the options
+    try testing.expectEqual(Order.eq, (try Collator.init("de-u-co-phonebk-ks-level1", .{})).compare("\u{C4}", "ae"));
 }

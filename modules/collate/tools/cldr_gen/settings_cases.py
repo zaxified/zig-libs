@@ -314,6 +314,27 @@ CASES = [
     ("und-u-kk-ks-identic", "a\ufffe", "a\u0001\ufffe", "U+FFFE before U+0001"),
     ("und-u-kk-ks-identic", "a", "a\ufffe", "the end before U+FFFE"),
     ("km-u-kk-ks-identic", "a\ufffe", "a\u17b4\ufffe", "U+FFFE before an ignorable letter"),
+    # collation variants (-u-co-): the built ones, a parent's, none in the chain
+    ("de-u-kk-co-phonebk", "\u00e4", "ad", "phonebook German: \u00e4 is ae"),
+    ("de-u-kk-co-phonebk-ks-level1", "\u00c4", "ae", "\u2026 equal at the primary level"),
+    ("de-u-kk-co-phonebk-kf-upper", "\u00c4", "\u00e4", "\u2026 with an option"),
+    ("de-CH-u-kk-co-phonebk", "\u00e4", "ad", "a locale without its own variant: its parent's"),
+    ("de-AT-u-kk-co-phonebk", "\u00e4", "az", "Austrian phonebook: \u00e4 a letter after a"),
+    ("fr-u-kk-co-phonebk", "\u00e4", "ad", "no locale of the chain has it: the standard order"),
+    ("es-u-kk-co-phonebk", "\u00f1", "nz", "\u2026 a tailored one"),
+    ("es-u-kk-co-trad", "chico", "cuna", "traditional Spanish: ch after c"),
+    ("es-u-kk-co-trad", "llama", "luz", "\u2026 ll after l"),
+    ("es-u-kk-co-trad", "\u00f1", "nz", "\u2026 \u00f1 as in the standard order"),
+    ("fi-u-kk-co-trad-ks-level1", "wa", "vb", "traditional Finnish: w is v"),
+    ("sv-u-kk-co-trad-ks-level1", "wa", "vb", "traditional Swedish too"),
+    ("vi-u-kk-co-trad", "cha", "cz", "traditional Vietnamese: ch after c"),
+    ("vi-u-kk-co-trad", "a\u0309", "a\u0303", "\u2026 its tone order"),
+    ("ar-u-kk-co-compat", "\u0629", "\u062a", "compat Arabic: teh marbuta after teh"),
+    ("ar-u-kk-co-compat", "\u0627", "a", "\u2026 Arabic before Latin"),
+    ("si-u-kk-co-dict", "\u0da5", "\u0da2\u0dca\u0da4", "dictionary Sinhala: \u0da5 a secondary of \u0da2\u0dca\u0da4"),
+    ("si-u-kk-co-dict", "\u0d85", "a", "\u2026 Sinhala before Latin"),
+    ("ln-u-kk-co-phonetic", "gb", "gz", "phonetic Lingala: gb a letter after g"),
+    ("ln-u-kk-co-phonetic", "\u025b", "f", "\u2026 \u025b after e"),
 ]
 
 
