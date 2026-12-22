@@ -221,6 +221,7 @@ test {
     _ = addrv2;
     _ = compact_filters;
     _ = compact_block;
+    _ = @import("panic_test.zig");
 }
 
 test "meta.deps names bitcointx" {

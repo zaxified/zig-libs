@@ -75,7 +75,11 @@ pub fn decodeBlock(allocator: Allocator, bytes: []const u8) DecodeError!Block {
     while (i < count) : (i += 1) {
         const res = try bitcointx.deserializePartial(allocator, r.rest());
         r.pos += res.consumed;
-        try txns.append(allocator, res.tx);
+        txns.append(allocator, res.tx) catch |e| {
+            var t = res.tx;
+            t.deinit(allocator);
+            return e;
+        };
     }
     return .{ .header = header, .txns = try txns.toOwnedSlice(allocator) };
 }

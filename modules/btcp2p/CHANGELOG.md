@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** `addrv2.Entry.usable` is `false` and `toTimedNetAddr` is `null` for a hand-built entry whose `addr` has the wrong length for its network (`cjdns`, `ipv6`, `ipv4` read past it, undefined behaviour in ReleaseFast; a short `torv3`/`i2p`/`ipv4` address counted as usable). Decoded entries are unaffected. **Fix:** `decodeBlock` no longer leaks the transaction just decoded when growing its list fails.
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run, 306 of 306 killed; 18 tests added at the edges of the count, length and index bounds (remaining-bytes divisors, caps, BIP152 indexes, addrv2 `usable()` prefixes, trailing-octet refusals); no source line outside tests changed.
 
 - **2026-11-21** — **ADDITIVE:** `addrv2` (BIP155: `addrv2.decodeAddrV2`/`serializeAddrV2`, network ids, checked lengths, `Entry.usable`, conversion to and from `TimedNetAddr`), the six BIP157 compact-filter messages and `filterHash`/`filterHeader` (`compact_filters`), and BIP152 `cmpctblock`/`getblocktxn`/`blocktxn` with `shortIdKey`/`shortId` (`compact_block`). New modules `addrv2`, `compact_filters`, `compact_block` are exported from the root.
