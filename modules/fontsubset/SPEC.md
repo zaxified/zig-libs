@@ -6,7 +6,7 @@
 
 **Scope:** core — fontTools 4.61.1 `subset` (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (414/427, 13 eq) · src 0d5739daf1a71203
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (496/510, 14 eq) · src 39908f58cb8aa915
 
 **Hardening:** fuzz 2026-12-22 (280,000-run driver verdict clean, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; earlier the same day 600,000 runs clean before WOFF) · ct n/a — a font is public
 
