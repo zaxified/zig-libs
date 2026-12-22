@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-11 · mutation 2026-12-22 (1737/1787, 50 eq) · src 5df8e382d38212d0
 
-**Hardening:** fuzz 2026-11-21 (2,000,000-run budget per harness clean, BACNET_FUZZ) · ct n/a — building automation, no auth (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-11-21 (2,000,000-run budget per harness clean, BACNET_FUZZ) · ct n/a — building automation, no auth (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point (APDU, NPDU, BVLL, BACnet/SC, BBMD, client and device engines): nothing to fix, 5 LOW in the backlog)
 
 **Performance:** not measured
 
@@ -507,6 +507,7 @@ Labelled honestly, because it was **not** checked against another implementation
   nevertheless validated byte-for-byte in both directions by the goldens, and end-to-end between
   our own client and device.
 
+- **No-panic sweep 2026-12-22.** Every pub entry point of `tag`, `apdu`, `npdu`, `service`, `events`, `types`, `bvll`, `sc`, `sc_ws`, `sc_hub`, `sc_node`, `bbmd`, `client`, `device` and `transport` read against the sweep's list (a length or count from the wire compared with the remaining input before an allocation or a slice; every `@intCast`, `@truncate` and `unreachable` on a caller or wire value; plain arithmetic on a caller clock). Found safe: `service.narrow` refuses a value that does not fit the wire field, the tag encoders range-check, `bvll.encode` and `sc.encodeOptions` check the buffer size, enum conversions from wire values use non-exhaustive enums, and `bbmd.setBdt`'s `catch unreachable` is shut out by the `max_bdt` check before it. Nothing needed a fix; the source did not change, so the card and its source hash stay as they were. The review was a pattern scan of every `assert`, `unreachable`, `@intCast`, `@truncate`, `+` on a clock and `@memcpy` in non-test code plus a read of the hits and of the entry points they sit under, not a line-by-line read of the whole module.
 
 ## What is deliberately not done
 
@@ -619,6 +620,9 @@ its clause citations live in this file and in the module's doc comments.
   addressed to nobody in particular, the hub does not answer). YY.5.4 has every hub connector send its messages with the
   destination present, so a conforming node never produces one; what the hub should do with a peer that does is to be settled
   (relay as now, or answer or refuse as for the solicitation). The evidence is the YY.2.9 and YY.5.3.3 text cited under *Design*.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `transport.LoopNetwork.attach` (`transport.zig:215`) `std.debug.assert`s `count < endpoints.len`; it is the in-memory test network, a caller-contract check that is undefined behaviour in ReleaseFast when more endpoints than the fixed array are attached.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** timer arithmetic is a plain `+` on the caller's u64 clock with a u32 timeout (`bbmd.zig:173,343`, `client.zig:733,765,783,834,858,1154,1204`, `device.zig:1906,2134`, `sc_node.zig:308,361,391,437,502,529`); it overflows only for a clock within 2^32 ms of `maxInt(u64)` (a monotonic millisecond clock reaches that in 584 million years), so it is a theoretical issue; `+|` would remove it.
+- **No-panic sweep 2026-12-22 (LOW, not verified):** `device.zig:290` copies a COV bit-string property value into the 16-byte `cov_bits` with `@memcpy(self.cov_bits[0..bs.bytes.len], bs.bytes)`; whether a bit string longer than 16 bytes can reach it was not traced to the end.
 
 ## Roadmap
 
