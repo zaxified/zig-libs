@@ -13,7 +13,7 @@ const testkit = @import("testkit");
 const hiertree = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { root, child, orphan, looped, deep, hidden, refused_move };
+const Label = enum { root, child, orphan, looped, deep, hidden, refused_move, lca_found, lca_apart, lca_inner };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -157,6 +157,51 @@ pub fn fuzzTarget(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
         try testing.expectEqual(children, f.hasChildren(a));
         try testing.expectEqual(before, f.prevSibling(a));
         try testing.expectEqual(after, f.nextSibling(a));
+        // the naive common ancestor and path: the chain up from `a` as a list, `b` walked up until it meets it
+        var a_chain: [max]u32 = undefined;
+        var a_len: usize = 0;
+        var up_a: ?u32 = a;
+        while (up_a) |r| : (up_a = parents[r]) {
+            a_chain[a_len] = r;
+            a_len += 1;
+        }
+        for (0..n) |bi| {
+            const b: u32 = @intCast(bi);
+            var meet: ?usize = null; // where `b`'s walk first lands in `a`'s chain
+            var up_b: ?u32 = b;
+            var b_steps: usize = 0;
+            while (up_b) |r| : (up_b = parents[r]) {
+                if (std.mem.findScalar(u32, a_chain[0..a_len], r)) |at| {
+                    meet = at;
+                    break;
+                }
+                b_steps += 1;
+            }
+            var path_buf: [max]u32 = undefined;
+            const got = f.commonAncestor(a, b);
+            const dist = f.distance(a, b);
+            const path = f.path(&path_buf, a, b);
+            if (meet) |at| {
+                if (a == b) mark(.lca_inner) else mark(.lca_found);
+                try testing.expectEqual(@as(?u32, a_chain[at]), got);
+                try testing.expectEqual(@as(?u32, @intCast(at + b_steps)), dist);
+                // up from `a` to the ancestor, then `b`'s own way back down
+                var want: [max]u32 = undefined;
+                @memcpy(want[0 .. at + 1], a_chain[0 .. at + 1]);
+                var down = b;
+                var k2 = at + 1 + b_steps;
+                while (down != a_chain[at]) : (down = parents[down].?) {
+                    k2 -= 1;
+                    want[k2] = down;
+                }
+                try testing.expectEqualSlices(u32, want[0 .. at + 1 + b_steps], path.?);
+            } else {
+                mark(.lca_apart);
+                try testing.expectEqual(@as(?u32, null), got);
+                try testing.expectEqual(@as(?u32, null), dist);
+                try testing.expectEqual(@as(?[]u32, null), path);
+            }
+        }
         for (0..f.depths[a] + 1) |d| {
             const up = f.ancestor(a, @intCast(d));
             try testing.expect(f.depths[up] == d and under(parents[0..n], up, a));

@@ -12,6 +12,7 @@
 //!     f.branch(0)    // 0, 1
 //!     f.kinds[2]     // .orphan: its parent "9" is not among the rows
 //!     f.mayMove(0, 1) // false: 1 is under 0
+//!     f.commonAncestor(1, 2) // null: row 2 is an orphan, a tree of its own
 //!
 //! Siblings stand in the order of the rows given, so a list sorted by anything
 //! stays sorted inside every level. No row is ever lost: one whose parent is
@@ -261,6 +262,55 @@ pub const Forest = struct {
         return x;
     }
 
+    /// The deepest row that is the ancestor of both rows, each counted as its
+    /// own ancestor (`a` when `b` is under it, `a` when `a == b`). Null when
+    /// the rows are in different trees: a root, an `.orphan` and a `.looped`
+    /// row each begin a tree of their own, so two rows below different ones
+    /// have no common ancestor, as in the forest `build` makes. Steps: at most
+    /// the depths of the two rows.
+    pub fn commonAncestor(f: *const Forest, a: u32, b: u32) ?u32 {
+        var x = a;
+        var y = b;
+        while (f.depths[x] > f.depths[y]) x = f.parents[x].?;
+        while (f.depths[y] > f.depths[x]) y = f.parents[y].?;
+        while (x != y) {
+            x = f.parents[x] orelse return null;
+            y = f.parents[y] orelse return null;
+        }
+        return x;
+    }
+
+    /// The steps from `a` to `b` through their common ancestor: up from `a`,
+    /// then down to `b`. 0 for `a == b`; null in different trees
+    /// (`commonAncestor`).
+    pub fn distance(f: *const Forest, a: u32, b: u32) ?u32 {
+        const top = f.commonAncestor(a, b) orelse return null;
+        return f.depths[a] + f.depths[b] - 2 * f.depths[top];
+    }
+
+    /// The rows on the way from `a` up to the common ancestor and down to
+    /// `b`, both ends and the ancestor included (`distance + 1` rows, the
+    /// ancestor once; just `a` when `a == b`). Null in different trees.
+    /// `out` has room for all rows.
+    pub fn path(f: *const Forest, out: []u32, a: u32, b: u32) ?[]u32 {
+        const top = f.commonAncestor(a, b) orelse return null;
+        const len = f.depths[a] + f.depths[b] - 2 * f.depths[top] + 1;
+        var n: usize = 0;
+        var x = a;
+        while (x != top) : (x = f.parents[x].?) {
+            out[n] = x;
+            n += 1;
+        }
+        out[n] = top;
+        n = len;
+        var y = b;
+        while (y != top) : (y = f.parents[y].?) {
+            n -= 1;
+            out[n] = y;
+        }
+        return out[0..len];
+    }
+
     /// The rows shown while some are closed: a closed one hides what is under
     /// it. `ctx.isOpen(row: u32) bool` is asked only about shown rows with
     /// children. `out` has room for all rows.
@@ -469,6 +519,61 @@ test "a link to a place that is not among the rows is refused" {
     defer f.deinit(testing.allocator);
     try testing.expectEqual(@as(?u32, 1), f.parents[0]);
     try testing.expectError(error.BadLink, link(testing.allocator, &.{ "a", "b" }, &.{null}));
+}
+
+test "common ancestor and path" {
+    // 0: A(root), 1: B(A), 2: C(root), 3: D(B), 4: E(A); 5: orphan with 6 under it
+    var f = try make(&.{ -1, 0, -1, 1, 0, -2, 5 });
+    defer f.deinit(testing.allocator);
+    var buf: [7]u32 = undefined;
+    try testing.expectEqual(0, f.commonAncestor(3, 4));
+    try testing.expectEqual(0, f.commonAncestor(4, 3));
+    try testing.expectEqual(1, f.commonAncestor(1, 3)); // one is under the other
+    try testing.expectEqual(1, f.commonAncestor(3, 1));
+    try testing.expectEqual(3, f.commonAncestor(3, 3));
+    try testing.expectEqual(0, f.commonAncestor(0, 0));
+    try testing.expectEqual(0, f.commonAncestor(1, 4));
+    // different trees: two roots, a root and an orphan, an orphan and a row under a root
+    try testing.expectEqual(null, f.commonAncestor(0, 2));
+    try testing.expectEqual(null, f.commonAncestor(3, 2));
+    try testing.expectEqual(null, f.commonAncestor(5, 0));
+    try testing.expectEqual(null, f.commonAncestor(6, 3));
+    // the orphan's own tree
+    try testing.expectEqual(5, f.commonAncestor(6, 5));
+    try testing.expectEqualSlices(u32, &.{ 3, 1, 0, 4 }, f.path(&buf, 3, 4).?);
+    try testing.expectEqualSlices(u32, &.{ 4, 0, 1, 3 }, f.path(&buf, 4, 3).?);
+    try testing.expectEqualSlices(u32, &.{ 3, 1 }, f.path(&buf, 3, 1).?);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, f.path(&buf, 0, 3).?);
+    try testing.expectEqualSlices(u32, &.{3}, f.path(&buf, 3, 3).?);
+    try testing.expectEqualSlices(u32, &.{ 6, 5 }, f.path(&buf, 6, 5).?);
+    try testing.expectEqual(null, f.path(&buf, 3, 2));
+    try testing.expectEqual(3, f.distance(3, 4));
+    try testing.expectEqual(2, f.distance(0, 3));
+    try testing.expectEqual(0, f.distance(5, 5));
+    try testing.expectEqual(null, f.distance(0, 2));
+}
+
+test "common ancestor: a loop is cut at its first row, a chain of 100,000 rows" {
+    // 1 and 2 are each other's parents: 1 is the cut, 0 hangs under 2
+    var f = try make(&.{ 2, 2, 1 });
+    defer f.deinit(testing.allocator);
+    try testing.expectEqual(Kind.looped, f.kinds[1]);
+    try testing.expectEqual(2, f.commonAncestor(0, 2));
+    try testing.expectEqual(1, f.commonAncestor(0, 1));
+    var buf: [3]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 0, 2, 1 }, f.path(&buf, 0, 1).?);
+
+    const n = 100_000;
+    const links = try testing.allocator.alloc(Link, n);
+    defer testing.allocator.free(links);
+    for (links, 0..) |*l, i| l.* = if (i + 1 < n) .to(i + 1) else .none; // row n - 1 is the root
+    var chain = try build(testing.allocator, links);
+    defer chain.deinit(testing.allocator);
+    try testing.expectEqual(n - 1, chain.commonAncestor(0, n - 1).?);
+    try testing.expectEqual(n - 1, chain.distance(0, n - 1).?);
+    const path = try testing.allocator.alloc(u32, n);
+    defer testing.allocator.free(path);
+    try testing.expectEqual(n, chain.path(path, 0, n - 1).?.len);
 }
 
 test "out of memory" {

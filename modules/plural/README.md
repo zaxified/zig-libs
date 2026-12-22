@@ -27,6 +27,9 @@ th.get(en.ordinal(.fromInt(22))); // "nd"
 - **Give a decimal as it will be shown.** "1 day" but "1.0 days": the digits after the point
   count, zeros too. `Operands.parse` reads ASCII digits and a point, so pass the number before it
   is written in the language's own digits and separators (`numparse.format`).
+- **Ranges** ("1-2 days"): `cs.cardinalRange(.fromInt(1), .fromInt(2))` gives the form of the range from the forms of its
+  ends (CLDR `pluralRanges.xml`, as ICU and `Intl.PluralRules.selectRange`); `selectRange(locale, start, end)` takes the
+  forms. `other` for a language CLDR has no ranges of.
 - `cardinalCategories()` says which forms a translation into the language needs.
 - `rules` gives null for a language CLDR has no plural rules of; the caller picks the fallback.
 

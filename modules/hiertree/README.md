@@ -27,6 +27,8 @@ if (!f.mayMove(row, new_parent)) return error.Cycle;
   ancestors the first is a root of the kind `.looped` and the others stand under it.
 - `shown` gives the lines of a tree with some nodes closed, `tops` the chosen rows that are under no other chosen one,
   `prevSibling`, `nextSibling` and `ancestor` what indenting and outdenting need.
+- `commonAncestor(a, b)` is the deepest row above both (null for rows in different trees: a root, an orphan and the cut
+  row of a loop each begin their own), `path(out, a, b)` the rows from `a` up to it and down to `b`, `distance(a, b)` the steps.
 - After a change build it again: it is linear, and without recursion however deep the tree is.
 
 Who writes the parents to a database still has to check there that no loop comes of two people's moves at once; `mayMove` knows
