@@ -375,8 +375,7 @@ cb-run -- zig build bench-collate`, 2026-12-22, run 1 / run 2) and ns per pair o
 
 A third run (before the result-count fix, ratios by the same rule) gave 1.7–82× at the extremes; the
 card quotes that range. **Caveat: the machine was loaded** by other agents' builds and test lanes
-(`hw ps` showed 2–4 other jobs throughout; the repository has no bench shield, qap's `bench/shield.sh`
-is not used here), so the spreads of the rows are 2–100 % (the bench flags anything over 5 %) and
+(2–4 other jobs ran throughout; no CPU shield was used), so the spreads of the rows are 2–100 % (the bench flags anything over 5 %) and
 the best-of-5 ns figures move by up to 1.5× between runs; the ratios stay within about 15 % between the
 runs, except the noisy ones. The conclusion (ICU 2–9× faster on ordinary pairs, ~70× on long pairs
 with a common prefix) does not depend on that. `c_cjk_root` was measured with 494 against ICU's
