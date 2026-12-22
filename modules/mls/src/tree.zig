@@ -1421,6 +1421,10 @@ test "§12.4.3.1: every unmerged leaf is a non-blank descendant, listed by each 
     // Node 1, node 5 lie in between and do not list the leaf.
     try expectTreeDecode(&.{ l, p(&.{}), l, p(&.{1}), l, p(&.{}), l }, false);
     try expectTreeDecode(&.{ l, p(&.{}), l, p(&.{2}), l, p(&.{3}), l }, false);
+    // Three leaves in a hand-built tree of five slots: leaf 2's path runs
+    // through node 5, which is past the end.
+    var five = [_]?Node{ l, null, l, p(&.{2}), l };
+    try (RatchetTree{ .allocator = testing.allocator, .nodes = &five }).validateUnmergedLeaves();
     // A leaf in a parent's slot.
     try expectTreeDecode(&.{ l, l, l, p(&.{1}), l, p(&.{}), l }, false);
 }

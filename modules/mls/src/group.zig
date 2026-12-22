@@ -4052,7 +4052,7 @@ pub fn Group(comptime S: type) type {
         /// By sorting: comparing every pair is quadratic in a tree somebody
         /// else sized.
         fn checkTreeKeyUniqueness(gpa: std.mem.Allocator, t: *const tree.RatchetTree) !void {
-            const buf = try gpa.alloc([]const u8, t.nodes.len + t.nLeaves());
+            const buf = try gpa.alloc([]const u8, t.nodes.len);
             defer gpa.free(buf);
             var n: usize = 0;
             for (t.nodes) |maybe| {
@@ -10504,4 +10504,38 @@ test "no-panic sweep: capability lists too long to compare pairwise get the same
     var abc = [_][]const u8{ "b", "a", "c", "ab", "" };
     try testing.expect(!hasDuplicate(&abc));
     try testing.expect(!hasDuplicate(&.{}));
+}
+
+test "§7.3: an imported tree with one signature key in two leaves, or one encryption key in two nodes, is refused" {
+    const gpa = testing.allocator;
+    const K = struct {
+        fn leaf(enc: []const u8, sig: []const u8) tree.Node {
+            return .{ .leaf = .{
+                .encryption_key = enc,
+                .signature_key = sig,
+                .credential = .{ .basic = "" },
+                .capabilities = .{ .versions = &.{}, .cipher_suites = &.{}, .extensions = &.{}, .proposals = &.{}, .credentials = &.{} },
+                .leaf_node_source = .update,
+                .extensions = &.{},
+                .signature = &.{},
+            } };
+        }
+        fn parent(enc: []const u8) tree.Node {
+            return .{ .parent = .{ .encryption_key = enc, .parent_hash = "", .unmerged_leaves = &.{} } };
+        }
+    };
+    const Case = struct { nodes: [3]?tree.Node, ok: bool };
+    for ([_]Case{
+        .{ .nodes = .{ K.leaf("e0", "s0"), K.parent("p"), K.leaf("e1", "s1") }, .ok = true },
+        // The two kinds of key are separate name spaces.
+        .{ .nodes = .{ K.leaf("e0", "s0"), K.parent("s1"), K.leaf("s0", "s1") }, .ok = true },
+        .{ .nodes = .{ K.leaf("e0", "s"), K.parent("p"), K.leaf("e1", "s") }, .ok = false },
+        .{ .nodes = .{ K.leaf("e", "s0"), null, K.leaf("e", "s1") }, .ok = false },
+        .{ .nodes = .{ K.leaf("e0", "s0"), K.parent("e1"), K.leaf("e1", "s1") }, .ok = false },
+    }) |c| {
+        var nodes = c.nodes;
+        const t: tree.RatchetTree = .{ .allocator = gpa, .nodes = &nodes };
+        const got = Group(TestSuite).checkTreeKeyUniqueness(gpa, &t);
+        if (c.ok) try got else try testing.expectError(error.DuplicateKeyInTree, got);
+    }
 }
