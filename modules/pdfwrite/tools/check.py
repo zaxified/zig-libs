@@ -78,8 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
     acro = [v["value"]["/AcroForm"] for v in objs.values() if isinstance(v.get("value"), dict) and "/AcroForm" in v["value"]]
     dr_fonts = acro[0].get("/DR", {}).get("/Font", {}) if acro else {}
     claim("the free text has its text in UTF-16 as /Contents and a /DA that names a font of the AcroForm's /DR",
-          len(ft) == 1 and ft[0]["/Contents"].startswith("u:Free text: Příliš žluťoučký kůň") and re.match(r"/F\d+ 12 Tf ", ft[0]["/DA"])
-          and "/" + ft[0]["/DA"].split()[0][1:] in dr_fonts and acro[0].get("/Fields") == [], (ft, acro))
+          len(ft) == 1 and ft[0]["/Contents"].startswith("u:Free text: Příliš žluťoučký kůň") and re.match(r"u:/F\d+ 12 Tf ", ft[0]["/DA"])
+          and ft[0]["/DA"][2:].split()[0] in dr_fonts and acro[0].get("/Fields") == [], (ft, acro))
     ln = [a for a in annots if a["/Subtype"] == "/Line"]
     claim("the line has its end points", len(ln) == 1 and len(ln[0]["/L"]) == 4, ln)
     hl = [a for a in annots if a["/Subtype"] == "/Highlight"]

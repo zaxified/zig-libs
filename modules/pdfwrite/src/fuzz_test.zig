@@ -27,7 +27,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled, note, highlight, underline, strike_out, annot_tagged, annot_checked, sweep };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled, note, highlight, underline, strike_out, annot_tagged, annot_checked, sweep, free_text, free_text_framed, annot_line, annot_square, annot_circle, free_text_font_checked };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -303,6 +303,16 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
             const ap = try f.ref(id, "/AP << /N ");
             if (std.mem.find(u8, f.object(ap), "/Subtype /Form /BBox [") == null) return error.AppearanceIsNoForm;
             mark(.annot_checked);
+            if (std.mem.startsWith(u8, o[26..], "FreeText")) {
+                // the /DA names a font that the AcroForm's /DR holds
+                const da = std.mem.sliceTo(try f.after(id, "/DA (/"), ' ');
+                var want: [24]u8 = undefined;
+                const key = try std.mem.print(&want, " /{s} ", .{da});
+                const cat = f.object(1);
+                const dr = std.mem.find(u8, cat, "/AcroForm << /Fields [] /DR << /Font <<") orelse return error.FreeTextWithoutAcroForm;
+                if (std.mem.find(u8, cat[dr..], key) == null) return error.DaFontNotInDr;
+                mark(.free_text_font_checked);
+            }
         }
         // "n 0 R": the object must be there
         var rest = o;
@@ -411,7 +421,7 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
 }
 
 fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, shading: *?pdf.ShadingId, buf: []u8) !void {
-    switch (src.index(21)) {
+    switch (src.index(23)) {
         0, 1 => {
             try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
             mark(.text);
@@ -554,6 +564,53 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
                     .underline => mark(.underline),
                     .strike_out => mark(.strike_out),
                 }
+            }
+            if (d.opts.tagged and wrapped) mark(.annot_tagged);
+        },
+        21, 22 => {
+            // a free text, a line, a square or a circle, now and then inside an `annot` element of a tagged document
+            const wrapped = d.opts.tagged and src.index(2) == 0;
+            if (wrapped) p.tagOpen(.annot, .{ .alt = if (src.index(3) == 0) "" else text(src, buf) }) catch |err| try refused(err);
+            defer if (wrapped) p.tagClose() catch {};
+            const spec: pdf.AnnotSpec = .{
+                .contents = text(src, buf),
+                .author = if (src.index(3) == 0) "\u{416}" else "",
+                .modified = if (src.index(4) == 0) .{ .year = src.value(u16), .month = src.value(u8), .day = src.value(u8) } else null,
+            };
+            // numbers at their limits now and then, else a box that can be made
+            const box: pdf.Rect = if (src.index(8) == 0) rect(src) else .{ .x = number(src), .y = number(src), .w = 1 + @as(f64, @floatFromInt(src.index(80))), .h = 1 + @as(f64, @floatFromInt(src.index(40))) };
+            const shape: pdf.ShapeStyle = .{
+                .color = .{ .g = src.value(u8) },
+                .width = if (src.index(8) == 0) number(src) else 0.5 + @as(f64, @floatFromInt(src.index(4))),
+                .dash = if (src.index(3) == 0) .{ number(src), number(src) } else null,
+                .fill = if (src.index(2) == 0) .{ .b = src.value(u8) } else null,
+            };
+            switch (src.index(4)) {
+                0 => {
+                    const framed = src.index(2) == 0;
+                    try p.freeText(box, text(src, buf), .{
+                        .font = if (src.index(8) == 0) @fromBackingInt(@intCast(src.index(3))) else font,
+                        .size = if (src.index(8) == 0) number(src) else 4 + @as(f64, @floatFromInt(src.index(20))),
+                        .color = .{ .r = src.value(u8) },
+                        .border = if (framed) .{ .b = src.value(u8) } else null,
+                        .border_width = if (src.index(8) == 0) number(src) else 0.5 + @as(f64, @floatFromInt(src.index(3))),
+                        .fill = if (src.index(2) == 0) .{ .g = src.value(u8) } else null,
+                    }, spec);
+                    mark(.free_text);
+                    if (framed) mark(.free_text_framed);
+                },
+                1 => {
+                    try p.annotLine(point(src), point(src), shape, spec);
+                    mark(.annot_line);
+                },
+                2 => {
+                    try p.annotSquare(box, shape, spec);
+                    mark(.annot_square);
+                },
+                else => {
+                    try p.annotCircle(box, shape, spec);
+                    mark(.annot_circle);
+                },
             }
             if (d.opts.tagged and wrapped) mark(.annot_tagged);
         },
