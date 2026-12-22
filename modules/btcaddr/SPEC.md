@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-03 · mutation 2026-12-15 (109/109) · src 867e1f2ad8a959ea
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BTCADDR_FUZZ) · ct 2026-10-18 (ctgrind: the WIF private-key round trip, row `wif`; address derivation is public)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BTCADDR_FUZZ) · ct 2026-10-18 (ctgrind: the WIF private-key round trip, row `wif`; address derivation is public) · panic 2026-12-22 (no reachable panic found; documented)
 
 **Performance:** not measured
 
@@ -142,6 +142,8 @@ helper results, whose expected values were derived independently with Python `ha
   classifier belongs with `bitcoinscript`.
 - **Curve validation of public keys** in the key helpers: Core's `CPubKey::IsValid` checks length and prefix only (the
   full point check is the separate `IsFullyValid`, used by the signing code), and this module would need `k256` for it.
+
+**No-panic sweep 2026-12-22.** No finding, no source change. classify, scriptPubKey conversion, WIF and base58/bech32 paths checked: encoded input is length-capped, buffers are fixed.
 
 ## Backlog / deferred
 

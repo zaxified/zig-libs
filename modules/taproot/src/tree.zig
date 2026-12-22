@@ -37,6 +37,11 @@ pub const control_base_size: usize = 33;
 pub const control_node_size: usize = 32;
 /// Longest Merkle path a control block may carry (BIP341, consensus).
 pub const max_path_len: usize = 128;
+/// Most leaves one tree may have (a counted cap on the work and memory a tree description can cost; the
+/// BIP does not limit the count, and no real output script tree comes near). A hand-built `Node` DAG whose
+/// branches share a child names `2^depth` leaves with a few nodes; the walk refuses it with
+/// `error.TooManyLeaves` instead of growing a list until memory ends.
+pub const max_leaves: usize = 1 << 16;
 
 /// `hash_TapLeaf`: `taggedHash("TapLeaf", leaf_version ‖ compact_size(len) ‖
 /// script)`. Any `leaf_version` byte is hashed as given; `validLeafVersion`
@@ -102,6 +107,9 @@ pub const TreeError = error{
     TreeTooDeep,
     /// A leaf version that is odd or `0x50` (see `validLeafVersion`).
     InvalidLeafVersion,
+    /// More than `max_leaves` leaves (an explicit `Node` shape is counted as it is walked, so a DAG that
+    /// shares subtrees is refused too).
+    TooManyLeaves,
 };
 
 pub const BuildError = TreeError || root.TweakError || Allocator.Error;
@@ -140,17 +148,20 @@ pub const SpendInfo = struct {
     }
 
     /// Byte length of leaf `i`'s control block: `33 + 32·depth`.
-    pub fn controlBlockLen(self: SpendInfo, i: usize) usize {
+    /// `error.LeafIndexOutOfRange` when `i >= leaves.len`.
+    pub fn controlBlockLen(self: SpendInfo, i: usize) error{LeafIndexOutOfRange}!usize {
+        if (i >= self.leaves.len) return error.LeafIndexOutOfRange;
         return control_base_size + control_node_size * self.leaves[i].path.len;
     }
 
     /// Write leaf `i`'s control block, `(version | parity) ‖ internal_x ‖
     /// path`, into `out` (which must hold `controlBlockLen(i)` bytes) and
-    /// return the filled prefix.
-    pub fn controlBlock(self: SpendInfo, i: usize, out: []u8) []u8 {
+    /// return the filled prefix. A shorter `out` is `error.BufferTooSmall`,
+    /// an `i` past the leaves `error.LeafIndexOutOfRange`; nothing is written then.
+    pub fn controlBlock(self: SpendInfo, i: usize, out: []u8) ControlBlockError![]u8 {
+        const n = try self.controlBlockLen(i);
+        if (out.len < n) return error.BufferTooSmall;
         const leaf = self.leaves[i];
-        const n = self.controlBlockLen(i);
-        std.debug.assert(out.len >= n);
         out[0] = leaf.version | @as(u8, self.output.parity);
         out[1..33].* = self.internal_key.toBytes();
         for (leaf.path, 0..) |node, k| {
@@ -160,11 +171,18 @@ pub const SpendInfo = struct {
     }
 
     /// Allocating form of `controlBlock`; the caller frees the result.
-    pub fn controlBlockAlloc(self: SpendInfo, allocator: Allocator, i: usize) Allocator.Error![]u8 {
-        const buf = try allocator.alloc(u8, self.controlBlockLen(i));
-        return self.controlBlock(i, buf);
+    pub fn controlBlockAlloc(self: SpendInfo, allocator: Allocator, i: usize) (Allocator.Error || error{LeafIndexOutOfRange})![]u8 {
+        const buf = try allocator.alloc(u8, try self.controlBlockLen(i));
+        errdefer allocator.free(buf);
+        return self.controlBlock(i, buf) catch |e| switch (e) {
+            error.BufferTooSmall => unreachable, // `buf` is exactly `controlBlockLen(i)` long
+            else => |other| other,
+        };
     }
 };
+
+/// What `SpendInfo.controlBlock` refuses.
+pub const ControlBlockError = error{ LeafIndexOutOfRange, BufferTooSmall };
 
 /// A parsed BIP341 control block: `(leaf_version | output_parity) ‖
 /// internal_key ‖ path`, `33 + 32m` bytes with `0 <= m <= 128`. Borrows the
@@ -201,11 +219,14 @@ pub const ControlBlock = struct {
     }
 
     /// The Merkle root a leaf with hash `leaf_hash` has under this path
-    /// (Bitcoin Core `ComputeTaprootMerkleRoot`).
+    /// (Bitcoin Core `ComputeTaprootMerkleRoot`). `path` is a public field: a
+    /// hand-built block whose `path` is not a whole number of 32-byte nodes has
+    /// its trailing partial node ignored here (`parse` never yields one, and
+    /// `verifyCommitment` refuses it).
     pub fn merkleRoot(self: ControlBlock, leaf_hash: [32]u8) [32]u8 {
         var k = leaf_hash;
         var i: usize = 0;
-        while (i < self.path.len) : (i += control_node_size) k = tapBranchHash(k, self.path[i..][0..32].*);
+        while (self.path.len - i >= control_node_size) : (i += control_node_size) k = tapBranchHash(k, self.path[i..][0..32].*);
         return k;
     }
 
@@ -216,6 +237,8 @@ pub const ControlBlock = struct {
     /// block's parity bit. An internal key that is not a curve point, or a
     /// tweak `>= n`, is `false`.
     pub fn verifyCommitment(self: ControlBlock, output_x: [32]u8, script: []const u8) bool {
+        // A hand-built block (`path` is a public field) that `parse` would refuse.
+        if (self.path.len % control_node_size != 0 or self.path.len > control_node_size * max_path_len) return false;
         const internal = bip340.XOnlyPublicKey.fromBytes(self.internal_key) catch return false;
         const root_hash = self.merkleRoot(tapLeafHash(self.leaf_version, script));
         const q = root.tweakPublicKey(internal, root_hash) catch return false;
@@ -236,6 +259,7 @@ pub fn verifyCommitment(output_x: [32]u8, control_block: []const u8, script: []c
 pub fn buildFromLeaves(allocator: Allocator, internal: bip340.XOnlyPublicKey, list: []const DepthLeaf) BuildError!SpendInfo {
     const n = list.len;
     if (n == 0) return finish(internal, null, &.{}, &.{});
+    if (n > max_leaves) return error.TooManyLeaves;
 
     for (list) |l| {
         if (l.depth > max_path_len) return error.TreeTooDeep;
@@ -378,6 +402,7 @@ const Huffman = struct {
 pub fn huffmanLeaves(allocator: Allocator, weighted: []const WeightedLeaf) HuffmanError![]DepthLeaf {
     const n = weighted.len;
     if (n == 0) return error.EmptyTree;
+    if (n > max_leaves) return error.TooManyLeaves;
     for (weighted) |l| if (!validLeafVersion(l.version)) return error.InvalidLeafVersion;
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -453,7 +478,11 @@ pub fn buildFromTree(allocator: Allocator, internal: bip340.XOnlyPublicKey, tree
 fn flatten(allocator: Allocator, node: *const Node, depth: usize, out: *std.ArrayList(DepthLeaf)) BuildError!void {
     if (depth > max_path_len) return error.TreeTooDeep; // bounds the recursion, too
     switch (node.*) {
-        .leaf => |l| try out.append(allocator, .{ .depth = @intCast(depth), .version = l.version, .script = l.script }),
+        .leaf => |l| {
+            // A DAG (a branch naming the same child twice) is walked as a tree: count what it expands to.
+            if (out.items.len >= max_leaves) return error.TooManyLeaves;
+            try out.append(allocator, .{ .depth = @intCast(depth), .version = l.version, .script = l.script });
+        },
         .branch => |b| {
             try flatten(allocator, b[0], depth + 1, out);
             try flatten(allocator, b[1], depth + 1, out);

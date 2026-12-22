@@ -145,6 +145,7 @@ test {
     _ = @import("consensus_kat_test.zig");
     _ = @import("script_assets_test.zig");
     _ = @import("mutation_gap_test.zig");
+    _ = @import("panic_test.zig");
 }
 
 test "meta.deps names bitcointx, k256, bip340, ripemd160" {
