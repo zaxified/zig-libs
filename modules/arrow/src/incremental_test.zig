@@ -391,3 +391,157 @@ test "reader: a dictionary replaced many times keeps one dictionary" {
     while (try r.next()) |g| : (n += 1) try testing.expectEqualStrings("z", g.columnAt(0).get(0).text);
     try testing.expectEqual(@as(usize, 200), n); // the cell budget is per message, not per stream
 }
+
+// ── no-panic sweep 2026-12-22: what the incremental reader keeps ────────────
+
+fn liveBytes(f: *const std.testing.FailingAllocator) usize {
+    return f.allocated_bytes - f.freed_bytes;
+}
+
+/// `bytes` with message `which` (0 is the schema) repeated `times` in place of once.
+fn repeatMessage(gpa: Allocator, bytes: []const u8, which: usize, times: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const start = pos;
+        _ = ipc.readMessage(bytes, &pos) catch break;
+        for (0..if (i == which) times else 1) |_| try out.appendSlice(gpa, bytes[start..pos]);
+    }
+    try ipc.writeEos(gpa, &out);
+    return out.toOwnedSlice(gpa);
+}
+
+const cat_cols = [_]Column{.{ .name = "c", .type = .categorical }};
+
+/// `n` batches, batch `i` with a dictionary of `i + 1` entries of `width` bytes: all but
+/// the first dictionary batch is a delta.
+fn growingDict(a: Allocator, gpa: Allocator, n: usize, width: usize) ![]u8 {
+    const frames = try a.alloc(df.Frame, n);
+    const words = try a.alloc([]const u8, n);
+    for (words, 0..) |*w, i| {
+        const s = try a.alloc(u8, width);
+        @memset(s, 'a');
+        _ = std.mem.print(s, "{d:0>6}", .{i}) catch unreachable;
+        w.* = s;
+    }
+    for (frames, 0..) |*f, i| {
+        const codes = try a.dupe(u32, &.{@intCast(i)});
+        f.* = .{ .columns = &cat_cols, .data = try a.dupe(df.ColumnData, &.{try cat(a, words[0 .. i + 1], codes)}), .len = 1 };
+    }
+    return writeAll(gpa, &cat_cols, frames, .{});
+}
+
+test "reader: decoding a grown dictionary again frees the copy before" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const bytes = try growingDict(arena_state.allocator(), testing.allocator, 200, 1000);
+    defer testing.allocator.free(bytes);
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var in: std.Io.Reader = .fixed(bytes);
+    const r = try stream.StreamReader.open(counting.allocator(), &in, .{});
+    defer r.deinit();
+    var n: usize = 0;
+    while (try r.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 200), n);
+    // 200 kB of dictionary. Keeping every re-decoded copy would be 20 MB.
+    try testing.expect(liveBytes(&counting) < 4 << 20);
+}
+
+test "reader: a run of dictionary batches does not pile up before the record batch" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const bytes = try growingDict(arena_state.allocator(), testing.allocator, 1, 4000);
+    defer testing.allocator.free(bytes);
+    // Message 1 is the dictionary: each repeat replaces the one before.
+    const many = try repeatMessage(testing.allocator, bytes, 1, 1000);
+    defer testing.allocator.free(many);
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var in: std.Io.Reader = .fixed(many);
+    const r = try stream.StreamReader.open(counting.allocator(), &in, .{});
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), (try r.next()).?.len);
+    // 4 MB of messages went by.
+    try testing.expect(liveBytes(&counting) < 1 << 20);
+}
+
+test "reader: the deltas of one dictionary stay within max_body_bytes" {
+    // 100 deltas of one entry each. Their bodies count, and so does 1 kB of batch
+    // metadata each: small entries pass the small cap by the latter only, large entries
+    // pass the large cap by the former only.
+    for ([_]struct { width: usize, cap: u64, fits: bool }{
+        .{ .width = 100, .cap = 64 << 10, .fits = false },
+        .{ .width = 100, .cap = 1 << 20, .fits = true },
+        .{ .width = 4000, .cap = 256 << 10, .fits = false },
+        .{ .width = 4000, .cap = 1 << 20, .fits = true },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const bytes = try growingDict(arena_state.allocator(), testing.allocator, 2, case.width);
+        defer testing.allocator.free(bytes);
+        // [schema, dictionary, record, delta, record]: the delta 100 times over.
+        const many = try repeatMessage(testing.allocator, bytes, 3, 100);
+        defer testing.allocator.free(many);
+        var in: std.Io.Reader = .fixed(many);
+        const r = try stream.StreamReader.open(testing.allocator, &in, .{ .max_body_bytes = case.cap });
+        defer r.deinit();
+        _ = (try r.next()).?;
+        if (case.fits) {
+            try testing.expectEqual(@as(usize, 1), (try r.next()).?.len);
+        } else try testing.expectError(error.LimitExceeded, r.next());
+    }
+}
+
+test "reader: a replacement starts the dictionary's byte count again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const bytes = try growingDict(arena_state.allocator(), testing.allocator, 2, 100);
+    defer testing.allocator.free(bytes);
+    // [schema, dictionary, record, delta, record], then everything after the schema again
+    // and again: 100 deltas in all, never two of them on one dictionary.
+    var pos: usize = 0;
+    _ = try ipc.readMessage(bytes, &pos);
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, bytes[0..pos]);
+    for (0..100) |_| try many.appendSlice(testing.allocator, bytes[pos .. bytes.len - 8]);
+    var in: std.Io.Reader = .fixed(many.items);
+    const r = try stream.StreamReader.open(testing.allocator, &in, .{ .max_body_bytes = 64 << 10 });
+    defer r.deinit();
+    var n: usize = 0;
+    while (try r.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 200), n);
+}
+
+test "writer: a categorical whose offsets leave its bytes is written, not a panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bad: df.ColumnData = .{ .categorical = .{
+        .codes = .{ .values = &.{0} },
+        .dict = .{ .offsets = &.{ 0, 5 }, .bytes = "ab" },
+    } };
+    const f: df.Frame = .{ .columns = &cat_cols, .data = try a.dupe(df.ColumnData, &.{bad}), .len = 1 };
+    // Twice: the second batch compares with what the first one remembered.
+    const bytes = try writeAll(testing.allocator, &cat_cols, &.{ f, f }, .{});
+    testing.allocator.free(bytes);
+
+    // Offsets that go backwards, and good offsets whose bytes are shorter the next time.
+    const cases = [_][2]struct { offs: []const usize, bytes: []const u8 }{
+        .{ .{ .offs = &.{ 2, 1 }, .bytes = "ab" }, .{ .offs = &.{ 2, 1 }, .bytes = "ab" } },
+        .{ .{ .offs = &.{ 0, 2 }, .bytes = "ab" }, .{ .offs = &.{ 0, 2 }, .bytes = "a" } },
+    };
+    for (cases) |case| {
+        var frames: [2]df.Frame = undefined;
+        for (&frames, case) |*fr, d| {
+            const col: df.ColumnData = .{ .categorical = .{
+                .codes = .{ .values = &.{0} },
+                .dict = .{ .offsets = d.offs, .bytes = d.bytes },
+            } };
+            fr.* = .{ .columns = &cat_cols, .data = try a.dupe(df.ColumnData, &.{col}), .len = 1 };
+        }
+        const out = try writeAll(testing.allocator, &cat_cols, &frames, .{});
+        testing.allocator.free(out);
+    }
+}

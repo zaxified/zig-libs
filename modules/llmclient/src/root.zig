@@ -89,6 +89,9 @@ pub const CitationsConfig = types.CitationsConfig;
 pub const SystemBlock = types.SystemBlock;
 pub const stringifyRequestAlloc = types.stringifyAlloc;
 pub const stringifyCountTokensAlloc = types.stringifyCountTokensAlloc;
+pub const StringifyError = types.StringifyError;
+pub const max_json_depth = types.max_json_depth;
+pub const max_block_depth = types.max_block_depth;
 
 pub const imageBlock = types.imageBlock;
 pub const imageUrlBlock = types.imageUrlBlock;

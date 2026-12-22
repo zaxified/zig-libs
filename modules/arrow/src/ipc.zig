@@ -74,9 +74,9 @@ pub fn headLen(metadata_len: usize) usize {
 /// Writes a message's head (`headLen(metadata.len)` bytes, all of `dst`), for a caller
 /// that has put the body behind it already (`BodyBuilder.base`).
 pub fn putHead(dst: []u8, metadata: []const u8) error{OutOfMemory}!void {
+    if (dst.len != headLen(metadata.len)) @panic("arrow.ipc.putHead: dst must be headLen(metadata.len) bytes");
     const padded = dst.len - 8;
     if (padded > std.math.maxInt(u32)) return error.OutOfMemory; // the length prefix is 32 bits
-    std.debug.assert(dst.len == headLen(metadata.len));
     std.mem.writeInt(u32, dst[0..4], continuation, .little);
     std.mem.writeInt(u32, dst[4..8], @intCast(padded), .little);
     @memcpy(dst[8..][0..metadata.len], metadata);

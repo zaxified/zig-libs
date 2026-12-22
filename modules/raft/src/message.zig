@@ -179,7 +179,7 @@ pub const Membership = struct {
     /// learners), each strictly ascending. `buf` holds at least
     /// `encodedLen()` bytes; returns the bytes written.
     pub fn encode(self: Membership, buf: []u8) usize {
-        std.debug.assert(buf.len >= self.encodedLen());
+        if (buf.len < self.encodedLen()) @panic("raft: Membership.encode: buffer shorter than encodedLen()");
         var off: usize = 0;
         for ([_][]const NodeId{ self.voters, self.voters_outgoing, self.learners }) |list| {
             std.mem.writeInt(u32, buf[off..][0..4], @intCast(list.len), .little);
@@ -306,7 +306,7 @@ pub const Message = struct {
     /// bytes written. `from`/`to` are not on the wire — they are the
     /// transport's business.
     pub fn encode(self: Message, buf: []u8) usize {
-        std.debug.assert(buf.len >= self.encodedLen());
+        if (buf.len < self.encodedLen()) @panic("raft: Message.encode: buffer shorter than encodedLen()");
         buf[0] = @backingInt(std.meta.activeTag(self.body));
         switch (self.body) {
             .vote_req, .pre_vote_req => |v| {
@@ -460,7 +460,7 @@ pub const Message = struct {
         const snap_term = try termAt(bytes, 17);
         // A snapshot covers at least one entry, of a real term no newer
         // than the leader's.
-        if (index == 0 or snap_term == 0 or snap_term > term) return error.InvalidEncoding;
+        if (index == 0 or index > types.max_log_index or snap_term == 0 or snap_term > term) return error.InvalidEncoding;
         const conf_len = std.mem.readInt(u32, bytes[25..29], .little);
         if (bytes.len - snapshot_header_len < conf_len) return error.Truncated;
         const conf = bytes[29..][0..conf_len];
@@ -485,7 +485,7 @@ pub const Message = struct {
         // Before the loop: the smallest entry is its header, so the bytes
         // present bound the count independently of `entries_out`.
         if ((bytes.len - append_header_len) / entry_header_len < count) return error.Truncated;
-        if (prev_index > std.math.maxInt(LogIndex) - @as(LogIndex, count)) return error.InvalidEncoding;
+        if (prev_index > types.max_log_index -| count) return error.InvalidEncoding;
         if (prev_term > term) return error.InvalidEncoding;
         // Index 0 is the only position with term 0; every real entry has a
         // term >= 1 (terms start at 1, and only a leader creates entries).
@@ -991,8 +991,8 @@ test "decoder bounds: a full-size id buffer, trailing bytes, a request at term 0
     len = sn.encode(&buf);
     try testing.expectError(error.Truncated, Message.decode(buf[0 .. len - 1], 1, 2, &scratch));
 
-    // The last representable prev index with one entry after it: legal; the entry is at maxInt.
-    const top = std.math.maxInt(u64);
+    // The largest prev index with one entry after it: legal; the entry is at the limit.
+    const top = types.max_log_index;
     try roundTrip(.{ .from = 1, .to = 2, .body = .{ .append_req = .{
         .term = 1,
         .prev_log_index = top - 1,
@@ -1007,4 +1007,32 @@ test "decoder bounds: a full-size id buffer, trailing bytes, a request at term 0
     len = r.encode(&buf);
     std.mem.writeInt(u64, buf[1..9], types.max_term + 1, .little);
     try testing.expectError(error.InvalidEncoding, Message.decode(buf[0..len], 1, 2, &scratch));
+}
+
+test "decode refuses a log index past types.max_log_index" {
+    var buf: [256]u8 = undefined;
+    var conf: [24]u8 = undefined;
+    const conf_len = (Membership{ .voters = &.{ 0, 1, 2 } }).encode(&conf);
+    var entries: [2]Entry = undefined;
+    for ([_]LogIndex{ types.max_log_index, types.max_log_index + 1, std.math.maxInt(LogIndex) }) |index| {
+        const m = Message{ .from = 1, .to = 0, .body = .{ .snapshot = .{
+            .term = 2,
+            .index = index,
+            .snap_term = 1,
+            .conf = conf[0..conf_len],
+            .data = "",
+        } } };
+        const n = m.encode(&buf);
+        const got = Message.decode(buf[0..n], 1, 0, &entries);
+        if (index <= types.max_log_index) {
+            _ = try got;
+        } else try testing.expectError(error.InvalidEncoding, got);
+    }
+    const one = [_]Entry{.{ .index = 0, .term = 1, .kind = .command, .data = "x" }};
+    // The entry takes index prev + 1, which must stay within the limit.
+    var frame: [128]u8 = undefined;
+    const ok = appendFrame(&frame, 2, types.max_log_index - 1, 1, &one);
+    _ = try Message.decode(ok, 1, 0, &entries);
+    const over = appendFrame(&frame, 2, types.max_log_index, 1, &one);
+    try testing.expectError(error.InvalidEncoding, Message.decode(over, 1, 0, &entries));
 }

@@ -112,8 +112,9 @@ pub const TsTable = struct {
     /// order is NOT preserved across a `removeAt` call — callers that need
     /// to keep iterating after a removal must account for that (see
     /// `evictOlderThan`'s "do not advance the cursor" note).
+    /// An `idx` with no live entry (`idx >= count()`) removes nothing.
     pub fn removeAt(self: *TsTable, idx: usize) void {
-        std.debug.assert(idx < self.len);
+        if (idx >= self.len) return;
         self.len -= 1;
         self.entries[idx] = self.entries[self.len];
     }
@@ -235,6 +236,18 @@ test "TsTable: removeAt swap-removes and keeps remaining entries reachable" {
     try testing.expectEqual(@as(?u64, null), t.get(2));
     try testing.expectEqual(@as(?u64, 10), t.get(1));
     try testing.expectEqual(@as(?u64, 30), t.get(3));
+}
+
+test "TsTable: removeAt with an index past the live entries removes nothing" {
+    var t = try TsTable.init(testing.allocator, 2);
+    defer t.deinit(testing.allocator);
+    t.removeAt(0); // empty table: the length must not wrap
+    try testing.expectEqual(@as(usize, 0), t.count());
+    try t.insert(1, 10);
+    t.removeAt(1); // count(), in capacity
+    t.removeAt(std.math.maxInt(usize));
+    try testing.expectEqual(@as(usize, 1), t.count());
+    try testing.expectEqual(@as(?u64, 10), t.get(1));
 }
 
 test "TsTable: removeAt on the last live entry just shrinks length" {
