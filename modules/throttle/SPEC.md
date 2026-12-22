@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-07-19 · mutation 2026-11-25 (91/91) · src db6168b0c8a8e2a0
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — throttling (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — throttling (keyword review, 2026-10-07) · panic 2026-12-22 (configuration asserts replaced by clamping; `deinit` asserts by a safe-build panic)
 
 **Performance:** not measured
 
@@ -115,6 +115,15 @@ bounded by `max_waiters × max_wait_ms`, not a queueing mechanism that frees res
 
 - **Weighted acquires and FIFO fairness** (Go semaphore): refused by the design note above (barging, no per-waiter
   queue memory).
+
+**No-panic sweep 2026-12-22.** Every pub entry point (`Throttle.init` / `deinit` / `tryAcquire` / `acquire` / `release` /
+`limit` / `acquirePermit` / `releasePermit` / `inFlight` / `waiting` / `maxInFlight` / `maxWaiters` / `middleware`,
+`Partitioned.init` / `deinit` / `tryAcquire` / `release` / `inFlight` / `inFlightIn` / `guaranteed` / `middleware`)
+was read for `assert` / `unreachable` on caller values, counter and clock arithmetic, float-to-integer conversions
+and waiters never woken. `shedAfter`'s two `unreachable` are internal. Fixed (MED): `init` asserted its
+configuration, which in ReleaseFast is undefined behaviour (a `backoff_ratio` out of range reached `@intFromFloat`);
+out-of-range values are now replaced (`max_in_flight` 0 admits nothing). The `assert`s of both `deinit`s are a panic
+in safe builds, as in `release`.
 
 ## Backlog / deferred
 
