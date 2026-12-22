@@ -44,8 +44,8 @@ documents above says its gapless mode can be defeated by calling it in the wrong
 repeating pattern (a day without its month) is refused at `parse`, where Fakturoid and iDoklad
 leave the format to the user. A counter has a fixed width and refuses to grow
 (`CounterExhausted`), which keeps a number ≤ 10 digits a variabilní symbol. · **Where we are
-behind:** no fiscal-year start month, no step (deliberate; → Backlog items); setting the counter and the
-check that two series would produce the same number were added 2026-12-21.
+behind:** no step (deliberate; → Backlog items). The fiscal-year start month and the reasons for explained gaps were added 2026-12-22, setting the counter and the
+check that two series would produce the same number 2026-12-21.
 
 ## What this module is, and what it is not
 
@@ -55,8 +55,7 @@ many writers. Business frameworks all have this (Frappe's naming series, Odoo's 
 the číselné řady of every Czech ERP); a database sequence alone gives neither the pattern nor
 the gapless option.
 
-**Not here (not now):** a fiscal year that does not start in January (Fakturoid, Flexi have it:
-a series option "year starts in month m"); a series table with the patterns themselves (the
+**Not here (not now):** a series table with the patterns themselves (the
 consumer keeps its series definitions; the module keeps only counters); reserving a number before
 the document exists. **Never:** reading the clock — the date is the document's, passed in.
 
@@ -81,6 +80,35 @@ the document exists. **Never:** reading the clock — the date is the document's
 - **Sequence = outside any transaction.** The same statement in autocommit: no lock held, gaps
   on rollback. `next` refuses to run inside a transaction (`InTransaction`), where it would hold
   the lock after all.
+- **Fiscal year = a series option, `fiscal_start_month` (a `Month`, default `.january` = the calendar
+  year, output unchanged) and `fiscal_label` (`.start` default, `.end`).** `{YYYY}`/`{YY}` show
+  `Series.numberYear`; `{MM}` and `{DD}` stay the calendar month and day. The label is the year the
+  fiscal year **starts** in: Fakturoid's help says so (a year starting in October 2026 is 2026 until
+  September 2027; checked 2026-12-22), Money S3's year placeholder is filled from the accounting year
+  named by the year it starts in (a reading of its manual, not stated outright), and the Czech systems
+  surveyed offer no other. `.end` is there for a consumer whose books name the year by its end (SAP
+  fiscal-year variants differ per company). A month is an enum, so a start month outside 1…12 cannot
+  be written and `Store.Error` gained nothing.
+- **A fiscal year's key is its start, not its label.** A yearly reset of a series starting in April is
+  keyed `FY2026-04` (the year and month it starts in): the label option does not change which counter a
+  date uses, and a series whose start month is changed gets **counters of its own** (`FY2026-04`
+  against the calendar `2026`) instead of silently sharing one. A monthly or daily reset keeps its
+  calendar key (`2026-03`, `2026-03-09`), which is already unique. The leap day needs no rebuilt date:
+  the year is computed from the real date, so 2028-02-29 in a year labelled 2027 works.
+- **Changing the start month of a series that has numbers: the new setting starts fresh counters, the
+  old ones stay untouched** (nothing refuses it, the module does not know the series' history: the
+  consumer owns the series definition). Numbers can repeat across the change (calendar `2026-0001`,
+  then fiscal `2026-0001`): change it at a year boundary with a short transition year, and carry the
+  counter over with `setCounter` or `adopt`. The reset is the one place a year token can be wrong, and
+  the label past 9999 or before year 0 is `InvalidDate`.
+- **Reasons for gaps are a table of their own, kept by `Store`:** `numseries_gap (series, period,
+  number, reason)`, created by `ensure` (`CREATE TABLE IF NOT EXISTS`: an installation from before it
+  needs no ALTER, only `ensure` again; the counter table is unchanged). `explainGap` does not know the
+  documents, so the caller passes the counters in use (`NumberUsed`), as for `gaps`; it refuses a number
+  the counter never reached (`NotTaken`, decided by one statement against the counter table, so a
+  rollback that gave a number back leaves it unexplainable) and an empty reason; a second call
+  replaces the reason. `Store.gaps` returns the gaps with their reasons, `null` where there is none.
+  Their errors are `Store.GapError`, a superset of `Error`, so `Error` itself did not change.
 - **The period key is the full date.** "2026-12-16" even for a `{YY}` pattern, so two centuries
   never share a counter; a two-digit year in the number repeats after 100 years, by the pattern's
   choice.
@@ -164,6 +192,8 @@ state.
   byte of the equal-length numbers admits a byte both patterns allow; a month or day is cut to its
   leading digit, so "may": a true answer can be for numbers no date produces, a false one is
   certain) and `firstCollision(list)` over series of different codes (one code is one counter).
-- **Fiscal year start month** (confirmed by the 2026-12-21 survey: Fakturoid and Money have it as a setting, POHODA
-  as the series' validity, SAP as a fiscal-year sub-object), **a reason table for explained gaps** (Flexi, Money): when a
-  consumer asks.
+- ~~**Fiscal year start month**~~ — done 2026-12-22 (Fakturoid and Money have it as a setting, POHODA as the
+  series' validity, SAP as a fiscal-year sub-object): `Series.fiscal_start_month`, `fiscal_label`,
+  `Series.numberYear`/`periodKey`/`format`.
+- ~~**A reason table for explained gaps**~~ (Flexi, Money) — done 2026-12-22: `Store.explainGap`,
+  `Store.gaps`, the table `numseries_gap` (`Store.gap_table`).

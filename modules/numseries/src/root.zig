@@ -201,13 +201,19 @@ pub const Pattern = struct {
 
     /// The number for `counter` (1-based) on `date`.
     pub fn format(p: *const Pattern, buf: []u8, date: Date, counter: u64) FormatError![]const u8 {
+        return p.formatYear(buf, date, date.year, counter);
+    }
+
+    /// `format` with the number's year given (`Series.numberYear`: a fiscal
+    /// year is not the date's calendar year).
+    fn formatYear(p: *const Pattern, buf: []u8, date: Date, year: u16, counter: u64) FormatError![]const u8 {
         if (!date.valid()) return error.InvalidDate;
         if (counter == 0 or counter > p.maxCounter()) return error.CounterExhausted;
         var w: std.Io.Writer = .fixed(buf);
         for (p.tokens()) |t| (switch (t) {
             .literal => |s| w.writeAll(s),
-            .year4 => w.print("{d:0>4}", .{date.year}),
-            .year2 => w.print("{d:0>2}", .{date.year % 100}),
+            .year4 => w.print("{d:0>4}", .{year}),
+            .year2 => w.print("{d:0>2}", .{year % 100}),
             .month => w.print("{d:0>2}", .{date.month}),
             .day => w.print("{d:0>2}", .{date.day}),
             .counter => |n| w.printInt(counter, 10, .lower, .{ .width = n, .fill = '0' }),
@@ -392,11 +398,82 @@ pub const Mode = enum {
     sequence,
 };
 
+pub const Month = enum(u4) {
+    january = 1,
+    february,
+    march,
+    april,
+    may,
+    june,
+    july,
+    august,
+    september,
+    october,
+    november,
+    december,
+};
+
+/// Which calendar year a fiscal year that spans two carries in `{YYYY}` and `{YY}`.
+pub const FiscalLabel = enum {
+    /// The year it starts in (Fakturoid: a year starting in October 2026 is 2026 until
+    /// September 2027). The default.
+    start,
+    /// The year it ends in.
+    end,
+};
+
 pub const Series = struct {
     /// The series' key in the counter table ("FV", "invoice").
     code: []const u8,
     pattern: Pattern,
     mode: Mode = .gapless,
+    /// The month the fiscal year starts in; `.january` is the calendar year. The year tokens
+    /// and a yearly reset follow the fiscal year; `{MM}` and `{DD}` stay the calendar month and
+    /// day, and a monthly or daily reset is unchanged.
+    fiscal_start_month: Month = .january,
+    fiscal_label: FiscalLabel = .start,
+
+    /// The calendar year the fiscal year of `date` starts in. `InvalidDate` for a date
+    /// `Date.valid` refuses, and for the one a fiscal year would put before year 0.
+    fn startYear(series: Series, date: Date) error{InvalidDate}!u16 {
+        if (!date.valid()) return error.InvalidDate;
+        if (date.month >= @backingInt(series.fiscal_start_month)) return date.year;
+        if (date.year == 0) return error.InvalidDate;
+        return date.year - 1;
+    }
+
+    /// The year `{YYYY}` and `{YY}` show for `date`: the calendar year for a series that starts
+    /// in January, else the fiscal year's label (`fiscal_label`). `InvalidDate` for an invalid
+    /// date and for a label that would pass 9999.
+    pub fn numberYear(series: Series, date: Date) error{InvalidDate}!u16 {
+        const y = try series.startYear(date);
+        if (series.fiscal_start_month == .january or series.fiscal_label == .start) return y;
+        if (y == 9999) return error.InvalidDate;
+        return y + 1;
+    }
+
+    /// `Pattern.periodKey` for this series: a yearly reset of a fiscal year that does not start in
+    /// January is keyed "FY2026-04" (the year and month it starts in, whatever the label), so a
+    /// series whose start month is changed gets a counter of its own, never one shared with the
+    /// calendar year's "2026". A monthly or daily reset is keyed by its calendar date, as before.
+    pub fn periodKey(series: Series, date: Date, buf: *[10]u8) error{InvalidDate}![]const u8 {
+        if (series.pattern.reset == .year and series.fiscal_start_month != .january) {
+            const y = try series.startYear(date);
+            return std.mem.print(buf, "FY{d:0>4}-{d:0>2}", .{ y, @backingInt(series.fiscal_start_month) }) catch unreachable;
+        }
+        return series.pattern.periodKey(date, buf);
+    }
+
+    /// `Pattern.format` with the fiscal year in the year tokens.
+    pub fn format(series: Series, buf: []u8, date: Date, counter: u64) Pattern.FormatError![]const u8 {
+        return series.pattern.formatYear(buf, date, try series.numberYear(date), counter);
+    }
+};
+
+/// A counter that was taken and is not in use, with the reason recorded for it.
+pub const Gap = struct {
+    number: u64,
+    reason: ?[]const u8,
 };
 
 pub const Store = struct {
@@ -406,6 +483,8 @@ pub const Store = struct {
     /// statement buffers and are `BadTableName` (PostgreSQL cuts identifiers
     /// to 63 bytes anyway).
     table: []const u8 = "numseries_counter",
+    /// The table of reasons for explained gaps (`explainGap`); same naming rules as `table`.
+    gap_table: []const u8 = "numseries_gap",
 
     pub const Error = pg.conn.CallError || pg.conn.RowsError || Pattern.FormatError || error{
         /// `gapless` outside a transaction: the number would be committed
@@ -426,6 +505,16 @@ pub const Store = struct {
         WrongPeriod,
     };
 
+    /// `explainGap` and `gaps`: the above, plus the refusals of an explanation.
+    pub const GapError = Error || error{
+        OutOfMemory,
+        /// The number is in the caller's list of used numbers: a document has it.
+        NumberUsed,
+        /// The number is 0, or above the series' counter in the period: it was never taken.
+        NotTaken,
+        EmptyReason,
+    };
+
     fn requireState(c: *Conn, mode: Mode) Error!void {
         if (c.transactionStatus() == .in_error) return error.TransactionFailed;
         switch (mode) {
@@ -434,13 +523,19 @@ pub const Store = struct {
         }
     }
 
-    /// Creates the counter table if it is missing.
+    /// Creates the counter table and the table of gap reasons if they are missing (an installation
+    /// from before the reasons only needs to call it again: no ALTER, the old table is unchanged).
     pub fn ensure(s: Store, c: *Conn) Error!void {
-        var buf: [256]u8 = undefined;
+        var buf: [512]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         w.writeAll("CREATE TABLE IF NOT EXISTS ") catch unreachable;
         c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
         w.writeAll(" (series text NOT NULL, period text NOT NULL, last_value bigint NOT NULL CHECK (last_value > 0), PRIMARY KEY (series, period))") catch return error.BadTableName;
+        _ = try c.exec(w.buffered(), .{});
+        w = .fixed(&buf);
+        w.writeAll("CREATE TABLE IF NOT EXISTS ") catch unreachable;
+        c.escapeIdentifier(&w, s.gap_table) catch return error.BadTableName;
+        w.writeAll(" (series text NOT NULL, period text NOT NULL, number bigint NOT NULL CHECK (number > 0), reason text NOT NULL CHECK (reason <> ''), PRIMARY KEY (series, period, number))") catch return error.BadTableName;
         _ = try c.exec(w.buffered(), .{});
     }
 
@@ -459,7 +554,7 @@ pub const Store = struct {
     /// access due to concurrent update") once the first one commits: retry
     /// the whole transaction, as for any such conflict.
     pub fn next(s: Store, c: *Conn, series: Series, date: Date, out: []u8) Error![]const u8 {
-        if (!date.valid()) return error.InvalidDate;
+        _ = try series.numberYear(date);
         // Checked before the counter moves: a number taken and then not
         // written would be a gap (sequence) or a lost row lock (gapless).
         if (out.len < series.pattern.len) return error.NoSpaceLeft;
@@ -470,7 +565,7 @@ pub const Store = struct {
         c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
         w.writeAll(" AS c (series, period, last_value) VALUES ($1, $2, 1) ON CONFLICT (series, period) DO UPDATE SET last_value = c.last_value + 1 WHERE c.last_value < $3::bigint RETURNING last_value") catch return error.BadTableName;
         var key_buf: [10]u8 = undefined;
-        const period = try series.pattern.periodKey(date, &key_buf);
+        const period = try series.periodKey(date, &key_buf);
         var max_buf: [24]u8 = undefined;
         const max = std.mem.print(&max_buf, "{d}", .{series.pattern.maxCounter()}) catch unreachable;
         var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period, max } });
@@ -480,7 +575,7 @@ pub const Store = struct {
             if (value == null) value = std.fmt.parseInt(u64, r.get(0) orelse "", 10) catch return error.NoRow;
         }
         // no row: the conflict's WHERE refused, the counter is at its maximum
-        return series.pattern.format(out, date, value orelse return error.CounterExhausted);
+        return series.format(out, date, value orelse return error.CounterExhausted);
     }
 
     /// Moves the counter of `series` in `date`'s period forward to `value`,
@@ -493,7 +588,7 @@ pub const Store = struct {
     /// locking as `next` (a gapless series inside the document's
     /// transaction, a sequence outside any).
     pub fn setCounter(s: Store, c: *Conn, series: Series, date: Date, value: u64) Error!bool {
-        if (!date.valid()) return error.InvalidDate;
+        _ = try series.numberYear(date);
         if (value > series.pattern.maxCounter()) return error.CounterExhausted;
         try requireState(c, series.mode);
         if (value == 0) return false;
@@ -503,7 +598,7 @@ pub const Store = struct {
         c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
         w.writeAll(" AS c (series, period, last_value) VALUES ($1, $2, $3::bigint) ON CONFLICT (series, period) DO UPDATE SET last_value = EXCLUDED.last_value WHERE c.last_value < EXCLUDED.last_value RETURNING last_value") catch return error.BadTableName;
         var key_buf: [10]u8 = undefined;
-        const period = try series.pattern.periodKey(date, &key_buf);
+        const period = try series.periodKey(date, &key_buf);
         var val_buf: [24]u8 = undefined;
         const text = std.mem.print(&val_buf, "{d}", .{value}) catch unreachable;
         var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period, text } });
@@ -520,10 +615,10 @@ pub const Store = struct {
     /// digits, since it would raise another period's counter). Returns as
     /// `setCounter` does.
     pub fn adopt(s: Store, c: *Conn, series: Series, date: Date, number: []const u8) Error!bool {
-        if (!date.valid()) return error.InvalidDate;
+        _ = try series.numberYear(date);
         const m = series.pattern.match(number) orelse return error.NotThisSeries;
         var buf: [max_len]u8 = undefined;
-        const again = try series.pattern.format(&buf, date, m.counter);
+        const again = try series.format(&buf, date, m.counter);
         if (!std.mem.eql(u8, again, number)) return error.WrongPeriod;
         return s.setCounter(c, series, date, m.counter);
     }
@@ -532,7 +627,7 @@ pub const Store = struct {
     /// without taking a number or a lock. `InvalidDate` as for `next`.
     pub fn last(s: Store, c: *Conn, series: Series, date: Date) Error!u64 {
         var key_buf: [10]u8 = undefined;
-        const period = try series.pattern.periodKey(date, &key_buf);
+        const period = try series.periodKey(date, &key_buf);
         var sql_buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&sql_buf);
         w.writeAll("SELECT last_value FROM ") catch unreachable;
@@ -545,6 +640,74 @@ pub const Store = struct {
         // else is not our table, and is not read as "no number yet".
         while (try rows.next()) |r| value = std.fmt.parseInt(u64, r.get(0) orelse return error.NoRow, 10) catch return error.NoRow;
         return value;
+    }
+
+    /// Records why the counter `number` of `series` in `date`'s period is not in use (cancelled,
+    /// voided, a test): the reason is listed with the gap by `gaps`; a second call replaces it.
+    /// `used` is the caller's list of the counters its documents carry (the module keeps no
+    /// documents): `NumberUsed` when `number` is in it, `NotTaken` when the counter was never handed
+    /// out (0, or above the period's counter as this connection sees it: a number taken in an open or rolled-back transaction counts only while it is visible), `EmptyReason` for "".
+    /// Takes no counter lock and no transaction: it may run in the transaction that voids the document.
+    pub fn explainGap(s: Store, c: *Conn, series: Series, date: Date, number: u64, reason: []const u8, used: []const u64) GapError!void {
+        _ = try series.numberYear(date);
+        if (reason.len == 0) return error.EmptyReason;
+        if (std.mem.findScalar(u64, used, number) != null) return error.NumberUsed;
+        if (number == 0 or number > series.pattern.maxCounter()) return error.NotTaken;
+        if (c.transactionStatus() == .in_error) return error.TransactionFailed;
+        var sql_buf: [768]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&sql_buf);
+        w.writeAll("INSERT INTO ") catch unreachable;
+        c.escapeIdentifier(&w, s.gap_table) catch return error.BadTableName;
+        w.writeAll(" (series, period, number, reason) SELECT $1::text, $2::text, $3::bigint, $4::text WHERE EXISTS (SELECT 1 FROM ") catch return error.BadTableName;
+        c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
+        w.writeAll(" WHERE series = $1::text AND period = $2::text AND last_value >= $3::bigint) ON CONFLICT (series, period, number) DO UPDATE SET reason = EXCLUDED.reason RETURNING number") catch return error.BadTableName;
+        var key_buf: [10]u8 = undefined;
+        const period = try series.periodKey(date, &key_buf);
+        var num_buf: [24]u8 = undefined;
+        const num = std.mem.print(&num_buf, "{d}", .{number}) catch unreachable;
+        var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period, num, reason } });
+        defer rows.deinit();
+        var written = false;
+        while (try rows.next()) |_| written = true;
+        if (!written) return error.NotTaken;
+    }
+
+    /// The gaps of `series` in `date`'s period: the counters up to the period's counter that are not
+    /// in `used` (the caller's counters in ascending order, as for the free function `gaps`), at
+    /// most `max_gaps` of them, ascending, each with the reason `explainGap` recorded (null:
+    /// unexplained). The slice and the reasons are allocated from `arena`.
+    pub fn gaps(s: Store, c: *Conn, arena: std.mem.Allocator, series: Series, date: Date, used: []const u64, max_gaps: usize) GapError![]Gap {
+        const top = try s.last(c, series, date);
+        var list: std.ArrayList(Gap) = .empty;
+        var i: usize = 0;
+        var want: u64 = 1;
+        while (want <= top and list.items.len < max_gaps) : (want += 1) {
+            while (i < used.len and used[i] < want) i += 1;
+            if (i < used.len and used[i] == want) continue;
+            try list.append(arena, .{ .number = want, .reason = null });
+        }
+        if (list.items.len == 0) return list.items;
+        var sql_buf: [384]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&sql_buf);
+        w.writeAll("SELECT number, reason FROM ") catch unreachable;
+        c.escapeIdentifier(&w, s.gap_table) catch return error.BadTableName;
+        w.writeAll(" WHERE series = $1 AND period = $2 AND number BETWEEN $3::bigint AND $4::bigint ORDER BY number") catch return error.BadTableName;
+        var key_buf: [10]u8 = undefined;
+        const period = try series.periodKey(date, &key_buf);
+        var lo_buf: [24]u8 = undefined;
+        var hi_buf: [24]u8 = undefined;
+        const lo = std.mem.print(&lo_buf, "{d}", .{list.items[0].number}) catch unreachable;
+        const hi = std.mem.print(&hi_buf, "{d}", .{list.items[list.items.len - 1].number}) catch unreachable;
+        var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period, lo, hi } });
+        defer rows.deinit();
+        var at: usize = 0;
+        while (try rows.next()) |r| {
+            const n = std.fmt.parseInt(u64, r.get(0) orelse return error.NoRow, 10) catch return error.NoRow;
+            while (at < list.items.len and list.items[at].number < n) at += 1;
+            if (at == list.items.len) break;
+            if (list.items[at].number == n) list.items[at].reason = try arena.dupe(u8, r.get(1) orelse return error.NoRow);
+        }
+        return list.items;
     }
 };
 
@@ -724,4 +887,88 @@ test "Store: an invalid date is refused before the connection is touched" {
     try testing.expectError(error.CounterExhausted, store.setCounter(c, series, dec16, 10000));
     // digits of another year
     try testing.expectError(error.WrongPeriod, store.adopt(c, series, dec16, "20250005"));
+}
+
+test "fiscal year: the year follows the start month, the month stays the calendar month" {
+    var buf: [32]u8 = undefined;
+    var key: [10]u8 = undefined;
+    const yearly = try Pattern.parse("{YYYY}-{####}");
+    const apr: Series = .{ .code = "F", .pattern = yearly, .fiscal_start_month = .april };
+    // the last day before the start belongs to the year that began the spring before
+    try testing.expectEqualStrings("2025-0007", try apr.format(&buf, .{ .year = 2026, .month = 3, .day = 31 }, 7));
+    try testing.expectEqualStrings("2026-0007", try apr.format(&buf, .{ .year = 2026, .month = 4, .day = 1 }, 7));
+    try testing.expectEqualStrings("2026-0007", try apr.format(&buf, .{ .year = 2027, .month = 3, .day = 31 }, 7));
+    try testing.expectEqualStrings("FY2025-04", try apr.periodKey(.{ .year = 2026, .month = 3, .day = 31 }, &key));
+    try testing.expectEqualStrings("FY2026-04", try apr.periodKey(.{ .year = 2026, .month = 12, .day = 31 }, &key));
+    // the label can be the year it ends in; the period key stays the start's
+    const apr_end: Series = .{ .code = "F", .pattern = yearly, .fiscal_start_month = .april, .fiscal_label = .end };
+    try testing.expectEqualStrings("2026-0007", try apr_end.format(&buf, .{ .year = 2026, .month = 3, .day = 31 }, 7));
+    try testing.expectEqualStrings("2027-0007", try apr_end.format(&buf, .{ .year = 2026, .month = 4, .day = 1 }, 7));
+    try testing.expectEqualStrings("FY2026-04", try apr_end.periodKey(.{ .year = 2026, .month = 4, .day = 1 }, &key));
+    // a two-digit year follows too
+    const yy: Series = .{ .code = "F", .pattern = try .parse("{YY}/{###}"), .fiscal_start_month = .october };
+    try testing.expectEqualStrings("26/001", try yy.format(&buf, .{ .year = 2027, .month = 9, .day = 30 }, 1));
+    try testing.expectEqualStrings("27/001", try yy.format(&buf, .{ .year = 2027, .month = 10, .day = 1 }, 1));
+    // January is the calendar year, whatever the label, and the key is the plain year
+    const jan_end: Series = .{ .code = "F", .pattern = yearly, .fiscal_label = .end };
+    try testing.expectEqualStrings("2026-0007", try jan_end.format(&buf, .{ .year = 2026, .month = 1, .day = 1 }, 7));
+    try testing.expectEqualStrings("2026", try jan_end.periodKey(.{ .year = 2026, .month = 12, .day = 31 }, &key));
+    // a series that starts in December: December opens the year
+    const dec: Series = .{ .code = "F", .pattern = yearly, .fiscal_start_month = .december };
+    try testing.expectEqualStrings("2025-0001", try dec.format(&buf, .{ .year = 2026, .month = 11, .day = 30 }, 1));
+    try testing.expectEqualStrings("2026-0001", try dec.format(&buf, .{ .year = 2026, .month = 12, .day = 1 }, 1));
+}
+
+test "fiscal year: a month or day token is the calendar one, a monthly or daily reset is unchanged" {
+    var buf: [32]u8 = undefined;
+    var key: [10]u8 = undefined;
+    const monthly: Series = .{ .code = "M", .pattern = try .parse("{YYYY}{MM}{###}"), .fiscal_start_month = .april };
+    try testing.expectEqualStrings("202503001", try monthly.format(&buf, .{ .year = 2026, .month = 3, .day = 9 }, 1));
+    try testing.expectEqualStrings("202604001", try monthly.format(&buf, .{ .year = 2026, .month = 4, .day = 9 }, 1));
+    try testing.expectEqualStrings("2026-03", try monthly.periodKey(.{ .year = 2026, .month = 3, .day = 9 }, &key));
+    const daily: Series = .{ .code = "D", .pattern = try .parse("{YY}{MM}{DD}{###}"), .fiscal_start_month = .april };
+    try testing.expectEqualStrings("250309001", try daily.format(&buf, .{ .year = 2026, .month = 3, .day = 9 }, 1));
+    try testing.expectEqualStrings("2026-03-09", try daily.periodKey(.{ .year = 2026, .month = 3, .day = 9 }, &key));
+    // a series that never resets has no year in its key
+    const never: Series = .{ .code = "N", .pattern = try .parse("N{###}"), .fiscal_start_month = .april };
+    try testing.expectEqualStrings("", try never.periodKey(dec16, &key));
+}
+
+test "fiscal year: a leap day, and the ends of the year range" {
+    var buf: [32]u8 = undefined;
+    var key: [10]u8 = undefined;
+    const mar: Series = .{ .code = "F", .pattern = try .parse("{YYYY}/{##}"), .fiscal_start_month = .march };
+    // 2028-02-29 exists in the calendar, its fiscal year (labelled 2027) has no such day: no date is rebuilt
+    const leap: Date = .{ .year = 2028, .month = 2, .day = 29 };
+    try testing.expectEqualStrings("2027/01", try mar.format(&buf, leap, 1));
+    try testing.expectEqualStrings("FY2027-03", try mar.periodKey(leap, &key));
+    try testing.expectEqualStrings("2028/01", try mar.format(&buf, .{ .year = 2028, .month = 3, .day = 1 }, 1));
+    const mar_end: Series = .{ .code = "F", .pattern = mar.pattern, .fiscal_start_month = .march, .fiscal_label = .end };
+    try testing.expectEqual(@as(u16, 2028), try mar_end.numberYear(leap));
+    // an invalid date; year 0 before the start has no fiscal year; 9999 after it has no label "10000"
+    try testing.expectError(error.InvalidDate, mar.numberYear(.{ .year = 2026, .month = 2, .day = 29 }));
+    try testing.expectError(error.InvalidDate, mar.numberYear(.{ .year = 0, .month = 1, .day = 1 }));
+    try testing.expectEqual(@as(u16, 0), try mar.numberYear(.{ .year = 0, .month = 3, .day = 1 }));
+    try testing.expectEqual(@as(u16, 9998), try mar.numberYear(.{ .year = 9999, .month = 2, .day = 1 }));
+    try testing.expectEqual(@as(u16, 9999), try mar.numberYear(.{ .year = 9999, .month = 12, .day = 31 }));
+    try testing.expectError(error.InvalidDate, mar_end.numberYear(.{ .year = 9999, .month = 3, .day = 1 }));
+    try testing.expectEqual(@as(u16, 9999), try mar_end.numberYear(.{ .year = 9999, .month = 2, .day = 1 }));
+    try testing.expectError(error.InvalidDate, mar.format(&buf, .{ .year = 0, .month = 1, .day = 1 }, 1));
+    try testing.expectError(error.InvalidDate, mar.periodKey(.{ .year = 0, .month = 1, .day = 1 }, &key));
+    try testing.expectError(error.InvalidDate, mar_end.format(&buf, .{ .year = 9999, .month = 12, .day = 31 }, 1));
+}
+
+test "Store: gap explanations are refused before the connection is touched" {
+    const c: *Conn = undefined;
+    const series: Series = .{ .code = "X", .pattern = try .parse("{YYYY}{####}") };
+    const store: Store = .{};
+    const bad: Date = .{ .year = 2026, .month = 2, .day = 30 };
+    try testing.expectError(error.InvalidDate, store.explainGap(c, series, bad, 3, "test", &.{}));
+    try testing.expectError(error.EmptyReason, store.explainGap(c, series, dec16, 3, "", &.{}));
+    try testing.expectError(error.NumberUsed, store.explainGap(c, series, dec16, 3, "test", &.{ 1, 3, 4 }));
+    try testing.expectError(error.NotTaken, store.explainGap(c, series, dec16, 0, "test", &.{}));
+    try testing.expectError(error.NotTaken, store.explainGap(c, series, dec16, 10000, "test", &.{}));
+    // a fiscal label past 9999 is the date's fault, before the connection
+    const late: Series = .{ .code = "X", .pattern = series.pattern, .fiscal_start_month = .march, .fiscal_label = .end };
+    try testing.expectError(error.InvalidDate, store.explainGap(c, late, .{ .year = 9999, .month = 3, .day = 1 }, 3, "test", &.{}));
 }
