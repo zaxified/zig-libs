@@ -663,7 +663,8 @@ pub const Updater = struct {
             const n = source.readSliceShort(room) catch {
                 try u.io.checkCancel();
                 // a frame that does not decode is a bad file; a source that failed is not there
-                return if (compressed and decoder.err != null) error.BadDownload else error.Unreachable;
+                if (compressed) if (decoder.err) |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadDownload;
+                return error.Unreachable;
             };
             if (n > left) return error.BadDownload;
             left -= n;
@@ -811,7 +812,7 @@ fn pickDelta(f: *const Manifest.File, installed: []const u8) ?Manifest.Delta {
     for (f.deltas) |d| {
         var from: [32]u8 = undefined;
         const got = std.fmt.hexToBytes(&from, d.from_sha256) catch continue;
-        if (got.len == 32 and std.mem.eql(u8, &digest, &from)) return d;
+        if (std.mem.eql(u8, got, &digest)) return d;
     }
     return null;
 }

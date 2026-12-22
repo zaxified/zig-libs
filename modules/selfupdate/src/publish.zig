@@ -153,7 +153,7 @@ fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8, zst
 /// compressed with the old one as a raw-content prefix, a window that covers both, and
 /// long-distance matching. Written beside the files; a patch that does not pay is not.
 fn deltas(gpa: Allocator, a: Allocator, io: Io, built: Release.Built, whole: Manifest.File, level: i32, to: Io.Dir) ![]const Manifest.Delta {
-    if (built.from.len == 0 or whole.size > selfupdate.max_delta_file) return &.{};
+    if (built.from.len == 0) return &.{};
     const new = try readProgram(gpa, io, built.path, selfupdate.max_delta_file) orelse return &.{};
     defer gpa.free(new);
     var list: std.ArrayList(Manifest.Delta) = .empty;
@@ -179,11 +179,23 @@ fn deltas(gpa: Allocator, a: Allocator, io: Io, built: Release.Built, whole: Man
             .advanced = .{ .window_log = @max(window, 10), .long_distance_matching = .enable },
             .dictionary = .{ .prefix = .{ .bytes = old } },
         });
-        if (n * 100 > whole_stored * (100 - min_delta_gain_percent)) continue;
+        if (!pays(n, whole_stored)) continue;
         try swapping.writeWhole(io, to, name, buf[0..n]);
         try list.append(a, .{ .from_sha256 = from_hex, .name = name, .stored_size = n });
     }
     return list.items;
+}
+
+/// A patch of `patch` bytes is kept when it is at least `min_delta_gain_percent` smaller than `whole`.
+fn pays(patch: u64, whole: u64) bool {
+    return patch * 100 <= whole * (100 - min_delta_gain_percent);
+}
+
+test "pays: the margin is 10 percent, inclusive" {
+    try std.testing.expect(pays(90, 100));
+    try std.testing.expect(!pays(91, 100));
+    try std.testing.expect(pays(0, 1));
+    try std.testing.expect(!pays(100, 100));
 }
 
 /// The whole file, or null when it is empty or longer than `limit`.

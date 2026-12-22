@@ -1662,6 +1662,8 @@ test "delta: a manifest with patches is signed, verified, and the checks on it" 
         .{ .deltas = try std.mem.concat(t.a(), u8, &.{ sixteen, ",{" ++ good ++ "}" }), .ok = false },
         .{ .deltas = "{\"from_sha256\":\"" ++ delta_old_sha ++ "\",\"name\":\"shop-1.1.0.zstpatch\",\"stored_size\":100,\"future\":1}", .ok = true },
         .{ .deltas = "{\"from_sha256\":\"" ++ delta_old_sha[1..] ++ "\",\"name\":\"p\",\"stored_size\":100}", .ok = false },
+        .{ .deltas = "{\"from_sha256\":\"" ++ delta_old_sha[2..] ++ "\",\"name\":\"p\",\"stored_size\":100}", .ok = false }, // 31 bytes
+        .{ .deltas = "{\"from_sha256\":\"" ++ delta_old_sha ++ "00\",\"name\":\"p\",\"stored_size\":100}", .ok = false }, // 33 bytes
         .{ .deltas = "{\"from_sha256\":\"" ++ "zz" ++ delta_old_sha[2..] ++ "\",\"name\":\"p\",\"stored_size\":100}", .ok = false },
         .{ .deltas = "{\"from_sha256\":\"" ++ delta_old_sha ++ "\",\"name\":\"../p\",\"stored_size\":100}", .ok = false },
         .{ .deltas = "{\"from_sha256\":\"" ++ delta_old_sha ++ "\",\"name\":\"shop-1.1.0\",\"stored_size\":100}", .ok = false }, // the whole file's own name
@@ -1786,4 +1788,239 @@ test "delta: the zstd command applies a patch publish made (when it is installed
         return error.TestUnexpectedResult;
     }
     try testing.expectEqualSlices(u8, p.new, try t.read("back"));
+}
+
+// ---- delta updates: limits, margins, allocation failure ---------------------------------------
+
+/// A signed manifest with one raw file and one patch, written by hand.
+fn deltaManifest(t: *Trial, size: u64, sha: []const u8, from_sha: []const u8, patch: []const u8, stored: u64) !void {
+    try t.manifest(try t.a().print(
+        "{{\"format\":1,\"app\":\"shop\",\"version\":\"1.1.0\",\"released\":{d},\"files\":[{{\"target\":\"x86_64-linux\",\"name\":\"shop-1.1.0\",\"size\":{d},\"sha256\":\"{s}\"," ++
+            "\"deltas\":[{{\"from_sha256\":\"{s}\",\"name\":\"{s}\",\"stored_size\":{d}}}]}}]}}",
+        .{ Trial.released, size, sha, from_sha, patch, stored },
+    ));
+}
+
+fn zerosSha(a: std.mem.Allocator, n: usize) ![]const u8 {
+    var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+    const z: [65536]u8 = @splat(0);
+    var left = n;
+    while (left > 0) {
+        const k = @min(left, z.len);
+        h.update(z[0..k]);
+        left -= k;
+    }
+    return a.print("{x}", .{&h.finalResult()});
+}
+
+fn sparseFile(t: *Trial, path: []const u8, size: u64) !void {
+    const f = try t.tmp.dir.createFile(io, path, .{ .permissions = .executable_file });
+    defer f.close(io);
+    try f.setLength(io, size);
+}
+
+/// `new` compressed with `old` as the prefix, the window that covers both.
+fn makePatch(a: std.mem.Allocator, old: []const u8, new: []const u8) ![]u8 {
+    const buf = try a.alloc(u8, zstd.compressBound(new.len));
+    const n = try zstd.compress(testing.allocator, buf, new, .{
+        .level = 1,
+        .checksum = true,
+        .dictionary = .{ .prefix = .{ .bytes = old } },
+        .advanced = .{ .window_log = @max(10, std.math.log2_int_ceil(u64, old.len + new.len)) },
+    });
+    return buf[0..n];
+}
+
+test "delta: the limit of 64 MiB is exact, on the new program and on the installed one" {
+    const cap: usize = @intCast(selfupdate.max_delta_file);
+    const small = "an earlier small program, of a few bytes, to patch from";
+    {
+        // a new program of exactly the limit is published with a patch and applied from it
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.write("app/shop", small);
+        try t.write("built-1.0.0", small);
+        var r = try t.release("1.1.0");
+        try sparseFile(&t, "built-1.1.0", cap);
+        const from = try t.a().dupe([]const u8, &.{try t.a().print("{s}/built-1.0.0", .{t.root})});
+        r.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = from }});
+        r.zstd_level = 1;
+        try t.publishWith(&t.key, &r);
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        const offer = (try u.check(t.a())).?;
+        try testing.expectEqual(@as(usize, 1), offer.file.deltas.len);
+        try t.tmp.dir.deleteFile(io, "source/shop-1.1.0-x86_64-linux");
+        var done: std.atomic.Value(u64) = .init(0);
+        try testing.expectEqual(selfupdate.Via.delta, try u.downloadVia(&offer, &done));
+        try testing.expectEqual(@as(u64, cap), done.load(.monotonic));
+    }
+    const next = try xorshift(testing.allocator, 5, 3000);
+    defer testing.allocator.free(next);
+    const next_sha = try shaHex(testing.allocator, next);
+    defer testing.allocator.free(next_sha);
+    const zeros = try testing.allocator.alloc(u8, cap + 1);
+    defer testing.allocator.free(zeros);
+    @memset(zeros, 0);
+    for ([_]struct { installed: usize, via: selfupdate.Via }{
+        .{ .installed = cap, .via = .delta },
+        .{ .installed = cap + 1, .via = .whole },
+    }) |c| {
+        // the installed program is zeros of this size, the patch is from exactly it
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try sparseFile(&t, "app/shop", c.installed);
+        const patch = try makePatch(t.a(), zeros[0..c.installed], next);
+        try t.write("source/shop-1.1.0", next);
+        try t.write("source/p.zstpatch", patch);
+        try deltaManifest(&t, next.len, next_sha, try zerosSha(t.a(), c.installed), "p.zstpatch", patch.len);
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        const offer = (try u.check(t.a())).?;
+        try testing.expectEqual(c.via, try u.downloadVia(&offer, null));
+        try testing.expectEqualSlices(u8, next, try t.read("app/shop.new"));
+    }
+    {
+        // a new program one byte above the limit: the manifest may name a patch, it is not used
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.write("app/shop", small);
+        const patch = try makePatch(t.a(), small, zeros);
+        try sparseFile(&t, "source/shop-1.1.0", cap + 1);
+        try t.write("source/p.zstpatch", patch);
+        try deltaManifest(&t, cap + 1, try zerosSha(t.a(), cap + 1), try shaHex(t.a(), small), "p.zstpatch", patch.len);
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        const offer = (try u.check(t.a())).?;
+        try testing.expectEqual(selfupdate.Via.whole, try u.downloadVia(&offer, null));
+    }
+}
+
+test "delta: a failed allocation is an error, never a reason to fall back" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = try fixtureFiles(t.a());
+    try publishDelta(&t, p, false, true, 3);
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    var failed: usize = 0;
+    var delta_done: usize = 0;
+    for (0..40) |k| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        u.gpa = failing.allocator();
+        defer u.gpa = testing.allocator;
+        if (u.downloadVia(&offer, null)) |via| {
+            try testing.expectEqual(selfupdate.Via.delta, via);
+            delta_done += 1;
+            try t.tmp.dir.deleteFile(io, "app/shop.new");
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failed += 1;
+        }
+        try testing.expect(!t.exists("app/shop.new.part"));
+        t.tmp.dir.deleteFile(io, "app/shop.new") catch {};
+    }
+    // (the sweep passes every allocation of the download, and goes on past the last one)
+    try testing.expect(failed > 3 and delta_done > 0);
+}
+
+test "delta: a base that is not a hash is skipped, an empty installed file takes no patch" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    const p = try fixtureFiles(t.a());
+    try publishDelta(&t, p, false, true, 3);
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    var o = offer;
+    o.file.deltas = &.{ .{ .from_sha256 = "not a hash", .name = "x.zstpatch", .stored_size = 1 }, offer.file.deltas[0] };
+    try testing.expectEqual(selfupdate.Via.delta, try u.downloadVia(&o, null));
+    try t.tmp.dir.deleteFile(io, "app/shop.new");
+
+    // an installed file of no bytes cannot be a base, even for a patch whose base is the empty file
+    const plain = try makePatch(t.a(), "", p.new);
+    try t.write("source/plain.zstpatch", plain);
+    o.file.deltas = &.{.{ .from_sha256 = try shaHex(t.a(), ""), .name = "plain.zstpatch", .stored_size = plain.len }};
+    try t.write("app/shop", "");
+    try testing.expectEqual(selfupdate.Via.whole, try u.downloadVia(&o, null));
+    try testing.expectEqualSlices(u8, p.new, try t.read("app/shop.new"));
+}
+
+test "delta: publish: a tiny program, the margin against the stored file, the name of a compressed one" {
+    {
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.write("built-1.0.0", "twenty bytes of code");
+        var r = try t.release("1.1.0");
+        try t.write("built-1.1.0", "thirty bytes of newer code!!");
+        const from = try t.a().dupe([]const u8, &.{try t.a().print("{s}/built-1.0.0", .{t.root})});
+        r.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = from }});
+        try t.publishWith(&t.key, &r); // (a window below 2^10 is an error of zstd; a patch of this is no gain, and skipped)
+        try testing.expect(std.mem.find(u8, try t.read("source/manifest.json"), "deltas") == null);
+    }
+    {
+        // a text that compresses by itself: a patch from an unrelated file is no smaller than the
+        // compressed whole file, though far smaller than the program
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.write("built-1.0.0", try xorshift(t.a(), 7, 5000));
+        var r = try t.release("1.1.0");
+        try t.write("built-1.1.0", try payload(t.a(), 200_000));
+        const from = try t.a().dupe([]const u8, &.{try t.a().print("{s}/built-1.0.0", .{t.root})});
+        r.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = from, .zstd = true }});
+        r.zstd_level = 3;
+        try t.publishWith(&t.key, &r);
+        try testing.expect(std.mem.find(u8, try t.read("source/manifest.json"), "deltas") == null);
+    }
+    {
+        // the name of a patch of a compressed file is the file's name without `.zst`
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        const p = try fixtureFiles(t.a());
+        try publishDelta(&t, p, true, true, 3);
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        const offer = (try u.check(t.a())).?;
+        try testing.expectEqualStrings("shop-1.1.0-x86_64-linux-from-" ++ delta_old_sha[0..16] ++ ".zstpatch", offer.file.deltas[0].name);
+        try testing.expectEqualStrings("shop-1.1.0-x86_64-linux.zst", offer.file.name);
+    }
+}
+
+test "delta: publish makes the bytes of the zstd command also on a larger program (when it is 1.5.7)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    const version = std.process.run(t.a(), io, .{ .argv = &.{ "zstd", "-V" } }) catch return error.SkipZigTest;
+    if (std.mem.find(u8, version.stdout, "v1.5.7") == null) return error.SkipZigTest;
+    var p: Pair = .{ .old = try payload(t.a(), 400_000), .new = try payload(t.a(), 400_000) };
+    for (0..80) |i| p.new[i * 5000 + 11] ^= 0x55; // changed here and there
+    p.new = try std.mem.concat(t.a(), u8, &.{ p.new[0..200_000], try xorshift(t.a(), 4, 3000), p.new[200_000..] });
+    try publishDelta(&t, p, false, true, 3);
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    const ours = try t.read(try patchPath(&t, &offer));
+    try t.write("cli-new", p.new);
+    const argv = [_][]const u8{
+        "zstd",                                                  "-q",
+        "-3",                                                    "-f",
+        try t.a().print("--patch-from={s}/app/shop", .{t.root}), try t.a().print("{s}/cli-new", .{t.root}),
+        "-o",                                                    try t.a().print("{s}/cli.patch", .{t.root}),
+    };
+    const res = std.process.run(t.a(), io, .{ .argv = &argv }) catch return error.SkipZigTest;
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("{s}{s}", .{ res.stdout, res.stderr });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqualSlices(u8, try t.read("cli.patch"), ours);
 }
