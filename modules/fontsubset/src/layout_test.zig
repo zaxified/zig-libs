@@ -15,6 +15,7 @@ const layout = @import("layout.zig");
 
 const fixture = @embedFile("testdata/fixture_layout.ttf");
 const goldens = @embedFile("testdata/layout_goldens.txt");
+const synthetic = @embedFile("testdata/layout_synthetic.txt");
 
 fn rd(b: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, b[off..][0..2], .big);
@@ -698,7 +699,7 @@ test "the layout tables of subsets are fontTools' (closure, GSUB, GPOS, GDEF)" {
         defer gpa.free(again);
         try testing.expectEqualSlices(u8, out, again);
     }
-    try testing.expectEqual(35, n);
+    try testing.expectEqual(38, n);
 }
 
 fn fiSet(gpa: std.mem.Allocator, font: *const fs.Font) !fs.GlyphSet {
@@ -875,7 +876,7 @@ test "every subtable a default feature reaches is checked: its format, its cover
                             if (damage == .coverage) {
                                 if (n < 2) continue;
                                 wr(bytes, cov + 6, rd(fixture, cov + 4)); // a glyph twice
-                            } else wr(bytes, cov + 2 + n * 2, 0xfff0); // past the font's glyphs
+                            } else wr(bytes, cov + 2 + n * 2, @intCast(font.glyph_count)); // the first glyph past the font
                         } else {
                             if (damage == .far_glyph) continue;
                             wr(bytes, cov + 8, 1); // the first range does not start at index 0
@@ -975,6 +976,11 @@ fn be(comptime words: []const u16) [words.len * 2]u8 {
 /// DFLT, its default language with one feature `ccmp` of the first `direct`
 /// lookups.
 fn buildGsub(gpa: std.mem.Allocator, kinds: []const u16, subs: []const []const u8, direct: usize) ![]u8 {
+    return buildTable(gpa, 7, kinds, subs, direct);
+}
+
+/// `buildGsub` for GSUB (`ext` 7) or GPOS (`ext` 9).
+fn buildTable(gpa: std.mem.Allocator, ext_kind: u16, kinds: []const u16, subs: []const []const u8, direct: usize) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
     const o = &w.writer;
@@ -997,7 +1003,7 @@ fn buildGsub(gpa: std.mem.Allocator, kinds: []const u16, subs: []const []const u
     var behind: usize = ll + 2 + 18 * n;
     for (0..n) |i| {
         const ext = ll + 2 + 2 * n + 16 * i + 8;
-        for ([_]u16{ 7, 0, 1, 8, 1, kinds[i] }) |v| try o.writeInt(u16, v, .big);
+        for ([_]u16{ ext_kind, 0, 1, 8, 1, kinds[i] }) |v| try o.writeInt(u16, v, .big);
         try o.writeInt(u32, @intCast(behind - ext), .big);
         behind += subs[i].len;
     }
@@ -1061,5 +1067,212 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
             try testing.expectEqual(1 + n, set.count());
             for (0..n) |k| try testing.expect(set.isSet(5 + glyphs + k));
         }
+    }
+}
+
+fn numbers(gpa: std.mem.Allocator, text: []const u8) ![]u16 {
+    var out: std.ArrayList(u16) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.tokenizeScalar(u8, text, ',');
+    while (it.next()) |v| try out.append(gpa, try std.fmt.parseInt(u16, v, 10));
+    return out.toOwnedSlice(gpa);
+}
+
+// Small GSUBs built here, one branch of the closure each (class 0, the memo, a
+// nested lookup at its place or everywhere after a length change, counts that
+// disagree, a record past the input), and the set fontTools' closure gives
+// for them (tools/make_layout_fixture.py); then the subset of the closure (or
+// of the glyphs a case keeps) closes to the same set.
+test "synthetic GSUBs close as fontTools closes them, and so do their subsets" {
+    const gpa = testing.allocator;
+    var cases: usize = 0;
+    var blocks = std.mem.splitSequence(u8, synthetic, "end\n");
+    while (blocks.next()) |block| {
+        if (std.mem.trim(u8, block, "\n").len == 0) continue;
+        var name: []const u8 = "";
+        var glyphs: usize = 0;
+        var start: []u16 = &.{};
+        var keep: ?[]u16 = null;
+        var direct: usize = 0;
+        var want: ?[]u16 = null;
+        var kinds: std.ArrayList(u16) = .empty;
+        var subs: std.ArrayList([]const u8) = .empty;
+        defer {
+            gpa.free(start);
+            if (keep) |k| gpa.free(k);
+            if (want) |k| gpa.free(k);
+            kinds.deinit(gpa);
+            for (subs.items) |b| gpa.free(b);
+            subs.deinit(gpa);
+        }
+        var lines = std.mem.tokenizeScalar(u8, block, '\n');
+        while (lines.next()) |line| {
+            const sp = std.mem.findScalar(u8, line, ' ').?;
+            const key = line[0..sp];
+            const value = line[sp + 1 ..];
+            if (std.mem.eql(u8, key, "synth")) {
+                name = value;
+            } else if (std.mem.eql(u8, key, "glyphs")) {
+                glyphs = try std.fmt.parseInt(usize, value, 10);
+            } else if (std.mem.eql(u8, key, "start")) {
+                start = try numbers(gpa, value);
+            } else if (std.mem.eql(u8, key, "keep")) {
+                if (!std.mem.eql(u8, value, "all")) keep = try numbers(gpa, value);
+            } else if (std.mem.eql(u8, key, "direct")) {
+                direct = try std.fmt.parseInt(usize, value, 10);
+            } else if (std.mem.eql(u8, key, "lookup")) {
+                const ksp = std.mem.findScalar(u8, value, ' ').?;
+                try kinds.append(gpa, try std.fmt.parseInt(u16, value[0..ksp], 10));
+                const ws = try numbers(gpa, value[ksp + 1 ..]);
+                defer gpa.free(ws);
+                try subs.append(gpa, try wordsAlloc(gpa, ws));
+            } else if (std.mem.eql(u8, key, "want")) {
+                if (!std.mem.startsWith(u8, value, "malformed")) want = try numbers(gpa, value);
+            } else return error.TestUnexpectedResult;
+        }
+        cases += 1;
+        const table = try buildGsub(gpa, kinds.items, subs.items, direct);
+        defer gpa.free(table);
+        var set: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, glyphs);
+        defer set.deinit(gpa);
+        for (start) |g| set.set(g);
+        const map = try gpa.alloc(u16, glyphs);
+        defer gpa.free(map);
+        var next: u16 = 0;
+        for (map, 0..) |*m, g| {
+            const kept = if (keep) |k| std.mem.findScalar(u16, k, @intCast(g)) != null else true;
+            m.* = if (kept) next else layout.none;
+            next += @intFromBool(kept);
+        }
+        const result = layout.closure(gpa, table, &set);
+        const expected = want orelse {
+            // fontTools refuses it; so do the closure and the subset
+            testing.expectError(error.Malformed, result) catch |e| {
+                std.debug.print("synthetic {s}: closure not refused\n", .{name});
+                return e;
+            };
+            testing.expectError(error.Malformed, layout.subset(gpa, .{ .gsub = table }, map, true)) catch |e| {
+                std.debug.print("synthetic {s}: subset not refused\n", .{name});
+                return e;
+            };
+            continue;
+        };
+        try result;
+        var got: std.ArrayList(u16) = .empty;
+        defer got.deinit(gpa);
+        var it = set.iterator(.{});
+        while (it.next()) |g| try got.append(gpa, @intCast(g));
+        testing.expectEqualSlices(u16, expected, got.items) catch |e| {
+            std.debug.print("synthetic {s}: closure differs from fontTools'\n", .{name});
+            return e;
+        };
+        var out = try layout.subset(gpa, .{ .gsub = table }, map, true);
+        defer out.deinit(gpa);
+        var again: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, next);
+        defer again.deinit(gpa);
+        for (start) |g| if (map[g] != layout.none) again.set(map[g]);
+        if (out.gsub) |o| try layout.closure(gpa, o, &again);
+        var want_again: usize = 0;
+        for (expected) |g| if (map[g] != layout.none) {
+            want_again += 1;
+            testing.expect(again.isSet(map[g])) catch |e| {
+                std.debug.print("synthetic {s}: the subset's closure lacks glyph {d}\n", .{ name, g });
+                return e;
+            };
+        };
+        try testing.expectEqual(want_again, again.count());
+    }
+    try testing.expectEqual(20, cases);
+}
+
+// One damaged (or odd but valid) subtable or header field per row, in a table
+// of one lookup built by `buildTable` (GSUB, GPOS) or given whole (GDEF).
+// `patch` writes a word of the built table: the lookup's type at 48, its
+// Extension subtable's format at 56 and type at 58; the default language's
+// required feature at 24, its feature index at 28; the feature's lookup at 42.
+test "damaged subtables and headers, one row each, refuse; odd valid ones do not" {
+    const gpa = testing.allocator;
+    const Row = struct {
+        what: []const u8,
+        table: enum { gsub, gpos, gdef },
+        kind: u16 = 0,
+        words: []const u16,
+        patch: ?[2]u16 = null,
+        ok: bool = false,
+    };
+    const single = [_]u16{ 1, 6, 1, 1, 1, 1 }; // GSUB single format 1: glyph 1 → 2
+    const device = [_]u16{ 1, 8, 0x10, 14, 1, 1, 1 }; // GPOS single: glyph 1, x placement device at 14
+    const marks = [_]u16{ 1, 12, 18, 1, 24, 36, 1, 1, 1, 1, 1, 2, 1, 1, 6, 1, 0, 0, 1, 6, 1, 0, 0 };
+    const pair2 = [_]u16{ 2, 20, 4, 0, 26, 34, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1 };
+    const class_values: [32]u16 = @splat(1);
+    const rows = [_]Row{
+        .{ .what = "GDEF class def format 1 past glyph 65535", .table = .gdef, .words = &([_]u16{ 1, 0, 12, 0, 0, 0, 1, 0xfff0, 0x20 } ++ class_values) },
+        .{ .what = "GDEF class def format 2 ranges overlap", .table = .gdef, .words = &.{ 1, 0, 12, 0, 0, 0, 2, 2, 5, 9, 1, 7, 12, 2 } },
+        .{ .what = "GDEF 1.2 mark glyph sets format 2", .table = .gdef, .words = &.{ 1, 2, 0, 0, 0, 0, 14, 2, 0 } },
+        .{ .what = "device of one size", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .ok = true },
+        .{ .what = "variation index device", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 0, 0, 0x8000 }), .ok = true },
+        .{ .what = "device format 4", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 4, 0 }) },
+        .{ .what = "device ends before it starts", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 13, 12, 1, 0 }) },
+        .{ .what = "value format with a reserved bit", .table = .gpos, .kind = 1, .words = &.{ 1, 6, 0x100, 1, 1, 1 } },
+        .{ .what = "pair class 1 past the class count", .table = .gpos, .kind = 2, .words = &pair2 },
+        .{ .what = "mark class past the class count", .table = .gpos, .kind = 4, .words = &marks },
+        .{ .what = "ligature of no components", .table = .gsub, .kind = 4, .words = &.{ 1, 16, 1, 8, 1, 4, 3, 0, 1, 1, 1 } },
+        .{ .what = "context format 3 of no glyphs", .table = .gsub, .kind = 5, .words = &.{ 3, 0, 0 } },
+        .{ .what = "chained context format 3 of no input", .table = .gsub, .kind = 6, .words = &.{ 3, 0, 0, 0, 0 } },
+        .{ .what = "nested lookup past the lookup list", .table = .gsub, .kind = 5, .words = &.{ 3, 1, 1, 12, 0, 1, 1, 1, 1 }, .ok = true },
+        .{ .what = "lookup type 9 in GSUB", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 48, 9 } },
+        .{ .what = "extension format 2", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 56, 2 } },
+        .{ .what = "extension of an extension", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 58, 7 } },
+        .{ .what = "extension of type 0", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 58, 0 } },
+        .{ .what = "GPOS extension of an extension", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .patch = .{ 58, 9 } },
+        .{ .what = "GPOS extension of type 10", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .patch = .{ 58, 10 } },
+        .{ .what = "required feature", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 24, 0 }, .ok = true },
+        .{ .what = "required feature past the feature list", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 24, 1 } },
+        .{ .what = "language's feature past the feature list", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 28, 1 } },
+        .{ .what = "feature's lookup past the lookup list", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 42, 1 } },
+    };
+    const glyphs = 16;
+    var map: [glyphs]u16 = undefined;
+    for (&map, 0..) |*m, i| m.* = @intCast(i);
+    for (rows) |row| {
+        const subtable = try wordsAlloc(gpa, row.words);
+        defer gpa.free(subtable);
+        const table = switch (row.table) {
+            .gdef => try gpa.dupe(u8, subtable),
+            .gsub, .gpos => try buildTable(gpa, if (row.table == .gsub) 7 else 9, &.{row.kind}, &.{subtable}, 1),
+        };
+        defer gpa.free(table);
+        if (row.patch) |p| wr(table, p[0], p[1]);
+        const t: layout.Tables = switch (row.table) {
+            .gsub => .{ .gsub = table },
+            .gpos => .{ .gpos = table },
+            .gdef => .{ .gdef = table },
+        };
+        var all: std.DynamicBitSetUnmanaged = try .initFull(gpa, glyphs);
+        defer all.deinit(gpa);
+        const closed = if (row.table == .gsub) layout.closure(gpa, table, &all) else {};
+        const result = layout.subset(gpa, t, &map, true);
+        if (row.ok) {
+            closed catch |e| {
+                std.debug.print("row \"{s}\": closure gives {t}\n", .{ row.what, e });
+                return e;
+            };
+            var out = result catch |e| {
+                std.debug.print("row \"{s}\": subset gives {t}\n", .{ row.what, e });
+                return e;
+            };
+            out.deinit(gpa);
+            continue;
+        }
+        if (result) |out| {
+            var o = out;
+            o.deinit(gpa);
+            std.debug.print("row \"{s}\": subset not refused\n", .{row.what});
+            return error.TestUnexpectedResult;
+        } else |e| try testing.expectEqual(error.Malformed, e);
+        if (row.table == .gsub) testing.expectError(error.Malformed, closed) catch |e| {
+            std.debug.print("row \"{s}\": closure not refused\n", .{row.what});
+            return e;
+        };
     }
 }

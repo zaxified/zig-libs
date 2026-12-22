@@ -118,14 +118,23 @@ const Coverage = struct {
     d: []const u8,
     ranges: bool,
     n: usize,
+    /// How many glyphs it lists.
+    glyphs: usize,
 
     const Entry = struct { glyph: u16, index: u16 };
+
+    /// An array that pairs a value with each glyph has as many values as
+    /// the coverage has glyphs (fontTools refuses the table otherwise).
+    fn sameCount(c: Coverage, count: usize) Error!void {
+        if (count != c.glyphs) return error.Malformed;
+    }
 
     fn read(cx: *Cx, d: []const u8) Error!Coverage {
         const format = try at(u16, d, 0);
         const n: usize = try at(u16, d, 2);
         try cx.step(n);
         var prev: i32 = -1;
+        var glyphs = n;
         switch (format) {
             1 => for (0..n) |i| {
                 const g = try at(u16, d, 4 + i * 2);
@@ -141,10 +150,11 @@ const Coverage = struct {
                     next_index += @as(usize, last) - first + 1;
                     prev = last;
                 }
+                glyphs = next_index;
             },
             else => return error.Malformed,
         }
-        return .{ .d = d, .ranges = format == 2, .n = n };
+        return .{ .d = d, .ranges = format == 2, .n = n, .glyphs = glyphs };
     }
 
     fn index(c: Coverage, g: u16) ?u16 {
@@ -569,11 +579,12 @@ fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     if (format != 1 and format != 2) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const field4 = try at(u16, d, 4);
+    if (format == 2) try cov.sameCount(field4);
     var ents: std.ArrayList(Ent) = .empty;
     var it = cov.iter();
     while (it.next()) |e| {
         try cx.step(1);
-        const v = if (format == 1) e.glyph +% field4 else if (e.index < field4) try at(u16, d, 6 + @as(usize, e.index) * 2) else continue;
+        const v = if (format == 1) e.glyph +% field4 else try at(u16, d, 6 + @as(usize, e.index) * 2);
         const g = cx.new(e.glyph) orelse continue;
         try ents.append(cx.arena, .{ .g = g, .i = cx.new(v) orelse continue });
     }
@@ -595,6 +606,9 @@ fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const count = try at(u16, d, 4);
+    // fontTools pairs a multiple substitution's sequences with the coverage
+    // as far as both go, but refuses an alternate one whose counts differ
+    if (alternate) try cov.sameCount(count);
     var ents: std.ArrayList(Ent) = .empty;
     for (try keptOf(cx, cov, count)) |e| {
         const seq = try need(d, 6 + e.i * 2);
@@ -635,7 +649,8 @@ fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     const cov = try Coverage.read(cx, try need(d, 2));
     var ents: std.ArrayList(Ent) = .empty;
     var sets: std.ArrayList([]const []const u8) = .empty;
-    for (try keptOf(cx, cov, try at(u16, d, 4))) |e| {
+    try cov.sameCount(try at(u16, d, 4));
+    for (try keptOf(cx, cov, std.math.maxInt(usize))) |e| {
         const set = try need(d, 6 + e.i * 2);
         const n: usize = try at(u16, set, 0);
         var ligs: std.ArrayList([]const u8) = .empty;
@@ -685,9 +700,9 @@ fn reverseSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     const ahead_at = 6 + back * 2;
     const ahead: usize = try at(u16, d, ahead_at);
     const subst_at = ahead_at + 2 + ahead * 2;
-    const count = try at(u16, d, subst_at);
+    try cov.sameCount(try at(u16, d, subst_at));
     var ents: std.ArrayList(Ent) = .empty;
-    for (try keptOf(cx, cov, count)) |e| {
+    for (try keptOf(cx, cov, std.math.maxInt(usize))) |e| {
         const v = cx.new(try at(u16, d, subst_at + 2 + e.i * 2)) orelse continue;
         try ents.append(cx.arena, .{ .g = e.g, .i = v });
     }
@@ -758,9 +773,10 @@ const Rule = struct {
 };
 
 /// The lookup records of a kept rule: those whose lookup is kept, renumbered.
-fn writeRecords(cx: *Cx, w: *W, records: []const u8) Error!usize {
+fn writeRecords(cx: *Cx, w: *W, records: []const u8, input_len: usize) Error!usize {
     var n: usize = 0;
     for (0..records.len / 4) |k| {
+        if (word(records, k * 2) >= input_len) return error.Malformed; // a place past the input
         const li = word(records, k * 2 + 1);
         if (li >= cx.lookups.len or cx.lookups[li] == none) continue;
         try w.many(&.{ word(records, k * 2), cx.lookups[li] });
@@ -785,12 +801,12 @@ fn writeRule(cx: *Cx, w: *W, r: Rule, chain: bool, maps: ?*const [3]ClassMap) Er
         try w.int(u16, @intCast(values[2].len));
         try w.many(values[2]);
         const count_at = try w.hole(2);
-        w.put(u16, count_at, @intCast(try writeRecords(cx, w, r.records)));
+        w.put(u16, count_at, @intCast(try writeRecords(cx, w, r.records, r.inputLen())));
     } else {
         try w.int(u16, @intCast(values[1].len + 1));
         const count_at = try w.hole(2);
         try w.many(values[1]);
-        w.put(u16, count_at, @intCast(try writeRecords(cx, w, r.records)));
+        w.put(u16, count_at, @intCast(try writeRecords(cx, w, r.records, r.inputLen())));
     }
 }
 
@@ -951,7 +967,7 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool 
         count_at = try w.hole(2);
         holes[1] = try w.hole(counts[1] * 2);
     }
-    w.put(u16, count_at, @intCast(try writeRecords(cx, w, records)));
+    w.put(u16, count_at, @intCast(try writeRecords(cx, w, records, counts[1])));
     for (0..3) |k| for (kept[k], 0..) |g, i| {
         try w.link(holes[k] + i * 2, base);
         try writeCoverage(w, g);
@@ -1689,14 +1705,18 @@ const Closure = struct {
                 const format = try at(u16, d, 0);
                 if (format != 1 and format != 2) return error.Malformed;
                 const field4 = try at(u16, d, 4);
-                for (try cl.meet(try .read(cx, try need(d, 2)), cur)) |e| {
-                    if (format == 1) cl.add(e.glyph +% field4) else if (e.index < field4) cl.add(try at(u16, d, 6 + @as(usize, e.index) * 2));
+                const cov: Coverage = try .read(cx, try need(d, 2));
+                if (format == 2) try cov.sameCount(field4);
+                for (try cl.meet(cov, cur)) |e| {
+                    cl.add(if (format == 1) e.glyph +% field4 else try at(u16, d, 6 + @as(usize, e.index) * 2));
                 }
             },
             2, 3 => {
                 if (try at(u16, d, 0) != 1) return error.Malformed;
                 const count = try at(u16, d, 4);
-                for (try cl.meet(try .read(cx, try need(d, 2)), cur)) |e| {
+                const cov: Coverage = try .read(cx, try need(d, 2));
+                if (kind == 3) try cov.sameCount(count);
+                for (try cl.meet(cov, cur)) |e| {
                     if (e.index >= count) continue;
                     const seq = try need(d, 6 + @as(usize, e.index) * 2);
                     const n: usize = try at(u16, seq, 0);
@@ -1706,9 +1726,9 @@ const Closure = struct {
             },
             4 => {
                 if (try at(u16, d, 0) != 1) return error.Malformed;
-                const count = try at(u16, d, 4);
-                for (try cl.meet(try .read(cx, try need(d, 2)), cur)) |e| {
-                    if (e.index >= count) continue;
+                const cov: Coverage = try .read(cx, try need(d, 2));
+                try cov.sameCount(try at(u16, d, 4));
+                for (try cl.meet(cov, cur)) |e| {
                     const set = try need(d, 6 + @as(usize, e.index) * 2);
                     const n: usize = try at(u16, set, 0);
                     for (0..n) |k| {
@@ -1726,18 +1746,19 @@ const Closure = struct {
             5, 6 => try cl.context(d, kind == 6, cur),
             8 => {
                 if (try at(u16, d, 0) != 1) return error.Malformed;
-                const hits = try cl.meet(try .read(cx, try need(d, 2)), cur);
-                if (hits.len == 0) return;
+                const cov: Coverage = try .read(cx, try need(d, 2));
                 const back: usize = try at(u16, d, 4);
                 const ahead_at = 6 + back * 2;
+                const subst_at = ahead_at + 2 + @as(usize, try at(u16, d, ahead_at)) * 2;
+                try cov.sameCount(try at(u16, d, subst_at));
+                const hits = try cl.meet(cov, cur);
+                if (hits.len == 0) return;
                 const ahead: usize = try at(u16, d, ahead_at);
                 for (0..back + ahead) |k| {
                     const field = if (k < back) 6 + k * 2 else ahead_at + 2 + (k - back) * 2;
                     if (!try cl.meetsGlyphs(try .read(cx, try need(d, field)))) return;
                 }
-                const subst_at = ahead_at + 2 + ahead * 2;
-                const count = try at(u16, d, subst_at);
-                for (hits) |e| if (e.index < count) cl.add(try at(u16, d, subst_at + 2 + @as(usize, e.index) * 2));
+                for (hits) |e| cl.add(try at(u16, d, subst_at + 2 + @as(usize, e.index) * 2));
             },
             else => return error.Malformed,
         }
@@ -1903,19 +1924,19 @@ const Closure = struct {
         for (0..records.len / 4) |k| {
             const seq = word(records, k * 2);
             const li = word(records, k * 2 + 1);
+            if (seq >= input_len) return error.Malformed; // fontTools: IndexError
             if (li >= cl.memo.len) continue;
             const l = try Lookup.read(cl.list.?, li, true);
-            const in_chaos = (seq >= chaos_from and seq <= input_len) or std.mem.findScalar(u16, chaos.items, seq) != null;
+            const in_chaos = seq >= chaos_from or std.mem.findScalar(u16, chaos.items, seq) != null;
             var made: ?Bits = null;
             defer if (made) |*m| m.deinit(cl.gpa);
             var cur: ?Cur = null;
             if (!in_chaos) switch (places) {
-                .glyphs => |p| cur = .{ .one = if (seq == 0) p.first else if (seq - 1 < p.rest.len / 2) word(p.rest, seq - 1) else continue },
+                .glyphs => |p| cur = .{ .one = if (seq == 0) p.first else word(p.rest, seq - 1) },
                 .classes => |p| {
                     if (seq == 0) {
                         made = try cl.classMembers(p.def, p.first, .{ .set = p.hits });
                     } else {
-                        if (seq - 1 >= p.rest.len / 2) continue;
                         made = try cl.classMembers(p.def, word(p.rest, seq - 1), .{ .set = cl.glyphs });
                     }
                     cur = .{ .set = &made.? };
@@ -1924,7 +1945,6 @@ const Closure = struct {
                     if (seq == 0) {
                         cur = .{ .set = p.hits };
                     } else {
-                        if (seq >= p.inputs.len) continue;
                         made = try cl.emptySet();
                         var it = p.inputs[seq].iter();
                         while (it.next()) |e| {
@@ -2293,7 +2313,7 @@ test "a coverage answers each glyph's index, of a list and of ranges" {
     // glyphs 3, 7..9, 20..21, 30: as a list and as four ranges
     const list = [_]u8{ 0, 1, 0, 7, 0, 3, 0, 7, 0, 8, 0, 9, 0, 20, 0, 21, 0, 30 };
     const ranges = [_]u8{ 0, 2, 0, 4, 0, 3, 0, 3, 0, 0, 0, 7, 0, 9, 0, 1, 0, 20, 0, 21, 0, 4, 0, 30, 0, 30, 0, 6 };
-    for ([_]Coverage{ .{ .d = &list, .ranges = false, .n = 7 }, .{ .d = &ranges, .ranges = true, .n = 4 } }) |c| {
+    for ([_]Coverage{ .{ .d = &list, .ranges = false, .n = 7, .glyphs = 7 }, .{ .d = &ranges, .ranges = true, .n = 4, .glyphs = 7 } }) |c| {
         var it = c.iter();
         var want: [32]?u16 = @splat(null);
         var n: u16 = 0;

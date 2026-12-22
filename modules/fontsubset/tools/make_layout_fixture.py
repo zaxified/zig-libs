@@ -16,6 +16,7 @@ same way (`src/layout_test.zig`).
 import io
 import os
 import random
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -91,7 +92,7 @@ lookup D_CTX { sub d by d.ctx; } D_CTX;
 lookup L_CTX { sub l by l.ctx; } L_CTX;
 lookup H_CTX { sub h by h.ctx; } H_CTX;
 lookup ONLY_IN_SMCP { sub b by b.sc; } ONLY_IN_SMCP;
-lookup ALT_CTX { sub h from [h.ctx l.ctx]; } ALT_CTX;
+lookup ALT_CTX { sub h from [h.ctx l.ctx]; sub x from [x.ss01 e.ctx]; } ALT_CTX;
 lookup MULTI_CTX { sub l by l.ctx h.ctx; } MULTI_CTX;
 
 feature ccmp { lookup DECOMPOSE; } ccmp;
@@ -181,6 +182,8 @@ lookup SP2 { pos zero 30; } SP2;
 lookup KERN_EXT useExtension {
   pos V A -40;
 } KERN_EXT;
+
+feature halt { pos [A V T a b c] 1; } halt;
 
 feature kern {
   pos A V -80;
@@ -349,6 +352,10 @@ CASES = [
     ("fi-without-x", ["f", "i"], True),
     ("pair-half", ["V", "e"], True),
     ("marks-only", ["acutecomb", "gravecomb", "dotbelow"], False),
+    # alternates a nested lookup keeps for a glyph the context never reaches
+    ("alt-partial", ["T", "h", "x", "x.ss01"], True),
+    ("marks-unhinted", ["e", "c", "acutecomb"], False),
+    ("lig-marks", ["f", "i", "l", "acutecomb", "dotbelow"], True),
 ]
 # requests drawn at random from every glyph but .notdef, a few glyphs each
 _rng = random.Random(7)
@@ -369,6 +376,90 @@ def fonttools_subset(path, src, gids, hinting):
     out = TTFont(io.BytesIO(buf.getvalue()))
     gsubed = sorted(src.getGlyphID(n) for n in s.glyphs_gsubed)
     return out, gsubed
+
+
+# ── synthetic GSUBs: one subtable per lookup, as src/layout_test.zig builds them ──
+# (name, glyph count, start glyphs, glyphs the subset keeps (None: all), direct
+# lookups, [(lookup type, subtable as 16-bit words)])
+SINGLE2 = [2, 10, 2, 3, 6, 1, 2, 2, 4]  # 2 -> 3, 4 -> 6
+SYNTH = [
+    # coverages longer than their arrays: the glyphs past the count are not substituted
+    ("single-count", 6, [1, 2], None, 1, [(1, [2, 10, 1, 3, 4, 1, 2, 1, 2])]),
+    ("multiple-count", 6, [1, 2], None, 1, [(2, [1, 18, 1, 10, 14, 1, 3, 1, 4, 1, 2, 1, 2])]),
+    ("alternate-count", 6, [1, 2], None, 1, [(3, [1, 18, 1, 10, 14, 1, 3, 1, 4, 1, 2, 1, 2])]),
+    ("ligature-count", 6, [1, 2], None, 1, [(4, [1, 26, 1, 10, 18, 1, 4, 3, 1, 1, 4, 4, 1, 1, 2, 1, 2])]),
+    ("reverse-count", 6, [1, 2], None, 1, [(8, [1, 14, 0, 0, 1, 3, 4, 1, 2, 1, 2])]),
+    ("context1-count", 6, [1, 2], None, 1, [(5, [1, 34, 1, 10, 22, 1, 4, 1, 1, 0, 1, 1, 4, 1, 1, 0, 1, 1, 2, 1, 2]),
+                                            (1, [2, 10, 2, 3, 4, 1, 2, 1, 2])]),
+    # class 0: a glyph of the set no class lists; all classed; an explicit class-0 range
+    ("class0-unlisted", 4, [1, 3], None, 1, [(5, [2, 12, 18, 2, 0, 32, 1, 1, 1, 1, 1, 4, 1, 0, 0, 2, 1, 4, 2, 1, 0, 1, 1]),
+                                             (1, [2, 8, 1, 2, 1, 1, 3])]),
+    ("class0-all-classed", 4, [1], None, 1, [(5, [2, 12, 18, 2, 0, 34, 1, 1, 1, 1, 0, 5, 3, 1, 0, 0, 2, 1, 4, 2, 1, 0, 0, 1]),
+                                             (1, [2, 8, 1, 2, 1, 1, 1])]),
+    ("class0-explicit", 4, [1, 3], None, 1, [(5, [2, 12, 18, 2, 0, 34, 1, 1, 1, 2, 2, 1, 1, 1, 3, 3, 0, 1, 4, 2, 1, 0, 1, 1]),
+                                             (1, [2, 8, 1, 2, 1, 1, 3])]),
+    ("class-before-range", 4, [1], [0, 1, 3], 1, [(5, [2, 12, 18, 2, 0, 28, 1, 1, 1, 2, 1, 2, 2, 1, 1, 4, 1, 1, 0, 1]),
+                                                  (1, [2, 8, 1, 3, 1, 1, 2])]),
+    # a lookup that calls itself: the memo ends it
+    ("self-coverages", 3, [1], None, 1, [(5, [3, 1, 1, 12, 0, 0, 1, 1, 1])]),
+    ("self-glyphs", 3, [1], None, 1, [(5, [1, 20, 1, 8, 1, 4, 1, 1, 0, 0, 1, 1, 1])]),
+    # a nested context met only after another lookup grew the set
+    ("memo-reset", 5, [1, 4], None, 2, [(5, [3, 1, 1, 12, 0, 2, 1, 1, 1]), (1, [1, 6, 0xFFFF, 1, 1, 4]),
+                                        (6, [3, 1, 18, 1, 24, 0, 1, 0, 3, 1, 1, 3, 1, 1, 1]), (1, [1, 6, 1, 1, 1, 1])]),
+    # nested lookups at a place, and everywhere after one that changes the length
+    ("chaos-coverages", 7, [1, 2, 4], None, 1, [(5, [3, 2, 2, 18, 24, 0, 1, 1, 2, 1, 1, 1, 1, 1, 2]),
+                                                (4, [1, 18, 1, 8, 1, 4, 5, 2, 2, 1, 1, 1]), (1, SINGLE2)]),
+    ("place-coverages", 7, [1, 2, 4], None, 1, [(5, [3, 2, 2, 18, 24, 0, 1, 1, 2, 1, 1, 1, 1, 1, 2]),
+                                                (1, [1, 6, 4, 1, 1, 1]), (1, SINGLE2)]),
+    ("past-coverages", 7, [1, 2, 4], None, 1, [(5, [3, 2, 1, 14, 20, 2, 1, 1, 1, 1, 1, 1, 2]), (1, SINGLE2)]),
+    ("place-glyphs", 7, [1, 2, 4], None, 1, [(5, [1, 22, 1, 8, 1, 4, 2, 1, 2, 1, 1, 1, 1, 1]), (1, SINGLE2)]),
+    ("past-glyphs", 7, [1, 2, 4], None, 1, [(5, [1, 22, 1, 8, 1, 4, 2, 1, 2, 2, 1, 1, 1, 1]), (1, SINGLE2)]),
+    ("past-classes", 7, [1, 2, 4], None, 1, [(5, [2, 12, 18, 2, 0, 34, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2, 2, 1, 4, 2, 1, 2, 2, 1]),
+                                             (1, SINGLE2)]),
+    ("nested-context", 5, [1, 2], None, 1, [(5, [3, 1, 1, 12, 0, 1, 1, 1, 1]), (5, [3, 1, 1, 12, 0, 2, 1, 2, 1, 2]),
+                                            (1, [2, 10, 2, 3, 4, 1, 2, 1, 2])]),
+]
+
+
+def words(ws):
+    return b"".join(struct.pack(">H", w) for w in ws)
+
+
+def build_gsub(lookups, direct):
+    """The table layout_test.zig's `buildGsub` writes: DFLT's default language
+    with one `ccmp` feature of the first `direct` lookups, every lookup an
+    Extension (type 7) of one subtable, the subtables behind."""
+    n = len(lookups)
+    fl = 30
+    ll = fl + 12 + 2 * direct
+    out = words([1, 0, 10, fl, ll, 1]) + b"DFLT" + words([8, 4, 0, 0, 0xFFFF, 1, 0, 1]) + b"ccmp"
+    out += words([8, 0, direct] + list(range(direct)) + [n] + [2 + 2 * n + 16 * i for i in range(n)])
+    behind = ll + 2 + 18 * n
+    for i, (kind, ws) in enumerate(lookups):
+        ext = ll + 2 + 2 * n + 16 * i + 8
+        out += words([7, 0, 1, 8, 1, kind]) + struct.pack(">L", behind - ext)
+        behind += 2 * len(ws)
+    for _, ws in lookups:
+        out += words(ws)
+    return out
+
+
+def fonttools_closure(path, data, start):
+    from fontTools.ttLib import newTable
+    f = TTFont(path)
+    t = newTable("GSUB")
+    t.decompile(data, f)
+    f["GSUB"] = t
+    del f["GPOS"]
+    del f["GDEF"]
+    opts = subset.Options()
+    opts.notdef_outline = True
+    opts.glyph_names = True
+    s = subset.Subsetter(opts)
+    s.populate(gids=start)
+    s.subset(f)
+    order = TTFont(path).getGlyphOrder()
+    return sorted(g for g in (order.index(n) for n in s.glyphs_gsubed) if g != 0 or 0 in start)
 
 
 if __name__ == "__main__":
@@ -398,3 +489,15 @@ if __name__ == "__main__":
             for line in layout_dump.dump(font, src_id):
                 out.write(line + "\n")
             out.write("end\n")
+    with open(os.path.join(HERE, "layout_synthetic.txt"), "w") as out:
+        for name, glyphs, start, keep, direct, lookups in SYNTH:
+            start = [0] + start  # .notdef is always in a subset (and unclassed, mostly)
+            try:
+                want = ",".join(map(str, fonttools_closure(path, build_gsub(lookups, direct), start)))
+            except Exception as e:  # fontTools refuses the table: so must the module
+                want = "malformed (fontTools: %s)" % type(e).__name__
+            out.write("synth %s\nglyphs %d\nstart %s\nkeep %s\ndirect %d\n" % (
+                name, glyphs, ",".join(map(str, start)), "all" if keep is None else ",".join(map(str, keep)), direct))
+            for kind, ws in lookups:
+                out.write("lookup %d %s\n" % (kind, ",".join(map(str, ws))))
+            out.write("want %s\nend\n" % want)
