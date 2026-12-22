@@ -292,7 +292,10 @@ pub fn paramsValid(d: *const Round2) bool {
     return true;
 }
 
-pub const Stage = enum { round1, echoed, decommitted, proved, done };
+/// `failed`: a check on a peer's message failed. An abort is final, as in the crate: the
+/// secrets are wiped and every further call is `error.WrongStage`. `InvalidInput`,
+/// `WrongStage` and `OutOfMemory` are not aborts and leave the stage as it was.
+pub const Stage = enum { round1, echoed, decommitted, proved, done, failed };
 
 pub const Party = struct {
     allocator: Allocator,
@@ -388,9 +391,26 @@ pub const Party = struct {
         out.commitments[i] = .{ .commitment = hashCommitment(sid, i, own) };
     }
 
-    pub fn deinit(self: *Party) void {
+    fn wipeSecrets(self: *Party) void {
         self.p.wipe();
         self.q.wipe();
+    }
+
+    /// Ends the party on an abort (see `Stage`): retrying a round with other messages would
+    /// run the secrets of one session against several sets of them.
+    fn settle(self: *Party, r: anytype) @TypeOf(r) {
+        if (r) |_| {} else |e| switch (e) {
+            error.InvalidInput, error.WrongStage, error.OutOfMemory => {},
+            else => {
+                self.wipeSecrets();
+                self.stage = .failed;
+            },
+        }
+        return r;
+    }
+
+    pub fn deinit(self: *Party) void {
+        self.wipeSecrets();
         self.allocator.destroy(self.own);
         self.allocator.free(self.commitments);
         self.allocator.free(self.n_list);
@@ -425,7 +445,7 @@ pub const Party = struct {
             if (j != self.i and !std.mem.eql(u8, &h.hash, &self.echo_hash)) blame |= protocol.bit(j);
         }
         self.blame = blame;
-        if (blame != 0) return error.Round1NotReliable;
+        if (blame != 0) return self.settle(@as(Error!*const Round2, error.Round1NotReliable));
         self.stage = .decommitted;
         return self.own;
     }
@@ -435,7 +455,7 @@ pub const Party = struct {
     /// the peer's `N̂` (`aux_only.rs:383-446`). `out[j]` is the message to party `j`
     /// (`out[i]` untouched).
     pub fn round3(self: *Party, decommitments: []const *const Round2, random: std.Random, out: []const *Round3) Error!void {
-        const r = self.round3Body(decommitments, random, out);
+        const r = self.settle(self.round3Body(decommitments, random, out));
         burn.stack(common.prove_stack_burn);
         return r;
     }
@@ -501,7 +521,7 @@ pub const Party = struct {
     /// Output: verifies every peer's Πmod and Πfac (the latter under the own `N̂`,
     /// `aux_only.rs:462-510`) and writes the aux info.
     pub fn finish(self: *Party, received: []const *const Round3, out: *protocol.AuxInfo) Error!void {
-        const r = self.finishBody(received, out);
+        const r = self.settle(self.finishBody(received, out));
         burn.stack(common.prove_stack_burn);
         return r;
     }

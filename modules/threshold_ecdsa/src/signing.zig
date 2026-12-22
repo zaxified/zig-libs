@@ -310,7 +310,8 @@ pub fn rerandomizer(gamma: *const [33]u8, msg: *const [32]u8) [32]u8 {
 /// σ_i = μ⁻¹·(k̃_i·m + r·χ̃_i), r = x(μ·Γ), m = `data.scalar`. Takes `DataToSign` only:
 /// a raw or prehashed scalar is refused by type, as in cggmp24 0.7.0 (see `DataToSign`).
 /// Consumes `presig`: it is wiped and marked used on success and on error alike;
-/// `error.PresignatureUsed` if it already was.
+/// `error.PresignatureUsed` if it already was, `error.InvalidInput` for a presignature no
+/// `presign` wrote (Γ invalid or the identity, a non-canonical scalar) or such a `data`.
 pub fn issuePartialSignature(presig: *Presignature, data: DataToSign, out: *[32]u8) error{ InvalidInput, PresignatureUsed }!void {
     if (presig.used) return error.PresignatureUsed;
     defer presig.wipe();
@@ -324,6 +325,7 @@ noinline fn issueBody(presig: *const Presignature, msg: *const [32]u8, out: *[32
     const mu_b = rerandomizer(&presig.gamma, msg);
     const mu = protocol.scalar(&mu_b) catch unreachable;
     const g = protocol.point(&presig.gamma) catch return error.InvalidInput;
+    if (common.isIdentity(g)) return error.InvalidInput; // r would be 0: σ = μ⁻¹·k̃·m gives k̃ away
     const r = protocol.xScalar(common.mulPublic(g, &mu_b));
     const m = protocol.scalar(msg) catch return error.InvalidInput;
     var tk = protocol.scalar(&presig.tilde_k) catch return error.InvalidInput;
@@ -364,12 +366,13 @@ pub fn combine(partials: []const [32]u8, public: *const PresignaturePublicData, 
     }
     if (blame) |b| b.* = bad;
     if (bad != 0 or sum.isZero()) return null;
-    return .{ .r = r, .s = normalizeS(sum.toBytes(.big)) };
+    return .{ .r = r, .s = normalizeS(sum.toBytes(.big)) catch return null };
 }
 
 /// `Signature::normalize_s`: the smaller of `s` and `−s` (`signing.rs:1671-1678`).
-pub fn normalizeS(s: [32]u8) [32]u8 {
-    const neg = (protocol.scalar(&s) catch unreachable).neg().toBytes(.big);
+/// `error.InvalidInput` for an `s` that is not canonical (≥ q).
+pub fn normalizeS(s: [32]u8) error{InvalidInput}![32]u8 {
+    const neg = (protocol.scalar(&s) catch return error.InvalidInput).neg().toBytes(.big);
     return if (std.mem.order(u8, &neg, &s) == .lt) neg else s;
 }
 
@@ -395,7 +398,10 @@ pub fn verify(pk: *const [33]u8, message: AnyDataToSign, sig: *const Signature) 
 
 // ── the signer ───────────────────────────────────────────────────────────────────────
 
-pub const Stage = enum { round1, echoed, round2, round3, presigned, signed };
+/// `failed`: a check on a peer's message failed. An abort is final, as in the crate: the
+/// secrets are wiped and every further call is `error.WrongStage`. `InvalidInput`,
+/// `WrongStage` and `OutOfMemory` are not aborts and leave the stage as it was.
+pub const Stage = enum { round1, echoed, round2, round3, presigned, signed, failed };
 
 const PublicRound3 = struct {
     delta: [32]u8,
@@ -681,6 +687,19 @@ pub const Signer = struct {
         self.presig.wipe();
     }
 
+    /// Ends the party on an abort (see `Stage`): retrying a round with other messages would
+    /// run the secrets of one session against several sets of them.
+    fn settle(self: *Signer, r: anytype) @TypeOf(r) {
+        if (r) |_| {} else |e| switch (e) {
+            error.InvalidInput, error.WrongStage, error.OutOfMemory => {},
+            else => {
+                self.wipeSecrets();
+                self.stage = .failed;
+            },
+        }
+        return r;
+    }
+
     /// Echo round: stores every signer's round-1a message and returns the hash.
     pub fn echo(self: *Signer, received: []const *const Round1a) Error!Echo {
         if (self.stage != .round1) return error.WrongStage;
@@ -699,7 +718,7 @@ pub const Signer = struct {
     /// signer, proves ψ̃_i, and for each peer j samples β, β̂, builds D, F, D̂, F̂ and proves
     /// ψ_ji, ψ̂_ji into `out[j]`.
     pub fn round2(self: *Signer, r1b: []const *const Round1b, echoes: []const Echo, random: std.Random, out: []const *Round2) Error!void {
-        const r = self.round2Body(r1b, echoes, random, out);
+        const r = self.settle(self.round2Body(r1b, echoes, random, out));
         burn.stack(stack_burn);
         return r;
     }
@@ -810,7 +829,7 @@ pub const Signer = struct {
     /// Γ = Σ Γ_j, Δ_i = k_i·Γ, δ_i = γ_i k_i + Σ α + Σ β, χ_i = x_i k_i + Σ α̂ + Σ β̂,
     /// S_i = χ_i·Γ and ψ′_i.
     pub fn round3(self: *Signer, r2: []const *const Round2, random: std.Random, out: *Round3) Error!void {
-        const r = self.round3Body(r2, random, out);
+        const r = self.settle(self.round3Body(r2, random, out));
         burn.stack(stack_burn);
         return r;
     }
@@ -834,8 +853,12 @@ pub const Signer = struct {
         self.stage = .round3;
     }
 
-    /// The checks of round 3, step 1 (`signing.rs:1250-1321`). Public values only.
+    /// The checks of round 3, step 1 (`signing.rs:1250-1321`). Public values only. `round3`
+    /// runs them; called alone (after `round2`, `t` messages) they only name the culprits and
+    /// leave the stage as it is.
     pub fn verifyRound2(self: *Signer, r2: []const *const Round2) Error!void {
+        if (self.stage != .round2) return error.WrongStage;
+        if (r2.len != self.t) return error.InvalidInput;
         const i = self.i;
         const g_sec1 = common.toSec1(Secp256k1.basePoint);
         const aff_sec: pi_aff_g.Security = .{};
@@ -911,7 +934,7 @@ pub const Signer = struct {
     /// signer keeps no copy. For full signing `out_presig` must be null — the signer keeps
     /// the presignature and `round4` consumes it — else `error.InvalidInput`.
     pub fn presign(self: *Signer, r3: []const *const Round3, out_presig: ?*Presignature, out_public: *PresignaturePublicData) Error!void {
-        const r = self.presignBody(r3, out_presig, out_public);
+        const r = self.settle(self.presignBody(r3, out_presig, out_public));
         burn.stack(stack_burn);
         return r;
     }
@@ -979,13 +1002,14 @@ pub const Signer = struct {
         // A prehashed scalar is safe here: the message was fixed before the presignature
         // existed (`signing.rs:1474-1479`, the crate's `DataToSign(message_to_sign)`).
         // Consumes (wipes) self.presig on every path.
-        issuePartialSignature(&self.presig, .{ .scalar = m }, &self.sigma_i) catch return error.InternalError;
+        issuePartialSignature(&self.presig, .{ .scalar = m }, &self.sigma_i) catch return self.settle(@as(Error!void, error.InternalError));
         out.sigma = self.sigma_i;
         self.stage = .signed;
     }
 
     /// Full signing output (`signing.rs:1493-1513`): combines every signer's σ. On
-    /// `error.SignatureInvalid`, `blame` names every signer whose σ fails its commitment.
+    /// `error.SignatureInvalid`, `blame` names every signer whose σ fails its commitment. It
+    /// uses no secret (round 4 consumed the presignature), so it may be called again.
     pub fn finishSign(self: *Signer, received: []const Round4, public: *const PresignaturePublicData) Error!Signature {
         if (self.stage != .signed) return error.WrongStage;
         if (received.len != self.t) return error.InvalidInput;

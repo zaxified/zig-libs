@@ -23,7 +23,9 @@ Not independently audited.
 Every protocol is caller-driven: one party object per run, one function per round, received
 messages as slices indexed by party (by signer position in signing), no I/O, no threads, the
 caller's allocator. A failed check returns the abort reason with `blame` naming the failing
-parties, and an abort is final.
+parties, and an abort is final: the party wipes its secrets, goes to `Stage.failed` and answers
+every further call with `error.WrongStage`. (`InvalidInput`, `WrongStage` and `OutOfMemory` are not
+aborts: correct the call and repeat it.)
 
 - **Model after:** LFDT-Lockness `cggmp24` 0.7.0 (CGGMP24, IACR ePrint 2021/060), byte for byte;
   share refresh after the upstream-WIP `cggmp24-key-refresh`; resharing after Desmedt–Jajodia
@@ -68,6 +70,27 @@ const data = tecdsa.DataToSign.digest("message to sign"); // the library hashes 
 const sig: tecdsa.Signature = ...;
 const ok = tecdsa.verify(&share.shared_public_key, .{ .data = data }, &sig);
 ```
+
+### Never use a nonce or a presignature twice
+
+A presignature used for two messages, or two sessions with the same `k`, give away the key share. The
+module consumes what it holds; the rest is the caller's:
+
+1. Give every `Signer.init` fresh randomness from a CSPRNG. A generator restored from a snapshot, copied
+   into a forked process or seeded with the same value repeats `k` and γ, and nothing can detect it.
+2. Use a new `sid` for every session, the same at all its parties. After an abort start again with a new
+   `Signer` and a new `sid`; the old one refuses to go on.
+3. Never copy a `Signer` or a `Presignature` (they are plain structs): pass pointers. A copy taken before
+   use is a second, unused presignature.
+4. Sign with a presignature only through `issuePartialSignature`: it wipes the presignature and marks it
+   used on every path, errors included, and a second call is `error.PresignatureUsed`. `round4` does the
+   same with the one inside the signer.
+5. To keep presignatures use `presignature_store.PresignaturePool`, which hands each out once. With
+   `dangerousToBytes` / `dangerousFromBytes` alone, delete the record durably BEFORE signing with it, and
+   never restore a store from a backup.
+6. All `t` signers must use the presignature of the same session, for the same message. If they disagree,
+   throw it away; never "try the other message" with it.
+7. After a refresh or a resharing discard every older presignature (`presignature_store.keyEpoch`).
 
 `example/main.zig` turns a 2-of-3 committee into a 3-of-5 one with `sim` and `reshare.feldman`.
 

@@ -20,6 +20,8 @@ const params = @import("params.zig");
 const protocol = @import("protocol.zig");
 const signing = @import("signing.zig");
 const codec = @import("codec.zig");
+const refresh = @import("refresh.zig");
+const reshare_feldman = @import("reshare_feldman.zig");
 const pt = @import("protocol_test.zig");
 const tv = @import("testvec_test.zig");
 const Int = num.Int;
@@ -124,6 +126,17 @@ fn round3Honest(f: *SignFx, s: *signing.Signer) !void {
     var pr = rng(3, 0);
     try s.round3(&in, pr.random(), &out);
     try testing.expectEqualSlices(u8, &f.r3[0].delta, &out.delta);
+}
+
+/// `s` aborted: failed and wiped. Puts `before` (a copy from before the failed call) back,
+/// so one derivation serves several negative cases; a caller has no such way back.
+fn abortedThenRestore(s: *signing.Signer, before: *const signing.Signer) !void {
+    try testing.expectEqual(signing.Stage.failed, s.stage);
+    inline for (.{ "x_i", "gamma", "k", "a", "b", "beta_sum", "hat_beta_sum", "delta_i", "chi_i" }) |name| {
+        try testing.expect(std.mem.allEqual(u8, &@field(s, name), 0));
+    }
+    try testing.expect(s.v.isZero() and s.rho.isZero());
+    s.* = before.*;
 }
 
 /// Signer position 0 of the fixture, driven to `upto` with the honest messages of signer 1.
@@ -288,12 +301,14 @@ test "audit_protocol signing round2: stage, lengths, echo and ψ⁰/ψ¹ blame (
     try testing.expectError(error.InvalidInput, s.round2(in[0..1], &f.ec, pr.random(), &out));
     try testing.expectError(error.InvalidInput, s.round2(&in, f.ec[0..1], pr.random(), &out));
     try testing.expectError(error.InvalidInput, s.round2(&in, &f.ec, pr.random(), out[0..1]));
+    const before = s;
     // 214 / 215: signer 1 echoed another hash -> Round1aNotReliable, blame bit 1
     {
         var e2 = f.ec;
         e2[1].hash[3] ^= 1;
         try testing.expectError(error.Round1aNotReliable, s.round2(&in, &e2, pr.random(), &out));
         try testing.expectEqual(bit(1), s.blame);
+        try abortedThenRestore(&s, &before);
     }
     // 217 / 219: only ψ⁰ of signer 1 tampered -> EncProofOfK, blame bit 1
     {
@@ -302,6 +317,7 @@ test "audit_protocol signing round2: stage, lengths, echo and ψ⁰/ψ¹ blame (
         const in2 = [2]*const signing.Round1b{ &f.r1b[0][0], &bad };
         try testing.expectError(error.EncProofOfK, s.round2(&in2, &f.ec, pr.random(), &out));
         try testing.expectEqual(bit(1), s.blame);
+        try abortedThenRestore(&s, &before);
     }
     // 218 / 219: only ψ¹
     {
@@ -310,8 +326,9 @@ test "audit_protocol signing round2: stage, lengths, echo and ψ⁰/ψ¹ blame (
         const in2 = [2]*const signing.Round1b{ &f.r1b[0][0], &bad };
         try testing.expectError(error.EncProofOfK, s.round2(&in2, &f.ec, pr.random(), &out));
         try testing.expectEqual(bit(1), s.blame);
+        try abortedThenRestore(&s, &before);
     }
-    // the honest messages still go through (no state was lost by the failures)
+    // the honest messages go through from the state before the failures
     try round2Honest(f, &s);
 }
 
@@ -338,8 +355,10 @@ test "audit_protocol signing round3: length, ψ blame, presign before round3 (id
         var bad = f.r2[1][0];
         bad.psi.z1 = bad.psi.z1.add(&Int.fromU64(1));
         const in3 = [2]*const signing.Round2{ &f.r2[0][0], &bad };
+        const before = s;
         try testing.expectError(error.InvalidPsi, s.round3(&in3, pr.random(), &out));
         try testing.expectEqual(bit(1), s.blame);
+        try abortedThenRestore(&s, &before);
     }
     try round3Honest(f, &s);
 }
@@ -355,6 +374,7 @@ test "audit_protocol signing presign and finishSign: guards, δ/S checks, ψ′,
 
     // 238: t - 1 messages
     try testing.expectError(error.InvalidInput, s.presign(p3[0..1], null, &pub_));
+    const before = s;
     // 239 / 240: only ψ′ of signer 1 tampered -> InvalidPsiPrimePrime, blame bit 1
     {
         var bad = f.r3[1];
@@ -362,6 +382,7 @@ test "audit_protocol signing presign and finishSign: guards, δ/S checks, ψ′,
         const p = [2]*const signing.Round3{ &f.r3[0], &bad };
         try testing.expectError(error.InvalidPsiPrimePrime, s.presign(&p, null, &pub_));
         try testing.expectEqual(bit(1), s.blame);
+        try abortedThenRestore(&s, &before);
     }
     // 242: δ_1 + 1 and S_1 + pk (δ·pk = ΣS still holds, ψ′ covers neither): only δ·G = ΣΔ fails
     {
@@ -372,6 +393,7 @@ test "audit_protocol signing presign and finishSign: guards, δ/S checks, ψ′,
         bad.s = common.toSec1(s1.add(pk));
         const p = [2]*const signing.Round3{ &f.r3[0], &bad };
         try testing.expectError(error.MismatchedDelta, s.presign(&p, null, &pub_));
+        try abortedThenRestore(&s, &before);
     }
     // 243: only S_1 replaced by another valid point: δ·G = ΣΔ holds, δ·pk = ΣS fails
     {
@@ -380,6 +402,7 @@ test "audit_protocol signing presign and finishSign: guards, δ/S checks, ψ′,
         bad.s = common.toSec1(s1.add(Secp256k1.basePoint));
         const p = [2]*const signing.Round3{ &f.r3[0], &bad };
         try testing.expectError(error.MismatchedDelta, s.presign(&p, null, &pub_));
+        try abortedThenRestore(&s, &before);
     }
     try s.presign(&p3, null, &pub_);
     defer pub_.deinit();
@@ -863,4 +886,122 @@ test "audit_protocol codec: list count below the minimum, over-long, too long a 
         var out: codec.KeyInfo = undefined;
         try testing.expectError(error.InvalidEncoding, codec.decode(codec.KeyInfo, fa.allocator(), &b, &out));
     }
+}
+
+// ── no-panic sweep 2026-12-22 ────────────────────────────────────────────────────────
+
+test "sweep: a signer that aborted refuses the same round with other messages" {
+    const f = try signFx();
+    const p1a = [2]*const signing.Round1a{ &f.r1a[0], &f.r1a[1] };
+    var pr = rng(2, 0);
+    { // round 2: the ψ proofs of round 1 fail
+        var s = try deriveA(f, .init);
+        defer s.deinit();
+        _ = try s.echo(&p1a);
+        var bad = f.r1b[1][0];
+        bad.psi0.z1 = bad.psi0.z1.add(&Int.fromU64(1));
+        const in = [2]*const signing.Round1b{ &f.r1b[0][0], &bad };
+        var out = [2]*signing.Round2{ &f.scratch2[0], &f.scratch2[1] };
+        try testing.expectError(error.EncProofOfK, s.round2(&in, &f.ec, pr.random(), &out));
+        try testing.expectError(error.WrongStage, round2Honest(f, &s));
+        try testing.expectError(error.WrongStage, s.echo(&p1a));
+        try testing.expectEqual(bit(1), s.blame);
+    }
+    { // round 3, then the presignature
+        var s = try deriveA(f, .round2);
+        defer s.deinit();
+        const before = s;
+        var bad = f.r2[1][0];
+        bad.psi.z1 = bad.psi.z1.add(&Int.fromU64(1));
+        const in = [2]*const signing.Round2{ &f.r2[0][0], &bad };
+        var out: signing.Round3 = undefined;
+        try testing.expectError(error.InvalidPsi, s.round3(&in, pr.random(), &out));
+        try testing.expectError(error.WrongStage, round3Honest(f, &s));
+
+        s = before;
+        try round3Honest(f, &s);
+        var bad3 = f.r3[1];
+        bad3.delta = tv.scalarPlusOne(&bad3.delta);
+        const p3 = [2]*const signing.Round3{ &f.r3[0], &bad3 };
+        const good3 = [2]*const signing.Round3{ &f.r3[0], &f.r3[1] };
+        var pub_: signing.PresignaturePublicData = undefined;
+        // Out of memory is no abort: the same call goes through afterwards.
+        const at_round3 = s;
+        s.allocator = testing.failing_allocator;
+        try testing.expectError(error.OutOfMemory, s.presign(&good3, null, &pub_));
+        s.allocator = testing.allocator;
+        try testing.expectEqual(signing.Stage.round3, s.stage);
+        try s.presign(&good3, null, &pub_);
+        pub_.deinit();
+        // Round 4 over a presignature that is none.
+        s.presig.gamma = @splat(0xff);
+        var broken: signing.Round4 = undefined;
+        try testing.expectError(error.InternalError, s.round4(&broken));
+        try abortedThenRestore(&s, &at_round3);
+
+        try testing.expectError(error.MismatchedDelta, s.presign(&p3, null, &pub_));
+        try testing.expectError(error.WrongStage, s.presign(&good3, null, &pub_));
+        var r4: signing.Round4 = undefined;
+        try testing.expectError(error.WrongStage, s.round4(&r4));
+    }
+}
+
+test "sweep: verifyRound2 before round 2 or with a wrong count, normalizeS of a non-canonical s, an identity presignature" {
+    const f = try signFx();
+    var s = try deriveA(f, .init);
+    defer s.deinit();
+    const in = [3]*const signing.Round2{ &f.r2[0][0], &f.r2[1][0], &f.r2[1][0] };
+    try testing.expectError(error.WrongStage, s.verifyRound2(in[0..2]));
+    const p1a = [2]*const signing.Round1a{ &f.r1a[0], &f.r1a[1] };
+    _ = try s.echo(&p1a);
+    try round2Honest(f, &s);
+    try testing.expectError(error.InvalidInput, s.verifyRound2(&in));
+    try testing.expectError(error.InvalidInput, s.verifyRound2(in[0..1]));
+    try s.verifyRound2(in[0..2]); // control
+    try testing.expectEqual(signing.Stage.round2, s.stage);
+
+    try testing.expectError(error.InvalidInput, signing.normalizeS(@splat(0xff)));
+    try testing.expectEqualSlices(u8, &f.sig.s, &(try signing.normalizeS(f.sig.s)));
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    const minus_one = (try protocol.scalar(&one)).neg().toBytes(.big);
+    try testing.expectEqualSlices(u8, &one, &(try signing.normalizeS(one)));
+    try testing.expectEqualSlices(u8, &one, &(try signing.normalizeS(minus_one)));
+
+    var id: signing.Presignature = .{ .gamma = common.toSec1(Secp256k1.identityElement), .tilde_k = @splat(1), .tilde_chi = @splat(1) };
+    var sigma: [32]u8 = @splat(0x5a);
+    try testing.expectError(error.InvalidInput, signing.issuePartialSignature(&id, .{ .scalar = @splat(2) }, &sigma));
+    try testing.expect(id.used and std.mem.allEqual(u8, &id.tilde_k, 0));
+    try testing.expect(std.mem.allEqual(u8, &sigma, 0x5a));
+    try testing.expectError(error.PresignatureUsed, signing.issuePartialSignature(&id, .{ .scalar = @splat(2) }, &sigma));
+}
+
+test "sweep: public helpers bound a party number, an interpolation index and a table length" {
+    try testing.expectEqual(@as(protocol.Blame, 1) << 63, protocol.bit(63));
+    try testing.expectEqual(@as(protocol.Blame, 0), protocol.bit(64));
+    try testing.expectEqual(@as(protocol.Blame, 0), protocol.bit(std.math.maxInt(usize)));
+    const xs = [_]Fq{ Fq.one, Fq.one.add(Fq.one) };
+    try testing.expect(protocol.lagrangeAtZero(1, &xs) != null);
+    try testing.expect(protocol.lagrangeAtZero(2, &xs) == null);
+    try testing.expect(protocol.lagrangeAt(Fq.zero, 1, &xs) != null);
+    try testing.expect(protocol.lagrangeAt(Fq.zero, 2, &xs) == null);
+
+    // A key share with more public shares than a party number holds (the tables are never read).
+    const f = try signFx();
+    const many = 65536 + 3;
+    var key = f.key[0];
+    key.public_shares = key.public_shares.ptr[0..many];
+    var aux = f.aux[0];
+    aux.n = aux.n.ptr[0..many];
+    aux.pedersen = aux.pedersen.ptr[0..many];
+    const primes = pt.primes(f.data.root(), 1);
+    var pr = rng(9, 1);
+    var party: refresh.Party = undefined;
+    try testing.expectError(error.InvalidKeyShare, refresh.Party.init(testing.allocator, &key, &aux, &primes, "sweep", pr.random(), &party));
+    // 64 parties are allowed: there the aux info of 3 is what is wrong.
+    key.public_shares = key.public_shares.ptr[0..64];
+    try testing.expectError(error.InvalidInput, refresh.Party.init(testing.allocator, &key, &f.aux[0], &primes, "sweep", pr.random(), &party));
+    key.public_shares = key.public_shares.ptr[0..many];
+    const from: reshare_feldman.Params = .{ .old_t = 2, .old_public_shares = key.public_shares, .shared_public_key = key.shared_public_key, .dealers = &.{ 0, 1 }, .new_t = 2, .new_n = 3 };
+    try testing.expectEqual(@as(u16, 65535), from.oldN());
 }

@@ -117,9 +117,9 @@ pub const Params = struct {
     new_t: u16,
     new_n: u16,
 
-    /// The old `n`. Precondition: `validate` passed (≤ `max_parties`).
+    /// The old `n`; 65535 for a longer table (`validate` refuses more than `max_parties`).
     pub fn oldN(self: *const Params) u16 {
-        return @intCast(self.old_public_shares.len);
+        return std.math.lossyCast(u16, self.old_public_shares.len);
     }
 
     pub fn isDealer(self: *const Params, i: u16) bool {

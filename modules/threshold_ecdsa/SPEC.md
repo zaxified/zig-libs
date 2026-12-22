@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-12 · mutation 2026-12-17 (771/868, 97 eq) · src ad7d0c2b013da847
 
-**Hardening:** fuzz 2026-12-12 (party state machines: `tecdsa-refresh-shares` 75,000, `tecdsa-refresh-party` and `tecdsa-reshare-party` 330 runs each clean; decoders 2026-12-06: 21 `tecdsa-cggmp24-<kind>` × 15,000 and `tecdsa-reshare-receive` × 50,000 clean; TECDSA_FUZZ) · ct 2026-12-12 (ctgrind prims/keygen/refresh/sign/aux/reshare, 2026-12-13 all rows again on `k256`, native and `cpu=x86_64`: verdict branches only)
+**Hardening:** fuzz 2026-12-12 (party state machines: `tecdsa-refresh-shares` 75,000, `tecdsa-refresh-party` and `tecdsa-reshare-party` 330 runs each clean; decoders 2026-12-06: 21 `tecdsa-cggmp24-<kind>` × 15,000 and `tecdsa-reshare-receive` × 50,000 clean; TECDSA_FUZZ) · ct 2026-12-12 (ctgrind prims/keygen/refresh/sign/aux/reshare, 2026-12-13 all rows again on `k256`, native and `cpu=x86_64`: verdict branches only) · panic 2026-12-22 (every pub entry point read; an abort is final in every party type, verifyRound2 and normalizeS no longer unreachable or out of bounds, an identity presignature refused; 6 LOW noted)
 
 **Performance:** not measured
 
@@ -406,7 +406,7 @@ digest), the confirmation round that ends both drivers, and the codec kinds of t
 
 ### Conventions shared by every driver
 
-As the protocols above: caller-driven, one function per round, received messages as slices indexed
+As the protocols above (whose parties abort the same way since 2026-12-22): caller-driven, one function per round, received messages as slices indexed
 by party (own slot ignored), no I/O, the caller's allocator. A failed check returns the abort
 reason as an error with the blamed parties (a bitmask, bit j = party j) and is **final**: secrets
 wiped, stage `failed`, every further call `WrongStage`. `InvalidInput`, `WrongStage` and
@@ -763,11 +763,33 @@ The probe runs those three calls, so a deeper `validate` fails it as bytes below
 - *BOUNCED (waits-external):* Waits for the upstream release of `cggmp24-key-refresh`. **`refresh.shares` upstream pin:** `cggmp24-key-refresh` is upstream WIP. When upstream releases it or changes `threshold.rs`, move the pin (oracle `Cargo.toml` `rev`, `refresh.shares.upstream_rev`), regenerate `src/testdata/share_refresh.json` and rerun `refresh-reverse`.
 - **Reused single primes:** a pairwise gcd of new and old moduli would also catch a peer that reuses one old prime in `refresh.Party` / `reshare.Party`; not done (equality only, as decided).
 
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a copied, restored or repeated secret state is not detected** — a struct copy of a `Signer` or `Presignature`, `dangerousFromBytes` twice on one record, a presignature store restored from a backup and a random generator in a repeated state all give a second use. The README lists the caller's steps.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Int.pow2(k)` asserts `k < 8192`** — a constant at every call site of the module; `Int` is exported from the root.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): the public hash helpers (`echoHash`, `hashCommitment`, …) panic for a `sid` of 4 GiB or more** — every party's `init` refuses a `sid` too long to encode.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a constant `std.Random` loops forever or panics** — the rejection samplers have no bound on the draws, `hashrng.scalar` panics after 100 zero draws.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a decommitment is hashed before its list of points is checked for length** — linear in the message; `codec` bounds each kind, a caller with a transport of its own bounds the message.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a derivation path has no length limit** — linear work per element in `hd`, documented there.
+
 ## Roadmap
 
 - *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **n-out-of-n variants** (keygen, refresh; see "What is deliberately not done"): only with a consumer, as a second key type.
 - *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **hd: path commitment (hardening beyond the crate).** A signer on another derivation path is blamed only when it is signer 0; otherwise the run fails with `InvalidPsi` against the honest signer 0 or `MismatchedDelta` with no blame (the crate behaves the same). Hashing the path into the sid or the echo would name the deviating signer, at the cost of byte-exactness with the crate's transcripts.
 - *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **shapes: what CI does not run** (A5). The committed fixture holds one of the four (6, 4) signer views and no aux-info proofs for n ≠ 3 (budget ≤ 400 KB); the Zig-only (5, 3) and (6, 4) runs (aux info with 5 and 6 parties) are opt-in for CI time. All of it runs with `CGGMP24_SHAPES_FULL` / `CGGMP24_ZIG_TRANSCRIPT` (`tools/cggmp24/README.md` § A5); a scheduled lane could set them once the fixture is regenerated there (≈ 15 min of oracle time).
+
+**No-panic sweep 2026-12-22.** Every pub entry point of the root and of `params`, `protocol`, `aux_info`, `keygen`,
+`signing`, `hd`, `spof`, `sim`, `presignature_store`, `codec`, `interop`, `refresh` (with `refresh.shares`) and
+`reshare` (with `reshare.feldman`) was read for `assert` / `unreachable` on caller or participant values, indexes out of
+hand-built structs, a peer's modulus used before it is checked, and a second use of a nonce, a presignature or an
+aborted round. Fixed: `signing.Signer`, `keygen.Party` and `aux_info.Party` kept their stage after an abort, so a round
+could be repeated with other messages against the same secrets (no leak was found in that: round 2 draws fresh β, and one
+session yields one presignature; but it is not what the crate or the README allows); `Signer.verifyRound2` indexed past
+the signers and read uninitialised round-1 data; `normalizeS` was `unreachable` for a non-canonical `s`;
+`issuePartialSignature` signed with an identity Γ, which gives `r = 0` and so `k̃`; five public helpers bounded no index.
+In order before: a presignature is wiped and marked used on every path of `issuePartialSignature` and by
+`dangerousToBytes`; the pool hands each out once; indices are unique, in range and below `n`; identity points, zero
+shares and too few shares are refused; a peer's modulus must be odd and of 3071 to 3072 bits, its `s`, `t` and every
+ciphertext a unit, before anything is computed with it. The remaining `unreachable` follow such a check in the same
+function or restate one of `init`. Tests: `sweep:` in `src/audit_protocol_test.zig` and `src/audit_protocol2_test.zig`.
 
 ## Verification
 

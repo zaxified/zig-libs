@@ -17,6 +17,7 @@ const protocol = @import("protocol.zig");
 const aux_info = @import("aux_info.zig");
 const keygen = @import("keygen.zig");
 const sr = @import("share_refresh.zig");
+const refresh = @import("refresh.zig");
 const sim = @import("sim.zig");
 const pt = @import("protocol_test.zig");
 const tv = @import("testvec_test.zig");
@@ -178,6 +179,14 @@ test "audit_protocol2 aux_info Party.init: prime sizes, p = q, execution id (ids
     }
 }
 
+/// `p` aborted: failed, primes wiped. Puts `before` (a copy from before the failed call)
+/// back for the next negative case; a caller has no such way back.
+fn auxAbortedThenRestore(p: *aux_info.Party, before: *const aux_info.Party) !void {
+    try testing.expectEqual(aux_info.Stage.failed, p.stage);
+    try testing.expect(p.p.isZero() and p.q.isZero());
+    p.* = before.*;
+}
+
 test "audit_protocol2 aux_info rounds 1-3: stages, lengths, ring-Pedersen and Πprm blame (ids 315 316 318 319 322 323 324 328 329 332 333 336)" {
     const alloc = testing.allocator;
     const c = try AuxCtx.create(alloc);
@@ -207,6 +216,7 @@ test "audit_protocol2 aux_info rounds 1-3: stages, lengths, ring-Pedersen and Π
 
     const peer = c.peer;
     const saved_commit = p.commitments[peer];
+    const before = p;
     // 328 / 329: peer's s = 1 under a matching hash commitment -> InvalidRingPedersenParameters
     {
         const s0 = c.r2[peer].s;
@@ -214,6 +224,7 @@ test "audit_protocol2 aux_info rounds 1-3: stages, lengths, ring-Pedersen and Π
         p.commitments[peer].commitment = aux_info.hashCommitment(c.sid, @intCast(peer), &c.r2[peer]);
         try testing.expectError(error.InvalidRingPedersenParameters, p.round3(&c.r2p, prng.random(), &c.outp));
         try testing.expectEqual(bit(peer), p.blame);
+        try auxAbortedThenRestore(&p, &before);
         c.r2[peer].s = s0;
         p.commitments[peer] = saved_commit;
     }
@@ -224,6 +235,7 @@ test "audit_protocol2 aux_info rounds 1-3: stages, lengths, ring-Pedersen and Π
         p.commitments[peer].commitment = aux_info.hashCommitment(c.sid, @intCast(peer), &c.r2[peer]);
         try testing.expectError(error.InvalidPrmProof, p.round3(&c.r2p, prng.random(), &c.outp));
         try testing.expectEqual(bit(peer), p.blame);
+        try auxAbortedThenRestore(&p, &before);
         c.r2[peer].params_proof.zs[9] = z0;
         p.commitments[peer] = saved_commit;
     }
@@ -260,12 +272,14 @@ test "audit_protocol2 aux_info round3/finish: own slot, sentinel, finish blame (
     const one = Int.fromU64(1);
     // 337: n - 1 messages
     try testing.expectError(error.InvalidInput, p.finish(c.r3p[0..2], &aux_out));
+    const before = p;
     // 339 / 340: a corrupted Πmod proof (Πfac intact) -> InvalidModProof
     {
         const z0 = c.r3[peer].mod_proof.points[0].z;
         c.r3[peer].mod_proof.points[0].z = z0.add(&one);
         try testing.expectError(error.InvalidModProof, p.finish(&c.r3p, &aux_out));
         try testing.expectEqual(bit(peer), p.blame);
+        try auxAbortedThenRestore(&p, &before);
         c.r3[peer].mod_proof.points[0].z = z0;
     }
     // 342 / 343: a corrupted Πfac proof (Πmod intact) -> InvalidFacProof
@@ -274,9 +288,10 @@ test "audit_protocol2 aux_info round3/finish: own slot, sentinel, finish blame (
         c.r3[peer].fac_proof.z1 = z0.add(&one);
         try testing.expectError(error.InvalidFacProof, p.finish(&c.r3p, &aux_out));
         try testing.expectEqual(bit(peer), p.blame);
+        try auxAbortedThenRestore(&p, &before);
         c.r3[peer].fac_proof.z1 = z0;
     }
-    // and the honest messages still finish, with the crate's output
+    // and the honest messages finish from the state before the failures, with the crate's output
     try p.finish(&c.r3p, &aux_out);
     defer aux_out.deinit();
     const want = tv.get(c.view, &.{"output"});
@@ -348,6 +363,13 @@ const Kg = struct {
     }
 };
 
+/// `p` aborted: failed, secrets wiped.
+fn kgAborted(p: *const keygen.Party) !void {
+    try testing.expectEqual(keygen.Stage.failed, p.stage);
+    try testing.expect(std.mem.allEqual(u8, &p.x, 0) and std.mem.allEqual(u8, &p.r, 0));
+    try testing.expect(std.mem.allEqual(u8, std.mem.sliceAsBytes(p.sigmas), 0));
+}
+
 fn kgInitResult(sid: []const u8) keygen.Error!void {
     var prng = a1.rng(31, 0);
     var p: keygen.Party = undefined;
@@ -391,6 +413,7 @@ test "audit_protocol2 keygen round3: stage, lengths, F size, own rid (ids 270 27
         var p = try k.party0(alloc, .echoed);
         defer p.deinit();
         try testing.expectError(error.WrongStage, p.round3(&k.bro, &recv, &out));
+        try testing.expect(p.stage != .failed); // a call out of order is no abort
     }
     var p = try k.party0(alloc, .sent);
     defer p.deinit();
@@ -399,17 +422,18 @@ test "audit_protocol2 keygen round3: stage, lengths, F size, own rid (ids 270 27
     try testing.expectError(error.InvalidInput, p.round3(&k.bro, recv[0..2], &out));
     // 276 / 277: peer 1's F has t - 1 (and t + 1) points under a matching hash commitment
     {
-        const saved = p.commitments[1];
         var f3: [3][33]u8 = .{ k.bro[1].f[0], k.bro[1].f[1], k.bro[1].f[1] };
         const shapes = [_][]const [33]u8{ k.bro[1].f[0..1], &f3 };
         for (shapes) |f| {
             var bad = k.bro;
             bad[1].f = f;
-            p.commitments[1].commitment = keygen.hashCommitmentHd(kg_sid, 1, &bad[1], .off);
-            try testing.expectError(error.InvalidDataSize, p.round3(&bad, &recv, &out));
-            try testing.expectEqual(bit(1), p.blame);
+            var q = try k.party0(alloc, .sent); // an abort is final: a party of its own
+            defer q.deinit();
+            q.commitments[1].commitment = keygen.hashCommitmentHd(kg_sid, 1, &bad[1], .off);
+            try testing.expectError(error.InvalidDataSize, q.round3(&bad, &recv, &out));
+            try testing.expectEqual(bit(1), q.blame);
+            try kgAborted(&q);
         }
-        p.commitments[1] = saved;
     }
     // 282: garbage in the own slot (rid included) changes nothing: ρ = ⊕ of the honest rids
     {
@@ -433,6 +457,7 @@ test "audit_protocol2 keygen finish: stage, length, Schnorr blame, own slot (ids
         var p = try k.party0(alloc, .sent);
         defer p.deinit();
         try testing.expectError(error.WrongStage, p.finish(&k.r3, &share));
+        try testing.expect(p.stage != .failed); // a call out of order is no abort
     }
     var p = try k.party0(alloc, .proved);
     defer p.deinit();
@@ -442,8 +467,11 @@ test "audit_protocol2 keygen finish: stage, length, Schnorr blame, own slot (ids
     {
         var bad = k.r3;
         bad[1].sch_proof = tv.scalarPlusOne(&bad[1].sch_proof);
-        try testing.expectError(error.InvalidSchnorrProof, p.finish(&bad, &share));
-        try testing.expectEqual(bit(1), p.blame);
+        var q = try k.party0(alloc, .proved); // an abort is final: a party of its own
+        defer q.deinit();
+        try testing.expectError(error.InvalidSchnorrProof, q.finish(&bad, &share));
+        try testing.expectEqual(bit(1), q.blame);
+        try kgAborted(&q);
     }
     // 292: garbage in the own slot is ignored
     {
@@ -671,4 +699,85 @@ test "audit_protocol2 share_refresh: own slots are ignored, finish lengths (ids 
     try testing.expectEqualSlices(u8, &s.refreshed[0].x, &out.x);
     try testing.expectEqual(s.refreshed[0].public_shares.len, out.public_shares.len);
     for (s.refreshed[0].public_shares, out.public_shares) |w, g| try testing.expectEqualSlices(u8, &w, &g);
+}
+
+// ── no-panic sweep 2026-12-22 ────────────────────────────────────────────────────────
+
+test "sweep: keygen and aux info parties that aborted refuse the same round with other messages" {
+    const alloc = testing.allocator;
+    const k = try Kg.run(alloc);
+    defer k.destroy(alloc);
+    const recv = k.recv0();
+    var out: keygen.Round3 = undefined;
+    var share: protocol.CoreKeyShare = undefined;
+    {
+        var p = try k.party0(alloc, .echoed);
+        defer p.deinit();
+        var uni: [3]keygen.Round2Uni = undefined;
+        var e2 = k.ec;
+        e2[2].hash[0] ^= 1;
+        try testing.expectError(error.Round1NotReliable, p.round2(&e2, &uni));
+        try testing.expectError(error.WrongStage, p.round2(&k.ec, &uni));
+        try kgAborted(&p);
+    }
+    {
+        var p = try k.party0(alloc, .sent);
+        defer p.deinit();
+        var r2 = recv;
+        r2[1].sigma = tv.scalarPlusOne(&r2[1].sigma);
+        try testing.expectError(error.FeldmanVerificationFailed, p.round3(&k.bro, &r2, &out));
+        try testing.expectError(error.WrongStage, p.round3(&k.bro, &recv, &out));
+        try testing.expectEqual(bit(1), p.blame);
+        try kgAborted(&p);
+    }
+    {
+        var p = try k.party0(alloc, .proved);
+        defer p.deinit();
+        p.allocator = testing.failing_allocator; // out of memory is no abort
+        try testing.expectError(error.OutOfMemory, p.finish(&k.r3, &share));
+        p.allocator = alloc;
+        try testing.expectEqual(keygen.Stage.proved, p.stage);
+        var r3 = k.r3;
+        r3[1].sch_proof = tv.scalarPlusOne(&r3[1].sch_proof);
+        try testing.expectError(error.InvalidSchnorrProof, p.finish(&r3, &share));
+        try testing.expectError(error.WrongStage, p.finish(&k.r3, &share));
+        try kgAborted(&p);
+    }
+
+    const c = try AuxCtx.create(alloc);
+    defer c.destroy(alloc);
+    var prng = a1.rng(24, 0);
+    var p = try c.party(alloc);
+    defer p.deinit();
+    _ = try p.echo(&c.r1);
+    const echoed = p;
+    var e2 = c.ech;
+    e2[c.peer].hash[0] ^= 1;
+    try testing.expectError(error.Round1NotReliable, p.round2(&e2));
+    try testing.expectError(error.WrongStage, p.round2(&c.ech));
+    try auxAbortedThenRestore(&p, &echoed);
+    _ = try p.round2(&c.ech);
+
+    // More decommitments than parties: the surplus belongs to nobody.
+    const four = [4]*const aux_info.Round2{ c.r2p[0], c.r2p[1], c.r2p[2], c.r2p[0] };
+    try testing.expectEqual(bit(c.peer), refresh.peerReuse(&p, &four, &.{c.r2[c.peer].n}));
+
+    const decommitted = p;
+    const rid0 = c.r2[c.peer].n;
+    c.r2[c.peer].n = rid0.sub(&Int.fromU64(2));
+    try testing.expectError(error.InvalidDecommitment, p.round3(&c.r2p, prng.random(), &c.outp));
+    c.r2[c.peer].n = rid0;
+    try testing.expectError(error.WrongStage, p.round3(&c.r2p, prng.random(), &c.outp));
+    try auxAbortedThenRestore(&p, &decommitted);
+    try p.round3(&c.r2p, prng.random(), &c.outp);
+    var aux_out: protocol.AuxInfo = undefined;
+    p.allocator = testing.failing_allocator; // out of memory is no abort
+    try testing.expectError(error.OutOfMemory, p.finish(&c.r3p, &aux_out));
+    p.allocator = alloc;
+    try testing.expectEqual(aux_info.Stage.proved, p.stage);
+    const z0 = c.r3[c.peer].mod_proof.points[0].z;
+    c.r3[c.peer].mod_proof.points[0].z = z0.add(&Int.fromU64(1));
+    try testing.expectError(error.InvalidModProof, p.finish(&c.r3p, &aux_out));
+    c.r3[c.peer].mod_proof.points[0].z = z0;
+    try testing.expectError(error.WrongStage, p.finish(&c.r3p, &aux_out));
 }

@@ -299,6 +299,7 @@ fn signingTamper(sh: Value, primes_root: Value) !void {
         if (pt.idx(m, "to") == me) pt.round2Msg(m, &r2[pt.idx(m, "from")]);
     }
     for (0..t) |j| r2_p[j] = &r2[j];
+    signer.stage = .round2; // the transcript's round 1 put in place by hand
     try signer.verifyRound2(r2_p[0..t]);
     const saved = r2[bad].hat_psi.z1;
     r2[bad].hat_psi.z1 = r2[bad].hat_psi.z1.add(&Int.fromU64(1));
