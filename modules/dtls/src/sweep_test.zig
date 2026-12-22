@@ -244,3 +244,26 @@ test "sweep: the accepted edge of each guard still works" {
     try testing.expectEqualStrings("hi", opened.plaintext);
     try testing.expectEqual(std.math.maxInt(usize), record12.CidHeader.len(std.math.maxInt(usize)));
 }
+
+var max_pt: [65535]u8 = @splat(0x61);
+var max_ct: [65535 + 16]u8 = undefined;
+
+test "sweep: record12 open takes a plaintext of exactly 65535 bytes" {
+    const ChaCha = @import("chachapoly").ChaCha20Poly1305;
+    const keys: record12.DirKeys = .{ .bulk = .chacha20_poly1305, .key = @splat(0x11), .iv = @splat(0x22) };
+    var rn: [8]u8 = undefined;
+    std.mem.writeInt(u64, &rn, (@as(u64, 1) << 48) | 1, .big);
+    var nonce = keys.iv;
+    for (0..8) |i| nonce[4 + i] ^= rn[i];
+    var ad: [13]u8 = undefined;
+    ad[0..8].* = rn;
+    ad[8] = 23;
+    ad[9..11].* = record.legacy_version_dtls12;
+    std.mem.writeInt(u16, ad[11..13], 65535, .big);
+    var tag: [16]u8 = undefined;
+    ChaCha.encrypt(max_ct[0..65535], &tag, &max_pt, &ad, nonce, keys.key);
+    max_ct[65535..][0..16].* = tag;
+    const hdr: record.PlaintextHeader = .{ .content_type = 23, .epoch = 1, .sequence_number = 1, .length = 0 };
+    const got = try record12.open(&keys, hdr, &max_ct, &big_out);
+    try testing.expectEqual(@as(usize, 65535), got.len);
+}
