@@ -6,9 +6,9 @@
 
 **Scope:** mvp — LDK `chan_utils` / lnd `input`+`shachain` / CLN `common` (BOLT#3 implementations) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-15 (297/306, 9 eq) · src b9d0feff4952ce4d
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (306/315, 9 eq) · src e1d54f94e6681878
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (peer dust limit and HTLC amounts, fee arithmetic and mismatched buildHtlcTx arguments give answers or errors, never an overflow or an out-of-range index)
 
 **Performance:** not measured
 
@@ -103,6 +103,10 @@ derivation landing on the identity element surfaces as `IdentityElement`
 (statistically impossible for honest inputs). No secret-dependent branching
 beyond `std.crypto.ecc`'s constant-time scalar ladder.
 
+Amounts, the dust limit, the feerate and the HTLC list do come from the peer. They are not validated against
+BOLT#2's limits (channel capacity, 483 HTLCs a side): that is the caller's state machine. Over the whole range of
+their types the builders give a result or an error; a balance that the fee exceeds gives no output.
+
 ## Verification
 
 - Run: `scripts/modtest bolt3`. The key-derivation tests live in `src/root.zig`; the stack-residue probe in `src/stackprobe_test.zig`; the transaction tests in `src/commitment_test.zig` with the vectors in `src/commitment_vectors.zig`.
@@ -133,11 +137,22 @@ beyond `std.crypto.ecc`'s constant-time scalar ladder.
 `commitment.zig` takes bytes only as already-validated inputs it copies or hashes: witness scripts into `p2wsh`, the caller's own
 signatures into `finalize` and public keys as fixed-size arrays; it builds transactions and never decodes any. Nothing in the module reads bytes that came from a peer.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-22** (the no-panic sweep in `commitment.zig`): 9 mutants, 9 killed, 0 open.
 - **Mutation run (2026-12-15):** whole-module run over every production file (`root.zig`, `commitment.zig`, `burn.zig`; mutant schemata, ReleaseSafe, plus one ReleaseFast schemata build with the stack probe for the wipe and burn sites): 306 mutants, 297 killed, 9 equivalent, 0 open (the 2026-11-21 run covered only `root.zig`, 32 mutants). Coverage: hash-to-scalar, the four derivations (argument order, error labels, validation, add/mul), the shachain loop (bit test, index, shift), `RevocationStore` bucket, insert bounds and consistency check, `get` mask; `Format`, fees, obscuring factor, locktime/sequence, script numbers, every script (opcode drops, key and hash swaps, anchors branch), `htlcUntrimmed`, `buildCommitment` (funder cut, dust comparisons, anchors rules, zero-fee anchor arithmetic, BIP69 + CLTV order, finalize order), `buildHtlcTx` (index bound, fee, sequence, locktime, hash type), DER encoding, `toI64`, the arena/script `errdefer`s. Equivalent: the `IdentityElement` mappings of the two public-key derivations and of the two `mul` calls in the revocation public key (reachable only if a SHA-256 derived scalar is 0, about 2^-256); `get`'s `orelse continue` vs `break` (`insert` only fills bucket b after buckets 0..b-1, so the filled buckets are always a prefix); and the five local `secureZero` wipes of `derivePrivateKey`, `deriveRevocationPrivateKey`, `deriveBits` and `insert` (subsumed by the entry-point burn over the same frame, confirmed by the ReleaseFast stack probe, where baseline passes and the five burn entry points are killed). `max_index` is a comptime constant, so the schemata cannot switch it; a test pins it to 2^48 - 1 and a hand-applied mutant fails it. New tests, expected values from BOLT#3 (Appendix D vectors; fee formulas 724/1124 weight, 663/703 HTLC weights, dust 546, anchors 330 sat; arithmetic by hand): `max_index` plus an independent spec-pseudocode `generate_from_seed` checked against two Appendix D vectors, a sparse `RevocationStore` (bucket 47/48, `get` of an unreceived index), index 1 into an empty store, the remote funder's fee and anchors, balances exactly at the dust limit, the anchors rule with one untrimmed HTLC and both balances trimmed, zero-fee over-committed funding, `htlcUntrimmed` at the msat boundary, `buildHtlcTx` with `output_index == kinds.len`, script numbers 0/17/127/255/256, DER of 0 and of a leading-zero integer, and an allocation-failure sweep over the scripts, `buildCommitment` and `buildHtlcTx`. Functions without a mutant: `p2wsh`/`p2wpkh` hash selection beyond the length byte and digest, `Commitment.deinit`/`HtlcTx.deinit` (leaks are caught by the sweep), `ScriptWriter.finish`/`op`/`push` plumbing (every script is compared byte for byte), the test-only wrappers.
+
+**No-panic sweep 2026-12-22.** Every pub entry point was read for caller-contract asserts, unchecked indices,
+integer overflow and unbounded work. Fixed (MED, `src/panic_test.zig` crashes 4 of 4 tests before the fix):
+`htlcUntrimmed` summed the peer's `dust_limit_satoshis` with the HTLC fee; the zero-fee shared anchor summed HTLC
+outputs in an `i64`; `buildHtlcTx` indexed `p.htlcs` and `c.tx.vout` from `c.kinds` unchecked; `commitmentFee`
+(LOW) multiplied a caller's count. The `assert` in the script writer's `push` is internal: every caller passes a
+key, a hash or a script number of at most 5 bytes. `RevocationStore` indexes by the trailing zeros of a `u48`, at
+most 48 of 49 slots.
 
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `buildHtlcTx` given a `p` with a higher feerate than the commitment
+  was built with returns an output of negative value instead of an error.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `DerSignature.slice` on a hand-built value with `len > 73`.
 
 ## Anchoring
 
