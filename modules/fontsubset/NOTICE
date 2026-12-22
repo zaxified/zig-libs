@@ -7,5 +7,14 @@ composite glyphs, glyphs renumbered in their order of use, which tables are
 kept, the choice of the loca format and the check sums. No code was copied;
 the file formats follow Microsoft's OpenType specification.
 
-fontTools (MIT) generated the expected files in src/testdata from a font of
-our own (tools/make_fixtures.py); none of its code is here.
+fontTools 4.61.1 (MIT), Lib/fontTools/subset/cff.py and cffLib/transforms.py,
+was read for what its subsetter does by default with CFF subroutines (keep
+them, drop the unused ones, renumber the rest, and the bias of each INDEX), for
+dropping unused font dicts and for the closure over seac. No code was copied;
+CFF and Type 2 charstrings follow Adobe's Technical Notes #5176 and #5177.
+
+fontTools (MIT) generated the expected files and the test fonts in
+src/testdata from fonts of our own (tools/make_fixtures.py: TrueType, a
+name-keyed and a CID-keyed CFF font with hand-written charstrings); none of
+its code is here. tools/oracle.py drives fontTools, and optionally the
+opentype-sanitizer wheel's ots-sanitize, as foreign readers of our output.

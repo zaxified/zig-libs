@@ -890,6 +890,20 @@ test "an INDEX: empty, its offset size, offsets that fall or run past it" {
     try testing.expectError(error.Malformed, Index.read(&.{ 0, 1, 1, 1, 0 }, 0)); // last offset 0
     try testing.expectEqual(1, (try Index.read(&.{ 0, 1, 1, 1, 1 }, 0)).count);
     try testing.expectError(error.Malformed, Index.read(&.{0}, 0));
+    // an offset size of 5, even with offsets that would read right
+    try testing.expectError(error.Malformed, Index.read(&.{ 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, 0));
+    // offsets 1, 0, 1: the middle one is no offset
+    const zero = try Index.read(&.{ 0, 2, 1, 1, 0, 1 }, 0);
+    try testing.expectError(error.Malformed, zero.get(0));
+    try testing.expectError(error.Malformed, zero.get(1));
+    // the offset size the last offset needs: 255 fits one byte, 65 535 two
+    const long = try gpa.alloc(u8, 65535);
+    defer gpa.free(long);
+    @memset(long, 0);
+    for ([_]usize{ 254, 255, 65534, 65535 }, [_]u8{ 1, 2, 2, 3 }) |len, size| {
+        buf.clearRetainingCapacity();
+        try testing.expectEqual(size, (try testIndex(&buf, &.{long[0..len]})).off_size);
+    }
 }
 
 test "a DICT: integers, reals, escaped operators, the operand limit" {
@@ -916,6 +930,11 @@ test "a DICT: integers, reals, escaped operators, the operand limit" {
         var x: Dict = .{ .data = bad };
         try testing.expectError(error.Malformed, x.next());
     }
+    var two: Dict = .{ .data = &.{ 141, 139, 17 } };
+    try testing.expectError(error.Malformed, (try two.next()).?.ints(1)); // one operand too many
+    try testing.expectError(error.Malformed, operandLength(&.{}));
+    try testing.expectError(error.Malformed, operandLength(&.{ 28, 1 }));
+    try testing.expectEqual(3, try operandLength(&.{ 28, 1, 2 }));
 }
 
 /// The first three operands of an entry (`ints` wants them all integers).
@@ -1025,6 +1044,7 @@ test "charstrings that cannot run are refused" {
         .{ .glyph = &.{ 255, 0, 0, 0x80, 0, 10 }, .local = &.{11}, .err = error.Malformed }, // a fraction for a number
         .{ .glyph = &@as([49]u8, @splat(139)), .local = &.{11}, .err = error.Malformed }, // stack full
         .{ .glyph = &.{15}, .local = &.{11}, .err = error.Malformed }, // CFF2's vsindex
+        .{ .glyph = &.{ 251, 0, 10 }, .local = &.{11}, .err = error.Malformed }, // subroutine -1
     };
     for (cases) |c| {
         var t: TestFont = .{};
@@ -1059,4 +1079,207 @@ test "subroutines that call each other too often are refused" {
         try t.init(&.{&.{ @intCast(139 - 107 + level), 10, 14 }}, &items, &.{});
         if (ok) try t.run(&.{0}) else try testing.expectError(error.Malformed, t.run(&.{0}));
     }
+}
+
+test "the subset's header, names, Top DICT, charset and FDSelect" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    const glyph = [_]u8{ 139, 139, 21, 14 };
+    try t.init(&.{ &glyph, &glyph, &glyph }, &.{}, &.{});
+    for ([_][]const u16{ &.{0}, &.{ 0, 2 }, &.{ 0, 2, 1 } }) |order| {
+        const out = try subset(gpa, &t.cff, order);
+        defer gpa.free(out);
+        try testing.expectEqualSlices(u8, &.{ 1, 0, 4, 4 }, out[0..4]);
+        const c: Cff = try .parse(out);
+        try testing.expectEqualStrings("T", c.name);
+        const names = try Index.read(out, 4);
+        const tops = try Index.read(out, names.end);
+        const strings = try Index.read(out, tops.end);
+        try testing.expectEqualStrings("Adobe", try strings.get(0));
+        try testing.expectEqualStrings("Identity", try strings.get(1));
+        var top: Dict = .{ .data = try tops.get(0) };
+        const ros = (try top.next()).?;
+        try testing.expectEqual(op_ros, ros.op);
+        try testing.expectEqual([3]i32{ 391, 392, 0 }, try ros.ints(3));
+        const count = (try top.next()).?;
+        try testing.expectEqual(0x0c22, count.op);
+        try testing.expectEqual(@as(i32, @intCast(order.len)), (try count.ints(1))[0]);
+        const charset = (try top.next()).?;
+        try testing.expectEqual(15, charset.op);
+        const at_charset: usize = @intCast((try charset.ints(1))[0]);
+        if (order.len == 1) {
+            try testing.expectEqual(0, out[at_charset]);
+        } else try testing.expectEqualSlices(u8, &.{ 2, 0, 1, 0, @intCast(order.len - 2) }, out[at_charset..][0..5]);
+        const select = (try top.next()).?;
+        try testing.expectEqual(op_fd_select, select.op);
+        const at_select: usize = @intCast((try select.ints(1))[0]);
+        try testing.expectEqualSlices(u8, &.{ 3, 0, 1, 0, 0, 0, 0, @intCast(order.len) }, out[at_select..][0..8]);
+        for (order, 0..) |old, new| try testing.expectEqualSlices(u8, try t.cff.charstrings.get(old), try c.charstrings.get(new));
+        try testing.expectEqual(1, c.fdCount());
+        try testing.expectEqual(0, (try c.fd(0)).subrs.count);
+        const p = (try c.fd(0)).private;
+        try testing.expectEqualSlices(u8, t.cff.private[0..0], p);
+        // nothing behind the last Private DICT, not even an empty Subrs INDEX
+        try testing.expectEqual(out.len, offsetOf(out, p) + p.len);
+    }
+    try testing.expectError(error.Malformed, subset(gpa, &t.cff, &.{}));
+    try testing.expectError(error.Malformed, subset(gpa, &t.cff, &.{ 0, 1, 2, 2 }));
+}
+
+fn offsetOf(font: []const u8, part: []const u8) usize {
+    return @intFromPtr(part.ptr) - @intFromPtr(font.ptr);
+}
+
+/// The bytes of the Top DICT entry of `op`.
+fn topEntry(font: []const u8, op: u16) ![]const u8 {
+    const names = try Index.read(font, 4);
+    var top: Dict = .{ .data = try (try Index.read(font, names.end)).get(0) };
+    while (try top.next()) |e| if (e.op == op) return e.bytes;
+    return error.TestUnexpectedResult;
+}
+
+/// `font` with `extra` behind it and the Top DICT's `op` pointing there.
+fn repoint(font: []const u8, op: u16, extra: []const u8) ![]u8 {
+    const out = try testing.allocator.alloc(u8, font.len + extra.len);
+    errdefer testing.allocator.free(out);
+    @memcpy(out[0..font.len], font);
+    @memcpy(out[font.len..], extra);
+    const e = try topEntry(font, op);
+    try testing.expectEqual(29, e[0]);
+    put(i32, out, offsetOf(font, e) + 1, @intCast(font.len));
+    return out;
+}
+
+test "a CID-keyed font's Top DICT, FDSelect and FDArray are checked" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    const glyph = [_]u8{ 139, 139, 21, 14 };
+    try t.init(&.{ &glyph, &glyph, &glyph }, &.{}, &.{});
+    const font = try subset(gpa, &t.cff, &.{ 0, 1, 2 });
+    defer gpa.free(font);
+    const c: Cff = try .parse(font);
+    const cases = [_]struct { op: u16, extra: []const u8, ok: bool }{
+        .{ .op = op_fd_select, .extra = &.{ 0, 0, 0, 0 }, .ok = true },
+        .{ .op = op_fd_select, .extra = &.{ 0, 0, 1, 0 }, .ok = false }, // font dict 1 of 1
+        .{ .op = op_fd_select, .extra = &.{ 3, 0, 2, 0, 0, 0, 0, 1, 0, 0, 3 }, .ok = true },
+        .{ .op = op_fd_select, .extra = &.{ 3, 0, 1, 0, 1, 0, 0, 3 }, .ok = false }, // not from glyph 0
+        .{ .op = op_fd_select, .extra = &.{ 3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3 }, .ok = false }, // a range again
+        .{ .op = op_fd_select, .extra = &.{ 3, 0, 1, 0, 0, 1, 0, 3 }, .ok = false }, // font dict 1 of 1
+        .{ .op = op_fd_select, .extra = &.{ 3, 0, 2, 0, 0, 0, 0, 5, 0, 0, 5 }, .ok = false }, // the end at the last range
+        .{ .op = op_fd_select, .extra = &.{ 3, 0, 1, 0, 0, 0, 0, 2 }, .ok = false }, // the end before the last glyph
+        .{ .op = op_fd_select, .extra = &.{ 2, 0 }, .ok = false },
+        .{ .op = op_charstrings, .extra = &.{ 0, 0 }, .ok = false }, // no glyphs
+    };
+    for (cases) |case| {
+        const bytes = try repoint(font, case.op, case.extra);
+        defer gpa.free(bytes);
+        if (case.ok) _ = try Cff.parse(bytes) else try testing.expectError(error.Malformed, Cff.parse(bytes));
+    }
+    // 256 font dicts at most, every one of them read, used or not
+    var dicts: [257][]const u8 = @splat(try c.fd_array.get(0));
+    for ([_]usize{ 256, 257 }, [_]bool{ true, false }) |n, ok| {
+        var index: std.ArrayList(u8) = .empty;
+        defer index.deinit(gpa);
+        _ = try testIndex(&index, dicts[0..n]);
+        const bytes = try repoint(font, op_fd_array, index.items);
+        defer gpa.free(bytes);
+        if (ok) try testing.expectEqual(256, (try Cff.parse(bytes)).fdCount()) else try testing.expectError(error.Malformed, Cff.parse(bytes));
+    }
+    dicts[1] = ""; // no Private DICT
+    for ([_]usize{ 0, 2 }) |n| {
+        var index: std.ArrayList(u8) = .empty;
+        defer index.deinit(gpa);
+        _ = try testIndex(&index, dicts[0..n]);
+        const bytes = try repoint(font, op_fd_array, index.items);
+        defer gpa.free(bytes);
+        try testing.expectError(error.Malformed, Cff.parse(bytes));
+    }
+
+    const bytes = try gpa.dupe(u8, font);
+    defer gpa.free(bytes);
+    bytes[0] = 2; // CFF2's header
+    try testing.expectError(error.Malformed, Cff.parse(bytes));
+    bytes[0] = 1;
+    // CIDCount's seven bytes made into a CharstringType
+    const count = try topEntry(font, 0x0c22);
+    try testing.expectEqual(7, count.len);
+    for ([_][7]u8{ .{ 29, 0, 0, 0, 2, 12, 6 }, .{ 29, 0, 0, 0, 3, 12, 6 }, .{ 28, 0, 2, 247, 0, 12, 6 } }, [_]bool{ true, false, false }) |entry, ok| {
+        bytes[offsetOf(font, count)..][0..7].* = entry;
+        if (ok) _ = try Cff.parse(bytes) else try testing.expectError(error.Malformed, Cff.parse(bytes));
+    }
+}
+
+test "a FontMatrix of the Top DICT goes to a font dict without one" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    const glyph = [_]u8{ 139, 139, 21, 14 };
+    try t.init(&.{ &glyph, &glyph }, &.{}, &.{});
+    const font = try subset(gpa, &t.cff, &.{ 0, 1 });
+    defer gpa.free(font);
+    // the ROS's seventeen bytes: a shorter ROS, a FontMatrix and a UniqueID
+    const ros = try topEntry(font, op_ros);
+    try testing.expectEqual(17, ros.len);
+    const matrix = [_]u8{ 140, 139, 139, 140, 139, 139 };
+    const bytes = try gpa.dupe(u8, font);
+    defer gpa.free(bytes);
+    bytes[offsetOf(font, ros)..][0..17].* = [_]u8{ 248, 27, 248, 28, 139, 12, 30 } ++ matrix ++ [_]u8{ 12, 7, 139, 13 };
+    const c: Cff = try .parse(bytes);
+    try testing.expect(c.cid);
+    try testing.expectEqualSlices(u8, &matrix, c.matrix.?);
+    try testing.expectEqual(null, (try c.fd(0)).matrix);
+    const out = try subset(gpa, &c, &.{ 0, 1 });
+    defer gpa.free(out);
+    const s: Cff = try .parse(out);
+    try testing.expectEqual(null, s.matrix);
+    try testing.expectEqualSlices(u8, &matrix, (try s.fd(0)).matrix.?);
+}
+
+test "numbers, ends and depths of subroutine calls" {
+    {
+        // a call whose number takes three bytes
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(&.{&.{ 28, 0xff, 0x95, 10, 14 }}, &.{&.{11}}, &.{});
+        try t.run(&.{0});
+        try testing.expectEqual(1, t.analysis.edits.items.len);
+        try testing.expectEqual(0, t.analysis.edits.items[0].old);
+    }
+    {
+        // a subroutine that ends the glyph: what follows its call is not read
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(&.{&.{ 32, 10, 12, 1 }}, &.{&.{14}}, &.{});
+        try t.run(&.{0});
+    }
+    // local k calls local k-1: ten subroutines deep run, eleven do not
+    var subs: [11][3]u8 = undefined;
+    var items: [11][]const u8 = undefined;
+    for (&subs, &items, 0..) |*s, *item, k| {
+        s.* = if (k == 0) .{ 11, 11, 11 } else .{ @intCast(32 + k - 1), 10, 11 };
+        item.* = s;
+    }
+    for ([_]u8{ 9, 10 }, [_]bool{ true, false }) |first, ok| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(&.{&.{ 32 + first, 10, 14 }}, &items, &.{});
+        if (ok) try t.run(&.{0}) else try testing.expectError(error.Malformed, t.run(&.{0}));
+    }
+}
+
+test "as many stems as before, but a hintmask that fixed fewer mask bytes, keeps every subroutine" {
+    const sub = [_]u8{ 19, 0x80, 0x8b, 11 };
+    // nine stems, then the call: the subroutine's hintmask reads two bytes
+    const before = @as([18]u8, @splat(139)) ++ [_]u8{ 18, 32, 10, 14 };
+    // one stem, a hintmask of one byte, eight stems more: nine, and one byte
+    const after = [_]u8{ 139, 149, 18, 19, 0x80 } ++ @as([16]u8, @splat(139)) ++ [_]u8{ 18, 32, 10, 14 };
+    var t: TestFont = .{};
+    defer t.deinit();
+    try t.init(&.{ &before, &after }, &.{&sub}, &.{});
+    try t.run(&.{0});
+    try testing.expect(!t.analysis.keep_local);
+    try t.run(&.{ 0, 1 });
+    try testing.expect(t.analysis.keep_local and t.analysis.keep_global);
 }

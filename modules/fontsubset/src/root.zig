@@ -1562,12 +1562,23 @@ test "a font without a map, OS/2 or post still gives a web font" {
     const gpa = testing.allocator;
     var f: Font = try .parse(fixture, 0);
     f.cmap = null;
-    f.os2 = null;
-    f.post = null;
-    f.name_table = null;
     var set: GlyphSet = try .init(gpa);
     defer set.deinit(gpa);
     _ = try set.add(gpa, 2);
+    {
+        // no characters: OS/2's first and last stay
+        const got = try subset(gpa, &f, &set, .{ .cmap = true });
+        defer gpa.free(got);
+        const s: Font = try .parse(got, 0);
+        try testing.expectEqualSlices(u8, f.os2.?, s.os2.?);
+        const cmap = try tableOf(got, "cmap");
+        // two records, (0,3) and (3,1), share one format 4 table holding only the final segment
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 20, 0, 3, 0, 1, 0, 0, 0, 20 }, cmap[0..20]);
+        try testing.expectEqualSlices(u8, &.{ 0, 4, 0, 24, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 1, 0, 0 }, cmap[20..]);
+    }
+    f.os2 = null;
+    f.post = null;
+    f.name_table = null;
     const got = try subset(gpa, &f, &set, .{ .cmap = true });
     defer gpa.free(got);
     const s: Font = try .parse(got, 0);
@@ -1575,6 +1586,7 @@ test "a font without a map, OS/2 or post still gives a web font" {
     try testing.expectEqual(null, s.os2);
     try testing.expectEqual(null, s.name_table);
     try testing.expectEqual(0x00030000, try at(u32, s.post.?, 0));
+    try testing.expectEqual(32, s.post.?.len);
 }
 
 test "characters the basic plane's format cannot hold go to format 12 alone" {
@@ -1594,6 +1606,11 @@ test "characters the basic plane's format cannot hold go to format 12 alone" {
     f.glyph_count = 8;
     for (chars.items) |c| try testing.expectEqual(@as(?u16, c.gid), f.glyph(c.cp));
     try testing.expectEqual(@as(?u16, null), f.glyph(1));
+    // the header of format 4: 3 segments, the search range 4, entry selector 1, shift 2
+    out.clearRetainingCapacity();
+    try writeCmap(gpa, &out, &.{ .{ .cp = 'a', .gid = 1 }, .{ .cp = 'b', .gid = 2 }, .{ .cp = 'd', .gid = 3 } });
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 20, 0, 3, 0, 1, 0, 0, 0, 20 }, out.items[0..20]);
+    try testing.expectEqualSlices(u8, &.{ 0, 4, 0, 40, 0, 0, 0, 6, 0, 4, 0, 1, 0, 2 }, out.items[20..34]);
     // 8000 such segments still fit: format 4 and 12 (characters beyond the plane need it)
     out.clearRetainingCapacity();
     try writeCmap(gpa, &out, chars.items[0..8000]);
@@ -1620,8 +1637,82 @@ test "a damaged CFF font is refused" {
     const maxp = @intFromPtr((try tableOf(fixture_cid, "maxp")).ptr) - @intFromPtr(fixture_cid.ptr);
     put(u16, bytes, maxp + 4, 13);
     try testing.expectError(error.Malformed, Font.parse(bytes, 0));
+    put(u16, bytes, maxp + 4, 0); // no glyphs at all
+    try testing.expectError(error.Malformed, Font.parse(bytes, 0));
     put(u16, bytes, maxp + 4, 12);
     _ = try Font.parse(bytes, 0);
+}
+
+test "a TrueType font that also has a CFF table is TrueType" {
+    try testing.expectEqual(.truetype, (try parseRecord("OS/2", "CFF ", 0)).outlines);
+}
+
+test "hinting kept for a font without hinting tables adds none" {
+    const gpa = testing.allocator;
+    var f: Font = try .parse(fixture, 0);
+    f.cvt = null;
+    f.fpgm = null;
+    f.prep = null;
+    var set = try setOf(&f, &.{'A'});
+    defer set.deinit(gpa);
+    const got = try subset(gpa, &f, &set, .{ .hinting = true });
+    defer gpa.free(got);
+    for ([_]*const [4]u8{ "cvt ", "fpgm", "prep" }) |name| try testing.expectError(error.MissingTable, tableOf(got, name));
+}
+
+test "an OS/2 table of 68 bytes gets its first and last character" {
+    const gpa = testing.allocator;
+    var f: Font = try .parse(fixture, 0);
+    f.os2 = f.os2.?[0..68];
+    try testing.expect(try at(u16, f.os2.?, 64) != 'B');
+    var set = try setOf(&f, &.{'B'});
+    defer set.deinit(gpa);
+    const got = try subset(gpa, &f, &set, .{ .cmap = true });
+    defer gpa.free(got);
+    const os2 = try tableOf(got, "OS/2");
+    try testing.expectEqual(68, os2.len);
+    try testing.expectEqual('B', try at(u16, os2, 64));
+    try testing.expectEqual('B', try at(u16, os2, 66));
+}
+
+test "U+FFFF is a character of the basic plane's map" {
+    const gpa = testing.allocator;
+    var map: std.ArrayList(u8) = .empty;
+    defer map.deinit(gpa);
+    try writeCmap(gpa, &map, &.{ .{ .cp = 'A', .gid = 1 }, .{ .cp = 0xffff, .gid = 2 } });
+    var f: Font = try .parse(fixture, 0);
+    f.cmap = (try pickCmap(map.items)).?;
+    try testing.expectEqual(@as(?u16, 2), f.glyph(0xffff));
+    var set = try setOf(&f, &.{ 0xffff, 'A' });
+    defer set.deinit(gpa);
+    const got = try subset(gpa, &f, &set, .{ .cmap = true });
+    defer gpa.free(got);
+    const s: Font = try .parse(got, 0);
+    try testing.expectEqual(@as(?u16, 1), s.glyph(0xffff));
+    try testing.expectEqual(@as(?u16, 2), s.glyph('A'));
+    try testing.expectEqual(2, try at(u16, try tableOf(got, "cmap"), 2)); // format 4 alone
+}
+
+test "a character two groups map is written once" {
+    const gpa = testing.allocator;
+    // format 12: U+10000 and U+10001 to glyphs 1 and 2, U+10001 to glyph 2 again
+    const map = [_]u8{
+        0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, //
+        0, 12, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 2, //
+        0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, //
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 2,
+    };
+    var f: Font = try .parse(fixture, 0);
+    f.cmap = (try pickCmap(&map)).?;
+    try testing.expectEqual(@as(?u16, 2), f.glyph(0x10001));
+    var set = try setOf(&f, &.{ 0x10000, 0x10001 });
+    defer set.deinit(gpa);
+    const got = try subset(gpa, &f, &set, .{ .cmap = true });
+    defer gpa.free(got);
+    const s: Font = try .parse(got, 0);
+    try testing.expectEqual(.groups, s.cmap.?.format);
+    try testing.expectEqual(1, try at(u32, s.cmap.?.table, 12)); // one group
+    try testing.expectEqual(@as(?u16, 2), s.glyph(0x10001));
 }
 
 test "out of memory frees everything: CFF and the web font" {
