@@ -1309,6 +1309,52 @@ test "a canceled directory read ends the scan with error.Canceled, at any read" 
     }
 }
 
+/// The same for a directory open.
+const FailingOpen = struct {
+    var real: *const std.Io.VTable = undefined;
+    var calls: usize = 0;
+    var fail_at: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn dirOpenDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        const call = calls;
+        calls += 1;
+        if (call == fail_at) return error.Canceled;
+        return real.dirOpenDir(userdata, dir, path, options);
+    }
+
+    fn io(base: std.Io, at: usize) std.Io {
+        real = base.vtable;
+        calls = 0;
+        fail_at = at;
+        table = base.vtable.*;
+        table.dirOpenDir = dirOpenDir;
+        return .{ .userdata = base.userdata, .vtable = &table };
+    }
+};
+
+test "a canceled directory open ends the scan with error.Canceled, at any open" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+
+    for ([_]u32{ 1, 2 }) |threads| {
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            const io = FailingOpen.io(threaded.io(), at);
+            const result = scanAt(testing.allocator, io, f.tmp.dir, ".", .{ .threads = threads });
+            if (FailingOpen.calls <= at) {
+                _ = try result;
+                break;
+            }
+            try testing.expectError(error.Canceled, result);
+        }
+        try testing.expect(at >= 9);
+    }
+}
+
 test "a failed directory read is reported under that directory's path" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
@@ -1316,6 +1362,8 @@ test "a failed directory read is reported under that directory's path" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(threaded.io(), "outer/inner");
+    // An entry below `inner`, so a path left over from it would show.
+    try tmp.dir.writeFile(threaded.io(), .{ .sub_path = "outer/inner/f", .data = "" });
 
     for ([_]u32{ 1, 2 }) |threads| {
         // Some read of the walk is inside `outer/inner`, some inside `outer`.
@@ -1354,18 +1402,23 @@ test "a scan that fails deep in the tree closes every directory it had open" {
         }
     };
     for ([_]u32{ 1, 2 }) |threads| {
-        // The kernel hands out the lowest free descriptor, so a leaked one
-        // moves the next open up.
-        const before = try tmp.dir.openDir(io, "a", .{});
-        before.close(io);
+        const before = try openDescriptors(io);
         try testing.expectError(error.SinkFailed, scanAt(testing.allocator, io, tmp.dir, ".", .{
             .threads = threads,
             .on_file = .{ .func = Fail.onFile },
         }));
-        const after = try tmp.dir.openDir(io, "a", .{});
-        after.close(io);
-        try testing.expectEqual(before.handle, after.handle);
+        try testing.expectEqual(before, try openDescriptors(io));
     }
+}
+
+/// How many descriptors this process has open.
+fn openDescriptors(io: std.Io) !usize {
+    var fds = try std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    defer fds.close(io);
+    var it = fds.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
 }
 
 /// Counts the bytes live at once.
