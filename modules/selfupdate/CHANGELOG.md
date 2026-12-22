@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **ADDITIVE:** delta updates. `Manifest.File` gets `deltas: []const Delta = &.{}` (new `Manifest.Delta`:
+  `from_sha256`, `name`, `stored_size`), `Release.Built` gets `from: []const []const u8 = &.{}`; new `Updater.downloadVia`
+  (answers the new enum `Via`; `download` is `downloadVia` without the answer), `max_deltas` (16), `max_delta_file`
+  (64 MiB). A patch is a zstd frame of the new program with the installed one as a raw-content prefix (what
+  `zstd --patch-from` writes; checked byte for byte in a test and by the command in both directions). `download` uses the
+  patch whose `from_sha256` is the installed file's hash, checks the result against the signed size and hash, and
+  falls back to the whole file on any failure. No `Error` member, no arm of an existing enum or union is added; a release
+  without `from` writes the manifest of before byte for byte, and a program of before ignores `deltas` (unknown fields)
+  and downloads the whole file. `check` refuses a malformed `deltas` entry with `BadManifest`.
 - **2026-12-22** — **ADDITIVE:** compressed files. `Manifest.File` gets `encoding: ?[]const u8 = null` (`"zstd"`) and
   `stored_size: ?u64 = null`; `Release.Built` gets `zstd: bool = false` and `Release` gets `zstd_level: i32 = 19`.
   `download` decodes a `zstd` file while it writes `<program>.new` (new dependency `zstd`); the signed `size` and

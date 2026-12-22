@@ -6,9 +6,9 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (181/189, 8 eq) · src 2ce341d6dec2f990
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (233/245, 12 eq) · src 1b57c5342d9b6451
 
-**Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong; ReleaseSafe, 8 jobs of 5,000 runs of each, 38 s; ~170 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
+**Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
 
 **Performance:** n/a — one small file every few hours
 
@@ -47,15 +47,16 @@ TUF, which no other library here claims), **a version that fails to confirm is t
 installed again**, an app name in the manifest against a foreign signature, a swap that never
 leaves the program's name pointing to nothing on POSIX, and the whole of it checked
 against the real `minisign` program in both directions. **No speed claim.** · **Where we are
-behind:** no delta updates (Sparkle, Velopack, minio have deltas), no macOS, Windows
-never run (→ Backlog items). Compressed files (zstd, 2026-12-22; two Go and Rust libraries take archives) and hosting on a
-release page or storage (README, tested against a local redirecting server, 2026-12-22) are done.
+behind:** no macOS, Windows
+never run (→ Backlog items). Compressed files (zstd, 2026-12-22; two Go and Rust libraries take archives), **delta updates**
+(2026-12-22; Sparkle, Velopack and minio have them: ours is a zstd patch against the installed file, the format of
+`zstd --patch-from`) and hosting on a release page or storage (README, tested against a local redirecting server, 2026-12-22) are done.
 
 ## What this module is, and what it is not
 
 A single-file program in a directory its user may write to, updated from a place that is **not** trusted.
 **Never:** elevation, a system service, running anything during the update, a file that is not verified.
-**Not now:** deltas, archives (only a single zstd-compressed file), programs of more than one file, staged rollout, macOS bundles.
+**Not now:** archives (only a single zstd-compressed file), a patch chain (only from one exact earlier file), programs of more than one file, staged rollout, macOS bundles.
 
 ## The files
 
@@ -65,7 +66,10 @@ refused) and `manifest.json.minisig`, the prehashed minisign signature of its by
 A file's name is a plain one (`goodName`), in the same directory. A file may also carry `encoding`
 (`"zstd"`, nothing else) and `stored_size` (required with it, refused without; at most `size + size/128 + 1024`):
 the file `name` is then one or more zstd frames of the program. `size` and `sha256` are always those of the
-program as installed (see "The hash covers the installed bytes").
+program as installed (see "The hash covers the installed bytes"). A file may also carry `deltas` (at most 16, none
+when absent): `{from_sha256, name, stored_size}` each, a patch from the one earlier program whose SHA-256 is
+`from_sha256` (see "Delta updates"); `name` is a plain name other than the file's own, `stored_size` is 1 to the same
+bound as above.
 
 Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.new` when checked,
 `.<version>.old` the previous one until `confirm`. In the state directory `update.json`: `seen`,
@@ -102,7 +106,48 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
   the content ends), at most `stored_size` bytes in, a window of at most 2^27 (zstd's default). An unfinished
   frame, a frame that does not decode, a stored file shorter than `stored_size` or output that is not `size`
   bytes is `BadDownload` and leaves nothing. Bytes beyond `stored_size` are never read. Frame checksums are checked
-  by the decoder as a second net. A format other than zstd, a dictionary, deltas: not now.
+  by the decoder as a second net. A format other than zstd, a dictionary of the caller's own: not now (the delta's prefix is the one use).
+- **Delta updates: the patch is the installed file as a zstd prefix** (2026-12-22). A patch is one zstd frame of
+  the new program made with the old one as a raw-content prefix (`ZSTD_CCtx_refPrefix`, `zstd.Prefix`), which is
+  exactly `zstd --patch-from=<old> <new>`: no diff format of our own, and both programs speak it (a test shows
+  `publish` writing the bytes of the command at level 19, another that the command decodes ours). The manifest
+  names, per new file, the patches from earlier builds (`deltas`), all inside the signed text. **Which patch:** the
+  one whose `from_sha256` is the SHA-256 of the file now installed (`<program>`, read whole). None: the whole
+  file, `Via.whole`, no failure. **The result** goes to `.new` through the same `copy` as a whole file, so the
+  checks are the whole file's: at most the signed `size` out (one read past it, a bomb is `BadDownload`), at most
+  `stored_size` in, the signed `sha256`, and the hash again on `.new` before the swap; the installed file is never
+  trusted (its hash only selects). **Fallback:** a patch that is missing or unreadable (`Unreachable`) or does not
+  decode to the signed bytes (`BadDownload`: damaged, cut, bomb, window, wrong hash) is followed by the whole file,
+  `Via.whole_after_failed_delta`, `done` set back to 0, `.new.part` truncated; `NotWritable`, `Busy`, `Canceled`
+  and out of memory are not retried as a whole file (the whole file would hit the same). The whole file's own
+  failures are `download`'s as before. **Why not a new `Error` member:** the fallback is the caller's goal, not an
+  error; the caller who wants to know (a log line, a counter of how often patches fail) calls `downloadVia`, which
+  answers `Via` and leaves `download` as it was.
+- **Window and memory of a patch.** A match from the new file back into the prefix is at a distance up to
+  `old + new` bytes; libzstd keeps the prefix usable only while the window covers it, so `publish` sets
+  `window_log = ceil(log2(old + new))` (the command raises it the same way) and long-distance matching on
+  (the command's `--patch-from` does). The decoder's limit is zstd's default, 2^27 (128 MiB), and so **both
+  programs are at most `max_delta_file` = 64 MiB**: above it `publish` makes no patch (the whole file is
+  offered) and the updater takes the whole file whatever the manifest says. Memory of a patch update: the old file
+  (read whole, as the prefix is a slice; at most 64 MiB) + the decoder's output ring (at most the new file, the
+  frame's content size, 64 MiB; zstd sizes it by the declared content size, not the window) + 128 KiB + the decoder's
+  tables; about 130 MiB at the cap. A frame that declares a larger window is refused (`BadDownload`, then the whole
+  file) — except when its content fits the 64 KiB read buffer in one go, where `zstd` decodes it in one pass without
+  looking at the window (and allocates none): no memory is at risk there.
+- **`publish` and the patches.** `Release.Built.from` lists earlier builds' files (uncompressed, as installed); each gives
+  `<name>-from-<first 16 hex of its SHA-256>.zstpatch` (the whole file's name without `.zst`), made at
+  `Release.zstd_level` with the frame checksum. **A patch is kept only if it is at least 10 % smaller than the whole stored
+  file** (the `.zst` when the file is compressed, else the file), because a patch that saves nothing is one more file to
+  keep and one more thing to fail; a base equal to the new file, empty, above the cap, or repeated (same hash) is
+  skipped without an error; more than 16 is `BadRelease`. The patches are written before the manifest, so nobody sees
+  a manifest whose patches are not there. Only the files named by `from` get patches: the publisher decides how far
+  back it reaches (a user two releases behind gets the whole file, or a patch if that older build is listed).
+- **Older programs and `deltas`.** The manifest parser ignores unknown fields (`ignore_unknown_fields`, tested), so a
+  program before this change reads the manifest, ignores `deltas`, and downloads the whole file: it is never refused and
+  never wrong. A release with no `from` writes the manifest byte for byte as before (`File.jsonStringify` omits
+  `deltas`). A malformed `deltas` entry (too many, a name that is not plain or is the file's own, a hash that is not
+  64 hex digits, a `stored_size` of 0 or above the bound) makes the manifest `BadManifest` for a program that knows
+  the field: the manifest is signed, so a bad entry is the publisher's mistake, not damage, and it is found at once.
 - **The hash is checked again before the swap**: `.new` may have lain there for weeks.
 - **`restart` uses the path read at `init`**: after the swap the system names the old file.
 - **Semantic versions** (`std.SemanticVersion`): a pre-release is older than its release.
@@ -118,6 +163,9 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
 - Windows: when the program has been renamed away and neither the new file nor the old one can be renamed
   to its name (a scanner holding both), the name has no file; nothing that runs can mend that, an installer
   can (`<name>.<version>.old` is the old program). Linux has no such window: one rename over the name.
+- A patch is only ever applied to the file named `<program>` as it is installed: after a swap and a restart that is
+  the new program, so a chain of patches is the publisher's `from` list, never ours. The installed file is read
+  whole at every `download` that has patches in the offer (at most 64 MiB; hashed and used as the prefix).
 - The state file is read as data: only `<name>.<version>.old` and `<name>.bad.old` beside the program are
   brought back (`begin`) or deleted (`confirm`), whatever the file says (review 2026-12-21).
 
@@ -134,7 +182,12 @@ publish steps.
 
 ## Anchoring
 
-`tools/interop.zig`: processes on Linux that replace themselves (same process id, arguments kept, a running
+`tools/delta_fixtures.py` (recipe, `hw run -- python3 -I`): the two fixture programs (a generator both the script and
+`tests.zig` implement), the patch `zstd -19 --patch-from=old new` writes (embedded as hex), and a check that
+`zstd -d --patch-from` gives the new file back. **Both directions against zstd 1.5.7:** the patch the command wrote is
+applied by `download` (test `a patch made by the zstd command`), `publish` at level 19 writes the same bytes (test
+`publish makes the patch the zstd command makes`), and a unit test runs `zstd -d --patch-from` on a patch `publish`
+made at another level and size (skipped when the command is not installed or on Windows). `tools/interop.zig`: processes on Linux that replace themselves (same process id, arguments kept, a running
 second copy, the way back after two failed starts), the minisign 0.12 program verifying what `publish`
 signed and signing what `verify` accepts. The Windows order of renames is tested against a model of what
 Windows refuses. Not anchored: Windows itself (compiled, never run), a real web server.
@@ -151,6 +204,11 @@ Windows refuses. Not anchored: Windows itself (compiled, never run), a real web 
   cut, one byte changed, extended; the signed size smaller or larger, or the hash another. The undamaged file is
   installed byte for byte; everything else is `BadDownload` with nothing left behind (or, after a change that
   altered nothing, the same bytes); the counter never passes the signed size.
+- `selfupdate-download` also (a third of the runs) offers a patch from the installed file: undamaged (must be used,
+  `delta`), cut, one byte changed (either way, and then a counted fallback), extended past `stored_size` (not read),
+  `stored_size` too large, a base that is not the installed file (`whole`, no failure), a bomb of 1 MiB of zeros, and
+  with the signed size or hash wrong (nothing may be installed); the whole file beside it is damaged by the older variants.
+  The counter never passes the signed size, also across a fallback.
 - `zstd` frames made by the `zstd` command 1.5.7 (two frames, `--check`), a bomb (16 MiB of zeros under a declared
   4096 bytes), cut and damaged frames, a manifest with every combination of `encoding` and `stored_size`.
 
@@ -178,6 +236,23 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
   that the stored file was all there was MISSED until the variant "`stored_size` names more than the file holds" was added.
   The manifest checks (mutants 11 to 19, `check`) are outside that harness and are killed by the unit tests only.
 
+- **Mutation 2026-12-22 (delta: delta updates, 56 mutants in `root.zig` and `publish.zig`, schemata build, ReleaseSafe, baseline first, three
+  builds):** 52 killed, 4 not (3 equivalent, 1 unobservable), none open. They drop or flip each manifest check of `deltas` (the count both
+  ways, the name, the hash, the `stored_size` bounds), the selection by the installed file's hash, the prefix, the fallback (which errors
+  fall back, the counted answer, the restart of `done`), the two limits of 64 MiB on both programs (exact, and one byte over), an empty or
+  unreadable base, the decoder's out-of-memory, and in `publish` the number of bases, the same-file and duplicate skips, the name of a patch
+  (the 16 hex, `.zst` cut), the window (old + new, at least 2^10), long-distance matching, the margin (both operators and the constant,
+  and against the stored size, not the program's) and the file limit. Found missing tests (added): a patch's window must reach a base far back
+  (a window of the new program only gave no patch), a single failed allocation (`FailOnce`: with `FailingAllocator`, which keeps failing, a
+  fallback to the whole file also failed and hid the mutant), exactly `max_deltas` bases, an empty base that would pay, the limit on the installed
+  program with a patch whose base is that very file. Equivalent: dropping the `deltas.len != 0` guard (the list is then empty and no patch
+  is picked; one read of the installed file more, cost only), the `built.from.len == 0` guard of `publish` (an empty loop; one read of the new
+  file more, cost only), and skipping `setLength(0)` before the whole file after a failed patch (the whole file is written from byte 0 and
+  has exactly `size` bytes, the patch wrote at most `size`: every byte is overwritten). Unobservable: the check that the installed file was read
+  whole (`n != bytes.len`): it differs only when the file is cut between `statFile` and the read, which needs a truncating writer inside that
+  window (no seam to inject one). Verdicts: the campaign's `selfupdate-delta-mut/verdicts.tsv`. The fuzz harness covers the download side
+  (a third of its runs offer a patch; `delta_used`, `delta_fell_back`, `delta_not_matching` are reached 499, 242 and 59 times per 5,000 runs).
+
 - **Source re-pin 2026-12-22 (no run, `d622e2503ccee90f` → `2ce341d6dec2f990`):** after the delta the only change
   under `src/` is in `tests.zig`: the release-page redirect test is a comptime branch that Windows does not compile
   (`http.Server` is POSIX-only); no code the mutants covered changed.
@@ -187,11 +262,9 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 - Run the swap and the restart on Windows (NTFS, Defender, a program on a share).
 - ~~Compressed files (`zstd`)~~ — done 2026-12-22, see "The hash covers the installed bytes". One format by choice
   (go-selfupdate and self_update take zip, gz, tar.gz, xz).
-- **Delta updates** (Sparkle `.delta`, Velopack delta packages, minio/selfupdate patches; the reference
-  and two others have them): a manifest entry naming a patch from one exact earlier file hash, applied to
-  the installed file and checked against the new file's signed SHA-256, falling back to the whole
-  file. Needs a binary diff format of our own or a ported one (licence check first). The "Not now"
-  line names it; effort L, worth it when a program is tens of megabytes.
+- ~~**Delta updates**~~ — done 2026-12-22, see "Delta updates: the patch is the installed file as a zstd prefix".
+  One format by choice (`zstd --patch-from`; no diff format of our own). Left: patches above 64 MiB (needs a larger
+  window and a file-backed prefix), a patch chain by the updater, a measured size comparison with Sparkle's and Velopack's formats.
 - **macOS** (every competitor reads has it; the single-file POSIX swap is probably enough): run the
   swap and restart there, decide what a quarantined or unsigned download needs (Gatekeeper,
   code signing, notarisation); bundles stay "Not now". Effort M.
