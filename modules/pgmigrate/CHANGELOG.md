@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — ADDED repeatable migrations (Flyway `R__`): `Options.repeatable`, `pgmigrate.listRepeatable` (files `R__<name>.sql`, sorted by name),
+- **2026-12-22** — **ADDITIVE:** added repeatable migrations (Flyway `R__`): `Options.repeatable`, `pgmigrate.listRepeatable` (files `R__<name>.sql`, sorted by name),
   `pgmigrate.checkRepeatable`, `Migration.kind` (`.versioned` by default; a repeatable one has `version` 0), `Report.repeatable_pending` and `Fault.migration`. After the versions,
   each repeatable file runs (in a transaction of its own) when its checksum, taken after the placeholders are replaced, is not that of its latest run; not held back
   by `target`. Each run is a row of a new append-only table `<table>_repeatable`, made when the first one runs (never for a program without repeatable files); **the existing history table is
@@ -23,10 +23,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   error before the first file runs, `Fault` names it) before it runs, and in `writeScript`'s text. Off when no value is passed: such a caller sees the same
   bytes as before, so nothing else changes for it. The checksum of a versioned file stays that of the file as written (as Flyway's). An empty prefix or suffix
   is `BadOption`.
-- **2026-12-22** — ADDED `Options.target` (`?u32`, default null; Flyway's `target`): `apply` stops after that version and `inspect` counts only what lies up to it.
+- **2026-12-22** — **ADDITIVE:** added `Options.target` (`?u32`, default null; Flyway's `target`): `apply` stops after that version and `inspect` counts only what lies up to it.
   A target below the database's version, or 0, applies nothing and is no error; one past the list's end is the end. Additive: a new field with a default,
   no existing caller sees a change. Verified by `src/session_test.zig` (an in-memory server) and live in `tools/interop.zig`.
-- **2026-12-22** — ADDED `Options.holder` (`?*pgmigrate.Holder`) and `pgmigrate.Holder`: while another program holds the advisory lock, `apply` and
+- **2026-12-22** — **ADDITIVE:** added `Options.holder` (`?*pgmigrate.Holder`) and `pgmigrate.Holder`: while another program holds the advisory lock, `apply` and
   `baseline` fill it with that session's `pid`, `application_name`, `client_addr`, `backend_start`, `state` and `query_start` (from `pg_locks` joined to
   `pg_stat_activity`), before every `waiting` event and before `error.Busy` is returned, so that the waiting program can say who it waits for. Nothing is
   logged; a role that may not see the other session gets the pid and empty texts, `found()` false when nobody was found. Left untouched when the lock is free.
