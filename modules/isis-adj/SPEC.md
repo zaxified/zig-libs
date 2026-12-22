@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-07 · mutation 2026-12-15 (352/366, 14 eq) · src 9b1f2337ead0aa3b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_ADJ_FUZZ) · ct n/a — IS-IS adjacency FSM (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_ADJ_FUZZ) · ct n/a — IS-IS adjacency FSM (keyword review, 2026-10-07) · panic 2026-12-22 (deadlines and hello-driven counters saturate; wire input and a full neighbour table give answers)
 
 **Performance:** not measured
 
@@ -360,6 +360,13 @@ Clean-room from ISO/IEC 10589 §8.2 and RFC 5303; no third-party implementation 
 - **The restarting side of RFC 5306** (T1/T2/T3, waiting for CSNPs, the SPF holdoff): a restarting router is the whole routing process, not a circuit machine.
 - **Allocating Adj-SID labels:** `Adjacency.adjSid` returns the configured label; a pool across circuits is the caller's.
 - **BFD:** a trigger from another protocol, which the caller wires to `stop`.
+
+**No-panic sweep 2026-12-22.** Every pub entry point of `fsm`, `lan`, `three_way`, `restart` and `adj_sid` was read
+for caller-contract asserts, unchecked indices, integer overflow and unbounded work. Fixed (LOW, one test per state
+machine, both crash without the fix): timer deadlines were `now + interval` / `now + holding_time` and the `u32`
+counters `+= 1`, driven by received hellos; both now saturate. No assert in the module's production code; the one
+`unreachable` in `buildHello` is a 15-octet buffer that always holds the three-way value. TLV values are walked with
+the bounded iterators of `isis`, and the neighbour table refuses a new entry when full.
 
 ## Backlog / deferred
 
