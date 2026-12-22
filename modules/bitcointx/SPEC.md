@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-15 · mutation 2026-11-25 (93/100, 7 eq) · src 821cba0bbfbf6a21
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BITCOINTX_FUZZ) · ct n/a — public transaction data (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BITCOINTX_FUZZ) · ct n/a — public transaction data (keyword review, 2026-10-07) · panic 2026-12-22 (no reachable panic found; documented)
 
 **Performance:** not measured
 
@@ -231,6 +231,8 @@ committed to a Zig test, i.e. this is what that process is for, not a hypothetic
 
 **What the tests actually contain.** BIP143/BIP341 official vectors, Bitcoin Core's `sighash.json` (all 500 rows) and `tx_valid`/`tx_invalid` EXTERNAL, as is the annex commitment (31 key-path spends with an annex from Core's `script_assets_test.json`, `bip341_annex_kat_vectors.zig`: real signatures that verify only over the annex sighash); the Merkle/witness-commitment rules follow Core and are checked against explorer data.
 
+
+**No-panic sweep 2026-12-22.** No finding, no source change. `tx.zig`, the sighash modules and `merkle.zig` checked: decoding is bounded by the CompactSize cap and item budget, a witness mismatch is an error. The legacy sighash is quadratic per input by consensus and is documented, not changed.
 
 ## Backlog / deferred
 
