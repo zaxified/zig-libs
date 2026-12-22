@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-07 · mutation 2026-11-25 (848/892, 44 eq) · src c23622e718448ac4
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BITCOINSCRIPT_FUZZ) · ct n/a — public script data (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BITCOINSCRIPT_FUZZ) · ct n/a — public script data (keyword review, 2026-10-07) · panic 2026-12-22 (caller-contract asserts and unreachables on tapscript/ECDSA entry points, input_index and number.decode now return errors or false)
 
 **Performance:** not measured
 
@@ -492,6 +492,8 @@ verifier.
 
 **What the tests actually contain.** machine-transcribed bitcoin/bitcoin src/test/data/script_tests.json + tx_valid/tx_invalid.json FindAndDelete/CONST_SCRIPTCODE rows + script_tests.cpp script_FindAndDelete
 
+**No-panic sweep 2026-12-22.** Fixed (MED, `src/panic_test.zig` crashes 6 of 7 before the fix): `eval`/`checkEcdsaSig` with `.tapscript`, CLTV/CSV and witness-v0 CHECKSIG with an out-of-range `input_index`, `number.decode` with 9 bytes, `verifyCommitment` and `checkSchnorrSig` argument asserts. Legacy sighash is quadratic per input by consensus (as in Bitcoin Core) and is not changed. Delta mutation over this diff was not run (sweep cut short).
+
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed): delta mutation of the sweep diff not run; the legacy sighash stays quadratic in the number of CHECKSIGs by consensus.

@@ -56,6 +56,13 @@ pub const SigCheckError = error{
     /// (checked when `strictenc` is set), or (segwit v0 + `witness_pubkeytype`)
     /// is not compressed.
     Pubkeytype,
+    /// `checkEcdsaSig` was called with `SigVersion.tapscript` (BIP342 uses
+    /// Schnorr, `tapscript.checkSchnorrSig`) — a caller-contract violation
+    /// surfaced as an error, never as undefined behaviour.
+    WrongSigVersion,
+    /// `ctx.input_index` is outside `ctx.tx.vin` (CLTV/CSV) or, for a
+    /// segwit-v0 signature, outside `ctx.spent_outputs`.
+    InputIndexOutOfRange,
 } || Allocator.Error;
 
 // ── DER / pubkey encoding checks (Bitcoin Core `interpreter.cpp`) ──────────
@@ -271,6 +278,7 @@ pub fn checkEcdsaSig(
     const sig_der = if (sig_with_hashtype.len == 0) sig_with_hashtype else sig_with_hashtype[0 .. sig_with_hashtype.len - 1];
     const hash_type_byte: u8 = if (sig_with_hashtype.len == 0) 0 else sig_with_hashtype[sig_with_hashtype.len - 1];
 
+    if (sig_version == .tapscript) return error.WrongSigVersion;
     try checkSignatureEncoding(sig_with_hashtype, sig_der, hash_type_byte, flags);
     try checkPubkeyEncoding(pubkey, sig_version, flags);
 
@@ -292,14 +300,16 @@ pub fn checkEcdsaSig(
         // them. Byte-identical to the uncached call (`bitcointx` routes both
         // through one selection body); the difference is O(1) commitment
         // hashes per CHECKSIG instead of O(vin.len + vout.len).
-        .witness_v0 => if (ctx.segwitV0Precomputed()) |pre|
+        .witness_v0 => if (ctx.input_index >= ctx.spent_outputs.len)
+            return error.InputIndexOutOfRange
+        else if (ctx.segwitV0Precomputed()) |pre|
             try bitcointx.bip143.sighashWith(allocator, pre, ctx.tx, ctx.input_index, script_code, ctx.amountSats(), hash_type)
         else
             try bitcointx.bip143.sighash(allocator, ctx.tx, ctx.input_index, script_code, ctx.amountSats(), hash_type),
         // Tapscript CHECKSIG uses BIP340 Schnorr over the BIP341/342 sighash
         // (`tapscript.zig`), never this ECDSA path — `interpreter.zig`
         // dispatches `.tapscript` away from `checkEcdsaSig` entirely.
-        .tapscript => unreachable,
+        .tapscript => return error.WrongSigVersion, // also refused above, before the encoding checks
     };
 
     var sig_rs: [64]u8 = undefined;

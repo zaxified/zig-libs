@@ -47,7 +47,8 @@ pub const locktime_max_num_size: usize = 5;
 /// `require_minimal`: reject any non-minimal encoding (module doc comment).
 /// `max_size`: reject encodings longer than this many bytes.
 pub fn decode(bytes: []const u8, require_minimal: bool, max_size: usize) NumError!i64 {
-    if (bytes.len > max_size) return error.Overflow;
+    // More than 8 bytes cannot fit the u64 assembly below whatever the caller's cap.
+    if (bytes.len > max_size or bytes.len > 8) return error.Overflow;
     if (bytes.len == 0) return 0;
     if (require_minimal) {
         // The last byte, sign bit masked off, must be non-zero UNLESS a

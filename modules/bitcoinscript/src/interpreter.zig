@@ -921,6 +921,7 @@ fn execOpcode(state: *State, opcode: u8, instr_next: usize) EvalError!void {
             const same_kind = (locktime < threshold) == (tx_locktime < threshold);
             if (!same_kind) return error.UnsatisfiedLocktime;
             if (locktime > tx_locktime) return error.UnsatisfiedLocktime;
+            if (state.ctx.input_index >= state.ctx.tx.vin.len) return error.InputIndexOutOfRange;
             if (state.ctx.tx.vin[state.ctx.input_index].sequence == 0xffffffff) return error.UnsatisfiedLocktime;
         },
 
@@ -938,6 +939,7 @@ fn execOpcode(state: *State, opcode: u8, instr_next: usize) EvalError!void {
             if ((seq_num & disable_flag) != 0) return; // relative-locktime disabled by the argument: success, no further checks
 
             if (state.ctx.tx.version < 2) return error.UnsatisfiedLocktime;
+            if (state.ctx.input_index >= state.ctx.tx.vin.len) return error.InputIndexOutOfRange;
             const tx_seq: u32 = state.ctx.tx.vin[state.ctx.input_index].sequence;
             if ((tx_seq & (1 << 31)) != 0) return error.UnsatisfiedLocktime;
 
@@ -977,7 +979,7 @@ pub fn eval(
     sig_version: SigVersion,
     flags: ScriptFlags,
 ) EvalError!void {
-    std.debug.assert(sig_version != .tapscript); // use evalTapscript
+    if (sig_version == .tapscript) return error.WrongSigVersion; // use evalTapscript
     return evalCore(allocator, stack, script, ctx, sig_version, flags, null);
 }
 

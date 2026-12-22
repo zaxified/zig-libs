@@ -145,11 +145,10 @@ pub fn controlBlockValid(control_block: []const u8) bool {
 /// where `Q = lift_x(internal_key) + int(hash_TapTweak(internal_key ||
 /// merkle_root))*G`. All inputs are public; this is variable-time.
 ///
-/// Caller must have already checked `controlBlockValid` and
-/// `program_q.len == 32`.
+/// A `program_q` that is not 32 bytes or a structurally invalid
+/// `control_block` (`controlBlockValid`) returns `false`.
 pub fn verifyCommitment(program_q: []const u8, control_block: []const u8, script: []const u8) bool {
-    std.debug.assert(program_q.len == 32);
-    std.debug.assert(controlBlockValid(control_block));
+    if (program_q.len != 32 or !controlBlockValid(control_block)) return false;
 
     const leaf_version = control_block[0] & 0xfe;
     const p: [32]u8 = control_block[1..33].*;
@@ -304,7 +303,9 @@ pub fn sighashWith(
 /// tapscript signature that fails validation terminates the script
 /// immediately). Returns normally only on a successful verification.
 ///
-/// Caller guarantees `sig.len != 0` and `pubkey.len == 32`.
+/// A `pubkey` that is not 32 bytes is `error.SchnorrSig`; an empty `sig` is
+/// `error.SchnorrSigSize` (the interpreter handles the empty-signature case
+/// before calling).
 pub fn checkSchnorrSig(
     allocator: Allocator,
     sig: []const u8,
@@ -312,9 +313,7 @@ pub fn checkSchnorrSig(
     ctx: txctx.TxContext,
     exec: *const ExecData,
 ) SchnorrError!void {
-    std.debug.assert(pubkey.len == 32);
-    std.debug.assert(sig.len != 0);
-
+    if (pubkey.len != 32) return error.SchnorrSig;
     if (sig.len != 64 and sig.len != 65) return error.SchnorrSigSize;
     var hash_type: u8 = SIGHASH_DEFAULT;
     if (sig.len == 65) {
