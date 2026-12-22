@@ -52,6 +52,10 @@ pub const Fake = struct {
     /// The runs of repeatable files (Row.version is the run's id), and those not committed yet.
     runs: std.ArrayList(Row) = .empty,
     runs_pending: std.ArrayList(Row) = .empty,
+    /// The app_version the last run row was written with (null: NULL).
+    last_app: [16]u8 = undefined,
+    last_app_len: usize = 0,
+    last_app_null: bool = true,
     /// Every statement, as `<status> <text>`.
     log: std.ArrayList([]u8) = .empty,
     /// A statement that holds this text fails (XX000) and ends the transaction it is in.
@@ -348,11 +352,13 @@ pub const Fake = struct {
             return s.complete("INSERT 0 1");
         }
         if (std.mem.startsWith(u8, sql, "SELECT checksum FROM ") and std.mem.find(u8, sql, "_repeatable\"") != null) {
-            // the latest run of the name (the greatest id)
+            // the latest run of the name (the greatest id; `ASC` would be the first)
+            if (!s.has_rtable) return s.failure("42P01", "relation does not exist");
+            const asc = std.mem.find(u8, sql, " ASC ") != null;
             var best: ?Row = null;
             for (s.runs.items) |r| {
                 if (!eql(u8, r.component, s.param(0)) or !eql(u8, r.name, s.param(1))) continue;
-                if (best == null or r.version > best.?.version) best = r;
+                if (best == null or (if (asc) r.version < best.?.version else r.version > best.?.version)) best = r;
             }
             if (best) |b| return s.rows(1, &.{&.{b.checksum}});
             return s.rows(1, &.{});
@@ -360,6 +366,9 @@ pub const Fake = struct {
         if (std.mem.startsWith(u8, sql, ins_rep)) {
             if (!s.has_rtable) return s.failure("42P01", "relation does not exist");
             s.next_run += 1;
+            s.last_app_null = s.params.items[3] == null;
+            s.last_app_len = if (s.params.items[3]) |a| a.len else 0;
+            if (s.params.items[3]) |a| @memcpy(s.last_app[0..a.len], a);
             const row = try s.dupeRow(s.param(0), s.next_run, s.param(1), s.param(2), false);
             if (s.status == 'I') try s.runs.append(s.gpa, row) else try s.runs_pending.append(s.gpa, row);
             return s.complete("INSERT 0 1");
@@ -1172,4 +1181,42 @@ test "repeatable: a version number, a function or a kind that is not repeatable 
     const b = try Migration.parse(.{ .file = "R__b.sql" });
     try testing.expectError(error.NotConsecutive, pgmigrate.writeScript(&out.writer, &three, 3, .{ .repeatable = &.{ b, a } }));
     try testing.expectError(error.BadFileName, pgmigrate.writeScript(&out.writer, &three, 3, .{ .repeatable = three[0..1] }));
+}
+
+test "repeatable: a program that may not write is refused when only a repeatable file is due, the target never holds one back" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [128]u8 = undefined;
+    try testing.expectEqual(@as(u32, 3), try pgmigrate.apply(rig.c, &three, .{}, null));
+    rig.f.may_apply = false;
+    try testing.expectError(error.NotOwner, pgmigrate.apply(rig.c, &three, .{ .repeatable = &reps }, null));
+    try testing.expectEqualStrings("", runs(&rig, &buf));
+    rig.f.may_apply = true;
+    // the database is above the target: the versions stay, the repeatable files run all the same
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, .{ .target = 1, .repeatable = &reps }, null));
+    try testing.expectEqualStrings("functions,views", runs(&rig, &buf));
+}
+
+test "repeatable: the app version is written with the run, and NULL without one" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    _ = try pgmigrate.apply(rig.c, &three, .{ .repeatable = &reps }, null);
+    try testing.expect(rig.f.last_app_null);
+    var changed = reps;
+    changed[0].sql = "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'";
+    _ = try pgmigrate.apply(rig.c, &three, .{ .repeatable = &changed, .app_version = "7.1" }, null);
+    try testing.expect(!rig.f.last_app_null);
+    try testing.expectEqualStrings("7.1", rig.f.last_app[0..rig.f.last_app_len]);
+}
+
+test "code: a version that is the last one is committed" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [16]u32 = undefined;
+    try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, mixed[0..2], .{}, null));
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, rig.f.versions(&buf));
+    try testing.expectEqual(@as(u8, 'I'), rig.f.status);
 }

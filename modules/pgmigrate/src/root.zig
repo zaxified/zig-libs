@@ -1376,3 +1376,13 @@ test "checkOptions: 63 bytes of a name fit, 64 do not" {
     try t.expectError(error.BadOption, checkOptions(&.{ .component = &a64 }));
     try t.expectError(error.BadOption, checkOptions(&.{ .table = "" }));
 }
+
+test "Summer: several slices and a splat sum as the plain text" {
+    var s: Summer = .init();
+    var parts = [_][]const u8{ "ab", "c" };
+    try s.w.writeSplatAll(&parts, 3);
+    try s.w.writeAll("\r\nd");
+    var plain: Summer = .init();
+    try plain.w.writeAll("abccc\nd");
+    try std.testing.expectEqualStrings(&plain.finish(), &s.finish());
+}
