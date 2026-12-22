@@ -359,4 +359,45 @@ with tempfile.TemporaryDirectory() as tmp:
     claim("negative control: (385,515) is not what the checker says at (55,115)'s opposite", not near(at3(pat["b"], 385, 515), RED, 40))
     claim("negative control: the checker is not read as the gap pattern", not near(at3(pat["b"], 45, 105), (0, 150, 0), 40))
 
+    # ── annotations beyond links, and PDF/A-2 ────────────────────────────────────
+    # The example's `annots` page: a highlight over two lines, an underline, a strike-out and a text note, each
+    # with an appearance stream, the print flag and (level A) an Annot structure element. They must hold under
+    # every level of parts 3 and 2 and under PDF/UA-1.
+    ann = {}
+    for lv, flavours in (("b", ("3b",)), ("u", ("3u",)), ("a", ("3a", "ua1"))):
+        ann[lv] = os.path.join(tmp, "ann_%s.pdf" % lv)
+        subprocess.run([example, font, ann[lv], icc, lv, "no", "annots"], check=True)
+        for fl in flavours:
+            compliant(ann[lv], fl, "ua" if fl == "ua1" else fl)
+    for lv in ("b", "u", "a"):
+        two = os.path.join(tmp, "ann2_%s.pdf" % lv)
+        subprocess.run([example, font, two, icc, lv + "2", "no", "annots"], check=True)
+        compliant(two, "2" + lv, "2" + lv)
+        if lv == "a":
+            compliant(two, "ua1", "ua")
+            twod = open(two, "rb").read()
+            claim("part 2 says so in the XMP and carries no attachment", b"<pdfaid:part>2<" in twod and b"/AF" not in twod
+                  and b"/EmbeddedFiles" not in twod and b"/Filespec" not in twod)
+    plain2 = os.path.join(tmp, "p2.pdf")
+    subprocess.run([example, font, plain2, icc, "b2"], check=True)
+    compliant(plain2, "2b", "2b")
+    ad = open(ann["a"], "rb").read()
+    claim("the annotations are in the file: 4, each with /AP, QuadPoints on the three markups, one Annot element each",
+          ad.count(b"/Type /Annot /Subtype /Highlight") == 1 and ad.count(b"/Type /Annot /Subtype /Text") == 1
+          and ad.count(b"/QuadPoints [") == 3 and ad.count(b"/AP << /N ") == 4 and ad.count(b"/S /Annot /P ") == 4, ad.count(b"/AP << /N "))
+    for lv in ("b", "a"):
+        code, out, err = run("qpdf", "--check", "--warning-exit-0", ann[lv])
+        claim("qpdf finds no error in the annotated level %s file" % lv.upper(), code == 0 and "WARNING" not in out + err, out + err)
+    # negative controls: the validator must be able to say no to each thing the annotations must have
+    bd = open(ann["b"], "rb").read()
+    rejected("an annotation without /AP (3b)", patched(tmp, bd, "no AP", b"/AP << /N ", b"/Ax << /N ", bd.count(b"/AP << /N ")), "3b")
+    # a markup's appearance dictionary is kept, but the print flag of its annotations is taken away
+    rejected("an annotation without the print flag (3b)", patched(tmp, bd, "no print", b"/Subtype /Underline /F 4 ", b"/Subtype /Underline /F 0 "), "3b")
+    rejected("an annotation that is hidden (3b)", patched(tmp, bd, "hidden", b"/Subtype /StrikeOut /F 4 ", b"/Subtype /StrikeOut /F 6 "), "3b")
+    rejected("a part-3 file that claims part 2 (it holds an attachment)", patched(tmp, data, "part", b"<pdfaid:part>3<", b"<pdfaid:part>2<"), "2b")
+    # (a part-2 file without attachments is a valid part-3 file too, veraPDF says so: only 2b can refuse the claim)
+    rejected("a part-2 file that claims part 3 (2b)", patched(tmp, open(plain2, "rb").read(), "part", b"<pdfaid:part>2<", b"<pdfaid:part>3<"), "2b")
+    rejected("an annotation of a tagged file whose Annot element is no standard type (ua1)",
+             patched(tmp, ad, "annot type", b"/S /Annot ", b"/S /Annox ", 4), "ua1")
+
 sys.exit(1 if failed else 0)

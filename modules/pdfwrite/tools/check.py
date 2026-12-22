@@ -8,6 +8,7 @@
 The binary is the module's example, the font any TrueType or CFF (OpenType
 with `CFF `) one with Czech letters; the claim about `pdffonts` follows its kind. Exit status 0: every claim holds.
 """
+import json
 import os
 import re
 import subprocess
@@ -57,6 +58,36 @@ with tempfile.TemporaryDirectory() as tmp:
         claim("pdfinfo: " + s, s in info, info + err)
     code, urls, err = run("pdfinfo", "-url", pdf)
     claim("a link on each page", urls.count("https://example.org/") == 2, urls + err)
+
+    # annotations (the example's `annots` page, the third page): qpdf lists each with its kind, its
+    # appearance stream and the print flag; poppler's pdfinfo counts them as the document's pages
+    ann = os.path.join(tmp, "annots.pdf")
+    subprocess.run([example, font, ann, "-", "b", "no", "annots"], check=True)
+    code, out, err = run("qpdf", "--check", "--warning-exit-0", ann)
+    claim("qpdf finds no error in the file with annotations", code == 0 and "WARNING" not in out + err, out + err)
+    code, out, err = run("qpdf", "--json=latest", "--json-key=qpdf", ann)
+    objs = json.loads(out)["qpdf"][1] if code == 0 else {}
+    annots = [v["value"] for v in objs.values() if isinstance(v.get("value"), dict) and v["value"].get("/Type") == "/Annot" and v["value"]["/Subtype"] != "/Link"]
+    kinds = sorted(a["/Subtype"] for a in annots)
+    claim("qpdf: the file has a highlight, a note, a strike-out and an underline", kinds == ["/Highlight", "/StrikeOut", "/Text", "/Underline"], kinds)
+    claim("each has an appearance stream (/AP /N), the print flag and a rectangle",
+          all("/N" in a.get("/AP", {}) and a.get("/F", 0) & 4 for a in annots) and len(annots) == 4, annots)
+    hl = [a for a in annots if a["/Subtype"] == "/Highlight"]
+    claim("the highlight has one quadrilateral per line (8 numbers each), its comment in UTF-16 is read as text",
+          len(hl) == 1 and len(hl[0]["/QuadPoints"]) == 16 and hl[0]["/Contents"] == "u:Příliš žluťoučký kůň" and hl[0]["/T"] == "u:Ann", hl)
+    code, urls, err = run("pdftotext", "-f", "3", "-l", "3", ann, "-")
+    claim("pdftotext still reads the annotated page's text", "An underlined phrase" in urls, urls + err)
+    run("pdftoppm", "-r", "72", "-f", "3", "-l", "3", "-singlefile", ann, os.path.join(tmp, "ann"))
+    data = open(os.path.join(tmp, "ann.ppm"), "rb").read()
+    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    px = data[m.end():]
+    at = lambda x, y: tuple(px[(y * int(m[1]) + x) * 3:][:3])
+    # the highlight of the first line is yellow (multiply with 255 235 0) behind the text: a pixel between letters; the
+    # underline is green (0 160 0) one point above the line's bottom; the page elsewhere is white
+    claim("poppler draws the highlight's appearance (yellow under the first line)",
+          any(at(x, 96)[2] < 60 and at(x, 96)[0] > 200 for x in range(50, 200)), at(60, 96))
+    claim("poppler draws the underline's appearance (green)", any(at(x, y)[1] - at(x, y)[0] > 60 for x in range(50, 200) for y in (162, 163)), at(60, 162))
+    claim("poppler leaves the paper white elsewhere", at(450, 600) == (255, 255, 255), at(450, 600))
 
     # the same page drawn by two programs, compared where it matters
     run("pdftoppm", "-r", "72", "-f", "1", "-l", "1", "-singlefile", pdf, os.path.join(tmp, "poppler"))

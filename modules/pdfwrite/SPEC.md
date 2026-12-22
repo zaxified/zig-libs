@@ -6,9 +6,9 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1020/1040, 20 eq) · src 79b32fb8379cbbe9
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1086/1106, 20 eq) · src 07291ac92623c428
 
-**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging, PNG input and annotation calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole; every annotation that is not a link has the print flag and an appearance that is a form) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -48,7 +48,7 @@ PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's R
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
 no alpha or luminosity masks, no sweep gradients or uncoloured patterns,
-no kerning (gopdf, fpdf2, pdfkit), no annotations beyond links, no colour fonts, no PDF/A-1 and -2 (krilla, printpdf). **Where we
+no kerning (gopdf, fpdf2, pdfkit), no free-text box annotation, no colour fonts, no PDF/A-1 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
 ## What this module is, and what it is not
@@ -58,7 +58,7 @@ any viewer and printer takes. It knows the width of text (the font says so) and 
 about layout.
 
 **Not here:** line breaking, tables, pagination, shaping (ligatures, marks, right-to-left),
-kerning, reading or changing PDF files, encryption, forms, PDF/A-1 and -2 (see Backlog). Tagged PDF is here, opt-in.
+kerning, reading or changing PDF files, encryption, forms, PDF/A-1 (see Backlog). Tagged PDF is here, opt-in.
 
 ## Design decisions
 
@@ -261,6 +261,43 @@ fill with it.
   fill: Backlog), shading patterns (`PatternType 2`), strokes and text filled with a pattern, patterns inside patterns,
   text in a cell, a cell's own `/Group` for transparency (the page's default is what veraPDF accepted).
 
+## Annotations beyond links and PDF/A-2 (done 2026-12-22)
+
+**Annotations.** `Page.note(at, icon, AnnotSpec)` is a `/Text` annotation (ISO 32000-1 12.5.6.4), a 20 point icon whose top left
+corner is `at`; `Page.markup(kind, rects, AnnotSpec)` is `/Highlight`, `/Underline` or `/StrikeOut` (12.5.6.10) over one rectangle
+a line of text. Decisions:
+- **Appearance stream for each** (`/AP << /N form >>`): PDF/A needs one for every annotation that is not a link (ISO 19005-2 and -3
+  6.3.3), and the Form XObject is written before the annotation so its number is the smaller one. A note's is a coloured square
+  with three lines; a highlight's is its rectangles filled with the colour under `/BM /Multiply` (its own `/Resources`, so the
+  text shows through); an underline's and a strike-out's is a one point line at one point above the rectangle's bottom or at
+  its middle. The `/BBox` is the annotation's `/Rect`, so no matrix is needed.
+- **Flags.** `/F 4` (print) for a markup, `/F 28` (print, no zoom, no rotate) for a note (6.3.2: print set, hidden, invisible and
+  no-view clear; veraPDF accepts both at 3b, 3u, 3a and 2b, 2u, 2a).
+- **`/QuadPoints` order.** One quadrilateral per rectangle in the order top left, top right, bottom left, bottom right
+  (`x1 y1 x2 y2 x3 y3 x4 y4`), which is what Acrobat, poppler, pdf.js and the others read, not the counterclockwise order the text
+  of ISO 32000-1 12.5.6.10 says (a known error of the standard, see the implementation notes of every viewer). `/Rect` is the
+  union of the rectangles. Tested by hand-written dictionaries.
+- **Texts.** `/Contents` and `/T` (author) are PDF text strings: ASCII as it is, anything else as UTF-16BE with a byte order mark
+  (the module's `writeString`); `/M` is a date. Not UTF-8 is `InvalidUtf8`, a date that is none `BadNumber`.
+- **Colour.** `/C` and the appearance are DeviceRGB (a PDF/A file has its output intent for it); defaults yellow for a note and a
+  highlight, green for an underline, red for a strike-out.
+- **Tagging** (ISO 32000-1 14.8.4.4, ISO 14289-1 7.18.1). A new structure type `Role.annot` (`/S /Annot`); in a tagged document an
+  annotation of this kind is a kid of the open `annot` element exactly as a link is of its `link` one (`/StructParent`, an `/OBJR`
+  kid, a parent tree entry; `Untagged` with none open). `/Contents` is `AnnotSpec.contents`, else the element's `alt`; with
+  `PdfA.pdfua` an annotation with neither is `MissingAlt` (7.18.1). The element holds no marked content of its own (the annotation
+  is the content), so it may be empty.
+- **Refused:** no rectangle, or one whose width or height is not above zero: new error `BadAnnotation`; numbers beyond ±1e9 or not
+  numbers `BadNumber`; in a pattern's cell `BadPattern`. A refused call leaves the page as it was.
+- **Left out:** the free-text box (Backlog), popups and replies, `/IRT`, `/CA` opacity of an annotation, `/RC` rich text, and a
+  separate icon picture for each `NoteIcon` (the name is written, the picture is one).
+
+**PDF/A-2.** `PdfA.part` (`.three` default, `.two`) changes `pdfaid:part` and one rule: **part 2 has no attachments**. ISO 19005-2
+6.8 allows an embedded file only if it is itself PDF/A (ISO 19005-1 or -2 conforming), which the module cannot prove of the bytes
+it is given, and the `AF` array and `AFRelationship` are part 3's; so `Document.attach` under part 2 is `BadAttachment` and leaves
+the document as it was. Everything else the module writes (embedded fonts with `ToUnicode`, the output intent, XMP with the
+extension schemas, transparency, tagged structure, the identifier) is valid in both parts, and levels B, U and A of part 2 have the
+rules the same module checks for part 3. The default (`.three`) output is byte for byte what it was.
+
 ## Tagged PDF and PDF/A-3 levels U and A (done 2026-12-22)
 
 `Options.tagged` makes a tagged PDF (ISO 32000-1 14.7-14.8) for screen readers; `PdfA.conformance`
@@ -443,12 +480,25 @@ look at the dictionary's keys: see "Tiling patterns").
 
 **Anchor grade:** class B · oracle MIXED
 
-The PDF/A-3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
+Annotations and PDF/A-2 (2026-12-22): `tools/verapdf_check.py` makes the example's `annots` page (a highlight over two lines, an
+underline, a strike-out, a text note; level A with an `Annot` element each) and asks veraPDF 1.30.4 for PDF/A-3b, 3u, 3a, 2b, 2u, 2a
+and PDF/UA-1 (all compliant, with DejaVu Sans and with Inter's CFF), plus a plain page as 2b. Negative controls: an annotation
+whose `/AP` key is renamed (ISO 19005-3 6.3.3), one without the print flag and one hidden (6.3.2), a part-3 file with its
+attachment that claims part 2 (ISO 19005-2 6.8, 2b only: with the attachment left out veraPDF takes a part-2 file as
+part 3 as well, so the part-2 file claiming part 3 is refused by 2b only), and an `Annot` element renamed to a type that is not
+standard (PDF/UA-1 7.1, 7.18.1). `tools/check.py` asks qpdf for the four annotations of the page (kind, `/AP /N`, flag
+4, the highlight's 16 `/QuadPoints` numbers, `/Contents` and `/T` as text) and poppler for the page's text and for the pixels
+of the highlight (yellow under the first line) and of the underline (green, one point above its rectangle's bottom).
+
+The PDF/A-2 and -3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
 validator, run as a foreign program by `tools/verapdf_check.py`) and poppler.
 
 ## Verification
 
-`scripts/modtest pdfwrite`: every drawing call's operators, the font's dictionaries, the character
+`scripts/modtest pdfwrite`: (`src/annot_tests.zig`: a note's and every markup's dictionary and appearance stream worked out by hand,
+the `/QuadPoints` order and union, UTF-16BE text, the refusals (`BadAnnotation`, `BadNumber`, `InvalidUtf8`, `BadPattern`,
+`Untagged`, `MissingAlt`) leaving the page as it was, a tagged document's `Annot` element and parent tree, `pdfaid:part` 2 at
+levels B, U and A with no `AF`, and the attachment refused under part 2 only.) every drawing call's operators, the font's dictionaries, the character
 map's blocks, strings and dates, the tree of bookmarks, images and JPEG headers with every
 truncation, numbers, refusals (the document stays as it was), equal bytes for equal calls, every allocation failing, a writer
 out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up among them, the document read back; a third
@@ -546,6 +596,23 @@ build two mutants were fixed by hand: the fixed pass table is turned into a runt
 `comptime` table cannot hold a runtime switch), and a mutant of the one-pass table avoids a dangling pointer to a
 temporary. The table is the campaign's `verdicts.tsv`.
 
+**Mutation 2026-12-22 (delta: annotations beyond links and PDF/A-2, 66/66, 0 equivalent).** The new code of `root.zig`: `Page.note`
+(the number check, default colour, appearance content, two icon names, the rectangle from the top left, the flag bits),
+`Page.markup` (the empty list, `checkRect`, each bound of the area test, the three default colours, the corner and the
+union of the rectangles, the highlight's gs name, rectangle and size, the underline's and strike-out's line height and end
+point, the stroke colour, the corner order of `/QuadPoints` (two swaps), the flags, the resources of a highlight),
+`addAnnot` (tile, the rectangle check, each UTF-8 check, the date, the tagged branch and its `Annot` lookup, the contents
+fallback, both parts of the PDF/UA text rule, the colour divisor and channels, each optional entry, the structure key, the
+`extra` entries, the page list, the `OBJR` kid and the parent tree entry), `attach`'s part-2 refusal, the `pdfaid:part`
+digit for both parts, `openRole`, the `Annot` role name. 10 survivors on the first run, each killed by a new test
+(`annot_tests.zig`): a place whose rectangle is in range but whose own number is not and the reverse, a second rectangle
+that is not a number (the union's `@min` ignores it), a rectangle with a height of zero, the strike-out and the other
+default colours, the name of the last icon, an invalid UTF-8 text (it would have failed in `writeString`, but after the
+appearance stream was written: the new test compares the file with the one made without the refused calls), PDF/A
+without a PDF/UA claim taking an annotation with no text, and the parent tree's entries. Nothing equivalent was argued. The
+table is the campaign's `verdicts.tsv`; one rebuild of the schemata (the first of the two builds had the tests of the
+first run).
+
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
 
@@ -594,12 +661,16 @@ meets soonest):
 - **The sweep gradient** (krilla; angular, a `ShadingType 1` function shading, or a mesh): today "Not done" under shadings.
   Effort M.
 - ~~**Page labels** (`/PageLabels`)~~ — done 2026-12-22 (same section).
-- **Annotations beyond links** (notes, highlights, underlines; krilla, pdfkit, fpdf2, libharu): PDF/A needs an appearance
-  stream for each, so it is not just a dictionary. Effort M.
+- ~~**Annotations beyond links** (notes, highlights, underlines; krilla, pdfkit, fpdf2, libharu)~~ — done 2026-12-22 (see
+  "Annotations beyond links and PDF/A-2"). Left out: the **free-text box** (`/FreeText`: its appearance must draw text, which
+  needs the font's object numbers that only `finish` knows, and a `/DA` string with a font of an `AcroForm`; effort M),
+  and the popup, line, square, circle, ink, stamp and file-attachment annotations (nobody asked). Effort S each.
 - **Colour fonts** (COLR/CPAL, SVG and bitmap glyphs; krilla): needs `fontsubset` to keep and read the tables and
   the writer to paint the glyphs as XObjects or Type 3. Effort L; reopen with a consumer that shows emoji.
-- PDF/A-1 and PDF/A-2 (parts 1 and 2 of ISO 19005; 3b, 3u and 3a are made). krilla writes A-1 to A-4, printpdf A-1b and
-  A-2b; A-1 forbids transparency and attachments (opacity exists now). PDF/A-4 needs PDF 2.0: not planned.
+- ~~PDF/A-2 (b, u, a)~~ — done 2026-12-22 (same section). PDF/A-1 (part 1 of ISO 19005): **not planned while the module writes
+  transparency** (opacity, blend modes, soft-masked images with alpha, `ca`/`CA`/`BM` in `/ExtGState`: ISO 19005-1 6.4 forbids
+  all of it), and it has no level U; it would need a mode that refuses every call that makes transparency, and a soft-mask-free
+  image path. krilla writes A-1 to A-4, printpdf A-1b and A-2b. PDF/A-4 needs PDF 2.0: not planned.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS` (gopdf, fpdf2 with shaping, pdfkit via fontkit have it; krilla's
   README does not mention kerning or shaping).
 - ~~PDF/A-3 level U and A~~ — done 2026-12-22 (see "Tagged PDF and PDF/A-3 levels U and A").
