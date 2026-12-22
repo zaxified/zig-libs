@@ -178,5 +178,7 @@ test "the holder of the lock: the columns of the question become the texts, cut 
     try testing.expect(!pgmigrate.Holder.fromColumns(&.{ null, "x", "", "", "", "" }).found());
     try testing.expect(!pgmigrate.Holder.fromColumns(&.{ "-1", "x", "", "", "", "" }).found());
     try testing.expect(!pgmigrate.Holder.fromColumns(&.{ "5", "x" }).found());
+    try testing.expect(!pgmigrate.Holder.fromColumns(&.{ "5", "x", "", "", "" }).found());
+    try testing.expect(pgmigrate.Holder.fromColumns(&.{ "5", "x", "", "", "", "" }).found());
     try testing.expect((pgmigrate.Holder{}).pid == 0);
 }

@@ -372,6 +372,11 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     {
         const c = try x.fresh("ended");
         defer c.close();
+        // Both connect BEFORE the one that will hold the lock, so that their backends come first in
+        // pg_stat_activity: a query that took the first row it saw would take one of these.
+        const elsewhere = try x.fresh("elsewhere");
+        defer elsewhere.close();
+        const wc = try connect(gpa, io, server.port, "ended", "postgres");
         const slow = four("CREATE TABLE d (id int); SELECT pg_sleep(60)");
         var r: Runner = .{ .port = server.port, .gpa = gpa, .io = io, .db = "ended", .migrations = &slow };
         const t = try std.Thread.spawn(.{}, Runner.run, .{&r});
@@ -384,10 +389,7 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         var kb: [24]u8 = undefined;
         var lock_sql: [64]u8 = undefined;
         const take = std.mem.print(&lock_sql, "SELECT pg_advisory_lock({s})", .{std.mem.print(&kb, "{d}", .{pgmigrate.lockKey(.{})}) catch unreachable}) catch unreachable;
-        const elsewhere = try x.fresh("elsewhere");
-        defer elsewhere.close();
         try exec(elsewhere, take);
-        const wc = try connect(gpa, io, server.port, "ended", "postgres");
         var waiter: Waiter = .{ .c = wc, .sql = take };
         const wt = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
         for (0..100) |_| {
