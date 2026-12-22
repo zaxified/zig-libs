@@ -2384,7 +2384,8 @@ pub const Page = struct {
     fn shape(p: *Page, kind: enum { square, circle }, r: Rect, style: ShapeStyle, spec: AnnotSpec) Error!void {
         try checkRect(r);
         try checkShapeStyle(style);
-        if (!(r.w > 0 and r.h > 0) or !(style.width * 2 < @min(r.w, r.h))) return error.BadAnnotation;
+        // the outline above 0 and inside the box: a box with no area or a negative side fails this too
+        if (!(style.width * 2 < @min(r.w, r.h))) return error.BadAnnotation;
         const hw = style.width / 2;
         const x = r.x + hw;
         const y = p.size.h - r.y - r.h + hw;

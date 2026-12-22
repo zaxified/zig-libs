@@ -62,6 +62,12 @@ test "a free text: dictionary, DA with the font's resource name, appearance that
     defer testing.allocator.free(ap);
     // background, frame inside the box, clip inside the frame, then the text
     try testing.expect(std.mem.startsWith(u8, ap, "q\n1 g 10 50 100 40 re f\n0 0 1 RG 2 w 11 51 98 38 re S\n12 52 96 36 re W n\n1 0 0 rg BT /F0 12 Tf "));
+    // the origin: the box's left plus the frame plus 2, its top minus the same minus the ascent
+    const info = d.fontInfo(font);
+    const asc = @as(f64, @floatFromInt(info.ascent)) * 12 / @as(f64, @floatFromInt(info.units_per_em));
+    var org = std.mem.tokenizeScalar(u8, ap[std.mem.find(u8, ap, "Tf ").? + 3 ..], ' ');
+    try testing.expectApproxEqAbs(@as(f64, 14), try std.fmt.parseFloat(f64, org.next().?), 1e-3);
+    try testing.expectApproxEqAbs(90 - 4 - asc, try std.fmt.parseFloat(f64, org.next().?), 1e-3);
     try testing.expect(has(ap, "Td\n<00010002> Tj\n0 -"));
     try testing.expect(has(ap, " Td <00030001> Tj\nET\nQ\n"));
     // the blank line only moves down: three lines, two moves of one lead
@@ -142,20 +148,21 @@ test "a free text that cannot be made is refused; the file is the one made witho
             const r: pdf.Rect = .{ .x = 1, .y = 1, .w = 50, .h = 20 };
             const s: pdf.FreeTextStyle = .{ .font = font, .size = 10 };
             try testing.expectError(error.BadAnnotation, p.freeText(r, "", s, .{}));
-            try testing.expectError(error.BadAnnotation, p.freeText(r, "A", .{ .font = font, .size = 0 }, .{}));
-            try testing.expectError(error.BadAnnotation, p.freeText(r, "A", .{ .font = font, .size = -1 }, .{}));
-            try testing.expectError(error.BadNumber, p.freeText(r, "A", .{ .font = font, .size = std.math.nan(f64) }, .{}));
-            try testing.expectError(error.BadAnnotation, p.freeText(r, "A", .{ .font = @fromBackingInt(1), .size = 10 }, .{}));
-            try testing.expectError(error.BadAnnotation, p.freeText(.{ .x = 1, .y = 1, .w = 0, .h = 5 }, "A", s, .{}));
-            try testing.expectError(error.BadAnnotation, p.freeText(.{ .x = 1, .y = 1, .w = 5, .h = -1 }, "A", s, .{}));
-            try testing.expectError(error.BadNumber, p.freeText(.{ .x = 2e9, .y = 1, .w = 5, .h = 5 }, "A", s, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = font, .size = 0 }, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = font, .size = -1 }, .{}));
+            try testing.expectError(error.BadNumber, p.freeText(r, "x", .{ .font = font, .size = std.math.nan(f64) }, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = @fromBackingInt(1), .size = 10 }, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(.{ .x = 1, .y = 1, .w = 0, .h = 5 }, "x", s, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(.{ .x = 1, .y = 1, .w = 5, .h = -1 }, "x", s, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(.{ .x = 1, .y = 1, .w = 5, .h = 0 }, "x", s, .{}));
+            try testing.expectError(error.BadNumber, p.freeText(.{ .x = 2e9, .y = 1, .w = 5, .h = 5 }, "x", s, .{}));
             // the frame: above 0, under half the shorter side
-            try testing.expectError(error.BadAnnotation, p.freeText(r, "A", .{ .font = font, .size = 10, .border = .black, .border_width = 0 }, .{}));
-            try testing.expectError(error.BadAnnotation, p.freeText(r, "A", .{ .font = font, .size = 10, .border = .black, .border_width = 10 }, .{}));
-            try testing.expectError(error.BadNumber, p.freeText(r, "A", .{ .font = font, .size = 10, .border = .black, .border_width = std.math.inf(f64) }, .{}));
-            try testing.expectError(error.InvalidUtf8, p.freeText(r, "A\xff", s, .{}));
-            try testing.expectError(error.InvalidUtf8, p.freeText(r, "A", s, .{ .author = "\xc3" }));
-            try testing.expectError(error.BadNumber, p.freeText(r, "A", s, .{ .modified = .{ .year = 2026, .month = 13, .day = 1 } }));
+            try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = font, .size = 10, .border = .black, .border_width = 0 }, .{}));
+            try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = font, .size = 10, .border = .black, .border_width = 10 }, .{}));
+            try testing.expectError(error.BadNumber, p.freeText(r, "x", .{ .font = font, .size = 10, .border = .black, .border_width = std.math.inf(f64) }, .{}));
+            try testing.expectError(error.InvalidUtf8, p.freeText(r, "x\nB\xff", s, .{}));
+            try testing.expectError(error.InvalidUtf8, p.freeText(r, "x", s, .{ .author = "\xc3" }));
+            try testing.expectError(error.BadNumber, p.freeText(r, "x", s, .{ .modified = .{ .year = 2026, .month = 13, .day = 1 } }));
         }
         try p.freeText(.{ .x = 5, .y = 5, .w = 80, .h = 30 }, "AB", .{ .font = font, .size = 12 }, .{});
         try p.end();
@@ -224,6 +231,10 @@ test "a tile holds no free text" {
     try testing.expectError(error.BadPattern, tile.page.annotSquare(r, .{}, .{}));
     try testing.expectError(error.BadPattern, tile.page.annotCircle(r, .{}, .{}));
     try testing.expectError(error.BadPattern, tile.page.annotLine(.{ .x = 0, .y = 0 }, .{ .x = 4, .y = 4 }, .{}, .{}));
+    // nothing of the refused free text was kept: no font is written, no form in the catalog
+    try d.finish();
+    try testing.expect(!has(out.written(), "/Type0"));
+    try testing.expect(!has(out.written(), "/AcroForm"));
 }
 
 test "tagged: a free text is a kid of its Annot element and needs no alt of its own" {
@@ -340,13 +351,11 @@ test "the circle's curve passes through the four points of its box" {
     defer f.deinit(testing.allocator);
     const ci = try f.stream(testing.allocator, 6);
     defer testing.allocator.free(ci);
-    // centre (20, 90), radii 19 and 9: right, top, left, bottom
-    try testing.expect(std.mem.startsWith(u8, ci, "0 G 2 w 39 90 m "));
-    try testing.expect(has(ci, " 39 90 m "));
-    try testing.expect(has(ci, " 20 99 c "));
-    try testing.expect(has(ci, " 1 90 c "));
-    try testing.expect(has(ci, " 20 81 c "));
-    try testing.expect(has(ci, " 39 90 c h S"));
+    // centre (20, 90), radii 19 and 9, control distance 0.5523 of them: right, top, left, bottom
+    try testing.expectEqualStrings(
+        "0 G 2 w 39 90 m 39 94.9706 30.4934 99 20 99 c 9.5066 99 1 94.9706 1 90 c 1 85.0294 9.5066 81 20 81 c 30.4934 81 39 85.0294 39 90 c h S\n",
+        ci,
+    );
 }
 
 test "a shape that cannot be made is refused; the file is the one made without the call" {
@@ -397,4 +406,80 @@ test "a line may be horizontal or vertical: its rectangle still has an area" {
     const f: File = try .read(testing.allocator, out.written());
     defer f.deinit(testing.allocator);
     try testing.expect(has(f.object(7), "/Rect [9.5 79.5 60.5 80.5 ]"));
+}
+
+test "a dash may have a zero part but not both, nor a sum under a thousandth" {
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
+    defer d.deinit();
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    const a: pdf.Point = .{ .x = 0, .y = 0 };
+    const b: pdf.Point = .{ .x = 9, .y = 9 };
+    try p.annotLine(a, b, .{ .dash = .{ 0, 3 } }, .{});
+    try p.annotLine(a, b, .{ .dash = .{ 3, 0 } }, .{});
+    try p.annotLine(a, b, .{ .dash = .{ 0.001, 0 } }, .{});
+    try testing.expectError(error.BadAnnotation, p.annotLine(a, b, .{ .dash = .{ 0.0004, 0.0004 } }, .{}));
+    try testing.expectError(error.BadAnnotation, p.annotLine(a, b, .{ .dash = .{ 0, 0 } }, .{}));
+    try testing.expectError(error.BadAnnotation, p.annotLine(a, b, .{ .dash = .{ -0.5, 3 } }, .{}));
+    try testing.expectError(error.BadAnnotation, p.annotLine(a, b, .{ .dash = .{ 3, -0.5 } }, .{}));
+    try p.end();
+    try d.finish();
+}
+
+test "with a title the AcroForm is closed before what follows it in the catalog" {
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false, .title = "T" });
+    defer d.deinit();
+    const font = try d.addFont(t.fixture, 0);
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    try p.freeText(.{ .x = 1, .y = 1, .w = 50, .h = 20 }, "A", .{ .font = font, .size = 10 }, .{});
+    try p.end();
+    try d.finish();
+    const f: File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    const font_id = try f.ref(3, "/F0 ");
+    var want: [160]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.mem.print(&want, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR << /Font << /F0 {d} 0 R >> >> >> /ViewerPreferences << /DisplayDocTitle true >> >>", .{font_id}),
+        f.object(1),
+    );
+}
+
+/// The fixture with the line metrics of its `hhea` table set to nothing.
+fn withoutLineMetrics(gpa: std.mem.Allocator) ![]u8 {
+    const bytes = try gpa.dupe(u8, t.fixture);
+    const tables = std.mem.readInt(u16, bytes[4..6], .big);
+    for (0..tables) |i| {
+        const rec = bytes[12 + 16 * i ..][0..16];
+        if (!std.mem.eql(u8, rec[0..4], "hhea")) continue;
+        const at = std.mem.readInt(u32, rec[8..12], .big);
+        @memset(bytes[at + 4 .. at + 10], 0); // ascender, descender, line gap
+        return bytes;
+    }
+    return error.NoHhea;
+}
+
+test "a font without line metrics gets lines 1.2 times its size apart" {
+    const bytes = try withoutLineMetrics(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
+    defer d.deinit();
+    const font = try d.addFont(bytes, 0);
+    try testing.expectEqual(@as(i16, 0), d.fontInfo(font).ascent);
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    try p.freeText(.{ .x = 0, .y = 0, .w = 100, .h = 90 }, "A\nA", .{ .font = font, .size = 20 }, .{});
+    try p.end();
+    try d.finish();
+    const f: File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    const ap = try f.stream(testing.allocator, 6);
+    defer testing.allocator.free(ap);
+    try testing.expect(has(ap, "Tj\n0 -24 Td "));
 }
