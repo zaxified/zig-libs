@@ -55,8 +55,8 @@ digits), regular expressions as PostgreSQL's ARE with leftmost-longest matching 
 `TIMESTAMPTZ` is not zone-aware by default), the server's order of evaluation, its errors as SQLSTATE-shaped errors, the
 text `pg_get_expr` prints read back. Against PGlite: native Zig with no JavaScript or WebAssembly runtime, and a rule
 compiled once and computed per record without a database session *(inferred: PGlite's per-query cost not measured)*. ·
-**Where we are behind** (the open Backlog items G2, G6, G7; G1, G3, G4, G5 and the S–M part of G2 done 2026-12-22):
-exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `log`), JSON and arrays. **Where we stay out
+**Where we are behind** (the open Backlog items G2, G7; G1, G3, G4, G5, G6 and the S–M part of G2 done 2026-12-22):
+exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `log`), arrays, and of JSON the functions beyond the operators (G6). **Where we stay out
 on purpose:** floats, volatile functions, locale-dependent formatting, other engines' dialects, embedding the server
 (the end of "What is deliberately not done").
 
@@ -283,6 +283,42 @@ rule the client cannot compute is simply not checked early.
   server in another locale answers differently, as for everything else in this module's text. A syntax error of a
   number template (42601 on the server) is `InvalidText` and comes when the call runs, since the server does not
   fail a NULL argument; a literal of no type as the value of `to_char` is `Unsupported`.
+- **JSON (G6):** `jsonb.zig` ports the server's code function by function: the lexer and the recursive descent
+  parser of `jsonapi.c` (whitespace is blank, tab, newline and carriage return only; a number is
+  `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?` and letters or digits after it make the token no number; the
+  keywords are exact; a control character below 0x20 in a string is an error; the escapes `\" \\ \/ \b \f \n \r \t
+  \uXXXX`). A `jsonb` and the accessors of `json` de-escape the strings (a surrogate pair is joined, a lone surrogate is
+  22P02, `\u0000` is 22P05, both `InvalidText`); `json_in` only checks the escapes, so `'"\u0000"'::json` is a value. A
+  number of a `jsonb` is read by `numeric_in` (the module's `numeric`: an exponent past 1000 is `Unsupported`, past
+  `integer` `OutOfRange`) and printed as `numeric` prints it (`1.0E+2` is `100`, `-0.0` is `0.0`). An object keeps one
+  of equal keys, the last, and sorts them by length, then bytes (`uniqueifyJsonbObject`); the text is the server's
+  (`{"a": 1, "b": [1, 2]}`, `escape_json`: the six short escapes, `\u00XX` below a blank, everything else as is). A
+  `json` value is its text as written. The order (`compareJsonbContainers`): null < string < number < boolean < array <
+  object; arrays and objects compare their counts first, then their members in order (objects key, then value); a
+  scalar at the top is a "raw scalar" array of one element, so it sorts below an array unless that array is empty
+  (`'1' > '[]'`) and below an object. Two different strings (values or keys) are ordered by the database's collation
+  (`varstr_cmp`): such an order is `Unsupported` while computing, while equality is by bytes and always answered (`=`,
+  `<>`, `IN`, `IS DISTINCT FROM`, `NULLIF`). `@>`/`<@` is `JsonbDeepContains` with the top-level rules (an object only
+  in an object, a raw scalar only in a raw scalar, an array contains a scalar it holds); `?`, `?|`, `?&` test the keys of
+  an object or the strings of an array or of a raw scalar (`?|`/`?&` skip a NULL key; `?| '{}'` is false, `?& '{}'`
+  true). `->` takes a key (`text`) or an index (`integer`, `smallint`; not `bigint`, 42883), negative from the end; a raw
+  scalar answers index 0 and -1 with itself (`jsonb` only). `#>`/`#>>` take a `text[]` literal (`'{a,1}'`, also
+  `'{a,1}'::text[]` as `pg_get_expr` prints it) or `ARRAY[…]` of texts; an index is read by `strtoint` (blanks before
+  it, a sign; past `integer` or `INT_MIN` leads nowhere), a NULL element gives NULL, an empty path the value itself
+  (`#>>` of a scalar its text, of `null` NULL). The accessors of `json` (`get_worker`) parse the whole text first,
+  de-escaping, so an escape error anywhere is theirs too; they return the text as written, follow every one of equal
+  keys and keep the last that reaches the end of the path, and for an empty path a scalar keeps the blanks before it.
+  `->>`/`#>>` give a string de-escaped and JSON's `null` as NULL. `IS JSON` reads a `text` (a literal of no type is one)
+  or a `json` as `json_validate` does (de-escaping only for `WITH UNIQUE KEYS`, whose duplicate keys are searched in
+  every object), a `jsonb` is valid with unique keys by itself; any other type is 42804. Types as the server resolves
+  them: a literal of no type before `->` is ambiguous (42725, `json` and `jsonb` both have it), and so are two literals
+  around `@>`; `jsonb || unknown` is the `jsonb` concatenation, `jsonb || text` and `json || unknown` the text one;
+  `json` has no `=` (42883). Casts: `text`/`json` to `jsonb` and back, `jsonb` to `json`. **Refused (`Unsupported`):**
+  an order decided by two strings (above), `jsonb || jsonb` (and with a literal), casts of `jsonb` to a number or a
+  boolean (the server's casts of a scalar), nesting deeper than `jsonb.max_depth` = 1000 (the server's limit is its
+  stack, 54001), a path or key list of several dimensions, with bounds or with a backslash outside quotes, and a path
+  that is a column (the module has no array values). 22030 and 22032 come only from the constructors `JSON()`,
+  `JSON_OBJECT` … `WITH UNIQUE KEYS`, which the module does not have.
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -298,7 +334,8 @@ bytes of text. Past them it is `Unsupported`.
 
 `max_depth` = 250 levels of nesting, also for a chain of one operator (`1+1+…`): `TooDeep`. A
 `numeric` value or literal beyond 10^1000 in exponent form, with more than 16383 places or more
-than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc` clamp their scale as PostgreSQL 17 does (16 and older stop at
+than 100,000 digits (what `decimal` reads) is `Unsupported`. A `jsonb` or `json` text nested deeper than 1000 arrays
+or objects is `Unsupported`. `round` and `trunc` clamp their scale as PostgreSQL 17 does (16 and older stop at
 2000).
 
 ## Anchoring
@@ -377,6 +414,20 @@ folded by the planner inside an unreachable `CASE` arm must be marked as one. Th
 answers. Compared, not committed, the same day: seed 11 in Europe/Prague and seed 14 in Australia/Lord_Howe, 3,000
 expressions each (20,264 and 20,273 vectors), no difference.
 
+With `jsonb` and `json` (Backlog G6), 2026-12-22, against 17.12: about 230 hand-picked expressions (the canonical text
+of keys that repeat, also through an escape, and of nested and empty containers; numbers with exponents, `-0.0`, more
+digits than a double; escapes, surrogate pairs, `\u0000`, control characters; every input error of the lexer; `json`
+kept as written; every operator over both types with keys, indexes from both ends, the raw scalar, paths with blanks,
+signs, NULL and `INT_MIN`; the duplicate keys of a `json` path; containment of nested arrays and objects; `?|`/`?&` over
+`'{}'` and NULL keys; `IS JSON` with every kind and `WITH`/`WITHOUT UNIQUE`; the order of kinds and of the raw scalar;
+the type errors 42725, 42883, 42804) over two new columns `jb jsonb` and `js json` with six values each, and random JSON
+texts (nesting, duplicate and escaped keys, escaped strings, big and exponent numbers, empty containers) through the
+operators, functions, comparisons and `CASE` in the grammar. A value with a line break or a tab is left out (a vector
+is one line). The harness accepts the module's `Unsupported` for an order of `jsonb` (the collation's strings); every
+other answer is exact. The committed file holds 14,215 answers. Compared, not committed, the same day: seed 11 in
+Europe/Prague and seed 14 in Australia/Lord_Howe, 3,000 expressions each (18,863 and 18,877 vectors), no difference.
+The unit tests (`jsonb_test.zig`, about 280 expressions) were run against the same server as they stand.
+
 **Anchor grade:** class B · oracle EXTERNAL
 
 ## Verification
@@ -421,6 +472,15 @@ numbers, `to_number`, `to_date` and `to_timestamp` over templates made of the pa
 (`L`, `TM` and `TZ` among them, to reach the refusals) and inputs that mostly fit; the token list has the names and a few
 templates. Label `formatting` must be reached. Driver verdict on the final code: 2 x 100,000 runs, clean, about 9 s each
 (ReleaseSafe), 7,086 expressions with the formatting functions in the second.
+
+**Fuzz 2026-12-22 (JSON).** The grammar also builds `jsonb` values (the column `j`, literals from a list of nested,
+escaped, duplicate-key, big-number, empty and invalid texts, `json` cast, a text cast) through `->`, `#>`, `->>`,
+`#>>`, `?`, `?|`, `?&`, `@>`, `<@`, the comparisons, `IS [NOT] JSON` with kinds and unique keys, `jsonb_typeof`,
+`json_typeof` and the accessors of the `json` column `js`; the record has values of both, invalid ones among them, and
+the token list has the operators and the names. Label `json` must be reached; a value of the new types must read back
+from its text. The nesting bound is a unit test (1000 levels read, 1001 refused, for the parser of both types, `IS JSON`
+and the accessors of `json`). Driver verdict: 8 jobs x 20,000 runs, clean, 2 to 3 s per job (ReleaseSafe), about 2,700
+expressions with JSON per job.
 
 **Delta mutation 2026-12-21 (`BETWEEN SYMMETRIC`, 18 mutants, 16 killed, 2 equivalent, 0 open).** One mutant per
 comparison operator, per `AND`/`OR` of the expansion, per bound read and for the keyword. Three survived the first
@@ -564,7 +624,11 @@ one character either way; six mutants), `F_LDECIMAL` (it only picks the locale's
 
 ## Open
 
-None.
+- **Delta mutation of the JSON code (G6), first pass 2026-12-22:** 129 mutants over `jsonb.zig` and the new paths of
+  `parse.zig` and `eval.zig`, 105 killed, 24 survivors not yet triaged (mostly the lexer: a wrong separator in an
+  array or object, `[1.]`/`[1e]`, a high surrogate `\uDBFF`, escapes after a high surrogate; the text's `, `/`: `
+  spacing inside nested values; the raw scalar's place in the order; key lists of a non-text `ARRAY[…]`). Each needs a
+  killing test or an argued equivalence before the card takes the delta.
 
 **Delta mutation 2026-12-22 (`numeric(p, s)` with a negative scale or a scale above the precision, 11 mutants, 10 killed, 1 equivalent, 0 open):**
 the scale's two bounds, the minus sign of the second modifier, the precision bound, the rounding of the first step (scale taken as 0), the
@@ -604,9 +668,13 @@ or more), each with the server's vectors like everything here.
   abbreviation or a POSIX string.
 - ~~**G5 — `num_nulls`, `num_nonnulls`** (PostgreSQL "Comparison Functions"; not in DataFusion): the usual form of "exactly
   one of these columns" in a CHECK (*inferred: no corpus of constraints was counted*). S.~~ — done 2026-12-22.
-- **G6 — JSON in a rule** (CockroachDB and PostgreSQL; not in DataFusion's scalar list): `IS JSON [OBJECT …]`
+- ~~**G6 — JSON in a rule** (CockroachDB and PostgreSQL; not in DataFusion's scalar list): `IS JSON [OBJECT …]`
   (PostgreSQL 16), `jsonb_typeof`, `->`, `->>`, `?`, `@>` over a `jsonb` column, which needs a JSON value with the
-  server's `jsonb` order and text. L.
+  server's `jsonb` order and text. L.~~ — done 2026-12-22 (Design decisions, "JSON"): the `jsonb` and `json` types,
+  `-> ->> #> #>> ? ?| ?& @> <@`, equality and order, the casts, `IS JSON` and both `typeof` functions. Left out: an order
+  that the collation decides, the concatenation and deletion operators (`||`, `-`, `#-`), casts of `jsonb` to scalars,
+  `jsonpath` (`@?`, `@@`, `jsonb_path_*`), the constructors (`JSON()`, `JSON_OBJECT`, `to_jsonb`, `jsonb_build_*`) and
+  the other `json[b]_*` functions; each a Backlog item when a consumer asks.
 - **G7 — array columns in a rule** (CockroachDB's Array functions; PostgreSQL "Array Functions"): `cardinality`,
   `array_length`, `= ANY (column)`, `@>`, `&&`, which need array values (now `other`). L.
 

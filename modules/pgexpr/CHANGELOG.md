@@ -5,6 +5,22 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NEW, BREAKING (`ast.Func`, value type):** `jsonb` and `json` in a rule (Backlog G6). New arms:
+  `ast.Type.jsonb` and `ast.Type.json` (a column declared `jsonb` or `json` was `.other` before and is now one of
+  them), `ast.Value.jsonb` (a parsed `*const jsonb.Json`) and `ast.Value.json` (the text as written), and in `ast.Func`
+  `json_get`, `json_get_text`, `json_path`, `json_path_text`, `jsonb_exists`, `jsonb_exists_any`, `jsonb_exists_all`,
+  `jsonb_contains`, `jsonb_contained`, `jsonb_typeof`, `json_typeof` and `is_json`; the call node has a new field
+  `json` (`ast.JsonTest`: the kind and `WITH UNIQUE KEYS` of `IS JSON`). An exhaustive `switch` over any of these
+  needs the new arms. The new file `jsonb.zig` ports the server's lexer and parser (`jsonapi.c`), the canonical text
+  (keys deduplicated, the last one kept, sorted by length then bytes; numbers as `numeric` prints them; `escape_json`),
+  the order (`compareJsonbContainers`, the raw scalar's place included), containment (`JsonbDeepContains`) and the
+  accessors of both types (`jsonb_get_element`, `get_worker` of `json`, which returns the text as written and follows
+  every one of equal keys). Operators `->`, `->>`, `#>`, `#>>`, `?`, `?|`, `?&`, `@>`, `<@`; `=`, `<>`, `<`… of `jsonb`;
+  casts `text`/`json` ↔ `jsonb`; `IS [NOT] JSON [VALUE | OBJECT | ARRAY | SCALAR] [WITH | WITHOUT UNIQUE [KEYS]]`;
+  `jsonb_typeof`, `json_typeof`. Errors are the server's (22P02, 22P05 as `InvalidText`). Refused as `Unsupported`:
+  an order of `jsonb` that two different strings decide (the database's collation orders them), `jsonb || jsonb`, casts
+  of `jsonb` to a number or a boolean, nesting deeper than 1000, a `text[]` path of several dimensions or with bounds or
+  with a backslash outside quotes. 14,215 vectors (PostgreSQL 17.12) with two new columns `jb jsonb` and `js json`.
 - **2026-12-22** — **Performance:** the scale of a quotient (`select_div_scale`) is estimated from the bit length of the coefficients and one division by a power of ten, no longer from the decimal text of both operands, which was quadratic in the digits: reading two operands of 100 000 and 50 000 digits cost 845 ms (49 ms at 25 000 digits, 209 ms at 50 000; ReleaseFast), the estimate now 6 ms. No answer changes (a test compares the estimate with the text-reading one over random operands). `eval.quotientScale` is `pub` for that test; the module's public API is unchanged.
 - **2026-12-22** — **NEW, BREAKING (`ast.Func`):** the formatting functions with the server's types, NULL rules and
   errors (Backlog G3): `to_char` of an integer, a `bigint`, a `numeric`, a `timestamp`, a `timestamptz` (a date is read

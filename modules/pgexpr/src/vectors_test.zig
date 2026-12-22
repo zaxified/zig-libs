@@ -29,10 +29,11 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
     return switch (e) {
         error.DivisionByZero => &.{"22012"},
         error.OutOfRange => &.{ "22003", "22008", "22015" },
-        error.InvalidText => &.{ "22P02", "22007" },
+        // 22P05: a \u0000 in the string of a jsonb, or of a json read by its accessors
+        error.InvalidText => &.{ "22P02", "22007", "22P05" },
         // a literal read while compiling that is out of range is the same refusal; an
         // E'' escape that makes no UTF-8 (22021) or a \u without its digits (22025)
-        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015", "22021", "22025" },
+        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015", "22021", "22025", "22P05" },
         error.InvalidPattern => &.{"22025"},
         error.NegativeLength => &.{"22011"},
         // an offset of 16 hours or more: the server refuses it, the module does not read it
@@ -98,7 +99,9 @@ test "a live server's answers" {
         const src = it.rest();
         checked += 1;
         const got = answer(arena.allocator(), src, cols.items, row);
-        if (!agree(got, type_name, want) or (got == .text_order and !ordersText(src))) {
+        // two strings of a jsonb ordered: the server's collation decides, the module refuses
+        const json_order = got == .failed and got.failed == error.Unsupported and ordersText(src) and namesJson(src);
+        if (!json_order and (!agree(got, type_name, want) or (got == .text_order and !ordersText(src)))) {
             wrong += 1;
             if (wrong <= 60) std.debug.print("{s}\n   row {s}: server {s} {s}, here {s}\n", .{ src, first, type_name, want, got.text(arena.allocator()) });
         }
@@ -137,14 +140,21 @@ fn answer(arena: std.mem.Allocator, src: []const u8, cols: []const root.Column, 
     return .{ .value = .{ .type = e.type, .text = if (t) |s| arena.dupe(u8, s) catch return .{ .failed = error.OutOfMemory } else null } };
 }
 
-/// Whether the expression has anything that asks for an order.
+/// Whether the expression has anything that asks for an order: not `<>`, nor the
+/// JSON operators `->`, `->>`, `#>`, `#>>`, `@>`, `<@`.
 fn ordersText(src: []const u8) bool {
     for ([_][]const u8{ "greatest", "least", "GREATEST", "LEAST", "between", "BETWEEN" }) |w| if (std.mem.find(u8, src, w) != null) return true;
     for (src, 0..) |c, i| switch (c) {
-        '<' => if (i + 1 == src.len or src[i + 1] != '>') return true,
-        '>' => if (i == 0 or src[i - 1] != '<') return true,
+        '<' => if (i + 1 == src.len or (src[i + 1] != '>' and src[i + 1] != '@')) return true,
+        '>' => if (i == 0 or std.mem.findScalar(u8, "<-#@>", src[i - 1]) == null) return true,
         else => {},
     };
+    return false;
+}
+
+/// Whether the expression has a `jsonb` in it: the vectors' columns `jb` and `js`, or the type.
+fn namesJson(src: []const u8) bool {
+    for ([_][]const u8{ "json", "JSON", "jb", "js" }) |w| if (std.mem.find(u8, src, w) != null) return true;
     return false;
 }
 
