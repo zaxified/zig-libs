@@ -365,7 +365,13 @@ def src_churn(rng, module):
     def consider(line, body, is_test):
         nonlocal count
         s = body.strip()
-        if not s or s.startswith("//") or is_test or is_test_file(new_path if new_path != "/dev/null" else old_path):
+        path = new_path if new_path != "/dev/null" else old_path
+        # Only Zig source is code: regenerated vectors or fixtures under
+        # `src/testdata/` (a .tsv of thousands of lines) are data, and
+        # counting them demanded a bullet for a test-only commit (2026-12-22).
+        if path is None or not path.endswith(".zig"):
+            return
+        if not s or s.startswith("//") or is_test or is_test_file(path):
             return
         count += 1
         if PUB_RE.match(s):
