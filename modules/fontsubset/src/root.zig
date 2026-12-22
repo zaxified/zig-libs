@@ -2911,6 +2911,8 @@ test "boxes of composites: offsets not whole, empty components, transforms, dept
     for ([_]Case{
         // an offset not whole: every point drawn, then rounded
         .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, 150.6, 10.6 }, .{ 20, 0, 580, 771 } },
+        // x alone not whole, the acute past A's right side
+        .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, 450.6, 10 }, .{ 20, 0, 711, 770 } },
         // an empty component moved far is left out
         .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 1, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, -500, -500 }, .{ 20, 0, 580, 700 } },
         // the ring halved, then its point 0 on A's point 1
