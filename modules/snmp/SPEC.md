@@ -6,9 +6,9 @@
 
 **Scope:** core — Net-SNMP manager tools (snmpget/snmpwalk/snmpbulkwalk/snmpset/snmptrapd), gosnmp v1.45 as library yardstick (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-05 (449/462, 13 eq) · src 145d46f233573857
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (454/469, 15 eq) · src 8272d67f7280efbc
 
-**Hardening:** fuzz 2026-10-10 (SNMP_FUZZ: `snmp-wire` and `snmp-auth-priv` 200,000-run budget clean; `snmp-v3-reply` at `.scale` 64 = 3,125 runs — every run derives USM keys from passwords, ~65/s; the existing decode harnesses are unchanged) · ct 2026-12-03 (ctgrind: password KDF + AES-192/256 key extension, all auth digests, AES-128/192/256-CFB and DES-CBC privacy 0 in-file; DES-CBC on the `des` module since 2026-12-03, the table-driven DES it replaced measured 256)
+**Hardening:** fuzz 2026-10-10 (SNMP_FUZZ: `snmp-wire` and `snmp-auth-priv` 200,000-run budget clean; `snmp-v3-reply` at `.scale` 64 = 3,125 runs — every run derives USM keys from passwords, ~65/s; the existing decode harnesses are unchanged) · ct 2026-12-03 (ctgrind: password KDF + AES-192/256 key extension, all auth digests, AES-128/192/256-CFB and DES-CBC privacy 0 in-file; DES-CBC on the `des` module since 2026-12-03, the table-driven DES it replaced measured 256) · panic 2026-12-22 (sweep of every pub entry point: usm.computeDigest no longer hits unreachable on a SHA-2 protocol, a digest field outside the message is an error in computeDigestInto and sign)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -306,6 +306,10 @@ over both the captured net-snmp datagrams and a live authPriv reply. Every one i
   could see it is ReleaseFast-only. (The DES permutation tables named above now live in `des`, whose own audit
   covers them.)
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
+
+- **No-panic sweep 2026-12-22.** Every pub entry point of `ber`, `message`, `oid`, `usm`, `v3`, `v3client`, `client`, `receiver`, `report`, `priv`, `des` and `timewin` read against the sweep's list. Hostile wire bytes were already safe (BER lengths and nesting bounded, `parseOid` arc bounds, `prependOid`, the fuzz harnesses). Two MEDIUM findings, both on the encoder side: `usm.computeDigest` took the RFC 7860 SHA-2 protocols in its signature but ended in `if (!ok) unreachable` when the digest length of the protocol differed from the output slice (a safety panic, undefined behaviour in ReleaseFast); and `computeDigestInto` / `sign` sliced the message at a caller-supplied `auth_offset` without checking that the digest fits (an out-of-bounds slice panic). Both are errors now: `computeDigest` returns `error{UnsupportedProtocol, BadAuthOffset}!void` and `computeDigestInto` / `sign` gain `BadAuthOffset` (the V3 client maps it to `BadAuthParams`). The sweep test fails without the fixes.
+
+- **Delta mutation 2026-12-22:** 7 mutants over the sweep diff (`usm.zig`: the `digestLen` guard, the two offset checks dropped and moved by one, the three error mappings): 5 killed, 2 equivalent (the `digestLen` guard: `digest_len` is 12 and every protocol digests at least 12 octets, so the unguarded path reaches `BufferTooSmall`, which is mapped to the same `UnsupportedProtocol`; `verify`'s mapped error is unreachable because `authOffsetFor` proved the field inside the message). The card carries the cumulative score.
 
 ## Backlog / deferred
 
