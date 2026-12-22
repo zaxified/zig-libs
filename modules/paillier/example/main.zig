@@ -104,9 +104,9 @@ pub fn main() !void {
     const r2: u64 = 67_890;
 
     const salary1_fe = try Fe.fromPrimitive(u64, pk.n_sq, salary1);
-    const r1_fe = try Fe.fromPrimitive(u64, pk.n_sq, r1);
+    var r1_fe = try Fe.fromPrimitive(u64, pk.n_sq, r1);
     const salary2_fe = try Fe.fromPrimitive(u64, pk.n_sq, salary2);
-    const r2_fe = try Fe.fromPrimitive(u64, pk.n_sq, r2);
+    var r2_fe = try Fe.fromPrimitive(u64, pk.n_sq, r2);
     const ct1 = try paillier.encrypt(pk, &salary1_fe, &r1_fe);
     const ct2 = try paillier.encrypt(pk, &salary2_fe, &r2_fe);
 

@@ -248,6 +248,7 @@ const Io = struct {
     n_be: [paillier.modulus_bytes]u8 = undefined,
     m: Fe = undefined,
     r: Fe = undefined,
+    r_kept: Fe = undefined, // the needle: `encrypt` zeroes `r`
     k: Fe = undefined,
     c: paillier.Ciphertext = undefined,
     c2: paillier.Ciphertext = undefined,
@@ -345,6 +346,7 @@ test "STACKPROBE: no Paillier secret on the dead stack after any entry point" {
     io.m = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
     prng.random().bytes(&buf);
     io.r = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
+    io.r_kept = io.r;
     prng.random().bytes(&buf);
     io.k = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
     try io.kp.public.nToBytes(&io.n_be);
@@ -366,7 +368,7 @@ test "STACKPROBE: no Paillier secret on the dead stack after any entry point" {
         fn plain(n: *Needles) void {
             key(n);
             n.addRaw("m", std.mem.asBytes(&io.m));
-            n.addRaw("r", std.mem.asBytes(&io.r));
+            n.addRaw("r", std.mem.asBytes(&io.r_kept));
             n.addRaw("k", std.mem.asBytes(&io.k));
             n.addRaw("decrypted", std.mem.asBytes(&io.plain));
         }

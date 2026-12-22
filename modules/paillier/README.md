@@ -70,9 +70,12 @@ defer sk.deinit(); // zeroes lambda/mu/the CRT block when done with this key
 // m/r must be constructed canonical mod `pk.n_sq` — see the "Fe
 // construction contract" note at the top of src/root.zig.
 const m = try paillier.Fe.fromPrimitive(u32, pk.n_sq, 42);
-const r = try paillier.Fe.fromPrimitive(u32, pk.n_sq, 7);
-const c = try paillier.encrypt(pk, &m, &r);
-// const c = try paillier.encryptRandom(pk, &m, random); // samples r itself
+const c = try paillier.encryptRandom(pk, &m, random); // draws a fresh r itself
+// With an r of your own (test vectors, a proof about the ciphertext): 0 < r < n,
+// one r per ciphertext. encrypt zeroes it, so the same variable passed twice is
+// error.InvalidRandomness; two ciphertexts under one r give away m1 - m2.
+//   var r = try paillier.Fe.fromPrimitive(u32, pk.n_sq, 7);
+//   const c = try paillier.encrypt(pk, &m, &r);
 
 var plaintext: paillier.Fe = undefined;
 try paillier.decrypt(&sk, c, &plaintext); // rejects c=0/non-units as InvalidCiphertext

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-17 · mutation 2026-12-05 (123/150, 27 eq) · src 7b2f6d682d0c7cd6
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `paillier-roundtrip` at scale 20 = 10,000 runs at a 512-bit key, PAILLIER_FUZZ) · ct 2026-10-06 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `paillier-roundtrip` at scale 20 = 10,000 runs at a 512-bit key, PAILLIER_FUZZ) · ct 2026-10-06 (ctgrind) · panic 2026-12-22 (every pub entry point read; a randomizer used twice and one not below n refused, unpack and the signed helpers no longer unreachable on a caller value; 6 LOW noted)
 
 **Performance:** not measured
 
@@ -170,8 +170,9 @@ rust-paillier's packed encoding: `pack(pk, values, component_bits)` puts value `
 stays `< 2^(bitLen(n)−1) < n`, so it is always canonical). `addCiphertexts` then adds component-wise and
 `mulPlaintext` by a small scalar scales each component, provided no component overflows its width: the
 caller leaves headroom (32-bit values in 40-bit components survive 2^8 additions). A component wider than
-64 bits, a value that does not fit, or more components than fit are refused (`PackError`). Bits are set
-and read without a branch on any value.
+64 bits, a value that does not fit, or more components than fit are refused (`PackError`), and so is
+unpacking a value that is not below `n` (`error.PlaintextTooLarge`). Bits are set and read without a
+branch on any value.
 
 ## Re-randomisation
 
@@ -296,6 +297,18 @@ the protocol. None of that is in this module. The sibling `threshold_ecdsa` (CGG
   every width 1..64; the stack probe now also calls `pack`, `unpack` and `fromPrimes` (whose burn was never probed).
 - **Delta audit 2026-12-05 (prime search moved to `montint.prime`, 3fd830131):** own review of the production diff: `bitLen`/`limbsToBe`/`setBitBe`/`bytesModCt`/`topBitsMatch` and the sieve tables are deleted here and called from `montint.prime` (audited there); `generatePrime` is `montint.prime.generate(…, null, mr_rounds)`; the golden-prime tests of 2026-12-04 pin the output bit for bit. No consumer-reachable panic, no behaviour change. 12 mutants on the call sites: `n_bits` ±2 into the Fermat-closeness guard, the `limbsToBe` limb counts (n, n², g, CRT exponent), `generatePrime`'s bit length and round count, the sieve verdict in `factorIsPrime` (dropped, flipped residue), the `topBitsMatch` guard in `generateByValue` (dropped, flipped). 9 killed, 3 equivalent, 0 open: the top limb of `n` and of `g = n + 1` is zero (the size cap rejects limbs above `modulus_bits / 64`), and the `factorIsPrime` sieve is a pre-filter (cost-only). One survivor was a missing test: `generatePrime` with `mr_rounds = 1` (killed by a new test that offers a known prime and counts the draws, 1 + `mr_rounds`). ctgrind rows: counts unchanged, digests refreshed.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`PublicKey.fromBytes`, `nByteLen`, `nToBytes`, `gToBytes`;
+`SecretKey.fromBytes`, `nByteLen`, `nToBytes`, `lambdaToBytes`, `muToBytes`, `deinit`; `Ciphertext.fromBytes`,
+`toBytes`; `fromPrimes`, `generate`, `encrypt`, `encryptRandom`, `decrypt`, `addCiphertexts`, `rerandomize`,
+`addPlaintext`, `mulPlaintext`, `maxSigned`, `fromSigned`, `toSigned`, `negate`, `subCiphertexts`, `packCapacity`,
+`pack`, `unpack`) was read for `assert` / `unreachable` on caller values, a modulus used before it is checked, and
+reuse of the randomizer. Fixed: `encrypt` now consumes its `r` (two plaintexts under one `r` differ by
+`g^(m1 - m2)`) and refuses `r >= n` (`n + 1` is a one in disguise); `unpack` and `fromSigned` / `toSigned` were
+`unreachable` for an `Fe` that is no plaintext of the key. A modulus is refused when even, below 3 or below 512 bits
+before anything is computed with it; a ciphertext of zero or not coprime to `n` is refused by `decrypt`. The
+remaining `unreachable` are serializations into a buffer of the modulus' own size, Montgomery parameters of a modulus
+already checked to be odd, and fixed-capacity scratch. Tests: `sweep:` in `src/root.zig`.
+
 ## What is deliberately not done
 
 - **Zero-knowledge proofs, range proofs and MtA** are not here (see *Phase-2 boundary*); the
@@ -304,7 +317,12 @@ the protocol. None of that is in this module. The sibling `threshold_ecdsa` (CGG
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `encrypt`, `addPlaintext` and `mulPlaintext` take an `Fe` left in Montgomery form** — the result encrypts another number; the infallible two have no error to return.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a ciphertext or scalar built for a key of another size is cut to the low limbs** — `Ciphertext.fromBytes` checks the range against the key it is given; a mix-up afterwards gives a wrong plaintext, not an error.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a constant `std.Random` makes `encryptRandom`, `rerandomize` and `generate` loop forever** — rejection sampling without a bound on the draws.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.fromBytes` accepts `mu = 0`** — such a key decrypts everything to 0.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a secret key used after `deinit`** reaches an `unreachable` in `montint`.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): an explicit `g` of a peer's key is not checked to be a unit modulo `n²`** — encryptions under it do not decrypt.
 
 ## Anchoring
 
