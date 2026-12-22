@@ -21,6 +21,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Bits = std.DynamicBitSetUnmanaged;
+const variation = @import("var.zig");
 
 pub const Error = error{ Malformed, OutOfMemory };
 const WriteError = Error || error{Overflow};
@@ -40,6 +41,17 @@ pub const default_features = [_]*const [4]u8{
     "haln", "dist",
 };
 
+/// What a closure and a subset keep, and where.
+pub const Options = struct {
+    /// Pixel-size device tables and anchor points (fontTools' `hinting`).
+    hinting: bool = true,
+    /// A variable font's instance: `FeatureVariations` applied there and the
+    /// GDEF item variation store's deltas added to anchors, value records and
+    /// ligature carets, as fontTools' instancer does with every axis pinned.
+    /// Null for a static font: variation data is dropped.
+    location: ?*const variation.Location = null,
+};
+
 /// Steps (coverage entries, class ranges, rules, records) one closure or one
 /// subset may take; a real font's subset takes far fewer.
 pub const budget_steps: usize = 1 << 26;
@@ -57,6 +69,12 @@ fn at(comptime T: type, d: []const u8, off: usize) Error!T {
 fn from(d: []const u8, off: usize) Error![]const u8 {
     if (off > d.len) return error.Malformed;
     return d[off..];
+}
+
+/// A table a 32-bit offset that may not be null points to.
+fn from32(d: []const u8, off: u32) Error![]const u8 {
+    if (off == 0) return error.Malformed;
+    return from(d, off);
 }
 
 fn bytes(d: []const u8, off: usize, len: usize) Error![]const u8 {
@@ -92,7 +110,11 @@ const Cx = struct {
     /// How many glyphs `map` keeps.
     kept_count: usize = 0,
     budget: usize = budget_steps,
-    hinting: bool = true,
+    opts: Options = .{},
+    /// GDEF's item variation store, read for an instance.
+    store: ?variation.Ivs = null,
+    /// One factor per axis, for the store's deltas.
+    scratch: []f64 = &.{},
     /// Lookup of the source → the index written, `none` when dropped.
     lookups: []const u16 = &.{},
     /// The lookups the kept rules call, as written, gathered when set.
@@ -297,11 +319,26 @@ const ClassDef = struct {
     }
 };
 
-/// A device table's bytes, or null when it is not kept: a variation index
-/// (no variation store is kept) or, without hinting, a pixel-size table.
-fn device(d: []const u8, hinting: bool) Error!?[]const u8 {
+/// What becomes of a device table.
+const Device = union(enum) {
+    /// Not written: a variation index with no store to read (a static font),
+    /// or, without hinting, a pixel-size table.
+    none,
+    /// A pixel-size table, written as it is.
+    keep: []const u8,
+    /// A variation index, its delta at the instance's location, rounded:
+    /// added to the value it varies, the table not written (fontTools'
+    /// `MutatorMerger`).
+    delta: i64,
+};
+
+fn device(cx: *Cx, d: []const u8, hinting: bool) Error!Device {
     const format = try at(u16, d, 4);
-    if (format == 0x8000) return null;
+    if (format == 0x8000) {
+        const store = cx.store orelse return .none;
+        const v = store.delta(try at(u16, d, 0), try at(u16, d, 2), cx.opts.location.?, cx.scratch) catch return error.Malformed;
+        return .{ .delta = variation.roundInt(v) catch return error.Malformed };
+    }
     if (format < 1 or format > 3) return error.Malformed;
     const first = try at(u16, d, 0);
     const last = try at(u16, d, 2);
@@ -309,7 +346,19 @@ fn device(d: []const u8, hinting: bool) Error!?[]const u8 {
     const bits = @as(usize, 1) << @intCast(format); // 2, 4 or 8 a size
     const len = 6 + ((@as(usize, last) - first + 1) * bits + 15) / 16 * 2;
     const all = try bytes(d, 0, len);
-    return if (hinting) all else null;
+    return if (hinting) .{ .keep = all } else .none;
+}
+
+/// A 16-bit signed coordinate or value moved by `delta`; one that leaves the
+/// field's range is refused (fontTools fails to write it).
+fn moved(v: u16, delta: i64) Error!u16 {
+    const sum = @as(i64, @as(i16, @bitCast(v))) + delta;
+    if (sum < std.math.minInt(i16) or sum > std.math.maxInt(i16)) return error.Malformed;
+    return @bitCast(@as(i16, @intCast(sum)));
+}
+
+fn f2dot14(v: u16) f64 {
+    return @as(f64, @floatFromInt(@as(i16, @bitCast(v)))) / 16384;
 }
 
 fn checkValueFormat(f: u16) Error!void {
@@ -697,36 +746,49 @@ fn flush(cx: *Cx, w: *W, base: usize, later: *Later) Error!void {
 }
 
 /// A value record of format `f` at `off` of `src`, its devices (offsets from
-/// `src_base`) left for `later`.
+/// `src_base`) left for `later`. A variation index's delta goes into the
+/// value it varies when the format has that value; otherwise it is lost
+/// (fontTools' instancer adds the value and widens the format, which no
+/// font compiler needs: it writes a device only beside its value).
 fn copyValue(cx: *Cx, w: *W, f: u16, src: []const u8, off: usize, src_base: []const u8, later: *Later) Error!void {
+    var fields: [8]u16 = @splat(0);
     var p = off;
-    for (0..8) |bit| {
-        if (f & (@as(u16, 1) << @intCast(bit)) == 0) continue;
-        const v = try at(u16, src, p);
+    for (0..8) |bit| if (f & (@as(u16, 1) << @intCast(bit)) != 0) {
+        fields[bit] = try at(u16, src, p);
         p += 2;
-        if (bit < 4) {
-            try w.int(u16, v);
-            continue;
-        }
+    };
+    var devs: [4]?[]const u8 = @splat(null);
+    var deltas: [4]i64 = @splat(0);
+    for (0..4) |k| if (fields[4 + k] != 0) switch (try device(cx, try from(src_base, fields[4 + k]), cx.opts.hinting)) {
+        .none => {},
+        .keep => |b| devs[k] = b,
+        .delta => |d| deltas[k] = d,
+    };
+    for (0..4) |k| if (f & (@as(u16, 1) << @intCast(k)) != 0) try w.int(u16, try moved(fields[k], deltas[k]));
+    for (0..4) |k| if (f & (@as(u16, 0x10) << @intCast(k)) != 0) {
         const field = try w.hole(2);
-        if (v == 0) continue;
-        if (try device(try from(src_base, v), cx.hinting)) |dev| try later.append(cx.arena, .{ .field = field, .what = .{ .raw = dev } });
-    }
+        if (devs[k]) |b| try later.append(cx.arena, .{ .field = field, .what = .{ .raw = b } });
+    };
 }
 
 /// An anchor with its devices behind it. Without hinting a contour point
-/// (format 2) and pixel-size devices go, as fontTools' `prune_hints`.
+/// (format 2) and pixel-size devices go, as fontTools' `prune_hints`; a
+/// variation index moves the coordinate it varies and goes (the instancer).
 fn writeAnchor(cx: *Cx, w: *W, a: []const u8) Error!void {
     const format = try at(u16, a, 0);
-    const x = try at(u16, a, 2);
-    const y = try at(u16, a, 4);
+    var x = try at(u16, a, 2);
+    var y = try at(u16, a, 4);
     switch (format) {
         1 => try w.many(&.{ 1, x, y }),
-        2 => if (cx.hinting) try w.many(&.{ 2, x, y, try at(u16, a, 6) }) else try w.many(&.{ 1, x, y }),
+        2 => if (cx.opts.hinting) try w.many(&.{ 2, x, y, try at(u16, a, 6) }) else try w.many(&.{ 1, x, y }),
         3 => {
             var devs: [2]?[]const u8 = .{ null, null };
-            for (&devs, 0..) |*dv, i| {
-                if (try link(a, 6 + i * 2)) |t| dv.* = try device(t, cx.hinting);
+            for (&devs, [2]*u16{ &x, &y }, 0..) |*dv, c, i| {
+                if (try link(a, 6 + i * 2)) |t| switch (try device(cx, t, cx.opts.hinting)) {
+                    .none => {},
+                    .keep => |b| dv.* = b,
+                    .delta => |d| c.* = try moved(c.*, d),
+                };
             }
             if (devs[0] == null and devs[1] == null) return w.many(&.{ 1, x, y });
             const base = w.pos();
@@ -1659,6 +1721,7 @@ const Header = struct {
                 try h.features.append(cx.arena, feature);
             }
         }
+        if (cx.opts.location) |loc| try h.featureVariations(cx, t, loc);
         if (try link(t, 4)) |sl| {
             const n: usize = try at(u16, sl, 0);
             for (0..n) |i| {
@@ -1676,6 +1739,66 @@ const Header = struct {
             }
         }
         return h;
+    }
+
+    /// fontTools' instancer with every axis pinned
+    /// (`instantiateFeatureVariations`): the first record whose conditions
+    /// all hold at `loc` puts its alternate features in place of the font's.
+    /// A condition other than an axis range (formats 2 to 5) never holds
+    /// there, as fontTools ignores it; each record's conditions are read up
+    /// to the first that fails, as fontTools reads them (an axis past the
+    /// font's refuses the table), and the chosen record's substitutions are
+    /// read whole.
+    fn featureVariations(h: *Header, cx: *Cx, t: []const u8, loc: *const variation.Location) Error!void {
+        if (try at(u16, t, 2) == 0) return; // version 1.0 has none
+        const off = try at(u32, t, 10);
+        if (off == 0) return;
+        const fv = try from(t, off);
+        const n = try at(u32, fv, 4);
+        try cx.step(n);
+        var chosen: ?[]const u8 = null;
+        for (0..n) |i| {
+            const rec = 8 + @as(usize, i) * 8;
+            const set_off = try at(u32, fv, rec);
+            const holds = if (set_off == 0) true else holds: {
+                const set = try from(fv, set_off);
+                const conditions = try at(u16, set, 0);
+                try cx.step(conditions);
+                var all = true;
+                for (0..conditions) |k| {
+                    const c = try from32(set, try at(u32, set, 2 + k * 4));
+                    switch (try at(u16, c, 0)) {
+                        1 => {
+                            const axis = try at(u16, c, 2);
+                            if (axis >= loc.coords.len) return error.Malformed;
+                            const v = loc.coords[axis];
+                            if (!(f2dot14(try at(u16, c, 4)) <= v and v <= f2dot14(try at(u16, c, 6)))) break :holds false;
+                        },
+                        2...5 => all = false,
+                        else => return error.Malformed,
+                    }
+                }
+                break :holds all;
+            };
+            if (holds and chosen == null) chosen = try from32(fv, try at(u32, fv, rec + 4));
+        }
+        const subst = chosen orelse return;
+        if (try at(u32, subst, 0) != 0x00010000) return error.Malformed;
+        const m: usize = try at(u16, subst, 4);
+        for (0..m) |k| {
+            const index = try at(u16, subst, 6 + k * 6);
+            if (index >= h.features.items.len) return error.Malformed;
+            const alt = try from32(subst, try at(u32, subst, 8 + k * 6));
+            const count: usize = try at(u16, alt, 2);
+            try cx.step(count + 1);
+            var lookups: std.ArrayList(u16) = .empty;
+            for (0..count) |j| {
+                const li = try at(u16, alt, 4 + j * 2);
+                if (li >= h.lookups.items.len) return error.Malformed;
+                try lookups.append(cx.arena, li);
+            }
+            h.features.items[index].lookups = lookups;
+        }
     }
 
     /// GSUB keeps a script left without features (Firefox needs them).
@@ -2213,18 +2336,18 @@ const Closure = struct {
 /// Adds to `glyphs` (a bit for each glyph of the font) every glyph that the
 /// default features' substitutions can make of them, through contextual
 /// rules too, until no more come (fontTools' GSUB closure).
-pub fn closure(gpa: Allocator, gsub: []const u8, glyphs: *Bits) Error!void {
-    return closureBudget(gpa, gsub, glyphs, budget_steps);
+pub fn closure(gpa: Allocator, gsub: []const u8, glyphs: *Bits, opts: Options) Error!void {
+    return closureBudget(gpa, gsub, glyphs, opts, budget_steps);
 }
 
 /// `closure` with `budget` steps (tests: the limit).
-pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, budget: usize) Error!void {
+pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, opts: Options, budget: usize) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var reader: Cx = .{ .arena = arena_state.allocator() };
+    var reader: Cx = .{ .arena = arena_state.allocator(), .opts = opts };
     var h = try Header.read(&reader, gsub, true);
     var cl: Closure = .{
-        .cx = .{ .arena = arena_state.allocator(), .budget = budget },
+        .cx = .{ .arena = arena_state.allocator(), .budget = budget, .opts = opts },
         .gpa = gpa,
         .glyphs = glyphs,
         .n = glyphs.count(),
@@ -2266,18 +2389,21 @@ pub const Subset = struct {
 /// GSUB, GPOS and GDEF for the glyphs `map` keeps (old id → new id, `none`
 /// for a glyph not kept): what the closure kept, not the components of
 /// composite glyphs (fontTools subsets them with the closure's set).
-/// `hinting` false drops pixel-size device tables and anchor points.
-pub fn subset(gpa: Allocator, t: Tables, map: []const u16, hinting: bool) Error!Subset {
-    return subsetBudget(gpa, t, map, hinting, budget_steps);
+pub fn subset(gpa: Allocator, t: Tables, map: []const u16, opts: Options) Error!Subset {
+    return subsetBudget(gpa, t, map, opts, budget_steps);
 }
 
 /// `subset` with `budget` steps (tests: the limit).
-pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, hinting: bool, budget: usize) Error!Subset {
+pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, opts: Options, budget: usize) Error!Subset {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var cx: Cx = .{ .arena = arena, .map = map, .hinting = hinting, .budget = budget };
+    var cx: Cx = .{ .arena = arena, .map = map, .opts = opts, .budget = budget };
     for (map) |n| cx.kept_count += @intFromBool(n != none);
+    if (opts.location) |loc| if (t.gdef) |d| {
+        cx.store = try gdefStore(d, loc.coords.len);
+        cx.scratch = try arena.alloc(f64, loc.coords.len);
+    };
 
     var out: Subset = .{};
     errdefer out.deinit(gpa);
@@ -2455,6 +2581,15 @@ fn writeLangSys(w: *W, l: LangSys) Error!void {
 
 // ── GDEF ───────────────────────────────────────────────────────────────────
 
+/// GDEF's item variation store (version 1.3), read for an instance; null
+/// when there is none.
+fn gdefStore(d: []const u8, axis_count: usize) Error!?variation.Ivs {
+    if (try at(u16, d, 0) != 1 or try at(u16, d, 2) < 3) return null;
+    const off = try at(u32, d, 14);
+    if (off == 0) return null;
+    return variation.Ivs.read(try from(d, off), @intCast(axis_count)) catch error.Malformed;
+}
+
 /// fontTools' GDEF subset: glyph classes, attachment points, ligature carets
 /// and mark attachment classes of the kept glyphs; the mark glyph sets that
 /// keep a glyph (`used_sets`: their old indices, in order). Null when nothing
@@ -2523,17 +2658,22 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
                 switch (format) {
                     1, 2 => try w.buf.appendSlice(w.gpa, try bytes(cv, 0, 4)),
                     3 => {
-                        // without its device table (a variation index) the
-                        // caret is a plain coordinate, as fontTools'
-                        // instancer writes it: a format 3 with a null
-                        // offset is refused by OTS
-                        const kept = if (try link(cv, 4)) |dev| try device(dev, true) else null;
-                        if (kept) |b| {
-                            const cb = w.pos();
-                            try w.many(&.{ 3, try at(u16, cv, 2), 0 });
-                            try w.link(cb + 4, cb);
-                            try w.buf.appendSlice(w.gpa, b);
-                        } else try w.many(&.{ 1, try at(u16, cv, 2) });
+                        // without its device table (a variation index, its
+                        // delta added at an instance) the caret is a plain
+                        // coordinate, as fontTools' instancer writes it: a
+                        // format 3 with a null offset is refused by OTS
+                        const coordinate = try at(u16, cv, 2);
+                        const dev: Device = if (try link(cv, 4)) |dt| try device(cx, dt, true) else .none;
+                        switch (dev) {
+                            .keep => |b| {
+                                const cb = w.pos();
+                                try w.many(&.{ 3, coordinate, 0 });
+                                try w.link(cb + 4, cb);
+                                try w.buf.appendSlice(w.gpa, b);
+                            },
+                            .none => try w.many(&.{ 1, coordinate }),
+                            .delta => |delta| try w.many(&.{ 1, try moved(coordinate, delta) }),
+                        }
                     },
                     else => return error.Malformed,
                 }

@@ -25,7 +25,12 @@
 //!     MVAR and HVAR) pinned at no axis, a named instance, values in, at and
 //!     past each axis's ends, or an axis it does not have (refused by name):
 //!     the instance is refused as damaged or is a static font, every glyph
-//!     asked for in its place, and its subset again is the same file.
+//!     asked for in its place, and its subset again is the same file;
+//!   - the variable layout fixture (GSUB with `FeatureVariations`, GDEF with
+//!     an item variation store, variable anchors and values), a third of its
+//!     damage in the `FeatureVariations`, a third in the variation store,
+//!     pinned as the variable fixture: its instance's layout tables are
+//!     refused as damaged or kept.
 
 const std = @import("std");
 const testing = std.testing;
@@ -41,8 +46,9 @@ const fixtures = [_][]const u8{
     @embedFile("testdata/fixture_cid.otf"),
     @embedFile("testdata/fixture_layout.ttf"),
     @embedFile("testdata/fixture_var.ttf"),
+    @embedFile("testdata/fixture_layout_var.ttf"),
 };
-const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len, fixtures[3].len, fixtures[4].len);
+const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len, fixtures[3].len, fixtures[4].len, fixtures[5].len);
 
 /// Where variation table `k` of the variable fixture lies.
 fn varTable(k: usize) struct { usize, usize } {
@@ -55,10 +61,32 @@ fn varTable(k: usize) struct { usize, usize } {
     unreachable;
 }
 
-/// Where the layout fixture's GDEF, GPOS and GSUB lie (they are written
+/// Where table `tag` of fixture `which` lies.
+fn tableRange(which: usize, tag: *const [4]u8) struct { usize, usize } {
+    const f = fixtures[which];
+    for (0..std.mem.readInt(u16, f[4..6], .big)) |i| {
+        const rec = f[12 + i * 16 ..][0..16];
+        if (std.mem.eql(u8, rec[0..4], tag)) {
+            const off = std.mem.readInt(u32, rec[8..12], .big);
+            return .{ off, off + std.mem.readInt(u32, rec[12..16], .big) };
+        }
+    }
+    unreachable;
+}
+
+/// Where the variable layout fixture's `FeatureVariations` (`k` 0, from its
+/// offset in GSUB to the table's end) or GDEF's item variation store (1) lie.
+fn layoutVarRange(k: usize) struct { usize, usize } {
+    const f = fixtures[5];
+    const lo, const hi = tableRange(5, if (k == 0) "GSUB" else "GDEF");
+    const field: usize = if (k == 0) 10 else 14;
+    return .{ lo + std.mem.readInt(u32, f[lo + field ..][0..4], .big), hi };
+}
+
+/// Where layout fixture `which`'s GDEF, GPOS and GSUB lie (they are written
 /// together, in this order).
-fn layoutRange() struct { usize, usize } {
-    const f = fixtures[3];
+fn layoutRange(which: usize) struct { usize, usize } {
+    const f = fixtures[which];
     var lo: usize = f.len;
     var hi: usize = 0;
     for (0..std.mem.readInt(u16, f[4..6], .big)) |i| {
@@ -71,7 +99,7 @@ fn layoutRange() struct { usize, usize } {
     return .{ lo, hi };
 }
 
-const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced };
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced, feature_variations_damaged, store_damaged, layout_var_refused, layout_var_kept };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -87,11 +115,23 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     const buf = whole[0..fixture.len];
     @memcpy(buf, fixture);
     const edges = [_]u16{ 0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x20, 0x100 };
-    const in_layout = which == 3 and src.index(2) == 0;
+    const in_layout = (which == 3 or which == 5) and src.index(2) == 0;
     if (in_layout) mark(.layout_damaged);
     const in_var = which == 4 and src.index(2) == 0;
     if (in_var) mark(.var_damaged);
-    const lo, const hi = layoutRange();
+    // the variable layout fixture: a third of the damage in its
+    // FeatureVariations, a third in its variation store
+    const lo, const hi = if (in_layout and which == 5) switch (src.index(3)) {
+        0 => blk: {
+            mark(.feature_variations_damaged);
+            break :blk layoutVarRange(0);
+        },
+        1 => blk: {
+            mark(.store_damaged);
+            break :blk layoutVarRange(1);
+        },
+        else => layoutRange(5),
+    } else layoutRange(3);
     for (0..src.index(6)) |_| {
         const off = if (in_layout) lo + src.index(hi - lo - 1) else if (in_var) blk: {
             const at, const len = varTable(src.index(6));
@@ -173,6 +213,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         },
         error.SeacGlyph => return mark(.seac_refused),
         error.Malformed => {
+            if (which == 5 and in_layout) mark(.layout_var_refused);
             if (f.variation != null) return mark(.var_refused);
             // a damaged GSUB, GPOS or GDEF refuses the web font, not the font for PDF
             if (opts.cmap and f.directory.find("GSUB") catch null != null) {
@@ -236,6 +277,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (s.glyf.len > (if (instanced) f.glyf.len * 1280 else f.glyf.len) + s.glyph_count) return error.OutlinesGrew;
     const has_layout = s.directory.find("GSUB") catch null != null or s.directory.find("GPOS") catch null != null or s.directory.find("GDEF") catch null != null;
     if (has_layout) mark(.layout_kept);
+    if (has_layout and which == 5 and in_layout) mark(.layout_var_kept);
     if (!opts.cmap and has_layout) return error.LayoutInPdfSubset;
     if (f.outlines == .cff) {
         mark(.cff_subset_made);

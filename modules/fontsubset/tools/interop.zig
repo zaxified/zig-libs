@@ -125,6 +125,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         const path, const face = if (colon) |c| .{ a[0..c], try std.fmt.parseInt(u32, a[c + 1 ..], 10) } else .{ a, 0 };
         try paths.append(arena, .{ path, face, try arena.print("font{d}", .{n}) });
     }
+    try paths.append(arena, .{ testdata ++ "fixture_layout_var.ttf", 0, "layoutvar" });
     var static_written = false;
     for (paths.items, 0..) |p, k| {
         const path, const face, const label = p;
@@ -144,13 +145,13 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             .name = try arena.print("{s}-{s}-{s}", .{ label, l[0], if (web) "web" else "pdf" }),
             .path = path,
             .face = face,
-            .text = if (k == 0) "AÁÅᴀB ´˚" else sample,
+            .text = if (k == 0) "AÁÅᴀB ´˚" else if (std.mem.eql(u8, label, "layoutvar")) "AV a fi \u{301}\u{300}\u{323} \u{627}\u{628}" else sample,
             .cmap = web,
             .axes = l[1],
             .variable = true,
         });
         // the whole font pinned inside its ranges, for pdfwrite's check
-        if (k > 0 and !static_written) {
+        if (k > 0 and !static_written and std.mem.startsWith(u8, label, "font")) {
             static_written = true;
             var all: fontsubset.GlyphSet = try .init(gpa);
             defer all.deinit(gpa);
@@ -177,7 +178,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         while (it.nextCodepoint()) |cp| if (font.glyph(cp)) |g| {
             _ = try set.add(gpa, g);
         };
-        const out = try fontsubset.subset(gpa, &font, &set, .{ .cmap = c.cmap, .hinting = true, .axes = c.axes });
+        const opts: fontsubset.Options = .{ .cmap = c.cmap, .hinting = true, .axes = c.axes };
+        const out = try fontsubset.subset(gpa, &font, &set, opts);
         defer gpa.free(out);
         // the order of the subset as the font's own ids, behind it any components
         const sub: fontsubset.Font = try .parse(out, 0);
@@ -193,7 +195,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.font", .{base}), .data = out });
         // the web font packed for a browser, beside the font file it holds
         if (c.cmap) for ([_]fontsubset.Options.Flavor{ .woff2, .woff }) |flavor| {
-            const packed_font = try fontsubset.subset(gpa, &font, &set, .{ .cmap = true, .hinting = true, .flavor = flavor, .axes = c.axes });
+            var packed_opts = opts;
+            packed_opts.flavor = flavor;
+            const packed_font = try fontsubset.subset(gpa, &font, &set, packed_opts);
             defer gpa.free(packed_font);
             try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.{t}", .{ base, flavor }), .data = packed_font });
         };

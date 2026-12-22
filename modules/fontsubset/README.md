@@ -66,8 +66,9 @@ defer gpa.free(bold);
 
 `Font`'s metrics (`advanceMille`, `ascent`…) are the default location's. For the widths of an
 instance at other values, parse the subset and ask it by the set's ids:
-`(try fontsubset.Font.parse(bold, 0)).advanceMille(id)`. A web font's layout tables stay the
-default location's.
+`(try fontsubset.Font.parse(bold, 0)).advanceMille(id)`. A web font's layout tables are the
+location's too, as fontTools' instancer writes them: the glyphs a font swaps in by location
+(`FeatureVariations`, `rvrn`) and anchors and kerning moved by their variation deltas.
 
 **Web fonts:** `.{ .cmap = true }` adds a `cmap` of the characters whose glyphs were asked for
 (format 4, and 12 beyond the basic plane), `name`, `OS/2` and `post` (version 3): what browsers'

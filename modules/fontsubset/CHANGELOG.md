@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL, not breaking:** the web font of a variable font now has the
+  instance's layout tables, as fontTools' instancer makes them with every axis pinned: the first
+  `FeatureVariations` record whose conditions hold at the location replaces the features it names
+  (the glyphs it substitutes join the closure, so the glyph count can change), and GDEF's item
+  variation deltas are added, rounded, to the anchors, value records and ligature carets they
+  vary. Before, they were the default location's. A damaged `FeatureVariations` record or item
+  variation store the instance reads refuses the web font with `error.Malformed`; a static font
+  and a subset for PDF do not read them, as before. IBM Plex Sans Var's narrow instances now keep
+  the glyph fontTools keeps.
 - **2026-12-22** — **BEHAVIOURAL, not breaking (same glyphs and rules, fewer bytes):** a web font's
   `GSUB`, `GPOS` and `GDEF` are packed as fontTools' packer packs them: equal subtables (coverages,
   class definitions, rule sets, anchors, devices, features, lookups) written once, in its order,
@@ -12,6 +21,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   whose glyphs all move by one delta is written in format 1. Every table is now the size fontTools
   writes for the same content (Inter's GSUB 5 162 → 2 028 bytes, fontTools 1 992; GPOS 3 920 →
   3 890, fontTools 3 830; SPEC § Anchoring).
+
 - **2026-12-22** — **BREAKING (exhaustive switches over `SubsetError`); ADDITIVE; BEHAVIOURAL:**
   a variable TrueType font is no longer refused with `VariableFont`: every subset of it is a
   static instance, as fontTools' instancer writes it with every axis pinned (`gvar` deltas with

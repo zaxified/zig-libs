@@ -402,8 +402,12 @@ pub const Options = struct {
     /// `cvt ` (with hinting) by `cvar`, `hhea`, `OS/2` and `post` by `MVAR`;
     /// `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR` and `STAT` are not
     /// written. A variable font with no axes named gives its default
-    /// instance. A web font's GSUB, GPOS and GDEF stay the default
-    /// location's (their variation data is dropped, as for any font).
+    /// instance. A web font's GSUB, GPOS and GDEF are the location's too, as
+    /// the instancer makes them: the first `FeatureVariations` record whose
+    /// conditions hold there puts its features in place (glyphs it
+    /// substitutes enter the closure), and GDEF's item variation deltas
+    /// are added, rounded, to the anchors, value records and ligature
+    /// carets they vary.
     axes: []const AxisValue = &.{},
 
     pub const Flavor = enum {
@@ -442,6 +446,10 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     const loc: ?variation.Location = if (font.variation) |v| try v.location(arena, opts.axes) else null;
     const web = opts.cmap or opts.flavor != .sfnt;
     var layout_in: layout.Tables = .{};
+    const layout_opts: layout.Options = .{
+        .hinting = opts.hinting,
+        .location = if (loc) |*l| l else null,
+    };
     if (web and opts.layout) {
         const dir = font.directory;
         layout_in = .{ .gsub = try dir.find("GSUB"), .gpos = try dir.find("GPOS"), .gdef = try dir.find("GDEF") };
@@ -450,7 +458,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
         defer reached.deinit(gpa);
         for (all.order.items) |gid| reached.set(gid);
-        try layout.closure(gpa, gsub, &reached);
+        try layout.closure(gpa, gsub, &reached, layout_opts);
         var it = reached.iterator(.{});
         while (it.next()) |gid| _ = try all.add(gpa, @intCast(gid));
     }
@@ -558,7 +566,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
             defer gpa.free(map);
             @memset(map, layout.none);
             for (order[0..layout_glyphs], 0..) |old, new| map[old] = @intCast(new);
-            layout_out = try layout.subset(gpa, layout_in, map, opts.hinting);
+            layout_out = try layout.subset(gpa, layout_in, map, layout_opts);
             for ([_]struct { *const [4]u8, ?[]u8 }{ .{ "GDEF", layout_out.gdef }, .{ "GPOS", layout_out.gpos }, .{ "GSUB", layout_out.gsub } }) |t|
                 if (t[1]) |b| try tables.append(gpa, .{ .name = t[0], .data = b });
         }

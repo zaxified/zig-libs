@@ -7,7 +7,11 @@ an anchor's or value record's unused fields, extension lookups) do not show;
 what a shaper reads does.
 
     lines = dump(font, ids)   # ids: glyph name -> glyph id of the source
+    layout_at(font, {"wght": 700})   # a variable font's layout at a location
 """
+from fontTools.ttLib.tables import otBase, otTables
+from fontTools.varLib import instancer
+from fontTools.varLib.merger import MutatorMerger
 
 VALUE = ("XPlacement", "YPlacement", "XAdvance", "YAdvance")
 DEVICES = ("XPlaDevice", "YPlaDevice", "XAdvDevice", "YAdvDevice")
@@ -222,3 +226,46 @@ def dump(font, ids):
         else:
             out += d.table(tag, font[tag].table)
     return out
+
+
+def layout_at(f, axes):
+    """The variable font `f`'s layout tables at `axes`, in memory, as
+    fontTools' instancer makes them (`instantiateVariableFont`, every axis
+    pinned): `instantiateFeatureVariations` (the first record whose conditions
+    hold swaps its features in), and the GDEF item variation store's deltas
+    (`instantiateItemVariationStore`) added to every anchor, value record and
+    ligature caret with a VariationIndex device by the instancer's own
+    `MutatorMerger` methods, the devices and the store dropped. Only the
+    lookup-level step of `instantiateOTL` is left out: its merger
+    re-canonicalizes PairPos subtables (merges format 1 runs, compacts), which
+    changes the structure but not what a shaper reads."""
+    # every axis pinned, those not given at their default (`static=True`)
+    pinned = {a.axisTag: dict(axes).get(a.axisTag, a.defaultValue) for a in f["fvar"].axes}
+    limits = instancer.AxisLimits(pinned).limitAxesAndPopulateDefaults(f).normalize(f)
+    gdef = f["GDEF"].table if "GDEF" in f else None
+    if gdef is not None and gdef.Version >= 0x00010003 and getattr(gdef, "VarStore", None):
+        deltas = instancer.instantiateItemVariationStore(gdef.VarStore, f["fvar"].axes, limits)
+        merger = MutatorMerger(f, deltas, deleteVariations=True)
+        seen = set()
+
+        def walk(obj):
+            if id(obj) in seen:
+                return
+            seen.add(id(obj))
+            if isinstance(obj, (otTables.Anchor, otBase.ValueRecord, otTables.CaretValue)):
+                merger.mergeThings(obj, [obj])
+            elif isinstance(obj, list):
+                for x in obj:
+                    walk(x)
+            elif isinstance(obj, otBase.BaseTable):
+                obj.ensureDecompiled()
+                for v in list(vars(obj).values()):
+                    walk(v)
+
+        walk(gdef.LigCaretList)
+        if "GPOS" in f:
+            walk(f["GPOS"].table.LookupList)
+        del gdef.VarStore
+        gdef.Version = 0x00010002 if gdef.MarkGlyphSetsDef else 0x00010000
+    instancer.instantiateFeatureVariations(f, limits)
+    return f
