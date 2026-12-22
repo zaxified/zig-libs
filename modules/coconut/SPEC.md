@@ -114,8 +114,8 @@ The reference's `prepare_blind_sign` / `blind_sign` / `unblind`, attribute order
 
 - **User.** ElGamal key `(d, γ = [d] g1)` (`elgamalKeyGen`). `PrepareBlindSign`: `cm = [o] g1 + Σ [mᵢ] hᵢ`,
   `h = H(cm)` (the same hash-to-curve and DST as `commonBase`, over the BLINDED `cm`), one ciphertext per private
-  attribute `(aᵢ, bᵢ) = ([kᵢ] g1, [kᵢ] γ + [mᵢ] h)`, and `π_s`: witnesses `w_o`, `w_kᵢ`, `w_mᵢ` (all `q`
-  attributes), commitments `Aᵢ = [w_kᵢ] g1`, `Bᵢ = [w_kᵢ] γ + [w_mᵢ] h`, `C = [w_o] g1 + Σ [w_mᵢ] hᵢ`, challenge
+  attribute `(aᵢ, bᵢ) = ([kᵢ] g1, [kᵢ] γ + [mᵢ] h)`, and `π_s`: witnesses `w_o`, `w_kᵢ`, `w_mᵢ` (private
+  attributes; `w_mᵢ = 0` for a public one, so its response is `−c·mᵢ`), commitments `Aᵢ = [w_kᵢ] g1`, `Bᵢ = [w_kᵢ] γ + [w_mᵢ] h`, `C = [w_o] g1 + Σ [w_mᵢ] hᵢ`, challenge
   `c`, responses `z = w − c·secret` (the reference's sign).
 - **Challenge** (`blindChallenge`): `SHA-512` over `"COCONUT-BLS12381_XMD:SHA-512_BLINDSIGN-V01_CHALLENGE_"`, `q`,
   `p` (u64 BE each), `g1`, `g2`, every `hᵢ`, `γ`, `cm`, `h`, every `(aᵢ, bᵢ)`, the public attribute values, `C`, every
@@ -124,8 +124,14 @@ The reference's `prepare_blind_sign` / `blind_sign` / `unblind`, attribute order
   bound directly, not only through the recomputed commitments.
 - **Authority** (`blindSign`): refuses `γ`, `cm` or any ciphertext point outside the order-`r` subgroup (the
   authority multiplies them by its key share, and `[y] T` for a small-order `T` leaks `y` modulo that order) or
-  (`γ` the identity), recomputes `A`, `B`, `C` from the responses and the challenge, and returns
+  (`γ` the identity), refuses a response of a public attribute other than `−c·mᵢ`, recomputes `A`, `B`, `C` from the responses and the challenge, and returns
   `c̃ = (Σ [yᵢ] aᵢ, [x + Σ_{i>p} yᵢ mᵢ] h + Σ_{i≤p} [yᵢ] bᵢ)` only if the challenge matches (`error.InvalidProof`).
+- **Why the public responses are fixed** (since 2026-12-22). Hashing the public attributes
+  into `c` binds them to the proof, not to `cm`: a requester that commits to one vector and hashes another satisfies
+  every equation. Two requests with one `cm`, hence one `h`, and different public attributes would then both be signed,
+  and `[λ] s_a + [1 − λ] s_b` is a PS signature on `λ·m_a + (1 − λ)·m_b`, a public vector no authority saw. With the
+  witness fixed at 0 the proof shows that `cm − Σ_{i>p} [mᵢ] hᵢ` opens to `o` and the private attributes alone, so by
+  the binding of `cm` one base belongs to one attribute vector.
 - **Wire forms**: `BlindSignRequest.toBytes`/`fromBytes(allocator, bytes, q)` — `p (u64 BE) ‖ cm ‖ p·(a ‖ b) ‖
   challenge ‖ rr ‖ p·rk ‖ q·rm`, compressed G1 points and 32-byte big-endian scalars, exact length, every point
   subgroup-checked and every scalar canonical on decode; `BlindSignature` is `index ‖ h ‖ a ‖ b` (152 bytes), its

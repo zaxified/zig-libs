@@ -83,7 +83,9 @@ fn elgamalKeyGenBody(entropy: keys.Entropy, out: *ElGamalKeyPair) void {
 pub const ElGamalCiphertext = struct { a: g1.Affine, b: g1.Affine };
 
 /// `π_s`: the challenge and the responses for `o` (`rr`), each `k_i` (`rk`,
-/// one per private attribute) and each attribute (`rm`, all `q`).
+/// one per private attribute) and each attribute (`rm`, all `q`). A public
+/// attribute has no witness: its response is `−c·m_i`, which the authority
+/// checks, so `cm` opens to the public values it is asked to sign.
 pub const BlindSignProof = struct {
     challenge: Fr,
     rr: Fr,
@@ -248,7 +250,7 @@ fn blindChallenge(
 }
 
 /// §4.3 `PrepareBlindSign`: the request for `private_attributes` (encrypted,
-/// proven) and `public_attributes` (in the clear), attribute order
+/// proven) and `public_attributes` (in the clear, proven equal to what `cm` holds), attribute order
 /// `private ++ public` (`q` in all). `gamma` is the user's ElGamal public key.
 /// `io` draws `o`, every `k_i` and the proof witnesses. Caller `deinit`s.
 pub fn prepareBlindSign(
@@ -303,7 +305,7 @@ fn prepareBody(
     const gj = jac(gamma);
 
     // Secrets: o, k_i, and the witnesses; zeroed on every path.
-    const scratch = try allocator.alloc(Fr, 2 + 2 * p + q);
+    const scratch = try allocator.alloc(Fr, 2 + 3 * p);
     defer {
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(scratch));
         allocator.free(scratch);
@@ -312,7 +314,7 @@ fn prepareBody(
     const wr = &scratch[1];
     const k = scratch[2..][0..p];
     const wk = scratch[2 + p ..][0..p];
-    const wm = scratch[2 + 2 * p ..][0..q];
+    const wm = scratch[2 + 2 * p ..][0..p];
     entropy.scalar(o);
     entropy.scalar(wr);
     for (k) |*x| entropy.scalar(x);
@@ -325,7 +327,7 @@ fn prepareBody(
     for (parameters.hs, 0..) |hi, i| {
         const m = if (i < p) private_attributes[i] else public_attributes[i - p];
         cm_acc = cm_acc.add(jac(hi).scalarMul(m));
-        cw_acc = cw_acc.add(jac(hi).scalarMul(wm[i]));
+        if (i < p) cw_acc = cw_acc.add(jac(hi).scalarMul(wm[i]));
     }
     const cm = cm_acc.toAffine();
     const h = bls.hash_to_curve.hashToCurveG1(&g1.toBytesCompressed(cm), params_mod.base_dst);
@@ -353,10 +355,8 @@ fn prepareBody(
     const rm = try allocator.alloc(Fr, q);
     errdefer allocator.free(rm);
     for (rk, wk, k) |*r, w, s| r.* = w.sub(c.mul(s));
-    for (rm, wm, 0..) |*r, w, i| {
-        const m = if (i < p) private_attributes[i] else public_attributes[i - p];
-        r.* = w.sub(c.mul(m));
-    }
+    for (rm[0..p], wm, private_attributes) |*r, w, m| r.* = w.sub(c.mul(m));
+    for (rm[p..], public_attributes) |*r, m| r.* = c.mul(m).neg();
     return .{
         .cm = cm,
         .ciphertexts = ciphertexts,
@@ -382,6 +382,11 @@ pub fn verifyBlindSignRequest(
     for (request.ciphertexts) |c| if (!inG1(c.a) or !inG1(c.b)) return false;
 
     const pr = request.proof;
+    // `cm` must open to THESE public attributes. Hashing them is not enough: a
+    // requester that commits to one public vector and hashes another gets a
+    // valid proof for each, so two signatures on one `h = H(cm)`, which combine
+    // into a credential on public attributes no authority was asked to sign.
+    for (pr.rm[p..], public_attributes) |r, m| if (!r.eql(pr.challenge.mul(m).neg())) return false;
     const g1gen = jac(g1.Affine.generator);
     const h = request.base();
     const hj = jac(h);
@@ -397,8 +402,6 @@ pub fn verifyBlindSignRequest(
     // Cw = [c] cm + [rr] g1 + Σ [rm_i] h_i.
     var cw = jac(request.cm).scalarMul(pr.challenge).add(g1gen.scalarMul(pr.rr));
     for (parameters.hs, pr.rm) |hi, r| cw = cw.add(jac(hi).scalarMul(r));
-    // The claimed public attributes are hashed into the challenge, so a
-    // request proven for one public vector does not verify for another.
     const c = blindChallenge(parameters, gamma, request.cm, h, request.ciphertexts, public_attributes, cw.toAffine(), aw, bw);
     return c.eql(pr.challenge);
 }
@@ -741,7 +744,7 @@ test "mutation 2026-11-28: prepareBlindSign draws o, wr, k_i, wk_i, wm_j in that
     var wr: Fr = undefined;
     var k: [2]Fr = undefined;
     var wk: [2]Fr = undefined;
-    var wm: [4]Fr = undefined;
+    var wm: [2]Fr = undefined;
     ent.scalar(&o);
     ent.scalar(&wr);
     for (&k) |*x| ent.scalar(x);
@@ -759,7 +762,8 @@ test "mutation 2026-11-28: prepareBlindSign draws o, wr, k_i, wk_i, wm_j in that
         try testing.expect(req.proof.rk[i].eql(wk[i].sub(c.mul(k[i]))));
         try testing.expect(sameG1(req.ciphertexts[i].a, jac(g1.Affine.generator).scalarMul(k[i]).toAffine()));
     }
-    for (0..4) |i| try testing.expect(req.proof.rm[i].eql(wm[i].sub(c.mul(attrs[i]))));
+    for (0..2) |i| try testing.expect(req.proof.rm[i].eql(wm[i].sub(c.mul(attrs[i]))));
+    for (2..4) |i| try testing.expect(req.proof.rm[i].eql(c.mul(attrs[i]).neg()));
 }
 
 /// A generator that answers its first `zero_draws` calls with zero bytes.
@@ -849,7 +853,8 @@ fn forge(allocator: std.mem.Allocator, parameters: Parameters, gamma: g1.Affine,
         ent.scalar(&wr);
         ent.scalar(&k);
         ent.scalar(&wk);
-        for (wm[0..q]) |*x| ent.scalar(x);
+        wm = @splat(Fr.zero); // a public attribute has no witness
+        ent.scalar(&wm[0]);
         var cm_acc = g1gen.scalarMul(o);
         var cw_acc = g1gen.scalarMul(wr);
         for (parameters.hs, 0..) |hi, i| {
@@ -951,4 +956,63 @@ test "mutation 2026-11-28: blindSign refuses a share with the wrong number of ex
     var short = s.kk.sk_shares[0];
     short.ys = short.ys[0..2];
     try testing.expectError(error.MismatchedAttributes, blindSign(allocator, &short, s.p, s.eg.gamma, &req, &public));
+}
+
+// ── no-panic sweep 2026-12-22 ────────────────────────────────────────────────
+
+/// A request with no private attribute whose `cm` holds `committed` while the
+/// proof hashes `claimed`: every equation of π_s holds, for the same `cm`
+/// whatever is claimed (`seed` fixes `o`).
+fn claimOtherPublic(allocator: std.mem.Allocator, parameters: Parameters, gamma: g1.Affine, seed: u64, committed: []const Fr, claimed: []const Fr) !BlindSignRequest {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const ent = keys.Entropy{ .seeded_for_test = prng.random() };
+    var o: Fr = undefined;
+    var wr: Fr = undefined;
+    ent.scalar(&o);
+    ent.scalar(&wr);
+    const rm = try allocator.alloc(Fr, parameters.q);
+    for (rm) |*w| ent.scalar(w);
+    var cm = jac(g1.Affine.generator).scalarMul(o);
+    var cw = jac(g1.Affine.generator).scalarMul(wr);
+    for (parameters.hs, committed, rm) |hi, m, w| {
+        cm = cm.add(jac(hi).scalarMul(m));
+        cw = cw.add(jac(hi).scalarMul(w));
+    }
+    const cma = cm.toAffine();
+    const h = bls.hash_to_curve.hashToCurveG1(&g1.toBytesCompressed(cma), params_mod.base_dst);
+    const c = blindChallenge(parameters, gamma, cma, h, &.{}, claimed, cw.toAffine(), &.{}, &.{});
+    for (rm, committed) |*r, m| r.* = r.sub(c.mul(m));
+    return .{ .cm = cma, .ciphertexts = &.{}, .proof = .{ .challenge = c, .rr = wr.sub(c.mul(o)), .rk = &.{}, .rm = rm } };
+}
+
+test "sweep: blindSign refuses public attributes that cm does not hold (two on one base forge a third)" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0x5EE1);
+    defer s.deinit(allocator);
+    const a = [_]Fr{ frOf(1), frOf(18), frOf(3), frOf(4) };
+    const b = [_]Fr{ frOf(1), frOf(17), frOf(3), frOf(4) };
+    var on_a: ?g1.Affine = null;
+    var on_b: ?g1.Affine = null;
+    var h: g1.Affine = undefined;
+    for ([_]*const [4]Fr{ &a, &b }, [_]*?g1.Affine{ &on_a, &on_b }) |claimed, slot| {
+        const committed = [_]Fr{ frOf(9), frOf(9), frOf(9), frOf(9) };
+        var req = try claimOtherPublic(allocator, s.p, s.eg.gamma, 77, &committed, claimed);
+        defer req.deinit(allocator);
+        h = req.base();
+        var partials: [2]PartialCredential = undefined;
+        for (&partials, s.kk.sk_shares[0..2]) |*pc, *share| {
+            const bs = blindSign(allocator, share, s.p, s.eg.gamma, &req, claimed) catch |err| {
+                try testing.expectEqual(error.InvalidProof, err);
+                break;
+            };
+            pc.* = unblind(&s.eg, &bs);
+        } else slot.* = (try credential.aggregateCredential(allocator, &partials, 2)).s;
+    }
+    if (on_a != null and on_b != null) {
+        // 2·σ_a − σ_b is a credential on (1, 19, 3, 4), which nobody asked for.
+        const third = [_]Fr{ frOf(1), frOf(19), frOf(3), frOf(4) };
+        const forged = jac(on_a.?).add(jac(on_a.?)).add(jac(on_b.?).negate()).toAffine();
+        if (credential.psVerifyPlain(s.kk.master_vk, .{ .h = h, .s = forged }, &third)) return error.BlindCredentialForged;
+    }
+    try testing.expect(on_a == null and on_b == null);
 }
