@@ -650,6 +650,12 @@ robustness and containment, not confidentiality or integrity against an active a
 - **IEC timer / counter and HS counter element widths** (`items.zig` `TransportSize.elementBytes`: 4, 4 and 2
   octets). No source cited by this module states them, so a test could only repeat the number. Needs a
   trace or a document that gives the on-wire element size of transport sizes 0x1E, 0x1F and 0x20.
+  Checked 2026-12-22, permissive sources only, none states the width: Apache PLC4X `s7.mspec` (Apache-2.0; its
+  `TransportSize` enum has no entry for these codes: its `0x1E`/`0x1F` are `DATE_AND_LTIME`/`LDT` of 8 octets under
+  a different numbering, and nothing at `0x20`); python-snap7 (MIT; `WordLen` and `S7WordLen` go no further than
+  counter `0x1C` and timer `0x1D`); gopacket `layers/s7comm.go` (BSD-style; names and codes `0x1E` IEC TIMER,
+  `0x1F` IEC COUNTER, `0x20` HS COUNTER are confirmed, but no element size: its length conversion treats these
+  as plain octet counts). Wireshark and snap7 (GPL/LGPL) were not opened. So 4, 4 and 2 stay unanchored.
 - **SZL 0x0424 record header octets** (`server.zig`, the first three octets of the synthesised record,
   `0x51 0x44 0xFF`). The status octet is anchored (a third-party decoder reads it); the three octets before
   it are not specified by a source this module cites. Needs the record layout from Siemens' SZL

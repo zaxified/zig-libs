@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, RGB/grey/alpha images and JPEG pass-through, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -76,6 +76,10 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// would be drawn as the "missing" box and copy as nothing) or one a
     /// `ToUnicode` map may not hold (U+0000, U+FFFE, U+FFFF).
     UnmappedText,
+    /// A named destination whose name is empty, has a character outside
+    /// printable ASCII or is already taken; or a link to a page that does not
+    /// exist yet, or to a name that no destination of the document has.
+    BadDestination,
 };
 
 pub const Color = struct {
@@ -303,11 +307,86 @@ pub const TextStyle = struct {
     color: Color = .black,
 };
 
+/// How the open end of a stroked line is finished (`J`, ISO 32000-1 8.4.3.3).
+pub const Cap = enum {
+    /// Square off at the end point (the PDF default, `0 J`).
+    butt,
+    /// A half circle of the line's width round the end point (`1 J`).
+    round,
+    /// Square off half the line's width beyond the end point (`2 J`).
+    projecting_square,
+};
+
+/// How two stroked segments meet at a corner (`j`, ISO 32000-1 8.4.3.4).
+pub const Join = enum {
+    /// Extend the outer edges to a point, up to `Stroke.miter_limit` (the PDF default, `0 j`).
+    miter,
+    /// A circular arc round the corner (`1 j`).
+    round,
+    /// Cut the corner off flat (`2 j`).
+    bevel,
+};
+
 pub const Stroke = struct {
     width: f64 = 0.5,
     color: Color = .black,
     /// Lengths of a dash and the gap behind it.
     dash: ?[2]f64 = null,
+    /// The end of an open line or a dash. An operator is written only when it
+    /// differs from the PDF default, and undone after the stroke.
+    cap: Cap = .butt,
+    /// The corners of a line. Same rule as `cap`.
+    join: Join = .miter,
+    /// A mitered corner sharper than this ratio of miter length to line width
+    /// (ISO 32000-1 8.4.3.5) is bevelled instead. Not below 1 (`BadNumber`: the PDF defines nothing lower)
+    /// and finite; the default is the PDF's 10.
+    miter_limit: f64 = 10,
+};
+
+/// How the numbers of a range of pages are written (`/S` of ISO 32000-1
+/// 12.4.2): 1 2 3, I II III, i ii iii, A B C ... Z AA BB, a b c ... z aa bb.
+pub const LabelStyle = enum { decimal, roman_upper, roman_lower, letters_upper, letters_lower };
+
+/// The labels of a run of pages from a first one on, up to the next
+/// `Document.setPageLabel` (ISO 32000-1 12.4.2).
+pub const PageLabel = struct {
+    /// Null: the label is the prefix alone.
+    style: ?LabelStyle = .decimal,
+    /// Text before the number ("A-"); UTF-8.
+    prefix: []const u8 = "",
+    /// The number of the first page of the run, from 1 to 10^9.
+    start: u32 = 1,
+};
+
+/// How what is painted is combined with what is below it (ISO 32000-1 11.3.5,
+/// the separable and non-separable blend modes).
+pub const BlendMode = enum {
+    normal,
+    multiply,
+    screen,
+    overlay,
+    darken,
+    lighten,
+    color_dodge,
+    color_burn,
+    hard_light,
+    soft_light,
+    difference,
+    exclusion,
+    hue,
+    saturation,
+    color,
+    luminosity,
+};
+
+/// Opacity and blend mode of what is painted until `Page.popGraphicsState`
+/// (`ca`, `CA`, `BM` of an `/ExtGState`, ISO 32000-1 8.4.5, 11.6.4.4). Null
+/// leaves that setting as it is. Fills, text and images take `fill`; strokes
+/// take `stroke`. Opacities are 0 (invisible) to 1, written with four decimals.
+pub const Transparency = struct {
+    fill: ?f64 = null,
+    stroke: ?f64 = null,
+    blend: ?BlendMode = null,
 };
 
 /// Pixels row by row from the top, no padding between rows, 8 bits a channel.
@@ -332,6 +411,14 @@ const Font = struct {
 };
 
 const Attached = struct { name: []u8, spec: u32 };
+
+const Label = struct { page: u32, style: ?LabelStyle, prefix: []u8, start: u32 };
+
+/// An `/ExtGState`: opacities in ten-thousandths, as they are written.
+const GState = struct { fill: ?u16, stroke: ?u16, blend: ?BlendMode };
+
+/// A named destination: the page object, and y counted from the page's bottom.
+const Dest = struct { name: []u8, page: u32, y: f64 };
 
 const Bookmark = struct { level: u8, title: []u8, page: u32, y: f64 };
 
@@ -380,6 +467,13 @@ pub const Document = struct {
     images: std.ArrayList(u32) = .empty,
     shadings: std.ArrayList(u32) = .empty,
     pages: std.ArrayList(u32) = .empty,
+    /// The height of each page of `pages`, for a link that goes there.
+    heights: std.ArrayList(f64) = .empty,
+    labels: std.ArrayList(Label) = .empty,
+    gstates: std.ArrayList(GState) = .empty,
+    dests: std.ArrayList(Dest) = .empty,
+    /// The names links go to, to check that each has a destination at `finish`.
+    dest_refs: std.ArrayList([]u8) = .empty,
     bookmarks: std.ArrayList(Bookmark) = .empty,
     attachments: std.ArrayList(Attached) = .empty,
     /// Tagged: the structure elements, the open ones (a stack of indexes) and
@@ -447,6 +541,14 @@ pub const Document = struct {
         d.images.deinit(gpa);
         d.shadings.deinit(gpa);
         d.pages.deinit(gpa);
+        d.heights.deinit(gpa);
+        for (d.labels.items) |l| gpa.free(l.prefix);
+        d.labels.deinit(gpa);
+        d.gstates.deinit(gpa);
+        for (d.dests.items) |x| gpa.free(x.name);
+        d.dests.deinit(gpa);
+        for (d.dest_refs.items) |x| gpa.free(x);
+        d.dest_refs.deinit(gpa);
         d.offsets.deinit(gpa);
         d.scratch.deinit();
         gpa.free(d.window);
@@ -566,6 +668,41 @@ pub const Document = struct {
         return @fromBackingInt(@intCast(d.shadings.items.len - 1));
     }
 
+    /// Labels the pages from page `first_page` (counted from 0) on, up to the
+    /// next label: roman front matter, "A-1" (`/PageLabels`, ISO 32000-1
+    /// 12.4.2). A viewer shows the label next to the page number. Pages before
+    /// the first label are numbered 1, 2, 3; a second call for the same page
+    /// replaces the first. Labels may be set before the pages exist; one for a
+    /// page the document does not have at `finish` (or gave up) is left out.
+    /// `first_page` and `start` are at most 10^9 and `start` at least 1
+    /// (`BadNumber`); the prefix is UTF-8 (`InvalidUtf8`).
+    pub fn setPageLabel(d: *Document, first_page: u32, label: PageLabel) Error!void {
+        if (label.start < 1 or label.start > 1_000_000_000 or first_page > 1_000_000_000) return error.BadNumber;
+        if (!std.unicode.utf8ValidateSlice(label.prefix)) return error.InvalidUtf8;
+        try d.labels.ensureUnusedCapacity(d.gpa, 1);
+        const prefix = try d.gpa.dupe(u8, label.prefix);
+        const entry: Label = .{ .page = first_page, .style = label.style, .prefix = prefix, .start = label.start };
+        for (d.labels.items) |*l| if (l.page == first_page) {
+            d.gpa.free(l.prefix);
+            l.* = entry;
+            return;
+        };
+        d.labels.appendAssumeCapacity(entry);
+    }
+
+    /// The `/ExtGState` of the document that says `t`, made when there is none.
+    fn gstateIndex(d: *Document, t: Transparency) Error!usize {
+        const q = struct {
+            fn of(v: ?f64) ?u16 {
+                return @intFromFloat(@round((v orelse return null) * 10000));
+            }
+        }.of;
+        const g: GState = .{ .fill = q(t.fill), .stroke = q(t.stroke), .blend = t.blend };
+        for (d.gstates.items, 0..) |x, i| if (std.meta.eql(x, g)) return i;
+        try d.gstates.append(d.gpa, g);
+        return d.gstates.items.len - 1;
+    }
+
     /// Puts a file into the document. It is listed in the catalog's `AF`
     /// array and `EmbeddedFiles` names, as PDF/A-3 wants for every file; viewers
     /// offer it for saving. A refused file leaves the document as it was.
@@ -677,6 +814,12 @@ pub const Document = struct {
     /// the writer. The document is complete then; only `deinit` may follow.
     pub fn finish(d: *Document) Error!void {
         const gpa = d.gpa;
+        // before anything is written: a link to a name nobody defined is the caller's slip
+        for (d.dest_refs.items) |ref| {
+            var found = false;
+            for (d.dests.items) |x| found = found or std.mem.eql(u8, x.name, ref);
+            if (!found) return error.BadDestination;
+        }
         if (d.pages.items.len == 0) { // a document has at least a page
             var p = try d.addPage(.a4);
             defer p.deinit();
@@ -696,6 +839,23 @@ pub const Document = struct {
             if (d.shadings.items.len > 0) {
                 try w.writeAll(" /Shading <<");
                 for (d.shadings.items, 0..) |id, i| try w.print(" /Sh{d} {d} 0 R", .{ i, id });
+                try w.writeAll(" >>");
+            }
+            if (d.gstates.items.len > 0) {
+                try w.writeAll(" /ExtGState <<");
+                for (d.gstates.items, 0..) |g, i| {
+                    try w.print(" /GS{d} << /Type /ExtGState", .{i});
+                    if (g.stroke) |v| {
+                        try w.writeAll(" /CA ");
+                        try writeNumber(w, @as(f64, @floatFromInt(v)) / 10000);
+                    }
+                    if (g.fill) |v| {
+                        try w.writeAll(" /ca ");
+                        try writeNumber(w, @as(f64, @floatFromInt(v)) / 10000);
+                    }
+                    if (g.blend) |b| try w.print(" /BM /{s}", .{blendName(b)});
+                    try w.writeAll(" >>");
+                }
                 try w.writeAll(" >>");
             }
             try w.writeAll(" >>");
@@ -746,14 +906,38 @@ pub const Document = struct {
             if (d.attachments.items.len > 0) {
                 try w.writeAll(" /AF [");
                 for (d.attachments.items, 0..) |a, i| try w.print("{s}{d} 0 R", .{ if (i == 0) "" else " ", a.spec });
-                try w.writeAll("] /Names << /EmbeddedFiles << /Names [");
-                for (d.attachments.items, 0..) |a, i| {
-                    if (i > 0) try w.writeByte(' ');
-                    try writeString(w, a.name);
-                    try w.print(" {d} 0 R", .{a.spec});
-                }
-                try w.writeAll("] >> >>");
+                try w.writeAll("]");
             }
+            if (d.attachments.items.len > 0 or d.dests.items.len > 0) {
+                try w.writeAll(" /Names <<");
+                if (d.dests.items.len > 0) {
+                    std.mem.sort(Dest, d.dests.items, {}, struct {
+                        fn less(_: void, a: Dest, b: Dest) bool {
+                            return std.mem.lessThan(u8, a.name, b.name);
+                        }
+                    }.less);
+                    try w.writeAll(" /Dests << /Names [");
+                    for (d.dests.items, 0..) |x, i| {
+                        if (i > 0) try w.writeByte(' ');
+                        try writeString(w, x.name);
+                        try w.print(" [{d} 0 R /XYZ null ", .{x.page});
+                        try writeNumber(w, x.y);
+                        try w.writeAll(" null]");
+                    }
+                    try w.writeAll("] >>");
+                }
+                if (d.attachments.items.len > 0) {
+                    try w.writeAll(" /EmbeddedFiles << /Names [");
+                    for (d.attachments.items, 0..) |a, i| {
+                        if (i > 0) try w.writeByte(' ');
+                        try writeString(w, a.name);
+                        try w.print(" {d} 0 R", .{a.spec});
+                    }
+                    try w.writeAll("] >>");
+                }
+                try w.writeAll(" >>");
+            }
+            try d.writeLabels(w);
             if (struct_root != 0) try w.print(" /MarkInfo << /Marked true >> /StructTreeRoot {d} 0 R", .{struct_root});
             if (outline) |id| try w.print(" /Outlines {d} 0 R /PageMode /UseOutlines", .{id});
             if (d.opts.language.len > 0) {
@@ -1046,6 +1230,41 @@ pub const Document = struct {
         return root_id;
     }
 
+    /// `/PageLabels`: a number tree of the labels in page order, one for each
+    /// run. Page 0 always has one (the default numbering where the caller gave
+    /// none). Nothing when no label is left for a page that is in the document.
+    fn writeLabels(d: *Document, w: *Writer) Error!void {
+        std.mem.sort(Label, d.labels.items, {}, struct {
+            fn less(_: void, a: Label, b: Label) bool {
+                return a.page < b.page;
+            }
+        }.less);
+        var n: usize = 0; // those of pages that exist
+        while (n < d.labels.items.len and d.labels.items[n].page < d.pages.items.len) n += 1;
+        if (n == 0) return;
+        try w.writeAll(" /PageLabels << /Nums [");
+        if (d.labels.items[0].page != 0) try w.writeAll("0 << /S /D >> ");
+        for (d.labels.items[0..n], 0..) |l, i| {
+            if (i > 0) try w.writeByte(' ');
+            try w.print("{d} << ", .{l.page});
+            if (l.style) |st| try w.print("/S /{c} ", .{@as(u8, switch (st) {
+                .decimal => 'D',
+                .roman_upper => 'R',
+                .roman_lower => 'r',
+                .letters_upper => 'A',
+                .letters_lower => 'a',
+            })});
+            if (l.prefix.len > 0) {
+                try w.writeAll("/P ");
+                try writeString(w, l.prefix);
+                try w.writeByte(' ');
+            }
+            if (l.start != 1) try w.print("/St {d} ", .{l.start});
+            try w.writeAll(">>");
+        }
+        try w.writeAll("] >>");
+    }
+
     /// The tree of bookmarks; null without any.
     fn writeBookmarks(d: *Document) Error!?u32 {
         const list = d.bookmarks.items;
@@ -1288,7 +1507,7 @@ pub const Page = struct {
         } else if (style.fill != null) {
             try w.print("f{s}\n", .{star});
         } else try w.writeAll("S\n");
-        if (style.stroke) |s| if (s.dash != null) try w.writeAll("[] 0 d\n");
+        if (style.stroke) |s| try p.endStroke(s);
         try p.endContent(marked);
     }
 
@@ -1394,7 +1613,7 @@ pub const Page = struct {
         try w.writeAll("m ");
         try writeNumbers(w, &.{ x2, p.size.h - y2 });
         try w.writeAll("l S\n");
-        if (stroke.dash != null) try w.writeAll("[] 0 d\n");
+        try p.endStroke(stroke);
         try p.endContent(marked);
     }
 
@@ -1406,7 +1625,7 @@ pub const Page = struct {
         try p.beginStroke(stroke);
         try p.rectPath(r);
         try p.content.writer.writeAll("S\n");
-        if (stroke.dash != null) try p.content.writer.writeAll("[] 0 d\n");
+        try p.endStroke(stroke);
         try p.endContent(marked);
     }
 
@@ -1454,9 +1673,89 @@ pub const Page = struct {
         try p.content.writer.writeAll("Q\n");
     }
 
+    /// What follows is painted with the opacity and blend mode of `t` (fills,
+    /// text and images by `t.fill`, strokes by `t.stroke`) until `popGraphicsState`
+    /// (`gs` with an `/ExtGState`, ISO 32000-1 8.4.5; the states are shared
+    /// by the whole document and written once each). An opacity outside 0 to 1
+    /// is `BadNumber`. States and clips nest in one stack, and the ones left
+    /// open close with the page. Masks are not here. With none of the three set
+    /// it only saves the state.
+    pub fn pushGraphicsState(p: *Page, t: Transparency) Error!void {
+        try checkNumbers(&.{ t.fill orelse 0, t.stroke orelse 0 });
+        for ([_]?f64{ t.fill, t.stroke }) |v| if (v) |o| if (o < 0 or o > 1) return error.BadNumber;
+        const w = &p.content.writer;
+        if (t.fill == null and t.stroke == null and t.blend == null) {
+            try w.writeAll("q\n");
+        } else {
+            const i = try p.doc.gstateIndex(t);
+            try w.print("q /GS{d} gs\n", .{i});
+        }
+        p.clips += 1;
+    }
+
+    /// Ends the innermost `pushGraphicsState` or `pushClip` (`NoClip` with
+    /// none): the opacity and the clip of before are back.
+    pub fn popGraphicsState(p: *Page) Error!void {
+        return p.popClip();
+    }
+
     /// Opens the address when the rectangle is clicked. Bytes an address cannot
     /// have (spaces, controls, anything past ASCII) are percent-coded.
     pub fn link(p: *Page, r: Rect, uri: []const u8) Error!void {
+        return p.addLink(r, .{ .uri = uri });
+    }
+
+    /// Jumps to a page of this document, to the height `y` of it (as bookmarks
+    /// do, `/Dest [page /XYZ null y null]`), when the rectangle is clicked.
+    /// `page_index` counts from 0 and names a page already ended or this one;
+    /// a page further on is `BadDestination` (point to it by name, see
+    /// `destination` and `linkToName`). `y` is in the target page's own
+    /// coordinates, from its top. In a tagged document it is a `Link` element's
+    /// annotation like `link`.
+    pub fn linkToPage(p: *Page, r: Rect, page_index: u32, y: f64) Error!void {
+        try checkRect(r);
+        try checkNumbers(&.{y});
+        const d = p.doc;
+        if (page_index > d.pages.items.len) return error.BadDestination;
+        const here = page_index == d.pages.items.len;
+        const id = if (here) p.id else d.pages.items[page_index];
+        const h = if (here) p.size.h else d.heights.items[page_index];
+        return p.addLink(r, .{ .page = .{ .id = id, .y = h - y } });
+    }
+
+    /// Jumps to the named destination `name` (`destination`, on this page or
+    /// any other, before or after this call) when the rectangle is clicked.
+    /// `Document.finish` refuses a document with a link to a name that no
+    /// destination has (`BadDestination`). The name is printable ASCII.
+    pub fn linkToName(p: *Page, r: Rect, name: []const u8) Error!void {
+        try checkRect(r);
+        if (!destName(name)) return error.BadDestination;
+        return p.addLink(r, .{ .name = name });
+    }
+
+    /// Gives the height `y` of this page (from its top) the name `name`, for
+    /// `linkToName`; viewers list and jump to them as well (`/Names /Dests`,
+    /// ISO 32000-1 12.3.2.3). A name is 1 or more characters of printable
+    /// ASCII and unique in the document (`BadDestination`).
+    pub fn destination(p: *Page, name: []const u8, y: f64) Error!void {
+        try checkNumbers(&.{y});
+        if (!destName(name)) return error.BadDestination;
+        const d = p.doc;
+        for (d.dests.items) |x| if (std.mem.eql(u8, x.name, name)) return error.BadDestination;
+        try d.dests.ensureUnusedCapacity(d.gpa, 1);
+        const copy = try d.gpa.dupe(u8, name);
+        d.dests.appendAssumeCapacity(.{ .name = copy, .page = p.id, .y = p.size.h - y });
+    }
+
+    /// Everything a link annotation can go to.
+    const Action = union(enum) {
+        uri: []const u8,
+        page: struct { id: u32, y: f64 },
+        name: []const u8,
+    };
+
+    /// Makes `action` happen when the rectangle is clicked.
+    fn addLink(p: *Page, r: Rect, action: Action) Error!void {
         try checkRect(r);
         const d = p.doc;
         // tagged: the annotation is a kid of the open `Link` element
@@ -1467,6 +1766,12 @@ pub const Page = struct {
             try d.elems.items[owner].kids.ensureUnusedCapacity(d.gpa, 1);
         }
         try p.links.ensureUnusedCapacity(d.gpa, 1);
+        var ref: []u8 = &.{};
+        if (action == .name) {
+            try d.dest_refs.ensureUnusedCapacity(d.gpa, 1);
+            ref = try d.gpa.dupe(u8, action.name);
+        }
+        errdefer d.gpa.free(ref);
         const id = try d.newId();
         const w = d.begin();
         try w.writeAll("<< /Type /Annot /Subtype /Link /F 4 /Border [0 0 0] /Rect [");
@@ -1483,16 +1788,31 @@ pub const Page = struct {
                 try writeString(w, alt);
             }
         }
-        try w.writeAll(" /A << /S /URI /URI ");
-        try w.writeByte('(');
-        for (uri) |c| switch (c) {
-            '(', ')', '\\' => try w.writeAll(&.{ '\\', c }),
-            '!'...'\'', '*'...'[', ']'...'~' => try w.writeByte(c),
-            else => try w.print("%{X:0>2}", .{c}),
-        };
-        try w.writeByte(')');
-        try w.writeAll(" >> >>");
+        switch (action) {
+            .uri => |uri| {
+                try w.writeAll(" /A << /S /URI /URI ");
+                try w.writeByte('(');
+                for (uri) |c| switch (c) {
+                    '(', ')', '\\' => try w.writeAll(&.{ '\\', c }),
+                    '!'...'\'', '*'...'[', ']'...'~' => try w.writeByte(c),
+                    else => try w.print("%{X:0>2}", .{c}),
+                };
+                try w.writeByte(')');
+                try w.writeAll(" >>");
+            },
+            .page => |t| {
+                try w.print(" /Dest [{d} 0 R /XYZ null ", .{t.id});
+                try writeNumber(w, t.y);
+                try w.writeAll(" null]");
+            },
+            .name => |n| {
+                try w.writeAll(" /Dest ");
+                try writeString(w, n);
+            },
+        }
+        try w.writeAll(" >>");
         try d.end(id);
+        if (action == .name) d.dest_refs.appendAssumeCapacity(ref);
         p.links.appendAssumeCapacity(id);
         if (d.opts.tagged) {
             d.elems.items[owner].kids.appendAssumeCapacity(.{ .objr = .{ .page = p.id, .annot = id } });
@@ -1516,6 +1836,7 @@ pub const Page = struct {
         while (p.clips > 0) try p.popClip();
         p.artifact = null;
         try d.pages.ensureUnusedCapacity(d.gpa, 1);
+        try d.heights.ensureUnusedCapacity(d.gpa, 1);
         const has_content = p.mcids.items.len > 0;
         if (has_content) {
             try d.parents.ensureUnusedCapacity(d.gpa, 1);
@@ -1540,6 +1861,7 @@ pub const Page = struct {
         try w.writeAll(" >>");
         try d.end(p.id);
         d.pages.appendAssumeCapacity(p.id);
+        d.heights.appendAssumeCapacity(p.size.h);
     }
 
     /// The path construction operators, y turned up.
@@ -1588,6 +1910,22 @@ pub const Page = struct {
             try writeNumbers(w, &dash);
             try w.writeAll("] 0 d ");
         }
+        // the graphics state outlives the call: `endStroke` puts these back
+        if (s.cap != .butt) try w.print("{d} J ", .{@as(u8, if (s.cap == .round) 1 else 2)});
+        if (s.join != .miter) try w.print("{d} j ", .{@as(u8, if (s.join == .round) 1 else 2)});
+        if (s.miter_limit != 10) {
+            try writeNumber(w, s.miter_limit);
+            try w.writeAll(" M ");
+        }
+    }
+
+    /// Undoes what `beginStroke` set that the next drawing call would inherit.
+    fn endStroke(p: *Page, s: Stroke) Error!void {
+        const w = &p.content.writer;
+        if (s.dash != null) try w.writeAll("[] 0 d\n");
+        if (s.cap != .butt) try w.writeAll("0 J\n");
+        if (s.join != .miter) try w.writeAll("0 j\n");
+        if (s.miter_limit != 10) try w.writeAll("10 M\n");
     }
 };
 
@@ -1615,6 +1953,34 @@ fn roleName(r: Role) []const u8 {
         .figure => "Figure",
         .link => "Link",
         .span => "Span",
+    };
+}
+
+/// A destination's name: 1 or more characters of printable ASCII.
+fn destName(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c < 0x20 or c > 0x7e) return false;
+    return true;
+}
+
+fn blendName(b: BlendMode) []const u8 {
+    return switch (b) {
+        .normal => "Normal",
+        .multiply => "Multiply",
+        .screen => "Screen",
+        .overlay => "Overlay",
+        .darken => "Darken",
+        .lighten => "Lighten",
+        .color_dodge => "ColorDodge",
+        .color_burn => "ColorBurn",
+        .hard_light => "HardLight",
+        .soft_light => "SoftLight",
+        .difference => "Difference",
+        .exclusion => "Exclusion",
+        .hue => "Hue",
+        .saturation => "Saturation",
+        .color => "Color",
+        .luminosity => "Luminosity",
     };
 }
 
@@ -2024,8 +2390,8 @@ fn checkRect(r: Rect) error{BadNumber}!void {
 }
 
 fn checkStroke(s: Stroke) error{BadNumber}!void {
-    try checkNumbers(&.{s.width});
-    if (s.width < 0) return error.BadNumber;
+    try checkNumbers(&.{ s.width, s.miter_limit });
+    if (s.width < 0 or s.miter_limit < 1) return error.BadNumber;
     const dash = s.dash orelse return;
     try checkNumbers(&dash);
     // a dash of 0 as it is written would be one, too
@@ -2143,5 +2509,6 @@ test {
     _ = @import("pdfa_tests.zig");
     _ = @import("graphics_tests.zig");
     _ = @import("tagged_tests.zig");
+    _ = @import("features_tests.zig");
     _ = @import("fuzz_test.zig");
 }

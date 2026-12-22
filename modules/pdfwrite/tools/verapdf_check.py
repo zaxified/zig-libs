@@ -170,4 +170,56 @@ with tempfile.TemporaryDirectory() as tmp:
     rejected("a tagged document that says it is not marked", patched(tmp, td, "marked", b"/Marked true", b"/Marked  fal"), "3a", "6.7.2.2")
     rejected("a PDF/UA claim removed (ua1 needs pdfuaid)", patched(tmp, td, "ua", b"<pdfuaid:part>1<", b"<pdfuaid:part>2<"), "ua1", "5")
 
+    # ── page labels, opacity and blend modes, caps and joins, internal links ──
+    # (the example's `features` page). The expected values are worked out from ISO 32000-1
+    # (11.3.5 multiply, 11.6.4.4 ca, 8.4.3.3 caps) and the example's numbers.
+    feat = {}
+    for lv, name in (("b", "3b"), ("u", "3u"), ("a", "3a")):
+        feat[lv] = os.path.join(tmp, "f%s.pdf" % lv)
+        subprocess.run([example, font, feat[lv], icc, lv, "no", "features"], check=True)
+        compliant(feat[lv], name, name)
+    compliant(feat["a"], "ua1", "ua")
+    fraw = os.path.join(tmp, "fraw.pdf")
+    subprocess.run([example, font, fraw, icc, "a", "raw", "features"], check=True)
+    compliant(fraw, "ua1", "ua")
+    fd = open(feat["b"], "rb").read()
+    claim("the features are in the file (ExtGState with ca, CA, BM; PageLabels; named destinations)",
+          b"/ExtGState << /GS0 << /Type /ExtGState /CA 0.25 /ca 0.5 /BM /Multiply >>" in fd and b"/PageLabels << /Nums [0 << /S /r >> 2 << /S /D /P (A-) /St 3 >>] >>" in fd
+          and b"/Dests << /Names [(end) [" in fd and b"/Dest (end)" in fd and b"/Dest (start)" in fd and b"/Dest [" in fd)
+    rejected("a blend mode that is none", patched(tmp, fd, "blend", b"/BM /Multiply", b"/BM /Multiplx"), "3b")
+    code, out, err = run("qpdf", "--check", "--warning-exit-0", feat["a"])
+    claim("qpdf finds no error in the features file", code == 0 and "WARNING" not in out + err, out + err)
+    code, out, err = run("qpdf", "--json=latest", "--json-key=pagelabels", feat["b"])
+    labels = [(e["index"], e["label"]) for e in __import__("json").loads(out)["pagelabels"]] if code == 0 else []
+    # qpdf writes a text string as "u:..." and fills in the default start
+    claim("qpdf reads the page labels: roman from page 1, A-3 from page 3", labels == [
+        (0, {"/S": "/r", "/St": 1}), (2, {"/S": "/D", "/P": "u:A-", "/St": 3})], labels)
+    code, out, err = run("pdfinfo", "-dests", feat["b"])
+    print("info pdfinfo -dests:", out.strip().replace("\n", " | ")[:300])
+    claim("poppler lists the named destinations: start at page 1, 792 up (842 - 50), end at page 3, 802 up",
+          re.search(r'^\s*1 \[ XYZ null\s+792 null\s*\] "start"$', out, re.M) is not None
+          and re.search(r'^\s*3 \[ XYZ null\s+802 null\s*\] "end"$', out, re.M) is not None, out + err)
+
+    def pixel(path, x, y):
+        r = subprocess.run(["pdftoppm", "-f", "3", "-l", "3", "-r", "72", "-x", str(x), "-y", str(y), "-W", "1", "-H", "1", path],
+                           capture_output=True)
+        body = r.stdout
+        return tuple(body[-3:]) if r.returncode == 0 and len(body) >= 3 else None
+
+    def near(got, want, tol=6):
+        return got is not None and all(abs(a - b) <= tol for a, b in zip(got, want))
+
+    # the page is 595 x 842 pt at 72 dpi: one point a pixel, y from the top
+    red = pixel(feat["b"], 60, 90)
+    both = pixel(feat["b"], 125, 120)
+    blue = pixel(feat["b"], 175, 150)
+    claim("the red box is red (220 30 30), without opacity", near(red, (220, 30, 30)), red)
+    claim("blue at 0.5 over white, multiply: (127 127 237), over the red box: (110 15 28)",
+          near(blue, (127, 127, 237)) and near(both, (110, 15, 28)), (blue, both))
+    round_in, round_out = pixel(feat["b"], 47, 200), pixel(feat["b"], 43, 200)
+    square_in, square_out = pixel(feat["b"], 47, 230), pixel(feat["b"], 42, 230)
+    claim("a round cap reaches 5 points beyond the end of a line of width 10 (inked at 3, not at 7)",
+          near(round_in, (0, 0, 0)) and near(round_out, (255, 255, 255)), (round_in, round_out))
+    claim("a projecting square cap does too (inked at 3 beyond, white at 8)", near(square_in, (0, 0, 0)) and near(square_out, (255, 255, 255)), (square_in, square_out))
+
 sys.exit(1 if failed else 0)

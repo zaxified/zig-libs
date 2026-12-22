@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — BREAKING (a new `Error` member, for an exhaustive `switch`) but otherwise ADDITIVE: stroke caps, joins and the miter
+  limit (`Stroke.cap`, `.join`, `.miter_limit`: `J`, `j`, `M`, written only when they differ from the PDF default, and
+  undone after the stroke; a limit below 1 is `BadNumber`); page labels (`Document.setPageLabel`, a `/PageLabels` number
+  tree: decimal, roman, letters, prefix, start); constant opacity and blend modes (`Page.pushGraphicsState` /
+  `popGraphicsState` with `Transparency` and `BlendMode`: `/ExtGState` `ca`, `CA`, `BM`, one per combination in the
+  document; an opacity outside 0..1 is `BadNumber`; masks are not done); internal links and named destinations
+  (`Page.linkToPage`, `Page.destination`, `Page.linkToName`: `/Dest` in a link annotation, a `/Names /Dests` name tree;
+  tagged documents take them through the `Link` element like `link`). New error `BadDestination`. Output of calls that
+  do not use the new fields is byte for byte what it was. veraPDF 1.30.4: the example's `features` page is compliant as
+  PDF/A-3b, 3u, 3a and PDF/UA-1.
 - **2026-12-22** — `addFont` takes fonts with CFF outlines (version 1; `fontsubset.Font.parse` accepts them): the
   CID-keyed subset goes in as `/FontFile3` `/Subtype /CIDFontType0C` under a `CIDFontType0` descendant
   (Adobe-Identity-0, no `/CIDToGIDMap`); `/W`, `ToUnicode`, tagged output and PDF/A-3 levels B, U and A work as with

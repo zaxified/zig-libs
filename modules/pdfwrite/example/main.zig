@@ -3,7 +3,7 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font out.pdf [srgb.icc [b|u|a [raw]]]]
+//!     example [font out.pdf [srgb.icc [b|u|a [raw [features]]]]]
 //!
 //! The font is TrueType or CFF (OpenType `.otf`, or the first face of a collection).
 //! Without arguments it draws the parts that need no font and checks them.
@@ -13,7 +13,8 @@
 //! default, `u` (every text maps to Unicode) or `a` (also tagged, and claiming
 //! PDF/UA-1: headings, a table, figures with alternative texts, a link,
 //! artifacts for the decoration; a fifth argument `raw` leaves the contents
-//! uncompressed). `tools/verapdf_check.py` asks veraPDF.
+//! uncompressed; a sixth, `features`, adds a third page with page labels, opacity and blend modes, round
+//! caps and joins, and links to a page and to names). `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
 const pdfwrite = @import("pdfwrite");
@@ -43,7 +44,8 @@ pub fn main(init: std.process.Init) !void {
     const level: pdfwrite.Conformance = if (args.next()) |l| std.meta.stringToEnum(pdfwrite.Conformance, l) orelse return error.Usage else .b;
     // a fifth argument, `raw`, leaves the contents uncompressed (for the tools' negative controls)
     const raw = if (args.next()) |a| std.mem.eql(u8, a, "raw") else false;
-    try invoice(gpa, &w.interface, font, icc, level, raw);
+    const features = if (args.next()) |a| std.mem.eql(u8, a, "features") else false;
+    try invoice(gpa, &w.interface, font, icc, level, raw, features);
 }
 
 /// What the invoice says, as data for a machine (the caller's business; this is
@@ -171,7 +173,45 @@ fn decorationEnd(page: *pdfwrite.Page, on: bool) !void {
     if (on) try page.artifactClose();
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool) !void {
+/// The third page of `features`: opacity and blend modes, round caps and joins, and links
+/// back to the first page, by number and by name.
+fn featuresPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void {
+    var page = try doc.addPage(.a4);
+    defer page.deinit();
+    const body: pdfwrite.TextStyle = .{ .font = font, .size = 10 };
+    try open(&page, on, .sect, .{});
+    try page.destination("end", 40);
+    try page.bookmark(0, "Features", 40);
+    try open(&page, on, .p, .{});
+    try page.text(body, 50, 60, "Opacity, blend modes, caps and joins");
+    try close(&page, on);
+    try open(&page, on, .figure, .{ .alt = "Two overlapping boxes, the upper one see-through" });
+    try page.fillRect(.{ .x = 50, .y = 80, .w = 100, .h = 60 }, .{ .r = 220, .g = 30, .b = 30 });
+    try page.pushGraphicsState(.{ .fill = 0.5, .stroke = 0.25, .blend = .multiply });
+    try page.fillRect(.{ .x = 100, .y = 100, .w = 100, .h = 60 }, .{ .b = 220 });
+    try page.strokeRect(.{ .x = 100, .y = 100, .w = 100, .h = 60 }, .{ .width = 6, .join = .round, .miter_limit = 2 });
+    try page.popGraphicsState();
+    try close(&page, on);
+    try decoration(&page, on, .layout);
+    try page.line(50, 200, 200, 200, .{ .width = 10, .cap = .round });
+    try page.line(50, 230, 200, 230, .{ .width = 10, .cap = .projecting_square, .dash = .{ 20, 10 } });
+    try page.pushGraphicsState(.{ .stroke = 0.5 });
+    try page.path(&.{ .{ .move = .{ .x = 50, .y = 280 } }, .{ .line = .{ .x = 100, .y = 250 } }, .{ .line = .{ .x = 150, .y = 280 } } }, .{ .stroke = .{ .width = 8, .join = .bevel } });
+    try page.popGraphicsState();
+    try decorationEnd(&page, on);
+    try open(&page, on, .link, .{ .alt = "Back to the first page" });
+    try page.text(body, 50, 320, "Back to page 1");
+    try page.linkToPage(.{ .x = 50, .y = 308, .w = 80, .h = 16 }, 0, 50);
+    try close(&page, on);
+    try open(&page, on, .link, .{ .alt = "The start name" });
+    try page.text(body, 50, 350, "To the name start");
+    try page.linkToName(.{ .x = 50, .y = 338, .w = 100, .h = 16 }, "start");
+    try close(&page, on);
+    try close(&page, on); // the Sect
+    try page.end();
+}
+
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool, features: bool) !void {
     const on = icc != null and level == .a;
     var doc: pdfwrite.Document = try .init(gpa, w, .{
         .tagged = on,
@@ -201,6 +241,10 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
 
     const left = 50;
     const right = pdfwrite.Size.a4.w - 50;
+    if (features) {
+        try doc.setPageLabel(0, .{ .style = .roman_lower });
+        try doc.setPageLabel(2, .{ .style = .decimal, .prefix = "A-", .start = 3 });
+    }
     for (0..2) |n| {
         var page = try doc.addPage(.a4);
         defer page.deinit();
@@ -262,6 +306,13 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
         try page.text(.{ .font = font, .size = 8, .color = .{ .b = 200 } }, left, 800, address);
         try page.link(.{ .x = left, .y = 790, .w = 80, .h = 12 }, address);
         try close(&page, on);
+        if (features and n == 0) try page.destination("start", 50);
+        if (features and n == 1) { // a link forward, to a name that is defined further on
+            try open(&page, on, .link, .{ .alt = "The last page" });
+            try page.text(.{ .font = font, .size = 8, .color = .{ .b = 200 } }, left, 770, "To the last page");
+            try page.linkToName(.{ .x = left, .y = 760, .w = 80, .h = 12 }, "end");
+            try close(&page, on);
+        }
         try close(&page, on);
         try close(&page, on); // the Sect
         try decoration(&page, on, .pagination);
@@ -270,6 +321,7 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
         try decorationEnd(&page, on);
         try page.end();
     }
+    if (features) try featuresPage(&doc, font, on);
     if (icc != null) try doc.attach(.{
         .name = "factur-x.xml",
         .data = invoice_xml,
