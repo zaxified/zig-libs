@@ -768,6 +768,120 @@ K 1 256 -
 U
 2=0,0,0,10
 end
+case fi-without-x
+hinting 1
+request 0,10,11
+closure 0,10,11,16,18,20
+GDEF
+G 10=1,11=1,16=2,18=2
+M 
+C 16=1:300
+GSUB
+S DFLT
+D - 0,3
+S arab
+D - 0,3
+S grek
+D - 0,3
+S latn
+D - 0,2,3
+L ROM  - 0,3
+L TRK  - 0,1,3
+F liga 2
+F locl 1
+F pref 
+F rlig 3
+K 4 0 -
+U
+10:11>16
+K 1 0 -
+U
+11>20
+K 4 0 -
+U
+10:10,11>18
+10:11>16
+K 5 0 -
+U
+T 1
+R 10 b= i=11 a= l=0:0
+U
+T 2
+C 10
+I 10=1,11=2
+R 1 b= i=2 a= l=0:0
+GPOS
+S DFLT
+D - 
+end
+case pair-half
+hinting 1
+request 0,3,9
+closure 0,3,9
+GDEF
+G 3=1,9=1
+M 
+P 3=0,2
+GSUB
+S DFLT
+D - 
+S arab
+S grek
+S latn
+D - 0
+F pref 
+GPOS
+S DFLT
+D - 0
+S arab
+D - 0
+S grek
+D - 0
+S latn
+D - 0
+F dist 0
+K 8 0 -
+U
+T 3
+Q b= i=3 a=9 l=0:1
+K 1 0 -
+U
+3=0,0,25,0
+end
+case marks-only
+hinting 0
+request 0,28,29,30
+closure 0,28,29,30
+GDEF
+G 28=3,29=3,30=3
+M 28=1,29=1
+S 28,29
+GSUB
+S DFLT
+D - 
+S arab
+S grek
+S latn
+D - 0
+F pref 
+GPOS
+S DFLT
+D - 0
+S arab
+D - 0
+S grek
+D - 0
+S latn
+D - 0
+F mkmk 0
+K 6 16 0
+U
+N 1
+m 28=0(0,700)
+m 29=0(0,700)
+b 28=(0,900)
+b 29=(0,900)
+end
 case random0
 hinting 1
 request 0,10,26,42,4

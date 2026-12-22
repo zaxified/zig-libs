@@ -344,6 +344,11 @@ CASES = [
     ("arabic", ["beh", "one", "two", "fraction", "zero"], True),
     ("none", ["space"], True),
     ("all", None, True),
+    # a kept rule whose nested lookup is dropped (x not kept), a pair whose
+    # first glyph alone is kept, marks without bases
+    ("fi-without-x", ["f", "i"], True),
+    ("pair-half", ["V", "e"], True),
+    ("marks-only", ["acutecomb", "gravecomb", "dotbelow"], False),
 ]
 # requests drawn at random from every glyph but .notdef, a few glyphs each
 _rng = random.Random(7)

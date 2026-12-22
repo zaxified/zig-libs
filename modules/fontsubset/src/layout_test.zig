@@ -698,7 +698,7 @@ test "the layout tables of subsets are fontTools' (closure, GSUB, GPOS, GDEF)" {
         defer gpa.free(again);
         try testing.expectEqualSlices(u8, out, again);
     }
-    try testing.expectEqual(32, n);
+    try testing.expectEqual(35, n);
 }
 
 fn fiSet(gpa: std.mem.Allocator, font: *const fs.Font) !fs.GlyphSet {
@@ -833,13 +833,13 @@ fn subtablesOf(gpa: std.mem.Allocator, table_at: usize, gsub: bool) ![]Place {
 
 /// The closure and the subset of every glyph of a (damaged) copy of the
 /// fixture, called directly: the closure does not stand before the subset.
-fn closeAndSubset(gpa: std.mem.Allocator, bytes: []const u8, gsub_only_closure: bool) !void {
+fn closeAndSubset(gpa: std.mem.Allocator, bytes: []const u8, which: enum { both, closure, subset }) !void {
     const font: fs.Font = try .parse(bytes, 0);
     const gsub = (try font.directory.find("GSUB")).?;
     var all: std.DynamicBitSetUnmanaged = try .initFull(gpa, font.glyph_count);
     defer all.deinit(gpa);
-    try layout.closure(gpa, gsub, &all);
-    if (gsub_only_closure) return;
+    if (which != .subset) try layout.closure(gpa, gsub, &all);
+    if (which == .closure) return;
     const map = try gpa.alloc(u16, font.glyph_count);
     defer gpa.free(map);
     for (map, 0..) |*m, i| m.* = @intCast(i);
@@ -882,7 +882,7 @@ test "every subtable a default feature reaches is checked: its format, its cover
                         }
                     },
                 }
-                const result = closeAndSubset(gpa, bytes, false);
+                const result = closeAndSubset(gpa, bytes, .both);
                 if (damage == .far_glyph) {
                     result catch |e| {
                         std.debug.print("{s} lookup {d} type {d}: a glyph past the font gives {t}\n", .{ tag, p.lookup, p.kind, e });
@@ -895,8 +895,9 @@ test "every subtable a default feature reaches is checked: its format, its cover
                     std.debug.print("{s} lookup {d} type {d} format {d}: damaged {t} not refused\n", .{ tag, p.lookup, p.kind, format, damage });
                     return e;
                 };
-                // the closure alone refuses a damaged GSUB too, the subset alone either table
-                if (gsub) try testing.expectError(error.Malformed, closeAndSubset(gpa, bytes, true));
+                // the closure alone refuses a damaged GSUB, the subset alone either table
+                if (gsub) try testing.expectError(error.Malformed, closeAndSubset(gpa, bytes, .closure));
+                try testing.expectError(error.Malformed, closeAndSubset(gpa, bytes, .subset));
                 refused += 1;
             }
         }
