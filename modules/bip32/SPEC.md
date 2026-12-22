@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-11-28 (310/334, 24 eq) · src 7711b693861ecb63
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BIP32_FUZZ; derive at 1/2 of it) · ct 2026-09-16 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BIP32_FUZZ; derive at 1/2 of it) · ct 2026-09-16 (ctgrind) · panic 2026-12-22 (no reachable panic found; documented)
 
 **Performance:** not measured
 
@@ -351,6 +351,8 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
 **What the tests actually contain.** official BIP-32 Test Vectors 1/2/3/4/5 in bip32_vectors.zig
+
+**No-panic sweep 2026-12-22.** No finding, no source change. CKD, parseExtended, `parsePath` (depth 32) and bip39 checked: depth overflow and index/length errors are typed.
 
 ## Backlog / deferred
 
