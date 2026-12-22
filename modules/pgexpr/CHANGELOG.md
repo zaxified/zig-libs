@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NEW, BREAKING (`ast.Func`):** the formatting functions with the server's types, NULL rules and
+  errors (Backlog G3): `to_char` of an integer, a `bigint`, a `numeric`, a `timestamp`, a `timestamptz` (a date is read
+  as one, as the server does) and an `interval` (a `time` is one), `to_date(text, text)`, `to_timestamp(text, text)`
+  and `to_number(text, text)`. `ast.Func` has a new member for each, so an exhaustive `switch` over it needs the new
+  arms. The new file `format.zig` is `formatting.c` ported function by function (`parse_format`, `NUMDesc_prepare`,
+  `DCH_to_char`, `DCH_from_char`, `do_to_timestamp`, `NUM_processor`): every pattern, the prefixes `FM` and `TM` and the
+  postfixes `TH`, `th` and `SP`, quoted text and the backslash, `FX`, and the quirks of the parsing (`to_date`'s
+  leniency, a field that runs into the next one, the year 0 that is 1 BC, `Y,YYY` as `sscanf` reads it, a NUL the
+  server's C string stops at). The patterns that read the locale are fixed to the C locale where that is the answer
+  (`D`, `G`, `S`, `MI`, `PL`, `SG`, the names of months and days) and refused as `Unsupported` where it is not: `L`, `TM`
+  on a name (`TMMonth`, `TMDay` …), `TZ`/`tz` in the input of `to_date` and `to_timestamp`, and `EEEE` or `RN` as input
+  of `to_number` (0A000 on the server too). A literal of no type as the value of `to_char` is `Unsupported` (the server
+  cannot pick an overload either). An error of a number template the server raises when the call runs (42601) is
+  `InvalidText` here, at run time, so that a NULL argument spares it as on the server. New in `datetime.zig`:
+  `abbrevAt`. 13,420 vectors (PostgreSQL 17.12); an edge that names no column is answered over one row now, not six.
 - **2026-12-22** — **NEW, BREAKING (`ast.Func`):** constructors and parts with the server's types, NULL rules and
   errors (Backlog G4): `make_date`, `make_time`, `make_timestamp`, `make_timestamptz` (with and without the zone
   argument), `make_interval`, `date_bin`, `isfinite`, `date_add` and `date_subtract` (PostgreSQL 16, with the third

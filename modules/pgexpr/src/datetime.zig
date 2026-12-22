@@ -450,6 +450,11 @@ pub fn offsetAt(t: i64, zone: *const Zone) i64 {
     return @as(i64, tz.offsetAt(zone, unixSeconds(t)).off) * usecs_per_sec;
 }
 
+/// The abbreviation (`CET`) `zone` has at the UTC instant `t`.
+pub fn abbrevAt(t: i64, zone: *const Zone) []const u8 {
+    return tz.abbrevAt(zone, unixSeconds(t));
+}
+
 /// The instant a local wall-clock time names in `zone`. A time the clocks
 /// skipped takes the offset before the change, a time they showed twice the
 /// offset after it: the later instant either way, as the server does.

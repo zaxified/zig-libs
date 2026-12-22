@@ -154,6 +154,9 @@ fn agree(got: Answer, type_name: []const u8, want: []const u8) bool {
         '!' => {
             const state = want[1..];
             // a class 42 error, or a size no type has, is a refusal before anything is computed
+            // except a number template's syntax error (42601), which the server raises only when the
+            // call runs: a NULL argument spares it, so here it is a failure at run time
+            if (std.mem.eql(u8, state, "42601")) return got == .refused or (got == .failed and got.failed == error.InvalidText);
             if (std.mem.startsWith(u8, state, "42")) return got == .refused;
             // a time zone the module does not know, or an interval with days as one: the server's 22023
             if (std.mem.eql(u8, state, "22023")) return got == .refused or (got == .failed and got.failed == error.Unsupported);

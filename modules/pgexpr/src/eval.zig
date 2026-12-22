@@ -9,6 +9,7 @@ const datefmt = @import("datefmt");
 const unitext = @import("unitext");
 const ast = @import("ast.zig");
 const datetime = @import("datetime.zig");
+const format = @import("format.zig");
 const are = @import("are.zig");
 const Node = ast.Node;
 const Type = ast.Type;
@@ -823,6 +824,22 @@ const Ctx = struct {
                 return .{ .numeric = r };
             },
             .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
+            .to_char => switch (a) {
+                .int => |n| return .{ .text = try format.intToChar(c.a, n, args[0].type == .int8, b.text) },
+                .numeric => |d| return .{ .text = try format.numericToChar(c.a, d, b.text) },
+                .timestamp => |t| return if (try format.timestampToChar(c.a, t, null, b.text)) |s| .{ .text = s } else .null,
+                .timestamptz => |t| {
+                    const z = try zoneOf(c.row);
+                    const off = datetime.offsetAt(t, z);
+                    const zone: format.ZoneInfo = .{ .off = @as(i32, @intCast(@divTrunc(off, datetime.usecs_per_sec))), .abbr = datetime.abbrevAt(t, z) };
+                    return if (try format.timestampToChar(c.a, t + off, zone, b.text)) |s| .{ .text = s } else .null;
+                },
+                .interval => |i| return if (try format.intervalToChar(c.a, i, b.text)) |s| .{ .text = s } else .null,
+                else => unreachable,
+            },
+            .to_date => return .{ .date = try format.toDate(c.a, a.text, b.text) },
+            .to_timestamp => return .{ .timestamptz = try format.toTimestamp(c.a, a.text, b.text, c.row.time_zone) },
+            .to_number => return if (try format.toNumber(c.a, a.text, b.text)) |d| .{ .numeric = d } else .null,
             .isfinite => return .{ .bool = true },
             .date_bin => {
                 const stride = a.interval;

@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1945/2034, 89 eq) · src 634ea64864463748
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (2354/2452, 98 eq) · src fc15491f35a459a8
 
 **Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with the escapes of `E''` strings, after 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -48,16 +48,15 @@ Source License", API `NOASSERTION`): **documentation only, no source**, as for c
 | Zig | Zig | — | — | — | No evaluator of SQL or PostgreSQL expressions found (GitHub search 2026-12-22); only the libpg_query binding above. |
 
 **Where we are ahead** (from the pages read; nothing measured): **the server's own answers or a refusal**, checked against
-15,504 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
+13,420 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
 own semantics: `numeric` to 131,072 digits before the point with the server's display scale (DataFusion stops at 76
 digits), regular expressions as PostgreSQL's ARE with leftmost-longest matching (DataFusion: PCRE-like; DuckDB: RE2),
 `timestamptz` in the caller's IANA zone with the server's rules for skipped and doubled hours (DataFusion's
 `TIMESTAMPTZ` is not zone-aware by default), the server's order of evaluation, its errors as SQLSTATE-shaped errors, the
 text `pg_get_expr` prints read back. Against PGlite: native Zig with no JavaScript or WebAssembly runtime, and a rule
 compiled once and computed per record without a database session *(inferred: PGlite's per-query cost not measured)*. ·
-**Where we are behind** (the open Backlog items G2, G3, G6, G7; G1, G4, G5 and the S–M part of G2 done 2026-12-22):
-exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `log`), formatting (`to_char`, `to_date`, `to_number`),
-JSON and arrays. **Where we stay out
+**Where we are behind** (the open Backlog items G2, G6, G7; G1, G3, G4, G5 and the S–M part of G2 done 2026-12-22):
+exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `log`), JSON and arrays. **Where we stay out
 on purpose:** floats, volatile functions, locale-dependent formatting, other engines' dialects, embedding the server
 (the end of "What is deliberately not done").
 
@@ -260,6 +259,30 @@ rule the client cannot compute is simply not checked early.
   22008), then the difference; the bin is rounded towards minus infinity. `date_add`/`date_subtract` count the
   months and days in the zone (the third argument or the session's). `isfinite` is true of every value, since
   `infinity` is not a value this module reads.
+- **Formatting (G3):** `format.zig` is `formatting.c` of PostgreSQL 17 ported function by function: the keyword tables in the
+  server's order (the first prefix that matches wins), the `FM`/`TM` prefixes and the `TH`/`th`/`SP` postfixes, a quoted
+  string and the backslash, and `FX`. `to_char(date)` is the `timestamptz` overload and `to_char(time)` the `interval`
+  one (the server's overload resolution), a `smallint` is an `integer`, an integer is printed as the server prints it
+  and a `bigint` goes through `numeric` for `EEEE` (an `integer` goes through a double, rounding half to even on its
+  exact digits). The result of `to_char` of a date or time with an empty template is NULL, of a number the empty text;
+  all four functions are strict. `to_date` and `to_timestamp` keep the server's leniency: a field that runs into the next
+  takes its width unless `FM` or a separator ends it, a space in the template skips spaces in the input, and the
+  defaults are the year 0 (1 BC), January and the first (`to_date('12', 'MM')` is `0001-12-01 BC`); the julian day
+  and the date of an ISO week or of the day of the year override the month and the day as in `do_to_timestamp`, and the
+  date is checked with the server's `ValidateDate` (22008 for a field out of range, 22007 for a text the template
+  does not fit). `to_timestamp` uses the offset in the text (`TZH`, `TZM`, `OF`) or else the session's zone. The
+  calendar arithmetic (`date2j`, `isoweek2j`, the ISO year and week) wraps in 32 bits as the server's does with
+  `-fwrapv`. `to_number` returns the `numeric` the server returns, `V` included: a `V` gives the number a scale of the
+  digits behind it plus 16 and the multiplier (at most 1000). The server's C string ends at a NUL, so the NUL that
+  `to_char` writes for a missing digit or sign (`RN SG`, `99.`) ends the result here too. **Refused (`Unsupported`)** are
+  the patterns that read a setting this module is not given: `L` (`lc_monetary`), `TM` on `MON`, `MONTH`, `DAY`, `DY`
+  (`lc_time`; on a number it is ignored, as on the server), `TZ`/`tz` in the input of `to_date` and `to_timestamp` (the
+  server's abbreviation tables), and what the server refuses with 0A000 (`EEEE` or `RN` as input of `to_number`) or
+  22009 (a zone offset of 16 hours or more). `D`, `G`, `S`, `MI`, `PL`, `SG` and the names of months and days are the
+  C locale's (`.`, `,`, `-` and `+`, English), which is what a server with `lc_numeric` and `lc_time` C answers; a
+  server in another locale answers differently, as for everything else in this module's text. A syntax error of a
+  number template (42601 on the server) is `InvalidText` and comes when the call runs, since the server does not
+  fail a NULL argument; a literal of no type as the value of `to_char` is `Unsupported`.
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -328,6 +351,17 @@ alone (42883), `to_hex` and `gcd`/`lcm` of `smallint`s only (42725, ambiguous); 
 of `width_bucket`'s quotient and the other edges it asked for (Verification). The committed file holds 12,821
 answers. NUL and U+10FFFF (`chr`, `ascii`, `reverse`, `octet_length`, `lpad`, `translate`) are unit tests.
 
+With the formatting functions (Backlog G3), 2026-12-22, against 17.12: about 1,750 hand-picked expressions (every pattern
+of the date-time and the number tables with its prefixes and postfixes; the signs `S`, `MI`, `PL`, `SG`, `PR` and the
+bracket; `V`, `EEEE`, `RN`, `B`, `FM` and `TH` with the digit counts, the rounding and the `#` overflow; quoted text, the
+backslash and text of several bytes; `to_date` and `to_timestamp` over the leniency of the parsing, `FX`, fields out of
+range, the year 0 and BC, the julian day, the ISO week and the day of the year, the fractions `MS`, `US` and `FF1` to `FF6`,
+the offsets `TZH`, `TZM` and `OF`, the summer-time gap and overlap of Prague, and the ends of the range;
+`to_number` over signs, brackets, group separators, `V`, the digits that do not fit and text that is no number) and
+random templates with matching inputs for the four functions. An edge that names no column is answered over one row
+(it is the same on every row), the others over all six. The unit tests (`format_test.zig`, about 1,200 expressions with the
+server's answers, written by the same oracle) hold one case at least for every pattern, the refusals and the quirks.
+
 With the constructors and parts (Backlog G4), 2026-12-22, against 17.12: about 400 hand-picked expressions over every
 row (the year 0 and the BC years of `make_date`, its range from 4714-11-24 BC to 5874897-12-31 and the leap years
 of the proleptic calendar; the seconds of `make_time` and `make_timestamp` as a `double precision` rounded to a
@@ -381,6 +415,12 @@ per job. Time and memory are bounded by `max_built_text` and `max_factorial`.
 list has their names, `=>`, `secs` and `year`. Label `constructors` must be reached. Driver verdict on the final
 code: 8 jobs x 20,000 runs, clean, 3 to 4 s per job (ReleaseSafe), about 2,900 to 3,050 expressions with the new
 functions per job.
+
+**Fuzz 2026-12-22 (formatting).** The grammar also builds `to_char` of dates, timestamps, intervals, times, integers and
+numbers, `to_number`, `to_date` and `to_timestamp` over templates made of the patterns, separators, quoted text and `FX`
+(`L`, `TM` and `TZ` among them, to reach the refusals) and inputs that mostly fit; the token list has the names and a few
+templates. Label `formatting` must be reached. Driver verdict on the final code: 2 x 100,000 runs, clean, about 9 s each
+(ReleaseSafe), 7,086 expressions with the formatting functions in the second.
 
 **Delta mutation 2026-12-21 (`BETWEEN SYMMETRIC`, 18 mutants, 16 killed, 2 equivalent, 0 open).** One mutant per
 comparison operator, per `AND`/`OR` of the expansion, per bound read and for the keyword. Three survived the first
@@ -485,6 +525,18 @@ test (answers of this module's own refusals): a typed literal whose text is `=>`
 has to keep a negative month from the cast), and the identifier test of `nameAhead` (a token that is no identifier
 is read past and put back, the same positional path).
 
+**Delta mutation 2026-12-22 (formatting: `format.zig` and the wiring in `parse.zig` and `eval.zig`; 418 mutants, 409 killed, 9
+equivalent, 0 open).** One mutant per `if` of `format.zig` (its condition negated), one per fixed width of `putPadded`, and by
+hand the typing in `parse.zig` and the arms in `eval.zig`. The first pass left 21 survivors of the full suite; they became
+tests: `Y,YYY` as `sscanf` reads it (a missing comma, a sign, a number that overflows), `to_timestamp` fields side by side
+(`USHH24`, `FF3HH24`), the rounding of `EEEE` over a tie, the sign read behind the digits (`to_number('1-', '99PL')`), and
+refusals asserted by error and not just as refused. Two changes came with them: a `bigint` with `EEEE` goes through
+`numeric` on the server, not through a double (`to_char(9995::bigint, '9.99EEEE')` is ` 10.00e+03`; a test found it), and
+`to_number` lost a defensive leading zero that `BigDecimal.parse` does not need. The final run: the format tests alone killed
+396, the full suite (vectors included) 13 of the 22 that survived them. Equivalent: the width of 1 for 0 in `putPadded` (`%0*d` prints at least
+one character either way; six mutants), `F_LDECIMAL` (it only picks the locale's decimal symbol; the module is C-locale), and
+`F_MINUS_POST` and `F_PLUS_POST` (set and never read, in `formatting.c` as here).
+
 ## What is deliberately not done
 
 - **Floats, `money`:** their text depends on settings, or their arithmetic on the platform.
@@ -497,8 +549,10 @@ is read past and put back, the same positional path).
   `numeric`.
 - **Volatile functions** (`random()`, `clock_timestamp()`, `gen_random_uuid()`): not a function of the record, so the
   client's answer could never be the server's. `now()` is not one of them: the caller gives the transaction's clock.
-- **The formatting patterns that read the locale** (`to_char`'s `TM`, `L`, `D`, `G`, `RN` with `FM` …): they follow
-  `lc_monetary`, `lc_numeric` and `lc_time`, settings the text of a rule does not carry; refused inside G3 when it comes.
+- **The formatting patterns that read the locale** (`L`, `TM` on a name, `TZ` in the input of `to_date` and
+  `to_timestamp`): `lc_monetary` and `lc_time` and the server's abbreviation tables are settings the text of a rule does not
+  carry; `Unsupported` (G3, Design decisions "Formatting"). `D`, `G`, `S`, `MI`, `PL`, `SG` and the names of months and days
+  are fixed to the C locale.
 - **Other engines' dialects and functions** (`nvl`, `ifnull`, `instr`, `levenshtein`, `find_in_set`, `ends_with`,
   `date_format`, `to_unixtime` of DataFusion; RE2 or PCRE syntax): not PostgreSQL's, so no rule of a PostgreSQL table
   holds them. (`levenshtein` is the `fuzzystrmatch` extension's: an extension's functions are the user-defined case.)
@@ -534,9 +588,10 @@ or more), each with the server's vectors like everything here.
   (`sign` of a `numeric` only, `width_bucket` without its array form). Open: `power`
   / `^`, `sqrt`, `exp`, `ln`, `log` of `numeric`: L (the result scale and the rounding of `numeric.c`'s `power_var`,
   `sqrt_var`, `exp_var`, `ln_var`, which the vectors must show digit for digit).
-- **G3 — formatting** (DataFusion `to_char`, `to_date`, `to_timestamp`; PostgreSQL "Data Type Formatting
+- ~~**G3 — formatting** (DataFusion `to_char`, `to_date`, `to_timestamp`; PostgreSQL "Data Type Formatting
   Functions"): `to_char` of numbers and of the temporal types, `to_date`, `to_timestamp(text, text)`, `to_number`,
-  with the template patterns of `formatting.c` that do not read the locale. L.
+  with the template patterns of `formatting.c` that do not read the locale. L.~~ — done 2026-12-22. Left out on purpose:
+  `L`, `TM` on a name, `TZ`/`tz` in the input, `to_char` of a float and `to_timestamp(double precision)` (no floats).
 - ~~**G4 — constructors and parts** (DataFusion `make_date`, `make_time`, `date_bin`; PostgreSQL "Date/Time Functions"):
   `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `make_interval`, `date_bin`, `isfinite`, `date_add` /
   `date_subtract` (PostgreSQL 16). M.~~ — done 2026-12-22. Left out on purpose: the value `infinity` (no `infinity`

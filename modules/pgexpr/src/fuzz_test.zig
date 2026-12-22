@@ -25,7 +25,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors, formatting };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -65,18 +65,20 @@ const samples = [cols.len][]const []const u8{
 };
 
 const tokens = [_][]const u8{
-    "b",        "s",             "i",         "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50",   "1e3",       "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",              "-",                "*",             "/",                       "%",
-    "||",       "=",             "<>",        "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",    "or",        "not",     "is",           "null",    "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",           "case",             "when",          "then",                    "else",
-    "end",      "any",           "array",     "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim",   "--",        "/*",      "*/",           ";",       "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",          "'!'",              "ts",            "tz",                      "tm",
-    "iv",       "now()",         "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",      "!~*",       "similar", "to",           "'a.*'",   "regexp_replace", "substring",    "'#\"'",      "regexp_count",
+    "b",        "s",             "i",         "l",        "n",                  "t",         "d",         "o",       "x",            "1",                       "0",                   "2.50",           "1e3",          "'abc'",   "'2026-01-31'", "E'\\\\'",       "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",              "-",                "*",             "/",                       "%",
+    "||",       "=",             "<>",        "<",        ">=",                 "~~",        "::",        "int",     "numeric(5,2)", "text",                    "date",                "and",            "or",           "not",     "is",           "null",          "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",           "case",             "when",          "then",                    "else",
+    "end",      "any",           "array",     "coalesce", "round",              "left",      "extract",   "year",    "current_date", "cast",                    "as",                  "trim",           "--",           "/*",      "*/",           ";",             "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",          "'!'",              "ts",            "tz",                      "tm",
+    "iv",       "now()",         "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",      "time",    "zone",         "localtimestamp",          "timestamptz",         "~",              "!~*",          "similar", "to",           "'a.*'",         "regexp_replace", "substring",    "'#\"'",      "regexp_count",
     // E'' escapes: valid, a lone surrogate, too few digits, bytes that are no UTF-8, a string cut after a backslash
     "E'\\xc5\\xbe\\101'", "E'\\uD83D\\uDE00'", "E'\\uD83D'",     "E'\\u12'",         "E'\\377\\0'",   "E'\\U0010FFFF\\b\\v\\q'", "E'\\x4g",
     "E'\\",
     // the string, count and numeric functions
-        "concat",        "concat_ws", "lpad",     "split_part",         "overlay",   "placing", "for",  "repeat",       "chr",            "initcap",     "to_hex", "num_nulls", "gcd",     "lcm",          "div",     "factorial",      "width_bucket", "trim_scale", "variadic",
+        "concat",        "concat_ws", "lpad",     "split_part",         "overlay",   "placing",   "for",     "repeat",       "chr",                     "initcap",             "to_hex",         "num_nulls",    "gcd",     "lcm",          "div",           "factorial",      "width_bucket", "trim_scale", "variadic",
     // the constructors and parts
         "make_date",          "make_time",         "make_timestamp", "make_timestamptz", "make_interval", "date_bin",                "isfinite",
     "date_add", "date_subtract", "=>",        "secs",     "year",
+    // formatting: the functions and the pieces of their templates
+                  "to_char",   "to_number", "to_date", "to_timestamp", "'YYYY-MM-DD HH24:MI:SS'", "'FMDay, DDth Month'", "'999G999D99PR'", "'FM9.99EEEE'", "'RN'",    "'IYYY-IW-ID'", "'HH12 AM TZH'", "'9V99'",         "'L9'",         "'TMMonth'",
 };
 
 /// Pieces of a pattern: the ARE's syntax, its errors, what the module
@@ -289,7 +291,8 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         .text => switch (src.index(8)) {
             7 => {
                 mark(.funcs);
-                switch (src.index(11)) {
+                switch (src.index(12)) {
+                    11 => try formatCall(src, w, d),
                     9 => {
                         mark(.constructors);
                         if (src.value(bool)) {
@@ -429,7 +432,15 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) "::text" else "::varchar(3)");
             },
         },
-        .ts => switch (src.index(5)) {
+        .ts => switch (src.index(6)) {
+            5 => {
+                mark(.formatting);
+                try w.writeAll("to_timestamp(");
+                try dateInput(src, w);
+                try w.writeAll(", ");
+                try template(src, w, .parse);
+                try w.writeAll(")::timestamp");
+            },
             3 => {
                 mark(.constructors);
                 const zoned = src.value(bool);
@@ -491,8 +502,16 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) "::timestamptz" else "::timestamp(3)");
             },
         },
-        .date => switch (src.index(3)) {
+        .date => switch (src.index(4)) {
             0 => try infix(src, w, &.{ " + ", " - " }, .date, .int, d),
+            3 => {
+                mark(.formatting);
+                try w.writeAll("to_date(");
+                try dateInput(src, w);
+                try w.writeAll(", ");
+                try template(src, w, .parse);
+                try w.writeAll(")");
+            },
             2 => {
                 mark(.constructors);
                 if (src.value(bool)) {
@@ -516,6 +535,89 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try operand(src, w, .text, d);
                 try w.writeAll("::date");
             },
+        },
+    }
+}
+
+/// A template of the formatting functions: a ready one, or pieces of it in a random order.
+fn template(src: anytype, w: *std.Io.Writer, which: enum { date_time, number, parse }) std.Io.Writer.Error!void {
+    if (src.index(10) == 0) return w.writeAll("t");
+    const dch = [_][]const u8{
+        "YYYY", "YY",   "Y,YYY", "IYYY", "MM",  "MON", "Month", "DD",   "DDD",  "D",      "ID", "IW",  "WW",  "W",  "Q",  "CC", "J",     "RM",   "HH24", "HH12", "MI", "SS", "SSSS", "MS", "US", "FF3",
+        "AM",   "a.m.", "BC",    "A.D.", "DAY", "Dy",  "FMDD",  "FMMM", "DDth", "HH12TH", "TZ", "TZH", "TZM", "OF", "FX", "TM", "\"x\"", "\\\"", "L",
+    };
+    const num = [_][]const u8{ "9", "99", "999", "0", "09", ".", "D", ",", "G", "S", "MI", "PL", "SG", "PR", "FM", "TH", "th", "V", "V9", "EEEE", "RN", "B", "L", "\"x\"", "x" };
+    const seps = [_][]const u8{ "", "", " ", "-", "/", ":", ".", ", ", "x" };
+    try w.writeAll("'");
+    for (0..1 + src.index(5)) |_| {
+        switch (which) {
+            .number => try w.writeAll(num[src.index(num.len)]),
+            // to_date and to_timestamp read what they print: an input is built the same way
+            .date_time, .parse => try w.writeAll(dch[src.index(dch.len)]),
+        }
+        try w.writeAll(seps[src.index(seps.len)]);
+    }
+    try w.writeAll("'");
+}
+
+/// An input of `to_date`/`to_timestamp` that mostly fits a template.
+fn dateInput(src: anytype, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const of = [_][]const u8{
+        "'2024-03-05 10:11:12'", "'20240305'", "'5 March 2024'", "'2024 12 31 11 PM'", "'0001-01-01 BC'", "'2024-10-3'", "'1 +01:30'", "'12345-06-07'", "'x'", "''", "t", "'  2024-3-5'", "'2024-III-05'", "'86399'", "'2459000'", "'+0530'",
+    };
+    try w.writeAll(of[src.index(of.len)]);
+}
+
+/// A call of one of the formatting functions, typed `kind`'s value as text.
+fn formatCall(src: anytype, w: *std.Io.Writer, d: u8) std.Io.Writer.Error!void {
+    mark(.formatting);
+    switch (src.index(5)) {
+        0 => {
+            try w.writeAll("to_char(");
+            switch (src.index(5)) {
+                0 => try build(src, w, .date, d),
+                1 => try build(src, w, .ts, d),
+                2 => try w.writeAll(if (src.value(bool)) "iv" else "o"),
+                3 => try w.writeAll("m"),
+                else => try w.writeAll("interval '1 day 2 hours'"),
+            }
+            try w.writeAll(", ");
+            try template(src, w, .date_time);
+            try w.writeAll(")");
+        },
+        1 => {
+            try w.writeAll("to_char(");
+            switch (src.index(4)) {
+                0 => try build(src, w, .int, d),
+                1 => try build(src, w, .num, d),
+                2 => try w.writeAll("l"),
+                else => try w.writeAll("p"),
+            }
+            try w.writeAll(", ");
+            try template(src, w, .number);
+            try w.writeAll(")");
+        },
+        2 => {
+            try w.writeAll("to_number(");
+            const of = [_][]const u8{ "'12,345.67'", "'-1'", "'<5>'", "'1-'", "'.5'", "''", "'12345'", "t", "'1,234.5'", "'x'" };
+            try w.writeAll(of[src.index(of.len)]);
+            try w.writeAll(", ");
+            try template(src, w, .number);
+            try w.writeAll(")::text");
+        },
+        3 => {
+            try w.writeAll("to_date(");
+            try dateInput(src, w);
+            try w.writeAll(", ");
+            try template(src, w, .parse);
+            try w.writeAll(")::text");
+        },
+        else => {
+            try w.writeAll("to_timestamp(");
+            try dateInput(src, w);
+            try w.writeAll(", ");
+            try template(src, w, .parse);
+            try w.writeAll(")::text");
         },
     }
 }
