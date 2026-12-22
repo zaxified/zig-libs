@@ -42,6 +42,24 @@ updated key *before* releasing the signature; never sign from a restored
 backup or from two copies of the key. If you cannot guarantee that, use
 the stateless sibling module `slhdsa` instead. See SPEC.md.
 
+**Restarting a key.** `keyGen` always starts at index 0. **Never call it again for a key that has
+signed**: with the same seeds it uses the same leaves for other messages. Save the two secret
+seeds, `pub_seed` and `root` once, and `idx` after every signature; then
+
+```zig
+var sk: X.SecretKey = .{
+    .idx = saved_idx, // the newest value ever written, never one from a backup
+    .sk_seed = sk_seed, .sk_prf = sk_prf, .root = root, .pub_seed = pub_seed,
+    .bds = .{}, // always: the first signature rebuilds it
+};
+X.SigningKey.init(&handle, &sk, persist); // then wipe the local copies of the seeds
+```
+
+`idx` is the next unused leaf. It must reach stable storage *before* the signature leaves the
+process: a value ahead of the released signatures wastes a leaf, one behind them repeats a leaf.
+A saved `2^h` restores as an exhausted key. After `error.PersistFailed` nothing was spent and the
+call can be repeated.
+
 `SigningKey` is an opt-in hardened handle for exactly these hazards: it runs the
 whole exhaustion check → persist → sign → advance sequence under a lock (so
 concurrent signers never repeat a leaf), refuses to sign from a copied or moved

@@ -253,16 +253,22 @@ pub fn Suite(comptime cfg: Config) type {
         }
 
         /// chain (§3.1.2, Algorithm 2, iteratively), in place: F iterated `steps`
-        /// times on `x`, at hash addresses start .. start+steps-1. Requires
-        /// start + steps <= w-1. In place because every value below the chain's public
+        /// times on `x`, at hash addresses start .. start+steps-1. A range past the
+        /// chain's end (`start + steps > w-1`) is `error.InvalidChainRange` and
+        /// leaves `x` as it was. In place because every value below the chain's public
         /// end is secret (the whole-array by-value copies of the earlier
         /// `chain(x) [n]u8` left behind).
         ///
         /// The raw WOTS+ primitives do not burn the stack their callees used: a
         /// caller using them directly owns that stack. `keyGen`, `sign` and
         /// `buildAuth` do (see `burn.zig`).
-        pub fn chain(x: *[n]u8, start: u32, steps: u32, pub_seed: *const [n]u8, adrs: *Adrs) void {
-            std.debug.assert(start + steps <= w - 1);
+        pub fn chain(x: *[n]u8, start: u32, steps: u32, pub_seed: *const [n]u8, adrs: *Adrs) error{InvalidChainRange}!void {
+            if (start > w - 1 or steps > w - 1 - start) return error.InvalidChainRange;
+            chainUnchecked(x, start, steps, pub_seed, adrs);
+        }
+
+        /// `chain` for a range within 0..w-1: base-w digits and their complements.
+        fn chainUnchecked(x: *[n]u8, start: u32, steps: u32, pub_seed: *const [n]u8, adrs: *Adrs) void {
             var i = start;
             while (i < start + steps) : (i += 1) {
                 adrs.setHashAddress(i);
@@ -314,7 +320,7 @@ pub fn Suite(comptime cfg: Config) type {
             wotsSkGen(&pk, sk_seed, pub_seed, adrs);
             for (&pk, 0..) |*node, i| {
                 adrs.setChainAddress(@intCast(i));
-                chain(node, 0, w - 1, pub_seed, adrs);
+                chainUnchecked(node, 0, w - 1, pub_seed, adrs);
             }
             return pk;
         }
@@ -355,7 +361,7 @@ pub fn Suite(comptime cfg: Config) type {
             wotsSkGen(&sig, sk_seed, pub_seed, adrs);
             for (&sig, digits, 0..) |*node, d, i| {
                 adrs.setChainAddress(@intCast(i));
-                chain(node, 0, d, pub_seed, adrs);
+                chainUnchecked(node, 0, d, pub_seed, adrs);
             }
             return sig;
         }
@@ -368,7 +374,7 @@ pub fn Suite(comptime cfg: Config) type {
             for (&pk, sig, digits, 0..) |*node, sig_node, d, i| {
                 adrs.setChainAddress(@intCast(i));
                 node.* = sig_node;
-                chain(node, d, w - 1 - d, pub_seed, adrs);
+                chainUnchecked(node, d, w - 1 - d, pub_seed, adrs);
             }
             return pk;
         }

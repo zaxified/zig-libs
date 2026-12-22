@@ -69,7 +69,7 @@ fn chainNeedles(below: *const [xmss.wots_len]u8) []const []const u8 {
             const bm = xmss.prf(&pub_seed, &m.toBytes());
             for (&needle_store[k], value.*, bm) |*o, x, y| o.* = x ^ y;
             k += 1;
-            xmss.chain(value, pos, 1, &pub_seed, &a);
+            xmss.chain(value, pos, 1, &pub_seed, &a) catch unreachable;
         }
     }
     for (0..k) |j| needle_slices[j] = &needle_store[j];

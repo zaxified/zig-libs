@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-11 · mutation 2026-11-27 (275/301, 26 eq) · src 1b44a0362cd530d0
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `xmss-sign-verify` at scale 200 = 1,000 runs, each a real signature, XMSS_FUZZ) · ct 2026-10-10 (ctgrind: SK_SEED/SK_PRF through keyGen + 5 signs at h=4; 2 in-file = WOTS chain lengths from H_msg over the PUBLISHED r, an artefact)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `xmss-sign-verify` at scale 200 = 1,000 runs, each a real signature, XMSS_FUZZ) · ct 2026-10-10 (ctgrind: SK_SEED/SK_PRF through keyGen + 5 signs at h=4; 2 in-file = WOTS chain lengths from H_msg over the PUBLISHED r, an artefact) · panic 2026-12-22 (every pub entry point read; the range assertion of `chain` fixed; 2 LOW noted)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -290,6 +290,17 @@ scheme's security argument collapses per-index, not per-signature.
   the layers cover each other (skipping the WOTS burn together with both `Hasher.final` wipes is red on
   `DeadStackResidue`): kept as defence in depth, each recorded equivalent with the covering site.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`keyGen`, `sign`, `buildAuth`, `rootFromSig`, `verify`,
+`PublicKey.toBytes` / `fromBytes`, `SecretKey.zeroize`, `SigningKey.init` / `index` / `zeroize` / `sign`; the suite's
+`prf`, `hashF`, `hashH`, `hashMsg`, `prfKeygen`, `chainStep`, `chain`, `randHash`, `wotsSkGen`, `wotsPkGen`,
+`msgToBaseW`, `wotsSign`, `wotsPkFromSig`, `ltree`, `genLeaf`; the `Adrs` setters) was read for `assert` /
+`unreachable` on caller or peer values, unchecked arithmetic and index reuse. Fixed: `chain` asserted its range (now
+`error.InvalidChainRange`; the WOTS+ functions pass base-w digits to an unchecked inner form). Signature sizes are
+array types fixed at compile time and `verify` checks the index first. The index advances before a signature exists,
+`2^h` refuses for good, a failed hook spends nothing, and a key rebuilt from the saved index continues at it (test
+`sweep: a key rebuilt from the seeds, the root and the saved index never repeats a leaf`). The remaining assertions
+are comptime (tree height, suite shape).
+
 ## Open
 
 - **`keyGen` at h = 10 on the reference seed is not in the suite.** It reproduces the reference public-key root
@@ -297,6 +308,9 @@ scheme's security argument collapses per-index, not per-signature.
   comptime code path, exercised only at h <= 10.
 
 ## Backlog / deferred
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.bds` restored from damaged storage** — `bds.stackoffset` and the stack levels are used as indices unchecked. README restores with `.bds = .{}`, which has nothing to damage.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): two bare `sign` calls racing** — use the same leaf and can corrupt the traversal state (documented under *Threat notes*; `SigningKey` locks).
 
 ## Roadmap
 

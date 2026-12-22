@@ -476,3 +476,48 @@ test "BDS: an out-of-band jump after real signing rebuilds from a clean traversa
         try expectAuthMatchesFromScratch(X, &seeds.sk_seed, &seeds.pub_seed, 37 + k, &sig_a);
     }
 }
+
+test "sweep: chain refuses a range past w - 1 and leaves the value alone" {
+    const pub_seed: [xmss.n]u8 = @splat(3);
+    const start: [xmss.n]u8 = @splat(9);
+    const max = std.math.maxInt(u32);
+    for ([_][2]u32{ .{ 0, 16 }, .{ 15, 1 }, .{ 16, 0 }, .{ 8, 8 }, .{ max, 1 }, .{ 1, max }, .{ max, max } }) |r| {
+        var x = start;
+        var adrs: xmss.Adrs = .{};
+        try std.testing.expectError(error.InvalidChainRange, xmss.chain(&x, r[0], r[1], &pub_seed, &adrs));
+        try std.testing.expectEqualSlices(u8, &start, &x);
+    }
+    // The whole range is allowed, in one call or split at any point; an empty one is the identity.
+    var whole = start;
+    var a: xmss.Adrs = .{};
+    try xmss.chain(&whole, 0, 15, &pub_seed, &a);
+    for (0..16) |k| {
+        var x = start;
+        var b: xmss.Adrs = .{};
+        try xmss.chain(&x, 0, @intCast(k), &pub_seed, &b);
+        try xmss.chain(&x, @intCast(k), @intCast(15 - k), &pub_seed, &b);
+        try std.testing.expectEqualSlices(u8, &whole, &x);
+    }
+}
+
+test "sweep: a key rebuilt from the seeds, the root and the saved index never repeats a leaf" {
+    // The restart README describes: no BDS state is kept, only the index.
+    const X = xmss.XmssSha2(4, 0xDDDDDDDD);
+    var kp: X.KeyPair = undefined;
+    const sk_seed: [xmss.n]u8 = @splat(1);
+    const sk_prf: [xmss.n]u8 = @splat(2);
+    const pub_seed: [xmss.n]u8 = @splat(3);
+    X.keyGen(&kp, &sk_seed, &sk_prf, &pub_seed);
+    var sig: [X.signature_length]u8 = undefined;
+    for (0..5) |_| try X.sign(&kp.sk, &sig, "before");
+    var again: X.SecretKey = .{ .idx = kp.sk.idx, .sk_seed = sk_seed, .sk_prf = sk_prf, .root = kp.pk.root, .pub_seed = pub_seed, .bds = .{} };
+    for (5..16) |i| {
+        try X.sign(&again, &sig, "after");
+        try std.testing.expectEqual(@as(u32, @intCast(i)), std.mem.readInt(u32, sig[0..4], .big));
+        try std.testing.expect(X.verify(kp.pk, "after", &sig));
+    }
+    try std.testing.expectError(error.KeyExhausted, X.sign(&again, &sig, "after"));
+    // The exhausted index (2^h) restores as exhausted.
+    var spent: X.SecretKey = .{ .idx = again.idx, .sk_seed = sk_seed, .sk_prf = sk_prf, .root = kp.pk.root, .pub_seed = pub_seed, .bds = .{} };
+    try std.testing.expectError(error.KeyExhausted, X.sign(&spent, &sig, "after"));
+}

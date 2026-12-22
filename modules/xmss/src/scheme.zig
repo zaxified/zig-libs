@@ -28,7 +28,6 @@ pub fn Xmss(comptime cfg: suite.Config, comptime tree_height: u5, comptime wire_
         const wots_len = S.wots_len;
         const prf = S.prf;
         const hashMsg = S.hashMsg;
-        const chain = S.chain;
         const randHash = S.randHash;
         const wotsSkGen = S.wotsSkGen;
         const wotsPkGen = S.wotsPkGen;
@@ -201,9 +200,7 @@ pub fn Xmss(comptime cfg: suite.Config, comptime tree_height: u5, comptime wire_
                 if (self.persist) |p| {
                     p.write(p.ctx, self.sk.idx + 1) catch return error.PersistFailed;
                 }
-                Self.sign(&self.sk, out, msg) catch |e| switch (e) {
-                    error.KeyExhausted => unreachable, // checked above, under the lock
-                };
+                try Self.sign(&self.sk, out, msg);
             }
         };
 
