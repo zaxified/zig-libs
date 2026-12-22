@@ -9,7 +9,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   (`a{0001}`) is read as PostgreSQL's `scannum` reads it (before: taken for the server's error), and a range ending with a
   collating element (`[a-[.z.]]`, valid on the server) is `Unsupported` instead of the server's error. Found by the delta
   mutation; the vectors (10,990) were regenerated from PostgreSQL 17.12.
-- **2026-12-22** — **NEW (additive):** regular expressions, matched by the `regex` module (a new dependency) with PostgreSQL's
+- **2026-12-22** — **NEW, BREAKING (`ast.Func`, `ast.Node.Op`):** regular expressions, matched by the `regex` module (a new dependency) with PostgreSQL's
   semantics: `~`, `~*`, `!~`, `!~*`, `[NOT] SIMILAR TO … [ESCAPE …]` and `similar_to_escape`, `regexp_like`, `regexp_count`,
   `regexp_instr`, `regexp_substr`, `regexp_replace` (flags, start, count; `\&` and `\\` in the replacement), `substring(x FROM
   pattern)` / `substring(x, pattern)` and `substring(x SIMILAR pattern ESCAPE e)` / `substring(x FROM pattern FOR e)` /
@@ -19,7 +19,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   non-greedy where the match itself is returned, what parentheses capture (`substring` with them, `\1` in a replacement, a
   subexpression), and a class or word constraint over a text past ASCII where the collation decides. A pattern the server
   refuses is refused for each row it would raise its error for (not for a null text). `ast.Func` has the new functions,
-  `ast.Node.Op.regex` the operators, `CaseMapping` also folds a pattern under `~*`. 10,990 vectors (PostgreSQL 17.12) with
+  `ast.Node.Op.regex` the operators (an exhaustive `switch` over either needs the new arms), `CaseMapping` also folds a pattern under `~*`. 10,990 vectors (PostgreSQL 17.12) with
   hand-written and seeded random patterns.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only: the vectors (9,172, regenerated from PostgreSQL 17.12) hold casts to a negative scale or a scale above the precision, with sums and products of them.
 - **2026-12-22** — **NEW (additive):** `numeric(p, s)` with a negative scale or a scale above the precision, as PostgreSQL 15 and later have it
