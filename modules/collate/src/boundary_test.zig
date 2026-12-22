@@ -473,3 +473,172 @@ test "Reorder.init: codes longer than any group code are refused, not read past"
     try testing.expectError(error.InvalidReorder, collate.Reorder.init(&.{ "Grek", "currencyx" }));
     _ = try collate.Reorder.init(&.{ "currency", "LATN" });
 }
+
+// ── the common-prefix skip of `compare` ─────────────────────────────────────
+// `compare` skips the bytes two strings share, backed off to a safe place (ICU's `ucol_strcoll`).
+// The sort key never skips, so each case checks `compare` against the order of the keys as well
+// as the order the collation rules give. Each pair is one the skip would get wrong without its
+// back-off or its fallback.
+
+fn expectSkip(c: Collator, a: []const u8, b: []const u8, want: std.math.Order) !void {
+    const ka = try c.sortKeyAlloc(testing.allocator, a);
+    defer testing.allocator.free(ka);
+    const kb = try c.sortKeyAlloc(testing.allocator, b);
+    defer testing.allocator.free(kb);
+    try testing.expectEqual(want, std.mem.order(u8, ka, kb));
+    try testing.expectEqual(want, c.compare(a, b));
+    try testing.expectEqual(want.invert(), c.compare(b, a));
+}
+
+/// `compare` orders as the sort keys do, where the rules alone do not say which way.
+fn expectKeyOrder(c: Collator, a: []const u8, b: []const u8) !void {
+    const ka = try c.sortKeyAlloc(testing.allocator, a);
+    defer testing.allocator.free(ka);
+    const kb = try c.sortKeyAlloc(testing.allocator, b);
+    defer testing.allocator.free(kb);
+    try expectSkip(c, a, b, std.mem.order(u8, ka, kb));
+}
+
+test "prefix skip: a contraction that spans the cut (cs ch, traditional Spanish ll)" {
+    const Order = std.math.Order;
+    const cs = try Collator.init("cs", .{});
+    // "ch" is a letter between "h" and "i": "abch" > "abci", though "h" < "i"
+    try expectSkip(cs, "abch", "abci", Order.gt);
+    try expectSkip(cs, "abCH", "abCI", Order.gt);
+    try expectSkip(cs, "ch", "ci", Order.gt);
+    // "ll" is a letter after "l": "calla" > "calma", though "l" < "m"
+    const es_trad = try Collator.init("es-u-co-trad", .{});
+    try expectSkip(es_trad, "calla", "calma", Order.gt);
+    try expectSkip(es_trad, "caLLa", "caLMa", Order.gt);
+    // in standard Spanish both are plain letters
+    try expectSkip(try Collator.init("es", .{}), "calla", "calma", Order.lt);
+    // root: Thai prevowel + consonant contractions, Catalan l with middle dot
+    try expectSkip(root, "\u{E40}\u{E01}", "\u{E40}\u{E02}", Order.lt);
+    try expectKeyOrder(root, "\u{E40}\u{E01}", "\u{E40}!");
+    // a precomposed letter whose decomposition starts with the second letter of a contraction
+    try expectSkip(cs, "abc\u{125}", "abci", Order.gt);
+    // Danish "AA" (a letter after z): U+00C0, the first code point that decomposes, is A + grave
+    try expectSkip(try Collator.init("da", .{}), "xA\u{C0}", "xAb", Order.gt);
+    // Maltese "għ" (a letter after g): a key's second letter outside ASCII
+    const mt = try Collator.init("mt", .{});
+    try expectSkip(mt, "ag\u{127}", "agi", Order.gt);
+    try expectSkip(mt, "ag\u{126}", "agi", Order.gt);
+    try expectKeyOrder(root, "\u{E40}\u{E01}", "\u{E40}");
+    try expectKeyOrder(root, "l\u{B7}", "la");
+    try expectKeyOrder(root, "l\u{B7}", "l");
+    // a table that is not one of the module's own gets no skip, and the right answer
+    var copy = collate.tailoredLocales()[0];
+    for (collate.tailoredLocales()) |t| {
+        if (std.mem.eql(u8, t.name, "cs")) copy = t;
+    }
+    const cs_copy: Collator = .{ .tailoring = &copy };
+    try testing.expectEqual(Order.gt, cs_copy.compare("abch", "abci"));
+    try testing.expectEqual(Order.lt, cs_copy.compare("abci", "abch"));
+}
+
+test "prefix skip: a combining mark right after the shared prefix" {
+    const Order = std.math.Order;
+    // NFD "č" is c + caron, a Czech letter after c; "ć" is c with an accent, c at the first level
+    const cs1 = try Collator.init("cs", .{ .strength = .primary });
+    try expectSkip(cs1, "c\u{30C}", "c\u{301}", Order.gt);
+    try expectSkip(cs1, "xc\u{30C}", "xc", Order.gt);
+    // marks out of canonical order are reordered with the letter before them
+    try expectSkip(root, "a\u{323}\u{301}", "a\u{301}\u{323}", Order.eq);
+    try expectSkip(root, "ba\u{301}\u{323}", "ba\u{323}\u{302}", Order.lt);
+    // a dot below after the cut moves before the acute in the prefix: below (0x42) against
+    // acute (0x24), not against the dot above right (0x4D) the other string has after the cut
+    try expectSkip(root, "a\u{301}\u{323}", "a\u{301}\u{358}", Order.gt);
+    // U+0080 after the prefix: a code point at the edge of the ASCII table
+    try expectKeyOrder(root, "x\u{80}", "x");
+    // a character cut in the middle, a truncated sequence, a stray continuation byte
+    try expectSkip(root, "x\u{E9}", "x\u{E8}", Order.lt); // acute before grave
+    try expectKeyOrder(root, "x\xC3", "x\xC3\xA9");
+    try expectKeyOrder(root, "x\xC3\xA9", "x\xC3\x80");
+    try expectKeyOrder(root, "x\xC3\xA9", "x\xC3\xA9\x80");
+    try expectKeyOrder(root, "x\xE2\x82", "x\xE2\x82\xAC");
+}
+
+test "prefix skip: a variable element just before the cut under alternate = shifted" {
+    const Order = std.math.Order;
+    // U+0A70 GURMUKHI TIPPI is a starter without a primary weight: after a variable element
+    // it is ignored at every level (UTS #10 Table 11), after a letter it is a secondary difference
+    try testing.expectEqual(Order.eq, root.withOptions(.{ .strength = .primary }).compare("\u{A70}", ""));
+    try testing.expectEqual(Order.gt, root.compare("\u{A70}", ""));
+    const sh = root.withOptions(.{ .alternate = .shifted, .strength = .quaternary });
+    try expectSkip(sh, "a-\u{A70}", "a-", Order.eq);
+    try expectSkip(sh, "a-\u{A70}b", "a-b", Order.eq);
+    try expectSkip(sh, "a\u{A70}", "a", Order.gt);
+    try expectSkip(sh, "a-b\u{A70}", "a-b", Order.gt);
+    // non-ignorable: the hyphen is a letter-like element, the tippi counts
+    try expectSkip(root, "a-\u{A70}", "a-", Order.gt);
+    // Thai is shifted by default: a space before the cut
+    const th = try Collator.init("th", .{ .strength = .quaternary });
+    try expectKeyOrder(th, "\u{E01} \u{E47}", "\u{E01} ");
+}
+
+test "prefix skip: a run of digits across the cut under numeric" {
+    const Order = std.math.Order;
+    const kn = root.withOptions(.{ .numeric = true });
+    try expectSkip(kn, "x100", "x19", Order.gt);
+    try expectSkip(kn, "x10", "x1", Order.gt);
+    try expectSkip(kn, "x0100", "x19", Order.gt);
+    try expectSkip(kn, "a 25 b", "a 3 b", Order.gt);
+    // without numeric, digit by digit
+    try expectSkip(root, "x100", "x19", Order.lt);
+}
+
+test "prefix skip: backwards secondaries compare the whole strings (fr-CA, pa-u-kb)" {
+    const Order = std.math.Order;
+    const fr_ca = try Collator.init("fr-CA", .{});
+    // cote < côte < coté < côté
+    try expectSkip(fr_ca, "cote", "c\u{F4}te", Order.lt);
+    try expectSkip(fr_ca, "c\u{F4}te", "cot\u{E9}", Order.lt);
+    try expectSkip(fr_ca, "cot\u{E9}", "c\u{F4}t\u{E9}", Order.lt);
+    try expectSkip(fr_ca, "cote", "cot\u{E9}", Order.lt);
+    // the tippi after a nukta: the rest alone would be shorter, so less; ICU's sort keys say greater
+    const pa_kb = try Collator.init("pa-u-kb", .{});
+    try expectSkip(pa_kb, "\u{A3C}", "\u{A3C}\u{A70}", Order.gt);
+    // a starter with a small secondary weight after one with a large one: from the end, the
+    // tippi's weight meets the voiced sound mark's (greater), while the rest alone would be shorter
+    try expectSkip(root.withOptions(.{ .backwards = true }), "\u{A70}", "\u{A70}\u{FF9E}", Order.gt);
+    try expectSkip(root, "\u{A70}", "\u{A70}\u{FF9E}", Order.lt);
+}
+
+test "prefix skip: case level, case first and a script order" {
+    const Order = std.math.Order;
+    const kc = root.withOptions(.{ .strength = .primary, .case_level = true });
+    try expectSkip(kc, "abcA", "abca", Order.gt);
+    try expectSkip(kc, "abcA", "abc\u{E1}", Order.gt);
+    try expectSkip(root.withOptions(.{ .strength = .primary, .case_level = true, .case_first = .upper }), "abcA", "abca", Order.lt);
+    try expectSkip(root.withOptions(.{ .case_first = .upper }), "xyA", "xya", Order.lt);
+    const gl = root.withOptions(.{ .reorder = try collate.Reorder.init(&.{ "Grek", "Latn" }) });
+    try expectSkip(gl, "xx\u{3B1}", "xxa", Order.lt);
+    try expectSkip(root, "xx\u{3B1}", "xxa", Order.gt);
+    // ru's own [reorder]: Cyrillic before Latin
+    try expectSkip(try Collator.init("ru", .{}), "ab\u{44F}", "abz", Order.lt);
+}
+
+test "prefix skip: a long run of marks after the cut decides as without the skip" {
+    // The window cuts a segment of more than 64 code points; where depends on what it held. In
+    // cs, "c" looks ahead for "ch" and loads the segment after it with itself still in the
+    // window, so the cut there falls one mark earlier than in a window started after "c". M and
+    // M' put acute (230) and dot below (220) so that the two cuts reorder them differently.
+    var a: [2 + 64 * 2]u8 = undefined;
+    var b: [2 + 64 * 2]u8 = undefined;
+    a[0] = 'c';
+    a[1] = 'd';
+    b[0] = 'c';
+    b[1] = 'd';
+    const acute = "\u{301}";
+    const below = "\u{323}";
+    for (0..64) |i| {
+        // M: acute, below, acute, below, …
+        @memcpy(a[2 + 2 * i ..][0..2], if (i % 2 == 0) acute else below);
+        // M': 31 below, 31 acute, below, acute
+        const m: []const u8 = if (i < 31) below else if (i < 62) acute else if (i == 62) below else acute;
+        @memcpy(b[2 + 2 * i ..][0..2], m);
+    }
+    const cs = try Collator.init("cs", .{});
+    try expectSkip(cs, &a, &b, std.math.Order.eq);
+    try expectKeyOrder(root, &a, &b);
+}
