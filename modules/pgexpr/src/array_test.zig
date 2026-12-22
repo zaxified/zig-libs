@@ -115,12 +115,12 @@ test "types that do not go together" {
         "array_to_string('{1}', ',')", "array_to_string(ia)", "array_to_string(ia, 1)", "jb #> ia",                "jb ?| ia",           "ARRAY[]",               "(ARRAY[])",
         "ARRAY[1, true]",              "va = ARRAY['x']",     "nullif(ta, va)",         "ia + 1",                  "-ia",                "NOT ia",                "ia LIKE '1'",
         "ARRAY[1, true]::text[] = ia", "ia = ARRAY[t]",       "ARRAY[t] = ia",          "i = ANY (ARRAY[])::text", "jb::int[]",          "ARRAY[jb]::int",        "i::json",
-        "i::time",                     "time '10:00'::date",
+        "'1'::json::int",              "i::time",             "time '10:00'::date",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try testing.expectError(error.TypeMismatch, root.compile(testing.allocator, src, &cols, null));
     }
-    for ([_][]const u8{ "ARRAY[1,'a']", "(ARRAY[1,'a'])", "i = ANY (ARRAY[1,'a'])::text", "'{1'::int[]", "ia = '{x}'", "i = ANY ('{x}')", "ia['x']", "ARRAY['x']::int[]", "'[0:2147483646]={1}'::int[]", "'[1:1]x{1}'::int[]", "'1,2'::int[]", "''::int[]", "'{{}{}}'::int[]" }) |src| {
+    for ([_][]const u8{ "ARRAY[1,'a']", "(ARRAY[1,'a'])", "i = ANY (ARRAY[1,'a'])::text", "'{1'::int[]", "ia = '{x}'", "i = ANY ('{x}')", "ia['x']", "ARRAY['x']::int[]", "'[0:2147483646]={1}'::int[]", "'[1:1]x{1}'::int[]", "'1,2'::int[]", "''::int[]", "'{{}{}}'::int[]", "array_position('{x}', 1)" }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try testing.expectError(error.InvalidLiteral, root.compile(testing.allocator, src, &cols, null));
     }
@@ -185,6 +185,24 @@ test "ANY and ALL widen as the operator does: a date past every timestamp is no 
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("t", got);
     try expect("t", "t <> ANY ('{b,c}')");
+}
+
+test "an item of IN that reads a column inside an array waits for its turn" {
+    try expect("t", "true IN (true, false, 1 = ANY (ARRAY[1 / (i - 2)]))");
+    try expect("t", "true IN (true, false, 1 / (i - 2) = ANY ('{1}'))");
+    try expectFail(error.DivisionByZero, "false IN (true, true, 1 = ANY (ARRAY[1 / (i - 2)]))");
+    try expectFail(error.DivisionByZero, "false IN (true, true, 1 / (i - 2) = ANY ('{1}'))");
+}
+
+test "the depth of an array counts for what is around it" {
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("t = ANY (ARRAY[t");
+    for (0..root.max_depth - 2) |_| try w.writeAll("||t");
+    try w.writeAll("])");
+    var e = try root.compile(testing.allocator, w.buffered()["t = ANY (".len .. w.end - 1], &cols, null);
+    e.deinit(testing.allocator);
+    try testing.expectError(error.TooDeep, root.compile(testing.allocator, w.buffered(), &cols, null));
 }
 
 test "a sign before a cast is not the literal's" {
