@@ -161,6 +161,7 @@ const Rec = struct {
     fail_on: ?Tag = null,
     /// ... at most this many times.
     fail_n: usize = 99,
+    fail_with: anyerror = error.Boom,
     /// The handler fails on this event too.
     also_fail_on: ?Tag = null,
     failed: usize = 0,
@@ -213,7 +214,7 @@ const Rec = struct {
         if (r.stop_on) |t| if (t == ev) r.l.stop();
         if (r.fail_on) |t| if ((t == ev or (if (r.also_fail_on) |a| a == ev else false)) and r.failed < r.fail_n) {
             r.failed += 1;
-            return error.Boom;
+            return r.fail_with;
         };
     }
 
@@ -853,4 +854,17 @@ test "config_for_attempt: a fresh config at every attempt, the number counts fai
     try testing.expectEqual(@as(usize, 2), l.sessions.load(.acquire));
     // the config given to `init` was not used
     try testing.expectEqual(@as(usize, 0), p.count("never"));
+}
+
+test "on_handler_error = .continue never swallows a cancellation: run ends, no handler_error event" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x") ++ note("c", "y")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = .notification, .fail_n = 1, .fail_with = error.Canceled };
+    var o = opts(&.{"c"});
+    o.on_handler_error = .@"continue";
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .notification });
 }
