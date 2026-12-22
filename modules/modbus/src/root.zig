@@ -149,6 +149,8 @@ pub const EncodeError = error{
     PduTooLong,
     /// Destination buffer too small for the encoded frame.
     BufferTooSmall,
+    /// `encodeReadRequest` was given a function code that is not one of FC 01 / 02 / 03 / 04.
+    InvalidFunction,
 };
 
 /// ADU-level reply validation failures.
@@ -288,7 +290,7 @@ pub const pdu = struct {
         const max: u16 = switch (fc) {
             .read_coils, .read_discrete_inputs => limits.max_read_bits,
             .read_holding_registers, .read_input_registers => limits.max_read_registers,
-            else => unreachable, // not a read function code
+            else => return error.InvalidFunction, // not a read function code
         };
         try checkRange(addr, quantity, max);
         if (buf.len < 5) return error.BufferTooSmall;

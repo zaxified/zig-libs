@@ -519,3 +519,15 @@ test "audit: a listen-only device processes nothing but a restart, and answers n
     try testing.expectEqual(nr + 1, s.counters.slave_no_response);
     try testing.expect((try s.handleAdu(rtuAdu(&adu, 1, &.{ 0x03, 0, 0, 0, 1 }), &out)) != null);
 }
+
+// ── no-panic sweep 2026-12-22 ──────────────────────────────────────────────
+
+test "sweep: encodeReadRequest with a non-read function code is an error, not unreachable" {
+    var buf: [8]u8 = undefined;
+    const bad = [_]mb.FunctionCode{ .write_single_coil, .write_multiple_registers, .diagnostics, .encapsulated_interface };
+    for (bad) |fc| {
+        if (mb.pdu.encodeReadRequest(&buf, fc, 0, 1)) |_| {
+            return error.TestExpectedError;
+        } else |err| try testing.expectEqualStrings("InvalidFunction", @errorName(err));
+    }
+}
