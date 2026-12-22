@@ -206,7 +206,7 @@ fn bounds(a: Allocator, n: *const ast.Node, q: Query, b: *Bounds) Allocator.Erro
                 _ = datetime.inRange(v.timestamptz) catch return false;
                 if (q.zone == null) break :text try datetime.printTimestamp(a, v.timestamptz, 0);
                 break :text (eval.print(a, v, q.zone) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
-            } else (eval.print(a, v, q.zone) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
+            } else (eval.print(a, v, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
             const bound: Bound = .{ .text = text, .type = other.type, .inclusive = x.op != .lt and x.op != .gt };
             const op: ast.Cmp = if (left) x.op else switch (x.op) {
                 .lt => .gt,
