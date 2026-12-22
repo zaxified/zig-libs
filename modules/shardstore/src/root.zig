@@ -218,15 +218,19 @@ pub const Store = struct {
         // an orphaned manifest/lock file for a store that will never exist.
         try validateShardNameFits(options);
 
-        try checkManifest(store, options);
-
         // ONE exclusive lock for the whole store (not one per shard — see
         // `acquireLock`'s doc comment for why).
         const lock_file = try acquireLock(store, options);
         errdefer store.close(lock_file);
 
+        // Under the lock: two creators must not both find the manifest absent.
+        const fresh = try checkManifest(store, options);
+
         const shards = try gpa.alloc(Db, options.n_shards);
         errdefer gpa.free(shards);
+
+        // Recorded only now: a count too large to allocate must not stay on disk.
+        if (fresh) try writeManifest(store, options);
 
         var opened: usize = 0;
         // Close the shards opened so far if a later open fails.
@@ -299,13 +303,17 @@ pub const Store = struct {
             "{s}-{d:0>5}{s}",
             .{ options.name_prefix, options.n_shards - 1, options.name_suffix },
         ) catch return error.ShardNameTooLong;
+        // Longer than a shard name when the suffix is short; the lock file must
+        // not be created for a store whose manifest has no name.
+        _ = std.mem.print(&buf, "{s}.manifest", .{options.name_prefix}) catch return error.ShardNameTooLong;
     }
 
     /// Create-or-verify the shard-count manifest. Runs **before** any shard is
     /// opened, so a mismatched reopen touches nothing, and the manifest handle
     /// is closed again before the shard loop — `FsStorage` has a small fixed
     /// handle table and the manifest must not spend one of its slots.
-    fn checkManifest(store: Storage, options: Options) InitError!void {
+    /// Refuses a manifest that does not match; true when there is none yet.
+    fn checkManifest(store: Storage, options: Options) InitError!bool {
         var buf: [512]u8 = undefined;
         const path = std.mem.print(&buf, "{s}.manifest", .{options.name_prefix}) catch
             return error.ShardNameTooLong;
@@ -314,20 +322,8 @@ pub const Store = struct {
         defer store.close(h);
 
         const size = try store.size(h);
-        if (size == 0) {
-            // Fresh store: stamp the count. (A pre-existing store created before
-            // manifests were written has no manifest either, so it is adopted
-            // with whatever count this call passes — documented in SPEC.md.)
-            var rec: [manifest_len]u8 = undefined;
-            @memcpy(rec[0..manifest_magic.len], manifest_magic);
-            std.mem.writeInt(u64, rec[manifest_magic.len..][0..8], options.n_shards, .little);
-            try store.writeAll(h, &rec, 0);
-            try store.sync(h);
-            try store.syncDir();
-            return;
-        }
-        // Exactly one record: shorter is torn, longer is not a file we wrote
-        // (owner 2026-12-16: trailing bytes are corruption, not an extension).
+        if (size == 0) return true; // absent: the caller records it
+
         if (size != manifest_len) return error.CorruptManifest;
 
         var rec: [manifest_len]u8 = undefined;
@@ -338,6 +334,23 @@ pub const Store = struct {
         if (!std.mem.eql(u8, rec[0..manifest_magic.len], manifest_magic)) return error.CorruptManifest;
         const recorded = std.mem.readInt(u64, rec[manifest_magic.len..][0..8], .little);
         if (recorded != options.n_shards) return error.ShardCountMismatch;
+        return false;
+    }
+
+    fn writeManifest(store: Storage, options: Options) InitError!void {
+        var buf: [512]u8 = undefined;
+        const path = std.mem.print(&buf, "{s}.manifest", .{options.name_prefix}) catch
+            return error.ShardNameTooLong;
+
+        const h = try store.open(path, .open_or_create);
+        defer store.close(h);
+
+        var rec: [manifest_len]u8 = undefined;
+        @memcpy(rec[0..manifest_magic.len], manifest_magic);
+        std.mem.writeInt(u64, rec[manifest_magic.len..][0..8], options.n_shards, .little);
+        try store.writeAll(h, &rec, 0);
+        try store.sync(h);
+        try store.syncDir();
     }
 
     /// Transfer ownership of a `.single_thread` store to the calling thread.
@@ -2145,4 +2158,28 @@ test "scan: every allocation failure is reported, sticky, and leak-free" {
     failing.fail_index = std.math.maxInt(usize);
     failing.resize_fail_index = std.math.maxInt(usize);
     try testing.expect(mid_scan_failures > 0);
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep: an open that finds the store locked writes no manifest" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    const st = sim.storage();
+    const lock = try st.open("shard.lock", .open_or_create);
+    defer st.close(lock);
+    try testing.expect(try st.tryLockExclusive(lock));
+    try testing.expectError(error.Locked, Store.init(testing.allocator, st, .{ .n_shards = 8 }));
+    try testing.expect(sim.names.get("shard.manifest") == null);
+}
+
+test "sweep: a shard count too large to allocate is not recorded in the manifest" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, Store.init(failing.allocator(), sim.storage(), .{ .n_shards = 1_000_000 }));
+    var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 2 });
+    store.deinit();
 }
