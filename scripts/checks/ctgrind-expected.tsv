@@ -1029,7 +1029,7 @@ hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
 xeddsa	ReleaseFast	sign	1	1	61816f20065b086f	b2a0053066d93a75
 # 2026-12-06 — doubleratchet generic over Suite (default suite byte-identical): same counts, same contexts (std X25519 ladder + chachapoly tag verdict) -> digest re-pinned. CBC-HMAC / chains paths have no ctgrind target yet.
 # 2026-12-06 — fromBytes accepts a fresh init-from-chain sender (decoder only): same contexts, digest re-pinned.
-doubleratchet	ReleaseFast	ratchet	1	2	43c4d6d21fff31a1	92ab00fad0ce5c41
+doubleratchet	ReleaseFast	ratchet	1	2	cf7d013655d83a9e	92ab00fad0ce5c41
 # sphinx construct 10 -> 8 (re-pin 2026-09-15): its two ECDH `k256.mul` calls
 # (core.zig `deriveHopSecretsBody`) read 2 contexts each on the old ladder and 1 each now --
 # `rejectIdentity` at group.zig via `mulInner`, exactly k256/mul's 2 -> 1.
@@ -1045,8 +1045,8 @@ doubleratchet	ReleaseFast	ratchet	1	2	43c4d6d21fff31a1	92ab00fad0ce5c41
 # gives), chunked differently now that the result is built in processBody.
 # Zig 0.17.0 (2026-10-18): construct 11/7, process 50/45, as on 0.16; the only shape change is
 # compiler_rt's memset frame (`memsetSmallPowerOf2 <- memset`, was `memset`). Digest re-pinned.
-sphinx	ReleaseFast	construct	1	5	5986987b16533e8c	cb364f94f78ea089
-sphinx	ReleaseFast	process	1	<=47	5986987b16533e8c	e7c50d755f64b027
+sphinx	ReleaseFast	construct	1	5	eec70dcd300db041	cb364f94f78ea089
+sphinx	ReleaseFast	process	1	<=47	eec70dcd300db041	e7c50d755f64b027
 # sphinx construct 7 -> 5 (2026-11-23): the two std `cmovznzU64` contexts (scalar.mul and toBytes, a
 # branch LLVM emitted for a bitmask select) are gone once the route-blinding targets share the
 # binary: std's scalar.mul is then out of line and compiles branch-free. Same 5 other contexts,
@@ -1686,8 +1686,8 @@ tlsserver	ReleaseFast	load	1	13	4ecbab031bd856fa	357920a5a2e4d550
 # AEAD tag-verify outcome in open. The harness marks the unmasked header
 # defined before open; without that the AEAD's length handling on it adds ~50
 # artefacts.
-quic-crypto	ReleaseFast	aes	1	4	aca4bf12785a122a	4d96b4e7d3af1ed7
-quic-crypto	ReleaseFast	chacha	1	4	aca4bf12785a122a	d1cf9a5cadb2a284
+quic-crypto	ReleaseFast	aes	1	4	dde1ced5508292e0	4d96b4e7d3af1ed7
+quic-crypto	ReleaseFast	chacha	1	4	dde1ced5508292e0	d1cf9a5cadb2a284
 # megolm (2026-10-10) — msg: ratchet + Ed25519 signing key tainted through
 # encrypt/decrypt (the harness marks the wire message, the decrypted length
 # and its own allocator index defined: all public); skey: SessionKey and
@@ -1706,7 +1706,7 @@ quic-crypto	ReleaseFast	chacha	1	4	aca4bf12785a122a	d1cf9a5cadb2a284
 # (b64ct.zig, one branch at the end). pickle 26 = the AEAD verdict 2, std Ed25519 keygen/sign on
 # the decrypted seed, and parsing of the decrypted pickle (checkFrame,
 # counters, Ratchet.advanceTo to the stored index, the public-key compare).
-megolm	ReleaseFast	msg	1	16	67b4b2fe1c2def3c	505eb3dc7b45f5cd
+megolm	ReleaseFast	msg	1	16	6865328bde1c822a	505eb3dc7b45f5cd
 # 2026-10-17 (dedupe wave 3): skey 26 -> 23 — the private b64ct.zig became the b64ct
 # module, whose verdict is declassified by contract (`public`); the 3 verdict contexts
 # (b64ct.zig) are gone, nothing else moved.
@@ -1724,8 +1724,8 @@ megolm	ReleaseFast	msg	1	16	67b4b2fe1c2def3c	505eb3dc7b45f5cd
 # 2026-12-06 (later): the strict check moved to ct25519.verifyEd25519Dalek (shared with olm): skey 31 -> 32.
 # The verify contexts are now ct25519's verifyTailFast (wNAF digits, table loads, the 4A small-order
 # test), its fromBytes of A and R and the verdicts -- all over the session key's public key and R. BENIGN.
-megolm	ReleaseFast	skey	1	32	67b4b2fe1c2def3c	a22db1b8b5220a74
-megolm	ReleaseFast	pickle	1	26	67b4b2fe1c2def3c	f06f4b1b938d2036
+megolm	ReleaseFast	skey	1	32	6865328bde1c822a	a22db1b8b5220a74
+megolm	ReleaseFast	pickle	1	26	6865328bde1c822a	f06f4b1b938d2036
 # mls (2026-10-10, suite 0x0001) — ks: deriveEpoch with init/commit/PSK
 # secrets tainted; tree: every node secret, ratchet base, Ratchet and Window
 # under a tainted encryption secret; priv: protectPrivate with the content
@@ -2482,7 +2482,7 @@ dtls	ReleaseFast	hs12	1	48	e5de7ed0cb504bf6	d87712f4d6e60179	cpu=x86_64
 # quic-crypto aes portable trap 45 -> 37 (2026-11-26): Protection now keeps one expanded AEAD context per
 # direction instead of expanding the key per packet, so std's soft AES runs its key schedule fewer times and
 # its undefined-lane padding reports fewer untainted contexts. Tainted in-file (84) and control (3) unchanged.
-quic-crypto	ReleaseFast	aes	1	4	aca4bf12785a122a	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
+quic-crypto	ReleaseFast	aes	1	4	dde1ced5508292e0	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
 aeskw	ReleaseFast	wrap	1	12	7266292613080710	23036d19c2656c6a	cpu=x86_64 control=28 trap=28
 aeadframe	ReleaseFast	aes	1	5	42d3020e96994955	9e2cdfce46f95d92	cpu=x86_64 control=0 trap=0
 ctap2	ReleaseFast	pin	1	100	1ee2871e4fbe242d	01e08eb2902d2802	cpu=x86_64 control=6 trap=6
@@ -2593,11 +2593,11 @@ jwe	ReleaseFast	pbes2	1	27	c1bb8210d83f4c99	45882587fad30673	cpu=x86_64 control=
 # harness printHex); with nothing tainted a report there is an `undefined`-padding context by construction, never a
 # secret one. The mechanism of the rise (the old control saw 1) was not traced with --track-origins; the trap total (108)
 # is unchanged.
-megolm	ReleaseFast	msg	1	18	67b4b2fe1c2def3c	505eb3dc7b45f5cd	cpu=x86_64 control=14 trap=108
+megolm	ReleaseFast	msg	1	18	6865328bde1c822a	505eb3dc7b45f5cd	cpu=x86_64 control=14 trap=108
 # 2026-12-06 (later), portable: ct25519.verifyEd25519Dalek (std tail without MULX): skey 42 -> 36, msg trap
 # 111 -> 108 -- fewer std mulDoubleBasePublic contexts than megolm's former edverify + std verifyStrict. BENIGN.
-megolm	ReleaseFast	skey	1	36	67b4b2fe1c2def3c	a22db1b8b5220a74	cpu=x86_64
-megolm	ReleaseFast	pickle	1	28	67b4b2fe1c2def3c	f06f4b1b938d2036	cpu=x86_64
+megolm	ReleaseFast	skey	1	36	6865328bde1c822a	a22db1b8b5220a74	cpu=x86_64
+megolm	ReleaseFast	pickle	1	28	6865328bde1c822a	f06f4b1b938d2036	cpu=x86_64
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): xmlenc portable in-file cbc 72 -> 16, kw 182 -> 4; control (16/6)
 # and trap (16/6) totals unchanged. A1 is gone (0 soft.zig frames). Per --stacks, cbc 16 (+ 2 printHex witness): A2 14 (shared
 # with the control) = xmlenc `aesCbcDecrypt` root.zig:1169/1170 alloc / mmap / memcpy sized by the decrypted plaintext length
