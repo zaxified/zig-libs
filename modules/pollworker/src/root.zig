@@ -113,8 +113,14 @@ pub const Loop = struct {
     }
 
     /// Run every registered maintenance callback once, in order. Loop-thread only.
+    /// A task added by a callback runs from the next `tick`.
     pub fn tick(self: *const Loop) void {
-        for (self.tasks.items) |t| t.run(t.context);
+        // By index: `addTask` from a callback may move the list.
+        const n = self.tasks.items.len;
+        for (0..n) |i| {
+            const t = self.tasks.items[i];
+            t.run(t.context);
+        }
     }
 
     /// Thin wrapper over `poll(2)`. Blocks up to `timeout_ms` (-1 = wait forever,
@@ -2905,4 +2911,36 @@ test "mutation 2026-11-27: readEnviron on an empty environment returns the lone 
     try testing.expectEqual(@as(u32, 0), exact);
     const over = (try probeExit(gpa, "pw-probe-over", env_max_bytes + 1)) orelse return error.SkipZigTest;
     try testing.expectEqual(@as(u32, 11), over);
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep-panic: a task may add tasks while tick runs; they run from the next tick" {
+    const Ctx = struct {
+        loop: Loop = .{},
+        gpa: std.mem.Allocator = undefined,
+        added_runs: usize = 0,
+        first: bool = true,
+        fn adder(p: ?*anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(p.?));
+            if (!c.first) return;
+            c.first = false;
+            for (0..64) |_| c.loop.addTask(c.gpa, .{ .context = c, .run = added }) catch return;
+        }
+        fn added(p: ?*anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(p.?));
+            c.added_runs += 1;
+        }
+    };
+    var c: Ctx = .{};
+    defer c.loop.deinit(std.testing.allocator);
+    // Growth must move the list (and poison the old one): refuse in-place resizes.
+    var moving = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    c.gpa = moving.allocator();
+    try c.loop.addTask(std.testing.allocator, .{ .context = &c, .run = Ctx.adder });
+    try c.loop.addTask(std.testing.allocator, .{ .context = &c, .run = Ctx.added });
+    c.loop.tick();
+    try std.testing.expectEqual(@as(usize, 1), c.added_runs);
+    c.loop.tick();
+    try std.testing.expectEqual(@as(usize, 66), c.added_runs);
 }

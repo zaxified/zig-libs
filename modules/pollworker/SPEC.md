@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-07-19 · mutation 2026-12-04 (243/266, 23 eq) · src 7c96f9dda288026f
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — poll loop worker (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — poll loop worker (keyword review, 2026-10-07) · panic 2026-12-22 (`Loop.tick` allows a task to add tasks)
 
 **Performance:** not measured
 
@@ -162,9 +162,17 @@ case, never assumed successful.
   later tick).
 - **Windows / non-Linux:** Linux-only by design (see *Threat model / out of scope*).
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Loop`, `JobTable`, `Waker`, `Timers`, `Poller`, `Signals`: every
+method) was read for `assert` / `unreachable` on caller values, casts, list growth under iteration, allocation
+failure in the spawn path, timer handles and heap indexes, and jobs lost or run twice. Fixed (MED): `tick` iterated
+the task slice while a callback could `addTask` and move it (use after free); a task added during a `tick` now runs
+from the next one.
+
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): an argv element with a NUL byte is truncated at it** — `spawnDetached*` passes C strings and does not refuse it (`Env.list` entries are checked).
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `drain`'s `on_done` releasing the slot and claiming again** — the same slot is handed out and then marked free while running.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): with `SIGCHLD` ignored by the process** — `waitpid` fails and a child that ran is reported `spawn_failed`, so a caller may run it twice.
 
 ## Anchoring
 
