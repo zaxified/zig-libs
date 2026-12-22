@@ -123,6 +123,16 @@ a server that cannot be reached.
 
 **Mutation 2026-12-22 (delta: config per attempt and handler-error policy, 17/17, 0 equivalent).** One mutant per guard and operator class over `deliver` (the cancellation arm dropped, the policy test inverted, forced true, forced false, each arm of the event-to-kind mapping, the `err` and the call of the `.handler_error` report, an error from the report propagated), the three call sites of `deliver` (`.connected`, `.idle`, `.notification` going straight to the handler), the attempt counter (not incremented, off by one) and the config source (never used, its error swallowed). All ran in the in-memory test binary (ReleaseSafe, one build, baseline first); one test was added for them (a cancellation under `.@"continue"` ends `run` without a `.handler_error`). Verdicts: the campaign's `pg-survey2-mut/pgnotify-verdicts.tsv`.
 
+**Fuzz exemption:** PRE-PARSED via pg
+
+Every byte that comes from the server reaches this module already decoded by `pg`, which has its own fuzz harness
+(`modules/pg/src/fuzz_test.zig`, over the protocol decoder): notifications arrive as `pg.Notification` from
+`Conn.waitNotification`, and server errors as `pg` diagnostics. The module never decodes a protocol message itself. Two
+byte operations remain, and neither parses: the `[]const u8` that `listen`/`unlisten` and `Options.channels` take is a
+channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only through `pg`'s `escapeIdentifier`; and
+`copy` cuts an already-decoded error message to the report buffer at a UTF-8 boundary, with unit tests for the cut cases
+(including a string of continuation bytes only, from the 2026-12-17 mutation run).
+
 ## Open
 
 - The handler runs on the listener's task; a slow handler delays delivery (by design: the
