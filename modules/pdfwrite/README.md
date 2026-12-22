@@ -29,8 +29,9 @@ try page.end();
 try doc.finish(); // fonts, page tree, table of objects; flushes the writer
 ```
 
-Also: `fillRect`, `fillRects` (one shape, for bar codes), `strokeRect`, dashes, `pushClip`/`popClip`,
-`addImage` (grey, RGB, RGB with alpha) and `addJpeg` (passed through), `link`, `bookmark` (a tree),
+Also: `fillRect`, `fillRects` (one shape, for bar codes), `strokeRect`, dashes with caps, joins and a miter limit (`Stroke`), `pushClip`/`popClip`,
+`addImage` (grey, RGB, RGB with alpha) and `addJpeg` (passed through), `link`, `linkToPage`, `destination` / `linkToName` (named destinations), `bookmark` (a tree), `setPageLabel` (roman front matter, "A-1"),
+`pushGraphicsState` / `popGraphicsState` (opacity and blend modes),
 `textRotated` (any angle), curves (`path` with `m l c v y h`, `ellipse`, `arc`, `roundedRect`, `pushClipPath`)
 and gradients (`addAxialShading` / `addRadialShading`, painted by `shade` / `fillShading`), page sizes and `landscape`, `compress = false` to read the contents.
 
@@ -54,7 +55,7 @@ makes one with `example font.ttf out.pdf srgb.icc a` (or a `.otf`).
 
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
 
-**What it does not do (yet):** opacity and blend modes, internal links and page labels, PNG input (decode it and pass
+**What it does not do (yet):** alpha and luminosity masks, PNG input (decode it and pass
 pixels), tiling patterns, kerning, annotations other than links, PDF/A-1 and -2; and on purpose encryption, forms,
 reading PDFs, layout, standard fonts, signatures, SVG and CMYK. The survey against krilla, pdf-writer, printpdf,
 gopdf, fpdf2, libharu, PDFio and pdfkit, and the reason for each, are in [`SPEC.md`](SPEC.md) (`Compared with`,

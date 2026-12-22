@@ -47,9 +47,8 @@ README read states it for another library: *inferred*); **PDF/A-3 with attached 
 PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's README lists validated PDF/A and PDF/UA exports, printpdf a
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
-no opacity, blend modes or masks, no tiling patterns or sweep gradients, no internal links or named destinations
-and no page labels (krilla), no PNG input (libharu, gopdf, pdfkit, printpdf), no kerning (gopdf, fpdf2, pdfkit), no
-stroke caps and joins, no annotations beyond links, no colour fonts, no PDF/A-1 and -2 (krilla, printpdf). **Where we
+no alpha or luminosity masks, no tiling patterns or sweep gradients, no PNG input (libharu, gopdf, pdfkit, printpdf),
+no kerning (gopdf, fpdf2, pdfkit), no annotations beyond links, no colour fonts, no PDF/A-1 and -2 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
 ## What this module is, and what it is not
@@ -219,6 +218,47 @@ from the commit before this feature).
   `Quote`, `Code`, `BibEntry`; `RowSpan`/`ColSpan`/`Headers`; `/ActualText`, `/E`, `/Pg` on elements; an
   artifact's `/Subtype` and `/BBox`; checking heading levels or table regularity; PDF/A-1 and -2 (Backlog).
 
+## Strokes, page labels, opacity and internal links (done 2026-12-22)
+
+- **Caps, joins, miter limit.** `Stroke` has `cap` (`butt`, `round`, `projecting_square`: `J` 0, 1, 2; ISO 32000-1
+  8.4.3.3), `join` (`miter`, `round`, `bevel`: `j` 0, 1, 2; 8.4.3.4) and `miter_limit` (`M`, 8.4.3.5, default 10),
+  so `PathStyle.stroke`, `line` and `strokeRect` have them. An operator is written only for a value that differs
+  from the PDF default, so output without the new fields is byte for byte what it was; after the stroke
+  `0 J`, `0 j`, `10 M` put the default back (the graphics state outlives the call, as the dash's `[] 0 d` already
+  did). A miter limit below 1, or not a number, is `BadNumber`: the PDF defines nothing below 1.
+- **Page labels.** `Document.setPageLabel(first_page, .{ .style, .prefix, .start })` starts a run of labels at a
+  page index (from 0): `decimal`, `roman_upper`, `roman_lower`, `letters_upper`, `letters_lower` (`/S` `D R r A a`,
+  12.4.2; A B .. Z AA BB, the standard's lettering), a text `prefix` (`/P`) and a number to start at (`/St`, 1 to
+  10^9). `style = null` is the prefix alone. The catalog gets a `/PageLabels` number tree, sorted by page; if no
+  label is at page 0 the tree starts with `0 << /S /D >>` (the standard wants page 0 in the tree). A second call for a
+  page replaces the first; labels can be set before the pages exist, and one for a page the document does not
+  have at `finish` is left out (a document with none left writes no `/PageLabels`).
+- **Opacity and blend modes.** `Page.pushGraphicsState(.{ .fill, .stroke, .blend })` writes `q /GS<n> gs` and
+  `popGraphicsState` is `Q` (the same stack as `pushClip`/`popClip`; open ones close with the page). The
+  `/ExtGState` (`/CA` stroke, `/ca` fill, text and images, `/BM`, 11.3.5, 11.6.4.4) is one for each different
+  combination in the document, deduplicated by the opacities as written (four decimals), listed in the one
+  resource dictionary as `/GS<n>`; a setting left null stays as it is. An opacity outside 0 to 1 is `BadNumber`.
+  The 16 blend modes of 11.3.5 are the enum `BlendMode`. **PDF/A-3:** veraPDF 1.30.4 accepts these documents at
+  levels B, U and A and PDF/UA-1 with the page's own default group and the output intent the module already
+  writes: no `/Group` is written (measured 2026-12-22: compliant without it; with a `/Group /CS` it would only
+  add a rule to keep), and a blend mode that is not a name of 11.3.5 is refused (6.2.10), so the oracle can say
+  no. Masks (alpha and luminosity) are not done (Backlog).
+- **Internal links and named destinations.** `Page.linkToPage(rect, page_index, y)` is a link annotation with
+  `/Dest [page /XYZ null y null]`, `y` from the top of the *target* page (it knows each ended page's height); the
+  target is a page already ended or the page itself, else `BadDestination` (the page objects of later pages do not
+  exist yet, since each object is written as it is complete: a forward jump goes by name).
+  `Page.destination(name, y)` names a height of this page and `Page.linkToName(rect, name)` links to a name,
+  before or after the destination is made (`/Dest (name)`). The names go into the catalog's `/Names /Dests` name
+  tree (the PDF 1.2 one; the catalog's `/Dests` dictionary is the PDF 1.1 form and was not used), sorted by bytes
+  and beside `/EmbeddedFiles` when there are attachments. A name is 1 or more characters of printable ASCII, unique
+  (`BadDestination`); `finish` refuses a document with a link to a name that no destination has, before it writes
+  anything. A link in a tagged document goes through the same code as `link`: it needs an open `Link` element
+  (`Untagged`), takes `/StructParent`, `/Contents` and the `OBJR` kid, so PDF/UA stays valid (veraPDF `ua1`,
+  see Anchoring). Named destinations are not structure and are not tagged.
+- **New error:** `BadDestination` (an addition to `Error`: BREAKING for an exhaustive `switch` on it).
+- **Not done:** `/XYZ` with a left or a zoom (the destination is always "this height, same zoom"), `/Fit*`
+  destinations, a link to a page of another file, a destination for the outline other than the bookmarks'.
+
 ## Limits and refusals
 
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
@@ -266,6 +306,14 @@ must be able to say no: veraPDF `ua1` refuses a text outside marked content (7.1
 document that claims level A and a catalog that says `Marked false` (6.7.2.2). veraPDF's PDF/A-3a profile
 has no rule for the first two (measured: it calls those files compliant), so only `ua1` is asked to refuse
 them. The expected values are in the script, not read from our files.
+
+Strokes, labels, opacity and links: `tools/verapdf_check.py` makes the example with its `features` page (a third page,
+page labels, a multiply blend at 0.5 over a box, round and square caps, bevelled joins, a link to page 1 and to names,
+one forward link by name) at levels B, U and A and asks veraPDF 1.30.4 for `3b`, `3u`, `3a` and `ua1`: compliant,
+0 failed rules (2026-12-22, DejaVu Sans); it refuses a blend mode that is no name (6.2.10). qpdf reads the page
+labels back (roman from page 1, `A-` from 3), poppler lists the destinations `start` (792) and `end` (802), and
+pdftoppm's pixels agree with the formulas of 11.3.5: blue at 0.5 multiplied over white is (127 127 237), over the red
+box (110 15 28); a round and a projecting square cap of a line 10 wide reach 5 points past its end.
 
 **Anchor grade:** class B · oracle MIXED
 
@@ -368,25 +416,23 @@ None.
 Adopted from the survey of 2026-12-22 (the reference or most of the field has it; first the ones a report or an invoice
 meets soonest):
 
-- **Constant opacity and blend modes** (`/ExtGState` `ca`, `CA`, `BM`) for fills, strokes, text and images; then alpha
-  and luminosity masks (krilla; gopdf `SetTransparency`, printpdf). Today only an image's alpha is expressed (soft
-  mask). A watermark or a translucent highlight cannot be written. Effort S for opacity, M with masks.
-- **Internal links and named destinations:** `Page.link` takes a URI only; a link to a page and a y, and named
-  destinations (krilla, gopdf, libharu): a table of contents that jumps. Effort S; bookmarks already write `/Dest`.
+- ~~**Constant opacity and blend modes** (`/ExtGState` `ca`, `CA`, `BM`) for fills, strokes, text and images~~ — done
+  2026-12-22 (see "Strokes, page labels, opacity and internal links"). Left out: **alpha and luminosity masks**
+  (krilla; gopdf `SetTransparency`, printpdf), still only an image's alpha is expressed (soft mask). Effort M.
+- ~~**Internal links and named destinations**~~ — done 2026-12-22 (same section).
 - **PNG input:** callers decode PNG themselves and pass pixels (libharu, gopdf, pdfkit with indexed and alpha PNGs,
   printpdf, fpdf2 via Pillow have it). A decoder of chunks, `IDAT` through `std.compress.flate`, unfiltering, palette,
   alpha split into the soft mask; interlaced files refused. Effort M; pure Zig, no dependency.
-- **Stroke caps, joins and the miter limit** (`J`, `j`, `M`) on `Stroke` and `PathStyle`: every PDF writer exposes
-  them (*inferred*; not stated by any README read). Effort XS.
+- ~~**Stroke caps, joins and the miter limit** (`J`, `j`, `M`)~~ — done 2026-12-22 (same section).
 - **Tiling patterns** (`PatternType 1`; krilla, printpdf; pdfkit lists them as coming) and the sweep gradient (krilla);
   today "Not done" under shadings. Effort M.
-- **Page labels** (`/PageLabels`: roman front matter, "A-1"; krilla, fpdf2 lists it). Effort XS.
+- ~~**Page labels** (`/PageLabels`)~~ — done 2026-12-22 (same section).
 - **Annotations beyond links** (notes, highlights, underlines; krilla, pdfkit, fpdf2, libharu): PDF/A needs an appearance
   stream for each, so it is not just a dictionary. Effort M.
 - **Colour fonts** (COLR/CPAL, SVG and bitmap glyphs; krilla): needs `fontsubset` to keep and read the tables and
   the writer to paint the glyphs as XObjects or Type 3. Effort L; reopen with a consumer that shows emoji.
 - PDF/A-1 and PDF/A-2 (parts 1 and 2 of ISO 19005; 3b, 3u and 3a are made). krilla writes A-1 to A-4, printpdf A-1b and
-  A-2b; A-1 forbids transparency and attachments, so it comes after opacity. PDF/A-4 needs PDF 2.0: not planned.
+  A-2b; A-1 forbids transparency and attachments (opacity exists now). PDF/A-4 needs PDF 2.0: not planned.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS` (gopdf, fpdf2 with shaping, pdfkit via fontkit have it; krilla's
   README does not mention kerning or shaping).
 - ~~PDF/A-3 level U and A~~ — done 2026-12-22 (see "Tagged PDF and PDF/A-3 levels U and A").
