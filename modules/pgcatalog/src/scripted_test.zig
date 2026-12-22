@@ -442,6 +442,23 @@ test "referencedBy: keys of other tables grouped by constraint, not by name" {
     try testing.expectEqualStrings("Payment of", keys[1].key.comment.?);
 }
 
+test "no-panic 2026-12-22: referencedBy: a NULL constraint oid does not part keys from their tables" {
+    const script = comptime trust_ok ++
+        result(10, &.{&.{ "500", "sales", "invoice", "r", null, "t", "t", "t", "t", "t" }}) ++
+        result(16, &.{
+            &.{ "fk1", "f", "a", "sales", "invoice", "no", "a", "a", "f", "f", "t", "def", null, null, "sales", "item" },
+            &.{ "fk2", "f", "b", "sales", "invoice", "no", "a", "a", "f", "f", "t", "def", null, null, "sales", "payment" },
+        });
+    try scripted(script, struct {
+        fn run(c: *pg.conn.Conn, _: *Pipe, a: std.mem.Allocator) anyerror!void {
+            const keys = try root.referencedBy(c, a, .{ .name = "invoice" });
+            try testing.expectEqual(@as(usize, 2), keys.len);
+            try testing.expectEqualStrings("item", keys[0].table);
+            try testing.expectEqualStrings("payment", keys[1].table);
+        }
+    }.run);
+}
+
 test "referencedBy: an unresolved or empty name is NoSuchTable; no key is an empty list" {
     {
         var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(10, &.{})) };
