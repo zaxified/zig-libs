@@ -89,6 +89,7 @@ pub const ciphersuite = @import("ciphersuite.zig");
 const ibe_mod = @import("ibe.zig");
 pub const KeyPair = ibe_mod.KeyPair;
 pub const Ciphertext = ibe_mod.Ciphertext;
+pub const EncryptError = ibe_mod.EncryptError;
 pub const DecryptError = ibe_mod.DecryptError;
 pub const block_bytes = ibe_mod.block_bytes;
 

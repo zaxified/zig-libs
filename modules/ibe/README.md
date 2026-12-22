@@ -64,8 +64,8 @@ ibe.extract(&d_id, &kp.msk, "alice@example.com");
 // to carry a 256-bit symmetric key directly (KEM-then-DEM for larger
 // payloads).
 var sigma: [ibe.block_bytes]u8 = undefined;
-ibe.ciphersuite.randomSigma(&sigma, io); // production entropy
-const ct = ibe.encrypt(kp.mpk, "alice@example.com", &message, &sigma);
+ibe.ciphersuite.randomSigma(&sigma, io); // production entropy, one draw per message: encrypt zeroes it
+const ct = try ibe.encrypt(kp.mpk, "alice@example.com", &message, &sigma);
 
 // Decrypt: only the identity's private key can recover the message.
 var plaintext: [ibe.block_bytes]u8 = undefined;

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-12-05 (70/76, 6 eq) · src a903862d399e0054
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IBE_FUZZ) · ct 2026-10-02 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IBE_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (`encrypt` consumes sigma and refuses a used one)
 
 **Performance:** not measured
 
@@ -283,6 +283,14 @@ Run: `scripts/modtest ibe` (the whole module is `heavy`); `IBE_FUZZ=<runs>` for 
   constant is sized by `setup`, where 16 KiB is killed).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`setup`, `KeyPair.deinit`, `extract`, `encrypt`, `decrypt`, the
+`Ciphertext` codec, `Scheme`, `ciphersuite.h1`..`h4`, `randomSigma`) was read for `assert` / `unreachable` on caller
+values, unchecked arithmetic, slices indexed by a caller's number and randomness that can be used twice. Every width is
+fixed by its type and an identity of any length is hashed, the empty one included. Against Boneh-Franklin section 4.2:
+the ciphertext's `U` is decoded inside G2, `decrypt` recomputes `r = H3(sigma, M)` and compares `U` before it releases
+the message. Fixed: `encrypt` consumes sigma, so a second message cannot be encrypted under it; the verdict of that
+check is public and declassified for memcheck.
+
 ## What is deliberately not done
 
 - Arbitrary-length payload encryption. `Ciphertext`'s `V`/`W` are fixed
@@ -305,7 +313,11 @@ Run: `scripts/modtest ibe` (the whole module is `heavy`); `IBE_FUZZ=<runs>` for 
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a master public key at infinity is accepted** — `encrypt` under it pairs to
+  the identity of Gt, so anyone reads the message. `setup` never makes one and `g2.fromBytesCompressed` decodes it as a
+  valid point; the caller that takes `mpk` from outside refuses it. Fix: an error member for a key no PKG publishes.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `decrypt` with the identity as private key** — it opens a ciphertext made for
+  such a key only; `extract` never makes one for a nonzero `msk`. Nothing leaks from an honest ciphertext.
 
 ## Roadmap
 

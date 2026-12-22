@@ -293,8 +293,11 @@ fn apiSetup(out: *ibe.KeyPair, io: std.Io) void {
 fn apiExtract(out: *g1.Affine, msk: *const Fr, ident: []const u8) void {
     ibe.extract(out, msk, ident);
 }
+/// The call consumes its sigma: it gets a static copy, the needles keep the original.
+var work_sigma: [B]u8 = undefined;
 fn apiEncrypt(mpk: g2.Affine, ident: []const u8, m: *const [B]u8, sigma: *const [B]u8) ibe.Ciphertext {
-    return ibe.encrypt(mpk, ident, m, sigma);
+    work_sigma = sigma.*;
+    return ibe.encrypt(mpk, ident, m, &work_sigma) catch unreachable;
 }
 fn apiDecrypt(out: *[B]u8, d_id: *const g1.Affine, ct: ibe.Ciphertext) void {
     ibe.decrypt(out, d_id, ct) catch unreachable;
