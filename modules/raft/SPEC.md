@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-04 · mutation 2026-12-16 (742/784, 42 eq) · src 838a9217d03bf53b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RAFT_FUZZ) · ct n/a — consensus, no crypto (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RAFT_FUZZ) · ct n/a — consensus, no crypto (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; log indexes from outside are bounded, a failed election append leaves no leader, caller-contract asserts are checked in every mode)
 
 **Performance:** not measured
 
@@ -545,9 +545,14 @@ Not measured; the card's `**Performance:**` line says so.
 - **A voter demoted to learner inside joint consensus.** etcd/raft parks such a server in `LearnersNext` until the transition is left; here a demotion is a single-server change of its own (`add_learner` on a voter, alone), and inside a multi-voter change it is `InvalidConfChange`. The same end state takes one more change.
 - **A policy for a peer that sends only malformed messages** (evict, alarm, stop counting it toward quorum): that is operator policy above this layer; this module guarantees only that the condition is observable (`malformed_dropped`).
 
+**No-panic sweep 2026-12-22.** Read: `Node` (`init` and `Restore`, `deinit`, `tick`, `step`, `stepBytes`, `propose`, `proposeConfChange`, `compact`, `snapshot`, `ready`, `advance`, `transferLeadership`, `readIndex` and the accessors), `Message` / `Membership` / `AppendReq` codecs (`message.zig`), the `types.zig` RPC codecs and `PersistentState`, `Log`, the `safety` rules, the `checks` recorders and the `RaftServer` harness. Three findings fixed: log indexes from outside had no ceiling (`types.max_log_index`), a failed election no-op left a leader without it, and caller-contract `assert`s were undefined behaviour in ReleaseFast. What stays `assert` / `unreachable` is internal: the in-flight window the leader fills itself, and memberships validated before they were stored. Terms from a hand-built `Message` are not checked against `max_term`; every `term + 1` is behind a `>= max_term` test.
+
 ## Backlog / deferred
 
-None open.
+No-panic sweep 2026-12-22 (LOW, not fixed):
+
+- `Node.compact` accepts an image of 4 GiB or more, which `Message.encode` cannot put into its `u32` length (safe builds panic, ReleaseFast truncates).
+- `settleReads`: if appending to the read list runs out of memory part way, the reads already appended are reported a second time.
 
 ## Anchoring
 

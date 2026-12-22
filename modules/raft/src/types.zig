@@ -51,6 +51,12 @@ pub const Term = u64;
 /// unrestricted.
 pub const max_term: Term = std.math.maxInt(Term) - 1;
 
+/// Highest log index taken from outside (a peer's frame or message, a restore
+/// image). A log grows by one entry at a time and never gets near it; the other
+/// half of the range is headroom so that `index + 1` and `index + n` after an
+/// accepted value cannot overflow.
+pub const max_log_index: LogIndex = std.math.maxInt(LogIndex) >> 1;
+
 fn checkTerm(term: Term) DecodeError!void {
     if (term > max_term) return error.InvalidEncoding;
 }
@@ -235,7 +241,7 @@ pub const AppendEntriesReq = struct {
 
     /// Encode into `buf`; returns the number of bytes written.
     pub fn encode(self: AppendEntriesReq, buf: *[max_wire]u8) usize {
-        std.debug.assert(self.entries.len <= max_entries_per_msg);
+        if (self.entries.len > max_entries_per_msg) @panic("raft: AppendEntriesReq.encode: more than max_entries_per_msg entries");
         buf[0] = @backingInt(RpcTag.append_entries_req);
         std.mem.writeInt(u64, buf[1..9], self.term, .little);
         std.mem.writeInt(u32, buf[9..13], self.leader_id, .little);
