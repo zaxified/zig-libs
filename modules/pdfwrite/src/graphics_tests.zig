@@ -111,11 +111,14 @@ test "a path that does not begin with a move, or has a bad number, is refused" {
     const nan = std.math.nan(f64);
     const pt: pdf.Point = .{ .x = 1, .y = 1 };
     const bad: pdf.Point = .{ .x = 1, .y = nan };
+    const bad_x: pdf.Point = .{ .x = nan, .y = 1 };
     const style: pdf.PathStyle = .{ .fill = .black, .stroke = .{} };
     try testing.expectError(error.BadPath, p.path(&.{.{ .line = pt }}, style));
     try testing.expectError(error.BadPath, p.path(&.{.close}, style));
     try testing.expectError(error.BadPath, p.pushClipPath(&.{.{ .line = pt }}, false));
     try testing.expectError(error.BadNumber, p.path(&.{ .{ .move = pt }, .{ .line = bad } }, style));
+    try testing.expectError(error.BadNumber, p.path(&.{ .{ .move = pt }, .{ .line = bad_x } }, style));
+    try testing.expectError(error.BadNumber, p.path(&.{.{ .move = bad_x }}, style));
     try testing.expectError(error.BadNumber, p.path(&.{ .{ .move = pt }, .{ .curve = .{ .c1 = pt, .c2 = bad, .to = pt } } }, style));
     try testing.expectError(error.BadNumber, p.path(&.{ .{ .move = pt }, .{ .curve = .{ .c1 = bad, .c2 = pt, .to = pt } } }, style));
     try testing.expectError(error.BadNumber, p.path(&.{ .{ .move = pt }, .{ .curve = .{ .c1 = pt, .c2 = pt, .to = bad } } }, style));
@@ -176,6 +179,8 @@ test "an arc: counterclockwise as seen, pieces of at most a quarter" {
             try p.arc(50, 50, 10, 10, 0, 360, s); // 4 pieces
             try p.arc(50, 50, 0, 10, 0, 90, s); // a radius of nothing is a line
             try p.arc(50, 50, 10, 0, 0, 90, s);
+            try p.arc(50, 50, 10, 10, 90, -90, s); // from the top round to the right
+            try p.arc(50, 50, 10, 10, 180, 90, s); // from the left down to the bottom
         }
     }.draw,
         \\0 G 0.5 w 60 50 m 60 55.5228 55.5228 60 50 60 c S
@@ -185,6 +190,8 @@ test "an arc: counterclockwise as seen, pieces of at most a quarter" {
         \\0 G 0.5 w 60 50 m 60 55.5228 55.5228 60 50 60 c 44.4772 60 40 55.5228 40 50 c 40 44.4772 44.4772 40 50 40 c 55.5228 40 60 44.4772 60 50 c S
         \\0 G 0.5 w 50 50 m 50 55.5228 50 60 50 60 c S
         \\0 G 0.5 w 60 50 m 60 50 55.5228 50 50 50 c S
+        \\0 G 0.5 w 50 60 m 55.5228 60 60 55.5228 60 50 c S
+        \\0 G 0.5 w 40 50 m 40 44.4772 44.4772 40 50 40 c S
         \\
     );
 }
@@ -207,6 +214,7 @@ test "arcs of no angle, more than a turn or a negative radius are refused" {
     try testing.expectError(error.BadNumber, p.arc(0, 0, 1, 1, 0, std.math.nan(f64), s));
     try testing.expectError(error.BadNumber, p.arc(0, 0, 1, 1, 0, 90, .{ .stroke = .{ .width = -1 } }));
     try testing.expectError(error.BadNumber, p.ellipse(.{ .x = 0, .y = 0, .w = 1, .h = std.math.nan(f64) }, s));
+    try testing.expectError(error.BadNumber, p.ellipse(.{ .x = -1e9, .y = 0, .w = 1.5e9, .h = 1 }, s)); // its points are inside
     try testing.expectError(error.BadPath, p.roundedRect(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, -1, s));
     try testing.expectError(error.BadNumber, p.roundedRect(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, std.math.nan(f64), s));
     try testing.expectError(error.BadNumber, p.roundedRect(.{ .x = 0, .y = 0, .w = std.math.nan(f64), .h = 1 }, 1, s));
@@ -301,7 +309,7 @@ test "a radial shading: type 3, circles (8.7.4.5.4)" {
     defer out.deinit();
     var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false });
     defer d.deinit();
-    _ = try d.addRadialShading(.{
+    const first = try d.addRadialShading(.{
         .x0 = 50,
         .y0 = 50,
         .r0 = 0,
@@ -312,7 +320,10 @@ test "a radial shading: type 3, circles (8.7.4.5.4)" {
         .extend_start = false,
         .extend_end = false,
     });
-    _ = try d.addRadialShading(.{ .x0 = 1, .y0 = 1, .r0 = 5, .x1 = 1, .y1 = 1, .r1 = 0, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } } });
+    const second = try d.addRadialShading(.{ .x0 = 1, .y0 = 1, .r0 = 5, .x1 = 1, .y1 = 1, .r1 = 0, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } } });
+    const third = try d.addRadialShading(.{ .x0 = 1, .y0 = 1, .r0 = 0, .x1 = 1, .y1 = 1, .r1 = 5, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } }, .extend_start = false });
+    const fourth = try d.addRadialShading(.{ .x0 = 1, .y0 = 1, .r0 = 0, .x1 = 1, .y1 = 1, .r1 = 5, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } }, .extend_end = false });
+    try testing.expectEqual([4]u32{ 0, 1, 2, 3 }, [4]u32{ @backingInt(first), @backingInt(second), @backingInt(third), @backingInt(fourth) });
     try d.finish();
     const f: tests.File = try .read(testing.allocator, out.written());
     defer f.deinit(testing.allocator);
@@ -324,6 +335,8 @@ test "a radial shading: type 3, circles (8.7.4.5.4)" {
         "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [1 1 5 1 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >>",
         f.object(6),
     );
+    try testing.expect(std.mem.endsWith(u8, f.object(7), "/N 1 >> /Extend [false true] >>"));
+    try testing.expect(std.mem.endsWith(u8, f.object(8), "/N 1 >> /Extend [true false] >>"));
     try testing.expect(objectOf(f, "<< /ShadingType 3") == 5);
 }
 
