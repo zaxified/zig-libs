@@ -15,6 +15,10 @@
 //!     the marked contents of each page are the kids the structure tree and
 //!     the parent tree hold for it, pages given up included.
 //! And any bytes as a JPEG: an `Error` or a size that is not zero.
+//! And PNG files (valid ones, with every colour type and depth, and ones broken in a
+//! chunk, a CRC, a length, the order, the size of the data): `addPng` gives
+//! `BadImage` or an image, a valid file is never refused, and the document
+//! stays whole either way.
 
 const std = @import("std");
 const testing = std.testing;
@@ -23,7 +27,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -50,6 +54,187 @@ fn text(src: anytype, buf: []u8) []const u8 {
     return w.buffered();
 }
 
+fn pngChunk(list: *std.ArrayList(u8), gpa: std.mem.Allocator, kind: []const u8, data: []const u8, crc_ok: bool) !void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, @intCast(data.len), .big);
+    try list.appendSlice(gpa, &b);
+    try list.appendSlice(gpa, kind);
+    try list.appendSlice(gpa, data);
+    var crc: std.hash.Crc32 = .init();
+    crc.update(kind);
+    crc.update(data);
+    std.mem.writeInt(u32, &b, crc.final() ^ @as(u32, if (crc_ok) 0 else 1), .big);
+    try list.appendSlice(gpa, &b);
+}
+
+/// A zlib stream of stored blocks (no compression: the harness is about the chunks and the sizes).
+fn pngStored(list: *std.ArrayList(u8), gpa: std.mem.Allocator, raw: []const u8) !void {
+    try list.appendSlice(gpa, &.{ 0x78, 0x01 });
+    var at: usize = 0;
+    while (true) {
+        const n = @min(raw.len - at, 65535);
+        const last = at + n == raw.len;
+        var hdr: [5]u8 = undefined;
+        hdr[0] = @intFromBool(last);
+        std.mem.writeInt(u16, hdr[1..3], @intCast(n), .little);
+        std.mem.writeInt(u16, hdr[3..5], @intCast(~@as(u16, @intCast(n))), .little);
+        try list.appendSlice(gpa, &hdr);
+        try list.appendSlice(gpa, raw[at..][0..n]);
+        at += n;
+        if (last) break;
+    }
+    var a: [4]u8 = undefined;
+    std.mem.writeInt(u32, &a, std.hash.Adler32.hash(raw), .big);
+    try list.appendSlice(gpa, &a);
+}
+
+fn fuzzPng(src: anytype, gpa: std.mem.Allocator) !void {
+    var clean = true;
+    const ct = ([_]u8{ 0, 2, 3, 4, 6 })[src.index(5)];
+    const depth = ([_]u8{ 1, 2, 4, 8, 16 })[src.index(5)];
+    if (if (ct == 0) false else if (ct == 3) depth > 8 else depth < 8) clean = false;
+    const w: u32 = 1 + @as(u32, @intCast(src.index(6)));
+    const h: u32 = 1 + @as(u32, @intCast(src.index(6)));
+    var ihdr_w = w;
+    switch (src.index(40)) {
+        0 => ihdr_w = 0,
+        1 => ihdr_w = 16385,
+        2 => ihdr_w = 0xffffffff,
+        3 => ihdr_w = w + 1, // the data are for fewer columns
+        else => {},
+    }
+    if (ihdr_w != w) clean = false;
+    const channels: u32 = switch (ct) {
+        0, 3 => 1,
+        4 => 2,
+        2 => 3,
+        else => 4,
+    };
+    const rb = (w * channels * depth + 7) / 8;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    for (0..h) |_| {
+        try raw.append(gpa, if (src.index(40) == 0) blk: {
+            clean = false;
+            break :blk src.value(u8);
+        } else @intCast(src.index(5)));
+        for (0..rb) |_| try raw.append(gpa, src.value(u8));
+    }
+    switch (src.index(25)) {
+        0 => { // one byte short
+            clean = false;
+            _ = raw.pop();
+        },
+        1 => { // one byte too many
+            clean = false;
+            try raw.append(gpa, 0);
+        },
+        else => {},
+    }
+
+    var png: std.ArrayList(u8) = .empty;
+    defer png.deinit(gpa);
+    try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n");
+    if (src.index(60) == 0) {
+        clean = false;
+        png.items[1] = 'p';
+    }
+    var hd: [13]u8 = undefined;
+    std.mem.writeInt(u32, hd[0..4], ihdr_w, .big);
+    std.mem.writeInt(u32, hd[4..8], h, .big);
+    hd[8..13].* = .{ depth, ct, 0, 0, 0 };
+    if (src.index(40) == 0) {
+        clean = false;
+        hd[9 + src.index(4)] = src.value(u8);
+    }
+    const crc_bad = src.index(60) == 0;
+    if (crc_bad) clean = false;
+    try pngChunk(&png, gpa, "IHDR", &hd, !crc_bad);
+    if (src.index(4) == 0) try pngChunk(&png, gpa, "gAMA", "\x00\x00\xb1\x8f", true);
+    switch (src.index(30)) {
+        0 => { // a critical chunk nobody knows
+            clean = false;
+            try pngChunk(&png, gpa, "ZZZZ", "", true);
+        },
+        1 => {
+            clean = false;
+            try pngChunk(&png, gpa, "acTL", "\x00\x00\x00\x02\x00\x00\x00\x00", true);
+        },
+        else => {},
+    }
+    var plte: [768]u8 = undefined;
+    for (&plte) |*b| b.* = src.value(u8);
+    const entries: usize = if (ct == 3 and depth <= 8) (if (src.index(30) == 0) 1 + src.index(@as(usize, 1) << @intCast(depth)) else @as(usize, 1) << @intCast(depth)) else 1 + src.index(256);
+    if (ct == 3 and entries < (@as(usize, 1) << @intCast(@min(depth, 8)))) clean = false;
+    if (ct == 3 or (ct != 0 and ct != 4 and src.index(3) == 0)) {
+        var n = entries;
+        if (src.index(30) == 0) { // not a multiple of three
+            clean = false;
+            n = n * 3 + 1;
+        } else n *= 3;
+        try pngChunk(&png, gpa, "PLTE", plte[0..@min(n, plte.len)], true);
+    }
+    if (ct == 0 or ct == 2 or ct == 3) if (src.index(3) == 0) {
+        const len: usize = switch (ct) {
+            0 => 2,
+            2 => 6,
+            else => src.index(entries + 1),
+        };
+        try pngChunk(&png, gpa, "tRNS", plte[0..len], true);
+    };
+    if (src.index(30) == 0) { // tRNS where it is not allowed or twice, or too long
+        clean = false;
+        try pngChunk(&png, gpa, "tRNS", plte[0..2], true);
+    }
+    var z: std.ArrayList(u8) = .empty;
+    defer z.deinit(gpa);
+    try pngStored(&z, gpa, raw.items);
+    const parts = 1 + src.index(3);
+    const step = (z.items.len + parts - 1) / parts;
+    var at: usize = 0;
+    var first = true;
+    while (at < z.items.len) : (at += step) {
+        if (!first and src.index(30) == 0) { // a chunk inside the run of IDAT
+            clean = false;
+            try pngChunk(&png, gpa, "tEXt", "k\x00v", true);
+        }
+        first = false;
+        try pngChunk(&png, gpa, "IDAT", z.items[at..@min(z.items.len, at + step)], true);
+    }
+    if (src.index(40) != 0) try pngChunk(&png, gpa, "IEND", "", true) else clean = false;
+    if (src.index(40) == 0) { // a flipped byte or a cut
+        clean = false;
+        if (src.index(2) == 0) png.items[src.index(png.items.len)] ^= @as(u8, 1) << @intCast(src.index(8)) else png.shrinkRetainingCapacity(src.index(png.items.len));
+    }
+
+    if (pdf.pngInfo(png.items)) |_| {} else |err| if (err != error.BadImage) return err;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var d: pdf.Document = try .init(gpa, &out.writer, .{});
+    defer d.deinit();
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    if (d.addPng(png.items)) |id| {
+        mark(.png_read);
+        if (clean) mark(.png_clean);
+        try p.image(id, .{ .x = 10, .y = 10, .w = 50, .h = 50 });
+    } else |err| switch (err) {
+        error.BadImage => {
+            mark(.png_refused);
+            if (clean) return error.ValidPngRefused;
+        },
+        else => return err,
+    }
+    try p.end();
+    try d.finish();
+    const f: tests.File = try .read(gpa, out.written());
+    defer f.deinit(gpa);
+    for (1..f.offsets.len) |id| {
+        if (f.offsets[id] == 0) continue;
+        if (std.mem.find(u8, f.object(id), "/Length ") != null) gpa.free(try f.stream(gpa, id));
+    }
+}
+
 pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var jpeg: [40]u8 = undefined;
     const marks = [_]u8{ 0xff, 0xd8, 0xc0, 0xc2, 0xda, 0, 1, 3, 8, 17 };
@@ -63,6 +248,8 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
         mark(.jpeg_read);
         if (i.width == 0 or i.height == 0 or (i.channels != 1 and i.channels != 3)) return error.JpegWithoutSize;
     } else |_| mark(.jpeg_refused);
+
+    try fuzzPng(src, gpa);
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();

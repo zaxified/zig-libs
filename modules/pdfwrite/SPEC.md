@@ -6,9 +6,9 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (795/803, 8 eq) · src e702abd9c525c2c0
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (888/901, 13 eq) · src 4be4478d9976443b
 
-**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -47,7 +47,7 @@ README read states it for another library: *inferred*); **PDF/A-3 with attached 
 PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's README lists validated PDF/A and PDF/UA exports, printpdf a
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
-no alpha or luminosity masks, no tiling patterns or sweep gradients, no PNG input (libharu, gopdf, pdfkit, printpdf),
+no alpha or luminosity masks, no tiling patterns or sweep gradients,
 no kerning (gopdf, fpdf2, pdfkit), no annotations beyond links, no colour fonts, no PDF/A-1 and -2 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
@@ -96,6 +96,32 @@ kerning, reading or changing PDF files, encryption, forms, PDF/A-1 and -2 (see B
   light lines between the modules of a bar code.
 - **Alpha** becomes a soft mask; a picture that is opaque after all gets none. JPEG goes in as it
   is, grey or three channels of 8 bits; CMYK is refused, since viewers disagree on its inversion.
+- **PNG input (2026-12-22): decoded and written again, not passed through.** `Document.addPng` reads the chunks
+  (IHDR, PLTE, tRNS, IDAT, IEND; the CRC of every chunk is checked, `std.hash.Crc32`), inflates the IDAT run
+  (`std.compress.flate`, zlib container, the Adler-32 checked too), undoes the five filters (W3C PNG 3rd edition,
+  section 9) and writes the picture as an 8 bit DeviceGray or DeviceRGB image, with a soft mask for alpha,
+  exactly the objects `addImage` writes. **Why not pass the IDAT data through** (`/FlateDecode`, `/Predictor 15`,
+  `/Colors`, `/BitsPerComponent`)? It works only when the PNG has no alpha, no `tRNS` and no palette (a palette
+  would be an `/Indexed` space, and the `tRNS` of a palette or a colour key is a mask the PDF cannot take from the
+  data); with alpha the pixels must be taken apart anyway; and a pass-through would carry the producer's
+  compressor choices into the file, where re-encoding gives the bytes this module's one compressor gives (same
+  bytes for the same calls, whatever tool wrote the PNG). It also lets one code path serve every colour type and
+  depth, and a refusal happens before anything is written. Cost: the picture is inflated and deflated again
+  (time, and a larger file for a PNG that was compressed harder). **16 bits are reduced to 8** (rounded:
+  `(v*255+32767)/65535`): PDF allows 16 bits a component, but a viewer shows 8, and the PDF/A-3 profile and
+  every viewer already take 8; the bits below are lost. Sub-byte greys are scaled (`v*255/(2^depth-1)`); a
+  palette is expanded; `tRNS` (a grey or RGB key, or the alpha of palette entries) and the alpha channel
+  become the soft mask, which is left out when everything is opaque, as for `addImage`. Gamma, `iCCP`, `sRGB`,
+  `cHRM` and the other ancillary chunks are read for their CRC and **ignored**: the picture is drawn as
+  DeviceGray/DeviceRGB, as a JPEG is. **Refused** (`BadImage`, no new error): a bad signature, chunk, CRC or
+  chunk order (PLTE and tRNS before the first IDAT, the IDAT chunks in one run, nothing behind IEND), an unknown
+  critical chunk, interlacing (Adam7), animation (`acTL`, `fcTL`, `fdAT`: the whole file is refused, not shown as
+  its default image), a palette entry or index that does not exist, an invalid depth for the colour type, data
+  that is not exactly `height * (1 + ceil(width * channels * depth / 8))` bytes inflated (the buffer is allocated
+  to that size and read to its end plus one byte, so a decompression bomb costs that and no more), bytes after
+  the zlib stream, a wrong Adler-32, and **more than 16384 pixels on a side or 2^24 pixels in all**
+  (`png_max_side`, `png_max_pixels`; the most one call holds is 128 MiB inflated for a 4096 by 4096 picture at 16
+  bits RGBA, besides the 8 bit planes). `pngInfo` gives the header's size, depth and colour type without decoding.
 - **Strings for people** are ASCII literals when they can be, else UTF-16 with its mark.
 - **A bookmark's level** that skips some counts as one down: the tree has no holes.
 - **An empty document** gets one empty A4 page: viewers reject a document without pages.
@@ -263,7 +289,7 @@ from the commit before this feature).
 
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
-their size (`BadImage`), a JPEG be baseline or progressive; a font is refused for `fontsubset`'s
+their size (`BadImage`), a JPEG be baseline or progressive, a PNG be one of the kinds above, whole and non-interlaced; a font is refused for `fontsubset`'s
 reasons (a variable font, CFF2 outlines: `VariableFont`, `CffOutlines`). Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
 refuses for its arguments leaves the document as it was. After an error from the writer or
 the allocator, or of `finish`, the document can only be released. `popClip` without `pushClip` is
@@ -315,6 +341,18 @@ labels back (roman from page 1, `A-` from 3), poppler lists the destinations `st
 pdftoppm's pixels agree with the formulas of 11.3.5: blue at 0.5 multiplied over white is (127 127 237), over the red
 box (110 15 28); a round and a projecting square cap of a line 10 wide reach 5 points past its end.
 
+PNG input: `tools/verapdf_check.py` (with `tools/png_cases.py`) makes 25 PNGs, 20 written from the PNG specification by
+zlib and struct (grey at 1, 2, 4, 8 and 16 bits; RGB 8 and 16; palette 1, 2, 4 and 8, two with `tRNS`; grey with alpha and
+RGBA at 8 and 16; a grey and an RGB colour key; every row filtered with type y mod 5, the IDAT in two chunks, a `gAMA` chunk
+to be ignored) and 5 written by Pillow 12.1.1 (RGBA, LA, L, RGB, P with transparency; the expectation is Pillow's own
+reading of the file). The example draws them on a page (`example font out.pdf srgb.icc b no png file.png...`);
+`pdftoppm` renders it at 72 dpi and the pixel at the middle of every source pixel is the source's colour over white
+(tolerance 4): all 25 cells hold, the 16 bit ones as the high-byte rounding says, and two negative controls (a cell compared
+with another's pixels) fail as they must. veraPDF 1.30.4: the page is compliant as `3b`, `3u`, `3a` and `ua1`, and an
+image of 3 bits a component is refused (6.2.8); qpdf finds no error. The generated files are also read by Pillow as the
+expectation says (8 bits and less; Pillow cuts 16 bits to the high byte and ignores the key of a 2 bit grey, which the
+script says). 16 bits a component were not tried in a PDF: the module writes 8.
+
 **Anchor grade:** class B · oracle MIXED
 
 The PDF/A-3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
@@ -328,7 +366,9 @@ truncation, numbers, refusals (the document stays as it was), equal bytes for eq
 out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up among them, the document read back; a third
 of the documents are tagged, with tag and artifact calls among the rest: every painting operator is inside
 exactly one marked-content sequence, none nested, and the MCIDs of each page are the kids the structure tree
-and the parent tree hold for it. `src/tagged_tests.zig`: the content, structure tree and parent tree written
+and the parent tree hold for it. `src/png_tests.zig`: a PNG encoder written from the specification makes every colour type at every depth,
+alpha, `tRNS`, all five filters, split IDAT, and the chunk, CRC, truncation, size, bomb, order and limit refusals.
+`src/tagged_tests.zig`: the content, structure tree and parent tree written
 out by hand (ISO 32000-1 14.7-14.8), every refusal of tagging, the placement rules of lists and tables, links,
 a page given up, the levels in the XMP, the refusals of `init`, unmapped text, allocation failures.
 
@@ -387,6 +427,20 @@ literals of the dictionaries (compared whole), the allocation-failure paths, the
 
 **Mutation 2026-12-22 (delta: caps, joins and miter limit, page labels, graphics states, internal links and named destinations, 69/69, 0 equivalent).** `checkStroke`'s miter limit (both bounds, the number check), `beginStroke`'s three operators (each guard, each value) and `endStroke`'s four resets and their three callers; `setPageLabel` (the bounds, UTF-8, the replacement), `writeLabels` (the sort, the page filter, the default for page 0, each style letter, prefix, start) and its call; `pushGraphicsState` (both opacity bounds, the check, the three-way empty test, the stack count), `gstateIndex` (the factor, deduplication), the `/ExtGState` entries (guard, `CA`, `ca`, the divisors); `linkToPage` (the bounds, which page and which height), `linkToName`/`destination` (name checks, duplicates, the height), `destName`'s four conditions, `addLink`'s name list, `finish`'s dangling-name check, the `/Names` guard and the destinations' sort, the page heights. Two survivors on the first run (a stroke-only state counted as empty; the largest page index refused) got their tests and died. Not mutated: the literals of the dictionaries (compared whole), the blend names (a test lists all sixteen), the allocation-failure paths. The table is `verdicts.tsv`, the list `mutants.tsv`.
 
+**Mutation 2026-12-22 (delta: PNG input, 93/98, 5 eq).** `addPng`, `PngChunks.next`, `pngHeader` (signature, header chunk, each
+depth rule, each method byte, each size limit and its boundary), `decodePng` (chunk order and counts, the PLTE and tRNS
+rules per colour type, the animation chunks, the inflated size, the end of the stream and the Adler-32, the five filters
+with their windows, the output planes, the tRNS keys, the alpha of each type, the palette bounds), `pngSample`,
+`pngTo8`, `paeth`. Twenty-seven survivors on the first run: most were refusal tests whose file was wrong in a second way
+(the header's size cases carried no valid data, so the data refused them), now each rule is tried on a file that is right in
+every other way (`zeros` in `png_tests.zig`); the soft mask's colour space, the PLTE/tRNS order rules, the run of IDAT,
+and an animation chunk alone got their tests. Equivalent: a second `IHDR` (an unknown critical chunk is refused anyway,
+same error), no `IDAT` (the empty stream fails the inflate, same error), `extra != 0` after the inflate (it implies the
+zlib footer is unread, so `in.seek != idat.len` refuses the same inputs: a guard that bounds the work), and two swaps
+in `paeth` (a tie between a and b means a == b, or the third distance is 0). Not mutated: the literals of the PDF
+dictionaries (compared whole), the allocation-failure paths (`checkAllAllocationFailures`), the test files. The table is
+the campaign's `verdicts.tsv`.
+
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
 
@@ -422,9 +476,8 @@ meets soonest):
   2026-12-22 (see "Strokes, page labels, opacity and internal links"). Left out: **alpha and luminosity masks**
   (krilla; gopdf `SetTransparency`, printpdf), still only an image's alpha is expressed (soft mask). Effort M.
 - ~~**Internal links and named destinations**~~ — done 2026-12-22 (same section).
-- **PNG input:** callers decode PNG themselves and pass pixels (libharu, gopdf, pdfkit with indexed and alpha PNGs,
-  printpdf, fpdf2 via Pillow have it). A decoder of chunks, `IDAT` through `std.compress.flate`, unfiltering, palette,
-  alpha split into the soft mask; interlaced files refused. Effort M; pure Zig, no dependency.
+- ~~**PNG input**~~ — done 2026-12-22 (see Design decisions, "PNG input"). Left out: interlaced (Adam7) and animated
+  files (refused), 16 bits a channel in the PDF (reduced to 8), gamma and colour profiles of the file (ignored).
 - ~~**Stroke caps, joins and the miter limit** (`J`, `j`, `M`)~~ — done 2026-12-22 (same section).
 - **Tiling patterns** (`PatternType 1`; krilla, printpdf; pdfkit lists them as coming) and the sweep gradient (krilla);
   today "Not done" under shadings. Effort M.

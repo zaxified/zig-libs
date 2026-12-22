@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, RGB/grey/alpha images and JPEG pass-through, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, RGB/grey/alpha images, PNG and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -41,8 +41,9 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// A position, size or width that is not a number, or past ±1e9; a width
     /// or dash below zero, a dash of nothing but zeros; a date that is none.
     BadNumber,
-    /// The pixels do not fit the width and height, or a JPEG that is damaged
-    /// or of a kind PDF viewers do not show alike (CMYK, 12 bits).
+    /// The pixels do not fit the width and height, a JPEG that is damaged
+    /// or of a kind PDF viewers do not show alike (CMYK, 12 bits), or a PNG
+    /// that is damaged, interlaced, animated, or past the size limits.
     BadImage,
     /// `popClip` without a clip of this page to end.
     NoClip,
@@ -621,6 +622,27 @@ pub const Document = struct {
     pub fn addJpeg(d: *Document, bytes: []const u8) Error!ImageId {
         const info = try jpegInfo(bytes);
         return d.imageObject(info.width, info.height, if (info.channels == 1) "/DeviceGray" else "/DeviceRGB", null, bytes, .jpeg);
+    }
+
+    /// The same for a PNG file (ISO/IEC 15948): grey, RGB, palette, grey with
+    /// alpha and RGBA, of 1, 2, 4, 8 or 16 bits. The picture is decoded and
+    /// written as 8 bits a channel (16 bits are rounded to 8), palettes
+    /// expanded; alpha, or a `tRNS` chunk, becomes a soft mask unless
+    /// everything is opaque. Colour management chunks (`gAMA`, `iCCP`, ...)
+    /// are ignored. Refused with `BadImage`: a bad signature, chunk order or
+    /// CRC, truncated or inconsistent data, interlaced (Adam7) and animated
+    /// (APNG) files, more than `png_max_side` pixels a side or `png_max_pixels`
+    /// in all. The document is as it was after a refusal.
+    pub fn addPng(d: *Document, bytes: []const u8) Error!ImageId {
+        const img = try decodePng(d.gpa, bytes);
+        defer img.deinit(d.gpa);
+        var mask: ?u32 = null;
+        if (img.alpha) |a| if (!std.mem.allEqual(u8, a, 255)) {
+            const id = try d.imageObject(img.width, img.height, "/DeviceGray", null, a, .deflate);
+            mask = d.images.pop().?; // it is drawn only through its image
+            std.debug.assert(@backingInt(id) == d.images.items.len);
+        };
+        return d.imageObject(img.width, img.height, if (img.channels == 1) "/DeviceGray" else "/DeviceRGB", mask, img.color, .deflate);
     }
 
     /// A gradient along a line, to be painted with `Page.shade` or
@@ -2163,6 +2185,275 @@ pub fn jpegInfo(bytes: []const u8) error{BadImage}!JpegInfo {
     return error.BadImage;
 }
 
+// ── PNG ─────────────────────────────────────────────────────────────────────
+
+/// The longest side of a PNG that `addPng` takes.
+pub const png_max_side: u32 = 16384;
+/// The most pixels (width times height) of a PNG that `addPng` takes: the
+/// inflated data of the largest one is 128 MiB.
+pub const png_max_pixels: u64 = 1 << 24;
+
+pub const PngColor = enum(u8) { grey = 0, rgb = 2, palette = 3, grey_alpha = 4, rgba = 6 };
+
+pub const PngInfo = struct { width: u32, height: u32, bit_depth: u8, color: PngColor };
+
+const png_signature = "\x89PNG\r\n\x1a\n";
+
+const PngChunk = struct { kind: [4]u8, data: []const u8 };
+
+/// The chunks of a PNG file, each with its length and CRC checked.
+const PngChunks = struct {
+    rest: []const u8,
+
+    fn next(r: *PngChunks) error{BadImage}!?PngChunk {
+        if (r.rest.len == 0) return null;
+        if (r.rest.len < 12) return error.BadImage;
+        const len = std.mem.readInt(u32, r.rest[0..4], .big);
+        if (len > r.rest.len - 12) return error.BadImage;
+        const kind = r.rest[4..8].*;
+        for (kind) |c| if (!std.ascii.isAlphabetic(c)) return error.BadImage;
+        const crc = std.mem.readInt(u32, r.rest[8 + len ..][0..4], .big);
+        if (std.hash.Crc32.hash(r.rest[4 .. 8 + len]) != crc) return error.BadImage;
+        const data = r.rest[8..][0..len];
+        r.rest = r.rest[12 + len ..];
+        return .{ .kind = kind, .data = data };
+    }
+};
+
+fn pngChannels(c: PngColor) u8 {
+    return switch (c) {
+        .grey, .palette => 1,
+        .grey_alpha => 2,
+        .rgb => 3,
+        .rgba => 4,
+    };
+}
+
+fn pngHeader(bytes: []const u8) error{BadImage}!struct { PngInfo, PngChunks } {
+    if (!std.mem.startsWith(u8, bytes, png_signature)) return error.BadImage;
+    var r: PngChunks = .{ .rest = bytes[png_signature.len..] };
+    const c = (try r.next()) orelse return error.BadImage;
+    if (!std.mem.eql(u8, &c.kind, "IHDR") or c.data.len != 13) return error.BadImage;
+    const d = c.data;
+    const color: PngColor = switch (d[9]) {
+        0 => .grey,
+        2 => .rgb,
+        3 => .palette,
+        4 => .grey_alpha,
+        6 => .rgba,
+        else => return error.BadImage,
+    };
+    const depth = d[8];
+    const depth_ok = switch (color) {
+        .grey => depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16,
+        .palette => depth == 1 or depth == 2 or depth == 4 or depth == 8,
+        .rgb, .grey_alpha, .rgba => depth == 8 or depth == 16,
+    };
+    if (!depth_ok) return error.BadImage;
+    // Compression and filter method 0 only; interlace method 1 is Adam7, refused.
+    if (d[10] != 0 or d[11] != 0 or d[12] != 0) return error.BadImage;
+    const width = std.mem.readInt(u32, d[0..4], .big);
+    const height = std.mem.readInt(u32, d[4..8], .big);
+    if (width == 0 or height == 0 or width > png_max_side or height > png_max_side) return error.BadImage;
+    if (@as(u64, width) * height > png_max_pixels) return error.BadImage;
+    return .{ .{ .width = width, .height = height, .bit_depth = depth, .color = color }, r };
+}
+
+/// The size, depth and colour type of a PNG from its header chunk (signature,
+/// `IHDR`, CRC), refusing what `addPng` refuses in the header.
+pub fn pngInfo(bytes: []const u8) error{BadImage}!PngInfo {
+    return (try pngHeader(bytes))[0];
+}
+
+const DecodedPng = struct {
+    width: u32,
+    height: u32,
+    /// 1 (grey) or 3 (RGB): the colour plane, 8 bits, pixel by pixel.
+    channels: u8,
+    color: []u8,
+    alpha: ?[]u8,
+
+    fn deinit(p: DecodedPng, gpa: Allocator) void {
+        gpa.free(p.color);
+        if (p.alpha) |a| gpa.free(a);
+    }
+};
+
+fn pngSample(row: []const u8, depth: u8, i: usize) u16 {
+    return switch (depth) {
+        16 => std.mem.readInt(u16, row[i * 2 ..][0..2], .big),
+        8 => row[i],
+        else => {
+            const per: usize = 8 / depth;
+            const shift: u3 = @intCast((per - 1 - i % per) * depth);
+            return (row[i / per] >> shift) & ((@as(u8, 1) << @as(u3, @intCast(depth))) - 1);
+        },
+    };
+}
+
+fn pngTo8(v: u16, depth: u8) u8 {
+    return switch (depth) {
+        8 => @intCast(v),
+        16 => @intCast((@as(u32, v) * 255 + 32767) / 65535),
+        else => @intCast(@as(u32, v) * 255 / ((@as(u32, 1) << @as(u5, @intCast(depth))) - 1)),
+    };
+}
+
+fn paeth(a: u8, b: u8, c: u8) u8 {
+    const p = @as(i32, a) + b - c;
+    const pa = @abs(p - a);
+    const pb = @abs(p - b);
+    const pc = @abs(p - c);
+    if (pa <= pb and pa <= pc) return a;
+    return if (pb <= pc) b else c;
+}
+
+fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
+    const info, var chunks = try pngHeader(bytes);
+    const w: usize = info.width;
+    const h: usize = info.height;
+    const depth = info.bit_depth;
+    const color = info.color;
+
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(gpa);
+    var palette: ?[]const u8 = null;
+    var trns: ?[]const u8 = null;
+    var stage: enum { before, inside, after } = .before; // the IDAT run
+    var ended = false;
+    while (try chunks.next()) |c| {
+        if (ended) return error.BadImage; // nothing behind IEND
+        if (std.mem.eql(u8, &c.kind, "IDAT")) {
+            if (stage == .after) return error.BadImage; // the IDAT chunks are one run
+            stage = .inside;
+            try idat.appendSlice(gpa, c.data);
+            continue;
+        }
+        if (stage == .inside) stage = .after;
+        if (std.mem.eql(u8, &c.kind, "IEND")) {
+            if (c.data.len != 0) return error.BadImage;
+            ended = true;
+        } else if (std.mem.eql(u8, &c.kind, "PLTE")) {
+            const entries = c.data.len / 3;
+            if (palette != null or trns != null or stage != .before) return error.BadImage;
+            if (color == .grey or color == .grey_alpha) return error.BadImage;
+            if (c.data.len % 3 != 0 or entries == 0 or entries > @as(usize, 1) << @intCast(@min(depth, 8))) return error.BadImage;
+            palette = c.data;
+        } else if (std.mem.eql(u8, &c.kind, "tRNS")) {
+            if (trns != null or stage != .before) return error.BadImage;
+            switch (color) {
+                .grey => if (c.data.len != 2) return error.BadImage,
+                .rgb => if (c.data.len != 6) return error.BadImage,
+                .palette => if (palette == null or c.data.len > palette.?.len / 3) return error.BadImage,
+                .grey_alpha, .rgba => return error.BadImage, // they have an alpha channel
+            }
+            trns = c.data;
+        } else if (std.mem.eql(u8, &c.kind, "IHDR") or std.mem.eql(u8, &c.kind, "acTL") or
+            std.mem.eql(u8, &c.kind, "fcTL") or std.mem.eql(u8, &c.kind, "fdAT"))
+        {
+            return error.BadImage; // a second header, or an animation
+        } else if (std.ascii.isUpper(c.kind[0])) {
+            return error.BadImage; // a critical chunk this reader does not know
+        }
+        // Any other ancillary chunk is ignored.
+    }
+    if (!ended or stage == .before) return error.BadImage;
+    if (color == .palette and palette == null) return error.BadImage;
+
+    // The inflated size is known: a row is a filter byte and its samples.
+    const bits_pp: usize = @as(usize, pngChannels(color)) * depth;
+    const row_bytes = (w * bits_pp + 7) / 8;
+    const raw = try gpa.alloc(u8, h * (row_bytes + 1));
+    defer gpa.free(raw);
+    {
+        var in: std.Io.Reader = .fixed(idat.items);
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var dec: std.compress.flate.Decompress = .init(&in, .zlib, &window);
+        dec.reader.readSliceAll(raw) catch return error.BadImage; // damaged, or too short
+        var more: [1]u8 = undefined;
+        // Longer than the size says (a bomb) or damaged ending: refused; this also reads the footer.
+        const extra = dec.reader.readSliceShort(&more) catch return error.BadImage;
+        if (extra != 0 or in.seek != idat.items.len) return error.BadImage;
+        if (dec.container_metadata.zlib.adler != std.hash.Adler32.hash(raw)) return error.BadImage;
+    }
+
+    const bpp = @max(1, bits_pp / 8);
+    var prev: ?[]const u8 = null;
+    for (0..h) |y| {
+        const line = raw[y * (row_bytes + 1) ..][0 .. row_bytes + 1];
+        const row = line[1..];
+        const ft = line[0];
+        if (ft > 4) return error.BadImage;
+        for (row, 0..) |*b, i| {
+            const a: u8 = if (i >= bpp) row[i - bpp] else 0;
+            const up: u8 = if (prev) |p| p[i] else 0;
+            const cc: u8 = if (i >= bpp and prev != null) prev.?[i - bpp] else 0;
+            b.* +%= switch (ft) {
+                0 => 0,
+                1 => a,
+                2 => up,
+                3 => @intCast((@as(u16, a) + up) / 2),
+                4 => paeth(a, up, cc),
+                else => unreachable,
+            };
+        }
+        prev = row;
+    }
+
+    const out_channels: u8 = switch (color) {
+        .grey, .grey_alpha => 1,
+        .rgb, .rgba, .palette => 3,
+    };
+    const n = w * h;
+    const col = try gpa.alloc(u8, n * out_channels);
+    errdefer gpa.free(col);
+    const alpha: ?[]u8 = if (color == .grey_alpha or color == .rgba or trns != null) try gpa.alloc(u8, n) else null;
+    errdefer if (alpha) |a| gpa.free(a);
+
+    const mask: u16 = if (depth == 16) 0xffff else (@as(u16, 1) << @as(u4, @intCast(depth))) - 1;
+    var key: [3]u16 = .{ 0, 0, 0 };
+    if (trns) |t| if (color == .grey or color == .rgb) {
+        for (0..t.len / 2) |j| key[j] = std.mem.readInt(u16, t[j * 2 ..][0..2], .big) & mask;
+    };
+    for (0..h) |y| {
+        const row = raw[y * (row_bytes + 1) + 1 ..][0..row_bytes];
+        for (0..w) |x| {
+            const p = y * w + x;
+            switch (color) {
+                .grey => {
+                    const v = pngSample(row, depth, x);
+                    col[p] = pngTo8(v, depth);
+                    if (alpha) |a| a[p] = if (v == key[0]) 0 else 255;
+                },
+                .grey_alpha => {
+                    col[p] = pngTo8(pngSample(row, depth, 2 * x), depth);
+                    alpha.?[p] = pngTo8(pngSample(row, depth, 2 * x + 1), depth);
+                },
+                .rgb, .rgba => {
+                    const k: usize = pngChannels(color);
+                    var same = true;
+                    for (0..3) |j| {
+                        const v = pngSample(row, depth, k * x + j);
+                        col[p * 3 + j] = pngTo8(v, depth);
+                        same = same and v == key[j];
+                    }
+                    if (color == .rgba) {
+                        alpha.?[p] = pngTo8(pngSample(row, depth, 4 * x + 3), depth);
+                    } else if (alpha) |a| a[p] = if (same) 0 else 255;
+                },
+                .palette => {
+                    const idx = pngSample(row, depth, x);
+                    const pal = palette.?;
+                    if (idx >= pal.len / 3) return error.BadImage;
+                    col[p * 3 ..][0..3].* = pal[idx * 3 ..][0..3].*;
+                    if (alpha) |a| a[p] = if (idx < trns.?.len) trns.?[idx] else 255;
+                },
+            }
+        }
+    }
+    return .{ .width = info.width, .height = info.height, .channels = out_channels, .color = col, .alpha = alpha };
+}
+
 // ── PDF/A ───────────────────────────────────────────────────────────────────
 
 fn relationshipName(r: Relationship) []const u8 {
@@ -2510,5 +2801,6 @@ test {
     _ = @import("graphics_tests.zig");
     _ = @import("tagged_tests.zig");
     _ = @import("features_tests.zig");
+    _ = @import("png_tests.zig");
     _ = @import("fuzz_test.zig");
 }
