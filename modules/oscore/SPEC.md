@@ -210,7 +210,8 @@ re-derive the arithmetic:
   when the NEXT `protect` will consume a sequence number divisible by `k`;
   the caller then writes `sequence_number` to nonvolatile memory BEFORE
   calling `protect`. After a reboot, `SenderContext.resumeAfterRestart(
-  stored, k, f)` sets `SSN2 = SSN1 + K + F` — strictly above any number
+  stored, k, f)` sets `SSN2 = SSN1 + K + F`, rounded up to a multiple of `K` so that the first message after
+  the restart is checkpointed again (otherwise a second restart before the next multiple repeats it) — strictly above any number
   the pre-reboot process can have used, provided `f` covers the storage's
   own write delay (B.1.1: if no such `f` can be guaranteed, this method
   MUST NOT be used; derive a fresh context per Appendix B.2 instead). The

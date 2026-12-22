@@ -533,10 +533,10 @@ const Pair = struct {
 
 /// A client request's AAD for the sequence number `protect` is ABOUT to
 /// consume (README's own recipe), plus the options bytes.
-fn requestAad(ctx: *const oscore.SecurityContext, piv_buf: *[oscore.OscoreOption.max_partial_iv_bytes]u8, options: []const u8) oscore.AadParams {
+fn requestAad(ctx: *const oscore.SecurityContext, piv_buf: *[oscore.OscoreOption.max_partial_iv_bytes]u8, options: []const u8) !oscore.AadParams {
     return .{
         .request_kid = ctx.sender.id,
-        .request_piv = oscore.OscoreOption.encodePartialIv(ctx.sender.sequence_number, piv_buf),
+        .request_piv = try oscore.OscoreOption.encodePartialIv(ctx.sender.sequence_number, piv_buf),
         .options = options,
     };
 }
@@ -553,7 +553,7 @@ test "F1: protect refuses a plaintext longer than AES-CCM-16-64-128 can frame, a
     @memset(big, 0x5a);
 
     var piv_buf: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const aad = requestAad(&pair.client, &piv_buf, &.{});
+    const aad = try requestAad(&pair.client, &piv_buf, &.{});
     try std.testing.expectError(error.MessageTooLong, oscore.protect(allocator, &pair.client, big, aad, true, null));
     // A rejected call must not have burned a sequence number.
     try std.testing.expectEqual(@as(u64, 0), pair.client.sender.sequence_number);
@@ -606,7 +606,7 @@ test "F2: unprotect refuses a request_nonce_source.partial_iv beyond max_partial
     // reuse), then have the client claim the request used 2^40 — which
     // truncates to the same nonce. It must be refused, not verified.
     var piv_buf: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const aad = requestAad(&pair.client, &piv_buf, &.{});
+    const aad = try requestAad(&pair.client, &piv_buf, &.{});
     const nonce = try oscore.computeNonce(pair.server.common.common_iv, pair.server.recipient.id, 0);
     var aad_buf: [oscore.max_aad_len]u8 = undefined;
     const full_aad = try oscore.buildAad(&aad_buf, aad);
@@ -630,19 +630,26 @@ test "F3: Appendix B.1.1 — needsCheckpoint fires on multiples of K, resumeAfte
     sc.sequence_number = 32;
     try std.testing.expect(sc.needsCheckpoint(16));
 
-    // Stored 32 with K = 16, F = 4 -> resume at 52; every number the
-    // pre-reboot process could have used (32..47) is below it.
+    // Stored 32 with K = 16, F = 4 -> SSN1 + K + F = 52, rounded up to the
+    // next multiple of K; every number the pre-reboot process could have used
+    // (32..47) is below it, and it is a checkpoint of its own.
     try sc.resumeAfterRestart(32, 16, 4);
-    try std.testing.expectEqual(@as(u64, 52), sc.sequence_number);
+    try std.testing.expectEqual(@as(u64, 64), sc.sequence_number);
+    try std.testing.expect(sc.needsCheckpoint(16));
+    // Already a multiple: nothing is added.
+    try sc.resumeAfterRestart(32, 16, 16);
+    try std.testing.expectEqual(@as(u64, 64), sc.sequence_number);
 
     // Resuming past the nonce space is refused, never wrapped or clamped.
     try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(oscore.max_partial_iv - 10, 16, 4));
     try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(std.math.maxInt(u64), 1, 1));
     try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(1, std.math.maxInt(u64), 1));
     // A refused resume leaves the counter where it was.
-    try std.testing.expectEqual(@as(u64, 52), sc.sequence_number);
+    try std.testing.expectEqual(@as(u64, 64), sc.sequence_number);
+    // The rounding itself cannot leave the nonce space.
+    try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(oscore.max_partial_iv - 5, 4, 1));
     // Exactly the ceiling is still a legal Partial IV.
-    try sc.resumeAfterRestart(oscore.max_partial_iv - 5, 4, 1);
+    try sc.resumeAfterRestart(oscore.max_partial_iv - 2, 1, 1);
     try std.testing.expectEqual(oscore.max_partial_iv, sc.sequence_number);
 }
 
@@ -662,7 +669,7 @@ test "F3: a resumed sender never re-seals under a nonce the pre-restart context 
             // "persist" — the last checkpoint the test remembers
             last_checkpoint = before.client.sender.sequence_number;
         }
-        const aad = requestAad(&before.client, &piv_buf, &.{});
+        const aad = try requestAad(&before.client, &piv_buf, &.{});
         const p = try oscore.protect(allocator, &before.client, "x", aad, true, null);
         allocator.free(p.ciphertext);
         slot.* = p.option.partial_iv.?;
@@ -674,7 +681,7 @@ test "F3: a resumed sender never re-seals under a nonce the pre-restart context 
     var after = try Pair.init(allocator);
     try std.testing.expectEqual(@as(u64, 0), after.client.sender.sequence_number); // the hazard, on its own
     try after.client.sender.resumeAfterRestart(last_checkpoint, k, 1);
-    const aad = requestAad(&after.client, &piv_buf, &.{});
+    const aad = try requestAad(&after.client, &piv_buf, &.{});
     const p = try oscore.protect(allocator, &after.client, "y", aad, true, null);
     defer allocator.free(p.ciphertext);
     for (spent) |old| try std.testing.expect(p.option.partial_iv.? > old);
@@ -691,7 +698,7 @@ test "F3: Appendix B.1.2 — resumeAtLowerLimit rejects every pre-restart reques
     var captured_aad: [3]oscore.AadParams = undefined;
     var piv_bufs: [3][oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
     for (&captured, &captured_aad, &piv_bufs) |*c, *a, *pb| {
-        a.* = requestAad(&pair.client, pb, &.{});
+        a.* = try requestAad(&pair.client, pb, &.{});
         c.* = try oscore.protect(allocator, &pair.client, "req", a.*, true, null);
         const seen = try oscore.unprotect(allocator, &pair.server, c.option, c.ciphertext, a.*, null, true);
         allocator.free(seen);
@@ -711,7 +718,7 @@ test "F3: Appendix B.1.2 — resumeAtLowerLimit rejects every pre-restart reques
     // 3) becomes the window's lower limit. Everything at or below it is a
     // replay from then on.
     var rebooted2 = try oscore.deriveContext(allocator, "a1 audit master secret, 32 byte", "salt", null, "s1", "c1", .aes_ccm_16_64_128);
-    const fresh_aad = requestAad(&pair.client, &piv_buf, &.{});
+    const fresh_aad = try requestAad(&pair.client, &piv_buf, &.{});
     const fresh = try oscore.protect(allocator, &pair.client, "fresh", fresh_aad, true, null);
     defer allocator.free(fresh.ciphertext);
     rebooted2.recipient.replay_window.resumeAtLowerLimit(fresh.option.partial_iv.?);
@@ -723,7 +730,7 @@ test "F3: Appendix B.1.2 — resumeAtLowerLimit rejects every pre-restart reques
     try std.testing.expectError(error.Replayed, oscore.unprotect(allocator, &rebooted2, fresh.option, fresh.ciphertext, fresh_aad, null, true));
     // The next one is accepted.
     var piv_buf2: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const next_aad = requestAad(&pair.client, &piv_buf2, &.{});
+    const next_aad = try requestAad(&pair.client, &piv_buf2, &.{});
     const next = try oscore.protect(allocator, &pair.client, "next", next_aad, true, null);
     defer allocator.free(next.ciphertext);
     const got = try oscore.unprotect(allocator, &rebooted2, next.option, next.ciphertext, next_aad, null, true);
@@ -741,7 +748,7 @@ test "F4: delivering the SAME request twice through unprotect is rejected the se
 
     // Advance the client to Partial IV 5 so the mark is not the trivial 0.
     pair.client.sender.sequence_number = 5;
-    const aad = requestAad(&pair.client, &piv_buf, &.{});
+    const aad = try requestAad(&pair.client, &piv_buf, &.{});
     const p = try oscore.protect(allocator, &pair.client, "once", aad, true, null);
     defer allocator.free(p.ciphertext);
 
@@ -758,13 +765,13 @@ test "F4: delivering the SAME request twice through unprotect is rejected the se
     // lands in the mask at bit (7 - 3 - 1).
     pair.client.sender.sequence_number = 7;
     var pb7: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const aad7 = requestAad(&pair.client, &pb7, &.{});
+    const aad7 = try requestAad(&pair.client, &pb7, &.{});
     const p7 = try oscore.protect(allocator, &pair.client, "seven", aad7, true, null);
     defer allocator.free(p7.ciphertext);
     allocator.free(try oscore.unprotect(allocator, &pair.server, p7.option, p7.ciphertext, aad7, null, true));
     pair.client.sender.sequence_number = 3;
     var pb3: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const aad3 = requestAad(&pair.client, &pb3, &.{});
+    const aad3 = try requestAad(&pair.client, &pb3, &.{});
     const p3 = try oscore.protect(allocator, &pair.client, "three", aad3, true, null);
     defer allocator.free(p3.ciphertext);
     allocator.free(try oscore.unprotect(allocator, &pair.server, p3.option, p3.ciphertext, aad3, null, true));
@@ -781,7 +788,7 @@ test "F4: the default window is RFC 8613 \u{a7}3.2.2's 32 — through unprotect,
     const sealAt = struct {
         fn f(alloc: std.mem.Allocator, client: *oscore.SecurityContext, piv: u64, pb: *[oscore.OscoreOption.max_partial_iv_bytes]u8) !struct { oscore.Protected, oscore.AadParams } {
             client.sender.sequence_number = piv;
-            const aad = requestAad(client, pb, &.{});
+            const aad = try requestAad(client, pb, &.{});
             return .{ try oscore.protect(alloc, client, "w", aad, true, null), aad };
         }
     }.f;
@@ -812,7 +819,7 @@ test "F4/F11: a response reusing the request's nonce is opened with request_nonc
     var pair = try Pair.init(allocator);
     var piv_buf: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
 
-    const req_aad = requestAad(&pair.client, &piv_buf, &.{});
+    const req_aad = try requestAad(&pair.client, &piv_buf, &.{});
     const req = try oscore.protect(allocator, &pair.client, "\x01\xffq", req_aad, true, null);
     defer allocator.free(req.ciphertext);
     allocator.free(try oscore.unprotect(allocator, &pair.server, req.option, req.ciphertext, req_aad, null, true));
@@ -849,8 +856,8 @@ test "F5: Class I options are bound by the AAD — a different options byte stri
 
     const opts_a = "\x61\x05"; // a fabricated delta-encoded Class I option
     const opts_b = "\x61\x06";
-    const aad_a = requestAad(&pair.client, &piv_buf, opts_a);
-    const aad_b = requestAad(&pair.client, &piv_buf, opts_b);
+    const aad_a = try requestAad(&pair.client, &piv_buf, opts_a);
+    const aad_b = try requestAad(&pair.client, &piv_buf, opts_b);
 
     const pa = try oscore.protect(allocator, &pair.client, "same plaintext", aad_a, true, null);
     defer allocator.free(pa.ciphertext);
@@ -1012,7 +1019,7 @@ test "F13: protect makes exactly 1 allocation per message (the ciphertext buffer
 
     var pair = try Pair.init(allocator);
     var piv_buf: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const aad = requestAad(&pair.client, &piv_buf, &.{});
+    const aad = try requestAad(&pair.client, &piv_buf, &.{});
 
     counting.count = 0; // deriveContext above allocates too; only protect's own count matters
     const protected = try oscore.protect(allocator, &pair.client, "0123456789abcdef", aad, true, null);

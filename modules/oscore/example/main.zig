@@ -105,7 +105,7 @@ pub fn main() !void {
     const request1_plaintext = "\x01" ++ "\xff" ++ "temp?";
 
     var piv_buf: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const req1_piv_bytes = oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf);
+    const req1_piv_bytes = try oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf);
     const req1_aad = oscore.AadParams{ .request_kid = client_ctx.sender.id, .request_piv = req1_piv_bytes };
 
     const protected1 = try oscore.protect(gpa, &client_ctx, request1_plaintext, req1_aad, true, null);
@@ -171,7 +171,7 @@ pub fn main() !void {
     // forward, not just that a single exchange works ────────────────────
 
     const request2_plaintext = "\x01" ++ "\xff" ++ "hum?";
-    const req2_piv_bytes = oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf);
+    const req2_piv_bytes = try oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf);
     const req2_aad = oscore.AadParams{ .request_kid = client_ctx.sender.id, .request_piv = req2_piv_bytes };
     const protected2 = try oscore.protect(gpa, &client_ctx, request2_plaintext, req2_aad, true, null);
     defer gpa.free(protected2.ciphertext);
@@ -207,7 +207,7 @@ pub fn main() !void {
     // `errdefer` frees it) — proven by running this whole example under
     // `DebugAllocator` with leak-checking `deinit` ──────────────────────
     const request3_plaintext = "\x01" ++ "\xff" ++ "press?";
-    const req3_piv_bytes = oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf);
+    const req3_piv_bytes = try oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf);
     const req3_aad = oscore.AadParams{ .request_kid = client_ctx.sender.id, .request_piv = req3_piv_bytes };
     const protected3 = try oscore.protect(gpa, &client_ctx, request3_plaintext, req3_aad, true, null);
     defer gpa.free(protected3.ciphertext);
@@ -265,10 +265,10 @@ pub fn main() !void {
     must(client_after.sender.sequence_number == 0, @src()); // the hazard, as derived
     must(std.mem.eql(u8, &client_after.sender.key, &client_ctx.sender.key), @src()); // same keys
 
-    // B.1.1 on the client: SSN2 = SSN1 + K + F = 2 + 2 + 1 = 5, strictly above
+    // B.1.1 on the client: SSN2 = SSN1 + K + F = 2 + 2 + 1 = 5, rounded up to a multiple of K = 6, strictly above
     // every number (0..2) the pre-reboot process used.
     try client_after.sender.resumeAfterRestart(nonvolatile_ssn, k, 1);
-    must(client_after.sender.sequence_number == 5, @src());
+    must(client_after.sender.sequence_number == 6, @src());
     must(client_after.sender.sequence_number > protected3.option.partial_iv.?, @src());
 
     // B.1.2 on the server: the first request after the reboot is verified
@@ -279,7 +279,7 @@ pub fn main() !void {
     var piv_buf4: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
     var piv_buf5: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
     const request4_plaintext = "\x01" ++ "\xff" ++ "after?";
-    const req4_piv_bytes = oscore.OscoreOption.encodePartialIv(client_after.sender.sequence_number, &piv_buf4);
+    const req4_piv_bytes = try oscore.OscoreOption.encodePartialIv(client_after.sender.sequence_number, &piv_buf4);
     const req4_aad = oscore.AadParams{ .request_kid = client_after.sender.id, .request_piv = req4_piv_bytes };
     const protected4 = try oscore.protect(gpa, &client_after, request4_plaintext, req4_aad, true, null);
     defer gpa.free(protected4.ciphertext);
@@ -292,7 +292,7 @@ pub fn main() !void {
     // replay check never noticed because `Replayed` fires before the AAD is
     // ever compared, while the naive server below gets as far as the AEAD.
     var piv_buf1_again: [oscore.OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const aad1_again = oscore.AadParams{ .request_kid = decoded_option1.kid.?, .request_piv = oscore.OscoreOption.encodePartialIv(0, &piv_buf1_again) };
+    const aad1_again = oscore.AadParams{ .request_kid = decoded_option1.kid.?, .request_piv = try oscore.OscoreOption.encodePartialIv(0, &piv_buf1_again) };
     {
         var naive_server = try oscore.deriveContext(gpa, &master_secret, master_salt, null, server_id, client_id, .aes_ccm_16_64_128);
         const accepted = try oscore.unprotect(gpa, &naive_server, decoded_option1, protected1.ciphertext, aad1_again, null, true);
@@ -309,7 +309,7 @@ pub fn main() !void {
     }
     // The next genuine request after the fresh one is accepted.
     const request5_plaintext = "\x01" ++ "\xff" ++ "next?";
-    const req5_piv_bytes = oscore.OscoreOption.encodePartialIv(client_after.sender.sequence_number, &piv_buf5);
+    const req5_piv_bytes = try oscore.OscoreOption.encodePartialIv(client_after.sender.sequence_number, &piv_buf5);
     const req5_aad = oscore.AadParams{ .request_kid = client_after.sender.id, .request_piv = req5_piv_bytes };
     const protected5 = try oscore.protect(gpa, &client_after, request5_plaintext, req5_aad, true, null);
     defer gpa.free(protected5.ciphertext);
