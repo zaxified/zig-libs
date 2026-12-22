@@ -146,10 +146,10 @@ pub const Fr = struct {
     /// Reduces a wider byte string (e.g. a 32-/48-/64-byte hash output)
     /// into an `Fr` element via `int(bytes) mod r` — a REDUCING
     /// conversion, unlike `fromBytes` (which REJECTS non-canonical
-    /// input). Same shape and same 64-byte ceiling as
-    /// `bls12_381.Fr.reduceWide`; constant time in the bytes.
+    /// input). Same shape as `bls12_381.Fr.reduceWide`: any length
+    /// (the empty string is 0), constant time in the bytes, work linear in
+    /// their count.
     pub fn reduceWide(bytes: []const u8) Fr {
-        std.debug.assert(bytes.len <= 64);
         return .{ .v = F.reduceBytesBE(bytes) };
     }
 
@@ -330,4 +330,27 @@ test "Fr.randomInto wipes the drawn bytes" {
     Fr.randomIntoBuf(&out, io, &buf);
     try std.testing.expect(!out.isZero());
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+}
+
+test "no-panic: Fr.reduceWide takes any length" {
+    // 0 bytes is 0; leading zero bytes change nothing; 65 and 200 bytes agree
+    // with the value built from 32-byte digits by Horner's rule.
+    try std.testing.expect(Fr.reduceWide(&.{}).isZero());
+    var buf: [200]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i * 37 + 11);
+    var base: [33]u8 = @splat(0);
+    base[0] = 1; // 2^256
+    const digit = Fr.reduceWide(&base);
+    for ([_]usize{ 1, 31, 63, 64, 65, 96, 199, 200 }) |len| {
+        const bytes = buf[0..len];
+        var want = Fr.zero;
+        const first = len % 32;
+        want = want.add(Fr.reduceWide(bytes[0..first]));
+        var off = first;
+        while (off < len) : (off += 32) want = want.mul(digit).add(Fr.reduceWide(bytes[off..][0..32]));
+        try std.testing.expect(Fr.reduceWide(bytes).eql(want));
+        var padded: [264]u8 = @splat(0);
+        @memcpy(padded[264 - len ..], bytes);
+        try std.testing.expect(Fr.reduceWide(&padded).eql(want));
+    }
 }

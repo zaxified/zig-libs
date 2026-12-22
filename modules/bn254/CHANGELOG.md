@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (fix):** `scalar.Fr.reduceWide` takes a string of any length (it asserted at most 64 bytes: undefined behaviour in ReleaseFast); same scalars for the lengths that worked.
 - **2026-12-22** — **Fix:** `pairing.multiMillerLoop`, `pairing` and `pairingCheck` never trap. An off-curve `Q` (a hand-built `g2.Affine`; no decoder returns one, and no point of the twist, inside `G2` or not, does this) met a `std.debug.assert` (undefined behaviour in ReleaseFast) in the Miller steps; now the product is `Fp12.zero` and `pairingCheck` false. Every other value is unchanged. The doc comment of `pairingCheck` says that the subgroup check is the caller's.
 
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing test from the 2026-11-25 delta mutation run (`isSquareFp(0)` in hash-to-curve).

@@ -439,9 +439,10 @@ pub const Fp = struct {
     }
 
     /// Builds a small `Fp` value from a native integer (e.g. the curve
-    /// constant `b = 4`). Rejects values `>= p` (`error.Overflow`).
+    /// constant `b = 4`). Rejects values `>= p` and negative ones
+    /// (`error.Overflow`).
     pub fn fromInt(comptime T: type, v: T) FpError!Fp {
-        const uv: u384 = @intCast(v);
+        const uv = std.math.cast(u384, v) orelse return error.Overflow;
         if (uv >= @as(u384, p_int)) return error.Overflow;
         const normal: Limbs = .{
             @truncate(uv),
@@ -827,4 +828,13 @@ test "differential vs std.crypto.ff: mul/square/add/sub/neg on random inputs" {
         try std.testing.expectEqualSlices(u8, &ffToBytes(modulus.sub(a.fe, b.fe)), &a.fp.sub(b.fp).toBytes());
         try std.testing.expectEqualSlices(u8, &ffToBytes(modulus.sub(modulus.zero, a.fe)), &a.fp.neg().toBytes());
     }
+}
+
+test "no-panic: Fp.fromInt refuses a negative or too wide value" {
+    try std.testing.expectError(error.Overflow, Fp.fromInt(i32, -1));
+    try std.testing.expectError(error.Overflow, Fp.fromInt(i512, std.math.minInt(i512)));
+    try std.testing.expectError(error.Overflow, Fp.fromInt(u512, 1 << 384));
+    try std.testing.expectError(error.Overflow, Fp.fromInt(u384, p_int));
+    try std.testing.expect((try Fp.fromInt(u384, p_int - 1)).eql(Fp.one.neg()));
+    try std.testing.expect((try Fp.fromInt(i32, 1)).eql(Fp.one));
 }
