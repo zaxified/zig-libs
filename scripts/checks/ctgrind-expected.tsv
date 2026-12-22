@@ -2705,11 +2705,11 @@ chachapoly	ReleaseSafe	poly1305	1	0	c9e4962406cd23b5	ff3ba8f00b851bdf	cpu=x86_64
 # goldilocks.zig (the k256/montint trap) `permute`, `hash` and `merge` had 147-168
 # contexts (`reduce128`, `condSub`) and `sboxinv` 21: LLVM turned the masks back into
 # jumps on the element. Every target prints its tainted result as the witness.
-rescue	ReleaseFast	permute	1	0	84392a52cb56cee6	8cf1a644c8fe0d12
-rescue	ReleaseFast	hash	1	0	84392a52cb56cee6	2b9038eb8f346a3a
-rescue	ReleaseFast	merge	1	0	84392a52cb56cee6	570fdc96c61a36e0
-rescue	ReleaseFast	sbox	1	0	84392a52cb56cee6	1c692cc2fb039562
-rescue	ReleaseFast	sboxinv	1	0	84392a52cb56cee6	1b4260a7113d9ce0
+rescue	ReleaseFast	permute	1	0	f461b94ca6e7d658	8cf1a644c8fe0d12
+rescue	ReleaseFast	hash	1	0	f461b94ca6e7d658	2b9038eb8f346a3a
+rescue	ReleaseFast	merge	1	0	f461b94ca6e7d658	570fdc96c61a36e0
+rescue	ReleaseFast	sbox	1	0	f461b94ca6e7d658	1c692cc2fb039562
+rescue	ReleaseFast	sboxinv	1	0	f461b94ca6e7d658	1b4260a7113d9ce0
 # hashdigest (2026-11-21) — keyed: blake3Keyed under a tainted 32-byte key over data of 0/63/64/1500 bytes and outputs of 16/32/100;
 # derive: blake3DeriveKey with tainted material (0/32/2000 bytes); blake2b: blake2bVar with a tainted 1/32/64-byte key. All 0 in-file
 # (std's BLAKE3 and our BLAKE2b are in the pattern).
