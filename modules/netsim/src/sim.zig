@@ -56,6 +56,8 @@ pub const LinkConfigError = error{
     /// A `_permille` field of `LinkConfig` exceeded 1000 (100%) — see
     /// `Sim.addLink` (audit F13).
     InvalidPermille,
+    /// An end of the link is not a node of the simulation.
+    UnknownNode,
 };
 
 pub const NodeConfig = struct {
@@ -450,13 +452,19 @@ pub const Sim = struct {
         // `fault.ConfigError.ZeroHorizon`.
         if (cfg.loss_permille > 1000 or cfg.dup_permille > 1000 or cfg.reorder_permille > 1000)
             return error.InvalidPermille;
+        if (!self.hasNode(a) or !self.hasNode(b)) return error.UnknownNode;
         const idx: u32 = @intCast(self.links.items.len);
         try self.links.append(self.gpa, .{ .a = a, .b = b, .cfg = cfg });
         errdefer _ = self.links.pop();
         try self.out_adj.items[a].append(self.gpa, idx);
     }
 
-    /// Add both directions with the same config.
+    fn hasNode(self: *const Sim, node: NodeId) bool {
+        return node < self.nodes.items.len;
+    }
+
+    /// Add both directions with the same config. `error.UnknownNode` and
+    /// `error.InvalidPermille` are raised before either direction is added.
     pub fn addBiLink(self: *Sim, a: NodeId, b: NodeId, cfg: LinkConfig) (Allocator.Error || LinkConfigError)!void {
         try self.addLink(a, b, cfg);
         try self.addLink(b, a, cfg);
@@ -474,7 +482,7 @@ pub const Sim = struct {
 
     /// The node's OWN observed clock (global time + its skew/jump offset).
     pub fn clock(self: *const Sim, node: NodeId) i64 {
-        return @as(i64, @intCast(self.now)) + self.nodes.items[node].clock_offset;
+        return self.now_as_i64() +| self.nodes.items[node].clock_offset;
     }
 
     /// Fill `out` with `node`'s out-neighbors; returns how many were written.
@@ -483,7 +491,8 @@ pub const Sim = struct {
     /// with no signal, which could mask (or fabricate) a protocol bug under
     /// a scenario the caller never sized its buffer for — exactly the class
     /// of failure this simulator exists to catch, not hide.
-    pub fn neighbors(self: *const Sim, node: NodeId, out: []NodeId) error{TooManyNeighbors}!usize {
+    pub fn neighbors(self: *const Sim, node: NodeId, out: []NodeId) error{ TooManyNeighbors, UnknownNode }!usize {
+        if (!self.hasNode(node)) return error.UnknownNode;
         const adj = self.out_adj.items[node].items;
         if (adj.len > out.len) return error.TooManyNeighbors;
         for (adj, 0..) |idx, n| out[n] = self.links.items[idx].b;
@@ -492,6 +501,8 @@ pub const Sim = struct {
 
     /// Failures `send` can report on top of `Allocator.Error`.
     pub const SendError = Allocator.Error || error{
+        /// `from` or `to` is not a node of the simulation.
+        UnknownNode,
         /// `max_live_bytes` is set and this payload copy would push the
         /// run's cumulative delivered-byte count over it (audit F11).
         LiveBytesExceeded,
@@ -513,6 +524,7 @@ pub const Sim = struct {
     /// on it. Connectivity (link-down / partition / crashed receiver) is checked
     /// at DELIVERY time, so a link that fails after send drops the in-flight message.
     pub fn send(self: *Sim, from: NodeId, to: NodeId, payload: []const u8) SendError!void {
+        if (!self.hasNode(from) or !self.hasNode(to)) return error.UnknownNode;
         const link = self.findLink(from, to) orelse {
             self.append(.{ .tag = .drop, .a = from, .b = to });
             return;
@@ -528,20 +540,20 @@ pub const Sim = struct {
         }
 
         var delay: Time = link.cfg.latency;
-        if (link.cfg.jitter > 0) delay += self.prng.belowWide(link.cfg.jitter + 1);
+        if (link.cfg.jitter > 0) delay +|= self.prng.belowWide(link.cfg.jitter +| 1);
         if (link.cfg.bandwidth) |bw| {
-            if (bw > 0) delay += payload.len / bw;
+            if (bw > 0) delay +|= payload.len / bw;
         }
         if (link.cfg.reorder_extra > 0 and self.prng.permille(link.cfg.reorder_permille))
-            delay += self.prng.belowWide(link.cfg.reorder_extra + 1);
+            delay +|= self.prng.belowWide(link.cfg.reorder_extra +| 1);
         if (link.delay_pending > 0) {
-            delay += link.delay_pending;
+            delay +|= link.delay_pending;
             link.delay_pending = 0;
         }
 
         try self.chargeLiveBytes(payload.len);
         const buf = try self.arena.allocator().dupe(u8, payload);
-        try self.pushDeliver(from, to, buf, self.now + delay);
+        try self.pushDeliver(from, to, buf, self.now +| delay);
 
         const dup_cfg = self.prng.permille(link.cfg.dup_permille);
         if (link.dup_pending > 0 or dup_cfg) {
@@ -549,14 +561,16 @@ pub const Sim = struct {
             try self.chargeLiveBytes(payload.len);
             const buf2 = try self.arena.allocator().dupe(u8, payload);
             // +1 tick so the copy is distinguishable and ordering stays total.
-            try self.pushDeliver(from, to, buf2, self.now + delay + 1);
+            try self.pushDeliver(from, to, buf2, self.now +| delay +| 1);
             self.append(.{ .tag = .dup, .a = from, .b = to });
         }
     }
 
-    pub fn setTimer(self: *Sim, node: NodeId, delay: Time, timer_id: u64) Allocator.Error!void {
+    /// Fires at `timeNow() + delay`, saturating at the end of the time range.
+    pub fn setTimer(self: *Sim, node: NodeId, delay: Time, timer_id: u64) (Allocator.Error || error{UnknownNode})!void {
+        if (!self.hasNode(node)) return error.UnknownNode;
         try self.queue.push(self.gpa, .{
-            .time = self.now + delay,
+            .time = self.now +| delay,
             .seq = self.nextSeq(),
             .kind = .{ .timer = .{ .node = node, .timer_id = timer_id } },
         });
@@ -717,7 +731,7 @@ pub const Sim = struct {
             },
             .clock_jump => |j| {
                 if (j.node >= self.nodes.items.len) return error.UnknownNode;
-                self.nodes.items[j.node].clock_offset += j.delta;
+                self.nodes.items[j.node].clock_offset +|= j.delta;
                 self.append(.{ .tag = .fault, .a = @backingInt(std.meta.activeTag(fk)), .b = j.node, .c = j.delta });
             },
             .drop_once => |l| {
@@ -729,7 +743,7 @@ pub const Sim = struct {
                 self.append(.{ .tag = .fault, .a = @backingInt(std.meta.activeTag(fk)), .b = l.a, .c = l.b });
             },
             .delay_once => |d| {
-                if (self.findLink(d.a, d.b)) |link| link.delay_pending += d.extra;
+                if (self.findLink(d.a, d.b)) |link| link.delay_pending +|= d.extra;
                 self.append(.{ .tag = .fault, .a = @backingInt(std.meta.activeTag(fk)), .b = d.a, .c = d.b });
             },
         }
@@ -745,7 +759,7 @@ pub const Sim = struct {
     }
 
     fn now_as_i64(self: *const Sim) i64 {
-        return @intCast(self.now);
+        return std.math.cast(i64, self.now) orelse std.math.maxInt(i64);
     }
 
     fn injectFaults(self: *Sim, trace: []const fault.FaultEvent) Allocator.Error!void {
@@ -1796,8 +1810,10 @@ test "send: no PRNG draw for a plain link, jitter and reorder reach their top va
         const before = s.prng.state;
         try s.send(0, 1, "x");
         try testing.expectEqual(before, s.prng.state);
-        try s.send(2, 0, "x"); // a sender just outside the topology: logged as a drop, not a crash
-        try testing.expectEqual(LogEntry.Tag.drop, log.entries.items[log.entries.items.len - 1].tag);
+        // A sender just outside the topology is refused, and nothing is logged.
+        const logged = log.entries.items.len;
+        try testing.expectError(error.UnknownNode, s.send(2, 0, "x"));
+        try testing.expectEqual(logged, log.entries.items.len);
     }
     const cfgs = [_]LinkConfig{ .{ .latency = 3, .jitter = 1 }, .{ .latency = 3, .reorder_extra = 1, .reorder_permille = 1000 } };
     for (cfgs) |cfg| {
@@ -1836,4 +1852,59 @@ test "run: the generating run keeps no log" {
     var gr = try run(gpa, .{ .seed = 3, .scenario = Sc.build, .protocol = r.protocol(), .until = 100 }, .{});
     defer gr.trace.deinit();
     try testing.expectEqual(@as(usize, 0), logEntriesStoredForTesting());
+}
+
+test "sweep: a node id that was never added is UnknownNode, and leaves no half link" {
+    const gpa = testing.allocator;
+    var log = Log{};
+    defer log.deinit(gpa);
+    var ctx: u8 = 0;
+    const H = struct {
+        fn onMessage(_: *anyopaque, _: *Sim, _: NodeId, _: NodeId, _: []const u8) anyerror!void {}
+    };
+    var sim = Sim.init(gpa, 0, .{ .ctx = &ctx, .onMessageFn = H.onMessage, .resetFn = noReset }, &log, 10, 10);
+    defer sim.deinit();
+    const a = try sim.addNode(.{});
+    for ([_][2]NodeId{ .{ a, 1 }, .{ 1, a }, .{ 7, 7 } }) |p| {
+        try testing.expectError(error.UnknownNode, sim.addLink(p[0], p[1], .{}));
+        try testing.expectError(error.UnknownNode, sim.addBiLink(p[0], p[1], .{}));
+        try testing.expectError(error.UnknownNode, sim.send(p[0], p[1], "x"));
+    }
+    try testing.expectError(error.InvalidPermille, sim.addBiLink(a, a, .{ .loss_permille = 1001 }));
+    try testing.expectEqual(@as(usize, 0), sim.links.items.len);
+    var nb: [1]NodeId = undefined;
+    try testing.expectError(error.UnknownNode, sim.neighbors(1, &nb));
+    try testing.expectError(error.UnknownNode, sim.setTimer(1, 0, 0));
+    try testing.expectEqual(@as(usize, 0), try sim.neighbors(a, &nb));
+    try testing.expectEqual(@as(usize, 0), sim.queue.items.items.len);
+}
+
+test "sweep: delays and clock jumps at the end of the range saturate" {
+    const gpa = testing.allocator;
+    var log = Log{};
+    defer log.deinit(gpa);
+    var ctx: u8 = 0;
+    const H = struct {
+        fn onMessage(_: *anyopaque, _: *Sim, _: NodeId, _: NodeId, _: []const u8) anyerror!void {}
+    };
+    const end = std.math.maxInt(Time);
+    var sim = Sim.init(gpa, 0, .{ .ctx = &ctx, .onMessageFn = H.onMessage, .resetFn = noReset }, &log, end, 100);
+    defer sim.deinit();
+    const a = try sim.addNode(.{});
+    const b = try sim.addNode(.{ .clock_skew = 5 });
+    try sim.addLink(a, b, .{ .latency = end, .jitter = end, .bandwidth = 1, .reorder_permille = 1000, .reorder_extra = end, .dup_permille = 1000 });
+    sim.now = end - 1;
+    try sim.applyFault(.{ .delay_once = .{ .a = a, .b = b, .extra = end } });
+    try sim.applyFault(.{ .delay_once = .{ .a = a, .b = b, .extra = end } });
+    try sim.send(a, b, "payload");
+    try sim.setTimer(a, end, 0);
+    for (sim.queue.items.items) |ev| try testing.expectEqual(@as(Time, end), ev.time);
+    try testing.expectEqual(@as(usize, 3), sim.queue.items.items.len);
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), sim.clock(b));
+    try sim.applyFault(.{ .clock_jump = .{ .node = b, .delta = std.math.maxInt(i64) } });
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), sim.clock(a));
+    try sim.applyFault(.{ .clock_jump = .{ .node = b, .delta = std.math.minInt(i64) } });
+    try sim.applyFault(.{ .clock_jump = .{ .node = b, .delta = std.math.minInt(i64) } });
+    sim.now = 0;
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), sim.clock(b));
 }
