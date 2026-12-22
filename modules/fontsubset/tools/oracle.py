@@ -37,10 +37,10 @@ A job with `axes` is an instance of a variable font: its source is then
 fontTools' instance at the same location (`instancer.instantiateVariableFont`,
 every axis pinned, saved and read back, so after fontTools' rounding), and
 everything above is checked against it; the layout tables against fontTools'
-subset of the variable font itself (ours keep the default location's layout:
-variation data in layout tables is dropped, and the dump does not show
-variation devices; fontTools' default instance would not do: its instancer
-rebuilds the PairPos subtables). Also: the glyphs fontTools'
+subset of the variable font itself with its FeatureVariations removed (ours
+keep the default location's layout: variation data in layout tables is
+dropped, and the dump does not show variation devices; fontTools' default
+instance would not do: its instancer rebuilds the PairPos subtables). Also: the glyphs fontTools'
 subsetter keeps of the instance for the same request are as many as ours
 and draw the same outlines with the same metrics (the closure; for a web
 font with `FeatureVariations` a difference is printed, not failed: ours do
@@ -249,11 +249,18 @@ LAYOUT = ("GSUB", "GPOS", "GDEF")
 failed = []
 
 
-def fonttools_layout(src_path, face, gids):
+def fonttools_layout(src_path, face, gids, drop_feature_variations=False):
     """fontTools' subset of `gids` with default options (layout features,
     hinting), its glyph names kept, and the glyphs its GSUB closure reached,
-    as the source's ids."""
+    as the source's ids. With `drop_feature_variations` the font's GSUB and
+    GPOS lose their FeatureVariations first, in memory (ours drop them; a
+    font saved without them would have its large subtables split anew)."""
     f = TTFont(src_path, fontNumber=face)
+    if drop_feature_variations:
+        for tag in ("GSUB", "GPOS"):
+            if tag in f and getattr(f[tag].table, "FeatureVariations", None) is not None:
+                f[tag].table.FeatureVariations = None
+                f[tag].table.Version = 0x00010000
     src_id = {n: i for i, n in enumerate(f.getGlyphOrder())}
     opts = subset.Options()
     opts.notdef_outline = True
@@ -274,12 +281,12 @@ def layout_order(job):
     """The source ids of the subset's glyphs the layout tables may name: the
     glyphs asked for, then those fontTools' closure added, ascending."""
     requested = job["requested"]
-    source, face = job.get("layout_source", (job["source"], job["face"]))
+    source, face, nofv = job.get("layout_source", (job["source"], job["face"], False))
     if not job["cmap"]:
         return requested, None
     if not any(t in TTFont(source, fontNumber=face, lazy=True) for t in LAYOUT):
         return requested, None
-    theirs, src_id, gsubed = fonttools_layout(source, face, requested)
+    theirs, src_id, gsubed = fonttools_layout(source, face, requested, nofv)
     asked = set(requested)
     return requested + [g for g in gsubed if g not in asked], (theirs, src_id)
 
@@ -393,7 +400,7 @@ def check(job_path):
     if "axes" in job:
         scratch = os.path.dirname(os.path.abspath(job_path))
         variable_source = TTFont(job["source"], fontNumber=job["face"])
-        job["layout_source"] = (job["source"], job["face"])
+        job["layout_source"] = (job["source"], job["face"], True)
         job["source"] = instance_path(job["source"], job["face"], job["axes"], scratch)
         job["face"] = 0
     src = TTFont(job["source"], fontNumber=job["face"], lazy=True)

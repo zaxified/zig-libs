@@ -360,7 +360,9 @@ pub const Store = struct {
 /// What a store is applied to: `point_count` points of `width` values each
 /// (2 for `gvar`, 1 for `cvar`). With `orig` (gvar) the points a tuple does
 /// not move get inferred deltas, contour by contour (`ends`, the last point of
-/// each, phantom points included as contours of one point).
+/// each, phantom points included as contours of one point). The caller's
+/// `ends` do not go back and the last is `point_count - 1` (`readSimple`
+/// refuses end points that go back; the phantom points end the list).
 pub const Target = struct {
     point_count: usize,
     width: u2,
@@ -439,11 +441,11 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
         if (target.orig) |orig| {
             var start: usize = 0;
             for (target.ends) |last| {
-                if (last + 1 < start or last >= n) return error.Malformed;
+                std.debug.assert(last + 1 >= start and last < n);
                 iupContour(deltas[start * 2 .. (last + 1) * 2], touched[start .. last + 1], orig[start * 2 .. (last + 1) * 2]);
                 start = last + 1;
             }
-            if (start != n) return error.Malformed;
+            std.debug.assert(start == n);
             for (acc, deltas) |*a, v| a.* += v;
         } else for (touched, 0..) |t, p| if (t) {
             for (0..w) |c| acc[p * w + c] += deltas[p * w + c];
@@ -905,6 +907,21 @@ test "points and deltas: counts in two bytes, runs past the count, points past t
     var budget: u64 = 100;
     try apply(arena_state.allocator(), store, null, 1, &loc1(&.{1}), .{ .point_count = 2, .width = 1 }, &acc, &budget);
     try testing.expectEqualSlices(f64, &.{ 0, 3 }, &acc);
+    // the point just past the glyph too
+    const just = storeOf(&buf, null, &.{.{ &(.{ 0, 0, 0xa0, 0 } ++ f2(1)), &.{ 2, 0x01, 1, 1, 0x01, 3, 4 } }});
+    acc = @splat(0);
+    try apply(arena_state.allocator(), just, null, 1, &loc1(&.{1}), .{ .point_count = 2, .width = 1 }, &acc, &budget);
+    try testing.expectEqualSlices(f64, &.{ 0, 3 }, &acc);
+    // the budget holds exactly what it was given
+    var b3: u64 = 3;
+    try spend(&b3, 3);
+    try testing.expectEqual(0, b3);
+    try testing.expectError(error.Malformed, spend(&b3, 1));
+    // a glyph's data shorter than a store's header has no variations
+    try testing.expectEqual(null, try Store.ofGlyph(&.{ 0, 1, 0 }));
+    // a sum past what any table holds
+    try testing.expectError(error.Malformed, roundInt(0x1p41));
+    try testing.expectEqual(-2, try roundInt(-2.5));
 }
 
 test "regions: intermediate, implied, dropped, and the order of the factors" {
@@ -964,6 +981,7 @@ test "normalization, avar and quantization" {
     try testing.expectEqual(@as(f64, -1), normalizeValue(-5, 100, 400, 900));
     try testing.expectEqual(@as(f64, 0), normalizeValue(5, 100, 100, 100));
     try testing.expectEqual(@as(f64, 0), normalizeValue(50, 100, 100, 900)); // clamped to the default
+    try testing.expectEqual(@as(f64, 0), normalizeValue(400, 100, 400, 400)); // the default is the maximum
     // F2Dot14, halves up
     try testing.expectEqual(@as(f64, 1.0 / 16384.0), quantize(0.5 / 16384.0));
     try testing.expectEqual(@as(f64, 0), quantize(-0.5 / 16384.0));
@@ -980,6 +998,9 @@ test "normalization, avar and quantization" {
     try testing.expectEqual(@as(f64, -0.875), mapAvar(&m, -0.75));
     try testing.expectEqual(f2dot14(&m, 22) / 2, mapAvar(&m, 0.25));
     try testing.expectEqual(@as(f64, 0.25), mapAvar(m[0..0], 0.25));
+    // a key given twice in a row: the second pair counts
+    const twice = f2(-1) ++ f2(-1) ++ f2(0) ++ f2(0) ++ f2(0) ++ f2(0.5) ++ f2(1) ++ f2(1);
+    try testing.expectEqual(@as(f64, 0.5), mapAvar(&twice, 0));
     // keys that do not reach the ends: shifted by the nearest pair
     const short = f2(-0.5) ++ f2(-0.25) ++ f2(0.5) ++ f2(0.75);
     try testing.expectEqual(@as(f64, -0.75), mapAvar(&short, -1));
@@ -1039,6 +1060,42 @@ test "a location: defaults, clamping, refusals, the order of the tags, avar" {
     three[7] = 3;
     try testing.expectError(error.Malformed, testTables(&three));
     try testing.expectError(error.Malformed, testTables(avar[0 .. avar.len - 1]));
+    // the last axis's pairs one byte short
+    const last_short = [_]u8{ 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3 } ++ f2(-1) ++ f2(-1) ++ f2(0) ++ f2(0) ++ f2(1) ++ f2(1);
+    try testing.expectError(error.Malformed, testTables(last_short[0 .. last_short.len - 1]));
+}
+
+test "fvar, cvar and gvar headers: sizes, lengths, ranges" {
+    const t = try testTables(null);
+    var fv: [56]u8 = t.fvar[0..56].*;
+    // one byte short of its records
+    try testing.expectError(error.Malformed, Tables.read(fv[0..55], null, null, null, null, 1));
+    // a minimum equal to the default is a range
+    std.mem.writeInt(i32, fv[16 + 4 ..][0..4], 400 << 16, .big);
+    const min_default = try Tables.read(&fv, null, null, null, null, 1);
+    try testing.expectEqual(@as(f64, 400), min_default.axis(0).min);
+    // records of 16 bytes: shorter than an axis
+    var one: [32]u8 = fv[0..32].*;
+    std.mem.writeInt(u16, one[8..10], 1, .big);
+    std.mem.writeInt(u16, one[10..12], 16, .big);
+    std.mem.writeInt(u16, one[14..16], 8, .big);
+    try testing.expectError(error.Malformed, Tables.read(&one, null, null, null, null, 1));
+    // cvar: a header of eight bytes
+    try testing.expectError(error.Malformed, Tables.read(t.fvar, null, null, &.{ 0, 1, 0, 0, 0, 0, 0 }, null, 1));
+    _ = try Tables.read(t.fvar, null, null, &.{ 0, 1, 0, 0, 0, 0, 0, 8 }, null, 1);
+    // gvar: two glyphs need three offsets; offsets that fall or pass the table
+    var g: [32]u8 = @splat(0);
+    std.mem.writeInt(u16, g[0..2], 1, .big);
+    std.mem.writeInt(u16, g[4..6], 2, .big);
+    std.mem.writeInt(u16, g[12..14], 2, .big);
+    try testing.expectError(error.Malformed, Gvar.read(g[0..25], 2, 2));
+    std.mem.writeInt(u32, g[16..20], 26, .big);
+    for ([_][3]u16{ .{ 0, 2, 1 }, .{ 0, 2, 4 } }) |offs| {
+        for (offs, 0..) |o, k| std.mem.writeInt(u16, g[20 + k * 2 ..][0..2], o, .big);
+        const gv = try Gvar.read(&g, 2, 2);
+        try testing.expectEqual(4, (try gv.glyph(0)).len);
+        try testing.expectError(error.Malformed, gv.glyph(1));
+    }
 }
 
 test "an item variation store's delta" {
@@ -1073,6 +1130,28 @@ test "an item variation store's delta" {
     try testing.expectError(error.Malformed, Ivs.read(bad[0 .. 40 + vd.len], 2));
     try testing.expectError(error.Malformed, Ivs.read(d[0 .. 40 + vd.len - 1], 2));
     try testing.expectError(error.Malformed, Ivs.read(d[0 .. 40 + vd.len], 3));
+    // a format other than 1
+    bad = d;
+    bad[1] = 2;
+    try testing.expectError(error.Malformed, Ivs.read(bad[0 .. 40 + vd.len], 2));
+    // a region list at offset 0 (no VarData to need its regions)
+    try testing.expectError(error.Malformed, Ivs.read(&.{ 0, 1, 0, 0, 0, 0, 0, 0 }, 1));
+    // an item and a VarData just past the last, with bytes behind them
+    // (region list at 16, a second offset at 12 that the count leaves out)
+    var e: [72]u8 = @splat(0);
+    std.mem.writeInt(u16, e[0..2], 1, .big);
+    std.mem.writeInt(u32, e[2..6], 16, .big);
+    std.mem.writeInt(u16, e[6..8], 1, .big);
+    std.mem.writeInt(u32, e[8..12], 44, .big);
+    std.mem.writeInt(u32, e[12..16], 44, .big);
+    std.mem.writeInt(u16, e[16..18], 2, .big);
+    std.mem.writeInt(u16, e[18..20], 2, .big);
+    @memcpy(e[20..44], &regions);
+    @memcpy(e[44..][0..vd.len], &vd);
+    const es = try Ivs.read(&e, 2);
+    try testing.expectEqual(@as(f64, 150 - 2), try es.delta(0, 0, &l, &scratch));
+    try testing.expectError(error.Malformed, es.delta(0, 2, &l, &scratch));
+    try testing.expectError(error.Malformed, es.delta(1, 0, &l, &scratch));
 }
 
 test "MVAR's tags and where they land" {

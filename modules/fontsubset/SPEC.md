@@ -392,6 +392,42 @@ ours is larger where fontTools shares equal subtables (Backlog); where ours is s
 GDEFs) the cause was not looked into.
 Not checked: shaping with HarfBuzz (`hb-shape`/uharfbuzz not installed here; Backlog).
 
+Variable fonts (2026-12-22): `tools/make_var_fixture.py` draws `fixture_var.ttf` with fontTools'
+fontBuilder (axes `wght` 100–400–900 and `wdth` 75–100–125, four named instances, an `avar` map
+on `wght`, `gvar` tuples with shared and private point numbers, an intermediate region and peaks
+on both axes, an off-curve point, hinting with `cvt ` and `cvar`, `MVAR` with a tag fontTools
+does not apply, a deliberately wrong `HVAR`, composites placed by offset, by anchor points and
+with a scale) and writes `var_goldens.txt`: fontTools 4.61.1's full instance
+(`instancer.instantiateVariableFont`, saved and read back) at thirteen locations (default, each
+axis's ends, past them, interior points, named instances), each glyph's points (a
+component's offset or anchor points), box, advance and side bearing, and the `head`, `hhea`, `OS/2`, `post` and `cvt ` values the instance
+sets. Our subset of every glyph at each location must write the same, line for line, and none
+of the variation tables. `zig build interop-fontsubset` pins the fixture and every variable font
+named after `--` at the default, each axis's minimum and maximum, a point inside every range
+(37 % of the way up) and halfway between the first two named instances, for PDF and as a web
+font, and `tools/oracle.py` compares each with fontTools' instance at the same location: every
+outline drawn (a component placed by anchor points through its coordinates, which fontTools'
+pens cannot draw), advances and side bearings, the glyphs fontTools' subsetter keeps of the
+instance for the same request, `hhea`'s ascender, descender, gap and caret, and for web fonts
+`OS/2`'s classes and metrics and `post`'s angle and underline; the layout tables against
+fontTools' subset of the variable font with its `FeatureVariations` removed (ours drop them; the
+default instance does not serve: its instancer rebuilds the PairPos subtables), OTS on every web
+font and its WOFF 2.0 and WOFF 1.0. Run 2026-12-22 on the fixture and the ten variable fonts of
+this machine (Ubuntu Sans, Ubuntu Sans Italic, Ubuntu, Ubuntu Italic: `wdth`, `wght`; Ubuntu
+Mono, Ubuntu Mono Italic, Ubuntu Sans Mono, Ubuntu Sans Mono Italic: `wght`; IBM Plex Sans Var
+Roman and Italic: `wdth`, `wght`), 62 locations, 51 to 62 glyphs each: all 138 jobs
+(the fixture's 7 locations and the fonts' 62, each for PDF and as a web font) equal in every
+outline, advance, side bearing, metric field and layout table, OTS accepting every web font.
+Where the source has `HVAR` its advances were compared with `gvar`'s phantom points (printed
+only): equal for every glyph of every real font at every location (the fixture's `HVAR` is
+wrong on purpose and is not read). Differences that stay, by design: IBM Plex Sans Var Roman at
+its narrowest width and at the point inside (`wdth` 90.55) keeps 85 glyphs where fontTools'
+instance keeps 86 (its `FeatureVariations` swap a glyph there; ours keep the default location's GSUB); `OS/2`'s
+`xAvgCharWidth` is not recomputed; `STAT` is not written. The run found two defects before it
+passed: a ligature caret whose variation device was dropped was written as format 3 with a null
+offset, which OTS refuses (now format 1, as fontTools' instancer writes it, and a unit test), and
+the oracle itself could not draw a component placed by anchor points.
+
 Checked once by hand, 2026-12-19: subsets of 60 Czech and typographic characters from Inter,
 Inter SemiBold, JetBrains Mono, DejaVu Sans, FreeSans, Liberation Serif and Noto Sans, with and
 without hinting: every outline drawn by fontTools and every metric equal to the source's.
@@ -433,8 +469,24 @@ and headers, one row each (class definitions, mark glyph sets, devices, value fo
 their counts, empty contexts and ligatures, extensions, required and listed features, lookups past
 the list) next to valid odd ones; the step budget and 64 nested lookups but not 65; a GSUB too
 large for 16-bit offsets written with Extension lookups.
-`src/fuzz_test.zig`: the four fixtures damaged at random (half the runs on the layout fixture
-damage only its GSUB, GPOS and GDEF), subsets for PDF and as web fonts, as the font file, WOFF
+Variable fonts (`src/var.zig`, `root.zig`): inferred deltas on hand-built contours (one point
+touched, two, none, equal coordinates, falling order, all touched); shared and private point
+numbers, every packed-delta run form, a store of one value per point, the work budget; point
+counts in two bytes, runs past the count, points past the glyph; regions (peak, intermediate,
+dropped ones) and the order the factors multiply in; normalisation, `avar` (versions 1 and 2,
+equal keys) and 2.14 rounding; an item variation store's delta; the MVAR field table; the
+fixture at thirteen locations against fontTools' goldens; the default instance equal to the
+default outlines, re-encoded; axes and named instances read; unknown, repeated, NaN axes and
+any axis on a static font refused, values out of range clamped (infinity equal to the maximum);
+an instance without hinting, packed, and subset again; a table of damaged `fvar`, `gvar`, `avar`,
+`cvar` and `MVAR` cases and every truncation of the variation tables; every byte of a glyph's
+variation data set to four values; a `gvar` with fewer glyphs than the font; every allocation
+failing during an instance; a ligature caret with a variation device written as format 1, with a
+kept device as format 3.
+`src/fuzz_test.zig`: the five fixtures damaged at random (half the runs on the layout fixture
+damage only its GSUB, GPOS and GDEF; the variable fixture, half of its runs with damage in
+`fvar`, `gvar`, `avar`, `cvar`, `MVAR` and `HVAR`, pinned at no axis, a named instance, values in,
+at and past each axis's ends, or an unknown axis that must be refused), subsets for PDF and as web fonts, as the font file, WOFF
 1.0 (read back: the font file) or WOFF 2.0 (read back: the same tables and outlines); a web font
 refused for its layout tables must subset for PDF and with `layout = false`.
 

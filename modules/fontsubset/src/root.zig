@@ -2793,3 +2793,224 @@ test "out of memory frees everything: an instance" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
 }
+
+test "a simple glyph's points: end points that go back, runs past the points, repeated flags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // two contours ending at points 3 and 1
+    try testing.expectError(error.Malformed, readSimple(arena, &.{ 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0x31, 0x31 }));
+    // one point, its flag repeated once more
+    try testing.expectError(error.Malformed, readSimple(arena, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x39, 1 }));
+    // three points from one flag repeated twice, their coordinates in words
+    const s = try readSimple(arena, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0x09, 2, 0, 1, 0, 2, 0xff, 0xff, 0, 4, 0, 5, 0, 6 });
+    try testing.expectEqualSlices(i32, &.{ 1, 4, 3, 9, 2, 15 }, s.xy);
+}
+
+test "a composite's components: signed offsets, transforms cut short, both offset flags, instructions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A at -300, 128 in words, the acute at -128, 127 in bytes with instructions
+    const data = [_]u8{ 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x23, 0, 2, 0xfe, 0xd4, 0x00, 0x80, 0x01, 0x02, 0, 3, 0x80, 0x7f, 0, 2, 0xb0, 1 };
+    const comps, const ins = try readComposite(arena, &data);
+    try testing.expectEqual(2, comps.len);
+    try testing.expectEqual([2]i32{ -300, 128 }, comps[0].args);
+    try testing.expectEqual([2]i32{ -128, 127 }, comps[1].args);
+    try testing.expectEqualSlices(u8, &.{ 0xb0, 1 }, ins);
+    // instructions one byte short
+    try testing.expectError(error.Malformed, readComposite(arena, data[0 .. data.len - 1]));
+    // a scale without its bytes
+    try testing.expectError(error.Malformed, readComposite(arena, &.{ 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x0a, 0, 2, 0, 0 }));
+    // an offset both scaled and unscaled
+    try testing.expectError(error.Malformed, readComposite(arena, &.{ 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x0a, 0, 2, 0, 0, 0x40, 0 }));
+}
+
+test "glyphs written at a location: flags, short and long steps, runs, component offsets, instructions" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var no_ends: [0]usize = .{};
+    // the flags' high bits kept, a step of 256 in a word, of 255 in a byte, none as "same"
+    const four: VarGlyph = .{ .kind = .simple, .contours = 1, .simple = .{
+        .ends_bytes = &.{ 0, 3 },
+        .ends = &no_ends,
+        .instructions = &.{},
+        .flags = &.{ 0x01, 0x81, 0x01, 0x01 },
+        .xy = &.{},
+    }, .pts = &.{ 0, 0, 256, 0, 256, 0, 1, 255 } };
+    try writeVarGlyph(gpa, &out, &four, .{ 0, 0, 256, 255 }, &set, true);
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0, 0, 0, 1, 0, 0, 255, 0, 3, 0, 0, 0x71, 0xa1, 0x31, 0x27, 0x01, 0x00, 0xff, 0xff }, out.items);
+    // 258 points that do not move: a run of 256 at most
+    const many_flags = try arena.alloc(u8, 258);
+    @memset(many_flags, 0x01);
+    const many_pts = try arena.alloc(f64, 258 * 2);
+    @memset(many_pts, 0);
+    const many: VarGlyph = .{ .kind = .simple, .contours = 1, .simple = .{
+        .ends_bytes = &.{ 1, 1 },
+        .ends = &no_ends,
+        .instructions = &.{},
+        .flags = many_flags,
+        .xy = &.{},
+    }, .pts = many_pts };
+    out.clearRetainingCapacity();
+    try writeVarGlyph(gpa, &out, &many, @splat(0), &set, true);
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0x71, 0x39, 255, 0x31 }, out.items);
+    const back = try readSimple(arena, out.items);
+    try testing.expectEqual(258, back.flags.len);
+    for (back.xy) |c| try testing.expectEqual(0, c);
+    // offsets that fit a byte and that do not, points in bytes, the instructions with hinting only
+    const comps = [_]Comp{
+        .{ .flags = flag_args_xy | flag_more, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{} },
+        .{ .flags = flag_args_xy | flag_more, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} },
+        .{ .flags = flag_instructions, .glyph = 4, .args = .{ 1, 0 }, .transform = &.{} },
+    };
+    const comp: VarGlyph = .{ .kind = .composite, .contours = -1, .comps = &comps, .instructions = &.{ 0xb0, 1 }, .pts = &.{ -128, 127, 0, 128, 0, 0 } };
+    const head = [_]u8{ 0xff, 0xff, 0, 1, 0, 2, 0, 3, 0, 4 };
+    const recs = [_]u8{ 0x04, 0x22, 0, 2, 0x80, 0x7f, 0x00, 0x23, 0, 3, 0, 0, 0, 128 };
+    out.clearRetainingCapacity();
+    try writeVarGlyph(gpa, &out, &comp, .{ 1, 2, 3, 4 }, &set, true);
+    try testing.expectEqualSlices(u8, &(head ++ recs ++ [_]u8{ 0x01, 0x00, 0, 4, 1, 0, 0, 2, 0xb0, 1 }), out.items);
+    out.clearRetainingCapacity();
+    try writeVarGlyph(gpa, &out, &comp, .{ 1, 2, 3, 4 }, &set, false);
+    try testing.expectEqualSlices(u8, &(head ++ recs ++ [_]u8{ 0x00, 0x00, 0, 4, 1, 0 }), out.items);
+    try testing.expectError(error.Malformed, int16(40000));
+    try testing.expectEqual(-32768, try int16(-32768));
+}
+
+/// The variable fixture's glyphs at its default location, for `VarBoxes`
+/// (`set` the whole font, so a glyph's index is its id).
+fn varBoxesOf(arena: Allocator, f: *const Font, set: *const GlyphSet, budget: *u64) !VarBoxes {
+    const v = &f.variation.?;
+    const loc = try v.location(arena, &.{});
+    const glyphs = try arena.alloc(VarGlyph, set.order.items.len);
+    for (glyphs, set.order.items) |*g, old| g.* = try readVarGlyph(arena, f, v, &loc, old, budget);
+    return .{ .glyphs = glyphs, .all = set, .arena = arena, .budget = budget };
+}
+
+test "boxes of composites: offsets not whole, empty components, transforms, depth and budget" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    var budget: u64 = 1 << 20;
+    var boxes = try varBoxesOf(arena, &f, &set, &budget);
+    // glyph 1 is the empty space, 2 is A (20,0 .. 580,700, its point 1 at 300,700),
+    // 3 the acute (100,600 .. 260,760), 4 the ring (its point 0 at 0,0, 0,-60 .. 120,60)
+    const a: Comp = .{ .flags = flag_args_xy, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{} };
+    const Case = struct { []const Comp, []const f64, [4]i64 };
+    for ([_]Case{
+        // an offset not whole: every point drawn, then rounded
+        .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, 150.6, 10.6 }, .{ 20, 0, 580, 771 } },
+        // an empty component moved far is left out
+        .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 1, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, -500, -500 }, .{ 20, 0, 580, 700 } },
+        // the ring halved, then its point 0 on A's point 1
+        .{ &.{ a, .{ .flags = flag_scale, .glyph = 4, .args = .{ 1, 0 }, .transform = &.{ 0x20, 0 } } }, &.{ 0, 0, 0, 0 }, .{ 20, 0, 580, 730 } },
+        // y halved by the second of two scales
+        .{ &.{.{ .flags = flag_args_xy | flag_two_scales, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{ 0x40, 0, 0x20, 0 } }}, &.{ 0, 0 }, .{ 20, 0, 580, 350 } },
+        // a matrix: y gains half of x
+        .{ &.{.{ .flags = flag_args_xy | flag_matrix, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{ 0x40, 0, 0x20, 0, 0, 0, 0x40, 0 } }}, &.{ 0, 0 }, .{ 20, 10, 580, 850 } },
+    }) |c| {
+        boxes.glyphs[5] = .{ .kind = .composite, .contours = -1, .comps = c[0], .pts = c[1] };
+        try testing.expectEqual(c[2], try boxes.box(5, 0));
+    }
+    // deeper than any font: refused (B, glyph 8, not yet boxed)
+    var pts: std.ArrayList(f64) = .empty;
+    try testing.expectError(error.Malformed, boxes.box(8, max_component_depth + 1));
+    try testing.expectError(error.Malformed, boxes.flatten(8, max_component_depth + 1, &pts));
+    // drawing B's seven points spends seven steps
+    const before = budget;
+    try boxes.flatten(8, 0, &pts);
+    try testing.expectEqual(before - 7, budget);
+    try testing.expectEqual(14, pts.items.len);
+}
+
+test "a glyph's points spend the budget; outlines too short, cvt of an odd length" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var v = f.variation.?;
+    v.gvar = null;
+    const loc = try v.location(arena, &.{});
+    // A's seven points and four phantom points, no variation data
+    var budget: u64 = 100;
+    _ = try readVarGlyph(arena, &f, &v, &loc, 2, &budget);
+    try testing.expectEqual(100 - 11, budget);
+    // six bytes of outline: shorter than a glyph's header
+    var g = f;
+    g.long_loca = true;
+    g.loca = &.{ 0, 0, 0, 0, 0, 0, 0, 6 };
+    g.glyf = &.{ 0, 0, 0, 0, 0, 0 };
+    try testing.expectError(error.Malformed, readVarGlyph(arena, &g, &v, &loc, 0, &budget));
+    // a cvt of an odd length
+    var c = f;
+    c.cvt = f.cvt.?[0 .. f.cvt.?.len - 1];
+    try testing.expectError(error.Malformed, instanceCvt(arena, &c, &loc));
+}
+
+test "an instance's metrics: an advance below 0, an old OS/2, classes and the angle past their ranges" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f, &.{'A'});
+    defer set.deinit(gpa);
+    // A's advance 5, 20 less at wght 100: none
+    const thin = try patchVar("hmtx", 2 * 4, &.{ 0, 5 });
+    defer gpa.free(thin);
+    const thin_out = try subset(gpa, &(try Font.parse(thin, 0)), &set, .{ .axes = &.{.{ .tag = "wght".*, .value = 100 }} });
+    defer gpa.free(thin_out);
+    try testing.expectEqual(0, (try Font.parse(thin_out, 0)).advance(1));
+    // an OS/2 of version 0 has no x or cap height for MVAR to move
+    const loc = try f.variation.?.location(arena, &.{.{ .tag = "wght".*, .value = 900 }});
+    var hhea = (try tableOf(fixture_var, "hhea"))[0..36].*;
+    var os2 = (try tableOf(fixture_var, "OS/2"))[0..78].*;
+    var post = (try tableOf(fixture_var, "post"))[0..32].*;
+    try instanceMetrics(arena, &f, &loc, &hhea, &os2, &post);
+    try testing.expectEqual(900, try at(u16, &os2, 4));
+    // wght up to 1200 and wdth up to 200: the classes stop at 1000 and 9 (a web font keeps OS/2)
+    const wide = try patchVar("fvar", 16 + 12, &.{ 0x04, 0xb0, 0, 0 });
+    defer gpa.free(wide);
+    const fvar_at = @intFromPtr((try tableOf(fixture_var, "fvar")).ptr) - @intFromPtr(fixture_var.ptr);
+    @memcpy(wide[fvar_at + 36 + 12 ..][0..4], &[_]u8{ 0, 200, 0, 0 });
+    const wide_out = try subset(gpa, &(try Font.parse(wide, 0)), &set, .{ .cmap = true, .axes = &.{ .{ .tag = "wght".*, .value = 1100 }, .{ .tag = "wdth".*, .value = 200 } } });
+    defer gpa.free(wide_out);
+    const wide_os2 = try tableOf(wide_out, "OS/2");
+    try testing.expectEqual(1000, try at(u16, wide_os2, 4));
+    try testing.expectEqual(9, try at(u16, wide_os2, 6));
+    // wdth named slnt: the angle stops at 90 degrees
+    const slanted = try patchVar("fvar", 36, "slnt");
+    defer gpa.free(slanted);
+    const slanted_out = try subset(gpa, &(try Font.parse(slanted, 0)), &set, .{ .cmap = true, .axes = &.{.{ .tag = "slnt".*, .value = 100 }} });
+    defer gpa.free(slanted_out);
+    try testing.expectEqual(90 << 16, try at(i32, try tableOf(slanted_out, "post"), 4));
+}
+
+test "a component placed by a point the glyph does not have" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f, &.{0xc5});
+    defer set.deinit(gpa);
+    const aring = try f.outline(6);
+    const comps, _ = try readComposite(arena_state.allocator(), aring);
+    try testing.expectEqual(0, comps[1].flags & flag_args_xy);
+    const first_at = @intFromPtr(aring.ptr) - @intFromPtr(fixture_var.ptr) + 10 + 4 + @as(usize, if (comps[0].flags & flag_args_are_words != 0) 4 else 2) + comps[0].transform.len + 4;
+    const bytes = try gpa.dupe(u8, fixture_var);
+    defer gpa.free(bytes);
+    if (comps[1].flags & flag_args_are_words != 0) put(u16, bytes, first_at, 50) else bytes[first_at] = 50;
+    try testing.expectError(error.Malformed, subset(gpa, &(try Font.parse(bytes, 0)), &set, .{}));
+}
