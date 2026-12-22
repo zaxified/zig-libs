@@ -108,12 +108,11 @@ pub fn readHopFrame(unwrapped: []const u8) (bigsize.DecodeError || FrameError)!P
 /// `writeHopFrame`). The trailing `shift` bytes that fall off the end
 /// are simply discarded, matching BOLT#4's "the `hop_payloads` field is
 /// right-shifted by `shift_size` bytes, discarding the last `shift_size`
-/// bytes that exceed its 1300-byte size." Asserts `shift <= buf.len`
-/// (a `shift_size` that would discard the ENTIRE buffer indicates the
-/// route doesn't fit in 1300 bytes — `construct`-level `error.
-/// RouteTooLong` territory, not this primitive's job).
-pub fn rightShift(buf: []u8, shift: usize) void {
-    std.debug.assert(shift <= buf.len);
+/// bytes that exceed its 1300-byte size." A `shift` of `buf.len` or more
+/// moves nothing: everything falls off the end (a route that does not fit
+/// is `construct`'s `error.RouteTooLong`, not this primitive's job).
+pub fn rightShift(buf: []u8, shift_in: usize) void {
+    const shift = @min(shift_in, buf.len);
     // std.mem.copyBackwards handles the overlapping src/dst safely (a plain
     // forward @memcpy would corrupt overlapping ranges here).
     std.mem.copyBackwards(u8, buf[shift..], buf[0 .. buf.len - shift]);
@@ -127,8 +126,9 @@ pub fn rightShift(buf: []u8, shift: usize) void {
 /// deobfuscated scratch buffer — BOLT#4 "Onion Decryption": "`hop_payloads`
 /// set to the `unwrapped_payloads`, truncated to the incoming
 /// `hop_payloads` size" is really "shift left" once padded to 2x length).
-pub fn leftShift(buf: []u8, shift: usize) void {
-    std.debug.assert(shift <= buf.len);
+/// A `shift` of `buf.len` or more moves nothing.
+pub fn leftShift(buf: []u8, shift_in: usize) void {
+    const shift = @min(shift_in, buf.len);
     std.mem.copyForwards(u8, buf[0 .. buf.len - shift], buf[shift..]);
 }
 
@@ -235,4 +235,15 @@ test "known BOLT#4 KAT shift sizes: hop 0/2/3 (51 bytes), hop 1 (115 bytes), hop
     try testing.expectEqual(@as(usize, 51), shiftSize(18));
     try testing.expectEqual(@as(usize, 115), shiftSize(82));
     try testing.expectEqual(@as(usize, 307), shiftSize(272));
+}
+
+test "sweep: a shift longer than the buffer moves nothing and stays in bounds" {
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    for ([_]usize{ 4, 5, std.math.maxInt(usize) }) |shift| {
+        rightShift(&buf, shift);
+        leftShift(&buf, shift);
+        try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &buf);
+    }
+    rightShift(&buf, 1);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 2, 3 }, &buf);
 }

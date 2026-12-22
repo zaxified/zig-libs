@@ -105,13 +105,16 @@ pub const SharedSecretError = error{
 /// onward. This function is `construct`'s (the SENDER's) helper, run once
 /// up front so `construct`'s own per-hop loop (which runs in REVERSE route
 /// order — see its doc comment) already has every `ss_i` in hand.
-pub fn deriveHopSecrets(session_key: *const [32]u8, hop_pubkeys: []const [pubkey_len]u8, out: []HopSecret) SharedSecretError!void {
+///
+/// `out` receives one entry per hop, so `out.len` must equal
+/// `hop_pubkeys.len` (`error.HopCountMismatch`, `out` untouched).
+pub fn deriveHopSecrets(session_key: *const [32]u8, hop_pubkeys: []const [pubkey_len]u8, out: []HopSecret) (SharedSecretError || error{HopCountMismatch})!void {
     defer burnStack();
     return deriveHopSecretsBody(session_key, hop_pubkeys, out);
 }
 
-noinline fn deriveHopSecretsBody(session_key: *const [32]u8, hop_pubkeys: []const [pubkey_len]u8, out: []HopSecret) SharedSecretError!void {
-    std.debug.assert(out.len == hop_pubkeys.len);
+noinline fn deriveHopSecretsBody(session_key: *const [32]u8, hop_pubkeys: []const [pubkey_len]u8, out: []HopSecret) (SharedSecretError || error{HopCountMismatch})!void {
+    if (out.len != hop_pubkeys.len) return error.HopCountMismatch;
     if (hop_pubkeys.len == 0) return;
 
     // Step 1 for i == 0: epk_0 = session_key * G. Later iterations update
@@ -841,4 +844,15 @@ test "processWithHook: not consulted for a packet that fails its HMAC" {
     var log: TestLog = .{};
     try std.testing.expectError(error.IntegrityCheckFailed, processWithHook(&node_privkey, o, "ad", log.hook()));
     try std.testing.expectEqual(@as(usize, 0), log.calls);
+}
+
+test "sweep: an output slice of the wrong length is HopCountMismatch" {
+    const g = Secp256k1.basePoint.toCompressedSec1();
+    const key: [32]u8 = @splat(0x41);
+    var out: [3]HopSecret = undefined;
+    @memset(std.mem.asBytes(&out), 0x5a);
+    try std.testing.expectError(error.HopCountMismatch, deriveHopSecrets(&key, &.{ g, g }, out[0..1]));
+    try std.testing.expectError(error.HopCountMismatch, deriveHopSecrets(&key, &.{g}, out[0..3]));
+    try std.testing.expectError(error.HopCountMismatch, deriveHopSecrets(&key, &.{}, out[0..1]));
+    for (std.mem.asBytes(&out)) |b| try std.testing.expectEqual(@as(u8, 0x5a), b);
 }
