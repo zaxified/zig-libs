@@ -1828,3 +1828,38 @@ test "what writeSid refuses leaves the writer untouched" {
     t.invoice.description = "x\n";
     try testing.expect(std.mem.find(u8, try sidWritten(&buf, t), "*MSG:x*") != null);
 }
+
+test "descriptor of its own: control characters in each text, the sign of an amount, the length of a currency, the size limit" {
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    inline for (.{ "id", "description", "order", "software", "url" }) |field| {
+        inline for (.{ "a\x01b", "a\x7fb", "a\nb" }) |bad| {
+            var s = sid_1;
+            @field(s.invoice, field) = bad;
+            try testing.expectError(error.BadInvoice, writeSid(&w, &s));
+        }
+        var ok = sid_1;
+        @field(ok.invoice, field) = "a b"; // a space is not a control character
+        _ = try sidWritten(&buf, ok);
+    }
+    // the sign counts in the 18 characters: 15 digits fit, with a minus they do not
+    var s = sid_1;
+    s.amount = 99_999_999_999_999_999; // 999999999999999.99
+    _ = try sidWritten(&buf, s);
+    s.amount = -99_999_999_999_999_999;
+    try testing.expectError(error.AmountTooLarge, writeSid(&w, &s));
+    s.amount = -10_000_000_000_000_000; // 100000000000000.00: 15 digits, the sign makes 19
+    try testing.expectError(error.AmountTooLarge, writeSid(&w, &s));
+    s.amount = 10_000_000_000_000_000;
+    _ = try sidWritten(&buf, s);
+    // a currency of four letters, of two
+    s = sid_1;
+    s.currency = "CZKK";
+    try testing.expectError(error.BadCurrency, writeSid(&w, &s));
+    // a text of exactly `max_text` bytes is read, one more is not
+    const head = "SID*1.0*ID:1*DD:20240229*ZZ:";
+    var big: [max_text + 1]u8 = @splat('A');
+    @memcpy(big[0..head.len], head);
+    _ = try parseSid(big[0..max_text]);
+    try testing.expectError(error.TooLong, parseSid(&big));
+}
