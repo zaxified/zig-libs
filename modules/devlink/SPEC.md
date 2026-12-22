@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-02 · mutation 2026-12-21 (151/155, 4 eq) · src 9991b8d865b8adab
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DEVLINK_FUZZ) · ct n/a — netlink device info (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DEVLINK_FUZZ) · ct n/a — netlink device info (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; no finding above LOW, no code change)
 
 **Performance:** not measured
 
@@ -455,7 +455,39 @@ tests of constructed messages, as for the rest of the write side.
   devlink writes reset hardware (§4.4).
 - **Name lookup of a network namespace** for `reload` (the CLI's `netns <name>`): the caller passes the pid, fd or id.
 
+## No-panic sweep 2026-12-22
+
+Checked, by group:
+
+- **Reply decoders:** `handle.parse`, `dev.parseDevice`/`parseInfo`, `port.parse`/`parseFunction`,
+  `param.parse`/`parseNest`, `resource.parse`, `region.parseRegion`, `region.Assembler`
+  (`init`/`feed`/`finish`/`deinit`), `health.parse`/`parseNest`, `FmsgIterator`/`Fmsg`/
+  `FmsgCollector`, the eswitch and reload reply decoders, `parseNotification`,
+  `client.errnoToError`: a short, long or wrong-width attribute is an error, strings are
+  length-checked before the copy, every enum read off the wire is non-exhaustive and as wide as
+  its attribute, nesting, node, version, value, snapshot and byte counts have ceilings, and a
+  repeated nest does not replace an owned slice.
+- **Request builders:** every `build*`/`append*` in `request`, `handle`, `dev`, `port`, `param`,
+  `resource`, `region`, `health`, `eswitch`, `reload`, with `Handle.parse`/`validate`,
+  `PortHandle.parse`, `Bytes.from`: names are bounded and refused with a NUL in them.
+- **`Devlink` methods** (devices, info, ports and port commands, params, resources, regions and
+  snapshots, `readRegion`, health reporters, eswitch, reload, `raw`, the multicast calls) and
+  **`EventSocket`**: a walk stops at 65536 messages; an error part way frees what was collected.
+- The `unreachable`s are internal: the hard-coded family name in `mapResolve`, the empty payload
+  of a flag attribute. No source change.
+
 ## Backlog / deferred
+
+No-panic sweep 2026-12-22 (LOW, not fixed):
+
+- A dump the kernel marks `NLM_F_DUMP_INTR` is returned as complete (`netlink` restarts such a
+  dump; devlink's own dump handlers set no consistency sequence).
+- A walk given up part way (a malformed message) leaves the kernel's dump open on the socket: the
+  next dump on it can answer `Busy`.
+- A struct built by hand with a length above its buffer (`param.Bytes.len`, `name_len`,
+  `snapshot_count`) makes its accessor slice past it; `Bytes.from` is the checked constructor.
+- `Devlink.raw` with 4 GiB of attributes overflows the netlink length field.
+
 Everything below is reachable through `Devlink.raw`; none of it is blocked by a design decision here. Ranked by the
 survey's value to an operator or fleet agent; all fit CONVENTIONS §2 (pure Zig, no libc).
 
