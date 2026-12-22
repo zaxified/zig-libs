@@ -726,6 +726,7 @@ test {
     _ = @import("frame_open_test.zig");
     _ = @import("codec_open_test.zig");
     _ = @import("open8_test.zig");
+    _ = @import("chunk_test.zig");
     _ = @import("frame_writer.zig");
     _ = @import("stream_writer.zig");
     _ = @import("stream.zig");
