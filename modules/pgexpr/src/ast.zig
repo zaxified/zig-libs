@@ -273,6 +273,26 @@ pub const Func = enum {
     /// `width_bucket(operand, low, high, count)`: of `numeric` when an operand is
     /// one, else the server's `double precision` form.
     width_bucket,
+    /// `make_date(year, month, day)`: a negative year is BC, 0 is no year.
+    make_date,
+    /// `make_time(hour, min, sec)`: `sec` is a double precision, here a number.
+    make_time,
+    /// `make_timestamp(year, month, mday, hour, min, sec)`.
+    make_timestamp,
+    /// `make_timestamptz(year, month, mday, hour, min, sec [, zone])`.
+    make_timestamptz,
+    /// `make_interval(years, months, weeks, days, hours, mins, secs)`: the parser
+    /// always lays out all seven, the defaults (0) filled in.
+    make_interval,
+    /// `date_bin(stride, source, origin)` of timestamps or timestamptz.
+    date_bin,
+    /// `isfinite(date | timestamp | timestamptz | interval)`: the module has no
+    /// infinite value, so it is true for every value that is not null.
+    isfinite,
+    /// `date_add(timestamptz, interval [, zone])`, `date_subtract(…)`: the
+    /// calendar part of the interval counted in `zone` (the session's without one).
+    date_add,
+    date_subtract,
 };
 
 pub const Field = enum {

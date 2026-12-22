@@ -244,6 +244,7 @@ test {
     _ = @import("are.zig");
     _ = @import("regex_test.zig");
     _ = @import("funcs_test.zig");
+    _ = @import("make_test.zig");
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -1009,7 +1010,7 @@ test "extract and date_trunc: what the module refuses" {
 
 test "double precision is only the factor of an interval; age from today is the server's" {
     const tcols = [_]Column{ .{ .name = "k", .type = .interval }, .{ .name = "p", .type = .numeric }, .{ .name = "w", .type = .timestamp } };
-    for ([_][]const u8{ "p::double precision", "(p)::double precision + 1", "p::float8 = 1", "age('2026-01-01')", "k * '2'", "'1.5'::double precision * k" }) |src| {
+    for ([_][]const u8{ "p::double precision", "(p)::double precision + 1", "p::float8 = 1", "age('2026-01-01')", "k * '2'" }) |src| {
         try testing.expectError(error.Unsupported, compile(testing.allocator, src, &tcols, null));
     }
     var e = try compile(testing.allocator, "k * (p)::double precision", &tcols, null);
@@ -1017,6 +1018,10 @@ test "double precision is only the factor of an interval; age from today is the 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("15 days", (try e.text(arena.allocator(), .{ .values = &.{ "1 mon", "0.5", null } })).?);
+    // a literal cast to it is read as the number it spells
+    var lit = try compile(testing.allocator, "'1.5'::double precision * k", &tcols, null);
+    defer lit.deinit(testing.allocator);
+    try testing.expectEqualStrings("3 days", (try lit.text(arena.allocator(), .{ .values = &.{ "2 days", null, null } })).?);
     // a factor that is no double: 22003
     try testing.expectError(error.OutOfRange, e.text(arena.allocator(), .{ .values = &.{ "1 mon", "1e400", null } }));
 }

@@ -25,7 +25,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -65,15 +65,18 @@ const samples = [cols.len][]const []const u8{
 };
 
 const tokens = [_][]const u8{
-    "b",    "s",      "i",         "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50",   "1e3",       "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",          "-",        "*",           "/",                       "%",
-    "||",   "=",      "<>",        "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",    "or",        "not",     "is",           "null",    "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",       "case",     "when",        "then",                    "else",
-    "end",  "any",    "array",     "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim",   "--",        "/*",      "*/",           ";",       "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",      "'!'",      "ts",          "tz",                      "tm",
-    "iv",   "now()",  "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",      "!~*",       "similar", "to",           "'a.*'",   "regexp_replace", "substring",    "'#\"'",      "regexp_count",
+    "b",        "s",             "i",         "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50",   "1e3",       "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",              "-",                "*",             "/",                       "%",
+    "||",       "=",             "<>",        "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",    "or",        "not",     "is",           "null",    "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",           "case",             "when",          "then",                    "else",
+    "end",      "any",           "array",     "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim",   "--",        "/*",      "*/",           ";",       "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",          "'!'",              "ts",            "tz",                      "tm",
+    "iv",       "now()",         "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",      "!~*",       "similar", "to",           "'a.*'",   "regexp_replace", "substring",    "'#\"'",      "regexp_count",
     // E'' escapes: valid, a lone surrogate, too few digits, bytes that are no UTF-8, a string cut after a backslash
-    "E'\\xc5\\xbe\\101'", "E'\\uD83D\\uDE00'", "E'\\uD83D'", "E'\\u12'", "E'\\377\\0'", "E'\\U0010FFFF\\b\\v\\q'", "E'\\x4g",
+    "E'\\xc5\\xbe\\101'", "E'\\uD83D\\uDE00'", "E'\\uD83D'",     "E'\\u12'",         "E'\\377\\0'",   "E'\\U0010FFFF\\b\\v\\q'", "E'\\x4g",
     "E'\\",
     // the string, count and numeric functions
-    "concat", "concat_ws", "lpad",     "split_part",         "overlay",   "placing", "for",  "repeat",       "chr",            "initcap",     "to_hex", "num_nulls", "gcd",     "lcm",          "div",     "factorial",      "width_bucket", "trim_scale", "variadic",
+        "concat",        "concat_ws", "lpad",     "split_part",         "overlay",   "placing", "for",  "repeat",       "chr",            "initcap",     "to_hex", "num_nulls", "gcd",     "lcm",          "div",     "factorial",      "width_bucket", "trim_scale", "variadic",
+    // the constructors and parts
+        "make_date",          "make_time",         "make_timestamp", "make_timestamptz", "make_interval", "date_bin",                "isfinite",
+    "date_add", "date_subtract", "=>",        "secs",     "year",
 };
 
 /// Pieces of a pattern: the ARE's syntax, its errors, what the module
@@ -154,7 +157,18 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         else => {},
     }
     switch (kind) {
-        .bool => switch (src.index(10)) {
+        .bool => switch (src.index(11)) {
+            10 => {
+                mark(.constructors);
+                try w.writeAll("isfinite(");
+                switch (src.index(4)) {
+                    0 => try build(src, w, .date, d),
+                    1 => try build(src, w, .ts, d),
+                    2 => try w.writeAll("iv"),
+                    else => try w.writeAll("interval '1 day'"),
+                }
+                try w.writeAll(")");
+            },
             8 => {
                 mark(.regex);
                 try operand(src, w, .text, d);
@@ -275,7 +289,46 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         .text => switch (src.index(8)) {
             7 => {
                 mark(.funcs);
-                switch (src.index(9)) {
+                switch (src.index(11)) {
+                    9 => {
+                        mark(.constructors);
+                        if (src.value(bool)) {
+                            try w.writeAll("make_time(");
+                            try build(src, w, .int, d);
+                            try w.writeAll(", ");
+                            try build(src, w, .int, d);
+                            try w.writeAll(", ");
+                        } else {
+                            try w.writeAll("make_time(sec => ");
+                            try operand(src, w, .num, d);
+                            try w.writeAll(", hour => ");
+                            try operand(src, w, .int, d);
+                            try w.writeAll(", min => ");
+                        }
+                        try build(src, w, if (src.value(bool)) .num else .int, d);
+                        try w.writeAll(")::text");
+                    },
+                    10 => {
+                        mark(.constructors);
+                        const names = [_][]const u8{ "years", "months", "weeks", "days", "hours", "mins" };
+                        try w.writeAll("make_interval(");
+                        if (src.value(bool)) {
+                            for (0..1 + src.index(6)) |i| {
+                                if (i > 0) try w.writeAll(", ");
+                                try build(src, w, .int, d);
+                            }
+                        } else {
+                            for (0..src.index(4)) |_| {
+                                try w.writeAll(names[src.index(names.len)]);
+                                try w.writeAll(" => ");
+                                try operand(src, w, .int, d);
+                                try w.writeAll(", ");
+                            }
+                            try w.writeAll("secs => ");
+                            try operand(src, w, if (src.value(bool)) .num else .int, d);
+                        }
+                        try w.writeAll(")::text");
+                    },
                     0 => {
                         try w.writeAll(if (src.value(bool)) "concat(" else "concat_ws(");
                         for (0..1 + src.index(3)) |i| {
@@ -376,7 +429,54 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) "::text" else "::varchar(3)");
             },
         },
-        .ts => switch (src.index(3)) {
+        .ts => switch (src.index(5)) {
+            3 => {
+                mark(.constructors);
+                const zoned = src.value(bool);
+                try w.writeAll(if (zoned) "make_timestamptz(" else "make_timestamp(");
+                for (0..5) |_| {
+                    try build(src, w, .int, d);
+                    try w.writeAll(", ");
+                }
+                try build(src, w, if (src.value(bool)) .num else .int, d);
+                if (zoned) {
+                    const zones = [_][]const u8{ "", "", ", 'UTC'", ", 'America/New_York'", ", 'Australia/Lord_Howe'", ", 'Nowhere/City'", ", t" };
+                    try w.writeAll(zones[src.index(zones.len)]);
+                }
+                try w.writeAll(")");
+            },
+            4 => {
+                mark(.constructors);
+                const strides = [_][]const u8{ "'1 day'", "'15 minutes'", "iv", "'0 seconds'", "'1 mon'", "interval '2 days 3 hours'", "'-1 hour'" };
+                const moves = [_][]const u8{ "iv", "interval '1 mon'", "'1 day'", "interval '-2 hours'", "'1 mon 1 day 1 hour'" };
+                switch (src.index(3)) {
+                    0 => {
+                        try w.writeAll("date_bin(");
+                        try w.writeAll(strides[src.index(strides.len)]);
+                        try w.writeAll(", ");
+                        try build(src, w, .ts, d);
+                        try w.writeAll(", ");
+                        try build(src, w, if (src.value(bool)) .ts else .date, d);
+                        try w.writeAll(")");
+                    },
+                    1 => {
+                        try w.writeAll("date_bin(");
+                        try w.writeAll(strides[src.index(strides.len)]);
+                        try w.writeAll(", ");
+                        try build(src, w, .date, d);
+                        try w.writeAll(", timestamp '2024-01-01')");
+                    },
+                    else => {
+                        try w.writeAll(if (src.value(bool)) "date_add(" else "date_subtract(");
+                        try build(src, w, .ts, d);
+                        try w.writeAll(", ");
+                        try w.writeAll(moves[src.index(moves.len)]);
+                        const zones = [_][]const u8{ "", "", ", 'UTC'", ", 'Europe/Prague'", ", 'Pacific/Auckland'", ", 'Nowhere/City'" };
+                        try w.writeAll(zones[src.index(zones.len)]);
+                        try w.writeAll(")");
+                    },
+                }
+            },
             0 => {
                 try operand(src, w, .ts, d);
                 const ivs = [_][]const u8{ " + interval '1 day'", " - interval '1 mon -2 hours'", " + iv", " - iv", " + '90 minutes'", " - interval '1 year 0.5 seconds'" };
@@ -391,8 +491,27 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) "::timestamptz" else "::timestamp(3)");
             },
         },
-        .date => switch (src.index(2)) {
+        .date => switch (src.index(3)) {
             0 => try infix(src, w, &.{ " + ", " - " }, .date, .int, d),
+            2 => {
+                mark(.constructors);
+                if (src.value(bool)) {
+                    try w.writeAll("make_date(day => ");
+                    try operand(src, w, .int, d);
+                    try w.writeAll(", year => ");
+                    try operand(src, w, .int, d);
+                    try w.writeAll(", month => ");
+                    try operand(src, w, .int, d);
+                } else {
+                    try w.writeAll("make_date(");
+                    try build(src, w, .int, d);
+                    try w.writeAll(", ");
+                    try build(src, w, .int, d);
+                    try w.writeAll(", ");
+                    try build(src, w, .int, d);
+                }
+                try w.writeAll(")");
+            },
             else => {
                 try operand(src, w, .text, d);
                 try w.writeAll("::date");

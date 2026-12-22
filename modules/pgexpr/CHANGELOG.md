@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NEW, BREAKING (`ast.Func`):** constructors and parts with the server's types, NULL rules and
+  errors (Backlog G4): `make_date`, `make_time`, `make_timestamp`, `make_timestamptz` (with and without the zone
+  argument), `make_interval`, `date_bin`, `isfinite`, `date_add` and `date_subtract` (PostgreSQL 16, with the third
+  argument naming the zone). `ast.Func` has a new member for each, so an exhaustive `switch` over it needs the new
+  arms. The five `make_*` functions take their arguments by name too (`make_interval(days => 3)`, and the old
+  `name := value` spelling; the lexer reads `:=` as an operator now); `make_interval` fills what it is not given
+  with 0, so that the node always has its seven arguments. `'1.5'::double precision` (a literal) is read as a
+  number now, where it was `Unsupported`. `date_bin` of a month stride is `Unsupported` (0A000) and of a stride
+  that is not positive `OutOfRange` (22008, as the server). The values `infinity` and `NaN` are not read, so
+  `isfinite` is true of every value there is, and a `secs` argument of `NaN` or `infinity` is refused at compile
+  time; a zone argument is a zone name `datetime.zoneNamed` reads (no abbreviation, no POSIX string). New in
+  `datetime.zig`: `bin`, `makeInterval`, `makeTime`, `makeDay`, `makeTimestamp`, `timestamptzAddIn`, and `rint` is
+  public. 15,504 vectors (PostgreSQL 17.12).
 - **2026-12-22** — **NEW, BREAKING (`ast.Func`):** string, count and exact-number functions with the server's types,
   NULL rules and errors: `concat`, `concat_ws`, `lpad`, `rpad`, `repeat`, `reverse`, `split_part` (negative fields
   too), `translate`, `octet_length`, `bit_length`, `ascii`, `chr`, `overlay` (`PLACING … FROM … [FOR …]` and the

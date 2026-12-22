@@ -237,6 +237,14 @@ fn dayInRange(day: i64) Error!i64 {
     return if (day < day_min or day > day_max) error.OutOfRange else day;
 }
 
+/// The microseconds of a timestamp or a timestamptz.
+fn stamp(v: Value) i64 {
+    return switch (v) {
+        .timestamp, .timestamptz => |t| t,
+        else => unreachable,
+    };
+}
+
 const Ctx = struct {
     a: Allocator,
     row: Row,
@@ -639,10 +647,11 @@ const Ctx = struct {
                 }
                 return .{ .int = if (f == .num_nulls) nulls else @as(i64, @intCast(args.len)) - nulls };
             },
+            .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => return c.make(f, args),
             else => {},
         }
         // the strict ones: every argument computed, then NULL in, NULL out
-        var vals: [4]Value = undefined;
+        var vals: [8]Value = undefined;
         for (vals[0..args.len], args) |*v, n| v.* = try c.get(n);
         for (vals[0..args.len]) |v| if (v == .null) return .null;
         const a = vals[0];
@@ -813,12 +822,65 @@ const Ctx = struct {
                 while (k <= a.int) : (k += 1) r = BigDecimal.mul(c.a, r, BigDecimal.fromInt(c.a, k) catch return error.OutOfMemory) catch |e| return decErr(e);
                 return .{ .numeric = r };
             },
+            .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
+            .isfinite => return .{ .bool = true },
+            .date_bin => {
+                const stride = a.interval;
+                const bin = datetime.bin(stride, stamp(b), stamp(third)) catch |e| return dtErr(e);
+                return if (b == .timestamp) .{ .timestamp = bin } else .{ .timestamptz = bin };
+            },
+            .date_add, .date_subtract => {
+                const iv = if (f == .date_add) b.interval else datetime.negate(b.interval) catch |e| return dtErr(e);
+                const r = if (args.len > 2)
+                    datetime.timestamptzAddIn(a.timestamptz, iv, datetime.zoneNamed(third.text) catch |e| return dtErr(e))
+                else
+                    datetime.timestamptzAdd(a.timestamptz, iv, c.row.time_zone);
+                return .{ .timestamptz = r catch |e| return dtErr(e) };
+            },
             .width_bucket => {
                 const count = vals[3].int;
                 // the server's 2201G
                 if (count <= 0) return error.Unsupported;
                 if (args[0].type == .numeric) return .{ .int = try widthBucket(c.a, a.numeric, b.numeric, third.numeric, count) };
                 return .{ .int = try widthBucketFloat(try c.real(a), try c.real(b), try c.real(third), count) };
+            },
+        }
+    }
+
+    /// `make_date` … `make_interval`: the seconds are converted to a double where
+    /// the server converts them, before a null argument is looked at.
+    fn make(c: Ctx, f: ast.Func, args: []const *const Node) Error!Value {
+        var v: [7]Value = undefined;
+        for (v[0..args.len], args) |*out, n| out.* = try c.get(n);
+        var secs: f64 = 0;
+        const sec_at: usize = switch (f) {
+            .make_time => 2,
+            .make_interval => 6,
+            else => 5,
+        };
+        if (f != .make_date and v[sec_at] != .null) secs = try c.real(v[sec_at]);
+        for (v[0..args.len]) |x| if (x == .null) return .null;
+        const n = struct {
+            fn at(vs: []const Value, i: usize) i32 {
+                return @intCast(vs[i].int);
+            }
+        }.at;
+        const vs = v[0..args.len];
+        switch (f) {
+            .make_date => return .{ .date = datetime.makeDay(n(vs, 0), n(vs, 1), n(vs, 2)) catch |e| return dtErr(e) },
+            .make_time => return .{ .time = datetime.makeTime(n(vs, 0), n(vs, 1), secs) catch |e| return dtErr(e) },
+            .make_interval => return .{ .interval = datetime.makeInterval(n(vs, 0), n(vs, 1), n(vs, 2), n(vs, 3), n(vs, 4), n(vs, 5), secs) catch |e| return dtErr(e) },
+            else => {
+                // the date is read before the time of day
+                const day = datetime.makeDay(n(vs, 0), n(vs, 1), n(vs, 2)) catch |e| return dtErr(e);
+                const tod = datetime.makeTime(n(vs, 3), n(vs, 4), secs) catch |e| return dtErr(e);
+                const t = datetime.makeTimestamp(day, tod) catch |e| return dtErr(e);
+                if (f == .make_timestamp) return .{ .timestamp = t };
+                const w: datetime.Where = if (args.len > 6)
+                    datetime.zoneNamed(v[6].text) catch |e| return dtErr(e)
+                else
+                    .{ .zone = try zoneOf(c.row) };
+                return .{ .timestamptz = datetime.whereToUtc(w, t) catch |e| return dtErr(e) };
             },
         }
     }

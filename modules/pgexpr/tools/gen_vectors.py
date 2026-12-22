@@ -426,6 +426,130 @@ EDGES = [
     "lpad('ab', 2, 'x')", "rpad('ab', 1, 'xy')",
     "width_bucket(1, 2, 1, 5)", "width_bucket(5, 0, 10, 3)", "width_bucket(0.9, 0.0, 1, 1)", "width_bucket(s, i, j, 4)", "width_bucket(t, 0, 1, 2)",
     "width_bucket(p, 0, 100, 0)", "width_bucket(j, -5, 5, 3)", "width_bucket(1, 0, 3, 3)", "width_bucket(2, 0, 3, 3)",
+    # constructors and parts (2026-12-22): make_*, date_bin, isfinite, date_add, date_subtract
+    "make_date(2024, 2, 29)", "make_date(-1, 1, 1)", "make_date(0, 1, 1)", "make_date(2023, 2, 29)", "make_date(5874897, 12, 31)", "make_date(5874898, 1, 1)",
+    "make_date(-4713, 11, 24)", "make_date(-4713, 11, 23)", "make_date(-4714, 11, 24)", "make_date(-4714, 11, 23)", "make_date(-4714, 1, 1)", "make_date(2024, 0, 1)",
+    "make_date(2024, 13, 1)", "make_date(2024, 1, 0)", "make_date(2024, 1, 32)", "make_date(NULL, 1, 1)", "make_date(NULL, 13, 1)", "make_date(2147483647, 1, 1)",
+    "make_date(-2147483648, 1, 1)", "make_date(-1, 2, 29)", "make_date(-3, 2, 29)", "make_date(-5, 2, 29)", "make_date(4, 2, 29)", "make_date(1900, 2, 29)",
+    "make_date(2000, 2, 29)", "make_date(-100, 2, 29)", "make_date(-101, 2, 29)", "make_date(s, 2, 1)", "make_date(i, j, i)", "make_date(l, 1, 1)", "make_date(p, 1, 1)",
+    "make_date('2024', 1, 1)", "make_date('2024', '1', '1')", "make_date('x', 1, 1)", "make_date(2024, 1)", "make_date(2024, 1, 1, 1)", "make_date()",
+    "make_date(year => 2024, month => 1, day => 2)", "make_date(day => 2, month => 1, year => 2024)", "make_date(2024, day => 2, month => 1)",
+    "make_date(2024, 1, year => 1)", "make_date(2024, 1, day => 2, day => 3)", "make_date(foo => 2024, month => 1, day => 2)", "make_date(year => 2024, month => 1)",
+    "make_date(year => 2024, 1, 2)", "make_date(year => i, month => j, day => 1)", "make_date(year => -1 * i, month => 1, day => 1)", "make_date(-i, 1, 1)",
+    "make_date(2147483647, 12, 31)", "make_date(294277, 1, 1) - make_date(294276, 1, 1)", "make_date(2024, 1, 1) + 1", "make_date(2024, 1, 1) = d", "extract(year from make_date(-44, 3, 15))",
+    "make_time(10, 20, 30.5)", "make_time(24, 0, 0)", "make_time(24, 0, 0.1)", "make_time(24, 0, 0.0000004)", "make_time(24, 0, 0.0000006)", "make_time(24, 1, 0)",
+    "make_time(23, 59, 60)", "make_time(23, 59, 59.9999995)", "make_time(23, 59, 59.9999994)", "make_time(0, 0, -0.1)", "make_time(-1, 0, 0)", "make_time(25, 0, 0)",
+    "make_time(0, 60, 0)", "make_time(0, 0, 60.0)", "make_time(0, 0, 60.0000001)", "make_time(0, 0, 60.0000006)", "make_time(0, 0, 1e-7)", "make_time(0, 0, 0.0000005)",
+    "make_time(0, 0, 0.0000015)", "make_time(0, 0, 0.0000025)", "make_time(0, 0, 59.9999996)", "make_time(10, 20, 30)", "make_time(10, 20, 30::numeric)",
+    "make_time(10::bigint, 20, 30)", "make_time(10, 20.5, 30)", "make_time(NULL, 0, 0)", "make_time(0, 0, NULL)", "make_time(NULL, 0, 1e400)", "make_time(0, 0, 1e400)",
+    "make_time(0, 0, 1e-400)", "make_time(0, 0, '1e1')", "make_time(1, 2, 4.35)", "make_time(1, 2, 2.3)", "make_time(1, 2, 1.0000015)", "make_time(1, 2, 1.0000025)",
+    "make_time(1, 2, 0.000001)", "make_time(hour => 1, min => 2, sec => 3.5)", "make_time(sec => 1, hour => 2, min => 3)", "make_time(1, 2, 3.5::double precision)",
+    "make_time(s, s, s)", "make_time(i, 0, 0)", "make_time(0, 0, p)", "make_time(0, 0, q)", "make_time(0, 0, n)", "make_time(0, 0, l)", "make_time(0, 0, j)", "make_time(0, 0, i)",
+    "make_time(1, 2)", "make_time(1, 2, 3, 4)", "make_time('10', 20, 30)", "make_time(1, 2, 'x')", "make_time(1, 2, t)", "make_time(10, 20, '10:00'::time)",
+    "make_time(1, 2, 3) + interval '1 hour'", "make_time(1, 2, 3) < m", "make_time(0, 0, 3 * 0.1)", "make_time(0, 0, 1.0000005)",
+    "make_time(0, 0, 2.0000005)", "make_time(0, 0, 3.0000005)", "make_time(0, 0, 0.0000035)", "make_time(0, 0, 0.0000045)", "make_time(0, 0, 8.675309)",
+    "make_timestamp(2024, 2, 29, 10, 20, 30.123456)", "make_timestamp(-1, 1, 1, 0, 0, 0)", "make_timestamp(0, 1, 1, 0, 0, 0)", "make_timestamp(294276, 12, 31, 23, 59, 59.999999)",
+    "make_timestamp(294277, 1, 1, 0, 0, 0)", "make_timestamp(5874897, 12, 31, 0, 0, 0)", "make_timestamp(-4713, 11, 24, 0, 0, 0)", "make_timestamp(-4713, 11, 23, 23, 59, 59)",
+    "make_timestamp(-4714, 11, 24, 0, 0, 0)", "make_timestamp(-4714, 11, 23, 23, 59, 59)", "make_timestamp(2024, 1, 1, 24, 0, 0)", "make_timestamp(2024, 1, 1, 24, 0, 0.5)",
+    "make_timestamp(2024, 1, 1, 23, 59, 60)", "make_timestamp(2024, 1, 1, 0, 0, 60.5)", "make_timestamp(2024, 13, 1, 0, 0, 0)", "make_timestamp(2024, 2, 30, 0, 0, 0)",
+    "make_timestamp(2024, 2, 29, 25, 0, 0)", "make_timestamp(2024, 2, 29, 0, 60, 0)", "make_timestamp(2024, 2, 29, 0, 0, -0.0000001)", "make_timestamp(2024, 2, 29, 0, 0, -0.0000005)",
+    "make_timestamp(2024, 2, 29, 0, 0, -0.000001)", "make_timestamp(NULL, 2, 29, 0, 0, 0)", "make_timestamp(2024, 2, 29, 0, 0, NULL)", "make_timestamp(NULL, 13, 29, 0, 0, 1e400)",
+    "make_timestamp(2024, 2, 29, 0, 0)", "make_timestamp(2024, 2, 29, 0, 0, 0, 0)", "make_timestamp(1, 1, 1, 1, 1, 1.5::double precision)",
+    "make_timestamp(year => 2024, month => 2, mday => 29, hour => 1, min => 2, sec => 3)", "make_timestamp(2024, 1, 1, 1, 1, sec => 1)", "make_timestamp(2024, 2, 29, 0, 0, 0, timezone => 'UTC')",
+    "make_timestamp(-4714, 1, 1, 0, 0, 0)", "make_timestamp(294276, 12, 31, 24, 0, 0)", "make_timestamp(2147483647, 12, 31, 24, 0, 0)", "make_timestamp(5874897, 12, 31, 24, 0, 0)",
+    "make_timestamp(1::smallint, 1::smallint, 1::smallint, 1::smallint, 1::smallint, 1)", "make_timestamp(2024, 1, 1, 0, 0, '1.5')", "make_timestamp(-4713, 11, 24, 0, 0, -1)",
+    "make_timestamp(-4713, 11, 24, 0, 0, 0.000001)", "make_timestamp(2024, 2, 29, 0, 0, 0.0000005)", "make_timestamp(5874898, 1, 1, 0, 0, 0)", "make_timestamp(mday => 1, year => 2024, month => 1, hour => 0, min => 0, sec => 0)",
+    "make_timestamp(i, j, s, 0, 0, p)", "make_timestamp(2024, 1, 1, 0, 0, n)", "make_timestamp(2024, 1, 1, i, i, i)", "make_timestamp(2024, 1, 1, 0, 0, 0) - w", "make_timestamp(2024, 1, 1, 0, 0, 0) = make_date(2024, 1, 1)",
+    "make_timestamp(294276, 12, 31, 23, 59, 59.9999995)", "make_timestamp(2024, 1, 1, 0, 0, 0)::timestamptz", "make_timestamp(2024, 3, 31, 2, 30, 0)::timestamptz", "make_timestamp(2024, 1, 1, 0, 0, 0)::date",
+    "make_timestamptz(2024, 7, 1, 12, 0, 0)", "make_timestamptz(2024, 7, 1, 12, 0, 0, 'UTC')", "make_timestamptz(2024, 7, 1, 12, 0, 0, 'America/New_York')",
+    "make_timestamptz(2024, 7, 1, 12, 0, 0, 'Nowhere/City')", "make_timestamptz(2024, 7, 1, 12, 0, 0, '')", "make_timestamptz(2024, 7, 1, 12, 0, 0, NULL)",
+    "make_timestamptz(2024, 3, 31, 2, 30, 0)", "make_timestamptz(2024, 10, 27, 2, 30, 0)", "make_timestamptz(2024, 10, 27, 2, 59, 59.999999)", "make_timestamptz(2024, 10, 27, 3, 0, 0)",
+    "make_timestamptz(2024, 3, 10, 2, 30, 0, 'America/New_York')", "make_timestamptz(2024, 11, 3, 1, 30, 0, 'America/New_York')", "make_timestamptz(1890, 1, 1, 12, 0, 0)",
+    "make_timestamptz(-44, 3, 15, 12, 0, 0)", "make_timestamptz(-4714, 11, 24, 0, 0, 0, 'UTC')", "make_timestamptz(-4714, 11, 24, 0, 0, 0, 'Europe/Prague')",
+    "make_timestamptz(294276, 12, 31, 23, 59, 59.999999, 'UTC')", "make_timestamptz(294276, 12, 31, 23, 59, 59.999999, 'Asia/Tokyo')", "make_timestamptz(294276, 12, 31, 23, 59, 59.999999, 'America/New_York')",
+    "make_timestamptz(-4714, 11, 24, 0, 0, 0, 'Asia/Tokyo')", "make_timestamptz(-4714, 11, 24, 0, 0, 0, 'America/New_York')", "make_timestamptz(2024, 1, 1, 24, 0, 0, 'UTC')",
+    "make_timestamptz(2024, 1, 1, 0, 0, 0, 'Etc/GMT+5')", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'utc')", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'z')", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'Z')",
+    "make_timestamptz(2024, 1, 1, 0, 0, 0, 'Asia/Kolkata')", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'Australia/Lord_Howe')", "make_timestamptz(2024, 4, 7, 1, 45, 0, 'Australia/Lord_Howe')",
+    "make_timestamptz(2024, 4, 7, 2, 15, 0, 'Australia/Lord_Howe')", "make_timestamptz(2024, 10, 6, 2, 15, 0, 'Australia/Lord_Howe')", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'Europe/Prague', 1)",
+    "make_timestamptz(timezone => 'UTC', year => 2024, month => 1, mday => 1, hour => 0, min => 0, sec => 0)", "make_timestamptz(2024, 1, 1, 1, 1, 1, timezone => 'UTC')",
+    "make_timestamptz(2024, 1, 1, 1, 1, sec => 1)", "make_timestamptz(2024, 1, 1, 1, 1, sec => 1, timezone => 'UTC', mday => 3)", "make_timestamptz(2024, 13, 1, 0, 0, 0, 'nowhere')",
+    "make_timestamptz(2024, 13, 1, 0, 0, 0, NULL)", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'Asia/Tehran')", "make_timestamptz(1900, 1, 1, 0, 0, 0, 'America/St_Johns')",
+    "make_timestamptz(2024, 1, 1, 0, 0, 0, 3)", "make_timestamptz(2024, 1, 1, 0, 0, 0, t)", "make_timestamptz(2024, 1, 1, 0, 0, 0, v)", "make_timestamptz(2024, 6, 1, 0, 0, 0, 'Pacific/Auckland')",
+    "make_timestamptz(-4714, 11, 24, 3, 6, 0, 'America/Sao_Paulo')", "make_timestamptz(-4714, 11, 24, 0, 0, 0, 'Etc/GMT-1')",
+    "make_timestamptz(294276, 12, 31, 23, 59, 59.999999, 'Etc/GMT-14')", "make_timestamptz(2024, 1, 1, 0, 0, 0) = o", "make_timestamptz(2024, 1, 1, 0, 0, 0)::date",
+    "make_timestamptz(i, j, s, 0, 0, p, 'UTC')", "make_timestamptz(2024, 1, 1, 0, 0, 0, 'UTC') at time zone 'Asia/Tokyo'",
+    "make_interval()", "make_interval(1)", "make_interval(1, 2, 3, 4, 5, 6, 7.5)", "make_interval(years => 1)", "make_interval(days => 1, hours => 2)", "make_interval(secs => 1.5)",
+    "make_interval(mins => 90, secs => 0.0000005)", "make_interval(secs => 0.0000015)", "make_interval(secs => -0.0000015)", "make_interval(weeks => 2, days => 3)",
+    "make_interval(weeks => 306783378)", "make_interval(weeks => 306783379)", "make_interval(days => 2147483647)", "make_interval(weeks => 1, days => 2147483647)",
+    "make_interval(years => 178956970)", "make_interval(years => 178956971)", "make_interval(years => 178956970, months => 7)", "make_interval(years => 178956970, months => 8)",
+    "make_interval(years => -178956970, months => -8)", "make_interval(years => -178956970, months => -9)", "make_interval(months => 2147483647)", "make_interval(months => 2147483647, years => 1)",
+    "make_interval(hours => 2147483647)", "make_interval(hours => 2147483647, mins => 2147483647)", "make_interval(secs => 1e15)", "make_interval(secs => 1e16)", "make_interval(secs => 9.3e12)",
+    "make_interval(NULL)", "make_interval(secs => NULL)", "make_interval(1, NULL)", "make_interval(days => NULL, hours => 1)",
+    "make_interval(1::smallint, 2::smallint)", "make_interval(1::bigint)", "make_interval(secs => 1::bigint)", "make_interval(1.5)", "make_interval(1, 2, 3, 4, 5, 6, 7, 8)",
+    "make_interval(years := 1)", "make_interval(1, years => 1)", "make_interval(foo => 1)", "make_interval(days => 1, days => 2)", "make_interval(hours => 2562047788)",
+    "make_interval(secs => 3600.5)", "make_interval(days => -1, secs => -1)", "make_interval(secs => 1.0000005)", "make_interval(secs => 4.35)", "make_interval(weeks => 1, secs => 2147483647)",
+    "make_interval(weeks => 1, secs => 1e300)", "make_interval(hours => 2147483647, mins => 2147483647, secs => 1e9)", "make_interval(secs => 9223372036854)", "make_interval(secs => 9223372036855)",
+    "make_interval(secs => -9223372036854)", "make_interval(secs => 9.223372036854775e12)", "make_interval(secs => 9.2233720368547e12)", "make_interval(hours => 2147483647, secs => 9.22e12)",
+    "make_interval(hours => 2147483647, secs => 9.2159e12)", "make_interval(secs => 9.2233e12, hours => -2147483647)", "make_interval(secs => -9.2233e12, hours => -2147483647)",
+    "make_interval(secs => -9.223372036854775e12)", "make_interval(secs => -9.2233720368547e12, mins => -1)", "make_interval(secs => 9.2233720368547e12, mins => 2)", "make_interval(years => 1 + 1)",
+    "make_interval(years => NULL::int)", "make_interval(years => i, months => j, secs => p)", "make_interval(i, j, s, i, j, s, q)", "make_interval(hours => i) + k", "make_interval(secs => n)", "make_interval(secs => l)",
+    "make_interval(years => 1, 2)", "make_interval(mins => 1)::text", "make_interval(days => 2147483647) + interval '1 day'", "make_interval(0, 0, 0, 0, 0, 0, 0)", "make_interval(secs => 60)",
+    "make_interval(secs => 86400)", "make_interval(hours => 25)", "make_interval(0, 14)", "make_interval(0, -14)", "make_interval(secs => 0.1 * 3)",
+    "date_bin('1 day', '2024-01-15 10:00'::timestamp, '2024-01-01'::timestamp)", "date_bin('15 minutes', '2024-01-15 10:20:30'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('15 minutes', '2024-01-15 10:20:30'::timestamp, '2024-01-01 00:07'::timestamp)", "date_bin('15 minutes', '2024-01-01 00:03'::timestamp, '2024-01-15 10:00'::timestamp)",
+    "date_bin('15 minutes', '2023-12-31 23:55'::timestamp, '2024-01-01'::timestamp)", "date_bin('0 minutes', '2024-01-15'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('-1 hour', '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 month', '2024-01-15'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('1 year', '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 day 1 month', '2024-01-15'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('0 months', '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin('-1 month', '2024-01-15'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('1 week', '2024-01-15 10:00'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 day 12:00', '2024-01-15 10:00'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('1 microsecond', '2024-01-15 10:00:00.123456'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 day', '2024-01-15 10:00+00'::timestamptz, '2024-01-01 00:00+00'::timestamptz)",
+    "date_bin('1 day', '2024-03-31 10:00+00'::timestamptz, '2024-03-01 00:00+00'::timestamptz)", "date_bin('1 day', '2024-03-31 10:00'::timestamptz, '2024-03-01 00:00'::timestamptz)",
+    "date_bin('1 hour', '2024-03-31 10:00'::timestamptz, '2024-03-01 00:30'::timestamptz)", "date_bin('1 day', '2024-01-15', '2024-01-01')",
+    "date_bin('1 day', date '2024-01-15', '2024-01-01'::timestamp)", "date_bin('1 day', '2024-01-15'::timestamp, date '2024-01-01')", "date_bin('1 day', '2024-01-15'::timestamp, '2024-01-01'::timestamptz)",
+    "date_bin('1 day', '2024-01-15'::timestamptz, '2024-01-01'::timestamp)", "date_bin('1 day', '2024-01-15'::timestamp)", "date_bin('1 day', NULL, '2024-01-01'::timestamp)",
+    "date_bin(NULL, '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 day', '2024-01-15'::timestamp, NULL)", "date_bin(NULL, '2024-01-15'::timestamp, NULL::timestamp)",
+    "date_bin('1 day', time '10:00', time '00:00')", "date_bin('90 seconds', '294276-12-31 23:59:59'::timestamp, '4713-11-24 BC'::timestamp)",
+    "date_bin('1 day', '294276-12-31 23:59:59'::timestamp, '4714-11-24 BC'::timestamp)", "date_bin('1 microsecond', '294276-12-31 23:59:59.999999'::timestamp, '4714-11-24 BC'::timestamp)",
+    "date_bin('2562047788 hours', '2000-01-01'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('2147483647 days', '2000-01-01'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 day 00:00:00.000001', '2024-01-15'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin('-0 days', '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin('1 hour', '2024-01-15 10:30'::timestamp, '2024-01-01'::timestamp) = date_trunc('hour', '2024-01-15 10:30'::timestamp)",
+    "date_bin('1 day', '2024-01-15'::date, '2024-01-01'::date)", "date_bin('1 day', '2024-01-15'::date, '2024-01-01')", "date_bin('1 day', '0001-01-01'::date, '2024-01-01'::date)",
+    "date_bin(1, '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin(stride => '1 day', '2024-01-15'::timestamp, '2024-01-01'::timestamp)", "date_bin(k, w, w)", "date_bin(k, o, o)",
+    "date_bin(k, w, '2000-01-01')", "date_bin(interval '1 hour', w, '2000-01-01 00:20')", "date_bin(interval '1 hour', o, '2000-01-01 00:20+00')", "date_bin(interval '7 days', d, d)", "date_bin(interval '7 days', d, e)",
+    "date_bin(interval '1 day', w, w) = w", "date_bin(interval '1 second', w, w) = w", "date_bin(interval '1 day', '4714-11-24 BC'::timestamp, '2024-01-01'::timestamp)",
+    "date_bin(interval '1 day', '4714-11-24 00:00:01 BC'::timestamp, '4714-11-24 BC'::timestamp)", "date_bin(interval '1 day', '4714-11-24 00:00:00 BC'::timestamp, '294276-12-31 BC'::timestamp)",
+    "date_bin(interval '1 day', '4714-11-24 BC'::timestamp, '4714-11-24 BC'::timestamp)", "date_bin(interval '2 days', '4714-11-25 BC'::timestamp, '4714-11-24 BC'::timestamp)",
+    "date_bin(interval '1 microsecond', '4714-11-24 BC'::timestamp, '294276-12-31'::timestamp)", "date_bin(interval '1 day', '294276-12-31 23:59:59'::timestamp, '294276-12-30'::timestamp)",
+    "date_bin(interval '1 day', '294276-12-30'::timestamp, '294276-12-31'::timestamp)", "date_bin(interval '5 days', '294276-12-30'::timestamp, '294276-12-31 23:59:59'::timestamp)",
+    "date_bin(interval '5 days', '4714-11-25 BC'::timestamp, '4714-11-30 BC'::timestamp)", "date_bin(interval '5 days', '4714-11-24 BC'::timestamp, '4714-11-30 BC'::timestamp)",
+    "date_bin(interval '5 days', '4714-11-26 BC'::timestamp, '4714-11-30 BC'::timestamp)", "date_bin(interval '5 days', '4714-11-29 BC'::timestamp, '4714-11-30 BC'::timestamp)",
+    "isfinite(date '2024-01-01')", "isfinite(timestamp '2024-01-01')", "isfinite(interval '1 day')", "isfinite(NULL::date)", "isfinite('2024-01-01')", "isfinite(time '10:00')", "isfinite(1)", "isfinite(NULL)",
+    "isfinite(d)", "isfinite(w)", "isfinite(o)", "isfinite(k)", "isfinite(m)", "isfinite(i)", "isfinite(t)", "isfinite(d, e)", "isfinite()", "isfinite(d) and b", "isfinite(w) is null", "not isfinite(k)",
+    "isfinite('2024-01-01'::timestamptz)", "isfinite(NULL::interval)", "isfinite(NULL::timestamptz)", "isfinite(make_date(2024, 1, 1))", "isfinite(date_bin(k, w, w))",
+    "date_add('2024-03-30 12:00+00'::timestamptz, '1 day')", "date_add('2024-03-30 12:00+00'::timestamptz, '1 day', 'UTC')", "date_add('2024-03-30 12:00+00'::timestamptz, '1 day', 'Europe/Prague')",
+    "date_add('2024-03-30 12:00+00'::timestamptz, '1 day', 'America/New_York')", "date_subtract('2024-03-31 12:00+00'::timestamptz, '1 day', 'Europe/Prague')",
+    "date_subtract('2024-03-31 12:00+00'::timestamptz, '1 day')", "date_add('2024-01-31'::timestamp, '1 month')", "date_add('2024-01-31'::date, '1 month')", "date_add('2024-01-31', '1 month')",
+    "date_add('2024-01-31 00:00+00', '1 month', 'UTC')", "date_add(NULL, '1 day')", "date_add(NULL::timestamptz, '1 day')", "date_add('2024-01-31 00:00+00'::timestamptz, NULL)",
+    "date_add('2024-01-31 00:00+00'::timestamptz, '1 day', NULL)", "date_add('2024-01-31 00:00+00'::timestamptz, '1 day', 'Nowhere/City')", "date_add('2024-01-31 00:00+00'::timestamptz, '1 day', '')",
+    "date_add('2024-01-31 00:00+00'::timestamptz, '1 day', interval '3 hours')", "date_add('2024-01-31 00:00+00'::timestamptz, 1)",
+    "date_add('2024-01-31 00:00+00'::timestamptz, interval '1 mon -1 day 1 hour', 'Pacific/Auckland')", "date_add('294276-12-31 23:59:59'::timestamptz, '1 day')",
+    "date_add('294276-12-31 23:59:59+00'::timestamptz, '1 day', 'UTC')", "date_add('294276-12-31 00:00:00+00'::timestamptz, '1 day', 'Asia/Tokyo')",
+    "date_add('4714-11-24 00:00:00+00 BC'::timestamptz, '-1 microsecond', 'UTC')", "date_add('2026-10-25 00:30:00+00'::timestamptz, '1 day', 'Europe/Prague')",
+    "date_add('2026-03-29 00:30:00+00'::timestamptz, '1 day 1 hour', 'Europe/Prague')", "date_subtract('2026-03-30 00:30:00+00'::timestamptz, '1 day 1 hour', 'Europe/Prague')",
+    "date_add('2026-03-28 01:30:00+00'::timestamptz, '1 day', 'Europe/Prague')", "date_add('2026-03-28 02:30:00+00'::timestamptz, '1 day', 'Europe/Prague')",
+    "date_add('2026-03-28 01:30:00+00'::timestamptz, '1 day', 'America/New_York')", "date_subtract('2026-03-08 12:00:00+00'::timestamptz, '1 day', 'America/New_York')",
+    "date_subtract('2026-03-09 05:00:00+00'::timestamptz, '1 day', 'America/New_York')", "date_subtract('2026-03-09 07:00:00+00'::timestamptz, '1 day', 'America/New_York')",
+    "date_subtract('2026-03-09 07:00:00+00'::timestamptz, '1 mon', 'America/New_York')", "date_subtract('2026-03-09 07:00:00+00'::timestamptz, '-2147483648 days', 'UTC')",
+    "date_subtract('2026-03-09 07:00:00+00'::timestamptz, '-2147483648 mons')", "date_subtract(timestamptz '2026-03-09 07:00:00+00', interval '-178956970 years -8 mons')",
+    "date_subtract('2024-01-01 00:00:00+00'::timestamptz, '1 day', 'UTC')::text", "timezone('UTC', date_add('2024-03-30 12:00+00'::timestamptz, '1 day', 'UTC'))",
+    "date_subtract(date '2024-01-01', '1 day')", "date_add(timestamp '2024-03-30 12:00', '1 day', 'UTC')", "date_add('2024-03-30 12:00+00'::timestamptz, '1 day', 'utc')",
+    "date_add(date '2024-01-31', interval '1 day', 'UTC')", "date_add(o, k)", "date_subtract(o, k)", "date_add(o, k, 'Asia/Tokyo')", "date_subtract(o, k, 'America/New_York')",
+    "date_add(w, k)", "date_add(d, k, 'UTC')", "date_add(o, k, t)", "date_add(o, k, v)", "date_add(o, m)", "date_add(o, m, 'UTC')", "date_subtract(o, k, 'Australia/Lord_Howe')",
+    "date_add(o, interval '1 mon', 'Etc/GMT+5')", "date_add(o, interval '1 day', 'Etc/GMT+5')", "date_add(o, interval '1 mon 1 day 1 hour', 'UTC')", "date_add(o, interval '-1 mon', 'UTC')",
+    "date_add(o, interval '2147483647 days', 'UTC')", "date_add(o, interval '2147483647 mons', 'UTC')", "date_add(o, interval '178956970 years', 'UTC')",
+    "date_add('2026-01-31 00:00:00+00'::timestamptz, interval '1 mon', 'Pacific/Kiritimati')", "date_add('2026-01-31 20:00:00+00'::timestamptz, interval '1 mon', 'Pacific/Kiritimati')",
+    "date_add('2026-01-31 20:00:00+00'::timestamptz, interval '1 mon', 'Asia/Tokyo')", "date_add('2026-01-31 12:00:00+00'::timestamptz, interval '1 mon', 'Asia/Tokyo')",
+    "date_subtract(o, k) = o - k", "date_add(o, k) = o + k", "date_add(o, l)", "date_add(i, k)", "date_add(t, k)",
 ]
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
           "century", "decade", "millennium", "julian"]
@@ -437,6 +561,15 @@ IUNITS = [u for u in UNITS if u != "week"]
 # zones the module reads: the database's names with a slash, and UTC
 ZONES = ["UTC", "Europe/Prague", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "America/St_Johns", "Pacific/Auckland", "Etc/GMT+5", "Asia/Tokyo"]
 IZONES = ["interval '3 hours'", "interval '-3 hours 30 minutes'", "interval '00:00:00.5'", "interval '24:00:00'"]
+# the arguments of the constructors (2026-12-22): values at and past every edge
+MK_YEARS = ["2024", "2026", "1", "-1", "-44", "0", "1900", "2000", "294276", "5874897", "5874898", "-4713", "-4714", "i", "j", "s"]
+MK_MONTHS = ["1", "2", "3", "12", "13", "0", "i", "j", "s"]
+MK_DAYS = ["1", "28", "29", "30", "31", "32", "0", "i", "j"]
+MK_HOURS = ["0", "10", "23", "24", "25", "-1", "s", "i"]
+MK_MINS = ["0", "30", "59", "60", "j"]
+MK_SECS = ["0", "1", "30.5", "59.999999", "60", "0.0000005", "0.0000015", "-0.5", "p", "q", "n", "'1.5'", "i", "j", "1e3", "4.35", "l"]
+STRIDES = ["'1 day'", "'15 minutes'", "'1 hour'", "'2 days 3 hours'", "'1 week'", "'0 seconds'", "'1 mon'", "'1 microsecond'", "'90 seconds'", "'-1 hour'", "'1 day 00:00:00.000001'", "k", "'36 hours'"]
+MK_NAMES = ["years", "months", "weeks", "days", "hours", "mins", "secs"]
 # Regular expressions: characters the rows hold, classes only over ASCII texts
 # (the module refuses a class or a word constraint past ASCII, where the
 # collation decides), and the SQL patterns of SIMILAR TO.
@@ -480,6 +613,51 @@ class Gen:
     def sub(self, kind, d):
         e = getattr(self, kind)(d - 1)
         return e if self.r.random() < 0.35 else "(" + e + ")"
+
+    def mk(self, v, kind=""):
+        """A value of the constructors: a literal is marked, a column stays."""
+        return lit(v, kind) if v[0] in "-0123456789'" else v
+
+    def mk_date_args(self):
+        r = self.r
+        return self.mk(r.choice(MK_YEARS)), self.mk(r.choice(MK_MONTHS)), self.mk(r.choice(MK_DAYS))
+
+    def mk_secs(self):
+        v = self.r.choice(MK_SECS)
+        return self.mk(v, "double precision" if v[0] == "'" else "")
+
+    def make_ts(self, zone=False):
+        r = self.r
+        y, m, dd = self.mk_date_args()
+        h = self.mk(r.choice(MK_HOURS))
+        mi = self.mk(r.choice(MK_MINS))
+        fn = "make_timestamptz" if zone else "make_timestamp"
+        z = f", '{r.choice(ZONES)}'" if zone and r.random() < 0.6 else ""
+        if r.random() < 0.15:
+            names = ["year", "month", "mday", "hour", "min", "sec"]
+            vals = [y, m, dd, h, mi, self.mk_secs()]
+            order = list(range(6))
+            r.shuffle(order)
+            body = ", ".join(f"{names[i]} => {vals[i]}" for i in order)
+            return f"{fn}({body}{(', timezone => ' + z[2:]) if z else ''})"
+        return f"{fn}({y}, {m}, {dd}, {h}, {mi}, {self.mk_secs()}{z})"
+
+    def make_iv(self):
+        r = self.r
+        vals = {"years": r.choice(["0", "1", "-1", "2", "178956970", "-2", "i", "j"]), "months": r.choice(["0", "1", "13", "-1", "11", "2147483647", "s", "j"]),
+                "weeks": r.choice(["0", "1", "2", "306783378", "-1", "j"]), "days": r.choice(["0", "1", "30", "-5", "2147483647", "i"]),
+                "hours": r.choice(["0", "1", "25", "-3", "2147483647", "j"]), "mins": r.choice(["0", "59", "90", "-1", "s"])}
+        vals = {k: self.mk(v) for k, v in vals.items()}
+        vals["secs"] = self.mk_secs()
+        if r.random() < 0.5:
+            n = r.randint(1, 7)
+            return f"make_interval({', '.join(vals[x] for x in MK_NAMES[:n])})"
+        pickd = r.sample(MK_NAMES, r.randint(0, 4))
+        return f"make_interval({', '.join(f'{x} => {vals[x]}' for x in pickd)})"
+
+    def stride(self):
+        v = self.r.choice(STRIDES)
+        return lit(v, "interval") if v[0] == "'" and self.r.random() < 0.5 else v
 
     def int(self, d):
         r = self.r
@@ -596,6 +774,8 @@ class Gen:
             lambda: f"coalesce({self.date(d - 1)}, {lit(r.choice(DATES))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.date(d - 1)}, {self.date(d - 1)})",
             lambda: f"({self.date(d - 1)})::text::date",
+            lambda: "make_date(" + ", ".join(self.mk_date_args()) + ")",
+            lambda: "make_date(day => " + self.mk(r.choice(MK_DAYS)) + ", year => " + self.mk(r.choice(MK_YEARS)) + ", month => " + self.mk(r.choice(MK_MONTHS)) + ")",
             lambda: self.case("date", d),
         )
 
@@ -617,6 +797,10 @@ class Gen:
             lambda: f"timezone({self.zone()}, {self.tz(d - 1)})",
             lambda: f"coalesce({self.ts(d - 1)}, {lit(r.choice(TSS))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.ts(d - 1)}, {self.sub(r.choice(['ts', 'date']), d)})",
+            lambda: self.make_ts(),
+            lambda: self.make_ts(),
+            lambda: f"date_bin({self.stride()}, {self.sub(r.choice(['ts', 'date']), d)}, {self.sub(r.choice(['ts', 'date']), d)})",
+            lambda: f"date_bin({self.stride()}, {self.ts(d - 1)}, {lit(r.choice(['2024-01-01', '2000-01-01 00:07', '2030-06-15 12:00']), 'timestamp')})",
             lambda: self.case("ts", d),
         )
 
@@ -636,6 +820,10 @@ class Gen:
             lambda: f"date_trunc('{r.choice(UNITS)}', {self.sub(r.choice(['tz', 'ts', 'date']), d)}, '{r.choice(ZONES)}')",
             lambda: f"({self.ts(d - 1)}) at time zone {self.zone()}",
             lambda: f"timezone({self.zone()}, {self.sub('ts', d)})",
+            lambda: self.make_ts(zone=True),
+            lambda: self.make_ts(zone=True),
+            lambda: f"date_bin({self.stride()}, {self.sub('tz', d)}, {self.sub(r.choice(['tz', 'ts', 'date']), d)})",
+            lambda: f"{r.choice(['date_add', 'date_subtract'])}({self.sub(r.choice(['tz', 'ts', 'date']), d)}, {self.sub('iv', d)}{(', ' + repr(r.choice(ZONES)).replace(chr(34), chr(39))) if r.random() < 0.6 else ''})",
             lambda: f"coalesce({self.tz(d - 1)}, {lit(r.choice(TZS))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.tz(d - 1)}, {self.sub(r.choice(['ts', 'date', 'tz']), d)})",
             lambda: self.case("tz", d),
@@ -651,6 +839,8 @@ class Gen:
             lambda: f"{self.sub('time', d)} {r.choice('+-')} {self.sub('iv', d)}",
             lambda: f"({r.choice([self.ts, self.tz])(d - 1)})::time",
             lambda: f"({self.time(d - 1)})::time({r.choice('02')})",
+            lambda: f"make_time({self.mk(r.choice(MK_HOURS))}, {self.mk(r.choice(MK_MINS))}, {self.mk_secs()})",
+            lambda: f"make_time(sec => {self.mk_secs()}, hour => {self.mk(r.choice(MK_HOURS))}, min => {self.mk(r.choice(MK_MINS))})",
             lambda: self.case("time", d),
         )
 
@@ -675,6 +865,9 @@ class Gen:
             lambda: f"age({self.sub(r.choice(['ts', 'tz', 'date']), d)})",
             lambda: f"date_trunc('{r.choice(IUNITS)}', {self.iv(d - 1)})",
             lambda: f"{r.choice(['justify_days', 'justify_hours', 'justify_interval'])}({self.iv(d - 1)})",
+            lambda: self.make_iv(),
+            lambda: self.make_iv(),
+            lambda: f"{self.make_iv()} {r.choice('+-')} {self.sub('iv', d)}",
             lambda: self.case("iv", d),
         )
 
@@ -770,6 +963,8 @@ class Gen:
             lambda: f"{self.sub('text', d)} {nots()}similar to {self.similar()} escape {lit(r.choice(['!', '', 'X']).join(chr(39) * 2), 'text')}",
             lambda: (lambda k: f"regexp_like({self.subject(d, k)}, {self.pattern(k)}, {self.flags()})")(r.random() < 0.4),
             lambda: f"coalesce({self.bool(d - 1)}, {self.bool(d - 1)})",
+            lambda: f"isfinite({self.sub(r.choice(['date', 'ts', 'tz', 'iv']), d)})",
+            lambda: f"isfinite({self.sub(r.choice(['date', 'ts', 'tz', 'iv']), d)})",
             lambda: self.case("bool", d),
         )
 
