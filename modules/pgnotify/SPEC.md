@@ -90,7 +90,7 @@ a server that cannot be reached.
 ## Verification
 
 - `scripts/modtest pgnotify` — the pause, repeated failed connects, stop before run.
-- `zig build interop-pgnotify` — the live oracle above.
+- `zig build interop-pgnotify` — the live oracle above, also `Listener.listen` / `unlisten` against the pinned server (2026-12-22): a channel added while running receives its NOTIFY, after `unlisten` a NOTIFY on it is no longer delivered (a marker on another channel behind it arrives alone), and after `pg_terminate_backend` the new session LISTENs on the changed set (the added channel delivers, the removed one does not).
 - The scripted-session tests (`src/session_test.zig`) run `Listener` over an in-memory `pg` transport: LISTEN per channel with quoting, events in order, server and login errors with their words, handler errors, idle ticks, stop, and the pauses (lower bounds from the SPEC; two upper bounds for the reset after a session and for the first pause).
 - The card's `**Audit:**` line is the current review/mutation state.
 
