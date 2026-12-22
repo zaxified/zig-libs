@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — Custom `X-` keys and the QR invoice. **Additive:** `Payment` gains `extra` (up to eight keys of
+  your own, `Extra{key, value}`, written after the format's keys and returned by `parse`) and `invoice`
+  (`Invoice`: the Chamber of Tax Advisors' "QR Faktura" descriptor, written as `X-INV` and read back; the keys it
+  shares with the payment, `ACC`, `AM`, `CC`, `DT`, `VS`, stay in the payment, as the format's integration page says;
+  an invoice needs a positive `amount`); both default to empty, so code that builds a `Payment` keeps compiling.
+  **BEHAVIOURAL, not breaking** (the module has had no release): `Error` gains `BadKey`, `BadInvoice`, `NoAmount`
+  (a `switch` over it without `else` needs three more prongs), and `parse` now refuses an `X-` key that is
+  malformed (`BadKey`: empty name, over 32 characters), that stands twice (`BadAttributes`) or that comes ninth
+  (`TooLong`), where it passed over all unknown keys. The invoice's own `CRC32` is checked for shape only; a
+  standalone SID (its own QR code) is not here.
 - **2026-12-19** — Review before the first release: the checksum counts an unknown attribute that stands there twice
   twice; a descriptor longer than any QR code holds (4296 bytes) is `TooLong`, where its checksum took
   quadratic time.
