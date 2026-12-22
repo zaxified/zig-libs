@@ -779,7 +779,9 @@ pub fn selectSymbols(gpa: std.mem.Allocator, listing: []const u8, pattern: []con
         try storage.appendSlice(gpa, name);
         try storage.append(gpa, 0);
         try offs.append(gpa, at);
-        try seen.put(gpa, storage.items[at..][0..name.len], {});
+        // Key by the slice of `listing`, which outlives `seen`: `storage`
+        // moves when it grows.
+        try seen.put(gpa, name, {});
     }
     const bytes = try storage.toOwnedSlice(gpa);
     errdefer gpa.free(bytes);
@@ -1275,4 +1277,17 @@ test "mutation 2026-11-27: multi-link attrs, mprog relatives and the glob" {
     try testing.expectEqualStrings("foo", std.mem.span(sl.ptrs[0]));
     try testing.expectEqualStrings("bar", std.mem.span(sl.ptrs[1]));
     try testing.expectEqualStrings("baz", std.mem.span(sl.ptrs[2]));
+}
+
+test "no-panic: a listing long enough to move the storage is still deduplicated" {
+    const gpa = testing.allocator;
+    var listing: std.ArrayList(u8) = .empty;
+    defer listing.deinit(gpa);
+    for (0..2) |_| {
+        for (0..1000) |i| try listing.print(gpa, "kernel_function_{d} [mod]\n", .{i});
+    }
+    var list = try selectSymbols(gpa, listing.items, "kernel_*");
+    defer list.deinit();
+    try testing.expectEqual(@as(usize, 1000), list.ptrs.len);
+    try testing.expectEqualStrings("kernel_function_999", std.mem.span(list.ptrs[999]));
 }
