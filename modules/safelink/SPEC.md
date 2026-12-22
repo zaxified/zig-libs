@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-21 · mutation 2026-12-22 (210/222, 12 eq) · src 45f765772118de4c
 
-**Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, SAFELINK_FUZZ `safelink-target`) · ct n/a — a link is on the screen
+**Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, SAFELINK_FUZZ `safelink-target`) · ct n/a — a link is on the screen · panic 2026-12-22 (no assert or unreachable on input; input length is capped at 2048 bytes, 16384 for `isTarget`; host, port and label scans are linear)
 
 **Performance:** n/a — a click
 
@@ -135,3 +135,10 @@ The harness puts a text together from parts of addresses; random bytes are refus
     Our allow-list never needs the question (the scheme must be `http`/`https` after parsing).
   - **Nobody does this:** a host in IDNA `xn--` form for display and the refusal of look-alike
     separators (U+FF0F) in one place; the parsers refuse such hosts, the sanitisers read do not look at the host (*inferred* from their READMEs, not tested).
+
+## No-panic sweep 2026-12-22
+
+Both pub entry points (`target`, `isTarget`) and the internal web, authority, host, IPv6, e-mail, phone and trim scans behind them were
+read for traps and unbounded work. Input is capped (2048 bytes, 16384 for `isTarget`), labels, ports and the UTF-8
+scan are checked against the slice end, and the `unitext.idna` call sees a host of at most 1024 bytes and is linear.
+No finding. No source change, so no mutation run: the source hash is unchanged.
