@@ -104,7 +104,6 @@ pub fn RateLimitingQueue(comptime Key: type) type {
         shut_down: bool,
 
         pub fn init(gpa: std.mem.Allocator, opts: Options) !Self {
-            std.debug.assert(opts.capacity >= 1);
             const slots = try gpa.alloc(Slot, opts.capacity);
             errdefer gpa.free(slots);
             const heap = try gpa.alloc(u32, opts.capacity);
@@ -134,7 +133,9 @@ pub fn RateLimitingQueue(comptime Key: type) type {
                 .slots = slots,
                 .heap = heap,
                 .index = index,
-                .free_head = 0,
+                // With no capacity there is no free slot: every add is
+                // `AtCapacity`.
+                .free_head = if (opts.capacity == 0) nil else 0,
                 .queue_head = nil,
                 .queue_tail = nil,
                 .queue_len = 0,
@@ -1140,4 +1141,14 @@ test "delayed keys leave in deadline order for larger waiting sets, whatever ord
             q.assertInvariants();
         }
     }
+}
+
+test "sweep: capacity 0 refuses every add" {
+    var q = try RateLimitingQueue(u32).init(std.testing.allocator, .{ .capacity = 0 });
+    defer q.deinit();
+    try std.testing.expectError(error.AtCapacity, q.add(1));
+    try std.testing.expectError(error.AtCapacity, q.addAfter(1, 0, 5));
+    try std.testing.expectError(error.AtCapacity, q.addRateLimited(1, 0));
+    try std.testing.expect(q.get(0) == .empty);
+    q.assertInvariants();
 }

@@ -42,7 +42,6 @@ pub fn Reconciler(comptime Key: type, comptime Ctx: type) type {
             reconcileFn: ReconcileFn,
             opts: types.Options,
         ) !Self {
-            std.debug.assert(opts.capacity >= 1);
             return .{
                 .q = try Queue.init(gpa, opts.capacity),
                 .ctx = ctx,
@@ -835,4 +834,17 @@ test "drain: stops at max_ticks, jumps to a lone timer, advances after a pass th
         try testing.expectEqual(@as(u32, 3), d.ticks);
         try testing.expectEqual(@as(usize, 3), rec.calls.items.len);
     }
+}
+
+test "sweep: a reconciler with capacity 0 counts every key as rejected" {
+    const H = struct {
+        fn reconcile(_: void, _: u32, _: types.Instant) types.Outcome {
+            return .done;
+        }
+    };
+    var r = try Reconciler(u32, void).init(std.testing.allocator, {}, H.reconcile, .{ .capacity = 0 });
+    defer r.deinit();
+    try std.testing.expectError(error.AtCapacity, r.enqueue(1));
+    try std.testing.expectEqual(@as(u32, 0), r.tick(0).reconciled);
+    try std.testing.expectEqual(@as(u64, 1), r.stats().rejected);
 }
