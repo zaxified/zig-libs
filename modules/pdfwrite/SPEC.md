@@ -6,9 +6,9 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (624/632, 8 eq) · src 8d1a610646f2ac3d
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (717/725, 8 eq) · src 092a660496c391ef
 
-**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, new calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document; any bytes as a JPEG) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -23,7 +23,7 @@ any viewer and printer takes. It knows the width of text (the font says so) and 
 about layout.
 
 **Not here:** line breaking, tables, pagination, shaping (ligatures, marks, right-to-left),
-kerning, reading or changing PDF files, encryption, forms, tagged PDF and the other PDF/A parts and levels (see Backlog).
+kerning, reading or changing PDF files, encryption, forms, PDF/A-1 and -2 (see Backlog). Tagged PDF is here, opt-in.
 
 ## Design decisions
 
@@ -115,8 +115,66 @@ attached XML is what its schema says; that extension schemas the caller wrote ar
 - **Not done:** shading patterns (`/Pattern`), meshes (types 4-7), function-based shadings (type 1),
   gradient strokes and text fills.
 
+## Tagged PDF and PDF/A-3 levels U and A (done 2026-12-22)
+
+`Options.tagged` makes a tagged PDF (ISO 32000-1 14.7-14.8) for screen readers; `PdfA.conformance`
+picks level B, U or A of PDF/A-3 (ISO 19005-3); `PdfA.pdfua` also claims PDF/UA-1 (ISO 14289-1).
+Untagged output is byte for byte what it was (SHA-256 of three documents in `tests.zig`, taken
+from the commit before this feature).
+
+- **The caller marks the content.** `Page.tagOpen(role, Tag)` opens a structure element as a child of the
+  innermost open one (the `Document` at the root, written by the module) and `Page.tagClose` closes it.
+  What the caller draws in between is that element's content, in the order drawn: the reading order is
+  the emit order, there is no other. Elements stay open across pages (a `Sect` or `Table` can span them)
+  and the ones still open at `finish` close there. Roles: `sect h1..h6 p l li lbl lbody table tr th td
+  figure link span` (the standard types of 14.8.4, so no `RoleMap`). `Tag` carries `alt` (`/Alt`,
+  required for a figure), `lang` (`/Lang` of the element) and a header cell's `scope` (`/A << /O /Table
+  /Scope .. >>`, 14.8.5.7). Lists and tables have their fixed shape (`li` only in `l`, `lbl`/`lbody` in
+  `li`, `tr` in `table`, `th`/`td` in `tr`, and nothing else in `l`, `li`, `table`, `tr`): `BadTag`.
+- **Every drawing call is one marked-content sequence.** `text`, `textRotated`, `path`, `ellipse`, `arc`,
+  `roundedRect`, `line`, `strokeRect`, `fillRect(s)`, `image`, `shade`, `fillShading` write
+  `/<Role> << /MCID n >> BDC ... EMC` around exactly their own operators (a text object's `BT..ET`
+  inside it), the MCID the page's next number (14.7.4.2, counted from 0 on each page) and a `/MCR` kid of
+  the open element. No sequence spans calls, so `q`/`Q` of clips and the sequences always nest. A
+  path, shading or picture is therefore content of the open element: the caller opens a `figure` (with
+  `alt`) for it, or draws it as an artifact. `pushClip`, `pushClipPath` and `popClip` paint nothing and
+  are not marked.
+- **Artifacts.** `Page.artifactOpen(kind)` / `artifactClose`: calls in between are `/Artifact BMC` (`.plain`)
+  or `/Artifact << /Type /Pagination|Layout|Page|Background >> BDC` (14.8.2.2), taking precedence over the
+  open elements; a screen reader skips them. An artifact still open at `Page.end` ends there.
+- **What the API enforces.** A tagged document refuses drawing, in this order of meaning, that is neither
+  inside an artifact nor inside an element that can hold content (`error.Untagged`; not the `Document`
+  itself, `l`, `li`, `table` or `tr`), a `link` outside an open `link` element (`Untagged`), a figure
+  without `alt` (`MissingAlt`), tag calls in an untagged document, an element opened inside an artifact,
+  `tagClose`/`artifactClose` with nothing to close (`BadTag`). An error, never silent untagged text, and
+  the call leaves the document as it was. A tagged document needs a `language` (`BadTag` from `init`).
+- **Links.** `Page.link` inside an open `link` element adds `/StructParent k` to the annotation, `/Contents`
+  from the element's `alt` and an `/OBJR` kid (14.7.4.3); the page has `/Tabs /S` (a PDF/UA rule).
+- **Structure tree and parent tree.** At `finish`: `/StructTreeRoot` (`/K` the Document, `/ParentTree`,
+  `/ParentTreeNextKey`), one `/StructElem` per element (`/S /P /Alt /Lang /A /K`, kids in order: child
+  elements, `/MCR << /Pg /MCID >>`, `/OBJR`), and a number tree: each page with marked content has
+  `/StructParents k` and `k [elements by MCID]`, each link annotation `k element`. The catalog gets
+  `/MarkInfo << /Marked true >>`. A page freed without `end` takes its MCRs and annotations out of the
+  structure again.
+- **Unicode.** Every embedded font already carries `/ToUnicode` (see Design decisions). Levels U and A
+  and every tagged document need each shown glyph to map to a character, so `text` refuses a character
+  the font lacks (it would be the "missing" box that copies as nothing) and U+0000, U+FFFE, U+FFFF, which a
+  ToUnicode map may not hold: `error.UnmappedText`. Level B and untagged documents still draw the box.
+- **PDF/A.** `PdfA.conformance` (`.b` default, `.u`, `.a`) is `pdfaid:conformance`; 3a = 3u + tagged:
+  `.a` needs `Options.tagged` (`BadTag`). `PdfA.pdfua` writes `pdfuaid:part` 1 in the XMP with its extension
+  schema (ISO 14289-1 clause 5) and needs `tagged`, a title (`DisplayDocTitle` and `dc:title`) and a
+  language; the claim is the caller's: the module writes what it can (marked, `Tabs`, titles, alternative
+  texts, standard types), the heading order and table sense are the caller's.
+- **Memory.** The structure is held until `finish`: one element record and a kid per drawing call (about
+  100 bytes), unlike the rest of the document, which streams. A report of 100 000 marked calls holds about
+  10 MB.
+- **Not done:** custom types and `RoleMap`; `Caption`, `THead`/`TBody`/`TFoot`, `Index`, `TOC`, `Form`, `Note`,
+  `Quote`, `Code`, `BibEntry`; `RowSpan`/`ColSpan`/`Headers`; `/ActualText`, `/E`, `/Pg` on elements; an
+  artifact's `/Subtype` and `/BBox`; checking heading levels or table regularity; PDF/A-1 and -2 (Backlog).
+
 ## Limits and refusals
 
+Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
 their size (`BadImage`), a JPEG be baseline or progressive; a font is refused for `fontsubset`'s
 reasons. Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
@@ -151,17 +209,33 @@ without PDF/A, one without `AFRelationship`, one with a wrong conformance level 
 In `src/tests.zig` a small reader of our own walks the table of objects and inflates the streams;
 the objects' text is compared with strings written by hand from ISO 32000-1.
 
+Tagged PDF and level U/A: `tools/verapdf_check.py` makes the example at levels B, U and A and asks veraPDF
+1.30.4 for `--flavour 3b`, `3u`, `3a` and `ua1` (PDF/UA-1, the Matterhorn machine checks): all compliant, 0
+failed rules (2026-12-22, DejaVu Sans; also with the contents uncompressed). poppler: `pdfinfo` says `Tagged:
+yes` for level A and `no` for level B; `pdftotext -raw` gives the page's text in the order the example drew it;
+the file's structure types, read from the bytes, are the expected sequence; qpdf finds no error. The oracles
+must be able to say no: veraPDF `ua1` refuses a text outside marked content (7.1), a figure without `Alt`
+(7.3), a non-standard structure type (7.1) and a removed `pdfuaid:part` (5); `3a` refuses an untagged
+document that claims level A and a catalog that says `Marked false` (6.7.2.2). veraPDF's PDF/A-3a profile
+has no rule for the first two (measured: it calls those files compliant), so only `ua1` is asked to refuse
+them. The expected values are in the script, not read from our files.
+
 **Anchor grade:** class B · oracle MIXED
 
-The PDF/A-3b output's outside half is veraPDF (the reference PDF/A validator, run as a foreign program by
-`tools/verapdf_check.py`).
+The PDF/A-3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
+validator, run as a foreign program by `tools/verapdf_check.py`) and poppler.
 
 ## Verification
 
 `scripts/modtest pdfwrite`: every drawing call's operators, the font's dictionaries, the character
 map's blocks, strings and dates, the tree of bookmarks, images and JPEG headers with every
 truncation, numbers, refusals (the document stays as it was), equal bytes for equal calls, every allocation failing, a writer
-out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up among them, the document read back.
+out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up among them, the document read back; a third
+of the documents are tagged, with tag and artifact calls among the rest: every painting operator is inside
+exactly one marked-content sequence, none nested, and the MCIDs of each page are the kids the structure tree
+and the parent tree hold for it. `src/tagged_tests.zig`: the content, structure tree and parent tree written
+out by hand (ISO 32000-1 14.7-14.8), every refusal of tagging, the placement rules of lists and tables, links,
+a page given up, the levels in the XMP, the refusals of `init`, unmapped text, allocation failures.
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzCallsSmith
 
@@ -191,6 +265,22 @@ their tests and died. The equivalent one: a size test `stops.len < 1` for `< 2`,
 by the next test anyway (it cannot be offset 0 and offset 1). Not mutated: the literals of the dictionaries
 (compared whole by tests) and the unit of the 0.0001 spacing.
 
+**Mutation 2026-12-22 (delta: tagged PDF and levels U/A, 93/93, 0 equivalent).** The new code of `root.zig`:
+`Options.tagged`/language check in `init`, `unicodeText` and `unicodeAllowed`, `dropPage`, `openLink`, `tagOpen`
+(each refusal, the element it makes), `tagClose`, `artifactOpen`/`artifactClose`, `beginContent`/`endContent`
+(the four content-free roles one by one, the MCID, the page, the role name), the unmapped-text refusals, the
+link's `/StructParent`, `/Contents` and `OBJR`, the page's key, `/StructParents`, `/Tabs`, `writeStructure`
+(every optional entry, scopes, kid separators, the sorted parent tree, the next key, the numbers it takes), the
+`init` checks of `pdfa` (level A, PDF/UA), the XMP's level letter, the PDF/UA block and schema, and
+`childAllowed` (each required parent, both defaults). Eight survivors on the first run (a list of 93 then): the
+Document's kids after a page was given up; a header cell's `Column` scope; PDF/UA claimed at an untagged level
+U; the PDF/UA schema when the caller has none of its own; the three characters a ToUnicode map may not name
+(the fixture font maps none of them, so the first clause refused first: a test with the font's cmap patched
+to map them now exists, and the predicate is its own function); and a dead clause (language in the PDF/UA
+check, which `tagged` already requires), removed. Not mutated: the literals of the dictionaries (compared whole
+by tests), the allocation-failure paths (`checkAllAllocationFailures` runs them), and `src/tagged_tests.zig`.
+The fuzz driver (`PDFWRITE_FUZZ`) alone also kills the mutants of `dropPage` and of the page key within 2 s.
+
 **PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
 relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
 out of room) and `tools/verapdf_check.py` (veraPDF 1.30.4: PDF/A-3B compliant, 0 failed rules, and the
@@ -207,7 +297,8 @@ None.
 
 ## Backlog / deferred
 
-- PDF/A-3 level U and A (tagged), and PDF/A-1/2: only 3b is made.
-- Tagged PDF for screen readers.
+- PDF/A-1 and PDF/A-2 (parts 1 and 2 of ISO 19005; 3b, 3u and 3a are made).
+- ~~PDF/A-3 level U and A~~ — done 2026-12-22 (see "Tagged PDF and PDF/A-3 levels U and A").
+- ~~Tagged PDF for screen readers~~ — done 2026-12-22 (same section). Left out of it: custom types and `RoleMap`, `Caption`/`THead`/`TBody`, `Form`, `ActualText`, `RowSpan`/`ColSpan`.
 - ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (`/Pattern` fills; `sh` inside a clip does the same), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS`.

@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — Tagged PDF (screen readers, PDF/UA-1) and PDF/A-3 levels U and A: `Options.tagged` (needs a language) writes `/MarkInfo`,
+  a `/StructTreeRoot` with a `Document`, a `/ParentTree`, `/Tabs /S` on the pages and a `/StructParents` key per
+  page; `Page.tagOpen(role, Tag)` / `tagClose` open and close structure elements of the standard types (`Sect`,
+  `H1`-`H6`, `P`, `L`/`LI`/`Lbl`/`LBody`, `Table`/`TR`/`TH`/`TD`, `Figure`, `Link`, `Span`) with `Alt`, `Lang`
+  and a header cell's `Scope`; every drawing call is then one marked-content sequence (`BDC` with an MCID, or
+  `/Artifact` inside `Page.artifactOpen` / `artifactClose`), and drawing outside both is `error.Untagged`;
+  `Page.link` inside an open `Link` element adds the annotation as an `OBJR` kid (`/StructParent`, `/Contents`
+  from the alt text). `PdfA.conformance` (`.b`, `.u`, `.a`) writes `pdfaid:conformance`; `PdfA.pdfua` also writes
+  `pdfuaid:part` 1 with its extension schema. Tagged documents and levels U/A refuse text with a character the
+  font lacks or a ToUnicode map may not hold (`error.UnmappedText`). New errors `Untagged`, `BadTag`,
+  `MissingAlt`, `UnmappedText`. An untagged document is byte for byte what it was (digests in `tests.zig`).
+  veraPDF 1.30.4: the example is compliant as PDF/A-3b, 3u, 3a and PDF/UA-1.
 - **2026-12-22** — Rotated text, curves and gradients: `Page.textRotated` (degrees counterclockwise, a `Tm`
   rotation matrix); `Page.path` with `Segment`s (`m l c v y h`) painted by a `PathStyle` (fill, stroke or
   both, nonzero or even-odd), `Page.pushClipPath`, and the shapes `ellipse`, `arc` and `roundedRect`, built of

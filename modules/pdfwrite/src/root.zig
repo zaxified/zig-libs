@@ -13,6 +13,11 @@
 //!
 //! Text can be searched and copied, whatever its script: every font carries
 //! the characters of its glyphs (`ToUnicode`).
+//!
+//! `Options.tagged` makes a tagged PDF (ISO 32000-1 14.7-14.8) that screen
+//! readers follow: the caller opens structure elements (`Page.tagOpen`), what
+//! it draws inside them is marked content, and page decoration is an artifact
+//! (`Page.artifactOpen`). In such a document drawing outside both is an error.
 
 const std = @import("std");
 const fontsubset = @import("fontsubset");
@@ -20,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -57,6 +62,20 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// at least 0.0001 after the one before), a radius below zero, or both
     /// ends of an axial gradient at one point.
     BadShading,
+    /// Tagged PDF: drawing, or a link, outside a structure element that can
+    /// hold content and outside an artifact.
+    Untagged,
+    /// Tagged PDF: a tag call that does not fit (no tagged document, no open
+    /// element to close, an element in a parent that cannot hold it, a figure
+    /// in an artifact), a tagged document without a language, PDF/A level A or
+    /// PDF/UA without tagging, or a PDF/UA claim without title and language.
+    BadTag,
+    /// A figure without an alternative text.
+    MissingAlt,
+    /// Tagged or PDF/A level U/A: a text with a character the font lacks (it
+    /// would be drawn as the "missing" box and copy as nothing) or one a
+    /// `ToUnicode` map may not hold (U+0000, U+FFFE, U+FFFF).
+    UnmappedText,
 };
 
 pub const Color = struct {
@@ -191,12 +210,48 @@ pub const Attachment = struct {
     modified: ?Date = null,
 };
 
-/// Asks for a PDF/A-3b file (ISO 19005-3, level B). The module writes the XMP
+/// Conformance level of ISO 19005-3: B (visually reproducible), U (B and every
+/// text maps to Unicode) or A (U and tagged: `Options.tagged` is required).
+pub const Conformance = enum { b, u, a };
+
+/// The standard structure types of ISO 32000-1 14.8.4 the module writes, as
+/// `/S` values. The `Document` element at the root is always there.
+pub const Role = enum { sect, h1, h2, h3, h4, h5, h6, p, l, li, lbl, lbody, table, tr, th, td, figure, link, span };
+
+/// What a header cell heads (`Scope` attribute of the table layout, 14.8.5.7).
+pub const Scope = enum { column, row, both };
+
+/// What a structure element carries besides its type.
+pub const Tag = struct {
+    /// Alternative text; required for a `figure`; for a `link` it is the
+    /// annotation's `/Contents`.
+    alt: []const u8 = "",
+    /// Language of this element's text ("cs-CZ") where it differs from the
+    /// document's.
+    lang: []const u8 = "",
+    /// For `th` and `td` only.
+    scope: ?Scope = null,
+};
+
+/// What an artifact is (ISO 32000-1 14.8.2.2): `plain` writes none of its
+/// type.
+pub const ArtifactKind = enum { plain, pagination, layout, page, background };
+
+/// Asks for a PDF/A-3 file (ISO 19005-3, level B by default). The module writes the XMP
 /// metadata, the output intent, the identifier and a list of the attached
 /// files; it embeds every font. Every colour it draws is in a device space,
 /// which PDF/A allows only against an output intent, so the profile is
 /// required. What cannot be made conforming is refused by `Document.init`.
 pub const PdfA = struct {
+    /// B, U or A. U and A make `Page.text` refuse a character that has no
+    /// Unicode value (`UnmappedText`); A needs `Options.tagged`.
+    conformance: Conformance = .b,
+    /// Also claim PDF/UA-1 (ISO 14289-1) in the XMP, with its extension
+    /// schema. Needs `Options.tagged`, a title and a language; the module
+    /// writes the rest PDF/UA asks of a document it makes (marked, `Tabs`,
+    /// `DisplayDocTitle`, alternative texts), the caller's structure is the
+    /// caller's.
+    pdfua: bool = false,
     /// An ICC profile of the RGB colours drawn, normally sRGB; the bytes
     /// outlive the document. The module ships none (as it ships no font).
     profile: []const u8,
@@ -217,7 +272,7 @@ pub const PdfA = struct {
 };
 
 pub const Options = struct {
-    /// Make a PDF/A-3b file; null: a plain PDF 1.7.
+    /// Make a PDF/A-3 file; null: a plain PDF 1.7.
     pdfa: ?PdfA = null,
     title: []const u8 = "",
     author: []const u8 = "",
@@ -227,6 +282,9 @@ pub const Options = struct {
     created: ?Date = null,
     /// The language of the text, "cs-CZ": screen readers go by it.
     language: []const u8 = "",
+    /// Make a tagged PDF: see `Page.tagOpen`. Needs `language`. Text then
+    /// maps to Unicode as PDF/A level U wants (`UnmappedText`).
+    tagged: bool = false,
     /// Deflate the contents; off to read them while debugging.
     compress: bool = true,
     /// Keep the fonts' instructions for coarse pixel grids; paper and
@@ -277,6 +335,30 @@ const Attached = struct { name: []u8, spec: u32 };
 
 const Bookmark = struct { level: u8, title: []u8, page: u32, y: f64 };
 
+const Kid = union(enum) {
+    elem: u32,
+    mcr: struct { page: u32, mcid: u32 },
+    objr: struct { page: u32, annot: u32 },
+};
+
+/// A structure element; index 0 is the `Document`, whose `role` is null.
+const Elem = struct {
+    role: ?Role,
+    parent: u32,
+    alt: []const u8,
+    lang: []const u8,
+    scope: ?Scope,
+    kids: std.ArrayList(Kid) = .empty,
+};
+
+/// A number of the parent tree: a page's marked contents (the element of each
+/// MCID) or a link annotation's element.
+const ParentEntry = struct {
+    key: u32,
+    page: u32,
+    value: union(enum) { mcids: []u32, annot: u32 },
+};
+
 const id_catalog = 1;
 const id_pages = 2;
 const id_resources = 3;
@@ -300,6 +382,12 @@ pub const Document = struct {
     pages: std.ArrayList(u32) = .empty,
     bookmarks: std.ArrayList(Bookmark) = .empty,
     attachments: std.ArrayList(Attached) = .empty,
+    /// Tagged: the structure elements, the open ones (a stack of indexes) and
+    /// the parent tree's entries; the next key of its number tree.
+    elems: std.ArrayList(Elem) = .empty,
+    open_tags: std.ArrayList(u32) = .empty,
+    parents: std.ArrayList(ParentEntry) = .empty,
+    next_key: u32 = 0,
 
     /// Starts the document. `out` and the strings of `opts` must outlive it.
     /// A call refused for what it was given (any error but `OutOfMemory` and
@@ -310,6 +398,7 @@ pub const Document = struct {
             if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         if (opts.created) |c| if (!c.valid()) return error.BadNumber;
         if (opts.pdfa) |pa| try pa.check(&opts);
+        if (opts.tagged and opts.language.len == 0) return error.BadTag;
         const window = try gpa.alloc(u8, if (opts.compress) std.compress.flate.max_window_len else 0);
         errdefer gpa.free(window);
         var d: Document = .{
@@ -322,6 +411,10 @@ pub const Document = struct {
         };
         errdefer d.scratch.deinit();
         errdefer d.offsets.deinit(gpa);
+        if (opts.tagged) {
+            try d.elems.append(gpa, .{ .role = null, .parent = 0, .alt = &.{}, .lang = &.{}, .scope = null });
+        }
+        errdefer d.elems.deinit(gpa);
         for (0..id_info) |_| _ = try d.newId();
         // bytes past 0x7f in the second line tell programs the file is binary
         try d.emit("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
@@ -339,6 +432,18 @@ pub const Document = struct {
         d.bookmarks.deinit(gpa);
         for (d.attachments.items) |a| gpa.free(a.name);
         d.attachments.deinit(gpa);
+        for (d.elems.items) |*e| {
+            gpa.free(e.alt);
+            gpa.free(e.lang);
+            e.kids.deinit(gpa);
+        }
+        d.elems.deinit(gpa);
+        d.open_tags.deinit(gpa);
+        for (d.parents.items) |e| switch (e.value) {
+            .mcids => |m| gpa.free(m),
+            .annot => {},
+        };
+        d.parents.deinit(gpa);
         d.images.deinit(gpa);
         d.shadings.deinit(gpa);
         d.pages.deinit(gpa);
@@ -502,7 +607,67 @@ pub const Document = struct {
     pub fn addPage(d: *Document, size: Size) Error!Page {
         try checkNumbers(&.{ size.w, size.h });
         if (size.w <= 0 or size.h <= 0) return error.BadNumber;
-        return .{ .doc = d, .size = size, .id = try d.newId(), .content = .init(d.gpa) };
+        const id = try d.newId();
+        var key: u32 = 0;
+        if (d.opts.tagged) {
+            key = d.next_key;
+            d.next_key += 1;
+        }
+        return .{ .doc = d, .size = size, .id = id, .content = .init(d.gpa), .struct_key = key };
+    }
+
+    /// The structure element that content drawn now belongs to: the innermost
+    /// open one, the `Document` when none is.
+    fn currentElem(d: *const Document) u32 {
+        return d.open_tags.getLastOrNull() orelse 0;
+    }
+
+    /// The innermost open `Link` element, if any.
+    fn openLink(d: *const Document) ?u32 {
+        var i = d.open_tags.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = d.open_tags.items[i];
+            if (d.elems.items[e].role == Role.link) return e;
+        }
+        return null;
+    }
+
+    /// A page freed without `end` takes its marked contents and annotations
+    /// out of the structure: the page is not in the file.
+    fn dropPage(d: *Document, page: u32) void {
+        for (d.elems.items) |*e| {
+            var keep: usize = 0;
+            for (e.kids.items) |k| {
+                const gone = switch (k) {
+                    .elem => false,
+                    .mcr => |m| m.page == page,
+                    .objr => |o| o.page == page,
+                };
+                if (!gone) {
+                    e.kids.items[keep] = k;
+                    keep += 1;
+                }
+            }
+            e.kids.shrinkRetainingCapacity(keep);
+        }
+        var keep: usize = 0;
+        for (d.parents.items) |e| {
+            if (e.page == page) {
+                if (e.value == .mcids) d.gpa.free(e.value.mcids);
+            } else {
+                d.parents.items[keep] = e;
+                keep += 1;
+            }
+        }
+        d.parents.shrinkRetainingCapacity(keep);
+    }
+
+    /// Whether text must map to Unicode: PDF/A levels U and A, and every
+    /// tagged document.
+    fn unicodeText(d: *const Document) bool {
+        if (d.opts.tagged) return true;
+        return if (d.opts.pdfa) |pa| pa.conformance != .b else false;
     }
 
     /// Writes the fonts, the page tree and the table of objects, and flushes
@@ -541,6 +706,7 @@ pub const Document = struct {
             try d.end(id_pages);
         }
         const outline = try d.writeBookmarks();
+        const struct_root: u32 = if (d.opts.tagged) try d.writeStructure() else 0;
         {
             const w = d.begin();
             try w.writeAll("<<");
@@ -585,6 +751,7 @@ pub const Document = struct {
                 }
                 try w.writeAll("] >> >>");
             }
+            if (struct_root != 0) try w.print(" /MarkInfo << /Marked true >> /StructTreeRoot {d} 0 R", .{struct_root});
             if (outline) |id| try w.print(" /Outlines {d} 0 R /PageMode /UseOutlines", .{id});
             if (d.opts.language.len > 0) {
                 try w.writeAll(" /Lang ");
@@ -788,6 +955,77 @@ pub const Document = struct {
         return id;
     }
 
+    /// The structure tree and its parent tree (ISO 32000-1 14.7.2, 14.7.4.4);
+    /// returns the number of the `StructTreeRoot`.
+    fn writeStructure(d: *Document) Error!u32 {
+        const root_id = try d.newId();
+        const tree_id = try d.newId();
+        const base = try d.newId();
+        for (1..d.elems.items.len) |_| _ = try d.newId();
+        for (d.elems.items, 0..) |e, i| {
+            const w = d.begin();
+            try w.print("<< /Type /StructElem /S /{s} /P {d} 0 R", .{
+                if (e.role) |r| roleName(r) else "Document",
+                if (i == 0) root_id else base + e.parent,
+            });
+            if (e.alt.len > 0) {
+                try w.writeAll(" /Alt ");
+                try writeString(w, e.alt);
+            }
+            if (e.lang.len > 0) {
+                try w.writeAll(" /Lang ");
+                try writeString(w, e.lang);
+            }
+            if (e.scope) |sc| try w.print(" /A << /O /Table /Scope /{s} >>", .{switch (sc) {
+                .column => "Column",
+                .row => "Row",
+                .both => "Both",
+            }});
+            if (e.kids.items.len > 0) {
+                try w.writeAll(" /K [");
+                for (e.kids.items, 0..) |k, j| {
+                    if (j > 0) try w.writeByte(' ');
+                    switch (k) {
+                        .elem => |c| try w.print("{d} 0 R", .{base + c}),
+                        .mcr => |m| try w.print("<< /Type /MCR /Pg {d} 0 R /MCID {d} >>", .{ m.page, m.mcid }),
+                        .objr => |o| try w.print("<< /Type /OBJR /Pg {d} 0 R /Obj {d} 0 R >>", .{ o.page, o.annot }),
+                    }
+                }
+                try w.writeByte(']');
+            }
+            try w.writeAll(" >>");
+            try d.end(base + @as(u32, @intCast(i)));
+        }
+        // a number tree is sorted by its keys
+        std.mem.sort(ParentEntry, d.parents.items, {}, struct {
+            fn less(_: void, a: ParentEntry, b: ParentEntry) bool {
+                return a.key < b.key;
+            }
+        }.less);
+        {
+            const w = d.begin();
+            try w.writeAll("<< /Nums [");
+            for (d.parents.items, 0..) |e, i| {
+                if (i > 0) try w.writeByte(' ');
+                try w.print("{d} ", .{e.key});
+                switch (e.value) {
+                    .mcids => |m| {
+                        try w.writeByte('[');
+                        for (m, 0..) |c, j| try w.print("{s}{d} 0 R", .{ if (j == 0) "" else " ", base + c });
+                        try w.writeByte(']');
+                    },
+                    .annot => |c| try w.print("{d} 0 R", .{base + c}),
+                }
+            }
+            try w.writeAll("] >>");
+            try d.end(tree_id);
+        }
+        const w = d.begin();
+        try w.print("<< /Type /StructTreeRoot /K {d} 0 R /ParentTree {d} 0 R /ParentTreeNextKey {d} >>", .{ base, tree_id, d.next_key });
+        try d.end(root_id);
+        return root_id;
+    }
+
     /// The tree of bookmarks; null without any.
     fn writeBookmarks(d: *Document) Error!?u32 {
         const list = d.bookmarks.items;
@@ -846,6 +1084,12 @@ pub const Page = struct {
     content: Writer.Allocating,
     links: std.ArrayList(u32) = .empty,
     clips: u32 = 0,
+    /// Tagged: the key of this page in the parent tree, the element of each
+    /// marked content of the page (its MCID is the index), and the artifact
+    /// being drawn, if any.
+    struct_key: u32 = 0,
+    mcids: std.ArrayList(u32) = .empty,
+    artifact: ?ArtifactKind = null,
 
     pub fn deinit(p: *Page) void {
         const d = p.doc;
@@ -854,8 +1098,10 @@ pub const Page = struct {
             d.gpa.free(b.title);
             _ = d.bookmarks.pop();
         };
+        if (d.opts.tagged and d.offsets.items[p.id - 1] == 0) d.dropPage(p.id);
         p.content.deinit();
         p.links.deinit(p.doc.gpa);
+        p.mcids.deinit(d.gpa);
         p.* = undefined;
     }
 
@@ -880,6 +1126,11 @@ pub const Page = struct {
         const f = &d.fonts.items[@backingInt(style.font)];
         var it = (try std.unicode.Utf8View.init(s)).iterator();
         if (s.len == 0) return;
+        if (d.unicodeText()) while (it.nextCodepoint()) |cp| {
+            if ((f.font.glyph(cp) orelse 0) == 0 or !unicodeAllowed(cp)) return error.UnmappedText;
+        };
+        it = (try std.unicode.Utf8View.init(s)).iterator();
+        const marked = try p.beginContent();
         f.named = true;
         const w = &p.content.writer;
         try writeColor(w, style.color, false);
@@ -906,6 +1157,94 @@ pub const Page = struct {
             try w.print("{x:0>4}", .{id});
         }
         try w.writeAll("> Tj ET\n");
+        try p.endContent(marked);
+    }
+
+    // ── tagged PDF ──────────────────────────────────────────────────────────
+
+    /// Opens a structure element (ISO 32000-1 14.8.4) as a child of the
+    /// innermost open one, the `Document` when none is; what is drawn until
+    /// the matching `tagClose` belongs to it, in the order it is drawn (the
+    /// reading order). Elements stay open across pages. Only for a document
+    /// with `Options.tagged`; every refusal leaves the document as it was.
+    ///
+    /// `BadTag`: `li` only in `l`, `lbl` and `lbody` in `li`, `tr` in `table`,
+    /// `th` and `td` in `tr`; `l`, `li`, `table` and `tr` hold nothing else,
+    /// nor can anything be drawn directly in them (`Untagged`); no element
+    /// opens inside an artifact. A `figure` needs `alt` (`MissingAlt`).
+    pub fn tagOpen(p: *Page, role: Role, tag: Tag) Error!void {
+        const d = p.doc;
+        if (!d.opts.tagged or p.artifact != null) return error.BadTag;
+        if (!std.unicode.utf8ValidateSlice(tag.alt) or !std.unicode.utf8ValidateSlice(tag.lang)) return error.InvalidUtf8;
+        if (tag.scope != null and role != .th and role != .td) return error.BadTag;
+        const parent = d.currentElem();
+        if (!childAllowed(d.elems.items[parent].role, role)) return error.BadTag;
+        if (role == .figure and tag.alt.len == 0) return error.MissingAlt;
+        try d.elems.ensureUnusedCapacity(d.gpa, 1);
+        try d.open_tags.ensureUnusedCapacity(d.gpa, 1);
+        try d.elems.items[parent].kids.ensureUnusedCapacity(d.gpa, 1);
+        const alt = try d.gpa.dupe(u8, tag.alt);
+        errdefer d.gpa.free(alt);
+        const lang = try d.gpa.dupe(u8, tag.lang);
+        const index: u32 = @intCast(d.elems.items.len);
+        d.elems.appendAssumeCapacity(.{ .role = role, .parent = parent, .alt = alt, .lang = lang, .scope = tag.scope });
+        d.elems.items[parent].kids.appendAssumeCapacity(.{ .elem = index });
+        d.open_tags.appendAssumeCapacity(index);
+    }
+
+    /// Closes the innermost open structure element (`BadTag` with none).
+    /// Elements still open when the document is finished close then.
+    pub fn tagClose(p: *Page) Error!void {
+        if (p.doc.open_tags.pop() == null) return error.BadTag;
+    }
+
+    /// What is drawn until `artifactClose` is not content but decoration (a
+    /// page number, a rule, a background): ISO 32000-1 14.8.2.2, marked as an
+    /// artifact so a screen reader skips it. It takes precedence over the open
+    /// elements. `BadTag` in an untagged document or inside an artifact.
+    pub fn artifactOpen(p: *Page, kind: ArtifactKind) Error!void {
+        if (!p.doc.opts.tagged or p.artifact != null) return error.BadTag;
+        p.artifact = kind;
+    }
+
+    /// Ends the artifact (`BadTag` with none). One still open when the page
+    /// ends ends with it.
+    pub fn artifactClose(p: *Page) Error!void {
+        if (p.artifact == null) return error.BadTag;
+        p.artifact = null;
+    }
+
+    /// Starts the marked-content sequence of one drawing call; true if `EMC`
+    /// must follow. Nothing in an untagged document. In a tagged one the call
+    /// is an artifact or content of the innermost element, which gets the
+    /// page's next MCID as a kid; elsewhere it is `Untagged`. Called after
+    /// the call's arguments are checked, before it changes anything.
+    fn beginContent(p: *Page) Error!bool {
+        const d = p.doc;
+        if (!d.opts.tagged) return false;
+        const w = &p.content.writer;
+        if (p.artifact) |kind| {
+            if (kind == .plain) try w.writeAll("/Artifact BMC ") else try w.print("/Artifact << /Type /{s} >> BDC ", .{artifactName(kind)});
+            return true;
+        }
+        const cur = d.currentElem();
+        const role = d.elems.items[cur].role orelse return error.Untagged;
+        switch (role) {
+            .l, .li, .table, .tr => return error.Untagged,
+            else => {},
+        }
+        const kids = &d.elems.items[cur].kids;
+        try kids.ensureUnusedCapacity(d.gpa, 1);
+        try p.mcids.ensureUnusedCapacity(d.gpa, 1);
+        const mcid: u32 = @intCast(p.mcids.items.len);
+        p.mcids.appendAssumeCapacity(cur);
+        kids.appendAssumeCapacity(.{ .mcr = .{ .page = p.id, .mcid = mcid } });
+        try w.print("/{s} << /MCID {d} >> BDC ", .{ roleName(role), mcid });
+        return true;
+    }
+
+    fn endContent(p: *Page, marked: bool) Error!void {
+        if (marked) try p.content.writer.writeAll("EMC\n");
     }
 
     /// A path of lines and curves, painted as `style` says (ISO 32000-1
@@ -915,6 +1254,7 @@ pub const Page = struct {
         try checkPath(segs);
         if (style.stroke) |s| try checkStroke(s);
         if (segs.len == 0 or (style.fill == null and style.stroke == null)) return;
+        const marked = try p.beginContent();
         const w = &p.content.writer;
         if (style.fill) |c| {
             try writeColor(w, c, false);
@@ -929,6 +1269,7 @@ pub const Page = struct {
             try w.print("f{s}\n", .{star});
         } else try w.writeAll("S\n");
         if (style.stroke) |s| if (s.dash != null) try w.writeAll("[] 0 d\n");
+        try p.endContent(marked);
     }
 
     /// What follows is drawn only inside the path (and inside those already
@@ -998,6 +1339,12 @@ pub const Page = struct {
     /// 32000-1 8.7.4.2, `sh`). Its coordinates are the page's, y down: the
     /// page is turned for the call.
     pub fn shade(p: *Page, id: ShadingId) Error!void {
+        const marked = try p.beginContent();
+        try p.shadeOps(id);
+        try p.endContent(marked);
+    }
+
+    fn shadeOps(p: *Page, id: ShadingId) Error!void {
         const w = &p.content.writer;
         try w.writeAll("q 1 0 0 -1 0 ");
         try writeNumbers(w, &.{p.size.h});
@@ -1007,17 +1354,20 @@ pub const Page = struct {
     /// The gradient inside the rectangle only.
     pub fn fillShading(p: *Page, r: Rect, id: ShadingId) Error!void {
         try checkRect(r);
+        const marked = try p.beginContent();
         const w = &p.content.writer;
         try w.writeAll("q ");
         try p.rectPath(r);
         try w.writeAll("W n ");
-        try p.shade(id);
+        try p.shadeOps(id);
         try w.writeAll("Q\n");
+        try p.endContent(marked);
     }
 
     pub fn line(p: *Page, x1: f64, y1: f64, x2: f64, y2: f64, stroke: Stroke) Error!void {
         try checkNumbers(&.{ x1, y1, x2, y2 });
         try checkStroke(stroke);
+        const marked = try p.beginContent();
         const w = &p.content.writer;
         try p.beginStroke(stroke);
         try writeNumbers(w, &.{ x1, p.size.h - y1 });
@@ -1025,16 +1375,19 @@ pub const Page = struct {
         try writeNumbers(w, &.{ x2, p.size.h - y2 });
         try w.writeAll("l S\n");
         if (stroke.dash != null) try w.writeAll("[] 0 d\n");
+        try p.endContent(marked);
     }
 
     /// The outline of a rectangle; half the stroke lies outside of it.
     pub fn strokeRect(p: *Page, r: Rect, stroke: Stroke) Error!void {
         try checkRect(r);
         try checkStroke(stroke);
+        const marked = try p.beginContent();
         try p.beginStroke(stroke);
         try p.rectPath(r);
         try p.content.writer.writeAll("S\n");
         if (stroke.dash != null) try p.content.writer.writeAll("[] 0 d\n");
+        try p.endContent(marked);
     }
 
     pub fn fillRect(p: *Page, r: Rect, color: Color) Error!void {
@@ -1046,19 +1399,23 @@ pub const Page = struct {
     pub fn fillRects(p: *Page, rects: []const Rect, color: Color) Error!void {
         if (rects.len == 0) return;
         for (rects) |r| try checkRect(r);
+        const marked = try p.beginContent();
         const w = &p.content.writer;
         try writeColor(w, color, false);
         try w.writeByte(' ');
         for (rects) |r| try p.rectPath(r);
         try w.writeAll("f\n");
+        try p.endContent(marked);
     }
 
     pub fn image(p: *Page, id: ImageId, r: Rect) Error!void {
         try checkRect(r);
+        const marked = try p.beginContent();
         const w = &p.content.writer;
         try w.writeAll("q ");
         try writeNumbers(w, &.{ r.w, 0, 0, r.h, r.x, p.size.h - r.y - r.h });
         try w.print("cm /I{d} Do Q\n", .{@backingInt(id)});
+        try p.endContent(marked);
     }
 
     /// What follows is drawn only inside the rectangle (and inside those
@@ -1082,12 +1439,31 @@ pub const Page = struct {
     pub fn link(p: *Page, r: Rect, uri: []const u8) Error!void {
         try checkRect(r);
         const d = p.doc;
+        // tagged: the annotation is a kid of the open `Link` element
+        var owner: u32 = 0;
+        if (d.opts.tagged) {
+            owner = d.openLink() orelse return error.Untagged;
+            try d.parents.ensureUnusedCapacity(d.gpa, 1);
+            try d.elems.items[owner].kids.ensureUnusedCapacity(d.gpa, 1);
+        }
         try p.links.ensureUnusedCapacity(d.gpa, 1);
         const id = try d.newId();
         const w = d.begin();
         try w.writeAll("<< /Type /Annot /Subtype /Link /F 4 /Border [0 0 0] /Rect [");
         try writeNumbers(w, &.{ r.x, p.size.h - r.y - r.h, r.x + r.w, p.size.h - r.y });
-        try w.writeAll("] /A << /S /URI /URI ");
+        try w.writeByte(']');
+        var key: u32 = 0;
+        if (d.opts.tagged) {
+            key = d.next_key;
+            d.next_key += 1;
+            try w.print(" /StructParent {d}", .{key});
+            const alt = d.elems.items[owner].alt;
+            if (alt.len > 0) {
+                try w.writeAll(" /Contents ");
+                try writeString(w, alt);
+            }
+        }
+        try w.writeAll(" /A << /S /URI /URI ");
         try w.writeByte('(');
         for (uri) |c| switch (c) {
             '(', ')', '\\' => try w.writeAll(&.{ '\\', c }),
@@ -1098,6 +1474,10 @@ pub const Page = struct {
         try w.writeAll(" >> >>");
         try d.end(id);
         p.links.appendAssumeCapacity(id);
+        if (d.opts.tagged) {
+            d.elems.items[owner].kids.appendAssumeCapacity(.{ .objr = .{ .page = p.id, .annot = id } });
+            d.parents.appendAssumeCapacity(.{ .key = key, .page = p.id, .value = .{ .annot = owner } });
+        }
     }
 
     /// A bookmark that goes to this height of the page. Level 0 is the
@@ -1114,13 +1494,24 @@ pub const Page = struct {
     pub fn end(p: *Page) Error!void {
         const d = p.doc;
         while (p.clips > 0) try p.popClip();
+        p.artifact = null;
         try d.pages.ensureUnusedCapacity(d.gpa, 1);
+        const has_content = p.mcids.items.len > 0;
+        if (has_content) {
+            try d.parents.ensureUnusedCapacity(d.gpa, 1);
+            const owned = try p.mcids.toOwnedSlice(d.gpa);
+            d.parents.appendAssumeCapacity(.{ .key = p.struct_key, .page = p.id, .value = .{ .mcids = owned } });
+        }
         const content_id = try d.newId();
         try d.writeStream(content_id, "", p.content.written(), .deflate);
         const w = d.begin();
         try w.print("<< /Type /Page /Parent {d} 0 R /MediaBox [0 0 ", .{id_pages});
         try writeNumbers(w, &.{ p.size.w, p.size.h });
         try w.print("] /Resources {d} 0 R /Contents {d} 0 R", .{ id_resources, content_id });
+        if (d.opts.tagged) {
+            if (has_content) try w.print(" /StructParents {d}", .{p.struct_key});
+            try w.writeAll(" /Tabs /S");
+        }
         if (p.links.items.len > 0) {
             try w.writeAll(" /Annots [");
             for (p.links.items) |id| try w.print("{d} 0 R ", .{id});
@@ -1179,6 +1570,66 @@ pub const Page = struct {
         }
     }
 };
+
+// ── tagged PDF ──────────────────────────────────────────────────────────────
+
+/// The structure type's name, ISO 32000-1 14.8.4.
+fn roleName(r: Role) []const u8 {
+    return switch (r) {
+        .sect => "Sect",
+        .h1 => "H1",
+        .h2 => "H2",
+        .h3 => "H3",
+        .h4 => "H4",
+        .h5 => "H5",
+        .h6 => "H6",
+        .p => "P",
+        .l => "L",
+        .li => "LI",
+        .lbl => "Lbl",
+        .lbody => "LBody",
+        .table => "Table",
+        .tr => "TR",
+        .th => "TH",
+        .td => "TD",
+        .figure => "Figure",
+        .link => "Link",
+        .span => "Span",
+    };
+}
+
+fn artifactName(k: ArtifactKind) []const u8 {
+    return switch (k) {
+        .plain => "",
+        .pagination => "Pagination",
+        .layout => "Layout",
+        .page => "Page",
+        .background => "Background",
+    };
+}
+
+/// Whether a ToUnicode map may name the character (ISO 19005-3 6.2.11.7.2
+/// forbids U+0000, U+FFFE and U+FFFF there).
+fn unicodeAllowed(cp: u21) bool {
+    return cp != 0 and cp != 0xfffe and cp != 0xffff;
+}
+
+/// Whether `child` may stand in `parent` (null: the `Document`): the
+/// structure of lists and tables (14.8.4.3, 14.8.4.4) is fixed, the rest free.
+fn childAllowed(parent: ?Role, child: Role) bool {
+    const needs: ?Role = switch (child) {
+        .li => .l,
+        .lbl, .lbody => .li,
+        .tr => .table,
+        .th, .td => .tr,
+        else => null,
+    };
+    if (needs) |n| return parent == n;
+    return switch (parent orelse return true) {
+        .l, .li, .table, .tr => false,
+        else => true,
+    };
+}
 
 // ── curves and gradients ────────────────────────────────────────────────────
 
@@ -1441,6 +1892,9 @@ fn checkProfile(p: []const u8) error{BadProfile}!void {
 
 fn checkPdfA(pa: PdfA, o: *const Options) Error!void {
     try checkProfile(pa.profile);
+    if ((pa.conformance == .a or pa.pdfua) and !o.tagged) return error.BadTag;
+    // (a language is needed by every tagged document, which `init` checks)
+    if (pa.pdfua and o.title.len == 0) return error.BadTag;
     if (!std.unicode.utf8ValidateSlice(pa.condition)) return error.InvalidUtf8;
     // the strings of `o` become XML text
     for ([_][]const u8{ o.title, o.author, o.subject, o.creator, o.language, pa.condition }) |s|
@@ -1467,7 +1921,21 @@ fn writeXmpProperty(w: *Writer, tag: []const u8, container: []const u8, s: []con
     try w.print("</{s}>\n", .{tag});
 }
 
-/// The packet: `pdfaid` part 3, conformance B (ISO 19005-3 6.6.4), the
+/// The extension schema that declares `pdfuaid:part`, as the PDF/UA-1
+/// specification (ISO 14289-1, 5) gives it.
+const pdfua_schema =
+    \\<rdf:li rdf:parseType="Resource">
+    \\ <pdfaSchema:schema>PDF/UA identification schema</pdfaSchema:schema>
+    \\ <pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>
+    \\ <pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>
+    \\ <pdfaSchema:property><rdf:Seq>
+    \\  <rdf:li rdf:parseType="Resource"><pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Indicates, which part of ISO 14289 standard is followed</pdfaProperty:description></rdf:li>
+    \\ </rdf:Seq></pdfaSchema:property>
+    \\</rdf:li>
+    \\
+;
+
+/// The packet: `pdfaid` part 3, its conformance level (ISO 19005-3 6.6.4), the
 /// document's information in `dc` and `xmp`, then the caller's schemas.
 fn writeXmpPacket(w: *Writer, o: *const Options, pa: PdfA) Error!void {
     try w.writeAll("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
@@ -1476,8 +1944,25 @@ fn writeXmpPacket(w: *Writer, o: *const Options, pa: PdfA) Error!void {
         \\ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
         \\  <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
         \\   <pdfaid:part>3</pdfaid:part>
-        \\   <pdfaid:conformance>B</pdfaid:conformance>
+        \\   <pdfaid:conformance>
+    );
+    try w.writeByte(switch (pa.conformance) {
+        .b => 'B',
+        .u => 'U',
+        .a => 'A',
+    });
+    try w.writeAll(
+        \\</pdfaid:conformance>
         \\  </rdf:Description>
+        \\
+    );
+    if (pa.pdfua) try w.writeAll(
+        \\  <rdf:Description rdf:about="" xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/">
+        \\   <pdfuaid:part>1</pdfuaid:part>
+        \\  </rdf:Description>
+        \\
+    );
+    try w.writeAll(
         \\  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
         \\
     );
@@ -1492,11 +1977,12 @@ fn writeXmpPacket(w: *Writer, o: *const Options, pa: PdfA) Error!void {
         try w.print("</{s}>\n", .{tag});
     };
     try w.writeAll("  </rdf:Description>\n");
-    if (pa.extension_schemas.len > 0) {
+    if (pa.extension_schemas.len > 0 or pa.pdfua) {
         try w.writeAll(
             \\  <rdf:Description rdf:about="" xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/" xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#" xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">
             \\   <pdfaExtension:schemas><rdf:Bag>
         );
+        if (pa.pdfua) try w.writeAll(pdfua_schema);
         try w.writeAll(pa.extension_schemas);
         try w.writeAll("</rdf:Bag></pdfaExtension:schemas>\n  </rdf:Description>\n");
     }
@@ -1629,11 +2115,13 @@ pub const test_hooks = if (@import("builtin").is_test) struct {
     pub const fragment = checkFragment;
     pub const profile = checkProfile;
     pub const xmpDate = writeXmpDate;
+    pub const unicodeOk = unicodeAllowed;
 } else struct {};
 
 test {
     _ = @import("tests.zig");
     _ = @import("pdfa_tests.zig");
     _ = @import("graphics_tests.zig");
+    _ = @import("tagged_tests.zig");
     _ = @import("fuzz_test.zig");
 }

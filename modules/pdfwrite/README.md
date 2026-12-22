@@ -1,7 +1,7 @@
 # pdfwrite
 
 **Writes PDF 1.7 documents.** Pages of text in embedded TrueType fonts, lines, rectangles, clipping,
-images, links, bookmarks and the document's information. The caller decides what stands where; the
+images, links, bookmarks, the document's information, PDF/A-3 and tagged PDF. The caller decides what stands where; the
 module writes it down, streaming, the same bytes for the same calls.
 
 - **Model after:** typst's `pdf-writer` and `krilla` (Rust). **Platform:** any. **Role:** codec.
@@ -43,6 +43,15 @@ any script can be searched and copied. A font whose licence bits forbid that is 
 output intent, the file specification and the `AF` array. A profile that is not RGB, markup that is
 not in order, a name that is taken: refused. The example does it with a third argument (a profile).
 
+**Tagged PDF and PDF/A-3 levels U and A** (screen readers, PDF/UA-1): `Options.tagged = true` with a
+`language`, then mark what is drawn: `page.tagOpen(.h1, .{})`, the text, `page.tagClose()`; `.figure` needs
+`.alt`; a link is `tagOpen(.link, .{ .alt = ... })` around its text and `page.link(...)`; decoration (rules,
+backgrounds, page numbers) goes between `artifactOpen(.pagination)` and `artifactClose()`. The reading order is
+the order drawn. Drawing that is neither inside an element nor an artifact is `error.Untagged`, and text with a
+character the font lacks is `error.UnmappedText`, because tagged and level U/A text must map to Unicode.
+`PdfA.conformance = .a` is 3a (needs `tagged`), `.u` is 3u, `PdfA.pdfua = true` also claims PDF/UA-1. The example
+makes one with `example font.ttf out.pdf srgb.icc a`.
+
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
 
 ## Verify
@@ -50,7 +59,7 @@ A runnable page with a table, a picture and links: [`example/main.zig`](example/
 ```
 scripts/modtest pdfwrite
 python3 modules/pdfwrite/tools/check.py <example binary> <font.ttf>   # qpdf, poppler, ghostscript
-python3 modules/pdfwrite/tools/verapdf_check.py <example binary> <font.ttf> src/testdata/srgb.icc <verapdf>   # PDF/A-3b
+python3 modules/pdfwrite/tools/verapdf_check.py <example binary> <font.ttf> src/testdata/srgb.icc <verapdf>   # PDF/A-3b, 3u, 3a, PDF/UA-1
 ```
 
 Provenance: original work of the zig-libs authors (MIT). typst's `pdf-writer` and `krilla` were
