@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1850/1936, 86 eq) · src 9960a19daacdba52
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1945/2034, 89 eq) · src 634ea64864463748
 
 **Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with the escapes of `E''` strings, after 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -48,16 +48,16 @@ Source License", API `NOASSERTION`): **documentation only, no source**, as for c
 | Zig | Zig | — | — | — | No evaluator of SQL or PostgreSQL expressions found (GitHub search 2026-12-22); only the libpg_query binding above. |
 
 **Where we are ahead** (from the pages read; nothing measured): **the server's own answers or a refusal**, checked against
-12,821 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
+15,504 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
 own semantics: `numeric` to 131,072 digits before the point with the server's display scale (DataFusion stops at 76
 digits), regular expressions as PostgreSQL's ARE with leftmost-longest matching (DataFusion: PCRE-like; DuckDB: RE2),
 `timestamptz` in the caller's IANA zone with the server's rules for skipped and doubled hours (DataFusion's
 `TIMESTAMPTZ` is not zone-aware by default), the server's order of evaluation, its errors as SQLSTATE-shaped errors, the
 text `pg_get_expr` prints read back. Against PGlite: native Zig with no JavaScript or WebAssembly runtime, and a rule
 compiled once and computed per record without a database session *(inferred: PGlite's per-query cost not measured)*. ·
-**Where we are behind** (the open Backlog items G2–G4, G6, G7; G1, G5 and the S–M part of G2 done 2026-12-22):
+**Where we are behind** (the open Backlog items G2, G3, G6, G7; G1, G4, G5 and the S–M part of G2 done 2026-12-22):
 exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `log`), formatting (`to_char`, `to_date`, `to_number`),
-constructors (`make_date` …), JSON and arrays. **Where we stay out
+JSON and arrays. **Where we stay out
 on purpose:** floats, volatile functions, locale-dependent formatting, other engines' dialects, embedding the server
 (the end of "What is deliberately not done").
 
@@ -249,6 +249,17 @@ rule the client cannot compute is simply not checked early.
   `NegativeLength` (22011); a start plus length past `integer`, `factorial` below 0 or above 32177, `gcd`/`lcm` and
   `width_bucket`'s `count + 1` past the type are `OutOfRange` (22003); `div` by zero is `DivisionByZero` (22012).
   `VARIADIC` is refused.
+- **Constructors and parts (G4):** `make_date` (a negative year is BC, year 0 is 22008, the range of a date),
+  `make_time`, `make_timestamp`, `make_timestamptz` and `make_interval` take `int4` arguments and a `secs` that is
+  `double precision` (an integer, a number, a literal or `x::double precision`; computed as a double and rounded to
+  a microsecond, NaN and infinity are refused), by position or as `name => value` / `name := value` (positional
+  first; `make_interval` fills what is left out with 0, the node always has seven arguments). Strict: the seconds
+  are converted before a null is looked at, as the server converts them, and the date is read before the time of
+  day. `make_timestamptz` reads the zone as `AT TIME ZONE` does and the session's when there is none. `date_bin`
+  checks a month stride (`Unsupported`, 0A000), then the stride's width and a width of zero or less (`OutOfRange`,
+  22008), then the difference; the bin is rounded towards minus infinity. `date_add`/`date_subtract` count the
+  months and days in the zone (the third argument or the session's). `isfinite` is true of every value, since
+  `infinity` is not a value this module reads.
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -269,7 +280,7 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 12,821 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 15,504 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
@@ -317,6 +328,21 @@ alone (42883), `to_hex` and `gcd`/`lcm` of `smallint`s only (42725, ambiguous); 
 of `width_bucket`'s quotient and the other edges it asked for (Verification). The committed file holds 12,821
 answers. NUL and U+10FFFF (`chr`, `ascii`, `reverse`, `octet_length`, `lpad`, `translate`) are unit tests.
 
+With the constructors and parts (Backlog G4), 2026-12-22, against 17.12: about 400 hand-picked expressions over every
+row (the year 0 and the BC years of `make_date`, its range from 4714-11-24 BC to 5874897-12-31 and the leap years
+of the proleptic calendar; the seconds of `make_time` and `make_timestamp` as a `double precision` rounded to a
+microsecond, 60 seconds and 24:00:00; `make_timestamptz` with the session's zone and a zone given, an invalid date
+before a bad zone; `make_interval` positional and named with `=>` and `:=`, its `int4` arguments, the overflow of
+every product and sum, NaN and infinite seconds; `date_bin` with a month stride (0A000), a stride of zero or less
+(22008, not 22023), an overflowing stride or difference, a source before the origin, dates and mixed
+`timestamp`/`timestamptz`; `isfinite` of every type, a `time` as an interval, an ambiguous literal (42725);
+`date_add`/`date_subtract` across a change of summer time and with a zone argument; the calls the server refuses by
+their names or their number) and the functions in the random grammar. The first run found 61 differences: a stride of
+zero or less is 22008, `:=` names an argument, `'1.5'::double precision` is a number, and a literal of the grammar
+folded by the planner inside an unreachable `CASE` arm must be marked as one. The committed file holds 15,504
+answers. Compared, not committed, the same day: seed 11 in Europe/Prague and seed 14 in Australia/Lord_Howe, 3,000
+expressions each (20,264 and 20,273 vectors), no difference.
+
 **Anchor grade:** class B · oracle EXTERNAL
 
 ## Verification
@@ -348,6 +374,13 @@ of integers and numerics, `width_bucket` in both forms with ascending, descendin
 list has their names, `placing`, `for` and `variadic`. Label `funcs` must be reached. Driver verdict on the final
 code: 8 jobs x 20,000 runs, clean, 2.3 to 4.5 s per job (ReleaseSafe), about 2,550 expressions with the new functions
 per job. Time and memory are bounded by `max_built_text` and `max_factorial`.
+
+**Fuzz 2026-12-22 (constructors and parts).** The grammar also builds `make_date`, `make_time`, `make_timestamp`,
+`make_timestamptz` (with and without a zone), `make_interval` (positional, and named with `=>`), `date_bin`,
+`isfinite`, `date_add` and `date_subtract` over integers, seconds as `double precision`, dates and zones; the token
+list has their names, `=>`, `secs` and `year`. Label `constructors` must be reached. Driver verdict on the final
+code: 8 jobs x 20,000 runs, clean, 3 to 4 s per job (ReleaseSafe), about 2,900 to 3,050 expressions with the new
+functions per job.
 
 **Delta mutation 2026-12-21 (`BETWEEN SYMMETRIC`, 18 mutants, 16 killed, 2 equivalent, 0 open).** One mutant per
 comparison operator, per `AND`/`OR` of the expansion, per bound read and for the keyword. Three survived the first
@@ -443,6 +476,15 @@ narrow their checked byte counts to `usize` (32-bit and wasm32 targets did not c
 `PGEXPR_VECTORS` on POSIX only; no condition or arithmetic the mutants covered changed. Two refusals of a four-byte fill
 at the int4 maximum were added to the `max_built_text` test.
 
+**Delta mutation 2026-12-22 (constructors and parts: `make_*`, `date_bin`, `isfinite`, `date_add`/`date_subtract`, the
+named arguments; 98 mutants, 95 killed, 3 equivalent, 0 open).** First pass 90 of 94 killed in `datetime.zig`,
+`eval.zig` and `parse.zig` (the four ids that were no mutant are not counted), 4 survivors. One was killed by a new
+test (answers of this module's own refusals): a typed literal whose text is `=>` or `:=` after a name (`make_date(date
+'=>', 1, 1)`) is no named argument. The ids past 98 were run afterwards, all killed. Equivalent: the month bounds of
+`makeDay` (`datefmt.daysInMonth` is 0 for a month outside 1 to 12, so the day test refuses the same; the guard only
+has to keep a negative month from the cast), and the identifier test of `nameAhead` (a token that is no identifier
+is read past and put back, the same positional path).
+
 ## What is deliberately not done
 
 - **Floats, `money`:** their text depends on settings, or their arithmetic on the platform.
@@ -495,9 +537,11 @@ or more), each with the server's vectors like everything here.
 - **G3 — formatting** (DataFusion `to_char`, `to_date`, `to_timestamp`; PostgreSQL "Data Type Formatting
   Functions"): `to_char` of numbers and of the temporal types, `to_date`, `to_timestamp(text, text)`, `to_number`,
   with the template patterns of `formatting.c` that do not read the locale. L.
-- **G4 — constructors and parts** (DataFusion `make_date`, `make_time`, `date_bin`; PostgreSQL "Date/Time Functions"):
+- ~~**G4 — constructors and parts** (DataFusion `make_date`, `make_time`, `date_bin`; PostgreSQL "Date/Time Functions"):
   `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `make_interval`, `date_bin`, `isfinite`, `date_add` /
-  `date_subtract` (PostgreSQL 16). M.
+  `date_subtract` (PostgreSQL 16). M.~~ — done 2026-12-22. Left out on purpose: the value `infinity` (no `infinity`
+  literal is read, so `isfinite` is true of every value), a `NaN` or infinite `secs`, and a zone that is an
+  abbreviation or a POSIX string.
 - ~~**G5 — `num_nulls`, `num_nonnulls`** (PostgreSQL "Comparison Functions"; not in DataFusion): the usual form of "exactly
   one of these columns" in a CHECK (*inferred: no corpus of constraints was counted*). S.~~ — done 2026-12-22.
 - **G6 — JSON in a rule** (CockroachDB and PostgreSQL; not in DataFusion's scalar list): `IS JSON [OBJECT …]`

@@ -153,6 +153,12 @@ pub const Parser = struct {
                 } };
             },
             ':' => {
+                // `name := value`, the old spelling of `name => value`
+                if (std.mem.startsWith(u8, s[at..], ":=")) {
+                    p.pos += 2;
+                    p.tok = .{ .kind = .op, .text = ":=", .at = at };
+                    return;
+                }
                 if (!std.mem.startsWith(u8, s[at..], "::")) return p.fail(error.Syntax, "a single colon");
                 p.pos += 2;
                 p.tok = .{ .kind = .typecast, .text = "::", .at = at };
@@ -1173,8 +1179,10 @@ pub const Parser = struct {
 
     fn castNode(p: *Parser, n: *const Node, ty: TypeName) Error!*const Node {
         if (ty.mod == .float8) {
-            if (n.unknown or !n.type.isNumber()) return p.fail(error.Unsupported, "a double precision value");
-            return p.node(.other, .{ .cast = .{ .arg = n, .mod = .float8 } });
+            // a literal is read as a number here, which gives the same double (NaN and infinity are not read)
+            const num = if (n.unknown) try p.coerce(n, .numeric) else n;
+            if (!num.type.isNumber()) return p.fail(error.Unsupported, "a double precision value");
+            return p.node(.other, .{ .cast = .{ .arg = num, .mod = .float8 } });
         }
         const from = n.type;
         const to = ty.type;
@@ -1336,7 +1344,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1348,6 +1356,7 @@ pub const Parser = struct {
             .position => return p.position(),
             .substring => return p.substring(),
             .overlay => return p.overlay(),
+            .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => return p.makeCall(f),
             else => {},
         }
         if (p.tok.kind == .op and std.mem.eql(u8, p.tok.text, "*")) return p.fail(error.Syntax, "");
@@ -1654,8 +1663,118 @@ pub const Parser = struct {
                     return p.fail(if (a.unknown or a.type == .other) error.Unsupported else error.TypeMismatch, "WIDTH_BUCKET of double precision takes integers or numbers cast to it");
                 return p.callNode(.int4, .width_bucket, args);
             },
+            .date_bin => {
+                try p.count(args, 3, 3);
+                args[0] = try p.coerce(args[0], .interval);
+                for (args[1..]) |a| if (!a.unknown and !a.type.isPoint())
+                    return p.fail(if (a.type == .other) error.Unsupported else error.TypeMismatch, "DATE_BIN takes timestamps");
+                // two literals, or two dates, are two timestamptz to the server, the type it prefers
+                var t: Type = if (args[1].unknown and args[2].unknown) .timestamptz else try p.common(args[1..3]);
+                if (t == .date) t = .timestamptz;
+                for (args[1..]) |*a| a.* = try p.coerce(a.*, t);
+                return p.callNode(t, .date_bin, args);
+            },
+            .isfinite => {
+                try p.count(args, 1, 1);
+                // a literal fits the four types, the server's 42725: it is typed text here, which is no match either
+                if (args[0].type == .time) args[0] = try p.coerce(args[0], .interval);
+                if (!args[0].type.isPoint() and args[0].type != .interval)
+                    return p.fail(if (args[0].type == .other) error.Unsupported else error.TypeMismatch, "ISFINITE takes a date, a timestamp or an interval");
+                return p.callNode(.bool, .isfinite, args);
+            },
+            .date_add, .date_subtract => {
+                try p.count(args, 2, 3);
+                args[0] = try p.coerce(args[0], .timestamptz);
+                args[1] = try p.coerce(args[1], .interval);
+                if (args.len > 2) args[2] = try p.coerce(args[2], .text);
+                return p.callNode(.timestamptz, if (f == .date_add) .date_add else .date_subtract, args);
+            },
+            .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
             .trim, .extract, .position, .substring, .overlay => unreachable,
         }
+    }
+
+    /// `make_date` … `make_interval`: positional arguments, then `name => value` ones
+    /// (the server's own order of the two); `make_interval` fills the arguments it
+    /// is not given with 0, so that the call always has its seven.
+    fn makeCall(p: *Parser, f: Called) Error!*const Node {
+        const names: []const []const u8 = switch (f) {
+            .make_date => &.{ "year", "month", "day" },
+            .make_time => &.{ "hour", "min", "sec" },
+            .make_timestamp, .make_timestamptz => &.{ "year", "month", "mday", "hour", "min", "sec", "timezone" },
+            else => &.{ "years", "months", "weeks", "days", "hours", "mins", "secs" },
+        };
+        var slots: [7]?*const Node = @splat(null);
+        var positional: usize = 0;
+        var named = false;
+        if (p.tok.kind != .rparen) while (true) {
+            if (try p.nameAhead()) {
+                const at = for (names, 0..) |n, i| {
+                    if (std.mem.eql(u8, n, p.tok.text)) break i;
+                } else return p.fail(error.TypeMismatch, "no argument of that name");
+                try p.next();
+                try p.next();
+                if (slots[at] != null) return p.fail(error.Syntax, "an argument given twice");
+                slots[at] = try p.expr(Prec.none);
+                named = true;
+            } else {
+                if (named) return p.fail(error.Syntax, "a positional argument after a named one");
+                if (positional == names.len) return p.fail(error.TypeMismatch, "the number of arguments");
+                slots[positional] = try p.expr(Prec.none);
+                positional += 1;
+            }
+            if (p.tok.kind != .comma) break;
+            try p.next();
+        };
+        try p.need(.rparen);
+        const wanted: usize = switch (f) {
+            .make_date, .make_time => 3,
+            .make_timestamp, .make_timestamptz => 6,
+            else => 0,
+        };
+        for (slots[0..wanted]) |s| if (s == null) return p.fail(error.TypeMismatch, "an argument is missing");
+        // the time zone of `make_timestamptz` is the one that may stay out; no other has a seventh
+        if (f == .make_timestamp and slots[6] != null) return p.fail(error.TypeMismatch, "the number of arguments");
+        var out: std.ArrayList(*const Node) = .empty;
+        for (slots[0..names.len], 0..) |s, i| {
+            if (i >= wanted and wanted != 0 and s == null) continue;
+            const n = s orelse try p.node(.int4, .{ .constant = .{ .int = 0 } });
+            const is_sec = (f == .make_time and i == 2) or ((f == .make_timestamp or f == .make_timestamptz) and i == 5) or (f == .make_interval and i == 6);
+            try out.append(p.arena, if (is_sec) try p.secsArg(n) else if (f == .make_timestamptz and i == 6) try p.coerce(n, .text) else try p.coerce(n, .int4));
+        }
+        return p.callNode(switch (f) {
+            .make_date => .date,
+            .make_time => .time,
+            .make_timestamp => .timestamp,
+            .make_timestamptz => .timestamptz,
+            else => .interval,
+        }, switch (f) {
+            .make_date => .make_date,
+            .make_time => .make_time,
+            .make_timestamp => .make_timestamp,
+            .make_timestamptz => .make_timestamptz,
+            else => .make_interval,
+        }, out.items);
+    }
+
+    /// Whether the identifier at the token is followed by `=>` or `:=`; the lexer stays where it was.
+    fn nameAhead(p: *Parser) Error!bool {
+        if (p.tok.kind != .ident) return false;
+        const pos = p.pos;
+        const tok = p.tok;
+        try p.next();
+        const named = p.tok.kind == .op and (std.mem.eql(u8, p.tok.text, "=>") or std.mem.eql(u8, p.tok.text, ":="));
+        p.pos = pos;
+        p.tok = tok;
+        return named;
+    }
+
+    /// A `double precision` argument: an integer, a number or one cast to it; a literal is a number.
+    fn secsArg(p: *Parser, n: *const Node) Error!*const Node {
+        if (isFloat8(n)) return n;
+        if (n.unknown) return p.coerce(n, .numeric);
+        if (!n.type.isNumber()) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "a number is expected");
+        return n;
     }
 
     /// `timezone(zone, v)` and `v AT TIME ZONE zone`: a timestamp read in the zone

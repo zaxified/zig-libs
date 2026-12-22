@@ -602,13 +602,78 @@ pub fn timestampAdd(t: i64, i: Interval) Error!i64 {
 
 /// In `zone`'s calendar: months, then days, each step read back in the zone.
 pub fn timestamptzAdd(t: i64, i: Interval, zone: ?*const Zone) Error!i64 {
+    if (i.months == 0 and i.days == 0) return timestamptzAddIn(t, i, .{ .fixed = 0 });
+    return timestamptzAddIn(t, i, .{ .zone = zone orelse return error.NeedsZone });
+}
+
+/// `timestamptzAdd` in a zone a text or an interval named (`date_add` with a zone).
+pub fn timestamptzAddIn(t: i64, i: Interval, w: Where) Error!i64 {
     var r = t;
-    if (i.months != 0 or i.days != 0) {
-        const z = zone orelse return error.NeedsZone;
-        if (i.months != 0) r = try toUtc(try calendar(toLocal(r, z), i.months, 0), z);
-        if (i.days != 0) r = try toUtc(try calendar(toLocal(r, z), 0, i.days), z);
-    }
+    if (i.months != 0) r = try whereToUtc(w, try calendar(try whereToLocalRaw(w, r), i.months, 0));
+    if (i.days != 0) r = try whereToUtc(w, try calendar(try whereToLocalRaw(w, r), 0, i.days));
     return inRange(try add64(r, i.micros));
+}
+
+/// The wall clock of `utc` in `w`, which may lie past the range of a timestamp.
+fn whereToLocalRaw(w: Where, utc: i64) Error!i64 {
+    return add64(utc, whereOffset(w, utc));
+}
+
+/// `date_bin(stride, source, origin)` (`timestamp_bin`): the start of the bin of
+/// `stride` (days and time, never months) that holds `source`, the bins laid
+/// out from `origin`. Both are finite here.
+pub fn bin(stride: Interval, source: i64, origin: i64) Error!i64 {
+    // 0A000
+    if (stride.months != 0) return error.Unsupported;
+    const width = add64(try mul64(stride.days, usecs_per_day), stride.micros) catch return error.OutOfRange;
+    // 22008 as well, not 22023
+    if (width <= 0) return error.OutOfRange;
+    const diff = std.math.sub(i64, source, origin) catch return error.OutOfRange;
+    const modulo = @rem(diff, width);
+    var r = origin + (diff - modulo);
+    // towards -infinity: this step may leave the range
+    if (modulo < 0) r = inRange(std.math.sub(i64, r, width) catch return error.OutOfRange) catch return error.OutOfRange;
+    return r;
+}
+
+/// `make_interval` of its seven arguments; `secs` is the double precision one.
+pub fn makeInterval(years: i32, months: i32, weeks: i32, days: i32, hours: i32, mins: i32, secs: f64) Error!Interval {
+    // NaN and infinity fail the range test below as well
+    const m = std.math.add(i32, std.math.mul(i32, years, 12) catch return error.OutOfRange, months) catch return error.OutOfRange;
+    const d = std.math.add(i32, std.math.mul(i32, weeks, 7) catch return error.OutOfRange, days) catch return error.OutOfRange;
+    const us = rint(secs * usecs_per_sec);
+    if (!(us >= -9223372036854775808.0 and us < 9223372036854775808.0)) return error.OutOfRange;
+    const whole = @as(i64, hours) * 3_600 * usecs_per_sec + @as(i64, mins) * 60 * usecs_per_sec;
+    return .{ .months = m, .days = d, .micros = try add64(whole, @intFromFloat(us)) };
+}
+
+/// The microseconds of a time of day from `make_time`'s fields, and whether
+/// they are one (`float_time_overflows`): 24:00:00 and a `sec` of 60 are.
+pub fn makeTime(hour: i32, min: i32, sec: f64) Error!i64 {
+    if (hour < 0 or hour > 24 or min < 0 or min >= 60) return error.OutOfRange;
+    const us = rint(sec * usecs_per_sec);
+    if (!(us >= 0 and us <= 60 * usecs_per_sec)) return error.OutOfRange;
+    const frac: i64 = @intFromFloat(us);
+    if (hour == 24 and (min > 0 or frac > 0)) return error.OutOfRange;
+    return (@as(i64, hour) * 60 + min) * 60 * usecs_per_sec + frac;
+}
+
+/// `make_date`'s day (since 1970) from the year as a person says it (negative is BC).
+pub fn makeDay(year: i32, month: i32, mday: i32) Error!i64 {
+    if (year == 0) return error.OutOfRange;
+    const y: i32 = if (year < 0) year + 1 else year;
+    if (month < 1 or month > 12) return error.OutOfRange;
+    if (mday < 1 or mday > datefmt.daysInMonth(y, @intCast(month))) return error.OutOfRange;
+    const day = datefmt.ymdToEpochDay(y, @intCast(month), @intCast(mday));
+    if (day < datefmt.ymdToEpochDay(-4713, 11, 24) or day > datefmt.ymdToEpochDay(5874897, 12, 31)) return error.OutOfRange;
+    return day;
+}
+
+/// `make_timestamp` from the day and the time of day.
+pub fn makeTimestamp(day: i64, time_of_day: i64) Error!i64 {
+    const days = day - epoch_day;
+    const r = add64(try mul64(days, usecs_per_day), time_of_day) catch return error.OutOfRange;
+    return inRange(r);
 }
 
 pub fn negate(i: Interval) Error!Interval {
@@ -697,7 +762,7 @@ fn fitsI32(x: f64) bool {
 }
 
 /// C's `rint` in the default mode: to the nearest, a half to even.
-fn rint(x: f64) f64 {
+pub fn rint(x: f64) f64 {
     const r = @round(x);
     return if (@abs(x - @trunc(x)) == 0.5) 2 * @round(x / 2) else r;
 }
