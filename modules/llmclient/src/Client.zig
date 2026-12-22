@@ -109,7 +109,9 @@ pub const Error = error{
     /// A caller-supplied argument that cannot go on the wire as given: a
     /// batch or file id, a pagination cursor, a `custom_id`, a file name
     /// or MIME type with a control byte, a `limit` outside 1..1000, an empty
-    /// list of batch requests. Refused before a byte is sent.
+    /// list of batch requests, a request nested deeper than
+    /// `max_json_depth` / `max_block_depth`. Refused before a byte is
+    /// sent.
     InvalidArgument,
 };
 
@@ -231,6 +233,13 @@ fn mapHttpError(err: http.Client.Error) Error {
     };
 }
 
+fn mapStringifyError(err: types.StringifyError) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => error.InvalidArgument,
+    };
+}
+
 /// `http.RequestOptions` for both entry points: the key rides on every
 /// request, so a redirect is never followed (A1 F1). `http.Client` strips
 /// `Authorization`/`Cookie` on a cross-origin hop but not `x-api-key` —
@@ -244,6 +253,13 @@ fn requestOptions(hdrs: []const http.Header, body: ?[]const u8) http.Client.Requ
 
 fn readDeadline(c: *const Client) ?std.Io.Clock.Timestamp {
     return @import("deadline").fromMillis(c.http_client.io, c.read_timeout_ms);
+}
+
+/// Whether `deadline` has passed. Reads that complete at once never give the
+/// deadline race a chance to fire.
+fn expired(io: std.Io, deadline: ?std.Io.Clock.Timestamp) bool {
+    const d = deadline orelse return false;
+    return std.Io.Clock.awake.now(io).nanoseconds >= d.raw.nanoseconds;
 }
 
 /// `readAllAlloc` as a plain function, so `runBounded` can race it.
@@ -270,6 +286,20 @@ const BoundedAllocator = struct {
     limit: usize,
     used: usize = 0,
     exceeded: bool = false,
+
+    /// The state lives in `arena`: a parsed `std.json.Array` keeps the
+    /// allocator, so it must live as long as the parsed value.
+    fn create(arena: std.mem.Allocator, limit: usize) error{OutOfMemory}!*BoundedAllocator {
+        const self = try arena.create(BoundedAllocator);
+        self.* = .{ .child = arena, .limit = limit };
+        return self;
+    }
+
+    /// The parse is over: what the caller appends to the result is not the
+    /// peer's doing.
+    fn lift(self: *BoundedAllocator) void {
+        self.limit = std.math.maxInt(usize);
+    }
 
     fn allocator(self: *BoundedAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
@@ -348,7 +378,7 @@ pub fn createWith(c: *Client, gpa: std.mem.Allocator, req: MessageRequest, opts:
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const body = types.stringifyAlloc(a, non_stream) catch return error.OutOfMemory;
+    const body = types.stringifyAlloc(a, non_stream) catch |err| return mapStringifyError(err);
     const resp_body = try c.sendBuffered(a, .post, messages_path, body, .{ .betas = opts.betas });
 
     // The parse, under `max_parsed_bytes` (A1 F5): the wire cap bounds
@@ -372,7 +402,7 @@ pub fn countTokensWith(c: *Client, gpa: std.mem.Allocator, req: CountTokensReque
     defer arena.deinit();
     const a = arena.allocator();
 
-    const body = types.stringifyCountTokensAlloc(a, req) catch return error.OutOfMemory;
+    const body = types.stringifyCountTokensAlloc(a, req) catch |err| return mapStringifyError(err);
     const resp_body = try c.sendBuffered(a, .post, count_tokens_path, body, .{ .betas = opts.betas });
     return c.parseBounded(a, TokenCount, response.parseTokenCount, resp_body);
 }
@@ -386,11 +416,13 @@ fn parseBounded(
     comptime parse: fn (std.mem.Allocator, []const u8) response.ParseError!T,
     body: []const u8,
 ) Error!T {
-    var bounded: BoundedAllocator = .{ .child = a, .limit = c.max_parsed_bytes };
-    return parse(bounded.allocator(), body) catch |err| switch (err) {
+    const bounded = try BoundedAllocator.create(a, c.max_parsed_bytes);
+    const value = parse(bounded.allocator(), body) catch |err| switch (err) {
         error.OutOfMemory => return if (bounded.exceeded) error.ResponseTooLarge else error.OutOfMemory,
         error.MalformedResponse => return error.MalformedResponse,
     };
+    bounded.lift();
+    return value;
 }
 
 /// One buffered request to `base_url ++ path_and_query`: the response body,
@@ -517,7 +549,7 @@ pub fn createBatch(c: *Client, gpa: std.mem.Allocator, requests: []const types.B
     for (requests) |r| if (!validId(r.custom_id, 64)) return error.InvalidArgument;
     var build = std.heap.ArenaAllocator.init(gpa);
     defer build.deinit();
-    const body = types.stringifyBatchAlloc(build.allocator(), requests) catch return error.OutOfMemory;
+    const body = types.stringifyBatchAlloc(build.allocator(), requests) catch |err| return mapStringifyError(err);
     return c.callParsed(gpa, MessageBatch, batch.parseBatch, .post, batches_path, body, .{});
 }
 
@@ -643,11 +675,13 @@ pub const ResultIterator = struct {
     /// connection is no longer usable.
     pub fn next(it: *ResultIterator) Error!?BatchResultItem {
         _ = it.arena.reset(.retain_capacity);
+        // One deadline for the whole call: a peer sending blank lines or
+        // events without data does not renew it.
+        const deadline: ?std.Io.Clock.Timestamp = if (it.read_deadline_ms == 0) null else blk: {
+            const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(it.read_deadline_ms), .clock = .awake } };
+            break :blk t.toTimestamp(it.io);
+        };
         while (true) {
-            const deadline: ?std.Io.Clock.Timestamp = if (it.read_deadline_ms == 0) null else blk: {
-                const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(it.read_deadline_ms), .clock = .awake } };
-                break :blk t.toTimestamp(it.io);
-            };
             const got = runBounded(it.io, deadline, readLine, .{it}) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => it.readLine() catch |e| return it.mapLineError(e),
                 error.Timeout => return error.Timeout,
@@ -656,10 +690,13 @@ pub const ResultIterator = struct {
             };
             if (!got) return null;
             const text = std.mem.trim(u8, it.line.written(), " \t\r");
-            if (text.len == 0) continue;
+            if (text.len == 0) {
+                if (expired(it.io, deadline)) return error.Timeout;
+                continue;
+            }
             const a = it.arena.allocator();
-            var bounded: BoundedAllocator = .{ .child = a, .limit = it.max_parsed_bytes };
-            return batch.parseResultLine(bounded.allocator(), text) catch |err| switch (err) {
+            const bounded = try BoundedAllocator.create(a, it.max_parsed_bytes);
+            const item = batch.parseResultLine(bounded.allocator(), text) catch |err| switch (err) {
                 error.OutOfMemory => {
                     if (!bounded.exceeded) return error.OutOfMemory;
                     _ = it.arena.reset(.free_all);
@@ -667,6 +704,8 @@ pub const ResultIterator = struct {
                 },
                 error.MalformedResponse => return error.MalformedResponse,
             };
+            bounded.lift();
+            return item;
         }
     }
 
@@ -782,7 +821,7 @@ pub fn streamWith(c: *Client, gpa: std.mem.Allocator, req: MessageRequest, opts:
 
     var build_arena = std.heap.ArenaAllocator.init(gpa);
     defer build_arena.deinit();
-    const body = types.stringifyAlloc(build_arena.allocator(), streaming) catch return error.OutOfMemory;
+    const body = types.stringifyAlloc(build_arena.allocator(), streaming) catch |err| return mapStringifyError(err);
 
     var url_buf: [512]u8 = undefined;
     const url = try messagesUrl(c.base_url, &url_buf);
@@ -885,11 +924,13 @@ pub const EventIterator = struct {
     /// only thing left to call.
     pub fn next(it: *EventIterator) Error!?StreamEvent {
         _ = it.arena.reset(.retain_capacity);
+        // One deadline for the whole call: a peer sending blank lines or
+        // events without data does not renew it.
+        const deadline: ?std.Io.Clock.Timestamp = if (it.read_deadline_ms == 0) null else blk: {
+            const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(it.read_deadline_ms), .clock = .awake } };
+            break :blk t.toTimestamp(it.io);
+        };
         while (true) {
-            const deadline: ?std.Io.Clock.Timestamp = if (it.read_deadline_ms == 0) null else blk: {
-                const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(it.read_deadline_ms), .clock = .awake } };
-                break :blk t.toTimestamp(it.io);
-            };
             const raw = runBounded(it.io, deadline, parserNext, .{&it.parser}) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => it.parser.next() catch |e| return it.mapParserError(e),
                 error.Timeout => return error.Timeout,
@@ -897,7 +938,10 @@ pub const EventIterator = struct {
                 else => |e| return it.mapParserError(e),
             };
             const ev = raw orelse return null;
-            if (ev.data.len == 0) continue;
+            if (ev.data.len == 0) {
+                if (expired(it.io, deadline)) return error.Timeout;
+                continue;
+            }
             // The parse, under `max_parsed_bytes` (A1 F5), on this event's
             // slice of the arena; the arena's own capacity is what
             // `reset(.retain_capacity)` keeps, and it is bounded by the same
@@ -905,7 +949,7 @@ pub const EventIterator = struct {
             // caller that keeps the iterator around after the error does
             // not keep the peer's bytes with it (A1 F15).
             const a = it.arena.allocator();
-            var bounded: BoundedAllocator = .{ .child = a, .limit = it.max_parsed_bytes };
+            const bounded = try BoundedAllocator.create(a, it.max_parsed_bytes);
             const parsed = response.parseStreamEvent(bounded.allocator(), ev.data) catch |err| switch (err) {
                 error.OutOfMemory => {
                     if (!bounded.exceeded) return error.OutOfMemory;
@@ -925,6 +969,7 @@ pub const EventIterator = struct {
                 if (!std.mem.eql(u8, name, @tagName(std.meta.activeTag(parsed))))
                     return error.MalformedResponse;
             }
+            bounded.lift();
             return parsed;
         }
     }
@@ -1195,6 +1240,8 @@ const Script = union(enum) {
     status: struct { code: u16, body: []const u8 },
     /// A 200 head declaring 5 body bytes, then silence until `stop` (at most 2 s).
     stall,
+    /// A 200 head declaring a long body, then `text` every 20 ms for 100 ticks or until `stop`.
+    drip_text: []const u8,
 };
 
 const FakePeer = struct {
@@ -1344,6 +1391,16 @@ const FakePeer = struct {
                 .blob => |body| {
                     w.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch break :script;
                     w.flush() catch break :script;
+                },
+                .drip_text => |text| {
+                    w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1000000\r\n\r\n") catch break :script;
+                    w.flush() catch break :script;
+                    var ticks: usize = 0;
+                    while (p.stop.load(.acquire) == 0 and ticks < 100) : (ticks += 1) {
+                        w.writeAll(text) catch break :script;
+                        w.flush() catch break :script;
+                        p.io.sleep(.fromMilliseconds(20), .awake) catch break :script;
+                    }
                 },
                 .stall => {
                     w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") catch break :script;
@@ -2545,4 +2602,131 @@ test "iterators: an allocation failure that is not a bound hit stays OutOfMemory
         }
     }
     try testing.expect(saw_oom_results);
+}
+
+test "EventIterator.next: events without data do not renew read_timeout_ms" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{.{ .drip_text = "data:\n\n" }});
+    defer lb.finish();
+    var c = try lb.client();
+    c.read_timeout_ms = 400;
+    var it = try c.stream(testing.allocator, canned_request);
+    defer it.deinit();
+    try testing.expectError(error.Timeout, it.next());
+}
+
+test "ResultIterator.next: blank lines do not renew read_timeout_ms" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{.{ .drip_text = "\n" }});
+    defer lb.finish();
+    var c = try lb.client();
+    c.read_timeout_ms = 400;
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    try testing.expectError(error.Timeout, it.next());
+}
+
+/// Overwrites the stack a finished call left behind.
+noinline fn clobberStack() void {
+    var junk: [64 * 1024]u8 = undefined;
+    @memset(&junk, 0xaa);
+    std.mem.doNotOptimizeAway(&junk);
+}
+
+const tool_use_message =
+    "{\"id\":\"m\",\"model\":\"x\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\"," ++
+    "\"id\":\"t\",\"name\":\"f\",\"input\":{\"a\":[1]}}],\"stop_reason\":\"tool_use\"}";
+
+fn appendMany(input: std.json.Value) !void {
+    var a = input.object.get("a").?.array;
+    for (0..100) |i| try a.append(.{ .integer = @intCast(i) });
+    try testing.expectEqual(@as(usize, 101), a.items.len);
+}
+
+test "create / next: a json array of a parsed result can be appended to afterwards" {
+    var lb: Loopback = undefined;
+    const sse = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":" ++
+        "{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\",\"input\":{\"a\":[1]}}}\n\n";
+    const line = "{\"custom_id\":\"a\",\"result\":{\"type\":\"succeeded\",\"message\":" ++ tool_use_message ++ "}}\n";
+    try lb.start(&.{ .{ .blob = tool_use_message }, .{ .sse_raw = sse }, .{ .blob = line } });
+    defer lb.finish();
+    var c = try lb.client();
+    {
+        var parsed = try c.create(testing.allocator, canned_request);
+        defer parsed.deinit();
+        clobberStack();
+        try appendMany(parsed.value.content[0].tool_use.input);
+    }
+    {
+        var it = try c.stream(testing.allocator, canned_request);
+        defer it.deinit();
+        const ev = (try it.next()).?;
+        clobberStack();
+        try appendMany(ev.content_block_start.content_block.tool_use.input);
+    }
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    const item = (try it.next()).?;
+    clobberStack();
+    try appendMany(item.result.succeeded.content[0].tool_use.input);
+}
+
+/// `depth` arrays inside one another, around nothing.
+fn nestedArrays(a: std.mem.Allocator, depth: usize) !std.json.Value {
+    var v: std.json.Value = .null;
+    for (0..depth) |_| {
+        var arr = std.json.Array.init(a);
+        try arr.append(v);
+        v = .{ .array = arr };
+    }
+    return v;
+}
+
+test "a request nested past what the JSON writer can take is InvalidArgument, up to the limit it is written" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const at_limit = try nestedArrays(a, types.max_json_depth);
+    const past = try nestedArrays(a, types.max_json_depth + 1);
+    var object: std.json.ObjectMap = .empty;
+    try object.put(a, "k", at_limit);
+    const past_object: std.json.Value = .{ .object = object };
+
+    // The deepest request that is accepted: every level of blocks used up,
+    // the deepest value inside, in a batch (the longest envelope).
+    var blocks: []const types.ContentBlockParam = &.{types.toolUseBlock("t", "f", at_limit)};
+    for (0..types.max_block_depth) |_| {
+        const outer = try a.alloc(types.ContentBlockParam, 1);
+        outer[0] = types.toolResultBlocks("t", blocks);
+        blocks = outer;
+    }
+    const deepest: MessageRequest = .{
+        .max_tokens = 1,
+        .messages = &.{types.MessageParam.user(blocks)},
+        .tools = &.{.{ .name = "f", .input_schema = at_limit }},
+    };
+    a.free(try types.stringifyBatchAlloc(a, &.{.{ .custom_id = "r", .params = deepest }}));
+
+    const too_many_blocks = [_]types.ContentBlockParam{types.toolResultBlocks("t", blocks)};
+    const bad = [_]MessageRequest{
+        .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{types.toolUseBlock("t", "f", past)})} },
+        .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{types.toolUseBlock("t", "f", past_object)})} },
+        .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{.{ .server_tool_use = .{ .id = "t", .name = "f", .input = past } }})} },
+        .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{.{ .server_tool_result = .{ .type = "x_tool_result", .tool_use_id = "t", .content = past } }})} },
+        .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&too_many_blocks)} },
+        .{ .max_tokens = 1, .messages = &.{}, .tools = &.{.{ .name = "f", .input_schema = past }} },
+    };
+    var http_client = http.Client.init(testing.io, testing.allocator, .{ .pool = .{ .enabled = false } });
+    defer http_client.deinit();
+    var c: Client = .init(&http_client, "sk-test-key");
+    c.base_url = "http://127.0.0.1:1";
+    for (bad) |req| {
+        try testing.expectError(error.NestingTooDeep, types.stringifyAlloc(a, req));
+        try testing.expectError(error.NestingTooDeep, types.stringifyCountTokensAlloc(a, .fromMessageRequest(req)));
+        try testing.expectError(error.NestingTooDeep, types.stringifyBatchAlloc(a, &.{.{ .custom_id = "r", .params = req }}));
+        try testing.expectError(error.InvalidArgument, c.create(testing.allocator, req));
+        try testing.expectError(error.InvalidArgument, c.countTokens(testing.allocator, .fromMessageRequest(req)));
+        try testing.expectError(error.InvalidArgument, c.createBatch(testing.allocator, &.{.{ .custom_id = "r", .params = req }}));
+        try testing.expectError(error.InvalidArgument, c.stream(testing.allocator, req));
+    }
 }

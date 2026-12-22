@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-12-15 (445/451, 6 eq) · src ef9591cebcffbdd2
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LLMCLIENT_FUZZ) · ct n/a — the API key is an opaque header value copied verbatim into `x-api-key`; no key derivation, MAC or compare in the module (review, 2026-10-10)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LLMCLIENT_FUZZ) · ct n/a — the API key is an opaque header value copied verbatim into `x-api-key`; no key derivation, MAC or compare in the module (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; request nesting is bounded, parsed arrays keep a live allocator, one deadline per `next`)
 
 **Performance:** not measured
 
@@ -264,9 +264,27 @@ loopback script server.
 - The live end-to-end call against the real API is untested (see *Verification*): it needs a paid key
   and returns a nondeterministic body.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Client.init` / `lastErrorBody` / `create` / `createWith` /
+`countTokens` / `countTokensWith` / `createBatch` / `getBatch` / `listBatches` / `cancelBatch` / `deleteBatch` /
+`batchResults` / `uploadFile` / `getFile` / `listFiles` / `fileContent` / `deleteFile` / `stream` / `streamWith`,
+`ResultIterator.next` / `deinit`, `EventIterator.next` / `deinit`, `sse_parse.Parser.init` / `deinit` /
+`releaseBuffers` / `next`, `parseMessage`, `parseStreamEvent`, `parseTokenCount`, `response`'s field helpers and
+`messageFromObject`, the `batch` and `files` parsers, the request builders and the three `stringify*Alloc`, every
+`jsonStringify`) was read for `.?` / casts on peer values, recursion over caller and peer data, length arithmetic,
+bounds on what a peer can make the client hold or wait for, and lifetimes of what is returned. The one `unreachable`
+(`multipartBody`'s boundary print into 48 bytes) is an internal invariant. Fixed: (1, HIGH) a deeply nested
+`std.json.Value` in a request, which a model or a proxy can put there through an echoed `tool_use.input`, panicked;
+(2, MED) parsed `std.json.Array`s held a dead allocator; (3, MED) blank lines and empty events renewed the read
+deadline.
+
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `uploadFile` searches for its boundary in quadratic time** — `data`
+  holding the candidates `----llmclient-boundary-0..k` costs `k` passes over it.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a file name with control bytes other than CR and LF goes on the wire
+  as it is** — `Error.InvalidArgument`'s comment says it is refused.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `read_timeout_ms = 0` or an `std.Io` without a
+  concurrent task leaves `next()` unbounded** — documented, as in `http.Client`; blank lines then loop without end.
 
 ## Anchoring
 
