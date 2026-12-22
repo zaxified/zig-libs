@@ -26,6 +26,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const minisign = @import("minisign");
 const http = @import("http");
+const zstd = @import("zstd");
 const publishing = @import("publish.zig");
 const swapping = @import("swap.zig");
 const Allocator = std.mem.Allocator;
@@ -45,7 +46,7 @@ pub const meta = .{
     .role = .client,
     .concurrency = .reentrant,
     .model_after = "Sparkle (a signed feed, the key in the program), Velopack (a folder or HTTP as the source, apply now or at the next start), TUF (rollback and freeze attacks)",
-    .deps = .{ "http", "minisign" },
+    .deps = .{ "http", "minisign", "zstd" },
 };
 
 pub const manifest_name = "manifest.json";
@@ -78,9 +79,37 @@ pub const Manifest = struct {
         target: []const u8,
         /// In the same directory.
         name: []const u8,
+        /// Of the program as it is installed: after decompression when `encoding` is set.
         size: u64,
-        /// Hexadecimal.
+        /// Hexadecimal, of the same bytes as `size`: the installed program, never the
+        /// compressed file (the hash is checked again on `.new` before the swap).
         sha256: []const u8,
+        /// How the file `name` is stored: null (as it is) or `"zstd"` (one or more
+        /// zstd frames). Any other word makes the manifest `BadManifest`. A program
+        /// older than this field ignores it and fails `BadDownload` on the hash.
+        encoding: ?[]const u8 = null,
+        /// The bytes of the file `name` itself; required with `encoding`, refused without.
+        /// A bound on what is read from the source, before it is decoded.
+        stored_size: ?u64 = null,
+
+        /// A file stored as it is writes the four first fields only, so that the manifest
+        /// of an uncompressed release is the one earlier versions wrote.
+        pub fn jsonStringify(f: File, jw: anytype) !void {
+            try jw.beginObject();
+            inline for (.{ "target", "name", "size", "sha256" }) |field| {
+                try jw.objectField(field);
+                try jw.write(@field(f, field));
+            }
+            if (f.encoding) |e| {
+                try jw.objectField("encoding");
+                try jw.write(e);
+            }
+            if (f.stored_size) |n| {
+                try jw.objectField("stored_size");
+                try jw.write(n);
+            }
+            try jw.endObject();
+        }
     };
 };
 
@@ -390,6 +419,7 @@ pub const Updater = struct {
         for (m.files) |f| {
             if (!std.mem.eql(u8, f.target, u.options.target)) continue;
             if (!goodName(f.name) or f.sha256.len != 64 or f.size == 0 or f.size > u.options.max_size) return error.BadManifest;
+            if (!goodEncoding(f)) return error.BadManifest;
             return .{
                 .version = m.version,
                 .notes = m.notes,
@@ -498,16 +528,36 @@ pub const Updater = struct {
         return u.copy(&r.interface, f, &offer.file, done);
     }
 
+    /// Writes what `from` gives to `to`, decoded when the manifest says the file is compressed;
+    /// at most `want.size` bytes of it, whatever the source sends (a zstd bomb stops at one
+    /// read past the declared size), and the SHA-256 of what was written must be the signed one.
     fn copy(u: *Updater, from: *Io.Reader, to: Io.File, want: *const Manifest.File, done: ?*std.atomic.Value(u64)) DownloadError!void {
         const buf = try u.gpa.alloc(u8, 64 * 1024);
         defer u.gpa.free(buf);
         var w = to.writer(u.io, &.{});
         var hash: Sha256 = .init(.{});
         var left = want.size;
+
+        // (only with `encoding`) the stored bytes are cut at the signed `stored_size`, then decoded
+        var no_buf: [0]u8 = .{};
+        const packed_buf: []u8 = if (want.encoding != null) try u.gpa.alloc(u8, 64 * 1024) else &no_buf;
+        defer if (want.encoding != null) u.gpa.free(packed_buf);
+        var limited = from.limited(.limited64(want.stored_size orelse 0), packed_buf);
+        var decoder: zstd.DecompressReader = undefined;
+        if (want.encoding != null) decoder = zstd.DecompressReader.init(u.gpa, &limited.interface, &.{}, .{}) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BadDownload,
+        };
+        defer if (want.encoding != null) decoder.deinit();
+        const source: *Io.Reader = if (want.encoding != null) &decoder.interface else from;
+
         while (true) {
-            const n = from.readSliceShort(buf) catch {
+            // one byte more than is left: enough to see that the source has more
+            const room = buf[0..@min(buf.len, left +| 1)];
+            const n = source.readSliceShort(room) catch {
                 try u.io.checkCancel();
-                return error.Unreachable;
+                // a frame that does not decode is a bad file; a source that failed is not there
+                return if (want.encoding != null and decoder.err != null) error.BadDownload else error.Unreachable;
             };
             if (n > left) return error.BadDownload;
             left -= n;
@@ -517,8 +567,10 @@ pub const Updater = struct {
                 return error.NotWritable;
             };
             if (done) |d| _ = d.fetchAdd(n, .monotonic);
-            if (n < buf.len) break;
+            if (n < room.len) break;
         }
+        // (the stored file was all there: a shorter one ends inside the last frame or before `stored_size`)
+        if (want.encoding != null and limited.remaining != .nothing) return error.BadDownload;
         if (left != 0 or !sameHash(&hash, want.sha256)) return error.BadDownload;
     }
 
@@ -629,6 +681,21 @@ pub fn verify(arena: Allocator, keys: []const minisign.RawPublicKey, text: []con
     const head = std.json.parseFromSliceLeaky(Head, arena, text, .{ .ignore_unknown_fields = true }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.BadManifest;
     if (head.format != 1) return error.BadManifest;
     return std.json.parseFromSliceLeaky(Manifest, arena, text, .{ .ignore_unknown_fields = true }) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.BadManifest;
+}
+
+/// Longest a zstd frame may be beyond its input: `ZSTD_compressBound` is size + size/256 + a few
+/// bytes per block; this is twice that, plus a constant for a small file.
+fn storedAtMost(size: u64) u64 {
+    return size +| (size >> 7) +| 1024;
+}
+
+/// `encoding` is null with no `stored_size`, or `"zstd"` with a `stored_size` that a
+/// compressed form of `size` bytes can have. Nothing else is a manifest.
+fn goodEncoding(f: Manifest.File) bool {
+    const e = f.encoding orelse return f.stored_size == null;
+    if (!std.mem.eql(u8, e, "zstd")) return false;
+    const n = f.stored_size orelse return false;
+    return n != 0 and n <= storedAtMost(f.size);
 }
 
 /// A plain name of a file on every system, and as it stands in a URL.

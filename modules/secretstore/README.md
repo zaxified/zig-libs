@@ -42,6 +42,24 @@ _ = try store.delete(id); // false: there was none
   secret from other users and from a copied disk. On Linux the secret crosses the user's session bus as it is (the `plain`
   session of the Secret Service), where such a program could watch it too.
 
+## In your own tests
+
+`secretstore.Memory` is a store in memory with the same calls, limits and errors, for a program's tests
+that must run without a desktop session (go-keyring's `MockInit`, keyring-rs's mock credential):
+
+```zig
+var mem: secretstore.Memory = .init(std.testing.allocator);
+defer mem.deinit();                      // wipes and frees every secret
+const store = mem.store(std.testing.io); // a `secretstore.Store`: pass it where the program takes one
+try store.put(id, "label", "secret");
+mem.fail = error.Locked;                 // every call now answers this (Unavailable, Locked, Dismissed…)
+```
+
+**It is for tests only: it keeps nothing past `deinit` and protects nothing** (plain bytes on the
+program's heap, no lock, no encryption, no file), so it is no fallback for a machine with no store;
+that stays `error.Unavailable`. `BadId` and `BadSecret` come before `fail`, as with a real store. Safe to
+call from several threads; the `Memory` must not move while its `Store` is in use.
+
 ## Verify
 
 ```

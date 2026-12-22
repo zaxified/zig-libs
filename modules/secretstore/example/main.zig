@@ -87,5 +87,18 @@ pub fn main(init: std.process.Init) !void {
     must(cur.done(), @src());
     if (cur.int()) |_| must(false, @src()) else |err| must(err == error.BadMessage, @src());
 
+    // 7. A program's own tests need no session bus: `Memory` has the calls, limits and errors of
+    //    the real store, keeps nothing past `deinit` and protects nothing (tests only).
+    var mem: secretstore.Memory = .init(gpa);
+    defer mem.deinit();
+    const fake = mem.store(io);
+    try fake.put(id, "Billing: novak@db.example", "s3cret");
+    const back = (try fake.get(gpa, id)).?;
+    defer secretstore.free(gpa, back);
+    must(std.mem.eql(u8, back, "s3cret"), @src());
+    must(try fake.delete(id) and !(try fake.delete(id)), @src());
+    mem.fail = error.Locked; // what the program does when the user's store is locked
+    if (fake.get(gpa, id)) |_| must(false, @src()) else |err| must(err == error.Locked, @src());
+
     std.debug.print("secretstore example: ok\n", .{});
 }

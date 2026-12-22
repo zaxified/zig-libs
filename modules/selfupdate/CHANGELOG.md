@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **ADDITIVE:** compressed files. `Manifest.File` gets `encoding: ?[]const u8 = null` (`"zstd"`) and
+  `stored_size: ?u64 = null`; `Release.Built` gets `zstd: bool = false` and `Release` gets `zstd_level: i32 = 19`.
+  `download` decodes a `zstd` file while it writes `<program>.new` (new dependency `zstd`); the signed `size` and
+  `sha256` are those of the installed program, the output is cut at the declared size (a bomb is `BadDownload`),
+  the stored file at `stored_size`. A manifest of an uncompressed release is written byte for byte as before
+  (`File.jsonStringify` omits the two fields); an unknown `encoding`, or `stored_size` without it, is `BadManifest`.
+  No existing call or field changes meaning. A program built before this change fails a compressed file on the hash
+  and installs nothing.
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** hosting on a release page or object storage checked and documented:
+  `http`'s client follows the 302 of `releases/latest/download/<asset>` (test against a local server) and the README has
+  the publish steps. The fuzz harness gains `selfupdate-download` (stored and compressed files, damaged).
+
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** a deterministic fuzz harness (`src/fuzz_test.zig`, `SELFUPDATE_FUZZ`) of `verify`, with the manifest signed inside the harness.
 - **2026-12-21** — Review: `begin` brings back only `<name>.<version>.old`, whatever `previous` the state file names
   (a written `../x` renamed any file over the program); `confirm` deletes only `<name>.<version>.old` and

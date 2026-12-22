@@ -11,6 +11,10 @@
 //!     const p = try store.get(gpa, id) orelse …; // null: none is kept
 //!     defer secretstore.free(gpa, p);
 //!
+//! For a program's own tests there is `Memory`: the same calls over a map in
+//! memory, no session bus needed. It keeps nothing past the process and
+//! protects nothing; never use it for a real secret.
+//!
 //! A locked store asks the user for its password in a window of its own, and
 //! the call waits for the answer: call from a thread that may wait, or with
 //! `prompt = false` (`error.Locked` then).
@@ -80,10 +84,15 @@ pub const Store = struct {
     bus: ?[]const u8 = null,
     /// A locked store may ask the user to unlock it.
     prompt: bool = true,
+    /// FOR TESTS ONLY: when set, every call goes to this in-memory store
+    /// and `bus`, `prompt` and `io` are not used. See `Memory`, which makes
+    /// the value with `Memory.store`.
+    memory: ?*Memory = null,
 
     /// The secret (`free` it), null when none is kept under `id`.
     pub fn get(s: Store, gpa: Allocator, id: Id) Error!?[]u8 {
         try checkId(id);
+        if (s.memory) |m| return m.get(s.io, gpa, id);
         return switch (builtin.os.tag) {
             .linux => service.get(s, gpa, id),
             .windows => windows.get(s.gpa, gpa, id),
@@ -98,6 +107,7 @@ pub const Store = struct {
     pub fn put(s: Store, id: Id, label: []const u8, secret: []const u8) Error!void {
         if (secret.len == 0 or secret.len > max_secret) return error.BadSecret;
         try checkId(id);
+        if (s.memory) |m| return m.put(s.io, id, secret);
         return switch (builtin.os.tag) {
             .linux => service.put(s, id, label, secret),
             .windows => windows.put(s.gpa, id, secret),
@@ -108,11 +118,115 @@ pub const Store = struct {
     /// False: there was none.
     pub fn delete(s: Store, id: Id) Error!bool {
         try checkId(id);
+        if (s.memory) |m| return m.delete(s.io, id);
         return switch (builtin.os.tag) {
             .linux => service.delete(s, id),
             .windows => windows.delete(s.gpa, id),
             else => error.Unavailable,
         };
+    }
+};
+
+/// **FOR A PROGRAM'S OWN TESTS ONLY** (go-keyring's `MockInit`, keyring-rs's
+/// mock credential): a secret store that lives in this value. It has the
+/// limits and the errors of the real ones (`BadId`, `BadSecret`, the same
+/// `max_secret` and `max_id`), wipes what it drops, and needs no session
+/// bus, so a test runs on a server or in a container.
+///
+/// **It keeps nothing past `deinit` and protects nothing**: no persistence,
+/// no encryption, no lock; the secrets are plain bytes in this process's heap.
+/// Never point production code at it.
+///
+///     var mem: secretstore.Memory = .init(std.testing.allocator);
+///     defer mem.deinit();
+///     const store = mem.store(std.testing.io);
+///     try store.put(id, "label", "secret"); // `label` is ignored
+///
+/// `fail` makes every call answer an error, so a program can test what it
+/// does without a store (`.Unavailable`, `.Locked`, `.Dismissed`).
+/// Calls from several threads are safe (a mutex of `store`'s `io`).
+pub const Memory = struct {
+    /// Holds the keys and the secrets; `get` copies with the caller's own allocator.
+    gpa: Allocator,
+    mutex: std.Io.Mutex = .init,
+    /// Key: service, a NUL, account (neither holds a NUL: `checkId`). Value: the secret, owned.
+    map: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// When set, `get`, `put` and `delete` return it, after the checks of the id and the secret.
+    fail: ?Error = null,
+
+    pub fn init(gpa: Allocator) Memory {
+        return .{ .gpa = gpa };
+    }
+
+    /// Wipes and frees every secret.
+    pub fn deinit(m: *Memory) void {
+        var it = m.map.iterator();
+        while (it.next()) |e| {
+            std.crypto.secureZero(u8, e.value_ptr.*);
+            m.gpa.free(e.value_ptr.*);
+            m.gpa.free(e.key_ptr.*);
+        }
+        m.map.deinit(m.gpa);
+        m.* = undefined;
+    }
+
+    /// A `Store` over this value; `io` is used only for the mutex. The value
+    /// must not move while the store is in use.
+    pub fn store(m: *Memory, io: std.Io) Store {
+        return .{ .gpa = m.gpa, .io = io, .memory = m };
+    }
+
+    /// How many secrets are kept.
+    pub fn count(m: *Memory) usize {
+        return m.map.count();
+    }
+
+    fn keyOf(a: Allocator, id: Id) Allocator.Error![]u8 {
+        const k = try a.alloc(u8, id.service.len + 1 + id.account.len);
+        @memcpy(k[0..id.service.len], id.service);
+        k[id.service.len] = 0;
+        @memcpy(k[id.service.len + 1 ..], id.account);
+        return k;
+    }
+
+    fn get(m: *Memory, io: std.Io, gpa: Allocator, id: Id) Error!?[]u8 {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        if (m.fail) |e| return e;
+        const key = try keyOf(m.gpa, id);
+        defer m.gpa.free(key);
+        const v = m.map.get(key) orelse return null;
+        return try gpa.dupe(u8, v);
+    }
+
+    fn put(m: *Memory, io: std.Io, id: Id, secret: []const u8) Error!void {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        if (m.fail) |e| return e;
+        const key = try keyOf(m.gpa, id);
+        errdefer m.gpa.free(key);
+        const copy = try m.gpa.dupe(u8, secret);
+        errdefer m.gpa.free(copy);
+        const slot = try m.map.getOrPut(m.gpa, key);
+        if (slot.found_existing) {
+            std.crypto.secureZero(u8, slot.value_ptr.*);
+            m.gpa.free(slot.value_ptr.*);
+            m.gpa.free(key); // the map keeps the key it already has
+        }
+        slot.value_ptr.* = copy;
+    }
+
+    fn delete(m: *Memory, io: std.Io, id: Id) Error!bool {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        if (m.fail) |e| return e;
+        const key = try keyOf(m.gpa, id);
+        defer m.gpa.free(key);
+        const kv = m.map.fetchRemove(key) orelse return false;
+        std.crypto.secureZero(u8, kv.value);
+        m.gpa.free(kv.value);
+        m.gpa.free(kv.key);
+        return true;
     }
 };
 
