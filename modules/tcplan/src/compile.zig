@@ -665,9 +665,9 @@ test "multi-match: prio exhaustion on a later entry is a typed error" {
     try testing.expectError(error.HandleExhausted, assign(gpa, &hs, &resolved, &names, two, 0, handles.htbRoot(0)));
 }
 
-test "sweep: a chain of 60 000 nodes is walked without the call stack" {
+test "sweep: a chain of 5 000 nodes is walked without the call stack" {
     const gpa = testing.allocator;
-    const depth = 60_000;
+    const depth = 5_000;
     const names = try gpa.alloc([8]u8, depth);
     defer gpa.free(names);
     const nodes = try gpa.alloc(Node, depth);
@@ -679,10 +679,24 @@ test "sweep: a chain of 60 000 nodes is walked without the call stack" {
     for (nodes[0 .. depth - 1], 0..) |*n, i| n.children = nodes[i + 1 .. i + 2];
     nodes[0].cpu = 0;
 
-    var p = try compile(gpa, .{ .queue_count = 1, .roots = nodes[0..1] }, 1);
-    defer p.deinit(gpa);
+    // On a thread with a stack that a frame per level would not fit.
+    const S = struct {
+        fn run(roots: []const Node, ops: *usize, failed: *?Error) void {
+            var p = compile(testing.allocator, .{ .queue_count = 1, .roots = roots }, 1) catch |e| {
+                failed.* = e;
+                return;
+            };
+            defer p.deinit(testing.allocator);
+            ops.* = p.ops.len;
+        }
+    };
+    var ops: usize = 0;
+    var failed: ?Error = null;
+    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, S.run, .{ nodes[0..1], &ops, &failed });
+    thread.join();
+    try testing.expectEqual(@as(?Error, null), failed);
     // mq + HTB root + one class per node + the leaf's CAKE.
-    try testing.expectEqual(@as(usize, depth + 3), p.ops.len);
+    try testing.expectEqual(@as(usize, depth + 3), ops);
 }
 
 test "sweep: a node that is its own child ends in HandleExhausted" {
