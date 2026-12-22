@@ -726,6 +726,35 @@ cldr=modules/collate/tools/cldr_gen/data/46
 [[ -s "$cldr/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt" && -s "$cldr/allkeys_CLDR.txt" ]] \
     && echo "CLDR 46 (collate): OK" || { echo "CLDR 46 (collate): fetch failed"; tail -20 /tmp/collate-fetch.log; }
 else not_needed collate; fi
+# fontsubset: tools/oracle.py is run by the SYSTEM python3 and imports fontTools
+# (woff2 needs brotli too).
+if needs fontsubset; then
+sudo pip3 install --break-system-packages -q --root-user-action=ignore "fonttools==4.61.1" "brotli==1.2.1" >/dev/null 2>&1 \
+    && echo "fonttools: 4.61.1" || echo "fonttools: install failed"
+else not_needed fontsubset; fi
+# safelink: ada (the WHATWG URL parser) through ada-url, in a venv; and the WPT URL cases at a
+# fixed commit, kept beside it. scripts/test.sh passes both to the program (interop_take_one).
+if needs safelink; then
+SAFELINK_PEER="$ORACLE_VENVS/safelink"
+python3 -m venv "$SAFELINK_PEER" >/dev/null 2>&1 || true
+"$SAFELINK_PEER/bin/pip" -q install "ada-url==4.1.2" >/dev/null 2>&1 \
+    && echo "ada-url venv: 4.1.2" || echo "ada-url venv: install failed"
+curl -sSfL --retry 3 -o "$SAFELINK_PEER/urltestdata.json" \
+    https://raw.githubusercontent.com/web-platform-tests/wpt/db49fbe837e09ba20962e232f6cd5c5085e5cde3/url/resources/urltestdata.json \
+    && echo "WPT urltestdata.json: OK" || { rm -f "$SAFELINK_PEER/urltestdata.json"; echo "WPT urltestdata.json: fetch failed"; }
+else not_needed safelink; fi
+# secretstore: a private D-Bus and gnome-keyring, judged by libsecret from /usr/bin/python3.
+if needs secretstore; then
+sudo apt-get install "${APT_QUIET[@]}" dbus dbus-daemon gnome-keyring python3-gi gir1.2-secret-1 >/dev/null 2>&1 \
+    && echo "gnome-keyring, libsecret (secretstore): OK" || echo "gnome-keyring, libsecret (secretstore): install failed"
+/usr/bin/python3 -I -c 'import gi; gi.require_version("Secret", "1"); from gi.repository import Secret' 2>/dev/null \
+    && echo "libsecret typelib: OK" || echo "libsecret typelib: MISSING"
+else not_needed secretstore; fi
+# selfupdate: the minisign program signs for ours and checks ours.
+if needs selfupdate; then
+sudo apt-get install "${APT_QUIET[@]}" minisign >/dev/null 2>&1 \
+    && echo "minisign: OK" || echo "minisign: install failed"
+else not_needed selfupdate; fi
 # validate: python-jsonschema is imported by the SYSTEM python3 (version is
 # part of the committed vectors' header: 4.19.2); pydantic is judged in the
 # fastapi venv (2.13.5, ditto). mcp's oracles import jsonschema as well.
