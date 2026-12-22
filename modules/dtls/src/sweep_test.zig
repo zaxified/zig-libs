@@ -185,3 +185,62 @@ test "sweep: a hand-built session ticket longer than max_ticket_len is a config 
         return error.TestExpectedError;
     } else |_| {}
 }
+
+test "sweep: the accepted edge of each guard still works" {
+    // Fragmenter: `out` exactly header plus fragment.
+    var exact: [handshake.header_len + 10]u8 = undefined;
+    var f = handshake.Fragmenter.init(1, 0, "0123456789");
+    const got = (try nextFragment(&f, 10, &exact)).?;
+    try testing.expectEqual(@as(usize, exact.len), got.len);
+
+    // Reassembler with the bitmap larger than the buffer.
+    var buf8: [8]u8 = undefined;
+    var seen16: [16]bool = undefined;
+    var r = handshake.Reassembler.init(&buf8, &seen16);
+    const hdr12: handshake.HandshakeHeader = .{ .msg_type = 1, .length = 12, .message_seq = 0, .fragment_offset = 0, .fragment_length = 12 };
+    try testing.expectError(error.BufferTooSmall, r.feed(hdr12, "0123456789ab"));
+
+    // A 16-byte sequence field is the longest the masks take.
+    var sample: [16]u8 = @splat(7);
+    var seq16: [16]u8 = @splat(0);
+    const key32: [32]u8 = @splat(1);
+    try aead.encryptSequenceNumberAes(key32[0..16], &sample, &seq16);
+    try aead.encryptSequenceNumberAes(&key32, &sample, &seq16);
+    try aead.encryptSequenceNumberChaCha20(&key32, &sample, &seq16);
+    const aesct = @import("aesct");
+    var ctx: aesct.Aes128.EncryptCtx = undefined;
+    aesct.Aes128.initEncInto(&ctx, key32[0..16]);
+    try aead.encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, &ctx, &sample, &seq16);
+
+    // A ticket of exactly `max_ticket_len` is accepted.
+    var t = handTicket();
+    t.ticket_len = conn13.max_ticket_len;
+    var cfg = insecureClient();
+    cfg.resumption = &t;
+    var c = try conn13.Connection.clientInit(cfg);
+    c.deinit();
+    var t12: conn13.SessionTicket12 = .{
+        .suite = .psk_with_aes_128_gcm_sha256,
+        .master = @splat(1),
+        .ems = true,
+        .ticket = @splat(2),
+        .ticket_len = conn13.max_ticket_len,
+        .lifetime_hint_s = 0,
+        .received_at_s = 0,
+    };
+    var cfg12: conn13.Config = .{ .role = .client, .versions = &.{.dtls12}, .psk_identity = "id", .psk = "a 1.2 pre-shared key", .cipher_suites12 = &.{.psk_with_aes_128_gcm_sha256} };
+    cfg12.resumption12 = &t12;
+    var c12 = try C12.clientInit(cfg12);
+    c12.deinit();
+
+    // A CID of `max_cid_len` bytes round-trips; its header length saturates.
+    const keys: record12.DirKeys = .{ .bulk = .chacha20_poly1305, .key = @splat(0x11), .iv = @splat(0x22) };
+    const cid: [record12.max_cid_len]u8 = @splat(5);
+    var rec: [128]u8 = undefined;
+    const sealed = try record12.sealCid(&keys, 1, 9, 23, "hi", &cid, &rec);
+    const hdr = try record12.decodeCidHeader(sealed, cid.len);
+    var out: [64]u8 = undefined;
+    const opened = try record12.openCid(&keys, hdr, sealed[record12.CidHeader.len(cid.len)..], &out);
+    try testing.expectEqualStrings("hi", opened.plaintext);
+    try testing.expectEqual(std.math.maxInt(usize), record12.CidHeader.len(std.math.maxInt(usize)));
+}
