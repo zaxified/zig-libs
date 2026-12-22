@@ -453,14 +453,13 @@ pub const Document = struct {
         d.* = undefined;
     }
 
-    /// Takes a TrueType font into the document; its bytes must outlive it.
-    /// A font with CFF outlines is refused (`error.CffOutlines`).
+    /// Takes a font into the document, TrueType or CFF (version 1) outlines;
+    /// its bytes must outlive it. A TrueType subset goes in as `/FontFile2`
+    /// under a CIDFontType2, a CFF one, CID-keyed, as `/FontFile3`
+    /// `/CIDFontType0C` under a CIDFontType0 (ISO 32000-1 9.7.4, 9.9).
     /// Only the glyphs used go into the file, nothing when no text names it.
     pub fn addFont(d: *Document, bytes: []const u8, face: u32) Error!FontId {
         const font: fontsubset.Font = try .parse(bytes, face);
-        // `fontsubset` reads CFF outlines too, but this writer embeds a subset as
-        // `/FontFile2` (TrueType) only; `/FontFile3` with CIDFontType0C is Backlog.
-        if (font.outlines == .cff) return error.CffOutlines;
         if (!font.embedding.allowsSubset()) return error.EmbeddingForbidden;
         try d.fonts.ensureUnusedCapacity(d.gpa, 1);
         var used: fontsubset.GlyphSet = try .init(d.gpa);
@@ -857,8 +856,15 @@ pub const Document = struct {
     fn writeFont(d: *Document, f: *Font) Error!u32 {
         const gpa = d.gpa;
         const font = &f.font;
-        const program = try fontsubset.subset(gpa, font, &f.used, .{ .hinting = d.opts.hinting });
-        defer gpa.free(program);
+        const sfnt = try fontsubset.subset(gpa, font, &f.used, .{ .hinting = d.opts.hinting });
+        defer gpa.free(sfnt);
+        // a CFF subset is an sfnt wrapper (`OTTO`) round the CID-keyed `CFF `
+        // table, which is what `/FontFile3` /CIDFontType0C holds
+        const is_cff = font.outlines == .cff;
+        const program: []const u8 = if (is_cff) blk: {
+            const sub: fontsubset.Font = try .parse(sfnt, 0);
+            break :blk sub.cff orelse return error.Malformed;
+        } else sfnt;
 
         // "ABCDEF+Name": the letters tell two subsets of one font apart
         var name_buf: [7 + 63 * 3]u8 = undefined;
@@ -877,7 +883,11 @@ pub const Document = struct {
 
         const file_id = try d.newId();
         var len_buf: [32]u8 = undefined;
-        try d.writeStream(file_id, std.mem.print(&len_buf, "/Length1 {d}", .{program.len}) catch unreachable, program, .deflate);
+        const file_dict = if (is_cff)
+            "/Subtype /CIDFontType0C"
+        else
+            std.mem.print(&len_buf, "/Length1 {d}", .{program.len}) catch unreachable;
+        try d.writeStream(file_id, file_dict, program, .deflate);
 
         const descriptor_id = try d.newId();
         const mille = struct {
@@ -905,13 +915,19 @@ pub const Document = struct {
             try writeNumber(w, mille(font.cap_height orelse font.ascent, upem));
             // the width of a stem is not in the font: a guess by the weight,
             // used only where the font program cannot be
-            try w.print(" /StemV {d} /FontFile2 {d} 0 R >>", .{ @as(u32, font.weight) / 5, file_id });
+            try w.print(" /StemV {d} /FontFile{s} {d} 0 R >>", .{ @as(u32, font.weight) / 5, if (is_cff) "3" else "2", file_id });
             try d.end(descriptor_id);
         }
         const cid_id = try d.newId();
         {
             const w = d.begin();
-            try w.print("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{s} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {d} 0 R /CIDToGIDMap /Identity /DW 1000 /W [0 [", .{ name, descriptor_id });
+            // CIDToGIDMap belongs to Type 2 only; a CFF subset has CID = glyph id
+            try w.print("<< /Type /Font /Subtype /{s} /BaseFont /{s} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {d} 0 R{s} /DW 1000 /W [0 [", .{
+                if (is_cff) "CIDFontType0" else "CIDFontType2",
+                name,
+                descriptor_id,
+                if (is_cff) "" else " /CIDToGIDMap /Identity",
+            });
             for (f.used.glyphs(), 0..) |gid, i| {
                 if (i > 0) try w.writeByte(' ');
                 try writeNumber(w, mille(font.advance(gid), upem));

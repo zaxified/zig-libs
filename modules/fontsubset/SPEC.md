@@ -197,14 +197,8 @@ None.
   and renumbered as fontTools does (Design decisions, Anchoring).
 - ~~A `cmap` in the subset, for fonts served to browsers.~~ **Done 2026-12-22**: `Options.cmap`
   writes a web font (cmap, name, OS/2, post 3); OTS accepts it.
-- **pdfwrite: embed a CFF subset** (follow-up of the item above; the module is pdfwrite's). It
-  needs, when `font.outlines == .cff`: the bare `CFF ` table of the parsed subset (`Font.cff`)
-  as `/FontFile3` with `/Subtype /CIDFontType0C` in the FontDescriptor (instead of
-  `/FontFile2`), a descendant font of `/Subtype /CIDFontType0` (not CIDFontType2) with
-  `/CIDSystemInfo` Adobe-Identity-0 (the subset's ROS), no `/CIDToGIDMap` (CID = glyph id
-  already); the Identity-H encoding, `/W` from `advance`, ToUnicode and the content stream's
-  glyph ids stay as they are. PDF 1.3 suffices; `/FontFile3 /Subtype /OpenType` with the whole
-  subset would need PDF 1.6. Until then pdfwrite must refuse CFF (`error.CffOutlines`).
+- ~~**pdfwrite: embed a CFF subset**~~ **Done 2026-12-22** in `pdfwrite` (the bare `CFF ` table of the parsed
+  subset as `/FontFile3` `/CIDFontType0C` under a `CIDFontType0`; see its SPEC, Design decisions "CFF fonts").
 - Decompose `seac` glyphs (base and accent charstrings merged, the accent moved by adx/ady,
   hints dropped or merged) instead of refusing them (`SeacGlyph`). No font on hand uses it.
 - Drop CFF hints when `Options.hinting` is off (fontTools' `remove_hints`: stems, hintmasks,

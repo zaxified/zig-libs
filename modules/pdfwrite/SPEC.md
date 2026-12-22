@@ -34,11 +34,22 @@ kerning, reading or changing PDF files, encryption, forms, PDF/A-1 and -2 (see B
   of the bytes before it, the subset's tag a hash of the subset.
 - **Coordinates from the upper left, y down,** in points, as layouts and screens count; the file
   counts from below, the module turns them. A text's y is its baseline.
-- **Text is glyph ids** (Type 0 font, Identity-H, TrueType program, `CIDToGIDMap` Identity), four
+- **Text is glyph ids** (Type 0 font, Identity-H; a TrueType program under a CIDFontType2 with `CIDToGIDMap`
+  Identity, a CFF one as below), four
   hex digits each; `fontsubset` gives the ids in the order of use, so a page goes out before the
   subset exists. `ToUnicode` maps each glyph to the character it was first used for: a space and
   a no-break space share a glyph in most fonts, and copied text then has the one met first.
   A character the font lacks is drawn as its "missing" box and copies as nothing.
+- **CFF fonts (2026-12-22).** `addFont` takes TrueType and CFF (version 1) outlines. For CFF, `fontsubset.subset`
+  gives an sfnt (`OTTO`) round a CID-keyed `CFF ` table (ROS Adobe-Identity-0, CID = glyph id); this writer parses
+  it back and embeds the bare table as `/FontFile3` with `/Subtype /CIDFontType0C` (ISO 32000-1 9.9, Table 126;
+  no `/Length1`, which is for `FontFile2`), under a `CIDFontType0` descendant (9.7.4.1, Table 117) with
+  `/CIDSystemInfo` Adobe-Identity-0 and no `/CIDToGIDMap` (9.7.4.2: for Type 2 only). `/W`, `/DW`, the
+  Identity-H encoding, `ToUnicode`, the descriptor and the content stream are the same as for TrueType. A bare CFF
+  keeps the file at PDF 1.7 and PDF/A-3 (ISO 19005-3 6.2.11.4: the program is embedded and complete for the
+  glyphs used); `/FontFile3 /OpenType` would have embedded the wrapper for nothing. Hints are kept (CFF hints are
+  not removed by `Options.hinting`, see `fontsubset`). The subset name is hashed from the bare table, as the
+  sfnt is for TrueType.
 - **Widths** are written with up to four decimals of a thousandth of the em, not rounded to
   integers: a long line then ends where `textWidth` says.
 - **Font descriptor:** flags Symbolic (the subset is in no standard encoding), FixedPitch, Italic;
@@ -177,8 +188,7 @@ from the commit before this feature).
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
 their size (`BadImage`), a JPEG be baseline or progressive; a font is refused for `fontsubset`'s
-reasons, and a font with CFF outlines is refused (`CffOutlines`: `fontsubset` reads them since 2026-12-22,
-but only `/FontFile2` is written). Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
+reasons (a variable font, CFF2 outlines: `VariableFont`, `CffOutlines`). Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
 refuses for its arguments leaves the document as it was. After an error from the writer or
 the allocator, or of `finish`, the document can only be released. `popClip` without `pushClip` is
 `NoClip`; clips left open close with the page. A page freed without `end` is not in the document, nor are
@@ -282,7 +292,7 @@ check, which `tagged` already requires), removed. Not mutated: the literals of t
 by tests), the allocation-failure paths (`checkAllAllocationFailures` runs them), and `src/tagged_tests.zig`.
 The fuzz driver (`PDFWRITE_FUZZ`) alone also kills the mutants of `dropPage` and of the page key within 2 s.
 
-**Mutation 2026-12-22 (delta: the CFF refusal in `addFont`, 2/2).** Removing the check and inverting it: the
+**Mutation 2026-12-22 (delta: the CFF refusal in `addFont`, 2/2; since replaced by the CFF embedding, below).** Removing the check and inverting it: the
 first fails the test that adds `fixture_cff.otf`, the second refuses the TrueType fixture in 25 tests.
 
 **PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
@@ -306,5 +316,5 @@ None.
 - ~~Tagged PDF for screen readers~~ — done 2026-12-22 (same section). Left out of it: custom types and `RoleMap`, `Caption`/`THead`/`TBody`, `Form`, `ActualText`, `RowSpan`/`ColSpan`.
 - ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (`/Pattern` fills; `sh` inside a clip does the same), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS`.
-- CFF fonts: embed `fontsubset`'s CID-keyed CFF subset as `/FontFile3` `/Subtype /CIDFontType0C` under a
-  `CIDFontType0` descendant (Adobe-Identity-0); until then `addFont` refuses them (`CffOutlines`).
+- ~~CFF fonts: embed `fontsubset`'s CID-keyed CFF subset as `/FontFile3` `/Subtype /CIDFontType0C` under a
+  `CIDFontType0` descendant (Adobe-Identity-0).~~ **Done 2026-12-22** (see Design decisions, "CFF fonts").
