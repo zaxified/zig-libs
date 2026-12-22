@@ -5531,6 +5531,363 @@ pub const contractions = [_]Contraction{
     .{ .key_off = 1958, .key_len = 2, .ce_off = 1845, .ce_len = 1 },
 };
 
+/// The reordering groups of the root order (FractionalUCA.txt), in root order: DUCET primaries lo..hi.
+/// The first five are the special groups space, punct, symbol, currency and digit (`maxVariable`
+/// takes the first four); then one group per script or per scripts that share one (Hiragana and
+/// Katakana); Han (its implicit primaries) last.
+pub const Group = struct { lo: u16, hi: u16 };
+pub const groups = [_]Group{
+    .{ .lo = 0x0201, .hi = 0x0209 }, // SPACE
+    .{ .lo = 0x020A, .hi = 0x04DF }, // PUNCTUATION
+    .{ .lo = 0x04E0, .hi = 0x2146 }, // SYMBOL
+    .{ .lo = 0x2147, .hi = 0x217C }, // CURRENCY
+    .{ .lo = 0x217D, .hi = 0x237F }, // DIGIT
+    .{ .lo = 0x2380, .hi = 0x271F }, // LATIN
+    .{ .lo = 0x2720, .hi = 0x274C }, // GREEK
+    .{ .lo = 0x274D, .hi = 0x2788 }, // COPTIC
+    .{ .lo = 0x2789, .hi = 0x294C }, // CYRILLIC
+    .{ .lo = 0x294D, .hi = 0x297C }, // GLAGOLITIC
+    .{ .lo = 0x297D, .hi = 0x29A2 }, // Old_Permic
+    .{ .lo = 0x29A3, .hi = 0x29F8 }, // GEORGIAN
+    .{ .lo = 0x29F9, .hi = 0x2A21 }, // ARMENIAN
+    .{ .lo = 0x2A22, .hi = 0x2A37 }, // HEBREW
+    .{ .lo = 0x2A38, .hi = 0x2A4D }, // Phoenician
+    .{ .lo = 0x2A4E, .hi = 0x2A67 }, // Samaritan
+    .{ .lo = 0x2A68, .hi = 0x2B56 }, // ARABIC
+    .{ .lo = 0x2B57, .hi = 0x2B7C }, // SYRIAC
+    .{ .lo = 0x2B7D, .hi = 0x2B95 }, // Mandaic
+    .{ .lo = 0x2B96, .hi = 0x2BC7 }, // THAANA
+    .{ .lo = 0x2BC8, .hi = 0x2BE7 }, // Nko
+    .{ .lo = 0x2BE8, .hi = 0x2C20 }, // TIFINAGH
+    .{ .lo = 0x2C21, .hi = 0x2E01 }, // ETHIOPIC
+    .{ .lo = 0x2E02, .hi = 0x2E67 }, // DEVANAGARI
+    .{ .lo = 0x2E68, .hi = 0x2EA9 }, // BENGALI
+    .{ .lo = 0x2EAA, .hi = 0x2EE2 }, // GURMUKHI
+    .{ .lo = 0x2EE3, .hi = 0x2F27 }, // GUJARATI
+    .{ .lo = 0x2F28, .hi = 0x2F6A }, // ORIYA
+    .{ .lo = 0x2F6B, .hi = 0x2F9C }, // TAMIL
+    .{ .lo = 0x2F9D, .hi = 0x2FE6 }, // TELUGU
+    .{ .lo = 0x2FE7, .hi = 0x3030 }, // KANNADA
+    .{ .lo = 0x3031, .hi = 0x307A }, // MALAYALAM
+    .{ .lo = 0x307B, .hi = 0x30C7 }, // SINHALA
+    .{ .lo = 0x30C8, .hi = 0x3106 }, // Meetei Mayek
+    .{ .lo = 0x3107, .hi = 0x312E }, // SYLOTI_NAGRI
+    .{ .lo = 0x312F, .hi = 0x3171 }, // Saurashtra
+    .{ .lo = 0x3172, .hi = 0x31A6 }, // Kaithi
+    .{ .lo = 0x31A7, .hi = 0x31CA }, // Mahajani
+    .{ .lo = 0x31CB, .hi = 0x320F }, // Sharada
+    .{ .lo = 0x3210, .hi = 0x3246 }, // Khojki
+    .{ .lo = 0x3247, .hi = 0x327F }, // Khudawadi
+    .{ .lo = 0x3280, .hi = 0x32A4 }, // Multani
+    .{ .lo = 0x32A5, .hi = 0x32E8 }, // Grantha
+    .{ .lo = 0x32E9, .hi = 0x332D }, // Tulu_Tigalari
+    .{ .lo = 0x332E, .hi = 0x3377 }, // Newa
+    .{ .lo = 0x3378, .hi = 0x33BA }, // Tirhuta
+    .{ .lo = 0x33BB, .hi = 0x33F5 }, // Siddham
+    .{ .lo = 0x33F6, .hi = 0x3434 }, // Modi
+    .{ .lo = 0x3435, .hi = 0x346A }, // Takri
+    .{ .lo = 0x346B, .hi = 0x34A2 }, // Dives_Akuru
+    .{ .lo = 0x34A3, .hi = 0x34E0 }, // Nandinagari
+    .{ .lo = 0x34E1, .hi = 0x3518 }, // Dogra
+    .{ .lo = 0x3519, .hi = 0x3546 }, // Ahom
+    .{ .lo = 0x3547, .hi = 0x3581 }, // Masaram_Gondi
+    .{ .lo = 0x3582, .hi = 0x35B4 }, // Gunjala_Gondi
+    .{ .lo = 0x35B5, .hi = 0x35E4 }, // Sundanese
+    .{ .lo = 0x35E5, .hi = 0x362F }, // Brahmi
+    .{ .lo = 0x3630, .hi = 0x365B }, // KHAROSHTHI
+    .{ .lo = 0x365C, .hi = 0x3697 }, // Bhaiksuki
+    .{ .lo = 0x3698, .hi = 0x36D7 }, // THAI
+    .{ .lo = 0x36D8, .hi = 0x3716 }, // LAO
+    .{ .lo = 0x3717, .hi = 0x3759 }, // Tai Viet
+    .{ .lo = 0x375A, .hi = 0x37B9 }, // TIBETAN
+    .{ .lo = 0x37BA, .hi = 0x37EE }, // Zanabazar_Square
+    .{ .lo = 0x37EF, .hi = 0x3826 }, // Soyombo
+    .{ .lo = 0x3827, .hi = 0x3866 }, // Marchen
+    .{ .lo = 0x3867, .hi = 0x38A0 }, // Lepcha
+    .{ .lo = 0x38A1, .hi = 0x38D4 }, // Phags-pa
+    .{ .lo = 0x38D5, .hi = 0x3906 }, // LIMBU
+    .{ .lo = 0x3907, .hi = 0x391D }, // TAGALOG
+    .{ .lo = 0x391E, .hi = 0x3932 }, // HANUNOO
+    .{ .lo = 0x3933, .hi = 0x3946 }, // BUHID
+    .{ .lo = 0x3947, .hi = 0x3958 }, // TAGBANWA
+    .{ .lo = 0x3959, .hi = 0x3974 }, // BUGINESE
+    .{ .lo = 0x3975, .hi = 0x398B }, // Makasar
+    .{ .lo = 0x398C, .hi = 0x39AA }, // Batak
+    .{ .lo = 0x39AB, .hi = 0x39CE }, // Rejang
+    .{ .lo = 0x39CF, .hi = 0x39EF }, // Kayah Li
+    .{ .lo = 0x39F0, .hi = 0x3A9E }, // MYANMAR
+    .{ .lo = 0x3A9F, .hi = 0x3AC2 }, // Hanifi_Rohingya
+    .{ .lo = 0x3AC3, .hi = 0x3AF8 }, // Chakma
+    .{ .lo = 0x3AF9, .hi = 0x3B3E }, // KHMER
+    .{ .lo = 0x3B3F, .hi = 0x3B61 }, // TAI_LE
+    .{ .lo = 0x3B62, .hi = 0x3BA7 }, // NEW_TAI_LUE
+    .{ .lo = 0x3BA8, .hi = 0x3BF4 }, // Tai Tham
+    .{ .lo = 0x3BF5, .hi = 0x3C39 }, // Cham
+    .{ .lo = 0x3C3A, .hi = 0x3C7F }, // Balinese
+    .{ .lo = 0x3C80, .hi = 0x3CB9 }, // Javanese
+    .{ .lo = 0x3CBA, .hi = 0x3CF5 }, // Kawi
+    .{ .lo = 0x3CF6, .hi = 0x3D79 }, // MONGOLIAN
+    .{ .lo = 0x3D7A, .hi = 0x3D9D }, // Ol Chiki
+    .{ .lo = 0x3D9E, .hi = 0x3DBC }, // Ol_Onal
+    .{ .lo = 0x3DBD, .hi = 0x3E12 }, // CHEROKEE
+    .{ .lo = 0x3E13, .hi = 0x3E36 }, // Osage
+    .{ .lo = 0x3E37, .hi = 0x4109 }, // CANADIAN-ABORIGINAL
+    .{ .lo = 0x410A, .hi = 0x4123 }, // OGHAM
+    .{ .lo = 0x4124, .hi = 0x4151 }, // RUNIC
+    .{ .lo = 0x4152, .hi = 0x417A }, // Old_Hungarian
+    .{ .lo = 0x417B, .hi = 0x41A7 }, // Old Turkic
+    .{ .lo = 0x41A8, .hi = 0x42B4 }, // Vai
+    .{ .lo = 0x42B5, .hi = 0x453D }, // Bamum
+    .{ .lo = 0x453E, .hi = 0x455B }, // Bassa_Vah
+    .{ .lo = 0x455C, .hi = 0x4620 }, // Mende_Kikakui
+    .{ .lo = 0x4621, .hi = 0x4640 }, // Medefaidrin
+    .{ .lo = 0x4641, .hi = 0x465B }, // Garay
+    .{ .lo = 0x465C, .hi = 0x467E }, // Adlam
+    .{ .lo = 0x467F, .hi = 0x47E3 }, // HANGUL
+    .{ .lo = 0x47E4, .hi = 0x4935 }, // HIRAGANA KATAKANA
+    .{ .lo = 0x4936, .hi = 0x496D }, // BOPOMOFO
+    .{ .lo = 0x496E, .hi = 0x4DFA }, // YI
+    .{ .lo = 0x4DFB, .hi = 0x4E29 }, // Lisu
+    .{ .lo = 0x4E2A, .hi = 0x4EBA }, // Miao
+    .{ .lo = 0x4EBB, .hi = 0x4EDB }, // Warang_Citi
+    .{ .lo = 0x4EDC, .hi = 0x4F14 }, // Pau_Cin_Hau
+    .{ .lo = 0x4F15, .hi = 0x4F6E }, // Pahawh_Hmong
+    .{ .lo = 0x4F6F, .hi = 0x4FA1 }, // Nyiakeng_Puachue_Hmong
+    .{ .lo = 0x4FA2, .hi = 0x4FBF }, // Toto
+    .{ .lo = 0x4FC0, .hi = 0x4FEB }, // Wancho
+    .{ .lo = 0x4FEC, .hi = 0x5007 }, // Nag_Mundari
+    .{ .lo = 0x5008, .hi = 0x5024 }, // Lycian
+    .{ .lo = 0x5025, .hi = 0x5055 }, // Carian
+    .{ .lo = 0x5056, .hi = 0x506F }, // Lydian
+    .{ .lo = 0x5070, .hi = 0x5092 }, // OLD_ITALIC
+    .{ .lo = 0x5093, .hi = 0x50AD }, // GOTHIC
+    .{ .lo = 0x50AE, .hi = 0x50D5 }, // DESERET
+    .{ .lo = 0x50D6, .hi = 0x5105 }, // SHAVIAN
+    .{ .lo = 0x5106, .hi = 0x5190 }, // Duployan
+    .{ .lo = 0x5191, .hi = 0x51AE }, // OSMANYA
+    .{ .lo = 0x51AF, .hi = 0x51D6 }, // Elbasan
+    .{ .lo = 0x51D7, .hi = 0x520A }, // Caucasian_Albanian
+    .{ .lo = 0x520B, .hi = 0x522D }, // Vithkuqi
+    .{ .lo = 0x522E, .hi = 0x5261 }, // Todhri
+    .{ .lo = 0x5262, .hi = 0x527A }, // Sora_Sompeng
+    .{ .lo = 0x527B, .hi = 0x5299 }, // Mro
+    .{ .lo = 0x529A, .hi = 0x52E8 }, // Tangsa
+    .{ .lo = 0x52E9, .hi = 0x5309 }, // Sunuwar
+    .{ .lo = 0x530A, .hi = 0x5338 }, // Gurung_Khema
+    .{ .lo = 0x5339, .hi = 0x5365 }, // Kirat_Rai
+    .{ .lo = 0x5366, .hi = 0x5438 }, // LINEAR_B
+    .{ .lo = 0x5439, .hi = 0x558D }, // Linear_A
+    .{ .lo = 0x558E, .hi = 0x55C4 }, // CYPRIOT
+    .{ .lo = 0x55C5, .hi = 0x5625 }, // Cypro_Minoan
+    .{ .lo = 0x5626, .hi = 0x5642 }, // Old South Arabian
+    .{ .lo = 0x5643, .hi = 0x565F }, // Old_North_Arabian
+    .{ .lo = 0x5660, .hi = 0x5694 }, // Avestan
+    .{ .lo = 0x5695, .hi = 0x56AA }, // Palmyrene
+    .{ .lo = 0x56AB, .hi = 0x56C0 }, // Nabataean
+    .{ .lo = 0x56C1, .hi = 0x56D5 }, // Hatran
+    .{ .lo = 0x56D6, .hi = 0x56EB }, // Imperial Aramaic
+    .{ .lo = 0x56EC, .hi = 0x5701 }, // Inscriptional Parthian
+    .{ .lo = 0x5702, .hi = 0x5714 }, // Inscriptional Pahlavi
+    .{ .lo = 0x5715, .hi = 0x5726 }, // Psalter_Pahlavi
+    .{ .lo = 0x5727, .hi = 0x573C }, // Elymaic
+    .{ .lo = 0x573D, .hi = 0x5760 }, // Manichaean
+    .{ .lo = 0x5761, .hi = 0x5773 }, // Old_Sogdian
+    .{ .lo = 0x5774, .hi = 0x5788 }, // Sogdian
+    .{ .lo = 0x5789, .hi = 0x579A }, // Old_Uyghur
+    .{ .lo = 0x579B, .hi = 0x57C6 }, // Yezidi
+    .{ .lo = 0x57C7, .hi = 0x57DB }, // Chorasmian
+    .{ .lo = 0x57DC, .hi = 0x57F9 }, // UGARITIC
+    .{ .lo = 0x57FA, .hi = 0x5825 }, // OLD_PERSIAN
+    .{ .lo = 0x5826, .hi = 0x5C83 }, // Cuneiform
+    .{ .lo = 0x5C84, .hi = 0x7054 }, // Egyptian Hieroglyphs
+    .{ .lo = 0x7055, .hi = 0x706F }, // Meroitic_Cursive Meroitic_Hieroglyphs
+    .{ .lo = 0x7070, .hi = 0xFAFF }, // Anatolian_Hieroglyphs
+    .{ .lo = 0xFB00, .hi = 0xFB00 }, // Tangut
+    .{ .lo = 0xFB01, .hi = 0xFB01 }, // Nushu
+    .{ .lo = 0xFB02, .hi = 0xFB3F }, // Khitan_Small_Script
+    .{ .lo = 0xFB40, .hi = 0xFBBF }, // HAN
+    .{ .lo = 0xFBC0, .hi = 0xFBE1 }, // unassigned
+};
+/// The reorder codes (ISO 15924 script codes and the special groups, lowercase) and the index of
+/// their group in `groups`, sorted by code.
+pub const GroupCode = struct { code: []const u8, group: u8 };
+pub const group_codes = [_]GroupCode{
+    .{ .code = "adlm", .group = 105 },
+    .{ .code = "aghb", .group = 129 },
+    .{ .code = "ahom", .group = 52 },
+    .{ .code = "arab", .group = 16 },
+    .{ .code = "armi", .group = 148 },
+    .{ .code = "armn", .group = 12 },
+    .{ .code = "avst", .group = 144 },
+    .{ .code = "bali", .group = 86 },
+    .{ .code = "bamu", .group = 100 },
+    .{ .code = "bass", .group = 101 },
+    .{ .code = "batk", .group = 75 },
+    .{ .code = "beng", .group = 24 },
+    .{ .code = "bhks", .group = 58 },
+    .{ .code = "bopo", .group = 108 },
+    .{ .code = "brah", .group = 56 },
+    .{ .code = "bugi", .group = 73 },
+    .{ .code = "buhd", .group = 71 },
+    .{ .code = "cakm", .group = 80 },
+    .{ .code = "cans", .group = 94 },
+    .{ .code = "cari", .group = 120 },
+    .{ .code = "cham", .group = 85 },
+    .{ .code = "cher", .group = 92 },
+    .{ .code = "chrs", .group = 158 },
+    .{ .code = "copt", .group = 7 },
+    .{ .code = "cpmn", .group = 141 },
+    .{ .code = "cprt", .group = 140 },
+    .{ .code = "currency", .group = 3 },
+    .{ .code = "cyrl", .group = 8 },
+    .{ .code = "deva", .group = 23 },
+    .{ .code = "diak", .group = 49 },
+    .{ .code = "digit", .group = 4 },
+    .{ .code = "dogr", .group = 51 },
+    .{ .code = "dsrt", .group = 124 },
+    .{ .code = "dupl", .group = 126 },
+    .{ .code = "egyp", .group = 162 },
+    .{ .code = "elba", .group = 128 },
+    .{ .code = "elym", .group = 152 },
+    .{ .code = "ethi", .group = 22 },
+    .{ .code = "gara", .group = 104 },
+    .{ .code = "geor", .group = 11 },
+    .{ .code = "glag", .group = 9 },
+    .{ .code = "gong", .group = 54 },
+    .{ .code = "gonm", .group = 53 },
+    .{ .code = "goth", .group = 123 },
+    .{ .code = "gran", .group = 42 },
+    .{ .code = "grek", .group = 6 },
+    .{ .code = "gujr", .group = 26 },
+    .{ .code = "gukh", .group = 136 },
+    .{ .code = "guru", .group = 25 },
+    .{ .code = "hang", .group = 106 },
+    .{ .code = "hani", .group = 168 },
+    .{ .code = "hano", .group = 70 },
+    .{ .code = "hans", .group = 168 },
+    .{ .code = "hant", .group = 168 },
+    .{ .code = "hatr", .group = 147 },
+    .{ .code = "hebr", .group = 13 },
+    .{ .code = "hira", .group = 107 },
+    .{ .code = "hluw", .group = 164 },
+    .{ .code = "hmng", .group = 114 },
+    .{ .code = "hmnp", .group = 115 },
+    .{ .code = "hrkt", .group = 107 },
+    .{ .code = "hung", .group = 97 },
+    .{ .code = "ital", .group = 122 },
+    .{ .code = "java", .group = 87 },
+    .{ .code = "kali", .group = 77 },
+    .{ .code = "kana", .group = 107 },
+    .{ .code = "kawi", .group = 88 },
+    .{ .code = "khar", .group = 57 },
+    .{ .code = "khmr", .group = 81 },
+    .{ .code = "khoj", .group = 39 },
+    .{ .code = "kits", .group = 167 },
+    .{ .code = "knda", .group = 30 },
+    .{ .code = "krai", .group = 137 },
+    .{ .code = "kthi", .group = 36 },
+    .{ .code = "lana", .group = 84 },
+    .{ .code = "laoo", .group = 60 },
+    .{ .code = "latn", .group = 5 },
+    .{ .code = "lepc", .group = 66 },
+    .{ .code = "limb", .group = 68 },
+    .{ .code = "lina", .group = 139 },
+    .{ .code = "linb", .group = 138 },
+    .{ .code = "lisu", .group = 110 },
+    .{ .code = "lyci", .group = 119 },
+    .{ .code = "lydi", .group = 121 },
+    .{ .code = "mahj", .group = 37 },
+    .{ .code = "maka", .group = 74 },
+    .{ .code = "mand", .group = 18 },
+    .{ .code = "mani", .group = 153 },
+    .{ .code = "marc", .group = 65 },
+    .{ .code = "medf", .group = 103 },
+    .{ .code = "mend", .group = 102 },
+    .{ .code = "merc", .group = 163 },
+    .{ .code = "mero", .group = 163 },
+    .{ .code = "mlym", .group = 31 },
+    .{ .code = "modi", .group = 47 },
+    .{ .code = "mong", .group = 89 },
+    .{ .code = "mroo", .group = 133 },
+    .{ .code = "mtei", .group = 33 },
+    .{ .code = "mult", .group = 41 },
+    .{ .code = "mymr", .group = 78 },
+    .{ .code = "nagm", .group = 118 },
+    .{ .code = "nand", .group = 50 },
+    .{ .code = "narb", .group = 143 },
+    .{ .code = "nbat", .group = 146 },
+    .{ .code = "newa", .group = 44 },
+    .{ .code = "nkoo", .group = 20 },
+    .{ .code = "nshu", .group = 166 },
+    .{ .code = "ogam", .group = 95 },
+    .{ .code = "olck", .group = 90 },
+    .{ .code = "onao", .group = 91 },
+    .{ .code = "orkh", .group = 98 },
+    .{ .code = "orya", .group = 27 },
+    .{ .code = "osge", .group = 93 },
+    .{ .code = "osma", .group = 127 },
+    .{ .code = "ougr", .group = 156 },
+    .{ .code = "palm", .group = 145 },
+    .{ .code = "pauc", .group = 113 },
+    .{ .code = "perm", .group = 10 },
+    .{ .code = "phag", .group = 67 },
+    .{ .code = "phli", .group = 150 },
+    .{ .code = "phlp", .group = 151 },
+    .{ .code = "phnx", .group = 14 },
+    .{ .code = "plrd", .group = 111 },
+    .{ .code = "prti", .group = 149 },
+    .{ .code = "punct", .group = 1 },
+    .{ .code = "rjng", .group = 76 },
+    .{ .code = "rohg", .group = 79 },
+    .{ .code = "runr", .group = 96 },
+    .{ .code = "samr", .group = 15 },
+    .{ .code = "sarb", .group = 142 },
+    .{ .code = "saur", .group = 35 },
+    .{ .code = "shaw", .group = 125 },
+    .{ .code = "shrd", .group = 38 },
+    .{ .code = "sidd", .group = 46 },
+    .{ .code = "sind", .group = 40 },
+    .{ .code = "sinh", .group = 32 },
+    .{ .code = "sogd", .group = 155 },
+    .{ .code = "sogo", .group = 154 },
+    .{ .code = "sora", .group = 132 },
+    .{ .code = "soyo", .group = 64 },
+    .{ .code = "space", .group = 0 },
+    .{ .code = "sund", .group = 55 },
+    .{ .code = "sunu", .group = 135 },
+    .{ .code = "sylo", .group = 34 },
+    .{ .code = "symbol", .group = 2 },
+    .{ .code = "syrc", .group = 17 },
+    .{ .code = "tagb", .group = 72 },
+    .{ .code = "takr", .group = 48 },
+    .{ .code = "tale", .group = 82 },
+    .{ .code = "talu", .group = 83 },
+    .{ .code = "taml", .group = 28 },
+    .{ .code = "tang", .group = 165 },
+    .{ .code = "tavt", .group = 61 },
+    .{ .code = "telu", .group = 29 },
+    .{ .code = "tfng", .group = 21 },
+    .{ .code = "tglg", .group = 69 },
+    .{ .code = "thaa", .group = 19 },
+    .{ .code = "thai", .group = 59 },
+    .{ .code = "tibt", .group = 62 },
+    .{ .code = "tirh", .group = 45 },
+    .{ .code = "tnsa", .group = 134 },
+    .{ .code = "todr", .group = 131 },
+    .{ .code = "toto", .group = 116 },
+    .{ .code = "tutg", .group = 43 },
+    .{ .code = "ugar", .group = 159 },
+    .{ .code = "vaii", .group = 99 },
+    .{ .code = "vith", .group = 130 },
+    .{ .code = "wara", .group = 112 },
+    .{ .code = "wcho", .group = 117 },
+    .{ .code = "xpeo", .group = 160 },
+    .{ .code = "xsux", .group = 161 },
+    .{ .code = "yezi", .group = 157 },
+    .{ .code = "yiii", .group = 109 },
+    .{ .code = "zanb", .group = 63 },
+};
+
 pub const Implicit = struct { lo: u21, hi: u21, base: u16, offset: u21 };
 /// UTS #10 §10.1.3: offset 0 = Han form (BBBB = cp & 0x7FFF | 0x8000, AAAA = base + cp >> 15);
 /// else BBBB = (cp - offset) | 0x8000, AAAA = base. Any other code point: base 0xFBC0, Han form.

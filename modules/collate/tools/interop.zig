@@ -61,6 +61,8 @@ const Setting = struct {
     name: []const u8,
     icu: []const u8, // the -u- keywords
     options: collate.Options,
+    /// `Options.reorder` from these codes (built at run time)
+    kr: ?[]const []const u8 = null,
 };
 
 const settings = [_]Setting{
@@ -79,6 +81,18 @@ const settings = [_]Setting{
     .{ .name = "backwards", .icu = "kb-true-ks-level3", .options = .{ .backwards = true } },
     .{ .name = "backwards shifted", .icu = "ka-shifted-kb-true-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .backwards = true } },
     .{ .name = "forwards", .icu = "kb-false-ks-level2", .options = .{ .strength = .secondary, .backwards = false } },
+    .{ .name = "case level primary", .icu = "kc-true-ks-level1", .options = .{ .strength = .primary, .case_level = true } },
+    .{ .name = "case level", .icu = "kc-true-ks-level3", .options = .{ .case_level = true } },
+    .{ .name = "case level upper secondary", .icu = "kc-true-kf-upper-ks-level2", .options = .{ .strength = .secondary, .case_level = true, .case_first = .upper } },
+    .{ .name = "case level shifted", .icu = "ka-shifted-kc-true-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .case_level = true } },
+    .{ .name = "non-ignorable", .icu = "ka-noignore-ks-level3", .options = .{ .alternate = .non_ignorable } },
+    .{ .name = "variable space", .icu = "ka-shifted-kv-space-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .max_variable = .space } },
+    .{ .name = "variable symbol", .icu = "ka-shifted-kv-symbol-ks-level3", .options = .{ .alternate = .shifted, .max_variable = .symbol } },
+    .{ .name = "variable currency numeric", .icu = "ka-shifted-kn-true-kv-currency-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .numeric = true, .max_variable = .currency } },
+    .{ .name = "reorder Grek digit", .icu = "kr-grek-digit-ks-level3", .options = .{}, .kr = &.{ "grek", "digit" } },
+    .{ .name = "reorder Zzzz Latn numeric", .icu = "kn-true-kr-zzzz-latn-ks-level3", .options = .{ .numeric = true }, .kr = &.{ "zzzz", "latn" } },
+    .{ .name = "reorder Hani Zzzz Cyrl shifted", .icu = "ka-shifted-kr-hani-zzzz-cyrl-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted }, .kr = &.{ "hani", "zzzz", "cyrl" } },
+    .{ .name = "reorder root", .icu = "kr-zzzz-ks-level2", .options = .{ .strength = .secondary }, .kr = &.{"zzzz"} },
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -135,25 +149,31 @@ pub fn main(init: std.process.Init) !u8 {
         const plain_pairs = try makePairs(arena, prng.random(), units, 1500);
         const digit_pairs = try makeDigitPairs(arena, prng.random(), units, 1500);
         for (settings) |st| {
-            // the locale's own [backwards 2] (fr-CA) or the setting's
+            var opts = st.options;
+            if (st.kr) |codes| opts.reorder = try collate.Reorder.init(codes);
+            // the locale's own [backwards 2] (fr-CA) and [alternate shifted] (th), or the setting's
             const backwards = st.options.backwards orelse if (coll.tailoring) |t| t.backwards else false;
-            const pairs = if (st.options.numeric and st.options.strength == .identical)
+            const shifted = if (st.options.alternate) |a| a == .shifted else if (coll.tailoring) |t| t.shifted else false;
+            const identical = st.options.strength == .identical;
+            const base = if (st.options.numeric and identical)
                 try withoutForeignPrefix(arena, digit_pairs)
             else if (st.options.numeric)
                 digit_pairs
-            else if (backwards and st.options.strength == .identical)
-                try withoutSharedStart(arena, plain_pairs)
             else
                 plain_pairs;
+            // at the identical level U+0002 counts, so the pairs that would need it are left out
+            const pairs = if ((backwards or shifted) and identical) try withoutSharedStart(arena, base) else base;
             const name = try createCollation(arena, c, loc, st);
-            const asked = if (st.options.alternate == .shifted or (backwards and st.options.strength != .identical))
+            const asked_icu = if ((shifted or backwards) and !identical)
                 try noCommonPrefix(arena, pairs)
-            else if (st.options.numeric and st.options.strength != .identical)
+            else if (st.options.numeric and !identical)
                 try noCommonDigits(arena, pairs)
             else
                 pairs;
+            const fast_latin = st.kr != null or st.options.max_variable != .punct;
+            const asked = if (fast_latin) try noFastLatin(arena, asked_icu) else asked_icu;
             const want = try icuOrder(arena, c, name, asked);
-            const mine = coll.withOptions(st.options);
+            const mine = coll.withOptions(opts);
             var bad: usize = 0;
             for (pairs, want) |p, w| {
                 const got = mine.compare(p[0], p[1]);
@@ -180,6 +200,37 @@ pub fn main(init: std.process.Init) !u8 {
             // the repertoire may miss what the tailoring changes: try its own script letters
             std.debug.print("interop-collate: note: {s} orders this repertoire as root\n", .{loc});
         }
+    }
+
+    std.debug.print("interop-collate: step refused tags\n", .{});
+    // every tag here is refused by the module; ICU refuses the first group too, and applies the
+    // second (where the module refuses rather than approximates)
+    var refused_seq: usize = 0;
+    for ([_]struct { tag: []const u8, icu_refuses: bool }{
+        .{ .tag = "en-u-kr-others", .icu_refuses = true },
+        .{ .tag = "en-u-kr-others-latn", .icu_refuses = true },
+        .{ .tag = "en-u-kr-latn-latn", .icu_refuses = true },
+        .{ .tag = "en-u-kr-hira-kana", .icu_refuses = true },
+        .{ .tag = "en-u-kr-hani-hans", .icu_refuses = true },
+        .{ .tag = "en-u-kr-zzzz-zzzz", .icu_refuses = true },
+        .{ .tag = "en-u-kr-xxxx", .icu_refuses = true },
+        .{ .tag = "en-u-kv-digit", .icu_refuses = true },
+        .{ .tag = "en-u-ka-blanked", .icu_refuses = true },
+        .{ .tag = "en-u-vt-0041", .icu_refuses = true },
+        .{ .tag = "en-u-kh-true", .icu_refuses = true },
+        .{ .tag = "en-u-kr-zyyy", .icu_refuses = false },
+        .{ .tag = "en-u-kc-yes", .icu_refuses = false },
+        .{ .tag = "en-u-kn-yes", .icu_refuses = false },
+        .{ .tag = "en-u-co-foo", .icu_refuses = false },
+    }) |r| {
+        if (collate.Collator.init(r.tag, .{})) |_| fail("{s}: accepted, should be refused", .{r.tag}) else |_| {}
+        refused_seq += 1;
+        const sql = try arena.print("CREATE COLLATION r{d} (provider = icu, locale = '{s}', deterministic = false)", .{ refused_seq, r.tag });
+        const icu_ok = blk: {
+            _ = c.exec(sql, .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (icu_ok == r.icu_refuses) fail("{s}: ICU {s} it, the oracle expected the opposite", .{ r.tag, if (icu_ok) "accepts" else "refuses" });
     }
 
     if (failures != 0) {
@@ -426,6 +477,19 @@ fn makeDigitPairs(arena: std.mem.Allocator, r: std.Random, units: []const []cons
 fn noCommonPrefix(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
     const out = try arena.alloc([2][]const u8, pairs.len);
     for (pairs, out) |p, *o| o.* = .{ p[0], try arena.print("\x02{s}", .{p[1]}) };
+    return out;
+}
+
+/// The pairs with U+034F COMBINING GRAPHEME JOINER (completely ignorable) before the first string.
+/// ICU's `ucol_strcoll` compares Latin letters, ASCII digits and punctuation on a fast path whose
+/// table does not move ASCII digits a `kr` list moves ("1" < "a" under `kr-latn-digit`, while its
+/// sort keys, and ORDER BY, put 1 after a), nor does it make U+00A0 variable under `kv-space`
+/// (the key ignores it in "a\u{A0}b" against "ab", the fast path does not); a code point outside
+/// that table, U+034F, makes it take the full path, whose order is that of its sort keys. Not for
+/// the identical level.
+fn noFastLatin(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
+    const out = try arena.alloc([2][]const u8, pairs.len);
+    for (pairs, out) |p, *o| o.* = .{ try arena.print("\u{34F}{s}", .{p[0]}), p[1] };
     return out;
 }
 

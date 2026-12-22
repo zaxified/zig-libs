@@ -7,7 +7,8 @@
 //! onto an alphabet of tricky fragments (Czech letters, combining marks, cut
 //! multi-byte sequences, 0xFF), or from a pool of whole characters (with
 //! canonically equivalent spellings). Under a random locale, strength,
-//! alternate handling, `numeric`, `case_first` and `backwards` the properties
+//! alternate handling, `numeric`, `case_first`, `backwards`, `case_level`, `max_variable` and
+//! `reorder` the properties
 //! are UTS #10's and the SPEC's:
 //!   - `compare` is a total preorder: `compare(a, a)` is equal, swapping the
 //!     arguments reverses the answer, and on a triple `<=` and `==` are
@@ -38,7 +39,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -90,6 +91,8 @@ const pool = [_]Pair{
 };
 
 const strengths = [_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary, .identical };
+const reorder_codes = [_][]const u8{ "Grek", "latn", "Cyrl", "Hani", "Arab", "Thai", "digit", "space", "punct", "currency", "symbol", "Zzzz", "Hira", "Kana" };
+
 const case_safe_locales = [_][]const u8{ "root", "cs", "cs-CZ", "sk", "pl", "de", "es", "sv", "xx-unknown", "cs_CZ.UTF-8" };
 
 /// The string with each ill-formed maximal subpart replaced by U+FFFD, by
@@ -182,7 +185,11 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         },
     }
     const strength = strengths[src.index(strengths.len)];
-    const alternate: collate.Alternate = if (src.value(bool)) .shifted else .non_ignorable;
+    const alternate: ?collate.Alternate = switch (src.index(3)) {
+        0 => .shifted,
+        1 => .non_ignorable,
+        else => null, // the locale's (th: shifted)
+    };
     if (alternate == .shifted) mark(.shifted);
     if (strength == .identical) mark(.identical);
     const numeric = src.value(bool);
@@ -200,7 +207,20 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         else => null,
     };
     if (backwards orelse false) mark(.backwards);
-    const opts: collate.Options = .{ .strength = strength, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards };
+    const case_level = src.index(4) == 0;
+    if (case_level) mark(.case_level);
+    const max_variable = std.enums.values(collate.MaxVariable)[src.index(4)];
+    if (max_variable != .punct) mark(.max_variable);
+    const reorder: ?collate.Reorder = if (src.index(4) == 0) blk: {
+        // a few codes, special groups and Zzzz among them; a list ICU refuses is refused here
+        var codes: [4][]const u8 = undefined;
+        const n = src.index(codes.len + 1);
+        for (codes[0..n]) |*cd| cd.* = reorder_codes[src.index(reorder_codes.len)];
+        const r = collate.Reorder.init(codes[0..n]) catch break :blk null;
+        mark(.reorder);
+        break :blk r;
+    } else null;
+    const opts: collate.Options = .{ .strength = strength, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards, .case_level = case_level, .max_variable = max_variable, .reorder = reorder };
     const c = try collate.Collator.init(locale_name, opts);
 
     var bufs: [3][40]u8 = undefined;
@@ -280,7 +300,9 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     // a coarser difference survives every finer strength
     for (strengths) |other| {
-        const oc = c.withOptions(.{ .strength = other, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards });
+        var oo = opts;
+        oo.strength = other;
+        const oc = c.withOptions(oo);
         const coarse = if (@backingInt(other) < @backingInt(strength)) oc else c;
         const fine = if (@backingInt(other) < @backingInt(strength)) c else oc;
         const r = coarse.compare(a, b);
@@ -329,7 +351,10 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         for (a) |ch| ascii = ascii and std.ascii.isAlphabetic(ch);
         if (ascii and a.len > 0) {
             for (a, 0..) |ch, i| up[i] = std.ascii.toUpper(ch);
-            const p = c.withOptions(.{ .strength = .primary, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards });
+            var po = opts;
+            po.strength = .primary;
+            po.case_level = false;
+            const p = c.withOptions(po);
             if (p.compare(a, up[0..a.len]) != .eq) return error.CaseIsAPrimaryDifference;
             mark(.case_property);
         }

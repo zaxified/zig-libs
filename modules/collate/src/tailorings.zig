@@ -165,8 +165,12 @@ pub const Tailoring = struct {
     case_first: CaseFirst = .off,
     /// `[backwards 2]`: secondary weights compare from the end (French accents).
     backwards: bool = false,
+    /// `[alternate shifted]`: variable elements are ignorable unless the caller says otherwise (Thai).
+    shifted: bool = false,
     /// `[suppressContractions …]`: root contractions that start with these are not used.
     suppressed: []const u21 = &.{},
+    /// The collation type (`-u-co-`; BCP 47 name) of a table in `variants`.
+    co: []const u8 = "standard",
 };
 
 const af_cps = [_]u21{0x149};
@@ -5981,6 +5985,29 @@ const te_reorder = [_]Reorder{
     .{ .lo = 0x2380, .hi = 0x2E01, .to = 0x2646 },
 };
 
+const th_cps = [_]u21{ 0xE2F, 0xE33, 0xE3A, 0xE45, 0xE46, 0xE4C, 0xE4D, 0xE32, 0xE4D, 0xE45, 0xE4D };
+const th_ces = [_]u64{
+    0x430810208000280,  0x36C9800208000280, 0x36C6810208000283, 0x36D6810208000280,
+    0x36C9800208000281, 0x432810208000280,  0xD58010280,        0x36C9800208000280,
+    0x36C6810208000282, 0x36C9800208000281, 0x36C6810208000281, 0x36C6810208000280,
+};
+const th_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 1, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 1, .key_len = 1, .ce_off = 1, .ce_len = 2 },
+    .{ .key_off = 2, .key_len = 1, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 3, .key_len = 1, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 1, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 5, .key_len = 1, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 7, .ce_len = 2 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 9, .ce_len = 2 },
+    .{ .key_off = 10, .key_len = 1, .ce_off = 11, .ce_len = 1 },
+};
+/// [reorder Thai]
+const th_reorder = [_]Reorder{
+    .{ .lo = 0x3698, .hi = 0x36D7, .to = 0x2380 },
+    .{ .lo = 0x2380, .hi = 0x3697, .to = 0x23C0 },
+};
+
 const tk_cps = [_]u21{ 0x41, 0x308, 0x43, 0x327, 0x4E, 0x30C, 0x4F, 0x308, 0x53, 0x327, 0x55, 0x308, 0x59, 0x301, 0x5A, 0x30C, 0x61, 0x308, 0x63, 0x327, 0x6E, 0x30C, 0x6F, 0x308, 0x73, 0x327, 0x75, 0x308, 0x79, 0x301, 0x7A, 0x30C };
 const tk_ces = [_]u64{
     0x23E7818208000281, 0x23B4818208000281, 0x2505818208000281, 0x252C818208000281,
@@ -6367,7 +6394,7 @@ const yo_entries = [_]Entry{
     .{ .key_off = 16, .key_len = 2, .ce_off = 8, .ce_len = 1 },
 };
 
-/// Sorted by name.
+/// The default collation of each locale, sorted by name.
 pub const all = [_]Tailoring{
     .{ .name = "af", .cps = &af_cps, .entries = &af_entries, .ces = &af_ces },
     .{ .name = "am", .cps = &am_cps, .entries = &am_entries, .ces = &am_ces, .reorder = &am_reorder },
@@ -6453,6 +6480,7 @@ pub const all = [_]Tailoring{
     .{ .name = "sv", .cps = &sv_cps, .entries = &sv_entries, .ces = &sv_ces },
     .{ .name = "ta", .cps = &ta_cps, .entries = &ta_entries, .ces = &ta_ces, .reorder = &ta_reorder },
     .{ .name = "te", .cps = &te_cps, .entries = &te_entries, .ces = &te_ces, .reorder = &te_reorder },
+    .{ .name = "th", .cps = &th_cps, .entries = &th_entries, .ces = &th_ces, .reorder = &th_reorder, .shifted = true },
     .{ .name = "tk", .cps = &tk_cps, .entries = &tk_entries, .ces = &tk_ces },
     .{ .name = "tn", .cps = &tn_cps, .entries = &tn_entries, .ces = &tn_ces },
     .{ .name = "to", .cps = &to_cps, .entries = &to_entries, .ces = &to_ces },
@@ -6467,18 +6495,19 @@ pub const all = [_]Tailoring{
     .{ .name = "yo", .cps = &yo_cps, .entries = &yo_entries, .ces = &yo_ces },
 };
 
+/// The other collation types (`-u-co-`) of the locales and of the root, sorted by name and type.
+pub const variants = [_]Tailoring{};
+
 /// Locales CLDR tailors with rules this module does not apply (the reason after each).
 pub const unsupported = [_][]const u8{
-    "cu", // [caseLevel on]
     "ja", // [strength 3]
     "ko", // Hanja after Hangul: large data, deferred until a consumer needs it
-    "th", // [alternate shifted]
     "zh", // default collation pinyin has no rules here
     "zh-Hant", // default collation stroke has no rules here
 };
 
 /// CLDR tailors these, but ICU 76 does not apply the tailoring: they sort as root here too (kk-Arab as kk).
-pub const not_in_icu = [_][]const u8{ "aa", "bal", "bal-Latn", "dz", "kk-Arab", "sa", "ssy", "vo", "wae" };
+pub const not_in_icu = [_][]const u8{ "aa", "bal", "bal-Latn", "cu", "dz", "kk-Arab", "sa", "ssy", "vo", "wae" };
 
 /// CLDR parentLocales that lead to a tailored locale: name, parent.
 pub const parents = [_][2][]const u8{

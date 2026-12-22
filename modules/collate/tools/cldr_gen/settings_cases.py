@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Writes src/settings_test.zig: pairs of strings under the CLDR settings `[reorder]`,
 `[caseFirst]`, `[backwards 2]`, `[suppressContractions]`, `[before 2]` and `[last secondary
-ignorable]` (Arabic), in a gap of more tailored primaries than one byte holds (Burmese), and in
-locales whose rules the generator once missed, each with the order ICU gives it.
+ignorable]` (Arabic), `[alternate shifted]` (Thai), in a gap of more tailored primaries than one
+byte holds (Burmese), under the keywords `kc`, `kv` and `kr`, and in locales whose rules the
+generator once missed, each with the order ICU gives it.
 
 Every expected order comes from ICU, never from this module: the script sends each pair to a
 PostgreSQL server built with ICU (a nondeterministic ICU collation per locale tag; the tags carry
@@ -232,6 +233,83 @@ CASES = [
     ("km-u-kk-kf-upper", "a\u17b4", "a", "… reset to [last tertiary ignorable]"),
     ("ur-u-kk-kf-upper", "a\u0610b", "ab", "a tertiary element after lowercase under uppercase first"),
     ("ur-u-kk-kb", "a\u0610", "a", "a tertiary element has no secondary weight backwards"),
+    # th: [alternate shifted] as the locale's default (2026-12-22)
+    ("th-u-kk", "a-b", "ab", "Thai: punctuation ignorable by default"),
+    ("th-u-kk-ka-noignore", "a-b", "ab", "… unless ka-noignore"),
+    ("th-u-kk-ks-level4", "a-b", "ab", "… and counted at the quaternary level"),
+    ("th-u-kk-kv-space", "a-b", "ab", "… or only spaces are variable"),
+    ("th-u-kk", "\u0e2f", "\u0e5a", "[before 1] a punctuation mark: PAIYANNOI is variable"),
+    ("th-u-kk", "\u0e2f", "\u0e01", "… before the letters"),
+    ("th-u-kk", "\u0e01\u0e33", "\u0e01\u0e32\u0e4d", "SARA AM a tertiary variant of SARA AA + NIKHAHIT"),
+    ("th-u-kk", "\u0e01\u0e4d", "\u0e01\u0e30", "NIKHAHIT before SARA A"),
+    ("th-u-kk", "\u0e3a", "\u0e44", "PHINTHU after SARA AI MAIMALAI"),
+    ("th-u-kk", "\u0e01", "a", "[reorder Thai]"),
+    # -u-kc: the case level (2026-12-22)
+    ("und-u-kk-kc-ks-level1", "a", "A", "case level at primary strength: case counts"),
+    ("und-u-kk-kc-ks-level1", "a", "\u00e1", "… accents do not"),
+    ("und-u-kk-kc-ks-level1", "\u00e1", "A", "… so the case decides"),
+    ("und-u-kk-kc-ks-level2", "\u00e1", "A", "at secondary strength the accent comes first"),
+    ("und-u-kk-kc-ks-level2", "a", "A", "… then the case"),
+    ("und-u-kk-kc-kf-upper-ks-level1", "a", "A", "uppercase first on the case level"),
+    ("und-u-kk-kc", "aB", "\uff41b", "the case level before the tertiary one"),
+    ("und-u-kk", "aB", "\uff41b", "… which alone orders the other way"),
+    ("und-u-kk-kc-kf-upper", "aB", "\uff41b", "… and uppercase first"),
+    ("und-u-kk-kc", "\u01c5", "\u01c4", "mixed case before uppercase"),
+    ("und-u-kk-kc-ks-level1", "\u01c5", "\u01c6", "mixed case after lowercase"),
+    ("und-u-kk-kc-kf-lower", "\u01c5", "\u01c6", "kf-lower is the default order"),
+    ("und-u-kk-kc-ka-shifted-ks-level1", "a-B", "ab", "shifted: a variable has no case, the B has"),
+    ("und-u-kk-kc-ka-shifted", "a-B", "Ab", "… the first case difference decides"),
+    ("und-u-kk-kc-ks-level1", "\u4e00A", "\u4e00a", "an implicit weight: one case for both its elements"),
+    ("und-u-kk-kc-kn-ks-level1", "a12B", "a12b", "a number has one lowercase element"),
+    ("und-u-kk-kc", "a\u0001B", "aB", "a completely ignorable character has no case"),
+    ("da-u-kk-kc-ks-level1", "a", "A", "Danish [caseFirst upper] on the case level"),
+    ("da-u-kk-kc", "\u00e5", "AA", "… with a tailored contraction"),
+    ("my-u-kk-kc-ks-level1", "\u1031\u1011\u1039A", "\u1031\u1011\u1039a", "a long gap: its second element has no case"),
+    # -u-kv: the last variable group (2026-12-22)
+    ("und-u-kk-ka-shifted-kv-space", "a-b", "ab", "kv-space: punctuation counts"),
+    ("und-u-kk-ka-shifted-kv-space", "a b", "ab", "… spaces do not"),
+    # U+034F: a strcoll fast path does not make U+00A0 variable under kv-space; its sort keys do
+    ("und-u-kk-ka-shifted-kv-space", "\u034fa\u00a0b", "ab", "… nor no-break spaces"),
+    ("und-u-kk-ka-shifted-kv-symbol", "a+b", "ab", "kv-symbol: symbols are ignorable"),
+    ("und-u-kk-ka-shifted-kv-symbol", "a$b", "ab", "… currency signs are not"),
+    ("und-u-kk-ka-shifted-kv-currency", "a$b", "ab", "kv-currency: currency signs are ignorable"),
+    ("und-u-kk-ka-shifted-kv-currency", "a\u20c0b", "ab", "… up to the last one"),
+    ("und-u-kk-ka-shifted-kv-currency", "a1b", "ab", "… digits are not"),
+    ("und-u-kk-ka-shifted-kv-currency-kn", "a$12", "a12", "… nor numbers"),
+    ("und-u-kk-ka-shifted-kv-currency-kn-ks-level4", "a$12", "a12", "… at the quaternary level the sign counts"),
+    ("und-u-kk-ka-shifted-kv-symbol-kn", "a2105344", "a$2301952", "the digits of a number are never variable"),
+    ("und-u-kk-ka-shifted-kv-currency-ks-level4", "a$b", "a+b", "quaternary weights keep the root order"),
+    ("und-u-kk-ka-noignore-kv-currency", "a$b", "ab", "kv has no effect without shifted"),
+    # -u-kr: a script order of the caller's own (2026-12-22)
+    ("en-u-kk-kr-grek", "\u03b1", "a", "Greek first"),
+    ("en-u-kk-kr-latn-digit", "\u0661", "a", "a special group named: digits after Latin"),
+    # ICU's strcoll compares ASCII digits it reorders on its fast Latin path, which leaves them in
+    # their root place ("1" < "a" here, while ORDER BY, from ICU's sort keys, puts 1 after a); a
+    # completely ignorable U+034F at the start keeps it on the full path
+    ("en-u-kk-kr-latn-digit", "\u034f1", "a", "… ASCII digits too"),
+    ("en-u-kk-kr-latn-digit-kn", "12", "a", "… numbers too"),
+    ("en-u-kk-kr-latn-digit-kn", "a2", "a10", "… in order of their value"),
+    ("en-u-kk-kr-zzzz-latn", "a", "\u03b1", "Zzzz: Latin after the others"),
+    ("en-u-kk-kr-zzzz-latn", "a", "\u4e00", "… after Han too"),
+    ("en-u-kk-kr-grek-zzzz-cyrl", "\u0436", "\u4e00", "named after Zzzz: last"),
+    ("en-u-kk-kr-zzzz-latn", "a", "\U00050000", "… after unassigned code points too"),
+    ("en-u-kk-kr-hani-zzzz-cyrl", "\U00050000", "\u0436", "… which follow the others"),
+    ("en-u-kk-kr-hani", "\U00050000", "\u4e00", "unassigned code points stay after the groups not named"),
+    ("en-u-kk-kr-grek-zzzz-cyrl", "\u03b1", "a", "named before it: first"),
+    ("en-u-kk-kr-zzzz-latn-grek", "\u03b1", "a", "two named after Zzzz, in the order given"),
+    ("en-u-kk-kr-latn-zzzz", "1", "a", "the special groups not named stay first"),
+    ("ru-u-kk-kr-latn", "\u044f", "a", "kr replaces the locale's [reorder]"),
+    ("ru-u-kk-kr-zzzz", "\u044f", "a", "… Zzzz alone is the root order"),
+    ("en-u-kk-kr-hani", "\u4e00", "a", "Han first"),
+    ("en-u-kk-kr-punct-space", "-", " ", "punctuation before spaces"),
+    ("en-u-kk-kr-digit", "1", "-", "digits after the special groups not named"),
+    ("en-u-kk-kr-digit-kn", "12", "-", "… numbers too"),
+    ("en-u-kk-kr-currency-digit", "$", "-", "currency named, punctuation not"),
+    ("en-u-kk-kr-kana", "\u3042", "a", "Kana moves Hiragana: one group"),
+    ("en-u-kk-kr-hrkt", "\u3042", "a", "… and so does Hrkt"),
+    ("bo-u-kk-kr-latn", "\u0f0d", "\u0f40", "a [before 1] item stays with its group"),
+    ("cs-u-kk-kr-grek", "ch", "h", "tailored letters keep their place"),
+    ("cs-u-kk-kr-grek", "\u03b1", "ch", "… after a moved group"),
     # the identical level: U+FFFE before every other code point, after the end of the string
     ("und-u-kk-ks-identic", "a\ufffe", "a\u0001\ufffe", "U+FFFE before U+0001"),
     ("und-u-kk-ks-identic", "a", "a\ufffe", "the end before U+FFFE"),
@@ -280,7 +358,7 @@ def main():
         o.write(f"    .{{ .locale = {zs(loc)}, .a = {zs(x)}, .b = {zs(y)}, .icu = {order}, .what = {zs(what)} }},\n")
     o.write("};\n\n")
     o.write(
-        """test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContractions], [before 2]) and long gaps order as ICU does" {
+        """test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContractions], [before 2], [alternate shifted]), long gaps and the kc, kv and kr keywords order as ICU does" {
     const gpa = testing.allocator;
     for (cases) |c| {
         const coll = try collate.Collator.init(c.locale, .{});

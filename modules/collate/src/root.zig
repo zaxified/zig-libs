@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! collate — language-sensitive string order: the Unicode Collation Algorithm (UTS #10) over
-//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 96 locales (Czech "ch" after "h",
+//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 97 locales (Czech "ch" after "h",
 //! "č" after "c"; Slovak, Polish, Hungarian, Spanish "ñ", the Nordic and Baltic orders; Russian,
 //! Greek, Hebrew, Arabic, Hindi, Burmese … with their own script first; Danish uppercase first; French
 //! Canadian accents …).
@@ -28,28 +28,36 @@
 //! `numeric = true` (or the name `cs-u-kn`) orders runs of digits by their value: "Faktura 2"
 //! before "Faktura 10", ICU's `UCOL_NUMERIC_COLLATION`.
 //!
+//! ICU's other attributes: `max_variable` (`-u-kv`) sets which groups `.shifted` ignores (spaces
+//! only, or up to symbols or currency signs); `case_level` (`-u-kc`) compares case on a level of
+//! its own, so `.primary` with it tells "a" from "A" but not from "á"; `reorder` (`-u-kr`) is a
+//! script order of the caller's own ("Grek Latn": Greek first).
+//!
 //! A locale is a BCP 47 tag or a POSIX name (`cs`, `cs-CZ`, `cs_CZ.UTF-8`, `nb-NO`); unknown
 //! languages sort as root, as in ICU. A tailoring's settings apply as in ICU: `[reorder]` (the
 //! locale's scripts before Latin, by ICU's script groups), `[caseFirst upper]` (Danish, Maltese),
-//! `[backwards 2]` (French Canadian), `[suppressContractions]` (Serbian, Macedonian …);
-//! `case_first` and `backwards` set them for any locale. CLDR tailorings that need rules this
-//! module does not apply (Chinese pinyin/stroke, Japanese, Korean Hanja, Thai, Church Slavonic)
-//! are refused with `error.UnsupportedLocale` instead of being sorted as root;
-//! `unsupportedLocales` lists them.
+//! `[backwards 2]` (French Canadian), `[suppressContractions]` (Serbian, Macedonian …),
+//! `[alternate shifted]` (Thai: spaces and punctuation are ignorable unless `alternate` says
+//! otherwise); `case_first`, `backwards` and `alternate` set them for any locale. CLDR tailorings
+//! that need rules this module does not apply (Chinese pinyin/stroke, Japanese, Korean Hanja) are
+//! refused with `error.UnsupportedLocale` instead of being sorted as root; `unsupportedLocales`
+//! lists them.
 //!
-//! CLDR also tailors aa, bal, dz, sa, ssy, vo and wae, but ICU 76 sorts them as root; so does
+//! CLDR also tailors aa, bal, cu, dz, sa, ssy, vo and wae, but ICU 76 sorts them as root; so does
 //! this module (`not_in_icu`), so that a client agrees with the server. kk-Arab gets the kk order,
 //! as in ICU 76.
 //!
-//! Four places where ICU (and so PostgreSQL) answers differently: ICU's
+//! Places where ICU (and so PostgreSQL) answers differently: ICU's
 //! default `normalization = off` does not reorder marks typed out of canonical order (text that
 //! is not FCD; PostgreSQL collations with `-u-kk-true` agree with this module), and
 //! `ucol_strcoll` with `alternate = shifted` compares what follows an identical prefix without
 //! the "after a variable" context, so a mark after "x'U+0001" can count there although ICU's
 //! own sort key ignores it; and with `-u-kn` in a tailored locale it can compare from the middle
 //! of a number written in digits outside ASCII; with backwards accents it compares what follows
-//! an identical prefix alone (pa-u-kb: U+0A3C < U+0A3C U+0A70 there, > in ICU's sort keys). This
-//! module follows UTS #10 and ICU's sort keys.
+//! an identical prefix alone (pa-u-kb: U+0A3C < U+0A3C U+0A70 there, > in ICU's sort keys).
+//! `ucol_strcoll`'s fast path for Latin text also ignores a `kr` list's move of ASCII digits
+//! ("1" < "a" under `kr-latn-digit`) and does not make U+00A0 variable under `kv-space`. This
+//! module follows UTS #10 and ICU's sort keys (and so `ORDER BY`).
 //!
 //! Input is UTF-8; an ill-formed sequence counts as U+FFFD per maximal subpart (ICU does the
 //! same). Nothing allocates except `sortKeyAlloc`.
@@ -63,7 +71,7 @@ const tl = @import("tailorings.zig");
 pub const not_in_icu = tl.not_in_icu;
 
 pub const meta = .{
-    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 96 locales (cs, sk, pl, ru, el, he, ar, hi, my, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value, script reordering, case first, backwards accents; CLDR 46 = ICU 76",
+    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 97 locales (cs, sk, pl, ru, el, he, ar, hi, my, th, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted with max variable, numbers by value, script reordering (the locale's or the caller's), case first, case level, backwards accents; CLDR 46 = ICU 76",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -100,9 +108,36 @@ pub const Alternate = enum {
     shifted,
 };
 
+/// The last special group whose elements `alternate = .shifted` makes ignorable (ICU
+/// `UCOL_MAX_VARIABLE`, `-u-kv`): each takes the groups before it too, in the root order space,
+/// punctuation, symbols, currency signs.
+pub const MaxVariable = enum {
+    /// Spaces only: "a-b" < "ab" even when shifted, "a b" = "ab".
+    space,
+    /// Spaces and punctuation (the default).
+    punct,
+    /// Plus the symbols ("a+b" = "ab").
+    symbol,
+    /// Plus the currency signs ("a$b" = "ab"); never digits or numbers.
+    currency,
+};
+
 pub const Options = struct {
     strength: Strength = .tertiary,
-    alternate: Alternate = .non_ignorable,
+    /// Null keeps the locale's own setting: `.shifted` for Thai (CLDR `[alternate shifted]`),
+    /// `.non_ignorable` for every other locale. ICU `UCOL_ALTERNATE_HANDLING`, `-u-ka`.
+    alternate: ?Alternate = null,
+    /// Which elements are variable under `alternate = .shifted` (ICU `UCOL_MAX_VARIABLE`, `-u-kv`).
+    max_variable: MaxVariable = .punct,
+    /// A level for case alone, between the secondary and the tertiary level (ICU
+    /// `UCOL_CASE_LEVEL`, `-u-kc`): with `.primary` strength "a" < "A" but "a" = "á"; with
+    /// `.secondary`, "a" < "á" < "A". Lowercase sorts first, uppercase first with `case_first =
+    /// .upper`; the tertiary level then leaves case out. Elements without a secondary weight have
+    /// no case (at `.primary` strength: without a primary weight).
+    case_level: bool = false,
+    /// A script order of the caller's own instead of the locale's `[reorder]` (ICU
+    /// `ucol_setReorderCodes`, `-u-kr`); null keeps the locale's. See `Reorder`.
+    reorder: ?Reorder = null,
     /// A run of decimal digits (of any script) counts as one number: "a2" < "a10", and
     /// "a02" = "a2" at every strength but `.identical` (ICU `UCOL_NUMERIC_COLLATION`, `-u-kn`).
     /// Only the digits count, not signs, decimal points or group separators ("1.10" > "1.9"),
@@ -118,6 +153,120 @@ pub const Options = struct {
 };
 
 pub const CaseFirst = tl.CaseFirst;
+
+/// A script order (ICU `ucol_setReorderCodes`, the `-u-kr` keyword): the groups named come first,
+/// in the order given, after the special groups not named (space, punctuation, symbols, currency,
+/// digits, in that order); the groups not named follow in root order, code points without a
+/// script (unassigned) last. `Zzzz` stands for those: groups named after it go after them, at the
+/// end (UTS #35 also spells it `others`, which ICU 76 refuses, and so does this module). Scripts
+/// that ICU puts in one group
+/// move together (Hiragana and Katakana; Han with `Hans` and `Hant`), and only their letters'
+/// primary weights move: "Grek Latn" puts "α" before "a", while accents, case and the order within
+/// a script stay. An empty list, or `Zzzz` alone, is the root order (no locale `[reorder]`).
+pub const Reorder = struct {
+    moves: [max_moves]tl.Reorder = undefined,
+    len: u8 = 0,
+
+    /// The most codes a list may have (ICU takes more; a longer list is refused).
+    pub const max_codes = 16;
+    /// Moved ranges: the unnamed special groups, the named groups and the unnamed runs between
+    /// them break the root order in at most 2 * max_codes + 6 places.
+    const max_moves = 2 * max_codes + 6;
+
+    /// The root order: no group moves.
+    pub const none: Reorder = .{ .len = 0 };
+
+    pub const InitError = error{
+        /// A code that names no group here (ISO 15924 codes of scripts without characters in
+        /// the root collation, such as `Zyyy`, are refused too; ICU skips them), a group named
+        /// twice (also through a code of the same group: `Hira` and `Kana`), `Zzzz` twice, or
+        /// more than `max_codes` codes. ICU refuses all of these but `Zyyy` and a long list.
+        InvalidReorder,
+    };
+
+    /// The order for `codes`: ISO 15924 script codes (`Grek`, `latn`; any case), `space`,
+    /// `punct`, `symbol`, `currency`, `digit`, and `Zzzz`.
+    pub fn init(codes: []const []const u8) InitError!Reorder {
+        if (codes.len > max_codes) return error.InvalidReorder;
+        const n_groups = rt.groups.len;
+        var placed: [n_groups]bool = @splat(false);
+        var low: [max_codes]u8 = undefined; // named before `Zzzz`
+        var n_low: usize = 0;
+        var high: [max_codes]u8 = undefined; // named after it
+        var n_high: usize = 0;
+        var others = false;
+        for (codes) |code| {
+            if (std.ascii.eqlIgnoreCase(code, "zzzz")) {
+                if (others) return error.InvalidReorder;
+                others = true;
+                continue;
+            }
+            const g = groupOf(code) orelse return error.InvalidReorder;
+            if (placed[g]) return error.InvalidReorder;
+            placed[g] = true;
+            if (others) {
+                high[n_high] = g;
+                n_high += 1;
+            } else {
+                low[n_low] = g;
+                n_low += 1;
+            }
+        }
+        // ICU's makeReorderRanges: the special groups not named first, then the named ones, the
+        // rest in root order, and the ones named after `Zzzz` last
+        var order: [n_groups]u8 = undefined;
+        var n: usize = 0;
+        for (0..special_groups) |g| if (!placed[g]) {
+            order[n] = @intCast(g);
+            n += 1;
+        };
+        for (low[0..n_low]) |g| {
+            order[n] = g;
+            n += 1;
+        }
+        for (special_groups..n_groups) |g| if (!placed[g]) {
+            order[n] = @intCast(g);
+            n += 1;
+        };
+        for (high[0..n_high]) |g| {
+            order[n] = g;
+            n += 1;
+        }
+        std.debug.assert(n == n_groups);
+        var r: Reorder = .{};
+        var at: u16 = rt.groups[0].lo;
+        for (order[0..n]) |g| {
+            const grp = rt.groups[g];
+            if (at != grp.lo) {
+                const prev = if (r.len > 0) &r.moves[r.len - 1] else null;
+                if (prev != null and prev.?.hi + 1 == grp.lo and prev.?.to -% prev.?.lo == at -% grp.lo) {
+                    prev.?.hi = grp.hi;
+                } else {
+                    std.debug.assert(r.len < max_moves);
+                    r.moves[r.len] = .{ .lo = grp.lo, .hi = grp.hi, .to = at };
+                    r.len += 1;
+                }
+            }
+            at += grp.hi - grp.lo + 1;
+        }
+        return r;
+    }
+
+    fn slice(self: *const Reorder) []const tl.Reorder {
+        return self.moves[0..self.len];
+    }
+
+    fn groupOf(code: []const u8) ?u8 {
+        var buf: [8]u8 = undefined;
+        if (code.len > buf.len) return null;
+        const lower = std.ascii.lowerString(&buf, code);
+        for (rt.group_codes) |gc| if (std.mem.eql(u8, gc.code, lower)) return gc.group;
+        return null;
+    }
+};
+
+/// space, punct, symbol, currency, digit: the first groups of `rt.groups`.
+const special_groups = 5;
 
 pub const Error = error{
     /// CLDR tailors the locale with rules this module does not apply (see `unsupportedLocales`).
@@ -147,11 +296,13 @@ pub const Collator = struct {
     /// The collation keywords of a `-u-` extension are applied as ICU applies them, and win over
     /// `options` (the name is the more specific: PostgreSQL's ICU collations carry them, e.g.
     /// `und-u-ks-level2`): `ks` (`level1`…`level4`, `identic`) sets the strength, `ka` (`noignore`,
-    /// `shifted`) the alternate handling, `kn` (`true`, `false`; no value is `true`) `numeric`,
-    /// `kf` (`upper`, `lower`, `false`) `case_first`, `kb` (`true`, `false`; no value is `true`)
-    /// `backwards`. Keywords naming a setting this module does not apply are `UnsupportedLocale`,
-    /// never approximated: `co` other than `standard`, `kc`, `kh` other than `false`, `kr`, `kv`
-    /// other than `punct`, `vt`. Other
+    /// `shifted`) the alternate handling, `kv` (`space`, `punct`, `symbol`, `currency`)
+    /// `max_variable`, `kc` (`true`, `false`; no value is `true`) `case_level`, `kr` (script codes,
+    /// as many values as `Reorder.init` takes) `reorder`, `kn` (`true`, `false`; no value is `true`)
+    /// `numeric`, `kf` (`upper`, `lower`, `false`) `case_first`, `kb` (`true`, `false`; no value is
+    /// `true`) `backwards`. Keywords naming a setting this module does not apply, and values ICU
+    /// refuses (a `kr` list `Reorder.init` refuses), are `UnsupportedLocale`, never approximated:
+    /// `co` other than `standard`, `kh` other than `false`, `vt`. Other
     /// `-u-` keys (`ca`, `nu`, …), `-t-` and `-x-` (`cs-CZ-x-icu`) do not change the order and are
     /// ignored. ICU's `@key=value` form takes only `collation=standard`; a glibc modifier
     /// (`@euro`) is ignored.
@@ -172,10 +323,9 @@ pub const Collator = struct {
 
     /// The order of `a` and `b` (ICU `ucol_strcoll`). No allocation.
     pub fn compare(self: Collator, a: []const u8, b: []const u8) std.math.Order {
-        const top = self.topLevel();
-        var level: u3 = 1;
-        while (level <= top) : (level += 1) {
-            if (level == 2 and self.backwards()) {
+        const ls = self.levels();
+        for (ls.items[0..ls.len]) |level| {
+            if (level == .secondary and self.backwards()) {
                 var ba: Backwards = .{ .c = &self, .s = a };
                 var bb: Backwards = .{ .c = &self, .s = b };
                 while (true) {
@@ -216,11 +366,10 @@ pub const Collator = struct {
     /// A byte string whose `std.mem.order` is `compare`'s order (ICU `ucol_getSortKey`, in
     /// its own format: keys from different versions of this module do not compare).
     pub fn sortKey(self: Collator, w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-        const top = self.topLevel();
-        var level: u3 = 1;
-        while (level <= top) : (level += 1) {
-            if (level > 1) try w.splatByteAll(0, levelWidth(level - 1));
-            if (level == 2 and self.backwards()) {
+        const ls = self.levels();
+        for (ls.items[0..ls.len], 0..) |level, k| {
+            if (k > 0) try w.splatByteAll(0, levelWidth(ls.items[k - 1]));
+            if (level == .secondary and self.backwards()) {
                 var bw: Backwards = .{ .c = &self, .s = s };
                 while (bw.next()) |wt| try writeWeight(w, wt, levelWidth(level));
                 continue;
@@ -229,7 +378,7 @@ pub const Collator = struct {
             while (it.nextWeight(level)) |wt| try writeWeight(w, wt, levelWidth(level));
         }
         if (self.options.strength == .identical) {
-            try w.splatByteAll(0, levelWidth(top));
+            try w.splatByteAll(0, levelWidth(ls.items[ls.len - 1]));
             var n: Nfd = .{ .s = s };
             while (n.next()) |cp| try writeWeight(w, identicalWeight(cp), 3);
         }
@@ -255,20 +404,43 @@ pub const Collator = struct {
         return if (self.tailoring) |t| t.backwards else false;
     }
 
-    fn topLevel(self: Collator) u3 {
-        return switch (self.options.strength) {
-            .primary => 1,
-            .secondary => 2,
-            .tertiary => 3,
-            .quaternary, .identical => if (self.options.alternate == .shifted) 4 else 3,
-        };
+    /// Whether variable elements are ignorable: the options', else the locale's.
+    fn shifted(self: Collator) bool {
+        if (self.options.alternate) |a| return a == .shifted;
+        return if (self.tailoring) |t| t.shifted else false;
+    }
+
+    /// The levels compared, in order (ICU: the case level after the secondary one).
+    fn levels(self: Collator) Levels {
+        var l: Levels = .{};
+        const st = self.options.strength;
+        l.add(.primary);
+        if (st != .primary) l.add(.secondary);
+        if (self.options.case_level) l.add(.case);
+        if (st != .primary and st != .secondary) l.add(.tertiary);
+        if ((st == .quaternary or st == .identical) and self.shifted()) l.add(.quaternary);
+        return l;
     }
 };
 
-fn levelWidth(level: u3) usize {
+const Level = enum { primary, secondary, case, tertiary, quaternary };
+
+const Levels = struct {
+    items: [5]Level = undefined,
+    len: usize = 0,
+
+    fn add(self: *Levels, level: Level) void {
+        self.items[self.len] = level;
+        self.len += 1;
+    }
+};
+
+/// Bytes of a level's weights in a sort key (the case level's are 1..3).
+fn levelWidth(level: Level) usize {
     return switch (level) {
-        1, 2, 4 => 3,
-        else => 2,
+        .primary, .secondary, .quaternary => 3,
+        .case => 1,
+        .tertiary => 2,
     };
 }
 
@@ -309,10 +481,10 @@ fn applyKeywords(name: []const u8, opts: *Options) Error!void {
     var it = std.mem.tokenizeAny(u8, name[0..end], "-_");
     var in_u = false;
     var key: ?[]const u8 = null; // the open keyword
-    var values: usize = 0;
+    var kw: Keyword = .{};
     while (it.next()) |sub| {
         if (sub.len == 1) { // a singleton: `u`, `t`, `x`, …
-            if (key) |k| try applyKeyword(k, null, values, opts);
+            if (key) |k| try applyKeyword(k, null, &kw, opts);
             key = null;
             if (std.ascii.toLower(sub[0]) == 'x') return; // private use: the rest is opaque
             in_u = std.ascii.toLower(sub[0]) == 'u';
@@ -320,32 +492,50 @@ fn applyKeywords(name: []const u8, opts: *Options) Error!void {
         }
         if (!in_u) continue;
         if (sub.len == 2) { // a new key
-            if (key) |k| try applyKeyword(k, null, values, opts);
+            if (key) |k| try applyKeyword(k, null, &kw, opts);
             key = sub;
-            values = 0;
+            kw = .{};
         } else if (key) |k| { // a value of the open key (an attribute before any key is skipped)
-            try applyKeyword(k, sub, values, opts);
-            values += 1;
+            try applyKeyword(k, sub, &kw, opts);
+            kw.values += 1;
         }
     }
-    if (key) |k| try applyKeyword(k, null, values, opts);
+    if (key) |k| try applyKeyword(k, null, &kw, opts);
 }
 
-/// One `-u-` keyword: `value` null closes the key (`values` values were seen; none means `true`).
-fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Options) Error!void {
+/// The values of the open `-u-` key seen so far.
+const Keyword = struct {
+    values: usize = 0,
+    /// `kr`'s codes.
+    codes: [Reorder.max_codes][]const u8 = undefined,
+};
+
+/// One `-u-` keyword: `value` null closes the key (`kw.values` values were seen; none means `true`).
+fn applyKeyword(key: []const u8, value: ?[]const u8, kw: *Keyword, opts: *Options) Error!void {
     const eq = std.ascii.eqlIgnoreCase;
+    if (eq(key, "kr")) { // a list of codes
+        if (value) |v| {
+            if (kw.values >= Reorder.max_codes) return error.UnsupportedLocale;
+            kw.codes[kw.values] = v;
+        } else {
+            if (kw.values == 0) return error.UnsupportedLocale;
+            opts.reorder = Reorder.init(kw.codes[0..kw.values]) catch return error.UnsupportedLocale;
+        }
+        return;
+    }
     if (value == null) {
-        if (values > 0) return;
+        if (kw.values > 0) return;
         // a key without a value means `true`
         if (eq(key, "kn")) opts.numeric = true;
         if (eq(key, "kb")) opts.backwards = true;
-        for ([_][]const u8{ "co", "ks", "ka", "kf", "kc", "kh", "kr", "kv", "vt" }) |k|
+        if (eq(key, "kc")) opts.case_level = true;
+        for ([_][]const u8{ "co", "ks", "ka", "kf", "kh", "kv", "vt" }) |k|
             if (eq(key, k)) return error.UnsupportedLocale;
         return;
     }
     const v = value.?;
-    if (values > 0) { // a second value: only `kr` (refused anyway) and non-collation keys have them
-        for ([_][]const u8{ "co", "ks", "ka", "kn", "kf", "kc", "kb", "kh", "kv", "kr", "vt" }) |k|
+    if (kw.values > 0) { // a second value: only non-collation keys have them
+        for ([_][]const u8{ "co", "ks", "ka", "kn", "kf", "kc", "kb", "kh", "kv", "vt" }) |k|
             if (eq(key, k)) return error.UnsupportedLocale;
         return;
     }
@@ -366,11 +556,15 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Optio
             return error.UnsupportedLocale;
     } else if (eq(key, "kb")) {
         opts.backwards = if (eq(v, "true")) true else if (eq(v, "false")) false else return error.UnsupportedLocale;
-    } else if (eq(key, "kc") or eq(key, "kh")) {
+    } else if (eq(key, "kc")) {
+        opts.case_level = if (eq(v, "true")) true else if (eq(v, "false")) false else return error.UnsupportedLocale;
+    } else if (eq(key, "kh")) {
         if (!eq(v, "false")) return error.UnsupportedLocale;
     } else if (eq(key, "kv")) {
-        if (!eq(v, "punct")) return error.UnsupportedLocale;
-    } else if (eq(key, "kr") or eq(key, "vt")) {
+        opts.max_variable = if (eq(v, "space")) .space else if (eq(v, "punct")) .punct else if (eq(v, "symbol"))
+            .symbol
+        else if (eq(v, "currency")) .currency else return error.UnsupportedLocale;
+    } else if (eq(key, "vt")) {
         return error.UnsupportedLocale;
     }
     // `kk` (normalization: this module always normalizes) and non-collation keys: no effect
@@ -558,13 +752,14 @@ fn fromRoot(v: u32) Ce {
     return (@as(Ce, p) << 40) | (if (upper) case_upper else 0) | (@as(Ce, s) << 16) | widen(t5);
 }
 
-/// `ce`'s primary weight after the locale's `[reorder]`. The second element of an implicit
-/// weight and the digits of a number (no secondary weight) are not a script's and keep theirs.
+/// `ce`'s primary weight after the `[reorder]` in effect. The second element of an implicit
+/// weight and the digits of a number (no secondary weight) are not a script's and keep theirs; the
+/// first element of a number moves with the digits, as ICU's numeric primaries do.
 fn reordered(moves: []const tl.Reorder, ce: Ce) u32 {
     const p = ceP(ce);
     if (ceS(ce) == 0) return p;
-    const hi = p >> 8;
-    for (moves) |m| if (hi >= m.lo and hi <= m.hi) return ((hi - m.lo + m.to) << 8) | (p & 0xFF);
+    const hi = if (p > number_base and p <= number_base + max_digits) zero_primary else p >> 8;
+    for (moves) |m| if (hi >= m.lo and hi <= m.hi) return p + (@as(u32, m.to) << 8) - (@as(u32, m.lo) << 8);
     return p;
 }
 
@@ -585,9 +780,23 @@ const merge_separator: u32 = widen(rt.ces[rootEntry(0xFFFE) >> 8] >> 15);
 const var_lo: u32 = @as(u32, rt.variable_lo) << 8;
 const var_hi: u32 = (@as(u32, rt.variable_hi) << 8) | 0xFF;
 
-fn isVariable(ce: Ce) bool {
+/// The highest variable primary under `max_variable`: the end of the group's gap, but for currency
+/// the last currency sign itself, since the numbers (`numeric`) follow it and are never variable.
+fn variableTop(mv: MaxVariable) u32 {
+    return switch (mv) {
+        .space => (@as(u32, rt.groups[0].hi) << 8) | 0xFF,
+        .punct => var_hi,
+        .symbol => (@as(u32, rt.groups[2].hi) << 8) | 0xFF,
+        .currency => number_base,
+    };
+}
+
+/// Whether `ce` is variable under `top`. The digits of a number (`group_base` and up) and the second
+/// element of an implicit weight have no secondary weight and are never variable, whatever range
+/// their primaries fall in.
+fn isVariable(ce: Ce, top: u32) bool {
     const p = ceP(ce);
-    return p >= var_lo and p <= var_hi;
+    return p >= var_lo and p <= top and ceS(ce) != 0;
 }
 
 fn rootEntry(cp: u21) u32 {
@@ -762,10 +971,26 @@ const Iter = struct {
     i: usize = 0,
     after_variable: bool = false,
     moves: []const tl.Reorder,
+    /// The case order of the tertiary level (`.off` under `case_level`, which takes case out of it).
     case_first: CaseFirst,
+    /// The case level: uppercase first; only elements with a primary weight have case (strength primary).
+    upper_first: bool,
+    case_primary: bool,
+    shifted: bool,
+    var_top: u32,
 
     fn init(c: *const Collator, s: []const u8) Iter {
-        return .{ .c = c, .s = s, .moves = if (c.tailoring) |t| t.reorder else &.{}, .case_first = c.caseFirst() };
+        const o = &c.options;
+        return .{
+            .c = c,
+            .s = s,
+            .moves = if (o.reorder) |*r| r.slice() else if (c.tailoring) |t| t.reorder else &.{},
+            .case_first = if (o.case_level) .off else c.caseFirst(),
+            .upper_first = c.caseFirst() == .upper,
+            .case_primary = o.strength == .primary,
+            .shifted = c.shifted(),
+            .var_top = variableTop(o.max_variable),
+        };
     }
 
     fn ensure(self: *Iter, count: usize) bool {
@@ -785,7 +1010,7 @@ const Iter = struct {
     }
 
     /// The weight of the next element at `level` that is not zero there; null at the end.
-    fn nextWeight(self: *Iter, level: u3) ?u32 {
+    fn nextWeight(self: *Iter, level: Level) ?u32 {
         while (self.nextCe()) |ce| {
             const w = self.weight(ce, level);
             if (w != 0) return w;
@@ -793,34 +1018,46 @@ const Iter = struct {
         return null;
     }
 
-    fn weight(self: *Iter, ce: Ce, level: u3) u32 {
-        if (self.c.options.alternate == .non_ignorable) return switch (level) {
-            1 => reordered(self.moves, ce),
-            2 => ceS(ce),
-            3 => cased(self.case_first, ce),
-            else => 0,
+    fn weight(self: *Iter, ce: Ce, level: Level) u32 {
+        if (!self.shifted) return switch (level) {
+            .primary => reordered(self.moves, ce),
+            .secondary => ceS(ce),
+            .case => self.caseWeight(ce),
+            .tertiary => cased(self.case_first, ce),
+            .quaternary => 0,
         };
         // UTS #10 §4, Shifted (Table 11)
         if (ce == 0) return 0;
-        if (isVariable(ce)) {
+        if (isVariable(ce, self.var_top)) {
             self.after_variable = true;
-            return if (level == 4) ceP(ce) else 0;
+            return if (level == .quaternary) ceP(ce) else 0;
         }
         if (ceP(ce) == 0) {
             if (self.after_variable) return 0;
         } else self.after_variable = false;
         return switch (level) {
-            1 => reordered(self.moves, ce),
-            2 => ceS(ce),
-            3 => cased(self.case_first, ce),
-            else => 0xFFFFFF,
+            .primary => reordered(self.moves, ce),
+            .secondary => ceS(ce),
+            .case => self.caseWeight(ce),
+            .tertiary => cased(self.case_first, ce),
+            .quaternary => 0xFFFFFF,
         };
+    }
+
+    /// The case level's weight of `ce` (ICU's CollationCompare): 0 for an element without case (no
+    /// secondary weight; at primary strength, no primary weight or nothing but one), else 1..3,
+    /// lowercase first or, with `case_first = .upper`, uppercase first.
+    fn caseWeight(self: *const Iter, ce: Ce) u32 {
+        const counts = if (self.case_primary) ceP(ce) != 0 and ce & 0xFF_FFFF_FFFF != 0 else ceS(ce) != 0;
+        if (!counts) return 0;
+        const c = ceCase(ce);
+        return if (self.upper_first) 3 - c else c + 1;
     }
 
     /// The next secondary weight that is not zero, 1 for a merge separator (U+FFFE); null at the end.
     fn nextSecondary(self: *Iter) ?u32 {
         while (self.nextCe()) |ce| {
-            const w = self.weight(ce, 2);
+            const w = self.weight(ce, .secondary);
             if (ceP(ce) == merge_separator) return 1;
             if (w != 0) return w;
         }
@@ -1043,6 +1280,11 @@ test "data bounds the code relies on: digits and the primaries of numbers" {
     // no other element uses the primaries of the numbers
     for (rt.ces) |v| try std.testing.expect(ceP(fromRoot(v)) <= number_base or ceP(fromRoot(v)) > number_base + max_digits);
     for (&tl.all) |*t| for (t.ces) |ce| try std.testing.expect(ceP(ce) <= number_base or ceP(ce) > number_base + max_digits);
+    // the numbers lie after the last currency sign, so `max_variable = .currency` ends before them,
+    // and their first primary moves with the digit group, which starts at "0"
+    try std.testing.expectEqual(zero_primary - 1, @as(u32, rt.groups[3].hi));
+    try std.testing.expectEqual(zero_primary, @as(u32, rt.groups[4].lo));
+    try std.testing.expectEqual(number_base, widen(rt.groups[3].hi));
     // a full group fits 24 bits, and a number of 254 digits the element buffer
     try std.testing.expect(group_base + 9_999_999 <= 0xFFFFFF);
     try std.testing.expect(1 + (max_digits + group_digits - 1) / group_digits <= 40);
