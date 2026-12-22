@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix:** from the no-panic sweep. `Client.select(c.mailbox.name, …)` read the name after
+  freeing it and sent freed memory to the server. An allocation failure while keeping `FLAGS` or `PERMANENTFLAGS`
+  left the old list freed but still referenced, and `deinit` freed it again. A literal argument longer than
+  4 GiB - 1 panicked instead of announcing its length (`number64`).
+- **2026-12-22** — **BEHAVIOURAL:** `listMailboxes`, `lsubMailboxes` and `statusMailbox` parse every line in the
+  session's per-line arena and copy only their results into `out_gpa`. Before, every untagged line the server sent
+  in between stayed in the caller's allocator, without bound.
+
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`src/boundary_test.zig`) from the whole-module mutation run; no production line changed.
 
 - **2026-10-19** — **NO CONSUMER-VISIBLE CHANGE:** Deprecated std names replaced by their Zig 0.17 spellings (`mem.indexOf*` -> `mem.find*`, `fmt.bufPrint` -> `mem.print`, `fmt.allocPrint(a, …)` -> `a.print(…)`, `bufPrintSentinel` -> `mem.printSentinel`, `@intFromEnum` -> `@backingInt`); the old names are aliases, so behaviour is identical.

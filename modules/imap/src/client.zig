@@ -361,10 +361,7 @@ pub const Client = struct {
                 }
             },
             .exists => |n| c.mailbox.exists = n,
-            .flags => |f| {
-                freeList(c.gpa, c.mailbox.flags);
-                c.mailbox.flags = try dupeList(c.gpa, f);
-            },
+            .flags => |f| try replaceList(c.gpa, &c.mailbox.flags, f),
             else => {},
         }
         if (c.opts.on_unilateral) |f| {
@@ -376,10 +373,7 @@ pub const Client = struct {
     fn absorbCode(c: *Client, code: response.Code) Error!void {
         switch (code) {
             .capability => |caps| try c.setCaps(caps),
-            .permanent_flags => |f| {
-                freeList(c.gpa, c.mailbox.permanent_flags);
-                c.mailbox.permanent_flags = try dupeList(c.gpa, f);
-            },
+            .permanent_flags => |f| try replaceList(c.gpa, &c.mailbox.permanent_flags, f),
             .uid_validity => |v| c.mailbox.uid_validity = v,
             .uid_next => |v| c.mailbox.uid_next = v,
             .read_only => c.mailbox.read_only = true,
@@ -566,6 +560,10 @@ pub const Client = struct {
         const tag = try c.tagger.next(c.gpa);
         defer c.gpa.free(tag);
 
+        // Copied before the old mailbox state is dropped: `name` may be
+        // `c.mailbox.name` itself (re-selecting to change the mode).
+        const owned = c.gpa.dupe(u8, name) catch return error.OutOfMemory;
+        errdefer c.gpa.free(owned);
         c.freeMailbox();
         c.state = .authenticated;
 
@@ -573,7 +571,7 @@ pub const Client = struct {
         try c.enc.sp();
         try c.enc.atom(if (read_only) "EXAMINE" else "SELECT");
         try c.enc.sp();
-        c.enc.mailbox(name) catch |e| return c.unmask(e);
+        c.enc.mailbox(owned) catch |e| return c.unmask(e);
         try c.finish();
 
         const done = c.expectOk(tag) catch |e| {
@@ -582,7 +580,7 @@ pub const Client = struct {
             return e;
         };
 
-        c.mailbox.name = c.gpa.dupe(u8, name) catch return error.OutOfMemory;
+        c.mailbox.name = owned;
         c.mailbox.read_only = read_only or c.mailbox.read_only;
         c.state = .selected;
         return done;
@@ -745,8 +743,8 @@ pub const Client = struct {
         errdefer out.deinit(out_gpa);
 
         while (true) {
-            c.rd.d.gpa = out_gpa;
-            const resp = c.rd.next() catch |e| return e;
+            // Per-line arena, results copied out — see `fetchMessages` (A1 F5).
+            const resp = try c.readLine();
             switch (resp) {
                 .continuation => return error.NoContinuation,
                 .tagged => |t| {
@@ -756,7 +754,7 @@ pub const Client = struct {
                     return out.toOwnedSlice(out_gpa);
                 },
                 .data => |d| switch (d) {
-                    .list => |entry| try out.append(out_gpa, entry),
+                    .list => |entry| try out.append(out_gpa, try dupeDeep(listmod.Entry, out_gpa, entry)),
                     else => try c.handleData(d),
                 },
             }
@@ -782,8 +780,8 @@ pub const Client = struct {
         errdefer out.deinit(out_gpa);
 
         while (true) {
-            c.rd.d.gpa = out_gpa;
-            const resp = c.rd.next() catch |e| return e;
+            // Per-line arena, results copied out — see `fetchMessages` (A1 F5).
+            const resp = try c.readLine();
             switch (resp) {
                 .continuation => return error.NoContinuation,
                 .tagged => |t| {
@@ -793,7 +791,7 @@ pub const Client = struct {
                     return out.toOwnedSlice(out_gpa);
                 },
                 .data => |d| switch (d) {
-                    .lsub => |entry| try out.append(out_gpa, entry),
+                    .lsub => |entry| try out.append(out_gpa, try dupeDeep(listmod.Entry, out_gpa, entry)),
                     else => try c.handleData(d),
                 },
             }
@@ -818,9 +816,10 @@ pub const Client = struct {
         c.enc.w.flush() catch return error.WriteFailed;
 
         var result: ?listmod.StatusReply = null;
+        errdefer if (result) |r| out_gpa.free(r.mailbox);
         while (true) {
-            c.rd.d.gpa = out_gpa;
-            const resp = c.rd.next() catch |e| return e;
+            // Per-line arena, the last reply copied out (A1 F5).
+            const resp = try c.readLine();
             switch (resp) {
                 .continuation => return error.NoContinuation,
                 .tagged => |t| {
@@ -830,7 +829,11 @@ pub const Client = struct {
                     return result orelse error.UnexpectedByte;
                 },
                 .data => |d| switch (d) {
-                    .mailbox_status => |r| result = r,
+                    .mailbox_status => |r| {
+                        const copy = try dupeDeep(listmod.StatusReply, out_gpa, r);
+                        if (result) |old| out_gpa.free(old.mailbox);
+                        result = copy;
+                    },
                     else => try c.handleData(d),
                 },
             }
@@ -906,6 +909,15 @@ fn dupeList(gpa: Allocator, list: []const []const u8) Error![]const []const u8 {
         n += 1;
     }
     return out;
+}
+
+/// Replace an owned list by a copy of `list`. The old one stays in place until
+/// the copy exists: a failed allocation must not leave `slot` pointing at freed
+/// memory, which `deinit` would free again.
+fn replaceList(gpa: Allocator, slot: *[]const []const u8, list: []const []const u8) Error!void {
+    const copy = try dupeList(gpa, list);
+    freeList(gpa, slot.*);
+    slot.* = copy;
 }
 
 fn freeList(gpa: Allocator, list: []const []const u8) void {
@@ -1613,4 +1625,87 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "sweep: LIST, LSUB and STATUS keep only their results in the caller's allocator" {
+    const gpa = testing.allocator;
+    var p: Peer = undefined;
+    p.init("* PREAUTH ready\r\n" ++
+        "* 1 EXISTS\r\n" ++
+        "* LIST () \"/\" One\r\n" ++
+        "* OK [ALERT] noise\r\n" ++
+        "T1 OK done\r\n" ++
+        "* 2 EXISTS\r\n" ++
+        "* LSUB (\\Noselect) NIL Two\r\n" ++
+        "T2 OK done\r\n" ++
+        "* 3 EXISTS\r\n" ++
+        "* STATUS Three (MESSAGES 1)\r\n" ++
+        "* STATUS Three (MESSAGES 2)\r\n" ++
+        "T3 OK done\r\n");
+    var c = p.client(.{});
+    defer c.deinit();
+    _ = try c.greet();
+
+    // `testing.allocator` as `out_gpa`: whatever a command parses and does not
+    // return to the caller shows up here as a leak.
+    const listed = try c.listMailboxes(gpa, "", "*");
+    defer freeEntries(gpa, listed);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("One", listed[0].mailbox);
+
+    const subscribed = try c.lsubMailboxes(gpa, "", "*");
+    defer freeEntries(gpa, subscribed);
+    try testing.expectEqual(@as(usize, 1), subscribed.len);
+    try testing.expectEqualStrings("\\Noselect", subscribed[0].flags[0]);
+
+    const status = try c.statusMailbox(gpa, "Three", &.{.messages});
+    defer gpa.free(status.mailbox);
+    try testing.expectEqualStrings("Three", status.mailbox);
+    try testing.expectEqual(@as(?u32, 2), status.attrs.messages);
+}
+
+fn freeEntries(gpa: Allocator, entries: []const listmod.Entry) void {
+    for (entries) |e| {
+        for (e.flags) |f| gpa.free(f);
+        gpa.free(e.flags);
+        if (e.delimiter) |d| gpa.free(d);
+        gpa.free(e.mailbox);
+    }
+    gpa.free(entries);
+}
+
+test "sweep: an allocation failure while keeping FLAGS does not free the old list twice" {
+    const script = "* PREAUTH ready\r\n" ++
+        "* FLAGS (\\Seen)\r\n" ++
+        "* OK [PERMANENTFLAGS (\\Seen)] ok\r\n" ++
+        "* FLAGS (\\Seen \\Draft)\r\n" ++
+        "* OK [PERMANENTFLAGS (\\Seen \\Draft)] ok\r\n" ++
+        "T1 OK done\r\n";
+    var fail_at: usize = 0;
+    var reached_end = false;
+    while (!reached_end) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        var p: Peer = undefined;
+        p.init(script);
+        var c = Client.init(failing.allocator(), &p.r, &p.w, .{});
+        defer c.deinit();
+        const ran = blk: {
+            _ = c.greet() catch break :blk false;
+            _ = c.noop() catch break :blk false;
+            break :blk true;
+        };
+        reached_end = ran and !failing.has_induced_failure;
+    }
+}
+
+test "sweep: select() of the selected mailbox's own name" {
+    var p: Peer = undefined;
+    p.init("* PREAUTH ready\r\n" ++ "T1 OK done\r\n" ++ "T2 OK done\r\n");
+    var c = p.client(.{});
+    defer c.deinit();
+    _ = try c.greet();
+    _ = try c.select("Archive", false);
+    _ = try c.select(c.mailbox.name, true);
+    try testing.expectEqualStrings("T1 SELECT \"Archive\"\r\nT2 EXAMINE \"Archive\"\r\n", p.sent());
+    try testing.expectEqualStrings("Archive", c.mailbox.name);
 }
