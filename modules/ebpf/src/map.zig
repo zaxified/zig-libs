@@ -675,3 +675,12 @@ test "no-panic: a per-CPU map with no CPU count, and the typed wrapper on the wr
     const plain: T = .{ .map = testMap(1, 4, 8) };
     try testing.expectError(error.NotSupported, plain.getPerCpu(gpa, 1));
 }
+
+test "no-panic: a batch size that wraps is refused" {
+    // A stride of 2^32 times 2^31 CPUs times 2 entries is 2^64.
+    const m = testMap(5, 4, 0xFFFF_FFF9); // PERCPU_HASH
+    var keys: [8]u8 = undefined;
+    var vals: [8]u8 = undefined;
+    var next: [8]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, m.lookupBatch(null, &next, &keys, &vals, 2, 1 << 31));
+}

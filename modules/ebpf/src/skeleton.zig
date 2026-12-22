@@ -521,6 +521,20 @@ test "no-panic: a path or a name cannot add code to the generated file" {
     for (obj.maps) |*m| {
         if (m.origin == .internal) m.name = ".rodata\nconst injected = 1;\n//\"`";
     }
+    // A section is only emitted when the BTF has it under the map's name: put
+    // the hostile bytes into the BTF string itself, and into a variable name.
+    const b = &obj.btf.?;
+    const sec = b.typeName(b.findByNameKind(".rodata", .datasec).?).?;
+    const bad = ".r\n\";`x";
+    try testing.expectEqual(bad.len, sec.len);
+    @memcpy(@constCast(sec), bad);
+    for (obj.maps) |*m| {
+        if (m.origin == .internal) m.name = sec;
+    }
+    const vars = try obj.dataVariables(sec);
+    try testing.expect(vars.len != 0);
+    @constCast(vars[0].name)[0] = '"';
+
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     const evil = "a\nconst injected = 2;\n\")";
@@ -529,4 +543,5 @@ test "no-panic: a path or a name cannot add code to the generated file" {
     defer gpa.free(src);
     try parsesClean(gpa, src);
     try testing.expect(std.mem.find(u8, src, "\nconst injected") == null);
+    try testing.expect(std.mem.find(u8, src, "\n\";`x") == null);
 }

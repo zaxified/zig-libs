@@ -3173,11 +3173,13 @@ test "no-panic: type matching that would take exponential time is refused" {
 }
 
 test "no-panic: field offsets that leave u64" {
-    const Case = struct { local_off: u32, target_off: u32, anonymous: bool = false };
+    const Case = struct { local_off: u32, target_off: u32, anonymous: bool = false, by_position: bool = false };
     for ([_]Case{
-        .{ .local_off = 0xFFFF_FFF8, .target_off = 0xFFFF_FFF8 }, // the local walk
+        .{ .local_off = 0xFFFF_FFF8, .target_off = 0 }, // the local walk
         .{ .local_off = 0, .target_off = 0xFFFF_FFF8 }, // the target walk
         .{ .local_off = 0, .target_off = 0xFFFF_FFF8, .anonymous = true }, // an anonymous member
+        // an anonymous step of the local path, taken by position
+        .{ .local_off = 0, .target_off = 0xFFFF_FFF8, .anonymous = true, .by_position = true },
     }) |c| {
         var sides: [2]TestBlob = undefined;
         var access: u32 = 0;
@@ -3187,13 +3189,13 @@ test "no-panic: field offsets that leave u64" {
             const n_s = try b.str("S");
             const n_n = try b.str("n");
             const n_x = try b.str("x");
-            const a = try b.str("4294967295:0:0");
+            const a = try b.str(if (c.by_position) "4294967295:0:0:0" else "4294967295:0:0");
             const int4 = try b.rec(0, btf.K_INT, 0, false, 4, &.{32});
             // `S.n.x`; the anonymous form puts `x` in an unnamed struct inside
             // `n`, at the offset that overflows.
-            const n_ty = if (side == 1 and c.anonymous) blk: {
+            const n_ty = if (c.by_position or (side == 1 and c.anonymous)) blk: {
                 const unnamed = try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ n_x, int4, 0 });
-                break :blk try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ 0, unnamed, off });
+                break :blk try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ 0, unnamed, if (side == 0) 0 else off });
             } else try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ n_x, int4, if (c.anonymous) 0 else off });
             // index 0xffff_ffff times 2^29 bytes is just under 2^64 bits
             const s = try b.rec(n_s, btf.K_STRUCT, 1, false, 1 << 29, &.{ n_n, n_ty, off });
@@ -3206,4 +3208,22 @@ test "no-panic: field offsets that leave u64" {
         defer for (&sides) |*b| b.deinit();
         try testing.expectError(error.FieldOffsetOverflow, computeRelo(&sides[0].parsed, &sides[1].parsed, typeRelo(0, root, access)));
     }
+}
+
+test "no-panic: a qualifier cycle under a type relocation" {
+    var t = try TestBlob.init();
+    const a0 = try t.str("0");
+    _ = try t.rec(0, 10, 0, false, 1, &.{}); // id 1: a const of itself
+    try t.finish();
+    defer t.deinit();
+    try testing.expectError(error.TypeChainTooDeep, computeRelo(&t.parsed, &t.parsed, typeRelo(8, 1, a0)));
+}
+
+test "no-panic: record access is bounded by the count and by the bytes" {
+    var records: [16]u8 = @splat(0);
+    const short: SectionInfo = .{ .sec_name_off = 0, .rec_size = 8, .count = 1, .records = &records };
+    try testing.expectError(error.IndexOutOfRange, short.raw(1));
+    const long: SectionInfo = .{ .sec_name_off = 0, .rec_size = 8, .count = 3, .records = &records };
+    try testing.expectError(error.IndexOutOfRange, long.raw(2));
+    try testing.expectEqual(@as(usize, 8), (try long.raw(1)).len);
 }

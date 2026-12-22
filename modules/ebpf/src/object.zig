@@ -8118,8 +8118,11 @@ test "no-panic: a map or program name cannot leave the pin directory" {
             m.fd = -1;
             p.fd = -1;
         }
-        try testing.expectError(error.InvalidArgument, o.pinMaps(dir));
-        try testing.expectError(error.InvalidArgument, o.pinPrograms(dir));
+        // A directory no path can hold: only the name check can answer
+        // `InvalidArgument`, the path itself would be `PathTooLong`.
+        const long: []const u8 = &@as([5000]u8, @splat('d'));
+        try testing.expectError(error.InvalidArgument, o.pinMaps(long));
+        try testing.expectError(error.InvalidArgument, o.pinPrograms(long));
     }
     try testing.expect(linux.errno(linux.access(victim, 0)) == .SUCCESS);
     // `pinning = LIBBPF_PIN_BY_NAME` builds the same path inside load()
@@ -8235,7 +8238,7 @@ test "no-panic: a map definition with more members than any map has" {
 
 /// An object whose `section` DATASEC declares `n` undefined variables `e0`, `e1`, …
 /// each a `char[elem]`.
-fn npExterns(gpa: std.mem.Allocator, section: []const u8, n: u16, elem: u32) !Object {
+fn npExterns(gpa: std.mem.Allocator, section: []const u8, n: u16, elem: u32, last: u32) !Object {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -8247,13 +8250,14 @@ fn npExterns(gpa: std.mem.Allocator, section: []const u8, n: u16, elem: u32) !Ob
     const int4 = try r.rec(gpa, n_int, btf_mod.K_INT, 0, false, 4, &.{32});
     const chr = try r.rec(gpa, n_ch, btf_mod.K_INT, 0, false, 1, &.{8});
     const arr = try r.rec(gpa, 0, btf_mod.K_ARRAY, 0, false, 0, &.{ chr, int4, elem });
+    const arr_last = try r.rec(gpa, 0, btf_mod.K_ARRAY, 0, false, 0, &.{ chr, int4, last });
     var b = ObjB.init(gpa);
     defer b.deinit();
     const entries = try a.alloc(u32, @as(usize, n) * 3);
     for (0..n) |i| {
         const name = try a.print("e{d}", .{i});
-        const v = try r.rec(gpa, try r.str(gpa, name), btf_mod.K_VAR, 0, false, arr, &.{2});
-        entries[i * 3 ..][0..3].* = .{ v, 0, elem };
+        const v = try r.rec(gpa, try r.str(gpa, name), btf_mod.K_VAR, 0, false, if (i + 1 == n) arr_last else arr, &.{2});
+        entries[i * 3 ..][0..3].* = .{ v, 0, if (i + 1 == n) last else elem };
         _ = try b.sym(.{ .name = name, .info = 0x10, .shndx = 0 });
     }
     _ = try r.rec(gpa, n_sec, btf_mod.K_DATASEC, n, false, 0, entries);
@@ -8267,34 +8271,41 @@ fn npExterns(gpa: std.mem.Allocator, section: []const u8, n: u16, elem: u32) !Ob
 
 test "no-panic: the externs of one object, and their kconfig area, are bounded together" {
     const gpa = testing.allocator;
-    var ok = try npExterns(gpa, ".ksyms", 2, 1);
+    var ok = try npExterns(gpa, ".ksyms", 2, 1, 1);
     ok.deinit();
-    try testing.expectError(error.ExternSymbolUnsupported, npExterns(gpa, ".ksyms", max_externs + 1, 1));
+    try testing.expectError(error.ExternSymbolUnsupported, npExterns(gpa, ".ksyms", max_externs + 1, 1, 1));
     // two of 3 MiB: each fits, the two together do not
-    var one = try npExterns(gpa, ".kconfig", 1, 3 << 20);
+    var one = try npExterns(gpa, ".kconfig", 1, 3 << 20, 3 << 20);
     one.deinit();
-    try testing.expectError(error.UnsupportedExternType, npExterns(gpa, ".kconfig", 2, 3 << 20));
+    try testing.expectError(error.UnsupportedExternType, npExterns(gpa, ".kconfig", 2, 3 << 20, 3 << 20));
+    // a size that would wrap the running offset
+    try testing.expectError(error.UnsupportedExternType, npExterns(gpa, ".kconfig", 2, 16, std.math.maxInt(u32)));
 }
 
 test "no-panic: subprograms copied into many callers are bounded in total" {
     const gpa = testing.allocator;
-    const big = try gpa.alloc(Insn, max_program_insns - 1);
+    // Nine records past a ninth of the limit: only the ninth copy passes it.
+    const ninth = max_total_insns / 9;
+    const big = try gpa.alloc(Insn, ninth);
     defer gpa.free(big);
     @memset(big, std.mem.zeroes(Insn));
-    const small = [_]Insn{std.mem.zeroes(Insn)};
-    // nine copies of a big callee, or of nine big callers, pass 8 Mi records
+    var small = [_]Insn{std.mem.zeroes(Insn)};
+    // A big callee under nine small callers, or nine big programs that call
+    // only themselves (nothing but the callers is copied).
     for ([_]bool{ false, true }) |big_caller| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        var one = small;
+        const own = try a.alloc(Insn, ninth + 1);
+        @memset(own, std.mem.zeroes(Insn));
         var progs: [9]ProgramSpec = undefined;
-        for (&progs) |*p| {
-            p.* = mtSpec("caller", 1, if (big_caller) big else &one);
-            p.call_sites = try a.dupe(CallSite, &.{.{ .kind = .call, .insn_idx = 0, .sec_idx = 2, .sec_byte_off = 0 }});
+        for (&progs, 0..) |*p, i| {
+            const sec = 10 + i;
+            p.* = mtSpec("caller", sec, if (big_caller) own else &small);
+            const target: u32 = if (big_caller) @intCast(sec) else 2;
+            p.call_sites = try a.dupe(CallSite, &.{.{ .kind = .call, .insn_idx = 0, .sec_idx = target, .sec_byte_off = 0 }});
         }
-        var callee_insns = small;
-        const callee = mtSpec("sub", 2, if (big_caller) &callee_insns else big);
+        const callee = mtSpec("sub", 2, big);
         try testing.expectError(error.ProgramTooLarge, linkSubprograms(a, &progs, &.{callee}));
     }
 }

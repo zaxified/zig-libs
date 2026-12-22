@@ -500,4 +500,7 @@ test "no-panic: calcRateTable bounds a forced cell_log" {
 test "no-panic: calcXmitTime at the top of u128" {
     const ps: Psched = .{ .tick_num = std.math.maxInt(u64), .tick_den = std.math.maxInt(u64), .hz = 100 };
     try testing.expectEqual(@as(u32, std.math.maxInt(u32)), ps.calcXmitTime(1, std.math.maxInt(u64)));
+    // Only the rounding step of the ceiling division leaves u128 here.
+    const coarse: Psched = .{ .tick_num = 1, .tick_den = std.math.maxInt(u64), .hz = 100 };
+    try testing.expectEqual(@as(u32, 1), coarse.calcXmitTime(std.math.maxInt(u64), std.math.maxInt(u64)));
 }
