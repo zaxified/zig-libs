@@ -7,7 +7,7 @@
 **Scope:** core — pymodbus simulator / ModbusPal / conpot, multi-protocol (surveyed 2026-09-30)
 **Audit:** review 2026-09-15 · mutation 2026-12-15 (571/640, 69 eq) · src 859ef4055b495691
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FLEETSIM_FUZZ) · ct n/a — fleet simulation (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FLEETSIM_FUZZ) · ct n/a — fleet simulation (keyword review, 2026-10-07) · panic 2026-12-22 (all pub entry points: saturating time and fault arithmetic, unknown nodes and oversized frames are errors or empty answers, nine defects fixed)
 
 **Performance:** not measured
 
@@ -566,6 +566,12 @@ two programs exchanging messages defined by public specifications (MODBUS Applic
 
 ## Backlog / deferred
 
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `read_buf = 0` ends a session at its first read;
+  `max_peers` above the descriptor limit makes `poll` fail every round (a busy loop); the OPC UA
+  adapter casts the fleet's time to the server's signed clock (needs a time past 2^63 ms);
+  `Vopr.unitOf`/`devNode` trust the device index of the harness that calls them; `advance` costs one
+  step per due event, so a short period and a distant time take that long; the trace payload budget
+  is filled once and not reclaimed; hand-set fields of `shim.Window` and `Framer.len` are trusted.
 - **A deferred continuation of an answer is not tied to its asker** (LOW): needs one responder
   session per connection, see "Per-peer session identity" above.
 

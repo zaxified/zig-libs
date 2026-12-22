@@ -304,7 +304,10 @@ pub const Fleet = struct {
             .signal_prng = std.Random.DefaultPrng.init(opts.seed ^ signal_salt),
         };
         errdefer f.deinit();
-        f.slot_bytes = try gpa.alloc(u8, opts.inflight_capacity * opts.max_frame_len);
+        // Slot numbers are `u32` and the pool is one block: refuse what neither holds.
+        if (opts.inflight_capacity > std.math.maxInt(u32)) return error.OutOfMemory;
+        const pool = std.math.mul(usize, opts.inflight_capacity, opts.max_frame_len) catch return error.OutOfMemory;
+        f.slot_bytes = try gpa.alloc(u8, pool);
         f.slot_len = try gpa.alloc(u32, opts.inflight_capacity);
         f.slot_delayed = try gpa.alloc(bool, opts.inflight_capacity);
         f.free_slots = try gpa.alloc(u32, opts.inflight_capacity);
@@ -350,7 +353,7 @@ pub const Fleet = struct {
         });
         if (spec.tick_period_ms != 0 and spec.node.hasTick()) {
             self.nodes.items[id].tick_pending = true;
-            try self.push(self.now + spec.tick_period_ms, .{ .tick = .{ .node = id } });
+            try self.push(self.now +| spec.tick_period_ms, .{ .tick = .{ .node = id } });
         }
         return id;
     }
@@ -437,13 +440,13 @@ pub const Fleet = struct {
             return;
         }
 
-        var delay = e.link.delay_ms + jitter(rand, e.link.jitter_ms);
+        var delay = e.link.delay_ms +| jitter(rand, e.link.jitter_ms);
         if (e.delay_next > 0) {
             e.delay_next -= 1;
-            delay += e.delay_next_extra;
+            delay +|= e.delay_next_extra;
             self.record(at, node, .delayed_in, frame);
         } else if (permille(rand, e.link.reorder_permille)) {
-            delay += e.link.reorder_extra_ms;
+            delay +|= e.link.reorder_extra_ms;
             self.record(at, node, .delayed_in, frame);
         }
 
@@ -464,7 +467,7 @@ pub const Fleet = struct {
                 return;
             };
             self.slot_origin[slot] = self.origin;
-            try self.push(at + delay, .{ .deliver = .{ .node = node, .slot = slot } });
+            try self.push(at +| delay, .{ .deliver = .{ .node = node, .slot = slot } });
         }
     }
 
@@ -477,10 +480,11 @@ pub const Fleet = struct {
         var it = node_mod.FrameIterator.init(framing, bytes);
         while (it.next()) |frame| try self.submit(node, frame, at_ms);
         if (it.bad) {
-            // Unparseable head: hand the whole thing to the responder anyway
+            // Unparseable head: hand what is left to the responder anyway
             // and let it produce whatever a real device would (usually
-            // silence). Dropping it here would hide the hostile case.
-            try self.submit(node, bytes, at_ms);
+            // silence). Dropping it here would hide the hostile case. Not the
+            // frames before it: those are submitted already.
+            try self.submit(node, it.rest(), at_ms);
             return bytes.len;
         }
         return bytes.len - it.rest().len;
@@ -516,10 +520,13 @@ pub const Fleet = struct {
     }
 
     pub fn frameBytes(self: *const Fleet, f: OutFrame) []const u8 {
+        if (f.off > self.out_buf.len or f.len > self.out_buf.len - f.off) return &.{};
         return self.out_buf[f.off..][0..f.len];
     }
 
+    /// All zeros for a node that does not exist.
     pub fn stats(self: *const Fleet, node: NodeId) NodeStats {
+        if (node >= self.nodes.items.len) return .{};
         return self.nodes.items[node].stats;
     }
 
@@ -527,11 +534,15 @@ pub const Fleet = struct {
         return self.nodes.items.len;
     }
 
+    /// Zero for a node that does not exist.
     pub fn tagOf(self: *const Fleet, node: NodeId) u64 {
+        if (node >= self.nodes.items.len) return 0;
         return self.nodes.items[node].tag;
     }
 
+    /// `.custom` for a node that does not exist.
     pub fn protocolOf(self: *const Fleet, node: NodeId) Protocol {
+        if (node >= self.nodes.items.len) return .custom;
         return self.nodes.items[node].node.protocol;
     }
 
@@ -560,7 +571,7 @@ pub const Fleet = struct {
         if (t < e.slow_until and !self.slot_delayed[slot]) {
             self.slot_delayed[slot] = true;
             self.record(t, node, .delayed_in, frame);
-            try self.push(t + e.slow_extra, .{ .deliver = .{ .node = node, .slot = slot } });
+            try self.push(t +| e.slow_extra, .{ .deliver = .{ .node = node, .slot = slot } });
             return;
         }
 
@@ -618,12 +629,13 @@ pub const Fleet = struct {
         const e = &self.nodes.items[node];
         if (e.tick_pending or !e.node.hasTick()) return;
         var when: ?Time = null;
-        if (e.tick_period_ms != 0) when = t + e.tick_period_ms;
+        if (e.tick_period_ms != 0) when = t +| e.tick_period_ms;
         if (e.node.nextDeadline(t)) |d| {
-            const clamped = @max(d, t + 1); // never schedule in the past
+            const clamped = @max(d, t +| 1); // never schedule in the past
             when = if (when) |w| @min(w, clamped) else clamped;
         }
         const at = when orelse return;
+        if (at <= t) return; // the end of time: again at `t` would never stop
         e.tick_pending = true;
         try self.push(at, .{ .tick = .{ .node = node } });
     }
@@ -632,8 +644,8 @@ pub const Fleet = struct {
         const sig = self.signals.items[index];
         sig.fire(t, self.signal_prng.random());
         self.record(t, 0, .signal_fired, &.{});
-        if (sig.period_ms != 0) {
-            try self.push(t + sig.period_ms, .{ .signal = .{ .index = index } });
+        if (sig.period_ms != 0 and t < std.math.maxInt(Time)) {
+            try self.push(t +| sig.period_ms, .{ .signal = .{ .index = index } });
         }
     }
 
@@ -672,10 +684,10 @@ pub const Fleet = struct {
                 self.record(t, f.node, .control_applied, &.{});
             },
             .link => |l| e.link = l,
-            .drop_next => |s| e.drop_next += s.count,
-            .dup_next => |s| e.dup_next += s.count,
+            .drop_next => |s| e.drop_next +|= s.count,
+            .dup_next => |s| e.dup_next +|= s.count,
             .delay_next => |s| {
-                e.delay_next += s.count;
+                e.delay_next +|= s.count;
                 e.delay_next_extra = s.extra_ms;
             },
         }
@@ -707,8 +719,8 @@ pub const Fleet = struct {
             self.record(t, node, .dropped_out, frame);
             return;
         }
-        var delay = e.link.delay_ms + jitter(rand, e.link.jitter_ms);
-        if (permille(rand, e.link.reorder_permille)) delay += e.link.reorder_extra_ms;
+        var delay = e.link.delay_ms +| jitter(rand, e.link.jitter_ms);
+        if (permille(rand, e.link.reorder_permille)) delay +|= e.link.reorder_extra_ms;
         var copies: usize = 1;
         if (permille(rand, e.link.dup_permille)) {
             copies = 2;
@@ -721,7 +733,7 @@ pub const Fleet = struct {
                 return;
             };
             self.slot_origin[slot] = origin;
-            try self.push(t + delay, .{ .emit = .{ .node = node, .slot = slot } });
+            try self.push(t +| delay, .{ .emit = .{ .node = node, .slot = slot } });
         }
     }
 
@@ -883,6 +895,7 @@ pub const Fleet = struct {
     }
 
     pub fn traceBytes(self: *const Fleet, e: TraceEntry) []const u8 {
+        if (e.off > self.trace_buf.len or e.len > self.trace_buf.len - e.off) return &.{};
         return self.trace_buf[e.off..][0..e.len];
     }
 };
@@ -1720,4 +1733,85 @@ test "link PRNG: a rate of 1000 and a zero jitter span draw nothing; < is strict
     const d = p2.random().uintLessThan(u16, 1000);
     try testing.expect(!try dupFires(s2, .{ .dup_permille = d }));
     try testing.expect(try dupFires(s2, .{ .dup_permille = d + 1 }));
+}
+
+test "times and counts as large as they go saturate instead of overflowing" {
+    const top = std.math.maxInt(u64);
+    var f = try Fleet.init(testing.allocator, .{});
+    defer f.deinit();
+    var e: Echo = .{ .tick_payload = "t" };
+    const link: LinkFaults = .{ .delay_ms = top, .jitter_ms = top, .reorder_permille = 1000, .reorder_extra_ms = top };
+    const id = try f.addNode(.{ .node = e.node(), .link = link, .tick_period_ms = top });
+    for (0..2) |_| {
+        try f.addFault(.{ .at_ms = 0, .node = id, .kind = .{ .drop_next = .{ .count = std.math.maxInt(u32) } } });
+        try f.addFault(.{ .at_ms = 0, .node = id, .kind = .{ .dup_next = .{ .count = std.math.maxInt(u32) } } });
+        try f.addFault(.{ .at_ms = 0, .node = id, .kind = .{ .delay_next = .{ .count = std.math.maxInt(u32), .extra_ms = top } } });
+    }
+    _ = try f.advance(1);
+    try f.addFault(.{ .at_ms = 2, .node = id, .kind = .heal });
+    _ = try f.advance(2);
+    try f.submit(id, "a", 3); // delayed to the end of time on the way in
+    try f.addFault(.{ .at_ms = 4, .node = id, .kind = .{ .delay_next = .{ .count = 1, .extra_ms = top } } });
+    _ = try f.advance(4);
+    try f.submit(id, "b", 5);
+    _ = try f.advance(1000);
+    try testing.expectEqual(@as(usize, 0), f.outbound().len);
+    // Slow and late: the second delivery and the reply saturate too.
+    var g = try Fleet.init(testing.allocator, .{});
+    defer g.deinit();
+    var e2: Echo = .{};
+    const id2 = try g.addNode(.{ .node = e2.node(), .link = .{ .delay_ms = 10, .reorder_permille = 1000, .reorder_extra_ms = top - 20 } });
+    try g.addFault(.{ .at_ms = 0, .node = id2, .kind = .{ .slow = .{ .extra_ms = top, .until_ms = top } } });
+    try g.submit(id2, "c", 0);
+    _ = try g.advance(top);
+    try testing.expectEqual(@as(usize, 1), g.outbound().len);
+}
+
+test "at the end of time a periodic signal and tick fire once and stop" {
+    const top = std.math.maxInt(u64);
+    var f = try Fleet.init(testing.allocator, .{});
+    defer f.deinit();
+    var e: Echo = .{};
+    _ = try f.addNode(.{ .node = e.node() });
+    var signal: Signal = .{ .driver = .{ .constant = .{ .value = 1 } }, .sinks = &.{}, .period_ms = 7, .start_ms = top };
+    try f.addSignal(&signal);
+    _ = try f.advance(top);
+    try testing.expectEqual(@as(u64, 1), signal.fires);
+    // A node that joins now: its first tick is due at the end of time, and it is the last.
+    var e2: Echo = .{};
+    _ = try f.addNode(.{ .node = e2.node(), .tick_period_ms = 5 });
+    _ = try f.advance(top);
+    try testing.expectEqual(@as(usize, 1), e2.ticks);
+}
+
+test "a pool that does not fit, a node or a frame that does not exist: no panic" {
+    const huge = std.math.maxInt(usize);
+    try testing.expectError(error.OutOfMemory, Fleet.init(testing.allocator, .{ .inflight_capacity = 3, .max_frame_len = huge / 2 }));
+    try testing.expectError(error.OutOfMemory, Fleet.init(testing.allocator, .{ .inflight_capacity = huge, .max_frame_len = 1 }));
+    var f = try Fleet.init(testing.allocator, .{ .outbox_bytes = 16, .trace_bytes = 16 });
+    defer f.deinit();
+    try testing.expectEqual(NodeStats{}, f.stats(0));
+    try testing.expectEqual(@as(u64, 0), f.tagOf(7));
+    try testing.expectEqual(Protocol.custom, f.protocolOf(std.math.maxInt(NodeId)));
+    for ([_][2]u32{ .{ 17, 0 }, .{ 0, 17 }, .{ 8, 9 } }) |c| {
+        try testing.expectEqual(@as(usize, 0), f.frameBytes(.{ .node = 0, .time = 0, .off = c[0], .len = c[1] }).len);
+        try testing.expectEqual(@as(usize, 0), f.traceBytes(.{ .time = 0, .node = 0, .kind = .delivered, .off = c[0], .len = c[1] }).len);
+    }
+    try testing.expectEqual(@as(usize, 16), f.frameBytes(.{ .node = 0, .time = 0, .off = 0, .len = 16 }).len);
+}
+
+test "submitStream: junk behind a good frame does not deliver the good frame twice" {
+    var f = try Fleet.init(testing.allocator, .{});
+    defer f.deinit();
+    var e: Echo = .{};
+    var n = e.node();
+    n.framing = .modbus_tcp;
+    const id = try f.addNode(.{ .node = n });
+    const good = [_]u8{ 0, 1, 0, 0, 0, 2, 1, 3 };
+    const bytes = good ++ @as([9]u8, @splat(0xFF));
+    try testing.expectEqual(bytes.len, try f.submitStream(id, &bytes, 0));
+    _ = try f.advance(0);
+    try testing.expectEqual(@as(usize, 2), f.outbound().len);
+    try testing.expectEqualSlices(u8, &good, f.frameBytes(f.outbound()[0]));
+    try testing.expectEqual(@as(usize, 9), f.frameBytes(f.outbound()[1]).len);
 }

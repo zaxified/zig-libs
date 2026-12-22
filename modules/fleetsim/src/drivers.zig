@@ -100,11 +100,13 @@ pub const Driver = union(enum) {
             },
             .sine => |s| {
                 if (s.period_ms == 0) return s.mean;
-                const t: f64 = @floatFromInt((now_ms + s.phase_ms) % s.period_ms);
+                const t: f64 = @floatFromInt(@as(u64, @intCast((@as(u128, now_ms) + s.phase_ms) % s.period_ms)));
                 const p: f64 = @floatFromInt(s.period_ms);
                 return s.mean + s.amplitude * @sin(2.0 * std.math.pi * t / p);
             },
             .random_walk => |*w| {
+                // Limits that leave no room (or are NaN): the walk stands still.
+                if (!(w.min <= w.max)) return w.value;
                 // Two draws, not one: a single float draw scaled to ±step
                 // makes the sign correlate with the low bits. A separate
                 // boolean sign draw keeps the walk symmetric.
@@ -127,7 +129,7 @@ pub const Driver = union(enum) {
             },
             .replay => |r| {
                 if (r.samples.len == 0) return 0;
-                const span = r.samples[r.samples.len - 1].at_ms + 1;
+                const span = r.samples[r.samples.len - 1].at_ms +| 1;
                 if (now_ms < r.origin_ms) return r.samples[0].value;
                 var t = now_ms - r.origin_ms;
                 if (r.loop and span > 0) t %= span;
@@ -227,7 +229,7 @@ pub const FloatBytes = struct {
     fn applyFn(ctx: *anyopaque, value: f64, now_ms: Time) void {
         _ = now_ms;
         const self: *FloatBytes = @ptrCast(@alignCast(ctx));
-        if (self.offset + 4 > self.bytes.len) return;
+        if (self.offset > self.bytes.len or self.bytes.len - self.offset < 4) return;
         const bits: u32 = @bitCast(@as(f32, @floatCast(value)));
         std.mem.writeInt(u32, self.bytes[self.offset..][0..4], bits, self.endian);
     }
@@ -465,4 +467,29 @@ test "Threshold: a value exactly at the threshold is on" {
     try testing.expect(on);
     t.sink().apply(2.4999, 0);
     try testing.expect(!on);
+}
+
+test "drivers and sinks take extreme times, limits and offsets without panicking" {
+    const top = std.math.maxInt(u64);
+    var sine: Driver = .{ .sine = .{ .mean = 1, .amplitude = 1, .period_ms = 4, .phase_ms = top } };
+    // (top + top) % 4 = 2: half a period, back at the mean.
+    try testing.expectApproxEqAbs(@as(f64, 1), sine.sample(top, noRandom()), 1e-9);
+    // (top + 2) % 4 = 1: the crest.
+    try testing.expectApproxEqAbs(@as(f64, 2), sine.sample(2, noRandom()), 1e-9);
+    for ([_][2]f64{ .{ 5, -5 }, .{ std.math.nan(f64), 1 }, .{ 0, std.math.nan(f64) } }) |limits| {
+        var walk: Driver = .{ .random_walk = .{ .value = 3, .step = 1, .min = limits[0], .max = limits[1] } };
+        try testing.expectEqual(@as(f64, 3), walk.sample(0, noRandom()));
+    }
+    const samples = [_]Sample{ .{ .at_ms = 0, .value = 1 }, .{ .at_ms = top, .value = 2 } };
+    var replay: Driver = .{ .replay = .{ .samples = &samples, .loop = true } };
+    try testing.expectEqual(@as(f64, 1), replay.sample(10, noRandom()));
+    var bytes: [6]u8 = @splat(0);
+    var at_end: FloatBytes = .{ .bytes = &bytes, .offset = std.math.maxInt(usize) - 1 };
+    at_end.sink().apply(1, 0);
+    var past: FloatBytes = .{ .bytes = &bytes, .offset = 3 };
+    past.sink().apply(1, 0);
+    try testing.expectEqualSlices(u8, &@as([6]u8, @splat(0)), &bytes);
+    var fits: FloatBytes = .{ .bytes = &bytes, .offset = 2 };
+    fits.sink().apply(1, 0);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0x3f, 0x80, 0, 0 }, &bytes);
 }

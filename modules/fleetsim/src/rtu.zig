@@ -72,7 +72,7 @@ pub const Framer = struct {
     stats: Stats = .{},
 
     pub fn init(timing: Timing) Framer {
-        return .{ .timing = timing, .char_us = @max(1, timing.t15_us * 2 / 3) };
+        return .{ .timing = timing, .char_us = @intCast(@max(1, @as(u64, timing.t15_us) * 2 / 3)) };
     }
 
     /// `init` for a line speed (`char_us` is then the true character time).
@@ -110,7 +110,7 @@ pub const Framer = struct {
             @memcpy(self.buf[self.len..][0..bytes.len], bytes);
             self.len += bytes.len;
         }
-        self.last_end_us = at_us + @as(u64, bytes.len) * self.char_us;
+        self.last_end_us = at_us +| @as(u64, bytes.len) *| self.char_us;
         return done;
     }
 
@@ -126,7 +126,7 @@ pub const Framer = struct {
     /// When `poll` will have a frame, if the line stays silent (null: nothing pending).
     pub fn nextDeadlineUs(self: *const Framer) ?u64 {
         if (self.len == 0 and !self.spoiled) return null;
-        return self.last_end_us + self.timing.t35_us;
+        return self.last_end_us +| self.timing.t35_us;
     }
 
     fn finish(self: *Framer) ?[]const u8 {
@@ -417,4 +417,12 @@ test "Framer: bytes that follow an over-long frame back to back belong to the dr
     try testing.expectEqual(@as(?[]const u8, null), f.poll(400_000_000));
     try testing.expectEqual(@as(u64, 1), f.stats.broken);
     try testing.expectEqual(@as(u64, 1), f.stats.overlong);
+}
+
+test "Framer: the largest timing and the latest times do not overflow" {
+    const top = std.math.maxInt(u64);
+    var f = Framer.init(.{ .t15_us = std.math.maxInt(u32), .t35_us = std.math.maxInt(u32) });
+    try testing.expectEqual(@as(u32, 2863311530), f.char_us);
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&req_a, top - 1));
+    try testing.expectEqual(@as(?u64, top), f.nextDeadlineUs());
 }
