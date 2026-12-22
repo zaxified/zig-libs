@@ -6,9 +6,9 @@
 
 **Scope:** core — snow v0.10.0, Noise rev 34 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-09 (271/282, 11 eq) · src 3f1479c88de955af
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (275/286, 11 eq) · src 41327752d9222486
 
-**Hardening:** fuzz 2026-10-10 (`noise-transport` 200,000-run budget clean; `noise-handshake` at `.scale` 3 = 66,666 runs over every catalog pattern + XXpsk3 + IKpsk2 with one message damaged; NOISE_FUZZ) · ct 2026-10-10 (ctgrind: XXpsk3 statics/ephemerals/PSK + transport keys tainted, `hs` 8 / `transport` 6 in-file, all std verdicts — X25519 identity check, AEAD tag outcome — none a noise branch) · ct 2026-12-09 (`hfs`: XXhfs ML-KEM-768, e1 seed + encaps randomness tainted, 12 in-file, all public-outcome verdicts)
+**Hardening:** fuzz 2026-10-10 (`noise-transport` 200,000-run budget clean; `noise-handshake` at `.scale` 3 = 66,666 runs over every catalog pattern + XXpsk3 + IKpsk2 with one message damaged; NOISE_FUZZ) · ct 2026-10-10 (ctgrind: XXpsk3 statics/ephemerals/PSK + transport keys tainted, `hs` 8 / `transport` 6 in-file, all std verdicts — X25519 identity check, AEAD tag outcome — none a noise branch) · ct 2026-12-09 (`hfs`: XXhfs ML-KEM-768, e1 seed + encaps randomness tainted, 12 in-file, all public-outcome verdicts) · panic 2026-12-22 (every pub entry point read; a handshake driven on after a failed message no longer indexes past its PSKs; 3 LOW noted)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -252,7 +252,15 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 - **The `fallback` modifier** (Noise Pipes, §10.2 — a role switch mid-session): the reference, snow v0.10.0, omits it
   (as do flynn/noise and WireGuard); refused as `UnsupportedModifier`.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`CipherState` incl. `rekey` / `setNonce`, `SymmetricState`, `HandshakeState.init` / `initialize` / `writeMessage` / `readMessage` / `abort`, `Storage.parse` / `applyPsk` / `applyHfs`, `parseProtocolName`, `withPsk` / `withHfs`, `byName`, `Suite.matches`) was read for `assert` / `unreachable` on peer or caller data, casts, offsets, allocation (none: every buffer is the caller's), recursion (none) and quadratic work (none). The peer-facing read path bounds every offset against `message.len` before slicing, treats a ciphertext shorter than the tag as a failure, and turns an identity DH output or a bad KEM key into `DhFailed`; the pattern parser holds a fixed `Storage` and refuses over-long names, more than four messages or eight tokens, and repeated modifiers. One MED: after a failed `readMessage` (a tampered payload is enough) the `psk` token had already advanced `psk_index`, so a caller that kept feeding messages instead of calling `abort` (which `readMessage` documents) indexed `psks` past its end: `index out of bounds` in Debug / ReleaseSafe, an out-of-range read of the key slice in ReleaseFast. `writeMessage` / `readMessage` now return `error.InvalidState` (new member of both error sets) when the counter has reached the end of `psks`. Test `edges_test.test.sweep: a PSK handshake driven on after a failed message ...` crashes without the fix. The `ekem1` token has the same shape (`e1` is wiped once decapsulated) but a retry fails the AEAD of the replayed ciphertext first (the transcript has moved on), so the null unwrap is not reachable; checked with a probe, not changed.
+
+**Delta mutation 2026-12-22 (sweep diff, 4 mutants):** the `psk_index >= psks.len` guard in `writeMessage` and `readMessage`, each dropped and flipped to `>`; 4/4 killed by the sweep test, 0 open. Instruments deleted.
+
 ## Backlog / deferred
+
+- No-panic sweep 2026-12-22 (LOW, not fixed): `CipherState.rekey` (`src/state.zig`, `rekeyBody`) asserts `has_key`; the Noise spec makes `Rekey` a precondition and the function returns `void`, so a call on an empty state derives a key from zeros in ReleaseFast (no memory fault, but the key is never installed). An error return would break every caller.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `HandshakeState.initialize` is the unchecked twin of `init` (documented): a pattern whose keys are missing, a name over the buffer, or an `e1` token on a classical suite reaches `.?`, `assert` and `unreachable` there. `init` validates all of that first; `initialize` stays for comptime-known patterns.
+- No-panic sweep 2026-12-22 (LOW, not fixed): no 65535-byte message cap (Noise rev 34 §3): `writeMessage` / `encryptWithAd` produce, and `readMessage` accepts, messages of any length the caller's buffers hold. Not a panic; a transport that frames Noise messages enforces it.
 
 - Decided: KEM-only PQNoise patterns (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) are built only on a consumer's or a
   specification's request; the HFS hybrid covers the deployed use (libp2p).
