@@ -478,6 +478,11 @@ meets soonest):
 - ~~**Internal links and named destinations**~~ — done 2026-12-22 (same section).
 - ~~**PNG input**~~ — done 2026-12-22 (see Design decisions, "PNG input"). Left out: interlaced (Adam7) and animated
   files (refused), 16 bits a channel in the PDF (reduced to 8), gamma and colour profiles of the file (ignored).
+- **An animated PNG shown as its default image** (review 2026-12-22): PNG 3rd edition makes APNG part of the format,
+  and a decoder that does not animate shows the default image (`IDAT`; browsers, Pillow). `addPng` refuses the whole
+  file on `acTL`. Accepting it means skipping `acTL`, `fcTL` and `fdAT` (still CRC-checked) and drawing `IDAT`;
+  an `IDAT` that is not the first frame is still the default image. Effort XS.
+- Interlaced (Adam7) PNG input: the seven passes unfiltered and placed (libharu and Pillow read it). Effort S.
 - ~~**Stroke caps, joins and the miter limit** (`J`, `j`, `M`)~~ — done 2026-12-22 (same section).
 - **Tiling patterns** (`PatternType 1`; krilla, printpdf; pdfkit lists them as coming) and the sweep gradient (krilla);
   today "Not done" under shadings. Effort M.
