@@ -8,7 +8,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-22** — **BREAKING:** `OscoreOption.encodePartialIv` returns `error{PartialIvTooLarge}![]const u8`
   (a value above `max_partial_iv` indexed past its 5-byte buffer), and `DeriveKeyError` gains `OutputTooLong`
   (`deriveKey` with more than `max_derived_len` = 8160 bytes of output hit a std assert).
-- **2026-12-22** — **BEHAVIOURAL:** `SenderContext.resumeAfterRestart` rounds its result up to a multiple of `k`.
+- **2026-12-22** — **BEHAVIOURAL, SECURITY:** Two restarts close together reused AEAD nonces, which breaks the
+  confidentiality and authenticity of the messages. Affected: tags 2026-09-19 to 2026-12-19.
+  `SenderContext.resumeAfterRestart` rounds its result up to a multiple of `k`.
   Before, a second restart that came before the next multiple of `k` resumed at the same number again and
   **reused AEAD nonces**. `k == 0` or `f == 0` is now `SequenceNumberExhausted`, and `needsCheckpoint(0)` answers
   `true`; both were assertions, undefined behaviour in ReleaseFast.

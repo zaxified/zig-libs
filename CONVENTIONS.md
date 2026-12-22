@@ -867,9 +867,19 @@ nothing about a `ReleaseFast` one. What an integrator does with that is their ca
   maturity is answerable from the module itself; `modules/_template/CHANGELOG.md` is the
   skeleton, and a module without one fails `zig build check-changelog`. Within the file, a
   change to behaviour or API is recorded newest first, flagging breaking changes **BREAKING**,
-  which is what the generated notes group by (`CONSUMER-VISIBLE`, `BEHAVIOURAL`, `ADDITIVE` and
-  `SECURITY` come next, then `Added`, `New`, `Fix`, `Fixed`, `Changed`; any other bullet is only
-  counted). Routine internal refactors need no entry.
+  which is what the generated notes group by (`SECURITY` first, in a section of its own; then
+  `BREAKING`; then `CONSUMER-VISIBLE`, `BEHAVIOURAL` and `ADDITIVE`; then `Added`, `New`, `Fix`,
+  `Fixed`, `Changed`; any other bullet is only counted). Routine internal refactors need no entry.
+  **A bullet MUST carry `SECURITY` in its bold label** (beside `BREAKING` or `BEHAVIOURAL`, which
+  stay) when it fixes a defect that some release tag has and that a consumer has to know about as a
+  security matter: memory safety in correct use or from outside input; a credential, signature or
+  message forged or accepted when it must not be; secrets recoverable; path traversal or code
+  injection; a remote peer or an untrusted file that can crash or hang the process. A mistake only
+  the caller can make, and code no tag ever had, do not get it. The bullet's first sentence says
+  what an attacker (or the failure) could do, and the bullet says which tags have the defect, as
+  `Affected: tags 2026-01-01 to 2026-02-01.` (`Affected: tag 2026-01-01.` for one), read from the
+  code in the published tags, not from the date of the module. The notes print the label, the first
+  sentence and that `Affected:` sentence.
   **What "needs an entry" means mechanically** (2026-09-06): `zig build check-changelog` proves
   the file is there and well formed; `scripts/checks/check-changelog-entry.py` proves it MOVED when the
   module did, by this rule — a module owes a new dated bullet whenever, under

@@ -5,7 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **BEHAVIOURAL (fix) + ADDITIVE:** no-panic sweep. `scl.resolve` of a data-type template graph in which types refer to shared types many times over (a DAG, about 1 KiB of SCL) took exponential time and memory (the sub-data-object walk was a tree walk). The walk now visits a type once per depth budget, and `resolve` returns `error.TooLarge` (a member of `Error` that was never returned) when the model would hold more than the new `scl.max_nodes` (1 048 576) nodes. A document that resolved before to fewer nodes resolves as before.
+- **2026-12-22** — **BEHAVIOURAL, SECURITY (fix) + ADDITIVE:** An SCL document of about 1 KiB could make
+  `scl.resolve` use gigabytes of memory and run for minutes. Affected: tags 2026-08-15 to 2026-12-19.
+  No-panic sweep. `scl.resolve` of a data-type template graph in which types refer to shared types many times
+  over (a DAG, about 1 KiB of SCL) took exponential time and memory (the sub-data-object walk was a tree
+  walk). The walk now visits a type once per depth budget, and `resolve` returns `error.TooLarge` (a member of
+  `Error` that was never returned) when the model would hold more than the new `scl.max_nodes` (1 048 576)
+  nodes. A document that resolved before to fewer nodes resolves as before.
 - **2026-12-05** — NO CONSUMER-VISIBLE CHANGE: delta mutation audit (314 mutants over `redundancy` whole and the touched functions of `control`, `server`, `mms`, `ber`, `scl`, `sclwrite`, `transport`; 304 killed, 10 equivalent, 0 open); tests added for the redundancy layouts and window, control timing, file services, Substation/SmvOpts round trip, carried namespaces and the timed TCP reader; card refreshed (2369/2465, 96 eq).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the BER identifier/length layer (`decodeTag`, `encodeTag`, `decodeLength`, `lengthLen`, `encodeLength`, `decodeDepth` with its end-of-contents scan, `Tag.encodedLen`) runs on the new `asn1ber` module's full-BER policy (`.ber`, `@sizeOf(usize)` length octets, the depth budget passed per call); `ber.Class` is `asn1ber.Class`. Every input keeps its verdict and error (`Truncated`, `BadTag`, `BadLength`, `Overrun`, `MissingEoc`, `TooDeep`). New dependency `asn1ber`.
 - **2026-11-21** — **Additive:** `redundancy` (`Filter`, `Rct`, `HsrTag`, `parseRct`, `appendRct`, `parseHsr`, `encodeHsr`, `stripHsr`): PRP/HSR duplicate discard for a GOOSE or SV subscriber, per source MAC with a bounded table and a forget time; the HSR tag is stripped into a caller buffer, the PRP trailer is ignored by the existing decoder. Self-derived layouts, tested against the module's own encoders only.

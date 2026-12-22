@@ -5,11 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **Fix:** from the no-panic sweep. `Client.select(c.mailbox.name, …)` read the name after
+- **2026-12-22** — **Fix, SECURITY:** Selecting the current mailbox again sent freed memory to the server, and
+  a failed copy of the flags freed them twice. Affected: tags 2026-08-15 to 2026-12-19.
+  From the no-panic sweep. `Client.select(c.mailbox.name, …)` read the name after
   freeing it and sent freed memory to the server. An allocation failure while keeping `FLAGS` or `PERMANENTFLAGS`
   left the old list freed but still referenced, and `deinit` freed it again. A literal argument longer than
   4 GiB - 1 panicked instead of announcing its length (`number64`).
-- **2026-12-22** — **BEHAVIOURAL:** `listMailboxes`, `lsubMailboxes` and `statusMailbox` parse every line in the
+- **2026-12-22** — **BEHAVIOURAL, SECURITY:** A server could make the caller's allocator grow without bound
+  while it listed mailboxes. Affected: tags 2026-08-15 to 2026-12-19.
+  `listMailboxes`, `lsubMailboxes` and `statusMailbox` parse every line in the
   session's per-line arena and copy only their results into `out_gpa`. Before, every untagged line the server sent
   in between stayed in the caller's allocator, without bound.
 

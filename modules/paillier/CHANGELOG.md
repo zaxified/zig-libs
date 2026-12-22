@@ -5,7 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **FIX (secret residue):** `pack`, `unpack`, `fromSigned` and `toSigned` left the plaintext in the stack frames they had used (one copy after `unpack`, several after the others; measured in ReleaseFast). They now burn those frames as `encrypt` and `decrypt` do, and the stack probe covers them. The plaintext that `pack`, `fromSigned` and `toSigned` return by value is still the caller's to wipe; the three are `inline` now, because a frame of their own would keep a copy (so they have no address to take). No signature and no result changes; a call costs the zeroing of 16 to 168 KiB of stack.
+- **2026-12-22** — **FIX, SECURITY (secret residue):** Plaintext stayed in used stack memory, where whoever
+  reads that memory later could find it. Affected: tags 2026-11-25 to 2026-12-19.
+  `pack`, `unpack`, `fromSigned` and `toSigned` left the plaintext in the stack frames they had used (one copy
+  after `unpack`, several after the others; measured in ReleaseFast). They now burn those frames as `encrypt`
+  and `decrypt` do, and the stack probe covers them. The plaintext that `pack`, `fromSigned` and `toSigned`
+  return by value is still the caller's to wipe; the three are `inline` now, because a frame of their own
+  would keep a copy (so they have no address to take). No signature and no result changes; a call costs the
+  zeroing of 16 to 168 KiB of stack.
 - **2026-12-22** — **BREAKING, no-panic sweep:** `encrypt` takes `r: *Fe` (was `*const Fe`) and consumes it: the randomizer is zeroed on every return, so passing the same variable again is `error.InvalidRandomness`. Before, one `r` used for two plaintexts gave away `m1 - m2` without the key and nothing noticed. Callers declare `r` as `var` and, if a proof about the ciphertext needs it later, copy it first; `encryptRandom` is unchanged. `encrypt` also refuses `r >= n` (`error.InvalidRandomness`): only `r mod n` counts, so `r = n + 1` made a ciphertext anybody can read and `r = n` one nobody can. `PackError` gains `PlaintextTooLarge`: `unpack` of a value that is not below `n` was `unreachable` when it was wider than 2048 bits and silently dropped the high bits otherwise. `fromSigned` / `toSigned` of a value in Montgomery form return `error.Overflow` (was `unreachable`). Same ciphertexts for the same inputs.
 - **2026-12-05** — NO CONSUMER-VISIBLE CHANGE: delta mutation audit of the `montint.prime` call sites; one test added (`generatePrime` runs all `mr_rounds` Miller-Rabin rounds on the prime it keeps), card refreshed (123/150, 27 eq), ctgrind digests re-pinned (counts unchanged).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `generate`'s prime search (sieve table and reciprocals, `bytesModCt`, candidate drawer, `topBitsMatch`, `setBitBe`) and `bitLen`/`limbsToBe` moved into `montint.prime`, shared with `rsa` and `threshold_ecdsa`. A fixed seed yields bit-identical primes (golden test pinned before the move); ctgrind counts unchanged.

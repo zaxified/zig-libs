@@ -5,7 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — BEHAVIOURAL: `replay.SvGuard` with `smp_rate` set refuses a first `smpCnt` of `smp_rate` or more
+- **2026-12-22** — **BEHAVIOURAL, SECURITY:** A publisher of sampled values could crash a subscriber that
+  checks them with `SvGuard`. Affected: tags 2026-08-15 to 2026-12-19.
+  `replay.SvGuard` with `smp_rate` set refuses a first `smpCnt` of `smp_rate` or more
   (`reject_sample_out_of_window`); it took it as the reference, and a later in-range frame overflowed the window
   subtraction (a panic in safe builds; reachable by a publisher configured with another rate). No-panic sweep.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `ber.read` and `ber.writeHeader` run on the new `asn1ber` module (`.der` policy); every input keeps its verdict and error (`Truncated` for fewer than two octets first, `UnsupportedTag`, `InvalidLength` for indefinite / non-minimal / too wide, `Truncated` for an overrun). New dependency `asn1ber`.

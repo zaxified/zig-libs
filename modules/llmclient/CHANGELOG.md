@@ -5,15 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — BREAKING: `stringifyRequestAlloc`, `stringifyCountTokensAlloc` and `stringifyBatchAlloc` return
+- **2026-12-22** — **BREAKING, SECURITY:** Deeply nested JSON that a model chose and the program echoed back
+  in a request crashed the process. Affected: tags v0.1.0 to 2026-12-19.
+  `stringifyRequestAlloc`, `stringifyCountTokensAlloc` and `stringifyBatchAlloc` return
   `StringifyError`, which has a new member `NestingTooDeep`; `Client` calls report it as `InvalidArgument`. Refused:
   a `std.json.Value` of a request (`input`, `input_schema`, a server tool result's `content`) nested past
   `max_json_depth` (200), or `tool_result_blocks` past `max_block_depth` (8). Before, such a request panicked in
   `std.json.Stringify` (past 256 levels) or overflowed the stack in ReleaseFast, and a `tool_use.input` echoed from a
   response is the model's choice. ADDITIVE: the three names above.
-- **2026-12-22** — Fix: a `std.json.Array` in a parsed result kept an allocator on the dead stack; appending to it
+- **2026-12-22** — **Fix, SECURITY:** Appending to a `std.json.Array` of a parsed result, such as a tool
+  input, used memory after it was gone. Affected: tags 2026-11-25 to 2026-12-19.
+  A `std.json.Array` in a parsed result kept an allocator on the dead stack; appending to it
   afterwards (a tool input, say) was a use after return.
-- **2026-12-22** — Fix: blank result lines and stream events without data renewed `read_timeout_ms`, so a peer
+- **2026-12-22** — **Fix, SECURITY:** A server sending blank lines or empty events could keep `next()` waiting
+  for ever, past its read timeout. Affected: tags 2026-11-25 to 2026-12-19.
+  Blank result lines and stream events without data renewed `read_timeout_ms`, so a peer
   sending them kept `next()` of both iterators waiting for as long as it liked; each call now has one deadline.
 - **2026-12-03** — Internal: the deadline on a blocking call now comes from the new `deadline` module (`deadline.run`) instead of this module's own copy of the helper; same outcomes, plus: when the caller's own task is canceled and the call still succeeds in the cancelation window, the success is returned and the cancel is re-armed for the caller's next cancelation point (before, it was lost). With `read_timeout_ms = 0` the read now runs on the caller's task instead of a task of its own (no concurrency needed; cancelation reaches it the same way).
 - **2026-11-21** — ADDED the Message Batches API (`Client.createBatch`, `getBatch`, `listBatches`, `cancelBatch`, `deleteBatch`, `batchResults` with `ResultIterator`; `BatchRequest`, `stringifyBatchAlloc`, `batch.*` types and parsers) and the Files API (`uploadFile` as multipart, `getFile`, `listFiles`, `fileContent`, `deleteFile`; `files.*`), `file` sources (`ImageSource.file`, `DocumentSource.file`, `imageFileBlock`, `documentFileBlock`), block-array tool results (`ContentBlockParam.tool_result_blocks`, `toolResultBlocks`), the request-level `MessageRequest.cache_control`, per-request betas (`Client.RequestOptions`, `createWith`, `streamWith`, `countTokensWith`; they replace `Client.betas` for the call) and typed server-tool blocks (`ContentBlock` / `ContentBlockStart` `.server_tool_use` and `.server_tool_result`, echoed back with `ContentBlockParam.server_tool_use` / `.server_tool_result`). **Source-breaking:** `Client.Error` has a new value `InvalidArgument` and `ContentBlock`, `ContentBlockStart`, `ContentBlockParam`, `ImageSource` and `DocumentSource` have new variants, so an exhaustive `switch` over any of them needs a prong. **Behaviour change:** a `server_tool_use` block and any `*_tool_result` block parse as `.server_tool_use` / `.server_tool_result` instead of `.other`; the URL buffer of every call is 512 bytes (was 256).

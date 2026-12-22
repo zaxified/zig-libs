@@ -5,7 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **Fix:** `insert` leaves the database unchanged when an allocation fails while storing a new LSP (it left an uninitialised entry behind, which `deinit` then freed). The purge, request-timeout and overload-recovery deadlines saturate instead of overflowing when the caller's clock is near its end.
+- **2026-12-22** — **Fix, SECURITY:** Running out of memory while storing a new LSP left an uninitialised
+  entry that was later freed. Affected: tags 2026-08-15 to 2026-12-19.
+  `insert` leaves the database unchanged when an allocation fails while storing a new LSP (it left an
+  uninitialised entry behind, which `deinit` then freed). The purge, request-timeout and overload-recovery
+  deadlines saturate instead of overflowing when the caller's clock is near its end.
 
 - **2026-11-21** — Behaviour change: a CSNP entry that is newer than our copy, or that we lack, is requested with SSN on a broadcast circuit too (it used to be only on point-to-point circuits), so a LAN member asks the DIS for what its CSNP shows it lacks (ISO 10589 §7.3.15.2). Acknowledgements are still not sent on a broadcast circuit.
 

@@ -5,7 +5,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **BREAKING, FIX (HIGH, `mpc`: a party's value and blinding were not protected from the dealer):** `mpc.Party` checks the dealer's challenges and answers each round once. Before, `applyPolyChallenge` accepted `x = 0`, for which the share carries no blinding, and both rounds could be asked again with other challenges while the blinding drawn in `init` stayed the same. A dealer that does not follow the protocol could so learn a party's value and commitment blinding, although the module says the dealer is not trusted. Every party that ran `mpc` with a dealer it does not control is affected, in releases 2026-11-25 to 2026-12-11; `prove` / `proveMultiple` and all verifiers are not. A zero or non-canonical `y`, `z` or `x` is now `error.MaliciousDealer` (dalek refuses `x = 0` with the same name), a repeated or out-of-order round `error.WrongStage`; both wipe the party's secrets and end its run, and the secrets are wiped after the share as well. `applyBitChallenge` returns an error union (callers add `try`), `applyPolyChallenge` and `MpcError` gain the two members, `Party` a `stage` field. Messages and proofs are unchanged. Derived from the code and the algebra; no working attack was built.
+- **2026-12-22** — **BREAKING, SECURITY, FIX (HIGH, `mpc`: a party's value and blinding were not protected
+  from the dealer):** A dealer that does not follow the protocol could learn an `mpc` party's value and
+  commitment blinding. Affected: tags 2026-11-25 to 2026-12-19.
+  `mpc.Party` checks the dealer's challenges and answers each round once. Before, `applyPolyChallenge`
+  accepted `x = 0`, for which the share carries no blinding, and both rounds could be asked again with other
+  challenges while the blinding drawn in `init` stayed the same. A dealer that does not follow the protocol
+  could so learn a party's value and commitment blinding, although the module says the dealer is not trusted.
+  Every party that ran `mpc` with a dealer it does not control is affected, in releases 2026-11-25 to
+  2026-12-19; `prove` / `proveMultiple` and all verifiers are not. A zero or non-canonical `y`, `z` or `x` is
+  now `error.MaliciousDealer` (dalek refuses `x = 0` with the same name), a repeated or out-of-order round
+  `error.WrongStage`; both wipe the party's secrets and end its run, and the secrets are wiped after the share
+  as well. `applyBitChallenge` returns an error union (callers add `try`), `applyPolyChallenge` and `MpcError`
+  gain the two members, `Party` a `stage` field. Messages and proofs are unchanged. Derived from the code and
+  the algebra; no working attack was built.
 - **2026-12-22** — **BREAKING, no-panic sweep:** a hand-built `Generators` (width zero or not a power of two, vectors too short, no party) is `error.InvalidGenerators` from `prove`, `proveMultiple`, `mpc.Party.init` and `mpc.Dealer.init` instead of an `assert` or `unreachable`; `ProveError` and `MpcError` gain the member. `mpc.Dealer` refuses rounds out of order (`error.WrongStage`), and `auditShare` is false before the commitments are in and for an index no party has. `RangeProof.toBytesAlloc` and `InnerProductProof.toBytesAlloc` return `error.InvalidEncoding` for a proof whose `L` and `R` vectors differ in length. New `rangeproof.generatorsCover`.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for `mpc.zig` from the 2026-11-25 delta mutation run.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.

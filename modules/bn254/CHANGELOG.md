@@ -5,7 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **BEHAVIOURAL (security fix):** `scalar.Fr.random` and `Fr.randomInto` draw through `entropy.fill` (`io.randomSecure`) and abort the process when the system has no entropy. They used `io.random`, which falls back to a guessable seed without an error; Groth16 prover randomizers and setup secrets come from here. Signatures are unchanged. An `Io` that fakes only `random` must now fake `randomSecure` and `swapCancelProtection`. New dependency: `entropy`.
+- **2026-12-22** — **BEHAVIOURAL, SECURITY (fix):** Without system entropy, secret scalars (Groth16 randomizers
+  and setup secrets) came from a guessable seed. Affected: tags 2026-08-15 to 2026-12-19.
+  `scalar.Fr.random` and `Fr.randomInto` draw through `entropy.fill` (`io.randomSecure`) and abort the process
+  when the system has no entropy. They used `io.random`, which falls back to a guessable seed without an
+  error; Groth16 prover randomizers and setup secrets come from here. Signatures are unchanged. An `Io` that
+  fakes only `random` must now fake `randomSecure` and `swapCancelProtection`. New dependency: `entropy`.
 - **2026-12-22** — **BEHAVIOURAL (fix):** `scalar.Fr.reduceWide` takes a string of any length (it asserted at most 64 bytes: undefined behaviour in ReleaseFast); same scalars for the lengths that worked.
 - **2026-12-22** — **Fix:** `pairing.multiMillerLoop`, `pairing` and `pairingCheck` never trap. An off-curve `Q` (a hand-built `g2.Affine`; no decoder returns one, and no point of the twist, inside `G2` or not, does this) met a `std.debug.assert` (undefined behaviour in ReleaseFast) in the Miller steps; now the product is `Fp12.zero` and `pairingCheck` false. Every other value is unchanged. The doc comment of `pairingCheck` says that the subgroup check is the caller's.
 

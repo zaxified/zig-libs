@@ -9,7 +9,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `max_path_len`) is now refused (`ConnectFailed` / `BindFailed`). Before, it was cut to fit, so `connectUnix` could
   reach another socket and `listenUnix` bind another file; an empty or NUL-led path made an abstract socket, which no
   file permission protects.
-- **2026-12-22** — **Fix:** `Bus.set` of a new key at capacity evicted before copying, so a `key` or `value` borrowed
+- **2026-12-22** — **Fix, SECURITY:** `Bus.set` read freed memory when the new key or value was borrowed from
+  the entry that it evicted. Affected: tags v0.1.0 to 2026-12-19.
+  `Bus.set` of a new key at capacity evicted before copying, so a `key` or `value` borrowed
   from the evicted entry (`get`, `list`) was read after free; a `set` that ran out of memory had already dropped an
   entry without bumping `version`.
 

@@ -5,7 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **BEHAVIOURAL:** `StreamReader` counts the deltas of one dictionary against `ReadOptions.max_body_bytes` (`error.LimitExceeded` past it). Fix: its memory grew without bound with the length of a stream, not with one batch and the dictionaries: every delta re-decoded the dictionary and kept the old copy, dictionary messages were kept until the next record batch, and deltas piled up with no limit.
+- **2026-12-22** — **BEHAVIOURAL, SECURITY:** A crafted or endless Arrow stream could make the reader use
+  memory without bound. Affected: tags 2026-11-21 to 2026-12-19.
+  `StreamReader` counts the deltas of one dictionary against `ReadOptions.max_body_bytes`
+  (`error.LimitExceeded` past it). Fix: its memory grew without bound with the length of a stream, not with
+  one batch and the dictionaries: every delta re-decoded the dictionary and kept the old copy, dictionary
+  messages were kept until the next record batch, and deltas piled up with no limit.
 - **2026-12-22** — **Fix:** `StreamWriter.writeBatch` panicked on a categorical column whose dictionary offsets leave its bytes; it writes those cells as null, as `writeStream` does. `ipc.putHead` with a wrong-sized `dst` panics with a message in every build mode (it was an `assert`, undefined behaviour in ReleaseFast).
 - **2026-12-11** — A Map whose key the read turns null (a `lossy` Date64 key past year 9999, say) is `error.Unsupported`, lossy or not: no map may hold a null key (found by the O5 review).
 - **2026-12-11** — **Behaviour change:** a Map is read as `dataframe`'s new `.map` column (was a `.list` of its entries struct; the file's field names are kept, `keysSorted` is still dropped) and a `.map` column is written as an Arrow Map: Int32 offsets, the entries field named as the column declares it (else `entries`), the entries and key fields not nullable, `keysSorted` false; a null entry, a null key or an entry that is not a two-field record is `error.Unsupported`. So a Map read and written back stays a Map (it was written as a List of Struct). `tools/interop.zig` / `check_ours.py`: the sample frame carries a map column for pyarrow to read, and pyarrow writes a Map under its own field names for our reader.
