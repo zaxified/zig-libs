@@ -32,12 +32,15 @@ pub const OrderError = Allocator.Error;
 /// ascending by node id — the raw "what changed" set both `naiveBadOrder`
 /// and `computeUpdateOrder` start from. Caller owns the returned slice.
 pub fn changedNodes(gpa: Allocator, old_tree: *const Tree, new_tree: *const Tree) OrderError![]NodeId {
-    std.debug.assert(old_tree.pred.len == new_tree.pred.len);
     var list: std.ArrayList(NodeId) = .empty;
     errdefer list.deinit(gpa);
+    // The two trees may be of different sizes (the topology gained or lost a
+    // node): a node missing from one of them has no next hop there.
     var n: NodeId = 0;
-    while (n < old_tree.pred.len) : (n += 1) {
-        if (old_tree.pred[n] != new_tree.pred[n]) try list.append(gpa, n);
+    while (n < @max(old_tree.pred.len, new_tree.pred.len)) : (n += 1) {
+        const old_hop = if (n < old_tree.pred.len) old_tree.pred[n] else null;
+        const new_hop = if (n < new_tree.pred.len) new_tree.pred[n] else null;
+        if (old_hop != new_hop) try list.append(gpa, n);
     }
     return list.toOwnedSlice(gpa);
 }
@@ -205,12 +208,17 @@ pub const UpdateOrderCtx = struct {
     old_dist: []const spf.Distance,
     new_dist: []const spf.Distance,
 
+    /// The distance of `n`; a node the tree does not cover is unreachable.
+    pub fn distOf(dist: []const spf.Distance, n: NodeId) spf.Distance {
+        return if (n < dist.len) dist[n] else spf.unreachable_dist;
+    }
+
     /// Class A ("migrate early"): strictly-decreased distance to the
     /// destination, newly-reachable included (`old_dist` is the
     /// `unreachable_dist` sentinel, i.e. +inf, so any finite `new_dist`
     /// classifies as a decrease).
     pub fn migratesEarly(self: UpdateOrderCtx, n: NodeId) bool {
-        return self.new_dist[n] < self.old_dist[n];
+        return distOf(self.new_dist, n) < distOf(self.old_dist, n);
     }
 
     pub fn lessThan(self: UpdateOrderCtx, a: NodeId, b: NodeId) bool {
@@ -219,10 +227,14 @@ pub const UpdateOrderCtx = struct {
         if (a_early != b_early) return a_early; // all of class A before all of class B
         if (a_early) {
             // Within class A: ascending NEW distance (new-tree parents first).
-            if (self.new_dist[a] != self.new_dist[b]) return self.new_dist[a] < self.new_dist[b];
+            const da = distOf(self.new_dist, a);
+            const db = distOf(self.new_dist, b);
+            if (da != db) return da < db;
         } else {
             // Within class B: descending OLD distance (old-tree children first).
-            if (self.old_dist[a] != self.old_dist[b]) return self.old_dist[a] > self.old_dist[b];
+            const da = distOf(self.old_dist, a);
+            const db = distOf(self.old_dist, b);
+            if (da != db) return da > db;
         }
         return a < b; // deterministic tie-break
     }
@@ -395,4 +407,15 @@ test "computeUpdateOrder: no leak when any single allocation fails" {
     var new_tree = try synthTree(gpa, &.{ 0, 5, 12, 45, 42, 50, 61, 71, 81, 91, 101 }, &.{ null, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 });
     defer new_tree.deinit();
     try testing.checkAllAllocationFailures(gpa, orderThenFree, .{ &old_tree, &new_tree });
+}
+
+test "sweep: the update order compares ids neither distance table covers" {
+    const dist = [_]spf.Distance{0};
+    const ctx: UpdateOrderCtx = .{ .old_dist = &dist, .new_dist = &dist };
+    // Unreachable before and after, so class B: farthest old distance first,
+    // then the node id.
+    try testing.expect(ctx.lessThan(9, 0));
+    try testing.expect(!ctx.lessThan(0, 9));
+    try testing.expect(ctx.lessThan(8, 9));
+    try testing.expect(!ctx.lessThan(9, 8));
 }

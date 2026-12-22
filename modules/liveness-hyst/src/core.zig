@@ -169,8 +169,11 @@ pub fn decide(est: *const root.Estimator, now: root.Time) root.Verdict {
     // `.suspect`.
     //
     // Degraded path — see `degraded_consec_floor`.
-    const silence_floor: root.Time = cfg.down_threshold * 2 / 3;
-    const silent = if (last_reply_at) |t| now - t >= silence_floor else true;
+    // floor(2/3 of the threshold), without the product that a threshold near the
+    // end of the range would overflow.
+    const silence_floor: root.Time = cfg.down_threshold / 3 * 2 + cfg.down_threshold % 3 * 2 / 3;
+    // A `now` that ran backwards reads as no time elapsed.
+    const silent = if (last_reply_at) |t| now -| t >= silence_floor else true;
     const fast_down = !degraded and
         est.consecutive_timeouts >= 2 and
         silent and
@@ -203,7 +206,7 @@ pub fn decide(est: *const root.Estimator, now: root.Time) root.Verdict {
     else switch (prev.state) {
         .up => .up,
         .down, .suspect => blk: {
-            const quiet = if (last_timeout_at) |t| now - t >= cfg.up_threshold else true;
+            const quiet = if (last_timeout_at) |t| now -| t >= cfg.up_threshold else true;
             break :blk if (quiet and metric <= theta_up) .up else .suspect;
         },
     };

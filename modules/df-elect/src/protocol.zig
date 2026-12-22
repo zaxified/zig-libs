@@ -300,6 +300,11 @@ pub const DfElect = struct {
     pub fn initUnchecked(gpa: Allocator, node_count: usize, cfg: ElectConfig, check_config: bool) InitError!DfElect {
         if (check_config and cfg.df_wait <= cfg.hello_period) return error.InvalidConfig;
         if (node_count > types.max_fabric_nodes) return error.InvalidConfig; // `Hello.heard` is a 32-bit set
+        // The per-node tables are indexed by the node ids of `segments`, which
+        // name nodes up to `NODE_N - 1`.
+        if (node_count < NODE_N) return error.InvalidConfig;
+        // `tag_index` is a bit of the `ac_down` octet (one per tag).
+        for (cfg.ac_events) |ev| if (ev.tag_index >= MAX_TAGS) return error.InvalidConfig;
         for (segments) |s| {
             try s.validate();
             if (s.tags.len > MAX_TAGS) return error.InvalidConfig;
@@ -468,6 +473,8 @@ pub const DfElect = struct {
     /// member or not, floods Hellos.
     fn onStart(ctx: *anyopaque, sim: *Sim, node: NodeId) anyerror!void {
         const self = cast(ctx);
+        // A scenario with more nodes than this protocol was sized for.
+        if (node >= self.node_count) return error.InvalidConfig;
         self.epoch[node] += 1;
         const e = self.epoch[node];
         self.last_heard[node] = null;
@@ -532,6 +539,7 @@ pub const DfElect = struct {
 
     fn onMessage(ctx: *anyopaque, sim: *Sim, node: NodeId, from: NodeId, payload: []const u8) anyerror!void {
         const self = cast(ctx);
+        if (node >= self.node_count) return error.InvalidConfig;
         const tag = types.tagOf(payload) catch {
             self.malformed_dropped += 1;
             return;
@@ -578,8 +586,10 @@ pub const DfElect = struct {
     }
 
     fn originateBum(self: *DfElect, sim: *Sim, node: NodeId, ingress_segment: SegmentId, tag: Tag) anyerror!void {
+        // `bum_seen` holds one bit per sequence number: after 63 frames a node
+        // originates no more.
+        if (self.bum_seq[node] >= @bitSizeOf(u64) - 1) return;
         self.bum_seq[node] += 1;
-        std.debug.assert(self.bum_seq[node] < 64); // see `bum_seen`
         var buf: [types.BumFrame.wire_len]u8 = undefined;
         const frame = types.BumFrame{ .origin = node, .seq = self.bum_seq[node], .ingress_segment = ingress_segment, .tag = tag };
         frame.encode(&buf);
@@ -930,7 +940,7 @@ pub const DfElect = struct {
             }
         }
         if (next_due) |due| {
-            const global_due = sim.timeNow() + @max(1, due -| now);
+            const global_due = sim.timeNow() +| @max(1, due -| now);
             const armed = self.dfw_due[node];
             if (armed == null or armed.? > global_due) {
                 self.dfw_due[node] = global_due;
@@ -951,10 +961,12 @@ pub const DfElect = struct {
 
     /// Who holds the role for `<seg, tag>` according to this node table.
     pub fn holders(self: *const DfElect, seg: EdgeSegment, tag: Tag, out: []NodeId) []NodeId {
-        const ti = seg.tagIndex(tag).?;
+        const ti = seg.tagIndex(tag) orelse return out[0..0];
+        if (ti >= MAX_TAGS) return out[0..0];
         var n: usize = 0;
         for (seg.members) |m| {
-            if (self.roles[m.node * MAX_TAGS + ti].is_df) {
+            if (n == out.len) break;
+            if (m.node < self.node_count and self.roles[m.node * MAX_TAGS + ti].is_df) {
                 out[n] = m.node;
                 n += 1;
             }
@@ -1027,6 +1039,7 @@ pub const BrokenAlwaysDf = struct {
 
     fn onStart(ctx: *anyopaque, sim: *Sim, node: NodeId) anyerror!void {
         const self = cast(ctx);
+        if (node >= self.node_count) return error.InvalidConfig;
         if (segmentIndexOf(node)) |si| {
             if (segments[si].members[0].node == node) try sim.setTimer(node, self.cfg.bum_period, BUM_CE_TIMER);
         }
@@ -1081,8 +1094,8 @@ pub const BrokenAlwaysDf = struct {
     }
 
     fn originateBum(self: *BrokenAlwaysDf, sim: *Sim, node: NodeId, ingress_segment: SegmentId, tag: Tag) anyerror!void {
+        if (self.bum_seq[node] >= @bitSizeOf(u64) - 1) return; // as `DfElect.originateBum`
         self.bum_seq[node] += 1;
-        std.debug.assert(self.bum_seq[node] < 64);
         var buf: [types.BumFrame.wire_len]u8 = undefined;
         (types.BumFrame{ .origin = node, .seq = self.bum_seq[node], .ingress_segment = ingress_segment, .tag = tag }).encode(&buf);
         self.bum_seen[node * self.node_count + node] |= @as(u64, 1) << @intCast(self.bum_seq[node]);
@@ -2521,4 +2534,99 @@ test "the DF-wait timer itself re-runs the election: the role is taken when the 
     try testing.expectEqual(@as(?Time, null), df.roles[3 * MAX_TAGS + 2].want_since);
     try testing.expectEqual(@as(?Time, 150), df.roles[3 * MAX_TAGS + 5].want_since);
     try testing.expectEqual(@as(?Time, 300), df.dfw_due[3]);
+}
+
+test "sweep: a node count smaller than the segments' node ids, and a tag index past the octet, are refused" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.InvalidConfig, DfElect.init(gpa, NODE_N - 1, DEFAULT_CFG));
+    const events = [_]types.AcEvent{.{ .time = 1, .node = 3, .tag_index = MAX_TAGS, .down = true }};
+    try testing.expectError(error.InvalidConfig, DfElect.init(gpa, NODE_N, .{ .ac_events = &events }));
+    const last = [_]types.AcEvent{.{ .time = 1, .node = 3, .tag_index = MAX_TAGS - 1, .down = true }};
+    var df = try DfElect.init(gpa, NODE_N, .{ .ac_events = &last });
+    df.deinit(gpa);
+}
+
+fn crowdedScenario(sim: *Sim) anyerror!void {
+    try scenario(sim);
+    const extra = try sim.addNode(.{});
+    try sim.addBiLink(CORE0, extra, .{ .latency = 1 });
+}
+
+test "sweep: a scenario with more nodes than the protocol holds is a violation, not an overrun" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var broken = try BrokenAlwaysDf.init(gpa, NODE_N, DEFAULT_CFG);
+    defer broken.deinit(gpa);
+    for ([_]Protocol{ df.protocol(), broken.protocol() }) |p| {
+        const r = try netsim.replay(gpa, .{ .seed = 1, .scenario = crowdedScenario, .protocol = p, .until = 100 }, &.{}, null);
+        try testing.expectEqual(netsim.RunOutcome.violated, r.outcome);
+        try testing.expectEqual(@as(anyerror, error.InvalidConfig), r.violation.?.err);
+    }
+}
+
+test "sweep: a run longer than the BUM sequence window stops originating" {
+    const gpa = testing.allocator;
+    // 64 periods of 40 ticks and more: every originator passes sequence 63.
+    const until: Time = 80 * 40;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var broken = try BrokenAlwaysDf.init(gpa, NODE_N, DEFAULT_CFG);
+    defer broken.deinit(gpa);
+    // The broken protocol violates split horizon by design; without its check
+    // the run goes on to the window as the correct one does.
+    var unchecked = broken.protocol();
+    unchecked.checkFn = null;
+    for ([_]Protocol{ df.protocol(), unchecked }) |p| {
+        const r = try netsim.replay(gpa, .{ .seed = 1, .scenario = scenario, .protocol = p, .until = until }, &.{}, null);
+        try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+    }
+    try testing.expectEqual(@as(u32, 63), df.bum_seq[NETWORK_ORIGIN]);
+    try testing.expectEqual(@as(u32, 63), broken.bum_seq[NETWORK_ORIGIN]);
+}
+
+test "sweep: holders with an unknown tag, a short buffer and a member outside the fabric" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    _ = try netsim.replay(gpa, .{ .seed = 1, .scenario = scenario, .protocol = df.protocol(), .until = UNTIL }, &.{}, null);
+    var buf: [types.max_members]NodeId = undefined;
+    try testing.expectEqual(@as(usize, 0), df.holders(SEG_A, 999, &buf).len);
+    try testing.expectEqual(@as(usize, 1), df.holders(SEG_A, 10, &buf).len);
+    try testing.expectEqual(@as(usize, 0), df.holders(SEG_A, 10, buf[0..0]).len);
+    var far = SEG_A;
+    far.members = &.{.{ .node = 1000, .addr = 1 }};
+    try testing.expectEqual(@as(usize, 0), df.holders(far, 10, &buf).len);
+    far.tags = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    try testing.expectEqual(@as(usize, 0), df.holders(far, 8, &buf).len);
+}
+
+test "sweep: a message for a node outside the protocol is refused before it is read" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var sim: Sim = undefined; // not touched: the node is refused first
+    const p = df.protocol();
+    try testing.expectError(error.InvalidConfig, p.onMessageFn(p.ctx, &sim, NODE_N, 0, ""));
+}
+
+test "sweep: a DF wait at the end of the time range with a clock behind saturates" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, .{ .df_wait = std.math.maxInt(Time) });
+    defer df.deinit(gpa);
+    const behind = [_]netsim.FaultEvent{.{ .time = 1, .kind = .{ .clock_jump = .{ .node = 3, .delta = -1000 } } }};
+    const r = try netsim.replay(gpa, .{ .seed = 1, .scenario = scenario, .protocol = df.protocol(), .until = UNTIL }, &behind, null);
+    try testing.expect(r.outcome != .violated);
+}
+
+test "sweep: holders of a tag past the role table is empty" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var tags: [MAX_TAGS + 1]Tag = undefined;
+    for (&tags, 0..) |*t, i| t.* = @intCast(i + 1);
+    const members = [_]Member{.{ .node = NODE_N - 1, .addr = 1 }};
+    const seg: EdgeSegment = .{ .id = 1, .esi = @splat(0), .members = &members, .tags = &tags };
+    var buf: [types.max_members]NodeId = undefined;
+    try testing.expectEqual(@as(usize, 0), df.holders(seg, MAX_TAGS + 1, &buf).len);
 }

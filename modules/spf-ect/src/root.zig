@@ -228,8 +228,9 @@ pub const Graph = struct {
     }
 
     /// `node`'s outgoing arcs, sorted by neighbor id. Valid until the next
-    /// mutating call on this graph.
+    /// mutating call on this graph. Empty for an id that is not a node.
     pub fn neighbors(self: *const Graph, node: NodeId) []const Edge {
+        if (node >= self.nodeCount()) return &.{};
         return self.adj.items[node].items;
     }
 };
@@ -272,21 +273,23 @@ pub const Tree = struct {
         self.* = undefined;
     }
 
+    /// `unreachable_dist` for an id that was not a node of the graph.
     pub fn distanceTo(self: *const Tree, target: NodeId) Distance {
+        if (target >= self.dist.len) return unreachable_dist;
         return self.dist[target];
     }
 
     pub fn reachable(self: *const Tree, target: NodeId) bool {
-        return self.dist[target] != unreachable_dist;
+        return self.distanceTo(target) != unreachable_dist;
     }
 
     pub const PathError = error{Unreachable} || Allocator.Error;
 
     /// Reconstruct the resolved `root..target` path (inclusive both ends),
     /// caller-owned. `[root]` when `target == root`. `error.Unreachable`
-    /// when no path exists.
+    /// when no path exists, which includes an id that is not a node.
     pub fn pathTo(self: *const Tree, gpa: Allocator, target: NodeId) PathError![]NodeId {
-        if (self.dist[target] == unreachable_dist) return error.Unreachable;
+        if (!self.reachable(target)) return error.Unreachable;
         var rev: std.ArrayList(NodeId) = .empty;
         defer rev.deinit(gpa);
         var cur = target;
@@ -666,11 +669,13 @@ fn dijkstraWithTieBreak(gpa: Allocator, graph: *const Graph, root: NodeId, tie_b
     errdefer gpa.free(pred);
     @memset(pred, null);
 
-    dist[root] = 0;
-
     var pq: PQ = .empty;
     defer pq.deinit(gpa);
-    try pq.push(gpa, .{ .node = root, .dist = 0 });
+    // A root that is not a node of the graph gives a tree that reaches nothing.
+    if (root < n) {
+        dist[root] = 0;
+        try pq.push(gpa, .{ .node = root, .dist = 0 });
+    }
 
     // Scratch arena for candidate-path reconstruction during tie-breaks;
     // reset after every comparison so it never grows past ~one path.
@@ -739,15 +744,17 @@ pub const Ect = struct {
         return .{ .mask = ect_masks[algorithm - ect_algorithm_first], .bridge_ids = bridge_ids };
     }
 
-    /// The BridgeID with the mask applied byte by byte.
+    /// The BridgeID with the mask applied byte by byte. A node without a
+    /// BridgeID in `bridge_ids` reads as `maxInt(u64)` (it loses every tie).
     pub fn key(self: *const Ect, node: NodeId) u64 {
+        if (node >= self.bridge_ids.len) return std.math.maxInt(u64);
         return self.bridge_ids[node] ^ (@as(u64, self.mask) * 0x0101_0101_0101_0101);
     }
 };
 
 /// The ECT order between two equal-cost candidates with the same endpoints: fewer hops first, then the
 /// ascending masked BridgeID lists (see `Ect`), then `comparePaths` (only where the BridgeID lists tie).
-/// Every node of both paths must have a BridgeID in `ect`.
+/// A node without a BridgeID in `ect` compares as the highest one (`Ect.key`).
 pub fn compareEct(ect: *const Ect, a: Path, b: Path) Order {
     const by_hops = std.math.order(a.len, b.len);
     if (by_hops != .eq) return by_hops;
@@ -817,8 +824,9 @@ fn compareEctAdapter(ctx: ?*anyopaque, arena: Allocator, a: Path, b: Path) Alloc
 // ── public entry points ──────────────────────────────────────────────────
 
 /// Build the single-source shortest-path tree rooted at `root`, using
-/// `comparePaths` to resolve cost ties. `graph` must have `root` as a valid
-/// node (`root < graph.nodeCount()`).
+/// `comparePaths` to resolve cost ties. A `root` that is not a node of `graph`
+/// (`root >= graph.nodeCount()`) gives a tree that reaches nothing: every
+/// distance is `unreachable_dist` and every path is `error.Unreachable`.
 pub fn shortestPathTree(gpa: Allocator, graph: *const Graph, root: NodeId) Allocator.Error!Tree {
     return dijkstraWithTieBreak(gpa, graph, root, .{ .compare = comparePathsAdapter });
 }
@@ -872,6 +880,45 @@ pub fn ectPath(gpa: Allocator, graph: *const Graph, a: NodeId, b: NodeId, ect: *
 // ── tests: graph builder (no tie-break involved) ────────────────────────
 
 const testing = std.testing;
+
+test "sweep: an id that is not a node is unreachable, not out of bounds" {
+    const gpa = testing.allocator;
+    var g = Graph.init(gpa);
+    defer g.deinit();
+    try g.addEdge(0, 1, 3);
+    try testing.expectEqual(@as(usize, 0), g.neighbors(2).len);
+    try testing.expectEqual(@as(usize, 0), g.neighbors(std.math.maxInt(NodeId)).len);
+
+    var t = try shortestPathTree(gpa, &g, 0);
+    defer t.deinit();
+    try testing.expectEqual(unreachable_dist, t.distanceTo(2));
+    try testing.expect(!t.reachable(2));
+    try testing.expect(t.reachable(1));
+    try testing.expectError(error.Unreachable, t.pathTo(gpa, 2));
+
+    // A root outside the graph: an empty tree, from every entry point.
+    var lost = try shortestPathTree(gpa, &g, 2);
+    defer lost.deinit();
+    try testing.expect(!lost.reachable(0));
+    try testing.expectError(error.Unreachable, lost.pathTo(gpa, 2));
+    try testing.expectError(error.Unreachable, shortestPath(gpa, &g, 9, 0));
+    var both = try disjointTrees(gpa, &g, 7);
+    defer for (&both) |*tree| tree.deinit();
+    try testing.expect(!both[1].reachable(1));
+
+    const ids = [_]u64{ 1, 2 };
+    const ect = try Ect.fromAlgorithm(ect_algorithm_first, &ids);
+    try testing.expectError(error.Unreachable, ectPath(gpa, &g, 5, 0, &ect));
+}
+
+test "sweep: a node without a BridgeID loses the ECT tie" {
+    const ids = [_]u64{ 5, 6 };
+    const ect = try Ect.fromAlgorithm(ect_algorithm_first, &ids);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), ect.key(2));
+    try testing.expectEqual(@as(u64, 6), ect.key(1));
+    try testing.expectEqual(Order.lt, compareEct(&ect, &.{ 0, 1 }, &.{ 0, 2 }));
+    try testing.expectEqual(Order.gt, compareEct(&ect, &.{ 0, 2 }, &.{ 0, 1 }));
+}
 
 test "graph builder: neighbors sorted, isolated nodes, self-loop/duplicate rejected" {
     var g = Graph.init(testing.allocator);

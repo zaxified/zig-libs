@@ -112,7 +112,7 @@ pub const DeliveryChecker = struct {
 /// second `hello_period`, generous for this module's topologies (a handful
 /// of hops of a few ticks each); `protocol.zig` prints the measured worst.
 pub fn maxDuplicateWindow(cfg: ElectConfig) Time {
-    return 2 * cfg.hello_period;
+    return 2 *| cfg.hello_period;
 }
 
 /// Is `kind` a fault after which the heal race may produce a duplicate?
@@ -162,7 +162,7 @@ pub const DfTransition = struct {
 /// of a few ticks per hop fit the slack: evaluation also runs on every BUM
 /// frame, more often than the Hello tick. Startup fits the same bound.
 pub fn maxZeroDfWindow(cfg: ElectConfig) Time {
-    return cfg.stale_after + cfg.df_wait + 2 * cfg.hello_period;
+    return cfg.stale_after +| cfg.df_wait +| 2 *| cfg.hello_period;
 }
 
 const TagKey = struct { segment: SegmentId, tag: Tag };
@@ -182,7 +182,8 @@ pub const ZeroWindow = struct {
     start: Time = 0,
 
     fn consider(self: *ZeroWindow, seg: SegmentId, tag: Tag, start: Time, end: Time) void {
-        if (end - start > self.len) self.* = .{ .len = end - start, .segment = seg, .tag = tag, .start = start };
+        const len = end -| start; // transitions given out of time order
+        if (len > self.len) self.* = .{ .len = len, .segment = seg, .tag = tag, .start = start };
     }
 };
 
@@ -274,6 +275,7 @@ pub fn worstZeroDfWindow(
             const seg = findSegment(segments, t.segment) orelse continue;
             const idx = seg.indexOf(t.node) orelse continue;
             const st = states.getPtr(.{ .segment = t.segment, .tag = t.tag }) orelse continue;
+            if (idx >= types.max_members) continue; // no such member (`validate`)
             const bit = @as(u32, 1) << @intCast(idx);
             if (t.is_df) st.holders |= bit else st.holders &= ~bit;
         }
@@ -371,7 +373,7 @@ pub fn firstUnexplainedLoss(
     defer gpa.free(crashed);
 
     for (originated) |o| {
-        if (o.time + settle > until) continue;
+        if (o.time +| settle > until) continue;
         if (o.time <= window) continue; // startup
         var explained = false;
         for (trace) |e| {
@@ -496,7 +498,7 @@ fn anyMemberUp(seg: EdgeSegment, crashed: []const bool, connected: []const bool)
 
 fn liveHolders(seg: EdgeSegment, holders: u32, crashed: []const bool, connected: []const bool) usize {
     var n: usize = 0;
-    for (seg.members, 0..) |m, i| {
+    for (seg.members[0..@min(seg.members.len, types.max_members)], 0..) |m, i| {
         if (serving(m.node, crashed, connected) and holders & (@as(u32, 1) << @intCast(i)) != 0) n += 1;
     }
     return n;
@@ -1004,4 +1006,46 @@ test "worstZeroDfWindow: a member beyond the node count is never serving, and no
     const tr = [_]DfTransition{.{ .time = 0, .segment = 2, .tag = 7, .node = 12, .is_df = true }};
     const trace = [_]netsim.FaultEvent{.{ .time = 50, .kind = .{ .link_up = .{ .a = 5, .b = 6 } } }};
     try testing.expectEqual(@as(Time, 0), (try worstZeroDfWindow(testing.allocator, &tr, &.{seg_far}, &trace, &hub, 12, 1000)).len);
+}
+
+test "sweep: the windows saturate at the end of the time range" {
+    const end = std.math.maxInt(Time);
+    const cfg: ElectConfig = .{ .hello_period = end, .stale_after = end, .df_wait = end };
+    try testing.expectEqual(@as(Time, end), maxDuplicateWindow(cfg));
+    try testing.expectEqual(@as(Time, end), maxZeroDfWindow(cfg));
+    var delivery: DeliveryChecker = .{};
+    defer delivery.deinit(testing.allocator);
+    const orig = [_]Origination{.{ .time = end, .origin = 0, .frame_id = 1, .tag = 1, .ingress_segment = 9 }};
+    try testing.expect(try firstUnexplainedLoss(testing.allocator, &orig, &delivery, &.{}, &.{}, &.{}, 1, 0, 2, 100) == null);
+}
+
+test "sweep: transitions out of time order, and a segment with more members than a mask holds" {
+    var members: [40]types.Member = undefined;
+    for (&members, 0..) |*m, i| m.* = .{ .node = @intCast(i), .addr = @intCast(i) };
+    const segs = [_]EdgeSegment{.{ .id = 1, .esi = @splat(0), .members = &members, .tags = &.{1} }};
+    const transitions = [_]DfTransition{
+        .{ .time = 100, .segment = 1, .tag = 1, .node = 39, .is_df = true },
+        .{ .time = 90, .segment = 1, .tag = 1, .node = 0, .is_df = true },
+        .{ .time = 80, .segment = 1, .tag = 1, .node = 0, .is_df = false },
+        .{ .time = 40, .segment = 1, .tag = 1, .node = 0, .is_df = true },
+    };
+    const worst = try worstZeroDfWindow(testing.allocator, &transitions, &segs, &.{}, &.{}, 40, 100);
+    // Taken in the order given: nothing holds from 0 until the claim listed at
+    // 90; the claim listed at 100 belongs to a member past max_members.
+    try testing.expectEqual(@as(Time, 90), worst.len);
+}
+
+test "sweep: a window whose end is before its start counts as empty" {
+    var w: ZeroWindow = .{};
+    w.consider(1, 1, 80, 40);
+    try testing.expectEqual(@as(Time, 0), w.len);
+}
+
+test "sweep: live holders are counted over at most max_members members" {
+    var members: [40]types.Member = undefined;
+    for (&members, 0..) |*m, i| m.* = .{ .node = @intCast(i), .addr = @intCast(i) };
+    const seg: EdgeSegment = .{ .id = 1, .esi = @splat(0), .members = &members, .tags = &.{1} };
+    const crashed: [40]bool = @splat(false);
+    const connected: [40]bool = @splat(true);
+    try testing.expectEqual(@as(usize, types.max_members), liveHolders(seg, std.math.maxInt(u32), &crashed, &connected));
 }

@@ -94,6 +94,8 @@ pub const HandleSpace = struct {
 
     /// Allocate the next class minor for CPU `c` (1, 2, 3, …).
     pub fn nextClassMinor(self: *HandleSpace, cpu: u16) Error!u16 {
+        // A CPU this space was not made for has no handles.
+        if (cpu >= self.minor_next.len) return error.HandleExhausted;
         if (self.minor_next[cpu] > 0xFFFF) return error.HandleExhausted;
         const v: u16 = @intCast(self.minor_next[cpu]);
         self.minor_next[cpu] += 1;
@@ -102,6 +104,7 @@ pub const HandleSpace = struct {
 
     /// Allocate the next filter prio for CPU `c` (1, 2, 3, …).
     pub fn nextPrio(self: *HandleSpace, cpu: u16) Error!u16 {
+        if (cpu >= self.prio_next.len) return error.HandleExhausted;
         if (self.prio_next[cpu] > 0xFFFF) return error.HandleExhausted;
         const v: u16 = @intCast(self.prio_next[cpu]);
         self.prio_next[cpu] += 1;
@@ -174,4 +177,14 @@ test "cake major counter skips the reserved mq major" {
     try testing.expectEqual(@as(u16, mq_root_major - 1), try hs.nextCakeMajor());
     // The next value would be mq_root_major, which is skipped.
     try testing.expectEqual(@as(u16, mq_root_major + 1), try hs.nextCakeMajor());
+}
+
+test "sweep: a CPU outside the space has no handles" {
+    var hs = try HandleSpace.init(testing.allocator, 2);
+    defer hs.deinit(testing.allocator);
+    try testing.expectError(error.HandleExhausted, hs.nextClassMinor(2));
+    try testing.expectError(error.HandleExhausted, hs.nextPrio(2));
+    try testing.expectError(error.HandleExhausted, hs.nextClassMinor(std.math.maxInt(u16)));
+    try testing.expectEqual(@as(u16, 1), try hs.nextClassMinor(1));
+    try testing.expectEqual(@as(u16, 1), try hs.nextPrio(1));
 }

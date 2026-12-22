@@ -275,6 +275,34 @@ pub const Estimator = struct {
 
 // ── smoke: the shell works WITHOUT ever touching the hysteresis core ─────────────
 
+test "sweep: a threshold at the end of the range, and a clock that runs backwards" {
+    var est = Estimator.init(.{ .down_threshold = std.math.maxInt(Time), .up_threshold = std.math.maxInt(Time) });
+    est.onProbeReply(1000, 10);
+    est.onProbeTimeout(500); // earlier than the reply
+    est.onProbeTimeout(400);
+    try std.testing.expect(est.state() != .down); // the silence floor is never reached
+    est.onProbeReply(300, 10);
+    try std.testing.expect(est.state() == .suspect);
+}
+
+test "sweep: the silence floor is two thirds of the down threshold" {
+    // floor(2 * 11 / 3) == 7: not silent at 6 ticks, silent at 7.
+    const cases = [_]struct { now: Time, down: bool }{ .{ .now = 6, .down = false }, .{ .now = 7, .down = true } };
+    for (cases) |c| {
+        var est = Estimator.init(.{ .down_threshold = 11, .metric_smoothing = 1.0, .degraded_loss_threshold = 1.0 });
+        est.onProbeReply(0, 1);
+        est.onProbeTimeout(1);
+        est.onProbeTimeout(c.now);
+        try std.testing.expectEqual(c.down, est.state() == .down);
+    }
+}
+
+test "sweep: a negative or NaN max_loss does not assert" {
+    const in: CostInputs = .{ .loss = 0.5, .srtt = 0, .jitter = 0, .state = .up };
+    try std.testing.expectEqual(@as(f64, 0), defaultCost(in, .{ .max_loss = -1 }));
+    try std.testing.expectEqual(@as(f64, 0), defaultCost(in, .{ .max_loss = std.math.nan(f64) }));
+}
+
 test "smoke: Estimator constructs with defaults and starts .up with no history" {
     const est = Estimator.init(.{});
     try std.testing.expectEqual(LinkState.up, est.state());

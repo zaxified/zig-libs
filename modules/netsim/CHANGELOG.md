@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** `LinkConfigError` gains `UnknownNode`, and so do the
+  error sets of `setTimer` and `neighbors`: a node id outside the simulation was an
+  out-of-bounds access. A caller that switches over one of these sets adds the prong (or `try`s
+  it). `addLink`/`addBiLink` check both ids before anything is added; `send` still logs a drop
+  for an id that is not a node. Latencies, delays, clock offsets and
+  `clock` saturate at the end of the time range; `clock` of an unknown node is the global time, and
+  `cloneSubset` leaves out an index past the events.
 - **2026-11-20** — **NO CONSUMER-VISIBLE CHANGE:** tests and their fixtures only (the whole-module mutation audit: the engine, fault-generator and shrinker tests that the run asked for); nothing in the module's declarations or behaviour moved.
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** `Prng.next` (duplicate-code pass) runs `std.Random.SplitMix64` (same constants, same sequence); a known-answer test pins the stream.
 - **2026-10-18** — Ported to Zig 0.17.0. Test only: the codemod-mangled `seen` array in the fault-kind teeth test rewritten with `@splat` and `.field_names.len`.

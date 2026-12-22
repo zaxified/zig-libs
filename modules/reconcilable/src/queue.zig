@@ -97,7 +97,6 @@ pub fn WorkQueue(comptime Key: type) type {
         seq_counter: u64,
 
         pub fn init(gpa: std.mem.Allocator, capacity: u32) !Self {
-            std.debug.assert(capacity >= 1);
             const slots = try gpa.alloc(Slot, capacity);
             errdefer gpa.free(slots);
             const heap = try gpa.alloc(u32, capacity);
@@ -130,7 +129,9 @@ pub fn WorkQueue(comptime Key: type) type {
                 .heap = heap,
                 .index = index,
                 .capacity = capacity,
-                .free_head = 0,
+                // With no capacity there is no free slot: every admission is
+                // `AtCapacity`.
+                .free_head = if (capacity == 0) nil else 0,
                 .ready_head = nil,
                 .ready_tail = nil,
                 .ready_len = 0,
@@ -269,8 +270,11 @@ pub fn WorkQueue(comptime Key: type) type {
         /// deferred one wins if it is sooner than what the pass asked for.
         /// That is what makes a mid-pass enqueue impossible to lose.
         pub fn finish(self: *Self, idx: u32, now: Instant, disposition: Finish) void {
+            // Not an index `takeReady` handed out and still unfinished (a second
+            // `finish`, a stale or made-up index): nothing to do.
+            if (idx >= self.capacity) return;
             const s = &self.slots[idx];
-            std.debug.assert(s.state == .running);
+            if (s.state != .running) return;
             self.running_len -= 1;
             s.state = .free; // provisional; every branch below re-states it
 
@@ -329,11 +333,15 @@ pub fn WorkQueue(comptime Key: type) type {
             return self.slots[idx].key;
         }
 
+        /// 0 for an index outside the queue.
         pub fn slotFailures(self: *const Self, idx: u32) u32 {
+            if (idx >= self.capacity) return 0;
             return self.slots[idx].failures;
         }
 
+        /// No effect for an index outside the queue.
         pub fn setSlotFailures(self: *Self, idx: u32, n: u32) void {
+            if (idx >= self.capacity) return;
             self.slots[idx].failures = n;
         }
 
@@ -991,4 +999,31 @@ test "equal deadlines: an equal re-request keeps the place, a sooner one goes be
         q.finish(idx, 150, .drop);
     }
     try testing.expectEqualSlices(u32, &.{ 1, 2, 4, 3 }, &seen);
+}
+
+test "sweep: capacity 0 refuses every admission" {
+    var q = try WorkQueue(u32).init(std.testing.allocator, 0);
+    defer q.deinit();
+    try std.testing.expectError(error.AtCapacity, q.enqueue(1));
+    try std.testing.expectError(error.AtCapacity, q.enqueueAfter(1, 0, 5));
+    try std.testing.expectEqual(@as(?u32, null), q.takeReady());
+    q.assertInvariants();
+}
+
+test "sweep: finish and the slot accessors ignore an index that is not running" {
+    var q = try WorkQueue(u32).init(std.testing.allocator, 2);
+    defer q.deinit();
+    _ = try q.enqueue(7);
+    q.finish(0, 0, .drop); // ready, not running
+    try std.testing.expectEqual(WorkQueue(u32).State.ready, q.stateOf(7).?);
+    const idx = q.takeReady().?;
+    q.finish(idx, 0, .drop);
+    q.finish(idx, 0, .drop); // a second time
+    q.finish(2, 0, .drop); // past the queue
+    q.finish(nil, 0, .{ .after = 1 });
+    q.setSlotFailures(2, 9);
+    try std.testing.expectEqual(@as(u32, 0), q.slotFailures(2));
+    q.setSlotFailures(1, 9);
+    try std.testing.expectEqual(@as(u32, 9), q.slotFailures(1));
+    q.assertInvariants();
 }

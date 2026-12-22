@@ -54,7 +54,9 @@ pub const RankTable = struct {
 
     /// The rank of `n`, or null when `n` does not reprogram. The delay of a
     /// node is `rank * max_fib` (RFC 6976 section 4: "T0 + H + (rank * MAX_FIB)").
+    /// `null` for an unchanged node and for an id the table does not cover.
     pub fn rankOf(self: *const RankTable, n: NodeId) ?Rank {
+        if (n >= self.rank.len) return null;
         const r = self.rank[n];
         return if (r == no_rank) null else r;
     }
@@ -63,7 +65,7 @@ pub const RankTable = struct {
     /// node that does not reprogram.
     pub fn delayOf(self: *const RankTable, n: NodeId, max_fib: u64) ?u64 {
         const r = self.rankOf(n) orelse return null;
-        return @as(u64, r) * max_fib;
+        return @as(u64, r) *| max_fib; // saturates
     }
 
     /// Ranks for the single-next-hop trees of `fib.computeUpdateOrder`. The
@@ -82,7 +84,7 @@ pub const RankTable = struct {
     }
 
     fn build(gpa: Allocator, old_dist: []const Distance, new_dist: []const Distance, changed: []const NodeId) Allocator.Error!RankTable {
-        const rank = try gpa.alloc(Rank, old_dist.len);
+        const rank = try gpa.alloc(Rank, @max(old_dist.len, new_dist.len));
         errdefer gpa.free(rank);
         @memset(rank, no_rank);
 
@@ -92,11 +94,13 @@ pub const RankTable = struct {
         defer a_keys.deinit(gpa);
         var b_keys: std.ArrayList(Distance) = .empty;
         defer b_keys.deinit(gpa);
+        const ctx: fib.UpdateOrderCtx = .{ .old_dist = old_dist, .new_dist = new_dist };
+        const distOf = fib.UpdateOrderCtx.distOf;
         for (changed) |n| {
-            if (new_dist[n] < old_dist[n]) {
-                try a_keys.append(gpa, new_dist[n]);
+            if (ctx.migratesEarly(n)) {
+                try a_keys.append(gpa, distOf(new_dist, n));
             } else {
-                try b_keys.append(gpa, old_dist[n]);
+                try b_keys.append(gpa, distOf(old_dist, n));
             }
         }
         std.mem.sort(Distance, a_keys.items, {}, std.sort.asc(Distance));
@@ -105,10 +109,10 @@ pub const RankTable = struct {
         const b_levels = uniqueInPlace(b_keys.items);
 
         for (changed) |n| {
-            if (new_dist[n] < old_dist[n]) {
-                rank[n] = levelOf(a_keys.items[0..a_levels], new_dist[n], true);
+            if (ctx.migratesEarly(n)) {
+                rank[n] = levelOf(a_keys.items[0..a_levels], distOf(new_dist, n), true);
             } else {
-                rank[n] = @as(Rank, @intCast(a_levels)) + levelOf(b_keys.items[0..b_levels], old_dist[n], false);
+                rank[n] = @as(Rank, @intCast(a_levels)) + levelOf(b_keys.items[0..b_levels], distOf(old_dist, n), false);
             }
         }
         return .{
@@ -208,10 +212,12 @@ fn sameSet(a: []const NodeId, b: []const NodeId) bool {
 
 /// Every node whose next-hop SET differs, ascending by id.
 pub fn changedNodesEcmp(gpa: Allocator, old_fwd: *const Ecmp, new_fwd: *const Ecmp) Allocator.Error![]NodeId {
-    std.debug.assert(old_fwd.hops.len == new_fwd.hops.len);
     var list: std.ArrayList(NodeId) = .empty;
     errdefer list.deinit(gpa);
-    for (old_fwd.hops, new_fwd.hops, 0..) |o, n, i| {
+    // As `changedNodes`: a node one side does not cover has no next hops there.
+    for (0..@max(old_fwd.hops.len, new_fwd.hops.len)) |i| {
+        const o: []const NodeId = if (i < old_fwd.hops.len) old_fwd.hops[i] else &.{};
+        const n: []const NodeId = if (i < new_fwd.hops.len) new_fwd.hops[i] else &.{};
         if (!sameSet(o, n)) try list.append(gpa, @intCast(i));
     }
     return list.toOwnedSlice(gpa);
@@ -807,4 +813,57 @@ test "RankTable, Ecmp and computeBatch: no leak when any single allocation fails
     var e2 = try Ecmp.fromTree(gpa, &g_new, &t2);
     defer e2.deinit();
     try testing.checkAllAllocationFailures(gpa, ecmpPairOom, .{ &e1, &e2 });
+}
+
+test "sweep: trees of different sizes, and ids outside a rank table" {
+    const gpa = std.testing.allocator;
+    var small = spf.Graph.init(gpa);
+    defer small.deinit();
+    try small.addEdge(0, 1, 1);
+    var big = spf.Graph.init(gpa);
+    defer big.deinit();
+    try big.addEdge(0, 2, 1);
+    try big.addEdge(2, 1, 1);
+    try big.addEdge(1, 3, 1);
+    var old = try spf.shortestPathTree(gpa, &small, 0);
+    defer old.deinit();
+    var new = try spf.shortestPathTree(gpa, &big, 0);
+    defer new.deinit();
+
+    // Both directions: the node set grows, and it shrinks.
+    for ([_][2]*const Tree{ .{ &old, &new }, .{ &new, &old } }) |p| {
+        const changed = try fib.changedNodes(gpa, p[0], p[1]);
+        defer gpa.free(changed);
+        try std.testing.expectEqualSlices(NodeId, &.{ 1, 2, 3 }, changed);
+        const order = try fib.computeUpdateOrder(gpa, p[0], p[1]);
+        defer gpa.free(order);
+        try std.testing.expectEqual(@as(usize, 3), order.len);
+        var table = try RankTable.init(gpa, p[0], p[1]);
+        defer table.deinit();
+        try std.testing.expectEqual(@as(usize, 4), table.rank.len);
+        try std.testing.expect(table.rankOf(3) != null);
+        try std.testing.expectEqual(@as(?Rank, null), table.rankOf(4));
+        try std.testing.expectEqual(@as(?u64, null), table.delayOf(std.math.maxInt(NodeId), 5));
+
+        var a = try Ecmp.fromTree(gpa, &big, p[0]);
+        defer a.deinit();
+        var b = try Ecmp.fromTree(gpa, &big, p[1]);
+        defer b.deinit();
+        const ecmp = try computeUpdateOrderEcmp(gpa, &a, &b);
+        defer gpa.free(ecmp);
+        const moved = try changedNodesEcmp(gpa, &a, &b);
+        defer gpa.free(moved);
+        try std.testing.expectEqualSlices(NodeId, &.{ 1, 2, 3 }, moved);
+        var by_ecmp = try RankTable.initEcmp(gpa, &a, &b);
+        defer by_ecmp.deinit();
+        try std.testing.expectEqual(@as(usize, 4), by_ecmp.rank.len);
+    }
+    // Growing: node 1 is farther (class B), 2 and 3 appear (class B: they were
+    // unreachable). Unreachable first, then by old distance.
+    const grown = try fib.computeUpdateOrder(gpa, &old, &new);
+    defer gpa.free(grown);
+    try std.testing.expectEqualSlices(NodeId, &.{ 2, 3, 1 }, grown);
+    var table = try RankTable.init(gpa, &old, &new);
+    defer table.deinit();
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), table.delayOf(1, std.math.maxInt(u64)));
 }

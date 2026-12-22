@@ -142,12 +142,9 @@ pub const Fabric = struct {
     slot_visited: [MAX_FRAMES]u8 = @as([MAX_FRAMES]u8, @splat(0)),
     slot_last: [MAX_FRAMES]u8 = @as([MAX_FRAMES]u8, @splat(0)),
     next_frame_id: u32 = 0,
-    /// Count of frame ids that have terminated (delivered, dropped, or
-    /// loop-violated — see `deliverAt`'s three terminal branches), i.e. can
-    /// never again be the target of a hop. `next_frame_id - retired_frame_id`
-    /// is therefore the number of frame ids genuinely still in flight; used
-    /// only to bound-check a fresh claim against `MAX_FRAMES` (audit F2) —
-    /// this module does not otherwise need frame lifecycle tracking.
+    /// Count of terminal events of frames (delivered, dropped for want of a
+    /// route, or loop-violated; see `deliverAt`). A frame lost by the medium is
+    /// never counted, so this is no measure of the frames in flight.
     retired_frame_id: u32 = 0,
 
     /// FIFO of FIB updates scheduled but not yet applied, keyed by a
@@ -286,7 +283,7 @@ pub const Fabric = struct {
         // complete, individually prefix-safe transitions stays loop-free.
         const now = sim.timeNow();
         var base = now;
-        if (self.last_apply_time + self.step_gap > base) base = self.last_apply_time + self.step_gap;
+        if (self.last_apply_time +| self.step_gap > base) base = self.last_apply_time +| self.step_gap;
 
         for (order, 0..) |n, k| {
             // Audit F2: `pending` is a fixed ring buffer with no ownership
@@ -294,7 +291,9 @@ pub const Fabric = struct {
             // would silently overwrite a still-outstanding update, and
             // `onTimer`'s FIB_APPLY_BASE arm would then apply the WRONG
             // node's next-hop with no way to detect it. Fail loud instead.
-            std.debug.assert(self.next_pending_id - self.applied_pending_id < MAX_PENDING);
+            // More updates queued than the ring holds: the fault schedule flaps
+            // faster than `step_gap` lets the fabric follow.
+            if (self.next_pending_id - self.applied_pending_id >= MAX_PENDING) return error.TooManyPendingUpdates;
             // `next_pending_id` is a genuinely-unbounded `u64` sequence
             // number (it never wraps for the run's lifetime and is folded
             // into the netsim timer id below), but `% MAX_PENDING` (a
@@ -303,7 +302,7 @@ pub const Fabric = struct {
             // a value that reaches it, for any `next_pending_id`.
             const slot: usize = @intCast(self.next_pending_id % MAX_PENDING);
             self.pending[slot] = .{ .node = n, .next_hop = new_tree.pred[n] };
-            const apply_time: netsim.Time = base + @as(netsim.Time, @intCast(k)) * self.step_gap;
+            const apply_time: netsim.Time = base +| @as(netsim.Time, @intCast(k)) *| self.step_gap;
             try sim.setTimer(0, apply_time - now, FIB_APPLY_BASE + self.next_pending_id);
             self.last_apply_time = apply_time; // ascending k → final iteration = max
             self.next_pending_id += 1;
@@ -315,6 +314,8 @@ pub const Fabric = struct {
     /// (`onMessage`) and origination (`onTimer`'s `ORIGIN_TIMER` arm) route
     /// through, so the invariant bookkeeping only lives in one place.
     fn deliverAt(self: *Fabric, sim: *netsim.Sim, node: NodeId, frame_id: u32) anyerror!void {
+        // A scenario with more nodes than this fabric has: they forward nothing.
+        if (node >= NODE_COUNT) return;
         const slot = frame_id % MAX_FRAMES;
         if (self.slot_owner[slot] != frame_id) {
             self.slot_owner[slot] = frame_id;
@@ -382,12 +383,8 @@ pub const Fabric = struct {
     fn onTimer(ctxp: *anyopaque, sim: *netsim.Sim, node: NodeId, timer_id: u64) anyerror!void {
         const self = cast(ctxp);
         if (timer_id == ORIGIN_TIMER) {
-            // Audit F2: bound-check before claiming a fresh frame slot —
-            // `slot_owner`'s mismatch check keeps stale data from being
-            // mistaken for live data, but a claim past `MAX_FRAMES`
-            // in-flight frames would still stomp a genuinely live frame's
-            // tracking state mid-flight (a mis-attributed loop check).
-            std.debug.assert(self.next_frame_id - self.retired_frame_id < MAX_FRAMES);
+            // Slot `frame_id % MAX_FRAMES` is taken over from the frame
+            // `MAX_FRAMES` ids older, which is no longer tracked.
             const frame_id = self.next_frame_id;
             self.next_frame_id += 1;
             try self.deliverAt(sim, node, frame_id);
@@ -759,4 +756,48 @@ fn buildGraphOom(a: Allocator) !void {
 
 test "buildGraph: no leak when any single allocation fails" {
     try testing.checkAllAllocationFailures(testing.allocator, buildGraphOom, .{});
+}
+
+test "sweep: frames the medium loses do not exhaust the frame ring" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    f.origin_period = 1;
+    // The link 1-0 is down in the medium while the FIB still points over it:
+    // every frame is lost and never retired.
+    const trace = [_]netsim.FaultEvent{.{ .time = 0, .kind = .{ .link_down = .{ .a = 1, .b = 0 } } }};
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 3000 };
+    const r = try netsim.replay(gpa, case, &trace, null);
+    try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+    try testing.expect(f.next_frame_id > 4 * MAX_FRAMES);
+}
+
+test "sweep: a fault schedule that outruns step_gap is an error, not an overrun ring" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    f.step_gap = std.math.maxInt(netsim.Time); // apply times saturate
+    var trace: [200]netsim.FaultEvent = undefined;
+    for (&trace, 0..) |*ev, i| {
+        const link: netsim.Link = .{ .a = 0, .b = 1 };
+        ev.* = .{ .time = i + 1, .kind = if (i % 2 == 0) .{ .link_down = link } else .{ .link_up = link } };
+    }
+    f.setSchedule(&trace);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 500 };
+    const r = try netsim.replay(gpa, case, &.{}, null);
+    try testing.expectEqual(netsim.RunOutcome.violated, r.outcome);
+    try testing.expectEqual(@as(anyerror, error.TooManyPendingUpdates), r.violation.?.err);
+}
+
+fn biggerScenario(sim: *netsim.Sim) anyerror!void {
+    try scenario(sim);
+    const extra = try sim.addNode(.{});
+    try sim.addBiLink(0, extra, .{ .latency = 1 });
+}
+
+test "sweep: a node the fabric has no FIB entry for forwards nothing" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    f.origin = NODE_COUNT; // the extra node originates
+    const case = netsim.Case{ .seed = 1, .scenario = biggerScenario, .protocol = f.protocol(), .until = 200 };
+    const r = try netsim.replay(gpa, case, &.{}, null);
+    try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
 }
