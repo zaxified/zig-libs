@@ -3,7 +3,7 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font out.pdf [srgb.icc [b|u|a [raw [features | patterns | png file.png...]]]]]
+//!     example [font out.pdf [srgb.icc [b|u|a [raw [features | patterns | sweep | png file.png...]]]]]
 //!
 //! The font is TrueType or CFF (OpenType `.otf`, or the first face of a collection).
 //! Without arguments it draws the parts that need no font and checks them.
@@ -18,7 +18,8 @@
 //! each in a 100 point square of a grid, for the pixel claims of `tools/png_check.py`; `patterns` adds a page of
 //! tiling patterns: a checker, cells with gaps, a turned one, one holding an image, one a gradient, one an opacity,
 //! for the pixel claims of `tools/verapdf_check.py`; `annots` adds a page of text notes, highlight, underline and
-//! strike-out, each with its appearance). A profile of `-` means none; a level with a 2 after it (`b2`, `u2`, `a2`)
+//! strike-out, each with its appearance; `sweep` adds a page of three sweep gradients, for the pixel claims of
+//! `tools/check.py`). A profile of `-` means none; a level with a 2 after it (`b2`, `u2`, `a2`)
 //! makes PDF/A-2 and leaves out the attachment, which part 2 refuses. `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
@@ -55,6 +56,7 @@ pub fn main(init: std.process.Init) !void {
     const features = if (mode) |a| std.mem.eql(u8, a, "features") else false;
     const patterns = if (mode) |a| std.mem.eql(u8, a, "patterns") else false;
     const annots = if (mode) |a| std.mem.eql(u8, a, "annots") else false;
+    const sweep = if (mode) |a| std.mem.eql(u8, a, "sweep") else false;
     var pngs: std.ArrayList([]u8) = .empty;
     defer {
         for (pngs.items) |b| gpa.free(b);
@@ -63,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
     if (mode) |a| if (std.mem.eql(u8, a, "png")) while (args.next()) |path| {
         try pngs.append(gpa, try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(64 << 20)));
     };
-    try invoice(gpa, &w.interface, font, icc, level, part, raw, features, patterns, annots, pngs.items);
+    try invoice(gpa, &w.interface, font, icc, level, part, raw, features, patterns, annots, sweep, pngs.items);
 }
 
 /// What the invoice says, as data for a machine (the caller's business; this is
@@ -333,6 +335,46 @@ fn annotsPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void {
     try page.end();
 }
 
+/// A page of sweep gradients, sampled by `tools/check.py`: red, green and blue turning once about
+/// (120, 200); the same two colours from 90 to 270 degrees about (350, 200), blue beyond; white to black inside
+/// a triangle clip about (150, 560).
+fn sweepPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void {
+    var page = try doc.addPage(.a4);
+    defer page.deinit();
+    try open(&page, on, .sect, .{});
+    try open(&page, on, .p, .{});
+    try page.text(.{ .font = font, .size = 10 }, 50, 60, "Sweep gradients");
+    try close(&page, on);
+    const rgb = [_]pdfwrite.Stop{
+        .{ .offset = 0, .color = .{ .r = 255 } },
+        .{ .offset = 0.5, .color = .{ .g = 255 } },
+        .{ .offset = 1, .color = .{ .b = 255 } },
+    };
+    const turn = try doc.addSweepShading(.{ .cx = 120, .cy = 200, .area = .{ .x = 20, .y = 100, .w = 200, .h = 200 }, .stops = &rgb });
+    const half = try doc.addSweepShading(.{ .cx = 350, .cy = 200, .start_angle = 90, .end_angle = 270, .area = .{ .x = 260, .y = 100, .w = 180, .h = 200 }, .stops = &.{
+        .{ .offset = 0, .color = .{ .r = 255 } },
+        .{ .offset = 1, .color = .{ .b = 255 } },
+    } });
+    const grey = try doc.addSweepShading(.{ .cx = 150, .cy = 560, .start_angle = 90, .end_angle = 450, .area = .{ .x = 30, .y = 430, .w = 240, .h = 270 }, .stops = &.{
+        .{ .offset = 0, .color = .white },
+        .{ .offset = 1, .color = .black },
+    } });
+    try open(&page, on, .figure, .{ .alt = "Three angular gradients: a full turn, half a turn and a turn inside a triangle" });
+    try page.shade(turn);
+    try page.shade(half);
+    try page.pushClipPath(&.{
+        .{ .move = .{ .x = 30, .y = 690 } },
+        .{ .line = .{ .x = 270, .y = 690 } },
+        .{ .line = .{ .x = 150, .y = 440 } },
+        .close,
+    }, false);
+    try page.shade(grey);
+    try page.popClip();
+    try close(&page, on);
+    try close(&page, on); // the Sect
+    try page.end();
+}
+
 /// A page with PNG files, each at the grid cell of its number (5 a row, 100 points a cell, a
 /// 10 point margin), drawn 100 points wide.
 fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []const []u8) !void {
@@ -354,7 +396,7 @@ fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []con
     try page.end();
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, part: pdfwrite.Part, raw: bool, features: bool, patterns: bool, annots: bool, pngs: []const []u8) !void {
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, part: pdfwrite.Part, raw: bool, features: bool, patterns: bool, annots: bool, sweep: bool, pngs: []const []u8) !void {
     const on = icc != null and level == .a;
     var doc: pdfwrite.Document = try .init(gpa, w, .{
         .tagged = on,
@@ -468,6 +510,7 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
     if (features) try featuresPage(&doc, font, on);
     if (patterns) try patternsPage(&doc, font, on);
     if (annots) try annotsPage(&doc, font, on);
+    if (sweep) try sweepPage(&doc, font, on);
     if (pngs.len > 0) try pngPage(&doc, font, on, pngs);
     if (icc != null and part == .three) try doc.attach(.{
         .name = "factur-x.xml",

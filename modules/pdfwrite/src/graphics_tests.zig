@@ -430,3 +430,133 @@ test "a document with gradients and curves in every allocation failure" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
 }
+
+/// The text of the function stream of the first sweep shading (stored raw: no compression in these tests).
+fn sweepCode(f: tests.File) []const u8 {
+    const data = f.bytes[f.offsets[objectOf(f, "<< /ShadingType 1").? - 1]..];
+    const at = std.mem.find(u8, data, "\nstream\n").? + 8;
+    return data[at..std.mem.find(u8, data, "\nendstream").?];
+}
+
+test "a sweep shading: a type 1 shading over its area with a type 4 function (7.10.5)" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    const id = try d.addSweepShading(.{
+        .cx = 50,
+        .cy = 60,
+        .start_angle = 90,
+        .end_angle = 270,
+        .area = .{ .x = 10, .y = 20, .w = 100, .h = 200 },
+        .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } },
+    });
+    try testing.expectEqual(@as(u32, 0), @backingInt(id));
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    try p.shade(id);
+    try p.end();
+    try d.finish();
+    const f: tests.File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    const sh = objectOf(f, "<< /ShadingType 1").?;
+    try testing.expectEqualStrings(
+        "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [10 110 20 220] /Function 5 0 R >>",
+        f.object(sh),
+    );
+    try testing.expectEqual(@as(usize, 5), sh - 1);
+    // the domain of the function is the shading's, its range three colours
+    try testing.expect(std.mem.startsWith(u8, f.object(sh - 1), "<< /FunctionType 4 /Domain [10 110 20 220] /Range [0 1 0 1 0 1] /Length "));
+    // x y -> the angle counterclockwise about (50, 60), minus the start angle (90), into 0..360,
+    // over the span (180); then blue-red by that fraction
+    try testing.expectEqualStrings(
+        "{ 60 sub neg exch 50 sub atan 90 sub dup 360 div floor 360 mul sub 180 div\n" ++
+            "dup 1 lt { 0 sub 1 div dup -1 mul 1 add exch dup 0 mul 0 add exch 1 mul 0 add } {\n" ++
+            "pop 0 0 1 } ifelse }",
+        sweepCode(f),
+    );
+}
+
+test "a sweep shading: one ifelse per pair of stops, each blending between its two colours" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    _ = try d.addSweepShading(.{
+        .cx = 0,
+        .cy = 0,
+        .area = .{ .x = -5, .y = -5, .w = 10, .h = 10 },
+        .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 0.25, .color = green }, .{ .offset = 1, .color = blue } },
+    });
+    try d.finish();
+    const f: tests.File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    try testing.expectEqualStrings(
+        "{ 0 sub neg exch 0 sub atan 0 sub dup 360 div floor 360 mul sub 360 div\n" ++
+            "dup 0.25 lt { 0 sub 0.25 div dup -1 mul 1 add exch dup 1 mul 0 add exch 0 mul 0 add } {\n" ++
+            "dup 1 lt { 0.25 sub 0.75 div dup 0 mul 0 add exch dup -1 mul 1 add exch 1 mul 0 add } {\n" ++
+            "pop 0 0 1 } ifelse } ifelse }",
+        sweepCode(f),
+    );
+    try testing.expect(std.mem.startsWith(u8, f.object(objectOf(f, "<< /ShadingType 1").?), "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [-5 5 -5 5]"));
+}
+
+test "a sweep shading: the start angle moves the cut, a shorter span stretches the stops" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    const two = [_]pdf.Stop{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } };
+    _ = try d.addSweepShading(.{ .cx = 1, .cy = 2, .start_angle = -30.5, .end_angle = 89.5, .area = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .stops = &two });
+    // no end angle: one full turn from the start, whatever the start is
+    _ = try d.addSweepShading(.{ .cx = 1, .cy = 2, .start_angle = 90, .area = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .stops = &two });
+    try d.finish();
+    const f: tests.File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, sweepCode(f), "{ 2 sub neg exch 1 sub atan -30.5 sub dup 360 div floor 360 mul sub 120 div\n"));
+    const second = f.bytes[f.offsets[objectOf(f, "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Function 7").? - 1]..];
+    try testing.expect(std.mem.find(u8, second, "atan 90 sub dup 360 div floor 360 mul sub 360 div\n") != null);
+}
+
+test "sweep shadings that cannot be drawn are refused and leave the document as it was" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
+    defer d.deinit();
+    const objects = d.offsets.items.len;
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const two = [_]pdf.Stop{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } };
+    const area: pdf.Rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 };
+    const bad_stops = [_][]const pdf.Stop{
+        &.{},
+        two[0..1],
+        &.{ .{ .offset = 0.1, .color = red }, .{ .offset = 1, .color = blue } },
+        &.{ .{ .offset = 0, .color = red }, .{ .offset = 0.9, .color = blue } },
+        &.{ .{ .offset = 0, .color = red }, .{ .offset = nan, .color = green }, .{ .offset = 1, .color = blue } },
+    };
+    for (bad_stops) |stops| try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = area, .stops = stops }));
+    // 98 stops, well apart, are one too many; 97 are fine
+    var many: [98]pdf.Stop = undefined;
+    for (&many, 0..) |*s, i| s.* = .{ .offset = @as(f64, @floatFromInt(i)) / 97, .color = red };
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = area, .stops = &many }));
+    var ok: [97]pdf.Stop = undefined;
+    for (&ok, 0..) |*s, i| s.* = .{ .offset = @as(f64, @floatFromInt(i)) / 96, .color = red };
+    _ = try d.addSweepShading(.{ .cx = 0, .cy = 0, .area = area, .stops = &ok });
+    d.offsets.shrinkRetainingCapacity(objects);
+    d.shadings.clearRetainingCapacity();
+
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .start_angle = 10, .end_angle = 10, .area = area, .stops = &two }));
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .start_angle = 10, .end_angle = 5, .area = area, .stops = &two }));
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .start_angle = 0, .end_angle = 361, .area = area, .stops = &two }));
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = 0, .y = 0, .w = 0, .h = 10 }, .stops = &two }));
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = 0, .y = 0, .w = 10, .h = -1 }, .stops = &two }));
+    try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = nan, .cy = 0, .area = area, .stops = &two }));
+    try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = inf, .area = area, .stops = &two }));
+    try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = 0, .start_angle = nan, .area = area, .stops = &two }));
+    try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = 0, .end_angle = nan, .area = area, .stops = &two }));
+    try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = nan, .y = 0, .w = 10, .h = 10 }, .stops = &two }));
+    try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = 0, .y = 0, .w = inf, .h = 10 }, .stops = &two }));
+    try testing.expectEqual(objects, d.offsets.items.len);
+    try testing.expectEqual(@as(usize, 0), d.shadings.items.len);
+}

@@ -9,6 +9,7 @@ The binary is the module's example, the font any TrueType or CFF (OpenType
 with `CFF `) one with Czech letters; the claim about `pdffonts` follows its kind. Exit status 0: every claim holds.
 """
 import json
+import math
 import os
 import re
 import subprocess
@@ -88,6 +89,44 @@ with tempfile.TemporaryDirectory() as tmp:
           any(at(x, 96)[2] < 60 and at(x, 96)[0] > 200 for x in range(50, 200)), at(60, 96))
     claim("poppler draws the underline's appearance (green)", any(at(x, y)[1] - at(x, y)[0] > 60 for x in range(50, 200) for y in (162, 163)), at(60, 162))
     claim("poppler leaves the paper white elsewhere", at(450, 600) == (255, 255, 255), at(450, 600))
+
+    # sweep gradients (the example's `sweep` page, the third page): poppler's pixels at known angles about
+    # a centre, against the stops' blends (ISO 32000-1 8.7.4.5.2 and the function of the module's SPEC)
+    swp = os.path.join(tmp, "sweep.pdf")
+    subprocess.run([example, font, swp, "-", "b", "no", "sweep"], check=True)
+    code, out, err = run("qpdf", "--check", "--warning-exit-0", swp)
+    claim("qpdf finds no error in the file with sweep gradients", code == 0 and "WARNING" not in out + err, out + err)
+    code, out, err = run("pdftoppm", "-r", "72", "-f", "3", "-l", "3", "-singlefile", swp, os.path.join(tmp, "sweep"))
+    claim("poppler draws the sweep page", code == 0, err)
+    data = open(os.path.join(tmp, "sweep.ppm"), "rb").read()
+    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    px = data[m.end():]
+    at = lambda x, y: tuple(px[(y * int(m[1]) + x) * 3:][:3])
+    # tolerance 24 of 255: poppler paints a function shading as a mesh of bilinear cells, not pixel by pixel
+    tol = 24
+    near = lambda a, b: all(abs(i - j) <= tol for i, j in zip(a, b))
+    lerp = lambda a, b, f: tuple(round(i + (j - i) * f) for i, j in zip(a, b))
+    R, G, B, W = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)
+
+    def on_circle(cx, cy, deg, r=60):
+        return round(cx + r * math.cos(math.radians(deg))), round(cy - r * math.sin(math.radians(deg)))
+
+    # a full turn of red, green, blue about (120, 200), counterclockwise from the +x direction (y is up in the angle)
+    for deg, want in ((45, lerp(R, G, 0.25)), (135, lerp(R, G, 0.75)), (225, lerp(G, B, 0.25)), (315, lerp(G, B, 0.75)), (180, G), (270, lerp(G, B, 0.5))):
+        x, y = on_circle(120, 200, deg)
+        claim("sweep: %d degrees about (120, 200) at %s is %s" % (deg, (x, y), want), near(at(x, y), want), at(x, y))
+    # half a turn from 90 to 270 degrees about (350, 200): red at the start, blue at the end, and blue beyond it
+    for deg, want in ((135, lerp(R, B, 0.25)), (180, lerp(R, B, 0.5)), (225, lerp(R, B, 0.75)), (0, B), (315, B)):
+        x, y = on_circle(350, 200, deg, 50)
+        claim("sweep: from 90 to 270 degrees, %d degrees about (350, 200) at %s is %s" % (deg, (x, y), want), near(at(x, y), want), at(x, y))
+    # white to black from 90 degrees about (150, 560), inside a triangle only
+    for deg, want in ((180, lerp(W, (0, 0, 0), 0.25)), (270, lerp(W, (0, 0, 0), 0.5)), (45, lerp(W, (0, 0, 0), 0.875)), (0, lerp(W, (0, 0, 0), 0.75))):
+        x, y = on_circle(150, 560, deg, 50)
+        claim("sweep: inside the clip, %d degrees about (150, 560) at %s is %s" % (deg, (x, y), want), near(at(x, y), want), at(x, y))
+    claim("sweep: outside the triangle clip the page stays white", at(60, 500) == W and at(240, 500) == W and at(150, 705) == W, (at(60, 500), at(240, 500), at(150, 705)))
+    claim("sweep: outside the area nothing is painted", at(10, 200) == W and at(230, 200) == W and at(120, 310) == W, (at(10, 200), at(230, 200), at(120, 310)))
+    # the oracle can say no: the colour at 45 degrees is not the one at 225 degrees
+    claim("negative control: 45 degrees is not the blend of 225 degrees", not near(at(*on_circle(120, 200, 45)), lerp(G, B, 0.25)))
 
     # the same page drawn by two programs, compared where it matters
     run("pdftoppm", "-r", "72", "-f", "1", "-l", "1", "-singlefile", pdf, os.path.join(tmp, "poppler"))
