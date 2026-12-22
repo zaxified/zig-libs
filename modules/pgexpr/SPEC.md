@@ -240,7 +240,10 @@ rule the client cannot compute is simply not checked early.
   `iswalnum` (libc) or ICU's word breaks, so under `case_mapping = .full` (ICU) `initcap` is refused when compiled, and
   under `.simple` a text with a character past ASCII is `Unsupported` when computed; under `.ascii` (the C collation's
   `asc_initcap`) it is computed byte by byte. **Client limits**, past which the answer is `Unsupported`: a text built
-  by `repeat`, `lpad` or `rpad` of more than `max_built_text` = 1 MiB (the server's limit is 1 GB, 54000), and a
+  by `repeat`, `lpad` or `rpad` of more than `max_built_text` = 1 MiB (the server's limit is 1 GB, 54000); a text of
+  more than that and longer than the one it was made from by `replace`, `regexp_replace`, `overlay`, `like_escape` or
+  `similar_to_escape` (one inside another would otherwise double at every level); more than that in the separators and
+  `null_string` of one `array_to_string`, or an array written as text by a cast or `concat`; and a
   `factorial` above `max_factorial` = 1000 (2,568 digits; the server computes up to 32177, above it 22003). The server's
   errors without a code of the module are `Unsupported` as before: `split_part` field 0 and `chr` of a negative
   number (22023), `chr(0)`, a surrogate or a code point past U+10FFFF and the size limit (54000), `width_bucket`'s

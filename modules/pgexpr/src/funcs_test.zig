@@ -491,3 +491,36 @@ test "quotient scale: operands of 100 000 digits" {
         try testing.expectEqual(0, try eval.quotientScale(a, bx, by));
     }
 }
+
+test "no-panic 2026-12-22: a function that lengthens a text stops at max_built_text" {
+    // one replacement inside another multiplies
+    try expect("1048576", "length(replace(repeat('a', 524288), 'a', 'bb'))", empty);
+    try expectError(error.Unsupported, "replace(repeat('a', 524289), 'a', 'bb')", empty);
+    try expectError(error.Unsupported, "replace(replace(repeat('a', 1024), 'a', repeat('b', 1024)), 'b', 'cc')", empty);
+    try expect("1048576", "length(regexp_replace(repeat('a', 524288), 'a', 'bb', 'g'))", empty);
+    try expectError(error.Unsupported, "regexp_replace(repeat('a', 524289), 'a', 'bb', 'g')", empty);
+    // one replacement that names its match many times, and the text behind the last match
+    try expectError(error.Unsupported, "regexp_replace(repeat('a', 600000), '^a*$', '\\&\\&')", empty);
+    try expectError(error.Unsupported, "regexp_replace(repeat('a', 1048576), '^a', 'xx')", empty);
+    try expect("1048576", "length(like_escape(repeat('\\', 524288), ''))", empty);
+    try expectError(error.Unsupported, "like_escape(repeat('\\', 524289), '')", empty);
+    try expectError(error.Unsupported, "similar_to_escape(repeat('(', 400000))", empty);
+    // a count below zero keeps a part twice
+    try expect("1048576", "length(overlay(repeat('a', 524288) placing '' from 524289 for -524288))", empty);
+    try expectError(error.Unsupported, "overlay(repeat('a', 524289) placing '' from 524290 for -524289)", empty);
+    // separators and the text for a NULL
+    try expect("1048579", "length(array_to_string(ARRAY[1,2,3], repeat('x', 524288)))", empty);
+    try expectError(error.Unsupported, "array_to_string(ARRAY[1,2,3], repeat('x', 524289))", empty);
+    try expectError(error.Unsupported, "array_to_string(ARRAY[NULL,NULL,NULL]::text[], '', repeat('x', 524289))", empty);
+    // an array written as text, by a cast and by `concat`
+    try expect("1048576", "length((ARRAY[repeat('x', 1048574)])::text)", empty);
+    try expectError(error.Unsupported, "(ARRAY[repeat('x', 1048575)])::text", empty);
+    try expectError(error.Unsupported, "concat(ARRAY[repeat('x', 1048575)])", empty);
+    // a longer text that was given stays readable
+    const long: []const u8 = &@as([max_built + 10]u8, @splat('a'));
+    try expect("1048586", "length(replace(t, 'a', 'b'))", with(long));
+    try expect("1048586", "length(regexp_replace(t, 'a', 'b', 'g'))", with(long));
+    try expect("1048586", "length(overlay(t placing 'b' from 1))", with(long));
+}
+
+const max_built = 1 << 20;
