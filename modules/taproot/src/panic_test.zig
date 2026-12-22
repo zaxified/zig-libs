@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! No-panic sweep 2026-12-22: tests that fail (a crash, a hang, or an error of another name) without the fix.
 //! They name errors by `@errorName`, so they compile against the code as it was before the fix too.
 
