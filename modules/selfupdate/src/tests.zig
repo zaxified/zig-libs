@@ -1744,6 +1744,10 @@ test "delta: publish: patches that are not made" {
     @memset(many, from[0]);
     r2.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = many }});
     try testing.expectError(error.BadRelease, t.publishWith(&t.key, &r2));
+    // exactly `max_deltas` is allowed (the same base repeated: one patch)
+    r2.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = many[0..selfupdate.max_deltas] }});
+    try t.publishWith(&t.key, &r2);
+    r2.version = "1.3.0";
     r2.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = &.{"no-such-file"} }});
     try testing.expectError(error.FileNotFound, t.publishWith(&t.key, &r2));
 }
