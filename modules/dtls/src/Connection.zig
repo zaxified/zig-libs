@@ -6233,7 +6233,17 @@ fn unprotectDispatch(
     };
 }
 
-fn snMaskDispatch(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) !void {
+fn snMaskDispatch(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) error{ RecordTooShort, Malformed }!void {
+    // Every caller passes a 1..2 byte sequence field and the suite's own key,
+    // so `aead`'s `InvalidLength` cannot happen here; were an invariant to
+    // break it is a refused record, not undefined behaviour.
+    snMaskRaw(suite, keys, sample, seq_bytes) catch |e| switch (e) {
+        error.RecordTooShort => return error.RecordTooShort,
+        else => return error.Malformed,
+    };
+}
+
+fn snMaskRaw(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) aead.RecordProtectionError!void {
     return switch (suite) {
         .aes_128_gcm_sha256, .aes_128_ccm_sha256, .aes_128_ccm_8_sha256 => if (keys.sn_aes == .a128)
             aead.encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, &keys.sn_aes.a128, sample, seq_bytes)
