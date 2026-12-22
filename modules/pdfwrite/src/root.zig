@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -50,6 +50,13 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// An attached file whose name, media type, description or date cannot
     /// be written, or whose name is already taken.
     BadAttachment,
+    /// A path that does not begin with a move, or a pie of no angle or more
+    /// than a full turn; a negative radius.
+    BadPath,
+    /// A gradient whose stops do not run from offset 0 to 1 in order (each
+    /// at least 0.0001 after the one before), a radius below zero, or both
+    /// ends of an axial gradient at one point.
+    BadShading,
 };
 
 pub const Color = struct {
@@ -66,6 +73,66 @@ pub const Color = struct {
 };
 
 pub const Rect = struct { x: f64, y: f64, w: f64, h: f64 };
+
+/// A place on the page, in points from the upper left corner, y down.
+pub const Point = struct { x: f64, y: f64 };
+
+/// One step of a path (ISO 32000-1 8.5.2). The first of a path is a `move`.
+pub const Segment = union(enum) {
+    /// `m`: starts a new subpath.
+    move: Point,
+    /// `l`: a straight line from the current point.
+    line: Point,
+    /// `c` (8.5.2.2): a cubic Bezier curve from the current point to `to`,
+    /// leaving towards `c1` and arriving from `c2`.
+    curve: struct { c1: Point, c2: Point, to: Point },
+    /// `v`: a cubic curve whose first control point is the current point.
+    curve_v: struct { c2: Point, to: Point },
+    /// `y`: a cubic curve whose second control point is its end.
+    curve_y: struct { c1: Point, to: Point },
+    /// `h`: a line back to the start of the subpath.
+    close,
+};
+
+/// How a path is painted (ISO 32000-1 8.5.3): filled, stroked, or both.
+/// With neither, the path paints nothing.
+pub const PathStyle = struct {
+    fill: ?Color = null,
+    stroke: ?Stroke = null,
+    /// The even-odd rule (`f*`) instead of the nonzero winding one (`f`).
+    even_odd: bool = false,
+};
+
+/// A colour at a place along a gradient: `offset` 0 at its start, 1 at its end.
+pub const Stop = struct { offset: f64, color: Color };
+
+/// A gradient along the line from (`x0`, `y0`) to (`x1`, `y1`), in page
+/// coordinates (ISO 32000-1 8.7.4.5.3, shading type 2). The stops run from
+/// offset 0 to 1, each at least 0.0001 after the one before; a hard edge is
+/// two stops that close. `extend_*`: go on painting the end colour beyond it.
+pub const Axial = struct {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    stops: []const Stop,
+    extend_start: bool = true,
+    extend_end: bool = true,
+};
+
+/// A gradient between the circle at (`x0`, `y0`) of radius `r0` and the one at
+/// (`x1`, `y1`) of radius `r1` (ISO 32000-1 8.7.4.5.4, shading type 3).
+pub const Radial = struct {
+    x0: f64,
+    y0: f64,
+    r0: f64,
+    x1: f64,
+    y1: f64,
+    r1: f64,
+    stops: []const Stop,
+    extend_start: bool = true,
+    extend_end: bool = true,
+};
 
 /// A page's width and height in points.
 pub const Size = struct {
@@ -169,6 +236,7 @@ pub const Options = struct {
 
 pub const FontId = enum(u16) { _ };
 pub const ImageId = enum(u32) { _ };
+pub const ShadingId = enum(u32) { _ };
 
 pub const TextStyle = struct {
     font: FontId,
@@ -228,6 +296,7 @@ pub const Document = struct {
     window: []u8,
     fonts: std.ArrayList(Font) = .empty,
     images: std.ArrayList(u32) = .empty,
+    shadings: std.ArrayList(u32) = .empty,
     pages: std.ArrayList(u32) = .empty,
     bookmarks: std.ArrayList(Bookmark) = .empty,
     attachments: std.ArrayList(Attached) = .empty,
@@ -271,6 +340,7 @@ pub const Document = struct {
         for (d.attachments.items) |a| gpa.free(a.name);
         d.attachments.deinit(gpa);
         d.images.deinit(gpa);
+        d.shadings.deinit(gpa);
         d.pages.deinit(gpa);
         d.offsets.deinit(gpa);
         d.scratch.deinit();
@@ -343,6 +413,51 @@ pub const Document = struct {
         return d.imageObject(info.width, info.height, if (info.channels == 1) "/DeviceGray" else "/DeviceRGB", null, bytes, .jpeg);
     }
 
+    /// A gradient along a line, to be painted with `Page.shade` or
+    /// `Page.fillShading` (ISO 32000-1 8.7.4.5.3). Two stops make a type 2
+    /// function of the colours (7.10.3), more a type 3 stitching of those
+    /// (7.10.4); the colours are DeviceRGB, which PDF/A takes against its output
+    /// intent.
+    pub fn addAxialShading(d: *Document, a: Axial) Error!ShadingId {
+        try checkNumbers(&.{ a.x0, a.y0, a.x1, a.y1 });
+        try checkStops(a.stops);
+        if (a.x0 == a.x1 and a.y0 == a.y1) return error.BadShading; // paints nothing
+        try d.shadings.ensureUnusedCapacity(d.gpa, 1);
+        const id = try d.newId();
+        const w = d.begin();
+        try w.writeAll("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [");
+        // the shading is drawn in a space turned y down by `Page`, so the
+        // coordinates stay the caller's
+        try writeNumbers(w, &.{ a.x0, a.y0, a.x1 });
+        try writeNumber(w, a.y1);
+        try w.writeAll("] /Function ");
+        try writeFunction(w, a.stops);
+        try writeExtend(w, a.extend_start, a.extend_end);
+        try d.end(id);
+        d.shadings.appendAssumeCapacity(id);
+        return @fromBackingInt(@intCast(d.shadings.items.len - 1));
+    }
+
+    /// A gradient between two circles, painted the same way (ISO 32000-1
+    /// 8.7.4.5.4). Equal centres and radii 0 and `r` make the usual round one.
+    pub fn addRadialShading(d: *Document, r: Radial) Error!ShadingId {
+        try checkNumbers(&.{ r.x0, r.y0, r.r0, r.x1, r.y1, r.r1 });
+        try checkStops(r.stops);
+        if (r.r0 < 0 or r.r1 < 0 or (r.r0 == 0 and r.r1 == 0)) return error.BadShading;
+        try d.shadings.ensureUnusedCapacity(d.gpa, 1);
+        const id = try d.newId();
+        const w = d.begin();
+        try w.writeAll("<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [");
+        try writeNumbers(w, &.{ r.x0, r.y0, r.r0, r.x1, r.y1 });
+        try writeNumber(w, r.r1);
+        try w.writeAll("] /Function ");
+        try writeFunction(w, r.stops);
+        try writeExtend(w, r.extend_start, r.extend_end);
+        try d.end(id);
+        d.shadings.appendAssumeCapacity(id);
+        return @fromBackingInt(@intCast(d.shadings.items.len - 1));
+    }
+
     /// Puts a file into the document. It is listed in the catalog's `AF`
     /// array and `EmbeddedFiles` names, as PDF/A-3 wants for every file; viewers
     /// offer it for saving. A refused file leaves the document as it was.
@@ -409,7 +524,13 @@ pub const Document = struct {
             for (font_ids, 0..) |id, i| if (id != 0) try w.print(" /F{d} {d} 0 R", .{ i, id });
             try w.writeAll(" >> /XObject <<");
             for (d.images.items, 0..) |id, i| try w.print(" /I{d} {d} 0 R", .{ i, id });
-            try w.writeAll(" >> >>");
+            try w.writeAll(" >>");
+            if (d.shadings.items.len > 0) {
+                try w.writeAll(" /Shading <<");
+                for (d.shadings.items, 0..) |id, i| try w.print(" /Sh{d} {d} 0 R", .{ i, id });
+                try w.writeAll(" >>");
+            }
+            try w.writeAll(" >>");
             try d.end(id_resources);
         }
         {
@@ -742,6 +863,18 @@ pub const Page = struct {
     /// character the font lacks is drawn as the font's "missing" box; ask
     /// `Document.fontInfo` first. Line breaks are the caller's.
     pub fn text(p: *Page, style: TextStyle, x: f64, y: f64, s: []const u8) Error!void {
+        return p.showText(style, x, y, null, s);
+    }
+
+    /// The same turned by `degrees` counterclockwise as the page is seen, about
+    /// its start (`x`, `y`) on the baseline: 90 reads upwards. The text matrix
+    /// is the rotation of ISO 32000-1 8.3.4 set with `Tm` (9.4.2).
+    pub fn textRotated(p: *Page, style: TextStyle, x: f64, y: f64, degrees: f64, s: []const u8) Error!void {
+        try checkNumbers(&.{degrees});
+        return p.showText(style, x, y, degrees, s);
+    }
+
+    fn showText(p: *Page, style: TextStyle, x: f64, y: f64, degrees: ?f64, s: []const u8) Error!void {
         try checkNumbers(&.{ style.size, x, y });
         const d = p.doc;
         const f = &d.fonts.items[@backingInt(style.font)];
@@ -753,8 +886,16 @@ pub const Page = struct {
         try w.print(" BT /F{d} ", .{@backingInt(style.font)});
         try writeNumbers(w, &.{style.size});
         try w.writeAll("Tf ");
-        try writeNumbers(w, &.{ x, p.size.h - y });
-        try w.writeAll("Td <");
+        if (degrees) |deg| {
+            const t = std.math.degreesToRadians(deg);
+            const c = @cos(t);
+            const sn = @sin(t);
+            try writeNumbers(w, &.{ c, sn, -sn, c, x, p.size.h - y });
+            try w.writeAll("Tm <");
+        } else {
+            try writeNumbers(w, &.{ x, p.size.h - y });
+            try w.writeAll("Td <");
+        }
         while (it.nextCodepoint()) |cp| {
             const gid = f.font.glyph(cp) orelse 0;
             try f.chars.ensureUnusedCapacity(d.gpa, 1);
@@ -765,6 +906,113 @@ pub const Page = struct {
             try w.print("{x:0>4}", .{id});
         }
         try w.writeAll("> Tj ET\n");
+    }
+
+    /// A path of lines and curves, painted as `style` says (ISO 32000-1
+    /// 8.5.2, 8.5.3). It must begin with a `move`; a `Segment.close` is needed
+    /// only for a stroke that should join its ends.
+    pub fn path(p: *Page, segs: []const Segment, style: PathStyle) Error!void {
+        try checkPath(segs);
+        if (style.stroke) |s| try checkStroke(s);
+        if (segs.len == 0 or (style.fill == null and style.stroke == null)) return;
+        const w = &p.content.writer;
+        if (style.fill) |c| {
+            try writeColor(w, c, false);
+            try w.writeByte(' ');
+        }
+        if (style.stroke) |s| try p.beginStroke(s);
+        try p.segments(segs);
+        const star: []const u8 = if (style.even_odd) "*" else "";
+        if (style.fill != null and style.stroke != null) {
+            try w.print("B{s}\n", .{star});
+        } else if (style.fill != null) {
+            try w.print("f{s}\n", .{star});
+        } else try w.writeAll("S\n");
+        if (style.stroke) |s| if (s.dash != null) try w.writeAll("[] 0 d\n");
+    }
+
+    /// What follows is drawn only inside the path (and inside those already
+    /// pushed) until `popClip` (ISO 32000-1 8.5.4).
+    pub fn pushClipPath(p: *Page, segs: []const Segment, even_odd: bool) Error!void {
+        try checkPath(segs);
+        if (segs.len == 0) return;
+        const w = &p.content.writer;
+        try w.writeAll("q ");
+        try p.segments(segs);
+        try w.writeAll(if (even_odd) "W* n\n" else "W n\n");
+        p.clips += 1;
+    }
+
+    /// An ellipse inside the rectangle, of four Bezier curves (the standard
+    /// approximation, its control points 4/3 tan(pi/8) of a radius out).
+    pub fn ellipse(p: *Page, r: Rect, style: PathStyle) Error!void {
+        try checkRect(r);
+        var buf: [6]Segment = undefined;
+        return p.path(arcSegments(&buf, r.x + r.w / 2, r.y + r.h / 2, @abs(r.w) / 2, @abs(r.h) / 2, 0, 360, true), style);
+    }
+
+    /// A part of an ellipse about (`cx`, `cy`) with radii `rx`, `ry`: from
+    /// `start` degrees (0 at the right, counterclockwise as seen) for `sweep`
+    /// degrees (negative: clockwise), at most a full turn. A piece of at
+    /// most 90 degrees is one curve. Filled, it is closed by a chord.
+    pub fn arc(p: *Page, cx: f64, cy: f64, rx: f64, ry: f64, start: f64, sweep: f64, style: PathStyle) Error!void {
+        try checkNumbers(&.{ cx, cy, rx, ry, start, sweep });
+        if (rx < 0 or ry < 0 or sweep == 0 or @abs(sweep) > 360) return error.BadPath;
+        var buf: [6]Segment = undefined;
+        return p.path(arcSegments(&buf, cx, cy, rx, ry, start, sweep, false), style);
+    }
+
+    /// A rectangle with corners of the given radius (cut to half the shorter
+    /// side), each a quarter of the ellipse in one curve.
+    pub fn roundedRect(p: *Page, r: Rect, radius: f64, style: PathStyle) Error!void {
+        try checkRect(r);
+        try checkNumbers(&.{radius});
+        if (radius < 0) return error.BadPath;
+        const x0 = @min(r.x, r.x + r.w);
+        const y0 = @min(r.y, r.y + r.h);
+        const w = @abs(r.w);
+        const h = @abs(r.h);
+        const k = @min(radius, @min(w, h) / 2);
+        var buf: [10]Segment = undefined;
+        var n: usize = 0;
+        buf[0] = .{ .move = .{ .x = x0 + k, .y = y0 } };
+        n = 1;
+        // clockwise as seen: along an edge, then the corner after it
+        const corners = [4]struct { Point, Point, f64 }{
+            .{ .{ .x = x0 + w - k, .y = y0 }, .{ .x = x0 + w - k, .y = y0 + k }, 90 },
+            .{ .{ .x = x0 + w, .y = y0 + h - k }, .{ .x = x0 + w - k, .y = y0 + h - k }, 0 },
+            .{ .{ .x = x0 + k, .y = y0 + h }, .{ .x = x0 + k, .y = y0 + h - k }, -90 },
+            .{ .{ .x = x0, .y = y0 + k }, .{ .x = x0 + k, .y = y0 + k }, 180 },
+        };
+        for (corners) |c| {
+            buf[n] = .{ .line = c[0] };
+            n += 1;
+            if (k > 0) appendArc(&buf, &n, c[1].x, c[1].y, k, k, c[2], -90);
+        }
+        buf[n] = .close;
+        n += 1;
+        return p.path(buf[0..n], style);
+    }
+
+    /// Paints the gradient over the whole of what is not clipped away (ISO
+    /// 32000-1 8.7.4.2, `sh`). Its coordinates are the page's, y down: the
+    /// page is turned for the call.
+    pub fn shade(p: *Page, id: ShadingId) Error!void {
+        const w = &p.content.writer;
+        try w.writeAll("q 1 0 0 -1 0 ");
+        try writeNumbers(w, &.{p.size.h});
+        try w.print("cm /Sh{d} sh Q\n", .{@backingInt(id)});
+    }
+
+    /// The gradient inside the rectangle only.
+    pub fn fillShading(p: *Page, r: Rect, id: ShadingId) Error!void {
+        try checkRect(r);
+        const w = &p.content.writer;
+        try w.writeAll("q ");
+        try p.rectPath(r);
+        try w.writeAll("W n ");
+        try p.shade(id);
+        try w.writeAll("Q\n");
     }
 
     pub fn line(p: *Page, x1: f64, y1: f64, x2: f64, y2: f64, stroke: Stroke) Error!void {
@@ -883,6 +1131,35 @@ pub const Page = struct {
         d.pages.appendAssumeCapacity(p.id);
     }
 
+    /// The path construction operators, y turned up.
+    fn segments(p: *Page, segs: []const Segment) Error!void {
+        const w = &p.content.writer;
+        const h = p.size.h;
+        for (segs) |seg| switch (seg) {
+            .move => |a| {
+                try writeNumbers(w, &.{ a.x, h - a.y });
+                try w.writeAll("m ");
+            },
+            .line => |a| {
+                try writeNumbers(w, &.{ a.x, h - a.y });
+                try w.writeAll("l ");
+            },
+            .curve => |c| {
+                try writeNumbers(w, &.{ c.c1.x, h - c.c1.y, c.c2.x, h - c.c2.y, c.to.x, h - c.to.y });
+                try w.writeAll("c ");
+            },
+            .curve_v => |c| {
+                try writeNumbers(w, &.{ c.c2.x, h - c.c2.y, c.to.x, h - c.to.y });
+                try w.writeAll("v ");
+            },
+            .curve_y => |c| {
+                try writeNumbers(w, &.{ c.c1.x, h - c.c1.y, c.to.x, h - c.to.y });
+                try w.writeAll("y ");
+            },
+            .close => try w.writeAll("h "),
+        };
+    }
+
     fn rectPath(p: *Page, r: Rect) Error!void {
         const w = &p.content.writer;
         try writeNumbers(w, &.{ r.x, p.size.h - r.y - r.h, r.w, r.h });
@@ -902,6 +1179,108 @@ pub const Page = struct {
         }
     }
 };
+
+// ── curves and gradients ────────────────────────────────────────────────────
+
+/// The distance of a Bezier control point from its end, in radii, for an arc
+/// of `angle` radians: 4/3 tan(angle / 4), which is 0.5523 for a quarter.
+fn arcHandle(angle: f64) f64 {
+    return 4.0 / 3.0 * @tan(angle / 4);
+}
+
+/// Appends a curve for each piece of at most 90 degrees of the arc about
+/// (`cx`, `cy`); angles count counterclockwise as seen, so the page's y runs
+/// the other way. The current point is taken to be the arc's start.
+fn appendArc(buf: []Segment, n: *usize, cx: f64, cy: f64, rx: f64, ry: f64, start: f64, sweep: f64) void {
+    const pieces: usize = @intFromFloat(@ceil(@abs(sweep) / 90));
+    const step = std.math.degreesToRadians(sweep) / @as(f64, @floatFromInt(pieces));
+    const k = arcHandle(step);
+    var t = std.math.degreesToRadians(start);
+    for (0..pieces) |_| {
+        const t1 = t + step;
+        buf[n.*] = .{ .curve = .{
+            .c1 = .{ .x = cx + rx * (@cos(t) - k * @sin(t)), .y = cy - ry * (@sin(t) + k * @cos(t)) },
+            .c2 = .{ .x = cx + rx * (@cos(t1) + k * @sin(t1)), .y = cy - ry * (@sin(t1) - k * @cos(t1)) },
+            .to = .{ .x = cx + rx * @cos(t1), .y = cy - ry * @sin(t1) },
+        } };
+        n.* += 1;
+        t = t1;
+    }
+}
+
+/// A `move` to the start of the arc, its curves, and a `close` if asked.
+/// `buf` holds the most: a move, four curves, a close.
+fn arcSegments(buf: *[6]Segment, cx: f64, cy: f64, rx: f64, ry: f64, start: f64, sweep: f64, close: bool) []const Segment {
+    const t = std.math.degreesToRadians(start);
+    buf[0] = .{ .move = .{ .x = cx + rx * @cos(t), .y = cy - ry * @sin(t) } };
+    var n: usize = 1;
+    appendArc(buf, &n, cx, cy, rx, ry, start, sweep);
+    if (close) {
+        buf[n] = .close;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+fn checkPath(segs: []const Segment) error{ BadNumber, BadPath }!void {
+    if (segs.len > 0 and segs[0] != .move) return error.BadPath;
+    for (segs) |seg| switch (seg) {
+        .move, .line => |a| try checkNumbers(&.{ a.x, a.y }),
+        .curve => |c| try checkNumbers(&.{ c.c1.x, c.c1.y, c.c2.x, c.c2.y, c.to.x, c.to.y }),
+        .curve_v => |c| try checkNumbers(&.{ c.c2.x, c.c2.y, c.to.x, c.to.y }),
+        .curve_y => |c| try checkNumbers(&.{ c.c1.x, c.c1.y, c.to.x, c.to.y }),
+        .close => {},
+    };
+}
+
+fn checkStops(stops: []const Stop) error{ BadNumber, BadShading }!void {
+    if (stops.len < 2) return error.BadShading;
+    if (stops[0].offset != 0 or stops[stops.len - 1].offset != 1) return error.BadShading;
+    // the offsets as they are written must still be apart
+    for (stops[1..], stops[0 .. stops.len - 1]) |b, a| {
+        if (!(@round(b.offset * 10000) > @round(a.offset * 10000))) return error.BadShading;
+    }
+}
+
+/// `/Extend [a b]` and the end of the shading dictionary.
+fn writeExtend(w: *Writer, start: bool, end: bool) Error!void {
+    try w.print(" /Extend [{s} {s}] >>", .{ if (start) "true" else "false", if (end) "true" else "false" });
+}
+
+/// A type 2 function from one colour to another (ISO 32000-1 7.10.3).
+fn writeBlend(w: *Writer, a: Color, b: Color) Error!void {
+    const part = struct {
+        fn of(v: u8) f64 {
+            return @as(f64, @floatFromInt(v)) / 255;
+        }
+    }.of;
+    try w.writeAll("<< /FunctionType 2 /Domain [0 1] /C0 [");
+    try writeNumbers(w, &.{ part(a.r), part(a.g) });
+    try writeNumber(w, part(a.b));
+    try w.writeAll("] /C1 [");
+    try writeNumbers(w, &.{ part(b.r), part(b.g) });
+    try writeNumber(w, part(b.b));
+    try w.writeAll("] /N 1 >>");
+}
+
+/// The colours between the stops: a type 2 function for two, else a type 3
+/// function stitching one per pair (ISO 32000-1 7.10.4).
+fn writeFunction(w: *Writer, stops: []const Stop) Error!void {
+    if (stops.len == 2) return writeBlend(w, stops[0].color, stops[1].color);
+    try w.writeAll("<< /FunctionType 3 /Domain [0 1] /Functions [");
+    for (stops[1..], stops[0 .. stops.len - 1], 0..) |b, a, i| {
+        if (i > 0) try w.writeByte(' ');
+        try writeBlend(w, a.color, b.color);
+    }
+    try w.writeAll("] /Bounds [");
+    for (stops[1 .. stops.len - 1], 0..) |s, i| {
+        if (i > 0) try w.writeByte(' ');
+        try writeNumber(w, s.offset);
+    }
+    try w.writeAll("] /Encode [");
+    for (0..stops.len - 1) |i| try w.writeAll(if (i > 0) " 0 1" else "0 1");
+    try w.writeAll("] >>");
+}
 
 // ── JPEG ────────────────────────────────────────────────────────────────────
 
@@ -1255,5 +1634,6 @@ pub const test_hooks = if (@import("builtin").is_test) struct {
 test {
     _ = @import("tests.zig");
     _ = @import("pdfa_tests.zig");
+    _ = @import("graphics_tests.zig");
     _ = @import("fuzz_test.zig");
 }

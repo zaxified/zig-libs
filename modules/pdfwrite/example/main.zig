@@ -88,6 +88,55 @@ fn shapes(gpa: std.mem.Allocator) !void {
     must(std.mem.find(u8, out.written(), "0.2 g 0 831.8898 100 10 re f\n") != null, @src());
 }
 
+/// The chart's data: a point each 50 points, y down.
+const chart_points = [_]pdfwrite.Point{
+    .{ .x = 50, .y = 380 },  .{ .x = 100, .y = 300 }, .{ .x = 150, .y = 360 },
+    .{ .x = 200, .y = 260 }, .{ .x = 250, .y = 340 }, .{ .x = 300, .y = 280 },
+};
+
+/// Curves, rotated labels and gradients: a chart's line through its points as
+/// Catmull-Rom splines (each piece the cubic with control points a sixth of
+/// the neighbours' span out), two gradients, a ring, a rounded rectangle.
+/// `tools/check.py` looks at where the pixels land.
+fn graphics(page: *pdfwrite.Page, label: pdfwrite.TextStyle) !void {
+    const doc = page.doc;
+    // a bar from red through yellow to blue, along x from 50 to 300
+    const bar = try doc.addAxialShading(.{ .x0 = 50, .y0 = 0, .x1 = 300, .y1 = 0, .stops = &.{
+        .{ .offset = 0, .color = .{ .r = 255 } },
+        .{ .offset = 0.5, .color = .{ .r = 255, .g = 255 } },
+        .{ .offset = 1, .color = .{ .b = 255 } },
+    } });
+    try page.fillShading(.{ .x = 50, .y = 200, .w = 250, .h = 30 }, bar);
+    // a round one: white in the middle, black from 50 points out
+    const ball = try doc.addRadialShading(.{ .x0 = 370, .y0 = 250, .r0 = 0, .x1 = 370, .y1 = 250, .r1 = 50, .stops = &.{
+        .{ .offset = 0, .color = .white },
+        .{ .offset = 1, .color = .black },
+    } });
+    try page.fillShading(.{ .x = 320, .y = 200, .w = 100, .h = 100 }, ball);
+
+    try page.line(50, 400, 300, 400, .{ .width = 1 });
+    var segs: [chart_points.len]pdfwrite.Segment = undefined;
+    segs[0] = .{ .move = chart_points[0] };
+    for (0..chart_points.len - 1) |i| {
+        const p0 = chart_points[if (i == 0) 0 else i - 1];
+        const p1 = chart_points[i];
+        const p2 = chart_points[i + 1];
+        const p3 = chart_points[@min(i + 2, chart_points.len - 1)];
+        segs[i + 1] = .{ .curve = .{
+            .c1 = .{ .x = p1.x + (p2.x - p0.x) / 6, .y = p1.y + (p2.y - p0.y) / 6 },
+            .c2 = .{ .x = p2.x - (p3.x - p1.x) / 6, .y = p2.y - (p3.y - p1.y) / 6 },
+            .to = p2,
+        } };
+    }
+    try page.path(&segs, .{ .stroke = .{ .width = 2, .color = .{ .b = 200 } } });
+
+    try page.ellipse(.{ .x = 430, .y = 290, .w = 80, .h = 80 }, .{ .stroke = .{ .width = 3, .color = .{ .r = 200 } } });
+    try page.roundedRect(.{ .x = 440, .y = 390, .w = 100, .h = 40 }, 10, .{ .fill = .gray(200) });
+
+    try page.textRotated(label, 40, 400, 90, "Revenue");
+    try page.textRotated(label, 320, 470, 30, "Revenue by quarter");
+}
+
 fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8) !void {
     var doc: pdfwrite.Document = try .init(gpa, w, .{
         .pdfa = if (icc) |profile| .{
@@ -139,6 +188,7 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
         }
         try page.line(left, y, right, y, .{ .width = 1 });
         try page.line(left, y + 4, right, y + 4, .{ .dash = .{ 3, 2 } });
+        try graphics(&page, body);
         const address = "https://example.org/";
         try page.text(.{ .font = font, .size = 8, .color = .{ .b = 200 } }, left, 800, address);
         try page.link(.{ .x = left, .y = 790, .w = 80, .h = 12 }, address);

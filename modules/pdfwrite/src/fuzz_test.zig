@@ -8,7 +8,7 @@
 //!   - calls refused and pages given up leave the document whole: its table
 //!     points at every object, every stream has its length and inflates;
 //!   - `q` and `Q` balance on every page;
-//!   - every object and font that is named exists.
+//!   - every object, font and shading that is named exists.
 //! And any bytes as a JPEG: an `Error` or a size that is not zero.
 
 const std = @import("std");
@@ -18,7 +18,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, pages, jpeg_read, jpeg_refused };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -98,6 +98,7 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
         }
         if (depth != 0) return error.StateNotBalanced;
         if (std.mem.count(u8, c, " BT ") != std.mem.count(u8, c, " ET\n")) return error.TextNotBalanced;
+        if (std.mem.find(u8, c, "/Sh0 ") != null and std.mem.find(u8, f.object(3), "/Sh0 ") == null) return error.NamesAShadingThatIsNot;
         if (std.mem.find(u8, c, "/F0 ") != null and std.mem.find(u8, f.object(3), "/F0 ") == null) return error.NamesAFontThatIsNot;
     }
 }
@@ -109,10 +110,11 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
     defer d.deinit();
     const font = try d.addFont(tests.fixture, 0);
     var image: ?pdf.ImageId = null;
+    var shading: ?pdf.ShadingId = null;
     for (0..src.index(4)) |_| {
         var p = try d.addPage(.{ .w = 100 + number(src), .h = 100 });
         defer p.deinit();
-        for (0..src.index(12)) |_| call(src, &d, &p, font, &image, &buf) catch |err| try refused(err);
+        for (0..src.index(12)) |_| call(src, &d, &p, font, &image, &shading, &buf) catch |err| try refused(err);
         if (src.index(10) == 0) continue; // a page given up
         try p.end();
         mark(.pages);
@@ -120,8 +122,8 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
     try d.finish();
 }
 
-fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, buf: []u8) !void {
-    switch (src.index(10)) {
+fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, shading: *?pdf.ShadingId, buf: []u8) !void {
+    switch (src.index(14)) {
         0, 1 => {
             try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
             mark(.text);
@@ -145,17 +147,68 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
             try p.link(rect(src), text(src, buf));
             mark(.link);
         },
-        else => {
+        9 => {
             try p.bookmark(src.value(u8) % 5, text(src, buf), number(src));
             mark(.bookmark);
         },
+        10 => {
+            try p.textRotated(.{ .font = font, .size = number(src) }, number(src), number(src), number(src), text(src, buf));
+            mark(.text);
+        },
+        11 => {
+            var segs: [6]pdf.Segment = undefined;
+            for (&segs) |*s| s.* = switch (src.index(6)) {
+                0 => .{ .move = point(src) },
+                1 => .{ .line = point(src) },
+                2 => .{ .curve = .{ .c1 = point(src), .c2 = point(src), .to = point(src) } },
+                3 => .{ .curve_v = .{ .c2 = point(src), .to = point(src) } },
+                4 => .{ .curve_y = .{ .c1 = point(src), .to = point(src) } },
+                else => .close,
+            };
+            if (src.index(4) != 0) segs[0] = .{ .move = point(src) };
+            const style: pdf.PathStyle = .{
+                .fill = if (src.index(2) == 0) .{ .g = src.value(u8) } else null,
+                .stroke = if (src.index(2) == 0) .{ .width = number(src) } else null,
+                .even_odd = src.index(2) == 0,
+            };
+            const n = src.index(segs.len + 1);
+            if (src.index(5) == 0) try p.pushClipPath(segs[0..n], style.even_odd) else try p.path(segs[0..n], style);
+            mark(.graphics);
+        },
+        12 => {
+            const style: pdf.PathStyle = .{ .fill = .{ .r = src.value(u8) }, .stroke = if (src.index(2) == 0) .{} else null };
+            switch (src.index(3)) {
+                0 => try p.ellipse(rect(src), style),
+                1 => try p.arc(number(src), number(src), number(src), number(src), number(src), if (src.index(3) == 0) number(src) else @as(f64, @floatFromInt(src.index(721))) - 360, style),
+                else => try p.roundedRect(rect(src), number(src), style),
+            }
+            mark(.graphics);
+        },
+        else => {
+            const stops = [_]pdf.Stop{
+                .{ .offset = if (src.index(8) == 0) number(src) else 0, .color = .{ .r = src.value(u8) } },
+                .{ .offset = if (src.index(8) == 0) number(src) else 0.5, .color = .{ .g = src.value(u8) } },
+                .{ .offset = if (src.index(8) == 0) number(src) else 1, .color = .{ .b = src.value(u8) } },
+            };
+            const s = stops[0 .. 2 + src.index(2)];
+            if (shading.* == null or src.index(3) == 0) shading.* = if (src.index(2) == 0)
+                try d.addAxialShading(.{ .x0 = number(src), .y0 = number(src), .x1 = number(src), .y1 = number(src), .stops = s })
+            else
+                try d.addRadialShading(.{ .x0 = number(src), .y0 = number(src), .r0 = number(src), .x1 = number(src), .y1 = number(src), .r1 = number(src), .stops = s });
+            if (src.index(2) == 0) try p.shade(shading.*.?) else try p.fillShading(rect(src), shading.*.?);
+            mark(.graphics);
+        },
     }
+}
+
+fn point(src: anytype) pdf.Point {
+    return .{ .x = number(src), .y = number(src) };
 }
 
 /// A call refused for its arguments leaves the document whole; go on.
 fn refused(err: anyerror) !void {
     switch (err) {
-        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip => mark(.call_refused),
+        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip, error.BadPath, error.BadShading => mark(.call_refused),
         else => return err,
     }
 }

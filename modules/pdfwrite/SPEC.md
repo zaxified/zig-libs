@@ -6,9 +6,9 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-21 (448/455, 7 eq) · src fcd1982c9623b7c3
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (624/632, 8 eq) · src 8d1a610646f2ac3d
 
-**Hardening:** fuzz 2026-12-19 (60,000-run driver verdict clean, PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document; any bytes as a JPEG) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, new calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document; any bytes as a JPEG) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -91,6 +91,30 @@ sRGB pictures; a JPEG in another space is drawn as DeviceRGB/DeviceGray, as befo
 attached XML is what its schema says; that extension schemas the caller wrote are valid
 (veraPDF says so, `tools/verapdf_check.py`).
 
+## Curves, rotated text and gradients (done 2026-12-22)
+
+- **Rotated text:** `Page.textRotated(style, x, y, degrees, s)`; the angle is counterclockwise as the page
+  is seen, about the text's start on the baseline. It writes the rotation matrix of ISO 32000-1 8.3.4
+  `cos sin -sin cos x y` with `Tm` (9.4.2); `text` without an angle still uses `Td`, so earlier files are
+  unchanged. Matrix entries have the four decimals every number has.
+- **Paths:** `Segment` is `m l c v y h` (8.5.2) in the page's own coordinates, y turned by the module.
+  A path begins with a `move` (`BadPath`); `PathStyle` picks `f`/`f*`, `S`, `B`/`B*` (8.5.3), with neither it
+  paints nothing; `pushClipPath` is `W n` / `W* n` (8.5.4), closed by `popClip` like the rectangle's.
+  `ellipse`, `arc` and `roundedRect` are made of curves of at most 90 degrees whose handles are
+  4/3 tan(angle/4) of a radius (0.5523 for a quarter, the standard approximation; its radial error is below
+  0.03 %). An arc has one curve per started 90 degrees and at most one turn; a rounded rectangle's
+  radius is cut to half its shorter side.
+- **Gradients:** `Document.addAxialShading` / `addRadialShading` write a shading dictionary (types 2 and 3,
+  8.7.4.5.3-4) in DeviceRGB; stops run from offset 0 to 1, each at least 0.0001 after the one before (a hard
+  edge is two stops that close) and become a type 2 function (7.10.3) for two stops, else a type 3
+  stitching function (7.10.4) with `Bounds` and `Encode [0 1 ...]`. The resource dictionary lists them as
+  `/Sh<n>`. `Page.shade` paints the clip region with `sh` (8.7.4.2) and `Page.fillShading` a rectangle;
+  both turn the page with `1 0 0 -1 0 H cm` first, so a gradient's coordinates are the caller's (y down) and
+  one gradient serves pages of any height. Colours are DeviceRGB, so PDF/A needs the output intent it
+  already writes; no transparency is used.
+- **Not done:** shading patterns (`/Pattern`), meshes (types 4-7), function-based shadings (type 1),
+  gradient strokes and text fills.
+
 ## Limits and refusals
 
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
@@ -108,6 +132,16 @@ its bookmarks; its number stays free in the table of objects.
 embedded subset with characters, `pdfinfo` the information and links) and the pixels both
 poppler and ghostscript draw at chosen places (a filled row, a fading picture, a clipped cell).
 Run 2026-12-19 with Inter 4.1: all claims hold.
+
+`tools/graphics_check.py` renders the example's first page with poppler and ghostscript and samples pixels
+where the standard puts them, computed from the example's numbers and ISO 32000-1's formulas: the axial
+gradient's colour along its stitched function (7.10.4), the radial one's falling grey and its extended end,
+the stroke of the ellipse at twelve angles of its circle (a chord approximation would miss at 45 degrees by
+a third of the radius), the chart line where the cubic of 8.5.2.2 is at t = 1/4, 1/2 and 3/4, the rounded
+corner cut away, and the long axis of the ink of text turned by 90 and 30 degrees. Run 2026-12-22 with DejaVu
+Sans (poppler and ghostscript): all claims hold; with wrong numbers (a point moved, the circle smaller, an
+angle of 0) it fails. `tools/verapdf_check.py` on the same example, now with its gradients: PDF/A-3B,
+compliant, 0 failed rules (veraPDF 1.30.4, 2026-12-22).
 
 PDF/A-3b: `tools/verapdf_check.py` runs the example with a profile and asks veraPDF 1.30.4 (the
 reference validator, GPL/MPL, a foreign program) for the PDF/A-3b profile: compliant, 0 failed
@@ -147,6 +181,16 @@ and the new lines of `init`/`deinit`; the moved PDF date function too. One survi
 mutated: the cost-only choice to deflate the profile and the attachment's bytes, and the literals of
 the packet, which a test compares whole.
 
+**Mutation 2026-12-22 (delta: rotated text, paths, curves, shadings, 176/177, 1 eq).** `textRotated` and its
+matrix, `path`, `pushClipPath`, `ellipse`, `arc`, `roundedRect` with their corner table, the arc maths
+(`appendArc`, `arcHandle`), the path checks, `addAxialShading` / `addRadialShading`, `checkStops`, the
+function writers, `shade` / `fillShading` and the `/Shading` resources. Eight survivors on the first run
+(radial extension flags and the returned id never asserted; an ellipse and a path coordinate past the limit
+that only the rectangle check or the x half of a pair refuses; an arc started anywhere but at 0 degrees) got
+their tests and died. The equivalent one: a size test `stops.len < 1` for `< 2`, since one stop is refused
+by the next test anyway (it cannot be offset 0 and offset 1). Not mutated: the literals of the dictionaries
+(compared whole by tests) and the unit of the 0.0001 spacing.
+
 **PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
 relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
 out of room) and `tools/verapdf_check.py` (veraPDF 1.30.4: PDF/A-3B compliant, 0 failed rules, and the
@@ -165,5 +209,5 @@ None.
 
 - PDF/A-3 level U and A (tagged), and PDF/A-1/2: only 3b is made.
 - Tagged PDF for screen readers.
-- Rotated text, curves and gradients.
+- ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (`/Pattern` fills; `sh` inside a clip does the same), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS`.
