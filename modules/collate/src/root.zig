@@ -371,6 +371,9 @@ pub const Collator = struct {
     inline fn latinCompare(self: *const Collator, table: ?*const TableFacts, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
         const facts = table orelse return null;
         if (self.backwards() or self.options.reorder != null) return null;
+        // a first character past the table, the lead byte of another script: the walk would bail
+        // out on it (`latinDecode`) after building its context
+        if ((from < a.len and a[from] > 0xC5) or (from < b.len and b[from] > 0xC5)) return null;
         var x: LatinCtx = .init(self);
         // the table's `[reorder]` keeps the order of every primary weight the table yields: a
         // comparison that stays in it needs none (and the primary words hold unmoved weights)
@@ -451,36 +454,48 @@ pub const Collator = struct {
     /// whole strings: what precedes a cut counts there (ICU's `ucol_strcoll` compares only the
     /// rest, the module doc's "pa-u-kb" difference).
     fn compareFrom(self: *const Collator, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
+        // the primary level first, which decides most pairs: the list of levels only after it
+        // (built byte by byte, it stalled the load that read it: 6 % of the full path's
+        // `compare` in a profile)
+        const p = self.levelFrom(.primary, a, b, from) orelse return null;
+        if (p != .eq) return p;
         const ls = self.levels();
-        for (ls.items[0..ls.len]) |level| {
-            if (level == .secondary and self.backwards()) {
-                var ba: Backwards = .{ .c = self, .s = a };
-                var bb: Backwards = .{ .c = self, .s = b };
-                while (true) {
-                    const wa = ba.next();
-                    const wb = bb.next();
-                    if (wa == null and wb == null) break;
-                    if (wa == null) return .lt;
-                    if (wb == null) return .gt;
-                    if (wa.? != wb.?) return std.math.order(wa.?, wb.?);
-                }
-                continue;
-            }
-            var ia: Iter = .initAt(self, a, from);
-            var ib: Iter = .initAt(self, b, from);
-            const o: std.math.Order = while (true) {
-                const wa = ia.nextWeight(level);
-                const wb = ib.nextWeight(level);
-                if (wa == null and wb == null) break .eq;
-                if (wa == null) break .lt;
-                if (wb == null) break .gt;
-                if (wa.? != wb.?) break std.math.order(wa.?, wb.?);
-            };
-            if (ia.unsure() or ib.unsure()) return null;
+        for (ls.items[1..ls.len]) |level| {
+            const o = switch (level) {
+                inline else => |l| self.levelFrom(l, a, b, from),
+            } orelse return null;
             if (o != .eq) return o;
         }
         if (self.options.strength == .identical) return compareNfd(a, b);
         return .eq;
+    }
+
+    /// One level of `compareFrom`.
+    inline fn levelFrom(self: *const Collator, comptime level: Level, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
+        if (level == .secondary and self.backwards()) {
+            var ba: Backwards = .{ .c = self, .s = a };
+            var bb: Backwards = .{ .c = self, .s = b };
+            while (true) {
+                const wa = ba.next();
+                const wb = bb.next();
+                if (wa == null and wb == null) return .eq;
+                if (wa == null) return .lt;
+                if (wb == null) return .gt;
+                if (wa.? != wb.?) return std.math.order(wa.?, wb.?);
+            }
+        }
+        var ia: Iter = .initAt(self, a, from);
+        var ib: Iter = .initAt(self, b, from);
+        const o: std.math.Order = while (true) {
+            const wa = ia.nextWeight(level);
+            const wb = ib.nextWeight(level);
+            if (wa == null and wb == null) break .eq;
+            if (wa == null) break .lt;
+            if (wb == null) break .gt;
+            if (wa.? != wb.?) break std.math.order(wa.?, wb.?);
+        };
+        if (ia.unsure() or ib.unsure()) return null;
+        return o;
     }
 
     /// The longest prefix of `same` bytes (equal in `a` and `b`) after which each string's rest
@@ -543,7 +558,9 @@ pub const Collator = struct {
                     continue;
                 }
                 var it: Iter = .init(&self, s);
-                while (it.nextWeight(level)) |wt| try kw.put(wt, levelWidth(level));
+                switch (level) {
+                    inline else => |l| while (it.nextWeight(l)) |wt| try kw.put(wt, levelWidth(l)),
+                }
             }
         }
         if (self.options.strength == .identical) {
@@ -590,7 +607,9 @@ pub const Collator = struct {
                 continue;
             }
             var again: Iter = .init(self, s);
-            while (again.nextWeight(level)) |wt| try kw.put(wt, levelWidth(level));
+            switch (level) {
+                inline else => |l| while (again.nextWeight(l)) |wt| try kw.put(wt, levelWidth(l)),
+            }
         }
     }
 
@@ -852,8 +871,36 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, kw: *Keyword, opts: *Option
 
 // ── UTF-8 and NFD ───────────────────────────────────────────────────────────
 
-/// The next scalar at `s[pos.*..]`; an ill-formed maximal subpart is U+FFFD.
-fn decode(s: []const u8, pos: *usize) u21 {
+/// The next scalar at `s[pos.*..]`; an ill-formed maximal subpart is U+FFFD. Well-formed
+/// sequences of up to three bytes (the BMP: every script the tables tell about) are decoded
+/// here, inline; anything else by `unitext.utf8Step` (a call: 7 % of the full path's `compare`
+/// in a profile).
+inline fn decode(s: []const u8, pos: *usize) u21 {
+    const p = pos.*;
+    const b0 = s[p];
+    if (b0 < 0x80) {
+        pos.* = p + 1;
+        return b0;
+    }
+    if (b0 >= 0xC2 and b0 < 0xE0 and p + 1 < s.len and s[p + 1] & 0xC0 == 0x80) {
+        pos.* = p + 2;
+        return (@as(u21, b0 & 0x1F) << 6) | (s[p + 1] & 0x3F);
+    }
+    if (b0 >= 0xE0 and b0 < 0xF0 and p + 2 < s.len) {
+        const b1 = s[p + 1];
+        const b2 = s[p + 2];
+        // UTF-8's second-byte ranges: E0 A0..BF (no overlong form), ED 80..9F (no surrogate)
+        const lo: u8 = if (b0 == 0xE0) 0xA0 else 0x80;
+        const hi: u8 = if (b0 == 0xED) 0x9F else 0xBF;
+        if (b1 >= lo and b1 <= hi and b2 & 0xC0 == 0x80) {
+            pos.* = p + 3;
+            return (@as(u21, b0 & 0x0F) << 12) | (@as(u21, b1 & 0x3F) << 6) | (b2 & 0x3F);
+        }
+    }
+    return decodeSlow(s, pos);
+}
+
+fn decodeSlow(s: []const u8, pos: *usize) u21 {
     const st = unitext.utf8Step(s, pos.*);
     pos.* += st.len;
     return st.cp;
@@ -870,6 +917,13 @@ fn commonPrefix(a: []const u8, b: []const u8) ?usize {
         const vb: V = b[i..][0..16].*;
         const ne: u16 = @bitCast(va != vb);
         if (ne != 0) return i + @ctz(ne);
+    }
+    // 8 bytes at once before the last ones: short strings (a name, a word) never reach the loop
+    // above
+    if (i + 8 <= n) {
+        const x = std.mem.readInt(u64, a[i..][0..8], .little) ^ std.mem.readInt(u64, b[i..][0..8], .little);
+        if (x != 0) return i + @ctz(x) / 8;
+        i += 8;
     }
     while (i < n) : (i += 1) {
         if (a[i] != b[i]) return i;
@@ -911,6 +965,70 @@ fn decomposeInto(cp: u21, out: *[8]u21, n: usize) usize {
 
 fn ccc(cp: u21) u8 {
     return if (cp < 0x300) 0 else unitext.combiningClass(cp);
+}
+
+/// Below this, `nfd_props` tells two properties of a code point from one bit each (`Iter.alone`).
+const nfd_limit = 0x3000;
+
+/// Derived at compile time from `decompose` and `ccc`, the queue's own functions.
+const nfd_props: struct {
+    /// The code point is its own NFD, with combining class 0.
+    plain: [nfd_limit / 64]u64,
+    /// The first code point of its NFD has combining class 0: it starts a canonical segment
+    /// (`Queue.fill` stops before it).
+    starter: [nfd_limit / 64]u64,
+} = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var plain: [nfd_limit / 64]u64 = @splat(0);
+    var starter: [nfd_limit / 64]u64 = @splat(0);
+    for (0..nfd_limit) |i| {
+        const cp: u21 = @intCast(i);
+        var d: [8]u21 = undefined;
+        const n = decompose(cp, &d);
+        const bit = @as(u64, 1) << @intCast(i % 64);
+        if (ccc(d[0]) == 0) starter[i / 64] |= bit;
+        if (n == 1 and d[0] == cp and ccc(cp) == 0) plain[i / 64] |= bit;
+    }
+    break :blk .{ .plain = plain, .starter = starter };
+};
+
+/// The CJK Unified Ideographs of the BMP's main block: each is its own NFD, with combining class
+/// 0 (the derived-tables test checks every one against `decompose` and `ccc`).
+const cjk_lo: u21 = 0x4E00;
+const cjk_hi: u21 = 0x9FFF;
+
+/// Whether `cp` is its own NFD with combining class 0, where `nfd_props` or the CJK block tells;
+/// false elsewhere (the queue decides).
+fn plainCp(cp: u21) bool {
+    if (cp < nfd_limit) return (nfd_props.plain[cp >> 6] >> @intCast(cp & 63)) & 1 != 0;
+    return cp >= cjk_lo and cp <= cjk_hi;
+}
+
+/// Whether what follows `s[0..p]` starts a canonical segment (`startsSegment`): the end, an ASCII
+/// character, or a code point the tables tell about.
+inline fn nextStarts(s: []const u8, p: usize) bool {
+    if (p >= s.len or s[p] < 0x80) return true;
+    var q = p;
+    return startsSegment(decode(s, &q));
+}
+
+/// `nextStarts`, or one code point below `nfd_limit` that does not start a segment (a mark,
+/// Thai's tone marks) and then the start of one: the queue then holds that mark alone, as it
+/// would after the character before it (a segment of two is far from `Queue.long_segment` and
+/// the window's end).
+inline fn nextStartsOrMark(s: []const u8, p: usize) bool {
+    if (p >= s.len or s[p] < 0x80) return true;
+    var q = p;
+    const cp = decode(s, &q);
+    if (startsSegment(cp)) return true;
+    return cp < nfd_limit and nextStarts(s, q);
+}
+
+/// Whether `cp` starts a canonical segment, where `nfd_props` or the CJK block tells; false
+/// elsewhere.
+fn startsSegment(cp: u21) bool {
+    if (cp < nfd_limit) return (nfd_props.starter[cp >> 6] >> @intCast(cp & 63)) & 1 != 0;
+    return cp >= cjk_lo and cp <= cjk_hi;
 }
 
 /// Code points of `s` in NFD, one at a time (for the identical level).
@@ -1134,12 +1252,44 @@ fn lookup(t: ?*const tl.Tailoring, key: []const u21) ?Match {
         return .{ .root = .{ .off = @intCast(e >> 8), .len = @intCast((e >> 1) & 0x1F) } };
     }
     if (rootEntry(key[0]) & 1 == 0 or suppressed(t, key[0])) return null;
-    var it = rootContractions(key[0]);
-    while (it.next()) |c| {
-        if (std.mem.eql(u21, rt.contraction_cps[c.key_off..][0..c.key_len], key))
-            return .{ .root = .{ .off = c.ce_off, .len = c.ce_len } };
+    const c = findKey(rt.Contraction, rootContractions(key[0]).items, &rt.contraction_cps, key) orelse return null;
+    return .{ .root = .{ .off = c.ce_off, .len = c.ce_len } };
+}
+
+/// The entry for exactly `key` in `run`, the entries whose key starts with `key[0]`. A run is
+/// sorted longer keys first, then by key (`tools/cldr_gen/gen.py`; `keyOrderHolds` checks it):
+/// a binary search, where a linear one compared Thai's 46 keys of a prevowel one by one.
+fn findKey(comptime E: type, run: []const E, cps: []const u21, key: []const u21) ?E {
+    var lo: usize = 0;
+    var hi: usize = run.len;
+    while (lo < hi) {
+        const m = (lo + hi) / 2;
+        const e = run[m];
+        const o = keyOrder(cps[e.key_off..][0..e.key_len], key);
+        if (o == .eq) return e;
+        if (o == .lt) lo = m + 1 else hi = m;
     }
     return null;
+}
+
+/// The order of a table's keys of one first code point: longer first, then by code points.
+fn keyOrder(x: []const u21, y: []const u21) std.math.Order {
+    if (x.len != y.len) return std.math.order(y.len, x.len);
+    return std.mem.order(u21, x, y);
+}
+
+/// Whether the keys of `entries` are sorted by first code point, then by `keyOrder`, without
+/// duplicates: what `runOf`, `findKey` and `longestKeyFrom` rely on.
+fn keyOrderHolds(cps: []const u21, entries: anytype) bool {
+    for (entries, 0..) |e, i| {
+        if (i == 0) continue;
+        const p = entries[i - 1];
+        const x = cps[p.key_off..][0..p.key_len];
+        const y = cps[e.key_off..][0..e.key_len];
+        if (x[0] > y[0]) return false;
+        if (x[0] == y[0] and keyOrder(x, y) != .lt) return false;
+    }
+    return true;
 }
 
 /// Whether the tailoring suppresses the root contractions that start with `cp`.
@@ -1149,11 +1299,7 @@ fn suppressed(t: ?*const tl.Tailoring, cp: u21) bool {
 }
 
 fn findTailored(t: *const tl.Tailoring, key: []const u21) ?tl.Entry {
-    var it = tailoredWith(t, key[0]);
-    while (it.next()) |e| {
-        if (std.mem.eql(u21, t.cps[e.key_off..][0..e.key_len], key)) return e;
-    }
-    return null;
+    return findKey(tl.Entry, tailoredWith(t, key[0]).items, t.cps, key);
 }
 
 fn EntryIter(comptime E: type) type {
@@ -1195,6 +1341,11 @@ const TableFacts = struct {
     unsafe_own: []const u21,
     /// ASCII characters with one root element, no root contraction and no tailored key.
     simple_ascii: u128,
+    /// The first code points of the tailoring's keys that `plainCp` takes, by their low 8 bits:
+    /// a code point `plainCp` takes whose bit is clear starts none (`Iter.alone`). The others are
+    /// left out: `Iter.alone` never loads them (ar's thousand presentation forms would set
+    /// every bit).
+    first_cps: [4]u64,
     /// The table of the fast path (`LatinIter`).
     latin: *const LatinTable,
     /// The table's `[reorder]` keeps the order of every primary weight `latin` can yield, so
@@ -1207,6 +1358,9 @@ const TableFacts = struct {
         return sortedHas(self.unsafe_root, cp) or sortedHas(self.unsafe_own, cp);
     }
 };
+
+/// `Iter.first_cps` of a table that is not one of the module's.
+const all_first_cps: [4]u64 = @splat(std.math.maxInt(u64));
 
 fn sortedHas(list: []const u21, cp: u21) bool {
     var lo: usize = 0;
@@ -1276,12 +1430,18 @@ fn factsOf(comptime t: ?tl.Tailoring) TableFacts {
         const c = tt.cps[e.key_off];
         if (c < 0x80) first |= @as(u128, 1) << c;
     };
+    var first_cps: [4]u64 = @splat(0);
+    if (t) |tt| for (tt.entries) |e| {
+        const c = tt.cps[e.key_off];
+        if (plainCp(c)) first_cps[(c >> 6) & 3] |= @as(u64, 1) << @intCast(c & 63);
+    };
     const latin = latinOf(if (t) |*tt| tt else null);
     return .{
         .unsafe_ascii = asciiMask(root_unsafe) | asciiMask(own),
         .unsafe_root = root_unsafe,
         .unsafe_own = own,
         .simple_ascii = root_simple_ascii & ~first,
+        .first_cps = first_cps,
         .latin = latin,
         .latin_raw = if (t) |tt| rawOrderKept(latin, tt.reorder) else true,
     };
@@ -1374,8 +1534,39 @@ fn tableFacts(t: ?*const tl.Tailoring) ?*const TableFacts {
     return null;
 }
 
+/// The root's runs of contractions, one per first code point (`keyOrderHolds`): the first code
+/// points in order, and where each one's run starts in `rt.contractions`, then the end.
+/// `rootContractions` searches these 1 KB instead of the contractions themselves, whose binary
+/// search read two places per step and then walked the run to find its end (46 keys of a Thai
+/// prevowel).
+const root_heads = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var cps: [rt.contractions.len]u21 = undefined;
+    var starts: [rt.contractions.len + 1]u16 = undefined;
+    var n: usize = 0;
+    for (rt.contractions, 0..) |c, i| {
+        const f = rt.contraction_cps[c.key_off];
+        if (n == 0 or cps[n - 1] != f) {
+            cps[n] = f;
+            starts[n] = i;
+            n += 1;
+        }
+    }
+    starts[n] = rt.contractions.len;
+    const final_cps = cps[0..n].*;
+    const final_starts = starts[0 .. n + 1].*;
+    break :blk .{ .cps = final_cps, .starts = final_starts };
+};
+
 fn rootContractions(first: u21) EntryIter(rt.Contraction) {
-    return .{ .items = runOf(rt.Contraction, &rt.contractions, &rt.contraction_cps, first) };
+    var lo: usize = 0;
+    var hi: usize = root_heads.cps.len;
+    while (lo < hi) {
+        const m = (lo + hi) / 2;
+        if (root_heads.cps[m] < first) lo = m + 1 else hi = m;
+    }
+    if (lo == root_heads.cps.len or root_heads.cps[lo] != first) return .{ .items = &.{} };
+    return .{ .items = rt.contractions[root_heads.starts[lo]..root_heads.starts[lo + 1]] };
 }
 
 fn tailoredWith(t: *const tl.Tailoring, first: u21) EntryIter(tl.Entry) {
@@ -1494,6 +1685,10 @@ const Iter = struct {
     var_top: u32,
     /// `TableFacts.simple_ascii` of the collator's table (none for a foreign table).
     simple_ascii: u128,
+    /// `TableFacts.first_cps` of the collator's table (all set for a foreign table: `alone` never
+    /// answers there).
+    first_cps: *const [4]u64,
+    numeric: bool,
 
     fn init(c: *const Collator, s: []const u8) Iter {
         return .initAt(c, s, 0);
@@ -1501,22 +1696,34 @@ const Iter = struct {
 
     /// The elements of `s[from..]`, `from` being 0 or a cut `Collator.safeCut` accepts. Inline:
     /// the iterator is large, and a call wrote it to a temporary and copied it.
+    /// Field by field: a struct literal took the queue's default value, whose undefined arrays
+    /// were written out (320 bytes per iterator, two per comparison, in a profile).
     inline fn initAt(c: *const Collator, s: []const u8, from: usize) Iter {
         const o = &c.options;
-        return .{
-            .c = c,
-            .s = s,
-            .pos = from,
-            .cut = from > 0,
-            .context_unknown = from > 0 and c.shifted(),
-            .moves = if (o.reorder) |*r| r.slice() else if (c.tailoring) |t| t.reorder else &.{},
-            .case_first = if (o.case_level) .off else c.caseFirst(),
-            .upper_first = c.caseFirst() == .upper,
-            .case_primary = o.strength == .primary,
-            .shifted = c.shifted(),
-            .var_top = variableTop(o.max_variable),
-            .simple_ascii = if (tableFacts(c.tailoring)) |f| f.simple_ascii else 0,
-        };
+        const facts = tableFacts(c.tailoring);
+        var it: Iter = undefined;
+        it.c = c;
+        it.s = s;
+        it.pos = from;
+        it.q.head = 0;
+        it.q.len = 0;
+        it.q.long = false;
+        it.n = 0;
+        it.i = 0;
+        it.after_variable = false;
+        it.cut = from > 0;
+        it.context_unknown = from > 0 and c.shifted();
+        it.guessed = false;
+        it.moves = if (o.reorder) |*r| r.slice() else if (c.tailoring) |t| t.reorder else &.{};
+        it.case_first = if (o.case_level) .off else c.caseFirst();
+        it.upper_first = c.caseFirst() == .upper;
+        it.case_primary = o.strength == .primary;
+        it.shifted = c.shifted();
+        it.var_top = variableTop(o.max_variable);
+        it.simple_ascii = if (facts) |f| f.simple_ascii else 0;
+        it.first_cps = if (facts) |f| &f.first_cps else &all_first_cps;
+        it.numeric = o.numeric;
+        return it;
     }
 
     /// Whether the weights given so far may differ from those of the same elements after the
@@ -1544,7 +1751,7 @@ const Iter = struct {
     }
 
     /// The weight of the next element at `level` that is not zero there; null at the end.
-    fn nextWeight(self: *Iter, level: Level) ?u32 {
+    fn nextWeight(self: *Iter, comptime level: Level) ?u32 {
         while (self.nextCe()) |ce| {
             const w = self.weight(ce, level);
             if (w != 0) return w;
@@ -1602,6 +1809,7 @@ const Iter = struct {
 
     /// Match the longest key at the queue's head and load its elements.
     fn refill(self: *Iter) bool {
+        if (self.q.head == self.q.len and self.pos < self.s.len and self.alone()) return true;
         if (!self.ensure(1)) return false;
         const t = self.c.tailoring;
         const cp0 = self.q.cps[self.q.head];
@@ -1673,6 +1881,75 @@ const Iter = struct {
         return true;
     }
 
+    /// Load the elements of the character at `pos` without the NFD queue, where they are what the
+    /// queue and the lookups would give it: the queue is empty, the character is its own NFD with
+    /// combining class 0 (`plainCp`), the code point after it starts a canonical segment
+    /// (`startsSegment`), so the queue would hold the character alone, or is one mark before
+    /// such a start (`nextStartsOrMark`: the character starts no key, so the mark is never part
+    /// of its key and comes next from a queue that holds it alone), and no key of the root or
+    /// the tailoring starts with it (a root contraction a tailoring suppresses counts as one), so
+    /// the lookups look no further than the character. Under `numeric` no digit. Then its elements
+    /// are its root entry's, or the implicit ones. ICU's `CollationIterator` takes such a
+    /// character's element from one trie lookup too; here it skips the queue's decoding and
+    /// normalising, which read every code point twice.
+    inline fn alone(self: *Iter) bool {
+        if (builtin.is_test and test_hooks.no_alone) return false;
+        const s = self.s;
+        var p = self.pos;
+        const cp = decode(s, &p);
+        if (!plainCp(cp)) return false;
+        if ((self.first_cps[(cp >> 6) & 3] >> @intCast(cp & 63)) & 1 != 0) return false;
+        const e = rootEntry(cp);
+        if (self.numeric and digitOf(cp) != null) return false;
+        if (e & 1 != 0) return self.aloneHead(cp, e, p);
+        if (!nextStartsOrMark(s, p)) return false;
+        self.pos = p;
+        self.i = 0;
+        if (e == 0) {
+            self.n = implicit(cp, &self.ces);
+        } else {
+            self.loadRoot(e >> 8, (e >> 1) & 0x1F);
+        }
+        if (builtin.is_test) test_hooks.alone_steps += 1;
+        return true;
+    }
+
+    /// `alone` for a character that starts root contractions all two code points long (Thai and
+    /// Lao prevowels, Cyrillic и): the key it makes with the next character, else the character
+    /// alone, where that next character is one `alone` would take (its own NFD, with combining
+    /// class 0, before the start of a segment), so that the queue would hold the two alone and
+    /// match nothing longer (a discontiguous match takes only marks). `p` is the end of the head.
+    /// Not inline: few characters are heads.
+    noinline fn aloneHead(self: *Iter, cp: u21, e: u32, p: usize) bool {
+        if (suppressed(self.c.tailoring, cp)) return false;
+        const run = rootContractions(cp).items;
+        if (run[0].key_len != 2) return false;
+        const s = self.s;
+        if (p < s.len) {
+            var q = p;
+            const next = decode(s, &q);
+            if (!plainCp(next) or !nextStartsOrMark(s, q)) return false;
+            if (findKey(rt.Contraction, run, &rt.contraction_cps, &.{ cp, next })) |k| {
+                self.pos = q;
+                self.i = 0;
+                self.loadRoot(k.ce_off, k.ce_len);
+                if (builtin.is_test) test_hooks.alone_steps += 1;
+                return true;
+            }
+        }
+        self.pos = p;
+        self.i = 0;
+        self.loadRoot(e >> 8, (e >> 1) & 0x1F);
+        if (builtin.is_test) test_hooks.alone_steps += 1;
+        return true;
+    }
+
+    /// The root's elements `rt.ces[off..][0..len]`.
+    inline fn loadRoot(self: *Iter, off: usize, len: usize) void {
+        for (rt.ces[off..][0..len], 0..) |v, j| self.ces[j] = fromRoot(v);
+        self.n = len;
+    }
+
     /// Load the digits at the queue's head as one number: an element for the count of digits
     /// without leading zeros, then the digits, seven to an element. Equal counts split alike, so
     /// the order is that of the values.
@@ -1701,16 +1978,17 @@ const Iter = struct {
     }
 };
 
-/// The longest key (tailored or root) that starts with `first`.
+/// The longest key (tailored or root) that starts with `first`: the first of each run, which
+/// holds the longer keys first (`keyOrderHolds`).
 fn longestKeyFrom(t: ?*const tl.Tailoring, first: u21) usize {
     var m: usize = 1;
     if (t) |tt| {
-        var it = tailoredWith(tt, first);
-        while (it.next()) |e| m = @max(m, e.key_len);
+        const run = tailoredWith(tt, first).items;
+        if (run.len > 0) m = @max(m, run[0].key_len);
     }
     if (rootEntry(first) & 1 != 0 and !suppressed(t, first)) {
-        var it = rootContractions(first);
-        while (it.next()) |c| m = @max(m, c.key_len);
+        const run = rootContractions(first).items;
+        if (run.len > 0) m = @max(m, run[0].key_len);
     }
     return m;
 }
@@ -2256,6 +2534,10 @@ pub const test_hooks = if (builtin.is_test) struct {
     pub var no_prim_words = false;
     /// Characters whose primary weight came from their primary word.
     pub var prim_steps: usize = 0;
+    /// Turns `Iter.alone` off: every character goes through the NFD queue and the lookups.
+    pub var no_alone = false;
+    /// Characters whose elements `Iter.alone` loaded.
+    pub var alone_steps: usize = 0;
 
     /// What the fast path answers in `compare` (after the shared prefix), null where it leaves
     /// the comparison to the full path.
@@ -2415,6 +2697,24 @@ test "data bounds the code relies on: digits and the primaries of numbers" {
     try std.testing.expect(1 + (max_digits + group_digits - 1) / group_digits <= 40);
 }
 
+test "decode: utf8Step's answer for every lead byte and second byte, and third bytes at the bounds" {
+    const thirds = [_]u8{ 0x00, 0x41, 0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xE0, 0xFF };
+    var buf: [4]u8 = undefined;
+    for (0..256) |x0| for (0..256) |x1| for (thirds) |x2| for (1..4) |len| {
+        buf = .{ @intCast(x0), @intCast(x1), x2, 0x80 };
+        // and one byte past the string's end
+        const s = buf[0..len];
+        var p: usize = 0;
+        const got = decode(s, &p);
+        var q: usize = 0;
+        const want = decodeSlow(s, &q);
+        if (got != want or p != q) {
+            std.debug.print("{x}: decode {x} len {d}, utf8Step {x} len {d}\n", .{ s, got, p, want, q });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
 test "commonPrefix: std.mem.findDiff's answer, the difference at every place of the chunks" {
     var a: [70]u8 = undefined;
     var b: [70]u8 = undefined;
@@ -2463,6 +2763,124 @@ test "derived tables: every non-first code point of a key is unsafe, the ASCII s
     var copy = tl.all[0];
     _ = &copy;
     try std.testing.expect(tableFacts(&copy) == null);
+}
+
+test "derived tables: the NFD bits are decompose's and ccc's, keys are in the order the searches need, first_cps has every key's first code point" {
+    var cp: u21 = 0;
+    var d: [8]u21 = undefined;
+    while (cp < nfd_limit) : (cp += 1) {
+        const n = decompose(cp, &d);
+        try std.testing.expectEqual(n == 1 and d[0] == cp and ccc(cp) == 0, plainCp(cp));
+        try std.testing.expectEqual(ccc(d[0]) == 0, startsSegment(cp));
+    }
+    cp = cjk_lo;
+    while (cp <= cjk_hi) : (cp += 1) {
+        const n = decompose(cp, &d);
+        try std.testing.expect(n == 1 and d[0] == cp and ccc(cp) == 0);
+        try std.testing.expect(plainCp(cp) and startsSegment(cp));
+    }
+    // past both: the queue decides
+    for ([_]u21{ nfd_limit, cjk_lo - 1, cjk_hi + 1, 0xAC00, 0xFFFD, 0x10FFFF }) |x| {
+        try std.testing.expect(!plainCp(x) and !startsSegment(x));
+    }
+    try std.testing.expect(keyOrderHolds(&rt.contraction_cps, &rt.contractions));
+    // a root entry's contraction bit is set exactly where root keys start (`Iter.aloneHead`
+    // reads the first of the run), and `root_heads` finds `runOf`'s run
+    cp = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        const run = rootContractions(cp).items;
+        try std.testing.expectEqual(rootEntry(cp) & 1 != 0, run.len != 0);
+        const want = runOf(rt.Contraction, &rt.contractions, &rt.contraction_cps, cp);
+        try std.testing.expectEqual(want.len, run.len);
+        if (run.len != 0) try std.testing.expectEqual(want.ptr, run.ptr);
+    }
+    for ([_][]const tl.Tailoring{ &tl.all, &tl.variants }) |list| for (list) |*t| {
+        try std.testing.expect(keyOrderHolds(t.cps, t.entries));
+        const f = tableFacts(t).?;
+        for (t.entries) |e| {
+            const c = t.cps[e.key_off];
+            if (plainCp(c)) try std.testing.expect((f.first_cps[(c >> 6) & 3] >> @intCast(c & 63)) & 1 != 0);
+        }
+    };
+    try std.testing.expectEqualSlices(u64, &@as([4]u64, @splat(0)), &tableFacts(null).?.first_cps);
+    // ar's presentation forms (U+FB50 …) set no bit: its letters stay with `Iter.alone`
+    const ar = tableFacts(find("ar")).?;
+    try std.testing.expect((ar.first_cps[0] >> 0x28) & 1 == 0);
+    // the binary search finds every key of every run, and nothing that is not one
+    for (rt.contractions) |c| {
+        const key = rt.contraction_cps[c.key_off..][0..c.key_len];
+        const got = findKey(rt.Contraction, rootContractions(key[0]).items, &rt.contraction_cps, key).?;
+        try std.testing.expectEqual(c, got);
+        var other: [16]u21 = undefined;
+        @memcpy(other[0..key.len], key);
+        other[key.len - 1] +%= 1;
+        if (findKey(rt.Contraction, rootContractions(key[0]).items, &rt.contraction_cps, other[0..key.len])) |hit| {
+            try std.testing.expectEqualSlices(u21, other[0..key.len], rt.contraction_cps[hit.key_off..][0..hit.key_len]);
+        }
+        try std.testing.expect(findKey(rt.Contraction, rootContractions(key[0]).items, &rt.contraction_cps, key[0..1]) == null);
+    }
+    for (&tables) |*t| for (t.entries) |e| {
+        const key = t.cps[e.key_off..][0..e.key_len];
+        try std.testing.expectEqual(e, findTailored(t, key).?);
+    };
+}
+
+test "derived tables: a character Iter.alone loads gives the queue's elements, before a starter, a mark or nothing" {
+    const T = struct {
+        fn check(c: *const Collator, s: []const u8) !void {
+            var with: [80]Ce = undefined;
+            var without: [80]Ce = undefined;
+            const a = fullCes(c, s, &with);
+            test_hooks.no_alone = true;
+            defer test_hooks.no_alone = false;
+            const b = fullCes(c, s, &without);
+            if (!std.mem.eql(Ce, a, b)) {
+                std.debug.print("{s} \"{f}\": alone {any}, queue {any}\n", .{ c.locale(), std.unicode.fmtUtf8(s), a, b });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+    // the root and tables with keys of their own (th: SARA AM; sr: suppressed contractions), and
+    // the root and ar under `numeric` (ASCII and Arabic-Indic digits)
+    const Case = struct { t: ?*const tl.Tailoring, numeric: bool = false };
+    const cases = [_]Case{
+        .{ .t = null },                        .{ .t = find("th") }, .{ .t = find("ru") }, .{ .t = find("ar") },
+        .{ .t = find("el") },                  .{ .t = find("cs") }, .{ .t = find("sr") }, .{ .t = null, .numeric = true },
+        .{ .t = find("ar"), .numeric = true },
+    };
+    const followers = [_][]const u8{ "", "x", "\u{301}", "\u{E48}", "\u{E01}", "\u{4E00}", "\u{AC00}", "\xff", "1", "\u{301}a", "\u{E48}\u{E48}", "\u{301}\u{3042}", "\u{302A}", "\u{E01}\u{E48}" };
+    for (cases) |k| {
+        const c: Collator = .{ .tailoring = k.t, .options = .{ .numeric = k.numeric } };
+        var cp: u21 = 0;
+        while (cp < nfd_limit + 0x80) : (cp += 1) {
+            if (cp >= 0xD800 and cp < 0xE000) continue;
+            var buf: [16]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            for (followers) |fw| {
+                @memcpy(buf[n..][0..fw.len], fw);
+                try T.check(&c, buf[0 .. n + fw.len]);
+            }
+        }
+        cp = cjk_lo - 2;
+        while (cp <= cjk_hi + 2) : (cp += 97) {
+            var buf: [8]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            try T.check(&c, buf[0..n]);
+        }
+    }
+    // every table, a few characters each: its keys' first code points among them (the module's
+    // own tables: a copy gets no shortcut)
+    for ([_][]const tl.Tailoring{ &tl.all, &tl.variants }) |list| for (list) |*t| {
+        const c: Collator = .{ .tailoring = t };
+        for (t.entries) |e| {
+            var buf: [16]u8 = undefined;
+            const n = std.unicode.utf8Encode(t.cps[e.key_off], &buf) catch continue;
+            try T.check(&c, buf[0..n]);
+            buf[n] = 'a';
+            try T.check(&c, buf[0 .. n + 1]);
+        }
+        try T.check(&c, "\u{430}\u{3B1}\u{627}\u{E01}\u{4E00}a");
+    };
 }
 
 /// The elements `Iter` loads for `s`.
@@ -2677,6 +3095,7 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("settings_test.zig");
     _ = @import("latin_test.zig");
+    _ = @import("full_test.zig");
 }
 
 test "Reorder.init: every group lands where ICU's makeReorderRanges puts it" {

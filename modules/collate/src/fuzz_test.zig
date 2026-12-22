@@ -45,7 +45,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix, fast_latin, fast_latin_cut, fast_latin_words, key_one_walk };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix, fast_latin, fast_latin_cut, fast_latin_words, key_one_walk, full_alone };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -94,6 +94,16 @@ const pool = [_]Pair{
     .{ .a = "\u{628}", .b = "\u{628}" },
     .{ .a = "\u{958}", .b = "\u{915}\u{93c}" },
     .{ .a = "\u{fffe}", .b = "\u{fffe}" },
+    // letters `Iter.alone` loads (Cyrillic, Greek, Arabic, Thai, CJK) and a Thai prevowel, tone mark
+    // and SARA AM (th's own key)
+    .{ .a = "\u{431}", .b = "\u{431}" },
+    .{ .a = "\u{3b2}", .b = "\u{3b2}" },
+    .{ .a = "\u{62a}", .b = "\u{62a}" },
+    .{ .a = "\u{e01}", .b = "\u{e01}" },
+    .{ .a = "\u{e40}", .b = "\u{e40}" },
+    .{ .a = "\u{e48}", .b = "\u{e48}" },
+    .{ .a = "\u{e33}", .b = "\u{e33}" },
+    .{ .a = "\u{4e00}", .b = "\u{4e00}" },
 };
 
 const strengths = [_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary, .identical };
@@ -354,6 +364,22 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
             // characters weighed by their primary words (`LatinIter.primaryStep`)
             if (collate.test_hooks.prim_steps != steps) mark(.fast_latin_words);
         }
+    }
+    // the full path's shortcut for a character alone in its segment (`Iter.alone`) against the
+    // NFD queue and the lookups
+    {
+        const was = collate.test_hooks.alone_steps;
+        const with = collate.test_hooks.compareFull(c, a, b);
+        const stepped = collate.test_hooks.alone_steps != was;
+        collate.test_hooks.no_alone = true;
+        defer collate.test_hooks.no_alone = false;
+        if (with != collate.test_hooks.compareFull(c, a, b)) return error.AloneDiffers;
+        for (strs, keys) |s, k| {
+            const without = try collate.test_hooks.sortKeyFull(c, gpa, s);
+            defer gpa.free(without);
+            if (!std.mem.eql(u8, without, k)) return error.AloneKeyDiffers;
+        }
+        if (stepped) mark(.full_alone);
     }
     for (strs, keys) |s, k| {
         const full = try collate.test_hooks.sortKeyFull(c, gpa, s);
