@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const minisign = @import("minisign");
 const http = @import("http");
 const testkit = @import("testkit");
@@ -1236,6 +1237,12 @@ fn serveHosting(s: *http.Server) void {
 }
 
 test "hosting on a release page: the redirect of releases/latest/download is followed" {
+    // `http.Server` is POSIX-only (its accept loop sets socket options through `std.posix`), so the
+    // test is not compiled for Windows at all: a comptime-known branch, not a runtime skip.
+    if (builtin.os.tag == .windows) return error.SkipZigTest else return hostingRedirect();
+}
+
+fn hostingRedirect() !void {
     const gpa = testing.allocator;
     var t: Trial = undefined;
     try t.init();
