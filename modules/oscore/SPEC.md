@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-11 · mutation 2026-12-13 (311/331, 20 eq) · src cc072604f6b45a9b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OSCORE_FUZZ; exchange at 1/2 of it) · ct 2026-09-08 (ctgrind)
+**Hardening:** fuzz 2026-12-22 (200,000-run budget per harness clean, OSCORE_FUZZ; exchange at 1/2 of it) · ct 2026-09-08 (ctgrind) · panic 2026-12-22 (every pub entry point read; nonce reuse after a second restart, a zero checkpoint step, an over-long `deriveKey` output and `encodePartialIv` out of bounds fixed; 2 LOW noted)
 
 **Performance:** not measured
 
@@ -404,6 +404,20 @@ material.
   and the delta runs after it.
 - **Delta mutation 2026-12-13** (`protect` and `unprotect` whole, after the move to `aesccm`; 39 mutants, ReleaseSafe schemata): 37 killed, 2 equivalent, 0 open; no new test was needed. Every guard (both ceilings and both off-by-one directions, the sequence-number check, the nonce source, the replay check and its two operands, the sub-tag length, the key and AAD arguments of both calls, the sequence increment, the option fields) is killed by the vectors and the beyond-Appendix-C tests. The equivalents: the explicit `piv > max_partial_iv` check, which `computeNonce` repeats and the next arm maps to the same `SequenceNumberExhausted`, and that arm itself, which is unreachable after the check.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`SenderContext.needsCheckpoint` / `resumeAfterRestart`,
+`ReplayWindow`, `KeyLabel.text`, `encodeInfo`, `encodeAadArray`, `encodeEncStructure`, `buildAad`, `buildAadLen`,
+`OscoreOption.encode` / `encodePartialIv` / `decode`, `deriveKey`, `deriveContext`, `deriveContextInto`,
+`computeNonce`, `protect`, `unprotect`) was read for `assert` / `unreachable` on peer or caller values, unchecked
+casts, length arithmetic, the Partial IV ceiling and swallowed errors. Peer bytes reach `OscoreOption.decode` (bounded
+slicing, borrows the input) and `unprotect` (length ceiling before the replay check and the AEAD). The remaining
+`assert` (`buildAad`, written length against computed length) and `unreachable` (`protect`'s AEAD call, lengths built
+here) are internal invariants. Fixed: (1, HIGH) after `resumeAfterRestart`, a second restart before the next multiple
+of `k` resumed at the same number and reused AEAD nonces; the result is now rounded up to a multiple of `k`, so the
+first message after a restart is checkpointed; (2, MED) `needsCheckpoint(0)` and `resumeAfterRestart` with `k` or
+`f` zero were asserts (a `% 0`, or a resume with no margin, in ReleaseFast); (3, MED) `deriveKey` with more than
+8160 bytes of output reached a std assert; (4, MED) `encodePartialIv` of a value above `max_partial_iv` wrote past its
+buffer. Each has a `sweep:` test that fails without the fix. Delta mutation of the changed lines: 10 of 10 killed.
+
 ## What is deliberately not done
 
 - **Glue to the sibling `coap` message type** (extracting Class E options, building the outer message): left to
@@ -414,6 +428,8 @@ material.
 ## Backlog / deferred
 
 - *BOUNCED (waits-external):* **Group OSCORE** (draft-ietf-core-oscore-groupcomm): multicast use; needs signature countersignatures. Large; fits §2. Moving draft, not an RFC yet as far as checked *(inferred)*; defer.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `protect` does not check `kid_context.len`** — a context over 255 bytes spends a sequence number and then fails in `OscoreOption.encode`.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `OscoreOption.decode` accepts trailing bytes when the `k` flag is clear** — they are ignored rather than refused.
 
 ## Roadmap
 
