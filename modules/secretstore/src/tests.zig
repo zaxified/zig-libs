@@ -316,6 +316,15 @@ test "get and delete: only the default collection is searched, with `session` as
         try testing.expect(std.mem.find(u8, sent, case.searched) != null);
         try testing.expect(std.mem.find(u8, sent, "SearchItems") != null);
         try testing.expect(std.mem.find(u8, sent, "org.freedesktop.Secret.Collection") != null);
+        // ReadAlias(s) is called once or twice, with the aliases in this order; SearchItems takes a{ss}
+        try testing.expect(std.mem.find(u8, sent, "\x08\x01g\x00\x01s\x00") != null);
+        try testing.expect(std.mem.find(u8, sent, "\x08\x01g\x00\x05a{ss}\x00") != null);
+        var k = try c.bodyOf(1);
+        try testing.expectEqualStrings("default", try k.string());
+        if (std.mem.eql(u8, case.default, "/")) {
+            k = try c.bodyOf(2);
+            try testing.expectEqualStrings("session", try k.string());
+        }
         if (case.session == null) try testing.expectEqual(@as(?usize, null), std.mem.find(u8, sent, "session"));
     }
     // no default and no session collection: nothing is found, and nothing is searched

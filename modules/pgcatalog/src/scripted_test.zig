@@ -565,13 +565,15 @@ test "listSequences: columns by position, owner, identity flag, a repeated owner
         &.{ "Odd Schema", "Odd Seq", "bigint", "10", "-5", "-9223372036854775808", "-1", "7", "t", null, null, null },
         &.{ "public", "customer_id_seq", "integer", "1", "1", "1", "2147483647", "1", "f", "a", "customer", "id" },
         &.{ "public", "customer_id_seq", "integer", "9", "9", "9", "9", "9", "t", "a", "other", "zz" },
+        &.{ "public", "other_seq", "bigint", "2", "2", "2", "2", "2", "f", null, null, null },
+        &.{ "sales", "customer_id_seq", "bigint", "3", "3", "3", "3", "3", "f", null, null, null },
         &.{ "sales", "item_id_seq", "smallint", "1", "1", "1", "32767", "1", "f", "i", "item", "id" },
     }) ++ result(12, &.{});
     try scripted(script, struct {
         fn run(c: *pg.conn.Conn, p: *Pipe, a: std.mem.Allocator) anyerror!void {
             const ss = try root.listSequences(c, a, "zzschema");
             try testing.expectEqual(@as(usize, 1), p.count("zzschema"));
-            try testing.expectEqual(@as(usize, 3), ss.len);
+            try testing.expectEqual(@as(usize, 5), ss.len);
             try testing.expectEqualStrings("Odd Schema", ss[0].schema);
             try testing.expectEqualStrings("Odd Seq", ss[0].name);
             try testing.expectEqualStrings("bigint", ss[0].data_type);
@@ -589,10 +591,18 @@ test "listSequences: columns by position, owner, identity flag, a repeated owner
             try testing.expectEqualStrings("customer", ss[1].owner.?.table);
             try testing.expectEqualStrings("id", ss[1].owner.?.column);
             try testing.expect(!ss[1].identity);
-            try testing.expectEqualStrings("smallint", ss[2].data_type);
-            try testing.expectEqual(@as(i64, 32767), ss[2].max);
-            try testing.expect(ss[2].identity);
-            try testing.expectEqualStrings("item", ss[2].owner.?.table);
+            // the same schema with another name, and the same name in another schema, are other sequences
+            try testing.expectEqualStrings("other_seq", ss[2].name);
+            try testing.expectEqualStrings("public", ss[2].schema);
+            try testing.expectEqual(@as(i64, 2), ss[2].start);
+            try testing.expect(ss[2].owner == null);
+            try testing.expectEqualStrings("sales", ss[3].schema);
+            try testing.expectEqualStrings("customer_id_seq", ss[3].name);
+            try testing.expectEqual(@as(i64, 3), ss[3].cache);
+            try testing.expectEqualStrings("smallint", ss[4].data_type);
+            try testing.expectEqual(@as(i64, 32767), ss[4].max);
+            try testing.expect(ss[4].identity);
+            try testing.expectEqualStrings("item", ss[4].owner.?.table);
             try testing.expectEqual(@as(usize, 0), (try root.listSequences(c, a, null)).len);
         }
     }.run);
