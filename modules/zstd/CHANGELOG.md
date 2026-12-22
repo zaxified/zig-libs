@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only (golden rows and corpus entries for the optimal parsers: LDM candidates over literal-only stretches and across block ends, btultra with offsets past 2^20, the 3-byte-hash candidate at a window edge, btultra2 one-literal pricing, an attached dictionary at btultra2).
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`open8_test.zig`, golden rows and recipe in `tools/`): option bounds, stable input, stream writers, sequence statistics, Huffman and FSE table writers, estimates with workers.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`codec_open_test.zig`, goldens and recipe in `tools/`): synthetic sequence stores compared with libzstd 1.5.7's `ZSTD_compressSuperBlock` and `ZSTD_deriveBlockSplits`, its static helper functions and parameter rows.
 - **2026-12-22** — **BEHAVIOURAL, not breaking:** `compressSequencesAndLiterals` refuses a literal section only above libzstd 1.5.7's fixed 128 KB limit (`HUF_BLOCKSIZE_MAX`, `zstd_compress.c:7536`); it was bounded by `max_block_size`, so a caller with a small `max_block_size` or window now gets a frame where it used to get `CannotProduceUncompressedBlock`. Measured on libzstd 1.5.7 and pinned in `frame_open_test.zig`.

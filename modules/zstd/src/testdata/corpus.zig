@@ -131,11 +131,15 @@ pub const cases = [_]Case{
     .{ .name = "two-symbols-16000-1", .len = 16000, .kind = .two_symbols, .seed = 1 }, // DUBT skips a repetitive match to its end - 8; sorting stops at the input end
     .{ .name = "skewed-16384-2", .len = 16384, .kind = .skewed, .seed = 2 }, // DUBT prices an offset as highbit(distance + 1)
     // ... and for the optimal parsers (levels 11-21):
-    .{ .name = "far-mix-5", .len = 1_400_000, .kind = .far_mix, .seed = 5, .only_levels = &.{16} }, // btopt's surcharge on offsets of 2^20 and up
+    .{ .name = "far-mix-5", .len = 1_400_000, .kind = .far_mix, .seed = 5, .only_levels = &.{ 16, 18 } }, // btopt's surcharge on offsets of 2^20 and up (btultra has none)
     .{ .name = "csv-200000-18", .len = 200000, .kind = .csv, .seed = 18, .only_levels = &.{16} }, // two repcodes of one length: the later is listed too, and the longest entry's offset is what an immediate encoding takes
     .{ .name = "two-symbols-100000-0", .len = 100000, .kind = .two_symbols, .seed = 0, .only_levels = &.{13} }, // a repcode exactly `targetLength` long does not end the search
     .{ .name = "mix-200000-33", .len = 200000, .kind = .mix, .seed = 33, .only_levels = &.{19} }, // btultra's "match + 1 literal" wins only when strictly cheaper than more literals
     .{ .name = "csv-200000-0", .len = 200000, .kind = .csv, .seed = 0, .only_levels = &.{16} }, // ... and than what the next position already holds
+    .{ .name = "csv-2500-28", .len = 2500, .kind = .csv, .seed = 28, .only_levels = &.{18} }, // param_cases: btultra's 3-byte-hash candidate at the window's low end
+    .{ .name = "words-140000-13", .len = 140000, .kind = .words, .seed = 13, .only_levels = &.{13} }, // param_cases: LDM candidates across a block end
+    .{ .name = "far-mix-70000-8", .len = 70000, .kind = .far_mix, .seed = 8, .only_levels = &.{20} }, // param_cases: btultra2, 4 KB blocks in a 2 KB window
+    .{ .name = "drift-41000-21", .len = 41000, .kind = .drift, .seed = 21, .only_levels = &.{15} }, // param_cases: LDM candidates over a stretch the parser prices as literals only
     .{ .name = "mix-200000-2", .len = 200000, .kind = .mix, .seed = 2, .only_levels = &.{16} }, // split estimate: literals of 63 bytes or fewer are priced raw
     .{ .name = "mix-200000-0", .len = 200000, .kind = .mix, .seed = 0, .only_levels = &.{13} }, // a split part's repcode is rewritten only where the two offset histories disagree
     .{ .name = "mix-70000-0", .len = 70000, .kind = .mix, .seed = 0, .only_levels = &.{15} }, // the post-splitter starts at a 128 KB window (windowLog 17)
@@ -189,6 +193,7 @@ pub const cases = [_]Case{
     .{ .name = "split-repeat", .len = 131072 + 1396, .kind = .laid_out, .seed = 6, .only_levels = &.{3} }, // seq_cases: literals costing exactly 8 bits under the previous table
     .{ .name = "superblock-repeat", .len = 131072 + 1500, .kind = .laid_out, .seed = 7, .only_levels = &.{3} }, // seq_cases: the previous table exactly as good as a new one
     .{ .name = "superblock-h12", .len = 19 * 5, .kind = .laid_out, .seed = 8, .only_levels = &.{3} }, // seq_cases: a table header exactly 12 bytes under the literals
+    .{ .name = "opt-litmax", .len = 131072, .kind = .laid_out, .seed = 9, .only_levels = &.{16} }, // btopt: a literal run of exactly 131 072 (the block size) is priced as one bit more than 131 071
 };
 
 /// Goldens with libzstd's advanced parameters (`zstd.Advanced`): corpus case
@@ -223,6 +228,10 @@ pub const param_cases = [_]ParamCase{
     .{ .case = "two-symbols-16384-0", .params = "strategy=7,windowLog=10,chainLog=6,targetLength=4,minMatch=4", .levels = &.{16} }, // ... and so does insertBt1
     .{ .case = "insertbt1-window", .params = "windowLog=10,targetLength=4", .levels = &.{13} }, // insertBt1's window is the target's
     .{ .case = "words-16384", .params = "enableLongDistanceMatching=1,windowLog=11,maxBlockSize=1500,ldmHashRateLog=1,ldmMinMatch=4", .levels = &.{1} }, // LDM with splits at almost every byte, 1.5 KB blocks and a 2 KB window: nine boundaries of ZSTD_ldm_generateSequences_internal
+    .{ .case = "drift-41000-21", .params = "enableLongDistanceMatching=1,ldmMinMatch=4,ldmHashRateLog=1", .levels = &.{15} }, // btopt: a position range with no solution (all literals) is stepped over, not searched again
+    .{ .case = "csv-2500-28", .params = "windowLog=10,targetLength=4", .levels = &.{18} }, // the 3-byte-hash candidate must lie in the window (match_low) and within 2^18
+    .{ .case = "words-140000-13", .params = "enableLongDistanceMatching=1,ldmHashLog=12,ldmMinMatch=8", .levels = &.{13} }, // the parser's position meets a candidate's end exactly, and passes it
+    .{ .case = "far-mix-70000-8", .params = "maxBlockSize=4096,windowLog=11", .levels = &.{20} }, // btultra2: with1literal beats the next position's literals only when strictly cheaper
     // the row match finder
     .{ .case = "words-16384", .params = "useRowMatchFinder=1", .levels = &.{ 4, 5, 6, 7, 8 } }, // rows in a 16 KB window
     .{ .case = "csv-600000", .params = "useRowMatchFinder=2", .levels = &.{ 5, 7, 8 } }, // the hash chain in a 2 MB one
@@ -2949,6 +2958,8 @@ pub const dict_cases_attach_opt = [_]DictCase{
     .{ .name = "attach-opt-self", .input = .{ .name = "", .len = 9000, .kind = .words, .seed = 30 }, .dict = "raw-words-9000-self", .path = .cdict, .levels = &.{ 11, 12 } },
     .{ .name = "attach-opt-self-force", .input = .{ .name = "", .len = 9000, .kind = .words, .seed = 30 }, .dict = "raw-words-9000-self", .path = .cdict, .params = "forceAttachDict=1", .levels = &.{ 13, 19 } },
     // attached with long-distance matching
+    // found by a seed search over inputs, parameters and dictionaries (original against mutant)
+    .{ .name = "attach-opt-search-words", .input = .{ .name = "", .len = 70000, .kind = .words, .seed = 37 }, .dict = "zd-words", .path = .load, .params = "forceAttachDict=1,chainLog=8,hashLog=10", .levels = &.{19} }, // the CDict's tree: candidates of equal length are listed too, a node's left end stops the walk
     .{ .name = "attach-opt-ldm", .input = in_csv_200000, .dict = "raw-csv-30000", .path = .load, .params = "forceAttachDict=1,enableLongDistanceMatching=1", .levels = &.{ 16, 19 } },
     // unknown sizes attach: streams
     .{ .name = "attach-opt-stream", .input = in_words_40000, .dict = "zd-words", .path = .cdict, .schedule = "c*,e0", .levels = attach_opt_levels },
@@ -3290,9 +3301,37 @@ fn laidOut(r: *Rng, out: []u8, layout: u64) void {
         6 => fromSequences(out, &(entropy_table_block ++ split_repeat_block), &(entropyTableLits() ++ split_repeat_lits.*)),
         7 => fromSequences(out, &(entropy_table_block ++ superblock_repeat_block), &(entropyTableLits() ++ superblock_repeat_lits.*)),
         8 => fromSequences(out, &superblock_h12_seqs, superblock_h12_lits),
+        // A literal run of exactly `ZSTD_BLOCKSIZE_MAX` (`opt-litmax`, btopt):
+        // 131 048 bytes in which no 3-byte string occurs twice (so no match
+        // of any minimum length is found), then 24 bytes copied from
+        // offset 130 048. At the copy the parser prices the literal path
+        // up to the last position of the block, whose literal run is
+        // 131 072 long -- a length with no code of its own, priced as one
+        // bit more than the longest that has one.
+        9 => {
+            uniq3_seen = .empty;
+            const tail = 24;
+            const body = out.len - tail;
+            for (out[0..body], 0..) |*b, i| {
+                while (true) {
+                    const c: u8 = @truncate(r.next());
+                    if (i >= 2) {
+                        const key = (@as(usize, out[i - 2]) << 16) | (@as(usize, out[i - 1]) << 8) | c;
+                        if (uniq3_seen.isSet(key)) continue;
+                        uniq3_seen.set(key);
+                    }
+                    b.* = c;
+                    break;
+                }
+            }
+            @memcpy(out[body..], out[1000..][0..tail]);
+        },
         else => unreachable,
     }
 }
+
+/// Scratch of layout 9: the 3-byte strings seen so far.
+var uniq3_seen: std.StaticBitSet(1 << 24) = .empty;
 
 /// The input of a replayed sequence list: each sequence's literals taken
 /// in turn from `lits`, then its match copied from `offset` back.

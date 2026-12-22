@@ -420,6 +420,7 @@ pub const rows = [_]Golden{
     .{ .case = "attach-opt-self", .level = 12, .checksum = false, .len = 20, .sha256 = "7fcdfeea695c04c92b5f35f7dbb4697950d854aad76dab8e9533e4b7b756e576" },
     .{ .case = "attach-opt-self-force", .level = 13, .checksum = false, .len = 20, .sha256 = "7fcdfeea695c04c92b5f35f7dbb4697950d854aad76dab8e9533e4b7b756e576" },
     .{ .case = "attach-opt-self-force", .level = 19, .checksum = false, .len = 20, .sha256 = "7fcdfeea695c04c92b5f35f7dbb4697950d854aad76dab8e9533e4b7b756e576" },
+    .{ .case = "attach-opt-search-words", .level = 19, .checksum = false, .len = 15195, .sha256 = "ee172a22932827bf130605a7e69caaeb86583a18601dbd88c0267f57105d4a93" },
     .{ .case = "attach-opt-ldm", .level = 16, .checksum = false, .len = 59777, .sha256 = "90f3e2613391325d0d23c1935ac966687848422322e76d84befa1b058cc88d7f" },
     .{ .case = "attach-opt-ldm", .level = 19, .checksum = false, .len = 59825, .sha256 = "07b823e0d5b11ab93e01501543c65203abe42026c15b858bf15400cf714ad101" },
     .{ .case = "attach-opt-stream", .level = 11, .checksum = false, .len = 7590, .sha256 = "6d818640190a8dcbe1e2c1f2dfeaa6734f9f2984b75803e969cfdb27499ea5a9" },
