@@ -13,6 +13,15 @@ them, drop the unused ones, renumber the rest, and the bias of each INDEX), for
 dropping unused font dicts and for the closure over seac. No code was copied;
 CFF and Type 2 charstrings follow Adobe's Technical Notes #5176 and #5177.
 
+fontTools 4.61.1 (MIT), Lib/fontTools/ttLib/woff2.py and sfnt.py, was read
+for the choices its WOFF 2.0 and WOFF writers make where the W3C texts leave
+them open: Brotli quality 11 in font mode, the glyf/loca transform applied by
+default and the hmtx one not, the shortest triplet and 255UInt16 forms, a
+box written only when it is not the points' own, tables untransformed when a
+glyph has cubic curves, head flag bit 11, the version from fontRevision, zlib
+level 6 per table and head stored as it is. No code was copied; the formats
+follow the W3C WOFF 1.0 and WOFF 2.0 Recommendations.
+
 fontTools (MIT) generated the expected files and the test fonts in
 src/testdata from fonts of our own (tools/make_fixtures.py: TrueType, a
 name-keyed and a CID-keyed CFF font with hand-written charstrings); none of

@@ -5,8 +5,13 @@
 //! advances equal, the file opened with its sums checked, CFF subsets
 //! CID-keyed (Adobe-Identity-0), and with `Options.cmap` the map read back
 //! equal to the source's characters of the kept glyphs, `name`, `OS/2` and
-//! `post` present. With `OTS_SANITIZE=<path of ots-sanitize>` each web font
-//! also goes through the sanitizer browsers use.
+//! `post` present. Each web font is also written as WOFF 2.0 and WOFF 1.0:
+//! fontTools opens both and draws every glyph as the font file's, its WOFF
+//! 2.0 decompressor gives back every table (glyf and loca as outlines, boxes
+//! and instructions), WOFF 1.0 every table byte for byte, and the sizes are
+//! printed beside fontTools' own WOFF 2.0 and WOFF of the same font file.
+//! With `OTS_SANITIZE=<path of ots-sanitize>` each web font, WOFF 2.0 and
+//! WOFF 1.0 also goes through the sanitizer browsers use.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build interop-fontsubset` runs it on
 //! the generated fixtures; fonts given after `--` are subset too, with a text
@@ -98,6 +103,12 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         );
         const base = try arena.print("{s}/{s}", .{ scratch, c.name });
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.font", .{base}), .data = out });
+        // the web font packed for a browser, beside the font file it holds
+        if (c.cmap) for ([_]fontsubset.Options.Flavor{ .woff2, .woff }) |flavor| {
+            const packed_font = try fontsubset.subset(gpa, &font, &set, .{ .cmap = true, .hinting = true, .flavor = flavor });
+            defer gpa.free(packed_font);
+            try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.{t}", .{ base, flavor }), .data = packed_font });
+        };
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.json", .{base}), .data = job });
         std.debug.print("{s}: {d} glyphs asked, {d} in the subset, {d} of {d} bytes\n", .{ c.name, set.glyphs().len, sub.glyph_count, out.len, bytes.len });
         try argv.append(arena, try arena.print("{s}.json", .{base}));
