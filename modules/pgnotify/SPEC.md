@@ -40,8 +40,8 @@ counted — `pg` drops the oldest notification when its queue is full, `notifica
 `epoch` show it at once (psycopg's unbounded capture buffer became a documented leak; none of
 the others reports a drop); idle ticks on the same session; channel names quoted as identifiers
 (`Mixed "Case"`); the whole run anchored against a live server including
-`pg_terminate_backend` and a rolled-back NOTIFY. · **Where we are behind:** the connection comes from a `Config` and not from a function per attempt,
-and a handler error always ends the session (→ Backlog items).
+`pg_terminate_backend` and a rolled-back NOTIFY. · **Where we are behind:** nothing from the survey is open: the connection can come from a function per attempt
+(`config_for_attempt`) and a handler error can leave the session up (`on_handler_error = .@"continue"`), both added 2026-12-22.
 
 ## What this module is, and what it is not
 
@@ -64,6 +64,22 @@ up from its own data.
   the session; after `reconnect_min`, doubled after each failure in a row up to `reconnect_max`,
   it connects again (a session that connected resets the pause). pgxlisten uses a fixed delay; a
   doubling one does not hammer a server that is restarting.
+- **A config per attempt** (`Options.config_for_attempt`, 2026-12-22; pgxlisten's `Connect`): a function
+  `(ctx, attempt) !pg.Config` called before each attempt, `attempt` counting from 0 over every attempt of `run`
+  (failed ones included). Library-first: the consumer supplies the credentials; the module never logs or caches
+  them. An error from it is a failed attempt (`.disconnected` with that error and an empty message, then the pause).
+  The returned config and its slices must live until its session ends; the config given to `init` is then unused.
+  Null: the one config, as before.
+- **Handler errors** (`Options.on_handler_error`, 2026-12-22): `.reconnect` (the default; unchanged) ends the
+  session on an error from `.connected`, `.notification` or `.idle`; `.@"continue"` (pgxlisten's behaviour) keeps it
+  and reports the error as `Event.handler_error{err, during}` (the new fifth event; delivered only under
+  `.@"continue"`), so nothing is silent. The notification it failed on is not repeated and a failed catch-up in
+  `.connected` is not retried: the consumer sees both in the event. An error from `.handler_error` itself is ignored,
+  and `error.Canceled` still ends `run` under either policy. Whether a failed notification should cost a reconnect
+  pause and a full catch-up stays the consumer's choice by this option; no consumer has asked for a different default.
+- **A duplicate is possible** (documented, 2026-12-22): the session LISTENs before it signals `.connected`, so a
+  NOTIFY sent right after the `LISTEN`s ran is both in the catch-up read a consumer does in `.connected` and a
+  `.notification` that follows (pgxlisten's BacklogHandler says the same). Handling must be idempotent.
 - **Channel names are identifiers.** Each is quoted with the connection's own rules
   (`escapeIdentifier`, PQescapeIdentifier) for `LISTEN`, so `Mixed "Case"` works and a name is
   never SQL text.
@@ -82,7 +98,9 @@ External, live: `tools/interop.zig` against the pinned PostgreSQL 19 image — c
 order and sender PID of NOTIFYs from another session (including two in one transaction and one
 rolled back), `pg_terminate_backend` of the listener's backend followed by `.disconnected`,
 `.connected` and delivery again, a handler error ending the session, idle ticks with a working
-connection, and `stop` within a second. The unit tests cover what needs no server: the pause and
+connection, `stop` within a second, and (2026-12-22) a second listener whose `config_for_attempt` names each attempt in
+`application_name` (`cfg-attempt-0`, then `cfg-attempt-1` in `pg_stat_activity` after `pg_terminate_backend`) and which runs
+`.@"continue"`: a handler that fails once gives a `.handler_error`, no `.disconnected`, the same session and the next NOTIFY. The unit tests cover what needs no server: the pause and
 a server that cannot be reached.
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -91,7 +109,7 @@ a server that cannot be reached.
 
 - `scripts/modtest pgnotify` — the pause, repeated failed connects, stop before run.
 - `zig build interop-pgnotify` — the live oracle above, also `Listener.listen` / `unlisten` against the pinned server (2026-12-22): a channel added while running receives its NOTIFY, after `unlisten` a NOTIFY on it is no longer delivered (a marker on another channel behind it arrives alone), and after `pg_terminate_backend` the new session LISTENs on the changed set (the added channel delivers, the removed one does not).
-- The scripted-session tests (`src/session_test.zig`) run `Listener` over an in-memory `pg` transport: LISTEN per channel with quoting, events in order, server and login errors with their words, handler errors, idle ticks, stop, and the pauses (lower bounds from the SPEC; two upper bounds for the reset after a session and for the first pause).
+- The scripted-session tests (`src/session_test.zig`) run `Listener` over an in-memory `pg` transport: LISTEN per channel with quoting, events in order, server and login errors with their words, handler errors (both policies, the kind reported, an error from the report ignored), a config per attempt (the attempt numbers, a failing source, the `application_name` in the startup message), idle ticks, stop, and the pauses (lower bounds from the SPEC; two upper bounds for the reset after a session and for the first pause).
 - The card's `**Audit:**` line is the current review/mutation state.
 
 **Mutation 2026-12-16 (whole module, 54/60, 6 equivalent).** One mutant per condition and operator class over `Listener.run`, `pause`, `session`, `listenSql`, `nextDelay` and `copy`. The run found two defects, both fixed in the same change (CHANGELOG): the first reconnect pause was twice `reconnect_min` (the doubling ran before the first pause), and after an idle tick the wait was a full `poll`, so ticks came every `poll` when `idle_interval` was shorter. The tests that kill the mutants of the pause and idle logic measure time (lower bounds from the SPEC, a few generous upper bounds). The 6 equivalents are one-nanosecond or one-millisecond-floor differences and a skipped early return that the loop condition repeats. The cancellation arm of `pause` (`catch return` on `error.Canceled`) has no mutant: the in-memory dialer cannot cancel a sleep.
@@ -131,15 +149,13 @@ a server that cannot be reached.
   pgxlisten fixes its map before `Listen`): `Listener.listen(channel)` / `unlisten(channel)`
   from any task, queued and executed by `run` on its session between waits (so `poll` bounds the
   latency), remembered for the next session. Effort M; scripted-session and live tests.
-- **A connect function per attempt** (pgxlisten `Connect func(ctx)`): `Options.config_for_attempt`
-  (or a `*const fn () pg.Config`), so a password that rotates, a token with a lifetime or a
-  failover host list is fresh at each reconnect; today `run` reuses the one `*const pg.Config`.
-  Effort S.
-- **A handler-error policy** (pgxlisten logs a handler error and listens on; here it ends the
-  session, which reconnects and signals `.connected`): `Options.on_handler_error = .reconnect
-  (default) | .continue`, `.continue` reporting the error as a new event (or counting it) so
-  nothing is silent. Decide with a consumer whether a failed `.notification` should cost a
-  reconnect pause and a full catch-up. Effort S.
-- **Document the duplicate** (pgxlisten's BacklogHandler comment): the module LISTENs first and
+- ~~**A connect function per attempt**~~ (pgxlisten `Connect func(ctx)`) — done 2026-12-22: `Options.config_for_attempt`
+  (`ConfigSource{ctx, call}`; `call(ctx, attempt) !pg.Config`), so a password that rotates, a token with a lifetime or a
+  failover host list is fresh at each reconnect; null keeps the one `*const pg.Config` of `init`.
+- ~~**A handler-error policy**~~ (pgxlisten logs a handler error and listens on) — done 2026-12-22:
+  `Options.on_handler_error = .reconnect` (default, unchanged) `| .@"continue"`, the latter reporting the error as
+  `Event.handler_error`. (`continue` is a keyword, so the tag is spelled `.@"continue"`.) Which default is right is left
+  to a consumer's request; the default did not change.
+- ~~**Document the duplicate**~~ (pgxlisten's BacklogHandler comment) — done 2026-12-22: the module LISTENs first and
   signals `.connected` afterwards, so a notification may arrive both in the catch-up read and as
-  an event; say so in README and `Event.connected`'s doc comment. Effort XS (docs).
+  an event; said in the README, in `Event.connected`'s doc comment and in the module doc.

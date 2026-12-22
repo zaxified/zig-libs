@@ -30,7 +30,17 @@
 //!
 //! An error returned by the handler from `.connected`, `.notification` or
 //! `.idle` ends the session as a connection failure does (and is reported
-//! by `.disconnected`); one from `.disconnected` is ignored.
+//! by `.disconnected`); one from `.disconnected` is ignored. With
+//! `Options.on_handler_error = .@"continue"` (pgxlisten's way) the session goes
+//! on instead and the error is reported as a `.handler_error` event.
+//!
+//! `.connected` is sent after the `LISTEN`s ran, and a NOTIFY that arrives
+//! between them and the consumer's catch-up read comes twice: in what the
+//! catch-up read returns and as a `.notification`. The handler must be
+//! prepared for the duplicate (idempotent, or keyed by what the payload names).
+//!
+//! `Options.config_for_attempt` yields a fresh `pg.Config` at each attempt (a
+//! rotated password, a token with a lifetime, the next host of a failover list).
 //!
 //! Everything an event points to (the connection, the notification, the
 //! failure's message) is valid only during that handler call: copy what
@@ -67,6 +77,33 @@ pub const Options = struct {
     /// The longest one wait lasts before `stop` is looked at again: how late
     /// `run` may return after `stop`.
     poll: Duration = .fromMilliseconds(250),
+    /// What a failed handler call does (see `HandlerErrorPolicy`). The default is the
+    /// behaviour since the first release: the session ends.
+    on_handler_error: HandlerErrorPolicy = .reconnect,
+    /// A function that yields the `pg.Config` of each attempt to connect; null: the `*const pg.Config`
+    /// `Listener.init` was given, every time.
+    config_for_attempt: ?ConfigSource = null,
+};
+
+/// What the listener does when the handler returns an error from `.connected`, `.notification` or
+/// `.idle`.
+pub const HandlerErrorPolicy = enum {
+    /// The session ends with `.disconnected`, and after the pause the listener connects, LISTENs and
+    /// signals `.connected` again (the consumer catches up). The default.
+    reconnect,
+    /// The session stays up; the error is reported as `.handler_error`, and nothing is silent. The
+    /// notification (or the catch-up after `.connected`) the handler failed on is not repeated. An
+    /// `error.Canceled` still ends `run`: a cancellation is never swallowed.
+    @"continue",
+};
+
+/// A function that yields the `pg.Config` for one attempt to connect (pgxlisten's `Connect`).
+pub const ConfigSource = struct {
+    ctx: ?*anyopaque = null,
+    /// `attempt` counts the attempts since `run` started, from 0 (failed ones included). The config, and
+    /// whatever its slices point to, must stay valid until the session it served has ended. An error
+    /// counts as a failed attempt: `.disconnected` carries it (with an empty message) and the pause follows.
+    call: *const fn (ctx: ?*anyopaque, attempt: usize) anyerror!pg.Config,
 };
 
 pub const Failure = struct {
@@ -76,11 +113,29 @@ pub const Failure = struct {
     message: []const u8,
 };
 
+/// The events whose handler call may fail.
+pub const Kind = enum { connected, notification, idle };
+
+/// A failed handler call under `HandlerErrorPolicy.@"continue"`.
+pub const HandlerError = struct {
+    err: anyerror,
+    /// The event the handler failed on.
+    during: Kind,
+};
+
 pub const Event = union(enum) {
+    /// The connection is up and LISTENs on every channel. Notifications sent while no session listened
+    /// are lost: catch up here. **A notification may arrive twice:** the `LISTEN`s ran before this event,
+    /// so one sent just after them is both in what a catch-up read returns and delivered as a
+    /// `.notification` that follows (pgxlisten's backlog handler has the same property). Make the
+    /// handling idempotent.
     connected: *Conn,
     notification: *const pg.conn.Notification,
     idle: *Conn,
     disconnected: Failure,
+    /// Only with `Options.on_handler_error = .@"continue"`: the handler returned an error from
+    /// `during` and the session went on. An error from this event itself is ignored.
+    handler_error: HandlerError,
 };
 
 pub const Handler = struct {
@@ -96,6 +151,8 @@ pub const Listener = struct {
     handler: Handler,
     stopping: std.atomic.Value(bool) = .init(false),
     up: std.atomic.Value(bool) = .init(false),
+    /// Attempts to connect made by `run` (`ConfigSource.call`'s argument); touched by `run` only.
+    attempts: usize = 0,
     /// Sessions that connected, the first included.
     /// `usize`: 32-bit targets (mips32) have no 64-bit atomics.
     sessions: std.atomic.Value(usize) = .init(0),
@@ -279,7 +336,14 @@ pub const Listener = struct {
 
     fn session(l: *Listener, msg_buf: []u8, msg: *[]const u8) !void {
         var diag: pg.conn.Diagnostic = .{};
-        const c = pg.conn.connect(l.gpa, l.io, l.cfg, &diag) catch |e| {
+        const attempt = l.attempts;
+        l.attempts +%= 1;
+        var fresh: pg.Config = undefined;
+        const cfg: *const pg.Config = if (l.opts.config_for_attempt) |src| blk: {
+            fresh = try src.call(src.ctx, attempt);
+            break :blk &fresh;
+        } else l.cfg;
+        const c = pg.conn.connect(l.gpa, l.io, cfg, &diag) catch |e| {
             msg.* = copy(msg_buf, diag.message());
             return e;
         };
@@ -315,7 +379,7 @@ pub const Listener = struct {
         l.up.store(true, .release);
         defer l.up.store(false, .release);
         _ = l.sessions.fetchAdd(1, .acq_rel);
-        try l.handler.call(l.handler.ctx, .{ .connected = c });
+        try l.deliver(.{ .connected = c });
 
         var last_idle = std.Io.Clock.awake.now(l.io);
         while (!l.stopping.load(.acquire)) {
@@ -326,7 +390,7 @@ pub const Listener = struct {
             if (l.opts.idle_interval) |every| {
                 var since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 if (since.nanoseconds >= every.nanoseconds) {
-                    try l.handler.call(l.handler.ctx, .{ .idle = c });
+                    try l.deliver(.{ .idle = c });
                     last_idle = std.Io.Clock.awake.now(l.io);
                     since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 }
@@ -338,8 +402,22 @@ pub const Listener = struct {
             var n = (try c.waitNotification(wait)) orelse continue;
             defer n.deinit(c.gpa);
             l.countDropped(c, &dropped_seen);
-            try l.handler.call(l.handler.ctx, .{ .notification = &n });
+            try l.deliver(.{ .notification = &n });
         }
+    }
+
+    /// One handler call for `.connected`, `.notification` or `.idle`, with the error policy applied.
+    fn deliver(l: *Listener, ev: Event) !void {
+        l.handler.call(l.handler.ctx, ev) catch |e| {
+            if (e == error.Canceled or l.opts.on_handler_error == .reconnect) return e;
+            const during: Kind = switch (ev) {
+                .connected => .connected,
+                .notification => .notification,
+                .idle => .idle,
+                else => unreachable,
+            };
+            l.handler.call(l.handler.ctx, .{ .handler_error = .{ .err = e, .during = during } }) catch {};
+        };
     }
 };
 
