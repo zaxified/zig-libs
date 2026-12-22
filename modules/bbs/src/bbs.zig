@@ -134,8 +134,9 @@ pub const Proof = struct {
     /// `3 * 48 + 4 * 32 = 272` octets with nothing undisclosed.
     pub const floor_bytes = 3 * G1.compressed_bytes + 4 * Fr.encoded_bytes;
 
+    /// Saturates: a count no buffer can hold gives `maxInt(usize)`.
     pub fn encodedLen(undisclosed_count: usize) usize {
-        return floor_bytes + undisclosed_count * Fr.encoded_bytes;
+        return floor_bytes +| undisclosed_count *| Fr.encoded_bytes;
     }
 
     pub fn deinit(self: Proof, allocator: std.mem.Allocator) void {
@@ -208,9 +209,9 @@ pub const Proof = struct {
 
 /// How many random scalars `proofGen` takes for `undisclosed_count`
 /// undisclosed messages: `5 + U` (draft-12 §3.6.3 — `r1, r2, e~, r1~, r3~`
-/// and one `m~_j` per undisclosed message).
+/// and one `m~_j` per undisclosed message). Saturates at `maxInt(usize)`.
 pub fn randomScalarCount(undisclosed_count: usize) usize {
-    return 5 + undisclosed_count;
+    return 5 +| undisclosed_count;
 }
 
 fn fromBytesNonzeroScalar(bytes: [Fr.encoded_bytes]u8) BbsError!Fr {
@@ -577,6 +578,11 @@ pub fn Scheme(comptime Suite: type) type {
             // Fail-closed on malformed signature bytes (draft §3.6.2 steps 1-2's
             // "return INVALID" — a boolean `false` at this Interface layer).
             const sig = Signature.fromBytes(signature) catch return false;
+            // `octets_to_pubkey` (draft §4.2.4.6) refuses the identity, and so does
+            // `PublicKey.fromBytes`; a `PublicKey` built from a point or from a
+            // zero secret key can still hold it. Under that key `A = [1/e]B`
+            // satisfies the equation below for any messages.
+            if (pk.point.infinity) return false;
 
             const message_scalars = try Suite.messagesToScalars(allocator, messages);
             defer allocator.free(message_scalars);
@@ -643,8 +649,11 @@ pub fn Scheme(comptime Suite: type) type {
         /// against draft-12 §8.4.5 and Appendix D.2.2 — see `kat_test.zig`.
         ///
         /// `signature` (its `A` and `e` link presentations) comes in by pointer;
-        /// `random_scalars` is the caller's, who wipes it afterwards. The body
-        /// runs one frame down and the stack it dirtied (the blinding scalars,
+        /// `random_scalars` is consumed: once the arguments are accepted it is
+        /// zeroed before the call returns, on the error paths too, and a zero
+        /// scalar is refused (`error.RandomScalarCountMismatch`). One draw
+        /// therefore serves one proof: two proofs from the same scalars reveal
+        /// the signature and the undisclosed messages. The body runs one frame down and the stack it dirtied (the blinding scalars,
         /// `r3`, the undisclosed messages' scalars) is zeroed after it; the
         /// heap scratch goes through a `wipealloc.WipingAllocator`, only the returned
         /// proof is allocated from `allocator` itself (`burn.zig`).
@@ -656,7 +665,7 @@ pub fn Scheme(comptime Suite: type) type {
             ph: []const u8,
             messages: []const []const u8,
             disclosed_indexes: []const usize,
-            random_scalars: []const Fr,
+            random_scalars: []Fr,
         ) BbsError![]u8 {
             return burn.run(burn.proof_burn, BbsError![]u8, proofGenBody, .{ allocator, pk, signature, header, ph, messages, disclosed_indexes, random_scalars });
         }
@@ -669,7 +678,7 @@ pub fn Scheme(comptime Suite: type) type {
             ph: []const u8,
             messages: []const []const u8,
             disclosed_indexes: []const usize,
-            random_scalars: []const Fr,
+            random_scalars: []Fr,
         ) BbsError![]u8 {
             var wipe: wipealloc.WipingAllocator = .{ .child = out_allocator };
             const allocator = wipe.allocator();
@@ -693,6 +702,18 @@ pub fn Scheme(comptime Suite: type) type {
             // the right count for the actual undisclosed set — surfaced as the
             // same count-mismatch error.
             if (undisclosed.len != undisclosed_count) return error.RandomScalarCountMismatch;
+            // A zero among the scalars is no valid draw (probability ~2^-255
+            // each) and hides nothing: `r1 = 0` makes `Abar` the identity,
+            // `r2 = 0` makes `D` the identity and `r3` undefined, and a zero
+            // `e~`, `r1~`, `r3~` or `m~_j` leaves its response a known multiple
+            // of the secret. It is also what a second use of a consumed slice
+            // finds. One branch over all of them, not one per scalar: the
+            // volatile cell keeps the compiler from leaving the loop early.
+            var any_zero: u8 = 0;
+            const seen: *volatile u8 = &any_zero;
+            for (random_scalars) |r| seen.* |= @intFromBool(r.isZero());
+            if (seen.* != 0) return error.RandomScalarCountMismatch;
+            defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(random_scalars));
 
             // -- ProofInit (draft-12 §3.7.1) --
             const r1 = random_scalars[0];
@@ -701,12 +722,7 @@ pub fn Scheme(comptime Suite: type) type {
             const r1_tilde = random_scalars[3];
             const r3_tilde = random_scalars[4];
             const m_tilde = random_scalars[5..];
-            // `r2 == 0` is not a valid random-scalar draw (probability ~2^-255
-            // from either blessed source) and would make `D` the identity and
-            // `r3 = r2^-1` undefined; `r1 == 0` would make `Abar` the identity.
-            // Both are refused as malformed `random_scalars` rather than UB.
-            const r3 = r2.inv() catch return error.RandomScalarCountMismatch;
-            if (r1.isZero()) return error.RandomScalarCountMismatch;
+            const r3 = r2.inv() catch return error.RandomScalarCountMismatch; // nonzero: checked above
 
             // Every multiplication below involves a secret (the signature, the
             // undisclosed messages folded into `B`, or a blinding scalar), so all
@@ -792,6 +808,7 @@ pub fn Scheme(comptime Suite: type) type {
                 else => return false,
             };
             defer parsed.deinit(allocator);
+            if (pk.point.infinity) return false; // see `verify`
 
             const r_count = disclosed_indexes.len;
             const u_count = parsed.m_hat.len;
@@ -1017,7 +1034,7 @@ test "proofGen REJECTS a duplicate disclosed index instead of silently under-cou
     var one_bytes = @as([32]u8, @splat(0));
     one_bytes[31] = 1;
     const one = try Fr.fromBytes(one_bytes);
-    const random_scalars = @as([6]Fr, @splat(one)); // 5 + formula's undisclosed_count(1)
+    var random_scalars = @as([6]Fr, @splat(one)); // 5 + formula's undisclosed_count(1)
     try testing.expectError(error.RandomScalarCountMismatch, proofGen(
         testing.allocator,
         pk,
@@ -1073,7 +1090,7 @@ test "Signature/Proof decoders refuse the identity and a point outside G1" {
     bad_sig[0..G1.compressed_bytes].* = g1_order3_compressed;
     try testing.expectError(error.InvalidSignatureEncoding, Signature.fromBytes(bad_sig));
 
-    const random_scalars = cs.mockedRandomScalars(7, "decoder refusals");
+    var random_scalars = cs.mockedRandomScalars(7, "decoder refusals");
     const proof = try proofGen(testing.allocator, kp.pk, &sig, "h", "", &messages, &.{0}, &random_scalars);
     defer testing.allocator.free(proof);
     (try Proof.fromBytes(testing.allocator, proof)).deinit(testing.allocator);
@@ -1092,7 +1109,7 @@ test "proofGen refuses index == L and too MANY random scalars" {
     const kp = try testKeyPair();
     const messages = [_][]const u8{ "a", "b", "c" };
     const sig = try sign(testing.allocator, &kp.sk, kp.pk, "", &messages);
-    const eight = cs.mockedRandomScalars(8, "too many");
+    var eight = cs.mockedRandomScalars(8, "too many");
     try testing.expectError(error.DisclosedIndexOutOfRange, proofGen(testing.allocator, kp.pk, &sig, "", "", &messages, &.{3}, eight[0..7]));
     try testing.expectError(error.RandomScalarCountMismatch, proofGen(testing.allocator, kp.pk, &sig, "", "", &messages, &.{0}, &eight));
 }
@@ -1106,20 +1123,88 @@ test "proofGen refuses a zero r1 or r2 instead of emitting an identity Abar/Bbar
     const messages = [_][]const u8{ "a", "b", "c" };
     const sig = try sign(testing.allocator, &kp.sk, kp.pk, "", &messages);
     var rs = cs.mockedRandomScalars(7, "zero blinding");
+    const drawn = rs;
     const ok = try proofGen(testing.allocator, kp.pk, &sig, "", "", &messages, &.{0}, &rs);
     testing.allocator.free(ok);
     for ([_]usize{ 0, 1 }) |k| {
-        var bad = rs;
+        var bad = drawn;
         bad[k] = Fr.zero;
         try testing.expectError(error.RandomScalarCountMismatch, proofGen(testing.allocator, kp.pk, &sig, "", "", &messages, &.{0}, &bad));
     }
+}
+
+test "sweep: proofGen refuses a zero scalar at every position" {
+    const kp = try testKeyPair();
+    const messages = [_][]const u8{ "a", "b", "c" };
+    const sig = try sign(testing.allocator, &kp.sk, kp.pk, "", &messages);
+    const drawn = cs.mockedRandomScalars(7, "zero anywhere");
+    for (0..drawn.len) |k| {
+        var bad = drawn;
+        bad[k] = Fr.zero;
+        try testing.expectError(error.RandomScalarCountMismatch, proofGen(testing.allocator, kp.pk, &sig, "", "", &messages, &.{0}, &bad));
+        // Refused before use: the other scalars are untouched.
+        for (bad, drawn, 0..) |b, d, i| if (i != k) try testing.expect(b.eql(d));
+    }
+}
+
+test "sweep: proofGen consumes its random scalars, so a second proof cannot reuse them" {
+    const kp = try testKeyPair();
+    const messages = [_][]const u8{ "a", "b", "c" };
+    const sig = try sign(testing.allocator, &kp.sk, kp.pk, "", &messages);
+    var rs = cs.mockedRandomScalars(7, "one use");
+    const proof = try proofGen(testing.allocator, kp.pk, &sig, "", "nonce 1", &messages, &.{0}, &rs);
+    defer testing.allocator.free(proof);
+    try testing.expect(try proofVerify(testing.allocator, kp.pk, proof, "", "nonce 1", &.{"a"}, &.{0}));
+    for (rs) |r| try testing.expect(r.isZero());
+    try testing.expectError(error.RandomScalarCountMismatch, proofGen(testing.allocator, kp.pk, &sig, "", "nonce 2", &messages, &.{0}, &rs));
+
+    // A failure after the scalars were taken leaves none of them behind either.
+    var failed: usize = 0;
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        const fresh = cs.mockedRandomScalars(7, "one use, out of memory");
+        var again = fresh;
+        if (proofGen(fa.allocator(), kp.pk, &sig, "", "", &messages, &.{0}, &again)) |p| {
+            testing.allocator.free(p);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            if (again[0].isZero()) failed += 1 else for (again, fresh) |a, f| try testing.expect(a.eql(f));
+        }
+    }
+    try testing.expect(failed > 0);
+}
+
+test "sweep: verify and proofVerify refuse the identity as a public key" {
+    // A zero secret key is an in-process value `fromBytes` accepts; its public
+    // key is the identity, which no decoder lets through.
+    const zero_sk = try testSecretKey(@splat(0));
+    const id_pk = keys.skToPk(&zero_sk);
+    try testing.expect(id_pk.point.infinity);
+    const messages = [_][]const u8{ "a", "b", "c" };
+    // An honest signature under that key satisfies the pairing equation.
+    const sig = try sign(testing.allocator, &zero_sk, id_pk, "", &messages);
+    try testing.expect(!try verify(testing.allocator, id_pk, sig, "", &messages));
+    var rs = cs.mockedRandomScalars(7, "identity key");
+    const proof = try proofGen(testing.allocator, id_pk, &sig, "", "", &messages, &.{0}, &rs);
+    defer testing.allocator.free(proof);
+    try testing.expect(!try proofVerify(testing.allocator, id_pk, proof, "", "", &.{"a"}, &.{0}));
+}
+
+test "sweep: the length helpers saturate instead of overflowing" {
+    const max = std.math.maxInt(usize);
+    try testing.expectEqual(@as(usize, max), Proof.encodedLen(max));
+    try testing.expectEqual(@as(usize, max), randomScalarCount(max));
+    try testing.expectEqual(@as(usize, 336), Proof.encodedLen(2));
+    try testing.expectEqual(@as(usize, 7), randomScalarCount(2));
 }
 
 test "proofVerify refuses more messages than indexes, index == L, a duplicate index, and a proof over a forged signature" {
     const kp = try testKeyPair();
     const messages = [_][]const u8{ "a", "b", "c" };
     const sig = try sign(testing.allocator, &kp.sk, kp.pk, "", &messages);
-    const random_scalars = cs.mockedRandomScalars(7, "verify refusals");
+    var random_scalars = cs.mockedRandomScalars(7, "verify refusals");
     const proof = try proofGen(testing.allocator, kp.pk, &sig, "", "", &messages, &.{0}, &random_scalars);
     defer testing.allocator.free(proof);
     try testing.expect(try proofVerify(testing.allocator, kp.pk, proof, "", "", &.{"a"}, &.{0}));
@@ -1137,6 +1222,7 @@ test "proofVerify refuses more messages than indexes, index == L, a duplicate in
     e = e.add(Fr.one);
     forged[G1.compressed_bytes..].* = e.toBytes();
     try testing.expect(!try verify(testing.allocator, kp.pk, forged, "", &messages));
+    random_scalars = cs.mockedRandomScalars(7, "verify refusals");
     const forged_proof = try proofGen(testing.allocator, kp.pk, &forged, "", "", &messages, &.{0}, &random_scalars);
     defer testing.allocator.free(forged_proof);
     try testing.expect(!try proofVerify(testing.allocator, kp.pk, forged_proof, "", "", &.{"a"}, &.{0}));
@@ -1192,7 +1278,7 @@ test "RNG seam: calculateRandomScalars really draws entropy, and round-trips thr
     const sig = try sign(testing.allocator, &sk, pk, "header", &messages);
     try testing.expect(try verify(testing.allocator, pk, sig, "header", &messages));
 
-    const random_scalars = testRandomScalars(5, io);
+    var random_scalars = testRandomScalars(5, io);
     const proof = try proofGen(
         testing.allocator,
         pk,
@@ -1244,14 +1330,14 @@ const Fixtures = struct {
         const one = [_][]const u8{"only message"};
         self.sig = sign(testing.allocator, &sk, pk, "header", &one) catch unreachable;
 
-        const rs0 = cs.mockedRandomScalars(5, "corpus");
+        var rs0 = cs.mockedRandomScalars(5, "corpus");
         const p0 = proofGen(testing.allocator, pk, &self.sig, "header", "", &one, &.{0}, &rs0) catch unreachable;
         defer testing.allocator.free(p0);
         @memcpy(&self.proof_u0, p0);
 
         const three = [_][]const u8{ "m0", "m1", "m2" };
         const sig3 = sign(testing.allocator, &sk, pk, "header", &three) catch unreachable;
-        const rs2 = cs.mockedRandomScalars(7, "corpus");
+        var rs2 = cs.mockedRandomScalars(7, "corpus");
         const p2 = proofGen(testing.allocator, pk, &sig3, "header", "", &three, &.{0}, &rs2) catch unreachable;
         defer testing.allocator.free(p2);
         @memcpy(&self.proof_u2, p2);
@@ -1955,7 +2041,7 @@ test "Proof.fromBytes refuses a zero m^ and a zero c, as it does a zero e^/r1^/r
     const kp = try testKeyPair();
     const messages = [_][]const u8{ "a", "b", "c" };
     const sig = try sign(testing.allocator, &kp.sk, kp.pk, "h", &messages);
-    const random_scalars = cs.mockedRandomScalars(7, "zero scalar refusals");
+    var random_scalars = cs.mockedRandomScalars(7, "zero scalar refusals");
     const proof = try proofGen(testing.allocator, kp.pk, &sig, "h", "", &messages, &.{0}, &random_scalars);
     defer testing.allocator.free(proof);
     (try Proof.fromBytes(testing.allocator, proof)).deinit(testing.allocator);

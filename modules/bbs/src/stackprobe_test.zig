@@ -345,7 +345,7 @@ fn apiSign(out: *[sig_len]u8, a: std.mem.Allocator, sk: *const keys.SecretKey, p
 fn apiRandomScalars(out: *[n_rs]Fr, io: std.Io) void {
     cs.calculateRandomScalars(out, io);
 }
-fn apiProofGen(a: std.mem.Allocator, pk: keys.PublicKey, sig: *const [sig_len]u8, header: []const u8, ph: []const u8, msgs: []const []const u8, disclosed: []const usize, rs: []const Fr) []u8 {
+fn apiProofGen(a: std.mem.Allocator, pk: keys.PublicKey, sig: *const [sig_len]u8, header: []const u8, ph: []const u8, msgs: []const []const u8, disclosed: []const usize, rs: []Fr) []u8 {
     return Scheme.proofGen(a, pk, sig, header, ph, msgs, disclosed, rs) catch unreachable;
 }
 
@@ -363,6 +363,8 @@ const probe_ph = "bbs-probe-ph";
 const disclosed_idx = [_]usize{ 0, 2 };
 var cur_sig: [sig_len]u8 = undefined;
 var cur_rs: [n_rs]Fr = undefined;
+/// What `proofGen` is handed: it zeroes the slice, and `cur_rs` stays the needle.
+var work_rs: [n_rs]Fr = undefined;
 var cur_seed: [1024]u8 = undefined;
 var seed_pos: usize = 0;
 var sk_sink: keys.SecretKey = undefined;
@@ -413,7 +415,8 @@ noinline fn callRandomScalars() void {
     std.mem.doNotOptimizeAway(&rs_sink);
 }
 noinline fn callProofGen() void {
-    proof_sink = apiProofGen(arena.allocator(), cur_pk, &cur_sig, probe_header, probe_ph, &cur_slices, &disclosed_idx, &cur_rs);
+    @memcpy(&work_rs, &cur_rs);
+    proof_sink = apiProofGen(arena.allocator(), cur_pk, &cur_sig, probe_header, probe_ph, &cur_slices, &disclosed_idx, &work_rs);
     std.mem.doNotOptimizeAway(&proof_sink);
 }
 

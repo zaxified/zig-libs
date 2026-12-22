@@ -67,8 +67,7 @@ const ok = try bbs.verify(allocator, pk, sig, header, messages);     // §3.5.2
 // Selective disclosure: reveal only `disclosed_indexes`, hide the rest.
 var rs: [5 + u]bbs.ciphersuite.Fr = undefined;                       // bbs.randomScalarCount(u)
 bbs.ciphersuite.calculateRandomScalars(&rs, io);
-defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(rs[0..]));
-const proof = try bbs.proofGen(allocator, pk, &sig, header, ph, messages, disclosed_indexes, &rs);
+const proof = try bbs.proofGen(allocator, pk, &sig, header, ph, messages, disclosed_indexes, &rs); // consumes rs
 defer allocator.free(proof);
 const proof_ok = try bbs.proofVerify(allocator, pk, proof, header, ph, disclosed_messages, disclosed_indexes);
 ```
@@ -94,18 +93,23 @@ A signature or proof made under one suite does not verify under the other.
 ## Randomness
 
 `proofGen` needs fresh entropy for its blinding scalars, but takes
-`random_scalars: []const Fr` as an explicit parameter rather than
+`random_scalars: []Fr` as an explicit parameter rather than
 reading `std.Io`/internal entropy directly — see `root.zig`'s
 "Randomness" section for the full rationale. Two sources:
 
 ```zig
 // Real entropy (production):
 var random_scalars: [5 + u]bbs.ciphersuite.Fr = undefined;
-bbs.ciphersuite.calculateRandomScalars(&random_scalars, io); // fills the array; wipe it after proofGen
+bbs.ciphersuite.calculateRandomScalars(&random_scalars, io); // fills the array; proofGen zeroes it
 
 // Deterministic mock RNG (KAT reproducibility, draft §7.1):
-const random_scalars = bbs.ciphersuite.mockedRandomScalars(5 + u, seed);
+var random_scalars = bbs.ciphersuite.mockedRandomScalars(5 + u, seed);
 ```
+
+`proofGen` consumes the array: it is zeroed once the arguments are accepted,
+and an array with a zero in it is refused (`error.RandomScalarCountMismatch`),
+so every proof needs its own draw. Two proofs from one draw would reveal the
+signature and the undisclosed messages.
 
 ## Secrets and the stack
 
@@ -116,8 +120,9 @@ secret travels through a return slot or an argument copy. Their bodies run one
 frame down and the stack they dirtied is zeroed after them; the heap scratch
 that held message scalars is wiped before it is freed (`src/burn.zig`).
 `src/stackprobe_test.zig` (ReleaseFast) scans the dead stack and a heap arena
-for every secret the entry points handle. What stays with the caller: the
-`random_scalars` array, the messages and its own copy of the key.
+for every secret the entry points handle. What stays with the caller: a
+`random_scalars` array that `proofGen` refused, the messages and its own copy
+of the key.
 
 ## Import graph
 
