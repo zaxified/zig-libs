@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Microsoft SEAL 4.4.5, BFV part (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-06 (349/373, 24 eq) · src c42ab852a194d88f
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (363/387, 24 eq) · src 970bb9ee814d0a6b
 
 **Hardening:** fuzz 2026-11-21 (200,000-run budget per harness clean, BFV_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (component counts and RNS basis shapes are errors, mixed-size add/sub defined; LOW in Backlog)
 
@@ -341,6 +341,8 @@ Read: `Params`/`validate`, `Bfv` (`init`, key generation, `encrypt`, `decrypt`, 
 Galois element and residue ranges, and ciphertexts of two parameter sets are different types. Fixed: the multiplies and
 `applyGalois` dropped the third component of an unrelinearized product in ReleaseFast; `add`/`sub` could do the same;
 `relinearize` asserted three; `rns.Basis` asserted its slice lengths and overflowed for a prime product past `u128`.
+
+**Delta mutation 2026-12-22 (the sweep's checks):** 14 mutants, 14 killed, 0 open: the component checks of the multiplies and `applyGalois`, the widening in `add`/`sub`, the two-component `relinearize`, the `rns.Basis` checks. Two survived the first run (the zeroing of a widened component and the `relinearize` shortcut, both invisible while components past `len` happen to be zero); a test with other values there killed them.
 
 ## Backlog / deferred
 
