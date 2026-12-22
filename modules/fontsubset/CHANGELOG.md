@@ -18,8 +18,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   damaged variation table is `Malformed` at `parse`. A consumer that embedded nothing for such a
   font (pdfwrite) now gets the default instance. The web font's ligature carets whose device
   table is dropped are written in format 1 instead of format 3 without a device (OTS refused
-  those). Checked against fontTools 4.61.1 on ten variable fonts at seven locations each
-  (SPEC § Anchoring).
+  those). Checked against fontTools 4.61.1 on ten variable fonts and a fixture, at five or
+  seven locations each (SPEC § Anchoring).
 - **2026-12-22** — **ADDITIVE; BEHAVIOURAL, not breaking, for the web font:** a web font
   (`Options.cmap` or a WOFF flavor) now keeps the font's `GSUB`, `GPOS` and `GDEF` subset as
   fontTools' subsetter does with its default options: its default feature list (`liga`, `kern`,
