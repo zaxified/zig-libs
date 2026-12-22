@@ -6,7 +6,7 @@
 
 **Scope:** core — libqrencode 4.1.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-12-11 (508/542, 34 eq) · src 7ca4728b1a7c4013
+**Audit:** review 2026-09-11 · mutation 2026-12-22 (532/568, 36 eq) · src 17bc8f5c2266cc53
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QR_FUZZ) · ct n/a — QR encoding (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; four out-of-bounds or overflow paths from caller values fixed)
 
@@ -299,3 +299,6 @@ overflowed `u32` for a large `scale`; on a 32-bit target the bit count of a text
 picked a small version and wrote the text past its buffer (the counts saturate now; tested on the private
 functions, a 64-bit host cannot reach it through the API). No `assert` or `unreachable` is left on a
 caller's value.
+
+**Delta mutation 2026-12-22:** 26 mutants over the changed lines, 24 killed, 2 equivalent (`header +% 0`
+is `header`; with a 64-bit `usize` the `extra +|` in `encode` cannot reach the end of the range).

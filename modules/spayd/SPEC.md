@@ -6,7 +6,7 @@
 
 **Scope:** core — ČBA's SPAYD 1.0 page and cz-qr-platba (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (412/416, 4 eq) · src 0db1851bb4500b5f
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (413/418, 5 eq) · src b7b021c46eeef630
 
 **Hardening:** fuzz 2026-12-19 (1,000,000-run driver verdict clean, SPAYD_FUZZ `spayd-both-ways`: a descriptor is refused or reads, writes and reads back the same) · ct n/a — the text is printed on an invoice · panic 2026-12-22 (every pub entry point read; one overflow on a crafted invoice amount fixed)
 
@@ -267,3 +267,6 @@ repeated keys and too many custom keys; `write` checks everything before the fir
 amount whose whole part times the scale fits 64 bits and the sum with the decimals does not
 (`184467440737095516.99`) panicked; it is `AmountTooLarge`. The `catch unreachable` around the date and
 `FXA` numbers follow `checkDigits` over a length the integer type holds.
+
+**Delta mutation 2026-12-22:** 2 mutants over the changed lines, 1 killed, 1 equivalent (`decimalFits`
+reads only `magnitude / 10^places`, which the fraction does not change).

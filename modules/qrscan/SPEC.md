@@ -6,7 +6,7 @@
 
 **Scope:** mvp — zxing-cpp 3.1.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-04 · mutation 2026-12-14 (479/533, 54 eq) · src 8b32346425c2719c
+**Audit:** review 2026-09-04 · mutation 2026-12-22 (495/557, 62 eq) · src 79f3dcbd65875314
 
 **Hardening:** fuzz 2026-12-14 (25,000 runs each of scan, damaged and roundtrip, 5,000 each of tilted and noisy, clean, QRSCAN_FUZZ) · ct n/a — QR decoding (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; three walks a crafted image made quadratic are bounded)
 
@@ -577,3 +577,8 @@ bars: 4096 by 4096 per row); `alignmentRun` walked its four outer runs to the im
 
 The `@alignCast` in `carveRuns` is internal: the padding is computed from the address and `scratchSize`
 reserves it.
+
+**Delta mutation 2026-12-22:** 24 mutants over the changed lines, 16 killed, 8 equivalent: six dropped
+returns after a capped column walk (an exceeded run is over `3 * row_unit`, or `9 * row_unit` for the centre,
+so `consider` refuses the candidate anyway) and two after a capped light run in `alignmentRun` (the run is over
+`1.5 * module`, which the last check refuses).
