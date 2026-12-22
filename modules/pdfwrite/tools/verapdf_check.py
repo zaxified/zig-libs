@@ -19,6 +19,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import png_cases
+
 example, font, icc, verapdf = sys.argv[1:5]
 failed = []
 
@@ -221,5 +224,64 @@ with tempfile.TemporaryDirectory() as tmp:
     claim("a round cap reaches 5 points beyond the end of a line of width 10 (inked at 3, not at 7)",
           near(round_in, (0, 0, 0)) and near(round_out, (255, 255, 255)), (round_in, round_out))
     claim("a projecting square cap does too (inked at 3 beyond, white at 8)", near(square_in, (0, 0, 0)) and near(square_out, (255, 255, 255)), (square_in, square_out))
+
+    # ── PNG input (`Document.addPng`) ────────────────────────────────────────
+    # Every colour type and depth, written by png_cases.py from the PNG specification (and five files
+    # by Pillow, when it is installed, with Pillow's own reading as the expectation). The example draws
+    # them on page 3, each in a 100 point square of a grid; poppler's pixels at the middle of each
+    # source pixel must be the source's, over the white of the page (16 bits are reduced to 8).
+    cases = png_cases.cases() + png_cases.pillow_cases()
+    paths = []
+    for k, (name, data_png, _) in enumerate(cases):
+        paths.append(os.path.join(tmp, "case%02d.png" % k))
+        open(paths[-1], "wb").write(data_png)
+    print("PNG cases:", len(cases), "(%d by Pillow)" % len(png_cases.pillow_cases()))
+    pillow = [png_cases.pillow_reads(d, e) for _, d, e in cases]
+    claim("the generated PNGs are read by Pillow as the expectation says (8 bits and less: Pillow cuts 16 bits to the high byte, and ignores the key of a 2 bit grey)",
+          all(r in (True, None) for (n, _, _), r in zip(cases, pillow) if n != "grey2 key" and not n.endswith("16")),
+          [n for (n, _, _), r in zip(cases, pillow) if r is False and n != "grey2 key" and not n.endswith("16")])
+    pngdocs = {}
+    for lv, flavour in (("b", "3b"), ("u", "3u"), ("a", "3a")):
+        pngdocs[lv] = os.path.join(tmp, "png_%s.pdf" % lv)
+        subprocess.run([example, font, pngdocs[lv], icc, lv, "no", "png"] + paths, check=True)
+        compliant(pngdocs[lv], flavour, flavour)
+    compliant(pngdocs["a"], "ua1", "ua")
+    pd = open(pngdocs["b"], "rb").read()
+    claim("the PNGs are image objects: 8 bits a channel, DeviceGray or DeviceRGB, soft masks where there is alpha",
+          pd.count(b"/Subtype /Image") >= len(cases) and b"/BitsPerComponent 16" not in pd and b"/SMask " in pd and b"/DeviceGray" in pd)
+    code, out, err = run("qpdf", "--check", "--warning-exit-0", pngdocs["a"])
+    claim("qpdf finds no error in the PNG file", code == 0 and "WARNING" not in out + err, out + err)
+
+    def page_pixels(path, page):
+        r = subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), "-r", "72", path], capture_output=True)
+        body = r.stdout
+        m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", body)
+        if r.returncode != 0 or not m:
+            return None
+        w, h = int(m.group(1)), int(m.group(2))
+        pix = body[m.end():]
+        return lambda x, y: tuple(pix[(y * w + x) * 3:(y * w + x) * 3 + 3])
+
+    shown = page_pixels(pngdocs["b"], 3)
+    claim("pdftoppm renders the PNG page", shown is not None)
+
+    def cell_ok(k, exp, shown=shown, tol=4):
+        side = 100 / len(exp)
+        for j, row in enumerate(exp):
+            for i, px in enumerate(row):
+                got = shown(int(10 + (k % 5) * 110 + (i + 0.5) * side), int(50 + (k // 5) * 110 + (j + 0.5) * side))
+                if not near(got, png_cases.over_white(px), tol):
+                    return (i, j, got, png_cases.over_white(px))
+        return None
+
+    if shown:
+        for k, (name, _, exp) in enumerate(cases):
+            bad = cell_ok(k, exp)
+            claim("pixels of %s are the source's (cell %d, over white)" % (name, k), bad is None, bad)
+        # the oracle must be able to say no: one cell against another's expectation
+        claim("negative control: cell 8 (palette) does not match cell 5's pixels", cell_ok(8, cases[5][2]) is not None)
+        claim("negative control: the grey2 cell does not match grey4's pixels", cell_ok(1, cases[2][2]) is not None)
+    # a bit depth veraPDF knows to be none
+    rejected("an image of 3 bits a component", patched(tmp, pd, "bpc", b"/BitsPerComponent 8", b"/BitsPerComponent 3", pd.count(b"/BitsPerComponent 8")), "3b")
 
 sys.exit(1 if failed else 0)

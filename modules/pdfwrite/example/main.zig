@@ -3,7 +3,7 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font out.pdf [srgb.icc [b|u|a [raw [features]]]]]
+//!     example [font out.pdf [srgb.icc [b|u|a [raw [features | png file.png...]]]]]
 //!
 //! The font is TrueType or CFF (OpenType `.otf`, or the first face of a collection).
 //! Without arguments it draws the parts that need no font and checks them.
@@ -14,7 +14,8 @@
 //! PDF/UA-1: headings, a table, figures with alternative texts, a link,
 //! artifacts for the decoration; a fifth argument `raw` leaves the contents
 //! uncompressed; a sixth, `features`, adds a third page with page labels, opacity and blend modes, round
-//! caps and joins, and links to a page and to names). `tools/verapdf_check.py` asks veraPDF.
+//! caps and joins, and links to a page and to names; `png` adds a page with the PNG files that follow,
+//! each in a 100 point square of a grid, for the pixel claims of `tools/png_check.py`). `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
 const pdfwrite = @import("pdfwrite");
@@ -44,8 +45,17 @@ pub fn main(init: std.process.Init) !void {
     const level: pdfwrite.Conformance = if (args.next()) |l| std.meta.stringToEnum(pdfwrite.Conformance, l) orelse return error.Usage else .b;
     // a fifth argument, `raw`, leaves the contents uncompressed (for the tools' negative controls)
     const raw = if (args.next()) |a| std.mem.eql(u8, a, "raw") else false;
-    const features = if (args.next()) |a| std.mem.eql(u8, a, "features") else false;
-    try invoice(gpa, &w.interface, font, icc, level, raw, features);
+    const mode = args.next();
+    const features = if (mode) |a| std.mem.eql(u8, a, "features") else false;
+    var pngs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (pngs.items) |b| gpa.free(b);
+        pngs.deinit(gpa);
+    }
+    if (mode) |a| if (std.mem.eql(u8, a, "png")) while (args.next()) |path| {
+        try pngs.append(gpa, try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(64 << 20)));
+    };
+    try invoice(gpa, &w.interface, font, icc, level, raw, features, pngs.items);
 }
 
 /// What the invoice says, as data for a machine (the caller's business; this is
@@ -211,7 +221,28 @@ fn featuresPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void 
     try page.end();
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool, features: bool) !void {
+/// A page with PNG files, each at the grid cell of its number (5 a row, 100 points a cell, a
+/// 10 point margin), drawn 100 points wide.
+fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []const []u8) !void {
+    var page = try doc.addPage(.a4);
+    defer page.deinit();
+    try open(&page, on, .sect, .{});
+    try open(&page, on, .p, .{});
+    try page.text(.{ .font = font, .size = 10 }, 50, 30, "PNG pictures");
+    try close(&page, on);
+    for (pngs, 0..) |bytes, k| {
+        const id = try doc.addPng(bytes);
+        const x: f64 = @floatFromInt(10 + (k % 5) * 110);
+        const y: f64 = @floatFromInt(50 + (k / 5) * 110);
+        try open(&page, on, .figure, .{ .alt = "A test picture" });
+        try page.image(id, .{ .x = x, .y = y, .w = 100, .h = 100 });
+        try close(&page, on);
+    }
+    try close(&page, on);
+    try page.end();
+}
+
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool, features: bool, pngs: []const []u8) !void {
     const on = icc != null and level == .a;
     var doc: pdfwrite.Document = try .init(gpa, w, .{
         .tagged = on,
@@ -322,6 +353,7 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
         try page.end();
     }
     if (features) try featuresPage(&doc, font, on);
+    if (pngs.len > 0) try pngPage(&doc, font, on, pngs);
     if (icc != null) try doc.attach(.{
         .name = "factur-x.xml",
         .data = invoice_xml,

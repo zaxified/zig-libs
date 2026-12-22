@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — ADDITIVE: `Document.addPng(bytes)` takes a PNG file: grey, RGB, palette, grey with alpha and RGBA, at 1, 2, 4, 8
+  and 16 bits (16 is reduced to 8, palettes expanded), chunk CRCs and the zlib Adler-32 checked, all five filters;
+  alpha and `tRNS` become the soft mask, as for `addImage`. It is decoded and written again, not passed through
+  (SPEC, Design decisions). Interlaced (Adam7) and animated files, an unknown critical chunk, bad CRCs or chunk
+  order, data of a size the header does not give (a decompression bomb) and more than `png_max_side` (16384)
+  pixels a side or `png_max_pixels` (2^24) in all are refused with the existing `BadImage`: no new `Error`
+  member, so nothing breaks. New: `pngInfo(bytes)` (size, depth and colour type of the header), `PngInfo`,
+  `PngColor`, `png_max_side`, `png_max_pixels`. Output of earlier calls is byte for byte what it was. The example
+  takes `png file.png...` (a page of pictures); `tools/verapdf_check.py` draws 25 PNGs (every colour type and
+  depth, 5 written by Pillow), compares poppler's pixels with the source and asks veraPDF for PDF/A-3b, 3u, 3a and
+  PDF/UA-1.
 - **2026-12-22** — BREAKING (a new `Error` member, for an exhaustive `switch`) but otherwise ADDITIVE: stroke caps, joins and the miter
   limit (`Stroke.cap`, `.join`, `.miter_limit`: `J`, `j`, `M`, written only when they differ from the PDF default, and
   undone after the stroke; a limit below 1 is `BadNumber`); page labels (`Document.setPageLabel`, a `/PageLabels` number

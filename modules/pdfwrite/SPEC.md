@@ -47,7 +47,7 @@ README read states it for another library: *inferred*); **PDF/A-3 with attached 
 PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's README lists validated PDF/A and PDF/UA exports, printpdf a
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
-no alpha or luminosity masks, no tiling patterns or sweep gradients, no PNG input (libharu, gopdf, pdfkit, printpdf),
+no alpha or luminosity masks, no tiling patterns or sweep gradients,
 no kerning (gopdf, fpdf2, pdfkit), no annotations beyond links, no colour fonts, no PDF/A-1 and -2 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
@@ -96,6 +96,32 @@ kerning, reading or changing PDF files, encryption, forms, PDF/A-1 and -2 (see B
   light lines between the modules of a bar code.
 - **Alpha** becomes a soft mask; a picture that is opaque after all gets none. JPEG goes in as it
   is, grey or three channels of 8 bits; CMYK is refused, since viewers disagree on its inversion.
+- **PNG input (2026-12-22): decoded and written again, not passed through.** `Document.addPng` reads the chunks
+  (IHDR, PLTE, tRNS, IDAT, IEND; the CRC of every chunk is checked, `std.hash.Crc32`), inflates the IDAT run
+  (`std.compress.flate`, zlib container, the Adler-32 checked too), undoes the five filters (W3C PNG 3rd edition,
+  section 9) and writes the picture as an 8 bit DeviceGray or DeviceRGB image, with a soft mask for alpha,
+  exactly the objects `addImage` writes. **Why not pass the IDAT data through** (`/FlateDecode`, `/Predictor 15`,
+  `/Colors`, `/BitsPerComponent`)? It works only when the PNG has no alpha, no `tRNS` and no palette (a palette
+  would be an `/Indexed` space, and the `tRNS` of a palette or a colour key is a mask the PDF cannot take from the
+  data); with alpha the pixels must be taken apart anyway; and a pass-through would carry the producer's
+  compressor choices into the file, where re-encoding gives the bytes this module's one compressor gives (same
+  bytes for the same calls, whatever tool wrote the PNG). It also lets one code path serve every colour type and
+  depth, and a refusal happens before anything is written. Cost: the picture is inflated and deflated again
+  (time, and a larger file for a PNG that was compressed harder). **16 bits are reduced to 8** (rounded:
+  `(v*255+32767)/65535`): PDF allows 16 bits a component, but a viewer shows 8, and the PDF/A-3 profile and
+  every viewer already take 8; the bits below are lost. Sub-byte greys are scaled (`v*255/(2^depth-1)`); a
+  palette is expanded; `tRNS` (a grey or RGB key, or the alpha of palette entries) and the alpha channel
+  become the soft mask, which is left out when everything is opaque, as for `addImage`. Gamma, `iCCP`, `sRGB`,
+  `cHRM` and the other ancillary chunks are read for their CRC and **ignored**: the picture is drawn as
+  DeviceGray/DeviceRGB, as a JPEG is. **Refused** (`BadImage`, no new error): a bad signature, chunk, CRC or
+  chunk order (PLTE and tRNS before the first IDAT, the IDAT chunks in one run, nothing behind IEND), an unknown
+  critical chunk, interlacing (Adam7), animation (`acTL`, `fcTL`, `fdAT`: the whole file is refused, not shown as
+  its default image), a palette entry or index that does not exist, an invalid depth for the colour type, data
+  that is not exactly `height * (1 + ceil(width * channels * depth / 8))` bytes inflated (the buffer is allocated
+  to that size and read to its end plus one byte, so a decompression bomb costs that and no more), bytes after
+  the zlib stream, a wrong Adler-32, and **more than 16384 pixels on a side or 2^24 pixels in all**
+  (`png_max_side`, `png_max_pixels`; the most one call holds is 128 MiB inflated for a 4096 by 4096 picture at 16
+  bits RGBA, besides the 8 bit planes). `pngInfo` gives the header's size, depth and colour type without decoding.
 - **Strings for people** are ASCII literals when they can be, else UTF-16 with its mark.
 - **A bookmark's level** that skips some counts as one down: the tree has no holes.
 - **An empty document** gets one empty A4 page: viewers reject a document without pages.
@@ -263,7 +289,7 @@ from the commit before this feature).
 
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
-their size (`BadImage`), a JPEG be baseline or progressive; a font is refused for `fontsubset`'s
+their size (`BadImage`), a JPEG be baseline or progressive, a PNG be one of the kinds above, whole and non-interlaced; a font is refused for `fontsubset`'s
 reasons (a variable font, CFF2 outlines: `VariableFont`, `CffOutlines`). Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
 refuses for its arguments leaves the document as it was. After an error from the writer or
 the allocator, or of `finish`, the document can only be released. `popClip` without `pushClip` is
@@ -328,7 +354,9 @@ truncation, numbers, refusals (the document stays as it was), equal bytes for eq
 out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up among them, the document read back; a third
 of the documents are tagged, with tag and artifact calls among the rest: every painting operator is inside
 exactly one marked-content sequence, none nested, and the MCIDs of each page are the kids the structure tree
-and the parent tree hold for it. `src/tagged_tests.zig`: the content, structure tree and parent tree written
+and the parent tree hold for it. `src/png_tests.zig`: a PNG encoder written from the specification makes every colour type at every depth,
+alpha, `tRNS`, all five filters, split IDAT, and the chunk, CRC, truncation, size, bomb, order and limit refusals.
+`src/tagged_tests.zig`: the content, structure tree and parent tree written
 out by hand (ISO 32000-1 14.7-14.8), every refusal of tagging, the placement rules of lists and tables, links,
 a page given up, the levels in the XMP, the refusals of `init`, unmapped text, allocation failures.
 
@@ -422,9 +450,8 @@ meets soonest):
   2026-12-22 (see "Strokes, page labels, opacity and internal links"). Left out: **alpha and luminosity masks**
   (krilla; gopdf `SetTransparency`, printpdf), still only an image's alpha is expressed (soft mask). Effort M.
 - ~~**Internal links and named destinations**~~ — done 2026-12-22 (same section).
-- **PNG input:** callers decode PNG themselves and pass pixels (libharu, gopdf, pdfkit with indexed and alpha PNGs,
-  printpdf, fpdf2 via Pillow have it). A decoder of chunks, `IDAT` through `std.compress.flate`, unfiltering, palette,
-  alpha split into the soft mask; interlaced files refused. Effort M; pure Zig, no dependency.
+- ~~**PNG input**~~ — done 2026-12-22 (see Design decisions, "PNG input"). Left out: interlaced (Adam7) and animated
+  files (refused), 16 bits a channel in the PDF (reduced to 8), gamma and colour profiles of the file (ignored).
 - ~~**Stroke caps, joins and the miter limit** (`J`, `j`, `M`)~~ — done 2026-12-22 (same section).
 - **Tiling patterns** (`PatternType 1`; krilla, printpdf; pdfkit lists them as coming) and the sweep gradient (krilla);
   today "Not done" under shadings. Effort M.
