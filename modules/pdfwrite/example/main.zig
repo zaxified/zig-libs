@@ -3,7 +3,7 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font out.pdf [srgb.icc [b|u|a [raw [features | png file.png...]]]]]
+//!     example [font out.pdf [srgb.icc [b|u|a [raw [features | patterns | png file.png...]]]]]
 //!
 //! The font is TrueType or CFF (OpenType `.otf`, or the first face of a collection).
 //! Without arguments it draws the parts that need no font and checks them.
@@ -15,7 +15,9 @@
 //! artifacts for the decoration; a fifth argument `raw` leaves the contents
 //! uncompressed; a sixth, `features`, adds a third page with page labels, opacity and blend modes, round
 //! caps and joins, and links to a page and to names; `png` adds a page with the PNG files that follow,
-//! each in a 100 point square of a grid, for the pixel claims of `tools/png_check.py`). `tools/verapdf_check.py` asks veraPDF.
+//! each in a 100 point square of a grid, for the pixel claims of `tools/png_check.py`; `patterns` adds a page of
+//! tiling patterns: a checker, cells with gaps, a turned one, one holding an image, one a gradient, one an opacity,
+//! for the pixel claims of `tools/verapdf_check.py`). `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
 const pdfwrite = @import("pdfwrite");
@@ -47,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
     const raw = if (args.next()) |a| std.mem.eql(u8, a, "raw") else false;
     const mode = args.next();
     const features = if (mode) |a| std.mem.eql(u8, a, "features") else false;
+    const patterns = if (mode) |a| std.mem.eql(u8, a, "patterns") else false;
     var pngs: std.ArrayList([]u8) = .empty;
     defer {
         for (pngs.items) |b| gpa.free(b);
@@ -55,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     if (mode) |a| if (std.mem.eql(u8, a, "png")) while (args.next()) |path| {
         try pngs.append(gpa, try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(64 << 20)));
     };
-    try invoice(gpa, &w.interface, font, icc, level, raw, features, pngs.items);
+    try invoice(gpa, &w.interface, font, icc, level, raw, features, patterns, pngs.items);
 }
 
 /// What the invoice says, as data for a machine (the caller's business; this is
@@ -221,6 +224,78 @@ fn featuresPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void 
     try page.end();
 }
 
+/// A page of tiling patterns. The numbers are the ones `tools/verapdf_check.py` samples with poppler:
+/// a 20 point checker (red upper left, blue lower right of each cell) at (40, 100); a 10 point green
+/// square every 30 points, shifted by 5, at (200, 100); the checker turned a quarter at (370, 490); a
+/// cell holding a 2 by 2 picture at (40, 300), one holding a gradient at (200, 300), one holding
+/// a half see-through red at (370, 300).
+fn patternsPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void {
+    var page = try doc.addPage(.a4);
+    defer page.deinit();
+    try open(&page, on, .sect, .{});
+    try open(&page, on, .p, .{});
+    try page.text(.{ .font = font, .size = 10 }, 50, 60, "Tiling patterns");
+    try close(&page, on);
+
+    const red: pdfwrite.Color = .{ .r = 255 };
+    const blue: pdfwrite.Color = .{ .b = 255 };
+    // the checker's cell: 20 by 20, a red square in the upper left corner, a blue one in the lower right
+    var checker = try doc.beginPattern(.{ .width = 20, .height = 20 });
+    defer checker.deinit();
+    try checker.page.fillRects(&.{.{ .x = 0, .y = 0, .w = 10, .h = 10 }}, red);
+    try checker.page.fillRects(&.{.{ .x = 10, .y = 10, .w = 10, .h = 10 }}, blue);
+    const check_id = try checker.finish();
+
+    var dots = try doc.beginPattern(.{ .width = 10, .height = 10, .x_step = 30, .y_step = 30, .matrix = .{ .e = 5, .f = 5 } });
+    defer dots.deinit();
+    try dots.page.fillRect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .g = 150 });
+    const dots_id = try dots.finish();
+
+    // the same cell, turned a quarter: (x, y) goes to (-y, x)
+    var turned = try doc.beginPattern(.{ .width = 20, .height = 20, .matrix = .{ .a = 0, .b = 1, .c = -1, .d = 0 } });
+    defer turned.deinit();
+    try turned.page.fillRect(.{ .x = 0, .y = 0, .w = 10, .h = 10 }, red);
+    try turned.page.fillRect(.{ .x = 10, .y = 10, .w = 10, .h = 10 }, blue);
+    const turned_id = try turned.finish();
+
+    const picture = try doc.addImage(.{ .width = 2, .height = 2, .pixels = .{ .rgb = &.{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128 } } });
+    var with_image = try doc.beginPattern(.{ .width = 20, .height = 20 });
+    defer with_image.deinit();
+    try with_image.page.image(picture, .{ .x = 0, .y = 0, .w = 20, .h = 20 });
+    const image_id = try with_image.finish();
+
+    const fade = try doc.addAxialShading(.{ .x0 = 0, .y0 = 0, .x1 = 20, .y1 = 0, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } } });
+    var with_gradient = try doc.beginPattern(.{ .width = 20, .height = 20 });
+    defer with_gradient.deinit();
+    try with_gradient.page.fillShading(.{ .x = 0, .y = 0, .w = 20, .h = 20 }, fade);
+    const gradient_id = try with_gradient.finish();
+
+    var see_through = try doc.beginPattern(.{ .width = 20, .height = 20 });
+    defer see_through.deinit();
+    try see_through.page.pushGraphicsState(.{ .fill = 0.5 });
+    try see_through.page.fillRect(.{ .x = 0, .y = 0, .w = 20, .h = 20 }, red);
+    const see_id = try see_through.finish();
+
+    try open(&page, on, .figure, .{ .alt = "Six rectangles filled with repeating patterns" });
+    try page.fillPattern(.{ .x = 40, .y = 100, .w = 100, .h = 60 }, check_id);
+    try page.fillPattern(.{ .x = 200, .y = 100, .w = 150, .h = 150 }, dots_id);
+    try page.fillPattern(.{ .x = 370, .y = 490, .w = 100, .h = 100 }, turned_id);
+    try page.fillPattern(.{ .x = 40, .y = 300, .w = 100, .h = 100 }, image_id);
+    try page.fillPattern(.{ .x = 200, .y = 300, .w = 100, .h = 100 }, gradient_id);
+    try page.pushClip(.{ .x = 370, .y = 300, .w = 100, .h = 100 });
+    try page.path(&.{
+        .{ .move = .{ .x = 370, .y = 300 } },
+        .{ .line = .{ .x = 470, .y = 300 } },
+        .{ .line = .{ .x = 470, .y = 400 } },
+        .{ .line = .{ .x = 370, .y = 400 } },
+        .close,
+    }, .{ .pattern = see_id, .stroke = .{ .width = 2, .color = .gray(100) } });
+    try page.popClip();
+    try close(&page, on);
+    try close(&page, on); // the Sect
+    try page.end();
+}
+
 /// A page with PNG files, each at the grid cell of its number (5 a row, 100 points a cell, a
 /// 10 point margin), drawn 100 points wide.
 fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []const []u8) !void {
@@ -242,7 +317,7 @@ fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []con
     try page.end();
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool, features: bool, pngs: []const []u8) !void {
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool, features: bool, patterns: bool, pngs: []const []u8) !void {
     const on = icc != null and level == .a;
     var doc: pdfwrite.Document = try .init(gpa, w, .{
         .tagged = on,
@@ -353,6 +428,7 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
         try page.end();
     }
     if (features) try featuresPage(&doc, font, on);
+    if (patterns) try patternsPage(&doc, font, on);
     if (pngs.len > 0) try pngPage(&doc, font, on, pngs);
     if (icc != null) try doc.attach(.{
         .name = "factur-x.xml",

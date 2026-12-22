@@ -27,7 +27,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -279,7 +279,22 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
     for (1..f.offsets.len) |id| {
         if (f.offsets[id] == 0) continue; // the number of a page given up
         const o = f.object(id);
-        if (std.mem.find(u8, o, "/Length ") != null) gpa.free(try f.stream(gpa, id));
+        if (std.mem.find(u8, o, "/Length ") != null) {
+            const stream = try f.stream(gpa, id);
+            defer gpa.free(stream);
+            // a pattern's cell keeps its q and Q balanced as a page does, and has no marked content
+            if (std.mem.find(u8, o, "/PatternType 1") != null) {
+                var depth: i32 = 0;
+                var toks = std.mem.tokenizeAny(u8, stream, " \n");
+                while (toks.next()) |t| {
+                    if (std.mem.eql(u8, t, "q")) depth += 1;
+                    if (std.mem.eql(u8, t, "Q")) depth -= 1;
+                    if (depth < 0) return error.StateNotBalanced;
+                    if (std.mem.eql(u8, t, "BDC") or std.mem.eql(u8, t, "BMC")) return error.MarkedContentInACell;
+                }
+                if (depth != 0) return error.StateNotBalanced;
+            }
+        }
         // "n 0 R": the object must be there
         var rest = o;
         while (std.mem.find(u8, rest, " 0 R")) |at| : (rest = rest[at + 4 ..]) {
@@ -387,7 +402,7 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
 }
 
 fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, shading: *?pdf.ShadingId, buf: []u8) !void {
-    switch (src.index(17)) {
+    switch (src.index(18)) {
         0, 1 => {
             try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
             mark(.text);
@@ -464,6 +479,48 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
             if (src.index(2) == 0) try p.artifactOpen(@fromBackingInt(@intCast(src.index(5)))) else try p.artifactClose();
             mark(.artifact);
         },
+        17 => {
+            // a tiling pattern: mostly sensible geometry, now and then a number at its limit
+            const geo = struct {
+                fn of(sr: anytype) f64 {
+                    return if (sr.index(10) == 0) number(sr) else @floatFromInt(1 + sr.index(60));
+                }
+            }.of;
+            var t = try d.beginPattern(.{
+                .width = geo(src),
+                .height = geo(src),
+                .x_step = if (src.index(3) == 0) geo(src) else null,
+                .y_step = if (src.index(3) == 0) geo(src) else null,
+                .matrix = if (src.index(2) == 0) .{} else .{ .a = geo(src) / 8, .b = geo(src) / 8 - 3, .c = geo(src) / 8 - 3, .d = geo(src) / 8, .e = number(src), .f = number(src) },
+            });
+            defer t.deinit();
+            mark(.pattern);
+            const tp = &t.page;
+            for (0..src.index(6)) |_| (switch (src.index(9)) {
+                0 => tp.fillRect(rect(src), .{ .b = src.value(u8) }),
+                1 => tp.ellipse(rect(src), .{ .fill = .{ .r = src.value(u8) }, .stroke = if (src.index(2) == 0) .{} else null }),
+                2 => if (image.*) |im| tp.image(im, rect(src)) else {},
+                3 => tp.pushClip(rect(src)),
+                4 => tp.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf)), // BadPattern
+                5 => tp.link(rect(src), text(src, buf)), // BadPattern
+                6 => tp.tagOpen(.p, .{}), // BadPattern
+                7 => tp.pushGraphicsState(.{ .fill = @as(f64, @floatFromInt(src.index(11))) / 10 }),
+                else => tp.line(number(src), number(src), number(src), number(src), .{ .width = number(src) }),
+            }) catch |err| try refused(err);
+            const id = try t.finish();
+            if (src.index(10) == 0) {
+                // a colour and a pattern together: refused
+                try p.path(&.{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 5, .y = 5 } } }, .{ .fill = .black, .pattern = id });
+            } else if (src.index(2) == 0) {
+                try p.fillPattern(rect(src), id);
+                mark(.pattern_filled);
+            } else {
+                var segs: [3]pdf.Segment = .{ .{ .move = point(src) }, .{ .line = point(src) }, .{ .line = point(src) } };
+                if (src.index(8) == 0) segs[0] = .{ .line = point(src) };
+                try p.path(&segs, .{ .pattern = id, .stroke = if (src.index(2) == 0) .{ .width = number(src) } else null, .even_odd = src.index(2) == 0 });
+                mark(.pattern_filled);
+            }
+        },
         else => {
             const stops = [_]pdf.Stop{
                 .{ .offset = if (src.index(8) == 0) number(src) else 0, .color = .{ .r = src.value(u8) } },
@@ -488,7 +545,7 @@ fn point(src: anytype) pdf.Point {
 /// A call refused for its arguments leaves the document whole; go on.
 fn refused(err: anyerror) !void {
     switch (err) {
-        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip, error.BadPath, error.BadShading => mark(.call_refused),
+        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip, error.BadPath, error.BadShading, error.BadPattern => mark(.call_refused),
         error.Untagged, error.BadTag, error.MissingAlt, error.UnmappedText => {
             mark(.call_refused);
             mark(.untagged_refused);
