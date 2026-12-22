@@ -6,7 +6,7 @@
 
 **Scope:** mvp — google/distributed_point_functions and libfss (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (217/221, 4 eq) · src 658668f62749d310
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (217/221, 4 eq) · src 98b89f1dc7ff0e7e
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FSS_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (equal root seeds refused, evaluator ranges and buffer lengths are errors; LOW in Backlog)
 
@@ -578,6 +578,9 @@ its end; `Idpf.evalPrefix` with a level outside `1..n` read outside the key and 
 read). The checks stand at the public boundary, not in the per-leaf walk. The assertions left are comptime ones.
 
 **Delta mutation 2026-12-22 (the sweep's checks):** 20 mutants, 20 killed, 0 open: each seed refusal (`requireDistinctSeeds` and its three calls), each range and length check of the evaluators, one mutant per operand.
+
+**Source re-pin 2026-12-22 (no run, `658668f62749d310` → `98b89f1dc7ff0e7e`):** only a doc comment moved back
+to its declaration (`Key.fromBytesTagged`'s error set in `dpf.zig`); the ctgrind source digests follow it, counts unchanged.
 
 ## Backlog / deferred
 

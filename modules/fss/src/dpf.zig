@@ -59,7 +59,6 @@ const burn = @import("burn.zig");
 const Seed = prg_mod.Seed;
 const seed_len = prg_mod.seed_len;
 
-/// The one way `Key.fromBytesTagged` can fail.
 /// `genWithSeeds` of every construction refuses two equal root seeds.
 pub const GenError = error{
     /// Two root seeds that must be independent are byte-identical.
@@ -82,6 +81,7 @@ pub fn requireDistinctSeeds(s0: *const Seed, s1: *const Seed) GenError!void {
     if (equal) return error.SeedReuse;
 }
 
+/// The one way `Key.fromBytesTagged` can fail.
 pub const KeyFormatError = error{
     /// the leading format byte is not this instantiation's `Key.format_tag` —
     /// most likely a key produced by a DIFFERENT PRG (the payload after the

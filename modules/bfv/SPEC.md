@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Microsoft SEAL 4.4.5, BFV part (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (363/387, 24 eq) · src 970bb9ee814d0a6b
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (363/387, 24 eq) · src 3632d9c866291ae0
 
 **Hardening:** fuzz 2026-11-21 (200,000-run budget per harness clean, BFV_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (component counts and RNS basis shapes are errors, mixed-size add/sub defined; LOW in Backlog)
 
@@ -343,6 +343,9 @@ Galois element and residue ranges, and ciphertexts of two parameter sets are dif
 `relinearize` asserted three; `rns.Basis` asserted its slice lengths and overflowed for a prime product past `u128`.
 
 **Delta mutation 2026-12-22 (the sweep's checks):** 14 mutants, 14 killed, 0 open: the component checks of the multiplies and `applyGalois`, the widening in `add`/`sub`, the two-component `relinearize`, the `rns.Basis` checks. Two survived the first run (the zeroing of a widened component and the `relinearize` shortcut, both invisible while components past `len` happen to be zero); a test with other values there killed them.
+
+**Source re-pin 2026-12-22 (no run, `970bb9ee814d0a6b` → `3632d9c866291ae0`):** only a doc comment moved back
+to its declaration (`Ciphertext` in `bfv.zig`); the ctgrind source digests follow it, counts unchanged.
 
 ## Backlog / deferred
 

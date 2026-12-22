@@ -402,12 +402,12 @@ pub fn Bfv(comptime P: params.Params) type {
             a: [relin_digits]Ring,
         };
 
-        /// A BFV ciphertext: 2 components when fresh or relinearised, 3 after
-        /// a multiply. `len ∈ {2,3}`.
         /// A multiply or a rotation was given a ciphertext that does not have
         /// two components (an unrelinearized product has three).
         pub const ComponentError = error{BadComponentCount};
 
+        /// A BFV ciphertext: 2 components when fresh or relinearised, 3 after
+        /// a multiply. `len ∈ {2,3}`.
         pub const Ciphertext = struct {
             components: [3]Ring,
             len: usize,
