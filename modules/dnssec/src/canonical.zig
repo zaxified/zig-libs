@@ -58,6 +58,9 @@ pub const BuildSignedDataError = error{
 /// allocator-owned buffer the caller frees.
 pub fn buildSignedData(gpa: std.mem.Allocator, rrset: []const dns.Record, rrsig: rdata.Rrsig, owner_name: []const u8) BuildSignedDataError![]u8 {
     if (rrset.len == 0) return error.InconsistentRrset;
+    // Before any label is counted: `labelCount` is a `u8`, which a 256-label text overflows, and
+    // a name past 253 characters has no wire form anyway.
+    if (stripDot(owner_name).len > wire.max_name_text_len) return error.NameTooLong;
     const ty = rrset[0].ty;
     const class = rrset[0].class;
     for (rrset) |r| {
