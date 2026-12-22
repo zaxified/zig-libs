@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** `wkt.Timestamp.fromUnixNanos` and `wkt.Duration.fromNanos` saturate `seconds` at the `i64` range for a nanosecond count beyond it instead of trapping on `@intCast` (Debug / ReleaseSafe) or invoking undefined behaviour (ReleaseFast); the result then fails `isValid`. Test: `wkt.test.sweep: a nanosecond count beyond the i64 seconds field saturates instead of trapping`. Delta mutation: see SPEC.
+
 - **2026-12-16** — **FIX:** `-0.0` in an implicit-presence `float`/`double` field is now written. `isDefault` compared with `== 0`, which IEEE 754 makes true for `-0.0`, so the field was dropped and read back as `+0.0`; the proto3 language guide ("Default Field Values") says "If a float or double value is set to +0 it will not be serialized, but -0 is considered distinct and will be serialized", and the C++ reference does so. `isDefault` now compares the bit pattern for `.float` and `.double`; `+0.0` is still omitted. This corrects the F12 note below, which called the elision intended. Found by the whole-module mutation run; test `boundary_test.zig` "float/double: -0.0 is distinct from +0.0 and is written" (bytes derived by hand from the encoding spec, red before the fix).
 
 - **2026-10-18** — Ported to Zig 0.17.0. Schema derivation iterates fields through `schema.fieldRecs` (0.17 struct-of-arrays `@typeInfo`); `FieldAttributes`/enum `mode` spellings; `wait4` status cast. `pb_fields` is still honoured when `pub` (probed with `@hasDecl`, pub-only in 0.17).

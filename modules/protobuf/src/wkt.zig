@@ -38,10 +38,12 @@ pub const Timestamp = struct {
     }
 
     /// From nanoseconds since the epoch; the fraction is floored, so
-    /// -1 ns is `{ -1 s, 999_999_999 ns }`.
+    /// -1 ns is `{ -1 s, 999_999_999 ns }`. A count beyond the `i64` seconds
+    /// field (about +-292 billion years) saturates `seconds` instead of
+    /// trapping; the result then fails `isValid`.
     pub fn fromUnixNanos(ns: i128) Timestamp {
         return .{
-            .seconds = @intCast(@divFloor(ns, std.time.ns_per_s)),
+            .seconds = clampSeconds(@divFloor(ns, std.time.ns_per_s)),
             .nanos = @intCast(@mod(ns, std.time.ns_per_s)),
         };
     }
@@ -50,6 +52,10 @@ pub const Timestamp = struct {
         return @as(i128, self.seconds) * std.time.ns_per_s + self.nanos;
     }
 };
+
+fn clampSeconds(s: i128) i64 {
+    return @intCast(std.math.clamp(s, std.math.minInt(i64), std.math.maxInt(i64)));
+}
 
 /// `google.protobuf.Duration`: a signed span; `seconds` within ±10 000 years
 /// and `nanos` of the same sign as `seconds` (or either sign when `seconds`
@@ -74,10 +80,11 @@ pub const Duration = struct {
     }
 
     /// From a nanosecond count; both parts truncate toward zero, so they
-    /// share its sign.
+    /// share its sign. A count beyond the `i64` seconds field saturates
+    /// `seconds` instead of trapping; the result then fails `isValid`.
     pub fn fromNanos(ns: i128) Duration {
         return .{
-            .seconds = @intCast(@divTrunc(ns, std.time.ns_per_s)),
+            .seconds = clampSeconds(@divTrunc(ns, std.time.ns_per_s)),
             .nanos = @intCast(@rem(ns, std.time.ns_per_s)),
         };
     }
@@ -200,3 +207,18 @@ pub const ListValue = struct {
     values: []const Value = &.{},
     pub const pb_fields = .{ .values = Field{ .number = 1, .kind = .message } };
 };
+
+test "sweep: a nanosecond count beyond the i64 seconds field saturates instead of trapping" {
+    // 2^127 - 1 ns is about 1.7e29 s / 1e9 = 1.7e20 s, wider than i64.
+    const big: i128 = std.math.maxInt(i128);
+    const t = Timestamp.fromUnixNanos(big);
+    try std.testing.expectEqual(std.math.maxInt(i64), t.seconds);
+    try std.testing.expect(!t.isValid());
+    try std.testing.expectEqual(std.math.minInt(i64), Timestamp.fromUnixNanos(std.math.minInt(i128)).seconds);
+    const d = Duration.fromNanos(big);
+    try std.testing.expectEqual(std.math.maxInt(i64), d.seconds);
+    try std.testing.expect(!d.isValid());
+    try std.testing.expectEqual(std.math.minInt(i64), Duration.fromNanos(std.math.minInt(i128)).seconds);
+    // In-range values are unchanged.
+    try std.testing.expectEqual(@as(i64, -1), Timestamp.fromUnixNanos(-1).seconds);
+}
