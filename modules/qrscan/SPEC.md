@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-04 · mutation 2026-12-14 (479/533, 54 eq) · src 8b32346425c2719c
 
-**Hardening:** fuzz 2026-12-14 (25,000 runs each of scan, damaged and roundtrip, 5,000 each of tilted and noisy, clean, QRSCAN_FUZZ) · ct n/a — QR decoding (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-12-14 (25,000 runs each of scan, damaged and roundtrip, 5,000 each of tilted and noisy, clean, QRSCAN_FUZZ) · ct n/a — QR decoding (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; three walks a crafted image made quadratic are bounded)
 
 **Performance:** not measured
 
@@ -561,3 +561,19 @@ None open.
 
 - *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Noise at three pixels per module:** 403 of 992 renders (193 before the smoothing; ZXing 307). A 3x3 mean is a whole module wide there; a smaller
   kernel was not tried.
+
+## No-panic sweep 2026-12-22
+
+Every pub entry point was read for two things: data and limits come back as errors, and no check of a
+caller's value is an `assert` or `unreachable`. An image is refused by `validate` before any
+size arithmetic (under 21 or over 8192 a side, a stride under the width, a short `luma`, a short scratch);
+the grid is checked finite and inside the image before any `@intFromFloat`; candidate lists and triples are
+capped. Fixed: three walks whose cost grew with the square of the image, all with unchanged results.
+`confirmVertical` walked the column under every row candidate to the ends of the dark and light runs, so
+bars as tall as the image in the 1:1:3:1:1 ratio were walked once for every row (of the order of 10^11
+pixel reads at 8192 x 8192); `labelRow` compared every run of a row with every run of the row above (thin
+bars: 4096 by 4096 per row); `alignmentRun` walked its four outer runs to the image edge. Tests named
+`sweep: ...` count the reads and the comparisons.
+
+The `@alignCast` in `carveRuns` is internal: the padding is computed from the address and `scratchSize`
+reserves it.

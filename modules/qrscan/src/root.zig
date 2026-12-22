@@ -717,12 +717,19 @@ fn highest(ranges: *const Ranges) u32 {
     return top;
 }
 
+/// Test-only tally of `Bitmap.get` calls, for the tests that bound work rather than a result.
+var bit_reads: usize = 0;
+
+/// Test-only tally of the runs of the row above that `labelRow` looked at.
+var label_probes: usize = 0;
+
 const Bitmap = struct {
     bits: []u8,
     width: u32,
     height: u32,
 
     fn get(self: *const Bitmap, x: u32, y: u32) bool {
+        if (@import("builtin").is_test) bit_reads += 1;
         const i = @as(usize, y) * self.width + x;
         return (self.bits[i >> 3] >> @intCast(i & 7)) & 1 != 0;
     }
@@ -987,24 +994,38 @@ fn ratioOk(runs: [5]u32) ?f32 {
 /// happened to trigger the candidate is somewhere inside the finder, not at its
 /// middle, so taking `y` as the centre biases every symbol downward by half a
 /// finder. That error is under a module and still moves every sampling point.
-fn confirmVertical(b: *const Bitmap, cx: u32, cy: u32) ?struct { unit: f32, centre: f32 } {
+///
+/// `row_unit` is the unit the row measured. `consider` refuses a column unit over twice that, and
+/// `ratioOk` a band over one and a half times its share, so no band of an accepted column is over
+/// 9 row units (the centre) or 3 (the others). The walk stops there: without that bound an image of
+/// bars as tall as itself was walked from end to end for every row and every candidate on it.
+fn confirmVertical(b: *const Bitmap, cx: u32, cy: u32, row_unit: f32) ?struct { unit: f32, centre: f32 } {
     if (!b.get(cx, cy)) return null;
+    // `row_unit` comes from a row of at most `max_dimension` pixels, so these fit.
+    const outer: u32 = @intFromFloat(@ceil(row_unit * 3) + 1);
+    const middle: u32 = @intFromFloat(@ceil(row_unit * 9) + 1);
     var runs = @as([5]u32, @splat(0));
 
     // Up from the candidate: the rest of the centre band, then light, then dark.
     var y: i32 = @intCast(cy);
-    while (y >= 0 and b.get(cx, @intCast(y))) : (y -= 1) runs[2] += 1;
+    while (y >= 0 and runs[2] <= middle and b.get(cx, @intCast(y))) : (y -= 1) runs[2] += 1;
+    if (runs[2] > middle) return null;
     const top_of_centre = y + 1; // first dark row of the centre band
-    while (y >= 0 and !b.get(cx, @intCast(y))) : (y -= 1) runs[1] += 1;
-    while (y >= 0 and b.get(cx, @intCast(y))) : (y -= 1) runs[0] += 1;
+    while (y >= 0 and runs[1] <= outer and !b.get(cx, @intCast(y))) : (y -= 1) runs[1] += 1;
+    if (runs[1] > outer) return null;
+    while (y >= 0 and runs[0] <= outer and b.get(cx, @intCast(y))) : (y -= 1) runs[0] += 1;
+    if (runs[0] > outer) return null;
 
     // Down from just below it.
     const h: i32 = @intCast(b.height);
     y = @as(i32, @intCast(cy)) + 1;
-    while (y < h and b.get(cx, @intCast(y))) : (y += 1) runs[2] += 1;
+    while (y < h and runs[2] <= middle and b.get(cx, @intCast(y))) : (y += 1) runs[2] += 1;
+    if (runs[2] > middle) return null;
     const bottom_of_centre = y - 1; // last dark row of the centre band
-    while (y < h and !b.get(cx, @intCast(y))) : (y += 1) runs[3] += 1;
-    while (y < h and b.get(cx, @intCast(y))) : (y += 1) runs[4] += 1;
+    while (y < h and runs[3] <= outer and !b.get(cx, @intCast(y))) : (y += 1) runs[3] += 1;
+    if (runs[3] > outer) return null;
+    while (y < h and runs[4] <= outer and b.get(cx, @intCast(y))) : (y += 1) runs[4] += 1;
+    if (runs[4] > outer) return null;
 
     const unit = ratioOk(runs) orelse return null;
     const centre = (@as(f32, @floatFromInt(top_of_centre)) + @as(f32, @floatFromInt(bottom_of_centre))) / 2;
@@ -1106,13 +1127,19 @@ fn scanRow(b: *const Bitmap, y: u32, out: []Run) []Run {
 }
 
 fn labelRow(labels: *Labels, prev: []const Run, cur: []Run) void {
+    // Both rows are in order of x, so a run of the row above that ends left of one run ends left
+    // of every later one: `first` only moves on. Comparing every pair cost the square of the
+    // width per row on an image of thin bars.
+    var first: usize = 0;
     for (cur) |*r| {
         var mine: u16 = 0;
-        for (prev) |p| {
+        while (first < prev.len and prev[first].x1 + 1 < r.x0) first += 1;
+        for (prev[first..]) |p| {
+            if (@import("builtin").is_test) label_probes += 1;
             // 8-connectivity: a rotated pattern's rows step sideways by less
             // than a pixel per row at shallow angles but by a whole one at
             // steep angles, and 4-connectivity splits the ring in two there.
-            if (p.x1 + 1 < r.x0 or r.x1 + 1 < p.x0) continue;
+            if (r.x1 + 1 < p.x0) break;
             mine = if (mine == 0) labels.find(p.label) else labels.merge(mine, p.label);
         }
         r.label = if (mine == 0) labels.create() else mine;
@@ -1186,7 +1213,7 @@ fn consider(b: *const Bitmap, out: *[max_candidates]Finder, n_in: usize, count: 
     // through the candidate to carry the ratio too, which a scratched finder
     // may not.
     if (!ring) return n;
-    const v = confirmVertical(b, cx, y) orelse return n;
+    const v = confirmVertical(b, cx, y, unit) orelse return n;
     if (@abs(unit - v.unit) > unit) return n;
     // Pixel EDGE coordinates, like `Grid.at` and `alignmentRun`: pixel i spans
     // [i, i + 1), so the middle of the run [x0, x1] is (x0 + x1 + 1) / 2 and the
@@ -2172,20 +2199,24 @@ fn alignmentRun(b: *const Bitmap, x: i32, y: i32, axis: Axis, module: f32) ?f32 
     var runs: [5]f32 = undefined;
     runs[2] = @floatFromInt(hi - lo + 1);
 
+    // A light run past `max_centre` is refused below, and a dark one that long has passed its
+    // lower bound: neither is walked further.
     var p = lo - 1;
     var light: i32 = 0;
-    while (p >= 0 and !isDarkAt(b, x, y, axis, p)) : (p -= 1) light += 1;
+    while (p >= 0 and light <= max_centre and !isDarkAt(b, x, y, axis, p)) : (p -= 1) light += 1;
+    if (light > max_centre) return null;
     runs[1] = @floatFromInt(light);
     var dark: i32 = 0;
-    while (p >= 0 and isDarkAt(b, x, y, axis, p)) : (p -= 1) dark += 1;
+    while (p >= 0 and dark < max_centre and isDarkAt(b, x, y, axis, p)) : (p -= 1) dark += 1;
     runs[0] = @floatFromInt(dark);
 
     p = hi + 1;
     light = 0;
-    while (p < limit and !isDarkAt(b, x, y, axis, p)) : (p += 1) light += 1;
+    while (p < limit and light <= max_centre and !isDarkAt(b, x, y, axis, p)) : (p += 1) light += 1;
+    if (light > max_centre) return null;
     runs[3] = @floatFromInt(light);
     dark = 0;
-    while (p < limit and isDarkAt(b, x, y, axis, p)) : (p += 1) dark += 1;
+    while (p < limit and dark < max_centre and isDarkAt(b, x, y, axis, p)) : (p += 1) dark += 1;
     runs[4] = @floatFromInt(dark);
 
     // The middle three runs are the pattern and are measured against a module
@@ -6728,4 +6759,115 @@ test "noisy path: binarizeSmoothed per block: its own middle, the edge at exactl
     // The speck is light by its smoothed 177 (the block's limit is about 151), and would be dark by its own 0.
     try t.expect(!ws.bits.get(14, 20));
     try t.expect(ws.bits.get(11, 10) and ws.bits.get(12, 10) and !ws.bits.get(14, 10));
+}
+
+test "sweep: labelling a row does not compare every run with every run of the row above" {
+    const n = 1000;
+    var prev: [n]Run = undefined;
+    var cur: [n]Run = undefined;
+    for (&prev, &cur, 0..) |*p, *c, i| {
+        const x: u32 = @intCast(4 * i);
+        p.* = .{ .x0 = x, .x1 = x + 1, .label = 0 };
+        c.* = p.*;
+    }
+    var labels: Labels = .{};
+    labelRow(&labels, &.{}, &prev);
+    label_probes = 0;
+    labelRow(&labels, &prev, &cur);
+    for (prev, cur) |p, c| try std.testing.expectEqual(p.label, c.label);
+    try std.testing.expect(label_probes <= 4 * n);
+}
+
+test "sweep: the column walk of a finder candidate stops where the candidate is already refused" {
+    const height = 4096;
+    var mem: [height / 8]u8 = @splat(0xff);
+    const bits: Bitmap = .{ .bits = &mem, .width = 1, .height = height };
+    var out: [max_candidates]Finder = undefined;
+    bit_reads = 0;
+    const n = consider(&bits, &out, 0, .{ 2, 2, 6, 2, 2 }, 0, 0.5, height / 2, true);
+    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expect(bit_reads <= 100);
+}
+
+test "sweep: an alignment candidate's outer runs are not walked to the edge of the image" {
+    const width = 4096;
+    var mem: [width / 8]u8 = @splat(0);
+    var bits: Bitmap = .{ .bits = &mem, .width = width, .height = 1 };
+    // A lone dark run in a long light row: refused by the light run beside it.
+    for (2000..2004) |x| bits.set(@intCast(x), 0, true);
+    bit_reads = 0;
+    try std.testing.expectEqual(@as(?f32, null), alignmentRun(&bits, 2001, 0, .horizontal, 4));
+    try std.testing.expect(bit_reads <= 100);
+    // A whole pattern whose outer dark runs reach both edges: still found, without walking them.
+    for (0..width) |x| bits.set(@intCast(x), 0, true);
+    for (1996..2000) |x| bits.set(@intCast(x), 0, false);
+    for (2004..2008) |x| bits.set(@intCast(x), 0, false);
+    bit_reads = 0;
+    try std.testing.expectEqual(@as(?f32, 2002), alignmentRun(&bits, 2001, 0, .horizontal, 4));
+    try std.testing.expect(bit_reads <= 100);
+}
+
+test "sweep: each of the six column walks stops at its bound, and a column at the bound still reads" {
+    const height = 4096;
+    const column = struct {
+        // Light and dark runs in turn downwards from `top`, the first one dark; light elsewhere.
+        fn paint(mem: *[height / 8]u8, top: usize, runs: []const u32) Bitmap {
+            var bits: Bitmap = .{ .bits = mem, .width = 1, .height = height };
+            @memset(mem, 0);
+            var y = top;
+            for (runs, 0..) |len, i| {
+                for (y..y + len) |at| bits.set(0, @intCast(at), i % 2 == 0);
+                y += len;
+            }
+            return bits;
+        }
+    };
+    var mem: [height / 8]u8 = undefined;
+    const cy = 2000;
+    // One run of 1500 pixels at a time, seen from row `cy`: the centre upwards and downwards, then
+    // the light and the dark run above and below.
+    const long = [_]struct { usize, [5]u32 }{
+        .{ cy - 1500, .{ 2, 2, 1501, 2, 2 } },
+        .{ cy - 4, .{ 2, 2, 1500, 2, 2 } },
+        .{ cy - 1502, .{ 2, 1500, 4, 2, 2 } },
+        .{ cy - 1504, .{ 1500, 2, 4, 2, 2 } },
+        .{ cy - 5, .{ 2, 2, 4, 1500, 2 } },
+        .{ cy - 5, .{ 2, 2, 4, 2, 1500 } },
+    };
+    for (long, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const bits = column.paint(&mem, case[0], &case[1]);
+        bit_reads = 0;
+        _ = confirmVertical(&bits, 0, cy, 2);
+        try std.testing.expect(bit_reads <= 100);
+    }
+    // A row unit of 2 and a column unit of 4: one outer band of 6 = 3 row units, or a centre of
+    // 18 = 9 row units, is the most `consider` takes.
+    for ([_][5]u32{ .{ 6, 4, 12, 4, 2 }, .{ 4, 6, 12, 2, 4 }, .{ 4, 2, 12, 6, 4 }, .{ 2, 4, 12, 4, 6 }, .{ 2, 2, 18, 4, 2 }, .{ 2, 4, 18, 2, 2 } }) |runs| {
+        const top = cy - runs[0] - runs[1] - 1;
+        const bits = column.paint(&mem, top, &runs);
+        const got = confirmVertical(&bits, 0, cy, 2) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(f32, 4), got.unit);
+    }
+}
+
+test "sweep: the light run after a good side is bounded too" {
+    const width = 4096;
+    var mem: [width / 8]u8 = @splat(0);
+    var bits: Bitmap = .{ .bits = &mem, .width = width, .height = 1 };
+    for (1992..1996) |x| bits.set(@intCast(x), 0, true);
+    for (2000..2004) |x| bits.set(@intCast(x), 0, true);
+    bit_reads = 0;
+    try std.testing.expectEqual(@as(?f32, null), alignmentRun(&bits, 2001, 0, .horizontal, 4));
+    try std.testing.expect(bit_reads <= 100);
+}
+
+test "sweep: runs that touch only at a corner keep one label, either way round" {
+    var labels: Labels = .{};
+    var prev = [_]Run{ .{ .x0 = 0, .x1 = 1, .label = 0 }, .{ .x0 = 10, .x1 = 11, .label = 0 } };
+    var cur = [_]Run{ .{ .x0 = 2, .x1 = 3, .label = 0 }, .{ .x0 = 8, .x1 = 9, .label = 0 } };
+    labelRow(&labels, &.{}, &prev);
+    labelRow(&labels, &prev, &cur);
+    try std.testing.expectEqual(prev[0].label, cur[0].label);
+    try std.testing.expectEqual(prev[1].label, cur[1].label);
 }
