@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-11 · mutation 2026-12-15 (262/282, 20 eq) · src 2a81ec593582e311
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_LSDB_FUZZ) · ct n/a — LSP database (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_LSDB_FUZZ) · ct n/a — LSP database (keyword review, 2026-10-07) · panic 2026-12-22 (an allocation failure in insert no longer corrupts the database; clock-derived deadlines saturate)
 
 **Performance:** not measured
 
@@ -525,9 +525,22 @@ README's `Provenance:` line).
 - **Multi-level in one instance**: this is a single-level database; an L1 and an L2 database are two `Lsdb`
   instances (the intended way, not a gap).
 
+**No-panic sweep 2026-12-22.** Every pub entry point of `store`, `compare` and `generate` was read for
+caller-contract asserts, unchecked indices, integer overflow and unbounded work. Fixed, each with a test in
+`store.zig` that fails without the fix: (HIGH) `insert` took a map slot for a new LSP-ID before copying the PDU, so
+an allocation failure left an uninitialised entry, freed as garbage by `deinit`; (LOW) the purge, request and
+overload-recovery deadlines added to the caller's `now`, overflowing near the end of the clock; they now saturate.
+Sequence numbers are refused at `max_sequence_number` before any `+ 1`; fragment numbers stop at 255; SNP handling
+is one map walk per PDU. The `assert` in `Lsdb.init` cannot fire (`interface_count` is a `u8`, the bound is 255);
+the one in `stampPurgeHeader` is internal (callers check the header length).
+
 ## Backlog / deferred
 
 None.
+
+- No-panic sweep 2026-12-22 (LOW, not fixed): a circuit index at or past `Config.interface_count` (a caller error)
+  passed to `insert` or to a PSNP/CSNP reconcile leaves ids in that circuit's flag queue after their LSP is removed,
+  so the queue grows with churn.
 
 ## Anchoring
 

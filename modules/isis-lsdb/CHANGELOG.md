@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix:** `insert` leaves the database unchanged when an allocation fails while storing a new LSP (it left an uninitialised entry behind, which `deinit` then freed). The purge, request-timeout and overload-recovery deadlines saturate instead of overflowing when the caller's clock is near its end.
+
 - **2026-11-21** — Behaviour change: a CSNP entry that is newer than our copy, or that we lack, is requested with SSN on a broadcast circuit too (it used to be only on point-to-point circuits), so a LAN member asks the DIS for what its CSNP shows it lacks (ISO 10589 §7.3.15.2). Acknowledgements are still not sent on a broadcast circuit.
 
 - **2026-11-21** — **ADDITIVE (new layer `generate`):** local LSP generation (ISO/IEC 10589 §7.3.4-§7.3.9). `generate.generate(db, origin, now, scratch)` builds this system's fragments 0..n (identity TLVs, IS neighbours, caller TLVs), numbers them above the stored copy and any neighbour's challenge, skips unchanged fragments, re-issues `refresh_pending` ones, purges fragments no longer needed, signs with `auth_keys[0]`, sets the overload bit while `isOverloaded()`; `purgeFragments`/`purgeAt` withdraw LSPs. Behaviour change: none for existing callers. 8 tests.
