@@ -5,6 +5,21 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING (exhaustive switches over `SubsetError`); ADDITIVE; BEHAVIOURAL:**
+  a variable TrueType font is no longer refused with `VariableFont`: every subset of it is a
+  static instance, as fontTools' instancer writes it with every axis pinned (`gvar` deltas with
+  IUP, phantom-point advances and side bearings, `avar`, `cvar`, `MVAR`, weight/width/slant;
+  `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR`, `STAT` left out). New `Options.axes`
+  (`[]const AxisValue`, tag and value; default: the font's default instance; out-of-range values
+  clamped), `Font.axisCount`, `Font.axis`, `Font.namedInstanceCount`, `Font.namedInstance`, the
+  types `Axis`, `AxisValue`, `NamedInstance`, and the field `Font.variation`. New
+  `SubsetError.InvalidAxis` (an unknown or repeated tag, NaN, or any axis for a static font).
+  `VariableFont` now means only a variable CFF font or an `avar` 2 with a variation store; a
+  damaged variation table is `Malformed` at `parse`. A consumer that embedded nothing for such a
+  font (pdfwrite) now gets the default instance. The web font's ligature carets whose device
+  table is dropped are written in format 1 instead of format 3 without a device (OTS refused
+  those). Checked against fontTools 4.61.1 on ten variable fonts at seven locations each
+  (SPEC § Anchoring).
 - **2026-12-22** — **ADDITIVE; BEHAVIOURAL, not breaking, for the web font:** a web font
   (`Options.cmap` or a WOFF flavor) now keeps the font's `GSUB`, `GPOS` and `GDEF` subset as
   fontTools' subsetter does with its default options: its default feature list (`liga`, `kern`,

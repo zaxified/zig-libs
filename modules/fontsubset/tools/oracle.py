@@ -33,6 +33,22 @@ for. The subset sits beside the job as `<job>.font`. Checked:
   difference is printed and the job counted as failed, the other jobs still
   run. A subset for PDF has no layout table.
 
+A job with `axes` is an instance of a variable font: its source is then
+fontTools' instance at the same location (`instancer.instantiateVariableFont`,
+every axis pinned, saved and read back, so after fontTools' rounding), and
+everything above is checked against it; the layout tables against fontTools'
+subset of the variable font itself (ours keep the default location's layout:
+variation data in layout tables is dropped, and the dump does not show
+variation devices; fontTools' default instance would not do: its instancer
+rebuilds the PairPos subtables). Also: the glyphs fontTools'
+subsetter keeps of the instance for the same request are as many as ours
+and draw the same outlines with the same metrics (the closure; for a web
+font with `FeatureVariations` a difference is printed, not failed: ours do
+not apply them); `hhea`'s ascender, descender, line gap and caret, and for
+web fonts `OS/2`'s classes and metrics and `post`'s angle and underline are
+the instance's; and where the source has `HVAR`, the advances it gives are
+compared with gvar's (printed only: a full instance takes gvar's).
+
 The CFF table's size is printed beside the one fontTools' own subsetter
 writes for the same glyphs (default options: subroutines kept, unused ones
 dropped). Exit status 1 at the first job that fails.
@@ -48,6 +64,9 @@ import brotli
 from fontTools import subset
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.ttLib import TTFont, woff2
+from fontTools.misc.roundTools import otRound
+from fontTools.varLib import instancer
+from fontTools.varLib.varStore import VarStoreInstancer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import layout_dump  # noqa: E402
@@ -62,6 +81,13 @@ def fail(job, msg):
 
 def outline(font, name):
     gs = font.getGlyphSet()
+    if "glyf" in font:
+        g = font["glyf"][name]
+        if g.isComposite() and any(not hasattr(c, "x") for c in g.components):
+            # a component placed by its anchor points: fontTools' pens cannot
+            # draw it, its coordinates can
+            coords, ends, flags = g.getCoordinates(font["glyf"])
+            return ("points", [tuple(p) for p in coords], list(ends), [f & 1 for f in flags])
     pen = DecomposingRecordingPen(gs)
     gs[name].draw(pen)
     return pen.value
@@ -248,11 +274,12 @@ def layout_order(job):
     """The source ids of the subset's glyphs the layout tables may name: the
     glyphs asked for, then those fontTools' closure added, ascending."""
     requested = job["requested"]
+    source, face = job.get("layout_source", (job["source"], job["face"]))
     if not job["cmap"]:
         return requested, None
-    if not any(t in TTFont(job["source"], fontNumber=job["face"], lazy=True) for t in LAYOUT):
+    if not any(t in TTFont(source, fontNumber=face, lazy=True) for t in LAYOUT):
         return requested, None
-    theirs, src_id, gsubed = fonttools_layout(job["source"], job["face"], requested)
+    theirs, src_id, gsubed = fonttools_layout(source, face, requested)
     asked = set(requested)
     return requested + [g for g in gsubed if g not in asked], (theirs, src_id)
 
@@ -279,11 +306,96 @@ def check_layout(name, ours, order, fonttools):
     return "layout DIFFERS"
 
 
+INSTANCES = {}
+
+
+def instance_path(source, face, axes, scratch):
+    """fontTools' full instance of `source` at `axes`, saved (once)."""
+    key = (source, face, tuple(sorted(axes.items())))
+    if key not in INSTANCES:
+        f = TTFont(source, fontNumber=face)
+        inst = instancer.instantiateVariableFont(f, dict(axes), static=True)
+        path = os.path.join(scratch, "instance-%d.ttf" % len(INSTANCES))
+        inst.save(path)
+        INSTANCES[key] = path
+    return INSTANCES[key]
+
+
+def closure(path, gids, web):
+    """What fontTools' subsetter keeps of `gids`: each glyph's outline and
+    metrics, sorted."""
+    f = TTFont(path)
+    opts = subset.Options()
+    opts.notdef_outline = True
+    opts.glyph_names = True
+    if not web:
+        opts.layout_features = []
+        opts.drop_tables += ["GSUB", "GPOS", "GDEF"]
+    s = subset.Subsetter(opts)
+    s.populate(gids=gids)
+    s.subset(f)
+    buf = io.BytesIO()
+    f.save(buf)
+    out = TTFont(io.BytesIO(buf.getvalue()))
+    return sorted(repr((outline(out, n), out["hmtx"][n])) for n in out.getGlyphOrder())
+
+
+def check_instance(name, job, ours, inst, variable_source):
+    notes = []
+    mine = sorted(repr((outline(ours, n), ours["hmtx"][n])) for n in ours.getGlyphOrder())
+    theirs = closure(job["source"], job["requested"], job["cmap"])
+    if mine != theirs:
+        gsub = variable_source.get("GSUB")
+        if job["cmap"] and gsub is not None and getattr(gsub.table, "FeatureVariations", None):
+            notes.append("closure DIFFERS from fontTools' (%d glyphs, theirs %d): the source has FeatureVariations, "
+                         "which ours do not apply" % (len(mine), len(theirs)))
+        else:
+            fail(name, "the glyphs kept differ from fontTools' subset of the instance: %d ours, %d theirs" % (len(mine), len(theirs)))
+    else:
+        notes.append("closure equal to fontTools' (%d glyphs)" % len(mine))
+    fields = [("hhea", a) for a in ("ascent", "descent", "lineGap", "caretSlopeRise", "caretSlopeRun", "caretOffset")]
+    if job["cmap"]:
+        fields += [("OS/2", a) for a in ("usWeightClass", "usWidthClass", "sTypoAscender", "sTypoDescender", "sTypoLineGap",
+                                         "usWinAscent", "usWinDescent", "sxHeight", "sCapHeight", "ySubscriptXSize",
+                                         "ySubscriptYSize", "ySubscriptXOffset", "ySubscriptYOffset", "ySuperscriptXSize",
+                                         "ySuperscriptYSize", "ySuperscriptXOffset", "ySuperscriptYOffset",
+                                         "yStrikeoutSize", "yStrikeoutPosition")]
+        fields += [("post", a) for a in ("italicAngle", "underlinePosition", "underlineThickness")]
+    for table, attr in fields:
+        if table in inst and getattr(ours[table], attr, None) != getattr(inst[table], attr, None):
+            fail(name, "%s.%s %r, fontTools' instance %r" % (table, attr, getattr(ours[table], attr, None), getattr(inst[table], attr)))
+    for tag in ("fvar", "gvar", "avar", "cvar", "HVAR", "MVAR", "STAT"):
+        if tag in ours:
+            fail(name, "%s written" % tag)
+    if "HVAR" in variable_source:
+        hvar = variable_source["HVAR"].table
+        limits = instancer.AxisLimits(dict(job["axes"])).limitAxesAndPopulateDefaults(variable_source)
+        loc = limits.normalize(variable_source).defaultLocation()
+        vsi = VarStoreInstancer(hvar.VarStore, variable_source["fvar"].axes, loc)
+        order = variable_source.getGlyphOrder()
+        differ = 0
+        for g in job["requested"]:
+            gname = order[g]
+            idx = hvar.AdvWidthMap.mapping[gname] if hvar.AdvWidthMap else g
+            adv = variable_source["hmtx"][gname][0] + otRound(vsi[idx])
+            differ += adv != inst["hmtx"][gname][0]
+        notes.append("HVAR's advance %s gvar's for %s of %d glyphs" % ("equals" if not differ else "differs from", differ or "all",
+                                                                     len(job["requested"])))
+    return "; ".join(notes)
+
+
 def check(job_path):
     with open(job_path) as fh:
         job = json.load(fh)
     font_path = job_path[: -len(".json")] + ".font"
     name = os.path.basename(job_path)[: -len(".json")]
+    variable_source = None
+    if "axes" in job:
+        scratch = os.path.dirname(os.path.abspath(job_path))
+        variable_source = TTFont(job["source"], fontNumber=job["face"])
+        job["layout_source"] = (job["source"], job["face"])
+        job["source"] = instance_path(job["source"], job["face"], job["axes"], scratch)
+        job["face"] = 0
     src = TTFont(job["source"], fontNumber=job["face"], lazy=True)
     ours = TTFont(font_path, checkChecksums=2)
     for tag in ours.keys():
@@ -342,6 +454,9 @@ def check(job_path):
             if tag in ours:
                 fail(name, "%s without the option" % tag)
         extra = "no cmap"
+    if variable_source is not None:
+        extra += "; instance at %s: %s" % (job["axes"] or "the default",
+                                           check_instance(name, job, ours, TTFont(job["source"]), variable_source))
     size = ""
     if cff:
         try:

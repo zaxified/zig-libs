@@ -23,6 +23,17 @@
 //!   zig build interop-fontsubset -- /usr/share/fonts/opentype/inter/Inter-Regular.otf
 //!   zig build interop-fontsubset -- /usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc:0
 //!
+//! A variable font (the fixture `fixture_var.ttf`, and any given after `--`)
+//! is pinned at its default, at each axis's minimum and maximum (the others
+//! at their defaults), at a point inside every axis's range and halfway
+//! between its first two named instances; each instance is checked against
+//! fontTools' instancer (`instantiateVariableFont`, every axis pinned) at the
+//! same location: outlines, advances, side bearings, the glyphs a fontTools
+//! subset of the instance keeps, and for web fonts `hhea`, `OS/2` and
+//! `post`. The first variable font after `--` is also written whole, pinned
+//! inside its ranges, as `static-instance.ttf` beside the jobs (for
+//! `modules/pdfwrite/tools/check.py`).
+//!
 //! Needs python3 with fontTools (4.61.1 was used); no network.
 
 const std = @import("std");
@@ -41,7 +52,41 @@ const Case = struct {
     /// Characters whose glyphs are taken, in this order.
     text: []const u8,
     cmap: bool = false,
+    /// A variable font's location; `variable` says the job is one.
+    axes: []const fontsubset.AxisValue = &.{},
+    variable: bool = false,
 };
+
+/// The locations a variable font is checked at, each with a name.
+fn locations(arena: std.mem.Allocator, font: *const fontsubset.Font) ![]const struct { []const u8, []const fontsubset.AxisValue } {
+    const L = struct { []const u8, []const fontsubset.AxisValue };
+    var out: std.ArrayList(L) = .empty;
+    try out.append(arena, .{ "default", &.{} });
+    const n = font.axisCount();
+    for (0..n) |i| {
+        const a = font.axis(@intCast(i)).?;
+        for ([_]f64{ a.min, a.max }, [_][]const u8{ "min", "max" }) |v, what| {
+            const one = try arena.alloc(fontsubset.AxisValue, 1);
+            one[0] = .{ .tag = a.tag, .value = v };
+            try out.append(arena, .{ try arena.print("{s}-{s}", .{ &a.tag, what }), one });
+        }
+    }
+    const inside = try arena.alloc(fontsubset.AxisValue, n);
+    for (inside, 0..) |*v, i| {
+        const a = font.axis(@intCast(i)).?;
+        v.* = .{ .tag = a.tag, .value = a.min + (a.max - a.min) * 0.37 };
+    }
+    try out.append(arena, .{ "inside", inside });
+    if (font.namedInstanceCount() >= 2) {
+        const x = try arena.alloc(fontsubset.AxisValue, n);
+        const y = try arena.alloc(fontsubset.AxisValue, n);
+        _ = font.namedInstance(0, x).?;
+        _ = font.namedInstance(1, y).?;
+        for (x, y) |*p, q| p.value = (p.value + q.value) / 2;
+        try out.append(arena, .{ "between-named", x });
+    }
+    return out.items;
+}
 
 const fixtures = [_]Case{
     .{ .name = "cff-plain", .path = testdata ++ "fixture_cff.otf", .text = "DCBA 😀" },
@@ -67,24 +112,60 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 
     var cases: std.ArrayList(Case) = .empty;
     try cases.appendSlice(arena, &fixtures);
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, scratch) catch {};
     var args = init.args.iterate();
     _ = args.skip();
+    var paths: std.ArrayList(struct { []const u8, u32, []const u8 }) = .empty;
+    try paths.append(arena, .{ testdata ++ "fixture_var.ttf", 0, "var" });
     var n: usize = 0;
     while (args.next()) |a| : (n += 1) {
         // path[:face]
         const colon = std.mem.findScalarLast(u8, a, ':');
         const path, const face = if (colon) |c| .{ a[0..c], try std.fmt.parseInt(u32, a[c + 1 ..], 10) } else .{ a, 0 };
-        for ([_]bool{ false, true }) |web| try cases.append(arena, .{
-            .name = try arena.print("font{d}-{s}", .{ n, if (web) "web" else "pdf" }),
+        try paths.append(arena, .{ path, face, try arena.print("font{d}", .{n}) });
+    }
+    var static_written = false;
+    for (paths.items, 0..) |p, k| {
+        const path, const face, const label = p;
+        const bytes = try cwd.readFileAlloc(io, path, arena, .limited(64 << 20));
+        const font: fontsubset.Font = try .parse(bytes, face);
+        if (font.variation == null) {
+            for ([_]bool{ false, true }) |web| try cases.append(arena, .{
+                .name = try arena.print("{s}-{s}", .{ label, if (web) "web" else "pdf" }),
+                .path = path,
+                .face = face,
+                .text = sample,
+                .cmap = web,
+            });
+            continue;
+        }
+        for (try locations(arena, &font)) |l| for ([_]bool{ false, true }) |web| try cases.append(arena, .{
+            .name = try arena.print("{s}-{s}-{s}", .{ label, l[0], if (web) "web" else "pdf" }),
             .path = path,
             .face = face,
-            .text = sample,
+            .text = if (k == 0) "AÁÅᴀB ´˚" else sample,
             .cmap = web,
+            .axes = l[1],
+            .variable = true,
         });
+        // the whole font pinned inside its ranges, for pdfwrite's check
+        if (k > 0 and !static_written) {
+            static_written = true;
+            var all: fontsubset.GlyphSet = try .init(gpa);
+            defer all.deinit(gpa);
+            for (1..font.glyph_count) |g| _ = try all.add(gpa, @intCast(g));
+            const inside = (try locations(arena, &font))[1 + 2 * @as(usize, font.axisCount())][1];
+            const whole = try fontsubset.subset(gpa, &font, &all, .{ .cmap = true, .axes = inside });
+            defer gpa.free(whole);
+            const out_path = scratch ++ "/static-instance.ttf";
+            try cwd.writeFile(io, .{ .sub_path = out_path, .data = whole });
+            std.debug.print("{s}: {s} pinned at", .{ out_path, path });
+            for (inside) |v| std.debug.print(" {s}={d}", .{ &v.tag, v.value });
+            std.debug.print(", {d} bytes\n", .{whole.len});
+        }
     }
 
-    const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, scratch) catch {};
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ "python3", script });
     for (cases.items) |c| {
@@ -96,21 +177,23 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         while (it.nextCodepoint()) |cp| if (font.glyph(cp)) |g| {
             _ = try set.add(gpa, g);
         };
-        const out = try fontsubset.subset(gpa, &font, &set, .{ .cmap = c.cmap, .hinting = true });
+        const out = try fontsubset.subset(gpa, &font, &set, .{ .cmap = c.cmap, .hinting = true, .axes = c.axes });
         defer gpa.free(out);
         // the order of the subset as the font's own ids, behind it any components
         const sub: fontsubset.Font = try .parse(out, 0);
         var ids: std.Io.Writer.Allocating = .init(arena);
         for (set.glyphs(), 0..) |g, i| try ids.writer.print("{s}{d}", .{ if (i == 0) "" else ",", g });
+        var axes: std.Io.Writer.Allocating = .init(arena);
+        for (c.axes, 0..) |v, i| try axes.writer.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", &v.tag, v.value });
         const job = try arena.print(
-            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\"}}",
-            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines },
+            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\"{s}{s}{s}}}",
+            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "" },
         );
         const base = try arena.print("{s}/{s}", .{ scratch, c.name });
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.font", .{base}), .data = out });
         // the web font packed for a browser, beside the font file it holds
         if (c.cmap) for ([_]fontsubset.Options.Flavor{ .woff2, .woff }) |flavor| {
-            const packed_font = try fontsubset.subset(gpa, &font, &set, .{ .cmap = true, .hinting = true, .flavor = flavor });
+            const packed_font = try fontsubset.subset(gpa, &font, &set, .{ .cmap = true, .hinting = true, .flavor = flavor, .axes = c.axes });
             defer gpa.free(packed_font);
             try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.{t}", .{ base, flavor }), .data = packed_font });
         };

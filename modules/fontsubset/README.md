@@ -48,8 +48,26 @@ const program = sub.cff.?; // FontFile3 /Subtype /CIDFontType0C, descendant font
 ```
 
 A glyph built by `seac` (an accented glyph of old Type 1 conversions) is refused
-(`error.SeacGlyph`); CFF hints are kept whatever `hinting` says. CFF2 and variable fonts are
-refused.
+(`error.SeacGlyph`); CFF hints are kept whatever `hinting` says. CFF2 (variable PostScript
+outlines) is refused.
+
+**Variable fonts** (TrueType, `font.axisCount() > 0`) are written as a static instance, as
+fontTools' instancer pins every axis: outlines, advances and side bearings at the location, the
+variation tables left out. With no axes given the subset is the default instance; a value outside
+an axis's range is clamped; a tag the font does not have is `error.InvalidAxis`:
+
+```zig
+const axes: []const fontsubset.AxisValue = &.{ .{ .tag = "wght".*, .value = 650 }, .{ .tag = "wdth".*, .value = 90 } };
+const bold = try fontsubset.subset(gpa, &font, &used, .{ .axes = axes });
+defer gpa.free(bold);
+// a named instance: var buf: [8]fontsubset.AxisValue = undefined;
+// const ni = font.namedInstance(2, &buf).?; ... .{ .axes = ni.axes }
+```
+
+`Font`'s metrics (`advanceMille`, `ascent`…) are the default location's. For the widths of an
+instance at other values, parse the subset and ask it by the set's ids:
+`(try fontsubset.Font.parse(bold, 0)).advanceMille(id)`. A web font's layout tables stay the
+default location's.
 
 **Web fonts:** `.{ .cmap = true }` adds a `cmap` of the characters whose glyphs were asked for
 (format 4, and 12 beyond the basic plane), `name`, `OS/2` and `post` (version 3): what browsers'
@@ -76,10 +94,11 @@ scripts/modtest fontsubset
 
 `zig build interop-fontsubset [-- fonts…]` checks subsets against fontTools (needs python3 with
 fontTools; `OTS_SANITIZE=<ots-sanitize>` adds the browsers' sanitizer; web fonts also as WOFF 2.0
-and WOFF), see SPEC § Anchoring.
+and WOFF; variable fonts at several locations against fontTools' instancer), see SPEC § Anchoring.
 
 Provenance: original work of the zig-libs authors (MIT). The design of the subset (closure over
 composite glyphs, renumbering, the tables kept, CID-keyed CFF) was studied in typst's
 `subsetter`, the handling of CFF subroutines and of layout tables in fontTools' subsetter, the WOFF 2.0 and WOFF writers'
-choices in fontTools, see [`NOTICE`](NOTICE); no code was copied. WOFF follows the W3C WOFF 1.0
-and WOFF 2.0 Recommendations. The test fonts are drawn by `tools/make_fixtures.py`.
+choices and the instancing of variable fonts (`varLib.instancer`, `iup`) in fontTools, see [`NOTICE`](NOTICE); no code was copied. WOFF follows the W3C WOFF 1.0
+and WOFF 2.0 Recommendations. The test fonts are drawn by `tools/make_fixtures.py` (the variable one by
+`tools/make_var_fixture.py`).

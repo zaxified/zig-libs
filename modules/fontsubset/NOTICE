@@ -31,10 +31,24 @@ features and languages dropped, duplicate features merged), and what hinting
 off removes. No code was copied; the tables follow Microsoft's OpenType
 specification (GSUB, GPOS, GDEF, common table formats).
 
+fontTools 4.61.1 (MIT), Lib/fontTools/varLib/instancer/__init__.py,
+varLib/iup.py, varLib/models.py, varLib/mvar.py, ttLib/tables/_g_l_y_f.py and
+_g_v_a_r.py, was read for how its instancer pins every axis of a variable
+font: clamping and normalising the location, the avar map and its 2.14
+rounding, the scalar of a tuple's region, the order deltas are scaled, summed
+and rounded in, interpolation of untouched points (IUP), phantom points and
+the advance and side bearing taken from them, the box of a composite, the
+MVAR fields and the weight, width and slant it sets, and the overlap flags.
+No code was copied; the tables follow Microsoft's OpenType specification
+(fvar, avar, gvar, cvar, MVAR, item variation store, OpenType Font
+Variations Overview).
+
 fontTools (MIT) generated the expected files and the test fonts in
 src/testdata from fonts of our own (tools/make_fixtures.py: TrueType, a
 name-keyed and a CID-keyed CFF font with hand-written charstrings); none of
 its code is here. tools/make_layout_fixture.py builds fixture_layout.ttf with
 fontTools' feaLib and writes layout_goldens.txt from fontTools' subsets of it
-(tools/layout_dump.py writes the tables out line by line). tools/oracle.py drives fontTools, and optionally the
+(tools/layout_dump.py writes the tables out line by line). tools/make_var_fixture.py builds
+fixture_var.ttf with fontTools' fontBuilder and writes var_goldens.txt from
+fontTools' instances of it. tools/oracle.py drives fontTools, and optionally the
 opentype-sanitizer wheel's ots-sanitize, as foreign readers of our output.

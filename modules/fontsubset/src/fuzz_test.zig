@@ -20,7 +20,12 @@
 //!   - a subset of the whole subset is the same file;
 //!   - a web font packed as WOFF 1.0 unpacks to the same font file, as WOFF
 //!     2.0 to the same tables and the same outlines (`woff_test.zig`'s
-//!     decoder), or both refuse it as the font file does.
+//!     decoder), or both refuse it as the font file does;
+//!   - the variable fixture (half of its damage in fvar, gvar, avar, cvar,
+//!     MVAR and HVAR) pinned at no axis, a named instance, values in, at and
+//!     past each axis's ends, or an axis it does not have (refused by name):
+//!     the instance is refused as damaged or is a static font, every glyph
+//!     asked for in its place, and its subset again is the same file.
 
 const std = @import("std");
 const testing = std.testing;
@@ -35,8 +40,20 @@ const fixtures = [_][]const u8{
     @embedFile("testdata/fixture_cff.otf"),
     @embedFile("testdata/fixture_cid.otf"),
     @embedFile("testdata/fixture_layout.ttf"),
+    @embedFile("testdata/fixture_var.ttf"),
 };
-const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len, fixtures[3].len);
+const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len, fixtures[3].len, fixtures[4].len);
+
+/// Where variation table `k` of the variable fixture lies.
+fn varTable(k: usize) struct { usize, usize } {
+    const f = fixtures[4];
+    const names = [_]*const [4]u8{ "fvar", "gvar", "avar", "cvar", "MVAR", "HVAR" };
+    for (0..std.mem.readInt(u16, f[4..6], .big)) |i| {
+        const rec = f[12 + i * 16 ..][0..16];
+        if (std.mem.eql(u8, rec[0..4], names[k])) return .{ std.mem.readInt(u32, rec[8..12], .big), std.mem.readInt(u32, rec[12..16], .big) };
+    }
+    unreachable;
+}
 
 /// Where the layout fixture's GDEF, GPOS and GSUB lie (they are written
 /// together, in this order).
@@ -54,7 +71,7 @@ fn layoutRange() struct { usize, usize } {
     return .{ lo, hi };
 }
 
-const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused };
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -72,9 +89,14 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     const edges = [_]u16{ 0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x20, 0x100 };
     const in_layout = which == 3 and src.index(2) == 0;
     if (in_layout) mark(.layout_damaged);
+    const in_var = which == 4 and src.index(2) == 0;
+    if (in_var) mark(.var_damaged);
     const lo, const hi = layoutRange();
     for (0..src.index(6)) |_| {
-        const off = if (in_layout) lo + src.index(hi - lo - 1) else src.index(buf.len - 1);
+        const off = if (in_layout) lo + src.index(hi - lo - 1) else if (in_var) blk: {
+            const at, const len = varTable(src.index(6));
+            break :blk at + src.index(len - 1);
+        } else src.index(buf.len - 1);
         switch (src.index(3)) {
             0 => buf[off] = src.value(u8),
             1 => buf[off] ^= @as(u8, 1) << @intCast(src.index(8)),
@@ -92,7 +114,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     var set: fs.GlyphSet = try .init(gpa);
     defer set.deinit(gpa);
-    const near = [_]u21{ 0x20, 0x41, 0x61, 0xb4, 0xc1, 0xbd, 0x1f9, 0x300, 0x391, 0x410, 0x628, 0x2200, 0x4e00, 0x1f5ff, 0x10ffff };
+    const near = [_]u21{ 0x20, 0x41, 0x61, 0xb4, 0xc1, 0xbd, 0x1f9, 0x300, 0x391, 0x410, 0x628, 0x2200, 0x4e00, 0x1f5ff, 0x10ffff, 0x2d0, 0x1d00 };
     for (0..src.index(12)) |_| {
         const cp: u21 = @intCast(@min(0x10ffff, @as(u32, near[src.index(near.len)]) + @as(u32, @intCast(src.index(12)))));
         if (f.glyph(cp)) |g| {
@@ -109,10 +131,49 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         1 => .woff2,
         else => .sfnt,
     };
+    // a variable font: where to pin it
+    var axes: [256]fs.AxisValue = undefined;
+    var unknown_axis = false;
+    if (f.variation != null) {
+        mark(.var_parsed);
+        const n = f.axisCount();
+        if (n > axes.len) return error.TooManyAxes; // the fixture's 2400 bytes hold fewer
+        switch (src.index(4)) {
+            0 => {},
+            1 => if (f.namedInstanceCount() > 0) {
+                opts.axes = f.namedInstance(@intCast(src.index(f.namedInstanceCount())), &axes).?.axes;
+                mark(.var_named);
+            },
+            2 => {
+                for (axes[0..n], 0..) |*v, i| {
+                    const a = f.axis(@intCast(i)).?;
+                    const frac = @as(f64, @floatFromInt(src.index(1001))) / 1000;
+                    v.* = .{ .tag = a.tag, .value = switch (src.index(5)) {
+                        0 => a.min - 1,
+                        1 => a.max + 1,
+                        2 => a.default,
+                        else => a.min + (a.max - a.min) * frac,
+                    } };
+                }
+                opts.axes = axes[0..src.index(n + 1)];
+                mark(.var_values);
+            },
+            else => {
+                axes[0] = .{ .tag = "XXXX".*, .value = 1 };
+                opts.axes = axes[0..1];
+                unknown_axis = true;
+            },
+        }
+    }
     const packed_out = fs.subset(gpa, &f, &set, opts) catch |err| switch (err) {
         error.OutOfMemory, error.NoSuchGlyph => return err,
+        error.InvalidAxis => {
+            if (!unknown_axis) return err;
+            return mark(.axis_refused);
+        },
         error.SeacGlyph => return mark(.seac_refused),
         error.Malformed => {
+            if (f.variation != null) return mark(.var_refused);
             // a damaged GSUB, GPOS or GDEF refuses the web font, not the font for PDF
             if (opts.cmap and f.directory.find("GSUB") catch null != null) {
                 var pdf_opts = opts;
@@ -141,6 +202,8 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         else => return mark(.subset_refused),
     };
     defer gpa.free(packed_out);
+    if (unknown_axis) return error.UnknownAxisTaken;
+    const instanced = f.variation != null;
     // a packed web font: unpacked, and compared with the font file
     const out = switch (opts.flavor) {
         .sfnt => packed_out,
@@ -163,10 +226,14 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     }
     mark(.subset_made);
     const s = try fs.Font.parse(out, 0);
+    if (s.variation != null) return error.StillVariable;
+    if (instanced) mark(.var_instanced);
     if (s.outlines != f.outlines) return error.OutlinesChanged;
     if (s.glyph_count < set.glyphs().len) return error.GlyphsLost;
     if (s.glyph_count > set.glyphs().len) mark(.components_added);
-    if (s.glyf.len > f.glyf.len + s.glyph_count) return error.OutlinesGrew;
+    // an instance's outlines are packed anew: at most 5 bytes a point, which
+    // a source byte can repeat 256 times
+    if (s.glyf.len > (if (instanced) f.glyf.len * 1280 else f.glyf.len) + s.glyph_count) return error.OutlinesGrew;
     const has_layout = s.directory.find("GSUB") catch null != null or s.directory.find("GPOS") catch null != null or s.directory.find("GDEF") catch null != null;
     if (has_layout) mark(.layout_kept);
     if (!opts.cmap and has_layout) return error.LayoutInPdfSubset;
@@ -186,7 +253,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
             if (want != s.glyph(cp)) return error.MapWrong;
         };
     } else if (s.cmap != null) return error.MapWithoutOption;
-    for (set.glyphs(), 0..) |old, new| if (f.advance(old) != s.advance(@intCast(new))) return error.AdvanceChanged;
+    if (!instanced) for (set.glyphs(), 0..) |old, new| if (f.advance(old) != s.advance(@intCast(new))) return error.AdvanceChanged;
     // WOFF 2.0: the decoder rebuilt glyf and loca, the sum is the file's it was made from
     if (opts.flavor == .woff2) return;
     var sum: u32 = 0;
@@ -196,7 +263,9 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     var again: fs.GlyphSet = try .init(gpa);
     defer again.deinit(gpa);
     for (0..s.glyph_count) |g| _ = try again.add(gpa, @intCast(g));
-    const twice = try fs.subset(gpa, &s, &again, opts);
+    var again_opts = opts;
+    again_opts.axes = &.{}; // a static font now
+    const twice = try fs.subset(gpa, &s, &again, again_opts);
     defer gpa.free(twice);
     if (!std.mem.eql(u8, packed_out, twice)) return error.SecondSubsetDiffers;
 }
