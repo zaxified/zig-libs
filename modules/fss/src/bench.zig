@@ -36,11 +36,11 @@ fn benchCase(
     const s0 = @as([16]u8, @splat(0x3C));
     const s1 = @as([16]u8, @splat(0xC3));
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &1, &s0, &s1, &keys);
+    try D.genWithSeeds(&alpha, &1, &s0, &s1, &keys);
 
     // correctness first: both routes must agree, or the timing is of nothing
     for (0..prefix_len) |x| naive[x] = D.eval(0, &keys[0], @intCast(x));
-    D.evalFull(0, &keys[0], fast[0..prefix_len]);
+    try D.evalFull(0, &keys[0], fast[0..prefix_len]);
     try std.testing.expectEqualSlices(D.Elem, naive[0..prefix_len], fast[0..prefix_len]);
 
     const reps = 3;
@@ -51,7 +51,7 @@ fn benchCase(
         const a = nowNs();
         for (0..prefix_len) |x| naive[x] = D.eval(0, &keys[0], @intCast(x));
         const b = nowNs();
-        D.evalFull(0, &keys[0], fast[0..prefix_len]);
+        try D.evalFull(0, &keys[0], fast[0..prefix_len]);
         const c = nowNs();
         t_naive = @min(t_naive, b - a);
         t_fast = @min(t_fast, c - b);
@@ -114,7 +114,7 @@ fn benchMulti(
     }.run;
 
     naiveRoute(keys[0], naive, prefix_len);
-    M.evalEachFullWith(0, &keys[0], prefix_len, Sink{ .out = fast }, Sink.emit);
+    try M.evalEachFullWith(0, &keys[0], prefix_len, Sink{ .out = fast }, Sink.emit);
     try std.testing.expectEqualSlices(M.Elem, naive[0 .. prefix_len * k], fast[0 .. prefix_len * k]);
 
     const reps = 3;
@@ -125,7 +125,7 @@ fn benchMulti(
         const a = nowNs();
         naiveRoute(keys[0], naive, prefix_len);
         const b = nowNs();
-        M.evalEachFullWith(0, &keys[0], prefix_len, Sink{ .out = fast }, Sink.emit);
+        try M.evalEachFullWith(0, &keys[0], prefix_len, Sink{ .out = fast }, Sink.emit);
         const c = nowNs();
         t_naive = @min(t_naive, b - a);
         t_fast = @min(t_fast, c - b);
@@ -181,7 +181,7 @@ fn benchPrgPair(comptime n_bits: usize) !void {
             const a = nowNs();
             for (0..gens) |i| {
                 var keys: [2]D.Key = undefined;
-                D.genWithSeeds(&@intCast(i % D.domain_size), &1, &s0, &s1, &keys);
+                try D.genWithSeeds(&@intCast(i % D.domain_size), &1, &s0, &s1, &keys);
                 acc ^= keys[0].cw[0].s_cw[0];
             }
             const b = nowNs();
@@ -191,11 +191,11 @@ fn benchPrgPair(comptime n_bits: usize) !void {
         // (c) evalFull over the whole (small) domain
         var out: [1 << n_bits]D.Elem = undefined;
         var keys: [2]D.Key = undefined;
-        D.genWithSeeds(&7, &1, &s0, &s1, &keys);
+        try D.genWithSeeds(&7, &1, &s0, &s1, &keys);
         var t_eval: u64 = std.math.maxInt(u64);
         for (0..reps) |_| {
             const a = nowNs();
-            for (0..16) |_| D.evalFull(0, &keys[0], &out);
+            for (0..16) |_| try D.evalFull(0, &keys[0], &out);
             const b = nowNs();
             t_eval = @min(t_eval, b - a);
         }

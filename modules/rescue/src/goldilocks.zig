@@ -140,7 +140,7 @@ pub const inv_alpha: u64 = invModPMinus1(alpha);
 
 /// Extended Euclid over `u128` (values stay well inside it), returning
 /// `x^-1 mod (p - 1)`. `p - 1 = 2^32 * (2^32 - 1)` is composite, so this is a
-/// ring inverse, not a Fermat exponentiation.
+/// ring inverse, not a Fermat exponentiation. 0 when `x` has no inverse.
 pub fn invModPMinus1(x: u64) u64 {
     const m: i128 = @as(i128, P) - 1;
     var old_r: i128 = x;
@@ -156,7 +156,8 @@ pub fn invModPMinus1(x: u64) u64 {
         old_s = s;
         s = ns;
     }
-    std.debug.assert(old_r == 1); // gcd(x, p-1) == 1
+    // No inverse when `gcd(x, p-1) != 1`; 0 is never a valid answer otherwise.
+    if (old_r != 1) return 0;
     const inv = @mod(old_s, m);
     return @intCast(inv);
 }
@@ -398,4 +399,12 @@ test "pow agrees with a u128 ladder on full-width exponents" {
     // 2^64 = EPSILON and 2^96 = -1 (mod p), the two folds reduce128 rests on.
     try std.testing.expectEqual(EPSILON, pow(2, 64));
     try std.testing.expectEqual(P - 1, pow(2, 96));
+}
+
+test "sweep: invModPMinus1 of a value with no inverse is 0" {
+    // p - 1 = 2^32 * 3 * 5 * 17 * 257 * 65537.
+    for ([_]u64{ 0, 2, 3, 65537, P - 1 }) |x| try std.testing.expectEqual(@as(u64, 0), invModPMinus1(x));
+    try std.testing.expectEqual(@as(u64, 1), invModPMinus1(1));
+    const inv = invModPMinus1(alpha);
+    try std.testing.expectEqual(@as(u128, 1), (@as(u128, inv) * alpha) % (P - 1));
 }

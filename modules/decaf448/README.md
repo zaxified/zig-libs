@@ -57,6 +57,8 @@ try std.testing.expect(Element.scalarMul(g, &two).equals(p));
 ```zig
 const bytes = Element.encode(g);        // 56-byte RFC 9496 §5.3.2 encoding
 const back = try Element.decode(bytes); // RFC 9496 §5.3.1, rejects invalid
+// The identity (56 zero bytes) is a valid encoding. A protocol that forbids it checks:
+if (back.equals(Element.identity)) return error.IdentityElement;
 try std.testing.expect(back.equals(g));
 ```
 

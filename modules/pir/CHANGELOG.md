@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** `Database.record` returns `Error![]const u8`
+  (`error.IndexOutOfDomain` past `count()`) and `wordsPerRecord` returns
+  `Error!usize` (new member `error.ZeroWordLen`) where they asserted. Callers
+  add `try`; a `switch` over `pir.Error` needs the new member.
+- **2026-12-22** — **BEHAVIOURAL:** `query` and `queryKeyword` return
+  `error.SeedReuse` for two equal root seeds, as `Multi` and `Verified` already
+  did: with them each server could read the queried index off its share.
+
 - **2026-12-05** — **Faster (no API change):** `Word`/`TagWord` loads and stores go through `src/lew.zig` (`*align(1)` + `littleToNative`) instead of `std.mem.readInt`/`writeInt` (per-byte above 64 bits on Zig 0.17, ziglang/zig #36256); with the `fss` change `answer` is 2.0x (16-byte words) / 2.3x (32-byte words) faster. Bytes identical.
 
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run (223/240, 17 eq); 10 tests in `src/mutation_test.zig`; the unused `burn.codec_burn` constant removed.

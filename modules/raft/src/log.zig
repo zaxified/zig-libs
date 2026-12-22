@@ -103,10 +103,10 @@ pub const Log = struct {
     }
 
     /// Compact the log up to `index` (§7): entries `<= index` are dropped and
-    /// `index` becomes the snapshot's last index. `index` must be in
-    /// `(snap_index, lastIndex()]`.
+    /// `index` becomes the snapshot's last index. An index outside
+    /// `(snap_index, lastIndex()]` leaves the log unchanged.
     pub fn compactTo(self: *Log, index: LogIndex) void {
-        std.debug.assert(index > self.snap_index and index <= self.lastIndex());
+        if (index <= self.snap_index or index > self.lastIndex()) return;
         const t = self.termAt(index).?;
         const drop: usize = @intCast(index - self.snap_index);
         const rest = self.entries.items.len - drop;
@@ -223,4 +223,17 @@ test "a compacted log keeps its snapshot's last index and term, and nothing belo
     try testing.expectEqual(@as(LogIndex, 10), log.lastIndex());
     try testing.expectEqual(@as(?Term, 7), log.termAt(10));
     try testing.expectEqual(@as(?Term, null), log.termAt(11));
+}
+
+test "compactTo outside (snap_index, lastIndex] leaves the log unchanged" {
+    const gpa = std.testing.allocator;
+    var l = Log{};
+    defer l.deinit(gpa);
+    for (0..3) |i| try l.append(gpa, .{ .term = 1, .command = i });
+    l.compactTo(1);
+    for ([_]LogIndex{ 0, 1, 4, std.math.maxInt(LogIndex) }) |index| {
+        l.compactTo(index);
+        try std.testing.expectEqual(@as(LogIndex, 1), l.snap_index);
+        try std.testing.expectEqual(@as(LogIndex, 3), l.lastIndex());
+    }
 }

@@ -67,7 +67,7 @@ fn check(comptime S: type, v: V) !void {
     const vv = try (try p256.P256.fromSec1(&h)).mul(k, .big);
     try testing.expectEqualSlices(u8, &try hex(33, v.v), &vv.toCompressedSec1());
 
-    const pi = kp.prove(v.alpha);
+    const pi = try kp.prove(v.alpha);
     try testing.expectEqualSlices(u8, &try hex(vrf.proof_len, v.pi), &pi);
     const beta = try S.proofToHash(&pi);
     try testing.expectEqualSlices(u8, &try hex(32, v.beta), &beta);
@@ -92,7 +92,7 @@ test "P-256 suites: tamper, wrong key, wrong alpha and cross-suite proofs are re
     inline for (.{ vrf.tai, vrf.sswu }, .{ vrf.sswu, vrf.tai }) |S, Other| {
         var kp: S.KeyPair = undefined;
         try S.KeyPair.init(&kp, &sk);
-        const pi = kp.prove("alpha");
+        const pi = try kp.prove("alpha");
         _ = try S.verify(&kp.pk, "alpha", &pi);
         try testing.expectError(error.InvalidProof, S.verify(&kp.pk, "alphb", &pi));
         try testing.expectError(error.InvalidProof, Other.verify(&kp.pk, "alpha", &pi));
@@ -128,4 +128,24 @@ test "P-256 suites: SK outside [1, q-1] is InvalidSecretKey" {
     one[31] = 1;
     try vrf.tai.KeyPair.init(&kp, &one);
     try testing.expectEqualSlices(u8, &p256.P256.basePoint.toCompressedSec1(), &kp.pk);
+}
+
+test "sweep 2026-12-22: P-256 prove refuses a hand-filled key pair whose SK is 0, q or above" {
+    const q: u256 = p256.scalar.field_order;
+    inline for (.{ vrf.tai, vrf.sswu }) |S| {
+        var kp: S.KeyPair = undefined;
+        try S.KeyPair.init(&kp, &try hex(32, sk_a));
+        for ([_]u256{ 0, q, q + 1, std.math.maxInt(u256) }) |sk| {
+            var bad: S.KeyPair = .{ .sk = undefined, .pk = kp.pk };
+            std.mem.writeInt(u256, &bad.sk, sk, .big);
+            try testing.expectError(error.InvalidSecretKey, bad.prove("alpha"));
+        }
+        // The largest key in range still proves, filled in by hand too.
+        var last: [32]u8 = undefined;
+        std.mem.writeInt(u256, &last, q - 1, .big);
+        try S.KeyPair.init(&kp, &last);
+        const by_hand: S.KeyPair = .{ .sk = last, .pk = kp.pk };
+        const pi = try by_hand.prove("alpha");
+        _ = try S.verify(&kp.pk, "alpha", &pi);
+    }
 }

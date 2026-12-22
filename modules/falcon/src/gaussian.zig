@@ -93,7 +93,7 @@ pub const Prng = struct {
             while (v < 14) : (v += 1) st[v] +%= u32le(p.state[(v - 4) * 4 .. (v - 4) * 4 + 4]);
             st[14] +%= u32le(p.state[40..44]) ^ @as(u32, @truncate(cc));
             st[15] +%= u32le(p.state[44..48]) ^ @as(u32, @truncate(cc >> 32));
-            cc += 1;
+            cc +%= 1; // mod 2^64, as the reference's uint64_t: seed bytes 48..56 may be all ones
             v = 0;
             while (v < 16) : (v += 1) {
                 const idx = (u << 2) + (v << 5);
@@ -192,6 +192,8 @@ pub fn gaussian0(p: *Prng) i32 {
 }
 
 /// Sample a bit with probability exp(-x), x >= 0 (reference `BerExp`).
+/// Precondition: `|x| < 2^31 ln 2` (illegal behaviour above; `samplerZ`'s
+/// precondition keeps it far below).
 pub fn berExp(p: *Prng, x: f64, ccs: f64) bool {
     var s: i32 = @intCast(fpr.trunc(fpr.mul(x, fpr.inv_log2)));
     const r = fpr.sub(x, fpr.mul(fpr.of(s), fpr.log2));
@@ -215,6 +217,12 @@ pub fn berExp(p: *Prng, x: f64, ccs: f64) bool {
 /// inverse std-dev `isigma`, with `sigma_min` the degree's minimum
 /// (reference `Zf(sampler)`). Reproduces the reference's PRNG consumption
 /// order exactly, which is required for KAT-exact signatures.
+///
+/// Precondition, held by every basis key generation accepts and checked by
+/// nobody here (this is the signer's innermost loop): `|mu| < 2^30` and
+/// `isigma <= 1/sigma_min_v`. Outside it the conversions are illegal
+/// behaviour, and with a much larger `isigma` no draw is ever accepted, so
+/// the call does not return.
 pub fn samplerZ(p: *Prng, mu: f64, isigma: f64, sigma_min_v: f64) i32 {
     const s: i32 = @intCast(fpr.floor(mu));
     const r = fpr.sub(mu, fpr.of(s));

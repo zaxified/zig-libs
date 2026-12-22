@@ -601,7 +601,12 @@ fn buildFromDir(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dynamic: []
     var files: std.ArrayList(File) = .empty;
     var oversize: std.ArrayList([]const u8) = .empty;
     var walker = try dir.walkSelectively(gpa);
-    defer walker.deinit();
+    defer {
+        // `SelectiveWalker.deinit` closes nothing: leave every directory still
+        // entered after an error. `leave` closes all but the root, `dir`.
+        while (walker.stack.items.len > 0) walker.leave(io);
+        walker.deinit();
+    }
     while (try walker.next(io)) |entry| {
         if (entry.basename.len != 0 and entry.basename[0] == '.') continue;
         switch (entry.kind) {
@@ -1591,6 +1596,71 @@ test "paths: duplicates, empty and dot segments are refused; reload swaps conten
     // A failed reload keeps the old contents.
     try testing.expectError(error.BadPath, c.reload(&.{.{ .path = "..", .bytes = md }}, &.{}));
     try testing.expectEqual(@as(usize, 1), c.skills().len);
+}
+
+/// `std.testing.io`'s vtable with a directory read that fails once, on the
+/// `fail_at`-th call.
+const FailingRead = struct {
+    var real: *const std.Io.VTable = undefined;
+    var calls: usize = 0;
+    var fail_at: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn dirRead(userdata: ?*anyopaque, reader: *std.Io.Dir.Reader, entries: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
+        const nth = calls;
+        calls += 1;
+        if (nth == fail_at) return error.Canceled;
+        return real.dirRead(userdata, reader, entries);
+    }
+
+    fn io(base: std.Io, at: usize) std.Io {
+        real = base.vtable;
+        calls = 0;
+        fail_at = at;
+        table = base.vtable.*;
+        table.dirRead = dirRead;
+        return .{ .userdata = base.userdata, .vtable = &table };
+    }
+};
+
+fn openDescriptors(io: std.Io) !usize {
+    var fds = try std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    defer fds.close(io);
+    var it = fds.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+test "loadDir: a canceled read at any depth is passed on and leaves no directory open" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // counts /proc/self/fd
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/f", .data = "x" });
+
+    const before = try openDescriptors(io);
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        // A fresh handle: the walk moves the root's read position.
+        var top = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer top.close(io);
+        const failing = FailingRead.io(io, at);
+        var result = Catalog.loadDir(testing.allocator, failing, top, &.{}, .{});
+        if (FailingRead.calls <= at) {
+            var catalog = try result;
+            catalog.deinit();
+            break;
+        }
+        if (result) |*catalog| {
+            catalog.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Canceled, err);
+    }
+    // At least one read failed two levels down.
+    try testing.expect(at >= 3);
+    try testing.expectEqual(before, try openDescriptors(io));
 }
 
 test "loadDir: reads a tree, skips dot entries and symlinks" {

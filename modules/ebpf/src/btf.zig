@@ -130,6 +130,12 @@ pub const max_member_visits: u32 = 100_000;
 /// legitimate BTF.
 pub const max_blob_bytes: usize = 256 << 20;
 
+/// The longest string `parse` accepts. Every name lookup scans to the NUL, once
+/// per type, member or relocation that asks, so a string must not grow with the
+/// blob. Kernel identifiers are at most 512 bytes; source lines in `.BTF.ext`
+/// are the long ones.
+pub const max_string_len: usize = 32 << 10;
+
 /// eBPF is a 64-bit ISA regardless of the host, so a `BTF_KIND_PTR` is always
 /// 8 bytes wide — `sizeOf` does not consult the host's `usize`.
 pub const pointer_size: u64 = 8;
@@ -884,6 +890,11 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: ParseOptions) Pars
         if (strings[str_len - 1] != 0) return error.MalformedBtf;
     } else if (str_len != 0) {
         if (strings[str_len - 1] != 0) return error.MalformedBtf;
+    }
+
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, strings, from, 0)) |nul| : (from = nul + 1) {
+        if (nul - from > max_string_len) return error.MalformedBtf;
     }
 
     // Walk the type section once, sizing every record. This is what makes
@@ -3267,4 +3278,24 @@ test "parse: hdr_len below the header size is refused even when the shifted layo
     std.mem.writeInt(u32, b[8..12], 4, native_endian);
     std.mem.writeInt(u32, b[16..20], 4 + 12, native_endian);
     try testing.expectError(error.MalformedBtf, parse(gpa, b, .{}));
+}
+
+test "no-panic: a string longer than any name or source line is refused" {
+    const gpa = testing.allocator;
+    const s = try gpa.alloc(u8, max_string_len + 1);
+    defer gpa.free(s);
+    @memset(s, 'a');
+    for ([_]usize{ max_string_len, max_string_len + 1 }) |len| {
+        var raw = try RawBtf.init(gpa);
+        defer raw.deinit(gpa);
+        _ = try raw.str(gpa, s[0..len]);
+        const blob = try raw.finish(gpa);
+        defer gpa.free(blob);
+        if (len > max_string_len) {
+            try testing.expectError(error.MalformedBtf, parse(gpa, blob, .{}));
+        } else {
+            var ok = try parse(gpa, blob, .{});
+            ok.deinit();
+        }
+    }
 }

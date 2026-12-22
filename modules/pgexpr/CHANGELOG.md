@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (fix):** `max_built_text` (1 MiB) bounds every function that can make a text longer
+  than the one it was given, not only `repeat`, `lpad` and `rpad`: `replace`, `regexp_replace`, `overlay` (a count below
+  zero), `like_escape`, `similar_to_escape`, what `array_to_string` adds between the elements, and an array written as
+  text by a cast or by `concat`. One `replace` inside another doubled the text at each level, so an expression of a few
+  hundred bytes asked for any amount of memory. A longer text that the record holds is still read, and rewritten when it
+  does not grow (an array of more than 1 MiB as text is `Unsupported`).
 - **2026-12-22** — **NEW, BREAKING (`ast.Type`, `ast.Value`, `ast.Func`, `ast.Node.Op`):** arrays in a rule (Backlog G7).
   A column declared `integer[]` or `_int4` (and so for `boolean`, `smallint`, `bigint`, `numeric`, `text`, `character
   varying`, `date`, `timestamp`, `timestamptz`, `time`, `interval`, `jsonb`) was `.other` and is now `.int4_array` …

@@ -43,9 +43,25 @@ pub const Release = struct {
 /// A patch is kept only when it is at most this much smaller than the stored whole file.
 pub const min_delta_gain_percent = 10;
 
+/// `std.SemanticVersion.parse` without what `std.SemanticVersion.order` cannot
+/// compare: it takes a pre-release identifier that begins with more digits than
+/// a `usize` holds and goes on with letters, and `order` then runs into
+/// `unreachable`. Such a text is no version here.
+pub fn parseVersion(text: []const u8) ?std.SemanticVersion {
+    const v = std.SemanticVersion.parse(text) catch return null;
+    var ids = std.mem.splitScalar(u8, v.pre orelse return v, '.');
+    while (ids.next()) |id| _ = std.fmt.parseUnsigned(usize, id, 10) catch |e| switch (e) {
+        error.Overflow => return null,
+        error.InvalidCharacter => {},
+    };
+    return v;
+}
+
 pub const Error = error{
     /// A name, a version, notes or a target that cannot be, two files for one
-    /// target, or none.
+    /// target, or none; also a file name (`<app>-<version>-<target>…`, or a
+    /// patch's) that is over 200 characters, or notes that make the manifest
+    /// `max_manifest` long or longer: no program would take such a release.
     BadRelease,
     /// The directory offers this version or a newer one.
     NotNewer,
@@ -60,24 +76,28 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const version = std.SemanticVersion.parse(release.version) catch return error.BadRelease;
+    const version = parseVersion(release.version) orelse return error.BadRelease;
     if (release.min_version) |v| {
-        const least = std.SemanticVersion.parse(v) catch return error.BadRelease;
+        const least = parseVersion(v) orelse return error.BadRelease;
         if (least.order(version) == .gt) return error.BadRelease;
     }
     if (!selfupdate.goodName(release.app) or release.files.len == 0 or !std.unicode.utf8ValidateSlice(release.notes)) return error.BadRelease;
     for (release.files, 0..) |f, i| {
         if (!selfupdate.goodName(f.target) or f.from.len > selfupdate.max_deltas) return error.BadRelease;
         for (release.files[0..i]) |g| if (std.mem.eql(u8, f.target, g.target)) return error.BadRelease;
+        // the names `check` will ask `goodName` about
+        const name = try fileName(a, release, f);
+        if (!selfupdate.goodName(name)) return error.BadRelease;
+        if (f.from.len != 0 and !selfupdate.goodName(try patchName(a, name, @splat('0')))) return error.BadRelease;
     }
     if (try current(a, io, key, to)) |m| {
         if (!std.mem.eql(u8, m.app, release.app)) return error.ForeignManifest;
-        const there = std.SemanticVersion.parse(m.version) catch return error.ForeignManifest;
+        const there = parseVersion(m.version) orelse return error.ForeignManifest;
         if (version.order(there) != .gt) return error.NotNewer;
     }
     const files = try a.alloc(Manifest.File, release.files.len);
     for (release.files, files) |f, *out| {
-        const name = try a.print("{s}-{s}-{s}{s}{s}", .{ release.app, release.version, f.target, if (std.mem.endsWith(u8, f.target, "-windows")) ".exe" else "", if (f.zstd) ".zst" else "" });
+        const name = try fileName(a, release, f);
         out.* = try put(a, io, f.path, to, name, if (f.zstd) release.zstd_level else null);
         out.target = f.target;
         out.deltas = try deltas(gpa, a, io, f, out.*, release.zstd_level, to);
@@ -92,9 +112,20 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
         .files = files,
     };
     const text = try a.print("{f}\n", .{std.json.fmt(m, .{ .whitespace = .indent_2 })});
+    if (text.len >= selfupdate.max_manifest) return error.BadRelease;
     const signature = try sign(a, key, text, try a.print("{s} {s}", .{ release.app, release.version }));
     try swapping.writeWhole(io, to, selfupdate.signature_name, signature);
     try swapping.writeWhole(io, to, selfupdate.manifest_name, text);
+}
+
+/// `<app>-<version>-<target>`, `.exe` for Windows, `.zst` when compressed.
+fn fileName(a: Allocator, release: *const Release, f: Release.Built) Allocator.Error![]const u8 {
+    return a.print("{s}-{s}-{s}{s}{s}", .{ release.app, release.version, f.target, if (std.mem.endsWith(u8, f.target, "-windows")) ".exe" else "", if (f.zstd) ".zst" else "" });
+}
+
+/// The patch to the file `whole` from the build whose SHA-256 begins with `from`.
+fn patchName(a: Allocator, whole: []const u8, from: [16]u8) Allocator.Error![]const u8 {
+    return a.print("{s}-from-{s}.zstpatch", .{ std.mem.cutSuffix(u8, whole, ".zst") orelse whole, &from });
 }
 
 /// The text of `manifest.json.minisig`, as the minisign program writes it.
@@ -167,7 +198,7 @@ fn deltas(gpa: Allocator, a: Allocator, io: Io, built: Release.Built, whole: Man
         std.crypto.hash.sha2.Sha256.hash(old, &digest, .{});
         const from_hex = try a.print("{x}", .{&digest});
         if (std.mem.eql(u8, from_hex, whole.sha256)) continue;
-        const name = try a.print("{s}-from-{s}.zstpatch", .{ std.mem.cutSuffix(u8, whole.name, ".zst") orelse whole.name, from_hex[0..16] });
+        const name = try patchName(a, whole.name, from_hex[0..16].*);
         var seen = false;
         for (list.items) |d| seen = seen or std.mem.eql(u8, d.name, name);
         if (seen) continue;

@@ -258,8 +258,9 @@ pub fn leaderCommitIndex(current_term: Term, commit_index: LogIndex, match_index
     const needed = node_count / 2 + 1;
     var n: LogIndex = log.lastIndex();
     while (n > commit_index) : (n -= 1) {
-        // n ∈ (commit_index, lastIndex] is always in range.
-        const t = log.termAt(n).?;
+        // Below the snapshot there is no term left to read (only when a caller
+        // passes a `commit_index` under `log.snap_index`): nothing there commits.
+        const t = log.termAt(n) orelse break;
         // Figure 8, the crux: NEVER directly commit an entry from another term.
         // An older-term entry on a majority can still be overwritten by a
         // future leader that never saw it (its electorate needs no overlap with
@@ -288,7 +289,7 @@ pub fn leaderCommitIndex(current_term: Term, commit_index: LogIndex, match_index
 pub fn leaderCommitIndexJoint(current_term: Term, commit_index: LogIndex, match_index: []const LogIndex, incoming: []const bool, outgoing: ?[]const bool, log: *const Log) LogIndex {
     var n: LogIndex = log.lastIndex();
     while (n > commit_index) : (n -= 1) {
-        const t = log.termAt(n).?;
+        const t = log.termAt(n) orelse break; // as in `leaderCommitIndex`
         if (t < current_term) break; // Figure 8: only a current-term entry commits directly
         if (t > current_term) continue;
         if (!majorityAt(match_index, incoming, n)) continue;
@@ -676,4 +677,17 @@ test "§5.4.2 commit: an entry of a LATER term than the leader's own is never co
     const m3 = [_]LogIndex{ 3, 3, 3 };
     try testing.expectEqual(@as(LogIndex, 2), leaderCommitIndex(2, 0, &m3, 3, &m));
     try testing.expectEqual(@as(LogIndex, 2), leaderCommitIndexJoint(2, 0, &m3, &all, null, &m));
+}
+
+test "§5.4.2 commit: a commit_index below the snapshot finds nothing to commit" {
+    const gpa = testing.allocator;
+    var l = try buildLog(gpa, &.{ 2, 2, 2 });
+    defer l.deinit(gpa);
+    l.compactTo(2);
+    const match = [_]LogIndex{ 0, 0, 0 };
+    const all = [_]bool{ true, true, true };
+    // No index has a majority, so the scan reaches the entries the snapshot
+    // removed.
+    try testing.expectEqual(@as(LogIndex, 0), leaderCommitIndex(2, 0, &match, 3, &l));
+    try testing.expectEqual(@as(LogIndex, 0), leaderCommitIndexJoint(2, 0, &match, &all, null, &l));
 }

@@ -247,10 +247,14 @@ pub fn loadBtfById(gpa: std.mem.Allocator, id: u32, base: ?*const btf.Btf) (Erro
     const fd = try btfFdById(id);
     defer _ = linux.close(fd);
     const bytes = try btfBlob(gpa, fd);
-    return btf.parse(gpa, bytes, .{ .base = base, .own_bytes = true }) catch |e| {
-        gpa.free(bytes);
-        return e;
-    };
+    return parseFetched(gpa, bytes, base);
+}
+
+/// Parse a blob fetched from the kernel and take ownership of it. `bytes` is
+/// consumed on every path: `btf.parse` frees an owned blob when it fails, so
+/// the caller must not.
+pub fn parseFetched(gpa: std.mem.Allocator, bytes: []u8, base: ?*const btf.Btf) btf.ParseError!btf.Btf {
+    return btf.parse(gpa, bytes, .{ .base = base, .own_bytes = true });
 }
 
 /// The id of the BTF object a loaded program carries (`bpf_prog_info.btf_id`;
@@ -441,4 +445,17 @@ test "mutation 2026-11-27: errno mapping, the NUL-terminated path, the query att
     const q = buildQueryAttr(7, .cgroup_inet_egress, .{}, &ids);
     try testing.expectEqual(@as(u32, @backingInt(BPF.AttachType.cgroup_inet_egress)), q.attach_type);
     try testing.expectEqual(@as(u32, 0), q.attach_flags);
+}
+
+test "no-panic: a fetched blob that does not parse is freed once" {
+    const gpa = std.testing.allocator;
+    // header, no types, strings "x\0": a split blob, refused without a base
+    const blob = try gpa.alloc(u8, 26);
+    @memset(blob, 0);
+    std.mem.writeInt(u16, blob[0..2], 0xeb9f, .native);
+    blob[2] = 1;
+    std.mem.writeInt(u32, blob[4..8], 24, .native);
+    std.mem.writeInt(u32, blob[20..24], 2, .native);
+    blob[24] = 'x';
+    try std.testing.expectError(error.SplitBtfNeedsBase, parseFetched(gpa, blob, null));
 }

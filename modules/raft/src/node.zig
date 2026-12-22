@@ -572,7 +572,7 @@ pub const Node = struct {
         var first: LogIndex = 1;
         var last_term: Term = 0;
         if (r.snapshot) |sn| {
-            if (sn.index == 0 or sn.term == 0 or sn.term > hs.term) return error.InvalidRestore;
+            if (sn.index == 0 or sn.index > types.max_log_index or sn.term == 0 or sn.term > hs.term) return error.InvalidRestore;
             if (!self.confValid(sn.conf)) return error.InvalidRestore;
             first = sn.index + 1;
             last_term = sn.term;
@@ -700,7 +700,7 @@ pub const Node = struct {
     // ── inputs ──────────────────────────────────────────────────────────────
 
     pub fn tick(self: *Node) Allocator.Error!void {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (self.role == .leader) {
             // etcd's `tickHeartbeat`: once per (un-jittered) election timeout,
             // the quorum check and the transfer deadline.
@@ -743,7 +743,7 @@ pub const Node = struct {
     /// first (watch `entryAt(index).term`: a different term means it was
     /// overwritten). The bytes are copied.
     pub fn propose(self: *Node, bytes: []const u8) ProposeError!LogIndex {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (self.role != .leader) return error.NotLeader;
         if (self.transferee != no_vote) return error.ProposalDropped;
         // Bounded by the per-message byte cap, not only by the wire's u32
@@ -771,7 +771,7 @@ pub const Node = struct {
     /// leading until the change commits, without counting itself, then steps
     /// down (thesis §4.2.2).
     pub fn proposeConfChange(self: *Node, changes: []const ConfChange) ConfChangeError!LogIndex {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (self.role != .leader) return error.NotLeader;
         if (self.transferee != no_vote) return error.ProposalDropped;
         if (self.joint or self.conf_index > self.commit or !self.committedInTerm()) return error.ConfChangePending;
@@ -848,7 +848,7 @@ pub const Node = struct {
     /// up to `index` — a crash in between leaves both, and `Restore` wants
     /// only the entries after the snapshot.
     pub fn compact(self: *Node, index: LogIndex, data: []const u8) CompactError!void {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (index <= self.log.snap_index) return error.Compacted;
         if (index > self.applied) return error.NotApplied;
         const gpa = self.gpa;
@@ -928,7 +928,7 @@ pub const Node = struct {
     /// a transfer under way (all as etcd/raft). The target must be a voter
     /// (`InvalidTarget`; etcd/raft ignores a transfer to a learner).
     pub fn transferLeadership(self: *Node, target: NodeId) TransferError!void {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (target >= self.voters.len) return error.InvalidTarget;
         if (self.role != .leader) return error.NotLeader;
         if (target != self.cfg.id and !self.isVoter(target)) return error.InvalidTarget;
@@ -955,7 +955,7 @@ pub const Node = struct {
     /// no `ReadState`: the caller times out and asks again, on the new leader.
     /// Followers do not forward (as `propose`): `error.NotLeader`.
     pub fn readIndex(self: *Node, ctx: u64) ReadError!void {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (self.role != .leader) return error.NotLeader;
         try self.reads.append(self.gpa, .{ .ctx = ctx, .index = 0, .seq = 0 });
         try self.startReads();
@@ -971,8 +971,14 @@ pub const Node = struct {
         try self.step(m);
     }
 
+    /// The call order of the module doc is a caller contract: between `ready`
+    /// and `advance` the node must not change. Checked in every build mode.
+    fn checkNotInReady(self: *const Node) void {
+        if (self.in_ready) @panic("raft: the node was used between ready() and advance()");
+    }
+
     pub fn step(self: *Node, m: Message) Allocator.Error!void {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         // Any server id may send (one being added, one just removed); an id
         // outside `max_servers` cannot exist.
         if (m.to != self.cfg.id or m.from >= self.voters.len or m.from == self.cfg.id) {
@@ -981,6 +987,12 @@ pub const Node = struct {
         }
         switch (m.body) {
             .append_req => |a| {
+                // `Message.decode` refuses these; a message built by another
+                // codec reaches here unchecked.
+                if (a.prev_log_index > types.max_log_index -| a.entries.len) {
+                    self.malformed_dropped += 1;
+                    return;
+                }
                 if (appendBytes(a.entries) > self.cfg.max_append_bytes) {
                     // A hostile or misconfigured leader: refused before anything
                     // is allocated for its entries. No reply (a drop is what
@@ -995,7 +1007,7 @@ pub const Node = struct {
                     return;
                 };
             },
-            .snapshot => |sn| if (!self.confValid(sn.conf)) {
+            .snapshot => |sn| if (sn.index > types.max_log_index or !self.confValid(sn.conf)) {
                 self.malformed_dropped += 1;
                 return;
             },
@@ -1023,7 +1035,7 @@ pub const Node = struct {
     }
 
     pub fn ready(self: *Node) Allocator.Error!Ready {
-        std.debug.assert(!self.in_ready);
+        self.checkNotInReady();
         if (self.bcast_pending) {
             // Belt and braces for H1: only a leader broadcasts.
             if (self.role == .leader) try self.bcastAppend() else self.bcast_pending = false;
@@ -1058,7 +1070,8 @@ pub const Node = struct {
 
     /// Everything the last `ready` returned is persisted, sent and applied.
     pub fn advance(self: *Node) Allocator.Error!void {
-        std.debug.assert(self.in_ready);
+        if (!self.in_ready) @panic("raft: advance() without ready()");
+        // Every call that could move the log panics while `in_ready`.
         std.debug.assert(self.ready_last == self.lastIndex());
         self.in_ready = false;
         self.hs_dirty = false;
@@ -1188,11 +1201,17 @@ pub const Node = struct {
     }
 
     fn becomeLeader(self: *Node) Allocator.Error!void {
+        // §8: a fresh leader commits a no-op of its own term, which is what
+        // lets the Figure-8 rule pull earlier-term entries in behind it. It is
+        // appended before the role changes: if that fails, a node that already
+        // called itself leader would answer reads with a commit index no entry
+        // of its term stands behind.
+        const noop = try self.appendLocal(.noop, "");
         self.role = .leader;
         self.leader = self.cfg.id;
-        // nextIndex starts AT the no-op below, so the first AppendEntries
-        // carries it instead of failing one consistency check per follower.
-        @memset(self.next, self.lastIndex() + 1);
+        // nextIndex starts AT the no-op, so the first AppendEntries carries it
+        // instead of failing one consistency check per follower.
+        @memset(self.next, noop);
         @memset(self.match, 0);
         self.match[self.cfg.id] = self.stable;
         @memset(self.infl_count, 0);
@@ -1204,12 +1223,10 @@ pub const Node = struct {
         self.recent_active[self.cfg.id] = true;
         self.election_elapsed = 0;
         self.transferee = no_vote;
-        // §8: a fresh leader commits a no-op of its own term, which is what
-        // lets the Figure-8 rule pull earlier-term entries in behind it.
         self.reads.clearRetainingCapacity();
         @memset(self.read_ack, 0);
         self.read_seq = 0;
-        self.term_start = try self.appendLocal(.noop, "");
+        self.term_start = noop;
         try self.bcastAppend();
     }
 
@@ -4618,4 +4635,61 @@ test "fingerprint covers an entry's position, term, kind and bytes" {
     e = base;
     e.data = "b";
     try testing.expect(fingerprint(e) != f);
+}
+
+// ── No-panic sweep: indexes from outside, allocation failure at election ──────
+
+test "step drops a message whose log index is past types.max_log_index" {
+    const gpa = testing.allocator;
+    var node = try Node.init(gpa, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{});
+    defer node.deinit();
+    var conf: [24]u8 = undefined;
+    const conf_len = (message.Membership{ .voters = &.{ 0, 1, 2 } }).encode(&conf);
+    try node.step(.{ .from = 1, .to = 0, .body = .{ .snapshot = .{
+        .term = 2,
+        .index = std.math.maxInt(LogIndex),
+        .snap_term = 1,
+        .conf = conf[0..conf_len],
+        .data = "",
+    } } });
+    try node.step(.{ .from = 1, .to = 0, .body = .{ .append_req = .{
+        .term = 2,
+        .prev_log_index = std.math.maxInt(LogIndex),
+        .prev_log_term = 1,
+        .leader_commit = 0,
+        .entries = &.{},
+    } } });
+    try testing.expectEqual(@as(u64, 2), node.malformed_dropped);
+    try testing.expectEqual(@as(LogIndex, 0), node.lastIndex());
+    _ = try node.ready();
+    try node.advance();
+}
+
+test "restore refuses a snapshot index past types.max_log_index" {
+    const gpa = testing.allocator;
+    var conf: [24]u8 = undefined;
+    const conf_len = (message.Membership{ .voters = &.{ 0, 1, 2 } }).encode(&conf);
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{
+        .hard_state = .{ .term = 2 },
+        .snapshot = .{ .index = std.math.maxInt(LogIndex), .term = 1, .conf = conf[0..conf_len], .data = "" },
+    }));
+}
+
+test "a node that cannot append its no-op does not become leader" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var node = try Node.init(failing.allocator(), .{ .id = 0, .cluster_size = 3, .election_ticks = 2, .election_jitter_ticks = 0, .seed = 0 }, .{});
+    defer node.deinit();
+    for (0..2) |_| try node.tick();
+    try testing.expectEqual(Role.candidate, node.role);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    const vote = Message{ .from = 1, .to = 0, .body = .{ .vote_resp = .{ .term = 1, .granted = true } } };
+    try testing.expectError(error.OutOfMemory, node.step(vote));
+    try testing.expectEqual(Role.candidate, node.role);
+    // With memory back, the next grant elects it.
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try node.step(vote);
+    try testing.expectEqual(Role.leader, node.role);
+    try testing.expectEqual(@as(LogIndex, 1), node.lastIndex());
 }

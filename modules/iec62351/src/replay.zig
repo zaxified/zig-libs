@@ -318,6 +318,8 @@ pub const SvGuard = struct {
     pub fn check(g: *const SvGuard, id: SvIdentity, now_ns: u64) Verdict {
         const o = g.options;
         if (o.require_synchronised and id.smp_synch == 0) return .reject_not_synchronised;
+        // Also for the first frame: an accepted one becomes the reference.
+        if (o.smp_rate != 0 and id.smp_cnt >= o.smp_rate) return .reject_sample_out_of_window;
 
         const prev = g.state orelse return .accept_first;
         if (o.max_idle_ns != 0 and now_ns -| prev.last_seen_ns > o.max_idle_ns) {
@@ -326,9 +328,9 @@ pub const SvGuard = struct {
         if (id.conf_rev != prev.conf_rev) return .reject_config_revision;
 
         const modulus: u32 = if (o.smp_rate == 0) 1 << 16 else o.smp_rate;
-        if (o.smp_rate != 0 and id.smp_cnt >= o.smp_rate) return .reject_sample_out_of_window;
-
-        const delta: u32 = (@as(u32, id.smp_cnt) +% modulus - @as(u32, prev.smp_cnt)) % modulus;
+        // `prev` is reduced too: `options` and `state` are plain fields, so
+        // the rate may have changed since the sample was stored.
+        const delta: u32 = (@as(u32, id.smp_cnt) + modulus - prev.smp_cnt % modulus) % modulus;
         if (delta == 0) return .reject_replay_sequence;
         if (delta > o.max_forward_gap) return .reject_sample_out_of_window;
         return .accept_in_sequence;
@@ -835,4 +837,22 @@ test "mutation: SV - local clock, idle bound, default counter wrap, stored state
         try testing.expectEqual(Verdict.reject_sample_out_of_window, g.check(.{ .smp_cnt = 201, .conf_rev = 9 }, t0));
         try testing.expectEqual(Verdict.reject_replay_sequence, g.check(.{ .smp_cnt = 100, .conf_rev = 9 }, t0));
     }
+}
+
+test "SV: a first smpCnt at or past smp_rate is refused and does not become the reference" {
+    var g: SvGuard = .init(.{ .smp_rate = 4000 });
+    try testing.expectEqual(Verdict.reject_sample_out_of_window, g.accept(.{ .smp_cnt = 4000 }, t0));
+    try testing.expectEqual(Verdict.reject_sample_out_of_window, g.accept(.{ .smp_cnt = 65535 }, t0));
+    try testing.expect(g.state == null);
+    try testing.expectEqual(Verdict.accept_first, g.accept(.{ .smp_cnt = 3999 }, t0));
+    try testing.expectEqual(Verdict.accept_in_sequence, g.accept(.{ .smp_cnt = 0 }, t0));
+}
+
+test "SV: a stored smpCnt past a rate set later is reduced, not subtracted below zero" {
+    var g: SvGuard = .init(.{});
+    try testing.expectEqual(Verdict.accept_first, g.accept(.{ .smp_cnt = 4500 }, t0));
+    g.options.smp_rate = 4000; // 4500 % 4000 = 500
+    try testing.expectEqual(Verdict.accept_in_sequence, g.check(.{ .smp_cnt = 501 }, t0));
+    try testing.expectEqual(Verdict.reject_replay_sequence, g.check(.{ .smp_cnt = 500 }, t0));
+    try testing.expectEqual(Verdict.reject_sample_out_of_window, g.check(.{ .smp_cnt = 0 }, t0));
 }

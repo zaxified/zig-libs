@@ -72,8 +72,11 @@ pub const Match = union(enum) {
 };
 
 /// Whether the leading `bits` bits of `a` and `b` are equal.
-fn samePrefix(a: []const u8, b: []const u8, bits: u8) bool {
-    std.debug.assert(a.len == b.len and bits <= a.len * 8);
+fn samePrefix(a: []const u8, b: []const u8, len: u8) bool {
+    std.debug.assert(a.len == b.len);
+    // A prefix length past the address (`Match.prefixValid` is false) compares
+    // the whole address.
+    const bits: usize = @min(len, a.len * 8);
     const whole = bits / 8;
     if (!std.mem.eql(u8, a[0..whole], b[0..whole])) return false;
     const rem: u4 = @intCast(bits % 8);
@@ -263,4 +266,14 @@ test "match overlap: a different family never overlaps, whichever side asks" {
     const v6_dst: Match = .{ .ipv6 = .{ .addr = @splat(1), .dir = .dst } };
     try testing.expect(!v6_src.overlaps(v6_dst));
     try testing.expect(v6_src.overlaps(v6_src));
+}
+
+test "sweep: overlaps with a prefix length past the address compares the whole address" {
+    const a: Match = .{ .ipv4 = .{ .addr = .{ 10, 0, 0, 1 }, .prefix_len = 40 } };
+    const b: Match = .{ .ipv4 = .{ .addr = .{ 10, 0, 0, 1 }, .prefix_len = 63 } };
+    const c: Match = .{ .ipv4 = .{ .addr = .{ 10, 0, 0, 2 }, .prefix_len = 40 } };
+    try testing.expect(a.overlaps(b));
+    try testing.expect(!a.overlaps(c));
+    const six: Match = .{ .ipv6 = .{ .addr = @splat(7), .prefix_len = 255 } };
+    try testing.expect(six.overlaps(six));
 }

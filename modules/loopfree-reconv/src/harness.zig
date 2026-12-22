@@ -55,6 +55,7 @@ pub fn findFailing(
     start: u64,
     end: u64,
 ) anyerror!?Failing {
+    if (start > end) return null; // an empty seed range
     var seed = start;
     while (true) : (seed += 1) {
         var case = template;
@@ -364,4 +365,13 @@ test "shrink and cloneSubset: an allocation failure frees what was taken so far"
         } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
     }
     try std.testing.expect(completed);
+}
+
+test "sweep: an empty seed range finds nothing" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const template = netsim.Case{ .seed = 0, .scenario = scenario, .protocol = f.protocol(), .until = 10 };
+    const top = std.math.maxInt(u64);
+    // Without the check this walks every seed and overflows at the end.
+    try std.testing.expect(try findFailing(gpa, &f, template, .{}, top, top - 1) == null);
 }

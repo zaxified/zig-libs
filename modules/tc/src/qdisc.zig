@@ -775,8 +775,8 @@ fn appendHtbClassOptions(
     // Default burst: one scheduler tick's worth of bytes at the rate, plus one
     // full packet so the bucket can always hold at least an MTU.
     const hz = if (ps.hz == 0) 1 else ps.hz;
-    const burst: u64 = if (c.burst != 0) c.burst else rate64 / hz + c.mtu;
-    const cburst: u64 = if (c.cburst != 0) c.cburst else ceil64 / hz + c.mtu;
+    const burst: u64 = if (c.burst != 0) c.burst else rate64 / hz +| c.mtu;
+    const cburst: u64 = if (c.cburst != 0) c.cburst else ceil64 / hz +| c.mtu;
 
     var rtab: [ratespec.rate_table_entries]u32 = undefined;
     var ctab: [ratespec.rate_table_entries]u32 = undefined;
@@ -3802,4 +3802,12 @@ test "stats: every fq_codel xstats field lands in its own member; other kinds ig
     try statsFixture(gpa, &m2, "htb");
     try codec.appendAttr(gpa, &m2, TCA.XSTATS, &x);
     try testing.expect((try parseQdisc(m2.items)).fq_codel_xstats == null);
+}
+
+test "no-panic: the default htb burst at the top of the rate range" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(testing.allocator);
+    const ps: Psched = .{ .tick_num = 1, .tick_den = 1, .hz = 1 };
+    try appendHtbClassOptions(.{ .rate = std.math.maxInt(u64) }, testing.allocator, &list, ps);
+    try testing.expect(list.items.len != 0);
 }

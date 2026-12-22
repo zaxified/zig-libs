@@ -278,7 +278,7 @@ pub fn VerifiedWith(
             m |= 1;
             var tag_keys: [2]TagDpf.Key = undefined;
             const tag_alpha: TagDpf.Index = @intCast(index);
-            TagDpf.genWithSeeds(&tag_alpha, &m, st0, st1, &tag_keys);
+            try TagDpf.genWithSeeds(&tag_alpha, &m, st0, st1, &tag_keys);
             out.* = .{
                 .shares = .{
                     .{ .value = value_shares[0], .tag = tag_keys[0] },
@@ -392,7 +392,7 @@ pub fn VerifiedWith(
                 Ctx{ .database = database, .tag_out = tag_out, .per = per },
                 struct {
                     fn emit(ctx: Ctx, x: usize, sel: TagWord) void {
-                        const rec = ctx.database.record(x);
+                        const rec = ctx.database.record(x) catch unreachable; // x < count()
                         for (0..ctx.per) |j| {
                             ctx.tag_out[j] +%= sel *% @as(TagWord, Value.wordAt(rec, j));
                         }
@@ -400,7 +400,7 @@ pub fn VerifiedWith(
                         ctx.tag_out[ctx.per] +%= sel;
                     }
                 }.emit,
-            );
+            ) catch unreachable;
         }
 
         /// Serialize a tag answer, little-endian per tag word. The value
@@ -714,7 +714,7 @@ test "SELF: honest verified retrieval returns the right record for EVERY index, 
                     ta[1][0..tw],
                     got[0..record_len],
                 );
-                try testing.expectEqualSlices(u8, database.record(i), got[0..record_len]);
+                try testing.expectEqualSlices(u8, try database.record(i), got[0..record_len]);
             }
         }
     }
@@ -739,7 +739,7 @@ test "DERIVED: the tag answer equals m·word (+ presence m) computed without any
     // straight from the plaintext, no secret sharing. Route B is through the
     // two shared tag answers. They must agree word for word.
     const run = try Run.init(7, 1001);
-    const rec = run.database().record(7);
+    const rec = try run.database().record(7);
 
     for (0..2) |j| {
         const w: V.TagWord = V.Value.wordAt(rec, j);
@@ -775,7 +775,7 @@ test "SELF: wire round-trip — bundled share and both answers survive serializa
 
     var got: [t_record_len]u8 = undefined;
     try V.reconstructFromBytes(&run.q.secret, &vb[0], &vb[1], &tb[0], &tb[1], &got);
-    try testing.expectEqualSlices(u8, run.database().record(3), &got);
+    try testing.expectEqualSlices(u8, try run.database().record(3), &got);
 }
 
 test "SELF: verified keyword lookup — a hit verifies; an UNPOPULATED slot rejects (documented interaction)" {
@@ -997,7 +997,7 @@ test "ATTACK NOT CAUGHT: both servers agreeing on the same wrong database is ACC
         try V.answer(@intCast(b), &run.q.shares[b], run.database(), &run.va[b], &run.ta[b]);
     }
     try run.reconstruct(&got); // accepted…
-    try testing.expectEqualSlices(u8, run.database().record(2), &got); // …and it IS DB'[2]
+    try testing.expectEqualSlices(u8, try run.database().record(2), &got); // …and it IS DB'[2]
     try testing.expect(got[0] != fillDbByte(2)); // which differs from the authentic record
 }
 
@@ -1030,7 +1030,7 @@ test "ATTACK NOT CAUGHT: colluding servers that recover m forge undetectably" {
     // have. (A single malicious server would have to guess δ as well as m.)
     const m = run.q.secret.m;
     const e_v: V.Word = 0xdeadbeef;
-    const w0: V.Word = V.Value.wordAt(run.database().record(8), 0);
+    const w0: V.Word = V.Value.wordAt(try run.database().record(8), 0);
     const carry = @addWithOverflow(w0, e_v)[1];
     const wrap: V.TagWord = @as(V.TagWord, carry) << @bitSizeOf(V.Word);
     var tampered = run;
@@ -1216,10 +1216,10 @@ test "F1: two-word (E,G) tampering is a carry-coupled selective-failure oracle a
     // Assert the premise — that the two records really have the equal/unequal
     // carry structure the derivation needs — so a future edit to the fill can
     // never silently turn this into a test of the wrong thing.
-    const eq0 = @addWithOverflow(LowS.Value.wordAt(database.record(0), 0), E)[1];
-    const eq1 = @addWithOverflow(LowS.Value.wordAt(database.record(0), 1), E)[1];
-    const un0 = @addWithOverflow(LowS.Value.wordAt(database.record(1), 0), E)[1];
-    const un1 = @addWithOverflow(LowS.Value.wordAt(database.record(1), 1), E)[1];
+    const eq0 = @addWithOverflow(LowS.Value.wordAt(try database.record(0), 0), E)[1];
+    const eq1 = @addWithOverflow(LowS.Value.wordAt(try database.record(0), 1), E)[1];
+    const un0 = @addWithOverflow(LowS.Value.wordAt(try database.record(1), 0), E)[1];
+    const un1 = @addWithOverflow(LowS.Value.wordAt(try database.record(1), 1), E)[1];
     try testing.expectEqual(eq0, eq1); // record 0: carries equal
     try testing.expect(un0 != un1); // record 1: carries unequal
 
@@ -1323,7 +1323,7 @@ test "EXACT: the tag channel's server access order is a function of the record c
             inline for (.{ 0, 1 }) |party| {
                 var xs: [V.domain_size]usize = undefined;
                 var n: usize = 0;
-                V.TagDpf.evalFullWith(party, &q.shares[party].tag, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
+                try V.TagDpf.evalFullWith(party, &q.shares[party].tag, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
                 try testing.expectEqual(count, n);
                 for (0..count) |x| try testing.expectEqual(x, xs[x]);
                 if (have_reference) {
@@ -1343,7 +1343,7 @@ test "EXACT: the tag channel's server access order is a function of the record c
         V.TagDpf.Key.fromBytes(&junk, &buf);
         var xs: [V.domain_size]usize = undefined;
         var n: usize = 0;
-        V.TagDpf.evalFullWith(1, &junk, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
+        try V.TagDpf.evalFullWith(1, &junk, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
         try testing.expectEqual(count, n);
         try testing.expectEqualSlices(usize, reference[0..count], xs[0..count]);
     }

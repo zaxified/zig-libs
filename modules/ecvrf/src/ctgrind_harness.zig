@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             S.KeyPair.init(&kp, &secret) catch unreachable; // a hash is in range
             if (taint == .yes) memcheck.makeMemDefined(&kp.pk);
             kp.pk = reloadVolatile([33]u8, &kp.pk);
-            const pi = kp.prove(alpha_text);
+            const pi = kp.prove(alpha_text) catch unreachable; // `init` accepted the key
             std.debug.print("pk={x}\n", .{kp.pk});
             std.debug.print("pi={x}\n", .{pi}); // propagation witness
         },

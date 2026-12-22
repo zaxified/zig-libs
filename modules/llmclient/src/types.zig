@@ -509,19 +509,70 @@ pub const BatchRequest = struct {
     }
 };
 
+/// Deepest nesting of arrays and objects a `std.json.Value` of a request may
+/// have (`input`, `input_schema`, a server tool result's `content`). JSON
+/// writers recurse, and `std.json.Stringify` checks its nesting only up to
+/// 256 levels, past which it panics.
+pub const max_json_depth = 200;
+/// Deepest nesting of `tool_result_blocks` inside one another.
+pub const max_block_depth = 8;
+
+pub const StringifyError = error{
+    OutOfMemory,
+    /// A JSON value deeper than `max_json_depth`, or `tool_result_blocks`
+    /// nested deeper than `max_block_depth`.
+    NestingTooDeep,
+};
+
+/// Recurses at most `levels` deep.
+fn checkValue(v: std.json.Value, levels: usize) error{NestingTooDeep}!void {
+    switch (v) {
+        .array => |a| {
+            if (levels == 0) return error.NestingTooDeep;
+            for (a.items) |item| try checkValue(item, levels - 1);
+        },
+        .object => |o| {
+            if (levels == 0) return error.NestingTooDeep;
+            for (o.values()) |item| try checkValue(item, levels - 1);
+        },
+        else => {},
+    }
+}
+
+fn checkBlocks(blocks: []const ContentBlockParam, levels: usize) error{NestingTooDeep}!void {
+    for (blocks) |b| switch (b) {
+        .tool_use => |p| try checkValue(p.input, max_json_depth),
+        .server_tool_use => |p| try checkValue(p.input, max_json_depth),
+        .server_tool_result => |p| try checkValue(p.content, max_json_depth),
+        .tool_result_blocks => |p| {
+            if (levels == 0) return error.NestingTooDeep;
+            try checkBlocks(p.content, levels - 1);
+        },
+        .text, .thinking, .image, .document, .tool_result => {},
+    };
+}
+
+fn checkRequest(messages: []const MessageParam, tools: ?[]const Tool) error{NestingTooDeep}!void {
+    for (messages) |m| try checkBlocks(m.content, max_block_depth);
+    if (tools) |ts| for (ts) |t| try checkValue(t.input_schema, max_json_depth);
+}
+
 /// Render the body of `POST /v1/messages/batches`: `{"requests":[...]}`.
-pub fn stringifyBatchAlloc(gpa: std.mem.Allocator, requests: []const BatchRequest) ![]u8 {
+pub fn stringifyBatchAlloc(gpa: std.mem.Allocator, requests: []const BatchRequest) StringifyError![]u8 {
+    for (requests) |r| try checkRequest(r.params.messages, r.params.tools);
     return std.json.Stringify.valueAlloc(gpa, .{ .requests = requests }, .{ .emit_null_optional_fields = false });
 }
 
 /// Render `req` to a compact (no whitespace) JSON request body, allocated
 /// from `gpa`.
-pub fn stringifyAlloc(gpa: std.mem.Allocator, req: MessageRequest) ![]u8 {
+pub fn stringifyAlloc(gpa: std.mem.Allocator, req: MessageRequest) StringifyError![]u8 {
+    try checkRequest(req.messages, req.tools);
     return std.json.Stringify.valueAlloc(gpa, req, .{ .emit_null_optional_fields = false });
 }
 
 /// Render a `count_tokens` body, as `stringifyAlloc` does a messages one.
-pub fn stringifyCountTokensAlloc(gpa: std.mem.Allocator, req: CountTokensRequest) ![]u8 {
+pub fn stringifyCountTokensAlloc(gpa: std.mem.Allocator, req: CountTokensRequest) StringifyError![]u8 {
+    try checkRequest(req.messages, req.tools);
     return std.json.Stringify.valueAlloc(gpa, req, .{ .emit_null_optional_fields = false });
 }
 

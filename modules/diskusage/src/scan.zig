@@ -337,23 +337,31 @@ pub fn scanAt(
     if (options.threads != 1) return parallel.walk(gpa, io, dir, root_stat, backend, options, null);
 
     var walker = try dir.walkSelectively(gpa);
-    defer walker.deinit();
+    defer {
+        // `SelectiveWalker.deinit` frees its lists and closes nothing: every
+        // directory still entered when the scan fails (a sink, out of
+        // memory, a cancelation) is left first. `leave` closes all but the
+        // root, which is `dir` above.
+        while (walker.stack.items.len > 0) walker.leave(io);
+        walker.deinit();
+    }
 
     // Frame paths exist only to be handed to a sink; with neither sink set,
     // nothing can ever read them. See the note at the `dupe` below.
     const track_paths = options.on_directory != null or options.on_error != null;
 
     var frames: std.ArrayList(Frame) = .empty;
-    defer {
-        for (frames.items) |f| gpa.free(f.path);
-        frames.deinit(gpa);
-    }
+    defer frames.deinit(gpa);
+    // The path of the deepest open directory. Every frame's path is a prefix
+    // of it, so this one buffer holds them all.
+    var path_buf: std.ArrayList(u8) = .empty;
+    defer path_buf.deinit(gpa);
 
     {
         var root_totals: Totals = .{};
         root_totals.addEntry(root_stat);
         classify(&report, root_stat);
-        try frames.append(gpa, .{ .path = try gpa.alloc(u8, 0), .totals = root_totals });
+        try frames.append(gpa, .{ .path_len = 0, .totals = root_totals });
     }
     const root_device = root_stat.device();
 
@@ -364,15 +372,19 @@ pub fn scanAt(
             // by itself on the next entry. Out of memory is the one thing
             // that is not a per-entry problem.
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            // A cancelation is delivered once: counted as one more
+            // unreadable directory it would be lost.
+            if (err == error.Canceled) return error.Canceled;
             report.errors += 1;
-            if (options.on_error) |sink| sink.report(currentPath(frames.items), err);
+            // The deepest directory still open is where `next` was reading.
+            if (options.on_error) |sink| sink.report(path_buf.items, err);
             continue;
         };
         const entry = maybe_entry orelse break;
         const depth: u32 = @intCast(entry.depth());
 
         // Everything deeper than this entry's parent has finished.
-        while (frames.items.len > depth) try closeFrame(gpa, &frames, options.on_directory);
+        while (frames.items.len > depth) try closeFrame(&frames, &path_buf, options.on_directory);
         std.debug.assert(frames.items.len == depth);
         const parent = &frames.items[depth - 1];
 
@@ -451,6 +463,7 @@ pub fn scanAt(
         dir_entry.kind = .directory;
         walker.enter(io, dir_entry) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.Canceled) return error.Canceled;
             // The ordinary case: an unreadable directory. It is counted —
             // it is a real entry with a real size — and not descended.
             report.errors += 1;
@@ -494,29 +507,16 @@ pub fn scanAt(
             continue;
         }
 
-        // ⚠ The copy is skipped when nothing can read it. `entry.path` is
-        // relative to the scan root, so its LENGTH grows with the frame's
-        // depth: `n` frames x O(n) bytes each is O(n^2) live bytes, held
-        // simultaneously. SPEC called the traversal "one frame plus one
-        // owned path copy per open directory", which bounds the COUNT of
-        // copies and says nothing about their size — the same
-        // bounds-the-wrong-quantity shape this collection keeps finding.
-        // Measured with no sinks at all, ReleaseFast, peak RSS: depth 5000
-        // 45 MB, 10000 144 MB, 20000 491 MB, 30000 **1021 MB** — 8.3x the
-        // 123 MB tree being measured, growing as depth^2. With the copy
-        // elided as below: 30000 -> 63 MB. A caller that only wants
-        // `Report.total`, which is what `scanPath(gpa, io, p, .{})` in
-        // `root.zig`'s own doc comment does, was paying a gigabyte for
-        // strings nothing would ever read.
-        const owned = if (track_paths) try gpa.dupe(u8, entry.path) else try gpa.alloc(u8, 0);
-        errdefer gpa.free(owned);
-        try frames.append(gpa, .{ .path = owned, .totals = sub });
+        // Only the part below the parent's path is new. One buffer for all
+        // frames keeps this linear in the depth: a copy per open directory
+        // was O(depth^2) live bytes (1 GB at depth 30000).
+        if (track_paths) try path_buf.appendSlice(gpa, entry.path[path_buf.items.len..]);
+        try frames.append(gpa, .{ .path_len = path_buf.items.len, .totals = sub });
     }
 
-    while (frames.items.len > 1) try closeFrame(gpa, &frames, options.on_directory);
+    while (frames.items.len > 1) try closeFrame(&frames, &path_buf, options.on_directory);
 
     const root_frame = frames.pop().?;
-    defer gpa.free(root_frame.path);
     report.total = root_frame.totals;
     if (options.on_directory) |sink| try sink.report("", 0, root_frame.totals);
 
@@ -530,11 +530,11 @@ pub fn scanPath(gpa: Allocator, io: std.Io, path: []const u8, options: Options) 
 }
 
 /// One frame per directory currently open, indexed by depth: frame 0 is the
-/// scan root. A frame owns a copy of its own path, because
-/// `Walker.Entry.path` is invalidated by the next `next` call and a frame
-/// outlives many of those.
+/// scan root. `path_len` is how much of `scanAt`'s shared path buffer is this
+/// directory's path — a copy, because `Walker.Entry.path` is invalidated by
+/// the next `next` call and a frame outlives many of those.
 const Frame = struct {
-    path: []u8,
+    path_len: usize,
     totals: Totals,
 };
 
@@ -542,12 +542,13 @@ const Frame = struct {
 /// roll it into its parent. Never called on the root frame — the root is
 /// closed by `scan` itself, after the loop, so that its subtotal is also
 /// the `Report.total`.
-fn closeFrame(gpa: Allocator, frames: *std.ArrayList(Frame), sink: ?DirSink) SinkError!void {
+fn closeFrame(frames: *std.ArrayList(Frame), path_buf: *std.ArrayList(u8), sink: ?DirSink) SinkError!void {
     const f = frames.pop().?;
-    defer gpa.free(f.path);
     const depth: u32 = @intCast(frames.items.len);
-    if (sink) |s| try s.report(f.path, depth, f.totals);
-    frames.items[frames.items.len - 1].totals.add(f.totals);
+    if (sink) |s| try s.report(path_buf.items[0..f.path_len], depth, f.totals);
+    const parent = &frames.items[frames.items.len - 1];
+    parent.totals.add(f.totals);
+    path_buf.shrinkRetainingCapacity(parent.path_len);
 }
 
 /// Is the directory now open at `handle` the one the descent decision was
@@ -559,14 +560,6 @@ fn closeFrame(gpa: Allocator, frames: *std.ArrayList(Frame), sink: ?DirSink) Sin
 pub fn openedAsExpected(backend: stat.Backend, handle: i32, expected: stat.Id) bool {
     const opened_st = stat.lstatAt(backend, handle, ".") catch return false;
     return std.meta.eql(opened_st.id(), expected);
-}
-
-/// Best-effort path for a failure the walker reported without one: the
-/// deepest directory still open, which is where `next` was reading. The
-/// empty string means the scan root.
-fn currentPath(frames: []const Frame) []const u8 {
-    if (frames.len == 0) return "";
-    return frames[frames.len - 1].path;
 }
 
 pub fn classify(report: *Report, s: stat.FileStat) void {
@@ -1095,14 +1088,9 @@ test "allocation failure at any point leaks nothing and is reported" {
 }
 
 test "allocation failure on a DEEP tree with a sink leaks nothing" {
-    // TEETH for `errdefer gpa.free(owned)` on the frame path copy. That
-    // errdefer only matters when `frames.append` fails AFTER the `dupe`
-    // succeeded, and `frames` is an `ArrayList` whose very first append
-    // already buys capacity — so over the 3-level `Fixture` the list never
-    // grows again, the failing branch is never taken, and deleting the
-    // errdefer left all 25 tests green while a 24-level tree reported
-    // "1 tests leaked memory". A sink is required as well, since the copy is
-    // skipped outright when neither sink is set.
+    // `frames` and the path buffer grow only on a tree deeper than their
+    // first capacity, so a failing growth is reachable only on a deep one. A
+    // sink is required: without one no path is built.
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -1265,16 +1253,260 @@ test "scanning a plain file reports it once through the sink: empty path, depth 
     try testing.expect(e.totals.allocated_bytes >= Fixture.plain_size);
 }
 
-test "currentPath: the deepest open frame's path, the empty string with none" {
-    try testing.expectEqualStrings("", currentPath(&.{}));
-    var a = "root-frame".*;
-    var b = "child/frame".*;
-    const frames = [_]Frame{
-        .{ .path = &a, .totals = .{} },
-        .{ .path = &b, .totals = .{} },
+/// `std.testing.io`'s vtable with a directory read that fails once, on the
+/// `fail_at`-th call: a read error or a cancelation at a chosen point.
+const FailingRead = struct {
+    var real: *const std.Io.VTable = undefined;
+    var calls: usize = 0;
+    var fail_at: usize = 0;
+    var failure: std.Io.Dir.Reader.Error = undefined;
+    var table: std.Io.VTable = undefined;
+
+    fn dirRead(userdata: ?*anyopaque, reader: *std.Io.Dir.Reader, entries: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
+        const call = calls;
+        calls += 1;
+        if (call == fail_at) return failure;
+        return real.dirRead(userdata, reader, entries);
+    }
+
+    fn io(base: std.Io, at: usize, err: std.Io.Dir.Reader.Error) std.Io {
+        real = base.vtable;
+        calls = 0;
+        fail_at = at;
+        failure = err;
+        table = base.vtable.*;
+        table.dirRead = dirRead;
+        return .{ .userdata = base.userdata, .vtable = &table };
+    }
+};
+
+test "a canceled directory read ends the scan with error.Canceled, at any read" {
+    // The cancelation is delivered once: counted in `Report.errors` it was
+    // lost, and the walk ran on to the end of the tree.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+
+    for ([_]u32{ 1, 2 }) |threads| {
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            const io = FailingRead.io(threaded.io(), at, error.Canceled);
+            const result = scanAt(testing.allocator, io, f.tmp.dir, ".", .{ .threads = threads });
+            if (FailingRead.calls <= at) {
+                _ = try result;
+                break;
+            }
+            try testing.expectError(error.Canceled, result);
+        }
+        try testing.expect(at > 9);
+    }
+}
+
+/// The same for a directory open.
+const FailingOpen = struct {
+    var real: *const std.Io.VTable = undefined;
+    var calls: usize = 0;
+    var fail_at: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn dirOpenDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        const call = calls;
+        calls += 1;
+        if (call == fail_at) return error.Canceled;
+        return real.dirOpenDir(userdata, dir, path, options);
+    }
+
+    fn io(base: std.Io, at: usize) std.Io {
+        real = base.vtable;
+        calls = 0;
+        fail_at = at;
+        table = base.vtable.*;
+        table.dirOpenDir = dirOpenDir;
+        return .{ .userdata = base.userdata, .vtable = &table };
+    }
+};
+
+test "a canceled directory open ends the scan with error.Canceled, at any open" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+
+    for ([_]u32{ 1, 2 }) |threads| {
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            const io = FailingOpen.io(threaded.io(), at);
+            const result = scanAt(testing.allocator, io, f.tmp.dir, ".", .{ .threads = threads });
+            if (FailingOpen.calls <= at) {
+                _ = try result;
+                break;
+            }
+            try testing.expectError(error.Canceled, result);
+        }
+        try testing.expect(at >= 9);
+    }
+}
+
+test "a failed directory read is reported under that directory's path" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(threaded.io(), "outer/inner");
+    // An entry below `inner`, so a path left over from it would show.
+    try tmp.dir.writeFile(threaded.io(), .{ .sub_path = "outer/inner/f", .data = "" });
+
+    for ([_]u32{ 1, 2 }) |threads| {
+        // Some read of the walk is inside `outer/inner`, some inside `outer`.
+        var seen_outer = false;
+        var seen_inner = false;
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            var errs: ErrorCollector = .{};
+            const io = FailingRead.io(threaded.io(), at, error.AccessDenied);
+            const r = try scanAt(testing.allocator, io, tmp.dir, ".", .{
+                .threads = threads,
+                .on_error = .{ .context = &errs, .func = ErrorCollector.onError },
+            });
+            if (FailingRead.calls <= at) break;
+            try testing.expectEqual(@as(u64, 1), r.errors);
+            const path = errs.last_path[0..errs.last_path_len];
+            if (std.mem.eql(u8, path, "outer")) seen_outer = true else if (std.mem.eql(u8, path, "outer/inner")) seen_inner = true else try testing.expectEqualStrings("", path);
+        }
+        try testing.expect(seen_outer and seen_inner);
+    }
+}
+
+test "a scan that fails deep in the tree closes every directory it had open" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/b/c/d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/c/d/file", .data = "x" });
+
+    const Fail = struct {
+        fn onFile(_: ?*anyopaque, _: []const u8, _: u32, _: FileKind, _: Totals) SinkError!void {
+            return error.SinkFailed;
+        }
     };
-    try testing.expectEqualStrings("child/frame", currentPath(&frames));
-    try testing.expectEqualStrings("root-frame", currentPath(frames[0..1]));
+    for ([_]u32{ 1, 2 }) |threads| {
+        const before = try openDescriptors(io);
+        try testing.expectError(error.SinkFailed, scanAt(testing.allocator, io, tmp.dir, ".", .{
+            .threads = threads,
+            .on_file = .{ .func = Fail.onFile },
+        }));
+        try testing.expectEqual(before, try openDescriptors(io));
+    }
+}
+
+/// How many descriptors this process has open.
+fn openDescriptors(io: std.Io) !usize {
+    var fds = try std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    defer fds.close(io);
+    var it = fds.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+/// Counts the bytes live at once.
+const PeakAllocator = struct {
+    child: Allocator,
+    live: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *PeakAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn grow(self: *PeakAllocator, old: usize, new: usize) void {
+        if (new < old) {
+            _ = self.live.fetchSub(old - new, .monotonic);
+            return;
+        }
+        const now = self.live.fetchAdd(new - old, .monotonic) + (new - old);
+        _ = self.peak.fetchMax(now, .monotonic);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, a, ra) orelse return null;
+        self.grow(0, len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, a, len, ra)) return false;
+        self.grow(m.len, len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, a, len, ra) orelse return null;
+        self.grow(m.len, len);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *PeakAllocator = @ptrCast(@alignCast(ctx));
+        self.grow(m.len, 0);
+        self.child.rawFree(m, a, ra);
+    }
+};
+
+test "a deep tree with sinks set costs memory linear in its depth" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // 200 levels of 200-byte names: the deepest path is 40 KB, a copy of the
+    // path at every level 4 MB.
+    const depth = 200;
+    const name = @as([200]u8, @splat('n'));
+    {
+        var at = try tmp.dir.openDir(io, ".", .{});
+        defer at.close(io);
+        for (0..depth) |_| {
+            try at.createDir(io, &name, .default_dir);
+            const next = try at.openDir(io, &name, .{});
+            at.close(io);
+            at = next;
+        }
+    }
+
+    const Paths = struct {
+        longest: usize = 0,
+        bad: bool = false,
+        fn onDirectory(context: ?*anyopaque, path: []const u8, level: u32, _: Totals) SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (path.len != if (level == 0) 0 else level * 201 - 1) self.bad = true;
+            for (path, 0..) |c, i| {
+                if (c != @as(u8, if (i % 201 == 200) '/' else 'n')) self.bad = true;
+            }
+            self.longest = @max(self.longest, path.len);
+        }
+    };
+    for ([_]u32{ 1, 2 }) |threads| {
+        var peak: PeakAllocator = .{ .child = testing.allocator };
+        var paths: Paths = .{};
+        const r = try scanAt(peak.allocator(), io, tmp.dir, ".", .{
+            .threads = threads,
+            .on_directory = .{ .context = &paths, .func = Paths.onDirectory },
+        });
+        try testing.expectEqual(@as(u64, depth + 1), r.directories);
+        try testing.expectEqual(@as(u64, 0), r.errors);
+        try testing.expect(!paths.bad);
+        try testing.expectEqual(@as(usize, depth * 201 - 1), paths.longest);
+        try testing.expect(peak.peak.load(.monotonic) < 1 << 20);
+        try testing.expectEqual(@as(usize, 0), peak.live.load(.monotonic));
+    }
 }
 
 /// While `should_descend` is being asked about `victim`, renames it away and

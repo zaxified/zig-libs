@@ -14,7 +14,8 @@
 //!
 //! `x = SK` (§5.5: "the secret scalar x is equal to the secret key SK"),
 //! so a key outside `[1, q-1]` is refused at `KeyPair.init`
-//! (`error.InvalidSecretKey`); `prove` then cannot fail.
+//! (`error.InvalidSecretKey`); `prove` refuses it too, for a key pair whose
+//! fields were filled in by hand (loaded from storage).
 
 const std = @import("std");
 const p256 = @import("p256");
@@ -43,7 +44,7 @@ pub const Proof = [proof_len]u8;
 pub const Output = [h_len]u8;
 
 /// As the edwards25519 suites' `Error`, plus `InvalidSecretKey` for a
-/// `SK` outside `[1, q-1]` (only `KeyPair.init`).
+/// `SK` outside `[1, q-1]` (`KeyPair.init`, `KeyPair.prove`).
 pub const Error = error{ InvalidProof, InvalidPublicKey };
 pub const KeyError = error{InvalidSecretKey};
 
@@ -64,7 +65,7 @@ pub fn Suite(comptime kind: Kind) type {
         /// The SSWU `hash_to_field` / map (tests pin the RFC's published `u`).
         pub const hash_to_curve = H2c;
 
-        /// A validated secret key and its public key.
+        /// A secret key and its public key; `init` validates and derives.
         pub const KeyPair = struct {
             sk: SecretKey,
             pk: PublicKey,
@@ -92,8 +93,11 @@ pub fn Suite(comptime kind: Kind) type {
             }
 
             /// `ECVRF_prove(SK, alpha_string)` (§5.1). The key pair holds
-            /// `SK`: wipe it when done.
-            pub fn prove(kp: *const KeyPair, alpha_string: []const u8) Proof {
+            /// `SK`: wipe it when done. Never fails after `init`; a key pair
+            /// filled in by hand with `sk` outside `[1, q-1]` is
+            /// `error.InvalidSecretKey`, one with a `pk` that is not `sk*B`
+            /// makes proofs no key verifies.
+            pub fn prove(kp: *const KeyPair, alpha_string: []const u8) KeyError!Proof {
                 const r = proveUnburned(kp, alpha_string);
                 burn.stack(burn.prove_burn);
                 return r;
@@ -150,11 +154,14 @@ pub fn Suite(comptime kind: Kind) type {
             return Scalar.fromBytes(wide, .big) catch unreachable; // < 2^128
         }
 
-        noinline fn proveUnburned(kp: *const KeyPair, alpha_string: []const u8) Proof {
+        noinline fn proveUnburned(kp: *const KeyPair, alpha_string: []const u8) KeyError!Proof {
+            var x = Scalar.fromBytes(kp.sk, .big) catch return error.InvalidSecretKey;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&x));
             const h = encodePoint(&kp.pk, alpha_string);
             const h_string = h.toCompressedSec1();
             var gamma: P256 = undefined;
-            h.mulInto(&gamma, &kp.sk, .big) catch unreachable; // H has prime order, x != 0
+            // H has prime order and x < q, so only x = 0 gives the identity.
+            h.mulInto(&gamma, &kp.sk, .big) catch return error.InvalidSecretKey;
             // §5.4.2.1: RFC 6979 §3.2 with m = h_string, H = SHA-256.
             var hm: [32]u8 = undefined;
             Sha256.hash(&h_string, &hm, .{});
@@ -171,8 +178,6 @@ pub fn Suite(comptime kind: Kind) type {
             const u_string = kb.toCompressedSec1();
             const v_string = kh.toCompressedSec1();
             const c = challenge(.{ &kp.pk, &h_string, &gamma_string, &u_string, &v_string });
-            var x = Scalar.fromBytes(kp.sk, .big) catch unreachable; // validated by init
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&x));
             const s = k.add(cScalar(&c).mul(x));
             var pi: Proof = undefined;
             pi[0..pt_len].* = gamma_string;
