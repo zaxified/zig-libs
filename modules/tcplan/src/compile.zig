@@ -108,7 +108,7 @@ pub fn compile(gpa: std.mem.Allocator, topo: Topology, ifindex: u32) Error!Plan 
             if (c >= topo.queue_count) return error.CpuOutOfRange;
             if (c != cpu) continue;
             used[cpu] = true;
-            try assign(gpa, &hs, &resolved, &names, root_node, cpu, handles.htbRoot(cpu), null);
+            try assign(gpa, &hs, &resolved, &names, root_node, cpu, handles.htbRoot(cpu));
         }
     }
 
@@ -194,7 +194,42 @@ pub fn compile(gpa: std.mem.Allocator, topo: Topology, ifindex: u32) Error!Plan 
 /// `parent_handle` is the attach point of `node`'s class (the queue HTB root
 /// for a top-level node, else the parent class); `parent_ceil` is the
 /// effective ceil to check `node` against (null at the top level).
+/// The children of a node still to be assigned.
+const Frame = struct {
+    children: []const Node,
+    parent_handle: tc.Handle,
+    parent_ceil: ?u64,
+};
+
+/// Pre-order walk of `root`'s subtree. The pending nodes live on the heap, not
+/// on the call stack: a caller's topology can be tens of thousands of nodes deep
+/// before the class handles run out.
 fn assign(
+    gpa: std.mem.Allocator,
+    hs: *handles.HandleSpace,
+    resolved: *std.ArrayList(Resolved),
+    names: *std.ArrayList([]const u8),
+    root: Node,
+    cpu: u16,
+    parent_handle: tc.Handle,
+) Error!void {
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, try assignOne(gpa, hs, resolved, names, root, cpu, parent_handle, null));
+    while (stack.items.len != 0) {
+        const top = &stack.items[stack.items.len - 1];
+        if (top.children.len == 0) {
+            _ = stack.pop();
+            continue;
+        }
+        const child = top.children[0];
+        top.children = top.children[1..];
+        const next = try assignOne(gpa, hs, resolved, names, child, cpu, top.parent_handle, top.parent_ceil);
+        try stack.append(gpa, next);
+    }
+}
+
+fn assignOne(
     gpa: std.mem.Allocator,
     hs: *handles.HandleSpace,
     resolved: *std.ArrayList(Resolved),
@@ -203,7 +238,7 @@ fn assign(
     cpu: u16,
     parent_handle: tc.Handle,
     parent_ceil: ?u64,
-) Error!void {
+) Error!Frame {
     // A descendant that names a different CPU than the subtree it lives in
     // would straddle two queues.
     if (node.cpu) |nc| {
@@ -250,9 +285,7 @@ fn assign(
     }
     try resolved.append(gpa, r);
 
-    for (node.children) |child| {
-        try assign(gpa, hs, resolved, names, child, cpu, class_handle, eff_ceil);
-    }
+    return .{ .children = node.children, .parent_handle = class_handle, .parent_ceil = eff_ceil };
 }
 
 fn cpuToQueue(cpu: u16) u16 {
@@ -629,5 +662,31 @@ test "multi-match: prio exhaustion on a later entry is a typed error" {
         .{ .ipv4 = .{ .addr = .{ 10, 0, 0, 1 } } },
         .{ .ipv4 = .{ .addr = .{ 10, 0, 0, 2 } } },
     } };
-    try testing.expectError(error.HandleExhausted, assign(gpa, &hs, &resolved, &names, two, 0, handles.htbRoot(0), null));
+    try testing.expectError(error.HandleExhausted, assign(gpa, &hs, &resolved, &names, two, 0, handles.htbRoot(0)));
+}
+
+test "sweep: a chain of 60 000 nodes is walked without the call stack" {
+    const gpa = testing.allocator;
+    const depth = 60_000;
+    const names = try gpa.alloc([8]u8, depth);
+    defer gpa.free(names);
+    const nodes = try gpa.alloc(Node, depth);
+    defer gpa.free(nodes);
+    for (nodes, names, 0..) |*n, *name, i| {
+        const text = try std.mem.print(name, "n{d}", .{i});
+        n.* = .{ .name = text, .rate_bps = 1000 };
+    }
+    for (nodes[0 .. depth - 1], 0..) |*n, i| n.children = nodes[i + 1 .. i + 2];
+    nodes[0].cpu = 0;
+
+    var p = try compile(gpa, .{ .queue_count = 1, .roots = nodes[0..1] }, 1);
+    defer p.deinit(gpa);
+    // mq + HTB root + one class per node + the leaf's CAKE.
+    try testing.expectEqual(@as(usize, depth + 3), p.ops.len);
+}
+
+test "sweep: a node that is its own child ends in HandleExhausted" {
+    var self_child = [_]Node{.{ .name = "loop", .rate_bps = 1000, .cpu = 0 }};
+    self_child[0].children = &self_child;
+    try testing.expectError(error.HandleExhausted, compile(testing.allocator, .{ .queue_count = 1, .roots = &self_child }, 1));
 }
