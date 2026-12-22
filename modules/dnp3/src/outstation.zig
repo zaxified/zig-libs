@@ -352,7 +352,7 @@ pub const EventBuffer = struct {
 
     /// Marks buffered event `i` as carried by a response on `channel`.
     pub fn markInFlight(self: *EventBuffer, i: usize, channel: Channel) void {
-        std.debug.assert(channel != .none);
+        if (channel == .none) return; // "in flight on no channel" is not a state: a no-op (it was an `assert`)
         const ev = self.at(i);
         if (ev.in_flight == .none) self.in_flight += 1;
         ev.in_flight = channel;
@@ -378,7 +378,7 @@ pub const EventBuffer = struct {
     /// Retires the events in flight on `channel` — called when the master
     /// confirms that response. The others keep their order.
     pub fn confirmOf(self: *EventBuffer, channel: Channel) void {
-        std.debug.assert(channel != .none);
+        if (channel == .none) return; // no response was sent on no channel: a no-op (it was an `assert`)
         self.retire(channel);
     }
 
@@ -407,7 +407,7 @@ pub const EventBuffer = struct {
     /// Un-marks the events in flight on `channel` (a response that will never
     /// be confirmed, e.g. one a new request abandoned).
     pub fn releaseOf(self: *EventBuffer, channel: Channel) void {
-        std.debug.assert(channel != .none);
+        if (channel == .none) return; // no response was sent on no channel: a no-op (it was an `assert`)
         self.release(channel);
     }
 
@@ -848,7 +848,7 @@ pub const Outstation = struct {
     /// The absolute deadline the caller should wake us at, if any.
     pub fn nextDeadline(self: *const Outstation) ?u64 {
         const s = self.select orelse return null;
-        return s.armed_at_ms + self.config.select_timeout_ms;
+        return s.armed_at_ms +| self.config.select_timeout_ms;
     }
 
     /// Tells the outstation the confirm it was waiting for never came. The
@@ -6993,4 +6993,25 @@ test "mutation: a binary value stored into an analog point is 1.0" {
     try testing.expectEqual(@as(f64, 1), fix.analogs[0].value);
     station.update(.analog_input, 0, .{ .binary = false }, 2);
     try testing.expectEqual(@as(f64, 0), fix.analogs[0].value);
+}
+
+test "sweep: marking or confirming events on no channel is a no-op, not an assert" {
+    var storage: [4]Event = undefined;
+    var buffer = EventBuffer.init(&storage);
+    buffer.push(.{ .kind = .binary_input, .index = 0, .class = .class1, .variation = 2, .flags = .{}, .value = .{ .binary = true }, .time_ms = 0 });
+    buffer.markInFlight(0, .none);
+    try testing.expectEqual(@as(usize, 0), buffer.in_flight);
+    buffer.confirmOf(.none);
+    buffer.releaseOf(.none);
+    try testing.expectEqual(@as(usize, 1), buffer.len);
+}
+
+test "sweep: the select deadline of a station with a select timeout of maxInt(u64) saturates" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .select_timeout_ms = std.math.maxInt(u64) });
+    var out: [256]u8 = undefined;
+    var req: [64]u8 = undefined;
+    const select = try buildCrob(&req, 1, .select, 0, .latch_on);
+    _ = (try station.handle(select, 1000, &out)).?;
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), station.nextDeadline());
 }

@@ -213,9 +213,9 @@ pub const Master = struct {
         if (self.cfg.disable_unsolicited_on_startup) {
             self.schedule(.disable_unsolicited, now_ms);
         } else self.afterDisable(now_ms);
-        if (self.cfg.integrity_poll_ms) |p| self.schedule(.integrity_poll, now_ms + p);
+        if (self.cfg.integrity_poll_ms) |p| self.schedule(.integrity_poll, now_ms +| p);
         for (self.cfg.class_poll_ms, 0..) |maybe, c| {
-            if (maybe) |p| self.schedule(@fromBackingInt(@intCast(@backingInt(TaskKind.class_poll_1) + c)), now_ms + p);
+            if (maybe) |p| self.schedule(@fromBackingInt(@intCast(@backingInt(TaskKind.class_poll_1) + c)), now_ms +| p);
         }
     }
 
@@ -288,7 +288,7 @@ pub const Master = struct {
         const request = try self.build(kind, now_ms, out);
         self.state = .wait_response;
         self.current = kind;
-        self.deadline_ms = now_ms + self.cfg.response_timeout_ms;
+        self.deadline_ms = now_ms +| self.cfg.response_timeout_ms;
         self.expect_frag_seq = null;
         return .{ .request = request };
     }
@@ -344,7 +344,7 @@ pub const Master = struct {
             .write_time => {
                 pos = try self.header(.write, out);
                 try addHeader(50, 1, .{ .prefix_code = .none, .range_code = .count_1b }, .{ .count = 1 }, out, &pos);
-                const t = now_ms + (if (self.cfg.time_sync == .non_lan) self.delay_ms / 2 else 0);
+                const t = now_ms +| (if (self.cfg.time_sync == .non_lan) self.delay_ms / 2 else 0);
                 const tb = (objects.g50.V1{ .ms_since_epoch = t }).encode(out[pos..]) catch return error.BufferTooSmall;
                 pos += tb.len;
             },
@@ -429,7 +429,7 @@ pub const Master = struct {
                 }
                 if (!rh.control.fin) {
                     self.expect_frag_seq = rh.control.seq +% 1;
-                    self.deadline_ms = now_ms + self.cfg.response_timeout_ms;
+                    self.deadline_ms = now_ms +| self.cfg.response_timeout_ms;
                     return res;
                 }
                 self.state = .idle;
@@ -472,11 +472,11 @@ pub const Master = struct {
                 self.afterDisable(now_ms);
             },
             .integrity_poll => {
-                self.due[i] = if (self.cfg.integrity_poll_ms) |p| now_ms + p else null;
+                self.due[i] = if (self.cfg.integrity_poll_ms) |p| now_ms +| p else null;
                 self.afterIntegrity(now_ms);
             },
             .class_poll_1, .class_poll_2, .class_poll_3 => {
-                self.due[i] = if (self.cfg.class_poll_ms[i - @backingInt(TaskKind.class_poll_1)]) |p| now_ms + p else null;
+                self.due[i] = if (self.cfg.class_poll_ms[i - @backingInt(TaskKind.class_poll_1)]) |p| now_ms +| p else null;
             },
             .delay_measure => {
                 self.due[i] = null;
@@ -508,14 +508,14 @@ pub const Master = struct {
         }
         if (self.retries < self.cfg.max_task_retries) {
             self.retries += 1;
-            self.due[i] = now_ms + self.cfg.task_retry_ms;
+            self.due[i] = now_ms +| self.cfg.task_retry_ms;
             return null;
         }
         self.retries = 0;
         // A periodic task keeps its schedule; a one-shot is dropped.
         self.due[i] = switch (kind) {
-            .integrity_poll => if (self.cfg.integrity_poll_ms) |p| now_ms + p else null,
-            .class_poll_1, .class_poll_2, .class_poll_3 => if (self.cfg.class_poll_ms[i - @backingInt(TaskKind.class_poll_1)]) |p| now_ms + p else null,
+            .integrity_poll => if (self.cfg.integrity_poll_ms) |p| now_ms +| p else null,
+            .class_poll_1, .class_poll_2, .class_poll_3 => if (self.cfg.class_poll_ms[i - @backingInt(TaskKind.class_poll_1)]) |p| now_ms +| p else null,
             else => null,
         };
         if (kind == .disable_unsolicited) self.afterDisable(now_ms);
@@ -1782,4 +1782,105 @@ test "mutation: Measurements stay finished after an error, packed blocks restart
     try testing.expect(none.next() == null and !none.ok);
     var half: Measurements = .{ .rest = &[_]u8{ 2, 1, 0x27, 1, 7 } };
     try testing.expect(half.next() == null and !half.ok);
+}
+
+test "sweep: a poll period or response timeout of maxInt(u64) (never) saturates instead of overflowing the schedule" {
+    const never = std.math.maxInt(u64);
+    var cfg = quietCfg();
+    cfg.integrity_poll_ms = never;
+    cfg.class_poll_ms = .{ never, never, never };
+    cfg.response_timeout_ms = never;
+    cfg.task_retry_ms = never;
+    var m = Master.init(cfg);
+    var out: [512]u8 = undefined;
+    // The first poll starts the schedule: `now + never` was a panic in Debug / ReleaseSafe and a wrap to "due at once" in ReleaseFast.
+    const p = try m.poll(1000, &out);
+    try testing.expect(p.request == null);
+    try testing.expect((try m.poll(2000, &out)).request == null);
+}
+
+test "sweep: a clock near the top of the u64 range through a poll, its response, a timeout and a retry" {
+    const never = std.math.maxInt(u64);
+    const t0 = never - 1000;
+    var a: [512]u8 = undefined;
+    var b: [2048]u8 = undefined;
+    var c: [512]u8 = undefined;
+    // The startup integrity poll is answered: the next one is due "never" (`now + never` saturates).
+    {
+        var rig = Rig{};
+        rig.setup(.{ .need_time_at_start = false });
+        var cfg = quietCfg();
+        cfg.startup_integrity_poll = true;
+        cfg.integrity_poll_ms = never;
+        cfg.response_timeout_ms = never;
+        var m = Master.init(cfg);
+        try testing.expect((try drive(&m, &rig, t0, &a, &b, &c)) != null);
+        try testing.expect((try m.poll(t0 + 10, &a)).request == null);
+    }
+    // The answer never comes: a timeout, then a retry after `never` (max_task_retries 1), then the task is given up
+    // and its periodic schedule is kept (max_task_retries 0).
+    for ([_]u8{ 1, 0 }) |retries| {
+        var cfg = quietCfg();
+        cfg.startup_integrity_poll = true;
+        cfg.integrity_poll_ms = never;
+        cfg.task_retry_ms = never;
+        cfg.response_timeout_ms = 10;
+        cfg.max_task_retries = retries;
+        var m = Master.init(cfg);
+        try testing.expect((try m.poll(t0, &a)).request != null);
+        const timed_out = try m.poll(t0 + 20, &a);
+        try testing.expect(timed_out.request == null);
+        try testing.expect((try m.poll(t0 + 30, &a)).request == null);
+    }
+}
+
+test "sweep: the top of the u64 clock through a non-final fragment, a finished poll, a given-up poll and a delayed time write" {
+    const never = std.math.maxInt(u64);
+    var out: [512]u8 = undefined;
+    var cb: [64]u8 = undefined;
+    var rb: [64]u8 = undefined;
+    // A class poll answered in two fragments at the last millisecond: the deadline and the next due time saturate.
+    {
+        var cfg = quietCfg();
+        cfg.class_poll_ms = .{ 1000, null, null };
+        var m = Master.init(cfg);
+        m.classPoll(1, never);
+        _ = try m.poll(never, &out);
+        const f1 = fragmentOf(&rb, .{ .fir = true, .fin = false, .seq = m.req_seq }, .response, .{}, &.{});
+        _ = try m.handle(f1, never, &cb);
+        try testing.expect(m.expect_frag_seq != null);
+        const f2 = fragmentOf(&rb, .{ .fir = false, .fin = true, .seq = m.req_seq +% 1 }, .response, .{}, &.{});
+        const h = try m.handle(f2, never, &cb);
+        try testing.expect(h.event.?.task_done.ok);
+    }
+    // A class poll that is never answered is given up at the last millisecond; its schedule is kept.
+    {
+        var cfg = quietCfg();
+        cfg.class_poll_ms = .{ 1000, null, null };
+        cfg.response_timeout_ms = 10;
+        cfg.max_task_retries = 0;
+        var m = Master.init(cfg);
+        m.classPoll(1, never);
+        try testing.expect((try m.poll(never, &out)).request != null);
+        try testing.expect((try m.poll(never, &out)).request == null);
+    }
+    // The time write after a delay measurement at the last millisecond: `now + delay / 2` saturates.
+    {
+        var rig = Rig{};
+        rig.setup(.{ .delay_measure_ms = 40 });
+        var cfg = quietCfg();
+        cfg.time_sync = .non_lan;
+        var m = Master.init(cfg);
+        var a: [512]u8 = undefined;
+        var b: [2048]u8 = undefined;
+        var c: [512]u8 = undefined;
+        m.integrityPoll(never - 30);
+        _ = (try drive(&m, &rig, never - 30, &a, &b, &c)).?;
+        const pd = try m.poll(never - 20, &a);
+        _ = (try roundTrip(&m, &rig, pd.request.?, never - 20, &c, &b)).?;
+        const pw = try m.poll(never, &a);
+        const body = (try application.decodeRequestHeader(pw.request.?)).rest;
+        // 48-bit field: the saturated clock is truncated to its low 48 bits (documented), not a panic.
+        try testing.expectEqual(@as(u48, @truncate(never)), std.mem.readInt(u48, body[4..10], .little));
+    }
 }

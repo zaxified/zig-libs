@@ -207,13 +207,14 @@ pub const Sender = struct {
         self.file_sum = 0;
         self.result = null;
         // Sections are as large as `section_len`, larger when 255 would not do.
-        const need = (e.length + 254) / 255;
-        self.sec_size = @min(@max(self.section_len, need, 1), 0xFF_FFFF);
+        // In u64: a length within 254 of the u32 ceiling overflowed `length + 254`.
+        const need: u64 = (@as(u64, e.length) + 254) / 255;
+        self.sec_size = @intCast(@min(@max(@as(u64, self.section_len), need, 1), 0xFF_FFFF));
         self.phase = .selected;
     }
 
     fn sections(self: *const Sender) u32 {
-        return @max(1, (self.file_len + self.sec_size - 1) / self.sec_size);
+        return @intCast(@max(1, (@as(u64, self.file_len) + self.sec_size - 1) / self.sec_size));
     }
 
     fn setSection(self: *Sender, n: u8) void {
@@ -1224,4 +1225,29 @@ test "receiver: a new transfer starts without the old result, and the sink hears
     try r.onAsdu(try nextOf(&s, &out));
     try testing.expectEqual(Result.Kind.local_abort, r.result.?.kind);
     try testing.expectEqual(@as(?bool, null), sink.ended);
+}
+
+test "sweep: a file of 4 GiB - 1 is an error from the sender, not an overflow panic (the 24-bit length field cannot hold it)" {
+    const Huge = struct {
+        fn entry(_: ?*anyopaque, i: usize) ?DirEntry {
+            if (i != 0) return null;
+            return .{ .nof = 7, .length = std.math.maxInt(u32), .time = .{ .year = 26, .month = 11, .day = 20 } };
+        }
+        fn largest(_: ?*anyopaque, i: usize) ?DirEntry {
+            if (i != 0) return null;
+            return .{ .nof = 7, .length = 0xFF_FFFF, .time = .{ .year = 26, .month = 11, .day = 20 } };
+        }
+        fn read(_: ?*anyopaque, _: u16, _: u32, _: []u8) usize {
+            return 0;
+        }
+    };
+    var s = Sender.init(test_cfg, .{ .entryFn = Huge.entry, .readFn = Huge.read });
+    // `offer` sizes the sections: `length + 254` was a u32 overflow here.
+    try testing.expect(s.offer(7));
+    var out: [260]u8 = undefined;
+    try testing.expectError(error.FileLengthOutOfRange, s.next(&out));
+    // The largest length the field holds is still announced.
+    var t = Sender.init(test_cfg, .{ .entryFn = Huge.largest, .readFn = Huge.read });
+    try testing.expect(t.offer(7));
+    try testing.expect((try t.next(&out)) != null);
 }

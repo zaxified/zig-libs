@@ -49,8 +49,9 @@ pub const DecodeError = error{
 
 pub const EncodeError = error{
     BufferTooSmall,
-    /// A symbolic name longer than the 255 octets the length field holds, or
-    /// a link address longer than 255.
+    /// A symbolic name longer than the 255 octets the length field holds, a
+    /// link address longer than 255, segment data longer than 255 words, or a
+    /// logical value wider than its format.
     TooLong,
     /// A path whose octet length is odd cannot be expressed as a word count.
     OddPathLength,
@@ -435,6 +436,12 @@ pub const Builder = struct {
 
     pub fn logical(self: *Builder, l: Logical) EncodeError!void {
         const type_bits: u8 = @as(u8, @backingInt(l.what)) << 2;
+        // A value wider than the format is an error, not its low bits (a class 300 written as class 44).
+        switch (l.format) {
+            .bits_8 => if (l.value > 0xFF) return error.TooLong,
+            .bits_16 => if (l.value > 0xFFFF) return error.TooLong,
+            .bits_32, .reserved => {},
+        }
         switch (l.format) {
             .bits_8 => try self.put(&[_]u8{ seg_type_logical | type_bits, @truncate(l.value) }),
             .bits_16 => {
@@ -570,6 +577,7 @@ pub const Builder = struct {
                     },
                     else => {
                         if (n.data.len % 2 != 0) return error.OddPathLength;
+                        if (n.data.len / 2 > 255) return error.TooLong;
                         try self.put(&[_]u8{ seg_type_network | @as(u8, n.subtype), @intCast(n.data.len / 2) });
                         try self.put(n.data);
                     },
@@ -1132,4 +1140,24 @@ test "network segments re-encode as they were: single-octet forms and the word-c
     try testing.expectEqualSlices(u8, &.{ 0x51, 1, 1, 2 }, d.bytes());
     var e = Builder.init(&buf);
     try testing.expectError(error.OddPathLength, e.segment(.{ .network = .{ .subtype = Network.extended_network, .data = &.{1} } }));
+}
+
+test "sweep: a logical value wider than its format and a network blob over 255 words are errors, not truncated or a panic" {
+    var buf: [600]u8 = undefined;
+    // 300 written in an 8-bit logical segment used to be class 44 on the wire.
+    var a = Builder.init(&buf);
+    try testing.expectError(error.TooLong, a.logical(.{ .what = .class, .value = 300, .format = .bits_8 }));
+    try testing.expectEqual(@as(usize, 0), a.bytes().len);
+    try testing.expectError(error.TooLong, a.logical(.{ .what = .instance, .value = 0x1_0000, .format = .bits_16 }));
+    try testing.expectEqual(@as(usize, 0), a.bytes().len);
+    // The widest value of each format still fits.
+    try a.logical(.{ .what = .class, .value = 0xFF, .format = .bits_8 });
+    try a.logical(.{ .what = .class, .value = 0xFFFF, .format = .bits_16 });
+    try a.logical(.{ .what = .class, .value = 0xFFFF_FFFF, .format = .bits_32 });
+    // An extended network blob counts its words in one octet: 255 words fit, 256 did not (a panic).
+    const blob: [512]u8 = @splat(0);
+    var b = Builder.init(&buf);
+    try b.segment(.{ .network = .{ .subtype = Network.extended_network, .data = blob[0..510] } });
+    var c = Builder.init(&buf);
+    try testing.expectError(error.TooLong, c.segment(.{ .network = .{ .subtype = Network.extended_network, .data = blob[0..512] } }));
 }

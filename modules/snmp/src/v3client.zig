@@ -651,7 +651,11 @@ pub const V3Client = struct {
             const sent_params = try usm.parse(sent.security_parameters);
             const off = usm.authOffsetFor(c.user.auth_protocol, out, sent_params) orelse
                 return error.BadAuthParams;
-            try usm.sign(c.user.auth_protocol, c.engine.authKey(), out, off);
+            usm.sign(c.user.auth_protocol, c.engine.authKey(), out, off) catch |e| switch (e) {
+                error.KeyTooShort => return error.KeyTooShort,
+                // `off` was located in `out` just above: only a damaged request buffer can miss it.
+                error.BadAuthOffset => return error.BadAuthParams,
+            };
         }
         return .{ .wire = out, .msg_id = msg_id, .request_id = rid };
     }

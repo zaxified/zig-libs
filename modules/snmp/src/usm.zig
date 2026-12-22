@@ -415,9 +415,14 @@ pub fn computeDigestInto(
     message: []const u8,
     auth_offset: usize,
     out: []u8,
-) error{BufferTooSmall}![]u8 {
-    return burn.run(burn.digest_burn, error{BufferTooSmall}![]u8, computeDigestIntoBody, .{ proto, localized_key, message, auth_offset, out });
+) DigestIntoError![]u8 {
+    return burn.run(burn.digest_burn, DigestIntoError![]u8, computeDigestIntoBody, .{ proto, localized_key, message, auth_offset, out });
 }
+
+/// What `computeDigestInto` (and `sign`) refuse: `out` shorter than the
+/// protocol's digest, or an `auth_offset` whose digest field does not lie
+/// inside `message` (the caller's offset used to be an unchecked slice bound).
+pub const DigestIntoError = error{ BufferTooSmall, BadAuthOffset };
 
 fn computeDigestIntoBody(
     proto: AuthProtocol,
@@ -425,13 +430,15 @@ fn computeDigestIntoBody(
     message: []const u8,
     auth_offset: usize,
     out: []u8,
-) error{BufferTooSmall}![]u8 {
+) DigestIntoError![]u8 {
     const n = proto.digestLen();
     // NOT `std.debug.assert`: this is `pub`, and an assert is a guard only in
     // a build that keeps them. Measured in ReleaseFast with a 4-byte `out`
     // for a 12-byte digest: it returned 12 bytes and wrote 8 of them past the
     // slice, no error. Audit 2026-09-02.
     if (out.len < n) return error.BufferTooSmall;
+    // The digest field lies inside `message`: `digestT` slices around it.
+    if (auth_offset > message.len or message.len - auth_offset < n) return error.BadAuthOffset;
     switch (proto) {
         .hmac_md5 => digestT(hmac.Hmac(hash.Md5), localized_key, message, auth_offset, n, out),
         .hmac_sha1 => digestT(hmac.Hmac(hash.Sha1), localized_key, message, auth_offset, n, out),
@@ -445,18 +452,24 @@ fn computeDigestIntoBody(
 
 /// Compute the 12-byte HMAC-*-96 auth digest over `message` — the RFC 3414
 /// MD5/SHA-1 form. Only valid for protocols whose `digestLen()` is 12
-/// (`hmac_md5`, `hmac_sha1`); passing an RFC 7860 protocol is a programming
-/// error (asserted), because silently truncating SHA-2 to 12 bytes would
-/// produce a wrong-but-plausible digest. Use `computeDigestInto` instead.
+/// (`hmac_md5`, `hmac_sha1`); an RFC 7860 protocol is `error.UnsupportedProtocol`
+/// (it used to be an `assert`, undefined behaviour in ReleaseFast), because
+/// silently truncating SHA-2 to 12 bytes would produce a wrong-but-plausible
+/// digest. Use `computeDigestInto` instead. An `auth_offset` whose field does
+/// not lie inside `message` is `error.BadAuthOffset`.
 pub fn computeDigest(
     proto: AuthProtocol,
     localized_key: []const u8,
     message: []const u8,
     auth_offset: usize,
     out: *[digest_len]u8,
-) void {
-    std.debug.assert(proto.digestLen() == digest_len);
-    _ = computeDigestInto(proto, localized_key, message, auth_offset, out) catch unreachable; // `out` is `max_digest_len` by construction here
+) error{ UnsupportedProtocol, BadAuthOffset }!void {
+    if (proto.digestLen() != digest_len) return error.UnsupportedProtocol;
+    _ = computeDigestInto(proto, localized_key, message, auth_offset, out) catch |e| switch (e) {
+        error.BadAuthOffset => return error.BadAuthOffset,
+        // `out` holds `digest_len` octets, the protocol's digest length (checked above).
+        error.BufferTooSmall => return error.UnsupportedProtocol,
+    };
 }
 
 fn digestT(
@@ -557,7 +570,8 @@ fn verifyBody(
     if (localized_key.len < proto.keyLen()) return error.KeyTooShort;
     const off = authOffsetFor(proto, message, params) orelse return error.BadAuthParams;
     var expected_buf: [max_digest_len]u8 = undefined;
-    const expected = computeDigestInto(proto, localized_key, message, off, &expected_buf) catch unreachable; // `expected_buf` is `max_digest_len`
+    // `expected_buf` is `max_digest_len` and `off` came from `authOffsetFor`, which proved the field lies inside `message`.
+    const expected = computeDigestInto(proto, localized_key, message, off, &expected_buf) catch return error.BadAuthParams;
     // CONSTANT-TIME compare (never std.mem.eql on a MAC). timing_safe.eql wants
     // a fixed-size array type, so dispatch on the protocol's truncation length.
     const got = params.auth_params;
@@ -582,21 +596,26 @@ pub fn sign(
     localized_key: []const u8,
     message: []u8,
     auth_offset: usize,
-) error{KeyTooShort}!void {
-    return burn.run(burn.digest_burn, error{KeyTooShort}!void, signBody, .{ proto, localized_key, message, auth_offset });
+) SignError!void {
+    return burn.run(burn.digest_burn, SignError!void, signBody, .{ proto, localized_key, message, auth_offset });
 }
+
+/// What `sign` refuses: a key shorter than the protocol's, or an `auth_offset`
+/// whose digest field does not lie inside `message`.
+pub const SignError = error{ KeyTooShort, BadAuthOffset };
 
 fn signBody(
     proto: AuthProtocol,
     localized_key: []const u8,
     message: []u8,
     auth_offset: usize,
-) error{KeyTooShort}!void {
+) SignError!void {
     // See `verify`: an empty "key" produced a digest that verified against
     // itself, so the pair failed open together.
     if (localized_key.len < proto.keyLen()) return error.KeyTooShort;
     var buf: [max_digest_len]u8 = undefined;
-    const d = computeDigestInto(proto, localized_key, message, auth_offset, &buf) catch unreachable; // `buf` is `max_digest_len`
+    // `buf` is `max_digest_len`, so only `BadAuthOffset` can come back.
+    const d = computeDigestInto(proto, localized_key, message, auth_offset, &buf) catch return error.BadAuthOffset;
     @memcpy(message[auth_offset..][0..d.len], d);
 }
 
@@ -1112,8 +1131,8 @@ test "computeDigest: deterministic; equals plain HMAC when the region is already
 
     var d1: [digest_len]u8 = undefined;
     var d2: [digest_len]u8 = undefined;
-    computeDigest(.hmac_md5, &key, &msg, 10, &d1);
-    computeDigest(.hmac_md5, &key, &msg, 10, &d2);
+    try computeDigest(.hmac_md5, &key, &msg, 10, &d1);
+    try computeDigest(.hmac_md5, &key, &msg, 10, &d2);
     try testing.expectEqualSlices(u8, &d1, &d2);
 
     // Zero-filling an already-zero region changes nothing: the streamed digest
@@ -1365,4 +1384,24 @@ test "authOffsetFor: the OCTET STRING header, the field's length and its positio
     wide[0] = ber.tag.octet_string;
     wide[1] = n;
     try testing.expectEqual(@as(?usize, null), authOffsetFor(.hmac_md5, &wide, paramsInto(&wide, 1, n)));
+}
+
+test "sweep: an RFC 7860 protocol in computeDigest and a digest field outside the message are errors, not an assert or a slice panic" {
+    const key = @as([32]u8, @splat(0xaa));
+    var msg: [40]u8 = undefined;
+    @memset(&msg, 7);
+    var d12: [digest_len]u8 = undefined;
+    // `computeDigest` is the 12-octet form: a SHA-2 protocol was an `assert` (undefined behaviour in ReleaseFast).
+    try testing.expectError(error.UnsupportedProtocol, @as(anyerror!void, computeDigest(.hmac_sha256, &key, &msg, 10, &d12)));
+    // The digest field must lie inside the message: both a start past the end and a field running over it.
+    var out: [max_digest_len]u8 = undefined;
+    try testing.expectError(error.BadAuthOffset, computeDigestInto(.hmac_sha1, &key, &msg, msg.len + 1, &out));
+    try testing.expectError(error.BadAuthOffset, computeDigestInto(.hmac_sha1, &key, &msg, msg.len - 11, &out));
+    try testing.expectError(error.BadAuthOffset, computeDigestInto(.hmac_sha1, &key, &msg, std.math.maxInt(usize), &out));
+    _ = try computeDigestInto(.hmac_sha1, &key, &msg, msg.len - 12, &out); // exactly fits
+    try testing.expectError(error.BadAuthOffset, @as(anyerror!void, computeDigest(.hmac_md5, &key, &msg, msg.len - 11, &d12)));
+    // `sign` takes the same caller offset.
+    try testing.expectError(error.BadAuthOffset, sign(.hmac_sha1, key[0..20], &msg, msg.len - 11));
+    try testing.expectError(error.BadAuthOffset, sign(.hmac_sha256, &key, &msg, std.math.maxInt(usize)));
+    try sign(.hmac_sha256, &key, &msg, msg.len - 24);
 }

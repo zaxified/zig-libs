@@ -948,7 +948,7 @@ pub const KeyExpiry = struct {
     /// Whether the key has expired given the caller's clock.
     pub fn expired(self: KeyExpiry, now_seconds: u64) bool {
         if (self.max_messages != 0 and self.message_count >= self.max_messages) return true;
-        if (self.max_seconds != 0 and now_seconds >= self.established_at + self.max_seconds) return true;
+        if (self.max_seconds != 0 and now_seconds >= self.established_at +| self.max_seconds) return true;
         return false;
     }
 };
@@ -1655,4 +1655,11 @@ test "KeyExpiry: establish resets the count, a limit of 0 disables its axis, lim
     none.establish(5);
     try testing.expect(!none.expired(5));
     try testing.expect(!none.expired(1_000_000));
+}
+
+test "sweep: a key established near the top of the u64 clock saturates the expiry instead of overflowing" {
+    var e = KeyExpiry{ .max_messages = 0, .max_seconds = 100 };
+    e.established_at = std.math.maxInt(u64) - 5;
+    try testing.expect(!e.expired(std.math.maxInt(u64) - 5));
+    try testing.expect(e.expired(std.math.maxInt(u64)));
 }
