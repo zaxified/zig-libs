@@ -228,7 +228,7 @@ pub fn fuzzDownload(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     var sha: []const u8 = try a.print("{x}", .{&sha256(data)});
     const Expect = enum { install, refuse, either };
     var expect: Expect = .install;
-    switch (src.index(8)) {
+    switch (src.index(10)) {
         0, 1 => {},
         2 => { // cut; `stored_size` says what the file was, or what is left of it
             stored = stored[0..src.index(stored.len)];
@@ -254,9 +254,17 @@ pub fn fuzzDownload(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
             size = data.len + 1 + src.index(4096);
             expect = .refuse;
         },
-        else => {
+        7 => {
             sha = try a.print("{x}", .{&sha256("other bytes")});
             expect = .refuse;
+        },
+        8 => if (packed_form) { // `stored_size` names more than the file holds: the frames end early
+            claim += 1 + src.index(64);
+            expect = .refuse;
+        },
+        else => if (packed_form) { // names less: the last frame is cut (unless it only held an empty frame)
+            claim = src.index(claim);
+            expect = .either;
         },
     }
 

@@ -6,9 +6,9 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-21 (157/165, 8 eq) · src e692ec8e0b2ff355
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (181/189, 8 eq) · src d622e2503ccee90f
 
-**Hardening:** fuzz 2026-12-21 (~370,000-run driver verdict clean, `SELFUPDATE_FUZZ` `selfupdate-verify`: a manifest signed inside the harness, then damaged; ReleaseSafe, 8 jobs capped at 60 s, ~800 runs/s because each run makes a key pair and a signature) · ct n/a — verification of public data; the signing key is only passed to `minisign`
+**Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong; ReleaseSafe, 8 jobs of 5,000 runs of each, 38 s; ~170 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
 
 **Performance:** n/a — one small file every few hours
 
@@ -166,6 +166,17 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
   failing path leaves it as loaded), a name with a leading dot (refused by `goodName` before), and two deletes of stale
   files that the following link-or-copy and rename replace anyway. Unobservable without a crash or a second process: the
   three `fsync` calls and the arguments copied for `restart`.
+- **Mutation 2026-12-22 (delta: compressed files, 24 mutants in `root.zig` and `publish.zig`, schemata build, ReleaseSafe, baseline first):**
+  24 killed (two by a hang: a loop that no longer ends), none open, none equivalent. They drop or flip each manifest check
+  (`goodEncoding`, the `stored_size` bounds both ways, the unknown encoding), the cut at `stored_size` and the check that
+  the stored file was all there, the bound of one read past the declared size, the `n > left` and `left != 0` checks, the mapping of a
+  decoding failure to `BadDownload`, the decoder itself, and in `publish` the `.zst` name, the level, the frame checksum and the
+  stored size. Found a missing test: the frame checksum flag (`.checksum = true`); added. Table: the campaign's
+  `store-update-mut/selfupdate-verdicts-all.tsv`. The fuzz harness (`selfupdate-download`) was itself checked with the planted mutants
+  of this set that lie on the download path (2 to 10): all nine come back FAIL or HANG within 2 s (the decoder skipped, the
+  `n > left` check, the cut at `stored_size`, the declared-size bound, the `left != 0` check, the error mapping); the check
+  that the stored file was all there was MISSED until the variant "`stored_size` names more than the file holds" was added.
+  The manifest checks (mutants 11 to 19, `check`) are outside that harness and are killed by the unit tests only.
 
 ## Backlog / deferred
 
