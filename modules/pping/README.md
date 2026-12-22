@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-07-19 · mutation 2026-11-20 (125/128, 3 eq) · src 68f6daef329bc26e
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PPING_FUZZ) · ct n/a — passive ping (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PPING_FUZZ) · ct n/a — passive ping (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `TsTable.removeAt` out of range removes nothing)
 
 **Performance:** not measured
 
@@ -172,6 +172,14 @@ also measures ICMP echo is known from its README only — none of its source was
 read. DATA: the IPv4 echo frames in `src/echo_kat.zig` are real packets captured
 from iputils `ping` with `tools/capture_icmp_echo.sh`; the IPv6 ones are built by
 `tools/icmpv6_crosscheck.py` and checked with `tcpdump -vv`. The scenarios in `src/kat.zig` are hand-built `Observation` sequences with hand-computed expected `RttSample`s, written for this module. Nothing is taken from Pollere's pping, which was studied as a technique only; there is no vendored corpus.
+
+**No-panic sweep 2026-12-22.** Every pub entry point (`parseTcpTimestamps`, `parseIcmpEcho`, `parseIpEcho`,
+`IcmpEcho.key`, `IpEcho.direction`, `Direction.opposite`, `RttSample.echoIdentifier` / `echoSequence`,
+`TsTable.init` / `deinit` / `capacity` / `count` / `isFull` / `items` / `indexOf` / `get` / `insert` / `removeAt` /
+`evictOlderThan` / `oldestIndex` / `reset`, `matchEcho`, `matchEchoReply`, `Estimator.init` / `deinit` / `reset` /
+`observe` / `observeEcho` / `tableCount`) was read for `assert` / `unreachable` on caller values, header lengths
+against the bytes, time arithmetic (ages and RTTs saturate, a clock stepping back is harmless), sequence wrap
+(exact-value matching) and growth (both tables are allocated once). Fixed: `TsTable.removeAt` asserted on its index.
 
 ## Backlog / deferred
 
