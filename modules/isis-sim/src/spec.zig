@@ -98,7 +98,7 @@ pub const Spec = struct {
         for (self.priorities) |p| t = @max(t, p.time);
         if (self.crash) |c| t = @max(t, c.time);
         if (self.restart) |r| t = @max(t, r.time);
-        return t + 4000;
+        return t +| 4000;
     }
 
     /// Build, run to the schedule's horizon, and return the fabric.
@@ -134,6 +134,7 @@ pub const Spec = struct {
         const ctx = Ctx{ .label = label };
         const dead: ?NodeId = if (crash) |c| c.node else null;
         for (edges) |e| {
+            if (e.a >= n or e.b >= n) continue; // `build` refuses such a spec
             if (dead != null and (e.a == dead.? or e.b == dead.?)) continue;
             var failed = false;
             for (failures) |f| {
@@ -144,6 +145,7 @@ pub const Spec = struct {
         for (lans) |l| {
             var first: ?u32 = null;
             for (l.members) |m| {
+                if (m.node >= n) continue;
                 if (dead != null and m.node == dead.?) continue;
                 if (first) |f| ctx.join(f, m.node) else first = m.node;
             }
@@ -330,7 +332,11 @@ pub const RandomParams = struct {
 /// A connected fabric of random size and metrics with up to `max_failures`
 /// scheduled link failures that never disconnect it (each is a non-bridge of
 /// what remains), drawn from `rnd`. Deterministic in the generator state.
-pub fn random(gpa: Allocator, rnd: std.Random, p: RandomParams) Allocator.Error!Spec {
+///
+/// `error.InvalidParams` unless `1 <= min_nodes <= max_nodes` and
+/// `max_metric >= 1`.
+pub fn random(gpa: Allocator, rnd: std.Random, p: RandomParams) (Allocator.Error || error{InvalidParams})!Spec {
+    if (p.min_nodes == 0 or p.min_nodes > p.max_nodes or p.max_metric == 0) return error.InvalidParams;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -355,14 +361,15 @@ pub fn random(gpa: Allocator, rnd: std.Random, p: RandomParams) Allocator.Error!
     }
     var failures: std.ArrayList(Fail) = .empty;
     var tries: u32 = 0;
-    while (failures.items.len < p.max_failures and tries < 20) : (tries += 1) {
+    // One node has no edge to fail.
+    while (edges.items.len != 0 and failures.items.len < p.max_failures and tries < 20) : (tries += 1) {
         const e = edges.items[rnd.intRangeLessThan(usize, 0, edges.items.len)];
         var already = false;
         for (failures.items) |f| {
             if ((f.a == e.a and f.b == e.b) or (f.a == e.b and f.b == e.a)) already = true;
         }
         if (already) continue;
-        try failures.append(a, .{ .time = p.first_fail + rnd.intRangeLessThan(Time, 0, 2000), .a = e.a, .b = e.b });
+        try failures.append(a, .{ .time = p.first_fail +| rnd.intRangeLessThan(Time, 0, 2000), .a = e.a, .b = e.b });
         // Keep the fabric connected: drop the failure again if it is a cut set.
         const label = try Spec.componentsOf(gpa, n, edges.items, &.{}, failures.items, null);
         defer gpa.free(label);
@@ -767,4 +774,31 @@ test "minimize: removing a failure keeps the ones before and after it" {
     };
     try testing.expectEqual(@as(usize, 1), try minimize(&s, {}, Needs.f));
     try testing.expectEqual(Fail{ .time = 1200, .a = 2, .b = 3 }, s.failures[0]);
+}
+
+test "sweep: random refuses impossible parameters, and one node has nothing to fail" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const rnd = prng.random();
+    for ([_]RandomParams{
+        .{ .min_nodes = 0 },
+        .{ .min_nodes = 4, .max_nodes = 3 },
+        .{ .max_metric = 0 },
+    }) |p| try testing.expectError(error.InvalidParams, random(testing.allocator, rnd, p));
+    var one = try random(testing.allocator, rnd, .{ .min_nodes = 1, .max_nodes = 1 });
+    defer one.deinit();
+    try testing.expectEqual(@as(usize, 0), one.failures.len);
+}
+
+test "sweep: a hand-built spec with a node out of range, and a horizon at the end of time" {
+    var edges = [_]Edge{ .{ .a = 0, .b = 9, .metric = 1 }, .{ .a = 9, .b = 1, .metric = 1 } };
+    const members = [_]LanMember{ .{ .node = 9 }, .{ .node = 1 } };
+    var lans = [_]Lan{.{ .members = &members }};
+    var fails = [_]Fail{.{ .time = std.math.maxInt(Time), .a = 0, .b = 1 }};
+    var s: Spec = .{ .arena = .init(testing.allocator), .node_count = 2, .edges = &edges, .lans = &lans, .failures = &fails, .priorities = &.{} };
+    defer s.deinit();
+    const label = try s.components(testing.allocator);
+    defer testing.allocator.free(label);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, label);
+    try testing.expectEqual(@as(Time, std.math.maxInt(Time)), s.horizon());
+    try testing.expectError(error.InvalidTopology, s.build(testing.allocator, .{}, 1));
 }

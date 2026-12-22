@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** what was an assertion or an out-of-bounds access on caller
+  data is now an error. `init`/`initWithOptions` return `InitError` (`InvalidTopology`,
+  `InvalidOptions`); `setLanPriorityAt` adds `NoSuchLan` and `NotALanMember`; `shutdownAt` and
+  `routes` add `UnknownNode`; `spec.random` returns `InvalidParams`. A caller that names these
+  error sets widens them; one that only `try`s them needs no change. The per-node accessors
+  answer empty (false, 0, null) for a node outside the fabric, and times saturate.
 - **2026-12-16** — Mutation run completed over the rest of the production code (`fabric.zig` outside the 2026-12-15 range, all of `spec.zig`): 391 more mutants, 495 of 537 killed and 34 argued equivalent or unobservable; 23 tests added (construction and registration, `reset`/`wipeState` against dirty state, timers on the horizon, `verify`, `components`, `random` at its extreme draws, parse boundaries, `minimize`). No behaviour change.
 - **2026-12-05** — Sequence-number exhaustion (ISO 10589 §7.3.16.1): a node whose next origination would pass `max_sequence_number` (`isis-lsdb`'s `SequenceExhausted`, or a neighbour's claim at the top) goes silent for MaxAge + ZeroAgeLifetime and cold-starts at sequence 1. New `Fabric.preset_sequence`, `Fabric.exhaustion_wait` (negative control) and `Stats.sequence_exhaustions`; before this the error aborted the run. SPEC §15 gives the cause of the first attempt's non-quiescent run (a restart before the old copies aged out re-exhausts). Default runs unchanged.
 - **2026-11-21** — Node lifecycle: `Fabric.shutdownAt` (graceful self-purge, then the links go down), `Fabric.restart_crashed` (a crashed node comes back with its state lost and is challenged above its old sequence number) and `shutdown_grace`. Both default off.

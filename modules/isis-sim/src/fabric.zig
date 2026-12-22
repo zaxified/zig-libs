@@ -597,16 +597,97 @@ pub const Fabric = struct {
     seen_pn_purge: []bool,
     /// The LAN circuits of the last `runToConvergence` that were DIS at the end
     /// are read through `disOf`/`isDis`.
-    pub fn init(gpa: Allocator, topo: Topology, seed: u64) Allocator.Error!Fabric {
+    pub const InitError = Allocator.Error || error{ InvalidTopology, InvalidOptions };
+
+    /// The rules of `initWithOptions`; reads only, allocates nothing.
+    fn validate(topo: Topology, opts: Options) error{ InvalidTopology, InvalidOptions }!void {
+        const n = topo.node_count;
+        if (n > std.math.maxInt(u16) or topo.lans.len > 254) return error.InvalidTopology;
+        for (topo.edges) |e| {
+            if (e.a >= n or e.b >= n or e.a == e.b) return error.InvalidTopology;
+        }
+        for (topo.lans, 0..) |l, li| {
+            if (l.members.len == 0 or l.members.len > max_lan_members) return error.InvalidTopology;
+            for (l.members, 0..) |m, i| {
+                if (m.node >= n) return error.InvalidTopology;
+                for (l.members[i + 1 ..]) |o| {
+                    if (o.node == m.node) return error.InvalidTopology;
+                    for (topo.edges) |e| {
+                        if (joins(e.a, e.b, m.node, o.node)) return error.InvalidTopology;
+                    }
+                    for (topo.lans[li + 1 ..]) |l2| {
+                        if (onLan(l2, m.node) and onLan(l2, o.node)) return error.InvalidTopology;
+                    }
+                }
+            }
+        }
+        var node: NodeId = 0;
+        while (node < n) : (node += 1) {
+            var circuits: usize = 0;
+            for (topo.edges) |e| {
+                if (e.a == node or e.b == node) circuits += 1;
+            }
+            for (topo.lans) |l| {
+                if (onLan(l, node)) circuits += 1;
+            }
+            if (circuits > isis_lsdb.max_interfaces) return error.InvalidTopology;
+        }
+
+        if (opts.aging) |a| {
+            if (a.refresh_threshold >= a.lifetime) return error.InvalidOptions;
+            if (a.tick_interval == 0 or a.tick_interval >= a.zero_age_lifetime) return error.InvalidOptions;
+        }
+        if (opts.adjacency) |a| {
+            if (a.hello_interval *| a.hold_multiplier > std.math.maxInt(u16)) return error.InvalidOptions;
+        }
+        for (opts.link_overrides) |o| {
+            var found = false;
+            for (topo.edges) |e| {
+                if (joins(e.a, e.b, o.a, o.b)) found = true;
+            }
+            for (topo.lans) |l| {
+                if (o.a != o.b and onLan(l, o.a) and onLan(l, o.b)) found = true;
+            }
+            if (!found) return error.InvalidOptions;
+        }
+    }
+
+    fn joins(a: NodeId, b: NodeId, x: NodeId, y: NodeId) bool {
+        return (a == x and b == y) or (a == y and b == x);
+    }
+
+    fn onLan(l: Lan, node: NodeId) bool {
+        for (l.members) |m| {
+            if (m.node == node) return true;
+        }
+        return false;
+    }
+
+    /// `initWithOptions` with the default options.
+    pub fn init(gpa: Allocator, topo: Topology, seed: u64) InitError!Fabric {
         return initWithOptions(gpa, topo, seed, .{});
     }
 
+    /// `error.InvalidTopology` unless all of:
+    ///   - `node_count <= 65535` (a system-id holds `node + 1` in two octets);
+    ///   - every edge joins two different nodes below `node_count`;
+    ///   - at most 254 LANs, each of 1 to `max_lan_members` distinct nodes
+    ///     below `node_count`;
+    ///   - no two nodes of a LAN also joined by an edge or by a second LAN;
+    ///   - no node with more than `isis_lsdb.max_interfaces` circuits.
+    ///
+    /// `error.InvalidOptions` unless all of:
+    ///   - with `aging`: `refresh_threshold < lifetime` and
+    ///     `0 < tick_interval < zero_age_lifetime`;
+    ///   - with `adjacency`: `hello_interval * hold_multiplier <= 65535`;
+    ///   - every `link_overrides` entry names an edge or two members of a LAN.
     pub fn initWithOptions(
         gpa: Allocator,
         topo: Topology,
         seed: u64,
         opts: Options,
-    ) Allocator.Error!Fabric {
+    ) InitError!Fabric {
+        try validate(topo, opts);
         const nodes = try gpa.alloc(NodeState, topo.node_count);
         errdefer gpa.free(nodes);
 
@@ -621,40 +702,12 @@ pub const Fabric = struct {
             gpa.free(ns.adjs);
         };
 
-        if (opts.aging) |a| {
-            std.debug.assert(a.refresh_threshold < a.lifetime);
-            std.debug.assert(a.tick_interval > 0 and a.tick_interval < a.zero_age_lifetime);
-        }
-        for (opts.link_overrides) |o| {
-            var found = false;
-            for (topo.edges) |e| {
-                if ((e.a == o.a and e.b == o.b) or (e.a == o.b and e.b == o.a)) found = true;
-            }
-            for (topo.lans) |l| {
-                var ina = false;
-                var inb = false;
-                for (l.members) |m| {
-                    if (m.node == o.a) ina = true;
-                    if (m.node == o.b) inb = true;
-                }
-                if (ina and inb and o.a != o.b) found = true;
-            }
-            std.debug.assert(found);
-        }
-
-        // LAN segments: resolved copies, and the structural assertions (a pair of
-        // nodes shares at most one segment, and is not also joined by an edge —
-        // the receiver could not tell which circuit a frame belongs to).
-        std.debug.assert(topo.lans.len < 255);
         const lans = try gpa.alloc(LanState, topo.lans.len);
         errdefer gpa.free(lans);
         var total_members: usize = 0;
         for (topo.lans, lans) |l, *ls| {
-            std.debug.assert(l.members.len >= 1 and l.members.len <= max_lan_members);
             ls.* = .{ .members = undefined, .count = @intCast(l.members.len), .metric = l.metric, .link = l.link };
             for (l.members, 0..) |m, i| {
-                std.debug.assert(m.node < topo.node_count);
-                for (l.members[0..i]) |o| std.debug.assert(o.node != m.node);
                 var mm = m;
                 if (mm.snpa == null) {
                     const v: u16 = @intCast(m.node + 1);
@@ -663,24 +716,6 @@ pub const Fabric = struct {
                 ls.members[i] = mm;
             }
             total_members += l.members.len;
-        }
-        for (topo.lans, 0..) |l, li| {
-            for (l.members, 0..) |m, i| {
-                for (l.members[i + 1 ..]) |o| {
-                    for (topo.edges) |e| {
-                        std.debug.assert(!((e.a == m.node and e.b == o.node) or (e.a == o.node and e.b == m.node)));
-                    }
-                    for (topo.lans[li + 1 ..]) |l2| {
-                        var ina = false;
-                        var inb = false;
-                        for (l2.members) |m2| {
-                            if (m2.node == m.node) ina = true;
-                            if (m2.node == o.node) inb = true;
-                        }
-                        std.debug.assert(!(ina and inb));
-                    }
-                }
-            }
         }
         const lsdb_capacity: u32 = topo.node_count + 8 + @as(u32, @intCast(total_members));
 
@@ -696,7 +731,6 @@ pub const Fabric = struct {
                     if (m.node == node) lan_count += 1;
                 }
             }
-            std.debug.assert(degree + lan_count <= isis_lsdb.max_interfaces);
 
             const neighbours = try gpa.alloc(Neighbour, degree);
             errdefer gpa.free(neighbours);
@@ -759,13 +793,13 @@ pub const Fabric = struct {
 
         // Sized n×n; the `initialized`/`nodes` errdefers above still cover a
         // failure here, so no extra unwind is needed.
-        const seen_seq = try gpa.alloc(u32, topo.node_count * topo.node_count);
+        const seen_seq = try gpa.alloc(u32, @as(usize, topo.node_count) * topo.node_count);
         errdefer gpa.free(seen_seq);
         @memset(seen_seq, 0);
-        const seen_purge = try gpa.alloc(bool, topo.node_count * topo.node_count);
+        const seen_purge = try gpa.alloc(bool, @as(usize, topo.node_count) * topo.node_count);
         errdefer gpa.free(seen_purge);
         @memset(seen_purge, false);
-        const pn_slots = topo.node_count * topo.node_count * topo.lans.len;
+        const pn_slots = @as(usize, topo.node_count) * topo.node_count * topo.lans.len;
         const seen_pn_seq = try gpa.alloc(u32, pn_slots);
         errdefer gpa.free(seen_pn_seq);
         @memset(seen_pn_seq, 0);
@@ -913,9 +947,10 @@ pub const Fabric = struct {
     /// Retire `node` gracefully at `time`: it purges its LSPs and floods the
     /// purges, and `shutdown_grace` ticks later its links go down, which its
     /// neighbours react to like any link failure (SPEC §15).
-    pub fn shutdownAt(self: *Fabric, node: NodeId, time: Time) Allocator.Error!void {
+    pub fn shutdownAt(self: *Fabric, node: NodeId, time: Time) (Allocator.Error || error{UnknownNode})!void {
+        if (!self.known(node)) return error.UnknownNode;
         self.shutdown = .{ .node = node, .time = time };
-        for (self.nodes[node].neighbours) |nb| try self.failLinkAt(node, nb.node, time + shutdown_grace);
+        for (self.nodes[node].neighbours) |nb| try self.failLinkAt(node, nb.node, time +| shutdown_grace);
     }
 
     pub fn failLink(self: *Fabric, a: NodeId, b: NodeId) Allocator.Error!void {
@@ -930,8 +965,15 @@ pub const Fabric = struct {
     /// Schedule `node` (a member of `lan`) to start advertising `priority` at
     /// `time`; every member re-elects at that time, so a higher priority preempts
     /// the DIS immediately (ISO 10589 §8.4.5).
-    pub fn setLanPriorityAt(self: *Fabric, lan: u16, node: NodeId, priority: u7, time: Time) Allocator.Error!void {
-        const slot = self.lans[lan].slotOf(node).?;
+    pub fn setLanPriorityAt(
+        self: *Fabric,
+        lan: u16,
+        node: NodeId,
+        priority: u7,
+        time: Time,
+    ) (Allocator.Error || error{ NoSuchLan, NotALanMember })!void {
+        if (lan >= self.lans.len) return error.NoSuchLan;
+        const slot = self.lans[lan].slotOf(node) orelse return error.NotALanMember;
         try self.lan_events.append(self.gpa, .{ .time = time, .lan = lan, .slot = slot, .kind = .{ .priority = priority } });
     }
 
@@ -1251,7 +1293,7 @@ pub const Fabric = struct {
     /// the chains never merged (each re-arms itself while work remains), so a run
     /// with many messages ended with thousands of them.
     fn setPoll(self: *Fabric, sim: *netsim.Sim, node: NodeId, delay: Time) anyerror!void {
-        const due = sim.timeNow() + delay;
+        const due = sim.timeNow() +| delay;
         const ns = &self.nodes[node];
         if (ns.poll_due) |d| {
             if (d >= sim.timeNow() and d <= due) return;
@@ -1324,7 +1366,7 @@ pub const Fabric = struct {
             for (self.nodes[node].adjs, 0..) |*adj, iface| {
                 try self.applyAdjEffect(sim, node, @intCast(iface), adj.tick(now), now);
             }
-            if (now + a.hello_interval <= self.horizon) try sim.setTimer(node, a.hello_interval, timer_hello);
+            if (now +| a.hello_interval <= self.horizon) try sim.setTimer(node, a.hello_interval, timer_hello);
         } else if (timer_id >= fail_timer_base) {
             const ns = &self.nodes[node];
             // `timer_id` is `u64` because `fail_timer_base = 1 << 32` is used
@@ -1377,7 +1419,7 @@ pub const Fabric = struct {
                 }
             }
         }
-        if (now + a.tick_interval <= self.horizon) try sim.setTimer(node, a.tick_interval, timer_age);
+        if (now +| a.tick_interval <= self.horizon) try sim.setTimer(node, a.tick_interval, timer_age);
     }
 
     // ── LAN: DIS election, pseudonode LSP, LAN events ────────────────────────
@@ -1584,7 +1626,7 @@ pub const Fabric = struct {
                 // and restarts at sequence 1 once every copy has aged out.
                 if (!self.dormant[node]) {
                     self.dormant[node] = true;
-                    self.resume_due[node] = now + self.exhaustionWait();
+                    self.resume_due[node] = now +| self.exhaustionWait();
                     self.stats.sequence_exhaustions += 1;
                     self.stats.last_change = now;
                 }
@@ -1759,7 +1801,7 @@ pub const Fabric = struct {
             // The crashed router's LAN peers notice after the hello holding time.
             for (self.lans, 0..) |ls, li| {
                 const slot = ls.slotOf(c.node) orelse continue;
-                try self.lan_run.append(self.gpa, .{ .time = c.time + self.opts.lan_hold_time, .lan = @intCast(li), .slot = slot, .kind = .down });
+                try self.lan_run.append(self.gpa, .{ .time = c.time +| self.opts.lan_hold_time, .lan = @intCast(li), .slot = slot, .kind = .down });
             }
         }
 
@@ -1901,6 +1943,7 @@ pub const Fabric = struct {
     /// The stored sequence number a given node holds for `origin`'s LSP, or `null`
     /// if it holds none.
     pub fn storedSequence(self: *const Fabric, node: NodeId, origin: NodeId) ?u32 {
+        if (!self.known(node) or !self.known(origin)) return null;
         const id = lspIdOf(systemIdForNode(origin), 0);
         const v = self.nodes[node].lsdb.get(id, 0) orelse return null;
         return v.sequence_number;
@@ -1909,12 +1952,14 @@ pub const Fabric = struct {
     /// Whether `node`'s database holds an LSP for `origin` in any form (an active
     /// copy or a purge awaiting removal).
     pub fn holds(self: *const Fabric, node: NodeId, origin: NodeId) bool {
+        if (!self.known(node) or !self.known(origin)) return false;
         return self.nodes[node].lsdb.get(lspIdOf(systemIdForNode(origin), 0), 0) != null;
     }
 
     /// Whether `node` holds `origin`'s LSP as a purge (zero lifetime, retained
     /// header only, waiting out ZeroAgeLifetime).
     pub fn holdsPurge(self: *const Fabric, node: NodeId, origin: NodeId) bool {
+        if (!self.known(node) or !self.known(origin)) return false;
         const v = self.nodes[node].lsdb.get(lspIdOf(systemIdForNode(origin), 0), 0) orelse return false;
         return v.is_purge;
     }
@@ -1922,7 +1967,12 @@ pub const Fabric = struct {
     /// The Remaining Lifetime `node` reads for `origin`'s LSP at the end of the
     /// run, or null when it holds none.
     pub fn remainingLifetime(self: *const Fabric, node: NodeId, origin: NodeId) ?u16 {
+        if (!self.known(node) or !self.known(origin)) return null;
         return self.nodes[node].lsdb.remainingLifetime(lspIdOf(systemIdForNode(origin), 0), self.readTime());
+    }
+
+    fn known(self: *const Fabric, node: NodeId) bool {
+        return node < self.nodes.len;
     }
 
     // ── LAN inspection ───────────────────────────────────────────────────────
@@ -1930,6 +1980,7 @@ pub const Fabric = struct {
     /// The router `node` currently regards as the DIS of `lan`, or null when
     /// `node` is not on that LAN.
     pub fn disOf(self: *const Fabric, node: NodeId, lan: u16) ?NodeId {
+        if (!self.known(node)) return null;
         for (self.nodes[node].lan_circuits) |c| {
             if (c.lan == lan) return self.lans[lan].members[c.dis_slot].node;
         }
@@ -1938,6 +1989,7 @@ pub const Fabric = struct {
 
     /// Whether `node` is (in its own view) the DIS of `lan`.
     pub fn isDis(self: *const Fabric, node: NodeId, lan: u16) bool {
+        if (!self.known(node)) return false;
         for (self.nodes[node].lan_circuits) |c| {
             if (c.lan == lan) return c.is_dis;
         }
@@ -1947,12 +1999,14 @@ pub const Fabric = struct {
     /// The stored sequence number `node` holds for the pseudonode LSP that
     /// `dis` originates for `lan`, or null if it holds none.
     pub fn pseudonodeSequence(self: *const Fabric, node: NodeId, lan: u16, dis: NodeId) ?u32 {
+        if (!self.known(node) or !self.known(dis) or lan >= self.lans.len) return null;
         const v = self.nodes[node].lsdb.get(self.pseudonodeId(dis, lan), 0) orelse return null;
         return v.sequence_number;
     }
 
     /// Whether `node` holds that pseudonode LSP as a purge.
     pub fn holdsPseudonodePurge(self: *const Fabric, node: NodeId, lan: u16, dis: NodeId) bool {
+        if (!self.known(node) or !self.known(dis) or lan >= self.lans.len) return false;
         const v = self.nodes[node].lsdb.get(self.pseudonodeId(dis, lan), 0) orelse return false;
         return v.is_purge;
     }
@@ -1960,6 +2014,7 @@ pub const Fabric = struct {
     /// The members (node ids) that pseudonode LSP lists in `node`'s database,
     /// written into `out`; the count, or null if `node` holds no live copy.
     pub fn pseudonodeMembers(self: *const Fabric, node: NodeId, lan: u16, dis: NodeId, out: []NodeId) ?usize {
+        if (!self.known(node) or !self.known(dis) or lan >= self.lans.len) return null;
         const v = self.nodes[node].lsdb.get(self.pseudonodeId(dis, lan), self.readTime()) orelse return null;
         if (v.is_purge) return null;
         const lsp = isis.Lsp.decode(v.bytes) catch return null;
@@ -1980,24 +2035,33 @@ pub const Fabric = struct {
     /// The current sequence number of `node`'s own LSP (how many times it has
     /// originated).
     pub fn selfSequence(self: *const Fabric, node: NodeId) u32 {
+        if (!self.known(node)) return 0;
         return self.nodes[node].seq;
     }
 
-    /// The system-id `node` was assigned.
+    /// The system-id `node` was assigned; all zero (no node's id) for a node
+    /// outside the fabric.
     pub fn systemIdOf(self: *const Fabric, node: NodeId) SystemId {
+        if (!self.known(node)) return @splat(0);
         return self.nodes[node].system_id;
     }
 
     /// Compute `node`'s SPF forwarding table from its (converged) LSDB. Caller
     /// owns the result — call `.deinit()`.
-    pub fn routes(self: *const Fabric, gpa: Allocator, node: NodeId) Allocator.Error!isis_spf.RouteTable {
+    pub fn routes(
+        self: *const Fabric,
+        gpa: Allocator,
+        node: NodeId,
+    ) (Allocator.Error || error{UnknownNode})!isis_spf.RouteTable {
+        if (!self.known(node)) return error.UnknownNode;
         return isis_spf.compute(gpa, &self.nodes[node].lsdb, self.nodes[node].system_id, self.readTime());
     }
 
     /// Whether `from` can reach `to` in its SPF table, and if so the next-hop
     /// system-id — a one-call reachability probe.
     pub fn reaches(self: *const Fabric, gpa: Allocator, from: NodeId, to: NodeId) Allocator.Error!?SystemId {
-        var table = try self.routes(gpa, from);
+        if (!self.known(from) or !self.known(to)) return null;
+        var table = try isis_spf.compute(gpa, &self.nodes[from].lsdb, self.nodes[from].system_id, self.readTime());
         defer table.deinit();
         return table.nextHop(systemIdForNode(to));
     }
@@ -5102,4 +5166,118 @@ test "verify: a connected survivor set whose routes are gone is unreachable_pair
     r.fab.wipeState(0);
     _ = try r.fab.nodes[0].lsdb.insert(own.bytes, null, 0);
     try testing.expectEqual(spec_mod.Spec.Verdict.unreachable_pair, try s.verify(testing.allocator, &r.fab, r.outcome));
+}
+
+test "sweep: init refuses every topology and option its rules name" {
+    const gpa = testing.allocator;
+    const pair = [_]Edge{.{ .a = 0, .b = 1, .metric = 10 }};
+    const out_of_range = [_]Edge{.{ .a = 0, .b = 2, .metric = 10 }};
+    const out_of_range_a = [_]Edge{.{ .a = 2, .b = 0, .metric = 10 }};
+    const self_loop = [_]Edge{.{ .a = 1, .b = 1, .metric = 10 }};
+    const m01 = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 } };
+    const m23 = [_]LanMember{ .{ .node = 2 }, .{ .node = 3 } };
+    const dup = [_]LanMember{ .{ .node = 0 }, .{ .node = 0 } };
+    const far = [_]LanMember{.{ .node = 4 }};
+    var many: [max_lan_members + 1]LanMember = undefined;
+    for (&many, 0..) |*m, i| m.* = .{ .node = @intCast(i) };
+    const lan_empty = [_]Lan{.{ .members = &.{} }};
+    const lan_big = [_]Lan{.{ .members = &many }};
+    const lan_dup = [_]Lan{.{ .members = &dup }};
+    const lan_far = [_]Lan{.{ .members = &far }};
+    const lan01 = [_]Lan{.{ .members = &m01 }};
+    const lan_twice = [_]Lan{ .{ .members = &m01 }, .{ .members = &m01 } };
+    const lan_apart = [_]Lan{ .{ .members = &m01 }, .{ .members = &m23 } };
+    var lan_crowd: [255]Lan = @splat(.{ .members = &far });
+    var star: [256]Edge = undefined;
+    for (&star, 1..) |*e, i| e.* = .{ .a = 0, .b = @intCast(i), .metric = 10 };
+
+    const topologies = [_]Topology{
+        .{ .node_count = 65536, .edges = &.{} },
+        .{ .node_count = 2, .edges = &out_of_range },
+        .{ .node_count = 2, .edges = &out_of_range_a },
+        .{ .node_count = 2, .edges = &self_loop },
+        .{ .node_count = 9, .edges = &.{}, .lans = &lan_empty },
+        .{ .node_count = 9, .edges = &.{}, .lans = &lan_big },
+        .{ .node_count = 2, .edges = &.{}, .lans = &lan_dup },
+        .{ .node_count = 4, .edges = &.{}, .lans = &lan_far },
+        .{ .node_count = 2, .edges = &pair, .lans = &lan01 },
+        .{ .node_count = 2, .edges = &.{}, .lans = &lan_twice },
+        .{ .node_count = 5, .edges = &.{}, .lans = &lan_crowd },
+        .{ .node_count = 257, .edges = &star },
+    };
+    for (topologies) |t| try testing.expectError(error.InvalidTopology, Fabric.init(gpa, t, 1));
+
+    const two: Topology = .{ .node_count = 2, .edges = &pair };
+    const link: netsim.LinkConfig = .{};
+    const not_a_link = [_]LinkOverride{.{ .a = 0, .b = 0, .link = link }};
+    const no_such_edge = [_]LinkOverride{.{ .a = 1, .b = 2, .link = link }};
+    const options = [_]Options{
+        .{ .aging = .{ .lifetime = 300, .refresh_threshold = 300 } },
+        .{ .aging = .{ .tick_interval = 0 } },
+        .{ .aging = .{ .tick_interval = 60, .zero_age_lifetime = 60 } },
+        .{ .adjacency = .{ .hello_interval = 21846, .hold_multiplier = 3 } },
+        .{ .adjacency = .{ .hello_interval = std.math.maxInt(Time) } },
+        .{ .link_overrides = &not_a_link },
+        .{ .link_overrides = &no_such_edge },
+    };
+    for (options) |o| try testing.expectError(error.InvalidOptions, Fabric.initWithOptions(gpa, two, 1, o));
+
+    // The limits themselves are accepted.
+    var ok = try Fabric.initWithOptions(gpa, two, 1, .{
+        .aging = .{ .lifetime = 301, .refresh_threshold = 300, .tick_interval = 59, .zero_age_lifetime = 60 },
+        .adjacency = .{ .hello_interval = 21845, .hold_multiplier = 3 },
+    });
+    ok.deinit();
+    var lans = try Fabric.init(gpa, .{ .node_count = 4, .edges = &.{}, .lans = &lan_apart }, 1);
+    lans.deinit();
+    var hub = try Fabric.init(gpa, .{ .node_count = 256, .edges = star[0..255] }, 1);
+    hub.deinit();
+}
+
+test "sweep: an unknown node or LAN is refused, or reads as nothing there" {
+    const gpa = testing.allocator;
+    const members = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 } };
+    const lans = [_]Lan{.{ .members = &members }};
+    const edges = [_]Edge{.{ .a = 1, .b = 2, .metric = 10 }};
+    var fab = try Fabric.init(gpa, .{ .node_count = 3, .edges = &edges, .lans = &lans }, 1);
+    defer fab.deinit();
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(step_cap));
+
+    try testing.expectError(error.UnknownNode, fab.shutdownAt(3, 10));
+    try testing.expect(fab.shutdown == null);
+    try testing.expectError(error.NoSuchLan, fab.setLanPriorityAt(1, 0, 1, 10));
+    try testing.expectError(error.NotALanMember, fab.setLanPriorityAt(0, 2, 1, 10));
+    try testing.expectEqual(@as(usize, 0), fab.lan_events.items.len);
+
+    var out: [4]NodeId = undefined;
+    for ([_]NodeId{ 3, 65535, std.math.maxInt(NodeId) }) |bad| {
+        try testing.expect(fab.storedSequence(bad, 0) == null and fab.storedSequence(0, bad) == null);
+        try testing.expect(!fab.holds(bad, 0) and !fab.holds(0, bad));
+        try testing.expect(!fab.holdsPurge(bad, 0) and !fab.holdsPurge(0, bad));
+        try testing.expect(fab.remainingLifetime(bad, 0) == null and fab.remainingLifetime(0, bad) == null);
+        try testing.expect(fab.disOf(bad, 0) == null);
+        try testing.expect(!fab.isDis(bad, 0));
+        try testing.expect(fab.pseudonodeSequence(bad, 0, 0) == null and fab.pseudonodeSequence(0, 0, bad) == null);
+        try testing.expect(!fab.holdsPseudonodePurge(bad, 0, 0) and !fab.holdsPseudonodePurge(0, 0, bad));
+        try testing.expect(fab.pseudonodeMembers(bad, 0, 0, &out) == null);
+        try testing.expect(fab.pseudonodeMembers(0, 0, bad, &out) == null);
+        try testing.expectEqual(@as(u32, 0), fab.selfSequence(bad));
+        try testing.expectEqual(@as(SystemId, @splat(0)), fab.systemIdOf(bad));
+        try testing.expectError(error.UnknownNode, fab.routes(gpa, bad));
+        try testing.expect((try fab.reaches(gpa, bad, 0)) == null);
+        try testing.expect((try fab.reaches(gpa, 0, bad)) == null);
+    }
+    try testing.expect(fab.pseudonodeSequence(0, 255, 0) == null);
+    try testing.expect(!fab.holdsPseudonodePurge(0, 255, 0));
+    try testing.expect(fab.pseudonodeMembers(0, 255, 0, &out) == null);
+}
+
+test "sweep: timers at the end of the time range saturate" {
+    const gpa = testing.allocator;
+    const edges = [_]Edge{.{ .a = 0, .b = 1, .metric = 10 }};
+    var fab = try Fabric.init(gpa, .{ .node_count = 2, .edges = &edges }, 1);
+    defer fab.deinit();
+    const end = std.math.maxInt(Time);
+    try fab.shutdownAt(0, end);
+    try testing.expectEqual(@as(Time, end), fab.failures.items[0].time);
 }
