@@ -806,8 +806,10 @@ fn parseDecimal(v: []const u8, comptime places: u8, signed: bool) ParseError!i64
     var fraction: u64 = 0;
     for (0..places) |i| fraction = fraction * 10 + if (i < decimals.len) decimals[i] - '0' else 0;
     const magnitude = std.math.mul(u64, whole, scale) catch return error.AmountTooLarge;
-    if (!decimalFits(negative, magnitude + fraction, places)) return error.AmountTooLarge;
-    const signed_value: i64 = @intCast(magnitude + fraction);
+    // whole * scale can fit while adding the decimals does not
+    const total = std.math.add(u64, magnitude, fraction) catch return error.AmountTooLarge;
+    if (!decimalFits(negative, total, places)) return error.AmountTooLarge;
+    const signed_value: i64 = @intCast(total);
     return if (negative) -signed_value else signed_value;
 }
 
@@ -1862,4 +1864,12 @@ test "descriptor of its own: control characters in each text, the sign of an amo
     @memcpy(big[0..head.len], head);
     _ = try parseSid(big[0..max_text]);
     try testing.expectError(error.TooLong, parseSid(&big));
+}
+
+test "sweep: an invoice amount at the edge of u64 is refused, not overflowed" {
+    var buf: [128]u8 = undefined;
+    // whole * 100 still fits in 64 bits; adding the decimals does not.
+    try testing.expectError(error.AmountTooLarge, parseSid("SID*1.0*ID:1*DD:20240101*AM:184467440737095516.99*"));
+    try testing.expectError(error.AmountTooLarge, parseSid("SID*1.0*ID:1*DD:20240101*FX:18446744073709551.999*"));
+    try testing.expectError(error.AmountTooLarge, parse("SPD*1.0*ACC:CZ6508000000192000145399*AM:1*X-INV:SID%2A1.0%2AID:1%2ADD:20240101%2ATB0:-184467440737095516.99", &buf));
 }

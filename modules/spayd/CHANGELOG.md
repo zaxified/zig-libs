@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix:** `parse` and `parseSid` panicked (undefined behaviour in ReleaseFast) on an invoice
+  amount such as `184467440737095516.99`, whose whole part times the scale fits 64 bits and the sum with the
+  decimals does not. It is `AmountTooLarge`.
 - **2026-12-22** — The "QR Faktura" descriptor as a text of its own (the content of a `.sind` file or of a QR code).
   **Additive, not breaking:** `Sid` (an `Invoice` plus `ACC`, `AM` signed, `CC`, `DT`, `VS`), `parseSid`, `writeSid`,
   `checkSid`, `sind_extension`, `sind_mime`; the invoice type and its key handling are the ones `X-INV` uses. No

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-19 · mutation 2026-12-22 (412/416, 4 eq) · src 0db1851bb4500b5f
 
-**Hardening:** fuzz 2026-12-19 (1,000,000-run driver verdict clean, SPAYD_FUZZ `spayd-both-ways`: a descriptor is refused or reads, writes and reads back the same) · ct n/a — the text is printed on an invoice
+**Hardening:** fuzz 2026-12-19 (1,000,000-run driver verdict clean, SPAYD_FUZZ `spayd-both-ways`: a descriptor is refused or reads, writes and reads back the same) · ct n/a — the text is printed on an invoice · panic 2026-12-22 (every pub entry point read; one overflow on a crafted invoice amount fixed)
 
 **Performance:** n/a — one line of text per invoice
 
@@ -257,3 +257,13 @@ None.
     not exist is already out of scope.
   - **Nobody does this:** a check of a bank's actual acceptance of an attribute (the format's table 3 says
     which attributes all Czech banks process; none of the READMEs read mentions it: *inferred*).
+
+## No-panic sweep 2026-12-22
+
+Every pub entry point was read for two things: data and limits come back as errors, and no check of a
+caller's value is an `assert` or `unreachable`. `parse` and `parseSid` bound the text at
+`max_text` (the checksum is quadratic in the attributes), check the buffer, and refuse bad codes, UTF-8,
+repeated keys and too many custom keys; `write` checks everything before the first byte. Fixed: an invoice
+amount whose whole part times the scale fits 64 bits and the sum with the decimals does not
+(`184467440737095516.99`) panicked; it is `AmountTooLarge`. The `catch unreachable` around the date and
+`FXA` numbers follow `checkDigits` over a length the integer type holds.
