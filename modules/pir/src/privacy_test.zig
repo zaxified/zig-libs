@@ -593,7 +593,7 @@ test "EXACT: the multi-index server's record access order is a function of the r
             inline for (.{ 0, 1 }) |party| {
                 var xs: [256]usize = undefined;
                 var n: usize = 0;
-                M.Mpf.evalEachFullWith(party, &shares[party], count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
+                try M.Mpf.evalEachFullWith(party, &shares[party], count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
                 try testing.expectEqual(count, n);
                 for (0..count) |x| try testing.expectEqual(x, xs[x]);
                 if (have_reference) {
@@ -613,7 +613,7 @@ test "EXACT: the multi-index server's record access order is a function of the r
         try M.shareFromBytes(&junk, &buf);
         var xs: [256]usize = undefined;
         var n: usize = 0;
-        M.Mpf.evalEachFullWith(1, &junk, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
+        try M.Mpf.evalEachFullWith(1, &junk, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
         try testing.expectEqual(count, n);
         try testing.expectEqualSlices(usize, reference[0..count], xs[0..count]);
     }
@@ -653,7 +653,7 @@ test "EXACT: the single-index server's record access order is a function of the 
             inline for (.{ 0, 1 }) |party| {
                 var xs: [256]usize = undefined;
                 var n: usize = 0;
-                P.Dpf.evalFullWith(party, &shares[party], count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
+                try P.Dpf.evalFullWith(party, &shares[party], count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
                 try testing.expectEqual(count, n);
                 for (0..count) |x| try testing.expectEqual(x, xs[x]);
                 if (have_reference) {
@@ -673,7 +673,7 @@ test "EXACT: the single-index server's record access order is a function of the 
         try P.shareFromBytes(&junk, &buf);
         var xs: [256]usize = undefined;
         var n: usize = 0;
-        P.Dpf.evalFullWith(1, &junk, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
+        try P.Dpf.evalFullWith(1, &junk, count, Trace{ .xs = &xs, .n = &n }, Trace.emit);
         try testing.expectEqual(count, n);
         try testing.expectEqualSlices(usize, reference[0..count], xs[0..count]);
     }

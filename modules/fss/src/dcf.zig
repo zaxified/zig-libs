@@ -32,6 +32,8 @@ const prg_mod = @import("prg.zig");
 const group = @import("group.zig");
 const burn = @import("burn.zig");
 const dpf = @import("dpf.zig");
+const GenError = dpf.GenError;
+const DomainError = dpf.DomainError;
 
 const Seed = prg_mod.Seed;
 const seed_len = prg_mod.seed_len;
@@ -147,11 +149,12 @@ pub fn DcfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
         /// root seeds (cryptographically random, secret, independent — the
         /// construction's only randomness, as for `Dpf.genWithSeeds`). Keys
         /// are written through `out`.
-        pub fn genWithSeeds(alpha: *const Index, beta: *const Elem, s0: *const Seed, s1: *const Seed, out: *[2]Key) void {
-            return burn.run(burn.gen_burn, void, genBody, .{ alpha, beta, s0, s1, out });
+        pub fn genWithSeeds(alpha: *const Index, beta: *const Elem, s0: *const Seed, s1: *const Seed, out: *[2]Key) GenError!void {
+            return burn.run(burn.gen_burn, GenError!void, genBody, .{ alpha, beta, s0, s1, out });
         }
 
-        fn genBody(alpha_p: *const Index, beta_p: *const Elem, s0p: *const Seed, s1p: *const Seed, out: *[2]Key) void {
+        fn genBody(alpha_p: *const Index, beta_p: *const Elem, s0p: *const Seed, s1p: *const Seed, out: *[2]Key) GenError!void {
+            try dpf.requireDistinctSeeds(s0p, s1p);
             const alpha = alpha_p.*;
             const beta = beta_p.*;
             const p = P.init();
@@ -247,12 +250,12 @@ pub fn DcfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
 
         /// Party `b` at every domain point into `out` (`out.len ==
         /// domain_size`): a loop over `eval`.
-        pub fn evalAll(b: u1, key: *const Key, out: []Elem) void {
+        pub fn evalAll(b: u1, key: *const Key, out: []Elem) DomainError!void {
+            if (out.len != domain_size) return error.LengthMismatch;
             return burn.run(burn.walk_burn, void, evalAllBody, .{ b, key, out });
         }
 
         fn evalAllBody(b: u1, key: *const Key, out: []Elem) void {
-            std.debug.assert(out.len == domain_size);
             for (out, 0..) |*o, x| o.* = evalBody(b, key, @intCast(x));
         }
     };
@@ -270,11 +273,11 @@ fn checkAll(comptime D: type, alpha: D.Index, beta: D.Elem, seed: u64) !void {
     rnd.bytes(&s0);
     rnd.bytes(&s1);
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+    try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
     var y0: [D.domain_size]D.Elem = undefined;
     var y1: [D.domain_size]D.Elem = undefined;
-    D.evalAll(0, &keys[0], &y0);
-    D.evalAll(1, &keys[1], &y1);
+    try D.evalAll(0, &keys[0], &y0);
+    try D.evalAll(1, &keys[1], &y1);
     for (0..D.domain_size) |x| {
         const want: D.Elem = if (x < alpha) beta else 0;
         try testing.expectEqual(want, D.G.add(y0[x], y1[x]));
@@ -310,8 +313,8 @@ test "dcf: an interval [a, b) is the difference of two DCFs" {
     const b: D.Index = 41;
     var ka: [2]D.Key = undefined;
     var kb: [2]D.Key = undefined;
-    D.genWithSeeds(&a, &beta, &s[0], &s[1], &ka);
-    D.genWithSeeds(&b, &beta, &s[2], &s[3], &kb);
+    try D.genWithSeeds(&a, &beta, &s[0], &s[1], &ka);
+    try D.genWithSeeds(&b, &beta, &s[2], &s[3], &kb);
     for (0..D.domain_size) |xi| {
         const x: D.Index = @intCast(xi);
         const sh0 = D.G.sub(D.eval(0, &kb[0], x), D.eval(0, &ka[0], x));
@@ -327,9 +330,9 @@ test "dcf: a single key's shares look unrelated to alpha (no share is beta·[x<a
     const alpha: D.Index = 20;
     const beta: D.Elem = 1;
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+    try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
     var y0: [D.domain_size]D.Elem = undefined;
-    D.evalAll(0, &keys[0], &y0);
+    try D.evalAll(0, &keys[0], &y0);
     var small: usize = 0;
     for (y0) |v| small += @intFromBool(v <= 1);
     try testing.expect(small < 4); // pseudorandom 32-bit shares, not 0/1
@@ -344,7 +347,7 @@ test "dcf: key codec round-trips and the decoded key evaluates the same" {
     const alpha: D.Index = 77;
     const beta: D.Elem = 0x123456;
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+    try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
     var buf: [D.Key.serialized_len]u8 = undefined;
     keys[1].toBytes(&buf);
     var back: D.Key = undefined;
@@ -378,7 +381,7 @@ test "mutation 2026-11-25: Dcf keys are pinned (own output, no external referenc
     inline for (.{ .{ prg_mod.Aes128Mmo, expect_aes }, .{ prg_mod.Sha256Prg, expect_sha } }) |pe| {
         const D = DcfWith(pe[0], 8, 4);
         var keys: [2]D.Key = undefined;
-        D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+        try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
         var bytes: [D.Key.serialized_len]u8 = undefined;
         keys[0].toBytes(&bytes);
         var h: [32]u8 = undefined;

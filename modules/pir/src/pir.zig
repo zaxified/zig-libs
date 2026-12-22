@@ -157,7 +157,7 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
             // retrieval means.
             const alpha: Dpf.Index = @intCast(index);
             const beta: Dpf.Elem = 1;
-            Dpf.genWithSeeds(&alpha, &beta, s0, s1, out);
+            try Dpf.genWithSeeds(&alpha, &beta, s0, s1, out);
         }
 
         // ── client: keyword lookup ────────────────────────────────────────
@@ -234,7 +234,8 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
 
         /// Number of `Word`s in an answer over records of `record_len` bytes.
         pub fn answerWords(record_len: usize) usize {
-            return db_mod.wordsPerRecord(record_len, word_bytes);
+            // `word_bytes` is comptime and at least 1 (`fss.Dpf` requires it).
+            return db_mod.wordsPerRecord(record_len, word_bytes) catch unreachable;
         }
 
         /// Number of bytes in a serialized answer over `record_len`-byte
@@ -314,10 +315,10 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
             const Ctx = struct { database: Database, out: []Word };
             Dpf.evalRangeWith(party, share, lo, hi, Ctx{ .database = database, .out = out }, struct {
                 fn emit(ctx: Ctx, x: usize, sel: Word) void {
-                    const rec = ctx.database.record(x);
+                    const rec = ctx.database.record(x) catch unreachable; // x < count()
                     for (ctx.out, 0..) |*w, j| w.* +%= sel *% wordAt(rec, j);
                 }
-            }.emit);
+            }.emit) catch unreachable;
         }
 
         /// Server `party`'s answer to `share`, over `database`, into `out`
@@ -376,7 +377,7 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                     const rec = ctx.records[x];
                     for (ctx.out, 0..) |*w, j| w.* +%= sel *% wordAt(rec, j);
                 }
-            }.emit);
+            }.emit) catch unreachable;
         }
 
         /// `answer` over a slice of records rather than one flat buffer.
@@ -638,7 +639,7 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                         Ctx{ .database = database, .out = out, .per = per },
                         struct {
                             fn emit(ctx: Ctx, x: usize, sel: *const [k]Mpf.Elem) void {
-                                const rec = ctx.database.record(x);
+                                const rec = ctx.database.record(x) catch unreachable; // x < count()
                                 // Records outside, instances inside: each
                                 // record's bytes are decomposed once and
                                 // reused across all k.
@@ -648,7 +649,7 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                                 }
                             }
                         }.emit,
-                    );
+                    ) catch unreachable;
                 }
 
                 /// Combine the two servers' retrieval answers into the `k`
@@ -738,11 +739,11 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                         Ctx{ .database = database, .out = out },
                         struct {
                             fn emit(ctx: Ctx, x: usize, sel: Mpf.Elem) void {
-                                const rec = ctx.database.record(x);
+                                const rec = ctx.database.record(x) catch unreachable; // x < count()
                                 for (ctx.out, 0..) |*w, j| w.* +%= sel *% Single.wordAt(rec, j);
                             }
                         }.emit,
-                    );
+                    ) catch unreachable;
                 }
 
                 /// Combine two aggregate answers into the summed record.
@@ -871,7 +872,7 @@ test "SELF: PirWith actually threads the PRG through, not just compiles — cons
     try P.answer(1, &shares[1], database, a1[0..n_words]);
     var out: [record_len]u8 = undefined;
     try P.reconstruct(a0[0..n_words], a1[0..n_words], &out);
-    try testing.expectEqualSlices(u8, database.record(index), &out);
+    try testing.expectEqualSlices(u8, try database.record(index), &out);
 
     // ...and through EVERY nested instantiation, not just `.Dpf`. Each of
     // these re-enters a generic that could re-apply `fss.prg.default`
@@ -958,7 +959,7 @@ test "SELF: retrieval returns the right record for EVERY index, across awkward s
                 try P.answer(0, &shares[0], database, a0[0..n_words]);
                 try P.answer(1, &shares[1], database, a1[0..n_words]);
                 try P.reconstruct(a0[0..n_words], a1[0..n_words], got[0..record_len]);
-                try testing.expectEqualSlices(u8, database.record(i), got[0..record_len]);
+                try testing.expectEqualSlices(u8, try database.record(i), got[0..record_len]);
             }
         }
     }
@@ -982,7 +983,7 @@ test "DERIVED: the answer equals the PIR definition computed without any DPF" {
         var want: [3]P.Word = @splat(0);
         for (0..count) |x| {
             const f: P.Word = if (x == i) 1 else 0;
-            const rec = database.record(x);
+            const rec = try database.record(x);
             for (want[0..n_words], 0..) |*w, j| {
                 var chunk: [4]u8 = @splat(0);
                 const start = j * 4;
@@ -1027,7 +1028,7 @@ test "SELF: word_bytes 1 and 16 retrieve the same record as word_bytes 4" {
             try P.answer(0, &shares[0], database, a0[0..n_words]);
             try P.answer(1, &shares[1], database, a1[0..n_words]);
             try P.reconstruct(a0[0..n_words], a1[0..n_words], &got);
-            try testing.expectEqualSlices(u8, database.record(i), &got);
+            try testing.expectEqualSlices(u8, try database.record(i), &got);
         }
     }
 }
@@ -1039,7 +1040,7 @@ test "SELF: answerSlices agrees with answer over the flat database" {
     fillDb(&bytes, record_len);
     const database = try Database.init(&bytes, record_len);
     var recs: [10][]const u8 = undefined;
-    for (&recs, 0..) |*r, x| r.* = database.record(x);
+    for (&recs, 0..) |*r, x| r.* = try database.record(x);
 
     const n_words = P.answerWords(record_len);
     const seeds = detSeeds(99);
@@ -1089,7 +1090,7 @@ test "SELF: wire round-trip — share and answer survive serialization" {
     // servers → client
     var got: [record_len]u8 = undefined;
     try P.reconstructFromBytes(ans0[0..n_bytes], ans1[0..n_bytes], &got);
-    try testing.expectEqualSlices(u8, database.record(i), &got);
+    try testing.expectEqualSlices(u8, try database.record(i), &got);
 
     // the two-step path must agree with the streaming one
     var w0: [3]P.Word = undefined;
@@ -1206,7 +1207,7 @@ test "DERIVED: summing answerRange shards reproduces answer bit-for-bit, over se
                 var got_rec: [record_len]u8 = undefined;
                 try P.reconstruct(got0[0..n_words], got1[0..n_words], &got_rec);
                 if (qi < c.count) {
-                    try testing.expectEqualSlices(u8, database.record(qi), &got_rec);
+                    try testing.expectEqualSlices(u8, try database.record(qi), &got_rec);
                 } else {
                     try testing.expectEqualSlices(u8, &@as([record_len]u8, @splat(0)), &got_rec);
                 }
@@ -1248,7 +1249,7 @@ test "SELF: answerRange explicit len-0 (start/middle/end) and len-1 shards, boun
         try P.answerRange(1, &shares[1], database, qi, qi + 1, a1[0..n_words]);
         var got: [record_len]u8 = undefined;
         try P.reconstruct(a0[0..n_words], a1[0..n_words], &got);
-        try testing.expectEqualSlices(u8, database.record(qi), &got);
+        try testing.expectEqualSlices(u8, try database.record(qi), &got);
     }
     // len-1 one before and one after the queried index must reconstruct to
     // all zero (the DPF's spike is not in either singleton shard).
@@ -1309,7 +1310,7 @@ test "SELF: answerSlicesRange agrees with answerRange over the flat database" {
     fillDb(&bytes, record_len);
     const database = try Database.init(&bytes, record_len);
     var recs: [count][]const u8 = undefined;
-    for (&recs, 0..) |*r, x| r.* = database.record(x);
+    for (&recs, 0..) |*r, x| r.* = try database.record(x);
     const n_words = P.answerWords(record_len);
 
     const seeds = detSeeds(7331);
@@ -1535,7 +1536,7 @@ test "SELF: multi-index retrieval returns all k records, across awkward geometri
                 for (indices, 0..) |idx, j| {
                     try testing.expectEqualSlices(
                         u8,
-                        database.record(idx),
+                        try database.record(idx),
                         got[j * record_len ..][0..record_len],
                     );
                 }
@@ -1569,7 +1570,7 @@ test "SELF: repeated indices retrieve the same record in each block" {
         for (indices, 0..) |idx, j| {
             try testing.expectEqualSlices(
                 u8,
-                database.record(idx),
+                try database.record(idx),
                 got[j * record_len ..][0..record_len],
             );
         }
@@ -1697,7 +1698,7 @@ fn answerNaive(
     var x: usize = 0;
     while (x < database.count()) : (x += 1) {
         M.Mpf.evalEach(party, &share, @intCast(x), &sel);
-        const rec = database.record(x);
+        const rec = database.record(x) catch unreachable;
         for (0..per) |w| {
             const word = P.wordAt(rec, w);
             for (sel, 0..) |s, j| out[j * per + w] +%= s *% word;
@@ -1719,7 +1720,7 @@ fn aggregateNaive(
     var x: usize = 0;
     while (x < database.count()) : (x += 1) {
         const sel = M.Mpf.eval(party, &share, @intCast(x));
-        const rec = database.record(x);
+        const rec = database.record(x) catch unreachable;
         for (out, 0..) |*w, j| w.* +%= sel *% P.wordAt(rec, j);
     }
 }
@@ -1840,7 +1841,7 @@ test "DERIVED: the aggregate answer is Σ record[α_j], computed without any DPF
     // Route A: add the three records word-wise, no secret sharing involved.
     var want: [3]M.Word = @splat(0);
     for (indices) |idx| {
-        const rec = database.record(idx);
+        const rec = try database.record(idx);
         for (want[0..n_words], 0..) |*w, j| {
             var chunk: [4]u8 = @splat(0);
             const start = j * 4;
@@ -1911,7 +1912,7 @@ test "SELF: multi-index wire round-trip through both untrusted boundaries" {
     for (indices, 0..) |idx, j| {
         try testing.expectEqualSlices(
             u8,
-            database.record(idx),
+            try database.record(idx),
             got[j * record_len ..][0..record_len],
         );
     }

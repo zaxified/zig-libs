@@ -89,9 +89,9 @@ test "SELF: full-domain reconstruction for k=1..domain_size, incl. k == domain_s
 
         var e0: [M.domain_size]M.Elem = undefined;
         var e1: [M.domain_size]M.Elem = undefined;
-        M.evalAll(0, &keys[0], &e0);
-        M.evalAll(1, &keys[1], &e1);
-        try testing.expectEqual(@as(?usize, null), M.firstMismatch(&e0, &e1, alphas, betas));
+        try M.evalAll(0, &keys[0], &e0);
+        try M.evalAll(1, &keys[1], &e1);
+        try testing.expectEqual(@as(?usize, null), try M.firstMismatch(&e0, &e1, alphas, betas));
     }
 }
 
@@ -109,12 +109,12 @@ test "SELF: repeated indices sum, and that is the shared function's definition" 
 
     var e0: [8]M.Elem = undefined;
     var e1: [8]M.Elem = undefined;
-    M.evalAll(0, &keys[0], &e0);
-    M.evalAll(1, &keys[1], &e1);
+    try M.evalAll(0, &keys[0], &e0);
+    try M.evalAll(1, &keys[1], &e1);
 
     const want = [8]M.Elem{ 0, 0, 7, 0, 0, 42, 0, 0 }; // 10+32 at index 5
     for (want, 0..) |w, x| try testing.expectEqual(w, e0[x] +% e1[x]);
-    try testing.expectEqual(@as(?usize, null), M.firstMismatch(&e0, &e1, alphas, betas));
+    try testing.expectEqual(@as(?usize, null), try M.firstMismatch(&e0, &e1, alphas, betas));
 
     // All three points on ONE index: the extreme of the same rule.
     const M1 = Mpf(2, 4, 3);
@@ -125,8 +125,8 @@ test "SELF: repeated indices sum, and that is the shared function's definition" 
     try M1.genWithSeeds(&a1, &b1, &s1[0], &s1[1], &k1);
     var f0: [4]M1.Elem = undefined;
     var f1: [4]M1.Elem = undefined;
-    M1.evalAll(0, &k1[0], &f0);
-    M1.evalAll(1, &k1[1], &f1);
+    try M1.evalAll(0, &k1[0], &f0);
+    try M1.evalAll(1, &k1[1], &f1);
     try testing.expectEqual(@as(M1.Elem, 7), f0[3] +% f1[3]);
     try testing.expectEqual(@as(M1.Elem, 0), f0[0] +% f1[0]);
 }
@@ -146,13 +146,13 @@ test "SELF: k=0 is a total no-op — zero-byte key, all-zero function" {
 
     var e0: [16]M.Elem = undefined;
     var e1: [16]M.Elem = undefined;
-    M.evalAll(0, &keys[0], &e0);
-    M.evalAll(1, &keys[1], &e1);
+    try M.evalAll(0, &keys[0], &e0);
+    try M.evalAll(1, &keys[1], &e1);
     for (0..16) |x| {
         try testing.expectEqual(@as(M.Elem, 0), e0[x]);
         try testing.expectEqual(@as(M.Elem, 0), e1[x]);
     }
-    try testing.expectEqual(@as(?usize, null), M.firstMismatch(&e0, &e1, alphas, betas));
+    try testing.expectEqual(@as(?usize, null), try M.firstMismatch(&e0, &e1, alphas, betas));
 
     // The zero-byte key still round-trips through the codec.
     var buf: [0]u8 = undefined;
@@ -173,7 +173,7 @@ test "DERIVED: k=1 is byte-for-byte the existing single-point path" {
     const s1 = detSeed(4002);
 
     var single: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &beta, &s0, &s1, &single);
+    try D.genWithSeeds(&alpha, &beta, &s0, &s1, &single);
     var multi: [2]M.Key = undefined;
     try M.genWithSeeds(&.{alpha}, &.{beta}, &.{s0}, &.{s1}, &multi);
 
@@ -314,7 +314,7 @@ test "DERIVED: evalEachFullWith == evalEach, instance for instance, both parties
             var xs: [M.domain_size]usize = undefined;
             var n: usize = 0;
             const Sink = EachSink(M);
-            M.evalEachFullWith(
+            try M.evalEachFullWith(
                 b,
                 &keys[b],
                 M.domain_size,
@@ -364,7 +364,7 @@ test "DERIVED: the interleaved walk over a PREFIX matches evalEach, and never to
             var xs: [prefix_len]usize = undefined;
             var n: usize = 0;
             const Sink = EachSink(M);
-            M.evalEachFullWith(
+            try M.evalEachFullWith(
                 b,
                 &keys[b],
                 prefix_len,
@@ -399,7 +399,7 @@ test "SELF: prefix boundaries — 0, 1, a full subtree, a straddle, and the whol
             var xs: [512]usize = undefined;
             var n: usize = 0;
             const Sink = EachSink(M);
-            M.evalEachFullWith(
+            try M.evalEachFullWith(
                 b,
                 &keys[b],
                 count,
@@ -437,8 +437,8 @@ test "DERIVED: the summed forms (evalFull / evalFullWith) equal the naive evalAl
         inline for (.{ 0, 1 }) |b| {
             var naive: [M.domain_size]M.Elem = undefined;
             var fast: [M.domain_size]M.Elem = undefined;
-            M.evalAll(b, &keys[b], &naive);
-            M.evalFull(b, &keys[b], &fast);
+            try M.evalAll(b, &keys[b], &naive);
+            try M.evalFull(b, &keys[b], &fast);
             try testing.expectEqualSlices(M.Elem, &naive, &fast);
 
             // the streaming form emits the same values, in order, once each
@@ -446,7 +446,7 @@ test "DERIVED: the summed forms (evalFull / evalFullWith) equal the naive evalAl
             var xs: [M.domain_size]usize = undefined;
             var n: usize = 0;
             const Sink = ElemSink(M);
-            M.evalFullWith(
+            try M.evalFullWith(
                 b,
                 &keys[b],
                 M.domain_size,
@@ -460,9 +460,9 @@ test "DERIVED: the summed forms (evalFull / evalFullWith) equal the naive evalAl
         // and both parties' prefix evaluations still reconstruct f_{A,B}
         var f0: [M.domain_size]M.Elem = undefined;
         var f1: [M.domain_size]M.Elem = undefined;
-        M.evalFull(0, &keys[0], &f0);
-        M.evalFull(1, &keys[1], &f1);
-        try testing.expectEqual(@as(?usize, null), M.firstMismatch(&f0, &f1, alphas, betas));
+        try M.evalFull(0, &keys[0], &f0);
+        try M.evalFull(1, &keys[1], &f1);
+        try testing.expectEqual(@as(?usize, null), try M.firstMismatch(&f0, &f1, alphas, betas));
     }
 }
 
@@ -475,14 +475,14 @@ test "DERIVED: k=1's interleaved walk is dpf.evalFull; k=0 emits the prefix with
     const s0 = detSeed(6001);
     const s1 = detSeed(6002);
     var single: [2]D.Key = undefined;
-    D.genWithSeeds(&55, &0x0BADF00DDEADBEEF, &s0, &s1, &single);
+    try D.genWithSeeds(&55, &0x0BADF00DDEADBEEF, &s0, &s1, &single);
     var multi: [2]M1.Key = undefined;
     try M1.genWithSeeds(&.{55}, &.{0x0BADF00DDEADBEEF}, &.{s0}, &.{s1}, &multi);
     inline for (.{ 0, 1 }) |b| {
         var want: [D.domain_size]D.Elem = undefined;
         var got: [M1.domain_size]M1.Elem = undefined;
-        D.evalFull(b, &single[b], &want);
-        M1.evalFull(b, &multi[b], &got);
+        try D.evalFull(b, &single[b], &want);
+        try M1.evalFull(b, &multi[b], &got);
         try testing.expectEqualSlices(D.Elem, &want, &got);
     }
 
@@ -493,7 +493,7 @@ test "DERIVED: k=1's interleaved walk is dpf.evalFull; k=0 emits the prefix with
     var vals: [0]M0.Elem = undefined;
     var n: usize = 0;
     const Sink = EachSink(M0);
-    M0.evalEachFullWith(0, &keys0[0], 20, Sink{ .vals = &vals, .xs = &xs, .n = &n }, Sink.emit);
+    try M0.evalEachFullWith(0, &keys0[0], 20, Sink{ .vals = &vals, .xs = &xs, .n = &n }, Sink.emit);
     try testing.expectEqual(@as(usize, 20), n);
     for (0..20) |x| try testing.expectEqual(x, xs[x]);
 }
@@ -524,7 +524,7 @@ test "SELF: the emitted index sequence is identical for every key and every part
             var vals: [count * 3]M.Elem = undefined;
             var n: usize = 0;
             const Sink = EachSink(M);
-            M.evalEachFullWith(b, &keys[b], count, Sink{ .vals = &vals, .xs = &xs, .n = &n }, Sink.emit);
+            try M.evalEachFullWith(b, &keys[b], count, Sink{ .vals = &vals, .xs = &xs, .n = &n }, Sink.emit);
             try testing.expectEqual(@as(usize, count), n);
             if (have_reference) {
                 try testing.expectEqualSlices(usize, &reference, &xs);
@@ -544,7 +544,7 @@ test "SELF: the emitted index sequence is identical for every key and every part
     var vals: [count * 3]M.Elem = undefined;
     var n: usize = 0;
     const Sink = EachSink(M);
-    M.evalEachFullWith(1, &junk, count, Sink{ .vals = &vals, .xs = &xs, .n = &n }, Sink.emit);
+    try M.evalEachFullWith(1, &junk, count, Sink{ .vals = &vals, .xs = &xs, .n = &n }, Sink.emit);
     try testing.expectEqual(@as(usize, count), n);
     try testing.expectEqualSlices(usize, &reference, &xs);
 }
@@ -714,9 +714,9 @@ test "LEAK: with seeds REUSED across instances, the shared index prefix is reada
     const common_prefix = 6;
 
     var ka: [2]D.Key = undefined;
-    D.genWithSeeds(&a, &1, &s0, &s1, &ka);
+    try D.genWithSeeds(&a, &1, &s0, &s1, &ka);
     var kb: [2]D.Key = undefined;
-    D.genWithSeeds(&b, &1, &s0, &s1, &kb);
+    try D.genWithSeeds(&b, &1, &s0, &s1, &kb);
 
     var equal_levels: usize = 0;
     for (ka[0].cw, kb[0].cw) |ca, cb| {
@@ -774,7 +774,7 @@ test "positive control: firstMismatch rejects broken multi-point sharings" {
 
     // all-zero: misses both spikes
     const zero: [8]M.Elem = @splat(0);
-    try testing.expect(M.firstMismatch(&zero, &zero, alphas, betas) != null);
+    try testing.expect(try M.firstMismatch(&zero, &zero, alphas, betas) != null);
 
     // a correct hand-built sharing passes …
     var e0: [8]M.Elem = undefined;
@@ -787,11 +787,11 @@ test "positive control: firstMismatch rejects broken multi-point sharings" {
         }
         e1[x] = want -% e0[x];
     }
-    try testing.expectEqual(@as(?usize, null), M.firstMismatch(&e0, &e1, alphas, betas));
+    try testing.expectEqual(@as(?usize, null), try M.firstMismatch(&e0, &e1, alphas, betas));
 
     // … and one perturbed point is caught, at exactly that point.
     e1[4] +%= 1;
-    try testing.expectEqual(@as(?usize, 4), M.firstMismatch(&e0, &e1, alphas, betas));
+    try testing.expectEqual(@as(?usize, 4), try M.firstMismatch(&e0, &e1, alphas, betas));
 
     // A sharing that puts only ONE of the two spikes in place must be rejected:
     // the check must not be satisfied by a subset of the points.
@@ -799,7 +799,7 @@ test "positive control: firstMismatch rejects broken multi-point sharings" {
         const want: M.Elem = if (x == 1) 5 else 0; // β at α_0 only
         e1[x] = want -% e0[x];
     }
-    try testing.expectEqual(@as(?usize, 6), M.firstMismatch(&e0, &e1, alphas, betas));
+    try testing.expectEqual(@as(?usize, 6), try M.firstMismatch(&e0, &e1, alphas, betas));
 }
 
 test "SELF: a single key's evaluations do not spike at the shared points (heuristic)" {
@@ -818,7 +818,7 @@ test "SELF: a single key's evaluations do not spike at the shared points (heuris
     var keys: [2]M.Key = undefined;
     try M.genWithSeeds(&alphas, &betas, &seeds[0], &seeds[1], &keys);
     var e0: [256]M.Elem = undefined;
-    M.evalAll(0, &keys[0], &e0);
+    try M.evalAll(0, &keys[0], &e0);
 
     var distinct: usize = 0;
     for (0..256) |i| {
@@ -1016,7 +1016,7 @@ fn fuzzKeyFromBytes(_: void, smith: *std.testing.Smith) !void {
     var fast_xs: [FuzzMpf.domain_size]usize = undefined;
     var emitted: usize = 0;
     const Sink = EachSink(FuzzMpf);
-    FuzzMpf.evalEachFullWith(
+    try FuzzMpf.evalEachFullWith(
         party,
         &key,
         count,
@@ -1095,9 +1095,9 @@ fn fuzzGenSeeds(_: void, smith: *std.testing.Smith) !void {
     // not silently degrade.
     var e0: [M.domain_size]M.Elem = undefined;
     var e1: [M.domain_size]M.Elem = undefined;
-    M.evalAll(0, &keys[0], &e0);
-    M.evalAll(1, &keys[1], &e1);
-    try std.testing.expectEqual(@as(?usize, null), M.firstMismatch(&e0, &e1, alphas, betas));
+    try M.evalAll(0, &keys[0], &e0);
+    try M.evalAll(1, &keys[1], &e1);
+    try std.testing.expectEqual(@as(?usize, null), try M.firstMismatch(&e0, &e1, alphas, betas));
 }
 test "fuzz Mpf gen over arbitrary seeds never panics" {
     var corpus: GenCorpus = .{};
@@ -1133,7 +1133,7 @@ test "corpus: the key seeds drive party and count, and the counts are pinned" {
         var fast_xs: [FuzzMpf.domain_size]usize = undefined;
         var emitted: usize = 0;
         const Sink = EachSink(FuzzMpf);
-        FuzzMpf.evalEachFullWith(
+        try FuzzMpf.evalEachFullWith(
             party,
             &key,
             count,
@@ -1186,8 +1186,8 @@ test "corpus: the Gen seeds get past the distinctness guard, and the counts are 
         accepted += 1;
         var e0: [GenMpf.domain_size]GenMpf.Elem = undefined;
         var e1: [GenMpf.domain_size]GenMpf.Elem = undefined;
-        GenMpf.evalAll(0, &keys[0], &e0);
-        GenMpf.evalAll(1, &keys[1], &e1);
+        try GenMpf.evalAll(0, &keys[0], &e0);
+        try GenMpf.evalAll(1, &keys[1], &e1);
         for (e0, e1) |x, y| {
             if (x +% y != 0) nonzero_points += 1;
         }

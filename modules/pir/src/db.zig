@@ -34,6 +34,8 @@ pub const Error = error{
     EmptyDatabase,
     /// `record_len == 0`: records must be at least one byte
     ZeroRecordLen,
+    /// `wordsPerRecord` was asked for zero-byte words
+    ZeroWordLen,
     /// `bytes.len` is not a whole multiple of `record_len`
     RaggedDatabase,
     /// `answerSlices` was handed records of differing lengths
@@ -92,10 +94,10 @@ pub const Database = struct {
         return self.bytes.len / self.record_len;
     }
 
-    /// record `i` (asserts `i < count()`; this is the server's own index, not
-    /// anything derived from a client's bytes)
-    pub fn record(self: Database, i: usize) []const u8 {
-        std.debug.assert(i < self.count());
+    /// record `i`, `error.IndexOutOfDomain` past `count()`. This is the
+    /// server's own index, not anything derived from a client's bytes.
+    pub fn record(self: Database, i: usize) Error![]const u8 {
+        if (i >= self.count()) return error.IndexOutOfDomain;
         return self.bytes[i * self.record_len ..][0..self.record_len];
     }
 };
@@ -118,8 +120,8 @@ pub fn domainBitsFor(count: usize) Error!usize {
 /// into (the last word is zero-padded). This is the length of an answer.
 /// Written as `q + (r != 0)` rather than `(len + word_bytes - 1) / word_bytes`
 /// so it cannot overflow for a `record_len` near `maxInt(usize)`.
-pub fn wordsPerRecord(record_len: usize, word_bytes: usize) usize {
-    std.debug.assert(word_bytes > 0);
+pub fn wordsPerRecord(record_len: usize, word_bytes: usize) Error!usize {
+    if (word_bytes == 0) return error.ZeroWordLen;
     return record_len / word_bytes + @intFromBool(record_len % word_bytes != 0);
 }
 
@@ -132,7 +134,7 @@ test "SELF: Database.init validates geometry" {
     const bytes = @as([12]u8, @splat(0));
     const db = try Database.init(&bytes, 4);
     try std.testing.expectEqual(@as(usize, 3), db.count());
-    try std.testing.expectEqual(@as(usize, 4), db.record(2).len);
+    try std.testing.expectEqual(@as(usize, 4), (try db.record(2)).len);
 
     try std.testing.expectError(error.ZeroRecordLen, Database.init(&bytes, 0));
     try std.testing.expectError(error.RaggedDatabase, Database.init(&bytes, 5));
@@ -142,8 +144,8 @@ test "SELF: Database.init validates geometry" {
 test "SELF: Database.record slices the right bytes" {
     const bytes = [_]u8{ 1, 2, 3, 4, 5, 6 };
     const db = try Database.init(&bytes, 2);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, db.record(0));
-    try std.testing.expectEqualSlices(u8, &.{ 5, 6 }, db.record(2));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, try db.record(0));
+    try std.testing.expectEqualSlices(u8, &.{ 5, 6 }, try db.record(2));
 }
 
 test "SELF: domainBitsFor is the smallest sufficient power of two" {
@@ -163,15 +165,15 @@ test "SELF: domainBitsFor is the smallest sufficient power of two" {
 }
 
 test "SELF: wordsPerRecord rounds up and cannot overflow" {
-    try std.testing.expectEqual(@as(usize, 0), wordsPerRecord(0, 4));
-    try std.testing.expectEqual(@as(usize, 1), wordsPerRecord(1, 4));
-    try std.testing.expectEqual(@as(usize, 1), wordsPerRecord(4, 4));
-    try std.testing.expectEqual(@as(usize, 2), wordsPerRecord(5, 4));
-    try std.testing.expectEqual(@as(usize, 9), wordsPerRecord(33, 4));
+    try std.testing.expectEqual(@as(usize, 0), try wordsPerRecord(0, 4));
+    try std.testing.expectEqual(@as(usize, 1), try wordsPerRecord(1, 4));
+    try std.testing.expectEqual(@as(usize, 1), try wordsPerRecord(4, 4));
+    try std.testing.expectEqual(@as(usize, 2), try wordsPerRecord(5, 4));
+    try std.testing.expectEqual(@as(usize, 9), try wordsPerRecord(33, 4));
     // The naive `(len + word_bytes - 1) / word_bytes` would overflow here.
     try std.testing.expectEqual(
         @as(usize, std.math.maxInt(usize) / 4 + 1),
-        wordsPerRecord(std.math.maxInt(usize), 4),
+        try wordsPerRecord(std.math.maxInt(usize), 4),
     );
 }
 
@@ -238,9 +240,9 @@ fn fuzzDatabaseInit(_: void, smith: *std.testing.Smith) !void {
     const db = Database.init(buf[0..len], record_len) catch return;
     // Every accessor must be total on a Database that init accepted.
     const n = db.count();
-    if (n > 0) _ = db.record(n - 1);
+    if (n > 0) _ = try db.record(n - 1);
     _ = try domainBitsFor(n);
-    _ = wordsPerRecord(db.record_len, 4);
+    _ = try wordsPerRecord(db.record_len, 4);
 }
 test "fuzz Database.init never panics" {
     var corpus: DbCorpus = .{};

@@ -47,7 +47,7 @@ const D = fss.Dpf(8, 4); // domain {0,1}^8 = 256 points, output group Z_{2^32}
 // Caller supplies two independent, secret, cryptographically-random 16-byte
 // seeds (the DPF's only randomness — see Caveats). Same seeds ⇒ same keys.
 var keys: [2]D.Key = undefined;
-D.genWithSeeds(&alpha, &beta, &seed0, &seed1, &keys);
+try D.genWithSeeds(&alpha, &beta, &seed0, &seed1, &keys);
 const k0 = keys[0];
 const k1 = keys[1];
 
@@ -58,23 +58,23 @@ const y = D.G.add(share0, share1); // == beta if x==alpha else 0
 
 // Full-domain evaluation (into a caller buffer of D.domain_size elements):
 var out0: [D.domain_size]D.Elem = undefined;
-D.evalAll(0, &k0, &out0);
+try D.evalAll(0, &k0, &out0);
 
 // Tree-reuse evaluation of a domain PREFIX [0, out.len), out.len <= 2^n:
 // ~out.len PRG calls total instead of eval's O(n) per point, and subtrees
 // past the prefix are never expanded (cost follows out.len, not 2^n).
 // Produces bit-for-bit what eval produces at each point.
 var fast: [300]D.Elem = undefined;
-D.evalFull(0, &k0, &fast);
+try D.evalFull(0, &k0, &fast);
 // Streaming form for allocator-free consumers (pir's server loop): emits
 // (x, value) for each x in [0, count), ascending, materializing nothing.
-D.evalFullWith(0, &k0, n_records, ctx, myEmitFn);
+try D.evalFullWith(0, &k0, n_records, ctx, myEmitFn);
 // The same walk over a window [lo, hi) (a shard of the domain); disjoint shards
 // cost O(N + shards*n) PRG calls in total, and equal evalFull's values.
-D.evalRangeWith(0, &k0, lo, hi, ctx, myEmitFn);
+try D.evalRangeWith(0, &k0, lo, hi, ctx, myEmitFn);
 
 // Verification oracle: first x where the two evals fail to reconstruct, or null.
-const bad = D.firstMismatch(&out0, &out1, alpha, beta);
+const bad = try D.firstMismatch(&out0, &out1, alpha, beta);
 
 // Keys serialize compactly; k0 and k1 share the CW portion, differ only in seed:
 var buf: [D.Key.serialized_len]u8 = undefined;
@@ -101,13 +101,13 @@ const F = fss.DpfGroup(16, fss.group.ZMod(0xffff_ffff_0000_0001));
 // Incremental DPF: per-level outputs (private heavy hitters / Poplar).
 const I = fss.Idpf(16, 8);
 var ik: [2]I.Key = undefined;
-I.genWithSeeds(&alpha16, &betas16, &seed0, &seed1, &ik); // betas16: [16]u64
-const lvl_share = I.evalPrefix(0, &ik[0], 4, prefix4); // level 4, a 4-bit prefix
+try I.genWithSeeds(&alpha16, &betas16, &seed0, &seed1, &ik); // betas16: [16]u64
+const lvl_share = try I.evalPrefix(0, &ik[0], 4, prefix4); // level 4, a 4-bit prefix
 
 // Distributed comparison: shares of beta·[x < alpha] (same seed contract).
 const C = fss.Dcf(16, 8);
 var ck: [2]C.Key = undefined;
-C.genWithSeeds(&alpha16, &beta64, &seed0, &seed1, &ck);
+try C.genWithSeeds(&alpha16, &beta64, &seed0, &seed1, &ck);
 const share = C.eval(0, &ck[0], x); // + C.eval(1, &ck[1], x) == beta·[x < alpha]
 // An interval [a, b): eval of Dcf(b)'s keys minus eval of Dcf(a)'s keys.
 ```
@@ -133,7 +133,7 @@ M.evalEach(0, &keys[0], x, &each);
 // …and over a whole prefix, ONE interleaved walk down all k trees at once:
 // each index is visited once and yields all k components, at ~k PRG calls
 // instead of k·n. `evalFullWith`/`evalFull` are the same walk, summed.
-M.evalEachFullWith(0, &keys[0], record_count, ctx, emitFn); // emit(ctx, x, &[k]Elem)
+try M.evalEachFullWith(0, &keys[0], record_count, ctx, emitFn); // emit(ctx, x, &[k]Elem)
 
 // Same codec shape as Dpf: fixed length, no count field.
 var buf: [M.Key.serialized_len]u8 = undefined; // == 3 * D.Key.serialized_len
@@ -143,13 +143,23 @@ keys[0].toBytes(&buf);
 Repeated points are a **multiset**: `α_j == α_l` makes the shared function
 `β_j + β_l` there. `k` is compile-time, like `n` and `L`.
 
+## Errors
+
+`genWithSeeds` of every construction returns `error.SeedReuse` for equal root
+seeds. The evaluators return `error.IndexOutOfDomain` for a count, range, level
+or prefix outside the domain (`Idpf.evalPrefix` takes both of the last two from
+the other side of the protocol) and `error.LengthMismatch` for an output buffer
+of the wrong length. `eval` cannot fail: its `Index` is exactly `n` bits.
+
 ## Caveats
 
 - **Seeds are caller-supplied and secret.** `genWithSeeds` takes the two root
   seeds as arguments rather than drawing entropy itself — that is what keeps
   the module pure `.any` computation (no OS/CSPRNG dependency). The caller MUST
   pass two independent, unpredictable, secret 16-byte seeds from a real CSPRNG;
-  reusing or leaking a seed breaks the hiding property.
+  reusing or leaking a seed breaks the hiding property. Two EQUAL seeds would
+  print the whole secret index into each key, so they are refused
+  (`error.SeedReuse`); seeds that merely repeat across calls are not detected.
 - **The PRG is part of the key format.** `Dpf`/`Mpf` use fixed-key AES-128
   (`prg.Aes128Mmo`, format tag `0x02`); SHA-256 (`prg.Sha256Prg`, tag `0x01`) is
   available via `DpfWith`/`MpfWith`. **The two produce keys of the same LENGTH and

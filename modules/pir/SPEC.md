@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-12-15 (262/280, 18 eq) · src 5da3ba0641620128
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PIR_FUZZ) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PIR_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (record index, word length and equal root seeds are errors; LOW in Backlog)
 
 **Performance:** not measured
 
@@ -760,9 +760,16 @@ Without them the STAT test would prove nothing about its own sensitivity.
   many positions — passes. It catches a one-bit *deterministic* leak, which is
   what the negative controls demonstrate, and that is the bound of the claim.
 
-## Backlog / deferred
+## No-panic sweep 2026-12-22
 
-None open.
+Read: `Database` (`init`, `count`, `record`), `domainBitsFor`, `wordsPerRecord`, `Pir` (`query`, `queryKeyword`,
+`keywordIndex`, share and answer codecs, `answer`, `answerRange`, `answerSlices(Range)`, `accumulate`, `reconstruct*`,
+`wordAt`), `Multi`, `Verified` and `Cuckoo`. Lengths, domain sizes and ranges were already errors. Fixed:
+`Database.record` and `wordsPerRecord` asserted; `query` accepted equal root seeds (now `error.SeedReuse`, from
+`fss`). The `catch unreachable`s in the server walks stand behind a range check or a loop bound made by the same
+function.
+
+## Backlog / deferred
 
 ### Performance note: wide word loads/stores (2026-12-05, shield, ReleaseFast)
 
@@ -773,6 +780,9 @@ ABAB, 6 rounds, pinned core, ns/record (median [min-max]), old / `fss` change on
 `word_bytes=16` 87.7 [87.2-90.3] / 67.9 [66.7-79.0] / 44.5 [44.1-45.3]; `word_bytes=32` 113.2 [111.8-113.7] /
 79.7 [78.1-81.1] / 49.1 [48.6-50.0]; `word_bytes=4` 80.2 [78.6-80.9] / 77.3 [76.4-79.4] / 77.4 [75.3-77.6] (u32 never
 had the problem).
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Database` is an open struct: one built as a literal with `record_len = 0` divides by zero in `count()` (`init` refuses it).
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Pir.wordAt(record, j)` computes `j * word_bytes` unchecked, and `Verified.tagWords` adds one to `answerWords` unchecked; both overflow only near `maxInt(usize)`.
 
 ## Anchoring — no external vector exists, and why
 

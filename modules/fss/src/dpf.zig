@@ -60,6 +60,28 @@ const Seed = prg_mod.Seed;
 const seed_len = prg_mod.seed_len;
 
 /// The one way `Key.fromBytesTagged` can fail.
+/// `genWithSeeds` of every construction refuses two equal root seeds.
+pub const GenError = error{
+    /// Two root seeds that must be independent are byte-identical.
+    SeedReuse,
+};
+
+/// What the evaluators refuse: a point, count, range or level outside the
+/// domain, or a buffer of the wrong length for it.
+pub const DomainError = error{
+    IndexOutOfDomain,
+    LengthMismatch,
+};
+
+/// Refuse `s0 == s1`: the two trees would be equal and every correction word
+/// would spell out one bit of the secret index. No branch on the seed bytes.
+pub fn requireDistinctSeeds(s0: *const Seed, s1: *const Seed) GenError!void {
+    var equal = std.crypto.timing_safe.eql(Seed, s0.*, s1.*);
+    // The verdict is returned to the caller; only the bytes are secret.
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&equal));
+    if (equal) return error.SeedReuse;
+}
+
 pub const KeyFormatError = error{
     /// the leading format byte is not this instantiation's `Key.format_tag` —
     /// most likely a key produced by a DIFFERENT PRG (the payload after the
@@ -331,11 +353,12 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
         /// the secret this key hides, and a by-value argument would sit in
         /// the entry frame's argument tuple, above the burn, as a dead-stack
         /// copy (8 + up to 8·L bytes; SPEC Backlog, closed).
-        pub fn genWithSeeds(alpha: *const Index, beta: *const Elem, s0: *const Seed, s1: *const Seed, out: *[2]Key) void {
-            return burn.run(burn.gen_burn, void, genBody, .{ alpha, beta, s0, s1, out });
+        pub fn genWithSeeds(alpha: *const Index, beta: *const Elem, s0: *const Seed, s1: *const Seed, out: *[2]Key) GenError!void {
+            return burn.run(burn.gen_burn, GenError!void, genBody, .{ alpha, beta, s0, s1, out });
         }
 
-        fn genBody(alpha_p: *const Index, beta_p: *const Elem, s0p: *const Seed, s1p: *const Seed, out: *[2]Key) void {
+        fn genBody(alpha_p: *const Index, beta_p: *const Elem, s0p: *const Seed, s1p: *const Seed, out: *[2]Key) GenError!void {
+            try requireDistinctSeeds(s0p, s1p);
             const alpha = alpha_p.*;
             const beta = beta_p.*;
             const s0 = s0p.*;
@@ -439,12 +462,12 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
         /// tree-reuse walk, which makes it the differential oracle the
         /// equivalence tests compare `evalFull` against. Use `evalFull` when
         /// you want the result fast.
-        pub fn evalAll(b: u1, key: *const Key, out: []Elem) void {
+        pub fn evalAll(b: u1, key: *const Key, out: []Elem) DomainError!void {
+            if (out.len != domain_size) return error.LengthMismatch;
             return burn.run(burn.walk_burn, void, evalAllBody, .{ b, key, out });
         }
 
         fn evalAllBody(b: u1, key: *const Key, out: []Elem) void {
-            std.debug.assert(out.len == domain_size);
             var x: usize = 0;
             while (x < domain_size) : (x += 1) {
                 out[x] = evalBody(b, key, @intCast(x));
@@ -466,12 +489,12 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
         /// subtree lying entirely at/past `out.len` is skipped BEFORE its PRG
         /// call, so the tail costs zero hashes and the cost is `O(out.len)`,
         /// not `O(2^n)`.
-        pub fn evalFull(b: u1, key: *const Key, out: []Elem) void {
+        pub fn evalFull(b: u1, key: *const Key, out: []Elem) DomainError!void {
+            if (out.len > domain_size) return error.LengthMismatch;
             return burn.run(burn.walk_burn, void, evalFullBody, .{ b, key, out });
         }
 
         fn evalFullBody(b: u1, key: *const Key, out: []Elem) void {
-            std.debug.assert(out.len <= domain_size);
             const sink = struct {
                 fn emit(o: []Elem, x: usize, v: Elem) void {
                     o[x] = v;
@@ -492,10 +515,10 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
             count: usize,
             context: anytype,
             comptime emit: fn (@TypeOf(context), usize, Elem) void,
-        ) void {
+        ) DomainError!void {
+            if (count > domain_size) return error.IndexOutOfDomain;
             const B = struct {
                 fn body(b_: u1, key_: *const Key, count_: usize, ctx: @TypeOf(context)) void {
-                    std.debug.assert(count_ <= domain_size);
                     walkRange(@TypeOf(context), emit, P.init(), key_, b_, key_.seed, b_, 0, 0, 0, count_, ctx);
                 }
             };
@@ -545,11 +568,10 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
             hi: usize,
             context: anytype,
             comptime emit: fn (@TypeOf(context), usize, Elem) void,
-        ) void {
+        ) DomainError!void {
+            if (lo > hi or hi > domain_size) return error.IndexOutOfDomain;
             const B = struct {
                 fn body(b_: u1, key_: *const Key, lo_: usize, hi_: usize, ctx: @TypeOf(context)) void {
-                    std.debug.assert(lo_ <= hi_);
-                    std.debug.assert(hi_ <= domain_size);
                     walkRange(@TypeOf(context), emit, P.init(), key_, b_, key_.seed, b_, 0, 0, lo_, hi_, ctx);
                 }
             };
@@ -613,8 +635,8 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
         /// `eval0[x] + eval1[x] != f_{α,β}(x)`, or `null` if the pair is a
         /// correct sharing of `f_{α,β}` everywhere. This is the deterministic
         /// oracle the KAT harness and the broken-positive-controls both use.
-        pub fn firstMismatch(eval0: []const Elem, eval1: []const Elem, alpha: Index, beta: Elem) ?usize {
-            std.debug.assert(eval0.len == domain_size and eval1.len == domain_size);
+        pub fn firstMismatch(eval0: []const Elem, eval1: []const Elem, alpha: Index, beta: Elem) DomainError!?usize {
+            if (eval0.len != domain_size or eval1.len != domain_size) return error.LengthMismatch;
             var x: usize = 0;
             while (x < domain_size) : (x += 1) {
                 const got = G.add(eval0[x], eval1[x]);
@@ -675,8 +697,8 @@ test "a key from the OTHER PRG is different bytes, and the tagged codec rejects 
 
     var pa: [2]A.Key = undefined;
     var ps: [2]S.Key = undefined;
-    A.genWithSeeds(&37, &0xDEADBEEF, &s0, &s1, &pa);
-    S.genWithSeeds(&37, &0xDEADBEEF, &s0, &s1, &ps);
+    try A.genWithSeeds(&37, &0xDEADBEEF, &s0, &s1, &pa);
+    try S.genWithSeeds(&37, &0xDEADBEEF, &s0, &s1, &ps);
     const ka = pa[0];
     const ks = ps[0];
 
@@ -721,12 +743,12 @@ test "both PRG instantiations are correct DPFs over the full domain" {
         for ([_]D.Index{ 0, 1, 63, 100, 127 }) |alpha| {
             const beta: D.Elem = 0x01020304;
             var keys: [2]D.Key = undefined;
-            D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+            try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
             var e0: [D.domain_size]D.Elem = undefined;
             var e1: [D.domain_size]D.Elem = undefined;
-            D.evalAll(0, &keys[0], &e0);
-            D.evalAll(1, &keys[1], &e1);
-            try std.testing.expectEqual(@as(?usize, null), D.firstMismatch(&e0, &e1, alpha, beta));
+            try D.evalAll(0, &keys[0], &e0);
+            try D.evalAll(1, &keys[1], &e1);
+            try std.testing.expectEqual(@as(?usize, null), try D.firstMismatch(&e0, &e1, alpha, beta));
         }
     }
 }
@@ -749,10 +771,10 @@ test "firstMismatch: a correct sharing passes, a wrong one is caught (REAL, no c
         const f: D.Elem = if (x == alpha) beta else 0;
         e1[x] = D.G.sub(f, e0[x]);
     }
-    try std.testing.expect(D.firstMismatch(&e0, &e1, alpha, beta) == null);
+    try std.testing.expect(try D.firstMismatch(&e0, &e1, alpha, beta) == null);
     // Corrupt one point → must be caught.
     e1[2] = D.G.add(e1[2], 1);
-    try std.testing.expectEqual(@as(?usize, 2), D.firstMismatch(&e0, &e1, alpha, beta));
+    try std.testing.expectEqual(@as(?usize, 2), try D.firstMismatch(&e0, &e1, alpha, beta));
 }
 
 test "selectSeed / selectBit pick a on 1 and b on 0" {
@@ -788,14 +810,14 @@ test "DpfGroup: XOR and Z_N output groups reconstruct the point function" {
             for ([_]D.Index{ 0, 17, 63 }) |alpha| {
                 const beta: D.Elem = 42;
                 var keys: [2]D.Key = undefined;
-                D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+                try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
                 var e0: [D.domain_size]D.Elem = undefined;
                 var e1: [D.domain_size]D.Elem = undefined;
-                D.evalAll(0, &keys[0], &e0);
-                D.evalAll(1, &keys[1], &e1);
-                try std.testing.expectEqual(@as(?usize, null), D.firstMismatch(&e0, &e1, alpha, beta));
+                try D.evalAll(0, &keys[0], &e0);
+                try D.evalAll(1, &keys[1], &e1);
+                try std.testing.expectEqual(@as(?usize, null), try D.firstMismatch(&e0, &e1, alpha, beta));
                 var f0: [D.domain_size]D.Elem = undefined;
-                D.evalFull(0, &keys[0], &f0);
+                try D.evalFull(0, &keys[0], &f0);
                 try std.testing.expectEqualSlices(D.Elem, &e0, &f0);
                 var buf: [D.Key.serialized_len]u8 = undefined;
                 keys[1].toBytes(&buf);
