@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS v2.2 shaping-tree generation (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after several classifiers per subscriber + HTB burst/cburst/prio/quantum knobs)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-16 (191/203, 12 eq) · src b65fdd70f1e46088
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (198/210, 12 eq) · src 423f4eac04e4480e
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07) · panic 2026-12-22 (deep topologies, prefix and CPU bounds)
 

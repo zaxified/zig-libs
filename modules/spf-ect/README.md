@@ -6,7 +6,7 @@
 
 **Scope:** mvp — IEEE 802.1aq ECT tie-break; petgraph / gonum for the general Dijkstra layer (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-11 (80/86, 6 eq) · src cd4c868c80f1b57f
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (87/93, 6 eq) · src bfb19c8a3d042289
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — ECT path computation (keyword review, 2026-10-07) · panic 2026-12-22 (ids outside the graph)
 

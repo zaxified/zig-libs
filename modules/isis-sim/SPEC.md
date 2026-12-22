@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-17 (503/537, 34 eq) · src 22e3494d80fecef8
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (548/585, 36 eq) · src c80c4d8690dbed48
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07) · panic 2026-12-22 (topology, options and ids)
 

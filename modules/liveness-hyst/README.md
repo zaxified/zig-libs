@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 5880 BFD / babeld link-cost estimation, as an estimator (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after latency-aware `pathCost()` — ETX loss cost + RFC 9616 RTT penalty — and the hysteretic `Selector`)
 
-**Audit:** review 2026-07-19 · mutation 2026-11-20 (102/106, 4 eq) · src 5f2b1a15cc3e70e4
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (106/110, 4 eq) · src 5bd97da163625002
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — liveness hysteresis (keyword review, 2026-10-07) · panic 2026-12-22 (threshold and clock overflow)
 

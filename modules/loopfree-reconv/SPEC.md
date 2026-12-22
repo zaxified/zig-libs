@@ -6,7 +6,7 @@
 
 **Scope:** mvp — RFC 6976 ordered-FIB (oFIB) / Francois et al.; no open implementation found (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-15 (246/263, 17 eq) · src fe606a238f6faed2
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (263/282, 19 eq) · src 099f1a62f520eaa3
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — FIB ordering (keyword review, 2026-10-07) · panic 2026-12-22 (trees of different size, ring and time bounds)
 
