@@ -321,7 +321,7 @@ test "dkg: 3-of-5 run — every participant agrees; t shares reconstruct the sum
         var br: [32]u8 = undefined;
         hr = testScalar('h', @intCast(i)).toBytes(.big);
         br = testScalar('b', @intCast(i)).toBytes(.big);
-        frost.generateNonces(&nonces[k], &run.keys[i].signing_share, hr, br);
+        try frost.generateNonces(&nonces[k], &run.keys[i].signing_share, &hr, &br);
         const c = try frost.round1Commit(&nonces[k]);
         list[k] = .{ .identifier = run.keys[i].identifier, .hiding = c.hiding, .binding = c.binding };
     }
@@ -579,4 +579,77 @@ test "mutation 2026-11-25: every dkg secret container is wiped by its deinit (Re
     try testing.expect(!allZero(sk, 32));
     key.deinit();
     try testing.expect(allZero(sk, 32));
+}
+
+test "sweep: dkg refuses a zero or non-canonical identifier: the share for x = 0 would be the secret itself" {
+    const gpa = testing.allocator;
+    const wild = [_]Identifier{ .{ .bytes = @splat(0) }, .{ .bytes = @splat(0xff) } };
+    for (wild) |bad| {
+        var out: dkg.Round1SecretPackage = undefined;
+        const coeffs = [_]Scalar{ testScalar('a', 1), testScalar('a', 2) };
+        const nonce = testScalar('k', 1);
+        try testing.expectError(error.InvalidParameters, dkg.part1(gpa, &out, bad, 3, 2, &coeffs, &nonce));
+
+        var run = try runDkg(gpa, 3, 2, 4);
+        defer run.deinit(gpa);
+        const r1 = try round1For(gpa, run.packages, 0);
+        defer gpa.free(r1);
+        const r2 = try round2For(gpa, run.sent, 0);
+        defer gpa.free(r2);
+        var s2: dkg.Round2SecretPackage = undefined;
+        var key: dkg.KeyPackage = undefined;
+
+        // A sender the caller's channel numbered from zero.
+        const sender = r1[1].sender;
+        r1[1].sender = bad;
+        try testing.expectError(error.InvalidIdentifier, dkg.part2(gpa, &s2, &run.secrets1[0], r1, null));
+        r2[1].sender = bad;
+        try testing.expectError(error.InvalidIdentifier, dkg.part3(gpa, &key, &run.secrets2[0], r1, r2, null));
+        r1[1].sender = sender;
+        try testing.expectError(error.InvalidIdentifier, dkg.part3(gpa, &key, &run.secrets2[0], r1, r2, null));
+        r2[1].sender = sender;
+
+        // The participant's own.
+        const own = run.secrets1[0].identifier;
+        run.secrets1[0].identifier = bad;
+        run.secrets2[0].identifier = bad;
+        try testing.expectError(error.InvalidIdentifier, dkg.part2(gpa, &s2, &run.secrets1[0], r1, null));
+        try testing.expectError(error.InvalidIdentifier, dkg.part3(gpa, &key, &run.secrets2[0], r1, r2, null));
+        run.secrets1[0].identifier = own;
+        run.secrets2[0].identifier = own;
+        var pub_pkg = try dkg.part3(gpa, &key, &run.secrets2[0], r1, r2, null);
+        pub_pkg.deinit(gpa);
+        key.deinit();
+    }
+}
+
+test "sweep: dkg part2 and part3 with a secret package whose counts do not fit are errors" {
+    const gpa = testing.allocator;
+    var run = try runDkg(gpa, 3, 2, 5);
+    defer run.deinit(gpa);
+    const r1 = try round1For(gpa, run.packages, 0);
+    defer gpa.free(r1);
+    const r2 = try round2For(gpa, run.sent, 0);
+    defer gpa.free(r2);
+    var s2: dkg.Round2SecretPackage = undefined;
+    var key: dkg.KeyPackage = undefined;
+
+    run.secrets1[0].max_signers = 0;
+    run.secrets2[0].max_signers = 0;
+    try testing.expectError(error.IncorrectNumberOfPackages, dkg.part2(gpa, &s2, &run.secrets1[0], r1, null));
+    try testing.expectError(error.IncorrectNumberOfPackages, dkg.part2(gpa, &s2, &run.secrets1[0], &.{}, null));
+    try testing.expectError(error.IncorrectNumberOfPackages, dkg.part3(gpa, &key, &run.secrets2[0], &.{}, &.{}, null));
+    run.secrets2[0].max_signers = 3;
+
+    // Its own commitment shorter than `min_signers` says.
+    const whole = run.secrets2[0].commitment;
+    run.secrets2[0].commitment = whole[0..1];
+    try testing.expectError(error.IncorrectNumberOfCommitments, dkg.part3(gpa, &key, &run.secrets2[0], r1, r2, null));
+    run.secrets2[0].commitment = whole;
+    // No coefficient at all, and nobody else to disagree.
+    run.secrets2[0].max_signers = 1;
+    run.secrets2[0].min_signers = 0;
+    run.secrets2[0].commitment = whole[0..0];
+    try testing.expectError(error.IncorrectNumberOfCommitments, dkg.part3(gpa, &key, &run.secrets2[0], &.{}, &.{}, null));
+    run.secrets2[0].commitment = whole;
 }

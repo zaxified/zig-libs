@@ -184,6 +184,7 @@ var p_share: frost.SigningShare = undefined;
 var p_id: frost.Identifier = undefined;
 var p_gpk: frost.GroupPublicKey = undefined;
 var p_nonces: frost.SigningNonces = undefined;
+var p_sign_nonces: frost.SigningNonces = undefined;
 var p_list: [2]frost.SigningCommitments = undefined;
 var p_hr: [32]u8 = undefined;
 var p_br: [32]u8 = undefined;
@@ -193,7 +194,8 @@ var pair_sink: frost.NonceCommitmentPair = undefined;
 var nonces_sink: frost.SigningNonces = undefined;
 
 noinline fn callSign() void {
-    share_sink = frost.round2Sign(std.testing.allocator, p_id, &p_share, p_gpk, &p_nonces, msg, &p_list) catch unreachable;
+    p_sign_nonces = p_nonces; // round2Sign consumes its argument
+    share_sink = frost.round2Sign(std.testing.allocator, p_id, &p_share, p_gpk, &p_sign_nonces, msg, &p_list) catch unreachable;
     std.mem.doNotOptimizeAway(&share_sink);
 }
 
@@ -203,7 +205,9 @@ noinline fn callCommit() void {
 }
 
 noinline fn callGenerate() void {
-    frost.generateNonces(&nonces_sink, &p_share, p_hr, p_br);
+    p_hr = @splat(0x40); // consumed by the previous call
+    p_br = @splat(0x50);
+    frost.generateNonces(&nonces_sink, &p_share, &p_hr, &p_br) catch unreachable;
     std.mem.doNotOptimizeAway(&nonces_sink);
     nonces_sink.deinit();
 }
@@ -219,7 +223,9 @@ fn expectNoResidue(label: []const u8, call: *const fn () void) !void {
 
     var nonces: [2]frost.SigningNonces = undefined;
     for (dealt.shares[0..2], &nonces, &p_list, 0..) |sh, *n, *entry, i| {
-        frost.generateNonces(n, &sh.signing_share, @splat(@intCast(0x40 + i)), @splat(@intCast(0x50 + i)));
+        var hr: [32]u8 = @splat(@intCast(0x40 + i));
+        var br: [32]u8 = @splat(@intCast(0x50 + i));
+        try frost.generateNonces(n, &sh.signing_share, &hr, &br);
         const pair = try frost.round1Commit(n);
         entry.* = .{ .identifier = sh.identifier, .hiding = pair.hiding, .binding = pair.binding };
     }
@@ -227,8 +233,6 @@ fn expectNoResidue(label: []const u8, call: *const fn () void) !void {
     p_id = dealt.shares[0].identifier;
     p_share = dealt.shares[0].signing_share;
     p_nonces = nonces[0];
-    p_hr = @splat(0x40);
-    p_br = @splat(0x50);
 
     const sk = p_share.scalar();
     const parts = [_][3][32]u8{ three(sk), three(sk.neg()), three(p_nonces.hiding), three(p_nonces.hiding.neg()), three(p_nonces.binding), three(p_nonces.binding.neg()) };

@@ -130,12 +130,9 @@ test "H3(P3 binding_nonce_randomness || P3 participant_share) == P3 binding_nonc
 test "generateNonces composes nonceGenerate identically to the two direct H3 calls above" {
     const signing_share = signingShareFromHex(v.participant_shares.p1);
     var nonces: frost.SigningNonces = undefined;
-    frost.generateNonces(
-        &nonces,
-        &signing_share,
-        hexN(32, v.round1_p1.hiding_nonce_randomness),
-        hexN(32, v.round1_p1.binding_nonce_randomness),
-    );
+    var hiding_random = hexN(32, v.round1_p1.hiding_nonce_randomness);
+    var binding_random = hexN(32, v.round1_p1.binding_nonce_randomness);
+    try frost.generateNonces(&nonces, &signing_share, &hiding_random, &binding_random);
     try std.testing.expectEqualSlices(u8, &hexN(32, v.round1_p1.hiding_nonce), &nonces.hiding.toBytes(.big));
     try std.testing.expectEqualSlices(u8, &hexN(32, v.round1_p1.binding_nonce), &nonces.binding.toBytes(.big));
 }
@@ -166,7 +163,7 @@ test "h5(encodeGroupCommitmentList) matches the H5 output embedded in P1's bindi
 // ── round1Commit ──────────────────────────────────────────────────────────
 
 test "round1Commit(P1 nonces) reproduces P1's published commitments" {
-    const nonces = frost.SigningNonces{
+    var nonces = frost.SigningNonces{
         .hiding = scalarFromHex(v.round1_p1.hiding_nonce),
         .binding = scalarFromHex(v.round1_p1.binding_nonce),
     };
@@ -176,7 +173,7 @@ test "round1Commit(P1 nonces) reproduces P1's published commitments" {
 }
 
 test "round1Commit(P3 nonces) reproduces P3's published commitments" {
-    const nonces = frost.SigningNonces{
+    var nonces = frost.SigningNonces{
         .hiding = scalarFromHex(v.round1_p3.hiding_nonce),
         .binding = scalarFromHex(v.round1_p3.binding_nonce),
     };
@@ -289,7 +286,7 @@ test "round2Sign reproduces P1's published sig_share" {
     const group_public_key = elementFromHex(v.group.public_key);
     const commitment_list = vectorCommitmentList();
     const msg = hexN(4, v.group.message);
-    const nonces = frost.SigningNonces{
+    var nonces = frost.SigningNonces{
         .hiding = scalarFromHex(v.round1_p1.hiding_nonce),
         .binding = scalarFromHex(v.round1_p1.binding_nonce),
     };
@@ -304,7 +301,7 @@ test "round2Sign reproduces P3's published sig_share" {
     const group_public_key = elementFromHex(v.group.public_key);
     const commitment_list = vectorCommitmentList();
     const msg = hexN(4, v.group.message);
-    const nonces = frost.SigningNonces{
+    var nonces = frost.SigningNonces{
         .hiding = scalarFromHex(v.round1_p3.hiding_nonce),
         .binding = scalarFromHex(v.round1_p3.binding_nonce),
     };
@@ -328,35 +325,37 @@ test "round2Sign refuses a commitment list that does not carry its own round-1 c
 
     var swapped = vectorCommitmentList();
     swapped[0].hiding = swapped[1].hiding;
-    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &nonces, &msg, &swapped));
+    // Each call consumes its pair, so each gets a copy of the published one.
+    var n1 = nonces;
+    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &n1, &msg, &swapped));
     var swapped_binding = vectorCommitmentList();
     swapped_binding[0].binding = swapped_binding[1].binding;
-    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &nonces, &msg, &swapped_binding));
+    n1 = nonces;
+    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &n1, &msg, &swapped_binding));
     // Absent from the list altogether.
     const list = vectorCommitmentList();
-    try std.testing.expectError(error.InvalidCommitmentList, frost.round2Sign(gpa, identifierFromU16(2), &sk, group_public_key, &nonces, &msg, &list));
+    n1 = nonces;
+    try std.testing.expectError(error.InvalidCommitmentList, frost.round2Sign(gpa, identifierFromU16(2), &sk, group_public_key, &n1, &msg, &list));
 }
 
-test "round2Sign: a zero nonce cannot reproduce its listed commitment and reports IncorrectCommitment" {
-    // nonce * G is the identity for a zero nonce, so the signer's own
-    // commitment check cannot be satisfied: the error is IncorrectCommitment
-    // (the commitment recomputation failed), not a malformed commitment list --
-    // the list itself is the published, well-formed one.
+test "round2Sign: a zero nonce reports InvalidNonce, not a fault of the commitment list" {
+    // The list is the published, well-formed one. A zero nonce is what a
+    // consumed pair holds, so the signer has to hear "run round 1 again".
     const gpa = std.testing.allocator;
     const group_public_key = elementFromHex(v.group.public_key);
     const msg = hexN(4, v.group.message);
     const sk = signingShareFromHex(v.participant_shares.p1);
     const list = vectorCommitmentList();
-    const zero_hiding = frost.SigningNonces{
+    var zero_hiding = frost.SigningNonces{
         .hiding = frost.Scalar.zero,
         .binding = scalarFromHex(v.round1_p1.binding_nonce),
     };
-    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &zero_hiding, &msg, &list));
-    const zero_binding = frost.SigningNonces{
+    try std.testing.expectError(error.InvalidNonce, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &zero_hiding, &msg, &list));
+    var zero_binding = frost.SigningNonces{
         .hiding = scalarFromHex(v.round1_p1.hiding_nonce),
         .binding = frost.Scalar.zero,
     };
-    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &zero_binding, &msg, &list));
+    try std.testing.expectError(error.InvalidNonce, frost.round2Sign(gpa, identifierFromU16(1), &sk, group_public_key, &zero_binding, &msg, &list));
 }
 
 test "trustedDealerKeygen at t = 3: every share passes the Feldman check against vss_commitment" {
@@ -378,7 +377,7 @@ test "trustedDealerKeygen at t = 3: every share passes the Feldman check against
     try std.testing.expectEqual(@as(usize, 3), dealt.vss_commitment.len);
 
     for (dealt.shares) |share| {
-        const x = share.identifier.scalar();
+        const x = try share.identifier.scalar();
         var want = frost.Secp256k1.identityElement;
         var x_pow = frost.Scalar.one;
         for (dealt.vss_commitment) |c| {
@@ -638,7 +637,7 @@ test "aggregateVerified: a corrupted share is named; wrong verifying shares; len
     // is consistent with its own verifying share under that key, so every one
     // verifies, but the shares do not interpolate to it: InvalidSignature.
     const other_gpk = vs[0];
-    const nonces = [_]frost.SigningNonces{
+    var nonces = [_]frost.SigningNonces{
         .{ .hiding = scalarFromHex(v.round1_p1.hiding_nonce), .binding = scalarFromHex(v.round1_p1.binding_nonce) },
         .{ .hiding = scalarFromHex(v.round1_p3.hiding_nonce), .binding = scalarFromHex(v.round1_p3.binding_nonce) },
     };
@@ -696,7 +695,7 @@ test "end-to-end (2,3) round trip: keygen -> commit -> sign -> aggregate -> veri
         random.bytes(&hiding_random);
         random.bytes(&binding_random);
         const share = keygen.shares[idx];
-        frost.generateNonces(&nonces_list[slot], &share.signing_share, hiding_random, binding_random);
+        try frost.generateNonces(&nonces_list[slot], &share.signing_share, &hiding_random, &binding_random);
         const comm = try frost.round1Commit(&nonces_list[slot]);
         commitment_list[slot] = .{ .identifier = share.identifier, .hiding = comm.hiding, .binding = comm.binding };
     }
@@ -956,7 +955,9 @@ fn fuzzProtocol(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         var br: [32]u8 = undefined;
         src.bytes(&hr);
         src.bytes(&br);
-        frost.generateNonces(&nonces[k], &kg.shares[idx].signing_share, hr, br);
+        hr[0] |= 1; // all zero is refused, and is what an exhausted corpus input gives
+        br[0] |= 1;
+        try frost.generateNonces(&nonces[k], &kg.shares[idx].signing_share, &hr, &br);
         pairs[k] = try frost.round1Commit(&nonces[k]);
         comms[k] = .{ .identifier = kg.shares[idx].identifier, .hiding = pairs[k].hiding, .binding = pairs[k].binding };
     }
@@ -1173,4 +1174,169 @@ test "mutation 2026-11-25: vssVerify is false for a malformed commitment element
     var zero_id = sh;
     zero_id.identifier = .{ .bytes = @splat(0) };
     try std.testing.expect(!(try frost.vssVerify(&zero_id, dealt.vss_commitment)));
+}
+
+/// n, the order of the secp256k1 group, big-endian.
+const order_be = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+
+test "sweep: round2Sign consumes its nonces on success and on every error, and a second call is refused" {
+    const gpa = std.testing.allocator;
+    const gpk = elementFromHex(v.group.public_key);
+    const msg = hexN(4, v.group.message);
+    const sk = signingShareFromHex(v.participant_shares.p1);
+    const list = vectorCommitmentList();
+    const pair: frost.SigningNonces = .{
+        .hiding = scalarFromHex(v.round1_p1.hiding_nonce),
+        .binding = scalarFromHex(v.round1_p1.binding_nonce),
+    };
+    const id = identifierFromU16(1);
+
+    var n = pair;
+    const share = try frost.round2Sign(gpa, id, &sk, gpk, &n, &msg, &list);
+    try std.testing.expectEqualSlices(u8, &hexN(32, v.round2.p1_sig_share), &share.toBytes());
+    try std.testing.expect(n.hiding.isZero() and n.binding.isZero());
+    // The same variable, another message: this share is the one that starts to
+    // give the signing share away.
+    try std.testing.expectError(error.InvalidNonce, frost.round2Sign(gpa, id, &sk, gpk, &n, "another message", &list));
+
+    // Refused calls consume the pair as well.
+    var swapped = list;
+    swapped[0].hiding = swapped[1].hiding;
+    n = pair;
+    try std.testing.expectError(error.IncorrectCommitment, frost.round2Sign(gpa, id, &sk, gpk, &n, &msg, &swapped));
+    try std.testing.expect(n.hiding.isZero() and n.binding.isZero());
+    try std.testing.expectError(error.InvalidNonce, frost.round2Sign(gpa, id, &sk, gpk, &n, &msg, &list));
+    n = pair;
+    try std.testing.expectError(error.InvalidCommitmentList, frost.round2Sign(gpa, identifierFromU16(2), &sk, gpk, &n, &msg, &list));
+    try std.testing.expect(n.hiding.isZero() and n.binding.isZero());
+    n = pair;
+    try std.testing.expectError(error.OutOfMemory, frost.round2Sign(std.testing.failing_allocator, id, &sk, gpk, &n, &msg, &list));
+    try std.testing.expect(n.hiding.isZero() and n.binding.isZero());
+}
+
+test "sweep: three shares under one nonce pair give away the signing share (why the pair is consumed)" {
+    // z_j = d + e*rho_j + S*c_j with S = lambda*sk_i: three equations in d, e
+    // and S. The copies below are what the API cannot prevent.
+    const gpa = std.testing.allocator;
+    const S = frost.Scalar;
+    const gpk = elementFromHex(v.group.public_key);
+    const sk = signingShareFromHex(v.participant_shares.p1);
+    const list = vectorCommitmentList();
+    const id = identifierFromU16(1);
+    var z: [3]S = undefined;
+    var rho: [3]S = undefined;
+    var c: [3]S = undefined;
+    for ([_][]const u8{ "one", "two", "three" }, 0..) |m, j| {
+        var copy: frost.SigningNonces = .{
+            .hiding = scalarFromHex(v.round1_p1.hiding_nonce),
+            .binding = scalarFromHex(v.round1_p1.binding_nonce),
+        };
+        z[j] = (try frost.round2Sign(gpa, id, &sk, gpk, &copy, m, &list)).scalar();
+        // Everything below is public.
+        const factors = try frost.computeBindingFactors(gpa, gpk, &list, m);
+        defer gpa.free(factors);
+        rho[j] = try frost.bindingFactorForParticipant(factors, id);
+        c[j] = frost.computeChallenge(try frost.computeGroupCommitment(&list, factors), gpk, m);
+    }
+    const r1 = rho[0].sub(rho[1]);
+    const r2 = rho[0].sub(rho[2]);
+    const num = z[0].sub(z[1]).mul(r2).sub(z[0].sub(z[2]).mul(r1));
+    const den = c[0].sub(c[1]).mul(r2).sub(c[0].sub(c[2]).mul(r1));
+    const lambda = try frost.deriveInterpolatingValue(&.{ list[0].identifier, list[1].identifier }, id);
+    const recovered = num.mul(den.invert()).mul(lambda.invert());
+    try std.testing.expectEqualSlices(u8, &sk.bytes, &recovered.toBytes(.big));
+}
+
+test "sweep: trustedDealerKeygen deals to 65535 participants" {
+    const gpa = std.testing.allocator;
+    const secret = scalarFromHex(v.group.secret_key);
+    const coeffs = [_]frost.Scalar{scalarFromHex(v.group.secret_key).add(frost.Scalar.one)};
+    const dealt = try frost.trustedDealerKeygen(gpa, secret, &coeffs, 65535, 2);
+    defer gpa.free(dealt.shares);
+    defer gpa.free(dealt.vss_commitment);
+    try std.testing.expectEqual(@as(usize, 65535), dealt.shares.len);
+    const last = &dealt.shares[65534];
+    try std.testing.expectEqual(identifierFromU16(65535), last.identifier);
+    try std.testing.expect(try frost.vssVerify(last, dealt.vss_commitment));
+    const s = try frost.secretShareCombine(&.{ dealt.shares[0], last.* });
+    try std.testing.expectEqualSlices(u8, &secret.toBytes(.big), &s.toBytes(.big));
+}
+
+test "sweep: a hand-built identifier that is zero or not canonical is an error everywhere it is evaluated" {
+    const one = identifierFromU16(1);
+    for ([_][32]u8{ @splat(0), hexN(32, order_be), @splat(0xff) }) |bytes| {
+        const bad: frost.Identifier = .{ .bytes = bytes };
+        try std.testing.expectError(error.InvalidIdentifier, bad.scalar());
+        try std.testing.expectError(error.InvalidIdentifier, frost.deriveInterpolatingValue(&.{ one, bad }, one));
+        try std.testing.expectError(error.InvalidIdentifier, frost.deriveInterpolatingValue(&.{ one, bad }, bad));
+        const y = signingShareFromHex(v.participant_shares.p1);
+        const good: frost.ParticipantShare = .{ .identifier = one, .signing_share = y };
+        const wrong: frost.ParticipantShare = .{ .identifier = bad, .signing_share = y };
+        try std.testing.expectError(error.InvalidParameters, frost.secretShareCombine(&.{ good, wrong }));
+        try std.testing.expectError(error.InvalidParameters, frost.secretShareCombine(&.{ wrong, good }));
+        try std.testing.expect(!try frost.vssVerify(&wrong, &.{ elementFromHex(v.group.public_key), elementFromHex(v.group.public_key) }));
+    }
+}
+
+test "sweep: a hand-built share at or above the group order counts as its residue" {
+    const gpa = std.testing.allocator;
+    const n = std.mem.readInt(u256, &hexN(32, order_be), .big);
+    const max = std.math.maxInt(u256);
+    for ([_][2]u256{ .{ 0, 0 }, .{ n - 1, n - 1 }, .{ n, 0 }, .{ n + 5, 5 }, .{ max, max - n } }) |case| {
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, case[0], .big);
+        var want: [32]u8 = undefined;
+        std.mem.writeInt(u256, &want, case[1], .big);
+        try std.testing.expectEqualSlices(u8, &want, &(frost.SignatureShare{ .bytes = bytes }).scalar().toBytes(.big));
+        try std.testing.expectEqualSlices(u8, &want, &(frost.SigningShare{ .bytes = bytes }).scalar().toBytes(.big));
+    }
+    // `aggregate` over such shares: a canonical z, whatever the inputs were.
+    const list = vectorCommitmentList();
+    const shares: [2]frost.SignatureShare = .{ .{ .bytes = @splat(0xff) }, .{ .bytes = @splat(0xff) } };
+    const sig = try frost.aggregate(gpa, &list, "m", elementFromHex(v.group.public_key), &shares);
+    _ = try sig.zScalar();
+    try std.testing.expect(!frost.verify("m", sig, elementFromHex(v.group.public_key)));
+}
+
+test "sweep: Signature.zScalar refuses a hand-built z at or above the group order" {
+    const r = elementFromHex(v.group.public_key);
+    for ([_][32]u8{ hexN(32, order_be), @splat(0xff) }) |z| {
+        try std.testing.expectError(error.InvalidSignature, (frost.Signature{ .r = r, .z = z }).zScalar());
+    }
+    try std.testing.expect((try (frost.Signature{ .r = r, .z = @splat(0) }).zScalar()).isZero());
+}
+
+test "sweep: generateNonces consumes its randomness, and a buffer that was not refilled is refused" {
+    const sk = signingShareFromHex(v.participant_shares.p1);
+    const hr0 = hexN(32, v.round1_p1.hiding_nonce_randomness);
+    const br0 = hexN(32, v.round1_p1.binding_nonce_randomness);
+    const zero: [32]u8 = @splat(0);
+    var hr = hr0;
+    var br = br0;
+    var n: frost.SigningNonces = undefined;
+    try frost.generateNonces(&n, &sk, &hr, &br);
+    try std.testing.expectEqualSlices(u8, &hexN(32, v.round1_p1.hiding_nonce), &n.hiding.toBytes(.big));
+    try std.testing.expectEqualSlices(u8, &zero, &hr);
+    try std.testing.expectEqualSlices(u8, &zero, &br);
+    try std.testing.expectError(error.InvalidNonce, frost.generateNonces(&n, &sk, &hr, &br));
+    // The refused call leaves no pair behind, not even the previous one.
+    try std.testing.expect(n.hiding.isZero() and n.binding.isZero());
+
+    // One of the two is enough to refuse, and the other is consumed too.
+    hr = hr0;
+    try std.testing.expectError(error.InvalidNonce, frost.generateNonces(&n, &sk, &hr, &br));
+    try std.testing.expectEqualSlices(u8, &zero, &hr);
+    br = br0;
+    try std.testing.expectError(error.InvalidNonce, frost.generateNonces(&n, &sk, &hr, &br));
+    try std.testing.expectEqualSlices(u8, &zero, &br);
+
+    // One set bit anywhere is a value, not "zero".
+    for (0..32) |i| {
+        hr = zero;
+        br = zero;
+        hr[i] = 0x80;
+        br[31 - i] = 0x01;
+        try frost.generateNonces(&n, &sk, &hr, &br);
+        try std.testing.expect(!n.hiding.isZero() and !n.binding.isZero());
+    }
 }

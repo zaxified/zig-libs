@@ -37,7 +37,7 @@ const coefficient_bytes: [32]u8 = .{
 /// Four independent nonce seeds — one hiding + one binding per signer. RFC
 /// 9591 §5.1: these MUST be fresh and independent per signing session;
 /// reusing a pair across two messages leaks the share.
-const nonce_seeds: [4][32]u8 = .{
+var nonce_seeds: [4][32]u8 = .{
     @splat(0x11),
     @splat(0x22),
     @splat(0x33),
@@ -103,7 +103,9 @@ pub fn main() !void {
 
     for (quorum, 0..) |share_idx, k| {
         const share = dealt.shares[share_idx];
-        frost.generateNonces(&nonces[k], &share.signing_share, nonce_seeds[2 * k], nonce_seeds[2 * k + 1]);
+        // Zeroes both seeds and refuses a zero one: a seed that is not drawn
+        // again would give this share the same nonces for another message.
+        try frost.generateNonces(&nonces[k], &share.signing_share, &nonce_seeds[2 * k], &nonce_seeds[2 * k + 1]);
         pairs[k] = frost.round1Commit(&nonces[k]) catch |err| switch (err) {
             // A zero nonce is negligible but not impossible; a signer that
             // hits it retries with fresh randomness rather than shipping a
@@ -152,6 +154,12 @@ pub fn main() !void {
             // signing would let the coordinator pick this signer's part of R.
             error.IncorrectCommitment => {
                 std.debug.print("signer {d}: refusing, the listed commitments are not mine\n", .{share_idx + 1});
+                return;
+            },
+            // `round2Sign` zeroes the pair it is given, refused calls
+            // included: a second signature needs a second round 1.
+            error.InvalidNonce => {
+                std.debug.print("signer {d}: these nonces were already used, run round 1 again\n", .{share_idx + 1});
                 return;
             },
         };

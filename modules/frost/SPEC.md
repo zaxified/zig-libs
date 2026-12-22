@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-08 · mutation 2026-11-25 (150/157, 7 eq) · src 7cf6e292dcd5bc50
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`frost-protocol` at its scale, 1,000), FROST_FUZZ) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`frost-protocol` at its scale, 1,000), FROST_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; reuse of a nonce pair and of its randomness refused, a zero DKG identifier, the 65535-participant overflow and hand-built scalars fixed; 6 LOW noted)
 
 **Performance:** not measured
 
@@ -156,12 +156,14 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `(hiding_nonce, binding_nonce)` pair across two `round2Sign` calls for
   the same participant is a KEY-RECOVERY vulnerability (classic
   Schnorr/ECDSA nonce-reuse linear-algebra attack, generalized to the
-  threshold setting) — RFC 9591 §5.2 states this as a MUST NOT. This
-  module cannot enforce "used exactly once" at the type level (a
-  `SigningNonces` value has no built-in single-use marker); a caller
-  integrating this module is responsible for deleting/never reusing a
-  nonce pair after one `round2Sign` call, exactly as the RFC's own prose
-  requires of the CALLER, not the primitive.
+  threshold setting) — RFC 9591 §5.2 states this as a MUST NOT. Since
+  2026-12-22 both steps consume their secret input: `generateNonces` zeroes
+  the two random buffers and refuses an all-zero one, `round2Sign` zeroes the
+  pair on entry on every path and answers a second call with
+  `error.InvalidNonce` (`musig2.sign` and `musig2.nonceGen` behave the same;
+  frost-core leaves it to the caller). What stays with the caller: a COPY of
+  the pair or of the random bytes, and a random source that repeats itself.
+  A test recovers the signing share from three shares made with such copies.
 - **Identifiable abort / misbehaving participants** (RFC 9591 §5.4):
   FROST provides no robustness — one dishonest signer contributing a bad
   share can only be detected (via `verifySignatureShare`), not tolerated.
@@ -203,8 +205,8 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Dead-stack burns.** `generateNonces`, `round1Commit` and `round2Sign` run their work in a
   `noinline` inner function and burn 32 KiB of the stack after it (the share and both nonces would
   otherwise stay readable there; a nonce next to the published signature share is `lambda_i·sk_i`, the
-  share). For the same reason `round1Commit`/`round2Sign` take `nonces: *const SigningNonces` (as
-  frost-core's `&SigningNonces`) and `signing_share: *const SigningShare`, so no by-value copy of a
+  share). For the same reason `round1Commit`/`round2Sign` take the nonces by pointer (`round2Sign` a mutable one,
+  which it zeroes) and `signing_share: *const SigningShare`, so no by-value copy of a
   secret is made at the call boundary outside any burn. The burn zeroes with volatile vector stores;
   its buffer is 16-aligned so the frame is not realigned.
 - **`verify` guards a canonical `z`.** A hand-built `Signature` (not via `fromBytes`) with `z >= n` would
@@ -326,7 +328,7 @@ Run `scripts/modtest frost` (the dead-stack probe runs in ReleaseFast only; Debu
   identifier, `secretShareCombine` refusing one share and a repeated identifier, `Identifier.fromBytes(0)`
   and `Element.fromPoint(identity)`, `trustedDealerKeygen` below threshold 2, `round2Sign` refusing a
   commitment list that does not carry its own commitments (and a zero nonce reporting
-  `IncorrectCommitment`), the `deinit` wipes.
+  `InvalidNonce`), the `deinit` wipes.
 - **Fuzz:** three harnesses run by testkit's deterministic driver as `FROST_FUZZ` (`src/fuzz_test.zig`,
   `_ONLY` selects by name): `frost-verify` (the published signature with a few octets replaced; `verify`
   never panics), `frost-wire` (decoders reject what is not canonical and re-encode what they accept),
@@ -344,6 +346,21 @@ Run `scripts/modtest frost` (the dead-stack probe runs in ReleaseFast only; Debu
   module only.
 - **Delta mutation 2026-11-25:** 81 mutants over the new `dkg.zig` (all of it) and the `root.zig` functions it touched; 77 killed, 4 equivalent. The first stack probes of the DKG parts found their frames 33-36 KB deep against the 32 KiB burn (residue below the burn after `part3`); fixed 2026-11-26 with a 64 KiB DKG burn, and the three skip-the-burn mutants plus four heap-wipe mutants are killed by the ReleaseFast probes.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`h1`..`h5`, `hdkg`, `computeChallenge`, `nonceGenerate`,
+`generateNonces`, the list operations, `deriveInterpolatingValue`, `computeBindingFactors`, `computeGroupCommitment`,
+`round1Commit`, `round2Sign`, `aggregate`, `aggregateVerified`, `verifySignatureShare`, `verify`,
+`trustedDealerKeygen`, `vssVerify`, `secretShareCombine`, the constructors and accessors of the wire types; in `dkg`
+`part1`, `part2`, `part3`, `verifyProofOfKnowledge` and the packages' `deinit`) was read for `assert` / `unreachable`
+on caller or participant values, unchecked arithmetic, and reuse of nonces. Fixed: `round2Sign` left the nonce pair
+usable and `generateNonces` its random bytes (above); a zero identifier built by hand reached `dkg.part2`, whose share
+for `x = 0` is the participant's secret; `Identifier.scalar`, `SigningShare` / `SignatureShare.scalar` and
+`Signature.zScalar` were `unreachable` for hand-built bytes; `trustedDealerKeygen` overflowed at 65535 participants;
+`dkg.part2` / `part3` trusted the counts of a hand-built secret package. A signing share out of range is reduced
+rather than refused: an error would be a branch on the secret, and `vssVerify` and `verifySignatureShare` already work
+modulo the order. Duplicate, own and missing senders, a zero or cancelling share and an identity element were refused
+before. The remaining `unreachable` follow a check in the same function or a value made there. Tests: `sweep:` in
+`src/kat_test.zig` and `src/dkg_test.zig`.
+
 ## Anchoring
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -355,7 +372,12 @@ Run `scripts/modtest frost` (the dead-stack probe runs in ReleaseFast only; Debu
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregate` accepts another number of shares than commitments** — the signature then fails `verify`; `aggregateVerified` refuses it.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `round2Sign` and `aggregate` do not know the threshold** — fewer than `min_participants` signers produce a signature that fails `verify`. frost-core checks `min_signers` from its key package.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): the commitment list is not checked to be sorted** — RFC 9591 makes it a precondition; signers that got different orders produce shares that do not verify.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): quadratic work in the number of participants** — `deriveInterpolatingValue`, `dkg.checkSenders` and the failure path of `aggregateVerified` compare every pair, `secretShareCombine` too; a caller bounds the list it accepts from a Coordinator.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part2` does not consume the round-1 secret package** — calls with different sender lists evaluate the polynomial at more points; `min_signers` of them are the secret. frost-core takes the package by value. The doc comment asks for `deinit` after `part2`.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part1` does not consume its proof nonce** — the same nonce and constant coefficient under two identifiers give away the coefficient.
 
 ## Roadmap
 

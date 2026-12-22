@@ -312,7 +312,8 @@ pub const dkg = @import("dkg.zig");
 /// makes this function deterministically replayable against a KAT
 /// vector. A real deployment's caller is responsible for sourcing
 /// `random_bytes` from a secure RNG (see `generateNonces` below, which
-/// is the usual two-call entry point built on top of this).
+/// is the usual two-call entry point built on top of this). A plain hash: it
+/// neither checks nor consumes `random_bytes`; `generateNonces` does.
 pub fn nonceGenerate(random_bytes: [32]u8, secret: Scalar) Scalar {
     var preimage: [64]u8 = undefined;
     preimage[0..32].* = random_bytes;
@@ -336,19 +337,53 @@ pub fn nonceGenerate(random_bytes: [32]u8, secret: Scalar) Scalar {
 /// bytes for both, or a predictable value, breaks the scheme exactly as
 /// badly as ECDSA/Schnorr nonce reuse does elsewhere.
 ///
+/// Both are consumed: zeroed on entry, whatever the outcome, and an all-zero
+/// value is `error.InvalidNonce` (`out` is then all zero). The same bytes under
+/// the same share give the same nonce pair, which `round2Sign` cannot
+/// recognise as used; so a buffer passed again without a new draw is refused.
+/// This does not protect against a caller that kept its own copy of the bytes
+/// (or refills the buffers with the same ones), nor against a random source
+/// that repeats itself.
+///
 /// The share by pointer and the nonces into `out` (BREAKING 2026-10-08): by
 /// value both ways, the caller's frame kept the share and this wrapper's frame
 /// the nonces (`stackprobe_test.zig`, direct-region engine).
-pub fn generateNonces(out: *SigningNonces, signing_share: *const SigningShare, hiding_random: [32]u8, binding_random: [32]u8) void {
-    generateNoncesBurned(out, signing_share, hiding_random, binding_random);
+pub fn generateNonces(out: *SigningNonces, signing_share: *const SigningShare, hiding_random: *[32]u8, binding_random: *[32]u8) GenerateNoncesError!void {
+    const result = generateNoncesBurned(out, signing_share, hiding_random, binding_random);
     burnStack();
+    return result;
 }
 
-noinline fn generateNoncesBurned(out: *SigningNonces, signing_share: *const SigningShare, hiding_random: [32]u8, binding_random: [32]u8) void {
+pub const GenerateNoncesError = error{
+    /// `hiding_random` or `binding_random` is all zero: it was never filled,
+    /// or an earlier call consumed it.
+    InvalidNonce,
+};
+
+noinline fn generateNoncesBurned(out: *SigningNonces, signing_share: *const SigningShare, hiding_random: *[32]u8, binding_random: *[32]u8) GenerateNoncesError!void {
+    var hiding = hiding_random.*;
+    defer std.crypto.secureZero(u8, &hiding);
+    var binding = binding_random.*;
+    defer std.crypto.secureZero(u8, &binding);
+    std.crypto.secureZero(u8, hiding_random);
+    std.crypto.secureZero(u8, binding_random);
+    out.* = .{ .hiding = Scalar.zero, .binding = Scalar.zero };
+
+    // Every byte of both is read, then one branch on the verdict. It tells
+    // "used before, or never filled" from "filled", nothing about the bytes.
+    var h: u8 = 0;
+    var b: u8 = 0;
+    for (hiding, binding) |hx, bx| {
+        h |= hx;
+        b |= bx;
+    }
+    const filled = @intFromBool(h != 0) & @intFromBool(b != 0);
+    if (filled == 0) return error.InvalidNonce; // the one ctgrind context of this check
+
     const secret = signing_share.scalar();
     out.* = .{
-        .hiding = nonceGenerate(hiding_random, secret),
-        .binding = nonceGenerate(binding_random, secret),
+        .hiding = nonceGenerate(hiding, secret),
+        .binding = nonceGenerate(binding, secret),
     };
 }
 
@@ -388,10 +423,13 @@ pub const Identifier = struct {
         return id.bytes;
     }
 
-    /// Already validated non-zero-canonical by both constructors, so
-    /// this unwrap cannot fail.
-    pub fn scalar(id: Identifier) Scalar {
-        return Scalar.fromBytes(id.bytes, .big) catch unreachable;
+    /// The scalar. Checks again what both constructors check, for a value
+    /// built by hand: `x = 0` is where the sharing polynomial holds the group
+    /// secret, so a share evaluated for a zero identifier would BE the secret.
+    pub fn scalar(id: Identifier) IdentifierError!Scalar {
+        const s = Scalar.fromBytes(id.bytes, .big) catch return error.InvalidIdentifier;
+        if (s.isZero()) return error.InvalidIdentifier;
+        return s;
     }
 
     /// Byte-order comparator for `sortCommitmentsByIdentifier` — a
@@ -492,10 +530,13 @@ fn ScalarWire(comptime tag: []const u8) type {
             return .{ .bytes = s.toBytes(.big) };
         }
 
-        /// Already validated canonical by `fromBytes`/`fromScalar`, so
-        /// this unwrap cannot fail.
+        /// The scalar, for any 32 bytes: a value built by hand that is not
+        /// canonical (`>= n`) counts as its residue mod n, as it does in the
+        /// base-point multiplications of `vssVerify` and
+        /// `verifySignatureShare`. An error instead would be a branch on the
+        /// secret signing share; the wire gate is `fromBytes`.
         pub fn scalar(self: @This()) Scalar {
-            return Scalar.fromBytes(self.bytes, .big) catch unreachable;
+            return Scalar.fromBytes(reduceOnce(self.bytes), .big) catch unreachable; // canonical: reduceOnce's result is < n
         }
 
         pub fn toBytes(self: @This()) [Ns]u8 {
@@ -510,6 +551,17 @@ fn ScalarWire(comptime tag: []const u8) type {
             std.crypto.secureZero(u8, &self.bytes);
         }
     };
+}
+
+/// `bytes mod n` without a branch: `2^256 < 2n`, so one conditional
+/// subtraction of the group order is enough.
+fn reduceOnce(bytes: [Ns]u8) [Ns]u8 {
+    const v = std.mem.readInt(u256, &bytes, .big);
+    const diff, const borrow = @subWithOverflow(v, Secp256k1.scalar.field_order);
+    const keep = @as(u256, 0) -% borrow; // all ones when v < n
+    var out: [Ns]u8 = undefined;
+    std.mem.writeInt(u256, &out, (v & keep) | (diff & ~keep), .big);
+    return out;
 }
 
 pub const ScalarWireError = error{InvalidScalar};
@@ -534,9 +586,10 @@ pub const SigningNonces = struct {
     hiding: Scalar,
     binding: Scalar,
 
-    /// Zero both secret scalars in place. Idempotent. Call once a
-    /// `SigningNonces` has served its single `round1Commit`/`round2Sign`
-    /// use (RFC 9591 §5.1: a nonce pair MUST NOT be reused).
+    /// Zero both secret scalars in place. Idempotent. `round2Sign` does it to
+    /// its argument (RFC 9591 §5.1: a nonce pair MUST NOT be reused); call
+    /// this on a pair that is never signed with. A COPY is out of reach of
+    /// both: do not duplicate the pair, nor store it to sign later.
     pub fn deinit(self: *SigningNonces) void {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
     }
@@ -610,13 +663,10 @@ pub const Signature = struct {
         return out;
     }
 
-    /// Already validated canonical by `fromBytes`, so this unwrap
-    /// cannot fail on a value obtained that way (may still be `.z` set
-    /// directly via `.{ .r = ..., .z = ... }` by trusted internal code,
-    /// e.g. `aggregate`'s own construction — that path is responsible
-    /// for only ever storing a canonical `z`).
-    pub fn zScalar(sig: Signature) Scalar {
-        return Scalar.fromBytes(sig.z, .big) catch unreachable;
+    /// `z` as a scalar. Checks the range again (`.z` may have been set by
+    /// hand), as `verify` does.
+    pub fn zScalar(sig: Signature) SignatureError!Scalar {
+        return Scalar.fromBytes(sig.z, .big) catch return error.InvalidSignature;
     }
 };
 
@@ -703,6 +753,9 @@ pub const DeriveInterpolatingValueError = error{
     /// Some x-coordinate appears more than once in `participant_list`
     /// (RFC 9591 §4.2's `"invalid parameters"`, case 2).
     DuplicateParticipant,
+    /// An identifier in the list is zero or not canonical (a value built by
+    /// hand: `Identifier`'s constructors refuse both).
+    InvalidIdentifier,
 };
 
 /// RFC 9591 §4.2 `derive_interpolating_value` — the Lagrange coefficient
@@ -749,12 +802,12 @@ pub fn deriveInterpolatingValue(participant_list: []const Identifier, x_i: Ident
     // numerator = prod x_j; denominator = prod (x_j - x_i), over j != i.
     // (Equivalently prod (0 - x_j)/(x_i - x_j): both signs flip, so the
     // quotient is identical — this is the RFC's own pseudocode form.)
-    const xi = x_i.scalar();
+    const xi = try x_i.scalar();
     var numerator = Scalar.one;
     var denominator = Scalar.one;
     for (participant_list) |x_j| {
         if (std.mem.eql(u8, &x_j.bytes, &x_i.bytes)) continue;
-        const xj = x_j.scalar();
+        const xj = try x_j.scalar();
         numerator = numerator.mul(xj);
         denominator = denominator.mul(xj.sub(xi));
     }
@@ -908,8 +961,8 @@ pub fn round1Commit(nonces: *const SigningNonces) Round1CommitError!NonceCommitm
 
 noinline fn round1CommitBurned(nonces_ptr: *const SigningNonces) Round1CommitError!NonceCommitmentPair {
     const nonces = nonces_ptr.*;
-    // Local copy zeroed on every exit path (RFC 9591 §5.1: a nonce pair
-    // MUST NOT be reused; the caller's own copy is its own to erase).
+    // Local copy zeroed on every exit path. The caller's pair stays: it still
+    // has to sign (`round2Sign` consumes it).
     var n = nonces;
     defer n.deinit();
 
@@ -939,6 +992,9 @@ pub const Round2SignError = error{
     /// a commitment the signer never made would let the Coordinator choose
     /// this signer's part of `R`.
     IncorrectCommitment,
+    /// A nonce of `nonces` is zero: an earlier `round2Sign` consumed the pair
+    /// (or it was never generated). Run round 1 again.
+    InvalidNonce,
 };
 
 /// RFC 9591 §5.2 `sign` — a single participant's round-2 signature
@@ -979,13 +1035,21 @@ pub const Round2SignError = error{
 /// `computeChallenge`/`h2` for this ciphersuite (see the module doc
 /// comment's "what the vectors do NOT cover" note).
 ///
+/// `nonces` is consumed: zeroed on entry, whatever the outcome, so a second
+/// call with the same pair is `error.InvalidNonce`, never a second signature
+/// share. Two shares under one pair for different messages or commitment
+/// lists are linear equations in the pair and the signing share; three of
+/// them give away the signing share. A failed call consumes the pair too, and
+/// the signer runs round 1 again. (`musig2.sign` does the same; frost-core
+/// leaves it to the caller.) A copy the caller kept is out of reach.
+///
 /// `nonces` by pointer, for the reason given at `round1Commit`.
 pub fn round2Sign(
     allocator: std.mem.Allocator,
     identifier: Identifier,
     signing_share: *const SigningShare,
     group_public_key: GroupPublicKey,
-    nonces: *const SigningNonces,
+    nonces: *SigningNonces,
     msg: []const u8,
     commitment_list: []const SigningCommitments,
 ) Round2SignError!SignatureShare {
@@ -999,15 +1063,15 @@ noinline fn round2SignBurned(
     identifier: Identifier,
     signing_share: *const SigningShare,
     group_public_key: GroupPublicKey,
-    nonces_ptr: *const SigningNonces,
+    nonces_ptr: *SigningNonces,
     msg: []const u8,
     commitment_list: []const SigningCommitments,
 ) Round2SignError!SignatureShare {
-    const nonces = nonces_ptr.*;
-    // Local copies zeroed on every exit path — see `SigningNonces`/
-    // `SigningShare`'s doc comments; the caller's own copies are its own
-    // to erase.
-    var n = nonces;
+    // Consume the caller's pair before anything can fail: a failed attempt
+    // must not leave nonces that a retry over other inputs would sign with.
+    // The local copies are zeroed on every exit path.
+    var n = nonces_ptr.*;
+    nonces_ptr.deinit();
     defer n.deinit();
     var sk_i = signing_share.*;
     defer sk_i.deinit();
@@ -1018,7 +1082,7 @@ noinline fn round2SignBurned(
     const own = for (commitment_list) |entry| {
         if (std.mem.eql(u8, &entry.identifier.bytes, &identifier.bytes)) break entry;
     } else return error.InvalidCommitmentList;
-    const mine = round1CommitBurned(&n) catch return error.IncorrectCommitment;
+    const mine = try round1CommitBurned(&n);
     if (!std.mem.eql(u8, &mine.hiding.bytes, &own.hiding.bytes) or
         !std.mem.eql(u8, &mine.binding.bytes, &own.binding.bytes))
         return error.IncorrectCommitment;
@@ -1092,8 +1156,6 @@ pub fn aggregate(
     var z = Scalar.zero;
     for (sig_shares) |share| z = z.add(share.scalar());
 
-    // Scalar.toBytes is always canonical, satisfying Signature's
-    // trusted-internal-construction contract on .z (see zScalar's doc).
     return .{ .r = group_commitment, .z = z.toBytes(.big) };
 }
 
@@ -1368,15 +1430,14 @@ pub fn trustedDealerKeygen(
         for (shares) |*s| s.deinit();
         allocator.free(shares);
     }
-    var i: u16 = 1;
-    while (i <= max_participants) : (i += 1) {
-        const id = Identifier.fromU16(i) catch unreachable; // i >= 1
-        const x = id.scalar();
+    for (shares, 1..) |*share, i| { // up to 65535, so `i` is not a u16 counter
+        const id = Identifier.fromU16(@intCast(i)) catch unreachable; // 1..max_participants
+        const x = id.scalar() catch unreachable;
         var acc = Scalar.zero;
         var j: usize = coefficients.len;
         while (j > 0) : (j -= 1) acc = acc.mul(x).add(coefficients[j - 1]);
         const y = acc.mul(x).add(secret_key); // constant term last
-        shares[i - 1] = .{ .identifier = id, .signing_share = SigningShare.fromScalar(y) };
+        share.* = .{ .identifier = id, .signing_share = SigningShare.fromScalar(y) };
     }
 
     // Appendix C.2 vss_commit: one base-point commitment per
@@ -1418,7 +1479,8 @@ pub const VssVerifyError = error{
 /// A participant calls it on the share the dealer sent it (from
 /// `trustedDealerKeygen` or any other Feldman dealer) with the broadcast
 /// `vss_commitment`. `false` on any mismatch, a malformed commitment element, a
-/// zero share (the identity is never a valid verifying share) or a sum that
+/// zero share (the identity is never a valid verifying share), an identifier
+/// that is zero or not canonical, or a sum that
 /// is the identity; only an empty `vss_commitment` is an error. Takes the
 /// share by pointer (no extra copy of the secret). The secret share only
 /// enters `Secp256k1.combMulBase` (constant time, as in `verifySignatureShare`
@@ -1427,7 +1489,7 @@ pub const VssVerifyError = error{
 /// evaluated by Horner's rule, equal to the RFC's sum of `C_j * i^j`.
 pub fn vssVerify(share: *const ParticipantShare, vss_commitment: []const Element) VssVerifyError!bool {
     if (vss_commitment.len == 0) return error.InvalidParameters;
-    const x_bytes = share.identifier.scalar().toBytes(.big);
+    const x_bytes = (share.identifier.scalar() catch return false).toBytes(.big);
     var j: usize = vss_commitment.len - 1;
     var acc = vss_commitment[j].point() catch return false;
     while (j > 0) : (j -= 1) {
@@ -1500,12 +1562,12 @@ pub fn secretShareCombine(shares: []const ParticipantShare) SecretShareCombineEr
     // on PUBLIC identifiers.
     var f_zero = Scalar.zero;
     for (shares) |share_i| {
-        const xi = share_i.identifier.scalar();
+        const xi = share_i.identifier.scalar() catch return error.InvalidParameters;
         var numerator = Scalar.one;
         var denominator = Scalar.one;
         for (shares) |share_j| {
             if (std.mem.eql(u8, &share_j.identifier.bytes, &share_i.identifier.bytes)) continue;
-            const xj = share_j.identifier.scalar();
+            const xj = share_j.identifier.scalar() catch return error.InvalidParameters;
             numerator = numerator.mul(xj);
             denominator = denominator.mul(xj.sub(xi));
         }
