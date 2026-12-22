@@ -138,7 +138,7 @@ pub const Client = struct {
         if (opts.body_chunk < min_body_chunk) return error.BodyChunkTooSmall;
         const rbuf = try gpa.alloc(u8, opts.read_buffer_size);
         errdefer gpa.free(rbuf);
-        const bbuf = try gpa.alloc(u8, opts.body_chunk * 4);
+        const bbuf = try gpa.alloc(u8, opts.body_chunk *| 4);
         errdefer gpa.free(bbuf);
         return .{
             .gpa = gpa,
@@ -1102,4 +1102,11 @@ test "a body whose every chunk doubles to exactly half the buffer is flushed bef
     try c.sendEnvelope(.{ .from = "a@example.com", .to = &.{"b@example.net"}, .body = body });
     try testing.expectEqual(@as(usize, 8192), srv.messages.items[0].len);
     try testing.expect(std.mem.startsWith(u8, srv.messages.items[0], "\r\n\r\n\r\n"));
+}
+
+test "sweep: a body_chunk of maxInt(usize) is an allocation failure, not a multiplication overflow" {
+    const gpa = testing.allocator;
+    var srv = FakeServer.init(gpa, &.{});
+    defer srv.deinit();
+    try testing.expectError(error.OutOfMemory, Client.init(gpa, srv.transport(), .{ .body_chunk = std.math.maxInt(usize) }));
 }

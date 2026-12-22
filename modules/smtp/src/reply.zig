@@ -249,10 +249,10 @@ pub const Parser = struct {
             const nl = std.mem.findScalar(u8, buf, '\n') orelse {
                 // No terminator yet. A CR at the very end may still become
                 // CRLF, so only bound the wait here.
-                if (buf.len > self.limits.max_line + 1) return error.ReplyLineTooLong;
+                if (buf.len > self.limits.max_line +| 1) return error.ReplyLineTooLong;
                 return null;
             };
-            if (nl > self.limits.max_line + 1) return error.ReplyLineTooLong;
+            if (nl > self.limits.max_line +| 1) return error.ReplyLineTooLong;
 
             var line = buf[0..nl];
             if (line.len != 0 and line[line.len - 1] == '\r') {
@@ -842,4 +842,15 @@ test "the consumed prefix is released as replies are drained; isPositive spans 2
     try testing.expect(!mk.r(450).isPositive() and !mk.r(550).isPositive());
     // RFC 3463: a subject and a detail of up to three digits each
     try testing.expect(parseEnhanced("2.123.456 ok", 250) != null);
+}
+
+test "sweep: a max_line of maxInt(usize) (no limit) does not overflow the line check" {
+    var p: Parser = .init(testing.allocator, .{ .max_line = std.math.maxInt(usize) }, .{});
+    defer p.deinit();
+    try p.feed("250 ok\r\n");
+    const r = (try p.next()).?;
+    try testing.expectEqual(@as(u16, 250), r.code);
+    // an unterminated line is just incomplete, not a trap
+    try p.feed("250 par");
+    try testing.expect((try p.next()) == null);
 }
