@@ -1969,3 +1969,34 @@ test "Proof.fromBytes refuses a zero m^ and a zero c, as it does a zero e^/r1^/r
         try testing.expectError(error.InvalidProofEncoding, Proof.fromBytes(testing.allocator, bad));
     }
 }
+
+/// `cs.Sha256` with the generators and the domain chosen so that
+/// `B = P1 + domain * Q_1` is the identity (`Q_1 = P1`, `domain = -1`) when
+/// `degenerate`: an outcome hash-to-curve reaches with probability about 2^-255.
+fn IdentityB(comptime degenerate: bool) type {
+    return struct {
+        const Real = cs.Sha256;
+        pub const h2s_dst = Real.h2s_dst;
+        pub const P1 = Real.P1;
+        pub const messagesToScalars = Real.messagesToScalars;
+        pub const hashToScalar = Real.hashToScalar;
+        pub fn createGenerators(allocator: std.mem.Allocator, count: usize) std.mem.Allocator.Error![]G1.Affine {
+            const g = try Real.createGenerators(allocator, count);
+            if (degenerate) g[0] = P1;
+            return g;
+        }
+        pub fn calculateDomain(allocator: std.mem.Allocator, pk_bytes: [G2.compressed_bytes]u8, q1: G1.Affine, h_points: []const G1.Affine, header: []const u8) std.mem.Allocator.Error!Fr {
+            if (degenerate) return Fr.zero.sub(Fr.one);
+            return Real.calculateDomain(allocator, pk_bytes, q1, h_points, header);
+        }
+    };
+}
+
+test "sign refuses an identity A instead of encoding it (the mutant that lets it through, 2026-12-22)" {
+    const kp = try testKeyPair();
+    // Control: the same wiring with the real generators and domain signs.
+    const ok = try Scheme(IdentityB(false)).sign(testing.allocator, &kp.sk, kp.pk, "", &.{});
+    _ = try Signature.fromBytes(ok);
+    // B is the identity, so is A = (SK + e)^-1 B: no signature can carry it.
+    try testing.expectError(error.InvalidSignatureEncoding, Scheme(IdentityB(true)).sign(testing.allocator, &kp.sk, kp.pk, "", &.{}));
+}

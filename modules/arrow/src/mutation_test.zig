@@ -7,6 +7,8 @@
 
 const std = @import("std");
 const testkit = @import("testkit");
+const df = @import("dataframe");
+const lz4 = @import("lz4");
 const fb = @import("fb.zig");
 const ipc = @import("ipc.zig");
 const schema = @import("schema.zig");
@@ -140,4 +142,73 @@ test "mutation 2026-11-25: the rows of many batches saturate, so a huge max_rows
     const bytes = try st.hand(gpa, &fields, &.{ batch, batch, batch });
     defer gpa.free(bytes);
     try testing.expectError(error.LimitExceeded, stream.readStream(a, bytes, .{ .max_rows = huge, .max_cells = std.math.maxInt(u64) }));
+}
+
+// ── the four mutants of 2026-11-17 that "needed" more than 2 GiB of memory ───────────────
+// A slice whose length is far past the memory behind it is fine as long as the code under
+// test refuses it before it reads a byte: the checks below all come first.
+
+test "mutation 2026-12-22: a builder buffer at 2^31 bytes is not grown past the u32 offsets: the allocator is not asked" {
+    var real: [8]u8 = @splat(0);
+    const fake = @as([*]u8, &real)[0 .. 1 << 31];
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var b: fb.Builder = .{ .gpa = fa.allocator(), .buf = fake, .head = 0 };
+    // `prep` pads 3 octets to align the string: `ensure` would need (2^31 + 3) * 2 > 2^32 - 1.
+    try testing.expectError(error.OutOfMemory, b.createString("x"));
+    try testing.expect(!fa.has_induced_failure);
+}
+
+test "mutation 2026-12-22: a categorical dictionary of 2^31 + 1 entries is Unsupported (int32 indices), before one entry is read" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    var real = [_]usize{ 0, 0 };
+    const fake = @as([*]const usize, &real)[0 .. (1 << 31) + 2];
+    const cols = [_]df.Column{.{ .name = "c", .type = .categorical }};
+    const data = [_]df.ColumnData{.{ .categorical = .{ .codes = .{ .values = &.{0} }, .dict = .{ .offsets = fake, .bytes = "" } } }};
+    try testing.expectError(error.Unsupported, stream.writeStream(testing.allocator, .{ .columns = &cols, .data = &data, .len = 1 }, .{}));
+}
+
+test "mutation 2026-12-22: one Utf8 cell of 2^31 bytes is Unsupported with 32-bit offsets, before the bytes are read" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    var real = [_]u8{0};
+    const fake = @as([*]const u8, &real)[0 .. 1 << 31];
+    const cols = [_]df.Column{.{ .name = "t", .type = .text }};
+    const data = [_]df.ColumnData{.{ .text = .{ .offsets = &.{ 0, 1 << 31 }, .bytes = fake } }};
+    // `large_from` past the cell keeps the column Utf8 (32-bit offsets) instead of LargeUtf8.
+    try testing.expectError(error.Unsupported, stream.writeStream(testing.allocator, .{ .columns = &cols, .data = &data, .len = 1 }, .{ .large_from = 1 << 40 }));
+}
+
+test "mutation 2026-12-22: an LZ4 buffer of more than 256 MiB reads: the reader's own limit, not the lz4 default, bounds it" {
+    // One Binary cell of 256 MiB + 4 KiB of zeros, an LZ4 frame of about a megabyte.
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const n: usize = (256 << 20) + 4096;
+    const prefixed = blk: {
+        const zeros = try gpa.alloc(u8, n);
+        defer gpa.free(zeros);
+        @memset(zeros, 0);
+        const bound = lz4.compressBound(n, .{});
+        const frame = try gpa.alloc(u8, 8 + bound);
+        errdefer gpa.free(frame);
+        const used = try lz4.compressInto(zeros, frame[8..], .{});
+        std.mem.writeInt(i64, frame[0..8], @intCast(n), .little);
+        break :blk try gpa.realloc(frame, 8 + used);
+    };
+    defer gpa.free(prefixed);
+    var offs: [16]u8 = undefined;
+    std.mem.writeInt(i64, offs[0..8], -1, .little); // stored raw
+    std.mem.writeInt(i32, offs[8..12], 0, .little);
+    std.mem.writeInt(i32, offs[12..16], @intCast(n), .little);
+    const fields = [_]schema.Field{.{ .name = "b", .type = .binary }};
+    const bytes = try st.hand(gpa, &fields, &.{.{
+        .length = 1,
+        .nodes = &.{.{ .length = 1, .null_count = 0 }},
+        .bufs = &.{ "", &offs, prefixed },
+        .codec = .lz4_frame,
+    }});
+    defer gpa.free(bytes);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const f = try stream.readStream(arena_state.allocator(), bytes, .{});
+    try testing.expectEqual(@as(usize, 1), f.len);
+    try testing.expectEqual(n, f.data[0].text.bytes.len);
 }

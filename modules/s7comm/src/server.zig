@@ -1145,6 +1145,9 @@ test "read SZL 0x0424 reflects the configured and the stopped state" {
     const block = try userdata.DataBlock.decode(pdu.data);
     const resp = try userdata.SzlResponse.decode(block.payload);
     try testing.expectEqual(userdata.CpuStatus.run, userdata.cpuStatusFrom(resp).?);
+    // The record starts as the one a real CPU sent while running (the capture
+    // in client.zig, "the CPU status comes out of SZL 0x0424": `51 44 ff 08 ...`).
+    try testing.expectEqualSlices(u8, &.{ 0x51, 0x44, 0xFF }, resp.record(0).?[0..3]);
 
     r.stopped = true;
     const rep2 = (try r.handle(szl, &out)).?;
