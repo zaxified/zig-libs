@@ -369,8 +369,8 @@ noinline fn generateNoncesBurned(out: *SigningNonces, signing_share: *const Sign
     std.crypto.secureZero(u8, binding_random);
     out.* = .{ .hiding = Scalar.zero, .binding = Scalar.zero };
 
-    // Every byte of both is read, then one branch on the verdict. It tells
-    // "used before, or never filled" from "filled", nothing about the bytes.
+    // Every byte of both is read, then the verdict. It tells "used before, or
+    // never filled" from "filled", nothing else about the bytes.
     var h: u8 = 0;
     var b: u8 = 0;
     for (hiding, binding) |hx, bx| {
@@ -378,7 +378,7 @@ noinline fn generateNoncesBurned(out: *SigningNonces, signing_share: *const Sign
         b |= bx;
     }
     const filled = @intFromBool(h != 0) & @intFromBool(b != 0);
-    if (filled == 0) return error.InvalidNonce; // the one ctgrind context of this check
+    if (filled == 0) return error.InvalidNonce; // ctgrind: one context per buffer, both here
 
     const secret = signing_share.scalar();
     out.* = .{

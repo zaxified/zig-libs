@@ -491,6 +491,7 @@ test "sweep: chain refuses a range past w - 1 and leaves the value alone" {
     var whole = start;
     var a: xmss.Adrs = .{};
     try xmss.chain(&whole, 0, 15, &pub_seed, &a);
+    try std.testing.expect(!std.mem.eql(u8, &start, &whole));
     for (0..16) |k| {
         var x = start;
         var b: xmss.Adrs = .{};

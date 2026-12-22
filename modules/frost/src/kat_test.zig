@@ -1275,6 +1275,10 @@ test "sweep: a hand-built identifier that is zero or not canonical is an error e
         try std.testing.expectError(error.InvalidParameters, frost.secretShareCombine(&.{ good, wrong }));
         try std.testing.expectError(error.InvalidParameters, frost.secretShareCombine(&.{ wrong, good }));
         try std.testing.expect(!try frost.vssVerify(&wrong, &.{ elementFromHex(v.group.public_key), elementFromHex(v.group.public_key) }));
+        // A constant polynomial has the same value at every x, so only the identifier check can say no here.
+        const shares = try vectorVerifyingShares();
+        try std.testing.expect(try frost.vssVerify(&good, &.{shares[0]}));
+        try std.testing.expect(!try frost.vssVerify(&wrong, &.{shares[0]}));
     }
 }
 
