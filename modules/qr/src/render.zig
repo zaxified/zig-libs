@@ -43,8 +43,9 @@ pub const SvgOptions = struct {
 /// on the way out, so a title taken from a request body cannot close the element
 /// and continue as markup.
 pub fn writeSvg(w: *std.Io.Writer, m: *const Matrix, opts: SvgOptions) std.Io.Writer.Error!void {
-    const n: u32 = @as(u32, m.size) + 2 * @as(u32, opts.quiet);
-    const px = n * opts.scale;
+    const side = sideOf(m);
+    const n: u32 = @as(u32, side) + 2 * @as(u32, opts.quiet);
+    const px = @as(u64, n) * opts.scale;
 
     try w.print(
         \\<svg xmlns="http://www.w3.org/2000/svg" width="{d}" height="{d}" viewBox="0 0 {d} {d}" shape-rendering="crispEdges">
@@ -66,15 +67,15 @@ pub fn writeSvg(w: *std.Io.Writer, m: *const Matrix, opts: SvgOptions) std.Io.Wr
     try writeEscaped(w, opts.dark);
     try w.writeAll("\" d=\"");
     var y: u16 = 0;
-    while (y < m.size) : (y += 1) {
+    while (y < side) : (y += 1) {
         var x: u16 = 0;
-        while (x < m.size) {
+        while (x < side) {
             if (!m.isDark(x, y)) {
                 x += 1;
                 continue;
             }
             const start = x;
-            while (x < m.size and m.isDark(x, y)) x += 1;
+            while (x < side and m.isDark(x, y)) x += 1;
             const run = x - start;
             try w.print("M{d} {d}h{d}v1h-{d}z", .{
                 start + opts.quiet, y + opts.quiet, run, run,
@@ -98,7 +99,7 @@ pub const TerminalOptions = struct {
 /// the symbol comes out square in a normal font and stays scannable off the
 /// screen. Output is UTF-8 and needs a font with U+2580/U+2584/U+2588.
 pub fn writeTerminal(w: *std.Io.Writer, m: *const Matrix, opts: TerminalOptions) std.Io.Writer.Error!void {
-    const n: u32 = @as(u32, m.size) + 2 * @as(u32, opts.quiet);
+    const n: u32 = @as(u32, sideOf(m)) + 2 * @as(u32, opts.quiet);
     var y: u32 = 0;
     while (y < n) : (y += 2) {
         var x: u32 = 0;
@@ -116,10 +117,16 @@ pub fn writeTerminal(w: *std.Io.Writer, m: *const Matrix, opts: TerminalOptions)
 /// True when this cell should carry a glyph rather than bare background.
 fn inked(m: *const Matrix, x: u32, y: u32, opts: TerminalOptions) bool {
     const q: u32 = opts.quiet;
-    const size: u32 = m.size;
+    const size: u32 = sideOf(m);
     const dark = x >= q and y >= q and x < size + q and y < size + q and
         m.isDark(@intCast(x - q), @intCast(y - q));
     return dark != opts.dark_background;
+}
+
+/// The side to draw: a hand-built `size` above any symbol's draws nothing but
+/// the quiet zone.
+fn sideOf(m: *const Matrix) u16 {
+    return if (m.size > root.max_size) 0 else m.size;
 }
 
 fn writeEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {

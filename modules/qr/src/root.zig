@@ -188,17 +188,21 @@ pub const Matrix = struct {
     mask: u3 = 0,
     bits: [(max_size * max_size + 7) / 8]u8 = undefined,
 
+    /// False for a module outside the side, and for one a hand-built `size` above
+    /// `max_size` would put past the end of `bits`.
     pub fn isDark(self: *const Matrix, x: u16, y: u16) bool {
         const i = @as(usize, y) * self.size + x;
+        if (x >= self.size or y >= self.size or i >= @as(usize, max_size) * max_size) return false;
         return (self.bits[i >> 3] >> @intCast(i & 7)) & 1 != 0;
     }
 
     /// Set one module. Public because a decoder's caller has to be able to
     /// BUILD a matrix — a scanner reads modules off an image and hands the grid
     /// to `decode`, and with this private that path does not compile at all.
-    /// Encoding never needs it.
+    /// Encoding never needs it. A module `isDark` would not read is not written.
     pub fn setDark(self: *Matrix, x: u16, y: u16, dark: bool) void {
         const i = @as(usize, y) * self.size + x;
+        if (x >= self.size or y >= self.size or i >= @as(usize, max_size) * max_size) return;
         const m = @as(u8, 1) << @intCast(i & 7);
         if (dark) self.bits[i >> 3] |= m else self.bits[i >> 3] &= ~m;
     }
@@ -277,7 +281,7 @@ const max_sequence = 16;
 
 fn symbolsNeeded(len: usize, chunk: usize) usize {
     if (len == 0) return 1;
-    return (len + chunk - 1) / chunk;
+    return len / chunk + @intFromBool(len % chunk != 0);
 }
 
 /// Longest chunk, in characters, that still fits once the structured-append
@@ -356,7 +360,7 @@ fn encodeOne(out: *Matrix, text: []const u8, opts: Options, seq: ?Sequence) Erro
         break :blk v;
     } else if (opts.version) |v| blk: {
         if (v < 1 or v > 40) return Error.BadVersion;
-        if (extra + dataBits(mode, text.len, v) > dataCapacityBits(v, opts.ecc)) return Error.TooLong;
+        if (extra +| dataBits(mode, text.len, v) > dataCapacityBits(v, opts.ecc)) return Error.TooLong;
         break :blk v;
     } else pickVersion(mode, text.len, opts.ecc, extra) orelse return Error.TooLong;
 
@@ -479,7 +483,8 @@ fn sideFor(version: u6) u16 {
 /// `testdata/decode_vectors.bin` now covers all 40 versions on the decode side;
 /// the encode side above still rests on 10.
 pub fn alignmentCentres(version: u6, out: *[7]u16) []const u16 {
-    if (version == 1) return out[0..0];
+    // no pattern at version 1, and no symbol outside 1..40
+    if (version <= 1 or version > 40) return out[0..0];
     if (version == 32) {
         out[0..6].* = .{ 6, 34, 60, 86, 112, 138 };
         return out[0..6];
@@ -642,25 +647,27 @@ fn countBits(mode: Mode, version: u6) u5 {
 
 fn dataBits(mode: Mode, len: usize, version: u6) usize {
     const header = 4 + @as(usize, countBits(mode, version));
-    return header + switch (mode) {
+    // Saturating: a `usize` of 32 bits wraps at a text of 512 MB, and a wrapped
+    // count would pick a small version and write the whole text into it.
+    return header +| switch (mode) {
         // 3 digits per 10 bits, remainder 2 digits in 7 or 1 digit in 4
-        .numeric => (len / 3) * 10 + switch (len % 3) {
+        .numeric => (len / 3) *| 10 +| switch (len % 3) {
             0 => @as(usize, 0),
             1 => 4,
             else => 7,
         },
         // 2 characters per 11 bits, a trailing single in 6
-        .alphanumeric => (len / 2) * 11 + (len % 2) * 6,
-        .byte => len * 8,
+        .alphanumeric => (len / 2) *| 11 +| (len % 2) * 6,
+        .byte => len *| 8,
         // `len` is bytes (two per character), 13 bits per character.
-        .kanji => (len / 2) * 13,
+        .kanji => (len / 2) *| 13,
     };
 }
 
 fn pickVersion(mode: Mode, len: usize, ecc: Ecc, extra_bits: usize) ?u6 {
     var v: u6 = 1;
     while (v <= 40) : (v += 1) {
-        if (extra_bits + dataBits(mode, len, v) <= dataCapacityBits(v, ecc)) return v;
+        if (extra_bits +| dataBits(mode, len, v) <= dataCapacityBits(v, ecc)) return v;
     }
     return null;
 }
@@ -1373,7 +1380,9 @@ pub fn decodePart(m: *const Matrix, out: []u8) DecodeError!Part {
 /// codewords (0 = a copy is exactly valid; the BCH(15,5) code corrects up to 3).
 /// A reader can use it as a referee between candidate grids, because the
 /// format field is fixed by the standard up to which of 32 values it holds.
+/// 16 for a `size` no symbol has.
 pub fn formatDistance(m: *const Matrix) u5 {
+    if (m.size < 21 or m.size > max_size) return 16;
     return nearestFormat(m).dist;
 }
 
@@ -4010,4 +4019,72 @@ test "delta mutation 2026-12-11: equidistant copies keep the first (primary) cop
     const got = readFormatInfo(&m).?;
     try std.testing.expectEqual(f.ecc, got.ecc);
     try std.testing.expectEqual(f.mask, got.mask);
+}
+
+test "sweep: a version no symbol has gets no alignment centres" {
+    var buf: [7]u16 = undefined;
+    for ([_]u6{ 0, 1, 41, 42, 63 }) |v| try std.testing.expectEqual(@as(usize, 0), alignmentCentres(v, &buf).len);
+}
+
+test "sweep: a matrix built by hand is not an index into memory" {
+    var m: Matrix = .{ .size = 21 };
+    @memset(&m.bits, 0xff);
+    // past the side: not a module of the next row
+    try std.testing.expect(!m.isDark(21, 0));
+    try std.testing.expect(!m.isDark(0, 21));
+    try std.testing.expect(!m.isDark(65535, 65535));
+    m.setDark(21, 0, false);
+    try std.testing.expect(m.isDark(0, 1));
+    m.setDark(65535, 65535, false);
+    // under the last row: the bit behind the side is left alone
+    m.setDark(0, 21, false);
+    try std.testing.expectEqual(@as(u8, 0xff), m.bits[21 * 21 / 8]);
+    // a size whose side passes the array of bits
+    m.size = 65535;
+    try std.testing.expect(!m.isDark(0, 65534));
+    m.setDark(0, 65534, true);
+    // no symbol, no format information
+    for ([_]u16{ 0, 14, 20, 178, 65535 }) |size| {
+        m.size = size;
+        try std.testing.expectEqual(@as(u5, 16), formatDistance(&m));
+    }
+}
+
+test "sweep: rendering a matrix of an impossible size or at any scale stays in bounds" {
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var m: Matrix = .{ .size = 65535 };
+    @memset(&m.bits, 0);
+    try writeSvg(&w, &m, .{});
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "viewBox=\"0 0 8 8\"") != null);
+    w = .fixed(&buf);
+    try writeTerminal(&w, &m, .{ .quiet = 0 });
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+    w = .fixed(&buf);
+    m.size = 0;
+    try writeSvg(&w, &m, .{ .scale = std.math.maxInt(u32), .quiet = 1 });
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "width=\"8589934590\"") != null);
+    // the largest symbol's side is still drawn
+    w = .fixed(&buf);
+    m.size = max_size;
+    try writeSvg(&w, &m, .{ .light = null });
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "viewBox=\"0 0 185 185\"") != null);
+    // an impossible side draws none of the bits, in the quiet zone either
+    w = .fixed(&buf);
+    @memset(&m.bits, 0xff);
+    m.size = 65535;
+    try writeTerminal(&w, &m, .{ .quiet = 1, .dark_background = false });
+    try std.testing.expectEqualStrings("  \n", w.buffered());
+}
+
+test "sweep: the bit count of an absurdly long text saturates instead of wrapping" {
+    const big = std.math.maxInt(usize);
+    for ([_]Mode{ .numeric, .alphanumeric, .byte, .kanji }) |mode| {
+        try std.testing.expectEqual(big, dataBits(mode, big, 40));
+    }
+    // eight bits a byte: past the range by multiplication, not only by the header
+    try std.testing.expectEqual(big, dataBits(.byte, big / 8 + 1, 40));
+    try std.testing.expectEqual(@as(?u6, null), pickVersion(.byte, big, .low, 4));
+    try std.testing.expectEqual(@as(usize, 1), symbolsNeeded(1, big));
+    try std.testing.expectEqual(@as(usize, 2), symbolsNeeded(big, big - 1));
 }

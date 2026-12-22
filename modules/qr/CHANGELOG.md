@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Behaviour change** (only for values that indexed out of bounds or overflowed before):
+  `alignmentCentres` returns no centres for a version outside 1–40 (41–63 wrote past the caller's array);
+  `Matrix.isDark` is false and `setDark` does nothing outside the side; `formatDistance` is 16 for a `size` no
+  symbol has; `writeSvg` and `writeTerminal` draw a `size` above `max_size` as empty, and a large `scale` no
+  longer overflows the `width` attribute; on 32-bit targets a text of 512 MB or more is `TooLong`.
 - **2026-12-11** — **ADDITIVE:** `formatDistance(m)` — the Hamming distance from the sampled format information (either copy) to the nearest of the 32 valid codewords; `readFormatInfo` now shares it. For readers that referee candidate grids (`qrscan`).
 
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.
