@@ -962,14 +962,14 @@ spake2plus	ReleaseFast	verifierfinish	1	6	277c47794bc94e5e	dbdff43379a90cf5
 # context is on a value the proof publishes or on "is this random scalar 0".
 bbs	ReleaseFast	sign	1	3	9a30e1dce992f958	0929643a5972b8ba
 bbs	ReleaseFast	proofgen	1	15	9a30e1dce992f958	464ac571cf1943c2
-coconut	ReleaseFast	authority_sign	1	2	03ce935337b645ec	3492f1201b641f09
-coconut	ReleaseFast	user_issue	1	17	01094de468b4fd8b	af24664cb307a403
+coconut	ReleaseFast	authority_sign	1	2	c561ba80f57adbde	3492f1201b641f09
+coconut	ReleaseFast	user_issue	1	17	4c78f60de0bdc28f	af24664cb307a403
 # Count 27 -> 26 on 2026-10-09 (dead-stack sweep: proveCredential's body runs one
 # frame down under `burn.run`, `Entropy.scalar` writes in place). --stacks diff vs
 # the base: every context is the same site renamed (proveCredentialFrom ->
 # proveBody < run@burn.zig) except the Fr.fromBytes rejection-sampler context
 # reached from Entropy.scalar, 5 -> 4 distinct chains. No new site.
-coconut	ReleaseFast	user_show	1	26	03ce935337b645ec	286e5ea12d924b29
+coconut	ReleaseFast	user_show	1	26	c561ba80f57adbde	286e5ea12d924b29
 # coconut blind issuance (2026-11-21): three targets over blind.zig (paper section 4.3), read
 # context by context from a --stacks run.
 # blind_prepare 45 = user's private attributes + every random draw (o, k_i, witnesses) tainted:
@@ -981,13 +981,20 @@ coconut	ReleaseFast	user_show	1	26	03ce935337b645ec	286e5ea12d924b29
 #   (1), the challenge transcript's points (7), all published or recomputed by the authority from
 #   the published proof, and the harness's own output encoding (2). No context reads a private
 #   attribute, `o`, a `k_i` or a witness other than through those verdicts and published points.
+#   2026-12-22: 42 native, 48 portable, one more than before, read context by context on the native
+#   binary. The witnesses of public attributes are no longer drawn (their response is fixed at
+#   -c*m), so the wm loop runs over the 2 private attributes and is two call sites, as the k and
+#   wk loops are: 8 Fr.fromBytes verdicts on raw draws (o 1, wr 1, k 2, wk 2, wm 2). That the old
+#   row had 7 is derived from the text above and the total, not measured again. The verdict only
+#   says that a draw was below r; a refused draw is thrown away. The other 34 are the kinds above.
+#   The harness prints rm and the challenge, hence the new output digest.
 # blind_sign 4 = authority key share tainted: `toAffine` identity verdicts of the two output
 #   points (blindSignBody's a, b) + the harness's encoding of them (2). The proof check runs
 #   before the share is read.
 # unblind 2 = ElGamal secret d tainted: `toAffine` identity verdict of s + the harness's encoding.
-coconut	ReleaseFast	blind_prepare	1	41	898d737e115bd79b	053f2af7fbd7948d
-coconut	ReleaseFast	blind_sign	1	4	898d737e115bd79b	3bfff44503633af4
-coconut	ReleaseFast	unblind	1	2	898d737e115bd79b	77d4ab19fd73fe6f
+coconut	ReleaseFast	blind_prepare	1	42	4e45b20b866450ba	15befcc0e62b9977
+coconut	ReleaseFast	blind_sign	1	4	4e45b20b866450ba	3bfff44503633af4
+coconut	ReleaseFast	unblind	1	2	4e45b20b866450ba	77d4ab19fd73fe6f
 # hpke x25519 (2026-11-01): X25519 moved from std to ct25519 -- std's curve25519.zig isZero context is gone (ct25519's identity check is constant time): x25519 1->0 / 2->0 in-file, xwing 2->1.
 hpke	ReleaseFast	x25519_decap	1	0	dd2c9585ba4f7a67	c0cee0a8c6bf72c3
 hpke	ReleaseFast	x25519_authdecap	1	0	dd2c9585ba4f7a67	05af25d1d0e3943d
@@ -2653,10 +2660,10 @@ tls13	ReleaseFast	x25519mlkem768_server	1	1	744d59b89491d5d8	3335c00d4dcdf9e5	cp
 # -16; tlsserver ech readInt/memcpy/mlkem decode shape -13; voprf p384-server +4 mulPortable inlined
 # into the vartime addAffineVt (-2); coconut user_issue +6 at bls12_381 fp.zig sqrt (a
 # site the native row already counts); tlsserver hs also has B.
-coconut	ReleaseFast	user_issue	1	23	01094de468b4fd8b	af24664cb307a403	cpu=x86_64
+coconut	ReleaseFast	user_issue	1	23	4c78f60de0bdc28f	af24664cb307a403	cpu=x86_64
 # coconut blind_prepare +6 on the portable lane (2026-11-21): the same bls12_381 fp.zig sqrt shape as
 # user_issue above, reached through hash-to-curve of the published cm.
-coconut	ReleaseFast	blind_prepare	1	47	898d737e115bd79b	053f2af7fbd7948d	cpu=x86_64
+coconut	ReleaseFast	blind_prepare	1	48	4e45b20b866450ba	15befcc0e62b9977	cpu=x86_64
 # paillier keygen on the portable lane (2026-11-21): 260 in-file in one CTGRIND_CPU=x86_64 run (the native
 # row is 270, deterministic over three runs). Measured once only, so this row keeps a bound;
 # its contexts were not re-read frame by frame (the bound is the native exact count).
