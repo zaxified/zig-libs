@@ -6,7 +6,7 @@
 
 **Scope:** core — SQLAlchemy `Inspector` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (417/454, 37 eq) · src bd9341371d17d693
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (495/535, 40 eq) · src 2decfe38dec635f7
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
 
