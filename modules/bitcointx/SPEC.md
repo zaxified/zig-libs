@@ -6,7 +6,7 @@
 
 **Scope:** core — rust-bitcoin `Transaction` + `SighashCache`, Bitcoin Core `CTransaction`/`SignatureHash` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-15 · mutation 2026-11-25 (93/100, 7 eq) · src 821cba0bbfbf6a21
+**Audit:** review 2026-09-15 · mutation 2026-12-22 (96/103, 7 eq) · src 5a7140f3322c9838
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BITCOINTX_FUZZ) · ct n/a — public transaction data (keyword review, 2026-10-07) · panic 2026-12-22 (no reachable panic found; the decoder frees everything when an allocation fails)
 
@@ -236,6 +236,9 @@ committed to a Zig test, i.e. this is what that process is for, not a hypothetic
 Later the same day: `deserializePartial` leaked under allocation failure in two places (a witness stack in flight
 during `append`, the earlier owned slices during `toOwnedSlice`). Fixed; `checkAllAllocationFailures` over a segwit
 transaction fails on each without its fix.
+
+**Delta mutation run 2026-12-22** (no-panic sweep): 3 mutants over the decoder's ownership fixes (the two `errdefer`s on the owned
+slices, room before the witness stack is decoded), all killed.
 
 ## Backlog / deferred
 

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — holo-isis adjacency layer (holo v0.9.0), behaviour cross-checked against FRR isisd 10.7 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-07 · mutation 2026-12-15 (352/366, 14 eq) · src 9b1f2337ead0aa3b
+**Audit:** review 2026-09-07 · mutation 2026-12-22 (380/394, 14 eq) · src 71d1295f37c2415f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_ADJ_FUZZ) · ct n/a — IS-IS adjacency FSM (keyword review, 2026-10-07) · panic 2026-12-22 (deadlines and hello-driven counters saturate; wire input and a full neighbour table give answers)
 
@@ -367,6 +367,9 @@ machine, both crash without the fix): timer deadlines were `now + interval` / `n
 counters `+= 1`, driven by received hellos; both now saturate. No assert in the module's production code; the one
 `unreachable` in `buildHello` is a 15-octet buffer that always holds the three-way value. TLV values are walked with
 the bounded iterators of `isis`, and the neighbour table refuses a new entry when full.
+
+**Delta mutation run 2026-12-22** (no-panic sweep): 28 mutants, one per saturating deadline or counter, all killed (one after the
+test set the per-reason rejection counter it had left at zero).
 
 ## Backlog / deferred
 

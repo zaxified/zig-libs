@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd flooding (10.7) and holo-isis flooding (v0.9.0), ISO 10589 §7.3.15/.16 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-15 (190/214, 24 eq) · src ca6d25d3b849c8f6
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (191/215, 24 eq) · src 559617b47d6e3881
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — LSP flooding (keyword review, 2026-10-07) · panic 2026-12-22 (any circuit index and config value is taken; deadlines saturate)
 
@@ -367,6 +367,8 @@ without the fix (both MED, a caller's value): `setDis(255, …)` indexed past th
 asserted the range of `lsp_entries_per_pdu`, which `entriesPerPdu` clamps anyway. All timer arithmetic already
 saturates. The one remaining `assert` (summary ids strictly ascending in `emitCsnp`) is internal: `summarise` sorts
 the distinct keys of a map.
+
+**Delta mutation run 2026-12-22** (no-panic sweep): 1 mutant (the circuit-index guard of `setDis`), killed.
 
 ## Backlog / deferred
 

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — holo-isis packet layer (holo v0.9.0), behaviour cross-checked against FRR isisd 10.7 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-14 · mutation 2026-12-11 (589/601, 12 eq) · src faf1125f593080dd
+**Audit:** review 2026-09-14 · mutation 2026-12-22 (590/602, 12 eq) · src bfa5010a4ebb179f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_FUZZ) · ct 2026-11-19 (ctgrind; auth sign+verify HMAC-MD5 and HMAC-SHA-256 plain + strict, key tainted: 0 in-file) · panic 2026-12-22 (checksum.compute takes a buffer of any length; wire and limit inputs give errors)
 
@@ -283,6 +283,8 @@ codecs, `auth` and `checksum`. One finding (LOW, fixed): `checksum.compute` mult
 `i32`, which overflows from about 8 MB; no PDU is that long, but the function is pub. The span is now reduced mod
 255. The two `catch unreachable` in the builders write into a buffer already length-checked; `finishStamped`'s
 re-decodes what `finish` just wrote; `auth.digest`'s `.cleartext => unreachable` is excluded by both callers.
+
+**Delta mutation run 2026-12-22** (no-panic sweep): 1 mutant (the span in `checksum.compute` left unreduced), killed.
 
 ## Backlog / deferred
 

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd SPF (10.7, `isis_spf.c` behaviour) and holo-isis `spf.rs` (v0.9.0), ISO 10589 §7.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-11 (117/135, 18 eq) · src 9e04447a71617655
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (120/138, 18 eq) · src 9786027787182d51
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_SPF_FUZZ) · ct n/a — SPF computation (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built prefix lengths are refused; LAN expansion no longer quadratic in the database)
 
@@ -372,6 +372,9 @@ membership in the database with every other one, so its time grew with the squar
 test's 20 000 memberships took about a minute or more in Debug, under 1 s now). Metrics are summed in `u64` from
 at most 24- and 32-bit terms; the `unreachable`s cover errors the passed options cannot produce, and
 `MissingBridgeId` with one bridge id per node; `.?` lookups are of ids inserted a few lines above.
+
+**Delta mutation run 2026-12-22** (no-panic sweep): 3 mutants (the length bound in `covers`, the LAN grouping bound, the self-arc
+skip inside it), all killed.
 
 ## Backlog / deferred
 
