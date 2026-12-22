@@ -10,6 +10,8 @@
 //!   - what is written has only printable ASCII, and a star only between
 //!     attributes;
 //!   - custom `X-` keys and an invoice (`X-INV`) are among the pieces, right and wrong;
+//!   - a descriptor of its own (`SID*1.0*...`, `parseSid`) is built from pieces the
+//!     same way, refused or read, and what `writeSid` makes of it reads back the same;
 //!   - a domestic account number is refused or gives a valid IBAN.
 
 const std = @import("std");
@@ -18,7 +20,7 @@ const testkit = @import("testkit");
 const spayd = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, read, extra_read, invoice_read, account_refused, account_read };
+const Label = enum { refused, read, extra_read, invoice_read, account_refused, account_read, sid_read, sid_refused };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -78,6 +80,8 @@ pub fn fuzzBothWays(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         try testing.expectEqualDeep(trimmed, q);
     } else |_| mark(.refused);
 
+    try fuzzSid(S, src);
+
     var number: [18]u8 = undefined;
     const chars = "0000123456789-/";
     for (&number) |*c| c.* = chars[src.index(chars.len)];
@@ -89,6 +93,41 @@ pub fn fuzzBothWays(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         mark(.account_read);
         if (!spayd.validIban(s)) return error.NotAnIban;
     } else |_| mark(.account_refused);
+}
+
+fn fuzzSid(comptime S: type, src: *S) anyerror!void {
+    const pieces = [_][]const u8{
+        "ID:2",           "ID:%2A",                       "ID:",                                   "DD:20240229",                  "DD:20240230",
+        "AM:-1.5",        "AM:1.234",                     "AM:",                                   "AM:99999999999999.99",         "AM:-99999999999999.99",
+        "CC:CZK",         "CC:czk",                       "DT:20240229",                           "DT:2024",                      "VS:12",
+        "VS:1x",          "ACC:CZ9106000000000000000123", "ACC:CZ5855000000001265098001+RZBCCZPP", "ACC:CZ9106000000000000000124", "MSG: a ",
+        "MSG:\u{10d}",    "MSG:\xff",                     "MSG:a\x01",                             "TP:2",                         "TD:9",
+        "SA:1",           "SA:7",                         "TB0:-5.00",                             "T0:0.5",                       "FX:1.250",
+        "FXA:100",        "NTB:-0.24",                    "VII:CZ1",                               "VIR:CZ-",                      "INI:12",
+        "CRC32:1234ABCD", "CRC32:12",                     "ZZ:1",                                  "X-SW:s",                       "X-URL:HTTP://A.B",
+        "DUZP:20240101",  "DPPD:20240102",                "ON:o",                                  "",
+    };
+    var text_buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text_buf);
+    w.writeAll("SID*1.0*ID:1*DD:20240101") catch unreachable;
+    for (0..src.index(8)) |_| w.print("*{s}", .{pieces[src.index(pieces.len)]}) catch unreachable;
+    if (src.index(2) == 0) w.writeAll("*") catch unreachable;
+    const text = w.buffered();
+    if (src.index(3) == 0) for (0..src.index(3)) |_| {
+        const odd = "*:%+-.0A\xff \n";
+        text[src.index(text.len)] = if (src.index(2) == 0) odd[src.index(odd.len)] else src.value(u8);
+    };
+
+    if (spayd.parseSid(text)) |s| {
+        mark(.sid_read);
+        var again_buf: [4096]u8 = undefined;
+        var again: std.Io.Writer = .fixed(&again_buf);
+        try spayd.writeSid(&again, &s);
+        for (again.buffered()) |c| if (c < ' ' or c == 0x7f) return error.ControlCharacter;
+        if (std.mem.find(u8, again.buffered(), "**") != null) return error.EmptyAttribute;
+        if (!std.mem.endsWith(u8, again.buffered(), "*")) return error.NoTrailingStar;
+        try testing.expectEqualDeep(s, try spayd.parseSid(again.buffered()));
+    } else |_| mark(.sid_refused);
 }
 
 fn fuzzBothWaysSmith(_: void, smith: *testing.Smith) !void {

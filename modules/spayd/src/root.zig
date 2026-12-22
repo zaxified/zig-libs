@@ -224,10 +224,7 @@ pub fn check(p: *const Payment) Error!void {
     try checkAccount(p.account);
     for (p.alternates) |alt| if (alt) |a| try checkAccount(a);
     if (p.amount) |a| if (a > max_amount) return error.AmountTooLarge;
-    if (p.currency.len > 0) {
-        if (p.currency.len != 3) return error.BadCurrency;
-        for (p.currency) |c| if (!std.ascii.isUpper(c)) return error.BadCurrency;
-    }
+    try checkCurrency(p.currency);
     if (p.due) |d| try checkDate(d);
     try checkLength(p.message, max_message);
     try checkLength(p.recipient, max_recipient);
@@ -315,46 +312,117 @@ fn decimalFits(negative: bool, magnitude: u64, comptime places: u8) bool {
 
 fn writeInvoice(w: *Writer, inv: Invoice) Writer.Error!void {
     try w.writeAll("*X-INV:SID%2A1.0");
-    try sidText(w, "ID", inv.id);
-    try sidDate(w, "DD", inv.issued);
-    if (inv.tax_mode) |m| try w.print("%2ATP:{d}", .{@backingInt(m)});
-    if (inv.doc_type) |t| try w.print("%2ATD:{d}", .{@backingInt(t)});
-    if (inv.advance) |a| try w.print("%2ASA:{d}", .{@intFromBool(a)});
-    try sidText(w, "MSG", inv.description);
-    try sidText(w, "ON", inv.order);
-    try sidText(w, "VII", inv.supplier_vat);
-    try sidText(w, "INI", inv.supplier_id);
-    try sidText(w, "VIR", inv.recipient_vat);
-    try sidText(w, "INR", inv.recipient_id);
-    if (inv.supply_date) |d| try sidDate(w, "DUZP", d);
-    if (inv.tax_date) |d| try sidDate(w, "DPPD", d);
-    inline for (.{ .{ "TB0", "T0" }, .{ "TB1", "T1" }, .{ "TB2", "T2" } }, 0..) |names, i| {
-        if (inv.rates[i].base) |v| try sidDecimal(w, names[0], v, 2);
-        if (inv.rates[i].amount) |v| try sidDecimal(w, names[1], v, 2);
-    }
-    if (inv.exempt) |v| try sidDecimal(w, "NTB", v, 2);
-    if (inv.rate) |v| try sidDecimal(w, "FX", @intCast(v), 3);
-    if (inv.rate_units) |n| try w.print("%2AFXA:{d}", .{n});
-    try sidText(w, "X-SW", inv.software);
-    try sidText(w, "X-URL", inv.url);
+    try writeInvoiceKeys(w, inv, true);
 }
 
-fn sidText(w: *Writer, key: []const u8, value: []const u8) Writer.Error!void {
+/// The invoice's keys, each led by its separator: `%2A` inside a payment, a
+/// plain star in a descriptor of its own (whose values are not coded).
+fn writeInvoiceKeys(w: *Writer, inv: Invoice, comptime embedded: bool) Writer.Error!void {
+    try sidText(w, embedded, "ID", inv.id);
+    try sidDate(w, embedded, "DD", inv.issued);
+    if (inv.tax_mode) |m| try w.print((comptime sidSep(embedded)) ++ "TP:{d}", .{@backingInt(m)});
+    if (inv.doc_type) |t| try w.print((comptime sidSep(embedded)) ++ "TD:{d}", .{@backingInt(t)});
+    if (inv.advance) |a| try w.print((comptime sidSep(embedded)) ++ "SA:{d}", .{@intFromBool(a)});
+    try sidText(w, embedded, "MSG", inv.description);
+    try sidText(w, embedded, "ON", inv.order);
+    try sidText(w, embedded, "VII", inv.supplier_vat);
+    try sidText(w, embedded, "INI", inv.supplier_id);
+    try sidText(w, embedded, "VIR", inv.recipient_vat);
+    try sidText(w, embedded, "INR", inv.recipient_id);
+    if (inv.supply_date) |d| try sidDate(w, embedded, "DUZP", d);
+    if (inv.tax_date) |d| try sidDate(w, embedded, "DPPD", d);
+    inline for (.{ .{ "TB0", "T0" }, .{ "TB1", "T1" }, .{ "TB2", "T2" } }, 0..) |names, i| {
+        if (inv.rates[i].base) |v| try sidDecimal(w, embedded, names[0], v, 2);
+        if (inv.rates[i].amount) |v| try sidDecimal(w, embedded, names[1], v, 2);
+    }
+    if (inv.exempt) |v| try sidDecimal(w, embedded, "NTB", v, 2);
+    if (inv.rate) |v| try sidDecimal(w, embedded, "FX", @intCast(v), 3);
+    if (inv.rate_units) |n| try w.print((comptime sidSep(embedded)) ++ "FXA:{d}", .{n});
+    try sidText(w, embedded, "X-SW", inv.software);
+    try sidText(w, embedded, "X-URL", inv.url);
+}
+
+fn sidSep(comptime embedded: bool) []const u8 {
+    return if (embedded) "%2A" else "*";
+}
+
+fn sidText(w: *Writer, comptime embedded: bool, key: []const u8, value: []const u8) Writer.Error!void {
     const v = std.mem.trim(u8, value, " \t\r\n");
     if (v.len == 0) return;
-    try w.print("%2A{s}:", .{key});
-    try writeEscaped(w, v);
+    try w.print((comptime sidSep(embedded)) ++ "{s}:", .{key});
+    if (embedded) try writeEscaped(w, v) else try w.writeAll(v);
 }
 
-fn sidDate(w: *Writer, key: []const u8, d: Date) Writer.Error!void {
-    try w.print("%2A{s}:{d:0>4}{d:0>2}{d:0>2}", .{ key, d.year, d.month, d.day });
+fn sidDate(w: *Writer, comptime embedded: bool, key: []const u8, d: Date) Writer.Error!void {
+    try w.print((comptime sidSep(embedded)) ++ "{s}:{d:0>4}{d:0>2}{d:0>2}", .{ key, d.year, d.month, d.day });
 }
 
-fn sidDecimal(w: *Writer, key: []const u8, v: i64, comptime places: u8) Writer.Error!void {
+fn sidDecimal(w: *Writer, comptime embedded: bool, key: []const u8, v: i64, comptime places: u8) Writer.Error!void {
     const scale = std.math.pow(u64, 10, places);
     const mag: u64 = @abs(v);
-    const fmt = comptime std.fmt.comptimePrint("%2A{{s}}:{{s}}{{d}}.{{d:0>{d}}}", .{places});
+    const fmt = comptime std.fmt.comptimePrint(sidSep(embedded) ++ "{{s}}:{{s}}{{d}}.{{d:0>{d}}}", .{places});
     try w.print(fmt, .{ key, if (v < 0) "-" else "", mag / scale, mag % scale });
+}
+
+// ── the descriptor of its own ───────────────────────────────────────────────
+
+/// The "QR Faktura" descriptor as a text of its own (the content of a `.sind`
+/// file, or of a QR code): the invoice and the keys it shares with a payment.
+/// Inside a payment those go into the payment instead (`Payment.invoice`).
+pub const Sid = struct {
+    invoice: Invoice,
+    /// `ACC`, the account to pay into.
+    account: ?Account = null,
+    /// `AM`, in hundredths, negative on a corrective document.
+    amount: ?i64 = null,
+    /// `CC`
+    currency: []const u8 = "",
+    /// `DT`, the due date.
+    due: ?Date = null,
+    /// `VS`, at most 10 digits.
+    variable_symbol: []const u8 = "",
+};
+
+/// Extension of a file that holds a descriptor.
+pub const sind_extension = ".sind";
+/// Its MIME type.
+pub const sind_mime = "application/x-shortinvoicedescriptor";
+
+/// Writes `SID*1.0*ID:...*...*`, the values as they are (the descriptor's own
+/// form is not percent-coded), a star behind each attribute, no `CRC32` (see
+/// the SPEC).
+pub fn writeSid(w: *Writer, s: *const Sid) (Error || Writer.Error)!void {
+    try checkSid(s);
+    try w.writeAll("SID*1.0");
+    try writeInvoiceKeys(w, s.invoice, false);
+    if (s.amount) |v| try sidDecimal(w, false, "AM", v, 2);
+    try sidText(w, false, "VS", s.variable_symbol);
+    try sidText(w, false, "CC", s.currency);
+    if (s.due) |d| try sidDate(w, false, "DT", d);
+    if (s.account) |a| {
+        try w.writeAll("*ACC:");
+        try writeAccount(w, a);
+    }
+    try w.writeAll("*");
+}
+
+/// Whether `writeSid` takes the descriptor.
+pub fn checkSid(s: *const Sid) Error!void {
+    try checkInvoice(s.invoice);
+    for ([_][]const u8{ s.invoice.id, s.invoice.description, s.invoice.order, s.invoice.software, s.invoice.url }) |t| {
+        for (std.mem.trim(u8, t, " \t\r\n")) |c| if (c < ' ' or c == 0x7f) return error.BadInvoice; // a line break would split a file
+    }
+    if (s.account) |a| try checkAccount(a);
+    if (s.amount) |v| if (!decimalFits(v < 0, @abs(v), 2)) return error.AmountTooLarge;
+    try checkCurrency(s.currency);
+    if (s.due) |d| try checkDate(d);
+    try checkDigits(s.variable_symbol, 10);
+}
+
+fn checkCurrency(c: []const u8) Error!void {
+    if (c.len == 0) return;
+    if (c.len != 3) return error.BadCurrency;
+    for (c) |ch| if (!std.ascii.isUpper(ch)) return error.BadCurrency;
 }
 
 fn checkAccount(a: Account) Error!void {
@@ -577,7 +645,7 @@ pub fn parse(text: []const u8, buf: []u8) ParseError!Payment {
             .@"X-KS" => p.constant_symbol = v,
             .@"X-ID" => p.payer_id = cut(v, max_payer_id),
             .@"X-URL" => p.url = cut(v, max_url),
-            .@"X-INV" => p.invoice = try parseInvoice(v),
+            .@"X-INV" => p.invoice = try parseSidText(v, null),
         }
     }
     if (!seen.contains(.ACC)) return error.BadAttributes;
@@ -600,12 +668,49 @@ fn parseDate(v: []const u8) error{BadDate}!Date {
 
 const SidKey = enum { ID, DD, TP, TD, SA, MSG, ON, VII, INI, VIR, INR, DUZP, DPPD, TB0, T0, TB1, T1, TB2, T2, NTB, FX, FXA, CRC32, @"X-SW", @"X-URL" };
 
-/// The text of `X-INV`, already decoded: `SID*1.0*ID:...*DD:...`. Keys of the
-/// payment itself (`AM`, `ACC` ...) and keys we do not know are passed over;
-/// the descriptor's own `CRC32` is only read for its shape: the page does not
-/// say whether it covers the descriptor as embedded or as it stands alone, and
-/// the payment's checksum covers these bytes anyway.
-fn parseInvoice(text: []const u8) ParseError!Invoice {
+/// The keys a descriptor of its own has beside the invoice's.
+const SharedKey = enum { ACC, AM, CC, DT, VS };
+
+const Shared = struct {
+    seen: std.EnumSet(SharedKey) = .empty,
+    account: ?Account = null,
+    amount: ?i64 = null,
+    currency: []const u8 = "",
+    due: ?Date = null,
+    variable_symbol: []const u8 = "",
+};
+
+/// Reads a descriptor of its own: `SID*1.0*ID:...*DD:...*`, as the content of a
+/// `.sind` file or a QR code holds it (white space around it is dropped). The
+/// values are taken as they stand, nothing is percent-decoded; they stand in
+/// `text`. Keys we do not know are passed over, a later 1.x is read, texts too
+/// long are cut, a star behind the last value is allowed. A `CRC32` is only
+/// read for its shape (the SPEC says why).
+pub fn parseSid(text: []const u8) ParseError!Sid {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len > max_text) return error.TooLong;
+    if (!std.unicode.utf8ValidateSlice(t)) return error.InvalidUtf8; // `cut` needs it
+    var shared: Shared = .{};
+    const inv = try parseSidText(t, &shared);
+    const s: Sid = .{
+        .invoice = inv,
+        .account = shared.account,
+        .amount = shared.amount,
+        .currency = shared.currency,
+        .due = shared.due,
+        .variable_symbol = shared.variable_symbol,
+    };
+    try checkSid(&s);
+    return s;
+}
+
+/// The text of `X-INV`, already decoded, or a descriptor of its own (then
+/// `shared` takes its own keys): `SID*1.0*ID:...*DD:...`. Inside a payment, keys
+/// of the payment itself (`AM`, `ACC` ...) and keys we do not know are passed
+/// over; the descriptor's own `CRC32` is only read for its shape: the page does
+/// not say whether it covers the descriptor as embedded or as it stands alone,
+/// and the payment's checksum covers these bytes anyway.
+fn parseSidText(text: []const u8, shared: ?*Shared) ParseError!Invoice {
     if (!std.mem.startsWith(u8, text, "SID*1.")) return error.Malformed;
     const version_end = std.mem.findScalarPos(u8, text, 6, '*') orelse text.len;
     if (version_end == 6) return error.Malformed;
@@ -625,7 +730,21 @@ fn parseInvoice(text: []const u8) ParseError!Invoice {
             'A'...'Z', '-', '0'...'9' => {},
             else => return error.Malformed,
         };
-        const key = std.meta.stringToEnum(SidKey, attribute[0..colon]) orelse continue;
+        const key = std.meta.stringToEnum(SidKey, attribute[0..colon]) orelse {
+            const sk = std.meta.stringToEnum(SharedKey, attribute[0..colon]) orelse continue;
+            const sh = shared orelse continue;
+            if (sh.seen.contains(sk)) return error.BadAttributes;
+            sh.seen.insert(sk);
+            const sv = std.mem.trim(u8, attribute[colon + 1 ..], " \t\r\n");
+            switch (sk) {
+                .ACC => sh.account = splitAccount(sv),
+                .AM => sh.amount = try parseDecimal(sv, 2, true),
+                .CC => sh.currency = sv,
+                .DT => sh.due = try parseDate(sv),
+                .VS => sh.variable_symbol = sv,
+            }
+            continue;
+        };
         if (seen.contains(key)) return error.BadAttributes;
         seen.insert(key);
         const v = std.mem.trim(u8, attribute[colon + 1 ..], " \t\r\n");
@@ -1461,4 +1580,286 @@ test "what parse takes and refuses inside X-INV" {
     try testing.expectEqual(63000, q.invoice.?.rates[0].amount.?);
     try testing.expectEqual(-250, q.invoice.?.rates[1].base.?);
     try testing.expectEqual(1000, q.invoice.?.rate.?);
+}
+
+// ── the descriptor of its own ───────────────────────────────────────────────
+
+fn sidWritten(buf: []u8, s: Sid) ![]const u8 {
+    var w: Writer = .fixed(buf);
+    try writeSid(&w, &s);
+    return w.buffered();
+}
+
+const sid_1: Sid = .{
+    .invoice = .{
+        .id = "012150672",
+        .issued = .{ .year = 2015, .month = 12, .day = 1 },
+        .tax_mode = .normal,
+        .supplier_vat = "CZ60194383",
+        .supplier_id = "60194383",
+        .recipient_vat = "CZ12345678",
+        .supply_date = .{ .year = 2015, .month = 12, .day = 1 },
+        .rates = .{ .{ .base = 40900, .amount = 8591 }, .{}, .{} },
+    },
+    .account = .{ .iban = "CZ3103000000270016060243" },
+    .amount = 49500,
+    .currency = "CZK",
+    .due = .{ .year = 2015, .month = 12, .day = 17 },
+    .variable_symbol = "012150672",
+};
+
+test "a published descriptor of its own, read, written, read again" {
+    // SpaydParserLibTests/SindTests.cs (MIT), the string of the page's first example
+    const published = "SID*1.0*ID:012150672*DD:20151201*TP:0*AM:495.00*VS:012150672*VII:CZ60194383*INI:60194383*" ++
+        "VIR:CZ12345678*DUZP:20151201*DT:20151217*TB0:409.00*T0:85.91*CC:CZK*ACC:CZ3103000000270016060243*";
+    try testing.expectEqualDeep(sid_1, try parseSid(published));
+    var buf: [512]u8 = undefined;
+    const ours = "SID*1.0*ID:012150672*DD:20151201*TP:0*VII:CZ60194383*INI:60194383*VIR:CZ12345678*DUZP:20151201*TB0:409.00*T0:85.91" ++
+        "*AM:495.00*VS:012150672*CC:CZK*DT:20151217*ACC:CZ3103000000270016060243*";
+    try testing.expectEqualStrings(ours, try sidWritten(&buf, sid_1));
+    try testing.expectEqualDeep(sid_1, try parseSid(ours));
+}
+
+test "the second published descriptor: a negative base, an account with a bank code" {
+    // SpaydParserLibTests/SindTests.cs (MIT), the page's second example; it has no `MSG`
+    const published = "SID*1.0*ID:2001401154*DD:20140404*TP:0*AM:61189.00*VS:3310001054*VII:CZ25568736*INI:25568736*INR:25568736*" ++
+        "VIR:CZ25568736*DUZP:20140404*DT:20140412*TB0:26492.70*T0:5563.47*TB1:25333.10*T1:3799.97*NTB:-0.24*CC:CZK*TD:0*SA:0*" ++
+        "ACC:CZ9701000000007098760287+KOMBCZPP*X-SW:MoneyS5-1.7.1";
+    const s = try parseSid(published); // no star behind the last value: allowed
+    try testing.expectEqual(@as(?i64, -24), s.invoice.exempt);
+    try testing.expectEqual(@as(?bool, false), s.invoice.advance);
+    try testing.expectEqual(@as(?DocType, .non_tax), s.invoice.doc_type);
+    try testing.expectEqualStrings("KOMBCZPP", s.account.?.bic);
+    try testing.expectEqualStrings("MoneyS5-1.7.1", s.invoice.software);
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualDeep(s, try parseSid(try sidWritten(&buf, s)));
+}
+
+test "every key of a descriptor of its own, a corrective document with a negative total" {
+    const s: Sid = .{
+        .invoice = .{
+            .id = "F 1/2024",
+            .issued = .{ .year = 2024, .month = 2, .day = 29 },
+            .tax_mode = .mixed,
+            .doc_type = .corrective,
+            .advance = true,
+            .description = "a:b % +1 č",
+            .order = "OBJ1",
+            .supplier_vat = "CZ1",
+            .recipient_vat = "SK2020",
+            .supplier_id = "1",
+            .recipient_id = "12345678",
+            .supply_date = .{ .year = 2024, .month = 2, .day = 28 },
+            .tax_date = .{ .year = 2024, .month = 3, .day = 1 },
+            .rates = .{ .{ .base = -100, .amount = -21 }, .{ .base = 1, .amount = 0 }, .{ .base = 200, .amount = 40 } },
+            .exempt = 5,
+            .rate = 25_123,
+            .rate_units = 100,
+            .software = "SW 1",
+            .url = "HTTPS://A.B/C",
+        },
+        .account = .{ .iban = "CZ9106000000000000000123", .bic = "KOMBCZPP" },
+        .amount = -12345,
+        .currency = "EUR",
+        .due = .{ .year = 2024, .month = 3, .day = 31 },
+        .variable_symbol = "9",
+    };
+    const text = "SID*1.0*ID:F 1/2024*DD:20240229*TP:2*TD:1*SA:1*MSG:a:b % +1 č*ON:OBJ1*VII:CZ1*INI:1*VIR:SK2020*INR:12345678" ++
+        "*DUZP:20240228*DPPD:20240301*TB0:-1.00*T0:-0.21*TB1:0.01*T1:0.00*TB2:2.00*T2:0.40*NTB:0.05*FX:25.123*FXA:100*X-SW:SW 1" ++
+        "*X-URL:HTTPS://A.B/C*AM:-123.45*VS:9*CC:EUR*DT:20240331*ACC:CZ9106000000000000000123+KOMBCZPP*";
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqualStrings(text, try sidWritten(&buf, s));
+    try testing.expectEqualDeep(s, try parseSid(text));
+    // the amount alone, at its largest: 18 characters with the sign
+    var big = s;
+    big.amount = -9_999_999_999_999_999; // -99999999999999.99
+    try testing.expectEqualDeep(big, try parseSid(try sidWritten(&buf, big)));
+}
+
+test "a star is the separator in a descriptor of its own and %2A inside a payment" {
+    const inv = sid_1.invoice;
+    // inside a payment the stars are %2A, the keys the payment has stay out
+    var p: Payment = .{ .account = sid_1.account.?, .amount = 49500, .invoice = inv };
+    var buf: [1024]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try write(&w, &p);
+    try testing.expect(std.mem.find(u8, w.buffered(), "X-INV:SID%2A1.0%2AID:012150672%2A") != null);
+    try testing.expect(std.mem.find(u8, w.buffered(), "%2AAM:") == null);
+    // read as a descriptor of its own, the same payment text is not one
+    try testing.expectError(error.Malformed, parseSid(w.buffered()));
+    // a payment's X-INV is read with the shared keys passed over, even twice
+    var buf2: [256]u8 = undefined;
+    const twice = "SPD*1.0*ACC:CZ9106000000000000000123*AM:1.00*X-INV:SID%2A1.0%2AID:1%2ADD:20240229%2AAM:5%2AAM:7%2AACC:x";
+    try testing.expectEqual(@as(u64, 100), (try parse(twice, &buf2)).amount.?);
+    // a percent code in a value of its own is just text, and then not allowed
+    try testing.expectError(error.BadInvoice, parseSid("SID*1.0*ID:1*DD:20240229*MSG:a%2Ab"));
+    const lit = try parseSid("SID*1.0*ID:1*DD:20240229*MSG:a%20b%");
+    try testing.expectEqualStrings("a%20b%", lit.invoice.description);
+    p.invoice.?.description = "a*b";
+    var w2: Writer = .fixed(&buf);
+    try testing.expectError(error.BadInvoice, write(&w2, &p));
+}
+
+test "a .sind file: white space around, the constants" {
+    const file = "\r\n SID*1.0*ID:1*DD:20240229*AM: 1.5 \r\n";
+    const s = try parseSid(file);
+    try testing.expectEqual(@as(?i64, 150), s.amount);
+    try testing.expectEqualStrings(".sind", sind_extension);
+    try testing.expectEqualStrings("application/x-shortinvoicedescriptor", sind_mime);
+    // keys we do not know, and a later 1.x, are passed over
+    _ = try parseSid("SID*1.7*ID:1*DD:20240229*ZZ:1*X-WHAT:2*ZZ:3");
+}
+
+test "the CRC32 of a descriptor of its own is read for its shape only" {
+    const head_sid = "SID*1.0*ID:1*DD:20240229*";
+    _ = try parseSid(head_sid ++ "CRC32:1234ABCD*");
+    _ = try parseSid(head_sid ++ "CRC32:00000000");
+    try testing.expectError(error.Malformed, parseSid(head_sid ++ "CRC32:1234ABC*"));
+    try testing.expectError(error.Malformed, parseSid(head_sid ++ "CRC32:1234ABCG*"));
+    try testing.expectError(error.BadAttributes, parseSid(head_sid ++ "CRC32:1234ABCD*CRC32:1234ABCD*"));
+}
+
+test "what parseSid refuses" {
+    const ok = "SID*1.0*ID:1*DD:20240229";
+    _ = try parseSid(ok);
+    const cases = [_]struct { text: []const u8, err: anyerror }{
+        .{ .text = "", .err = error.Malformed },
+        .{ .text = "SID*", .err = error.Malformed },
+        .{ .text = "SID*2.0*ID:1*DD:20240229", .err = error.Malformed },
+        .{ .text = "SID*1*ID:1*DD:20240229", .err = error.Malformed },
+        .{ .text = "SID*1.x*ID:1*DD:20240229", .err = error.Malformed },
+        .{ .text = "SID*1.*ID:1*DD:20240229", .err = error.Malformed },
+        .{ .text = "SPD*1.0*ID:1*DD:20240229", .err = error.Malformed },
+        .{ .text = "sid*1.0*ID:1*DD:20240229", .err = error.Malformed },
+        .{ .text = "SID*1.0*DD:20240229", .err = error.BadAttributes },
+        .{ .text = "SID*1.0*ID:1", .err = error.BadAttributes },
+        .{ .text = "SID*1.0", .err = error.BadAttributes },
+        .{ .text = ok ++ "*ID:2", .err = error.BadAttributes },
+        .{ .text = ok ++ "*AM:1.00*AM:2.00", .err = error.BadAttributes },
+        .{ .text = ok ++ "*VS:1*VS:1", .err = error.BadAttributes },
+        .{ .text = ok ++ "*CC:CZK*CC:CZK", .err = error.BadAttributes },
+        .{ .text = ok ++ "*DT:20240301*DT:20240301", .err = error.BadAttributes },
+        .{ .text = ok ++ "*ACC:CZ9106000000000000000123*ACC:CZ9106000000000000000123", .err = error.BadAttributes },
+        .{ .text = "SID*1.0*ID:1*DD:20240230", .err = error.BadDate },
+        .{ .text = "SID*1.0*ID:1*DD:2024022", .err = error.BadDate },
+        .{ .text = ok ++ "*DT:20241301", .err = error.BadDate },
+        .{ .text = ok ++ "*DUZP:abcdefgh", .err = error.BadDate },
+        .{ .text = ok ++ "*AM:1.234", .err = error.Malformed },
+        .{ .text = ok ++ "*AM:abc", .err = error.Malformed },
+        .{ .text = ok ++ "*AM:", .err = error.Malformed },
+        .{ .text = ok ++ "*AM:.5", .err = error.Malformed },
+        .{ .text = ok ++ "*AM:--1", .err = error.Malformed },
+        .{ .text = ok ++ "*AM:1,5", .err = error.Malformed },
+        .{ .text = ok ++ "*AM:1234567890123456.00", .err = error.AmountTooLarge },
+        .{ .text = ok ++ "*AM:-99999999999999999", .err = error.AmountTooLarge },
+        .{ .text = ok ++ "*CC:czk", .err = error.BadCurrency },
+        .{ .text = ok ++ "*CC:CZ", .err = error.BadCurrency },
+        .{ .text = ok ++ "*VS:12345678901", .err = error.BadNumber },
+        .{ .text = ok ++ "*VS:12x", .err = error.BadNumber },
+        .{ .text = ok ++ "*ACC:CZ9106000000000000000124", .err = error.BadIban },
+        .{ .text = ok ++ "*ACC:", .err = error.BadIban },
+        .{ .text = ok ++ "*ACC:CZ9106000000000000000123+KOMB", .err = error.BadBic },
+        .{ .text = ok ++ "**AM:1.00", .err = error.Malformed },
+        .{ .text = ok ++ "*AM", .err = error.Malformed },
+        .{ .text = ok ++ "*:1", .err = error.Malformed },
+        .{ .text = ok ++ "*am:1", .err = error.Malformed },
+        .{ .text = ok ++ "*TP:3", .err = error.Malformed },
+        .{ .text = ok ++ "*SA:2", .err = error.Malformed },
+        .{ .text = ok ++ "*MSG:a\x01b", .err = error.BadInvoice },
+        .{ .text = ok ++ "*MSG:a\nb", .err = error.BadInvoice },
+        .{ .text = ok ++ "*MSG:\xff", .err = error.InvalidUtf8 },
+        .{ .text = ok ++ "*VII:CZ-1", .err = error.BadInvoice },
+        .{ .text = "SID*1.0*ID:*DD:20240229", .err = error.BadInvoice },
+    };
+    for (cases) |c| {
+        if (parseSid(c.text)) |_| {
+            std.debug.print("accepted: {s}\n", .{c.text});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(c.err, err);
+    }
+    // longer than a QR code holds
+    var long: [max_text + 1]u8 = @splat('A');
+    @memcpy(long[0..ok.len], ok);
+    try testing.expectError(error.TooLong, parseSid(&long));
+    // cut, as the format says: 41 characters of a message
+    const cutd = try parseSid(ok ++ "*MSG:" ++ &@as([41]u8, @splat('x')));
+    try testing.expectEqual(@as(usize, 40), cutd.invoice.description.len);
+}
+
+test "what writeSid refuses leaves the writer untouched" {
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    var s = sid_1;
+    s.invoice.id = "";
+    try testing.expectError(error.BadInvoice, writeSid(&w, &s));
+    s = sid_1;
+    s.invoice.description = "a*b";
+    try testing.expectError(error.BadInvoice, writeSid(&w, &s));
+    s.invoice.description = "a\nb";
+    try testing.expectError(error.BadInvoice, writeSid(&w, &s));
+    s = sid_1;
+    s.account = .{ .iban = "CZ9106000000000000000124" };
+    try testing.expectError(error.BadIban, writeSid(&w, &s));
+    s = sid_1;
+    s.amount = 100_000_000_000_000_000;
+    try testing.expectError(error.AmountTooLarge, writeSid(&w, &s));
+    s.amount = -100_000_000_000_000_000;
+    try testing.expectError(error.AmountTooLarge, writeSid(&w, &s));
+    s = sid_1;
+    s.currency = "cz";
+    try testing.expectError(error.BadCurrency, writeSid(&w, &s));
+    s = sid_1;
+    s.due = .{ .year = 2024, .month = 2, .day = 30 };
+    try testing.expectError(error.BadDate, writeSid(&w, &s));
+    s = sid_1;
+    s.variable_symbol = "12345678901";
+    try testing.expectError(error.BadNumber, writeSid(&w, &s));
+    s.variable_symbol = "1a";
+    try testing.expectError(error.BadNumber, writeSid(&w, &s));
+    s = sid_1;
+    s.invoice.issued = .{ .year = 2024, .month = 13, .day = 1 };
+    try testing.expectError(error.BadDate, writeSid(&w, &s));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+    // only the invoice: nothing else is written
+    const only = try sidWritten(&buf, .{ .invoice = .{ .id = " 7 ", .issued = .{ .year = 2024, .month = 1, .day = 2 } } });
+    try testing.expectEqualStrings("SID*1.0*ID:7*DD:20240102*", only);
+    // a trailing line break in a text is dropped like any white space
+    var t = sid_1;
+    t.invoice.description = "x\n";
+    try testing.expect(std.mem.find(u8, try sidWritten(&buf, t), "*MSG:x*") != null);
+}
+
+test "descriptor of its own: control characters in each text, the sign of an amount, the length of a currency, the size limit" {
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    inline for (.{ "id", "description", "order", "software", "url" }) |field| {
+        inline for (.{ "a\x01b", "a\x7fb", "a\nb" }) |bad| {
+            var s = sid_1;
+            @field(s.invoice, field) = bad;
+            try testing.expectError(error.BadInvoice, writeSid(&w, &s));
+        }
+        var ok = sid_1;
+        @field(ok.invoice, field) = "a b"; // a space is not a control character
+        _ = try sidWritten(&buf, ok);
+    }
+    // the sign counts in the 18 characters: 15 digits fit, with a minus they do not
+    var s = sid_1;
+    s.amount = 99_999_999_999_999_999; // 999999999999999.99
+    _ = try sidWritten(&buf, s);
+    s.amount = -99_999_999_999_999_999;
+    try testing.expectError(error.AmountTooLarge, writeSid(&w, &s));
+    s.amount = -10_000_000_000_000_000; // 100000000000000.00: 15 digits, the sign makes 19
+    try testing.expectError(error.AmountTooLarge, writeSid(&w, &s));
+    s.amount = 10_000_000_000_000_000;
+    _ = try sidWritten(&buf, s);
+    // a currency of four letters, of two
+    s = sid_1;
+    s.currency = "CZKK";
+    try testing.expectError(error.BadCurrency, writeSid(&w, &s));
+    // a text of exactly `max_text` bytes is read, one more is not
+    const head = "SID*1.0*ID:1*DD:20240229*ZZ:";
+    var big: [max_text + 1]u8 = @splat('A');
+    @memcpy(big[0..head.len], head);
+    _ = try parseSid(big[0..max_text]);
+    try testing.expectError(error.TooLong, parseSid(&big));
 }

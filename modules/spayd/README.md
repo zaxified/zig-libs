@@ -58,8 +58,18 @@ try spayd.write(&w, &.{
 ```
 
 The keys the payment has as well (account, amount, currency, due date, variable symbol) are written once, in
-the payment, as the format's integration page says. An invoice needs a positive amount. Not here: a SID as a
-QR code of its own (`.sind`).
+the payment, as the format's integration page says. An invoice needs a positive amount.
+
+**The descriptor of its own** (the text of a `.sind` file, `spayd.sind_mime`, or of a QR code for an invoice that
+is not a payment): `Sid` is an `Invoice` plus `account`, `amount` (signed: a corrective document), `currency`, `due`
+and `variable_symbol`; `writeSid`/`checkSid` write and check it, `parseSid(text)` reads it (values stand in `text`,
+nothing is percent-decoded). Its `CRC32` is read for its shape only, not checked and not written.
+
+```zig
+try spayd.writeSid(&w, &.{ .invoice = .{ .id = "D-7", .issued = .{ .year = 2026, .month = 12, .day = 22 } }, .amount = -12000 });
+// SID*1.0*ID:D-7*DD:20261222*AM:-120.00*
+const sid = try spayd.parseSid(text);
+```
 
 A runnable version: [`example/main.zig`](example/main.zig).
 
@@ -70,5 +80,6 @@ scripts/modtest spayd
 ```
 
 Provenance: original work of the zig-libs authors (MIT), from the public description of the format;
-no code from any implementation was used, so no `NOTICE` entry is required (root
+no code from any implementation was used (two example strings that the format's page prints, as another MIT
+library's tests repeat them, are test data), so no `NOTICE` entry is required (root
 [`NOTICE`](../../NOTICE) §0).
