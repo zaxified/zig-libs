@@ -25,7 +25,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors, formatting };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors, formatting, json };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -47,6 +47,8 @@ const cols = [_]pgexpr.Column{
     .{ .name = "tz", .type = .timestamptz },
     .{ .name = "tm", .type = .time },
     .{ .name = "iv", .type = .interval },
+    .{ .name = "j", .type = .jsonb },
+    .{ .name = "js", .type = .json },
 };
 
 const samples = [cols.len][]const []const u8{
@@ -62,23 +64,28 @@ const samples = [cols.len][]const []const u8{
     &.{ "2026-10-25 02:30:00+01", "2026-03-29 01:59:59.999999+00", "1900-01-01 00:00:00+00:57:44", "294276-12-31 23:59:59+00" },
     &.{ "00:00:00", "24:00:00", "12:34:56.789" },
     &.{ "1 day", "-1 days +02:00:00", "1 year 2 mons -3 days 04:05:06.5", "00:00:00", "-178000000 years" },
+    &.{ "{\"a\": 1, \"b\": [1, 2, \"x\"]}", "[]", "\"abc\"", "5", "{", "{\"aa\": {\"b\": null}, \"b\": 1.50}" },
+    &.{ "{\"a\":1, \"a\":2}", " [1, \"\\u00e9\"] ", "null", "\"\\ud800\"", "[1,", "{\"a\":{\"b\":1},\"a\":{}}" },
 };
 
 const tokens = [_][]const u8{
-    "b",        "s",             "i",         "l",        "n",                  "t",         "d",         "o",       "x",            "1",                       "0",                   "2.50",           "1e3",          "'abc'",   "'2026-01-31'", "E'\\\\'",       "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",              "-",                "*",             "/",                       "%",
-    "||",       "=",             "<>",        "<",        ">=",                 "~~",        "::",        "int",     "numeric(5,2)", "text",                    "date",                "and",            "or",           "not",     "is",           "null",          "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",           "case",             "when",          "then",                    "else",
-    "end",      "any",           "array",     "coalesce", "round",              "left",      "extract",   "year",    "current_date", "cast",                    "as",                  "trim",           "--",           "/*",      "*/",           ";",             "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",          "'!'",              "ts",            "tz",                      "tm",
-    "iv",       "now()",         "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",      "time",    "zone",         "localtimestamp",          "timestamptz",         "~",              "!~*",          "similar", "to",           "'a.*'",         "regexp_replace", "substring",    "'#\"'",      "regexp_count",
+    "b",        "s",             "i",         "l",        "n",                  "t",            "d",           "o",       "x",            "1",                       "0",                   "2.50",           "1e3",                "'abc'",   "'2026-01-31'",         "E'\\\\'",       "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",              "-",                "*",             "/",                       "%",
+    "||",       "=",             "<>",        "<",        ">=",                 "~~",           "::",          "int",     "numeric(5,2)", "text",                    "date",                "and",            "or",                 "not",     "is",                   "null",          "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",           "case",             "when",          "then",                    "else",
+    "end",      "any",           "array",     "coalesce", "round",              "left",         "extract",     "year",    "current_date", "cast",                    "as",                  "trim",           "--",                 "/*",      "*/",                   ";",             "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",          "'!'",              "ts",            "tz",                      "tm",
+    "iv",       "now()",         "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp",    "with",        "time",    "zone",         "localtimestamp",          "timestamptz",         "~",              "!~*",                "similar", "to",                   "'a.*'",         "regexp_replace", "substring",    "'#\"'",      "regexp_count",
     // E'' escapes: valid, a lone surrogate, too few digits, bytes that are no UTF-8, a string cut after a backslash
     "E'\\xc5\\xbe\\101'", "E'\\uD83D\\uDE00'", "E'\\uD83D'",     "E'\\u12'",         "E'\\377\\0'",   "E'\\U0010FFFF\\b\\v\\q'", "E'\\x4g",
     "E'\\",
     // the string, count and numeric functions
-        "concat",        "concat_ws", "lpad",     "split_part",         "overlay",   "placing",   "for",     "repeat",       "chr",                     "initcap",             "to_hex",         "num_nulls",    "gcd",     "lcm",          "div",           "factorial",      "width_bucket", "trim_scale", "variadic",
+        "concat",        "concat_ws", "lpad",     "split_part",         "overlay",      "placing",     "for",     "repeat",       "chr",                     "initcap",             "to_hex",         "num_nulls",          "gcd",     "lcm",                  "div",           "factorial",      "width_bucket", "trim_scale", "variadic",
     // the constructors and parts
         "make_date",          "make_time",         "make_timestamp", "make_timestamptz", "make_interval", "date_bin",                "isfinite",
     "date_add", "date_subtract", "=>",        "secs",     "year",
     // formatting: the functions and the pieces of their templates
-                  "to_char",   "to_number", "to_date", "to_timestamp", "'YYYY-MM-DD HH24:MI:SS'", "'FMDay, DDth Month'", "'999G999D99PR'", "'FM9.99EEEE'", "'RN'",    "'IYYY-IW-ID'", "'HH12 AM TZH'", "'9V99'",         "'L9'",         "'TMMonth'",
+                  "to_char",      "to_number",   "to_date", "to_timestamp", "'YYYY-MM-DD HH24:MI:SS'", "'FMDay, DDth Month'", "'999G999D99PR'", "'FM9.99EEEE'",       "'RN'",    "'IYYY-IW-ID'",         "'HH12 AM TZH'", "'9V99'",         "'L9'",         "'TMMonth'",
+    // JSON: the columns, the operators, the functions, IS JSON's words, a few values
+     "j",            "js",                 "->",                "->>",            "#>",               "#>>",           "?",                       "?|",
+    "?&",       "@>",            "<@",        "jsonb",    "json",               "jsonb_typeof", "json_typeof", "object",  "scalar",       "unique",                  "keys",                "without",        "'{\"a\": [1, {}]}'", "'{a,1}'", "'[1e3, \"\\u00e9\"]'",
 };
 
 /// Pieces of a pattern: the ARE's syntax, its errors, what the module
@@ -132,13 +139,28 @@ fn patternOperand(src: anytype, w: *std.Io.Writer, d: u8) std.Io.Writer.Error!vo
     return pattern(src, w);
 }
 
-const Kind = enum { bool, int, num, text, date, ts };
+const Kind = enum { bool, int, num, text, date, ts, json };
+
+/// JSON texts as literals: nested, a duplicate key, escapes, big and exponent
+/// numbers, empty containers, a raw scalar, and texts the server refuses.
+const json_texts = [_][]const u8{
+    "'{\"a\": 1, \"b\": [1, 2, \"x\"], \"c\": {\"d\": null}}'", "'[]'",                               "'{}'",
+    "'[1, [2, [3, [4, {}]]]]'",                                 "'{\"a\":1,\"a\":2, \"\\u0061\":3}'", "'\"\\u00e9\\ud83d\\ude00\\n\"'",
+    "'1e3'",                                                    "'-0.0'",                             "'12345678901234567890.5e-3'",
+    "'null'",                                                   "'true'",                             "'[null, false, \"a\", 1.0]'",
+    "'{\"aa\": {}, \"b\": [], \"\": 0}'",                       "'{'",                                "'\"\\u0000\"'",
+    "'1e1000000'",                                              "'5'",                                "' \"\\ud800\" '",
+};
+/// What `->` takes: a key, an index, one from the row, NULL.
+const json_keys = [_][]const u8{ "'a'", "'b'", "'c'", "'zz'", "''", "0", "1", "-1", "i", "s", "t", "NULL" };
+/// What `#>`, `?|` and `?&` take.
+const json_paths = [_][]const u8{ "'{b,1}'", "'{}'", "'{c,d}'", "'{-1}'", "ARRAY['a', t]", "'{a,NULL}'", "'{{a}}'", "'{a,b,c}'", "'{\"b\", \" 0\"}'::text[]", "'{a'" };
 
 /// An expression the grammar allows; most of them compile.
 fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.Error!void {
     if (depth == 0) return leaf(src, w, kind);
     const d = depth - 1;
-    const any: Kind = @fromBackingInt(@intCast(src.index(6)));
+    const any: Kind = @fromBackingInt(@intCast(src.index(7)));
     switch (src.index(8)) {
         0 => return leaf(src, w, kind),
         1 => {
@@ -159,7 +181,39 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         else => {},
     }
     switch (kind) {
-        .bool => switch (src.index(11)) {
+        .bool => switch (src.index(12)) {
+            11 => {
+                mark(.json);
+                switch (src.index(5)) {
+                    0 => {
+                        try operand(src, w, .json, d);
+                        if (src.value(bool)) {
+                            try w.writeAll(" ? ");
+                            try w.writeAll(json_keys[src.index(json_keys.len)]);
+                        } else {
+                            try w.writeAll(if (src.value(bool)) " ?| " else " ?& ");
+                            try w.writeAll(json_paths[src.index(json_paths.len)]);
+                        }
+                    },
+                    1 => try infix(src, w, &.{ " @> ", " <@ " }, .json, .json, d),
+                    2 => {
+                        const of = [_][]const u8{ "t", "js", "j", "'{\"a\":1,\"a\":2}'", "'[1,'", "(js -> 'a')" };
+                        try w.writeAll(of[src.index(of.len)]);
+                        try w.writeAll(if (src.value(bool)) " is json" else " is not json");
+                        const kinds = [_][]const u8{ "", " value", " object", " array", " scalar" };
+                        try w.writeAll(kinds[src.index(kinds.len)]);
+                        const keys = [_][]const u8{ "", " with unique keys", " without unique", " with unique" };
+                        try w.writeAll(keys[src.index(keys.len)]);
+                    },
+                    3 => {
+                        const of = [_][]const u8{ "(j -> ", "(js -> ", "(j ->> " };
+                        try w.writeAll(of[src.index(of.len)]);
+                        try w.writeAll(json_keys[src.index(json_keys.len)]);
+                        try w.writeAll(") is null");
+                    },
+                    else => try infix(src, w, &.{ " < ", " >= ", " = ", " <> " }, .json, .json, d),
+                }
+            },
             10 => {
                 mark(.constructors);
                 try w.writeAll("isfinite(");
@@ -288,7 +342,35 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::numeric(8,3)");
             },
         },
-        .text => switch (src.index(8)) {
+        .text => switch (src.index(9)) {
+            8 => {
+                mark(.json);
+                switch (src.index(5)) {
+                    0 => {
+                        try operand(src, w, .json, d);
+                        try w.writeAll(" ->> ");
+                        try w.writeAll(json_keys[src.index(json_keys.len)]);
+                    },
+                    1 => {
+                        try operand(src, w, .json, d);
+                        try w.writeAll(" #>> ");
+                        try w.writeAll(json_paths[src.index(json_paths.len)]);
+                    },
+                    2 => {
+                        try w.writeAll("jsonb_typeof(");
+                        try build(src, w, .json, d);
+                        try w.writeAll(")");
+                    },
+                    3 => {
+                        const of = [_][]const u8{ "json_typeof(js)", "json_typeof(js -> 'a')", "(js ->> 0)", "(js #>> '{a,b}')", "js::text", "json_typeof(' [] ')" };
+                        try w.writeAll(of[src.index(of.len)]);
+                    },
+                    else => {
+                        try operand(src, w, .json, d);
+                        try w.writeAll("::text");
+                    },
+                }
+            },
             7 => {
                 mark(.funcs);
                 switch (src.index(12)) {
@@ -502,6 +584,32 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) "::timestamptz" else "::timestamp(3)");
             },
         },
+        .json => switch (src.index(5)) {
+            0 => {
+                mark(.json);
+                try operand(src, w, .json, d);
+                try w.writeAll(" -> ");
+                try w.writeAll(json_keys[src.index(json_keys.len)]);
+            },
+            1 => {
+                mark(.json);
+                try operand(src, w, .json, d);
+                try w.writeAll(" #> ");
+                try w.writeAll(json_paths[src.index(json_paths.len)]);
+            },
+            2 => {
+                try w.writeAll(json_texts[src.index(json_texts.len)]);
+                try w.writeAll("::jsonb");
+            },
+            3 => {
+                const of = [_][]const u8{ "(js -> 'a')::jsonb", "(js #> '{a}')::jsonb", "(js -> 1)::jsonb", "js::jsonb", "j::json::jsonb" };
+                try w.writeAll(of[src.index(of.len)]);
+            },
+            else => {
+                try operand(src, w, .text, d);
+                try w.writeAll("::jsonb");
+            },
+        },
         .date => switch (src.index(4)) {
             0 => try infix(src, w, &.{ " + ", " - " }, .date, .int, d),
             3 => {
@@ -630,6 +738,7 @@ fn leaf(src: anytype, w: *std.Io.Writer, kind: Kind) std.Io.Writer.Error!void {
         .text => &.{ "t", "''::text", "'a%'::text", "'2026-02-28'::text", "'17'::text" },
         .date => &.{ "d", "current_date", "date '2024-02-29'" },
         .ts => &.{ "ts", "tz", "now()", "localtimestamp", "timestamptz '2026-03-29 02:30'", "timestamp '2026-10-25 02:30:00.5'", "tm + d" },
+        .json => &.{ "j", "'{}'::jsonb", "'[1, \"a\", [true]]'::jsonb", "js::jsonb", "'5'::jsonb", "'{\"a\": {\"b\": [1, 2]}}'::jsonb" },
     };
     try w.writeAll(of[src.index(of.len)]);
 }
@@ -689,7 +798,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         else => {
             var w: std.Io.Writer = .fixed(&buf);
             // what does not fit ends in the middle: one more text to refuse
-            build(src, &w, @fromBackingInt(@intCast(src.index(6))), @intCast(src.index(5))) catch {};
+            build(src, &w, @fromBackingInt(@intCast(src.index(7))), @intCast(src.index(5))) catch {};
             text = w.buffered();
             mark(.built);
         },
@@ -759,6 +868,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .text => mark(.text),
         .date => mark(.date),
         .timestamp, .timestamptz, .time, .interval => mark(.temporal),
+        .jsonb, .json => mark(.json),
     }
     const fits = switch (v) {
         .null => true,
@@ -776,6 +886,8 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .timestamptz => e.type == .timestamptz,
         .time => |x| e.type == .time and x >= 0 and x <= 86_400_000_000,
         .interval => e.type == .interval,
+        .jsonb => e.type == .jsonb,
+        .json => e.type == .json,
     };
     if (!fits) return error.ValueIsNotOfItsType;
 

@@ -10,6 +10,7 @@ const BigDecimal = @import("decimal").BigDecimal;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
 const are = @import("are.zig");
+const jsonb = @import("jsonb.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 
@@ -507,7 +508,14 @@ pub const Parser = struct {
     /// The type of the operands of an operator: a time and an interval
     /// meet as intervals, the time converted by itself; else `common`.
     fn operands(p: *Parser, list: []const *const Node) Error!Type {
-        return if (timeAndInterval(list)) .interval else p.common(list);
+        const t = if (timeAndInterval(list)) .interval else try p.common(list);
+        try p.equatable(t);
+        return t;
+    }
+
+    /// `json` has no equality and no order (the server's 42883).
+    fn equatable(p: *Parser, t: Type) Error!void {
+        if (t == .json) return p.fail(error.TypeMismatch, "json has no comparison");
     }
 
     /// A time beside an interval: two categories of type, which only an
@@ -669,6 +677,10 @@ pub const Parser = struct {
 
     fn concat(p: *Parser, a: *const Node, b: *const Node) Error!*const Node {
         if (a.type == .other or b.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        // `jsonb || jsonb` (a literal beside a jsonb is one) joins two values
+        const ja = !a.unknown and a.type == .jsonb;
+        const jb = !b.unknown and b.type == .jsonb;
+        if (ja and (b.unknown or jb) or jb and a.unknown) return p.fail(error.Unsupported, "the concatenation of jsonb values");
         if (a.type != .text and b.type != .text) return p.fail(error.TypeMismatch, "|| needs a text");
         return p.node(.text, .{ .concat = .{ try p.asText(a), try p.asText(b) } });
     }
@@ -722,6 +734,9 @@ pub const Parser = struct {
                     } else if (std.mem.eql(u8, t.text, "||")) {
                         try p.next();
                         left = try p.concat(left, try p.expr(prec));
+                    } else if (jsonOps.get(t.text)) |jop| {
+                        try p.next();
+                        left = try p.jsonOp(jop, left, prec);
                     } else if (std.mem.eql(u8, like_op, "~") or std.mem.eql(u8, like_op, "~*")) {
                         // ~ matches a regular expression, ~* ignoring case, ! before either NOT
                         try p.next();
@@ -811,6 +826,108 @@ pub const Parser = struct {
                 else => return left,
             }
         }
+    }
+
+    const JsonOp = enum { get, get_text, path, path_text, exists, exists_any, exists_all, contains, contained };
+    const jsonOps: std.StaticStringMap(JsonOp) = .initComptime(.{
+        .{ "->", .get },        .{ "->>", .get_text },  .{ "#>", .path },     .{ "#>>", .path_text }, .{ "?", .exists },
+        .{ "?|", .exists_any }, .{ "?&", .exists_all }, .{ "@>", .contains }, .{ "<@", .contained },
+    });
+
+    /// The operators of `jsonb` (and the accessors of `json`), the operator token read.
+    fn jsonOp(p: *Parser, op: JsonOp, left: *const Node, prec: u8) Error!*const Node {
+        const list = op == .path or op == .path_text or op == .exists_any or op == .exists_all;
+        var null_list = false;
+        const args: []*const Node = if (list) blk: {
+            const got = try p.textArray(prec);
+            null_list = got == null;
+            const items = got orelse &.{};
+            const out = try p.arena.alloc(*const Node, items.len + 1);
+            @memcpy(out[1..], items);
+            break :blk out;
+        } else try p.arena.alloc(*const Node, 2);
+        if (!list) args[1] = try p.expr(prec);
+        const other = "a column of a type the module only tests for null";
+        switch (op) {
+            .get, .get_text, .path, .path_text => {
+                // `json` and `jsonb` both have them: a literal is ambiguous (42725)
+                if (left.unknown) return p.fail(error.TypeMismatch, "a literal of no type before a JSON operator");
+                if (left.type != .jsonb and left.type != .json) return p.fail(if (left.type == .other) error.Unsupported else error.TypeMismatch, "a JSON operator needs json or jsonb");
+                args[0] = left;
+                if (!list) {
+                    const k = args[1];
+                    // a literal is the key, a text; `integer` takes a `smallint`
+                    args[1] = if (k.unknown or k.type == .text) try p.coerce(k, .text) else if (k.type == .int2 or k.type == .int4) try p.coerce(k, .int4) else return p.fail(if (k.type == .other) error.Unsupported else error.TypeMismatch, "the key is a text, the index an integer");
+                }
+                const as_text = op == .get_text or op == .path_text;
+                if (null_list) return p.node(if (as_text) .text else left.type, .{ .constant = .null });
+                return p.callNode(if (as_text) .text else left.type, switch (op) {
+                    .get => .json_get,
+                    .get_text => .json_get_text,
+                    .path => .json_path,
+                    else => .json_path_text,
+                }, args);
+            },
+            .exists, .exists_any, .exists_all => {
+                if (!left.unknown and left.type != .jsonb) return p.fail(if (left.type == .other) error.Unsupported else error.TypeMismatch, "an operator of jsonb");
+                args[0] = try p.coerce(left, .jsonb);
+                if (op == .exists) {
+                    if (!args[1].unknown and args[1].type != .text) return p.fail(if (args[1].type == .other) error.Unsupported else error.TypeMismatch, "the key is a text");
+                    args[1] = try p.coerce(args[1], .text);
+                }
+                if (null_list) return p.node(.bool, .{ .constant = .null });
+                return p.callNode(.bool, switch (op) {
+                    .exists => .jsonb_exists,
+                    .exists_any => .jsonb_exists_any,
+                    else => .jsonb_exists_all,
+                }, args);
+            },
+            .contains, .contained => {
+                const b = args[1];
+                if (left.type == .other or b.type == .other) return p.fail(error.Unsupported, other);
+                // two literals fit the containment of arrays, ranges and jsonb alike (42725)
+                if (left.unknown and b.unknown) return p.fail(error.TypeMismatch, "two literals of no type");
+                for ([_]*const Node{ left, b }) |n| if (!n.unknown and n.type != .jsonb)
+                    return p.fail(error.TypeMismatch, "an operator of jsonb");
+                args[0] = try p.coerce(left, .jsonb);
+                args[1] = try p.coerce(b, .jsonb);
+                return p.callNode(.bool, if (op == .contains) .jsonb_contains else .jsonb_contained, args);
+            },
+        }
+    }
+
+    /// The `text[]` of `?|`, `?&`, `#>`, `#>>`: a literal (`'{a,b}'`, also
+    /// `'{a,b}'::text[]` as the server prints it) or `ARRAY[…]` of texts; one text node
+    /// per element; null for NULL.
+    fn textArray(p: *Parser, prec: u8) Error!?[]*const Node {
+        if (p.tok.kind == .string) {
+            const s = p.tok.text;
+            try p.next();
+            if (p.tok.kind == .typecast) {
+                try p.next();
+                const ty = try p.typeName();
+                if (ty.type != .text or ty.mod != .none) return p.fail(error.Unsupported, "keys or a path of another type than text[]");
+                try p.need(.lbracket);
+                try p.need(.rbracket);
+            }
+            const items = jsonb.textArray(p.arena, s) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidText => p.fail(error.InvalidLiteral, "a malformed array literal"),
+                else => p.fail(error.Unsupported, "an array literal the module does not read"),
+            };
+            const out = try p.arena.alloc(*const Node, items.len);
+            for (out, items) |*n, it| n.* = try p.node(.text, .{ .constant = if (it) |x| .{ .text = x } else .null });
+            return out;
+        }
+        if (!p.word("array") and p.tok.kind != .lparen) {
+            // anything else is no text[] (the module has no array columns), or NULL
+            const n = try p.expr(prec);
+            if (n.unknown and n.op == .constant and n.op.constant == .null) return null;
+            return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "keys or a path are a text[]");
+        }
+        const items = try p.array();
+        for (items) |n| if (n.type != .text) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "keys or a path are texts");
+        return items;
     }
 
     fn comparison(op: []const u8) ?ast.Cmp {
@@ -921,6 +1038,7 @@ pub const Parser = struct {
         if (try p.takeWord("true")) return p.isNode(try p.boolean(left), .true, negate);
         if (try p.takeWord("false")) return p.isNode(try p.boolean(left), .false, negate);
         if (try p.takeWord("unknown")) return p.isNode(try p.boolean(left), .null, negate);
+        if (try p.takeWord("json")) return p.isJson(left, negate);
         if (try p.takeWord("distinct")) {
             try p.needWord("from");
             const right = try p.expr(Prec.is);
@@ -929,6 +1047,30 @@ pub const Parser = struct {
             return p.node(.bool, .{ .distinct = .{ .a = try p.forComparison(left, t), .b = try p.forComparison(right, t), .negate = negate } });
         }
         return p.fail(if (p.tok.kind == .ident) error.Unsupported else error.Syntax, "IS takes NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM");
+    }
+
+    /// `v IS [NOT] JSON [VALUE | ARRAY | OBJECT | SCALAR] [WITH | WITHOUT UNIQUE [KEYS]]`
+    /// (PostgreSQL 16) of a text, a `json` or a `jsonb`.
+    fn isJson(p: *Parser, left: *const Node, negate: bool) Error!*const Node {
+        var t: ast.JsonTest = .{};
+        if (try p.takeWord("value")) {} else if (try p.takeWord("array")) {
+            t.kind = .array;
+        } else if (try p.takeWord("object")) {
+            t.kind = .object;
+        } else if (try p.takeWord("scalar")) t.kind = .scalar;
+        if (p.word("with") or p.word("without")) {
+            t.unique = p.word("with");
+            try p.next();
+            try p.needWord("unique");
+            _ = try p.takeWord("keys");
+        }
+        // `char(n)` and `bytea` are taken too: the module has no values of them
+        if (!left.unknown and left.type != .text and left.type != .json and left.type != .jsonb)
+            return p.fail(if (left.type == .other) error.Unsupported else error.TypeMismatch, "IS JSON takes a text, json or jsonb");
+        const args = try p.arena.alloc(*const Node, 1);
+        args[0] = try p.coerce(left, if (left.unknown) .text else left.type);
+        const n = try p.node(.bool, .{ .call = .{ .func = .is_json, .args = args, .json = t } });
+        return if (negate) p.node(.bool, .{ .not = n }) else n;
     }
 
     fn between(p: *Parser, operand: *const Node, negate: bool) Error!*const Node {
@@ -1187,9 +1329,11 @@ pub const Parser = struct {
         const from = n.type;
         const to = ty.type;
         if (!n.unknown and from == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        // jsonb to a number or a boolean: the server's casts of a scalar, not here
+        if (!n.unknown and from == .jsonb and to != .text and to != .json and to != .jsonb) return p.fail(error.Unsupported, "a cast of jsonb to a scalar type");
         const arg = if (n.unknown) try p.coerce(n, to) else n;
         if (!n.unknown and from != to) {
-            const ok = from == .text or to == .text or (from.isNumber() and to.isNumber()) or
+            const ok = from == .text or to == .text or (from == .json and to == .jsonb) or (from == .jsonb and to == .json) or (from.isNumber() and to.isNumber()) or
                 (from == .bool and to == .int4) or (from == .int4 and to == .bool) or
                 (from.isPoint() and to.isPoint() or (from == .timestamp or from == .timestamptz or from == .interval) and to == .time or from == .time and to == .interval);
             if (!ok) return p.fail(error.TypeMismatch, "no such conversion");
@@ -1344,7 +1488,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract, to_char, to_date, to_timestamp, to_number };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract, to_char, to_date, to_timestamp, to_number, jsonb_typeof, json_typeof };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1367,6 +1511,7 @@ pub const Parser = struct {
                 if (args.len == 0) return p.fail(error.Syntax, "a function without arguments");
                 const t = try p.common(args);
                 if (f != .coalesce) try p.ordered(t);
+                if (f != .coalesce) try p.equatable(t);
                 for (args) |*a| a.* = try p.coerce(a.*, t);
                 return p.callNode(t, switch (f) {
                     .coalesce => .coalesce,
@@ -1377,6 +1522,7 @@ pub const Parser = struct {
             .nullif => {
                 if (args.len != 2) return p.fail(error.Syntax, "NULLIF takes two values");
                 const t = try p.common(args);
+                try p.equatable(t);
                 // two integers are compared as they are, and the first keeps its type
                 const first = args[0].type;
                 const result = if (t.isInt() and !args[0].unknown) first else t;
@@ -1719,6 +1865,13 @@ pub const Parser = struct {
                     .to_timestamp => .to_timestamp,
                     else => .to_number,
                 }, args);
+            },
+            .jsonb_typeof, .json_typeof => {
+                try p.count(args, 1, 1);
+                const t: Type = if (f == .jsonb_typeof) .jsonb else .json;
+                if (args[0].type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+                args[0] = try p.coerce(args[0], t);
+                return p.callNode(.text, if (f == .jsonb_typeof) .jsonb_typeof else .json_typeof, args);
             },
             .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
             .trim, .extract, .position, .substring, .overlay => unreachable,

@@ -23,22 +23,22 @@ COLUMNS = [
     ("b", "boolean"), ("c", "boolean"), ("s", "smallint"), ("i", "integer"), ("j", "integer"), ("l", "bigint"),
     ("p", "numeric(12,2)"), ("q", "numeric(12,3)"), ("n", "numeric"), ("t", "text"), ("v", "character varying(20)"),
     ("d", "date"), ("e", "date"), ("o", "timestamp with time zone"),
-    ("w", "timestamp without time zone"), ("m", "time without time zone"), ("k", "interval"),
+    ("w", "timestamp without time zone"), ("m", "time without time zone"), ("k", "interval"), ("jb", "jsonb"), ("js", "json"),
 ]
 # The session's time zone: summer time and history before 1970 both matter.
 ZONE = os.environ.get("PGEXPR_ZONE", "Europe/Prague")
 ROWS = [
     ["t", "f", "3", "7", "-2", "9000000000", "19.90", "2.500", "0.335", "abc", "a_b%", "2026-01-31", "2026-02-28", "2026-01-01 10:00:00+00",
-     "2026-03-29 02:30:00", "10:30:00", "1 day 02:00:00"],
-    [None] * 17,
+     "2026-03-29 02:30:00", "10:30:00", "1 day 02:00:00", '{"a": 1, "b": [1, 2, "x"], "c": {"d": null}}', '{"a":1, "a":2, "b" : [1,  2]}'],
+    [None] * 19,
     ["f", None, "-32768", "-2147483648", "-1", "-9223372036854775808", "-0.01", "0.000", "123456789012345678901234567890.5", "", None, "2024-02-29", None,
-     "1900-01-01 00:00:00", "0044-03-15 12:00:00 BC", "24:00:00", "-1 mons +3 days -04:00:00"],
+     "1900-01-01 00:00:00", "0044-03-15 12:00:00 BC", "24:00:00", "-1 mons +3 days -04:00:00", '[1, "a", null, true, {"a": 2}]', r'[1, "x\u00e9"]'],
     [None, "t", "0", "0", "5", "1", "9999999999.99", "0.001", "-7.25", " příliš žluťoučký ", "kůň", "0001-01-01", "9999-12-31", "2026-10-25 02:30:00",
-     "2024-02-29 23:59:59.999999", "00:00:00", "1 year 2 mons"],
+     "2024-02-29 23:59:59.999999", "00:00:00", "1 year 2 mons", '"abc"', r'"\u0041"'],
     ["t", "t", "32767", "2147483647", "1", "9223372036854775807", "100.00", "33.333", "0.00000000000000000001", "a\\b", "ABC", "2025-12-29", "2025-12-29",
-     "2026-03-29 02:30:00", "1970-01-01 00:00:00", "23:59:59.5", "00:00:00.000001"],
+     "2026-03-29 02:30:00", "1970-01-01 00:00:00", "23:59:59.5", "00:00:00.000001", "1.50", " 12.0 "],
     ["f", "f", None, "12", "0", None, "0.50", "-1.005", "10000", "aXbXc", "x", "1970-01-01", "2000-12-31", "2026-06-15 12:00:00-04",
-     "294276-12-31 23:59:59", "12:00:00", "36:00:00"],
+     "294276-12-31 23:59:59", "12:00:00", "36:00:00", "{}", "null"],
 ]
 INTS = ["0", "1", "2", "3", "7", "10", "100", "32768", "2147483647", "2147483648", "9223372036854775807"]
 NUMS = ["0.5", "1.0", "2.50", "0.335", ".1", "3.", "1e3", "1.5e-3", "12345678901234567890", "0.00", "99.995"]
@@ -1125,6 +1125,234 @@ EDGES = [
     "to_timestamp(t, 'YYYY')", 'to_timestamp(t, t)', "to_timestamp(NULL, 'YYYY')", "to_timestamp('2024', NULL)", "to_timestamp(1, 'YYYY')",
     "to_timestamp('2024', 'YYYY', 'x')", "to_timestamp(o, 'YYYY')", "to_timestamp(d, 'YYYY')",
 ]
+
+
+# JSON (jsonb and json): the text in and out, the accessors, existence, containment,
+# IS JSON, the order of kinds. One per line; asked over every row like the rest.
+JSON_EDGES = [x for x in r"""
+'{"b": 1, "a": 2, "aa": 3, "a": 4}'::jsonb
+'[1,2,{"x":[]},{}]'::jsonb
+' {"c" : {"b":[ ], "a" : { } } } '::jsonb
+'{"b":{"z":1,"y":{"y":2,"y":3}}}'::jsonb
+'1.0E+2'::jsonb
+'-0.0'::jsonb
+'-0'::jsonb
+'[1e-3, 2E2, 0.10, -1.5e+1, 10e-1]'::jsonb
+'123456789012345678901234567890.123456789e-5'::jsonb
+'"\u0041\u00e9\ud83d\ude00\/\"\\"'::jsonb
+'"\u0001\u001f\b\f\n\r\t"'::jsonb
+'"\uD83D\uDE00"'::jsonb
+'{"\u0061": 1, "a": 2}'::jsonb
+'{"": 0, "a b": [], "é": {}}'::jsonb
+'[[[[[[[[[[1]]]]]]]]]]'::jsonb
+'null'::jsonb
+'true'::jsonb
+'{'::jsonb
+'[1,]'::jsonb
+'01'::jsonb
+'1.'::jsonb
+'.5'::jsonb
+'+1'::jsonb
+'TRUE'::jsonb
+'nul'::jsonb
+'1 2'::jsonb
+''::jsonb
+'{"a" 1}'::jsonb
+'{"a":1,}'::jsonb
+'{1:2}'::jsonb
+'"\x"'::jsonb
+'"\u12"'::jsonb
+'"\u0000"'::jsonb
+'"\ud800"'::jsonb
+'"\ude00"'::jsonb
+'"\uD800\u0041"'::jsonb
+'"\u0000"'::json
+'"\ud800"'::json
+'{"a" 1}'::json
+'{"a":1,  "a":2}'::json
+' [1] '::json::jsonb
+'[1, 2]'::jsonb::json
+'{"a":1, "a":2}'::jsonb::json
+('1e99999999999' || left(t, 0))::jsonb
+('[1' || left(t, 0))::jsonb
+('{"a":"\u0000"}' || left(t, 0))::jsonb
+t::jsonb
+t::json
+jb
+js
+jb::text
+js::text
+jb::json
+js::jsonb
+jb::text::jsonb
+jb::json::jsonb = jb
+jb -> 'a'
+jb -> 'b'
+jb ->> 'b'
+jb -> 'b' -> -1
+jb -> 'b' ->> 1
+jb -> 'b' -> 3
+jb -> 'b' -> -4
+jb -> 0
+jb -> -1
+jb ->> 0
+jb ->> -1
+jb -> j
+jb -> s
+jb -> t
+jb -> NULL
+jb -> 'c' -> 'd'
+jb -> 'c' ->> 'd'
+jb -> 1::smallint
+jb -> 1::bigint
+jb #> '{b,1}'
+jb #>> '{b,2}'
+jb #> '{}'
+jb #>> '{}'
+jb #> '{c,d}'
+jb #>> '{c,d}'
+jb #> '{b,-1}'
+jb #> '{b, " 1"}'
+jb #> '{b,x}'
+jb #> '{a,NULL}'
+jb #> ARRAY['b', '-1']
+jb #> ARRAY['b', t]
+jb #> '{1}'
+jb #> NULL
+jb #> t
+'5'::jsonb -> 0
+'5'::jsonb -> -1
+'5'::jsonb -> 1
+'"a"'::jsonb ->> 0
+'"x"'::jsonb #>> '{}'
+'null'::jsonb #>> '{}'
+'[1,2]'::jsonb #> '{-2147483648}'
+'{"a":1}' -> 'a'
+'{"a":{"b":1}}'::jsonb #> '{a,b}' = '1'
+js -> 'a'
+js ->> 'a'
+js -> 'b'
+js -> 'b' -> 1
+js #> '{b,0}'
+js #>> '{b,0}'
+js #> '{}'
+js #>> '{}'
+js -> 0
+js -> -1
+js ->> -1
+js ->> 1
+js -> NULL
+'[1, "x\u00e9"]'::json ->> -1
+'[1, "x\u00e9"]'::json -> -1
+' 12.0 '::json #> '{}'
+' null '::json #>> '{}'
+'"\u0041"'::json -> 0
+'{"a":{"b":1}, "a":{"c":2}}'::json #> '{a,b}'
+'{"a":{"b":1}, "a":{"c":2}}'::json #> '{a,c}'
+'{"a":{"b":1}, "a":5}'::json #> '{a,b}'
+'{"a":1, "b":"\u0000"}'::json -> 'a'
+'[1, "\ud800"]'::json ->> 0
+'[[1,2],[3]]'::json #>> '{0}'
+jb ? 'a'
+jb ? 'd'
+jb ? t
+jb ? NULL
+jb ?| '{a,zz}'
+jb ?| '{}'
+jb ?& '{a,b}'
+jb ?& '{}'
+jb ?& ARRAY['a', NULL]
+jb ?| ARRAY[t]
+jb ?| NULL
+'["a", 1]'::jsonb ? 'a'
+'["a", 1]'::jsonb ? '1'
+'"a"'::jsonb ? 'a'
+'{"a":1}' ? 'a'
+t ? 'a'
+jb ? 1
+jb @> '{"a":1}'
+jb @> '{"a":1.0}'
+jb @> '{"b":[2]}'
+jb @> '{"b":[2,2,1]}'
+jb @> '{"c":{}}'
+jb @> '{}'
+jb @> '[]'
+jb @> '"a"'
+jb @> '1.5'
+jb <@ '{"a":1, "b":[1,2,"x"], "c":{"d":null}, "e":0}'
+jb <@ '[1, "a", null, true, {"a": 2, "b": 3}, 4]'
+jb @> jb
+jb @> NULL
+'[1,2,[3]]'::jsonb @> '[3]'
+'[1,2,[3]]'::jsonb @> '[[3]]'
+'[1,2]'::jsonb @> '1'
+'1'::jsonb @> '[1]'
+'[{"a":1,"b":2}]'::jsonb @> '[{"a":1}]'
+'{"a":1}' @> '{"a":1}'
+jb @> t
+jsonb_typeof(jb)
+jsonb_typeof(jb -> 'a')
+jsonb_typeof(jb -> 'b' -> 2)
+jsonb_typeof(jb #> '{c,d}')
+jsonb_typeof('false')
+jsonb_typeof(NULL)
+jsonb_typeof(t)
+jsonb_typeof(js)
+json_typeof(js)
+json_typeof(js -> 'b')
+json_typeof('  "x" ')
+json_typeof(' -1e5 ')
+json_typeof('{')
+json_typeof(jb)
+t IS JSON
+t IS NOT JSON
+t IS JSON SCALAR
+js IS JSON
+js IS JSON WITH UNIQUE KEYS
+js IS JSON WITHOUT UNIQUE KEYS
+js IS JSON ARRAY
+js IS NOT JSON OBJECT WITH UNIQUE
+jb IS JSON OBJECT
+jb IS JSON SCALAR WITH UNIQUE KEYS
+jb IS JSON VALUE
+jb -> 'a' IS JSON SCALAR
+'{"a":1,"a":2}' IS JSON WITH UNIQUE KEYS
+'[{"a":1,"a":2}]' IS JSON WITH UNIQUE KEYS
+'{"a":1,"\u0061":2}' IS JSON WITH UNIQUE KEYS
+'"\ud800"' IS JSON
+'"\ud800"' IS JSON WITH UNIQUE KEYS
+'' IS JSON
+'[1]' IS NOT JSON SCALAR
+NULL::text IS JSON
+i IS JSON
+jb = jb
+jb <> js::jsonb
+jb = '{"c": {"d": null}, "b": [1, 2, "x"], "a": 1.0}'
+jb < '[]'
+jb > '{}'
+jb >= '1'
+jb < 'null'
+jb IN ('{}', '[]', '"abc"')
+jb IS DISTINCT FROM js::jsonb
+nullif(jb, '{}')
+coalesce(jb -> 'zz', jb)
+'1'::jsonb > '[]'
+'1'::jsonb < '[0]'
+'[]'::jsonb < '{}'
+'[1,2]'::jsonb < '[1,3]'
+'[1,2,3]'::jsonb > '[9]'
+'{"a":1}'::jsonb < '{"a":1, "b":0}'
+'true'::jsonb > '1'
+'1'::jsonb > '"a"'
+'"a"'::jsonb < '"b"'
+'{"a":1}'::jsonb < '{"b":1}'
+'"a"'::jsonb = '"b"'
+js = js
+jb || t
+js || t
+jb::text || 'x'
+""".split("\n") if x]
+EDGES = EDGES + JSON_EDGES
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
           "century", "decade", "millennium", "julian"]
 # only a timestamptz has these
@@ -1155,7 +1383,17 @@ RE_WORDS = [r"\m", r"\M", r"\y", r"\Y", "[[:<:]]", "[[:>:]]"]
 RE_ASCII = ["i::text", "p::text", "d::text", "s::text", "q::text", "'abc 12_x'", "'A-b c.D'", "'x_9 Y'"]
 RE_FLAGS = ["", "i", "c", "ic", "q", "s", "t"]
 SIM_ATOMS = ["a", "b", "c", "X", "%", "%", "_", "[abc]", "[^a]", "[a-c]", r"\%", r"\_", ".", "ů", "(a|X)", "(b|%)", "ž"]
-SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval"}
+SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval", "json": "jsonb"}
+
+# Pieces of random JSON texts: keys that repeat (also through an escape), strings with
+# escapes, big and exponent numbers. No escape that de-escapes to a line break or a
+# tab: a vector is one line of tab-separated fields.
+JKEYS = ['"a"', '"b"', '"aa"', '""', r'"\u0061"', '"é"', '"a b"', '"c"']
+JSTRS = ['"x"', '""', r'"\u00e9"', r'"\ud83d\ude00"', r'"a\"b"', r'"\\"', r'"\/"', r'"\u0007"', '"é"', '"1"', '"a"']
+JNUMS = ["0", "-0", "1", "-1.50", "1e3", "1E-2", "2.5e+1", "12345678901234567890123", "0.000001", "-0.0", "1.0", "7"]
+JPATHS = ["'{a}'", "'{b}'", "'{b,0}'", "'{b,-1}'", "'{}'", "'{c,d}'", "'{a,b}'", "'{1}'", "'{-1}'", "'{\" a\"}'", "'{0,a}'", "'{a,NULL}'"]
+JKINDS = ["", " VALUE", " OBJECT", " ARRAY", " SCALAR"]
+JUNIQUE = ["", "", " WITH UNIQUE KEYS", " WITHOUT UNIQUE KEYS", " WITH UNIQUE"]
 
 # A literal stands between \x01 and \x03, its type after \x02: plain() drops the
 # marks, unfolded() hides the literal in a subquery. The planner computes
@@ -1455,6 +1693,7 @@ class Gen:
             lambda: f"to_char({self.sub(r.choice(['num', 'int']), d)}, {self.tpl_lit(self.num_template())})",
             lambda: f"initcap({self.subject(d, True)})",
             lambda: f"chr({lit(r.choice(['65', '382', '128512', '0', '-1', '55296', '1114112']))})",
+            lambda: self.json_text(d),
             lambda: self.case("text", d),
         )
 
@@ -1597,7 +1836,7 @@ class Gen:
             return self.pick(*leaf)
         numbers = lambda: r.choice(["int", "num", "int"])
         nots = lambda: r.choice(["", "not "])
-        kind = lambda: r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"])
+        kind = lambda: r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv", "json"])
 
         def same():
             k = kind()
@@ -1663,7 +1902,76 @@ class Gen:
             lambda: f"coalesce({self.bool(d - 1)}, {self.bool(d - 1)})",
             lambda: f"isfinite({self.sub(r.choice(['date', 'ts', 'tz', 'iv']), d)})",
             lambda: f"isfinite({self.sub(r.choice(['date', 'ts', 'tz', 'iv']), d)})",
+            lambda: self.json_bool(d),
+            lambda: self.json_bool(d),
             lambda: self.case("bool", d),
+        )
+
+    def jtext(self, d):
+        """A random JSON text: nested arrays and objects, empty ones, duplicate keys."""
+        r = self.r
+        k = r.random()
+        if d <= 0 or k < 0.35:
+            return r.choice([r.choice(JSTRS), r.choice(JNUMS), r.choice(JNUMS), "true", "false", "null"])
+        sep = lambda: r.choice([",", ", ", " , "])
+        if k < 0.65:
+            return "[" + sep().join(self.jtext(d - 1) for _ in range(r.randint(0, 3))) + "]"
+        return "{" + sep().join(f"{r.choice(JKEYS)}{r.choice([':', ': ', ' : '])}{self.jtext(d - 1)}" for _ in range(r.randint(0, 3))) + "}"
+
+    def jlit(self, kind="jsonb"):
+        return lit("'" + self.jtext(self.r.randint(0, 3)) + "'::" + kind)
+
+    def jkey(self):
+        r = self.r
+        return r.choice([lit("'a'", "text"), lit("'b'", "text"), lit("'aa'", "text"), lit("'zz'", "text"), lit("''", "text"), lit("'é'", "text"),
+                         lit("0"), lit("1"), lit("-1"), lit("2"), "j", "s", "t"])
+
+    def json(self, d):
+        """A jsonb."""
+        r = self.r
+        leaf = [lambda: "jb", lambda: self.jlit(), lambda: "js::jsonb"]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"{self.sub('json', d)} -> {self.jkey()}",
+            lambda: f"{self.sub('json', d)} #> {lit(r.choice(JPATHS), 'text[]')}",
+            lambda: f"(js -> {self.jkey()})::jsonb",
+            lambda: f"(js #> {lit(r.choice(JPATHS), 'text[]')})::jsonb",
+            lambda: f"{self.jlit('json')}::jsonb",
+            lambda: f"coalesce({self.json(d - 1)}, {self.jlit()})",
+            lambda: f"nullif({self.json(d - 1)}, {self.jlit()})",
+            lambda: f"({self.text(d - 1)})::jsonb",
+            lambda: self.case("json", d),
+        )
+
+    def json_bool(self, d):
+        """A condition on a jsonb or a json."""
+        r = self.r
+        nots = r.choice(["", "NOT "])
+        return self.pick(
+            lambda: f"{self.sub('json', d)} ? {r.choice([lit(chr(39) + r.choice(['a', 'b', 'x', 'zz', 'é']) + chr(39), 'text'), 't'])}",
+            lambda: f"{self.sub('json', d)} {r.choice(['?|', '?&'])} {lit(r.choice(JPATHS), 'text[]')}",
+            lambda: f"{self.sub('json', d)} {r.choice(['@>', '<@'])} {r.choice([self.jlit(), self.sub('json', d)])}",
+            lambda: f"{self.sub('json', d)} {r.choice(['=', '<>', '<', '<=', '>', '>='])} {r.choice([self.jlit(), self.sub('json', d)])}",
+            lambda: f"{r.choice(['t', 'js', 'jb', lit(chr(39) + self.jtext(2) + chr(39), 'text'), self.jlit('json')])} IS {nots}JSON{r.choice(JKINDS)}{r.choice(JUNIQUE)}",
+            lambda: f"{self.sub('json', d)} IS {nots}JSON{r.choice(JKINDS)}{r.choice(JUNIQUE)}",
+            lambda: f"(js -> {self.jkey()}) IS {nots}NULL",
+            lambda: f"{self.sub('json', d)} IS {nots}DISTINCT FROM {self.jlit()}",
+        )
+
+    def json_text(self, d):
+        """A text out of a jsonb or a json."""
+        r = self.r
+        return self.pick(
+            lambda: f"{self.sub('json', d)} ->> {self.jkey()}",
+            lambda: f"{self.sub('json', d)} #>> {lit(r.choice(JPATHS), 'text[]')}",
+            lambda: f"js ->> {self.jkey()}",
+            lambda: f"{r.choice(['js', self.jlit('json')])} #>> {lit(r.choice(JPATHS), 'text[]')}",
+            lambda: f"jsonb_typeof({self.json(d - 1)})",
+            lambda: f"json_typeof({r.choice(['js', 'js -> ' + self.jkey(), self.jlit('json')])})",
+            lambda: f"({self.json(d - 1)})::text",
+            lambda: f"(js -> {self.jkey()})::text",
         )
 
     def regex(self, d=2, classes=False, lazy=True, groups=True):
@@ -1761,10 +2069,10 @@ def main():
     # an edge that names no column is the same on every row: one row answers it
     const = [not colname.search(re.sub(r"'(?:[^']|'')*'", "''", e)) for e, _, _ in exprs]
     for k in range(a.count):
-        if k % 12 == 11:
+        if k % 13 == 12:
             e, boolean = g.wrong(), False
         else:
-            kind = ["bool", "num", "bool", "int", "text", "bool", "date", "ts", "bool", "tz", "time", "iv"][k % 12]
+            kind = ["bool", "num", "bool", "int", "text", "bool", "date", "ts", "bool", "tz", "time", "json", "iv"][k % 13]
             e, boolean = getattr(g, kind)(g.r.randint(1, 3)), kind == "bool"
         if len(plain(e)) <= 300:
             exprs.append((plain(e), unfolded(e), boolean))
@@ -1785,7 +2093,9 @@ def main():
             "SELECT r || E'\\t' || a || E'\\t' || e FROM y, LATERAL (SELECT (k + o) % 6 AS r UNION SELECT (k + o + 1 + k / 6 % 5) % 6"
             f" UNION SELECT generate_series(0, 5) WHERE k < {len(set(EDGES))}) rr,"
             " LATERAL (SELECT answer(r, e) AS a, answer(r, u) AS b OFFSET 0) z WHERE (r = 0 OR NOT c) AND e IS NOT NULL AND length(e) <= 600 AND length(a) < 300"
-            " AND split_part(a, E'\\t', 2) = split_part(b, E'\\t', 2) ORDER BY k, o, r;",
+            " AND split_part(a, E'\\t', 2) = split_part(b, E'\\t', 2)"
+            # a line break or a tab in a value would break the line of its vector
+            " AND strpos(a, E'\\n') = 0 AND strpos(a, E'\\r') = 0 AND split_part(a, E'\\t', 3) = '' ORDER BY k, o, r;",
             "ROLLBACK;"]
     out = subprocess.run(shlex.split(os.environ["PSQL"]) + ["-q", "-X"], input="\n".join(sql), text=True, capture_output=True, check=False)
     if out.returncode:

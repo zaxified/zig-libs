@@ -11,6 +11,7 @@ const ast = @import("ast.zig");
 const datetime = @import("datetime.zig");
 const format = @import("format.zig");
 const are = @import("are.zig");
+const jsonb = @import("jsonb.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 const Value = ast.Value;
@@ -20,7 +21,8 @@ pub const Error = error{
     DivisionByZero,
     /// A number outside its type or a date outside the calendar: 22003, 22008.
     OutOfRange,
-    /// A text that is no value of the type it is converted to: 22P02, 22007.
+    /// A text that is no value of the type it is converted to: 22P02, 22007; and
+    /// 22P05, a `\u0000` escape in a `jsonb` (or in a `json` its accessors read).
     InvalidText,
     /// A LIKE pattern that ends with its escape character, an escape of
     /// `SIMILAR` longer than one character: 22025.
@@ -136,6 +138,11 @@ fn inputPlain(a: Allocator, s: []const u8, t: Type) Error!Value {
             return .{ .numeric = try inputNumeric(a, x) };
         },
         .date => return .{ .date = try inputDate(std.mem.trim(u8, s, blanks)) },
+        .jsonb => return .{ .jsonb = jsonb.parse(a, s, jsonNumber) catch |e| return jsonErr(e) },
+        .json => {
+            jsonb.validate(a, s) catch |e| return jsonErr(e);
+            return .{ .json = s };
+        },
         .timestamp, .timestamptz, .time, .interval => unreachable,
         .other => return error.Unsupported,
     }
@@ -158,6 +165,20 @@ fn inputBool(x: []const u8) Error!bool {
     if (starts(u8, "true", s) or starts(u8, "yes", s) or std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "1")) return true;
     if (starts(u8, "false", s) or starts(u8, "no", s) or std.mem.eql(u8, s, "of") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return false;
     return error.InvalidText;
+}
+
+/// `numeric_in` of a number of a `jsonb`.
+pub fn jsonNumber(a: Allocator, x: []const u8) jsonb.NumberError!BigDecimal {
+    return inputNumeric(a, x);
+}
+
+fn jsonErr(e: jsonb.Error) Error {
+    return switch (e) {
+        error.InvalidText => error.InvalidText,
+        error.OutOfRange => error.OutOfRange,
+        error.Unsupported => error.Unsupported,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 fn inputNumeric(a: Allocator, x: []const u8) Error!BigDecimal {
@@ -208,6 +229,8 @@ pub fn print(a: Allocator, v: Value, zone: ?*const datetime.Zone) Error!?[]const
         },
         .time => |t| try datetime.printTime(a, t),
         .interval => |i| try datetime.printInterval(a, i),
+        .jsonb => |j| jsonb.print(a, j) catch |e| return jsonErr(e),
+        .json => |s| s,
     };
 }
 
@@ -305,7 +328,7 @@ const Ctx = struct {
                 const a = try c.get(x.a);
                 const b = try c.get(x.b);
                 if (a == .null or b == .null) return .null;
-                return .{ .bool = x.op.holds(try c.order(a, b)) };
+                return .{ .bool = try c.holds(x.op, a, b) };
             },
             .arith => |x| {
                 const a = try c.get(x.a);
@@ -331,7 +354,7 @@ const Ctx = struct {
             .distinct => |x| {
                 const a = try c.get(x.a);
                 const b = try c.get(x.b);
-                const differ = if (a == .null or b == .null) a != .null or b != .null else try c.order(a, b) != .eq;
+                const differ = if (a == .null or b == .null) a != .null or b != .null else !try c.equal(a, b);
                 return .{ .bool = differ != x.negate };
             },
             .any => |x| {
@@ -347,7 +370,7 @@ const Ctx = struct {
                         seen_null = true;
                         continue;
                     }
-                    if (x.op.holds(try c.order(v, e)) != x.all) return .{ .bool = !x.all };
+                    if (try c.holds(x.op, v, e) != x.all) return .{ .bool = !x.all };
                 }
                 return if (seen_null) .null else .{ .bool = x.all };
             },
@@ -377,6 +400,8 @@ const Ctx = struct {
             },
             .call => |x| return switch (x.func) {
                 .regexp_substring, .similar_substring, .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace, .regexp_replace_at => c.regexpCall(x.func, x.args, x.prog, x.similar),
+                .is_json => c.isJson(x.args[0], x.json),
+                .json_path, .json_path_text, .jsonb_exists_any, .jsonb_exists_all => c.jsonList(x.func, x.args),
                 else => c.call(x.func, x.args, x.field, x.unit),
             },
             .shared => |x| {
@@ -409,7 +434,29 @@ const Ctx = struct {
             .timestamptz => |x| std.math.order(x, b.timestamptz),
             .time => |x| std.math.order(x, b.time),
             .interval => |x| std.math.order(x.span(), b.interval.span()),
+            // two strings that differ: the database's collation orders them
+            .jsonb => |x| switch (jsonb.order(c.a, x, b.jsonb) catch |e| return jsonErr(e)) {
+                .lt => .lt,
+                .eq => .eq,
+                .gt => .gt,
+                .collation => error.Unsupported,
+            },
+            // the server has no comparison of `json`; the parser refuses it
+            .json => unreachable,
         };
+    }
+
+    /// Whether two values of one type, neither null, are equal: `jsonb`'s strings
+    /// are equal by their bytes, whatever the collation.
+    fn equal(c: Ctx, a: Value, b: Value) Error!bool {
+        if (a == .jsonb) return (jsonb.order(c.a, a.jsonb, b.jsonb) catch |e| return jsonErr(e)) == .eq;
+        return try c.order(a, b) == .eq;
+    }
+
+    /// `op` of two values, neither null.
+    fn holds(c: Ctx, op: ast.Cmp, a: Value, b: Value) Error!bool {
+        if (op == .eq or op == .ne) return try c.equal(a, b) == (op == .eq);
+        return op.holds(try c.order(a, b));
     }
 
     fn arith(c: Ctx, op: ast.Arith, a: Value, b: Value, t: Type) Error!Value {
@@ -538,6 +585,14 @@ const Ctx = struct {
                 .time => |t| .{ .interval = .{ .micros = t } },
                 else => try input(c.a, v.text, to, zone),
             },
+            .jsonb => switch (v) {
+                .json => |s| try input(c.a, s, .jsonb, zone),
+                else => try input(c.a, v.text, to, zone),
+            },
+            .json => switch (v) {
+                .jsonb => |j| .{ .json = jsonb.print(c.a, j) catch |e| return jsonErr(e) },
+                else => try input(c.a, v.text, to, zone),
+            },
             .other => return error.Unsupported,
         };
         switch (mod) {
@@ -620,7 +675,7 @@ const Ctx = struct {
                 const a = try c.get(args[0]);
                 const b = try c.get(args[1]);
                 if (a == .null or b == .null) return a;
-                return if (try c.order(a, b) == .eq) .null else a;
+                return if (try c.equal(a, b)) .null else a;
             },
             .concat, .concat_ws => {
                 // every value is computed; then each one that is not null by its type's output
@@ -824,6 +879,23 @@ const Ctx = struct {
                 return .{ .numeric = r };
             },
             .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
+            .is_json, .json_path, .json_path_text, .jsonb_exists_any, .jsonb_exists_all => unreachable,
+            .json_get, .json_get_text => {
+                const as_text = f == .json_get_text;
+                if (a == .json) {
+                    const step: jsonb.Step = if (b == .int) .{ .index = b.int } else .{ .key = b.text };
+                    const r = jsonb.jsonGet(c.a, a.json, &.{step}, as_text) catch |e| return jsonErr(e);
+                    const t = r orelse return .null;
+                    return if (as_text) .{ .text = t } else .{ .json = t };
+                }
+                const j = (if (b == .int) jsonb.element(a.jsonb, b.int) else jsonb.field(a.jsonb, b.text)) orelse return .null;
+                return c.jsonResult(j, as_text);
+            },
+            .jsonb_exists => return .{ .bool = jsonb.exists(a.jsonb, b.text) },
+            .jsonb_contains => return .{ .bool = jsonb.contains(c.a, a.jsonb, b.jsonb) catch |e| return jsonErr(e) },
+            .jsonb_contained => return .{ .bool = jsonb.contains(c.a, b.jsonb, a.jsonb) catch |e| return jsonErr(e) },
+            .jsonb_typeof => return .{ .text = jsonb.typeName(a.jsonb) },
+            .json_typeof => return .{ .text = jsonb.jsonTypeName(a.json) },
             .to_char => switch (a) {
                 .int => |n| return .{ .text = try format.intToChar(c.a, n, args[0].type == .int8, b.text) },
                 .numeric => |d| return .{ .text = try format.numericToChar(c.a, d, b.text) },
@@ -862,6 +934,56 @@ const Ctx = struct {
                 return .{ .int = try widthBucketFloat(try c.real(a), try c.real(b), try c.real(third), count) };
             },
         }
+    }
+
+    /// A part of a `jsonb` as `->`/`#>` give it, or as `->>`/`#>>` do: JSON's null is NULL.
+    fn jsonResult(c: Ctx, j: *const jsonb.Json, as_text: bool) Error!Value {
+        if (!as_text) return .{ .jsonb = j };
+        const t = jsonb.asText(c.a, j) catch |e| return jsonErr(e);
+        return if (t) |x| .{ .text = x } else .null;
+    }
+
+    /// `#>`, `#>>`, `?|`, `?&`: the value, then a list of texts, every one computed
+    /// before a null is looked at (the server builds the array first).
+    fn jsonList(c: Ctx, f: ast.Func, args: []const *const Node) Error!Value {
+        const vals = try c.a.alloc(Value, args.len);
+        for (vals, args) |*v, n| v.* = try c.get(n);
+        const x = vals[0];
+        if (x == .null) return .null;
+        const items = try c.a.alloc(?[]const u8, args.len - 1);
+        for (items, vals[1..]) |*it, v| it.* = if (v == .null) null else v.text;
+        if (f == .jsonb_exists_any or f == .jsonb_exists_all) {
+            // a null key is skipped
+            const all = f == .jsonb_exists_all;
+            for (items) |k| {
+                const key = k orelse continue;
+                if (jsonb.exists(x.jsonb, key) != all) return .{ .bool = !all };
+            }
+            return .{ .bool = all };
+        }
+        // a path with a null element gives null
+        for (items) |k| if (k == null) return .null;
+        const as_text = f == .json_path_text;
+        if (x == .json) {
+            const steps = try c.a.alloc(jsonb.Step, items.len);
+            for (steps, items) |*st, k| st.* = .{ .any = k.? };
+            const r = jsonb.jsonGet(c.a, x.json, steps, as_text) catch |e| return jsonErr(e);
+            const t = r orelse return .null;
+            return if (as_text) .{ .text = t } else .{ .json = t };
+        }
+        const j = jsonb.path(x.jsonb, items) orelse return .null;
+        return c.jsonResult(j, as_text);
+    }
+
+    /// `v IS JSON …`: a text or `json` checked as `json_validate` does, a `jsonb` valid by itself.
+    fn isJson(c: Ctx, n: *const Node, t: ast.JsonTest) Error!Value {
+        const v = try c.get(n);
+        return switch (v) {
+            .null => .null,
+            .jsonb => |j| .{ .bool = jsonb.isJsonb(j, t.kind) },
+            .json => |s| .{ .bool = jsonb.isJson(c.a, s, t.kind, t.unique) catch |e| return jsonErr(e) },
+            else => .{ .bool = jsonb.isJson(c.a, v.text, t.kind, t.unique) catch |e| return jsonErr(e) },
+        };
     }
 
     /// `make_date` … `make_interval`: the seconds are converted to a double where

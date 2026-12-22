@@ -6,6 +6,7 @@ const std = @import("std");
 const BigDecimal = @import("decimal").BigDecimal;
 const datetime = @import("datetime.zig");
 const are = @import("are.zig");
+const jsonb = @import("jsonb.zig");
 
 /// A PostgreSQL type this module computes with. `int2`…`int8` keep their own
 /// ranges: `int4 * int4` overflows where the server's does.
@@ -25,7 +26,11 @@ pub const Type = enum {
     /// `time without time zone`.
     time,
     interval,
-    /// Any other type (uuid, json, arrays, `char(n)`, floats, `timetz` …):
+    /// `jsonb`: the parsed value, its keys sorted and unique.
+    jsonb,
+    /// `json`: the text as it was given, only checked.
+    json,
+    /// Any other type (uuid, arrays, `char(n)`, floats, `timetz` …):
     /// such a column can only be asked whether it is null.
     other,
 
@@ -92,6 +97,8 @@ pub const names: std.StaticStringMap(Type) = .initComptime(.{
     .{ "time", .time },
     .{ "time without time zone", .time },
     .{ "interval", .interval },
+    .{ "jsonb", .jsonb },
+    .{ "json", .json },
 });
 
 /// How `lower`, `upper` and `ILIKE` change the case of a letter: that is the
@@ -132,6 +139,9 @@ pub const Value = union(enum) {
     /// Microseconds since midnight; 24:00:00 is a time too.
     time: i64,
     interval: datetime.Interval,
+    jsonb: *const jsonb.Json,
+    /// The text of a `json`, as it was given.
+    json: []const u8,
 };
 
 /// `numeric(p, s)` and `varchar(n)` of a cast.
@@ -302,7 +312,32 @@ pub const Func = enum {
     to_timestamp,
     /// `to_number(text, template)`.
     to_number,
+    /// `j -> key` and `j -> index` of a `jsonb` or `json`; the second argument's type
+    /// says which.
+    json_get,
+    /// `j ->> key`, `j ->> index`: the value as text.
+    json_get_text,
+    /// `j #> path`: the path's elements are the arguments after the first.
+    json_path,
+    /// `j #>> path`.
+    json_path_text,
+    /// `j ? key`.
+    jsonb_exists,
+    /// `j ?| keys`, `j ?& keys`: the keys are the arguments after the first.
+    jsonb_exists_any,
+    jsonb_exists_all,
+    /// `a @> b`, `a <@ b`.
+    jsonb_contains,
+    jsonb_contained,
+    jsonb_typeof,
+    json_typeof,
+    /// `v IS JSON [kind] [WITH UNIQUE KEYS]` of a text, `json` or `jsonb` (the call's
+    /// `json` field); `IS NOT JSON` is its negation.
+    is_json,
 };
+
+/// What `IS JSON` asks.
+pub const JsonTest = struct { kind: jsonb.Kind = .value, unique: bool = false };
 
 pub const Field = enum {
     year,
@@ -402,6 +437,8 @@ pub const Node = struct {
             prog: ?*const are.Program = null,
             /// The same for `similar_substring`.
             similar: ?*const are.SimilarSubstring = null,
+            /// The test of `is_json`.
+            json: JsonTest = .{},
         },
         /// `~`, `~*`, `!~`, `!~*`, `SIMILAR TO` (its pattern a call of
         /// `similar_to_escape`) and `regexp_like`.

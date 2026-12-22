@@ -247,6 +247,8 @@ test {
     _ = @import("make_test.zig");
     _ = @import("format.zig");
     _ = @import("format_test.zig");
+    _ = @import("jsonb.zig");
+    _ = @import("jsonb_test.zig");
 }
 
 // ---- tests -----------------------------------------------------------------
