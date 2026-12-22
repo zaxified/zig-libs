@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-14 · mutation 2026-12-11 (589/601, 12 eq) · src faf1125f593080dd
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_FUZZ) · ct 2026-11-19 (ctgrind; auth sign+verify HMAC-MD5 and HMAC-SHA-256 plain + strict, key tainted: 0 in-file)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_FUZZ) · ct 2026-11-19 (ctgrind; auth sign+verify HMAC-MD5 and HMAC-SHA-256 plain + strict, key tainted: 0 in-file) · panic 2026-12-22 (checksum.compute takes a buffer of any length; wire and limit inputs give errors)
 
 **Performance:** not measured
 
@@ -276,6 +276,13 @@ Offline only: a pure codec with no live-interop surface here. Run: `scripts/modt
 - **Non-default ID length in typed bodies (ISO 10589 ID Length 1-8).** Only 6 is wired; the rest return `UnsupportedIdLength` (the raw TLV walk is id-length-independent). Neither reference offers it: holo-isis and FRR isisd both hard-code a 6-octet system-id *(inferred from their packet code and docs)*, so a non-6 network is not interoperable with the majority anyway.
 - **MT-ID 0 in #222 / #235 / #237.** RFC 5120 says such a TLV is ignored; `tlvs.MtValue.split` reports it as `MtIdZero` and the caller skips it; the builders refuse MT ID 0.
 - **The long tail of the IANA TLV registry** (IP Interface Address #132, TE sub-TLVs, segment routing, and so on) and the unmodeled SPB sub-TLVs (SPB-Inst-Opaque, SPBV, SPB-MCID, SPB-Digest, SPB-B-VID): reachable and byte-exact through the raw escape hatch; modeling any is additive. The ones that matter are in the Backlog.
+
+**No-panic sweep 2026-12-22.** Every pub entry point was read for caller-contract asserts, unchecked indices,
+integer overflow and unbounded work: the header, PDU and TLV decoders and their iterators, the builders, the SPB
+codecs, `auth` and `checksum`. One finding (LOW, fixed): `checksum.compute` multiplied the buffer length by C0 in an
+`i32`, which overflows from about 8 MB; no PDU is that long, but the function is pub. The span is now reduced mod
+255. The two `catch unreachable` in the builders write into a buffer already length-checked; `finishStamped`'s
+re-decodes what `finish` just wrote; `auth.digest`'s `.cleartext => unreachable` is excluded by both callers.
 
 ## Backlog / deferred
 
