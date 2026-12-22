@@ -1031,6 +1031,21 @@ test "sweep: transitions out of time order, and a segment with more members than
     };
     const worst = try worstZeroDfWindow(testing.allocator, &transitions, &segs, &.{}, &.{}, 40, 100);
     // Taken in the order given: nothing holds from 0 until the claim listed at
-    // 90; the claim listed at 100 belongs to a member past the mask.
+    // 90; the claim listed at 100 belongs to a member past max_members.
     try testing.expectEqual(@as(Time, 90), worst.len);
+}
+
+test "sweep: a window whose end is before its start counts as empty" {
+    var w: ZeroWindow = .{};
+    w.consider(1, 1, 80, 40);
+    try testing.expectEqual(@as(Time, 0), w.len);
+}
+
+test "sweep: live holders are counted over at most max_members members" {
+    var members: [40]types.Member = undefined;
+    for (&members, 0..) |*m, i| m.* = .{ .node = @intCast(i), .addr = @intCast(i) };
+    const seg: EdgeSegment = .{ .id = 1, .esi = @splat(0), .members = &members, .tags = &.{1} };
+    const crashed: [40]bool = @splat(false);
+    const connected: [40]bool = @splat(true);
+    try testing.expectEqual(@as(usize, types.max_members), liveHolders(seg, std.math.maxInt(u32), &crashed, &connected));
 }

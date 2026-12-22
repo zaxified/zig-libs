@@ -2600,3 +2600,33 @@ test "sweep: holders with an unknown tag, a short buffer and a member outside th
     far.tags = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
     try testing.expectEqual(@as(usize, 0), df.holders(far, 8, &buf).len);
 }
+
+test "sweep: a message for a node outside the protocol is refused before it is read" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var sim: Sim = undefined; // not touched: the node is refused first
+    const p = df.protocol();
+    try testing.expectError(error.InvalidConfig, p.onMessageFn(p.ctx, &sim, NODE_N, 0, ""));
+}
+
+test "sweep: a DF wait at the end of the time range with a clock behind saturates" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, .{ .df_wait = std.math.maxInt(Time) });
+    defer df.deinit(gpa);
+    const behind = [_]netsim.FaultEvent{.{ .time = 1, .kind = .{ .clock_jump = .{ .node = 3, .delta = -1000 } } }};
+    const r = try netsim.replay(gpa, .{ .seed = 1, .scenario = scenario, .protocol = df.protocol(), .until = UNTIL }, &behind, null);
+    try testing.expect(r.outcome != .violated);
+}
+
+test "sweep: holders of a tag past the role table is empty" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var tags: [MAX_TAGS + 1]Tag = undefined;
+    for (&tags, 0..) |*t, i| t.* = @intCast(i + 1);
+    const members = [_]Member{.{ .node = NODE_N - 1, .addr = 1 }};
+    const seg: EdgeSegment = .{ .id = 1, .esi = @splat(0), .members = &members, .tags = &tags };
+    var buf: [types.max_members]NodeId = undefined;
+    try testing.expectEqual(@as(usize, 0), df.holders(seg, MAX_TAGS + 1, &buf).len);
+}
