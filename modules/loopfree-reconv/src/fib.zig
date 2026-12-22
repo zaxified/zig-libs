@@ -408,3 +408,14 @@ test "computeUpdateOrder: no leak when any single allocation fails" {
     defer new_tree.deinit();
     try testing.checkAllAllocationFailures(gpa, orderThenFree, .{ &old_tree, &new_tree });
 }
+
+test "sweep: the update order compares ids neither distance table covers" {
+    const dist = [_]spf.Distance{0};
+    const ctx: UpdateOrderCtx = .{ .old_dist = &dist, .new_dist = &dist };
+    // Unreachable before and after, so class B: farthest old distance first,
+    // then the node id.
+    try testing.expect(ctx.lessThan(9, 0));
+    try testing.expect(!ctx.lessThan(0, 9));
+    try testing.expect(ctx.lessThan(8, 9));
+    try testing.expect(!ctx.lessThan(9, 8));
+}

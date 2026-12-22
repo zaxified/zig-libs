@@ -851,6 +851,9 @@ test "sweep: trees of different sizes, and ids outside a rank table" {
         defer b.deinit();
         const ecmp = try computeUpdateOrderEcmp(gpa, &a, &b);
         defer gpa.free(ecmp);
+        const moved = try changedNodesEcmp(gpa, &a, &b);
+        defer gpa.free(moved);
+        try std.testing.expectEqualSlices(NodeId, &.{ 1, 2, 3 }, moved);
         var by_ecmp = try RankTable.initEcmp(gpa, &a, &b);
         defer by_ecmp.deinit();
         try std.testing.expectEqual(@as(usize, 4), by_ecmp.rank.len);
