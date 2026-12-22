@@ -239,6 +239,7 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("mutation_test.zig");
     _ = @import("stackprobe_test.zig");
+    _ = @import("profile_test.zig");
 }
 
 const testing = std.testing;

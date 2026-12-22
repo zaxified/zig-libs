@@ -261,4 +261,5 @@ fn categories(set: ?u8) std.EnumSet(Category) {
 test {
     _ = @import("tests.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("review_test.zig");
 }

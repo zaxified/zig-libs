@@ -5,8 +5,8 @@
 decimals as they are shown, and compact numbers ("1.2 million").
 
 - **Model after:** ICU `PluralRules`; Rust `icu_plurals`, Go `x/text/feature/plural`.
-  **Platform:** any. **Role:** util. **Concurrency:** reentrant, no allocation. **Deps:** none.
-- **Status: in development** (a new module).
+  **Platform:** any. **Role:** util. **Concurrency:** reentrant, no allocation. **Deps:** `localeid`.
+- **Status:** CLDR 46 data; cardinal, ordinal and range rules complete for it (newer CLDR: see `SPEC.md`, Backlog).
 
 ## Use
 

@@ -11,7 +11,7 @@ key material, so no earlier, smaller copy stays behind in a freed heap block.
   xml-signature, WireGuard control plane, BBS, minisign) became this one module.
 - **Model after:** OpenSSL `OPENSSL_clear_free` and libsodium `sodium_free`
   (wipe on every give-back).
-- **Platform:** any. **Role:** util. **Concurrency:** reentrant (exactly as
+- **Platform:** `WipingAllocator` any, `SecureAllocator` Linux only. **Role:** util. **Concurrency:** reentrant (exactly as
   thread-safe as the child). **Allocation:** none of its own.
 
 ```zig
@@ -35,6 +35,10 @@ var secure = try wipealloc.SecureAllocator.init(.best_effort);
 const key = try secure.allocator().alloc(u8, 32);
 defer secure.allocator().free(key);
 ```
+
+`ArenaAllocator` over the adapter: `deinit`, `reset(.free_all)` and `reset(.{ .retain_with_limit = 0 })` give the chunks
+back through `free` and wipe them; `reset(.retain_capacity)` keeps them, so the old contents stay until they are overwritten
+or the arena is deinitialised.
 
 Not a stack-burn helper (that is each module's private `burn.zig`, per
 CONVENTIONS §2.1 D3) and not a wiping arena: `mls` keeps its own `Wiper`
