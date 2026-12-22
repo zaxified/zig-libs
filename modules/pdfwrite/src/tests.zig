@@ -9,7 +9,7 @@ const testing = std.testing;
 const pdf = @import("root.zig");
 
 pub const fixture = @embedFile("testdata/fixture.ttf");
-const fixture_cff = @embedFile("testdata/fixture_cff.otf");
+pub const fixture_cff = @embedFile("testdata/fixture_cff.otf");
 
 /// A finished document, read through its own table of objects.
 pub const File = struct {
@@ -863,11 +863,49 @@ test "an untagged document is byte for byte what the module wrote before tagging
     if (bad) return error.DigestDiffers;
 }
 
-test "a font with CFF outlines is refused, the document stays usable" {
+test "a font with CFF outlines is embedded as a CIDFontType0C" {
+    var m = try make(.{}, struct {
+        fn draw(d: *pdf.Document) !void {
+            const font = try d.addFont(fixture_cff, 0);
+            try testing.expect(try d.textWidth(.{ .font = font, .size = 10 }, "A") > 0);
+            var p = try d.addPage(.a4);
+            defer p.deinit();
+            try p.text(.{ .font = font, .size = 10 }, 0, 10, "AB");
+            try p.end();
+        }
+    }.draw);
+    defer m.deinit();
+    const f = m.file;
+    const gpa = testing.allocator;
+    const type0 = try f.ref(3, "/F0 ");
+    try testing.expect(std.mem.find(u8, f.object(type0), "/Encoding /Identity-H") != null);
+    const cid = try f.ref(type0, "/DescendantFonts [");
+    const cid_dict = f.object(cid);
+    try testing.expect(std.mem.find(u8, cid_dict, "/Subtype /CIDFontType0 ") != null);
+    try testing.expect(std.mem.find(u8, cid_dict, "/CIDToGIDMap") == null);
+    try testing.expect(std.mem.find(u8, cid_dict, "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>") != null);
+    const descriptor = try f.ref(cid, "/FontDescriptor ");
+    try testing.expect(std.mem.find(u8, f.object(descriptor), "/FontFile2") == null);
+    const program_id = try f.ref(descriptor, "/FontFile3 ");
+    try testing.expect(std.mem.find(u8, f.object(program_id), "/Subtype /CIDFontType0C") != null);
+    try testing.expect(std.mem.find(u8, f.object(program_id), "/Length1") == null);
+    // the stream is the bare CFF table: version 1, not an sfnt wrapper
+    const program = try f.stream(gpa, program_id);
+    defer gpa.free(program);
+    try testing.expectEqual(@as(u8, 1), program[0]);
+    try testing.expect(!std.mem.startsWith(u8, program, "OTTO"));
+}
+
+test "a CFF and a TrueType font in one document" {
     var out: std.Io.Writer.Discarding = .init(&.{});
     var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
     defer d.deinit();
-    try testing.expectError(error.CffOutlines, d.addFont(fixture_cff, 0));
-    const font = try d.addFont(fixture, 0);
-    try testing.expect(try d.textWidth(.{ .font = font, .size = 10 }, "A") > 0);
+    const a = try d.addFont(fixture_cff, 0);
+    const b = try d.addFont(fixture, 0);
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    try p.text(.{ .font = a, .size = 10 }, 0, 10, "A");
+    try p.text(.{ .font = b, .size = 10 }, 0, 20, "A");
+    try p.end();
+    try d.finish();
 }

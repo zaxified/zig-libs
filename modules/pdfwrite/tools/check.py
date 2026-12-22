@@ -3,10 +3,10 @@
 """What other programs read from a document of ours: qpdf (structure), poppler
 (text, fonts, links, pixels) and ghostscript (a second interpreter).
 
-    python3 modules/pdfwrite/tools/check.py <example binary> <font.ttf>
+    python3 modules/pdfwrite/tools/check.py <example binary> <font.ttf|font.otf>
 
-The binary is the module's example, the font any TrueType one with Czech
-letters. Exit status 0: every claim holds.
+The binary is the module's example, the font any TrueType or CFF (OpenType
+with `CFF `) one with Czech letters; the claim about `pdffonts` follows its kind. Exit status 0: every claim holds.
 """
 import os
 import re
@@ -46,8 +46,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     code, fonts, err = run("pdffonts", pdf)
     rows = fonts.splitlines()[2:]
-    claim("one font, TrueType by glyph ids, embedded, a subset, with characters",
-          len(rows) == 1 and re.match(r"[A-Z]{6}\+\S+\s+CID TrueType\s+Identity-H\s+yes yes yes", rows[0]), fonts + err)
+    with open(font, "rb") as fh:
+        head = fh.read(4)
+    kind = "CID Type 0C" if head == b"OTTO" else "CID TrueType"  # a TTC of CFF faces: set by hand
+    claim("one font, %s by glyph ids, embedded, a subset, with characters" % kind,
+          len(rows) == 1 and re.match(r"[A-Z]{6}\+\S+\s+" + kind + r"\s+Identity-H\s+yes yes yes", rows[0]), fonts + err)
 
     code, info, err = run("pdfinfo", pdf)
     for s in ("Faktura 2026/0001 – Žluťoučký kůň", "Example (s. r. o.)", "Pages:           2", "(A4)", "PDF version:     1.7"):
