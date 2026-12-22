@@ -70,6 +70,9 @@ const add_plaintext_stack_burn = 72 * 1024;
 const mul_plaintext_stack_burn = 80 * 1024;
 const lambda_to_bytes_stack_burn = 4 * 1024;
 const mu_to_bytes_stack_burn = 4 * 1024;
+const pack_stack_burn = 16 * 1024;
+const unpack_stack_burn = 24 * 1024;
+const signed_stack_burn = 168 * 1024; // `fromSigned`, `toSigned`: big.int scratch
 
 /// Fast constant-time Montgomery modexp backend for the Paillier hot paths
 /// (encrypt `r^n mod n²`, decrypt `c^λ mod n²` and its CRT halves `mod p²/q²`).
@@ -1340,7 +1343,10 @@ fn mulPlaintextByValue(pk: PublicKey, c: Ciphertext, k: Fe) HomomorphicError!Cip
 // or product that left the safe range, a wrong key, or a corrupted
 // ciphertext). The same `max` bounds what `fromSigned` accepts, as `phe`'s
 // `encode` does. Everything here handles values a caller is about to read or
-// has just decrypted: it is variable-time in the value, unlike `decrypt`.
+// has just decrypted: it is variable-time in the value, unlike `decrypt`. The
+// frames of `fromSigned` / `toSigned` (and `pack` / `unpack`) are burned; the
+// plaintext they return by value is the caller's to wipe. The three that return
+// it are `inline`: a frame of their own would keep a copy above the burn.
 
 /// A plaintext read as a signed integer: `-magnitude` when `negative`.
 /// `magnitude` is canonical mod `pk.n_sq` (the Fe construction contract), so it
@@ -1402,7 +1408,13 @@ pub fn maxSigned(pk: PublicKey) Fe {
 /// Carry `-magnitude` (when `negative`) or `magnitude` as a plaintext residue:
 /// `n - magnitude`, or the magnitude itself (zero stays zero). The result is
 /// canonical mod `pk.n_sq`. `error.Overflow` when `magnitude > maxSigned(pk)`.
-pub fn fromSigned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedError!Fe {
+pub inline fn fromSigned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedError!Fe {
+    const result = fromSignedUnburned(pk, negative, magnitude);
+    burn.stack(signed_stack_burn);
+    return result;
+}
+
+noinline fn fromSignedUnburned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedError!Fe {
     var scratch: [scratch_bytes]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const gpa = fba.allocator();
@@ -1419,7 +1431,13 @@ pub fn fromSigned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedErr
 /// Read a decrypted plaintext `m` as a signed integer, `phe`'s way (see the
 /// section comment): `m <= n/3 - 1` is `+m`, `m >= n - (n/3 - 1)` is `-(n - m)`,
 /// `error.Overflow` for the gap in between and for `m >= n`.
-pub fn toSigned(pk: PublicKey, m: *const Fe) SignedError!Signed {
+pub inline fn toSigned(pk: PublicKey, m: *const Fe) SignedError!Signed {
+    const result = toSignedUnburned(pk, m);
+    burn.stack(signed_stack_burn);
+    return result;
+}
+
+noinline fn toSignedUnburned(pk: PublicKey, m: *const Fe) SignedError!Signed {
     var scratch: [scratch_bytes]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const gpa = fba.allocator();
@@ -1482,7 +1500,13 @@ pub fn packCapacity(pk: PublicKey, component_bits: u8) usize {
 /// as long as no component overflows its `component_bits`: leave headroom
 /// (e.g. 32-bit values in 40-bit components allow 2^8 additions). The bits are
 /// set without a branch on any value.
-pub fn pack(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe {
+pub inline fn pack(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe {
+    const result = packUnburned(pk, values, component_bits);
+    burn.stack(pack_stack_burn);
+    return result;
+}
+
+noinline fn packUnburned(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe {
     if (component_bits == 0 or component_bits > 64) return error.InvalidComponentBits;
     if (values.len > packCapacity(pk, component_bits)) return error.TooManyComponents;
     var buf: [modulus_bytes]u8 = @splat(0);
@@ -1504,6 +1528,12 @@ pub fn pack(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe
 /// `m` must be below `n`, as `decrypt` and `pack` return it, else
 /// `error.PlaintextTooLarge`.
 pub fn unpack(pk: PublicKey, m: *const Fe, component_bits: u8, out: []u64) PackError!void {
+    const result = unpackUnburned(pk, m, component_bits, out);
+    burn.stack(unpack_stack_burn);
+    return result;
+}
+
+noinline fn unpackUnburned(pk: PublicKey, m: *const Fe, component_bits: u8, out: []u64) PackError!void {
     if (component_bits == 0 or component_bits > 64) return error.InvalidComponentBits;
     if (out.len > packCapacity(pk, component_bits)) return error.TooManyComponents;
     var buf: [modulus_bytes]u8 = undefined;

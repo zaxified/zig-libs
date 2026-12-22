@@ -290,7 +290,9 @@ the protocol. None of that is in this module. The sibling `threshold_ecdsa` (CGG
   `paillier-roundtrip` harness is slow, so its budget is scaled down).
 - **ctgrind:** `src/ctgrind_harness.zig` + `scripts/checks/ctgrind-expected.tsv` (targets
   `crt`/`noncrt`/`mul`/`addm`/`keygen`).
-- **Dead-stack probe:** `src/stackprobe_test.zig` (ReleaseFast; negative and positive controls).
+- **Dead-stack probe:** `src/stackprobe_test.zig` (ReleaseFast; negative and positive controls). Since 2026-12-22 it
+  looks for the plaintext limbs after `pack` and `unpack` and covers `fromSigned` / `toSigned`: all four left the
+  plaintext on the dead stack until they got a burn that day.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 28 mutants, 23 killed, 5 equivalent or unobservable, 0 open. New: `pack` / `unpack` at
@@ -320,6 +322,7 @@ already checked to be odd, and fixed-capacity scratch. Tests: `sweep:` in `src/r
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `encrypt`, `addPlaintext` and `mulPlaintext` take an `Fe` left in Montgomery form** — the result encrypts another number; the infallible two have no error to return.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): a ciphertext or scalar built for a key of another size is cut to the low limbs** — `Ciphertext.fromBytes` checks the range against the key it is given; a mix-up afterwards gives a wrong plaintext, not an error.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): a constant `std.Random` makes `encryptRandom`, `rerandomize` and `generate` loop forever** — rejection sampling without a bound on the draws.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `pack`, `fromSigned` and `toSigned` return the plaintext by value** — the compiler keeps a copy in the caller's frame, which the module cannot wipe (its own frames are burned). `unpack` writes through the caller's slice. Out-parameter variants of the three would close it.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.fromBytes` accepts `mu = 0`** — such a key decrypts everything to 0.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): a secret key used after `deinit`** reaches an `unreachable` in `montint`.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): an explicit `g` of a peer's key is not checked to be a unit modulo `n²`** — encryptions under it do not decrypt.
