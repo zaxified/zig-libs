@@ -6,7 +6,7 @@
 
 **Scope:** core — SQLAlchemy `Inspector` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (534/577, 43 eq) · src ec978eb4c4fbd6b7
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (534/577, 43 eq) · src 48a1b7373dd10212
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
 
@@ -185,6 +185,8 @@ wrong join or a wrong order shows as a mismatch.
 ## Open
 
 - Tested live against PostgreSQL 13, 14, 15, 16, 17 and the pinned 19 (`PGCATALOG_IMAGE=<tag>`); 18 is claimed from the catalog documentation. `describeSchema` and `sortByReferences` ran on 13 and the pinned 19 on 2026-12-22.
+
+**Source re-pin 2026-12-22 (no run, `ec978eb4c4fbd6b7` → `48a1b7373dd10212`):** tests only. The fuzz harness `fuzzSort` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
 ## Backlog / deferred
 

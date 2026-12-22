@@ -6,7 +6,7 @@
 
 **Scope:** core — Flyway (community edition, repository head) and refinery for the embedded form (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (311/322, 11 eq) · src e1b8eadb4a286944
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (311/322, 11 eq) · src a63e7998ecf6b788
 
 **Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret
 
@@ -243,6 +243,8 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   that took the first row it saw took theirs). The failed-question path (`else => .{}` after a failed query) is not mutated
   and not tested: nothing in a live run makes the diagnostic query fail (the views are readable by PUBLIC); it returns
   "nobody found". The live check ran against the pinned image (PostgreSQL 19.0).
+
+**Source re-pin 2026-12-22 (no run, `e1b8eadb4a286944` → `a63e7998ecf6b788`):** tests only. The fuzz harness `fuzzParse` and `fuzzPlaceholders` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
 ## Backlog / deferred
 

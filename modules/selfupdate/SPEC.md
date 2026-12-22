@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (233/245, 12 eq) · src 1b57c5342d9b6451
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (233/245, 12 eq) · src df1756f311e16f06
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
 
@@ -256,6 +256,8 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 - **Source re-pin 2026-12-22 (no run, `d622e2503ccee90f` → `2ce341d6dec2f990`):** after the delta the only change
   under `src/` is in `tests.zig`: the release-page redirect test is a comptime branch that Windows does not compile
   (`http.Server` is POSIX-only); no code the mutants covered changed.
+
+**Source re-pin 2026-12-22 (no run, `1b57c5342d9b6451` → `df1756f311e16f06`):** tests only. The fuzz harness `fuzzDownload` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
 ## Backlog / deferred
 
