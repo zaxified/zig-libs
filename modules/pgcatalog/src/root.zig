@@ -420,12 +420,15 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
                 .comment = try dupeOpt(arena, r.get(4)),
                 .columns = &.{},
                 .constraints = &.{},
+                // PostgreSQL 13 answers true for `xmin` of a view that has a SELECT grant (the
+                // catalog has no system column for it); 14 and later answer NULL. A view has no
+                // `xmin`: false on every release (a materialized view keeps its own).
                 .privileges = .{
                     .select = yes(r.get(5)),
                     .insert = yes(r.get(6)),
                     .update = yes(r.get(7)),
                     .delete = yes(r.get(8)),
-                    .select_xmin = yes(r.get(9)),
+                    .select_xmin = yes(r.get(9)) and char(r.get(3)) != 'v',
                 },
             };
         }
@@ -986,13 +989,14 @@ pub fn textRules(conn: *Conn, arena: Allocator) Error!TextRules {
     return out orelse error.NoRow;
 }
 
-// `colllocale` is PostgreSQL 17's name for 15–16's `colliculocale`.
+// `colllocale` is PostgreSQL 17's name for 15–16's `colliculocale`; 13 and 14 keep an ICU
+// collation's locale in `collcollate` (observed: 13 and 14 did not find a collation by locale).
 const collation_sql =
     \\SELECT quote_ident(n.nspname) || '.' || quote_ident(c.collname)
     \\FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace
     \\WHERE c.collencoding IN (-1, (SELECT encoding FROM pg_database WHERE datname = current_database()))
     \\  AND (c.collname = $1::text || '-x-icu'
-    \\    OR (c.collprovider = 'i' AND coalesce(to_jsonb(c)->>'colllocale', to_jsonb(c)->>'colliculocale') = $1)
+    \\    OR (c.collprovider = 'i' AND coalesce(to_jsonb(c)->>'colllocale', to_jsonb(c)->>'colliculocale', to_jsonb(c)->>'collcollate') = $1)
     \\    OR lower(c.collname) IN (lower(replace($1, '-', '_')) || '.utf8', lower(replace($1, '-', '_')) || '.utf-8'))
     \\ORDER BY c.collprovider = 'i' DESC, c.collname = $1 || '-x-icu' DESC, n.nspname = 'pg_catalog' DESC, c.collname
     \\LIMIT 1

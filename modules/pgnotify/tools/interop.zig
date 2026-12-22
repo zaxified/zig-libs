@@ -15,6 +15,10 @@
 //!   - terminates the listener's backend (`pg_terminate_backend`): the
 //!     handler must see `.disconnected`, then `.connected` again, and a
 //!     NOTIFY after that must arrive;
+//!   - adds a channel while running (`Listener.listen`) and receives a NOTIFY on it,
+//!     removes it (`unlisten`) and shows that a NOTIFY on it is no longer delivered,
+//!     then changes the set once more (one added, `Mixed "Case"` removed), terminates
+//!     the backend and shows that the new session LISTENs on the changed set;
 //!   - makes the handler fail on one payload: the session must end with
 //!     that error and come back;
 //!   - idles: `.idle` events must come about every `idle_interval`, with a
@@ -179,6 +183,7 @@ pub fn main(init: std.process.Init) !u8 {
         .idle_interval = .fromMilliseconds(200),
         .poll = .fromMilliseconds(50),
     }, .{ .ctx = &rec, .call = Recorder.call });
+    defer l.deinit();
     const thread = try std.Thread.spawn(.{}, pgnotify.Listener.run, .{&l});
     var joined = false;
     defer if (!joined) {
@@ -234,6 +239,42 @@ pub fn main(init: std.process.Init) !u8 {
     try rec.waitFor(base + 3);
     check(std.mem.eql(u8, rec.at(base + 2).str(), "orders=after"), "after reconnect: {s}", .{rec.at(base + 2).str()});
 
+    std.debug.print("interop-pgnotify: step listen\n", .{});
+    // a channel added while running: NOTIFYs are repeated until one arrives (the LISTEN runs within `poll`)
+    try l.listen("added");
+    base = rec.count();
+    try notifyUntilSeen(&rec, c, "NOTIFY added, 'p'", "added=p", base);
+
+    std.debug.print("interop-pgnotify: step unlisten\n", .{});
+    // ... and removed again: the server must not deliver it any more (a marker on `orders` comes after it)
+    try l.unlisten("added");
+    try io.sleep(.fromMilliseconds(1000), .awake);
+    base = rec.count();
+    try exec(c, "NOTIFY added, 'gone'");
+    try exec(c, "NOTIFY orders, 'marker'");
+    try rec.waitFor(base + 1);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    check(rec.count() == base + 1 and std.mem.eql(u8, rec.at(base).str(), "orders=marker"), "after unlisten: {d} events, first {s}", .{ rec.count() - base, rec.at(base).str() });
+
+    std.debug.print("interop-pgnotify: step changed set after reconnect\n", .{});
+    // the set is now: orders, long, `added`, without `Mixed "Case"`; a new session must LISTEN on exactly that
+    try l.listen("added");
+    try l.unlisten("Mixed \"Case\"");
+    base = rec.count();
+    try notifyUntilSeen(&rec, c, "NOTIFY added, 'p'", "added=p", base);
+    try io.sleep(.fromMilliseconds(500), .awake);
+    base = rec.count();
+    _ = try one(c, "SELECT pg_terminate_backend(pid)::text FROM pg_stat_activity WHERE application_name = 'listener'");
+    try rec.waitFor(base + 2);
+    check(rec.at(base).kind == .disconnected and rec.at(base + 1).kind == .connected, "after second terminate: {t} {t}", .{ rec.at(base).kind, rec.at(base + 1).kind });
+    base = rec.count();
+    try exec(c, "NOTIFY \"Mixed \"\"Case\"\"\", 're'");
+    try exec(c, "NOTIFY added, 're'");
+    try exec(c, "NOTIFY orders, 're'");
+    try rec.waitFor(base + 2);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    check(rec.count() == base + 2 and std.mem.eql(u8, rec.at(base).str(), "added=re") and std.mem.eql(u8, rec.at(base + 1).str(), "orders=re"), "changed set after reconnect: {d} events, {s} {s}", .{ rec.count() - base, rec.at(base).str(), rec.at(base + 1).str() });
+
     std.debug.print("interop-pgnotify: step handler error\n", .{});
     base = rec.count();
     try exec(c, "NOTIFY orders, 'boom'");
@@ -257,6 +298,19 @@ pub fn main(init: std.process.Init) !u8 {
     }
     std.debug.print("interop-pgnotify: all checks passed\n", .{});
     return 0;
+}
+
+/// Sends `sql` every 50 ms until an event with the text `want` is recorded after index `from` (at most 10 s).
+fn notifyUntilSeen(rec: *Recorder, c: *pg.conn.Conn, sql: []const u8, want: []const u8, from: usize) !void {
+    for (0..200) |_| {
+        try exec(c, sql);
+        try rec.io.sleep(.fromMilliseconds(50), .awake);
+        for (from..rec.count()) |i| {
+            if (std.mem.eql(u8, rec.at(i).str(), want)) return;
+        }
+    }
+    std.debug.print("interop-pgnotify: `{s}` never delivered\n", .{want});
+    return error.Timeout;
 }
 
 fn connect(gpa: std.mem.Allocator, io: std.Io, port: u16) !*pg.conn.Conn {
