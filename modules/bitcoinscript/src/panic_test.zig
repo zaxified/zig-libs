@@ -44,6 +44,9 @@ test "panic sweep: checkEcdsaSig refuses tapscript and a missing spent output" {
     const ctx: txctx.TxContext = .{ .tx = oneInputTx(1, 0, 0), .input_index = 0, .spent_outputs = &.{} };
     const r1 = sigcheck.checkEcdsaSig(testing.allocator, &sig, &pk, &.{}, ctx, .tapscript, ScriptFlags.none);
     try testing.expectEqualStrings("WrongSigVersion", errName(r1));
+    // An empty signature verifies false under an ECDSA version; under tapscript it is still the wrong call.
+    const r3 = sigcheck.checkEcdsaSig(testing.allocator, &.{}, &pk, &.{}, ctx, .tapscript, ScriptFlags.none);
+    try testing.expectEqualStrings("WrongSigVersion", errName(r3));
     const r2 = sigcheck.checkEcdsaSig(testing.allocator, &sig, &pk, &.{}, ctx, .witness_v0, ScriptFlags.none);
     try testing.expectEqualStrings("InputIndexOutOfRange", errName(r2));
 }
@@ -52,13 +55,16 @@ test "panic sweep: CLTV and CSV with input_index past vin are errors" {
     var f = ScriptFlags.none;
     f.checklocktimeverify = true;
     f.checksequenceverify = true;
-    const ctx: txctx.TxContext = .{ .tx = oneInputTx(2, 10, 0), .input_index = 5, .spent_outputs = &.{} };
-    inline for (.{ 0xb1, 0xb2 }) |op| {
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        var stack: std.ArrayList([]const u8) = .empty;
-        const r = interpreter.eval(arena.allocator(), &stack, &.{ 0x51, op }, ctx, .base, f);
-        try testing.expectEqualStrings("InputIndexOutOfRange", errName(r));
+    // One past the last input, and far past it.
+    for ([_]u32{ 1, 5 }) |index| {
+        const ctx: txctx.TxContext = .{ .tx = oneInputTx(2, 10, 0), .input_index = index, .spent_outputs = &.{} };
+        inline for (.{ 0xb1, 0xb2 }) |op| {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            var stack: std.ArrayList([]const u8) = .empty;
+            const r = interpreter.eval(arena.allocator(), &stack, &.{ 0x51, op }, ctx, .base, f);
+            try testing.expectEqualStrings("InputIndexOutOfRange", errName(r));
+        }
     }
 }
 
