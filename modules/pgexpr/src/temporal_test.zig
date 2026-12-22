@@ -155,6 +155,41 @@ test "a timestamptz at the end of the range read in a zone east of UTC is no tim
     });
 }
 
+test "the offset of a zone west of UTC, with a half hour (PostgreSQL 17.12, session zone America/St_Johns)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "extract(timezone_hour from timestamptz '2026-01-15 12:00+00')", "-3" },
+        .{ "extract(timezone_minute from timestamptz '2026-01-15 12:00+00')", "-30" },
+        .{ "extract(timezone_hour from timestamptz '2026-07-15 12:00+00')", "-2" },
+        .{ "extract(timezone_minute from timestamptz '2026-07-15 12:00+00')", "-30" },
+        .{ "extract(timezone from timestamptz '2026-01-15 12:00+00')", "-12600" },
+    }) |c| {
+        var e = try pgexpr.compile(testing.allocator, c[0], &.{}, null);
+        defer e.deinit(testing.allocator);
+        const got = (try e.text(arena.allocator(), .{ .values = &.{}, .time_zone = tz.full.find("America/St_Johns").? })).?;
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "a zone name after BC, a sign on the year of the alternative ISO form (PostgreSQL 17.12)" {
+    try expectCases(&.{
+        .{ "timestamptz '0044-03-15 12:00:00 BC Europe/Prague'", "0044-03-15 12:00:00+00:57:44 BC" },
+        .{ "timestamptz '0044-03-15 12:00:00 BC  Europe/Prague'", "0044-03-15 12:00:00+00:57:44 BC" },
+        .{ "interval 'P-0001-02-03T04:05:06'", "-10 mons +3 days 04:05:06" },
+        .{ "extract(decade from timestamp '0002-06-01 BC')", "-1" },
+        .{ "extract(decade from timestamp '0012-06-01 BC')", "-2" },
+        .{ "date_trunc('decade', timestamp '0002-06-01 BC')", "0011-01-01 00:00:00 BC" },
+        .{ "date_trunc('decade', timestamp '0012-06-01 BC')", "0021-01-01 00:00:00 BC" },
+        .{ "date_trunc('decade', timestamp '0001-06-01 BC')", "0001-01-01 00:00:00 BC" },
+    });
+}
+
+test "a zone of date_trunc is a text" {
+    try testing.expectError(error.TypeMismatch, pgexpr.compile(testing.allocator, "date_trunc('day', timestamptz '2026-07-15 12:00+00', 1)", &.{}, null));
+}
+
 test "AT TIME ZONE and timezone() (PostgreSQL 17.12)" {
     try expectCases(&.{
         .{ "timestamp '2026-07-15 12:00' at time zone 'UTC'", "2026-07-15 14:00:00+02" },
@@ -283,6 +318,13 @@ test "what the module leaves to the server stays refused, never a wrong answer" 
     for ([_][]const u8{
         "timestamptz '2026-07-15 12:00+00' at time zone 'CET'",
         "timestamptz '2026-07-15 12:00+00' at time zone 'EST'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'EST5EDT'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'PST8PDT'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'WET'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'EET'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'MET'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'Cuba'",
+        "timestamptz '2026-07-15 12:00+00' at time zone 'Japan'",
         "timestamptz '2026-07-15 12:00+00' at time zone 'US/Eastern'",
         "timestamptz '2026-07-15 12:00+00' at time zone 'Asia/Calcutta'",
         "timestamptz '2026-07-15 12:00+00' at time zone 'europe/prague'",
@@ -304,6 +346,10 @@ test "what the module leaves to the server stays refused, never a wrong answer" 
         "'2026-07-15 12:00+02 Europe/Prague'::timestamptz",
         "'2026-07-15 12:00 europe/prague'::timestamptz",
         "interval 'P1'",
+        "interval 'P0001-02-03-04'",
+        "interval 'P1:00:00'",
+        "interval 'PT1.5:30:00'",
+        "interval 'P1DT-02:00:00'",
         "interval 'P1.5Y'",
         "interval 'P0.5Y'",
         "interval 'PT0.0000001S'",
@@ -332,6 +378,9 @@ test "what the module leaves to the server stays refused, never a wrong answer" 
         "interval 'P'",
         "interval 'P1X'",
         "interval 'PT1D'",
+        "interval 'PT1Y'",
+        "interval 'PT1W'",
+        "interval 'P1S'",
         "interval 'P1H'",
         "interval 'P2147483647Y'",
         "interval '-2147483648 days ago'",

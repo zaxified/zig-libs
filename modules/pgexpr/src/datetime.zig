@@ -240,8 +240,8 @@ pub fn interval(text: []const u8) Error!Interval {
     var ago = false;
     while (it.next()) |raw| {
         if (std.ascii.eqlIgnoreCase(raw, "ago")) {
-            // the last word, after at least one field
-            if (!any or it.peek() != null) return error.InvalidText;
+            // the last word (after at least one field: the check after the loop)
+            if (it.peek() != null) return error.InvalidText;
             ago = true;
             break;
         }
