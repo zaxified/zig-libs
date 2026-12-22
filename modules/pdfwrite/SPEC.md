@@ -6,9 +6,9 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (624/632, 8 eq) · src 8d1a610646f2ac3d
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (717/725, 8 eq) · src 092a660496c391ef
 
-**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, new calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document; any bytes as a JPEG) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -264,6 +264,22 @@ that only the rectangle check or the x half of a pair refuses; an arc started an
 their tests and died. The equivalent one: a size test `stops.len < 1` for `< 2`, since one stop is refused
 by the next test anyway (it cannot be offset 0 and offset 1). Not mutated: the literals of the dictionaries
 (compared whole by tests) and the unit of the 0.0001 spacing.
+
+**Mutation 2026-12-22 (delta: tagged PDF and levels U/A, 93/93, 0 equivalent).** The new code of `root.zig`:
+`Options.tagged`/language check in `init`, `unicodeText` and `unicodeAllowed`, `dropPage`, `openLink`, `tagOpen`
+(each refusal, the element it makes), `tagClose`, `artifactOpen`/`artifactClose`, `beginContent`/`endContent`
+(the four content-free roles one by one, the MCID, the page, the role name), the unmapped-text refusals, the
+link's `/StructParent`, `/Contents` and `OBJR`, the page's key, `/StructParents`, `/Tabs`, `writeStructure`
+(every optional entry, scopes, kid separators, the sorted parent tree, the next key, the numbers it takes), the
+`init` checks of `pdfa` (level A, PDF/UA), the XMP's level letter, the PDF/UA block and schema, and
+`childAllowed` (each required parent, both defaults). Eight survivors on the first run (a list of 93 then): the
+Document's kids after a page was given up; a header cell's `Column` scope; PDF/UA claimed at an untagged level
+U; the PDF/UA schema when the caller has none of its own; the three characters a ToUnicode map may not name
+(the fixture font maps none of them, so the first clause refused first: a test with the font's cmap patched
+to map them now exists, and the predicate is its own function); and a dead clause (language in the PDF/UA
+check, which `tagged` already requires), removed. Not mutated: the literals of the dictionaries (compared whole
+by tests), the allocation-failure paths (`checkAllAllocationFailures` runs them), and `src/tagged_tests.zig`.
+The fuzz driver (`PDFWRITE_FUZZ`) alone also kills the mutants of `dropPage` and of the page key within 2 s.
 
 **PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
 relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
