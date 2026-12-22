@@ -49,6 +49,7 @@ switch (r.state) {
 - The role that applies owns the history table and, usually, everything the files make: write the
   `GRANT`s for the others into the files. `SELECT` on the history goes to PUBLIC, so that every
   program can say how it stands.
+- `Options.holder` names the session that holds the lock while `apply` or `baseline` waits for it (`error.Busy` after `Options.wait`): pid, application name, client address, when it connected, its state and the start of its query. The module does not log it.
 - `writeScript` gives what waits as a script for `psql`, for an administrator who runs it alone.
 
 ## Verify

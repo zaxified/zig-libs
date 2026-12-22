@@ -953,17 +953,19 @@ pub const Parser = struct {
         if (p.tok.kind == .lparen) {
             try p.next();
             const first = try p.typeArg();
-            var second: ?u16 = null;
+            var second: ?i32 = null;
             if (p.tok.kind == .comma) {
                 try p.next();
-                second = try p.typeArg();
+                second = try p.signedTypeArg();
             }
             try p.need(.rparen);
             if (t == .numeric) {
+                // PostgreSQL 15 and later (numeric.c, `numeric_typmod_check`): the scale is
+                // -1000 to 1000, negative (rounding to tens, hundreds…) or above the precision.
                 const scale = second orelse 0;
                 if (first < 1 or first > 1000) return p.fail(error.Syntax, "numeric's precision is 1 to 1000");
-                if (scale > first) return p.fail(error.Unsupported, "a scale above the precision");
-                mod = .{ .numeric = .{ .precision = first, .scale = scale } };
+                if (scale < -1000 or scale > 1000) return p.fail(error.Syntax, "numeric's scale is -1000 to 1000");
+                mod = .{ .numeric = .{ .precision = first, .scale = @intCast(scale) } };
             } else if (t == .text and second == null and !std.mem.eql(u8, name, "text")) {
                 if (first < 1) return p.fail(error.Syntax, "a length of at least 1");
                 mod = .{ .length = first };
@@ -985,6 +987,16 @@ pub const Parser = struct {
             n += 1;
         }
         return buf[0..n];
+    }
+
+    /// A type's second modifier: a number with an optional minus (the server
+    /// folds `-3`; a plus sign is not a constant to it).
+    fn signedTypeArg(p: *Parser) Error!i32 {
+        if (p.tok.kind == .op and std.mem.eql(u8, p.tok.text, "-")) {
+            try p.next();
+            return -@as(i32, try p.typeArg());
+        }
+        return try p.typeArg();
     }
 
     fn typeArg(p: *Parser) Error!u16 {

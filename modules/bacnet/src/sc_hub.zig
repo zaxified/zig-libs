@@ -475,10 +475,19 @@ pub fn HubWith(
                     return self.relay(conn, msg);
                 },
                 .advertisement_solicitation => {
-                    // Addressed to the hub itself, or broadcast (no destination
-                    // or the all-ones VMAC, as `Message.isBroadcast` reads it):
-                    // answer for ourselves and let the broadcast reach the others too.
-                    if (!msg.isBroadcast() and !msg.header.destination.?.eql(self.config.vmac)) return self.relay(conn, msg);
+                    // Addendum bj to 135-2016 (public review 2019-11-18):
+                    //  - YY.2.9: an Advertisement-Solicitation is a unicast message and an
+                    //    absent 'Destination Virtual Address' means "for the connection peer",
+                    //    which on a hub connection is the hub function: answered here, not relayed.
+                    //  - YY.5.3: the hub function uses no VMAC of its own, so a destination
+                    //    other than the hub's own is somebody else's: relayed.
+                    //  - YY.5.3.3: a message to the broadcast VMAC is only copied to the other
+                    //    hub connections; nothing makes the hub function answer it
+                    //    (the nodes do): relayed, not answered.
+                    // This reverses the 2026-12-21 behaviour (answered AND relayed both).
+                    if (msg.header.destination) |d| {
+                        if (d.isBroadcast() or !d.eql(self.config.vmac)) return self.relay(conn, msg);
+                    }
                     try self.queue(conn, .{
                         .header = .{
                             .message_id = msg.header.message_id,
@@ -496,7 +505,6 @@ pub fn HubWith(
                             },
                         },
                     });
-                    if (msg.isBroadcast()) return self.relay(conn, msg);
                     return .none;
                 },
                 .address_resolution => {
@@ -1110,7 +1118,8 @@ test "corpus: the hub seeds drive every knob, and the counts are pinned" {
     try testing.expectEqual(@as(usize, 18), totals.decodable);
     try testing.expectEqual(@as(usize, 8), totals.to_b);
     try testing.expectEqual(@as(u64, 2_760_003), totals.clock);
-    try testing.expectEqual(@as(usize, 10), totals.emitted);
+    // 9 since the hub stopped answering a broadcast solicitation (Addendum bj YY.5.3.3); it was 10.
+    try testing.expectEqual(@as(usize, 9), totals.emitted);
 }
 
 // ── from the whole-module mutation run (second half) ──────────────────────────
@@ -1211,24 +1220,36 @@ test "hub: solicitations and resolutions addressed to another node are relayed, 
         try testing.expectEqual(b, o.conn);
         try testing.expectEqual(@as(usize, 0), hub.pending());
     }
-    // No destination at all is a broadcast: answered AND relayed to the others.
+    // No destination: addressed to the connection peer, the hub (YY.2.9): answered only.
     const bc = sc.encode(.{ .header = .{ .message_id = 6 }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
     _ = try hub.onMessage(1, a, bc);
-    try testing.expectEqual(@as(usize, 2), hub.pending());
-    // The all-ones VMAC is the same broadcast.
-    while (hub.nextOutgoing()) |_| {}
+    try testing.expectEqual(@as(usize, 1), hub.pending());
+    {
+        const o = hub.nextOutgoing().?;
+        try testing.expectEqual(a, o.conn);
+        try testing.expect((try sc.decode(o.bytes)).payload == .advertisement);
+    }
+    // The all-ones VMAC is a broadcast: relayed to the others, never answered (YY.5.3.3).
     const ff = sc.encode(.{ .header = .{ .message_id = 8, .destination = sc.Vmac.broadcast }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
     _ = try hub.onMessage(1, a, ff);
-    try testing.expectEqual(@as(usize, 2), hub.pending());
-    var answered = false;
-    while (hub.nextOutgoing()) |o| {
-        const m = try sc.decode(o.bytes);
-        if (m.payload == .advertisement) {
-            answered = true;
-            try testing.expectEqual(a, o.conn);
-        } else try testing.expectEqual(b, o.conn);
+    try testing.expectEqual(@as(usize, 1), hub.pending());
+    {
+        const o = hub.nextOutgoing().?;
+        try testing.expectEqual(b, o.conn);
+        try testing.expect((try sc.decode(o.bytes)).payload == .advertisement_solicitation);
     }
-    try testing.expect(answered);
+    // The other message types keep their routing: an absent destination or the
+    // all-ones VMAC is still a broadcast for them (Message.isBroadcast).
+    for ([_]sc.Payload{.address_resolution}) |p| {
+        const m = sc.encode(.{ .header = .{ .message_id = 9, .destination = sc.Vmac.broadcast }, .payload = p }, &buf) catch unreachable;
+        _ = try hub.onMessage(1, a, m);
+        try testing.expectEqual(b, hub.nextOutgoing().?.conn);
+        try testing.expectEqual(@as(usize, 0), hub.pending());
+    }
+    const hb = sc.encode(.{ .header = .{ .message_id = 10 }, .payload = .{ .advertisement = .{ .hub_status = .no_hub_connection, .direct_connections = .unsupported, .max_bvlc_length = 1600, .max_npdu_length = 1497 } } }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, hb);
+    try testing.expectEqual(b, hub.nextOutgoing().?.conn);
+    try testing.expectEqual(@as(usize, 0), hub.pending());
     // One addressed to the hub is answered only.
     const own = sc.encode(.{ .header = .{ .message_id = 7, .destination = hub_vmac }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
     _ = try hub.onMessage(1, a, own);
