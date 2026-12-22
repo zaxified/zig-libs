@@ -21,6 +21,12 @@
 //!     the backend and shows that the new session LISTENs on the changed set;
 //!   - makes the handler fail on one payload: the session must end with
 //!     that error and come back;
+//!   - a second listener with `Options.config_for_attempt` (a function that gives
+//!     each attempt its own `application_name`) and `on_handler_error = .continue`:
+//!     `pg_stat_activity` shows `cfg-attempt-0`, after `pg_terminate_backend` the new
+//!     session is `cfg-attempt-1`; a handler that fails on one payload gives a
+//!     `.handler_error` event, the session stays up (no `.disconnected`, same
+//!     session count) and the next NOTIFY is delivered;
 //!   - idles: `.idle` events must come about every `idle_interval`, with a
 //!     connection that answers a query;
 //!   - and `stop` must end `run` within a second.
@@ -97,6 +103,10 @@ const Recorder = struct {
                 const t = std.mem.print(&s.text, "{t}", .{f.err}) catch "";
                 s.len = t.len;
             },
+            .handler_error => |h| {
+                const t = std.mem.print(&s.text, "{t}@{t}", .{ h.err, h.during }) catch "";
+                s.len = t.len;
+            },
             else => {},
         }
         r.mutex.lockUncancelable(r.io);
@@ -128,6 +138,29 @@ const Recorder = struct {
         }
         std.debug.print("interop-pgnotify: waited for {d} events, have {d}\n", .{ want, r.count() });
         return error.Timeout;
+    }
+};
+
+/// `Options.config_for_attempt`: every attempt gets a config of its own, named after the attempt.
+const Rotating = struct {
+    gpa: std.mem.Allocator,
+    port: u16,
+    cur: ?pg.Config = null,
+    calls: usize = 0,
+
+    fn call(ctx: ?*anyopaque, attempt: usize) anyerror!pg.Config {
+        const r: *Rotating = @ptrCast(@alignCast(ctx.?));
+        r.deinit(); // the previous session has ended
+        r.calls += 1;
+        var buf: [256]u8 = undefined;
+        const ci = try std.mem.print(&buf, "host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable application_name=cfg-attempt-{d}", .{ r.port, attempt });
+        r.cur = try pg.Config.fromConninfo(r.gpa, ci, .none, null);
+        return r.cur.?;
+    }
+
+    fn deinit(r: *Rotating) void {
+        if (r.cur) |*c| c.deinit();
+        r.cur = null;
     }
 };
 
@@ -282,6 +315,48 @@ pub fn main(init: std.process.Init) !u8 {
     check(rec.at(base).kind == .notification, "boom delivered: {t}", .{rec.at(base).kind});
     check(rec.at(base + 1).kind == .disconnected and std.mem.eql(u8, rec.at(base + 1).str(), "HandlerFailed"), "handler error ends the session: {t} {s}", .{ rec.at(base + 1).kind, rec.at(base + 1).str() });
     check(rec.at(base + 2).kind == .connected, "and it comes back: {t}", .{rec.at(base + 2).kind});
+
+    std.debug.print("interop-pgnotify: step config per attempt and handler errors that continue\n", .{});
+    {
+        var rot: Rotating = .{ .gpa = gpa, .port = server.port };
+        defer rot.deinit();
+        var rec2: Recorder = .{ .io = io };
+        var l2: pgnotify.Listener = .init(gpa, io, &cfg, .{
+            .channels = &.{"c2"},
+            .reconnect_min = .fromMilliseconds(50),
+            .reconnect_max = .fromMilliseconds(400),
+            .poll = .fromMilliseconds(50),
+            .on_handler_error = .@"continue",
+            .config_for_attempt = .{ .ctx = &rot, .call = Rotating.call },
+        }, .{ .ctx = &rec2, .call = Recorder.call });
+        const t2 = try std.Thread.spawn(.{}, pgnotify.Listener.run, .{&l2});
+        var joined2 = false;
+        defer if (!joined2) {
+            l2.stop();
+            t2.join();
+        };
+        try rec2.waitFor(1);
+        check(rec2.at(0).kind == .connected, "second listener: first event {t}", .{rec2.at(0).kind});
+        var names = try one(c, "SELECT string_agg(application_name, ',') FROM pg_stat_activity WHERE application_name LIKE 'cfg-attempt-%'");
+        check(std.mem.eql(u8, names.slice(), "cfg-attempt-0"), "application_name of attempt 0: {s}", .{names.slice()});
+        _ = try one(c, "SELECT pg_terminate_backend(pid)::text FROM pg_stat_activity WHERE application_name LIKE 'cfg-attempt-%'");
+        try rec2.waitFor(3);
+        check(rec2.at(1).kind == .disconnected and rec2.at(2).kind == .connected, "second listener after terminate: {t} {t}", .{ rec2.at(1).kind, rec2.at(2).kind });
+        names = try one(c, "SELECT string_agg(application_name, ',') FROM pg_stat_activity WHERE application_name LIKE 'cfg-attempt-%'");
+        check(std.mem.eql(u8, names.slice(), "cfg-attempt-1"), "application_name of attempt 1: {s}", .{names.slice()});
+        check(rot.calls == 2, "config calls {d}", .{rot.calls});
+        // the handler fails once: reported, same session, the next NOTIFY arrives
+        try exec(c, "NOTIFY c2, 'boom'");
+        try exec(c, "NOTIFY c2, 'next'");
+        try rec2.waitFor(6);
+        check(rec2.at(3).kind == .notification and std.mem.eql(u8, rec2.at(3).str(), "c2=boom"), "boom: {t} {s}", .{ rec2.at(3).kind, rec2.at(3).str() });
+        check(rec2.at(4).kind == .handler_error and std.mem.eql(u8, rec2.at(4).str(), "HandlerFailed@notification"), "handler_error: {t} {s}", .{ rec2.at(4).kind, rec2.at(4).str() });
+        check(rec2.at(5).kind == .notification and std.mem.eql(u8, rec2.at(5).str(), "c2=next"), "next: {t} {s}", .{ rec2.at(5).kind, rec2.at(5).str() });
+        check(l2.sessions.load(.acquire) == 2 and rot.calls == 2, "no reconnect after a handler error: sessions {d}, config calls {d}", .{ l2.sessions.load(.acquire), rot.calls });
+        l2.stop();
+        t2.join();
+        joined2 = true;
+    }
 
     std.debug.print("interop-pgnotify: step stop\n", .{});
     const t0 = std.Io.Clock.awake.now(io);

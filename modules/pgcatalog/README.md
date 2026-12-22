@@ -41,6 +41,14 @@ if (t.foreignKeyOn("customer_id")) |fk| _ = fk.references.?.table; // a single-c
 // psql's "Referenced by": the keys of other tables that point here (a detail, a link table)
 for (try pgcatalog.referencedBy(conn, arena, .parse("sales.invoice"))) |k| _ = .{ k.schema, k.table, k.key.columns };
 
+// a whole schema in a handful of round trips (SQLAlchemy's get_multi_*), each entry what `describe` gives
+const schema = try pgcatalog.describeSchema(conn, arena, "sales");
+// the tables in foreign-key order: `order` creates and loads (parents first), reversed it deletes;
+// `cyclic`: all the keys of the tables that lie on a cycle, to be added after the tables exist (SQLAlchemy's rule)
+const sorted = try pgcatalog.sortByReferences(arena, schema);
+for (sorted.order) |i| _ = schema[i].name;
+for (sorted.cyclic) |k| _ = schema[k.table].constraints[k.constraint].definition;
+
 const tables = try pgcatalog.listTables(conn, arena, null); // every schema the role may read
 const rules = try pgcatalog.textRules(conn, arena); // encoding, provider, locale
 const coll = try pgcatalog.collationFor(conn, arena, "cs-CZ"); // pg_catalog."cs-CZ-x-icu"
@@ -55,7 +63,7 @@ the role may not see, is `error.NoSuchTable`.
 ## Verify
 
 ```
-scripts/modtest pgcatalog          # the pure parts: modifiers, constraint grouping, lookups
+scripts/modtest pgcatalog          # the pure parts: modifiers, constraint grouping, lookups, the key order
 zig build interop-pgcatalog        # the queries, against the pinned PostgreSQL in podman
 ```
 

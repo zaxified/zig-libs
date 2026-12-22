@@ -31,6 +31,7 @@ const App = struct {
             .notification => |n| app.queue(n.channel, n.payload),
             .idle => |c| try app.poll(c), // every `idle_interval`, on the same session
             .disconnected => |f| std.log.warn("listener: {t} {s}", .{ f.err, f.message }),
+            .handler_error => |h| std.log.warn("handler failed in {t}: {t}", .{ h.during, h.err }), // only with .on_handler_error = .@"continue"
         }
     }
     // …
@@ -48,7 +49,20 @@ before it last read the data: it grows with each session that connected and each
 a full queue (`Config.max_pending_notifications`; `notificationsDropped` counts those alone).
 
 The handler runs on the listener's task, one event at a time; an error it returns from
-`.connected`, `.notification` or `.idle` ends the session as a dropped connection would.
+`.connected`, `.notification` or `.idle` ends the session as a dropped connection would, and the
+listener reconnects (the default, `Options.on_handler_error = .reconnect`). With
+`.on_handler_error = .@"continue"` (pgxlisten's way) the session stays up and the error arrives as a
+`.handler_error` event, so nothing is silent; the notification it failed on is not repeated.
+
+**A notification can come twice.** The listener LISTENs first and signals `.connected` afterwards,
+so a NOTIFY sent right after the `LISTEN`s ran is both in what a catch-up read in `.connected`
+returns and delivered as a `.notification` that follows (pgxlisten's backlog handler has the same
+property). Make the handling idempotent, or key it by what the payload names.
+
+**A fresh config per attempt.** `Options.config_for_attempt = .{ .ctx = …, .call = fn (ctx, attempt) !pg.Config }`
+is called before every attempt to connect (a rotated password, a token with a lifetime, the next host
+of a failover list); an error it returns counts as a failed attempt. Without it the one config given
+to `Listener.init` is used each time.
 
 ## Verify
 

@@ -159,6 +159,12 @@ const Rec = struct {
     disconnects: usize = 0,
     /// The handler returns `error.Boom` for this event.
     fail_on: ?Tag = null,
+    /// ... at most this many times.
+    fail_n: usize = 99,
+    fail_with: anyerror = error.Boom,
+    /// The handler fails on this event too.
+    also_fail_on: ?Tag = null,
+    failed: usize = 0,
     stop_after_idles: usize = 99,
     idles: usize = 0,
     /// The handler takes this long on a notification.
@@ -176,6 +182,10 @@ const Rec = struct {
         var it: Item = .{ .tag = ev, .up = r.l.connected(), .dropped = r.l.notificationsDropped(), .epoch = r.l.epoch(), .at = std.Io.Clock.awake.now(r.io) };
         switch (ev) {
             .notification => |nf| it.len = (std.mem.print(&it.text, "{s}|{s}", .{ nf.channel, nf.payload }) catch unreachable).len,
+            .handler_error => |h| {
+                it.err = h.err;
+                it.len = (std.mem.print(&it.text, "{t}", .{h.during}) catch unreachable).len;
+            },
             .disconnected => |f| {
                 it.err = f.err;
                 @memcpy(it.text[0..f.message.len], f.message);
@@ -202,7 +212,10 @@ const Rec = struct {
         }
         if (ev == .notification and r.note_ms > 0) r.io.sleep(.fromMilliseconds(r.note_ms), .awake) catch {};
         if (r.stop_on) |t| if (t == ev) r.l.stop();
-        if (r.fail_on) |t| if (t == ev) return error.Boom;
+        if (r.fail_on) |t| if ((t == ev or (if (r.also_fail_on) |a| a == ev else false)) and r.failed < r.fail_n) {
+            r.failed += 1;
+            return r.fail_with;
+        };
     }
 
     fn text(r: *const Rec, i: usize) []const u8 {
@@ -725,4 +738,133 @@ test "unlisten before run removes an option channel; a channel name needing quot
     try testing.expect(!p.sent("\"a\""));
     try testing.expect(p.sent("LISTEN \"b\""));
     try testing.expect(p.sent("LISTEN \"we\"\"ird\""));
+}
+
+test "on_handler_error = .continue: the session stays up, the error is an event, the next notification is delivered" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x") ++ note("c", "y")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = .notification, .fail_n = 1 };
+    var o = opts(&.{"c"});
+    o.on_handler_error = .@"continue";
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // x fails, is reported once, y arrives on the same session; only the end of the script ends it
+    try rec.tags(&.{ .connected, .notification, .handler_error, .notification, .disconnected });
+    try testing.expectEqualStrings("c|x", rec.text(1));
+    try testing.expectEqual(error.Boom, rec.items[2].err.?);
+    try testing.expectEqualStrings("notification", rec.text(2));
+    try testing.expectEqualStrings("c|y", rec.text(3));
+    try testing.expect(rec.items[2].up and rec.items[3].up);
+    try testing.expectEqual(error.ConnectionLost, rec.items[4].err.?);
+    try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));
+}
+
+test "on_handler_error = .continue: .connected and .idle failures are reported with their kind; an error from .handler_error is ignored" {
+    inline for (.{ Tag.connected, Tag.idle }) |t| {
+        var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
+        defer p.deinit();
+        const cfg = cfgFor(&p);
+        var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = t, .fail_n = 1 };
+        var o = opts(&.{"c"});
+        o.on_handler_error = .@"continue";
+        o.idle_interval = .{ .nanoseconds = 0 };
+        var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+        rec.l = &l;
+        l.run();
+        if (t == .connected) {
+            try rec.tags(&.{ .connected, .handler_error, .idle, .notification, .idle, .disconnected });
+            try testing.expectEqualStrings("connected", rec.text(1));
+        } else {
+            try rec.tags(&.{ .connected, .idle, .handler_error, .notification, .idle, .disconnected });
+            try testing.expectEqualStrings("idle", rec.text(2));
+        }
+        try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));
+    }
+    // the handler that fails on .handler_error too: ignored, the session goes on
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x") ++ note("c", "y")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = .notification, .also_fail_on = .handler_error };
+    var o = opts(&.{"c"});
+    o.on_handler_error = .@"continue";
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .notification, .handler_error, .notification, .handler_error, .disconnected });
+}
+
+test "the default policy is .reconnect: an explicit .reconnect behaves as the default" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = .notification };
+    try testing.expectEqual(root.HandlerErrorPolicy.reconnect, (root.Options{ .channels = &.{} }).on_handler_error);
+    var o = opts(&.{"c"});
+    o.on_handler_error = .reconnect;
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .notification, .disconnected });
+    try testing.expectEqual(error.Boom, rec.items[2].err.?);
+}
+
+const Attempts = struct {
+    pipe: *Pipe,
+    calls: usize = 0,
+    seen: [8]usize = undefined,
+    /// Attempt numbers that fail with `error.NoToken`.
+    fail_at: usize = 99,
+    const names = [_][]const u8{ "attempt-zero", "attempt-one", "attempt-two", "attempt-three" };
+
+    fn call(ctx: ?*anyopaque, attempt: usize) anyerror!pg.Config {
+        const a: *Attempts = @ptrCast(@alignCast(ctx.?));
+        a.seen[a.calls] = attempt;
+        a.calls += 1;
+        if (attempt == a.fail_at) return error.NoToken;
+        var c = cfgFor(a.pipe);
+        c.application_name = names[attempt];
+        return c;
+    }
+};
+
+test "config_for_attempt: a fresh config at every attempt, the number counts failed attempts, an error is a failed attempt" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok}, .fail = &.{ false, true } };
+    defer p.deinit();
+    // `Listener.init`'s config is never used when a source is set: this one has no dialer and would fail differently
+    const unused: pg.Config = .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "never", .tls = .{ .mode = .disable } };
+    var at: Attempts = .{ .pipe = &p, .fail_at = 1 };
+    var rec: Rec = .{ .io = testing.io, .stop_at = 4 };
+    var o = opts(&.{"c"});
+    o.config_for_attempt = .{ .ctx = &at, .call = Attempts.call };
+    var l: Listener = .init(testing.allocator, testing.io, &unused, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // attempt 0 connects (script ends: disconnected), attempt 1 is the source's error, attempt 2 dial fails, attempt 3 connects
+    try rec.tags(&.{ .connected, .disconnected, .disconnected, .disconnected, .connected, .disconnected });
+    try testing.expectEqual(error.NoToken, rec.items[2].err.?);
+    try testing.expectEqual(@as(usize, 0), rec.items[2].len); // no server words
+    try testing.expectEqual(error.ConnectionFailed, rec.items[3].err.?);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, at.seen[0..4]);
+    // the startup message of attempt 0 and of attempt 3 carry their own application_name; attempt 1 and 2 reached no server
+    try testing.expectEqual(@as(usize, 1), p.count("attempt-zero"));
+    try testing.expectEqual(@as(usize, 0), p.count("attempt-one"));
+    try testing.expectEqual(@as(usize, 1), p.count("attempt-three"));
+    try testing.expectEqual(@as(usize, 2), l.sessions.load(.acquire));
+    // the config given to `init` was not used
+    try testing.expectEqual(@as(usize, 0), p.count("never"));
+}
+
+test "on_handler_error = .continue never swallows a cancellation: run ends, no handler_error event" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x") ++ note("c", "y")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = .notification, .fail_n = 1, .fail_with = error.Canceled };
+    var o = opts(&.{"c"});
+    o.on_handler_error = .@"continue";
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .notification });
 }
