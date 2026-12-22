@@ -11,7 +11,10 @@
 //! and instructions), WOFF 1.0 every table byte for byte, and the sizes are
 //! printed beside fontTools' own WOFF 2.0 and WOFF of the same font file.
 //! With `OTS_SANITIZE=<path of ots-sanitize>` each web font, WOFF 2.0 and
-//! WOFF 1.0 also goes through the sanitizer browsers use.
+//! WOFF 1.0 also goes through the sanitizer browsers use. A web font's
+//! layout tables are compared with fontTools' subsetter's of the same glyphs:
+//! the glyphs the GSUB closure adds, then GSUB, GPOS and GDEF written out
+//! line by line (`tools/layout_dump.py`) in the source's glyph ids.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build interop-fontsubset` runs it on
 //! the generated fixtures; fonts given after `--` are subset too, with a text
@@ -29,7 +32,7 @@ const scratch = ".zig-cache/interop-fontsubset";
 const script = "modules/fontsubset/tools/oracle.py";
 const testdata = "modules/fontsubset/src/testdata/";
 
-const sample = "Příliš žluťoučký kůň úpěl ďábelské ódy. ΑΒΓ αβγ Жизнь 0123456789 fi “quotes” — 漢字かなカナ한국어 中文字体测试";
+const sample = "Příliš žluťoučký kůň úpěl ďábelské ódy. ΑΒΓ αβγ Жизнь 0123456789 fi ffl AVATAR 1/2 “quotes” — 漢字かなカナ한국어 中文字体测试 「」 السلام عليكم";
 
 const Case = struct {
     name: []const u8,
@@ -47,6 +50,8 @@ const fixtures = [_]Case{
     .{ .name = "cid-two-fds", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e09}\u{4e04}\u{4e05}\u{4e0a}" },
     .{ .name = "cid-all", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e0b}\u{4e0a}\u{4e09}\u{4e08}\u{4e07}\u{4e06}\u{4e05}\u{4e04}\u{4e03}\u{4e02}\u{4e01}", .cmap = true },
     .{ .name = "ttf-web", .path = testdata ++ "fixture.ttf", .text = "AÁǺ½x😀\u{2201}", .cmap = true },
+    .{ .name = "layout-web", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT A\u{301}e\u{323} \u{628}1", .cmap = true },
+    .{ .name = "layout-pdf", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT" },
 };
 
 pub fn main(init: std.process.Init.Minimal) !u8 {

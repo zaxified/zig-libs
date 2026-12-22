@@ -53,7 +53,11 @@ refused.
 
 **Web fonts:** `.{ .cmap = true }` adds a `cmap` of the characters whose glyphs were asked for
 (format 4, and 12 beyond the basic plane), `name`, `OS/2` and `post` (version 3): what browsers'
-sanitizer wants. Leave it off for PDF. What a browser is served:
+sanitizer wants. Leave it off for PDF. A web font also keeps the font's `GSUB`, `GPOS` and
+`GDEF` (ligatures, marks, kerning, contextual and Arabic forms), subset as fontTools' subsetter does
+with its default features; the glyphs those rules can produce from the set are added behind the
+set's ids. `.layout = false` leaves the layout tables out; a damaged one refuses the web font
+(`error.Malformed`). What a browser is served:
 
 ```zig
 // WOFF 2.0: Brotli (quality 11) with the glyf/loca transform, as fontTools makes it
@@ -76,6 +80,6 @@ and WOFF), see SPEC § Anchoring.
 
 Provenance: original work of the zig-libs authors (MIT). The design of the subset (closure over
 composite glyphs, renumbering, the tables kept, CID-keyed CFF) was studied in typst's
-`subsetter`, the handling of CFF subroutines in fontTools' subsetter, the WOFF 2.0 and WOFF writers'
+`subsetter`, the handling of CFF subroutines and of layout tables in fontTools' subsetter, the WOFF 2.0 and WOFF writers'
 choices in fontTools, see [`NOTICE`](NOTICE); no code was copied. WOFF follows the W3C WOFF 1.0
 and WOFF 2.0 Recommendations. The test fonts are drawn by `tools/make_fixtures.py`.

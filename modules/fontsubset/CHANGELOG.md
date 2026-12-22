@@ -5,6 +5,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **ADDITIVE; BEHAVIOURAL, not breaking, for the web font:** a web font
+  (`Options.cmap` or a WOFF flavor) now keeps the font's `GSUB`, `GPOS` and `GDEF` subset as
+  fontTools' subsetter does with its default options: its default feature list (`liga`, `kern`,
+  `mark`, `calt`, `ccmp`, the Arabic and Indic forms…), the glyphs the GSUB closure reaches added
+  behind the set's (ascending by the font's id), lookups, features and languages that end up
+  empty dropped. So a web font's bytes change for existing callers, and its glyph count may grow.
+  New `Options.layout` (default true) leaves the layout tables out when false; a subset for PDF
+  never reads or writes them, so its bytes are unchanged. A damaged `GSUB`, `GPOS` or `GDEF` is
+  `error.Malformed` for the web font (with `layout = false`, or for PDF, the font still subsets),
+  and so is one that would take more than 2^26 steps or nest lookups more than 64 deep, and,
+  as fontTools refuses them, a substitution whose coverage and array counts disagree (single
+  format 2, alternate, ligature, reverse chaining) or a lookup record past its input.
+  New field `Font.directory`, the table directory (its `find` answers a table by tag).
+
 - **2026-12-22** — **ADDITIVE:** new `Options.flavor` (`.sfnt`, the default and the file as before;
   `.woff2`; `.woff`) packs the web font for a browser and implies `cmap`. WOFF 2.0: one Brotli
   stream at quality 11, font mode (new dependency on the `brotli` module), with the `glyf`/`loca`

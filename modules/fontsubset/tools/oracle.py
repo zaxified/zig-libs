@@ -24,7 +24,14 @@ for. The subset sits beside the job as `<job>.font`. Checked:
   instructions); for TrueType the transformed `glyf` is compared with the one
   fontTools' own encoder makes of the same font file; ots-sanitize accepts it;
 - its WOFF 1.0 (`<job>.woff`): fontTools opens it, every table the font
-  file's byte for byte; ots-sanitize accepts it.
+  file's byte for byte; ots-sanitize accepts it;
+- web font, layout tables: fontTools' subsetter is run on the source with the
+  same glyphs (its default layout features, hinting kept). The subset holds,
+  after the glyphs asked for, exactly the glyphs fontTools' GSUB closure added
+  (ascending), each drawn as the source's; GSUB, GPOS and GDEF written out by
+  `layout_dump.py` in the source's glyph ids are fontTools' line for line. A
+  difference is printed and the job counted as failed, the other jobs still
+  run. A subset for PDF has no layout table.
 
 The CFF table's size is printed beside the one fontTools' own subsetter
 writes for the same glyphs (default options: subroutines kept, unused ones
@@ -41,6 +48,9 @@ import brotli
 from fontTools import subset
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.ttLib import TTFont, woff2
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import layout_dump  # noqa: E402
 
 DEFAULT_MATRIX = [0.001, 0, 0, 0.001, 0, 0]
 
@@ -209,6 +219,66 @@ def fonttools_cff_size(src_path, face, gids):
     return len(TTFont(io.BytesIO(buf.getvalue())).reader["CFF "])
 
 
+LAYOUT = ("GSUB", "GPOS", "GDEF")
+failed = []
+
+
+def fonttools_layout(src_path, face, gids):
+    """fontTools' subset of `gids` with default options (layout features,
+    hinting), its glyph names kept, and the glyphs its GSUB closure reached,
+    as the source's ids."""
+    f = TTFont(src_path, fontNumber=face)
+    src_id = {n: i for i, n in enumerate(f.getGlyphOrder())}
+    opts = subset.Options()
+    opts.notdef_outline = True
+    opts.glyph_names = True
+    # its subroutine pruning fails on the CFF fixtures (see fonttools_cff_size);
+    # outlines do not matter here
+    opts.desubroutinize = True
+    s = subset.Subsetter(opts)
+    s.populate(gids=gids)
+    s.subset(f)
+    buf = io.BytesIO()
+    f.save(buf)
+    out = TTFont(io.BytesIO(buf.getvalue()))
+    return out, src_id, sorted(src_id[n] for n in s.glyphs_gsubed)
+
+
+def layout_order(job):
+    """The source ids of the subset's glyphs the layout tables may name: the
+    glyphs asked for, then those fontTools' closure added, ascending."""
+    requested = job["requested"]
+    if not job["cmap"]:
+        return requested, None
+    if not any(t in TTFont(job["source"], fontNumber=job["face"], lazy=True) for t in LAYOUT):
+        return requested, None
+    theirs, src_id, gsubed = fonttools_layout(job["source"], job["face"], requested)
+    asked = set(requested)
+    return requested + [g for g in gsubed if g not in asked], (theirs, src_id)
+
+
+def check_layout(name, ours, order, fonttools):
+    if fonttools is None:
+        if any(t in ours for t in LAYOUT):
+            fail(name, "layout tables the source does not have")
+        return "no layout table in the source"
+    theirs, src_id = fonttools
+    names = ours.getGlyphOrder()
+    a = layout_dump.dump(ours, {names[i]: g for i, g in enumerate(order)})
+    b = layout_dump.dump(theirs, {n: src_id[n] for n in theirs.getGlyphOrder()})
+    kept = [t for t in LAYOUT if t in ours]
+    if a == b:
+        sizes = ", ".join("%s %d B (fontTools %d)" % (t, len(ours.reader[t]), len(theirs.reader[t])) for t in kept)
+        return "%s %s fontTools' (%d lines)%s" % ("/".join(kept) or "no layout table", "equal to" if kept else "as",
+                                                 len(a), ": " + sizes if sizes else "")
+    diff = [("-", x) for x in b if x not in set(a)][:6] + [("+", x) for x in a if x not in set(b)][:6]
+    print("DIFF %s: layout tables differ from fontTools' (%d lines ours, %d theirs)" % (name, len(a), len(b)))
+    for sign, line in diff:
+        print("  %s %s" % (sign, line[:200]))
+    failed.append(name)
+    return "layout DIFFERS"
+
+
 def check(job_path):
     with open(job_path) as fh:
         job = json.load(fh)
@@ -220,6 +290,7 @@ def check(job_path):
         if tag != "GlyphOrder":
             ours[tag]
     requested = job["requested"]
+    laid, fonttools = layout_order(job)
     order = ours.getGlyphOrder()
     if len(order) != job["glyphs"]:
         fail(name, "%d glyphs, the program counted %d" % (len(order), job["glyphs"]))
@@ -229,13 +300,15 @@ def check(job_path):
         top = cff_top(ours)
         if getattr(top, "ROS", None) != ("Adobe", "Identity", 0):
             fail(name, "ROS %r" % (getattr(top, "ROS", None),))
-        if len(order) != len(requested):
-            fail(name, "a CFF subset has no components to add")
+        if len(order) != len(laid):
+            fail(name, "%d glyphs, %d asked for and added by the layout closure: a CFF subset has no components to add" % (len(order), len(laid)))
         for i, n in enumerate(order[1:], 1):
             if n != "cid%05d" % i:
                 fail(name, "glyph %d is %s" % (i, n))
         src_top = cff_top(src)
-    for new, old in enumerate(requested):
+    if len(order) < len(laid):
+        fail(name, "%d glyphs, fewer than the %d asked for and reached by fontTools' closure" % (len(order), len(laid)))
+    for new, old in enumerate(laid):
         a, b = outline(ours, order[new]), outline(src, src_order[old])
         if a != b:
             fail(name, "glyph %d (source %d): outline differs\n  ours   %r\n  source %r" % (new, old, a[:6], b[:6]))
@@ -261,9 +334,11 @@ def check(job_path):
             fail(name, "cmap differs: missing %r, extra %r" % (
                 sorted(set(want.items()) - set(got.items()))[:8], sorted(set(got.items()) - set(want.items()))[:8]))
         ots = ots_accepts(name, font_path)
-        extra = "cmap of %d characters%s; %s" % (len(got), ", ots-sanitize accepts it" if ots else "", check_woff(name, font_path, ours))
+        extra = "cmap of %d characters%s; %s; %d glyphs added by the closure, %s" % (
+            len(got), ", ots-sanitize accepts it" if ots else "", check_woff(name, font_path, ours),
+            len(laid) - len(requested), check_layout(name, ours, laid, fonttools))
     else:
-        for tag in web:
+        for tag in web + LAYOUT:
             if tag in ours:
                 fail(name, "%s without the option" % tag)
         extra = "no cmap"
@@ -279,3 +354,6 @@ def check(job_path):
 
 for path in sys.argv[1:]:
     check(path)
+if failed:
+    print("FAIL layout differs in %d jobs: %s" % (len(failed), ", ".join(failed)))
+    sys.exit(1)

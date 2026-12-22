@@ -22,8 +22,19 @@ glyph has cubic curves, head flag bit 11, the version from fontRevision, zlib
 level 6 per table and head stored as it is. No code was copied; the formats
 follow the W3C WOFF 1.0 and WOFF 2.0 Recommendations.
 
+fontTools 4.61.1 (MIT), Lib/fontTools/subset/__init__.py, was read for what
+its subsetter does with GSUB, GPOS and GDEF by default: the default feature
+list, the order of its steps (features filtered, unreachable lookups dropped,
+the GSUB closure with its rules for contexts, GDEF first with its mark glyph
+sets, subtables filtered and class definitions renumbered, empty lookups,
+features and languages dropped, duplicate features merged), and what hinting
+off removes. No code was copied; the tables follow Microsoft's OpenType
+specification (GSUB, GPOS, GDEF, common table formats).
+
 fontTools (MIT) generated the expected files and the test fonts in
 src/testdata from fonts of our own (tools/make_fixtures.py: TrueType, a
 name-keyed and a CID-keyed CFF font with hand-written charstrings); none of
-its code is here. tools/oracle.py drives fontTools, and optionally the
+its code is here. tools/make_layout_fixture.py builds fixture_layout.ttf with
+fontTools' feaLib and writes layout_goldens.txt from fontTools' subsets of it
+(tools/layout_dump.py writes the tables out line by line). tools/oracle.py drives fontTools, and optionally the
 opentype-sanitizer wheel's ots-sanitize, as foreign readers of our output.

@@ -15,14 +15,17 @@
 //! PDF's `FontFile2`; of a CFF one, the `CFF ` table (`Font.cff` of the
 //! subset parsed again) is a CID-keyed font for `FontFile3` /CIDFontType0C.
 //! `Options.cmap` makes a web font instead: with a `cmap` of the characters
-//! kept, `name`, `OS/2` and `post`; `Options.flavor` packs it as WOFF 2.0
-//! (Brotli, `glyf`/`loca` transformed) or WOFF 1.0 (zlib) for a browser.
+//! kept, `name`, `OS/2` and `post`, and its `GSUB`, `GPOS` and `GDEF`
+//! subset as fontTools does (the glyphs the kept features' substitutions can
+//! make added); `Options.flavor` packs it as WOFF 2.0 (Brotli, `glyf`/`loca`
+//! transformed) or WOFF 1.0 (zlib) for a browser.
 //! Every read is checked: a damaged or hostile font is an error, never a crash.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cff = @import("cff.zig");
 const woff = @import("woff.zig");
+const layout = @import("layout.zig");
 
 pub const meta = .{
     .doc = "OpenType font reader and subsetter for embedding fonts in documents, TrueType (glyf) and CFF outlines: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; CFF subsets CID-keyed with their subroutines pruned and renumbered; optionally a cmap of the characters kept, for web fonts, packed as WOFF2 (Brotli, glyf/loca transform) or WOFF; typst's subsetter as the model, fontTools as the oracle",
@@ -112,6 +115,9 @@ pub const Font = struct {
     os2: ?[]const u8,
     post: ?[]const u8,
     cmap: ?Cmap,
+    /// The table directory, read again for the layout tables only a web
+    /// font needs (a damaged one does not refuse a subset for PDF).
+    directory: Directory,
     long_loca: bool,
     /// Entries of `hmtx` with an advance of their own.
     metric_count: u16,
@@ -194,6 +200,7 @@ pub const Font = struct {
             .os2 = os2,
             .post = post,
             .cmap = if (try dir.find("cmap")) |t| try pickCmap(t) else null,
+            .directory = dir,
             .long_loca = long_loca,
             .metric_count = metric_count,
             .glyph_count = glyph_count,
@@ -330,6 +337,14 @@ pub const Options = struct {
     /// How the file is packed. `.woff2` and `.woff` are what a browser is
     /// served, and imply `cmap`.
     flavor: Flavor = .sfnt,
+    /// A web font (`cmap`, or `flavor` other than `.sfnt`) keeps `GSUB`,
+    /// `GPOS` and `GDEF` subset to its glyphs, as fontTools' subsetter does:
+    /// its default features only (`layout_features`), and the glyphs their
+    /// substitutions can make from the set (ligatures, alternates, contextual
+    /// forms) added behind the set's, so the page shapes as with the whole
+    /// font. False leaves the layout tables out. A subset for PDF never has
+    /// them, whatever this says: it shows glyphs by id.
+    layout: bool = true,
 
     pub const Flavor = enum {
         /// An OpenType font file (`.ttf`, `.otf`), as embedded in a PDF.
@@ -350,13 +365,31 @@ pub const Options = struct {
 const Table = struct { name: *const [4]u8, data: []const u8 };
 
 /// A font with only the glyphs of `set` and the components they are made of;
-/// the caller frees it. Ids: first `set`'s, then the components in the order
-/// they were met. A CFF font becomes CID-keyed, CID = glyph id.
+/// the caller frees it. Ids: first `set`'s, then (a web font with `layout`)
+/// the glyphs GSUB's substitutions can make of them, ascending, then the
+/// components in the order they were met. A CFF font becomes CID-keyed,
+/// CID = glyph id.
 pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Options) SubsetError![]u8 {
     if (!opts.ignore_embedding and !font.embedding.allowsSubset()) return error.EmbeddingForbidden;
     var all = try set.clone(gpa);
     defer all.deinit(gpa);
     for (all.order.items) |gid| if (gid >= font.glyph_count) return error.NoSuchGlyph;
+    const web = opts.cmap or opts.flavor != .sfnt;
+    var layout_in: layout.Tables = .{};
+    if (web and opts.layout) {
+        const dir = font.directory;
+        layout_in = .{ .gsub = try dir.find("GSUB"), .gpos = try dir.find("GPOS"), .gdef = try dir.find("GDEF") };
+    }
+    if (layout_in.gsub) |gsub| {
+        var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
+        defer reached.deinit(gpa);
+        for (all.order.items) |gid| reached.set(gid);
+        try layout.closure(gpa, gsub, &reached);
+        var it = reached.iterator(.{});
+        while (it.next()) |gid| _ = try all.add(gpa, @intCast(gid));
+    }
+    // the glyphs the layout tables keep: not the components added below
+    const layout_glyphs = all.order.items.len;
 
     var tables: std.ArrayList(Table) = .empty;
     defer tables.deinit(gpa);
@@ -419,7 +452,9 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     var os2: []u8 = &.{};
     defer gpa.free(os2);
     var post: [32]u8 = @splat(0);
-    if (opts.cmap or opts.flavor != .sfnt) {
+    var layout_out: layout.Subset = .{};
+    defer layout_out.deinit(gpa);
+    if (web) {
         const chars = try keptCharacters(gpa, font, set);
         defer gpa.free(chars);
         try writeCmap(gpa, &cmap, chars);
@@ -437,6 +472,15 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         if (font.post) |t| @memcpy(post[0..@min(t.len, 32)], t[0..@min(t.len, 32)]);
         put(u32, &post, 0, 0x00030000);
         try tables.append(gpa, .{ .name = "post", .data = &post });
+        if (layout_in.gsub != null or layout_in.gpos != null or layout_in.gdef != null) {
+            const map = try gpa.alloc(u16, font.glyph_count);
+            defer gpa.free(map);
+            @memset(map, layout.none);
+            for (order[0..layout_glyphs], 0..) |old, new| map[old] = @intCast(new);
+            layout_out = try layout.subset(gpa, layout_in, map, opts.hinting);
+            for ([_]struct { *const [4]u8, ?[]u8 }{ .{ "GDEF", layout_out.gdef }, .{ "GPOS", layout_out.gpos }, .{ "GSUB", layout_out.gsub } }) |t|
+                if (t[1]) |b| try tables.append(gpa, .{ .name = t[0], .data = b });
+        }
     }
     const sfnt = try writeFont(gpa, if (font.outlines == .cff) tag("OTTO") else 0x00010000, tables.items);
     if (opts.flavor == .sfnt) return sfnt;
@@ -721,7 +765,8 @@ const Directory = struct {
     start: usize,
     count: u16,
 
-    fn find(d: Directory, name: *const [4]u8) Error!?[]const u8 {
+    /// The table of this tag; null when the font has none.
+    pub fn find(d: Directory, name: *const [4]u8) Error!?[]const u8 {
         for (0..d.count) |i| {
             const rec = d.start + i * 16;
             const off: usize = try at(u32, d.data, rec + 8);
@@ -933,6 +978,7 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("cff.zig");
     _ = @import("woff_test.zig");
+    _ = @import("layout_test.zig");
 }
 
 fn tableOf(data: []const u8, name: *const [4]u8) ![]const u8 {

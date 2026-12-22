@@ -4,9 +4,10 @@
 //! driver; harness name `fontsubset-damaged`).
 //!
 //! One of the fixture fonts (TrueType, name-keyed CFF with 1300 subroutines,
-//! CID-keyed CFF with three font dicts) with some bytes changed, some offsets
-//! and counts replaced by values at their limits, or its end cut off; the
-//! subset made for PDF or as a web font. Properties:
+//! CID-keyed CFF with three font dicts, TrueType with GSUB, GPOS and GDEF of
+//! every lookup type, half of its damage in those tables) with some bytes
+//! changed, some offsets and counts replaced by values at their limits, or its
+//! end cut off; the subset made for PDF or as a web font. Properties:
 //!   - reading answers an `Error` or a font, never a crash;
 //!   - any character and any glyph id can be asked for;
 //!   - a subset is refused or is a font again: with every glyph asked for in
@@ -14,7 +15,8 @@
 //!     than the source has (plus padding; a CFF one at most twice the source's
 //!     and its new header); a CFF subset is CID-keyed and adds no glyphs;
 //!   - a web font maps each character asked for to the glyph's new id; a
-//!     subset for PDF has no map;
+//!     subset for PDF has no map and no layout tables (its glyphs are the
+//!     set's and their components: no closure);
 //!   - a subset of the whole subset is the same file;
 //!   - a web font packed as WOFF 1.0 unpacks to the same font file, as WOFF
 //!     2.0 to the same tables and the same outlines (`woff_test.zig`'s
@@ -32,10 +34,27 @@ const fixtures = [_][]const u8{
     @embedFile("testdata/fixture.ttf"),
     @embedFile("testdata/fixture_cff.otf"),
     @embedFile("testdata/fixture_cid.otf"),
+    @embedFile("testdata/fixture_layout.ttf"),
 };
-const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len);
+const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len, fixtures[3].len);
 
-const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made };
+/// Where the layout fixture's GDEF, GPOS and GSUB lie (they are written
+/// together, in this order).
+fn layoutRange() struct { usize, usize } {
+    const f = fixtures[3];
+    var lo: usize = f.len;
+    var hi: usize = 0;
+    for (0..std.mem.readInt(u16, f[4..6], .big)) |i| {
+        const rec = f[12 + i * 16 ..][0..16];
+        if (!std.mem.eql(u8, rec[0..4], "GDEF") and !std.mem.eql(u8, rec[0..4], "GPOS") and !std.mem.eql(u8, rec[0..4], "GSUB")) continue;
+        const off = std.mem.readInt(u32, rec[8..12], .big);
+        lo = @min(lo, off);
+        hi = @max(hi, off + std.mem.readInt(u32, rec[12..16], .big));
+    }
+    return .{ lo, hi };
+}
+
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -45,13 +64,17 @@ fn mark(comptime l: Label) void {
 }
 
 pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
-    const fixture = fixtures[src.index(fixtures.len)];
+    const which = src.index(fixtures.len);
+    const fixture = fixtures[which];
     var whole: [longest]u8 = undefined;
     const buf = whole[0..fixture.len];
     @memcpy(buf, fixture);
     const edges = [_]u16{ 0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x20, 0x100 };
+    const in_layout = which == 3 and src.index(2) == 0;
+    if (in_layout) mark(.layout_damaged);
+    const lo, const hi = layoutRange();
     for (0..src.index(6)) |_| {
-        const off = src.index(buf.len - 1);
+        const off = if (in_layout) lo + src.index(hi - lo - 1) else src.index(buf.len - 1);
         switch (src.index(3)) {
             0 => buf[off] = src.value(u8),
             1 => buf[off] ^= @as(u8, 1) << @intCast(src.index(8)),
@@ -69,7 +92,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     var set: fs.GlyphSet = try .init(gpa);
     defer set.deinit(gpa);
-    const near = [_]u21{ 0x20, 0x41, 0xb4, 0xc1, 0xbd, 0x1f9, 0x300, 0x391, 0x410, 0x2200, 0x4e00, 0x1f5ff, 0x10ffff };
+    const near = [_]u21{ 0x20, 0x41, 0x61, 0xb4, 0xc1, 0xbd, 0x1f9, 0x300, 0x391, 0x410, 0x628, 0x2200, 0x4e00, 0x1f5ff, 0x10ffff };
     for (0..src.index(12)) |_| {
         const cp: u21 = @intCast(@min(0x10ffff, @as(u32, near[src.index(near.len)]) + @as(u32, @intCast(src.index(12)))));
         if (f.glyph(cp)) |g| {
@@ -90,6 +113,22 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         error.OutOfMemory, error.NoSuchGlyph => return err,
         error.SeacGlyph => return mark(.seac_refused),
         error.Malformed => {
+            // a damaged GSUB, GPOS or GDEF refuses the web font, not the font for PDF
+            if (opts.cmap and f.directory.find("GSUB") catch null != null) {
+                var pdf_opts = opts;
+                pdf_opts.cmap = false;
+                pdf_opts.flavor = .sfnt;
+                var plain_opts = opts;
+                plain_opts.layout = false;
+                plain_opts.flavor = .sfnt;
+                if (fs.subset(gpa, &f, &set, pdf_opts)) |pdf| {
+                    gpa.free(pdf);
+                    if (fs.subset(gpa, &f, &set, plain_opts)) |plain| {
+                        gpa.free(plain);
+                        return mark(.layout_refused);
+                    } else |_| {}
+                } else |_| {}
+            }
             // the font file was made; only WOFF 2.0's transform refuses what it carries
             if (opts.flavor != .woff2) return mark(.subset_refused);
             var plain_opts = opts;
@@ -128,8 +167,12 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (s.glyph_count < set.glyphs().len) return error.GlyphsLost;
     if (s.glyph_count > set.glyphs().len) mark(.components_added);
     if (s.glyf.len > f.glyf.len + s.glyph_count) return error.OutlinesGrew;
+    const has_layout = s.directory.find("GSUB") catch null != null or s.directory.find("GPOS") catch null != null or s.directory.find("GDEF") catch null != null;
+    if (has_layout) mark(.layout_kept);
+    if (!opts.cmap and has_layout) return error.LayoutInPdfSubset;
     if (f.outlines == .cff) {
         mark(.cff_subset_made);
+        // no fixture of CFF outlines has GSUB: no closure adds glyphs
         if (s.glyph_count != set.glyphs().len) return error.CffGlyphsAdded;
         if (s.cff.?.len > 2 * f.cff.?.len + 256) return error.OutlinesGrew;
         const c: cff.Cff = try .parse(s.cff.?);
