@@ -249,6 +249,8 @@ test {
     _ = @import("format_test.zig");
     _ = @import("jsonb.zig");
     _ = @import("jsonb_test.zig");
+    _ = @import("array.zig");
+    _ = @import("array_test.zig");
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -648,7 +650,7 @@ test "what is refused, and where" {
         .{ error.Syntax, 0, "* 5" },
         .{ error.Unsupported, 0, "~5" },
         .{ error.UnknownColumn, 4, "foo 5" },
-        .{ error.Unsupported, 0, "ARRAY[1]" },
+        .{ error.Unsupported, 6, "ARRAY[[1]]" },
         .{ error.Unsupported, 0, "ROW (1, 2)" },
         .{ error.Unsupported, 0, "EXISTS (SELECT 1)" },
         .{ error.Unsupported, 8, "qty IN (SELECT 1)" },
@@ -976,10 +978,27 @@ test "type names" {
     try testing.expectEqual(Type.numeric, Type.of("numeric(12,2)"));
     try testing.expectEqual(Type.text, Type.of("character varying(20)"));
     try testing.expectEqual(Type.other, Type.of("bpchar"));
-    try testing.expectEqual(Type.other, Type.of("_int4"));
-    try testing.expectEqual(Type.other, Type.of("integer[]"));
-    try testing.expectEqual(Type.other, Type.of("numeric(12,2)[]"));
     try testing.expectEqual(Type.other, Type.of(""));
+    // the names of arrays: `pg_type.typname`, and SQL's with any number of brackets
+    for ([_]struct { []const u8, Type }{
+        .{ "_int4", .int4_array },                                                             .{ "integer[]", .int4_array },
+        .{ "numeric(12,2)[]", .numeric_array },                                                .{ "integer[3][]", .int4_array },
+        .{ "_varchar", .varchar_array },                                                       .{ "character varying(9)[]", .varchar_array },
+        .{ "text[]", .text_array },                                                            .{ "_text", .text_array },
+        .{ "timestamp(3) with time zone[]", .timestamptz_array },                              .{ "_timestamp", .timestamp_array },
+        .{ "bool[]", .bool_array },                                                            .{ "smallint[]", .int2_array },
+        .{ "bigint[]", .int8_array },                                                          .{ "date[]", .date_array },
+        .{ "time without time zone[]", .time_array },                                          .{ "interval[]", .interval_array },
+        .{ "jsonb[]", .jsonb_array },                                                          .{ "json[]", .other },
+        .{ "_json", .other },                                                                  .{ "uuid[]", .other },
+        .{ "_uuid", .other },                                                                  .{ "_", .other },
+        .{ "integer[x]", .other },                                                             .{ "integer[] x", .other },
+        .{ "_bpchar", .other },                                                                .{ "[]", .other },
+        .{ "a_name_of_a_type_longer_than_any_the_module_has_and_sixty_four_bytes[]", .other },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqual(c[1], Type.of(c[0]));
+    }
 }
 
 test "text functions: SUBSTRING by place and by pattern" {

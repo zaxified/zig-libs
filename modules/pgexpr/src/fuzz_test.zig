@@ -25,7 +25,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors, formatting, json };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs, constructors, formatting, json, array };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -49,6 +49,10 @@ const cols = [_]pgexpr.Column{
     .{ .name = "iv", .type = .interval },
     .{ .name = "j", .type = .jsonb },
     .{ .name = "js", .type = .json },
+    .{ .name = "ia", .type = .int4_array },
+    .{ .name = "ta", .type = .text_array },
+    .{ .name = "va", .type = .varchar_array },
+    .{ .name = "za", .type = .timestamptz_array },
 };
 
 const samples = [cols.len][]const []const u8{
@@ -66,6 +70,10 @@ const samples = [cols.len][]const []const u8{
     &.{ "1 day", "-1 days +02:00:00", "1 year 2 mons -3 days 04:05:06.5", "00:00:00", "-178000000 years" },
     &.{ "{\"a\": 1, \"b\": [1, 2, \"x\"]}", "[]", "\"abc\"", "5", "{", "{\"aa\": {\"b\": null}, \"b\": 1.50}" },
     &.{ "{\"a\":1, \"a\":2}", " [1, \"\\u00e9\"] ", "null", "\"\\ud800\"", "[1,", "{\"a\":{\"b\":1},\"a\":{}}" },
+    &.{ "{1,2,NULL}", "{}", "{{1,2},{3,4}}", "[-1:1]={5,6,7}", "{1,2", "{12,-2147483648,2147483647}" },
+    &.{ "{a,\"b c\",NULL,\"NULL\",\"\"}", "{abc}", "{\"x\\\"y\",\"\\\\\"}", "{}", "{{a},{b,c}}", "[2:3][0:0]={{a},{b}}" },
+    &.{ "{abc,\"k\u{16F}\"}", "{NULL}", "{a,b,a}", "{12}" },
+    &.{ "{\"2026-10-25 02:30:00+01\",NULL}", "{\"1900-01-01 00:00:00+00:57:44\"}", "{2026-03-29}", "{infinity}" },
 };
 
 const tokens = [_][]const u8{
@@ -86,6 +94,9 @@ const tokens = [_][]const u8{
     // JSON: the columns, the operators, the functions, IS JSON's words, a few values
      "j",            "js",                 "->",                "->>",            "#>",               "#>>",           "?",                       "?|",
     "?&",       "@>",            "<@",        "jsonb",    "json",               "jsonb_typeof", "json_typeof", "object",  "scalar",       "unique",                  "keys",                "without",        "'{\"a\": [1, {}]}'", "'{a,1}'", "'[1e3, \"\\u00e9\"]'",
+    // arrays: the columns, the functions, literals, a slice's colon
+    "ia",            "ta",             "va",           "za",         "&&",           "cardinality",        "array_length",      "array_position", "array_to_string",  "array_dims",    "all",                     "int[]",
+    "'{1,2}'",  "'[0:1]={a,b}'", ":",
 };
 
 /// Pieces of a pattern: the ARE's syntax, its errors, what the module
@@ -139,7 +150,7 @@ fn patternOperand(src: anytype, w: *std.Io.Writer, d: u8) std.Io.Writer.Error!vo
     return pattern(src, w);
 }
 
-const Kind = enum { bool, int, num, text, date, ts, json };
+const Kind = enum { bool, int, num, text, date, ts, json, array };
 
 /// JSON texts as literals: nested, a duplicate key, escapes, big and exponent
 /// numbers, empty containers, a raw scalar, and texts the server refuses.
@@ -154,13 +165,15 @@ const json_texts = [_][]const u8{
 /// What `->` takes: a key, an index, one from the row, NULL.
 const json_keys = [_][]const u8{ "'a'", "'b'", "'c'", "'zz'", "''", "0", "1", "-1", "i", "s", "t", "NULL" };
 /// What `#>`, `?|` and `?&` take.
-const json_paths = [_][]const u8{ "'{b,1}'", "'{}'", "'{c,d}'", "'{-1}'", "ARRAY['a', t]", "'{a,NULL}'", "'{{a}}'", "'{a,b,c}'", "'{\"b\", \" 0\"}'::text[]", "'{a'" };
+const json_paths = [_][]const u8{ "'{b,1}'", "'{}'", "'{c,d}'", "'{-1}'", "ARRAY['a', t]", "'{a,NULL}'", "'{{a}}'", "'{a,b,c}'", "'{\"b\", \" 0\"}'::text[]", "'{a'", "ta", "va", "'{{a,b},{c,d}}'", "ia" };
+/// Subscripts of an array.
+const subscripts = [_][]const u8{ "[1]", "[i]", "[-1]", "[2][1]", "[1.5]", "[NULL]", "[s][l]", "[1:2]" };
 
 /// An expression the grammar allows; most of them compile.
 fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.Error!void {
     if (depth == 0) return leaf(src, w, kind);
     const d = depth - 1;
-    const any: Kind = @fromBackingInt(@intCast(src.index(7)));
+    const any: Kind = @fromBackingInt(@intCast(src.index(8)));
     switch (src.index(8)) {
         0 => return leaf(src, w, kind),
         1 => {
@@ -181,7 +194,27 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         else => {},
     }
     switch (kind) {
-        .bool => switch (src.index(12)) {
+        .bool => switch (src.index(14)) {
+            12 => {
+                mark(.array);
+                const lists = [_][]const u8{ "ia", "'{1,2,NULL}'", "array[i, s, 3]", "ia::int8[]", "null", "'{}'", "array[]::int[]", "'{1.5,2}'::numeric[]" };
+                const words = [_][]const u8{ "t = any (ta)", "t <> all (va)", "tz >= any (za)", "ts < all (za)", "d = any (za)", "t like any (ta)", "'a' = any (array[t, 'a']::varchar[])" };
+                if (src.index(3) == 0) return w.writeAll(words[src.index(words.len)]);
+                try operand(src, w, if (src.value(bool)) .int else .num, d);
+                const ops = [_][]const u8{ " = any (", " <> all (", " < any (", " >= all (", " <> any (" };
+                try w.writeAll(ops[src.index(ops.len)]);
+                try w.writeAll(lists[src.index(lists.len)]);
+                try w.writeAll(")");
+            },
+            13 => {
+                mark(.array);
+                const texts = [_][]const u8{ "ta", "va", "'{abc,NULL}'", "array['a', 'b c']", "array[t]", "va::text[]", "'{}'", "za" };
+                const ops = [_][]const u8{ " @> ", " <@ ", " && ", " = ", " <> ", " < ", " is distinct from " };
+                if (src.value(bool)) return infix(src, w, &ops, .array, .array, d);
+                try w.writeAll(texts[src.index(texts.len)]);
+                try w.writeAll(ops[src.index(ops.len)]);
+                try w.writeAll(texts[src.index(texts.len)]);
+            },
             11 => {
                 mark(.json);
                 switch (src.index(5)) {
@@ -266,7 +299,33 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(")");
             },
         },
-        .int => switch (src.index(6)) {
+        .int => switch (src.index(7)) {
+            6 => {
+                mark(.array);
+                switch (src.index(4)) {
+                    0 => {
+                        try operand(src, w, .array, d);
+                        try w.writeAll(subscripts[src.index(subscripts.len)]);
+                    },
+                    1 => {
+                        const f = [_][]const u8{ "cardinality(", "array_ndims(" };
+                        try w.writeAll(f[src.index(f.len)]);
+                        try build(src, w, .array, d);
+                        try w.writeAll(")");
+                    },
+                    2 => {
+                        const f = [_][]const u8{ "array_length(", "array_lower(", "array_upper(" };
+                        try call(src, w, f[src.index(f.len)], .array, .int, d);
+                    },
+                    else => {
+                        try call(src, w, "array_position(", .array, if (src.value(bool)) .num else .int, d);
+                        if (src.value(bool)) {
+                            w.undo(1);
+                            try w.writeAll(if (src.value(bool)) ", 2)" else ", i)");
+                        }
+                    },
+                }
+            },
             5 => {
                 mark(.funcs);
                 switch (src.index(5)) {
@@ -342,7 +401,36 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::numeric(8,3)");
             },
         },
-        .text => switch (src.index(9)) {
+        .text => switch (src.index(10)) {
+            9 => {
+                mark(.array);
+                switch (src.index(5)) {
+                    0 => {
+                        try w.writeAll("array_dims(");
+                        try build(src, w, .array, d);
+                        try w.writeAll(")");
+                    },
+                    1 => {
+                        try call(src, w, "array_to_string(", .array, .text, d);
+                        if (src.value(bool)) {
+                            w.undo(1);
+                            try w.writeAll(if (src.value(bool)) ", '*')" else ", t)");
+                        }
+                    },
+                    2 => {
+                        try w.writeAll(if (src.value(bool)) "ta" else "va");
+                        try w.writeAll(subscripts[src.index(subscripts.len)]);
+                    },
+                    3 => {
+                        const of = [_][]const u8{ "za::text", "array_to_string(ta, ',', '')", "va::varchar(4)", "array_to_string(za, t)", "('{x,\"y z\"}'::text[])[2]", "za[1]::text" };
+                        try w.writeAll(of[src.index(of.len)]);
+                    },
+                    else => {
+                        try operand(src, w, .array, d);
+                        try w.writeAll("::text");
+                    },
+                }
+            },
             8 => {
                 mark(.json);
                 switch (src.index(5)) {
@@ -610,6 +698,27 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::jsonb");
             },
         },
+        .array => switch (src.index(5)) {
+            0 => {
+                mark(.array);
+                try w.writeAll("array[");
+                for (0..1 + src.index(4)) |i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try build(src, w, if (src.index(8) == 0) any else .int, d);
+                }
+                try w.writeAll(if (src.value(bool)) "]" else "]::int[]");
+            },
+            1 => {
+                try operand(src, w, .array, d);
+                const to = [_][]const u8{ "::int[]", "::int8[]", "::numeric(5,1)[]", "::text[]::int[]", "::bool[]", "::int2[]", "::varchar(2)[]" };
+                try w.writeAll(to[src.index(to.len)]);
+            },
+            2 => {
+                try operand(src, w, .text, d);
+                try w.writeAll(if (src.value(bool)) "::int[]" else "::text[]");
+            },
+            else => return leaf(src, w, kind),
+        },
         .date => switch (src.index(4)) {
             0 => try infix(src, w, &.{ " + ", " - " }, .date, .int, d),
             3 => {
@@ -738,6 +847,7 @@ fn leaf(src: anytype, w: *std.Io.Writer, kind: Kind) std.Io.Writer.Error!void {
         .text => &.{ "t", "''::text", "'a%'::text", "'2026-02-28'::text", "'17'::text" },
         .date => &.{ "d", "current_date", "date '2024-02-29'" },
         .ts => &.{ "ts", "tz", "now()", "localtimestamp", "timestamptz '2026-03-29 02:30'", "timestamp '2026-10-25 02:30:00.5'", "tm + d" },
+        .array => &.{ "ia", "ia", "'{1,2,NULL}'::int[]", "array[i, s]::int[]", "'[0:1]={3,4}'::int4[]", "'{{1,2},{3,4}}'::int[]", "'{}'::int[]", "ta", "'{1,2'::int[]", "'{\"2026-10-25 02:30\"}'::timestamptz[]" },
         .json => &.{ "j", "'{}'::jsonb", "'[1, \"a\", [true]]'::jsonb", "js::jsonb", "'5'::jsonb", "'{\"a\": {\"b\": [1, 2]}}'::jsonb" },
     };
     try w.writeAll(of[src.index(of.len)]);
@@ -777,6 +887,14 @@ fn hasRegex(text: []const u8) bool {
     return std.mem.find(u8, text, "regexp_") != null or std.mem.find(u8, text, "similar") != null or std.mem.find(u8, text, "substring") != null;
 }
 
+/// The dimensions tell how many elements there are; an empty array has none.
+fn wellFormed(x: anytype) bool {
+    if (x.dims.len != x.lower.len or x.dims.len > 6 or (x.dims.len == 0) != (x.items.len == 0)) return false;
+    var n: usize = 1;
+    for (x.dims) |d| n *= d;
+    return x.dims.len == 0 or n == x.items.len;
+}
+
 fn same(a: ?[]const u8, b: ?[]const u8) bool {
     return if (a) |x| b != null and std.mem.eql(u8, x, b.?) else b == null;
 }
@@ -798,7 +916,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         else => {
             var w: std.Io.Writer = .fixed(&buf);
             // what does not fit ends in the middle: one more text to refuse
-            build(src, &w, @fromBackingInt(@intCast(src.index(7))), @intCast(src.index(5))) catch {};
+            build(src, &w, @fromBackingInt(@intCast(src.index(8))), @intCast(src.index(5))) catch {};
             text = w.buffered();
             mark(.built);
         },
@@ -869,6 +987,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .date => mark(.date),
         .timestamp, .timestamptz, .time, .interval => mark(.temporal),
         .jsonb, .json => mark(.json),
+        .array => mark(.array),
     }
     const fits = switch (v) {
         .null => true,
@@ -888,11 +1007,12 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .interval => e.type == .interval,
         .jsonb => e.type == .jsonb,
         .json => e.type == .json,
+        .array => |x| e.type.elem() == x.elem and wellFormed(x),
     };
     if (!fits) return error.ValueIsNotOfItsType;
 
     // without the session's zone a timestamptz has no text
-    const shown = eval.print(arena, v, row.time_zone) catch |err| return if (err == error.Unsupported and v == .timestamptz and row.time_zone == null) {} else err;
+    const shown = eval.print(arena, v, row.time_zone) catch |err| return if (err == error.Unsupported and (v == .timestamptz or v == .array and v.array.elem == .timestamptz) and row.time_zone == null) {} else err;
     if (!same(shown, try again(gpa, arena, wrapped, row2))) return error.DiffersInParentheses;
     if (shown) |s| if (v != .null and e.type != .other) {
         mark(.value);

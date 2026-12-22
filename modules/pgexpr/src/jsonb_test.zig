@@ -298,6 +298,11 @@ test "#> and #>> of jsonb: a path of keys and indexes" {
         .{ "'5'::jsonb #> '{0}'", null },
         .{ "j #> '{ b , 0 }'", "1" },
         .{ "j #> '{\"b\",\"0\"}'::text[]", "1" },
+        // the dimensions and bounds of the path do not count
+        .{ "j #> '{{a}}'", "1" },
+        .{ "j #> '[1:1]={a}'", "1" },
+        .{ "j #> '{{b,0}}'", "1" },
+        .{ "j #> '[0:1]={b,0}'", "1" },
         .{ "j #> NULL", null },
     });
 }
@@ -361,6 +366,9 @@ test "?, ?| and ?&: a key of an object, a string of an array" {
         .{ "j ?| ARRAY[NULL, 'a']", "t" },
         .{ "j ?| ARRAY[t]", "f" },
         .{ "j ?& '{\"a\", \"b\"}'::text[]", "t" },
+        .{ "j ?| '{a\\b}'", "f" },
+        .{ "j ?| '{\\a}'", "t" },
+        .{ "j ?& '{{a,b}}'", "t" },
         .{ "j ?| NULL", null },
     });
 }
@@ -541,9 +549,6 @@ test "|| of jsonb, its casts to scalars and comparison of json are refused or th
         .{ "j @> t", error.TypeMismatch },
         .{ "j ?| 'a'", error.InvalidLiteral },
         .{ "j #> '{a'", error.InvalidLiteral },
-        .{ "j #> '{{a}}'", error.Unsupported },
-        .{ "j #> '[1:1]={a}'", error.Unsupported },
-        .{ "j ?| '{a\\b}'", error.Unsupported },
         .{ "jsonb_typeof(t)", error.TypeMismatch },
         .{ "json_typeof(j)", error.TypeMismatch },
         .{ "jsonb_typeof(s)", error.TypeMismatch },
@@ -573,23 +578,4 @@ test "a jsonb column: a NULL, an invalid text, its type" {
     var g = try root.compile(testing.allocator, "s #> '{a}'", &cols, null);
     defer g.deinit(testing.allocator);
     try testing.expectEqual(root.Type.json, g.type);
-}
-
-test "the text array of a path: quoted and unquoted elements, NULL, blanks" {
-    const a = testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(a);
-    defer arena.deinit();
-    const got = try jsonb.textArray(arena.allocator(), "{ a , \"b c\", NULL, \"NULL\", \"x\\\"y\", \"\" }");
-    try testing.expectEqual(@as(usize, 6), got.len);
-    try testing.expectEqualStrings("a", got[0].?);
-    try testing.expectEqualStrings("b c", got[1].?);
-    try testing.expectEqual(@as(?[]const u8, null), got[2]);
-    try testing.expectEqualStrings("NULL", got[3].?);
-    try testing.expectEqualStrings("x\"y", got[4].?);
-    try testing.expectEqualStrings("", got[5].?);
-    try testing.expectEqual(@as(usize, 0), (try jsonb.textArray(arena.allocator(), " {} ")).len);
-    for ([_][]const u8{ "", "{", "a", "{a,}", "{,a}", "{a}x", "{\"a}", "{a b}x" }) |s| {
-        errdefer std.debug.print("{s}\n", .{s});
-        try testing.expectError(error.InvalidText, jsonb.textArray(arena.allocator(), s));
-    }
 }

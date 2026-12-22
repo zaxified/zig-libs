@@ -7,6 +7,7 @@ const BigDecimal = @import("decimal").BigDecimal;
 const datetime = @import("datetime.zig");
 const are = @import("are.zig");
 const jsonb = @import("jsonb.zig");
+const array = @import("array.zig");
 
 /// A PostgreSQL type this module computes with. `int2`…`int8` keep their own
 /// ranges: `int4 * int4` overflows where the server's does.
@@ -30,29 +31,105 @@ pub const Type = enum {
     jsonb,
     /// `json`: the text as it was given, only checked.
     json,
-    /// Any other type (uuid, arrays, `char(n)`, floats, `timetz` …):
+    /// An array of one of the types above, of any dimensions. `text[]` and
+    /// `character varying[]` are two types to the operators of arrays, which take
+    /// two of one type only.
+    bool_array,
+    int2_array,
+    int4_array,
+    int8_array,
+    numeric_array,
+    text_array,
+    varchar_array,
+    date_array,
+    timestamp_array,
+    timestamptz_array,
+    time_array,
+    interval_array,
+    jsonb_array,
+    /// Any other type (uuid, `char(n)`, floats, `timetz`, their arrays, `json[]` …):
     /// such a column can only be asked whether it is null.
     other,
 
     /// The type of a `pg_type.typname` or of a name as SQL writes it
     /// (`int4`, `integer`, `character varying(20)`, `timestamp(3) with time
     /// zone`); `other` for the rest.
+    /// An array is `integer[]`, or `_int4` as `pg_type` names it.
     pub fn of(name: []const u8) Type {
-        // an array is none of its element's type
-        if (std.mem.findScalar(u8, name, '[') != null or (name.len > 0 and name[0] == '_')) return .other;
-        // the size in parentheses may stand inside the name
         var buf: [64]u8 = undefined;
+        if (name.len > 0 and name[0] == '_') {
+            const base = plain(&buf, name[1..]);
+            return (names.get(base) orelse return .other).arrayOf(isVarchar(base)) orelse .other;
+        }
+        const end = std.mem.findScalar(u8, name, '[') orelse return names.get(plain(&buf, name)) orelse .other;
+        for (name[end..]) |c| if (std.mem.findScalar(u8, "[]0123456789", c) == null) return .other;
+        const base = plain(&buf, name[0..end]);
+        return (names.get(base) orelse return .other).arrayOf(isVarchar(base)) orelse .other;
+    }
+
+    /// `name` without its sizes, "" for one longer than any the module has.
+    fn plain(buf: *[64]u8, name: []const u8) []const u8 {
+        // the size in parentheses may stand inside the name
         var n: usize = 0;
         var depth: usize = 0;
         for (name) |c| {
             if (c == '(') depth += 1 else if (c == ')') depth -|= 1 else if (depth == 0) {
                 if (c == ' ' and (n == 0 or buf[n - 1] == ' ')) continue;
-                if (n == buf.len) return .other;
+                if (n == buf.len) return "";
                 buf[n] = c;
                 n += 1;
             }
         }
-        return names.get(std.mem.trimEnd(u8, buf[0..n], " ")) orelse .other;
+        return std.mem.trimEnd(u8, buf[0..n], " ");
+    }
+
+    /// Whether the name of a `text` is that of a `character varying`.
+    pub fn isVarchar(name: []const u8) bool {
+        return std.mem.eql(u8, name, "varchar") or std.mem.eql(u8, name, "character varying");
+    }
+
+    /// The array whose elements are `t` (with `varchar`, a `character varying`);
+    /// null when the module has no such array.
+    pub fn arrayOf(t: Type, varchar: bool) ?Type {
+        return switch (t) {
+            .bool => .bool_array,
+            .int2 => .int2_array,
+            .int4 => .int4_array,
+            .int8 => .int8_array,
+            .numeric => .numeric_array,
+            .text => if (varchar) .varchar_array else .text_array,
+            .date => .date_array,
+            .timestamp => .timestamp_array,
+            .timestamptz => .timestamptz_array,
+            .time => .time_array,
+            .interval => .interval_array,
+            .jsonb => .jsonb_array,
+            // json has no equality, so its arrays have hardly an operator
+            else => null,
+        };
+    }
+
+    /// The type of the elements of an array; null for a type that is none.
+    pub fn elem(t: Type) ?Type {
+        return switch (t) {
+            .bool_array => .bool,
+            .int2_array => .int2,
+            .int4_array => .int4,
+            .int8_array => .int8,
+            .numeric_array => .numeric,
+            .text_array, .varchar_array => .text,
+            .date_array => .date,
+            .timestamp_array => .timestamp,
+            .timestamptz_array => .timestamptz,
+            .time_array => .time,
+            .interval_array => .interval,
+            .jsonb_array => .jsonb,
+            else => null,
+        };
+    }
+
+    pub fn isArray(t: Type) bool {
+        return t.elem() != null;
     }
 
     /// `date`, `timestamp` and `timestamptz`, which widen into one another
@@ -142,6 +219,7 @@ pub const Value = union(enum) {
     jsonb: *const jsonb.Json,
     /// The text of a `json`, as it was given.
     json: []const u8,
+    array: *const array.Array,
 };
 
 /// `numeric(p, s)` and `varchar(n)` of a cast.
@@ -317,13 +395,13 @@ pub const Func = enum {
     json_get,
     /// `j ->> key`, `j ->> index`: the value as text.
     json_get_text,
-    /// `j #> path`: the path's elements are the arguments after the first.
+    /// `j #> path`: the path is a `text[]`.
     json_path,
     /// `j #>> path`.
     json_path_text,
     /// `j ? key`.
     jsonb_exists,
-    /// `j ?| keys`, `j ?& keys`: the keys are the arguments after the first.
+    /// `j ?| keys`, `j ?& keys`: the keys are a `text[]`.
     jsonb_exists_any,
     jsonb_exists_all,
     /// `a @> b`, `a <@ b`.
@@ -334,6 +412,23 @@ pub const Func = enum {
     /// `v IS JSON [kind] [WITH UNIQUE KEYS]` of a text, `json` or `jsonb` (the call's
     /// `json` field); `IS NOT JSON` is its negation.
     is_json,
+    /// `a[i]`, `a[i][j]`: the array, then its subscripts.
+    array_get,
+    /// `a @> b`, `a <@ b`, `a && b` of two arrays of one type.
+    array_contains,
+    array_contained,
+    array_overlaps,
+    cardinality,
+    /// `array_length(a, dimension)` and its kin.
+    array_length,
+    array_lower,
+    array_upper,
+    array_ndims,
+    array_dims,
+    /// `array_position(a, element [, start])`.
+    array_position,
+    /// `array_to_string(a, delimiter [, null_string])`.
+    array_to_string,
 };
 
 /// What `IS JSON` asks.
@@ -403,6 +498,9 @@ pub const Node = struct {
     depth: u16 = 1,
     /// It reads a column.
     vars: bool = false,
+    /// A text the server may type `character varying` (what `Type.text` does not
+    /// tell), or an `ARRAY[…]` of such: the operators of arrays want one type.
+    varchar: bool = false,
 
     pub const Op = union(enum) {
         constant: Value,
@@ -424,6 +522,10 @@ pub const Node = struct {
         distinct: struct { a: *const Node, b: *const Node, negate: bool },
         /// `x op ANY (list)`, or `ALL`.
         any: struct { arg: *const Node, op: Cmp, list: []const *const Node, all: bool },
+        /// `x op ANY (array)`, or `ALL`: any array but an `ARRAY[…]`.
+        any_array: struct { arg: *const Node, op: Cmp, array: *const Node, all: bool },
+        /// `ARRAY[…]`: the elements, all of one type.
+        array: []const *const Node,
         /// `LIKE`, `ILIKE` (`fold`: both sides through `lower` first).
         like: struct { arg: *const Node, pattern: *const Node, negate: bool, fold: bool = false },
         case: struct { whens: []const When, default: ?*const Node },
