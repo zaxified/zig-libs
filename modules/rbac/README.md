@@ -43,7 +43,8 @@ try engine.addPermission("editor", .{ .action = "write", .resource = "doc" });
 // senior inherits junior's permissions, transitively; rejects a cycle/self-edge.
 try engine.addHierarchy("editor", "viewer");
 
-// static separation-of-duty: these two roles can never both be on one user.
+// static separation-of-duty: no user is assigned both, and no role has both as direct juniors.
+// Inherited roles do not count (see below).
 try engine.addStaticSoD("payer", "approver");
 
 try engine.assignRole("alice", "viewer");   // error.ConflictingRole on an SoD violation
@@ -72,6 +73,15 @@ All strings passed to a mutating `Engine` method are duped into individually own
 — callers never need to keep arguments alive past the call — and freed again when the item is
 removed, so a long-lived engine's memory follows the live policy, not its change history. Every
 `add*` is idempotent.
+
+**Static separation of duty sees direct relations only.** `assignRole` refuses a role exclusive
+with one the user is already assigned; `addHierarchy` refuses a junior exclusive with another
+direct junior of that senior. A role the user merely inherits does not count: a user assigned a
+senior role that inherits `payer`, and assigned `approver`, is accepted and has the permissions
+of both. This follows Casbin's `sod` constraint. Hierarchical SSD of INCITS 359-2012 is stricter
+(it constrains authorized roles, inherited ones included); if you need that, keep the two halves
+of a pair out of the hierarchy. A pair declared after a conflicting assignment or edge does not
+touch it, and `savePolicy` then writes a text that `loadPolicy` refuses (`ConflictingRole`).
 
 ## Policy text and tenants
 

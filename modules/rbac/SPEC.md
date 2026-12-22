@@ -67,9 +67,25 @@ design reference — pure clean-room-from-spec (NIST RBAC / XACML), so no NOTICE
   point in its lifetime, so `check`'s walk over inherited roles terminates. It is iterative and visits each role once: path by path it
   would be exponential in a ladder of diamonds, and recursion would overflow on a long chain.
 - **Static separation-of-duty only.** `addStaticSoD(a, b)` declares two roles mutually
-  exclusive; `assignRole` checks the user's currently-held roles against every declared pair
+  exclusive; `assignRole` checks the user's directly assigned roles against every declared pair
   (order-independent) and rejects with `error.ConflictingRole` before the conflicting
-  assignment lands. **Dynamic (session-based) SoD — where a user may hold both roles but not
+  assignment lands. `addHierarchy(senior, junior)` likewise refuses a junior that is exclusive
+  with a direct junior `senior` already has; nothing changes on refusal, an existing edge stays a
+  no-op, and an edge that is also cyclic is reported as `CyclicHierarchy` (the check that was
+  there first). **Only direct relations count** (owner decision 2026-12-23: do what the
+  reference does). Casbin v3.11.0's `sod` constraint takes, for each name, the set of second
+  fields of its `g` lines without walking the hierarchy, and Casbin writes assignment and role
+  inheritance both as `g`. Hence: (a) a role a user only inherits does not count, so through a
+  senior role a user can end up with the permissions of both halves of a pair; (b) a role with
+  both halves as direct juniors is refused, one with them further down is not. INCITS 359-2012
+  hierarchical SSD, the model this module is named after, is stricter: its constraint covers
+  authorized roles, inherited ones included. This reading of Casbin comes from its source
+  (`model/constraint.go`, `internal_api.go`); it was not measured by running it. Where this
+  module differs from that source: users and roles are separate names here, so a user and a
+  role with one name are not merged; a refused call changes nothing, while the source read
+  returns the error without taking the rule back out; loading a policy file checks the pairs
+  here, while the source read validates only on model load and on grouping-policy edits.
+  **Dynamic (session-based) SoD — where a user may hold both roles but not
   *activate* both in the same session — is not provided**: this module has no session
   concept at all (RBAC "sessions" per NIST RBAC are out of scope; `check` takes a bare user
   id). A caller wanting dynamic SoD needs a session layer above this engine that tracks
@@ -100,7 +116,7 @@ design reference — pure clean-room-from-spec (NIST RBAC / XACML), so no NOTICE
   SoD constraints are constraints on assignments, so a pair naming a deleted role has nothing
   left to constrain and goes with it; re-creating the name later yields a fresh empty role
   that does not resurrect the old constraint. `removeStaticSoD` lifts a declaration without
-  touching existing assignments (`addStaticSoD` likewise never inspects existing ones).
+  touching existing assignments or edges (`addStaticSoD` likewise never inspects existing ones).
   `unassignRole` of a role the user only reaches through the hierarchy is a `false` no-op.
 - **No cached closure, so removal cannot leave one stale.** `check` walks the live juniors
   graph on every call, so `removeHierarchy` in the middle of a chain A > B > C revokes C's
@@ -176,12 +192,14 @@ design reference — pure clean-room-from-spec (NIST RBAC / XACML), so no NOTICE
   apart, so a Casbin file's role-to-role `g` lines become `g2`), `sod, a, b` and `r, role` (a role nothing else
   mentions); `Domains` files add the domain where Casbin puts it. `#` comments, blank lines, trimmed fields and
   double-quoted fields (`""` for a quote) as in Casbin's CSV adapter. A role is declared by any mention, and loading
-  declares every role first and then applies permissions, hierarchy, SoD pairs and assignments, so the file's order
-  is free and its SoD pairs constrain its own assignments. Syntax is checked for the whole text before anything is
+  declares every role first and then applies permissions, SoD pairs, hierarchy and assignments, so the file's order
+  is free and its SoD pairs constrain its own `g2` and `g` lines (the error names the second line of the clash). Syntax is checked for the whole text before anything is
   applied (`InvalidPolicy`, the line in `PolicyDiag`); a semantic failure (`CyclicHierarchy`, `ConflictingRole`)
   names its line and leaves the earlier records in `loadPolicy` (additive) — `fromPolicy` builds a fresh engine and
   frees it on error. `savePolicy` writes roles, permissions, hierarchy, SoD pairs and assignments, each sorted, so
-  equal policies give equal text and load-then-save is a fixed point; a name with a line break is
+  equal policies give equal text and load-then-save is a fixed point (one exception: a pair declared over
+  assignments or edges that already break it is saved as held, and that text is refused on load with
+  `ConflictingRole`); a name with a line break is
   `Unrepresentable` (nothing written). `Engine.match` is not in the text.
 
 ## Threat model / out of scope
@@ -189,7 +207,7 @@ design reference — pure clean-room-from-spec (NIST RBAC / XACML), so no NOTICE
 - **Not a persistence layer.** Both models live in memory; the RBAC engine can read and write its policy as text
   (see *Policy text*), the ABAC `Policy` cannot (typed values, no parser, by design), and there is no storage
   backend. Reading a policy file from an untrusted source is the caller's to bound: `loadPolicy` takes the whole
-  text and is linear in it (five passes), so cap the size before calling.
+  text in six passes and searches its lists linearly (superlinear in the worst case), so cap the size before calling.
 - **No crypto, no I/O.** This module never touches the network, disk, or `std.crypto` — it is
   pure decision logic over caller-supplied structures. Identity/authentication (who is this
   subject, is this token valid) is a different module's job (see `jwt`, `aaa-gate`); this
@@ -296,8 +314,9 @@ hash then moved `3071feac85e6c518` → `67ce556f4a684e7e` for doc comments only 
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): static separation of duty does not look through the hierarchy** — a user can be assigned a senior role that inherits one half of a pair while holding the other half. NIST hierarchical SSD counts authorized roles; this engine checks assigned ones, as documented above.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): a `remove*` given a slice borrowed from the engine itself** — `removeRole`, `removeStaticSoD` and `removePermission` free the stored string before their last comparison with the argument, so passing the engine's own copy reads freed memory.
+- **A pair of one role with itself** (`addStaticSoD(a, a)`): the first assignment of `a` is accepted and a
+  repeated one is `ConflictingRole`; the Casbin source read would refuse the first. Found 2026-12-23, not changed.
 
 ## Anchoring
 

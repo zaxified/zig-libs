@@ -7,8 +7,9 @@
 //!   * `rbac.Engine` — NIST RBAC core + hierarchical RBAC (INCITS 359-2012):
 //!     roles, permissions, user→role assignment, role→role seniority
 //!     (senior roles inherit junior permissions, cycle-checked at insert
-//!     time), and static separation-of-duty (a user may never hold two
-//!     roles declared mutually exclusive). Every add has a remove
+//!     time), and static separation-of-duty (a user is never assigned two
+//!     roles declared mutually exclusive, nor has a role both as direct
+//!     juniors; inherited roles do not count). Every add has a remove
 //!     (`unassignRole`, `removePermission`, `removeRole`, `removeHierarchy`).
 //!   * `abac` — a small, depth-bounded policy-expression evaluator: a typed
 //!     condition tree (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`/`In`/`And`/`Or`/`Not`)
@@ -272,6 +273,12 @@ pub const rbac = struct {
         /// BEFORE the edge is added, so the juniors graph is always a DAG
         /// and permission resolution (`check`) never needs its own cycle
         /// guard. Idempotent: an existing edge is a no-op.
+        ///
+        /// Static SoD (`addStaticSoD`) also constrains the edges: the edge is
+        /// refused (`error.ConflictingRole`, nothing changes) when `senior`
+        /// already has a DIRECT junior declared exclusive with `junior`. A
+        /// pair reached through a middle role is not seen. An edge that is
+        /// both cyclic and conflicting is `CyclicHierarchy`.
         pub fn addHierarchy(self: *Engine, senior: []const u8, junior: []const u8) Error!void {
             if (!self.roles.contains(senior)) return error.UnknownRole;
             if (!self.roles.contains(junior)) return error.UnknownRole;
@@ -281,6 +288,9 @@ pub const rbac = struct {
                 if (std.mem.eql(u8, j, junior)) return;
             }
             if (try self.reachable(junior, senior)) return error.CyclicHierarchy;
+            for (rd.juniors.items) |j| {
+                if (self.conflicts(j, junior)) return error.ConflictingRole;
+            }
             const owned = try self.dupe(junior);
             errdefer self.gpa.free(owned);
             try rd.juniors.append(self.gpa, owned);
@@ -325,9 +335,19 @@ pub const rbac = struct {
         }
 
         /// Static separation-of-duty: `role_a` and `role_b` may never both
-        /// be assigned to the same user. Dynamic (session-based) SoD is out
-        /// of scope for this module — see SPEC.md. Idempotent (either
-        /// order). Declaring a pair does not inspect existing assignments.
+        /// be assigned to the same user (`assignRole`), and may never both be
+        /// direct juniors of the same role (`addHierarchy`).
+        ///
+        /// Only DIRECT relations count. A role the user merely inherits is
+        /// not seen: a user assigned a senior role that inherits `role_a`,
+        /// and assigned `role_b`, is accepted and holds the permissions of
+        /// both. This follows Casbin's `sod` constraint; INCITS 359-2012
+        /// hierarchical SSD is stricter (it constrains authorized roles,
+        /// inherited ones included). See SPEC.md.
+        ///
+        /// Dynamic (session-based) SoD is out of scope for this module.
+        /// Idempotent (either order). Declaring a pair does not inspect
+        /// existing assignments or edges.
         pub fn addStaticSoD(self: *Engine, role_a: []const u8, role_b: []const u8) Error!void {
             if (!self.roles.contains(role_a)) return error.UnknownRole;
             if (!self.roles.contains(role_b)) return error.UnknownRole;
@@ -340,7 +360,7 @@ pub const rbac = struct {
         }
 
         /// Lift a static SoD declaration (either order). Returns `true` if
-        /// the pair was declared. Existing assignments are untouched.
+        /// the pair was declared. Existing assignments and edges are untouched.
         /// `error.UnknownRole` if either role does not exist.
         pub fn removeStaticSoD(self: *Engine, role_a: []const u8, role_b: []const u8) error{UnknownRole}!bool {
             if (!self.roles.contains(role_a)) return error.UnknownRole;
@@ -370,8 +390,10 @@ pub const rbac = struct {
         }
 
         /// Assign `role` to `user`. Rejects (`error.ConflictingRole`) if the
-        /// user already holds a role declared statically mutually exclusive
-        /// with `role`. Idempotent for an existing assignment.
+        /// user is already ASSIGNED a role declared statically mutually
+        /// exclusive with `role`. Roles the user only inherits, and roles that
+        /// `role` inherits, do not count (see `addStaticSoD`). Idempotent for
+        /// an existing assignment.
         pub fn assignRole(self: *Engine, user: []const u8, role: []const u8) Error!void {
             if (!self.roles.contains(role)) return error.UnknownRole;
             if (self.assignments.getPtr(user)) |existing| {
@@ -518,6 +540,7 @@ pub const rbac = struct {
         }
 
         /// Writes the policy as text that `loadPolicy` reads back to an equal policy, in a fixed order.
+        /// A policy that breaks its own SoD pairs (declared afterwards) is written but does not load.
         pub fn savePolicy(self: *const Engine, w: *std.Io.Writer) PolicySaveError!void {
             return policy_text.save(self, w);
         }
@@ -1479,6 +1502,7 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
     var prng = std.Random.DefaultPrng.init(0x5eed_0b1e);
     const rnd = prng.random();
 
+    var refused_edges: usize = 0;
     for (0..6) |_| { // six independent engines from one deterministic stream
         var e = rbac.Engine.init(testing.allocator);
         defer e.deinit();
@@ -1490,11 +1514,9 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
             const u = rnd.uintLessThan(usize, U);
             const p = rnd.uintLessThan(usize, P);
             const perm: rbac.Permission = .{ .action = actions[p], .resource = "res" };
-            switch (rnd.uintLessThan(u8, 10)) {
-                0 => {
-                    try e.addRole(role_names[r]);
-                    m.exists[r] = true;
-                },
+            // Role additions are weighted up (the last arm), so that enough
+            // roles live long enough for edges and SoD pairs to meet.
+            switch (rnd.uintLessThan(u8, 13)) {
                 1 => {
                     if (m.exists[r]) {
                         try e.removeRole(role_names[r]);
@@ -1528,8 +1550,19 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
                     } else if (r == r2 or m.reaches(r2, r)) {
                         try testing.expectError(error.CyclicHierarchy, res);
                     } else {
-                        try res;
-                        m.edge[r][r2] = true;
+                        // A new edge is refused when a direct junior of the
+                        // senior is exclusive with the new one.
+                        var clash = false;
+                        for (0..R) |j| {
+                            if (m.edge[r][j] and m.sod[j][r2]) clash = true;
+                        }
+                        if (clash and !m.edge[r][r2]) {
+                            refused_edges += 1;
+                            try testing.expectError(error.ConflictingRole, res);
+                        } else {
+                            try res;
+                            m.edge[r][r2] = true;
+                        }
                     }
                 },
                 5 => {
@@ -1568,12 +1601,16 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
                         m.sod[r2][r] = true;
                     } else try testing.expectError(error.UnknownRole, e.addStaticSoD(role_names[r], role_names[r2]));
                 },
-                else => {
+                9 => {
                     if (m.exists[r] and m.exists[r2]) {
                         try testing.expectEqual(m.sod[r][r2], try e.removeStaticSoD(role_names[r], role_names[r2]));
                         m.sod[r][r2] = false;
                         m.sod[r2][r] = false;
                     } else try testing.expectError(error.UnknownRole, e.removeStaticSoD(role_names[r], role_names[r2]));
+                },
+                else => {
+                    try e.addRole(role_names[r]);
+                    m.exists[r] = true;
                 },
             }
             // Full comparison of every decision after every step.
@@ -1588,6 +1625,124 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
                 }
             }
         }
+    }
+    try testing.expect(refused_edges > 0); // the SoD rule on edges was reached
+}
+
+// -- static SoD and the hierarchy --------------------------------------------
+
+/// An engine over the roles `payer`, `approver`, `lead`, `mid`, with the pair declared.
+fn sodEngine() !rbac.Engine {
+    var e = rbac.Engine.init(testing.allocator);
+    errdefer e.deinit();
+    for ([_][]const u8{ "payer", "approver", "lead", "mid" }) |r| try e.addRole(r);
+    try e.addStaticSoD("payer", "approver");
+    return e;
+}
+
+test "sod: an inherited role does not count against a user's assignments" {
+    var e = try sodEngine();
+    defer e.deinit();
+    try e.addPermission("payer", .{ .action = "pay", .resource = "inv" });
+    try e.addPermission("approver", .{ .action = "approve", .resource = "inv" });
+    try e.addHierarchy("lead", "payer");
+
+    try e.assignRole("u", "lead");
+    try e.assignRole("u", "approver");
+    try testing.expect(e.check("u", "pay", "inv").isPermit());
+    try testing.expect(e.check("u", "approve", "inv").isPermit());
+
+    try e.assignRole("v", "approver");
+    try e.assignRole("v", "lead");
+}
+
+test "sod: one role cannot have both of a pair as direct juniors, in either order" {
+    for ([_][2][]const u8{ .{ "payer", "approver" }, .{ "approver", "payer" } }) |order| {
+        var e = try sodEngine();
+        defer e.deinit();
+        try e.addPermission(order[1], .{ .action = "act", .resource = "inv" });
+        try e.addHierarchy("lead", "mid"); // an unrelated junior first
+        try e.addHierarchy("lead", order[0]);
+        try testing.expectError(error.ConflictingRole, e.addHierarchy("lead", order[1]));
+        // Nothing changed: no edge, nothing inherited through it.
+        try testing.expectEqual(@as(usize, 2), e.roles.get("lead").?.juniors.items.len);
+        try e.assignRole("u", "lead");
+        try testing.expect(!e.check("u", "act", "inv").isPermit());
+        // Another role may inherit the other half.
+        try e.addHierarchy("mid", order[1]);
+    }
+}
+
+test "sod: a pair reached through a middle role is accepted" {
+    var e = try sodEngine();
+    defer e.deinit();
+    try e.addHierarchy("mid", "payer");
+    try e.addHierarchy("lead", "mid");
+    try e.addHierarchy("lead", "approver");
+}
+
+test "sod: removing the edge or the pair lets the edge in" {
+    var e = try sodEngine();
+    defer e.deinit();
+    try e.addHierarchy("lead", "payer");
+    try testing.expect(try e.removeHierarchy("lead", "payer"));
+    try e.addHierarchy("lead", "approver");
+
+    try testing.expectError(error.ConflictingRole, e.addHierarchy("lead", "payer"));
+    try testing.expect(try e.removeStaticSoD("payer", "approver"));
+    try e.addHierarchy("lead", "payer");
+
+    // A pair declared over existing edges is accepted, and re-adding an edge stays a no-op.
+    try e.addStaticSoD("payer", "approver");
+    try e.addHierarchy("lead", "payer");
+    try e.addHierarchy("lead", "approver");
+}
+
+test "sod: an edge that is both cyclic and conflicting is CyclicHierarchy" {
+    var e = try sodEngine();
+    defer e.deinit();
+    try e.addStaticSoD("mid", "approver");
+    try e.addHierarchy("lead", "mid");
+    try e.addHierarchy("approver", "lead");
+    try testing.expectError(error.CyclicHierarchy, e.addHierarchy("lead", "approver"));
+}
+
+test "sod: the pairs of a policy text constrain its own g2 lines, at any position" {
+    var diag: rbac.PolicyDiag = .{};
+    const text = "g2, lead, payer\ng2, lead, approver\nsod, payer, approver\n";
+    try testing.expectError(error.ConflictingRole, rbac.Engine.fromPolicy(testing.allocator, .exact, text, &diag));
+    try testing.expectEqual(@as(usize, 2), diag.line);
+
+    const dom = "g2, lead, payer, t1\ng2, lead, approver, t2\nsod, payer, approver, t1\ng2, lead, approver, t1\n";
+    try testing.expectError(error.ConflictingRole, rbac.Domains.fromPolicy(testing.allocator, .exact, dom, &diag));
+    try testing.expectEqual(@as(usize, 4), diag.line);
+    // The pair of one domain does not constrain another.
+    const other = "sod, payer, approver, t1\ng2, lead, payer, t2\ng2, lead, approver, t2\n";
+    var d = try rbac.Domains.fromPolicy(testing.allocator, .exact, other, null);
+    defer d.deinit();
+}
+
+test "sod: a pair declared over a conflicting edge or assignment saves, and the text does not load" {
+    for ([_]bool{ false, true }) |edges| {
+        var e = rbac.Engine.init(testing.allocator);
+        defer e.deinit();
+        for ([_][]const u8{ "payer", "approver", "lead" }) |r| try e.addRole(r);
+        if (edges) {
+            try e.addHierarchy("lead", "payer");
+            try e.addHierarchy("lead", "approver");
+        } else {
+            try e.assignRole("u", "payer");
+            try e.assignRole("u", "approver");
+        }
+        try e.addStaticSoD("payer", "approver");
+
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try e.savePolicy(&aw.writer);
+        var diag: rbac.PolicyDiag = .{};
+        try testing.expectError(error.ConflictingRole, rbac.Engine.fromPolicy(testing.allocator, .exact, aw.written(), &diag));
+        // Three `r` lines, then the two records in order with the pair between or before them.
+        try testing.expectEqual(@as(usize, if (edges) 5 else 6), diag.line);
     }
 }
 
