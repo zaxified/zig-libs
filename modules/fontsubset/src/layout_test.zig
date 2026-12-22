@@ -1638,6 +1638,15 @@ test "the features and scripts kept are the caller's" {
         };
     for ([_][]const u8{ "S latn", "L TRK ", "F locl" }) |kept| try testing.expect(std.mem.find(u8, got, kept) != null);
 
+    // the script's default language goes unless `dflt` is named, also when
+    // its features stay
+    const turkish = try fs.subset(gpa, &font, &set, .{ .cmap = true, .layout_scripts = .{ .only = &.{.{ .tag = "latn".*, .lang = "TRK ".* }} } });
+    defer gpa.free(turkish);
+    const t_dump = try dumpSubset(gpa, turkish, old[0..(try fs.Font.parse(turkish, 0)).glyph_count]);
+    defer gpa.free(t_dump);
+    try testing.expect(std.mem.find(u8, t_dump, "D - ") == null);
+    try testing.expect(std.mem.find(u8, t_dump, "L TRK ") != null);
+
     // `dflt` keeps the script's default language system, and naming the
     // script alone keeps all of them
     for ([_]struct { layout.ScriptChoice, bool, bool }{
@@ -1651,4 +1660,240 @@ test "the features and scripts kept are the caller's" {
         try testing.expectEqual(c[1], std.mem.find(u8, d, "D - ") != null);
         try testing.expectEqual(c[2], std.mem.find(u8, d, "L TRK ") != null);
     }
+}
+
+fn rd32(b: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, b[off..][0..4], .big);
+}
+
+fn wr32(b: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, b[off..][0..4], v, .big);
+}
+
+/// The variable layout fixture's GSUB, to damage: where its
+/// `FeatureVariations` records lie.
+const VarGsub = struct {
+    t: []u8,
+
+    fn fv(g: VarGsub) usize {
+        return rd32(g.t, 10);
+    }
+
+    /// The record whose condition set has `count` conditions, the first on
+    /// `axis` (any when null).
+    fn record(g: VarGsub, count: u16, axis: ?u16) usize {
+        for (0..rd32(g.t, g.fv() + 4)) |i| {
+            const rec = g.fv() + 8 + i * 8;
+            const set = g.fv() + rd32(g.t, rec);
+            if (rd(g.t, set) == count and (axis == null or rd(g.t, set + rd32(g.t, set + 2) + 2) == axis.?)) return rec;
+        }
+        unreachable;
+    }
+
+    fn condition(g: VarGsub, rec: usize, k: usize) usize {
+        const set = g.fv() + rd32(g.t, rec);
+        return set + rd32(g.t, set + 2 + k * 4);
+    }
+
+    fn subst(g: VarGsub, rec: usize) usize {
+        return g.fv() + rd32(g.t, rec + 4);
+    }
+};
+
+/// `varClosure` of a damaged GSUB.
+fn varClosureOf(gsub: []const u8, coords: []const f64) ![2]bool {
+    const gpa = testing.allocator;
+    var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, 15);
+    defer reached.deinit(gpa);
+    reached.set(4);
+    const loc: @import("var.zig").Location = .{ .coords = coords, .order = &.{ 0, 1 }, .user = &.{ 0, 0 } };
+    try layout.closure(gpa, gsub, &reached, .{ .location = &loc });
+    return .{ reached.isSet(5), reached.isSet(6) };
+}
+
+test "a damaged FeatureVariations is refused where fontTools reads it, and only there" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(var_fixture, 0);
+    const source = (try font.directory.find("GSUB")).?;
+    const Damage = enum { no_table, no_condition_set, axis_past, second_condition_unknown, condition_format_2, subst_version, feature_index_past, lookup_index_past };
+    for (std.enums.values(Damage)) |damage| {
+        const t = try gpa.dupe(u8, source);
+        defer gpa.free(t);
+        const g: VarGsub = .{ .t = t };
+        const r0 = g.record(2, null); // wght 0.6..1 and wdth -1..-0.5
+        const r1 = g.record(1, 0); // wght 0.5..1
+        switch (damage) {
+            // no FeatureVariations: the default's glyphs everywhere
+            .no_table => {
+                wr32(t, 10, 0);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 1, -1 }));
+            },
+            // a record without conditions always holds
+            .no_condition_set => {
+                wr32(t, r1, 0);
+                try testing.expectEqual([2]bool{ true, false }, try varClosureOf(t, &.{ 0, 0 }));
+            },
+            .axis_past => {
+                wr(t, g.condition(r1, 0) + 2, 7);
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 0, 0 }));
+            },
+            // read only once the first condition holds
+            .second_condition_unknown => {
+                wr(t, g.condition(r0, 1), 9);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 0, 0 }));
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, -1 }));
+            },
+            // a condition fontTools does not evaluate never holds
+            .condition_format_2 => {
+                wr(t, g.condition(r1, 0), 2);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 1, 0 }));
+            },
+            // the chosen record's substitutions are read whole; the others not
+            .subst_version => {
+                wr32(t, g.subst(r1), 0x00010001);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 0, 0 }));
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, 0 }));
+            },
+            .feature_index_past => {
+                wr(t, g.subst(r1) + 6, 99);
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, 0 }));
+            },
+            .lookup_index_past => {
+                const s = g.subst(r1);
+                const alt = s + rd32(t, s + 8);
+                try testing.expect(rd(t, alt + 2) > 0);
+                wr(t, alt + 4, 99);
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, 0 }));
+            },
+        }
+    }
+}
+
+test "a GDEF without a variation store leaves the instance's anchors at the default" {
+    const gpa = testing.allocator;
+    const bytes = try gpa.dupe(u8, var_fixture);
+    defer gpa.free(bytes);
+    const font: fs.Font = try .parse(bytes, 0);
+    const gdef = (try font.directory.find("GDEF")).?;
+    const at_ = @intFromPtr(gdef.ptr) - @intFromPtr(bytes.ptr);
+    try testing.expect(rd(gdef, 2) >= 3 and rd32(gdef, 14) != 0);
+    wr32(bytes, at_ + 14, 0);
+    const damaged: fs.Font = try .parse(bytes, 0);
+    var set: fs.GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    for ([_]u16{ 0, 10 }) |g| _ = try set.add(gpa, g);
+    const out = try fs.subset(gpa, &damaged, &set, .{ .cmap = true, .axes = &.{.{ .tag = "wght".*, .value = 900 }} });
+    defer gpa.free(out);
+    const got = try dumpSubset(gpa, out, &.{ 0, 10 });
+    defer gpa.free(got);
+    try testing.expect(std.mem.find(u8, got, "m 10=0(150,500)") != null);
+}
+
+test "a ligature caret moves by its variation delta; past 16 bits it is refused" {
+    const gpa = testing.allocator;
+    // GDEF 1.3: a caret list (glyph 1, one caret of format 3 with a
+    // variation index) and an item variation store of one axis, one region
+    // peaking at 1, one delta of 20
+    for ([_]struct { u16, f64, ?u16 }{ .{ 300, 1, 320 }, .{ 300, 0.5, 310 }, .{ 300, 0, 300 }, .{ 32760, 1, null }, .{ 0xff9c, -1, 0xff9c } }) |c| {
+        const words = [_]u16{
+            1, 3, 0, 0, 18, 0, 0, 0, 46, // header
+            22, 1, 6, // caret list
+            1, 4, // ligature glyph
+            3, c[0], 6, // caret
+            0, 0, 0x8000, // variation index 0/0
+            1, 1, 1, // coverage
+            1, 0, 12, 1, 0, 22, // item variation store
+            1, 1, 0, 0x4000, 0x4000, // regions
+            1, 0, 1, 0, 20 << 8, // item variation data: one int8 delta
+        };
+        const gdef = try wordsAlloc(gpa, &words);
+        defer gpa.free(gdef);
+        const loc: @import("var.zig").Location = .{ .coords = &.{c[1]}, .order = &.{0}, .user = &.{0} };
+        var map = [_]u16{ 0, 1 };
+        const result = layout.subset(gpa, .{ .gdef = gdef }, &map, .{ .location = &loc });
+        const want = c[2] orelse {
+            try testing.expectError(error.Malformed, result);
+            continue;
+        };
+        var out = try result;
+        defer out.deinit(gpa);
+        const o = out.gdef.?;
+        try testing.expectEqual(@as(u16, 0), rd(o, 2)); // no store: version 1.0
+        const lcl: usize = rd(o, 8);
+        const lg = lcl + rd(o, lcl + 4);
+        const cv = lg + rd(o, lg + 2);
+        try testing.expectEqual(@as(u16, 1), rd(o, cv));
+        try testing.expectEqual(want, rd(o, cv + 2));
+    }
+}
+
+test "GDEF's equal tables are written once; GSUB's and GPOS's lists never are" {
+    const gpa = testing.allocator;
+    // GDEF 1.0 whose glyph classes and mark attachment classes are the same table
+    const gdef = try wordsAlloc(gpa, &.{ 1, 0, 12, 0, 0, 20, 1, 1, 1, 1, 1, 1, 1, 1 });
+    defer gpa.free(gdef);
+    var map = [_]u16{ 0, 1 };
+    var out = try layout.subset(gpa, .{ .gdef = gdef }, &map, .{});
+    defer out.deinit(gpa);
+    const o = out.gdef.?;
+    try testing.expectEqual(@as(u16, 12), rd(o, 4));
+    try testing.expectEqual(@as(u16, 12), rd(o, 10));
+    try testing.expectEqual(@as(usize, 20), o.len);
+
+    // a GPOS left empty: its three lists are equal ("no records") and stay
+    // three tables, as fontTools' `DontShare` writes them
+    const single = try wordsAlloc(gpa, &.{ 1, 8, 4, 100, 1, 1, 5 });
+    defer gpa.free(single);
+    const gpos = try buildTable(gpa, 9, &.{1}, &.{single}, 1);
+    defer gpa.free(gpos);
+    var map6 = [_]u16{ 0, 1, 2, 3, 4, layout.none };
+    var empty = try layout.subset(gpa, .{ .gpos = gpos }, &map6, .{});
+    defer empty.deinit(gpa);
+    const e = empty.gpos.?;
+    try testing.expect(rd(e, 4) != rd(e, 6) and rd(e, 6) != rd(e, 8) and rd(e, 4) != rd(e, 8));
+}
+
+test "an alternate or ligature substitution's coverage goes behind its other children, as fontTools" {
+    const gpa = testing.allocator;
+    const lig = try wordsAlloc(gpa, &.{ 1, 18, 1, 8, 1, 4, 3, 2, 2, 1, 1, 1 });
+    defer gpa.free(lig);
+    // coverages of different glyphs: neither is shared with the other
+    const alt = try wordsAlloc(gpa, &.{ 1, 12, 1, 8, 1, 4, 1, 1, 2 });
+    defer gpa.free(alt);
+    const table = try buildGsub(gpa, &.{ 4, 3 }, &.{ lig, alt }, 2);
+    defer gpa.free(table);
+    var map = [_]u16{ 0, 1, 2, 3, 4, 5 };
+    var out = try layout.subset(gpa, .{ .gsub = table }, &map, .{});
+    defer out.deinit(gpa);
+    const o = out.gsub.?;
+    for (0..2) |i| {
+        const st = subtableAt(o, i, 0);
+        try testing.expect(rd(o, st + 2) > rd(o, st + 6));
+    }
+}
+
+test "an offset past 0x7fff and within 16 bits is written plainly" {
+    const gpa = testing.allocator;
+    const glyphs = 20000;
+    // single substitution format 2 of glyphs 1..20000, reversed: its
+    // coverage 40 006 bytes behind it
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    try b.resize(gpa, (3 + glyphs + 5) * 2);
+    for ([_]u16{ 2, 6 + 2 * glyphs, glyphs }, 0..) |v, i| wr(b.items, i * 2, v);
+    for (0..glyphs) |g| wr(b.items, 6 + g * 2, @intCast(2 * glyphs - g));
+    const cov = 6 + 2 * glyphs;
+    for ([_]u16{ 2, 1, 1, glyphs, 0 }, 0..) |v, i| wr(b.items, cov + i * 2, v);
+    const table = try buildGsub(gpa, &.{1}, &.{b.items}, 1);
+    defer gpa.free(table);
+    const map = try gpa.alloc(u16, 2 * glyphs + 1);
+    defer gpa.free(map);
+    for (map, 0..) |*m, i| m.* = @intCast(i);
+    var out = try layout.subset(gpa, .{ .gsub = table }, map, .{});
+    defer out.deinit(gpa);
+    const o = out.gsub.?;
+    const ll = rd(o, 8);
+    try testing.expectEqual(@as(u16, 1), rd(o, ll + rd(o, ll + 2)));
+    const st = subtableAt(o, 0, 0);
+    try testing.expectEqual(@as(u16, 6 + 2 * glyphs), rd(o, st + 2));
 }

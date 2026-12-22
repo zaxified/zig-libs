@@ -551,9 +551,13 @@ substitution with one delta in format 1, without in format 2. Instances
 (`fixture_layout_var.ttf`): the nine golden locations (closure, GSUB, GPOS, GDEF equal to
 fontTools' instancer and subsetter); a `FeatureVariations` record chosen where its conditions
 hold and not a hair below, the first that holds; an anchor and a value moved by their deltas.
+A damaged `FeatureVariations`, one row each, refused where fontTools reads it and only there;
+GDEF without its variation store; a ligature caret moved by its delta, refused past 16 bits;
+GDEF's equal tables shared, an empty GPOS's lists not; the coverage-last order; an offset past
+0x7fff written plainly.
 Features and scripts: the closure with the default list, all features, a list without `liga`,
 none, a script the font lacks; a web font with one script and one language, `dflt` keeping the
-default language, a script alone keeping all.
+default language (and only it), a script alone keeping all.
 Variable fonts (`src/var.zig`, `root.zig`): inferred deltas on hand-built contours (one point
 touched, two, none, equal coordinates, falling order, all touched); shared and private point
 numbers, every packed-delta run form, a store of one value per point, the work budget; point
@@ -649,6 +653,26 @@ which refuses them going back, and the phantom points end the list); the instruc
 check of a simple glyph (the first flag read past the end fails the same way); an anchored
 component's coordinates (one-point contours, and placement reads the point numbers); a 0 `MVAR`
 delta written back.
+
+**Mutation 2026-12-22, layout packer and instances (delta: `src/layout.zig`'s `W` marks, `pack`,
+`Gather`, single substitution format 1, the coverage-last marks, the Extension retry and stubs,
+GDEF's packing, `device`, `moved`, `f2dot14`, `copyValue`, `writeAnchor`, the instanced caret,
+`featureVariations`, `gdefStore`, `choose`, `keepScripts`, `langNamed`; `root.zig`'s layout
+options; 64/72, 8 equivalent).** The first run left 28 alive. The tests they asked for: a
+damaged `FeatureVariations` (no table, a record without conditions, an axis past the font's, an
+unknown condition behind a failing one and before a holding one, a condition of format 2, the
+substitutions' version, a feature and a lookup index past their lists); GDEF without its
+variation store; a ligature caret moved by its delta at 1, 0.5, 0 and -1, refused past 16 bits;
+GDEF's equal class definitions written once and an empty GPOS's three equal lists kept apart;
+an alternate and a ligature substitution's coverage behind their other children; a 40 006-byte
+offset written plainly; the default language of a script named with a language dropped although
+its features stay. Equivalent: the writer's buffer, links and coverage marks not reset when a
+subtable is dropped (three: every writer returns false before its first write, and an error
+drops the whole table); duplicate link targets (every table is written where it is named and is
+at least 2 bytes); offset fields zeroed (they were written as zeros); the root interned (its
+children, the top tables, are named by it alone); a child placed before its parent (the order is
+a reverse post-order of an acyclic graph); an offset of exactly 0xffff (every table is of even
+length).
 
 ## What is deliberately not done
 
