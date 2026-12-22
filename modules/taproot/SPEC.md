@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-11-25 (64/78, 14 eq) · src ea25329f420ff2aa
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, TAPROOT_FUZZ) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, TAPROOT_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (control-block accessors, leaf count and hand-built ControlBlock now error or refuse instead of asserting or indexing out of range)
 
 **Performance:** not measured
 
@@ -256,6 +256,9 @@ Design references: none beyond the BIP341 specification text itself,
 
 **What the tests actually contain.** official BIP341 wallet test vectors, kat_vectors.zig/kat_test.zig
 
+**No-panic sweep 2026-12-22.** Every pub entry point was read for caller-contract asserts, unchecked indices and unbounded work. Fixed (MED, test fails before, passes after, `src/panic_test.zig` and `tree_test.zig`): `controlBlock`/`controlBlockLen` (assert and unchecked `leaves[i]`), a shared-child `Node` DAG expanding to `2^depth` leaves (now `max_leaves`/`TooManyLeaves`), a hand-built `ControlBlock` with a ragged `path` (out-of-range read in `merkleRoot`/`verifyCommitment`). Delta mutation over this diff was not run (sweep cut short; 15 mutants listed in the campaign scratch only).
+
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed): delta mutation of the sweep diff not run; the card's mutation entry still dates from before it.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `huffmanLeaves` casts the leaf index to `u32`; unreachable now that `max_leaves` bounds it.

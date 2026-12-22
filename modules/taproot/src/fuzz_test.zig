@@ -182,7 +182,7 @@ fn fuzzTree(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     const tw = try root.tweakPublicKey(internal, info.merkle_root);
     if (!std.mem.eql(u8, &tw.output.x, &info.output.x) or tw.output.parity != info.output.parity) return error.OutputKeyDiffers;
     var cb: [33 + 32 * 130]u8 = undefined;
-    const block = info.controlBlock(0, &cb);
+    const block = try info.controlBlock(0, &cb);
     if (block.len != 33 + 32 * info.leaves[0].path.len or block[0] & 1 != info.output.parity or !std.mem.eql(u8, block[1..33], &internal.toBytes())) return error.ControlBlockWrong;
 }
 

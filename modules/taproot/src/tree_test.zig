@@ -45,7 +45,7 @@ fn checkRow(row: v.Row, info: tree.SpendInfo) !usize {
         try testing.expectEqualSlices(u8, &try hex32(row.leaf_hashes[i]), &leaf.leaf_hash);
         const want = try hexAlloc(row.control_blocks[i]);
         defer ta.free(want);
-        try testing.expectEqual(want.len, info.controlBlockLen(i));
+        try testing.expectEqual(want.len, try info.controlBlockLen(i));
         try testing.expectEqual(@as(usize, 33) + 32 * leaf.path.len, want.len);
         const got = try info.controlBlockAlloc(ta, i);
         defer ta.free(got);
@@ -90,7 +90,7 @@ test "single leaf: root is the leaf hash, empty path, 33-byte control block" {
     try testing.expectEqualSlices(u8, &tree.tapLeafHash(0xc0, &script), &info.merkle_root.?);
     try testing.expectEqual(@as(usize, 0), info.leaves[0].path.len);
     var buf: [33]u8 = undefined;
-    const cb = info.controlBlock(0, &buf);
+    const cb = try info.controlBlock(0, &buf);
     try testing.expectEqual(@as(usize, 33), cb.len);
     try testing.expectEqual(@as(u8, 0xc0 | @as(u8, info.output.parity)), cb[0]);
     try testing.expectEqualSlices(u8, &internal.toBytes(), cb[1..]);
@@ -448,7 +448,7 @@ test "depth limit: 128 accepted, 129 rejected (list and explicit)" {
     var ok = (try build.run(128, ta)).?;
     defer ok.deinit(ta);
     try testing.expectEqual(@as(usize, 128), ok.leaves[127].path.len);
-    try testing.expectEqual(@as(usize, 33 + 32 * 128), ok.controlBlockLen(127));
+    try testing.expectEqual(@as(usize, 33 + 32 * 128), try ok.controlBlockLen(127));
     try testing.expectError(error.TreeTooDeep, build.run(129, ta));
     try testing.expectError(error.TreeTooDeep, tree.buildFromLeaves(ta, k, &.{.{ .depth = 255, .script = "\x51" }}));
 
@@ -578,4 +578,22 @@ test "verifyCommitment: an off-curve internal key and an out-of-range tweak are 
     cb[0] = 0xc0;
     _ = try std.fmt.hexToBytes(cb[1..], "EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34");
     try testing.expect(!taproot.verifyCommitment(@splat(0x11), &cb, "x"));
+}
+
+test "panic sweep: controlBlock refuses a short buffer and a leaf index past the leaves (it asserted)" {
+    const internal = try bip340.XOnlyPublicKey.fromBytes(try hex32(v.rows[0].internal_pubkey));
+    var info = try tree.buildFromLeaves(ta, internal, &.{
+        .{ .depth = 1, .script = "\x51" },
+        .{ .depth = 1, .script = "\x52" },
+    });
+    defer info.deinit(ta);
+    try testing.expectEqual(@as(usize, 65), try info.controlBlockLen(1));
+    var small: [64]u8 = @splat(0xee);
+    try testing.expectError(error.BufferTooSmall, info.controlBlock(0, &small));
+    for (small) |b| try testing.expectEqual(@as(u8, 0xee), b); // nothing written
+    var exact: [65]u8 = undefined;
+    try testing.expectEqual(@as(usize, 65), (try info.controlBlock(1, &exact)).len);
+    try testing.expectError(error.LeafIndexOutOfRange, info.controlBlock(2, &exact));
+    try testing.expectError(error.LeafIndexOutOfRange, info.controlBlockLen(2));
+    try testing.expectError(error.LeafIndexOutOfRange, info.controlBlockAlloc(ta, std.math.maxInt(usize)));
 }

@@ -73,7 +73,7 @@ var info = try taproot.buildFromLeaves(allocator, internal_xonly, &leaves);
 defer info.deinit(allocator); // leaf scripts are borrowed, not copied
 // info.merkle_root (?[32]u8), info.output.x / .parity, info.leaves[i].leaf_hash
 var buf: [33 + 32 * 128]u8 = undefined;
-const control_block = info.controlBlock(1, &buf); // (0xc0 | parity) ‖ internal_x ‖ path
+const control_block = try info.controlBlock(1, &buf); // (0xc0 | parity) ‖ internal_x ‖ path
 ```
 
 An explicit shape works too: `taproot.buildFromTree(allocator, internal, &node)`

@@ -377,6 +377,7 @@ test {
     _ = @import("kat_test.zig");
     _ = @import("tree.zig");
     _ = @import("tree_vectors.zig");
+    _ = @import("panic_test.zig");
     _ = @import("tree_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("fuzz_test.zig");
