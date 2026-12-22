@@ -26,8 +26,9 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
         error.DivisionByZero => &.{"22012"},
         error.OutOfRange => &.{ "22003", "22008", "22015" },
         error.InvalidText => &.{ "22P02", "22007" },
-        // a literal read while compiling that is out of range is the same refusal
-        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015" },
+        // a literal read while compiling that is out of range is the same refusal; an
+        // E'' escape that makes no UTF-8 (22021) or a \u without its digits (22025)
+        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015", "22021", "22025" },
         error.InvalidPattern => &.{"22025"},
         error.NegativeLength => &.{"22011"},
         // an offset of 16 hours or more: the server refuses it, the module does not read it

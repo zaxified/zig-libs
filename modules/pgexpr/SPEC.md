@@ -67,6 +67,14 @@ rule the client cannot compute is simply not checked early.
   server does in a UTF-8 database (`Generic_Text_IC_like`); `LIKE p ESCAPE e` is `LIKE like_escape(p, e)`,
   the form `pg_get_constraintdef` prints. A text that is no UTF-8 is `Unsupported` there: no database holds it.
 - **`char(n)` is `other`:** its comparisons ignore trailing blanks.
+- **`E'…'` strings** (2026-12-22) are read as the server's lexer reads them (`scan.l`, states `xe` and `xeu`):
+  `\b \f \n \r \t \v`, octal `\o`…`\ooo` cut to a byte (`\501` is `A`, `\400` a zero byte), `\xh`/`\xhh` (`\x`
+  without a hex digit is `x`), `\uXXXX`/`\UXXXXXXXX` (a high surrogate must be followed at once by the escape of a
+  low one, of either length), any other character after a backslash is itself. A byte from an escape that is 0 or
+  above 0x7F has the whole literal checked when it ends, as `pg_verifymbstr` does: a zero byte or no UTF-8 is the
+  server's 22021, `InvalidLiteral` here, as is 22025 (`\u` or `\U` with too few digits); a surrogate without its
+  other half, `\u0000` and a code point past U+10FFFF are its 42601, `Syntax`. `backslash_quote` is assumed at its
+  default (`\'` is a quote in a UTF-8 connection).
 - **Values are PostgreSQL's text form**, both ways; a date only `yyyy-mm-dd` (also `… BC` and
   longer years), because any other form depends on `DateStyle`.
 - **The clock and the time zone are the caller's** (`Row.now`, Unix microseconds UTC; `Row.time_zone`, a
@@ -185,7 +193,7 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 9,172 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 11,338 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
@@ -217,6 +225,11 @@ before the delta mutation; the first runs had found the server's NULL for a NULL
 FOR 2)`, and that a case-insensitive range of a titlecase letter is no error. The mutation's vectors then found
 that a bound with leading zeros (`a{0001}`) is valid (`scannum`), fixed. U+10FFFF is lost between psql and the
 file, so a class reaching it is a unit test.
+
+With the escapes of `E'…'` strings, 2026-12-22, against 17.12: 56 hand-picked expressions over every row (each escape
+form, the byte cut of octal, surrogate pairs from either length, the server's 22021, 22025 and 42601), and the four
+regular expression edges that had been written with raw characters, now as escapes (`E'\U0010FFFF' ~ …` keeps the
+expression ASCII, so U+10FFFF no longer has to pass through psql). The committed file holds 11,338 answers.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -331,9 +344,3 @@ the scale of a product (`p::numeric(4,-1) * 2.5` is `50.0`, not `50`). The equiv
   lookbehind, the text of a group: `subexpr` above 0, parentheses in `substring(t FROM p)`, a lazy root where the
   match is returned), the newline and blank options (`n`, `p`, `w`, `x`, `b`, `e`), collating elements, and
   classes over characters past ASCII (needs the collation's `isw*`).
-- The other backslash escapes of an `E'…'` string (2026-12-22). PostgreSQL reads `\b`, `\f`, `\o`…`\ooo` (octal),
-  `\xh`/`\xhh` (hex), `\uXXXX`, `\UXXXXXXXX` and takes any other character after a backslash as itself
-  (documentation, SQL Syntax, "String Constants With C-Style Escapes"; a zero byte and a sequence that is no UTF-8 are
-  its errors). The module reads only `\\`, `\'`, `\n`, `\r`, `\t` and refuses the rest (`Unsupported`, "a backslash
-  escape"). Met by the regular expression vectors: `E'\x01' ~ '\ca'`, `E'a\x07' ~ 'a\007'`, `E'\x018' ~ '^\018$'`,
-  `E'\U0010FFFF' ~ '[^\x01-\x10FFFE]'` are written in the generator with the raw characters in a plain literal instead.
