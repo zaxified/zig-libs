@@ -474,3 +474,52 @@ test "verifyBatch refuses a proof whose L and R vectors differ in length, either
     var e2 = [_]bp.BatchEntry{.{ .transcript = &t2, .commitments = set[0].commitments, .proof = short_r }};
     try std.testing.expect(!try bp.verifyBatch(gens, tio, &e2));
 }
+
+test "an identity A is refused before it is bound: the transcript stays where the refusal happened (verifyMultiple and verifyBatch)" {
+    // No proof that verifies can carry an identity A: A = alpha*h + <a_L, G> + <a_R, H>
+    // with a_L, a_R fixed by the value's bits, so A = O would be a discrete-log
+    // relation among the generators. The verdict of a proof whose A was replaced is
+    // `false` with or without the refusal (the equations fail anyway), so the one
+    // thing that shows the refusal is what it leaves behind: dalek refuses the point
+    // "before binding it" (`validate_and_append_point`), and a caller's transcript
+    // then holds the domain separator and the commitments, nothing more.
+    const rp = @import("rangeproof.zig");
+    const gens = try Generators.initParties(talloc, 8, 4);
+    defer gens.deinit(talloc);
+    var made = try proveValues(gens, &.{77}, 0);
+    defer made.deinit();
+    made.proof.a = bp.scalarvec.identity_point;
+
+    var expected = Transcript.init(bp.rangeproof_domain);
+    rp.appendDomainSepMultiple(&expected, gens.n, made.commitments.len);
+    for (made.commitments) |v| expected.appendPoint("V", v);
+    const want = expected.challengeScalar("probe");
+
+    var t = Transcript.init(bp.rangeproof_domain);
+    try std.testing.expect(!bp.verifyMultiple(gens, &t, made.commitments, made.proof));
+    try std.testing.expectEqual(want, t.challengeScalar("probe"));
+
+    var tb = Transcript.init(bp.rangeproof_domain);
+    var entries = [_]bp.BatchEntry{.{ .transcript = &tb, .commitments = made.commitments, .proof = made.proof }};
+    try std.testing.expect(!try bp.verifyBatch(gens, tio, &entries));
+    try std.testing.expectEqual(want, tb.challengeScalar("probe"));
+}
+
+test "verifyBatch: an entry with an identity L is refused before its weights are drawn (no entropy spent on a refused proof)" {
+    // The refusal leaves the verdict `false` either way (the equation cannot hold for
+    // challenges that were never replayed), so what shows it is the draw count: the two
+    // weights of an entry come after its transcript replay.
+    const rp = @import("rangeproof.zig");
+    const gens = try Generators.initParties(talloc, 8, 4);
+    defer gens.deinit(talloc);
+    var made = try proveValues(gens, &.{77}, 0);
+    defer made.deinit();
+    rp.test_random_count = 0;
+    try std.testing.expect(try batch(gens, &.{made}));
+    try std.testing.expectEqual(@as(usize, 2), rp.test_random_count);
+
+    made.proof.ipa.l_vec[0] = bp.scalarvec.identity_point;
+    rp.test_random_count = 0;
+    try std.testing.expect(!try batch(gens, &.{made}));
+    try std.testing.expectEqual(@as(usize, 0), rp.test_random_count);
+}
