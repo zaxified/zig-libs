@@ -6,7 +6,7 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1128/1148, 20 eq) · src ddea16c89fd7632f
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1250/1270, 20 eq) · src 9625e8dc16d38e9c
 
 **Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging, PNG input and annotation calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole; every annotation that is not a link has the print flag and an appearance that is a form) · ct n/a — a document for people to read
 
@@ -558,6 +558,27 @@ part 3 as well, so the part-2 file claiming part 3 is refused by 2b only), and a
 standard (PDF/UA-1 7.1, 7.18.1). `tools/check.py` asks qpdf for the four annotations of the page (kind, `/AP /N`, flag
 4, the highlight's 16 `/QuadPoints` numbers, `/Contents` and `/T` as text) and poppler for the page's text and for the pixels
 of the highlight (yellow under the first line) and of the underline (green, one point above its rectangle's bottom).
+
+Free text, line, square, circle (2026-12-22): the example's `annots` page also has a free-text box (two lines with a Czech pangram,
+frame, fill), a square, a circle and a line, each in an `Annot` element at level A. `tools/verapdf_check.py` (veraPDF 1.30.4:
+3b, 3u, 3a, 2b, 2u, 2a, PDF/UA-1; 154 claims, 0 failed, with DejaVu Sans and with Inter's CFF) and a negative control for the
+print flag and hiding of the free text; `tools/check.py` (57 claims, 0 failed, both fonts) asks qpdf for the eight annotations
+(kinds, `/AP /N`, flag 4, the free text's `/Contents` as text and its `/DA` font in the `AcroForm`'s `/DR`, the line's `/L`) and
+poppler for pixels: the box's fill, frame and text, the square's fill, the circle's outline and empty corner, the line's red.
+Tests (`src/freetext_tests.zig`): the dictionaries and streams worked out by hand (the circle's four curves written out), the
+text origin and the line distance from the font's own metrics (and 1.2 em for a font with none, made by zeroing `hhea`), UTF-16
+`/Contents`, every refusal with the file compared byte for byte with the one made without the call (a refused call keeps no
+glyph), the `AcroForm` present only with a free text and closed before what follows it, a tile, tagged and PDF/A U and A.
+Fuzz: the call grammar has the four calls (numbers at their limits, a font that is not the document's, with and without frame
+and fill, inside an `annot` element); `PDFWRITE_FUZZ` 1,000,000 runs in ReleaseSafe clean twice (before and after the review of
+the mutation survivors), every label reached (free text 62k, framed 28k, its `/DA` font found in the `/DR` of the file read
+back 62k, line 99k, square 78k, circle 78k). Mutation (delta, mutant schemata, 122 mutants of `freeText`, `annotLine`,
+`shape`, `annotPreflight`, `checkShapeStyle`, `writeShapeStart`, `writeBorderStyle`, the optional `/C` of `addAnnot` and the
+`AcroForm` of `finish`: each refusal, the layout arithmetic, the operators, the curve's control points, the dash limits):
+first run 124 mutants, 102 killed, 22 survived; two of those were a check that another one repeated (dropped from the code), the
+rest needed tests (the text origin with a frame, the full circle path, a zero-height box, dashes at their limits, a refused call
+that must not record a glyph, a closed `AcroForm` before `ViewerPreferences`, a font without line metrics, a rectangle with a
+side beyond the limit); 122 of 122 killed on the final tree, 0 equivalent, 0 open.
 
 The PDF/A-2 and -3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
 validator, run as a foreign program by `tools/verapdf_check.py`) and poppler.
