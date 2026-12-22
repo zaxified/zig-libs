@@ -6,9 +6,9 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 97 CLDR locales and root, with every option a sorted list or a lookup needs (strength, alternate with max variable, case level, case first, backwards, numeric, a script order); the collation variants a business list asks for (phonebook German, traditional Spanish …); what is missing (CJK, the `search`, `eor` and Bengali/Kannada traditional variants) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-22 (699/803, 104 eq) · src e2c49dd833afde50
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (727/832, 105 eq) · src 9b13fee9f223c212
 
-**Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable`, `reorder` and strings that share a prefix: total preorder, key order = compare (also across `compare`'s prefix skip), canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
+**Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable`, `reorder` and strings that share a prefix: total preorder, key order = compare (also across `compare`'s prefix skip), canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret · panic 2026-12-22 (no reachable assert or unreachable on strings, names or options; backwards accents cost time quadratic in the string, 150 KB of U+FFFE over a minute, now n log n; a hand-built `Reorder.len` past its array is clamped)
 
 **Performance:** ref 0.47–1.78× ICU4C 78.2 (ucol; Latin text 0.47–1.27×, Thai, CJK, Greek 0.92–1.24×, Cyrillic and Arabic 1.10–1.78×; ICU is also the fastest; ICU4X and feruca not measured) (measured 2026-12-22)
 
@@ -70,7 +70,8 @@ refused or absent, never approximated.
     first the reverse; an element without a primary or secondary (ICU: "tertiary CE") ranks last.
   - `[backwards 2]` (fr-CA; `-u-kb`): the secondaries are compared from the end, segment by
     segment between merge separators (U+FFFE), as ICU does; `compare` reads each segment
-    backwards in chunks, without allocating.
+    backwards in chunks of 256 weights, without allocating, from places kept on the way there (at
+    most 16, halving it; 2026-12-22, see No-panic sweep).
   - `[suppressContractions [set]]` (sr, mk, bs-Cyrl …): root contractions that start with one of
     the set are not used (Serbian й is и with a breve).
   - `[alternate shifted]` (th, 2026-12-22): the tailoring's default alternate handling, used
@@ -246,7 +247,16 @@ refused or absent, never approximated.
   an element expansion up to 40 elements (CLDR's longest is 18, the generator checks).
 - `error.UnsupportedLocale` for the 4 locales in `unsupportedLocales()`: ja, ko (deferred: large
   data), zh, zh-Hant.
-- `Reorder`: at most 16 codes (ICU takes more).
+- `Reorder`: at most 16 codes (ICU takes more). A hand-built value whose `len` is past its array counts as the
+  whole array.
+- `Collator.tailoring`: one of the module's tables. A table built or changed by hand is trusted, not checked.
+- Work: `compare` and `sortKey` are linear in the bytes, but for backwards accents, where a segment of n
+  secondary weights takes about n * log2(n / 256) / 2 steps (measured, ReleaseFast, a sort key of 1 MB of
+  letters under fr-CA: 0.15 s). No recursion; no allocation but `sortKeyAlloc`'s.
+- Memory: a sort key can be some 75 times its string (U+FDFA: 18 elements from three bytes, on every level);
+  `sortKeyAlloc` gives `OutOfMemory` where that does not fit, 32-bit `usize` included; a caller that takes
+  strings of any length gives it an allocator with a limit, or `sortKey` a bounded writer. Stack: a few KB, about
+  30 KB under backwards accents (the places kept, two strings).
 - `-u-co-`: the 24 variants in `unbuilt_variants` and any type CLDR does not have are refused.
 - Size (2026-12-22): the tailorings of the 97 locales are about 103 KB of data in a binary (48 KB
   before ar and my: ar 20 KB, my 35 KB; th adds under 1 KB; the nine variants about 5 KB); `src/tailorings.zig` is 506 KB of
@@ -486,6 +496,12 @@ left out instead.
   `nextStarts` or `nextStartsOrMark` (it is one: U+FFFD, class 0, its own NFD, in no key, before which
   `Queue.fill` stops too; `startsSegment` only does not claim it). `nfd_props` and `root_heads` are built at compile
   time and take no switch; the derived-tables tests check every code point.
+- **Delta mutation 2026-12-22 (the no-panic sweep: `Backwards` and its kept places, `compareBackwards`, the two
+  dispatches to it, `Reorder.slice`):** 29 mutants in one ReleaseSafe schemata build (a second after one new test), 28
+  killed (one of them by the watchdog: a segment that never ends), 1 equivalent, 0 open. A first run left alive the
+  three checks for a string whose weights run out first; killed by "a" against U+0301 "a" under backwards accents. The
+  two mutants that keep no place or never count one are killed by the bound on the number of steps. Equivalent: one
+  more place kept when the way is exactly one chunk (cost-only: the walk ends at the same weight).
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`
@@ -597,6 +613,36 @@ Commands: `zig build bench-collate` (all, `BENCH_ROUNDS=5` default; arguments fi
 `BENCH_DUMP=<workload> zig build bench-collate` prints our result per pair, to diff against the
 reference side's `x_<workload>` mode (`.zig-cache/bench-collate/foreign_bench .zig-cache/bench-collate x_root_short`).
 
+## No-panic sweep 2026-12-22
+
+Every pub entry point (`Collator.init`, `withOptions`, `locale`, `collation`, `compare`, `equal`, `lessThan`, `sortKey`,
+`sortKeyAlloc`, `Reorder.init`, the three lists) was read for traps, `assert`/`unreachable` on a caller's data,
+unchecked arithmetic (32-bit `usize` too) and work that grows faster than the input.
+
+- **MED, fixed: backwards accents took quadratic time.** `Backwards` hands the secondary weights out from the end of
+  each segment; it read the string again from its start for every 64 weights and for every segment (between
+  U+FFFE). Reached by fr-CA, `-u-kb` and `Options.backwards`, in `compare` and in sort keys. Sort keys measured
+  before and after (ReleaseFast, one core): 100 000 letters 1.0 s → 12 ms, 50 000 U+FFFE (150 KB) 70 s → 10 ms. It
+  now keeps up to 16 places of a walk, halving the way to the chunk it needs, and starts a segment where the last one
+  ended. Same weights: a test compares them with the forward keys of each segment, reversed, and passes on the old
+  code too; the test that counts the steps fails there. Text without backwards accents is untouched but for the
+  secondary level's dispatch: `zig build bench-collate`, one run each on a loaded machine, worst row `c_ar_short`
+  1.83× before, `c_ru_mixed` 1.52× after, every other row within the runs' spread.
+- **LOW, fixed: a hand-built `Reorder`** (`len` is a public field) with `len` past its 38 moves read past the
+  array: a panic in safe builds, undefined in ReleaseFast. The length is clamped; the test panics on the old code.
+- **LOW, fixed: the count of a segment's weights** was a `usize`; U+FDFA has six secondary weights per byte, so on a
+  32-bit target a string of 715 MB would have overflowed it. It is 64 bits wide (read, not run).
+- **LOW, documented:** a hand-built `Tailoring` is trusted (Backlog); a sort key's size against its string (Limits).
+
+Checked, no finding: ill-formed and cut UTF-8 (`decode` reads no byte past the string: all lead and second bytes at every length);
+a run of combining marks (the window is cut at 64 code points, its reordering and the discontiguous matches bounded by
+it); contractions (keys up to 16 code points, elements up to 40, now a data-bound test over every table; a run of a
+head such as Czech "c" looks ahead by the longest key only); numbers (a run of digits is split at 254, leading zeros are
+read once); the prefix skip backs off over the string at most once, and a cut that cannot be trusted costs one more
+comparison; locale names (at most 16 `kr` codes, `localeid` bounds the tag and the parents); `Reorder.init`'s two
+asserts are invariants of the group table (a test puts 16 codes, scattered over the groups, 4 000 times). Runs of
+twelve hostile pieces, 3 000 long, at three strengths and both directions of accents, answer and agree with their keys.
+
 ## Compared with
 
 Surveyed 2026-12-21 per `SURVEY-PLAYBOOK.md` from the projects' documentation and READMEs (ICU4X's
@@ -636,6 +682,10 @@ Latin text 0.47–1.27×, Latin sort keys 0.65–0.95× (→ Performance, under 
 
 ## Backlog / deferred
 
+- No-panic sweep 2026-12-22 (LOW, not fixed): `Collator.tailoring` is a public field, so a caller can set a table of
+  its own; its offsets, key lengths (up to 16) and element counts (up to 40) are not checked, and a wrong one reads
+  or writes past a buffer. Documented at the field; the module's tables are checked by a data-bound test. A private
+  handle would close it, at the price of `tailoredLocales()`'s and `collationVariants()`'s element type.
 - (2026-12-21) The review's duplicates are gone: UTF-8 through `unitext.utf8Step`, locale names through `localeid`.
 - (2026-12-21) Done: `[reorder]`, `[caseFirst]`, `[backwards 2]`, `[suppressContractions]` and
   `[last tertiary ignorable]` (see Design decisions); 45 more locales; the survey (see Compared with).
