@@ -71,10 +71,10 @@ const row: pgexpr.Row = .{ .values = …, .now = unix_us, .time_zone = tz.find("
 
 | | |
 |---|---|
-| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)` (a negative scale or a scale above the precision as PostgreSQL 15 and later), `text`, `varchar(n)`, `date`, `timestamp(p)`, `timestamptz(p)`, `time(p)`, `interval`, `jsonb`, `json`; a column of any other type only under `IS [NOT] NULL` |
-| Operators | `+ - * / %`, `= <> != < <= > >=`, `\|\|`, `AND OR NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (…)`, `op ANY/ALL (ARRAY[…])`, `[NOT] LIKE`, `[NOT] ILIKE`, `… ESCAPE e`, `~~`, `!~~`, `~~*`, `!~~*`, `~ ~* !~ !~*`, `[NOT] SIMILAR TO … [ESCAPE e]`, of `jsonb` (and the accessors of `json`) `-> ->> #> #>> ? ?\| ?& @> <@`, `IS [NOT] JSON [VALUE \| OBJECT \| ARRAY \| SCALAR] [WITH \| WITHOUT UNIQUE [KEYS]]` |
-| Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'` (every backslash escape the server reads), comments; `date ± integer`, `date + time`, `± interval`, the difference of two timestamps |
-| Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right lower upper like_escape extract` (of a date), `substring` (also `FROM pattern`, `SIMILAR … ESCAPE`), `similar_to_escape regexp_like regexp_count regexp_instr regexp_substr regexp_replace`, `concat concat_ws lpad rpad repeat reverse split_part translate octet_length bit_length ascii chr to_hex initcap` (not under ICU), `overlay` (also `PLACING … FROM … FOR`), `num_nulls num_nonnulls`, `sign div gcd lcm scale min_scale trim_scale factorial width_bucket`, `make_date make_time make_timestamp make_timestamptz make_interval` (also with `name => value`), `date_bin isfinite date_add date_subtract`, `to_char to_date to_timestamp to_number` (the patterns that do not read the locale), `jsonb_typeof json_typeof`, `now transaction_timestamp`, `CURRENT_DATE CURRENT_TIMESTAMP LOCALTIMESTAMP LOCALTIME` |
+| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)` (a negative scale or a scale above the precision as PostgreSQL 15 and later), `text`, `varchar(n)`, `date`, `timestamp(p)`, `timestamptz(p)`, `time(p)`, `interval`, `jsonb`, `json`, and arrays of them (not `json[]`): `integer[]` or `_int4`; a column of any other type only under `IS [NOT] NULL` |
+| Operators | `+ - * / %`, `= <> != < <= > >=`, `\|\|`, `AND OR NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (…)`, `op ANY/ALL (array)`, of two arrays of one type also `@> <@ &&`, `[NOT] LIKE`, `[NOT] ILIKE`, `… ESCAPE e`, `~~`, `!~~`, `~~*`, `!~~*`, `~ ~* !~ !~*`, `[NOT] SIMILAR TO … [ESCAPE e]`, of `jsonb` (and the accessors of `json`) `-> ->> #> #>> ? ?\| ?& @> <@`, `IS [NOT] JSON [VALUE \| OBJECT \| ARRAY \| SCALAR] [WITH \| WITHOUT UNIQUE [KEYS]]` |
+| Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'` (every backslash escape the server reads), comments; `ARRAY[…]`, `a[i]`, `a[i][j]`; `date ± integer`, `date + time`, `± interval`, the difference of two timestamps |
+| Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right lower upper like_escape extract` (of a date), `substring` (also `FROM pattern`, `SIMILAR … ESCAPE`), `similar_to_escape regexp_like regexp_count regexp_instr regexp_substr regexp_replace`, `concat concat_ws lpad rpad repeat reverse split_part translate octet_length bit_length ascii chr to_hex initcap` (not under ICU), `overlay` (also `PLACING … FROM … FOR`), `num_nulls num_nonnulls`, `sign div gcd lcm scale min_scale trim_scale factorial width_bucket`, `make_date make_time make_timestamp make_timestamptz make_interval` (also with `name => value`), `date_bin isfinite date_add date_subtract`, `to_char to_date to_timestamp to_number` (the patterns that do not read the locale), `jsonb_typeof json_typeof`, `cardinality array_length array_lower array_upper array_ndims array_dims array_position array_to_string`, `now transaction_timestamp`, `CURRENT_DATE CURRENT_TIMESTAMP LOCALTIMESTAMP LOCALTIME` |
 
 **The case of letters** (`lower`, `upper`, `ILIKE`) depends on the provider of the database's collation, which
 the text does not say: `compileWith(…, .{ .case_mapping = … }, …)` with `.simple` (a libc locale, the default, and
@@ -87,7 +87,9 @@ given as `.other`: `Type.of` sees only the type's name, and such a collation cal
 
 Refused, not guessed: an order of texts (`t < 'b'`: it depends on the collation; also an order of `jsonb` values that two different strings decide), `jsonb || jsonb`, casts of `jsonb` to a number or a boolean, floats, `time with time
 zone`, subqueries, aggregates, other functions, functions that return arrays (`regexp_match`, `regexp_matches`,
-`regexp_split_*`); of a regular expression what the engine cannot match exactly as Spencer's engine does: lookaround,
+`regexp_split_*`, `string_to_array`); of arrays `||` and what else changes one, slices (`a[1:2]`), `ARRAY[[…]]`, `LIKE ANY`, and an
+`ARRAY[…]` of a text column beside another array (`tags = ARRAY[name]`: were `name` a `varchar`, the server would refuse it, and
+`Type` does not tell the two apart; write `ARRAY[name]::text[]`); of a regular expression what the engine cannot match exactly as Spencer's engine does: lookaround,
 back references, the groups of a match, the options for newlines and blanks, collating elements, a class over a
 character past ASCII (SPEC, Design decisions).
 
@@ -98,10 +100,11 @@ scripts/modtest pgexpr
 PSQL="psql …" python3 -I modules/pgexpr/tools/gen_vectors.py --seed 2 --count 12000   # new vectors from a live server
 ```
 
-Provenance: original work of the zig-libs authors (MIT), written from PostgreSQL's documentation
-and the observed behaviour of a live server; PostgreSQL's `numeric.c` (`select_div_scale`) was
+Provenance: work of the zig-libs authors (MIT), written from PostgreSQL's documentation
+and the observed behaviour of a live server, except `jsonb.zig`, `format.zig` and `array.zig`, which port functions of
+PostgreSQL's `jsonapi.c`, `jsonb_util.c`, `jsonb.c`, `json.c`, `jsonfuncs.c`, `formatting.c` and `arrayfuncs.c` (PostgreSQL
+Licence, copyright lines in the files). PostgreSQL's `numeric.c` (`select_div_scale`) was
 read as a design reference for the scale of a quotient, and its regular expression sources (`regc_lex.c`,
-`regcomp.c`, `regexp.c`) for the language of a pattern; no code was copied. The test data
+`regcomp.c`, `regexp.c`) for the language of a pattern, without copying their code. The test data
 (`src/testdata/vectors.tsv`) is generated by our own tooling, `tools/gen_vectors.py`: random
-expressions with the answers of a PostgreSQL server run as a black-box oracle. So no `NOTICE`
-entry is required (root [`NOTICE`](../../NOTICE) §0).
+expressions with the answers of a PostgreSQL server run as a black-box oracle.
