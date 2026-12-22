@@ -254,9 +254,9 @@ pub const Forest = struct {
         return x;
     }
 
-    /// The row's ancestor at `depth`, the row itself at its own.
+    /// The row's ancestor at `depth`, the row itself at its own and at any
+    /// greater one.
     pub fn ancestor(f: *const Forest, row: u32, depth: u32) u32 {
-        std.debug.assert(depth <= f.depths[row]);
         var x = row;
         while (f.depths[x] > depth) x = f.parents[x].?;
         return x;
@@ -396,6 +396,9 @@ test "siblings, ancestors, moves" {
     try testing.expectEqual(0, f.ancestor(3, 0));
     try testing.expectEqual(1, f.ancestor(3, 1));
     try testing.expectEqual(3, f.ancestor(3, 2));
+    // deeper than the row: the row
+    try testing.expectEqual(3, f.ancestor(3, 3));
+    try testing.expectEqual(2, f.ancestor(2, std.math.maxInt(u32)));
 
     try testing.expect(!f.mayMove(0, 0) and !f.mayMove(0, 1) and !f.mayMove(0, 3));
     try testing.expect(f.mayMove(0, 2) and f.mayMove(3, 0) and f.mayMove(3, null) and f.mayMove(1, 0));
