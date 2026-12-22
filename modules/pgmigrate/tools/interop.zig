@@ -100,7 +100,7 @@ const Tape = struct {
             t.version[t.n] = v;
             t.n += 1;
         }
-        return !(kind == 'd' and v == t.stop_after);
+        return !(kind == 'd' and t.stop_after != 0 and v == t.stop_after);
     }
 
     fn observer(t: *Tape) pgmigrate.Options.Observer {
@@ -126,6 +126,8 @@ const Runner = struct {
     barrier: ?*std.atomic.Value(u32) = null,
     together: u32 = 0,
     observer: ?pgmigrate.Options.Observer = null,
+    repeatable: []const Migration = &.{},
+    values: []const pgmigrate.Placeholder = &.{},
     applied: u32 = 0,
     err: ?anyerror = null,
     fault: pgmigrate.Fault = .{},
@@ -140,7 +142,7 @@ const Runner = struct {
             _ = b.fetchAdd(1, .acq_rel);
             while (b.load(.acquire) < r.together) std.atomic.spinLoopHint();
         }
-        var o: pgmigrate.Options = .{ .observer = r.observer };
+        var o: pgmigrate.Options = .{ .observer = r.observer, .repeatable = r.repeatable, .placeholders = .{ .values = r.values } };
         if (r.component) |name| o.component = name;
         r.applied = pgmigrate.apply(c, r.migrations, o, &r.fault) catch |e| {
             r.err = e;
@@ -414,6 +416,112 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         var changed = base;
         changed[1].code.?.identity = "double 2";
         check((try pgmigrate.inspect(c, &changed, .{})).state.differs.version == 2, "a changed identity", .{});
+    }
+
+    step("repeatable");
+    {
+        // Flyway's repeatable migrations: after the versions, again when the text changes, each run a row
+        const c = try x.fresh("rep");
+        defer c.close();
+        const vs = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int, note text)" }});
+        const rs = pgmigrate.listRepeatable(&.{
+            .{ .file = "R__view.sql", .sql = "CREATE OR REPLACE VIEW av AS SELECT ${col} AS c FROM a" },
+            .{ .file = "R__fn.sql", .sql = "CREATE OR REPLACE FUNCTION af() RETURNS int LANGUAGE sql AS 'SELECT 1'" },
+        });
+        var vals = [_]pgmigrate.Placeholder{.{ .name = "col", .value = "1" }};
+        var o: pgmigrate.Options = .{ .repeatable = &rs, .placeholders = .{ .values = &vals } };
+        const before = try pgmigrate.inspect(c, &vs, o);
+        check(before.state == .pending and before.repeatable_pending == 2, "repeatable before: {any} {d}", .{ before.state, before.repeatable_pending });
+        var tape: Tape = .{};
+        o.observer = tape.observer();
+        check(try pgmigrate.apply(c, &vs, o, &fault) == 1, "repeatable: the versions", .{});
+        var sbuf: [32]u8 = undefined;
+        check(std.mem.eql(u8, tape.story(&sbuf), "a1d1a0d0a0d0"), "repeatable events: {s}", .{tape.story(&sbuf)});
+        o.observer = null;
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE component = 'main' AND length(checksum) = 64 AND applied_by = 'postgres' AND millis >= 0") == 2, "repeatable rows", .{});
+        check(try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av'") == 1 and try count(c, "SELECT af()") == 1, "repeatable objects", .{});
+        check(try count(c, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'schema_history'") == 9, "the history table changed", .{});
+        check(try count(c, "SELECT count(*) FROM information_schema.table_privileges WHERE table_name = 'schema_history_repeatable' AND grantee = 'PUBLIC' AND privilege_type = 'SELECT'") == 1, "grant on the table of runs", .{});
+        check(try count(c, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'schema_history_repeatable' AND column_name = 'id' AND is_identity = 'YES'") == 1, "identity id", .{});
+        check(try count(c, "SELECT count(*) FROM pg_indexes WHERE tablename = 'schema_history_repeatable' AND indexdef LIKE '%(component, name, id)%'") == 1, "index on component, name, id", .{});
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 0, "repeatable: nothing due", .{});
+        check(try pgmigrate.apply(c, &vs, o, &fault) == 0 and try count(c, "SELECT count(*) FROM schema_history_repeatable") == 2, "repeatable: not again", .{});
+        // a changed value of a placeholder runs the one that holds it, and the old row stays
+        vals[0].value = "2";
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 1, "repeatable: another value", .{});
+        _ = try pgmigrate.apply(c, &vs, o, &fault);
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 3 and try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE name = 'view'") == 2, "repeatable: appended", .{});
+        check(try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av' AND definition LIKE '%2%'") == 1, "repeatable: the new text ran", .{});
+        // one that fails rolls back with its row; the versions and the other repeatable stay
+        var bad = rs;
+        bad[1].sql = "CREATE OR REPLACE VIEW av AS SELECT nope FROM a";
+        o.repeatable = &bad;
+        expectErr(error.ServerError, pgmigrate.apply(c, &vs, o, &fault), "a failing repeatable");
+        check(fault.version == 0 and fault.migration != null and std.mem.eql(u8, fault.migration.?.name, "view") and std.mem.eql(u8, &fault.sqlstate, "42703"), "repeatable fault: {s}", .{fault.sqlstate});
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 3 and try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av' AND definition LIKE '%2%'") == 1, "repeatable: the failed one stayed", .{});
+        // a database whose history was made without them: the history is as it was, the table of runs comes
+        const c2 = try x.fresh("rep_late");
+        defer c2.close();
+        check(try pgmigrate.apply(c2, &vs, .{}, &fault) == 1, "late: the versions", .{});
+        check(try count(c2, "SELECT count(*) FROM pg_class WHERE relname = 'schema_history_repeatable'") == 0, "late: a table of runs without a use", .{});
+        o.repeatable = &rs;
+        vals[0].value = "1";
+        check(try pgmigrate.apply(c2, &vs, o, &fault) == 0, "late: apply", .{});
+        check(try count(c2, "SELECT count(*) FROM schema_history_repeatable") == 2, "late: the runs", .{});
+        // the target does not hold them back
+        const c3 = try x.fresh("rep_target");
+        defer c3.close();
+        const v2 = pgmigrate.list(&.{
+            .{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int, note text)" },
+            .{ .file = "0002_b.sql", .sql = "CREATE TABLE b (id int)" },
+        });
+        check(try pgmigrate.apply(c3, &v2, .{ .target = 1, .repeatable = &rs, .placeholders = .{ .values = &vals } }, &fault) == 1, "rep target", .{});
+        check(try count(c3, "SELECT count(*) FROM schema_history_repeatable") == 2 and try count(c3, "SELECT count(*) FROM pg_class WHERE relname = 'b'") == 0, "the target and the repeatable", .{});
+        // 10 programs at once: each repeatable file runs once
+        const c4 = try x.fresh("rep_many");
+        defer c4.close();
+        var runners: [10]Runner = undefined;
+        var threads: [10]std.Thread = undefined;
+        for (&runners, &threads) |*r, *t| {
+            r.* = .{ .port = server.port, .gpa = gpa, .io = io, .db = "rep_many", .migrations = &vs, .repeatable = &rs, .values = &vals };
+            t.* = try std.Thread.spawn(.{}, Runner.run, .{r});
+        }
+        for (&runners, &threads) |*r, t| {
+            t.join();
+            if (r.err) |e| check(false, "a repeatable runner: {t} {s}", .{ e, r.fault.message() });
+        }
+        check(try count(c4, "SELECT count(*) FROM schema_history_repeatable") == 2, "10 programs: runs {d}", .{try count(c4, "SELECT count(*) FROM schema_history_repeatable")});
+    }
+
+    step("repeatable script");
+    {
+        // the script for psql: a repeatable file runs when its latest row has another checksum, so a second run changes nothing
+        const c = try x.fresh("rep_script");
+        defer c.close();
+        const vs = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int)" }});
+        const rs = pgmigrate.listRepeatable(&.{.{ .file = "R__view.sql", .sql = "CREATE OR REPLACE VIEW av AS SELECT ${col} AS c FROM a" }});
+        const vals = [_]pgmigrate.Placeholder{.{ .name = "col", .value = "1" }};
+        var text: std.Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try pgmigrate.writeScript(&text.writer, &vs, 0, .{ .repeatable = &rs, .placeholders = .{ .values = &vals } });
+        const path = ".zig-cache/pgmigrate-interop-rep.sql";
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text.written() });
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var pbuf: [80]u8 = undefined;
+        const dest = try std.mem.print(&pbuf, "{s}:/tmp/r.sql", .{server.id[0..12]});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "cp", path, dest }));
+        var port_buf: [8]u8 = undefined;
+        const psql = [_][]const u8{ "podman", "exec", server.id[0..12], "psql", "-X", "-q", "-h", "127.0.0.1", "-p", try std.mem.print(&port_buf, "{d}", .{server.port}), "-U", "postgres", "-d", "rep_script", "-f", "/tmp/r.sql" };
+        gpa.free(try run(gpa, io, env, &psql));
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 1 and try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av'") == 1, "the script's repeatable", .{});
+        check((try pgmigrate.inspect(c, &vs, .{ .repeatable = &rs, .placeholders = .{ .values = &vals } })).repeatable_pending == 0, "the script's checksum is the module's", .{});
+        // the versions part stops a second run (as before), so the run of the repeatable part alone is tried with the versions skipped
+        text.clearRetainingCapacity();
+        try pgmigrate.writeScript(&text.writer, &vs, 1, .{ .repeatable = &rs, .placeholders = .{ .values = &vals } });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text.written() });
+        gpa.free(try run(gpa, io, env, &.{ "podman", "cp", path, dest }));
+        gpa.free(try run(gpa, io, env, &psql));
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 1, "a second run of the script ran the repeatable again", .{});
     }
 
     step("50 programs");

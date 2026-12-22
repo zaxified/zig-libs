@@ -266,14 +266,14 @@ fn pmark(comptime l: PLabel) void {
 
 const Pair = struct { prefix: []const u8, suffix: []const u8, lit: []const u8 };
 const pairs = [_]Pair{
-    .{ .prefix = "${", .suffix = "}", .lit = "ab \n${}\xc3\xa9" },
-    .{ .prefix = "{{", .suffix = "}}", .lit = "ab \n$@}\xc3\xa9" },
-    .{ .prefix = "@@", .suffix = "@@", .lit = "ab \n${}\xc3\xa9" },
-    .{ .prefix = "<", .suffix = ">", .lit = "ab \n${}@\xc3\xa9" },
+    .{ .prefix = "${", .suffix = "}", .lit = "ab \n\r${}\xc3\xa9" },
+    .{ .prefix = "{{", .suffix = "}}", .lit = "ab \n\r$@}\xc3\xa9" },
+    .{ .prefix = "@@", .suffix = "@@", .lit = "ab \n\r${}\xc3\xa9" },
+    .{ .prefix = "<", .suffix = ">", .lit = "ab \n\r${}@\xc3\xa9" },
 };
 
 const known_names = [_][]const u8{ "schema", "Empty", "a", "B_2", "wide" };
-const known_values = [_][]const u8{ "app", "", "${schema}", "\xc3\xa9\xe2\x82\xac", "}", "$", "@@x@@" };
+const known_values = [_][]const u8{ "app", "", "${schema}", "\xc3\xa9\xe2\x82\xac", "}", "$", "@@x@@", "a\r\nb", "\r" };
 const unknown_names = [_][]const u8{ "zz", "", " x", "A b", "a${b", "schema ", "sch" };
 
 fn caseOf(gpa: std.mem.Allocator, name: []const u8, how: usize) ![]u8 {
@@ -409,6 +409,20 @@ pub fn fuzzPlaceholders(comptime S: type, src: *S, gpa: std.mem.Allocator) anyer
     }
     try res;
     if (!std.mem.eql(u8, out.written(), want.items)) return error.TextWrong;
+    // a repeatable file's checksum: of the replaced text, without the CR of a CRLF (summed here from the oracle's text)
+    {
+        var norm: std.ArrayList(u8) = .empty;
+        defer norm.deinit(gpa);
+        for (want.items, 0..) |b, i| {
+            if (b == '\r' and i + 1 < want.items.len and want.items[i + 1] == '\n') continue;
+            try norm.append(gpa, b);
+        }
+        var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+        h.update(norm.items);
+        const m: Migration = .{ .version = 0, .name = "r", .sql = text.items, .kind = .repeatable };
+        const sum = try pgmigrate.repeatableChecksum(&m, &p);
+        if (!std.mem.eql(u8, &sum, &std.fmt.bytesToHex(h.finalResult(), .lower))) return error.RepeatableChecksumWrong;
+    }
     if (nvalues == 0) pmark(.off) else pmark(.replaced);
     if (used_empty) pmark(.empty_value);
     if (overridden) pmark(.override);

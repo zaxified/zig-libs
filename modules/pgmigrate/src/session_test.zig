@@ -41,11 +41,15 @@ pub const Fake = struct {
     /// 'I', 'T' or 'E', as ReadyForQuery says.
     status: u8 = 'I',
     has_table: bool = false,
+    has_rtable: bool = false,
     others: bool = false,
     may_apply: bool = true,
     /// Rows of the history table, and those a transaction has written and not committed.
     history: std.ArrayList(Row) = .empty,
     pending: std.ArrayList(Row) = .empty,
+    /// The runs of repeatable files (Row.version is the run's id), and those not committed yet.
+    runs: std.ArrayList(Row) = .empty,
+    runs_pending: std.ArrayList(Row) = .empty,
     /// Every statement, as `<status> <text>`.
     log: std.ArrayList([]u8) = .empty,
     /// A statement that holds this text fails (XX000) and ends the transaction it is in.
@@ -54,6 +58,7 @@ pub const Fake = struct {
     /// Statements the model does not know, run in a transaction and not committed yet, and committed.
     work_pending: usize = 0,
     work_committed: usize = 0,
+    next_run: u32 = 0,
     c: *pg.conn.Conn = undefined,
 
     fn stream(r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
@@ -273,12 +278,16 @@ pub const Fake = struct {
     fn commit(s: *Fake) !void {
         try s.history.appendSlice(s.gpa, s.pending.items);
         s.pending.clearRetainingCapacity();
+        try s.runs.appendSlice(s.gpa, s.runs_pending.items);
+        s.runs_pending.clearRetainingCapacity();
         s.work_committed += s.work_pending;
         s.work_pending = 0;
     }
 
     fn rollback(s: *Fake) void {
         s.work_pending = 0;
+        for (s.runs_pending.items) |r| s.freeRow(r);
+        s.runs_pending.clearRetainingCapacity();
         for (s.pending.items) |r| s.freeRow(r);
         s.pending.clearRetainingCapacity();
     }
@@ -305,7 +314,7 @@ pub const Fake = struct {
         }
         if (std.mem.find(u8, sql, "current_setting($1)") != null) return s.rows(4, &.{&.{ "public", "0", "0", "0" }});
         if (std.mem.find(u8, sql, "FROM pg_namespace n") != null) {
-            return s.rows(4, &.{&.{ "public", flag(s.has_table), flag(s.others), flag(s.may_apply) }});
+            return s.rows(5, &.{&.{ "public", flag(s.has_table), flag(s.others), flag(s.may_apply), flag(s.has_rtable) }});
         }
         if (std.mem.find(u8, sql, "pg_try_advisory_lock") != null or std.mem.find(u8, sql, "pg_advisory_unlock") != null) {
             return s.rows(1, &.{&.{"t"}});
@@ -332,7 +341,28 @@ pub const Fake = struct {
             if (s.status == 'I') try s.history.append(s.gpa, row) else try s.pending.append(s.gpa, row);
             return s.complete("INSERT 0 1");
         }
+        if (std.mem.startsWith(u8, sql, "SELECT checksum FROM ") and std.mem.find(u8, sql, "_repeatable\"") != null) {
+            // the latest run of the name (the greatest id)
+            var best: ?Row = null;
+            for (s.runs.items) |r| {
+                if (!eql(u8, r.component, s.param(0)) or !eql(u8, r.name, s.param(1))) continue;
+                if (best == null or r.version > best.?.version) best = r;
+            }
+            if (best) |b| return s.rows(1, &.{&.{b.checksum}});
+            return s.rows(1, &.{});
+        }
+        if (std.mem.startsWith(u8, sql, "INSERT INTO \"public\".\"schema_history_repeatable\" (component, name")) {
+            if (!s.has_rtable) return s.failure("42P01", "relation does not exist");
+            s.next_run += 1;
+            const row = try s.dupeRow(s.param(0), s.next_run, s.param(1), s.param(2), false);
+            if (s.status == 'I') try s.runs.append(s.gpa, row) else try s.runs_pending.append(s.gpa, row);
+            return s.complete("INSERT 0 1");
+        }
         if (std.mem.find(u8, sql, "CREATE TABLE IF NOT EXISTS") != null) {
+            if (std.mem.find(u8, sql, "_repeatable\"") != null) {
+                s.has_rtable = true;
+                return s.complete("CREATE TABLE");
+            }
             s.has_table = true;
             return s.complete("CREATE TABLE");
         }
@@ -372,6 +402,13 @@ pub const Fake = struct {
         return if (i < s.log.items.len) s.log.items[i][0] else 0;
     }
 
+    /// The names of the runs of repeatable files, in order, as `a,b,a`.
+    pub fn runNames(s: *const Fake, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        for (s.runs.items, 0..) |r, i| w.print("{s}{s}", .{ if (i == 0) "" else ",", r.name }) catch break;
+        return w.buffered();
+    }
+
     pub fn versions(s: *const Fake, buf: []u32) []const u32 {
         var n: usize = 0;
         for (s.history.items) |r| {
@@ -387,6 +424,10 @@ pub const Fake = struct {
         s.history.deinit(gpa);
         for (s.pending.items) |r| s.freeRow(r);
         s.pending.deinit(gpa);
+        for (s.runs.items) |r| s.freeRow(r);
+        s.runs.deinit(gpa);
+        for (s.runs_pending.items) |r| s.freeRow(r);
+        s.runs_pending.deinit(gpa);
         for (s.log.items) |e| gpa.free(e);
         s.log.deinit(gpa);
         for (s.params.items) |p| if (p) |x| gpa.free(x);
@@ -817,4 +858,268 @@ test "code: baseline writes its row without running it" {
     try testing.expectEqualSlices(u32, &.{ 1, 2 }, rig.f.versions(&buf));
     try testing.expectEqualStrings(&mixed[1].checksum(), rig.f.history.items[1].checksum);
     try testing.expectEqual(@as(u32, 1), try pgmigrate.apply(rig.c, &mixed, .{}, null));
+}
+
+// ---- repeatable migrations ------------------------------------------------------
+
+const reps = pgmigrate.listRepeatable(&.{
+    .{ .file = "R__views.sql", .sql = "CREATE OR REPLACE VIEW v AS SELECT ${col} FROM a" },
+    .{ .file = "R__functions.sql", .sql = "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'" },
+});
+
+fn runs(rig: *const Rig, buf: *[128]u8) []const u8 {
+    return rig.f.runNames(buf);
+}
+
+test "repeatable: run after the versions, in the order of the names, and not again until the text changes" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [128]u8 = undefined;
+    var vb: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    const o: pgmigrate.Options = .{ .repeatable = &reps, .placeholders = .{ .values = &vb } };
+    // the list is by name, whatever the order of the files
+    try testing.expectEqualStrings("functions", reps[0].name);
+    try testing.expectEqualStrings("views", reps[1].name);
+    try testing.expect(reps[0].kind == .repeatable and reps[0].version == 0);
+    const before = try pgmigrate.inspect(rig.c, &three, o);
+    try testing.expectEqual(@as(u32, 2), before.repeatable_pending);
+    try testing.expectEqual(@as(u32, 3), before.state.pending);
+    // apply returns the versions; the repeatable ones come after all of them
+    try testing.expectEqual(@as(u32, 3), try pgmigrate.apply(rig.c, &three, o, null));
+    try testing.expectEqualStrings("functions,views", runs(&rig, &buf));
+    try testing.expect(rig.f.first("CREATE TABLE c") < rig.f.first("CREATE OR REPLACE FUNCTION"));
+    try testing.expect(rig.f.first("CREATE OR REPLACE FUNCTION") < rig.f.first("CREATE OR REPLACE VIEW v AS SELECT id FROM a"));
+    try testing.expectEqual(@as(u8, 'T'), rig.f.statusOf("CREATE OR REPLACE VIEW"));
+    // the table of the runs is made once, and the history table is not touched for it
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE TABLE IF NOT EXISTS \"public\".\"schema_history_repeatable\""));
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE TABLE IF NOT EXISTS \"public\".\"schema_history\" "));
+    const after = try pgmigrate.inspect(rig.c, &three, o);
+    try testing.expect(after.state == .current);
+    try testing.expectEqual(@as(u32, 0), after.repeatable_pending);
+    // nothing changed: nothing runs
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, o, null));
+    try testing.expectEqualStrings("functions,views", runs(&rig, &buf));
+    // one text changed: that one runs again, the other does not, and the old row stays (append-only)
+    var changed = reps;
+    changed[0].sql = "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'";
+    const o2: pgmigrate.Options = .{ .repeatable = &changed, .placeholders = o.placeholders };
+    try testing.expectEqual(@as(u32, 1), (try pgmigrate.inspect(rig.c, &three, o2)).repeatable_pending);
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, o2, null));
+    try testing.expectEqualStrings("functions,views,functions", runs(&rig, &buf));
+    try testing.expectEqual(@as(u32, 0), (try pgmigrate.inspect(rig.c, &three, o2)).repeatable_pending);
+    // and the first text is again a change (the latest row decides, not any row)
+    try testing.expectEqual(@as(u32, 1), (try pgmigrate.inspect(rig.c, &three, o)).repeatable_pending);
+    // the versions' state is its own
+    try testing.expect((try pgmigrate.inspect(rig.c, &three, o2)).state == .current);
+}
+
+test "repeatable: the checksum is of the text after the placeholders, a changed value runs it again" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [128]u8 = undefined;
+    var a: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    var b: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "note" }};
+    const oa: pgmigrate.Options = .{ .repeatable = &reps, .placeholders = .{ .values = &a } };
+    const ob: pgmigrate.Options = .{ .repeatable = &reps, .placeholders = .{ .values = &b } };
+    _ = try pgmigrate.apply(rig.c, &three, oa, null);
+    try testing.expectEqual(@as(u32, 0), (try pgmigrate.inspect(rig.c, &three, oa)).repeatable_pending);
+    // only the view holds the placeholder
+    try testing.expectEqual(@as(u32, 1), (try pgmigrate.inspect(rig.c, &three, ob)).repeatable_pending);
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, ob, null));
+    try testing.expectEqualStrings("functions,views,views", runs(&rig, &buf));
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE OR REPLACE VIEW v AS SELECT note FROM a"));
+    // the recorded sum is that of the replaced text, which is not the raw one
+    try testing.expectEqualStrings(&sumOf("CREATE OR REPLACE VIEW v AS SELECT note FROM a"), rig.f.runs.items[2].checksum);
+    try testing.expect(!std.mem.eql(u8, &reps[1].checksum(), rig.f.runs.items[2].checksum));
+    // none passed: the text as written (and ${col} is the server's to read)
+    try testing.expectEqual(@as(u32, 1), (try pgmigrate.inspect(rig.c, &three, .{ .repeatable = &reps })).repeatable_pending);
+}
+
+fn sumOf(text: []const u8) Migration.Checksum {
+    return (Migration{ .version = 1, .name = "x", .sql = text }).checksum();
+}
+
+test "repeatable: not held back by the target (Flyway), and an unknown placeholder stops before anything runs" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [128]u8 = undefined;
+    var vb: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    var fault: pgmigrate.Fault = .{};
+    // a placeholder with no value in a repeatable file: nothing is done, versions included
+    var other: [1]pgmigrate.Placeholder = .{.{ .name = "zz", .value = "id" }};
+    try testing.expectError(error.UnknownPlaceholder, pgmigrate.apply(rig.c, &three, .{ .repeatable = &reps, .placeholders = .{ .values = &other } }, &fault));
+    try testing.expectEqual(@as(u32, 0), fault.version);
+    try testing.expectEqualStrings("views", fault.migration.?.name);
+    try testing.expectEqualStrings("${col}", fault.message());
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("CREATE TABLE"));
+    const o: pgmigrate.Options = .{ .target = 2, .repeatable = &reps, .placeholders = .{ .values = &vb } };
+    try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, &three, o, null));
+    try testing.expectEqualStrings("functions,views", runs(&rig, &buf));
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("CREATE TABLE c"));
+    try testing.expect((try pgmigrate.inspect(rig.c, &three, o)).state == .current);
+}
+
+test "repeatable: a failing one rolls back with its row, the versions stay, the next apply tries it again" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [128]u8 = undefined;
+    var vb: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    var fault: pgmigrate.Fault = .{};
+    const o: pgmigrate.Options = .{ .repeatable = &reps, .placeholders = .{ .values = &vb } };
+    rig.f.fail_on = "CREATE OR REPLACE VIEW";
+    try testing.expectError(error.ServerError, pgmigrate.apply(rig.c, &three, o, &fault));
+    try testing.expectEqual(@as(u32, 0), fault.version);
+    try testing.expectEqualStrings("views", fault.migration.?.name);
+    try testing.expectEqualStrings("XX000", &fault.sqlstate);
+    var vbuf: [16]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, rig.f.versions(&vbuf));
+    try testing.expectEqualStrings("functions", runs(&rig, &buf));
+    try testing.expectEqual(@as(usize, 0), rig.f.runs_pending.items.len);
+    try testing.expectEqual(@as(u32, 1), (try pgmigrate.inspect(rig.c, &three, o)).repeatable_pending);
+    rig.f.fail_on = null;
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, o, null));
+    try testing.expectEqualStrings("functions,views", runs(&rig, &buf));
+}
+
+test "repeatable: another component has its own runs, a database that has a history gets the table later" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [128]u8 = undefined;
+    var vb: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    // a program without repeatable files, as before: no table of runs
+    try testing.expectEqual(@as(u32, 3), try pgmigrate.apply(rig.c, &three, .{}, null));
+    try testing.expect(!rig.f.has_rtable);
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("_repeatable"));
+    try testing.expectEqual(@as(u32, 0), (try pgmigrate.inspect(rig.c, &three, .{})).repeatable_pending);
+    // the same database, a program that has them: the table is made beside the history, which is as it was
+    const o: pgmigrate.Options = .{ .repeatable = &reps, .placeholders = .{ .values = &vb } };
+    try testing.expectEqual(@as(u32, 2), (try pgmigrate.inspect(rig.c, &three, o)).repeatable_pending);
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, o, null));
+    try testing.expect(rig.f.has_rtable);
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE TABLE IF NOT EXISTS \"public\".\"schema_history\" "));
+    try testing.expectEqualStrings("functions,views", runs(&rig, &buf));
+    // the component's name is part of the state
+    var vb2: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    const o2: pgmigrate.Options = .{ .component = "other", .repeatable = &reps, .placeholders = .{ .values = &vb2 } };
+    try testing.expectEqual(@as(u32, 2), (try pgmigrate.inspect(rig.c, &.{}, o2)).repeatable_pending);
+}
+
+test "repeatable: the observer is told of each, and Stopped is for a run that has one after it" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var vb: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    const base: pgmigrate.Options = .{ .repeatable = &reps, .placeholders = .{ .values = &vb } };
+    // said no after the last version: a repeatable file is still to run
+    var st: Stopper = .{ .after = 3 };
+    var o = base;
+    o.observer = .{ .ctx = &st, .func = Stopper.see };
+    try testing.expectError(error.Stopped, pgmigrate.apply(rig.c, &three, o, null));
+    try testing.expectEqual(@as(usize, 0), rig.f.runs.items.len);
+    // the versions are done; one repeatable file is due, the observer says no after it, and it is the last
+    var all: pgmigrate.Options = base;
+    all.repeatable = reps[1..];
+    st.after = 0;
+    var seen: Seen = .{};
+    all.observer = .{ .ctx = &seen, .func = Seen.see };
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &three, all, null));
+    try testing.expectEqual(@as(u32, 1), seen.repeatable_applying);
+    try testing.expectEqual(@as(u32, 1), seen.repeatable_applied);
+}
+
+/// A connection that is never touched: a call that does not refuse before the server is asked dies.
+fn nowhere() *pg.conn.Conn {
+    return @ptrFromInt(@alignOf(pg.conn.Conn));
+}
+
+const Seen = struct {
+    repeatable_applying: u32 = 0,
+    repeatable_applied: u32 = 0,
+    fn see(p: ?*anyopaque, e: pgmigrate.Event) bool {
+        const s: *Seen = @ptrCast(@alignCast(p.?));
+        switch (e) {
+            .applying => |m| if (m.kind == .repeatable) {
+                s.repeatable_applying += 1;
+            },
+            .applied => |a| if (a.migration.kind == .repeatable) {
+                s.repeatable_applied += 1;
+                return false;
+            },
+            else => {},
+        }
+        return true;
+    }
+};
+
+test "repeatable: a file outside a transaction runs as one statement, the row after it" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    const one = pgmigrate.listRepeatable(&.{.{ .file = "R__index.sql", .sql = "-- pgmigrate: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON a (id)" }});
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &.{}, .{ .repeatable = &one }, null));
+    try testing.expectEqual(@as(u8, 'I'), rig.f.statusOf("CREATE INDEX CONCURRENTLY"));
+    try testing.expectEqual(@as(usize, 1), rig.f.runs.items.len);
+}
+
+test "repeatable: names, the list and the table's name are checked before the server is asked" {
+    const c = nowhere();
+    const p = Migration.parse;
+    const m = try p(.{ .file = "R__a_1.sql", .sql = "-- pgmigrate: no-transaction\nSELECT 1" });
+    try testing.expect(m.kind == .repeatable and m.version == 0 and !m.transaction and std.mem.eql(u8, m.name, "a_1"));
+    for ([_][]const u8{ "R__.sql", "R__A.sql", "R__a b.sql", "R__a.txt", "R__a", "r__a.sql", "R_a.sql", "R__a-b.sql" }) |f| {
+        try testing.expectError(error.BadFileName, p(.{ .file = f, .sql = "" }));
+    }
+    try testing.expectError(error.UnknownDirective, p(.{ .file = "R__a.sql", .sql = "-- pgmigrate: compatible\nSELECT 1" }));
+    try testing.expectError(error.BadFileName, p(.{ .file = "R__a.code", .code = .{ .func = bump, .identity = "x" } }));
+    // a repeatable one is no version
+    try testing.expectError(error.NotConsecutive, pgmigrate.check(&.{m}));
+    // the list: only repeatable files, in order, none twice
+    const x = try p(.{ .file = "R__x.sql", .sql = "" });
+    try pgmigrate.checkRepeatable(&.{ m, x });
+    try testing.expectError(error.NotConsecutive, pgmigrate.checkRepeatable(&.{ x, m }));
+    try testing.expectError(error.NotConsecutive, pgmigrate.checkRepeatable(&.{ m, m }));
+    try testing.expectError(error.BadFileName, pgmigrate.checkRepeatable(&.{three[0]}));
+    try testing.expectError(error.BadFileName, pgmigrate.checkRepeatable(&.{.{ .version = 0, .name = "a'b", .sql = "", .kind = .repeatable }}));
+    try testing.expectError(error.NotConsecutive, pgmigrate.apply(c, &three, .{ .repeatable = &.{ x, m } }, null));
+    try testing.expectError(error.BadFileName, pgmigrate.inspect(c, &three, .{ .repeatable = three[0..1] }));
+    // the table of the runs has 11 bytes more than the history's: 52 fit, 53 do not
+    const t52: [52]u8 = @splat('t');
+    const t53: [53]u8 = @splat('t');
+    try testing.expectError(error.BadOption, pgmigrate.apply(c, &three, .{ .table = &t53, .repeatable = &.{m} }, null));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.BadOption, pgmigrate.writeScript(&out.writer, &three, 0, .{ .table = &t53, .repeatable = &.{m} }));
+    try pgmigrate.writeScript(&out.writer, &three, 3, .{ .table = &t52, .repeatable = &.{m} });
+    // without repeatable files the length of the table's name is as it was
+    const t63: [63]u8 = @splat('t');
+    out.clearRetainingCapacity();
+    try pgmigrate.writeScript(&out.writer, &three, 3, .{ .table = &t63 });
+}
+
+test "repeatable: the script runs one only when its latest row has another checksum" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var vb: [1]pgmigrate.Placeholder = .{.{ .name = "col", .value = "id" }};
+    try pgmigrate.writeScript(&out.writer, &three, 3, .{ .component = "it's", .app_version = "1", .repeatable = &reps, .placeholders = .{ .values = &vb } });
+    const text = out.written();
+    // the table of the runs is made with the history, in the same transaction
+    const hist = std.mem.find(u8, text, "CREATE TABLE IF NOT EXISTS \"schema_history\" (").?;
+    const rt = std.mem.find(u8, text, "CREATE TABLE IF NOT EXISTS \"schema_history_repeatable\" (").?;
+    const commit = std.mem.find(u8, text, "COMMIT;\n").?;
+    try testing.expect(hist < rt and rt < commit);
+    try testing.expect(std.mem.find(u8, text, "UNIQUE (component, name, id)") != null);
+    // each one: asked of the table, run when it differs, by name order, with the replaced text and its sum
+    const f = std.mem.find(u8, text, "-- R__functions\n").?;
+    const v = std.mem.find(u8, text, "-- R__views\n").?;
+    try testing.expect(f < v);
+    try testing.expect(std.mem.find(u8, text, "WHERE component = 'it''s' AND name = 'views' ORDER BY id DESC LIMIT 1), '') <> '" ++ sumOf("CREATE OR REPLACE VIEW v AS SELECT id FROM a") ++ "' AS pgmigrate_run \\gset\n\\if :pgmigrate_run\nBEGIN;\nCREATE OR REPLACE VIEW v AS SELECT id FROM a\n;\nINSERT INTO \"schema_history_repeatable\" (component, name, checksum, app_version) VALUES ('it''s', 'views', '") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "'1');\nCOMMIT;\n\\endif\n"));
+    // an unknown placeholder is refused
+    out.clearRetainingCapacity();
+    try testing.expectError(error.UnknownPlaceholder, pgmigrate.writeScript(&out.writer, &three, 3, .{ .repeatable = &reps, .placeholders = .{ .values = &.{.{ .name = "x", .value = "y" }} } }));
 }

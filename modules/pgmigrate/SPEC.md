@@ -49,8 +49,8 @@ at once, against the real server); components in one table; **older programs ref
 author marks the file compatible**, with the mark kept in the history; the files checked at compile
 time; both divergence checks always on; the whole of it run against PostgreSQL 19 with 50 programs at
 once. **No speed claim:** a few statements at a program's start. · **Where we are behind:**
-no repeatable migrations (→ Backlog item; the target version, the placeholders and migrations
-written as code are done, 2026-12-22).
+none of the four gaps the survey found is left open: the target version, the placeholders,
+migrations written as code and repeatable migrations are done (2026-12-22).
 
 ## What this module is, and what it is not
 
@@ -144,6 +144,39 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
   anything is written), not through placeholders, never outside a transaction (a `no-transaction` code version is not offered:
   `CREATE INDEX CONCURRENTLY` is a file's). The shape follows goose and tern (Go functions) and refinery (Rust modules); Flyway's Java
   migrations take the checksum from `getChecksum()` of the class, the same idea (a value the class gives).
+- **Repeatable migrations (2026-12-22, Flyway `R__`).** `Options.repeatable` (`[]const Migration` of `kind == .repeatable`,
+  `version` 0, from `R__<name>.sql` by `listRepeatable`, which sorts by name and refuses a name twice at compile time;
+  `checkRepeatable` for lists read at run time). After the versions in the same `apply`, under the same lock, each
+  repeatable file **whose checksum is not that of its latest run** (or that never ran) runs in a transaction of its own with its row, in the
+  order of the names (Flyway: by description). `apply` returns the number of versions; `Report.repeatable_pending` counts the due ones, and
+  `Fault.migration` says which entry failed (a repeatable one has `version` 0). The observer gets the same `applying`/`applied` events with a
+  `Migration` whose `kind` is `.repeatable` (no new `Event` arm).
+  - **The history: a table of its own, append-only.** `<table>_repeatable` (default `schema_history_repeatable`), made under
+    `historyLockKey` when the first repeatable file runs, never otherwise: `id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`,
+    `component`, `name`, `checksum`, `applied_at`, `applied_by`, `app_version`, `millis`, `UNIQUE (component, name, id)` (the index
+    for "the latest row of a name"), `SELECT` granted to PUBLIC. **A row is inserted for every run; none is updated or deleted**, and the state of a
+    repeatable file is its row with the greatest `id` (Flyway likewise appends a row per run and takes the latest per description:
+    `MigrationInfoServiceImpl.refresh`, `getLatestRepeatableRuns`, line 153). Flyway keeps them in its one history table with `version` NULL and
+    its `type`; this module cannot: the history's key is (component, version) with `version integer NOT NULL CHECK (version > 0)`, and
+    programs of different ages share that table, so changing it in place would be done under older programs (which refuse a row
+    they do not understand with `BadHistory`). **An existing history table is therefore not altered at all**: a database made before this
+    gets the new table beside it the first time a program with repeatable files has one due, and a program without repeatable files never
+    sees or makes it. The table's name is the history's and `_repeatable`, so with repeatable files `table` is at most 52 bytes (`BadOption`).
+  - **Not held back by `target`** (Flyway): `ResolvedMigration.getState` (lines 73-94) gives `ABOVE_TARGET` only `if (getVersion() != null)`
+    (lines 85-88); a repeatable migration has no version, so it is `PENDING` whatever the target (`MigrationInfoServiceImpl`
+    `getPendingResolvedRepeatableMigrations`, line 292; `DbMigrate` has no target test for them). A step-by-step rollout with `target`
+    therefore runs the due repeatable files at every step, against a schema that may not have all of its versions yet. **The known
+    consequence and the way around it:** pass no `Options.repeatable` until the last step.
+  - **The checksum is of the text after the placeholders are replaced** (Flyway: `SqlMigrationResolver.getChecksumForLoadableResource`,
+    lines 91-101, `repeatable && placeholderReplacement`), unlike a versioned file's: another value of a placeholder is another repeatable
+    run, which is the point of putting a schema name or a role in a view. The CR of a CRLF and a byte order mark do not count, as in a
+    versioned file. `inspect` and `apply` compute it the same way, and `writeScript` writes it.
+  - **A repeatable file is not a version:** `compatible` is no directive for it (`UnknownDirective`), `no-transaction` is (one statement, the row
+    after it, as for a version), it has no code form, and a row of the table for a name the program does not list is ignored, not `Differs` (a
+    repeatable file that was removed or renamed leaves its rows as the audit record). `baseline` writes no repeatable row: the first `apply`
+    runs them. An older program that does not know the table is not harmed by it.
+  - **The script for `psql`** gets the table, and for each repeatable file asks the table (`\gset`) and runs it inside `\if` only when the latest row has another checksum,
+    so a second run changes nothing.
 - **Settings.** A file runs with `statement_timeout` and `idle_in_transaction_session_timeout` off and
   with a short `lock_timeout`, so that it does not queue before everybody's queries; the caller's values
   and `search_path` are set again before every file and at the end.
@@ -204,19 +237,16 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 
 ## Backlog / deferred
 
-- **Repeatable migrations** (Flyway `R__`: run again, after the versioned ones, whenever their text
-  changes; tern's "code packages" are the same idea for views and functions): a second list of files
-  whose history row holds the latest checksum instead of a version; they are not versions, so the
-  history table needs a way to say so. Effort M; decide with a consumer that keeps views or
-  functions in files.
+- ~~**Repeatable migrations** (Flyway `R__`; tern's "code packages" are the same idea for views and functions)~~ — done 2026-12-22:
+  `Options.repeatable`, the table `<table>_repeatable` (Design decisions).
 - ~~**A migration as code** (goose and tern Go functions, refinery Rust modules, Flyway Java
   migrations)~~ — done 2026-12-22: `File.code` (Design decisions).
 - ~~**Placeholders** (Flyway `${name}`, goose `ENVSUB`, tern templates)~~ — done 2026-12-22: `Options.placeholders`
   (Design decisions; the checksum is of the text as written, for a versioned file).
 - ~~**A target version** (Flyway `target`, refinery, tern, golang-migrate)~~ — done 2026-12-22: `Options.target`
   (Design decisions).
-- ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The four items above are the
-  gaps the reference or most have. The rest:
+- ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The four items above were the
+  gaps the reference or most have, and are all done. The rest:
   - **Deliberately not: down or undo migrations** (golang-migrate, goose, dbmate, tern; Flyway's undo
     is a separate migration type): the `Never` line in the first paragraph; refinery and
     peterldowns/pgmigrate have none either.

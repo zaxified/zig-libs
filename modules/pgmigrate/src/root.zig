@@ -26,6 +26,8 @@
 //! has to be idempotent) and `-- pgmigrate: compatible` (programs that do not
 //! know this version yet may go on working).
 //!
+//! A repeatable file (`R__name.sql`, `listRepeatable`, `Options.repeatable`) runs after
+//! the versions whenever its text changes; each run is a row of a table of its own.
 //! A version may be code instead of a file (`File.code`): a function that gets
 //! the connection inside the version's transaction, for a data fix SQL cannot
 //! say; its checksum is of a value the caller gives. `Options.target` stops `apply` after a version. `Options.placeholders`
@@ -96,6 +98,12 @@ pub const Migration = struct {
     compatible: bool = false,
     /// Set: the version is this function (and `sql` is empty).
     code: ?Code = null,
+    /// `.repeatable` (from `R__<name>.sql`, `Options.repeatable`): not a version. `version` is 0,
+    /// the file runs again after the versions whenever its checksum (of the text after the
+    /// placeholders are replaced, as Flyway's) is not that of its latest run.
+    kind: Kind = .versioned,
+
+    pub const Kind = enum { versioned, repeatable };
 
     pub const ParseError = error{
         /// Not `<digits>_<a-z, 0-9, _>.sql`, or the version is 0.
@@ -105,6 +113,7 @@ pub const Migration = struct {
     };
 
     pub fn parse(f: File) ParseError!Migration {
+        if (std.mem.startsWith(u8, f.file, repeatable_prefix)) return parseRepeatable(f);
         const ext = if (f.code != null) ".code" else ".sql";
         // a version is a file or code, not both
         if (f.code != null and f.sql.len != 0) return error.BadFileName;
@@ -122,6 +131,18 @@ pub const Migration = struct {
             return m;
         }
         try m.readDirectives();
+        return m;
+    }
+
+    /// `R__<name>.sql`: Flyway's name of a repeatable migration. A directive `no-transaction` is
+    /// read; `compatible` is for versions (a repeatable one is no version) and is `UnknownDirective`.
+    fn parseRepeatable(f: File) ParseError!Migration {
+        if (f.code != null or !std.mem.endsWith(u8, f.file, ".sql")) return error.BadFileName;
+        const name = f.file[repeatable_prefix.len .. f.file.len - 4];
+        if (!validName(name)) return error.BadFileName;
+        var m: Migration = .{ .version = 0, .name = name, .sql = f.sql, .kind = .repeatable };
+        try m.readDirectives();
+        if (m.compatible) return error.UnknownDirective;
         return m;
     }
 
@@ -151,22 +172,75 @@ pub const Migration = struct {
     /// CRLF do not count: a checkout on Windows is the same file. Of code:
     /// SHA-256 of `Code.identity`.
     pub fn checksum(m: *const Migration) Checksum {
-        var h: Sha256 = .init(.{});
         // code: of the value the caller gave
         if (m.code) |code| {
+            var h: Sha256 = .init(.{});
             h.update(code.identity);
             return std.fmt.bytesToHex(h.finalResult(), .lower);
         }
-        var rest = body(m.sql);
-        while (std.mem.find(u8, rest, "\r\n")) |at| {
-            h.update(rest[0..at]);
-            h.update("\n");
-            rest = rest[at + 2 ..];
-        }
-        h.update(rest);
-        return std.fmt.bytesToHex(h.finalResult(), .lower);
+        var sum: Summer = .init();
+        sum.feed(body(m.sql));
+        return sum.finish();
     }
 };
+
+/// The checksum of a text as it is written: a CR before an LF does not count.
+const Summer = struct {
+    h: Sha256 = .init(.{}),
+    /// A CR was seen and the byte after it was not yet.
+    cr: bool = false,
+    /// For `replacePlaceholders` to write the text into.
+    w: std.Io.Writer,
+
+    fn init() Summer {
+        return .{ .w = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } } };
+    }
+
+    fn feed(s: *Summer, bytes: []const u8) void {
+        for (bytes) |b| {
+            if (b == '\n') {
+                s.cr = false; // CRLF is LF
+                s.h.update("\n");
+                continue;
+            }
+            if (s.cr) s.h.update("\r");
+            s.cr = b == '\r';
+            if (!s.cr) s.h.update(&.{b});
+        }
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const s: *Summer = @alignCast(@fieldParentPtr("w", w));
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            s.feed(d);
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| s.feed(last);
+        return n + last.len * splat;
+    }
+
+    fn finish(s: *Summer) Migration.Checksum {
+        if (s.cr) s.h.update("\r");
+        return std.fmt.bytesToHex(s.h.finalResult(), .lower);
+    }
+};
+
+/// What a repeatable file's checksum is: of its text after the placeholders are replaced (Flyway's
+/// `SqlMigrationResolver.getChecksumForLoadableResource`), so another value makes it run again.
+pub fn repeatableChecksum(m: *const Migration, p: *const Placeholders) error{UnknownPlaceholder}!Migration.Checksum {
+    var sum: Summer = .init();
+    replacePlaceholders(&sum.w, body(m.sql), p.*, null) catch |e| switch (e) {
+        error.UnknownPlaceholder => return error.UnknownPlaceholder,
+        error.WriteFailed => unreachable, // the sum does not fail
+    };
+    return sum.finish();
+}
+
+const repeatable_prefix = "R__";
+/// The repeatable table is the history table's name and this.
+const repeatable_suffix = "_repeatable";
 
 const directive = "pgmigrate:";
 /// Of the history's `integer`.
@@ -199,12 +273,51 @@ pub fn list(comptime files: []const File) [files.len]Migration {
     const done = comptime blk: {
         @setEvalBranchQuota(1_000_000);
         var out: [files.len]Migration = undefined;
-        for (files, &out) |f, *m| m.* = Migration.parse(f) catch |e|
-            @compileError("pgmigrate: " ++ f.file ++ ": " ++ @errorName(e));
+        for (files, &out) |f, *m| {
+            m.* = Migration.parse(f) catch |e|
+                @compileError("pgmigrate: " ++ f.file ++ ": " ++ @errorName(e));
+            if (m.kind == .repeatable) @compileError("pgmigrate: " ++ f.file ++ ": a repeatable file goes through listRepeatable");
+        }
         check(&out) catch |e| @compileError("pgmigrate: " ++ @errorName(e));
         break :blk out;
     };
     return done;
+}
+
+/// Flyway's repeatable migrations, `R__<name>.sql`: a list for `Options.repeatable`, in the
+/// order of the names (they run in that order, after the versions), a wrong name, a
+/// directive it does not know or a name twice a compile error.
+pub fn listRepeatable(comptime files: []const File) [files.len]Migration {
+    const done = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        var out: [files.len]Migration = undefined;
+        for (files, &out) |f, *m| {
+            m.* = Migration.parse(f) catch |e|
+                @compileError("pgmigrate: " ++ f.file ++ ": " ++ @errorName(e));
+            if (m.kind != .repeatable) @compileError("pgmigrate: " ++ f.file ++ ": not a repeatable file (R__<name>.sql)");
+        }
+        // by name: the caller's order is no matter
+        for (1..out.len) |i| {
+            var j = i;
+            while (j > 0 and std.mem.order(u8, out[j - 1].name, out[j].name) == .gt) : (j -= 1) {
+                const t = out[j - 1];
+                out[j - 1] = out[j];
+                out[j] = t;
+            }
+        }
+        checkRepeatable(&out) catch |e| @compileError("pgmigrate: repeatable files: " ++ @errorName(e) ++ " (a name twice?)");
+        break :blk out;
+    };
+    return done;
+}
+
+/// What `listRepeatable` checks, for files read at run time: all `.repeatable`, valid names,
+/// strictly ascending (so no name twice); `NotConsecutive` otherwise.
+pub fn checkRepeatable(migrations: []const Migration) ListError!void {
+    for (migrations, 0..) |*m, i| {
+        if (m.kind != .repeatable or m.version != 0 or m.code != null or !validName(m.name)) return error.BadFileName;
+        if (i > 0 and std.mem.order(u8, migrations[i - 1].name, m.name) != .lt) return error.NotConsecutive;
+    }
 }
 
 /// What `list` checks, for files read at run time.
@@ -248,6 +361,12 @@ pub const Options = struct {
     /// text the server gets, before it runs. Empty (the default): the files go
     /// to the server byte for byte, `${` and all.
     placeholders: Placeholders = .{},
+    /// Flyway's repeatable migrations (`listRepeatable`): after the versions, each one whose
+    /// checksum (of its text after the placeholders) is not that of its latest run, in the
+    /// order of the names, in a transaction of its own with its row in the table
+    /// `<table>_repeatable` (made when the first one runs: the name of `table` is then at most
+    /// 52 bytes, `BadOption` otherwise). Not held back by `target`. `apply` returns the versions only.
+    repeatable: []const Migration = &.{},
 
     pub const Observer = struct {
         ctx: ?*anyopaque = null,
@@ -436,6 +555,9 @@ pub const Report = struct {
     /// The role owns the history table (by membership too), or, before there
     /// is one, may create tables in the schema.
     may_apply: bool = false,
+    /// How many of `Options.repeatable` would run (changed, or never run). Counted when `state` is
+    /// `current` or `pending`; `state` itself is about the versions.
+    repeatable_pending: u32 = 0,
 };
 
 /// Why a file failed, filled by `apply`.
@@ -448,6 +570,8 @@ pub const Fault = struct {
     message_len: u16 = 0,
     /// `error.CodeFailed`: the name of the error the code returned. Static text.
     code_error: ?[]const u8 = null,
+    /// The entry of the list that failed (a repeatable one has `version` 0).
+    migration: ?*const Migration = null,
 
     /// The server's message.
     pub fn message(f: *const Fault) []const u8 {
@@ -456,7 +580,7 @@ pub const Fault = struct {
 
     /// An unknown placeholder: the message is `prefix name suffix`, the sqlstate stays 00000.
     fn setPlaceholder(f: *Fault, m: *const Migration, p: Placeholders, name: []const u8) void {
-        f.* = .{ .version = m.version };
+        f.* = .{ .version = m.version, .migration = m };
         var w: std.Io.Writer = .fixed(&f.message_buf);
         w.writeAll(p.prefix[0..cut(p.prefix, w.buffer.len)]) catch {};
         w.writeAll(name[0..cut(name, w.buffer.len - w.end)]) catch {};
@@ -542,9 +666,17 @@ const Place = struct {
     /// Tables besides the history's.
     others: bool = false,
     may_apply: bool = false,
+    /// `"schema"."table_repeatable"` (empty when the table's name is too long for it), and whether it exists.
+    rbuf: [2 * (2 * max_name + 2) + 2 * repeatable_suffix.len + 1]u8 = undefined,
+    rlen: usize = 0,
+    has_rtable: bool = false,
 
     fn table(p: *const Place) []const u8 {
         return p.buf[0..p.len];
+    }
+
+    fn rtable(p: *const Place) []const u8 {
+        return p.rbuf[0..p.rlen];
     }
 };
 
@@ -562,6 +694,10 @@ fn checkOptions(o: *const Options) Error!void {
     if (p.values.len > 0) {
         for ([_][]const u8{ p.prefix, p.suffix }) |s| if (s.len == 0) return error.BadOption;
     }
+    if (o.repeatable.len > 0) {
+        if (o.table.len + repeatable_suffix.len > max_name) return error.BadOption;
+        try checkRepeatable(o.repeatable);
+    }
 }
 
 fn locate(c: *Conn, o: *const Options) Error!Place {
@@ -569,16 +705,23 @@ fn locate(c: *Conn, o: *const Options) Error!Place {
     const sql =
         \\SELECT n.nspname, h.oid IS NOT NULL,
         \\       EXISTS (SELECT FROM pg_class t WHERE t.relnamespace = n.oid AND t.relkind IN ('r', 'p', 'v', 'm')
-        \\                 AND t.relname <> $1
+        \\                 AND t.relname <> $1 AND t.relname <> $2
         \\                 AND NOT EXISTS (SELECT FROM pg_depend d
         \\                                 WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')),
         \\       CASE WHEN h.oid IS NULL THEN has_schema_privilege(n.oid, 'CREATE')
-        \\            ELSE pg_has_role(h.relowner, 'USAGE') END
+        \\            ELSE pg_has_role(h.relowner, 'USAGE') END,
+        \\       EXISTS (SELECT FROM pg_class r WHERE r.relnamespace = n.oid AND r.relname = $2 AND r.relkind IN ('r', 'p'))
         \\FROM pg_namespace n
         \\LEFT JOIN pg_class h ON h.relnamespace = n.oid AND h.relname = $1 AND h.relkind IN ('r', 'p')
         \\WHERE n.nspname = current_schema()
     ;
-    var rows = try c.query(sql, .{ .values = &.{o.table} });
+    // (the repeatable table's name, when the table's name leaves room for it)
+    var rname_buf: [max_name]u8 = undefined;
+    const rname: []const u8 = if (o.table.len + repeatable_suffix.len <= max_name)
+        std.mem.print(&rname_buf, "{s}" ++ repeatable_suffix, .{o.table}) catch unreachable
+    else
+        "";
+    var rows = try c.query(sql, .{ .values = &.{ o.table, rname } });
     defer rows.deinit();
     var p: Place = .{};
     var found = false;
@@ -592,6 +735,14 @@ fn locate(c: *Conn, o: *const Options) Error!Place {
         p.has_table = yes(r.get(1));
         p.others = yes(r.get(2));
         p.may_apply = yes(r.get(3));
+        p.has_rtable = yes(r.get(4));
+        if (rname.len > 0) {
+            var rw: std.Io.Writer = .fixed(&p.rbuf);
+            writeIdent(&rw, r.get(0) orelse "") catch return error.BadOption;
+            rw.writeByte('.') catch return error.BadOption;
+            writeIdent(&rw, rname) catch return error.BadOption;
+            p.rlen = rw.end;
+        }
     }
     return if (found) p else error.NoSchema;
 }
@@ -606,10 +757,11 @@ pub fn inspect(c: *Conn, migrations: []const Migration, o: Options) Error!Report
     try checkOptions(&o);
     try check(migrations);
     const p = try locate(c, &o);
-    return compare(c, migrations, &o, &p);
+    return compare(c, migrations, &o, &p, true);
 }
 
-fn compare(c: *Conn, migrations: []const Migration, o: *const Options, p: *const Place) Error!Report {
+/// `with_repeatable`: also count which of `Options.repeatable` would run.
+fn compare(c: *Conn, migrations: []const Migration, o: *const Options, p: *const Place, with_repeatable: bool) Error!Report {
     var r: Report = .{ .state = .current, .may_apply = p.may_apply };
     var newer: ?State = null;
     var differs: ?Difference = null;
@@ -651,7 +803,26 @@ fn compare(c: *Conn, migrations: []const Migration, o: *const Options, p: *const
     } else if (r.applied < goalOf(o, migrations.len)) {
         r.state = .{ .pending = @intCast(goalOf(o, migrations.len) - r.applied) };
     }
+    if (with_repeatable and (r.state == .current or r.state == .pending)) {
+        for (o.repeatable) |*m| {
+            if (try repeatableDue(c, o, p, m)) r.repeatable_pending += 1;
+        }
+    }
     return r;
+}
+
+/// Whether a repeatable file has to run: it never did, or its checksum is not that of its latest
+/// row (the greatest `id` of its name in this component).
+fn repeatableDue(c: *Conn, o: *const Options, p: *const Place, m: *const Migration) Error!bool {
+    const sum = try repeatableChecksum(m, &o.placeholders);
+    if (!p.has_rtable) return true;
+    var sql_buf: [600]u8 = undefined;
+    const sql = std.mem.print(&sql_buf, "SELECT checksum FROM {s} WHERE component = $1 AND name = $2 ORDER BY id DESC LIMIT 1", .{p.rtable()}) catch unreachable;
+    var rows = try c.query(sql, .{ .values = &.{ o.component, m.name } });
+    defer rows.deinit();
+    const row = (try rows.next()) orelse return true;
+    const last = row.get(0) orelse return error.BadHistory;
+    return !std.mem.eql(u8, last, &sum);
 }
 
 // ---- applying --------------------------------------------------------------
@@ -823,29 +994,48 @@ pub fn apply(c: *Conn, migrations: []const Migration, o: Options, fault: ?*Fault
     // who may not apply does not make the others wait
     if (!(try locate(c, &o)).may_apply) return error.NotOwner;
     try s.lock();
-    const p = try locate(c, &o); // (as another program left it)
-    const r = try compare(c, migrations, &o, &p);
+    var p = try locate(c, &o); // (as another program left it)
+    // every file that is to run has its placeholders before the first one runs
+    try checkPlaceholders(o.repeatable, &o.placeholders, fault);
+    const r = try compare(c, migrations, &o, &p, true);
     switch (r.state) {
-        .current => return 0,
+        .current, .pending => {},
         .newer => |n| return if (n.compatible) 0 else error.Newer,
         .unmanaged => return error.Unmanaged,
         .differs => return error.Differs,
-        .pending => {},
     }
+    if (r.state == .current and r.repeatable_pending == 0) return 0;
     if (!p.may_apply) return error.NotOwner;
     const goal = goalOf(&o, migrations.len);
-    // every file that is to run has its placeholders before the first one runs
-    try checkPlaceholders(migrations[r.applied..goal], &o.placeholders, fault);
-    try createHistory(c, &p);
-    for (migrations[r.applied..goal]) |*m| {
+    const versions = migrations[@min(r.applied, goal)..goal];
+    try checkPlaceholders(versions, &o.placeholders, fault);
+    if (versions.len > 0) try createHistory(c, &p);
+    if (r.repeatable_pending > 0) {
+        try createRepeatable(c, &p);
+        p.has_rtable = true;
+    }
+    const total = versions.len + r.repeatable_pending;
+    var done: usize = 0;
+    for (versions) |*m| {
         try tell(&o, .{ .applying = m });
         const millis = try run(&s, &p, m, fault);
+        done += 1;
         // (applied is applied: stopping here is stopping before the next)
         if (o.observer) |ob| if (!ob.func(ob.ctx, .{ .applied = .{ .migration = m, .millis = millis } })) {
-            if (m.version < goal) return error.Stopped;
+            if (done < total) return error.Stopped;
         };
     }
-    return @intCast(goal - r.applied);
+    if (r.repeatable_pending > 0) for (o.repeatable) |*m| {
+        // (one that was due when the versions began is due now: nothing but this run changes it)
+        if (!(try repeatableDue(c, &o, &p, m))) continue;
+        try tell(&o, .{ .applying = m });
+        const millis = try run(&s, &p, m, fault);
+        done += 1;
+        if (o.observer) |ob| if (!ob.func(ob.ctx, .{ .applied = .{ .migration = m, .millis = millis } })) {
+            if (done < total) return error.Stopped;
+        };
+    };
+    return @intCast(versions.len);
 }
 
 fn checkPlaceholders(migrations: []const Migration, p: *const Placeholders, fault: ?*Fault) Error!void {
@@ -874,6 +1064,35 @@ fn textOf(gpa: std.mem.Allocator, m: *const Migration, p: *const Placeholders, o
     };
     owned.* = try out.toOwnedSlice();
     return owned.*.?;
+}
+
+fn createRepeatable(c: *Conn, p: *const Place) Error!void {
+    if (p.has_rtable) return;
+    var buf: [1600]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    writeRepeatableTable(&w, p.rtable()) catch unreachable;
+    try script(c, w.buffered());
+}
+
+/// The table of the repeatable runs, under the lock of `historyLockKey` (as the history table is
+/// made): one row per run, never changed; the latest row of a (component, name) is its state.
+fn writeRepeatableTable(w: *std.Io.Writer, table: []const u8) std.Io.Writer.Error!void {
+    try w.print("SELECT pg_advisory_xact_lock({d});\n", .{historyLockKey()});
+    try w.print(
+        \\CREATE TABLE IF NOT EXISTS {s} (
+        \\    id          bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        \\    component   text        NOT NULL,
+        \\    name        text        NOT NULL,
+        \\    checksum    text        NOT NULL,
+        \\    applied_at  timestamptz NOT NULL DEFAULT now(),
+        \\    applied_by  text        NOT NULL DEFAULT current_user,
+        \\    app_version text,
+        \\    millis      integer,
+        \\    UNIQUE (component, name, id)
+        \\);
+        \\GRANT SELECT ON {s} TO PUBLIC;
+        \\
+    , .{ table, table });
 }
 
 fn createHistory(c: *Conn, p: *const Place) Error!void {
@@ -924,9 +1143,11 @@ fn run(s: *Session, p: *const Place, m: *const Migration, fault: ?*Fault) Error!
         return once(s, p, m, t0) catch |e| {
             var f: Fault = .{ .version = m.version };
             f.code_error = s.code_error;
+            f.migration = m;
             // the server's last error is that of this file only when the server refused it
             if (e == error.ServerError) {
                 f.set(m, c);
+                f.migration = m;
             }
             if (fault) |x| x.* = f;
             if (c.transactionStatus() != .idle) _ = c.exec("ROLLBACK", .{}) catch {};
@@ -967,7 +1188,12 @@ fn once(s: *Session, p: *const Place, m: *const Migration, t0: std.Io.Timestamp)
         _ = try c.exec(text, .{});
     }
     const millis: u32 = @intCast(std.math.clamp(t0.durationTo(std.Io.Clock.awake.now(c.io)).toMilliseconds(), 0, std.math.maxInt(i32)));
-    try record(c, p, s.o, m, millis);
+    if (m.kind == .repeatable) {
+        // (the text was replaced above: the same sum as the one that found it due)
+        try recordRepeatable(c, p, s.o, m, &(repeatableChecksum(m, &s.o.placeholders) catch return error.UnknownPlaceholder), millis);
+    } else {
+        try record(c, p, s.o, m, millis);
+    }
     if (m.transaction or m.code != null) _ = try c.exec("COMMIT", .{});
     return millis;
 }
@@ -988,6 +1214,13 @@ fn record(c: *Conn, p: *const Place, o: *const Options, m: *const Migration, mil
     } });
 }
 
+fn recordRepeatable(c: *Conn, p: *const Place, o: *const Options, m: *const Migration, sum: *const Migration.Checksum, millis: u32) Error!void {
+    var sql_buf: [600]u8 = undefined;
+    const sql = std.mem.print(&sql_buf, "INSERT INTO {s} (component, name, checksum, app_version, millis) VALUES ($1, $2, $3, $4, $5)", .{p.rtable()}) catch unreachable;
+    var mb: [12]u8 = undefined;
+    _ = try c.exec(sql, .{ .values = &.{ o.component, m.name, sum, o.app_version, std.mem.print(&mb, "{d}", .{millis}) catch unreachable } });
+}
+
 /// Says that a database which has tables and no history is at `version`:
 /// the versions up to it are written into the history, not run. An
 /// administrator's decision, never made by itself.
@@ -1000,7 +1233,7 @@ pub fn baseline(c: *Conn, migrations: []const Migration, version: u32, o: Option
     if (!(try locate(c, &o)).may_apply) return error.NotOwner;
     try s.lock();
     const p = try locate(c, &o);
-    if ((try compare(c, migrations, &o, &p)).applied != 0) return error.Managed;
+    if ((try compare(c, migrations, &o, &p, false)).applied != 0) return error.Managed;
     _ = try c.exec("BEGIN", .{});
     errdefer _ = c.exec("ROLLBACK", .{}) catch {};
     try createHistory(c, &p);
@@ -1026,6 +1259,8 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
     try check(migrations);
     if (applied > migrations.len) return error.NotConsecutive;
     for (migrations[applied..]) |*m| if (m.code != null) return error.CodeMigration;
+    checkRepeatable(o.repeatable) catch |e| return e;
+    if (o.repeatable.len > 0 and o.table.len + repeatable_suffix.len > max_name) return error.BadOption;
     if (o.app_version) |v| if (std.mem.findScalar(u8, v, 0) != null) return error.BadOption;
     var tbuf: [2 * max_name + 2]u8 = undefined;
     var tw: std.Io.Writer = .fixed(&tbuf);
@@ -1033,6 +1268,15 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
     const table = tw.buffered();
     try w.writeAll("\\set ON_ERROR_STOP on\nSET lock_timeout = '5s';\nBEGIN;\n");
     try writeHistory(w, table);
+    var rbuf: [2 * (max_name + repeatable_suffix.len) + 2]u8 = undefined;
+    var rtable: []const u8 = "";
+    if (o.repeatable.len > 0) {
+        var rw: std.Io.Writer = .fixed(&rbuf);
+        var rn: [max_name]u8 = undefined;
+        writeIdent(&rw, std.mem.print(&rn, "{s}" ++ repeatable_suffix, .{o.table}) catch unreachable) catch return error.BadOption;
+        rtable = rw.buffered();
+        try writeRepeatableTable(w, rtable);
+    }
     try w.writeAll("COMMIT;\n");
     for (migrations[applied..]) |*m| {
         try w.print("\n-- {d:0>4}_{s}\n", .{ m.version, m.name });
@@ -1049,6 +1293,24 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
         if (o.app_version) |v| try writeLiteral(w, v) else try w.writeAll("NULL");
         try w.writeAll(");\n");
         if (m.transaction) try w.writeAll("COMMIT;\n");
+    }
+    for (o.repeatable) |*m| {
+        // psql decides: the run of a repeatable file is skipped when its latest row has its checksum
+        const sum = repeatableChecksum(m, &o.placeholders) catch return error.UnknownPlaceholder;
+        try w.print("\n-- R__{s}\n", .{m.name});
+        try w.print("SELECT coalesce((SELECT checksum FROM {s} WHERE component = ", .{rtable});
+        try writeLiteral(w, o.component);
+        try w.print(" AND name = '{s}' ORDER BY id DESC LIMIT 1), '') <> '{s}' AS pgmigrate_run \\gset\n\\if :pgmigrate_run\n", .{ m.name, sum });
+        if (m.transaction) try w.writeAll("BEGIN;\n");
+        try replacePlaceholders(w, body(m.sql), o.placeholders, null);
+        try w.writeAll("\n;\n");
+        try w.print("INSERT INTO {s} (component, name, checksum, app_version) VALUES (", .{rtable});
+        try writeLiteral(w, o.component);
+        try w.print(", '{s}', '{s}', ", .{ m.name, sum });
+        if (o.app_version) |v| try writeLiteral(w, v) else try w.writeAll("NULL");
+        try w.writeAll(");\n");
+        if (m.transaction) try w.writeAll("COMMIT;\n");
+        try w.writeAll("\\endif\n");
     }
 }
 
