@@ -19,6 +19,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   tree these four functions have two arguments, the second a `text[]`; `jsonb.textArray` is gone.
   Refused as `Unsupported`, never answered differently: see SPEC, Backlog G7. 16,385 vectors (PostgreSQL 17.12) with eight
   array columns.
+- **2026-12-22** — **Fix (wrong answer):** a minus before a cast of a number was taken into the number before the cast:
+  `-9223372036854775808::numeric` became a `bigint` and `-2147483648::bigint` an `integer`. So
+  `-9223372036854775808::numeric / 1000000000000` divided as integers (-9223372; the server says -9223372.036854775808)
+  and `-2147483648::bigint - 1` was `OutOfRange`. The cast is computed first now, the sign after it, as on the server.
 - **2026-12-22** — **Fix (which error):** a `jsonb` text with a number past `numeric` followed by something that is no
   token (`[1e99999999999 x]`) is `InvalidText` (22P02), as on the server, which reads the next token before
   `numeric_in` sees the number; it was `OutOfRange` (or `Unsupported` for an exponent past 1000). Valid texts are

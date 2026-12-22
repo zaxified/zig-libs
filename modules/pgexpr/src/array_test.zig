@@ -129,6 +129,16 @@ test "types that do not go together" {
     }
 }
 
+test "a sign before a cast is not the literal's" {
+    try expect("-2147483649", "-2147483648::bigint - 1");
+    try expect("-9223372036854775809", "-9223372036854775808::numeric - 1");
+    try expect("-9223372.036854775808", "-9223372036854775808::numeric / 1000000000000");
+    try testing.expectError(error.TypeMismatch, root.compile(testing.allocator, "ia @> ARRAY[-2147483648::bigint]", &cols, null));
+    try expect("f", "la @> ARRAY[-2147483648::bigint]");
+    // parentheses alone leave it one
+    try expectFail(error.OutOfRange, "-(2147483648) - 1");
+}
+
 test "errors while computing, by name" {
     try expectFail(error.InvalidText, "('{1' || '')::int[]");
     try expectFail(error.InvalidText, "('{x}' || '')::int[]");

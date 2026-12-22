@@ -1462,6 +1462,8 @@ pub const Parser = struct {
 
     fn castNode(p: *Parser, n: *const Node, ty: TypeName) Error!*const Node {
         const to = ty.type;
+        // a sign before the cast is not the literal's: `-2147483648::bigint` is a bigint
+        p.last_number = null;
         if (n.op == .array and to.isArray()) if (p.last_array) |l| if (l.node == n) {
             // the server casts the elements as they were written
             if (hasArray(l.items)) return p.fail(error.Unsupported, "an array of arrays");
