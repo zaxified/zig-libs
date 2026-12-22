@@ -6,9 +6,9 @@
 
 **Scope:** core — fontTools 4.61.1 `subset` (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (496/510, 14 eq) · src 39908f58cb8aa915
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (764/791, 27 eq) · src ab4082d48dfd98c1
 
-**Hardening:** fuzz 2026-12-22 (280,000-run driver verdict clean, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; earlier the same day 600,000 runs clean before WOFF) · ct n/a — a font is public
+**Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public
 
 **Performance:** not measured
 
@@ -309,12 +309,29 @@ Regular face 0 (CFF; a text of Czech, Greek, Cyrillic, "fi ffl AVATAR 1/2", CJK 
 and Arabic): closure and all three tables equal on every font, OTS 9.2.0 accepts every web font
 and its WOFF 2.0 and WOFF 1.0. The run found one defect before it passed (a range coverage's
 binary search read the wrong field; the fixture's coverages were all lists), now a unit test.
-Twenty small GSUBs built by the test (`buildGsub`; `tools/make_layout_fixture.py` builds the same
+Twenty-one small GSUBs built by the test (`buildGsub`; `tools/make_layout_fixture.py` builds the same
 bytes and writes `layout_synthetic.txt`) carry fontTools' closure for one branch each: class 0 of
 a context (a glyph no class lists, every glyph classed, an explicit class-0 range), a lookup that
 calls itself, a nested context met only after the set grew, nested lookups at their place and
 everywhere after one that changes the length, counts that disagree, records past the input; ours
 must be equal (or refuse where fontTools fails), and so must the closure of our subset.
+The run was repeated on the final code (a coverage and its array disagreeing, and records past
+their input, refused): closure and tables still equal everywhere, OTS accepting every file.
+Sizes of the tables written (ours / fontTools'), web fonts of the same text:
+
+| Font | GSUB | GPOS | GDEF |
+|---|---|---|---|
+| fixture | 610 / 512 | 918 / 744 | 126 / 116 |
+| DejaVu Sans | 538 / 476 | 950 / 988 | 40 / 100 |
+| Noto Sans | 696 / 440 | 1 362 / 1 372 | 134 / 122 |
+| Liberation Sans | 92 / 72 | 338 / 314 | 22 / 70 |
+| Inter (CFF) | 5 162 / 1 992 | 3 920 / 3 830 | 88 / 64 |
+| Noto Sans Arabic | 302 / 250 | 32 / 32 | 66 / 84 |
+| Noto Sans CJK face 0 | 1 716 / 976 | 2 414 / 2 306 | — |
+
+The dumps are equal line for line, so the sizes differ only in how the same data is encoded:
+ours is larger where fontTools shares equal subtables (Backlog); where ours is smaller (three
+GDEFs) the cause was not looked into.
 Not checked: shaping with HarfBuzz (`hb-shape`/uharfbuzz not installed here; Backlog).
 
 Checked once by hand, 2026-12-19: subsets of 60 Czech and typographic characters from Inter,
@@ -352,7 +369,7 @@ Layout (`src/layout.zig`, `src/layout_test.zig`): the eight golden requests (clo
 GPOS, GDEF equal to fontTools'), a subset of a whole layout subset the same file, a coverage's
 index of lists and ranges, `layout = false` and PDF subsets without layout tables or closure
 glyphs, a damaged GSUB, GPOS or GDEF refusing only the web font, every allocation failing;
-the twenty synthetic GSUBs against fontTools' closure; every subtable the default features reach
+the twenty-one synthetic GSUBs against fontTools' closure; every subtable the default features reach
 damaged three ways (format, coverage order, a glyph past the font); a table of damaged subtables
 and headers, one row each (class definitions, mark glyph sets, devices, value formats, classes past
 their counts, empty contexts and ligatures, extensions, required and listed features, lookups past
@@ -394,6 +411,24 @@ going back or past `glyf`, instructions or a component past the glyph) and short
 exactly 131 070 bytes. Equivalent: the 10-byte minimum of a glyph (every path reads a
 bounds-checked field at offset 10 or later before it slices the box).
 
+**Mutation 2026-12-22, layout (delta: `src/layout.zig` whole — every `if` turned false, the
+bound of every other comparison moved by one — and `root.zig`'s layout path: the closure, the
+glyph map, the tables added, the web switch; 268/281, 13 equivalent).** The first set (288, on
+the code before the last tests) left 126 alive after one run; the tests they asked for are the
+sweep of every subtable a default feature reaches (format, coverage order, a glyph past the
+font), the step budget and the nesting depth, the Extension rewrite, `halt`, alternates kept in
+part, marks on ligatures and marks without hinting. Set against fontTools, seven of the
+crafted cases showed counts and records that fontTools refuses and we had tolerated; they are
+refused now (Design decisions, Damage). The set made again on that code (281) left 34 alive;
+the twenty-one synthetic GSUBs and the table of damaged and odd rows (words of the written
+table checked) killed 21. Equivalent: a 32-bit offset over 4 GiB; the buffer shrunk when a
+writer kept nothing (every writer returns false before its first write); bounds of feature
+and lookup indices that come from enumeration or were refused at read (four); duplicates
+uniq would remove (repeated work toward the same fixed point); the closure's index guard
+behind its callers' (two); a `.one` glyph past the set (it was found in the set); the `.one`
+branch of `classMembers`, which no caller takes (two); the mark-set flag cleared when the
+reader already left it clear.
+
 ## What is deliberately not done
 
 - **Type 1, bitmap fonts:** no document writer needs them from here. (WOFF and WOFF 2.0 were
@@ -434,6 +469,10 @@ None.
     serves a web page. Effort S; oracle the same, with fontTools' options.
   - **Variation data in layout tables** (`FeatureVariations`, `VariationIndex` devices, GDEF's
     variation store): needed only with variable fonts (Backlog item above). Effort M.
+  - **Equal subtables written once** (fontTools' packer shares every equal object: coverages,
+    class definitions, rule sets, anchors): the tree layout writes each where it is named, so
+    our GSUB was up to 2.6 times fontTools' (Inter, 5 162 B against 1 992 B; Anchoring) and
+    GPOS up to 1.2 times. Same glyphs and rules, only bytes. Effort M; oracle the same run.
   - **A shaping check** (hb-shape or uharfbuzz over the source and the subset: the same glyphs
     and positions for the kept text): not installed here; the structural comparison with
     fontTools stands in for it. Effort S.
