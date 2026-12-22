@@ -484,7 +484,18 @@ final_rc=$rc
 stderr_on_success=""
 if [[ "$mode" == lane && "$rc" == 0 ]]; then
     # zig-fast's report has no summary tree; its closing lines start like this.
-    stderr_on_success=$(awk '/^(Build Summary:|PASS: |NO TEST RAN: |WARNING: 0 tests matched|note: [0-9]+ of [0-9]+ passing test runs)/ { exit } { print }' "$log" 2>/dev/null | head -n 20)
+    # A run with a `<X>_FUZZ*` variable set drives the deterministic fuzz
+    # harness (modules/testkit/src/fuzz_driver.zig), which narrates on stderr
+    # because stdout is the test runner's protocol channel. Its progress and
+    # verdict-OK lines are dropped here. A FAIL/HANG/panic ends in a non-zero
+    # exit (rc != 0 never reaches this block) and any OTHER stray print is
+    # still reported.
+    fuzz_env=0
+    [[ -n "$(compgen -e | grep -E '^[A-Z0-9_]+_FUZZ[A-Z_]*$')" ]] && fuzz_env=1
+    stderr_on_success=$(awk -v fz="$fuzz_env" '
+        /^(Build Summary:|PASS: |NO TEST RAN: |WARNING: 0 tests matched|note: [0-9]+ of [0-9]+ passing test runs)/ { exit }
+        fz == 1 && /^(runs [^ ]+ [0-9]+ of [0-9]+ \(|DONE [^ ]+ runs=[0-9]+ in |REACH [^ ]+ [^ ]+=[0-9]+$|REPLAY [^ ]+ ok|SHRINK [^ ]+ seed=[0-9]+ passes: nothing|test-[^ ]+$|\+- run test [^ ]+ stderr$|failed command: |$)/ { next }
+        { print }' "$log" 2>/dev/null | head -n 20)
     [[ -n "$stderr_on_success" ]] && final_rc=1
 fi
 # ⛔ A TEST FILE NOBODY REFERENCES PASSES HERE AND FAILS THE FULL LANE (2026-12-13).
