@@ -32,7 +32,7 @@ fn Wrappers(comptime S: type) type {
         var kp_out: S.KeyPair = undefined;
         var kp: S.KeyPair = undefined;
         noinline fn prove(out: *vrf.Proof, pair: *const S.KeyPair, a: []const u8) void {
-            out.* = pair.prove(a);
+            out.* = pair.prove(a) catch unreachable; // `init` accepted the key
         }
     };
 }
@@ -67,7 +67,7 @@ fn probeSuite(comptime S: type, comptime name: []const u8) !void {
         try h.mulInto(&kh, &k_be, .big);
         const kb_s = kb.toCompressedSec1();
         const kh_s = kh.toCompressedSec1();
-        const pi = Wr.kp.prove(alpha);
+        const pi = try Wr.kp.prove(alpha);
         const s = try p256.Scalar.fromBytes(pi[vrf.pt_len + vrf.c_len ..].*, .big);
         const cx = s.sub(k);
         const cx_be = cx.toBytes(.big);

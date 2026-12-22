@@ -11,6 +11,11 @@
 //! these flat buffers via the `raw`/`poly*` functions here; the
 //! scaffold's `Complex`/`FftPoly` `fft`/`ifft` entry points are thin
 //! adapters over `fftRaw`/`ifftRaw` kept for API shape.
+//!
+//! Precondition of every flat-buffer function here: `1 <= logn <= 10` (the
+//! twiddle table ends there) and buffers of at least `1 << logn` values,
+//! `1 << (logn - 1)` for the halves of split and merge. The `f64` values are
+//! free: the `fpr` layer is defined on every bit pattern.
 
 const std = @import("std");
 const fpr = @import("fpr.zig");

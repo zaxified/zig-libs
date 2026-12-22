@@ -52,7 +52,7 @@ const ecvrf = @import("ecvrf");
 // Key generation: SK is a 32-byte seed (any 32 random bytes — same
 // shape as an Ed25519 seed, RFC 8032 §5.1.5).
 var sk: ecvrf.SecretKey = undefined;
-io.random(&sk);
+try io.randomSecure(&sk); // not io.random: it falls back to a weak seed without an error
 const pk = ecvrf.publicKey(&sk);
 
 // Prove: only the secret-key holder can do this.
@@ -103,7 +103,7 @@ compressed 33-byte keys, 81-byte proofs, 32-byte outputs):
 const S = ecvrf.p256_sha256_sswu; // or p256_sha256_tai
 var kp: S.KeyPair = undefined;
 try S.KeyPair.init(&kp, &sk); // sk: [32]u8 big-endian in [1, q-1]; wipe kp when done
-const pi = kp.prove(alpha);
+const pi = try kp.prove(alpha); // fails only for a hand-filled kp whose sk is out of range
 const beta = try S.verify(&kp.pk, alpha, &pi);
 ```
 

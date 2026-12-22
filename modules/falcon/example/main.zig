@@ -55,6 +55,8 @@ pub fn main() !void {
             std.debug.print("keygen drew a non-invertible basis, retry\n", .{});
             return;
         },
+        // The entropy source is stuck. Do not retry: fix the source.
+        error.EntropyFailure => return err,
     };
 
     // What goes into ROM: header byte + 14-bit-packed h. Fixed size, so a

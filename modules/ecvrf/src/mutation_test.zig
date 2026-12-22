@@ -29,7 +29,7 @@ test "mutation 2026-11-25: P-256 proofToHash refuses a proof whose Gamma is not 
     sk[0] = 0x11;
     var kp: S.KeyPair = undefined;
     try S.KeyPair.init(&kp, &sk);
-    var pi = kp.prove("alpha");
+    var pi = try kp.prove("alpha");
     _ = try S.proofToHash(&pi);
     pi[0] = 0x05; // not a SEC1 prefix
     try testing.expectError(error.InvalidProof, S.proofToHash(&pi));

@@ -33,10 +33,21 @@ pub fn Keygen(comptime Ring: type) type {
         /// spec-fixed `fg_bits`/`big_f_bits` widths).
         pub const secret_key_encoded_length = 1 + 2 * fg_len + big_f_len;
 
+        pub const KeygenError = error{
+            /// The generated `f` is not invertible mod q (`ntru` already
+            /// refuses such a candidate; a second check).
+            NotInvertible,
+            /// `rng` repeats itself: the acceptance loop ran out of
+            /// candidates (`ntru.Ntru(Ring).generate`).
+            EntropyFailure,
+        };
+
         /// A freshly generated Falcon signing key: the full NTRU basis
         /// (f, g, F, G) plus its precomputed ffSampling tree. `G` and the
         /// tree are never part of the wire secret-key encoding (see
         /// `toSecretKeyBytes`) — they are only held here, for signing.
+        /// Filled by `generate`; the fields are not checked again, so a key
+        /// written by hand must satisfy `ffsampling.Tree`'s precondition.
         pub const SigningKey = struct {
             f: [Ring.n]i8,
             g: [Ring.n]i8,
@@ -104,23 +115,20 @@ pub fn Keygen(comptime Ring: type) type {
         /// the repo-wide idiom, see e.g. `modules/ssh`'s `fillRandom`),
         /// or `sign.ShakePrng` seeded from a KAT `seed` for
         /// deterministic/reproducible generation (see `sign.zig`).
-        /// Errors only if the generated `f` is non-invertible mod q —
-        /// `ntru.generate`'s own acceptance loop already rules that out
-        /// before returning, so this is a belt-and-suspenders check
-        /// mirroring `root.zig`'s existing `SecretKey.publicKey`.
+        /// Errors: see `KeygenError`.
         ///
         /// The key goes into the caller's `sk` (zeroed on error), the public
         /// polynomial into `h`. The generation runs one frame down and the
         /// stack it dirtied is zeroed (`burn.zig`).
-        pub fn generate(rng: std.Random, sk: *SigningKey, h: *Ring.Poly) error{NotInvertible}!void {
-            return burn.run(burn.by(Ring.logn, burn.keygen_burn), error{NotInvertible}!void, generateBody, .{ rng, sk, h });
+        pub fn generate(rng: std.Random, sk: *SigningKey, h: *Ring.Poly) KeygenError!void {
+            return burn.run(burn.by(Ring.logn, burn.keygen_burn), KeygenError!void, generateBody, .{ rng, sk, h });
         }
 
-        fn generateBody(rng: std.Random, sk: *SigningKey, h: *Ring.Poly) error{NotInvertible}!void {
+        fn generateBody(rng: std.Random, sk: *SigningKey, h: *Ring.Poly) KeygenError!void {
             errdefer sk.secureZero();
             var basis: N.Basis = undefined;
             defer std.crypto.secureZero(u8, std.mem.asBytes(&basis));
-            N.generate(rng, &basis); // NTRUGen + NTRUSolve (ntru.zig)
+            try N.generate(rng, &basis); // NTRUGen + NTRUSolve (ntru.zig)
             h.* = try Ring.computePublic(&basis.f, &basis.g); // REUSED, already KAT-verified
             sk.f = basis.f;
             sk.g = basis.g;

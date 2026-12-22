@@ -47,6 +47,10 @@ fn powq(base: u32, exp: u32) u32 {
 
 /// Ring/NTT operations over Z_q[x]/(x^n + 1), n = 2^logn. Instantiated for
 /// logn = 9 (Falcon-512) and logn = 10 (Falcon-1024) below.
+///
+/// Every `Poly` passed in must be reduced, coefficients in [0, q): the
+/// decoders and `fromSmall` return nothing else, and the transforms do not
+/// check it (a larger value is illegal behaviour in their arithmetic).
 pub fn Ring(comptime logn_: u5) type {
     return struct {
         const Self = @This();

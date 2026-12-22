@@ -27,6 +27,13 @@ const gaussian = @import("gaussian.zig");
 /// The secret NTRU basis, carried from keygen to signing. (Named `Tree`
 /// for API compatibility with the scaffold; it is the basis, not a
 /// precomputed tree — see the module doc comment.)
+///
+/// The basis must be one key generation accepts: `f*G - g*F = q` and both
+/// Gram-Schmidt norms within `1.17 * sqrt(q)`. Nothing here checks a basis
+/// written into the fields by hand; with a wrong one the sampler leaves
+/// `gaussian.samplerZ`'s precondition (illegal behaviour, or a call that does
+/// not return). The all-zero basis of a wiped key is the exception: its
+/// draws stay near 0 and end, and every candidate fails the norm bound.
 pub fn Tree(comptime Ring: type) type {
     return struct {
         f: [Ring.n]i8 = undefined,
@@ -297,7 +304,8 @@ pub fn treeSize(logn: u5) usize {
 
 /// The expanded signing key: `B = [[g, −f], [G, −F]]` in FFT form and the
 /// normalized ffLDL tree of its Gram matrix (leaves hold
-/// `sqrt(d)·(1/σ)`, as `ffSamplingDyntree` computes them).
+/// `sqrt(d)·(1/σ)`, as `ffSamplingDyntree` computes them). Filled by
+/// `expand` only: the same unchecked precondition as `Tree`.
 pub fn Expanded(comptime Ring: type) type {
     return struct {
         b00: [Ring.n]f64,
