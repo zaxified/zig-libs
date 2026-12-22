@@ -138,7 +138,8 @@ pub const Writer = struct {
     }
 
     fn ensure(self: *const Writer, n: usize) Error!void {
-        if (self.pos + n > self.buf.len) return error.BufferTooShort;
+        // `pos` is a public field: past the end it is a refusal, not a wrap.
+        if (self.pos > self.buf.len or n > self.buf.len - self.pos) return error.BufferTooShort;
     }
 
     /// Fixed-width big-endian integers (RFC 8446 §3's `uintN`, unchanged
@@ -202,7 +203,7 @@ pub const Writer = struct {
     /// length is `len("MLS 1.0 ") + len(Label)`, not two nested vectors).
     pub fn writeVectorConcat(self: *Writer, parts: []const []const u8) Error!void {
         var total: usize = 0;
-        for (parts) |p| total += p.len;
+        for (parts) |p| total +|= p.len;
         if (total > varint.max_value) return error.VectorTooLong;
         try self.writeVarint(total);
         for (parts) |p| try self.writeBytes(p);
@@ -237,7 +238,7 @@ pub const Writer = struct {
 
     /// The written prefix of `buf` so far.
     pub fn finish(self: *const Writer) []u8 {
-        return self.buf[0..self.pos];
+        return self.buf[0..@min(self.pos, self.buf.len)];
     }
 };
 
@@ -252,7 +253,7 @@ pub const Reader = struct {
     }
 
     fn take(self: *Reader, n: usize) Error![]const u8 {
-        if (self.pos + n > self.buf.len) return error.BufferTooShort;
+        if (self.pos > self.buf.len or n > self.buf.len - self.pos) return error.BufferTooShort;
         const s = self.buf[self.pos..][0..n];
         self.pos += n;
         return s;
@@ -321,8 +322,8 @@ pub const Reader = struct {
     /// NON-EXHAUSTIVE enum (a trailing `_,` variant, the convention this
     /// whole repo's wire-format enums already follow — `dtls.messages
     /// .HandshakeType`, `hpke.suite.KemId`, …) so an unrecognized tag
-    /// value from hostile input decodes to the catch-all variant instead
-    /// of making `@enumFromInt` reachable-UB on an exhaustive enum.
+    /// value from hostile input decodes to the catch-all variant. For an
+    /// EXHAUSTIVE enum an unnamed tag is `error.Malformed`.
     pub fn readEnum(self: *Reader, comptime E: type) Error!E {
         const tag_bits = @bitSizeOf(@typeInfo(E).@"enum".tag_type);
         const raw: @typeInfo(E).@"enum".tag_type = switch (tag_bits) {
@@ -331,11 +332,11 @@ pub const Reader = struct {
             32 => try self.readU32(),
             else => @compileError("mls.codec.readEnum: unsupported enum tag width (need u8/u16/u32)"),
         };
-        return @fromBackingInt(@intCast(raw));
+        return std.enums.fromInt(E, raw) orelse error.Malformed;
     }
 
     pub fn remaining(self: *const Reader) []const u8 {
-        return self.buf[self.pos..];
+        return self.buf[@min(self.pos, self.buf.len)..];
     }
 
     pub fn atEnd(self: *const Reader) bool {
@@ -496,4 +497,27 @@ test "Writer/Reader: enum round trip, unknown tag decodes to the non-exhaustive 
     try testing.expectEqual(TestEnum.b, try r.readEnum(TestEnum));
     const unknown = try r.readEnum(TestEnum);
     try testing.expectEqual(@as(u8, 0xff), @backingInt(unknown));
+}
+
+test "no-panic sweep: a hand-built cursor past the buffer is refused, and an exhaustive enum's unknown tag is Malformed" {
+    var buf = [_]u8{ 1, 2, 3 };
+    for ([_]usize{ 4, std.math.maxInt(usize) }) |pos| {
+        var r: Reader = .{ .buf = &buf, .pos = pos };
+        try testing.expectError(error.BufferTooShort, r.readU8());
+        try testing.expectError(error.BufferTooShort, r.readBytes(2));
+        try testing.expectError(error.BufferTooShort, r.readVector());
+        try testing.expectEqual(@as(usize, 0), r.remaining().len);
+        var w: Writer = .{ .buf = &buf, .pos = pos };
+        try testing.expectError(error.BufferTooShort, w.writeU16(7));
+        try testing.expectEqualSlices(u8, &buf, w.finish());
+    }
+    var ok: Reader = .init(&buf);
+    try testing.expectError(error.BufferTooShort, ok.readBytes(std.math.maxInt(usize)));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, try ok.readBytes(3));
+
+    const Closed = enum(u8) { a = 1, b = 2 };
+    var e: Reader = .init(&buf);
+    try testing.expectEqual(Closed.a, try e.readEnum(Closed));
+    try testing.expectEqual(Closed.b, try e.readEnum(Closed));
+    try testing.expectError(error.Malformed, e.readEnum(Closed));
 }

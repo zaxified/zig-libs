@@ -378,3 +378,23 @@ test "Commit: by-value and by-reference entries coexist in one proposals vector"
     try testing.expectEqual(@as(u32, 1), back.proposals[0].proposal.remove);
     try testing.expectEqualSlices(u8, &refbytes, back.proposals[1].reference);
 }
+
+test "no-panic sweep: a Commit whose later proposal is malformed frees the earlier ones" {
+    // A GroupContextExtensions proposal owns its extension list.
+    const good: Commit = .{ .proposals = &.{
+        .{ .proposal = .{ .group_context_extensions = &.{.{ .extension_type = 0xff01, .extension_data = "x" }} } },
+        .{ .proposal = .{ .remove = 1 } },
+    } };
+    const bytes = try good.encodeAlloc(testing.allocator);
+    defer testing.allocator.free(bytes);
+    {
+        var r = codec.Reader.init(bytes);
+        const back = try Commit.decode(testing.allocator, &r);
+        back.deinit(testing.allocator);
+    }
+    // The Remove's §17.4 type (the two octets before its index and the path
+    // octet) becomes one nobody assigned.
+    bytes[bytes.len - 7] = 0x7f;
+    var r = codec.Reader.init(bytes);
+    try testing.expectError(error.Malformed, Commit.decode(testing.allocator, &r));
+}

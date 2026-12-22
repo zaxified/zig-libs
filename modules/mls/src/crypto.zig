@@ -60,7 +60,8 @@ const label_scratch_len: usize = 512;
 pub const Error = error{
     /// The assembled label-framing buffer (`KDFLabel`/`SignContent`/
     /// `EncryptContext`) didn't fit `label_scratch_len` bytes — see the
-    /// module doc comment's scratch-buffer note.
+    /// module doc comment's scratch-buffer note — or more output was asked
+    /// for than `KDF.Expand` can give (`255 * KDF.Nh` bytes, RFC 5869 §2.3).
     LabelTooLong,
     /// `RefHash`'s `label`/`value` byte length exceeds
     /// `codec.varint.max_value` (2^30 - 1) and cannot be varint-length-
@@ -172,6 +173,7 @@ fn expandScratchBody(
     out: []u8,
     scratch: []u8,
 ) Error!void {
+    if (out.len > 255 * S.Nh) return error.LabelTooLong;
     const length = std.math.cast(u16, out.len) orelse return error.LabelTooLong;
     const info = encodeKdfLabel(scratch, length, label, context) catch return error.LabelTooLong;
     S.Hkdf.expand(out, info, secret.*);
@@ -563,4 +565,13 @@ test "EncryptWithLabel/DecryptWithLabel: round trip, and a mismatched label fail
     try testing.expectEqualSlices(u8, pt, &out);
 
     try testing.expectError(error.DecryptionFailed, DecryptWithLabel(TestSuite, enc, &kp, "WRONG label", "some context", &ct, &out));
+}
+
+test "no-panic sweep: an ExpandWithLabel output longer than 255 * Nh is refused, not asserted" {
+    const S = TestSuite;
+    const secret: [S.Nh]u8 = @splat(7);
+    var buf: [255 * S.Nh + 1]u8 = undefined;
+    try ExpandWithLabel(S, &secret, "x", "", buf[0 .. 255 * S.Nh]);
+    try testing.expectError(error.LabelTooLong, ExpandWithLabel(S, &secret, "x", "", &buf));
+    try testing.expectError(error.LabelTooLong, DeriveTreeSecret(S, &secret, "x", 1, &buf));
 }
