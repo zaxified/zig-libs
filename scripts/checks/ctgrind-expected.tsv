@@ -2788,9 +2788,9 @@ olm	ReleaseFast	import	1	26	e958555f31383114	0f077aff30bc5272
 # stored signed-prekey signature (wNAF digits, table loads, small-order test, verdict) 30, plus std
 # curve25519.zig:119 (fromEdwards25519 of the public key just derived, x3dh.zig:672) 1: public keys and signatures,
 # tainted only because the harness derives them from the tainted seed.
-omemo	ReleaseFast	session	1	41	69e51953e4fba015	d43a69b6d8879432
-omemo	ReleaseFast	device	1	11	69e51953e4fba015	c1951299a7d78e2d
-omemo	ReleaseFast	codec	1	43	69e51953e4fba015	dd265277c8522b86
+omemo	ReleaseFast	session	1	41	d4aef1626785d5f3	d43a69b6d8879432
+omemo	ReleaseFast	device	1	11	d4aef1626785d5f3	c1951299a7d78e2d
+omemo	ReleaseFast	codec	1	43	d4aef1626785d5f3	dd265277c8522b86
 # olm, omemo — portable lane (CTGRIND_CPU=x86_64, 2026-12-06). Attributed context by context against the native
 # --stacks run of the same rows (legend above); nothing is a branch of these modules' own on a key:
 #   A1  std soft AES (no AES-NI): `Use of uninitialised value` loads at a tainted index in std's soft.zig, reached
@@ -2846,9 +2846,9 @@ olm	ReleaseFast	import	1	29	e958555f31383114	0f077aff30bc5272	cpu=x86_64
 # codec 45 = the std Ed25519/X25519 internals over PUBLIC points only, as native 43 + 2: verifyTailStd through ct25519
 # verifyEd25519Dalek (Edwards25519.add / mulDoubleBasePublic / slide / fromBytes, ct25519 root.zig:1904-1939) 34, Device
 # keygen / x3dh Identity.fromSeedBody + verifyPreKey conversions, ladder x5 (device.zig:477/530, x3dh.zig:343, ratchet.zig:1309).
-omemo	ReleaseFast	session	1	41	69e51953e4fba015	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
-omemo	ReleaseFast	device	1	14	69e51953e4fba015	c1951299a7d78e2d	cpu=x86_64
-omemo	ReleaseFast	codec	1	45	69e51953e4fba015	dd265277c8522b86	cpu=x86_64
+omemo	ReleaseFast	session	1	41	d4aef1626785d5f3	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
+omemo	ReleaseFast	device	1	14	d4aef1626785d5f3	c1951299a7d78e2d	cpu=x86_64
+omemo	ReleaseFast	codec	1	45	d4aef1626785d5f3	dd265277c8522b86	cpu=x86_64
 # 2026-12-12 -- matrix-sas and matrix-backup, first harnesses. Every in-file context is a verdict std or aescbc branches on:
 # the X25519 ladder's final identity check (curve25519.zig:77; sas 1, backup 2: key derivation and opening) and `unpadPkcs7`'s
 # accept/reject (aescbc root.zig:755; backup 1). MACs and stored bytes are declared public where they are sent, verdicts where
