@@ -261,8 +261,10 @@ pub const Reorder = struct {
         return r;
     }
 
+    /// The moves in effect. `len` is a public field: a value `init` never gives (more than the
+    /// array holds) counts as the whole array, not as a read past it.
     fn slice(self: *const Reorder) []const tl.Reorder {
-        return self.moves[0..self.len];
+        return self.moves[0..@min(self.len, max_moves)];
     }
 
     fn groupOf(code: []const u8) ?u8 {
@@ -299,6 +301,8 @@ pub fn collationVariants() []const tl.Tailoring {
 }
 
 pub const Collator = struct {
+    /// One of the module's tables (what `init` sets, `tailoredLocales`, `collationVariants`) or null
+    /// for the root. Generated data: a table built by hand is trusted, not checked.
     tailoring: ?*const tl.Tailoring = null,
     options: Options = .{},
 
@@ -472,18 +476,7 @@ pub const Collator = struct {
 
     /// One level of `compareFrom`.
     inline fn levelFrom(self: *const Collator, comptime level: Level, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
-        if (level == .secondary and self.backwards()) {
-            var ba: Backwards = .{ .c = self, .s = a };
-            var bb: Backwards = .{ .c = self, .s = b };
-            while (true) {
-                const wa = ba.next();
-                const wb = bb.next();
-                if (wa == null and wb == null) return .eq;
-                if (wa == null) return .lt;
-                if (wb == null) return .gt;
-                if (wa.? != wb.?) return std.math.order(wa.?, wb.?);
-            }
-        }
+        if (level == .secondary and self.backwards()) return self.compareBackwards(a, b);
         var ia: Iter = .initAt(self, a, from);
         var ib: Iter = .initAt(self, b, from);
         const o: std.math.Order = while (true) {
@@ -496,6 +489,30 @@ pub const Collator = struct {
         };
         if (ia.unsure() or ib.unsure()) return null;
         return o;
+    }
+
+    /// The secondary level under `backwards`. Not inline: two `Backwards` are 30 KB of stack, which
+    /// no other comparison should reserve.
+    noinline fn compareBackwards(self: *const Collator, a: []const u8, b: []const u8) std.math.Order {
+        var ba: Backwards = undefined;
+        ba.start(self, a);
+        var bb: Backwards = undefined;
+        bb.start(self, b);
+        while (true) {
+            const wa = ba.next();
+            const wb = bb.next();
+            if (wa == null and wb == null) return .eq;
+            if (wa == null) return .lt;
+            if (wb == null) return .gt;
+            if (wa.? != wb.?) return std.math.order(wa.?, wb.?);
+        }
+    }
+
+    /// The secondary level of a sort key under `backwards`; not inline, as `compareBackwards`.
+    noinline fn putBackwards(self: *const Collator, kw: *KeyWriter, s: []const u8) std.Io.Writer.Error!void {
+        var bw: Backwards = undefined;
+        bw.start(self, s);
+        while (bw.next()) |wt| try kw.put(wt, levelWidth(.secondary));
     }
 
     /// The longest prefix of `same` bytes (equal in `a` and `b`) after which each string's rest
@@ -553,8 +570,7 @@ pub const Collator = struct {
             } else for (ls.items[0..ls.len], 0..) |level, k| {
                 if (k > 0) try kw.put(0, levelWidth(ls.items[k - 1]));
                 if (level == .secondary and self.backwards()) {
-                    var bw: Backwards = .{ .c = &self, .s = s };
-                    while (bw.next()) |wt| try kw.put(wt, levelWidth(level));
+                    try self.putBackwards(&kw, s);
                     continue;
                 }
                 var it: Iter = .init(&self, s);
@@ -1577,62 +1593,95 @@ fn tailoredWith(t: *const tl.Tailoring, first: u21) EntryIter(tl.Entry) {
 
 /// The secondary weights of a string in the order `backwards` compares them (ICU's
 /// CollationCompare): each segment between merge separators from its end, the separator after it
-/// as weight 1 (below every secondary weight, so a shorter segment sorts first). No allocation: a
-/// chunk of a segment is loaded by reading the string again from its start.
+/// as weight 1 (below every secondary weight, so a shorter segment sorts first). No allocation:
+/// the weights come forwards only, so a chunk at a time is loaded by walking to it again, from the
+/// nearest of a few places kept on the way (`marks`). A segment of n weights takes about
+/// n * log2(n / chunk) / 2 steps, not the n * n / chunk of walks from its start each time, and the next
+/// segment starts from the iterator the last one ended at (walking to each from the string's start, the
+/// sort key of 150 KB of U+FFFE took over a minute).
 const Backwards = struct {
-    c: *const Collator,
-    s: []const u8,
-    /// The current segment: its first weight, and where it ends (null: not found yet), as indexes
-    /// into the forward sequence of `Iter.nextSecondary`.
-    seg: usize = 0,
-    end: ?usize = null,
+    /// Where a walk can start, in rising order: the current segment's first weight (always there),
+    /// then places on the way to the last chunk loaded.
+    marks: [max_marks]Mark,
+    n_marks: usize,
+    /// The iterator past the separator that ends the segment (`last`: none).
+    after: Iter,
+    /// `left`, `last` and `after` hold for the current segment.
+    scanned: bool,
     /// Whether the segment ends the string (no separator after it).
-    last: bool = false,
-    /// Weights of the segment not returned yet.
-    left: usize = 0,
-    buf: [chunk]u32 = undefined,
-    buf_lo: usize = 0,
-    buf_n: usize = 0,
+    last: bool,
+    /// Weights of the segment not returned yet. Its weights are counted in 64 bits: U+FDFA has
+    /// six per byte, so a string that fits 32-bit memory may have more than 2^32.
+    left: u64,
+    /// The segment's weights `buf_lo..` up to the last ones returned.
+    buf: [chunk]u32,
+    buf_lo: u64,
 
-    const chunk = 64;
+    const chunk = 256;
+    /// The segment's start and up to 15 halvings of the way to a chunk: down to one chunk for 2^23
+    /// weights; a longer segment walks its last stretch, 1/2^15 of it, again for each chunk.
+    const max_marks = 16;
+
+    /// The iterator before weight `at` of the segment.
+    const Mark = struct {
+        at: u64,
+        it: Iter,
+
+        fn skip(self: *Mark, n: u64) void {
+            const to = self.at + n;
+            while (self.at < to) : (self.at += 1) _ = self.it.nextSecondary();
+        }
+    };
+
+    /// In place: the marks are large, and mostly never used.
+    fn start(self: *Backwards, c: *const Collator, s: []const u8) void {
+        self.startSegment(.init(c, s));
+    }
+
+    fn startSegment(self: *Backwards, it: Iter) void {
+        self.marks[0] = .{ .at = 0, .it = it };
+        self.n_marks = 1;
+        self.scanned = false;
+    }
 
     fn next(self: *Backwards) ?u32 {
-        if (self.end == null) self.scan();
+        if (!self.scanned) self.scan();
         if (self.left == 0) {
             if (self.last) return null;
-            self.seg = self.end.? + 1;
-            self.end = null;
+            self.startSegment(self.after);
             return 1;
         }
         self.left -= 1;
-        const i = self.seg + self.left;
-        if (i < self.buf_lo or i >= self.buf_lo + self.buf_n) self.load(i);
-        return self.buf[i - self.buf_lo];
+        if (self.left < self.buf_lo) self.load();
+        return self.buf[@intCast(self.left - self.buf_lo)];
     }
 
-    /// Skip to weight `from` of a new forward pass.
-    fn forward(self: *Backwards, from: usize) Iter {
-        var it: Iter = .init(self.c, self.s);
-        for (0..from) |_| _ = it.nextSecondary();
-        return it;
-    }
-
+    /// Count the segment's weights.
     fn scan(self: *Backwards) void {
-        var it = self.forward(self.seg);
-        var n = self.seg;
-        self.last = while (it.nextSecondary()) |w| : (n += 1) {
+        self.after = self.marks[0].it;
+        var n: u64 = 0;
+        self.last = while (self.after.nextSecondary()) |w| : (n += 1) {
             if (w == 1) break false;
         } else true;
-        self.end = n;
-        self.left = n - self.seg;
+        self.left = n;
+        self.buf_lo = n;
+        self.scanned = true;
     }
 
-    /// Load the chunk of the segment that ends at weight `i`.
-    fn load(self: *Backwards, i: usize) void {
-        self.buf_lo = @max(self.seg, (i + 1) -| chunk);
-        var it = self.forward(self.buf_lo);
-        self.buf_n = i + 1 - self.buf_lo;
-        for (self.buf[0..self.buf_n]) |*w| w.* = it.nextSecondary().?;
+    /// Load the chunk of weights before `buf_lo`.
+    fn load(self: *Backwards) void {
+        const hi = self.buf_lo;
+        const lo = hi -| chunk;
+        while (self.marks[self.n_marks - 1].at > lo) self.n_marks -= 1;
+        var m = self.marks[self.n_marks - 1];
+        while (lo - m.at > chunk and self.n_marks < max_marks) {
+            m.skip((lo - m.at) / 2);
+            self.marks[self.n_marks] = m;
+            self.n_marks += 1;
+        }
+        m.skip(lo - m.at);
+        for (self.buf[0..@intCast(hi - lo)]) |*w| w.* = m.it.nextSecondary().?;
+        self.buf_lo = lo;
     }
 };
 
@@ -1799,6 +1848,7 @@ const Iter = struct {
 
     /// The next secondary weight that is not zero, 1 for a merge separator (U+FFFE); null at the end.
     fn nextSecondary(self: *Iter) ?u32 {
+        if (builtin.is_test) test_hooks.secondary_steps += 1;
         while (self.nextCe()) |ce| {
             const w = self.weight(ce, .secondary);
             if (ceP(ce) == merge_separator) return 1;
@@ -2538,6 +2588,8 @@ pub const test_hooks = if (builtin.is_test) struct {
     pub var no_alone = false;
     /// Characters whose elements `Iter.alone` loaded.
     pub var alone_steps: usize = 0;
+    /// Calls of `Iter.nextSecondary`: the work of `Backwards`.
+    pub var secondary_steps: usize = 0;
 
     /// What the fast path answers in `compare` (after the shared prefix), null where it leaves
     /// the comparison to the full path.
@@ -2662,6 +2714,27 @@ test "data bounds the code relies on: a key that starts with a mark is made of m
         }
     };
     try std.testing.expectEqual(@as(usize, 1), mixed);
+}
+
+test "data bounds the code relies on: every table entry fits its lists, the key and the element buffers" {
+    const it: Iter = undefined;
+    const max_key = 16; // `Iter.refill`'s key buffer; `Queue.fill` needs room for it too
+    for (rt.contractions) |c| {
+        try std.testing.expect(c.key_len >= 2 and c.key_len <= max_key);
+        try std.testing.expect(@as(usize, c.key_off) + c.key_len <= rt.contraction_cps.len);
+        try std.testing.expect(c.ce_len <= it.ces.len and @as(usize, c.ce_off) + c.ce_len <= rt.ces.len);
+    }
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        const e = rootEntry(cp);
+        const len = (e >> 1) & 0x1F;
+        try std.testing.expect(len <= it.ces.len and (e >> 8) + len <= rt.ces.len);
+    }
+    for (&tables) |*t| for (t.entries) |e| {
+        try std.testing.expect(e.key_len >= 1 and e.key_len <= max_key);
+        try std.testing.expect(@as(usize, e.key_off) + e.key_len <= t.cps.len);
+        try std.testing.expect(e.ce_len <= it.ces.len and @as(usize, e.ce_off) + e.ce_len <= t.ces.len);
+    };
 }
 
 test "data bounds the code relies on: digits and the primaries of numbers" {
@@ -2889,6 +2962,27 @@ fn fullCes(c: *const Collator, s: []const u8, out: []Ce) []const Ce {
     var n: usize = 0;
     while (it.nextCe()) |ce| : (n += 1) out[n] = ce;
     return out[0..n];
+}
+
+test "Backwards: with every place kept already, the way to a chunk is walked whole" {
+    // what a segment of more than 2^23 weights comes to; the places are all the segment's start here
+    var s: [2000]u8 = undefined;
+    for (0..1000) |i| s[2 * i ..][0..2].* = if (i % 3 == 1) "\u{E9}".* else "eo".*;
+    var all: [2000]u32 = undefined;
+    var it: Iter = .init(&Collator.root, &s);
+    var n: usize = 0;
+    while (it.nextSecondary()) |w| : (n += 1) all[n] = w;
+    try std.testing.expect(n > 4 * Backwards.chunk);
+    var b: Backwards = undefined;
+    b.start(&Collator.root, &s);
+    for (b.marks[1..]) |*m| m.* = b.marks[0];
+    b.n_marks = Backwards.max_marks;
+    while (b.next()) |w| {
+        n -= 1;
+        try std.testing.expectEqual(all[n], w);
+        try std.testing.expectEqual(@as(usize, Backwards.max_marks), b.n_marks);
+    }
+    try std.testing.expectEqual(@as(usize, 0), n);
 }
 
 /// The elements `LatinIter` loads for `s`, null where it bails out.
@@ -3174,4 +3268,31 @@ test "Reorder.init: every group lands where ICU's makeReorderRanges puts it" {
         }
     }
     try std.testing.expect(tested > 1000);
+}
+
+test "Reorder.init: the most codes, scattered over the groups, fit max_moves" {
+    // one code of each group that has any (the unassigned code points have none), in root order
+    var by_group: [rt.groups.len]?[]const u8 = @splat(null);
+    for (rt.group_codes) |gc| by_group[gc.group] = gc.code;
+    var named: [rt.groups.len][]const u8 = undefined;
+    var n: usize = 0;
+    for (by_group) |c| if (c) |code| {
+        named[n] = code;
+        n += 1;
+    };
+    try std.testing.expect(n > 2 * Reorder.max_codes);
+    var prng: std.Random.DefaultPrng = .init(0x3A7E5);
+    const r = prng.random();
+    var most: usize = 0;
+    for (0..4000) |round| {
+        var codes: [Reorder.max_codes][]const u8 = undefined;
+        // every other group in reverse first: each of them, and each run between them, moves alone
+        for (&codes, 0..) |*c, i| {
+            if (round > 0) std.mem.swap([]const u8, &named[i], &named[r.intRangeLessThan(usize, i, n)]);
+            c.* = if (round == 0) named[n - 1 - 2 * i] else named[i];
+        }
+        if (round % 3 == 1) codes[r.uintLessThan(usize, codes.len)] = "Zzzz";
+        most = @max(most, (try Reorder.init(&codes)).len);
+    }
+    try std.testing.expect(most > 2 * Reorder.max_codes - 4 and most <= Reorder.max_moves);
 }

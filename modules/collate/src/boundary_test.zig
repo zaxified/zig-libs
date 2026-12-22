@@ -642,3 +642,172 @@ test "prefix skip: a long run of marks after the cut decides as without the skip
     try expectSkip(cs, &a, &b, std.math.Order.eq);
     try expectKeyOrder(root, &a, &b);
 }
+
+// ── bounded work and hand-built options (no-panic sweep) ────────────────────
+
+/// The secondary weights of `s` in the order `backwards` puts them in a sort key, from the forward
+/// key of each of its segments (between U+FFFE) alone, reversed, with 1 between segments.
+fn backwardsByHand(c: Collator, s: []const u8, out: *std.ArrayList(u8)) !void {
+    const gpa = testing.allocator;
+    var o = c.options;
+    o.strength = .secondary;
+    o.backwards = false;
+    const forward = c.withOptions(o);
+    o.strength = .primary;
+    const primary = c.withOptions(o);
+    var it = std.mem.splitSequence(u8, s, "\u{FFFE}");
+    var first = true;
+    while (it.next()) |seg| {
+        if (!first) try out.appendSlice(gpa, &.{ 0, 0, 1 });
+        first = false;
+        const k = try collate.test_hooks.sortKeyFull(forward, gpa, seg);
+        defer gpa.free(k);
+        const p = try collate.test_hooks.sortKeyFull(primary, gpa, seg);
+        defer gpa.free(p);
+        // the key is the primary weights, a zero of three bytes, the secondary ones, three bytes each
+        var n = k.len;
+        while (n > p.len + 3) : (n -= 3) try out.appendSlice(gpa, k[n - 3 .. n]);
+    }
+}
+
+/// The sort key of `s` under `backwards` ends with `backwardsByHand`'s weights; returns how many
+/// weights `Backwards` walked over for it.
+fn expectBackwards(c: Collator, s: []const u8) !usize {
+    const gpa = testing.allocator;
+    var o = c.options;
+    o.strength = .secondary;
+    o.backwards = true;
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    try backwardsByHand(c, s, &want);
+    const was = collate.test_hooks.secondary_steps;
+    const k = try c.withOptions(o).sortKeyAlloc(gpa, s);
+    defer gpa.free(k);
+    const steps = collate.test_hooks.secondary_steps - was;
+    o.strength = .primary;
+    const p = try c.withOptions(o).sortKeyAlloc(gpa, s);
+    defer gpa.free(p);
+    try testing.expectEqualSlices(u8, p, k[0..p.len]);
+    try testing.expectEqualSlices(u8, want.items, k[p.len + 3 ..]);
+    return steps;
+}
+
+test "backwards: weights that run out first sort first" {
+    // UTS #10: from the end, "a" gives its common weight, a mark before the "a" one more after it
+    const kb = root.withOptions(.{ .strength = .secondary, .backwards = true });
+    try testing.expectEqual(std.math.Order.lt, kb.compare("a", "\u{301}a"));
+    try testing.expectEqual(std.math.Order.gt, kb.compare("\u{301}a", "a"));
+    try testing.expectEqual(std.math.Order.eq, kb.compare("\u{301}a", "\u{301}A"));
+    for ([_][]const u8{ "a", "\u{301}a", "\u{301}\u{FFFE}a" }) |s| _ = try expectBackwards(root, s);
+}
+
+/// Characters for long strings: accents, marks (alone, and one that starts a contraction with the
+/// next), a contraction's letters, a variable character, an expansion.
+const long_pieces = [_][]const u8{ "a", "\u{E9}", "c", "h", "\u{301}", "\u{323}", "-", "\u{DF}", "\u{E40}", "\u{E01}", "\u{FDFA}", "\xff" };
+
+test "backwards: a string of any length gives each segment's weights from its end" {
+    var prng: std.Random.DefaultPrng = .init(0xBAC_F0D);
+    const r = prng.random();
+    const gpa = testing.allocator;
+    var s: std.ArrayList(u8) = .empty;
+    defer s.deinit(gpa);
+    const collators = [_]Collator{
+        root,
+        try Collator.init("cs", .{}),
+        try Collator.init("fr-CA", .{ .alternate = .shifted }),
+    };
+    // one weight per letter: every length around the ends of the chunks
+    for (0..1100) |n| {
+        if (n > 20 and n % 128 > 2 and n % 128 < 126) continue;
+        s.clearRetainingCapacity();
+        for (0..n) |i| try s.appendSlice(gpa, if (i % 7 == 3) "\u{E8}" else if (i % 5 == 1) "\u{E9}" else "e");
+        _ = try expectBackwards(root, s.items);
+    }
+    for (collators) |c| for ([_]usize{ 0, 4, 40, 400, 2000 }) |seg_len| for (0..2) |_| {
+        s.clearRetainingCapacity();
+        for (0..3000) |_| {
+            if (seg_len > 0 and r.uintLessThan(usize, seg_len) == 0) try s.appendSlice(gpa, "\u{FFFE}");
+            try s.appendSlice(gpa, long_pieces[r.uintLessThan(usize, long_pieces.len)]);
+        }
+        _ = try expectBackwards(c, s.items);
+    };
+}
+
+test "backwards: the work grows as n log n with the string, and as n with its segments" {
+    const gpa = testing.allocator;
+    const n = 40_000;
+    var s: std.ArrayList(u8) = .empty;
+    defer s.deinit(gpa);
+    // one segment: a walk from its start for every chunk was about n * n / 128 steps
+    for (0..n) |i| try s.appendSlice(gpa, if (i % 7 == 3) "\u{E9}" else "e");
+    try testing.expect(try expectBackwards(root, s.items) < 10 * n);
+    // `compare` too, where the answer is at the segment's start: the accent there is the last one met
+    const t = try gpa.dupe(u8, s.items);
+    defer gpa.free(t);
+    const at = std.mem.find(u8, t, "\u{E9}").?;
+    t[at + 1] = 0xA8; // e acute to e grave
+    const kb = root.withOptions(.{ .strength = .secondary, .backwards = true });
+    const was = collate.test_hooks.secondary_steps;
+    try testing.expectEqual(root.compare("\u{E9}", "\u{E8}"), kb.compare(s.items, t));
+    try testing.expect(collate.test_hooks.secondary_steps - was < 20 * n);
+    // n empty segments: a walk from the string's start to each was n * n / 2 steps
+    s.clearRetainingCapacity();
+    for (0..n / 4) |_| try s.appendSlice(gpa, "\u{FFFE}");
+    try testing.expect(try expectBackwards(root, s.items) < 4 * n);
+}
+
+test "long runs of one hostile piece: an answer at every strength, and the key agrees" {
+    const gpa = testing.allocator;
+    const Run = struct { name: []const u8, piece: []const u8, options: collate.Options = .{} };
+    const runs = [_]Run{
+        .{ .name = "root", .piece = "\u{301}" }, // one segment without end
+        .{ .name = "root", .piece = "\u{301}\u{323}", .options = .{ .alternate = .shifted } }, // out of order
+        .{ .name = "cs", .piece = "c" }, // a contraction's head
+        .{ .name = "th", .piece = "\u{E40}" },
+        .{ .name = "my", .piece = "\u{1037}\u{1038}" }, // marks that are a key
+        .{ .name = "root", .piece = "\u{FDFA}" }, // 18 elements
+        .{ .name = "root", .piece = "\xff" },
+        .{ .name = "root", .piece = "\xf0\x9f" }, // cut characters
+        .{ .name = "root", .piece = "\u{FFFE}" },
+        .{ .name = "root", .piece = "0", .options = .{ .numeric = true } }, // leading zeros
+        .{ .name = "root", .piece = "9", .options = .{ .numeric = true } },
+        .{ .name = "root", .piece = "-", .options = .{ .alternate = .shifted } },
+    };
+    var s: std.ArrayList(u8) = .empty;
+    defer s.deinit(gpa);
+    for (runs) |run| {
+        s.clearRetainingCapacity();
+        for (0..3000) |_| try s.appendSlice(gpa, run.piece);
+        const n = s.items.len;
+        try s.append(gpa, 'z');
+        for ([_]bool{ false, true }) |kb| for ([_]collate.Strength{ .primary, .secondary, .identical }) |st| {
+            var o = run.options;
+            o.strength = st;
+            o.backwards = kb;
+            const c = try Collator.init(run.name, o);
+            try testing.expectEqual(std.math.Order.lt, c.compare(s.items[0..n], s.items));
+            const a = try c.sortKeyAlloc(gpa, s.items[0..n]);
+            defer gpa.free(a);
+            const b = try c.sortKeyAlloc(gpa, s.items);
+            defer gpa.free(b);
+            try testing.expectEqual(std.math.Order.lt, std.mem.order(u8, a, b));
+        };
+    }
+}
+
+test "Reorder: a hand-built len past the moves is the whole list, not a read past it" {
+    const want = try collate.Reorder.init(&.{ "Grek", "Latn" });
+    var r = want;
+    for (r.moves[want.len..]) |*m| m.* = .{ .lo = 1, .hi = 0, .to = 0 }; // moves nothing
+    r.len = std.math.maxInt(u8);
+    const c = root.withOptions(.{ .reorder = r });
+    const d = root.withOptions(.{ .reorder = want });
+    try testing.expectEqual(std.math.Order.lt, c.compare("\u{3B1}", "a"));
+    for ([_][]const u8{ "\u{3B1}", "a", "\u{430}", "1", "-" }) |s| {
+        const k = try c.sortKeyAlloc(testing.allocator, s);
+        defer testing.allocator.free(k);
+        const w = try d.sortKeyAlloc(testing.allocator, s);
+        defer testing.allocator.free(w);
+        try testing.expectEqualSlices(u8, w, k);
+    }
+}
