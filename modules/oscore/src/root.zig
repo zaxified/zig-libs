@@ -2081,6 +2081,8 @@ test "sweep: a zero checkpoint step or margin is not undefined behaviour" {
     try std.testing.expect(sc.needsCheckpoint(0)); // persist before every message
     try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(8, 0, 1));
     try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(8, 4, 0));
+    // The rounding up to a multiple of `k` overflows `u64` here.
+    try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(std.math.maxInt(u64) - 10, 8, 1));
     try std.testing.expectEqual(@as(u64, 7), sc.sequence_number);
 }
 
