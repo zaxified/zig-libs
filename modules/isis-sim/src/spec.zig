@@ -802,3 +802,12 @@ test "sweep: a hand-built spec with a node out of range, and a horizon at the en
     try testing.expectEqual(@as(Time, std.math.maxInt(Time)), s.horizon());
     try testing.expectError(error.InvalidTopology, s.build(testing.allocator, .{}, 1));
 }
+
+test "sweep: random failure times saturate at the end of the time range" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const end = std.math.maxInt(Time);
+    var s = try random(testing.allocator, prng.random(), .{ .min_nodes = 4, .max_nodes = 4, .max_failures = 3, .first_fail = end });
+    defer s.deinit();
+    try testing.expect(s.failures.len != 0);
+    for (s.failures) |f| try testing.expectEqual(@as(Time, end), f.time);
+}

@@ -5281,3 +5281,28 @@ test "sweep: timers at the end of the time range saturate" {
     try fab.shutdownAt(0, end);
     try testing.expectEqual(@as(Time, end), fab.failures.items[0].time);
 }
+
+test "sweep: a flooding poll, a LAN crash and an exhaustion wait at the end of the time range saturate" {
+    const gpa = testing.allocator;
+    const end = std.math.maxInt(Time);
+    const edges = [_]Edge{.{ .a = 0, .b = 1, .metric = 10 }};
+    var fab = try Fabric.init(gpa, .{ .node_count = 2, .edges = &edges }, 1);
+    defer fab.deinit();
+    try fab.shutdownAt(0, end);
+    _ = try fab.runToConvergence(end);
+    try testing.expectEqual(@as(?anyerror, null), fab.violation);
+
+    const members = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 } };
+    const lans = [_]Lan{.{ .members = &members }};
+    var lan = try Fabric.init(gpa, .{ .node_count = 2, .edges = &.{}, .lans = &lans }, 1);
+    defer lan.deinit();
+    lan.crash = .{ .node = 0, .time = end };
+    _ = try lan.runToConvergence(end);
+    try testing.expectEqual(@as(?anyerror, null), lan.violation);
+
+    var dormant = try exhaustionRun(.{ .aging = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 1_400, end);
+    defer dormant.deinit();
+    try testing.expectEqual(@as(?anyerror, null), dormant.violation);
+    try testing.expect(dormant.dormant[1]);
+    try testing.expectEqual(@as(Time, end), dormant.resume_due[1]);
+}
