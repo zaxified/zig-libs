@@ -116,7 +116,9 @@ pub const PathCostConfig = struct {
 
 /// The documented default combination — see the module doc.
 pub fn defaultCost(in: CostInputs, cfg: PathCostConfig) f64 {
-    const m = std.math.clamp(in.loss, 0.0, cfg.max_loss);
+    // `@max` also turns a negative or NaN `max_loss` into 0, which `clamp`
+    // would otherwise assert on.
+    const m = std.math.clamp(in.loss, 0.0, @max(cfg.max_loss, 0.0));
     const loss_term = m / (1.0 - m);
     return loss_term +
         @max(cfg.rtt_weight, 0.0) * rttPenalty(in.srtt, cfg) +
