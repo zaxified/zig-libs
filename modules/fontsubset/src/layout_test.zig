@@ -652,3 +652,91 @@ test "the layout tables of subsets are fontTools' (closure, GSUB, GPOS, GDEF)" {
     }
     try testing.expectEqual(8, n);
 }
+
+fn fiSet(gpa: std.mem.Allocator, font: *const fs.Font) !fs.GlyphSet {
+    var set: fs.GlyphSet = try .init(gpa);
+    errdefer set.deinit(gpa);
+    for ("fi") |c| _ = try set.add(gpa, font.glyph(c).?);
+    return set;
+}
+
+fn hasTable(out: []const u8, tag: *const [4]u8) !bool {
+    const f: fs.Font = try .parse(out, 0);
+    return try f.directory.find(tag) != null;
+}
+
+test "layout off, and a subset for PDF, have no layout table and no closure" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(fixture, 0);
+    var set = try fiSet(gpa, &font);
+    defer set.deinit(gpa);
+    const web = try fs.subset(gpa, &font, &set, .{ .cmap = true });
+    defer gpa.free(web);
+    const off = try fs.subset(gpa, &font, &set, .{ .cmap = true, .layout = false });
+    defer gpa.free(off);
+    const pdf = try fs.subset(gpa, &font, &set, .{});
+    defer gpa.free(pdf);
+    const pdf_off = try fs.subset(gpa, &font, &set, .{ .layout = false });
+    defer gpa.free(pdf_off);
+    try testing.expectEqualSlices(u8, pdf, pdf_off);
+    for ([_]*const [4]u8{ "GSUB", "GPOS", "GDEF" }) |tag| {
+        try testing.expect(try hasTable(web, tag));
+        try testing.expect(!try hasTable(off, tag));
+        try testing.expect(!try hasTable(pdf, tag));
+    }
+    // .notdef, f, i; the web font adds what the closure reaches (the ligature f_i among it)
+    const n_web = (try fs.Font.parse(web, 0)).glyph_count;
+    try testing.expectEqual(@as(u16, 3), (try fs.Font.parse(off, 0)).glyph_count);
+    try testing.expectEqual(@as(u16, 3), (try fs.Font.parse(pdf, 0)).glyph_count);
+    try testing.expect(n_web > 3);
+    // the same with WOFF: the layout tables come along
+    const woff = try fs.subset(gpa, &font, &set, .{ .flavor = .woff });
+    defer gpa.free(woff);
+    const woff_off = try fs.subset(gpa, &font, &set, .{ .flavor = .woff, .layout = false });
+    defer gpa.free(woff_off);
+    try testing.expect(woff.len > woff_off.len);
+}
+
+fn offsetOf(table: []const u8) usize {
+    return @intFromPtr(table.ptr) - @intFromPtr(fixture.ptr);
+}
+
+test "a damaged layout table refuses the web font, not the font without layout or for PDF" {
+    const gpa = testing.allocator;
+    const good: fs.Font = try .parse(fixture, 0);
+    const Damage = struct { tag: *const [4]u8, at: usize, value: u16 };
+    const damages = [_]Damage{
+        .{ .tag = "GSUB", .at = 0, .value = 2 }, // major version
+        .{ .tag = "GPOS", .at = 0, .value = 0 },
+        .{ .tag = "GDEF", .at = 0, .value = 2 },
+        .{ .tag = "GSUB", .at = 8, .value = 0xfff0 }, // lookup list past the end
+        .{ .tag = "GPOS", .at = 6, .value = 0xfff0 }, // feature list past the end
+        .{ .tag = "GSUB", .at = 4, .value = 0xfff0 }, // script list past the end
+        .{ .tag = "GDEF", .at = 4, .value = 0xfff0 }, // glyph classes past the end
+    };
+    for (damages) |d| {
+        const bytes = try gpa.dupe(u8, fixture);
+        defer gpa.free(bytes);
+        const at = offsetOf((try good.directory.find(d.tag)).?) + d.at;
+        std.mem.writeInt(u16, bytes[at..][0..2], d.value, .big);
+        const font: fs.Font = try .parse(bytes, 0);
+        var set = try fiSet(gpa, &font);
+        defer set.deinit(gpa);
+        testing.expectError(error.Malformed, fs.subset(gpa, &font, &set, .{ .cmap = true })) catch |e| {
+            std.debug.print("{s} +{d} = {d} not refused\n", .{ d.tag, d.at, d.value });
+            return e;
+        };
+        for ([_]fs.Options{ .{ .cmap = true, .layout = false }, .{} }) |opts| gpa.free(try fs.subset(gpa, &font, &set, opts));
+    }
+}
+
+fn webSubsetOfFi(gpa: std.mem.Allocator) !void {
+    const font: fs.Font = try .parse(fixture, 0);
+    var set = try fiSet(gpa, &font);
+    defer set.deinit(gpa);
+    gpa.free(try fs.subset(gpa, &font, &set, .{ .cmap = true }));
+}
+
+test "out of memory in the layout tables frees everything" {
+    try testing.checkAllAllocationFailures(testing.allocator, webSubsetOfFi, .{});
+}
