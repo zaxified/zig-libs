@@ -1806,8 +1806,6 @@ const Reader = struct {
         d.len +|= std.math.cast(usize, n) orelse std.math.maxInt(usize);
         d.gens.items[d.gens.items.len - 1].len +|= n;
         if (!d.used) return;
-        // A batch of no entries extends nothing; kept, a stream of them would grow forever.
-        if (n == 0) return;
         const owned = if (db.data.compression == null) try r.a.dupe(u8, body) else body;
         var c = try r.prepare(db.data, owned, d.ctr, null);
         if (r.big) c.body = try r.swapBody(c, (&d.value)[0..1]);

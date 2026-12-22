@@ -467,14 +467,22 @@ test "reader: a run of dictionary batches does not pile up before the record bat
 }
 
 test "reader: the deltas of one dictionary stay within max_body_bytes" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const bytes = try growingDict(arena_state.allocator(), testing.allocator, 2, 100);
-    defer testing.allocator.free(bytes);
-    // [schema, dictionary, record, delta, record]: the delta 100 times over.
-    const many = try repeatMessage(testing.allocator, bytes, 3, 100);
-    defer testing.allocator.free(many);
-    for ([_]struct { cap: u64, fits: bool }{ .{ .cap = 16 << 10, .fits = false }, .{ .cap = 1 << 20, .fits = true } }) |case| {
+    // 100 deltas of one entry each. Their bodies count, and so does 1 kB of batch
+    // metadata each: small entries pass the small cap by the latter only, large entries
+    // pass the large cap by the former only.
+    for ([_]struct { width: usize, cap: u64, fits: bool }{
+        .{ .width = 100, .cap = 64 << 10, .fits = false },
+        .{ .width = 100, .cap = 1 << 20, .fits = true },
+        .{ .width = 4000, .cap = 256 << 10, .fits = false },
+        .{ .width = 4000, .cap = 1 << 20, .fits = true },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const bytes = try growingDict(arena_state.allocator(), testing.allocator, 2, case.width);
+        defer testing.allocator.free(bytes);
+        // [schema, dictionary, record, delta, record]: the delta 100 times over.
+        const many = try repeatMessage(testing.allocator, bytes, 3, 100);
+        defer testing.allocator.free(many);
         var in: std.Io.Reader = .fixed(many);
         const r = try stream.StreamReader.open(testing.allocator, &in, .{ .max_body_bytes = case.cap });
         defer r.deinit();
@@ -483,6 +491,27 @@ test "reader: the deltas of one dictionary stay within max_body_bytes" {
             try testing.expectEqual(@as(usize, 1), (try r.next()).?.len);
         } else try testing.expectError(error.LimitExceeded, r.next());
     }
+}
+
+test "reader: a replacement starts the dictionary's byte count again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const bytes = try growingDict(arena_state.allocator(), testing.allocator, 2, 100);
+    defer testing.allocator.free(bytes);
+    // [schema, dictionary, record, delta, record], then everything after the schema again
+    // and again: 100 deltas in all, never two of them on one dictionary.
+    var pos: usize = 0;
+    _ = try ipc.readMessage(bytes, &pos);
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, bytes[0..pos]);
+    for (0..100) |_| try many.appendSlice(testing.allocator, bytes[pos .. bytes.len - 8]);
+    var in: std.Io.Reader = .fixed(many.items);
+    const r = try stream.StreamReader.open(testing.allocator, &in, .{ .max_body_bytes = 64 << 10 });
+    defer r.deinit();
+    var n: usize = 0;
+    while (try r.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 200), n);
 }
 
 test "writer: a categorical whose offsets leave its bytes is written, not a panic" {
@@ -497,4 +526,22 @@ test "writer: a categorical whose offsets leave its bytes is written, not a pani
     // Twice: the second batch compares with what the first one remembered.
     const bytes = try writeAll(testing.allocator, &cat_cols, &.{ f, f }, .{});
     testing.allocator.free(bytes);
+
+    // Offsets that go backwards, and good offsets whose bytes are shorter the next time.
+    const cases = [_][2]struct { offs: []const usize, bytes: []const u8 }{
+        .{ .{ .offs = &.{ 2, 1 }, .bytes = "ab" }, .{ .offs = &.{ 2, 1 }, .bytes = "ab" } },
+        .{ .{ .offs = &.{ 0, 2 }, .bytes = "ab" }, .{ .offs = &.{ 0, 2 }, .bytes = "a" } },
+    };
+    for (cases) |case| {
+        var frames: [2]df.Frame = undefined;
+        for (&frames, case) |*fr, d| {
+            const col: df.ColumnData = .{ .categorical = .{
+                .codes = .{ .values = &.{0} },
+                .dict = .{ .offsets = d.offs, .bytes = d.bytes },
+            } };
+            fr.* = .{ .columns = &cat_cols, .data = try a.dupe(df.ColumnData, &.{col}), .len = 1 };
+        }
+        const out = try writeAll(testing.allocator, &cat_cols, &frames, .{});
+        testing.allocator.free(out);
+    }
 }
