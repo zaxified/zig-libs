@@ -24,6 +24,13 @@ CASES = [(16, 8, 12, 0, 0), (16, 8, 12, 13, 16), (16, 16, 12, 20, 33), (32, 16, 
 CASES_192 = [(24, 8, 12, 0, 0), (24, 8, 12, 13, 33), (24, 16, 12, 20, 16), (24, 16, 12, 300, 64),
              (24, 8, 13, 8, 31), (24, 8, 13, 70000, 17), (24, 16, 13, 5, 1), (24, 16, 13, 0, 40)]
 
+# Every tag length 4..16 against every nonce length 7..13 (`profile_kats` in
+# ../src/profile_test.zig), AES-128; additional data 21 bytes, message 35.
+CASES_PROFILES = [(16, t, n, 21, 35) for t in range(4, 17, 2) for n in range(7, 14)]
+import sys
+if len(sys.argv) > 1 and sys.argv[1] == "profiles":
+    CASES, CASES_192 = [], CASES_PROFILES
+
 for kl, tl, nl, al, pl in CASES + CASES_192:
     k, n, a, p = expand("key", kl), expand("nonce", nl), expand("ad", al), expand("pt", pl)
     print(kl, tl, nl, al, pl, AESCCM(k, tag_length=tl).encrypt(n, p, a).hex())

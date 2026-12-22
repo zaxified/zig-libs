@@ -32,7 +32,7 @@ const Alignment = std.mem.Alignment;
 
 pub const meta = .{
     .doc = "Allocator adapter that zeroes every block before it is freed and refuses resize/remap, so a growing secret-holding buffer never leaves an unwiped copy in the child allocator.",
-    .platform_note = "any (portable)",
+    .platform_note = "WipingAllocator any; SecureAllocator Linux only",
     .targets = .{.linux64},
     .platform = .any,
     .role = .util,
@@ -207,6 +207,10 @@ pub const SecureAllocator = struct {
 };
 
 // ── tests ───────────────────────────────────────────────────────────────────
+
+test {
+    _ = @import("review_test.zig");
+}
 
 const testing = std.testing;
 
