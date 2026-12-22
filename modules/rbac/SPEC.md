@@ -314,7 +314,6 @@ hash then moved `3071feac85e6c518` → `67ce556f4a684e7e` for doc comments only 
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a `remove*` given a slice borrowed from the engine itself** — `removeRole`, `removeStaticSoD` and `removePermission` free the stored string before their last comparison with the argument, so passing the engine's own copy reads freed memory.
 - **A pair of one role with itself** (`addStaticSoD(a, a)`): the first assignment of `a` is accepted and a
   repeated one is `ConflictingRole`; the Casbin source read would refuse the first. Found 2026-12-23, not changed.
 

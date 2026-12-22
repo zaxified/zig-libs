@@ -253,18 +253,17 @@ pub const rbac = struct {
         /// `error.UnknownRole` if `role` does not exist.
         pub fn removePermission(self: *Engine, role: []const u8, perm: Permission) error{UnknownRole}!bool {
             const rd = self.roles.getPtr(role) orelse return error.UnknownRole;
-            var removed = false;
-            var i: usize = 0;
-            while (i < rd.permissions.items.len) {
-                const p = rd.permissions.items[i];
+            // A grant is stored once (`addPermission`), so stop at it: `perm`
+            // may hold the very strings freed here.
+            for (rd.permissions.items, 0..) |p, i| {
                 if (std.mem.eql(u8, p.action, perm.action) and std.mem.eql(u8, p.resource, perm.resource)) {
                     self.gpa.free(p.action);
                     self.gpa.free(p.resource);
                     _ = rd.permissions.orderedRemove(i);
-                    removed = true;
-                } else i += 1;
+                    return true;
+                }
             }
-            return removed;
+            return false;
         }
 
         /// `senior` inherits every permission `junior` has, directly and
@@ -365,20 +364,19 @@ pub const rbac = struct {
         pub fn removeStaticSoD(self: *Engine, role_a: []const u8, role_b: []const u8) error{UnknownRole}!bool {
             if (!self.roles.contains(role_a)) return error.UnknownRole;
             if (!self.roles.contains(role_b)) return error.UnknownRole;
-            var removed = false;
-            var i: usize = 0;
-            while (i < self.sod.items.len) {
-                const pair = self.sod.items[i];
+            // A pair is stored once (`addStaticSoD`), so stop at it: the
+            // arguments may be the very strings freed here.
+            for (self.sod.items, 0..) |pair, i| {
                 if ((std.mem.eql(u8, pair.a, role_a) and std.mem.eql(u8, pair.b, role_b)) or
                     (std.mem.eql(u8, pair.a, role_b) and std.mem.eql(u8, pair.b, role_a)))
                 {
                     self.gpa.free(pair.a);
                     self.gpa.free(pair.b);
                     _ = self.sod.orderedRemove(i);
-                    removed = true;
-                } else i += 1;
+                    return true;
+                }
             }
-            return removed;
+            return false;
         }
 
         fn conflicts(self: *const Engine, a: []const u8, b: []const u8) bool {
@@ -427,7 +425,8 @@ pub const rbac = struct {
             if (!self.roles.contains(role)) return error.UnknownRole;
             const set = self.assignments.getPtr(user) orelse return false;
             const kv = set.fetchRemove(role) orelse return false;
-            self.gpa.free(kv.key);
+            // Freed last: `user` may point at this very string.
+            defer self.gpa.free(kv.key);
             if (set.count() == 0) {
                 var removed = self.assignments.fetchRemove(user).?;
                 freeRoleSet(self.gpa, &removed.value);
@@ -447,8 +446,11 @@ pub const rbac = struct {
         pub fn removeRole(self: *Engine, name: []const u8) error{UnknownRole}!void {
             const gpa = self.gpa;
             var kv = self.roles.fetchRemove(name) orelse return error.UnknownRole;
+            // `name` may point into what is freed below, so every comparison
+            // uses the stored key, and the key is freed last.
+            const gone = kv.key;
+            defer gpa.free(gone);
             kv.value.deinit(gpa);
-            gpa.free(kv.key);
 
             // Hierarchy edges into the role.
             var rit = self.roles.valueIterator();
@@ -456,7 +458,7 @@ pub const rbac = struct {
                 var i: usize = 0;
                 while (i < rd.juniors.items.len) {
                     const j = rd.juniors.items[i];
-                    if (std.mem.eql(u8, j, name)) {
+                    if (std.mem.eql(u8, j, gone)) {
                         gpa.free(j);
                         _ = rd.juniors.orderedRemove(i);
                     } else i += 1;
@@ -468,7 +470,7 @@ pub const rbac = struct {
             // the slot, it never moves or reallocates.
             var ait = self.assignments.iterator();
             while (ait.next()) |e| {
-                if (e.value_ptr.fetchRemove(name)) |k| gpa.free(k.key);
+                if (e.value_ptr.fetchRemove(gone)) |k| gpa.free(k.key);
                 if (e.value_ptr.count() == 0) {
                     const user = e.key_ptr.*;
                     freeRoleSet(gpa, e.value_ptr);
@@ -481,7 +483,7 @@ pub const rbac = struct {
             var i: usize = 0;
             while (i < self.sod.items.len) {
                 const pair = self.sod.items[i];
-                if (std.mem.eql(u8, pair.a, name) or std.mem.eql(u8, pair.b, name)) {
+                if (std.mem.eql(u8, pair.a, gone) or std.mem.eql(u8, pair.b, gone)) {
                     gpa.free(pair.a);
                     gpa.free(pair.b);
                     _ = self.sod.orderedRemove(i);
@@ -1744,6 +1746,55 @@ test "sod: a pair declared over a conflicting edge or assignment saves, and the 
         // Three `r` lines, then the two records in order with the pair between or before them.
         try testing.expectEqual(@as(usize, if (edges) 5 else 6), diag.line);
     }
+}
+
+// -- removal with the engine's own strings -----------------------------------
+
+test "remove: a role named by any of the engine's own copies is removed whole" {
+    const Source = enum { role_key, edge, assignment, pair, permission };
+    for ([_]Source{ .role_key, .edge, .assignment, .pair, .permission }) |source| {
+        var e = rbac.Engine.init(testing.allocator);
+        defer e.deinit();
+        for ([_][]const u8{ "gone", "lead", "other" }) |r| try e.addRole(r);
+        try e.addPermission("gone", .{ .action = "gone", .resource = "x" });
+        try e.addHierarchy("lead", "gone");
+        try e.assignRole("u", "gone");
+        try e.addStaticSoD("gone", "other");
+        const name: []const u8 = switch (source) {
+            .role_key => e.roles.getKey("gone").?,
+            .edge => e.roles.get("lead").?.juniors.items[0],
+            .assignment => e.assignments.get("u").?.getKey("gone").?,
+            .pair => e.sod.items[0].a,
+            .permission => e.roles.get("gone").?.permissions.items[0].action,
+        };
+        try e.removeRole(name);
+        try testing.expect(!e.roles.contains("gone"));
+        try testing.expectEqual(@as(usize, 0), e.roles.get("lead").?.juniors.items.len);
+        try testing.expectEqual(@as(usize, 0), e.assignments.count());
+        try testing.expectEqual(@as(usize, 0), e.sod.items.len);
+    }
+}
+
+test "remove: a grant, a pair and an assignment given as the engine's own strings" {
+    var e = rbac.Engine.init(testing.allocator);
+    defer e.deinit();
+    try e.addRole("r");
+    try e.addRole("s");
+    try e.addPermission("r", .{ .action = "a", .resource = "1" });
+    try e.addPermission("r", .{ .action = "b", .resource = "2" });
+    try testing.expect(try e.removePermission("r", e.roles.get("r").?.permissions.items[0]));
+    try testing.expectEqualStrings("b", e.roles.get("r").?.permissions.items[0].action);
+
+    try e.addStaticSoD("r", "s");
+    try e.addStaticSoD("s", "s");
+    try testing.expect(try e.removeStaticSoD(e.sod.items[0].a, e.sod.items[0].b));
+    try testing.expectEqual(@as(usize, 1), e.sod.items.len);
+
+    // A user named like its only role, both arguments the same stored string.
+    try e.assignRole("r", "r");
+    const held = e.assignments.get("r").?.getKey("r").?;
+    try testing.expect(try e.unassignRole(held, held));
+    try testing.expectEqual(@as(usize, 0), e.assignments.count());
 }
 
 // -- ABAC ---------------------------------------------------------------------

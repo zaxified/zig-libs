@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `removeRole`, `removePermission`, `removeStaticSoD` and `unassignRole` no longer read freed memory when an argument is a slice borrowed from the engine.
 - **2026-12-23** — **BEHAVIOURAL:** static SoD constrains the hierarchy too, as Casbin's `sod` constraint does: `addHierarchy` returns `error.ConflictingRole` when the senior role already has a direct junior exclusive with the new one, and a policy text's `sod` records now apply before its `g2` records, so a file with such a pair of edges is refused. Roles a user only inherits still do not count (documented; INCITS 359 hierarchical SSD is stricter).
 - **2026-12-22** — **BEHAVIOURAL:** `check` walks the role hierarchy iteratively, each role once (it was exponential on a ladder of diamonds and overflowed the stack on a very long chain); a hierarchy beyond a 4 KiB scratch buffer borrows from `gpa`, and a walk that cannot allocate denies. `abac` `in` over a list with no element comparable to the value is `error.TypeMismatch`, no longer `false`.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for `policy.zig` from the 2026-11-25 delta mutation run.
