@@ -33,6 +33,7 @@ modules/dtls/src/Connection.zig	1
 modules/dtls/src/Connection12.zig	4
 modules/dtls/src/suitehash.zig	1
 modules/ecvrf/src/ecvrf.zig	1
+modules/fss/src/dpf.zig	1
 modules/hpke/src/schedule.zig	1
 modules/idempotency/src/root.zig	2
 modules/iec62351/src/acse.zig	1

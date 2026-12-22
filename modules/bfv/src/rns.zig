@@ -24,9 +24,11 @@ pub const Basis = struct {
 
     pub fn init(primes: []const u64) !Basis {
         if (primes.len == 0) return error.EmptyBasis;
+        var product: u128 = 1;
         for (primes, 0..) |p, i| {
             if (!ma.isPrime(p)) return error.NotPrime;
             for (primes[0..i]) |q| if (p == q) return error.DuplicatePrime;
+            product = std.math.mul(u128, product, p) catch return error.BasisTooLarge;
         }
         return .{ .primes = primes };
     }
@@ -37,8 +39,8 @@ pub const Basis = struct {
 
     /// Decompose an integer `x < 2^128` into its residues, written into
     /// `out` (length == number of primes).
-    pub fn decompose(self: Basis, x: u128, out: []u64) void {
-        std.debug.assert(out.len == self.primes.len);
+    pub fn decompose(self: Basis, x: u128, out: []u64) error{WrongLength}!void {
+        if (out.len != self.primes.len) return error.WrongLength;
         for (self.primes, out) |p, *r| r.* = @intCast(x % p);
     }
 
@@ -46,8 +48,8 @@ pub const Basis = struct {
     /// `[0, ∏ primes)`. Uses `u128` accumulation, so the product of primes
     /// must fit in `u128` (true for all Part-1 KAT/test parameter sets;
     /// production RNS never materialises this integer — it stays in residues).
-    pub fn reconstruct(self: Basis, residues: []const u64) u128 {
-        std.debug.assert(residues.len == self.primes.len);
+    pub fn reconstruct(self: Basis, residues: []const u64) error{WrongLength}!u128 {
+        if (residues.len != self.primes.len) return error.WrongLength;
         var m: u128 = 1;
         for (self.primes) |p| m *= p;
         var acc: u128 = 0;
@@ -57,7 +59,8 @@ pub const Basis = struct {
             const inv = ma.invMod(mi_mod_p, p) catch unreachable; // gcd(mi,p)=1
             // term = r * mi * inv  (mod m); reduce mi*inv mod p first to bound size
             const coeff: u64 = ma.mulMod(r, inv, p); // < p
-            acc = (acc + mi * @as(u128, coeff)) % m;
+            // Both summands are below `m`, their sum may pass u128.
+            acc = @intCast((@as(u256, acc) + mi * @as(u128, coeff)) % m);
         }
         return acc;
     }
@@ -73,9 +76,9 @@ pub const Basis = struct {
     /// residues of the same integer in `dst` basis. Correct but O(reconstruct)
     /// — the fast RNS base conversion (Bajard/Halevi-Polyakov) is a gated /
     /// deferred increment. Requires this basis's product to fit in `u128`.
-    pub fn convertExact(self: Basis, residues: []const u64, dst: Basis, out: []u64) void {
-        const x = self.reconstruct(residues);
-        dst.decompose(x, out);
+    pub fn convertExact(self: Basis, residues: []const u64, dst: Basis, out: []u64) error{WrongLength}!void {
+        const x = try self.reconstruct(residues);
+        try dst.decompose(x, out);
     }
 };
 
@@ -90,8 +93,8 @@ test "decompose → reconstruct round-trip" {
     var res: [2]u64 = undefined;
     var v: u128 = 0;
     while (v < 1649) : (v += 1) {
-        basis.decompose(v, &res);
-        try testing.expectEqual(v, basis.reconstruct(&res));
+        try basis.decompose(v, &res);
+        try testing.expectEqual(v, try basis.reconstruct(&res));
     }
 }
 
@@ -101,8 +104,8 @@ test "reconstruct on 3 word-size primes" {
     const basis = try Basis.init(&primes);
     var res: [3]u64 = undefined;
     const x: u128 = 123456789012345;
-    basis.decompose(x, &res);
-    try testing.expectEqual(x, basis.reconstruct(&res));
+    try basis.decompose(x, &res);
+    try testing.expectEqual(x, try basis.reconstruct(&res));
 }
 
 test "base conversion between two bases agrees with reconstruct" {
@@ -112,8 +115,8 @@ test "base conversion between two bases agrees with reconstruct" {
     const bb = try Basis.init(&b);
     var ra: [2]u64 = undefined;
     var rb: [2]u64 = undefined;
-    ba.decompose(500, &ra);
-    ba.convertExact(&ra, bb, &rb);
+    try ba.decompose(500, &ra);
+    try ba.convertExact(&ra, bb, &rb);
     try testing.expectEqual(@as(u64, 500 % 193), rb[0]);
     try testing.expectEqual(@as(u64, 500 % 257), rb[1]);
 }
@@ -122,4 +125,33 @@ test "init rejects non-prime and duplicate bases" {
     try testing.expectError(error.NotPrime, Basis.init(&[_]u64{ 17, 100 }));
     try testing.expectError(error.DuplicatePrime, Basis.init(&[_]u64{ 17, 17 }));
     try testing.expectError(error.EmptyBasis, Basis.init(&[_]u64{}));
+}
+
+test "sweep: a basis past u128 and buffers of the wrong length are errors" {
+    const wide = [_]u64{ 36028797018652673, 36028797017571329, 18014398508400641 };
+    try testing.expectError(error.BasisTooLarge, Basis.init(&wide)); // 164 bits
+    const basis = try Basis.init(&.{ 17, 97 });
+    var three: [3]u64 = undefined;
+    var one: [1]u64 = undefined;
+    try testing.expectError(error.WrongLength, basis.decompose(1, &three));
+    try testing.expectError(error.WrongLength, basis.decompose(1, &one));
+    try testing.expectError(error.WrongLength, basis.reconstruct(&three));
+    try testing.expectError(error.WrongLength, basis.reconstruct(&one));
+    const dst = try Basis.init(&.{ 193, 257 });
+    var two: [2]u64 = undefined;
+    try testing.expectError(error.WrongLength, basis.convertExact(&one, dst, &two));
+    try testing.expectError(error.WrongLength, basis.convertExact(&.{ 1, 1 }, dst, &three));
+}
+
+test "sweep: reconstruct near the top of u128 does not wrap" {
+    // Two primes just under 2^62 and 13: the product is just under 2^128, so
+    // `acc + term` passes u128.
+    const basis = try Basis.init(&.{ 4611686018427387847, 4611686018427387817, 13 });
+    const m = basis.modulus();
+    try testing.expect(m > 1 << 127);
+    var res: [3]u64 = undefined;
+    for ([_]u128{ 0, 1, m / 2, m - 2, m - 1 }) |v| {
+        try basis.decompose(v, &res);
+        try testing.expectEqual(v, try basis.reconstruct(&res));
+    }
 }

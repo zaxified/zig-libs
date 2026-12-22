@@ -151,7 +151,7 @@ fn benchReconstruct(comptime P: params.Params, iters: usize) void {
 
     var sink: u128 = 0;
     var t0 = nowNs();
-    for (0..iters) |it| sink +%= basis.reconstruct(&corpus[it & 255]);
+    for (0..iters) |it| sink +%= basis.reconstruct(&corpus[it & 255]) catch unreachable;
     const t_ref = nowNs() - t0;
     std.mem.doNotOptimizeAway(sink);
 
@@ -202,21 +202,21 @@ fn benchMul(comptime P: params.Params, iters: usize) void {
     // their components differently. That is not a measurement of either.
     var t0 = nowNs();
     for (0..iters) |_| {
-        var r = inst.mulExactRef(&x, &y);
+        var r = inst.mulExactRef(&x, &y) catch unreachable;
         std.mem.doNotOptimizeAway(&r);
     }
     const t_ref = nowNs() - t0;
 
     t0 = nowNs();
     for (0..iters) |_| {
-        var r = inst.mulRnsNtt(&x, &y);
+        var r = inst.mulRnsNtt(&x, &y) catch unreachable;
         std.mem.doNotOptimizeAway(&r);
     }
     const t_fast = nowNs() - t0;
 
     t0 = nowNs();
     for (0..iters) |_| {
-        var r = inst.mulBehz(&x, &y);
+        var r = inst.mulBehz(&x, &y) catch unreachable;
         std.mem.doNotOptimizeAway(&r);
     }
     const t_behz = nowNs() - t0;
@@ -248,10 +248,10 @@ fn benchRescale(comptime P: params.Params, iters: usize) void {
     // actually sees (a uniform random `TensorI` would be far too large and a
     // small one far too easy).
     var lift: [3][P.n]B.TensorI = undefined;
-    inst.tensorExactLift(&x, &y, &lift);
+    inst.tensorExactLift(&x, &y, &lift) catch unreachable;
     var tq: [3]B.Ring = undefined;
     var ta: [3][B.num_rs + 1][P.n]u64 = undefined;
-    inst.tensorAll(&x, &y, &tq, &ta);
+    inst.tensorAll(&x, &y, &tq, &ta) catch unreachable;
 
     var t0 = nowNs();
     for (0..iters) |_| {
@@ -389,7 +389,7 @@ fn benchSecurity() void {
     const iters: usize = 5;
     const t0 = nowNs();
     for (0..iters) |_| {
-        var r = inst.mulBehz(&x, &y);
+        var r = inst.mulBehz(&x, &y) catch unreachable;
         std.mem.doNotOptimizeAway(&r);
     }
     const dt = nowNs() - t0;

@@ -90,8 +90,10 @@ const mpf = @import("mpf.zig");
 pub const Mpf = mpf.Mpf;
 /// `MpfWith(P, n, L, k)` — the same, with the PRG chosen explicitly.
 pub const MpfWith = mpf.MpfWith;
-/// The one way `Mpf.genWithSeeds` can fail (`error.SeedReuse`). See `mpf.zig`.
+/// The one way `genWithSeeds` can fail (`error.SeedReuse`), every construction.
 pub const GenError = mpf.GenError;
+/// What the evaluators refuse (`error.IndexOutOfDomain`, `error.LengthMismatch`).
+pub const DomainError = dpf.DomainError;
 
 const dcf = @import("dcf.zig");
 pub const Dcf = dcf.Dcf;

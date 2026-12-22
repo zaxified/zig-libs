@@ -53,7 +53,7 @@ test "positive control: firstMismatch rejects an all-β (constant) sharing" {
     // A real DPF must be 0 off-target, so this must be rejected at some x≠α.
     var e0: [D.domain_size]D.Elem = @as([D.domain_size]D.Elem, @splat(0));
     var e1: [D.domain_size]D.Elem = @as([D.domain_size]D.Elem, @splat(beta));
-    const bad = D.firstMismatch(&e0, &e1, alpha, beta);
+    const bad = try D.firstMismatch(&e0, &e1, alpha, beta);
     try std.testing.expect(bad != null);
     try std.testing.expect(bad.? != @as(usize, alpha)); // wrong at an off-target point
 }
@@ -65,7 +65,7 @@ test "positive control: firstMismatch rejects an all-zero sharing (misses β at 
     const e0: [D.domain_size]D.Elem = @as([D.domain_size]D.Elem, @splat(0));
     const e1: [D.domain_size]D.Elem = @as([D.domain_size]D.Elem, @splat(0));
     // reconstructs 0 everywhere → the α point is wrong (should be β).
-    try std.testing.expectEqual(@as(?usize, @as(usize, alpha)), D.firstMismatch(&e0, &e1, alpha, beta));
+    try std.testing.expectEqual(@as(?usize, @as(usize, alpha)), try D.firstMismatch(&e0, &e1, alpha, beta));
 }
 
 // ── Core-dependent tests (GATED → SKIP until gate.core_implemented) ────────
@@ -88,12 +88,12 @@ test "full-domain correctness: Gen+EvalAll reconstruct f_{α,β} exhaustively" {
             p1.* = @truncate(i * 17 + j * 5 + 200);
         }
         var keys: [2]D.Key = undefined;
-        D.genWithSeeds(&c.a, &c.b, &s0, &s1, &keys);
+        try D.genWithSeeds(&c.a, &c.b, &s0, &s1, &keys);
         var b0: [D.domain_size]D.Elem = undefined;
         var b1: [D.domain_size]D.Elem = undefined;
-        D.evalAll(0, &keys[0], &b0);
-        D.evalAll(1, &keys[1], &b1);
-        try std.testing.expectEqual(@as(?usize, null), D.firstMismatch(&b0, &b1, c.a, c.b));
+        try D.evalAll(0, &keys[0], &b0);
+        try D.evalAll(1, &keys[1], &b1);
+        try std.testing.expectEqual(@as(?usize, null), try D.firstMismatch(&b0, &b1, c.a, c.b));
     }
 }
 
@@ -104,7 +104,7 @@ test "byte-exact KAT vs independent reference vectors (anti-self-consistency)" {
         const alpha: D.Index = @intCast(v.alpha);
         const beta: D.Elem = @intCast(v.beta);
         var keys: [2]D.Key = undefined;
-        D.genWithSeeds(&alpha, &beta, &v.seed0, &v.seed1, &keys);
+        try D.genWithSeeds(&alpha, &beta, &v.seed0, &v.seed1, &keys);
         // Gen anchor: serialized CW portion must match byte-exact.
         var cw_buf: [D.Key.cw_serialized_len]u8 = undefined;
         keys[0].serializeCw(&cw_buf);
@@ -121,8 +121,8 @@ test "byte-exact KAT vs independent reference vectors (anti-self-consistency)" {
         if (v.eval0.len != 0) {
             var b0: [D.domain_size]D.Elem = undefined;
             var b1: [D.domain_size]D.Elem = undefined;
-            D.evalAll(0, &keys[0], &b0);
-            D.evalAll(1, &keys[1], &b1);
+            try D.evalAll(0, &keys[0], &b0);
+            try D.evalAll(1, &keys[1], &b1);
             for (0..D.domain_size) |x| {
                 try std.testing.expectEqual(v.eval0[x], @as(u64, b0[x]));
                 try std.testing.expectEqual(v.eval1[x], @as(u64, b1[x]));
@@ -148,9 +148,9 @@ test "security smell test: a single key's EvalAll is ~uniform (heuristic)" {
     const s0 = @as([16]u8, @splat(0x5A));
     const s1 = @as([16]u8, @splat(0xA5));
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+    try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
     var b0: [D.domain_size]D.Elem = undefined;
-    D.evalAll(0, &keys[0], &b0);
+    try D.evalAll(0, &keys[0], &b0);
     // count distinct values — a pseudorandom share vector over 256 points
     // should be nearly all-distinct; certainly far more than 2 distinct.
     var distinct: usize = 0;
@@ -178,19 +178,19 @@ test "positive control (stronger, GATED): flipping one CW bit breaks reconstruct
     const s0 = @as([16]u8, @splat(0x11));
     const s1 = @as([16]u8, @splat(0x22));
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+    try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
     // sanity: unperturbed keys reconstruct
     var b0: [D.domain_size]D.Elem = undefined;
     var b1: [D.domain_size]D.Elem = undefined;
-    D.evalAll(0, &keys[0], &b0);
-    D.evalAll(1, &keys[1], &b1);
-    try std.testing.expectEqual(@as(?usize, null), D.firstMismatch(&b0, &b1, alpha, beta));
+    try D.evalAll(0, &keys[0], &b0);
+    try D.evalAll(1, &keys[1], &b1);
+    try std.testing.expectEqual(@as(?usize, null), try D.firstMismatch(&b0, &b1, alpha, beta));
     // flip one control-bit CW at the first level in BOTH keys (they share CWs)
     keys[0].cw[0].t_cw_l ^= 1;
     keys[1].cw[0].t_cw_l ^= 1;
-    D.evalAll(0, &keys[0], &b0);
-    D.evalAll(1, &keys[1], &b1);
-    try std.testing.expect(D.firstMismatch(&b0, &b1, alpha, beta) != null);
+    try D.evalAll(0, &keys[0], &b0);
+    try D.evalAll(1, &keys[1], &b1);
+    try std.testing.expect(try D.firstMismatch(&b0, &b1, alpha, beta) != null);
 }
 
 // ── evalFull: tree-reuse prefix evaluator vs the naive oracle ──────────────
@@ -222,12 +222,12 @@ test "evalFull == evalAll element-for-element over the FULL domain (both parties
         for (alphas, betas, 0..) |alpha, beta, i| {
             const seeds = efSeeds(@intCast(i * 7 + D.n));
             var keys: [2]D.Key = undefined;
-            D.genWithSeeds(&alpha, &beta, &seeds[0], &seeds[1], &keys);
+            try D.genWithSeeds(&alpha, &beta, &seeds[0], &seeds[1], &keys);
             inline for (.{ 0, 1 }) |b| {
                 var naive: [D.domain_size]D.Elem = undefined;
                 var fast: [D.domain_size]D.Elem = undefined;
-                D.evalAll(b, &keys[b], &naive);
-                D.evalFull(b, &keys[b], &fast);
+                try D.evalAll(b, &keys[b], &naive);
+                try D.evalFull(b, &keys[b], &fast);
                 try std.testing.expectEqualSlices(D.Elem, &naive, &fast);
             }
         }
@@ -247,9 +247,9 @@ test "evalFull over a PREFIX matches eval point-for-point (out.len far below 2^n
     for (alphas, 0..) |alpha, i| {
         const seeds = efSeeds(@intCast(100 + i));
         var keys: [2]D.Key = undefined;
-        D.genWithSeeds(&alpha, &0xC0FFEE, &seeds[0], &seeds[1], &keys);
+        try D.genWithSeeds(&alpha, &0xC0FFEE, &seeds[0], &seeds[1], &keys);
         inline for (.{ 0, 1 }) |b| {
-            D.evalFull(b, &keys[b], &fast);
+            try D.evalFull(b, &keys[b], &fast);
             for (0..prefix_len) |x| {
                 try std.testing.expectEqual(D.eval(b, &keys[b], @intCast(x)), fast[x]);
             }
@@ -261,11 +261,11 @@ test "evalFull over a PREFIX matches eval point-for-point (out.len far below 2^n
         const seeds = efSeeds(200);
         const alpha: D.Index = 150;
         var keys: [2]D.Key = undefined;
-        D.genWithSeeds(&alpha, &42, &seeds[0], &seeds[1], &keys);
+        try D.genWithSeeds(&alpha, &42, &seeds[0], &seeds[1], &keys);
         var f0: [prefix_len]D.Elem = undefined;
         var f1: [prefix_len]D.Elem = undefined;
-        D.evalFull(0, &keys[0], &f0);
-        D.evalFull(1, &keys[1], &f1);
+        try D.evalFull(0, &keys[0], &f0);
+        try D.evalFull(1, &keys[1], &f1);
         for (0..prefix_len) |x| {
             const want: D.Elem = if (x == alpha) 42 else 0;
             try std.testing.expectEqual(want, D.G.add(f0[x], f1[x]));
@@ -278,18 +278,18 @@ test "evalFull prefix boundary cases: len 0, len 1, and a non-power-of-two strad
     const D = Dpf(10, 4);
     const seeds = efSeeds(50);
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&700, &9, &seeds[0], &seeds[1], &keys);
+    try D.genWithSeeds(&700, &9, &seeds[0], &seeds[1], &keys);
     inline for (.{ 0, 1 }) |b| {
         // len 0: a defined no-op.
         var empty: [0]D.Elem = undefined;
-        D.evalFull(b, &keys[b], &empty);
+        try D.evalFull(b, &keys[b], &empty);
         // len 1: only the leftmost path.
         var one: [1]D.Elem = undefined;
-        D.evalFull(b, &keys[b], &one);
+        try D.evalFull(b, &keys[b], &one);
         try std.testing.expectEqual(D.eval(b, &keys[b], 0), one[0]);
         // 257 = 2^8 + 1 leaves: a full subtree plus a lone straddling leaf.
         var odd: [257]D.Elem = undefined;
-        D.evalFull(b, &keys[b], &odd);
+        try D.evalFull(b, &keys[b], &odd);
         for (0..odd.len) |x| {
             try std.testing.expectEqual(D.eval(b, &keys[b], @intCast(x)), odd[x]);
         }
@@ -301,7 +301,7 @@ test "evalFullWith streams the same values, each index exactly once, in order" {
     const D = Dpf(8, 4);
     const seeds = efSeeds(77);
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&33, &0xABCD, &seeds[0], &seeds[1], &keys);
+    try D.genWithSeeds(&33, &0xABCD, &seeds[0], &seeds[1], &keys);
     const count = 100;
     const Ctx = struct {
         vals: *[count]D.Elem,
@@ -317,10 +317,10 @@ test "evalFullWith streams the same values, each index exactly once, in order" {
     inline for (.{ 0, 1 }) |b| {
         var vals: [count]D.Elem = undefined;
         var next: usize = 0;
-        D.evalFullWith(b, &keys[b], count, Ctx{ .vals = &vals, .next = &next }, Ctx.emit);
+        try D.evalFullWith(b, &keys[b], count, Ctx{ .vals = &vals, .next = &next }, Ctx.emit);
         try std.testing.expectEqual(@as(usize, count), next);
         var buf: [count]D.Elem = undefined;
-        D.evalFull(b, &keys[b], &buf);
+        try D.evalFull(b, &keys[b], &buf);
         try std.testing.expectEqualSlices(D.Elem, &buf, &vals);
     }
 }
@@ -338,11 +338,11 @@ test "evalRangeWith(0, hi) reproduces evalFullWith(hi) — the lo=0 case is not 
     const D = Dpf(9, 4);
     const seeds = efSeeds(61);
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&200, &0x1357, &seeds[0], &seeds[1], &keys);
+    try D.genWithSeeds(&200, &0x1357, &seeds[0], &seeds[1], &keys);
     const count = 300;
     inline for (.{ 0, 1 }) |b| {
         var full: [count]D.Elem = undefined;
-        D.evalFull(b, &keys[b], &full);
+        try D.evalFull(b, &keys[b], &full);
 
         var ranged: [count]D.Elem = undefined;
         const Ctx = struct {
@@ -351,7 +351,7 @@ test "evalRangeWith(0, hi) reproduces evalFullWith(hi) — the lo=0 case is not 
                 ctx.out[x] = v;
             }
         };
-        D.evalRangeWith(b, &keys[b], 0, count, Ctx{ .out = &ranged }, Ctx.emit);
+        try D.evalRangeWith(b, &keys[b], 0, count, Ctx{ .out = &ranged }, Ctx.emit);
         try std.testing.expectEqualSlices(D.Elem, &full, &ranged);
     }
 }
@@ -363,11 +363,11 @@ test "evalRangeWith: disjoint shards sum to evalFull, over several shard counts 
     const D = Dpf(10, 4);
     const seeds = efSeeds(88);
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&137, &0xF00D, &seeds[0], &seeds[1], &keys);
+    try D.genWithSeeds(&137, &0xF00D, &seeds[0], &seeds[1], &keys);
     const n = 200;
 
     var want: [n]D.Elem = undefined;
-    D.evalFull(0, &keys[0], &want);
+    try D.evalFull(0, &keys[0], &want);
 
     // shard_counts includes 1 (degenerate: one shard, the whole range),
     // 2 and 3 (2 divides 200 evenly, 3 does not — 200/3 leaves a remainder
@@ -393,7 +393,7 @@ test "evalRangeWith: disjoint shards sum to evalFull, over several shard counts 
             const remaining = n - lo;
             const len = (remaining + remaining_shards - 1) / remaining_shards;
             const hi = @min(lo + len, n);
-            D.evalRangeWith(0, &keys[0], lo, hi, Ctx{ .out = &got }, Ctx.emit);
+            try D.evalRangeWith(0, &keys[0], lo, hi, Ctx{ .out = &got }, Ctx.emit);
             for (lo..hi) |x| {
                 try std.testing.expect(!saw[x]); // each leaf touched by exactly one shard
                 saw[x] = true;
@@ -411,7 +411,7 @@ test "evalRangeWith: explicit len-0 and len-1 shards at the domain start, middle
     const D = Dpf(8, 4);
     const seeds = efSeeds(99);
     var keys: [2]D.Key = undefined;
-    D.genWithSeeds(&0, &5, &seeds[0], &seeds[1], &keys); // α at the very first index
+    try D.genWithSeeds(&0, &5, &seeds[0], &seeds[1], &keys); // α at the very first index
     const Ctx = struct {
         calls: *usize,
         last_x: *usize,
@@ -426,28 +426,28 @@ test "evalRangeWith: explicit len-0 and len-1 shards at the domain start, middle
         {
             var calls: usize = 0;
             var last_x: usize = 0;
-            D.evalRangeWith(b, &keys[b], 0, 0, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
+            try D.evalRangeWith(b, &keys[b], 0, 0, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
             try std.testing.expectEqual(@as(usize, 0), calls);
         }
         // len 0 in the middle (lo == hi, both nonzero): no emits.
         {
             var calls: usize = 0;
             var last_x: usize = 0;
-            D.evalRangeWith(b, &keys[b], 40, 40, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
+            try D.evalRangeWith(b, &keys[b], 40, 40, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
             try std.testing.expectEqual(@as(usize, 0), calls);
         }
         // len 0 at the domain end: no emits.
         {
             var calls: usize = 0;
             var last_x: usize = 0;
-            D.evalRangeWith(b, &keys[b], D.domain_size, D.domain_size, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
+            try D.evalRangeWith(b, &keys[b], D.domain_size, D.domain_size, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
             try std.testing.expectEqual(@as(usize, 0), calls);
         }
         // len 1 exactly on α (index 0): the on-path single-leaf shard.
         {
             var calls: usize = 0;
             var last_x: usize = 0;
-            D.evalRangeWith(b, &keys[b], 0, 1, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
+            try D.evalRangeWith(b, &keys[b], 0, 1, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
             try std.testing.expectEqual(@as(usize, 1), calls);
             try std.testing.expectEqual(@as(usize, 0), last_x);
         }
@@ -455,7 +455,7 @@ test "evalRangeWith: explicit len-0 and len-1 shards at the domain start, middle
         {
             var calls: usize = 0;
             var last_x: usize = 0;
-            D.evalRangeWith(b, &keys[b], D.domain_size - 1, D.domain_size, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
+            try D.evalRangeWith(b, &keys[b], D.domain_size - 1, D.domain_size, Ctx{ .calls = &calls, .last_x = &last_x }, Ctx.emit);
             try std.testing.expectEqual(@as(usize, 1), calls);
             try std.testing.expectEqual(D.domain_size - 1, last_x);
         }
@@ -474,14 +474,118 @@ test "evalRangeWith: explicit len-0 and len-1 shards at the domain start, middle
                 ctx.out.* = v;
             }
         };
-        D.evalRangeWith(0, &keys[0], 0, 1, OnCtx{ .out = &a0_on }, OnCtx.emit);
-        D.evalRangeWith(1, &keys[1], 0, 1, OnCtx{ .out = &a1_on }, OnCtx.emit);
+        try D.evalRangeWith(0, &keys[0], 0, 1, OnCtx{ .out = &a0_on }, OnCtx.emit);
+        try D.evalRangeWith(1, &keys[1], 0, 1, OnCtx{ .out = &a1_on }, OnCtx.emit);
         try std.testing.expectEqual(@as(D.Elem, 5), D.G.add(a0_on, a1_on));
 
         var a0_off: D.Elem = undefined;
         var a1_off: D.Elem = undefined;
-        D.evalRangeWith(0, &keys[0], 1, 2, OnCtx{ .out = &a0_off }, OnCtx.emit);
-        D.evalRangeWith(1, &keys[1], 1, 2, OnCtx{ .out = &a1_off }, OnCtx.emit);
+        try D.evalRangeWith(0, &keys[0], 1, 2, OnCtx{ .out = &a0_off }, OnCtx.emit);
+        try D.evalRangeWith(1, &keys[1], 1, 2, OnCtx{ .out = &a1_off }, OnCtx.emit);
         try std.testing.expectEqual(@as(D.Elem, 0), D.G.add(a0_off, a1_off));
     }
+}
+
+test "sweep: every genWithSeeds refuses two equal root seeds" {
+    const s0: fss.prg.Seed = @splat(0x42);
+    var s1 = s0;
+    const D = fss.Dpf(6, 4);
+    const C = fss.Dcf(6, 4);
+    const I = fss.Idpf(6, 4);
+    var dk: [2]D.Key = undefined;
+    var ck: [2]C.Key = undefined;
+    var ik: [2]I.Key = undefined;
+    const betas: [6]I.Elem = @splat(1);
+    try std.testing.expectError(error.SeedReuse, D.genWithSeeds(&5, &1, &s0, &s1, &dk));
+    try std.testing.expectError(error.SeedReuse, C.genWithSeeds(&5, &1, &s0, &s1, &ck));
+    try std.testing.expectError(error.SeedReuse, I.genWithSeeds(&5, &betas, &s0, &s1, &ik));
+    // One differing bit, in the last byte, is enough.
+    s1[15] ^= 0x80;
+    try D.genWithSeeds(&5, &1, &s0, &s1, &dk);
+    try C.genWithSeeds(&5, &1, &s0, &s1, &ck);
+    try I.genWithSeeds(&5, &betas, &s0, &s1, &ik);
+}
+
+const Calls = struct {
+    n: usize = 0,
+    fn one(self: *Calls, _: usize, _: u32) void {
+        self.n += 1;
+    }
+    fn each(self: *Calls, _: usize, _: *const [2]u32) void {
+        self.n += 1;
+    }
+};
+
+test "sweep: DPF and DCF evaluators refuse a count, range or buffer outside the domain" {
+    const D = fss.Dpf(3, 4);
+    const C = fss.Dcf(3, 4);
+    const s0: fss.prg.Seed = @splat(1);
+    const s1: fss.prg.Seed = @splat(2);
+    var dk: [2]D.Key = undefined;
+    var ck: [2]C.Key = undefined;
+    try D.genWithSeeds(&5, &1, &s0, &s1, &dk);
+    try C.genWithSeeds(&5, &1, &s0, &s1, &ck);
+    var short: [7]u32 = undefined;
+    var long: [9]u32 = undefined;
+    var full: [8]u32 = undefined;
+    const len = error.LengthMismatch;
+    const dom = error.IndexOutOfDomain;
+    try std.testing.expectError(len, D.evalAll(0, &dk[0], &short));
+    try std.testing.expectError(len, D.evalAll(0, &dk[0], &long));
+    try std.testing.expectError(len, C.evalAll(0, &ck[0], &short));
+    try std.testing.expectError(len, C.evalAll(0, &ck[0], &long));
+    try std.testing.expectError(len, D.evalFull(0, &dk[0], &long));
+    try D.evalFull(0, &dk[0], &full);
+    try std.testing.expectError(len, D.firstMismatch(&short, &full, 5, 1));
+    try std.testing.expectError(len, D.firstMismatch(&full, &long, 5, 1));
+
+    var calls: Calls = .{};
+    try std.testing.expectError(dom, D.evalFullWith(0, &dk[0], 9, &calls, Calls.one));
+    try std.testing.expectError(dom, D.evalRangeWith(0, &dk[0], 0, 9, &calls, Calls.one));
+    try std.testing.expectError(dom, D.evalRangeWith(0, &dk[0], 5, 4, &calls, Calls.one));
+    try std.testing.expectEqual(@as(usize, 0), calls.n);
+    try D.evalFullWith(0, &dk[0], 8, &calls, Calls.one);
+    try D.evalRangeWith(0, &dk[0], 8, 8, &calls, Calls.one);
+    try D.evalRangeWith(0, &dk[0], 3, 8, &calls, Calls.one);
+    try std.testing.expectEqual(@as(usize, 13), calls.n);
+}
+
+test "sweep: Mpf evaluators refuse a count or buffer outside the domain" {
+    const M = fss.Mpf(3, 4, 2);
+    const s0 = [2]fss.prg.Seed{ @splat(1), @splat(2) };
+    const s1 = [2]fss.prg.Seed{ @splat(3), @splat(4) };
+    var keys: [2]M.Key = undefined;
+    try M.genWithSeeds(&.{ 1, 2 }, &.{ 1, 1 }, &s0, &s1, &keys);
+    var short: [7]u32 = undefined;
+    var long: [9]u32 = undefined;
+    var full: [8]u32 = undefined;
+    const len = error.LengthMismatch;
+    try std.testing.expectError(len, M.evalAll(0, &keys[0], &short));
+    try std.testing.expectError(len, M.evalAll(0, &keys[0], &long));
+    try std.testing.expectError(len, M.evalFull(0, &keys[0], &long));
+    try std.testing.expectError(len, M.firstMismatch(&short, &full, .{ 1, 2 }, .{ 1, 1 }));
+    try std.testing.expectError(len, M.firstMismatch(&full, &long, .{ 1, 2 }, .{ 1, 1 }));
+    var calls: Calls = .{};
+    try std.testing.expectError(error.IndexOutOfDomain, M.evalFullWith(0, &keys[0], 9, &calls, Calls.one));
+    try std.testing.expectError(error.IndexOutOfDomain, M.evalEachFullWith(0, &keys[0], 9, &calls, Calls.each));
+    try std.testing.expectEqual(@as(usize, 0), calls.n);
+    try M.evalEachFullWith(0, &keys[0], 8, &calls, Calls.each);
+    try std.testing.expectEqual(@as(usize, 8), calls.n);
+}
+
+test "sweep: Idpf.evalPrefix refuses a level or prefix outside the tree" {
+    const I = fss.Idpf(4, 4);
+    const s0: fss.prg.Seed = @splat(1);
+    const s1: fss.prg.Seed = @splat(2);
+    const betas: [4]I.Elem = @splat(1);
+    var keys: [2]I.Key = undefined;
+    try I.genWithSeeds(&9, &betas, &s0, &s1, &keys);
+    const dom = error.IndexOutOfDomain;
+    try std.testing.expectError(dom, I.evalPrefix(0, &keys[0], 0, 0));
+    try std.testing.expectError(dom, I.evalPrefix(1, &keys[1], 5, 0));
+    try std.testing.expectError(dom, I.evalPrefix(0, &keys[0], std.math.maxInt(usize), 0));
+    try std.testing.expectError(dom, I.evalPrefix(0, &keys[0], 1, 2));
+    try std.testing.expectError(dom, I.evalPrefix(0, &keys[0], 3, 8));
+    _ = try I.evalPrefix(0, &keys[0], 1, 1);
+    _ = try I.evalPrefix(0, &keys[0], 4, 15);
 }

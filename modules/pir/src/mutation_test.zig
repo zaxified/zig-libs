@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const root = @import("root.zig");
+const fss = @import("fss");
 const testing = std.testing;
 
 fn mutSeed(tag: u64) [16]u8 {
@@ -168,8 +169,8 @@ test "mutation 2026-11-27: Multi.reconstruct and answerAggregate check every len
     a1[6] = 0;
     var recs: [3 * record_len]u8 = undefined;
     try M.reconstruct(a0[0..need], a1[0..need], record_len, &recs);
-    try testing.expectEqualSlices(u8, db.record(1), recs[0..record_len]);
-    try testing.expectEqualSlices(u8, db.record(3), recs[2 * record_len ..][0..record_len]);
+    try testing.expectEqualSlices(u8, try db.record(1), recs[0..record_len]);
+    try testing.expectEqualSlices(u8, try db.record(3), recs[2 * record_len ..][0..record_len]);
     // each of the two answers one word too long (a shorter one would trip a bounds check anyway)
     try testing.expectError(error.AnswerLengthMismatch, M.reconstruct(a0[0..7], a1[0..need], record_len, &recs));
     try testing.expectError(error.AnswerLengthMismatch, M.reconstruct(a0[0..need], a1[0..7], record_len, &recs));
@@ -231,7 +232,7 @@ test "mutation 2026-11-27: Verified.reconstruct and reconstructFromBytes check t
     }
     var rec: [record_len]u8 = undefined;
     try VV.reconstruct(&q.secret, v[0][0..2], v[1][0..2], t[0][0..3], t[1][0..3], &rec);
-    try testing.expectEqualSlices(u8, db.record(4), &rec);
+    try testing.expectEqualSlices(u8, try db.record(4), &rec);
 
     // one answer too long at a time
     try testing.expectError(error.AnswerLengthMismatch, VV.reconstruct(&q.secret, v[0][0..3], v[1][0..2], t[0][0..3], t[1][0..3], &rec));
@@ -251,7 +252,7 @@ test "mutation 2026-11-27: Verified.reconstruct and reconstructFromBytes check t
     const tn = 3 * VV.tag_word_len;
     var rec2: [record_len]u8 = undefined;
     try VV.reconstructFromBytes(&q.secret, vb[0][0..8], vb[1][0..8], tb[0][0..tn], tb[1][0..tn], &rec2);
-    try testing.expectEqualSlices(u8, db.record(4), &rec2);
+    try testing.expectEqualSlices(u8, try db.record(4), &rec2);
     try testing.expectError(error.AnswerLengthMismatch, VV.reconstructFromBytes(&q.secret, vb[0][0..9], vb[1][0..8], tb[0][0..tn], tb[1][0..tn], &rec2));
     try testing.expectError(error.AnswerLengthMismatch, VV.reconstructFromBytes(&q.secret, vb[0][0..8], vb[1][0..9], tb[0][0..tn], tb[1][0..tn], &rec2));
     try testing.expectError(error.AnswerLengthMismatch, VV.reconstructFromBytes(&q.secret, vb[0][0..8], vb[1][0..8], tb[0][0 .. tn + 1], tb[1][0..tn], &rec2));
@@ -294,4 +295,21 @@ test "mutation 2026-11-27: a mis-sized value answer is a length error even when 
     try testing.expectError(error.AnswerRejected, VV.reconstructFromBytes(&q.secret, vb[0][0..8], vb[1][0..8], &tb[0], &tb[1], &rec));
     try testing.expectError(error.AnswerLengthMismatch, VV.reconstructFromBytes(&q.secret, vb[0][0..9], vb[1][0..8], &tb[0], &tb[1], &rec));
     try testing.expectError(error.AnswerLengthMismatch, VV.reconstructFromBytes(&q.secret, vb[0][0..8], vb[1][0..9], &tb[0], &tb[1], &rec));
+}
+
+test "sweep: a query refuses two equal root seeds, on every layer" {
+    const P = root.Pir(3, 4);
+    const seed: fss.prg.Seed = @splat(9);
+    var shares: [2]P.Share = undefined;
+    try testing.expectError(error.SeedReuse, P.query(5, &seed, &seed, &shares));
+    try testing.expectError(error.SeedReuse, P.queryKeyword("kw", &seed, &seed, &shares));
+}
+
+test "sweep: a record past the database and a zero word length are errors" {
+    var bytes: [8]u8 = @splat(7);
+    const db = try root.Database.init(&bytes, 4);
+    try testing.expectError(error.IndexOutOfDomain, db.record(2));
+    try testing.expectError(error.IndexOutOfDomain, db.record(std.math.maxInt(usize)));
+    try testing.expectEqual(@as(usize, 4), (try db.record(1)).len);
+    try testing.expectError(error.ZeroWordLen, root.wordsPerRecord(8, 0));
 }

@@ -56,11 +56,11 @@ fn setup() void {
         seed(&ms1[j], &l);
     }
     var k: [2]D.Key = undefined;
-    D.genWithSeeds(&333, &0x01020304, &s0, &s1, &k);
+    D.genWithSeeds(&333, &0x01020304, &s0, &s1, &k) catch unreachable;
     key0 = k[0];
     key1 = k[1];
     var sk: [2]DS.Key = undefined;
-    DS.genWithSeeds(&333, &0x01020304, &s0, &s1, &sk);
+    DS.genWithSeeds(&333, &0x01020304, &s0, &s1, &sk) catch unreachable;
     skey = sk[0];
     var mk: [2]M.Key = undefined;
     M.genWithSeeds(&.{ 5, 77, 200 }, &.{ 1, 2, 3 }, &ms0, &ms1, &mk) catch unreachable;
@@ -85,16 +85,16 @@ fn msinkEach(c: *usize, x: usize, v: *const [3]M.Elem) void {
 // Non-generic wrappers around the streaming (comptime-callback) entry points:
 // they hold only the key pointer and public values.
 fn dFullWith(key: *const D.Key, count: usize, c: *usize) void {
-    D.evalFullWith(0, key, count, c, sinkEmit);
+    D.evalFullWith(0, key, count, c, sinkEmit) catch unreachable;
 }
 fn dRangeWith(key: *const D.Key, lo: usize, hi: usize, c: *usize) void {
-    D.evalRangeWith(1, key, lo, hi, c, sinkEmit);
+    D.evalRangeWith(1, key, lo, hi, c, sinkEmit) catch unreachable;
 }
 fn mFullWith(key: *const M.Key, count: usize, c: *usize) void {
-    M.evalFullWith(0, key, count, c, msinkEmit);
+    M.evalFullWith(0, key, count, c, msinkEmit) catch unreachable;
 }
 fn mEachFullWith(key: *const M.Key, count: usize, c: *usize) void {
-    M.evalEachFullWith(1, key, count, c, msinkEach);
+    M.evalEachFullWith(1, key, count, c, msinkEach) catch unreachable;
 }
 
 test "STACKPROBE: no seed or key residue after any entry point" {
@@ -162,7 +162,7 @@ test "STACKPROBE: IDPF gen, evalPrefix and the key codec leave no seed or key re
     _ = try P.run("Idpf.Key.toBytes", I.Key.toBytes, .{ &ikeys[0], &ikey_bytes }, kb, .{});
     _ = try P.run("Idpf.Key.fromBytes", I.Key.fromBytes, .{ &idecoded, &ikey_bytes }, &[_][]const u8{ &ikey_bytes, &idecoded.seed }, .{});
     // The shares still reconstruct (the probe ran the real code).
-    const y = I.evalPrefix(0, &ikeys[0], 10, 333) +% I.evalPrefix(1, &ikeys[1], 10, 333);
+    const y = try I.evalPrefix(0, &ikeys[0], 10, 333) +% try I.evalPrefix(1, &ikeys[1], 10, 333);
     try std.testing.expectEqual(betas[9], y);
 }
 

@@ -68,7 +68,7 @@ test "mulPlain on a 3-component (post-multiply) ciphertext, then relinearize" {
     a.coeffs[0] = 3;
     b.coeffs[1] = 5;
     m.coeffs[2] = 7;
-    const ab = inst.mul(&inst.encryptForTest(&kp.pk, &a, rnd), &inst.encryptForTest(&kp.pk, &b, rnd));
+    const ab = try inst.mul(&inst.encryptForTest(&kp.pk, &a, rnd), &inst.encryptForTest(&kp.pk, &b, rnd));
     const abm = inst.relinearize(&inst.mulPlain(&ab, &m), &rlk);
     const want = B.Plaintext.mulRef(&B.Plaintext.mulRef(&a, &b), &m);
     try testing.expectEqualSlices(u64, &want.coeffs, &inst.decrypt(&kp.sk, &abm).coeffs);
@@ -91,7 +91,7 @@ test "batching + Galois: row rotations left/right and the row swap, slot-wise mu
     for ([_]i64{ 1, 3, -1, 7, 8 }) |steps| {
         var gk: B.GaloisKey = undefined;
         try inst.genGaloisKeyForTest(&kp.sk, B.galoisElement(steps), rnd, &gk);
-        const got = enc.decodeSlots(&inst.decrypt(&kp.sk, &inst.applyGalois(&ct, &gk)));
+        const got = enc.decodeSlots(&inst.decrypt(&kp.sk, &try inst.applyGalois(&ct, &gk)));
         const k: usize = @intCast(@mod(steps, @as(i64, row)));
         for (0..row) |c| {
             try testing.expectEqual(vals[(c + k) % row], got[c]);
@@ -100,7 +100,7 @@ test "batching + Galois: row rotations left/right and the row swap, slot-wise mu
     }
     var swap: B.GaloisKey = undefined;
     try inst.genGaloisKeyForTest(&kp.sk, B.galois_row_swap, rnd, &swap);
-    const swapped = enc.decodeSlots(&inst.decrypt(&kp.sk, &inst.applyGalois(&ct, &swap)));
+    const swapped = enc.decodeSlots(&inst.decrypt(&kp.sk, &try inst.applyGalois(&ct, &swap)));
     try testing.expectEqualSlices(u64, vals[row..], swapped[0..row]);
     try testing.expectEqualSlices(u64, vals[0..row], swapped[row..]);
 
@@ -186,7 +186,7 @@ test "codecs: every object round-trips; foreign parameters, bad residues and len
     try testing.expectEqual(B.ciphertextBytes(2), ctb.len);
     const ct2 = try B.decodeCiphertext(ctb);
     try testing.expectEqualSlices(u64, &pt.coeffs, &inst.decrypt(&sk2, &ct2).coeffs);
-    const c3 = inst.mul(&ct2, &ct2);
+    const c3 = try inst.mul(&ct2, &ct2);
     const c3b = try B.encodeCiphertext(&c3, &buf);
     const c3d = try B.decodeCiphertext(c3b);
     try testing.expectEqual(@as(usize, 3), c3d.len);
@@ -246,12 +246,88 @@ test "secure(4096, 65537, tc128): encrypt, multiply, relinearize, rotate, decryp
     }
     const ca = inst.encryptForTest(&kp.pk, &(try enc.encodeSlots(&a)), rnd);
     const cb = inst.encryptForTest(&kp.pk, &(try enc.encodeSlots(&b)), rnd);
-    const prod = inst.relinearize(&inst.mul(&ca, &cb), &rlk);
+    const prod = inst.relinearize(&try inst.mul(&ca, &cb), &rlk);
     const got = enc.decodeSlots(&inst.decrypt(&kp.sk, &prod));
     for (0..4096) |s| try testing.expectEqual(a[s] * b[s] % 65537, got[s]);
     try testing.expect(inst.noiseBudget(&kp.sk, &prod) > 20);
     var gk: B.GaloisKey = undefined;
     try inst.genGaloisKeyForTest(&kp.sk, B.galoisElement(1), rnd, &gk);
-    const rot = enc.decodeSlots(&inst.decrypt(&kp.sk, &inst.applyGalois(&prod, &gk)));
+    const rot = enc.decodeSlots(&inst.decrypt(&kp.sk, &try inst.applyGalois(&prod, &gk)));
     for (0..2048) |c| try testing.expectEqual(got[(c + 1) % 2048], rot[c]);
+}
+
+test "sweep: add and sub take a fresh ciphertext and a product in either order; relinearize keeps a fresh one" {
+    const B = Bfv(params.test_mul);
+    const inst = try B.init();
+    var prng = std.Random.DefaultPrng.init(0x5ee9);
+    const rnd = prng.random();
+    var kp: B.KeyPair = undefined;
+    inst.keyGenForTest(rnd, &kp);
+    var rlk: B.RelinKey = undefined;
+    inst.genRelinKeyForTest(&kp.sk, rnd, &rlk);
+    var a = B.Plaintext.zero(16);
+    var b = B.Plaintext.zero(16);
+    var c = B.Plaintext.zero(16);
+    a.coeffs[0] = 3;
+    b.coeffs[1] = 5;
+    c.coeffs[1] = 2;
+    c.coeffs[2] = 7;
+    const ab = try inst.mul(&inst.encryptForTest(&kp.pk, &a, rnd), &inst.encryptForTest(&kp.pk, &b, rnd));
+    const fresh = inst.encryptForTest(&kp.pk, &c, rnd);
+    try testing.expectEqual(@as(usize, 3), ab.len);
+    try testing.expectEqual(@as(usize, 2), fresh.len);
+    const m = B.Plaintext.mulRef(&a, &b);
+
+    for ([_]B.Ciphertext{ inst.add(&ab, &fresh), inst.add(&fresh, &ab) }) |sum| {
+        try testing.expectEqual(@as(usize, 3), sum.len);
+        const want = B.Plaintext.addRef(&m, &c);
+        try testing.expectEqualSlices(u64, &want.coeffs, &inst.decrypt(&kp.sk, &sum).coeffs);
+    }
+
+    const down = inst.sub(&ab, &fresh);
+    const up = inst.sub(&fresh, &ab);
+    try testing.expectEqual(@as(usize, 3), down.len);
+    try testing.expectEqual(@as(usize, 3), up.len);
+    const got_down = inst.decrypt(&kp.sk, &down);
+    const got_up = inst.decrypt(&kp.sk, &up);
+    for (m.coeffs, c.coeffs, got_down.coeffs, got_up.coeffs) |x, y, d, u| {
+        try testing.expectEqual((x + 16 - y) % 16, d);
+        try testing.expectEqual((y + 16 - x) % 16, u);
+    }
+
+    // What sits past `len` is not part of the ciphertext.
+    var junk = fresh;
+    junk.components[2] = ab.components[2];
+    const want_sum = B.Plaintext.addRef(&m, &c);
+    for ([_]B.Ciphertext{ inst.add(&junk, &ab), inst.add(&ab, &junk) }) |sum| {
+        try testing.expectEqualSlices(u64, &want_sum.coeffs, &inst.decrypt(&kp.sk, &sum).coeffs);
+    }
+    const kept = inst.relinearize(&junk, &rlk);
+    try testing.expectEqualSlices(u64, &c.coeffs, &inst.decrypt(&kp.sk, &kept).coeffs);
+
+    const same = inst.relinearize(&fresh, &rlk);
+    try testing.expectEqual(@as(usize, 2), same.len);
+    try testing.expectEqualSlices(u64, &c.coeffs, &inst.decrypt(&kp.sk, &same).coeffs);
+}
+
+test "sweep: multiply and rotate refuse an unrelinearized product" {
+    const B = Bfv(test_batch);
+    const inst = try B.init();
+    var prng = std.Random.DefaultPrng.init(0x5eea);
+    const rnd = prng.random();
+    var kp: B.KeyPair = undefined;
+    inst.keyGenForTest(rnd, &kp);
+    var gk: B.GaloisKey = undefined;
+    try inst.genGaloisKeyForTest(&kp.sk, B.galois_row_swap, rnd, &gk);
+    const pt = randomPlain(B, rnd);
+    const fresh = inst.encryptForTest(&kp.pk, &pt, rnd);
+    const prod = try inst.mul(&fresh, &fresh);
+    const bad = error.BadComponentCount;
+    for ([_][2]*const B.Ciphertext{ .{ &prod, &fresh }, .{ &fresh, &prod } }) |p| {
+        try testing.expectError(bad, inst.mul(p[0], p[1]));
+        try testing.expectError(bad, inst.mulRnsNtt(p[0], p[1]));
+        try testing.expectError(bad, inst.mulBehz(p[0], p[1]));
+        try testing.expectError(bad, inst.mulExactRef(p[0], p[1]));
+    }
+    try testing.expectError(bad, inst.applyGalois(&prod, &gk));
 }

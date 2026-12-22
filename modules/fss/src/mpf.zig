@@ -106,15 +106,12 @@ const burn = @import("burn.zig");
 
 const Seed = prg_mod.Seed;
 
+const DomainError = dpf_mod.DomainError;
+
 /// The only way `Gen` can fail. Not a cryptographic failure — a caller
 /// contract violation, caught because its consequence is a direct leak of the
 /// relationship between the shared points (see the module doc).
-pub const GenError = error{
-    /// two of the `2k` root seeds are byte-identical. See the module doc:
-    /// seed reuse across instances makes shared index prefixes visible in the
-    /// correction words.
-    SeedReuse,
-};
+pub const GenError = dpf_mod.GenError;
 
 /// A 2-party `k`-point FSS scheme over domain `{0,1}^n_bits`, output group
 /// `Z_{2^{8*out_bytes}}`. `k == 1` is exactly `Dpf(n_bits, out_bytes)`
@@ -250,7 +247,7 @@ pub fn MpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
             try requireDistinctSeeds(s0, s1);
             for (0..k) |j| {
                 var pair: [2]Dpf.Key = undefined;
-                Dpf.genWithSeeds(&alphas[j], &betas[j], &s0[j], &s1[j], &pair);
+                try Dpf.genWithSeeds(&alphas[j], &betas[j], &s0[j], &s1[j], &pair);
                 out[0].keys[j] = pair[0];
                 out[1].keys[j] = pair[1];
             }
@@ -285,8 +282,8 @@ pub fn MpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
         /// independent of the interleaved walk below, which makes it the
         /// differential oracle that walk is tested against. Use `evalFull`
         /// when you want the result fast.
-        pub fn evalAll(b: u1, key: *const Key, out: []Elem) void {
-            std.debug.assert(out.len == domain_size);
+        pub fn evalAll(b: u1, key: *const Key, out: []Elem) DomainError!void {
+            if (out.len != domain_size) return error.LengthMismatch;
             var x: usize = 0;
             while (x < domain_size) : (x += 1) out[x] = eval(b, key, @intCast(x)); // every `eval` burns itself
         }
@@ -327,10 +324,10 @@ pub fn MpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
             count: usize,
             context: anytype,
             comptime emit: fn (@TypeOf(context), usize, *const [k]Elem) void,
-        ) void {
+        ) DomainError!void {
+            if (count > domain_size) return error.IndexOutOfDomain;
             const B = struct {
                 fn body(b_: u1, key_: *const Key, count_: usize, ctx: @TypeOf(context)) void {
-                    std.debug.assert(count_ <= domain_size);
                     var s: [k]Seed = undefined;
                     var t: [k]u1 = undefined;
                     for (0..k) |j| {
@@ -430,23 +427,23 @@ pub fn MpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
             count: usize,
             context: anytype,
             comptime emit: fn (@TypeOf(context), usize, Elem) void,
-        ) void {
+        ) DomainError!void {
             const Sink = SumSink(@TypeOf(context), emit);
-            evalEachFullWith(b, key, count, context, Sink.each);
+            try evalEachFullWith(b, key, count, context, Sink.each);
         }
 
         /// **EvalFull** — `eval` over the domain prefix `[0, out.len)` into
         /// `out`, in one interleaved walk. Materializing form of
         /// `evalFullWith`; `evalAll` is the naive full-domain oracle it is
         /// checked against.
-        pub fn evalFull(b: u1, key: *const Key, out: []Elem) void {
-            std.debug.assert(out.len <= domain_size);
+        pub fn evalFull(b: u1, key: *const Key, out: []Elem) DomainError!void {
+            if (out.len > domain_size) return error.LengthMismatch;
             const sink = struct {
                 fn emit(o: []Elem, x: usize, v: Elem) void {
                     o[x] = v;
                 }
             };
-            evalFullWith(b, key, out.len, out, sink.emit);
+            try evalFullWith(b, key, out.len, out, sink.emit);
         }
 
         /// Full-domain correctness oracle: the first `x` where
@@ -462,8 +459,8 @@ pub fn MpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
             eval1: []const Elem,
             alphas: [k]Index,
             betas: [k]Elem,
-        ) ?usize {
-            std.debug.assert(eval0.len == domain_size and eval1.len == domain_size);
+        ) DomainError!?usize {
+            if (eval0.len != domain_size or eval1.len != domain_size) return error.LengthMismatch;
             var x: usize = 0;
             while (x < domain_size) : (x += 1) {
                 var want: Elem = 0;

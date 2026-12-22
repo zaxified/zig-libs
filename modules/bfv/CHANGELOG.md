@@ -5,6 +5,23 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** `mul`, `mulRnsNtt`, `mulBehz`, `mulExactRef`
+  and `applyGalois` return `ComponentError!Ciphertext`, `tensorExactLift` and
+  `tensorAll` return `ComponentError!void` (`error.BadComponentCount`) for an
+  input that does not have two components; in ReleaseFast the third component
+  of an unrelinearized product was dropped and the answer was wrong. Callers
+  add `try`.
+- **2026-12-22** — **BREAKING:** `rns.Basis.decompose`, `reconstruct` and
+  `convertExact` return `error.WrongLength` for a slice of the wrong length
+  (they asserted), and `Basis.init` returns `error.BasisTooLarge` for a prime
+  product past `u128` (it overflowed). Callers add `try`. Fix:
+  `reconstruct` no longer overflows for a product above `2^127`.
+- **2026-12-22** — **BEHAVIOURAL:** `add` and `sub` accept ciphertexts of
+  different component counts (a fresh one and an unrelinearized product; the
+  result has three), and `relinearize` returns a two-component ciphertext
+  unchanged. Both asserted before, and in ReleaseFast `add`/`sub` could drop
+  the third component.
+
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** performance: `modarith.csub` and `subMod` take their mask from the sign bit of the difference instead of a compare laundered through an asm `blackBox`. BEHZ HomMul 13-20 % faster (N=8 20.6 -> 17.6 us, N=64 41.3 -> 32.8, N=512 398 -> 337), `rescale/coeff` 79.2 -> 62.7 ns at log2 q=36. ctgrind `keygen`/`decrypt` counts unchanged on native and `-mcpu=x86_64`; source digests re-pinned. Results are bit-identical.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.
 - **2026-11-21** — Added: plaintext operands (`addPlain`, `subPlain`, `mulPlain`, `mulScalar`, `negate`); CRT-slot batching (`batch.BatchEncoder`, SEAL's `2 × N/2` slot layout) with Galois rotations (`GaloisKey`, `genGaloisKey`/`genGaloisKeyForTest`, `applyGalois`, `galoisElement`, `galois_row_swap`); modulus switching (`Next`, `modSwitchToNext`, `modSwitchSecretKey`, `params.dropLast`); versioned byte codecs for `SecretKey`/`PublicKey`/`RelinKey`/`GaloisKey`/`Ciphertext` (`encode*`/`decode*`, refusing foreign parameters and non-canonical residues); standard-level chains (`params.SecurityLevel`, `params.defaultPrimes` = SEAL 4.x `BFVDefault` primes, `params.maxLogQ`, `params.secure`). `relinearize` and `genRelinKey` now share the key-switch helpers with the Galois path; results are bit-identical.

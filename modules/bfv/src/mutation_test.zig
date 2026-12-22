@@ -34,7 +34,7 @@ test "mutation 2026-11-25: mulScalar and negate act on every component of a 3-co
     var b = B.Plaintext.zero(16);
     a.coeffs[0] = 3;
     b.coeffs[1] = 5;
-    const ab = inst.mul(&inst.encryptForTest(&kp.pk, &a, rnd), &inst.encryptForTest(&kp.pk, &b, rnd));
+    const ab = try inst.mul(&inst.encryptForTest(&kp.pk, &a, rnd), &inst.encryptForTest(&kp.pk, &b, rnd));
     try testing.expectEqual(@as(usize, 3), ab.len);
     const prod = B.Plaintext.mulRef(&a, &b);
     const scaled = inst.decrypt(&kp.sk, &inst.relinearize(&inst.mulScalar(&ab, 3), &rlk));
@@ -190,7 +190,7 @@ test "mutation 2026-11-25: a 3-component ciphertext round-trips component by com
     var a = B.Plaintext.zero(16);
     a.coeffs[0] = 2;
     const ca = inst.encryptForTest(&kp.pk, &a, rnd);
-    const c3 = inst.mul(&ca, &ca);
+    const c3 = try inst.mul(&ca, &ca);
     var buf: [B.ciphertextBytes(3)]u8 = undefined;
     const enc = try B.encodeCiphertext(&c3, &buf);
     const back = try B.decodeCiphertext(enc);

@@ -114,7 +114,7 @@ pub fn fuzzPlain(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void 
         PlainMark.mark(.length_refused);
     }
     try P.reconstructFromBytes(ab[0][0..nb], ab[1][0..nb], rec[0..d.rlen]);
-    const truth = d.db.record(idx);
+    const truth = try d.db.record(idx);
     const same = std.mem.eql(u8, rec[0..d.rlen], truth);
     if (!damage_share and !flipped_in_record) {
         // untouched or flipped past the record: the record is right
@@ -168,7 +168,7 @@ pub fn fuzzMulti(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void 
         // The multi-index layer's blocks are reconstructed record by record,
         // except where both points coincide (blocks then each hold the sum).
         if (idx[0] != idx[1]) {
-            if (!std.mem.eql(u8, out[0..d.rlen], d.db.record(idx[0])) or !std.mem.eql(u8, out[d.rlen..][0..d.rlen], d.db.record(idx[1]))) return error.GenuineWrongRecord;
+            if (!std.mem.eql(u8, out[0..d.rlen], try d.db.record(idx[0])) or !std.mem.eql(u8, out[d.rlen..][0..d.rlen], try d.db.record(idx[1]))) return error.GenuineWrongRecord;
         }
         MultiMark.mark(.genuine);
     }
@@ -225,7 +225,7 @@ pub fn fuzzVerified(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!vo
         VerMark.mark(.length_refused);
     }
     const r = V.reconstructFromBytes(&q.secret, vb[0][0..vn], vb[1][0..vn], tb[0][0..tn], tb[1][0..tn], rec[0..d.rlen]);
-    const truth = d.db.record(idx);
+    const truth = try d.db.record(idx);
     if (damaged_share) {
         if (r) |_| {
             if (!std.mem.eql(u8, rec[0..d.rlen], truth)) return error.WrongRecordAccepted;
@@ -263,7 +263,7 @@ pub fn fuzzDb(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
     if (pir.Database.init(buf[0..n], rlen)) |db| {
         if (db.count() * db.record_len != n) return error.CountDoesNotCover;
         if (db.count() == 0) return error.EmptyAccepted;
-        _ = db.record(db.count() - 1);
+        _ = try db.record(db.count() - 1);
         DbMark.mark(.accepted);
     } else |e| switch (e) {
         error.ZeroRecordLen => DbMark.mark(.zero_len),
@@ -276,7 +276,7 @@ pub fn fuzzDb(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
         if (bits < 1 or bits > 31 or (@as(u64, 1) << @intCast(bits)) < count) return error.DomainBitsTooSmall;
         DbMark.mark(.bits_ok);
     } else |_| DbMark.mark(.bits_empty);
-    _ = pir.wordsPerRecord(rlen, 1 + src.index(8));
+    _ = try pir.wordsPerRecord(rlen, 1 + src.index(8));
 }
 
 test "fuzz driver: PIR_FUZZ (plain)" {

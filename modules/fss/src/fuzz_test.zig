@@ -71,7 +71,7 @@ pub fn fuzzDpf(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
         if (std.mem.eql(u8, &s0, &s1)) s1[0] ^= 1;
         const alpha: D.Index = src.value(u8);
         const beta: D.Elem = src.value(u32);
-        D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
+        try D.genWithSeeds(&alpha, &beta, &s0, &s1, &keys);
         // Through the codec, both parties.
         var wire: [2][D.Key.serialized_len]u8 = undefined;
         keys[0].toBytes(&wire[0]);
@@ -84,9 +84,9 @@ pub fn fuzzDpf(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
         if (genuine) {
             var e0: [D.domain_size]D.Elem = undefined;
             var e1: [D.domain_size]D.Elem = undefined;
-            D.evalAll(0, &keys[0], &e0);
-            D.evalAll(1, &keys[1], &e1);
-            if (D.firstMismatch(&e0, &e1, alpha, beta) != null) return error.SharesDoNotReconstruct;
+            try D.evalAll(0, &keys[0], &e0);
+            try D.evalAll(1, &keys[1], &e1);
+            if (try D.firstMismatch(&e0, &e1, alpha, beta) != null) return error.SharesDoNotReconstruct;
             DpfMark.mark(.genuine_reconstructs);
             // tagged codec
             var tagged: [D.Key.tagged_len]u8 = undefined;
@@ -110,7 +110,7 @@ pub fn fuzzDpf(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
     for ([_]u1{ 0, 1 }) |b| {
         const count: usize = src.valueRangeAtMost(u16, 0, D.domain_size);
         var walk: [D.domain_size]D.Elem = undefined;
-        D.evalFull(b, &keys[0], walk[0..count]);
+        try D.evalFull(b, &keys[0], walk[0..count]);
         for (walk[0..count], 0..) |v, x| {
             if (D.eval(b, &keys[0], @intCast(x)) != v) return error.WalkDiffersFromEval;
         }
@@ -156,9 +156,9 @@ pub fn fuzzMpf(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
         M.Key.fromBytes(&keys[1], &wire[1]);
         var e0: [M.domain_size]M.Elem = undefined;
         var e1: [M.domain_size]M.Elem = undefined;
-        M.evalAll(0, &keys[0], &e0);
-        M.evalAll(1, &keys[1], &e1);
-        if (M.firstMismatch(&e0, &e1, alphas, betas) != null) return error.SharesDoNotReconstruct;
+        try M.evalAll(0, &keys[0], &e0);
+        try M.evalAll(1, &keys[1], &e1);
+        if (try M.firstMismatch(&e0, &e1, alphas, betas) != null) return error.SharesDoNotReconstruct;
         MpfMark.mark(.genuine_reconstructs);
         key = keys[0];
         var wrong = wire[0];
@@ -173,7 +173,7 @@ pub fn fuzzMpf(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
     for ([_]u1{ 0, 1 }) |b| {
         const count: usize = src.valueRangeAtMost(u16, 0, M.domain_size);
         var walk: [M.domain_size]M.Elem = undefined;
-        M.evalFull(b, &key, walk[0..count]);
+        try M.evalFull(b, &key, walk[0..count]);
         for (walk[0..count], 0..) |v, x| {
             if (M.eval(b, &key, @intCast(x)) != v) return error.WalkDiffersFromEval;
         }

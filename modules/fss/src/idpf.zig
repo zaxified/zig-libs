@@ -24,6 +24,8 @@ const prg_mod = @import("prg.zig");
 const group = @import("group.zig");
 const burn = @import("burn.zig");
 const dpf = @import("dpf.zig");
+const GenError = dpf.GenError;
+const DomainError = dpf.DomainError;
 
 const Seed = prg_mod.Seed;
 const seed_len = prg_mod.seed_len;
@@ -114,11 +116,12 @@ pub fn IdpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: us
 
         /// **Gen** — keys for the point `α` with level outputs `betas[ℓ−1]`,
         /// from two caller-supplied root seeds (random, secret, independent).
-        pub fn genWithSeeds(alpha: *const Index, betas: *const [n_bits]Elem, s0: *const Seed, s1: *const Seed, out: *[2]Key) void {
-            return burn.run(burn.gen_burn, void, genBody, .{ alpha, betas, s0, s1, out });
+        pub fn genWithSeeds(alpha: *const Index, betas: *const [n_bits]Elem, s0: *const Seed, s1: *const Seed, out: *[2]Key) GenError!void {
+            return burn.run(burn.gen_burn, GenError!void, genBody, .{ alpha, betas, s0, s1, out });
         }
 
-        fn genBody(alpha_p: *const Index, betas: *const [n_bits]Elem, s0p: *const Seed, s1p: *const Seed, out: *[2]Key) void {
+        fn genBody(alpha_p: *const Index, betas: *const [n_bits]Elem, s0p: *const Seed, s1p: *const Seed, out: *[2]Key) GenError!void {
+            try dpf.requireDistinctSeeds(s0p, s1p);
             const alpha = alpha_p.*;
             const p = P.init();
             var cur0 = s0p.*;
@@ -165,13 +168,15 @@ pub fn IdpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: us
         /// `prefix`: party `b`'s share of `f_level(prefix)`;
         /// `evalPrefix(0, k0, ℓ, p) + evalPrefix(1, k1, ℓ, p) = β_ℓ·[p = α[0..ℓ)]`.
         /// `prefix` must be `< 2^level`.
-        pub fn evalPrefix(b: u1, key: *const Key, level: usize, prefix: Index) Elem {
+        pub fn evalPrefix(b: u1, key: *const Key, level: usize, prefix: Index) DomainError!Elem {
+            // `level` and `prefix` usually come from the other side of the
+            // protocol: out of range they would index past the key.
+            if (level < 1 or level > n_bits) return error.IndexOutOfDomain;
+            if (@as(usize, prefix) >> @intCast(level) != 0) return error.IndexOutOfDomain;
             return burn.run(burn.eval_burn, Elem, evalBody, .{ b, key, level, prefix });
         }
 
         fn evalBody(b: u1, key: *const Key, level: usize, prefix: Index) Elem {
-            std.debug.assert(level >= 1 and level <= n_bits);
-            std.debug.assert(@as(usize, prefix) >> @intCast(level) == 0);
             const p = P.init();
             // Align the prefix to the top of an n-bit index so `bitOf`'s
             // MSB-first numbering reads it.
@@ -214,11 +219,11 @@ test "idpf: every prefix at every level reconstructs beta_l at alpha's prefix, 0
             rnd.bytes(&s0);
             rnd.bytes(&s1);
             var keys: [2]D.Key = undefined;
-            D.genWithSeeds(&alpha, &betas, &s0, &s1, &keys);
+            try D.genWithSeeds(&alpha, &betas, &s0, &s1, &keys);
             for (1..7) |lvl| {
                 const want_p = @as(usize, alpha) >> @intCast(6 - lvl);
                 for (0..@as(usize, 1) << @intCast(lvl)) |pre| {
-                    const got = D.G.add(D.evalPrefix(0, &keys[0], lvl, @intCast(pre)), D.evalPrefix(1, &keys[1], lvl, @intCast(pre)));
+                    const got = D.G.add(try D.evalPrefix(0, &keys[0], lvl, @intCast(pre)), try D.evalPrefix(1, &keys[1], lvl, @intCast(pre)));
                     try testing.expectEqual(if (pre == want_p) betas[lvl - 1] else 0, got);
                 }
             }
@@ -234,12 +239,12 @@ test "idpf: the last level is the plain DPF (same seeds give the same leaf share
     const alpha: I.Index = 19;
     const betas = [5]I.Elem{ 1, 2, 3, 4, 0xfeed };
     var ik: [2]I.Key = undefined;
-    I.genWithSeeds(&alpha, &betas, &s0, &s1, &ik);
+    try I.genWithSeeds(&alpha, &betas, &s0, &s1, &ik);
     var dk: [2]D.Key = undefined;
-    D.genWithSeeds(&alpha, &betas[4], &s0, &s1, &dk);
+    try D.genWithSeeds(&alpha, &betas[4], &s0, &s1, &dk);
     for (0..32) |x| {
-        try testing.expectEqual(D.eval(0, &dk[0], @intCast(x)), I.evalPrefix(0, &ik[0], 5, @intCast(x)));
-        try testing.expectEqual(D.eval(1, &dk[1], @intCast(x)), I.evalPrefix(1, &ik[1], 5, @intCast(x)));
+        try testing.expectEqual(D.eval(0, &dk[0], @intCast(x)), try I.evalPrefix(0, &ik[0], 5, @intCast(x)));
+        try testing.expectEqual(D.eval(1, &dk[1], @intCast(x)), try I.evalPrefix(1, &ik[1], 5, @intCast(x)));
     }
 }
 
@@ -251,7 +256,7 @@ test "idpf: key codec round-trips" {
     var betas: [9]I.Elem = undefined;
     for (&betas, 0..) |*x, i| x.* = @intCast(i + 1);
     var keys: [2]I.Key = undefined;
-    I.genWithSeeds(&alpha, &betas, &s0, &s1, &keys);
+    try I.genWithSeeds(&alpha, &betas, &s0, &s1, &keys);
     var buf: [I.Key.serialized_len]u8 = undefined;
     keys[0].toBytes(&buf);
     var back: I.Key = undefined;
