@@ -258,9 +258,6 @@ network's length; `decodeBlock` leaked a decoded transaction when the list could
   underflows `remaining`.
 - No-panic sweep 2026-12-22 (LOW, not fixed): the serializers of `inv` and `addr` do not apply the decoder's entry
   caps (the peer refuses the message).
-- No-panic sweep 2026-12-22 (LOW, not fixed): `decodeBlock`, `decodeBlockTxn` and `decodeCmpctBlock` can still leak
-  under allocation failure through `bitcointx.deserializePartial`, which drops an owned `vin`/`vout` slice when a
-  later `toOwnedSlice` fails.
 
 ## Roadmap
 

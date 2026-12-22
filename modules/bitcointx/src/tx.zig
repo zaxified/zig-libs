@@ -443,7 +443,12 @@ pub fn deserializePartial(allocator: Allocator, bytes: []const u8) DeserializeEr
         // `@sizeOf([]const u8)` bytes/item, shared across every stack below.
         var item_budget: u64 = bytes.len / @sizeOf([]const u8);
         var i: u64 = 0;
-        while (i < vin.items.len) : (i += 1) try witness.append(allocator, try decodeWitness(allocator, bytes, &offset, &item_budget));
+        while (i < vin.items.len) : (i += 1) {
+            // Room first: a decoded stack is owned memory and must not be in
+            // flight when the list grows.
+            try witness.ensureUnusedCapacity(allocator, 1);
+            witness.appendAssumeCapacity(try decodeWitness(allocator, bytes, &offset, &item_budget));
+        }
 
         // BIP144: the marker/flag says "witness data follows", so there
         // must actually BE some -- Core's `UnserializeTransaction` throws
@@ -466,12 +471,20 @@ pub fn deserializePartial(allocator: Allocator, bytes: []const u8) DeserializeEr
 
     const locktime = try readU32(bytes, &offset);
 
+    // One `try` at a time: an owned slice has left its list, so the list's
+    // `errdefer` no longer frees it when a later conversion fails.
+    const owned_vin = try vin.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_vin);
+    const owned_vout = try vout.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_vout);
+    const owned_witness = try witness.toOwnedSlice(allocator);
+
     return .{
         .tx = .{
             .version = version,
-            .vin = try vin.toOwnedSlice(allocator),
-            .vout = try vout.toOwnedSlice(allocator),
-            .witness = try witness.toOwnedSlice(allocator),
+            .vin = owned_vin,
+            .vout = owned_vout,
+            .witness = owned_witness,
             .locktime = locktime,
             .has_witness = has_witness,
         },
@@ -802,6 +815,24 @@ test "serializeSegwit refuses a witness count that does not match the inputs (M3
     var short = matched;
     short.vin = &vin2;
     try testing.expectError(error.WitnessCountMismatch, short.wtxid(allocator));
+}
+
+/// Two inputs, one output, a witness stack on both inputs: every list the decoder owns is non-empty.
+const two_input_segwit_tx = blk: {
+    const in = @as([36]u8, @splat(1)) ++ [_]u8{ 0, 0xff, 0xff, 0xff, 0xff };
+    const out = @as([8]u8, @splat(0)) ++ [_]u8{ 1, 0x51 };
+    break :blk [_]u8{ 2, 0, 0, 0, 0x00, 0x01, 2 } ++ in ++ in ++ [_]u8{1} ++ out ++
+        [_]u8{ 1, 1, 0xaa, 2, 1, 0xbb, 1, 0xcc } ++ @as([4]u8, @splat(0));
+};
+
+fn decodeSegwitOnce(allocator: Allocator) !void {
+    var t = try deserialize(allocator, &two_input_segwit_tx);
+    defer t.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), t.witness.len);
+}
+
+test "segwit tx: an allocation failure at any point of the decoder leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, decodeSegwitOnce, .{});
 }
 
 test "segwit tx: deserialize -> serialize is byte-exact, and txid != wtxid" {

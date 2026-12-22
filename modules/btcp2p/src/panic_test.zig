@@ -20,11 +20,12 @@ test "panic sweep: usable and toTimedNetAddr on an address of the wrong length f
     }
 }
 
-/// A block header of zeros and two transactions of one input (10-byte script) and no output. With no output and
-/// no witness the transaction decoder has a single owned slice, so every leak found is `decodeBlock`'s own.
+/// A block header of zeros and two segwit transactions of one input (10-byte script), one output and one witness
+/// item, so that every list the transaction decoder owns is non-empty.
 const two_tx_block = blk: {
-    const tx = [_]u8{ 1, 0, 0, 0, 1 } ++ @as([36]u8, @splat(1)) ++ [_]u8{10} ++ @as([10]u8, @splat(0x51)) ++
-        [_]u8{ 0xff, 0xff, 0xff, 0xff, 0 } ++ @as([4]u8, @splat(0));
+    const tx = [_]u8{ 1, 0, 0, 0, 0x00, 0x01, 1 } ++ @as([36]u8, @splat(1)) ++ [_]u8{10} ++
+        @as([10]u8, @splat(0x51)) ++ [_]u8{ 0xff, 0xff, 0xff, 0xff, 1 } ++ @as([8]u8, @splat(0)) ++
+        [_]u8{ 1, 0x51, 1, 1, 0xaa } ++ @as([4]u8, @splat(0));
     break :blk @as([80]u8, @splat(0)) ++ [_]u8{2} ++ tx ++ tx;
 };
 
