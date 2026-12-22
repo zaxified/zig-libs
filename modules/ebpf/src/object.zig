@@ -945,6 +945,7 @@ pub const Object = struct {
         const a = self.arena.allocator();
         for (self.maps) |*m| {
             if (m.fd < 0 or m.origin == .internal or m.reused) continue;
+            try checkPinName(m.name);
             const path = a.print("{s}/{s}", .{ dir, m.name }) catch return error.OutOfMemory;
             try bpfsys.objPin(m.fd, path);
         }
@@ -955,6 +956,7 @@ pub const Object = struct {
         const a = self.arena.allocator();
         for (self.programs) |*p| {
             if (p.fd < 0) continue;
+            try checkPinName(p.name);
             const path = a.print("{s}/{s}", .{ dir, p.name }) catch return error.OutOfMemory;
             try bpfsys.objPin(p.fd, path);
         }
@@ -965,6 +967,7 @@ pub const Object = struct {
         const a = self.arena.allocator();
         for (self.maps) |*m| {
             if (m.origin == .internal) continue;
+            try checkPinName(m.name);
             const path = a.print("{s}/{s}", .{ dir, m.name }) catch return error.OutOfMemory;
             bpfsys.objUnpin(path) catch |e| if (e != error.NotFound) return e;
         }
@@ -974,6 +977,7 @@ pub const Object = struct {
     pub fn unpinPrograms(self: *Object, dir: []const u8) bpfsys.Error!void {
         const a = self.arena.allocator();
         for (self.programs) |*p| {
+            try checkPinName(p.name);
             const path = a.print("{s}/{s}", .{ dir, p.name }) catch return error.OutOfMemory;
             bpfsys.objUnpin(path) catch |e| if (e != error.NotFound) return e;
         }
@@ -1027,6 +1031,13 @@ pub const Object = struct {
         return m.fd;
     }
 };
+
+/// A map or program name comes from the object file and becomes the last
+/// component of a pin path: one that would leave the pin directory is refused.
+fn checkPinName(name: []const u8) error{InvalidArgument}!void {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidArgument;
+    if (std.mem.findAny(u8, name, "/\x00") != null) return error.InvalidArgument;
+}
 
 pub const StructOpsError = error{
     NoSuchMap,
@@ -2658,6 +2669,7 @@ pub fn load(obj: *Object, opts: LoadOptions) LoadError!void {
         }
         if (m.pinning > 1) return error.PinningUnsupported;
         if (m.max_entries == 0 and needsEntries(m.map_type)) return error.ZeroMaxEntries;
+        if (m.pin_path.len == 0 and m.pinning == 1 and m.origin != .internal) try checkPinName(m.name);
         const pin: ?[]const u8 = if (m.pin_path.len != 0)
             m.pin_path
         else if (m.pinning == 1 and m.origin != .internal)
@@ -7990,4 +8002,49 @@ test "mutation 2026-11-27: an extern whose prototype is too deep to compare is a
     var o = try open(gpa, bytes, .{});
     defer o.deinit();
     try testing.expectError(error.ExternTypeMismatch, resolveKernelExterns(&o, &kern, .{ .search_modules = false }));
+}
+
+// ── no-panic sweep 2026-12-22 ───────────────────────────────────────────────
+
+test "no-panic: a map or program name cannot leave the pin directory" {
+    const gpa = testing.allocator;
+    var root_buf: [64]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&root_buf, "/tmp/ebpf-np-{d}", .{linux.getpid()}, 0);
+    try testing.expect(linux.errno(linux.mkdir(root, 0o700)) == .SUCCESS);
+    defer _ = linux.rmdir(root);
+    var dir_buf: [80]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "{s}/pins", .{root}, 0);
+    try testing.expect(linux.errno(linux.mkdir(dir, 0o700)) == .SUCCESS);
+    defer _ = linux.rmdir(dir);
+    var victim_buf: [80]u8 = undefined;
+    const victim = try std.fmt.bufPrintSentinel(&victim_buf, "{s}/victim", .{root}, 0);
+    const rc = linux.open(victim, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600);
+    try testing.expect(linux.errno(rc) == .SUCCESS);
+    _ = linux.close(@intCast(rc));
+    defer _ = linux.unlink(victim);
+
+    var o = try open(gpa, fx_kprobe_hash, .{});
+    defer o.deinit();
+    const m = &o.maps[0];
+    const p = &o.programs[0];
+    for ([_][]const u8{ "../victim", "a/b", "..", ".", "", "a\x00b" }) |name| {
+        m.name = name;
+        p.name = name;
+        try testing.expectError(error.InvalidArgument, o.unpinMaps(dir));
+        try testing.expectError(error.InvalidArgument, o.unpinPrograms(dir));
+        // pinning refuses before the descriptor is looked at
+        m.fd = std.math.maxInt(i32);
+        p.fd = std.math.maxInt(i32);
+        defer {
+            m.fd = -1;
+            p.fd = -1;
+        }
+        try testing.expectError(error.InvalidArgument, o.pinMaps(dir));
+        try testing.expectError(error.InvalidArgument, o.pinPrograms(dir));
+    }
+    try testing.expect(linux.errno(linux.access(victim, 0)) == .SUCCESS);
+    // `pinning = LIBBPF_PIN_BY_NAME` builds the same path inside load()
+    m.name = "../victim";
+    m.pinning = 1;
+    try testing.expectError(error.InvalidArgument, load(&o, .{ .load_btf = false, .pin_root = dir }));
 }

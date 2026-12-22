@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (path traversal):** a map or program name that is empty, `.`, `..` or contains `/` or NUL is refused with `error.InvalidArgument` by `Object.pinMaps`/`pinPrograms`/`unpinMaps`/`unpinPrograms` and by by-name pinning in `load`. The names come from the object file; `unpin` could delete a file outside the pin directory.
 - **2026-12-22** — **Fix (double free):** `bpfsys.loadBtfById` and the module-BTF lookup inside `Object.load` freed a fetched blob a second time when `btf.parse` refused it (a split BTF without its base, or out of memory). New `bpfsys.parseFetched`.
 - **2026-12-22** — **BEHAVIOURAL:** crafted ELF input. A load segment near the top of the file offsets no longer overflows (`vaddrToFileOffset` returns null), `symbol_offset` past `u64` is `error.ProbeSiteRejected`, symbol matching no longer scans the whole string table per symbol, section and symbol names longer than `elfsym.max_name_bytes` (16 KiB) read as empty, and `usdt` refuses note sections that together exceed the file (`error.MalformedNote`; aliasing headers multiplied the probes).
 - **2026-12-22** — **Fix (code injection):** `skeleton.generate` pasted the object path, the import name and section and variable names (which come from the object file) unescaped into the generated Zig source; they are escaped now. A variable offset plus size past `u64` no longer overflows.
