@@ -2626,7 +2626,6 @@ test "ResultIterator.next: blank lines do not renew read_timeout_ms" {
     try testing.expectError(error.Timeout, it.next());
 }
 
-// Overwrites the stack a finished call left behind.
 test "next: lines that are all there at once still count against read_timeout_ms" {
     var lb: Loopback = undefined;
     const blanks: [1000]u8 = @splat('\n');
@@ -2648,6 +2647,7 @@ test "next: lines that are all there at once still count against read_timeout_ms
     try testing.expectError(error.Timeout, it.next());
 }
 
+/// Overwrites the stack a finished call left behind.
 noinline fn clobberStack() void {
     var junk: [64 * 1024]u8 = undefined;
     @memset(&junk, 0xaa);

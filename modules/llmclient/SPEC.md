@@ -6,7 +6,7 @@
 
 **Scope:** core — official Anthropic SDKs (Python v1.9.0 / Go v1.76.0) (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after image/document blocks, the `system` block array, `anthropic-beta` and `count_tokens` landed)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (464/470, 6 eq) · src be120ebaf4d9de69
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (464/470, 6 eq) · src 465d6e07f5ff4e55
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LLMCLIENT_FUZZ) · ct n/a — the API key is an opaque header value copied verbatim into `x-api-key`; no key derivation, MAC or compare in the module (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; request nesting is bounded, parsed arrays keep a live allocator, one deadline per `next`)
 
@@ -278,6 +278,8 @@ bounds on what a peer can make the client hold or wait for, and lifetimes of wha
 deadline.
 
 **Delta mutation 2026-12-22.** 19 mutants over the nesting checks, the parse allocator's `lift` and the per-`next()` deadline checks, all killed, 0 open.
+
+**Source re-pin 2026-12-22 (no run, `be120ebaf4d9de69` → `465d6e07f5ff4e55`):** one test comment moved to its function.
 
 ## Backlog / deferred
 
