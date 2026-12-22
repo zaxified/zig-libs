@@ -114,8 +114,14 @@ pub const Declared = struct {
             },
         };
         const d = self.description;
-        for (d.nodes, 0..) |n, i| for (d.nodes[0..i]) |m| if (std.mem.eql(u8, n.name, m.name)) return error.DuplicateName;
-        for (d.faults) |f| if (self.indexOf(f.node) == null) return error.UnknownNode;
+        // By hash, not by scanning: a description may hold very many names.
+        var names: std.StringHashMapUnmanaged(usize) = .empty;
+        for (d.nodes, 0..) |n, i| {
+            const slot = try names.getOrPut(a, n.name);
+            if (slot.found_existing) return error.DuplicateName;
+            slot.value_ptr.* = i;
+        }
+        for (d.faults) |f| if (!names.contains(f.node)) return error.UnknownNode;
 
         self.servers = try a.alloc(adapters.Modbus, d.nodes.len);
         for (d.nodes, self.servers) |n, *s| {
@@ -139,7 +145,7 @@ pub const Declared = struct {
         for (d.nodes, self.servers, 0..) |n, *s, i| {
             _ = try self.fleet.addNode(.{ .node = s.node(), .link = n.link, .tag = i });
         }
-        for (d.faults) |f| try self.fleet.addFault(.{ .at_ms = f.at_ms, .node = @intCast(self.indexOf(f.node).?), .kind = f.kind });
+        for (d.faults) |f| try self.fleet.addFault(.{ .at_ms = f.at_ms, .node = @intCast(names.get(f.node).?), .kind = f.kind });
         return self;
     }
 

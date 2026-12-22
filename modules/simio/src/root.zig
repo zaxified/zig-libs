@@ -72,6 +72,7 @@ test {
     _ = @import("net_edge_tests.zig");
     _ = @import("sched_edge_tests.zig");
     _ = @import("search.zig");
+    _ = @import("panic_tests.zig");
     _ = @import("fault_tests.zig");
     _ = @import("fs_tests.zig");
     _ = @import("oracle_tests.zig");

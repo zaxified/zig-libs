@@ -505,7 +505,6 @@ pub const Sim = struct {
     }
 
     pub fn addHost(sim: *Sim, opts: HostOptions) Allocator.Error!*Host {
-        if (opts.name) |name| assert(name.len <= 253);
         const h = try sim.gpa.create(Host);
         errdefer sim.gpa.destroy(h);
         const id: u32 = @intCast(sim.hosts.items.len);
@@ -522,10 +521,11 @@ pub const Sim = struct {
             .prng = .init(sim.opts.seed ^ (0x9e3779b97f4a7c15 *% (@as(u64, id) + 1))),
             .clock_skew_ns = opts.clock_skew_ns,
         };
-        if (opts.name) |name| {
+        // Longer than any DNS name: nothing could look it up, the host stays unnamed.
+        if (opts.name) |name| if (name.len <= 253) {
             @memcpy(h.name_buf[0..name.len], name);
             h.name_len = @intCast(name.len);
-        }
+        };
         try h.fs.init(h, sim.opts.seed ^ (0xd15c_0000 +% @as(u64, id)), opts.disk_bytes);
         errdefer h.fs.deinit();
         try sim.hosts.append(sim.gpa, h);
@@ -581,11 +581,11 @@ pub const Sim = struct {
     /// Splits the network: hosts in `cut` cannot reach the others until
     /// `heal` with the returned id.
     pub fn partition(sim: *Sim, cut: []const *Host) Allocator.Error!u32 {
-        var ids: [256]u32 = undefined;
-        assert(cut.len <= ids.len);
+        const ids = try sim.gpa.alloc(u32, cut.len);
+        defer sim.gpa.free(ids);
         for (cut, 0..) |h, i| ids[i] = h.id;
         sim.next_partition += 1;
-        try sim.net.partition(sim.next_partition, ids[0..cut.len]);
+        try sim.net.partition(sim.next_partition, ids);
         return sim.next_partition;
     }
 
@@ -827,7 +827,7 @@ pub const Sim = struct {
             .crash => |i| if (i < hosts.len) sim.crash(hosts[i]),
             .restart => |i| if (i < hosts.len) sim.restart(hosts[i]),
             .clock_jump => |j| if (j.host < hosts.len) {
-                hosts[j.host].clock_skew_ns += j.delta_ns;
+                hosts[j.host].clock_skew_ns +|= j.delta_ns;
             },
             .drop_once => |l| sim.net.armDrop(l.from, l.to),
             .dup_once => |l| sim.net.armDup(l.from, l.to),
@@ -851,7 +851,8 @@ pub const Sim = struct {
 
     fn takeStack(sim: *Sim) stack_mod.Error!stack_mod.Stack {
         if (sim.free_stacks.pop()) |s| return s;
-        return stack_mod.map(sim.opts.stack_size);
+        // A task needs room to start, whatever the option says.
+        return stack_mod.map(@max(sim.opts.stack_size, stack_mod.min_size));
     }
 
     fn createFiber(

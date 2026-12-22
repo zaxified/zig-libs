@@ -244,6 +244,8 @@ pub fn serveTcpOn(
     defer stream.close(io);
     report.connected = true;
     report.sessions = 1;
+    fleet.origin_seq += 1;
+    const session = fleet.origin_seq;
 
     const buf = try gpa.alloc(u8, opts.read_buf);
     defer gpa.free(buf);
@@ -274,7 +276,8 @@ pub fn serveTcpOn(
         if (r.bufferedLen() == 0 and !try readable(io, stream.socket.handle, opts.idle_ms)) {
             // Idle: still advance so timers and unsolicited traffic fire.
             _ = try fleet.advance(t);
-            if (try flush(fleet, node, &writer, &report)) continue else continue;
+            _ = try flush(fleet, node, session, &writer, &report);
+            continue;
         }
 
         // `readVec`, not `readSliceShort`: the latter keeps reading until the
@@ -287,7 +290,13 @@ pub fn serveTcpOn(
         report.bytes_in += n;
         const have = carry + n;
 
-        const consumed = try fleet.submitStream(node, buf[0..have], t);
+        fleet.origin = session;
+        defer fleet.origin = 0;
+        const consumed = fleet.submitStream(node, buf[0..have], t) catch |e| switch (e) {
+            // Something longer than the fleet carries: drop what was read.
+            error.FrameTooLarge => have,
+            else => return e,
+        };
         report.frames_in += 1;
         carry = have - consumed;
         if (carry != 0) {
@@ -299,12 +308,12 @@ pub fn serveTcpOn(
         }
 
         _ = try fleet.advance(t);
-        _ = try flush(fleet, node, &writer, &report);
+        _ = try flush(fleet, node, session, &writer, &report);
     }
 
     // One last drain so a reply produced on the way out is not lost.
     _ = try fleet.advance(nowMs() - start);
-    _ = try flush(fleet, node, &writer, &report);
+    _ = try flush(fleet, node, session, &writer, &report);
     report.duration_ms = nowMs() - start;
     return report;
 }
@@ -312,10 +321,12 @@ pub fn serveTcpOn(
 /// Takes the concrete `Stream.Writer`, not the abstract `Io.Writer` interface
 /// it embeds, so a failed `writeAll`/`flush` can be checked against its
 /// out-of-band `err` field — `Io.Writer.Error` cannot carry `Canceled`.
-fn flush(fleet: *Fleet, node: NodeId, writer: *std.Io.net.Stream.Writer, report: *Report) !bool {
+fn flush(fleet: *Fleet, node: NodeId, session: u64, writer: *std.Io.net.Stream.Writer, report: *Report) !bool {
     var any = false;
-    for (fleet.outbound()) |f| {
+    for (fleet.outbound(), fleet.out_origin.items) |f, origin| {
         if (f.node != node) continue;
+        // A delayed reply to an earlier session's master is not this one's.
+        if (origin != 0 and origin != session) continue;
         const bytes = fleet.frameBytes(f);
         if (!try writeAllChecked(writer, bytes)) return any;
         report.bytes_out += bytes.len;
@@ -370,6 +381,8 @@ pub const MultiReport = struct {
 
 const Peer = struct {
     active: bool = false,
+    /// This connection's `Fleet.origin` number, never reused.
+    origin: u64 = 0,
     /// Index into `bindings`, which is what maps a peer back to its node.
     binding: usize = 0,
     stream: std.Io.net.Stream = undefined,
@@ -402,11 +415,16 @@ const Peer = struct {
 ///
 /// The loop is: wait for readiness on the listeners and every connected peer →
 /// accept what is new → read what is ready and `submitStream` it → `advance`
-/// the fleet once → write each node's `outbound()` back to the peer that asked.
-/// A node's reply goes to the peer that most recently sent it something; when
-/// nothing has been asked of it (unsolicited traffic), it goes to every peer on
-/// that node's listener, which is what a device with several connected masters
-/// does.
+/// the fleet once → write `outbound()` to the peers.
+///
+/// A reply (whatever a node's `deliver` returned) goes to the connection whose
+/// frame caused it, also when several masters spoke in the same round and also
+/// when a delayed or slow link lets it leave many rounds later. When that
+/// connection has closed, the reply is dropped. A frame a `tick` produced
+/// (unsolicited reports, but also a protocol's deferred continuation of an
+/// answer) has no asker: it goes to the peer that most recently sent something
+/// to that listener, and to every peer on it when nobody has yet or that peer
+/// has left. A frame the caller itself `submit`ted is treated the same way.
 ///
 /// Everything is allocated once, before the loop: `max_peers` slots, three
 /// buffers each. Nothing in the steady state allocates.
@@ -418,6 +436,7 @@ pub fn serveTcpMulti(
     opts: MultiOptions,
 ) !MultiReport {
     if (bindings.len == 0) return error.NoPeer;
+    for (bindings) |b| if (b.node >= fleet.nodeCount()) return error.UnknownNode;
     const max_peers = @max(opts.max_peers, 1);
 
     const listeners = try gpa.alloc(std.Io.net.Server, bindings.len);
@@ -449,11 +468,11 @@ pub fn serveTcpMulti(
 
     // One block for every peer's three buffers, so the steady state never
     // touches the allocator.
-    const block = try gpa.alloc(u8, max_peers * 3 * opts.read_buf);
+    const block_len = std.math.mul(usize, max_peers, std.math.mul(usize, 3, opts.read_buf) catch return error.OutOfMemory) catch return error.OutOfMemory;
+    const block = try gpa.alloc(u8, block_len);
     defer gpa.free(block);
 
-    // Which peer last spoke for each binding, so a reply goes back where the
-    // request came from.
+    // Which peer last spoke for each binding: where a `tick`'s frames go.
     const last_peer = try gpa.alloc(?usize, bindings.len);
     defer gpa.free(last_peer);
     @memset(last_peer, null);
@@ -529,8 +548,10 @@ pub fn serveTcpMulti(
                     continue;
                 };
                 const base = slot * 3 * opts.read_buf;
+                fleet.origin_seq += 1;
                 peers[slot] = .{
                     .active = true,
+                    .origin = fleet.origin_seq,
                     .binding = i,
                     .stream = stream,
                     .buf = block[base..][0..opts.read_buf],
@@ -569,7 +590,14 @@ pub fn serveTcpMulti(
             report.bytes_in += n;
             report.frames_in += 1;
             const have = p.carry + n;
-            const consumed = fleet.submitStream(bindings[p.binding].node, p.buf[0..have], t) catch 0;
+            fleet.origin = p.origin;
+            defer fleet.origin = 0;
+            const consumed = fleet.submitStream(bindings[p.binding].node, p.buf[0..have], t) catch |e| switch (e) {
+                // As in `serveTcpOn`. Keeping the bytes would submit the
+                // frames before the long one a second time.
+                error.FrameTooLarge => have,
+                else => return e,
+            };
             p.carry = have - consumed;
             if (p.carry != 0) {
                 if (p.carry >= p.buf.len) {
@@ -620,16 +648,26 @@ fn flushMulti(
     last_peer: []const ?usize,
     report: *MultiReport,
 ) !void {
-    for (fleet.outbound()) |f| {
-        const b = bindingOf(bindings, f.node) orelse continue;
+    for (fleet.outbound(), fleet.out_origin.items) |f, origin| {
         const bytes = fleet.frameBytes(f);
+        if (origin != 0) {
+            // A reply: to the connection that asked, and to nobody else when
+            // that one has gone.
+            for (peers) |*p| {
+                if (!p.active or p.origin != origin) continue;
+                try writeTo(p, bytes, report);
+                break;
+            }
+            continue;
+        }
+        const b = bindingOf(bindings, f.node) orelse continue;
         if (last_peer[b]) |slot| {
             if (peers[slot].active and peers[slot].binding == b) {
                 try writeTo(&peers[slot], bytes, report);
                 continue;
             }
         }
-        // Unsolicited: nobody asked, so tell everyone on that listener.
+        // Nobody has asked anything of this listener: tell everyone on it.
         for (peers) |*p| {
             if (p.active and p.binding == b) try writeTo(p, bytes, report);
         }
@@ -657,9 +695,17 @@ fn bindingOf(bindings: []const Binding, node: NodeId) ?usize {
     return null;
 }
 
+/// One source address `serveUdp` has heard from, under its `Fleet.origin` number.
+const Asker = struct { origin: u64 = 0, address: std.Io.net.IpAddress = undefined };
+
 /// Bind a UDP socket and drive a datagram node (BACnet/IP) from it. Each
-/// datagram is one frame; replies go back to whoever sent the last one, which
-/// is what a device does when it cannot broadcast onto the requester's subnet.
+/// datagram is one frame. A reply goes to the address whose datagram caused it,
+/// also when a delayed link lets others speak first; frames a `tick` produced
+/// go to whoever sent the last datagram, which is what a device does when it
+/// cannot broadcast onto the requester's subnet.
+///
+/// The last `inflight_capacity` distinct source addresses are remembered; a
+/// reply to one that has been pushed out by that many newer ones is dropped.
 pub fn serveUdp(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -677,6 +723,12 @@ pub fn serveUdp(
     const buf = try gpa.alloc(u8, opts.read_buf);
     defer gpa.free(buf);
 
+    // As many as there can be requests in flight.
+    const askers = try gpa.alloc(Asker, @max(fleet.opts.inflight_capacity, 1));
+    defer gpa.free(askers);
+    @memset(askers, .{});
+    var next_asker: usize = 0;
+
     const start = nowMs();
     var last_peer: ?std.Io.net.IpAddress = null;
     while (true) {
@@ -692,7 +744,7 @@ pub fn serveUdp(
             // transactions; advance anyway so its timers fire.
             error.Timeout => {
                 _ = try fleet.advance(t);
-                _ = try flushUdp(fleet, node, io, &socket, last_peer, &report);
+                try flushUdp(fleet, node, io, &socket, askers, last_peer, &report);
                 continue;
             },
             // Unlike the stream transports, `Socket.ReceiveTimeoutError`
@@ -709,9 +761,22 @@ pub fn serveUdp(
         last_peer = msg.from;
         report.bytes_in += msg.data.len;
         report.frames_in += 1;
-        try fleet.submit(node, msg.data, t);
+        const origin = for (askers) |a| {
+            if (a.origin != 0 and a.address.eql(&msg.from)) break a.origin;
+        } else new: {
+            fleet.origin_seq += 1;
+            askers[next_asker] = .{ .origin = fleet.origin_seq, .address = msg.from };
+            next_asker = (next_asker + 1) % askers.len;
+            break :new fleet.origin_seq;
+        };
+        fleet.origin = origin;
+        defer fleet.origin = 0;
+        fleet.submit(node, msg.data, t) catch |e| switch (e) {
+            error.FrameTooLarge => continue, // not the fleet's to carry
+            else => return e,
+        };
         _ = try fleet.advance(t);
-        _ = try flushUdp(fleet, node, io, &socket, last_peer, &report);
+        try flushUdp(fleet, node, io, &socket, askers, last_peer, &report);
     }
     report.duration_ms = nowMs() - start;
     return report;
@@ -722,26 +787,26 @@ fn flushUdp(
     node: NodeId,
     io: std.Io,
     socket: *std.Io.net.Socket,
-    to: ?std.Io.net.IpAddress,
+    askers: []const Asker,
+    last_peer: ?std.Io.net.IpAddress,
     report: *Report,
-) !bool {
-    const dest = to orelse return false;
-    var any = false;
-    for (fleet.outbound()) |f| {
+) !void {
+    for (fleet.outbound(), fleet.out_origin.items) |f, origin| {
         if (f.node != node) continue;
+        const dest = if (origin == 0) last_peer orelse continue else for (askers) |a| {
+            if (a.origin == origin) break a.address;
+        } else continue;
         const bytes = fleet.frameBytes(f);
         // `Socket.SendError` carries `Io.Cancelable` intact too; the same
         // reasoning as the receive side above applies — a canceled send must
-        // not come back looking like an ordinary truncated flush.
+        // not come back looking like an ordinary lost datagram.
         socket.send(io, &dest, bytes) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
-            else => return any,
+            else => continue,
         };
         report.bytes_out += bytes.len;
         report.frames_out += 1;
-        any = true;
     }
-    return any;
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -979,6 +1044,16 @@ fn sleepMs(ms: u64) void {
     while (std.posix.errno(std.posix.system.nanosleep(&req, &rem)) == .INTR) req = rem;
 }
 
+/// True when `handle` has something to read within the watchdog. The scripted
+/// clients ask before every read, so a reply that never comes ends as a failed
+/// expectation and not as a hang.
+fn awaitReply(handle: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    return (std.posix.poll(&fds, reply_watchdog_ms) catch 0) != 0;
+}
+
+const reply_watchdog_ms = 20_000;
+
 fn testClient(r: *ClientResult) void {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
@@ -1010,6 +1085,7 @@ fn testClient(r: *ClientResult) void {
         writer.interface.flush() catch break;
         var got: [512]u8 = undefined;
         var vec: [1][]u8 = .{&got};
+        if (reader.interface.bufferedLen() == 0 and !awaitReply(stream.socket.handle)) break;
         const n = reader.interface.readVec(&vec) catch break;
         if (n == 0) break;
         r.replies += 1;
@@ -1114,6 +1190,8 @@ test "serveTcpMulti: an unbindable address is a typed error, not a hang" {
     const io = threaded.io();
     var f = try Fleet.init(gpa, .{ .seed = 1 });
     defer f.deinit();
+    var idle: Gate = .{}; // never spoken to; the binding must name a node
+    _ = try f.addNode(.{ .node = idle.node() });
     // Port 1 on a non-local address: bind must fail rather than block.
     const bindings = [_]Binding{
         .{ .node = 0, .address = try std.Io.net.IpAddress.parse("192.0.2.1", 1) },
@@ -1277,6 +1355,8 @@ test "serveTcpMulti: a canceled readiness wait surfaces Canceled, not an idle ro
     var f = try Fleet.init(gpa, .{ .seed = 88 });
     defer f.deinit();
 
+    var idle: Gate = .{}; // never spoken to; the binding must name a node
+    _ = try f.addNode(.{ .node = idle.node() });
     // No peer ever connects, so the loop sits polling the listener fd alone
     // — the many-descriptor path `serveTcpOn` doesn't exercise.
     const bindings = [_]Binding{
@@ -1329,6 +1409,8 @@ test "serveUdp, serveTcp, serveTcpMulti: a cancel inside bind/listen surfaces Ca
     var f = try Fleet.init(gpa, .{ .seed = 98 });
     defer f.deinit();
     const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var idle: Gate = .{}; // never spoken to; the binding must name a node
+    _ = try f.addNode(.{ .node = idle.node() });
     const bindings = [_]Binding{.{ .node = 0, .address = addr }};
     const opts: Options = .{ .idle_ms = 50, .run_ms = 3000 };
     {
@@ -1614,6 +1696,11 @@ const Script = struct {
     ready: std.atomic.Value(bool) = .init(false),
     /// When set, the client stays connected until the main thread clears it.
     hold: ?*std.atomic.Value(bool) = null,
+    /// The transaction id the first reply carried.
+    txid: u16 = 0,
+    /// When set, a served client stays connected until `everybody` have been.
+    served: ?*std.atomic.Value(u32) = null,
+    everybody: u32 = 0,
 };
 
 fn scriptClient(r: *Script) void {
@@ -1648,9 +1735,16 @@ fn scriptClient(r: *Script) void {
     while (r.got < r.want_bytes) {
         var got: [512]u8 = undefined;
         var vec: [1][]u8 = .{&got};
+        if (reader.interface.bufferedLen() == 0 and !awaitReply(stream.socket.handle)) break;
         const n = reader.interface.readVec(&vec) catch break;
         if (n == 0) break;
+        if (r.got == 0 and n >= 2) r.txid = std.mem.readInt(u16, got[0..2], .big);
         r.got += n;
+    }
+    if (r.served) |count| {
+        _ = count.fetchAdd(1, .acq_rel);
+        const start = nowMs();
+        while (count.load(.acquire) < r.everybody and nowMs() - start < cue_watchdog_ms) sleepMs(1);
     }
     if (r.linger_ms != 0) sleepMs(r.linger_ms);
     if (r.hold) |h| while (h.load(.acquire)) sleepMs(5);
@@ -1903,8 +1997,6 @@ test "serveTcpMulti: exact counters, replies go to the asker only, and the run e
     var b2: [req_len]u8 = undefined;
     const r1 = readReq(&b1, 1);
     const r2 = readReq(&b2, 2);
-    // The two masters never speak in the same poll round (a reply goes to the
-    // peer that spoke last), so the routing under test is the asker's own.
     const two = [_]ScriptStep{ .{ .bytes = r1, .gap_ms = 80 }, .{ .bytes = r2 } };
     var scripts = [_]Script{
         .{ .steps = &two, .want_bytes = 2 * rep_len, .linger_ms = 40 },
@@ -1934,11 +2026,11 @@ test "serveTcpMulti: a hundred masters at one fleet, all connected at once, each
     var reqs: [masters][req_len]u8 = undefined;
     var steps: [masters][1]ScriptStep = undefined;
     var scripts: [masters]Script = undefined;
+    var served: std.atomic.Value(u32) = .init(0);
     for (&scripts, &steps, &reqs, 0..) |*sc, *st, *rq, i| {
         st.* = .{.{ .bytes = readReq(rq, @intCast(i + 1)) }};
-        // Staggered, so no two masters speak in the same poll round: a reply
-        // goes to the peer that spoke last, and each must get its own.
-        sc.* = .{ .steps = st, .want_bytes = rep_len, .start_delay_ms = 150 + 4 * i, .linger_ms = 10 };
+        // All ask at once, and nobody leaves before all have been answered.
+        sc.* = .{ .steps = st, .want_bytes = rep_len, .served = &served, .everybody = masters };
     }
     var ports: [masters]usize = @splat(0);
     const bindings = [_]Binding{.{ .node = rig.node, .address = .{ .ip4 = .loopback(0) } }};
@@ -1950,7 +2042,10 @@ test "serveTcpMulti: a hundred masters at one fleet, all connected at once, each
     try testing.expectEqual(@as(usize, masters * req_len), rep.bytes_in);
     try testing.expectEqual(@as(usize, masters), rep.frames_out);
     try testing.expectEqual(@as(usize, masters * rep_len), rep.bytes_out);
-    for (scripts) |sc| try testing.expectEqual(@as(usize, rep_len), sc.got);
+    for (scripts, 0..) |sc, i| {
+        try testing.expectEqual(@as(usize, rep_len), sc.got);
+        try testing.expectEqual(@as(u16, @intCast(i + 1)), sc.txid);
+    }
 }
 
 test "serveTcpMulti: a connection beyond max_peers is refused when it is accepted, not before" {
@@ -2259,4 +2354,331 @@ test "serveTcpMulti: a frame split across two reads is reassembled" {
     try testing.expectEqual(@as(usize, req_len), rep.bytes_in);
     try testing.expectEqual(@as(usize, 2), rep.frames_in);
     try testing.expectEqual(@as(usize, 1), rep.frames_out);
+}
+
+// ── who gets the reply ──────────────────────────────────────────────────────
+
+/// A node whose `deliver` holds the serving thread until the test lets it go.
+/// What the test writes to other peers meanwhile is waiting, all of it, when
+/// the next poll round starts.
+const Gate = struct {
+    entered: std.atomic.Value(u32) = .init(0),
+    open: std.atomic.Value(u32) = .init(0),
+
+    fn node(self: *Gate) node_mod.Node {
+        return .{ .ctx = self, .vtable = &.{ .deliver = deliverFn } };
+    }
+
+    fn deliverFn(ctx: *anyopaque, _: []const u8, _: []u8, _: Time) node_mod.NodeError!?[]const u8 {
+        const self: *Gate = @ptrCast(@alignCast(ctx));
+        self.entered.store(1, .release);
+        _ = awaitCue(&self.open, 1);
+        return null;
+    }
+};
+
+fn dial(io: std.Io, port: u16) !std.Io.net.Stream {
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    return addr.connect(io, .{ .mode = .stream });
+}
+
+fn say(io: std.Io, stream: std.Io.net.Stream, bytes: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    var w = stream.writer(io, &buf);
+    try w.interface.writeAll(bytes);
+    try w.interface.flush();
+}
+
+/// The next reply on `stream` must be the one to request `txid`.
+fn expectReply(stream: std.Io.net.Stream, txid: u16) !void {
+    var got: [rep_len]u8 = undefined;
+    var have: usize = 0;
+    while (have < got.len) {
+        if (!awaitReply(stream.socket.handle)) return error.TestExpectedReply;
+        const n = try std.posix.read(stream.socket.handle, got[have..]);
+        if (n == 0) return error.TestExpectedReply;
+        have += n;
+    }
+    try testing.expectEqual(txid, std.mem.readInt(u16, got[0..2], .big));
+}
+
+fn twoWaitingMasters(link: fleet_mod.LinkFaults) !void {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    try rig.f.addFault(.{ .at_ms = 0, .node = rig.node, .kind = .{ .link = link } });
+    var gate: Gate = .{};
+    const gate_node = try rig.f.addNode(.{ .node = gate.node() });
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var cue: CueIo = .init(io, .{});
+    const bindings = [_]Binding{
+        .{ .node = rig.node, .address = .{ .ip4 = .loopback(0) } },
+        .{ .node = gate_node, .address = .{ .ip4 = .loopback(0) } },
+    };
+    var fut = try io.concurrent(serveTcpMulti, .{ gpa, cue.io(), &rig.f, &bindings, MultiOptions{ .idle_ms = 20, .run_ms = 90_000, .max_peers = 3 } });
+    defer cancelQuietly(io, &fut);
+    defer gate.open.store(1, .release);
+    if (!awaitCue(&CueIo.listens, 2)) return socketSkip("serveTcpMulti cannot bind 127.0.0.1");
+
+    const a = try dial(io, CueIo.port(0));
+    defer a.close(io);
+    const b = try dial(io, CueIo.port(0));
+    defer b.close(io);
+    const g = try dial(io, CueIo.port(1));
+    defer g.close(io);
+    try testing.expect(awaitCue(&CueIo.accepted, 3));
+    try say(io, g, "hold");
+    try testing.expect(awaitCue(&gate.entered, 1));
+    var b1: [req_len]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    try say(io, a, readReq(&b1, 1));
+    try say(io, b, readReq(&b2, 2));
+    gate.open.store(1, .release);
+    try expectReply(a, 1);
+    try expectReply(b, 2);
+}
+
+test "serveTcpMulti: two masters waiting in the same round each get their own reply" {
+    try twoWaitingMasters(.{});
+}
+
+test "serveTcpMulti: a delayed link still answers each of two waiting masters" {
+    try twoWaitingMasters(.{ .delay_ms = 60 });
+}
+
+test "serveTcpMulti: a duplicated frame is answered twice, both times to its asker" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    try rig.f.addFault(.{ .at_ms = 0, .node = rig.node, .kind = .{ .link = .{ .dup_permille = 1000, .delay_ms = 30 } } });
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var cue: CueIo = .init(io, .{});
+    const bindings = [_]Binding{.{ .node = rig.node, .address = .{ .ip4 = .loopback(0) } }};
+    var fut = try io.concurrent(serveTcpMulti, .{ gpa, cue.io(), &rig.f, &bindings, MultiOptions{ .idle_ms = 20, .run_ms = 90_000 } });
+    defer cancelQuietly(io, &fut);
+    if (!awaitCue(&CueIo.listens, 1)) return socketSkip("serveTcpMulti cannot bind 127.0.0.1");
+    const a = try dial(io, CueIo.port(0));
+    defer a.close(io);
+    const b = try dial(io, CueIo.port(0));
+    defer b.close(io);
+    var b1: [req_len]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    try say(io, a, readReq(&b1, 1));
+    try say(io, b, readReq(&b2, 2));
+    // Duplicated on the way in and again on the way out: four of each.
+    for (0..4) |_| try expectReply(a, 1);
+    for (0..4) |_| try expectReply(b, 2);
+}
+
+test "serveTcpMulti: a reply for a master that has left goes to nobody" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    try rig.f.addFault(.{ .at_ms = 0, .node = rig.node, .kind = .{ .link = .{ .delay_ms = 150 } } });
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var cue: CueIo = .init(io, .{});
+    const bindings = [_]Binding{.{ .node = rig.node, .address = .{ .ip4 = .loopback(0) } }};
+    var fut = try io.concurrent(serveTcpMulti, .{ gpa, cue.io(), &rig.f, &bindings, MultiOptions{ .idle_ms = 20, .run_ms = 90_000 } });
+    defer cancelQuietly(io, &fut);
+    if (!awaitCue(&CueIo.listens, 1)) return socketSkip("serveTcpMulti cannot bind 127.0.0.1");
+    const b = try dial(io, CueIo.port(0));
+    defer b.close(io);
+    const a = try dial(io, CueIo.port(0));
+    var b1: [req_len]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    {
+        defer a.close(io);
+        try testing.expect(awaitCue(&CueIo.accepted, 2));
+        try say(io, a, readReq(&b1, 1));
+    }
+    try say(io, b, readReq(&b2, 2));
+    try expectReply(b, 2);
+}
+
+fn twoSessions(gpa: std.mem.Allocator, io: std.Io, f: *Fleet, node: NodeId, listener: *std.Io.net.Server) !void {
+    for (0..2) |_| _ = try serveTcpOn(gpa, io, f, node, listener, .{ .idle_ms = 20, .run_ms = 90_000 });
+}
+
+test "serveTcpOn: a delayed reply to the previous session's master is not given to the next one" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    try rig.f.addFault(.{ .at_ms = 0, .node = rig.node, .kind = .{ .link = .{ .delay_ms = 150 } } });
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = addr.listen(io, .{ .reuse_address = true }) catch return socketSkip("loopback listen failed");
+    defer listener.socket.close(io);
+    const port = listener.socket.address.getPort();
+    var b1: [req_len]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    // Both are in the backlog, in this order, before the server starts.
+    const a = try dial(io, port);
+    {
+        defer a.close(io);
+        try say(io, a, readReq(&b1, 1));
+    }
+    const b = try dial(io, port);
+    var fut = blk: {
+        errdefer b.close(io);
+        try say(io, b, readReq(&b2, 2));
+        break :blk try io.concurrent(twoSessions, .{ gpa, io, &rig.f, rig.node, &listener });
+    };
+    defer cancelQuietly(io, &fut);
+    defer b.close(io); // runs first: the hang-up ends the second session
+    try expectReply(b, 2);
+}
+
+test "serveUdp: a delayed link still answers each sender, not the one that spoke last" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    try rig.f.addFault(.{ .at_ms = 0, .node = rig.node, .kind = .{ .link = .{ .delay_ms = 100 } } });
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var probe = any.bind(io, .{ .mode = .dgram }) catch return socketSkip("loopback udp bind failed");
+    const dest: std.Io.net.IpAddress = .{ .ip4 = .loopback(probe.address.getPort()) };
+    probe.close(io);
+    var cue: CueIo = .init(io, .{});
+    var fut = try io.concurrent(serveUdp, .{ gpa, cue.io(), &rig.f, rig.node, dest, Options{ .idle_ms = 20, .run_ms = 90_000 } });
+    defer cancelQuietly(io, &fut);
+    // Waiting in a receive means bound.
+    if (!awaitCue(&CueIo.receive_entered, 1)) return socketSkip("serveUdp cannot bind 127.0.0.1");
+
+    var a = try any.bind(io, .{ .mode = .dgram });
+    defer a.close(io);
+    var b = try any.bind(io, .{ .mode = .dgram });
+    defer b.close(io);
+    var b1: [req_len]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    var b3: [req_len]u8 = undefined;
+    try a.send(io, &dest, readReq(&b1, 1));
+    try b.send(io, &dest, readReq(&b2, 2));
+    try a.send(io, &dest, readReq(&b3, 3));
+    for ([_]struct { s: *std.Io.net.Socket, txid: u16 }{ .{ .s = &a, .txid = 1 }, .{ .s = &b, .txid = 2 }, .{ .s = &a, .txid = 3 } }) |want| {
+        if (!awaitReply(want.s.handle)) return error.TestExpectedReply;
+        var buf: [64]u8 = undefined;
+        const msg = try want.s.receive(io, &buf);
+        try testing.expectEqual(@as(usize, rep_len), msg.data.len);
+        try testing.expectEqual(want.txid, std.mem.readInt(u16, msg.data[0..2], .big));
+    }
+}
+
+/// One request with junk longer than the fleet's frame glued behind it.
+fn oversized(buf: *[req_len + 600]u8, txid: u16) []const u8 {
+    @memset(buf, 0xFF);
+    _ = readReq(buf[0..req_len], txid);
+    return buf;
+}
+
+test "serveTcpOn: a frame longer than the fleet carries does not end the session" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = addr.listen(io, .{ .reuse_address = true }) catch return socketSkip("loopback listen failed");
+    defer listener.socket.close(io);
+    const a = try dial(io, listener.socket.address.getPort());
+    var fut = blk: {
+        errdefer a.close(io);
+        break :blk try io.concurrent(serveTcpOnConcrete, .{ gpa, io, &rig.f, rig.node, &listener, Options{ .idle_ms = 20, .run_ms = 90_000 } });
+    };
+    defer cancelQuietly(io, &fut);
+    defer a.close(io);
+    var long: [req_len + 600]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    try say(io, a, oversized(&long, 1));
+    try expectReply(a, 1);
+    try say(io, a, readReq(&b2, 2));
+    try expectReply(a, 2);
+}
+
+test "serveTcpMulti: a frame longer than the fleet carries does not repeat the one before it" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var cue: CueIo = .init(io, .{});
+    const bindings = [_]Binding{.{ .node = rig.node, .address = .{ .ip4 = .loopback(0) } }};
+    var fut = try io.concurrent(serveTcpMulti, .{ gpa, cue.io(), &rig.f, &bindings, MultiOptions{ .idle_ms = 20, .run_ms = 90_000 } });
+    defer cancelQuietly(io, &fut);
+    if (!awaitCue(&CueIo.listens, 1)) return socketSkip("serveTcpMulti cannot bind 127.0.0.1");
+    const a = try dial(io, CueIo.port(0));
+    defer a.close(io);
+    var long: [req_len + 600]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    try say(io, a, oversized(&long, 1));
+    try expectReply(a, 1);
+    try say(io, a, readReq(&b2, 2));
+    try expectReply(a, 2);
+}
+
+test "serveUdp: a datagram longer than the fleet carries does not end the server" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var probe = any.bind(io, .{ .mode = .dgram }) catch return socketSkip("loopback udp bind failed");
+    const dest: std.Io.net.IpAddress = .{ .ip4 = .loopback(probe.address.getPort()) };
+    probe.close(io);
+    var cue: CueIo = .init(io, .{});
+    var fut = try io.concurrent(serveUdp, .{ gpa, cue.io(), &rig.f, rig.node, dest, Options{ .idle_ms = 20, .run_ms = 90_000 } });
+    defer cancelQuietly(io, &fut);
+    if (!awaitCue(&CueIo.receive_entered, 1)) return socketSkip("serveUdp cannot bind 127.0.0.1");
+    var a = try any.bind(io, .{ .mode = .dgram });
+    defer a.close(io);
+    var long: [req_len + 600]u8 = undefined;
+    var b2: [req_len]u8 = undefined;
+    try a.send(io, &dest, oversized(&long, 1));
+    try a.send(io, &dest, readReq(&b2, 2));
+    if (!awaitReply(a.handle)) return error.TestExpectedReply;
+    var buf: [64]u8 = undefined;
+    const msg = try a.receive(io, &buf);
+    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, msg.data[0..2], .big));
+}
+
+test "serveTcpMulti: a binding for no node and buffers that do not fit are errors" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const none = [_]Binding{.{ .node = 1, .address = addr }};
+    try testing.expectError(error.UnknownNode, serveTcpMulti(gpa, io, &rig.f, &none, .{ .run_ms = 50 }));
+    const one = [_]Binding{.{ .node = rig.node, .address = addr }};
+    for ([_]usize{ std.math.maxInt(usize) / 2, std.math.maxInt(usize) / 16 }) |read_buf| {
+        const res = serveTcpMulti(gpa, io, &rig.f, &one, .{ .run_ms = 50, .max_peers = 64, .read_buf = read_buf });
+        if (res) |_| return error.TestUnexpectedResult else |e| switch (e) {
+            error.BindFailed => return socketSkip("serveTcpMulti cannot bind 127.0.0.1"),
+            else => try testing.expectEqual(@as(anyerror, error.OutOfMemory), e),
+        }
+    }
 }
