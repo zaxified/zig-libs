@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-07-19 · mutation 2026-12-11 (80/86, 6 eq) · src cd4c868c80f1b57f
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — ECT path computation (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — ECT path computation (keyword review, 2026-10-07) · panic 2026-12-22 (ids outside the graph)
 
 **Performance:** not measured
 
@@ -162,11 +162,24 @@ Every test that killed a mutant of the last mutation run is committed in the sui
 Provenance: clean-room from the public IEEE 802.1aq / RFC 6329 description of
 ECT — no third-party source ported or studied, so the module has no `NOTICE` of its own.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Graph` (`init`, `deinit`, `ensureNode`, `addEdge`,
+`addArc`, `neighbors`, `nodeCount`), `Tree` (`distanceTo`, `reachable`, `pathTo`), `shortestPathTree`,
+`shortestPath`, `disjointTrees`, `ectTree`, `ectPath`, `Ect` (`fromAlgorithm`, `key`), `compareEct`,
+`comparePaths`, `comparePathsDisjoint`) was read for `assert` / `unreachable` on caller values, unchecked
+casts and indexes, overflowing arithmetic and unbounded loops. Fixed: (1, HIGH) a root outside the graph wrote
+past the distance table from `shortestPathTree`, `ectTree`, `disjointTrees` and `shortestPath`; (2, MED)
+`distanceTo`, `reachable`, `pathTo` and `neighbors` read past their tables for an unknown id; (3, MED)
+`Ect.key` read past `bridge_ids` for a node without one. Delta mutation of the changed lines: 7 of 7 killed.
+
 ## Backlog / deferred
 
 - **Multi-parent (ECMP) tree output.** Why: `isis-spf` cannot offer IP-style ECMP or node-exclusion without it; gonum's `AllShortest` and every production IS-IS SPF keep all equal-cost parents. Effort: ~2–3 days. Fits §2: yes.
 - **Transit-exclusion hook for a node (overload bit).** Why: `isis-spf` SPEC §6 defers overload handling solely because the graph has no such hook. Effort: ~1 day. Fits §2: yes.
 - **Incremental SPF on edge change.** Why: large LSDBs recompute fully on every LSP today; holo/FRR use partial/incremental runs. Effort: ~1 week. Fits §2: yes. Priority low.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** The tie-break compares whole paths, so its cost grows with the square of the path length on long equal-cost paths.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `addEdge` that fails to allocate may leave the node table grown.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** A `Graph` whose adjacency lists are edited by hand is not checked.
 
 ## Anchoring
 

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-12-15 (159/161, 2 eq) · src 22696267837f4311
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RESCUE_FUZZ) · ct 2026-11-21 (ctgrind: Rpo256 permute/hash/merge and both S-box layers, state tainted, 0 in-file contexts after the flag barrier; found 147-168 before it)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RESCUE_FUZZ) · ct 2026-11-21 (ctgrind: Rpo256 permute/hash/merge and both S-box layers, state tainted, 0 in-file contexts after the flag barrier; found 147-168 before it) · panic 2026-12-22 (one assert)
 
 **Performance:** not measured
 
@@ -351,6 +351,15 @@ Test classes:
   covered by ctgrind, see *Constant time*, not by a value test).
 - **Mutation run (2026-12-15, delta):** `2ce23f353` routed the carry/borrow/compare flags of `condSub`, `add`, `sub` and `reduce128` through the new `blackBox` barrier. 19 mutants over those four functions and `blackBox`: 18 killed, 1 equivalent (`lo <= h1` in `reduce128`, the same one the whole run argued). `blackBox` as the identity is a barrier-only change the functional tests cannot see; ctgrind killed it (ReleaseFast in-file contexts `permute` 0 → 147, `hash` 0 → 168, `merge` 0 → 147, `sboxinv` 0 → 21, native and `cpu=x86_64`). No new tests.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Permutation` (`permute`, `permuteInverse`,
+`applyRound`, `applyMds`, `applySbox`, `applySboxInv`, `ark1`, `ark2`), `hash`, `hashElements`,
+`hashElementsInDomain`, `merge`, `mergeInDomain`, `mergeMany`, `digestToBytes`, the field functions (`add`,
+`sub`, `mul`, `neg`, `square`, `pow`, `reduce128`, `fromU64`, `invModPMinus1`, `sbox`, `sboxInv`)) was read
+for `assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and
+unbounded loops. No caller chooses a state length or a number of rounds: both are fixed by the types. Fixed:
+(1, MED) `invModPMinus1` of an `x` with no inverse was an assert. Delta mutation of the changed lines: 2 of 2
+killed.
+
 ## Backlog / deferred
 
 
@@ -358,6 +367,9 @@ Test classes:
   `xlix_constants.zig` into a derivation (divergence 4). Blocked on something outside this
   repository: the argument tuple (or script) the Winterfell authors ran; every combination the
   reference's seed format allows has been tried.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `applyRound`, `ark1` and `ark2` index past the round constants for a round of 7 or more; a round index is a program constant, not data.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `hashElements` accepts words that are not reduced field elements.
 
 ## Roadmap
 

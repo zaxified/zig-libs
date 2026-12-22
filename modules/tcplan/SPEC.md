@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-12-16 (191/203, 12 eq) · src b65fdd70f1e46088
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07) · panic 2026-12-22 (deep topologies, prefix and CPU bounds)
 
 **Performance:** not measured
 
@@ -247,9 +247,22 @@ Run: `scripts/modtest tcplan`. Everything is pure logic, so the tests need no pr
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`compile`, `Plan.deinit`, `Match.overlaps` /
+`prefixValid` / `ethType`, `HandleSpace` (`init`, `deinit`, `nextClassMinor`, `nextPrio`, `nextCakeMajor`),
+`htbRoot`, `mqRoot`, `mqParent`, `effectiveCeil`, `isLeaf`, `mbit`, `installedHandle`, `parentHandle`,
+`buildRequest`, `findHandleCollision`, `firstOrderingViolation`) was read for `assert` / `unreachable` on
+caller values, unchecked casts and indexes, overflowing arithmetic and unbounded loops. Fixed: (1, HIGH)
+`compile` recursed once per level of the topology and overflowed the stack on a deep one; (2, MED)
+`Match.overlaps` with a prefix length past the address was an assert; (3, MED) `nextClassMinor` and `nextPrio`
+indexed past their tables for a CPU outside the space. Delta mutation of the changed lines: 7 of 7 killed.
+
 ## Backlog / deferred
 
 None open.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `htbRoot` and `mqParent` panic for CPU 65535 (`compile` never passes it).
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** The duplicate-name check, `findHandleCollision` and `firstOrderingViolation` are quadratic in the number of nodes.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `mbit` overflows for a rate above `maxInt(u64) / 1_000_000`.
 
 ## Roadmap
 

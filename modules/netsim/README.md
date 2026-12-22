@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-15 · mutation 2026-11-20 (164/166, 2 eq) · src f41e551754b5f5fa
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — network simulation (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — network simulation (keyword review, 2026-10-07) · panic 2026-12-22 (unknown node ids, time overflow)
 
 **Performance:** not measured
 
@@ -162,6 +162,14 @@ VOPR, not its code.
   (each host gets a crash-consistent disk; one-shot disk I/O errors and bit rot in its fault search); netsim
   stays a pure, platform-free protocol-level engine.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Sim` (`addNode`, `addLink`, `addBiLink`, `neighbors`,
+`send`, `setTimer`, `clock`, `timeNow`, `nodeCount`, `snapshotTopo`), `run`, `replay`, `shrink`,
+`findFailing`, `ddmin`, `cloneSubset`, `Prng`, the fault generator and the log) was read for `assert` /
+`unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded loops.
+Fixed: (1, HIGH) `addLink`, `addBiLink`, `send`, `setTimer` and `neighbors` indexed past the node table for an
+unknown id; (2, MED) latencies, delays and clock offsets overflowed. Delta mutation of the changed lines: 18
+of 18 killed.
+
 ## Backlog / deferred
 
 - **Message-corruption fault kind (bit flips / truncation on a link):** `FaultKind` has drop, duplicate, delay,
@@ -176,6 +184,13 @@ VOPR, not its code.
   re-runs `onStart`; what survives is each consumer's own bookkeeping (`raft`'s `Node` restarts from its
   persisted state). Plan: an optional `onCrashFn` hook so a protocol can drop volatile state at the crash
   instant (effort S).
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `clock` of an unknown node is out of bounds (it returns a plain `i64`).
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `cloneSubset` trusts the kept indices.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `fault.generate` with `max_events` at the top of its type overflows.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** The event queue is bounded only by `max_events_cap` and `max_live_bytes`.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** Shrinking reads an allocation failure as a trace that does not reproduce.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `addBiLink` that runs out of memory can leave one direction added.
 
 ## Anchoring
 

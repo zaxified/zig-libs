@@ -7,7 +7,7 @@
 **Scope:** mvp — FRRouting/frr EVPN DF election, RFC 7432 §8.5, RFC 8584 (surveyed 2026-09-30; poc -> mvp 2026-09-30: N members, mod N / HRW / preference, failover)
 **Audit:** review 2026-10-01 · mutation 2026-12-16 (508/542, 34 eq) · src d7da9e4c3252378d
 
-**Hardening:** fuzz 2026-10-01 (sweep 120 seeds Debug/400 opt (sim)) · ct n/a — multicast DF election (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-01 (sweep 120 seeds Debug/400 opt (sim)) · ct n/a — multicast DF election (keyword review, 2026-10-07) · panic 2026-12-22 (config, scenario and window bounds)
 
 **Performance:** not measured
 
@@ -433,9 +433,24 @@ Run with `scripts/modtest df-elect` (`zig build test-df-elect`), offline.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`DfElect` (`init`, `initUnchecked`, `protocol`,
+`holders`, `deinit`), `BrokenAlwaysDf`, `scenario`, the election functions (`moduloDf`, `hrwDf`,
+`preferenceDf`, `preferenceDfBy`, `settledDf`, `stepRole`, `allowForward`, `designatedForwarder`), the codecs
+(`encode`, `decode`, `tagOf`) and the checkers (`check`, `recordDelivery`, `reset`, `worstZeroDfWindow`,
+`maxZeroDfWindow`, `maxDuplicateWindow`, `firstUnexplainedLoss`, `firstUnexplainedDuplicate`, `validate`)) was
+read for `assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and
+unbounded loops. Fixed: (1, MED) an AC event with a tag index past the table, a `node_count` below the
+protocol's nodes and a scenario with more nodes indexed out of bounds; (2, MED) the 64th BUM frame of one node
+was an assert; (3, MED) `holders` unwrapped an unknown tag and wrote past a short buffer; (4, MED) the window
+checks overflowed, underflowed or shifted past a 32-bit mask. Delta mutation of the changed lines: 18 of 18
+killed.
+
 ## Backlog / deferred
 
 - (none open for df-elect; the directed fabric graph was built 2026-12-16, see *Directed fabric graph*.)
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** A `hello_period` of 0 ends only at the event cap.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `BrokenAlwaysDf.init` with a huge `node_count` overflows the table size.
 
 ## Anchoring
 

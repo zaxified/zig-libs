@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-11-25 (74/74) · src 89f3b109cf997135
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PBB_FUZZ) · ct n/a — PBB codec (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PBB_FUZZ) · ct n/a — PBB codec (keyword review, 2026-10-07) · panic 2026-12-22 (nothing to fix)
 
 **Performance:** not measured
 
@@ -242,9 +242,16 @@ Run `scripts/modtest pbb` (Debug), `-Doptimize=ReleaseFast`, and `zig fmt --chec
   whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 30 mutants, 30 killed (two after new tests), 0 open.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`encode`, `encodeAlloc`, `decode`, `encodedLen`,
+`headerLen`, `peekCustomerTags`, `hasBTag`, `isSTag`, `groupBMacIsid`, `isidGroupBMac`, `bvid`) was read for
+`assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
+loops. Short and malformed frames are errors. No source change.
+
 ## Backlog / deferred
 
 None open.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `encodedLen` overflows for a customer length near the top of `usize`, which no slice can have.
 
 ## Anchoring
 

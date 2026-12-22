@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-11-25 (134/138, 4 eq) · src 2bbd97e37780241a
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, L2FORWARD_FUZZ) · ct n/a — L2 forwarding (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, L2FORWARD_FUZZ) · ct n/a — L2 forwarding (keyword review, 2026-10-07) · panic 2026-12-22 (nothing to fix)
 
 **Performance:** not measured
 
@@ -392,9 +392,18 @@ Offline only — pure logic, no live-interop surface. `scripts/modtest l2forward
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 23 mutants, 23 killed, 0 open; two new forwarding tests.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`init`, `deinit`, `addIsid`, `removeIsid`, `addMember`,
+`removeMember`, `learn` and its static and port forms, `lookup`, `lookupLocation`, `forward`,
+`replicationSet`, `forget`, `tick`, `fdbIterator`, the counters and the address predicates) was read for
+`assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
+loops. Unknown I-SIDs, full tables and short input come back as errors or refusals. No source change.
+
 ## Backlog / deferred
 
 None open.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `addMember` that fails to allocate can leave the I-SID created.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `removeMember` and the pruning it does can be left partial when an allocation fails.
 
 ## Roadmap
 

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-12-11 (67/71, 4 eq) · src 81798c72ab5e84f7
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — SPB FIB lookup (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — SPB FIB lookup (keyword review, 2026-10-07) · panic 2026-12-22 (nothing to fix)
 
 **Performance:** not measured
 
@@ -240,9 +240,16 @@ unicast `Entry` or of an `egress_bmacs` element) to the caller's egress interfac
 - **The multicast distribution tree itself** — that is `bumtree`; `spbfib` only
   constructs the group DA that names it.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`build`, `buildWith`, `lookup`, `portFor`, `buildMcast`,
+`buildSet`, `forVid`, `groupDa`, `parseGroupDa` and `deinit`) was read for `assert` / `unreachable` on caller
+values, unchecked casts and indexes, overflowing arithmetic and unbounded loops. Unknown nodes, VIDs and
+addresses come back as errors or null. No source change.
+
 ## Backlog / deferred
 
 None.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `lookupNode` is linear for each egress and `buildSet` quadratic in the number of members.
 
 ## Open
 

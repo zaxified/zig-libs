@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-07-19 · mutation 2026-11-20 (102/106, 4 eq) · src 5f2b1a15cc3e70e4
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — liveness hysteresis (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — liveness hysteresis (keyword review, 2026-10-07) · panic 2026-12-22 (threshold and clock overflow)
 
 **Performance:** not measured
 
@@ -168,11 +168,21 @@ babeld(8) man page (for the default `rtt-min`/`rtt-max`/`max-rtt-penalty`/
 `rxcost` values) — public specs and documentation, no third-party source
 ported or studied, so the module has no `NOTICE` of its own.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Estimator` (`init`, `onProbeReply`, `onProbeTimeout`,
+`state`, `recentProbes`, `smoothedRtt`, `jitterPenalty`, `pathCost`), `decide`, `defaultCost`, `lossOnlyCost`,
+`rttPenalty`, `metric`, `rank`, `snapshot`, `costInputs`) was read for `assert` / `unreachable` on caller
+values, unchecked casts and indexes, overflowing arithmetic and unbounded loops. Fixed: (1, MED)
+`down_threshold * 2` overflowed for a large threshold; (2, MED) a `now` earlier than the last reply or timeout
+underflowed; (3, MED) a negative or NaN `max_loss` reached the assert inside `clamp`. Delta mutation of the
+changed lines: 4 of 4 killed.
+
 ## Backlog / deferred
 
 - A separate RTT smoothing weight (babeld's `rtt-decay`, default 42/256 ≈ 0.16): the RTT average shares `metric_smoothing` (0.25) today. Effort: small; fits §2.
 - A BFD control-packet codec and session state machine (RFC 5880 §4 packet, §6.8 state machine) as a sibling module, feeding this estimator. Users of BFD expect interoperability with FRR/bird peers. Effort: medium; fits §2.
 - Adaptive thresholds (phi-accrual style) instead of fixed `down_threshold`/`up_threshold`, for links whose jitter varies by orders of magnitude. Effort: medium; fits §2.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `consecutive_timeouts` overflows after 2^32 timeouts without a reply.
 
 ## Anchoring
 
