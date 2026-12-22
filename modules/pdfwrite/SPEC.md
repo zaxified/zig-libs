@@ -6,7 +6,7 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (888/901, 13 eq) · src 4be4478d9976443b
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1020/1040, 20 eq) · src 79b32fb8379cbbe9
 
 **Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
 
@@ -530,6 +530,21 @@ zlib footer is unread, so `in.seek != idat.len` refuses the same inputs: a guard
 in `paeth` (a tie between a and b means a == b, or the third distance is 0). Not mutated: the literals of the PDF
 dictionaries (compared whole), the allocation-failure paths (`checkAllAllocationFailures`), the test files. The table is
 the campaign's `verdicts.tsv`.
+
+**Mutation 2026-12-22 (delta: Adam7 and animated PNG, tiling patterns, 132/139, 7 eq).** The new code of `root.zig`:
+`PngPass` and the pass table, `pngPixel`, the interlace byte of `pngHeader`, the exact inflated size and the per-pass
+unfiltering and placement of `decodePng`; `PatternDef.same`, `Document.beginPattern` (each number and bound of the spec, the
+determinant), `patternUse` (one object per page height), the pattern object's dictionary and matrix, the `/Pattern`
+resources of `finish`, `Page.path` and `fillPattern` (each refusal, the colour operators), the resource lists and their
+sorting, `Tile.finish`. 15 survivors on the first run. Killed by new tests (`pattern_tests.zig`): a width, height or
+`y_step` of zero beside an explicit step, an id one past the last made, a later pattern found again as itself, the
+`/P<k>` names in the page's stream, and the height as the only difference between two cells (their content equal). Equivalent:
+the image, shading and state lists in `same` (each is a function of the content, whose resource names it holds), the
+`x_step`/`y_step` fallbacks in the validity check (only `> 0` is tested there and width and height are already checked; the
+stored value is resolved apart), and `w >= x0` / `h >= y0` in the pass size (both give 0 at the boundary). In the first
+build two mutants were fixed by hand: the fixed pass table is turned into a runtime function in the mutation copy (a
+`comptime` table cannot hold a runtime switch), and a mutant of the one-pass table avoids a dangling pointer to a
+temporary. The table is the campaign's `verdicts.tsv`.
 
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
