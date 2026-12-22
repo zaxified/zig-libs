@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-03 · mutation 2026-12-11 (117/135, 18 eq) · src 9e04447a71617655
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_SPF_FUZZ) · ct n/a — SPF computation (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_SPF_FUZZ) · ct n/a — SPF computation (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built prefix lengths are refused; LAN expansion no longer quadratic in the database)
 
 **Performance:** not measured
 
@@ -365,9 +365,20 @@ Test classes (`src/root.zig` unless noted):
   MT TLVs #222/#235/#237 are not in the `isis` codec.
 - **Pseudonode vertices** (LAN transit stays folded into member-to-member arcs, §3.2b).
 
+**No-panic sweep 2026-12-22.** `compute`, `computeWith`, the `RouteTable` queries and `leak` were read for
+caller-contract asserts, unchecked indices, integer overflow and unbounded work. Fixed (both MED): `leak.covers`
+indexed the 16-octet address with a hand-built `Prefix.len` above 128; the LAN expansion compared every pseudonode
+membership in the database with every other one, so its time grew with the square of an LSPDB a neighbour fills (the
+test's 20 000 memberships took about a minute or more in Debug, under 1 s now). Metrics are summed in `u64` from
+at most 24- and 32-bit terms; the `unreachable`s cover errors the passed options cannot produce, and
+`MissingBridgeId` with one bridge id per node; `.?` lookups are of ids inserted a few lines above.
+
 ## Backlog / deferred
 
 None.
+
+- No-panic sweep 2026-12-22 (LOW, not fixed): a LAN of `n` members becomes `n²` arcs; only `Config.capacity` of the
+  database bounds `n` (4096 members are 16 million arcs), and running out of memory there is an error, not a crash.
 
 ## Anchoring
 

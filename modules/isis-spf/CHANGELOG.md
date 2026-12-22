@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix:** `leak.covers` answers false for a hand-built prefix longer than 128 bits instead of reading past the address.
+- **2026-12-22** — **Performance:** the pseudonode (LAN) expansion pairs the members of each LAN only, instead of comparing every membership in the database with every other. Same routes.
+
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** tests only: the ECT mode's guards (LAN-pseudonode entries, 2^24-2, other MT-IDs' #222 and capabilities, old-style #2, a decoy or malformed SPB Instance sub-TLV, one-way links, BridgeID byte order and priority weight) are pinned from the delta mutation; no behaviour moved.
 
 - **2026-12-11** — **ADDITIVE:** `Options.ect_algorithm` — the IEEE 802.1aq table for one ECT-ALGORITHM (RFC 6329 §11-12, §15.1): SPB-LINK-METRIC from sub-TLV 29 (larger end both ways; absent or 2^24-1 = no SPB link), BridgeID = SPB Instance Bridge Priority ‖ system-id, ties by `spf-ect.ectTree`; systems without an SPB Instance take no part. `Options.ect_mt_id` reads an SPB instance of another Multi-Topology from #222. `Error` gains `UnknownEctAlgorithm` and `EctWithEcmp` (only `computeWith` with the new option raises them; `compute`'s error set is unchanged). Tests: RFC 6329 Figure 2 §5/§6 from an LSDB, masks, priority, metric rules; a fuzz seed and reach label for ECT mode.

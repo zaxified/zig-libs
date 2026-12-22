@@ -75,7 +75,8 @@ pub const Plan = struct {
 /// Does `outer` cover `inner` (same family, `outer.len <= inner.len`, equal
 /// leading `outer.len` bits)?
 pub fn covers(outer: Prefix, inner: Prefix) bool {
-    if (outer.family != inner.family or outer.len > inner.len) return false;
+    // 128 bits is all `addr` holds; a longer hand-built length is no prefix.
+    if (outer.family != inner.family or outer.len > inner.len or inner.len > 128) return false;
     const full: usize = outer.len / 8;
     if (!std.mem.eql(u8, outer.addr[0..full], inner.addr[0..full])) return false;
     const rem: u3 = @intCast(outer.len % 8);
@@ -233,4 +234,19 @@ test "addAdvert builds the #135 and #236 TLVs that the codec reads back" {
     const y = (try e6.next()).?;
     try testing.expect(y.external and !y.up_down);
     try testing.expectEqual(@as(u8, 32), y.prefix_len);
+}
+
+test "panic sweep: covers refuses a hand-built prefix longer than its address" {
+    var inner = p4(10, 0, 0, 0, 8);
+    var outer = inner;
+    for ([_]u8{ 129, 200, 255 }) |len| {
+        inner.len = len;
+        try testing.expect(!covers(p4(10, 0, 0, 0, 8), inner));
+        outer.len = len;
+        try testing.expect(!covers(outer, inner));
+    }
+    // The longest length that is one stays usable.
+    inner.len = 128;
+    outer = inner;
+    try testing.expect(covers(outer, inner));
 }
