@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-12-15 (50/50) · src 30c31362a17ff44d
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 2 = 100,000 runs — a run is a whole handshake, TENANTKEX_FUZZ) · ct 2026-10-10 (ctgrind: Noise_IK both PEs, static private keys + ephemerals tainted; 9 in-file = std X25519 identity checks, AEAD verdicts and the pinned-static verdict, none a tenantkex branch on a key; Noise_XX row `xx` 2026-11-17, 9 in-file, the same classes)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 2 = 100,000 runs — a run is a whole handshake, TENANTKEX_FUZZ) · ct 2026-10-10 (ctgrind: Noise_IK both PEs, static private keys + ephemerals tainted; 9 in-file = std X25519 identity checks, AEAD verdicts and the pinned-static verdict, none a tenantkex branch on a key; Noise_XX row `xx` 2026-11-17, 9 in-file, the same classes) · panic 2026-12-22 (every pub entry point read; no finding above LOW, 3 LOW noted)
 **Performance:** not measured
 
 **Evidence:** model — byte-exact comparison with raw Noise_IK as oracle; fuzz is never-panic only
@@ -283,9 +283,18 @@ wipe: `wipe()`), `FabricContext` (public), and a `noise` build whose DH leaves m
   run and the delta runs after it.
 - **Delta mutation 2026-12-15 (`wipeHs`, changed by `7aac915f8`: the cipher state is wiped through `CipherState.wipe()`):** 6 mutants over the whole function (schemata, one ReleaseSafe build, one run): the static-key wipe and the ephemeral-key wipe each skipped and each guard inverted, the chaining-key wipe skipped, the cipher-state wipe skipped. 6 killed, 0 equivalent, 0 open, by the existing wipe tests (`XX mode: wipe clears the static and ephemeral secrets and the chaining key mid-handshake` reads the cipher key and `has_key` back after the wipe; `wipe mid-handshake ...` the ephemeral key and chaining key); no new test. The rest of the change since the 2026-11-17 run is test-only (`stackprobe_test.zig`, the new `stackprobe2_test.zig`). The wipe of the AES-GCM key schedule inside `CipherState.wipe()` belongs to the `noise` module's own card.
 
+**No-panic sweep 2026-12-22.** Read: `FabricContext` prologues, `message1Len` / `message2Len` / `xxMessage*Len`,
+`SessionKeys.wipe`, `Initiator`, `Responder`, `XxInitiator`, `XxResponder` (init forms, wipe, every write and read).
+No assert; the three `unreachable`s follow a successful `noise` read of an `s` token, which sets `rs`. A message out
+of order is `WrongState`, a failed one leaves a handshake that accepts nothing further (backlog), and the transport
+keys come from a fresh ephemeral per handshake, so no key or nonce repeats unless the caller copies the object or
+injects the ephemeral.
+
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a failed `readMessage1` / `readMessage2` / `readMessage3` leaves the handshake half advanced** — a later genuine message is refused (`DecryptionFailed`), also after `error.BufferTooSmall` with a short `payload_out`; `wipe` and start again. Size `payload_out` to the message.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a copied `Initiator` / `Responder` / `Xx*` object can produce the same transport keys (or, XX, the same nonce) twice** — one live copy per handshake.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `message1Len` and the other length helpers overflow for a `payload_len` near `maxInt(usize)`; no 65535-octet Noise limit is checked.**
 
 ## Anchoring
 

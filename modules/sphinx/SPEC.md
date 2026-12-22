@@ -6,9 +6,9 @@
 
 **Scope:** mvp — lightning-onion (lnd's `sphinx`) / LDK `onion_utils` (BOLT#4) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-15 (323/338, 15 eq) · src 41e43ac4bd640941
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (328/343, 15 eq) · src a90117e0a08d19ae
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `sphinx-packet` at `.scale` 2 = 100,000 runs, `sphinx-route` at `.scale` 4 = 50,000, `sphinx-forged` 200,000, SPHINX_FUZZ) · ct 2026-10-06 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `sphinx-packet` at `.scale` 2 = 100,000 runs, `sphinx-route` at `.scale` 4 = 50,000, `sphinx-forged` 200,000, SPHINX_FUZZ) · ct 2026-10-06 (ctgrind) · panic 2026-12-22 (every pub entry point read; an out-of-bounds write on a mismatched `deriveHopSecrets` output and two shift asserts fixed; 3 LOW noted)
 
 **Performance:** not measured
 
@@ -404,8 +404,21 @@ failing node is `y` further downstream).
   HMAC/ChaCha, with no branch on a secret except the found/not-found verdict).
 - `sharedSecret` has no stack probe of its own; it runs under `process`'s burn size.
 
+**No-panic sweep 2026-12-22.** Read: `construct`, `process`, `processWithHook`, `deriveHopSecrets`, `sharedSecret`,
+`OnionPacket`, `bigsize`, `hopframe`, `keyderive`, `failure`, `attribution`, `fulfillment`, `blinded`. Peer bytes
+reach `process` and the failure / fulfillment readers, which check lengths before they index. Fixed: (MED)
+`deriveHopSecrets` asserted `out.len == hop_pubkeys.len`, so ReleaseFast wrote past `out`: now
+`error.HopCountMismatch`; (LOW) `rightShift` / `leftShift` asserted the shift. The `unreachable`s left
+(`bigsize.write`'s sizes, `process` without a hook never returning `Replayed`) are internal.
+
+**Delta mutation 2026-12-22 (no-panic sweep).** 5 mutants over the output-length check and the two shift clamps: 5
+killed, 0 open.
+
 ## Backlog / deferred
 
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `bigsize.write` indexes past a short `out`** — bounds-checked, not an error; `writeHopFrame` checks first.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `failure.packetLen` overflows for a `failure_len` near `maxInt(usize)`.**
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `failure.unwrap` / `unwrapAttributed` take a packet of any length** — work is 27 times its size; a genuine one is at most `max_packet_len`, so a caller can refuse longer.
 
 ## Anchoring
 

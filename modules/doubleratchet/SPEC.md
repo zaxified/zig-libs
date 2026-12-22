@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libsignal v0.103.1 and the Signal specifications (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-06 (212/248, 36 eq) · src 603be50b30e64edc
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (218/254, 36 eq) · src bd4387b439034c98
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `doubleratchet-session` at `.scale` 2 = 100,000 runs, `doubleratchet-state` (state codec) 10,000 runs at `.scale` 2 on 2026-11-17, DOUBLERATCHET_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a reused peer ratchet key corrupting the `evict_oldest` order and a receive-counter overflow fixed; 2 LOW noted)
 
@@ -277,6 +277,9 @@ numbered 2^32 - 1 overflowed `nr`. Each has a `sweep:` test that fails without t
 success. The remaining `assert`s in `toBytes` and the `catch unreachable` around AES-CBC and padding are internal
 invariants. Nonces are a function of the message key, so a rewound or copied state repeats them: README *A restored
 state must not rewind the sending chain*.
+
+**Delta mutation 2026-12-22 (no-panic sweep).** 6 mutants over the lines of the two fixes (the counter check, the
+re-skipped key removed from the table and the order compacted): 6 killed, 0 open.
 
 ## Backlog / deferred
 
