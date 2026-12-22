@@ -1185,26 +1185,75 @@ test "synthetic GSUBs close as fontTools closes them, and so do their subsets" {
     try testing.expectEqual(20, cases);
 }
 
+/// The first subtable of the first lookup of a written GSUB or GPOS.
+fn firstSubtable(o: []const u8) []const u8 {
+    const ll = rd(o, 8);
+    const lk = @as(usize, ll) + rd(o, ll + 2);
+    var st = lk + rd(o, lk + 6);
+    if (rd(o, lk) == 7 or rd(o, lk) == 9) st += std.mem.readInt(u32, o[st + 4 ..][0..4], .big);
+    return o[st..];
+}
+
+/// The default language system of a written GSUB or GPOS's first script.
+fn defaultLangSys(o: []const u8) []const u8 {
+    const sl = rd(o, 4);
+    const script = @as(usize, sl) + rd(o, sl + 6);
+    return o[script + rd(o, script) ..];
+}
+
 // One damaged (or odd but valid) subtable or header field per row, in a table
 // of one lookup built by `buildTable` (GSUB, GPOS) or given whole (GDEF).
-// `patch` writes a word of the built table: the lookup's type at 48, its
-// Extension subtable's format at 56 and type at 58; the default language's
-// required feature at 24, its feature index at 28; the feature's lookup at 42.
+// `patch` writes words of the built table: the lookup's type at 48, its
+// Extension subtable's format at 56 and type at 58 (with `second`, a lookup no
+// feature reaches: 66, 74, 76); the default language's required feature at
+// 24, its feature count at 26 and first feature at 28; the feature's lookup
+// at 42. `drop` is a glyph the subset does not keep (nor the closure start
+// with); `check` a word of the written table.
 test "damaged subtables and headers, one row each, refuse; odd valid ones do not" {
     const gpa = testing.allocator;
+    const Check = union(enum) {
+        none,
+        /// a word of the first subtable: offset, value
+        word: [2]u16,
+        /// the glyph count of a coverage of the first subtable: the offset's offset, count
+        coverage: [2]u16,
+        /// the lookup count
+        lookups: u16,
+        /// the default language's required feature
+        required: u16,
+        /// the feature count
+        features: u16,
+        /// words of the written table: offset, value
+        at: []const [2]u16,
+    };
+    const glyphs = 16;
     const Row = struct {
         what: []const u8,
         table: enum { gsub, gpos, gdef },
         kind: u16 = 0,
         words: []const u16,
-        patch: ?[2]u16 = null,
+        /// `words` is the whole table, not a subtable
+        whole: bool = false,
+        second: bool = false,
+        /// the damage is in a lookup no feature reaches: the closure never reads it
+        unreached: bool = false,
+        patch: []const [2]u16 = &.{},
+        drop: ?u16 = null,
         ok: bool = false,
+        check: Check = .none,
     };
     const single = [_]u16{ 1, 6, 1, 1, 1, 1 }; // GSUB single format 1: glyph 1 → 2
     const device = [_]u16{ 1, 8, 0x10, 14, 1, 1, 1 }; // GPOS single: glyph 1, x placement device at 14
-    const marks = [_]u16{ 1, 12, 18, 1, 24, 36, 1, 1, 1, 1, 1, 2, 1, 1, 6, 1, 0, 0, 1, 6, 1, 0, 0 };
+    // mark to base: class 1 of one, though each base has anchors for two
+    const marks = [_]u16{ 1, 12, 18, 1, 24, 36, 1, 1, 1, 1, 1, 2, 1, 1, 6, 1, 0, 0, 1, 6, 6, 1, 0, 0 };
+    // mark to ligature: ligatures 2 and 3, the second's one component without anchor
+    const mark_lig = [_]u16{ 1, 12, 18, 1, 26, 38, 1, 1, 1, 1, 2, 2, 3, 1, 0, 6, 1, 0, 0, 2, 6, 16, 1, 4, 1, 5, 5, 1, 0, 9 };
+    // pair format 2: glyph 1 covered, class def 1 {1: 1, 2: 2}, class def 2 {3: 1}
+    const pair_classes = [_]u16{ 2, 28, 4, 0, 34, 44, 3, 2, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 1, 2, 1, 2, 1, 3, 1, 1 };
     const pair2 = [_]u16{ 2, 20, 4, 0, 26, 34, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1 };
     const class_values: [32]u16 = @splat(1);
+    // DFLT's default language lists features 0 and 1, both `ccmp` of lookup 0
+    const dup_features = [_]u16{ 1, 0, 10, 32, 58, 1, 0x4446, 0x4c54, 8, 4, 0, 0, 0xffff, 2, 0, 1, 2, 0x6363, 0x6d70, 14, 0x6363, 0x6d70, 20, 0, 1, 0, 0, 1, 0, 1, 4, 1, 0, 1, 8, 1, 6, 1, 1, 1, 1 };
     const rows = [_]Row{
         .{ .what = "GDEF class def format 1 past glyph 65535", .table = .gdef, .words = &([_]u16{ 1, 0, 12, 0, 0, 0, 1, 0xfff0, 0x20 } ++ class_values) },
         .{ .what = "GDEF class def format 2 ranges overlap", .table = .gdef, .words = &.{ 1, 0, 12, 0, 0, 0, 2, 2, 5, 9, 1, 7, 12, 2 } },
@@ -1220,29 +1269,54 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
         .{ .what = "context format 3 of no glyphs", .table = .gsub, .kind = 5, .words = &.{ 3, 0, 0 } },
         .{ .what = "chained context format 3 of no input", .table = .gsub, .kind = 6, .words = &.{ 3, 0, 0, 0, 0 } },
         .{ .what = "nested lookup past the lookup list", .table = .gsub, .kind = 5, .words = &.{ 3, 1, 1, 12, 0, 1, 1, 1, 1 }, .ok = true },
-        .{ .what = "lookup type 9 in GSUB", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 48, 9 } },
-        .{ .what = "extension format 2", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 56, 2 } },
-        .{ .what = "extension of an extension", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 58, 7 } },
-        .{ .what = "extension of type 0", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 58, 0 } },
-        .{ .what = "GPOS extension of an extension", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .patch = .{ 58, 9 } },
-        .{ .what = "GPOS extension of type 10", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .patch = .{ 58, 10 } },
-        .{ .what = "required feature", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 24, 0 }, .ok = true },
-        .{ .what = "required feature past the feature list", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 24, 1 } },
-        .{ .what = "language's feature past the feature list", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 28, 1 } },
-        .{ .what = "feature's lookup past the lookup list", .table = .gsub, .kind = 1, .words = &single, .patch = .{ 42, 1 } },
+        .{ .what = "lookup type 9 in GSUB", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 48, 9 }} },
+        .{ .what = "extension format 2", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 56, 2 }} },
+        .{ .what = "extension of an extension", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 58, 7 }} },
+        .{ .what = "extension of type 0", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 58, 0 }} },
+        .{ .what = "GPOS extension of an extension", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .patch = &.{.{ 58, 9 }} },
+        .{ .what = "GPOS extension of type 10", .table = .gpos, .kind = 1, .words = &(device ++ [_]u16{ 12, 12, 1, 0 }), .patch = &.{.{ 58, 10 }} },
+        .{ .what = "unreached lookup of type 9 in GSUB", .table = .gsub, .kind = 1, .words = &single, .second = true, .unreached = true, .patch = &.{.{ 66, 9 }} },
+        .{ .what = "unreached extension of type 0", .table = .gsub, .kind = 1, .words = &single, .second = true, .unreached = true, .patch = &.{.{ 76, 0 }} },
+        .{ .what = "required feature", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 24, 0 }}, .ok = true, .check = .{ .required = 0 } },
+        .{ .what = "required feature alone", .table = .gsub, .kind = 1, .words = &single, .patch = &.{ .{ 24, 0 }, .{ 26, 0 } }, .ok = true, .check = .{ .lookups = 1 } },
+        .{ .what = "required feature alone, kept", .table = .gsub, .kind = 1, .words = &single, .patch = &.{ .{ 24, 0 }, .{ 26, 0 } }, .ok = true, .check = .{ .required = 0 } },
+        .{ .what = "required feature past the feature list", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 24, 1 }} },
+        .{ .what = "language's feature past the feature list", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 28, 1 }} },
+        .{ .what = "feature's lookup past the lookup list", .table = .gsub, .kind = 1, .words = &single, .patch = &.{.{ 42, 1 }} },
+        .{ .what = "context format 1 rule of no glyphs", .table = .gsub, .kind = 5, .words = &.{ 1, 16, 1, 8, 1, 4, 0, 0, 1, 1, 1 } },
+        .{ .what = "context classes nothing kept meets: their class def unread", .table = .gsub, .kind = 5, .words = &.{ 2, 8, 0xfff0, 0, 1, 1, 1 }, .drop = 1, .ok = true },
+        .{ .what = "pair classes of covered glyphs only", .table = .gpos, .kind = 2, .words = &pair_classes, .ok = true, .check = .{ .word = .{ 12, 1 } } },
+        .{ .what = "pair second classes with class 0", .table = .gpos, .kind = 2, .words = &pair_classes, .ok = true, .check = .{ .word = .{ 14, 2 } } },
+        .{ .what = "a ligature without anchors for the marks kept is dropped", .table = .gpos, .kind = 5, .words = &mark_lig, .ok = true, .check = .{ .coverage = .{ 4, 1 } } },
+        .{ .what = "two equal features of one tag become one", .table = .gsub, .whole = true, .words = &dup_features, .ok = true, .check = .{ .features = 1 } },
+        .{ .what = "a substitute just past the font", .table = .gsub, .kind = 1, .words = &.{ 1, 6, glyphs - 1, 1, 1, 1 }, .ok = true },
+        .{ .what = "reverse chaining nothing kept meets: its backtrack unread", .table = .gsub, .kind = 8, .words = &.{ 1, 14, 1, 0xfff0, 0, 1, 2, 1, 1, 1 }, .drop = 1, .ok = true },
+        .{ .what = "context coverages nothing kept meets: the rest unread", .table = .gsub, .kind = 5, .words = &.{ 3, 2, 0, 10, 0xfff0, 1, 1, 1 }, .drop = 1, .ok = true },
+        .{ .what = "class 0 of a class def naming a glyph past the font", .table = .gsub, .kind = 5, .words = &.{ 2, 22, 28, 1, 10, 1, 4, 1, 1, 0, 1, 1, 1, 1, 1, 20, 1, 1 }, .second = true, .ok = true },
+        .{ .what = "context format 3 of no glyphs, a coverage behind", .table = .gsub, .kind = 5, .words = &.{ 3, 0, 0, 8, 1, 1, 1 } },
+        .{ .what = "chained context format 3 of no input, lookahead read as its coverage", .table = .gsub, .kind = 6, .words = &.{ 3, 0, 0, 10, 30, 1, 1, 1, 30, 30, 30, 30, 30, 30, 0, 1, 1, 5 }, .drop = 5 },
+        .{ .what = "GDEF of glyph classes only", .table = .gdef, .words = &.{ 1, 0, 12, 0, 0, 0, 1, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 0, 1 }, .{ 2, 0 }, .{ 4, 12 }, .{ 6, 0 }, .{ 8, 0 }, .{ 10, 0 }, .{ 12, 1 } } } },
     };
-    const glyphs = 16;
-    var map: [glyphs]u16 = undefined;
-    for (&map, 0..) |*m, i| m.* = @intCast(i);
     for (rows) |row| {
+        var map: [glyphs]u16 = undefined;
+        var next: u16 = 0;
+        for (&map, 0..) |*m, i| {
+            m.* = if (row.drop != null and row.drop.? == i) layout.none else next;
+            next += @intFromBool(m.* != layout.none);
+        }
         const subtable = try wordsAlloc(gpa, row.words);
         defer gpa.free(subtable);
         const table = switch (row.table) {
             .gdef => try gpa.dupe(u8, subtable),
-            .gsub, .gpos => try buildTable(gpa, if (row.table == .gsub) 7 else 9, &.{row.kind}, &.{subtable}, 1),
+            .gsub, .gpos => if (row.whole)
+                try gpa.dupe(u8, subtable)
+            else if (row.second)
+                try buildTable(gpa, if (row.table == .gsub) 7 else 9, &.{ row.kind, 1 }, &.{ subtable, &be(&single) }, 1)
+            else
+                try buildTable(gpa, if (row.table == .gsub) 7 else 9, &.{row.kind}, &.{subtable}, 1),
         };
         defer gpa.free(table);
-        if (row.patch) |p| wr(table, p[0], p[1]);
+        for (row.patch) |p| wr(table, p[0], p[1]);
         const t: layout.Tables = switch (row.table) {
             .gsub => .{ .gsub = table },
             .gpos => .{ .gpos = table },
@@ -1250,6 +1324,7 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
         };
         var all: std.DynamicBitSetUnmanaged = try .initFull(gpa, glyphs);
         defer all.deinit(gpa);
+        if (row.drop) |g| all.unset(g);
         const closed = if (row.table == .gsub) layout.closure(gpa, table, &all) else {};
         const result = layout.subset(gpa, t, &map, true);
         if (row.ok) {
@@ -1261,7 +1336,34 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
                 std.debug.print("row \"{s}\": subset gives {t}\n", .{ row.what, e });
                 return e;
             };
-            out.deinit(gpa);
+            defer out.deinit(gpa);
+            const o = switch (row.table) {
+                .gsub => out.gsub,
+                .gpos => out.gpos,
+                .gdef => out.gdef,
+            };
+            const got: ?u16, const want: u16 = switch (row.check) {
+                .none => continue,
+                .word => |c| .{ rd(firstSubtable(o.?), c[0]), c[1] },
+                .coverage => |c| blk: {
+                    const st = firstSubtable(o.?);
+                    break :blk .{ rd(st, @as(usize, rd(st, c[0])) + 2), c[1] };
+                },
+                .lookups => |n| .{ rd(o.?, rd(o.?, 8)), n },
+                .required => |f| .{ rd(defaultLangSys(o.?), 2), f },
+                .features => |n| .{ rd(o.?, rd(o.?, 6)), n },
+                .at => |words| {
+                    for (words) |ww| testing.expectEqual(ww[1], rd(o.?, ww[0])) catch |e| {
+                        std.debug.print("row \"{s}\": word at {d} is {d}, not {d}\n", .{ row.what, ww[0], rd(o.?, ww[0]), ww[1] });
+                        return e;
+                    };
+                    continue;
+                },
+            };
+            testing.expectEqual(want, got.?) catch |e| {
+                std.debug.print("row \"{s}\": written {any}, not {d}\n", .{ row.what, got, want });
+                return e;
+            };
             continue;
         }
         if (result) |out| {
@@ -1270,7 +1372,7 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
             std.debug.print("row \"{s}\": subset not refused\n", .{row.what});
             return error.TestUnexpectedResult;
         } else |e| try testing.expectEqual(error.Malformed, e);
-        if (row.table == .gsub) testing.expectError(error.Malformed, closed) catch |e| {
+        if (row.table == .gsub and !row.unreached) testing.expectError(error.Malformed, closed) catch |e| {
             std.debug.print("row \"{s}\": closure not refused\n", .{row.what});
             return e;
         };

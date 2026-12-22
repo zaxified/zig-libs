@@ -187,7 +187,12 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     default features has any; `size` is never kept since it is not in the list).
   - **Damage:** a `GSUB`, `GPOS` or `GDEF` the subset cannot read refuses the web font with
     `error.Malformed` (consistent with damaged `cmap`, `OS/2` and `post`); with `layout = false`
-    or for PDF the same font subsets.
+    or for PDF the same font subsets. Where the format leaves room, fontTools' answer decides:
+    a coverage longer or shorter than its array refuses in single substitution format 2,
+    alternate, ligature and reverse chaining substitution, and a lookup record past its context's
+    input refuses (fontTools' subsetter fails on each with an assertion or an index error);
+    multiple substitution and context format 1 rule sets pair what both have, as fontTools
+    does; a nested lookup past the lookup list is ignored.
 
 ## Limits and refusals
 
@@ -304,6 +309,12 @@ Regular face 0 (CFF; a text of Czech, Greek, Cyrillic, "fi ffl AVATAR 1/2", CJK 
 and Arabic): closure and all three tables equal on every font, OTS 9.2.0 accepts every web font
 and its WOFF 2.0 and WOFF 1.0. The run found one defect before it passed (a range coverage's
 binary search read the wrong field; the fixture's coverages were all lists), now a unit test.
+Twenty small GSUBs built by the test (`buildGsub`; `tools/make_layout_fixture.py` builds the same
+bytes and writes `layout_synthetic.txt`) carry fontTools' closure for one branch each: class 0 of
+a context (a glyph no class lists, every glyph classed, an explicit class-0 range), a lookup that
+calls itself, a nested context met only after the set grew, nested lookups at their place and
+everywhere after one that changes the length, counts that disagree, records past the input; ours
+must be equal (or refuse where fontTools fails), and so must the closure of our subset.
 Not checked: shaping with HarfBuzz (`hb-shape`/uharfbuzz not installed here; Backlog).
 
 Checked once by hand, 2026-12-19: subsets of 60 Czech and typographic characters from Inter,
@@ -340,7 +351,13 @@ exactly 131 070 bytes, an unknown tag; every allocation failing.
 Layout (`src/layout.zig`, `src/layout_test.zig`): the eight golden requests (closure, GSUB,
 GPOS, GDEF equal to fontTools'), a subset of a whole layout subset the same file, a coverage's
 index of lists and ranges, `layout = false` and PDF subsets without layout tables or closure
-glyphs, a damaged GSUB, GPOS or GDEF refusing only the web font, every allocation failing.
+glyphs, a damaged GSUB, GPOS or GDEF refusing only the web font, every allocation failing;
+the twenty synthetic GSUBs against fontTools' closure; every subtable the default features reach
+damaged three ways (format, coverage order, a glyph past the font); a table of damaged subtables
+and headers, one row each (class definitions, mark glyph sets, devices, value formats, classes past
+their counts, empty contexts and ligatures, extensions, required and listed features, lookups past
+the list) next to valid odd ones; the step budget and 64 nested lookups but not 65; a GSUB too
+large for 16-bit offsets written with Extension lookups.
 `src/fuzz_test.zig`: the four fixtures damaged at random (half the runs on the layout fixture
 damage only its GSUB, GPOS and GDEF), subsets for PDF and as web fonts, as the font file, WOFF
 1.0 (read back: the font file) or WOFF 2.0 (read back: the same tables and outlines); a web font
