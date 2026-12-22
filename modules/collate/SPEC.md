@@ -6,11 +6,11 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 97 CLDR locales and root, with every option a sorted list or a lookup needs (strength, alternate with max variable, case level, case first, backwards, numeric, a script order); the collation variants a business list asks for (phonebook German, traditional Spanish …); what is missing (CJK, the `search`, `eor` and Bengali/Kannada traditional variants) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-22 (607/702, 95 eq) · src c7d0adefe10ce35f
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (642/738, 96 eq) · src c8a8dd4b6c52da7a
 
 **Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable`, `reorder` and strings that share a prefix: total preorder, key order = compare (also across `compare`'s prefix skip), canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
-**Performance:** ref 0.65–5.2× ICU4C 78.2 (ucol; Latin text 0.65–1.74×, Thai and CJK 2.5–5.2×; ICU is also the fastest; ICU4X and feruca not measured) (measured 2026-12-22)
+**Performance:** ref 0.53–2.4× ICU4C 78.2 (ucol; Latin text 0.53–1.18×, Thai and CJK 1.4–2.4×; ICU is also the fastest; ICU4X and feruca not measured) (measured 2026-12-22)
 
 **Known defects:** none recorded
 
@@ -172,6 +172,36 @@ refused or absent, never approximated.
   path: every table entry against the iterator (`root.zig`), every bail-out kind
   (`latin_test.zig`), a generated corpus over every table and ten option sets, and the fuzz
   property `fast_latin`.
+- **Primary words (2026-12-22).** What ICU's fast path reads first is `primaries[]`, one 16-bit
+  mini primary per character, nonzero where that alone answers the primary level
+  (`CollationFastLatin::getOptions`/`compareUTF8`, ICU 76, Unicode License v3). Each Latin table
+  here has its counterpart, `prim`, derived at compile time from the table's own entries
+  (`primWord`, never by hand): the primary weight of a character with exactly one element that has
+  one, `<< 8`, and flags (several or none, variable under some `max_variable`, an ASCII digit, a
+  contraction head, and one set in every word). `compare`'s primary level reads the word first and
+  goes to the entry when a flag the options care about is set (`LatinCtx.prim_mask`: variable under
+  `shifted`, digit under `numeric`), when a head may be continued (the next byte is not ASCII, or an
+  ASCII character that starts a suffix of some head of the table, `head_next`), or when the next byte
+  may be a mark: the conditions the entries already had, so the answers cannot change. The weights
+  stay the module's 24-bit ones, not ICU's mini weights, so the later levels and sort keys need no
+  second table; ICU's "pairs" are the two mini elements of one character, not two characters, and an
+  expansion here simply goes to its entry. The words hold unmoved weights: a tailoring's `[reorder]`
+  is left out of `compare` where it keeps the order of every primary weight the table can yield
+  (`rawOrderKept`, checked again pair-wise by sorting on the moved weights in the derived-tables
+  test). That holds for every `[reorder]` of CLDR 46 but Greek's, which puts U+00B5 (micro sign, a
+  Greek letter) before the Latin letters; el weighs every character by its entry, moved. 4 bytes per
+  character and table: ~1.5 KB for the root and each table of its own.
+- **`compare` and `equal` take the collator by address (2026-12-22).** A `Collator` is about 250
+  bytes (`Options.reorder` holds its moves); by value, every call copied all of it on entry (the
+  LLVM IR shows a 230-byte `memcpy` at the call; a copy built only on the full path, inline helpers
+  and `&self` all kept it), 17 % of `compare`'s own time in a profile. Method calls compile
+  unchanged; `lessThan`, the `std.mem.sort` context, still takes it by value.
+- **Full-path sort keys in one walk (2026-12-22).** Text the fast path does not take (marks, other
+  scripts) is decoded, normalised and matched once for every level of a sort key, as ICU's
+  `CollationKeys::writeSortKeyUpToQuaternary` does: the primary weights go straight to the key, each
+  later level's into a buffer of 384 bytes; a level whose buffer runs full is walked again on its own.
+  One walk serves every level because `Iter.weight`'s state (a variable element before, under
+  `shifted`) changes alike at every level. Backwards accents (fr-CA) keep a walk per level.
 - **Locale names.** BCP 47 or POSIX (`cs_CZ.UTF-8@euro`), case-insensitive; subtags are dropped
   from the end until a tailored or refused locale is found; CLDR parentLocales (`nb`, `nn` → `no`)
   apply. **`-u-` collation keywords (2026-12-17, review):** `ks` (`level1`…`level4`,
@@ -290,14 +320,23 @@ left out instead.
   a caller's copy, and 64 marks after the cut where the normaliser's window cuts the segment) and data-bound tests
   in `src/root.zig` (also: the tables derived at compile time hold every non-first code point of every key, and the
   ASCII shortcut is the lookups' answer; the vectorised common prefix is `std.mem.findDiff`'s; every
-  entry of every Latin table holds the iterator's elements, alone and before or after any Latin character);
+  entry of every Latin table holds the iterator's elements, alone and before or after any Latin character;
+  every primary word is its entry's one primary weight with the entry's flags, `head_next` is the union of the
+  heads' ASCII suffixes, and `latin_raw` agrees with a pair-wise check of each `[reorder]`, el the only one off);
   `src/latin_test.zig` (the fast path for Latin text: each bail-out kind — the contractions cs "ch",
   traditional Spanish "ll", Danish "aa", hu "dzs", the root's "l·" and their precomposed next letters, a combining
   mark, a variable element under `shifted`, digits under `numeric`, fr-CA's backwards accents, case level and
   upper first, a tailoring's and a caller's reorder, characters past U+017F, ill-formed UTF-8 — with the answer
   and both sort keys checked against the full path; sort keys around the buffer sizes; a generated corpus over
   every table and ten option sets in which the fast path answers more than a quarter of the pairs, each as the
-  full path does).
+  full path does, with and without the primary words, which weigh characters in more than half of the answered
+  pairs; for the primary words, how many characters each string has them weigh: one primary weight, a two-byte
+  character, an expansion, an ignorable, a variable one under `shifted` with two `max_variable`s, a digit under
+  `numeric`, a mark or a character past the table after a letter, ill-formed UTF-8, heads alone and continued
+  (root "l", cs "c", hu, da), ru's kept `[reorder]` and el's moved one; for full-path sort keys, one walk against a
+  walk per level over Thai, Greek, CJK, marks and strings past the buffers, in seven tables and eleven option
+  sets); `src/unit_test.zig` (`compare` and `equal` through a const, a var, a parameter, a temporary and the
+  explicit pointer form).
 - `COLLATE_FUZZ=<runs> scripts/modtest collate --fresh` — the deterministic driver over `src/fuzz_test.zig`
   (`collate-compare`): strings from raw bytes, tricky fragments and a pool with canonically equivalent
   spellings, under random locale, strength, alternate (or the locale's), `max_variable`, `case_level`,
@@ -308,8 +347,9 @@ left out instead.
   leading zeros without effect under `numeric`, and strings that share a prefix (the third string before the first
   two, and the first before the second) order as their sort keys, which `compare`'s prefix skip must not change;
   wherever the fast path for Latin text answers, its answer and its sort key are the full path's, labels
-  `fast_latin` and `fast_latin_cut`, the latter after a shared prefix; 2026-12-22: 40 000 runs clean, 12 019 and
-  12 009 reached).
+  `fast_latin` and `fast_latin_cut`, the latter after a shared prefix, and `fast_latin_words` where primary words
+  weighed characters; the full path's one-walk sort key equals a walk per level, label `key_one_walk`;
+  2026-12-22: 40 000 runs clean, 12 019 and 12 009 reached; after the primary words and the one walk, again 40 000 runs clean (Build Summary 4/4, 68/68 tests): `fast_latin` 12 019, `fast_latin_cut` 12 009, `fast_latin_words` 8 099, `key_one_walk` 22 765 reached).
 - `zig build example-collate` — a consumer example (`example/main.zig`, CONVENTIONS §7.2).
 - Mutation (2026-12-16, whole module, mutant schemata, `root.zig` only; the generated tables are data): 279 mutants,
   237 killed (9 of them loops that cannot end; some only by `COLLATE_FUZZ=3000`), 40 EQUIVALENT (each argued in
@@ -399,6 +439,18 @@ left out instead.
   is either one the next-byte check bails on, or ill-formed, U+FFFD on the full path, which extends no key). The
   tables built at compile time (`buildLatin`, `latin_nfd`) take no runtime switch; the derived-tables test checks
   every entry against the iterator.
+- **Delta mutation 2026-12-22 (the primary words, `compare` by address, the one-walk sort keys:
+  `LatinIter.primaryStep` and its call in `nextWeight`, `LatinCtx.setMoves`, the `latin_raw` check in
+  `latinCompare`, `matchHead`, `sortKeyOneWalk` and its call in `sortKey`, `safeCut`'s `numeric`):** 36
+  mutants in one ReleaseSafe schemata build (a second build after two new tests), 35 killed (one of them
+  by the watchdog: a position not advanced loops), 1 equivalent, 0 open. Two tests added after
+  the first run: `compare` under ru's kept `[reorder]` taking its primary level from the words (it kills
+  the one survivor, the `latin_raw` check dropped), and a Danish "a" + U+030A against "b" (a mark after a
+  word's letter). Equivalent: dropping the "buffer full"
+  test before the write in `sortKeyOneWalk` (the flag is set only when the length is within 4 bytes of
+  the buffer's end, and the length changes only past that same check, so it fails again and sets the
+  flag again: the same buffer, one comparison more). The words, `head_next` and `latin_raw` are built at
+  compile time and take no switch; the derived-tables test checks each against the table's entries.
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`
@@ -415,48 +467,54 @@ oracle stays ICU 76 (`tools/interop.zig`). ICU4X `icu_collator` and feruca are n
 is in the offline cargo registry on this machine (feruca has no locales and no sort keys anyway).
 Corpora are generated from fixed seeds (1024 strings = 512 pairs per workload, the same files for both
 sides, neither side allocates per op). Ratios are ours/ICU by user-mode cycles, each side best of 5
-alternating rounds. The table gives the state before and after the fast path for Latin text (2026-12-22,
-the same loaded machine, `zig build bench-collate` through the shared job queue, two full runs each): the ratio of
-each run (run 1 / run 2) and ns per pair or per key (range of both runs; ICU's from the runs after).
-Every count agreed with ICU's in all four runs.
+alternating rounds. The table gives the state before and after the primary words, `compare` by
+address and the one-walk full-path sort keys (2026-12-22, the same loaded machine, `zig build
+bench-collate` through the shared job queue, two full runs each on the code before and on the final
+code): the ratio of each run (run 1 / run 2) and ns per pair or per key (range of both runs; ICU's from
+the runs after). Every count agreed with ICU's in all four runs.
 
 | workload | before: ours ns | before: ours/ICU | after: ours ns | ICU ns | after: ours/ICU |
 |---|--:|--:|--:|--:|--:|
-| c_root_short | 91–115 | 3.83 / 3.72 | 30–32 | 24 | 1.34 / 1.25 |
-| k_root_short | 994–1421 | 4.26 / 3.78 | 225–226 | 272–284 | 0.78 / 0.79 |
-| c_root_mixed | 135–208 | 6.06 / 5.74 | 39–43 | 24–25 | 1.64 / 1.64 |
-| k_root_mixed | 1522–1965 | 3.21 / 3.87 | 272–288 | 393–396 | 0.73 / 0.68 |
-| c_root_long | 100–198 | 5.44 / 4.55 | 35–38 | 23–27 | 1.44 / 1.47 |
-| k_root_long | 10842–12856 | 3.39 / 4.58 | 2317–2332 | 2392–2511 | 0.97 / 0.94 |
-| c_root_ascii | 89–95 | 3.67 / 3.58 | 32–33 | 24–25 | 1.30 / 1.33 |
-| k_root_ascii | 1746–1804 | 3.05 / 3.22 | 406–417 | 558–567 | 0.74 / 0.73 |
-| c_root_near | 131–159 | 1.11 / 1.28 | 73–76 | 110–117 | 0.65 / 0.69 |
-| k_root_near | 10906–12456 | 4.59 / 4.71 | 2289–2303 | 2408–2415 | 0.95 / 0.95 |
-| c_de_mixed | 110–120 | 4.86 / 4.62 | 34–36 | 24–25 | 1.44 / 1.44 |
-| k_de_mixed | 1316–1374 | 3.60 / 3.78 | 241–244 | 343–353 | 0.69 / 0.70 |
-| c_cs_short | 165–196 | 6.79 / 6.51 | 44–45 | 25–26 | 1.69 / 1.74 |
-| k_cs_short | 1969–2220 | 4.56 / 4.46 | 307–338 | 440–469 | 0.71 / 0.69 |
-| c_sv_mixed | 154–162 | 6.28 / 6.41 | 40–41 | 23–24 | 1.70 / 1.68 |
-| k_sv_mixed | 1702–1793 | 4.57 / 4.73 | 252–422 | 354–551 | 0.73 / 0.71 |
-| k_cjk_root | 1061–1069 | 3.63 / 3.77 | 998–1967 | 282–517 | 3.51 / 3.57 |
-| c_th_shifted | 295–389 | 2.92 / 2.28 | 329–338 | 127–133 | 2.54 / 2.58 |
-| k_th_shifted | 2712–3228 | 5.47 / 5.17 | 2645–2786 | 525–533 | 5.03 / 5.24 |
+| c_root_short | 33–35 | 1.22 / 1.24 | 22 | 24 | 0.90 / 0.91 |
+| k_root_short | 208–343 | 0.84 / 0.70 | 226–244 | 252–274 | 0.87 / 0.85 |
+| c_root_mixed | 40–46 | 1.50 / 1.57 | 26–27 | 23–24 | 1.10 / 1.10 |
+| k_root_mixed | 294–354 | 0.83 / 0.69 | 290–299 | 390–407 | 0.74 / 0.74 |
+| c_root_long | 35–41 | 1.51 / 1.45 | 24–26 | 23–25 | 1.06 / 1.01 |
+| k_root_long | 2148–3019 | 1.16 / 0.88 | 2406–2483 | 2301–2417 | 1.04 / 1.02 |
+| c_root_ascii | 32–36 | 1.33 / 1.27 | 24 | 24 | 0.99 / 0.99 |
+| k_root_ascii | 393–504 | 0.82 / 0.71 | 429–430 | 535–544 | 0.80 / 0.78 |
+| c_root_near | 69–90 | 0.68 / 0.64 | 57–59 | 104–106 | 0.55 / 0.53 |
+| k_root_near | 2179–2672 | 0.86 / 0.96 | 2389–2448 | 2301–2325 | 1.06 / 1.02 |
+| c_de_mixed | 34–38 | 1.41 / 1.45 | 24–25 | 24 | 1.05 / 1.03 |
+| k_de_mixed | 252–272 | 0.66 / 0.70 | 263–267 | 341–348 | 0.77 / 0.77 |
+| c_cs_short | 45–61 | 1.90 / 1.77 | 28–32 | 25–26 | 1.10 / 1.18 |
+| k_cs_short | 325–341 | 0.73 / 0.71 | 330–343 | 439–455 | 0.76 / 0.74 |
+| c_sv_mixed | 41–43 | 1.72 / 1.72 | 25–26 | 24–25 | 1.05 / 1.04 |
+| k_sv_mixed | 257–266 | 0.72 / 0.72 | 277–281 | 358–393 | 0.78 / 0.73 |
+| k_cjk_root | 1052–1100 | 3.48 / 3.65 | 412–428 | 278–303 | 1.42 / 1.52 |
+| c_th_shifted | 322–332 | 2.58 / 2.52 | 299–302 | 122–127 | 2.39 / 2.35 |
+| k_th_shifted | 2674–3277 | 5.62 / 4.93 | 961–965 | 532–549 | 1.80 / 1.75 |
 
-The fast path (Design decisions, "A fast path for Latin text") takes every row of Latin text: ordinary
-pairs went from 3.6–6.8× to 1.25–1.74×, sort keys from 3.0–4.7× to 0.68–0.97× (faster than ICU: one walk
-gathers every level, written through a 256-byte buffer instead of a writer call per weight), and
-`c_root_near` from 1.1–1.3× to 0.65–0.69×. `k_cjk_root` and the Thai rows, which never take it, stayed
-where they were (3.5×, 2.5×, 5.0–5.2×). Two profiles on the way (`perf record`, the `c_` rows) showed
-the fast path's own costs, removed before the runs above: the list of levels built byte by byte and then
-copied (a stalled store forward, 15 % of `compare`), the 256-byte collator copied on every call because
-its address was taken, a function call per character. What is left is flat; the remaining distance on
-`compare` is ICU's smaller weights (it compares two-byte mini-weights of two characters at a time, see
-Backlog). Backlog item 3 (one pass for the primary and secondary levels) is done for sort keys on the fast
-path; for `compare` it does not pay: about 96 % of the bench pairs differ at the primary level, where the
-fast path stops, and ICU's fast path walks again per level too. **Caveat: the machine was loaded** by
-other agents' builds, fuzzers and mutation runs (2–4 other jobs, at times 2 over the budget's slots; no
-CPU shield): spreads reach 89 % on some rows (the bench flags anything over 5 %); the conclusion (Latin
-rows about 4× faster, sort keys at or under ICU's time) holds in each run.
+`compare` of ordinary Latin pairs went from 1.22–1.90× to 0.90–1.18×: `c_root_short` and
+`c_root_ascii` at or under ICU's time, `c_root_mixed`, `c_root_long`, `c_de_mixed`, `c_sv_mixed` at
+1.01–1.10×, `c_cs_short` 1.10–1.18× (not profiled on its own). Two changes made it (Design decisions): the primary words, which answer a character's
+primary level from one 4-byte read, and `compare` by address, which removed the copy of the
+about 250-byte collator on every call (in the profile before, 17 % of `compare`'s own time; the fast path's
+`latinLevel` and `compare` were 46 % of the sample, ICU 46 %). The full-path sort keys walk once:
+`k_th_shifted` 4.9–5.6× → 1.75–1.80×, `k_cjk_root` 3.5–3.7× → 1.4–1.5× (the profile before showed the
+per-level walks, `nextCe`, `Queue.fill`, `lookup`, `decode`, `decomposeInto`, as their whole cost). The
+Latin sort keys take the fast path, which this round did not change: 0.69–1.16× before, 0.73–1.06× after,
+the same within the noise. `c_th_shifted` (2.4×) is a comparison on the full path, which still walks per
+level on a tie. **Caveat: the machine was loaded** by other agents' builds, fuzzers and mutation runs
+(no CPU shield): spreads reach 99 % on some rows (the bench flags anything over 5 %); the `c_` rows of
+Latin text agree within 0.08 between the runs of each side.
+
+The round before (the fast path for Latin text, the same day) took ordinary Latin pairs from 3.6–6.8×
+to 1.25–1.74× and Latin sort keys from 3.0–4.7× to 0.68–0.97×: one walk gathers every level, written
+through a 256-byte buffer instead of a writer call per weight; two profiles removed the fast path's own
+costs (the list of levels built byte by byte, a function call per character). For `compare` one pass
+over all levels does not pay: about 96 % of the bench pairs differ at the primary level, where the fast
+path stops, and ICU's fast path walks again per level too.
 
 The round before (the common-prefix skip and the ASCII shortcut, the same day) took `c_root_near` (~100
 characters, the last 3 differ) from 61–70× to 1.30–1.34× and every other row from 2.4–9.2× to 2.0–6.5×:
@@ -470,13 +528,13 @@ a defect (the oracle is ICU 76). The row is therefore off by default (`BENCH_CJK
 the run then fails on the count, after printing the table); the 2026-12-22 run before that change gave 2.1 / 1.9.
 `k_` rows count strings, since the sort-key formats differ.
 
-Profiles of the round before (`perf record`, one round, `c_root_near`, `c_sv_mixed`, `k_root_long`;
+Profiles of the common-prefix round (`perf record`, one round, `c_root_near`, `c_sv_mixed`, `k_root_long`;
 percentages of the whole sample, ICU's side included): flat, `Iter.nextCe` 6–15 %, `Queue.fill` 6–9 %,
 `longestKeyFrom` 5–7 %, `lookup` 4–7 %: the cost was walking both strings in full for every level. After
 it (`c_root_near` alone, ICU's side 56 % of the sample): `compareFrom` 9 %, `compare` 7 % (the prefix
 scan), `nextCe` 5 %, `Queue.fill` 5 %, `safeAt` 4 %, `nextWeight` 3 %, `decode` 3 %, `decomposeInto` 3 %.
-The full path still walks each string once per level for a sort key; text the fast path does not take
-(marks, other scripts) pays that.
+The full path then walked each string once per level for a sort key; since 2026-12-22 it walks once
+(above).
 
 Commands: `zig build bench-collate` (all, `BENCH_ROUNDS=5` default; arguments filter, e.g. `c_root_near`);
 `BENCH_DUMP=<workload> zig build bench-collate` prints our result per pair, to diff against the
@@ -502,8 +560,8 @@ locales with `[reorder]`, case first, French-Canadian accents and Thai's shifted
 order, case level, max variable, a caller's script order, sort keys, the `-u-` keywords
 PostgreSQL's collation names carry, checked pair by pair against ICU 76. **Where we are behind:**
 ICU and ICU4X have the CJK collations and the `search`/`eor` variants (→ Backlog), and ICU is
-up to 5.2 times faster: Thai and CJK 2.5–5.2×, `compare` of Latin text 1.25–1.74×, Latin sort keys
-faster here (0.68–0.97×) (→ Performance, under Verification).
+up to 2.4 times faster: Thai and CJK 1.4–2.4×, `compare` of Latin text 0.90–1.18× (at or under
+ICU's time for short and ASCII pairs), Latin sort keys 0.73–1.06× (→ Performance, under Verification).
 
 ## What is deliberately not done
 
@@ -512,10 +570,12 @@ faster here (0.68–0.97×) (→ Performance, under Verification).
 
 ## Open
 
-- Performance: 0.65–5.2× ICU 78.2 (Verification, "Performance"). Latin text takes the fast path:
-  `compare` 1.25–1.74× (ICU compares two-byte mini-weights of two characters at a time), sort keys
-  0.68–0.97×, long pairs with a shared prefix 0.65–0.69×. Text it does not take (marks, other scripts:
-  Thai 2.5× and 5.0–5.2×, CJK sort keys 3.5×) decodes, normalizes and matches once per level it needs.
+- Performance: 0.53–2.4× ICU 78.2 (Verification, "Performance"). Latin text takes the fast path:
+  `compare` 0.90–1.18× (within the owner's P2, ≤ 1.1×, on every row but `c_cs_short`, 1.10 / 1.18),
+  sort keys 0.73–1.06×,
+  long pairs with a shared prefix 0.53–0.55×. Text it does not take (marks, other scripts) decodes,
+  normalizes and matches once per sort key: Thai 1.75–1.80×, CJK 1.4–1.5×; a Thai `compare` 2.4× (the
+  full path's `compare`, not changed in this round).
 
 ## Backlog / deferred
 
@@ -554,22 +614,25 @@ faster here (0.68–0.97×) (→ Performance, under Verification).
   All of them: about +124 KB of data, `tailorings.zig` 482 KB → about 1015 KB. Adding one is a line in
   `BUILT_VARIANTS` (gen.py) and its oracle rows; the run time already resolves and refuses them.
 - (2026-12-22) Done: `-u-kv` and `Options.max_variable` (space, punct, symbol, currency).
-- **Performance: 0.65–5.2× ICU 78.2** (2026-12-22, table under Verification → Performance; was 1.7–82×,
-  then 1.3–6.5×); ICU4X and feruca not measured (not in the offline cargo registry). Acceptance workload
-  `c_root_near`: 61–70× → 0.65–0.69×; ordinary pairs of Latin text 3.6–6.8× → 1.25–1.74× (the owner's
-  P2 = ≤ 1.1× the reference, P1 = ≤ 1.0 and fastest ≤ 1.25; not reached for `compare` of ordinary pairs).
+- **Performance: 0.53–2.4× ICU 78.2** (2026-12-22, table under Verification → Performance; was 1.7–82×,
+  then 1.3–6.5×, then 0.65–5.2×); ICU4X and feruca not measured (not in the offline cargo registry).
+  Acceptance workload `c_root_near`: 61–70× → 0.53–0.55×; ordinary pairs of Latin text 3.6–6.8× →
+  1.25–1.74× → 0.90–1.18× (the owner's P2 = ≤ 1.1× the reference, P1 = ≤ 1.0 and fastest ≤ 1.25; P2
+  reached on every `compare` row of Latin text but `c_cs_short`, 1.10 / 1.18).
   1. ~~A common-prefix skip in `compare`, backing off to a safe boundary as ICU's `ucol_strcoll` does~~
      (2026-12-22, done: `safeCut`; where the rest cannot be told to collate on its own, a variable element
      before the cut under `shifted` or a segment of 30 or more marks, the whole strings decide).
   2. ~~An ASCII fast path in `lookup` (`longestKeyFrom`): per-byte table for the root's ASCII~~ (2026-12-22,
      done in `refill`, per table: `TableFacts.simple_ascii`; with it the iterator built in place and a
      16-byte prefix scan).
-  3. ~~One pass for the primary and secondary levels~~ (2026-12-22: done for sort keys on the Latin fast
-     path, every level in one walk; Latin sort keys are 0.68–0.97×. Not for `compare`, where about 96 % of
-     the bench pairs differ at the primary level and ICU's fast path walks per level too.) Open: the same
-     for the full path's sort keys (Thai 5.0–5.2×, CJK 3.5×), which walk each string once per level.
+  3. ~~One pass for the primary and secondary levels~~ (2026-12-22, done for sort keys: on the Latin fast
+     path, and on the full path, every level in one walk, `sortKeyOneWalk`; Thai keys 4.9–5.6× →
+     1.75–1.80×, CJK 3.5–3.7× → 1.4–1.5×. Not for `compare`, where about 96 % of the bench pairs differ at
+     the primary level and ICU's fast path walks per level too; backwards accents keep a walk per level.)
   4. ~~A Latin fast path like ICU's `CollationFastLatin`~~ (2026-12-22, done: Design decisions, "A fast path
-     for Latin text"; per table, built at compile time, with the module's own elements). Open: ICU's
-     two-byte mini-weights compared two characters at a time, for the remaining 1.25–1.74× of `compare`
-     on ordinary pairs (a second, smaller table per collation; ICU leaves the fast path for the options
-     its mini-weights cannot express, which this one keeps).
+     for Latin text"; per table, built at compile time, with the module's own elements), ~~and ICU's
+     mini-weights~~ (2026-12-22, done as the "Primary words": ICU's `primaries[]` counterpart, one word
+     per character, with the module's 24-bit weights; ICU's "pairs" are the two mini elements of one
+     character, so there is no two-characters-at-a-time step to copy). Left: `c_cs_short` (1.10–1.18×),
+     not profiled on its own; Czech has more characters outside ASCII and the head "c", whose word is
+     left to the entry before an "h".
