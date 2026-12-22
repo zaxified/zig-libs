@@ -982,4 +982,12 @@ test "sweep: a literal longer than 32 bits announces its full length" {
     const huge = @as([*]const u8, &one)[0 .. (1 << 32) + 5];
     try std.testing.expectError(error.SyncFailed, e.literal(huge));
     try std.testing.expectEqualStrings("{4294967301}\r\n", w.buffered());
+
+    // The non-synchronising form: a writer with room for the header only fails
+    // before it reads any payload.
+    var exact: [15]u8 = undefined;
+    var w2 = std.Io.Writer.fixed(&exact);
+    var plus = Encoder.init(std.testing.allocator, &w2, .{ .literal_plus = true });
+    try std.testing.expectError(error.WriteFailed, plus.literal(huge));
+    try std.testing.expectEqualStrings("{4294967301+}\r\n", w2.buffered());
 }

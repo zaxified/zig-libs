@@ -1641,7 +1641,9 @@ test "sweep: LIST, LSUB and STATUS keep only their results in the caller's alloc
         "* 3 EXISTS\r\n" ++
         "* STATUS Three (MESSAGES 1)\r\n" ++
         "* STATUS Three (MESSAGES 2)\r\n" ++
-        "T3 OK done\r\n");
+        "T3 OK done\r\n" ++
+        "* STATUS Three (MESSAGES 3)\r\n" ++
+        "T4 NO not now\r\n");
     var c = p.client(.{});
     defer c.deinit();
     _ = try c.greet();
@@ -1662,6 +1664,9 @@ test "sweep: LIST, LSUB and STATUS keep only their results in the caller's alloc
     defer gpa.free(status.mailbox);
     try testing.expectEqualStrings("Three", status.mailbox);
     try testing.expectEqual(@as(?u32, 2), status.attrs.messages);
+
+    // The reply already copied out is released when the command then fails.
+    try testing.expectError(error.CommandFailed, c.statusMailbox(gpa, "Three", &.{.messages}));
 }
 
 fn freeEntries(gpa: Allocator, entries: []const listmod.Entry) void {
