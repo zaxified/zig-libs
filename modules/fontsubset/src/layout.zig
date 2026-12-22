@@ -1946,12 +1946,17 @@ const Closure = struct {
 /// default features' substitutions can make of them, through contextual
 /// rules too, until no more come (fontTools' GSUB closure).
 pub fn closure(gpa: Allocator, gsub: []const u8, glyphs: *Bits) Error!void {
+    return closureBudget(gpa, gsub, glyphs, budget_steps);
+}
+
+/// `closure` with `budget` steps (tests: the limit).
+pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, budget: usize) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var reader: Cx = .{ .arena = arena_state.allocator() };
     var h = try Header.read(&reader, gsub, true);
     var cl: Closure = .{
-        .cx = .{ .arena = arena_state.allocator() },
+        .cx = .{ .arena = arena_state.allocator(), .budget = budget },
         .gpa = gpa,
         .glyphs = glyphs,
         .n = glyphs.count(),
@@ -1995,10 +2000,15 @@ pub const Subset = struct {
 /// composite glyphs (fontTools subsets them with the closure's set).
 /// `hinting` false drops pixel-size device tables and anchor points.
 pub fn subset(gpa: Allocator, t: Tables, map: []const u16, hinting: bool) Error!Subset {
+    return subsetBudget(gpa, t, map, hinting, budget_steps);
+}
+
+/// `subset` with `budget` steps (tests: the limit).
+pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, hinting: bool, budget: usize) Error!Subset {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var cx: Cx = .{ .arena = arena, .map = map, .hinting = hinting };
+    var cx: Cx = .{ .arena = arena, .map = map, .hinting = hinting, .budget = budget };
     for (map) |n| cx.kept_count += @intFromBool(n != none);
 
     var out: Subset = .{};

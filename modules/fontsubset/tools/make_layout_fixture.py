@@ -15,6 +15,7 @@ same way (`src/layout_test.zig`).
 """
 import io
 import os
+import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -90,6 +91,8 @@ lookup D_CTX { sub d by d.ctx; } D_CTX;
 lookup L_CTX { sub l by l.ctx; } L_CTX;
 lookup H_CTX { sub h by h.ctx; } H_CTX;
 lookup ONLY_IN_SMCP { sub b by b.sc; } ONLY_IN_SMCP;
+lookup ALT_CTX { sub h from [h.ctx l.ctx]; } ALT_CTX;
+lookup MULTI_CTX { sub l by l.ctx h.ctx; } MULTI_CTX;
 
 feature ccmp { lookup DECOMPOSE; } ccmp;
 
@@ -148,6 +151,15 @@ feature clig {
 } clig;
 
 feature rclt { rsub [a b] d' e by d.ctx; } rclt;
+
+feature dist {
+  # single substitution of glyphs that move apart (format 2), and nested
+  # alternate and multiple substitutions only a context reaches
+  sub one by zero;
+  sub two by fraction;
+  sub T h' lookup ALT_CTX;
+  sub V l' lookup MULTI_CTX;
+} dist;
 
 feature init { script arab; sub beh by beh.init; } init;
 feature medi { script arab; sub beh by beh.medi; } medi;
@@ -333,6 +345,9 @@ CASES = [
     ("none", ["space"], True),
     ("all", None, True),
 ]
+# requests drawn at random from every glyph but .notdef, a few glyphs each
+_rng = random.Random(7)
+CASES += [("random%d" % k, _rng.sample(order[1:], _rng.randint(2, 7)), k % 3 != 2) for k in range(24)]
 
 
 def fonttools_subset(path, src, gids, hinting):
@@ -359,7 +374,14 @@ if __name__ == "__main__":
         t = SRC[tag].table
         print(tag, [(i, l.LookupType, [getattr(getattr(s, "ExtSubTable", s), "Format", None) for s in l.SubTable])
                     for i, l in enumerate(t.LookupList.Lookup)])
+    defaults = set(subset.Options().layout_features)
     with open(os.path.join(HERE, "layout_goldens.txt"), "w") as out:
+        # the lookups a default feature reaches, nested ones included
+        for tag in ("GSUB", "GPOS"):
+            t = SRC[tag].table
+            direct = {i for fr in t.FeatureList.FeatureRecord if fr.FeatureTag in defaults
+                      for i in fr.Feature.LookupListIndex}
+            out.write("reachable %s %s\n" % (tag, ",".join(map(str, sorted(t.LookupList.closure_lookups(direct))))))
         for name, wanted, hinting in CASES:
             gids = list(range(len(order))) if wanted is None else [0] + [SRC.getGlyphID(n) for n in wanted]
             font, gsubed = fonttools_subset(path, SRC, gids, hinting)
