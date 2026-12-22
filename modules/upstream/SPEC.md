@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-04 · mutation 2026-11-25 (204/219, 15 eq) · src c7513024318a4da0
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — load balancing (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — load balancing (keyword review, 2026-10-07) · panic 2026-12-22 (configuration asserts replaced by clamping)
 
 **Performance:** not measured
 
@@ -156,6 +156,17 @@ responsibility, not this module's.
 - **Service discovery / DNS resolution** — belongs to `dns`; the pool takes `host:port` members.
 - **Locality / zone-aware balancing** (Envoy): nginx, HAProxy, traefik and tower have none; it needs per-member
   locality metadata and panic thresholds. Failover between levels is `UpstreamSpec.priority`.
+
+**No-panic sweep 2026-12-22.** Every pub entry point (`Pool.init` / `deinit` / `add` / `drain` / `undrain` / `remove` /
+`reap` / `retiredCount` / `getById` / `count` / `pick` / `pickByKey` / `ringOwner` / `pickGuarded` / `report` /
+`reportById` / `healthTick` / `tick` / `call` / `upstreamStats` / `stats`, `PickGuard.report`,
+`ConnectorHealthChecker`) was read for `assert` / `unreachable` on caller values, casts, ring and table indexes,
+allocation failure in `add` / `remove`, and locks left held. `selectIndex`'s `unreachable` and `pointHash`'s are
+internal. Fixed (MED): `init` asserted `ewma_alpha`, `slow_start` and a prime `maglev_table_size`; in ReleaseFast a
+composite size makes the table fill never end. Out-of-range values are now replaced (alpha 0.3, table 65537,
+aggression 1.0, percent capped at 100).
+
+## Backlog / deferred
 
 ## Anchoring
 
