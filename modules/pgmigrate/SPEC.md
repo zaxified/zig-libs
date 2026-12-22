@@ -6,7 +6,7 @@
 
 **Scope:** core — Flyway (community edition, repository head) and refinery for the embedded form (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (227/232, 5 eq) · src 2b721c7753a14659
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (311/322, 11 eq) · src e1b8eadb4a286944
 
 **Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret
 
@@ -95,6 +95,15 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
   component is new, not unmanaged.
 - **Who may apply** is a member of the owner of the history table. CREATE on the schema would not do: it
   does not let a role alter the tables that are there.
+- **Delta mutation of the four gaps (2026-12-22).** 90 mutants on `target`, placeholders, code migrations and
+  repeatable files (mutant schemata, ReleaseSafe): 84 killed (2 of them by timeout), 6 equivalent, 0 open. Equivalent:
+  a NULL `checksum` of a run row (the column is `NOT NULL`); the second `NotOwner` check after the lock (the same
+  `locate` in a scripted session; a race guard); the reset of `Session.code_error` (`CodeFailed` is never retried);
+  `or m.code != null` before the final `COMMIT` (code versions have `transaction` true); the error position of a code
+  version (its `sql` is empty, `lineAt` gives 0); the `TransactionEnded` check of the SQL path (a line this work did
+  not change; the live interop step "a file with COMMIT" covers it). Not mutated: comptime `list`/`listRepeatable`
+  (the switch is not reachable at comptime) and the SQL text of the psql script's `ORDER BY` (a unit test compares it).
+
 - **A target version (2026-12-22, Flyway `target`).** `Options.target` (`?u32`, default none = the whole list):
   `apply` stops after that version and `inspect` counts only what lies up to it (`.current` when nothing up to it
   waits), so the program that rolls out in steps sees the same state it acts on. Followed from Flyway's source (repository
