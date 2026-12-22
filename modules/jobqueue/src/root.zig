@@ -3095,3 +3095,57 @@ test "sweep-hang: a huge id counter is not walked id by id" {
     defer q.close();
     try testing.expectEqual(@as(usize, 1), q.totalCount());
 }
+
+test "sweep: a partition of exactly max_field_len survives a reopen" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const partition: [max_field_len]u8 = @splat('p');
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{ .partition = &partition });
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 1), q.totalCount());
+}
+
+test "sweep: recovery takes only the key spelling it writes" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{});
+        var kb: [24]u8 = undefined;
+        const rec = (try q.db.get(testing.allocator, jobKey(&kb, 1))).?;
+        defer testing.allocator.free(rec);
+        try q.db.put("j/01", rec);
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 1), q.totalCount());
+    try testing.expectEqual(@as(usize, 1), q.readyCount());
+}
+
+test "sweep: recovery goes in id order, not in the order of the key bytes" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    const start = h.wall.ns;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{}); // id 1
+        _ = try q.enqueue("t", "a", .{ .unique_key = "u", .unique_ttl_ns = one_ms }); // id 2
+        for (0..7) |_| _ = try q.enqueue("t", "a", .{}); // ids 3..9
+        h.wall.advance(2 * one_ms);
+        _ = try q.enqueue("t", "a", .{ .unique_key = "u" }); // id 10, "j/10" < "j/2"
+    }
+    h.wall.ns = start; // both holders look live: the newer one must win
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?JobId, @fromBackingInt(10)), q.findUnique("u"));
+}

@@ -5778,3 +5778,50 @@ test "sweep: recover while a flush is in flight does not let the older write lan
     try c.flushAll();
     try testing.expectEqualStrings("v2", hs.inner.peek("k").?);
 }
+
+test "sweep: a read-through copy is served from the cache" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var c = try rig.open(1);
+    defer c.deinit();
+    try rig.sink.sink().write("s", "v");
+    const first = (try c.get("s")).?;
+    try testing.expectEqual(first.ptr, (try c.get("s")).?.ptr);
+}
+
+test "sweep: a read while the only trace of a write is its flight does not cache the old value" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var wal_sim = SimStorage.init(testing.allocator);
+    defer wal_sim.deinit();
+    var hs: HoldFirstSink = .{ .inner = MapSink.init(testing.allocator), .io = threaded.io() };
+    defer hs.inner.deinit();
+    try hs.inner.sink().write("k", "old");
+    const readable: Sink.VTable = .{ .write = HoldFirstSink.vWrite, .delete = HoldFirstSink.vDelete, .read = struct {
+        fn f(ptr: *anyopaque, gpa: Allocator, key: []const u8) anyerror!?[]u8 {
+            const self: *HoldFirstSink = @ptrCast(@alignCast(ptr));
+            return self.inner.sink().read(gpa, key);
+        }
+    }.f };
+    const c = try Coordinator.init(testing.allocator, .{
+        .io = threaded.io(),
+        .sink = .{ .ptr = &hs, .vtable = &readable },
+        .wal_store = wal_sim.storage(),
+        .wal_path = "wal.jq",
+        .max_cache_bytes = 1 << 20,
+        .max_cache_entries = 64,
+        .n_workers = 1,
+    });
+    defer c.deinit();
+    try c.put("k", "new");
+    c.drain();
+    while (hs.entered.load(.acquire) == 0) try threaded.io().sleep(.fromMilliseconds(1), .awake);
+    // The dirty entry is gone and no orphan stands for it, as after an eviction
+    // whose orphan registration could not allocate.
+    _ = c.cache.remove("k");
+    try testing.expectEqualStrings("old", (try c.get("k")).?);
+    hs.open.store(true, .release);
+    try c.flushAll();
+    try testing.expectEqualStrings("new", (try c.get("k")).?);
+}

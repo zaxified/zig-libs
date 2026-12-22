@@ -164,7 +164,7 @@ responsibility, not this module's.
 allocation failure in `add` / `remove`, and locks left held. `selectIndex`'s `unreachable` and `pointHash`'s are
 internal. Fixed (MED): `init` asserted `ewma_alpha`, `slow_start` and a prime `maglev_table_size`; in ReleaseFast a
 composite size makes the table fill never end. Out-of-range values are now replaced (alpha 0.3, table 65537,
-aggression 1.0, percent capped at 100).
+aggression 1.0; a `min_weight_percent` over 100 already meant full weight).
 
 ## Backlog / deferred
 

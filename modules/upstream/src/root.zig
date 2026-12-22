@@ -412,7 +412,6 @@ pub const Pool = struct {
         if (!isPrime(opts.maglev_table_size)) opts.maglev_table_size = 65537;
         if (opts.slow_start) |*ss| {
             if (!(ss.aggression > 0)) ss.aggression = 1.0;
-            ss.min_weight_percent = @min(ss.min_weight_percent, 100);
         }
         return .{
             .gpa = gpa,
@@ -2714,5 +2713,17 @@ test "sweep-panic: out-of-range pool options are clamped, not asserted" {
     const u = pool.pickByKey("key").?;
     pool.report(u, true, 10);
     pool.report(pool.pickByKey("key").?, true, 30);
+    try testing.expect(u.ewma_ns > 10 and u.ewma_ns < 30);
+}
+
+test "sweep: an aggression of 0 ramps linearly, and an alpha over 1 is replaced" {
+    var pool = Pool.init(testing.allocator, .{ .ewma_alpha = 2, .slow_start = .{ .window_ns = 100, .aggression = 0 } });
+    defer pool.deinit();
+    const u = try pool.add(.{ .id = "a", .address = "10.0.0.1:80", .weight = 4 });
+    pool.tick(1000);
+    pool.tick(1050);
+    try testing.expectEqual(@as(u64, 2000), u.eff_weight);
+    pool.report(pool.pick().?, true, 10);
+    pool.report(pool.pick().?, true, 30);
     try testing.expect(u.ewma_ns > 10 and u.ewma_ns < 30);
 }
