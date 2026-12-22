@@ -1283,3 +1283,68 @@ test "as many stems as before, but a hintmask that fixed fewer mask bytes, keeps
     try t.run(&.{ 0, 1 });
     try testing.expect(t.analysis.keep_local and t.analysis.keep_global);
 }
+
+test "sweep: the tokens of all glyphs together are paid for from one budget" {
+    // as "subroutines that call each other too often": level 3 runs 25 000 tokens a glyph
+    var subs: [5][41]u8 = undefined;
+    var items: [5][]const u8 = undefined;
+    for (&subs, &items, 0..) |*s, *item, k| {
+        if (k == 0) {
+            s[0] = 11;
+            item.* = s[0..1];
+            continue;
+        }
+        for (0..20) |j| s[j * 2 ..][0..2].* = .{ @intCast(139 - 107 + k - 1), 10 };
+        s[40] = 11;
+        item.* = s;
+    }
+    const glyph = [_]u8{ 139 - 107 + 3, 10, 14 };
+    var glyphs: [2700][]const u8 = undefined;
+    var order: [2700]u16 = undefined;
+    for (&glyphs, &order, 0..) |*g, *o, i| {
+        g.* = &glyph;
+        o.* = @intCast(i);
+    }
+    for ([_]usize{ 100, 2700 }, [_]bool{ true, false }) |count, ok| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(glyphs[0..count], &items, &.{});
+        if (ok) try t.run(order[0..count]) else try testing.expectError(error.Malformed, t.run(order[0..count]));
+    }
+}
+
+test "sweep: font dicts that share one big Private DICT are refused, not copied once each" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    const glyph = [_]u8{ 139, 139, 21, 14 };
+    try t.init(&.{ &glyph, &glyph }, &.{}, &.{});
+    const font = try subset(gpa, &t.cff, &.{ 0, 1 });
+    defer gpa.free(font);
+    // a Private DICT of 40 000 bytes (20 000 times the operand 0 and the operator `version`)
+    // and an FDArray of `count` font dicts that all name it
+    for ([_]usize{ 1, 4 }, [_]bool{ true, false }) |count, ok| {
+        var extra: std.ArrayList(u8) = .empty;
+        defer extra.deinit(gpa);
+        for (0..20000) |_| try extra.appendSlice(gpa, &.{ 139, 0 });
+        var fd: [11]u8 = .{ 29, 0, 0, 0, 0, 29, 0, 0, 0, 0, op_private };
+        put(i32, &fd, 1, 40000);
+        put(i32, &fd, 6, @intCast(font.len));
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(gpa);
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(gpa);
+        for (0..count) |_| {
+            try data.appendSlice(gpa, &fd);
+            try ends.append(gpa, data.items.len);
+        }
+        try appendIndex(gpa, &extra, data.items, ends.items);
+        const bytes = try gpa.alloc(u8, font.len + extra.items.len);
+        defer gpa.free(bytes);
+        @memcpy(bytes[0..font.len], font);
+        @memcpy(bytes[font.len..], extra.items);
+        const e = try topEntry(font, op_fd_array);
+        put(i32, bytes, offsetOf(font, e) + 1, @intCast(font.len + 40000));
+        if (ok) _ = try Cff.parse(bytes) else try testing.expectError(error.Malformed, Cff.parse(bytes));
+    }
+}

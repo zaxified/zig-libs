@@ -3043,3 +3043,57 @@ test "a component placed by a point the glyph does not have" {
     if (comps[1].flags & flag_args_are_words != 0) put(u16, bytes, first_at, 50) else bytes[first_at] = 50;
     try testing.expectError(error.Malformed, subset(gpa, &(try Font.parse(bytes, 0)), &set, .{}));
 }
+
+// ── no-panic sweep, 2026-12-22 ──────────────────────────────────────────────
+
+test "sweep: a tangle of composites is paid for from the budget, empty leaves and composites too" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // glyph i holds glyph i+1 twice, scaled (so every point is drawn, not boxed): 2^depth
+    // visits of the empty last glyph
+    for ([_]usize{ 3, 20 }, [_]bool{ true, false }) |depth, fits| {
+        var set: GlyphSet = try .init(gpa);
+        defer set.deinit(gpa);
+        for (1..depth + 1) |g| _ = try set.add(gpa, @intCast(g));
+        const glyphs = try arena.alloc(VarGlyph, depth + 1);
+        for (glyphs[0..depth], 0..) |*g, i| {
+            const c: Comp = .{ .flags = flag_args_xy | flag_scale, .glyph = @intCast(i + 1), .args = .{ 0, 0 }, .transform = &.{ 0x40, 0 } };
+            const comps = try arena.dupe(Comp, &.{ c, c });
+            g.* = .{ .kind = .composite, .contours = -1, .comps = comps, .pts = &.{ 0, 0, 0, 0 } };
+        }
+        glyphs[depth] = .{};
+        var budget: u64 = 1000;
+        var boxes: VarBoxes = .{ .glyphs = glyphs, .all = &set, .arena = arena, .budget = &budget };
+        if (fits) {
+            try testing.expectEqual(@as([4]i64, @splat(0)), try boxes.box(0, 0));
+            try testing.expect(budget < 1000); // it was paid for
+        } else try testing.expectError(error.Malformed, boxes.box(0, 0));
+    }
+}
+
+test "sweep: format 12 groups that lie over each other are refused, not walked once each" {
+    const gpa = testing.allocator;
+    const groups = 40;
+    var map: std.ArrayList(u8) = .empty;
+    defer map.deinit(gpa);
+    try map.appendSlice(gpa, &.{ 0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12 });
+    var head: [16]u8 = @splat(0);
+    put(u16, &head, 0, 12);
+    put(u32, &head, 4, 16 + groups * 12);
+    put(u32, &head, 12, groups);
+    try map.appendSlice(gpa, &head);
+    for (0..groups) |_| { // each of 32 768 characters from U+10000 to glyph 1 on
+        var g: [12]u8 = undefined;
+        put(u32, &g, 0, 0x10000);
+        put(u32, &g, 4, 0x10000 + 0x7fff);
+        put(u32, &g, 8, 1);
+        try map.appendSlice(gpa, &g);
+    }
+    var f: Font = try .parse(fixture, 0);
+    f.cmap = (try pickCmap(map.items)).?;
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    try testing.expectError(error.Malformed, subset(gpa, &f, &set, .{ .cmap = true }));
+}

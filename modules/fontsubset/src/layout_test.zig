@@ -1897,3 +1897,34 @@ test "an offset past 0x7fff and within 16 bits is written plainly" {
     const st = subtableAt(o, 0, 0);
     try testing.expectEqual(@as(u16, 6 + 2 * glyphs), rd(o, st + 2));
 }
+
+test "sweep: a context by classes pays a step for each glyph of its coverage" {
+    const gpa = testing.allocator;
+    const n = 2000;
+    // format 2: the coverage 0..n-1 (a range), one class for all of them, no class sets
+    const ctx = be(&.{ 2, 8, 18, 0, 2, 1, 0, n - 1, 0, 2, 1, 0, n - 1, 1 });
+    const gsub = try buildGsub(gpa, &.{5}, &.{&ctx}, 1);
+    defer gpa.free(gsub);
+    var map: [n]u16 = undefined;
+    for (&map, 0..) |*m, i| m.* = @intCast(i);
+    // the least budget that does it: bisected
+    var lo: usize = 0;
+    var hi: usize = 1 << 20;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (layout.subsetBudget(gpa, .{ .gsub = gsub }, &map, .{}, mid)) |*out| {
+            var o = out.*;
+            o.deinit(gpa);
+            hi = mid;
+        } else |err| {
+            try testing.expectEqual(error.Malformed, err);
+            lo = mid + 1;
+        }
+    }
+    // the coverage read twice (kept glyphs, classes) and the glyphs' classes: 2n and a few; the
+    // walk over the coverage's glyphs for their classes is the third n
+    if (lo <= n * 5 / 2) {
+        std.debug.print("least budget {d} for {d} glyphs\n", .{ lo, n });
+        return error.TestUnexpectedResult;
+    }
+}

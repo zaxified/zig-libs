@@ -1162,3 +1162,20 @@ test "MVAR's tags and where they land" {
     try testing.expectEqual(null, mvarField("vasc".*));
     try testing.expectEqual(null, mvarField("zzzz".*));
 }
+
+test "sweep: tuples that do not count at the location are paid for from the budget too" {
+    var buf: [128]u8 = undefined;
+    // peak 1 with the axis at 0: outside its region; all four points, as zeros in one byte
+    const tuple: [2][]const u8 = .{ &(.{ 0, 0, 0xa0, 0 } ++ f2(1)), &.{ 0, 0x83 } };
+    const store = storeOf(&buf, null, &.{ tuple, tuple, tuple });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var acc: [4]f64 = @splat(0);
+    // three tuples of four points: twelve steps, read and skipped
+    var budget: u64 = 11;
+    try testing.expectError(error.Malformed, apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 1 }, &acc, &budget));
+    budget = 12;
+    try apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 1 }, &acc, &budget);
+    try testing.expectEqual(0, budget);
+    try testing.expectEqualSlices(f64, &.{ 0, 0, 0, 0 }, &acc);
+}
