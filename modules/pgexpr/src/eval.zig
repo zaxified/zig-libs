@@ -1409,7 +1409,7 @@ fn widthBucketFloat(x: f64, lo: f64, hi: f64, count: i64) Error!i64 {
 /// Digits after the point of a quotient, after PostgreSQL's
 /// `select_div_scale`: at least 16 significant digits, estimated from the
 /// first base-10000 digit of both, and no less than either operand shows.
-fn quotientScale(a: Allocator, x: BigDecimal, y: BigDecimal) Error!i32 {
+pub fn quotientScale(a: Allocator, x: BigDecimal, y: BigDecimal) Error!i32 {
     const fx = try firstGroup(a, x);
     const fy = try firstGroup(a, y);
     var weight = fx.weight - fy.weight;
@@ -1425,16 +1425,62 @@ const Group = struct {
     digit: u32 = 0,
 };
 
+/// The group `d` starts in, from the leading digits of its coefficient, never
+/// from its text and never from `BigDecimal.precision` (both quadratic in the
+/// digits). A coefficient of 64 bits is read as a `u64`. A longer one is cut by
+/// one division by a power of ten that stays at most five digits short of the
+/// coefficient (the bit length gives a lower bound of its digit count), so the
+/// quotient has five to seven digits, from which both the digit count and the
+/// leading digits follow exactly. The power costs a squaring or two of the
+/// coefficient's width, the division a single pass over it.
 fn firstGroup(a: Allocator, d: BigDecimal) Error!Group {
+    const Managed = std.math.big.int.Managed;
     if (d.isZero()) return .{};
-    const all = d.coeff.toConst().toStringAlloc(a, 10, .lower) catch return error.OutOfMemory;
-    const s = std.mem.trimStart(u8, all, "-");
+    var num = d.coeff.clone() catch return error.OutOfMemory;
+    defer num.deinit();
+    num.abs();
+    var lead: u64 = undefined; // the coefficient, cut to the digits that matter
+    var digits: u64 = undefined; // of the coefficient
+    var kept: u64 = undefined; // of `lead`
+    var cut: u64 = 0; // powers of ten `lead` is short of the coefficient
+    if (num.toInt(u64)) |v| {
+        lead = v;
+        digits = decimalDigits(v);
+        kept = digits;
+    } else |_| {
+        // above 2^64, so at least 20 digits and a bit-length bound of at least 19
+        const bits: u64 = num.toConst().bitCountAbs();
+        // 78913 / 2^18 < log10(2): a lower bound of floor((bits - 1) * log10(2)), then 4 less
+        cut = (((bits - 1) * 78913) >> 18) - 4;
+        var ten = Managed.initSet(a, 10) catch return error.OutOfMemory;
+        defer ten.deinit();
+        var tens = Managed.init(a) catch return error.OutOfMemory;
+        defer tens.deinit();
+        tens.pow(&ten, @intCast(cut)) catch return error.OutOfMemory;
+        var q = Managed.init(a) catch return error.OutOfMemory;
+        defer q.deinit();
+        var rem = Managed.init(a) catch return error.OutOfMemory;
+        defer rem.deinit();
+        q.divTrunc(&rem, &num, &tens) catch return error.OutOfMemory;
+        lead = q.toInt(u64) catch unreachable; // below 10^7: the bound is at most 5 short
+        kept = decimalDigits(lead);
+        digits = cut + kept;
+    }
     // the power of ten of the first digit, and its place in its group of four
-    const top: i64 = @as(i64, @intCast(s.len)) - 1 + d.exponent;
-    const take: usize = @intCast(@mod(top, 4) + 1);
-    var digit: u32 = 0;
-    for (0..take) |i| digit = digit * 10 + (if (i < s.len) s[i] - '0' else 0);
-    return .{ .weight = @divFloor(top, 4), .digit = digit };
+    const top: i64 = @as(i64, @intCast(digits)) - 1 + d.exponent;
+    const take: u64 = @intCast(@mod(top, 4) + 1);
+    const first = if (kept >= take)
+        lead / std.math.pow(u64, 10, kept - take)
+    else
+        lead * std.math.pow(u64, 10, take - kept);
+    return .{ .weight = @divFloor(top, 4), .digit = @intCast(first) };
+}
+
+fn decimalDigits(v: u64) u64 {
+    var n: u64 = 1;
+    var rest = v;
+    while (rest >= 10) : (rest /= 10) n += 1;
+    return n;
 }
 
 // ---- text ------------------------------------------------------------------

@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (2354/2452, 98 eq) · src fc15491f35a459a8
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (2367/2469, 102 eq) · src b044efe21abf754d
 
 **Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with the escapes of `E''` strings, after 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -84,7 +84,7 @@ rule the client cannot compute is simply not checked early.
   `Unsupported`.
 - **`numeric` keeps its display scale** (`1.50` is not `1.5`): a product has the sum of its
   operands' scales, a quotient at least 16 significant digits estimated from the first
-  base-10000 digits as the server does, rounding is half away from zero. At most 131072 digits
+  base-10000 digits as the server does (found from the coefficient's bit length and one division by a power of ten, never from its text; at most 1000 places, at least the places of either operand), rounding is half away from zero. At most 131072 digits
   before the point (`OutOfRange`) and 16383 after it (rounded).
 - **`numeric(p, s)` as PostgreSQL 15 and later have it** (release notes 15, Data Types: "Allow the scale of a
   `numeric` value to be negative, or greater than its precision (Dean Rasheed, Tom Lane)", commit `085f931f5`;
@@ -572,6 +572,9 @@ precision comparison (`>=`), the normalisation of a negative scale to no places 
 (`@abs`). All are killed by the vectors of PostgreSQL 17.12. One needed a vector the first set lacked: the absence of the normalisation shows only in
 the scale of a product (`p::numeric(4,-1) * 2.5` is `50.0`, not `50`). The equivalent: `!d.isZero() and` before the precision comparison, because `BigDecimal.precision` of a zero is 1.
 
+**Delta mutation 2026-12-22 (the quotient's first group from the bit length, 17 mutants, 13 killed, 4 equivalent, 0 open):**
+the zero test, the sign, the digit count of a small and of a long coefficient, the bit-length bound (its slack, its constant, the `bits - 1`), the cut, the padding and the shift of the leading digits, `take`, the group's floor division, `decimalDigits` (start and compare) and `top`. The 78914 constant needed a test with a 200 000 digit coefficient (the widest `BigDecimal` makes), a zero dividend with an exponent a second one. Equivalent: a cut one digit shorter (the quotient keeps four digits or more, `take` is at most four), `bits` for `bits - 1` (the same slack), `kept > take` (at equality the padding multiplies by 10^0), and `rest > 10` in `decimalDigits` (an exact power of ten read one digit short lands in the same group with the same digits, or at a group edge in the group below with digit 10000, which compares like the true digit 1).
+
 ## Backlog / deferred
 
 Gaps of the survey of 2026-12-22 (`## Compared with`), most useful first; effort S (a day), M (a few days), L (a week
@@ -612,8 +615,9 @@ or more), each with the server's vectors like everything here.
   places of a second, or a number with no designator (`P1`); a fraction of a year of the postgres form; the units
   `decade`, `century`, `millennium` of an interval *written* (`1 decade`); the server's `extract(epoch …)` of an
   infinite value; zone names in the other order (`'Europe/Prague 2026-07-15 12:00'`).
-- A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
-  of thousands of digits.
+- ~~A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
+  of thousands of digits.~~ Done 2026-12-22: the scale comes from the bit length and one division by a power of ten
+  (845 ms to 6 ms at 100 000 digits); see the numeric scale rule above.
 - Regular expressions, the rest (2026-12-22; `~`, SIMILAR, `substring` and `regexp_*` are done): what Spencer's
   engine decides by its own rules and the `regex` module has no equivalent for (back references, lookahead and
   lookbehind, the text of a group: `subexpr` above 0, parentheses in `substring(t FROM p)`, a lazy root where the

@@ -277,7 +277,8 @@ pub const Iterator = struct {
             var link: Link = .{ .uri = self.s[uri_start..gt], .rel = "" };
             const rest = self.s[gt + 1 ..];
             var ps: ParamIterator = .{ .s = rest };
-            while (ps.next()) |p| assign(&link, p);
+            var rel_seen = false;
+            while (ps.next()) |p| assign(&link, p, &rel_seen);
             // `ps` stopped at the end, at the `,` that ends this link, or at
             // a byte the grammar does not allow here.
             const stop = ps.i;
@@ -387,11 +388,13 @@ pub const ParamIterator = struct {
     }
 };
 
-fn assign(link: *Link, p: Param) void {
+fn assign(link: *Link, p: Param, rel_seen: *bool) void {
     // First occurrence of each param wins (RFC 8288 §3.3, §3.4).
     const n = p.name;
     if (ascii.eqlIgnoreCase(n, "rel")) {
-        if (link.rel.len == 0) link.rel = p.value;
+        // The first `rel` wins even when it is empty (RFC 8288 §3.3).
+        if (!rel_seen.*) link.rel = p.value;
+        rel_seen.* = true;
     } else if (ascii.eqlIgnoreCase(n, "anchor")) {
         if (link.anchor == null) link.anchor = p.value;
     } else if (ascii.eqlIgnoreCase(n, "title")) {
@@ -1675,6 +1678,18 @@ test "parse: a repeated anchor keeps the first, as every modelled param does" {
     try testing.expectEqualStrings("#1", l.anchor.?);
     try testing.expectEqualStrings(l.param("anchor").?.value, l.anchor.?);
     try testing.expectEqualStrings("x", l.media.?);
+}
+
+test "parse: the first rel wins even when it is empty (RFC 8288 §3.3)" {
+    // `rel=""; rel="next"` stays an empty rel, so the link is dropped.
+    var it = parse("<a>; rel=\"\"; rel=\"next\", <b>; rel=\"x\"; rel=\"y\"");
+    const l = it.next().?;
+    try testing.expectEqualStrings("b", l.uri);
+    try testing.expectEqualStrings("x", l.rel);
+    try testing.expect(it.next() == null);
+    try testing.expect(find("<a>; rel=\"\"; rel=\"next\"", "next") == null);
+    var it2 = parse("<a>; rel=\"a\"; rel=\"b\"");
+    try testing.expectEqualStrings("a", it2.next().?.rel);
 }
 
 test "preferredTitle: a buffer too small for title* is an error, not a silent fallback" {
