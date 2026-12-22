@@ -152,7 +152,7 @@ pub const Map = struct {
     /// The bytes one element's value occupies in a syscall: `value_size`, or
     /// `valueStride() * ncpus` for a per-CPU map.
     pub fn valueBytes(self: Map, ncpus: u32) usize {
-        return if (self.isPerCpu()) self.valueStride() * ncpus else self.value_size;
+        return if (self.isPerCpu()) self.valueStride() *| ncpus else self.value_size;
     }
 
     /// The number of CPUs a per-CPU transfer covers.
@@ -170,6 +170,13 @@ pub const Map = struct {
         if (key.len != self.key_size) return error.BufferTooSmall;
     }
 
+    /// The kernel copies one value per possible CPU of a per-CPU map whatever
+    /// the caller said, so a count of zero would let it write past any buffer.
+    fn checkValue(self: Map, len: usize, ncpus: u32) Error!void {
+        if (self.isPerCpu() and ncpus == 0) return error.BufferTooSmall;
+        if (len < self.valueBytes(ncpus)) return error.BufferTooSmall;
+    }
+
     fn elem(self: Map, key: ?[]const u8, out: ?*anyopaque, flags: u64) AttrBuf {
         return .{ .map_elem = .{
             .map_fd = self.fd,
@@ -183,7 +190,7 @@ pub const Map = struct {
     /// returns `false` for a missing key.
     pub fn lookup(self: Map, key: []const u8, value: []u8, ncpus: u32) Error!bool {
         try self.checkKey(key);
-        if (value.len < self.valueBytes(ncpus)) return error.BufferTooSmall;
+        try self.checkValue(value.len, ncpus);
         var buf = self.elem(key, value.ptr, 0);
         return self.run(.map_lookup_elem, &buf);
     }
@@ -192,7 +199,7 @@ pub const Map = struct {
     /// is returned and the element removed.
     pub fn lookupAndDelete(self: Map, key: ?[]const u8, value: []u8, ncpus: u32) Error!bool {
         if (key) |k| try self.checkKey(k);
-        if (value.len < self.valueBytes(ncpus)) return error.BufferTooSmall;
+        try self.checkValue(value.len, ncpus);
         var buf = self.elem(key, value.ptr, 0);
         return self.run(.map_lookup_and_delete_elem, &buf);
     }
@@ -202,7 +209,7 @@ pub const Map = struct {
     /// (`BPF_MAP_TYPE_QUEUE`/`STACK`) have no key: pass an empty one.
     pub fn update(self: Map, key: []const u8, value: []const u8, flags: UpdateFlags, ncpus: u32) Error!void {
         if (self.key_size != 0) try self.checkKey(key);
-        if (value.len < self.valueBytes(ncpus)) return error.BufferTooSmall;
+        try self.checkValue(value.len, ncpus);
         var buf: AttrBuf = .{ .map_elem = .{
             .map_fd = self.fd,
             .key = if (key.len == 0) 0 else @intFromPtr(key.ptr),
@@ -292,9 +299,13 @@ pub const Map = struct {
         ncpus: u32,
     ) Error!BatchResult {
         if (count == 0) return .{ .count = 0, .done = false };
-        const ksz = @as(usize, self.key_size) * count;
-        const vsz = self.valueBytes(ncpus) * count;
-        if (keys.len < ksz or (values.len != 0 and values.len < vsz)) return error.BufferTooSmall;
+        const ksz = std.math.mul(usize, self.key_size, count) catch return error.BufferTooSmall;
+        if (keys.len < ksz) return error.BufferTooSmall;
+        if (values.len != 0) {
+            if (self.isPerCpu() and ncpus == 0) return error.BufferTooSmall;
+            const vsz = std.math.mul(usize, self.valueBytes(ncpus), count) catch return error.BufferTooSmall;
+            if (values.len < vsz) return error.BufferTooSmall;
+        }
         if (resume_from) |c| if (c.len < self.cursorSize()) return error.BufferTooSmall;
         if (next) |c| if (c.len < self.cursorSize()) return error.BufferTooSmall;
         var buf: AttrBuf = .{ .batch = self.buildBatchAttr(resume_from, next, keys, values, count) };
@@ -350,14 +361,14 @@ pub fn Typed(comptime K: type, comptime V: type) type {
         }
 
         pub fn get(self: Self, key: K) Error!?V {
-            std.debug.assert(!self.map.isPerCpu()); // use getPerCpu
+            if (self.map.isPerCpu()) return error.BufferTooSmall; // one V cannot hold it: use getPerCpu
             var v: V = undefined;
             if (!try self.map.lookup(std.mem.asBytes(&key), std.mem.asBytes(&v), 0)) return null;
             return v;
         }
 
         pub fn put(self: Self, key: K, value: V, flags: UpdateFlags) Error!void {
-            std.debug.assert(!self.map.isPerCpu());
+            if (self.map.isPerCpu()) return error.BufferTooSmall;
             return self.map.update(std.mem.asBytes(&key), std.mem.asBytes(&value), flags, 0);
         }
 
@@ -367,6 +378,7 @@ pub fn Typed(comptime K: type, comptime V: type) type {
 
         /// A per-CPU map: one `V` per possible CPU, allocated by `gpa`.
         pub fn getPerCpu(self: Self, gpa: std.mem.Allocator, key: K) Error!?[]V {
+            if (!self.map.isPerCpu()) return error.NotSupported; // use get
             const n = try self.map.possibleCpus();
             const slab = gpa.alloc(u8, self.map.valueBytes(n)) catch return error.OutOfMemory;
             defer gpa.free(slab);
@@ -638,4 +650,28 @@ test "mutation 2026-11-27: errno mapping, key and buffer checks, attr fields" {
     try testing.expectError(error.BufferTooSmall, cpumapSet(dev4, 1, 2, null));
     try testing.expectError(error.BufferTooSmall, cpumapSet(dev8, 1, 2, 3));
     try testing.expectError(error.InvalidArgument, cpumapSet(dev6, 1, 2, null));
+}
+
+test "no-panic: a per-CPU map with no CPU count, and the typed wrapper on the wrong kind of map" {
+    const gpa = testing.allocator;
+    const pc = testMap(5, 4, 8); // PERCPU_HASH
+    var key: [4]u8 = @splat(0);
+    var val: [8]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, pc.lookup(&key, &val, 0));
+    try testing.expectError(error.BufferTooSmall, pc.lookupAndDelete(&key, &val, 0));
+    try testing.expectError(error.BufferTooSmall, pc.update(&key, &val, .any, 0));
+    var keys: [8]u8 = @splat(0);
+    var next: [4]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, pc.lookupBatch(null, &next, &keys, &val, 2, 0));
+    try testing.expectError(error.BufferTooSmall, pc.updateBatch(&keys, &val, 2, 0));
+    // products past usize are "too small", not an overflow
+    const huge = testMap(5, 4, std.math.maxInt(u32));
+    try testing.expectError(error.BufferTooSmall, huge.lookup(&key, &val, std.math.maxInt(u32)));
+    try testing.expectError(error.BufferTooSmall, huge.lookupBatch(null, &next, &keys, &val, 2, std.math.maxInt(u32)));
+    const T = Typed(u32, u64);
+    const typed: T = .{ .map = pc };
+    try testing.expectError(error.BufferTooSmall, typed.get(1));
+    try testing.expectError(error.BufferTooSmall, typed.put(1, 2, .any));
+    const plain: T = .{ .map = testMap(1, 4, 8) };
+    try testing.expectError(error.NotSupported, plain.getPerCpu(gpa, 1));
 }

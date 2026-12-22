@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL:** `map.Map` refuses a per-CPU transfer with `ncpus == 0` (`error.BufferTooSmall`; the kernel writes one value per possible CPU regardless, past the caller's buffer), `TypedMap.get`/`put` refuse a per-CPU map with the same error instead of an `assert` (absent in ReleaseFast: a kernel write past `V`), `getPerCpu` on a plain map is `error.NotSupported`, and size products saturate instead of overflowing.
 - **2026-12-22** — **Fix (use-after-free):** `bpflink.selectSymbols` (and so `linkCreateKprobeMultiGlob`) kept its duplicate-check keys pointing into the growing result storage: a listing with more than a few matches read freed memory and could return duplicates or crash.
 - **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** the root-only `LIVE:` iterator tests skip only for a missing feature (no permission, no BTF target, `LinkNotSupported`), print the verifier log and fail otherwise; the cgroup `children` order is a test of its own; tests only.
 - **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `iter.zig` gains root-only `LIVE:` tests that attach an iterator with a map, a task and a cgroup target and check the output against the map's keys, `/proc` and the cgroup directories' inode numbers, plus the delta mutation run over `iter.zig`; tests only.
