@@ -114,19 +114,29 @@ pub const Fragmenter = struct {
     emitted_any: bool = false,
 
     pub fn init(msg_type: u8, message_seq: u16, body: []const u8) Fragmenter {
-        std.debug.assert(body.len <= std.math.maxInt(u24));
+        // A body past the 24-bit `length` field is refused by `next`
+        // (`error.FragmentOutOfRange`), not asserted here.
         return .{ .msg_type = msg_type, .message_seq = message_seq, .body = body };
     }
 
-    /// Writes the next fragment into `out` (must be >= `header_len +
-    /// max_fragment_len`) and returns the slice of `out` used, or `null`
-    /// once every fragment has been produced.
-    pub fn next(self: *Fragmenter, max_fragment_len: usize, out: []u8) ?[]const u8 {
-        std.debug.assert(out.len >= header_len + max_fragment_len);
+    /// Writes the next fragment into `out` and returns the slice of `out`
+    /// used, or `null` once every fragment has been produced.
+    ///
+    /// Caller limits are errors: a body longer than the 24-bit `length`
+    /// field is `error.FragmentOutOfRange`; `out` shorter than `header_len +
+    /// min(remaining, max_fragment_len)` is `error.BufferTooShort`; a
+    /// `max_fragment_len` of 0 with bytes left would never advance, so it is
+    /// `error.BufferTooShort` too (no-panic sweep 2026-12-22: these were
+    /// asserts, and the zero size an endless loop for a caller that drains
+    /// the iterator).
+    pub fn next(self: *Fragmenter, max_fragment_len: usize, out: []u8) FrameError!?[]const u8 {
+        if (self.body.len > std.math.maxInt(u24)) return error.FragmentOutOfRange;
         if (self.emitted_any and self.pos >= self.body.len) return null;
 
         const remaining = self.body.len - self.pos;
         const n = @min(remaining, max_fragment_len);
+        if (n == 0 and remaining != 0) return error.BufferTooShort;
+        if (out.len < header_len + n) return error.BufferTooShort;
         const hdr = HandshakeHeader{
             .msg_type = self.msg_type,
             .length = @intCast(self.body.len),
@@ -170,9 +180,13 @@ pub const Reassembler = struct {
     /// header re-latch instead of poisoning the slot (see `feed`).
     received_bytes: usize = 0,
 
+    /// `buf` and `received` should have the same length; when they differ the
+    /// smaller one is the capacity (a message longer than it is
+    /// `error.BufferTooSmall`), so a mismatched pair can never index past
+    /// either (no-panic sweep 2026-12-22; this was an assert).
     pub fn init(buf: []u8, received: []bool) Reassembler {
-        std.debug.assert(buf.len == received.len);
-        return .{ .buf = buf, .received = received };
+        const n = @min(buf.len, received.len);
+        return .{ .buf = buf[0..n], .received = received[0..n] };
     }
 
     /// Discards any in-progress reassembly, ready for a new message.
@@ -307,12 +321,12 @@ test "handshake header: buffer too short is a typed error" {
 test "fragmenter: zero-length body yields one empty fragment" {
     var frag = Fragmenter.init(1, 0, &.{});
     var out: [header_len + 16]u8 = undefined;
-    const f = frag.next(16, &out).?;
+    const f = (try frag.next(16, &out)).?;
     try testing.expectEqual(@as(usize, header_len), f.len);
     const hdr = try decodeHeader(f);
     try testing.expectEqual(@as(u24, 0), hdr.length);
     try testing.expectEqual(@as(u24, 0), hdr.fragment_length);
-    try testing.expectEqual(@as(?[]const u8, null), frag.next(16, &out));
+    try testing.expectEqual(@as(?[]const u8, null), try frag.next(16, &out));
 }
 
 test "fragmenter+reassembler: multi-fragment message, in-order" {
@@ -327,7 +341,7 @@ test "fragmenter+reassembler: multi-fragment message, in-order" {
     var out: [header_len + 20]u8 = undefined;
     var result: ?[]const u8 = null;
     var n_fragments: usize = 0;
-    while (frag.next(20, &out)) |f| {
+    while (try frag.next(20, &out)) |f| {
         n_fragments += 1;
         const hdr = try decodeHeader(f);
         result = try reasm.feed(hdr, f[header_len..]);
@@ -344,7 +358,7 @@ test "fragmenter+reassembler: out-of-order and duplicate fragments" {
     var out: [header_len + 10]u8 = undefined;
     var fragments = std.ArrayList([]u8).empty;
     defer fragments.deinit(testing.allocator);
-    while (frag.next(10, &out)) |f| {
+    while (try frag.next(10, &out)) |f| {
         const copy = try testing.allocator.dupe(u8, f);
         try fragments.append(testing.allocator, copy);
     }

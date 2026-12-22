@@ -95,7 +95,9 @@ pub const RetransmitTimer = struct {
 
     /// Arms (or re-arms) the timer for the current flight, starting at `now_ms`.
     pub fn arm(self: *RetransmitTimer, now_ms: u64) void {
-        self.deadline_ms = now_ms + self.current_timeout_ms;
+        // `+|`: a caller clock near `maxInt(u64)` (or a huge timeout) saturates
+        // instead of overflowing (no-panic sweep 2026-12-22).
+        self.deadline_ms = now_ms +| self.current_timeout_ms;
     }
 
     pub fn isArmed(self: RetransmitTimer) bool {
@@ -110,7 +112,7 @@ pub const RetransmitTimer = struct {
     /// Doubles the backoff (capped at `max_timeout_ms`) and re-arms from `now_ms`.
     /// Call this when `isExpired` was true and the flight is being resent.
     pub fn onTimeout(self: *RetransmitTimer, now_ms: u64) void {
-        self.current_timeout_ms = @min(self.current_timeout_ms * 2, self.max_timeout_ms);
+        self.current_timeout_ms = @min(self.current_timeout_ms *| 2, self.max_timeout_ms);
         self.arm(now_ms);
     }
 
