@@ -6,7 +6,7 @@
 
 **Scope:** core — rust-bitcoin `taproot` (TaprootBuilder/TaprootSpendInfo), libsecp256k1 `xonly_pubkey_tweak_add` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-11-25 (64/78, 14 eq) · src ea25329f420ff2aa
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (78/93, 15 eq) · src a6a6f270935c0690
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, TAPROOT_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (control-block accessors, leaf count and hand-built ControlBlock now error or refuse instead of asserting or indexing out of range)
 
@@ -246,6 +246,10 @@ Design references: none beyond the BIP341 specification text itself,
   the delta runs after it.
 - **Delta mutation 2026-11-25:** 20 mutants, 18 killed, 1 equivalent (`tapBranchHash` orders its children, so
   swapping its arguments is a no-op), 1 unobservable (`tweakPublicKey` failing needs t >= n), 0 open.
+- **Delta mutation 2026-12-22** (the no-panic sweep in `tree.zig`: leaf index and buffer checks, `ControlBlock` path
+  shape, `max_leaves`): 15 mutants, 14 killed, 1 equivalent (`>=` to `>` in `flatten` appends one leaf more before the
+  same `TooManyLeaves`), 0 open. New test: `verifyCommitment` on a block that commits to its own root refuses a ragged
+  path and 129 nodes and takes 128.
 
 ## Anchoring
 
@@ -256,9 +260,8 @@ Design references: none beyond the BIP341 specification text itself,
 
 **What the tests actually contain.** official BIP341 wallet test vectors, kat_vectors.zig/kat_test.zig
 
-**No-panic sweep 2026-12-22.** Every pub entry point was read for caller-contract asserts, unchecked indices and unbounded work. Fixed (MED, test fails before, passes after, `src/panic_test.zig` and `tree_test.zig`): `controlBlock`/`controlBlockLen` (assert and unchecked `leaves[i]`), a shared-child `Node` DAG expanding to `2^depth` leaves (now `max_leaves`/`TooManyLeaves`), a hand-built `ControlBlock` with a ragged `path` (out-of-range read in `merkleRoot`/`verifyCommitment`). Delta mutation over this diff was not run (sweep cut short; 15 mutants listed in the campaign scratch only).
+**No-panic sweep 2026-12-22.** Every pub entry point was read for caller-contract asserts, unchecked indices and unbounded work. Fixed (MED, test fails before, passes after, `src/panic_test.zig` and `tree_test.zig`): `controlBlock`/`controlBlockLen` (assert and unchecked `leaves[i]`), a shared-child `Node` DAG expanding to `2^depth` leaves (now `max_leaves`/`TooManyLeaves`), a hand-built `ControlBlock` with a ragged `path` (out-of-range read in `merkleRoot`/`verifyCommitment`).
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): delta mutation of the sweep diff not run; the card's mutation entry still dates from before it.
 - No-panic sweep 2026-12-22 (LOW, not fixed): `huffmanLeaves` casts the leaf index to `u32`; unreachable now that `max_leaves` bounds it.
