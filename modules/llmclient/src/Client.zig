@@ -2626,7 +2626,28 @@ test "ResultIterator.next: blank lines do not renew read_timeout_ms" {
     try testing.expectError(error.Timeout, it.next());
 }
 
-/// Overwrites the stack a finished call left behind.
+// Overwrites the stack a finished call left behind.
+test "next: lines that are all there at once still count against read_timeout_ms" {
+    var lb: Loopback = undefined;
+    const blanks: [1000]u8 = @splat('\n');
+    const line = blanks ++ "{\"custom_id\":\"a\",\"result\":{\"type\":\"expired\"}}\n";
+    const events: [500 * 7]u8 = @bitCast(@as([500][7]u8, @splat("data:\n\n".*)));
+    const sse = events ++ "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    try lb.start(&.{ .{ .sse_raw = sse }, .{ .blob = line } });
+    defer lb.finish();
+    var c = try lb.client();
+    {
+        var it = try c.stream(testing.allocator, canned_request);
+        defer it.deinit();
+        it.read_deadline_ms = 1;
+        try testing.expectError(error.Timeout, it.next());
+    }
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    it.read_deadline_ms = 1;
+    try testing.expectError(error.Timeout, it.next());
+}
+
 noinline fn clobberStack() void {
     var junk: [64 * 1024]u8 = undefined;
     @memset(&junk, 0xaa);
@@ -2639,8 +2660,8 @@ const tool_use_message =
 
 fn appendMany(input: std.json.Value) !void {
     var a = input.object.get("a").?.array;
-    for (0..100) |i| try a.append(.{ .integer = @intCast(i) });
-    try testing.expectEqual(@as(usize, 101), a.items.len);
+    for (0..2000) |i| try a.append(.{ .integer = @intCast(i) });
+    try testing.expectEqual(@as(usize, 2001), a.items.len);
 }
 
 test "create / next: a json array of a parsed result can be appended to afterwards" {
@@ -2651,6 +2672,9 @@ test "create / next: a json array of a parsed result can be appended to afterwar
     try lb.start(&.{ .{ .blob = tool_use_message }, .{ .sse_raw = sse }, .{ .blob = line } });
     defer lb.finish();
     var c = try lb.client();
+    // Enough for the parse, not for what is appended below: the parse limit
+    // does not hold the caller.
+    c.max_parsed_bytes = 16 << 10;
     {
         var parsed = try c.create(testing.allocator, canned_request);
         defer parsed.deinit();
@@ -2691,6 +2715,13 @@ test "a request nested past what the JSON writer can take is InvalidArgument, up
     var object: std.json.ObjectMap = .empty;
     try object.put(a, "k", at_limit);
     const past_object: std.json.Value = .{ .object = object };
+    // An object, not an array, one past the limit.
+    var object_past: std.json.Value = .{ .object = .empty };
+    for (0..types.max_json_depth) |_| {
+        var arr = std.json.Array.init(a);
+        try arr.append(object_past);
+        object_past = .{ .array = arr };
+    }
 
     // The deepest request that is accepted: every level of blocks used up,
     // the deepest value inside, in a batch (the longest envelope).
@@ -2711,6 +2742,7 @@ test "a request nested past what the JSON writer can take is InvalidArgument, up
     const bad = [_]MessageRequest{
         .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{types.toolUseBlock("t", "f", past)})} },
         .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{types.toolUseBlock("t", "f", past_object)})} },
+        .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{types.toolUseBlock("t", "f", object_past)})} },
         .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{.{ .server_tool_use = .{ .id = "t", .name = "f", .input = past } }})} },
         .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&.{.{ .server_tool_result = .{ .type = "x_tool_result", .tool_use_id = "t", .content = past } }})} },
         .{ .max_tokens = 1, .messages = &.{types.MessageParam.user(&too_many_blocks)} },
