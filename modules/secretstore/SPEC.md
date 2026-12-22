@@ -6,7 +6,7 @@
 
 **Scope:** core — zalando/go-keyring v0.2.9 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (221/225, 4 eq) · src 56886773bf94b306
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (235/239, 4 eq) · src 5d05b36e4e188b9d
 
 **Hardening:** fuzz 2026-12-21 (1,600,000-run driver verdict clean, `SECRETSTORE_FUZZ` `secretstore-receive`: one D-Bus conversation cut, damaged or extended, read through `service.getFrom`; ReleaseSafe, 8 jobs, 4 s each) · ct n/a — a secret is copied, never compared or computed with
 
@@ -155,6 +155,8 @@ The harness writes the conversation with its own encoder and draws only where an
   (killed only in ReleaseFast, where the spies see the freed bytes), each free (leak check), the separator between service and
   account, the three `fail` checks, the copy of the secret, the answers of `delete`, `count` and `store`. Table: the campaign's
   `store-update-mut/secretstore-verdicts.tsv`.
+
+- **Mutation 2026-12-22 (delta: the default-collection lookup, `aliasCollection` and `findItem`; 14 mutants, 14 killed, 0 open):** schemata build, ReleaseSafe, baseline first. The alias order and each alias name, the `/` test, the signature, member, path and interface of `ReadAlias` and `Collection.SearchItems`, the no-collection and empty-answer exits, both frees (killed by the leak check) and the unlock after the search. Table: the campaign's `small-items3-mut/secretstore-verdicts.tsv`. The live oracle is not mutated: the second-collection step is the proof against a real service.
 
 ## Backlog / deferred
 
