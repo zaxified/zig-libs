@@ -468,6 +468,7 @@ test {
     _ = @import("stackprobe3_test.zig");
     _ = @import("stackprobe4_test.zig");
     _ = @import("fuzz12_test.zig");
+    _ = @import("sweep_test.zig");
 }
 
 test "meta.deps is {\"rsa\", \"x509\", \"chachapoly\", \"aesgcm\", \"aesccm\", \"tls13\", \"mlkem\", \"tlsresume\", \"aesct\"} (certauth.zig's RSA SPKI + cert parsing + the ChaCha20-Poly1305, AES-GCM and AES-CCM suites + the shared key schedule, certverify and kex + the session-ticket pieces + the sequence-number mask's AES context; the PSK flight engine itself needs no other sibling modules)" {

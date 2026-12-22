@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+
+//! No-panic sweep 2026-12-22: one test per confirmed finding. Every test
+//! name starts with `sweep:` (filter `-Dtest-filter=sweep`). Each drives a
+//! pub entry point with a value a caller or a peer can hand it and expects an
+//! error or a saturated result where the code used to trip an `assert`, an
+//! `unreachable`, an out-of-range slice or an integer overflow.
+
+const std = @import("std");
+const testing = std.testing;
+const record = @import("record.zig");
+const record12 = @import("record12.zig");
+const handshake = @import("handshake.zig");
+const flight = @import("flight.zig");
+const aead = @import("aead.zig");
+const conn13 = @import("Connection.zig");
+const C12 = @import("Connection12.zig").Connection12;
+
+var sweep_csprng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x5e)));
+fn ent() conn13.Entropy {
+    return .{ .seeded_for_test = sweep_csprng.random() };
+}
+
+/// `Fragmenter.next` returns an optional, or since the sweep an error union
+/// of one; the tests read both shapes the same way.
+fn nextFragment(f: *handshake.Fragmenter, max: usize, out: []u8) !?[]const u8 {
+    const r = f.next(max, out);
+    return if (@typeInfo(@TypeOf(r)) == .error_union) try r else r;
+}
+
+test "sweep: RetransmitTimer saturates at the top of the clock instead of overflowing" {
+    var t = flight.RetransmitTimer.init(1000, 60_000);
+    t.arm(std.math.maxInt(u64) - 10);
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), t.deadline_ms);
+    try testing.expect(t.isExpired(std.math.maxInt(u64)));
+    t.onTimeout(std.math.maxInt(u64));
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), t.deadline_ms);
+
+    // A timeout configured past half the u64 range: the doubling saturates,
+    // the cap decides.
+    var big = flight.RetransmitTimer.init(std.math.maxInt(u64) / 2 + 1, std.math.maxInt(u64));
+    big.onTimeout(0);
+    try testing.expectEqual(std.math.maxInt(u64), big.current_timeout_ms);
+}
+
+test "sweep: Fragmenter refuses a zero fragment size, a short buffer and a body past u24" {
+    var out: [64]u8 = undefined;
+    const body = "0123456789";
+
+    // A zero `max_fragment_len` never advanced `pos`: a caller looping until
+    // null never finished.
+    var f0 = handshake.Fragmenter.init(1, 0, body);
+    if (nextFragment(&f0, 0, &out)) |_| return error.TestExpectedError else |_| {}
+
+    // `out` smaller than a header plus the fragment.
+    var f1 = handshake.Fragmenter.init(1, 0, body);
+    if (nextFragment(&f1, 10, out[0..20])) |_| return error.TestExpectedError else |_| {}
+
+    // A body one past the u24 length field (never dereferenced).
+    const p: [*]const u8 = @ptrFromInt(0x1000);
+    var f2 = handshake.Fragmenter.init(1, 0, p[0..(1 << 24)]);
+    if (nextFragment(&f2, 10, &out)) |_| return error.TestExpectedError else |_| {}
+}
+
+test "sweep: Reassembler over mismatched buffer and bitmap uses the smaller capacity" {
+    var buf: [16]u8 = undefined;
+    var seen: [8]bool = undefined;
+    var r = handshake.Reassembler.init(&buf, &seen);
+    const hdr_big: handshake.HandshakeHeader = .{ .msg_type = 1, .length = 12, .message_seq = 0, .fragment_offset = 0, .fragment_length = 12 };
+    try testing.expectError(error.BufferTooSmall, r.feed(hdr_big, "0123456789ab"));
+    const hdr_ok: handshake.HandshakeHeader = .{ .msg_type = 1, .length = 8, .message_seq = 0, .fragment_offset = 0, .fragment_length = 8 };
+    const done = try r.feed(hdr_ok, "01234567");
+    try testing.expectEqualStrings("01234567", done.?);
+}
+
+test "sweep: sequence-number masks refuse a key or a sequence field of the wrong length" {
+    var sample: [16]u8 = @splat(7);
+    var seq: [2]u8 = .{ 1, 2 };
+    var long_seq: [17]u8 = @splat(0);
+    const key32: [32]u8 = @splat(1);
+    // AES: neither 16 nor 32 bytes (the unreachable arm).
+    if (aead.encryptSequenceNumberAes(key32[0..24], &sample, &seq)) |_| return error.TestExpectedError else |_| {}
+    if (aead.decryptSequenceNumberAes(key32[0..0], &sample, &seq)) |_| return error.TestExpectedError else |_| {}
+    // A sequence field longer than the 16-byte mask.
+    if (aead.encryptSequenceNumberAes(key32[0..16], &sample, &long_seq)) |_| return error.TestExpectedError else |_| {}
+    // ChaCha20: the key is exactly 32 bytes.
+    if (aead.encryptSequenceNumberChaCha20(key32[0..16], &sample, &seq)) |_| return error.TestExpectedError else |_| {}
+    if (aead.encryptSequenceNumberChaCha20(&key32, &sample, &long_seq)) |_| return error.TestExpectedError else |_| {}
+    // The prepared-context form.
+    const aesct = @import("aesct");
+    var ctx: aesct.Aes128.EncryptCtx = undefined;
+    aesct.Aes128.initEncInto(&ctx, key32[0..16]);
+    if (aead.encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, &ctx, &sample, &long_seq)) |_| return error.TestExpectedError else |_| {}
+    // The valid shapes still work.
+    try aead.encryptSequenceNumberAes(key32[0..16], &sample, &seq);
+    try aead.encryptSequenceNumberChaCha20(&key32, &sample, &seq);
+}
+
+var big_fragment: [70_000]u8 = @splat(0);
+var big_out: [70_000]u8 = undefined;
+
+test "sweep: record12 open and openCid refuse a fragment past the u16 length range and a hand-built long CID" {
+    const keys: record12.DirKeys = .{ .bulk = .chacha20_poly1305, .key = @splat(0x11), .iv = @splat(0x22) };
+    const hdr: record.PlaintextHeader = .{ .content_type = 23, .epoch = 1, .sequence_number = 1, .length = 0 };
+    // 70000 bytes of fragment: the additional data cannot name that length.
+    if (record12.open(&keys, hdr, &big_fragment, &big_out)) |_| return error.TestExpectedError else |_| {}
+    const cid_hdr: record12.CidHeader = .{ .epoch = 1, .sequence_number = 1, .cid = "ab", .length = 0 };
+    if (record12.openCid(&keys, cid_hdr, &big_fragment, &big_out)) |_| return error.TestExpectedError else |_| {}
+    // A CidHeader built by hand with a CID longer than `max_cid_len`.
+    const long_cid: [40]u8 = @splat(9);
+    const bad_hdr: record12.CidHeader = .{ .epoch = 1, .sequence_number = 1, .cid = &long_cid, .length = 0 };
+    if (record12.openCid(&keys, bad_hdr, big_fragment[0..64], &big_out)) |_| return error.TestExpectedError else |_| {}
+}
+
+test "sweep: record decoders take a huge negotiated CID length as an error" {
+    const huge = std.math.maxInt(usize);
+    try testing.expectError(error.BufferTooShort, record.decodeUnified(&.{ 0x30, 0, 0, 0 }, huge));
+    // A `tls12_cid` record with a CID length no datagram can hold: the
+    // whole input comes back as one datagram, no overflow.
+    var rec: [20]u8 = @splat(0);
+    rec[0] = 25;
+    const split = record.nextDatagramCid(&rec, 100, huge);
+    try testing.expectEqual(@as(usize, 20), split.datagram.len);
+}
+
+fn insecureClient() conn13.Config {
+    return .{ .role = .client, .key_exchange = .cert_dhe_insecure_unauthenticated, .cipher_suites = &.{.aes_128_gcm_sha256} };
+}
+
+fn handTicket() conn13.SessionTicket {
+    return .{
+        .suite = .aes_128_gcm_sha256,
+        .psk = @splat(3),
+        .ticket = @splat(4),
+        .ticket_len = 16,
+        .ticket_age_add = 0,
+        .lifetime_s = 3600,
+        .received_at_s = 0,
+        .max_early_data = 0,
+    };
+}
+
+test "sweep: a client ticket age at the i64 limits does not overflow" {
+    var t = handTicket();
+    t.received_at_s = std.math.minInt(i64);
+    var cfg = insecureClient();
+    cfg.resumption = &t;
+    cfg.now_sec = 5;
+    var c = try conn13.Connection.clientInit(cfg);
+    defer c.deinit();
+    var out: [4096]u8 = undefined;
+    _ = try c.startHandshake(ent(), 0, &out);
+}
+
+test "sweep: a hand-built session ticket longer than max_ticket_len is a config error" {
+    var t = handTicket();
+    t.ticket_len = conn13.max_ticket_len + 1;
+    var cfg = insecureClient();
+    cfg.resumption = &t;
+    if (conn13.Connection.clientInit(cfg)) |c| {
+        var cc = c;
+        defer cc.deinit();
+        var out: [4096]u8 = undefined;
+        // The pre-sweep engine sliced `ticket[0..ticket_len]` here.
+        _ = cc.startHandshake(ent(), 0, &out) catch {};
+        return error.TestExpectedError;
+    } else |_| {}
+
+    var t12: conn13.SessionTicket12 = .{
+        .suite = .psk_with_aes_128_gcm_sha256,
+        .master = @splat(1),
+        .ems = true,
+        .ticket = @splat(2),
+        .ticket_len = conn13.max_ticket_len + 1,
+        .lifetime_hint_s = 0,
+        .received_at_s = 0,
+    };
+    var cfg12: conn13.Config = .{ .role = .client, .versions = &.{.dtls12}, .psk_identity = "id", .psk = "a 1.2 pre-shared key", .cipher_suites12 = &.{.psk_with_aes_128_gcm_sha256} };
+    cfg12.resumption12 = &t12;
+    if (C12.clientInit(cfg12)) |c| {
+        var cc = c;
+        defer cc.deinit();
+        var out: [4096]u8 = undefined;
+        _ = cc.startHandshake(ent(), 0, &out) catch {};
+        return error.TestExpectedError;
+    } else |_| {}
+}
