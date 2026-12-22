@@ -6,9 +6,9 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (2496/2601, 105 eq) · src f1865e411995ddac
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (3068/3193, 125 eq) · src 2d300c8b992c92a1
 
-**Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with the escapes of `E''` strings, after 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
+**Hardening:** fuzz 2026-12-22 (20,000-run driver verdict clean with arrays, after 160,000 clean with the escapes of `E''` strings and 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
 **Performance:** n/a — one record at a time, as its user types
 
@@ -657,6 +657,18 @@ one character either way; six mutants), `F_LDECIMAL` (it only picks the locale's
 ## Open
 
 Nothing. The latest runs:
+
+**Delta mutation 2026-12-22 (arrays: `array.zig` and the new paths of `ast.zig`, `eval.zig` and `parse.zig`; 592 mutants, 572 killed, 20 equivalent, 0 open):**
+by rule over the added lines: every operand of a condition made true and false, every bound moved by one, every `+ 1`/`- 1` dropped, the arms of the
+one-line choices. A first pass of 594 left 76 survivors. Most were gaps of the tests, closed by expected values from PostgreSQL 17.12
+(`array_test.zig`); three were defects (CHANGELOG, "a minus before a cast" and "keeps the elements at the type of the array"; the third,
+in the arrays themselves and never released: a `date[]` with a value past every timestamp under `ANY` of a `timestamp` reached an
+`unreachable`), and two conditions that did nothing were removed. The whole set ran again on the result. Equivalent: a node, an
+array or an element copied for nothing (5: `home`, the cast of an array to its own type twice, `withVarchar`, an early no of `maybeVarchar`);
+a test of `unknown` beside a test of the type, because an undecided literal has the type `text` (4); `array_position`'s
+choice between `text[]` and `varchar[]`, which it uses for no array of texts (4); a condition another one implies (5: an array under
+`IS TRUE`, a type without a time zone in `needsZone`, `.float8`, the node of `last_array`, equal types in `castable`); `.compared` for a
+widening that cannot fail (1); no memory while an `ARRAY[…]` before a cast is typed on trial (1: the cast types it, or the next allocation fails).
 
 **Delta mutation 2026-12-22 (JSON: `jsonb.zig` and the new paths of `parse.zig` and `eval.zig`; 132 mutants, 129 killed, 3 equivalent, 0 open):**
 the lexer (separators, numbers cut after the point or the exponent, escapes and surrogate pairs), the canonical text, the order, `@>`, paths and key
