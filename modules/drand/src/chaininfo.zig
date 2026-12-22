@@ -174,14 +174,16 @@ pub const ChainInfo = struct {
     beacon_id_buf: [max_beacon_id_bytes]u8,
     beacon_id_len: usize,
 
-    /// The `metadata.beaconID` label as a slice.
+    /// The `metadata.beaconID` label as a slice. A hand-built
+    /// `beacon_id_len` past the buffer is cut to the buffer.
     pub fn beaconId(self: *const ChainInfo) []const u8 {
-        return self.beacon_id_buf[0..self.beacon_id_len];
+        return self.beacon_id_buf[0..@min(self.beacon_id_len, max_beacon_id_bytes)];
     }
 
-    /// The raw compressed public-key bytes as a slice.
+    /// The raw compressed public-key bytes as a slice. A hand-built
+    /// `pubkey_len` past the buffer is cut to the buffer.
     pub fn publicKeyBytes(self: *const ChainInfo) []const u8 {
-        return self.pubkey_bytes[0..self.pubkey_len];
+        return self.pubkey_bytes[0..@min(self.pubkey_len, pubkey_max_bytes)];
     }
 };
 

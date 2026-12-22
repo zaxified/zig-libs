@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-16 · mutation 2026-11-17 (158/162, 4 eq) · src 7e21f81ca899f33f
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; the two verify harnesses at scale 20 = 10,000 runs, DRAND_FUZZ) · ct n/a — public beacon verification (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; the two verify harnesses at scale 20 = 10,000 runs, DRAND_FUZZ) · ct n/a — public beacon verification (keyword review, 2026-10-07) · panic 2026-12-22 (length fields of a hand-built `ChainInfo` / `Round` are cut to their buffers)
 
 **Performance:** not measured
 
@@ -341,6 +341,17 @@ No `NOTICE` entry is required; the message construction and
 DSTs are documented in `tlock`'s `ciphersuite.zig` (which cites drand's
 Go source) and reused here.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`parseInfo`, `computeChainHash`, `Scheme.fromId` / `isVerifiable`,
+`ChainInfo.beaconId` / `publicKeyBytes`; `parseRound`, `roundPath`, `latestPath` and the accessors of `Round`;
+`verifyRound`, `verifyRoundPoints`, `verifyDeprecatedUnchainedPoints`, `verifyChainedRoundPoints`, `chainedMessage`,
+`expectedRound`) was read for `assert` / `unreachable` on caller values, unchecked arithmetic, slices indexed by a
+caller's number and allocations from a count on the wire. Round numbers and times are total over the whole `u64` range:
+rounds 0 and 2^64 - 1 are hashed as they are, `expectedRound` answers for a time before genesis, a zero period and the
+last second. Soundness: the round and, for the chained scheme, the previous signature are inside the signed message;
+the identity and points outside the subgroup are refused for keys and signatures. A `/info` document proves only that it
+agrees with itself: a forged one with its own hash parses, so the caller compares `chain_hash` with the chain it means
+(README). Fixed: the four accessors that sliced a buffer by a public length field.
+
 ## What is deliberately not done
 
 - **HTTP / TLS transport, retries, endpoint discovery, gossip/libp2p**:
@@ -350,7 +361,10 @@ Go source) and reused here.
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `verifyRound` checks the point, not the bytes** — a hand-built `Round` whose
+  `sig_g1` / `sig_g2` is a genuine signature and whose `sig_bytes` are something else verifies, and `randomness` is
+  compared with the hash of those bytes. `parseRound` sets both from one string, so no document reaches it. Fix:
+  re-encode the point and compare, one encoding per call.
 
 ## Anchoring
 
