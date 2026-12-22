@@ -205,7 +205,10 @@ class Dumper:
             return "1:%d" % c.Coordinate
         if c.Format == 2:
             return "2:%d" % c.CaretValuePoint
-        return "3:%d:%s" % (c.Coordinate, device(c.DeviceTable) or "-")
+        dev = device(c.DeviceTable)
+        # without a device (or with a variation index, not shown) a format 3
+        # caret is a plain coordinate: fontTools' instancer writes format 1
+        return "3:%d:%s" % (c.Coordinate, dev) if dev else "1:%d" % c.Coordinate
 
 
 def dump(font, ids):

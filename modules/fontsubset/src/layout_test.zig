@@ -597,7 +597,12 @@ const Dumper = struct {
                         else => {
                             const dev = try d.device(sub(cv, 4));
                             defer if (dev) |b| d.gpa.free(b);
-                            try s.writer.print("3:{d}:{s}", .{ rdi(cv, 2), dev orelse "-" });
+                            // as `tools/layout_dump.py`: without a device a
+                            // format 3 caret is a plain coordinate
+                            if (dev) |b|
+                                try s.writer.print("3:{d}:{s}", .{ rdi(cv, 2), b })
+                            else
+                                try s.writer.print("1:{d}", .{rdi(cv, 2)});
                         },
                     }
                 }
@@ -1295,6 +1300,11 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
         .{ .what = "class 0 of a class def naming a glyph past the font", .table = .gsub, .kind = 5, .words = &.{ 2, 22, 28, 1, 10, 1, 4, 1, 1, 0, 1, 1, 1, 1, 1, 20, 1, 1 }, .second = true, .ok = true },
         .{ .what = "context format 3 of no glyphs, a coverage behind", .table = .gsub, .kind = 5, .words = &.{ 3, 0, 0, 8, 1, 1, 1 } },
         .{ .what = "chained context format 3 of no input, lookahead read as its coverage", .table = .gsub, .kind = 6, .words = &.{ 3, 0, 0, 10, 30, 1, 1, 1, 30, 30, 30, 30, 30, 30, 0, 1, 1, 5 }, .drop = 5 },
+        // a ligature caret list of glyph 1, one format 3 caret at 300: with a
+        // variation index it is written as format 1, with a device kept as
+        // format 3 and its device behind it
+        .{ .what = "GDEF caret of a variation index becomes format 1", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 22, 1, 6, 1, 4, 3, 300, 6, 0, 0, 0x8000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 14 }, .{ 18, 1 }, .{ 20, 4 }, .{ 22, 1 }, .{ 24, 300 }, .{ 26, 1 }, .{ 28, 1 }, .{ 30, 1 } } } },
+        .{ .what = "GDEF caret with a device stays format 3", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 24, 1, 6, 1, 4, 3, 300, 6, 12, 12, 1, 0x4000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 12, 24 }, .{ 22, 3 }, .{ 24, 300 }, .{ 26, 6 }, .{ 28, 12 }, .{ 30, 12 }, .{ 32, 1 }, .{ 34, 0x4000 }, .{ 38, 1 } } } },
         .{ .what = "GDEF of glyph classes only", .table = .gdef, .words = &.{ 1, 0, 12, 0, 0, 0, 1, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 0, 1 }, .{ 2, 0 }, .{ 4, 12 }, .{ 6, 0 }, .{ 8, 0 }, .{ 10, 0 }, .{ 12, 1 } } } },
     };
     for (rows) |row| {

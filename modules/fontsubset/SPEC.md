@@ -6,7 +6,7 @@
 
 **Scope:** core — fontTools 4.61.1 `subset` (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (764/791, 27 eq) · src ab4082d48dfd98c1
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (939/972, 33 eq) · src 819a5b41a3fce519
 
 **Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public
 
@@ -49,19 +49,23 @@ web fonts whose GSUB closure and GSUB, GPOS and GDEF are fontTools' line for lin
 (2026-12-22).
 **No speed claim:** not measured (the card says so), and hb-subset is
 believed to be faster. · **Where we are behind:** the layout features are fontTools' defaults, not
-chosen by the caller, and variation data in layout tables is dropped; no variable
-fonts or CFF2, no `hmtx` transform in WOFF 2.0, no bench against the fastest (→ Backlog items).
+chosen by the caller, and variation data in layout tables is dropped (an instance's layout is the
+default location's); variable TrueType fonts are pinned to a static instance (2026-12-22), but not
+limited to a smaller range, and variable CFF2 fonts are refused; no `hmtx` transform in WOFF 2.0,
+no bench against the fastest (→ Backlog items).
 
 ## What this module is, and what it is not
 
 What a writer of documents needs from a font: the glyph of a character, how wide it is, the
 metrics a font descriptor states, whether embedding is allowed, and the smallest font file that
 still draws the text. The fonts read are OpenType ones with TrueType (`glyf`) or PostScript
-(`CFF `, version 1) outlines, alone or in a collection. On request the subset is a web font
+(`CFF `, version 1) outlines, alone or in a collection; a variable TrueType font is pinned to a
+static instance at the axis values the caller gives. On request the subset is a web font
 instead: with a character map and the tables a browser asks for.
 
 **Not here:** drawing glyphs, shaping (ligatures, marks, Arabic), kerning, choosing a font,
-installable fonts, variable fonts (CFF2 included). A web font keeps the layout tables a browser's
+installable fonts, a variable font limited to a smaller range (it is always pinned), variable
+CFF2 fonts. A web font keeps the layout tables a browser's
 shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
 
 ## Design decisions
@@ -87,8 +91,48 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
 - **Permission:** `fsType` restricted, no-subsetting or bitmap-only refuse a subset
   (`EmbeddingForbidden`) unless `ignore_embedding`. Of several level bits, set by fonts older than
   OS/2 version 3, the least strict counts (OpenType specification).
-- **Variable fonts and CFF2 outlines are refused by name** (`VariableFont`, `CffOutlines`).
-  `Font.outlines` says which outlines a font has; `Font.cff` is its `CFF ` table.
+- **CFF2 outlines are refused by name** (`CffOutlines`), and so is a variable font with CFF
+  outlines (`VariableFont`). `Font.outlines` says which outlines a font has; `Font.cff` is its
+  `CFF ` table.
+- **A variable TrueType font is written as a static instance (`Options.axes`, `src/var.zig`,
+  2026-12-22)**, as fontTools' instancer (`instancer.instantiateVariableFont`, every axis pinned)
+  writes it. A PDF cannot embed a variable font, so every subset of one is an instance: with no
+  axes given, the default one. `Font.axisCount`, `Font.axis` and `Font.namedInstance` read `fvar`
+  (a named instance's values go straight into `Options.axes`).
+  - **Location:** each value is clamped to its axis's range (fontTools clamps), normalised to
+    -1…1 around the default, mapped through `avar` (version 1, or version 2 without its variation
+    store; with one: `VariableFont`; the last of equal keys wins, as in fontTools' dict) and
+    rounded to 2.14. An unknown tag, a tag named twice, a NaN, or any axis for a static font is
+    `InvalidAxis`.
+  - **Outlines:** every `gvar` tuple whose region holds the location is scaled (peak and
+    intermediate regions, one factor per axis in the order of the axes' tags, multiplied as
+    fontTools multiplies) and added; a tuple without all points gets the others by IUP (each
+    contour on its own, in doubles); shared and private point numbers, packed deltas in every
+    run form. Four phantom points follow the outline (left: `xMin` − lsb; right: + advance) and
+    give the advance (`otRound(right − left)`, at least 0). The sums are rounded once, after all
+    tuples (fontTools' `otRound`). Composites move their components' offsets (one point each) and
+    are kept composite; their box is fontTools' (the union of the components' boxes when no
+    component is scaled or anchored, else the outline flattened as fontTools flattens it), the
+    left side bearing `xMin − left`. Simple glyphs are re-encoded (flags with repeats, the short
+    forms); the overlap flags of the first point or component are set (fontTools'
+    `OverlapMode.KEEP_AND_SET_FLAGS`).
+  - **Metrics:** advances come from the phantom points; `HVAR` is not read (a full instance
+    needs only `gvar`: fontTools does the same). `head`'s box is the union of the glyphs with
+    contours; `hhea`'s advance maximum, minimum side bearings and extent are recomputed over the
+    subset, as fontTools recomputes them on save. `MVAR` moves the `OS/2`, `post` and `hhea`
+    values fontTools' instancer moves (each by its rounded delta; unknown tags ignored), and
+    `hhea`'s ascender, descender and gap follow `OS/2`'s typo values when they were equal.
+    `usWeightClass` and `usWidthClass` follow `wght` and `wdth`, `post`'s italic angle `slnt`,
+    as fontTools sets them. With hinting, `cvt ` gets `cvar`'s rounded deltas.
+  - **Not written:** `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR`, `STAT` (fontTools keeps a
+    pruned `STAT`; a subset never carried one). A web font's `GSUB`, `GPOS`, `GDEF` are the default
+    location's: their variation data is dropped as for any font (Backlog: variation data in
+    layout tables); `FeatureVariations` are not applied, so a font that swaps glyphs by location
+    (`rvrn`) gets the default glyphs. `OS/2`'s `xAvgCharWidth` stays the source's (fontTools
+    recomputes it from the instance's advances).
+  - **`Font`'s metrics are the default location's** (`advanceMille`, `ascent`, …: the font as
+    parsed). For an instance at other values, parse the subset and read its advances by the
+    set's ids (README).
 - **A CFF subset is CID-keyed**, whatever the source was: ROS Adobe-Identity-0, CID = glyph id
   (charset format 2 from CID 1), FDSelect format 3, so its `CFF ` table is what PDF embeds as
   `FontFile3` /CIDFontType0C with Identity-H, as typst's subsetter and PDF writers do. A
@@ -182,8 +226,10 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
   - **Hinting off** (`Options.hinting = false`) drops the device tables of GPOS value records and
     anchors and turns anchor format 2 into format 1, as fontTools' `hinting=False` does.
   - **Variation data dropped:** `VariationIndex` device tables, GDEF's item variation store and
-    `FeatureVariations` are not written (variable fonts are refused before this anyway, except
-    a static font that still carries them); feature parameters are not written (none of the
+    `FeatureVariations` are not written, so an instance's layout is the default location's; a
+    ligature caret (format 3) whose device table is dropped is written as a plain coordinate
+    (format 1), as fontTools' instancer writes it (OTS refuses format 3 without a device);
+    feature parameters are not written (none of the
     default features has any; `size` is never kept since it is not in the list).
   - **Damage:** a `GSUB`, `GPOS` or `GDEF` the subset cannot read refuses the web font with
     `error.Malformed` (consistent with damaged `cmap`, `OS/2` and `post`); with `layout = false`
@@ -233,6 +279,18 @@ without its bytes, CFF2's operators: `Malformed`.
   nested lookup more than 64 deep, or a font whose tables would cost more than 2^26 steps to
   close and subset (a step per glyph, rule and record visited), is `Malformed`. Anything
   else refuses the web font with `Malformed`, as above.
+- Variable fonts: `fvar` (version 1, records at least as long as their fields, every range with
+  min ≤ default ≤ max, no tag twice), `avar` (one map per axis), `gvar` (its axis count `fvar`'s,
+  at most as many glyphs as the font, offsets ascending inside the table), `cvar` and `MVAR`
+  (an item variation store whose every data block is inside it) are checked when the font is
+  read; a variable font whose tables fail is `Malformed`, also when the default instance is all
+  that is asked (fontTools' instancer reads some damage past, ours does not). A glyph's tuples
+  are read whole even when the location gives them no weight; a point number past the glyph is
+  ignored (fontTools ignores it), a delta run past the count, a peak of the shared tuples without
+  them, or a sum past ±2^40 is `Malformed`. Composites nest at most 64 deep. The points one
+  subset may move are bounded by 2^24 plus 64 per byte of `glyf` and `gvar`, so a small font
+  cannot ask for long work. An `MVAR` record with a variation index past the store refuses the
+  subset; one whose tag fontTools does not apply is never read.
 
 ## Anchoring
 
@@ -334,6 +392,42 @@ ours is larger where fontTools shares equal subtables (Backlog); where ours is s
 GDEFs) the cause was not looked into.
 Not checked: shaping with HarfBuzz (`hb-shape`/uharfbuzz not installed here; Backlog).
 
+Variable fonts (2026-12-22): `tools/make_var_fixture.py` draws `fixture_var.ttf` with fontTools'
+fontBuilder (axes `wght` 100–400–900 and `wdth` 75–100–125, four named instances, an `avar` map
+on `wght`, `gvar` tuples with shared and private point numbers, an intermediate region and peaks
+on both axes, an off-curve point, hinting with `cvt ` and `cvar`, `MVAR` with a tag fontTools
+does not apply, a deliberately wrong `HVAR`, composites placed by offset, by anchor points and
+with a scale) and writes `var_goldens.txt`: fontTools 4.61.1's full instance
+(`instancer.instantiateVariableFont`, saved and read back) at thirteen locations (default, each
+axis's ends, past them, interior points, named instances), each glyph's points (a
+component's offset or anchor points), box, advance and side bearing, and the `head`, `hhea`, `OS/2`, `post` and `cvt ` values the instance
+sets. Our subset of every glyph at each location must write the same, line for line, and none
+of the variation tables. `zig build interop-fontsubset` pins the fixture and every variable font
+named after `--` at the default, each axis's minimum and maximum, a point inside every range
+(37 % of the way up) and halfway between the first two named instances, for PDF and as a web
+font, and `tools/oracle.py` compares each with fontTools' instance at the same location: every
+outline drawn (a component placed by anchor points through its coordinates, which fontTools'
+pens cannot draw), advances and side bearings, the glyphs fontTools' subsetter keeps of the
+instance for the same request, `hhea`'s ascender, descender, gap and caret, and for web fonts
+`OS/2`'s classes and metrics and `post`'s angle and underline; the layout tables against
+fontTools' subset of the variable font with its `FeatureVariations` removed (ours drop them; the
+default instance does not serve: its instancer rebuilds the PairPos subtables), OTS on every web
+font and its WOFF 2.0 and WOFF 1.0. Run 2026-12-22 on the fixture and the ten variable fonts of
+this machine (Ubuntu Sans, Ubuntu Sans Italic, Ubuntu, Ubuntu Italic: `wdth`, `wght`; Ubuntu
+Mono, Ubuntu Mono Italic, Ubuntu Sans Mono, Ubuntu Sans Mono Italic: `wght`; IBM Plex Sans Var
+Roman and Italic: `wdth`, `wght`), 62 locations, 51 to 62 glyphs each: all 138 jobs
+(the fixture's 7 locations and the fonts' 62, each for PDF and as a web font) equal in every
+outline, advance, side bearing, metric field and layout table, OTS accepting every web font.
+Where the source has `HVAR` its advances were compared with `gvar`'s phantom points (printed
+only): equal for every glyph of every real font at every location (the fixture's `HVAR` is
+wrong on purpose and is not read). Differences that stay, by design: IBM Plex Sans Var Roman at
+its narrowest width and at the point inside (`wdth` 90.55) keeps 85 glyphs where fontTools'
+instance keeps 86 (its `FeatureVariations` swap a glyph there; ours keep the default location's GSUB); `OS/2`'s
+`xAvgCharWidth` is not recomputed; `STAT` is not written. The run found two defects before it
+passed: a ligature caret whose variation device was dropped was written as format 3 with a null
+offset, which OTS refuses (now format 1, as fontTools' instancer writes it, and a unit test), and
+the oracle itself could not draw a component placed by anchor points.
+
 Checked once by hand, 2026-12-19: subsets of 60 Czech and typographic characters from Inter,
 Inter SemiBold, JetBrains Mono, DejaVu Sans, FreeSans, Liberation Serif and Noto Sans, with and
 without hinting: every outline drawn by fontTools and every metric equal to the source's.
@@ -375,8 +469,24 @@ and headers, one row each (class definitions, mark glyph sets, devices, value fo
 their counts, empty contexts and ligatures, extensions, required and listed features, lookups past
 the list) next to valid odd ones; the step budget and 64 nested lookups but not 65; a GSUB too
 large for 16-bit offsets written with Extension lookups.
-`src/fuzz_test.zig`: the four fixtures damaged at random (half the runs on the layout fixture
-damage only its GSUB, GPOS and GDEF), subsets for PDF and as web fonts, as the font file, WOFF
+Variable fonts (`src/var.zig`, `root.zig`): inferred deltas on hand-built contours (one point
+touched, two, none, equal coordinates, falling order, all touched); shared and private point
+numbers, every packed-delta run form, a store of one value per point, the work budget; point
+counts in two bytes, runs past the count, points past the glyph; regions (peak, intermediate,
+dropped ones) and the order the factors multiply in; normalisation, `avar` (versions 1 and 2,
+equal keys) and 2.14 rounding; an item variation store's delta; the MVAR field table; the
+fixture at thirteen locations against fontTools' goldens; the default instance equal to the
+default outlines, re-encoded; axes and named instances read; unknown, repeated, NaN axes and
+any axis on a static font refused, values out of range clamped (infinity equal to the maximum);
+an instance without hinting, packed, and subset again; a table of damaged `fvar`, `gvar`, `avar`,
+`cvar` and `MVAR` cases and every truncation of the variation tables; every byte of a glyph's
+variation data set to four values; a `gvar` with fewer glyphs than the font; every allocation
+failing during an instance; a ligature caret with a variation device written as format 1, with a
+kept device as format 3.
+`src/fuzz_test.zig`: the five fixtures damaged at random (half the runs on the layout fixture
+damage only its GSUB, GPOS and GDEF; the variable fixture, half of its runs with damage in
+`fvar`, `gvar`, `avar`, `cvar`, `MVAR` and `HVAR`, pinned at no axis, a named instance, values in,
+at and past each axis's ends, or an unknown axis that must be refused), subsets for PDF and as web fonts, as the font file, WOFF
 1.0 (read back: the font file) or WOFF 2.0 (read back: the same tables and outlines); a web font
 refused for its layout tables must subset for PDF and with `layout = false`.
 
@@ -429,6 +539,25 @@ behind its callers' (two); a `.one` glyph past the set (it was found in the set)
 branch of `classMembers`, which no caller takes (two); the mark-set flag cleared when the
 reader already left it clear.
 
+**Mutation 2026-12-22, variable fonts (delta: `src/var.zig` whole, `root.zig`'s instance path —
+`readSimple`, `readComposite`, `readVarGlyph`, `VarBoxes`, `instanceGlyf`, `writeVarGlyph`,
+`instanceCvt`, `instanceMetrics`, `widthClass` — and `layout.zig`'s caret format; 175/181, 6
+equivalent).** The first run left 62 alive. The tests they asked for: header sizes and lengths of
+`fvar`, `cvar`, `gvar`, `avar` and the item variation store one byte short; a point number just
+past the glyph; repeated `avar` keys; the budget at its edge; crafted simple glyphs (end points
+that go back, runs past the points, repeat flags) and composites (signed offsets in bytes and
+words, transforms cut short, both offset flags, instructions); exact bytes of written glyphs (flag
+bits kept, steps of 255 and 256, runs of 256, offsets at -128/127/128, instructions with and
+without hinting); composite boxes (an offset not whole on x alone and on both, an empty component,
+a scaled anchored component, two scales, a matrix, the depth limit, the budget); an advance below
+0, an `OS/2` of version 0, weight and width classes and the italic angle past their ranges. The
+IUP contour checks in `apply` became asserts of the caller's precondition. Equivalent: the shared
+points cleared when the store has none; the two asserts (the end points come from `readSimple`,
+which refuses them going back, and the phantom points end the list); the instruction length
+check of a simple glyph (the first flag read past the end fails the same way); an anchored
+component's coordinates (one-point contours, and placement reads the point numbers); a 0 `MVAR`
+delta written back.
+
 ## What is deliberately not done
 
 - **Type 1, bitmap fonts:** no document writer needs them from here. (WOFF and WOFF 2.0 were
@@ -456,19 +585,26 @@ None.
   the Private DICT's blue values), and optionally desubroutinize.
 - Kerning from `GPOS` for a document writer (pair adjustments read for the glyphs of a run):
   none of the writers here shapes text. (The web font keeps GPOS since 2026-12-22.)
-- **Variable fonts to static instances** (hb-subset pins or limits axes, Allsorts instances to a
-  static font, fontTools has an instancer; typst's crate has none): read `fvar`/`gvar`/`avar`/`HVAR`
-  (and CFF2 with it, which only variable fonts carry) and write the outlines at the axis values the
-  caller gives, instead of `VariableFont`/`CffOutlines`. A PDF cannot embed a variable font, so
-  today such a font cannot be used at all. Effort L; oracle fontTools' instancer.
+- ~~**Variable fonts to static instances**~~ **Done 2026-12-22** for TrueType outlines:
+  `Options.axes` (defaults from `fvar`, named instances through `Font.namedInstance`) writes the
+  `glyf` outlines, metrics, `cvt `, `hhea`/`OS/2`/`post` at the location, as fontTools' instancer
+  pins every axis (Design decisions, Anchoring). What is left of it:
+  - **Variable CFF2 fonts** (`CffOutlines` still): blend operators resolved at the location and
+    the charstrings written as CFF version 1. No variable CFF2 font on this machine. Effort M;
+    oracle fontTools' instancer, which writes CFF2 (then `cffLib` to CFF).
+  - **Limiting axes instead of pinning them** (hb-subset and fontTools' partial instancing: a
+    smaller range, the font still variable): `gvar` deltas rebased on the new range. Effort L.
 - ~~**Layout tables for the web font**~~ **Done 2026-12-22**: GSUB closure, GSUB, GPOS and GDEF
   subset as fontTools' subsetter with its default features (Design decisions, Anchoring). What
   is left of it:
   - **Features and scripts chosen by the caller** (fontTools' `layout_features`,
     `layout_scripts`; hb-subset's flags): `Options.layout_features` was left out, the default list
     serves a web page. Effort S; oracle the same, with fontTools' options.
-  - **Variation data in layout tables** (`FeatureVariations`, `VariationIndex` devices, GDEF's
-    variation store): needed only with variable fonts (Backlog item above). Effort M.
+  - **Variation data in layout tables at the instance's location**: an instance's layout tables
+    are the default location's (variation devices and `FeatureVariations` dropped, since
+    2026-12-22); fontTools' instancer applies `FeatureVariations` (IBM Plex Sans Var swaps one glyph
+    at narrow widths) and adds `VariationIndex` deltas to anchors and values. Effort M; oracle the
+    same run (`interop-fontsubset` compares the closure and notes the difference).
   - **Equal subtables written once** (fontTools' packer shares every equal object: coverages,
     class definitions, rule sets, anchors): the tree layout writes each where it is named, so
     our GSUB was up to 2.6 times fontTools' (Inter, 5 162 B against 1 992 B; Anchoring) and

@@ -26,6 +26,7 @@ const Allocator = std.mem.Allocator;
 const cff = @import("cff.zig");
 const woff = @import("woff.zig");
 const layout = @import("layout.zig");
+const variation = @import("var.zig");
 
 pub const meta = .{
     .doc = "OpenType font reader and subsetter for embedding fonts in documents, TrueType (glyf) and CFF outlines: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; CFF subsets CID-keyed with their subroutines pruned and renumbered; optionally a cmap of the characters kept, for web fonts, packed as WOFF2 (Brotli, glyf/loca transform) or WOFF; typst's subsetter as the model, fontTools as the oracle",
@@ -43,7 +44,8 @@ pub const Error = error{
     NotAFont,
     /// CFF2 outlines (a variable font's); `glyf` and CFF (version 1) are read.
     CffOutlines,
-    /// A variable font: its glyphs depend on axes.
+    /// A variable font this module cannot pin to a location: CFF or CFF2
+    /// outlines with `fvar`, or an `avar` of version 2 with a variation store.
     VariableFont,
     /// The collection has no face of this index.
     NoSuchFace,
@@ -61,7 +63,18 @@ pub const SubsetError = Error || Allocator.Error || error{
     /// A CFF glyph of the set is an accented one built by `seac`, which a
     /// CID-keyed subset cannot express.
     SeacGlyph,
+    /// `Options.axes` names an axis the font does not have (any axis, for a
+    /// font that is not variable), names one twice, or gives a value that is
+    /// not a number.
+    InvalidAxis,
 };
+
+/// An axis of a variable font (`Font.axis`).
+pub const Axis = variation.Axis;
+/// An axis pinned to a value in its own units (`Options.axes`).
+pub const AxisValue = variation.AxisValue;
+/// A named instance of a variable font (`Font.namedInstance`).
+pub const NamedInstance = variation.NamedInstance;
 
 /// What the font's OS/2 `fsType` allows.
 pub const Embedding = struct {
@@ -118,6 +131,11 @@ pub const Font = struct {
     /// The table directory, read again for the layout tables only a web
     /// font needs (a damaged one does not refuse a subset for PDF).
     directory: Directory,
+    /// A variable font's `fvar`, `gvar`, `avar`, `cvar` and `MVAR`, their
+    /// headers checked; null for a static font. The other fields and
+    /// methods answer the default instance; `subset` writes the one
+    /// `Options.axes` asks for.
+    variation: ?variation.Tables,
     long_loca: bool,
     /// Entries of `hmtx` with an advance of their own.
     metric_count: u16,
@@ -151,8 +169,10 @@ pub const Font = struct {
             else => return error.NotAFont,
         }
         const dir: Directory = .{ .data = data, .start = start + 12, .count = try at(u16, data, start + 4) };
-        if (try dir.find("fvar") != null) return error.VariableFont;
+        const fvar = try dir.find("fvar");
         const glyf = try dir.find("glyf");
+        // only TrueType outlines are pinned (CFF2's blends are not read)
+        if (fvar != null and glyf == null) return error.VariableFont;
         const cff_table = if (glyf == null) try dir.find("CFF ") else null;
         if (glyf == null and cff_table == null) return if (try dir.find("CFF2") != null) error.CffOutlines else error.MissingTable;
 
@@ -184,6 +204,10 @@ pub const Font = struct {
 
         const os2 = try dir.find("OS/2");
         const post = try dir.find("post");
+        const tables: ?variation.Tables = if (fvar) |t|
+            try .read(t, try dir.find("gvar"), try dir.find("avar"), try dir.find("cvar"), try dir.find("MVAR"), glyph_count)
+        else
+            null;
         return .{
             .outlines = if (cff_table == null) .truetype else .cff,
             .cff = cff_table,
@@ -201,6 +225,7 @@ pub const Font = struct {
             .post = post,
             .cmap = if (try dir.find("cmap")) |t| try pickCmap(t) else null,
             .directory = dir,
+            .variation = tables,
             .long_loca = long_loca,
             .metric_count = metric_count,
             .glyph_count = glyph_count,
@@ -246,6 +271,30 @@ pub const Font = struct {
     /// always enough.
     pub fn postscriptName(f: *const Font, buf: []u8) ?[]const u8 {
         return (findName(f.name_table orelse return null, 6, buf) catch null) orelse null;
+    }
+
+    /// How many axes a variable font has; 0 for a static one.
+    pub fn axisCount(f: *const Font) u16 {
+        return if (f.variation) |v| v.axis_count else 0;
+    }
+
+    /// Axis `i` of `fvar`, in its order; null past the last.
+    pub fn axis(f: *const Font, i: u16) ?Axis {
+        const v = &(f.variation orelse return null);
+        return if (i < v.axis_count) v.axis(i) else null;
+    }
+
+    /// How many named instances `fvar` lists.
+    pub fn namedInstanceCount(f: *const Font) u16 {
+        return if (f.variation) |v| v.instance_count else 0;
+    }
+
+    /// Named instance `i`, its axes written into `buf` (at least
+    /// `axisCount()` long), ready for `Options.axes`; null past the last.
+    pub fn namedInstance(f: *const Font, i: u16, buf: []AxisValue) ?NamedInstance {
+        const v = &(f.variation orelse return null);
+        if (i >= v.instance_count or buf.len < v.axis_count) return null;
+        return v.instance(i, buf);
     }
 
     fn leftSideBearing(f: *const Font, gid: u16) i16 {
@@ -345,6 +394,17 @@ pub const Options = struct {
     /// font. False leaves the layout tables out. A subset for PDF never has
     /// them, whatever this says: it shows glyphs by id.
     layout: bool = true,
+    /// A variable font's instance: each axis by its tag, in its own units
+    /// (`.{ .tag = "wght".*, .value = 700 }`), as fontTools' instancer pins
+    /// every axis. An axis not named keeps its default; a value outside the
+    /// axis's range is clamped to it, as fontTools clamps. The subset is a
+    /// static font: outlines, advances and side bearings at the location,
+    /// `cvt ` (with hinting) by `cvar`, `hhea`, `OS/2` and `post` by `MVAR`;
+    /// `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR` and `STAT` are not
+    /// written. A variable font with no axes named gives its default
+    /// instance. A web font's GSUB, GPOS and GDEF stay the default
+    /// location's (their variation data is dropped, as for any font).
+    axes: []const AxisValue = &.{},
 
     pub const Flavor = enum {
         /// An OpenType font file (`.ttf`, `.otf`), as embedded in a PDF.
@@ -371,9 +431,15 @@ const Table = struct { name: *const [4]u8, data: []const u8 };
 /// CID = glyph id.
 pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Options) SubsetError![]u8 {
     if (!opts.ignore_embedding and !font.embedding.allowsSubset()) return error.EmbeddingForbidden;
+    if (font.variation == null and opts.axes.len > 0) return error.InvalidAxis;
     var all = try set.clone(gpa);
     defer all.deinit(gpa);
     for (all.order.items) |gid| if (gid >= font.glyph_count) return error.NoSuchGlyph;
+    // scratch of a variable font's instance
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loc: ?variation.Location = if (font.variation) |v| try v.location(arena, opts.axes) else null;
     const web = opts.cmap or opts.flavor != .sfnt;
     var layout_in: layout.Tables = .{};
     if (web and opts.layout) {
@@ -400,12 +466,17 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     var program: []u8 = &.{};
     defer gpa.free(program);
     var long_loca = false;
+    var inst: ?Instanced = null;
     switch (font.outlines) {
         .truetype => {
-            long_loca = try glyfSubset(gpa, font, &all, opts.hinting, opts.flavor == .woff2, &glyf, &loca);
+            if (loc) |*l| {
+                inst = try instanceGlyf(gpa, arena, font, &all, l, opts.hinting, &glyf);
+                long_loca = try writeLoca(gpa, glyf.items, inst.?.ends, opts.flavor == .woff2, &loca);
+            } else long_loca = try glyfSubset(gpa, font, &all, opts.hinting, opts.flavor == .woff2, &glyf, &loca);
             try tables.appendSlice(gpa, &.{ .{ .name = "glyf", .data = glyf.items }, .{ .name = "loca", .data = loca } });
+            const cvt: []const u8 = if (loc != null and opts.hinting) try instanceCvt(arena, font, &loc.?) else font.cvt orelse &.{};
             if (opts.hinting) for ([_]Table{
-                .{ .name = "cvt ", .data = font.cvt orelse &.{} },
+                .{ .name = "cvt ", .data = cvt },
                 .{ .name = "fpgm", .data = font.fpgm orelse &.{} },
                 .{ .name = "prep", .data = font.prep orelse &.{} },
             }) |t| if (t.data.len > 0) try tables.append(gpa, t);
@@ -417,18 +488,22 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         },
     }
     const order = all.order.items;
+    const metrics: []const Metric = if (inst) |i| i.metrics else blk: {
+        const m = try arena.alloc(Metric, order.len);
+        for (m, order) |*x, old| x.* = .{ .advance = font.advance(old), .lsb = font.leftSideBearing(old) };
+        break :blk m;
+    };
 
     // the last advances, when equal, are written once
-    var metrics = order.len;
-    while (metrics > 1 and font.advance(order[metrics - 1]) == font.advance(order[metrics - 2])) metrics -= 1;
-    const hmtx = try gpa.alloc(u8, metrics * 4 + (order.len - metrics) * 2);
+    var n_long = order.len;
+    while (n_long > 1 and metrics[n_long - 1].advance == metrics[n_long - 2].advance) n_long -= 1;
+    const hmtx = try gpa.alloc(u8, n_long * 4 + (order.len - n_long) * 2);
     defer gpa.free(hmtx);
-    for (order, 0..) |old, n| {
-        const lsb = font.leftSideBearing(old);
-        if (n < metrics) {
-            put(u16, hmtx, n * 4, font.advance(old));
-            put(i16, hmtx, n * 4 + 2, lsb);
-        } else put(i16, hmtx, metrics * 4 + (n - metrics) * 2, lsb);
+    for (metrics, 0..) |m, n| {
+        if (n < n_long) {
+            put(u16, hmtx, n * 4, m.advance);
+            put(i16, hmtx, n * 4 + 2, m.lsb);
+        } else put(i16, hmtx, n_long * 4 + (n - n_long) * 2, m.lsb);
     }
 
     var new_head = font.head[0..54].*;
@@ -436,7 +511,18 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     put(i16, &new_head, 50, @intFromBool(long_loca));
     if (opts.flavor == .woff2) new_head[16] |= 0x08; // flags bit 11: a lossless modifying transform
     var new_hhea = font.hhea[0..36].*;
-    put(u16, &new_hhea, 34, @intCast(metrics));
+    put(u16, &new_hhea, 34, @intCast(n_long));
+    // a variable font's OS/2 and post at the location (written for the web font only)
+    var os2: []u8 = &.{};
+    defer gpa.free(os2);
+    if (font.os2) |t| os2 = try gpa.dupe(u8, t);
+    var post: [32]u8 = @splat(0);
+    if (font.post) |t| @memcpy(post[0..@min(t.len, 32)], t[0..@min(t.len, 32)]);
+    if (inst) |i| {
+        for (0..4) |k| put(i16, &new_head, 36 + k * 2, i.box[k]);
+        for (0..4) |k| put(u16, &new_hhea, 10 + k * 2, i.hhea[k]);
+        try instanceMetrics(arena, font, &loc.?, &new_hhea, if (font.os2 != null) os2 else null, if (font.post != null) &post else null);
+    }
     const maxp = try gpa.dupe(u8, font.maxp);
     defer gpa.free(maxp);
     put(u16, maxp, 4, @intCast(order.len));
@@ -449,9 +535,6 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
 
     var cmap: std.ArrayList(u8) = .empty;
     defer cmap.deinit(gpa);
-    var os2: []u8 = &.{};
-    defer gpa.free(os2);
-    var post: [32]u8 = @splat(0);
     var layout_out: layout.Subset = .{};
     defer layout_out.deinit(gpa);
     if (web) {
@@ -460,8 +543,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         try writeCmap(gpa, &cmap, chars);
         try tables.append(gpa, .{ .name = "cmap", .data = cmap.items });
         if (font.name_table) |t| try tables.append(gpa, .{ .name = "name", .data = t });
-        if (font.os2) |t| {
-            os2 = try gpa.dupe(u8, t);
+        if (font.os2 != null) {
             if (os2.len >= 68 and chars.len > 0) { // the first and the last character
                 put(u16, os2, 64, @intCast(@min(chars[0].cp, 0xffff)));
                 put(u16, os2, 66, @intCast(@min(chars[chars.len - 1].cp, 0xffff)));
@@ -469,7 +551,6 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
             try tables.append(gpa, .{ .name = "OS/2", .data = os2 });
         }
         // version 3: the header without glyph names
-        if (font.post) |t| @memcpy(post[0..@min(t.len, 32)], t[0..@min(t.len, 32)]);
         put(u32, &post, 0, 0x00030000);
         try tables.append(gpa, .{ .name = "post", .data = &post });
         if (layout_in.gsub != null or layout_in.gpos != null or layout_in.gdef != null) {
@@ -488,12 +569,13 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     return if (opts.flavor == .woff2) woff.woff2(gpa, sfnt) else woff.woff1(gpa, sfnt);
 }
 
-/// The outlines of `all`, which grows by the components of composites, and
-/// their offsets; answers whether the offsets are long. For WOFF 2.0 they are
-/// also long when the `glyf` a decoder rebuilds could pass what short ones
-/// address.
-fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, woff2: bool, glyf: *std.ArrayList(u8), loca_out: *[]u8) SubsetError!bool {
-    // components may have components: the list grows while it is read
+/// A glyph's advance and left side bearing, as `hmtx` holds them.
+const Metric = struct { advance: u16, lsb: i16 };
+
+/// Adds the components of the composites of `all` behind them (components may
+/// have components: the list grows while it is read); answers how many bytes
+/// of outlines that is.
+fn addComponents(gpa: Allocator, font: *const Font, all: *GlyphSet) SubsetError!usize {
     var i: usize = 0;
     var raw_len: usize = 0;
     while (i < all.order.items.len) : (i += 1) {
@@ -508,6 +590,13 @@ fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, 
             _ = try all.add(gpa, c.glyph);
         }
     }
+    return raw_len;
+}
+
+/// The outlines of `all`, which grows by the components of composites, and
+/// their offsets; answers whether the offsets are long.
+fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, woff2: bool, glyf: *std.ArrayList(u8), loca_out: *[]u8) SubsetError!bool {
+    const raw_len = try addComponents(gpa, font, all);
     const order = all.order.items;
     const ends = try gpa.alloc(u32, order.len + 1);
     defer gpa.free(ends);
@@ -518,13 +607,556 @@ fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, 
         if (glyf.items.len % 2 != 0) try glyf.append(gpa, 0);
         end.* = std.math.cast(u32, glyf.items.len) orelse return error.Malformed;
     }
-    const long_loca = glyf.items.len > 2 * 0xffff or (woff2 and try woff.glyfBound(glyf.items, ends) > 2 * 0xffff);
+    return writeLoca(gpa, glyf.items, ends, woff2, loca_out);
+}
+
+/// `loca` of the glyphs ending at `ends` (the first entry 0); answers whether
+/// the offsets are long. For WOFF 2.0 they are also long when the `glyf` a
+/// decoder rebuilds could pass what short ones address.
+fn writeLoca(gpa: Allocator, glyf: []const u8, ends: []const u32, woff2: bool, loca_out: *[]u8) SubsetError!bool {
+    const long_loca = glyf.len > 2 * 0xffff or (woff2 and try woff.glyfBound(glyf, ends) > 2 * 0xffff);
     const loca = try gpa.alloc(u8, ends.len * @as(usize, if (long_loca) 4 else 2));
     for (ends, 0..) |end, n| {
         if (long_loca) put(u32, loca, n * 4, end) else put(u16, loca, n * 2, @intCast(end / 2));
     }
     loca_out.* = loca;
     return long_loca;
+}
+
+// ── variable fonts ──────────────────────────────────────────────────────────
+
+/// What `instanceGlyf` gives `subset` besides the outlines.
+const Instanced = struct {
+    /// Where each glyph's outline ends in `glyf`, the first entry 0.
+    ends: []u32,
+    metrics: []Metric,
+    /// `head`'s box: of the glyphs written that have contours or components.
+    box: [4]i16,
+    /// `hhea`'s advanceWidthMax, minLeftSideBearing, minRightSideBearing
+    /// and xMaxExtent, as fontTools recalculates them.
+    hhea: [4]u16,
+};
+
+/// A simple glyph's parts.
+const Simple = struct {
+    ends_bytes: []const u8,
+    ends: []usize,
+    instructions: []const u8,
+    flags: []const u8,
+    /// x and y of each point.
+    xy: []const i32,
+};
+
+/// A component of a composite glyph.
+const Comp = struct {
+    flags: u16,
+    glyph: u16,
+    /// An offset (`ARGS_ARE_XY_VALUES`) or two point numbers.
+    args: [2]i32,
+    transform: []const u8,
+};
+
+/// A glyph of a variable font at the location.
+const VarGlyph = struct {
+    kind: enum { empty, simple, composite } = .empty,
+    contours: i16 = 0,
+    simple: Simple = undefined,
+    comps: []const Comp = &.{},
+    /// A composite's instructions.
+    instructions: []const u8 = &.{},
+    /// x and y of each point, or of each component's offset, deltas added,
+    /// unrounded (fontTools rounds them when it writes the font).
+    pts: []const f64 = &.{},
+    /// The phantom points' x: where the glyph starts and where it ends.
+    left: f64 = 0,
+    right: f64 = 0,
+    box: ?[4]i64 = null,
+};
+
+const flag_args_xy: u16 = 0x0002;
+const flag_overlap_compound: u16 = 0x0400;
+const flag_scaled_offset: u16 = 0x0800;
+const flag_unscaled_offset: u16 = 0x1000;
+/// Components inside components, deeper than any font needs; a circle ends here.
+const max_component_depth = 64;
+
+fn readSimple(arena: Allocator, data: []const u8) SubsetError!Simple {
+    const nc: usize = @intCast(try at(i16, data, 0));
+    const ilen_at = 10 + nc * 2;
+    const ilen: usize = try at(u16, data, ilen_at);
+    if (data.len - ilen_at - 2 < ilen) return error.Malformed;
+    const ends = try arena.alloc(usize, nc);
+    for (ends, 0..) |*e, k| {
+        e.* = try at(u16, data, 10 + k * 2);
+        // fontTools' inferred deltas assume end points that do not go back
+        if (k > 0 and e.* < ends[k - 1]) return error.Malformed;
+    }
+    const n = ends[nc - 1] + 1;
+    var pos = ilen_at + 2 + ilen;
+    const flags = try arena.alloc(u8, n);
+    var k: usize = 0;
+    while (k < n) {
+        const f = try at(u8, data, pos);
+        pos += 1;
+        var run: usize = 1;
+        if (f & 0x08 != 0) {
+            run += try at(u8, data, pos);
+            pos += 1;
+        }
+        if (run > n - k) return error.Malformed;
+        @memset(flags[k..][0..run], f);
+        k += run;
+    }
+    const xy = try arena.alloc(i32, n * 2);
+    for ([_]u8{ 0x02, 0x04 }, [_]u8{ 0x10, 0x20 }, 0..) |short, same, axis| {
+        var v: i32 = 0;
+        for (flags, 0..) |f, p| {
+            const step: i32 = if (f & short != 0) blk: {
+                const b: i32 = try at(u8, data, pos);
+                pos += 1;
+                break :blk if (f & same != 0) b else -b;
+            } else if (f & same != 0) 0 else blk: {
+                pos += 2;
+                break :blk try at(i16, data, pos - 2);
+            };
+            v = std.math.add(i32, v, step) catch return error.Malformed;
+            xy[p * 2 + axis] = v;
+        }
+    }
+    return .{ .ends_bytes = data[10..ilen_at], .ends = ends, .instructions = data[ilen_at + 2 ..][0..ilen], .flags = flags, .xy = xy };
+}
+
+fn readComposite(arena: Allocator, data: []const u8) SubsetError!struct { []const Comp, []const u8 } {
+    var comps: std.ArrayList(Comp) = .empty;
+    var pos: usize = 10;
+    var instructions = false;
+    while (true) {
+        const flags = try at(u16, data, pos);
+        var c: Comp = .{ .flags = flags, .glyph = try at(u16, data, pos + 2), .args = undefined, .transform = &.{} };
+        pos += 4;
+        const xy = flags & flag_args_xy != 0;
+        if (flags & flag_args_are_words != 0) {
+            c.args = if (xy) .{ try at(i16, data, pos), try at(i16, data, pos + 2) } else .{ try at(u16, data, pos), try at(u16, data, pos + 2) };
+            pos += 4;
+        } else {
+            c.args = if (xy) .{ try at(i8, data, pos), try at(i8, data, pos + 1) } else .{ try at(u8, data, pos), try at(u8, data, pos + 1) };
+            pos += 2;
+        }
+        const t: usize = if (flags & flag_scale != 0) 2 else if (flags & flag_two_scales != 0) 4 else if (flags & flag_matrix != 0) 8 else 0;
+        if (data.len - @min(pos, data.len) < t) return error.Malformed;
+        c.transform = data[pos..][0..t];
+        pos += t;
+        // fontTools cannot tell which way the offset goes when both say so
+        if (xy and t > 0 and flags & flag_scaled_offset != 0 and flags & flag_unscaled_offset != 0) return error.Malformed;
+        instructions = instructions or flags & flag_instructions != 0;
+        try comps.append(arena, c);
+        if (flags & flag_more == 0) break;
+    }
+    if (!instructions) return .{ comps.items, &.{} };
+    const ilen: usize = try at(u16, data, pos);
+    if (data.len - pos - 2 < ilen) return error.Malformed;
+    return .{ comps.items, data[pos + 2 ..][0..ilen] };
+}
+
+/// The glyph `old` at `loc`: its points and phantom points with every tuple
+/// of `gvar` applied (fontTools' `_getCoordinatesAndControls`, then its
+/// instancer): the phantom points start where the glyph's box starts less
+/// its left side bearing and end an advance further.
+fn readVarGlyph(arena: Allocator, font: *const Font, v: *const variation.Tables, loc: *const variation.Location, old: u16, budget: *u64) SubsetError!VarGlyph {
+    const data = try font.outline(old);
+    var g: VarGlyph = .{};
+    var x_min: i32 = 0; // fontTools' for a glyph without outline bytes
+    var orig: std.ArrayList(i32) = .empty;
+    var ends: std.ArrayList(usize) = .empty;
+    if (data.len > 0) {
+        if (data.len < 10) return error.Malformed;
+        g.contours = try at(i16, data, 0);
+        x_min = try at(i16, data, 2);
+        if (g.contours > 0) {
+            g.kind = .simple;
+            g.simple = try readSimple(arena, data);
+            try orig.appendSlice(arena, g.simple.xy);
+            try ends.appendSlice(arena, g.simple.ends);
+        } else if (g.contours < 0) {
+            g.kind = .composite;
+            g.comps, g.instructions = try readComposite(arena, data);
+            for (g.comps, 0..) |c, k| {
+                // a component placed by its points moves nothing
+                try orig.appendSlice(arena, if (c.flags & flag_args_xy != 0) &c.args else &.{ 0, 0 });
+                try ends.append(arena, k);
+            }
+        }
+    }
+    const n = orig.items.len / 2;
+    try variation.spend(budget, n + 4);
+    const left = x_min - font.leftSideBearing(old);
+    try orig.appendSlice(arena, &.{ left, 0, left + font.advance(old), 0, 0, 0, 0, 0 });
+    try ends.appendSlice(arena, &.{ n, n + 1, n + 2, n + 3 });
+    const acc = try arena.alloc(f64, orig.items.len);
+    @memset(acc, 0);
+    if (v.gvar) |*gv| if (try variation.Store.ofGlyph(try gv.glyph(old))) |store|
+        try variation.apply(arena, store, gv.shared, v.axis_count, loc, .{ .point_count = n + 4, .width = 2, .orig = orig.items, .ends = ends.items }, acc, budget);
+    const pts = try arena.alloc(f64, orig.items.len);
+    for (pts, orig.items, acc) |*p, o, d| p.* = @as(f64, @floatFromInt(o)) + d;
+    g.pts = pts[0 .. n * 2];
+    g.left = pts[n * 2];
+    g.right = pts[n * 2 + 2];
+    return g;
+}
+
+/// The boxes of the glyphs of a variable font's instance, as fontTools
+/// computes them from the unrounded points.
+const VarBoxes = struct {
+    glyphs: []VarGlyph,
+    all: *const GlyphSet,
+    arena: Allocator,
+    budget: *u64,
+
+    fn box(cx: *VarBoxes, i: usize, depth: usize) SubsetError![4]i64 {
+        const g = &cx.glyphs[i];
+        if (g.box) |b| return b;
+        if (depth > max_component_depth) return error.Malformed;
+        const b: [4]i64 = switch (g.kind) {
+            .empty => @splat(0),
+            .simple => try intBounds(g.pts),
+            .composite => try cx.compositeBox(i, depth),
+        };
+        g.box = b;
+        return b;
+    }
+
+    /// fontTools' `tryRecalcBoundsComposite` (components only moved, by
+    /// whole units: their boxes moved, empty ones left out), else the box of
+    /// every point drawn.
+    fn compositeBox(cx: *VarBoxes, i: usize, depth: usize) SubsetError![4]i64 {
+        const g = &cx.glyphs[i];
+        const moved_only = for (g.comps, 0..) |c, k| {
+            if (c.flags & flag_args_xy == 0 or c.transform.len > 0) break false;
+            if (@floor(g.pts[k * 2]) != g.pts[k * 2] or @floor(g.pts[k * 2 + 1]) != g.pts[k * 2 + 1]) break false;
+        } else true;
+        if (moved_only) {
+            var b: ?[4]i64 = null;
+            for (g.comps, 0..) |c, k| {
+                const cb = try cx.box(cx.all.get(c.glyph).?, depth + 1);
+                if (cb[0] == cb[2] and cb[1] == cb[3]) continue;
+                const x: i64 = @intFromFloat(g.pts[k * 2]);
+                const y: i64 = @intFromFloat(g.pts[k * 2 + 1]);
+                const m: [4]i64 = .{ cb[0] + x, cb[1] + y, cb[2] + x, cb[3] + y };
+                b = if (b) |o| .{ @min(o[0], m[0]), @min(o[1], m[1]), @max(o[2], m[2]), @max(o[3], m[3]) } else m;
+            }
+            return b orelse @splat(0);
+        }
+        var pts: std.ArrayList(f64) = .empty;
+        try cx.flatten(i, depth, &pts);
+        return intBounds(pts.items);
+    }
+
+    /// fontTools' `getCoordinates` with rounding: the points of a glyph
+    /// with its components drawn in, a simple glyph's points rounded before
+    /// they are moved, transformed, and placed by offset or by points.
+    fn flatten(cx: *VarBoxes, i: usize, depth: usize, out: *std.ArrayList(f64)) SubsetError!void {
+        if (depth > max_component_depth) return error.Malformed;
+        const g = &cx.glyphs[i];
+        switch (g.kind) {
+            .empty => {},
+            .simple => {
+                try variation.spend(cx.budget, g.pts.len / 2);
+                try out.ensureUnusedCapacity(cx.arena, g.pts.len);
+                for (g.pts) |p| out.appendAssumeCapacity(variation.otRound(p));
+            },
+            .composite => {
+                const base = out.items.len;
+                for (g.comps, 0..) |c, k| {
+                    const child_at = out.items.len;
+                    try cx.flatten(cx.all.get(c.glyph).?, depth + 1, out);
+                    const child = out.items[child_at..];
+                    const m = matrixOf(c);
+                    if (c.flags & flag_args_xy == 0) {
+                        if (m) |t| transform(child, t);
+                        const first: usize = @intCast(c.args[0]);
+                        const second: usize = @intCast(c.args[1]);
+                        if (base + first * 2 + 1 >= child_at or second * 2 + 1 >= child.len) return error.Malformed;
+                        translate(child, out.items[base + first * 2] - child[second * 2], out.items[base + first * 2 + 1] - child[second * 2 + 1]);
+                    } else {
+                        const x = g.pts[k * 2];
+                        const y = g.pts[k * 2 + 1];
+                        if (m) |t| {
+                            // the offset scaled too only when the flag asks (fontTools' default)
+                            if (c.flags & flag_scaled_offset != 0) {
+                                translate(child, x, y);
+                                transform(child, t);
+                            } else {
+                                transform(child, t);
+                                translate(child, x, y);
+                            }
+                        } else translate(child, x, y);
+                    }
+                }
+            },
+        }
+    }
+
+    fn matrixOf(c: Comp) ?[4]f64 {
+        const t = c.transform;
+        const f = struct {
+            fn f(d: []const u8, off: usize) f64 {
+                return @as(f64, @floatFromInt(std.mem.readInt(i16, d[off..][0..2], .big))) / 16384;
+            }
+        }.f;
+        if (c.flags & flag_scale != 0) return .{ f(t, 0), 0, 0, f(t, 0) };
+        if (c.flags & flag_two_scales != 0) return .{ f(t, 0), 0, 0, f(t, 2) };
+        if (c.flags & flag_matrix != 0) return .{ f(t, 0), f(t, 2), f(t, 4), f(t, 6) };
+        return null;
+    }
+
+    fn transform(pts: []f64, t: [4]f64) void {
+        var k: usize = 0;
+        while (k < pts.len) : (k += 2) {
+            const x = pts[k];
+            const y = pts[k + 1];
+            pts[k] = x * t[0] + y * t[2];
+            pts[k + 1] = x * t[1] + y * t[3];
+        }
+    }
+
+    fn translate(pts: []f64, x: f64, y: f64) void {
+        var k: usize = 0;
+        while (k < pts.len) : (k += 2) {
+            pts[k] += x;
+            pts[k + 1] += y;
+        }
+    }
+};
+
+/// The box of x, y pairs, each side rounded (fontTools' `calcIntBounds`);
+/// 0, 0, 0, 0 for none.
+fn intBounds(pts: []const f64) SubsetError![4]i64 {
+    if (pts.len == 0) return @splat(0);
+    var b: [4]f64 = .{ pts[0], pts[1], pts[0], pts[1] };
+    var k: usize = 2;
+    while (k < pts.len) : (k += 2) {
+        b[0] = @min(b[0], pts[k]);
+        b[1] = @min(b[1], pts[k + 1]);
+        b[2] = @max(b[2], pts[k]);
+        b[3] = @max(b[3], pts[k + 1]);
+    }
+    var out: [4]i64 = undefined;
+    for (&out, b) |*o, v| o.* = try variation.roundInt(v);
+    return out;
+}
+
+fn int16(v: i64) SubsetError!i16 {
+    return std.math.cast(i16, v) orelse error.Malformed;
+}
+
+/// The outlines of `all` (which grows by the components of composites) at
+/// `loc`: each glyph's points moved and rounded, its box, advance and left
+/// side bearing as fontTools' instancer and its writer give them (the
+/// overlap flag set on each glyph's first point or component, as fontTools'
+/// default `KEEP_AND_SET_FLAGS`).
+fn instanceGlyf(gpa: Allocator, arena: Allocator, font: *const Font, all: *GlyphSet, loc: *const variation.Location, hinting: bool, glyf: *std.ArrayList(u8)) SubsetError!Instanced {
+    _ = try addComponents(gpa, font, all);
+    const v = &font.variation.?;
+    const order = all.order.items;
+    // the points worked on: what the bytes read could ask for, and room for any real font
+    var budget: u64 = (1 << 24) + 64 * (@as(u64, font.glyf.len) + if (v.gvar) |g| g.data.len else 0);
+    const glyphs = try arena.alloc(VarGlyph, order.len);
+    for (glyphs, order) |*g, old| g.* = try readVarGlyph(arena, font, v, loc, old, &budget);
+    var boxes: VarBoxes = .{ .glyphs = glyphs, .all = all, .arena = arena, .budget = &budget };
+    const out: Instanced = .{
+        .ends = try arena.alloc(u32, order.len + 1),
+        .metrics = try arena.alloc(Metric, order.len),
+        .box = undefined,
+        .hhea = undefined,
+    };
+    out.ends[0] = 0;
+    var head: ?[4]i64 = null;
+    var advance_max: u16 = 0;
+    var sides: ?[3]i64 = null; // min left and right side bearing, max extent
+    for (glyphs, out.metrics, out.ends[1..], 0..) |*g, *m, *end, i| {
+        const b = try boxes.box(i, 0);
+        const advance = try variation.roundInt(g.right - g.left);
+        m.* = .{
+            .advance = std.math.cast(u16, @max(advance, 0)) orelse return error.Malformed,
+            .lsb = try int16(try variation.roundInt(@as(f64, @floatFromInt(b[0])) - g.left)),
+        };
+        advance_max = @max(advance_max, m.advance);
+        if (g.kind != .empty) {
+            head = if (head) |h| .{ @min(h[0], b[0]), @min(h[1], b[1]), @max(h[2], b[2]), @max(h[3], b[3]) } else b;
+            const width = b[2] - b[0];
+            const s: [3]i64 = .{ m.lsb, @as(i64, m.advance) - m.lsb - width, m.lsb + width };
+            sides = if (sides) |o| .{ @min(o[0], s[0]), @min(o[1], s[1]), @max(o[2], s[2]) } else s;
+        }
+        try writeVarGlyph(gpa, glyf, g, b, all, hinting);
+        if (glyf.items.len % 2 != 0) try glyf.append(gpa, 0);
+        end.* = std.math.cast(u32, glyf.items.len) orelse return error.Malformed;
+    }
+    var result = out;
+    const h = head orelse @as([4]i64, @splat(0));
+    for (&result.box, h) |*o, x| o.* = try int16(x);
+    const s = sides orelse @as([3]i64, @splat(0));
+    result.hhea = .{ advance_max, @bitCast(try int16(s[0])), @bitCast(try int16(s[1])), @bitCast(try int16(s[2])) };
+    return result;
+}
+
+/// A glyph at the location, written as fontTools writes it: a simple
+/// glyph's points rounded and packed anew, a composite's offsets rounded
+/// (in words when they no longer fit a byte), instructions kept with
+/// `hinting`.
+fn writeVarGlyph(gpa: Allocator, out: *std.ArrayList(u8), g: *const VarGlyph, b: [4]i64, set: *const GlyphSet, hinting: bool) SubsetError!void {
+    if (g.kind == .empty) return;
+    var head: [10]u8 = undefined;
+    put(i16, &head, 0, if (g.kind == .composite) -1 else g.contours);
+    for (0..4) |k| put(i16, &head, 2 + k * 2, try int16(b[k]));
+    try out.appendSlice(gpa, &head);
+    if (g.kind == .composite) {
+        for (g.comps, 0..) |c, k| {
+            var flags = c.flags & ~flag_args_are_words;
+            if (k == 0) flags |= flag_overlap_compound;
+            if (!hinting) flags &= ~flag_instructions;
+            var args: [2]i64 = .{ c.args[0], c.args[1] };
+            const words = if (c.flags & flag_args_xy != 0) blk: {
+                args = .{ try variation.roundInt(g.pts[k * 2]), try variation.roundInt(g.pts[k * 2 + 1]) };
+                break :blk !(args[0] >= -128 and args[0] <= 127 and args[1] >= -128 and args[1] <= 127);
+            } else c.flags & flag_args_are_words != 0;
+            if (words) flags |= flag_args_are_words;
+            var rec: [8]u8 = undefined;
+            put(u16, &rec, 0, flags);
+            put(u16, &rec, 2, set.get(c.glyph).?);
+            if (words) {
+                for (args, 0..) |a, j| put(u16, &rec, 4 + j * 2, if (c.flags & flag_args_xy != 0) @bitCast(try int16(a)) else @intCast(a));
+                try out.appendSlice(gpa, &rec);
+            } else {
+                rec[4] = @truncate(@as(u64, @bitCast(args[0])));
+                rec[5] = @truncate(@as(u64, @bitCast(args[1])));
+                try out.appendSlice(gpa, rec[0..6]);
+            }
+            try out.appendSlice(gpa, c.transform);
+        }
+        if (hinting and g.instructions.len > 0) {
+            var len: [2]u8 = undefined;
+            put(u16, &len, 0, @intCast(g.instructions.len));
+            try out.appendSlice(gpa, &len);
+            try out.appendSlice(gpa, g.instructions);
+        }
+        return;
+    }
+    const s = g.simple;
+    try out.appendSlice(gpa, s.ends_bytes);
+    const ins = if (hinting) s.instructions else &.{};
+    var len: [2]u8 = undefined;
+    put(u16, &len, 0, @intCast(ins.len));
+    try out.appendSlice(gpa, &len);
+    try out.appendSlice(gpa, ins);
+    const n = s.flags.len;
+    var flags: std.ArrayList(u8) = .empty;
+    defer flags.deinit(gpa);
+    var coords: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&coords) |*c| c.deinit(gpa);
+    try flags.ensureTotalCapacity(gpa, n);
+    var prev: [2]i64 = .{ 0, 0 };
+    for (0..n) |k| {
+        // on curve, overlap and cubic as the source has them; overlap on the first point
+        var f: u8 = (s.flags[k] & 0xc1) | @as(u8, if (k == 0) 0x40 else 0);
+        for (0..2) |axis| {
+            const c = try int16(try variation.roundInt(g.pts[k * 2 + axis]));
+            const d = @as(i64, c) - prev[axis];
+            prev[axis] = c;
+            const short: u8 = if (axis == 0) 0x02 else 0x04;
+            const same: u8 = if (axis == 0) 0x10 else 0x20;
+            if (d == 0) {
+                f |= same;
+            } else if (d >= -255 and d <= 255) {
+                f |= short | @as(u8, if (d > 0) same else 0);
+                try coords[axis].append(gpa, @intCast(@abs(d)));
+            } else {
+                var w: [2]u8 = undefined;
+                put(i16, &w, 0, try int16(d));
+                try coords[axis].appendSlice(gpa, &w);
+            }
+        }
+        flags.appendAssumeCapacity(f);
+    }
+    // runs of one flag, repeated
+    var k: usize = 0;
+    while (k < n) {
+        const f = flags.items[k];
+        var run: usize = 1;
+        while (k + run < n and run < 256 and flags.items[k + run] == f) run += 1;
+        if (run > 1) try out.appendSlice(gpa, &.{ f | 0x08, @intCast(run - 1) }) else try out.append(gpa, f);
+        k += run;
+    }
+    try out.appendSlice(gpa, coords[0].items);
+    try out.appendSlice(gpa, coords[1].items);
+}
+
+/// `cvt ` at the location (`cvar`); the source's when it has no `cvar`.
+fn instanceCvt(arena: Allocator, font: *const Font, loc: *const variation.Location) SubsetError![]const u8 {
+    const cvt = font.cvt orelse return &.{};
+    const v = &font.variation.?;
+    const cvar = v.cvar orelse return cvt;
+    if (cvt.len % 2 != 0) return error.Malformed;
+    const n = cvt.len / 2;
+    const acc = try arena.alloc(f64, n);
+    @memset(acc, 0);
+    var budget: u64 = (1 << 24) + 64 * @as(u64, cvar.len);
+    try variation.apply(arena, .ofCvar(cvar), null, v.axis_count, loc, .{ .point_count = n, .width = 1 }, acc, &budget);
+    const out = try arena.dupe(u8, cvt);
+    for (acc, 0..) |d, i| if (d != 0) {
+        put(i16, out, i * 2, try int16(@as(i64, try at(i16, cvt, i * 2)) + try variation.roundInt(d)));
+    };
+    return out;
+}
+
+/// `hhea`, `OS/2` and `post` at the location, as fontTools' instancer sets
+/// them: `MVAR`'s deltas (hhea's ascender, descender and line gap follow
+/// OS/2's typographic ones when they were equal), then OS/2's weight and
+/// width classes and post's italic angle from the `wght`, `wdth` and `slnt`
+/// axes (fontTools' `set_default_weight_width_slant`).
+fn instanceMetrics(arena: Allocator, font: *const Font, loc: *const variation.Location, hhea: *[36]u8, os2: ?[]u8, post: ?*[32]u8) SubsetError!void {
+    const v = &font.variation.?;
+    const synced = if (os2) |t| t.len >= 74 and std.mem.eql(u8, t[68..74], hhea[4..10]) else false;
+    if (v.mvar) |*m| {
+        const scratch = try arena.alloc(f64, v.axis_count);
+        for (0..m.count) |i| {
+            const field = variation.mvarField(m.tag(@intCast(i))) orelse continue;
+            const t: []u8 = switch (field.table) {
+                .os2 => os2 orelse continue,
+                .post => post orelse continue,
+                .hhea => hhea,
+            };
+            if (t.len < @as(usize, field.offset) + 2) continue; // an OS/2 too old to have the field
+            const d = try m.delta(@intCast(i), loc, scratch);
+            if (d == 0) continue;
+            if (field.unsigned) {
+                put(u16, t, field.offset, std.math.cast(u16, @as(i64, try at(u16, t, field.offset)) + d) orelse return error.Malformed);
+            } else put(i16, t, field.offset, try int16(@as(i64, try at(i16, t, field.offset)) + d));
+        }
+    }
+    if (synced) @memcpy(hhea[4..10], os2.?[68..74]);
+    for (0..v.axis_count) |a| {
+        const t = v.axis(@intCast(a)).tag;
+        const user = loc.user[a];
+        if (os2) |o| if (o.len >= 8) {
+            if (std.mem.eql(u8, &t, "wght")) put(u16, o, 4, @intFromFloat(variation.otRound(std.math.clamp(user, 1, 1000))));
+            if (std.mem.eql(u8, &t, "wdth")) put(u16, o, 6, @intFromFloat(variation.otRound(widthClass(std.math.clamp(user, 50, 200)))));
+        };
+        if (post) |p| if (std.mem.eql(u8, &t, "slnt")) put(i32, p, 4, @intFromFloat(variation.otRound(std.math.clamp(user, -90, 90) * 65536)));
+    }
+}
+
+/// fontTools' `WDTH_VALUE_TO_OS2_WIDTH_CLASS`, read between its points.
+fn widthClass(w: f64) f64 {
+    const keys = [_]f64{ 50, 62.5, 75, 87.5, 100, 112.5, 125, 150, 200 };
+    for (keys, 0..) |k, i| {
+        if (w == k) return @floatFromInt(i + 1);
+        if (w < k) {
+            const a = keys[i - 1];
+            const va: f64 = @floatFromInt(i);
+            return va + (va + 1 - va) * (w - a) / (k - a);
+        }
+    }
+    unreachable; // clamped to 50..200
 }
 
 /// A font file of `tables`, its directory sorted, its sums right.
@@ -979,6 +1611,7 @@ test {
     _ = @import("cff.zig");
     _ = @import("woff_test.zig");
     _ = @import("layout_test.zig");
+    _ = @import("var.zig");
 }
 
 fn tableOf(data: []const u8, name: *const [4]u8) ![]const u8 {
@@ -1342,9 +1975,15 @@ test "what is not a TrueType font is refused by name" {
     try testing.expectError(error.MissingTable, Font.parse("\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 0));
     const bytes = try gpa.dupe(u8, fixture);
     defer gpa.free(bytes);
+    // a table named fvar that is not one; CFF outlines with fvar are not pinned
     const name_rec = std.mem.find(u8, bytes, "name").?;
     bytes[name_rec..][0..4].* = "fvar".*;
-    try testing.expectError(error.VariableFont, Font.parse(bytes, 0));
+    try testing.expectError(error.Malformed, Font.parse(bytes, 0));
+    const cff_bytes = try gpa.dupe(u8, fixture_cff);
+    defer gpa.free(cff_bytes);
+    const cff_name = std.mem.find(u8, cff_bytes, "name").?;
+    cff_bytes[cff_name..][0..4].* = "fvar".*;
+    try testing.expectError(error.VariableFont, Font.parse(cff_bytes, 0));
     for (0..fixture.len) |n| if (Font.parse(fixture[0..n], 0)) |_| return error.TruncatedFontParsed else |_| {};
 }
 
@@ -1801,4 +2440,579 @@ test "out of memory frees everything: CFF and the web font" {
     };
     for ([_][]const u8{ fixture_cff, fixture_cid, fixture }) |bytes|
         try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{bytes});
+}
+
+// ── variable fonts ──────────────────────────────────────────────────────────
+
+const fixture_var = @embedFile("testdata/fixture_var.ttf");
+
+/// Every glyph of `f`, in its order.
+fn wholeSet(f: *const Font) !GlyphSet {
+    var set: GlyphSet = try .init(testing.allocator);
+    errdefer set.deinit(testing.allocator);
+    for (1..f.glyph_count) |g| _ = try set.add(testing.allocator, @intCast(g));
+    return set;
+}
+
+/// What `tools/make_var_fixture.py` writes of an instance, read from ours.
+fn describeInstance(arena: Allocator, got: []const u8, w: *std.Io.Writer) !void {
+    const s: Font = try .parse(got, 0);
+    for (0..s.glyph_count) |i| {
+        const gid: u16 = @intCast(i);
+        const data = try s.outline(gid);
+        var box: [4]i16 = @splat(0);
+        if (data.len > 0) for (&box, 0..) |*b, k| {
+            b.* = try at(i16, data, 2 + k * 2);
+        };
+        try w.print("glyph {d} {d} {d} {d} {d} {d} {d} ", .{ gid, s.advance(gid), s.leftSideBearing(gid), box[0], box[1], box[2], box[3] });
+        if (data.len == 0) {
+            try w.writeAll("\n");
+            continue;
+        }
+        if (try at(i16, data, 0) < 0) {
+            const comps, _ = try readComposite(arena, data);
+            for (comps, 0..) |c, k| try w.print("{s}{c}{d}:{d},{d}", .{ if (k == 0) "" else " ", @as(u8, if (c.flags & flag_args_xy != 0) 'c' else 'a'), c.glyph, c.args[0], c.args[1] });
+        } else {
+            const sg = try readSimple(arena, data);
+            for (0..sg.flags.len) |k| try w.print("{s}{d},{d}", .{ if (k == 0) "" else " ", sg.xy[k * 2], sg.xy[k * 2 + 1] });
+        }
+        try w.writeAll("\n");
+    }
+    const cvt = try tableOf(got, "cvt ");
+    try w.writeAll("cvt");
+    for (0..cvt.len / 2) |k| try w.print(" {d}", .{try at(i16, cvt, k * 2)});
+    const h = try tableOf(got, "hhea");
+    try w.print("\nhhea {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        try at(i16, h, 4),  try at(i16, h, 6),  try at(i16, h, 8),  try at(u16, h, 10), try at(i16, h, 12),
+        try at(i16, h, 14), try at(i16, h, 16), try at(i16, h, 18), try at(i16, h, 20), try at(i16, h, 22),
+    });
+    const o = try tableOf(got, "OS/2");
+    try w.print("os2 {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        try at(u16, o, 4),  try at(u16, o, 6),  try at(i16, o, 68), try at(i16, o, 70), try at(i16, o, 72), try at(u16, o, 74),
+        try at(u16, o, 76), try at(i16, o, 86), try at(i16, o, 88), try at(i16, o, 26), try at(i16, o, 28),
+    });
+    const p = try tableOf(got, "post");
+    try w.print("post {d} {d} {d}\n", .{ try at(i32, p, 4), try at(i16, p, 8), try at(i16, p, 10) });
+    const hd = try tableOf(got, "head");
+    try w.print("head {d} {d} {d} {d}\n", .{ try at(i16, hd, 36), try at(i16, hd, 38), try at(i16, hd, 40), try at(i16, hd, 42) });
+}
+
+/// The axes of a goldens' `location` line.
+fn axesOf(line: []const u8, buf: []AxisValue) ![]AxisValue {
+    var it = std.mem.tokenizeScalar(u8, line["location".len..], ' ');
+    var n: usize = 0;
+    while (it.next()) |t| : (n += 1) {
+        const eq = std.mem.findScalar(u8, t, '=').?;
+        buf[n] = .{ .tag = t[0..4].*, .value = try std.fmt.parseFloat(f64, t[eq + 1 ..]) };
+    }
+    return buf[0..n];
+}
+
+test "instances are fontTools' at every location of the goldens" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture_var, 0);
+    try testing.expectEqual(2, f.axisCount());
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var blocks = std.mem.splitSequence(u8, @embedFile("testdata/var_goldens.txt"), "location");
+    _ = blocks.next();
+    var n: usize = 0;
+    while (blocks.next()) |rest| : (n += 1) {
+        const block = rest[0 .. rest.len - 1]; // up to the next "location"
+        const first_end = std.mem.findScalar(u8, rest, '\n').?;
+        var buf: [4]AxisValue = undefined;
+        const axes = try axesOf(try std.mem.concat(arena_state.allocator(), u8, &.{ "location", rest[0..first_end] }), &buf);
+        const got = try subset(gpa, &f, &set, .{ .cmap = true, .axes = axes });
+        defer gpa.free(got);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try describeInstance(arena_state.allocator(), got, &out.writer);
+        var want_lines = std.mem.splitScalar(u8, block[first_end + 1 ..], '\n');
+        var got_lines = std.mem.splitScalar(u8, out.written(), '\n');
+        while (want_lines.next()) |want| {
+            if (want.len == 0) continue;
+            const line = got_lines.next() orelse return error.MissingLine;
+            testing.expectEqualStrings(want, line) catch |e| {
+                std.debug.print("at location{s}\n", .{rest[0..first_end]});
+                return e;
+            };
+        }
+        // the variation tables are not written
+        for ([_]*const [4]u8{ "fvar", "gvar", "avar", "cvar", "HVAR", "MVAR", "STAT" }) |t| try testing.expectError(error.MissingTable, tableOf(got, t));
+        try testing.expectEqual(null, (try Font.parse(got, 0)).variation);
+    }
+    try testing.expectEqual(13, n);
+}
+
+test "the default instance has the default outlines, re-encoded" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const got = try subset(gpa, &f, &set, .{});
+    defer gpa.free(got);
+    const s: Font = try .parse(got, 0);
+    for (0..f.glyph_count) |i| {
+        const g: u16 = @intCast(i);
+        try testing.expectEqual(f.advance(g), s.advance(g));
+        try testing.expectEqual(f.leftSideBearing(g), s.leftSideBearing(g));
+        const a = try f.outline(g);
+        const b = try s.outline(g);
+        if (a.len == 0) {
+            try testing.expectEqual(0, b.len);
+            continue;
+        }
+        try testing.expectEqualSlices(u8, a[2..10], b[2..10]); // the box
+        if (try at(i16, a, 0) > 0) {
+            const x = try readSimple(arena, a);
+            const y = try readSimple(arena, b);
+            try testing.expectEqualSlices(i32, x.xy, y.xy);
+            try testing.expectEqualSlices(u8, x.ends_bytes, y.ends_bytes);
+            try testing.expectEqualSlices(u8, x.instructions, y.instructions);
+            for (x.flags, y.flags, 0..) |p, q, k| try testing.expectEqual(p & 1 | @as(u8, if (k == 0) 0x40 else 0), q & 0x41);
+        } else {
+            const x, _ = try readComposite(arena, a);
+            const y, _ = try readComposite(arena, b);
+            for (x, y, 0..) |p, q, k| {
+                try testing.expectEqual(p.args, q.args);
+                try testing.expectEqual(p.glyph, q.glyph);
+                try testing.expectEqualSlices(u8, p.transform, q.transform);
+                try testing.expectEqual(k == 0, q.flags & flag_overlap_compound != 0);
+            }
+        }
+    }
+    try testing.expectEqualSlices(u8, f.cvt.?, try tableOf(got, "cvt "));
+}
+
+test "axes and named instances" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture_var, 0);
+    const wght = f.axis(0).?;
+    try testing.expectEqualStrings("wght", &wght.tag);
+    try testing.expectEqual(Axis{ .tag = "wght".*, .min = 100, .default = 400, .max = 900, .name_id = wght.name_id, .hidden = false }, wght);
+    try testing.expectEqual(@as(f64, 125), f.axis(1).?.max);
+    try testing.expectEqual(null, f.axis(2));
+    try testing.expectEqual(4, f.namedInstanceCount());
+    var buf: [2]AxisValue = undefined;
+    try testing.expectEqual(null, f.namedInstance(4, &buf));
+    try testing.expectEqual(null, f.namedInstance(0, buf[0..1]));
+    const bold = f.namedInstance(3, &buf).?;
+    try testing.expectEqual(@as(f64, 700), bold.axes[0].value);
+    try testing.expectEqual(@as(f64, 75), bold.axes[1].value);
+    try testing.expect(bold.postscript_name_id != null);
+    var ps: [63]u8 = undefined;
+    try testing.expect((try findName(f.name_table.?, bold.postscript_name_id.?, &ps)) != null);
+    // the named instance's axes are the location written
+    var set = try setOf(&f, &.{ 'A', 0xc1 });
+    defer set.deinit(gpa);
+    const by_name = try subset(gpa, &f, &set, .{ .axes = bold.axes });
+    defer gpa.free(by_name);
+    const by_hand = try subset(gpa, &f, &set, .{ .axes = &.{ .{ .tag = "wdth".*, .value = 75 }, .{ .tag = "wght".*, .value = 700 } } });
+    defer gpa.free(by_hand);
+    try testing.expectEqualSlices(u8, by_hand, by_name);
+    // a static font has none of them
+    const s: Font = try .parse(fixture, 0);
+    try testing.expectEqual(0, s.axisCount());
+    try testing.expectEqual(null, s.axis(0));
+    try testing.expectEqual(0, s.namedInstanceCount());
+    try testing.expectEqual(null, s.namedInstance(0, &buf));
+}
+
+test "axes the font does not have, twice, or not a number are refused; values out of range are clamped" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f, &.{'A'});
+    defer set.deinit(gpa);
+    for ([_][]const AxisValue{
+        &.{.{ .tag = "slnt".*, .value = 0 }},
+        &.{ .{ .tag = "wght".*, .value = 500 }, .{ .tag = "wght".*, .value = 500 } },
+        &.{.{ .tag = "wght".*, .value = std.math.nan(f64) }},
+    }) |axes| try testing.expectError(error.InvalidAxis, subset(gpa, &f, &set, .{ .axes = axes }));
+    const s: Font = try .parse(fixture, 0);
+    var s_set = try setOf(&s, &.{'A'});
+    defer s_set.deinit(gpa);
+    try testing.expectError(error.InvalidAxis, subset(gpa, &s, &s_set, .{ .axes = &.{.{ .tag = "wght".*, .value = 400 }} }));
+    // infinities are clamped like any value past the end
+    const inf = try subset(gpa, &f, &set, .{ .axes = &.{.{ .tag = "wght".*, .value = std.math.inf(f64) }} });
+    defer gpa.free(inf);
+    const max = try subset(gpa, &f, &set, .{ .axes = &.{.{ .tag = "wght".*, .value = 900 }} });
+    defer gpa.free(max);
+    try testing.expectEqualSlices(u8, max, inf);
+}
+
+test "an instance without hinting, packed, and subset again" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f, &.{ 0xc5, 'A', 0x1d00, ' ' });
+    defer set.deinit(gpa);
+    const axes: []const AxisValue = &.{ .{ .tag = "wght".*, .value = 650 }, .{ .tag = "wdth".*, .value = 110 } };
+    const hinted = try subset(gpa, &f, &set, .{ .axes = axes });
+    defer gpa.free(hinted);
+    const plain = try subset(gpa, &f, &set, .{ .axes = axes, .hinting = false });
+    defer gpa.free(plain);
+    try testing.expectError(error.MissingTable, tableOf(plain, "cvt "));
+    const h: Font = try .parse(hinted, 0);
+    const p: Font = try .parse(plain, 0);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    for (0..h.glyph_count) |i| {
+        const a = try h.outline(@intCast(i));
+        const b = try p.outline(@intCast(i));
+        try testing.expectEqual(h.advance(@intCast(i)), p.advance(@intCast(i)));
+        if (a.len == 0 or try at(i16, a, 0) < 0) continue;
+        const x = try readSimple(arena_state.allocator(), a);
+        const y = try readSimple(arena_state.allocator(), b);
+        try testing.expectEqualSlices(i32, x.xy, y.xy);
+        try testing.expectEqual(0, y.instructions.len);
+    }
+    // a static font again: its subset of all of it is the same file
+    for ([_]bool{ false, true }) |web| {
+        const once = try subset(gpa, &f, &set, .{ .axes = axes, .cmap = web });
+        defer gpa.free(once);
+        const s: Font = try .parse(once, 0);
+        var all = try wholeSet(&s);
+        defer all.deinit(gpa);
+        const twice = try subset(gpa, &s, &all, .{ .cmap = web });
+        defer gpa.free(twice);
+        try testing.expectEqualSlices(u8, once, twice);
+    }
+    for ([_]Options.Flavor{ .woff, .woff2 }) |flavor| gpa.free(try subset(gpa, &f, &set, .{ .axes = axes, .flavor = flavor }));
+}
+
+/// The variable fixture with `bytes` written at `off` of table `name`.
+fn patchVar(name: *const [4]u8, off: usize, bytes: []const u8) ![]u8 {
+    const out = try testing.allocator.dupe(u8, fixture_var);
+    const t = try tableOf(fixture_var, name);
+    @memcpy(out[@intFromPtr(t.ptr) - @intFromPtr(fixture_var.ptr) + off ..][0..bytes.len], bytes);
+    return out;
+}
+
+test "damaged variation tables are refused" {
+    const gpa = testing.allocator;
+    const Case = struct { []const u8, usize, []const u8, anyerror };
+    for ([_]Case{
+        .{ "fvar", 0, &.{ 0, 2 }, error.Malformed }, // version
+        .{ "fvar", 10, &.{ 0, 19 }, error.Malformed }, // axis record size
+        .{ "fvar", 14, &.{ 0, 11 }, error.Malformed }, // instance record size
+        .{ "fvar", 12, &.{ 0x10, 0 }, error.Malformed }, // instances past the end
+        .{ "fvar", 16 + 8, &.{ 0x7f, 0, 0, 0 }, error.Malformed }, // default above the maximum
+        .{ "fvar", 16 + 20, "wght", error.Malformed }, // two axes of one tag
+        .{ "gvar", 0, &.{ 0, 2 }, error.Malformed },
+        .{ "gvar", 4, &.{ 0, 3 }, error.Malformed }, // axes other than fvar's
+        .{ "gvar", 12, &.{ 0, 10 }, error.Malformed }, // more glyphs than the font
+        .{ "gvar", 8, &.{ 0xff, 0, 0, 0 }, error.Malformed }, // shared tuples past the end
+        .{ "avar", 0, &.{ 0, 3 }, error.Malformed },
+        .{ "avar", 6, &.{ 0, 1 }, error.Malformed }, // axes other than fvar's
+        .{ "avar", 8, &.{ 0x7f, 0 }, error.Malformed }, // pairs past the end
+        .{ "cvar", 0, &.{ 0, 2 }, error.Malformed },
+        .{ "MVAR", 0, &.{ 0, 2 }, error.Malformed },
+        .{ "MVAR", 6, &.{ 0, 7 }, error.Malformed }, // record size
+        .{ "MVAR", 8, &.{ 0x10, 0 }, error.Malformed }, // records past the end
+        .{ "MVAR", 10, &.{ 0, 0 }, error.Malformed }, // records without a store
+    }) |c| {
+        const bytes = try patchVar(c[0][0..4], c[1], c[2]);
+        defer gpa.free(bytes);
+        testing.expectError(c[3], Font.parse(bytes, 0)) catch |e| {
+            std.debug.print("{s} at {d}\n", .{ c[0], c[1] });
+            return e;
+        };
+    }
+    // a store damaged where only subsetting reads it
+    const f_ok: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f_ok, &.{'A'});
+    defer set.deinit(gpa);
+    const axes: []const AxisValue = &.{.{ .tag = "wght".*, .value = 900 }};
+    const mvar = try tableOf(fixture_var, "MVAR");
+    var idx: [4]u8 = undefined;
+    put(u16, &idx, 0, 0);
+    put(u16, &idx, 2, 99); // an item VarData 0 does not have
+    const bad_item = try patchVar("MVAR", 12 + 4, &idx);
+    defer gpa.free(bad_item);
+    try testing.expectError(error.Malformed, subset(gpa, &(try Font.parse(bad_item, 0)), &set, .{ .axes = axes }));
+    // an unknown tag's item is never looked up
+    const zzzz = std.mem.find(u8, mvar, "zzzz").?;
+    put(u16, &idx, 2, 99);
+    const unknown = try patchVar("MVAR", zzzz + 4, &idx);
+    defer gpa.free(unknown);
+    gpa.free(try subset(gpa, &(try Font.parse(unknown, 0)), &set, .{ .axes = axes }));
+    // every truncation of the font is refused or read, never a crash
+    for (0..fixture_var.len) |n| if (Font.parse(fixture_var[0..n], 0)) |_| return error.TruncatedFontParsed else |_| {};
+}
+
+test "a glyph's variation data damaged" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture_var, 0);
+    const a = f.glyph('A').?;
+    const data = try f.variation.?.gvar.?.glyph(a);
+    const at_data = @intFromPtr(data.ptr) - @intFromPtr(fixture_var.ptr);
+    var set = try setOf(&f, &.{'A'});
+    defer set.deinit(gpa);
+    const axes: []const AxisValue = &.{.{ .tag = "wght".*, .value = 900 }};
+    // every byte of A's tuples changed, every truncation of them: refused or made, never a crash
+    const bytes = try gpa.dupe(u8, fixture_var);
+    defer gpa.free(bytes);
+    var made: usize = 0;
+    for (0..data.len) |i| for ([_]u8{ 0x00, 0x7f, 0x80, 0xff }) |v| {
+        @memcpy(bytes, fixture_var);
+        bytes[at_data + i] = v;
+        const g: Font = try .parse(bytes, 0);
+        if (subset(gpa, &g, &set, .{ .axes = axes })) |out| {
+            gpa.free(out);
+            made += 1;
+        } else |e| try testing.expectEqual(error.Malformed, e);
+    };
+    try testing.expect(made > 0);
+    // a glyph's data shorter than a header has no variations
+    var g: Font = try .parse(fixture_var, 0);
+    var v = g.variation.?;
+    var store_gv = v.gvar.?;
+    store_gv.glyph_count = a; // A past gvar's glyphs: no variations
+    v.gvar = store_gv;
+    g.variation = v;
+    const moved = try subset(gpa, &g, &set, .{ .axes = axes });
+    defer gpa.free(moved);
+    const still = try subset(gpa, &g, &set, .{});
+    defer gpa.free(still);
+    try testing.expectEqualSlices(u8, try tableOf(still, "glyf"), try tableOf(moved, "glyf"));
+}
+
+test "out of memory frees everything: an instance" {
+    const Run = struct {
+        fn run(gpa: Allocator) !void {
+            const f: Font = try .parse(fixture_var, 0);
+            var set: GlyphSet = try .init(gpa);
+            defer set.deinit(gpa);
+            for ([_]u21{ 0xc5, 0x1d00, 'B' }) |cp| _ = try set.add(gpa, f.glyph(cp).?);
+            gpa.free(try subset(gpa, &f, &set, .{ .cmap = true, .axes = &.{.{ .tag = "wght".*, .value = 650 }} }));
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
+}
+
+test "a simple glyph's points: end points that go back, runs past the points, repeated flags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // two contours ending at points 3 and 1
+    try testing.expectError(error.Malformed, readSimple(arena, &.{ 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0x31, 0x31 }));
+    // one point, its flag repeated once more
+    try testing.expectError(error.Malformed, readSimple(arena, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x39, 1 }));
+    // three points from one flag repeated twice, their coordinates in words
+    const s = try readSimple(arena, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0x09, 2, 0, 1, 0, 2, 0xff, 0xff, 0, 4, 0, 5, 0, 6 });
+    try testing.expectEqualSlices(i32, &.{ 1, 4, 3, 9, 2, 15 }, s.xy);
+}
+
+test "a composite's components: signed offsets, transforms cut short, both offset flags, instructions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A at -300, 128 in words, the acute at -128, 127 in bytes with instructions
+    const data = [_]u8{ 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x23, 0, 2, 0xfe, 0xd4, 0x00, 0x80, 0x01, 0x02, 0, 3, 0x80, 0x7f, 0, 2, 0xb0, 1 };
+    const comps, const ins = try readComposite(arena, &data);
+    try testing.expectEqual(2, comps.len);
+    try testing.expectEqual([2]i32{ -300, 128 }, comps[0].args);
+    try testing.expectEqual([2]i32{ -128, 127 }, comps[1].args);
+    try testing.expectEqualSlices(u8, &.{ 0xb0, 1 }, ins);
+    // instructions one byte short
+    try testing.expectError(error.Malformed, readComposite(arena, data[0 .. data.len - 1]));
+    // a scale without its bytes
+    try testing.expectError(error.Malformed, readComposite(arena, &.{ 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x0a, 0, 2, 0, 0 }));
+    // an offset both scaled and unscaled
+    try testing.expectError(error.Malformed, readComposite(arena, &.{ 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x0a, 0, 2, 0, 0, 0x40, 0 }));
+}
+
+test "glyphs written at a location: flags, short and long steps, runs, component offsets, instructions" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var no_ends: [0]usize = .{};
+    // the flags' high bits kept, a step of 256 in a word, of 255 in a byte, none as "same"
+    const four: VarGlyph = .{ .kind = .simple, .contours = 1, .simple = .{
+        .ends_bytes = &.{ 0, 3 },
+        .ends = &no_ends,
+        .instructions = &.{},
+        .flags = &.{ 0x01, 0x81, 0x01, 0x01 },
+        .xy = &.{},
+    }, .pts = &.{ 0, 0, 256, 0, 256, 0, 1, 255 } };
+    try writeVarGlyph(gpa, &out, &four, .{ 0, 0, 256, 255 }, &set, true);
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0, 0, 0, 1, 0, 0, 255, 0, 3, 0, 0, 0x71, 0xa1, 0x31, 0x27, 0x01, 0x00, 0xff, 0xff }, out.items);
+    // 258 points that do not move: a run of 256 at most
+    const many_flags = try arena.alloc(u8, 258);
+    @memset(many_flags, 0x01);
+    const many_pts = try arena.alloc(f64, 258 * 2);
+    @memset(many_pts, 0);
+    const many: VarGlyph = .{ .kind = .simple, .contours = 1, .simple = .{
+        .ends_bytes = &.{ 1, 1 },
+        .ends = &no_ends,
+        .instructions = &.{},
+        .flags = many_flags,
+        .xy = &.{},
+    }, .pts = many_pts };
+    out.clearRetainingCapacity();
+    try writeVarGlyph(gpa, &out, &many, @splat(0), &set, true);
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0x71, 0x39, 255, 0x31 }, out.items);
+    const back = try readSimple(arena, out.items);
+    try testing.expectEqual(258, back.flags.len);
+    for (back.xy) |c| try testing.expectEqual(0, c);
+    // offsets that fit a byte and that do not, points in bytes, the instructions with hinting only
+    const comps = [_]Comp{
+        .{ .flags = flag_args_xy | flag_more, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{} },
+        .{ .flags = flag_args_xy | flag_more, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} },
+        .{ .flags = flag_instructions, .glyph = 4, .args = .{ 1, 0 }, .transform = &.{} },
+    };
+    const comp: VarGlyph = .{ .kind = .composite, .contours = -1, .comps = &comps, .instructions = &.{ 0xb0, 1 }, .pts = &.{ -128, 127, 0, 128, 0, 0 } };
+    const head = [_]u8{ 0xff, 0xff, 0, 1, 0, 2, 0, 3, 0, 4 };
+    const recs = [_]u8{ 0x04, 0x22, 0, 2, 0x80, 0x7f, 0x00, 0x23, 0, 3, 0, 0, 0, 128 };
+    out.clearRetainingCapacity();
+    try writeVarGlyph(gpa, &out, &comp, .{ 1, 2, 3, 4 }, &set, true);
+    try testing.expectEqualSlices(u8, &(head ++ recs ++ [_]u8{ 0x01, 0x00, 0, 4, 1, 0, 0, 2, 0xb0, 1 }), out.items);
+    out.clearRetainingCapacity();
+    try writeVarGlyph(gpa, &out, &comp, .{ 1, 2, 3, 4 }, &set, false);
+    try testing.expectEqualSlices(u8, &(head ++ recs ++ [_]u8{ 0x00, 0x00, 0, 4, 1, 0 }), out.items);
+    try testing.expectError(error.Malformed, int16(40000));
+    try testing.expectEqual(-32768, try int16(-32768));
+}
+
+/// The variable fixture's glyphs at its default location, for `VarBoxes`
+/// (`set` the whole font, so a glyph's index is its id).
+fn varBoxesOf(arena: Allocator, f: *const Font, set: *const GlyphSet, budget: *u64) !VarBoxes {
+    const v = &f.variation.?;
+    const loc = try v.location(arena, &.{});
+    const glyphs = try arena.alloc(VarGlyph, set.order.items.len);
+    for (glyphs, set.order.items) |*g, old| g.* = try readVarGlyph(arena, f, v, &loc, old, budget);
+    return .{ .glyphs = glyphs, .all = set, .arena = arena, .budget = budget };
+}
+
+test "boxes of composites: offsets not whole, empty components, transforms, depth and budget" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    var budget: u64 = 1 << 20;
+    var boxes = try varBoxesOf(arena, &f, &set, &budget);
+    // glyph 1 is the empty space, 2 is A (20,0 .. 580,700, its point 1 at 300,700),
+    // 3 the acute (100,600 .. 260,760), 4 the ring (its point 0 at 0,0, 0,-60 .. 120,60)
+    const a: Comp = .{ .flags = flag_args_xy, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{} };
+    const Case = struct { []const Comp, []const f64, [4]i64 };
+    for ([_]Case{
+        // an offset not whole: every point drawn, then rounded
+        .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, 150.6, 10.6 }, .{ 20, 0, 580, 771 } },
+        // x alone not whole, the acute past A's right side
+        .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 3, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, 450.6, 10 }, .{ 20, 0, 711, 770 } },
+        // an empty component moved far is left out
+        .{ &.{ a, .{ .flags = flag_args_xy, .glyph = 1, .args = .{ 0, 0 }, .transform = &.{} } }, &.{ 0, 0, -500, -500 }, .{ 20, 0, 580, 700 } },
+        // the ring halved, then its point 0 on A's point 1
+        .{ &.{ a, .{ .flags = flag_scale, .glyph = 4, .args = .{ 1, 0 }, .transform = &.{ 0x20, 0 } } }, &.{ 0, 0, 0, 0 }, .{ 20, 0, 580, 730 } },
+        // y halved by the second of two scales
+        .{ &.{.{ .flags = flag_args_xy | flag_two_scales, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{ 0x40, 0, 0x20, 0 } }}, &.{ 0, 0 }, .{ 20, 0, 580, 350 } },
+        // a matrix: y gains half of x
+        .{ &.{.{ .flags = flag_args_xy | flag_matrix, .glyph = 2, .args = .{ 0, 0 }, .transform = &.{ 0x40, 0, 0x20, 0, 0, 0, 0x40, 0 } }}, &.{ 0, 0 }, .{ 20, 10, 580, 850 } },
+    }) |c| {
+        boxes.glyphs[5] = .{ .kind = .composite, .contours = -1, .comps = c[0], .pts = c[1] };
+        try testing.expectEqual(c[2], try boxes.box(5, 0));
+    }
+    // deeper than any font: refused (B, glyph 8, not yet boxed)
+    var pts: std.ArrayList(f64) = .empty;
+    try testing.expectError(error.Malformed, boxes.box(8, max_component_depth + 1));
+    try testing.expectError(error.Malformed, boxes.flatten(8, max_component_depth + 1, &pts));
+    // drawing B's seven points spends seven steps
+    const before = budget;
+    try boxes.flatten(8, 0, &pts);
+    try testing.expectEqual(before - 7, budget);
+    try testing.expectEqual(14, pts.items.len);
+}
+
+test "a glyph's points spend the budget; outlines too short, cvt of an odd length" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var v = f.variation.?;
+    v.gvar = null;
+    const loc = try v.location(arena, &.{});
+    // A's seven points and four phantom points, no variation data
+    var budget: u64 = 100;
+    _ = try readVarGlyph(arena, &f, &v, &loc, 2, &budget);
+    try testing.expectEqual(100 - 11, budget);
+    // six bytes of outline: shorter than a glyph's header
+    var g = f;
+    g.long_loca = true;
+    g.loca = &.{ 0, 0, 0, 0, 0, 0, 0, 6 };
+    g.glyf = &.{ 0, 0, 0, 0, 0, 0 };
+    try testing.expectError(error.Malformed, readVarGlyph(arena, &g, &v, &loc, 0, &budget));
+    // a cvt of an odd length
+    var c = f;
+    c.cvt = f.cvt.?[0 .. f.cvt.?.len - 1];
+    try testing.expectError(error.Malformed, instanceCvt(arena, &c, &loc));
+}
+
+test "an instance's metrics: an advance below 0, an old OS/2, classes and the angle past their ranges" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f, &.{'A'});
+    defer set.deinit(gpa);
+    // A's advance 5, 20 less at wght 100: none
+    const thin = try patchVar("hmtx", 2 * 4, &.{ 0, 5 });
+    defer gpa.free(thin);
+    const thin_out = try subset(gpa, &(try Font.parse(thin, 0)), &set, .{ .axes = &.{.{ .tag = "wght".*, .value = 100 }} });
+    defer gpa.free(thin_out);
+    try testing.expectEqual(0, (try Font.parse(thin_out, 0)).advance(1));
+    // an OS/2 of version 0 has no x or cap height for MVAR to move
+    const loc = try f.variation.?.location(arena, &.{.{ .tag = "wght".*, .value = 900 }});
+    var hhea = (try tableOf(fixture_var, "hhea"))[0..36].*;
+    var os2 = (try tableOf(fixture_var, "OS/2"))[0..78].*;
+    var post = (try tableOf(fixture_var, "post"))[0..32].*;
+    try instanceMetrics(arena, &f, &loc, &hhea, &os2, &post);
+    try testing.expectEqual(900, try at(u16, &os2, 4));
+    // wght up to 1200 and wdth up to 200: the classes stop at 1000 and 9 (a web font keeps OS/2)
+    const wide = try patchVar("fvar", 16 + 12, &.{ 0x04, 0xb0, 0, 0 });
+    defer gpa.free(wide);
+    const fvar_at = @intFromPtr((try tableOf(fixture_var, "fvar")).ptr) - @intFromPtr(fixture_var.ptr);
+    @memcpy(wide[fvar_at + 36 + 12 ..][0..4], &[_]u8{ 0, 200, 0, 0 });
+    const wide_out = try subset(gpa, &(try Font.parse(wide, 0)), &set, .{ .cmap = true, .axes = &.{ .{ .tag = "wght".*, .value = 1100 }, .{ .tag = "wdth".*, .value = 200 } } });
+    defer gpa.free(wide_out);
+    const wide_os2 = try tableOf(wide_out, "OS/2");
+    try testing.expectEqual(1000, try at(u16, wide_os2, 4));
+    try testing.expectEqual(9, try at(u16, wide_os2, 6));
+    // wdth named slnt: the angle stops at 90 degrees
+    const slanted = try patchVar("fvar", 36, "slnt");
+    defer gpa.free(slanted);
+    const slanted_out = try subset(gpa, &(try Font.parse(slanted, 0)), &set, .{ .cmap = true, .axes = &.{.{ .tag = "slnt".*, .value = 100 }} });
+    defer gpa.free(slanted_out);
+    try testing.expectEqual(90 << 16, try at(i32, try tableOf(slanted_out, "post"), 4));
+}
+
+test "a component placed by a point the glyph does not have" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const f: Font = try .parse(fixture_var, 0);
+    var set = try setOf(&f, &.{0xc5});
+    defer set.deinit(gpa);
+    const aring = try f.outline(6);
+    const comps, _ = try readComposite(arena_state.allocator(), aring);
+    try testing.expectEqual(0, comps[1].flags & flag_args_xy);
+    const first_at = @intFromPtr(aring.ptr) - @intFromPtr(fixture_var.ptr) + 10 + 4 + @as(usize, if (comps[0].flags & flag_args_are_words != 0) 4 else 2) + comps[0].transform.len + 4;
+    const bytes = try gpa.dupe(u8, fixture_var);
+    defer gpa.free(bytes);
+    if (comps[1].flags & flag_args_are_words != 0) put(u16, bytes, first_at, 50) else bytes[first_at] = 50;
+    try testing.expectError(error.Malformed, subset(gpa, &(try Font.parse(bytes, 0)), &set, .{}));
 }

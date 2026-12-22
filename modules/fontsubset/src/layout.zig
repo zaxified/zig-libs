@@ -2282,12 +2282,17 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
                 switch (format) {
                     1, 2 => try w.buf.appendSlice(w.gpa, try bytes(cv, 0, 4)),
                     3 => {
-                        const cb = w.pos();
-                        try w.many(&.{ 3, try at(u16, cv, 2), 0 });
-                        if (try link(cv, 4)) |dev| if (try device(dev, true)) |b| {
+                        // without its device table (a variation index) the
+                        // caret is a plain coordinate, as fontTools'
+                        // instancer writes it: a format 3 with a null
+                        // offset is refused by OTS
+                        const kept = if (try link(cv, 4)) |dev| try device(dev, true) else null;
+                        if (kept) |b| {
+                            const cb = w.pos();
+                            try w.many(&.{ 3, try at(u16, cv, 2), 0 });
                             try w.link(cb + 4, cb);
                             try w.buf.appendSlice(w.gpa, b);
-                        };
+                        } else try w.many(&.{ 1, try at(u16, cv, 2) });
                     },
                     else => return error.Malformed,
                 }
