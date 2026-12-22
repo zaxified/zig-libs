@@ -516,7 +516,7 @@ pub const ForwardOpenReply = struct {
     }
 
     pub fn encode(self: ForwardOpenReply, out: []u8) EncodeError![]u8 {
-        if (self.application_reply.len % 2 != 0) return error.BadPath;
+        if (self.application_reply.len % 2 != 0 or self.application_reply.len / 2 > 255) return error.BadPath;
         const total = fixed_len + self.application_reply.len;
         if (out.len < total) return error.BufferTooSmall;
         std.mem.writeInt(u32, out[0..4], self.o_to_t_connection_id, .little);
@@ -616,7 +616,7 @@ pub const ForwardCloseReply = struct {
     }
 
     pub fn encode(self: ForwardCloseReply, out: []u8) EncodeError![]u8 {
-        if (self.application_reply.len % 2 != 0) return error.BadPath;
+        if (self.application_reply.len % 2 != 0 or self.application_reply.len / 2 > 255) return error.BadPath;
         const total = fixed_len + self.application_reply.len;
         if (out.len < total) return error.BufferTooSmall;
         std.mem.writeInt(u16, out[0..2], self.connection_serial, .little);
@@ -1425,4 +1425,34 @@ test "Forward_Close reply: every field at its own offset, words not octets, limi
     try testing.expectError(error.BadPath, odd.encode(&buf));
     try testing.expectError(error.BufferTooSmall, r.encode(buf[0..13]));
     _ = try r.encode(buf[0..14]);
+}
+
+test "sweep: a Forward_Open / Forward_Close reply with more than 255 words of application reply is an error, not a panic" {
+    var out: [600]u8 = undefined;
+    const big: [512]u8 = @splat(0);
+    const open: ForwardOpenReply = .{
+        .o_to_t_connection_id = 1,
+        .t_to_o_connection_id = 2,
+        .connection_serial = 3,
+        .originator_vendor_id = 4,
+        .originator_serial = 5,
+        .o_to_t_api = 6,
+        .t_to_o_api = 7,
+        .application_reply = big[0..512],
+    };
+    try testing.expectError(error.BadPath, open.encode(&out));
+    var ok = open;
+    ok.application_reply = big[0..510];
+    const wire = try ok.encode(&out);
+    try testing.expectEqual(@as(u8, 255), wire[24]);
+    const close: ForwardCloseReply = .{
+        .connection_serial = 3,
+        .originator_vendor_id = 4,
+        .originator_serial = 5,
+        .application_reply = big[0..512],
+    };
+    try testing.expectError(error.BadPath, close.encode(&out));
+    var ok2 = close;
+    ok2.application_reply = big[0..510];
+    try testing.expectEqual(@as(u8, 255), (try ok2.encode(&out))[8]);
 }

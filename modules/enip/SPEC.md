@@ -6,9 +6,9 @@
 
 **Scope:** mvp — pycomm3 (client) and OpENer 2.3 (adapter) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-15 (1771/1827, 56 eq) · src e14f7229c552ce8d
+**Audit:** review 2026-10-06 · mutation 2026-12-22 (1781/1837, 56 eq) · src b89abbf450137c6a
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ENIP_FUZZ) · ct n/a — industrial protocol, no auth (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ENIP_FUZZ) · ct n/a — industrial protocol, no auth (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: three caller-supplied values that overflowed an @intCast or were silently truncated into a wire field are errors (TooLong, BadPath))
 
 **Performance:** not measured
 
@@ -535,6 +535,10 @@ roughly twenty-five malformed tag paths; and hostile encapsulation messages driv
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 
+- **No-panic sweep 2026-12-22.** Every pub entry point of `encap`, `cpf`, `epath`, `tagpath`, `cip`, `connmgr`, `types`, `adapter`, `client`, `implicit`, `pccc`, `stdobj` and `transport` read against the sweep's list. Hostile wire bytes were already safe (length fields compared with the input, bounded forward-open and path walks, the fuzz harness). Three MEDIUM findings on the encoder side, each a u64 or a byte count written into a narrower wire field: `connmgr.ForwardOpenReply.encode` and `ForwardCloseReply.encode` wrote `application_reply.len / 2` with an `@intCast` to u8 (a safety panic, undefined behaviour in ReleaseFast, above 510 bytes); `epath.Builder.logical` truncated a value above 0xFF in the 8-bit or above 0xFFFF in the 16-bit format silently, so the encoded path named another object; and the network-segment form of `epath.Builder` had the same `@intCast` for a blob over 255 words. All three are errors now (`BadPath`, `TooLong`). Tests named `sweep: ...` in `connmgr.zig` and `epath.zig` fail without the fixes.
+
+- **Delta mutation 2026-12-22:** 10 mutants over the sweep diff (`connmgr.zig` the two reply length checks, `epath.zig` the 8-bit, 16-bit and network-blob checks, each dropped and moved by one): 10 killed. The card carries the cumulative score.
+
 ## Threat model
 
 EtherNet/IP is an **unauthenticated, unencrypted** protocol by design: anyone
@@ -617,8 +621,8 @@ containment, not confidentiality or integrity against an active attacker:
 
 ## Backlog / deferred
 
-
-None.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `types.decodeValue` (`types.zig:193`) ends in `else => unreachable`, safe only while `elementSize` and the switch above it list the same types; a new type added to one and not the other would turn a wire byte into undefined behaviour.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `epath.Iterator.next` `std.debug.assert`s that it advanced (`self.off > start`); an internal invariant, held by every segment decoder returning a positive length.
 
 ## Template Object and user-defined types
 
