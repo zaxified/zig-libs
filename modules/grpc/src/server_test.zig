@@ -2487,3 +2487,19 @@ test "mutBJ: Watch ends with DEADLINE_EXCEEDED when the call's deadline passes w
     try healthStatuses(r, &got);
     try testing.expectEqualSlices(health_mod.ServingStatus, &.{.serving}, got.items);
 }
+
+test "sweep server: a handler that fails with status OK answers UNKNOWN, not a trap" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+
+    try peer.conn.sendPreface(&peer.wire);
+    // `failImpl` takes the status code from `count`: 0 is `.ok`.
+    const req = try encodeReq(gpa, .{ .text = "nope", .count = 0 });
+    defer gpa.free(req);
+    const sid = try startCall(&peer, "/echo.Echo/Fail", &.{req});
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("2", r.header("grpc-status").?);
+}
