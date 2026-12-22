@@ -742,7 +742,7 @@ pub const Compressor = struct {
     ws: Workspace = &.{},
     /// Bytes of `ws` the current frame's layout uses.
     ws_used: usize = 0,
-    /// `workspaceOversizedDuration`.
+    /// `workspaceOversizedDuration`: frames since the workspace was created.
     oversized_duration: u32 = 0,
     /// `zc->initialized`: the window has been set up once.
     initialized: bool = false,
@@ -1278,10 +1278,13 @@ pub const Compressor = struct {
         const dict_too_big = reset.loaded_dict_size > chunk_size_max;
         var index_reset = !comp.initialized or ms_old.src_base + ms_old.src.len > comp.index_too_close or dict_too_big;
 
-        // ZSTD_cwksp_bump_oversized_duration, ZSTD_cwksp_check_wasteful
+        // ZSTD_cwksp_bump_oversized_duration, ZSTD_cwksp_check_wasteful.
+        // libzstd bumps with no additional space (`..._duration(ws, 0)`),
+        // which always counts: the duration is the number of frames since
+        // the workspace was created, not of oversized ones in a row.
         const available = comp.ws.len - comp.ws_used;
         const too_large = available >= l.total * workspace_too_large_factor;
-        if (comp.gpa != null) comp.oversized_duration = if (too_large) comp.oversized_duration + 1 else 0;
+        if (comp.gpa != null) comp.oversized_duration +|= 1;
         const wasteful = too_large and comp.oversized_duration > workspace_too_large_max_duration;
         var fresh_ws = false;
         if (comp.ws.len < l.total or wasteful) {

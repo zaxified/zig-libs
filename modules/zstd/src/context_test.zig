@@ -161,7 +161,86 @@ test "a static workspace of the estimate is enough, a byte less is not, and it i
     }
 }
 
-test "a workspace three times too big is replaced after 128 frames, as libzstd does" {
+test "a static workspace three times too big is never replaced, however many frames" {
+    // `if (!zc->staticSize) ZSTD_cwksp_bump_oversized_duration(ws, 0)`: the
+    // count of a static context stays 0, so nothing is "wasteful"
+    if (!@import("params.zig").all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const src = try input(gpa, "csv-200000-0");
+    defer gpa.free(src);
+    const dst = try gpa.alloc(u8, zstd.compressBound(src.len));
+    defer gpa.free(dst);
+    const opts: zstd.Options = .{ .level = 6, .checksum = true };
+    const size = try zstd.estimateCompressorSize(src.len, opts);
+    const ws = try gpa.alignedAlloc(u8, .fromByteUnits(zstd.workspace_alignment), size);
+    defer gpa.free(ws);
+    var c: zstd.Compressor = .initStatic(ws);
+    _ = try c.compress(dst, src, opts);
+    for (0..140) |i| {
+        const n = try c.compress(dst, src[i * 10 ..][0..2000], opts);
+        if (i % 70 == 0) try expectFresh(gpa, dst[0..n], src[i * 10 ..][0..2000], opts);
+    }
+    try std.testing.expectEqual(size, c.workspaceSize());
+}
+
+test "a workspace that is not too big is kept however many frames it serves" {
+    // ZSTD_cwksp_check_wasteful: old enough AND three times too big; age alone replaces nothing
+    const gpa = std.testing.allocator;
+    const src = try input(gpa, "csv-600000");
+    defer gpa.free(src);
+    const dst = try gpa.alloc(u8, zstd.compressBound(src.len));
+    defer gpa.free(dst);
+    var c: zstd.Compressor = .init(gpa);
+    defer c.deinit();
+    for (0..140) |i| {
+        const n = try c.compress(dst, src[i * 100 ..][0..3000], .{ .level = 1 });
+        if (i % 70 == 0) try expectFresh(gpa, dst[0..n], src[i * 100 ..][0..3000], .{ .level = 1 });
+    }
+    try std.testing.expectEqual(@as(u32, 1), c.ctx.n_workspace_allocs);
+}
+
+test "a workspace three times too big is replaced at the first small frame after 128 frames since its creation, as libzstd does" {
+    // libzstd bumps `workspaceOversizedDuration` on every frame
+    // (`ZSTD_cwksp_bump_oversized_duration(ws, 0)`, zstd_compress.c), so a
+    // frame in between that fills the workspace does not restart the count.
+    // Measured with libzstd 1.5.7 (`ZSTD_sizeof_CCtx` after each frame): a
+    // level 12 frame of 600 KB, then level 1 frames of 3 KB: the context
+    // shrinks at the 129th small frame (index 128), the same with a big
+    // frame at index 100 among them.
+    if (!@import("params.zig").all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const src = try input(gpa, "csv-600000");
+    defer gpa.free(src);
+    const dst = try gpa.alloc(u8, zstd.compressBound(src.len));
+    defer gpa.free(dst);
+    for ([_]?usize{ null, 100 }) |big_at| {
+        var c: zstd.Compressor = .init(gpa);
+        defer c.deinit();
+        _ = try c.compress(dst, src, .{ .level = 12 });
+        const big = c.workspaceSize();
+        // the first small frame finds the big one's layout in place (nothing
+        // free); every frame after it counts, whatever it is
+        for (0..128) |i| {
+            if (big_at == i) {
+                _ = try c.compress(dst, src, .{ .level = 12 });
+                continue;
+            }
+            const n = try c.compress(dst, src[i * 100 ..][0..3000], .{ .level = 1 });
+            if (i % 32 == 0) try expectFresh(gpa, dst[0..n], src[i * 100 ..][0..3000], .{ .level = 1 });
+        }
+        try std.testing.expectEqual(big, c.workspaceSize());
+        try std.testing.expectEqual(@as(u32, 1), c.ctx.n_workspace_allocs);
+        const n = try c.compress(dst, src[0..3000], .{ .level = 1 });
+        try expectFresh(gpa, dst[0..n], src[0..3000], .{ .level = 1 });
+        try std.testing.expectEqual(@as(u32, 2), c.ctx.n_workspace_allocs);
+        try std.testing.expect(c.workspaceSize() * 3 <= big);
+    }
+}
+
+test "a replaced workspace starts the count over" {
+    // libzstd 1.5.7, same frames: level 12 of 600 KB, 128 of level 3 of
+    // 100 KB (the context shrinks at the 129th, index 128), then level 1 of
+    // 3 KB: the new workspace is far bigger than they need, and is kept
     if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const src = try input(gpa, "csv-600000");
@@ -171,19 +250,14 @@ test "a workspace three times too big is replaced after 128 frames, as libzstd d
     var c: zstd.Compressor = .init(gpa);
     defer c.deinit();
     _ = try c.compress(dst, src, .{ .level = 12 });
-    const big = c.workspaceSize();
-    // the first small frame finds the big one's layout in place (nothing
-    // free), each one after counts as oversized
-    for (0..129) |i| {
-        const n = try c.compress(dst, src[i * 100 ..][0..3000], .{ .level = 1 });
-        if (i % 32 == 0) try expectFresh(gpa, dst[0..n], src[i * 100 ..][0..3000], .{ .level = 1 });
-    }
-    try std.testing.expectEqual(big, c.workspaceSize());
+    for (0..128) |i| _ = try c.compress(dst, src[i * 100 ..][0..100_000], .{ .level = 3 });
     try std.testing.expectEqual(@as(u32, 1), c.ctx.n_workspace_allocs);
-    const n = try c.compress(dst, src[0..3000], .{ .level = 1 });
-    try expectFresh(gpa, dst[0..n], src[0..3000], .{ .level = 1 });
+    _ = try c.compress(dst, src[128 * 100 ..][0..100_000], .{ .level = 3 });
     try std.testing.expectEqual(@as(u32, 2), c.ctx.n_workspace_allocs);
-    try std.testing.expect(c.workspaceSize() * 3 <= big);
+    const medium = c.workspaceSize();
+    for (0..6) |_| _ = try c.compress(dst, src[0..3000], .{ .level = 1 });
+    try std.testing.expectEqual(@as(u32, 2), c.ctx.n_workspace_allocs);
+    try std.testing.expectEqual(medium, c.workspaceSize());
 }
 
 test "indexing restarts near the index limit, with the same bytes" {
