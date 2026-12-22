@@ -3,12 +3,16 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font.ttf out.pdf [srgb.icc]]
+//!     example [font.ttf out.pdf [srgb.icc [b|u|a [raw]]]]
 //!
 //! Without arguments it draws the parts that need no font and checks them.
 //! `tools/check.py` runs it and asks qpdf and poppler what they see. With a
-//! profile as third argument the file is PDF/A-3b with an invoice's XML
-//! attached (Factur-X's shape); `tools/verapdf_check.py` asks veraPDF.
+//! profile as third argument the file is PDF/A-3 with an invoice's XML
+//! attached (Factur-X's shape); the fourth argument is its level, `b` by
+//! default, `u` (every text maps to Unicode) or `a` (also tagged, and claiming
+//! PDF/UA-1: headings, a table, figures with alternative texts, a link,
+//! artifacts for the decoration; a fifth argument `raw` leaves the contents
+//! uncompressed). `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
 const pdfwrite = @import("pdfwrite");
@@ -35,7 +39,10 @@ pub fn main(init: std.process.Init) !void {
     const icc_path = args.next();
     const icc = if (icc_path) |path| try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20)) else null;
     defer if (icc) |b| gpa.free(b);
-    try invoice(gpa, &w.interface, font, icc);
+    const level: pdfwrite.Conformance = if (args.next()) |l| std.meta.stringToEnum(pdfwrite.Conformance, l) orelse return error.Usage else .b;
+    // a fifth argument, `raw`, leaves the contents uncompressed (for the tools' negative controls)
+    const raw = if (args.next()) |a| std.mem.eql(u8, a, "raw") else false;
+    try invoice(gpa, &w.interface, font, icc, level, raw);
 }
 
 /// What the invoice says, as data for a machine (the caller's business; this is
@@ -98,7 +105,7 @@ const chart_points = [_]pdfwrite.Point{
 /// Catmull-Rom splines (each piece the cubic with control points a sixth of
 /// the neighbours' span out), two gradients, a ring, a rounded rectangle.
 /// `tools/check.py` looks at where the pixels land.
-fn graphics(page: *pdfwrite.Page, label: pdfwrite.TextStyle) !void {
+fn graphics(page: *pdfwrite.Page, label: pdfwrite.TextStyle, on: bool) !void {
     const doc = page.doc;
     // a bar from red through yellow to blue, along x from 50 to 300
     const bar = try doc.addAxialShading(.{ .x0 = 50, .y0 = 0, .x1 = 300, .y1 = 0, .stops = &.{
@@ -106,6 +113,7 @@ fn graphics(page: *pdfwrite.Page, label: pdfwrite.TextStyle) !void {
         .{ .offset = 0.5, .color = .{ .r = 255, .g = 255 } },
         .{ .offset = 1, .color = .{ .b = 255 } },
     } });
+    try open(page, on, .figure, .{ .alt = "A bar fading from red through yellow to blue, and a ball from white to black" });
     try page.fillShading(.{ .x = 50, .y = 200, .w = 250, .h = 30 }, bar);
     // a round one: white in the middle, black from 50 points out
     const ball = try doc.addRadialShading(.{ .x0 = 370, .y0 = 250, .r0 = 0, .x1 = 370, .y1 = 250, .r1 = 50, .stops = &.{
@@ -113,7 +121,9 @@ fn graphics(page: *pdfwrite.Page, label: pdfwrite.TextStyle) !void {
         .{ .offset = 1, .color = .black },
     } });
     try page.fillShading(.{ .x = 320, .y = 200, .w = 100, .h = 100 }, ball);
+    try close(page, on);
 
+    try open(page, on, .figure, .{ .alt = "Line chart of the revenue by quarter: it rises and falls" });
     try page.line(50, 400, 300, 400, .{ .width = 1 });
     var segs: [chart_points.len]pdfwrite.Segment = undefined;
     segs[0] = .{ .move = chart_points[0] };
@@ -129,17 +139,45 @@ fn graphics(page: *pdfwrite.Page, label: pdfwrite.TextStyle) !void {
         } };
     }
     try page.path(&segs, .{ .stroke = .{ .width = 2, .color = .{ .b = 200 } } });
+    try close(page, on);
 
+    try open(page, on, .figure, .{ .alt = "A red ring and a grey rounded box" });
     try page.ellipse(.{ .x = 430, .y = 290, .w = 80, .h = 80 }, .{ .stroke = .{ .width = 3, .color = .{ .r = 200 } } });
     try page.roundedRect(.{ .x = 440, .y = 390, .w = 100, .h = 40 }, 10, .{ .fill = .gray(200) });
+    try close(page, on);
 
+    try open(page, on, .p, .{});
     try page.textRotated(label, 40, 400, 90, "Revenue");
     try page.textRotated(label, 320, 470, 30, "Revenue by quarter");
+    try close(page, on);
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8) !void {
+/// Opens a structure element when the document is tagged.
+fn open(page: *pdfwrite.Page, on: bool, role: pdfwrite.Role, tag: pdfwrite.Tag) !void {
+    if (on) try page.tagOpen(role, tag);
+}
+
+fn close(page: *pdfwrite.Page, on: bool) !void {
+    if (on) try page.tagClose();
+}
+
+/// Decoration that a screen reader skips, when the document is tagged.
+fn decoration(page: *pdfwrite.Page, on: bool, kind: pdfwrite.ArtifactKind) !void {
+    if (on) try page.artifactOpen(kind);
+}
+
+fn decorationEnd(page: *pdfwrite.Page, on: bool) !void {
+    if (on) try page.artifactClose();
+}
+
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool) !void {
+    const on = icc != null and level == .a;
     var doc: pdfwrite.Document = try .init(gpa, w, .{
+        .tagged = on,
+        .compress = !raw,
         .pdfa = if (icc) |profile| .{
+            .conformance = level,
+            .pdfua = on,
             .profile = profile,
             .extension_schemas = facturx_schema,
             .properties = facturx_properties,
@@ -167,9 +205,14 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
         defer page.deinit();
         var title_buf: [64]u8 = undefined;
         const title = try std.mem.print(&title_buf, "Příloha č. {d}", .{n + 1});
+        try open(&page, on, .sect, .{});
         try page.bookmark(0, title, 50);
+        try open(&page, on, .h1, .{});
         try page.text(heading, left, 70, title);
+        try close(&page, on);
+        try open(&page, on, .figure, .{ .alt = "A red bar that fades in from the left" });
         try page.image(picture, .{ .x = right - 160, .y = 50, .w = 160, .h = 20 });
+        try close(&page, on);
 
         const items = [_][2][]const u8{
             .{ "Příliš žluťoučký kůň úpěl ďábelské ódy", "1\u{a0}234,50" },
@@ -177,21 +220,53 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
             .{ "A description far too long for the column it stands in, so it is cut at the column's edge", "0,10" },
         };
         var y: f64 = 110;
+        try open(&page, on, .table, .{});
+        try open(&page, on, .tr, .{});
+        try open(&page, on, .th, .{ .scope = .column });
+        try page.text(body, left + 4, 92, "Popis");
+        try close(&page, on);
+        try open(&page, on, .th, .{ .scope = .column });
+        const amount = "Částka";
+        try page.text(body, right - 4 - try doc.textWidth(body, amount), 92, amount);
+        try close(&page, on);
+        try close(&page, on);
         for (items, 0..) |item, i| {
-            if (i % 2 == 0) try page.fillRect(.{ .x = left, .y = y - 13, .w = right - left, .h = 18 }, .gray(240));
+            if (i % 2 == 0) {
+                try decoration(&page, on, .background);
+                try page.fillRect(.{ .x = left, .y = y - 13, .w = right - left, .h = 18 }, .gray(240));
+                try decorationEnd(&page, on);
+            }
             try page.bookmark(1, item[0], y);
+            try open(&page, on, .tr, .{});
+            try open(&page, on, .td, .{});
             try page.pushClip(.{ .x = left, .y = y - 13, .w = 300, .h = 18 });
             try page.text(body, left + 4, y, item[0]);
             try page.popClip();
+            try close(&page, on);
+            try open(&page, on, .td, .{});
             try page.text(body, right - 4 - try doc.textWidth(body, item[1]), y, item[1]);
+            try close(&page, on);
+            try close(&page, on);
             y += 18;
         }
+        try close(&page, on);
+        try decoration(&page, on, .layout);
         try page.line(left, y, right, y, .{ .width = 1 });
         try page.line(left, y + 4, right, y + 4, .{ .dash = .{ 3, 2 } });
-        try graphics(&page, body);
+        try decorationEnd(&page, on);
+        try graphics(&page, body, on);
         const address = "https://example.org/";
+        try open(&page, on, .p, .{});
+        try open(&page, on, .link, .{ .alt = "The example website" });
         try page.text(.{ .font = font, .size = 8, .color = .{ .b = 200 } }, left, 800, address);
         try page.link(.{ .x = left, .y = 790, .w = 80, .h = 12 }, address);
+        try close(&page, on);
+        try close(&page, on);
+        try close(&page, on); // the Sect
+        try decoration(&page, on, .pagination);
+        var foot_buf: [32]u8 = undefined;
+        try page.text(.{ .font = font, .size = 8 }, right - 40, 825, try std.mem.print(&foot_buf, "Strana {d}", .{n + 1}));
+        try decorationEnd(&page, on);
         try page.end();
     }
     if (icc != null) try doc.attach(.{
