@@ -69,10 +69,10 @@ test "RNS CRT byte-exact KAT vs Python re-derivation" {
     try testing.expectEqual(@as(u128, kat.rns_modulus), basis.modulus());
     for (kat.rns_values, kat.rns_res_p0, kat.rns_res_p1) |v, r0, r1| {
         var res: [2]u64 = undefined;
-        basis.decompose(v, &res);
+        try basis.decompose(v, &res);
         try testing.expectEqual(r0, res[0]);
         try testing.expectEqual(r1, res[1]);
-        try testing.expectEqual(@as(u128, v), basis.reconstruct(&res));
+        try testing.expectEqual(@as(u128, v), try basis.reconstruct(&res));
     }
 }
 
@@ -334,7 +334,7 @@ test "homomorphic MUL+RELIN end-to-end: Dec(relin(Enc(a) ⊗ Enc(b))) == a·b (m
         const ca = inst.encryptForTest(&kp.pk, &a, rnd);
         const cb = inst.encryptForTest(&kp.pk, &b, rnd);
         const want = Pt.mulRef(&a, &b);
-        const prod3 = inst.mul(&ca, &cb); // 3-component
+        const prod3 = try inst.mul(&ca, &cb); // 3-component
         try testing.expectEqual(@as(usize, 3), prod3.numComponents());
         // The tensor+rescale must already be correct BEFORE relin (decrypt
         // handles the c2·s² term) — isolates `mul` from the key-switch.
@@ -367,7 +367,7 @@ test "positive control: corrupted relin key is caught by the mul anchor (key-swi
     const b = Pt.fromCoeffs(PM.t, @as([BM.degree]u64, @splat(5)));
     const ca = inst.encryptForTest(&kp.pk, &a, rnd);
     const cb = inst.encryptForTest(&kp.pk, &b, rnd);
-    const prod2 = inst.relinearize(&inst.mul(&ca, &cb), &rlk);
+    const prod2 = inst.relinearize(&try inst.mul(&ca, &cb), &rlk);
     const got = inst.decrypt(&kp.sk, &prod2);
     const want = Pt.mulRef(&a, &b);
     try testing.expect(!std.mem.eql(u64, &want.coeffs, &got.coeffs));
@@ -476,9 +476,9 @@ fn diffMul(comptime PP: params.Params, iters: usize, seed: u64) !void {
 
         // Both fast paths are called DIRECTLY, regardless of `mul`'s dispatch,
         // so each stays covered at every parameter set.
-        const fast = inst.mulRnsNtt(&x, &y);
-        const behz = inst.mulBehz(&x, &y);
-        const ref = inst.mulExactRef(&x, &y);
+        const fast = try inst.mulRnsNtt(&x, &y);
+        const behz = try inst.mulBehz(&x, &y);
+        const ref = try inst.mulExactRef(&x, &y);
         try testing.expectEqual(ref.len, fast.len);
         try testing.expectEqual(ref.len, behz.len);
         for (0..3) |c| {
@@ -550,7 +550,7 @@ test "instance CRT reconstruct is bit-identical to rns.Basis.reconstruct" {
                 2 => 1,
                 else => rnd.uintLessThan(u64, PP.primes[i]),
             };
-            try testing.expectEqual(basis.reconstruct(&res), inst.reconstruct(&res));
+            try testing.expectEqual(try basis.reconstruct(&res), inst.reconstruct(&res));
         }
     }
 }
@@ -732,7 +732,7 @@ fn secEndToEnd() !void {
     try testing.expectEqualSlices(u64, &a.coeffs, &inst.decrypt(&kp.sk, &ea).coeffs);
 
     const want_ab = Pt.mulRef(&a, &b);
-    const prod3 = inst.mul(&ea, &eb);
+    const prod3 = try inst.mul(&ea, &eb);
     try testing.expectEqual(@as(usize, 3), prod3.numComponents());
     // The tensor+rescale must be right BEFORE relin, isolating `mulBehz`.
     try testing.expectEqualSlices(u64, &want_ab.coeffs, &inst.decrypt(&kp.sk, &prod3).coeffs);
@@ -741,7 +741,7 @@ fn secEndToEnd() !void {
 
     // Depth 2.
     const want_abc = Pt.mulRef(&want_ab, &c);
-    const abc = inst.relinearize(&inst.mul(&ab, &ec), &rlk);
+    const abc = inst.relinearize(&try inst.mul(&ab, &ec), &rlk);
     try testing.expectEqualSlices(u64, &want_abc.coeffs, &inst.decrypt(&kp.sk, &abc).coeffs);
 
     // The budget must fall per level and still be far from exhausted — the
@@ -801,12 +801,12 @@ test "multiply DEPTH: Dec(a·b·c) == a·b·c (mod t) exercises the noise budget
         const ea = inst.encryptForTest(&kp.pk, &a, rnd);
         const eb = inst.encryptForTest(&kp.pk, &b, rnd);
         const ec = inst.encryptForTest(&kp.pk, &c, rnd);
-        const ab = inst.relinearize(&inst.mul(&ea, &eb), &rlk);
+        const ab = inst.relinearize(&try inst.mul(&ea, &eb), &rlk);
         // Budget must still be positive after one multiply…
         const budget_fresh = inst.noiseBudget(&kp.sk, &ea);
         const budget_ab = inst.noiseBudget(&kp.sk, &ab);
         try testing.expect(budget_ab > 0);
-        const abc = inst.relinearize(&inst.mul(&ab, &ec), &rlk);
+        const abc = inst.relinearize(&try inst.mul(&ab, &ec), &rlk);
         // …and each multiply must CONSUME budget (noiseBudget is honest).
         const budget_abc = inst.noiseBudget(&kp.sk, &abc);
         try testing.expect(budget_fresh > budget_ab);
@@ -962,7 +962,7 @@ test "noiseBudget of a 3-component product includes the c2·s² term" {
     const a = Pt.fromCoeffs(PM.t, @splat(PM.t - 1));
     const ca = inst.encryptForTest(&kp.pk, &a, rnd);
     const cb = inst.encryptForTest(&kp.pk, &a, rnd);
-    const prod3 = inst.mul(&ca, &cb);
+    const prod3 = try inst.mul(&ca, &cb);
     const prod2 = inst.relinearize(&prod3, &rlk);
     const b3 = inst.noiseBudget(&kp.sk, &prod3);
     const b2 = inst.noiseBudget(&kp.sk, &prod2);

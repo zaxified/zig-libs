@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-12-06 (349/373, 24 eq) · src c42ab852a194d88f
 
-**Hardening:** fuzz 2026-11-21 (200,000-run budget per harness clean, BFV_FUZZ) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz 2026-11-21 (200,000-run budget per harness clean, BFV_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (component counts and RNS basis shapes are errors, mixed-size add/sub defined; LOW in Backlog)
 
 **Performance:** not measured
 
@@ -333,9 +333,20 @@ paper/spec is not a copyrightable work; no third-party source was ported).
 
 **What the tests actually contain.** NTT/RNS/BFV KAT vectors from independent Python re-derivation (SPEC.md)
 
+## No-panic sweep 2026-12-22
+
+Read: `Params`/`validate`, `Bfv` (`init`, key generation, `encrypt`, `decrypt`, `add`, `sub`, the four multiplies,
+`relinearize`, the plaintext operands, Galois, modulus switching, `noiseBudget`, every codec), `Plaintext`,
+`BatchEncoder`, `ring`, `ntt`, `rns`, `modarith`. The decoders check magic, parameters, lengths, component count,
+Galois element and residue ranges, and ciphertexts of two parameter sets are different types. Fixed: the multiplies and
+`applyGalois` dropped the third component of an unrelinearized product in ReleaseFast; `add`/`sub` could do the same;
+`relinearize` asserted three; `rns.Basis` asserted its slice lengths and overflowed for a prime product past `u128`.
+
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `RnsPoly` asserts its domain tag (coefficient or NTT). Kept: every scheme function returns and every decoder produces coefficient-domain polynomials, so only a caller who transforms a ciphertext's public `components` in place can mix domains.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `modarith`'s primitives trust their preconditions: `Shoup.init` asserts `w < q`, `mulMod`/`powMod`/`invMod` divide by `q = 0`, `addMod` overflows for operands `>= q`, `primitive2NthRoot(0, n)` underflows.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** hand-built values are trusted: a `Ciphertext.len` outside 2..3 indexes past `components`; `Plaintext.fromCoeffs(0, …)` divides by zero; `Params.validate` overflows `2 * n` for `n = 2^63`.
 
 ## Roadmap
 

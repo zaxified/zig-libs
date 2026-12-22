@@ -404,6 +404,10 @@ pub fn Bfv(comptime P: params.Params) type {
 
         /// A BFV ciphertext: 2 components when fresh or relinearised, 3 after
         /// a multiply. `len ∈ {2,3}`.
+        /// A multiply or a rotation was given a ciphertext that does not have
+        /// two components (an unrelinearized product has three).
+        pub const ComponentError = error{BadComponentCount};
+
         pub const Ciphertext = struct {
             components: [3]Ring,
             len: usize,
@@ -585,19 +589,26 @@ pub fn Bfv(comptime P: params.Params) type {
         /// Homomorphic addition `Enc(a) ⊕ Enc(b)` — component-wise ring add.
         /// Pure `R_q` arithmetic, not noise-sensitive, so it is REAL in
         /// Part 1 (though it is only observable once `encrypt`/`decrypt` land).
-        /// Both inputs must have the same component count.
+        /// The inputs may differ in component count (a fresh ciphertext and an
+        /// unrelinearized product); the shorter one's missing components are
+        /// zero and the result has the longer count.
         pub fn add(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) Ciphertext {
-            std.debug.assert(x.len == y.len);
-            var out = x.*;
-            for (0..x.len) |i| out.components[i].addAssign(&y.components[i], &self.primes);
+            var out = widened(x, y.len);
+            for (0..y.len) |i| out.components[i].addAssign(&y.components[i], &self.primes);
             return out;
         }
 
-        /// Homomorphic subtraction, component-wise.
+        /// Homomorphic subtraction, component-wise; component counts as `add`.
         pub fn sub(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) Ciphertext {
-            std.debug.assert(x.len == y.len);
+            var out = widened(x, y.len);
+            for (0..y.len) |i| out.components[i].subAssign(&y.components[i], &self.primes);
+            return out;
+        }
+
+        /// `x` with at least `len` components, the added ones zero.
+        fn widened(x: *const Ciphertext, len: usize) Ciphertext {
             var out = x.*;
-            for (0..x.len) |i| out.components[i].subAssign(&y.components[i], &self.primes);
+            while (out.len < len) : (out.len += 1) out.components[out.len] = Ring.zero(.coeff);
             return out;
         }
 
@@ -1203,7 +1214,7 @@ pub fn Bfv(comptime P: params.Params) type {
         /// tensor+rescale implementations — all three are exact and, by the
         /// differential test, bit-identical; the choice is purely which is
         /// faster at these parameters.
-        pub fn mul(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) Ciphertext {
+        pub fn mul(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) ComponentError!Ciphertext {
             if (comptime @bitSizeOf(TensorI) > behz_min_tensor_bits) return self.mulBehz(x, y);
             return if (comptime N >= ntt_tensor_min_degree)
                 self.mulRnsNtt(x, y)
@@ -1214,9 +1225,9 @@ pub fn Bfv(comptime P: params.Params) type {
         /// Tensor via the auxiliary RNS-NTT basis: `O(num_aux · N log N)`.
         /// Called directly by the differential test at EVERY parameter set, so
         /// it stays covered even where `mul` does not dispatch to it.
-        pub fn mulRnsNtt(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) Ciphertext {
+        pub fn mulRnsNtt(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) ComponentError!Ciphertext {
             var t: [3][N]TensorI = undefined;
-            self.tensorExactLift(x, y, &t);
+            try self.tensorExactLift(x, y, &t);
             return .{ .components = .{
                 self.rescaleTensor(&t[0]),
                 self.rescaleTensor(&t[1]),
@@ -1227,8 +1238,8 @@ pub fn Bfv(comptime P: params.Params) type {
         /// The exact integer tensor, materialised — auxiliary-basis NTT plus
         /// the centered CRT lift. Split out of `mulRnsNtt` so `bench.zig` can
         /// feed the OLD rescale a real tensor without timing the transform.
-        pub fn tensorExactLift(self: *const Self, x: *const Ciphertext, y: *const Ciphertext, out: *[3][N]TensorI) void {
-            std.debug.assert(x.len == 2 and y.len == 2);
+        pub fn tensorExactLift(self: *const Self, x: *const Ciphertext, y: *const Ciphertext, out: *[3][N]TensorI) ComponentError!void {
+            if (x.len != 2 or y.len != 2) return error.BadComponentCount;
             const x0 = self.rawCoeffs(&x.components[0]);
             const x1 = self.rawCoeffs(&x.components[1]);
             const y0 = self.rawCoeffs(&y.components[0]);
@@ -1346,10 +1357,10 @@ pub fn Bfv(comptime P: params.Params) type {
         ///
         /// Bit-identical to `mulExactRef` by construction (see the derivation
         /// above), and asserted so by the differential test.
-        pub fn mulBehz(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) Ciphertext {
+        pub fn mulBehz(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) ComponentError!Ciphertext {
             var tq: [3]Ring = undefined;
             var ta: [3][num_behz][N]u64 = undefined;
-            self.tensorAll(x, y, &tq, &ta);
+            try self.tensorAll(x, y, &tq, &ta);
             var outc: [3]Ring = undefined;
             for (0..3) |c| outc[c] = self.rescaleRns(&tq[c], &ta[c]);
             return .{ .components = outc, .len = 3 };
@@ -1365,8 +1376,8 @@ pub fn Bfv(comptime P: params.Params) type {
             y: *const Ciphertext,
             tq: *[3]Ring,
             ta: *[3][num_behz][N]u64,
-        ) void {
-            std.debug.assert(x.len == 2 and y.len == 2);
+        ) ComponentError!void {
+            if (x.len != 2 or y.len != 2) return error.BadComponentCount;
             const x0 = self.rawCoeffs(&x.components[0]);
             const x1 = self.rawCoeffs(&x.components[1]);
             const y0 = self.rawCoeffs(&y.components[0]);
@@ -1423,8 +1434,8 @@ pub fn Bfv(comptime P: params.Params) type {
         /// The ORIGINAL `O(N²)` exact-integer schoolbook multiply, kept as the
         /// differential ORACLE for `mulRnsNtt`/`mulBehz` — and, below
         /// `ntt_tensor_min_degree`, as the path `mul` actually takes.
-        pub fn mulExactRef(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) Ciphertext {
-            std.debug.assert(x.len == 2 and y.len == 2);
+        pub fn mulExactRef(self: *const Self, x: *const Ciphertext, y: *const Ciphertext) ComponentError!Ciphertext {
+            if (x.len != 2 or y.len != 2) return error.BadComponentCount;
             const x0 = self.centeredCoeffs(&x.components[0]);
             const x1 = self.centeredCoeffs(&x.components[1]);
             const y0 = self.centeredCoeffs(&y.components[0]);
@@ -1453,7 +1464,8 @@ pub fn Bfv(comptime P: params.Params) type {
         /// `‖Σ d_i·e_i‖ ≤ relin_digits·N·(w−1)` — the `c2·s²` term is replaced
         /// by an encryption of the same value under `s`.
         pub fn relinearize(self: *const Self, ct: *const Ciphertext, rlk: *const RelinKey) Ciphertext {
-            std.debug.assert(ct.len == 3);
+            // A two-component ciphertext is already linear in `s`.
+            if (ct.len == 2) return ct.*;
             var c0 = ct.components[0];
             var c1 = ct.components[1];
             self.keySwitchAccumulate(&ct.components[2], &rlk.b, &rlk.a, &c0, &c1);
@@ -1690,8 +1702,8 @@ pub fn Bfv(comptime P: params.Params) type {
         /// is a row rotation (`galoisElement`) or the row swap
         /// (`galois_row_swap`). Adds the same key-switch noise as
         /// `relinearize`.
-        pub fn applyGalois(self: *const Self, ct: *const Ciphertext, gk: *const GaloisKey) Ciphertext {
-            std.debug.assert(ct.len == 2);
+        pub fn applyGalois(self: *const Self, ct: *const Ciphertext, gk: *const GaloisKey) ComponentError!Ciphertext {
+            if (ct.len != 2) return error.BadComponentCount;
             var c0 = self.automorphism(&ct.components[0], gk.g);
             const c1g = self.automorphism(&ct.components[1], gk.g);
             var c1 = Ring.zero(.coeff);
