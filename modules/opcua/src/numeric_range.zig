@@ -60,7 +60,8 @@ pub const Range = struct {
     dims: [max_dims]Dim = undefined,
 
     pub fn slice(r: *const Range) []const Dim {
-        return r.dims[0..r.n];
+        // `n` is a public field: a hand-built value never indexes past `dims`.
+        return r.dims[0..@min(r.n, max_dims)];
     }
 
     /// Build a range from dimensions (the client side). `min > max` or an
@@ -226,6 +227,13 @@ fn isStringLike(comptime tag: anytype) bool {
         std.mem.eql(u8, @tagName(tag), "xml_element");
 }
 
+/// `Range`'s fields are public, so one need not come from `parse` or `init`;
+/// what those two refuse is refused here too.
+fn checkRange(range: *const Range) error{IndexRangeInvalid}!void {
+    if (range.n == 0 or range.n > max_dims) return error.IndexRangeInvalid;
+    for (range.slice()) |d| if (d.min > d.max) return error.IndexRangeInvalid;
+}
+
 fn subBytes(s: ?[]const u8, d: Dim, mode: Mode) error{IndexRangeNoData}![]const u8 {
     const bytes = s orelse return error.IndexRangeNoData;
     if (d.min >= bytes.len) return error.IndexRangeNoData;
@@ -241,6 +249,7 @@ fn subBytes(s: ?[]const u8, d: Dim, mode: Mode) error{IndexRangeNoData}![]const 
 /// (strings, ExtensionObjects, ...) and allocates only the new element slice
 /// (and dimension list) from `arena`.
 pub fn readRange(arena: std.mem.Allocator, v: encoding.Variant, range: *const Range) ApplyError!encoding.Variant {
+    try checkRange(range);
     switch (v) {
         .empty => return error.IndexRangeNoData,
         .scalar => |sc| switch (sc) {
@@ -303,6 +312,7 @@ fn countsAsDims(arena: std.mem.Allocator, sel: *const Selection) std.mem.Allocat
 /// `tmp` and borrows everything else from `stored`/`incoming`: deep-copy it
 /// before keeping it.
 pub fn writeRange(tmp: std.mem.Allocator, stored: encoding.Variant, incoming: encoding.Variant, range: *const Range) WriteError!encoding.Variant {
+    try checkRange(range);
     switch (stored) {
         .empty => return error.IndexRangeInvalid,
         .scalar => |sc| switch (sc) {
@@ -740,4 +750,26 @@ test "parse: the length cap counts bytes, not digits' value" {
     @memset(&buf, '0');
     try expectParse(buf[0..max_text_len], &.{.{ .min = 0, .max = 0 }});
     try testing.expectError(error.IndexRangeInvalid, parse(buf[0 .. max_text_len + 1]));
+}
+
+test "sweep: a hand-built Range with min above max is refused, and an oversized n does not index past the dimensions" {
+    const bad: Range = .{ .n = 1, .dims = @splat(.{ .min = 3, .max = 1 }) };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ints = [_]i32{ 1, 2, 3, 4, 5 };
+    const v: encoding.Variant = .{ .array = .{ .items = .{ .int32 = &ints } } };
+    try testing.expectError(error.IndexRangeInvalid, readRange(arena.allocator(), v, &bad));
+    try testing.expectError(error.IndexRangeInvalid, writeRange(arena.allocator(), v, v, &bad));
+    const s: encoding.Variant = .{ .scalar = .{ .string = "hello" } };
+    try testing.expectError(error.IndexRangeInvalid, readRange(arena.allocator(), s, &bad));
+    try testing.expectError(error.IndexRangeInvalid, writeRange(arena.allocator(), s, s, &bad));
+
+    for ([_]u8{ 0, max_dims + 1 }) |n| {
+        const r: Range = .{ .n = n };
+        try testing.expectError(error.IndexRangeInvalid, readRange(arena.allocator(), v, &r));
+        try testing.expectError(error.IndexRangeInvalid, writeRange(arena.allocator(), v, v, &r));
+    }
+
+    const long: Range = .{ .n = 200, .dims = @splat(.{ .min = 0, .max = 0 }) };
+    try testing.expectEqual(@as(usize, max_dims), long.slice().len);
 }

@@ -475,13 +475,14 @@ pub fn secureEndpointFor(
     server_certificate: []const u8,
     security_level: u8,
 ) services.EndpointDescription {
-    std.debug.assert(mode == .sign or mode == .sign_and_encrypt);
-    std.debug.assert(policy != .none);
+    // A mode or policy that secures nothing yields an endpoint that offers
+    // nothing: `.invalid` matches no OpenSecureChannel.
+    const secures = policy != .none and (mode == .sign or mode == .sign_and_encrypt);
     return .{
         .endpoint_url = endpoint_url,
         .server = app,
         .server_certificate = server_certificate,
-        .security_mode = mode,
+        .security_mode = if (secures) mode else .invalid,
         .security_policy_uri = policy.uri(),
         .user_identity_tokens = if (mode == .sign_and_encrypt)
             &default_user_token_policies
@@ -977,7 +978,7 @@ pub const Server = struct {
         var i: usize = 0;
         while (i < srv.sessions.items.len) {
             const session = srv.sessions.items[i];
-            const elapsed: f64 = @floatFromInt(now_ms - session.last_activity_ms);
+            const elapsed: f64 = @floatFromInt(now_ms -| session.last_activity_ms);
             if (elapsed > session.timeout_ms) {
                 _ = srv.sessions.orderedRemove(i);
                 session.deinit();
@@ -1733,7 +1734,7 @@ pub const Connection = struct {
 
     fn nextSequenceNumber(c: *Connection) u32 {
         // §6.7.2: sequence numbers are per-channel and wrap back to 1.
-        c.send_sequence_number = if (c.send_sequence_number >= std.math.maxInt(u32) - 1024) 1 else c.send_sequence_number + 1;
+        c.send_sequence_number = if (c.send_sequence_number > std.math.maxInt(u32) - 1024) 1 else c.send_sequence_number + 1;
         return c.send_sequence_number;
     }
 
@@ -1797,7 +1798,7 @@ pub const Connection = struct {
         try body.writer.writeInt(u32, request_id, .little);
         try body.writer.writeAll(payload);
 
-        const sealed = try security.symmetricSealChunk(
+        const sealed = security.symmetricSealChunk(
             c.server.allocator,
             message_type.code(),
             @backingInt(chunk_type),
@@ -1805,7 +1806,12 @@ pub const Connection = struct {
             c.sec_mode,
             keys,
             .server_to_client,
-        );
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // As above: the mode is a secured one here and the body has its
+            // headers, so this arm has no path to it.
+            error.InvalidSecureMessage => return error.ResponseTooLarge,
+        };
         defer c.server.allocator.free(sealed);
         std.crypto.secureZero(u8, body.writer.buffered());
         try out.writeAll(sealed);
@@ -2206,6 +2212,22 @@ pub const Connection = struct {
         try c.sendOpenResponse(ctx.out, ctx.request_id, body.writer.buffered());
     }
 
+    /// `std.math.clamp` without its assert: the bounds are configuration, and
+    /// with `lo` above `hi` (or a NaN bound) the result is defined, `hi` winning.
+    fn clampToBand(x: f64, lo: f64, hi: f64) f64 {
+        return @min(@max(x, lo), hi);
+    }
+
+    /// A configured or negotiated interval as a step of the caller's clock:
+    /// NaN and negative values give 0, huge and infinite ones a bound that
+    /// still fits, so no interval can trap the conversion.
+    fn msToStep(ms: f64) i64 {
+        const bound = 1_000_000_000_000_000;
+        if (!(ms >= 0)) return 0;
+        if (ms >= bound) return bound;
+        return @intFromFloat(ms);
+    }
+
     fn clampLifetime(requested: u32) u32 {
         if (requested == 0) return 600_000;
         return std.math.clamp(requested, 60_000, 3_600_000);
@@ -2278,7 +2300,7 @@ pub const Connection = struct {
         const timeout = if (!(requested > 0))
             ctx.srv.config.max_session_timeout_ms
         else
-            std.math.clamp(requested, ctx.srv.config.min_session_timeout_ms, ctx.srv.config.max_session_timeout_ms);
+            clampToBand(requested, ctx.srv.config.min_session_timeout_ms, ctx.srv.config.max_session_timeout_ms);
 
         // §5.6.2 on a secured channel: the ClientCertificate the session is
         // created with must be the certificate that opened the channel.
@@ -2301,28 +2323,33 @@ pub const Connection = struct {
             }
             session_certificate = try ctx.srv.allocator.dupe(u8, presented);
         }
-        errdefer if (session_certificate) |cert| ctx.srv.allocator.free(cert);
-
-        const session = try ctx.srv.allocator.create(Session);
-        errdefer ctx.srv.allocator.destroy(session);
-        const name = try ctx.srv.allocator.dupe(u8, request.session_name orelse "");
-        errdefer ctx.srv.allocator.free(name);
-        session.* = .{
-            .allocator = ctx.srv.allocator,
-            .numeric_id = ctx.srv.next_session_id,
-            .auth_token = undefined,
-            .server_nonce = undefined,
-            .session_name = name,
-            .channel_id = c.channel_id,
-            .timeout_ms = timeout,
-            .last_activity_ms = ctx.now_ms,
-            .client_certificate = session_certificate,
+        // The session table owns everything once `append` succeeded; the
+        // `errdefer`s end with the block, so a failure further down (an answer
+        // that does not fit, an output write) frees nothing the table holds.
+        const session = session: {
+            errdefer if (session_certificate) |cert| ctx.srv.allocator.free(cert);
+            const session = try ctx.srv.allocator.create(Session);
+            errdefer ctx.srv.allocator.destroy(session);
+            const name = try ctx.srv.allocator.dupe(u8, request.session_name orelse "");
+            errdefer ctx.srv.allocator.free(name);
+            session.* = .{
+                .allocator = ctx.srv.allocator,
+                .numeric_id = ctx.srv.next_session_id,
+                .auth_token = undefined,
+                .server_nonce = undefined,
+                .session_name = name,
+                .channel_id = c.channel_id,
+                .timeout_ms = timeout,
+                .last_activity_ms = ctx.now_ms,
+                .client_certificate = session_certificate,
+            };
+            ctx.srv.random.bytes(&session.auth_token);
+            ctx.srv.random.bytes(&session.server_nonce);
+            ctx.srv.next_session_id +%= 1;
+            if (ctx.srv.next_session_id == 0) ctx.srv.next_session_id = 1;
+            try ctx.srv.sessions.append(ctx.srv.allocator, session);
+            break :session session;
         };
-        ctx.srv.random.bytes(&session.auth_token);
-        ctx.srv.random.bytes(&session.server_nonce);
-        ctx.srv.next_session_id +%= 1;
-        if (ctx.srv.next_session_id == 0) ctx.srv.next_session_id = 1;
-        try ctx.srv.sessions.append(ctx.srv.allocator, session);
 
         // §5.6.2.2 `ServerSignature`: the policy's asymmetric signature
         // (RSA-PKCS1v1.5/SHA-256, RSA-PSS/SHA-256 for Aes256_Sha256_RsaPss) over
@@ -2818,7 +2845,7 @@ pub const Connection = struct {
             var cp: ContinuationPoint = .{
                 .handle = handle,
                 .node_id = try nodestore.dupNodeId(ctx.srv.allocator, filter.node_id),
-                .reference_type_id = undefined,
+                .reference_type_id = services.null_node_id,
                 .browse_direction = filter.browse_direction,
                 .include_subtypes = filter.include_subtypes,
                 .node_class_mask = filter.node_class_mask,
@@ -2828,9 +2855,11 @@ pub const Connection = struct {
             };
             errdefer cp.deinit(ctx.srv.allocator);
             cp.reference_type_id = try nodestore.dupNodeId(ctx.srv.allocator, filter.reference_type_id);
-            try session.continuation_points.append(ctx.srv.allocator, cp);
+            // Everything that can fail comes before the append, which takes
+            // ownership of the two NodeId copies.
             const bytes = try ctx.arena.alloc(u8, 4);
             std.mem.writeInt(u32, bytes[0..4], handle, .little);
+            try session.continuation_points.append(ctx.srv.allocator, cp);
             continuation = bytes;
         }
 
@@ -3179,24 +3208,28 @@ pub const Connection = struct {
         const keep_alive = reviseKeepAlive(request.requested_max_keep_alive_count);
         const lifetime = reviseLifetime(&ctx.srv.config, request.requested_lifetime_count, keep_alive);
 
-        const sub = try ctx.srv.allocator.create(Subscription);
-        errdefer ctx.srv.allocator.destroy(sub);
-        sub.* = .{
-            .id = ctx.srv.next_subscription_id,
-            .publishing_interval_ms = interval,
-            .max_keep_alive_count = keep_alive,
-            .lifetime_count = lifetime,
-            .max_notifications_per_publish = if (request.max_notifications_per_publish == 0)
-                ctx.srv.config.max_notifications_per_publish
-            else
-                @min(request.max_notifications_per_publish, ctx.srv.config.max_notifications_per_publish),
-            .publishing_enabled = request.publishing_enabled,
-            .priority = request.priority,
-            .next_publish_ms = ctx.now_ms + @as(i64, @intFromFloat(interval)),
+        // As in CreateSession: the `errdefer` ends where the session takes over.
+        const sub = sub: {
+            const sub = try ctx.srv.allocator.create(Subscription);
+            errdefer ctx.srv.allocator.destroy(sub);
+            sub.* = .{
+                .id = ctx.srv.next_subscription_id,
+                .publishing_interval_ms = interval,
+                .max_keep_alive_count = keep_alive,
+                .lifetime_count = lifetime,
+                .max_notifications_per_publish = if (request.max_notifications_per_publish == 0)
+                    ctx.srv.config.max_notifications_per_publish
+                else
+                    @min(request.max_notifications_per_publish, ctx.srv.config.max_notifications_per_publish),
+                .publishing_enabled = request.publishing_enabled,
+                .priority = request.priority,
+                .next_publish_ms = ctx.now_ms +| msToStep(interval),
+            };
+            ctx.srv.next_subscription_id +%= 1;
+            if (ctx.srv.next_subscription_id == 0) ctx.srv.next_subscription_id = 1;
+            try session.subscriptions.append(ctx.srv.allocator, sub);
+            break :sub sub;
         };
-        ctx.srv.next_subscription_id +%= 1;
-        if (ctx.srv.next_subscription_id == 0) ctx.srv.next_subscription_id = 1;
-        try session.subscriptions.append(ctx.srv.allocator, sub);
 
         try sendResponse(ctx, services.type_id.create_subscription_response, services.CreateSubscriptionResponse, .{
             .response_header = ctx.responseHeader(status.good),
@@ -3209,7 +3242,7 @@ pub const Connection = struct {
 
     fn reviseInterval(cfg: *const Config, requested: f64) f64 {
         if (!(requested > 0)) return cfg.min_publishing_interval_ms; // covers NaN
-        return std.math.clamp(requested, cfg.min_publishing_interval_ms, cfg.max_publishing_interval_ms);
+        return clampToBand(requested, cfg.min_publishing_interval_ms, cfg.max_publishing_interval_ms);
     }
 
     fn reviseKeepAlive(requested: u32) u32 {
@@ -3246,7 +3279,7 @@ pub const Connection = struct {
         else
             @min(request.max_notifications_per_publish, ctx.srv.config.max_notifications_per_publish);
         sub.priority = request.priority;
-        sub.next_publish_ms = ctx.now_ms + @as(i64, @intFromFloat(interval));
+        sub.next_publish_ms = ctx.now_ms +| msToStep(interval);
 
         try sendResponse(ctx, services.type_id.modify_subscription_response, services.ModifySubscriptionResponse, .{
             .response_header = ctx.responseHeader(status.good),
@@ -3412,7 +3445,7 @@ pub const Connection = struct {
             .queue_size = queue_size,
             .discard_oldest = spec.requested_parameters.discard_oldest,
             .timestamps_to_return = ttr,
-            .next_sample_ms = ctx.now_ms + @as(i64, @intFromFloat(sampling)),
+            .next_sample_ms = ctx.now_ms +| msToStep(sampling),
             .range = range,
             .trigger = parsed.trigger,
             .deadband = parsed.deadband,
@@ -3462,7 +3495,7 @@ pub const Connection = struct {
         // come through here, so the bound is a rule rather than two guards.
         if (!(requested >= 0)) return sub.publishing_interval_ms; // covers -1 and NaN
         if (requested == 0) return @max(cfg.min_sampling_interval_ms, sub.publishing_interval_ms);
-        return std.math.clamp(requested, cfg.min_sampling_interval_ms, cfg.max_sampling_interval_ms);
+        return clampToBand(requested, cfg.min_sampling_interval_ms, cfg.max_sampling_interval_ms);
     }
 
     fn handleModifyMonitoredItems(c: *Connection, ctx: *Ctx, d: *encoding.Decoder) HandlerError!void {
@@ -3515,7 +3548,7 @@ pub const Connection = struct {
             item.queue_size = @max(@as(u32, 1), @min(mod.requested_parameters.queue_size, 1000));
             item.discard_oldest = mod.requested_parameters.discard_oldest;
             item.client_handle = mod.requested_parameters.client_handle;
-            item.next_sample_ms = ctx.now_ms + @as(i64, @intFromFloat(sampling));
+            item.next_sample_ms = ctx.now_ms +| msToStep(sampling);
             results[i] = .{
                 .status_code = status.good,
                 .revised_sampling_interval = sampling,
@@ -3689,7 +3722,7 @@ pub const Connection = struct {
 
             var cycles: usize = 0;
             while (now_ms >= sub.next_publish_ms and cycles < max_cycles_per_tick) : (cycles += 1) {
-                sub.next_publish_ms += @intFromFloat(@max(1.0, sub.publishing_interval_ms));
+                sub.next_publish_ms +|= msToStep(@max(1.0, sub.publishing_interval_ms));
                 try sampleDue(c.server, sub, now_ms);
                 if (sub.publishing_enabled and sub.hasReportable()) {
                     sub.pending = .data;
@@ -3709,7 +3742,7 @@ pub const Connection = struct {
             if (cycles == max_cycles_per_tick) {
                 // A very long stall (a suspended driver, a debugger): resync
                 // rather than grinding through thousands of empty cycles.
-                sub.next_publish_ms = now_ms + @as(i64, @intFromFloat(@max(1.0, sub.publishing_interval_ms)));
+                sub.next_publish_ms = now_ms +| msToStep(@max(1.0, sub.publishing_interval_ms));
             }
             // A message that could not go out earlier leaves as soon as a
             // Publish request arrives.
@@ -3736,9 +3769,9 @@ pub const Connection = struct {
         for (sub.monitored_items.items) |*item| {
             if (item.monitoring_mode == .disabled) continue;
             if (now_ms < item.next_sample_ms) continue;
-            const step: i64 = @intFromFloat(@max(1.0, item.sampling_interval_ms));
-            item.next_sample_ms += step;
-            if (item.next_sample_ms <= now_ms) item.next_sample_ms = now_ms + step;
+            const step = msToStep(@max(1.0, item.sampling_interval_ms));
+            item.next_sample_ms +|= step;
+            if (item.next_sample_ms <= now_ms) item.next_sample_ms = now_ms +| step;
 
             const raw = srv.store.readAttribute(item.node_id, item.attribute_id);
             // The narrowed value lives in a scratch arena until it is duplicated below.
@@ -7425,7 +7458,7 @@ test "secure negatives: tampered signature, wrong keys, malformed padding" {
         std.mem.writeInt(u32, raw[20..24], 5, .little);
         @memset(raw[24..][0..24], 0xEE); // PaddingSize = 238, far past the body
         std.crypto.auth.hmac.sha2.HmacSha256.create(raw[raw.len - 32 ..][0..32], raw[0 .. raw.len - 32], &keys.client_signing_key);
-        security.aes256CbcEncrypt(&keys.client_encrypting_key, &keys.client_iv, raw[16..]);
+        try security.aes256CbcEncrypt(&keys.client_encrypting_key, &keys.client_iv, raw[16..]);
         try rig.conn.feed(&raw, &rig.server_out.writer, rig.now_ms);
         try rig.expectTransportError(status.bad_security_checks_failed);
     }
@@ -9702,15 +9735,17 @@ test "secure-conversation gate (None): short bodies, channel 0, a foreign channe
     }
 }
 
-test "send side: the sequence number wraps exactly 1024 below the maximum, and a response may use exactly max_chunk_count chunks" {
+test "send side: the sequence number wraps only past 1024 below the maximum, and a response may use exactly max_chunk_count chunks" {
     var rig: TestRig = undefined;
     try rig.init(testing.allocator, TestRig.defaultConfig());
     defer rig.deinit();
     try rig.handshake();
     const top = std.math.maxInt(u32);
-    rig.conn.send_sequence_number = top - 1025;
-    try testing.expectEqual(@as(u32, top - 1024), rig.conn.nextSequenceNumber());
+    // the receiver's rule: only a number past `top - 1024` may be followed by a
+    // wrap, so `top - 1023` is the last one sent before it
     rig.conn.send_sequence_number = top - 1024;
+    try testing.expectEqual(@as(u32, top - 1023), rig.conn.nextSequenceNumber());
+    rig.conn.send_sequence_number = top - 1023;
     try testing.expectEqual(@as(u32, 1), rig.conn.nextSequenceNumber());
     try testing.expectEqual(@as(u32, 2), rig.conn.nextSequenceNumber());
 
@@ -12439,4 +12474,177 @@ test "DataChangeFilter: absolute deadband, trigger, refusals (OPC 10000-4 §7.22
     try testing.expectEqual(@as(?bool, true), deadbandExceeded(.{ .scalar = .{ .double = 1 } }, .{ .scalar = .{ .double = std.math.nan(f64) } }, 1));
     try testing.expectEqual(@as(?bool, false), deadbandExceeded(.{ .scalar = .{ .uint64 = 10 } }, .{ .scalar = .{ .uint64 = 15 } }, 5));
     try testing.expectEqual(@as(?bool, true), deadbandExceeded(.{ .scalar = .{ .uint64 = 10 } }, .{ .scalar = .{ .uint64 = 16 } }, 5));
+}
+
+// ── no-panic sweep ──────────────────────────────────────────────────────────
+
+const sweep_endpoints: [40]services.EndpointDescription = @splat(noneEndpoint(test_endpoint_url, test_app));
+
+test "sweep: a CreateSession whose answer does not fit the chunk limit leaves no freed session behind" {
+    var rig: TestRig = undefined;
+    var config = TestRig.defaultConfig();
+    config.endpoints = &sweep_endpoints;
+    config.limits.send_buffer_size = 8192;
+    config.limits.max_chunk_count = 1;
+    try rig.init(testing.allocator, config);
+    defer rig.deinit();
+    try rig.handshake();
+    try rig.openChannel();
+    try testing.expectError(error.ServiceFault, rig.createSession());
+    try testing.expectEqual(status.bad_encoding_limits_exceeded, rig.channel.last_service_result);
+    for (rig.srv.sessions.items) |s| try testing.expectEqualStrings("test", s.session_name);
+}
+
+test "sweep: an output writer that fails during CreateSubscription leaves no freed subscription behind" {
+    var rig: TestRig = undefined;
+    try rig.init(testing.allocator, TestRig.defaultConfig());
+    defer rig.deinit();
+    try rig.connect();
+    try rig.channel.sendService(.message, services.type_id.create_subscription_request, services.CreateSubscriptionRequest, .{
+        .request_header = rig.header(rig.authToken()),
+        .requested_publishing_interval = 100,
+        .requested_lifetime_count = 100,
+        .requested_max_keep_alive_count = 10,
+        .max_notifications_per_publish = 0,
+        .publishing_enabled = true,
+        .priority = 0,
+    }, services.encodeCreateSubscriptionRequest);
+    var tiny_buf: [4]u8 = undefined;
+    var tiny: std.Io.Writer = .fixed(&tiny_buf);
+    try testing.expectError(error.WriteFailed, rig.conn.feed(rig.client_out.written(), &tiny, rig.now_ms));
+    for (rig.srv.sessions.items[0].subscriptions.items) |sub| try testing.expectEqual(@as(f64, 100), sub.publishing_interval_ms);
+}
+
+test "sweep: a caller clock at the end of its range does not overflow a deadline" {
+    var rig: TestRig = undefined;
+    try rig.init(testing.allocator, TestRig.defaultConfig());
+    defer rig.deinit();
+    try rig.connect();
+    rig.now_ms = std.math.maxInt(i64) - 1;
+    const sub = try createSubscription(&rig, 100, 10);
+    const items = try rigCreateMonitoredItemSampling(&rig, sub.subscription_id, rig.answer_id, 1, 100);
+    const item_id = items.results.?[0].monitored_item_id;
+    services.freeCreateMonitoredItemsResponse(testing.allocator, items);
+    const modified = try rig.call(.message, services.type_id.modify_subscription_request, services.ModifySubscriptionRequest, .{
+        .request_header = rig.header(rig.authToken()),
+        .subscription_id = sub.subscription_id,
+        .requested_publishing_interval = 500,
+        .requested_lifetime_count = 100,
+        .requested_max_keep_alive_count = 10,
+        .max_notifications_per_publish = 0,
+        .priority = 0,
+    }, services.encodeModifySubscriptionRequest, services.ModifySubscriptionResponse, services.type_id.modify_subscription_response, services.decodeModifySubscriptionResponse, services.result_fns.modify_subscription);
+    services.freeModifySubscriptionResponse(testing.allocator, modified);
+    const changes = [_]services.MonitoredItemModifyRequest{.{
+        .monitored_item_id = item_id,
+        .requested_parameters = .{ .client_handle = 1, .sampling_interval = 200, .filter = services.no_filter, .queue_size = 1, .discard_oldest = true },
+    }};
+    const item_answer = try rig.call(.message, services.type_id.modify_monitored_items_request, services.ModifyMonitoredItemsRequest, .{
+        .request_header = rig.header(rig.authToken()),
+        .subscription_id = sub.subscription_id,
+        .timestamps_to_return = .both,
+        .items_to_modify = &changes,
+    }, services.encodeModifyMonitoredItemsRequest, services.ModifyMonitoredItemsResponse, services.type_id.modify_monitored_items_response, services.decodeModifyMonitoredItemsResponse, modifyMonitoredItemsResult);
+    services.freeModifyMonitoredItemsResponse(testing.allocator, item_answer);
+    rig.srv.sessions.items[0].subscriptions.items[0].next_publish_ms = std.math.maxInt(i64);
+    rig.srv.sessions.items[0].subscriptions.items[0].monitored_items.items[0].next_sample_ms = std.math.maxInt(i64);
+    try rig.tick(std.math.maxInt(i64));
+    // a clock that jumped from before the epoch to the end of its range
+    rig.srv.sessions.items[0].last_activity_ms = -2;
+    try rig.tick(std.math.maxInt(i64));
+    try testing.expectEqual(@as(usize, 0), rig.srv.sessionCount());
+}
+
+test "sweep: publishing, sampling and session bounds a caller configures badly do not trap" {
+    var rig: TestRig = undefined;
+    var config = TestRig.defaultConfig();
+    config.min_publishing_interval_ms = std.math.inf(f64);
+    config.max_publishing_interval_ms = 1;
+    config.min_sampling_interval_ms = std.math.inf(f64);
+    config.max_sampling_interval_ms = 1;
+    config.min_session_timeout_ms = 1e9;
+    config.max_session_timeout_ms = 1e6;
+    try rig.init(testing.allocator, config);
+    defer rig.deinit();
+    try rig.connect();
+    const sub = try createSubscription(&rig, 100, 10);
+    // with the lower bound above the upper one, the upper one wins
+    try testing.expectEqual(@as(f64, 1), sub.revised_publishing_interval);
+    try testing.expectEqual(@as(f64, 1e6), rig.srv.sessions.items[0].timeout_ms);
+    const items = try rigCreateMonitoredItemSampling(&rig, sub.subscription_id, rig.answer_id, 1, 100);
+    services.freeCreateMonitoredItemsResponse(testing.allocator, items);
+    const items2 = try rigCreateMonitoredItemSampling(&rig, sub.subscription_id, rig.answer_id, 2, 0);
+    services.freeCreateMonitoredItemsResponse(testing.allocator, items2);
+    try rig.tick(10);
+}
+
+test "sweep: a NaN or infinite configured interval gives a deadline, not a trap" {
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |bound| {
+        var rig: TestRig = undefined;
+        var config = TestRig.defaultConfig();
+        config.min_publishing_interval_ms = bound;
+        config.max_publishing_interval_ms = std.math.inf(f64);
+        try rig.init(testing.allocator, config);
+        defer rig.deinit();
+        try rig.connect();
+        // 0 asks for the configured minimum
+        const sub = try createSubscription(&rig, 0, 10);
+        try testing.expect(sub.subscription_id != 0);
+        const next = rig.srv.sessions.items[0].subscriptions.items[0].next_publish_ms;
+        try testing.expect(next >= rig.now_ms);
+    }
+}
+
+test "sweep: allocation failures while browsing into a continuation point free nothing twice" {
+    var fail_index: usize = 0;
+    while (fail_index < 40) : (fail_index += 1) {
+        var rig: TestRig = undefined;
+        try rig.init(testing.allocator, TestRig.defaultConfig());
+        defer rig.deinit();
+        try rig.connect();
+        // A string NodeId, used both as the node and as the reference type, so
+        // the continuation point owns two heap copies.
+        const folder: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "sweep" } };
+        try rig.store.addFolder(.{ .node_id = folder, .parent_id = nodestore.n0(nodestore.id.objects_folder), .browse_name = .{ .namespace_index = 1, .name = "sweep" } });
+        for (0..2) |_| try rig.store.addReference(folder, folder, nodestore.n0(nodestore.id.objects_folder));
+        const nodes = [_]services.BrowseDescription{.{
+            .node_id = folder,
+            .browse_direction = .forward,
+            .reference_type_id = folder,
+            .include_subtypes = false,
+            .node_class_mask = 0,
+            .result_mask = nodestore.result_mask.all,
+        }};
+        try rig.channel.sendService(.message, services.type_id.browse_request, services.BrowseRequest, .{
+            .request_header = rig.header(rig.authToken()),
+            .view = .{ .view_id = services.null_node_id, .timestamp = 0, .view_version = 0 },
+            .requested_max_references_per_node = 1,
+            .nodes_to_browse = &nodes,
+        }, services.encodeBrowseRequest);
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        rig.srv.allocator = failing.allocator();
+        defer rig.srv.allocator = testing.allocator;
+        rig.conn.feed(rig.client_out.written(), &rig.server_out.writer, rig.now_ms) catch {};
+    }
+}
+
+test "sweep: the server's sequence number wraps where a receiver accepts it" {
+    var rig: TestRig = undefined;
+    try rig.init(testing.allocator, TestRig.defaultConfig());
+    defer rig.deinit();
+    var prev: u32 = std.math.maxInt(u32) - 1027;
+    rig.conn.send_sequence_number = prev;
+    for (0..8) |_| {
+        const next = rig.conn.nextSequenceNumber();
+        try testing.expect(sequenceFollows(prev, next));
+        prev = next;
+    }
+    try testing.expect(prev < 8);
+}
+
+test "sweep: secureEndpointFor with a policy or mode that secures nothing offers nothing" {
+    const a = secureEndpointFor(.none, test_endpoint_url, test_app, .sign, "cert", 1);
+    const b = secureEndpointFor(.basic256sha256, test_endpoint_url, test_app, .none, "cert", 1);
+    try testing.expectEqual(services.MessageSecurityMode.invalid, a.security_mode);
+    try testing.expectEqual(services.MessageSecurityMode.invalid, b.security_mode);
 }

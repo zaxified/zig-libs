@@ -580,12 +580,16 @@ const DirectionKeys = struct {
     iv: *const [16]u8,
     aes128: bool,
 
+    // Both callers hand over whole blocks: the sealer pads to them, the
+    // opener checks the length first.
     fn encrypt(dk: DirectionKeys, data: []u8) void {
-        if (dk.aes128) aes128CbcEncrypt(dk.encrypting_key[0..16], dk.iv, data) else aes256CbcEncrypt(dk.encrypting_key, dk.iv, data);
+        const r = if (dk.aes128) aes128CbcEncrypt(dk.encrypting_key[0..16], dk.iv, data) else aes256CbcEncrypt(dk.encrypting_key, dk.iv, data);
+        r catch unreachable;
     }
 
     fn decrypt(dk: DirectionKeys, data: []u8) void {
-        if (dk.aes128) aes128CbcDecrypt(dk.encrypting_key[0..16], dk.iv, data) else aes256CbcDecrypt(dk.encrypting_key, dk.iv, data);
+        const r = if (dk.aes128) aes128CbcDecrypt(dk.encrypting_key[0..16], dk.iv, data) else aes256CbcDecrypt(dk.encrypting_key, dk.iv, data);
+        r catch unreachable;
     }
 };
 
@@ -819,7 +823,7 @@ pub fn deriveKeys(client_nonce: []const u8, server_nonce: []const u8, policy: Se
 /// `deriveKeys` with the keys written through `out` only: no copy in a
 /// returned-by-value temporary or a caller's result slot.
 pub fn deriveKeysInto(out: *ChannelKeys, client_nonce: []const u8, server_nonce: []const u8, policy: SecurityPolicy) void {
-    std.debug.assert(policy != .none); // no keys without a policy
+    // #None has no keys; asked anyway, the layout is the 256-bit one.
     // signingKey(32) ‖ encryptingKey(ek) ‖ IV(16), ek = 32 or 16 (AES-128).
     const ek = policy.encryptingKeyLen();
     const keys = out;
@@ -844,14 +848,18 @@ pub fn deriveKeysInto(out: *ChannelKeys, client_nonce: []const u8, server_nonce:
 // std.crypto ships only the raw AES block cipher + AEAD modes — no CBC.
 // Plain CBC per NIST SP 800-38A §6.2: C(i) = E(P(i) ^ C(i-1)), C(0) = IV.
 
+/// A CBC buffer that is not a whole number of AES blocks.
+pub const CbcError = error{InvalidLength};
+
 /// In-place AES-256-CBC encryption. `data.len` must be a multiple of 16
-/// (the caller pads — OPC UA's padding footer, not PKCS#7).
-pub fn aes256CbcEncrypt(key: *const [32]u8, iv: *const [16]u8, data: []u8) void {
-    return burn.run(burn.prim_burn, void, aes256CbcEncryptBody, .{ key, iv, data });
+/// (the caller pads — OPC UA's padding footer, not PKCS#7), else
+/// `error.InvalidLength` and `data` is untouched.
+pub fn aes256CbcEncrypt(key: *const [32]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    return burn.run(burn.prim_burn, CbcError!void, aes256CbcEncryptBody, .{ key, iv, data });
 }
 
-fn aes256CbcEncryptBody(key: *const [32]u8, iv: *const [16]u8, data: []u8) void {
-    std.debug.assert(data.len % aes_block_len == 0);
+fn aes256CbcEncryptBody(key: *const [32]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    if (data.len % aes_block_len != 0) return error.InvalidLength;
     const ctx = Aes256.initEnc(key.*);
     var prev: [aes_block_len]u8 = iv.*;
     var i: usize = 0;
@@ -864,18 +872,18 @@ fn aes256CbcEncryptBody(key: *const [32]u8, iv: *const [16]u8, data: []u8) void 
 }
 
 /// In-place AES-256-CBC decryption (mirror of `aes256CbcEncrypt`).
-pub fn aes256CbcDecrypt(key: *const [32]u8, iv: *const [16]u8, data: []u8) void {
-    return burn.run(burn.prim_burn, void, aes256CbcDecryptBody, .{ key, iv, data });
+pub fn aes256CbcDecrypt(key: *const [32]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    return burn.run(burn.prim_burn, CbcError!void, aes256CbcDecryptBody, .{ key, iv, data });
 }
 
 /// In-place AES-128-CBC encryption (`Aes128_Sha256_RsaOaep`); as
 /// `aes256CbcEncrypt` with a 16-byte key.
-pub fn aes128CbcEncrypt(key: *const [16]u8, iv: *const [16]u8, data: []u8) void {
-    return burn.run(burn.prim_burn, void, aes128CbcEncryptBody, .{ key, iv, data });
+pub fn aes128CbcEncrypt(key: *const [16]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    return burn.run(burn.prim_burn, CbcError!void, aes128CbcEncryptBody, .{ key, iv, data });
 }
 
-fn aes128CbcEncryptBody(key: *const [16]u8, iv: *const [16]u8, data: []u8) void {
-    std.debug.assert(data.len % aes_block_len == 0);
+fn aes128CbcEncryptBody(key: *const [16]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    if (data.len % aes_block_len != 0) return error.InvalidLength;
     const ctx = Aes128.initEnc(key.*);
     var prev: [aes_block_len]u8 = iv.*;
     var i: usize = 0;
@@ -888,12 +896,12 @@ fn aes128CbcEncryptBody(key: *const [16]u8, iv: *const [16]u8, data: []u8) void 
 }
 
 /// In-place AES-128-CBC decryption (mirror of `aes128CbcEncrypt`).
-pub fn aes128CbcDecrypt(key: *const [16]u8, iv: *const [16]u8, data: []u8) void {
-    return burn.run(burn.prim_burn, void, aes128CbcDecryptBody, .{ key, iv, data });
+pub fn aes128CbcDecrypt(key: *const [16]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    return burn.run(burn.prim_burn, CbcError!void, aes128CbcDecryptBody, .{ key, iv, data });
 }
 
-fn aes128CbcDecryptBody(key: *const [16]u8, iv: *const [16]u8, data: []u8) void {
-    std.debug.assert(data.len % aes_block_len == 0);
+fn aes128CbcDecryptBody(key: *const [16]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    if (data.len % aes_block_len != 0) return error.InvalidLength;
     const ctx = Aes128.initDec(key.*);
     var prev: [aes_block_len]u8 = iv.*;
     var i: usize = 0;
@@ -906,8 +914,8 @@ fn aes128CbcDecryptBody(key: *const [16]u8, iv: *const [16]u8, data: []u8) void 
     }
 }
 
-fn aes256CbcDecryptBody(key: *const [32]u8, iv: *const [16]u8, data: []u8) void {
-    std.debug.assert(data.len % aes_block_len == 0);
+fn aes256CbcDecryptBody(key: *const [32]u8, iv: *const [16]u8, data: []u8) CbcError!void {
+    if (data.len % aes_block_len != 0) return error.InvalidLength;
     const ctx = Aes256.initDec(key.*);
     var prev: [aes_block_len]u8 = iv.*;
     var i: usize = 0;
@@ -922,7 +930,9 @@ fn aes256CbcDecryptBody(key: *const [32]u8, iv: *const [16]u8, data: []u8) void 
 
 // ── Symmetric (MSG/CLO) chunk seal/open ──────────────────────────────────
 
-pub const SymmetricSignAndEncryptError = std.mem.Allocator.Error;
+/// `InvalidSecureMessage`: a mode that secures nothing, a body shorter than
+/// its ChannelId, TokenId and SequenceHeader, or one too long for MessageSize.
+pub const SymmetricSignAndEncryptError = std.mem.Allocator.Error || error{InvalidSecureMessage};
 
 /// Seal one outgoing MSG/CLO chunk: build the final wire message —
 /// MessageHeader(8, with the final MessageSize) + `unsecured_body`
@@ -969,8 +979,10 @@ fn symmetricSealChunkBody(
     keys: *const ChannelKeys,
     direction: Direction,
 ) SymmetricSignAndEncryptError![]u8 {
-    std.debug.assert(mode == .sign or mode == .sign_and_encrypt);
-    std.debug.assert(unsecured_body.len >= 16); // ChannelId + TokenId + SequenceHeader
+    if (mode != .sign and mode != .sign_and_encrypt) return error.InvalidSecureMessage;
+    if (unsecured_body.len < 16) return error.InvalidSecureMessage; // ChannelId + TokenId + SequenceHeader
+    // Header, padding and signature add less than 64 bytes.
+    if (unsecured_body.len > std.math.maxInt(u32) - 64) return error.InvalidSecureMessage;
     const dk = directionKeys(keys, direction);
 
     // Padding footer only when encrypting; sized so the encrypted region
@@ -1060,7 +1072,7 @@ fn symmetricDecryptAndVerifyBody(
     keys: *const ChannelKeys,
     direction: Direction,
 ) SymmetricDecryptAndVerifyError![]u8 {
-    std.debug.assert(mode == .sign or mode == .sign_and_encrypt);
+    if (mode != .sign and mode != .sign_and_encrypt) return error.InvalidSecureMessage;
     const dk = directionKeys(keys, direction);
 
     // Minimum: ChannelId(4) + TokenId(4) + SequenceHeader(8) + signature.
@@ -1172,7 +1184,7 @@ pub fn viewAsymmetricHeader(chunk_body: []const u8) ?AsymmetricHeaderView {
     };
 }
 
-pub const SealAsymmetricError = std.mem.Allocator.Error || rsa.EncryptOaepError || rsa.SignPkcs1v15Error || rsa.SignPssError || error{InvalidCertificate};
+pub const SealAsymmetricError = std.mem.Allocator.Error || rsa.EncryptOaepError || rsa.SignPkcs1v15Error || rsa.SignPssError || error{ InvalidCertificate, InvalidSecureMessage };
 
 /// Seal an outgoing OPN message (always sign + encrypt when SecurityMode !=
 /// None — OPC 10000-6 §6.7.4, even at SecurityMode=Sign): build the final
@@ -1209,7 +1221,7 @@ fn sealAsymmetricMessageBody(
     credentials: *const ClientCredentials,
     receiver_certificate: []const u8,
 ) SealAsymmetricError![]u8 {
-    std.debug.assert(encrypted_region_offset <= unsecured_body.len);
+    if (encrypted_region_offset > unsecured_body.len) return error.InvalidSecureMessage;
     const peer_pk = try certificatePublicKey(receiver_certificate);
     const k_peer = modulusByteLen(peer_pk.n.bits());
     const overhead = policy.oaepOverhead();
@@ -1566,12 +1578,12 @@ test "aes128CbcEncrypt/Decrypt: NIST SP 800-38A F.2.1/F.2.2 (CBC-AES128)" {
         0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
     };
     const plain = data;
-    aes128CbcEncrypt(&key, &iv, &data);
+    try aes128CbcEncrypt(&key, &iv, &data);
     try testing.expectEqualSlices(u8, &.{
         0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
         0x50, 0x86, 0xcb, 0x9b, 0x50, 0x72, 0x19, 0xee, 0x95, 0xdb, 0x11, 0x3a, 0x91, 0x76, 0x78, 0xb2,
     }, &data);
-    aes128CbcDecrypt(&key, &iv, &data);
+    try aes128CbcDecrypt(&key, &iv, &data);
     try testing.expectEqualSlices(u8, &plain, &data);
 }
 
@@ -1725,9 +1737,9 @@ test "AES-256-CBC KAT: NIST SP 800-38A F.2.5/F.2.6" {
         "b2eb05e2c39be9fcda6c19078c6a9d1b");
 
     var data = plaintext;
-    aes256CbcEncrypt(&key, &iv, &data);
+    try aes256CbcEncrypt(&key, &iv, &data);
     try testing.expectEqualSlices(u8, &expected, &data);
-    aes256CbcDecrypt(&key, &iv, &data);
+    try aes256CbcDecrypt(&key, &iv, &data);
     try testing.expectEqualSlices(u8, &plaintext, &data);
 }
 
@@ -1989,7 +2001,7 @@ test "symmetricDecryptAndVerify negatives: tampered MAC / body / header, bad pad
         @memcpy(raw[8..][0..16], body[0..16]);
         @memset(raw[24..][0..24], 0xEE); // "padding" bytes + PaddingSize byte, value 0xEE = 238 > message length
         HmacSha256.create(raw[total - 32 ..][0..32], raw[0 .. total - 32], &keys.client_signing_key);
-        aes256CbcEncrypt(&keys.client_encrypting_key, &keys.client_iv, raw[16..]);
+        try aes256CbcEncrypt(&keys.client_encrypting_key, &keys.client_iv, raw[16..]);
         try testing.expectError(error.InvalidSecureMessage, symmetricDecryptAndVerify(testing.allocator, raw[0..8], raw[8..], .sign_and_encrypt, &keys, .client_to_server));
     }
 }
@@ -2779,13 +2791,13 @@ test "symmetricDecryptAndVerify: exact minimum length and inconsistent padding w
     full[31] = 2;
     const dk = directionKeys(&keys, .client_to_server);
     HmacSha256.create(full[32..][0..32], full[0..32], dk.signing_key);
-    aes256CbcEncrypt(dk.encrypting_key, dk.iv, full[16..]);
+    try aes256CbcEncrypt(dk.encrypting_key, dk.iv, full[16..]);
     try testing.expectError(error.InvalidSecureMessage, symmetricDecryptAndVerify(gpa, full[0..8], full[8..], .sign_and_encrypt, &keys, .client_to_server));
     // the same message with a consistent footer is accepted
-    aes256CbcDecrypt(dk.encrypting_key, dk.iv, full[16..]);
+    try aes256CbcDecrypt(dk.encrypting_key, dk.iv, full[16..]);
     full[30] = 2;
     HmacSha256.create(full[32..][0..32], full[0..32], dk.signing_key);
-    aes256CbcEncrypt(dk.encrypting_key, dk.iv, full[16..]);
+    try aes256CbcEncrypt(dk.encrypting_key, dk.iv, full[16..]);
     const ok = try symmetricDecryptAndVerify(gpa, full[0..8], full[8..], .sign_and_encrypt, &keys, .client_to_server);
     defer gpa.free(ok);
     try testing.expectEqualStrings("xyzab", ok[16..]);
@@ -2807,4 +2819,43 @@ test "viewAsymmetricHeader: a field may be empty and may end exactly at the end 
     try testing.expectEqualStrings("abc", view.receiver_certificate_thumbprint.?);
     try testing.expectEqual(w.end, view.encrypted_region_offset);
     try testing.expect(viewAsymmetricHeader(w.buffered()[0 .. w.end - 1]) == null);
+}
+
+test "sweep: a SecurityMode, policy or length a caller gets wrong is an error or a defined result, not an assert" {
+    // no keys exist for #None; the derivation is still defined (it must not trap)
+    const keys = deriveKeys("client-nonce-0123456789abcdef012", "server-nonce-0123456789abcdef012", .none);
+    try testing.expectEqual(@as(u8, 32), keys.encrypting_key_len);
+
+    const body: [32]u8 = @splat(1);
+    const gpa = testing.allocator;
+    try testing.expectError(error.InvalidSecureMessage, symmetricSealChunk(gpa, "MSG", 'F', &body, .none, &keys, .client_to_server));
+    try testing.expectError(error.InvalidSecureMessage, symmetricSealChunk(gpa, "MSG", 'F', &body, .invalid, &keys, .client_to_server));
+    try testing.expectError(error.InvalidSecureMessage, symmetricSealChunk(gpa, "MSG", 'F', body[0..4], .sign_and_encrypt, &keys, .client_to_server));
+    try testing.expectError(error.InvalidSecureMessage, symmetricSealChunk(gpa, "MSG", 'F', body[0..15], .sign, &keys, .client_to_server));
+    const sealed = try symmetricSealChunk(gpa, "MSG", 'F', body[0..16], .sign, &keys, .client_to_server);
+    gpa.free(sealed);
+    const header: [8]u8 = @splat(0);
+    const wire: [64]u8 = @splat(0);
+    try testing.expectError(error.InvalidSecureMessage, symmetricDecryptAndVerify(gpa, &header, &wire, .none, &keys, .client_to_server));
+}
+
+test "sweep: an encrypted-region offset past the body is an error from sealAsymmetricMessage" {
+    var creds: ClientCredentials = undefined;
+    try certificateCorpusCredentials(testing.allocator, &creds);
+    defer creds.deinit(testing.allocator);
+    var prng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(9)));
+    const body: [16]u8 = @splat(0);
+    try testing.expectError(error.InvalidSecureMessage, sealAsymmetricMessage(testing.allocator, .basic256sha256, prng.random(), "OPN", &body, 17, &creds, creds.certificate_der));
+}
+
+test "sweep: a CBC buffer that is not a whole number of blocks is InvalidLength and stays untouched" {
+    const k32: [32]u8 = @splat(1);
+    const k16: [16]u8 = @splat(2);
+    const iv: [16]u8 = @splat(3);
+    var data: [17]u8 = @splat(4);
+    try testing.expectError(error.InvalidLength, aes256CbcEncrypt(&k32, &iv, &data));
+    try testing.expectError(error.InvalidLength, aes256CbcDecrypt(&k32, &iv, &data));
+    try testing.expectError(error.InvalidLength, aes128CbcEncrypt(&k16, &iv, &data));
+    try testing.expectError(error.InvalidLength, aes128CbcDecrypt(&k16, &iv, &data));
+    try testing.expectEqualSlices(u8, &@as([17]u8, @splat(4)), &data);
 }

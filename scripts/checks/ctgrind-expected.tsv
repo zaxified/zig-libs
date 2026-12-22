@@ -1936,8 +1936,8 @@ iec62351	ReleaseFast	mac	1	0	5f9318e91248dc26	760ede68c6c5b472
 # 2026-11-21 — opcua Aes128_Sha256_RsaOaep / Aes256_Sha256_RsaPss: ChannelKeys gained `encrypting_key_len`, so the
 # kdf harness prints one more octet (output pin moved; counts unchanged). The chunk harness marks that public
 # length defined after tainting the keys (it chooses AES-128 or AES-256); chunk stays 14.
-opcua	ReleaseFast	kdf	1	0	ab1cbd1a50d4a117	17ce49d4d1054236
-opcua	ReleaseFast	chunk	1	14	ab1cbd1a50d4a117	17e08703a66ffe0f
+opcua	ReleaseFast	kdf	1	0	622111c2f471dac5	17ce49d4d1054236
+opcua	ReleaseFast	chunk	1	14	622111c2f471dac5	17e08703a66ffe0f
 # sha2 (2026-10-10) — hash: the message tainted through hash/update/peek for
 # SHA-224/256/384/512 at 0..1000 bytes; hmac: std Hmac over sha2.Sha256/512
 # with key + message tainted. Both 0.
@@ -2514,7 +2514,7 @@ dnp3	ReleaseFast	keys	1	2	760bbf9f9f7dee93	d2337903af778cbe	cpu=x86_64 control=6
 # public after the verdict and declassified in the -fvalgrind build, which this
 # trap build compiles out. Native (AES-NI) trap is 0.
 dnp3	ReleaseFast	keys5	1	6	760bbf9f9f7dee93	d56cf320bfeb21d5	cpu=x86_64 control=14 trap=57
-opcua	ReleaseFast	chunk	1	134	ab1cbd1a50d4a117	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
+opcua	ReleaseFast	chunk	1	134	622111c2f471dac5	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): snmp aes 312 -> 184 in-file, control 12 and trap 12 unchanged.
 # -128 = the aes192 contexts (the AES-192 CFB key schedule went from std's table lookups to aesct's circuit; the
 # aes192 rows are removed below). The 184 left (--stacks) are ALL std soft.zig `expandKey` (lines 495/496/508/510, via

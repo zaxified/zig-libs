@@ -1298,10 +1298,10 @@ pub const Subscription = struct {
             services.decodeCreateMonitoredItemsResponse,
             services.result_fns.create_monitored_items,
         );
+        errdefer services.freeCreateMonitoredItemsResponse(sub.allocator, response);
         // One result per item, in order (§5.12.2.2); anything else cannot be
         // correlated, so the bookkeeping stays as it was.
         if ((if (response.results) |r| r.len else 0) != specs.len) {
-            services.freeCreateMonitoredItemsResponse(sub.allocator, response);
             return error.ResultCountMismatch;
         }
         if (response.results) |results| {
@@ -1596,9 +1596,10 @@ pub const Subscription = struct {
 
         const sequence_number = response.notification_message.sequence_number;
         const publish_time = response.notification_message.publish_time;
-        services.freeNotificationMessage(sub.allocator, response.notification_message);
-
+        // Appended while the message is still owned here: freeing it first
+        // would let the `errdefer` above free it a second time.
         try sub.pending_acks.append(sub.allocator, sequence_number);
+        services.freeNotificationMessage(sub.allocator, response.notification_message);
 
         return .{
             .subscription_id = sub.subscription_id,
@@ -3746,4 +3747,37 @@ fn freeCreatedSession(allocator: std.mem.Allocator, response: services.CreateSes
     encoding.freeNodeId(allocator, response.session_id);
     encoding.freeNodeId(allocator, response.authentication_token);
     services.freeCreateSessionResponse(allocator, response);
+}
+
+// ── no-panic sweep ──────────────────────────────────────────────────────────
+
+fn sweepRepublish(allocator: std.mem.Allocator, wire: []const u8) !void {
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var in: std.Io.Reader = .fixed(wire);
+    var conn = transport.Connection.init(&in, &out);
+    var ch: SecureChannel = .{ .io = .{ .conn = &conn, .allocator = allocator, .channel_id = 7, .token_id = 3 } };
+    var session: Session = .{ .channel = &ch, .allocator = allocator, .authentication_token = services.null_node_id };
+    var sub: Subscription = .{ .session = &session, .allocator = allocator, .subscription_id = 1 };
+    defer sub.deinit();
+    // the request is built in an allocating writer, which reports a failed
+    // allocation as WriteFailed
+    const result = sub.republish(9, .{}) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+    freePublishResult(allocator, result);
+}
+
+test "sweep: republish frees nothing twice whichever allocation fails" {
+    var server_buf: [1024]u8 = undefined;
+    var server_w: std.Io.Writer = .fixed(&server_buf);
+    // one notification, so that the message owns memory a second free would hit
+    var sc_buf: [64]u8 = undefined;
+    var sc_w: std.Io.Writer = .fixed(&sc_buf);
+    var sc_e = encoding.Encoder.init(&sc_w);
+    try services.encodeStatusChangeNotification(&sc_e, .{ .status = services.status.bad_timeout, .diagnostic_info = .{} });
+    const data = [_]encoding.ExtensionObject{.{ .type_id = services.type_id.status_change_notification, .encoding = .byte_string, .body = sc_w.buffered() }};
+    try renderFrame(&server_w, 1, services.RepublishResponse, .{
+        .response_header = scripted_header,
+        .notification_message = .{ .sequence_number = 9, .publish_time = 0, .notification_data = &data },
+    }, services.encodeRepublishResponse, services.type_id.republish_response);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepRepublish, .{server_w.buffered()});
 }
