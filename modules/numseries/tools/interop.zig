@@ -495,6 +495,28 @@ fn gapSteps(a: *pg.conn.Conn, gpa: std.mem.Allocator, buf: *[32]u8) !void {
         const l = try store.gaps(a, arena, gp, dec16, &later, 10);
         check(l.len == 1 and l[0].number == 4, "an explained number now in use is no gap", .{});
     }
+    // the listing sorts its rows itself: with a sequential scan the replaced reason of gap 2 comes after gap 4's
+    try exec(a, "SET enable_indexscan = off");
+    try exec(a, "SET enable_bitmapscan = off");
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and std.mem.eql(u8, g[0].reason orelse "", "voided: 'test' \u{10d}ek") and std.mem.eql(u8, g[1].reason orelse "", "test"), "reasons read in table order", .{});
+    }
+    // reasons written in descending order are stored in descending order: a sequential scan returns them so
+    const go: numseries.Series = .{ .code = "GO", .pattern = try .parse("O{###}") };
+    for (0..3) |_| {
+        try exec(a, "BEGIN");
+        _ = try store.next(a, go, dec16, buf);
+        try exec(a, "COMMIT");
+    }
+    try store.explainGap(a, go, dec16, 3, "third", &.{2});
+    try store.explainGap(a, go, dec16, 1, "first", &.{2});
+    {
+        const g = try store.gaps(a, arena, go, dec16, &.{2}, 10);
+        check(g.len == 2 and std.mem.eql(u8, g[0].reason orelse "", "first") and std.mem.eql(u8, g[1].reason orelse "", "third"), "reasons written in descending order", .{});
+    }
+    try exec(a, "RESET enable_indexscan");
+    try exec(a, "RESET enable_bitmapscan");
     // a reason written for a number that is used afterwards (3 here) stays in the table but is no gap's
     try store.explainGap(a, gp, dec16, 3, "temporary", &.{});
     {

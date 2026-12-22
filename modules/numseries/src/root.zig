@@ -953,6 +953,7 @@ test "fiscal year: a leap day, and the ends of the year range" {
     try testing.expectEqual(@as(u16, 9999), try mar.numberYear(.{ .year = 9999, .month = 12, .day = 31 }));
     try testing.expectError(error.InvalidDate, mar_end.numberYear(.{ .year = 9999, .month = 3, .day = 1 }));
     try testing.expectEqual(@as(u16, 9999), try mar_end.numberYear(.{ .year = 9999, .month = 2, .day = 1 }));
+    try testing.expectEqual(@as(u16, 0), try mar.numberYear(.{ .year = 1, .month = 1, .day = 1 }));
     try testing.expectError(error.InvalidDate, mar.format(&buf, .{ .year = 0, .month = 1, .day = 1 }, 1));
     try testing.expectError(error.InvalidDate, mar.periodKey(.{ .year = 0, .month = 1, .day = 1 }, &key));
     try testing.expectError(error.InvalidDate, mar_end.format(&buf, .{ .year = 9999, .month = 12, .day = 31 }, 1));
@@ -968,6 +969,13 @@ test "Store: gap explanations are refused before the connection is touched" {
     try testing.expectError(error.NumberUsed, store.explainGap(c, series, dec16, 3, "test", &.{ 1, 3, 4 }));
     try testing.expectError(error.NotTaken, store.explainGap(c, series, dec16, 0, "test", &.{}));
     try testing.expectError(error.NotTaken, store.explainGap(c, series, dec16, 10000, "test", &.{}));
+    // the date is checked before the value and before the connection, for a fiscal label too
+    try testing.expectError(error.InvalidDate, store.setCounter(c, series, bad, 10000));
+    const over: Date = .{ .year = 9999, .month = 3, .day = 1 };
+    const late_end: Series = .{ .code = "X", .pattern = series.pattern, .fiscal_start_month = .march, .fiscal_label = .end };
+    try testing.expectError(error.InvalidDate, store.setCounter(c, late_end, over, 5));
+    try testing.expectError(error.InvalidDate, store.adopt(c, late_end, over, "not a number"));
+    try testing.expectError(error.InvalidDate, store.adopt(c, late_end, over, "99990005"));
     // a fiscal label past 9999 is the date's fault, before the connection
     const late: Series = .{ .code = "X", .pattern = series.pattern, .fiscal_start_month = .march, .fiscal_label = .end };
     try testing.expectError(error.InvalidDate, store.explainGap(c, late, .{ .year = 9999, .month = 3, .day = 1 }, 3, "test", &.{}));
