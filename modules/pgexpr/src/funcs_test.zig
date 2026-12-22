@@ -297,8 +297,10 @@ test "width_bucket: the numeric form rounds its quotient as the server does" {
     try expect("2147483647", "width_bucket(1.9999999999, 1, 2, 2147483647)", empty);
     try expect("0", "width_bucket(3.0, 2, 1, 5)", empty);
     try expect("6", "width_bucket(1.0, 2, 1, 5)", empty);
-    // a quotient that rounds up to the count, below the upper bound: the last bucket, not the one past it
+    // 1 - 10^-19 at the server's 20 places: below 1, the first bucket
     try expect("1", "width_bucket(10000000000000000000, 0, 10000000000000000001, 1)", empty);
+    // 1 - 10^-21 rounds up to the count at 20 places, below the upper bound: the last bucket, not the one past it
+    try expect("1", "width_bucket(999999999999999999999, 0, 1000000000000000000000, 1)", empty);
     // no double holds these: the numeric form computes them
     try expect("2", "width_bucket(1e400, 0, 1e401, 10)", empty);
 }

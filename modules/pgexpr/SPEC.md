@@ -48,7 +48,7 @@ Source License", API `NOASSERTION`): **documentation only, no source**, as for c
 | Zig | Zig | — | — | — | No evaluator of SQL or PostgreSQL expressions found (GitHub search 2026-12-22); only the libpg_query binding above. |
 
 **Where we are ahead** (from the pages read; nothing measured): **the server's own answers or a refusal**, checked against
-12,721 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
+12,821 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
 own semantics: `numeric` to 131,072 digits before the point with the server's display scale (DataFusion stops at 76
 digits), regular expressions as PostgreSQL's ARE with leftmost-longest matching (DataFusion: PCRE-like; DuckDB: RE2),
 `timestamptz` in the caller's IANA zone with the server's rules for skipped and doubled hours (DataFusion's
@@ -269,7 +269,7 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 12,721 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 12,821 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
@@ -313,7 +313,8 @@ about 200 hand-picked expressions over every row (each function's NULL rule, the
 smallest values, `gcd`/`lcm` at the edge of `integer` and `bigint`, `width_bucket`'s rounding at `numeric`'s division
 scale and its bounds in both directions, the ambiguous calls of a `smallint`) and the functions in the random
 grammar. The first run found three refusals the server makes and the module did not: `concat_ws` of the separator
-alone (42883), `to_hex` and `gcd`/`lcm` of `smallint`s only (42725, ambiguous). The committed file holds 12,721
+alone (42883), `to_hex` and `gcd`/`lcm` of `smallint`s only (42725, ambiguous); the delta mutation added the clamp
+of `width_bucket`'s quotient and the other edges it asked for (Verification). The committed file holds 12,821
 answers. NUL and U+10FFFF (`chr`, `ascii`, `reverse`, `octet_length`, `lpad`, `translate`) are unit tests.
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -338,6 +339,15 @@ are bounded by construction (Design decisions): the `regex` module's program cap
 octal, a surrogate pair, `\U0010FFFF`, `\b \v \q`), a lone surrogate, `\u` with too few digits, bytes that are no
 UTF-8 or a zero byte, and a string cut after `\x4` or a backslash. Driver verdict on the final code: 8 jobs x 20,000
 runs, clean, 2.4 to 4.1 s per job (ReleaseSafe). No label counts the escapes (*inferred*: 8 of about 120 tokens).
+
+**Fuzz 2026-12-22 (string, count and exact-number functions).** The grammar also builds `concat`/`concat_ws` over any
+kinds, `lpad`/`rpad` with and without a fill, `repeat`, `split_part`, `translate`, `overlay` with `PLACING … FROM …
+[FOR …]`, `reverse`, `initcap`, `to_hex`, `chr`, `concat_ws(…, VARIADIC …)`, `num_nulls`/`num_nonnulls`, `gcd`/`lcm`
+of integers and numerics, `width_bucket` in both forms with ascending, descending, equal and wide bounds,
+`octet_length`/`bit_length`/`ascii`, `scale`/`min_scale`, `div`, `trim_scale`, `sign` and `factorial`; the token
+list has their names, `placing`, `for` and `variadic`. Label `funcs` must be reached. Driver verdict on the final
+code: 8 jobs x 20,000 runs, clean, 2.3 to 4.5 s per job (ReleaseSafe), about 2,550 expressions with the new functions
+per job. Time and memory are bounded by `max_built_text` and `max_factorial`.
 
 **Delta mutation 2026-12-21 (`BETWEEN SYMMETRIC`, 18 mutants, 16 killed, 2 equivalent, 0 open).** One mutant per
 comparison operator, per `AND`/`OR` of the expansion, per bound read and for the keyword. Three survived the first
@@ -410,6 +420,23 @@ and bases of `\x` and octal and the octal digit range; `\b`, `\f`, `\v`; the byt
 the run for boundaries the first set of tests left open (`\uDC00` and `\uDFFF` alone, `\uD83DxuDE00`), with their
 vectors. Four mutants of the surrogate ranges are killed by the safety panic of the encoder's `catch unreachable`
 (a surrogate never reaches it), the others by a test's expectation.
+
+**Delta mutation 2026-12-22 (string, count and exact-number functions: the new arms of `call` and their helpers in
+`eval.zig`, the new cases of `parse.zig`; 96 mutants, 94 killed, 2 equivalent, 0 open).** One mutant per guard and
+operator class: each NULL rule, size limit and error test, the bounds of `chr`, `overlay`'s arithmetic, `to_hex`'s
+width, `initcap`'s word test and collation test, `gcd`/`lcm`'s loop, zero case and overflow, the scale of the numeric
+`gcd`, `minScale`'s loop, both forms of `width_bucket` (direction, bounds, rounding, clamp, the halved span),
+`pad`'s cut and fill, `splitPart`'s walk and negative fields, `translate`'s index, the argument rules of the parser.
+First pass 89 of 104 killed. Eight survivors were code with no effect, removed with their mutants: `div`'s zero test
+(BigDecimal's own DivisionByZero maps to the same error), `ax == 0` in `lcm` (`ax / gcd * ay` is 0 then), a fast
+path of `lpad`/`rpad`, the empty-text test of `split_part`, and four tests of untyped literals in `to_hex`,
+`gcd`/`lcm` and `width_bucket` (such a literal is typed text, refused by the type test after it). Killed by new unit
+tests and vectors of PostgreSQL 17.12: the clamp of both forms of `width_bucket` when the quotient rounds up to the
+count below the upper bound (`width_bucket(999999999999999999999, 0, 1000000000000000000000, 1)` is 1;
+`width_bucket(0, -1, 1e-17::double precision, 5)` is 5), the upper bound of a descending range, operands no double
+holds (`width_bucket(1e400, …)` takes the numeric form), `gcd`/`lcm` of two texts or timestamps, `overlay` with five
+arguments. Equivalent: `repeat` with a count of 0 taking the general path (it builds the same empty text), and the
+rounding mode of `trim_scale` (scaling to the smallest scale drops only zeros, nothing is rounded).
 
 ## What is deliberately not done
 

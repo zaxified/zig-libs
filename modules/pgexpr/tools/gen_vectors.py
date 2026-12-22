@@ -422,7 +422,7 @@ EDGES = [
     # the integer form of a smallint beside an integer, refusals by type and count
     "width_bucket(10000000000000000000, 0, 10000000000000000001, 1)", "width_bucket(1e400, 0, 1e401, 10)", "min_scale(100)",
     "min_scale(100.10)", "factorial(2)", "factorial(5)", "gcd(s, 1)", "lcm(s, '4')", "gcd(t, t)", "overlay(t, 'X', 1, 1, 1)",
-    "width_bucket(3, 3, 2, 3)", "width_bucket(0, -1, (1e-17)::double precision, 5)", "split_part('', '', 1)", "split_part('', '-', -1)",
+    "width_bucket(3, 3, 2, 3)", "width_bucket(0, -1, (1e-17)::double precision, 5)", "width_bucket(999999999999999999999, 0, 1000000000000000000000, 1)", "split_part('', '', 1)", "split_part('', '-', -1)",
     "lpad('ab', 2, 'x')", "rpad('ab', 1, 'xy')",
     "width_bucket(1, 2, 1, 5)", "width_bucket(5, 0, 10, 3)", "width_bucket(0.9, 0.0, 1, 1)", "width_bucket(s, i, j, 4)", "width_bucket(t, 0, 1, 2)",
     "width_bucket(p, 0, 100, 0)", "width_bucket(j, -5, 5, 3)", "width_bucket(1, 0, 3, 3)", "width_bucket(2, 0, 3, 3)",

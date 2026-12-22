@@ -14,7 +14,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `Unsupported`: a text built by `repeat`/`lpad`/`rpad` above `eval.max_built_text` (1 MiB) and `factorial` above
   `eval.max_factorial` (1000). `initcap` is refused under an ICU collation (`case_mapping = .full`) and computed only
   over ASCII text under `.simple`; `sign` of an integer (a `double precision` on the server) and `VARIADIC` are
-  refused. The server's errors 22023, 54000 and 2201G are `Unsupported`, as before. 12,721 vectors (PostgreSQL 17.12).
+  refused. The server's errors 22023, 54000 and 2201G are `Unsupported`, as before. 12,821 vectors (PostgreSQL 17.12).
 - **2026-12-22** — **BEHAVIOURAL, not breaking:** an `E'…'` string reads every backslash escape PostgreSQL's lexer
   reads (`scan.l`): `\b`, `\f`, `\v`, octal `\o`…`\ooo` (the value cut to a byte, `\501` is `A`), `\xh`/`\xhh`,
   `\uXXXX`, `\UXXXXXXXX` (a high surrogate followed by the escape of a low one is one character), and any other
