@@ -161,10 +161,15 @@ fn fromImage(gpa: std.mem.Allocator, image: elfsym.Image) Error!ProbeSet {
     // The `.stapsdt.base` section's current address: prelink's adjustment.
     const base_sec: ?elfsym.SectionHeader = if (image.findSection(".stapsdt.base")) |i| image.sections[i] else null;
 
+    // Section headers may name the same bytes over and over, each one adding
+    // the probes again: together the note sections cannot exceed the file.
+    var noted: usize = 0;
     for (image.sections, 0..) |sec, si| {
         if (sec.sh_type != 7) continue; // SHT_NOTE
         if (!std.mem.eql(u8, image.sectionName(si), ".note.stapsdt")) continue;
         const data = try image.sectionData(si);
+        noted += data.len;
+        if (noted > image.bytes.len) return error.MalformedNote;
         var off: usize = 0;
         while (off + 12 <= data.len) {
             const namesz: usize = std.mem.readInt(u32, data[off..][0..4], native_endian);
@@ -485,4 +490,26 @@ test "mutation 2026-11-27: the prelink adjustment and the address-to-offset mapp
         mtPut(c, mtSec(c, 5) + 4, 8); // .probes -> SHT_NOBITS
         try testing.expectError(error.UnmappedAddress, discoverBytes(gpa, c));
     }
+}
+
+test "no-panic: note sections that alias each other do not multiply the probes" {
+    const gpa = testing.allocator;
+    var image = try elfsym.openImage(gpa, fx_usdt, false);
+    const at = image.findSection(".note.stapsdt").?;
+    const n = image.sections.len;
+    image.deinit();
+    // the same header table at the end of the file, with 1000 more headers
+    // naming the note section's bytes
+    const copies = 1000;
+    const table = (fx_usdt.len + 7) & ~@as(usize, 7);
+    const c = try gpa.alloc(u8, table + (n + copies) * 64);
+    defer gpa.free(c);
+    @memset(c, 0);
+    @memcpy(c[0..fx_usdt.len], fx_usdt);
+    const note = mtSec(c, at);
+    @memcpy(c[table..][0 .. n * 64], c[mtSec(c, 0)..][0 .. n * 64]);
+    for (n..n + copies) |i| @memcpy(c[table + i * 64 ..][0..64], c[note..][0..64]);
+    mtPut64(c, 0x28, table);
+    std.mem.writeInt(u16, c[0x3c..][0..2], @intCast(n + copies), native_endian);
+    try testing.expectError(error.MalformedNote, discoverBytes(gpa, c));
 }

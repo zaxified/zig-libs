@@ -1031,6 +1031,8 @@ pub const PeditMungeError = error{
     TooManyKeys,
     /// `retain` has a different length than `data`.
     BadRetain,
+    /// `off + data.len` runs past the 32-bit offset a key can carry.
+    OffsetOverflow,
 };
 
 /// Split a byte-range edit into the 32-bit-word keys the kernel wants —
@@ -1049,8 +1051,9 @@ pub fn peditMunge(
 ) PeditMungeError![]PeditKey {
     if (retain) |r| if (r.len != data.len) return error.BadRetain;
     if (data.len == 0) return out[0..0];
+    if (data.len - 1 > std.math.maxInt(u32) - off) return error.OffsetOverflow;
     const first = off & ~@as(u32, 3);
-    const last = (off + @as(u32, @intCast(data.len)) - 1) & ~@as(u32, 3);
+    const last = (off + @as(u32, @intCast(data.len - 1))) & ~@as(u32, 3);
     const words = (last - first) / 4 + 1;
     if (words > out.len) return error.TooManyKeys;
     var i: usize = 0;
@@ -1060,7 +1063,7 @@ pub fn peditMunge(
         const word_off = first + @as(u32, @intCast(i)) * 4;
         for (0..4) |b| {
             const pos = word_off + @as(u32, @intCast(b));
-            if (pos < off or pos >= off + data.len) continue;
+            if (pos < off or pos - off >= data.len) continue;
             const idx = pos - off;
             const r: u8 = if (retain) |rr| rr[idx] else 0xff;
             keep[b] = ~r;
@@ -3712,4 +3715,16 @@ test "action statistics: the rate estimator, 32-bit and 64-bit, in either order"
     defer short.deinit(gpa);
     try codec.appendAttr(gpa, &short, TCA_STATS.RATE_EST, &@as([4]u8, @splat(1)));
     try testing.expectEqual(@as(u64, 0), (try parseStats(short.items)).bps);
+}
+
+test "no-panic: a pedit munge past the 32-bit offset range is refused" {
+    var keys: [4]PeditKey = undefined;
+    const top = std.math.maxInt(u32);
+    try testing.expectError(error.OffsetOverflow, peditMunge(&keys, .network, .set, top, &.{ 1, 2 }, null));
+    try testing.expectError(error.OffsetOverflow, peditMunge(&keys, .network, .set, top - 2, &.{ 1, 2, 3, 4 }, null));
+    // The last byte of the range is still a valid target.
+    const last = try peditMunge(&keys, .network, .set, top, &.{0xab}, null);
+    try testing.expectEqual(@as(usize, 1), last.len);
+    try testing.expectEqual(@as(u32, top - 3), last[0].off);
+    try testing.expectEqual(@as(u32, 0xab), last[0].val);
 }

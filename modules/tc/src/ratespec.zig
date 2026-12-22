@@ -153,7 +153,7 @@ pub const Psched = struct {
         const den = std.math.mul(u128, @as(u128, rate), @as(u128, ps.tick_den)) catch
             return std.math.maxInt(u32);
         if (den == 0) return std.math.maxInt(u32);
-        const ticks = (num2 + den - 1) / den; // ceiling division
+        const ticks = std.math.divCeil(u128, num2, den) catch return std.math.maxInt(u32);
         if (ticks > std.math.maxInt(u32)) return std.math.maxInt(u32);
         return @intCast(ticks);
     }
@@ -287,7 +287,8 @@ pub fn checkCellLog(v: ?u8) error{InvalidCellLog}!void {
 /// `spec`'s `cell_log`/`cell_align`/`linklayer` to match. `rate_override`
 /// lets a caller compute the table from a rate other than `spec.rate` — htb
 /// and tbf deliberately use the **clamped 32-bit** `spec.rate` even when the
-/// real rate needs `RATE64`, so pass null to follow them.
+/// real rate needs `RATE64`, so pass null to follow them. An override above
+/// `max_cell_log` is read as `max_cell_log` (`checkCellLog` refuses it).
 pub fn calcRateTable(
     ps: Psched,
     spec: *RateSpec,
@@ -297,7 +298,7 @@ pub fn calcRateTable(
     linklayer: LinkLayer,
     rate_override: ?u64,
 ) void {
-    const cell_log = cell_log_override orelse deriveCellLog(mtu);
+    const cell_log = if (cell_log_override) |cl| @min(cl, max_cell_log) else deriveCellLog(mtu);
     const bps: u64 = rate_override orelse spec.rate;
     for (table, 0..) |*e, i| {
         const cell_bytes: u32 = @as(u32, @intCast(i + 1)) << @intCast(cell_log);
@@ -484,4 +485,22 @@ test "calcXmitSize saturates instead of overflowing u128 on hostile wire values 
     try testing.expectEqual(std.math.maxInt(u64), bytes);
     // Positive control: an ordinary calibration is unaffected.
     try testing.expectEqual(@as(u64, 1600), golden_psched.calcXmitSize(125_000, 200_000));
+}
+
+test "no-panic: calcRateTable bounds a forced cell_log" {
+    var table: [rate_table_entries]u32 = undefined;
+    var spec: RateSpec = .{ .rate = 125_000 };
+    for ([_]u8{ 24, 32, 255 }) |cl| {
+        calcRateTable(golden_psched, &spec, &table, cl, 1600, .ethernet, null);
+        try testing.expectEqual(@as(u8, max_cell_log), spec.cell_log);
+        try testing.expect(table[255] >= table[254]);
+    }
+}
+
+test "no-panic: calcXmitTime at the top of u128" {
+    const ps: Psched = .{ .tick_num = std.math.maxInt(u64), .tick_den = std.math.maxInt(u64), .hz = 100 };
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), ps.calcXmitTime(1, std.math.maxInt(u64)));
+    // Only the rounding step of the ceiling division leaves u128 here.
+    const coarse: Psched = .{ .tick_num = 1, .tick_den = std.math.maxInt(u64), .hz = 100 };
+    try testing.expectEqual(@as(u32, 1), coarse.calcXmitTime(std.math.maxInt(u64), std.math.maxInt(u64)));
 }

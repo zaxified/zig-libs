@@ -684,7 +684,7 @@ pub fn attachUprobeOpts(
 
     const offset: u64 = if (opts.offset) |o| o else blk: {
         const sym = try elfsym.resolveFunc(gpa, binary_path, symbol);
-        break :blk sym.file_offset + opts.symbol_offset;
+        break :blk std.math.add(u64, sym.file_offset, opts.symbol_offset) catch return error.ProbeSiteRejected;
     };
 
     const pmu_type = try uprobePmuType();
@@ -2726,4 +2726,14 @@ test "attachUprobe: a given offset needs no symbol; the Auto link-only refusal n
     if (attachCgroupAuto(-1, -1, .cgroup_inet_ingress, .{}, .link_only)) |_| {
         return error.TestExpectedError;
     } else |e| try testing.expectEqual(error.InvalidTarget, e);
+}
+
+test "no-panic: a symbol offset that leaves the file offsets" {
+    try std.testing.expectError(error.ProbeSiteRejected, attachUprobeOpts(
+        std.testing.allocator,
+        "/proc/self/exe",
+        "_start",
+        -1,
+        .{ .symbol_offset = std.math.maxInt(u64) },
+    ));
 }

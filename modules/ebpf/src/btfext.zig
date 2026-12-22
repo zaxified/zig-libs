@@ -192,6 +192,9 @@ pub const CoreError = error{
     TargetTypeNotFound,
     /// A bitfield whose bits do not fit in any load of <= 8 bytes.
     BitfieldTooWide,
+    /// Comparing two types for `type_matches` would look at more members,
+    /// enumerators and parameters than any real type has.
+    TypeSearchTooWide,
     /// A NON-bitfield member (`bitfield_size == 0`) whose `bit_offset` is not
     /// a multiple of 8 and whose type is a full 8-byte scalar, so the load it
     /// names straddles more than 64 bits and cannot be expressed as one
@@ -251,18 +254,20 @@ pub const SectionInfo = struct {
     records: []const u8,
 
     /// Raw bytes of record `i`.
-    pub fn raw(self: SectionInfo, i: u32) []const u8 {
-        std.debug.assert(i < self.count);
-        return self.records[i * self.rec_size ..][0..self.rec_size];
+    pub fn raw(self: SectionInfo, i: u32) error{IndexOutOfRange}![]const u8 {
+        if (i >= self.count) return error.IndexOutOfRange;
+        const at = @as(usize, i) * self.rec_size;
+        if (at + self.rec_size > self.records.len) return error.IndexOutOfRange;
+        return self.records[at..][0..self.rec_size];
     }
 
-    pub fn funcInfo(self: SectionInfo, i: u32) FuncInfo {
-        const r = self.raw(i);
+    pub fn funcInfo(self: SectionInfo, i: u32) error{IndexOutOfRange}!FuncInfo {
+        const r = try self.raw(i);
         return .{ .insn_off = rd32(r, 0), .type_id = rd32(r, 4) };
     }
 
-    pub fn lineInfo(self: SectionInfo, i: u32) LineInfo {
-        const r = self.raw(i);
+    pub fn lineInfo(self: SectionInfo, i: u32) error{IndexOutOfRange}!LineInfo {
+        const r = try self.raw(i);
         return .{
             .insn_off = rd32(r, 0),
             .file_name_off = rd32(r, 4),
@@ -271,8 +276,8 @@ pub const SectionInfo = struct {
         };
     }
 
-    pub fn coreRelo(self: SectionInfo, i: u32) CoreRelo {
-        const r = self.raw(i);
+    pub fn coreRelo(self: SectionInfo, i: u32) error{IndexOutOfRange}!CoreRelo {
+        const r = try self.raw(i);
         return .{
             .insn_off = rd32(r, 0),
             .type_id = rd32(r, 4),
@@ -508,7 +513,7 @@ pub fn parseFieldSpec(local: *const Btf, root_type_id: u32, access: []const u8) 
             .@"struct", .@"union" => {
                 if (idx[i] >= t.vlen) return error.BadLocalSpec;
                 const m = try local.member(t, @intCast(idx[i]));
-                spec.bit_offset += m.bit_offset;
+                spec.bit_offset = std.math.add(u64, spec.bit_offset, m.bit_offset) catch return error.FieldOffsetOverflow;
                 spec.bitfield_size = m.bitfield_size;
                 const name = local.str(m.name_off) orelse return error.BadLocalSpec;
                 spec.steps[spec.len] = .{ .index = idx[i], .name = if (name.len == 0) null else name };
@@ -622,7 +627,7 @@ pub fn matchFieldSpecAt(
         if (st.name) |name| {
             if (!t.isComposite()) return null;
             const f = (try target.findMember(cur, name)) orelse return null;
-            out.bit_offset += f.bit_offset;
+            out.bit_offset = std.math.add(u64, out.bit_offset, f.bit_offset) catch return error.FieldOffsetOverflow;
             out.bitfield_size = f.bitfield_size;
             out.steps[out.len] = .{ .index = f.index, .name = name };
             out.len += 1;
@@ -647,7 +652,7 @@ pub fn matchFieldSpecAt(
                 .@"struct", .@"union" => {
                     if (st.index >= t.vlen) return null;
                     const m = try target.member(t, @intCast(st.index));
-                    out.bit_offset += m.bit_offset;
+                    out.bit_offset = std.math.add(u64, out.bit_offset, m.bit_offset) catch return error.FieldOffsetOverflow;
                     out.bitfield_size = m.bitfield_size;
                     out.steps[out.len] = .{ .index = st.index, .name = null };
                     out.len += 1;
@@ -765,14 +770,17 @@ pub fn fieldGeometry(b: *const Btf, type_id: u32, bit_offset: u64, bitfield_size
         if (byte_size == 0) return error.BitfieldTooWide;
         byte_offset = bit_offset / 8 / byte_size * byte_size;
         // Widen until the bits fit inside one aligned load.
-        while (bit_offset + bit_size - byte_offset * 8 > byte_size * 8) {
+        while (bit_offset - byte_offset * 8 +| bit_size > byte_size *| 8) {
             if (byte_size >= 8) return error.BitfieldTooWide;
             byte_size *= 2;
             byte_offset = bit_offset / 8 / byte_size * byte_size;
         }
     }
 
-    const inner = bit_offset + bit_size - byte_offset * 8;
+    // A bitfield declared on a type wider than the load register (a large
+    // struct, say) can end past bit 64 of what would be loaded.
+    const inner = bit_offset - byte_offset * 8 +| bit_size;
+    if (inner > 64 or (native_endian == .big and byte_size > 8)) return error.BitfieldTooWide;
     const lshift: u64 = switch (native_endian) {
         .little => 64 - inner,
         .big => (8 - byte_size) * 8 + (bit_offset - byte_offset * 8),
@@ -867,7 +875,9 @@ pub fn computeRelo(local: *const Btf, target: *const Btf, relo: CoreRelo) CoreEr
     // typedef, whose own name is what `bpf_core_type_id_kernel(pid_t)` means).
     var lid = relo.type_id;
     var lt = try local.byId(lid);
-    while (lt.kind == .@"const" or lt.kind == .@"volatile" or lt.kind == .restrict or lt.kind == .type_tag) {
+    var hops: u32 = 0;
+    while (lt.kind == .@"const" or lt.kind == .@"volatile" or lt.kind == .restrict or lt.kind == .type_tag) : (hops += 1) {
+        if (hops == btf.max_resolve_depth) return error.TypeChainTooDeep; // a cycle, or as good as one
         lid = lt.size_type;
         if (lid == 0) return error.TargetTypeNotFound;
         lt = try local.byId(lid);
@@ -879,7 +889,7 @@ pub fn computeRelo(local: *const Btf, target: *const Btf, relo: CoreRelo) CoreEr
     var it = candidates(target, stripFlavor(raw_name), lt.kind);
     while (it.next()) |cid| {
         const ok = if (kind == .type_matches)
-            try typesMatch(local, lid, target, cid, false, max_match_depth)
+            try typesMatchBounded(local, lid, target, cid)
         else
             try typesCompat(local, lid, target, cid, max_compat_depth);
         if (!ok) continue;
@@ -934,6 +944,10 @@ fn findEnumerator(b: *const Btf, t: btf.Type, name: []const u8) CoreError!?btf.E
 /// libbpf's `MAX_TYPES_ARE_COMPAT_DEPTH` / `MAX_TYPES_MATCH_DEPTH`.
 const max_compat_depth: u32 = 2;
 const max_match_depth: u32 = 32;
+/// Members, enumerators and parameters one `type_matches` comparison may look
+/// at. The depth limit alone leaves the breadth open: two members of the same
+/// struct type at every level make 2^32 paths.
+const max_match_visits: u64 = 1 << 22;
 
 /// The type `id` names after looking through typedefs and qualifiers, or
 /// `null` for `void` (id 0).
@@ -952,17 +966,22 @@ fn intIsPlain(b: *const Btf, t: btf.Type) CoreError!bool {
 /// below the root are not compared.
 fn typesCompat(l: *const Btf, lid: u32, t: *const Btf, tid: u32, depth: u32) CoreError!bool {
     if (depth == 0) return error.TypeChainTooDeep;
-    const lt = (try resolveOrVoid(l, lid)) orelse return (try resolveOrVoid(t, tid)) == null;
-    const tt = (try resolveOrVoid(t, tid)) orelse return false;
+    var lt = (try resolveOrVoid(l, lid)) orelse return (try resolveOrVoid(t, tid)) == null;
+    var tt = (try resolveOrVoid(t, tid)) orelse return false;
+    // Pointers and arrays are followed in place and do not use up `depth`; the
+    // hop count ends a pair of cycles (`p -> p` on both sides).
+    var hops: u32 = 0;
+    while (lt.kind == tt.kind and (lt.kind == .ptr or lt.kind == .array)) : (hops += 1) {
+        if (hops == btf.max_resolve_depth) return error.TypeChainTooDeep;
+        const ln = if (lt.kind == .ptr) lt.size_type else (try l.arrayInfo(lt)).elem_type;
+        const tn = if (tt.kind == .ptr) tt.size_type else (try t.arrayInfo(tt)).elem_type;
+        lt = (try resolveOrVoid(l, ln)) orelse return (try resolveOrVoid(t, tn)) == null;
+        tt = (try resolveOrVoid(t, tn)) orelse return false;
+    }
     if (!kindCompat(lt.kind, tt.kind)) return false;
     switch (lt.kind) {
         .@"struct", .@"union", .@"enum", .enum64, .fwd, .float => return true,
         .int => return (try intIsPlain(l, lt)) and (try intIsPlain(t, tt)),
-        // Pointers and arrays are looked through at the same depth (as libbpf's
-        // `goto recur`); only a function prototype's parameters and return type
-        // count a level.
-        .ptr => return typesCompat(l, lt.size_type, t, tt.size_type, depth),
-        .array => return typesCompat(l, (try l.arrayInfo(lt)).elem_type, t, (try t.arrayInfo(tt)).elem_type, depth),
         .func_proto => {
             if (lt.vlen != tt.vlen) return false;
             var i: u16 = 0;
@@ -984,13 +1003,23 @@ pub fn typesAreCompat(l: *const Btf, lid: u32, t: *const Btf, tid: u32) CoreErro
     return typesCompat(l, lid, t, tid, max_compat_depth);
 }
 
+fn typesMatchBounded(l: *const Btf, lid: u32, t: *const Btf, tid: u32) CoreError!bool {
+    var budget: u64 = max_match_visits;
+    return typesMatch(l, lid, t, tid, false, max_match_depth, &budget);
+}
+
+fn spend(budget: *u64, n: u64) CoreError!void {
+    if (n > budget.*) return error.TypeSearchTooWide;
+    budget.* -= n;
+}
+
 /// `bpf_core_types_match` (`BPF_CORE_TYPE_MATCHES`): a structural comparison.
 /// Named kinds (enum, struct, union, forward declaration) must have the same
 /// flavor-stripped name; every LOCAL enumerator / named member must exist in
 /// the target one (the target may have more), members matching recursively;
 /// enumerator VALUES and member offsets are not compared. A forward
 /// declaration on either side matches any struct/union behind a pointer.
-fn typesMatch(l: *const Btf, lid: u32, t: *const Btf, tid: u32, behind_ptr: bool, depth: u32) CoreError!bool {
+fn typesMatch(l: *const Btf, lid: u32, t: *const Btf, tid: u32, behind_ptr: bool, depth: u32, budget: *u64) CoreError!bool {
     if (depth == 0) return error.TypeChainTooDeep;
     const lt = (try resolveOrVoid(l, lid)) orelse return (try resolveOrVoid(t, tid)) == null;
     const tt = (try resolveOrVoid(t, tid)) orelse return false;
@@ -1014,6 +1043,7 @@ fn typesMatch(l: *const Btf, lid: u32, t: *const Btf, tid: u32, behind_ptr: bool
             while (i < lt.vlen) : (i += 1) {
                 const v = try l.enumValue(lt, i);
                 const name = l.str(v.name_off) orelse return false;
+                try spend(budget, tt.vlen);
                 if ((try findEnumerator(t, tt, name)) == null) return false;
             }
             return true;
@@ -1029,11 +1059,12 @@ fn typesMatch(l: *const Btf, lid: u32, t: *const Btf, tid: u32, behind_ptr: bool
                 var found = false;
                 var j: u16 = 0;
                 while (j < tt.vlen) : (j += 1) {
+                    try spend(budget, 1);
                     const tm = try t.member(tt, j);
                     const tmn = t.str(tm.name_off) orelse continue;
                     if (!std.mem.eql(u8, name, tmn)) continue;
                     found = true;
-                    if (!try typesMatch(l, lm.type_id, t, tm.type_id, false, depth - 1)) return false;
+                    if (!try typesMatch(l, lm.type_id, t, tm.type_id, false, depth - 1, budget)) return false;
                     break;
                 }
                 if (!found) return false;
@@ -1042,17 +1073,18 @@ fn typesMatch(l: *const Btf, lid: u32, t: *const Btf, tid: u32, behind_ptr: bool
         },
         .int => return (try intIsPlain(l, lt)) and (try intIsPlain(t, tt)),
         .float => return true,
-        .ptr => return typesMatch(l, lt.size_type, t, tt.size_type, true, depth - 1),
-        .array => return typesMatch(l, (try l.arrayInfo(lt)).elem_type, t, (try t.arrayInfo(tt)).elem_type, false, depth - 1),
+        .ptr => return typesMatch(l, lt.size_type, t, tt.size_type, true, depth - 1, budget),
+        .array => return typesMatch(l, (try l.arrayInfo(lt)).elem_type, t, (try t.arrayInfo(tt)).elem_type, false, depth - 1, budget),
         .func_proto => {
             if (lt.vlen != tt.vlen) return false;
             var i: u16 = 0;
             while (i < lt.vlen) : (i += 1) {
+                try spend(budget, 1);
                 const lp = try l.param(lt, i);
                 const tp = try t.param(tt, i);
-                if (!try typesMatch(l, lp.type_id, t, tp.type_id, false, depth - 1)) return false;
+                if (!try typesMatch(l, lp.type_id, t, tp.type_id, false, depth - 1, budget)) return false;
             }
-            return typesMatch(l, lt.size_type, t, tt.size_type, false, depth - 1);
+            return typesMatch(l, lt.size_type, t, tt.size_type, false, depth - 1, budget);
         },
         else => return false,
     }
@@ -1422,15 +1454,15 @@ test "synthetic .BTF.ext: sections, groups and forward-compatible records" {
         const s = it.next().?;
         try testing.expectEqual(@as(u32, 1), s.sec_name_off);
         try testing.expectEqual(@as(u32, 2), s.count);
-        try testing.expectEqual(@as(u32, 0), s.funcInfo(0).insn_off);
-        try testing.expectEqual(@as(u32, 7), s.funcInfo(0).type_id);
-        try testing.expectEqual(@as(u32, 16), s.funcInfo(1).insn_off);
+        try testing.expectEqual(@as(u32, 0), (try s.funcInfo(0)).insn_off);
+        try testing.expectEqual(@as(u32, 7), (try s.funcInfo(0)).type_id);
+        try testing.expectEqual(@as(u32, 16), (try s.funcInfo(1)).insn_off);
         try testing.expectEqual(@as(?SectionInfo, null), it.next());
     }
     {
         var it = ext.lineInfos();
         const s = it.next().?;
-        const li = s.lineInfo(0);
+        const li = try s.lineInfo(0);
         try testing.expectEqual(@as(u32, 2), li.file_name_off);
         try testing.expectEqual(@as(u22, 5), li.line());
         try testing.expectEqual(@as(u10, 4), li.column());
@@ -1439,12 +1471,12 @@ test "synthetic .BTF.ext: sections, groups and forward-compatible records" {
         var it = ext.coreRelos();
         const s = it.next().?;
         try testing.expectEqual(@as(u32, 2), s.count);
-        const r0 = s.coreRelo(0);
+        const r0 = try s.coreRelo(0);
         try testing.expectEqual(@as(u32, 8), r0.insn_off);
         try testing.expectEqual(@as(u32, 4), r0.type_id);
         try testing.expectEqual(@as(u32, 11), r0.access_str_off);
         try testing.expectEqual(ReloKind.field_byte_offset, r0.reloKind());
-        try testing.expectEqual(ReloKind.field_rshift_u64, s.coreRelo(1).reloKind());
+        try testing.expectEqual(ReloKind.field_rshift_u64, (try s.coreRelo(1)).reloKind());
     }
 
     // A producer that appended fields: rec_size 24 for a 16-byte CoreRelo.
@@ -1459,7 +1491,7 @@ test "synthetic .BTF.ext: sections, groups and forward-compatible records" {
         try testing.expectEqual(@as(u32, 24), s.rec_size);
         try testing.expectEqual(@as(u32, 1), s.count);
         // The known prefix still decodes; the tail is simply ignored.
-        try testing.expectEqual(@as(u32, 4), s.coreRelo(0).type_id);
+        try testing.expectEqual(@as(u32, 4), (try s.coreRelo(0)).type_id);
     }
 
     // The pre-5.16 short header: no core_relo pair at all.
@@ -1670,7 +1702,7 @@ test "real clang object: .BTF + .BTF.ext parse and agree with the compiler" {
         const s = it.next().?;
         try testing.expectEqualStrings("kprobe/x", local.str(s.sec_name_off).?);
         try testing.expectEqual(@as(u32, 1), s.count);
-        const fi = s.funcInfo(0);
+        const fi = try s.funcInfo(0);
         try testing.expectEqual(@as(u32, 0), fi.insn_off);
         try testing.expectEqual(@as(u32, 13), fi.type_id);
         try testing.expectEqualStrings("zig_libs_core", local.typeName(fi.type_id).?);
@@ -1681,7 +1713,7 @@ test "real clang object: .BTF + .BTF.ext parse and agree with the compiler" {
         var it = ext.lineInfos();
         const s = it.next().?;
         try testing.expectEqual(@as(u32, 8), s.count);
-        const li = s.lineInfo(0);
+        const li = try s.lineInfo(0);
         try testing.expectEqualStrings("/tmp/zlbtf/core.c", local.str(li.file_name_off).?);
         try testing.expect(std.mem.find(u8, local.str(li.line_off).?, "t->pid") != null);
         try testing.expectEqual(@as(u22, 20), li.line()); // the `return` line of the fixture source
@@ -1698,7 +1730,7 @@ test "real clang object: .BTF + .BTF.ext parse and agree with the compiler" {
             .{ .insn = 56, .type_id = 8, .access = "0:3" },
         };
         for (want, 0..) |w, i| {
-            const r = s.coreRelo(@intCast(i));
+            const r = try s.coreRelo(@intCast(i));
             try testing.expectEqual(w.insn, r.insn_off);
             try testing.expectEqual(w.type_id, r.type_id);
             try testing.expectEqualStrings(w.access, local.str(r.access_str_off).?);
@@ -1731,7 +1763,7 @@ test "CO-RE: a spec relocated against ITSELF reproduces the compiler's layout" {
         .{ .off = 4, .size = 1, .lsh = 60, .rsh = 62, .signed = false },
     };
     for (expect, 0..) |e, i| {
-        const r = s.coreRelo(@intCast(i));
+        const r = try s.coreRelo(@intCast(i));
         const res = try computeFieldRelo(&local, &local, r);
         try testing.expect(res.exists);
         try testing.expectEqual(e.off, res.value); // the relo kind IS byte_offset
@@ -1755,7 +1787,7 @@ test "CO-RE: a spec relocated against ITSELF reproduces the compiler's layout" {
 
     // A relo kind outside FIELD_* is refused before any work happens.
     {
-        const bad: CoreRelo = .{ .insn_off = 0, .type_id = 2, .access_str_off = s.coreRelo(0).access_str_off, .kind = @backingInt(ReloKind.type_size) };
+        const bad: CoreRelo = .{ .insn_off = 0, .type_id = 2, .access_str_off = (try s.coreRelo(0)).access_str_off, .kind = @backingInt(ReloKind.type_size) };
         try testing.expectError(error.UnsupportedReloKind, computeFieldRelo(&local, &local, bad));
     }
     // An access string that names a member index the local type does not
@@ -1858,7 +1890,7 @@ test "CO-RE: relocate a real clang object against /sys/kernel/btf/vmlinux" {
     };
     const task_size = try kernel.sizeOf(task_k);
     {
-        const res = try computeFieldRelo(&local, &kernel, s.coreRelo(0));
+        const res = try computeFieldRelo(&local, &kernel, try s.coreRelo(0));
         try testing.expect(res.exists);
         const f = res.field.?;
         try testing.expect(res.value > 0); // it MOVED
@@ -1877,7 +1909,7 @@ test "CO-RE: relocate a real clang object against /sys/kernel/btf/vmlinux" {
     // relo[1]: task_struct.comm[0] — a member reached by name, then an ARRAY
     // step by index. `comm` is `char[16]` (TASK_COMM_LEN) on every kernel.
     {
-        const res = try computeFieldRelo(&local, &kernel, s.coreRelo(1));
+        const res = try computeFieldRelo(&local, &kernel, try s.coreRelo(1));
         try testing.expect(res.exists);
         const f = res.field.?;
         try testing.expectEqual(@as(u64, 1), f.byte_size);
@@ -1892,14 +1924,14 @@ test "CO-RE: relocate a real clang object against /sys/kernel/btf/vmlinux" {
     if (kernel.findByNameKind("sk_buff", .@"struct")) |skb_k| {
         const skb_size = try kernel.sizeOf(skb_k);
         {
-            const res = try computeFieldRelo(&local, &kernel, s.coreRelo(2));
+            const res = try computeFieldRelo(&local, &kernel, try s.coreRelo(2));
             try testing.expect(res.exists);
             try testing.expect(res.value > 0); // NOT at byte 0 like the fixture
             try testing.expect(res.value < skb_size);
             try testing.expectEqual(@as(u64, 4), res.field.?.byte_size);
         }
         {
-            const res = try computeFieldRelo(&local, &kernel, s.coreRelo(3));
+            const res = try computeFieldRelo(&local, &kernel, try s.coreRelo(3));
             try testing.expect(res.exists);
             const f = res.field.?;
             // Structural facts that hold on any kernel where fclone is still
@@ -3070,4 +3102,128 @@ test "mutation 2026-11-27: enumerator relocations: access spec, enum64 locals, c
     try t2.finish();
     defer t2.deinit();
     try testing.expectError(error.AmbiguousRelocation, computeRelo(lb, &t2.parsed, typeRelo(11, l_e, a01)));
+}
+
+// ── no-panic sweep 2026-12-22 ───────────────────────────────────────────────
+
+test "no-panic: a record index past the count" {
+    const s: SectionInfo = .{ .sec_name_off = 0, .count = 1, .rec_size = 16, .records = &@as([16]u8, @splat(0)) };
+    _ = try s.coreRelo(0);
+    try testing.expectError(error.IndexOutOfRange, s.raw(1));
+    try testing.expectError(error.IndexOutOfRange, s.funcInfo(1));
+    try testing.expectError(error.IndexOutOfRange, s.lineInfo(1));
+    try testing.expectError(error.IndexOutOfRange, s.coreRelo(std.math.maxInt(u32)));
+}
+
+test "no-panic: a qualifier cycle at the end of a field's type" {
+    var t = try TestBlob.init();
+    const n_s = try t.str("S");
+    const n_x = try t.str("x");
+    const a00 = try t.str("0:0");
+    const s = try t.rec(n_s, btf.K_STRUCT, 1, false, 4, &.{ n_x, 2, 0 });
+    _ = try t.rec(0, 10, 0, false, 2, &.{}); // id 2: a const of itself
+    try t.finish();
+    defer t.deinit();
+    try testing.expectError(error.TypeChainTooDeep, computeRelo(&t.parsed, &t.parsed, typeRelo(3, s, a00))); // FIELD_SIGNED
+}
+
+test "no-panic: pointer cycles on both sides end the compatibility check" {
+    var t = try TestBlob.init();
+    const a0 = try t.str("0");
+    const n_t = try t.str("T");
+    _ = try t.rec(0, btf.K_PTR, 0, false, 1, &.{}); // id 1: a pointer to itself
+    const td = try t.rec(n_t, btf.K_TYPEDEF, 0, false, 1, &.{});
+    try t.finish();
+    defer t.deinit();
+    try testing.expectError(error.TypeChainTooDeep, computeRelo(&t.parsed, &t.parsed, typeRelo(7, td, a0)));
+}
+
+test "no-panic: a bitfield on a type no load can hold" {
+    var t = try TestBlob.init();
+    const n_s = try t.str("S");
+    const n_x = try t.str("x");
+    const n_b = try t.str("B");
+    const a00 = try t.str("0:0");
+    const big = try t.rec(n_b, btf.K_STRUCT, 0, false, 16, &.{});
+    // kflag: the member's offset word is (bit_size << 24) | bit_offset
+    const s = try t.rec(n_s, btf.K_STRUCT, 1, true, 16, &.{ n_x, big, (100 << 24) | 0 });
+    try t.finish();
+    defer t.deinit();
+    for ([_]u32{ 0, 4, 5 }) |kind| { // byte offset, lshift, rshift
+        try testing.expectError(error.BitfieldTooWide, computeRelo(&t.parsed, &t.parsed, typeRelo(kind, s, a00)));
+    }
+}
+
+test "no-panic: type matching that would take exponential time is refused" {
+    var t = try TestBlob.init();
+    const a0 = try t.str("0");
+    const n_t = try t.str("T");
+    const na = try t.str("a");
+    const nb = try t.str("b");
+    var inner = try t.rec(0, btf.K_INT, 0, false, 4, &.{32});
+    for (0..30) |i| {
+        var buf: [8]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "N{d}", .{i});
+        inner = try t.rec(try t.str(name), btf.K_STRUCT, 2, false, 8, &.{ na, inner, 0, nb, inner, 32 });
+    }
+    const td = try t.rec(n_t, btf.K_TYPEDEF, 0, false, inner, &.{});
+    try t.finish();
+    defer t.deinit();
+    try testing.expectError(error.TypeSearchTooWide, computeRelo(&t.parsed, &t.parsed, typeRelo(12, td, a0)));
+}
+
+test "no-panic: field offsets that leave u64" {
+    const Case = struct { local_off: u32, target_off: u32, anonymous: bool = false, by_position: bool = false };
+    for ([_]Case{
+        .{ .local_off = 0xFFFF_FFF8, .target_off = 0 }, // the local walk
+        .{ .local_off = 0, .target_off = 0xFFFF_FFF8 }, // the target walk
+        .{ .local_off = 0, .target_off = 0xFFFF_FFF8, .anonymous = true }, // an anonymous member
+        // an anonymous step of the local path, taken by position
+        .{ .local_off = 0, .target_off = 0xFFFF_FFF8, .anonymous = true, .by_position = true },
+    }) |c| {
+        var sides: [2]TestBlob = undefined;
+        var access: u32 = 0;
+        var root: u32 = 0;
+        for (&sides, [_]u32{ c.local_off, c.target_off }, 0..) |*b, off, side| {
+            b.* = try TestBlob.init();
+            const n_s = try b.str("S");
+            const n_n = try b.str("n");
+            const n_x = try b.str("x");
+            const a = try b.str(if (c.by_position) "4294967295:0:0:0" else "4294967295:0:0");
+            const int4 = try b.rec(0, btf.K_INT, 0, false, 4, &.{32});
+            // `S.n.x`; the anonymous form puts `x` in an unnamed struct inside
+            // `n`, at the offset that overflows.
+            const n_ty = if (c.by_position or (side == 1 and c.anonymous)) blk: {
+                const unnamed = try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ n_x, int4, 0 });
+                break :blk try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ 0, unnamed, if (side == 0) 0 else off });
+            } else try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ n_x, int4, if (c.anonymous) 0 else off });
+            // index 0xffff_ffff times 2^29 bytes is just under 2^64 bits
+            const s = try b.rec(n_s, btf.K_STRUCT, 1, false, 1 << 29, &.{ n_n, n_ty, off });
+            if (side == 0) {
+                access = a;
+                root = s;
+            }
+            try b.finish();
+        }
+        defer for (&sides) |*b| b.deinit();
+        try testing.expectError(error.FieldOffsetOverflow, computeRelo(&sides[0].parsed, &sides[1].parsed, typeRelo(0, root, access)));
+    }
+}
+
+test "no-panic: a qualifier cycle under a type relocation" {
+    var t = try TestBlob.init();
+    const a0 = try t.str("0");
+    _ = try t.rec(0, 10, 0, false, 1, &.{}); // id 1: a const of itself
+    try t.finish();
+    defer t.deinit();
+    try testing.expectError(error.TypeChainTooDeep, computeRelo(&t.parsed, &t.parsed, typeRelo(8, 1, a0)));
+}
+
+test "no-panic: record access is bounded by the count and by the bytes" {
+    var records: [16]u8 = @splat(0);
+    const short: SectionInfo = .{ .sec_name_off = 0, .rec_size = 8, .count = 1, .records = &records };
+    try testing.expectError(error.IndexOutOfRange, short.raw(1));
+    const long: SectionInfo = .{ .sec_name_off = 0, .rec_size = 8, .count = 3, .records = &records };
+    try testing.expectError(error.IndexOutOfRange, long.raw(2));
+    try testing.expectEqual(@as(usize, 8), (try long.raw(1)).len);
 }

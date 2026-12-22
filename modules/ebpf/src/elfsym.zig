@@ -134,6 +134,9 @@ const SHN_UNDEF: u16 = elf.SHN_UNDEF;
 const max_sections: u64 = 1 << 16;
 const max_segments: u64 = 1 << 12;
 const max_table_bytes: u64 = 64 << 20;
+/// A section or symbol name longer than this reads as "": every name is looked
+/// up once per header or symbol, so its length must not grow with the file.
+pub const max_name_bytes: usize = 16 << 10;
 
 pub const ResolveError = error{
     FileOpenFailed,
@@ -205,7 +208,7 @@ pub fn vaddrToFileOffset(segments: []const Segment, vaddr: u64) ?u64 {
         if (vaddr < s.p_vaddr) continue;
         const delta = vaddr - s.p_vaddr;
         if (delta >= s.p_filesz) continue;
-        return s.p_offset + delta;
+        return std.math.add(u64, s.p_offset, delta) catch null;
     }
     return null;
 }
@@ -452,11 +455,12 @@ fn searchTable(
 /// True when the NUL-terminated string at `s` equals `want`, either exactly
 /// or up to a `@`/`@@` version suffix.
 fn nameMatches(s: []const u8, want: []const u8) bool {
-    const end = std.mem.findScalar(u8, s, 0) orelse s.len;
-    const full = s[0..end];
-    if (std.mem.eql(u8, full, want)) return true;
-    const at = std.mem.findScalar(u8, full, '@') orelse return false;
-    return std.mem.eql(u8, full[0..at], want);
+    // `s` runs to the end of the string table: looking for its NUL first would
+    // make a search over a table without NULs quadratic.
+    if (!std.mem.startsWith(u8, s, want)) return false;
+    if (std.mem.findScalar(u8, want, 0) != null) return false;
+    if (s.len == want.len or s[want.len] == 0) return true;
+    return s[want.len] == '@' and std.mem.findScalar(u8, want, '@') == null;
 }
 
 // ── whole-image reader: sections BY NAME ────────────────────────────────────
@@ -702,8 +706,9 @@ pub const SHF_EXECINSTR: u64 = 0x4;
 fn cstr(strings: []const u8, off: u32) []const u8 {
     if (off >= strings.len) return "";
     const s = strings[off..];
-    const end = std.mem.findScalar(u8, s, 0) orelse s.len;
-    return s[0..end];
+    const window = s[0..@min(s.len, max_name_bytes + 1)];
+    const end = std.mem.findScalar(u8, window, 0) orelse window.len;
+    return if (end > max_name_bytes) "" else s[0..end];
 }
 
 /// Parse an ELF64 image already in memory. With `own_bytes`, the returned
@@ -2420,4 +2425,29 @@ test "resolve: no section table means shentsize is not consulted" {
         gpa.free(path);
     }
     try testing.expectError(error.SymbolNotFound, resolve(gpa, path, "flat_fn"));
+}
+
+test "no-panic: a load segment near the top of the file offsets" {
+    const segs = [_]Segment{.{ .p_offset = std.math.maxInt(u64) - 4, .p_vaddr = 0x1000, .p_filesz = 0x100, .p_memsz = 0x100 }};
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64) - 4), vaddrToFileOffset(&segs, 0x1000));
+    try testing.expectEqual(@as(?u64, null), vaddrToFileOffset(&segs, 0x1008));
+}
+
+test "no-panic: matching and reading a name does not depend on the string table's length" {
+    try testing.expect(nameMatches("foo\x00bar", "foo"));
+    try testing.expect(nameMatches("foo", "foo"));
+    try testing.expect(nameMatches("foo@@V1\x00", "foo"));
+    try testing.expect(nameMatches("foo@@V1\x00", "foo@@V1"));
+    try testing.expect(!nameMatches("foo@@V1\x00", "foo@"));
+    try testing.expect(!nameMatches("foobar\x00", "foo"));
+    try testing.expect(!nameMatches("fo\x00", "foo"));
+    try testing.expect(!nameMatches("foo\x00bar", "foo\x00bar"));
+    const long = try testing.allocator.alloc(u8, max_name_bytes + 2);
+    defer testing.allocator.free(long);
+    @memset(long, 'a');
+    try testing.expectEqualStrings("", cstr(long, 0));
+    try testing.expectEqual(max_name_bytes, cstr(long, 2).len);
+    long[long.len - 1] = 0;
+    try testing.expectEqualStrings("", cstr(long, 0));
+    try testing.expectEqual(max_name_bytes, cstr(long, 1).len);
 }
