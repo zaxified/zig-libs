@@ -206,12 +206,33 @@ const Parser = struct {
         // trailing letters or digits belong to the token, which is then no number
         if (p.i < p.s.len and alnum(p.s[p.i])) return error.InvalidText;
         if (!p.mode.build) return .null;
-        return .{ .number = p.number(p.a, p.s[start..p.i]) catch |e| return switch (e) {
-            error.InvalidText => error.InvalidText,
-            error.OutOfRange => error.OutOfRange,
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.Unsupported,
-        } };
+        return .{
+            .number = p.number(p.a, p.s[start..p.i]) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                // the server reads the next token before `numeric_in` sees this one
+                // (`parse_scalar`): a token that is none is the error it reports
+                try p.nextToken();
+                return switch (e) {
+                    error.InvalidText => error.InvalidText,
+                    error.OutOfRange => error.OutOfRange,
+                    else => error.Unsupported,
+                };
+            },
+        };
+    }
+
+    /// `InvalidText` when what follows is no token; whether one may stand here is
+    /// not asked. The parser is of no use afterwards.
+    fn nextToken(p: *Parser) Error!void {
+        p.ws();
+        if (p.i >= p.s.len) return;
+        switch (p.s[p.i]) {
+            '{', '}', '[', ']', ',', ':' => {},
+            else => {
+                p.mode.build = false;
+                _ = try p.value();
+            },
+        }
     }
 
     /// `json_lex_string`, `pos` at the opening quote.

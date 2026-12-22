@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix (which error):** a `jsonb` text with a number past `numeric` followed by something that is no
+  token (`[1e99999999999 x]`) is `InvalidText` (22P02), as on the server, which reads the next token before
+  `numeric_in` sees the number; it was `OutOfRange` (or `Unsupported` for an exponent past 1000). Valid texts are
+  read as before. Found by the delta mutation of the JSON code, whose survivors became 25 further texts in the tests.
 - **2026-12-22** — **NEW, BREAKING (`ast.Func`, value type):** `jsonb` and `json` in a rule (Backlog G6). New arms:
   `ast.Type.jsonb` and `ast.Type.json` (a column declared `jsonb` or `json` was `.other` before and is now one of
   them), `ast.Value.jsonb` (a parsed `*const jsonb.Json`) and `ast.Value.json` (the text as written), and in `ast.Func`
