@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-02 · mutation 2026-11-27 (737/781, 44 eq) · src f9ce97bf9904e402
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ETHTOOL_FUZZ) · ct n/a — netlink ethtool queries (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ETHTOOL_FUZZ) · ct n/a — netlink ethtool queries (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; no finding above LOW, no code change)
 
 **Performance:** not measured
 
@@ -463,7 +463,42 @@ test time and skips when no interface answers.
   the score holds on any runner. No production defect. 48 tests (`src/mutation_test.zig`, `client.zig`,
   `ioctl.zig`).
 
+## No-panic sweep 2026-12-22
+
+Checked, by group:
+
+- **Reply decoders:** `bitset.parse` and the `Bitset` queries (`isSet`, `isSetByName`, `inMask`,
+  `nameOf`, `byName`, `count`, `maskCount`), `header.parse`/`parseLeading`/`find`, the `parse*`
+  function of `link`, `params` (with `readU64`), `features`, `stats` (with `group`, `groupName`,
+  `StringSet.get`/`indexOf`, `byId`), `eee_fec`, `wol`, `privflags`, `debug`, `tsinfo`, `rss`,
+  `moduleinfo`, `phy_tunnel`, `plca_mm`, and `parseNotification`, `client.errnoToError`: a short,
+  long or wrong-width attribute is an error; every enum read off the wire is non-exhaustive and as
+  wide as its attribute; word, bit, string, group, table, lane and EEPROM counts have ceilings;
+  a second owned attribute is refused before it can leak the first.
+- **Request builders:** every `build*`/`append*` (bitset, header, the files above): a bad name,
+  a mismatched word count or a nest past 65535 bytes is `InvalidRequest`.
+- **The two ioctls:** `validateName`, `drvinfo` and the `DriverInfo` accessors, `driverStats`,
+  `assembleStats` (counts checked against each other and against `max_stats` before any read),
+  `DriverStats.count`/`name`/`value`/`find`.
+- **`Ethtool` methods** (every GET, SET and `*All` dump, `raw`, `findMcastGroupId`, the multicast
+  calls) and **`EventSocket`**: a walk stops at 65536 datagrams; an error part way frees what was
+  collected.
+- The `unreachable`s are internal: the hard-coded family name, a flag attribute, the six-byte
+  SecureOn password. No source change.
+
 ## Backlog / deferred
+
+No-panic sweep 2026-12-22 (LOW, not fixed):
+
+- `DriverStats.name(i)`/`value(i)` index without a check: `i >= count()` is the caller's error and
+  unchecked in ReleaseFast.
+- A bit name with an embedded NUL (`appendNamedValues`, `appendNameList`) reaches the kernel cut at
+  the NUL, naming another bit.
+- A dump the kernel marks `NLM_F_DUMP_INTR` is returned as complete.
+- A walk given up part way (a malformed message) leaves the kernel's dump open on the socket.
+- A struct built by hand with a length above its buffer (`header.Device.name_len`, the PHY name
+  lengths) makes its accessor slice past it.
+- `Ethtool.raw` with 4 GiB of attributes overflows the netlink length field.
 
 Reachable through `Ethtool.raw`, not modelled; all fit CONVENTIONS §2 (netlink over raw syscalls, no libc).
 
