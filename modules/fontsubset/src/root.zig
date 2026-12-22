@@ -377,9 +377,18 @@ pub const GlyphSet = struct {
 
 pub const Options = struct {
     /// Keep the instructions that fit TrueType outlines to a coarse pixel
-    /// grid. Paper and today's screens do without; a subset is then often half
-    /// the size. CFF subsets keep their hints either way: they are small.
+    /// grid, and the hints of CFF outlines (stems, hint masks, the Private
+    /// DICT's blue values and stem snaps). Paper and today's screens do
+    /// without; a TrueType subset is then often half the size. Off, a CFF
+    /// charstring loses its hint operators the way fontTools' `remove_hints`
+    /// does; a charstring that cannot be dehinted safely (stack arithmetic
+    /// before a hint operator) keeps its hints.
     hinting: bool = true,
+    /// CFF only: inline every subroutine call, so the subset has no
+    /// subroutines (fontTools' `desubroutinize`). Larger, but needs no
+    /// subroutine bias or nesting limit at the reader. A charstring whose
+    /// subroutine number is not a literal is refused as `Malformed`.
+    desubroutinize: bool = false,
     /// Subset although the font's `fsType` forbids it (the caller has a licence
     /// that says otherwise).
     ignore_embedding: bool = false,
@@ -510,7 +519,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         },
         .cff => {
             const c: cff.Cff = try .parse(font.cff.?);
-            program = try cff.subset(gpa, &c, all.order.items);
+            program = try cff.subset(gpa, &c, all.order.items, .{ .hinting = opts.hinting, .desubroutinize = opts.desubroutinize });
             try tables.append(gpa, .{ .name = "CFF ", .data = program });
         },
     }
@@ -885,13 +894,16 @@ const VarBoxes = struct {
         if (depth > max_component_depth) return error.Malformed;
         const g = &cx.glyphs[i];
         switch (g.kind) {
-            .empty => {},
+            // every visit costs a step, or a tangle of composites over empty glyphs
+            // (each part held twice, level after level) would be walked 2^depth times
+            .empty => try variation.spend(cx.budget, 1),
             .simple => {
                 try variation.spend(cx.budget, g.pts.len / 2);
                 try out.ensureUnusedCapacity(cx.arena, g.pts.len);
                 for (g.pts) |p| out.appendAssumeCapacity(variation.otRound(p));
             },
             .composite => {
+                try variation.spend(cx.budget, 1 + g.comps.len);
                 const base = out.items.len;
                 for (g.comps, 0..) |c, k| {
                     const child_at = out.items.len;
@@ -1248,11 +1260,16 @@ fn keptCharacters(gpa: Allocator, font: *const Font, set: *const GlyphSet) Subse
             const t = map.table;
             const groups = try at(u32, t, 12);
             if (groups > (t.len -| 16) / 12) return error.Malformed;
+            var covered: usize = 0; // the characters the groups name together
             for (0..groups) |i| {
                 const first = try at(u32, t, 16 + i * 12);
                 const last = try at(u32, t, 20 + i * 12);
                 const g0 = try at(u32, t, 24 + i * 12);
                 if (last < first or first > 0x10ffff or g0 > 0xffff) continue;
+                // groups are sorted and apart; ones lying over each other make the walk below
+                // as long as their number times the glyphs, a few bytes a group
+                covered += @min(last, 0x10ffff) - first + 1;
+                if (covered > 0x110000) return error.Malformed;
                 const g_end = @min(@as(u64, g0) + (last - first), 0xffff);
                 const from = std.sort.lowerBound(u16, ids, @as(u16, @intCast(g0)), orderU16);
                 for (ids[from..]) |g| {
@@ -1415,7 +1432,8 @@ fn faceOffset(data: []const u8, index: u32) Error!usize {
     const n = try faceCount(data);
     if (index >= n) return error.NoSuchFace;
     if (try at(u32, data, 0) != tag("ttcf")) return 0;
-    return try at(u32, data, 12 + @as(usize, index) * 4);
+    const rec = std.math.mul(usize, index, 4) catch return error.Malformed; // 32-bit usize
+    return try at(u32, data, std.math.add(usize, 12, rec) catch return error.Malformed);
 }
 
 /// The table directory. Read in any order: some fonts do not sort it.
@@ -1636,6 +1654,7 @@ const fixture = @embedFile("testdata/fixture.ttf");
 test {
     _ = @import("fuzz_test.zig");
     _ = @import("cff.zig");
+    _ = @import("dehint.zig");
     _ = @import("woff_test.zig");
     _ = @import("layout_test.zig");
     _ = @import("var.zig");
@@ -3042,4 +3061,58 @@ test "a component placed by a point the glyph does not have" {
     defer gpa.free(bytes);
     if (comps[1].flags & flag_args_are_words != 0) put(u16, bytes, first_at, 50) else bytes[first_at] = 50;
     try testing.expectError(error.Malformed, subset(gpa, &(try Font.parse(bytes, 0)), &set, .{}));
+}
+
+// ── no-panic sweep, 2026-12-22 ──────────────────────────────────────────────
+
+test "sweep: a tangle of composites is paid for from the budget, empty leaves and composites too" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // glyph i holds glyph i+1 twice, scaled (so every point is drawn, not boxed): 2^depth
+    // visits of the empty last glyph
+    for ([_]usize{ 3, 20 }, [_]bool{ true, false }) |depth, fits| {
+        var set: GlyphSet = try .init(gpa);
+        defer set.deinit(gpa);
+        for (1..depth + 1) |g| _ = try set.add(gpa, @intCast(g));
+        const glyphs = try arena.alloc(VarGlyph, depth + 1);
+        for (glyphs[0..depth], 0..) |*g, i| {
+            const c: Comp = .{ .flags = flag_args_xy | flag_scale, .glyph = @intCast(i + 1), .args = .{ 0, 0 }, .transform = &.{ 0x40, 0 } };
+            const comps = try arena.dupe(Comp, &.{ c, c });
+            g.* = .{ .kind = .composite, .contours = -1, .comps = comps, .pts = &.{ 0, 0, 0, 0 } };
+        }
+        glyphs[depth] = .{};
+        var budget: u64 = 1000;
+        var boxes: VarBoxes = .{ .glyphs = glyphs, .all = &set, .arena = arena, .budget = &budget };
+        if (fits) {
+            try testing.expectEqual(@as([4]i64, @splat(0)), try boxes.box(0, 0));
+            try testing.expect(budget < 1000); // it was paid for
+        } else try testing.expectError(error.Malformed, boxes.box(0, 0));
+    }
+}
+
+test "sweep: format 12 groups that lie over each other are refused, not walked once each" {
+    const gpa = testing.allocator;
+    const groups = 40;
+    var map: std.ArrayList(u8) = .empty;
+    defer map.deinit(gpa);
+    try map.appendSlice(gpa, &.{ 0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12 });
+    var head: [16]u8 = @splat(0);
+    put(u16, &head, 0, 12);
+    put(u32, &head, 4, 16 + groups * 12);
+    put(u32, &head, 12, groups);
+    try map.appendSlice(gpa, &head);
+    for (0..groups) |_| { // each of 32 768 characters from U+10000 to glyph 1 on
+        var g: [12]u8 = undefined;
+        put(u32, &g, 0, 0x10000);
+        put(u32, &g, 4, 0x10000 + 0x7fff);
+        put(u32, &g, 8, 1);
+        try map.appendSlice(gpa, &g);
+    }
+    var f: Font = try .parse(fixture, 0);
+    f.cmap = (try pickCmap(map.items)).?;
+    var set = try wholeSet(&f);
+    defer set.deinit(gpa);
+    try testing.expectError(error.Malformed, subset(gpa, &f, &set, .{ .cmap = true }));
 }

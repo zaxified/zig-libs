@@ -322,12 +322,12 @@ pub fn glyfBound(glyf: []const u8, ends: []const u32) Error!usize {
         if (g.len == 0) continue;
         const contours = try at(i16, g, 0);
         if (contours < 0) {
-            total += g.len + 3;
+            total +|= g.len + 3;
         } else if (contours > 0) {
             const c: usize = @intCast(contours);
             const points = @as(usize, try at(u16, g, 8 + c * 2)) + 1;
             const ilen: usize = try at(u16, g, 10 + c * 2);
-            total += 10 + 2 * c + 2 + ilen + 5 * points + 3;
+            total +|= 10 + 2 * c + 2 + ilen + 5 * points + 3; // saturates on a 32-bit usize
         }
     }
     return total;

@@ -98,7 +98,11 @@ def cff_top(font):
     return cff[cff.fontNames[0]]
 
 
-def fd_of(top, gid):
+HINT_KEYS = {"BlueValues", "OtherBlues", "FamilyBlues", "FamilyOtherBlues", "StdHW", "StdVW", "BlueScale", "BlueShift",
+             "BlueFuzz", "StemSnapH", "StemSnapV", "ForceBold", "LanguageGroup", "ExpansionFactor"}
+
+
+def fd_of(top, gid, drop=()):
     """The glyph's FontMatrix (the font dict's, else the Top DICT's) and its
     Private values other than the subroutines."""
     if hasattr(top, "FDArray"):
@@ -108,7 +112,7 @@ def fd_of(top, gid):
     else:
         matrix = top.rawDict.get("FontMatrix") or DEFAULT_MATRIX
         private = top.Private
-    values = {k: v for k, v in private.rawDict.items() if k != "Subrs"}
+    values = {k: v for k, v in private.rawDict.items() if k != "Subrs" and k not in drop}
     return [round(x, 9) for x in matrix], values
 
 
@@ -243,6 +247,66 @@ def fonttools_cff_size(src_path, face, gids):
     buf = io.BytesIO()
     f.save(buf)
     return len(TTFont(io.BytesIO(buf.getvalue())).reader["CFF "])
+
+
+def fonttools_cff_font(src_path, face, gids, hinting, desubroutinize):
+    """The source's CFF glyphs `gids` through fontTools' subsetter with its
+    `hinting` and `desubroutinize` options, read back."""
+    f = TTFont(src_path, fontNumber=face)
+    opts = subset.Options()
+    opts.notdef_outline = True
+    opts.layout_features = []
+    opts.hinting = hinting
+    opts.desubroutinize = desubroutinize
+    opts.drop_tables += ["GSUB", "GPOS", "GDEF", "BASE", "VORG"]
+    s = subset.Subsetter(opts)
+    s.populate(gids=gids)
+    s.subset(f)
+    buf = io.BytesIO()
+    f.save(buf)
+    return TTFont(io.BytesIO(buf.getvalue()))
+
+
+def programs(font, flatten):
+    """Every glyph's charstring program in glyph order; `flatten` has
+    fontTools inline the subroutines first (the programs of two subsets that
+    number their subroutines differently then still compare)."""
+    cff = font["CFF "].cff
+    if flatten:
+        cff.desubroutinize()
+    top = cff[cff.fontNames[0]]
+    out = []
+    for n in font.getGlyphOrder():
+        cs = top.CharStrings[n]
+        cs.decompile()
+        out.append(list(cs.program))
+    return out
+
+
+def check_hints(name, job, ours, font_path):
+    """Our charstrings and Private values against fontTools' subsetter with
+    `hinting` and `desubroutinize` as the job says, glyph by glyph."""
+    gids = sorted(set(job["requested"]))
+    order = job["requested"]
+    theirs = fonttools_cff_font(job["source"], job["face"], gids, job.get("hinting", True), job.get("desubroutinize", False))
+    flatten = not job.get("desubroutinize", False)
+    # a hinted subset keeps the source's charstrings, compared as the outlines
+    ours_programs = programs(TTFont(font_path), flatten)
+    their_programs = programs(theirs, flatten)
+    where = {g: i for i, g in enumerate(gids)}
+    if len(their_programs) != len(gids):
+        fail(name, "fontTools kept %d glyphs, %d asked for" % (len(their_programs), len(gids)))
+    for new, old in enumerate(order):
+        a, b = ours_programs[new], their_programs[where[old]]
+        if a != b:
+            fail(name, "glyph %d (source %d): charstring differs from fontTools'\n  ours   %r\n  theirs %r" % (new, old, a[:24], b[:24]))
+    top, their_top = cff_top(ours), cff_top(theirs)
+    for new, old in enumerate(order):
+        a, b = fd_of(top, new), fd_of(their_top, where[old])
+        if a != b:
+            fail(name, "glyph %d: font dict %r, fontTools' %r" % (new, a, b))
+    return "%d charstrings and their Private values equal fontTools' (hinting %s%s)" % (
+        len(order), "kept" if job.get("hinting", True) else "off", ", desubroutinized" if not flatten else "")
 
 
 LAYOUT = ("GSUB", "GPOS", "GDEF")
@@ -429,6 +493,7 @@ def check(job_path):
             if n != "cid%05d" % i:
                 fail(name, "glyph %d is %s" % (i, n))
         src_top = cff_top(src)
+        drop = () if job.get("hinting", True) else HINT_KEYS
     if len(order) < len(laid):
         fail(name, "%d glyphs, fewer than the %d asked for and reached by fontTools' closure" % (len(order), len(laid)))
     for new, old in enumerate(laid):
@@ -437,8 +502,8 @@ def check(job_path):
             fail(name, "glyph %d (source %d): outline differs\n  ours   %r\n  source %r" % (new, old, a[:6], b[:6]))
         if ours["hmtx"][order[new]] != src["hmtx"][src_order[old]]:
             fail(name, "glyph %d: metrics %r, source %r" % (new, ours["hmtx"][order[new]], src["hmtx"][src_order[old]]))
-        if cff and fd_of(top, new) != fd_of(src_top, old):
-            fail(name, "glyph %d: font dict %r, source %r" % (new, fd_of(top, new), fd_of(src_top, old)))
+        if cff and fd_of(top, new) != fd_of(src_top, old, drop):
+            fail(name, "glyph %d: font dict %r, source %r" % (new, fd_of(top, new), fd_of(src_top, old, drop)))
     web = ("cmap", "name", "OS/2", "post")
     if job["cmap"]:
         for tag in web:
@@ -475,6 +540,8 @@ def check(job_path):
         except Exception as e:  # it renumbers only numbers written before the call
             theirs = "fails, %s" % type(e).__name__
         size = ", CFF %d bytes (fontTools' subsetter: %s)" % (len(ours.reader["CFF "]), theirs)
+    if cff and (not job.get("hinting", True) or job.get("desubroutinize", False)):
+        extra += "; " + check_hints(name, job, ours, font_path)
     print("ok %s: %d glyphs drawn equal, %s%s" % (name, len(requested), extra, size))
 
 

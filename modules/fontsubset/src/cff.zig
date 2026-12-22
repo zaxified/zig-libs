@@ -13,6 +13,10 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const dehint = @import("dehint.zig");
+
+/// What a subset does to the charstrings besides keeping the glyphs asked for.
+pub const Options = dehint.Options;
 
 pub const Error = error{
     /// A table ends early, or an offset, count or charstring is impossible.
@@ -27,13 +31,23 @@ pub const SubsetError = Error || Allocator.Error;
 
 /// Type 2 limits (#5177, appendix B): the argument stack and the nesting of
 /// subroutine calls.
-const max_stack = 48;
-const max_depth = 10;
+pub const max_stack = 48;
+pub const max_depth = 10;
 /// Tokens one glyph may run, subroutines included; a glyph of a real font runs
 /// a few hundred. Bounds a font whose subroutines call each other many times.
-const max_ops = 1 << 16;
+pub const max_ops = 1 << 16;
+/// Tokens all glyphs of a subset may run together: room for any real font, and a
+/// share of the table's size. `max_ops` a glyph alone would let a table of
+/// two bytes a glyph cost 65 536 tokens each.
+pub fn opsBudget(table_len: usize) u64 {
+    return (1 << 24) + 64 * @as(u64, table_len);
+}
+/// The Private DICTs and local subroutines of the font dicts together may not be
+/// longer than the table plus this: a font does not hold more than it is long, and
+/// 256 dicts that name one big DICT would be 256 copies of it in a subset.
+const max_private_extra = 1 << 16;
 /// FDSelect stores a font dict's number in a byte.
-const max_fds = 256;
+pub const max_fds = 256;
 
 fn at(comptime T: type, data: []const u8, off: usize) error{Malformed}!T {
     const n = @divExact(@bitSizeOf(T), 8);
@@ -89,11 +103,11 @@ fn offsetAt(offsets: []const u8, size: u8, i: usize) usize {
 }
 
 /// Key-value pairs, operands before their operator (#5176 §4).
-const Dict = struct {
+pub const Dict = struct {
     data: []const u8,
     pos: usize = 0,
 
-    const Entry = struct {
+    pub const Entry = struct {
         /// One byte, or 0x0c00 | the second byte of an escaped operator.
         op: u16,
         operands: []const u8,
@@ -102,7 +116,7 @@ const Dict = struct {
         bytes: []const u8,
 
         /// The operands, which must be `n` integers.
-        fn ints(e: Entry, comptime n: usize) error{Malformed}![n]i32 {
+        pub fn ints(e: Entry, comptime n: usize) error{Malformed}![n]i32 {
             if (e.count != n) return error.Malformed;
             var out: [n]i32 = undefined;
             var pos: usize = 0;
@@ -115,7 +129,7 @@ const Dict = struct {
         }
     };
 
-    fn next(d: *Dict) error{Malformed}!?Entry {
+    pub fn next(d: *Dict) error{Malformed}!?Entry {
         if (d.pos >= d.data.len) return null;
         const start = d.pos;
         var count: usize = 0;
@@ -137,6 +151,17 @@ const Dict = struct {
         }
     }
 };
+
+/// The Private DICT values that only hints use (fontTools' `remove_hints` drops
+/// these): BlueValues, OtherBlues, FamilyBlues, FamilyOtherBlues, StdHW, StdVW,
+/// BlueScale, BlueShift, BlueFuzz, StemSnapH, StemSnapV, ForceBold, LanguageGroup,
+/// ExpansionFactor.
+fn isHintValue(op: u16) bool {
+    return switch (op) {
+        6, 7, 8, 9, 10, 11, 0x0c09, 0x0c0a, 0x0c0b, 0x0c0c, 0x0c0d, 0x0c0e, 0x0c11, 0x0c12 => true,
+        else => false,
+    };
+}
 
 const op_private: u16 = 18;
 const op_subrs: u16 = 19;
@@ -182,7 +207,7 @@ fn offsetIn(v: i32, len: usize) error{Malformed}!usize {
 }
 
 /// The number added to a subroutine's operand (#5177 §4.7).
-fn bias(count: usize) i32 {
+pub fn bias(count: usize) i32 {
     return if (count < 1240) 107 else if (count < 33900) 1131 else 32768;
 }
 
@@ -256,7 +281,12 @@ pub const Cff = struct {
             const p = private orelse return error.Malformed;
             c.private = try slice(data, p[1], p[0]);
         }
-        for (0..c.fdCount()) |i| _ = try c.fd(i);
+        var held: u64 = 0;
+        for (0..c.fdCount()) |i| {
+            const f = try c.fd(i);
+            held += f.private.len + f.subrs.offsets.len + f.subrs.data.len;
+        }
+        if (held > data.len + @as(u64, max_private_extra)) return error.Malformed;
         return c;
     }
 
@@ -339,7 +369,7 @@ fn slice(data: []const u8, offset: i32, len: i32) error{Malformed}![]const u8 {
 // ── charstrings ─────────────────────────────────────────────────────────────
 
 /// A Type 2 number: its length and its value when it is an integer.
-fn t2Number(s: []const u8) error{Malformed}!struct { usize, ?i32 } {
+pub fn t2Number(s: []const u8) error{Malformed}!struct { usize, ?i32 } {
     const b = s[0];
     return switch (b) {
         32...246 => .{ 1, @as(i32, b) - 139 },
@@ -355,7 +385,7 @@ fn t2Number(s: []const u8) error{Malformed}!struct { usize, ?i32 } {
 }
 
 /// The shortest Type 2 encoding of an integer.
-fn putT2Int(gpa: Allocator, out: *std.ArrayList(u8), v: i32) Allocator.Error!void {
+pub fn putT2Int(gpa: Allocator, out: *std.ArrayList(u8), v: i32) Allocator.Error!void {
     if (v >= -107 and v <= 107) return out.append(gpa, @intCast(v + 139));
     if (v >= 108 and v <= 1131) {
         const w: u16 = @intCast(v - 108);
@@ -370,7 +400,7 @@ fn putT2Int(gpa: Allocator, out: *std.ArrayList(u8), v: i32) Allocator.Error!voi
     return out.appendSlice(gpa, &b);
 }
 
-const Kind = enum(u1) { local, global };
+pub const Kind = enum(u1) { local, global };
 
 /// A subroutine number written just before its call, to be renumbered.
 const Edit = struct { cs: u32, pos: u32, kind: Kind, fd: u8, old: u16 };
@@ -388,7 +418,7 @@ const Sub = struct {
 
 /// Charstrings are numbered for the edits: glyphs by their new id, global
 /// subroutines above them, local ones above those, by font dict.
-fn csId(kind: Kind, fd: usize, i: usize) u32 {
+pub fn csId(kind: Kind, fd: usize, i: usize) u32 {
     return @intCast(switch (kind) {
         .global => 0x10000 + i,
         .local => (2 + fd) * 0x10000 + i,
@@ -418,11 +448,21 @@ const Analysis = struct {
     keep_local: bool = false,
     /// A global subroutine calls a local one.
     local_in_global: bool = false,
+    /// Tokens left for all glyphs together.
+    ops_left: u64,
+    /// Charstrings hint removal or desubroutinizing wrote anew.
+    over: ?*const dehint.Overrides = null,
 
     fn deinit(a: *Analysis) void {
         a.gpa.free(a.global);
         for (a.local) |l| a.gpa.free(l);
         a.edits.deinit(a.gpa);
+    }
+
+    /// A charstring of the font (`id` as `csId`), or what hint removal made of it.
+    fn bytesOf(a: *const Analysis, id: u32, from: error{Malformed}![]const u8) error{Malformed}![]const u8 {
+        if (a.over) |o| if (o.get(id)) |b| return b;
+        return from;
     }
 
     /// The glyph's font dict, read once; its subroutines' records allocated.
@@ -440,7 +480,7 @@ const Analysis = struct {
         const f = a.cff.fdOf(old);
         _ = try a.useFd(f);
         var r: Run = .{};
-        _ = try a.exec(&r, try a.cff.charstrings.get(old), new, true, false, f, 0);
+        _ = try a.exec(&r, try a.bytesOf(new, a.cff.charstrings.get(old)), new, true, false, f, 0);
     }
 
     const Flow = enum { returned, ended };
@@ -450,7 +490,8 @@ const Analysis = struct {
         var last_number: ?u32 = null;
         while (pos < cs.len) {
             r.ops += 1;
-            if (r.ops > max_ops) return error.Malformed;
+            if (r.ops > max_ops or a.ops_left == 0) return error.Malformed;
+            a.ops_left -= 1;
             const b = cs[pos];
             if (b >= 32 or b == 28) {
                 const len, const v = try t2Number(cs[pos..]);
@@ -508,7 +549,7 @@ const Analysis = struct {
                         a.keep_global = true;
                         a.keep_local = true;
                     }
-                    const flow = try a.exec(r, try subrs.get(@intCast(i)), sid, first, in_global or kind == .global, f, depth + 1);
+                    const flow = try a.exec(r, try a.bytesOf(sid, subrs.get(@intCast(i))), sid, first, in_global or kind == .global, f, depth + 1);
                     if (flow == .ended) return .ended;
                 },
                 12 => {
@@ -666,11 +707,13 @@ fn fontDict(gpa: Allocator, out: *std.ArrayList(u8), matrix: ?[]const u8, privat
 
 /// The subset of the glyphs `order` (old ids, in their new order) as a
 /// CID-keyed CFF table, CID = new glyph id. The caller frees it.
-pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16) SubsetError![]u8 {
+pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16, opts: Options) SubsetError![]u8 {
     if (order.len == 0 or order.len > c.charstrings.count) return error.Malformed;
+    var over = try dehint.run(gpa, c, order, opts);
+    defer if (over) |*o| o.deinit(gpa);
     const global_subs = try gpa.alloc(Sub, c.global.count);
     @memset(global_subs, .{});
-    var a: Analysis = .{ .gpa = gpa, .cff = c, .global = global_subs };
+    var a: Analysis = .{ .gpa = gpa, .cff = c, .global = global_subs, .ops_left = opsBudget(c.data.len), .over = if (over) |*o| o else null };
     defer a.deinit();
     for (order, 0..) |old, new| try a.glyph(@intCast(new), old);
     std.sort.pdq(Edit, a.edits.items, {}, editLess);
@@ -701,7 +744,7 @@ pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16) SubsetError![]u
     defer tail.deinit(gpa);
     try appendIndex(gpa, &tail, "AdobeIdentity", &.{ 5, 13 }); // strings 391 and 392
     for (a.global, 0..) |s, i| if (global.keeps(s)) {
-        try rewrite(gpa, &scratch, try c.global.get(i), editsOf(a.edits.items, csId(.global, 0, i)), global, &local);
+        try rewrite(gpa, &scratch, try a.bytesOf(csId(.global, 0, i), c.global.get(i)), editsOf(a.edits.items, csId(.global, 0, i)), global, &local);
         try ends.append(gpa, scratch.items.len);
     };
     try appendIndex(gpa, &tail, scratch.items, ends.items);
@@ -734,7 +777,7 @@ pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16) SubsetError![]u
     scratch.clearRetainingCapacity();
     ends.clearRetainingCapacity();
     for (order, 0..) |old, new| {
-        try rewrite(gpa, &scratch, try c.charstrings.get(old), editsOf(a.edits.items, @intCast(new)), global, &local);
+        try rewrite(gpa, &scratch, try a.bytesOf(@intCast(new), c.charstrings.get(old)), editsOf(a.edits.items, @intCast(new)), global, &local);
         try ends.append(gpa, scratch.items.len);
     }
     try appendIndex(gpa, &tail, scratch.items, ends.items);
@@ -752,7 +795,7 @@ pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16) SubsetError![]u
         used_fds[n] = @intCast(i);
         const start = privates.items.len;
         var dict: Dict = .{ .data = f.private };
-        while (try dict.next()) |e| if (e.op != op_subrs) try privates.appendSlice(gpa, e.bytes);
+        while (try dict.next()) |e| if (e.op != op_subrs and (opts.hinting or !isHintValue(e.op))) try privates.appendSlice(gpa, e.bytes);
         const r = local[i];
         if (r.count > 0) {
             try putDictInt(gpa, &privates, privates.items.len - start + 6);
@@ -762,7 +805,7 @@ pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16) SubsetError![]u
         scratch.clearRetainingCapacity();
         ends.clearRetainingCapacity();
         for (a.local[i], 0..) |s, j| if (r.keeps(s)) {
-            try rewrite(gpa, &scratch, try f.subrs.get(j), editsOf(a.edits.items, csId(.local, i, j)), global, &local);
+            try rewrite(gpa, &scratch, try a.bytesOf(csId(.local, i, j), f.subrs.get(j)), editsOf(a.edits.items, csId(.local, i, j)), global, &local);
             try ends.append(gpa, scratch.items.len);
         };
         if (r.count > 0) try appendIndex(gpa, &privates, scratch.items, ends.items);
@@ -958,6 +1001,8 @@ const TestFont = struct {
     bytes: std.ArrayList(u8) = .empty,
     cff: Cff = undefined,
     analysis: Analysis = undefined,
+    /// Entries of the Private DICT in front of its Subrs entry.
+    extra: []const u8 = &.{},
 
     fn init(t: *TestFont, glyphs: []const []const u8, locals: []const []const u8, globals: []const []const u8) !void {
         const gpa = testing.allocator;
@@ -972,16 +1017,18 @@ const TestFont = struct {
         const charstrings_at = b.items.len;
         try appendItems(b, glyphs);
         const private_at = b.items.len;
-        try b.appendSlice(gpa, &.{ 29, 0, 0, 0, 6, op_subrs }); // Subrs right behind it
+        try b.appendSlice(gpa, t.extra);
+        try b.appendSlice(gpa, &.{ 29, 0, 0, 0, @intCast(6 + t.extra.len), op_subrs }); // Subrs right behind it
         try appendItems(b, locals);
         const top = b.items[top_at..][0..17];
         top.* = .{ 29, 0, 0, 0, 0, op_charstrings, 29, 0, 0, 0, 6, 29, 0, 0, 0, 0, op_private };
+        top[10] = @intCast(6 + t.extra.len);
         put(i32, top, 1, @intCast(charstrings_at));
         put(i32, top, 12, @intCast(private_at));
         t.cff = try .parse(b.items);
         const subs = try gpa.alloc(Sub, t.cff.global.count);
         @memset(subs, .{});
-        t.analysis = .{ .gpa = gpa, .cff = &t.cff, .global = subs };
+        t.analysis = .{ .gpa = gpa, .cff = &t.cff, .global = subs, .ops_left = opsBudget(t.cff.data.len) };
     }
 
     fn deinit(t: *TestFont) void {
@@ -1088,7 +1135,7 @@ test "the subset's header, names, Top DICT, charset and FDSelect" {
     const glyph = [_]u8{ 139, 139, 21, 14 };
     try t.init(&.{ &glyph, &glyph, &glyph }, &.{}, &.{});
     for ([_][]const u16{ &.{0}, &.{ 0, 2 }, &.{ 0, 2, 1 } }) |order| {
-        const out = try subset(gpa, &t.cff, order);
+        const out = try subset(gpa, &t.cff, order, .{});
         defer gpa.free(out);
         try testing.expectEqualSlices(u8, &.{ 1, 0, 4, 4 }, out[0..4]);
         const c: Cff = try .parse(out);
@@ -1123,8 +1170,8 @@ test "the subset's header, names, Top DICT, charset and FDSelect" {
         // nothing behind the last Private DICT, not even an empty Subrs INDEX
         try testing.expectEqual(out.len, offsetOf(out, p) + p.len);
     }
-    try testing.expectError(error.Malformed, subset(gpa, &t.cff, &.{}));
-    try testing.expectError(error.Malformed, subset(gpa, &t.cff, &.{ 0, 1, 2, 2 }));
+    try testing.expectError(error.Malformed, subset(gpa, &t.cff, &.{}, .{}));
+    try testing.expectError(error.Malformed, subset(gpa, &t.cff, &.{ 0, 1, 2, 2 }, .{}));
 }
 
 fn offsetOf(font: []const u8, part: []const u8) usize {
@@ -1157,7 +1204,7 @@ test "a CID-keyed font's Top DICT, FDSelect and FDArray are checked" {
     defer t.deinit();
     const glyph = [_]u8{ 139, 139, 21, 14 };
     try t.init(&.{ &glyph, &glyph, &glyph }, &.{}, &.{});
-    const font = try subset(gpa, &t.cff, &.{ 0, 1, 2 });
+    const font = try subset(gpa, &t.cff, &.{ 0, 1, 2 }, .{});
     defer gpa.free(font);
     const c: Cff = try .parse(font);
     const cases = [_]struct { op: u16, extra: []const u8, ok: bool }{
@@ -1217,7 +1264,7 @@ test "a FontMatrix of the Top DICT goes to a font dict without one" {
     defer t.deinit();
     const glyph = [_]u8{ 139, 139, 21, 14 };
     try t.init(&.{ &glyph, &glyph }, &.{}, &.{});
-    const font = try subset(gpa, &t.cff, &.{ 0, 1 });
+    const font = try subset(gpa, &t.cff, &.{ 0, 1 }, .{});
     defer gpa.free(font);
     // the ROS's seventeen bytes: a shorter ROS, a FontMatrix and a UniqueID
     const ros = try topEntry(font, op_ros);
@@ -1230,7 +1277,7 @@ test "a FontMatrix of the Top DICT goes to a font dict without one" {
     try testing.expect(c.cid);
     try testing.expectEqualSlices(u8, &matrix, c.matrix.?);
     try testing.expectEqual(null, (try c.fd(0)).matrix);
-    const out = try subset(gpa, &c, &.{ 0, 1 });
+    const out = try subset(gpa, &c, &.{ 0, 1 }, .{});
     defer gpa.free(out);
     const s: Cff = try .parse(out);
     try testing.expectEqual(null, s.matrix);
@@ -1282,4 +1329,147 @@ test "as many stems as before, but a hintmask that fixed fewer mask bytes, keeps
     try testing.expect(!t.analysis.keep_local);
     try t.run(&.{ 0, 1 });
     try testing.expect(t.analysis.keep_local and t.analysis.keep_global);
+}
+
+test "sweep: the tokens of all glyphs together are paid for from one budget" {
+    // as "subroutines that call each other too often": level 3 runs 25 000 tokens a glyph
+    var subs: [5][41]u8 = undefined;
+    var items: [5][]const u8 = undefined;
+    for (&subs, &items, 0..) |*s, *item, k| {
+        if (k == 0) {
+            s[0] = 11;
+            item.* = s[0..1];
+            continue;
+        }
+        for (0..20) |j| s[j * 2 ..][0..2].* = .{ @intCast(139 - 107 + k - 1), 10 };
+        s[40] = 11;
+        item.* = s;
+    }
+    const glyph = [_]u8{ 139 - 107 + 3, 10, 14 };
+    var glyphs: [2700][]const u8 = undefined;
+    var order: [2700]u16 = undefined;
+    for (&glyphs, &order, 0..) |*g, *o, i| {
+        g.* = &glyph;
+        o.* = @intCast(i);
+    }
+    for ([_]usize{ 100, 2700 }, [_]bool{ true, false }) |count, ok| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        try t.init(glyphs[0..count], &items, &.{});
+        if (ok) try t.run(order[0..count]) else try testing.expectError(error.Malformed, t.run(order[0..count]));
+    }
+}
+
+test "sweep: font dicts that share one big Private DICT are refused, not copied once each" {
+    const gpa = testing.allocator;
+    var t: TestFont = .{};
+    defer t.deinit();
+    const glyph = [_]u8{ 139, 139, 21, 14 };
+    try t.init(&.{ &glyph, &glyph }, &.{}, &.{});
+    const font = try subset(gpa, &t.cff, &.{ 0, 1 }, .{});
+    defer gpa.free(font);
+    // a Private DICT of 40 000 bytes (20 000 times the operand 0 and the operator `version`)
+    // and an FDArray of `count` font dicts that all name it
+    for ([_]usize{ 1, 4 }, [_]bool{ true, false }) |count, ok| {
+        var extra: std.ArrayList(u8) = .empty;
+        defer extra.deinit(gpa);
+        for (0..20000) |_| try extra.appendSlice(gpa, &.{ 139, 0 });
+        var fd: [11]u8 = .{ 29, 0, 0, 0, 0, 29, 0, 0, 0, 0, op_private };
+        put(i32, &fd, 1, 40000);
+        put(i32, &fd, 6, @intCast(font.len));
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(gpa);
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(gpa);
+        for (0..count) |_| {
+            try data.appendSlice(gpa, &fd);
+            try ends.append(gpa, data.items.len);
+        }
+        try appendIndex(gpa, &extra, data.items, ends.items);
+        const bytes = try gpa.alloc(u8, font.len + extra.items.len);
+        defer gpa.free(bytes);
+        @memcpy(bytes[0..font.len], font);
+        @memcpy(bytes[font.len..], extra.items);
+        const e = try topEntry(font, op_fd_array);
+        put(i32, bytes, offsetOf(font, e) + 1, @intCast(font.len + 40000));
+        if (ok) _ = try Cff.parse(bytes) else try testing.expectError(error.Malformed, Cff.parse(bytes));
+    }
+}
+
+/// What `subset` writes for glyph 0 of a font of one glyph.
+fn subsetGlyph(t: *TestFont, opts: Options, glyph: []const u8, locals: []const []const u8, globals: []const []const u8) ![]u8 {
+    try t.init(&.{glyph}, locals, globals);
+    const font = try subset(testing.allocator, &t.cff, &.{0}, opts);
+    defer testing.allocator.free(font);
+    const c: Cff = try .parse(font);
+    return testing.allocator.dupe(u8, try c.charstrings.get(0));
+}
+
+test "hinting off drops the stems and hint masks and nothing else" {
+    const gpa = testing.allocator;
+    const hstem = [_]u8{ 149, 159, 1 }; // 10 20 hstem
+    const cases = [_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = &(hstem ++ [_]u8{ 139, 139, 21, 14 }), .out = &.{ 139, 139, 21, 14 } },
+        // an implicit vstem before the hintmask, one mask byte for two stems
+        .{ .in = &(hstem ++ [_]u8{ 149, 159, 19, 0x80, 139, 139, 21, 14 }), .out = &.{ 139, 139, 21, 14 } },
+        // cntrmask as well, and a vstem and vstemhm
+        .{ .in = &([_]u8{ 149, 159, 18, 149, 159, 23, 20, 0xc0, 139, 139, 21, 14 }), .out = &.{ 139, 139, 21, 14 } },
+        // the width stays in front of the first operator
+        .{ .in = &([_]u8{ 150, 149, 159, 1, 139, 139, 21, 14 }), .out = &.{ 150, 139, 139, 21, 14 } },
+        // no hints: untouched
+        .{ .in = &.{ 139, 139, 21, 149, 159, 5, 14 }, .out = &.{ 139, 139, 21, 149, 159, 5, 14 } },
+    };
+    for (cases) |case| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        const kept = try subsetGlyph(&t, .{}, case.in, &.{}, &.{});
+        defer gpa.free(kept);
+        try testing.expectEqualSlices(u8, case.in, kept);
+        var u: TestFont = .{};
+        defer u.deinit();
+        const dropped = try subsetGlyph(&u, .{ .hinting = false }, case.in, &.{}, &.{});
+        defer gpa.free(dropped);
+        try testing.expectEqualSlices(u8, case.out, dropped);
+    }
+}
+
+test "desubroutinize inlines local and global calls with their bias" {
+    const gpa = testing.allocator;
+    // 0 0 rmoveto, local 0 (-107), global 0 (-107), endchar
+    const glyph = [_]u8{ 139, 139, 21, 32, 10, 32, 29, 14 };
+    var t: TestFont = .{};
+    defer t.deinit();
+    const out = try subsetGlyph(&t, .{ .desubroutinize = true }, &glyph, &.{&.{ 149, 159, 5, 11 }}, &.{&.{ 149, 159, 5, 11 }});
+    defer gpa.free(out);
+    try testing.expectEqualSlices(u8, &.{ 139, 139, 21, 149, 159, 5, 149, 159, 5, 14 }, out);
+    var u: TestFont = .{};
+    defer u.deinit();
+    // both: hints inside a subroutine go too
+    const hinted = [_]u8{ 32, 10, 139, 139, 21, 14 };
+    const dehinted = try subsetGlyph(&u, .{ .hinting = false, .desubroutinize = true }, &hinted, &.{&.{ 149, 159, 1, 11 }}, &.{});
+    defer gpa.free(dehinted);
+    try testing.expectEqualSlices(u8, &.{ 139, 139, 21, 14 }, dehinted);
+    // a number that is not a literal is refused
+    var v: TestFont = .{};
+    defer v.deinit();
+    try testing.expectError(error.Malformed, subsetGlyph(&v, .{ .desubroutinize = true }, &.{ 32, 139, 12, 10, 10, 14 }, &.{&.{11}}, &.{}));
+}
+
+test "hinting off drops the Private DICT's hint values only" {
+    const gpa = testing.allocator;
+    const hint_keys = [_][]const u8{ &.{ 139, 6 }, &.{ 139, 7 }, &.{ 139, 10 }, &.{ 139, 11 }, &.{ 139, 12, 9 }, &.{ 139, 12, 12 }, &.{ 139, 12, 14 }, &.{ 139, 12, 17 } };
+    const keep = [_]u8{ 139, 20 }; // defaultWidthX
+    var extra: std.ArrayList(u8) = .empty;
+    defer extra.deinit(gpa);
+    for (hint_keys) |k| try extra.appendSlice(gpa, k);
+    try extra.appendSlice(gpa, &keep);
+    for ([_]bool{ true, false }) |hinting| {
+        var t: TestFont = .{ .extra = extra.items };
+        defer t.deinit();
+        try t.init(&.{&.{ 139, 139, 21, 14 }}, &.{}, &.{});
+        const font = try subset(gpa, &t.cff, &.{0}, .{ .hinting = hinting });
+        defer gpa.free(font);
+        try testing.expect(std.mem.find(u8, font, &keep) != null);
+        for (hint_keys) |k| try testing.expectEqual(hinting, std.mem.find(u8, font, k) != null);
+    }
 }

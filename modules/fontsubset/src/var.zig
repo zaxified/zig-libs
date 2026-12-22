@@ -27,6 +27,9 @@ pub const Error = error{
     VariableFont,
 };
 
+/// The most axes a font may have (a real one has a dozen at most).
+pub const max_axes = 1024;
+
 /// An axis of the font's `fvar`, in its own units (wght 100 to 900, …).
 pub const Axis = struct {
     tag: [4]u8,
@@ -89,7 +92,11 @@ pub const Tables = struct {
             .mvar = null,
         };
         if (t.axis_size < 20 or t.instance_size < 4 + 4 * @as(usize, t.axis_count)) return error.Malformed;
-        const end = t.axes_at + @as(usize, t.axis_count) * t.axis_size + @as(usize, t.instance_count) * t.instance_size;
+        // the checks of the axes below, and the location's sort and `avar` walk, are a square
+        // of their number: 65 535 axes of a megabyte of `fvar` would cost minutes
+        if (t.axis_count > max_axes) return error.Malformed;
+        // in 64 bits: the sum passes a 32-bit usize
+        const end = t.axes_at + @as(u64, t.axis_count) * t.axis_size + @as(u64, t.instance_count) * t.instance_size;
         if (end > fvar.len) return error.Malformed;
         for (0..t.axis_count) |i| {
             const a = t.axis(@intCast(i));
@@ -304,12 +311,12 @@ pub const Gvar = struct {
         if (try at(u16, d, 0) != 1 or try at(u16, d, 4) != axis_count) return error.Malformed;
         const shared_count: usize = try at(u16, d, 6);
         const shared_at: usize = try at(u32, d, 8);
-        const shared_len = shared_count * axis_count * 2;
+        const shared_len = @as(u64, shared_count) * axis_count * 2; // in 64 bits: a 32-bit usize overflows
         if (shared_at > d.len or d.len - shared_at < shared_len) return error.Malformed;
         const g: Gvar = .{
             .data = d,
             .axis_count = axis_count,
-            .shared = d[shared_at..][0..shared_len],
+            .shared = d[shared_at..][0..@intCast(shared_len)],
             .glyph_count = try at(u16, d, 12),
             .long = try at(u16, d, 14) & 1 != 0,
             .array_at = try at(u32, d, 16),
@@ -422,6 +429,9 @@ pub fn apply(arena: Allocator, store: Store, shared_tuples: ?[]const u8, axis_co
             points = private.items;
         } else if (store.count & shared_points == 0) points = &.{}; // fontTools: no points
         const listed = if (all) n else points.len;
+        // reading costs as much as applying, whether the tuple counts here or not: zeros
+        // take a byte for 64 of them, and 4095 tuples a glyph can name one run of them
+        try spend(budget, @as(u64, listed) * w);
         raw.clearRetainingCapacity();
         for (0..w) |_| try readDeltas(arena, tuple, &tp, listed, &raw);
 
@@ -579,7 +589,9 @@ pub const Ivs = struct {
         const list = try from32(d, try at(u32, d, 2));
         if (try at(u16, list, 0) != axis_count) return error.Malformed;
         const region_count = try at(u16, list, 2);
-        const regions = try bytes(list, 4, @as(usize, region_count) * axis_count * 6);
+        const regions_len = @as(u64, region_count) * axis_count * 6; // in 64 bits: a 32-bit usize overflows
+        if (regions_len > list.len) return error.Malformed;
+        const regions = try bytes(list, 4, @intCast(regions_len));
         const s: Ivs = .{ .data = d, .regions = regions, .region_count = region_count, .axis_count = axis_count, .var_data_count = try at(u16, d, 6) };
         // every VarData is read, as fontTools reads them
         for (0..s.var_data_count) |i| _ = try s.varData(@intCast(i));
@@ -1161,4 +1173,35 @@ test "MVAR's tags and where they land" {
     try testing.expectEqual(MvarField{ .table = .hhea, .offset = 22 }, mvarField("hcof".*).?);
     try testing.expectEqual(null, mvarField("vasc".*));
     try testing.expectEqual(null, mvarField("zzzz".*));
+}
+
+test "sweep: tuples that do not count at the location are paid for from the budget too" {
+    var buf: [128]u8 = undefined;
+    // peak 1 with the axis at 0: outside its region; all four points, as zeros in one byte
+    const tuple: [2][]const u8 = .{ &(.{ 0, 0, 0xa0, 0 } ++ f2(1)), &.{ 0, 0x83 } };
+    const store = storeOf(&buf, null, &.{ tuple, tuple, tuple });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var acc: [4]f64 = @splat(0);
+    // three tuples of four points: twelve steps, read and skipped
+    var budget: u64 = 11;
+    try testing.expectError(error.Malformed, apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 1 }, &acc, &budget));
+    budget = 12;
+    try apply(arena_state.allocator(), store, null, 1, &loc1(&.{0}), .{ .point_count = 4, .width = 1 }, &acc, &budget);
+    try testing.expectEqual(0, budget);
+    try testing.expectEqualSlices(f64, &.{ 0, 0, 0, 0 }, &acc);
+}
+
+test "sweep: more axes than a font has are refused, not compared with each other" {
+    var fvar: [16 + 1025 * 20]u8 = @splat(0);
+    std.mem.writeInt(u16, fvar[0..2], 1, .big);
+    std.mem.writeInt(u16, fvar[4..6], 16, .big);
+    std.mem.writeInt(u16, fvar[6..8], 2, .big);
+    std.mem.writeInt(u16, fvar[10..12], 20, .big);
+    for ([_]u16{ max_axes, max_axes + 1 }, [_]bool{ true, false }) |count, ok| {
+        std.mem.writeInt(u16, fvar[8..10], count, .big);
+        std.mem.writeInt(u16, fvar[14..16], 4 + 4 * count, .big);
+        for (0..count) |i| std.mem.writeInt(u16, fvar[16 + i * 20 ..][0..2], @intCast(i), .big); // distinct tags
+        if (ok) _ = try Tables.read(&fvar, null, null, null, null, 1) else try testing.expectError(error.Malformed, Tables.read(&fvar, null, null, null, null, 1));
+    }
 }
