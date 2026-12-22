@@ -99,11 +99,11 @@ fn run(comptime key_len: usize, comptime Aead: type, comptime mask: anytype, sec
 }
 
 fn maskAes(hp: *const [16]u8, sample: [16]u8) q.headerprot.Mask {
-    return q.headerprot.computeMaskAes(hp, sample);
+    return q.headerprot.computeMaskAes(hp, sample) catch unreachable; // 16 octets, by type
 }
 
 fn maskChaCha(hp: *const [32]u8, sample: [16]u8) q.headerprot.Mask {
-    return q.headerprot.computeMaskChaCha20(hp, sample);
+    return q.headerprot.computeMaskChaCha20(hp, sample) catch unreachable; // 32 octets, by type
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {

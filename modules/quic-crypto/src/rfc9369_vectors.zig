@@ -168,7 +168,7 @@ test "RFC 9369 A.2: client Initial — protect (seal + header protection) is byt
     // Header protection: sample = first 16 protected-payload bytes (PN is 4 bytes, pn_offset 18).
     const sample: [16]u8 = pkt[18 + 4 ..][0..16].*;
     try testing.expectEqualSlices(u8, &a2_sample, &sample);
-    const mask = headerprot.computeMaskAes(&a1_client_hp, sample);
+    const mask = try headerprot.computeMaskAes(&a1_client_hp, sample);
     try testing.expectEqualSlices(u8, &a2_mask, &mask);
     try headerprot.apply(&pkt, .long, 18, 4, mask);
     try testing.expectEqualSlices(u8, &a2_protected_header, pkt[0..a2_header.len]);
@@ -178,7 +178,7 @@ test "RFC 9369 A.2: client Initial — protect (seal + header protection) is byt
 test "RFC 9369 A.2: client Initial — unprotect (remove header protection + open) recovers the frames" {
     var pkt = rfc9369_a2_protected;
     const sample: [16]u8 = pkt[18 + 4 ..][0..16].*;
-    const mask = headerprot.computeMaskAes(&a1_client_hp, sample);
+    const mask = try headerprot.computeMaskAes(&a1_client_hp, sample);
     const r = try headerprot.remove(&pkt, .long, 18, mask);
     try testing.expectEqual(@as(usize, 4), r.pn_len);
     try testing.expectEqualSlices(u8, &a2_header, pkt[0..a2_header.len]);
@@ -192,7 +192,7 @@ test "RFC 9369 A.2: client Initial — unprotect (remove header protection + ope
 test "RFC 9369 A.2: v1 keys cannot open the v2 client Initial; a flipped byte fails" {
     var pkt = rfc9369_a2_protected;
     const sample: [16]u8 = pkt[18 + 4 ..][0..16].*;
-    const mask = headerprot.computeMaskAes(&a1_client_hp, sample);
+    const mask = try headerprot.computeMaskAes(&a1_client_hp, sample);
     _ = try headerprot.remove(&pkt, .long, 18, mask);
     var out: [a2_payload_len]u8 = undefined;
     // v1 derivation of the v2 client secret (wrong labels) -> wrong key/iv.
@@ -221,7 +221,7 @@ test "RFC 9369 A.3: server Initial — protect is byte-exact and unprotect recov
     // pn_offset 18, +4 = 22 = header length 20 + 2.
     const sample: [16]u8 = pkt[18 + 4 ..][0..16].*;
     try testing.expectEqualSlices(u8, &a3_sample, &sample);
-    const mask = headerprot.computeMaskAes(&a1_server_hp, sample);
+    const mask = try headerprot.computeMaskAes(&a1_server_hp, sample);
     try testing.expectEqualSlices(u8, &a3_mask, &mask);
     try headerprot.apply(&pkt, .long, 18, 2, mask);
     try testing.expectEqualSlices(u8, &a3_protected_header, pkt[0..a3_header.len]);
@@ -270,7 +270,7 @@ test "RFC 9369 A.5: v2 ChaCha20-Poly1305 key/iv/hp, key-update secret and the 21
     // "One byte is skipped to produce the sample": sample starts at pn_offset + 4 = 5.
     const sample: [16]u8 = pkt[5..][0..16].*;
     try testing.expectEqualSlices(u8, &hexToC(16, "e7b6b932bc27d786f4bc2bb20f2162ba"), &sample);
-    const mask = headerprot.computeMaskChaCha20(&a5_hp, sample);
+    const mask = try headerprot.computeMaskChaCha20(&a5_hp, sample);
     try testing.expectEqualSlices(u8, &hexToC(5, "97580e32bf"), &mask);
     try headerprot.apply(&pkt, .short, 1, 3, mask);
     try testing.expectEqualSlices(u8, &hexToC(21, "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"), &pkt);

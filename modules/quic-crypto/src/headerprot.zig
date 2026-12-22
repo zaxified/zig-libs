@@ -43,6 +43,10 @@ const aesct = @import("aesct");
 pub const HeaderProtectionError = error{
     /// The masked packet-number length (1..4) would run past the packet end.
     PacketTooShort,
+    /// `hp_key` is not as long as the suite's header-protection key.
+    InvalidKeyLength,
+    /// `apply` was given a packet-number length outside 1..4.
+    InvalidPacketNumberLength,
 };
 
 /// RFC 9001 §5.4: whether the packet uses a long or short header — selects
@@ -59,16 +63,17 @@ pub const Mask = [5]u8;
 
 /// RFC 9001 §5.4.3, AES suites (AEAD_AES_128_GCM / AEAD_AES_256_GCM):
 /// `mask = AES-ECB(hp_key, sample)`, first 5 bytes. `hp_key` is 16 (AES-128)
-/// or 32 (AES-256) bytes; `sample` is the 16-byte ciphertext window.
+/// or 32 (AES-256) bytes, any other length is `error.InvalidKeyLength`; `sample`
+/// is the 16-byte ciphertext window.
 ///
 /// Mirrors `dtls.aead.encryptSequenceNumberAes`'s single-block
 /// `std.crypto.core.aes.Aes128/Aes256.initEnc(key).encrypt(...)` — same
 /// AES-ECB primitive; QUIC keeps 5 mask bytes (vs DTLS's 2).
-pub fn computeMaskAes(hp_key: []const u8, sample: [16]u8) Mask {
+pub fn computeMaskAes(hp_key: []const u8, sample: [16]u8) HeaderProtectionError!Mask {
     return switch (hp_key.len) {
         16 => burn.run(burn.packet_burn, Mask, maskAes128Body, .{ hp_key[0..16], &sample }),
         32 => burn.run(burn.packet_burn, Mask, maskAes256Body, .{ hp_key[0..32], &sample }),
-        else => unreachable, // hp_key length is fixed by the negotiated suite
+        else => error.InvalidKeyLength,
     };
 }
 
@@ -94,28 +99,30 @@ fn maskAes256Body(key: *const [32]u8, sample: *const [16]u8) Mask {
 
 /// RFC 9001 §5.4.4, ChaCha20 suite (AEAD_CHACHA20_POLY1305):
 /// `mask = ChaCha20(hp_key, counter = sample[0..4] little-endian,
-/// nonce = sample[4..16], plaintext = 5 zero bytes)`. `hp_key` is 32 bytes.
+/// nonce = sample[4..16], plaintext = 5 zero bytes)`. `hp_key` is 32 bytes, any
+/// other length is `error.InvalidKeyLength`.
 ///
 /// Mirrors `dtls.aead.encryptSequenceNumberChaCha20`'s
 /// `std.crypto.stream.chacha.ChaCha20IETF.stream(...)` with the counter from
 /// `sample[0..4]` LE and nonce from `sample[4..16]` — same primitive; QUIC
 /// keeps 5 keystream bytes.
-pub fn computeMaskChaCha20(hp_key: []const u8, sample: [16]u8) Mask {
-    return burn.run(burn.packet_burn, Mask, computeMaskChaCha20Body, .{ hp_key, sample });
+pub fn computeMaskChaCha20(hp_key: []const u8, sample: [16]u8) HeaderProtectionError!Mask {
+    if (hp_key.len != 32) return error.InvalidKeyLength;
+    return burn.run(burn.packet_burn, Mask, computeMaskChaCha20Body, .{ hp_key[0..32], sample });
 }
 
-fn computeMaskChaCha20Body(hp_key: []const u8, sample: [16]u8) Mask {
-    std.debug.assert(hp_key.len == 32);
+fn computeMaskChaCha20Body(hp_key: *const [32]u8, sample: [16]u8) Mask {
     const counter = std.mem.readInt(u32, sample[0..4], .little);
     const chacha_nonce: [12]u8 = sample[4..16].*;
     var keystream: [5]u8 = @as([5]u8, @splat(0));
-    std.crypto.stream.chacha.ChaCha20IETF.stream(&keystream, counter, hp_key[0..32].*, chacha_nonce);
+    std.crypto.stream.chacha.ChaCha20IETF.stream(&keystream, counter, hp_key.*, chacha_nonce);
     return keystream;
 }
 
 /// RFC 9001 §5.4.1, SEND side (PN length known): apply `mask` to `packet` in
 /// place. `pn_offset` is the byte index where the Packet Number field starts;
-/// `pn_len` is its on-wire length (1..4). For `form == .long`,
+/// `pn_len` is its on-wire length (1..4, else `error.InvalidPacketNumberLength`
+/// with `packet` untouched). For `form == .long`,
 /// `packet[0] ^= mask[0] & 0x0f`; for `.short`, `& 0x1f`. Then
 /// `packet[pn_offset + i] ^= mask[1 + i]` for `i in 0..pn_len`.
 ///
@@ -129,7 +136,7 @@ pub fn apply(
     pn_len: usize,
     mask: Mask,
 ) HeaderProtectionError!void {
-    std.debug.assert(pn_len >= 1 and pn_len <= 4);
+    if (pn_len < 1 or pn_len > 4) return error.InvalidPacketNumberLength;
     if (packet.len == 0 or pn_offset > packet.len or pn_len > packet.len - pn_offset)
         return error.PacketTooShort;
     packet[0] ^= mask[0] & firstByteMask(form);
@@ -404,23 +411,23 @@ test "sanity: receive-side ordering — pn_len read from unmasked first byte (Ap
 test "computeMaskAes: a 32-byte key is AES-256-ECB (value from OpenSSL)" {
     // The A.5 hp key and sample under AES-256-ECB, first five bytes: computed
     // with OpenSSL (python `cryptography`), not by this module's code path.
-    try testing.expectEqualSlices(u8, &hexTo(5, "e58ceeaf9d"), &computeMaskAes(&rfc_a5_hp, rfc_a5_sample));
+    try testing.expectEqualSlices(u8, &hexTo(5, "e58ceeaf9d"), &try computeMaskAes(&rfc_a5_hp, rfc_a5_sample));
 }
 
 test "computeMaskAes: App. A.2 client + A.3 server" {
-    try testing.expectEqualSlices(u8, &rfc_client_mask, &computeMaskAes(&rfc_client_hp, rfc_client_sample));
-    try testing.expectEqualSlices(u8, &rfc_server_mask, &computeMaskAes(&rfc_server_hp, rfc_server_sample));
+    try testing.expectEqualSlices(u8, &rfc_client_mask, &try computeMaskAes(&rfc_client_hp, rfc_client_sample));
+    try testing.expectEqualSlices(u8, &rfc_server_mask, &try computeMaskAes(&rfc_server_hp, rfc_server_sample));
     // AES-256 dispatch: no published RFC vector, so prove structurally that a
     // 32-byte hp key routes to Aes256 (differs from Aes128 of the same low half).
     var hp32: [32]u8 = undefined;
     for (&hp32, 0..) |*b, i| b.* = @intCast(i);
-    const m256 = computeMaskAes(&hp32, rfc_client_sample);
-    const m128 = computeMaskAes(hp32[0..16], rfc_client_sample);
+    const m256 = try computeMaskAes(&hp32, rfc_client_sample);
+    const m128 = try computeMaskAes(hp32[0..16], rfc_client_sample);
     try testing.expect(!std.mem.eql(u8, &m256, &m128));
 }
 
 test "computeMaskChaCha20: App. A.5" {
-    try testing.expectEqualSlices(u8, &rfc_a5_mask, &computeMaskChaCha20(&rfc_a5_hp, rfc_a5_sample));
+    try testing.expectEqualSlices(u8, &rfc_a5_mask, &try computeMaskChaCha20(&rfc_a5_hp, rfc_a5_sample));
 }
 
 test "apply: App. A.2 long + A.3 long + A.5 short header byte-exact" {
@@ -494,4 +501,26 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "sweep: a header-protection key of the wrong length is an error" {
+    const key: [33]u8 = @splat(7);
+    const sample: [16]u8 = @splat(1);
+    for ([_]usize{ 0, 15, 17, 31, 33 }) |n|
+        try testing.expectError(error.InvalidKeyLength, computeMaskAes(key[0..n], sample));
+    for ([_]usize{ 0, 16, 31, 33 }) |n|
+        try testing.expectError(error.InvalidKeyLength, computeMaskChaCha20(key[0..n], sample));
+    _ = try computeMaskAes(key[0..16], sample);
+    _ = try computeMaskChaCha20(key[0..32], sample);
+}
+
+test "sweep: a packet-number length outside 1..4 leaves the packet unchanged" {
+    var pkt: [16]u8 = @splat(0xa5);
+    const mask: Mask = @splat(0xff);
+    for ([_]usize{ 0, 5, 6, std.math.maxInt(usize) }) |pn_len| {
+        try testing.expectError(error.InvalidPacketNumberLength, apply(&pkt, .short, 1, pn_len, mask));
+        try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xa5)), &pkt);
+    }
+    try apply(&pkt, .short, 1, 1, mask);
+    try apply(&pkt, .short, 1, 4, mask);
 }

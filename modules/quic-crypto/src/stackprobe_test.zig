@@ -71,10 +71,10 @@ fn advanceV2Wrap(o: *Ku, s: *const [32]u8) void {
 }
 var mask_out: headerprot.Mask = undefined;
 fn maskAes(k: []const u8, s: [16]u8) void {
-    mask_out = headerprot.computeMaskAes(k, s);
+    mask_out = headerprot.computeMaskAes(k, s) catch unreachable; // the probe passes 16 or 32 octets
 }
 fn maskChacha(k: []const u8, s: [16]u8) void {
-    mask_out = headerprot.computeMaskChaCha20(k, s);
+    mask_out = headerprot.computeMaskChaCha20(k, s) catch unreachable; // the probe passes 32 octets
 }
 fn gcmSeal(k: *const [16]u8, p: []const u8, o: []u8) !usize {
     return Gcm.seal(k, iv, 7, &hdr, p, o);

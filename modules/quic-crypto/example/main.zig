@@ -118,7 +118,7 @@ pub fn main() !void {
     // purposes, regardless of its real on-wire length) -- which, for a
     // 4-byte PN, is exactly where the ciphertext begins.
     const sample: [16]u8 = ciphertext[0..16].*;
-    const mask = qc.headerprot.computeMaskAes(&client_keys.hp, sample);
+    const mask = try qc.headerprot.computeMaskAes(&client_keys.hp, sample);
     try qc.headerprot.apply(&wire_packet, .long, pn_offset, 4, mask);
     std.debug.print("header protection applied: {d}-byte wire packet ready to send\n", .{wire_packet.len});
 
@@ -133,7 +133,7 @@ pub fn main() !void {
     // still-masked `pn_len` would corrupt the wrong number of bytes.
     var recv_packet = wire_packet; // a fresh copy: `remove` mutates in place
     const recv_sample: [16]u8 = recv_packet[pn_offset + 4 ..][0..16].*;
-    const recv_mask = qc.headerprot.computeMaskAes(&client_keys.hp, recv_sample);
+    const recv_mask = try qc.headerprot.computeMaskAes(&client_keys.hp, recv_sample);
     const removed = try qc.headerprot.remove(&recv_packet, .long, pn_offset, recv_mask);
     must(removed.pn_len == 4, @src());
 
@@ -156,7 +156,7 @@ pub fn main() !void {
     var tampered_packet = wire_packet;
     tampered_packet[tampered_packet.len - 1] ^= 0x01;
     const t_sample: [16]u8 = tampered_packet[pn_offset + 4 ..][0..16].*;
-    const t_mask = qc.headerprot.computeMaskAes(&client_keys.hp, t_sample);
+    const t_mask = try qc.headerprot.computeMaskAes(&client_keys.hp, t_sample);
     const t_removed = try qc.headerprot.remove(&tampered_packet, .long, pn_offset, t_mask);
     must(t_removed.pn_len == 4, @src());
     const t_pn = std.mem.readInt(u32, tampered_packet[pn_offset..][0..4], .big);

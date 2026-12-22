@@ -131,9 +131,9 @@ pub fn fuzzHpRoundtrip(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerr
 
     const kind = src.index(3);
     const mask: headerprot.Mask = switch (kind) {
-        0 => headerprot.computeMaskAes(key[0..16], sample),
-        1 => headerprot.computeMaskAes(key[0..32], sample),
-        else => headerprot.computeMaskChaCha20(key[0..32], sample),
+        0 => try headerprot.computeMaskAes(key[0..16], sample),
+        1 => try headerprot.computeMaskAes(key[0..32], sample),
+        else => try headerprot.computeMaskChaCha20(key[0..32], sample),
     };
     switch (kind) {
         0 => RoundMark.mark(.aes128),
@@ -156,9 +156,9 @@ pub fn fuzzHpRoundtrip(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerr
     var other = sample;
     flipBit(src, &other);
     const m2: headerprot.Mask = switch (kind) {
-        0 => headerprot.computeMaskAes(key[0..16], other),
-        1 => headerprot.computeMaskAes(key[0..32], other),
-        else => headerprot.computeMaskChaCha20(key[0..32], other),
+        0 => try headerprot.computeMaskAes(key[0..16], other),
+        1 => try headerprot.computeMaskAes(key[0..32], other),
+        else => try headerprot.computeMaskChaCha20(key[0..32], other),
     };
     if (!std.mem.eql(u8, &m2, &mask)) {
         var bad = packet;
@@ -174,9 +174,9 @@ pub fn fuzzHpRoundtrip(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerr
     var key2 = key;
     flipBit(src, key2[0..if (kind == 0) 16 else 32]);
     const m3: headerprot.Mask = switch (kind) {
-        0 => headerprot.computeMaskAes(key2[0..16], sample),
-        1 => headerprot.computeMaskAes(key2[0..32], sample),
-        else => headerprot.computeMaskChaCha20(key2[0..32], sample),
+        0 => try headerprot.computeMaskAes(key2[0..16], sample),
+        1 => try headerprot.computeMaskAes(key2[0..32], sample),
+        else => try headerprot.computeMaskChaCha20(key2[0..32], sample),
     };
     if (!std.mem.eql(u8, &m3, &mask)) RoundMark.mark(.other_key_differs);
 }
