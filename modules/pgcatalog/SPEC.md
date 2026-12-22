@@ -6,7 +6,7 @@
 
 **Scope:** core — SQLAlchemy `Inspector` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (534/577, 43 eq) · src 48a1b7373dd10212
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (542/585, 43 eq) · src e9f0ac8a9aaef782
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s) · panic 2026-12-22 (every pub entry point read; recursion in `typmodOf` and a NULL constraint oid in `referencedBy` fixed; LOW noted)
 
@@ -189,6 +189,8 @@ wrong join or a wrong order shows as a mismatch.
 **Source re-pin 2026-12-22 (no run, `ec978eb4c4fbd6b7` → `48a1b7373dd10212`):** tests only. The fuzz harness `fuzzSort` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
 **No-panic sweep 2026-12-22.** Every pub entry point was read, with NULL and short rows (`Row.get` answers null). Two defects fixed: `typmodOf` recursed once per leading `_` of a type name, and a NULL constraint oid left `referencedBy`'s two lists of different length. The dependency sort is iterative; its last assert is an internal invariant.
+
+**Delta mutation 2026-12-22 (no-panic fixes):** 8 mutants on the changed lines, 8 killed, 0 open.
 
 ## Backlog / deferred
 

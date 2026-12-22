@@ -6,7 +6,7 @@
 
 **Scope:** core — DevExpress TreeList bound mode (documentation only) for the model, bigtree and ego-tree/indextree for the tree libraries (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (102/104, 2 eq) · src 06e0b59d81287b07
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (104/106, 2 eq) · src b02ea8665b41da17
 
 **Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, HIERTREE_FUZZ `hiertree-build`) · ct n/a — no secrets · panic 2026-12-22 (every pub entry point read; `ancestor` asserted a depth that is a caller's value, fixed; LOW noted)
 
@@ -106,6 +106,8 @@ Fuzz 2026-12-22: 300,000 runs clean, every label reached (`lca_found` 19.7 M, `l
 The harness draws links between rows (parents, loops, missing parents), a shape with no byte string to be faithful to.
 
 **No-panic sweep 2026-12-22.** `build` is iterative and linear; loops, missing parents and deep chains are reported or placed as documented, and its last assert is an internal invariant. One defect fixed: `Forest.ancestor` asserted `depth <= depths[row]`, unchecked in ReleaseFast; a greater depth now answers the row itself.
+
+**Delta mutation 2026-12-22 (no-panic fixes):** 2 mutants on the changed lines, 2 killed, 0 open.
 
 ## Backlog / deferred
 

@@ -6,7 +6,7 @@
 
 **Scope:** core — jackc/pgxlisten (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-18 · mutation 2026-12-22 (116/124, 8 eq) · src 606aa8e703001546
+**Audit:** review 2026-12-18 · mutation 2026-12-22 (120/128, 8 eq) · src 2e085d2cd38644db
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s) · panic 2026-12-22 (every pub entry point read; a cancellation swallowed by an ignored event's handler fixed; LOW noted)
 
@@ -139,6 +139,8 @@ channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only thr
   consumer decides how to queue).
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`init`, `deinit`, `listen`, `unlisten`, `run`, `stop`, `connected`, `notificationsDropped`, `epoch`, `nextDelay`) was read. One defect fixed: the handler of an ignored event (`.disconnected`, `.handler_error`) could receive `error.Canceled`, which was dropped, and `Io` delivers it once, so the session did not end. The `unreachable` in `deliver` is an internal invariant.
+
+**Delta mutation 2026-12-22 (no-panic fixes):** 4 mutants on the changed lines, 4 killed, 0 open.
 
 ## Backlog / deferred
 
