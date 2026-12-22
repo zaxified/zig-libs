@@ -1160,3 +1160,70 @@ fn wrapForTest(pdu: []const u8, out: []u8) ![]const u8 {
     @memcpy(out[7..][0..pdu.len], pdu);
     return out[0 .. 7 + pdu.len];
 }
+
+test "sweep: a data block longer than its length field is refused, not truncated" {
+    const gpa = testing.allocator;
+    const payload = try gpa.alloc(u8, 0x10000);
+    defer gpa.free(payload);
+    @memset(payload, 0);
+    const out = try gpa.alloc(u8, payload.len + 4);
+    defer gpa.free(out);
+    // Octet-counted: 65535 is the last length the field holds.
+    const fits = try userdata.DataBlock.encode(.success, .octet_string, payload[0..0xFFFF], out);
+    try testing.expectEqualSlices(u8, &.{ 0xFF, 0xFF }, fits[2..4]);
+    try testing.expectError(error.BadDataLength, userdata.DataBlock.encode(.success, .octet_string, payload, out));
+    // Bit-counted: 8191 octets are 65528 bits, 8192 do not fit.
+    const bits = try userdata.DataBlock.encode(.success, .byte_word_dword, payload[0..8191], out);
+    try testing.expectEqualSlices(u8, &.{ 0xFF, 0xF8 }, bits[2..4]);
+    try testing.expectError(error.BadDataLength, userdata.DataBlock.encode(.success, .byte_word_dword, payload[0..8192], out));
+}
+
+test "sweep: a scalar outside its datatype's range is refused" {
+    const v = s7plus.value;
+    var out: [16]u8 = undefined;
+    const Case = struct { dt: v.Datatype, lo: i64, hi: i64 };
+    const cases = [_]Case{
+        .{ .dt = .bool, .lo = 0, .hi = 1 },
+        .{ .dt = .usint, .lo = 0, .hi = 0xFF },
+        .{ .dt = .byte, .lo = 0, .hi = 0xFF },
+        .{ .dt = .sint, .lo = -128, .hi = 127 },
+        .{ .dt = .uint, .lo = 0, .hi = 0xFFFF },
+        .{ .dt = .word, .lo = 0, .hi = 0xFFFF },
+        .{ .dt = .int, .lo = -0x8000, .hi = 0x7FFF },
+        .{ .dt = .dword, .lo = 0, .hi = 0xFFFF_FFFF },
+        .{ .dt = .rid, .lo = 0, .hi = 0xFFFF_FFFF },
+        .{ .dt = .udint, .lo = 0, .hi = 0xFFFF_FFFF },
+        .{ .dt = .aid, .lo = 0, .hi = 0xFFFF_FFFF },
+        .{ .dt = .dint, .lo = -0x8000_0000, .hi = 0x7FFF_FFFF },
+    };
+    for (cases) |c| {
+        _ = try v.encodeScalar(c.dt, i64, c.lo, &out);
+        _ = try v.encodeScalar(c.dt, i64, c.hi, &out);
+        try testing.expectError(error.ValueOutOfRange, v.encodeScalar(c.dt, i64, c.lo - 1, &out));
+        try testing.expectError(error.ValueOutOfRange, v.encodeScalar(c.dt, i64, c.hi + 1, &out));
+    }
+    _ = try v.encodeScalar(.ulint, i64, 0, &out);
+    try testing.expectError(error.ValueOutOfRange, v.encodeScalar(.ulint, i64, -1, &out));
+}
+
+test "sweep: an item address past what 64 bits of bit address hold is refused" {
+    const huge = std.math.maxInt(usize);
+    try testing.expectError(error.AddressOutOfRange, items.Item.at(.db, 1, huge, 7, .byte, 1));
+    try testing.expectError(error.AddressOutOfRange, items.Item.at(.db, 1, 0x20_0000, 0, .byte, 1));
+    const last = try items.Item.at(.db, 1, 0x1F_FFFF, 7, .bit, 1);
+    try testing.expectEqual(@as(u24, 0xFF_FFFF), last.address);
+}
+
+test "sweep: a responder configured with more SZL 0x0011 records than the header counts answers with an error" {
+    const gpa = testing.allocator;
+    const recs = try gpa.alloc(u8, 28 * 0x10000);
+    defer gpa.free(recs);
+    @memset(recs, 0);
+    var r = Responder.init(.{ .szl_0011 = recs }, &.{});
+    var paired = PairedTransport{ .responder = &r };
+    var buf: [1024]u8 = undefined;
+    var c = try Client.init(paired.seam(), &buf, .{});
+    try c.connect();
+    try testing.expect(std.meta.isError(c.readSzl(SzlId.module_identification, 0)));
+    try testing.expectEqual(@as(usize, 1), paired.failures);
+}

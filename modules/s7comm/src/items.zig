@@ -220,8 +220,9 @@ pub const Item = struct {
             if (byte_offset > 0xFFFFFF) return error.AddressOutOfRange;
             return .{ .transport_size = ts, .count = count, .db_number = db_number, .area = area, .address = @intCast(byte_offset) };
         }
+        // Refused before the multiplication, which a large offset overflows.
+        if (byte_offset > 0x1F_FFFF) return error.AddressOutOfRange;
         const bits: u64 = @as(u64, byte_offset) * 8 + bit;
-        if (bits > 0xFFFFFF) return error.AddressOutOfRange;
         return .{
             .transport_size = ts,
             .count = count,

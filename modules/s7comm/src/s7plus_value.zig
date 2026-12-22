@@ -64,6 +64,8 @@ pub const Error = error{
     /// up to `max_elements`, and multiply a handful of input octets into
     /// tens of millions of iterations.
     WalkBudgetExceeded,
+    /// A value handed to an encoder does not fit its datatype.
+    ValueOutOfRange,
 };
 
 /// How deep structs/arrays/variants may nest before a walk refuses to descend.
@@ -401,21 +403,14 @@ pub fn encodeScalar(dt: Datatype, comptime T: type, v: T, out: []u8) Error![]u8 
 
 fn encodeScalarBody(dt: Datatype, comptime T: type, v: T, out: []u8) Error![]u8 {
     switch (dt) {
-        .bool, .usint, .sint, .byte => {
-            if (out.len < 1) return error.BufferTooSmall;
-            out[0] = @intCast(@as(u64, @bitCast(@as(i64, v))) & 0xff);
-            return out[0..1];
-        },
-        .uint, .int, .word => {
-            if (out.len < 2) return error.BufferTooSmall;
-            const u: u16 = @truncate(@as(u64, @bitCast(@as(i64, v))));
-            out[0] = @intCast(u >> 8);
-            out[1] = @intCast(u & 0xff);
-            return out[0..2];
-        },
+        .bool => return putByte(try inRange(u1, v), out),
+        .usint, .byte => return putByte(try inRange(u8, v), out),
+        .sint => return putByte(@bitCast(try inRange(i8, v)), out),
+        .uint, .word => return putWord(try inRange(u16, v), out),
+        .int => return putWord(@bitCast(try inRange(i16, v)), out),
         .dword, .rid => {
             if (out.len < 4) return error.BufferTooSmall;
-            std.mem.writeInt(u32, out[0..4], @truncate(@as(u64, @bitCast(@as(i64, v)))), .big);
+            std.mem.writeInt(u32, out[0..4], try inRange(u32, v), .big);
             return out[0..4];
         },
         .lword, .timestamp => {
@@ -423,12 +418,30 @@ fn encodeScalarBody(dt: Datatype, comptime T: type, v: T, out: []u8) Error![]u8 
             std.mem.writeInt(u64, out[0..8], @bitCast(@as(i64, v)), .big);
             return out[0..8];
         },
-        .udint, .aid => return putVarUint(@intCast(v), out),
-        .ulint => return putVarUint(@intCast(v), out),
-        .dint => return putVarInt(@intCast(v), out),
-        .lint, .timespan => return putVarInt(@intCast(v), out),
+        .udint, .aid => return putVarUint(try inRange(u32, v), out),
+        .ulint => return putVarUint(try inRange(u64, v), out),
+        .dint => return putVarInt(try inRange(i32, v), out),
+        .lint, .timespan => return putVarInt(try inRange(i64, v), out),
         else => return error.UnsupportedDatatype,
     }
+}
+
+/// `v` as the datatype's own integer, or `ValueOutOfRange`: a value written to
+/// a controller is never silently cut to size.
+fn inRange(comptime D: type, v: anytype) Error!D {
+    return std.math.cast(D, v) orelse error.ValueOutOfRange;
+}
+
+fn putByte(b: u8, out: []u8) Error![]u8 {
+    if (out.len < 1) return error.BufferTooSmall;
+    out[0] = b;
+    return out[0..1];
+}
+
+fn putWord(w: u16, out: []u8) Error![]u8 {
+    if (out.len < 2) return error.BufferTooSmall;
+    std.mem.writeInt(u16, out[0..2], w, .big);
+    return out[0..2];
 }
 
 /// Writes a `Real` (f32) value.
