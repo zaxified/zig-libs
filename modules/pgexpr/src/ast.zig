@@ -293,6 +293,15 @@ pub const Func = enum {
     /// calendar part of the interval counted in `zone` (the session's without one).
     date_add,
     date_subtract,
+    /// `to_char(value, template)` of an integer, a number or a temporal value
+    /// (a date is read as a `timestamptz`, a time as an interval, as the server does).
+    to_char,
+    /// `to_date(text, template)`.
+    to_date,
+    /// `to_timestamp(text, template)`.
+    to_timestamp,
+    /// `to_number(text, template)`.
+    to_number,
 };
 
 pub const Field = enum {

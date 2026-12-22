@@ -1344,7 +1344,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract, to_char, to_date, to_timestamp, to_number };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1688,6 +1688,37 @@ pub const Parser = struct {
                 args[1] = try p.coerce(args[1], .interval);
                 if (args.len > 2) args[2] = try p.coerce(args[2], .text);
                 return p.callNode(.timestamptz, if (f == .date_add) .date_add else .date_subtract, args);
+            },
+            .to_char => {
+                try p.count(args, 2, 2);
+                const v = args[0];
+                if (v.unknown) return p.fail(error.Unsupported, "a literal without a type");
+                // the server's overloads: integer, bigint, numeric, timestamp, timestamptz, interval
+                // (smallint is read as integer, a date as timestamptz, a time as an interval)
+                const t: Type = switch (v.type) {
+                    .int2, .int4 => .int4,
+                    .int8, .numeric, .timestamp, .timestamptz, .interval => v.type,
+                    .date => .timestamptz,
+                    .time => .interval,
+                    .other => return p.fail(error.Unsupported, "a column of a type the module only tests for null"),
+                    else => return p.fail(error.TypeMismatch, "TO_CHAR takes a number, a date or time, or an interval"),
+                };
+                args[0] = try p.coerce(v, t);
+                args[1] = try p.coerce(args[1], .text);
+                return p.callNode(.text, .to_char, args);
+            },
+            .to_date, .to_timestamp, .to_number => {
+                try p.count(args, 2, 2);
+                for (args) |*a| a.* = try p.coerce(a.*, .text);
+                return p.callNode(switch (f) {
+                    .to_date => .date,
+                    .to_timestamp => .timestamptz,
+                    else => .numeric,
+                }, switch (f) {
+                    .to_date => .to_date,
+                    .to_timestamp => .to_timestamp,
+                    else => .to_number,
+                }, args);
             },
             .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
             .trim, .extract, .position, .substring, .overlay => unreachable,

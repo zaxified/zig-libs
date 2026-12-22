@@ -245,6 +245,8 @@ test {
     _ = @import("regex_test.zig");
     _ = @import("funcs_test.zig");
     _ = @import("make_test.zig");
+    _ = @import("format.zig");
+    _ = @import("format_test.zig");
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -599,7 +601,8 @@ test "what is refused, and where" {
         .{ error.Syntax, 7, "kind = 'abc" },
         .{ error.UnknownColumn, 5, "sum1 > 0" },
         .{ error.UnknownColumn, 11, "\"due date\" IS NULL" },
-        .{ error.Unsupported, 7, "to_char(kind) = kind" },
+        .{ error.Unsupported, 11, "to_regclass(kind) = kind" },
+        .{ error.TypeMismatch, 14, "to_char(kind) = kind" },
         .{ error.TypeMismatch, 10, "lower(qty)" },
         .{ error.Unsupported, 14, "upper(paid_at)" },
         .{ error.TypeMismatch, 13, "kind LIKE qty" },

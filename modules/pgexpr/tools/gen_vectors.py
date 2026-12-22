@@ -55,6 +55,18 @@ IVS = ["interval '1 day ago'", "'@ 1 day 2 hours ago'::interval", "interval 'P1Y
        "interval '0.5 seconds'", "interval '7 days'", "interval '1 hour'", "'-1 week'::interval"]
 
 
+# Formatting templates (to_char, to_date, to_timestamp, to_number). Left out: TM, L
+# and a zone in the input, which are refused (locale and settings).
+DCH_KEYS = ["HH24", "HH12", "HH", "MI", "SS", "MS", "US", "SSSS", "SSSSS", "FF1", "FF2", "FF3", "FF4", "FF5", "FF6", "AM", "PM", "am", "pm", "A.M.", "P.M.",
+            "Y,YYY", "YYYY", "YYY", "YY", "Y", "IYYY", "IYY", "IY", "I", "BC", "AD", "B.C.", "A.D.", "bc", "ad", "MONTH", "Month", "month", "MON", "Mon", "mon",
+            "MM", "DAY", "Day", "day", "DY", "Dy", "dy", "DDD", "IDDD", "DD", "D", "ID", "WW", "IW", "W", "Q", "CC", "J", "RM", "rm"]
+DCH_OUT_ONLY = ["TZ", "tz", "TZH", "TZM", "OF"]
+DCH_SEPS = [" ", "-", "/", ":", ", ", ".", "", "", ";", "  ", "T", "x"]
+NUM_DIGITS = ["9", "0"]
+NUM_NUMBERS = ["0", "1", "-1", "7", "12", "-12", "123", "-123", "1234", "-1234", "12345", "0.5", "-0.5", "1.5", "12.5", "-12.5", "123.456", "-123.456", "1234.5678",
+               "0.004", "-0.004", "99.95", "999.99", "9999999999", "123456789012345678901234567890.123456789", "0.000000000000000000001234", "100", "3999", "4", "49"]
+
+
 def late(text, kind):
     """A literal converted while computing, not while the text is read."""
     return f"('{text}' || left(t, 0))::{kind}"
@@ -550,6 +562,568 @@ EDGES = [
     "date_add('2026-01-31 00:00:00+00'::timestamptz, interval '1 mon', 'Pacific/Kiritimati')", "date_add('2026-01-31 20:00:00+00'::timestamptz, interval '1 mon', 'Pacific/Kiritimati')",
     "date_add('2026-01-31 20:00:00+00'::timestamptz, interval '1 mon', 'Asia/Tokyo')", "date_add('2026-01-31 12:00:00+00'::timestamptz, interval '1 mon', 'Asia/Tokyo')",
     "date_subtract(o, k) = o - k", "date_add(o, k) = o + k", "date_add(o, l)", "date_add(i, k)", "date_add(t, k)",
+    # formatting: to_char, to_number, to_date, to_timestamp
+    "to_char(i, '999')", "to_char(i, '9999999999')", "to_char(i, '0000000000')", "to_char(j, 'FM9999')", "to_char(j, '9999')", "to_char(j, '0999')",
+    "to_char(-j, 'S9999')", "to_char(i, '9G999G999')", "to_char(i, '9,999,999')", "to_char(i, 'FM9,999,999')", "to_char(i, '999D99')",
+    "to_char(i, '999.99')", "to_char(i, 'FM999.99')", "to_char(i, '999.00')", "to_char(j, '999PR')", "to_char(i, '999PR')", "to_char(j, 'FM999PR')",
+    "to_char(j, '999MI')", "to_char(j, '999PL')", "to_char(j, '999SG')", "to_char(j, 'MI999')", "to_char(j, 'PL999')", "to_char(j, 'SG999')",
+    "to_char(j, 'S999')", "to_char(j, '999S')", "to_char(j, 'S999.99')", "to_char(j, '999.99S')", "to_char(j, 'FMS999')", "to_char(j, '999TH')",
+    "to_char(j, '999th')", "to_char(i, 'FM999th')", "to_char(i, '999.9th')", "to_char(j, '999V99')", "to_char(j, '999V')", "to_char(j, '99V9.9')",
+    "to_char(i, '999V9999999999')", "to_char(l, '999V99')", "to_char(j, 'RN')", "to_char(i, 'RN')", "to_char(j, 'rn')", "to_char(j, 'FMRN')",
+    "to_char(i, 'FMrn')", "to_char(l, 'RN')", "to_char(9000000000::bigint, 'RN')", "to_char(s, 'RN')", "to_char(3999, 'RN')", "to_char(4000, 'RN')",
+    "to_char(0, 'RN')", "to_char(1994, 'RN')", "to_char(1, '999RN')", "to_char(1, 'RN999')", "to_char(1, 'S999RN')", "to_char(444, 'RNTH')",
+    "to_char(i, '9.99EEEE')", "to_char(j, '9.99EEEE')", "to_char(l, '9.99EEEE')", "to_char(s, 'EEEE')", "to_char(i, '9.9EEEE')",
+    "to_char(0, '9.99EEEE')", "to_char(25, '9EEEE')", "to_char(35, '9EEEE')", "to_char(12345, '9.999EEEE')", "to_char(9995, '9.99EEEE')",
+    "to_char(1234, '99.99EEEE')", "to_char(1234, '9EEEE9')", "to_char(1234, 'EEEE9')", "to_char(1234, '9.99EEEEEEEE')", "to_char(1234, '9.99EEEE')",
+    "to_char(1234, 'FM9.99EEEE')", "to_char(1234, 'S9.99EEEE')", "to_char(1234, '9.99eeee')", "to_char(1234, '9.99EEE')", "to_char(p, '9999.99')",
+    "to_char(p, '99999.9')", "to_char(p, '99')", "to_char(p, '0000.000')", "to_char(p, 'FM0000.000')", "to_char(p, 'FM9999.99')",
+    "to_char(p, 'FM9999.90')", "to_char(q, '9.999')", "to_char(q, 'FM9.999')", "to_char(q, '0.999')", "to_char(q, '.999')", "to_char(q, 'FM.999')",
+    "to_char(q, 'FM0.9')", "to_char(q, '9.9')", "to_char(q, 'B9.9')", "to_char(n, '9999999999999999999999999999999.9')", "to_char(n, '999.99')",
+    "to_char(n, 'FM999.99')", "to_char(n, '9.99EEEE')", "to_char(n, 'RN')", "to_char(n, '999,999.99')", "to_char(n, '999V99')",
+    "to_char(-p, '999.99PR')", "to_char(-p, 'FM999.99PR')", "to_char(p, '999.99PR')", "to_char(-p, '999.99MI')", "to_char(-p, 'MI999.99')",
+    "to_char(-p, 'FMMI999.99')", "to_char(0.5, '9')", "to_char(0.5, '0')", "to_char(1.5, '9')", "to_char(-0.5, '9')", "to_char(-0.4, '9')",
+    "to_char(-0.004, '9.99')", "to_char(-0.004, 'S9.99')", "to_char(0.004, 'S9.99')", "to_char(0, '9')", "to_char(0, '0')", "to_char(0, 'FM9')",
+    "to_char(0, 'FM0')", "to_char(0, '9.9')", "to_char(0, 'FM9.9')", "to_char(0, 'B9')", "to_char(0, 'B0')", "to_char(0, 'B9.9')", "to_char(5, 'B9')",
+    "to_char(5, '9B')", "to_char(0, '9B')", "to_char(0, 'bFM9')", "to_char(10, '99999')", "to_char(10, '0099')", "to_char(10, '9099')",
+    "to_char(10, '0909')", "to_char(100, '9,9,9')", "to_char(100, '9,99,9')", "to_char(1, '9,999')", "to_char(1, 'FM9,999')", "to_char(1, '0,009')",
+    "to_char(1234, ',999')", "to_char(1234, '9,')", "to_char(1234, '9999,')", "to_char(1234, '99999G')", "to_char(1234, 'G9999')",
+    "to_char(1234, '9g999')", "to_char(1234.5, '9G999D9')", "to_char(1234.5, '9G999d9')", "to_char(1234, 'C9999')", "to_char(1234, '9999C')",
+    'to_char(1234, \'9999 "abc"\')', 'to_char(1234, \'"abc" 9999\')', "to_char(1234, 'abc9999')", "to_char(1234, '9999abc')",
+    "to_char(1234, 'a9b9c9d9')", "to_char(1234, '99\\99')", "to_char(1234, '99\\\\99')", 'to_char(1234, \'99"\')', 'to_char(1234, \'"99\')',
+    'to_char(1234, \'9""9\')', 'to_char(1234, \'99"9\\"9"9\')', "to_char(-1234, '9999')", "to_char(-1234, '9999PR')", "to_char(-1234, 'FM9999PR')",
+    "to_char(-1234, '99999PR')", "to_char(-1234, 'PR9999')", "to_char(-1234, '9PR999')", "to_char(-1, '9PR')", "to_char(1, '9PR')",
+    "to_char(1, 'FM9PR')", "to_char(1, '9999.99PR')", "to_char(-1, '9999.99PR')", "to_char(-12.5, '9999.99S')", "to_char(-12.5, 'S9999.99')",
+    "to_char(12.5, 'S9999.99')", "to_char(12.5, '9999.99S')", "to_char(12.5, 'S')", "to_char(12.5, 'SS999')", "to_char(12.5, 'S999S')",
+    "to_char(12.5, 'S999MI')", "to_char(12.5, 'MI999S')", "to_char(12.5, 'S999PL')", "to_char(12.5, 'S999SG')", "to_char(12.5, 'S999PR')",
+    "to_char(12.5, '999PRS')", "to_char(12.5, '999PR9')", "to_char(12.5, '999PR0')", "to_char(12.5, '999PRMI')", "to_char(12.5, '999PRPL')",
+    "to_char(12.5, '999.9.9')", "to_char(12.5, '999.9D9')", "to_char(12.5, '999D9D9')", "to_char(12.5, '99V9.9')", "to_char(12.5, '99.9V9')",
+    "to_char(12.5, 'V99')", "to_char(12.5, 'VV99')", "to_char(12.5, '9V9V9')", "to_char(12.5, 'EEEE')", "to_char(12.5, '9.9EEEE9')",
+    "to_char(12.5, '9.9EEEEEEEE')", "to_char(12.5, 'FM9.9EEEE')", "to_char(12.5, 'B9.9EEEE')", "to_char(12.5, '9.9EEEEMI')",
+    "to_char(12.5, 'MI9.9EEEE')", "to_char(12.5, '9.9EEEE.')", "to_char(12.5, '9.9EEEEx')", "to_char(12.5, 'V9.9EEEE')", "to_char(12.5, '9.9EEEEV')",
+    "to_char(12.5, '9.9EEEERN')", "to_char(12.5, 'RN9.9EEEE')", "to_char(12.5, '9EEEEEEEEE')", "to_char(12.5, 'FMFM9')", "to_char(12.5, 'FM FM9')",
+    "to_char(12.5, 'FMRN')", "to_char(12.5, 'RNRN')", "to_char(12.5, 'RN9')", "to_char(12.5, '9RN')", "to_char(12.5, 'RN.')",
+    'to_char(12.5, \'RN"x"\')', "to_char(12.5, 'RNMI')", "to_char(-12.5, 'RNMI')", "to_char(-12.5, 'RNPR')", "to_char(-12.5, 'RNS')",
+    "to_char(-12.5, 'RN SG')", "to_char(12.5, 'RNTH')", "to_char(12, 'RNth')", "to_char(12, '99th')", "to_char(12, '99TH')", "to_char(11, '99th')",
+    "to_char(1, '9th')", "to_char(-1, '9th')", "to_char(2, 'FM9th')", "to_char(13, '99th')", "to_char(113, '999th')", "to_char(1, '9th9')",
+    "to_char(1, 'th')", "to_char(1, 'TH')", "to_char(1, 'thTH')", "to_char(1.5, '9.9th')", "to_char(1.5, '99D9th')", "to_char(12, '99V9th')",
+    "to_char(1, '9B9th')", "to_char(1, '9thth')", "to_char(1, 'SP9')", "to_char(1, '9SP')", "to_char(1, 'sp9')", "to_char(1, 'FMSP9')",
+    "to_char(1, '9 sp')", "to_char(1, '')", "to_char(1.5, '')", "to_char(i, '')", "to_char(NULL::int, '999')", 'to_char(i, NULL)',
+    'to_char(NULL::numeric, NULL)', "to_char(NULL::int, 'EEEE9')", "to_char(1, ' ')", "to_char(1, 'x')", 'to_char(1, \'"\')', 'to_char(1, \'""\')',
+    "to_char(1, '\\')", 'to_char(1, \'\\"\')', 'to_char(1, \'a"b\')', 'to_char(1, \'a\\"b\')', "to_char(1, ',')", "to_char(1, '.')", "to_char(1, 'D')",
+    "to_char(1, 'G')", "to_char(1, 'S')", "to_char(1, 'FM')", "to_char(1, 'PR')", "to_char(-1, 'PR')", "to_char(1, 'MI')", "to_char(-1, 'MI')",
+    "to_char(1, 'PL')", "to_char(1, 'SG')", "to_char(-1, 'SG')", "to_char(1, 'B')", "to_char(1, '9 9')", "to_char(1, '9  9')", "to_char(1, ' 9')",
+    "to_char(12, '9 9')", "to_char(123, '9 9 9')", "to_char(123456789, '999 999 999')", "to_char(12345678901234567890, '99999999999999999999')",
+    "to_char(12345678901234567890, '9999999999999999999')", "to_char(12345678901234567890, '9.9EEEE')", "to_char(1e30::numeric, '9.9EEEE')",
+    "to_char(0.000000000000000000000123, '9.99EEEE')", "to_char(123456789012345678901234567890.123456789, '9.999999999999999999999999999999EEEE')",
+    "to_char(123456789012345678901234567890.123456789, 'FM999999999999999999999999999999.999999999')", "to_char(-0.0001, 'FM9.9999')",
+    "to_char(0.0001, 'FM9.99')", "to_char(0.000, 'FM9.999')", "to_char(0.100, 'FM0.999')", "to_char(0.100, 'FM9.999')", "to_char(10.100, 'FM99.999')",
+    "to_char(10.0, 'FM99.999')", "to_char(10, 'FM99.999')", "to_char(10, 'FM99.000')", "to_char(10, 'FM99.0')", "to_char(10, 'FM99.')",
+    "to_char(10, 'FM99D')", "to_char(10, '99.')", "to_char(10, '99D')", "to_char(10.5, 'FM99.')", "to_char(10.5, 'FM00.00000')",
+    "to_char(10.5, 'FM00.0000099')", "to_char(10.5, 'FM0.0990')", "to_char(10.5, 'FM099.0990')", "to_char(0.5, 'FM099.0990')",
+    "to_char(0.5, 'FM990.0990')", "to_char(0.5, '990.0990')", "to_char(0.5, '.0990')", "to_char(0.5, 'FM.0990')", "to_char(0.5, '.9990')",
+    "to_char(0.05, 'FM.9')", "to_char(0.05, '.9')", "to_char(0.05, '0.9')", "to_char(0.05, '9.9')", "to_char(0.05, 'FM9.9')", "to_char(1, '9.')",
+    "to_char(1, 'FM9.')", "to_char(1, '.9')", "to_char(1, 'FM.9')", "to_char(1, 'FM.')", "to_char(1, '9.9.')", "to_char(99.99, '99.9')",
+    "to_char(99.95, '99.9')", "to_char(99.95, '9.9')", "to_char(999.95, '99.9')", "to_char(-999.95, '99.9')", "to_char(9.95, '9.9')",
+    "to_char(9.95, 'FM9.9')", "to_char(0.95, '.9')", "to_char(0.95, '9.9')", "to_char(0.95, '0.9')", "to_char(2147483647, '9999999999')",
+    "to_char(-2147483648, '9999999999')", "to_char(-2147483648, '999999999')", "to_char(9223372036854775807, '9999999999999999999')",
+    "to_char(-9223372036854775808, '9999999999999999999')", "to_char(9223372036854775807, '9.9EEEE')",
+    "to_char(-9223372036854775808, '9.99999999999999999999EEEE')", "to_char(2147483647, '9V99')", "to_char(2147483647, '9V9')",
+    "to_char(214748364, '9V9')", "to_char(214748364, '9V99')", "to_char(1, '9V999999999')", "to_char(1, '9V9999999999')",
+    "to_char(1::bigint, '9V999999999999999999')", "to_char(1::bigint, '9V9999999999999999999')", "to_char(922337203685477580::bigint, '9V9')",
+    "to_char(922337203685477581::bigint, '9V9')", "to_char(1.5, '9V99')", "to_char(1.5, 'FM9V99')", "to_char(1.55, '9V9')", "to_char(0.5, '9V9')",
+    "to_char(-1.25, '9V9')", "to_char(-1.25, 'S9V9')", "to_char(5, 'V')", "to_char(5, 'V9')", "to_char(5, 'V0')", "to_char(5, '9V')",
+    "to_char(5, '0V')", "to_char(5, 'FM0V0')", "to_char(1234.5678, '9G999G999V99')", "to_char(1234.5678, '9G999D999')",
+    "to_char(1234.5678, '9G999D999PR')", "to_char(-1234.5678, '9G999D999PR')", "to_char(-1234.5678, 'FM9G999D999PR')",
+    "to_char(-1234.5678, '9G999D999MI')", "to_char(-1234.5678, '9G999D999SG')", "to_char(1234.5678, '9G999D999SG')",
+    "to_char(1234.5678, '9G999D999PL')", "to_char(1234.5678, 'FM9G999D999PL')", "to_char(-1234.5678, 'FM9G999D999PL')",
+    "to_char(-1234.5678, 'FM9G999D999MI')", "to_char(1234.5678, 'FM9G999D999MI')", "to_char(1234.5678, 'FMMI9G999D999')",
+    "to_char(1234.5678, 'FMPL9G999D999')", "to_char(1234.5678, 'FMSG9G999D999')", "to_char(1234.5678, 'FMS9G999D999')",
+    "to_char(-1234.5678, 'FMS9G999D999')", "to_char(-1234.5678, 'S9G999D999')", "to_char(-1234.5678, 'S9G999D999S')",
+    "to_number('12,345.67', '99G999D99')", "to_number('12,345.67', '99,999.99')", "to_number('12345.67', '99999.99')",
+    "to_number('-12345.67', '99999.99')", "to_number('-12345.67', 'S99999.99')", "to_number('12345.67-', '99999.99S')",
+    "to_number('12345.67-', '99999.99MI')", "to_number('12345.67+', '99999.99PL')", "to_number('12345.67+', '99999.99SG')",
+    "to_number('+12345.67', 'SG99999.99')", "to_number('<12345.67>', '99999.99PR')", "to_number('<12345.67>', '99999.99')",
+    "to_number('12345.67', '99999.99PR')", "to_number(' 12345.67', '99999.99')", "to_number('  12345.67', '99999.99')",
+    "to_number('12345.67 ', '99999.99')", "to_number('1 2345.67', '99999.99')", "to_number('12345', '99999')", "to_number('123456', '99999')",
+    "to_number('1234567', '999999')", "to_number('12', '999')", "to_number('12', '9')", "to_number('12', '09')", "to_number('', '999')",
+    "to_number(' ', '999')", "to_number('x', '999')", "to_number('abc', '999')", "to_number('abc', 'XXX')", "to_number('1', 'FM9')",
+    "to_number('1.5', '9')", "to_number('1.5', '9.9')", "to_number('1.55', '9.9')", "to_number('1.5', '9.99')", "to_number('1.5', '99.9')",
+    "to_number('.5', '9.9')", "to_number('.5', '.9')", "to_number('.5', '0.9')", "to_number('0.5', '.9')", "to_number('5.', '9.')",
+    "to_number('5.', '9.9')", "to_number('.', '.')", "to_number('.', '9.9')", "to_number('-', '9')", "to_number('+', '9')", "to_number('-1', '9')",
+    "to_number('+1', '9')", "to_number('- 1', '9')", "to_number('-  1', '99')", "to_number('1-', '9')", "to_number('1-', '9S')",
+    "to_number('1-', '9MI')", "to_number('1+', '9PL')", "to_number('1+', '9SG')", "to_number('1-', '9SG')", "to_number('-1', 'MI9')",
+    "to_number('-1', 'S9')", "to_number('+1', 'S9')", "to_number('1', 'S9')", "to_number('1', '9S')", "to_number('1-', 'S9')", "to_number('-1-', 'S9')",
+    "to_number('--1', 'S9')", "to_number('-1', 'PL9')", "to_number('-1', 'SG9')", "to_number('1', 'SG9')", "to_number('1', 'MI9')",
+    "to_number('1', 'PL9')", "to_number('1,234', '9,999')", "to_number('1,234', '9G999')", "to_number('1.234', '9G999')", "to_number('1,234', '9999')",
+    "to_number('1234', '9,999')", "to_number('12,34', '9,999')", "to_number('1,,234', '9,999')", "to_number(',234', ',999')",
+    "to_number('1,234,567', '9,999,999')", "to_number('1,234,567', '9,999')", "to_number('1,234.5', 'FM9,999.9')", "to_number('1234.5', 'FM9,999.9')",
+    "to_number('1 234', '9 999')", "to_number('1234', '9 999')", "to_number('1x234', '9x999')", 'to_number(\'1x234\', \'9"x"999\')',
+    'to_number(\'1x234\', \'9"y"999\')', 'to_number(\'1234\', \'9"x"999\')', 'to_number(\'1xy234\', \'9"xy"999\')',
+    'to_number(\'1xy234\', \'9"x"999\')', 'to_number(\'1234\', \'9999"x"\')', 'to_number(\'1234x\', \'9999"x"\')', 'to_number(\'1234xx\', \'9999"x"\')',
+    "to_number('1st', '9th')", "to_number('1st', '9TH')", "to_number('1', '9th')", "to_number('12nd', '99th')", "to_number('12', '99th')",
+    "to_number('1.5th', '9.9th')", "to_number('1st5', '9th9')", "to_number('1234', '9V99')", "to_number('1234', '99V99')",
+    "to_number('1234', '9999V99')", "to_number('1234', '99999V99')", "to_number('1234', 'V99')", "to_number('1234', '99V')", "to_number('12', '99V')",
+    "to_number('12', '99V0')", "to_number('12.5', '99V9')", "to_number('-12', 'S99V9')", "to_number('1', '9V9')", "to_number('1', '9V99999999999')",
+    "to_number('1', '9V999999999999999999999999999999')", "to_number('123', 'RN')", "to_number('XII', 'RN')", "to_number('12', '9.9EEEE')",
+    "to_number('1.2e+01', '9.9EEEE')", "to_number('12', 'EEEE')", "to_number('1', 'C9')", "to_number('1', '9C')", "to_number('1', 'B9')",
+    "to_number('0', 'B9')", "to_number('', 'B9')", "to_number('1', 'FMFM9')", "to_number('1', '99999999999999999999999999')",
+    "to_number('12345678901234567890123456789', '99999999999999999999999999999')",
+    "to_number('12345678901234567890123456789.5', '99999999999999999999999999999.9')", "to_number('1e5', '99999')", "to_number('1e5', '9e9')",
+    "to_number('0x1F', '9999')", "to_number('١٢٣', '999')", "to_number('1٢', '99')", "to_number('é1', 'x9')", "to_number('é1', '9')",
+    "to_number('1é', '9x')", "to_number('1', 'é9')", "to_number('éé1', 'é9')", "to_number(t, '999')", "to_number(v, '999')", "to_number(NULL, '999')",
+    "to_number('1', NULL)", "to_number('1', '')", "to_number('', '')", "to_number(i, '999')", "to_number(1, '9')", "to_number('1', 1)",
+    "to_number('1')", "to_number('1', '9', '9')", "to_number('007', '999')", "to_number('007', '9')", "to_number('0.5', '9.9')", "to_number('-0', '9')",
+    "to_number('-0.0', '9.9')", "to_number('00.50', '99.99')", "to_number('12.5', '99.9') + 1", "to_number('12.5', '99.9') = 12.5",
+    "to_number('12.5', '99.9')::text", "to_number('12.50', '99.99') * 2", "scale(to_number('12.5', '99.9'))", "scale(to_number('12.5', '99V9'))",
+    "scale(to_number('1234', '99V99'))", "scale(to_number('1234', '99V99999999999999999999'))",
+    "to_number('1234', '99V9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999')",
+    "to_char(timestamp '2024-03-05 14:07:09.123456', 'YYYY-MM-DD HH24:MI:SS.US')",
+    "to_char(timestamp '2024-03-05 14:07:09.123456', 'YYYY-MM-DD HH12:MI:SS AM')", "to_char(w, 'YYYY-MM-DD HH24:MI:SS.MS')",
+    "to_char(w, 'Y,YYY YYYY YYY YY Y')", "to_char(w, 'IYYY IYY IY I IW IDDD ID')", "to_char(w, 'MM MON Mon mon MONTH Month month')",
+    "to_char(w, 'DD DDD D DAY Day day DY Dy dy')", "to_char(w, 'HH HH12 HH24 MI SS SSSS SSSSS')", "to_char(w, 'AM PM am pm A.M. P.M. a.m. p.m.')",
+    "to_char(w, 'AD BC ad bc A.D. B.C. a.d. b.c.')", "to_char(w, 'Q WW W CC J RM rm')", "to_char(w, 'FF1 FF2 FF3 FF4 FF5 FF6 MS US')",
+    "to_char(w, 'TZ tz TZH TZM OF')", "to_char(o, 'TZ tz TZH TZM OF')", "to_char(o, 'YYYY-MM-DD HH24:MI:SS TZ')",
+    "to_char(o, 'YYYY-MM-DD HH24:MI:SS OF')", "to_char(o, 'FMOF')", "to_char(o, 'OFFM')", "to_char(o, 'TZHTZM')", "to_char(o, 'tzh:tzm')",
+    "to_char(d, 'YYYY-MM-DD')", "to_char(d, 'DAY')", "to_char(d, 'TZ')", "to_char(d, 'OF')", "to_char(d, 'HH24:MI:SS')",
+    'to_char(d, \'FMDay, FMDDth "of" FMMonth YYYY\')', "to_char(e, 'Day, DDth Month YYYY')", "to_char(m, 'HH24:MI:SS')", "to_char(m, 'HH12:MI:SS AM')",
+    "to_char(m, 'YYYY')", "to_char(m, 'DD')", "to_char(m, 'MM')", "to_char(m, 'MON')", "to_char(m, 'TZ')", "to_char(m, 'OF')", "to_char(m, 'D')",
+    "to_char(m, 'ID')", "to_char(m, 'DAY')", "to_char(m, 'AD')", "to_char(m, 'Q')", "to_char(m, 'CC')", "to_char(m, 'J')", "to_char(m, 'IW')",
+    "to_char(m, 'IDDD')", "to_char(m, 'IYYY')", "to_char(m, 'W')", "to_char(m, 'WW')", "to_char(m, 'DDD')", "to_char(m, 'RM')",
+    "to_char(m, 'MS US FF3')", "to_char(m, 'SSSS')", "to_char(m, 'Y,YYY')", "to_char(m, 'MI SS')", "to_char(time '24:00:00', 'HH24 HH12 AM')",
+    "to_char(time '12:00', 'HH12 AM')", "to_char(time '00:30', 'HH12 AM')", "to_char(time '23:59:59.999999', 'HH24:MI:SS.US')",
+    "to_char(k, 'HH24:MI:SS')", "to_char(k, 'YYYY MM DD HH24:MI:SS')", "to_char(k, 'Y,YYY CC Q')", "to_char(k, 'DD')", "to_char(k, 'DDD')",
+    "to_char(k, 'MM')", "to_char(k, 'YYYY')", "to_char(k, 'YYY')", "to_char(k, 'YY')", "to_char(k, 'Y')", "to_char(k, 'RM')", "to_char(k, 'rm')",
+    "to_char(k, 'HH')", "to_char(k, 'HH12')", "to_char(k, 'MI')", "to_char(k, 'SS')", "to_char(k, 'SSSS')", "to_char(k, 'MS')", "to_char(k, 'US')",
+    "to_char(k, 'FF6')", "to_char(k, 'AM')", "to_char(k, 'TZ')", "to_char(k, 'TZH')", "to_char(k, 'OF')", "to_char(k, 'AD')", "to_char(k, 'MONTH')",
+    "to_char(k, 'MON')", "to_char(k, 'DAY')", "to_char(k, 'DY')", "to_char(k, 'D')", "to_char(k, 'ID')", "to_char(k, 'WW')", "to_char(k, 'W')",
+    "to_char(k, 'IW')", "to_char(k, 'IDDD')", "to_char(k, 'IYYY')", "to_char(k, 'IYY')", "to_char(k, 'IY')", "to_char(k, 'I')", "to_char(k, 'J')",
+    "to_char(k, 'CC')", "to_char(k, 'Q')", "to_char(k, 'FMHH24:FMMI:FMSS')", "to_char(k, 'FMYYYY-FMMM-FMDD')",
+    "to_char(interval '1 year 2 mons 3 days 04:05:06.789', 'YYYY-MM-DD HH24:MI:SS.MS')",
+    "to_char(interval '-1 year -2 mons -3 days -04:05:06.789', 'YYYY-MM-DD HH24:MI:SS.MS')",
+    "to_char(interval '-1 year -2 mons -3 days -04:05:06.789', 'FMYYYY-FMMM-FMDD FMHH24:FMMI:FMSS.FMMS')",
+    "to_char(interval '25 hours', 'HH24 HH12 HH')", "to_char(interval '-25 hours', 'HH24 HH12 HH')", "to_char(interval '-13 hours', 'HH12')",
+    "to_char(interval '-12 hours', 'HH12')", "to_char(interval '-1 hours', 'HH12 HH24 MI')", "to_char(interval '100 hours', 'HH24 SSSS')",
+    "to_char(interval '-100 hours', 'HH24 SSSS')", "to_char(interval '2147483647 hours', 'HH24')", "to_char(interval '2562047788 hours', 'HH24 HH12')",
+    "to_char(interval '178956970 years 7 mons', 'YYYY Y,YYY CC RM')", "to_char(interval '-178956970 years -8 mons', 'YYYY Y,YYY CC RM')",
+    "to_char(interval '13 mons', 'YYYY MM RM rm')", "to_char(interval '-13 mons', 'YYYY MM RM rm')", "to_char(interval '12 mons', 'RM')",
+    "to_char(interval '-12 mons', 'RM')", "to_char(interval '1 mon', 'RM')", "to_char(interval '-1 mon', 'RM')", "to_char(interval '11 mons', 'RM')",
+    "to_char(interval '-11 mons', 'RM')", "to_char(interval '5 mons', 'Q')", "to_char(interval '-5 mons', 'Q')", "to_char(interval '1 mon', 'Q')",
+    "to_char(interval '3 mons', 'Q')", "to_char(interval '2 mons', 'Q')", "to_char(interval '10 mons', 'Q')", "to_char(interval '150 years', 'CC')",
+    "to_char(interval '-150 years', 'CC')", "to_char(interval '5 years', 'CC')", "to_char(interval '99 years', 'CC')",
+    "to_char(interval '100 years', 'CC')", "to_char(interval '1000 years', 'CC')", "to_char(interval '12 years', 'YYYY YYY YY Y')",
+    "to_char(interval '12345 years', 'YYYY YYY YY Y')", "to_char(interval '-12 years', 'YYYY YYY YY Y')",
+    "to_char(interval '-12345 years', 'YYYY YYY YY Y Y,YYY')", "to_char(interval '12345 years', 'Y,YYY')", "to_char(interval '-12345 years', 'Y,YYY')",
+    "to_char(interval '5 days', 'DD DDD WW W')", "to_char(interval '-5 days', 'DD DDD WW W')", "to_char(interval '35 days', 'DD DDD WW W')",
+    "to_char(interval '1 mon 35 days', 'DD DDD WW W')", "to_char(interval '1 year 35 days', 'DDD')",
+    "to_char(interval '1 day 1.5 seconds', 'SS MS US FF1 FF2 FF3 FF4 FF5 FF6')", "to_char(interval '-1.5 seconds', 'SS MS US FF1 FF2 FF3 FF4 FF5 FF6')",
+    "to_char(interval '-0.000001 seconds', 'SS MS US FF6')", "to_char(interval '0.5 seconds', 'FMSS FMMS')",
+    "to_char(interval '-0.5 seconds', 'FMSS FMMS')", "to_char(interval '-0.5 seconds', 'SSth MSth')",
+    "to_char(interval '1 hour', 'HHth HH12th HH24th')", "to_char(interval '-1 hour', 'HHth HH12th HH24th MIth')",
+    "to_char(interval '1 hour 2 min 3 sec', 'HHth MIth SSth')", "to_char(interval '11 hours', 'HHth')", "to_char(interval '12 hours', 'HHth')",
+    "to_char(interval '13 hours', 'HH12th HH24th')", "to_char(interval '22 hours', 'HH24th')", "to_char(interval '23 hours', 'HH24th')",
+    "to_char(interval '21 hours', 'HH24TH')", "to_char(interval '1 day 2 hours', 'DDth DDDth')",
+    "to_char(interval '1 year 2 mons', 'MMth YYYYth YYth Yth CCth')", "to_char(interval '1 year 2 mons', 'Qth')",
+    "to_char(interval '5 mons', 'Wth WWth')", "to_char(interval '1 day', 'Jth')", "to_char(interval '1 day', 'J')",
+    "to_char(interval '1 year 1 day', 'J')", "to_char(interval '1 mon 1 day', 'J')", "to_char(interval '1 day', 'IW IDDD')",
+    "to_char(interval '1 mon 40 days', 'IW IDDD IYYY')", "to_char(interval '-1 mon -40 days', 'IW IDDD IYYY')",
+    "to_char(interval '1 year', 'IW IDDD IYYY IYY IY I')", "to_char(interval '5 years 7 mons 40 days', 'IW IDDD IYYY IYY IY I J')",
+    "to_char(interval '-5 years -7 mons -40 days', 'IW IDDD IYYY IYY IY I J')", "to_char(date '2021-01-03', 'IYYY-IW-ID IDDD')",
+    "to_char(date '2021-01-04', 'IYYY-IW-ID IDDD')", "to_char(date '2020-12-31', 'IYYY-IW-ID IDDD')", "to_char(date '2019-12-30', 'IYYY-IW-ID IDDD')",
+    "to_char(date '2016-01-03', 'IYYY-IW-ID IDDD')", "to_char(date '0001-01-01', 'IYYY-IW-ID IDDD IYY IY I')",
+    "to_char(date '0001-01-01 BC', 'IYYY-IW-ID IDDD IYY IY I YYYY')", "to_char(date '4714-11-24 BC', 'IYYY-IW-ID IDDD J DAY')",
+    "to_char(date '5874897-12-31', 'IYYY-IW-ID IDDD J DAY')", "to_char(date '0044-03-15 BC', 'YYYY YYY YY Y AD BC CC J Y,YYY')",
+    "to_char(date '0001-12-31 BC', 'YYYY YYY YY Y AD BC CC J Y,YYY')", "to_char(date '0001-01-01 BC', 'YYYY YYY YY Y AD BC CC')",
+    "to_char(date '0100-12-31 BC', 'CC')", "to_char(date '0101-01-01 BC', 'CC')", "to_char(date '0100-12-31', 'CC')",
+    "to_char(date '0101-01-01', 'CC')", "to_char(date '2000-12-31', 'CC')", "to_char(date '2001-01-01', 'CC')",
+    "to_char(date '12345-01-01', 'CC YYYY YYY YY Y Y,YYY')", "to_char(date '12345-01-01', 'FMYYYY FMYYY FMYY FMY')",
+    "to_char(date '2024-02-29', 'DDD WW W Q D ID')", "to_char(date '2023-12-31', 'DDD WW W Q D ID')", "to_char(date '2024-12-31', 'DDD WW W Q D ID')",
+    "to_char(date '2024-01-01', 'DDD WW W Q D ID')", "to_char(date '2024-01-07', 'DDD WW W Q D ID')", "to_char(date '2024-01-08', 'DDD WW W Q D ID')",
+    "to_char(date '2024-01-31', 'DDD WW W Q D ID')", "to_char(date '2024-02-01', 'DDD WW W Q D ID')", "to_char(date '2024-04-01', 'Q RM')",
+    "to_char(date '2024-12-01', 'Q RM rm')", "to_char(date '2024-01-01', 'RM')", "to_char(date '2024-03-01', 'RM FMRM')",
+    "to_char(date '2024-08-01', 'RM FMRM')", "to_char(date '2024-09-01', 'RM FMRM')", "to_char(date '2024-04-01', 'RM FMRM rm FMrm')",
+    "to_char(date '2024-03-05', 'FMDD FMMM FMYYYY FMDDD FMDay FMMonth FMMON')", "to_char(date '2024-03-05', 'FMDD-FMMM-FMYY')",
+    "to_char(date '2024-03-05', 'FM DD')", "to_char(date '2024-03-05', 'FMFMDD')", "to_char(date '2024-03-05', 'FMTMDD')",
+    "to_char(date '2024-03-05', 'DDTH DDth DDDTH DDDth MMth YYYYth Dth IDth Wth WWth IWth Qth CCth Jth')", "to_char(date '2024-03-01', 'DDth')",
+    "to_char(date '2024-03-02', 'DDth')", "to_char(date '2024-03-03', 'DDth')", "to_char(date '2024-03-04', 'DDth')",
+    "to_char(date '2024-03-11', 'DDth')", "to_char(date '2024-03-12', 'DDth')", "to_char(date '2024-03-13', 'DDth')",
+    "to_char(date '2024-03-21', 'DDTH')", "to_char(date '2024-03-22', 'DDTH')", "to_char(date '2024-03-23', 'DDTH')",
+    "to_char(date '2024-03-31', 'DDTH')", "to_char(date '2024-03-05', 'MONTHth')", "to_char(date '2024-03-05', 'DAYth')",
+    "to_char(date '2024-03-05', 'Monthth')", "to_char(date '2024-03-05', 'AMth')", "to_char(date '2024-03-05', 'TZth')",
+    "to_char(date '2024-03-05', 'OFth')", "to_char(date '2024-03-05', 'RMth')", "to_char(date '2024-03-05', 'SPDD')",
+    "to_char(date '2024-03-05', 'DDSP')", "to_char(date '2024-03-05', 'DDspth')", "to_char(date '2024-03-05', 'DDSPTH')",
+    "to_char(date '2024-03-05', 'DDTHSP')", "to_char(date '2024-03-05', 'DDTHTH')", "to_char(date '2024-03-05', 'DDthTH')",
+    "to_char(date '2024-03-05', 'fmDD')", "to_char(date '2024-03-05', 'fmdd')", "to_char(date '2024-03-05', 'fmddth')",
+    "to_char(date '2024-03-05', 'Fmdd')", "to_char(date '2024-03-05', 'dd')", "to_char(date '2024-03-05', 'Dd')", "to_char(date '2024-03-05', 'dD')",
+    "to_char(date '2024-03-05', 'YyYy')", "to_char(date '2024-03-05', 'yyyy')", "to_char(date '2024-03-05', 'MoN')",
+    "to_char(date '2024-03-05', 'MOn')", "to_char(date '2024-03-05', 'MoNth')", "to_char(date '2024-03-05', 'mONTH')",
+    "to_char(date '2024-03-05', 'Mm')", "to_char(date '2024-03-05', 'mM')", "to_char(date '2024-03-05', 'hH')", "to_char(date '2024-03-05', 'Hh24')",
+    "to_char(date '2024-03-05', 'a.M.')", "to_char(date '2024-03-05', 'A.m.')", "to_char(date '2024-03-05', 'Am')", "to_char(date '2024-03-05', 'aM')",
+    "to_char(date '2024-03-05', 'Pm')", "to_char(date '2024-03-05', 'Ad')", "to_char(date '2024-03-05', 'bC')", "to_char(date '2024-03-05', 'ff1')",
+    "to_char(date '2024-03-05', 'Ff1')", "to_char(date '2024-03-05', 'FF0')", "to_char(date '2024-03-05', 'FF7')", "to_char(date '2024-03-05', 'FF')",
+    "to_char(date '2024-03-05', 'F')", "to_char(date '2024-03-05', 'fx')", "to_char(date '2024-03-05', 'FX')", "to_char(date '2024-03-05', 'FXDD')",
+    "to_char(date '2024-03-05', 'DD FX')", "to_char(date '2024-03-05', 'FXFM')", "to_char(date '2024-03-05', 'FMFX')",
+    "to_char(date '2024-03-05', 'FXFXDD')", "to_char(date '2024-03-05', 'FXth')", "to_char(date '2024-03-05', 'ssss sssss SSSS SSSSS')",
+    "to_char(date '2024-03-05', 'SSSSSS')", "to_char(date '2024-03-05', 'SSS')", "to_char(date '2024-03-05', 'SSSSSSSSSS')",
+    "to_char(date '2024-03-05', 'YYYYY')", "to_char(date '2024-03-05', 'YYYYYYYYY')", "to_char(date '2024-03-05', 'Y,YYY,YYY')",
+    "to_char(date '2024-03-05', 'Y,YY')", "to_char(date '2024-03-05', 'y,yyy')", "to_char(date '2024-03-05', 'Y,YYYth')",
+    "to_char(date '2024-03-05', 'HH24HH12HH')", "to_char(date '2024-03-05', 'HH2')", "to_char(date '2024-03-05', 'HH1')",
+    "to_char(date '2024-03-05', 'HH123')", "to_char(date '2024-03-05', 'IDDDD')", "to_char(date '2024-03-05', 'IDD')",
+    "to_char(date '2024-03-05', 'II')", "to_char(date '2024-03-05', 'IYYYY')", "to_char(date '2024-03-05', 'IIYY')",
+    "to_char(date '2024-03-05', 'WWW')", "to_char(date '2024-03-05', 'DDDD')", "to_char(date '2024-03-05', 'DDDDD')",
+    "to_char(date '2024-03-05', 'MMM')", "to_char(date '2024-03-05', 'MMMM')", "to_char(date '2024-03-05', 'MONTHS')",
+    "to_char(date '2024-03-05', 'MONS')", "to_char(date '2024-03-05', 'Days')", "to_char(date '2024-03-05', 'DAYS')",
+    "to_char(date '2024-03-05', 'Dys')", "to_char(date '2024-03-05', 'Dyd')", "to_char(date '2024-03-05', 'T')", "to_char(date '2024-03-05', 'TZZ')",
+    "to_char(date '2024-03-05', 'TZHH')", "to_char(date '2024-03-05', 'TZMM')", "to_char(date '2024-03-05', 'TZHM')", "to_char(date '2024-03-05', 'O')",
+    "to_char(date '2024-03-05', 'OFF')", "to_char(date '2024-03-05', 'E')", "to_char(date '2024-03-05', 'B')", "to_char(date '2024-03-05', 'BCD')",
+    "to_char(date '2024-03-05', 'G')", "to_char(date '2024-03-05', 'K')", "to_char(date '2024-03-05', 'L')", "to_char(date '2024-03-05', 'N')",
+    "to_char(date '2024-03-05', 'R')", "to_char(date '2024-03-05', 'RMM')", "to_char(date '2024-03-05', 'V')", "to_char(date '2024-03-05', 'X')",
+    "to_char(date '2024-03-05', 'Z')", "to_char(date '2024-03-05', 'x')", "to_char(date '2024-03-05', ' ')", "to_char(date '2024-03-05', '  DD  ')",
+    'to_char(date \'2024-03-05\', \'DD""DD\')', 'to_char(date \'2024-03-05\', \'"DD"\')', 'to_char(date \'2024-03-05\', \'"DD\')',
+    'to_char(date \'2024-03-05\', \'DD"\')', 'to_char(date \'2024-03-05\', \'"""\')', 'to_char(date \'2024-03-05\', \'"a\\"b"\')',
+    'to_char(date \'2024-03-05\', \'"a\\\\b"\')', 'to_char(date \'2024-03-05\', \'"a\\b"\')', 'to_char(date \'2024-03-05\', \'"a\\"\')',
+    'to_char(date \'2024-03-05\', \'"\\\')', 'to_char(date \'2024-03-05\', \'a\\"b\')', "to_char(date '2024-03-05', 'a\\b')",
+    "to_char(date '2024-03-05', 'a\\\\b')", "to_char(date '2024-03-05', 'a\\')", "to_char(date '2024-03-05', '\\DD')",
+    'to_char(date \'2024-03-05\', \'\\"DD\')', 'to_char(date \'2024-03-05\', \'"\\DD"\')', 'to_char(date \'2024-03-05\', \'"ž"DD\')',
+    "to_char(date '2024-03-05', 'žDD')", "to_char(date '2024-03-05', 'DDž')", 'to_char(date \'2024-03-05\', \'"žlutý kůň" YYYY\')',
+    'to_char(date \'2024-03-05\', \'FM"ž"DD\')', 'to_char(date \'2024-03-05\', \'"ž\\""DD\')', "to_char(date '2024-03-05', '😀DD')",
+    'to_char(date \'2024-03-05\', \'"😀"\')', "to_char(date '2024-03-05', 'FM😀')",
+    "to_char(date '2024-03-05', t)", "to_char(date '2024-03-05', v)", "to_char(NULL::date, 'YYYY')", 'to_char(d, NULL)', "to_char(d, '')",
+    "to_char(w, '')", "to_char(o, '')", "to_char(k, '')", "to_char(m, '')", "to_char(d, ' ')", "to_char(w, ' ')", 'to_char(d)',
+    "to_char(d, 'YYYY', 'x')", 'to_char(1, 2)', 'to_char(1, true)', "to_char(true, 'x')", "to_char(t, 'x')", "to_char(b, 'x')", "to_char('x', 'x')",
+    "to_char('2024-01-01', 'YYYY')", "to_char('1', '9')", "to_char(NULL, '9')", 'to_char(NULL, NULL)', "to_char(NULL::text, '9')",
+    "to_char(timestamp '294276-12-31 23:59:59.999999', 'YYYY-MM-DD HH24:MI:SS.US')",
+    "to_char(timestamp '4714-11-24 00:00 BC', 'YYYY-MM-DD HH24:MI:SS J')", "to_char(timestamp '0001-01-01 00:00 BC', 'YYYY-MM-DD HH24:MI:SS J AD')",
+    "to_char(timestamp '0001-12-31 23:59:59.999999 BC', 'YYYY-MM-DD HH24:MI:SS.US J AD')",
+    "to_char(timestamptz '294276-12-31 23:59:59.999999+00', 'YYYY-MM-DD HH24:MI:SS.US TZ OF')",
+    "to_char(timestamptz '4714-11-24 00:00:00+00 BC', 'YYYY-MM-DD HH24:MI:SS TZ OF TZH TZM')",
+    "to_char(timestamptz '1890-01-01 12:00 Asia/Tokyo', 'YYYY-MM-DD HH24:MI:SS TZ OF TZH TZM tz')",
+    "to_char(timestamptz '1900-01-01 12:00 Europe/Prague', 'YYYY-MM-DD HH24:MI:SS TZ OF TZH TZM')",
+    "to_char(timestamptz '1850-01-01 12:00 Europe/Prague', 'YYYY-MM-DD HH24:MI:SS TZ OF TZH TZM')",
+    "to_char(timestamptz '2026-07-01 12:00 Europe/Prague', 'TZ OF TZH TZM')",
+    "to_char(timestamptz '2026-07-01 12:00 America/St_Johns', 'TZ OF TZH TZM FMOF')",
+    "to_char(timestamptz '2026-07-01 12:00 Asia/Kolkata', 'TZ OF TZH TZM FMOF')", "to_char(timestamptz '2026-07-01 12:00-03', 'TZ OF TZH TZM')",
+    "to_char(timestamptz '2026-07-01 12:00', 'TZ')", "to_char(timestamptz '2026-07-01 12:00', 'TZTZTZ')",
+    "to_char(timestamptz '2026-07-01 12:00', 'tztz')", "to_char(timestamptz '2026-01-01 12:00', 'TZ OF')", "to_char(o + interval '6 months', 'TZ OF')",
+    "to_char(date_trunc('year', o), 'TZ OF')", "to_char(timestamptz '2026-07-01 12:00:00.5', 'MS US FF1 FF2 FF3 FF4 FF5 FF6 SS')",
+    "to_char(timestamptz '2026-07-01 12:00:00.123456', 'MS US FF1 FF2 FF3 FF4 FF5 FF6 SS')",
+    "to_char(timestamp '2026-07-01 12:00:00.999999', 'MS US FF1 FF2 FF3 FF4 FF5 FF6 SS')",
+    "to_char(timestamp '2026-07-01 00:00:00', 'HH HH12 HH24 AM')", "to_char(timestamp '2026-07-01 12:00:00', 'HH HH12 HH24 AM')",
+    "to_char(timestamp '2026-07-01 11:59:59', 'HH HH12 HH24 AM')", "to_char(timestamp '2026-07-01 23:59:59', 'HH HH12 HH24 AM')",
+    "to_char(timestamp '2026-07-01 01:00:00', 'HH HH12 HH24 AM')", "to_char(timestamp '2026-07-01 13:00:00', 'HH HH12 HH24 AM')",
+    "to_char(timestamp '2026-07-01 13:00:00', 'FMHH FMHH12 FMHH24 FMAM')", "to_char(timestamp '2026-07-01 13:05:07', 'FMHH FMMI FMSS')",
+    "to_char(timestamp '2026-07-01 13:05:07', 'HHth MIth SSth')", "to_char(timestamp '2026-07-01 13:05:07.123456', 'MSth USth FF3th')",
+    "to_char(timestamp '2026-07-01 13:05:07', 'SSSSth SSSSSth')", "to_char(timestamp '2026-07-01 13:05:07', 'SSSS SSSSS')",
+    "to_char(timestamp '2026-07-01 00:00:00', 'SSSS')", "to_char(timestamp '2026-07-01 23:59:59', 'SSSS')",
+    "to_char(timestamp '2026-07-01 13:05:07', 'FMSSSS')", "to_char(timestamp '2026-07-01 13:05:07', 'FF')", 'to_char(w, \'YYYY-MM-DD"T"HH24:MI:SS\')',
+    'to_char(w, \'YYYY-MM-DD"T"HH24:MI:SS.US\')', "to_char(w, 'DD.MM.YYYY HH24:MI')", "to_char(w, 'FMDD.FMMM.YYYY')", "to_char(w, 'Day, DD Mon YYYY')",
+    "to_char(w, 'FMDay, FMDD FMMon FMYYYY')", "to_char(w, 'DAY, DD MON YYYY')", "to_char(w, 'day, dd mon yyyy')", "to_char(w, 'Dy, DD Mon YYYY')",
+    "to_char(w, 'W/WW/Q')", 'to_char(w, \'IYYY-"W"IW-ID\')', 'to_char(w, \'YYYY"-W"IW\')', "to_char(w, 'J')", "to_char(w, 'Jth')",
+    "to_char(w, 'YYYY') = extract(year from w)::text", "to_char(w, 'YYYY')::int", "to_char(w, 'MM')::int + 1",
+    "to_char(coalesce(w, timestamp '2024-01-01'), 'YYYY')", "to_char(w + interval '1 day', 'DD')", "length(to_char(w, 'DAY'))",
+    "length(to_char(w, 'FMDAY'))", "to_char(w, 'DAY') = 'SUNDAY   '", "upper(to_char(w, 'Month'))", "to_char(w, 'YYYY') || to_char(w, 'MM')",
+    "to_char(date '2024-03-05', 'YYYY') || '!'", "to_char(1, '9') || to_char(2, '9')", "to_char(i, '9') || to_char(j, '9')",
+    "to_date('2024-03-05', 'YYYY-MM-DD')", "to_date('20240305', 'YYYYMMDD')", "to_date('2024 03 05', 'YYYY MM DD')",
+    "to_date('2024/3/5', 'YYYY/MM/DD')", "to_date('5 March 2024', 'DD Month YYYY')", "to_date('5 Mar 2024', 'DD Mon YYYY')",
+    "to_date('5 MARCH 2024', 'DD MONTH YYYY')", "to_date('5 march 2024', 'DD month YYYY')", "to_date('5 Marc 2024', 'DD Month YYYY')",
+    "to_date('5 Ma 2024', 'DD Month YYYY')", "to_date('5 May 2024', 'DD Month YYYY')", "to_date('5 Mayo 2024', 'DD Month YYYY')",
+    "to_date('5 Mar 2024', 'DD Month YYYY')", "to_date('5 March 2024', 'DD Mon YYYY')", "to_date('5 Marchxx 2024', 'DD Mon YYYY')",
+    "to_date('2024-03-05', 'YYYY-MM')", "to_date('2024-03', 'YYYY-MM-DD')", "to_date('2024', 'YYYY-MM-DD')", "to_date('', 'YYYY-MM-DD')",
+    "to_date(' ', 'YYYY-MM-DD')", "to_date('2024-03-05', '')", "to_date('', '')", "to_date('x', '')", "to_date('2024-03-05', ' ')",
+    "to_date('2024-03-05', 'YYYY-MM-DD HH24')", "to_date('2024-03-05 10', 'YYYY-MM-DD HH24')", "to_date('2024-03-05 25', 'YYYY-MM-DD HH24')",
+    "to_date('2024-03-05 24', 'YYYY-MM-DD HH24')", "to_date('2024-03-05 23', 'YYYY-MM-DD HH24')", "to_date('2024-03-05 13', 'YYYY-MM-DD HH12')",
+    "to_date('2024-03-05 12', 'YYYY-MM-DD HH12')", "to_date('2024-03-05 0', 'YYYY-MM-DD HH12')", "to_date('2024-03-05 1', 'YYYY-MM-DD HH12')",
+    "to_date('2024-03-05 1 PM', 'YYYY-MM-DD HH12 AM')", "to_date('2024-03-05 1 pm', 'YYYY-MM-DD HH12 AM')",
+    "to_date('2024-03-05 1 p.m.', 'YYYY-MM-DD HH12 A.M.')", "to_date('2024-03-05 1 x', 'YYYY-MM-DD HH12 AM')",
+    "to_date('2024-03-05 1 AM', 'YYYY-MM-DD HH24 AM')", "to_date('2024-03-05 13 AM', 'YYYY-MM-DD HH24 AM')",
+    "to_date('2024-03-05 13', 'YYYY-MM-DD HH')", "to_date('2024-03-05 1', 'YYYY-MM-DD HH AM')", "to_date('2024-02-30', 'YYYY-MM-DD')",
+    "to_date('2024-02-29', 'YYYY-MM-DD')", "to_date('2023-02-29', 'YYYY-MM-DD')", "to_date('2024-13-01', 'YYYY-MM-DD')",
+    "to_date('2024-00-01', 'YYYY-MM-DD')", "to_date('2024-01-00', 'YYYY-MM-DD')", "to_date('2024-01-32', 'YYYY-MM-DD')",
+    "to_date('2024-04-31', 'YYYY-MM-DD')", "to_date('2024-02-31', 'YYYY-MM-DD')", "to_date('02-31', 'MM-DD')", "to_date('02-30', 'MM-DD')",
+    "to_date('02-29', 'MM-DD')", "to_date('02', 'MM')", "to_date('31', 'DD')", "to_date('13', 'MM')", "to_date('0', 'MM')", "to_date('0', 'DD')",
+    "to_date('32', 'DD')", "to_date('2024', 'YYYY')", "to_date('24', 'YY')", "to_date('70', 'YY')", "to_date('69', 'YY')", "to_date('99', 'YY')",
+    "to_date('00', 'YY')", "to_date('0', 'YY')", "to_date('1', 'Y')", "to_date('9', 'Y')", "to_date('0', 'Y')", "to_date('024', 'YYY')",
+    "to_date('999', 'YYY')", "to_date('520', 'YYY')", "to_date('519', 'YYY')", "to_date('100', 'YYY')", "to_date('099', 'YYY')", "to_date('70', 'YYY')",
+    "to_date('2', 'YYY')", "to_date('20', 'YYYY')", "to_date('200', 'YYYY')", "to_date('2000', 'YYYY')", "to_date('02000', 'YYYY')",
+    "to_date('12345', 'YYYY')", "to_date('123456', 'YYYY')", "to_date('1234567', 'YYYY')", "to_date('5874897', 'YYYY')", "to_date('5874898', 'YYYY')",
+    "to_date('5874897-12-31', 'YYYY-MM-DD')", "to_date('5874897-12-31', 'FMYYYY-MM-DD')", "to_date('5874898-01-01', 'FMYYYY-MM-DD')",
+    "to_date('5874897 12 31', 'YYYY MM DD')", "to_date('294277-01-01', 'FMYYYY-MM-DD')", "to_date('-1', 'YYYY')",
+    "to_date('-2024-03-05', 'YYYY-MM-DD')", "to_date('2024-03--05', 'YYYY-MM-DD')", "to_date('4714-11-24 BC', 'YYYY-MM-DD BC')",
+    "to_date('4714-11-23 BC', 'YYYY-MM-DD BC')", "to_date('4713-11-24 BC', 'YYYY-MM-DD BC')", "to_date('4714-11-24 AD', 'YYYY-MM-DD BC')",
+    "to_date('0001-01-01 BC', 'YYYY-MM-DD BC')", "to_date('0001-01-01 AD', 'YYYY-MM-DD AD')", "to_date('0001-01-01 bc', 'YYYY-MM-DD BC')",
+    "to_date('0001-01-01 B.C.', 'YYYY-MM-DD B.C.')", "to_date('0001-01-01 BC', 'YYYY-MM-DD B.C.')", "to_date('0001-01-01 B.C.', 'YYYY-MM-DD BC')",
+    "to_date('0001-01-01 a.d.', 'YYYY-MM-DD B.C.')", "to_date('0001-01-01 x', 'YYYY-MM-DD BC')", "to_date('1 BC', 'Y BC')", "to_date('0 BC', 'Y BC')",
+    "to_date('0', 'YYYY')", "to_date('0000', 'YYYY')", "to_date('0000-01-01', 'YYYY-MM-DD')", "to_date('0000-01-01 BC', 'YYYY-MM-DD BC')",
+    "to_date('0 AD', 'YYYY AD')", "to_date('1 AD', 'YYYY AD')", "to_date('21 CC', 'CC AD')", "to_date('21', 'CC')", "to_date('21 24', 'CC YY')",
+    "to_date('21 00', 'CC YY')", "to_date('21 0', 'CC Y')", "to_date('21 BC 24', 'CC BC YY')", "to_date('21 BC 00', 'CC BC YY')",
+    "to_date('21 BC', 'CC BC')", "to_date('1 BC', 'CC BC')", "to_date('0 BC', 'CC BC')", "to_date('0', 'CC')", "to_date('00', 'CC')",
+    "to_date('1', 'CC')", "to_date('100', 'CC')", "to_date('59999', 'CC')", "to_date('21 2024', 'CC YYYY')", "to_date('21 024', 'CC YYY')",
+    "to_date('21 24', 'CC YYY')", "to_date('21 4', 'CC YY')", "to_date('21 4', 'CC Y')", "to_date('2024 21', 'YYYY CC')", "to_date('24 21', 'YY CC')",
+    "to_date('24 21 BC', 'YY CC BC')", "to_date('24 21', 'YY CC BC')", "to_date('2459000', 'J')", "to_date('0', 'J')", "to_date('1', 'J')",
+    "to_date('2451545', 'J')", "to_date('5373484', 'J')", "to_date('5373485', 'J')", "to_date('2147483647', 'J')", "to_date('-1', 'J')",
+    "to_date('2459000', 'FMJ')", "to_date('2459000 2024', 'J YYYY')", "to_date('2459000 03', 'J MM')", "to_date('2459000 05', 'J DD')",
+    "to_date('2459000 03 05', 'J MM DD')", 'to_date(\'2024-W10\', \'IYYY-"W"IW\')', "to_date('2024-10', 'IYYY-IW')",
+    "to_date('2024-10-3', 'IYYY-IW-ID')", "to_date('2024-10-7', 'IYYY-IW-ID')", "to_date('2024-10-0', 'IYYY-IW-ID')",
+    "to_date('2024-10-8', 'IYYY-IW-ID')", "to_date('2024-53-1', 'IYYY-IW-ID')", "to_date('2020-53-1', 'IYYY-IW-ID')",
+    "to_date('2020-53-7', 'IYYY-IW-ID')", "to_date('2020-54-1', 'IYYY-IW-ID')", "to_date('2020-0-1', 'IYYY-IW-ID')",
+    "to_date('2020-00-1', 'IYYY-IW-ID')", "to_date('2020-100-1', 'IYYY-IW-ID')", "to_date('2020-1-1', 'IYYY-IW-ID')", "to_date('2020-1', 'IYYY-IDDD')",
+    "to_date('2020-001', 'IYYY-IDDD')", "to_date('2020-365', 'IYYY-IDDD')", "to_date('2020-371', 'IYYY-IDDD')", "to_date('2020-372', 'IYYY-IDDD')",
+    "to_date('2020-0', 'IYYY-IDDD')", "to_date('20-1', 'IY-IW')", "to_date('0-1', 'I-IW')", "to_date('0-1', 'IYY-IW')", "to_date('2021-1', 'IYYY-IW')",
+    "to_date('2021-1-1', 'IYYY-IW-ID')", "to_date('2021-1-1', 'IYYY-IW-D')", "to_date('2021-1-1', 'IYYY-W-D')", "to_date('2021-1-1', 'IYYY-WW-DD')",
+    "to_date('2021-1-1', 'IYYY-WW-ID')", "to_date('2021-1-1', 'YYYY-IW-ID')", "to_date('2021-1-1', 'YYYY-IW-MM')", "to_date('2021-1-1', 'YYYY-IW-DD')",
+    "to_date('2021-1', 'IYYY-MM')", "to_date('2021-1', 'IYYY-DD')", "to_date('2021-1', 'IYYY-DDD')", "to_date('2021-1', 'IYYY-WW')",
+    "to_date('2021-1', 'YYYY-IDDD')", "to_date('2021-1', 'YYYY-IW')", "to_date('2021-1', 'YYYY-W')", "to_date('2021-1', 'IYYY-W')",
+    "to_date('2021-1', 'IYYY-Q')", "to_date('2024-61', 'YYYY-DDD')", "to_date('2024-60', 'YYYY-DDD')", "to_date('2023-60', 'YYYY-DDD')",
+    "to_date('2024-366', 'YYYY-DDD')", "to_date('2023-366', 'YYYY-DDD')", "to_date('2024-367', 'YYYY-DDD')", "to_date('2024-0', 'YYYY-DDD')",
+    "to_date('2024-1', 'YYYY-DDD')", "to_date('2024-001', 'YYYY-DDD')", "to_date('2024-1', 'YYYY-FMDDD')", "to_date('2024-100', 'YYYY-DDD')",
+    "to_date('100', 'DDD')", "to_date('2024', 'DDD')", "to_date('2024-100 03', 'YYYY-DDD MM')", "to_date('2024-100 05', 'YYYY-DDD DD')",
+    "to_date('2024-100 03 05', 'YYYY-DDD MM DD')", "to_date('2024-100 01 01', 'YYYY-DDD MM DD')", "to_date('2024-100 1 5', 'YYYY-DDD MM DD')",
+    "to_date('2024-100 02 01', 'YYYY-DDD MM DD')", "to_date('2024-100 01 02', 'YYYY-DDD MM DD')", "to_date('2024-100 2', 'YYYY-DDD MM')",
+    "to_date('2024-100 1', 'YYYY-DDD MM')", "to_date('2024-100 1', 'YYYY-DDD DD')", "to_date('2024-100 2', 'YYYY-DDD DD')",
+    "to_date('2024-100 BC', 'YYYY-DDD BC')", "to_date('1 100 BC', 'YYYY DDD BC')", "to_date('100 BC', 'DDD BC')", "to_date('100', 'DDD AD')",
+    "to_date('2024-10', 'YYYY-WW')", "to_date('2024-1', 'YYYY-WW')", "to_date('2024-53', 'YYYY-WW')", "to_date('2024-54', 'YYYY-WW')",
+    "to_date('2024-0', 'YYYY-WW')", "to_date('2024-10-3', 'YYYY-WW-D')", "to_date('2024-10 03', 'YYYY-WW MM')", "to_date('2024-1 3', 'YYYY-W MM')",
+    "to_date('2024-1', 'YYYY-W')", "to_date('2024-5', 'YYYY-W')", "to_date('2024-0', 'YYYY-W')", "to_date('2024-6', 'YYYY-W')",
+    "to_date('2024 03 3', 'YYYY MM W')", "to_date('2024 03 5', 'YYYY MM W')", "to_date('2024 03 5 20', 'YYYY MM W DD')",
+    "to_date('2024 03 5 1', 'YYYY MM W DD')", "to_date('2024-3-5', 'YYYY-Q-MM')", "to_date('2024-4 5', 'YYYY-Q MM')", "to_date('2024-4', 'YYYY-Q')",
+    "to_date('4', 'Q')", "to_date('Q', 'Q')", "to_date('2024-03-05 Tuesday', 'YYYY-MM-DD Day')", "to_date('2024-03-05 Mon', 'YYYY-MM-DD Dy')",
+    "to_date('2024-03-05 monday', 'YYYY-MM-DD day')", "to_date('2024-03-05 MONDAY', 'YYYY-MM-DD DAY')", "to_date('2024-03-05 xxx', 'YYYY-MM-DD DY')",
+    "to_date('2024-03-05 3', 'YYYY-MM-DD D')", "to_date('2024-03-05 3', 'YYYY-MM-DD ID')", "to_date('2024-03-05 0', 'YYYY-MM-DD ID')",
+    "to_date('2024-03-05 8', 'YYYY-MM-DD ID')", "to_date('2024-03-05 7', 'YYYY-MM-DD ID')", "to_date('2024-03-05 8', 'YYYY-MM-DD D')",
+    "to_date('2024-03-05 0', 'YYYY-MM-DD D')", "to_date('2024-03-05 Mon Tue', 'YYYY-MM-DD Dy Dy')", "to_date('2024-03-05 Mon 2', 'YYYY-MM-DD Dy D')",
+    "to_date('2024-03-05 Mon 1', 'YYYY-MM-DD Dy D')", "to_date('2024-03-05 Mon 2', 'YYYY-MM-DD Dy ID')",
+    "to_date('2024-03-05 Mon 1', 'YYYY-MM-DD Dy ID')", "to_date('2024-Mar-05', 'YYYY-Mon-DD')", "to_date('2024-Mar-05', 'YYYY-MM-DD')",
+    "to_date('2024-03-05', 'YYYY-Mon-DD')", "to_date('2024-Mar 03 05', 'YYYY-Mon MM DD')", "to_date('2024-Mar 04 05', 'YYYY-Mon MM DD')",
+    "to_date('2024-Mar Apr', 'YYYY-Mon Mon')", "to_date('2024-Mar Mar', 'YYYY-Mon Mon')", "to_date('2024-Mar March', 'YYYY-Mon Month')",
+    "to_date('2024-Mar April', 'YYYY-Mon Month')", "to_date('2024-III-05', 'YYYY-RM-DD')", "to_date('2024-iii-05', 'YYYY-RM-DD')",
+    "to_date('2024-IV-05', 'YYYY-RM-DD')", "to_date('2024-XII-05', 'YYYY-RM-DD')", "to_date('2024-XI-05', 'YYYY-RM-DD')",
+    "to_date('2024-X-05', 'YYYY-RM-DD')", "to_date('2024-IX-05', 'YYYY-RM-DD')", "to_date('2024-VIII-05', 'YYYY-RM-DD')",
+    "to_date('2024-VII-05', 'YYYY-RM-DD')", "to_date('2024-VI-05', 'YYYY-RM-DD')", "to_date('2024-V-05', 'YYYY-RM-DD')",
+    "to_date('2024-II-05', 'YYYY-RM-DD')", "to_date('2024-I-05', 'YYYY-RM-DD')", "to_date('2024-IIII-05', 'YYYY-RM-DD')",
+    "to_date('2024-XIII-05', 'YYYY-RM-DD')", "to_date('2024-0-05', 'YYYY-RM-DD')", "to_date('2024-A-05', 'YYYY-RM-DD')",
+    "to_date('2024-III 03', 'YYYY-RM MM')", "to_date('2024-III 04', 'YYYY-RM MM')", "to_date('2024-III Mar', 'YYYY-RM Mon')",
+    "to_date('2024-III Apr', 'YYYY-RM Mon')", "to_date('2024-III 05', 'YYYY-rm DD')", "to_date('2024 3 5', 'FMYYYY FMMM FMDD')",
+    "to_date('2024  3  5', 'FMYYYY FMMM FMDD')", "to_date('  2024 3 5', 'FMYYYY FMMM FMDD')", "to_date('2024 3 5  ', 'FMYYYY FMMM FMDD')",
+    "to_date('2024 03 05', 'FMYYYY FMMM FMDD')", "to_date('2024 003 005', 'FMYYYY FMMM FMDD')", "to_date('2024 3 5', 'YYYY MM DD')",
+    "to_date('2024 3 5', 'YYYY MM DD ')", "to_date('2024 3  5', 'YYYY MM DD')", "to_date('2024 35', 'YYYY MMDD')", "to_date('2024 305', 'YYYY MDD')",
+    "to_date('2024 3 5', 'YYYYMMDD')", "to_date('2024  03  05', 'YYYY MM DD')", "to_date('2024-03-05', 'YYYY MM DD')",
+    "to_date('2024 03 05', 'YYYY-MM-DD')", "to_date('2024x03y05', 'YYYY-MM-DD')", "to_date('2024x03y05', 'YYYYxMMyDD')",
+    'to_date(\'2024x03y05\', \'YYYY"x"MM"y"DD\')', 'to_date(\'2024x03y05\', \'YYYY"a"MM"b"DD\')', 'to_date(\'2024ab03cd05\', \'YYYY"ab"MM"cd"DD\')',
+    'to_date(\'2024a03b05\', \'YYYY"ab"MM"cd"DD\')', 'to_date(\'2024abc03cd05\', \'YYYY"ab"MM"cd"DD\')',
+    'to_date(\'2024ab 03cd05\', \'YYYY"ab"MM"cd"DD\')', 'to_date(\'2024  03  05\', \'YYYY"  "MM"  "DD\')',
+    'to_date(\'2024 03 05\', \'YYYY"  "MM"  "DD\')', 'to_date(\'2024-03-05\', \'YYYY"-"MM"-"DD\')', 'to_date(\'2024-03-05\', \'YYYY""MM""DD\')',
+    'to_date(\'20240305\', \'YYYY""MM""DD\')', 'to_date(\'2024T03T05\', \'YYYY"T"MM"T"DD\')', "to_date('2024T03T05', 'YYYYTMMTDD')",
+    "to_date('2024-03-05', 'YYYYTMMTDD')", 'to_date(\'2024ž03ž05\', \'YYYY"ž"MM"ž"DD\')', "to_date('2024ž03ž05', 'YYYYžMMžDD')",
+    "to_date('2024žž03žž05', 'YYYYžMMžDD')", "to_date('2024😀03😀05', 'YYYY😀MM😀DD')", 'to_date(\'2024😀03😀05\', \'YYYY"😀"MM"😀"DD\')',
+    "to_date('2024😀03😀05', 'YYYY-MM-DD')", "to_date('2024x03x05', 'YYYY-MM-DD')", "to_date('2024xx03xx05', 'YYYY-MM-DD')",
+    "to_date('2024--03--05', 'YYYY-MM-DD')", "to_date('2024 - 03 - 05', 'YYYY-MM-DD')", "to_date('2024 - 03 - 05', 'YYYY - MM - DD')",
+    "to_date('2024 -  03 -  05', 'YYYY - MM - DD')", "to_date('2024 03 05', 'YYYY - MM - DD')", "to_date('2024-03-05', 'YYYY - MM - DD')",
+    "to_date('2024,03,05', 'YYYY,MM,DD')", "to_date('2024.03.05', 'YYYY.MM.DD')", "to_date('2024/03/05', 'YYYY/MM/DD')",
+    "to_date('2024:03:05', 'YYYY:MM:DD')", "to_date('2024;03;05', 'YYYY;MM;DD')", "to_date('2024''03''05', 'YYYY''MM''DD')",
+    'to_date(\'2024"03"05\', \'YYYY\\"MM\\"DD\')', "to_date('2024\\03\\05', 'YYYY\\MM\\DD')", 'to_date(\'2024\\03\\05\', \'YYYY"\\\\"MM"\\\\"DD\')',
+    'to_date(\'2024\\03\\05\', \'YYYY"\\"MM"\\"DD\')', "to_date('2024_03_05', 'YYYY_MM_DD')", "to_date('2024+03+05', 'YYYY+MM+DD')",
+    "to_date('2024=03=05', 'YYYY=MM=DD')", "to_date('2024|03|05', 'YYYY|MM|DD')", "to_date('2024(03)05', 'YYYY(MM)DD')",
+    "to_date('2024[03]05', 'YYYY[MM]DD')", "to_date('2024#03#05', 'YYYY#MM#DD')", "to_date('2024@03@05', 'YYYY@MM@DD')",
+    "to_date('2024~03~05', 'YYYY~MM~DD')", "to_date('2024^03^05', 'YYYY^MM^DD')", "to_date('2024*03*05', 'YYYY*MM*DD')",
+    "to_date('2024%03%05', 'YYYY%MM%DD')", "to_date('2024$03$05', 'YYYY$MM$DD')", "to_date('2024&03&05', 'YYYY&MM&DD')",
+    "to_date('2024!03!05', 'YYYY!MM!DD')", "to_date('2024?03?05', 'YYYY?MM?DD')", "to_date('2024<03>05', 'YYYY<MM>DD')",
+    "to_date('2024`03`05', 'YYYY`MM`DD')", "to_date('2024\t03\t05', 'YYYY\tMM\tDD')", "to_date(E'2024\\t03\\t05', E'YYYY\\tMM\\tDD')",
+    "to_date(E'2024\\n03\\n05', E'YYYY\\nMM\\nDD')", "to_date(E'2024\\n03\\n05', 'YYYY MM DD')", "to_date(E'2024 03\\n05', 'YYYY MM DD')",
+    "to_date(E'\\n2024 03 05', 'YYYY MM DD')", "to_date(E'\\t 2024 03 05', 'YYYY MM DD')", "to_date(E'\\v2024 03 05', 'YYYY MM DD')",
+    "to_date(E'\\f2024 03 05', 'YYYY MM DD')", "to_date(E'\\r2024 03 05', 'YYYY MM DD')", "to_date(E'\\u00a02024 03 05', 'YYYY MM DD')",
+    "to_date(E'\\u20032024 03 05', 'YYYY MM DD')", "to_date(E'2024 03 05\\u00a0', 'YYYY MM DD')", "to_date('2024 03 05', E'YYYY\\tMM\\tDD')",
+    "to_date('2024 03 05', E'YYYY\\nMM\\nDD')", "to_date('2024 03 05 ', 'YYYY MM DD')", "to_date(' 2024 03 05', 'YYYY MM DD')",
+    "to_date(' 2024 03 05', ' YYYY MM DD')", "to_date('2024 03 05', ' YYYY MM DD')", "to_date('   2024 03 05', 'YYYY MM DD')",
+    "to_date('   2024 03 05', 'FXYYYY MM DD')", "to_date('2024 03 05', 'FXYYYY MM DD')", "to_date('2024 03 05', 'FXYYYY-MM-DD')",
+    "to_date('2024-03-05', 'FXYYYY MM DD')", "to_date('2024-03-05', 'FXYYYY-MM-DD')", "to_date('2024-3-5', 'FXYYYY-MM-DD')",
+    "to_date('2024-3-05', 'FXYYYY-MM-DD')", "to_date('2024-03-5', 'FXYYYY-MM-DD')", "to_date('2024-03-05x', 'FXYYYY-MM-DD')",
+    "to_date('2024-03-05', 'FXYYYY-MM-DDx')", "to_date('2024-03-05x', 'FXYYYY-MM-DDx')", "to_date('2024-03-05', 'FXYYYY-MM-DDxx')",
+    "to_date('2024-03-05', 'FXYYYY-MM-DD HH')", "to_date('2024-03-05 ', 'FXYYYY-MM-DD ')", "to_date(' 2024-03-05', 'FXYYYY-MM-DD')",
+    "to_date(' 2024-03-05', 'FX YYYY-MM-DD')", "to_date(' 2024-03-05', 'FXYYYY-MM-DD ')", "to_date('2024-03-05', 'FX YYYY-MM-DD')",
+    "to_date('2024-03-05', 'YYYY-FXMM-DD')", "to_date('2024- 03-05', 'YYYY-FXMM-DD')", "to_date('2024- 3-05', 'YYYY-FXMM-DD')",
+    "to_date('2024-03-05', 'YYYY-MM-DDFX')", "to_date('2024-03-05', 'FXFXYYYY-MM-DD')", "to_date('2024-03-05', 'fxYYYY-MM-DD')",
+    "to_date('2024-03-05', 'FxYYYY-MM-DD')", "to_date('2024-3-5', 'fxYYYY-MM-DD')", "to_date('2024-3-5', 'FXFMYYYY-FMMM-FMDD')",
+    "to_date('2024-3-5', 'FXYYYY-FMMM-FMDD')", "to_date('2024-3-5', 'FXYYYY-FMMM-DD')", "to_date('2024-03-5', 'FXYYYY-FMMM-FMDD')",
+    "to_date('2024x03x05', 'FXYYYY-MM-DD')", "to_date('2024xx03xx05', 'FXYYYY-MM-DD')", "to_date('2024x03x05', 'FXYYYYxMMxDD')",
+    'to_date(\'2024x03x05\', \'FXYYYY"x"MM"x"DD\')', 'to_date(\'2024y03y05\', \'FXYYYY"x"MM"x"DD\')', 'to_date(\'2024xx03xx05\', \'FXYYYY"x"MM"x"DD\')',
+    'to_date(\'2024ž03ž05\', \'FXYYYY"ž"MM"ž"DD\')', "to_date('2024ž03ž05', 'FXYYYY-MM-DD')", "to_date('2024😀03😀05', 'FXYYYY-MM-DD')",
+    "to_date('2024😀03😀05', 'FXYYYY😀MM😀DD')", 'to_date(\'2024ab03cd05\', \'FXYYYY"ab"MM"cd"DD\')', 'to_date(\'2024a03b05\', \'FXYYYY"ab"MM"cd"DD\')',
+    'to_date(\'2024a03b05\', \'FXYYYY"a"MM"b"DD\')', 'to_date(\'2024ab03cd05\', \'FXYYYY"a"MM"b"DD\')', "to_date('20240305', 'FXYYYYMMDD')",
+    "to_date('2024030', 'FXYYYYMMDD')", "to_date('202403055', 'FXYYYYMMDD')", "to_date('2024 305', 'FXYYYY MMDD')", "to_date('2024 35', 'FXYYYY MMDD')",
+    "to_date('24 03 05', 'FXYYYY MM DD')", "to_date('24 03 05', 'FXYY MM DD')", "to_date('024 03 05', 'FXYYY MM DD')",
+    "to_date('2024 03 05', 'FXYY MM DD')", "to_date('2024 03 05', 'FXY MM DD')", "to_date('4 03 05', 'FXY MM DD')",
+    "to_date('4 03 05', 'FXYYYY MM DD')", "to_date('04 03 05', 'FXYYYY MM DD')", "to_date('004 03 05', 'FXYYYY MM DD')",
+    "to_date('0004 03 05', 'FXYYYY MM DD')", "to_date('0004 03 05', 'YYYY MM DD')", "to_date('4 03 05', 'YYYY MM DD')",
+    "to_date('4 3 5', 'YYYY MM DD')", "to_date('4 3 5', 'YY MM DD')", "to_date('4 3 5', 'Y MM DD')", "to_date('4 3 5', 'YYY MM DD')",
+    "to_date('44 3 5', 'YYY MM DD')", "to_date('444 3 5', 'YYY MM DD')", "to_date('4444 3 5', 'YYY MM DD')", "to_date('44444 3 5', 'YYY MM DD')",
+    "to_date('44444 3 5', 'YY MM DD')", "to_date('44444 3 5', 'Y MM DD')", "to_date('44444 3 5', 'YYYY MM DD')", "to_date('444444 3 5', 'YYYY MM DD')",
+    "to_date('444444 3 5', 'FXYYYY MM DD')", "to_date('44444 3 5', 'FXYYYY MM DD')", "to_date('4444 3 5', 'FXYYYY MM DD')",
+    "to_date('4444 3 5', 'FXYYYY FMMM FMDD')", "to_date('4444 03 05', 'FXYYYY MM DD')", "to_date('4444-03-05', 'FXYYYY MM DD')",
+    "to_date('4444 03-05', 'FXYYYY MM DD')", "to_date('4444 03 05 ', 'FXYYYY MM DD')", "to_date('4444 03 05x', 'FXYYYY MM DD')",
+    "to_date('4444 03 05x', 'YYYY MM DD')", "to_date('4444 03 05 x', 'YYYY MM DD')", "to_date('4444 03 05 x', 'YYYY MM DD HH')",
+    'to_date(\'4444 03 05 x\', \'YYYY MM DD "x"\')', 'to_date(\'4444 03 05 y\', \'YYYY MM DD "x"\')', 'to_date(\'4444 03 05 xy\', \'YYYY MM DD "x"\')',
+    'to_date(\'4444 03 05 xy\', \'YYYY MM DD "xy"\')', 'to_date(\'4444 03 05 x\', \'YYYY MM DD "xy"\')', 'to_date(\'4444 03 05\', \'YYYY MM DD "xy"\')',
+    'to_date(\'4444 03 05 \', \'YYYY MM DD "xy"\')', 'to_date(\'4444 03 05 \', \'YYYY MM DD"xy"\')', 'to_date(\'4444 03 05\', \'YYYY MM DD"xy"\')',
+    'to_date(\'4444 03 05\', \'YYYY MM "xy" DD\')', 'to_date(\'4444 03 xy 05\', \'YYYY MM "xy" DD\')', 'to_date(\'4444 03 xy05\', \'YYYY MM "xy" DD\')',
+    'to_date(\'4444 03 x 05\', \'YYYY MM "xy" DD\')', 'to_date(\'4444 03  05\', \'YYYY MM "xy" DD\')', 'to_date(\'4444 03 05\', \'YYYY MM "x" DD\')',
+    'to_date(\'4444 03  05\', \'YYYY MM "x" DD\')', 'to_date(\'4444 03 x 05\', \'YYYY MM "x" DD\')', 'to_date(\'4444 03 xx 05\', \'YYYY MM "x" DD\')',
+    "to_date('2024-03-05', 'YYYY-MM-DD')::text", "to_date('2024-03-05', 'YYYY-MM-DD') + 1", "to_date('2024-03-05', 'YYYY-MM-DD') - d",
+    "to_date('2024-03-05', 'YYYY-MM-DD') = d", "to_date(to_char(d, 'YYYY-MM-DD'), 'YYYY-MM-DD')", "to_date(to_char(d, 'YYYY-MM-DD'), 'YYYY-MM-DD') = d",
+    "to_date(to_char(d, 'DD Month YYYY'), 'DD Month YYYY') = d", "to_date(to_char(d, 'FMDD FMMonth YYYY AD'), 'DD Month YYYY AD') = d",
+    "to_date(to_char(d, 'J'), 'J') = d", "to_date(to_char(d, 'IYYY-IW-ID'), 'IYYY-IW-ID') = d", "to_date(to_char(d, 'YYYY-DDD'), 'YYYY-DDD') = d",
+    "to_date(t, 'YYYY')", 'to_date(t, t)', "to_date(v, 'YYYY')", "to_date(NULL, 'YYYY')", "to_date('2024', NULL)", 'to_date(NULL, NULL)',
+    "to_date(1, 'YYYY')", "to_date('2024', 1)", "to_date('2024')", "to_date('2024', 'YYYY', 'x')", "to_date(d, 'YYYY')",
+    "to_date('2024-03-05'::date, 'YYYY-MM-DD')", "to_date('2024-03-05 10:00 +01', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00 +01:30', 'YYYY-MM-DD HH24:MI OF')", "to_date('2024-03-05 10:00 +16', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00 +15', 'YYYY-MM-DD HH24:MI TZH')", "to_date('2024-03-05 10:00 +15:59', 'YYYY-MM-DD HH24:MI OF')",
+    "to_date('2024-03-05 10:00 +15:60', 'YYYY-MM-DD HH24:MI OF')", "to_date('2024-03-05 10:00 -15', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00 -16', 'YYYY-MM-DD HH24:MI TZH')", "to_date('2024-03-05 10:00 30', 'YYYY-MM-DD HH24:MI TZM')",
+    "to_date('2024-03-05 10:00 60', 'YYYY-MM-DD HH24:MI TZM')", "to_date('2024-03-05 10:00 +01 30', 'YYYY-MM-DD HH24:MI TZH TZM')",
+    "to_date('2024-03-05 10:00 +01 60', 'YYYY-MM-DD HH24:MI TZH TZM')", "to_date('2024-03-05 10:00 01', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00-01', 'YYYY-MM-DD HH24:MI TZH')", "to_date('2024-03-05 10:00-01', 'YYYY-MM-DD HH24:MITZH')",
+    "to_date('2024-03-05 10:00', 'YYYY-MM-DD HH24:MI TZH')", "to_date('2024-03-05 10:00 ', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00 x', 'YYYY-MM-DD HH24:MI TZH')", "to_date('2024-03-05 10:00 +x', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00 +', 'YYYY-MM-DD HH24:MI TZH')", "to_date('2024-03-05 10:00 +1', 'YYYY-MM-DD HH24:MI TZH')",
+    "to_date('2024-03-05 10:00 +1:30', 'YYYY-MM-DD HH24:MI OF')", "to_date('2024-03-05 10:00 +01:3', 'YYYY-MM-DD HH24:MI OF')",
+    "to_date('2024-03-05 10:00 +01:', 'YYYY-MM-DD HH24:MI OF')", "to_date('2024-03-05 10:00 +01:x', 'YYYY-MM-DD HH24:MI OF')",
+    "to_date('2024-03-05 10:00 +0130', 'YYYY-MM-DD HH24:MI OF')", "to_date('2024-03-05 10:00 +01 30', 'YYYY-MM-DD HH24:MI OF')",
+    "to_date('2024-03-05 10:00 Z', 'YYYY-MM-DD HH24:MI OF')", "to_date('2024-03-05 10:00 -', 'YYYY-MM-DD HH24:MI OF')",
+    "to_timestamp('2024-03-05 10:11:12', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-03-05 10:11:12.5', 'YYYY-MM-DD HH24:MI:SS.US')",
+    "to_timestamp('2024-03-05 10:11:12.5', 'YYYY-MM-DD HH24:MI:SS.MS')", "to_timestamp('2024-03-05 10:11:12.5', 'YYYY-MM-DD HH24:MI:SS.FF1')",
+    "to_timestamp('2024-03-05 10:11:12.123456', 'YYYY-MM-DD HH24:MI:SS.FF6')", "to_timestamp('2024-03-05 10:11:12.123456', 'YYYY-MM-DD HH24:MI:SS.US')",
+    "to_timestamp('2024-03-05 10:11:12.123456', 'YYYY-MM-DD HH24:MI:SS.MS')", "to_timestamp('2024-03-05 10:11:12.123456', 'YYYY-MM-DD HH24:MI:SS.FF3')",
+    "to_timestamp('2024-03-05 10:11:12.123456', 'YYYY-MM-DD HH24:MI:SS.FF2')", "to_timestamp('2024-03-05 10:11:12.123', 'YYYY-MM-DD HH24:MI:SS.FF6')",
+    "to_timestamp('2024-03-05 10:11:12.1', 'YYYY-MM-DD HH24:MI:SS.FF6')", "to_timestamp('2024-03-05 10:11:12.1', 'YYYY-MM-DD HH24:MI:SS.US')",
+    "to_timestamp('2024-03-05 10:11:12.01', 'YYYY-MM-DD HH24:MI:SS.US')", "to_timestamp('2024-03-05 10:11:12.001', 'YYYY-MM-DD HH24:MI:SS.MS')",
+    "to_timestamp('2024-03-05 10:11:12.01', 'YYYY-MM-DD HH24:MI:SS.MS')", "to_timestamp('2024-03-05 10:11:12.1', 'YYYY-MM-DD HH24:MI:SS.MS')",
+    "to_timestamp('2024-03-05 10:11:12.0000001', 'YYYY-MM-DD HH24:MI:SS.US')",
+    "to_timestamp('2024-03-05 10:11:12.0000001', 'YYYY-MM-DD HH24:MI:SS.FF6')",
+    "to_timestamp('2024-03-05 10:11:12.9999999', 'YYYY-MM-DD HH24:MI:SS.US')", "to_timestamp('2024-03-05 10:11:12.5', 'YYYY-MM-DD HH24:MI:SS.FMUS')",
+    "to_timestamp('2024-03-05 10:11:12.5', 'YYYY-MM-DD HH24:MI:SS.FF')", "to_timestamp('2024-03-05 10:11:12 123', 'YYYY-MM-DD HH24:MI:SS FF3')",
+    "to_timestamp('2024-03-05 10:11:12 123', 'YYYY-MM-DD HH24:MI:SS MS')", "to_timestamp('2024-03-05 10:11:12 123456', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 1234567', 'YYYY-MM-DD HH24:MI:SS US')", "to_timestamp('2024-03-05 10:11:12 12345', 'YYYY-MM-DD HH24:MI:SS FF3')",
+    "to_timestamp('2024-03-05 10:11:12 12345', 'YYYY-MM-DD HH24:MI:SS FF5')", "to_timestamp('2024-03-05 10:11:12 12345', 'YYYY-MM-DD HH24:MI:SS FF4')",
+    "to_timestamp('2024-03-05 10:11:12 1', 'YYYY-MM-DD HH24:MI:SS FF3')", "to_timestamp('2024-03-05 10:11:12 12', 'YYYY-MM-DD HH24:MI:SS FF3')",
+    "to_timestamp('2024-03-05 10:11:12 12', 'FXYYYY-MM-DD HH24:MI:SS FF3')", "to_timestamp('2024-03-05 10:11:12 123', 'FXYYYY-MM-DD HH24:MI:SS FF3')",
+    "to_timestamp('2024-03-05 10:11:12 1234', 'FXYYYY-MM-DD HH24:MI:SS FF3')",
+    "to_timestamp('2024-03-05 10:11:12 12', 'FXYYYY-MM-DD HH24:MI:SS FMFF3')", "to_timestamp('2024-03-05 10:11:12 123', 'YYYY-MM-DD HH24:MI:SS MS US')",
+    "to_timestamp('2024-03-05 10:11:12 123 456', 'YYYY-MM-DD HH24:MI:SS MS US')",
+    "to_timestamp('2024-03-05 10:11:12 123 456', 'YYYY-MM-DD HH24:MI:SS FF3 FF6')",
+    "to_timestamp('2024-03-05 10:11:12 123 456', 'YYYY-MM-DD HH24:MI:SS FF3 FF3')",
+    "to_timestamp('2024-03-05 10:11:12 123 123', 'YYYY-MM-DD HH24:MI:SS FF3 FF3')",
+    "to_timestamp('2024-03-05 10:11:12 123 123', 'YYYY-MM-DD HH24:MI:SS MS MS')",
+    "to_timestamp('2024-03-05 10:11:12 123 124', 'YYYY-MM-DD HH24:MI:SS MS MS')",
+    "to_timestamp('2024-03-05 10:11:12 123 124', 'YYYY-MM-DD HH24:MI:SS US US')",
+    "to_timestamp('2024-03-05 10:11:12 123 123', 'YYYY-MM-DD HH24:MI:SS US US')",
+    "to_timestamp('2024-03-05 10:11:12 123 0', 'YYYY-MM-DD HH24:MI:SS US US')",
+    "to_timestamp('2024-03-05 10:11:12 0 123', 'YYYY-MM-DD HH24:MI:SS US US')", "to_timestamp('2024-03-05 10:11:12 0', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 000000', 'YYYY-MM-DD HH24:MI:SS US')", "to_timestamp('2024-03-05 10:11:12 -1', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 +1', 'YYYY-MM-DD HH24:MI:SS US')", "to_timestamp('2024-03-05 10:11:12 1000000', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 999999', 'YYYY-MM-DD HH24:MI:SS US')", "to_timestamp('2024-03-05 10:11:12 99999', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 99999', 'FXYYYY-MM-DD HH24:MI:SS FMUS')",
+    "to_timestamp('2024-03-05 10:11:12 4294967296', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 2147483648', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 2147483647', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 99999999999999999999', 'YYYY-MM-DD HH24:MI:SS US')",
+    "to_timestamp('2024-03-05 10:11:12 99999999999999999999', 'YYYY-MM-DD HH24:MI:SS MS')",
+    "to_timestamp('2024-03-05 10:11:12 2147483647', 'YYYY-MM-DD HH24:MI:SS MS')",
+    "to_timestamp('2024-03-05 10:11:12 4294967', 'YYYY-MM-DD HH24:MI:SS MS')",
+    "to_timestamp('2024-03-05 10:11:12 4294968', 'YYYY-MM-DD HH24:MI:SS MS')",
+    "to_timestamp('2024-03-05 10:11:12 4294967296', 'YYYY-MM-DD HH24:MI:SS MS')",
+    "to_timestamp('2024-03-05 10:11:12 4294967296', 'YYYY-MM-DD HH24:MI:SS FF3')",
+    "to_timestamp('2024-03-05 10:11:12 4294967296', 'YYYY-MM-DD HH24:MI:SS FMMS')",
+    "to_timestamp('2024-03-05 10:11:12 4294967', 'YYYY-MM-DD HH24:MI:SS FMMS')",
+    "to_timestamp('2024-03-05 10:11:12 2147484', 'YYYY-MM-DD HH24:MI:SS FMMS')",
+    "to_timestamp('2024-03-05 10:11:12 2147', 'YYYY-MM-DD HH24:MI:SS FMMS')",
+    "to_timestamp('2024-03-05 10:11:12 21474836', 'YYYY-MM-DD HH24:MI:SS FMMS')",
+    "to_timestamp('2024-03-05 10:11:12 -2147483', 'YYYY-MM-DD HH24:MI:SS FMMS')",
+    "to_timestamp('2024-03-05 10:11:12 -999999', 'YYYY-MM-DD HH24:MI:SS FMUS')", "to_timestamp('2024-03-05 10:11:12 -1', 'YYYY-MM-DD HH24:MI:SS FMUS')",
+    "to_timestamp('2024-03-05 10:11:12 -1', 'YYYY-MM-DD HH24:MI:SS FMMS')", "to_timestamp('2024-03-05 10:11:12 +01', 'YYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01:30', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')",
+    "to_timestamp('2024-03-05 10:11:12 -01:30', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')",
+    "to_timestamp('2024-03-05 10:11:12 -00:30', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')",
+    "to_timestamp('2024-03-05 10:11:12 +00:30', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')",
+    "to_timestamp('2024-03-05 10:11:12 -00:30', 'YYYY-MM-DD HH24:MI:SS OF')", "to_timestamp('2024-03-05 10:11:12 +05:45', 'YYYY-MM-DD HH24:MI:SS OF')",
+    "to_timestamp('2024-03-05 10:11:12 -05', 'YYYY-MM-DD HH24:MI:SS OF')", "to_timestamp('2024-03-05 10:11:12 05', 'YYYY-MM-DD HH24:MI:SS OF')",
+    "to_timestamp('2024-03-05 10:11:12 +5', 'YYYY-MM-DD HH24:MI:SS OF')", "to_timestamp('2024-03-05 10:11:12 +15:59', 'YYYY-MM-DD HH24:MI:SS OF')",
+    "to_timestamp('2024-03-05 10:11:12 +16', 'YYYY-MM-DD HH24:MI:SS OF')", "to_timestamp('2024-03-05 10:11:12 -16', 'YYYY-MM-DD HH24:MI:SS OF')",
+    "to_timestamp('2024-03-05 10:11:12 +00', 'YYYY-MM-DD HH24:MI:SS OF')", "to_timestamp('2024-03-05 10:11:12 -00', 'YYYY-MM-DD HH24:MI:SS OF')",
+    "to_timestamp('2024-03-05 10:11:12-01', 'YYYY-MM-DD HH24:MI:SSOF')", "to_timestamp('2024-03-05 10:11:12-01', 'YYYY-MM-DD HH24:MI:SS-OF')",
+    "to_timestamp('2024-03-05 10:11:12-01', 'YYYY-MM-DD HH24:MI:SS-TZH')", "to_timestamp('2024-03-05 10:11:12 -01', 'YYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12  -01', 'YYYY-MM-DD HH24:MI:SS TZH')", "to_timestamp('2024-03-05 10:11:12 - 01', 'YYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12 - 01', 'YYYY-MM-DD HH24:MI:SS - TZH')", "to_timestamp('2024-03-05 10:11:12 -01', 'YYYY-MM-DD HH24:MI:SS - TZH')",
+    "to_timestamp('2024-03-05 10:11:12 01', 'YYYY-MM-DD HH24:MI:SS - TZH')", "to_timestamp('2024-03-05 10:11:12 -01', 'FXYYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12-01', 'FXYYYY-MM-DD HH24:MI:SS-TZH')", "to_timestamp('2024-03-05 10:11:12-01', 'FXYYYY-MM-DD HH24:MI:SSTZH')",
+    "to_timestamp('2024-03-05 10:11:12+01', 'FXYYYY-MM-DD HH24:MI:SSTZH')", "to_timestamp('2024-03-05 10:11:12 01', 'FXYYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12  01', 'FXYYYY-MM-DD HH24:MI:SS TZH')", "to_timestamp('2024-03-05 10:11:12   01', 'FXYYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12 01 15', 'YYYY-MM-DD HH24:MI:SS TZH TZM')", "to_timestamp('2024-03-05 10:11:12 15', 'YYYY-MM-DD HH24:MI:SS TZM')",
+    "to_timestamp('2024-03-05 10:11:12 45', 'YYYY-MM-DD HH24:MI:SS TZM')", "to_timestamp('2024-03-05 10:11:12 -45', 'YYYY-MM-DD HH24:MI:SS TZM')",
+    "to_timestamp('2024-03-05 10:11:12 60', 'YYYY-MM-DD HH24:MI:SS TZM')", "to_timestamp('2024-03-05 10:11:12 0', 'YYYY-MM-DD HH24:MI:SS TZM')",
+    "to_timestamp('2024-03-05 10:11:12 +0', 'YYYY-MM-DD HH24:MI:SS TZM')", "to_timestamp('2024-03-05 10:11:12 -0', 'YYYY-MM-DD HH24:MI:SS TZM')",
+    "to_timestamp('2024-03-05 10:11:12 +01 -15', 'YYYY-MM-DD HH24:MI:SS TZH TZM')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +15', 'YYYY-MM-DD HH24:MI:SS TZH TZM')",
+    "to_timestamp('2024-03-05 10:11:12 +01 15', 'YYYY-MM-DD HH24:MI:SS TZH TZM')",
+    "to_timestamp('2024-03-05 10:11:12 +01', 'YYYY-MM-DD HH24:MI:SS TZM TZH')",
+    "to_timestamp('2024-03-05 10:11:12 15 +01', 'YYYY-MM-DD HH24:MI:SS TZM TZH')",
+    "to_timestamp('2024-03-05 10:11:12 15 -01', 'YYYY-MM-DD HH24:MI:SS TZM TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +02', 'YYYY-MM-DD HH24:MI:SS TZH TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +01', 'YYYY-MM-DD HH24:MI:SS TZH TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01 -01', 'YYYY-MM-DD HH24:MI:SS TZH TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +00', 'YYYY-MM-DD HH24:MI:SS TZH TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +00 +01', 'YYYY-MM-DD HH24:MI:SS TZH TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +01', 'YYYY-MM-DD HH24:MI:SS TZH OF')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +01', 'YYYY-MM-DD HH24:MI:SS OF OF')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +02', 'YYYY-MM-DD HH24:MI:SS OF OF')",
+    "to_timestamp('2024-03-05 10:11:12 +01 +02', 'YYYY-MM-DD HH24:MI:SS OF TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01:15 +02', 'YYYY-MM-DD HH24:MI:SS OF TZH')",
+    "to_timestamp('2024-03-05 10:11:12 +01:15 +02:30', 'YYYY-MM-DD HH24:MI:SS OF OF')",
+    "to_timestamp('2024-03-05 10:11:12', 'YYYY-MM-DD HH24:MI:SS OF')", "to_timestamp('2024-03-05 10:11:12', 'YYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('2024-03-05 10:11:12', 'YYYY-MM-DD HH24:MI:SS TZM')", "to_timestamp('2024-03-05 10:11:12', 'YYYY-MM-DD HH24:MI')",
+    "to_timestamp('2024-03-05 10:11', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-03-05 10', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('2024-03-05', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-03-05', 'YYYY-MM-DD')", "to_timestamp('2024-03', 'YYYY-MM-DD')",
+    "to_timestamp('2024', 'YYYY')", "to_timestamp('', 'YYYY')", "to_timestamp('2024', '')", "to_timestamp('', '')", "to_timestamp('10:11', 'HH24:MI')",
+    "to_timestamp('10:11:12', 'HH24:MI:SS')", "to_timestamp('10', 'HH24')", "to_timestamp('10 PM', 'HH12 PM')", "to_timestamp('10 AM', 'HH12 AM')",
+    "to_timestamp('12 AM', 'HH12 AM')", "to_timestamp('12 PM', 'HH12 PM')", "to_timestamp('00 AM', 'HH12 AM')", "to_timestamp('13 PM', 'HH12 PM')",
+    "to_timestamp('1 PM', 'HH12 PM')", "to_timestamp('11 PM', 'HH12 PM')", "to_timestamp('11 PM', 'HH PM')", "to_timestamp('11 PM', 'HH24 PM')",
+    "to_timestamp('23 PM', 'HH24 PM')", "to_timestamp('23 AM', 'HH24 AM')", "to_timestamp('11 AM', 'HH24 AM')", "to_timestamp('11', 'HH12')",
+    "to_timestamp('11', 'HH')", "to_timestamp('24', 'HH24')", "to_timestamp('24:00', 'HH24:MI')", "to_timestamp('23:60', 'HH24:MI')",
+    "to_timestamp('23:59:60', 'HH24:MI:SS')", "to_timestamp('23:59:59', 'HH24:MI:SS')", "to_timestamp('-1:00', 'HH24:MI')",
+    "to_timestamp('1:-1', 'HH24:MI')", "to_timestamp('1:1:-1', 'HH24:MI:SS')", "to_timestamp('86399', 'SSSS')", "to_timestamp('86400', 'SSSS')",
+    "to_timestamp('86399', 'SSSSS')", "to_timestamp('0', 'SSSS')", "to_timestamp('3600', 'SSSS')", "to_timestamp('3661', 'SSSS')",
+    "to_timestamp('3661 05', 'SSSS SS')", "to_timestamp('3661 05', 'SSSS MI')", "to_timestamp('3661 05', 'SSSS HH24')",
+    "to_timestamp('3661 05 06 07', 'SSSS HH24 MI SS')", "to_timestamp('3661 5', 'SSSS HH12')", "to_timestamp('3661 05', 'SSSS HH12')",
+    "to_timestamp('3661 PM', 'SSSS PM')", "to_timestamp('-3661', 'SSSS')", "to_timestamp('86400', 'FMSSSS')", "to_timestamp('2147483647', 'SSSS')",
+    "to_timestamp('2147483648', 'SSSS')", "to_timestamp('1234567', 'SSSS')", "to_timestamp('2024-03-05 3661', 'YYYY-MM-DD SSSS')",
+    "to_timestamp('2024-03-05 3661', 'YYYY-MM-DD SSSSS')", "to_timestamp('2024-03-05 3661', 'FXYYYY-MM-DD SSSS')",
+    "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS')::date", "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS')::time",
+    "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS')::timestamp", "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS')::text",
+    "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS') + interval '1 day'",
+    "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS') - o", "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS') = o",
+    "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS') at time zone 'UTC'",
+    "to_timestamp('2024-03-05 01:01:01', 'YYYY-MM-DD HH24:MI:SS') at time zone 'Asia/Tokyo'",
+    "to_timestamp('2024-03-31 02:30:00', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-03-31 02:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('2024-03-31 01:59:59', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-03-31 03:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('2024-10-27 02:30:00', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-10-27 02:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('2024-10-27 03:00:00', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('2024-10-27 01:59:59', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('2024-10-27 02:30:00 +01', 'YYYY-MM-DD HH24:MI:SS TZH')", "to_timestamp('2024-10-27 02:30:00 +02', 'YYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('1900-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('1890-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('1800-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('1000-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('0001-01-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')", "to_timestamp('0001-01-01 00:00:00 BC', 'YYYY-MM-DD HH24:MI:SS BC')",
+    "to_timestamp('4714-11-24 00:00:00 BC', 'YYYY-MM-DD HH24:MI:SS BC')", "to_timestamp('4714-11-23 23:59:59 BC', 'YYYY-MM-DD HH24:MI:SS BC')",
+    "to_timestamp('4714-11-24 00:00:00 BC +00', 'YYYY-MM-DD HH24:MI:SS BC TZH')",
+    "to_timestamp('4714-11-24 00:00:00 BC +01', 'YYYY-MM-DD HH24:MI:SS BC TZH')",
+    "to_timestamp('4714-11-24 00:00:00 BC -01', 'YYYY-MM-DD HH24:MI:SS BC TZH')", "to_timestamp('294276-12-31 23:59:59', 'FMYYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('294276-12-31 23:59:59 +00', 'FMYYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('294276-12-31 23:59:59 -01', 'FMYYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('294276-12-31 23:59:59 +01', 'FMYYYY-MM-DD HH24:MI:SS TZH')", "to_timestamp('294277-01-01 00:00:00', 'FMYYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('294277-01-01 00:00:00 +00', 'FMYYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp('294276-12-31 23:59:59.999999 +00', 'FMYYYY-MM-DD HH24:MI:SS.US TZH')",
+    "to_timestamp('5874897-12-31 23:59:59', 'FMYYYY-MM-DD HH24:MI:SS')", "to_timestamp('5874898-01-01 00:00:00', 'FMYYYY-MM-DD HH24:MI:SS')",
+    "to_timestamp('2024-03-05 10:11:12', 'YYYY-MM-DD HH24:MI:SS')::date = to_date('2024-03-05', 'YYYY-MM-DD')",
+    "to_timestamp(to_char(o, 'YYYY-MM-DD HH24:MI:SS TZH'), 'YYYY-MM-DD HH24:MI:SS TZH')",
+    "to_timestamp(to_char(o, 'YYYY-MM-DD HH24:MI:SS.US OF'), 'YYYY-MM-DD HH24:MI:SS.US OF') = o",
+    "to_timestamp(to_char(w, 'YYYY-MM-DD HH24:MI:SS.US'), 'YYYY-MM-DD HH24:MI:SS.US')", "to_timestamp(to_char(w, 'J SSSS'), 'J SSSS')",
+    "to_timestamp(t, 'YYYY')", 'to_timestamp(t, t)', "to_timestamp(NULL, 'YYYY')", "to_timestamp('2024', NULL)", "to_timestamp(1, 'YYYY')",
+    "to_timestamp('2024', 'YYYY', 'x')", "to_timestamp(o, 'YYYY')", "to_timestamp(d, 'YYYY')",
 ]
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
           "century", "decade", "millennium", "julian"]
@@ -696,6 +1270,8 @@ class Gen:
         leaf = [lambda: r.choice("pqn"), lambda: lit(r.choice(NUMS)), lambda: r.choice("pq")]
         if d <= 0:
             return self.pick(*leaf)
+            lambda: f"to_number({lit(chr(39) + self.number_text() + chr(39), 'text')}, {self.tpl_lit(self.num_template(True))})",
+            lambda: f"to_number({self.sub('text', d)}, {self.tpl_lit(self.num_template(True))})",
         any_number = lambda: r.choice(["num", "num", "int"])
         return self.pick(
             *leaf,
@@ -721,6 +1297,124 @@ class Gen:
             lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'hour', 'minute', 'second', 'milliseconds', 'microseconds', 'epoch', 'century', 'decade', 'millennium'])} from {self.iv(d - 1)})",
             lambda: self.case("num", d),
         )
+
+    def dch_template(self, out=True, n=None):
+        """A date-time template: keys with FM/TH/SP, separators, quoted text, FX."""
+        r = self.r
+        keys = DCH_KEYS + (DCH_OUT_ONLY if out else [])
+        parts = []
+        for _ in range(n or r.randint(1, 5)):
+            k = r.choice(keys)
+            if r.random() < 0.2:
+                k = "FM" + k
+            if r.random() < 0.12 and k[-1:].isalnum():
+                k += r.choice(["TH", "th", "SP"])
+            parts.append(k)
+            c = r.random()
+            parts.append(r.choice(DCH_SEPS) if c < 0.7 else ('"' + r.choice(["x", "ab", "ž", " T ", "\\\\"]) + '"') if c < 0.8 else "")
+        t = "".join(parts)
+        if r.random() < 0.08:
+            t = "FX" + t
+        return t
+
+    def tpl_lit(self, t):
+        return lit("'" + t.replace("'", "''") + "'", "text")
+
+    def num_template(self, to_number=False):
+        r = self.r
+        parts = []
+        if r.random() < 0.3:
+            parts.append(r.choice(["FM", "S", "MI", "PL", "SG", "B"]))
+        digits = "".join(r.choice(NUM_DIGITS if r.random() < 0.3 else "9") for _ in range(r.randint(1, 8)))
+        if r.random() < 0.4 and len(digits) > 3:
+            k = r.randint(1, len(digits) - 1)
+            digits = digits[:k] + r.choice([",", "G"]) + digits[k:]
+        parts.append(digits)
+        if r.random() < 0.55:
+            parts.append(r.choice([".", "D"]) + "".join(r.choice(NUM_DIGITS) for _ in range(r.randint(0, 4))))
+        if r.random() < 0.1:
+            parts.append("V" + "9" * r.randint(0, 3))
+        c = r.random()
+        if c < 0.15:
+            parts.append(r.choice(["S", "MI", "PL", "SG", "PR"]))
+        elif c < 0.2 and not to_number:
+            parts.append(r.choice(["EEEE", "TH", "th"]))
+        elif c < 0.25:
+            parts.append(r.choice(["TH", "th"]))
+        t = "".join(parts)
+        if r.random() < 0.04 and not to_number:
+            t = r.choice(["RN", "FMRN", "rn"])
+        return t
+
+    def number_text(self):
+        """Input of to_number: a number, usually the way a template would print it."""
+        r = self.r
+        v = r.choice(NUM_NUMBERS)
+        c = r.random()
+        if c < 0.2:
+            return v.replace("-", "") + "-"
+        if c < 0.3:
+            return "<" + v.replace("-", "") + ">"
+        if c < 0.4:
+            return v.replace("-", "+") if "-" in v else "+" + v
+        if c < 0.5:
+            return "".join(("," if (len(v.split(".")[0]) - k) % 3 == 0 and k and v[k - 1].isdigit() and v[k].isdigit() else "") + ch for k, ch in enumerate(v))
+        return v
+
+    def dch_pair(self, zone=False):
+        """A template for parsing and an input that mostly matches it."""
+        r = self.r
+        mons = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+        days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        rm = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
+        n = lambda lo, hi, w=0: str(r.randint(lo, hi)).zfill(w if r.random() < 0.7 else 0)
+        digits = lambda k: "".join(r.choice("0123456789") for _ in range(k))
+
+        def case(x):
+            return r.choice([x, x.upper(), x.lower()])
+
+        gens = {
+            "YYYY": lambda: n(1, 9999, 4), "YYY": lambda: digits(3), "YY": lambda: digits(2), "Y": lambda: digits(1), "Y,YYY": lambda: f"{r.randint(1, 9)},{digits(3)}",
+            "IYYY": lambda: n(1, 9999, 4), "IYY": lambda: digits(3), "IY": lambda: digits(2), "I": lambda: digits(1),
+            "MM": lambda: n(1, 12, 2), "DD": lambda: n(1, 31, 2), "DDD": lambda: n(1, 366, 3), "IDDD": lambda: n(1, 371, 3), "ID": lambda: n(1, 7), "D": lambda: n(1, 7),
+            "WW": lambda: n(1, 53, 2), "IW": lambda: n(1, 53, 2), "W": lambda: n(1, 5), "Q": lambda: n(1, 4), "CC": lambda: n(1, 30, 2), "J": lambda: n(2400000, 2500000),
+            "HH24": lambda: n(0, 23, 2), "HH12": lambda: n(1, 12, 2), "HH": lambda: n(1, 12, 2), "MI": lambda: n(0, 59, 2), "SS": lambda: n(0, 59, 2),
+            "MS": lambda: n(0, 999, 3), "US": lambda: n(0, 999999, 6), "SSSS": lambda: n(0, 86399), "SSSSS": lambda: n(0, 86399),
+            "FF1": lambda: digits(1), "FF2": lambda: digits(2), "FF3": lambda: digits(3), "FF4": lambda: digits(4), "FF5": lambda: digits(5), "FF6": lambda: digits(6),
+            "AM": lambda: r.choice(["AM", "PM", "am", "pm", "A.M.", "p.m."]), "PM": lambda: r.choice(["AM", "PM", "am", "pm"]),
+            "BC": lambda: r.choice(["BC", "AD", "bc", "B.C."]), "AD": lambda: r.choice(["BC", "AD", "ad", "A.D."]),
+            "Month": lambda: case(r.choice(mons)), "Mon": lambda: case(r.choice(mons)[:3]), "Day": lambda: case(r.choice(days)), "Dy": lambda: case(r.choice(days)[:3]),
+            "RM": lambda: case(r.choice(rm)),
+        }
+        if zone:
+            gens["TZH"] = lambda: r.choice(["+", "-", ""]) + n(0, 15, 2)
+            gens["TZM"] = lambda: n(0, 59, 2)
+            gens["OF"] = lambda: r.choice(["+", "-"]) + n(0, 15, 2) + r.choice(["", ":" + n(0, 59, 2)])
+        tpl, inp = [], []
+        for _ in range(r.randint(1, 6)):
+            k = r.choice(list(gens))
+            v = gens[k]()
+            if r.random() < 0.1:
+                v = r.choice(["", "x", "99", "0", "-1", "00", " 5", "1234567"])
+            fm = r.random() < 0.18
+            tpl.append(("FM" if fm else "") + k)
+            inp.append(v.lstrip("0") or "0" if fm and v.isdigit() else v)
+            sep = r.choice([" ", "-", "/", ":", ", ", ".", "", ""])
+            ssep = sep if r.random() < 0.85 else r.choice([" ", "-", "  ", "x", ""])
+            tpl.append(sep)
+            inp.append(ssep)
+        t = "".join(tpl)
+        if r.random() < 0.1:
+            t = "FX" + t
+        i = "".join(inp)
+        if r.random() < 0.1:
+            i = " " + i
+        return t, i
+
+    def parse_args(self, zone=False):
+        t, i = self.dch_pair(zone)
+        return self.tpl_lit(i), self.tpl_lit(t)
+
 
     def text(self, d):
         r = self.r
@@ -757,6 +1451,8 @@ class Gen:
             lambda: f"translate({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')}, {lit(r.choice(TEXTS), 'text')})",
             lambda: f"overlay({self.text(d - 1)} placing {lit(r.choice(TEXTS), 'text')} from {r.choice([lit('1'), lit('2'), lit('5'), lit('0'), 'j'])}{r.choice(['', ' for ' + lit(r.choice(['0', '1', '3', '-1']))])})",
             lambda: f"to_hex({self.int(d - 1)})",
+            lambda: f"to_char({self.sub(r.choice(['ts', 'tz', 'date', 'time', 'iv']), d)}, {self.tpl_lit(self.dch_template())})",
+            lambda: f"to_char({self.sub(r.choice(['num', 'int']), d)}, {self.tpl_lit(self.num_template())})",
             lambda: f"initcap({self.subject(d, True)})",
             lambda: f"chr({lit(r.choice(['65', '382', '128512', '0', '-1', '55296', '1114112']))})",
             lambda: self.case("text", d),
@@ -774,6 +1470,7 @@ class Gen:
             lambda: f"coalesce({self.date(d - 1)}, {lit(r.choice(DATES))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.date(d - 1)}, {self.date(d - 1)})",
             lambda: f"({self.date(d - 1)})::text::date",
+            lambda: "to_date(" + ", ".join(self.parse_args()) + ")",
             lambda: "make_date(" + ", ".join(self.mk_date_args()) + ")",
             lambda: "make_date(day => " + self.mk(r.choice(MK_DAYS)) + ", year => " + self.mk(r.choice(MK_YEARS)) + ", month => " + self.mk(r.choice(MK_MONTHS)) + ")",
             lambda: self.case("date", d),
@@ -809,6 +1506,7 @@ class Gen:
         leaf = [lambda: "o", lambda: lit(r.choice(TZS))]
         if d <= 0:
             return self.pick(*leaf)
+            lambda: "to_timestamp(" + ", ".join(self.parse_args(r.random() < 0.5)) + ")",
         return self.pick(
             *leaf,
             lambda: f"{self.sub('tz', d)} {r.choice('+-')} {self.sub('iv', d)}",
@@ -1058,7 +1756,10 @@ def main():
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/testdata/vectors.tsv"))
     a = ap.parse_args()
     g = Gen(a.seed)
-    exprs = [(e, e, False) for e in EDGES]
+    colname = re.compile(r"(?<![\w'\"])(" + "|".join(n for n, _ in COLUMNS) + r")(?![\w'\"(])")
+    exprs = [(e, e, False) for e in dict.fromkeys(EDGES)]
+    # an edge that names no column is the same on every row: one row answers it
+    const = [not colname.search(re.sub(r"'(?:[^']|'')*'", "''", e)) for e, _, _ in exprs]
     for k in range(a.count):
         if k % 12 == 11:
             e, boolean = g.wrong(), False
@@ -1075,15 +1776,15 @@ def main():
     # the records as the server prints them, which is what a client reads
     sql += ["\\pset format unaligned", "\\pset tuples_only on",
             "SELECT 'row' || E'\\t' || concat_ws(E'\\t', " + ", ".join(f"coalesce({n}::text, '\\N')" for n, _ in COLUMNS) + ") FROM t ORDER BY rowid;"]
-    sql += [HELPERS, "CREATE TABLE x (k int, e text, u text, cond boolean);"]
+    sql += [HELPERS, "CREATE TABLE x (k int, e text, u text, cond boolean, c boolean);"]
     for k, (e, u, boolean) in enumerate(exprs):
-        sql.append(f"INSERT INTO x VALUES ({k}, {quote(e)}, {quote(u)}, {str(boolean).lower()});")
-    sql += ["CREATE TABLE y AS SELECT k, 0 AS o, e, u FROM x;",
-            "INSERT INTO y SELECT k, 1, printed(e), u FROM x WHERE cond;",
+        sql.append(f"INSERT INTO x VALUES ({k}, {quote(e)}, {quote(u)}, {str(boolean).lower()}, {str(k < len(const) and const[k]).lower()});")
+    sql += ["CREATE TABLE y AS SELECT k, 0 AS o, e, u, c FROM x;",
+            "INSERT INTO y SELECT k, 1, printed(e), u, c FROM x WHERE cond;",
             "\\pset format unaligned", "\\pset tuples_only on", "SELECT 'server ' || current_setting('server_version');", "SELECT 'today ' || current_date;",
             "SELECT r || E'\\t' || a || E'\\t' || e FROM y, LATERAL (SELECT (k + o) % 6 AS r UNION SELECT (k + o + 1 + k / 6 % 5) % 6"
-            f" UNION SELECT generate_series(0, 5) WHERE k < {len(EDGES)}) rr,"
-            " LATERAL (SELECT answer(r, e) AS a, answer(r, u) AS b OFFSET 0) z WHERE e IS NOT NULL AND length(e) <= 600 AND length(a) < 300"
+            f" UNION SELECT generate_series(0, 5) WHERE k < {len(set(EDGES))}) rr,"
+            " LATERAL (SELECT answer(r, e) AS a, answer(r, u) AS b OFFSET 0) z WHERE (r = 0 OR NOT c) AND e IS NOT NULL AND length(e) <= 600 AND length(a) < 300"
             " AND split_part(a, E'\\t', 2) = split_part(b, E'\\t', 2) ORDER BY k, o, r;",
             "ROLLBACK;"]
     out = subprocess.run(shlex.split(os.environ["PSQL"]) + ["-q", "-X"], input="\n".join(sql), text=True, capture_output=True, check=False)
