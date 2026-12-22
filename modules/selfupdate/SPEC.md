@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (181/189, 8 eq) · src d622e2503ccee90f
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (181/189, 8 eq) · src 2ce341d6dec2f990
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong; ReleaseSafe, 8 jobs of 5,000 runs of each, 38 s; ~170 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
 
@@ -177,6 +177,10 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
   `n > left` check, the cut at `stored_size`, the declared-size bound, the `left != 0` check, the error mapping); the check
   that the stored file was all there was MISSED until the variant "`stored_size` names more than the file holds" was added.
   The manifest checks (mutants 11 to 19, `check`) are outside that harness and are killed by the unit tests only.
+
+- **Source re-pin 2026-12-22 (no run, `d622e2503ccee90f` → `2ce341d6dec2f990`):** after the delta the only change
+  under `src/` is in `tests.zig`: the release-page redirect test is a comptime branch that Windows does not compile
+  (`http.Server` is POSIX-only); no code the mutants covered changed.
 
 ## Backlog / deferred
 
