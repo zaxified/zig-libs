@@ -344,11 +344,26 @@ pub const Collator = struct {
 
     /// The order of `a` and `b` (ICU `ucol_strcoll`). No allocation.
     pub fn compare(self: Collator, a: []const u8, b: []const u8) std.math.Order {
+        // ICU's `RuleBasedCollator::doCompare` (rulebasedcollator.cpp, Unicode License v3): the bytes both
+        // strings share are skipped, backed off to a place where the rest of each string collates
+        // on its own (`safeCut`); where that cannot be told in advance, the whole strings decide
+        const same = commonPrefix(a, b) orelse return .eq;
+        const cut = self.safeCut(a, b, same);
+        if (cut > 0) if (self.compareFrom(a, b, cut)) |o| return o;
+        return self.compareFrom(a, b, 0).?;
+    }
+
+    /// `compare` over `a[from..]` and `b[from..]`, the bytes before `from` being equal and `from`
+    /// a cut `safeCut` accepts; null when a string's rest might collate otherwise on its own than
+    /// after the prefix (`Iter.unsure`). Backwards secondaries and the identical level take the
+    /// whole strings: what precedes a cut counts there (ICU's `ucol_strcoll` compares only the
+    /// rest, the module doc's "pa-u-kb" difference).
+    fn compareFrom(self: *const Collator, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
         const ls = self.levels();
         for (ls.items[0..ls.len]) |level| {
             if (level == .secondary and self.backwards()) {
-                var ba: Backwards = .{ .c = &self, .s = a };
-                var bb: Backwards = .{ .c = &self, .s = b };
+                var ba: Backwards = .{ .c = self, .s = a };
+                var bb: Backwards = .{ .c = self, .s = b };
                 while (true) {
                     const wa = ba.next();
                     const wb = bb.next();
@@ -359,19 +374,52 @@ pub const Collator = struct {
                 }
                 continue;
             }
-            var ia: Iter = .init(&self, a);
-            var ib: Iter = .init(&self, b);
-            while (true) {
+            var ia: Iter = .initAt(self, a, from);
+            var ib: Iter = .initAt(self, b, from);
+            const o: std.math.Order = while (true) {
                 const wa = ia.nextWeight(level);
                 const wb = ib.nextWeight(level);
-                if (wa == null and wb == null) break;
-                if (wa == null) return .lt;
-                if (wb == null) return .gt;
-                if (wa.? != wb.?) return std.math.order(wa.?, wb.?);
-            }
+                if (wa == null and wb == null) break .eq;
+                if (wa == null) break .lt;
+                if (wb == null) break .gt;
+                if (wa.? != wb.?) break std.math.order(wa.?, wb.?);
+            };
+            if (ia.unsure() or ib.unsure()) return null;
+            if (o != .eq) return o;
         }
         if (self.options.strength == .identical) return compareNfd(a, b);
         return .eq;
+    }
+
+    /// The longest prefix of `same` bytes (equal in `a` and `b`) after which each string's rest
+    /// yields the same collation elements on its own as after the prefix. ICU backs off over its
+    /// "unsafe backward" set (`CollationData::isUnsafeBackward`, collationdata.h); here the code
+    /// point at the cut, in both strings (or the end of one), must start a character and its
+    /// decomposition, have combining class 0 (no mark is reordered or matched across the cut),
+    /// stand in no key of the root or the tailoring but first (no contraction spans the cut: a
+    /// discontiguous match takes only marks), and under `numeric` be no digit (a number runs
+    /// on). The state that remains, a variable element before the cut (`alternate = .shifted`)
+    /// and the normaliser's window, `Iter.unsure` reports.
+    fn safeCut(self: *const Collator, a: []const u8, b: []const u8, same: usize) usize {
+        const facts = tableFacts(self.tailoring) orelse return 0;
+        var k = same;
+        while (k > 0 and !(self.safeAt(facts, a, k) and self.safeAt(facts, b, k))) k -= 1;
+        return k;
+    }
+
+    fn safeAt(self: *const Collator, facts: *const TableFacts, s: []const u8, k: usize) bool {
+        if (k == s.len) return true;
+        if (s[k] & 0xC0 == 0x80) return false; // inside a character (or a stray continuation byte)
+        var p = k;
+        var c0 = decode(s, &p);
+        if (c0 >= 0xC0) {
+            var d: [8]u21 = undefined;
+            _ = decompose(c0, &d);
+            c0 = d[0];
+        }
+        if (ccc(c0) != 0) return false;
+        if (self.options.numeric and digitOf(c0) != null) return false;
+        return !facts.unsafe(c0);
     }
 
     /// `compare(a, b) == .eq` at this collator's strength.
@@ -642,6 +690,24 @@ fn decode(s: []const u8, pos: *usize) u21 {
     return st.cp;
 }
 
+/// The length of the prefix `a` and `b` share, null when they are equal (`std.mem.findDiff`, 16
+/// bytes at a time).
+fn commonPrefix(a: []const u8, b: []const u8) ?usize {
+    const n = @min(a.len, b.len);
+    const V = @Vector(16, u8);
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const va: V = a[i..][0..16].*;
+        const vb: V = b[i..][0..16].*;
+        const ne: u16 = @bitCast(va != vb);
+        if (ne != 0) return i + @ctz(ne);
+    }
+    while (i < n) : (i += 1) {
+        if (a[i] != b[i]) return i;
+    }
+    return if (a.len == b.len) null else n;
+}
+
 const hangul_s: u21 = 0xAC00;
 const hangul_count: u21 = 11172;
 
@@ -725,6 +791,12 @@ const Queue = struct {
     cc: [cap]u8 = undefined,
     head: usize = 0,
     len: usize = 0,
+    /// A segment of `long_segment` code points or more was loaded. Only such a segment can be cut
+    /// by the window (a fill starts with fewer than 16 code points left, `Iter.ensure`'s longest
+    /// request, and appends at most 4 at a time), and where depends on what the window held.
+    long: bool = false,
+
+    const long_segment = 30;
 
     fn compact(self: *Queue) void {
         if (self.head == 0) return;
@@ -741,6 +813,7 @@ const Queue = struct {
         const start = self.len;
         var first = true;
         while (pos.* < s.len) {
+            if (!first and s[pos.*] < 0x80) break; // ASCII: a starter, its own decomposition
             var p = pos.*;
             const cp = decode(s, &p);
             var d: [8]u21 = undefined;
@@ -755,6 +828,7 @@ const Queue = struct {
             pos.* = p;
             first = false;
         }
+        if (self.len - start >= long_segment) self.long = true;
         // canonical ordering: stable by combining class within each run of non-starters
         var i = start;
         while (i < self.len) : (i += 1) {
@@ -930,6 +1004,124 @@ fn runOf(comptime E: type, items: []const E, cps: []const u21, first: u21) []con
     return items[lo..end];
 }
 
+/// What `compare` and `Iter` derive from a collation table at compile time: the code points that
+/// stand in a key but not first (ICU's unsafe-backward set without the marks and digits, which
+/// `safeAt` tests on their own), the root's (contractions a tailoring suppresses included) and
+/// the tailoring's; and the ASCII characters that are one root element and start no key, whose
+/// element `Iter.refill` takes from `ascii_ces` without a lookup.
+const TableFacts = struct {
+    /// The unsafe code points below U+0080, the root's and the tailoring's.
+    unsafe_ascii: u128,
+    /// Sorted, without duplicates.
+    unsafe_root: []const u21,
+    unsafe_own: []const u21,
+    /// ASCII characters with one root element, no root contraction and no tailored key.
+    simple_ascii: u128,
+
+    fn unsafe(self: *const TableFacts, cp: u21) bool {
+        if (cp < 0x80) return (self.unsafe_ascii >> @intCast(cp)) & 1 != 0;
+        return sortedHas(self.unsafe_root, cp) or sortedHas(self.unsafe_own, cp);
+    }
+};
+
+fn sortedHas(list: []const u21, cp: u21) bool {
+    var lo: usize = 0;
+    var hi: usize = list.len;
+    while (lo < hi) {
+        const m = (lo + hi) / 2;
+        if (list[m] < cp) lo = m + 1 else hi = m;
+    }
+    return lo < list.len and list[lo] == cp;
+}
+
+/// The code points after the first of every key in `entries` (with `key_off`, `key_len`), sorted.
+fn nonFirst(comptime cps: []const u21, comptime entries: anytype) []const u21 {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+        var out: [cps.len]u21 = undefined;
+        var n: usize = 0;
+        for (entries) |e| {
+            for (cps[e.key_off..][1..e.key_len]) |c| {
+                var i: usize = 0;
+                while (i < n and out[i] < c) i += 1;
+                if (i < n and out[i] == c) continue;
+                var j = n;
+                while (j > i) : (j -= 1) out[j] = out[j - 1];
+                out[i] = c;
+                n += 1;
+            }
+        }
+        const final = out[0..n].*;
+        return &final;
+    }
+}
+
+fn asciiMask(comptime list: []const u21) u128 {
+    var m: u128 = 0;
+    for (list) |c| {
+        if (c < 0x80) m |= @as(u128, 1) << @intCast(c);
+    }
+    return m;
+}
+
+const root_unsafe = nonFirst(&rt.contraction_cps, &rt.contractions);
+
+/// The root's element of each ASCII character that has exactly one and starts no contraction.
+const ascii_ces: [0x80]Ce = blk: {
+    var out: [0x80]Ce = @splat(0);
+    for (0..0x80) |cp| {
+        const e = rootEntry(cp);
+        if (e != 0 and e & 1 == 0 and (e >> 1) & 0x1F == 1) out[cp] = fromRoot(rt.ces[e >> 8]);
+    }
+    break :blk out;
+};
+
+const root_simple_ascii: u128 = blk: {
+    var m: u128 = 0;
+    for (0..0x80) |cp| {
+        const e = rootEntry(cp);
+        if (e != 0 and e & 1 == 0 and (e >> 1) & 0x1F == 1) m |= @as(u128, 1) << cp;
+    }
+    break :blk m;
+};
+
+fn factsOf(comptime t: ?tl.Tailoring) TableFacts {
+    const own: []const u21 = if (t) |tt| nonFirst(tt.cps, tt.entries) else &.{};
+    var first: u128 = 0; // ASCII characters a tailored key starts with
+    if (t) |tt| for (tt.entries) |e| {
+        const c = tt.cps[e.key_off];
+        if (c < 0x80) first |= @as(u128, 1) << c;
+    };
+    return .{
+        .unsafe_ascii = asciiMask(root_unsafe) | asciiMask(own),
+        .unsafe_root = root_unsafe,
+        .unsafe_own = own,
+        .simple_ascii = root_simple_ascii & ~first,
+    };
+}
+
+/// The facts of the root (first), of `tl.all` and of `tl.variants`, in that order.
+const table_facts = blk: {
+    @setEvalBranchQuota(20_000_000);
+    var facts: [1 + tl.all.len + tl.variants.len]TableFacts = undefined;
+    facts[0] = factsOf(null);
+    for (tl.all ++ tl.variants, 1..) |t, i| facts[i] = factsOf(t);
+    break :blk facts;
+};
+
+/// The facts of a collator's table; null for a table that is not one of the module's (a copy the
+/// caller made), which then gets no prefix skip and no ASCII shortcut.
+fn tableFacts(t: ?*const tl.Tailoring) ?*const TableFacts {
+    const tt = t orelse return &table_facts[0];
+    const at = @intFromPtr(tt);
+    const size = @sizeOf(tl.Tailoring);
+    const all = @intFromPtr(&tl.all);
+    if (at >= all and at < all + tl.all.len * size) return &table_facts[1 + (at - all) / size];
+    const variants = @intFromPtr(&tl.variants);
+    if (at >= variants and at < variants + tl.variants.len * size) return &table_facts[1 + tl.all.len + (at - variants) / size];
+    return null;
+}
+
 fn rootContractions(first: u21) EntryIter(rt.Contraction) {
     return .{ .items = runOf(rt.Contraction, &rt.contractions, &rt.contraction_cps, first) };
 }
@@ -1033,6 +1225,13 @@ const Iter = struct {
     n: usize = 0,
     i: usize = 0,
     after_variable: bool = false,
+    /// Started at a cut (`Collator.safeCut`): what the elements before it would have set is unknown.
+    cut: bool = false,
+    /// `after_variable` is not known yet (started at a cut, under `alternate = .shifted`, and no
+    /// element with a primary weight or a variable one has come yet).
+    context_unknown: bool = false,
+    /// A weight depended on the unknown `after_variable`.
+    guessed: bool = false,
     moves: []const tl.Reorder,
     /// The case order of the tertiary level (`.off` under `case_level`, which takes case out of it).
     case_first: CaseFirst,
@@ -1041,19 +1240,39 @@ const Iter = struct {
     case_primary: bool,
     shifted: bool,
     var_top: u32,
+    /// `TableFacts.simple_ascii` of the collator's table (none for a foreign table).
+    simple_ascii: u128,
 
     fn init(c: *const Collator, s: []const u8) Iter {
+        return .initAt(c, s, 0);
+    }
+
+    /// The elements of `s[from..]`, `from` being 0 or a cut `Collator.safeCut` accepts. Inline:
+    /// the iterator is large, and a call wrote it to a temporary and copied it.
+    inline fn initAt(c: *const Collator, s: []const u8, from: usize) Iter {
         const o = &c.options;
         return .{
             .c = c,
             .s = s,
+            .pos = from,
+            .cut = from > 0,
+            .context_unknown = from > 0 and c.shifted(),
             .moves = if (o.reorder) |*r| r.slice() else if (c.tailoring) |t| t.reorder else &.{},
             .case_first = if (o.case_level) .off else c.caseFirst(),
             .upper_first = c.caseFirst() == .upper,
             .case_primary = o.strength == .primary,
             .shifted = c.shifted(),
             .var_top = variableTop(o.max_variable),
+            .simple_ascii = if (tableFacts(c.tailoring)) |f| f.simple_ascii else 0,
         };
+    }
+
+    /// Whether the weights given so far may differ from those of the same elements after the
+    /// prefix the cut skipped: a weight depended on a variable element before the cut, or the
+    /// normaliser's window cut a segment (`Queue.long`), where it may cut at another place when
+    /// the window holds a part of the prefix too.
+    fn unsure(self: *const Iter) bool {
+        return self.cut and (self.guessed or self.q.long);
     }
 
     fn ensure(self: *Iter, count: usize) bool {
@@ -1093,11 +1312,16 @@ const Iter = struct {
         if (ce == 0) return 0;
         if (isVariable(ce, self.var_top)) {
             self.after_variable = true;
+            self.context_unknown = false;
             return if (level == .quaternary) ceP(ce) else 0;
         }
         if (ceP(ce) == 0) {
+            if (self.context_unknown) self.guessed = true;
             if (self.after_variable) return 0;
-        } else self.after_variable = false;
+        } else {
+            self.after_variable = false;
+            self.context_unknown = false;
+        }
         return switch (level) {
             .primary => reordered(self.moves, ce),
             .secondary => ceS(ce),
@@ -1136,6 +1360,14 @@ const Iter = struct {
             self.number();
             return true;
         }
+        if (cp0 < 0x80 and (self.simple_ascii >> @intCast(cp0)) & 1 != 0) {
+            // what the lookups below give for it: one root element, no longer key to look for
+            self.q.head += 1;
+            self.ces[0] = ascii_ces[cp0];
+            self.n = 1;
+            self.i = 0;
+            return true;
+        }
 
         // S2.1: the longest contiguous key starting here
         var key: [16]u21 = undefined;
@@ -1157,7 +1389,7 @@ const Iter = struct {
         self.q.head += best_len;
 
         // S2.1.1–S2.1.3: unblocked non-starters that extend the key
-        if (max_len > klen or hasLongerKey(t, key[0..klen])) {
+        if (max_len > klen) {
             var k = self.q.head;
             var last_cc: u8 = 0;
             while (k < self.q.len and self.q.cc[k] != 0 and klen < key.len) {
@@ -1232,12 +1464,6 @@ fn longestKeyFrom(t: ?*const tl.Tailoring, first: u21) usize {
         while (it.next()) |c| m = @max(m, c.key_len);
     }
     return m;
-}
-
-/// Whether some key is longer than `key` and starts with its first code point (a cheap
-/// filter before the discontiguous scan).
-fn hasLongerKey(t: ?*const tl.Tailoring, key: []const u21) bool {
-    return longestKeyFrom(t, key[0]) > key.len;
 }
 
 /// UTS #10 §10.1.3: [.AAAA.0020.0002][.BBBB.0000.0000] for a code point without an entry.
@@ -1354,6 +1580,56 @@ test "data bounds the code relies on: digits and the primaries of numbers" {
     // a full group fits 24 bits, and a number of 254 digits the element buffer
     try std.testing.expect(group_base + 9_999_999 <= 0xFFFFFF);
     try std.testing.expect(1 + (max_digits + group_digits - 1) / group_digits <= 40);
+}
+
+test "commonPrefix: std.mem.findDiff's answer, the difference at every place of the chunks" {
+    var a: [70]u8 = undefined;
+    var b: [70]u8 = undefined;
+    for (&a, 0..) |*x, i| x.* = @intCast('a' + i % 26);
+    for (0..a.len + 1) |la| for (0..a.len + 1) |lb| {
+        @memcpy(b[0..lb], a[0..lb]);
+        try std.testing.expectEqual(std.mem.findDiff(u8, a[0..la], b[0..lb]), commonPrefix(a[0..la], b[0..lb]));
+        if (lb > 0) {
+            b[lb - 1] ^= 0x20;
+            try std.testing.expectEqual(std.mem.findDiff(u8, a[0..la], b[0..lb]), commonPrefix(a[0..la], b[0..lb]));
+            b[@min(lb - 1, lb / 3)] ^= 0x40;
+            try std.testing.expectEqual(std.mem.findDiff(u8, a[0..la], b[0..lb]), commonPrefix(a[0..la], b[0..lb]));
+        }
+    };
+}
+
+test "derived tables: every non-first code point of a key is unsafe, the ASCII shortcut is the lookup's answer" {
+    const T = struct {
+        fn check(t: ?*const tl.Tailoring) !void {
+            const f = tableFacts(t).?;
+            for (rt.contractions) |c| {
+                for (rt.contraction_cps[c.key_off..][1..c.key_len]) |k| try std.testing.expect(f.unsafe(k));
+            }
+            if (t) |tt| for (tt.entries) |e| {
+                for (tt.cps[e.key_off..][1..e.key_len]) |k| try std.testing.expect(f.unsafe(k));
+            };
+            for (0..0x80) |cp| {
+                const simple = (f.simple_ascii >> @intCast(cp)) & 1 != 0;
+                const key = [1]u21{@intCast(cp)};
+                const m = lookup(t, &key);
+                const plain = longestKeyFrom(t, @intCast(cp)) == 1 and m != null and m.? == .root and m.?.root.len == 1;
+                // the shortcut only where the lookups give one root element and look no further;
+                // in the root exactly there (a tailoring may leave out more: cost only)
+                if (simple) try std.testing.expect(plain);
+                if (t == null) try std.testing.expectEqual(plain, simple);
+                if (simple) try std.testing.expectEqual(fromRoot(rt.ces[m.?.root.off]), ascii_ces[cp]);
+            }
+        }
+    };
+    try T.check(null);
+    for (&tl.all) |*t| try T.check(t);
+    for (&tl.variants) |*t| try T.check(t);
+    try std.testing.expect(!tableFacts(null).?.unsafe('a'));
+    try std.testing.expect(tableFacts(find("cs")).?.unsafe('h'));
+    // a copy is not one of the module's tables
+    var copy = tl.all[0];
+    _ = &copy;
+    try std.testing.expect(tableFacts(&copy) == null);
 }
 
 test "data bounds the code relies on: the shape of locale names" {

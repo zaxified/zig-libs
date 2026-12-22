@@ -30,6 +30,9 @@
 //!     whose tailoring makes `i`/`I` differ are not drawn for this property);
 //!   - with `numeric`, zeros put before a leading number change nothing below
 //!     the identical strength;
+//!   - strings that share a prefix (the third string put before the first two,
+//!     and the first before the second) order as their sort keys do: `compare`
+//!     skips the shared bytes, the sort key never does;
 //!   - a locale in `unsupportedLocales()` is refused with `UnsupportedLocale`,
 //!     one in `tailoredLocales()` is the one its collator reports.
 //! The data are checked against ICU by `tools/interop.zig`, not here.
@@ -40,7 +43,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -150,6 +153,15 @@ fn sanitize(s: []const u8, out: []u8) ?[]const u8 {
         i = j;
     }
     return out[0..n];
+}
+
+fn concat(buf: []u8, parts: []const []const u8) []const u8 {
+    var n: usize = 0;
+    for (parts) |p| {
+        @memcpy(buf[n..][0..p.len], p);
+        n += p.len;
+    }
+    return buf[0..n];
 }
 
 fn orderOf(x: std.math.Order) i2 {
@@ -329,6 +341,27 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (orderOf(std.mem.order(u8, keys[0], keys[1])) != orderOf(ab)) return error.SortKeyOrder;
     if (orderOf(std.mem.order(u8, keys[1], keys[2])) != orderOf(bd)) return error.SortKeyOrder;
     if (orderOf(std.mem.order(u8, keys[0], keys[2])) != orderOf(ad)) return error.SortKeyOrder;
+
+    // the common-prefix skip of `compare` against the sort keys, which never skip: d ++ a against
+    // d ++ b, and d ++ a against d ++ a ++ b
+    {
+        var xa: [120]u8 = undefined;
+        var xb: [120]u8 = undefined;
+        var xab: [120]u8 = undefined;
+        const pa = concat(&xa, &.{ d, a });
+        const pb = concat(&xb, &.{ d, b });
+        const pab = concat(&xab, &.{ d, a, b });
+        const kpa = try c.sortKeyAlloc(gpa, pa);
+        defer gpa.free(kpa);
+        const kpb = try c.sortKeyAlloc(gpa, pb);
+        defer gpa.free(kpb);
+        const kpab = try c.sortKeyAlloc(gpa, pab);
+        defer gpa.free(kpab);
+        if (orderOf(std.mem.order(u8, kpa, kpb)) != orderOf(c.compare(pa, pb))) return error.PrefixSkipOrder;
+        if (orderOf(std.mem.order(u8, kpb, kpa)) != orderOf(c.compare(pb, pa))) return error.PrefixSkipOrder;
+        if (orderOf(std.mem.order(u8, kpa, kpab)) != orderOf(c.compare(pa, pab))) return error.PrefixSkipOrder;
+        if (d.len > 0 and a.len > 0 and b.len > 0) mark(.common_prefix);
+    }
 
     // ill-formed UTF-8 is U+FFFD per maximal subpart
     for (strs) |s| {
