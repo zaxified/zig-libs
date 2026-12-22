@@ -6,9 +6,9 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1020/1040, 20 eq) · src 79b32fb8379cbbe9
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1086/1106, 20 eq) · src 07291ac92623c428
 
-**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging, PNG input and annotation calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole; every annotation that is not a link has the print flag and an appearance that is a form) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -480,7 +480,17 @@ look at the dictionary's keys: see "Tiling patterns").
 
 **Anchor grade:** class B · oracle MIXED
 
-The PDF/A-3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
+Annotations and PDF/A-2 (2026-12-22): `tools/verapdf_check.py` makes the example's `annots` page (a highlight over two lines, an
+underline, a strike-out, a text note; level A with an `Annot` element each) and asks veraPDF 1.30.4 for PDF/A-3b, 3u, 3a, 2b, 2u, 2a
+and PDF/UA-1 (all compliant, with DejaVu Sans and with Inter's CFF), plus a plain page as 2b. Negative controls: an annotation
+whose `/AP` key is renamed (ISO 19005-3 6.3.3), one without the print flag and one hidden (6.3.2), a part-3 file with its
+attachment that claims part 2 (ISO 19005-2 6.8, 2b only: with the attachment left out veraPDF takes a part-2 file as
+part 3 as well, so the part-2 file claiming part 3 is refused by 2b only), and an `Annot` element renamed to a type that is not
+standard (PDF/UA-1 7.1, 7.18.1). `tools/check.py` asks qpdf for the four annotations of the page (kind, `/AP /N`, flag
+4, the highlight's 16 `/QuadPoints` numbers, `/Contents` and `/T` as text) and poppler for the page's text and for the pixels
+of the highlight (yellow under the first line) and of the underline (green, one point above its rectangle's bottom).
+
+The PDF/A-2 and -3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
 validator, run as a foreign program by `tools/verapdf_check.py`) and poppler.
 
 ## Verification
@@ -585,6 +595,23 @@ stored value is resolved apart), and `w >= x0` / `h >= y0` in the pass size (bot
 build two mutants were fixed by hand: the fixed pass table is turned into a runtime function in the mutation copy (a
 `comptime` table cannot hold a runtime switch), and a mutant of the one-pass table avoids a dangling pointer to a
 temporary. The table is the campaign's `verdicts.tsv`.
+
+**Mutation 2026-12-22 (delta: annotations beyond links and PDF/A-2, 66/66, 0 equivalent).** The new code of `root.zig`: `Page.note`
+(the number check, default colour, appearance content, two icon names, the rectangle from the top left, the flag bits),
+`Page.markup` (the empty list, `checkRect`, each bound of the area test, the three default colours, the corner and the
+union of the rectangles, the highlight's gs name, rectangle and size, the underline's and strike-out's line height and end
+point, the stroke colour, the corner order of `/QuadPoints` (two swaps), the flags, the resources of a highlight),
+`addAnnot` (tile, the rectangle check, each UTF-8 check, the date, the tagged branch and its `Annot` lookup, the contents
+fallback, both parts of the PDF/UA text rule, the colour divisor and channels, each optional entry, the structure key, the
+`extra` entries, the page list, the `OBJR` kid and the parent tree entry), `attach`'s part-2 refusal, the `pdfaid:part`
+digit for both parts, `openRole`, the `Annot` role name. 10 survivors on the first run, each killed by a new test
+(`annot_tests.zig`): a place whose rectangle is in range but whose own number is not and the reverse, a second rectangle
+that is not a number (the union's `@min` ignores it), a rectangle with a height of zero, the strike-out and the other
+default colours, the name of the last icon, an invalid UTF-8 text (it would have failed in `writeString`, but after the
+appearance stream was written: the new test compares the file with the one made without the refused calls), PDF/A
+without a PDF/UA claim taking an annotation with no text, and the parent tree's entries. Nothing equivalent was argued. The
+table is the campaign's `verdicts.tsv`; one rebuild of the schemata (the first of the two builds had the tests of the
+first run).
 
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
