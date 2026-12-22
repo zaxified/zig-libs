@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-11-25 (113/123, 10 eq) · src b3d444e7a3a5cff4
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FUZZYSEARCH_FUZZ) · ct n/a — search index (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FUZZYSEARCH_FUZZ) · ct n/a — search index (keyword review, 2026-10-07) · panic 2026-12-22 (every index, cast and distance bound is checked; no assert on caller or file data; two LOW notes in the backlog)
 
 **Performance:** not measured
 
@@ -255,8 +255,21 @@ Run with `scripts/modtest fuzzysearch` (or `zig build test-fuzzysearch`
 
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed, estimated and not measured): `max_visited` counts trie nodes, not the
+  per-node dynamic-programming row (up to 256 symbols wide). A crafted v2 trie file whose nodes share 255-byte tails
+  can make one query cost up to ~50 000 visits x 256 x 256 cells (~3e9). A caller that loads a file it did not write
+  should verify it (`loadVerified`) and keep `max_visited` low.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `search` keeps its row table on the stack (`row_store`, 1025 x 257 bytes,
+  ~350 KB with its frames); not documented. A caller on a small thread stack (or wasm) needs to know.
 
 ## Roadmap
 
 - **Word-level correction / segmentation** — SymSpell's compound correction and word segmentation (`"thequickbrown"`) for multi-word input. Fits CONVENTIONS §2. Size: a new feature family, likely a separate module on top of `search`: it needs a word-frequency dictionary convention (the stored `u32` as a count and a total), a scoring model (unigram and bigram log-probabilities, a per-edit penalty), split/merge handling of adjacent tokens, and its own oracle (SymSpell's published results).
+
+## No-panic sweep 2026-12-22
+
+Every pub entry point (`Frozen` load and search, `Builder`, `freezeFromPairs`/`freezeFromPairsWith`, `osaDistance`,
+`osaDistanceCodepoints`) was read for traps and unbounded work. The divide in `Selector.consider` has a non-zero divisor
+(keys are distinct), the UTF-8 decoder checks every continuation byte against the slice end, row and stack indexes are
+bounded by the explicit limits, and the `u8`/`u16` casts follow a range check. No MED finding; two LOW notes in the
+backlog. No source change, so no mutation run: the source hash is unchanged.
