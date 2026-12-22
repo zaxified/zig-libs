@@ -2838,7 +2838,10 @@ pub fn Group(comptime S: type) type {
                 .signer = w.my_leaf_index,
                 .signature = &.{},
             };
-            const gi_sig = try gi.sign(S, gpa, params.signature_key_pair);
+            // §12.4.3: the signer is a leaf of the tree THIS GroupInfo
+            // describes, so after a §7.5 signature-key change it is the new
+            // key that verifies.
+            const gi_sig = try gi.sign(S, gpa, leaf_signer);
             const gi_sig_bytes = S.encodeSignature(gi_sig);
             gi.signature = gi_sig_bytes.slice();
             const gi_msg: framing.MLSMessage = .{ .group_info = gi };
@@ -10449,6 +10452,31 @@ test "no-panic sweep: an external join against a tree of zero nodes, or one endi
     defer j.messages.deinit(gpa);
     try a.processCommit(.{ .commit_msg = j.messages.commit });
     try expectSameEpoch(&a, &j.group);
+}
+
+test "§12.4.3: a Commit that changes the committer's signature key AND adds a member signs the GroupInfo with the new key" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const alice = try TestClient.init(aa, "alice", 1);
+    const bob = try TestClient.init(aa, "bob", 2);
+    var a = try tCreate(gpa, .{ .io = io, .group_id = "rotate", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv });
+    defer a.deinit();
+    const new_sig = try TestSuite.Sig.KeyPair.generateDeterministic(@splat(0x77));
+    const c = try a.createCommit(gpa, .{
+        .io = io,
+        .signature_key_pair = &alice.sig,
+        .proposals = &.{.{ .by_value = .{ .add = bob.kp } }},
+        .leaf_content = .{ .signature_key_pair = &new_sig },
+    });
+    defer c.deinit(gpa);
+    var b = try bob.join(gpa, c.welcome.?, &.{});
+    defer b.deinit();
+    try expectSameEpoch(&a, &b);
 }
 
 test "no-panic sweep: capability lists too long to compare pairwise get the same answers, and duplicates need not be neighbours" {
