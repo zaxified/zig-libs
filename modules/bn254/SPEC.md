@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-03 · mutation 2026-11-25 (535/550, 15 eq) · src c8da8a96b0dfcdb9
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BN254_FUZZ; ecadd and ecmul at 1/4, ecpairing at 1/10, algebra at 1/100 of it) · ct 2026-10-02 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BN254_FUZZ; ecadd and ecmul at 1/4, ecpairing at 1/10, algebra at 1/100 of it) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (a degenerate pairing walk gives zero instead of a trap; `Fr.reduceWide` takes any length)
 
 **Performance:** ref 1.84–1.93× gnark-crypto v0.19.2 · fastest ? (measured 2026-11-24)
 
@@ -718,9 +718,17 @@ and the scalar 2^253 (top window); empty input, length mismatch, all-zero scalar
 - **A batched `groth16.verify` accumulation:** the verifier's own `msm` is a plain loop of `scalarMul`/`add` (a handful of public inputs, no allocator); the Pippenger `msm.zig` is a separate public API.
 - **Gas or an EVM model:** the precompiles carry none; mapping `error.*` to "revert" is a future EVM-interpreter caller's job.
 
+**No-panic sweep 2026-12-22.** Every pub entry point was read for `assert` / `unreachable` on peer or caller values,
+unchecked lengths and unbounded work: `Fp` / `Fp2` / `Fp6` / `Fp12` / `Fr` codecs and arithmetic, the `G1` and `G2` decoders
+(EIP and compressed), `scalarMul`, the subgroup check, `msm`, `hash_to_curve`, `multiMillerLoop`, `pairing`, `pairingCheck`,
+`finalExponentiation`, `ecAdd` / `ecMul` / `ecPairing`, `groth16.verify`. Fixed: the asserts of the Miller steps, which an
+off-curve `Q` (hand-built only) reached, and the length assert of `Fr.reduceWide`. The affine `doublingStep` / `additionStep`
+keep their `unreachable`: only the oracle walk of the tests and the benchmark runs them. The pairing checks no subgroup:
+a twist point outside `G2` gives a value, and refusing it is the caller's duty (`ecPairing` and `groth16.verify` do it).
+
 ## Backlog / deferred
 
-(none)
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fr.random`, `Fr.randomInto` and `Fp.random` draw from `io.random`** — it falls back to a weak seed without an error, and `Fr.randomInto` makes secret prover randomizers (`CONVENTIONS.md` §2.2). `bls12_381` draws through `entropy`; the same here adds that dependency and an error to the signatures.
 
 ## Anchoring
 

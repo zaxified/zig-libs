@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-08 · mutation 2026-12-11 (503/564, 61 eq) · src edb871291cc6dbed
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, K256_FUZZ; mul at 1/4, sign at 1/4 of it) · ct 2026-09-15 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, K256_FUZZ; mul at 1/4, sign at 1/4 of it) · ct 2026-09-15 (ctgrind) · panic 2026-12-22 (no peer or caller value reaches an `assert` or `unreachable`; two checked `@panic`s on caller contracts stay)
 
 **Performance:** ref 0.69–1.26× libsecp256k1 v0.8.0 (own `bench-k256`: pubkey 0.70×, ECDSA sign 0.83×, verify 0.98–0.99×, recover 1.02×, ECDH 1.26×; `bip340`'s `bench-bip340` over this module's code: keypair 0.70×, sign 0.77×, verify 0.97×) · fastest 1.26× libsecp256k1 v0.8.0 (measured 2026-12-10 in the bench shield)
 
@@ -497,8 +497,22 @@ the integers from the lattice basis) with zero-run wNAF; sign rides the fixed-ba
 
 **What the tests actually contain.** official BIP340 vectors (kat_vectors.zig) + bit-exact vs std.crypto.ecc.Secp256k1
 
+**No-panic sweep 2026-12-22.** Every pub entry point was read for `assert` / `unreachable` on peer or caller values,
+unchecked lengths and unbounded work; no source change. Read: field `Fe.*` with `mulPortable` / `sqPortable` / `mulWeak` /
+`sqWeak` and `Safegcd62.inverse`; group `rejectIdentity`, `fromAffineCoordinates`, `fromSerializedAffineCoordinates`,
+`recoverY`, `fromSec1`, `toCompressedSec1`, `toUncompressedSec1`, `neg`, `dbl`, `add`, `sub`, `affineCoordinates(Public)`,
+`equivalent`, `mul`, `mulInto`, `varBaseTable`, `mulWithTable`, `mulGlvWithTable`, `mulLadder`, `combMulBase*`, `addMixed`,
+`mulPublic*`, `mulDoubleBasePublic*`, `mulMultiBasePublic`, `Blinding.*`; scalar `invert`, `invertPublic`, `splitScalar`; sign
+`bip340Sign(Blinded)`, `bip340Verify`, `ecdsaVerify`, `ecdsaVerifyPrehashed`, `ecdsaVerifyLowS`, `isLowS`; `ecdsa_recover.*`.
+The decoders return errors for every malformed point and scalar. What stays, and why: the `assert` in the field's
+`reduceWide` holds for every 512-bit input; the `strauss` asserts see only digit arrays the module built itself;
+`mulMultiBasePublic` panics, in every optimize mode, when its two slices differ in length, and `oddMultiplesGlobalZ` when a
+hand-built point is off the curve (see the limits above): both are the caller's documented contract and neither is ever
+undefined behaviour.
+
 ## Backlog / deferred
 
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Blinding.random` draws from `io.random`** — it has no error channel for missing entropy. The value only blinds a side channel; no key or nonce comes from it.
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `secp256k1_jdouble`/`secp256k1_jadd`, `bignum_mul_p256k1`/`bignum_sqr_p256k1`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - *BOUNCED (hardware):* **aarch64 field asm**: arm64 (Lightning nodes on ARM boards, phones) runs the portable limb-level
   path only; decred's package ships amd64 assembly, libsecp256k1 has 32/64-bit generic and ARM asm.

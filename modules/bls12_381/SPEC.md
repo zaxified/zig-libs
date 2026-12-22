@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-12-05 (221/233, 12 eq) · src 18039d9906b44e6b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BLS12_381_FUZZ; codec at 1/10, sign-verify at 1/200 of it) · ct 2026-10-02 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BLS12_381_FUZZ; codec at 1/10, sign-verify at 1/200 of it) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (empty verification vector refused; a degenerate pairing walk gives zero; KZG lengths and `Fr.reduceWide` no longer assert)
 
 **Performance:** not measured
 
@@ -906,6 +906,16 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
   `msm.zig`: the batch-affine rounds with `min_pairs = 0` (the mutant hung).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
+**No-panic sweep 2026-12-22.** Every pub entry point of `fp`, `fp2`, `fp6`, `fp12`, `scalar`, `g1`, `g2`, `msm`, `pairing`,
+`hash_to_curve`, `bls_sig`, `scheme`, `eip2333`, `threshold` and `kzg` was read for `assert` / `unreachable` on peer or caller
+values, unchecked lengths and unbounded work. Fixed: `VerificationVector.fromBytesAlloc` accepted a count of zero, and the key
+derivation then indexed an empty slice; the asserts of the Miller steps and the `unreachable` of the final exponentiation, which
+a `Q` on the twist but outside `G2` reached; the length asserts of `fft`, `ifft`, `bitReversalPermutation`, `computeRootsOfUnity`,
+`evaluatePolynomialInEvaluationForm` and `Fr.reduceWide`; a hand-built `TrustedSetup` of the wrong shape; `Fp.fromInt` of a
+negative value. What stays, and why: `sqrt() orelse unreachable` in the SSWU maps (the map's own identity makes one candidate a
+square); the carry assert of `signedDigits` (a scalar below `r`), the inverses of the width, `n` and the domain roots, and the
+batch bounds of the Miller loop, all of them values the module makes itself. The pairing checks no subgroup (see above).
+
 ## What is deliberately not done
 
 - **Per-window parallel MSM.** `msm` takes only an allocator: the module has no `Io` / thread
@@ -943,7 +953,10 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
 
 ## Backlog / deferred
 
-(none)
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fp.random` draws from `io.random`** — it has no error channel for missing entropy; no secret comes from it today.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fp.reduceWide` of 96 bytes gives a non-reduced element for an input `>= p * R`** — a documented precondition; the module calls it with 64 bytes only.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `kzg.loadTrustedSetup` leaks one allocation when a later one fails.**
+- **No-panic sweep 2026-12-22 (LOW, not fixed): quadratic work in the number of inputs** — the distinct-message check of `scheme.aggregateVerify` (Basic) and `threshold.combineSignatures`, both documented; bound the count before the call.
 
 ## Roadmap
 
