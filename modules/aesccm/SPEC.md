@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-22 · mutation 2026-12-08 (62/78, 16 eq) · src 28466215dcde9298
 
-**Hardening:** fuzz none · ct 2026-11-21 (ctgrind `aead`: key and plaintext tainted through seal / open / tampered open, AES-128 and AES-256, tags 8 and 16; AES-192 is not in the harness)
+**Hardening:** fuzz 2026-12-22 (200,000 runs of `aesccm-open` clean, AESCCM_FUZZ) · ct 2026-11-21 (ctgrind `aead`: key and plaintext tainted through seal / open / tampered open, AES-128 and AES-256, tags 8 and 16; AES-192 is not in the harness) · panic 2026-12-22 (every pub entry point read; lengths are errors, no assert on a caller value, no source change)
 
 **Performance:** not measured
 
@@ -103,6 +103,14 @@ tested); the AES-192 and tags 4..14 are outside the ctgrind harness; `RFC 8152` 
 number); the card's `Hardening` line says `fuzz none` although a fuzz harness exists (recording it is the hardening campaign's).
 
 **Source re-pin 2026-12-22 (no run, `7766e5cc5a0980d1` → `28466215dcde9298`):** after the mutation entry the only changes under `src/` are the review's tests (`src/profile_test.zig`, named in `root.zig`'s test block); no code the mutants covered changed.
+
+**No-panic sweep 2026-12-22.** Every pub entry point (`Ccm(Aes, tag_len, nonce_len)` and its `init`, `deinit`,
+`seal`, `open`, `encrypt`, `decrypt`, `max_message_len`, the presets) was read for `assert` / `unreachable` on a
+caller value, unchecked casts, length arithmetic, allocation and quadratic work. Tag and nonce lengths are comptime
+(`@compileError`), keys are fixed arrays; a ciphertext buffer of the wrong length is `BufferSizeMismatch` and a
+message the L-byte length field cannot describe is `MessageTooLong`, both checked before the `@intCast` into that
+field and before the block counter runs. There is no `assert`, `unreachable` or allocation. No finding; the module
+source is unchanged.
 
 ## What is deliberately not done
 
