@@ -6,7 +6,7 @@
 
 **Scope:** core — fontTools 4.61.1 `subset` (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (939/972, 33 eq) · src 819a5b41a3fce519
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1003/1044, 41 eq) · src 8a3f8a11146604a1
 
 **Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public
 
@@ -125,11 +125,9 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     `usWeightClass` and `usWidthClass` follow `wght` and `wdth`, `post`'s italic angle `slnt`,
     as fontTools sets them. With hinting, `cvt ` gets `cvar`'s rounded deltas.
   - **Not written:** `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR`, `STAT` (fontTools keeps a
-    pruned `STAT`; a subset never carried one). A web font's `GSUB`, `GPOS`, `GDEF` are the default
-    location's: their variation data is dropped as for any font (Backlog: variation data in
-    layout tables); `FeatureVariations` are not applied, so a font that swaps glyphs by location
-    (`rvrn`) gets the default glyphs. `OS/2`'s `xAvgCharWidth` stays the source's (fontTools
-    recomputes it from the instance's advances).
+    pruned `STAT`; a subset never carried one). A web font's `GSUB`, `GPOS`, `GDEF` are the
+    location's, as the instancer writes them (the layout tables, below). `OS/2`'s `xAvgCharWidth`
+    stays the source's (fontTools recomputes it from the instance's advances).
   - **`Font`'s metrics are the default location's** (`advanceMille`, `ascent`, …: the font as
     parsed). For an instance at other values, parse the subset and read its advances by the
     set's ids (README).
@@ -199,7 +197,13 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     Harf HARF Buzz BUZZ chws vchw halt vhal, the Arabic, Syriac, Hangul and Indic forms init
     medi fina isol med2 fin2 fin3 cswh mset stch ljmo vjmo tjmo abvs blws abvm blwm nukt akhn
     rphf rkrf pref blwf half abvf pstf cfar vatu cjct pres psts haln dist), every script and
-    language. Not chosen by the caller (Backlog).
+    language, unless the caller chooses (2026-12-22): `Options.layout_features` `.all` keeps every
+    feature (fontTools' `*`), `.only` the tags given; `Options.layout_scripts` `.only` keeps the
+    scripts given, each whole or (a `LayoutScript` with `lang`) only the languages named, its
+    default language only with `dflt` (fontTools' `latn.TRK`, `latn.dflt`). Scripts are chosen
+    first, then features (`prune_pre_subset`); the closure follows the features that remain.
+    Tags are four bytes, so fontTools' quirk with a script tag shorter than four letters (its
+    language list then ignored) cannot be asked for.
   - **Closure:** before any glyph is numbered, the GSUB lookups the kept features reach (nested
     ones through contexts included) run over the set until it stops growing, as fontTools'
     `closure_glyphs`: a context's rule counts only when each of its positions can match, a
@@ -217,20 +221,51 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     `size`), languages equal to the script's default, and features equal to one of the same tag
     removed; lookup and feature indices renumbered. GSUB and GPOS are written even when empty;
     GDEF is left out when nothing in it remains, version 1.2 only with mark glyph sets.
-  - **Writer:** each table laid out as a tree (a parent's fixed part, then its children), every
-    coverage in the shorter format, a class definition in format 1 only when strictly shorter,
-    single substitution always format 2 (fontTools chooses format 1 when the delta is constant:
-    same glyphs, a few bytes more). When a 16-bit offset would overflow, the table is written
-    again with every lookup behind an Extension (GSUB 7, GPOS 9) subtable; when that overflows
-    too, the table is left out (GDEF likewise). Extension lookups of the source are unwrapped.
+  - **Writer:** each table written as a tree (a parent's fixed part, then its children, every
+    offset recorded), every coverage in the shorter format, a class definition in format 1 only
+    when strictly shorter, single substitution in format 1 when every glyph moves by the same
+    delta, else format 2 (fontTools' `SingleSubst.preWrite`). Then packed as fontTools' packer does
+    without HarfBuzz's repacker (`otBase.OTTableWriter`, 2026-12-22): tables with the same bytes
+    and the same children are written once and every offset to them points there (coverages,
+    class definitions, rule sets, anchors, devices, features, lookups), except the script,
+    feature and lookup lists under the header (fontTools' `DontShare`) and across Extension
+    subtables; each table is placed before its children, one named twice behind the last parent
+    that names it, an alternate or ligature substitution's coverage behind its other children
+    (`_gatherTables`). Every offset is checked against its field: when one does not fit, the
+    table is packed again with every lookup behind an Extension (GSUB 7, GPOS 9) subtable, each
+    packed on its own; when that does not fit either, the table is left out (GDEF likewise).
+    fontTools instead splits the overflowing subtable or promotes that one lookup, which keeps
+    more sharing; a subset of a web page's text is far from 64 KiB. Extension lookups of the
+    source are unwrapped.
   - **Hinting off** (`Options.hinting = false`) drops the device tables of GPOS value records and
     anchors and turns anchor format 2 into format 1, as fontTools' `hinting=False` does.
-  - **Variation data dropped:** `VariationIndex` device tables, GDEF's item variation store and
-    `FeatureVariations` are not written, so an instance's layout is the default location's; a
-    ligature caret (format 3) whose device table is dropped is written as a plain coordinate
-    (format 1), as fontTools' instancer writes it (OTS refuses format 3 without a device);
-    feature parameters are not written (none of the
-    default features has any; `size` is never kept since it is not in the list).
+  - **Variation data at the instance's location** (2026-12-22): a variable font's web subset is
+    a static instance, and its layout tables are what fontTools' instancer makes of them with
+    every axis pinned (`instantiateOTL`, `instantiateFeatureVariations`), before the subset:
+    - `FeatureVariations`: the records are read in order and the first whose conditions all
+      hold at the normalized location (axis ranges, `min <= value <= max`, inclusive, a record
+      without a condition set always) puts its alternate features in place of the features it
+      names; later records are not applied. A condition of another format (2 to 5) never holds,
+      as fontTools ignores it; a record's conditions are read up to the first that fails (as
+      fontTools reads them: a damaged condition behind a failing one is not seen), an axis
+      index past the font's is `Malformed`, and the chosen substitution table is read whole
+      (version 1.0, feature and lookup indices in range). The closure runs on the substituted
+      features, so a glyph the location swaps in is kept (`rvrn`).
+    - `VariationIndex` devices (format 0x8000): the delta of GDEF's item variation store at the
+      location (the same reader as `MVAR`'s), rounded half up as fontTools' `otRound`, added to
+      the anchor coordinate, the value record field or the ligature caret it varies; the device
+      is not written and an anchor left without devices is format 1, a caret format 1 (fontTools'
+      `MutatorMerger`). A sum outside 16 bits is `Malformed` (fontTools cannot write it). A value
+      record whose format has a variation device but not the value it varies loses the delta
+      (fontTools adds the value and widens the format; no font compiler writes such a record,
+      and the format is shared by every record of a pair subtable).
+    - For a static font, `VariationIndex` devices, the item variation store and
+      `FeatureVariations` are dropped, as before: the font is its own default.
+    GDEF's item variation store is never written (an instance has none); a ligature caret
+    (format 3) whose device table is dropped is written as a plain coordinate (format 1), as
+    fontTools' instancer writes it (OTS refuses format 3 without a device); feature parameters
+    are not written (none of the default features has any; `size` is never kept since it is not
+    in the list).
   - **Damage:** a `GSUB`, `GPOS` or `GDEF` the subset cannot read refuses the web font with
     `error.Malformed` (consistent with damaged `cmap`, `OS/2` and `post`); with `layout = false`
     or for PDF the same font subsets. Where the format leaves room, fontTools' answer decides:
@@ -375,7 +410,8 @@ everywhere after one that changes the length, counts that disagree, records past
 must be equal (or refuse where fontTools fails), and so must the closure of our subset.
 The run was repeated on the final code (a coverage and its array disagreeing, and records past
 their input, refused): closure and tables still equal everywhere, OTS accepting every file.
-Sizes of the tables written (ours / fontTools'), web fonts of the same text:
+Sizes of the tables written (ours / fontTools'), web fonts of the same text, before the packer
+shared equal subtables (first run of 2026-12-22):
 
 | Font | GSUB | GPOS | GDEF |
 |---|---|---|---|
@@ -387,9 +423,27 @@ Sizes of the tables written (ours / fontTools'), web fonts of the same text:
 | Noto Sans Arabic | 302 / 250 | 32 / 32 | 66 / 84 |
 | Noto Sans CJK face 0 | 1 716 / 976 | 2 414 / 2 306 | — |
 
-The dumps are equal line for line, so the sizes differ only in how the same data is encoded:
-ours is larger where fontTools shares equal subtables (Backlog); where ours is smaller (three
-GDEFs) the cause was not looked into.
+With the packer (fontTools' `otBase` sharing and order) and single substitution format 1, run
+2026-12-22 on the fixture, DejaVu Sans, Inter, Noto Sans Arabic and the ten variable fonts:
+ours / fontTools' subset / fontTools packing our own tables (`tools/oracle.py` loads our table
+and compiles it again):
+
+| Font | GSUB | GPOS | GDEF |
+|---|---|---|---|
+| fixture | 508 / 512 / 508 | 740 / 744 / 740 | 126 / 116 / 126 |
+| DejaVu Sans | 464 / 476 / 464 | 950 / 988 / 950 | 40 / 100 / 40 |
+| Inter (CFF) | 2 028 / 1 992 / 2 028 | 3 890 / 3 830 / 3 890 | 88 / 64 / 88 |
+| Noto Sans Arabic | 280 / 250 / 280 | 32 / 32 / 32 | 66 / 84 / 66 |
+| IBM Plex Sans Var Roman, default | 318 / 318 / 318 | 10 232 / 10 276 / 10 232 | 76 / 46 / 76 |
+| Ubuntu Sans, default | 1 448 / 1 448 / 1 448 | 7 274 / 8 056 / 7 274 | 164 / 174 / 164 |
+| Ubuntu Mono, default | 1 304 / 1 316 / 1 304 | 16 / 16 / 16 | 64 / 88 / 64 |
+
+Every table of every web font of the run (86 jobs) is the size fontTools writes for the same
+content, to the byte. What still differs from fontTools' own subset comes from the glyph ids:
+ours follow the set's order, fontTools' the source's, so its coverages and class ranges run
+longer or shorter (Inter's GSUB 1.8 % larger, DejaVu's 2.5 % smaller; Noto Sans Arabic's GSUB
+30 bytes larger). The variable fonts' GPOS of fontTools' subset is larger because the instancer
+leaves its pair subtables as the variable font had them, value formats included.
 Not checked: shaping with HarfBuzz (`hb-shape`/uharfbuzz not installed here; Backlog).
 
 Variable fonts (2026-12-22): `tools/make_var_fixture.py` draws `fixture_var.ttf` with fontTools'
@@ -410,8 +464,10 @@ outline drawn (a component placed by anchor points through its coordinates, whic
 pens cannot draw), advances and side bearings, the glyphs fontTools' subsetter keeps of the
 instance for the same request, `hhea`'s ascender, descender, gap and caret, and for web fonts
 `OS/2`'s classes and metrics and `post`'s angle and underline; the layout tables against
-fontTools' subset of the variable font with its `FeatureVariations` removed (ours drop them; the
-default instance does not serve: its instancer rebuilds the PairPos subtables), OTS on every web
+fontTools' subset of the variable font after its layout tables were set to the location as the
+instancer does (`tools/layout_dump.py` `layout_at`: `FeatureVariations` applied, GDEF's deltas
+merged into anchors, values and carets; the saved instance does not serve, its instancer
+rebuilds the PairPos subtables), OTS on every web
 font and its WOFF 2.0 and WOFF 1.0. Run 2026-12-22 on the fixture and the ten variable fonts of
 this machine (Ubuntu Sans, Ubuntu Sans Italic, Ubuntu, Ubuntu Italic: `wdth`, `wght`; Ubuntu
 Mono, Ubuntu Mono Italic, Ubuntu Sans Mono, Ubuntu Sans Mono Italic: `wght`; IBM Plex Sans Var
@@ -420,10 +476,30 @@ Roman and Italic: `wdth`, `wght`), 62 locations, 51 to 62 glyphs each: all 138 j
 outline, advance, side bearing, metric field and layout table, OTS accepting every web font.
 Where the source has `HVAR` its advances were compared with `gvar`'s phantom points (printed
 only): equal for every glyph of every real font at every location (the fixture's `HVAR` is
-wrong on purpose and is not read). Differences that stay, by design: IBM Plex Sans Var Roman at
-its narrowest width and at the point inside (`wdth` 90.55) keeps 85 glyphs where fontTools'
-instance keeps 86 (its `FeatureVariations` swap a glyph there; ours keep the default location's GSUB); `OS/2`'s
-`xAvgCharWidth` is not recomputed; `STAT` is not written. The run found two defects before it
+wrong on purpose and is not read). Differences that stay, by design: `OS/2`'s
+`xAvgCharWidth` is not recomputed; `STAT` is not written. (Until the layout tables were
+instanced, IBM Plex Sans Var Roman at its narrowest width and at `wdth` 90.55 kept 85 glyphs
+where fontTools' instance keeps 86: its `FeatureVariations` swap a glyph there. Since then the
+closure is fontTools' at every location, 86 glyphs there, and the GSUB, GPOS and GDEF dumps
+equal.)
+`tools/make_layout_var_fixture.py` builds `fixture_layout_var.ttf` with fontTools' feaLib and
+`addFeatureVariations` (axes `wght` and `wdth`; kerning pairs and a single positioning with
+variable values, mark, mark-to-mark and cursive attachment with variable anchors, a ligature;
+`rvrn` swapping `a` by two overlapping regions, and a record replacing `liga` by an empty
+feature at wide widths) and writes `layout_var_goldens.txt`: the closure and the three tables
+fontTools makes of it at nine locations (default, each axis's ends, both near a region's edge,
+between). `src/layout_test.zig` subsets the fixture at each and must write the same, line for
+line; `interop-fontsubset` also pins it at its six locations. Run 2026-12-22 (the
+oracle extended for the instancer's layout): all 169 jobs passed (the ten variable fonts at
+their 62 locations and the layout fixture at 6, for PDF and as web fonts; the static fonts;
+the fixtures), the closure equal to fontTools' instance's at every location, OTS accepting
+every web font and its WOFF 2.0 and WOFF 1.0.
+Features and scripts chosen by the caller: `interop-fontsubset` subsets the layout fixture with
+every feature (`*`) and with a caller's list (`locl kern mark mkmk ccmp init medi fina rlig`:
+no `liga`; scripts `latn.TRK`, `latn.dflt`, `arab`), and every static font named with the same
+list, and hands fontTools' subsetter the same `layout_features` and `layout_scripts`: run
+2026-12-22, closure and the three tables equal on the fixture, DejaVu Sans, Inter and Noto Sans
+Arabic. The run found two defects before it
 passed: a ligature caret whose variation device was dropped was written as format 3 with a null
 offset, which OTS refuses (now format 1, as fontTools' instancer writes it, and a unit test), and
 the oracle itself could not draw a component placed by anchor points.
@@ -468,7 +544,20 @@ damaged three ways (format, coverage order, a glyph past the font); a table of d
 and headers, one row each (class definitions, mark glyph sets, devices, value formats, classes past
 their counts, empty contexts and ligatures, extensions, required and listed features, lookups past
 the list) next to valid odd ones; the step budget and 64 nested lookups but not 65; a GSUB too
-large for 16-bit offsets written with Extension lookups.
+large for 16-bit offsets written with Extension lookups, equal coverages shared by two plain
+lookups and not across Extension subtables; a GSUB that fits 16-bit offsets only once its equal
+coverages are shared written plainly; GDEF's tables placed in fontTools' order; a single
+substitution with one delta in format 1, without in format 2. Instances
+(`fixture_layout_var.ttf`): the nine golden locations (closure, GSUB, GPOS, GDEF equal to
+fontTools' instancer and subsetter); a `FeatureVariations` record chosen where its conditions
+hold and not a hair below, the first that holds; an anchor and a value moved by their deltas.
+A damaged `FeatureVariations`, one row each, refused where fontTools reads it and only there;
+GDEF without its variation store; a ligature caret moved by its delta, refused past 16 bits;
+GDEF's equal tables shared, an empty GPOS's lists not; the coverage-last order; an offset past
+0x7fff written plainly.
+Features and scripts: the closure with the default list, all features, a list without `liga`,
+none, a script the font lacks; a web font with one script and one language, `dflt` keeping the
+default language (and only it), a script alone keeping all.
 Variable fonts (`src/var.zig`, `root.zig`): inferred deltas on hand-built contours (one point
 touched, two, none, equal coordinates, falling order, all touched); shared and private point
 numbers, every packed-delta run form, a store of one value per point, the work budget; point
@@ -488,7 +577,14 @@ damage only its GSUB, GPOS and GDEF; the variable fixture, half of its runs with
 `fvar`, `gvar`, `avar`, `cvar`, `MVAR` and `HVAR`, pinned at no axis, a named instance, values in,
 at and past each axis's ends, or an unknown axis that must be refused), subsets for PDF and as web fonts, as the font file, WOFF
 1.0 (read back: the font file) or WOFF 2.0 (read back: the same tables and outlines); a web font
-refused for its layout tables must subset for PDF and with `layout = false`.
+refused for its layout tables must subset for PDF and with `layout = false`. Since 2026-12-22 a
+sixth fixture, the variable layout one, a third of its layout damage in its
+`FeatureVariations`, a third in GDEF's item variation store; every web font with the default
+features, all, or a random list (an unknown tag among them) and all scripts or a random list of
+scripts and languages; with no feature kept the closure adds no glyph. Driver 2026-12-22:
+240,000 runs clean in 43 s (8 jobs), `FeatureVariations` damaged 6,686 times, the store 6,585,
+the instance's layout refused 2,186 times and kept 2,144; features chosen 67,389 times (none
+22,594), scripts 60,056.
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzDamagedSmith
 
@@ -558,6 +654,26 @@ check of a simple glyph (the first flag read past the end fails the same way); a
 component's coordinates (one-point contours, and placement reads the point numbers); a 0 `MVAR`
 delta written back.
 
+**Mutation 2026-12-22, layout packer and instances (delta: `src/layout.zig`'s `W` marks, `pack`,
+`Gather`, single substitution format 1, the coverage-last marks, the Extension retry and stubs,
+GDEF's packing, `device`, `moved`, `f2dot14`, `copyValue`, `writeAnchor`, the instanced caret,
+`featureVariations`, `gdefStore`, `choose`, `keepScripts`, `langNamed`; `root.zig`'s layout
+options; 64/72, 8 equivalent).** The first run left 28 alive. The tests they asked for: a
+damaged `FeatureVariations` (no table, a record without conditions, an axis past the font's, an
+unknown condition behind a failing one and before a holding one, a condition of format 2, the
+substitutions' version, a feature and a lookup index past their lists); GDEF without its
+variation store; a ligature caret moved by its delta at 1, 0.5, 0 and -1, refused past 16 bits;
+GDEF's equal class definitions written once and an empty GPOS's three equal lists kept apart;
+an alternate and a ligature substitution's coverage behind their other children; a 40 006-byte
+offset written plainly; the default language of a script named with a language dropped although
+its features stay. Equivalent: the writer's buffer, links and coverage marks not reset when a
+subtable is dropped (three: every writer returns false before its first write, and an error
+drops the whole table); duplicate link targets (every table is written where it is named and is
+at least 2 bytes); offset fields zeroed (they were written as zeros); the root interned (its
+children, the top tables, are named by it alone); a child placed before its parent (the order is
+a reverse post-order of an acyclic graph); an offset of exactly 0xffff (every table is of even
+length).
+
 ## What is deliberately not done
 
 - **Type 1, bitmap fonts:** no document writer needs them from here. (WOFF and WOFF 2.0 were
@@ -597,18 +713,20 @@ None.
 - ~~**Layout tables for the web font**~~ **Done 2026-12-22**: GSUB closure, GSUB, GPOS and GDEF
   subset as fontTools' subsetter with its default features (Design decisions, Anchoring). What
   is left of it:
-  - **Features and scripts chosen by the caller** (fontTools' `layout_features`,
-    `layout_scripts`; hb-subset's flags): `Options.layout_features` was left out, the default list
-    serves a web page. Effort S; oracle the same, with fontTools' options.
-  - **Variation data in layout tables at the instance's location**: an instance's layout tables
-    are the default location's (variation devices and `FeatureVariations` dropped, since
-    2026-12-22); fontTools' instancer applies `FeatureVariations` (IBM Plex Sans Var swaps one glyph
-    at narrow widths) and adds `VariationIndex` deltas to anchors and values. Effort M; oracle the
-    same run (`interop-fontsubset` compares the closure and notes the difference).
-  - **Equal subtables written once** (fontTools' packer shares every equal object: coverages,
-    class definitions, rule sets, anchors): the tree layout writes each where it is named, so
-    our GSUB was up to 2.6 times fontTools' (Inter, 5 162 B against 1 992 B; Anchoring) and
-    GPOS up to 1.2 times. Same glyphs and rules, only bytes. Effort M; oracle the same run.
+  - ~~**Features and scripts chosen by the caller**~~ **Done 2026-12-22**: `Options.layout_features`
+    and `Options.layout_scripts`, fontTools' `--layout-features` and `--layout-scripts` (Design
+    decisions, Anchoring). Left: fontTools' `+=`/`-=` forms (a list relative to the default);
+    the caller builds the list.
+  - ~~**Variation data in layout tables at the instance's location**~~ **Done 2026-12-22**:
+    `FeatureVariations` applied and GDEF's deltas added as fontTools' instancer does (Design
+    decisions, Anchoring). Left: partial instancing (an axis limited, not pinned) would keep the
+    variation data and needs the store rebased, with the gvar item above; a value record whose
+    format lacks the value its device varies loses the delta (fontTools widens the format).
+  - ~~**Equal subtables written once**~~ **Done 2026-12-22**: fontTools' packer (equal objects
+    shared, its order, Extension lookups when an offset overflows; Design decisions, Anchoring);
+    every table is the size fontTools writes for the same content. Left: on an overflow fontTools
+    splits the subtable or promotes only the lookup that overflows, ours moves every lookup behind
+    an Extension (or leaves GDEF out): a web page's subset is far from 64 KiB.
   - **A shaping check** (hb-shape or uharfbuzz over the source and the subset: the same glyphs
     and positions for the kept text): not installed here; the structural comparison with
     fontTools stands in for it. Effort S.

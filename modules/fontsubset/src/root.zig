@@ -75,6 +75,12 @@ pub const Axis = variation.Axis;
 pub const AxisValue = variation.AxisValue;
 /// A named instance of a variable font (`Font.namedInstance`).
 pub const NamedInstance = variation.NamedInstance;
+/// `Options.layout_features`.
+pub const LayoutFeatures = layout.Features;
+/// `Options.layout_scripts`.
+pub const LayoutScripts = layout.Scripts;
+/// A script of `LayoutScripts.only`.
+pub const LayoutScript = layout.ScriptChoice;
 
 /// What the font's OS/2 `fsType` allows.
 pub const Embedding = struct {
@@ -394,6 +400,17 @@ pub const Options = struct {
     /// font. False leaves the layout tables out. A subset for PDF never has
     /// them, whatever this says: it shows glyphs by id.
     layout: bool = true,
+    /// The features a web font's layout tables keep (fontTools'
+    /// `--layout-features`): `.default` is fontTools' default list (`kern`,
+    /// `liga`, `calt`, the Arabic and Indic forms, …), `.all` every feature
+    /// (`*`), `.only` the tags given. Their substitutions are the ones whose
+    /// glyphs the closure adds.
+    layout_features: LayoutFeatures = .default,
+    /// The scripts they keep (fontTools' `--layout-scripts`): `.all` (the
+    /// default), or `.only` those given, each with all its language systems
+    /// (`.{ .tag = "latn".* }`) or only those named (`.lang = "TRK ".*`,
+    /// `"dflt".*` for the script's default), as fontTools' `latn.TRK`.
+    layout_scripts: LayoutScripts = .all,
     /// A variable font's instance: each axis by its tag, in its own units
     /// (`.{ .tag = "wght".*, .value = 700 }`), as fontTools' instancer pins
     /// every axis. An axis not named keeps its default; a value outside the
@@ -402,8 +419,12 @@ pub const Options = struct {
     /// `cvt ` (with hinting) by `cvar`, `hhea`, `OS/2` and `post` by `MVAR`;
     /// `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR` and `STAT` are not
     /// written. A variable font with no axes named gives its default
-    /// instance. A web font's GSUB, GPOS and GDEF stay the default
-    /// location's (their variation data is dropped, as for any font).
+    /// instance. A web font's GSUB, GPOS and GDEF are the location's too, as
+    /// the instancer makes them: the first `FeatureVariations` record whose
+    /// conditions hold there puts its features in place (glyphs it
+    /// substitutes enter the closure), and GDEF's item variation deltas
+    /// are added, rounded, to the anchors, value records and ligature
+    /// carets they vary.
     axes: []const AxisValue = &.{},
 
     pub const Flavor = enum {
@@ -442,6 +463,12 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     const loc: ?variation.Location = if (font.variation) |v| try v.location(arena, opts.axes) else null;
     const web = opts.cmap or opts.flavor != .sfnt;
     var layout_in: layout.Tables = .{};
+    const layout_opts: layout.Options = .{
+        .hinting = opts.hinting,
+        .location = if (loc) |*l| l else null,
+        .features = opts.layout_features,
+        .scripts = opts.layout_scripts,
+    };
     if (web and opts.layout) {
         const dir = font.directory;
         layout_in = .{ .gsub = try dir.find("GSUB"), .gpos = try dir.find("GPOS"), .gdef = try dir.find("GDEF") };
@@ -450,7 +477,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
         defer reached.deinit(gpa);
         for (all.order.items) |gid| reached.set(gid);
-        try layout.closure(gpa, gsub, &reached);
+        try layout.closure(gpa, gsub, &reached, layout_opts);
         var it = reached.iterator(.{});
         while (it.next()) |gid| _ = try all.add(gpa, @intCast(gid));
     }
@@ -558,7 +585,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
             defer gpa.free(map);
             @memset(map, layout.none);
             for (order[0..layout_glyphs], 0..) |old, new| map[old] = @intCast(new);
-            layout_out = try layout.subset(gpa, layout_in, map, opts.hinting);
+            layout_out = try layout.subset(gpa, layout_in, map, layout_opts);
             for ([_]struct { *const [4]u8, ?[]u8 }{ .{ "GDEF", layout_out.gdef }, .{ "GPOS", layout_out.gpos }, .{ "GSUB", layout_out.gsub } }) |t|
                 if (t[1]) |b| try tables.append(gpa, .{ .name = t[0], .data = b });
         }

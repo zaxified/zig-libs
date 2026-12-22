@@ -670,7 +670,7 @@ test "the layout tables of subsets are fontTools' (closure, GSUB, GPOS, GDEF)" {
         var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
         defer reached.deinit(gpa);
         for (request) |g| reached.set(g);
-        try layout.closure(gpa, (try font.directory.find("GSUB")).?, &reached);
+        try layout.closure(gpa, (try font.directory.find("GSUB")).?, &reached, .{});
         var got_closure: std.ArrayList(u16) = .empty;
         defer got_closure.deinit(gpa);
         var it = reached.iterator(.{});
@@ -844,12 +844,12 @@ fn closeAndSubset(gpa: std.mem.Allocator, bytes: []const u8, which: enum { both,
     const gsub = (try font.directory.find("GSUB")).?;
     var all: std.DynamicBitSetUnmanaged = try .initFull(gpa, font.glyph_count);
     defer all.deinit(gpa);
-    if (which != .subset) try layout.closure(gpa, gsub, &all);
+    if (which != .subset) try layout.closure(gpa, gsub, &all, .{});
     if (which == .closure) return;
     const map = try gpa.alloc(u16, font.glyph_count);
     defer gpa.free(map);
     for (map, 0..) |*m, i| m.* = @intCast(i);
-    var out = try layout.subset(gpa, .{ .gsub = gsub, .gpos = (try font.directory.find("GPOS")).?, .gdef = (try font.directory.find("GDEF")).? }, map, true);
+    var out = try layout.subset(gpa, .{ .gsub = gsub, .gpos = (try font.directory.find("GPOS")).?, .gdef = (try font.directory.find("GDEF")).? }, map, .{});
     out.deinit(gpa);
 }
 
@@ -918,15 +918,15 @@ test "the step budget and the depth of nested lookups are limits" {
     const gsub = (try font.directory.find("GSUB")).?;
     var all: std.DynamicBitSetUnmanaged = try .initFull(gpa, font.glyph_count);
     defer all.deinit(gpa);
-    try testing.expectError(error.Malformed, layout.closureBudget(gpa, gsub, &all, 0));
-    try testing.expectError(error.Malformed, layout.closureBudget(gpa, gsub, &all, 10));
+    try testing.expectError(error.Malformed, layout.closureBudget(gpa, gsub, &all, .{}, 0));
+    try testing.expectError(error.Malformed, layout.closureBudget(gpa, gsub, &all, .{}, 10));
     const map = try gpa.alloc(u16, font.glyph_count);
     defer gpa.free(map);
     for (map, 0..) |*m, i| m.* = @intCast(i);
     const t: layout.Tables = .{ .gsub = gsub, .gpos = (try font.directory.find("GPOS")).? };
-    try testing.expectError(error.Malformed, layout.subsetBudget(gpa, t, map, true, 0));
-    try testing.expectError(error.Malformed, layout.subsetBudget(gpa, t, map, true, 50));
-    var out = try layout.subset(gpa, t, map, true);
+    try testing.expectError(error.Malformed, layout.subsetBudget(gpa, t, map, .{}, 0));
+    try testing.expectError(error.Malformed, layout.subsetBudget(gpa, t, map, .{}, 50));
+    var out = try layout.subset(gpa, t, map, .{});
     out.deinit(gpa);
 
     // contexts nested `depth` deep, each calling the next on glyph 1; the last
@@ -954,7 +954,7 @@ test "the step budget and the depth of nested lookups are limits" {
         var set: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, 3);
         defer set.deinit(gpa);
         set.set(1);
-        const r = layout.closure(gpa, table, &set);
+        const r = layout.closure(gpa, table, &set, .{});
         if (depth > layout.max_nesting) {
             try testing.expectError(error.Malformed, r);
         } else {
@@ -1028,7 +1028,8 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
         const kinds = try gpa.alloc(u16, n);
         defer gpa.free(kinds);
         @memset(kinds, 1);
-        // single substitution format 2 of glyphs 1..3000 to glyph + 3000 + lookup
+        // single substitution format 2 of glyphs 1..3000, reversed, to
+        // 6001 + lookup - glyph (no constant delta: format 2 again when written)
         for (0..n) |k| {
             var b: std.ArrayList(u8) = .empty;
             defer b.deinit(gpa);
@@ -1037,7 +1038,7 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
             wr(b.items, 0, 2);
             wr(b.items, 2, 6 + 2 * glyphs);
             wr(b.items, 4, glyphs);
-            for (0..glyphs) |g| wr(b.items, 6 + g * 2, @intCast(1 + g + glyphs + k));
+            for (0..glyphs) |g| wr(b.items, 6 + g * 2, @intCast(2 * glyphs + k - g));
             const cov = 6 + 2 * glyphs;
             wr(b.items, cov, 1);
             wr(b.items, cov + 2, glyphs);
@@ -1050,7 +1051,7 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
         const map = try gpa.alloc(u16, count);
         defer gpa.free(map);
         for (map, 0..) |*m, i| m.* = @intCast(i);
-        var out = try layout.subset(gpa, .{ .gsub = table }, map, true);
+        var out = try layout.subset(gpa, .{ .gsub = table }, map, .{});
         defer out.deinit(gpa);
         const got = out.gsub.?;
         const ll = rd(got, 8);
@@ -1060,19 +1061,116 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
             // two lookups fit plainly (the source's extensions unwrapped); twelve (6 KB each) do not
             try testing.expectEqual(@as(u16, if (n == 12) 7 else 1), kind);
         }
+        // every lookup's coverage is glyphs 1..3000: one table for both lookups
+        // written plainly, one per Extension subtable (fontTools shares nothing
+        // across Extension subtables, whose offsets may be far apart)
+        const first_cov = coverageAt(got, 0);
+        for (1..n) |i| {
+            if (n == 12) try testing.expect(coverageAt(got, i) != first_cov) else try testing.expectEqual(first_cov, coverageAt(got, i));
+        }
         // the written table subsets to itself, its closure the source's
-        var again = try layout.subset(gpa, .{ .gsub = got }, map, true);
+        var again = try layout.subset(gpa, .{ .gsub = got }, map, .{});
         defer again.deinit(gpa);
         try testing.expectEqualSlices(u8, got, again.gsub.?);
         for ([_][]const u8{ table, got }) |t| {
             var set: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, count);
             defer set.deinit(gpa);
             set.set(5);
-            try layout.closure(gpa, t, &set);
+            try layout.closure(gpa, t, &set, .{});
             try testing.expectEqual(1 + n, set.count());
-            for (0..n) |k| try testing.expect(set.isSet(5 + glyphs + k));
+            for (0..n) |k| try testing.expect(set.isSet(2 * glyphs + k - 4));
         }
     }
+}
+
+test "a single substitution whose glyphs all move by one delta is written in format 1, as fontTools" {
+    const gpa = testing.allocator;
+    // format 2 of glyphs 1..4: to 6..9 (delta 5), or to 9, 8, 7, 6 (none)
+    for ([_]struct { [4]u16, u16 }{ .{ .{ 6, 7, 8, 9 }, 1 }, .{ .{ 9, 8, 7, 6 }, 2 } }) |c| {
+        const single = try wordsAlloc(gpa, &.{ 2, 14, 4, c[0][0], c[0][1], c[0][2], c[0][3], 1, 4, 1, 2, 3, 4 });
+        defer gpa.free(single);
+        const table = try buildGsub(gpa, &.{1}, &.{single}, 1);
+        defer gpa.free(table);
+        var map: [10]u16 = undefined;
+        for (&map, 0..) |*m, g| m.* = @intCast(g);
+        var out = try layout.subset(gpa, .{ .gsub = table }, &map, .{});
+        defer out.deinit(gpa);
+        const got = out.gsub.?;
+        const st = subtableAt(got, 0, 0);
+        try testing.expectEqual(c[1], rd(got, st));
+        if (c[1] == 1) try testing.expectEqual(@as(u16, 5), rd(got, st + 4));
+        // the same glyphs reached from the written table
+        var set: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, 10);
+        defer set.deinit(gpa);
+        set.set(2);
+        try layout.closure(gpa, got, &set, .{});
+        try testing.expectEqual(2, set.count());
+        try testing.expect(set.isSet(c[0][1]));
+    }
+}
+
+/// Where subtable `k` of lookup `i` of a written GSUB or GPOS starts, an
+/// Extension subtable unwrapped.
+fn subtableAt(o: []const u8, i: usize, k: usize) usize {
+    const ll = rd(o, 8);
+    const lk = @as(usize, ll) + rd(o, ll + 2 + i * 2);
+    var st = lk + rd(o, lk + 6 + k * 2);
+    if (rd(o, lk) == 7 or rd(o, lk) == 9) st += std.mem.readInt(u32, o[st + 4 ..][0..4], .big);
+    return st;
+}
+
+/// Where the coverage of lookup `i`'s first subtable starts (a single
+/// substitution, or a context of coverages: its first).
+fn coverageAt(o: []const u8, i: usize) usize {
+    const st = subtableAt(o, i, 0);
+    return st + rd(o, st + @as(usize, if (rd(o, st) == 3) 6 else 2));
+}
+
+test "a table that fits 16-bit offsets only when its equal subtables are written once is written plainly" {
+    const gpa = testing.allocator;
+    const n = 12;
+    const glyphs = 3000;
+    // context format 3, each calling the next lookup at its one place, all on
+    // one coverage of every other glyph (6 KB): 72 KB written as a tree
+    var subs: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (subs.items) |b| gpa.free(b);
+        subs.deinit(gpa);
+    }
+    var words: std.ArrayList(u16) = .empty;
+    defer words.deinit(gpa);
+    for (0..n) |k| {
+        words.clearRetainingCapacity();
+        try words.appendSlice(gpa, &.{ 3, 1, 1, 12, 0, @intCast((k + 1) % n), 1, glyphs });
+        for (0..glyphs) |j| try words.append(gpa, @intCast(1 + 2 * j));
+        try subs.append(gpa, try wordsAlloc(gpa, words.items));
+    }
+    const kinds: [n]u16 = @splat(5);
+    const table = try buildGsub(gpa, &kinds, subs.items, n);
+    defer gpa.free(table);
+    try testing.expect(table.len > 0x10000);
+    const count = 2 * glyphs + 1;
+    const map = try gpa.alloc(u16, count);
+    defer gpa.free(map);
+    for (map, 0..) |*m, i| m.* = @intCast(i);
+    var out = try layout.subset(gpa, .{ .gsub = table }, map, .{});
+    defer out.deinit(gpa);
+    const got = out.gsub.?;
+    try testing.expect(got.len < 0x10000);
+    const ll = rd(got, 8);
+    try testing.expectEqual(n, rd(got, ll));
+    const cov = coverageAt(got, 0);
+    try testing.expectEqual(@as(u16, glyphs), rd(got, cov + 2));
+    for (0..n) |i| {
+        const st = subtableAt(got, i, 0);
+        try testing.expectEqual(@as(u16, 5), rd(got, ll + rd(got, ll + 2 + i * 2))); // not behind an Extension
+        try testing.expectEqual(cov, coverageAt(got, i));
+        try testing.expectEqual(@as(u16, @intCast((i + 1) % n)), rd(got, st + 10)); // its own lookup record
+    }
+    // the written table subsets to itself
+    var again = try layout.subset(gpa, .{ .gsub = got }, map, .{});
+    defer again.deinit(gpa);
+    try testing.expectEqualSlices(u8, got, again.gsub.?);
 }
 
 fn numbers(gpa: std.mem.Allocator, text: []const u8) ![]u16 {
@@ -1149,14 +1247,14 @@ test "synthetic GSUBs close as fontTools closes them, and so do their subsets" {
             m.* = if (kept) next else layout.none;
             next += @intFromBool(kept);
         }
-        const result = layout.closure(gpa, table, &set);
+        const result = layout.closure(gpa, table, &set, .{});
         const expected = want orelse {
             // fontTools refuses it; so do the closure and the subset
             testing.expectError(error.Malformed, result) catch |e| {
                 std.debug.print("synthetic {s}: closure not refused\n", .{name});
                 return e;
             };
-            testing.expectError(error.Malformed, layout.subset(gpa, .{ .gsub = table }, map, true)) catch |e| {
+            testing.expectError(error.Malformed, layout.subset(gpa, .{ .gsub = table }, map, .{})) catch |e| {
                 std.debug.print("synthetic {s}: subset not refused\n", .{name});
                 return e;
             };
@@ -1171,12 +1269,12 @@ test "synthetic GSUBs close as fontTools closes them, and so do their subsets" {
             std.debug.print("synthetic {s}: closure differs from fontTools'\n", .{name});
             return e;
         };
-        var out = try layout.subset(gpa, .{ .gsub = table }, map, true);
+        var out = try layout.subset(gpa, .{ .gsub = table }, map, .{});
         defer out.deinit(gpa);
         var again: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, next);
         defer again.deinit(gpa);
         for (start) |g| if (map[g] != layout.none) again.set(map[g]);
-        if (out.gsub) |o| try layout.closure(gpa, o, &again);
+        if (out.gsub) |o| try layout.closure(gpa, o, &again, .{});
         var want_again: usize = 0;
         for (expected) |g| if (map[g] != layout.none) {
             want_again += 1;
@@ -1302,9 +1400,10 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
         .{ .what = "chained context format 3 of no input, lookahead read as its coverage", .table = .gsub, .kind = 6, .words = &.{ 3, 0, 0, 10, 30, 1, 1, 1, 30, 30, 30, 30, 30, 30, 0, 1, 1, 5 }, .drop = 5 },
         // a ligature caret list of glyph 1, one format 3 caret at 300: with a
         // variation index it is written as format 1, with a device kept as
-        // format 3 and its device behind it
-        .{ .what = "GDEF caret of a variation index becomes format 1", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 22, 1, 6, 1, 4, 3, 300, 6, 0, 0, 0x8000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 14 }, .{ 18, 1 }, .{ 20, 4 }, .{ 22, 1 }, .{ 24, 300 }, .{ 26, 1 }, .{ 28, 1 }, .{ 30, 1 } } } },
-        .{ .what = "GDEF caret with a device stays format 3", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 24, 1, 6, 1, 4, 3, 300, 6, 12, 12, 1, 0x4000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 12, 24 }, .{ 22, 3 }, .{ 24, 300 }, .{ 26, 6 }, .{ 28, 12 }, .{ 30, 12 }, .{ 32, 1 }, .{ 34, 0x4000 }, .{ 38, 1 } } } },
+        // format 3 and its device behind it; laid out as fontTools lays them
+        // (the list, its coverage, the glyph's carets, the caret)
+        .{ .what = "GDEF caret of a variation index becomes format 1", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 22, 1, 6, 1, 4, 3, 300, 6, 0, 0, 0x8000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 6 }, .{ 14, 1 }, .{ 16, 12 }, .{ 18, 1 }, .{ 20, 1 }, .{ 22, 1 }, .{ 24, 1 }, .{ 26, 4 }, .{ 28, 1 }, .{ 30, 300 } } } },
+        .{ .what = "GDEF caret with a device stays format 3", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 24, 1, 6, 1, 4, 3, 300, 6, 12, 12, 1, 0x4000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 6 }, .{ 16, 12 }, .{ 22, 1 }, .{ 24, 1 }, .{ 26, 4 }, .{ 28, 3 }, .{ 30, 300 }, .{ 32, 6 }, .{ 34, 12 }, .{ 36, 12 }, .{ 38, 1 }, .{ 40, 0x4000 } } } },
         .{ .what = "GDEF of glyph classes only", .table = .gdef, .words = &.{ 1, 0, 12, 0, 0, 0, 1, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 0, 1 }, .{ 2, 0 }, .{ 4, 12 }, .{ 6, 0 }, .{ 8, 0 }, .{ 10, 0 }, .{ 12, 1 } } } },
     };
     for (rows) |row| {
@@ -1335,8 +1434,8 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
         var all: std.DynamicBitSetUnmanaged = try .initFull(gpa, glyphs);
         defer all.deinit(gpa);
         if (row.drop) |g| all.unset(g);
-        const closed = if (row.table == .gsub) layout.closure(gpa, table, &all) else {};
-        const result = layout.subset(gpa, t, &map, true);
+        const closed = if (row.table == .gsub) layout.closure(gpa, table, &all, .{}) else {};
+        const result = layout.subset(gpa, t, &map, .{});
         if (row.ok) {
             closed catch |e| {
                 std.debug.print("row \"{s}\": closure gives {t}\n", .{ row.what, e });
@@ -1387,4 +1486,414 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
             return e;
         };
     }
+}
+
+const var_fixture = @embedFile("testdata/fixture_layout_var.ttf");
+const var_goldens = @embedFile("testdata/layout_var_goldens.txt");
+
+fn parseAxes(gpa: std.mem.Allocator, line: []const u8) ![]fs.AxisValue {
+    var list: std.ArrayList(fs.AxisValue) = .empty;
+    errdefer list.deinit(gpa);
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    while (it.next()) |kv| {
+        const eq = std.mem.findScalar(u8, kv, '=').?;
+        try list.append(gpa, .{ .tag = kv[0..4].*, .value = try std.fmt.parseFloat(f64, kv[eq + 1 ..]) });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+test "the layout tables of instances are fontTools' instancer's (FeatureVariations, variation deltas)" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(var_fixture, 0);
+    var cases = std.mem.splitSequence(u8, var_goldens, "case ");
+    _ = cases.next();
+    var n: usize = 0;
+    while (cases.next()) |case| : (n += 1) {
+        var lines = std.mem.splitScalar(u8, case, '\n');
+        const name = lines.next().?;
+        const axes = try parseAxes(gpa, lines.next().?["location".len..]);
+        defer gpa.free(axes);
+        const request = try parseIds(gpa, lines.next().?["request ".len..]);
+        defer gpa.free(request);
+        const want_closure = try parseIds(gpa, lines.next().?["closure ".len..]);
+        defer gpa.free(want_closure);
+        const want = lines.rest()[0..std.mem.find(u8, lines.rest(), "end\n").?];
+
+        var set: fs.GlyphSet = try .init(gpa);
+        defer set.deinit(gpa);
+        for (request) |g| _ = try set.add(gpa, g);
+        const out = try fs.subset(gpa, &font, &set, .{ .cmap = true, .axes = axes });
+        defer gpa.free(out);
+        const order = try subsetOrder(gpa, request, want_closure);
+        defer gpa.free(order);
+        const out_font: fs.Font = try .parse(out, 0);
+        testing.expectEqual(order.len, out_font.glyph_count) catch |e| {
+            std.debug.print("case {s}: closure differs\n", .{name});
+            return e;
+        };
+        const got = try dumpSubset(gpa, out, order);
+        defer gpa.free(got);
+        testing.expectEqualStrings(want, got) catch |e| {
+            std.debug.print("case {s}: layout tables differ\n", .{name});
+            return e;
+        };
+
+        // the instance is a static font: a subset of all of it is itself
+        var all: fs.GlyphSet = try .init(gpa);
+        defer all.deinit(gpa);
+        for (0..out_font.glyph_count) |g| _ = try all.add(gpa, @intCast(g));
+        const again = try fs.subset(gpa, &out_font, &all, .{ .cmap = true });
+        defer gpa.free(again);
+        try testing.expectEqualSlices(u8, out, again);
+    }
+    try testing.expectEqual(9, n);
+}
+
+/// The fixture's GSUB closed from `a` (id 4) at normalized `coords`
+/// (wght, wdth): whether `a.alt` (5) and `a.alt2` (6) are reached.
+fn varClosure(coords: []const f64) ![2]bool {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(var_fixture, 0);
+    var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
+    defer reached.deinit(gpa);
+    reached.set(4);
+    const loc: @import("var.zig").Location = .{ .coords = coords, .order = &.{ 0, 1 }, .user = &.{ 0, 0 } };
+    try layout.closure(gpa, (try font.directory.find("GSUB")).?, &reached, .{ .location = &loc });
+    return .{ reached.isSet(5), reached.isSet(6) };
+}
+
+test "a FeatureVariations record is chosen where its conditions hold, the first that holds" {
+    // record 0: wght 0.6..1 and wdth -1..-0.5 (a → a.alt2, after a → a.alt);
+    // record 1: wght 0.5..1 (a → a.alt)
+    try testing.expectEqual([2]bool{ false, false }, try varClosure(&.{ 0, 0 }));
+    try testing.expectEqual([2]bool{ false, false }, try varClosure(&.{ 0.49993896484375, 0 }));
+    try testing.expectEqual([2]bool{ true, false }, try varClosure(&.{ 0.5, 0 }));
+    try testing.expectEqual([2]bool{ true, false }, try varClosure(&.{ 1, 0 }));
+    try testing.expectEqual([2]bool{ true, false }, try varClosure(&.{ 0.6, -0.4 }));
+    try testing.expectEqual([2]bool{ true, true }, try varClosure(&.{ 0.6, -0.5 }));
+    try testing.expectEqual([2]bool{ false, false }, try varClosure(&.{ 0.4, -1 }));
+}
+
+test "an anchor and a value with a variation index move by the delta at the instance" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(var_fixture, 0);
+    var set: fs.GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    for ([_]u16{ 0, 10 }) |g| _ = try set.add(gpa, g);
+    // the mark's anchor: x 150 at the default, +20 at wght 900
+    for ([_]struct { f64, []const u8 }{ .{ 400, "m 10=0(150,500)" }, .{ 900, "m 10=0(170,500)" }, .{ 100, "m 10=0(" } }) |c| {
+        const out = try fs.subset(gpa, &font, &set, .{ .cmap = true, .axes = &.{.{ .tag = "wght".*, .value = c[0] }} });
+        defer gpa.free(out);
+        const got = try dumpSubset(gpa, out, &.{ 0, 10 });
+        defer gpa.free(got);
+        testing.expect(std.mem.find(u8, got, c[1]) != null) catch |e| {
+            std.debug.print("wght {d}: no {s} in\n{s}\n", .{ c[0], c[1], got });
+            return e;
+        };
+        // no variation index is written: the instance has no variation store
+        const f: fs.Font = try .parse(out, 0);
+        const gdef = (try f.directory.find("GDEF")) orelse continue;
+        try testing.expect(rd(gdef, 2) < 3);
+    }
+}
+
+test "the features and scripts kept are the caller's" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(fixture, 0);
+    const gsub = (try font.directory.find("GSUB")).?;
+    const Want = struct { opts: layout.Options, f_i: bool, ffi: bool };
+    for ([_]Want{
+        .{ .opts = .{}, .f_i = true, .ffi = true },
+        .{ .opts = .{ .features = .all }, .f_i = true, .ffi = true },
+        .{ .opts = .{ .features = .{ .only = &.{ "locl".*, "kern".* } } }, .f_i = false, .ffi = false },
+        .{ .opts = .{ .features = .{ .only = &.{} } }, .f_i = false, .ffi = false },
+        .{ .opts = .{ .scripts = .{ .only = &.{.{ .tag = "cyrl".* }} } }, .f_i = false, .ffi = false },
+    }) |w| {
+        var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
+        defer reached.deinit(gpa);
+        for ([_]u16{ 0, 10, 11, 15 }) |g| reached.set(g);
+        try layout.closure(gpa, gsub, &reached, w.opts);
+        try testing.expectEqual(w.f_i, reached.isSet(16));
+        try testing.expectEqual(w.ffi, reached.isSet(18));
+    }
+
+    // the web font: liga left out, and one script with one language
+    var set = try fiSet(gpa, &font);
+    defer set.deinit(gpa);
+    const out = try fs.subset(gpa, &font, &set, .{
+        .cmap = true,
+        .layout_features = .{ .only = &.{ "locl".*, "kern".*, "mark".* } },
+        .layout_scripts = .{ .only = &.{.{ .tag = "latn".*, .lang = "TRK ".* }} },
+    });
+    defer gpa.free(out);
+    const old = try gpa.alloc(u16, font.glyph_count);
+    defer gpa.free(old);
+    for (old, 0..) |*o, i| o.* = @intCast(i);
+    const got = try dumpSubset(gpa, out, old[0..(try fs.Font.parse(out, 0)).glyph_count]);
+    defer gpa.free(got);
+    for ([_][]const u8{ "F liga", "S DFLT", "S arab", "S grek", "L ROM ", "D - " }) |gone|
+        testing.expect(std.mem.find(u8, got, gone) == null) catch |e| {
+            std.debug.print("{s} kept:\n{s}\n", .{ gone, got });
+            return e;
+        };
+    for ([_][]const u8{ "S latn", "L TRK ", "F locl" }) |kept| try testing.expect(std.mem.find(u8, got, kept) != null);
+
+    // the script's default language goes unless `dflt` is named, also when
+    // its features stay
+    const turkish = try fs.subset(gpa, &font, &set, .{ .cmap = true, .layout_scripts = .{ .only = &.{.{ .tag = "latn".*, .lang = "TRK ".* }} } });
+    defer gpa.free(turkish);
+    const t_dump = try dumpSubset(gpa, turkish, old[0..(try fs.Font.parse(turkish, 0)).glyph_count]);
+    defer gpa.free(t_dump);
+    try testing.expect(std.mem.find(u8, t_dump, "D - ") == null);
+    try testing.expect(std.mem.find(u8, t_dump, "L TRK ") != null);
+
+    // `dflt` keeps the script's default language system, and naming the
+    // script alone keeps all of them
+    for ([_]struct { layout.ScriptChoice, bool, bool }{
+        .{ .{ .tag = "latn".*, .lang = "dflt".* }, true, false },
+        .{ .{ .tag = "latn".* }, true, true },
+    }) |c| {
+        const o = try fs.subset(gpa, &font, &set, .{ .cmap = true, .layout_scripts = .{ .only = &.{c[0]} } });
+        defer gpa.free(o);
+        const d = try dumpSubset(gpa, o, old[0..(try fs.Font.parse(o, 0)).glyph_count]);
+        defer gpa.free(d);
+        try testing.expectEqual(c[1], std.mem.find(u8, d, "D - ") != null);
+        try testing.expectEqual(c[2], std.mem.find(u8, d, "L TRK ") != null);
+    }
+}
+
+fn rd32(b: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, b[off..][0..4], .big);
+}
+
+fn wr32(b: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, b[off..][0..4], v, .big);
+}
+
+/// The variable layout fixture's GSUB, to damage: where its
+/// `FeatureVariations` records lie.
+const VarGsub = struct {
+    t: []u8,
+
+    fn fv(g: VarGsub) usize {
+        return rd32(g.t, 10);
+    }
+
+    /// The record whose condition set has `count` conditions, the first on
+    /// `axis` (any when null).
+    fn record(g: VarGsub, count: u16, axis: ?u16) usize {
+        for (0..rd32(g.t, g.fv() + 4)) |i| {
+            const rec = g.fv() + 8 + i * 8;
+            const set = g.fv() + rd32(g.t, rec);
+            if (rd(g.t, set) == count and (axis == null or rd(g.t, set + rd32(g.t, set + 2) + 2) == axis.?)) return rec;
+        }
+        unreachable;
+    }
+
+    fn condition(g: VarGsub, rec: usize, k: usize) usize {
+        const set = g.fv() + rd32(g.t, rec);
+        return set + rd32(g.t, set + 2 + k * 4);
+    }
+
+    fn subst(g: VarGsub, rec: usize) usize {
+        return g.fv() + rd32(g.t, rec + 4);
+    }
+};
+
+/// `varClosure` of a damaged GSUB.
+fn varClosureOf(gsub: []const u8, coords: []const f64) ![2]bool {
+    const gpa = testing.allocator;
+    var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, 15);
+    defer reached.deinit(gpa);
+    reached.set(4);
+    const loc: @import("var.zig").Location = .{ .coords = coords, .order = &.{ 0, 1 }, .user = &.{ 0, 0 } };
+    try layout.closure(gpa, gsub, &reached, .{ .location = &loc });
+    return .{ reached.isSet(5), reached.isSet(6) };
+}
+
+test "a damaged FeatureVariations is refused where fontTools reads it, and only there" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(var_fixture, 0);
+    const source = (try font.directory.find("GSUB")).?;
+    const Damage = enum { no_table, no_condition_set, axis_past, second_condition_unknown, condition_format_2, subst_version, feature_index_past, lookup_index_past };
+    for (std.enums.values(Damage)) |damage| {
+        const t = try gpa.dupe(u8, source);
+        defer gpa.free(t);
+        const g: VarGsub = .{ .t = t };
+        const r0 = g.record(2, null); // wght 0.6..1 and wdth -1..-0.5
+        const r1 = g.record(1, 0); // wght 0.5..1
+        switch (damage) {
+            // no FeatureVariations: the default's glyphs everywhere
+            .no_table => {
+                wr32(t, 10, 0);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 1, -1 }));
+            },
+            // a record without conditions always holds
+            .no_condition_set => {
+                wr32(t, r1, 0);
+                try testing.expectEqual([2]bool{ true, false }, try varClosureOf(t, &.{ 0, 0 }));
+            },
+            .axis_past => {
+                wr(t, g.condition(r1, 0) + 2, 7);
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 0, 0 }));
+            },
+            // read only once the first condition holds
+            .second_condition_unknown => {
+                wr(t, g.condition(r0, 1), 9);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 0, 0 }));
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, -1 }));
+            },
+            // a condition fontTools does not evaluate never holds
+            .condition_format_2 => {
+                wr(t, g.condition(r1, 0), 2);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 1, 0 }));
+            },
+            // the chosen record's substitutions are read whole; the others not
+            .subst_version => {
+                wr32(t, g.subst(r1), 0x00010001);
+                try testing.expectEqual([2]bool{ false, false }, try varClosureOf(t, &.{ 0, 0 }));
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, 0 }));
+            },
+            .feature_index_past => {
+                wr(t, g.subst(r1) + 6, 99);
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, 0 }));
+            },
+            .lookup_index_past => {
+                const s = g.subst(r1);
+                const alt = s + rd32(t, s + 8);
+                try testing.expect(rd(t, alt + 2) > 0);
+                wr(t, alt + 4, 99);
+                try testing.expectError(error.Malformed, varClosureOf(t, &.{ 1, 0 }));
+            },
+        }
+    }
+}
+
+test "a GDEF without a variation store leaves the instance's anchors at the default" {
+    const gpa = testing.allocator;
+    const bytes = try gpa.dupe(u8, var_fixture);
+    defer gpa.free(bytes);
+    const font: fs.Font = try .parse(bytes, 0);
+    const gdef = (try font.directory.find("GDEF")).?;
+    const at_ = @intFromPtr(gdef.ptr) - @intFromPtr(bytes.ptr);
+    try testing.expect(rd(gdef, 2) >= 3 and rd32(gdef, 14) != 0);
+    wr32(bytes, at_ + 14, 0);
+    const damaged: fs.Font = try .parse(bytes, 0);
+    var set: fs.GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    for ([_]u16{ 0, 10 }) |g| _ = try set.add(gpa, g);
+    const out = try fs.subset(gpa, &damaged, &set, .{ .cmap = true, .axes = &.{.{ .tag = "wght".*, .value = 900 }} });
+    defer gpa.free(out);
+    const got = try dumpSubset(gpa, out, &.{ 0, 10 });
+    defer gpa.free(got);
+    try testing.expect(std.mem.find(u8, got, "m 10=0(150,500)") != null);
+}
+
+test "a ligature caret moves by its variation delta; past 16 bits it is refused" {
+    const gpa = testing.allocator;
+    // GDEF 1.3: a caret list (glyph 1, one caret of format 3 with a
+    // variation index) and an item variation store of one axis, one region
+    // peaking at 1, one delta of 20
+    for ([_]struct { u16, f64, ?u16 }{ .{ 300, 1, 320 }, .{ 300, 0.5, 310 }, .{ 300, 0, 300 }, .{ 32760, 1, null }, .{ 0xff9c, -1, 0xff9c } }) |c| {
+        const words = [_]u16{
+            1, 3, 0, 0, 18, 0, 0, 0, 46, // header
+            22, 1, 6, // caret list
+            1, 4, // ligature glyph
+            3, c[0], 6, // caret
+            0, 0, 0x8000, // variation index 0/0
+            1, 1, 1, // coverage
+            1, 0, 12, 1, 0, 22, // item variation store
+            1, 1, 0, 0x4000, 0x4000, // regions
+            1, 0, 1, 0, 20 << 8, // item variation data: one int8 delta
+        };
+        const gdef = try wordsAlloc(gpa, &words);
+        defer gpa.free(gdef);
+        const loc: @import("var.zig").Location = .{ .coords = &.{c[1]}, .order = &.{0}, .user = &.{0} };
+        var map = [_]u16{ 0, 1 };
+        const result = layout.subset(gpa, .{ .gdef = gdef }, &map, .{ .location = &loc });
+        const want = c[2] orelse {
+            try testing.expectError(error.Malformed, result);
+            continue;
+        };
+        var out = try result;
+        defer out.deinit(gpa);
+        const o = out.gdef.?;
+        try testing.expectEqual(@as(u16, 0), rd(o, 2)); // no store: version 1.0
+        const lcl: usize = rd(o, 8);
+        const lg = lcl + rd(o, lcl + 4);
+        const cv = lg + rd(o, lg + 2);
+        try testing.expectEqual(@as(u16, 1), rd(o, cv));
+        try testing.expectEqual(want, rd(o, cv + 2));
+    }
+}
+
+test "GDEF's equal tables are written once; GSUB's and GPOS's lists never are" {
+    const gpa = testing.allocator;
+    // GDEF 1.0 whose glyph classes and mark attachment classes are the same table
+    const gdef = try wordsAlloc(gpa, &.{ 1, 0, 12, 0, 0, 20, 1, 1, 1, 1, 1, 1, 1, 1 });
+    defer gpa.free(gdef);
+    var map = [_]u16{ 0, 1 };
+    var out = try layout.subset(gpa, .{ .gdef = gdef }, &map, .{});
+    defer out.deinit(gpa);
+    const o = out.gdef.?;
+    try testing.expectEqual(@as(u16, 12), rd(o, 4));
+    try testing.expectEqual(@as(u16, 12), rd(o, 10));
+    try testing.expectEqual(@as(usize, 20), o.len);
+
+    // a GPOS left empty: its three lists are equal ("no records") and stay
+    // three tables, as fontTools' `DontShare` writes them
+    const single = try wordsAlloc(gpa, &.{ 1, 8, 4, 100, 1, 1, 5 });
+    defer gpa.free(single);
+    const gpos = try buildTable(gpa, 9, &.{1}, &.{single}, 1);
+    defer gpa.free(gpos);
+    var map6 = [_]u16{ 0, 1, 2, 3, 4, layout.none };
+    var empty = try layout.subset(gpa, .{ .gpos = gpos }, &map6, .{});
+    defer empty.deinit(gpa);
+    const e = empty.gpos.?;
+    try testing.expect(rd(e, 4) != rd(e, 6) and rd(e, 6) != rd(e, 8) and rd(e, 4) != rd(e, 8));
+}
+
+test "an alternate or ligature substitution's coverage goes behind its other children, as fontTools" {
+    const gpa = testing.allocator;
+    const lig = try wordsAlloc(gpa, &.{ 1, 18, 1, 8, 1, 4, 3, 2, 2, 1, 1, 1 });
+    defer gpa.free(lig);
+    // coverages of different glyphs: neither is shared with the other
+    const alt = try wordsAlloc(gpa, &.{ 1, 12, 1, 8, 1, 4, 1, 1, 2 });
+    defer gpa.free(alt);
+    const table = try buildGsub(gpa, &.{ 4, 3 }, &.{ lig, alt }, 2);
+    defer gpa.free(table);
+    var map = [_]u16{ 0, 1, 2, 3, 4, 5 };
+    var out = try layout.subset(gpa, .{ .gsub = table }, &map, .{});
+    defer out.deinit(gpa);
+    const o = out.gsub.?;
+    for (0..2) |i| {
+        const st = subtableAt(o, i, 0);
+        try testing.expect(rd(o, st + 2) > rd(o, st + 6));
+    }
+}
+
+test "an offset past 0x7fff and within 16 bits is written plainly" {
+    const gpa = testing.allocator;
+    const glyphs = 20000;
+    // single substitution format 2 of glyphs 1..20000, reversed: its
+    // coverage 40 006 bytes behind it
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    try b.resize(gpa, (3 + glyphs + 5) * 2);
+    for ([_]u16{ 2, 6 + 2 * glyphs, glyphs }, 0..) |v, i| wr(b.items, i * 2, v);
+    for (0..glyphs) |g| wr(b.items, 6 + g * 2, @intCast(2 * glyphs - g));
+    const cov = 6 + 2 * glyphs;
+    for ([_]u16{ 2, 1, 1, glyphs, 0 }, 0..) |v, i| wr(b.items, cov + i * 2, v);
+    const table = try buildGsub(gpa, &.{1}, &.{b.items}, 1);
+    defer gpa.free(table);
+    const map = try gpa.alloc(u16, 2 * glyphs + 1);
+    defer gpa.free(map);
+    for (map, 0..) |*m, i| m.* = @intCast(i);
+    var out = try layout.subset(gpa, .{ .gsub = table }, map, .{});
+    defer out.deinit(gpa);
+    const o = out.gsub.?;
+    const ll = rd(o, 8);
+    try testing.expectEqual(@as(u16, 1), rd(o, ll + rd(o, ll + 2)));
+    const st = subtableAt(o, 0, 0);
+    try testing.expectEqual(@as(u16, 6 + 2 * glyphs), rd(o, st + 2));
 }

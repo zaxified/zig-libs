@@ -21,6 +21,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Bits = std.DynamicBitSetUnmanaged;
+const variation = @import("var.zig");
 
 pub const Error = error{ Malformed, OutOfMemory };
 const WriteError = Error || error{Overflow};
@@ -40,6 +41,39 @@ pub const default_features = [_]*const [4]u8{
     "haln", "dist",
 };
 
+/// What a closure and a subset keep, and where.
+pub const Options = struct {
+    /// Pixel-size device tables and anchor points (fontTools' `hinting`).
+    hinting: bool = true,
+    /// A variable font's instance: `FeatureVariations` applied there and the
+    /// GDEF item variation store's deltas added to anchors, value records and
+    /// ligature carets, as fontTools' instancer does with every axis pinned.
+    /// Null for a static font: variation data is dropped.
+    location: ?*const variation.Location = null,
+    features: Features = .default,
+    scripts: Scripts = .all,
+};
+
+/// The features kept (fontTools' `layout_features`).
+pub const Features = union(enum) {
+    /// `default_features`, fontTools' default list.
+    default,
+    /// Every feature of the font (fontTools' `*`).
+    all,
+    /// These tags.
+    only: []const [4]u8,
+};
+
+/// A script kept (fontTools' `layout_scripts`, `latn` or `latn.TRK`): all its
+/// language systems (`lang` null), or those named, `dflt` for its default.
+pub const ScriptChoice = struct { tag: [4]u8, lang: ?[4]u8 = null };
+
+pub const Scripts = union(enum) {
+    /// Every script (fontTools' default, `*`).
+    all,
+    only: []const ScriptChoice,
+};
+
 /// Steps (coverage entries, class ranges, rules, records) one closure or one
 /// subset may take; a real font's subset takes far fewer.
 pub const budget_steps: usize = 1 << 26;
@@ -57,6 +91,12 @@ fn at(comptime T: type, d: []const u8, off: usize) Error!T {
 fn from(d: []const u8, off: usize) Error![]const u8 {
     if (off > d.len) return error.Malformed;
     return d[off..];
+}
+
+/// A table a 32-bit offset that may not be null points to.
+fn from32(d: []const u8, off: u32) Error![]const u8 {
+    if (off == 0) return error.Malformed;
+    return from(d, off);
 }
 
 fn bytes(d: []const u8, off: usize, len: usize) Error![]const u8 {
@@ -92,7 +132,11 @@ const Cx = struct {
     /// How many glyphs `map` keeps.
     kept_count: usize = 0,
     budget: usize = budget_steps,
-    hinting: bool = true,
+    opts: Options = .{},
+    /// GDEF's item variation store, read for an instance.
+    store: ?variation.Ivs = null,
+    /// One factor per axis, for the store's deltas.
+    scratch: []f64 = &.{},
     /// Lookup of the source → the index written, `none` when dropped.
     lookups: []const u16 = &.{},
     /// The lookups the kept rules call, as written, gathered when set.
@@ -297,11 +341,26 @@ const ClassDef = struct {
     }
 };
 
-/// A device table's bytes, or null when it is not kept: a variation index
-/// (no variation store is kept) or, without hinting, a pixel-size table.
-fn device(d: []const u8, hinting: bool) Error!?[]const u8 {
+/// What becomes of a device table.
+const Device = union(enum) {
+    /// Not written: a variation index with no store to read (a static font),
+    /// or, without hinting, a pixel-size table.
+    none,
+    /// A pixel-size table, written as it is.
+    keep: []const u8,
+    /// A variation index, its delta at the instance's location, rounded:
+    /// added to the value it varies, the table not written (fontTools'
+    /// `MutatorMerger`).
+    delta: i64,
+};
+
+fn device(cx: *Cx, d: []const u8, hinting: bool) Error!Device {
     const format = try at(u16, d, 4);
-    if (format == 0x8000) return null;
+    if (format == 0x8000) {
+        const store = cx.store orelse return .none;
+        const v = store.delta(try at(u16, d, 0), try at(u16, d, 2), cx.opts.location.?, cx.scratch) catch return error.Malformed;
+        return .{ .delta = variation.roundInt(v) catch return error.Malformed };
+    }
     if (format < 1 or format > 3) return error.Malformed;
     const first = try at(u16, d, 0);
     const last = try at(u16, d, 2);
@@ -309,7 +368,19 @@ fn device(d: []const u8, hinting: bool) Error!?[]const u8 {
     const bits = @as(usize, 1) << @intCast(format); // 2, 4 or 8 a size
     const len = 6 + ((@as(usize, last) - first + 1) * bits + 15) / 16 * 2;
     const all = try bytes(d, 0, len);
-    return if (hinting) all else null;
+    return if (hinting) .{ .keep = all } else .none;
+}
+
+/// A 16-bit signed coordinate or value moved by `delta`; one that leaves the
+/// field's range is refused (fontTools fails to write it).
+fn moved(v: u16, delta: i64) Error!u16 {
+    const sum = @as(i64, @as(i16, @bitCast(v))) + delta;
+    if (sum < std.math.minInt(i16) or sum > std.math.maxInt(i16)) return error.Malformed;
+    return @bitCast(@as(i16, @intCast(sum)));
+}
+
+fn f2dot14(v: u16) f64 {
+    return @as(f64, @floatFromInt(@as(i16, @bitCast(v)))) / 16384;
 }
 
 fn checkValueFormat(f: u16) Error!void {
@@ -322,14 +393,36 @@ fn valueSize(f: u16) usize {
 
 // ── writing ────────────────────────────────────────────────────────────────
 
-/// A table written front to back: a parent's fixed part first, its children
-/// behind it, every offset counted from the start of the table holding it.
+/// A table written front to back as a tree: a parent's fixed part first, its
+/// children behind it. Offsets are not filled in here but recorded (`links`);
+/// `pack` lays the tables out again, equal ones once.
 const W = struct {
     gpa: Allocator,
     buf: std.ArrayList(u8) = .empty,
+    links: std.ArrayList(Link) = .empty,
+    /// Tables whose coverage goes behind their other children (fontTools'
+    /// `sortCoverageLast` of alternate and ligature substitution).
+    coverage_last: std.ArrayList(usize) = .empty,
+
+    const Mark = struct { buf: usize, links: usize, coverage_last: usize };
 
     fn pos(w: *const W) usize {
         return w.buf.items.len;
+    }
+
+    fn mark(w: *const W) Mark {
+        return .{ .buf = w.buf.items.len, .links = w.links.items.len, .coverage_last = w.coverage_last.items.len };
+    }
+
+    /// Back to `m`: what was written since is gone.
+    fn reset(w: *W, m: Mark) void {
+        w.buf.shrinkRetainingCapacity(m.buf);
+        w.links.shrinkRetainingCapacity(m.links);
+        w.coverage_last.shrinkRetainingCapacity(m.coverage_last);
+    }
+
+    fn clear(w: *W) void {
+        w.reset(.{ .buf = 0, .links = 0, .coverage_last = 0 });
     }
 
     fn int(w: *W, comptime T: type, v: T) Error!void {
@@ -353,18 +446,228 @@ const W = struct {
         std.mem.writeInt(T, w.buf.items[field..][0..@divExact(@bitSizeOf(T), 8)], v, .big);
     }
 
-    /// Points the 16-bit offset at `field`, counted from `base`, at what is
-    /// written next.
-    fn link(w: *W, field: usize, base: usize) WriteError!void {
-        const d = w.pos() - base;
-        if (d > 0xffff) return error.Overflow;
-        w.put(u16, field, @intCast(d));
+    /// The 16-bit offset at `field` of the table that starts at `base` points
+    /// at what is written next.
+    fn link(w: *W, field: usize, base: usize) Error!void {
+        try w.links.append(w.gpa, .{ .field = field, .base = base, .target = w.pos(), .size = 2 });
     }
 
-    fn link32(w: *W, field: usize, base: usize) WriteError!void {
-        const d = w.pos() - base;
-        if (d > 0xffffffff) return error.Overflow;
-        w.put(u32, field, @intCast(d));
+    fn link32(w: *W, field: usize, base: usize) Error!void {
+        try w.links.append(w.gpa, .{ .field = field, .base = base, .target = w.pos(), .size = 4 });
+    }
+
+    /// An Extension subtable's 32-bit offset: what it points to is packed on
+    /// its own, shared with nothing outside it (fontTools).
+    fn extension(w: *W, field: usize, base: usize) Error!void {
+        try w.links.append(w.gpa, .{ .field = field, .base = base, .target = w.pos(), .size = 4, .ext = true });
+    }
+};
+
+// ── packing ────────────────────────────────────────────────────────────────
+
+/// An offset of the tree `W` wrote: at `field` of the table starting at
+/// `base`, to the table written at `target`.
+const Link = struct { field: usize, base: usize, target: usize, size: u8, ext: bool = false };
+
+/// A table of the packed graph: its own bytes (offsets zero), its offsets.
+const Node = struct {
+    own: []u8,
+    edges: []Edge,
+    coverage_last: bool,
+    /// An Extension subtable: what it points to is packed apart.
+    ext: bool,
+};
+
+const Edge = struct { at: usize, size: u8, child: u32 };
+
+/// Where a table lands: `domain` 0 is the table, each Extension subtable's
+/// child opens a domain of its own.
+const Placed = struct { node: u32, domain: u32 };
+
+/// Lays out the tree `w` wrote as fontTools' packer does (`otBase`
+/// `OTTableWriter`, without HarfBuzz's repacker): tables with the same bytes
+/// and the same children are written once and every offset to them points
+/// there (`_doneWriting`), except the three lists under a GSUB or GPOS
+/// header (`share_top` false: fontTools' `DontShare`) and across Extension
+/// subtables; then each table comes before its children, a table named twice
+/// after the last parent that names it (`_gatherTables`), a coverage of an
+/// alternate or ligature substitution behind the subtable's other children.
+/// `error.Overflow` when an offset does not fit its field.
+fn pack(arena: Allocator, w: *const W, share_top: bool) WriteError![]u8 {
+    const buf = w.buf.items;
+    // the tables: the root and every target; each one's own bytes run up to
+    // the next one's start (`W` writes a table's fixed part before its children)
+    var starts: std.ArrayList(usize) = .empty;
+    try starts.append(arena, 0);
+    for (w.links.items) |l| try starts.append(arena, l.target);
+    std.sort.pdq(usize, starts.items, {}, std.sort.asc(usize));
+    const n = uniqSorted(usize, starts.items).len;
+    const tables = starts.items[0..n];
+    // by field: each table's offsets are then one run
+    const links = try arena.dupe(Link, w.links.items);
+    std.sort.pdq(Link, links, {}, struct {
+        fn less(_: void, a: Link, b: Link) bool {
+            return a.field < b.field;
+        }
+    }.less);
+    const cov_last = try arena.dupe(usize, w.coverage_last.items);
+    std.sort.pdq(usize, cov_last, {}, std.sort.asc(usize));
+    // the tables the root points to
+    var top_list: std.ArrayList(usize) = .empty;
+    for (links) |l| if (l.base == 0) try top_list.append(arena, l.target);
+    std.sort.pdq(usize, top_list.items, {}, std.sort.asc(usize));
+    const top_tables = top_list.items;
+
+    // children before parents (a child is written behind its parent): equal
+    // tables get one node
+    const canon = try arena.alloc(u32, n);
+    var nodes: std.ArrayList(Node) = .empty;
+    var interned: std.StringHashMapUnmanaged(u32) = .empty;
+    var key: std.ArrayList(u8) = .empty;
+    var run_end = links.len;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const start = tables[i];
+        const end = if (i + 1 < n) tables[i + 1] else buf.len;
+        var first = run_end;
+        while (first > 0 and links[first - 1].field >= start) first -= 1;
+        const own_links = links[first..run_end];
+        run_end = first;
+        const own = try arena.dupe(u8, buf[start..end]);
+        const edges = try arena.alloc(Edge, own_links.len);
+        var ext = false;
+        var top = false;
+        for (own_links, edges) |l, *e| {
+            std.debug.assert(l.base == start and l.field + l.size <= end);
+            @memset(own[l.field - start ..][0..l.size], 0);
+            e.* = .{ .at = l.field - start, .size = l.size, .child = canon[indexOf(tables, l.target)] };
+            ext = ext or l.ext;
+        }
+        if (!share_top) top = indexOfOpt(top_tables, start) != null;
+        const node: Node = .{ .own = own, .edges = edges, .coverage_last = indexOfOpt(cov_last, start) != null, .ext = ext };
+        if (top or i == 0) {
+            canon[i] = @intCast(nodes.items.len);
+            try nodes.append(arena, node);
+            continue;
+        }
+        key.clearRetainingCapacity();
+        try key.print(arena, "{d}:{d}:", .{ own.len, @intFromBool(node.coverage_last) });
+        try key.appendSlice(arena, own);
+        for (edges) |e| try key.print(arena, ",{d}/{d}/{d}", .{ e.at, e.size, e.child });
+        const got = try interned.getOrPut(arena, key.items);
+        if (!got.found_existing) {
+            got.key_ptr.* = try arena.dupe(u8, key.items);
+            got.value_ptr.* = @intCast(nodes.items.len);
+            try nodes.append(arena, node);
+        }
+        canon[i] = got.value_ptr.*;
+    }
+
+    // the order, fontTools' `_gatherTables`: every table before its children
+    var g: Gather = .{
+        .arena = arena,
+        .nodes = nodes.items,
+        .main_done = try arena.alloc(bool, nodes.items.len),
+        .ext_done = try arena.alloc(u32, nodes.items.len),
+        .ext_domain = try arena.alloc(u32, nodes.items.len),
+    };
+    @memset(g.main_done, false);
+    @memset(g.ext_done, 0);
+    try g.gather(canon[0], 0);
+    std.mem.reverse(Placed, g.main.items);
+    std.mem.reverse(Placed, g.ext.items);
+
+    var place_of: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    var size: usize = 0;
+    for ([_][]const Placed{ g.main.items, g.ext.items }) |list| for (list) |p| {
+        try place_of.put(arena, placeKey(p), size);
+        size += nodes.items[p.node].own.len;
+    };
+    var out = try arena.alloc(u8, size);
+    var pos: usize = 0;
+    for ([_][]const Placed{ g.main.items, g.ext.items }) |list| for (list) |p| {
+        const node = nodes.items[p.node];
+        @memcpy(out[pos..][0..node.own.len], node.own);
+        for (node.edges) |e| {
+            const domain = if (node.ext) g.ext_domain[p.node] else p.domain;
+            const child = place_of.get(placeKey(.{ .node = e.child, .domain = domain })).?;
+            if (child < pos) return error.Overflow;
+            const off = child - pos;
+            if (off > @as(u64, if (e.size == 2) 0xffff else 0xffffffff)) return error.Overflow;
+            if (e.size == 2) {
+                std.mem.writeInt(u16, out[pos + e.at ..][0..2], @intCast(off), .big);
+            } else std.mem.writeInt(u32, out[pos + e.at ..][0..4], @intCast(off), .big);
+        }
+        pos += node.own.len;
+    };
+    return out;
+}
+
+fn placeKey(p: Placed) u64 {
+    return @as(u64, p.domain) << 32 | p.node;
+}
+
+fn uniqSorted(comptime T: type, items: []T) []T {
+    var k: usize = 0;
+    for (items) |v| {
+        if (k > 0 and items[k - 1] == v) continue;
+        items[k] = v;
+        k += 1;
+    }
+    return items[0..k];
+}
+
+fn indexOfOpt(sorted: []const usize, v: usize) ?usize {
+    return std.sort.binarySearch(usize, sorted, v, struct {
+        fn order(k: usize, x: usize) std.math.Order {
+            return std.math.order(k, x);
+        }
+    }.order);
+}
+
+fn indexOf(sorted: []const usize, v: usize) usize {
+    return indexOfOpt(sorted, v).?;
+}
+
+const Gather = struct {
+    arena: Allocator,
+    nodes: []const Node,
+    main_done: []bool,
+    /// The domain an Extension subtable's child was last gathered in.
+    ext_done: []u32,
+    /// The domain each Extension subtable opened.
+    ext_domain: []u32,
+    domains: u32 = 0,
+    main: std.ArrayList(Placed) = .empty,
+    ext: std.ArrayList(Placed) = .empty,
+
+    fn done(g: *const Gather, node: u32, domain: u32) bool {
+        return if (domain == 0) g.main_done[node] else g.ext_done[node] == domain;
+    }
+
+    /// A table after its children, these in reverse; the list is turned
+    /// round at the end.
+    fn gather(g: *Gather, node: u32, domain: u32) Error!void {
+        if (domain == 0) g.main_done[node] = true else g.ext_done[node] = domain;
+        const nd = g.nodes[node];
+        var inner = domain;
+        if (nd.ext) {
+            g.domains += 1;
+            inner = g.domains;
+            g.ext_domain[node] = inner;
+        }
+        if (nd.coverage_last) for (nd.edges) |e| {
+            if (e.at == 2 and !g.done(e.child, inner)) try g.gather(e.child, inner);
+        };
+        var k = nd.edges.len;
+        while (k > 0) {
+            k -= 1;
+            const e = nd.edges[k];
+            if (nd.coverage_last and e.at == 2) continue;
+            if (!g.done(e.child, inner)) try g.gather(e.child, inner);
+        }
+        try (if (domain == 0) &g.main else &g.ext).append(g.arena, .{ .node = node, .domain = domain });
     }
 };
 
@@ -453,7 +756,7 @@ const Child = struct {
 const Later = std.ArrayList(Child);
 
 /// Writes the children of the table that starts at `base`.
-fn flush(cx: *Cx, w: *W, base: usize, later: *Later) WriteError!void {
+fn flush(cx: *Cx, w: *W, base: usize, later: *Later) Error!void {
     for (later.items) |c| {
         try w.link(c.field, base);
         switch (c.what) {
@@ -465,36 +768,49 @@ fn flush(cx: *Cx, w: *W, base: usize, later: *Later) WriteError!void {
 }
 
 /// A value record of format `f` at `off` of `src`, its devices (offsets from
-/// `src_base`) left for `later`.
+/// `src_base`) left for `later`. A variation index's delta goes into the
+/// value it varies when the format has that value; otherwise it is lost
+/// (fontTools' instancer adds the value and widens the format, which no
+/// font compiler needs: it writes a device only beside its value).
 fn copyValue(cx: *Cx, w: *W, f: u16, src: []const u8, off: usize, src_base: []const u8, later: *Later) Error!void {
+    var fields: [8]u16 = @splat(0);
     var p = off;
-    for (0..8) |bit| {
-        if (f & (@as(u16, 1) << @intCast(bit)) == 0) continue;
-        const v = try at(u16, src, p);
+    for (0..8) |bit| if (f & (@as(u16, 1) << @intCast(bit)) != 0) {
+        fields[bit] = try at(u16, src, p);
         p += 2;
-        if (bit < 4) {
-            try w.int(u16, v);
-            continue;
-        }
+    };
+    var devs: [4]?[]const u8 = @splat(null);
+    var deltas: [4]i64 = @splat(0);
+    for (0..4) |k| if (fields[4 + k] != 0) switch (try device(cx, try from(src_base, fields[4 + k]), cx.opts.hinting)) {
+        .none => {},
+        .keep => |b| devs[k] = b,
+        .delta => |d| deltas[k] = d,
+    };
+    for (0..4) |k| if (f & (@as(u16, 1) << @intCast(k)) != 0) try w.int(u16, try moved(fields[k], deltas[k]));
+    for (0..4) |k| if (f & (@as(u16, 0x10) << @intCast(k)) != 0) {
         const field = try w.hole(2);
-        if (v == 0) continue;
-        if (try device(try from(src_base, v), cx.hinting)) |dev| try later.append(cx.arena, .{ .field = field, .what = .{ .raw = dev } });
-    }
+        if (devs[k]) |b| try later.append(cx.arena, .{ .field = field, .what = .{ .raw = b } });
+    };
 }
 
 /// An anchor with its devices behind it. Without hinting a contour point
-/// (format 2) and pixel-size devices go, as fontTools' `prune_hints`.
-fn writeAnchor(cx: *Cx, w: *W, a: []const u8) WriteError!void {
+/// (format 2) and pixel-size devices go, as fontTools' `prune_hints`; a
+/// variation index moves the coordinate it varies and goes (the instancer).
+fn writeAnchor(cx: *Cx, w: *W, a: []const u8) Error!void {
     const format = try at(u16, a, 0);
-    const x = try at(u16, a, 2);
-    const y = try at(u16, a, 4);
+    var x = try at(u16, a, 2);
+    var y = try at(u16, a, 4);
     switch (format) {
         1 => try w.many(&.{ 1, x, y }),
-        2 => if (cx.hinting) try w.many(&.{ 2, x, y, try at(u16, a, 6) }) else try w.many(&.{ 1, x, y }),
+        2 => if (cx.opts.hinting) try w.many(&.{ 2, x, y, try at(u16, a, 6) }) else try w.many(&.{ 1, x, y }),
         3 => {
             var devs: [2]?[]const u8 = .{ null, null };
-            for (&devs, 0..) |*dv, i| {
-                if (try link(a, 6 + i * 2)) |t| dv.* = try device(t, cx.hinting);
+            for (&devs, [2]*u16{ &x, &y }, 0..) |*dv, c, i| {
+                if (try link(a, 6 + i * 2)) |t| switch (try device(cx, t, cx.opts.hinting)) {
+                    .none => {},
+                    .keep => |b| dv.* = b,
+                    .delta => |d| c.* = try moved(c.*, d),
+                };
             }
             if (devs[0] == null and devs[1] == null) return w.many(&.{ 1, x, y });
             const base = w.pos();
@@ -574,7 +890,7 @@ const ClassMap = struct {
 
 // ── GSUB subtables ─────────────────────────────────────────────────────────
 
-fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn singleSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
@@ -591,6 +907,20 @@ fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     if (ents.items.len == 0) return false;
     sortEnts(ents.items);
     const base = w.pos();
+    // format 1 when every glyph moves by the same delta, as fontTools'
+    // `SingleSubst.preWrite` chooses
+    const delta: u16 = @as(u16, @intCast(ents.items[0].i)) -% ents.items[0].g;
+    const constant = for (ents.items) |e| {
+        if (e.g +% delta != e.i) break false;
+    } else true;
+    if (constant) {
+        try w.int(u16, 1);
+        const cov_at = try w.hole(2);
+        try w.int(u16, delta);
+        try w.link(cov_at, base);
+        try writeCoverage(w, try glyphsOf(cx, ents.items));
+        return true;
+    }
     try w.int(u16, 2);
     const cov_at = try w.hole(2);
     try w.int(u16, @intCast(ents.items.len));
@@ -602,7 +932,7 @@ fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
 
 /// Multiple (a glyph to a sequence: every glyph of it kept) and alternate
 /// substitution (a glyph to a choice: the kept ones, at least one).
-fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
+fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const count = try at(u16, d, 4);
@@ -623,6 +953,7 @@ fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
     }
     if (ents.items.len == 0) return false;
     const base = w.pos();
+    if (alternate) try w.coverage_last.append(w.gpa, base);
     try w.int(u16, 1);
     const cov_at = try w.hole(2);
     try w.int(u16, @intCast(ents.items.len));
@@ -644,7 +975,7 @@ fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
     return true;
 }
 
-fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     var ents: std.ArrayList(Ent) = .empty;
@@ -669,6 +1000,7 @@ fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     }
     if (ents.items.len == 0) return false;
     const base = w.pos();
+    try w.coverage_last.append(w.gpa, base);
     try w.int(u16, 1);
     const cov_at = try w.hole(2);
     try w.int(u16, @intCast(ents.items.len));
@@ -693,7 +1025,7 @@ fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
 }
 
 /// Reverse chaining single substitution (GSUB 8).
-fn reverseSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn reverseSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const back: usize = try at(u16, d, 4);
@@ -810,7 +1142,7 @@ fn writeRule(cx: *Cx, w: *W, r: Rule, chain: bool, maps: ?*const [3]ClassMap) Er
     }
 }
 
-fn context(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn context(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     return switch (try at(u16, d, 0)) {
         1 => contextGlyphs(cx, d, w, chain),
         2 => contextClasses(cx, d, w, chain),
@@ -820,7 +1152,7 @@ fn context(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
 }
 
 /// Writes rule sets (null ones as offset 0) behind the offsets at `offs`.
-fn writeRuleSets(cx: *Cx, w: *W, base: usize, offs: usize, sets: []const ?[]const Rule, chain: bool, maps: ?*const [3]ClassMap) WriteError!void {
+fn writeRuleSets(cx: *Cx, w: *W, base: usize, offs: usize, sets: []const ?[]const Rule, chain: bool, maps: ?*const [3]ClassMap) Error!void {
     for (sets, 0..) |set, k| {
         const rules = set orelse continue;
         try w.link(offs + k * 2, base);
@@ -852,7 +1184,7 @@ fn keptRules(cx: *Cx, set: []const u8, chain: bool, maps: ?*const [3]ClassMap) E
     return if (rules.items.len == 0) null else rules.items;
 }
 
-fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     const cov = try Coverage.read(cx, try need(d, 2));
     var ents: std.ArrayList(Ent) = .empty;
     var sets: std.ArrayList(?[]const Rule) = .empty;
@@ -874,7 +1206,7 @@ fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
     return true;
 }
 
-fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     const cov = try Coverage.read(cx, try need(d, 2));
     const covered = try keptOf(cx, cov, std.math.maxInt(usize));
     if (covered.len == 0) return false;
@@ -924,7 +1256,7 @@ fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
     return true;
 }
 
-fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     var counts: [3]usize = .{ 0, 0, 0 };
     var fields: [3]usize = .{ 0, 0, 0 };
     var records: []const u8 = undefined;
@@ -977,7 +1309,7 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool 
 
 // ── GPOS subtables ─────────────────────────────────────────────────────────
 
-fn singlePos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn singlePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
@@ -1003,7 +1335,7 @@ fn singlePos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     return true;
 }
 
-fn pairPos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn pairPos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     const cov = try Coverage.read(cx, try need(d, 2));
     const vf1 = try at(u16, d, 4);
@@ -1089,7 +1421,7 @@ fn pairPos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     }
 }
 
-fn cursivePos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn cursivePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const ents = try keptOf(cx, cov, try at(u16, d, 4));
@@ -1114,7 +1446,7 @@ const Attach = enum { base, ligature, mark };
 /// Mark-to-base, mark-to-ligature and mark-to-mark: the kept marks, their
 /// classes that are left renumbered, the kept bases (ligatures) that have an
 /// anchor for one of them.
-fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) WriteError!bool {
+fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const mark_cov = try Coverage.read(cx, try need(d, 2));
     const base_cov = try Coverage.read(cx, try need(d, 4));
@@ -1252,9 +1584,9 @@ fn lookupCount(list: ?[]const u8) Error!usize {
 
 /// Subsets one subtable into `w`; false (and nothing written) when nothing
 /// of it is left.
-fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) WriteError!bool {
-    const start = w.pos();
-    errdefer w.buf.shrinkRetainingCapacity(start);
+fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) Error!bool {
+    const start = w.mark();
+    errdefer w.reset(start);
     const kept = if (gsub) switch (kind) {
         1 => try singleSubst(cx, d, w),
         2 => try sequences(cx, d, w, false),
@@ -1275,7 +1607,7 @@ fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) WriteError!boo
         8 => try context(cx, d, w, true),
         else => return error.Malformed,
     };
-    if (!kept) w.buf.shrinkRetainingCapacity(start);
+    if (!kept) w.reset(start);
     return kept;
 }
 
@@ -1411,6 +1743,7 @@ const Header = struct {
                 try h.features.append(cx.arena, feature);
             }
         }
+        if (cx.opts.location) |loc| try h.featureVariations(cx, t, loc);
         if (try link(t, 4)) |sl| {
             const n: usize = try at(u16, sl, 0);
             for (0..n) |i| {
@@ -1428,6 +1761,66 @@ const Header = struct {
             }
         }
         return h;
+    }
+
+    /// fontTools' instancer with every axis pinned
+    /// (`instantiateFeatureVariations`): the first record whose conditions
+    /// all hold at `loc` puts its alternate features in place of the font's.
+    /// A condition other than an axis range (formats 2 to 5) never holds
+    /// there, as fontTools ignores it; each record's conditions are read up
+    /// to the first that fails, as fontTools reads them (an axis past the
+    /// font's refuses the table), and the chosen record's substitutions are
+    /// read whole.
+    fn featureVariations(h: *Header, cx: *Cx, t: []const u8, loc: *const variation.Location) Error!void {
+        if (try at(u16, t, 2) == 0) return; // version 1.0 has none
+        const off = try at(u32, t, 10);
+        if (off == 0) return;
+        const fv = try from(t, off);
+        const n = try at(u32, fv, 4);
+        try cx.step(n);
+        var chosen: ?[]const u8 = null;
+        for (0..n) |i| {
+            const rec = 8 + @as(usize, i) * 8;
+            const set_off = try at(u32, fv, rec);
+            const holds = if (set_off == 0) true else holds: {
+                const set = try from(fv, set_off);
+                const conditions = try at(u16, set, 0);
+                try cx.step(conditions);
+                var all = true;
+                for (0..conditions) |k| {
+                    const c = try from32(set, try at(u32, set, 2 + k * 4));
+                    switch (try at(u16, c, 0)) {
+                        1 => {
+                            const axis = try at(u16, c, 2);
+                            if (axis >= loc.coords.len) return error.Malformed;
+                            const v = loc.coords[axis];
+                            if (!(f2dot14(try at(u16, c, 4)) <= v and v <= f2dot14(try at(u16, c, 6)))) break :holds false;
+                        },
+                        2...5 => all = false,
+                        else => return error.Malformed,
+                    }
+                }
+                break :holds all;
+            };
+            if (holds and chosen == null) chosen = try from32(fv, try at(u32, fv, rec + 4));
+        }
+        const subst = chosen orelse return;
+        if (try at(u32, subst, 0) != 0x00010000) return error.Malformed;
+        const m: usize = try at(u16, subst, 4);
+        for (0..m) |k| {
+            const index = try at(u16, subst, 6 + k * 6);
+            if (index >= h.features.items.len) return error.Malformed;
+            const alt = try from32(subst, try at(u32, subst, 8 + k * 6));
+            const count: usize = try at(u16, alt, 2);
+            try cx.step(count + 1);
+            var lookups: std.ArrayList(u16) = .empty;
+            for (0..count) |j| {
+                const li = try at(u16, alt, 4 + j * 2);
+                if (li >= h.lookups.items.len) return error.Malformed;
+                try lookups.append(cx.arena, li);
+            }
+            h.features.items[index].lookups = lookups;
+        }
     }
 
     /// GSUB keeps a script left without features (Firefox needs them).
@@ -1589,11 +1982,59 @@ const Header = struct {
         h.eachLangSys(.{ .map = map });
     }
 
-    /// fontTools' `prune_pre_subset`: only the default features.
-    fn keepDefaultFeatures(h: *Header, cx: *Cx) Error!void {
+    /// fontTools' `prune_pre_subset`: the scripts asked for
+    /// (`subset_script_tags`), then the features (`subset_feature_tags`,
+    /// not called for `*`).
+    fn choose(h: *Header, cx: *Cx) Error!void {
+        switch (cx.opts.scripts) {
+            .all => {},
+            .only => |list| h.keepScripts(list),
+        }
         var keep: std.ArrayList(u16) = .empty;
-        for (h.features.items, 0..) |f, i| if (isDefault(f.tag)) try keep.append(cx.arena, @intCast(i));
+        for (h.features.items, 0..) |f, i| {
+            const kept = switch (cx.opts.features) {
+                .all => return,
+                .default => isDefault(f.tag),
+                .only => |tags| for (tags) |x| {
+                    if (std.mem.eql(u8, &x, &f.tag)) break true;
+                } else false,
+            };
+            if (kept) try keep.append(cx.arena, @intCast(i));
+        }
         h.keepFeatures(keep.items);
+    }
+
+    /// fontTools' `subset_script_tags`: the scripts named; of a script named
+    /// with languages, only those (its default with `dflt`).
+    fn keepScripts(h: *Header, list: []const ScriptChoice) void {
+        var n: usize = 0;
+        for (h.scripts.items) |s| {
+            var named = false;
+            var every = false;
+            for (list) |x| if (std.mem.eql(u8, &x.tag, &s.tag)) {
+                named = true;
+                every = every or x.lang == null;
+            };
+            if (!named) continue;
+            var script = s;
+            if (!every) {
+                var k: usize = 0;
+                for (script.langs.items) |l| if (langNamed(list, s.tag, l.tag)) {
+                    script.langs.items[k] = l;
+                    k += 1;
+                };
+                script.langs.items.len = k;
+                if (!langNamed(list, s.tag, "dflt".*)) script.default = null;
+            }
+            h.scripts.items[n] = script;
+            n += 1;
+        }
+        h.scripts.items.len = n;
+    }
+
+    fn langNamed(list: []const ScriptChoice, script: [4]u8, lang: [4]u8) bool {
+        for (list) |x| if (std.mem.eql(u8, &x.tag, &script) and x.lang != null and std.mem.eql(u8, &x.lang.?, &lang)) return true;
+        return false;
     }
 };
 
@@ -1963,20 +2404,20 @@ const Closure = struct {
 };
 
 /// Adds to `glyphs` (a bit for each glyph of the font) every glyph that the
-/// default features' substitutions can make of them, through contextual
-/// rules too, until no more come (fontTools' GSUB closure).
-pub fn closure(gpa: Allocator, gsub: []const u8, glyphs: *Bits) Error!void {
-    return closureBudget(gpa, gsub, glyphs, budget_steps);
+/// kept features' substitutions can make of them, through contextual rules
+/// too, until no more come (fontTools' GSUB closure).
+pub fn closure(gpa: Allocator, gsub: []const u8, glyphs: *Bits, opts: Options) Error!void {
+    return closureBudget(gpa, gsub, glyphs, opts, budget_steps);
 }
 
 /// `closure` with `budget` steps (tests: the limit).
-pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, budget: usize) Error!void {
+pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, opts: Options, budget: usize) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var reader: Cx = .{ .arena = arena_state.allocator() };
+    var reader: Cx = .{ .arena = arena_state.allocator(), .opts = opts };
     var h = try Header.read(&reader, gsub, true);
     var cl: Closure = .{
-        .cx = .{ .arena = arena_state.allocator(), .budget = budget },
+        .cx = .{ .arena = arena_state.allocator(), .budget = budget, .opts = opts },
         .gpa = gpa,
         .glyphs = glyphs,
         .n = glyphs.count(),
@@ -1985,7 +2426,7 @@ pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, budget: us
     };
     @memset(cl.memo, .{});
     defer for (cl.memo) |*m| if (m.covered) |*c| c.deinit(gpa);
-    try h.keepDefaultFeatures(&cl.cx);
+    try h.choose(&cl.cx);
     const lookups = try h.featureLookups(&cl.cx, try h.usedFeatures(&cl.cx));
     while (true) {
         const before = cl.n;
@@ -2018,18 +2459,21 @@ pub const Subset = struct {
 /// GSUB, GPOS and GDEF for the glyphs `map` keeps (old id → new id, `none`
 /// for a glyph not kept): what the closure kept, not the components of
 /// composite glyphs (fontTools subsets them with the closure's set).
-/// `hinting` false drops pixel-size device tables and anchor points.
-pub fn subset(gpa: Allocator, t: Tables, map: []const u16, hinting: bool) Error!Subset {
-    return subsetBudget(gpa, t, map, hinting, budget_steps);
+pub fn subset(gpa: Allocator, t: Tables, map: []const u16, opts: Options) Error!Subset {
+    return subsetBudget(gpa, t, map, opts, budget_steps);
 }
 
 /// `subset` with `budget` steps (tests: the limit).
-pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, hinting: bool, budget: usize) Error!Subset {
+pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, opts: Options, budget: usize) Error!Subset {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var cx: Cx = .{ .arena = arena, .map = map, .hinting = hinting, .budget = budget };
+    var cx: Cx = .{ .arena = arena, .map = map, .opts = opts, .budget = budget };
     for (map) |n| cx.kept_count += @intFromBool(n != none);
+    if (opts.location) |loc| if (t.gdef) |d| {
+        cx.store = try gdefStore(d, loc.coords.len);
+        cx.scratch = try arena.alloc(f64, loc.coords.len);
+    };
 
     var out: Subset = .{};
     errdefer out.deinit(gpa);
@@ -2056,7 +2500,7 @@ pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, hinting: bool, 
 fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error!?[]const u8 {
     var h = try Header.read(cx, t, gsub);
     const count = h.lookups.items.len;
-    try h.keepDefaultFeatures(cx);
+    try h.choose(cx);
 
     // the lookups the features reach through the source's rules
     const raw = try cx.arena.alloc([]const u16, count);
@@ -2082,8 +2526,8 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
         const l = try Lookup.read(h.list.?, li, gsub);
         var kept: std.ArrayList(u16) = .empty;
         for (0..l.count) |i| {
-            scratch.buf.clearRetainingCapacity();
-            const left = subtable(cx, gsub, l.kind, try l.subtable(i), &scratch) catch |e| return overflowIsMalformed(e);
+            scratch.clear();
+            const left = try subtable(cx, gsub, l.kind, try l.subtable(i), &scratch);
             if (left) try kept.append(cx.arena, @intCast(i));
         }
         kept_subtables[li] = kept.items;
@@ -2103,8 +2547,8 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
         defer cx.refs = null;
         const l = try Lookup.read(h.list.?, li, gsub);
         for (kept_subtables[li]) |i| {
-            scratch.buf.clearRetainingCapacity();
-            _ = subtable(cx, gsub, l.kind, try l.subtable(i), &scratch) catch |e| return overflowIsMalformed(e);
+            scratch.clear();
+            _ = try subtable(cx, gsub, l.kind, try l.subtable(i), &scratch);
         }
         r.* = list.items;
     }
@@ -2116,23 +2560,16 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
     for (h.lookups.items, 0..) |li, p| by_source[li] = @intCast(p);
     for ([_]bool{ false, true }) |extension| {
         var w: W = .{ .gpa = cx.arena };
-        writeTable(cx, &w, &h, kept_subtables, used_sets, extension) catch |e| switch (e) {
+        try writeTable(cx, &w, &h, kept_subtables, used_sets, extension);
+        return pack(cx.arena, &w, false) catch |e| switch (e) {
             error.Overflow => continue,
             else => |other| return other,
         };
-        return w.buf.items;
     }
     return null; // one subtable alone is too large for its offsets: the table is left out
 }
 
-fn overflowIsMalformed(e: WriteError) Error {
-    return switch (e) {
-        error.Overflow => error.Malformed, // a scratch subtable cannot overflow but by its own size
-        else => |other| other,
-    };
-}
-
-fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const u16, used_sets: []const u16, extension: bool) WriteError!void {
+fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const u16, used_sets: []const u16, extension: bool) Error!void {
     try w.int(u32, 0x00010000);
     const lists = try w.hole(6);
 
@@ -2202,7 +2639,7 @@ fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const 
     }
     for (stubs.items) |s| {
         const l = try Lookup.read(h.list.?, s.li, h.gsub);
-        try w.link32(s.at + 4, s.at);
+        try w.extension(s.at + 4, s.at);
         if (!try subtable(cx, h.gsub, l.kind, try l.subtable(s.i), w)) return error.Malformed;
     }
 }
@@ -2213,6 +2650,15 @@ fn writeLangSys(w: *W, l: LangSys) Error!void {
 }
 
 // ── GDEF ───────────────────────────────────────────────────────────────────
+
+/// GDEF's item variation store (version 1.3), read for an instance; null
+/// when there is none.
+fn gdefStore(d: []const u8, axis_count: usize) Error!?variation.Ivs {
+    if (try at(u16, d, 0) != 1 or try at(u16, d, 2) < 3) return null;
+    const off = try at(u32, d, 14);
+    if (off == 0) return null;
+    return variation.Ivs.read(try from(d, off), @intCast(axis_count)) catch error.Malformed;
+}
 
 /// fontTools' GDEF subset: glyph classes, attachment points, ligature carets
 /// and mark attachment classes of the kept glyphs; the mark glyph sets that
@@ -2282,17 +2728,22 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
                 switch (format) {
                     1, 2 => try w.buf.appendSlice(w.gpa, try bytes(cv, 0, 4)),
                     3 => {
-                        // without its device table (a variation index) the
-                        // caret is a plain coordinate, as fontTools'
-                        // instancer writes it: a format 3 with a null
-                        // offset is refused by OTS
-                        const kept = if (try link(cv, 4)) |dev| try device(dev, true) else null;
-                        if (kept) |b| {
-                            const cb = w.pos();
-                            try w.many(&.{ 3, try at(u16, cv, 2), 0 });
-                            try w.link(cb + 4, cb);
-                            try w.buf.appendSlice(w.gpa, b);
-                        } else try w.many(&.{ 1, try at(u16, cv, 2) });
+                        // without its device table (a variation index, its
+                        // delta added at an instance) the caret is a plain
+                        // coordinate, as fontTools' instancer writes it: a
+                        // format 3 with a null offset is refused by OTS
+                        const coordinate = try at(u16, cv, 2);
+                        const dev: Device = if (try link(cv, 4)) |dt| try device(cx, dt, true) else .none;
+                        switch (dev) {
+                            .keep => |b| {
+                                const cb = w.pos();
+                                try w.many(&.{ 3, coordinate, 0 });
+                                try w.link(cb + 4, cb);
+                                try w.buf.appendSlice(w.gpa, b);
+                            },
+                            .none => try w.many(&.{ 1, coordinate }),
+                            .delta => |delta| try w.many(&.{ 1, try moved(coordinate, delta) }),
+                        }
                     },
                     else => return error.Malformed,
                 }
@@ -2311,7 +2762,7 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
             try writeCoverage(&w, s);
         }
     }
-    return w.buf.items;
+    return try pack(cx.arena, &w, true);
 }
 
 test "a coverage answers each glyph's index, of a list and of ranges" {
