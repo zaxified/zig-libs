@@ -185,12 +185,91 @@ pub const Options = struct {
     /// Told about the progress; `false` stops before the next file (or ends
     /// the waiting): `error.Stopped`.
     observer: ?Observer = null,
+    /// Filled while another program holds the lock (before every `waiting`
+    /// event, and before `Busy` is returned): who it is. Left untouched when
+    /// the lock is free at once. The module does not log it.
+    holder: ?*Holder = null,
 
     pub const Observer = struct {
         ctx: ?*anyopaque = null,
         func: *const fn (ctx: ?*anyopaque, e: Event) bool,
     };
 };
+
+/// The session that holds the advisory lock, as `pg_locks` and
+/// `pg_stat_activity` show it to the waiting one. A role that may not see
+/// another role's session gets a pid and empty texts; texts are cut at
+/// `Holder.max_text` bytes.
+pub const Holder = struct {
+    /// 0: nobody was found (it let go, or the role may not see it).
+    pid: u32 = 0,
+    application_name_buf: [max_text]u8 = undefined,
+    application_name_len: u8 = 0,
+    client_addr_buf: [max_text]u8 = undefined,
+    client_addr_len: u8 = 0,
+    backend_start_buf: [max_text]u8 = undefined,
+    backend_start_len: u8 = 0,
+    state_buf: [max_text]u8 = undefined,
+    state_len: u8 = 0,
+    query_start_buf: [max_text]u8 = undefined,
+    query_start_len: u8 = 0,
+
+    pub const max_text = 64;
+
+    pub fn found(h: *const Holder) bool {
+        return h.pid != 0;
+    }
+    pub fn applicationName(h: *const Holder) []const u8 {
+        return h.application_name_buf[0..h.application_name_len];
+    }
+    /// The text of the address; empty on a Unix socket.
+    pub fn clientAddr(h: *const Holder) []const u8 {
+        return h.client_addr_buf[0..h.client_addr_len];
+    }
+    /// A timestamp as the server prints it.
+    pub fn backendStart(h: *const Holder) []const u8 {
+        return h.backend_start_buf[0..h.backend_start_len];
+    }
+    /// `active`, `idle`, `idle in transaction`...; empty when not visible.
+    pub fn state(h: *const Holder) []const u8 {
+        return h.state_buf[0..h.state_len];
+    }
+    pub fn queryStart(h: *const Holder) []const u8 {
+        return h.query_start_buf[0..h.query_start_len];
+    }
+
+    /// From the text columns `holder_sql` returns: pid, application_name,
+    /// client_addr, backend_start, state, query_start. A null or a pid that
+    /// is no number leaves `pid` 0.
+    pub fn fromColumns(cols: []const ?[]const u8) Holder {
+        var h: Holder = .{};
+        if (cols.len < 6) return h;
+        h.pid = if (cols[0]) |t| std.fmt.parseInt(u32, t, 10) catch 0 else 0;
+        h.application_name_len = copyText(&h.application_name_buf, cols[1]);
+        h.client_addr_len = copyText(&h.client_addr_buf, cols[2]);
+        h.backend_start_len = copyText(&h.backend_start_buf, cols[3]);
+        h.state_len = copyText(&h.state_buf, cols[4]);
+        h.query_start_len = copyText(&h.query_start_buf, cols[5]);
+        return h;
+    }
+
+    fn copyText(buf: *[max_text]u8, v: ?[]const u8) u8 {
+        const t = v orelse return 0;
+        const n = @min(t.len, max_text);
+        @memcpy(buf[0..n], t[0..n]);
+        return @intCast(n);
+    }
+};
+
+/// Who holds the advisory lock `$1` (a bigint key, one-key form: `objsubid` 1;
+/// the key's high half is `classid`, the low half `objid`, the form of the
+/// PostgreSQL documentation for `pg_locks`), in this database.
+const holder_sql =
+    "SELECT a.pid::text, a.application_name, a.client_addr::text, a.backend_start::text, a.state, a.query_start::text " ++
+    "FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid " ++
+    "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 " ++
+    "AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) " ++
+    "AND ((l.classid::bigint << 32) | l.objid::bigint) = $1::bigint AND a.pid <> pg_backend_pid() LIMIT 1";
 
 pub const Event = union(enum) {
     /// Another program holds the lock; told again with every try.
@@ -519,6 +598,29 @@ const Session = struct {
         return std.mem.print(buf, "{d}", .{lockKey(s.o.*)}) catch unreachable;
     }
 
+    /// Fills `Options.holder`, if there is one. A failed question is no
+    /// reason to stop waiting (the next try finds out whether the connection
+    /// is still there): the holder is then "nobody found".
+    fn who(s: *Session, k: []const u8) Error!void {
+        const out = s.o.holder orelse return;
+        out.* = try s.holderOf(k);
+    }
+
+    fn holderOf(s: *Session, k: []const u8) error{Canceled}!Holder {
+        var rows = s.c.query(holder_sql, .{ .values = &.{k} }) catch |e| return switch (e) {
+            error.Canceled => error.Canceled,
+            else => .{},
+        };
+        defer rows.deinit();
+        const r = (rows.next() catch |e| return switch (e) {
+            error.Canceled => error.Canceled,
+            else => .{},
+        }) orelse return .{};
+        var cols: [6]?[]const u8 = undefined;
+        for (&cols, 0..) |*c, i| c.* = r.get(i);
+        return Holder.fromColumns(&cols);
+    }
+
     /// Takes the lock for the whole run. Of the session, not of a
     /// transaction: `CREATE INDEX CONCURRENTLY` waits for every transaction
     /// older than itself, the one that held the lock among them.
@@ -532,6 +634,7 @@ const Session = struct {
                 s.locked = true;
                 return;
             }
+            try s.who(k);
             if (t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds >= s.o.wait.nanoseconds) return error.Busy;
             try tell(s.o, .waiting);
             try io.sleep(.fromMilliseconds(200), .awake);

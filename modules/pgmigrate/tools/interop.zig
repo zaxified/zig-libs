@@ -190,6 +190,28 @@ fn count(c: *Conn, sql: []const u8) !i64 {
     return n;
 }
 
+/// A session that waits for an advisory lock another holds (and keeps it when it gets it).
+const Waiter = struct {
+    c: *Conn,
+    sql: []const u8,
+
+    fn run(w: *Waiter) void {
+        _ = w.c.exec(w.sql, .{}) catch {};
+    }
+};
+
+fn textInto(c: *Conn, buf: []u8, sql: []const u8) ![]const u8 {
+    var rows = try c.query(sql, .{});
+    defer rows.deinit();
+    var n: usize = 0;
+    while (try rows.next()) |r| {
+        const v = r.get(0) orelse "";
+        n = @min(v.len, buf.len);
+        @memcpy(buf[0..n], v[0..n]);
+    }
+    return buf[0..n];
+}
+
 fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     const io = init.io;
     const env = init.environ_map;
@@ -357,8 +379,46 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
             if (try count(c, "SELECT count(*) FROM pg_stat_activity WHERE datname = 'ended' AND wait_event = 'PgSleep'") == 1) break;
             try io.sleep(.fromMilliseconds(50), .awake);
         } else check(false, "the slow file did not start", .{});
+        // The same number held in another database, and a foreign session waiting for it in this one:
+        // neither is the one that holds the lock here.
+        var kb: [24]u8 = undefined;
+        var lock_sql: [64]u8 = undefined;
+        const take = std.mem.print(&lock_sql, "SELECT pg_advisory_lock({s})", .{std.mem.print(&kb, "{d}", .{pgmigrate.lockKey(.{})}) catch unreachable}) catch unreachable;
+        const elsewhere = try x.fresh("elsewhere");
+        defer elsewhere.close();
+        try exec(elsewhere, take);
+        const wc = try connect(gpa, io, server.port, "ended", "postgres");
+        var waiter: Waiter = .{ .c = wc, .sql = take };
+        const wt = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+        for (0..100) |_| {
+            if (try count(c, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted") == 1) break;
+            try io.sleep(.fromMilliseconds(50), .awake);
+        } else check(false, "the foreign waiter did not queue", .{});
         // a short wait for the one that holds the lock
-        expectErr(error.Busy, pgmigrate.apply(c, &slow, .{ .wait = .fromMilliseconds(300) }, &fault), "a held lock");
+        var holder: pgmigrate.Holder = .{};
+        expectErr(error.Busy, pgmigrate.apply(c, &slow, .{ .wait = .fromMilliseconds(300), .holder = &holder }, &fault), "a held lock");
+        // the one that holds it: the backend of the runner, which is in pg_sleep
+        {
+            var wbuf: [200]u8 = undefined;
+            const want = try textInto(c, &wbuf, "SELECT pid::text || '|' || application_name || '|' || state || '|' || (backend_start IS NOT NULL)::text FROM pg_stat_activity WHERE datname = 'ended' AND wait_event = 'PgSleep'");
+            var buf: [200]u8 = undefined;
+            const got = std.mem.print(&buf, "{d}|{s}|{s}|{}", .{ holder.pid, holder.applicationName(), holder.state(), holder.backendStart().len > 0 }) catch "";
+            check(holder.found() and std.mem.eql(u8, got, want), "the holder of the lock: got '{s}', the server has '{s}'", .{ got, want });
+            check(holder.queryStart().len > 0 and holder.pid != 0, "the holder's query_start", .{});
+        }
+        // told with the holder known: the observer reads it at every `waiting`
+        {
+            const Seen = struct {
+                var pid: u32 = 0;
+                fn f(ctx: ?*anyopaque, e: pgmigrate.Event) bool {
+                    if (e == .waiting) pid = @as(*pgmigrate.Holder, @ptrCast(@alignCast(ctx.?))).pid;
+                    return true;
+                }
+            };
+            var h2: pgmigrate.Holder = .{};
+            expectErr(error.Busy, pgmigrate.apply(c, &slow, .{ .wait = .fromMilliseconds(300), .holder = &h2, .observer = .{ .ctx = &h2, .func = Seen.f } }, &fault), "a held lock, observed");
+            check(Seen.pid != 0 and Seen.pid == holder.pid, "the observer saw holder {d}, not {d}", .{ Seen.pid, holder.pid });
+        }
         const Stop = struct {
             fn no(_: ?*anyopaque, e: pgmigrate.Event) bool {
                 return e != .waiting;
@@ -367,9 +427,13 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         expectErr(error.Stopped, pgmigrate.apply(c, &slow, .{ .observer = .{ .func = Stop.no } }, &fault), "stopped while waiting");
         // another component does not wait
         const second = pgmigrate.list(&.{.{ .file = "1_other.sql", .sql = "CREATE TABLE other (id int)" }});
-        check(try pgmigrate.apply(c, &second, .{ .component = "second", .wait = .fromMilliseconds(0) }, &fault) == 1, "the other component waited", .{});
+        var untouched: pgmigrate.Holder = .{ .pid = 99 };
+        check(try pgmigrate.apply(c, &second, .{ .component = "second", .wait = .fromMilliseconds(0), .holder = &untouched }, &fault) == 1, "the other component waited", .{});
+        check(untouched.pid == 99, "a free lock asked for its holder", .{});
         try exec(c, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'ended' AND wait_event = 'PgSleep'");
         t.join();
+        wt.join();
+        wc.close(); // it holds the lock now
         check(r.err != null, "an ended backend went unnoticed", .{});
         check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'd'") == 0, "half of a file stayed", .{});
         const quick = four("CREATE TABLE d (id int)");

@@ -152,3 +152,31 @@ test "the script: a bad list is refused, the whole list is the end, every file h
     const long: [63]u8 = @splat('t');
     try pgmigrate.writeScript(&out.writer, &two, 2, .{ .table = &long, .component = &long });
 }
+
+test "the holder of the lock: the columns of the question become the texts, cut at the buffer, null is empty" {
+    const h = pgmigrate.Holder.fromColumns(&.{ "4242", "billing", "192.0.2.7", "2026-12-22 01:02:03.456789+00", "idle in transaction", "2026-12-22 01:02:04+00" });
+    try testing.expect(h.found());
+    try testing.expectEqual(@as(u32, 4242), h.pid);
+    try testing.expectEqualStrings("billing", h.applicationName());
+    try testing.expectEqualStrings("192.0.2.7", h.clientAddr());
+    try testing.expectEqualStrings("2026-12-22 01:02:03.456789+00", h.backendStart());
+    try testing.expectEqualStrings("idle in transaction", h.state());
+    try testing.expectEqualStrings("2026-12-22 01:02:04+00", h.queryStart());
+    // a Unix socket has no address; a role that may not look has no state
+    const u = pgmigrate.Holder.fromColumns(&.{ "7", "", null, null, null, null });
+    try testing.expect(u.found());
+    try testing.expectEqual(@as(usize, 0), u.clientAddr().len + u.state().len + u.queryStart().len + u.backendStart().len + u.applicationName().len);
+    // a long application name is cut, not refused; each text has its own buffer
+    const long: [100]u8 = @splat('x');
+    const c = pgmigrate.Holder.fromColumns(&.{ "1", &long, "a", "b", "c", "d" });
+    try testing.expectEqual(@as(usize, pgmigrate.Holder.max_text), c.applicationName().len);
+    try testing.expectEqualStrings("a", c.clientAddr());
+    try testing.expectEqualStrings("b", c.backendStart());
+    try testing.expectEqualStrings("c", c.state());
+    try testing.expectEqualStrings("d", c.queryStart());
+    // no pid, a pid that is no number, too few columns: nobody
+    try testing.expect(!pgmigrate.Holder.fromColumns(&.{ null, "x", "", "", "", "" }).found());
+    try testing.expect(!pgmigrate.Holder.fromColumns(&.{ "-1", "x", "", "", "", "" }).found());
+    try testing.expect(!pgmigrate.Holder.fromColumns(&.{ "5", "x" }).found());
+    try testing.expect((pgmigrate.Holder{}).pid == 0);
+}

@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — ADDED `Options.holder` (`?*pgmigrate.Holder`) and `pgmigrate.Holder`: while another program holds the advisory lock, `apply` and
+  `baseline` fill it with that session's `pid`, `application_name`, `client_addr`, `backend_start`, `state` and `query_start` (from `pg_locks` joined to
+  `pg_stat_activity`), before every `waiting` event and before `error.Busy` is returned, so that the waiting program can say who it waits for. Nothing is
+  logged; a role that may not see the other session gets the pid and empty texts, `found()` false when nobody was found. Left untouched when the lock is free.
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation of the session settings (6/6) and a check of the fuzz harness with 17 planted mutants of
   `Migration.parse`; the harness now draws versions at the edge of the history's `integer`.
 - **2026-12-21** — Fuzz harness `pgmigrate-parse` (`PGMIGRATE_FUZZ=<runs>[,<seed>]`, testkit's deterministic driver) of
