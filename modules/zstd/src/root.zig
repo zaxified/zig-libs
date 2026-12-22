@@ -724,6 +724,7 @@ test {
     _ = @import("dict_test.zig");
     _ = @import("cdict_open_test.zig");
     _ = @import("frame_open_test.zig");
+    _ = @import("codec_open_test.zig");
     _ = @import("frame_writer.zig");
     _ = @import("stream_writer.zig");
     _ = @import("stream.zig");
