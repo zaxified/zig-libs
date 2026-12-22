@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix:** `pairing.multiMillerLoop`, `pairing` and `pairingCheck` never trap. An off-curve `Q` (a hand-built `g2.Affine`; no decoder returns one, and no point of the twist, inside `G2` or not, does this) met a `std.debug.assert` (undefined behaviour in ReleaseFast) in the Miller steps; now the product is `Fp12.zero` and `pairingCheck` false. Every other value is unchanged. The doc comment of `pairingCheck` says that the subgroup check is the caller's.
+
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing test from the 2026-11-25 delta mutation run (`isSquareFp(0)` in hash-to-curve).
 - **2026-11-24** — **Faster, same results:** the Miller loop is one shared walk per batch of up to 8 pairs, over `6x+2` in NAF, with `T` in Jacobian coordinates (no `Fp2` inversion per step) and sparse line products. 2-pair Miller loop 0.23×, 2-pair pairing check 0.35× (in-process A/B); against gnark-crypto v0.19.2 3.49–4.95× → 1.84–1.93× (new `tools/bench.zig` + `tools/go_bench`, `zig build bench-bn254`). Pairings unchanged (py_ecc KATs; the old per-pair binary affine walk is the test oracle).
 - **2026-11-21** — **New:** hash to `G1` in `hash_to_curve`: `hashToCurveG1(msg, dst)` (`BN254G1_XMD:SHA-256_SVDW_RO_`, gnark-crypto `HashToG1`), `encodeToCurveG1(msg, dst)` (`..._NU_`, `EncodeToG1`) and the stages `hashToFieldFp`, `mapToCurveG1` (SVDW, `Z = 1`; `G1` has cofactor 1). Tests: gnark-crypto v0.19.2's published `G1` vectors for both suites (`u`, `Q`, output), the SVDW constants re-derived, exceptional inputs, a DST over 255 bytes. Additive.

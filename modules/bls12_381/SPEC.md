@@ -144,8 +144,9 @@ design" below.
   forming the slope, so no `Fp2.inv` runs in the loop; see "Inversion-
   free Miller loop" in the threat model. The twist group's order `r*h2`
   is odd, so no 2-torsion, and `T == ±Q` is impossible for subgroup
-  inputs (the steps assert it; see the doc comments' non-degeneracy
-  arguments). Lines are evaluated at the TWISTED image of `P` — off the
+  inputs (see the doc comments' non-degeneracy arguments); an addition
+  step that meets it anyway ORs the fact into a flag and the walk returns
+  zero. Lines are evaluated at the TWISTED image of `P` — off the
   untwisted line by a fixed `w^3` factor per line, which the final
   exponentiation provably kills (`(w^3)^((p^12-1)/r) = 1`, derivation in
   `lineEval`'s doc comment) — giving the sparse `c0.c0/c0.c1/c1.c1`
@@ -775,11 +776,14 @@ design" below.
   final exponentiation's exponents are fixed public curve constants,
   and no constant-time contortion is attempted or needed. Do NOT feed
   the pairing secret points without revisiting this (no known scheme
-  does). The pairing also assumes SUBGROUP inputs for its internal
-  non-degeneracy arguments (the steps' asserts): an on-curve but small-order non-subgroup
-  point could trap mid-loop — a loud failure, not a silent wrong value, and
-  exactly the input class the module-wide subgroup-check obligation
-  already excludes at trust boundaries.
+  does; `ibe` and `tlock` pass a key or round signature as one operand).
+  The pairing assumes SUBGROUP inputs. It is total for others, never a
+  trap: a `Q` with a walk that degenerates (order 13 on the twist, or off
+  the curve) gives `Fp12.zero` and a false `pairingCheck`, through a
+  branch-free flag and select. Any OTHER twist point outside `G2` (orders
+  23, 2713, …) still gives a value, and a cancelling pair
+  `(P, Q), (−P, Q)` with it makes `pairingCheck` true: the module-wide
+  subgroup-check obligation at trust boundaries is the caller's.
 - **Hash-to-curve is VARIABLE-TIME — deliberately, same reasoning as the
   pairing.** RFC 9380 hash-to-curve's input `msg` is, in every consumer
   this module anticipates (BLS message hashing, Part 4), PUBLIC — it is

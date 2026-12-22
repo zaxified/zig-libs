@@ -469,10 +469,12 @@ fn additionStep(t: *TwistPoint, q: TwistPoint, p: g1.Affine) Line {
 /// ```
 /// The factor is in `Fp2 ⊂ Fp6`, which the final exponentiation's `p⁶ − 1`
 /// sends to 1 (the argument `bls12_381.pairing` makes for its own
-/// projective steps), so the pairing is unchanged. `2YZ³ ≠ 0` for the
-/// same reason `doublingStep`'s `2y` is invertible.
+/// projective steps), so the pairing is unchanged. `2YZ³ ≠ 0` for every `q`
+/// on the twist, for the same reason `doublingStep`'s `2y` is invertible
+/// (the twist's order is odd). An off-curve `q` can reach `Y == 0`: `double`
+/// then gives the identity and the next `additionStepJac` records it (every
+/// walk ends with two additions).
 fn doublingStepJac(t: *g2.Jacobian, p: g1.Affine) Line {
-    std.debug.assert(!t.y.isZero() and !t.z.isZero());
     const xx = t.x.square();
     const yy = t.y.square();
     const zz = t.z.square();
@@ -494,13 +496,17 @@ fn doublingStepJac(t: *g2.Jacobian, p: g1.Affine) Line {
 /// ```
 /// c00 = Z h·y_P,   c10 = −r·x_P,   c11 = r x_q − y_q Z h
 /// ```
-/// `h ≠ 0` for the same reason `additionStep`'s `x_T − x_q` is invertible.
-fn additionStepJac(t: *g2.Jacobian, q: TwistPoint, p: g1.Affine) Line {
+/// `Z h == 0` (`T == ±q` or `T == O`) cannot happen for a `q` on the twist,
+/// subgroup member or not: none of the walk's or the tail's conditions
+/// shares a factor with the cofactor `2p − r`. An off-curve `q` can do it;
+/// the step ORs that into `degenerate` (no branch) and the walk returns
+/// zero.
+fn additionStepJac(t: *g2.Jacobian, q: TwistPoint, p: g1.Affine, degenerate: *u8) Line {
     const zz = t.z.square();
     const h = q.x.mul(zz).sub(t.x);
     const r = q.y.mul(zz).mul(t.z).sub(t.y);
-    std.debug.assert(!h.isZero());
     const z_h = t.z.mul(h);
+    degenerate.* |= @intFromBool(z_h.isZero());
     const line: Line = .{
         .c00 = mulByFp(z_h, p.y),
         .c10 = mulByFp(r, p.x).neg(),
@@ -533,6 +539,11 @@ fn additionStepJac(t: *g2.Jacobian, q: TwistPoint, p: g1.Affine) Line {
 /// multiply together. The value equals the product of the per-pair Miller
 /// values up to factors the final exponentiation removes (see
 /// `millerLoopBatch`), so `pairing`/`pairingCheck` are unchanged.
+///
+/// Never traps. An off-curve `Q` whose walk degenerates (`T` meets `±Q` or
+/// the identity) makes the whole product `Fp12.zero`, which
+/// `finalExponentiation` keeps at zero; no point of the twist does that,
+/// inside `G2` or not. That is not a subgroup check: see `pairingCheck`.
 pub fn multiMillerLoop(pairs: []const PairingPair) Fp12 {
     var f = Fp12.one;
     var i: usize = 0;
@@ -601,11 +612,11 @@ fn millerLoopBatchImpl(comptime opts: WalkOpts, pairs: []const PairingPair) Fp12
         if (live[j]) ts[j] = if (opts.projective) g2.Jacobian.fromAffine(pair.q) else .{ .x = pair.q.x, .y = pair.q.y };
     }
     const dbl = if (opts.projective) doublingStepJac else doublingStep;
-    const addStep = if (opts.projective) additionStepJac else additionStep;
     const digits = comptime if (opts.naf) ate_naf else ate_binary;
     var f = Fp12.one;
     // The top digit is 1: implicit in T = Q, f = 1.
     comptime std.debug.assert(digits[digits.len - 1] == 1);
+    var degenerate: u8 = 0; // sticky; see `additionStepJac`
     var k: usize = digits.len - 1;
     while (k > 0) {
         k -= 1;
@@ -619,7 +630,7 @@ fn millerLoopBatchImpl(comptime opts: WalkOpts, pairs: []const PairingPair) Fp12
             for (pairs, 0..) |pair, j| {
                 if (!live[j]) continue;
                 const q: TwistPoint = .{ .x = pair.q.x, .y = if (d > 0) pair.q.y else pair.q.y.neg() };
-                f = fold(opts.sparse, f, addStep(&ts[j], q, pair.p));
+                f = fold(opts.sparse, f, addStep(opts, &ts[j], q, pair.p, &degenerate));
             }
         }
     }
@@ -627,10 +638,29 @@ fn millerLoopBatchImpl(comptime opts: WalkOpts, pairs: []const PairingPair) Fp12
         if (!live[j]) continue;
         const q1 = twistFrobenius(.{ .x = pair.q.x, .y = pair.q.y });
         const q2 = twistFrobenius(q1);
-        f = fold(opts.sparse, f, addStep(&ts[j], q1, pair.p));
-        f = fold(opts.sparse, f, addStep(&ts[j], .{ .x = q2.x, .y = q2.y.neg() }, pair.p));
+        f = fold(opts.sparse, f, addStep(opts, &ts[j], q1, pair.p, &degenerate));
+        f = fold(opts.sparse, f, addStep(opts, &ts[j], .{ .x = q2.x, .y = q2.y.neg() }, pair.p, &degenerate));
     }
-    return f;
+    return ctSelectFp12(degenerate != 0, Fp12.zero, f);
+}
+
+/// The addition step of `opts`: the shipped projective one, or the affine
+/// one of the oracle walks (which has no degenerate flag).
+inline fn addStep(comptime opts: WalkOpts, t: anytype, q: TwistPoint, p: g1.Affine, degenerate: *u8) Line {
+    return if (opts.projective) additionStepJac(t, q, p, degenerate) else additionStep(t, q, p);
+}
+
+/// `a` if `cond`, else `b`, without a branch (`Fp2.ctSelect` per slot).
+fn ctSelectFp12(cond: bool, a: Fp12, b: Fp12) Fp12 {
+    return .{ .c0 = ctSelectFp6(cond, a.c0, b.c0), .c1 = ctSelectFp6(cond, a.c1, b.c1) };
+}
+
+fn ctSelectFp6(cond: bool, a: Fp6, b: Fp6) Fp6 {
+    return .{
+        .c0 = Fp2.ctSelect(cond, a.c0, b.c0),
+        .c1 = Fp2.ctSelect(cond, a.c1, b.c1),
+        .c2 = Fp2.ctSelect(cond, a.c2, b.c2),
+    };
 }
 
 inline fn fold(comptime sparse: bool, f: Fp12, l: Line) Fp12 {
@@ -687,10 +717,9 @@ fn multiMillerLoopBinaryRef(pairs: []const PairingPair) Fp12 {
 /// (Transcribe verbatim from `bls12_381.pairing.finalExpEasyPart` — the
 /// identity is curve-independent; only the surrounding `Fp12`/`Fp6`
 /// primitive TYPES differ, and this module's own `fp12.zig` already
-/// supplies byte-identical-shaped ones.) `f.inv()` on a well-formed,
-/// non-degenerate Miller-loop output is always a UNIT of `Fp12*` (never
-/// zero) by construction — same reasoning as `bls12_381`'s own
-/// `catch unreachable` on this step.
+/// supplies byte-identical-shaped ones.) The Miller value of a
+/// non-degenerate walk is a UNIT of `Fp12*`; the zero a degenerate walk
+/// returns stays zero (`finalExpEasyPart`).
 ///
 /// **Hard part** — raises the easy part's output (now guaranteed in the
 /// order-`(p^4-p^2+1)` cyclotomic subgroup, `Fp12.cyclotomicSquare`'s own
@@ -739,13 +768,14 @@ fn finalExponentiation(f: Fp12) Gt {
 /// `finalExponentiation`'s doc comment (the identities are `fp12.zig`'s
 /// own documented ones: `f^(p^6-1) = conjugate(f)·f^-1` from
 /// `Fp12.conjugate`'s doc comment, and `c^(p^2+1) = frobenius²(c)·c`
-/// from `Fp12.cyclotomicSquare`'s day-one test oracle). `f.inv()` is
-/// total here — a well-formed Miller-loop output is always a unit of
-/// `Fp12*` (see the doc comment above; same `catch unreachable`
-/// reasoning as `bls12_381`'s).
+/// from `Fp12.cyclotomicSquare`'s day-one test oracle). Zero (a degenerate
+/// walk, see `multiMillerLoop`) maps to zero: the inverse is taken of 1
+/// instead, by a select, and the product with `conjugate(0) = 0` is zero.
+/// Any other element of the field `Fp12` is a unit.
 fn finalExpEasyPart(f: Fp12) Fp12 {
     // f^(p^6-1) = conjugate(f) * f^-1.
-    const c = f.conjugate().mul(f.inv() catch unreachable);
+    const unit = ctSelectFp12(f.isZero(), Fp12.one, f);
+    const c = f.conjugate().mul(unit.inv() catch unreachable);
     // c^(p^2+1) = frobenius^2(c) * c — result lands in the cyclotomic
     // subgroup (order dividing p^4-p^2+1), cyclotomicSquare's precondition.
     return c.frobenius().frobenius().mul(c);
@@ -854,6 +884,12 @@ fn cyclotomicPowX(f: Fp12) Fp12 {
 /// with the single-pair Miller loop, routed through `multiMillerLoop` (so
 /// it inherits that function's infinity special-case for free) — the
 /// module's primary single-pair entry point.
+///
+/// `p` and `q` must be members of `G1` and `G2`: every decoder of `g1`/`g2`
+/// except `g2.fromBytesUnchecked`, and `hashToCurve*`/`encodeToCurve*` (not
+/// `mapToCurveG2`), return only such points. For any other point the result has no meaning, though it is
+/// defined and never traps (`Fp12.zero` when the walk degenerates); check a
+/// `q` from elsewhere with `subgroupCheck` first.
 pub fn pairing(p: g1.Affine, q: g2.Affine) Gt {
     return finalExponentiation(multiMillerLoop(&.{.{ .p = p, .q = q }}));
 }
@@ -868,6 +904,12 @@ pub fn pairing(p: g1.Affine, q: g2.Affine) Gt {
 /// Miller value into one `Fp12`; `finalExponentiation` is a group
 /// homomorphism on `Fp12*`, so ONE call over the accumulated product
 /// equals the product of `N` separate final exponentiations.
+///
+/// **Subgroup membership is the caller's.** A `Q` that did not come from the
+/// checking decoder or from `hashToCurveG2`/`encodeToCurveG2` needs `subgroupCheck` first: the
+/// pairing is odd in `P` for any curve point `Q`, so the cancelling pair
+/// `(P, Q), (−P, Q)` makes the check TRUE for a `Q` outside `G2` as well.
+/// The empty product is true.
 pub fn pairingCheck(pairs: []const PairingPair) bool {
     return finalExponentiation(multiMillerLoop(pairs)).eql(Fp12.one);
 }
@@ -1089,7 +1131,9 @@ test "sparse line multiply == dense Fp12.mul by the promoted line" {
         try std.testing.expect(mulByLine(f, la).eql(f.mul(lineValue(la))));
         var tj = g2.Jacobian.fromAffine(pr.q);
         const ldj = doublingStepJac(&tj, pr.p); // c00 a full Fp2 value
-        const laj = additionStepJac(&tj, .{ .x = pr.q.x, .y = pr.q.y }, pr.p);
+        var degenerate: u8 = 0;
+        const laj = additionStepJac(&tj, .{ .x = pr.q.x, .y = pr.q.y }, pr.p, &degenerate);
+        try std.testing.expectEqual(@as(u8, 0), degenerate);
         try std.testing.expect(mulByLine(f, ldj).eql(f.mul(lineValue(ldj))));
         try std.testing.expect(mulByLine(f, laj).eql(f.mul(lineValue(laj))));
         // each coefficient alone, so a slot mix-up cannot cancel out
@@ -1270,4 +1314,104 @@ fn powBig(a: Fp12, e: []const u8) Fp12 {
         }
     }
     return acc;
+}
+
+fn expectGtMember(e: Fp12) !void {
+    try std.testing.expect(!e.isZero());
+    var acc = Fp12.one;
+    for (@import("scalar.zig").r_bytes) |byte| {
+        for (0..8) |i| {
+            acc = acc.square();
+            if ((byte << @intCast(i)) & 0x80 != 0) acc = acc.mul(e);
+        }
+    }
+    try std.testing.expect(acc.eql(Fp12.one));
+}
+
+test "no-panic: finalExponentiation maps zero to zero and nothing else" {
+    try std.testing.expect(finalExponentiation(Fp12.zero).isZero());
+    try std.testing.expect(finalExponentiation(Fp12.one).eql(Fp12.one));
+    // One nonzero slot is a unit, wherever it is.
+    var lone = Fp12.zero;
+    lone.c1.c2.c1 = Fp.one;
+    try expectGtMember(finalExponentiation(lone));
+}
+
+test "no-panic: an honest identity in a pair still contributes 1" {
+    const g = g1.Affine.generator;
+    const h = g2.Affine.generator;
+    const p0 = g1.Affine.identity;
+    const q0 = g2.Affine.identity;
+    const e = pairing(g, h);
+    try std.testing.expect(!e.isZero());
+    // A single pair, each side and both.
+    for ([_]PairingPair{ .{ .p = p0, .q = h }, .{ .p = g, .q = q0 }, .{ .p = p0, .q = q0 } }) |pair| {
+        try std.testing.expect(multiMillerLoop(&.{pair}).eql(Fp12.one));
+        try std.testing.expect(pairing(pair.p, pair.q).eql(Fp12.one));
+        try std.testing.expect(pairingCheck(&.{pair}));
+    }
+    // A mixed batch is the batch without them: once not 1, once 1.
+    try std.testing.expect(finalExponentiation(multiMillerLoop(&.{
+        .{ .p = p0, .q = h }, .{ .p = g, .q = h }, .{ .p = g, .q = q0 },
+    })).eql(e));
+    try std.testing.expect(pairingCheck(&.{
+        .{ .p = g, .q = h },
+        .{ .p = p0, .q = h },
+        .{ .p = g1Gen().negate().toAffine(), .q = h },
+        .{ .p = g, .q = q0 },
+    }));
+    // All identities, over more than one batch; and no pair at all.
+    const all: [2 * miller_batch_max + 1]PairingPair = @splat(.{ .p = p0, .q = q0 });
+    try std.testing.expect(multiMillerLoop(&all).eql(Fp12.one));
+    try std.testing.expect(pairingCheck(&all));
+    try std.testing.expect(pairingCheck(&.{}));
+}
+
+/// A pair whose walk degenerates is refused in every position: alone, beside
+/// its mirror image, among good pairs whose product is 1, and in either of
+/// two batches.
+fn expectRefused(q: g2.Affine) !void {
+    const g = g1.Affine.generator;
+    const neg_g = g1Gen().negate().toAffine();
+    const h = g2.Affine.generator;
+    const bad: PairingPair = .{ .p = g, .q = q };
+    const mirror: PairingPair = .{ .p = neg_g, .q = q };
+    try std.testing.expect(multiMillerLoop(&.{bad}).isZero());
+    try std.testing.expect(pairing(g, q).isZero());
+    try std.testing.expect(!pairingCheck(&.{bad}));
+    try std.testing.expect(!pairingCheck(&.{ bad, mirror }));
+    const good = [2]PairingPair{ .{ .p = g, .q = h }, .{ .p = neg_g, .q = h } };
+    try std.testing.expect(pairingCheck(&good));
+    try std.testing.expect(!pairingCheck(&.{ bad, good[0], good[1], mirror }));
+    try std.testing.expect(!pairingCheck(&.{ good[0], bad, good[1] }));
+    var many: [2 * miller_batch_max]PairingPair = undefined;
+    for (&many, 0..) |*m, i| m.* = good[i % 2];
+    try std.testing.expect(pairingCheck(&many));
+    many[1] = bad;
+    many[3] = mirror;
+    try std.testing.expect(!pairingCheck(&many));
+    many[1] = good[1];
+    many[3] = good[1];
+    many[miller_batch_max + 1] = bad;
+    many[miller_batch_max + 3] = mirror;
+    try std.testing.expect(!pairingCheck(&many));
+}
+
+test "no-panic: an off-curve Q whose doubling reaches y = 0 is refused" {
+    // (1, 0): on y^2 = x^3 - 1, of order 2 there. (0, 0): every line is zero.
+    try expectRefused(.{ .x = Fp2.one, .y = Fp2.zero });
+    try expectRefused(.{ .x = Fp2.zero, .y = Fp2.zero });
+}
+
+test "no-panic: a curve point outside G2 walks to the end; its check is the caller's" {
+    // `mapToCurveG2` returns twist points before the cofactor is cleared.
+    const q = @import("hash_to_curve.zig").mapToCurveG2(Fp2.one);
+    try std.testing.expect(!g2.Jacobian.fromAffine(q).subgroupCheck());
+    const e = pairing(g1.Affine.generator, q);
+    try expectGtMember(e);
+    // The documented trap: a cancelling pair is accepted without the check.
+    try std.testing.expect(pairingCheck(&.{
+        .{ .p = g1.Affine.generator, .q = q },
+        .{ .p = g1Gen().negate().toAffine(), .q = q },
+    }));
 }
