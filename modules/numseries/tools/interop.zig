@@ -495,6 +495,24 @@ fn gapSteps(a: *pg.conn.Conn, gpa: std.mem.Allocator, buf: *[32]u8) !void {
         const l = try store.gaps(a, arena, gp, dec16, &later, 10);
         check(l.len == 1 and l[0].number == 4, "an explained number now in use is no gap", .{});
     }
+    // a reason written for a number that is used afterwards (3 here) stays in the table but is no gap's
+    try store.explainGap(a, gp, dec16, 3, "temporary", &.{});
+    {
+        const g = try store.gaps(a, arena, gp, dec16, &used, 10);
+        check(g.len == 2 and g[0].number == 2 and g[1].number == 4, "gaps around a stale reason: {any}", .{g});
+        check(g.len == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "voided: 'test' \u{10d}ek") and g[1].reason != null and std.mem.eql(u8, g[1].reason.?, "test"), "a stale reason between two gaps shifted the others", .{});
+    }
+    // the largest counter and the smallest, and a number no bigint holds
+    const tiny: numseries.Series = .{ .code = "GTINY", .pattern = try .parse("T{#}"), .mode = .sequence };
+    for (1..10) |_| _ = try store.next(a, tiny, dec16, buf);
+    const tiny_used = [_]u64{ 2, 3, 4, 5, 6, 7, 8 };
+    try store.explainGap(a, tiny, dec16, 9, "last", &tiny_used);
+    try store.explainGap(a, tiny, dec16, 1, "first", &tiny_used);
+    {
+        const g = try store.gaps(a, arena, tiny, dec16, &tiny_used, 10);
+        check(g.len == 2 and g[0].number == 1 and g[1].number == 9 and std.mem.eql(u8, g[0].reason orelse "", "first") and std.mem.eql(u8, g[1].reason orelse "", "last"), "the smallest and the largest counter", .{});
+    }
+    expectErr("a number above every bigint", store.explainGap(a, tiny, dec16, std.math.maxInt(u64), "x", &tiny_used), error.NotTaken);
     // a number a rollback gave back was never taken; one taken in this transaction can be explained
     try exec(a, "BEGIN");
     _ = try store.next(a, gp, dec16, buf);
@@ -519,6 +537,15 @@ fn gapSteps(a: *pg.conn.Conn, gpa: std.mem.Allocator, buf: *[32]u8) !void {
         check(g.len == 1 and g[0].number == 2 and g[0].reason != null and std.mem.eql(u8, g[0].reason.?, "voided"), "a fiscal year's gap and reason", .{});
         const next_year = try store.gaps(a, arena, fy, .{ .year = 2027, .month = 4, .day = 1 }, &.{}, 10);
         check(next_year.len == 1 and next_year[0].number == 1 and next_year[0].reason == null, "the next fiscal year has its own gaps", .{});
+    }
+    // one number, two fiscal years: each keeps its own reason
+    try store.explainGap(a, fy, .{ .year = 2026, .month = 6, .day = 1 }, 1, "first year", &.{});
+    try store.explainGap(a, fy, .{ .year = 2027, .month = 6, .day = 1 }, 1, "second year", &.{});
+    {
+        const g1 = try store.gaps(a, arena, fy, .{ .year = 2026, .month = 12, .day = 1 }, &.{3}, 10);
+        const g2 = try store.gaps(a, arena, fy, .{ .year = 2027, .month = 12, .day = 1 }, &.{}, 10);
+        check(g1.len == 2 and std.mem.eql(u8, g1[0].reason orelse "", "first year"), "the first year's reason", .{});
+        check(g2.len == 1 and std.mem.eql(u8, g2[0].reason orelse "", "second year"), "the second year's reason", .{});
     }
     expectErr("a number of the other fiscal year", store.explainGap(a, fy, .{ .year = 2027, .month = 4, .day = 1 }, 2, "x", &.{}), error.NotTaken);
     // the table itself
