@@ -551,6 +551,7 @@ test "sweep shadings that cannot be drawn are refused and leave the document as 
     try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .start_angle = 0, .end_angle = 361, .area = area, .stops = &two }));
     try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = 0, .y = 0, .w = 0, .h = 10 }, .stops = &two }));
     try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = 0, .y = 0, .w = 10, .h = -1 }, .stops = &two }));
+    try testing.expectError(error.BadShading, d.addSweepShading(.{ .cx = 0, .cy = 0, .area = .{ .x = 0, .y = 0, .w = 10, .h = 0 }, .stops = &two }));
     try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = nan, .cy = 0, .area = area, .stops = &two }));
     try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = inf, .area = area, .stops = &two }));
     try testing.expectError(error.BadNumber, d.addSweepShading(.{ .cx = 0, .cy = 0, .start_angle = nan, .area = area, .stops = &two }));
