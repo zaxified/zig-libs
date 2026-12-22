@@ -563,10 +563,11 @@ test "listSequences: columns by position, owner, identity flag, a repeated owner
     // columns: schema, name, type, start, increment, min, max, cache, cycle, deptype, owner table, owner column
     const script = comptime trust_ok ++ result(12, &.{
         &.{ "Odd Schema", "Odd Seq", "bigint", "10", "-5", "-9223372036854775808", "-1", "7", "t", null, null, null },
+        &.{ "Odd Schema", "Odd Seq", "bigint", "99", "99", "99", "99", "99", "f", "a", "ignored", "x" },
         &.{ "public", "customer_id_seq", "integer", "1", "1", "1", "2147483647", "1", "f", "a", "customer", "id" },
         &.{ "public", "customer_id_seq", "integer", "9", "9", "9", "9", "9", "t", "a", "other", "zz" },
         &.{ "public", "other_seq", "bigint", "2", "2", "2", "2", "2", "f", null, null, null },
-        &.{ "sales", "customer_id_seq", "bigint", "3", "3", "3", "3", "3", "f", null, null, null },
+        &.{ "sales", "other_seq", "bigint", "3", "3", "3", "3", "3", "f", null, null, null },
         &.{ "sales", "item_id_seq", "smallint", "1", "1", "1", "32767", "1", "f", "i", "item", "id" },
     }) ++ result(12, &.{});
     try scripted(script, struct {
@@ -597,7 +598,7 @@ test "listSequences: columns by position, owner, identity flag, a repeated owner
             try testing.expectEqual(@as(i64, 2), ss[2].start);
             try testing.expect(ss[2].owner == null);
             try testing.expectEqualStrings("sales", ss[3].schema);
-            try testing.expectEqualStrings("customer_id_seq", ss[3].name);
+            try testing.expectEqualStrings("other_seq", ss[3].name);
             try testing.expectEqual(@as(i64, 3), ss[3].cache);
             try testing.expectEqualStrings("smallint", ss[4].data_type);
             try testing.expectEqual(@as(i64, 32767), ss[4].max);
