@@ -338,10 +338,8 @@ fn isoInterval(text: []const u8) Error!Interval {
         // a sign belongs to the year alone
         var year_text = parts.next().?;
         var negative = false;
-        if (year_text.len > 0 and (year_text[0] == '-' or year_text[0] == '+')) {
-            negative = year_text[0] == '-';
-            year_text = year_text[1..];
-        }
+        // a `-` splits off an empty piece, handled below; only `+` can stand here
+        if (year_text.len > 0 and year_text[0] == '+') year_text = year_text[1..];
         if (year_text.len == 0 and date_part.len > 0 and date_part[0] == '-') {
             // `-0001-02-03` splits into an empty piece first
             negative = true;

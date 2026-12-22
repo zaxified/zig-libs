@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-21 (1479/1553, 74 eq) · src 773eed265496661f
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1611/1689, 78 eq) · src e402caf520e8be67
 
 **Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -145,6 +145,11 @@ America/St_Johns (about 34,150 vectors each, some 2,250 of them with the two fun
 interval times a number, `age` and `justify_*`, the same day and the same seeds and zones: about 34,550 vectors each,
 some 1,800 with the new operations, no difference.
 
+With the rest of the temporal types, 2026-12-22, against 17.12: seeds 11 to 13 in Europe/Prague, 14 in
+Australia/Lord_Howe and 15 in America/St_Johns (about 37,400 vectors each, `# today` header for `age(x)`); the
+first run found one difference (a `timestamptz` at the end of the range cast to `timestamp` east of UTC, fixed),
+the final code differs nowhere. The committed file now holds 8,832 answers.
+
 **Anchor grade:** class B · oracle EXTERNAL
 
 ## Verification
@@ -184,6 +189,22 @@ of a second all the way to the day, the ISO year and week before the era. Equiva
 start (the end is at most the length either way), the borrow of a month from the year in `age` (the result counts
 `year * 12 + months`), floor for truncation in `justify_days`/`justify_hours` (the sign fix-up after it gives back
 the same fields). On the final code 67 mutants, 63 killed, 4 equivalent, 0 open.
+
+**Delta mutation 2026-12-22 (the rest of the temporal types: `extract` fields, `date_trunc` of an interval and with a
+zone, `AT TIME ZONE`, zone names in literals, `@`/`ago`/ISO 8601 intervals, `age(x)`; 136 mutants, 132 killed, 4
+equivalent, 0 open).** First pass 120 of 138 killed, 18 survivors. Two were code with no effect, removed with their
+mutants: the empty-interval test in front of `ago` (the check after the loop gives the same refusal) and the `-`
+branch of the alternative ISO year (a `-` always splits off an empty piece first). Twelve were killed by new tests
+(answers of PostgreSQL 17.12): a zone name after `BC` with two spaces, the sign of `P-0001-02-03T...`, decades before the
+era (the `yr - 1` of the truncation), `timezone_hour`/`timezone_minute` west of UTC with a half hour (session zone
+America/St_Johns: truncation toward zero, not floor), and malformed ISO intervals (`P0001-02-03-04`, `P1:00:00`,
+`PT1.5:30:00`, `PT1Y`, `PT1W`, `P1S`, `P1DT-02:00:00`). Equivalent: the slash test of `zoneNamed` (every zone name
+without a slash that is not UTC, GMT or Z is a link or absent in the data, and a link is refused one line later);
+the unknown-literal coercion of the zone in `timezoneOf` (a literal is typed text already, the coercion only clears a
+flag nothing reads); the type test of the zone argument of `date_trunc` (`coerce` to text refuses the same types with
+the same error); the `BC ` test after a time (it holds whenever ` BC ` stands in the text before the zone, and when it
+does not, the three characters dropped without it leave a text that is no zone and no offset, since a ` BC ` cannot be
+inside a zone name).
 
 ## What is deliberately not done
 
