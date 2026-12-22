@@ -3311,12 +3311,23 @@ pub const Channel = struct {
             // way TLS would), and `opcua`'s `meta.platform = .any` means
             // this module avoids a posix-only `clock_gettime` dependency.
             .timestamp = 0,
-            .request_handle = ch.request_id + 1,
+            .request_handle = ch.request_id +% 1,
             .return_diagnostics = 0,
             .audit_entry_id = null,
             .timeout_hint = timeout_hint_ms,
             .additional_header = no_additional_header,
         };
+    }
+
+    const max_response_chunks = 1024;
+
+    /// Service calls only ever ride OPN, MSG and CLO; anything else from the
+    /// caller is refused before a byte is written or read.
+    fn checkServiceMessageType(message_type: transport.MessageType) error{BadMessageType}!void {
+        switch (message_type) {
+            .open_secure_channel, .message, .close_secure_channel => {},
+            else => return error.BadMessageType,
+        }
     }
 
     /// Encode `request` behind `request_type_id`, wrap it in the
@@ -3331,6 +3342,7 @@ pub const Channel = struct {
         request: Request,
         comptime encodeFn: fn (*encoding.Encoder, Request) encoding.EncodeError!void,
     ) ServiceError!void {
+        try checkServiceMessageType(message_type);
         var allocating = std.Io.Writer.Allocating.init(ch.allocator);
         defer allocating.deinit();
         var e = encoding.Encoder.init(&allocating.writer);
@@ -3377,8 +3389,8 @@ pub const Channel = struct {
             else => unreachable, // service calls only ever ride OPN/MSG/CLO
         }
 
-        ch.sequence_number += 1;
-        ch.request_id += 1;
+        ch.sequence_number +%= 1;
+        ch.request_id +%= 1;
         try e.writer.writeInt(u32, ch.sequence_number, .little);
         try e.writer.writeInt(u32, ch.request_id, .little);
 
@@ -3451,12 +3463,18 @@ pub const Channel = struct {
         comptime decodeFn: fn (*encoding.Decoder) encoding.DecodeError!Response,
         comptime responseResult: fn (Response) encoding.StatusCode,
     ) ServiceError!Response {
+        try checkServiceMessageType(message_type);
         var scratch: [max_message_size]u8 = undefined;
+        var chunk_count: usize = 0;
         var assembler = transport.MessageChunkAssembler.init(&scratch);
 
         const full: []const u8 = while (true) {
             var chunk_buf: [max_chunk_body]u8 = undefined;
             const chunk = try ch.conn.recvChunk(&chunk_buf);
+            // Empty intermediate chunks add nothing to the assembler, so its
+            // size bound alone would let a server keep this loop for ever.
+            chunk_count += 1;
+            if (chunk_count > max_response_chunks) return error.MessageTooLarge;
             if (chunk.header.message_type == .error_msg) return error.ServerError;
             if (chunk.header.message_type != message_type) return error.BadMessageType;
 
@@ -5159,4 +5177,48 @@ test "recvService: ERR, a foreign message type and a foreign RequestId are each 
     var bad_buf: [512]u8 = undefined;
     try testing.expectError(error.BadServiceResult, scriptedRecv(.message, 1, hostile_response.readResponse(&bad_buf, 0x80390000), &seen));
     try testing.expectEqual(@as(encoding.StatusCode, 0x80390000), seen.last_service_result);
+}
+
+// ── no-panic sweep ──────────────────────────────────────────────────────────
+
+test "sweep: a message type that carries no service call is refused, not unreachable" {
+    var out_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var in: std.Io.Reader = .fixed("");
+    var conn = transport.Connection.init(&in, &out);
+    var ch: Channel = .{ .conn = &conn, .allocator = testing.allocator };
+    const request: CloseSecureChannelRequest = .{ .request_header = ch.nextRequestHeader(null_node_id, 0) };
+    try testing.expectError(error.BadMessageType, ch.sendService(.hello, type_id.close_secure_channel_request, CloseSecureChannelRequest, request, encodeCloseSecureChannelRequest));
+    try testing.expectError(error.BadMessageType, ch.recvService(.acknowledge, CloseSecureChannelResponse, type_id.close_secure_channel_response, decodeCloseSecureChannelResponse, closeChannelResultForSweep));
+}
+
+fn closeChannelResultForSweep(r: CloseSecureChannelResponse) encoding.StatusCode {
+    return r.response_header.service_result;
+}
+
+test "sweep: the request and sequence counters of a channel wrap instead of overflowing" {
+    var out_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var in: std.Io.Reader = .fixed("");
+    var conn = transport.Connection.init(&in, &out);
+    var ch: Channel = .{ .conn = &conn, .allocator = testing.allocator, .sequence_number = std.math.maxInt(u32), .request_id = std.math.maxInt(u32) };
+    const request: CloseSecureChannelRequest = .{ .request_header = ch.nextRequestHeader(null_node_id, 0) };
+    try ch.sendService(.close_secure_channel, type_id.close_secure_channel_request, CloseSecureChannelRequest, request, encodeCloseSecureChannelRequest);
+    try testing.expectEqual(@as(u32, 0), ch.sequence_number);
+    try testing.expectEqual(@as(u32, 0), ch.request_id);
+}
+
+test "sweep: a server that sends empty intermediate chunks forever is refused" {
+    var wire: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer wire.deinit();
+    for (0..1100) |_| {
+        // MSG, 'C', 24 bytes: channel id, token id, sequence number, request id 1, no payload
+        try wire.writer.writeAll("MSGC\x18\x00\x00\x00\x07\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00");
+    }
+    var out_buf: [16]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var in: std.Io.Reader = .fixed(wire.written());
+    var conn = transport.Connection.init(&in, &out);
+    var ch: Channel = .{ .conn = &conn, .allocator = testing.allocator, .request_id = 1 };
+    try testing.expectError(error.MessageTooLarge, ch.recvService(.message, CloseSecureChannelResponse, type_id.close_secure_channel_response, decodeCloseSecureChannelResponse, closeChannelResultForSweep));
 }
