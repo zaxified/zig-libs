@@ -2687,6 +2687,13 @@ interop_take_one() {
     # reads the same variable); without it the program uses `python3`.
     local prog_args=()
     [[ "$m" == opcua && -n "${OPCUA_PYTHON:-}" ]] && prog_args=(--python "$OPCUA_PYTHON")
+    # safelink's peer (ada in a venv, the WPT URL cases beside it): where
+    # scripts/lib/ci-environment.sh puts it; without it the program's own default.
+    local safelink_peer="$HOME/.local/share/zig-libs/oracle-venvs/safelink"
+    if [[ "$m" == safelink && -x "$safelink_peer/bin/python" ]]; then
+        prog_args=(--python "$safelink_peer/bin/python")
+        [[ -s "$safelink_peer/urltestdata.json" ]] && prog_args+=(--wpt "$safelink_peer/urltestdata.json")
+    fi
     # ⭐ `--check` ON CI (2026-10-07): a program that has it compares the
     # re-taken anchor with the committed one. Without it the run rewrites
     # the committed vectors on the runner and only the peer's own verdict

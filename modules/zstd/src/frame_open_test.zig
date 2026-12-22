@@ -978,6 +978,7 @@ fn seqBlock(buf: []u8, seqs: []seqapi.Sequence, seed: u32) usize {
 }
 
 test "a block of no sequences hands the old sequence tables on (ZSTD_entropyCompressSeqStore_internal)" {
+    if (!@import("params.zig").all_strategies) return error.SkipZigTest;
     // block 3 of [B, q-run, B] is block 2 of [B, B]: the run's block has no
     // sequences, and the tables of B stand for the block after it
     const gpa = std.testing.allocator;

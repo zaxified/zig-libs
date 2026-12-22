@@ -19,8 +19,10 @@ pub const Release = struct {
     released: i64,
     expires: ?i64 = null,
     files: []const Built,
-    /// The level of zstd for a file with `zstd` set.
-    zstd_level: i32 = 19,
+    /// The level of zstd for a file with `zstd` set and for the patches of `from`. A build
+    /// without zstd's slower strategies (`-Dprofile=small`, `-Dzstd-all-strategies=false`)
+    /// has no level 19: the default is then 3, and a level it lacks is `error.LevelUnsupported`.
+    zstd_level: i32 = if (zstd.all_strategies) 19 else 3,
 
     pub const Built = struct {
         /// As `selfupdate.native_target` of that build: `x86_64-windows`.
@@ -129,10 +131,10 @@ fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8, zst
             const n = try r.interface.readSliceShort(buf);
             hash.update(buf[0..n]);
             size += n;
-            try z.writer.writeAll(buf[0..n]);
+            z.writer.writeAll(buf[0..n]) catch |e| return z.err orelse e;
             if (n < buf.len) break;
         }
-        try z.finish(); // (an empty file is refused below, and its temporary file is not kept)
+        z.finish() catch |e| return z.err orelse e; // (an empty file is refused below, and its temporary file is not kept)
         try fw.interface.flush();
         stored = fw.logicalPos();
     } else while (true) {

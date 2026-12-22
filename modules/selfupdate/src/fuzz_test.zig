@@ -200,7 +200,8 @@ fn dpayload(comptime S: type, src: *S, a: std.mem.Allocator) ![]u8 {
 fn frames(comptime S: type, src: *S, a: std.mem.Allocator, data: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     const parts = 1 + src.index(3);
-    const levels = [_]i32{ -5, 1, 3, 9 };
+    // level 9 is a strategy the small profile leaves out
+    const levels = [_]i32{ -5, 1, 3, if (zstd.all_strategies) 9 else 2 };
     const level = levels[src.index(levels.len)];
     const checksum = src.index(2) == 0;
     var from: usize = 0;
