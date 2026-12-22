@@ -184,9 +184,10 @@ pub fn plogFor(min: u32, max: u32, p: f64) Error!u8 {
     return error.ProbabilityOutOfRange;
 }
 
-/// `max_p`: `probability * 2^32`, truncated to 32 bits.
+/// `max_p`: `probability * 2^32`, truncated to 32 bits. NaN and negative values
+/// give 0 (`plogFor` is where a probability outside (0, 1] is refused).
 pub fn maxPFor(p: f64) u32 {
-    const v: u64 = @intFromFloat(p * 4294967296.0);
+    const v = std.math.lossyCast(u64, p * 4294967296.0);
     return @truncate(v);
 }
 
@@ -212,8 +213,9 @@ pub fn stabFor(wlog: u8, scell_log: u8, ticks: u32) [qdisc.red_stab_len]u8 {
     const t: f64 = @floatFromInt(ticks);
     var out: [qdisc.red_stab_len]u8 = undefined;
     for (out[0..255], 0..) |*b, i| {
-        const x: i32 = @bitCast(@as(u32, @truncate(@as(u64, i) << @intCast(scell_log))));
-        const n: i64 = @intFromFloat(k * @as(f64, @floatFromInt(x)) / t);
+        const x: i32 = @bitCast(@as(u32, @truncate(@as(u64, i) << @intCast(@min(scell_log, 63)))));
+        // `wlog` 0 makes `k` infinite and `ticks` 0 divides by zero.
+        const n = std.math.lossyCast(i64, k * @as(f64, @floatFromInt(x)) / t);
         b.* = if (n < 0) 31 else @intCast(@min(n, 31));
     }
     out[255] = 31;
@@ -590,4 +592,17 @@ test "refusals" {
     try testing.expectError(error.BadThresholds, deriveRed(.{ .limit = 100000, .min = 10000, .max = 9000, .avpkt = 1000, .burst = 20 }, ps));
     try testing.expectError(error.BadThresholds, deriveSfqRed(.{ .flow_limit = 100000, .min = 10000, .max = 5000 }));
     try testing.expectError(error.MissingParameter, deriveSfqRed(.{ .flow_limit = 0 }));
+}
+
+test "no-panic: maxPFor and stabFor take any argument" {
+    try testing.expectEqual(@as(u32, 0), maxPFor(std.math.nan(f64)));
+    try testing.expectEqual(@as(u32, 0), maxPFor(-0.5));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), maxPFor(1.0e30));
+    try testing.expectEqual(@as(u32, 1 << 31), maxPFor(0.5));
+    // Weight 0 (`k` infinite), a zero transmit time and a shift past 64 bits.
+    try testing.expectEqual(@as(u8, 31), stabFor(0, 3, 100)[1]);
+    try testing.expectEqual(@as(u8, 31), stabFor(4, 3, 0)[1]);
+    try testing.expectEqual(@as(u8, 0), stabFor(4, 200, 100)[1]);
+    try testing.expectEqual(@as(u8, 31), stabFor(4, 200, 100)[255]);
+    _ = scellLogFor(0, 0);
 }
