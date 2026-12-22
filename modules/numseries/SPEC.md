@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-17 · mutation 2026-12-22 (296/300, 4 eq) · src be4db80170b82565
 
-**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret
+**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret · panic 2026-12-22 (every pub entry point read; no defect a caller value or a user's text reaches; 1 LOW noted)
 
 **Performance:** n/a — one statement per document; a gapless series is serialized by design
 
@@ -167,6 +167,11 @@ state.
 
 ## Backlog / deferred
 
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** a `Pattern` is what `parse` returns. One built by hand whose `len` does not match its tokens indexes
+past a text in `match` and reaches the `unreachable` of the private `cellAt` through `mayCollide`; one with
+`counter_digits` of 20 or more overflows `maxCounter`, and `tokens_len` above 16 slices past the array.
+No text a user types produces such a value.
+
 - **Detect a changed fiscal start month** (review 2026-12-22): a series whose `fiscal_start_month` changes while it has
   numbers starts fresh counters (`FY2026-04` beside `FY2026-01`), so the same number can be issued twice under
   one year label unless the consumer carries the counter over (`setCounter`/`adopt`). Uniqueness is what the
@@ -205,3 +210,13 @@ state.
   `Series.numberYear`/`periodKey`/`format`.
 - ~~**A reason table for explained gaps**~~ (Flexi, Money) — done 2026-12-22: `Store.explainGap`,
   `Store.gaps`, the table `numseries_gap` (`Store.gap_table`).
+
+## No-panic sweep 2026-12-22
+
+Every pub entry point was read for two things: data and limits come back as errors, and no check of a
+caller's value is an `assert` or `unreachable`. Nothing needed a fix for a date, a pattern text, a number
+read back, a counter value or a buffer: the counter at its maximum is `CounterExhausted` (also in the
+database: the upsert's `WHERE` refuses it), a date outside the calendar or a fiscal year outside 0 to 9999
+is `InvalidDate`, a short buffer is `NoSpaceLeft` or `null`, `gaps` does work bounded by the lengths of its
+two slices. The `catch unreachable` around the period keys, the decimal texts and the fixed SQL prefixes are
+internal: the buffers are sized for a valid date, a `u64` and the literal they hold.
