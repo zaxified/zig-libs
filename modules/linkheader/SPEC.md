@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 8288 / requests `Response.links` (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-25 (92/93, 1 eq) · src f3242446e840a487
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (97/98, 1 eq) · src acba405531aada3b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LINKHEADER_FUZZ) · ct n/a — Link header parsing (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: no data-reachable panic, parsing is allocation-free and linear, builder refuses what it cannot write; one first-wins inconsistency for an empty rel is in the backlog)
 
@@ -135,6 +135,7 @@ deterministic driver, harnesses `linkheader-parse`, `linkheader-roundtrip`, `lin
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
 - **Delta mutation 2026-11-25:** 52 mutants, 52 killed, 0 open; a new test of the language-tag production edges.
+- **Delta mutation 2026-12-22 (the first `rel` wins, 5 mutants, 5 killed, 0 open):** the flag's test (the old empty-rel test, always replace), its set, its initial value and the assignment of `rel`; killed by the `rel=""; rel="next"` test.
 - **No-panic sweep 2026-12-22.** Every pub entry point read against the sweep's list (`parse`/`Iterator.next`, `ParamIterator.next`, `Link.params`/`param`/`preferredTitle`, `write`, `bufPrint`, `validate`, `unquote`, `decodeExtValue`, `encodeExtValue`, `resolve`, `pagination`, `find`): no `unreachable`/`assert` and no `@intCast` in the module; every cursor move is `@min`-clamped or checked against `s.len` and each loop step advances, so the iterators terminate in time linear in the header (an unterminated `<`, an unterminated quote and a stray byte each end the scan, they do not rescan); `decodeExtValue` checks `chars.len - i < 3` before reading two digits and writes through `out.len`; `unquote` never writes ahead of its read index (so `out` may alias `value`); `resolve` refuses a short `out` before touching it and recomposes through a fixed writer, so a hostile base or reference is `InvalidBase`/`InvalidReference`/`NoSpaceLeft`; the fuzz driver already feeds hostile bases and references to `resolve`. Nothing needed a fix.
 
 ## What is deliberately not done
