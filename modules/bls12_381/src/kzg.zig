@@ -166,10 +166,13 @@ pub const KzgError = error{
     /// allowed).
     InvalidCommitment,
     /// `blobs`/`commitments`/`proofs`/`zs`/`ys` slice-length mismatch in
-    /// a batch entry point.
+    /// a batch entry point; `points`/`scalars` of different length in
+    /// `g1Msm`; a length in the polynomial helpers that does not fit their
+    /// domain (not equal, not a power of two, above `2^32`).
     LengthMismatch,
     /// The embedded/loaded trusted setup's `G1`/`G2` line counts do not
-    /// match `FIELD_ELEMENTS_PER_BLOB`/`NUM_G2_POINTS`.
+    /// match `FIELD_ELEMENTS_PER_BLOB`/`NUM_G2_POINTS`, or a hand-built
+    /// `TrustedSetup` lacks the points the call needs.
     UnexpectedSetupShape,
     /// A setup line's hex decoded to the wrong byte width, or failed
     /// `Fp`/`Fp2` canonical parsing.
@@ -238,6 +241,16 @@ pub const TrustedSetup = struct {
         allocator.free(self.g1_monomial);
         allocator.free(self.g2_monomial);
         self.* = undefined;
+    }
+
+    /// What the committing and proving calls index: the whole Lagrange basis.
+    fn requireLagrange(self: *const TrustedSetup) error{UnexpectedSetupShape}!void {
+        if (self.g1_lagrange.len != FIELD_ELEMENTS_PER_BLOB) return error.UnexpectedSetupShape;
+    }
+
+    /// What the verifying calls index: `g2_monomial[1] = [s] G2`.
+    fn requireSG2(self: *const TrustedSetup) error{UnexpectedSetupShape}!void {
+        if (self.g2_monomial.len < 2) return error.UnexpectedSetupShape;
     }
 };
 
@@ -570,13 +583,20 @@ pub fn blobToPolynomial(allocator: std.mem.Allocator, blob: *const Blob) KzgErro
 // bit-reversal-permuted (spec's own convention, restated in every KZG
 // function that touches them) — see `TrustedSetup`'s basis-order note.
 
+/// Errors of the domain helpers (`bitReversalPermutation`,
+/// `computeRootsOfUnity`, `fft`, `ifft`): a subset of `KzgError`.
+pub const DomainError = error{LengthMismatch} || std.mem.Allocator.Error;
+
 pub fn isPowerOfTwo(value: usize) bool {
     return value > 0 and (value & (value - 1)) == 0;
 }
 
-/// Reverses the low `log2(order)` bits of `n` (spec's `reverse_bits`).
+/// Reverses the low `log2(order)` bits of `n` (spec's `reverse_bits`; the
+/// higher bits are dropped). `order` is a power of two; for any other value
+/// the width is `floor(log2(order))`, and 0 for `order == 0`, so the result
+/// is always below `max(order, 1)`.
 pub fn reverseBits(n: usize, order: usize) usize {
-    std.debug.assert(isPowerOfTwo(order));
+    if (order == 0) return 0;
     const bits: u6 = std.math.log2_int(usize, order);
     var result: usize = 0;
     var x = n;
@@ -590,8 +610,11 @@ pub fn reverseBits(n: usize, order: usize) usize {
 
 /// Returns a caller-owned copy of `sequence` in bit-reversed-index order
 /// (spec's `bit_reversal_permutation`) — an INVOLUTION (applying it twice
-/// is the identity), exercised by this file's own tests.
-pub fn bitReversalPermutation(comptime T: type, allocator: std.mem.Allocator, sequence: []const T) ![]T {
+/// is the identity), exercised by this file's own tests. An empty sequence
+/// gives an empty copy; any other length that is not a power of two is
+/// `error.LengthMismatch` (the map is not a permutation there).
+pub fn bitReversalPermutation(comptime T: type, allocator: std.mem.Allocator, sequence: []const T) DomainError![]T {
+    if (sequence.len != 0 and !isPowerOfTwo(sequence.len)) return error.LengthMismatch;
     const out = try allocator.alloc(T, sequence.len);
     errdefer allocator.free(out);
     for (out, 0..) |*slot, i| slot.* = sequence[reverseBits(i, sequence.len)];
@@ -663,14 +686,16 @@ fn primitiveRootOfUnity2Pow32() Fr {
 /// `bit_reversal_permutation(compute_roots_of_unity(...))` composition at
 /// every call site). Derives the order-specific root from the primitive
 /// `2^32` root by repeated squaring (`root_32 ^ (2^32 / order)`, via
-/// `Fr.pow`) then `computePowers`.
-pub fn computeRootsOfUnity(allocator: std.mem.Allocator, order: usize) ![]Fr {
-    std.debug.assert(isPowerOfTwo(order));
+/// `Fr.pow`) then `computePowers`. `error.LengthMismatch` for an `order`
+/// that is not a power of two (0 included) or is above `2^32`. Allocates
+/// `order` elements: do not take `order` from untrusted input unbounded.
+pub fn computeRootsOfUnity(allocator: std.mem.Allocator, order: usize) DomainError![]Fr {
+    if (!isPowerOfTwo(order)) return error.LengthMismatch;
     // The `2^32` bound is a property of BLS12-381's Fr multiplicative group
     // order (the largest power-of-two root of unity it has), not of the host
     // pointer width — compare in `u64`, not `usize`, so the literal `32`
     // shift stays valid on a 32-bit target where `Log2Int(usize)` is `u5`.
-    std.debug.assert(@as(u64, order) <= (@as(u64, 1) << 32));
+    if (@as(u64, order) > (@as(u64, 1) << 32)) return error.LengthMismatch;
     const root_32 = primitiveRootOfUnity2Pow32();
     const log2_order: u6 = std.math.log2_int(usize, order);
     const shift: u6 = 32 - log2_order;
@@ -700,12 +725,16 @@ pub fn computeRootsOfUnity(allocator: std.mem.Allocator, order: usize) ![]Fr {
 /// byte-exactly). This module's own EIP-4844 API surface stays in
 /// evaluation form throughout and never calls `fft`/`ifft` itself —
 /// they are reusable primitives (and that cross-check's oracle).
-pub fn fft(allocator: std.mem.Allocator, values: []const Fr, roots: []const Fr) ![]Fr {
-    std.debug.assert(values.len == roots.len);
-    std.debug.assert(isPowerOfTwo(values.len));
+/// `error.LengthMismatch` when the lengths differ or are not a power of two.
+pub fn fft(allocator: std.mem.Allocator, values: []const Fr, roots: []const Fr) DomainError![]Fr {
+    try checkTransformShape(values, roots);
     const out = try bitReversalPermutation(Fr, allocator, values);
     fftButterfliesInPlace(out, roots);
     return out;
+}
+
+fn checkTransformShape(values: []const Fr, roots: []const Fr) error{LengthMismatch}!void {
+    if (values.len != roots.len or !isPowerOfTwo(values.len)) return error.LengthMismatch;
 }
 
 /// The shared butterfly network: `out` is already in bit-reversed order;
@@ -732,10 +761,9 @@ fn fftButterfliesInPlace(out: []Fr, roots: []const Fr) void {
 /// Inverse of `fft`: the same butterfly network run with the inverse
 /// twiddle table (`roots[i]^-1 == roots[(order - i) % order]` — no
 /// per-element `Fr.inv` needed, a root of unity's inverse is another
-/// root), then every output scaled by `order^-1`.
-pub fn ifft(allocator: std.mem.Allocator, values: []const Fr, roots: []const Fr) ![]Fr {
-    std.debug.assert(values.len == roots.len);
-    std.debug.assert(isPowerOfTwo(values.len));
+/// root), then every output scaled by `order^-1`. Lengths as in `fft`.
+pub fn ifft(allocator: std.mem.Allocator, values: []const Fr, roots: []const Fr) DomainError![]Fr {
+    try checkTransformShape(values, roots);
     const n = values.len;
 
     const inv_roots = try allocator.alloc(Fr, n);
@@ -771,15 +799,10 @@ pub fn ifft(allocator: std.mem.Allocator, values: []const Fr, roots: []const Fr)
 /// full add+double pairs. `points.len == 0` returns
 /// `G1.Jacobian.identity` (spec's explicit empty-input case); identity
 /// points and zero scalars drop out naturally (digit-0 buckets are
-/// never materialized).
+/// never materialized). `error.LengthMismatch` when the lengths differ.
 pub fn g1Msm(allocator: std.mem.Allocator, points: []const g1.Affine, scalars: []const Fr) KzgError!g1.Jacobian {
-    std.debug.assert(points.len == scalars.len);
-    // Pippenger lives in `msm.zig` (both groups); the length check above
-    // keeps this signature's assert contract, so only OOM can come back.
-    return msmmod.g1Msm(allocator, points, scalars) catch |err| switch (err) {
-        error.LengthMismatch => unreachable,
-        error.OutOfMemory => error.OutOfMemory,
-    };
+    // Pippenger lives in `msm.zig` (both groups).
+    return msmmod.g1Msm(allocator, points, scalars);
 }
 
 // ── polynomial evaluation ───────────────────────────────────────────────
@@ -829,10 +852,11 @@ fn batchInvInPlace(allocator: std.mem.Allocator, values: []Fr) KzgError!void {
 /// therefore required — a deliberate, documented deviation from the
 /// scaffold's allocator-free signature; per-element `Fr.inv` would cost
 /// 4096 full Fermat exponentiations per evaluation).
+/// `error.LengthMismatch` unless both slices hold `FIELD_ELEMENTS_PER_BLOB`
+/// elements.
 pub fn evaluatePolynomialInEvaluationForm(allocator: std.mem.Allocator, polynomial: []const Fr, z: Fr, roots_of_unity_brp: []const Fr) KzgError!Fr {
     const width = polynomial.len;
-    std.debug.assert(width == FIELD_ELEMENTS_PER_BLOB);
-    std.debug.assert(roots_of_unity_brp.len == width);
+    if (width != FIELD_ELEMENTS_PER_BLOB or roots_of_unity_brp.len != width) return error.LengthMismatch;
 
     // In-domain: indexing answers directly (and the formula below would
     // divide by zero).
@@ -934,6 +958,7 @@ fn computeKzgProofImpl(allocator: std.mem.Allocator, polynomial: []const Fr, z: 
 /// deserialization (`blobToPolynomial`), the `z` canonical-field-element
 /// check (`bytesToBlsField`), then the proof math (`computeKzgProofImpl`).
 pub fn computeKzgProof(allocator: std.mem.Allocator, blob: *const Blob, z_bytes: Bytes32, setup: *const TrustedSetup) KzgError!struct { proof: KZGProof, y: Bytes32 } {
+    try setup.requireLagrange();
     const z = try bytesToBlsField(z_bytes);
     const polynomial = try blobToPolynomial(allocator, blob);
     defer allocator.free(polynomial);
@@ -946,6 +971,7 @@ pub fn computeKzgProof(allocator: std.mem.Allocator, blob: *const Blob, z_bytes:
 /// (`bitReversalPermutation` — see `TrustedSetup`'s basis-order note)
 /// with the blob's field elements (`blobToPolynomial`).
 pub fn blobToKzgCommitment(allocator: std.mem.Allocator, blob: *const Blob, setup: *const TrustedSetup) KzgError!KZGCommitment {
+    try setup.requireLagrange();
     const polynomial = try blobToPolynomial(allocator, blob);
     defer allocator.free(polynomial);
     const basis = try bitReversalPermutation(g1.Affine, allocator, setup.g1_lagrange);
@@ -1016,6 +1042,7 @@ fn verifyKzgProofImpl(commitment: g1.Affine, z: Fr, y: Fr, proof: g1.Affine, set
 /// `bytesToKzgProof`) is separated from the actual check
 /// (`verifyKzgProofImpl`).
 pub fn verifyKzgProof(commitment_bytes: Bytes48, z_bytes: Bytes32, y_bytes: Bytes32, proof_bytes: Bytes48, setup: *const TrustedSetup) KzgError!bool {
+    try setup.requireSG2();
     const commitment = try bytesToKzgCommitment(commitment_bytes);
     const z = try bytesToBlsField(z_bytes);
     const y = try bytesToBlsField(y_bytes);
@@ -1134,6 +1161,7 @@ pub fn computeChallenge(blob: *const Blob, commitment: KZGCommitment) Fr {
 /// `blob`" — `commitment_bytes` is only VALIDATED (`bytesToKzgCommitment`,
 /// REAL), never recomputed/checked against `blob` here.
 pub fn computeBlobKzgProof(allocator: std.mem.Allocator, blob: *const Blob, commitment_bytes: KZGCommitment, setup: *const TrustedSetup) KzgError!KZGProof {
+    try setup.requireLagrange();
     _ = try bytesToKzgCommitment(commitment_bytes); // validate, don't recompute (spec note above)
     const polynomial = try blobToPolynomial(allocator, blob);
     defer allocator.free(polynomial);
@@ -1145,6 +1173,7 @@ pub fn computeBlobKzgProof(allocator: std.mem.Allocator, blob: *const Blob, comm
 /// Spec's `verify_blob_kzg_proof`: decode + validate, derive the
 /// challenge and evaluate the polynomial there, then the pairing check.
 pub fn verifyBlobKzgProof(allocator: std.mem.Allocator, blob: *const Blob, commitment_bytes: Bytes48, proof_bytes: Bytes48, setup: *const TrustedSetup) KzgError!bool {
+    try setup.requireSG2();
     const commitment = try bytesToKzgCommitment(commitment_bytes);
     const proof = try bytesToKzgProof(proof_bytes);
     const polynomial = try blobToPolynomial(allocator, blob);
@@ -1169,6 +1198,7 @@ pub fn verifyBlobKzgProof(allocator: std.mem.Allocator, blob: *const Blob, commi
 pub fn verifyBlobKzgProofBatch(allocator: std.mem.Allocator, blobs: []const Blob, commitments_bytes: []const Bytes48, proofs_bytes: []const Bytes48, setup: *const TrustedSetup) KzgError!bool {
     if (blobs.len != commitments_bytes.len or blobs.len != proofs_bytes.len) return error.LengthMismatch;
     if (blobs.len == 0) return true; // spec's explicit vacuous-true case
+    try setup.requireSG2();
 
     const commitments = try allocator.alloc(g1.Affine, blobs.len);
     defer allocator.free(commitments);
@@ -1916,4 +1946,86 @@ test "non-canonical field elements are rejected fail-closed at every bytes entry
     bad_blob[0..32].* = BLS_MODULUS;
     try std.testing.expectError(error.InvalidFieldElement, blobToKzgCommitment(std.testing.allocator, &bad_blob, setup));
     try std.testing.expectError(error.InvalidFieldElement, verifyBlobKzgProof(std.testing.allocator, &bad_blob, commitment, G1_POINT_AT_INFINITY, setup));
+}
+
+test "no-panic: the polynomial helpers refuse a length outside their domain" {
+    const gpa = std.testing.allocator;
+    const e = error.LengthMismatch;
+    const four: [4]Fr = @splat(Fr.one);
+    for ([_]usize{ 0, 3, 6, (1 << 20) + 1 }) |order| try std.testing.expectError(e, computeRootsOfUnity(gpa, order));
+    if (@bitSizeOf(usize) == 64) {
+        try std.testing.expectError(e, computeRootsOfUnity(gpa, @as(usize, 1) << 33));
+        // 2^32 is inside the domain: only the allocation is too much.
+        try std.testing.expectError(error.OutOfMemory, computeRootsOfUnity(std.testing.failing_allocator, @as(usize, 1) << 32));
+    }
+    const one_root = try computeRootsOfUnity(gpa, 1);
+    defer gpa.free(one_root);
+    try std.testing.expect(one_root.len == 1 and one_root[0].eql(Fr.one));
+
+    inline for (.{ fft, ifft }) |transform| {
+        try std.testing.expectError(e, transform(gpa, &four, four[0..2]));
+        try std.testing.expectError(e, transform(gpa, four[0..2], &four));
+        try std.testing.expectError(e, transform(gpa, four[0..3], four[0..3]));
+        try std.testing.expectError(e, transform(gpa, &.{}, &.{}));
+    }
+    try std.testing.expectError(e, bitReversalPermutation(Fr, gpa, four[0..3]));
+    const none = try bitReversalPermutation(Fr, gpa, &.{});
+    defer gpa.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+
+    // Total: 0 for order 0, else inside the order.
+    try std.testing.expectEqual(@as(usize, 0), reverseBits(5, 0));
+    try std.testing.expectEqual(@as(usize, 0), reverseBits(5, 1));
+    try std.testing.expectEqual(@as(usize, 2), reverseBits(5, 6)); // floor(log2(6)) = 2 bits: 0b01 -> 0b10
+    try std.testing.expectEqual(@as(usize, 1), reverseBits(std.math.maxInt(usize) - 1, 4) & 3);
+}
+
+test "no-panic: g1Msm and the evaluation refuse slices of different length" {
+    const gpa = std.testing.allocator;
+    const e = error.LengthMismatch;
+    const g = g1.Affine.generator;
+    const ones: [2]Fr = @splat(Fr.one);
+    try std.testing.expectError(e, g1Msm(gpa, &.{ g, g, g }, &ones));
+    try std.testing.expectError(e, g1Msm(gpa, &.{g}, &ones));
+
+    const full = try gpa.alloc(Fr, FIELD_ELEMENTS_PER_BLOB + 1);
+    defer gpa.free(full);
+    @memset(full, Fr.one);
+    const n = FIELD_ELEMENTS_PER_BLOB;
+    const z = frFromU64(5);
+    try std.testing.expectError(e, evaluatePolynomialInEvaluationForm(gpa, full[0..n], z, full[0 .. n - 1]));
+    try std.testing.expectError(e, evaluatePolynomialInEvaluationForm(gpa, full[0..n], z, full));
+    try std.testing.expectError(e, evaluatePolynomialInEvaluationForm(gpa, full[0 .. n - 1], z, full[0 .. n - 1]));
+    try std.testing.expectError(e, evaluatePolynomialInEvaluationForm(gpa, &.{}, z, &.{}));
+    _ = try evaluatePolynomialInEvaluationForm(gpa, full[0..n], z, full[0..n]);
+}
+
+test "no-panic: a hand-built trusted setup of the wrong shape is refused" {
+    const gpa = std.testing.allocator;
+    const e = error.UnexpectedSetupShape;
+    const setup = testSetup();
+    const blob = loadTestBlobConstant2();
+    const commitment = hexBytesN(48, commitment_constant_2_hex);
+    const zero: Bytes32 = @splat(0);
+    const inf = G1_POINT_AT_INFINITY;
+
+    // Proving needs the Lagrange basis only, verifying `[s] G2` only.
+    var short = setup.*;
+    short.g1_lagrange = setup.g1_lagrange[0 .. FIELD_ELEMENTS_PER_BLOB - 1];
+    try std.testing.expectError(e, blobToKzgCommitment(gpa, &blob, &short));
+    try std.testing.expectError(e, computeKzgProof(gpa, &blob, zero, &short));
+    try std.testing.expectError(e, computeBlobKzgProof(gpa, &blob, commitment, &short));
+    _ = try verifyKzgProof(commitment, zero, zero, inf, &short);
+
+    var few = setup.*;
+    few.g2_monomial = setup.g2_monomial[0..1];
+    try std.testing.expectError(e, verifyKzgProof(commitment, zero, zero, inf, &few));
+    try std.testing.expectError(e, verifyBlobKzgProof(gpa, &blob, commitment, inf, &few));
+    const blobs = try gpa.alloc(Blob, 1);
+    defer gpa.free(blobs);
+    blobs[0] = blob;
+    try std.testing.expectError(e, verifyBlobKzgProofBatch(gpa, blobs, &.{commitment}, &.{inf}, &few));
+    try std.testing.expect(try verifyBlobKzgProofBatch(gpa, &.{}, &.{}, &.{}, &few));
+    few.g2_monomial = setup.g2_monomial[0..2]; // all a verifier indexes
+    _ = try verifyKzgProof(commitment, zero, zero, inf, &few);
 }
