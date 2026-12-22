@@ -35,8 +35,8 @@ ReleaseFast.
 This module was built by careful, verified ADAPTATION of the sibling
 [`bls12_381`](../bls12_381) module (the base fields have since moved off
 `std.crypto.ff`: `Fp` to this module's own constant-time CIOS/SOS Montgomery
-arithmetic in `fp.zig`, `Fr` to `montint.Field(r)` in `scalar.zig` — `montint`
-is the module's only dependency), with the same tower-arithmetic formula shapes, the same
+arithmetic in `fp.zig`, `Fr` to `montint.Field(r)` in `scalar.zig`; the other
+dependencies are `sha2` for hash-to-curve and `entropy` for `Fr.random`), with the same tower-arithmetic formula shapes, the same
 Jacobian point-arithmetic formulas (all generic in the field's
 non-residue / the curve's `b` constant, so they carry over unchanged),
 and the same pairing STRUCTURE (`bls12_381/src/pairing.zig`),

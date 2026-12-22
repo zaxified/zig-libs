@@ -356,12 +356,16 @@ pub fn Threshold(comptime variant: schememod.Variant, comptime scheme: schememod
             /// point (on-curve and subgroup checked by
             /// `fromBytesCompressed`, so `groupPublicKey`/
             /// `derivePublicKeyShare` never fold a torsion component from a
-            /// dealer's broadcast into a key). Caller frees the returned
-            /// `commitments` slice with `allocator`.
+            /// dealer's broadcast into a key). A count of 0 is
+            /// `error.InvalidEncoding`: `t >= 1`, and without `commitments[0]`
+            /// there is no group key. Caller frees the returned `commitments`
+            /// slice with `allocator`.
             pub fn fromBytesAlloc(allocator: std.mem.Allocator, bytes: []const u8) ThresholdError!Layer.VerificationVector {
                 if (bytes.len < 4) return error.InvalidEncoding;
                 const count = std.mem.readInt(u32, bytes[0..4], .big);
-                const expected_len = 4 + @as(usize, count) * PkGroup.compressed_bytes;
+                if (count == 0) return error.InvalidEncoding;
+                // In u64: `4 + count * 96` overflows a 32-bit usize.
+                const expected_len = 4 + @as(u64, count) * PkGroup.compressed_bytes;
                 if (bytes.len != expected_len) return error.InvalidEncoding;
 
                 const commitments = try allocator.alloc(PkGroup.Affine, count);
@@ -442,9 +446,9 @@ pub fn Threshold(comptime variant: schememod.Variant, comptime scheme: schememod
                 std.crypto.secureZero(u8, std.mem.sliceAsBytes(shares));
                 allocator.free(shares);
             }
-            var i: u32 = 1;
-            while (i <= n) : (i += 1) {
-                shares[i - 1] = .{ .index = i, .scalar = evalPolynomialAt(sk.scalar, coefficients, i) };
+            for (shares, 1..) |*share, i| {
+                const index: u32 = @intCast(i); // <= n
+                share.* = .{ .index = index, .scalar = evalPolynomialAt(sk.scalar, coefficients, index) };
             }
 
             const commitments = try allocator.alloc(PkGroup.Affine, t);
@@ -474,8 +478,11 @@ pub fn Threshold(comptime variant: schememod.Variant, comptime scheme: schememod
         /// `[sk]P` — the same "`vss_commitment[0]` IS the group public key"
         /// identity RFC 9591 Appendix C documents (`frost.
         /// TrustedDealerKeygenResult.group_public_key`). REAL: plain
-        /// indexing, no field/group arithmetic of its own.
+        /// indexing, no field/group arithmetic of its own. A hand-built
+        /// vector without commitments (no decoder returns one) gives the
+        /// identity, which `keyValidate` and every verifier refuse.
         pub fn groupPublicKey(vvec: Layer.VerificationVector) Suite.PublicKey {
+            if (vvec.commitments.len == 0) return .{ .point = PkGroup.Affine.identity };
             return .{ .point = vvec.commitments[0] };
         }
 
@@ -504,9 +511,13 @@ pub fn Threshold(comptime variant: schememod.Variant, comptime scheme: schememod
         ///     acc = [x]acc + commitments[j]
         /// return PublicKeyShare{ .index = index, .point = acc }   // == Σ_j x^j * commitments[j]
         /// ```
+        ///
+        /// A hand-built vector without commitments is the empty sum: the
+        /// identity, which `verifyPartialSignature` refuses as a key.
         pub fn derivePublicKeyShare(vvec: Layer.VerificationVector, index: u32) Layer.PublicKeyShare {
             const x = frFromIndex(index);
             const commitments = vvec.commitments;
+            if (commitments.len == 0) return .{ .index = index, .point = PkGroup.Affine.identity };
             var acc = PkGroup.Jacobian.fromAffine(commitments[commitments.len - 1]);
             var j: usize = commitments.len - 1;
             while (j > 0) : (j -= 1) {
@@ -1293,5 +1304,39 @@ test "min-sig (t=n=4) and (t=2, n=3) end-to-end chains" {
         const combined = try MinSig.combineSignatures(parts[0..t], t);
         try std.testing.expectEqualSlices(u8, &bls_sig.MinSigPop.sign(&built.sk, msg).toBytes(), &combined.toBytes());
         try std.testing.expect(bls_sig.MinSigPop.verify(MinSig.groupPublicKey(built.split.vvec), msg, combined));
+    }
+}
+
+test "no-panic: a verification vector without commitments" {
+    const allocator = std.testing.allocator;
+    inline for (.{ MinPk, MinSig }) |T| {
+        // The four zero bytes a dealer (or a relay) can send.
+        try std.testing.expectError(error.InvalidEncoding, T.VerificationVector.fromBytesAlloc(allocator, &.{ 0, 0, 0, 0 }));
+        try std.testing.expectError(error.InvalidEncoding, T.VerificationVector.fromBytesAlloc(allocator, &.{ 0, 0, 0 }));
+        // A count no input can back, and the 32-bit wraps of `4 + count * size`
+        // (0x1000_0000 wraps to exactly the 4 bytes given).
+        for ([_]u32{ 1, 0x1000_0000, 0x0555_5555, 0x5555_5555, 0x5555_5556, 0xFFFF_FFFF }) |count| {
+            var bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &bytes, count, .big);
+            try std.testing.expectError(error.InvalidEncoding, T.VerificationVector.fromBytesAlloc(allocator, &bytes));
+        }
+        // Hand-built: the identity, which every verifier refuses.
+        const empty: T.VerificationVector = .{ .commitments = &.{} };
+        try std.testing.expect(T.groupPublicKey(empty).point.infinity);
+        const share = T.derivePublicKeyShare(empty, 7);
+        try std.testing.expectEqual(@as(u32, 7), share.index);
+        try std.testing.expect(share.point.infinity);
+        const built = try testSplitT(T, allocator, 0x18, 1, 1);
+        defer allocator.free(built.split.shares);
+        defer allocator.free(built.split.vvec.commitments);
+        var partial = T.partialSign(&built.split.shares[0], "m");
+        partial.index = 7;
+        try std.testing.expect(!T.verifyPartialSignature(share, "m", partial));
+        // One commitment stays the smallest valid vector.
+        const enc = try built.split.vvec.toBytesAlloc(allocator);
+        defer allocator.free(enc);
+        const back = try T.VerificationVector.fromBytesAlloc(allocator, enc);
+        defer allocator.free(back.commitments);
+        try std.testing.expectEqual(@as(usize, 1), back.threshold());
     }
 }

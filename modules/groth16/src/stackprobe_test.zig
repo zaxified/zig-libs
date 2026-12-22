@@ -614,22 +614,27 @@ noinline fn callZkProveCt() void {
 noinline fn callContribute() void {
     apiContribute(std.testing.allocator, &cur_cz, &cur_x, &cur_s) catch unreachable;
 }
-/// An `Io` whose `random` replays the case's drawn bytes, so
+/// An `Io` whose secure random replays the case's drawn bytes, so
 /// `Randomizers.randomInto` draws known values. Everything else is
-/// `std.Io.failing`'s.
+/// `std.Io.failing`'s (but a real `swapCancelProtection`, which
+/// `entropy.fill` calls).
 var fake_vtable: std.Io.VTable = undefined;
 var cur_draw: [64]u8 = undefined;
 var draw_pos: usize = 0;
 var rand_sink: prover.Randomizers = undefined;
-fn fakeRandom(_: ?*anyopaque, buffer: []u8) void {
+fn fakeRandomSecure(_: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
     for (buffer) |*b| {
         b.* = cur_draw[draw_pos % cur_draw.len];
         draw_pos += 1;
     }
 }
+fn fakeSwapCancelProtection(_: ?*anyopaque, _: std.Io.CancelProtection) std.Io.CancelProtection {
+    return .unblocked;
+}
 fn fakeIo() std.Io {
     fake_vtable = std.Io.failing.vtable.*;
-    fake_vtable.random = fakeRandom;
+    fake_vtable.randomSecure = fakeRandomSecure;
+    fake_vtable.swapCancelProtection = fakeSwapCancelProtection;
     return .{ .userdata = null, .vtable = &fake_vtable };
 }
 noinline fn callRandomizers() void {
