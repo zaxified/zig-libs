@@ -5,7 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **BEHAVIOURAL:** the `Position` after the last signature has `q[0] = 2^h` of the top tree (was all
+- **2026-12-22** — **BEHAVIOURAL, SECURITY:** An exhausted key restored from a saved `Position.q` alone, without
+  `exhausted`, signed at used leaves again, which lets others forge its signatures. Affected: tags 2026-10-07 to
+  2026-12-19. The `Position` after the last signature has `q[0] = 2^h` of the top tree (was all
   zero) beside `exhausted = true`. A caller that saved only `q` restored such a key at leaf 0 and **signed at used
   leaves again**; it now gets `error.InvalidPosition`. Positions saved before this change restore as before.
 - **2026-12-22** — **BREAKING:** caller-contract assertions (undefined behaviour in ReleaseFast) became errors.
