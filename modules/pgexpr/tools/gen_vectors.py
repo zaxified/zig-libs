@@ -310,6 +310,55 @@ EDGES = [
     *[late(x, "time") for x in ("10:00", "10:00:00.5", "24:00", "24:00:00.000001", "25:00", "10:60", "10:00:61")],
     *[late(x, "interval") for x in ("1 day", "2 hours 30 minutes", "1 year 2 months", "-1 days +02:00:00", "1 week", "1 mon 1 mon", "10:00", "-00:00:01",
                                     "100:00:00", "1 millisecond", "1.5 milliseconds", "2147483648 days", "178956971 years", "1 days -1 hours", "")],
+    # regular expressions (2026-12-22): ~ and its kin, SIMILAR TO, substring with a pattern, regexp_*
+    r"t ~ 'b'", r"t ~ '^a'", r"t ~ 'c$'", r"t !~ 'X'", r"t ~* 'x'", r"t !~* 'ABC'", r"v ~* 'KŮŇ'", r"v ~ 'ů'", r"t ~ 'a.c'", r"t ~ '\\'",
+    r"t ~ 'a\b'", r"t ~ '\Bb'", r"t ~ 'a\\b'", r"t ~ '^$'", r"t ~ ''", r"t ~ '(?i)ABC'", r"t ~ '(?c)ABC'", r"t ~* '(?c)ABC'", r"t ~ '***=a\b'",
+    r"t ~ '***:^a'", r"t ~ '***?'", r"t ~ 'X.X'", r"t ~ 'b|q'", r"t ~ '^(a|b)+$'", r"t ~ '^[abc]{3}$'", r"t ~ '^[a-c]{2,}$'", r"t ~ 'a{,2}'", r"t ~ 'a{'",
+    r"t ~ '[^a]'", r"t ~ '[]a]'", r"t ~ '[a-]'", r"t ~ '[\\]'", r"t ~ '\x61'", r"t ~ '\u0062'", r"t ~ '\U00000063'", r"t ~ '\x{62}'", r"'a' ~ '\0141'",
+    r"t ~ '\e'", r"t ~ '\cA'", r"t ~ '(?#note)b'", r"t ~ 'b(?#note'", r"t ~ '^a?b'", r"t ~ 'b*'", r"t ~ '^(?:a|ab)(?:c|bcd)$'", r"t ~ 'a{1,1}b'",
+    r"t ~ 'a{2}?'", r"t ~ 'a+?b*?'", r"t ~ '(a)'", r"t ~ '(?:)'", r"t ~ 'a|'", r"t ~ '\.'", r"t ~ '\-'", r"t ~ '[.]'", r"t ~ '[\-a]'",
+    r"t ~ 'a{256}'", r"t ~ 'a{2,1}'", r"t ~ 'a**'", r"t ~ '*a'", r"t ~ 'a{1}{2}'", r"t ~ '^*'", r"t ~ '('", r"t ~ ')'", r"t ~ '['", r"t ~ 'a\'",
+    r"t ~ '\q'", r"t ~ '[z-a]'", r"t ~ '(?z)'", r"t ~ '[[:foo:]]'", r"t ~ '[a-\d]'", r"t ~ '[\y]'", r"t ~ 'a{1'", r"t ~ '\u12'", r"t ~ '[[:alpha:]-z]'",
+    r"'ab cd' ~ '\mcd'", r"'ab cd' ~ 'b\M'", r"'ab cd' ~ '\yc'", r"'abcd' ~ 'b\Yc'", r"'ab cd' ~ '[[:<:]]c'", r"'ab cd' ~ 'b[[:>:]]'", r"'' ~ '\y'",
+    r"'' ~ '\Y'", r"'a' ~ '^\Y'", r"'a_1' ~ '\ya_1\y'", r"'a-1' ~ '\ya\y'",
+    r"'abc123' ~ '^\w+$'", r"'a_1' ~ '^\w+$'", r"'a b' ~ '\s'", r"'abc' ~ '\d'", r"'12' ~ '^\d+$'", r"'12' ~ '^\D'", r"'a-b' ~ '[[:punct:]]'",
+    r"'A' ~ '[[:lower:]]'", r"'A' ~* '[[:lower:]]'", r"'5' ~ '[[:alnum:]]'", r"'5' ~ '[[:xdigit:]]'", r"'g' ~ '[[:xdigit:]]'", r"' ' ~ '[[:blank:]]'",
+    r"'a' ~ '[[:ascii:]]'", r"'~' ~ '[[:graph:]]'", r"' ' ~ '[[:print:]]'", r"'5' ~ '[^\D]'", r"'a-5' ~ '[\d-]$'", r"'x' ~ '[\W]'", r"'a b' ~ '\S\s\S'",
+    r"i::text ~ '^-?\d+$'", r"p::text ~ '^-?\d+\.\d\d$'", r"d::text ~ '^\d{4}-\d\d-\d\d$'", r"i::text ~* '[[:upper:]]'",
+    r"'B' ~* '[a-c]'", r"'b' ~* '[A-C]'", r"'Ž' ~* '[ž]'", r"'Ž' ~* 'ž'", r"'ǅ' ~* 'ǅ'", r"'ǅ' ~* '[ǅ]'", r"'ǆ' ~* 'ǅ'", r"'x' ~* '[ǅ-ǅ]'", r"'x' ~* '[a-zǅ]'", r"'Ǆ' ~* '[ǅ-ǆ]'", r"'ß' ~* 'SS'", r"'K' ~* 'k'", r"'k' ~* 'K'",
+    r"'abc' ~ NULL", r"NULL ~ 'a'", r"t ~ t", r"t ~ v", r"v ~* t", r"i ~ 'a'", r"t ~ 1", r"t ~ 'a' = true", r"t || 'x' ~ 'cx'", r"not t ~ 'a'",
+    r"t ~ 'a' and t !~ 'b'", r"t ~ 'a' is null", r"t ~ 'a' ~ 'b'",
+    r"t SIMILAR TO 'a%'", r"t NOT SIMILAR TO '%b%'", r"t SIMILAR TO 'a_c'", r"t SIMILAR TO '(a|x)%'", r"t SIMILAR TO 'a.c'", r"t SIMILAR TO '[a-c]*'",
+    r"t SIMILAR TO '%X_X%'", r"v SIMILAR TO 'a!_b!%' ESCAPE '!'", r"v SIMILAR TO 'a\_b\%'", r"t SIMILAR TO 'a\\b'", r"t SIMILAR TO 'a%' ESCAPE ''",
+    r"t SIMILAR TO 'a%' ESCAPE NULL", r"t SIMILAR TO 'a' ESCAPE 'ab'", "t SIMILAR TO 'a#\"b#\"c#\"d' ESCAPE '#'", r"t SIMILAR TO 'ab{1,2}c'",
+    r"t SIMILAR TO '^abc$'", r"'abc' SIMILAR TO '%[[:digit:]]%'", "t SIMILAR TO 'a#\"b#\"c' ESCAPE '#'", r"t SIMILAR TO t", r"t SIMILAR TO 'a*?b%'",
+    r"t SIMILAR TO '[%]%'", r"t SIMILAR TO 'a[\]b'", r"t SIMILAR TO 'ab' ESCAPE 'ř'", r"t SIMILAR 'a%'", r"t SIMILAR TO 'a%' AND true",
+    r"similar_to_escape('a%')", "similar_to_escape('a#\"b#\"c', '#')", r"similar_to_escape(t)", r"similar_to_escape(v, '!')", r"similar_to_escape('[a%]_')",
+    r"similar_to_escape('a', '')", r"similar_to_escape('x\y.z^$')", r"similar_to_escape('[^]a\]%')", r"similar_to_escape('(a|b)')", r"similar_to_escape(i)",
+    r"regexp_like(t, 'B', 'i')", r"regexp_like(t, 'B')", r"regexp_like(t, 'b', 'g')", r"regexp_like(t, 'b', 'z')", r"regexp_like(t, 'b', 'c')",
+    r"regexp_like(t, 'a.c', 'q')", r"regexp_like(t, 'B', 'ic')", r"regexp_like(t, 'b', NULL)", r"regexp_like(t)",
+    r"substring(t from 'b.')", r"substring(t from 'x')", r"substring(t from '^$')", r"substring(t, 'X.*X')", r"substring('aaxbxb' from 'a+.*?b')",
+    r"substring('xyz' from 'y*')", r"substring(t from NULL)",
+    "substring(t similar 'a#\"b#\"c' escape '#')", "substring(t similar '%#\"X_#\"%' escape '#')", "substring(t from '%#\"b%#\"%' for '#')",
+    r"substring(t similar 'a%' escape '#')", "substring(t similar '%#\"%' escape '#')", "substring(t, '%#\"b#\"%', '#')",
+    "substring('abc' similar 'a#\"b#\"c#\"' escape '#')", "substring(t similar '%#\"[a-c]+#\"%' escape '#')", "substring(t similar 'a#\"%#\"' escape '#')",
+    "substring(t similar '#\"%#\"c' escape '#')", "substring(t similar '%#\"b' escape '#')", "substring(t similar 'a#\"x#\"%' escape '#')",
+    r"substring(t similar 'a%' escape 'ab')", r"substring(t similar 'a%' escape NULL)", r"substring(t similar 'a%')", r"substring(t from 'a' for 2)",
+    r"regexp_count(t, 'X')", r"regexp_count(t, '')", r"regexp_count(t, 'a*')", r"regexp_count('aaa', '^a')", r"regexp_count(t, 'x', 2, 'i')",
+    r"regexp_count(t, 'b', 0)", r"regexp_count(t, 'b', 1, 'g')", r"regexp_count('abc', '', 4)", r"regexp_count('abc', '', 5)", r"regexp_count(t, '.', 3)",
+    r"regexp_count(v, '.')", r"regexp_count(t, 'X', NULL)", r"regexp_count(t, 'X|bX')", r"regexp_count('aaaa', 'aa')", r"regexp_count(t, 'X', 2147483647)",
+    r"regexp_instr(t, 'X')", r"regexp_instr(t, 'X', 1, 2)", r"regexp_instr(t, 'X', 1, 2, 1)", r"regexp_instr(t, 'X', 3)", r"regexp_instr(t, 'X', 1, 3)",
+    r"regexp_instr(t, 'x', 1, 1, 0, 'i')", r"regexp_instr(t, 'X', 1, 0)", r"regexp_instr(t, 'X', 1, 1, 2)", r"regexp_instr(t, 'X', 1, 1, 0, '', 0)",
+    r"regexp_instr(v, 'ň')", r"regexp_instr(t, 'ž')", r"regexp_instr(t, '', 2)", r"regexp_instr(t, 'ť.', 1, 1, 1)", r"regexp_instr(t, 'b', 1, 1, 0, '', -1)",
+    r"regexp_substr(t, 'X.')", r"regexp_substr(t, '[a-c]', 1, 3)", r"regexp_substr(t, 'b', 3)", r"regexp_substr(t, 'Z')", r"regexp_substr(t, 'x.', 1, 2, 'i')",
+    r"regexp_substr(t, 'ť.')", r"regexp_substr(t, '', 1, 2)", r"regexp_substr(t, 'b', 1, 0)", r"regexp_substr(t, 'b', 1, 1, 'g')", r"regexp_substr(t, 'b', 1, 1, '', 0)",
+    r"regexp_replace(t, 'X', '-')", r"regexp_replace(t, 'X', '-', 'g')", r"regexp_replace('baaac', 'a*', '-', 'g')", r"regexp_replace(t, 'b', '[\&]')",
+    r"regexp_replace(t, 'b', '\\')", r"regexp_replace(t, 'b', 'a\qb')", r"regexp_replace(t, 'b', 'x\')", r"regexp_replace(t, 'b', '\1')",
+    r"regexp_replace(t, 'X', '-', 2)", r"regexp_replace(t, 'X', '-', 1, 2)", r"regexp_replace(t, 'X', '-', 1, 0)", r"regexp_replace(t, 'x', '-', 1, 0, 'i')",
+    r"regexp_replace(t, 'X', '-', 0)", r"regexp_replace(t, 'X', '-', 1, -1)", r"regexp_replace(t, '', '-', 'g')", r"regexp_replace(t, 'X', '-', 'gz')",
+    r"regexp_replace(t, 'X', NULL)", r"regexp_replace(t, 'X', '-', 'gi')", r"regexp_replace(t, 'ř|ž', '_', 'g')", r"regexp_replace(t, '(b)', '<\&>')",
+    r"regexp_replace(t, 'X', '-', '1')", r"regexp_replace(t, 'X', '-', 3, 1)", r"regexp_replace(t, 'X', '-', 1, 5)", r"regexp_replace(t, '^', '>', 'g')",
+    r"regexp_replace(t, '$', '<', 'g')", r"regexp_replace(t, 'b', '\&\&', 'g')", r"regexp_replace(t, '.', '\0', 'g')", r"regexp_replace(t)",
 ]
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
           "century", "decade", "millennium", "julian"]
@@ -321,6 +370,17 @@ IUNITS = [u for u in UNITS if u != "week"]
 # zones the module reads: the database's names with a slash, and UTC
 ZONES = ["UTC", "Europe/Prague", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "America/St_Johns", "Pacific/Auckland", "Etc/GMT+5", "Asia/Tokyo"]
 IZONES = ["interval '3 hours'", "interval '-3 hours 30 minutes'", "interval '00:00:00.5'", "interval '24:00:00'"]
+# Regular expressions: characters the rows hold, classes only over ASCII texts
+# (the module refuses a class or a word constraint past ASCII, where the
+# collation decides), and the SQL patterns of SIMILAR TO.
+RE_CHARS = ["a", "b", "c", "X", "x", "B", "_", "%", " ", "1", "0", "-", "ů", "ž", "ň", r"\.", r"\\", ".", ".", r"\-", "{", r"\x58"]
+RE_SETS = ["[abc]", "[^a]", "[a-c]", "[X-b]", "[]a]", "[a-]", "[^ ]", "[ů-ž]", "[^abc]", "[.%]", "[0-9]"]
+RE_CLASSES = [r"\d", r"\w", r"\s", r"\D", r"\W", r"\S", "[[:alpha:]]", "[[:digit:]]", "[[:upper:]]", "[[:lower:]]", "[[:punct:]]", "[[:space:]]",
+              "[^[:alnum:]]", r"[\d.]", "[[:xdigit:]]", "[[:alnum:]_]"]
+RE_WORDS = [r"\m", r"\M", r"\y", r"\Y", "[[:<:]]", "[[:>:]]"]
+RE_ASCII = ["i::text", "p::text", "d::text", "s::text", "q::text", "'abc 12_x'", "'A-b c.D'", "'x_9 Y'"]
+RE_FLAGS = ["", "i", "c", "ic", "q", "s", "t"]
+SIM_ATOMS = ["a", "b", "c", "X", "%", "%", "_", "[abc]", "[^a]", "[a-c]", r"\%", r"\_", ".", "ů", "(a|X)", "(b|%)", "ž"]
 SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval"}
 
 # A literal stands between \x01 and \x03, its type after \x02: plain() drops the
@@ -368,6 +428,8 @@ class Gen:
             lambda: f"length({self.text(d - 1)})",
             lambda: f"strpos({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')})",
             lambda: f"position({lit(r.choice(TEXTS), 'text')} in {self.text(d - 1)})",
+            lambda: (lambda k: f"regexp_count({self.subject(d, k)}, {self.pattern(k, span=True)}{r.choice(['', ', ' + lit(r.choice(['1', '2', '4'])), ', ' + lit(r.choice(['1', '3'])) + ', ' + self.flags()])})")(r.random() < 0.3),
+            lambda: (lambda k: f"regexp_instr({self.subject(d, k)}, {self.pattern(k, span=True)}, {lit(r.choice(['1', '2']))}, {lit(r.choice(['1', '2']))}, {lit(r.choice(['0', '1']))}, {self.flags()})")(r.random() < 0.3),
             lambda: f"{self.sub('date', d)} - {self.sub('date', d)}",
             lambda: f"({self.num(d - 1)})::{r.choice(['integer', 'bigint', 'smallint', 'int4'])}",
             lambda: f"({self.bool(d - 1)})::int",
@@ -425,6 +487,10 @@ class Gen:
             lambda: f"substr({self.text(d - 1)}, {r.choice([lit('0'), lit('1'), lit('2'), lit('-1'), 'j'])}, {r.choice([lit('0'), lit('1'), lit('2'), lit('5'), 'j', 'i'])})",
             lambda: f"substring({self.text(d - 1)} from {r.choice([lit('1'), lit('2'), lit('-2'), 'j'])}{r.choice(['', ' for ' + lit('2'), ' for i'])})",
             lambda: f"replace({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')}, {lit(r.choice(TEXTS), 'text')})",
+            lambda: (lambda k: f"substring({self.subject(d, k)} from {self.pattern(k, span=True, groups=False)})")(r.random() < 0.3),
+            lambda: (lambda k: f"regexp_substr({self.subject(d, k)}, {self.pattern(k, span=True)}, {lit(r.choice(['1', '2']))}, {lit(r.choice(['1', '2']))}, {self.flags()})")(r.random() < 0.3),
+            lambda: (lambda k: f"regexp_replace({self.subject(d, k)}, {self.pattern(k, span=True, groups=False)}, {lit(r.choice([chr(39) + x + chr(39) for x in ['-', '', '<\\&>', '\\\\', '\\1']]), 'text')}{r.choice(['', ', ' + lit(chr(39) + r.choice(['g', 'gi', 'i', '']) + chr(39), 'text'), ', ' + lit(r.choice(['1', '2'])) + ', ' + lit(r.choice(['0', '1', '2'])) + ', ' + self.flags()])})")(r.random() < 0.3),
+            lambda: f"substring({self.text(d - 1)} similar {self.similar(r.choice([0, 1, 2, 2]))} escape {lit(chr(39) + '#' + chr(39), 'text')})",
             lambda: f"coalesce({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')})",
             lambda: f"nullif({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')})",
             lambda: self.case("text", d),
@@ -604,9 +670,65 @@ class Gen:
             in_list,
             any_array,
             lambda: f"starts_with({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')})",
+            lambda: (lambda k: f"{self.subject(d, k)} {r.choice(['~', '~*', '!~', '!~*'])} {self.pattern(k)}")(r.random() < 0.4),
+            lambda: (lambda k: f"{self.subject(d, k)} {r.choice(['~', '~*', '!~', '!~*'])} {self.pattern(k)}")(r.random() < 0.4),
+            lambda: f"{self.sub('text', d)} {nots()}similar to {self.similar()}",
+            lambda: f"{self.sub('text', d)} {nots()}similar to {self.similar()} escape {lit(r.choice(['!', '', 'X']).join(chr(39) * 2), 'text')}",
+            lambda: (lambda k: f"regexp_like({self.subject(d, k)}, {self.pattern(k)}, {self.flags()})")(r.random() < 0.4),
             lambda: f"coalesce({self.bool(d - 1)}, {self.bool(d - 1)})",
             lambda: self.case("bool", d),
         )
+
+    def regex(self, d=2, classes=False, lazy=True, groups=True):
+        """A pattern of the module's subset."""
+        r = self.r
+
+        def atom():
+            opts = [lambda: r.choice(RE_CHARS), lambda: r.choice(RE_CHARS), lambda: r.choice(RE_SETS)]
+            if classes:
+                opts += [lambda: r.choice(RE_CLASSES), lambda: r.choice(RE_CLASSES), lambda: r.choice(RE_WORDS)]
+            if d > 0:
+                opts.append(lambda: "(" + ("" if groups and r.random() < 0.5 else "?:") + self.regex(d - 1, classes, lazy, groups) + ")")
+            return r.choice(opts)()
+
+        def piece():
+            a = atom()
+            if a in RE_WORDS:
+                return a
+            return a + r.choice(["", "", "", "*", "+", "?", "{2}", "{1,2}", "{0,}"] + (["*?", "+?", "??", "{1,3}?"] if lazy else []))
+
+        body = "|".join("".join(piece() for _ in range(r.randint(1, 3))) for _ in range(r.choice([1, 1, 1, 2])))
+        return r.choice(["", "", "^"]) + body + r.choice(["", "", "$"])
+
+    def pattern(self, classes=False, span=False, groups=True):
+        """A regular expression as a literal; `span`: one whose whole match
+        is the longest (a non-greedy quantifier only inside, behind two
+        branches), as the functions that return matches need."""
+        r = self.r
+        if span and r.random() < 0.5:
+            p = self.regex(classes=classes, lazy=True, groups=groups) + "|QQ"
+        else:
+            p = self.regex(classes=classes, lazy=not span, groups=groups)
+        return lit("'" + p.replace("'", "''") + "'", "text")
+
+    def subject(self, d, classes):
+        if not classes:
+            return self.text(d - 1)
+        x = self.r.choice(RE_ASCII)
+        return lit(x, "text") if x.startswith("'") else x
+
+    def similar(self, quotes=0):
+        r = self.r
+        part = lambda: "".join(r.choice(SIM_ATOMS) + r.choice(["", "", "", "*", "+", "?", "{1,2}"]) for _ in range(r.randint(1, 3)))
+        # around the quotes mostly %, so that the middle part is found
+        outer = lambda: "%" if r.random() < 0.6 else part()
+        p = outer() if quotes else part()
+        for k in range(quotes):
+            p += '#"' + (part() if k == 0 else outer())
+        return lit("'" + p + "'", "text")
+
+    def flags(self):
+        return lit("'" + self.r.choice(RE_FLAGS) + "'", "text")
 
     def wrong(self):
         """Types put together at random: mostly errors, which must be ours too."""

@@ -5,6 +5,7 @@
 const std = @import("std");
 const BigDecimal = @import("decimal").BigDecimal;
 const datetime = @import("datetime.zig");
+const are = @import("are.zig");
 
 /// A PostgreSQL type this module computes with. `int2`…`int8` keep their own
 /// ranges: `int4 * int4` overflows where the server's does.
@@ -209,6 +210,24 @@ pub const Func = enum {
     /// `timezone(zone, v)` and `v AT TIME ZONE zone`: a `timestamp` becomes a
     /// `timestamptz` and the other way round. `zone` is a text or an interval.
     timezone,
+    /// `similar_to_escape(pattern [, escape])`: the ARE of a SQL pattern.
+    similar_to_escape,
+    /// `substring(text FROM pattern)`, `substring(text, pattern)`: what the
+    /// whole match covers.
+    regexp_substring,
+    /// `substring(text SIMILAR pattern ESCAPE escape)`: the part between the
+    /// escape-double-quotes.
+    similar_substring,
+    /// `regexp_count(text, pattern, start, flags)`.
+    regexp_count,
+    /// `regexp_instr(text, pattern, start, n, endoption, flags)`.
+    regexp_instr,
+    /// `regexp_substr(text, pattern, start, n, flags)`.
+    regexp_substr,
+    /// `regexp_replace(text, pattern, replacement [, flags])`.
+    regexp_replace,
+    /// `regexp_replace(text, pattern, replacement, start [, n [, flags]])`.
+    regexp_replace_at,
 };
 
 pub const Field = enum {
@@ -299,7 +318,29 @@ pub const Node = struct {
         /// `LIKE`, `ILIKE` (`fold`: both sides through `lower` first).
         like: struct { arg: *const Node, pattern: *const Node, negate: bool, fold: bool = false },
         case: struct { whens: []const When, default: ?*const Node },
-        call: struct { func: Func, args: []const *const Node, field: Field = .year, unit: Unit = .day },
+        call: struct {
+            func: Func,
+            args: []const *const Node,
+            field: Field = .year,
+            unit: Unit = .day,
+            /// The pattern of a `regexp_*` function or `substring`, compiled
+            /// when it and its flags are literals.
+            prog: ?*const are.Program = null,
+            /// The same for `similar_substring`.
+            similar: ?*const are.SimilarSubstring = null,
+        },
+        /// `~`, `~*`, `!~`, `!~*`, `SIMILAR TO` (its pattern a call of
+        /// `similar_to_escape`) and `regexp_like`.
+        regex: struct {
+            arg: *const Node,
+            pattern: *const Node,
+            /// The flags of `regexp_like`.
+            flags: ?*const Node = null,
+            negate: bool = false,
+            icase: bool = false,
+            /// The pattern compiled, when it and the flags are literals.
+            prog: ?*const are.Program = null,
+        },
         /// An operand that stands at several places of the tree: computed at
         /// the first one reached, its value then kept in `slot`.
         shared: struct { arg: *const Node, slot: u32 },

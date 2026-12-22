@@ -13,6 +13,9 @@
 //!   - the text of a value reads back as that value;
 //!   - parentheses change nothing; `IS NULL`, `isTrue` and `holds` agree
 //!     with the value.
+//! Regular expressions: a pattern made of ARE and SQL tokens, as a literal
+//! or from the record; the driver's watchdog bounds the time each takes
+//! (the `regex` module's program limit and the case range cap bound it).
 
 const std = @import("std");
 const testing = std.testing;
@@ -22,7 +25,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -62,11 +65,62 @@ const samples = [cols.len][]const []const u8{
 };
 
 const tokens = [_][]const u8{
-    "b",   "s",     "i",        "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50", "1e3", "'abc'", "'2026-01-31'", "E'\\\\'", "\"b\"", "(",     ")",        "[",     "]",     ",",       "+",     "-",    "*",    "/",    "%",
-    "||",  "=",     "<>",       "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",  "or",  "not",   "is",           "null",    "true",  "false", "distinct", "from",  "in",    "between", "like",  "case", "when", "then", "else",
-    "end", "any",   "array",    "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim", "--",  "/*",    "*/",           ";",       "$1",    "ilike", "escape",   "lower", "upper", "~~*",     "'A!%'", "'!'",  "ts",   "tz",   "tm",
-    "iv",  "now()", "interval", "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz",
+    "b",   "s",     "i",        "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50", "1e3", "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",         ")",        "[",            "]",     ",",       "+",     "-",    "*",    "/",    "%",
+    "||",  "=",     "<>",       "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",  "or",  "not",     "is",           "null",    "true",           "false",     "distinct", "from",         "in",    "between", "like",  "case", "when", "then", "else",
+    "end", "any",   "array",    "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim", "--",  "/*",      "*/",           ";",       "$1",             "ilike",     "escape",   "lower",        "upper", "~~*",     "'A!%'", "'!'",  "ts",   "tz",   "tm",
+    "iv",  "now()", "interval", "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",    "!~*", "similar", "to",           "'a.*'",   "regexp_replace", "substring", "'#\"'",    "regexp_count",
 };
+
+/// Pieces of a pattern: the ARE's syntax, its errors, what the module
+/// refuses, and SIMILAR's.
+const pattern_tokens = [_][]const u8{
+    "a",        "b",
+    "ž",
+    ".",        "*",
+    "+",        "?",
+    "*?",       "+?",
+    "{2}",      "{1,3}",
+    "{,",       "{256}",
+    "{2,1}",    "(",
+    ")",        "(?:",
+    "|",        "[",
+    "]",        "[^a-c]",
+    "[ů-ž]",
+    "[ž-ů]",
+    "-",        "^",
+    "$",        "\\d",
+    "\\w",      "\\S",
+    "\\y",      "\\m",
+    "\\M",      "\\A",
+    "\\Z",      "[[:alpha:]]",
+    "[[:<:]]",  "\\x41",
+    "\\u00e9",  "\\U0010FFFF",
+    "\\0",      "\\cA",
+    "\\b",      "\\B",
+    "\\",       "(?i)",
+    "(?c)",     "***=",
+    "***:",     "(?#c)",
+    "(?=",      "(?<!",
+    "\\1",      "[[.a.]]",
+    "%",        "_",
+    "#\"",      "\\.",
+    "a{0,255}", "(a|b|c)*",
+    "((a*)*)*", "[\\d-]",
+    "\\x{",
+};
+
+/// A pattern as a literal: up to eight tokens.
+fn pattern(src: anytype, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.writeAll("'");
+    for (0..src.index(9)) |_| try w.writeAll(pattern_tokens[src.index(pattern_tokens.len)]);
+    try w.writeAll("'");
+}
+
+/// The pattern of a regular expression: mostly a literal, else a text.
+fn patternOperand(src: anytype, w: *std.Io.Writer, d: u8) std.Io.Writer.Error!void {
+    if (src.index(4) == 0) return operand(src, w, .text, d);
+    return pattern(src, w);
+}
 
 const Kind = enum { bool, int, num, text, date, ts };
 
@@ -95,7 +149,25 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         else => {},
     }
     switch (kind) {
-        .bool => switch (src.index(8)) {
+        .bool => switch (src.index(10)) {
+            8 => {
+                mark(.regex);
+                try operand(src, w, .text, d);
+                const ops = [_][]const u8{ " ~ ", " ~* ", " !~ ", " !~* ", " similar to ", " not similar to " };
+                const op = src.index(ops.len);
+                try w.writeAll(ops[op]);
+                try patternOperand(src, w, d);
+                if (op >= 4 and src.value(bool)) try w.writeAll(if (src.value(bool)) " escape '#'" else " escape ''");
+            },
+            9 => {
+                mark(.regex);
+                try w.writeAll("regexp_like(");
+                try build(src, w, .text, d);
+                try w.writeAll(", ");
+                try patternOperand(src, w, d);
+                const flags = [_][]const u8{ ")", ", 'i')", ", 'c')", ", 'q')", ", 'g')", ", 'x')" };
+                try w.writeAll(flags[src.index(flags.len)]);
+            },
             0 => try infix(src, w, &.{ " = ", " <> ", " is distinct from ", " is not distinct from " }, any, any, d),
             1 => try infix(src, w, &.{ " < ", " <= ", " > ", " >= " }, .num, .int, d),
             2 => try infix(src, w, &.{ " and ", " or " }, .bool, .bool, d),
@@ -119,7 +191,16 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(")");
             },
         },
-        .int => switch (src.index(4)) {
+        .int => switch (src.index(5)) {
+            4 => {
+                mark(.regex);
+                try w.writeAll(if (src.value(bool)) "regexp_count(" else "regexp_instr(");
+                try build(src, w, .text, d);
+                try w.writeAll(", ");
+                try patternOperand(src, w, d);
+                const more = [_][]const u8{ ")", ", 2)", ", i)", ", 1, 'i')" };
+                try w.writeAll(more[src.index(more.len)]);
+            },
             0 => try infix(src, w, &.{ " + ", " - ", " * ", " / ", " % " }, .int, .int, d),
             1 => try infix(src, w, &.{" - "}, .date, .date, d),
             2 => {
@@ -142,7 +223,30 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::numeric(8,3)");
             },
         },
-        .text => switch (src.index(5)) {
+        .text => switch (src.index(7)) {
+            5 => {
+                mark(.regex);
+                const f = [_][]const u8{ "substring(", "regexp_substr(", "substring(" };
+                const which = src.index(f.len);
+                try w.writeAll(f[which]);
+                try build(src, w, .text, d);
+                try w.writeAll(switch (which) {
+                    0 => " from ",
+                    1 => ", ",
+                    else => " similar ",
+                });
+                try patternOperand(src, w, d);
+                try w.writeAll(if (which == 2) " escape '#')" else ")");
+            },
+            6 => {
+                mark(.regex);
+                try w.writeAll("regexp_replace(");
+                try build(src, w, .text, d);
+                try w.writeAll(", ");
+                try patternOperand(src, w, d);
+                const repl = [_][]const u8{ ", '-')", ", '<\\&>', 'g')", ", '\\1', 'gi')", ", 'x', 1, 0)", ", '', i, 2, 'g')" };
+                try w.writeAll(repl[src.index(repl.len)]);
+            },
             0 => try infix(src, w, &.{" || "}, .text, any, d),
             1 => {
                 const f = [_][]const u8{ "left(", "right(" };
@@ -226,6 +330,12 @@ fn again(gpa: std.mem.Allocator, arena: std.mem.Allocator, text: []const u8, row
     return try arena.dupe(u8, t);
 }
 
+/// Whether the text has a regular expression in it (a pattern or a function of them).
+fn hasRegex(text: []const u8) bool {
+    for ([_][]const u8{ " ~ ", " ~* ", " !~ ", " !~* " }) |op| if (std.mem.find(u8, text, op) != null) return true;
+    return std.mem.find(u8, text, "regexp_") != null or std.mem.find(u8, text, "similar") != null or std.mem.find(u8, text, "substring") != null;
+}
+
 fn same(a: ?[]const u8, b: ?[]const u8) bool {
     return if (a) |x| b != null and std.mem.eql(u8, x, b.?) else b == null;
 }
@@ -301,13 +411,15 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             error.DivisionByZero => mark(.division_by_zero),
             error.OutOfRange => mark(.out_of_range),
             error.InvalidText => mark(.invalid_text),
-            error.InvalidPattern, error.NegativeLength, error.Unsupported => {},
+            error.Unsupported => if (hasRegex(text)) mark(.regex_unsupported),
+            error.InvalidPattern, error.NegativeLength => {},
         }
         if (again(gpa, arena, wrapped, row2)) |_| return error.FailedOnlyOnce else |err2| {
             if (err2 != err) return error.OtherErrorInParentheses;
         }
         return;
     };
+    if (hasRegex(text) and v != .null) mark(.regex_value);
     switch (v) {
         .null => mark(.null_value),
         .bool => mark(.boolean),

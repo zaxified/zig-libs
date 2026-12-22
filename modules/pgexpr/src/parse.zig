@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const BigDecimal = @import("decimal").BigDecimal;
 const ast = @import("ast.zig");
 const eval = @import("eval.zig");
+const are = @import("are.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 
@@ -90,6 +91,8 @@ pub const Parser = struct {
     arena: Allocator,
     src: []const u8,
     columns: []const ast.Column,
+    /// The collation's case mapping, which a literal pattern is compiled with.
+    case: ast.CaseMapping = .simple,
     pos: usize = 0,
     tok: Token = .{ .kind = .end, .text = "", .at = 0 },
     nesting: u16 = 0,
@@ -320,6 +323,7 @@ pub const Parser = struct {
             inline .cmp, .arith, .distinct => |x| depth = @max(x.a.depth, x.b.depth),
             .is => |x| depth = x.arg.depth,
             .like => |x| depth = @max(x.arg.depth, x.pattern.depth),
+            .regex => |x| depth = @max(x.arg.depth, x.pattern.depth, if (x.flags) |f| f.depth else 0),
             .any => |x| {
                 depth = x.arg.depth;
                 for (x.list) |n| depth = @max(depth, n.depth);
@@ -348,6 +352,7 @@ pub const Parser = struct {
             .@"and", .@"or", .concat => |ab| ab[0].vars or ab[1].vars,
             inline .cmp, .arith, .distinct => |x| x.a.vars or x.b.vars,
             .like => |x| x.arg.vars or x.pattern.vars,
+            .regex => |x| x.arg.vars or x.pattern.vars or (if (x.flags) |f| f.vars else false),
             .any => |x| x.arg.vars or anyVars(x.list),
             .case => |x| {
                 if (x.default) |d| if (d.vars) return true;
@@ -638,6 +643,10 @@ pub const Parser = struct {
                     } else if (std.mem.eql(u8, t.text, "||")) {
                         try p.next();
                         left = try p.concat(left, try p.expr(prec));
+                    } else if (std.mem.eql(u8, like_op, "~") or std.mem.eql(u8, like_op, "~*")) {
+                        // ~ matches a regular expression, ~* ignoring case, ! before either NOT
+                        try p.next();
+                        left = try p.regexOf(left, try p.expr(prec), null, t.text[0] == '!', like_op.len == 2);
                     } else if (t.text.len == 1 and std.mem.findScalar(u8, "+-*/%", t.text[0]) != null) {
                         try p.next();
                         left = try p.arith(switch (t.text[0]) {
@@ -687,6 +696,9 @@ pub const Parser = struct {
                         });
                         // THEN, FROM, AS …: the caller's
                         if (Prec.range <= min or !operators.has(p.tok.text)) return left;
+                        // SIMILAR without TO separates the operands of SUBSTRING
+                        var after: [8]u8 = undefined;
+                        if (p.word("similar") and !std.mem.eql(u8, p.peekWord(&after), "to")) return left;
                         if (not) {
                             try p.next();
                             // what may follow NOT here
@@ -705,6 +717,12 @@ pub const Parser = struct {
                             var pat = try p.expr(Prec.range);
                             if (try p.takeWord("escape")) pat = try p.likeEscape(pat, try p.expr(Prec.range));
                             left = try p.likeOf(left, pat, not, fold);
+                            operand_last = true;
+                        } else if (try p.takeWord("similar")) {
+                            try p.needWord("to");
+                            const pat = try p.expr(Prec.range);
+                            const esc: ?*const Node = if (try p.takeWord("escape")) try p.expr(Prec.range) else null;
+                            left = try p.regexOf(left, try p.similarPattern(pat, esc), null, not, false);
                             operand_last = true;
                         } else return p.fail(error.Unsupported, "an operator the module does not have");
                     }
@@ -735,6 +753,80 @@ pub const Parser = struct {
         args[0] = try p.coerce(pattern, .text);
         args[1] = try p.coerce(escape, .text);
         return p.callNode(.text, .like_escape, args);
+    }
+
+    /// `x ~ pattern` and its kin, `regexp_like` (with `flags`), `SIMILAR TO`.
+    fn regexOf(p: *Parser, a: *const Node, b: *const Node, flags: ?*const Node, negate: bool, icase: bool) Error!*const Node {
+        try p.texts(&.{ a, b }, "a regular expression takes texts");
+        const pattern = try p.coerce(b, .text);
+        const f = if (flags) |x| try p.coerce(x, .text) else null;
+        if (f) |x| if (x.type != .text) return p.fail(error.TypeMismatch, "the flags are a text");
+        return p.node(.bool, .{ .regex = .{
+            .arg = try p.coerce(a, .text),
+            .pattern = pattern,
+            .flags = f,
+            .negate = negate,
+            .icase = icase,
+            .prog = try p.program(pattern, f, icase, .match),
+        } });
+    }
+
+    /// `similar_to_escape(pattern [, escape])`: what `SIMILAR TO` matches with.
+    fn similarPattern(p: *Parser, pattern: *const Node, escape: ?*const Node) Error!*const Node {
+        try p.texts(if (escape) |e| &.{ pattern, e } else &.{pattern}, "SIMILAR TO takes texts");
+        const args = try p.arena.alloc(*const Node, if (escape == null) 1 else 2);
+        args[0] = try p.coerce(pattern, .text);
+        if (escape) |e| args[1] = try p.coerce(e, .text);
+        return p.callNode(.text, .similar_to_escape, args);
+    }
+
+    fn constText(n: *const Node) ?[]const u8 {
+        return if (n.op == .constant and n.op.constant == .text) n.op.constant.text else null;
+    }
+
+    /// The ARE of a pattern written as a literal, or as `similar_to_escape`
+    /// of literals; null for one known only when the row is.
+    fn patternText(p: *Parser, n: *const Node) Error!?[]const u8 {
+        if (constText(n)) |s| return s;
+        if (n.op != .call or n.op.call.func != .similar_to_escape) return null;
+        const args = n.op.call.args;
+        const pat = constText(args[0]) orelse return null;
+        const esc: ?[]const u8 = if (args.len > 1) (constText(args[1]) orelse return null) else null;
+        const s = are.similarEscape(p.arena, pat, esc) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unsupported => p.fail(error.Unsupported, "a SIMILAR pattern that is no UTF-8"),
+            // the server's error, raised when the expression is computed
+            error.InvalidPattern, error.Invalid => null,
+        };
+        return s.text;
+    }
+
+    /// A pattern whose text and flags are literals, compiled now: what the
+    /// module cannot match exactly is refused before any row. A pattern the
+    /// server refuses is left to the evaluation, which refuses it where the
+    /// server raises its error: not for a null text.
+    fn program(p: *Parser, pattern: *const Node, flags: ?*const Node, icase: bool, use: are.Use) Error!?*const are.Program {
+        const text = try p.patternText(pattern) orelse return null;
+        var f: are.Flags = .{ .icase = icase };
+        if (flags) |x| {
+            const parsed = are.parseFlags(constText(x) orelse return null) catch |e| return switch (e) {
+                error.Unsupported => p.fail(error.Unsupported, "a flag of a regular expression the module does not have"),
+                else => null,
+            };
+            // the server's 22023
+            if (parsed.global and use != .replace) return null;
+            f = parsed.flags;
+        }
+        var why: []const u8 = "";
+        const prog = are.compile(p.arena, text, f, p.case, &why) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Invalid => null,
+            error.Unsupported => p.fail(error.Unsupported, why),
+        };
+        are.fitFor(&prog, use, &why) catch return p.fail(error.Unsupported, why);
+        const out = try p.arena.create(are.Program);
+        out.* = prog;
+        return out;
     }
 
     fn texts(p: *Parser, list: []const *const Node, reason: []const u8) Error!void {
@@ -1170,7 +1262,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1361,6 +1453,15 @@ pub const Parser = struct {
                 try p.count(args, 2, 2);
                 return p.timezoneOf(args[0], args[1]);
             },
+            .similar_to_escape => {
+                try p.count(args, 1, 2);
+                return p.similarPattern(args[0], if (args.len > 1) args[1] else null);
+            },
+            .regexp_like => {
+                try p.count(args, 2, 3);
+                return p.regexOf(args[0], args[1], if (args.len > 2) args[2] else null, false, false);
+            },
+            .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace => return p.regexpCall(f, args),
             .trim, .extract, .position, .substring => unreachable,
         }
     }
@@ -1380,6 +1481,79 @@ pub const Parser = struct {
         args[0] = z;
         args[1] = x;
         return p.callNode(if (x.type == .timestamp) .timestamptz else .timestamp, .timezone, args);
+    }
+
+    /// `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`:
+    /// the arguments a call leaves out are filled with the server's defaults,
+    /// so that each function has one layout (see `ast.Func`).
+    fn regexpCall(p: *Parser, called: Called, given_args: []*const Node) Error!*const Node {
+        var args = given_args;
+        // the place of each argument after the text and the pattern, and its type
+        const Arg = struct { kind: enum { start, n, endoption, flags, subexpr, replacement }, default: ast.Value };
+        const one: ast.Value = .{ .int = 1 };
+        const zero: ast.Value = .{ .int = 0 };
+        const none: ast.Value = .{ .text = "" };
+        var func: ast.Func = undefined;
+        var result: Type = .int4;
+        var use: are.Use = .span;
+        const layout: []const Arg = switch (called) {
+            .regexp_count => blk: {
+                func = .regexp_count;
+                break :blk &.{ .{ .kind = .start, .default = one }, .{ .kind = .flags, .default = none } };
+            },
+            .regexp_instr => blk: {
+                func = .regexp_instr;
+                break :blk &.{ .{ .kind = .start, .default = one }, .{ .kind = .n, .default = one }, .{ .kind = .endoption, .default = zero }, .{ .kind = .flags, .default = none }, .{ .kind = .subexpr, .default = zero } };
+            },
+            .regexp_substr => blk: {
+                func = .regexp_substr;
+                result = .text;
+                break :blk &.{ .{ .kind = .start, .default = one }, .{ .kind = .n, .default = one }, .{ .kind = .flags, .default = none }, .{ .kind = .subexpr, .default = zero } };
+            },
+            else => blk: {
+                result = .text;
+                use = .replace;
+                if (args.len < 3) return p.fail(error.TypeMismatch, "the number of arguments");
+                // the fourth argument is the flags or the start: a literal is a text, as the server prefers
+                if (args.len == 4 and (args[3].unknown or args[3].type == .text)) {
+                    const with_start = try p.arena.alloc(*const Node, 5);
+                    @memcpy(with_start[0..3], args[0..3]);
+                    with_start[3] = try p.node(.int4, .{ .constant = one });
+                    with_start[4] = args[3];
+                    args = with_start;
+                }
+                // with a start and no count the count follows from the flags, as without either
+                const counted = given_args.len >= 5;
+                func = if (counted) .regexp_replace_at else .regexp_replace;
+                break :blk if (counted)
+                    &.{ .{ .kind = .replacement, .default = none }, .{ .kind = .start, .default = one }, .{ .kind = .n, .default = one }, .{ .kind = .flags, .default = none } }
+                else
+                    &.{ .{ .kind = .replacement, .default = none }, .{ .kind = .start, .default = one }, .{ .kind = .flags, .default = none } };
+            },
+        };
+        try p.count(args, 2, 2 + layout.len);
+        try p.texts(args[0..2], "a regular expression takes texts");
+        const out = try p.arena.alloc(*const Node, 2 + layout.len);
+        out[0] = try p.coerce(args[0], .text);
+        out[1] = try p.coerce(args[1], .text);
+        var flags: ?*const Node = null;
+        for (layout, 0..) |l, i| {
+            const given: ?*const Node = if (2 + i < args.len) args[2 + i] else null;
+            if (l.kind == .subexpr) if (given) |x| {
+                // 0 is the whole match; below it the server's 22023, a null the null
+                const v = try p.coerce(x, .int4);
+                if (v.op != .constant or v.op.constant == .int and v.op.constant.int > 0)
+                    return p.fail(error.Unsupported, "a subexpression of a regular expression: what its parentheses match follows Spencer's rules");
+            };
+            const t: Type = switch (l.kind) {
+                .flags, .replacement => .text,
+                else => .int4,
+            };
+            const n = if (given) |x| try p.coerce(x, t) else try p.node(t, .{ .constant = l.default });
+            if (l.kind == .flags) flags = n;
+            out[2 + i] = n;
+        }
+        return p.node(result, .{ .call = .{ .func = func, .args = out, .prog = try p.program(out[1], flags, false, use) } });
     }
 
     fn callNode(p: *Parser, t: Type, f: ast.Func, args: []const *const Node) Error!*const Node {
@@ -1438,16 +1612,24 @@ pub const Parser = struct {
     }
 
     /// `SUBSTRING(text FROM from [FOR count])`, `SUBSTRING(text FOR count)` and
-    /// `SUBSTRING(text, from [, count])`; a pattern (`FROM 'x'`, `SIMILAR`, a
-    /// text second argument) is a regular expression: refused.
+    /// `SUBSTRING(text, from [, count])`. A text where `from` stands is a
+    /// pattern: `FROM pattern` and `(text, pattern)` a regular expression,
+    /// `SIMILAR pattern ESCAPE escape`, `FROM pattern FOR escape` and
+    /// `(text, pattern, escape)` a SQL pattern.
     fn substring(p: *Parser) Error!*const Node {
         var args = try p.arena.alloc(*const Node, 3);
         args[0] = try p.expr(Prec.none);
         var n: usize = 1;
+        if (try p.takeWord("similar")) {
+            args[1] = try p.expr(Prec.none);
+            try p.needWord("escape");
+            args[2] = try p.expr(Prec.none);
+            try p.need(.rparen);
+            return p.similarSubstring(args);
+        }
         if (p.word("from") or p.word("for")) {
             if (try p.takeWord("from")) {
                 args[1] = try p.expr(Prec.none);
-                if (p.word("similar") or args[1].unknown or args[1].type == .text) return p.fail(error.Unsupported, "SUBSTRING with a pattern");
             } else args[1] = try p.node(.int4, .{ .constant = .{ .int = 1 } });
             n = 2;
             if (try p.takeWord("for")) {
@@ -1462,13 +1644,49 @@ pub const Parser = struct {
             }
             if (p.tok.kind == .comma) return p.fail(error.TypeMismatch, "the number of arguments");
             if (n < 2) return p.fail(error.TypeMismatch, "the number of arguments");
-            if (args[1].unknown or args[1].type == .text) return p.fail(error.Unsupported, "SUBSTRING with a pattern");
         }
         try p.need(.rparen);
         args = args[0..n];
+        // a literal FROM beside a number FOR is a number too: substring(text, int, int)
+        const third_text = n == 3 and (args[2].unknown or args[2].type == .text);
+        if (n >= 2 and (args[1].type == .text and !args[1].unknown or args[1].unknown and (n == 2 or third_text))) {
+            if (n == 3) return p.similarSubstring(args);
+            try p.texts(args, "a regular expression takes texts");
+            try p.textArgs(args);
+            return p.node(.text, .{ .call = .{ .func = .regexp_substring, .args = args, .prog = try p.program(args[1], null, false, .substring) } });
+        }
         try p.textArgs(args[0..1]);
         for (args[1..]) |*x| x.* = try p.coerce(x.*, .int4);
         return p.callNode(.text, .substr, args);
+    }
+
+    /// `SUBSTRING(text SIMILAR pattern ESCAPE escape)`: the part of the text
+    /// between the pattern's escape-double-quotes.
+    fn similarSubstring(p: *Parser, args: []*const Node) Error!*const Node {
+        try p.texts(args, "SUBSTRING with SIMILAR takes texts");
+        try p.textArgs(args);
+        var similar: ?*const are.SimilarSubstring = null;
+        if (constText(args[1])) |pat| if (constText(args[2])) |esc| {
+            if (are.similarEscape(p.arena, pat, esc)) |sim| {
+                var why: []const u8 = "";
+                const x = try p.arena.create(are.SimilarSubstring);
+                if (are.SimilarSubstring.init(p.arena, sim, p.case, &why)) |ok| {
+                    x.* = ok;
+                    similar = x;
+                } else |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Unsupported => return p.fail(error.Unsupported, why),
+                    // the server's error, raised when the expression is computed
+                    error.Invalid => {},
+                }
+            } else |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unsupported => return p.fail(error.Unsupported, "a SIMILAR pattern that is no UTF-8"),
+                // the server's error, raised when the expression is computed
+                error.InvalidPattern, error.Invalid => {},
+            }
+        };
+        return p.node(.text, .{ .call = .{ .func = .similar_substring, .args = args, .similar = similar } });
     }
 
     fn extract(p: *Parser) Error!*const Node {
