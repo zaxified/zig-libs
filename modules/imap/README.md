@@ -6,7 +6,7 @@
 
 **Scope:** mvp — go-imap v2 `imapclient` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-15 (287/296, 9 eq) · src a171f64ecc35e2b0
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (298/307, 9 eq) · src 0e4571749e180625
 
 **Hardening:** fuzz 2026-12-22 (200,000-run budget per harness clean, IMAP_FUZZ) · ct none · panic 2026-12-22 (every pub entry point read; `select` use-after-free, double free after a failed copy, LIST / LSUB / STATUS noise kept in the caller's allocator and a literal over 4 GiB fixed; 2 LOW noted)
 

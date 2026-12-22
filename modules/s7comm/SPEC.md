@@ -6,9 +6,9 @@
 
 **Scope:** mvp — Snap7 1.4.2; no cyclic services (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-22 (1525/1584, 59 eq) · src f65c194922086729
+**Audit:** review 2026-09-17 · mutation 2026-12-22 (1537/1597, 60 eq) · src e0a0c79c77af8556
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, S7COMM_FUZZ) · ct n/a — PLC protocol, no auth in scope (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, S7COMM_FUZZ) · ct n/a — PLC protocol, no auth in scope (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; traps on caller values and one silent cut of caller values fixed; 3 LOW noted)
 
 **Performance:** not measured
 
@@ -665,6 +665,26 @@ robustness and containment, not confidentiality or integrity against an active a
   `0x51 0x44 0xFF`). The status octet is anchored (a third-party decoder reads it); the three octets before
   it are not specified by a source this module cites. Needs the record layout from Siemens' SZL
   documentation or a captured answer.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Responder` counts and finds blocks by rescanning
+  (`countOf`/`findBlock` call `nthBlock`, which scans the configuration again), so a block-list
+  request costs cubic time in the number of bound DB areas; it matters only for thousands of blocks.
+  `Client.readBytes`/`writeBytes` add `start + done` in `usize`, which overflows on a 32-bit target
+  for a `start` near 2^32 (no address above 2^21 is accepted anyway). `Client.connect` accepts a
+  PDU length of 0 from the peer; every call that splits by PDU length then fails with
+  `PduTooSmall`, but the raw userdata calls run with no negotiated ceiling (the buffers still bound
+  them).
+
+## No-panic sweep 2026-12-22
+
+Every pub entry point of the module was read for two things: data and limits come back as errors, and
+no check of a caller's value is an `assert` or `unreachable`. Fixed: `userdata.DataBlock.encode`
+cast a payload length it could not hold (over 65535 octets, or over 8191 with a bit-counted transport
+size) and now returns `BadDataLength`; `items.Item.at` overflowed on a very large byte offset; a
+`Responder` configured with more than 65535 records of SZL `0x0011` trapped on the request for them;
+`s7plus.value.encodeScalar` trapped on a value outside `udint`/`aid`/`ulint`/`dint` and silently cut
+one outside the narrower types, so a controller would have been written a different value: all of them
+are now `ValueOutOfRange`. Delta mutation: 13 mutants, 12 killed, 1 equivalent.
 
 ## Anchoring
 

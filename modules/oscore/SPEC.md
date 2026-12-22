@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 8613 MTI suite; libOSCORE, aiocoap (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-12-13 (311/331, 20 eq) · src cc072604f6b45a9b
+**Audit:** review 2026-09-11 · mutation 2026-12-22 (321/341, 20 eq) · src 05a3079b79109694
 
 **Hardening:** fuzz 2026-12-22 (200,000-run budget per harness clean, OSCORE_FUZZ; exchange at 1/2 of it) · ct 2026-09-08 (ctgrind) · panic 2026-12-22 (every pub entry point read; nonce reuse after a second restart, a zero checkpoint step, an over-long `deriveKey` output and `encodePartialIv` out of bounds fixed; 2 LOW noted)
 
