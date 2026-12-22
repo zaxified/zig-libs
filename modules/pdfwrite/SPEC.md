@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (719/727, 8 eq) · src 1240bc1fbf83ce92
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (726/734, 8 eq) · src d24e70e59927f9ae
 
 **Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
 
@@ -294,6 +294,21 @@ The fuzz driver (`PDFWRITE_FUZZ`) alone also kills the mutants of `dropPage` and
 
 **Mutation 2026-12-22 (delta: the CFF refusal in `addFont`, 2/2; since replaced by the CFF embedding, below).** Removing the check and inverting it: the
 first fails the test that adds `fixture_cff.otf`, the second refuses the TrueType fixture in 25 tests.
+
+**Mutation 2026-12-22 (delta: the CFF embedding in `writeFont`, 7/7, 0 open).** The sfnt wrapper kept for the font
+file; the TrueType `/Length1` where the CFF subtype goes; `/FontFile2` for CFF; `CIDFontType2` for CFF; a
+`/CIDToGIDMap` for CFF; the kind of outlines inverted; the subset's `cff` missing. All killed by the CFF tests
+(`a font with CFF outlines is embedded as a CIDFontType0C`, the TrueType dictionary test). Not mutated: the
+literals of the dictionaries (compared whole), the allocation-failure paths, the harness's choice of font.
+
+CFF fonts (2026-12-22): `src/tests.zig` (the dictionaries a CIDFontType0 needs and none a Type 2 does; the font
+file is the bare table, version 1, not `OTTO`; one document with both kinds) and the fuzz harness (a third of the
+documents carry the CFF fixture; 800,000 driver runs clean, `cff_font` reached in 1/3 of them). Oracles with the
+example and a CFF font: `tools/check.py` (21 claims) and `tools/graphics_check.py` (36) clean with Inter 4.1 and URW
+Nimbus Sans (`pdffonts`: `CID Type 0C`, `emb yes sub yes uni yes`; the same claims with DejaVu Sans give `CID
+TrueType`), and `tools/verapdf_check.py` (30 claims; veraPDF 1.30.4 `3b`, `3u`, `3a`, `ua1` compliant, the negatives
+refused as before) with each of the three fonts. Noto Sans CJK (a TTC, face 0) embeds as `CID Type 0C` and qpdf
+finds no error; the example draws only Latin text, so no CJK glyph was looked at.
 
 **PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
 relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
