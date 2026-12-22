@@ -344,3 +344,119 @@ test "patterns in every allocation failure" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
 }
+
+test "every number of a pattern's spec is checked, each cell is told apart by each of its parts" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
+    defer d.deinit();
+    const nan = std.math.nan(f64);
+    const ok: pdf.PatternSpec = .{ .width = 10, .height = 20, .x_step = 12, .y_step = 22 };
+    var bad: [10]pdf.PatternSpec = @splat(ok);
+    bad[0].width = nan;
+    bad[1].height = nan;
+    bad[2].x_step = nan;
+    bad[3].y_step = nan;
+    bad[4].matrix.a = nan;
+    bad[5].matrix.b = nan;
+    bad[6].matrix.c = nan;
+    bad[7].matrix.d = nan;
+    bad[8].matrix.e = nan;
+    bad[9].matrix.f = nan;
+    for (bad, 0..) |spec, i| {
+        errdefer std.debug.print("field {d}\n", .{i});
+        try testing.expectError(error.BadNumber, d.beginPattern(spec));
+    }
+    // the limit itself is fine, one past it is not, in each of the ten places
+    var edge: [10]pdf.PatternSpec = @splat(ok);
+    edge[0].width = 1e9;
+    edge[1].height = 1e9;
+    edge[2].x_step = 1e9;
+    edge[3].y_step = 1e9;
+    edge[4].matrix.a = 1e9;
+    edge[5].matrix.b = -1e9;
+    edge[6].matrix.c = 1e9;
+    edge[7].matrix.d = -1e9;
+    edge[8].matrix.e = 1e9;
+    edge[9].matrix.f = -1e9;
+    for (edge, 0..) |spec, i| {
+        errdefer std.debug.print("edge {d}\n", .{i});
+        var t = try d.beginPattern(spec);
+        t.deinit();
+        var over = spec;
+        switch (i) {
+            0 => over.width = 1.0000001e9,
+            1 => over.height = 1.0000001e9,
+            2 => over.x_step = 1.0000001e9,
+            3 => over.y_step = 1.0000001e9,
+            4 => over.matrix.a = 1.0000001e9,
+            5 => over.matrix.b = -1.0000001e9,
+            6 => over.matrix.c = 1.0000001e9,
+            7 => over.matrix.d = -1.0000001e9,
+            8 => over.matrix.e = 1.0000001e9,
+            else => over.matrix.f = -1.0000001e9,
+        }
+        try testing.expectError(error.BadNumber, d.beginPattern(over));
+    }
+    // a mirror (a negative determinant) is a matrix; a determinant of 1e-12 is none, one of 1e-6 is
+    var t = try d.beginPattern(.{ .width = 1, .height = 1, .matrix = .{ .d = -1 } });
+    t.deinit();
+    t = try d.beginPattern(.{ .width = 1, .height = 1, .matrix = .{ .a = 0.001, .d = 0.001 } });
+    t.deinit();
+    try testing.expectError(error.BadPattern, d.beginPattern(.{ .width = 1, .height = 1, .matrix = .{ .a = 1e-6, .d = 1e-6 } }));
+    t = try d.beginPattern(.{ .width = 1, .height = 1, .matrix = .{ .a = 0, .b = 1, .c = 1, .d = 0 } }); // det -1: a reflection
+    t.deinit();
+}
+
+test "a matrix with six different entries, resources sorted, a cell told apart by its height" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    // x' = 2x + 5y + 11, y' = 3x + 7y + 13 (y down); the cell is 20 high, the page 100:
+    // [a -b -c d (c h + e) (H - d h - f)] = [2 -3 -5 7 111 -53]
+    const m = try redTile(&d, .{ .width = 10, .height = 20, .matrix = .{ .a = 2, .b = 3, .c = 5, .d = 7, .e = 11, .f = 13 } });
+    try testing.expect(m != try redTile(&d, .{ .width = 10, .height = 21 }));
+    try testing.expect(try redTile(&d, .{ .width = 10, .height = 20 }) != try redTile(&d, .{ .width = 10, .height = 21 }));
+    // a gradient and a state made first, used in the other order by the next cell
+    const sh0 = try d.addAxialShading(.{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 0, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } } });
+    const sh1 = try d.addAxialShading(.{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 0, .stops = &.{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } } });
+    const img0 = try d.addImage(.{ .width = 1, .height = 1, .pixels = .{ .gray = &.{1} } });
+    const img1 = try d.addImage(.{ .width = 1, .height = 1, .pixels = .{ .gray = &.{2} } });
+    var first = try d.beginPattern(.{ .width = 4, .height = 4 });
+    defer first.deinit();
+    try first.page.pushGraphicsState(.{ .fill = 0.25 });
+    try first.page.popGraphicsState();
+    try first.page.pushGraphicsState(.{ .fill = 0.75 });
+    try first.page.popGraphicsState();
+    _ = try first.finish();
+    var t = try d.beginPattern(.{ .width = 4, .height = 4 });
+    defer t.deinit();
+    try t.page.pushGraphicsState(.{ .fill = 0.75 }); // the second state
+    try t.page.pushGraphicsState(.{ .fill = 0.25 }); // the first
+    try t.page.fillShading(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, sh1);
+    try t.page.fillShading(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, sh0);
+    try t.page.image(img1, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
+    try t.page.image(img0, .{ .x = 0, .y = 0, .w = 1, .h = 1 });
+    const id = try t.finish();
+    var p = try d.addPage(.{ .w = 50, .h = 100 });
+    defer p.deinit();
+    try p.fillPattern(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, m);
+    try p.fillPattern(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, id);
+    // nothing to paint: no points, or neither a pattern nor a colour nor a stroke
+    try p.path(&.{}, .{ .pattern = id });
+    try p.path(&.{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 1, .y = 1 } } }, .{});
+    try p.end();
+    try d.finish();
+    try testing.expectEqual(@as(usize, 2), d.pattern_uses.items.len);
+    const f: tests.File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    try testing.expect(find(f, "/Matrix [2 -3 -5 7 111 -53]") != null);
+    const o = f.object(find(f, "/BBox [0 0 4 4]").?);
+    try testing.expect(std.mem.find(u8, o, "/XObject << /I0 ") != null and std.mem.find(u8, o, " /I1 ") != null);
+    try testing.expect(std.mem.find(u8, o, "/Shading << /Sh0 ") != null and std.mem.find(u8, o, " /Sh1 ") != null);
+    try testing.expect(std.mem.find(u8, o, "/ExtGState << /GS0 << /Type /ExtGState /ca 0.25 >> /GS1 << /Type /ExtGState /ca 0.75 >> >>") != null);
+    const page = try f.page(testing.allocator, 0);
+    defer testing.allocator.free(page);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, page, "scn"));
+}
