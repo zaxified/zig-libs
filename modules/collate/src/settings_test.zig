@@ -37,7 +37,7 @@ const cases = [_]Case{
     .{ .locale = "he-u-kk", .a = "\u{5D0}", .b = "a", .icu = .lt, .what = "Hebrew" },
     .{ .locale = "he-u-kk", .a = "\u{800}", .b = "a", .icu = .gt, .what = "Samaritan does not move with Hebrew" },
     .{ .locale = "yi-u-kk", .a = "\u{5D0}", .b = "a", .icu = .lt, .what = "Yiddish" },
-    .{ .locale = "ar-u-kk", .a = "\u{628}", .b = "a", .icu = .lt, .what = "Arabic: refused (the tailoring has [before 2]); pair kept for the oracle" },
+    .{ .locale = "ar-u-kk", .a = "\u{628}", .b = "a", .icu = .lt, .what = "Arabic" },
     .{ .locale = "fa-u-kk", .a = "\u{628}", .b = "a", .icu = .lt, .what = "Persian" },
     .{ .locale = "ur-u-kk", .a = "\u{628}", .b = "a", .icu = .lt, .what = "Urdu" },
     .{ .locale = "ps-u-kk", .a = "\u{628}", .b = "a", .icu = .lt, .what = "Pashto" },
@@ -124,6 +124,7 @@ const cases = [_]Case{
     .{ .locale = "km-u-kk", .a = "a\u{17B4}", .b = "a", .icu = .eq, .what = "km: U+17B4 is ignorable at every level" },
     .{ .locale = "ur-u-kk", .a = "a\u{610}b", .b = "aB", .icu = .gt, .what = "ur: a mark reset to [last tertiary ignorable] is tertiary" },
     .{ .locale = "ur-u-kk", .a = "a\u{610}b", .b = "a\u{FF42}", .icu = .gt, .what = "\u{2026} above every other tertiary weight" },
+    .{ .locale = "ur-u-kk", .a = "a\u{610}b", .b = "a\u{1D2E}", .icu = .gt, .what = "\u{2026} above the highest root tertiary weight (modifier capital B)" },
     .{ .locale = "ur-u-kk-kf-upper", .a = "a\u{610}b", .b = "aB", .icu = .gt, .what = "\u{2026} with uppercase first too" },
     .{ .locale = "ur-u-kk-kf-upper", .a = "a\u{610}", .b = "a", .icu = .gt, .what = "\u{2026} alone" },
     .{ .locale = "fr-CA-u-kk", .a = "cote", .b = "c\u{F4}te", .icu = .lt, .what = "French Canadian: accents compared from the end" },
@@ -143,6 +144,60 @@ const cases = [_]Case{
     .{ .locale = "fr-CA-u-kk", .a = "c\u{153}ur", .b = "coeur", .icu = .gt, .what = "an expansion" },
     .{ .locale = "fr-CA-u-kk", .a = "e\u{FFFE}e", .b = "\u{301}e\u{FFFE}e", .icu = .lt, .what = "a segment that ends first is less" },
     .{ .locale = "pa-u-kk-kb", .a = "\u{2}\u{A3C}", .b = "\u{A3C}\u{A70}", .icu = .gt, .what = "marks with only a secondary weight, from the end (U+0002: no shared prefix)" },
+    .{ .locale = "ar-u-kk", .a = "\u{629}", .b = "\u{62A}", .icu = .lt, .what = "Arabic: teh marbuta secondary before teh" },
+    .{ .locale = "ar-u-kk-ks-level1", .a = "\u{629}", .b = "\u{62A}", .icu = .eq, .what = "\u{2026} the same primary" },
+    .{ .locale = "ar-u-kk", .a = "\u{629}\u{628}", .b = "\u{62A}\u{627}", .icu = .gt, .what = "\u{2026} so a later letter decides" },
+    .{ .locale = "ar-u-kk", .a = "\u{629}", .b = "\u{62A}\u{64E}", .icu = .lt, .what = "\u{2026} before teh with a vowel mark" },
+    .{ .locale = "ar-u-kk", .a = "\u{62B}", .b = "\u{629}", .icu = .gt, .what = "\u{2026} and after the letter before teh" },
+    .{ .locale = "ar-u-kk", .a = "\u{6CC}", .b = "\u{649}", .icu = .lt, .what = "a second [before 2]: Farsi yeh before alef maksura" },
+    .{ .locale = "ar-u-kk", .a = "\u{649}", .b = "\u{64A}", .icu = .lt, .what = "\u{2026} both before yeh" },
+    .{ .locale = "ar-u-kk", .a = "\u{6CC}", .b = "\u{64A}", .icu = .lt, .what = "\u{2026} Farsi yeh before yeh" },
+    .{ .locale = "ar-u-kk-ks-level2", .a = "\u{649}", .b = "\u{64A}", .icu = .lt, .what = "\u{2026} at the secondary level" },
+    .{ .locale = "ar-u-kk-kb", .a = "\u{629}\u{62A}", .b = "\u{62A}\u{629}", .icu = .gt, .what = "backwards: the last secondary weight first" },
+    .{ .locale = "ar-u-kk-kf-upper", .a = "\u{629}", .b = "\u{62A}", .icu = .lt, .what = "uppercase first" },
+    .{ .locale = "ar-u-kk-ka-shifted-ks-level4", .a = "\u{629}-", .b = "\u{62A}", .icu = .lt, .what = "shifted" },
+    .{ .locale = "ar-u-kk", .a = "\u{621}", .b = "\u{623}", .icu = .lt, .what = "hamza before alef with hamza above" },
+    .{ .locale = "ar-u-kk-ks-level1", .a = "\u{621}", .b = "\u{627}", .icu = .eq, .what = "alef has hamza's primary" },
+    .{ .locale = "ar-u-kk", .a = "\u{626}", .b = "\u{627}", .icu = .lt, .what = "yeh with hamza before alef" },
+    .{ .locale = "ar-u-kk", .a = "\u{627}", .b = "\u{628}", .icu = .lt, .what = "alef before beh" },
+    .{ .locale = "ar-u-kk", .a = "\u{621}\u{627}", .b = "\u{622}", .icu = .lt, .what = "alef with madda after hamza + alef" },
+    .{ .locale = "ar-u-kk", .a = "\u{622}", .b = "\u{621}\u{628}", .icu = .lt, .what = "\u{2026} which is an expansion" },
+    .{ .locale = "ar-u-kk", .a = "\u{628}\u{64B}", .b = "\u{628}\u{64C}", .icu = .lt, .what = "fathatan before dammatan" },
+    .{ .locale = "ar-u-kk-ks-level2", .a = "\u{628}\u{64B}", .b = "\u{628}", .icu = .eq, .what = "a vowel mark has no secondary weight" },
+    .{ .locale = "ar-u-kk", .a = "a\u{64B}b", .b = "aB", .icu = .gt, .what = "above every other tertiary weight" },
+    .{ .locale = "ar-u-kk", .a = "a\u{64B}b", .b = "a\u{FF42}", .icu = .gt, .what = "\u{2026} above a fullwidth letter too" },
+    .{ .locale = "ar-u-kk", .a = "a\u{64B}b", .b = "a\u{1D2E}", .icu = .gt, .what = "\u{2026} above the highest root tertiary weight (modifier capital B)" },
+    .{ .locale = "ar-u-kk", .a = "a\u{670}", .b = "a\u{64B}", .icu = .gt, .what = "the last mark of the list after the first" },
+    .{ .locale = "ar-u-kk-kf-upper", .a = "a\u{64B}b", .b = "aB", .icu = .gt, .what = "\u{2026} with uppercase first" },
+    .{ .locale = "ar-u-kk", .a = "\u{FDF2}", .b = "\u{627}\u{644}\u{644}\u{647}", .icu = .gt, .what = "presentation forms: a ligature a tertiary difference" },
+    .{ .locale = "ar-u-kk", .a = "\u{FE91}", .b = "\u{628}", .icu = .eq, .what = "\u{2026} an initial form identical" },
+    .{ .locale = "ar-u-kk-ks-identic", .a = "\u{FE91}", .b = "\u{628}", .icu = .gt, .what = "\u{2026} up to the identical level" },
+    .{ .locale = "my-u-kk", .a = "\u{1034}", .b = "\u{1036}", .icu = .lt, .what = "Burmese: the root letter before the first item of the gap" },
+    .{ .locale = "my-u-kk", .a = "\u{1036}", .b = "\u{102D}\u{102F}", .icu = .lt, .what = "the first two items" },
+    .{ .locale = "my-u-kk", .a = "\u{1031}\u{102C}\u{1011}\u{1039}", .b = "\u{102D}\u{102F}\u{1011}\u{1039}", .icu = .lt, .what = "items 126 and 127" },
+    .{ .locale = "my-u-kk", .a = "\u{102D}\u{102F}\u{1011}\u{1039}", .b = "\u{1012}\u{1039}", .icu = .lt, .what = "items 127 and 128" },
+    .{ .locale = "my-u-kk", .a = "\u{1012}\u{1039}", .b = "\u{102C}\u{1012}\u{1039}", .icu = .lt, .what = "items 128 and 129" },
+    .{ .locale = "my-u-kk", .a = "\u{1031}\u{1011}\u{1039}", .b = "\u{1012}\u{1039}", .icu = .lt, .what = "items 125 and 128" },
+    .{ .locale = "my-u-kk", .a = "\u{103B}\u{103D}\u{103E}", .b = "\u{103C}\u{103D}\u{103E}", .icu = .lt, .what = "the last two items" },
+    .{ .locale = "my-u-kk", .a = "\u{103C}\u{103D}\u{103E}", .b = "\u{1062}", .icu = .lt, .what = "the last item before the next root letter" },
+    .{ .locale = "my-u-kk", .a = "\u{1034}\u{4E00}", .b = "\u{1036}", .icu = .lt, .what = "the root letter and Han against the first item" },
+    .{ .locale = "my-u-kk-kb", .a = "\u{1000}\u{103A}\u{1036}\u{1000}\u{1039}", .b = "\u{1000}\u{1039}\u{1036}\u{1000}\u{103A}", .icu = .lt, .what = "backwards across the first item of the gap" },
+    .{ .locale = "my-u-kk", .a = "\u{1000}\u{1037}\u{1038}", .b = "\u{1000}\u{1038}\u{1037}", .icu = .gt, .what = "a key that starts with a mark and ends in the next segment" },
+    .{ .locale = "my-u-kk", .a = "\u{1000}\u{1037}\u{103A}\u{1038}", .b = "\u{1000}\u{1037}\u{1038}", .icu = .gt, .what = "\u{2026} with a mark between" },
+    .{ .locale = "my-u-kk", .a = "\u{1000}\u{1037}\u{108C}", .b = "\u{1000}\u{1038}", .icu = .lt, .what = "\u{2026} and without its second code point" },
+    .{ .locale = "my-u-kk", .a = "\u{102D}\u{102F}a", .b = "\u{102D}\u{102F}\u{1000}\u{1039}", .icu = .lt, .what = "a shorter item and a letter against a longer item" },
+    .{ .locale = "my-u-kk", .a = "\u{1036}\u{1036}", .b = "\u{102D}\u{102F}", .icu = .lt, .what = "two items against one" },
+    .{ .locale = "my-u-kk", .a = "\u{1000}\u{1039}", .b = "\u{1000}\u{103A}", .icu = .lt, .what = "a secondary difference inside the gap" },
+    .{ .locale = "my-u-kk-ks-level1", .a = "\u{1000}\u{1039}", .b = "\u{1000}\u{103A}", .icu = .eq, .what = "\u{2026} equal at the primary level" },
+    .{ .locale = "my-u-kk", .a = "\u{102C}\u{1000}\u{103A}", .b = "\u{102B}\u{1000}\u{1039}", .icu = .lt, .what = "a chain of secondary differences" },
+    .{ .locale = "my-u-kk", .a = "\u{1021}\u{102D}\u{1000}\u{1039}", .b = "\u{1023}\u{1000}\u{1039}", .icu = .lt, .what = "a tertiary difference after an item" },
+    .{ .locale = "my-u-kk", .a = "\u{1000}", .b = "a", .icu = .lt, .what = "[reorder Mymr]: Burmese before Latin" },
+    .{ .locale = "my-u-kk-kf-upper", .a = "\u{1000}\u{1039}A", .b = "\u{1000}\u{1039}a", .icu = .lt, .what = "uppercase first after an item" },
+    .{ .locale = "my-u-kk-kb", .a = "\u{1000}\u{1039}\u{1000}\u{103A}", .b = "\u{1000}\u{103A}\u{1000}\u{1039}", .icu = .gt, .what = "backwards after items" },
+    .{ .locale = "my-u-kk-ka-shifted-ks-level4", .a = "\u{1000}\u{1039}-", .b = "\u{1000}\u{1039}", .icu = .gt, .what = "shifted after an item" },
+    .{ .locale = "my-u-kk-ka-shifted", .a = "-\u{1036}", .b = "\u{1036}", .icu = .eq, .what = "shifted before an item" },
+    .{ .locale = "my-u-kk-kn", .a = "\u{1000}\u{1039}2", .b = "\u{1000}\u{1039}10", .icu = .lt, .what = "a number after an item" },
+    .{ .locale = "my-u-kk-ks-identic", .a = "\u{1000}\u{1039}", .b = "\u{1000}\u{103A}", .icu = .lt, .what = "the identical level" },
     .{ .locale = "ru-u-kk", .a = "\u{2CE3}", .b = "z", .icu = .gt, .what = "the last Coptic primary moves with its range" },
     .{ .locale = "ru-u-kk-ka-shifted", .a = "\u{44F}", .b = "a", .icu = .lt, .what = "[reorder] with shifted" },
     .{ .locale = "ru-u-kk-kn", .a = "2105344", .b = "2301952", .icu = .lt, .what = "the digits of a number are not reordered" },
@@ -160,15 +215,10 @@ const cases = [_]Case{
     .{ .locale = "km-u-kk-ks-identic", .a = "a\u{FFFE}", .b = "a\u{17B4}\u{FFFE}", .icu = .lt, .what = "U+FFFE before an ignorable letter" },
 };
 
-test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContractions]) order as ICU does" {
+test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContractions], [before 2]) and long gaps order as ICU does" {
     const gpa = testing.allocator;
-    var refused: usize = 0;
     for (cases) |c| {
-        const coll = collate.Collator.init(c.locale, .{}) catch |err| {
-            try testing.expectEqual(error.UnsupportedLocale, err);
-            refused += 1;
-            continue;
-        };
+        const coll = try collate.Collator.init(c.locale, .{});
         const got = coll.compare(c.a, c.b);
         if (got != c.icu) {
             std.debug.print("{s}: {s} vs {s}: ICU {t}, collate {t} ({s})\n", .{ c.locale, c.a, c.b, c.icu, got, c.what });
@@ -181,6 +231,4 @@ test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContraction
         defer gpa.free(kb);
         try testing.expectEqual(c.icu, std.mem.order(u8, ka, kb));
     }
-    // ar is the one refused locale in the table ([before 2])
-    try testing.expectEqual(@as(usize, 1), refused);
 }

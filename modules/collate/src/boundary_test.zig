@@ -86,7 +86,7 @@ test "locale names: extensions stop the tag, case is normalised, parents and pre
     try testing.expectError(error.UnsupportedLocale, Collator.init("yue", .{}));
     try testing.expectError(error.UnsupportedLocale, Collator.init("yue-Hant", .{}));
     try testing.expectEqualStrings("sr-Latn", (try Collator.init("sr-latn-rs", .{})).locale());
-    try testing.expectError(error.UnsupportedLocale, Collator.init("my-mm", .{}));
+    try testing.expectEqualStrings("my", (try Collator.init("my-mm", .{})).locale());
     // a prefix of a locale's name is not that locale
     for ([_][]const u8{ "c", "e", "s", "n", "h", "f", "en-US-POS" }) |name| {
         try testing.expectEqualStrings("root", (try Collator.init(name, .{})).locale());
