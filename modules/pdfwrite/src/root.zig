@@ -43,7 +43,7 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     BadNumber,
     /// The pixels do not fit the width and height, a JPEG that is damaged
     /// or of a kind PDF viewers do not show alike (CMYK, 12 bits), or a PNG
-    /// that is damaged, interlaced, animated, or past the size limits.
+    /// that is damaged or past the size limits.
     BadImage,
     /// `popClip` without a clip of this page to end.
     NoClip,
@@ -629,10 +629,11 @@ pub const Document = struct {
     /// written as 8 bits a channel (16 bits are rounded to 8), palettes
     /// expanded; alpha, or a `tRNS` chunk, becomes a soft mask unless
     /// everything is opaque. Colour management chunks (`gAMA`, `iCCP`, ...)
-    /// are ignored. Refused with `BadImage`: a bad signature, chunk order or
-    /// CRC, truncated or inconsistent data, interlaced (Adam7) and animated
-    /// (APNG) files, more than `png_max_side` pixels a side or `png_max_pixels`
-    /// in all. The document is as it was after a refusal.
+    /// are ignored. Interlaced (Adam7) files are read; an animated (APNG)
+    /// file is drawn as its default image (`IDAT`), its animation chunks
+    /// being checked for their CRC and skipped. Refused with `BadImage`: a bad
+    /// signature, chunk order or CRC, truncated or inconsistent data, more
+    /// than `png_max_side` pixels a side or `png_max_pixels` in all. The document is as it was after a refusal.
     pub fn addPng(d: *Document, bytes: []const u8) Error!ImageId {
         const img = try decodePng(d.gpa, bytes);
         defer img.deinit(d.gpa);
@@ -2195,7 +2196,15 @@ pub const png_max_pixels: u64 = 1 << 24;
 
 pub const PngColor = enum(u8) { grey = 0, rgb = 2, palette = 3, grey_alpha = 4, rgba = 6 };
 
-pub const PngInfo = struct { width: u32, height: u32, bit_depth: u8, color: PngColor };
+/// What the header of a PNG says (`pngInfo`).
+pub const PngInfo = struct {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color: PngColor,
+    /// Adam7 interlacing (interlace method 1).
+    interlaced: bool = false,
+};
 
 const png_signature = "\x89PNG\r\n\x1a\n";
 
@@ -2250,13 +2259,13 @@ fn pngHeader(bytes: []const u8) error{BadImage}!struct { PngInfo, PngChunks } {
         .rgb, .grey_alpha, .rgba => depth == 8 or depth == 16,
     };
     if (!depth_ok) return error.BadImage;
-    // Compression and filter method 0 only; interlace method 1 is Adam7, refused.
-    if (d[10] != 0 or d[11] != 0 or d[12] != 0) return error.BadImage;
+    // Compression and filter method 0 only; interlace method 0 (none) or 1 (Adam7).
+    if (d[10] != 0 or d[11] != 0 or d[12] > 1) return error.BadImage;
     const width = std.mem.readInt(u32, d[0..4], .big);
     const height = std.mem.readInt(u32, d[4..8], .big);
     if (width == 0 or height == 0 or width > png_max_side or height > png_max_side) return error.BadImage;
     if (@as(u64, width) * height > png_max_pixels) return error.BadImage;
-    return .{ .{ .width = width, .height = height, .bit_depth = depth, .color = color }, r };
+    return .{ .{ .width = width, .height = height, .bit_depth = depth, .color = color, .interlaced = d[12] == 1 }, r };
 }
 
 /// The size, depth and colour type of a PNG from its header chunk (signature,
@@ -2308,6 +2317,79 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
     return if (pb <= pc) b else c;
 }
 
+/// One Adam7 pass (PNG 3rd edition, section 8.2): the pixels at x0 + k*dx, y0 + j*dy.
+const PngPass = struct {
+    x0: usize,
+    y0: usize,
+    dx: usize,
+    dy: usize,
+
+    /// Pixels a row of this pass has in an image `w` wide (0 when none).
+    fn width(ps: PngPass, w: usize) usize {
+        return if (w > ps.x0) (w - ps.x0 + ps.dx - 1) / ps.dx else 0;
+    }
+
+    /// Rows this pass has in an image `h` high (0 when none).
+    fn height(ps: PngPass, h: usize) usize {
+        return if (h > ps.y0) (h - ps.y0 + ps.dy - 1) / ps.dy else 0;
+    }
+};
+
+const adam7 = [7]PngPass{
+    .{ .x0 = 0, .y0 = 0, .dx = 8, .dy = 8 },
+    .{ .x0 = 4, .y0 = 0, .dx = 8, .dy = 8 },
+    .{ .x0 = 0, .y0 = 4, .dx = 4, .dy = 8 },
+    .{ .x0 = 2, .y0 = 0, .dx = 4, .dy = 4 },
+    .{ .x0 = 0, .y0 = 2, .dx = 2, .dy = 4 },
+    .{ .x0 = 1, .y0 = 0, .dx = 2, .dy = 2 },
+    .{ .x0 = 0, .y0 = 1, .dx = 1, .dy = 2 },
+};
+
+/// Pixel `x` of an unfiltered `row` goes to pixel number `p` of the planes.
+fn pngPixel(
+    color: PngColor,
+    depth: u8,
+    row: []const u8,
+    x: usize,
+    p: usize,
+    col: []u8,
+    alpha: ?[]u8,
+    palette: ?[]const u8,
+    trns: ?[]const u8,
+    key: [3]u16,
+) error{BadImage}!void {
+    switch (color) {
+        .grey => {
+            const v = pngSample(row, depth, x);
+            col[p] = pngTo8(v, depth);
+            if (alpha) |a| a[p] = if (v == key[0]) 0 else 255;
+        },
+        .grey_alpha => {
+            col[p] = pngTo8(pngSample(row, depth, 2 * x), depth);
+            alpha.?[p] = pngTo8(pngSample(row, depth, 2 * x + 1), depth);
+        },
+        .rgb, .rgba => {
+            const k: usize = pngChannels(color);
+            var same = true;
+            for (0..3) |j| {
+                const v = pngSample(row, depth, k * x + j);
+                col[p * 3 + j] = pngTo8(v, depth);
+                same = same and v == key[j];
+            }
+            if (color == .rgba) {
+                alpha.?[p] = pngTo8(pngSample(row, depth, 4 * x + 3), depth);
+            } else if (alpha) |a| a[p] = if (same) 0 else 255;
+        },
+        .palette => {
+            const idx = pngSample(row, depth, x);
+            const pal = palette.?;
+            if (idx >= pal.len / 3) return error.BadImage;
+            col[p * 3 ..][0..3].* = pal[idx * 3 ..][0..3].*;
+            if (alpha) |a| a[p] = if (idx < trns.?.len) trns.?[idx] else 255;
+        },
+    }
+}
+
 fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
     const info, var chunks = try pngHeader(bytes);
     const w: usize = info.width;
@@ -2348,22 +2430,29 @@ fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
                 .grey_alpha, .rgba => return error.BadImage, // they have an alpha channel
             }
             trns = c.data;
-        } else if (std.mem.eql(u8, &c.kind, "IHDR") or std.mem.eql(u8, &c.kind, "acTL") or
-            std.mem.eql(u8, &c.kind, "fcTL") or std.mem.eql(u8, &c.kind, "fdAT"))
-        {
-            return error.BadImage; // a second header, or an animation
+        } else if (std.mem.eql(u8, &c.kind, "IHDR")) {
+            return error.BadImage; // a second header
         } else if (std.ascii.isUpper(c.kind[0])) {
             return error.BadImage; // a critical chunk this reader does not know
         }
-        // Any other ancillary chunk is ignored.
+        // Any other ancillary chunk is ignored, the animation chunks (`acTL`,
+        // `fcTL`, `fdAT`) too: `IDAT` is the default image.
     }
     if (!ended or stage == .before) return error.BadImage;
     if (color == .palette and palette == null) return error.BadImage;
 
-    // The inflated size is known: a row is a filter byte and its samples.
+    // The inflated size is known: a row is a filter byte and its samples; an
+    // interlaced image is seven reduced images (passes), each with its own rows.
     const bits_pp: usize = @as(usize, pngChannels(color)) * depth;
-    const row_bytes = (w * bits_pp + 7) / 8;
-    const raw = try gpa.alloc(u8, h * (row_bytes + 1));
+    const passes: []const PngPass = if (info.interlaced) &adam7 else &[1]PngPass{.{ .x0 = 0, .y0 = 0, .dx = 1, .dy = 1 }};
+    var total: usize = 0;
+    for (passes) |ps| {
+        const pw = ps.width(w);
+        const ph = ps.height(h);
+        if (pw == 0 or ph == 0) continue;
+        total += ph * ((pw * bits_pp + 7) / 8 + 1);
+    }
+    const raw = try gpa.alloc(u8, total);
     defer gpa.free(raw);
     {
         var in: std.Io.Reader = .fixed(idat.items);
@@ -2377,27 +2466,38 @@ fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
         if (dec.container_metadata.zlib.adler != std.hash.Adler32.hash(raw)) return error.BadImage;
     }
 
+    // Undo the filters of every pass in place.
     const bpp = @max(1, bits_pp / 8);
-    var prev: ?[]const u8 = null;
-    for (0..h) |y| {
-        const line = raw[y * (row_bytes + 1) ..][0 .. row_bytes + 1];
-        const row = line[1..];
-        const ft = line[0];
-        if (ft > 4) return error.BadImage;
-        for (row, 0..) |*b, i| {
-            const a: u8 = if (i >= bpp) row[i - bpp] else 0;
-            const up: u8 = if (prev) |p| p[i] else 0;
-            const cc: u8 = if (i >= bpp and prev != null) prev.?[i - bpp] else 0;
-            b.* +%= switch (ft) {
-                0 => 0,
-                1 => a,
-                2 => up,
-                3 => @intCast((@as(u16, a) + up) / 2),
-                4 => paeth(a, up, cc),
-                else => unreachable,
-            };
+    {
+        var off: usize = 0;
+        for (passes) |ps| {
+            const pw = ps.width(w);
+            const ph = ps.height(h);
+            if (pw == 0 or ph == 0) continue;
+            const row_bytes = (pw * bits_pp + 7) / 8;
+            var prev: ?[]const u8 = null;
+            for (0..ph) |y| {
+                const line = raw[off + y * (row_bytes + 1) ..][0 .. row_bytes + 1];
+                const row = line[1..];
+                const ft = line[0];
+                if (ft > 4) return error.BadImage;
+                for (row, 0..) |*b, i| {
+                    const a: u8 = if (i >= bpp) row[i - bpp] else 0;
+                    const up: u8 = if (prev) |p| p[i] else 0;
+                    const cc: u8 = if (i >= bpp and prev != null) prev.?[i - bpp] else 0;
+                    b.* +%= switch (ft) {
+                        0 => 0,
+                        1 => a,
+                        2 => up,
+                        3 => @intCast((@as(u16, a) + up) / 2),
+                        4 => paeth(a, up, cc),
+                        else => unreachable,
+                    };
+                }
+                prev = row;
+            }
+            off += ph * (row_bytes + 1);
         }
-        prev = row;
     }
 
     const out_channels: u8 = switch (color) {
@@ -2415,41 +2515,20 @@ fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
     if (trns) |t| if (color == .grey or color == .rgb) {
         for (0..t.len / 2) |j| key[j] = std.mem.readInt(u16, t[j * 2 ..][0..2], .big) & mask;
     };
-    for (0..h) |y| {
-        const row = raw[y * (row_bytes + 1) + 1 ..][0..row_bytes];
-        for (0..w) |x| {
-            const p = y * w + x;
-            switch (color) {
-                .grey => {
-                    const v = pngSample(row, depth, x);
-                    col[p] = pngTo8(v, depth);
-                    if (alpha) |a| a[p] = if (v == key[0]) 0 else 255;
-                },
-                .grey_alpha => {
-                    col[p] = pngTo8(pngSample(row, depth, 2 * x), depth);
-                    alpha.?[p] = pngTo8(pngSample(row, depth, 2 * x + 1), depth);
-                },
-                .rgb, .rgba => {
-                    const k: usize = pngChannels(color);
-                    var same = true;
-                    for (0..3) |j| {
-                        const v = pngSample(row, depth, k * x + j);
-                        col[p * 3 + j] = pngTo8(v, depth);
-                        same = same and v == key[j];
-                    }
-                    if (color == .rgba) {
-                        alpha.?[p] = pngTo8(pngSample(row, depth, 4 * x + 3), depth);
-                    } else if (alpha) |a| a[p] = if (same) 0 else 255;
-                },
-                .palette => {
-                    const idx = pngSample(row, depth, x);
-                    const pal = palette.?;
-                    if (idx >= pal.len / 3) return error.BadImage;
-                    col[p * 3 ..][0..3].* = pal[idx * 3 ..][0..3].*;
-                    if (alpha) |a| a[p] = if (idx < trns.?.len) trns.?[idx] else 255;
-                },
+    var off: usize = 0;
+    for (passes) |ps| {
+        const pw = ps.width(w);
+        const ph = ps.height(h);
+        if (pw == 0 or ph == 0) continue;
+        const row_bytes = (pw * bits_pp + 7) / 8;
+        for (0..ph) |py| {
+            const row = raw[off + py * (row_bytes + 1) + 1 ..][0..row_bytes];
+            for (0..pw) |px| {
+                const p = (ps.y0 + py * ps.dy) * w + ps.x0 + px * ps.dx;
+                try pngPixel(color, depth, row, px, p, col, alpha, palette, trns, key);
             }
         }
+        off += ph * (row_bytes + 1);
     }
     return .{ .width = info.width, .height = info.height, .channels = out_channels, .color = col, .alpha = alpha };
 }

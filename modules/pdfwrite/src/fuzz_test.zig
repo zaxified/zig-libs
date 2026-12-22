@@ -27,7 +27,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -110,15 +110,24 @@ fn fuzzPng(src: anytype, gpa: std.mem.Allocator) !void {
         2 => 3,
         else => 4,
     };
-    const rb = (w * channels * depth + 7) / 8;
+    const il = src.index(3) == 0;
+    if (il) mark(.png_interlaced);
+    // Adam7 passes (start and step of x and y); a plain image is one pass.
+    const adam: []const [4]u32 = if (il) &.{ .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 }, .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 } } else &.{.{ 0, 0, 1, 1 }};
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(gpa);
-    for (0..h) |_| {
-        try raw.append(gpa, if (src.index(40) == 0) blk: {
-            clean = false;
-            break :blk src.value(u8);
-        } else @intCast(src.index(5)));
-        for (0..rb) |_| try raw.append(gpa, src.value(u8));
+    for (adam) |ps| {
+        const pw = if (w > ps[0]) (w - ps[0] + ps[2] - 1) / ps[2] else 0;
+        const ph = if (h > ps[1]) (h - ps[1] + ps[3] - 1) / ps[3] else 0;
+        if (pw == 0 or ph == 0) continue;
+        const rb = (pw * channels * depth + 7) / 8;
+        for (0..ph) |_| {
+            try raw.append(gpa, if (src.index(40) == 0) blk: {
+                clean = false;
+                break :blk src.value(u8);
+            } else @intCast(src.index(5)));
+            for (0..rb) |_| try raw.append(gpa, src.value(u8));
+        }
     }
     switch (src.index(25)) {
         0 => { // one byte short
@@ -142,7 +151,7 @@ fn fuzzPng(src: anytype, gpa: std.mem.Allocator) !void {
     var hd: [13]u8 = undefined;
     std.mem.writeInt(u32, hd[0..4], ihdr_w, .big);
     std.mem.writeInt(u32, hd[4..8], h, .big);
-    hd[8..13].* = .{ depth, ct, 0, 0, 0 };
+    hd[8..13].* = .{ depth, ct, 0, 0, @intFromBool(il) };
     if (src.index(40) == 0) {
         clean = false;
         hd[9 + src.index(4)] = src.value(u8);
@@ -156,9 +165,10 @@ fn fuzzPng(src: anytype, gpa: std.mem.Allocator) !void {
             clean = false;
             try pngChunk(&png, gpa, "ZZZZ", "", true);
         },
-        1 => {
-            clean = false;
+        1, 2, 3 => { // an animation: still the default image
+            mark(.png_animated);
             try pngChunk(&png, gpa, "acTL", "\x00\x00\x00\x02\x00\x00\x00\x00", true);
+            try pngChunk(&png, gpa, "fcTL", &std.mem.zeroes([26]u8), true);
         },
         else => {},
     }
@@ -200,6 +210,10 @@ fn fuzzPng(src: anytype, gpa: std.mem.Allocator) !void {
         }
         first = false;
         try pngChunk(&png, gpa, "IDAT", z.items[at..@min(z.items.len, at + step)], true);
+    }
+    if (src.index(4) == 0) { // a second frame behind the default image
+        try pngChunk(&png, gpa, "fcTL", &std.mem.zeroes([26]u8), true);
+        try pngChunk(&png, gpa, "fdAT", "\x00\x00\x00\x01\x12\x34", true);
     }
     if (src.index(40) != 0) try pngChunk(&png, gpa, "IEND", "", true) else clean = false;
     if (src.index(40) == 0) { // a flipped byte or a cut
