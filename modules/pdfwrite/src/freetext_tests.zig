@@ -22,9 +22,9 @@ fn has(hay: []const u8, needle: []const u8) bool {
 }
 
 /// A character the fixture font lacks (it has A, B, x and a few more).
-fn lacking(d: *const pdf.Document, font: pdf.FontId, buf: []u8) []const u8 {
+fn lacking(d: *const pdf.Document, font: pdf.FontId, buf: []u8) ![]const u8 {
     var cp: u21 = 0x4e00;
-    while (d.fontInfo(font).glyph(cp) != null) cp += 1;
+    while ((try d.fontInfo(font)).glyph(cp) != null) cp += 1;
     return buf[0 .. std.unicode.utf8Encode(cp, buf) catch unreachable];
 }
 
@@ -63,7 +63,7 @@ test "a free text: dictionary, DA with the font's resource name, appearance that
     // background, frame inside the box, clip inside the frame, then the text
     try testing.expect(std.mem.startsWith(u8, ap, "q\n1 g 10 50 100 40 re f\n0 0 1 RG 2 w 11 51 98 38 re S\n12 52 96 36 re W n\n1 0 0 rg BT /F0 12 Tf "));
     // the origin: the box's left plus the frame plus 2, its top minus the same minus the ascent
-    const info = d.fontInfo(font);
+    const info = try d.fontInfo(font);
     const asc = @as(f64, @floatFromInt(info.ascent)) * 12 / @as(f64, @floatFromInt(info.units_per_em));
     var org = std.mem.tokenizeScalar(u8, ap[std.mem.find(u8, ap, "Tf ").? + 3 ..], ' ');
     try testing.expectApproxEqAbs(@as(f64, 14), try std.fmt.parseFloat(f64, org.next().?), 1e-3);
@@ -87,7 +87,7 @@ test "line spacing is the font's ascent, descent and gap" {
     var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
     defer d.deinit();
     const font = try d.addFont(t.fixture, 0);
-    const info = d.fontInfo(font);
+    const info = try d.fontInfo(font);
     var p = try d.addPage(.{ .w = 200, .h = 100 });
     defer p.deinit();
     try p.freeText(.{ .x = 0, .y = 0, .w = 100, .h = 90 }, "A\nA", .{ .font = font, .size = 20 }, .{});
@@ -282,7 +282,7 @@ test "PDF/A level U and A: a character without a Unicode value is refused, newli
         defer p.deinit();
         if (level == .a) try p.tagOpen(.annot, .{ .alt = "n" });
         var buf: [4]u8 = undefined;
-        const bad = lacking(&d, font, &buf);
+        const bad = try lacking(&d, font, &buf);
         const r: pdf.Rect = .{ .x = 1, .y = 1, .w = 50, .h = 20 };
         var text: [16]u8 = undefined;
         const s = try std.mem.print(&text, "A{s}", .{bad});
@@ -471,7 +471,7 @@ test "a font without line metrics gets lines 1.2 times its size apart" {
     var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
     defer d.deinit();
     const font = try d.addFont(bytes, 0);
-    try testing.expectEqual(@as(i16, 0), d.fontInfo(font).ascent);
+    try testing.expectEqual(@as(i16, 0), (try d.fontInfo(font)).ascent);
     var p = try d.addPage(.{ .w = 200, .h = 100 });
     defer p.deinit();
     try p.freeText(.{ .x = 0, .y = 0, .w = 100, .h = 90 }, "A\nA", .{ .font = font, .size = 20 }, .{});
