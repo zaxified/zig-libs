@@ -524,3 +524,17 @@ test "no-panic 2026-12-22: a function that lengthens a text stops at max_built_t
 }
 
 const max_built = 1 << 20;
+
+test "no-panic 2026-12-22: regexp_replace stops while it builds, not after" {
+    // a thousand replacements of a megabyte, and one replacement that names a megabyte a thousand times
+    const many = "regexp_replace(repeat('a', 1000), 'a', repeat('b', 1000000), 'g')";
+    const named = "regexp_replace(repeat('a', 1000000), '^a*$', repeat('\\&', 1000))";
+    const buf = try testing.allocator.alloc(u8, 32 << 20);
+    defer testing.allocator.free(buf);
+    for ([_][]const u8{ many, named }) |src| {
+        var e = try root.compile(testing.allocator, src, &cols, null);
+        defer e.deinit(testing.allocator);
+        var fixed: std.heap.FixedBufferAllocator = .init(buf);
+        try testing.expectError(error.Unsupported, e.value(fixed.allocator(), .{ .values = &empty }));
+    }
+}
