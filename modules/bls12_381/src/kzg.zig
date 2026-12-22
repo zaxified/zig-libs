@@ -2016,6 +2016,14 @@ test "no-panic: a hand-built trusted setup of the wrong shape is refused" {
     try std.testing.expectError(e, computeKzgProof(gpa, &blob, zero, &short));
     try std.testing.expectError(e, computeBlobKzgProof(gpa, &blob, commitment, &short));
     _ = try verifyKzgProof(commitment, zero, zero, inf, &short);
+    const long = try gpa.alloc(g1.Affine, FIELD_ELEMENTS_PER_BLOB + 1);
+    defer gpa.free(long);
+    @memcpy(long[0..FIELD_ELEMENTS_PER_BLOB], setup.g1_lagrange);
+    long[FIELD_ELEMENTS_PER_BLOB] = g1.Affine.generator;
+    short.g1_lagrange = long;
+    try std.testing.expectError(e, blobToKzgCommitment(gpa, &blob, &short));
+    try std.testing.expectError(e, computeKzgProof(gpa, &blob, zero, &short));
+    try std.testing.expectError(e, computeBlobKzgProof(gpa, &blob, commitment, &short));
 
     var few = setup.*;
     few.g2_monomial = setup.g2_monomial[0..1];

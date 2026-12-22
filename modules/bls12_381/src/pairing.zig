@@ -467,6 +467,23 @@ pub fn millerLoop(p: g1.Affine, q: g2.Affine) Fp12 {
 
 // ── final exponentiation ────────────────────────────────────────────────
 
+/// `f == 0` without a branch on `f`. `Fp12.isZero` joins its parts with `and`,
+/// which stops at the first nonzero one: a branch on a secret `f` (measured by
+/// ctgrind in `ibe`'s and `tlock`'s decryption). ORing the raw limbs is exact
+/// because an `Fp` is always fully reduced (`< p`), so zero has one
+/// representation, all limbs 0. The result goes into `Fp.ctSelect` only, whose
+/// mask passes the `blackBox` barrier.
+fn isZeroCt(f: Fp12) bool {
+    var acc: u64 = 0;
+    inline for (.{ f.c0, f.c1 }) |half| {
+        inline for (.{ half.c0, half.c1, half.c2 }) |slot| {
+            for (slot.c0.limbs) |w| acc |= w;
+            for (slot.c1.limbs) |w| acc |= w;
+        }
+    }
+    return acc == 0;
+}
+
 /// The "easy part" of the final exponentiation: raises `f` to
 /// `(p^6-1)(p^2+1)`. REAL — this is a fixed composition of already-real,
 /// already-tested `Fp12` primitives (`conjugate`/`inv`/`mul`/
@@ -489,7 +506,7 @@ pub fn millerLoop(p: g1.Affine, q: g2.Affine) Fp12 {
 /// unit, `Fp12` being a field, so that inverse exists.
 fn finalExpEasyPart(f: Fp12) Fp12 {
     // f^(p^6-1) = conjugate(f) * f^-1 (Fp12.conjugate's own doc comment).
-    const unit = Fp12.ctSelect(f.isZero(), Fp12.one, f);
+    const unit = Fp12.ctSelect(isZeroCt(f), Fp12.one, f);
     const c = f.conjugate().mul(unit.inv() catch unreachable);
     // c^(p^2+1) = frobenius^2(c) * c (Fp12.cyclotomicSquare's own doc
     // comment gives this exact construction as its pairing-free oracle).
@@ -1101,6 +1118,30 @@ fn expectGtMember(e: Fp12) !void {
         }
     }
     try std.testing.expect(acc.eql(Fp12.one));
+}
+
+test "no-panic: isZeroCt sees every limb of every slot, and agrees with isZero" {
+    try std.testing.expect(isZeroCt(Fp12.zero));
+    inline for (.{ "c0", "c1" }) |h| inline for (.{ "c0", "c1", "c2" }) |s| inline for (.{ "c0", "c1" }) |c| {
+        for (0..Fp.zero.limbs.len) |i| {
+            var f = Fp12.zero;
+            @field(@field(@field(f, h), s), c).limbs[i] = 1;
+            try std.testing.expect(!isZeroCt(f));
+            try std.testing.expect(!f.isZero());
+        }
+    };
+    // Zero has one representation, however it comes about.
+    const minus_one = Fp.zero.sub(Fp.one);
+    const zeros = [_]Fp{
+        Fp.zero.neg(),               Fp.one.sub(Fp.one),     Fp.one.add(minus_one),
+        minus_one.neg().sub(Fp.one), Fp.zero.mul(minus_one), Fp.zero.square(),
+        try Fp.fromBytes(@splat(0)),
+    };
+    for (zeros) |z| {
+        var f = Fp12.zero;
+        f.c1.c1.c0 = z;
+        try std.testing.expect(isZeroCt(f));
+    }
 }
 
 test "no-panic: finalExponentiation maps zero to zero and nothing else" {

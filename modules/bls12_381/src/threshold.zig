@@ -1313,8 +1313,9 @@ test "no-panic: a verification vector without commitments" {
         // The four zero bytes a dealer (or a relay) can send.
         try std.testing.expectError(error.InvalidEncoding, T.VerificationVector.fromBytesAlloc(allocator, &.{ 0, 0, 0, 0 }));
         try std.testing.expectError(error.InvalidEncoding, T.VerificationVector.fromBytesAlloc(allocator, &.{ 0, 0, 0 }));
-        // A count no input can back, up to the 32-bit wrap of `4 + count * size`.
-        for ([_]u32{ 1, 0x0555_5555, 0x5555_5555, 0x5555_5556, 0xFFFF_FFFF }) |count| {
+        // A count no input can back, and the 32-bit wraps of `4 + count * size`
+        // (0x1000_0000 wraps to exactly the 4 bytes given).
+        for ([_]u32{ 1, 0x1000_0000, 0x0555_5555, 0x5555_5555, 0x5555_5556, 0xFFFF_FFFF }) |count| {
             var bytes: [4]u8 = undefined;
             std.mem.writeInt(u32, &bytes, count, .big);
             try std.testing.expectError(error.InvalidEncoding, T.VerificationVector.fromBytesAlloc(allocator, &bytes));
