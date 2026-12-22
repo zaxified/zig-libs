@@ -98,7 +98,7 @@ pub fn main() !void {
     // Every authority must sign over the SAME base point, and it is derived
     // from the attribute commitment, not chosen — otherwise the partials
     // cannot be combined at all.
-    const base = parameters.commonBase(&attributes);
+    const base = try parameters.commonBase(&attributes);
 
     // ── two authorities issue, independently ─────────────────────────────
     var partials: [threshold]coconut.PartialCredential = undefined;

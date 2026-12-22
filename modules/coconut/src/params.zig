@@ -58,6 +58,11 @@ pub const Parameters = struct {
         allocator.free(self.hs);
     }
 
+    /// `q` generators for `q` attributes: false only for a struct `generate` did not build.
+    pub fn consistent(self: Parameters) bool {
+        return self.hs.len == self.q;
+    }
+
     /// The canonical `G1` generator `g1`.
     pub fn g1Base() g1.Affine {
         return g1.Affine.generator;
@@ -71,9 +76,10 @@ pub const Parameters = struct {
     /// The Pedersen-style attribute commitment `cm = Σ [mᵢ] hᵢ ∈ G1` over
     /// the attribute scalars (public-attribute path; the blind-issuance
     /// ElGamal path — deferred, see SPEC — would additionally blind this
-    /// with a `[o] g1` term). REAL, mechanical.
-    pub fn commitAttributes(self: Parameters, attributes: []const Fr) g1.Jacobian {
-        std.debug.assert(attributes.len == self.q);
+    /// with a `[o] g1` term). `error.MismatchedAttributes` unless there is one
+    /// attribute per generator. REAL, mechanical.
+    pub fn commitAttributes(self: Parameters, attributes: []const Fr) error{MismatchedAttributes}!g1.Jacobian {
+        if (attributes.len != self.q or !self.consistent()) return error.MismatchedAttributes;
         var acc = g1.Jacobian.identity;
         for (self.hs, attributes) |h, m| {
             acc = acc.add(g1.Jacobian.fromAffine(h).scalarMul(m));
@@ -83,9 +89,10 @@ pub const Parameters = struct {
 
     /// The common signing base `h = hashToCurveG1(cm)` every authority
     /// derives from the public commitment — the shared base point that
-    /// makes the partial PS signatures Lagrange-aggregatable. REAL.
-    pub fn commonBase(self: Parameters, attributes: []const Fr) g1.Affine {
-        const cm = self.commitAttributes(attributes).toAffine();
+    /// makes the partial PS signatures Lagrange-aggregatable. Same refusal as
+    /// `commitAttributes`. REAL.
+    pub fn commonBase(self: Parameters, attributes: []const Fr) error{MismatchedAttributes}!g1.Affine {
+        const cm = (try self.commitAttributes(attributes)).toAffine();
         const cm_bytes = g1.toBytesCompressed(cm);
         return bls.hash_to_curve.hashToCurveG1(&cm_bytes, base_dst);
     }
@@ -112,9 +119,9 @@ test "params: commonBase is deterministic + attribute-sensitive; rejects q=0" {
     defer p.deinit(allocator);
     const a = [_]Fr{ frOf(11), frOf(22) };
     const b = [_]Fr{ frOf(11), frOf(23) };
-    const ha1 = p.commonBase(&a);
-    const ha2 = p.commonBase(&a);
-    const hb = p.commonBase(&b);
+    const ha1 = try p.commonBase(&a);
+    const ha2 = try p.commonBase(&a);
+    const hb = try p.commonBase(&b);
     try std.testing.expect(ha1.x.eql(ha2.x) and ha1.y.eql(ha2.y)); // deterministic
     try std.testing.expect(!(ha1.x.eql(hb.x) and ha1.y.eql(hb.y))); // changes with attrs
     try std.testing.expectError(error.NoAttributes, Parameters.generate(allocator, 0));
@@ -134,7 +141,7 @@ test "params: attribute generators and the common base are pinned (the derivatio
     try std.testing.expectEqualSlices(u8, &want, &g1.toBytesCompressed(p.hs[1]));
     const attrs = [_]Fr{ frOf(11), frOf(22) };
     _ = try std.fmt.hexToBytes(&want, "a6123e26057a17b979fbd3aade20b89565f3771988bb985ec166d6a9a96e81e84305dd5233fab3f5e73fba88c8618240");
-    try std.testing.expectEqualSlices(u8, &want, &g1.toBytesCompressed(p.commonBase(&attrs)));
+    try std.testing.expectEqualSlices(u8, &want, &g1.toBytesCompressed(try p.commonBase(&attrs)));
 }
 
 fn frOf(v: u64) Fr {

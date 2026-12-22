@@ -205,7 +205,10 @@ pub fn evalPublic(f: []const [33]u8, x: Fq) error{InvalidPoint}!Secp256k1 {
     return acc;
 }
 
-pub const Stage = enum { round1, echoed, sent, proved, done };
+/// `failed`: a check on a peer's message failed. An abort is final, as in the crate: the
+/// secrets are wiped and every further call is `error.WrongStage`. `InvalidInput`,
+/// `WrongStage` and `OutOfMemory` are not aborts and leave the stage as it was.
+pub const Stage = enum { round1, echoed, sent, proved, done, failed };
 
 pub const Party = struct {
     allocator: Allocator,
@@ -332,10 +335,27 @@ pub const Party = struct {
         out.commitments[i] = .{ .commitment = hashCommitmentHd(sid, i, &out.own, options.hd_wallet) };
     }
 
-    pub fn deinit(self: *Party) void {
+    fn wipeSecrets(self: *Party) void {
         for (self.sigmas) |*s| std.crypto.secureZero(u8, s);
         std.crypto.secureZero(u8, &self.r);
         std.crypto.secureZero(u8, &self.x);
+    }
+
+    /// Ends the party on an abort (see `Stage`): retrying a round with other messages would
+    /// run the secrets of one session against several sets of them.
+    fn settle(self: *Party, r: anytype) @TypeOf(r) {
+        if (r) |_| {} else |e| switch (e) {
+            error.InvalidInput, error.WrongStage, error.OutOfMemory => {},
+            else => {
+                self.wipeSecrets();
+                self.stage = .failed;
+            },
+        }
+        return r;
+    }
+
+    pub fn deinit(self: *Party) void {
+        self.wipeSecrets();
         self.allocator.free(self.sigmas);
         self.allocator.free(self.fs);
         self.allocator.free(self.sch_commits);
@@ -370,7 +390,7 @@ pub const Party = struct {
             if (j != self.i and !std.mem.eql(u8, &h.hash, &self.echo_hash)) blame |= protocol.bit(j);
         }
         self.blame = blame;
-        if (blame != 0) return error.Round1NotReliable;
+        if (blame != 0) return self.settle(@as(Error!Round2Broad, error.Round1NotReliable));
         for (out_uni, 0..) |*u, j| {
             if (j != self.i) u.sigma = self.sigmas[j];
         }
@@ -381,7 +401,7 @@ pub const Party = struct {
     /// Round 3 (`threshold.rs:300-408`): validates the decommitments, `F`'s size, the
     /// Feldman shares, then derives rid, the public shares, x_i and the Schnorr proof.
     pub fn round3(self: *Party, decommitments: []const Round2Broad, unis: []const Round2Uni, out: *Round3) Error!void {
-        const r = self.round3Body(decommitments, unis, out);
+        const r = self.settle(self.round3Body(decommitments, unis, out));
         burn.stack(stack_burn);
         return r;
     }
@@ -472,7 +492,7 @@ pub const Party = struct {
     /// Output (`threshold.rs:413-467`): verifies every peer's Schnorr proof and writes the
     /// key share.
     pub fn finish(self: *Party, received: []const Round3, out: *protocol.CoreKeyShare) Error!void {
-        const r = self.finishBody(received, out);
+        const r = self.settle(self.finishBody(received, out));
         burn.stack(stack_burn);
         return r;
     }

@@ -273,7 +273,7 @@ fn runAuthoritySign(allocator: std.mem.Allocator, tainted: bool) !void {
     defer p.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(11), frOf(22), frOf(33) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
 
     var ys: [q]Fr = undefined;
     for (&ys, 0..) |*y, i| y.* = try secretFr("ctgrind-coconut-authority-y-v1", @as(u64, i), tainted);
@@ -301,7 +301,7 @@ fn runUserIssue(allocator: std.mem.Allocator, tainted: bool) !void {
     var attrs: [q]Fr = undefined;
     for (&attrs, 0..) |*m, i| m.* = try secretFr("ctgrind-coconut-user-issue-attr-v1", @as(u64, i), tainted);
 
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
     std.debug.print("h={x}\n", .{bls.g1.toBytesCompressed(h)});
 }
 
@@ -326,8 +326,8 @@ fn runUserShow(allocator: std.mem.Allocator, tainted: bool) !void {
     try coconut.keygenSeededForTest(&kk, allocator, prng.random(), q, 2, 3);
     defer kk.deinit(allocator);
     const setup_attrs = [_]Fr{ frOf(1), frOf(2), frOf(3), frOf(4) };
-    const setup_h = p.commonBase(&setup_attrs);
-    const cred = coconut.psSignWithSecret(&kk.master_sk, setup_h, &setup_attrs);
+    const setup_h = try p.commonBase(&setup_attrs);
+    const cred = try coconut.psSignWithSecret(&kk.master_sk, setup_h, &setup_attrs);
 
     var attrs: [q]Fr = undefined;
     for (&attrs, 0..) |*m, i| m.* = try secretFr("ctgrind-coconut-user-show-attr-v1", @as(u64, i), tainted);

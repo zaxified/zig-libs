@@ -47,10 +47,10 @@ const show_context = "harness-gate/nonce-0001";
 /// Shamir share of `(x, y_i)`, over common base `h` — the mechanical
 /// stand-in for the (gated) `credential.signPartial`, used only by the
 /// positive control.
-fn partialSignMech(share: *const keys.SecretKeyShare, h: g1.Affine, attributes: []const Fr) cred.PartialCredential {
+fn partialSignMech(share: *const keys.SecretKeyShare, h: g1.Affine, attributes: []const Fr) !cred.PartialCredential {
     const as_sk = keys.SecretKey{ .x = share.x, .ys = share.ys };
     var e: Fr = undefined;
-    cred.signingExponent(&e, &as_sk, attributes);
+    try cred.signingExponent(&e, &as_sk, attributes);
     return .{ .index = share.index, .h = h, .s = g1.Jacobian.fromAffine(h).scalarMul(e).toAffine() };
 }
 
@@ -83,12 +83,12 @@ test "POSITIVE CONTROL: psVerifyPlain accepts Lagrange aggregation, rejects Lagr
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(5), frOf(6), frOf(7) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
 
     // Two authorities (indices 1,3) produce partials over the common base.
     const partials = [_]cred.PartialCredential{
-        partialSignMech(&kk.sk_shares[0], h, &attrs),
-        partialSignMech(&kk.sk_shares[2], h, &attrs),
+        try partialSignMech(&kk.sk_shares[0], h, &attrs),
+        try partialSignMech(&kk.sk_shares[2], h, &attrs),
     };
     const indices = [_]u64{ partials[0].index, partials[1].index };
 
@@ -96,7 +96,7 @@ test "POSITIVE CONTROL: psVerifyPlain accepts Lagrange aggregation, rejects Lagr
     const good = try BrokenCoconut.aggregateLagrange(&indices, &partials);
     try std.testing.expect(cred.psVerifyPlain(kk.master_vk, good, &attrs));
     // ...and byte-matches the single-signer oracle (Lagrange reconstructs x+Σmᵢyᵢ).
-    const oracle = cred.psSignWithSecret(&kk.master_sk, h, &attrs);
+    const oracle = try cred.psSignWithSecret(&kk.master_sk, h, &attrs);
     try std.testing.expect(g1Eql(good.s, oracle.s));
 
     // The Lagrange-ignoring aggregation is CAUGHT by the pairing check.
@@ -113,18 +113,18 @@ test "POSITIVE CONTROL: any two distinct t-subsets aggregate to the same credent
     try keys.keygenSeededForTest(&kk, allocator, prng.random(), 2, 3, 5); // t=3, n=5
     defer kk.deinit(allocator);
     const attrs = [_]Fr{ frOf(42), frOf(99) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
 
     const subsetA = [_]cred.PartialCredential{
-        partialSignMech(&kk.sk_shares[0], h, &attrs),
-        partialSignMech(&kk.sk_shares[2], h, &attrs),
-        partialSignMech(&kk.sk_shares[4], h, &attrs),
+        try partialSignMech(&kk.sk_shares[0], h, &attrs),
+        try partialSignMech(&kk.sk_shares[2], h, &attrs),
+        try partialSignMech(&kk.sk_shares[4], h, &attrs),
     };
     const idxA = [_]u64{ subsetA[0].index, subsetA[1].index, subsetA[2].index };
     const subsetB = [_]cred.PartialCredential{
-        partialSignMech(&kk.sk_shares[1], h, &attrs),
-        partialSignMech(&kk.sk_shares[2], h, &attrs),
-        partialSignMech(&kk.sk_shares[3], h, &attrs),
+        try partialSignMech(&kk.sk_shares[1], h, &attrs),
+        try partialSignMech(&kk.sk_shares[2], h, &attrs),
+        try partialSignMech(&kk.sk_shares[3], h, &attrs),
     };
     const idxB = [_]u64{ subsetB[0].index, subsetB[1].index, subsetB[2].index };
 
@@ -147,7 +147,7 @@ test "ANCHOR (gated): threshold-issue → aggregate → show → verify PASSES" 
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(1), frOf(2), frOf(3) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
 
     const partials = [_]cred.PartialCredential{
         try cred.signPartial(&kk.sk_shares[0], h, &attrs),
@@ -176,7 +176,7 @@ test "SOUNDNESS (gated): tampered credential / wrong disclosed value / mutated c
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(11), frOf(22) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
     const partials = [_]cred.PartialCredential{
         try cred.signPartial(&kk.sk_shares[0], h, &attrs),
         try cred.signPartial(&kk.sk_shares[1], h, &attrs),
@@ -226,7 +226,7 @@ test "SOUNDNESS (gated): a show proof answers only the verifier's context and th
     // Attributes 0 and 2 carry the same value, so a revealed VALUE alone
     // does not say which attribute was shown.
     const attrs = [_]Fr{ frOf(5), frOf(9), frOf(5) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
     const partials = [_]cred.PartialCredential{
         try cred.signPartial(&kk.sk_shares[0], h, &attrs),
         try cred.signPartial(&kk.sk_shares[1], h, &attrs),
@@ -264,7 +264,7 @@ test "THRESHOLD (gated): fewer than t partials fails aggregation" {
     try keys.keygenSeededForTest(&kk, allocator, prng.random(), 2, 3, 5); // t=3
     defer kk.deinit(allocator);
     const attrs = [_]Fr{ frOf(7), frOf(8) };
-    const h = p.commonBase(&attrs);
+    const h = try p.commonBase(&attrs);
     const too_few = [_]cred.PartialCredential{
         try cred.signPartial(&kk.sk_shares[0], h, &attrs),
         try cred.signPartial(&kk.sk_shares[1], h, &attrs),

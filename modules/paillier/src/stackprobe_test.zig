@@ -113,9 +113,8 @@ inline fn measure(call: *const fn () void) void {
     paint();
     shim(call);
     snapshot();
-    // `pack`/`unpack` have no stack burn (their buffer is wiped by a defer, judged by the needle
-    // probe above): the residue rule judges burns, so a call without one is not measured here.
-    if (call != &callInnocent and call != &callLeaky and call != &callPack and call != &callUnpack) residueCheck("a call `measure` ran");
+    // The residue rule judges burns, so a call without one is not measured here.
+    if (call != &callInnocent and call != &callLeaky) residueCheck("a call `measure` ran");
 }
 
 // ── needles ──────────────────────────────────────────────────────────────
@@ -191,6 +190,7 @@ fn analyse(label: []const u8, needles: *const Needles) Report {
         const hit = needles.map.get(key);
         defer prev = hit;
         const h = hit orelse continue;
+        if (region_lo + i >= caller_frame) continue;
         if (prev) |p| if (p.src == h.src and p.off + 1 == h.off) continue;
         rep.copies += 1;
         const name = needles.names.items[h.src];
@@ -210,6 +210,11 @@ fn analyse(label: []const u8, needles: *const Needles) Report {
     if (verbose or (rep.copies != 0 and !quiet)) std.debug.print("  [{s}] copies={d} dirty={d} B\n", .{ label, rep.copies, rep.depth });
     return rep;
 }
+
+/// Set by a probed call whose function returns the plaintext by value: from
+/// here up is that call's own frame, where the compiler puts the returned value.
+/// The library cannot wipe it, so only what lies deeper counts.
+var caller_frame: usize = std.math.maxInt(usize);
 
 /// Where in `recorder.log` the current "RNG stream" needle source starts.
 var rng_base: usize = 0;
@@ -248,11 +253,16 @@ const Io = struct {
     n_be: [paillier.modulus_bytes]u8 = undefined,
     m: Fe = undefined,
     r: Fe = undefined,
+    r_kept: Fe = undefined, // the needle: `encrypt` zeroes `r`
     k: Fe = undefined,
     c: paillier.Ciphertext = undefined,
     c2: paillier.Ciphertext = undefined,
     plain: Fe = undefined,
     packed_m: Fe = undefined,
+    residue: Fe = undefined, // -m, as `fromSigned` carries it
+    residue_be: [paillier.modulus_sq_bytes]u8 = undefined,
+    m_be: [paillier.modulus_sq_bytes]u8 = undefined,
+    signed: paillier.Signed = undefined,
     packed_be: [paillier.modulus_bytes]u8 = undefined,
     fp: paillier.KeyPair = undefined,
 };
@@ -294,10 +304,19 @@ noinline fn callDecryptNoCrt() void {
     paillier.decrypt(&io.sk_back, io.c, &io.plain) catch @panic("decrypt (no CRT)");
 }
 noinline fn callPack() void {
+    caller_frame = stackHere();
     io.packed_m = paillier.pack(io.kp.public, &pack_vals, pack_bits) catch @panic("pack");
 }
 noinline fn callUnpack() void {
     paillier.unpack(io.kp.public, &io.packed_m, pack_bits, &unpack_out) catch @panic("unpack");
+}
+noinline fn callFromSigned() void {
+    caller_frame = stackHere();
+    io.residue = paillier.fromSigned(io.kp.public, true, &io.m) catch @panic("fromSigned");
+}
+noinline fn callToSigned() void {
+    caller_frame = stackHere();
+    io.signed = paillier.toSigned(io.kp.public, &io.residue) catch @panic("toSigned");
 }
 noinline fn callFromPrimes() void {
     paillier.fromPrimes(&fp_p, &fp_q, &io.fp) catch @panic("fromPrimes");
@@ -318,6 +337,7 @@ fn addSecretKey(n: *Needles, sk: *const paillier.SecretKey) void {
 fn probeCall(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void) usize {
     const start = recorder.log.items.len;
     region_lo = stackHere() - PAD - WINDOW;
+    caller_frame = std.math.maxInt(usize);
     measure(call);
     var n = Needles.init();
     defer n.deinit();
@@ -345,12 +365,16 @@ test "STACKPROBE: no Paillier secret on the dead stack after any entry point" {
     io.m = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
     prng.random().bytes(&buf);
     io.r = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
+    io.r_kept = io.r;
     prng.random().bytes(&buf);
     io.k = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
     try io.kp.public.nToBytes(&io.n_be);
     for (&pack_vals) |*v| v.* = prng.random().int(u64) & ((@as(u64, 1) << pack_bits) - 1);
     io.packed_m = try paillier.pack(io.kp.public, &pack_vals, pack_bits);
     try io.packed_m.toBytes(&io.packed_be, .big);
+    io.residue = try paillier.fromSigned(io.kp.public, true, &io.m);
+    try io.residue.toBytes(&io.residue_be, .big);
+    try io.m.toBytes(&io.m_be, .big);
     _ = try std.fmt.hexToBytes(&fp_p, fp_p_hex);
     _ = try std.fmt.hexToBytes(&fp_q, fp_q_hex);
 
@@ -366,13 +390,20 @@ test "STACKPROBE: no Paillier secret on the dead stack after any entry point" {
         fn plain(n: *Needles) void {
             key(n);
             n.addRaw("m", std.mem.asBytes(&io.m));
-            n.addRaw("r", std.mem.asBytes(&io.r));
+            n.addRaw("r", std.mem.asBytes(&io.r_kept));
             n.addRaw("k", std.mem.asBytes(&io.k));
             n.addRaw("decrypted", std.mem.asBytes(&io.plain));
         }
         fn packedPt(n: *Needles) void {
             key(n);
             n.addRaw("packed plaintext BE", &io.packed_be);
+            n.addRaw("packed plaintext limbs", std.mem.asBytes(&io.packed_m));
+        }
+        fn signedPt(n: *Needles) void {
+            plain(n);
+            n.addRaw("m BE", &io.m_be);
+            n.addRaw("-m", std.mem.asBytes(&io.residue));
+            n.addRaw("-m BE", &io.residue_be);
         }
         fn fromPrimesNeedles(n: *Needles) void {
             addSecretKey(n, &io.fp.secret);
@@ -412,6 +443,8 @@ test "STACKPROBE: no Paillier secret on the dead stack after any entry point" {
     total += probeCall("decrypt (no CRT)", callDecryptNoCrt, F.back);
     total += probeCall("pack", callPack, F.packedPt);
     total += probeCall("unpack", callUnpack, F.packedPt);
+    total += probeCall("fromSigned", callFromSigned, F.signedPt);
+    total += probeCall("toSigned", callToSigned, F.signedPt);
     total += probeCall("fromPrimes", callFromPrimes, F.fromPrimesNeedles);
     total += probeCall("addPlaintext", callAddPlaintext, F.plain);
     total += probeCall("mulPlaintext", callMulPlaintext, F.plain);

@@ -167,10 +167,13 @@ pub const ShowProof = struct {
     /// Self-describing wire form: `q:u16 ‖ disclosed[q] ‖ σ₁(48) ‖ σ₂(48)
     /// ‖ κ(96) ‖ ν(48) ‖ challenge(32) ‖ response_r(32) ‖ responses_m[k]
     /// (32 each)`, where `k` = number of hidden attributes = zeros in
-    /// `disclosed`. Caller frees the returned slice.
-    pub fn toBytes(self: ShowProof, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    /// `disclosed`. Caller frees the returned slice. `error.InvalidDisclosure`
+    /// when `q` does not fit its two bytes (more than 65535 attributes) or `k`
+    /// is not the number of zeros: `fromBytes` would refuse those bytes.
+    pub fn toBytes(self: ShowProof, allocator: std.mem.Allocator) CoconutError![]u8 {
         const q = self.disclosed.len;
         const k = self.responses_m.len;
+        if (q > std.math.maxInt(u16) or k != std.mem.countScalar(bool, self.disclosed, false)) return error.InvalidDisclosure;
         const len = 2 + q + 2 * g1.compressed_bytes + g2.compressed_bytes + g1.compressed_bytes + 2 * 32 + k * 32;
         var out = try allocator.alloc(u8, len);
         errdefer allocator.free(out);
@@ -256,13 +259,15 @@ pub const ShowProof = struct {
 /// The signing exponent `x + Σ mᵢ yᵢ` for a KNOWN secret key — the scalar
 /// half of a PS signature, itself a secret: written to `out`, the key comes
 /// in by pointer. The body runs one frame down and the stack it dirtied is
-/// zeroed after it (`burn.zig`). REAL.
-pub fn signingExponent(out: *Fr, sk: *const SecretKey, attributes: []const Fr) void {
+/// zeroed after it (`burn.zig`). `error.MismatchedAttributes` unless there is
+/// one attribute per `y_i`. REAL.
+pub fn signingExponent(out: *Fr, sk: *const SecretKey, attributes: []const Fr) CoconutError!void {
+    if (sk.ys.len != attributes.len) return error.MismatchedAttributes;
     burn.run(burn.sign_burn, void, signingExponentBody, .{ out, &sk.x, sk.ys, attributes });
 }
 
+/// The caller has checked `ys.len == attributes.len`.
 fn signingExponentBody(out: *Fr, x: *const Fr, ys: []const Fr, attributes: []const Fr) void {
-    std.debug.assert(ys.len == attributes.len);
     out.* = x.*;
     for (ys, attributes) |y, m| out.* = out.add(y.mul(m));
 }
@@ -271,8 +276,11 @@ fn signingExponentBody(out: *Fr, x: *const Fr, ys: []const Fr, attributes: []con
 /// secret key. REAL, mechanical — the oracle a correct threshold
 /// aggregation must reproduce byte-for-byte. The key comes in by pointer;
 /// the body runs one frame down and the stack it dirtied is zeroed after it
-/// (`burn.zig`).
-pub fn psSignWithSecret(sk: *const SecretKey, h: g1.Affine, attributes: []const Fr) Credential {
+/// (`burn.zig`). Refuses what `signPartial` refuses: a wrong attribute count
+/// and a base that is the identity or outside G1.
+pub fn psSignWithSecret(sk: *const SecretKey, h: g1.Affine, attributes: []const Fr) CoconutError!Credential {
+    if (sk.ys.len != attributes.len) return error.MismatchedAttributes;
+    if (g1.Jacobian.fromAffine(h).isIdentity() or !inG1(h)) return error.InvalidEncoding;
     return burn.run(burn.sign_burn, Credential, psSignBody, .{ sk, h, attributes });
 }
 
@@ -284,9 +292,10 @@ fn psSignBody(sk: *const SecretKey, h: g1.Affine, attributes: []const Fr) Creden
 }
 
 /// The commitment `κ = α · Π βᵢ^{mᵢ} ∈ G2` for a fully-disclosed
-/// attribute vector (no ZK blinding). REAL.
-pub fn kappaPlain(vk: VerificationKey, attributes: []const Fr) g2.Affine {
-    std.debug.assert(vk.betas.len == attributes.len);
+/// attribute vector (no ZK blinding). `error.MismatchedAttributes` unless
+/// there is one attribute per `β_i`. REAL.
+pub fn kappaPlain(vk: VerificationKey, attributes: []const Fr) error{MismatchedAttributes}!g2.Affine {
+    if (vk.betas.len != attributes.len) return error.MismatchedAttributes;
     var acc = g2.Jacobian.fromAffine(vk.alpha);
     for (vk.betas, attributes) |b, m| acc = acc.add(g2.Jacobian.fromAffine(b).scalarMul(m));
     return acc.toAffine();
@@ -295,12 +304,13 @@ pub fn kappaPlain(vk: VerificationKey, attributes: []const Fr) g2.Affine {
 /// The PS pairing-verify equation `e(h, α · Π βᵢ^{mᵢ}) == e(s, g2)` with
 /// the mandatory `h ≠ 1` guard, for a fully-disclosed credential. REAL —
 /// the verification math with teeth (accepts a valid `psSignWithSecret`
-/// output, rejects any tampered `s`).
+/// output, rejects any tampered `s`). False too for an attribute vector of
+/// another length than the key.
 pub fn psVerifyPlain(vk: VerificationKey, cred: Credential, attributes: []const Fr) bool {
     if (g1.Jacobian.fromAffine(cred.h).isIdentity()) return false;
     // A struct built in memory never passed `decodeG1`; see its note.
     if (!inG1(cred.h) or !inG1(cred.s)) return false;
-    const kappa = kappaPlain(vk, attributes);
+    const kappa = kappaPlain(vk, attributes) catch return false;
     const neg_s = g1.Jacobian.fromAffine(cred.s).negate().toAffine();
     // e(h, κ) · e(−s, g2) == 1  ⇔  e(h, κ) == e(s, g2).
     return bls.pairing.pairingCheck(&.{
@@ -406,15 +416,18 @@ fn showChallenge(
 /// authority MUST use the same `h` or the partials cannot be Lagrange-
 /// combined). GATED core.
 ///
+/// **One base, one attribute vector.** `h` must be `Parameters.commonBase` of
+/// exactly these `attributes`, computed by the authority itself, never a point
+/// the requester sent: two signatures on one `h` over different attributes
+/// combine linearly into a valid credential on a third vector nobody issued.
+/// `signPartial` cannot see that; it only refuses the identity and points
+/// outside G1.
+///
 /// The share comes in by pointer; the body runs one frame down and the stack
 /// it dirtied is zeroed after it (`burn.zig`).
 pub fn signPartial(share: *const SecretKeyShare, h: g1.Affine, attributes: []const Fr) CoconutError!PartialCredential {
     if (share.ys.len != attributes.len) return error.MismatchedAttributes;
-    // `h` must be `Parameters.commonBase(attributes)` (a hash-to-curve point,
-    // so in G1 and never reused across attribute vectors: two PS signatures
-    // on one `h` combine linearly into a signature on a third vector). That
-    // binding is the caller's; what is checked here is the part that leaks
-    // the key: `[e] T` for a `T` of small order reveals `e` mod that order.
+    // `[e] T` for a `T` of small order reveals `e` mod that order.
     if (g1.Jacobian.fromAffine(h).isIdentity() or !inG1(h)) return error.InvalidEncoding;
     // The share is a point-evaluation of the master key vector, so the
     // partial signing exponent is the SAME `x + Σ mᵢ yᵢ` form over the
@@ -532,7 +545,7 @@ fn proveCredentialFrom(
     context: []const u8,
 ) CoconutError!ShowProof {
     const q = parameters.q;
-    if (attributes.len != q or vk.betas.len != q) return error.MismatchedAttributes;
+    if (attributes.len != q or vk.betas.len != q or !parameters.consistent()) return error.MismatchedAttributes;
     if (disclosed.len != q) return error.InvalidDisclosure;
     return burn.run(burn.prove_burn, CoconutError!ShowProof, proveBody, .{ allocator, entropy, parameters, vk, cred, attributes, disclosed, context });
 }
@@ -569,7 +582,7 @@ fn proveBody(
 
     // Statement: κ = α · Π βᵢ^{mᵢ} (ALL attributes) · [r] g2, ν = [r] σ₁'.
     const g2gen = g2.Jacobian.fromAffine(g2.Affine.generator);
-    const kappa = g2.Jacobian.fromAffine(kappaPlain(vk, attributes)).add(g2gen.scalarMul(r)).toAffine();
+    const kappa = g2.Jacobian.fromAffine(try kappaPlain(vk, attributes)).add(g2gen.scalarMul(r)).toAffine();
     const nu = sigma1_jac.scalarMul(r).toAffine();
 
     // Sigma-protocol commitments over fresh witnesses: one nonce for the
@@ -661,7 +674,7 @@ pub fn verifyCredential(
 ) CoconutError!bool {
     _ = allocator; // recompute-commitment verification is allocation-free
     const q = parameters.q;
-    if (vk.betas.len != q) return error.MismatchedAttributes;
+    if (vk.betas.len != q or !parameters.consistent()) return error.MismatchedAttributes;
     if (disclosed.len != q or proof.disclosed.len != q) return error.InvalidDisclosure;
     var revealed: usize = 0;
     for (disclosed) |d| revealed += @intFromBool(d);
@@ -750,8 +763,8 @@ test "psSignWithSecret / psVerifyPlain: valid credential accepted, tamper reject
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(10), frOf(20), frOf(30) };
-    const h = p.commonBase(&attrs);
-    const cred = psSignWithSecret(&kk.master_sk, h, &attrs);
+    const h = try p.commonBase(&attrs);
+    const cred = try psSignWithSecret(&kk.master_sk, h, &attrs);
 
     try std.testing.expect(psVerifyPlain(kk.master_vk, cred, &attrs));
 
@@ -831,7 +844,7 @@ test "SOUNDNESS: a point outside G1 is no credential (no authority signed anythi
     // order), κ = α·Π βᵢ^{mᵢ}, and an honest Sigma protocol over that.
     const disclosed = [_]bool{ true, false };
     const g2gen = g2.Jacobian.fromAffine(g2.Affine.generator);
-    const kappa = kappaPlain(kk.master_vk, &attrs);
+    const kappa = try kappaPlain(kk.master_vk, &attrs);
     const r_tilde = frOf(77);
     const m_tilde = frOf(88);
     const aw = g2gen.scalarMul(r_tilde).add(g2.Jacobian.fromAffine(kk.master_vk.betas[1]).scalarMul(m_tilde)).toAffine();
@@ -887,7 +900,7 @@ const Fixture = struct {
         try keys.keygenSeededForTest(&kk, allocator, prng.random(), 3, 2, 3);
         errdefer kk.deinit(allocator);
         const attrs = [_]Fr{ frOf(10), frOf(20), frOf(30) };
-        const c = psSignWithSecret(&kk.master_sk, p.commonBase(&attrs), &attrs);
+        const c = try psSignWithSecret(&kk.master_sk, try p.commonBase(&attrs), &attrs);
         return .{ .p = p, .kk = kk, .attrs = attrs, .cred = c };
     }
 
@@ -905,7 +918,7 @@ test "psVerifyPlain refuses s carrying a cofactor-torsion component the pairing 
     const neg_s = g1.Jacobian.fromAffine(bad.s).negate().toAffine();
     // Premise: the pairing equation alone accepts it.
     try std.testing.expect(bls.pairing.pairingCheck(&.{
-        .{ .p = bad.h, .q = kappaPlain(f.kk.master_vk, &f.attrs) },
+        .{ .p = bad.h, .q = try kappaPlain(f.kk.master_vk, &f.attrs) },
         .{ .p = neg_s, .q = g2.Affine.generator },
     }));
     try std.testing.expect(psVerifyPlain(f.kk.master_vk, f.cred, &f.attrs));
@@ -1029,7 +1042,7 @@ test "verifyCredential refusals: extra disclosed values, a swapped mask, sigma1'
     // order 3: the recomputed Bw' is Bw − [c] T, equal to Bw whenever
     // c ≡ 0 (mod 3) — ground for below — and the pairing is blind to T.
     {
-        const kappa_real = g2.Jacobian.fromAffine(kappaPlain(vk, &f.attrs)).add(g2gen.scalarMul(r)).toAffine();
+        const kappa_real = g2.Jacobian.fromAffine(try kappaPlain(vk, &f.attrs)).add(g2gen.scalarMul(r)).toAffine();
         const nu = g1.Jacobian.fromAffine(f.cred.h).scalarMul(r).add(g1.Jacobian.fromAffine(order3Point())).toAffine();
         var seed: u64 = 1;
         while (true) : (seed += 1) {
@@ -1184,7 +1197,7 @@ test "verifyCredential refuses a sigma2 outside G1 (the pairing cannot see it)" 
     const vk = f.kk.master_vk;
     const g2gen = g2.Jacobian.fromAffine(g2.Affine.generator);
     const r = frOf(7);
-    const kappa = g2.Jacobian.fromAffine(kappaPlain(vk, &f.attrs)).add(g2gen.scalarMul(r)).toAffine();
+    const kappa = g2.Jacobian.fromAffine(try kappaPlain(vk, &f.attrs)).add(g2gen.scalarMul(r)).toAffine();
     const nu = g1.Jacobian.fromAffine(f.cred.h).scalarMul(r).toAffine();
     const disclosed = [_]bool{ true, false, false };
     var resp: [2]Fr = undefined;
@@ -1240,7 +1253,7 @@ test "verifyCredential refuses a kappa outside G2 (order-13 component)" {
     try std.testing.expect(t13.scalarMulBytes(&[_]u8{13}).isIdentity());
 
     const r = frOf(7);
-    const kappa_real = g2.Jacobian.fromAffine(kappaPlain(vk, &f.attrs)).add(g2gen.scalarMul(r));
+    const kappa_real = g2.Jacobian.fromAffine(try kappaPlain(vk, &f.attrs)).add(g2gen.scalarMul(r));
     const kappa = kappa_real.add(t13).toAffine();
     const nu = g1.Jacobian.fromAffine(f.cred.h).scalarMul(r).toAffine();
     const disclosed = [_]bool{ true, false, false };
@@ -1276,8 +1289,8 @@ test "Credential / PartialCredential codec round-trips" {
     try keys.keygenSeededForTest(&kk, allocator, prng.random(), 2, 2, 3);
     defer kk.deinit(allocator);
     const attrs = [_]Fr{ frOf(3), frOf(4) };
-    const h = p.commonBase(&attrs);
-    const cred = psSignWithSecret(&kk.master_sk, h, &attrs);
+    const h = try p.commonBase(&attrs);
+    const cred = try psSignWithSecret(&kk.master_sk, h, &attrs);
 
     const back = try Credential.fromBytes(cred.toBytes());
     try std.testing.expect(g1Eql(back.h, cred.h) and g1Eql(back.s, cred.s));
@@ -1648,7 +1661,7 @@ fn fuzzProtocol(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, &prng_seed, .little));
 
     const attrs = [_]Fr{ frOf(src.value(u32)), frOf(src.value(u32)), frOf(src.value(u32)) };
-    const h = f.params.commonBase(&attrs);
+    const h = try f.params.commonBase(&attrs);
     const first = src.valueRangeAtMost(u8, 0, 2);
     const second = (first + 1 + src.valueRangeAtMost(u8, 0, 1)) % 3;
     const partials = [_]PartialCredential{
@@ -1720,4 +1733,69 @@ fn fuzzProtocol(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         if (ok) return error.FlippedProofAccepted;
     } else |_| {}
     ProtoMark.mark(.flipped_proof_refused);
+}
+
+// ── no-panic sweep 2026-12-22 ────────────────────────────────────────────────
+
+test "sweep: a wrong attribute count or an unusable base is an error in every signing and commitment helper" {
+    const allocator = std.testing.allocator;
+    const p = try Parameters.generate(allocator, 2);
+    defer p.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(0x5EE3);
+    var kk: keys.ThresholdKeys = undefined;
+    try keys.keygenSeededForTest(&kk, allocator, prng.random(), 2, 2, 3);
+    defer kk.deinit(allocator);
+    const attrs = [_]Fr{ frOf(1), frOf(2), frOf(3) };
+    const h = try p.commonBase(attrs[0..2]);
+    const good = try psSignWithSecret(&kk.master_sk, h, attrs[0..2]);
+    for ([_][]const Fr{ attrs[0..1], attrs[0..3] }) |wrong| {
+        var e: Fr = undefined;
+        try std.testing.expectError(error.MismatchedAttributes, signingExponent(&e, &kk.master_sk, wrong));
+        try std.testing.expectError(error.MismatchedAttributes, psSignWithSecret(&kk.master_sk, h, wrong));
+        try std.testing.expectError(error.MismatchedAttributes, kappaPlain(kk.master_vk, wrong));
+        try std.testing.expect(!psVerifyPlain(kk.master_vk, good, wrong));
+        try std.testing.expectError(error.MismatchedAttributes, p.commitAttributes(wrong));
+        try std.testing.expectError(error.MismatchedAttributes, p.commonBase(wrong));
+    }
+    // `[e] T` for a small-order `T` would give `e` modulo that order.
+    try std.testing.expectError(error.InvalidEncoding, psSignWithSecret(&kk.master_sk, cofactorTorsionPoint(), attrs[0..2]));
+    try std.testing.expectError(error.InvalidEncoding, psSignWithSecret(&kk.master_sk, g1.Affine.identity, attrs[0..2]));
+    // Parameters whose `hs` is not `q` long.
+    var odd = p;
+    odd.hs = p.hs[0..1];
+    try std.testing.expectError(error.MismatchedAttributes, odd.commitAttributes(attrs[0..2]));
+    try std.testing.expectError(error.MismatchedAttributes, odd.commitAttributes(attrs[0..1]));
+    const mask = [_]bool{ true, false };
+    try std.testing.expectError(error.MismatchedAttributes, proveCredentialSeededForTest(allocator, prng.random(), odd, kk.master_vk, good, attrs[0..2], &mask, "c"));
+    const proof = try proveCredentialSeededForTest(allocator, prng.random(), p, kk.master_vk, good, attrs[0..2], &mask, "c");
+    defer proof.deinit(allocator);
+    try std.testing.expectError(error.MismatchedAttributes, verifyCredential(allocator, odd, kk.master_vk, proof, &mask, attrs[0..1], "c"));
+    // No vector holds `maxInt + 1` polynomials.
+    try std.testing.expectError(error.OutOfMemory, keys.keygenSeededForTest(&kk, allocator, prng.random(), std.math.maxInt(usize), 2, 3));
+}
+
+test "sweep: ShowProof.toBytes refuses more than 65535 attributes and a mask that does not fit the responses" {
+    const allocator = std.testing.allocator;
+    const mask = try allocator.alloc(bool, 65536);
+    defer allocator.free(mask);
+    @memset(mask, true);
+    var responses = [_]Fr{frOf(1)};
+    var proof: ShowProof = .{
+        .sigma1 = g1.Affine.generator,
+        .sigma2 = g1.Affine.generator,
+        .kappa = g2.Affine.generator,
+        .nu = g1.Affine.generator,
+        .challenge = Fr.one,
+        .response_r = Fr.one,
+        .responses_m = responses[0..0],
+        .disclosed = mask,
+    };
+    try std.testing.expectError(error.InvalidDisclosure, proof.toBytes(allocator));
+    proof.disclosed = mask[0..65535];
+    const wire = try proof.toBytes(allocator);
+    defer allocator.free(wire);
+    const back = try ShowProof.fromBytes(allocator, wire);
+    back.deinit(allocator);
+    proof.responses_m = &responses;
+    try std.testing.expectError(error.InvalidDisclosure, proof.toBytes(allocator));
 }

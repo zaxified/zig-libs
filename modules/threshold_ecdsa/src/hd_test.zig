@@ -321,6 +321,7 @@ test "cggmp24 hd signing: a signer on another path (or none) blames signer 0's Ï
         defer signer.deinit();
         signer.r1a[0] = pt.round1a(tv.get(tr, &.{"round1a"}).array.items[0]);
         signer.r1a[1] = pt.round1a(tv.get(tr, &.{"round1a"}).array.items[1]);
+        signer.stage = .round2; // the transcript's round 1 put in place by hand
         if (c.ok) {
             try signer.verifyRound2(&r2_p);
         } else {

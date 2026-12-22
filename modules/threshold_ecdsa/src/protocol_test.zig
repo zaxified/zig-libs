@@ -795,6 +795,7 @@ test "cggmp24 sign: a tampered ψ̂ and a tampered ψ′ are blamed" {
         if (idx(m, "to") == 0) round2Msg(m, &r2[1]);
     }
     const r2_p: [2]*const signing.Round2 = .{ &r2[0], &r2[1] };
+    signer.stage = .round2; // the transcript's round 1 put in place by hand
     try signer.verifyRound2(&r2_p);
     r2[1].hat_psi.z1 = r2[1].hat_psi.z1.add(&Int.fromU64(1));
     try testing.expectError(error.InvalidPsi, signer.verifyRound2(&r2_p));

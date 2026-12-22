@@ -31,8 +31,9 @@ pub const max_parties: u16 = 64;
 /// lists every failing party, not only the first.
 pub const Blame = u64;
 
+/// Party `j`'s bit; 0 (no party) for `j >= max_parties`.
 pub fn bit(j: usize) Blame {
-    return @as(Blame, 1) << @intCast(j);
+    return if (j < max_parties) @as(Blame, 1) << @intCast(j) else 0;
 }
 
 pub fn xorInto(acc: *[32]u8, b: *const [32]u8) void {
@@ -76,8 +77,10 @@ pub fn scalarFromU64(x: u64) Fq {
 }
 
 /// `lagrange_coefficient_at_zero(j, xs)` (`generic-ec-zkp/src/polynomial.rs:369-385`):
-/// `Π_{m≠j} x_m / Π_{m≠j} (x_m − x_j)`; null when two `xs` coincide. Public values.
+/// `Π_{m≠j} x_m / Π_{m≠j} (x_m − x_j)`; null when two `xs` coincide or `j` is not an index
+/// of `xs`. Public values.
 pub fn lagrangeAtZero(j: usize, xs: []const Fq) ?Fq {
+    if (j >= xs.len) return null;
     var nom = Fq.one;
     var den = Fq.one;
     for (xs, 0..) |x, m| {
@@ -92,8 +95,9 @@ pub fn lagrangeAtZero(j: usize, xs: []const Fq) ?Fq {
 }
 
 /// `Π_{m≠j} (at − x_m) / (x_j − x_m)`: the Lagrange coefficient of `x_j` evaluated at
-/// `at`; null when two `xs` coincide. Public values.
+/// `at`; null when two `xs` coincide or `j` is not an index of `xs`. Public values.
 pub fn lagrangeAt(at: Fq, j: usize, xs: []const Fq) ?Fq {
+    if (j >= xs.len) return null;
     var nom = Fq.one;
     var den = Fq.one;
     for (xs, 0..) |x, m| {

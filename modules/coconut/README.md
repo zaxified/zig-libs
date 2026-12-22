@@ -35,7 +35,9 @@ const vk = try coconut.aggregateVerificationKeys(allocator, keys.vk_shares[0..t]
 defer vk.deinit(allocator);
 
 // The common signing base every authority derives from the public commitment.
-const h = p.commonBase(&attributes);
+// Each authority computes it itself from the attributes it signs: two signatures on one
+// `h` over different attributes combine into a credential nobody issued.
+const h = try p.commonBase(&attributes);
 
 // Fable cores (threshold-issue → aggregate → selective-disclosure show → verify):
 const partial = try coconut.signPartial(&keys.sk_shares[j], h, &attributes); // the share by pointer

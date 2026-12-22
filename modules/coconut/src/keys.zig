@@ -273,7 +273,7 @@ fn keygenBody(
     // q+1 polynomials of degree t-1: poly[c][0] = the master secret for
     // component c, poly[c][1..t] = random blinding coefficients.
     const ncoef: usize = @intCast(t);
-    var polys = try allocator.alloc([]Fr, q + 1);
+    var polys = try allocator.alloc([]Fr, std.math.add(usize, q, 1) catch return error.OutOfMemory);
     var allocated: usize = 0;
     defer {
         // The polynomial coefficients ARE the secret key components

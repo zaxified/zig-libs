@@ -244,7 +244,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // and a fixed public ciphertext operand for the homomorphic-op targets
     // — both built with the PUBLIC key, before any taint exists.
     const m0 = try Fe.fromPrimitive(u64, pk.n_sq, 0x1234_5678_9abc_def0);
-    const r0 = try Fe.fromPrimitive(u64, pk.n_sq, 0x0fed_cba9_8765_4321);
+    var r0 = try Fe.fromPrimitive(u64, pk.n_sq, 0x0fed_cba9_8765_4321);
     const c0 = try paillier.encrypt(pk, &m0, &r0);
 
     switch (target) {

@@ -105,7 +105,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.mem.allEqual(u8, rb[0..n_len], 0)) rb[n_len - 1] = 3;
         const m = try paillier.Fe.fromBytes(pk.n_sq, mb[0..n_len], .big);
         const r = try paillier.Fe.fromBytes(pk.n_sq, rb[0..n_len], .big);
-        const c = try paillier.encrypt(pk, &m, &r);
+        var r_used = r; // encrypt consumes its copy
+        const c = try paillier.encrypt(pk, &m, &r_used);
         var dec: paillier.Fe = undefined;
         paillier.decrypt(&sk, c, &dec) catch {
             p("SKIP encrypt-produced-nonunit trial={d}\n", .{t});
@@ -126,7 +127,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             rb[0] = 0;
             if (std.mem.allEqual(u8, rb[0..n_len], 0)) rb[n_len - 1] = 5;
             const m2 = try paillier.Fe.fromBytes(pk.n_sq, mb[0..n_len], .big);
-            const r2 = try paillier.Fe.fromBytes(pk.n_sq, rb[0..n_len], .big);
+            var r2 = try paillier.Fe.fromBytes(pk.n_sq, rb[0..n_len], .big);
             const c2 = try paillier.encrypt(pk, &m2, &r2);
 
             const cadd = paillier.addCiphertexts(pk, c, c2);

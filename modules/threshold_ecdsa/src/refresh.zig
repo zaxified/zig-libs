@@ -229,10 +229,12 @@ pub fn ownReuse(primes: *const Primes, old: []const Int, old_p: ?*const Int, old
 }
 
 /// Peers (bit j) whose aux decommitment opens its round-1 commitment and carries an old
-/// `N` or `N̂`. A decommitment that does not open is left to `aux_info.Party.round3`.
+/// `N` or `N̂`. A decommitment that does not open is left to `aux_info.Party.round3`; slots past
+/// the party's `n` belong to nobody and are ignored.
 pub fn peerReuse(aux: *const aux_info.Party, decommitments: []const *const aux_info.Round2, old: []const Int) Blame {
     var blame: Blame = 0;
     for (decommitments, 0..) |d, j| {
+        if (j >= aux.commitments.len) break;
         if (j == aux.i) continue;
         const opens = std.mem.eql(u8, &aux_info.hashCommitment(aux.sid, @intCast(j), d), &aux.commitments[j].commitment);
         if (opens and (isOld(old, &d.n) or isOld(old, &d.hat_n))) blame |= protocol.bit(j);
@@ -303,6 +305,8 @@ pub const Party = struct {
 
     noinline fn initBody(allocator: Allocator, share: *const CoreKeyShare, old_aux: *const AuxInfo, primes: *const Primes, sid: []const u8, random: std.Random, out: *Party) Error!void {
         const n = share.public_shares.len;
+        // `sr.Party.init` validates the share; the count must fit `u16` before it gets there
+        if (n > protocol.max_parties) return error.InvalidKeyShare;
         if (old_aux.n.len != n or old_aux.pedersen.len != n) return error.InvalidInput;
         const old = try OldModuli.of(old_aux).flatten(allocator);
         errdefer allocator.free(old);

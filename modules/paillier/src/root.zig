@@ -70,6 +70,9 @@ const add_plaintext_stack_burn = 72 * 1024;
 const mul_plaintext_stack_burn = 80 * 1024;
 const lambda_to_bytes_stack_burn = 4 * 1024;
 const mu_to_bytes_stack_burn = 4 * 1024;
+const pack_stack_burn = 16 * 1024;
+const unpack_stack_burn = 24 * 1024;
+const signed_stack_burn = 168 * 1024; // `fromSigned`, `toSigned`: big.int scratch
 
 /// Fast constant-time Montgomery modexp backend for the Paillier hot paths
 /// (encrypt `r^n mod n²`, decrypt `c^λ mod n²` and its CRT halves `mod p²/q²`).
@@ -960,6 +963,13 @@ fn gPowElem(pk: *const PublicKey, m: *const Fe) MontElem {
     return pk.n_sq_mont.pow(&feToElem(&pk.g), &m_el);
 }
 
+/// `x < n` over all limbs, from the outgoing borrow (no branch on `x`).
+fn belowN(n: Modulus, x: *const Fe) bool {
+    var d = feToElem(x);
+    defer std.crypto.secureZero(u64, &d);
+    return montint.limbs.subInto(&d, &uintToElem(&n.v)) == 1;
+}
+
 /// Paillier encryption: `c = g^m * r^n mod n²` (Paillier 1999 §3). `m` must
 /// be canonical mod `pk.n_sq` and `< pk.n` (see the "Fe construction
 /// contract" note above the module doc comment — construct it via
@@ -972,15 +982,21 @@ fn gPowElem(pk: *const PublicKey, m: *const Fe) MontElem {
 /// this way). Caller-supplied `r` here is for deterministic/KAT-reproducible
 /// encryption; use `encryptRandom` to have `r` sampled automatically.
 /// **A reused or unit `r` (`r = 1`, or any `r` such that `r^n ≡ 1 mod n²`,
-/// e.g. `r = n+1 = g`) makes the ciphertext publicly decryptable without the
+/// `r = n+1 = g` before it was refused) makes the ciphertext publicly decryptable without the
 /// key** — `c = g^m` then, and `m = L(c)` needs no secret (paillier F11,
-/// wave-3 audit; recommended by the RNG-seam audit and not
-/// previously written down). `r = 0` is rejected below
+/// wave-3 audit). `r = 0` is rejected below
 /// (`error.InvalidRandomness`) since it can only ever produce a ciphertext
-/// `decrypt` itself then rejects (`gcd(0, n) = n`); no other unsafe-but-
-/// representable `r` (`r = 1`, `r` sharing a factor with `n`, `r >= n`) is
-/// checked — silently degrading security rather than failing is `encrypt`'s
+/// `decrypt` itself then rejects (`gcd(0, n) = n`); `r >= n` is rejected the
+/// same way: only `r mod n` counts, so `r = n` is a zero and `r = n + 1` a
+/// one. No other unsafe-but-representable `r` (`r = 1`, `r` sharing a factor
+/// with `n`) is checked — silently degrading security rather than failing is `encrypt`'s
 /// documented contract for a caller-supplied `r`, same as `phe`'s.
+///
+/// **`r` is consumed.** Its limbs are zeroed on every return, so the same
+/// variable passed again is `error.InvalidRandomness`: two ciphertexts under
+/// one `r` differ by `g^(m1 - m2)`, which anybody can read without the key. A
+/// caller that needs `r` afterwards (a proof about the ciphertext) keeps its
+/// own copy and must not encrypt with it again.
 ///
 /// The `g^m` term goes through `gPow` (see there): for the standard
 /// `g = n+1` it is the binomial shortcut `1 + m·n mod n²` (no modexp, and
@@ -990,8 +1006,9 @@ fn gPowElem(pk: *const PublicKey, m: *const Fe) MontElem {
 /// is the public modulus (the *base* `r` is still processed in constant
 /// time), and `r` is never legitimately zero (gcd(0,n) = n != 1), so no
 /// zero-exponent case can arise there.
-pub fn encrypt(pk: PublicKey, m: *const Fe, r: *const Fe) EncryptError!Ciphertext {
+pub fn encrypt(pk: PublicKey, m: *const Fe, r: *Fe) EncryptError!Ciphertext {
     const result = encryptUnburned(pk, m, r);
+    std.crypto.secureZero(@TypeOf(r.v.limbs_buffer[0]), &r.v.limbs_buffer);
     burn.stack(encrypt_stack_burn);
     return result;
 }
@@ -1005,6 +1022,9 @@ fn encryptByValue(pk: PublicKey, m: Fe, r: Fe) EncryptError!Ciphertext {
     // — reject it here rather than let the caller discover a dead
     // ciphertext later (paillier F11, wave-3 audit).
     if (r.isZero()) return error.InvalidRandomness;
+    // `r^n mod n²` depends on `r mod n` only: `r = n` is a zero and `r = n + 1`
+    // a one in disguise. One verdict, taken from the borrow of `r - n`.
+    if (!belowN(pk.n, &r)) return error.InvalidRandomness;
     var gm = gPowElem(&pk, &m);
     defer std.crypto.secureZero(u64, &gm);
     // r^n mod n² — the modexp hot path, routed through montint. `n` is the
@@ -1323,7 +1343,10 @@ fn mulPlaintextByValue(pk: PublicKey, c: Ciphertext, k: Fe) HomomorphicError!Cip
 // or product that left the safe range, a wrong key, or a corrupted
 // ciphertext). The same `max` bounds what `fromSigned` accepts, as `phe`'s
 // `encode` does. Everything here handles values a caller is about to read or
-// has just decrypted: it is variable-time in the value, unlike `decrypt`.
+// has just decrypted: it is variable-time in the value, unlike `decrypt`. The
+// frames of `fromSigned` / `toSigned` (and `pack` / `unpack`) are burned; the
+// plaintext they return by value is the caller's to wipe. The three that return
+// it are `inline`: a frame of their own would keep a copy above the burn.
 
 /// A plaintext read as a signed integer: `-magnitude` when `negative`.
 /// `magnitude` is canonical mod `pk.n_sq` (the Fe construction contract), so it
@@ -1334,12 +1357,13 @@ pub const Signed = struct {
 };
 
 /// `phe`'s overflow: the value lies outside `[-max, max]` (see `maxSigned`),
-/// or (decoding) is not below `n`.
+/// or (decoding) is not below `n`, or is an `Fe` left in Montgomery form (no
+/// plain integer to read).
 pub const SignedError = error{Overflow};
 
 fn bigFromFe(gpa: std.mem.Allocator, fe: *const Fe) !BigInt {
     var buf: [modulus_sq_bytes]u8 = undefined;
-    fe.toBytes(&buf, .big) catch unreachable; // an Fe this module returned, in a buffer sized for n²
+    try fe.toBytes(&buf, .big); // fails for an Fe the caller left in Montgomery form only
     return bigFromBytes(gpa, &buf);
 }
 
@@ -1384,13 +1408,19 @@ pub fn maxSigned(pk: PublicKey) Fe {
 /// Carry `-magnitude` (when `negative`) or `magnitude` as a plaintext residue:
 /// `n - magnitude`, or the magnitude itself (zero stays zero). The result is
 /// canonical mod `pk.n_sq`. `error.Overflow` when `magnitude > maxSigned(pk)`.
-pub fn fromSigned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedError!Fe {
+pub inline fn fromSigned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedError!Fe {
+    const result = fromSignedUnburned(pk, negative, magnitude);
+    burn.stack(signed_stack_burn);
+    return result;
+}
+
+noinline fn fromSignedUnburned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedError!Fe {
     var scratch: [scratch_bytes]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const gpa = fba.allocator();
     var n = bigFromModulus(gpa, pk.n) catch unreachable;
     const max = maxSignedBig(gpa, &n) catch unreachable;
-    var x = bigFromFe(gpa, magnitude) catch unreachable;
+    var x = bigFromFe(gpa, magnitude) catch return error.Overflow;
     if (x.order(max) == .gt) return error.Overflow;
     if (!negative or x.eqlZero()) return feFromBig(pk, &x);
     var neg = newBig(gpa) catch unreachable;
@@ -1401,13 +1431,19 @@ pub fn fromSigned(pk: PublicKey, negative: bool, magnitude: *const Fe) SignedErr
 /// Read a decrypted plaintext `m` as a signed integer, `phe`'s way (see the
 /// section comment): `m <= n/3 - 1` is `+m`, `m >= n - (n/3 - 1)` is `-(n - m)`,
 /// `error.Overflow` for the gap in between and for `m >= n`.
-pub fn toSigned(pk: PublicKey, m: *const Fe) SignedError!Signed {
+pub inline fn toSigned(pk: PublicKey, m: *const Fe) SignedError!Signed {
+    const result = toSignedUnburned(pk, m);
+    burn.stack(signed_stack_burn);
+    return result;
+}
+
+noinline fn toSignedUnburned(pk: PublicKey, m: *const Fe) SignedError!Signed {
     var scratch: [scratch_bytes]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch);
     const gpa = fba.allocator();
     var n = bigFromModulus(gpa, pk.n) catch unreachable;
     const max = maxSignedBig(gpa, &n) catch unreachable;
-    var x = bigFromFe(gpa, m) catch unreachable;
+    var x = bigFromFe(gpa, m) catch return error.Overflow;
     if (x.order(n) != .lt) return error.Overflow;
     if (x.order(max) != .gt) return .{ .negative = false, .magnitude = feFromBig(pk, &x) };
     var low = newBig(gpa) catch unreachable; // n - max, the smallest negative encoding
@@ -1446,6 +1482,9 @@ pub const PackError = error{
     TooManyComponents,
     /// A value does not fit in `component_bits` bits.
     ValueTooLarge,
+    /// `unpack` only: the plaintext is not below `n` (a value built against
+    /// `n_sq`, or for another key), so it is no packed plaintext of this key.
+    PlaintextTooLarge,
 };
 
 /// How many `component_bits`-bit components one plaintext of `pk` holds.
@@ -1461,7 +1500,13 @@ pub fn packCapacity(pk: PublicKey, component_bits: u8) usize {
 /// as long as no component overflows its `component_bits`: leave headroom
 /// (e.g. 32-bit values in 40-bit components allow 2^8 additions). The bits are
 /// set without a branch on any value.
-pub fn pack(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe {
+pub inline fn pack(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe {
+    const result = packUnburned(pk, values, component_bits);
+    burn.stack(pack_stack_burn);
+    return result;
+}
+
+noinline fn packUnburned(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe {
     if (component_bits == 0 or component_bits > 64) return error.InvalidComponentBits;
     if (values.len > packCapacity(pk, component_bits)) return error.TooManyComponents;
     var buf: [modulus_bytes]u8 = @splat(0);
@@ -1480,12 +1525,23 @@ pub fn pack(pk: PublicKey, values: []const u64, component_bits: u8) PackError!Fe
 
 /// The inverse of `pack`: component `i` of `m` into `out[i]`, for
 /// `out.len` components (`≤ packCapacity`, else `error.TooManyComponents`).
+/// `m` must be below `n`, as `decrypt` and `pack` return it, else
+/// `error.PlaintextTooLarge`.
 pub fn unpack(pk: PublicKey, m: *const Fe, component_bits: u8, out: []u64) PackError!void {
+    const result = unpackUnburned(pk, m, component_bits, out);
+    burn.stack(unpack_stack_burn);
+    return result;
+}
+
+noinline fn unpackUnburned(pk: PublicKey, m: *const Fe, component_bits: u8, out: []u64) PackError!void {
     if (component_bits == 0 or component_bits > 64) return error.InvalidComponentBits;
     if (out.len > packCapacity(pk, component_bits)) return error.TooManyComponents;
     var buf: [modulus_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
-    m.toBytes(&buf, .big) catch unreachable; // m < n < 2^modulus_bits
+    if (!belowN(pk.n, m)) return error.PlaintextTooLarge;
+    var m_el = feToElem(m);
+    defer std.crypto.secureZero(u64, &m_el);
+    montint.prime.limbsToBe(&m_el, &buf); // m < n < 2^modulus_bits
     for (out, 0..) |*o, i| {
         var v: u64 = 0;
         for (0..component_bits) |b| {
@@ -2112,7 +2168,7 @@ test "round-trip: decrypt(encrypt(m, r)) == m, fixed small p,q,r (phe-cross-chec
     for (vectors) |v| {
         // m/r constructed mod pk.n_sq per the Fe construction contract.
         const m_fe = try Fe.fromPrimitive(u32, pk.n_sq, v.m);
-        const r_fe = try Fe.fromPrimitive(u32, pk.n_sq, v.r);
+        var r_fe = try Fe.fromPrimitive(u32, pk.n_sq, v.r);
         const c = try encrypt(pk, &m_fe, &r_fe);
         try testing.expectEqual(@as(u32, v.c), try c.c.toPrimitive(u32));
         var m2: Fe = undefined;
@@ -2130,12 +2186,12 @@ test "homomorphic properties: add(E(m1),E(m2)), addPlaintext, mulPlaintext" {
     const sk = kp.secret;
 
     const m1 = try Fe.fromPrimitive(u32, pk.n_sq, 5);
-    const r1 = try Fe.fromPrimitive(u32, pk.n_sq, 3);
+    var r1 = try Fe.fromPrimitive(u32, pk.n_sq, 3);
     const c1 = try encrypt(pk, &m1, &r1);
     try testing.expectEqual(@as(u32, 28873), try c1.c.toPrimitive(u32));
 
     const m2 = try Fe.fromPrimitive(u32, pk.n_sq, 9);
-    const r2 = try Fe.fromPrimitive(u32, pk.n_sq, 7);
+    var r2 = try Fe.fromPrimitive(u32, pk.n_sq, 7);
     const c2 = try encrypt(pk, &m2, &r2);
     try testing.expectEqual(@as(u32, 9466), try c2.c.toPrimitive(u32));
 
@@ -2206,7 +2262,8 @@ test "rerandomize: c' = c * r^n mod n² — toy-key KATs, same plaintext, new ci
     // (1^n = 1), which pins the formula rather than "something random".
     const pk = try PublicKey.fromBytesImpl(&kat_n, null, .unchecked);
     const sk = try SecretKey.fromBytesImpl(&kat_n, &kat_lambda, &kat_mu, .unchecked);
-    const c = try encrypt(pk, &(try Fe.fromPrimitive(u32, pk.n_sq, 5)), &(try Fe.fromPrimitive(u32, pk.n_sq, 3)));
+    var r_c = try Fe.fromPrimitive(u32, pk.n_sq, 3);
+    const c = try encrypt(pk, &(try Fe.fromPrimitive(u32, pk.n_sq, 5)), &r_c);
     try testing.expectEqual(@as(u32, 28873), try c.c.toPrimitive(u32));
     const Case = struct { r: u8, want: u32 };
     for ([_]Case{ .{ .r = 2, .want = 28531 }, .{ .r = 186, .want = 6096 }, .{ .r = 1, .want = 28873 } }) |k| {
@@ -2221,14 +2278,15 @@ test "rerandomize equals addCiphertexts(c, encrypt(0, r)) for every unit r of th
     const pk = try PublicKey.fromBytesImpl(&kat_n, null, .unchecked);
     const sk = try SecretKey.fromBytesImpl(&kat_n, &kat_lambda, &kat_mu, .unchecked);
     const zero = try Fe.fromPrimitive(u32, pk.n_sq, 0);
-    const c = try encrypt(pk, &(try Fe.fromPrimitive(u32, pk.n_sq, 77)), &(try Fe.fromPrimitive(u32, pk.n_sq, 5)));
+    var r_c = try Fe.fromPrimitive(u32, pk.n_sq, 5);
+    const c = try encrypt(pk, &(try Fe.fromPrimitive(u32, pk.n_sq, 77)), &r_c);
     var changed: usize = 0;
     var r: u8 = 1;
     while (r < 187) : (r += 1) {
         if (r % 11 == 0 or r % 17 == 0) continue; // not a unit mod n; a real n has none this small
         var script: ScriptRandom = .{ .script = &[_]u8{r} };
         const got = rerandomize(pk, c, script.random());
-        const rr = try Fe.fromPrimitive(u32, pk.n_sq, r);
+        var rr = try Fe.fromPrimitive(u32, pk.n_sq, r);
         const want = addCiphertexts(pk, c, try encrypt(pk, &zero, &rr));
         try testing.expect(got.c.eql(want.c));
         try testing.expectEqual(@as(u32, 77), try (try decryptTest(&sk, got)).toPrimitive(u32));
@@ -2382,7 +2440,7 @@ test "signed plaintexts: negate decrypts to n - m; subCiphertexts decrypts to a 
 
     // Value pin: E(5, r = 3) = 28873 (phe-cross-checked above); negate is c^(n-1) mod n²
     // = 28873^186 mod 34969 = 10712, what phe's `-c` (raw_mul by n - 1) computes.
-    const r3 = try Fe.fromPrimitive(u32, pk.n_sq, 3);
+    var r3 = try Fe.fromPrimitive(u32, pk.n_sq, 3);
     const c_kat = try encrypt(pk, &m1, &r3);
     try testing.expectEqual(@as(u32, 10712), try (try negate(pk, c_kat)).c.toPrimitive(u32));
     // negate(E(5)) is E(n - 5); c + negate(c) decrypts to 0; negating twice decrypts to the original.
@@ -2449,7 +2507,7 @@ test "encrypt/decrypt round-trips every residue of the toy key (exhaustive m in 
     var m: u32 = 0;
     while (m < 187) : (m += 1) {
         const m_fe = try Fe.fromPrimitive(u32, kp.public.n_sq, m);
-        const r_fe = try Fe.fromPrimitive(u32, kp.public.n_sq, r_pool[m % r_pool.len]);
+        var r_fe = try Fe.fromPrimitive(u32, kp.public.n_sq, r_pool[m % r_pool.len]);
         const c = try encrypt(kp.public, &m_fe, &r_fe);
         try testing.expectEqual(m, try (try decryptTest(&kp.secret, c)).toPrimitive(u32));
     }
@@ -2477,12 +2535,12 @@ test "encrypt rejects r = 0 (paillier F11)" {
     var kp: KeyPair = undefined;
     try fromPrimes(&kat_p, &kat_q, &kp);
     const m_fe = try Fe.fromPrimitive(u32, kp.public.n_sq, 7);
-    const zero_r = try Fe.fromPrimitive(u32, kp.public.n_sq, 0);
+    var zero_r = try Fe.fromPrimitive(u32, kp.public.n_sq, 0);
     try testing.expectError(error.InvalidRandomness, encrypt(kp.public, &m_fe, &zero_r));
 
     // Positive control: r = 1 is still ACCEPTED (a real, documented
     // weakness — F11's other half — not something this fix touches).
-    const one_r = try Fe.fromPrimitive(u32, kp.public.n_sq, 1);
+    var one_r = try Fe.fromPrimitive(u32, kp.public.n_sq, 1);
     const c = try encrypt(kp.public, &m_fe, &one_r);
     try testing.expectEqual(@as(u32, 7), try (try decryptTest(&kp.secret, c)).toPrimitive(u32));
 }
@@ -2499,7 +2557,7 @@ test "decrypt via non-CRT fallback (fromBytes key, no factors) matches phe vecto
     const vectors = [_]Vector{ .{ .m = 0, .r = 3 }, .{ .m = 1, .r = 5 }, .{ .m = 42, .r = 7 }, .{ .m = 186, .r = 13 } };
     for (vectors) |v| {
         const m_fe = try Fe.fromPrimitive(u32, pk.n_sq, v.m);
-        const r_fe = try Fe.fromPrimitive(u32, pk.n_sq, v.r);
+        var r_fe = try Fe.fromPrimitive(u32, pk.n_sq, v.r);
         const c = try encrypt(pk, &m_fe, &r_fe);
         try testing.expectEqual(v.m, try (try decryptTest(&sk, c)).toPrimitive(u32));
     }
@@ -3501,7 +3559,7 @@ test "fromPrimes: the smallest odd prime p = 3 is a valid factor (a factor below
     var kp: KeyPair = undefined;
     try fromPrimes(&[_]u8{3}, &[_]u8{5}, &kp); // n = 15, phi = 8
     const m = try Fe.fromPrimitive(u32, kp.public.n_sq, 7);
-    const r = try Fe.fromPrimitive(u32, kp.public.n_sq, 2);
+    var r = try Fe.fromPrimitive(u32, kp.public.n_sq, 2);
     const c = try encrypt(kp.public, &m, &r);
     try testing.expectEqual(@as(u32, 7), try (try decryptTest(&kp.secret, c)).toPrimitive(u32));
 }
@@ -3523,7 +3581,7 @@ test "fromPrimes: a multi-limb prime whose low limb is 1 is not mistaken for a t
     var kp: KeyPair = undefined;
     try fromPrimes(&p, &q, &kp);
     const m = try Fe.fromPrimitive(u64, kp.public.n_sq, 0x1122334455667788);
-    const r = try Fe.fromPrimitive(u64, kp.public.n_sq, 0x0123456789abcdef);
+    var r = try Fe.fromPrimitive(u64, kp.public.n_sq, 0x0123456789abcdef);
     const c = try encrypt(kp.public, &m, &r);
     try testing.expectEqual(@as(u64, 0x1122334455667788), try (try decryptTest(&kp.secret, c)).toPrimitive(u64));
 }
@@ -3588,7 +3646,7 @@ test "a key whose n is not a whole number of bytes: byte lengths, encrypt, decry
     try testing.expectEqual(@as(usize, 2), kp.public.nByteLen());
     try testing.expectEqual(@as(usize, 2), kp.secret.nByteLen());
     const m = try Fe.fromPrimitive(u32, kp.public.n_sq, 100);
-    const r = try Fe.fromPrimitive(u32, kp.public.n_sq, 5);
+    var r = try Fe.fromPrimitive(u32, kp.public.n_sq, 5);
     const c = try encrypt(kp.public, &m, &r);
     try testing.expectEqual(@as(u32, 100), try (try decryptTest(&kp.secret, c)).toPrimitive(u32));
     var prng = std.Random.DefaultPrng.init(0x0b17);
@@ -3783,4 +3841,67 @@ test "generatePrime runs all mr_rounds Miller-Rabin rounds on the prime it keeps
     generatePrime(.{ .ptr = &c, .fillFn = Counting.fill }, 256, &out);
     try testing.expectEqualSlices(u8, &c.first, &out);
     try testing.expectEqual(@as(usize, 1 + mr_rounds), c.fills);
+}
+
+// ── no-panic sweep (2026-12-22): caller mistakes are errors ───────────────
+
+test "sweep: encrypt consumes r, so the same variable cannot blind two plaintexts" {
+    var kp: KeyPair = undefined;
+    try fromPrimes(&kat_p, &kat_q, &kp);
+    const m1 = try Fe.fromPrimitive(u32, kp.public.n_sq, 5);
+    const m2 = try Fe.fromPrimitive(u32, kp.public.n_sq, 9);
+    var r = try Fe.fromPrimitive(u32, kp.public.n_sq, 3);
+    const c = try encrypt(kp.public, &m1, &r);
+    try testing.expectEqual(@as(u32, 28873), try c.c.toPrimitive(u32)); // the phe vector, unchanged
+    try testing.expect(r.isZero());
+    try testing.expectError(error.InvalidRandomness, encrypt(kp.public, &m2, &r));
+
+    // A refused call consumes it too.
+    var big = try Fe.fromPrimitive(u32, kp.public.n_sq, 190);
+    try testing.expectError(error.InvalidRandomness, encrypt(kp.public, &m1, &big));
+    try testing.expect(big.isZero());
+}
+
+test "sweep: encrypt refuses r >= n: r = n is a zero, r = n + 1 gives a ciphertext readable without the key" {
+    var kp: KeyPair = undefined;
+    try fromPrimes(&kat_p, &kat_q, &kp);
+    const m = try Fe.fromPrimitive(u32, kp.public.n_sq, 7);
+    for ([_]u32{ 187, 188, 189, 374, 34968 }) |v| {
+        var r = try Fe.fromPrimitive(u32, kp.public.n_sq, v);
+        try testing.expectError(error.InvalidRandomness, encrypt(kp.public, &m, &r));
+    }
+    var last = try Fe.fromPrimitive(u32, kp.public.n_sq, 186); // n - 1 is the largest r
+    const c = try encrypt(kp.public, &m, &last);
+    try testing.expectEqual(@as(u32, 7), try (try decryptTest(&kp.secret, c)).toPrimitive(u32));
+}
+
+test "sweep: unpack refuses a plaintext that is not below n, however wide" {
+    var prng = std.Random.DefaultPrng.init(0x756e7061);
+    var kp: KeyPair = undefined;
+    try generate(prng.random(), 512, &kp);
+    const pk = kp.public;
+    var out: [4]u64 = undefined;
+    // n² - 1 (1024 bits), n itself, and n - 1, the largest plaintext.
+    const minus_one = pk.n_sq.sub(pk.n_sq.zero, pk.n_sq.one());
+    try testing.expectError(error.PlaintextTooLarge, unpack(pk, &minus_one, 40, &out));
+    const n_fe = nAsFeModNsq(pk.n, pk.n_sq);
+    try testing.expectError(error.PlaintextTooLarge, unpack(pk, &n_fe, 40, &out));
+    const largest = pk.n_sq.sub(n_fe, pk.n_sq.one());
+    try unpack(pk, &largest, 40, &out);
+    try testing.expectEqual(feToElem(&largest)[0] & ((1 << 40) - 1), out[0]);
+
+    // Wider than the 2048 bits of any n: a value of a full-size n_sq.
+    const wide_n: [modulus_bytes]u8 = @splat(0xff);
+    const wide = try PublicKey.fromBytes(&wide_n, null);
+    const huge = wide.n_sq.sub(wide.n_sq.zero, wide.n_sq.one());
+    try testing.expectError(error.PlaintextTooLarge, unpack(wide, &huge, 40, &out));
+    try testing.expectError(error.PlaintextTooLarge, unpack(pk, &huge, 40, &out));
+}
+
+test "sweep: the signed helpers refuse a value left in Montgomery form" {
+    const pk = try PublicKey.fromBytesImpl(&kat_n, null, .unchecked);
+    var x = try Fe.fromPrimitive(u32, pk.n_sq, 5);
+    try pk.n_sq.toMontgomery(&x);
+    try testing.expectError(error.Overflow, fromSigned(pk, false, &x));
+    try testing.expectError(error.Overflow, toSigned(pk, &x));
 }

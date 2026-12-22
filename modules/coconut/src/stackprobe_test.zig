@@ -399,11 +399,11 @@ fn apiFromShare(a: std.mem.Allocator, sh: *const keys.SecretKeyShare) keys.Verif
 }
 fn apiSigningExponent(sk: *const keys.SecretKey, attrs: []const Fr) Fr {
     var e: Fr = undefined;
-    cred.signingExponent(&e, sk, attrs);
+    cred.signingExponent(&e, sk, attrs) catch unreachable;
     return e;
 }
 fn apiPsSign(sk: *const keys.SecretKey, h: g1.Affine, attrs: []const Fr) cred.Credential {
-    return cred.psSignWithSecret(sk, h, attrs);
+    return cred.psSignWithSecret(sk, h, attrs) catch unreachable;
 }
 fn apiSignPartial(sh: *const keys.SecretKeyShare, h: g1.Affine, attrs: []const Fr) cred.PartialCredential {
     return cred.signPartial(sh, h, attrs) catch unreachable;
@@ -565,7 +565,7 @@ test "STACKPROBE: no key, share, attribute or witness residue on the dead stack 
         cur_params = try params_mod.Parameters.generate(gpa, Q);
         defer cur_params.deinit(gpa);
         for (&cur_attrs, 0..) |*m, i| m.* = frFrom("coconut-attr", ci, i);
-        cur_h = cur_params.commonBase(&cur_attrs);
+        cur_h = try cur_params.commonBase(&cur_attrs);
         cur_cred = apiPsSign(&cur_keys.master_sk, cur_h, &cur_attrs);
 
         // keygen: the master key, the shares, the Shamir coefficients.

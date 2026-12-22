@@ -165,12 +165,16 @@ pub const PublicKeyPackage = struct {
 
 pub const Part1Error = error{
     OutOfMemory,
-    /// `t < 2`, `n < t`, `q == 0`, or `index` outside `1..n`.
+    /// `t < 2`, `n < t`, `q == 0`, `index` outside `1..n`, or a `(q + 1) · t`
+    /// no slice can hold.
     InvalidParameters,
 };
 
 pub const Part2Error = error{
     OutOfMemory,
+    /// The secret package is not one `part1` wrote: parameters `part1`
+    /// refuses, or vectors of another length.
+    InvalidParameters,
     /// Not exactly `n − 1` round-1 packages.
     IncorrectNumberOfPackages,
     /// A sender outside `1..n` or equal to the participant's own index.
@@ -188,6 +192,8 @@ pub const Part2Error = error{
 
 pub const Part3Error = error{
     OutOfMemory,
+    /// The secret package is not one `part2` wrote (see `Part2Error`).
+    InvalidParameters,
     /// Not exactly `n − 1` round-1 packages, or not as many round-2 shares.
     IncorrectNumberOfPackages,
     /// A sender outside `1..n` or equal to the participant's own index.
@@ -240,6 +246,14 @@ pub fn part1SeededForTest(
     return part1From(allocator, .{ .seeded_for_test = random }, out, index, n, t, q);
 }
 
+/// `(q + 1) · t`, the length of a participant's coefficient and commitment
+/// vectors; null for parameters a DKG cannot run with.
+fn polysLen(index: u64, n: u64, t: u64, q: usize) ?usize {
+    if (t < 2 or n < t or q == 0 or index == 0 or index > n) return null;
+    const comps = std.math.add(usize, q, 1) catch return null;
+    return std.math.mul(usize, comps, std.math.cast(usize, t) orelse return null) catch null;
+}
+
 fn part1From(
     allocator: Allocator,
     entropy: keys.Entropy,
@@ -249,7 +263,7 @@ fn part1From(
     t: u64,
     q: usize,
 ) Part1Error!Round1Package {
-    if (t < 2 or n < t or q == 0 or index == 0 or index > n) return error.InvalidParameters;
+    if (polysLen(index, n, t, q) == null) return error.InvalidParameters;
     return burn.run(burn.key_burn, Part1Error!Round1Package, part1Body, .{ allocator, entropy, out, index, n, t, q });
 }
 
@@ -337,12 +351,13 @@ fn sameG2(a: g2.Jacobian, b: g2.Jacobian) bool {
 /// Checks `sender`'s round-1 package for `q` attributes and threshold `t`:
 /// every commitment point in G2, every constant term and proof commitment
 /// not the identity, and `R_c == [μ_c] g2 − [c_c] φ_c0` for every
-/// component. Public data only. Shapes must already match (`part2` checks
-/// them first).
+/// component. Public data only. False for a package of another shape, a
+/// sender 0, `t < 2` or `q == 0`.
 pub fn verifyProofOfKnowledge(sender: u64, package: Round1Package, t: u64, q: usize) bool {
+    const len = polysLen(sender, std.math.maxInt(u64), t, q) orelse return false;
     const tc: usize = @intCast(t);
     const comps = q + 1;
-    if (package.commitment.len != comps * tc or package.pok_r.len != comps or package.pok_mu.len != comps) return false;
+    if (package.commitment.len != len or package.pok_r.len != comps or package.pok_mu.len != comps) return false;
     for (package.commitment) |phi| if (!inG2(phi)) return false;
     const g2base = g2.Jacobian.fromAffine(g2.Affine.generator);
     for (0..comps) |c| {
@@ -373,13 +388,14 @@ pub fn part2(
     round1_packages: []const Round1Received,
     culprit: ?*u64,
 ) Part2Error![]Round2Package {
+    const len = polysLen(secret.index, secret.n, secret.t, secret.q) orelse return error.InvalidParameters;
+    if (secret.coefficients.len != len or secret.commitment.len != len) return error.InvalidParameters;
     if (round1_packages.len != secret.n - 1) return error.IncorrectNumberOfPackages;
     try checkSenders(Round1Received, round1_packages, secret.index, secret.n);
-    const tc: usize = @intCast(secret.t);
     const comps = secret.q + 1;
     for (round1_packages) |p| {
         const pk = p.package;
-        if (pk.commitment.len != comps * tc or pk.pok_r.len != comps or pk.pok_mu.len != comps)
+        if (pk.commitment.len != len or pk.pok_r.len != comps or pk.pok_mu.len != comps)
             return error.IncorrectNumberOfCommitments;
     }
     for (round1_packages) |p| {
@@ -456,6 +472,8 @@ pub fn part3(
     round2_packages: []const Round2Received,
     culprit: ?*u64,
 ) Part3Error!PublicKeyPackage {
+    const len = polysLen(secret.index, secret.n, secret.t, secret.q) orelse return error.InvalidParameters;
+    if (secret.own_values.len != secret.q + 1 or secret.commitment.len != len) return error.InvalidParameters;
     if (round1_packages.len != secret.n - 1) return error.IncorrectNumberOfPackages;
     try checkSenders(Round1Received, round1_packages, secret.index, secret.n);
     try checkSenders(Round2Received, round2_packages, secret.index, secret.n);
@@ -464,7 +482,7 @@ pub fn part3(
     const comps = secret.q + 1;
     for (round1_packages) |p| {
         const r2 = findRound2(round2_packages, p.sender) orelse return error.IncorrectPackage;
-        if (p.package.commitment.len != comps * tc or r2.values.len != comps) return error.IncorrectNumberOfCommitments;
+        if (p.package.commitment.len != len or r2.values.len != comps) return error.IncorrectNumberOfCommitments;
     }
     // Feldman check of every received share, public commitments against the
     // (secret) received values: [f] g2 == Σ_k [i^k] φ_k.
@@ -479,7 +497,7 @@ pub fn part3(
     }
 
     // Σ_ℓ φ_ℓck, coefficient by coefficient (public data).
-    const group = try allocator.alloc(g2.Jacobian, comps * tc);
+    const group = try allocator.alloc(g2.Jacobian, len);
     defer allocator.free(group);
     for (group, secret.commitment) |*g, phi| g.* = g2.Jacobian.fromAffine(phi);
     for (round1_packages) |p| {
@@ -725,7 +743,7 @@ test "dkg: t-of-n issue and verify with the DKG output (property, several shapes
         const attrs = try allocator.alloc(Fr, sh.q);
         defer allocator.free(attrs);
         for (attrs, 0..) |*m, i| m.* = frOf(1000 + i);
-        const h = p.commonBase(attrs);
+        const h = try p.commonBase(attrs);
         const partials = try allocator.alloc(credential.PartialCredential, run.shares.len);
         defer allocator.free(partials);
         for (partials, run.shares) |*pc, *share| pc.* = try credential.signPartial(share, h, attrs);
@@ -1089,4 +1107,51 @@ test "mutation 2026-11-28: part3 refuses constant terms that cancel (InvalidComm
     run.r1[2].pok_mu[0] = k.add(a3.mul(challenge(3, 0, phi, r)));
     try run.round2(allocator);
     try testing.expectError(error.InvalidCommitment, run.round3(allocator));
+}
+
+test "sweep: DKG parameters and secret packages no part wrote are refused, not indexed" {
+    const allocator = testing.allocator;
+    var run = try Run.round1(allocator, 0x5EE4, 3, 2, 1);
+    defer run.deinit(allocator);
+    try run.round2(allocator);
+    const rec1 = try run.received1(allocator, 1);
+    defer allocator.free(rec1);
+    const rec2 = try run.received2(allocator, 1);
+    defer allocator.free(rec2);
+
+    var prng = std.Random.DefaultPrng.init(1);
+    var s1: Round1SecretPackage = undefined;
+    const huge = std.math.maxInt(usize);
+    try testing.expectError(error.InvalidParameters, part1SeededForTest(allocator, prng.random(), &s1, 1, 3, 2, huge));
+    try testing.expectError(error.InvalidParameters, part1SeededForTest(allocator, prng.random(), &s1, 1, huge, huge, 1));
+
+    // `t = 0` with an empty commitment has the "right" length.
+    var empty = run.r1[0];
+    empty.commitment = empty.commitment[0..0];
+    try testing.expect(!verifyProofOfKnowledge(1, empty, 0, 1));
+    try testing.expect(!verifyProofOfKnowledge(1, run.r1[0], 2, huge));
+    try testing.expect(verifyProofOfKnowledge(1, run.r1[0], 2, 1)); // control
+
+    var s2: Round2SecretPackage = undefined;
+    for (0..4) |case| {
+        var bad = run.s1[0];
+        switch (case) {
+            0 => bad.n = 0,
+            1 => bad.t = huge,
+            2 => bad.coefficients = bad.coefficients[0..3],
+            else => bad.commitment = bad.commitment[0..3],
+        }
+        try testing.expectError(error.InvalidParameters, part2(allocator, &s2, &bad, rec1, null));
+    }
+    var share: SecretKeyShare = undefined;
+    for (0..4) |case| {
+        var bad = run.s2[0];
+        switch (case) {
+            0 => bad.n = 0,
+            1 => bad.q = huge,
+            2 => bad.own_values = bad.own_values[0..1],
+            else => bad.commitment = bad.commitment[0..3],
+        }
+        try testing.expectError(error.InvalidParameters, part3(allocator, &share, &bad, rec1, rec2, null));
+    }
 }
