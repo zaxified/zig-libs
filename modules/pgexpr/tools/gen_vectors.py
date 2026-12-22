@@ -24,21 +24,29 @@ COLUMNS = [
     ("p", "numeric(12,2)"), ("q", "numeric(12,3)"), ("n", "numeric"), ("t", "text"), ("v", "character varying(20)"),
     ("d", "date"), ("e", "date"), ("o", "timestamp with time zone"),
     ("w", "timestamp without time zone"), ("m", "time without time zone"), ("k", "interval"), ("jb", "jsonb"), ("js", "json"),
+    ("ia", "integer[]"), ("la", "bigint[]"), ("na", "numeric(8,2)[]"), ("ta", "text[]"), ("va", "character varying(9)[]"), ("da", "date[]"),
+    ("za", "timestamp with time zone[]"), ("ja", "jsonb[]"),
 ]
 # The session's time zone: summer time and history before 1970 both matter.
 ZONE = os.environ.get("PGEXPR_ZONE", "Europe/Prague")
 ROWS = [
     ["t", "f", "3", "7", "-2", "9000000000", "19.90", "2.500", "0.335", "abc", "a_b%", "2026-01-31", "2026-02-28", "2026-01-01 10:00:00+00",
-     "2026-03-29 02:30:00", "10:30:00", "1 day 02:00:00", '{"a": 1, "b": [1, 2, "x"], "c": {"d": null}}', '{"a":1, "a":2, "b" : [1,  2]}'],
-    [None] * 19,
+     "2026-03-29 02:30:00", "10:30:00", "1 day 02:00:00", '{"a": 1, "b": [1, 2, "x"], "c": {"d": null}}', '{"a":1, "a":2, "b" : [1,  2]}',
+     "{1,2,3}", "{9000000000,1}", "{19.90,2.5}", "{a,b,abc}", "{a_b%,x}", "{2026-01-31}", '{"2026-01-01 10:00:00+00",NULL}', r'{"{\"a\": 1}",5}'],
+    [None] * 27,
     ["f", None, "-32768", "-2147483648", "-1", "-9223372036854775808", "-0.01", "0.000", "123456789012345678901234567890.5", "", None, "2024-02-29", None,
-     "1900-01-01 00:00:00", "0044-03-15 12:00:00 BC", "24:00:00", "-1 mons +3 days -04:00:00", '[1, "a", null, true, {"a": 2}]', r'[1, "x\u00e9"]'],
+     "1900-01-01 00:00:00", "0044-03-15 12:00:00 BC", "24:00:00", "-1 mons +3 days -04:00:00", '[1, "a", null, true, {"a": 2}]', r'[1, "x\u00e9"]',
+     "{}", "{NULL}", "{}", '{"",NULL,"NULL"}', "{NULL,ABC}", "{2024-02-29,NULL}", "{}", "{null,NULL}"],
     [None, "t", "0", "0", "5", "1", "9999999999.99", "0.001", "-7.25", " příliš žluťoučký ", "kůň", "0001-01-01", "9999-12-31", "2026-10-25 02:30:00",
-     "2024-02-29 23:59:59.999999", "00:00:00", "1 year 2 mons", '"abc"', r'"\u0041"'],
+     "2024-02-29 23:59:59.999999", "00:00:00", "1 year 2 mons", '"abc"', r'"\u0041"',
+     "{{1,2},{3,4}}", "[0:1]={0,1}", "{NULL,0}", r'{" příliš žluťoučký ","a\"b","c\\d"}', "{{kůň},{x}}", "[2:3]={0001-01-01,9999-12-31}",
+     '{"2026-10-25 02:30:00+01","2026-10-25 02:30:00+02"}', r'{"\"abc\"","[1, 2]"}'],
     ["t", "t", "32767", "2147483647", "1", "9223372036854775807", "100.00", "33.333", "0.00000000000000000001", "a\\b", "ABC", "2025-12-29", "2025-12-29",
-     "2026-03-29 02:30:00", "1970-01-01 00:00:00", "23:59:59.5", "00:00:00.000001", "1.50", " 12.0 "],
+     "2026-03-29 02:30:00", "1970-01-01 00:00:00", "23:59:59.5", "00:00:00.000001", "1.50", " 12.0 ",
+     "[-1:1]={2147483647,NULL,1}", "{{{1},{2}},{{3},{4}}}", "{100,33.33,100}", '{"a b","{x}","a,b"}', '{ABC,"null"}', "{2025-12-29}", "{1970-01-01}", '{"1.50"}'],
     ["f", "f", None, "12", "0", None, "0.50", "-1.005", "10000", "aXbXc", "x", "1970-01-01", "2000-12-31", "2026-06-15 12:00:00-04",
-     "294276-12-31 23:59:59", "12:00:00", "36:00:00", "{}", "null"],
+     "294276-12-31 23:59:59", "12:00:00", "36:00:00", "{}", "null",
+     "{12,12,0}", "{NULL,NULL}", None, "{aXbXc}", '{x,""}', "{}", '{"294276-12-31 23:59:59+00","4714-11-24 00:00:00+00 BC"}', "{}"],
 ]
 INTS = ["0", "1", "2", "3", "7", "10", "100", "32768", "2147483647", "2147483648", "9223372036854775807"]
 NUMS = ["0.5", "1.0", "2.50", "0.335", ".1", "3.", "1e3", "1.5e-3", "12345678901234567890", "0.00", "99.995"]
@@ -1352,7 +1360,558 @@ jb || t
 js || t
 jb::text || 'x'
 """.split("\n") if x]
-EDGES = EDGES + JSON_EDGES
+# Arrays: the literal's syntax, the operators, ANY and ALL, the functions, the casts.
+ARRAY_EDGES = [x for x in r"""
+ARRAY[1,2,3]
+ARRAY[1,2.5,3]
+ARRAY[i,l]
+ARRAY[s]
+ARRAY[i,NULL]
+ARRAY['a','b c',NULL,'null','','a"b','a\b','{','a,b','}']
+ARRAY[E'\t x']
+ARRAY[NULL]
+ARRAY[b,c]
+ARRAY[p,q,n]
+ARRAY[t,'x']
+ARRAY[d,e]
+ARRAY[d,w]
+ARRAY[o]
+ARRAY[m]
+ARRAY[k,'1 day']
+ARRAY[jb]
+ARRAY[]
+ARRAY[]::int[]
+ARRAY[]::varchar[]
+(ARRAY[])::text[]
+CAST(ARRAY[] AS date[])
+ARRAY[1,'a']
+ARRAY[1,'2']
+ARRAY[1,'a']::text[]
+(ARRAY[1,'a'])::text[]
+((ARRAY[1,'a']))::text[]
+CAST(ARRAY[1,'a'] AS text[])
+ARRAY[1,true]
+ARRAY[1,true]::text[]
+ARRAY[1,true]::int[]
+ARRAY[t,i]::text[]
+ARRAY[t,i]::varchar(2)[]
+ARRAY['1','2']::int[]
+ARRAY['1','x']::int[]
+ARRAY[1.5,2.5,-0.5]::int[]
+ARRAY[1,2]::bool[]
+ARRAY[1,0]::int[]::bool[]
+ARRAY[b]::int[]
+ARRAY[1.234]::numeric(5,1)[]
+ARRAY['2026-01-01']::date[]
+ARRAY[d]::timestamp[]
+ARRAY[i]::int8[]::text[]
+ARRAY['abcdef']::varchar(3)[]
+ARRAY[ARRAY[1]] = 1
+ARRAY[1,2][1]
+ARRAY[time '10:00', interval '1 day']
+'{1,2,3}'::int[]
+'{1,2,3}'::integer[3]
+'{1,2,3}'::integer[1][]
+'{1,2,3}'::integer ARRAY
+'{1,2,3}'::integer ARRAY[3]
+'{1,2,3}'::integer ARRAY[]
+'{1,2,3}'::integer ARRAY[3][1]
+'{1,2,3}'::integer[x]
+'{1,2,3}'::integer[1.5]
+'{1,2,3}'::integer[-1]
+'{1.234,-5}'::numeric(5,1)[]
+'{1.234}'::numeric(2,1)[]
+'{12.34}'::numeric(2,1)[]
+'{abcdef,xy}'::varchar(3)[]
+'{a}'::character varying[]
+int[] '{1}'
+'{10:00}'::time(0)[]
+'{1 day}'::interval[]
+'{t,f,NULL,yes}'::bool[]
+'{2026-03-29 02:30}'::timestamptz[]
+'{"2026-01-01 10:00"}'::timestamp without time zone[]
+'{"{\"b\":1, \"a\":2}",null,NULL,"null"}'::jsonb[]
+'{"{"}'::jsonb[]
+''::int[]
+'  '::int[]
+'{}'::int[]
+' { } '::int[]
+'{{}}'::int[]
+'{{},{}}'::int[]
+'{{{}}}'::int[]
+'{{1},{}}'::int[]
+'{{},{1}}'::int[]
+'{{1},{2,3}}'::int[]
+'{{1,2},{3}}'::int[]
+'{{1,2},{3,4}}'::int[]
+'{{1,2},{3,4}'::int[]
+'{{1,2},{3,4}}}'::int[]
+'{{1,2},3}'::int[]
+'{1,{2}}'::int[]
+'{1,{2,3}}'::int[]
+'{{1},2}'::int[]
+'{{1}{2}}'::int[]
+'{{1}2}'::int[]
+'{1{2}}'::int[]
+'{1,}'::int[]
+'{,1}'::int[]
+'{1,,2}'::int[]
+'{,}'::int[]
+'{1'::int[]
+'{1,'::int[]
+'{'::int[]
+'{1}x'::int[]
+'{1} '::int[]
+'1'::int[]
+'{1}{2}'::int[]
+'x{1}'::int[]
+'{ 1 , 2 }'::int[]
+'{1 2}'::int[]
+'{ a b , c }'::text[]
+'{"a" , "b" }'::text[]
+'{"a"b}'::text[]
+'{a"b"}'::text[]
+'{"a""b"}'::text[]
+'{"a" {b}}'::text[]
+'{"a\"b\\c"}'::text[]
+'{a\"b\\c}'::text[]
+'{a\ }'::text[]
+'{\ a}'::text[]
+'{\{\}\,}'::text[]
+'{\n}'::text[]
+'{"a'::text[]
+'{"a\'::text[]
+'{a\'::text[]
+'{NULL,null,Null,"NULL",nullx, NULL }'::text[]
+'{\NULL}'::text[]
+'{NU\LL}'::text[]
+'{NULL }'::text[]
+'{""}'::text[]
+'{a{b}'::text[]
+'{a}b'::text[]
+'{{a,b},{c,d}}'::text[]
+'{{{{{{1}}}}}}'::int[]
+'{{{{{{{1}}}}}}}'::int[]
+'[1:2]={1,2}'::int[]
+'[0:1]={1,2}'::int[]
+'[-5:-4]={1,2}'::int[]
+'[2]={1,2}'::int[]
+'[+1:+2]={1,2}'::int[]
+' [0:1] = {1,2}'::int[]
+'[0:1] ={1,2}'::int[]
+'[0:1]= {1,2}'::int[]
+'[0 :1]={1,2}'::int[]
+'[ 0:1]={1,2}'::int[]
+'[0:1] [2:2]={{1},{2}}'::int[]
+'[0:1][2:2]={{1},{2}}'::int[]
+'[0:1][2:2]={{1,2}}'::int[]
+'[0:1]={1}'::int[]
+'[0:1]={1,2,3}'::int[]
+'[0:1]={{1},{2}}'::int[]
+'[0:1][0:0]={1,2}'::int[]
+'[1:0]={}'::int[]
+'[1:0]={1}'::int[]
+'[2:1]={}'::int[]
+'[1:1]={}'::int[]
+'[0:0]={}'::int[]
+'[5:4]={}'::int[]
+'[5:3]={}'::int[]
+'[]={1}'::int[]
+'[a]={1}'::int[]
+'[1:]={1}'::int[]
+'[1'::int[]
+'[1:1'::int[]
+'[1:1]'::int[]
+'[1:1]{1}'::int[]
+'[-]={1}'::int[]
+'[2147483647:2147483647]={1}'::int[]
+'[2147483646:2147483646]={1}'::int[]
+'[2147483648]={1}'::int[]
+'[-2147483648:-2147483648]={1}'::int[]
+'[-2147483648:0]={1}'::int[]
+'[1:1][1:1][1:1][1:1][1:1][1:1]={{{{{{1}}}}}}'::int[]
+'[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={1}'::int[]
+'[1:2]={1,x}'::int[]
+'{99999999999}'::int[]
+'{40000}'::int2[]
+'{ž,"ů "}'::text[]
+ia
+la
+na
+ta
+va
+da
+za
+ja
+ia::text
+ta::text
+za::text
+va::varchar(4)
+na::text
+ia::int8[]
+ia::numeric(5,1)[]
+ia::text[]
+ia::bool[]
+la::int[]
+la::text[]
+na::int[]
+ta::int[]
+ta::varchar(1)[]
+va::text[]
+da::timestamp[]
+da::timestamptz[]
+za::date[]
+za::timestamp[]
+ja::text[]
+ia::int
+i::int[]
+t::int[]
+t::text[]
+ia::date[]
+da::int[]
+'{1,2}'::text::int[]
+('{1,2' || '}')::int[]
+('{2026-01-01 10:00' || '}')::timestamptz[]
+ia[1]
+ia[0]
+ia[-1]
+ia[i]
+ia[l]
+ia[1.6]
+ia['1']
+ia['x']
+ia[t]
+ia[b]
+ia[NULL]
+ia[1][2]
+ia[2][1]
+la[1][2][1]
+la[1][NULL][1]
+ia[l][1]
+ia[1][1][1][1][1][1][1]
+ia[]
+ta[3]
+va[2]
+za[1]
+ja[1]
+ja[1] -> 'a'
+na[1] + 1
+-ia[1]
+ia[1]::text
+i[1]
+t[1]
+('{1,2}')[1]
+('{5,6}'::int[])[2]
+(ARRAY[5,6])[2]
+(ia)[1]
+(ia::text[])[1]
+((ia))[i / (j - j)]
+(NULL::int[])[1 / (i - i)]
+('[0:1]={7,8}'::int[])[0]
+('{{1,2},{3,4}}'::int[])[1]
+('{{1,2},{3,4}}'::int[])[2][1]
+('{{1,2},{3,4}}'::int[])[3][1]
+('{{1,2},{3,4}}'::int[])[1][0]
+ia = ia
+ia = '{1,2,3}'
+'{1,2,3}' = ia
+ia = ARRAY[1,2,3]
+ia = la
+ia = na
+ta = '{a,b,abc}'
+ta = va
+ta = va::text[]
+va = va
+va = '{x}'
+va = ARRAY['x']
+ia = 1
+ia = t
+ia <> '{}'
+ia < '{1,2,4}'
+ia < '{1,2}'
+ia >= '{1,2,3}'
+ia > NULL
+ia < la
+da < '{2026-02-01}'
+za <= '{2026-01-01}'
+ja = ja
+ta < ta
+'{1,2}'::int[] < '{1,NULL}'
+'{NULL}'::int[] > '{5}'
+'{NULL}'::int[] = '{NULL}'
+'{NULL,1}'::int[] < '{NULL,2}'
+'{1,2}'::int[] = '[0:1]={1,2}'
+'{1,2}'::int[] < '[0:1]={1,2}'
+'{1,2}'::int[] > '[0:1]={1,2}'
+'{{1,2}}'::int[] > '{1,2}'
+'{{1,2}}'::int[] < '{{1},{2}}'
+'{{1,2}}'::int[] = '{1,2}'
+'{{1},{2}}'::int[] <> '{{1,2}}'
+'{}'::int[] < '{NULL}'
+'{}'::int[] = '{}'
+'{1}'::int[] < '{0,0}'
+'{1.0}'::numeric[] = '{1.00}'
+'{1 mon}'::interval[] = '{30 days}'
+'{"[1,2]"}'::jsonb[] = '{"[1, 2]"}'
+'{1}'::jsonb[] < '{2}'
+'{f}'::bool[] < '{t}'
+ia IS DISTINCT FROM NULL
+ia IS NOT DISTINCT FROM '{}'
+ia IS NULL
+ta IS NOT NULL
+(ia::text)::int[] IS NULL
+ARRAY[NULL] IS NULL
+ia BETWEEN '{1}' AND '{5}'
+ia IN ('{1,2,3}', '{}')
+ia NOT IN ('{1,2,3}', NULL)
+CASE ia WHEN '{}' THEN 1 WHEN '{1,2,3}' THEN 2 END
+nullif(ia, '{}')
+nullif(ia, la)
+nullif(ta, va)
+coalesce(ia, '{0}')
+coalesce(ia, 1)
+CASE WHEN b THEN ia ELSE '{9}' END
+greatest(ia, '{5}', '{1,2}')
+least(ia, '{5}')
+greatest(ta, ta)
+ia @> '{1}'
+ia @> '{1,1,1}'
+ia @> '{}'
+ia @> '{NULL}'
+ia @> '{4,1}'
+ia @> ARRAY[2]
+ia @> ARRAY[i]
+ia @> la
+ia @> 1
+ia <@ '{1,2,3,4}'
+'{1}' <@ ia
+'{1}' @> ia
+ia && '{3,9}'
+ia && '{}'
+ia && '{NULL}'
+ia && NULL
+ia @> NULL
+ta && '{b}'
+ta @> va
+va @> '{x}'
+va && va
+va <@ ARRAY['x']
+ta @> ARRAY[lower(t)]
+ta @> ARRAY[t]::text[]
+va @> ARRAY[t]::varchar[]
+'{1}' && '{1}'
+1 && 2
+t && '{a}'
+jb && jb
+ja @> ja
+ja && '{5}'
+na @> '{2.50}'
+za @> '{2026-01-01 11:00+01}'
+da && '{2024-02-29}'
+'{NULL}'::int[] && '{NULL}'
+'{NULL}'::int[] @> '{NULL}'
+'{}'::int[] && '{}'
+'{}'::int[] @> '{}'
+'{1,1}'::int[] <@ '{{1}}'
+i = ANY (ia)
+i <> ALL (ia)
+i > ANY (ia)
+i < ALL (ia)
+s = ANY (ia)
+l = ANY (ia)
+p = ANY (ia)
+i = ANY (la)
+i = ANY (na)
+p = ANY (na)
+i = ANY (ta)
+t = ANY (ta)
+t = ANY (va)
+v = ANY (ta)
+v = ANY (va)
+t <> ALL (ta)
+t < ANY (ta)
+d = ANY (da)
+d >= ANY (za)
+w < ANY (za)
+o = ANY (za)
+o = ANY (da)
+o > ALL (da)
+jb = ANY (ja)
+js = ANY ('{1}')
+m = ANY ('{10:30}')
+k = ANY ('{36:00:00}')
+m = ANY (ARRAY[k])
+b = ANY ('{t}')
+i = ANY ('{7,12}')
+i = ANY ('{7,x}')
+t = ANY ('{abc,"a b"}')
+'7' = ANY ('{7}')
+'7' = ANY (ia)
+NULL = ANY (ia)
+i = ANY (NULL)
+i = ANY (NULL::int[])
+i = ALL (NULL)
+i = ANY ('{}')
+i = ALL ('{}')
+i = ANY (ARRAY[]::int[])
+NULL::int = ANY ('{}')
+NULL::int = ALL ('{}')
+NULL::int = ANY ('{1}')
+i = ANY ('{NULL}')
+i <> ALL ('{NULL,7}')
+i <> ALL ('{NULL,1}')
+i = ANY ('{{7,1},{2,3}}')
+i = ANY (i)
+i = ANY (t)
+ia = ANY ('{1}')
+ia = ANY (ARRAY['{1}'])
+i = ANY (ia::int8[])
+i = ANY (CASE WHEN b THEN ia ELSE '{12}' END)
+i = ANY (ARRAY[1,'a'])::text
+t = ANY ((ARRAY['abc'::character varying, 'x'::character varying])::text[])
+t = ANY (ARRAY[('abc'::character varying)::text, 'x'])
+i = ANY (ARRAY[7,8]::int[]::int8[])
+d = ANY ('{2026-01-31,2024-02-29}')
+1 / 0 = ANY ('{}'::int[])
+i = SOME (ia)
+cardinality(ia)
+cardinality(la)
+cardinality(ta)
+cardinality('{1}')
+cardinality(i)
+cardinality()
+cardinality(ia, 1)
+cardinality(ARRAY[1,2])
+cardinality(NULL)
+array_length(ia, 1)
+array_length(ia, 2)
+array_length(ia, 0)
+array_length(ia, -1)
+array_length(ia, NULL)
+array_length(ia, '1')
+array_length(ia, 1.0)
+array_length(ia, l)
+array_length(la, 3)
+array_length(ia)
+array_length('{1}', 1)
+array_length(t, 1)
+array_lower(ia, 1)
+array_lower(la, 1)
+array_lower(la, 2)
+array_upper(ia, 1)
+array_upper(la, 1)
+array_upper(ia, 3)
+array_upper(da, 1)
+array_lower(ia, 0)
+array_ndims(ia)
+array_ndims(la)
+array_dims(ia)
+array_dims(la)
+array_dims(da)
+array_dims(i)
+array_position(ia, 2)
+array_position(ia, i)
+array_position(ia, NULL)
+array_position(la, 1)
+array_position(la, NULL)
+array_position(la, NULL, 2)
+array_position(ia, 12, 2)
+array_position(ia, 12, 3)
+array_position(ia, 12, NULL)
+array_position(ia, NULL, NULL)
+array_position(la, NULL, NULL)
+array_position(ia, 1, -5)
+array_position(ia, 1, l)
+array_position(ia, 2.0)
+array_position(ia, 2.5)
+array_position(ia, l)
+array_position(ta, 'b')
+array_position(ta, t)
+array_position(ta, 1)
+array_position(va, 'x')
+array_position(va, v)
+array_position('{1,2}', 2)
+array_position('{a,b}', 'b')
+array_position('{a,b}', t)
+array_position('{1,x}', 2)
+array_position(da, '2026-01-31')
+array_position(da, w)
+array_position(da, o)
+array_position(da, i)
+array_position(za, d)
+array_position(ja, '5')
+array_position(ja, 5)
+array_position(ia, ia)
+array_position(ia)
+array_position('[5:7]={a,b,c}'::text[], 'b')
+array_position('[5:7]={a,b,c}'::text[], 'b', 7)
+array_position('[5:7]={a,b,c}'::text[], 'b', 6)
+array_position('{{1}}'::int[], 1)
+array_position('{}'::int[], 1, NULL)
+array_position('[2147483646:2147483646]={1}'::int[], 1)
+array_to_string(ia, ',')
+array_to_string(ia, ', ', '*')
+array_to_string(ia, '')
+array_to_string(ia, NULL)
+array_to_string(ia, NULL, 'x')
+array_to_string(ia, ',', NULL)
+array_to_string(la, '|', '')
+array_to_string(ta, ',', 'NULL')
+array_to_string(va, t)
+array_to_string(za, ';')
+array_to_string(ja, ' ')
+array_to_string(ARRAY[b, c], ',', '?')
+array_to_string(NULL::int[], ',', 'x')
+array_to_string('{NULL,NULL}'::int[], ',')
+array_to_string('{NULL,1,NULL,2}'::int[], ',')
+array_to_string('{1}', ',')
+array_to_string(NULL, ',')
+array_to_string(ia)
+array_to_string(ia, 1)
+array_to_string(i, ',')
+jb #> ta
+jb #>> va
+jb #> ia
+jb #> ARRAY['b', i::text]
+jb #> '{{b,0},{1,2}}'
+jb #> '[0:1]={b,0}'
+jb #>> '{b,\0}'
+jb ?| ta
+jb ?& va
+jb ?| '{{a,b}}'
+jb ?& ARRAY[NULL]::text[]
+jb ?& '{NULL}'
+jb ?| ia
+jb ?| 'x'
+jb ?| ARRAY[t, 'a']
+js #> ta
+js #>> ARRAY['b','1']
+jb #> NULL::text[]
+jb #> ARRAY[]::text[]
+concat(ia, '-', ta)
+concat_ws('/', za, da)
+num_nulls(ia, ta, la)
+ia + 1
+-ia
+ia LIKE '1'
+ia AND b
+NOT ia
+length(ia)
+lower(ta)
+ia IS TRUE
+ia IS JSON
+abs(ia)
+a : b
+ia[1
+ia[1)
+date '2026-01-01'[1]
+array_dims('{{1,2},{3,4}}'::int[])
+array_dims('[-1:0][3:4]={{1,2},{3,4}}'::int[])
+('[-1:0][3:4]={{1,2},{3,4}}'::int[])[0][3]
+array_upper('[-1:0][3:4]={{1,2},{3,4}}'::int[], 2)
+array_lower('[-1:0][3:4]={{1,2},{3,4}}'::int[], 1)
+""".split("\n") if x]
+EDGES = EDGES + JSON_EDGES + ARRAY_EDGES
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
           "century", "decade", "millennium", "julian"]
 # only a timestamptz has these
@@ -1383,7 +1942,7 @@ RE_WORDS = [r"\m", r"\M", r"\y", r"\Y", "[[:<:]]", "[[:>:]]"]
 RE_ASCII = ["i::text", "p::text", "d::text", "s::text", "q::text", "'abc 12_x'", "'A-b c.D'", "'x_9 Y'"]
 RE_FLAGS = ["", "i", "c", "ic", "q", "s", "t"]
 SIM_ATOMS = ["a", "b", "c", "X", "%", "%", "_", "[abc]", "[^a]", "[a-c]", r"\%", r"\_", ".", "ů", "(a|X)", "(b|%)", "ž"]
-SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval", "json": "jsonb"}
+SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval", "json": "jsonb", "arr": "int[]", "tarr": "text[]"}
 
 # Pieces of random JSON texts: keys that repeat (also through an escape), strings with
 # escapes, big and exponent numbers. No escape that de-escapes to a line break or a
@@ -1413,6 +1972,11 @@ def plain(s):
 
 def unfolded(s):
     return MARK.sub(lambda m: f"(select {m[1]}{'::' + m[2] if m[2] else ''})", s)
+
+
+# Array literals the server reads, unmarked: where one stands no error can hide.
+INT_ARRAYS = ["'{1,2,3}'", "'{}'", "'{NULL,7}'", "'{{1,2},{7,12}}'", "'[0:2]={0,1,2}'", "'{2147483647,-1}'", "'{12}'", "'{5,NULL,5,1}'"]
+TEXT_ARRAYS = ["'{a,b}'", "'{}'", "'{abc,NULL,\"NULL\"}'", "'{\"a b\",\"\",x}'", "'{{a},{abc}}'", "'[3:4]={ABC,abc}'", r"""'{"a\\b","\"q\"",kůň}'"""]
 
 
 class Gen:
@@ -1500,6 +2064,8 @@ class Gen:
             lambda: f"width_bucket({self.int(d - 1)}, {lit(r.choice(['0', '-5', '10', '2147483647']))}, {lit(r.choice(['10', '100', '0', '-9223372036854775807']))}, {r.choice([lit('1'), lit('3'), lit('7'), 'j', lit('2147483647')])})",
             lambda: f"width_bucket({self.num(d - 1)}, {lit(r.choice(NUMS))}, {lit(r.choice(NUMS + ['100', '-1']))}, {r.choice([lit('1'), lit('4'), lit('10'), 'j'])})",
             lambda: f"{r.choice(['scale', 'min_scale'])}({self.num(d - 1)})",
+            lambda: self.array_int(d),
+            lambda: self.array_int(d),
             lambda: self.case("int", d),
         )
 
@@ -1694,6 +2260,7 @@ class Gen:
             lambda: f"initcap({self.subject(d, True)})",
             lambda: f"chr({lit(r.choice(['65', '382', '128512', '0', '-1', '55296', '1114112']))})",
             lambda: self.json_text(d),
+            lambda: self.array_text(d),
             lambda: self.case("text", d),
         )
 
@@ -1813,7 +2380,7 @@ class Gen:
         return r.choice([f"'{r.choice(ZONES)}'", f"'{r.choice(ZONES)}'", r.choice(IZONES)])
 
     def any(self, d):
-        return getattr(self, self.r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"]))(d)
+        return getattr(self, self.r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv", "arr", "tarr"]))(d)
 
     def case(self, kind, d):
         r = self.r
@@ -1836,7 +2403,7 @@ class Gen:
             return self.pick(*leaf)
         numbers = lambda: r.choice(["int", "num", "int"])
         nots = lambda: r.choice(["", "not "])
-        kind = lambda: r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv", "json"])
+        kind = lambda: r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv", "json", "arr", "tarr"])
 
         def same():
             k = kind()
@@ -1904,7 +2471,89 @@ class Gen:
             lambda: f"isfinite({self.sub(r.choice(['date', 'ts', 'tz', 'iv']), d)})",
             lambda: self.json_bool(d),
             lambda: self.json_bool(d),
+            lambda: self.array_bool(d),
+            lambda: self.array_bool(d),
             lambda: self.case("bool", d),
+        )
+
+    def arr(self, d):
+        """An integer[]."""
+        r = self.r
+        leaf = [lambda: "ia", lambda: r.choice(INT_ARRAYS) + "::int[]", lambda: "ia"]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"array[{', '.join(self.sub(r.choice(['int', 'int', 'num']), 1) for _ in range(r.randint(1, 4)))}]::int[]",
+            lambda: f"array[{', '.join(r.choice('ij') for _ in range(r.randint(1, 3)))}]",
+            lambda: f"({r.choice(['la', 'na', self.arr(d - 1)])})::{r.choice(['int[]', 'integer[]', 'numeric(12,1)[]::int[]', 'text::int[]'])}",
+            lambda: f"coalesce({self.arr(d - 1)}, {self.arr(d - 1)})",
+            lambda: f"nullif({self.arr(d - 1)}, {self.arr(d - 1)})",
+            lambda: f"{r.choice(['greatest', 'least'])}({self.arr(d - 1)}, {self.arr(d - 1)})",
+            lambda: self.case("arr", d),
+        )
+
+    def tarr(self, d):
+        """A text[]."""
+        r = self.r
+        leaf = [lambda: "ta", lambda: r.choice(TEXT_ARRAYS) + "::text[]", lambda: "va::text[]"]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"array[{', '.join(self.sub(r.choice(['text', 'text', 'int', 'bool']), 1) for _ in range(r.randint(1, 3)))}]::text[]",
+            lambda: f"({r.choice(['ia', 'la', 'na', 'da', 'za', 'ja', self.arr(d - 1)])})::text[]",
+            lambda: f"({self.tarr(d - 1)})::varchar({r.choice('123')})[]::text[]",
+            lambda: f"coalesce({self.tarr(d - 1)}, {self.tarr(d - 1)})",
+            lambda: self.case("tarr", d),
+        )
+
+    def array_int(self, d):
+        r = self.r
+        a = lambda: self.arr(d - 1)
+        any_of = lambda: r.choice([self.arr(d - 1), self.tarr(d - 1), "la", "na", "da", "za", "ja", "va"])
+        dim = lambda: r.choice([lit("1"), lit("2"), lit("3"), lit("0"), "j", "s"])
+        return self.pick(
+            lambda: f"({a()})[{r.choice([self.int(d - 1), lit('1'), lit('2'), self.num(0)])}]",
+            lambda: f"ia[{self.int(d - 1)}]",
+            lambda: f"({a()})[{r.choice([lit('1'), lit('2'), 'j'])}][{r.choice([lit('1'), lit('2'), 'i'])}]",
+            lambda: f"la[{r.choice([lit('1'), lit('0'), 'j'])}]",
+            lambda: f"cardinality({any_of()})",
+            lambda: f"array_ndims({any_of()})",
+            lambda: f"{r.choice(['array_length', 'array_lower', 'array_upper'])}({any_of()}, {dim()})",
+            lambda: f"array_position({a()}, {self.sub(r.choice(['int', 'num']), d)}{r.choice(['', '', ', ' + self.int(0)])})",
+            lambda: f"array_position({r.choice(['va', self.tarr(d - 1)])}, {self.text(d - 1)}{r.choice(['', ', ' + lit('2')])})",
+            lambda: f"array_position({r.choice(['da', 'za'])}, {self.sub(r.choice(['date', 'ts', 'tz']), d)})",
+        )
+
+    def array_text(self, d):
+        r = self.r
+        any_of = lambda: r.choice([self.arr(d - 1), self.tarr(d - 1), "la", "na", "da", "za", "ja", "va"])
+        return self.pick(
+            lambda: f"({self.tarr(d - 1)})[{r.choice([lit('1'), lit('2'), lit('3'), 'i', 'j'])}]",
+            lambda: f"{r.choice(['ta', 'va'])}[{r.choice([lit('1'), lit('2'), 'j'])}]",
+            lambda: f"array_dims({any_of()})",
+            lambda: f"array_to_string({any_of()}, {lit(r.choice(TEXTS), 'text')}{r.choice(['', ', ' + lit(r.choice(TEXTS), 'text'), ', v'])})",
+            lambda: f"({any_of()})::{r.choice(['text', 'text', 'varchar(5)'])}",
+        )
+
+    def array_bool(self, d):
+        r = self.r
+        within = lambda: r.choice(["@>", "<@", "&&"])
+        order = lambda: r.choice(["=", "<>", "<", "<=", ">", ">="])
+        some = lambda: r.choice(["any", "all", "some"])
+        return self.pick(
+            lambda: f"{self.sub('arr', d)} {within()} {r.choice([self.sub('arr', d), r.choice(INT_ARRAYS)])}",
+            lambda: f"{self.sub('tarr', d)} {within()} {r.choice([self.sub('tarr', d), r.choice(TEXT_ARRAYS)])}",
+            lambda: f"{r.choice(TEXT_ARRAYS)} {within()} {r.choice(['ta', 'va'])}",
+            lambda: f"{self.sub('arr', d)} {order()} {r.choice([self.sub('arr', d), r.choice(INT_ARRAYS)])}",
+            lambda: f"{r.choice(['na', 'da', 'za'])} {order()} {r.choice(['na', 'da', 'za'])}",
+            lambda: f"{self.sub(r.choice(['int', 'num']), d)} {order()} {some()} ({r.choice([self.arr(d - 1), 'ia', 'la', 'na', r.choice(INT_ARRAYS) + '::int[]'])})",
+            lambda: f"{self.sub('text', d)} {r.choice(['=', '<>'])} {some()} ({r.choice([self.tarr(d - 1), 'ta', 'va', r.choice(TEXT_ARRAYS)])})",
+            lambda: f"{self.sub(r.choice(['date', 'ts', 'tz']), d)} {order()} {some()} ({r.choice(['da', 'za'])})",
+            lambda: f"{self.sub('json', d)} {r.choice(['=', '<>'])} {some()} (ja)",
+            lambda: f"{self.sub('json', d)} {r.choice(['?|', '?&'])} {self.sub('tarr', d)}",
+            lambda: f"{self.sub('json', d)} #> {self.sub('tarr', d)} is null",
         )
 
     def jtext(self, d):
@@ -2029,7 +2678,7 @@ class Gen:
         """Types put together at random: mostly errors, which must be ours too."""
         op = self.r.choice(["+", "-", "*", "/", "%", "=", "<", "||", "and", "or", "is distinct from", "like"])
         # an interval multiplied is not computed here
-        kinds = ["int", "num", "text", "bool", "date"] if op in "*/%" else ["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"]
+        kinds = ["int", "num", "text", "bool", "date"] if op in "*/%" else ["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv", "arr"]
         return f"{self.sub(self.r.choice(kinds), 1)} {op} {getattr(self, self.r.choice(kinds))(0)}"
 
 
@@ -2069,10 +2718,10 @@ def main():
     # an edge that names no column is the same on every row: one row answers it
     const = [not colname.search(re.sub(r"'(?:[^']|'')*'", "''", e)) for e, _, _ in exprs]
     for k in range(a.count):
-        if k % 13 == 12:
+        if k % 26 == 12:
             e, boolean = g.wrong(), False
         else:
-            kind = ["bool", "num", "bool", "int", "text", "bool", "date", "ts", "bool", "tz", "time", "json", "iv"][k % 13]
+            kind = ["bool", "num", "bool", "int", "text", "bool", "date", "ts", "bool", "tz", "time", "json", ["arr", "tarr"][k // 26 % 2]][k % 13]
             e, boolean = getattr(g, kind)(g.r.randint(1, 3)), kind == "bool"
         if len(plain(e)) <= 300:
             exprs.append((plain(e), unfolded(e), boolean))

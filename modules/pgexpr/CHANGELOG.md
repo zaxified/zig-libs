@@ -5,6 +5,31 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NEW, BREAKING (`ast.Type`, `ast.Value`, `ast.Func`, `ast.Node.Op`):** arrays in a rule (Backlog G7).
+  A column declared `integer[]` or `_int4` (and so for `boolean`, `smallint`, `bigint`, `numeric`, `text`, `character
+  varying`, `date`, `timestamp`, `timestamptz`, `time`, `interval`, `jsonb`) was `.other` and is now `.int4_array` …
+  `.jsonb_array`; its value is `ast.Value.array` (`*const array.Array`: the elements in storage order, the length and the
+  lower bound of each dimension). An exhaustive `switch` over any of these needs the new arms; `ast.Type.elem`, `isArray`
+  and `arrayOf` tell them apart. New: `ARRAY[…]` as a value, the types `t[]`, `t[n]` and `t ARRAY`, `a[i][j]`, `op ANY/ALL`
+  of any array or literal (it took `ARRAY[…]` only), `=`, `<>`, `<` …, `@>`, `<@`, `&&`, `cardinality`, `array_length`,
+  `array_lower`, `array_upper`, `array_ndims`, `array_dims`, `array_position`, `array_to_string`, and the casts between
+  arrays and to and from a text. The new file `array.zig` ports `array_in` and `array_out`.
+  **BEHAVIOURAL:** the path of `#>`/`#>>` and the keys of `?|`/`?&` are any `text[]` now, a column too, and a literal with
+  several dimensions, bounds or a backslash outside quotes is answered as the server does (it was `Unsupported`). In the
+  tree these four functions have two arguments, the second a `text[]`; `jsonb.textArray` is gone.
+  Refused as `Unsupported`, never answered differently: see SPEC, Backlog G7. 16,385 vectors (PostgreSQL 17.12) with eight
+  array columns.
+- **2026-12-22** — **Fix (wrong answer):** a minus before a cast of a number was taken into the number before the cast:
+  `-9223372036854775808::numeric` became a `bigint` and `-2147483648::bigint` an `integer`. So
+  `-9223372036854775808::numeric / 1000000000000` divided as integers (-9223372; the server says -9223372.036854775808)
+  and `-2147483648::bigint - 1` was `OutOfRange`. The cast is computed first now, the sign after it, as on the server.
+- **2026-12-22** — **Fix (error for an answer):** `x op ANY/ALL (ARRAY[…])` keeps the elements at the type of the array and
+  only the operator widens them: `timestamp '2026-01-01' = ANY (ARRAY[date '5874897-01-01'])` is false; it was `OutOfRange`.
+  In the tree it is `Node.Op.any_array` over an `array` node, as for every other array; `any` is left to `IN`.
+- **2026-12-22** — **Fix (which error):** a `jsonb` text with a number past `numeric` followed by something that is no
+  token (`[1e99999999999 x]`) is `InvalidText` (22P02), as on the server, which reads the next token before
+  `numeric_in` sees the number; it was `OutOfRange` (or `Unsupported` for an exponent past 1000). Valid texts are
+  read as before. Found by the delta mutation of the JSON code, whose survivors became 25 further texts in the tests.
 - **2026-12-22** — **NEW, BREAKING (`ast.Func`, value type):** `jsonb` and `json` in a rule (Backlog G6). New arms:
   `ast.Type.jsonb` and `ast.Type.json` (a column declared `jsonb` or `json` was `.other` before and is now one of
   them), `ast.Value.jsonb` (a parsed `*const jsonb.Json`) and `ast.Value.json` (the text as written), and in `ast.Func`

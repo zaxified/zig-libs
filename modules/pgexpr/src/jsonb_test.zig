@@ -148,6 +148,64 @@ test "input errors are 22P02 (22P05 for \\u0000), as the server's" {
     try expectOver("\"\\ud800\"", "t::json", with(null, null, "\"\\ud800\""));
 }
 
+test "what stands between the tokens, and what ends a number, is checked: 22P02" {
+    for ([_][]const u8{ "[1;2]", "{\"a\":1;\"b\":2}", "{xa\":1}", "{\"a\"x1}", "[1.]", "[1e]", "[1e+]", "[1_]", "[1\u{e9}]", "[true_]" }) |v| {
+        errdefer std.debug.print("{s}\n", .{v});
+        try testing.expectError(error.InvalidText, run("t::jsonb", with(null, null, v)));
+        try testing.expectError(error.InvalidText, run("t::json", with(null, null, v)));
+        try expectOver("f", "t IS JSON", with(null, null, v));
+    }
+}
+
+test "a token that is none is reported before a number past numeric, as the server reads ahead" {
+    for ([_][]const u8{ "[1e99999999999x]", "[1e99999999999_]", "[1e99999999999\u{e9}]", "[1e99999999999 x]", "[1e99999999999 ;1]", "[1e99999999999 \"\\x\"]", "[1e99999999999 1.]", "1e99999999999\u{b}", "[1e99999999999true]", "[1e99999999999 true_]", "[1e99999999999 true\u{e9}]" }) |v| {
+        errdefer std.debug.print("{s}\n", .{v});
+        try testing.expectError(error.InvalidText, run("t::jsonb", with(null, null, v)));
+    }
+    // a token that may not stand there is found after the number is read
+    for ([_][]const u8{ "[1e99999999999 1]", "[1e99999999999 \"a\"]", "[1e99999999999, \"\\u0000\"]", "[1e99999999999 {]", "1e99999999999 ", "[1e99999999999", "[1e99999999999 1e2000]", "[1e99999999999 true]" }) |v| {
+        errdefer std.debug.print("{s}\n", .{v});
+        try testing.expectError(error.OutOfRange, run("t::jsonb", with(null, null, v)));
+    }
+}
+
+test "surrogates: the ends of their ranges, and nothing between a pair" {
+    try expectOver("\"\u{10000}\"", "t::jsonb", with(null, null, "\"\\ud800\\udc00\""));
+    try expectOver("\"\u{10ffff}\"", "t::jsonb", with(null, null, "\"\\udbff\\udfff\""));
+    for ([_][]const u8{ "\"\\ud800\\ud83d\\ude00\"", "\"\\ud83d\\u0041\\ude00\"", "\"\\ud83dA\\ude00\"", "\"\\ud83d\\n\\ude00\"", "\"\\udbff\"", "\"\\udbffx\"" }) |v| {
+        errdefer std.debug.print("{s}\n", .{v});
+        try testing.expectError(error.InvalidText, run("t::jsonb", with(null, null, v)));
+        // `json_in` asks only for four digits
+        try expectOver(v, "t::json", with(null, null, v));
+    }
+    // the last control character, and the first byte that is none of them
+    try testing.expectError(error.InvalidText, run("t::json", with(null, null, "\"\x1f\"")));
+    try testing.expectError(error.InvalidText, run("t::jsonb", with(null, null, "\"\x1f\"")));
+    try expectOver("\" \"", "t::jsonb", with(null, null, "\" \""));
+}
+
+test "accessors of json: the blanks around the whole value, an escaped quote on the way, a NULL step" {
+    try expectAll(&.{
+        .{ "' {\"a\":1} '::json #> '{}'", "{\"a\":1}" },
+        .{ "' [1] '::json #> '{}'", "[1]" },
+        .{ "' [1] '::json #>> '{}'", "[1]" },
+        .{ "'{\"a\":\"x\\\"}\", \"b\":2}'::json -> 'b'", "2" },
+        .{ "'{\"a\":\"x\\\\\", \"b\":2}'::json -> 'b'", "2" },
+        .{ "'{\"a\":1}'::json #> '{a,NULL}'", null },
+        .{ "'{\"a\":1}'::json #>> '{NULL}'", null },
+        // containers of two kinds contain each other never
+        .{ "'{\"b\":[1]}'::jsonb @> '{\"b\":{}}'", "f" },
+        .{ "'{\"b\":{}}'::jsonb @> '{\"b\":[]}'", "f" },
+        .{ "'[[1]]'::jsonb @> '[{}]'", "f" },
+        .{ "'[{}]'::jsonb @> '[[]]'", "f" },
+    });
+    const one: jsonb.Json = .{ .bool = true };
+    const list: jsonb.Json = .{ .array = &.{one} };
+    try testing.expectEqual(@as(?*const jsonb.Json, null), jsonb.path(&list, &.{ "0", null }));
+    try testing.expectError(error.TypeMismatch, root.compile(testing.allocator, "j ?| ARRAY[1]", &cols, null));
+    try testing.expectError(error.TypeMismatch, root.compile(testing.allocator, "j #> ARRAY[1]", &cols, null));
+}
+
 test "a number past numeric is 22003; past what the module computes, refused" {
     try testing.expectError(error.OutOfRange, run("t::jsonb", with(null, null, "1e99999999999")));
     try testing.expectError(error.Unsupported, run("t::jsonb", with(null, null, "1e1000000")));
@@ -240,6 +298,11 @@ test "#> and #>> of jsonb: a path of keys and indexes" {
         .{ "'5'::jsonb #> '{0}'", null },
         .{ "j #> '{ b , 0 }'", "1" },
         .{ "j #> '{\"b\",\"0\"}'::text[]", "1" },
+        // the dimensions and bounds of the path do not count
+        .{ "j #> '{{a}}'", "1" },
+        .{ "j #> '[1:1]={a}'", "1" },
+        .{ "j #> '{{b,0}}'", "1" },
+        .{ "j #> '[0:1]={b,0}'", "1" },
         .{ "j #> NULL", null },
     });
 }
@@ -303,6 +366,9 @@ test "?, ?| and ?&: a key of an object, a string of an array" {
         .{ "j ?| ARRAY[NULL, 'a']", "t" },
         .{ "j ?| ARRAY[t]", "f" },
         .{ "j ?& '{\"a\", \"b\"}'::text[]", "t" },
+        .{ "j ?| '{a\\b}'", "f" },
+        .{ "j ?| '{\\a}'", "t" },
+        .{ "j ?& '{{a,b}}'", "t" },
         .{ "j ?| NULL", null },
     });
 }
@@ -483,9 +549,6 @@ test "|| of jsonb, its casts to scalars and comparison of json are refused or th
         .{ "j @> t", error.TypeMismatch },
         .{ "j ?| 'a'", error.InvalidLiteral },
         .{ "j #> '{a'", error.InvalidLiteral },
-        .{ "j #> '{{a}}'", error.Unsupported },
-        .{ "j #> '[1:1]={a}'", error.Unsupported },
-        .{ "j ?| '{a\\b}'", error.Unsupported },
         .{ "jsonb_typeof(t)", error.TypeMismatch },
         .{ "json_typeof(j)", error.TypeMismatch },
         .{ "jsonb_typeof(s)", error.TypeMismatch },
@@ -515,23 +578,4 @@ test "a jsonb column: a NULL, an invalid text, its type" {
     var g = try root.compile(testing.allocator, "s #> '{a}'", &cols, null);
     defer g.deinit(testing.allocator);
     try testing.expectEqual(root.Type.json, g.type);
-}
-
-test "the text array of a path: quoted and unquoted elements, NULL, blanks" {
-    const a = testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(a);
-    defer arena.deinit();
-    const got = try jsonb.textArray(arena.allocator(), "{ a , \"b c\", NULL, \"NULL\", \"x\\\"y\", \"\" }");
-    try testing.expectEqual(@as(usize, 6), got.len);
-    try testing.expectEqualStrings("a", got[0].?);
-    try testing.expectEqualStrings("b c", got[1].?);
-    try testing.expectEqual(@as(?[]const u8, null), got[2]);
-    try testing.expectEqualStrings("NULL", got[3].?);
-    try testing.expectEqualStrings("x\"y", got[4].?);
-    try testing.expectEqualStrings("", got[5].?);
-    try testing.expectEqual(@as(usize, 0), (try jsonb.textArray(arena.allocator(), " {} ")).len);
-    for ([_][]const u8{ "", "{", "a", "{a,}", "{,a}", "{a}x", "{\"a}", "{a b}x" }) |s| {
-        errdefer std.debug.print("{s}\n", .{s});
-        try testing.expectError(error.InvalidText, jsonb.textArray(arena.allocator(), s));
-    }
 }

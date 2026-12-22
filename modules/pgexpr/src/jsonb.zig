@@ -206,12 +206,33 @@ const Parser = struct {
         // trailing letters or digits belong to the token, which is then no number
         if (p.i < p.s.len and alnum(p.s[p.i])) return error.InvalidText;
         if (!p.mode.build) return .null;
-        return .{ .number = p.number(p.a, p.s[start..p.i]) catch |e| return switch (e) {
-            error.InvalidText => error.InvalidText,
-            error.OutOfRange => error.OutOfRange,
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.Unsupported,
-        } };
+        return .{
+            .number = p.number(p.a, p.s[start..p.i]) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                // the server reads the next token before `numeric_in` sees this one
+                // (`parse_scalar`): a token that is none is the error it reports
+                try p.nextToken();
+                return switch (e) {
+                    error.InvalidText => error.InvalidText,
+                    error.OutOfRange => error.OutOfRange,
+                    else => error.Unsupported,
+                };
+            },
+        };
+    }
+
+    /// `InvalidText` when what follows is no token; whether one may stand here is
+    /// not asked. The parser is of no use afterwards.
+    fn nextToken(p: *Parser) Error!void {
+        p.ws();
+        if (p.i >= p.s.len) return;
+        switch (p.s[p.i]) {
+            '{', '}', '[', ']', ',', ':' => {},
+            else => {
+                p.mode.build = false;
+                _ = try p.value();
+            },
+        }
     }
 
     /// `json_lex_string`, `pos` at the opening quote.
@@ -782,66 +803,3 @@ const Walker = struct {
         }
     }
 };
-
-// ---- text[] literals -------------------------------------------------------------
-
-/// The elements of a one-dimensional `text[]` literal (`array_in`): `{a,"b c",NULL}`;
-/// null for `NULL`. Malformed is `InvalidText` (22P02); several dimensions, bounds and
-/// escapes outside quotes are `Unsupported`.
-pub fn textArray(a: Allocator, s: []const u8) Error![]const ?[]const u8 {
-    const space = " \t\n\r\x0b\x0c";
-    var i: usize = 0;
-    const skip = struct {
-        fn f(t: []const u8, k: *usize) void {
-            while (k.* < t.len and std.mem.findScalar(u8, space, t[k.*]) != null) k.* += 1;
-        }
-    }.f;
-    skip(s, &i);
-    if (i < s.len and s[i] == '[') return error.Unsupported;
-    if (i >= s.len or s[i] != '{') return error.InvalidText;
-    i += 1;
-    var items: std.ArrayList(?[]const u8) = .empty;
-    skip(s, &i);
-    if (i < s.len and s[i] == '}') {
-        i += 1;
-    } else while (true) {
-        skip(s, &i);
-        if (i >= s.len) return error.InvalidText;
-        if (s[i] == '{') return error.Unsupported;
-        if (s[i] == '"') {
-            i += 1;
-            var out: std.ArrayList(u8) = .empty;
-            while (true) {
-                if (i >= s.len) return error.InvalidText;
-                var c = s[i];
-                i += 1;
-                if (c == '"') break;
-                if (c == '\\') {
-                    if (i >= s.len) return error.InvalidText;
-                    c = s[i];
-                    i += 1;
-                }
-                try out.append(a, c);
-            }
-            try items.append(a, out.items);
-        } else {
-            const start = i;
-            while (i < s.len and s[i] != ',' and s[i] != '}') : (i += 1) {
-                if (s[i] == '"' or s[i] == '{') return error.InvalidText;
-                if (s[i] == '\\') return error.Unsupported;
-            }
-            const raw = std.mem.trimEnd(u8, s[start..i], space);
-            if (raw.len == 0) return error.InvalidText;
-            try items.append(a, if (std.ascii.eqlIgnoreCase(raw, "null")) null else raw);
-        }
-        skip(s, &i);
-        if (i >= s.len) return error.InvalidText;
-        const c = s[i];
-        i += 1;
-        if (c == '}') break;
-        if (c != ',') return error.InvalidText;
-    }
-    skip(s, &i);
-    if (i != s.len) return error.InvalidText;
-    return items.items;
-}

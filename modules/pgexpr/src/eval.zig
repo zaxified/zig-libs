@@ -12,6 +12,7 @@ const datetime = @import("datetime.zig");
 const format = @import("format.zig");
 const are = @import("are.zig");
 const jsonb = @import("jsonb.zig");
+const array = @import("array.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 const Value = ast.Value;
@@ -113,7 +114,7 @@ pub fn inputDt(a: Allocator, s: []const u8, t: Type, zone: ?*const datetime.Zone
             if (x.len > 0 and x[0] == 'P' and x.len != s.len) return error.Unsupported;
             return .{ .interval = datetime.interval(x) catch |e| return dtErr(e) };
         },
-        else => return inputPlain(a, s, t),
+        else => if (t.elem()) |e| return .{ .array = try array.parse(a, s, e, zone) } else return inputPlain(a, s, t),
     }
 }
 
@@ -144,6 +145,7 @@ fn inputPlain(a: Allocator, s: []const u8, t: Type) Error!Value {
             return .{ .json = s };
         },
         .timestamp, .timestamptz, .time, .interval => unreachable,
+        .bool_array, .int2_array, .int4_array, .int8_array, .numeric_array, .text_array, .varchar_array, .date_array, .timestamp_array, .timestamptz_array, .time_array, .interval_array, .jsonb_array => unreachable,
         .other => return error.Unsupported,
     }
 }
@@ -231,6 +233,7 @@ pub fn print(a: Allocator, v: Value, zone: ?*const datetime.Zone) Error!?[]const
         .interval => |i| try datetime.printInterval(a, i),
         .jsonb => |j| jsonb.print(a, j) catch |e| return jsonErr(e),
         .json => |s| s,
+        .array => |x| try array.print(a, x, zone),
     };
 }
 
@@ -279,12 +282,15 @@ const Ctx = struct {
     fn get(c: Ctx, n: *const Node) Error!Value {
         switch (n.op) {
             .constant => |v| {
-                if (v != .numeric) return v;
-                // the digits stay the tree's; copies of them must come from
-                // this call's memory, not from the arena of `compile`
-                var d = v.numeric;
-                d.coeff.allocator = c.a;
-                return .{ .numeric = d };
+                if (v == .array and v.array.elem == .numeric) {
+                    const x = try c.a.create(array.Array);
+                    x.* = v.array.*;
+                    const items = try c.a.alloc(Value, x.items.len);
+                    for (items, x.items) |*out, e| out.* = c.home(e);
+                    x.items = items;
+                    return .{ .array = x };
+                }
+                return c.home(v);
             },
             .column => |i| {
                 if (i >= c.row.values.len) return error.Unsupported;
@@ -343,6 +349,11 @@ const Ctx = struct {
                 return .{ .text = try std.mem.concat(c.a, u8, &.{ a.text, b.text }) };
             },
             .is => |x| {
+                // whether an array is null, its text says without being read
+                if (x.what == .null and x.arg.op == .column and x.arg.type.isArray()) {
+                    if (x.arg.op.column >= c.row.values.len) return error.Unsupported;
+                    return .{ .bool = (c.row.values[x.arg.op.column] == null) != x.negate };
+                }
                 const v = try c.get(x.arg);
                 const yes = switch (x.what) {
                     .null => v == .null,
@@ -359,20 +370,20 @@ const Ctx = struct {
             },
             .any => |x| {
                 const v = try c.get(x.arg);
-                var seen_null = false;
                 // the elements first: an array is computed before it is searched
                 const items = try c.a.alloc(Value, x.list.len);
                 for (items, x.list) |*out, e| out.* = try c.get(e);
-                if (x.list.len == 0) return .{ .bool = x.all };
-                if (v == .null) return .null;
-                for (items) |e| {
-                    if (e == .null) {
-                        seen_null = true;
-                        continue;
-                    }
-                    if (try c.holds(x.op, v, e) != x.all) return .{ .bool = !x.all };
-                }
-                return if (seen_null) .null else .{ .bool = x.all };
+                return c.anyOf(x.op, v, items, x.all);
+            },
+            .any_array => |x| {
+                const v = try c.get(x.arg);
+                const list = try c.get(x.array);
+                return if (list == .null) .null else c.anyOf(x.op, v, list.array.items, x.all);
+            },
+            .array => |list| {
+                const items = try c.a.alloc(Value, list.len);
+                for (items, list) |*out, e| out.* = try c.get(e);
+                return .{ .array = try array.fromItems(c.a, n.type.elem().?, items) };
             },
             .like => |x| {
                 const s = try c.get(x.arg);
@@ -402,6 +413,9 @@ const Ctx = struct {
                 .regexp_substring, .similar_substring, .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace, .regexp_replace_at => c.regexpCall(x.func, x.args, x.prog, x.similar),
                 .is_json => c.isJson(x.args[0], x.json),
                 .json_path, .json_path_text, .jsonb_exists_any, .jsonb_exists_all => c.jsonList(x.func, x.args),
+                .array_get => c.arrayGet(x.args),
+                .array_position => c.arrayPosition(x.args),
+                .array_to_string => c.arrayToString(x.args),
                 else => c.call(x.func, x.args, x.field, x.unit),
             },
             .shared => |x| {
@@ -443,13 +457,132 @@ const Ctx = struct {
             },
             // the server has no comparison of `json`; the parser refuses it
             .json => unreachable,
+            .array => |x| c.orderArrays(x, b.array),
         };
+    }
+
+    /// `array_cmp`: the elements in storage order (NULL after every value, equal to
+    /// NULL), then how many there are, the number of dimensions, their lengths, their
+    /// lower bounds.
+    fn orderArrays(c: Ctx, x: *const array.Array, y: *const array.Array) Error!std.math.Order {
+        for (x.items[0..@min(x.items.len, y.items.len)], y.items[0..@min(x.items.len, y.items.len)]) |p, q| {
+            if (p == .null and q == .null) continue;
+            if (p == .null) return .gt;
+            if (q == .null) return .lt;
+            const o = try c.order(p, q);
+            if (o != .eq) return o;
+        }
+        if (x.items.len != y.items.len) return std.math.order(x.items.len, y.items.len);
+        if (x.dims.len != y.dims.len) return std.math.order(x.dims.len, y.dims.len);
+        const o = std.mem.order(u32, x.dims, y.dims);
+        return if (o != .eq) o else std.mem.order(i32, x.lower, y.lower);
+    }
+
+    /// `array_eq`: the same dimensions and bounds, and equal elements (two NULLs are).
+    fn equalArrays(c: Ctx, x: *const array.Array, y: *const array.Array) Error!bool {
+        if (!std.mem.eql(u32, x.dims, y.dims) or !std.mem.eql(i32, x.lower, y.lower)) return false;
+        for (x.items, y.items) |p, q| {
+            if (p == .null and q == .null) continue;
+            if (p == .null or q == .null or !try c.equal(p, q)) return false;
+        }
+        return true;
+    }
+
+    /// `array_contain_compare`: whether every element of `x` (with `all`), or any,
+    /// has an equal one in `y`; a NULL has none. Dimensions do not count.
+    fn arrayWithin(c: Ctx, x: *const array.Array, y: *const array.Array, all: bool) Error!bool {
+        for (x.items) |p| {
+            const found = p != .null and for (y.items) |q| {
+                if (q != .null and try c.equal(p, q)) break true;
+            } else false;
+            if (found != all) return !all;
+        }
+        return all;
+    }
+
+    /// `a[i]…`: the subscripts of a null array are not computed.
+    fn arrayGet(c: Ctx, args: []const *const Node) Error!Value {
+        const x = try c.get(args[0]);
+        if (x == .null) return .null;
+        var at: [array.max_dims]Value = undefined;
+        for (at[0 .. args.len - 1], args[1..]) |*v, n| v.* = try c.get(n);
+        for (at[0 .. args.len - 1]) |v| if (v == .null) return .null;
+        return x.array.get(at[0 .. args.len - 1]) orelse .null;
+    }
+
+    /// `array_position(a, element [, start])`: the subscript of the first element that
+    /// is equal, or is null as `element` is.
+    fn arrayPosition(c: Ctx, args: []const *const Node) Error!Value {
+        const a = try c.get(args[0]);
+        const v = try c.get(args[1]);
+        const start: Value = if (args.len > 2) try c.get(args[2]) else .{ .int = std.math.minInt(i32) };
+        if (a == .null) return .null;
+        const x = a.array;
+        // the server's 0A000
+        if (x.dims.len > 1) return error.Unsupported;
+        if (x.items.len == 0) return .null;
+        // a null start is an error (22004), but not where the search is over before it is looked at
+        if (start == .null) return if (v == .null and !hasNull(x.items)) .null else error.Unsupported;
+        for (x.items, 0..) |e, k| {
+            const at = x.lower[0] + @as(i64, @intCast(k));
+            if (at < start.int) continue;
+            if (if (e == .null or v == .null) e == .null and v == .null else try c.equal(v, e)) return .{ .int = at };
+        }
+        return .null;
+    }
+
+    fn hasNull(items: []const Value) bool {
+        for (items) |e| if (e == .null) return true;
+        return false;
+    }
+
+    /// `array_to_string(a, delimiter [, null_string])`: the elements in storage order;
+    /// a NULL one is left out, or `null_string` when that is not null.
+    fn arrayToString(c: Ctx, args: []const *const Node) Error!Value {
+        const a = try c.get(args[0]);
+        const sep = try c.get(args[1]);
+        const missing: Value = if (args.len > 2) try c.get(args[2]) else .null;
+        if (a == .null or sep == .null) return .null;
+        var out: std.ArrayList(u8) = .empty;
+        var first = true;
+        for (a.array.items) |e| {
+            const s = try print(c.a, e, c.row.time_zone) orelse if (missing == .null) continue else missing.text;
+            if (!first) try out.appendSlice(c.a, sep.text);
+            first = false;
+            try out.appendSlice(c.a, s);
+        }
+        return .{ .text = out.items };
+    }
+
+    /// `v op ANY (items)`, or `ALL`.
+    fn anyOf(c: Ctx, op: ast.Cmp, v: Value, items: []const Value, all: bool) Error!Value {
+        if (items.len == 0) return .{ .bool = all };
+        if (v == .null) return .null;
+        var seen_null = false;
+        for (items) |e| {
+            if (e == .null) {
+                seen_null = true;
+                continue;
+            }
+            if (try c.holds(op, v, e) != all) return .{ .bool = !all };
+        }
+        return if (seen_null) .null else .{ .bool = all };
+    }
+
+    /// A constant's digits stay the tree's; copies of them must come from this
+    /// call's memory, not from the arena of `compile`.
+    fn home(c: Ctx, v: Value) Value {
+        if (v != .numeric) return v;
+        var d = v.numeric;
+        d.coeff.allocator = c.a;
+        return .{ .numeric = d };
     }
 
     /// Whether two values of one type, neither null, are equal: `jsonb`'s strings
     /// are equal by their bytes, whatever the collation.
     fn equal(c: Ctx, a: Value, b: Value) Error!bool {
         if (a == .jsonb) return (jsonb.order(c.a, a.jsonb, b.jsonb) catch |e| return jsonErr(e)) == .eq;
+        if (a == .array) return c.equalArrays(a.array, b.array);
         return try c.order(a, b) == .eq;
     }
 
@@ -541,7 +674,7 @@ const Ctx = struct {
         if (v == .null) return .null;
         // the factor of an interval: `float8` reads the number itself
         if (mod == .float8) return v;
-        if (mod == .compared) return c.castCompared(v, from, to) catch |e| switch (e) {
+        if (mod == .compared and v != .array) return c.castCompared(v, from, to) catch |e| switch (e) {
             error.OutOfRange => switch (to) {
                 // past either end of the range: below or above every timestamp
                 .timestamp => .{ .timestamp = datetime.beyond(v) },
@@ -549,6 +682,17 @@ const Ctx = struct {
             },
             else => e,
         };
+        if (to.elem()) |te| {
+            const x = if (v == .array) v.array else (try input(c.a, v.text, to, c.row.time_zone)).array;
+            const fe = if (v == .array) from.elem().? else te;
+            if (fe == te and mod == .none) return .{ .array = x };
+            // each element by the cast of its type
+            const out = try c.a.create(array.Array);
+            const items = try c.a.alloc(Value, x.items.len);
+            for (items, x.items) |*o, e| o.* = try c.cast(e, fe, te, mod);
+            out.* = .{ .elem = te, .dims = x.dims, .lower = x.lower, .items = items };
+            return .{ .array = out };
+        }
         const zone = c.row.time_zone;
         const day = datetime.usecs_per_day;
         const r: Value = if (from == to or (from.isInt() and to.isInt())) v else switch (to) {
@@ -593,6 +737,7 @@ const Ctx = struct {
                 .jsonb => |j| .{ .json = jsonb.print(c.a, j) catch |e| return jsonErr(e) },
                 else => try input(c.a, v.text, to, zone),
             },
+            .bool_array, .int2_array, .int4_array, .int8_array, .numeric_array, .text_array, .varchar_array, .date_array, .timestamp_array, .timestamptz_array, .time_array, .interval_array, .jsonb_array => unreachable,
             .other => return error.Unsupported,
         };
         switch (mod) {
@@ -880,6 +1025,24 @@ const Ctx = struct {
             },
             .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
             .is_json, .json_path, .json_path_text, .jsonb_exists_any, .jsonb_exists_all => unreachable,
+            .array_get, .array_position, .array_to_string => unreachable,
+            .array_contains => return .{ .bool = try c.arrayWithin(b.array, a.array, true) },
+            .array_contained => return .{ .bool = try c.arrayWithin(a.array, b.array, true) },
+            .array_overlaps => return .{ .bool = try c.arrayWithin(a.array, b.array, false) },
+            .cardinality => return .{ .int = @intCast(a.array.items.len) },
+            .array_ndims => return if (a.array.dims.len == 0) .null else .{ .int = @intCast(a.array.dims.len) },
+            .array_dims => return if (a.array.dims.len == 0) .null else .{ .text = try array.dimsText(c.a, a.array) },
+            .array_length, .array_lower, .array_upper => {
+                const x = a.array;
+                // a dimension the array does not have gives null; an empty array has none
+                if (b.int <= 0 or b.int > x.dims.len) return .null;
+                const d: usize = @intCast(b.int - 1);
+                return .{ .int = switch (f) {
+                    .array_length => x.dims[d],
+                    .array_lower => x.lower[d],
+                    else => x.upper(d),
+                } };
+            },
             .json_get, .json_get_text => {
                 const as_text = f == .json_get_text;
                 if (a == .json) {
@@ -943,15 +1106,13 @@ const Ctx = struct {
         return if (t) |x| .{ .text = x } else .null;
     }
 
-    /// `#>`, `#>>`, `?|`, `?&`: the value, then a list of texts, every one computed
-    /// before a null is looked at (the server builds the array first).
+    /// `#>`, `#>>`, `?|`, `?&`: the value, then a `text[]`, whose dimensions do not count.
     fn jsonList(c: Ctx, f: ast.Func, args: []const *const Node) Error!Value {
-        const vals = try c.a.alloc(Value, args.len);
-        for (vals, args) |*v, n| v.* = try c.get(n);
-        const x = vals[0];
-        if (x == .null) return .null;
-        const items = try c.a.alloc(?[]const u8, args.len - 1);
-        for (items, vals[1..]) |*it, v| it.* = if (v == .null) null else v.text;
+        const x = try c.get(args[0]);
+        const list = try c.get(args[1]);
+        if (x == .null or list == .null) return .null;
+        const items = try c.a.alloc(?[]const u8, list.array.items.len);
+        for (items, list.array.items) |*it, v| it.* = if (v == .null) null else v.text;
         if (f == .jsonb_exists_any or f == .jsonb_exists_all) {
             // a null key is skipped
             const all = f == .jsonb_exists_all;

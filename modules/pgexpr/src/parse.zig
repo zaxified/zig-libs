@@ -11,6 +11,7 @@ const ast = @import("ast.zig");
 const eval = @import("eval.zig");
 const are = @import("are.zig");
 const jsonb = @import("jsonb.zig");
+const arrays = @import("array.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 
@@ -39,6 +40,9 @@ pub const Diagnostic = struct {
 
 pub const max_depth = 250;
 
+/// Why an `ARRAY[…]` beside another array is refused.
+pub const maybe_varchar = "an ARRAY of a column that may be a character varying: cast it to the type of the other array";
+
 /// Why an order of texts is refused.
 pub const text_order = "the order of texts depends on the collation";
 
@@ -48,7 +52,7 @@ const Token = struct {
     text: []const u8,
     at: usize,
 
-    const Kind = enum { end, ident, quoted, string, number, op, lparen, rparen, lbracket, rbracket, comma, typecast };
+    const Kind = enum { end, ident, quoted, string, number, op, lparen, rparen, lbracket, rbracket, comma, typecast, colon };
 };
 
 /// Words that cannot be a column name without quotes (the reserved ones of
@@ -106,6 +110,9 @@ pub const Parser = struct {
     slots: u32 = 0,
     /// The number literal read last, for a sign before it.
     last_number: ?struct { node: *const Node, text: []const u8 } = null,
+    /// The `ARRAY[…]` read last with its elements as they were written, for a cast
+    /// behind it: the server casts each of them, not the array.
+    last_array: ?struct { node: *const Node, items: []const *const Node } = null,
 
     pub fn run(p: *Parser) Error!*const Node {
         try p.next();
@@ -160,7 +167,12 @@ pub const Parser = struct {
                     p.tok = .{ .kind = .op, .text = ":=", .at = at };
                     return;
                 }
-                if (!std.mem.startsWith(u8, s[at..], "::")) return p.fail(error.Syntax, "a single colon");
+                if (!std.mem.startsWith(u8, s[at..], "::")) {
+                    // only the slice of an array has one
+                    p.pos += 1;
+                    p.tok = .{ .kind = .colon, .text = ":", .at = at };
+                    return;
+                }
                 p.pos += 2;
                 p.tok = .{ .kind = .typecast, .text = "::", .at = at };
             },
@@ -416,10 +428,14 @@ pub const Parser = struct {
                 depth = @max(depth, n.depth);
             },
             .shared => |x| depth = x.arg.depth,
+            .any_array => |x| depth = @max(x.arg.depth, x.array.depth),
+            .array => |list| for (list) |n| {
+                depth = @max(depth, n.depth);
+            },
         }
         if (depth >= max_depth) return p.fail(error.TooDeep, "");
         const n = try p.arena.create(Node);
-        n.* = .{ .type = t, .op = op, .depth = depth + 1, .vars = readsColumn(op) };
+        n.* = .{ .type = t, .op = op, .depth = depth + 1, .vars = readsColumn(op), .varchar = maybeVarchar(t, op) };
         return n;
     }
 
@@ -440,7 +456,45 @@ pub const Parser = struct {
                 return false;
             },
             .call => |x| anyVars(x.args),
+            .any_array => |x| x.arg.vars or x.array.vars,
+            .array => |list| anyVars(list),
         };
+    }
+
+    /// `Node.varchar` of a new node; a cast sets it by the type it names.
+    fn maybeVarchar(t: Type, op: Node.Op) bool {
+        if (t != .text and t != .text_array) return false;
+        return switch (op) {
+            // `Type.text` is a `character varying` column too; the type of an array tells
+            .column => t == .text,
+            .shared => |x| x.arg.varchar,
+            .array => |list| anyVarchar(list),
+            .case => |x| {
+                if (x.default) |d| if (d.varchar) return true;
+                for (x.whens) |w| if (w.then.varchar) return true;
+                return false;
+            },
+            .call => |x| switch (x.func) {
+                .coalesce, .nullif => anyVarchar(x.args),
+                .array_get => x.args[0].type == .varchar_array or x.args[0].varchar,
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    fn anyVarchar(list: []const *const Node) bool {
+        for (list) |n| if (n.varchar) return true;
+        return false;
+    }
+
+    /// `n` as the cast to a `text` or a `character varying` (or their arrays) leaves it.
+    fn withVarchar(p: *Parser, n: *const Node, varchar: bool) Error!*const Node {
+        if (n.varchar == varchar) return n;
+        const out = try p.arena.create(Node);
+        out.* = n.*;
+        out.varchar = varchar;
+        return out;
     }
 
     fn anyVars(list: []const *const Node) bool {
@@ -473,7 +527,7 @@ pub const Parser = struct {
             if (t == .other) return p.fail(error.Unsupported, "a type the module has no values of");
             if (v == .null) return p.node(t, .{ .constant = .null });
             // without an offset, the session's time zone reads it
-            if (t == .timestamptz and try p.needsZone(v.text))
+            if ((t == .timestamptz or t == .timestamptz_array) and try p.needsZone(v.text, t))
                 return p.node(t, .{ .cast = .{ .arg = try p.node(.text, .{ .constant = v }), .mod = .none } });
             return p.node(t, .{ .constant = try p.literal(v.text, t) });
         }
@@ -490,9 +544,9 @@ pub const Parser = struct {
             from == .time and to == .interval;
     }
 
-    /// A `timestamptz` literal that only the session's time zone can read.
-    fn needsZone(p: *Parser, s: []const u8) Error!bool {
-        _ = eval.inputDt(p.arena, s, .timestamptz, null) catch |e| return e == error.NeedsZone;
+    /// A `timestamptz` literal (or an array's) that only the session's time zone can read.
+    fn needsZone(p: *Parser, s: []const u8, t: Type) Error!bool {
+        _ = eval.inputDt(p.arena, s, t, null) catch |e| return e == error.NeedsZone;
         return false;
     }
 
@@ -508,9 +562,36 @@ pub const Parser = struct {
     /// The type of the operands of an operator: a time and an interval
     /// meet as intervals, the time converted by itself; else `common`.
     fn operands(p: *Parser, list: []const *const Node) Error!Type {
-        const t = if (timeAndInterval(list)) .interval else try p.common(list);
+        const t = if (hasArray(list)) try p.arrayOperands(list) else if (timeAndInterval(list)) .interval else try p.common(list);
         try p.equatable(t);
         return t;
+    }
+
+    fn hasArray(list: []const *const Node) bool {
+        for (list) |n| if (!n.unknown and n.type.isArray()) return true;
+        return false;
+    }
+
+    /// The type of the operands of an operator that takes two arrays: they are of one
+    /// type (`integer[] = bigint[]` is the server's 42883), an undecided literal takes it.
+    fn arrayOperands(p: *Parser, list: []const *const Node) Error!Type {
+        var t: ?Type = null;
+        var known: usize = 0;
+        var mixed = false;
+        for (list) |n| {
+            if (n.unknown) continue;
+            known += 1;
+            if (n.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+            const have = t orelse n.type;
+            t = have;
+            const texts_only = have.elem() == .text and n.type.elem() == .text;
+            if (have != n.type and !texts_only) return p.fail(error.TypeMismatch, "two arrays of one type are expected");
+            mixed = mixed or have != n.type;
+        }
+        if (known > 1 and anyVarchar(list))
+            return p.fail(error.Unsupported, maybe_varchar);
+        if (mixed) return p.fail(error.TypeMismatch, "text[] beside character varying[]");
+        return t.?;
     }
 
     /// `json` has no equality and no order (the server's 42883).
@@ -542,6 +623,7 @@ pub const Parser = struct {
                 continue;
             };
             if (have == n.type) continue;
+            if (have.isArray() and n.type.isArray()) return p.fail(error.Unsupported, "arrays of two types: write a cast");
             // a CASE of a time and an interval is refused (42804): two categories
             if (have == .time and n.type == .interval or have == .interval and n.type == .time)
                 return p.fail(error.TypeMismatch, "the types do not go together");
@@ -559,7 +641,7 @@ pub const Parser = struct {
 
     /// An operator that orders texts needs the column's collation.
     fn ordered(p: *Parser, t: Type) Error!void {
-        if (t == .text) return p.fail(error.Unsupported, text_order);
+        if (t == .text or t.elem() == .text) return p.fail(error.Unsupported, text_order);
     }
 
     fn compare(p: *Parser, op: ast.Cmp, a: *const Node, b: *const Node) Error!*const Node {
@@ -677,6 +759,7 @@ pub const Parser = struct {
 
     fn concat(p: *Parser, a: *const Node, b: *const Node) Error!*const Node {
         if (a.type == .other or b.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        if (hasArray(&.{ a, b })) return p.fail(error.Unsupported, "the concatenation of arrays");
         // `jsonb || jsonb` (a literal beside a jsonb is one) joins two values
         const ja = !a.unknown and a.type == .jsonb;
         const jb = !b.unknown and b.type == .jsonb;
@@ -828,25 +911,18 @@ pub const Parser = struct {
         }
     }
 
-    const JsonOp = enum { get, get_text, path, path_text, exists, exists_any, exists_all, contains, contained };
+    const JsonOp = enum { get, get_text, path, path_text, exists, exists_any, exists_all, contains, contained, overlaps };
     const jsonOps: std.StaticStringMap(JsonOp) = .initComptime(.{
         .{ "->", .get },        .{ "->>", .get_text },  .{ "#>", .path },     .{ "#>>", .path_text }, .{ "?", .exists },
-        .{ "?|", .exists_any }, .{ "?&", .exists_all }, .{ "@>", .contains }, .{ "<@", .contained },
+        .{ "?|", .exists_any }, .{ "?&", .exists_all }, .{ "@>", .contains }, .{ "<@", .contained },  .{ "&&", .overlaps },
     });
 
-    /// The operators of `jsonb` (and the accessors of `json`), the operator token read.
+    /// The operators of `jsonb` (and the accessors of `json`) and of arrays, the
+    /// operator token read.
     fn jsonOp(p: *Parser, op: JsonOp, left: *const Node, prec: u8) Error!*const Node {
         const list = op == .path or op == .path_text or op == .exists_any or op == .exists_all;
-        var null_list = false;
-        const args: []*const Node = if (list) blk: {
-            const got = try p.textArray(prec);
-            null_list = got == null;
-            const items = got orelse &.{};
-            const out = try p.arena.alloc(*const Node, items.len + 1);
-            @memcpy(out[1..], items);
-            break :blk out;
-        } else try p.arena.alloc(*const Node, 2);
-        if (!list) args[1] = try p.expr(prec);
+        const args = try p.arena.alloc(*const Node, 2);
+        args[1] = try p.expr(prec);
         const other = "a column of a type the module only tests for null";
         switch (op) {
             .get, .get_text, .path, .path_text => {
@@ -854,13 +930,12 @@ pub const Parser = struct {
                 if (left.unknown) return p.fail(error.TypeMismatch, "a literal of no type before a JSON operator");
                 if (left.type != .jsonb and left.type != .json) return p.fail(if (left.type == .other) error.Unsupported else error.TypeMismatch, "a JSON operator needs json or jsonb");
                 args[0] = left;
-                if (!list) {
+                if (list) args[1] = try p.textArray(args[1]) else {
                     const k = args[1];
                     // a literal is the key, a text; `integer` takes a `smallint`
                     args[1] = if (k.unknown or k.type == .text) try p.coerce(k, .text) else if (k.type == .int2 or k.type == .int4) try p.coerce(k, .int4) else return p.fail(if (k.type == .other) error.Unsupported else error.TypeMismatch, "the key is a text, the index an integer");
                 }
                 const as_text = op == .get_text or op == .path_text;
-                if (null_list) return p.node(if (as_text) .text else left.type, .{ .constant = .null });
                 return p.callNode(if (as_text) .text else left.type, switch (op) {
                     .get => .json_get,
                     .get_text => .json_get_text,
@@ -874,21 +949,30 @@ pub const Parser = struct {
                 if (op == .exists) {
                     if (!args[1].unknown and args[1].type != .text) return p.fail(if (args[1].type == .other) error.Unsupported else error.TypeMismatch, "the key is a text");
                     args[1] = try p.coerce(args[1], .text);
-                }
-                if (null_list) return p.node(.bool, .{ .constant = .null });
+                } else args[1] = try p.textArray(args[1]);
                 return p.callNode(.bool, switch (op) {
                     .exists => .jsonb_exists,
                     .exists_any => .jsonb_exists_any,
                     else => .jsonb_exists_all,
                 }, args);
             },
-            .contains, .contained => {
+            .contains, .contained, .overlaps => {
                 const b = args[1];
                 if (left.type == .other or b.type == .other) return p.fail(error.Unsupported, other);
                 // two literals fit the containment of arrays, ranges and jsonb alike (42725)
                 if (left.unknown and b.unknown) return p.fail(error.TypeMismatch, "two literals of no type");
-                for ([_]*const Node{ left, b }) |n| if (!n.unknown and n.type != .jsonb)
-                    return p.fail(error.TypeMismatch, "an operator of jsonb");
+                if (hasArray(&.{ left, b })) {
+                    const t = try p.arrayOperands(&.{ left, b });
+                    args[0] = try p.coerce(left, t);
+                    args[1] = try p.coerce(b, t);
+                    return p.callNode(.bool, switch (op) {
+                        .contains => .array_contains,
+                        .contained => .array_contained,
+                        else => .array_overlaps,
+                    }, args);
+                }
+                for ([_]*const Node{ left, b }) |n| if (op == .overlaps or !n.unknown and n.type != .jsonb)
+                    return p.fail(error.TypeMismatch, "an operator of jsonb or of arrays");
                 args[0] = try p.coerce(left, .jsonb);
                 args[1] = try p.coerce(b, .jsonb);
                 return p.callNode(.bool, if (op == .contains) .jsonb_contains else .jsonb_contained, args);
@@ -896,38 +980,11 @@ pub const Parser = struct {
         }
     }
 
-    /// The `text[]` of `?|`, `?&`, `#>`, `#>>`: a literal (`'{a,b}'`, also
-    /// `'{a,b}'::text[]` as the server prints it) or `ARRAY[…]` of texts; one text node
-    /// per element; null for NULL.
-    fn textArray(p: *Parser, prec: u8) Error!?[]*const Node {
-        if (p.tok.kind == .string) {
-            const s = p.tok.text;
-            try p.next();
-            if (p.tok.kind == .typecast) {
-                try p.next();
-                const ty = try p.typeName();
-                if (ty.type != .text or ty.mod != .none) return p.fail(error.Unsupported, "keys or a path of another type than text[]");
-                try p.need(.lbracket);
-                try p.need(.rbracket);
-            }
-            const items = jsonb.textArray(p.arena, s) catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.InvalidText => p.fail(error.InvalidLiteral, "a malformed array literal"),
-                else => p.fail(error.Unsupported, "an array literal the module does not read"),
-            };
-            const out = try p.arena.alloc(*const Node, items.len);
-            for (out, items) |*n, it| n.* = try p.node(.text, .{ .constant = if (it) |x| .{ .text = x } else .null });
-            return out;
-        }
-        if (!p.word("array") and p.tok.kind != .lparen) {
-            // anything else is no text[] (the module has no array columns), or NULL
-            const n = try p.expr(prec);
-            if (n.unknown and n.op == .constant and n.op.constant == .null) return null;
-            return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "keys or a path are a text[]");
-        }
-        const items = try p.array();
-        for (items) |n| if (n.type != .text) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "keys or a path are texts");
-        return items;
+    /// The `text[]` of `?|`, `?&`, `#>`, `#>>`; a `character varying[]` becomes one by itself.
+    fn textArray(p: *Parser, n: *const Node) Error!*const Node {
+        if (n.unknown) return p.coerce(n, .text_array);
+        if (n.type.elem() != .text) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "keys or a path are a text[]");
+        return n;
     }
 
     fn comparison(op: []const u8) ?ast.Cmp {
@@ -1029,6 +1086,7 @@ pub const Parser = struct {
     }
 
     fn isNode(p: *Parser, arg: *const Node, what: anytype, negate: bool) Error!*const Node {
+        try p.settled(arg);
         return p.node(.bool, .{ .is = .{ .arg = arg, .what = what, .negate = negate } });
     }
 
@@ -1119,7 +1177,7 @@ pub const Parser = struct {
         // an array needs one type of the items and the operand; else each
         // item is compared by itself
         try fixed.append(p.arena, x);
-        const as_array = fixed.items.len > 2 and !timeAndInterval(fixed.items);
+        const as_array = fixed.items.len > 2 and !timeAndInterval(fixed.items) and !hasArray(fixed.items);
         _ = fixed.pop();
         var r: ?*const Node = if (as_array) try p.listNode(x, op, fixed.items, negate) else null;
         for (list) |n| {
@@ -1135,47 +1193,108 @@ pub const Parser = struct {
         every[0] = x;
         @memcpy(every[1..], list);
         const t = try p.operands(every);
-        if (op != .eq and op != .ne) try p.ordered(t);
         for (list) |*n| n.* = try p.coerce(n.*, t);
         return p.node(.bool, .{ .any = .{ .arg = try p.forComparison(x, t), .op = op, .list = list, .all = all } });
     }
 
-    /// `x = ANY (ARRAY[…])`, as PostgreSQL prints an `IN` list, with the
-    /// casts it puts on the elements and on the array.
+    /// `x = ANY (array)`, or `ALL`. The elements keep the type of the array, also those of
+    /// an `ARRAY[…]` (as PostgreSQL prints an `IN` list): only the operator widens them.
     fn anyOf(p: *Parser, x: *const Node, op: ast.Cmp) Error!*const Node {
         const all = p.word("all");
         try p.next();
         try p.need(.lparen);
-        const items = try p.array();
+        if (p.word("select") or p.word("with")) return p.fail(error.Unsupported, "a subquery");
+        const n = try p.expr(Prec.none);
         try p.need(.rparen);
-        return p.listNode(x, op, items, all);
+        try p.settled(n);
+        if (n.unknown) {
+            // an undecided literal is an array of what stands before the operator
+            const t = if (x.unknown) .text else x.type;
+            try p.equatable(t);
+            const of = t.arrayOf(false) orelse return p.fail(if (t == .other) error.Unsupported else error.TypeMismatch, "ANY and ALL of an array of arrays");
+            if (op != .eq and op != .ne) try p.ordered(t);
+            return p.node(.bool, .{ .any_array = .{ .arg = try p.coerce(x, t), .op = op, .array = try p.coerce(n, of), .all = all } });
+        }
+        const e = n.type.elem() orelse return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "ANY and ALL take an array");
+        // the operator is chosen by the element
+        const t = try p.operands(&.{ x, try p.node(e, .{ .constant = .null }) });
+        if (op != .eq and op != .ne) try p.ordered(t);
+        const list = if (t == e) n else try p.node(t.arrayOf(false).?, .{ .cast = .{ .arg = n, .mod = if (t.isPoint()) .compared else .none } });
+        return p.node(.bool, .{ .any_array = .{ .arg = try p.forComparison(x, t), .op = op, .array = list, .all = all } });
     }
 
-    fn array(p: *Parser) Error![]*const Node {
-        if (p.nesting >= max_depth) return p.fail(error.TooDeep, "");
-        p.nesting += 1;
-        defer p.nesting -= 1;
-        var items: []*const Node = undefined;
-        if (p.tok.kind == .lparen) {
+    /// `ARRAY[…]`, the token at the word.
+    fn arrayNode(p: *Parser) Error!*const Node {
+        try p.next();
+        if (p.tok.kind == .lparen) return p.fail(error.Unsupported, "a subquery");
+        try p.need(.lbracket);
+        if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "an array of arrays");
+        const items = try p.exprList(.rbracket);
+        // a cast behind it gives the elements their type; without one they agree on it
+        if (p.castAhead()) return p.keepArray(items);
+        const n = try p.arrayOf(items);
+        p.last_array = .{ .node = n, .items = items };
+        return n;
+    }
+
+    /// `items` brought to the type they have in common (`transformArrayExpr`).
+    fn arrayOf(p: *Parser, items: []const *const Node) Error!*const Node {
+        if (items.len == 0) return p.fail(error.TypeMismatch, "an empty ARRAY[] without a type");
+        if (hasArray(items)) return p.fail(error.Unsupported, "an array of arrays");
+        const t = try p.common(items);
+        const of = t.arrayOf(false) orelse return p.fail(error.Unsupported, "an array the module does not have");
+        const out = try p.arena.alloc(*const Node, items.len);
+        for (out, items) |*o, n| o.* = try p.coerce(n, t);
+        return p.node(of, .{ .array = out });
+    }
+
+    /// Whether a cast follows the token's place, behind closing parentheses at most.
+    fn castAhead(p: *const Parser) bool {
+        var at = p.tok.at;
+        while (at < p.src.len and std.mem.findScalar(u8, ") \t\r\n\x0b\x0c", p.src[at]) != null) at += 1;
+        const rest = p.src[at..];
+        return std.mem.startsWith(u8, rest, "::") or std.ascii.startsWithIgnoreCase(rest, "as");
+    }
+
+    /// An `ARRAY[…]` that a cast may give its type: what is wrong with it is
+    /// reported when the cast turns out not to be its own.
+    fn keepArray(p: *Parser, items: []const *const Node) Error!*const Node {
+        const reason = p.reason;
+        const n = p.arrayOf(items) catch |e| blk: {
+            if (e == error.OutOfMemory) return e;
+            p.reason = reason;
+            break :blk try p.node(.other, .{ .array = items });
+        };
+        p.last_array = .{ .node = n, .items = items };
+        return n;
+    }
+
+    /// Refuses the `ARRAY[…]` of `keepArray` that has no type yet.
+    fn settled(p: *Parser, n: *const Node) Error!void {
+        if (n.op != .array or n.type != .other) return;
+        _ = try p.arrayOf(n.op.array);
+        return p.fail(error.Unsupported, "an array the module does not have");
+    }
+
+    /// `n[i]`, `n[i][j]` …, the token behind `n`: a column or a parenthesis.
+    fn subscripts(p: *Parser, n: *const Node) Error!*const Node {
+        if (p.tok.kind != .lbracket) return n;
+        const e = n.type.elem() orelse return p.fail(if (n.type == .other or n.type == .jsonb) error.Unsupported else error.TypeMismatch, "a subscript of something that is no array");
+        var args: std.ArrayList(*const Node) = .empty;
+        try args.append(p.arena, n);
+        while (p.tok.kind == .lbracket) {
             try p.next();
-            items = try p.array();
-            try p.need(.rparen);
-        } else {
-            if (!p.word("array")) return p.fail(error.Unsupported, "ANY and ALL take ARRAY[…] only");
-            try p.next();
-            try p.need(.lbracket);
-            items = try p.exprList(.rbracket);
-            const t = try p.common(items);
-            for (items) |*n| n.* = try p.coerce(n.*, t);
-        }
-        while (p.tok.kind == .typecast) {
-            try p.next();
-            const ty = try p.typeName();
-            try p.need(.lbracket);
+            if (p.tok.kind == .colon) return p.fail(error.Unsupported, "a slice of an array");
+            const i = try p.expr(Prec.none);
+            if (p.tok.kind == .colon) return p.fail(error.Unsupported, "a slice of an array");
             try p.need(.rbracket);
-            for (items) |*n| n.* = try p.castNode(n.*, ty);
+            // converted as by an assignment: any number, a fraction rounded
+            if (!i.unknown and !i.type.isNumber()) return p.fail(if (i.type == .other) error.Unsupported else error.TypeMismatch, "a subscript is an integer");
+            try args.append(p.arena, try p.castNode(i, .{ .type = .int4, .mod = .none }));
         }
-        return items;
+        // the server's 54000
+        if (args.items.len > arrays.max_dims + 1) return p.fail(error.Unsupported, "more dimensions than an array has");
+        return p.callNode(e, .array_get, args.items);
     }
 
     fn exprList(p: *Parser, close: Token.Kind) Error![]*const Node {
@@ -1215,17 +1334,39 @@ pub const Parser = struct {
         var left = n;
         while (p.tok.kind == .typecast) {
             try p.next();
-            const ty = try p.typeName();
-            if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "an array");
-            left = try p.castNode(left, ty);
+            left = try p.castNode(left, try p.typeName());
         }
         if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "a subscript");
         return left;
     }
 
-    const TypeName = struct { type: Type, mod: ast.Mod };
+    const TypeName = struct {
+        type: Type,
+        mod: ast.Mod,
+        /// `character varying`, which `Type.text` does not tell.
+        varchar: bool = false,
+    };
 
+    /// A type, or an array of it: `integer[]`, `integer[3][]`, `integer ARRAY[3]`. The
+    /// numbers mean nothing to the server either.
     fn typeName(p: *Parser) Error!TypeName {
+        const one = try p.scalarName();
+        const word_form = p.word("array");
+        if (!word_form and p.tok.kind != .lbracket) return one;
+        if (word_form) try p.next();
+        var first = true;
+        while (p.tok.kind == .lbracket and (first or !word_form)) : (first = false) {
+            try p.next();
+            if (p.tok.kind == .number and std.mem.findNone(u8, p.tok.text, "0123456789") == null) {
+                try p.next();
+            } else if (word_form) return p.fail(error.Syntax, "a size is missing");
+            try p.need(.rbracket);
+        }
+        const of = if (one.mod == .float8) null else one.type.arrayOf(one.varchar);
+        return .{ .type = of orelse return p.fail(error.Unsupported, "an array the module does not have"), .mod = one.mod };
+    }
+
+    fn scalarName(p: *Parser) Error!TypeName {
         if (p.tok.kind == .quoted) return p.fail(error.Unsupported, "a type the module does not have");
         if (p.tok.kind != .ident) return p.fail(error.Syntax, "a type is missing");
         var name = p.tok.text;
@@ -1256,10 +1397,8 @@ pub const Parser = struct {
         }
         if (eq(u8, name, "double") and p.word("precision") or eq(u8, name, "float8")) {
             if (eq(u8, name, "double")) try p.next();
-            if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "a type the module does not have");
             return .{ .type = .other, .mod = .float8 };
         }
-        // an array's name ends before its brackets
         const t = ast.names.get(name) orelse return p.fail(error.Unsupported, "a type the module does not have");
         var mod: ast.Mod = .none;
         if (p.tok.kind == .lparen) {
@@ -1283,7 +1422,7 @@ pub const Parser = struct {
                 mod = .{ .length = first };
             } else return p.fail(error.Syntax, "a type without a size");
         }
-        return .{ .type = t, .mod = mod };
+        return .{ .type = t, .mod = mod, .varchar = Type.isVarchar(name) };
     }
 
     /// What may follow an interval's name or literal: `interval '1' hour`.
@@ -1320,6 +1459,17 @@ pub const Parser = struct {
     }
 
     fn castNode(p: *Parser, n: *const Node, ty: TypeName) Error!*const Node {
+        const to = ty.type;
+        // a sign before the cast is not the literal's: `-2147483648::bigint` is a bigint
+        p.last_number = null;
+        if (n.op == .array and to.isArray()) if (p.last_array) |l| if (l.node == n) {
+            // the server casts the elements as they were written
+            if (hasArray(l.items)) return p.fail(error.Unsupported, "an array of arrays");
+            const items = try p.arena.alloc(*const Node, l.items.len);
+            for (items, l.items) |*o, e| o.* = try p.castNode(e, .{ .type = to.elem().?, .mod = ty.mod });
+            return p.withVarchar(try p.node(to, .{ .array = items }), false);
+        };
+        try p.settled(n);
         if (ty.mod == .float8) {
             // a literal is read as a number here, which gives the same double (NaN and infinity are not read)
             const num = if (n.unknown) try p.coerce(n, .numeric) else n;
@@ -1327,19 +1477,27 @@ pub const Parser = struct {
             return p.node(.other, .{ .cast = .{ .arg = num, .mod = .float8 } });
         }
         const from = n.type;
-        const to = ty.type;
         if (!n.unknown and from == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
         // jsonb to a number or a boolean: the server's casts of a scalar, not here
-        if (!n.unknown and from == .jsonb and to != .text and to != .json and to != .jsonb) return p.fail(error.Unsupported, "a cast of jsonb to a scalar type");
+        if (!n.unknown and (from.elem() orelse from) == .jsonb and to.isArray() == from.isArray()) switch (to.elem() orelse to) {
+            .text, .json, .jsonb => {},
+            else => return p.fail(error.Unsupported, "a cast of jsonb to a scalar type"),
+        };
         const arg = if (n.unknown) try p.coerce(n, to) else n;
         if (!n.unknown and from != to) {
-            const ok = from == .text or to == .text or (from == .json and to == .jsonb) or (from == .jsonb and to == .json) or (from.isNumber() and to.isNumber()) or
-                (from == .bool and to == .int4) or (from == .int4 and to == .bool) or
-                (from.isPoint() and to.isPoint() or (from == .timestamp or from == .timestamptz or from == .interval) and to == .time or from == .time and to == .interval);
+            // an array to an array by the cast of the elements, to and from a text by its text
+            const ok = if (from.isArray() and to.isArray()) castable(from.elem().?, to.elem().?) else if (from.isArray() or to.isArray()) from == .text or to == .text else castable(from, to);
             if (!ok) return p.fail(error.TypeMismatch, "no such conversion");
         }
-        if (arg.type == to and ty.mod == .none) return arg;
-        return p.node(to, .{ .cast = .{ .arg = arg, .mod = ty.mod } });
+        if (arg.type == to and ty.mod == .none) return p.withVarchar(arg, ty.varchar);
+        return p.withVarchar(try p.node(to, .{ .cast = .{ .arg = arg, .mod = ty.mod } }), ty.varchar);
+    }
+
+    /// Whether the server has a cast between two scalar types.
+    fn castable(from: Type, to: Type) bool {
+        return from == to or from == .text or to == .text or (from == .json and to == .jsonb) or (from == .jsonb and to == .json) or (from.isNumber() and to.isNumber()) or
+            (from == .bool and to == .int4) or (from == .int4 and to == .bool) or
+            (from.isPoint() and to.isPoint() or (from == .timestamp or from == .timestamptz or from == .interval) and to == .time or from == .time and to == .interval);
     }
 
     fn primary(p: *Parser) Error!*const Node {
@@ -1361,12 +1519,12 @@ pub const Parser = struct {
                 const n = try p.expr(Prec.none);
                 if (p.tok.kind == .comma) return p.fail(error.Unsupported, "a row of values");
                 try p.need(.rparen);
-                return n;
+                return p.subscripts(n);
             },
             .quoted => {
                 try p.next();
                 if (p.tok.kind == .lparen) return p.call(t.text);
-                return p.columnNode(t.text);
+                return p.subscripts(try p.columnNode(t.text));
             },
             .ident => return p.wordNode(t.text),
             .end => return p.fail(error.Syntax, "the expression ends too early"),
@@ -1423,7 +1581,7 @@ pub const Parser = struct {
             }, .{ .clock = k });
         }
         if (eq(u8, w, "case")) return p.caseNode();
-        // `concat(VARIADIC array)`: the module has no arrays
+        // `concat(VARIADIC array)`
         if (eq(u8, w, "variadic")) return p.fail(error.Unsupported, "VARIADIC");
         if (eq(u8, w, "cast")) {
             try p.next();
@@ -1431,12 +1589,12 @@ pub const Parser = struct {
             const n = try p.expr(Prec.none);
             try p.needWord("as");
             const ty = try p.typeName();
-            if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "an array");
             try p.need(.rparen);
             return p.castNode(n, ty);
         }
-        if (eq(u8, w, "array") or eq(u8, w, "row") and p.peekByte() == '(' or eq(u8, w, "exists") and p.peekByte() == '(')
-            return p.fail(error.Unsupported, "an array, a row or a subquery");
+        if (eq(u8, w, "array")) return p.arrayNode();
+        if (eq(u8, w, "row") and p.peekByte() == '(' or eq(u8, w, "exists") and p.peekByte() == '(')
+            return p.fail(error.Unsupported, "a row or a subquery");
         if (eq(u8, w, "current_timestamp") or eq(u8, w, "localtimestamp") or eq(u8, w, "current_time") or eq(u8, w, "localtime") or
             eq(u8, w, "current_user") or eq(u8, w, "session_user") or eq(u8, w, "user") or eq(u8, w, "current_role"))
             return p.fail(error.Unsupported, "a value only the server has");
@@ -1451,7 +1609,8 @@ pub const Parser = struct {
         const zoned = (eq(u8, w, "timestamp") or eq(u8, w, "time")) and (eq(u8, after, "with") or eq(u8, after, "without"));
         if ((p.peekByte() == '\'' or zoned) and !reserved.has(w)) {
             const ty = try p.typeName();
-            if (p.tok.kind != .string) return p.fail(error.Syntax, "a literal is expected");
+            // the grammar has no array type before a literal
+            if (p.tok.kind != .string or ty.type.isArray()) return p.fail(error.Syntax, "a literal is expected");
             const s = p.tok.text;
             try p.next();
             if (ty.type == .interval and p.tok.kind == .ident and fields.has(p.tok.text)) return p.fail(error.Unsupported, "an interval with fields");
@@ -1459,7 +1618,7 @@ pub const Parser = struct {
         }
         if (reserved.has(w)) return p.fail(error.Syntax, "a keyword where a value is expected");
         try p.next();
-        return p.columnNode(w);
+        return p.subscripts(try p.columnNode(w));
     }
 
     fn caseNode(p: *Parser) Error!*const Node {
@@ -1488,7 +1647,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract, to_char, to_date, to_timestamp, to_number, jsonb_typeof, json_typeof };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket, make_date, make_time, make_timestamp, make_timestamptz, make_interval, date_bin, isfinite, date_add, date_subtract, to_char, to_date, to_timestamp, to_number, jsonb_typeof, json_typeof, cardinality, array_length, array_lower, array_upper, array_ndims, array_dims, array_position, array_to_string };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1521,7 +1680,7 @@ pub const Parser = struct {
             },
             .nullif => {
                 if (args.len != 2) return p.fail(error.Syntax, "NULLIF takes two values");
-                const t = try p.common(args);
+                const t = if (hasArray(args)) try p.arrayOperands(args) else try p.common(args);
                 try p.equatable(t);
                 // two integers are compared as they are, and the first keeps its type
                 const first = args[0].type;
@@ -1697,6 +1856,7 @@ pub const Parser = struct {
                 if (args.len < @as(usize, if (f == .concat_ws) 2 else 1)) return p.fail(error.TypeMismatch, "the number of arguments");
                 const counts = f == .num_nulls or f == .num_nonnulls;
                 for (args, 0..) |*a, i| {
+                    try p.settled(a.*);
                     // the separator of concat_ws is a text
                     if (a.*.unknown or f == .concat_ws and i == 0) {
                         a.* = try p.coerce(a.*, .text);
@@ -1872,6 +2032,38 @@ pub const Parser = struct {
                 if (args[0].type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
                 args[0] = try p.coerce(args[0], t);
                 return p.callNode(.text, if (f == .jsonb_typeof) .jsonb_typeof else .json_typeof, args);
+            },
+            .cardinality, .array_ndims, .array_dims, .array_length, .array_lower, .array_upper => {
+                const with_dim = f == .array_length or f == .array_lower or f == .array_upper;
+                try p.count(args, if (with_dim) 2 else 1, if (with_dim) 2 else 1);
+                try p.anArray(args[0]);
+                if (with_dim) args[1] = try p.coerce(args[1], .int4);
+                return switch (f) {
+                    .cardinality => p.callNode(.int4, .cardinality, args),
+                    .array_ndims => p.callNode(.int4, .array_ndims, args),
+                    .array_dims => p.callNode(.text, .array_dims, args),
+                    .array_length => p.callNode(.int4, .array_length, args),
+                    .array_lower => p.callNode(.int4, .array_lower, args),
+                    else => p.callNode(.int4, .array_upper, args),
+                };
+            },
+            .array_position => {
+                // the array and the element become one type they have in common, the array its array
+                try p.count(args, 2, 3);
+                if (!args[0].unknown) try p.anArray(args[0]);
+                const e: ?Type = if (args[0].unknown) null else args[0].type.elem().?;
+                const t = if (e) |x| try p.common(&.{ try p.node(x, .{ .constant = .null }), args[1] }) else try p.common(args[1..2]);
+                const of = t.arrayOf(e != null and args[0].type == .varchar_array) orelse return p.fail(error.TypeMismatch, "no array of that element");
+                args[0] = if (e == null) try p.coerce(args[0], of) else if (e == t) args[0] else try p.node(of, .{ .cast = .{ .arg = args[0], .mod = .none } });
+                args[1] = try p.coerce(args[1], t);
+                if (args.len > 2) args[2] = try p.coerce(args[2], .int4);
+                return p.callNode(.int4, .array_position, args);
+            },
+            .array_to_string => {
+                try p.count(args, 2, 3);
+                try p.anArray(args[0]);
+                for (args[1..]) |*a| a.* = try p.coerce(a.*, .text);
+                return p.callNode(.text, .array_to_string, args);
             },
             .make_date, .make_time, .make_timestamp, .make_timestamptz, .make_interval => unreachable,
             .trim, .extract, .position, .substring, .overlay => unreachable,
@@ -2053,6 +2245,11 @@ pub const Parser = struct {
 
     fn callNode(p: *Parser, t: Type, f: ast.Func, args: []const *const Node) Error!*const Node {
         return p.node(t, .{ .call = .{ .func = f, .args = args } });
+    }
+
+    /// The `anyarray` of a function: a literal does not tell its type (42804).
+    fn anArray(p: *Parser, n: *const Node) Error!void {
+        if (n.unknown or !n.type.isArray()) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "an array is expected");
     }
 
     fn count(p: *Parser, args: []const *const Node, lo: usize, hi: usize) Error!void {

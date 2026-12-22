@@ -11,6 +11,7 @@ const tz = @import("tz");
 const datefmt = @import("datefmt");
 
 const text_order = @import("parse.zig").text_order;
+const maybe_varchar = @import("parse.zig").maybe_varchar;
 const embedded = @embedFile("testdata/vectors.tsv");
 
 /// The committed answers, or the file `PGEXPR_VECTORS` names (another seed or time zone
@@ -33,7 +34,7 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
         error.InvalidText => &.{ "22P02", "22007", "22P05" },
         // a literal read while compiling that is out of range is the same refusal; an
         // E'' escape that makes no UTF-8 (22021) or a \u without its digits (22025)
-        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015", "22021", "22025", "22P05" },
+        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015", "22021", "22025", "22P05", "22003" },
         error.InvalidPattern => &.{"22025"},
         error.NegativeLength => &.{"22011"},
         // an offset of 16 hours or more: the server refuses it, the module does not read it
@@ -41,7 +42,8 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
         // a regular expression the server refuses (2201B), a SIMILAR pattern with more than
         // two escape-double-quotes (2200C): the module refuses them too; a text or a character
         // past what the server builds (54000), an argument WIDTH_BUCKET refuses (2201G)
-        error.Unsupported => &.{ "22009", "0A000", "2201B", "2200C", "54000", "2201G" },
+        // the bounds of an array literal the wrong way round (2202E), a null start of ARRAY_POSITION (22004)
+        error.Unsupported => &.{ "22009", "0A000", "2201B", "2200C", "54000", "2201G", "2202E", "22004" },
         else => null,
     };
 }
@@ -50,7 +52,7 @@ test "a live server's answers" {
     const gpa = testing.allocator;
     var cols: std.ArrayList(root.Column) = .empty;
     defer cols.deinit(gpa);
-    var rows: [8][24]?[]const u8 = undefined;
+    var rows: [8][32]?[]const u8 = undefined;
     var row_count: usize = 0;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -101,6 +103,10 @@ test "a live server's answers" {
         const got = answer(arena.allocator(), src, cols.items, row);
         // two strings of a jsonb ordered: the server's collation decides, the module refuses
         const json_order = got == .failed and got.failed == error.Unsupported and ordersText(src) and namesJson(src);
+        // an ARRAY of a text column beside another array: `Column` does not tell a character
+        // varying, for which the server has no such operator, so the module refuses both
+        const varchar = got == .varchar and (std.mem.find(u8, src, "ARRAY[") != null or std.mem.find(u8, src, "array[") != null);
+        if (varchar) continue;
         if (!json_order and (!agree(got, type_name, want) or (got == .text_order and !ordersText(src)))) {
             wrong += 1;
             if (wrong <= 60) std.debug.print("{s}\n   row {s}: server {s} {s}, here {s}\n", .{ src, first, type_name, want, got.text(arena.allocator()) });
@@ -117,6 +123,8 @@ const Answer = union(enum) {
     refused: root.CompileError,
     /// `t < t`: the server answers by its collation, the module refuses.
     text_order,
+    /// `ARRAY[t] = ta`, where `t` may be a `character varying`.
+    varchar,
     failed: root.EvalError,
     value: struct { type: root.Type, text: ?[]const u8 },
 
@@ -124,6 +132,7 @@ const Answer = union(enum) {
         return switch (a) {
             .refused => |e| arena.print("refused {t}", .{e}) catch "?",
             .text_order => "refused: an order of texts",
+            .varchar => "refused: a character varying perhaps",
             .failed => |e| arena.print("failed {t}", .{e}) catch "?",
             .value => |v| arena.print("{t} {s}", .{ v.type, v.text orelse "null" }) catch "?",
         };
@@ -133,7 +142,7 @@ const Answer = union(enum) {
 fn answer(arena: std.mem.Allocator, src: []const u8, cols: []const root.Column, row: root.Row) Answer {
     var d: root.Diagnostic = .{};
     var e = root.compile(testing.allocator, src, cols, &d) catch |err|
-        return if (std.mem.eql(u8, d.reason, text_order)) .text_order else .{ .refused = err };
+        return if (std.mem.eql(u8, d.reason, text_order)) .text_order else if (std.mem.eql(u8, d.reason, maybe_varchar)) .varchar else .{ .refused = err };
     defer e.deinit(testing.allocator);
     const t = e.text(arena, row) catch |err| return .{ .failed = err };
     // the text of a constant is the tree's
@@ -152,10 +161,15 @@ fn ordersText(src: []const u8) bool {
     return false;
 }
 
-/// Whether the expression has a `jsonb` in it: the vectors' columns `jb` and `js`, or the type.
+/// Whether the expression has a `jsonb` in it: the vectors' columns `jb`, `js` and `ja`, or the type.
 fn namesJson(src: []const u8) bool {
-    for ([_][]const u8{ "json", "JSON", "jb", "js" }) |w| if (std.mem.find(u8, src, w) != null) return true;
+    for ([_][]const u8{ "json", "JSON", "jb", "js", "ja" }) |w| if (std.mem.find(u8, src, w) != null) return true;
     return false;
+}
+
+/// An `ARRAY[…]` of a `character varying` column is a `text[]` here: `Type` has one text.
+fn sameType(got: root.Type, want: root.Type) bool {
+    return got == want or got == .text_array and want == .varchar_array;
 }
 
 fn agree(got: Answer, type_name: []const u8, want: []const u8) bool {
@@ -173,13 +187,13 @@ fn agree(got: Answer, type_name: []const u8, want: []const u8) bool {
             const e: anyerror = switch (got) {
                 .refused => |e| e,
                 .failed => |e| e,
-                .value, .text_order => return false,
+                .value, .text_order, .varchar => return false,
             };
             for (sqlstate(e) orelse return false) |s| if (std.mem.eql(u8, s, state)) return true;
             return false;
         },
         else => {
-            if (got != .value or got.value.type != root.Type.of(type_name)) return false;
+            if (got != .value or !sameType(got.value.type, .of(type_name))) return false;
             const t = got.value.text orelse return want[0] != '=';
             return want[0] == '=' and std.mem.eql(u8, want[1..], t);
         },
