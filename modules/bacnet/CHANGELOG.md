@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL, not breaking (reverses the 2026-12-21 entry below):** the SC hub answers an Advertisement-Solicitation
+  that has no destination (addressed to the hub itself, the connection peer: Addendum bj to 135-2016 YY.2.9) and does not relay it; one to the
+  all-ones broadcast VMAC is relayed to the other nodes and not answered by the hub (YY.5.3: the hub function has no VMAC; YY.5.3.3: a broadcast is
+  only copied to the other hub connections; the nodes answer it). Both used to be answered and relayed. Other message types route as before.
+- **2026-12-22** — `events.EventNotification.decode` and `events.PropertyReference.decode` build the result from initialised locals in one literal
+  instead of writing fields into an `undefined` slot (no consumer-visible change: every field was written before).
 - **2026-12-21** — **Fix (BEHAVIOURAL):** the SC hub answers an Advertisement-Solicitation sent to the
   all-ones broadcast VMAC (and relays it), as it already did one without a destination; it was relayed only.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only: array indexes on raw BACnetARRAY properties (each element shape, element boundaries, the class and code of every refusal, the index carried by an RPM access error, a wildcard ignoring an index); 55 mutants of the array-index fix killed.

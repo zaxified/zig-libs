@@ -309,29 +309,45 @@ pub const EventNotification = struct {
 
     pub fn decode(data: []const u8) Error!EventNotification {
         var r = tag.Reader.init(data);
-        var out: EventNotification = undefined;
-        out.process_id = try narrow32(try r.ctxUnsigned(0));
-        out.initiating_device = try r.ctxObjectId(1);
-        out.event_object = try r.ctxObjectId(2);
-        out.time_stamp = try TimeStamp.decodeCtx(&r, 3);
-        out.notification_class = try narrow32(try r.ctxUnsigned(4));
-        out.priority = try narrow8(try r.ctxUnsigned(5));
-        out.event_type = @fromBackingInt((try r.ctxEnumerated(6)));
-        out.message_text = null;
+        // Every field is a named local with its initial value (the optional
+        // ones start absent) and the result is built in one literal: no field
+        // of a decoded value depends on whatever the stack held before.
+        const process_id = try narrow32(try r.ctxUnsigned(0));
+        const initiating_device = try r.ctxObjectId(1);
+        const event_object = try r.ctxObjectId(2);
+        const time_stamp = try TimeStamp.decodeCtx(&r, 3);
+        const notification_class = try narrow32(try r.ctxUnsigned(4));
+        const priority = try narrow8(try r.ctxUnsigned(5));
+        const event_type: EventType = @fromBackingInt((try r.ctxEnumerated(6)));
+        var message_text: ?[]const u8 = null;
         if ((try r.peek()).isContext(7)) {
             const s = try r.ctxString(7);
-            out.message_text = s.asUtf8() orelse return error.InvalidValue;
+            message_text = s.asUtf8() orelse return error.InvalidValue;
         }
-        out.notify_type = @fromBackingInt((try r.ctxEnumerated(8)));
-        out.ack_required = null;
-        if ((try r.peek()).isContext(9)) out.ack_required = try r.ctxBool(9);
-        out.from_state = null;
-        if ((try r.peek()).isContext(10)) out.from_state = @fromBackingInt((try r.ctxEnumerated(10)));
-        out.to_state = @fromBackingInt((try r.ctxEnumerated(11)));
-        out.values = null;
-        if (!r.atEnd()) out.values = try r.openedBlock(12);
+        const notify_type: NotifyType = @fromBackingInt((try r.ctxEnumerated(8)));
+        var ack_required: ?bool = null;
+        if ((try r.peek()).isContext(9)) ack_required = try r.ctxBool(9);
+        var from_state: ?EventState = null;
+        if ((try r.peek()).isContext(10)) from_state = @fromBackingInt((try r.ctxEnumerated(10)));
+        const to_state: EventState = @fromBackingInt((try r.ctxEnumerated(11)));
+        var values: ?[]const u8 = null;
+        if (!r.atEnd()) values = try r.openedBlock(12);
         if (!r.atEnd()) return error.InvalidParameter;
-        return out;
+        return .{
+            .process_id = process_id,
+            .initiating_device = initiating_device,
+            .event_object = event_object,
+            .time_stamp = time_stamp,
+            .notification_class = notification_class,
+            .priority = priority,
+            .event_type = event_type,
+            .message_text = message_text,
+            .notify_type = notify_type,
+            .ack_required = ack_required,
+            .from_state = from_state,
+            .to_state = to_state,
+            .values = values,
+        };
     }
 };
 
@@ -869,14 +885,13 @@ pub const PropertyReference = struct {
     }
 
     pub fn decode(r: *tag.Reader) Error!PropertyReference {
-        var out: PropertyReference = undefined;
-        out.object = try r.ctxObjectId(0);
-        out.property = @fromBackingInt(try r.ctxEnumerated(1));
-        out.array_index = null;
-        out.device = null;
-        if (!r.atEnd() and (try r.peek()).isContext(2)) out.array_index = try narrow32(try r.ctxUnsigned(2));
-        if (!r.atEnd() and (try r.peek()).isContext(3)) out.device = try r.ctxObjectId(3);
-        return out;
+        const object = try r.ctxObjectId(0);
+        const property: types.PropertyIdentifier = @fromBackingInt(try r.ctxEnumerated(1));
+        var array_index: ?u32 = null;
+        var device: ?ObjectId = null;
+        if (!r.atEnd() and (try r.peek()).isContext(2)) array_index = try narrow32(try r.ctxUnsigned(2));
+        if (!r.atEnd() and (try r.peek()).isContext(3)) device = try r.ctxObjectId(3);
+        return .{ .object = object, .property = property, .array_index = array_index, .device = device };
     }
 
     pub fn encodeCtx(self: PropertyReference, w: *tag.Writer, n: u32) Error!void {
