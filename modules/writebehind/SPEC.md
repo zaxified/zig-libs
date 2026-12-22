@@ -7,7 +7,7 @@
 **Scope:** mvp — Ehcache 3 write-behind (surveyed 2026-09-30)
 **Audit:** review 2026-08-06 · mutation 2026-12-15 (334/351, 17 eq) · src 22bb67bec06a96f6
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — write-behind cache (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — write-behind cache (keyword review, 2026-10-07) · panic 2026-12-22 (failed COMMIT rolled back; no stale read-through copy; `recover` while serving flushes in order)
 
 **Performance:** not measured
 
@@ -415,8 +415,25 @@ wire format of its own; WAL records, checksums and torn tails are `jobqueue`'s a
   and sink-write optimization on top, not something correctness rests on.
 - **No distributed or cross-process operation, no multi-key sink transactions** (see *Threat model*).
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Sink` methods, `KvtreeSink`, `MapSink`, `SqlSink.init` / `deinit` /
+`sink`, `Coordinator.init` / `deinit` / `deinitNoFlush` / `put` / `del` / `get` / `drain` / `flushAll` / `sync` /
+`recover` / `pendingCount` / `poisonedCount` / `droppedOrphanCount` / `poisoned` / `resolvePoisonedDeletes` /
+`freePoisoned` / `inFlightCount` / `cacheStats`) was read for locks left held, waiters never woken, records lost or
+flushed twice, `assert` on caller sequences, and trust in the WAL. Fixed: (1, HIGH) `SqlSink.writeBatch` returned a
+failed COMMIT without a ROLLBACK; where the transaction stays open (SQLite busy) the per-record fallback wrote into
+it, "succeeded" and was acked, never committed. (2, MED) `get` of a key whose pending write was not in the cache
+(value over the budget) cached the sink's old value, which stayed after the flush; such a read is now returned
+without being cached, and so is a value the cache does not admit (it used to read as absent). (3, MED) `recover`
+called while flushes were in flight replayed a key's newer record past the older one a worker held, so the older
+value landed last (and a failing write reached `markInFlight`'s `assert`); it now flushes in order. A WAL record with
+an over-long key, which overran `recover`'s key buffer, is refused by `jobqueue`. The remaining `assert`
+(`markInFlight`) is internal with these two paths closed.
+
 ## Backlog / deferred
-- none.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `recover` reports success when the WAL cannot be read** — a `dequeue` failure (out of memory) ends its loop as an empty queue does.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `put` / `del` can fail after the record is durable** — an allocation failure in the orphan or tombstone registration returns an error for a write that will still be flushed.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `error.Canceled` is swallowed by the waits of `awaitCapacity` and `flushAll`** — they end by their deadline instead.
 
 ## Anchoring
 

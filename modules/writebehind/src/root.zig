@@ -610,6 +610,8 @@ pub const Coordinator = struct {
     /// and avoids a general-purpose alloc+free pair per key on every tick.
     scratch: std.ArrayList([]u8) = .empty,
     scratch_arena: std.heap.ArenaAllocator = undefined,
+    /// The last `get` result that was not put in the cache.
+    read_buf: []u8 = &.{},
 
     // completion channel (worker → coordinator)
     completion_lock: SpinLock = .{},
@@ -703,6 +705,7 @@ pub const Coordinator = struct {
         self.scratch.deinit(self.gpa);
         self.scratch_arena.deinit();
         const gpa = self.gpa;
+        gpa.free(self.read_buf);
         gpa.destroy(self);
     }
 
@@ -739,6 +742,7 @@ pub const Coordinator = struct {
         self.scratch.deinit(self.gpa);
         self.scratch_arena.deinit();
         const gpa = self.gpa;
+        gpa.free(self.read_buf);
         gpa.destroy(self);
     }
 
@@ -833,10 +837,20 @@ pub const Coordinator = struct {
         if (!self.sink.canRead()) return null;
         const owned = self.sink.read(self.gpa, key) catch return error.SinkReadFailed;
         const buf = owned orelse return null;
-        defer self.gpa.free(buf);
-        self.cache.put(key, buf, 0, 0, 0);
-        _ = self.cache.markClean(key); // read-through fill is not a pending write
-        return self.cache.get(key, 0, 0);
+        // While a write of this key waits outside the cache (too large for it,
+        // or evicted), what the sink holds is about to be replaced: caching it
+        // would outlive the flush.
+        if (!self.orphans.contains(key) and !self.in_flight.contains(key)) {
+            self.cache.put(key, buf, 0, 0, 0);
+            _ = self.cache.markClean(key); // read-through fill is not a pending write
+            if (self.cache.get(key, 0, 0)) |v| {
+                self.gpa.free(buf);
+                return v;
+            }
+        }
+        self.gpa.free(self.read_buf);
+        self.read_buf = buf;
+        return buf;
     }
 
     // ── flush machinery ───────────────────────────────────────────────────────
@@ -914,6 +928,9 @@ pub const Coordinator = struct {
     /// harmless idempotent overwrite. Call once after `init` over a non-empty
     /// WAL, before serving. Synchronous (does not use the pool).
     pub fn recover(self: *Coordinator) RecoverError!void {
+        // Called while serving: replaying here would write a key's newer record
+        // past the older one a worker still holds. Flush in order instead.
+        if (self.in_flight.count() > 0) return self.flushAll() catch error.SinkWriteFailed;
         while (self.wal.dequeue(.{ .visibility_timeout_ns = vis_timeout_ns }) catch null) |lease| {
             const op: Op = if (std.mem.eql(u8, lease.job_type, "del")) .del else .put;
             const res = switch (op) {
@@ -5701,4 +5718,63 @@ test "coalesce_writes: a dead-lettered record of a key is not cancelled by the k
     try c.put("bad", "y");
     try testing.expectEqual(@as(usize, 1), c.wal.deadLetterCount()); // still listed for the operator
     try testing.expectEqual(@as(usize, 1), c.pendingCount());
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep: a value over the cache budget is not shadowed by an older read-through copy" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var c = try Coordinator.init(testing.allocator, .{
+        .io = rig.threaded.io(),
+        .sink = rig.sink.sink(),
+        .wal_store = rig.wal_sim.storage(),
+        .wal_path = "wal.jq",
+        .max_cache_bytes = 64,
+        .max_cache_entries = 16,
+        .n_workers = 1,
+    });
+    defer c.deinit();
+    try c.put("k", "old");
+    try c.flushAll();
+    const big: [200]u8 = @splat('n');
+    try c.put("k", &big);
+    _ = try c.get("k"); // the sink still holds the old value here
+    try c.flushAll();
+    try testing.expectEqualStrings(&big, (try c.get("k")).?);
+    try testing.expectEqualStrings(&big, (try c.get("k")).?);
+}
+
+test "sweep: recover while a flush is in flight does not let the older write land last" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var wal_sim = SimStorage.init(testing.allocator);
+    defer wal_sim.deinit();
+    var hs: HoldFirstSink = .{ .inner = MapSink.init(testing.allocator), .io = threaded.io() };
+    defer hs.inner.deinit();
+    const c = try Coordinator.init(testing.allocator, .{
+        .io = threaded.io(),
+        .sink = .{ .ptr = &hs, .vtable = &HoldFirstSink.vt },
+        .wal_store = wal_sim.storage(),
+        .wal_path = "wal.jq",
+        .max_cache_bytes = 1 << 20,
+        .max_cache_entries = 64,
+        .n_workers = 1,
+    });
+    defer c.deinit();
+    try c.put("k", "v1");
+    c.drain();
+    while (hs.entered.load(.acquire) == 0) try threaded.io().sleep(.fromMilliseconds(1), .awake);
+    try c.put("k", "v2");
+    const opener = try std.Thread.spawn(.{}, struct {
+        fn f(s: *HoldFirstSink) void {
+            s.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            s.open.store(true, .release);
+        }
+    }.f, .{&hs});
+    defer opener.join();
+    try c.recover();
+    try c.flushAll();
+    try testing.expectEqualStrings("v2", hs.inner.peek("k").?);
 }
