@@ -13,6 +13,7 @@ const params = @import("params.zig");
 const corpus = @import("testdata/corpus.zig");
 const zstd = @import("root.zig");
 const seqapi = @import("seqapi.zig");
+const ldm = @import("ldm.zig");
 
 const Compressor = frame.Compressor;
 
@@ -572,4 +573,564 @@ test "the tables a layout leaves valid end where its own tables end (ZSTD_cwksp 
     try comp.begin(cp_small, 2000, opts, false, .{});
     try std.testing.expectEqual(@as(u32, 1), comp.n_workspace_allocs);
     try std.testing.expectEqual(small_end, comp.tables_valid);
+}
+
+// ---- batch 6: frame header fields, window growth, RLE and split blocks, sequence corners ----
+
+const BlockInfo = struct { at: usize, last: bool, kind: u2, size: usize, next: usize };
+
+/// The length of the frame header of `f` (RFC 8878 3.1.1.1), read from its own bytes.
+fn headerLen(f: []const u8) usize {
+    const fhd = f[4];
+    const single = fhd & 0x20 != 0;
+    const dict_len = ([_]usize{ 0, 1, 2, 4 })[fhd & 3];
+    const fcs_len: usize = switch (fhd >> 6) {
+        0 => if (single) 1 else 0,
+        1 => 2,
+        2 => 4,
+        else => 8,
+    };
+    return 4 + 1 + (if (single) @as(usize, 0) else 1) + dict_len + fcs_len;
+}
+
+/// The block header at `at` (RFC 8878 3.1.1.2): kind 0 raw, 1 RLE, 2 compressed.
+fn blockInfo(f: []const u8, at: usize) BlockInfo {
+    const h = std.mem.readInt(u24, f[at..][0..3], .little);
+    const kind: u2 = @truncate(h >> 1);
+    const size: usize = h >> 3;
+    return .{ .at = at, .last = h & 1 != 0, .kind = kind, .size = size, .next = at + 3 + (if (kind == 1) @as(usize, 1) else size) };
+}
+
+fn noise(buf: []u8, seed: u32) void {
+    var x = seed;
+    for (buf) |*b| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        b.* = @truncate(x >> 8);
+    }
+}
+
+test "the frame header: a dictionary ID of 1, 2 and 4 bytes, a content size of 8 bytes (RFC 8878 3.1.1.1)" {
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var src: [1000]u8 = undefined;
+    words(&src, 61);
+    var dst: [2048]u8 = undefined;
+    const small = params.getInternal(3, 100, 0, .no_attach_dict);
+    const cases = [_]struct { id: u32, fhd: u8, bytes: []const u8 }{
+        .{ .id = 0x7e, .fhd = 0x21, .bytes = &.{0x7e} },
+        .{ .id = 0x1234, .fhd = 0x22, .bytes = &.{ 0x34, 0x12 } },
+        .{ .id = 0x12345678, .fhd = 0x23, .bytes = &.{ 0x78, 0x56, 0x34, 0x12 } },
+    };
+    for (cases) |c| {
+        // single segment (the window holds the 100 bytes), one-byte content size
+        try comp.beginAdvanced("", small, .{ .content_size = true, .checksum = false }, 100);
+        comp.dict_id = c.id;
+        @memset(&dst, 0xaa);
+        const n = try comp.compressContinue(&dst, src[0..100], false);
+        try std.testing.expectEqualSlices(u8, &.{ 0x28, 0xb5, 0x2f, 0xfd, c.fhd }, dst[0..5]);
+        try std.testing.expectEqualSlices(u8, c.bytes, dst[5..][0..c.bytes.len]);
+        const hl = 5 + c.bytes.len + 1;
+        try std.testing.expectEqual(@as(u8, 100), dst[hl - 1]);
+        try std.testing.expectEqual(hl, headerLen(&dst));
+        try std.testing.expectEqual(@as(u8, 0), dst[hl] & 1); // the first block follows at once, not the last
+        try std.testing.expect(n > hl + 3);
+    }
+
+    // 2^33 bytes pledged: not single segment (a window descriptor), eight bytes of size
+    const big = params.getInternal(3, 1 << 33, 0, .no_attach_dict);
+    try comp.beginAdvanced("", big, .{ .content_size = true, .checksum = false }, 1 << 33);
+    @memset(&dst, 0xaa);
+    const n = try comp.compressContinue(&dst, src[0..1000], false);
+    const wd: u8 = @intCast((big.window_log - 10) << 3);
+    try std.testing.expectEqualSlices(u8, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0xc0, wd, 0, 0, 0, 0, 2, 0, 0, 0 }, dst[0..14]);
+    try std.testing.expectEqual(@as(usize, 14), headerLen(&dst));
+    try std.testing.expectEqual(@as(u8, 0), dst[14] & 1);
+    try std.testing.expect(n > 14 + 3);
+}
+
+test "a LocalCDict is empty after deinit, and a context cannot be copied onto itself" {
+    const gpa = std.testing.allocator;
+    var dict: [3000]u8 = undefined;
+    words(&dict, 62);
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var local: frame.LocalCDict = .{ .cdict = undefined, .made = false };
+    try comp.initStream2(.{ .level = 3, .checksum = false, .dict = .{ .raw = .{ .bytes = &dict } } }, 1000, null, false, &local);
+    try std.testing.expect(local.made);
+    local.deinit();
+    try std.testing.expect(!local.made);
+    local.deinit(); // nothing left to free
+
+    const cp = params.getInternal(3, 1000, 0, .no_attach_dict);
+    try comp.begin(cp, 1000, .{ .level = 3, .checksum = false }, false, .{});
+    try std.testing.expectError(error.StageWrong, comp.copyFrom(&comp, null));
+}
+
+test "a CDict frame of a known size: the switches are settled before the window grows, a size of 1 grows nothing" {
+    // ZSTD_compressBegin_usingCDict_internal: ZSTD_CCtxParams_init_internal
+    // resolves the row match finder and the post-splitter on the CDict's
+    // parameters, then the window log is raised to the (limited) source size
+    if (!params.all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var dict: [2000]u8 = undefined;
+    words(&dict, 63);
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var lazy = try cdict.CDict.init(gpa, &dict, 5);
+    defer lazy.deinit();
+    try std.testing.expect(lazy.ms.cp.window_log <= 14); // the row match finder wants more than 2^14
+    _ = try comp.beginUsingCDictAdvanced(&lazy, .{}, 1);
+    try std.testing.expectEqual(lazy.ms.cp.window_log, comp.cp.window_log);
+    _ = try comp.beginUsingCDictAdvanced(&lazy, .{}, 100_000);
+    try std.testing.expectEqual(@as(u32, 17), comp.cp.window_log);
+    try std.testing.expect(!comp.c.ms.use_row);
+
+    var ultra = try cdict.CDict.init(gpa, &dict, 19);
+    defer ultra.deinit();
+    try std.testing.expect(ultra.ms.cp.window_log < 17); // the post-splitter wants 2^17
+    _ = try comp.beginUsingCDictAdvanced(&ultra, .{}, 100_000);
+    try std.testing.expectEqual(@as(u32, 17), comp.cp.window_log);
+    try std.testing.expect(!comp.c.split_blocks);
+}
+
+test "a stream's buffers: the input one unless stable_in_buffer, the output one unless stable_out_buffer (ZSTD_estimateCStreamSize)" {
+    const gpa = std.testing.allocator;
+    const cp = params.getInternal(3, params.unknown_size, 0, .no_attach_dict);
+    const window: usize = @as(usize, 1) << @intCast(cp.window_log);
+    const block: usize = @min(128 << 10, window);
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    for ([_]bool{ false, true }) |buffered| for ([_]bool{ false, true }) |stable_in| for ([_]bool{ false, true }) |stable_out| {
+        try comp.begin(cp, null, .{ .level = 3, .checksum = false, .advanced = .{ .stable_in_buffer = stable_in, .stable_out_buffer = stable_out } }, buffered, .{});
+        try std.testing.expectEqual(if (buffered and !stable_in) window + block else 0, comp.in_buff.len);
+        try std.testing.expectEqual(if (buffered and !stable_out) frame.compressBound(block) + 1 else 0, comp.out_buff.len);
+    };
+}
+
+test "external sequences (the multithreaded jobs'): a block under 7 bytes skips them by bytes from btopt on, a block takes them, a producer cannot be combined" {
+    if (!params.all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    inline for (.{ params.Strategy.btlazy2, params.Strategy.btopt, params.Strategy.btultra }) |strat| {
+        var comp: Compressor = .initEmpty(gpa);
+        defer comp.deinit();
+        var local: frame.LocalCDict = .{ .cdict = undefined, .made = false };
+        try comp.initStream2(.{ .level = 3, .checksum = false, .advanced = .{ .strategy = strat } }, 5, null, false, &local);
+        var seqs = [_]ldm.RawSeq{.{ .offset = 1, .lit_length = 0, .match_length = 100 }};
+        comp.c.extern_seqs = .{ .seq = &seqs, .size = 1 };
+        var dst: [64]u8 = undefined;
+        _ = try comp.compressContinue(&dst, "abcde", false);
+        try std.testing.expectEqual(@as(usize, 0), comp.c.extern_seqs.pos);
+        if (@backingInt(strat) >= @backingInt(params.Strategy.btopt)) {
+            // ZSTD_ldm_skipRawSeqStoreBytes
+            try std.testing.expectEqual(@as(usize, 5), comp.c.extern_seqs.pos_in_sequence);
+            try std.testing.expectEqual(@as(u32, 100), seqs[0].match_length);
+        } else {
+            // ZSTD_ldm_skipSequences
+            try std.testing.expectEqual(@as(usize, 0), comp.c.extern_seqs.pos_in_sequence);
+            try std.testing.expectEqual(@as(u32, 95), seqs[0].match_length);
+        }
+    }
+
+    var src: [2000]u8 = undefined;
+    words(src[0..1000], 64);
+    @memcpy(src[1000..], src[0..1000]);
+    const dst = try gpa.alloc(u8, 8192);
+    defer gpa.free(dst);
+    var local: frame.LocalCDict = .{ .cdict = undefined, .made = false };
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    try comp.initStream2(.{ .level = 3, .checksum = false }, 2000, null, false, &local);
+    var one = [_]ldm.RawSeq{.{ .offset = 1000, .lit_length = 1000, .match_length = 1000 }};
+    comp.c.extern_seqs = .{ .seq = &one, .size = 1 };
+    var n = try comp.compressContinue(dst, &src, false);
+    n += try comp.writeEpilogue(dst[n..]);
+    try std.testing.expectEqual(@as(usize, 1), comp.c.extern_seqs.pos); // taken
+    try decodesTo(gpa, dst[0..n], &src);
+
+    var rp: RunProducer = .{ .n_seq = 0, .n_lit = 1 };
+    try comp.initStream2(.{ .level = 3, .checksum = false, .sequence_producer = rp.producer() }, 2000, null, false, &local);
+    var two = [_]ldm.RawSeq{.{ .offset = 1000, .lit_length = 1000, .match_length = 1000 }};
+    comp.c.extern_seqs = .{ .seq = &two, .size = 1 };
+    try std.testing.expectError(error.ParameterCombinationUnsupported, comp.compressContinue(dst, &src, false));
+}
+
+/// A sequence producer for a block of one byte repeated: `n_seq` matches at
+/// offset 1 and `n_lit` literals in all, the first of them before the first
+/// match (n_seq 0, or a block that is not a run: literals only).
+const RunProducer = struct {
+    n_seq: u32,
+    n_lit: u32,
+
+    fn producer(p: *RunProducer) seqapi.SequenceProducer {
+        return .{ .context = p, .produce = produce };
+    }
+
+    fn produce(ctx: ?*anyopaque, out: []seqapi.Sequence, src: []const u8, dict: []const u8, level: i32, window_size: usize) seqapi.SequenceProducer.ProduceError!usize {
+        _ = dict;
+        _ = level;
+        _ = window_size;
+        const p: *RunProducer = @ptrCast(@alignCast(ctx.?));
+        if (p.n_seq == 0 or src[0] != 'z') {
+            out[0] = delim(@intCast(src.len));
+            return 1;
+        }
+        const total: u32 = @intCast(src.len - p.n_lit);
+        const base = total / p.n_seq;
+        var i: u32 = 0;
+        while (i < p.n_seq) : (i += 1) {
+            const ml = if (i + 1 == p.n_seq) total - base * (p.n_seq - 1) else base;
+            out[i] = .{ .offset = 1, .lit_length = if (i == 0) 1 else 0, .match_length = ml };
+        }
+        out[p.n_seq] = delim(p.n_lit - 1);
+        return p.n_seq + 1;
+    }
+};
+
+/// The block of a run of 1024 'z' made by `p`: the frame's first block, or
+/// (`after_first`) its second, after a raw block of "abc".
+fn runBlock(comp: *Compressor, dst: []u8, p: *RunProducer, after_first: bool, adv: params.Advanced) !BlockInfo {
+    var local: frame.LocalCDict = .{ .cdict = undefined, .made = false };
+    const run: [1024]u8 = @splat('z');
+    try comp.initStream2(.{ .level = 3, .checksum = false, .advanced = adv, .sequence_producer = p.producer() }, if (after_first) 1027 else 1024, null, false, &local);
+    var n: usize = 0;
+    if (after_first) n += try comp.compressContinue(dst, "abc", false);
+    n += try comp.compressContinue(dst[n..], &run, true);
+    const first = blockInfo(dst, headerLen(dst));
+    return if (after_first) blockInfo(dst, first.next) else first;
+}
+
+test "a run is an RLE block exactly when it compresses to fewer than 25 bytes (ZSTD_compressBlock_internal, ZSTD_compressSeqStore_singleBlock)" {
+    // the compressed size is read off the same run as the frame's first block
+    // (never RLE); behind a raw block the entropy tables are the same
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    const dst = try gpa.alloc(u8, 4096);
+    defer gpa.free(dst);
+    inline for (.{ false, true }) |split| {
+        var adv: params.Advanced = .{};
+        if (split) adv.split_after_sequences = .enable;
+        var below = false;
+        var at = false;
+        var above = false;
+        for ([_]u32{ 12, 13, 20, 40, 100 }) |n_lit| {
+            var n: u32 = 1;
+            while (n <= 200) : (n += 1) {
+                var p: RunProducer = .{ .n_seq = n, .n_lit = n_lit };
+                const alone = try runBlock(&comp, dst, &p, false, adv);
+                if (alone.kind == 1) std.debug.print("split={} n_seq={d} alone is RLE\n", .{ split, n });
+                try std.testing.expect(alone.kind != 1);
+                const c_size: usize = if (alone.kind == 2) alone.size else 0;
+                const second = try runBlock(&comp, dst, &p, true, adv);
+                if ((c_size < 25) != (second.kind == 1)) std.debug.print("split={} n_seq={d} n_lit={d} alone kind={d} size={d} second kind={d} size={d}\n", .{ split, n, n_lit, alone.kind, alone.size, second.kind, second.size });
+                try std.testing.expectEqual(c_size < 25, second.kind == 1);
+                below = below or c_size < 25;
+                at = at or c_size == 25;
+                above = above or c_size > 25;
+            }
+        }
+        if (!(below and at and above)) std.debug.print("split={} below={} at={} above={}\n", .{ split, below, at, above });
+        try std.testing.expect(below and at and above);
+    }
+}
+
+test "ZSTD_maybeRLE: with a target block size a run is an RLE block with fewer than 4 sequences and 10 literals only" {
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    const dst = try gpa.alloc(u8, 4096);
+    defer gpa.free(dst);
+    const adv: params.Advanced = .{ .target_c_block_size = 1500 };
+    const cases = [_]struct { n_seq: u32, n_lit: u32, rle: bool }{
+        .{ .n_seq = 3, .n_lit = 9, .rle = true },
+        .{ .n_seq = 1, .n_lit = 9, .rle = true },
+        .{ .n_seq = 3, .n_lit = 10, .rle = false },
+        .{ .n_seq = 4, .n_lit = 9, .rle = false },
+        .{ .n_seq = 5, .n_lit = 9, .rle = false },
+        .{ .n_seq = 3, .n_lit = 14, .rle = false },
+    };
+    for (cases) |c| {
+        var p: RunProducer = .{ .n_seq = c.n_seq, .n_lit = c.n_lit };
+        const b = try runBlock(&comp, dst, &p, true, adv);
+        try std.testing.expectEqual(c.rle, b.kind == 1);
+    }
+
+    // a block that does not compress (noise): the superblock gives it up, one raw block
+    var src: [1024]u8 = undefined;
+    noise(&src, 0x9e3779b9);
+    src[0] = 'q';
+    var p: RunProducer = .{ .n_seq = 0, .n_lit = 1 };
+    var local: frame.LocalCDict = .{ .cdict = undefined, .made = false };
+    try comp.initStream2(.{ .level = 3, .checksum = false, .advanced = adv, .sequence_producer = p.producer() }, 1027, null, false, &local);
+    var n = try comp.compressContinue(dst, "abc", false);
+    n += try comp.compressContinue(dst[n..], &src, true);
+    var all: [1027]u8 = undefined;
+    @memcpy(all[0..3], "abc");
+    @memcpy(all[3..], &src);
+    const b2 = blockInfo(dst, blockInfo(dst, headerLen(dst)).next);
+    try std.testing.expectEqual(@as(u2, 0), b2.kind);
+    try std.testing.expectEqual(@as(usize, 1024), b2.size);
+    try decodesTo(gpa, dst[0..n], &all);
+}
+
+test "generateSequences with split blocks: a last block under 7 bytes is refused (ZSTD_compressBlock_splitBlock)" {
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var out: [16]seqapi.Sequence = undefined;
+    try std.testing.expectError(error.SequenceProducerFailed, comp.generateSequences(&out, "abc", .{ .level = 3, .checksum = false, .advanced = .{ .split_after_sequences = .enable } }));
+}
+
+const Seg = struct { noise: bool, len: usize };
+
+fn splitInput(gpa: std.mem.Allocator, layout: []const Seg) ![]u8 {
+    var total: usize = 0;
+    for (layout) |s| total += s.len;
+    const buf = try gpa.alloc(u8, total);
+    var at: usize = 0;
+    for (layout, 0..) |s, i| {
+        if (s.noise) noise(buf[at..][0..s.len], @intCast(0x1000 + i)) else words(buf[at..][0..s.len], 70 + i);
+        at += s.len;
+    }
+    return buf;
+}
+
+test "split blocks over text and noise: every partition, a raw one in the middle and a raw last one with trailing literals, decodes (ZSTD_compressBlock_splitBlock)" {
+    if (!params.all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const layouts = [_][]const Seg{
+        &.{ .{ .noise = false, .len = 30000 }, .{ .noise = true, .len = 20000 }, .{ .noise = false, .len = 30000 }, .{ .noise = true, .len = 20000 } },
+        &.{ .{ .noise = true, .len = 15000 }, .{ .noise = false, .len = 40000 }, .{ .noise = true, .len = 15000 }, .{ .noise = false, .len = 30000 } },
+        &.{ .{ .noise = false, .len = 20000 }, .{ .noise = true, .len = 12000 }, .{ .noise = false, .len = 20000 }, .{ .noise = true, .len = 12000 }, .{ .noise = false, .len = 20000 }, .{ .noise = true, .len = 8000 } },
+        &.{ .{ .noise = false, .len = 50000 }, .{ .noise = true, .len = 30000 } },
+        &.{ .{ .noise = true, .len = 30000 }, .{ .noise = false, .len = 50000 }, .{ .noise = true, .len = 3000 } },
+    };
+    const dst = try gpa.alloc(u8, 140_000);
+    defer gpa.free(dst);
+    const part = try gpa.alloc(u8, 140_000);
+    defer gpa.free(part);
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    for (layouts) |layout| {
+        const src = try splitInput(gpa, layout);
+        defer gpa.free(src);
+        for ([_]i32{ 3, 7, 12, 16, 19 }) |level| {
+            // 16 and up: the block splitter of the encoder (btopt and larger, window 2^17 and up)
+            const opts: frame.Options = .{ .level = level, .checksum = false, .advanced = if (level >= 16) .{} else .{ .split_after_sequences = .enable } };
+            const n = try comp.compressFrame(dst, src, opts);
+            try decodesTo(gpa, dst[0..n], src);
+            if (level == 3) continue;
+            // a partition that starts with 0..2 bytes of room left is refused, not a bad slice
+            var at = headerLen(dst);
+            while (true) {
+                const b = blockInfo(dst, at);
+                for ([_]usize{ 0, 1, 2 }) |extra| {
+                    const room = b.next + extra;
+                    if (room < 18 or room >= n) continue;
+                    if (comp.compressFrame(part[0..room], src, opts)) |m| {
+                        try decodesTo(gpa, part[0..m], src);
+                    } else |e| try std.testing.expectEqual(error.DstSizeTooSmall, e);
+                }
+                if (b.last) break;
+                at = b.next;
+            }
+        }
+    }
+}
+
+/// A block of `seqs` and bytes that follow them: 12 sequences of random
+/// lengths and offsets over eight letters, and 10 trailing literals.
+fn seqBlock(buf: []u8, seqs: []seqapi.Sequence, seed: u32) usize {
+    var st = seed;
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        st = st *% 1664525 +% 1013904223;
+        const ll: u32 = 3 + (st >> 16) % 9;
+        var k: u32 = 0;
+        while (k < ll) : (k += 1) {
+            st = st *% 1664525 +% 1013904223;
+            buf[pos] = "abcdefgh"[(st >> 16) % 8];
+            pos += 1;
+        }
+        st = st *% 1664525 +% 1013904223;
+        const ml: u32 = 4 + (st >> 16) % 12;
+        st = st *% 1664525 +% 1013904223;
+        const off: u32 = 1 + (st >> 16) % @as(u32, @intCast(pos));
+        k = 0;
+        while (k < ml) : (k += 1) {
+            buf[pos] = buf[pos - off];
+            pos += 1;
+        }
+        seqs[i] = .{ .offset = off, .lit_length = ll, .match_length = ml };
+    }
+    var k: usize = 0;
+    while (k < 10) : (k += 1) {
+        st = st *% 1664525 +% 1013904223;
+        buf[pos] = "abcdefgh"[(st >> 16) % 8];
+        pos += 1;
+    }
+    seqs[12] = delim(10);
+    return pos;
+}
+
+test "a block of no sequences hands the old sequence tables on (ZSTD_entropyCompressSeqStore_internal)" {
+    // block 3 of [B, q-run, B] is block 2 of [B, B]: the run's block has no
+    // sequences, and the tables of B stand for the block after it
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var blk: [400]u8 = undefined;
+    var bseqs: [13]seqapi.Sequence = undefined;
+    const len = seqBlock(&blk, &bseqs, 77);
+    const q: [100]u8 = @splat('q');
+    var src_a: [1000]u8 = undefined;
+    @memcpy(src_a[0..len], blk[0..len]);
+    @memcpy(src_a[len..][0..100], &q);
+    @memcpy(src_a[len + 100 ..][0..len], blk[0..len]);
+    const sa = src_a[0 .. 2 * len + 100];
+    var seqs_a: [27]seqapi.Sequence = undefined;
+    @memcpy(seqs_a[0..13], &bseqs);
+    seqs_a[13] = delim(100);
+    @memcpy(seqs_a[14..27], &bseqs);
+    var src_b: [800]u8 = undefined;
+    @memcpy(src_b[0..len], blk[0..len]);
+    @memcpy(src_b[len..][0..len], blk[0..len]);
+    const sb = src_b[0 .. 2 * len];
+    var seqs_b: [26]seqapi.Sequence = undefined;
+    @memcpy(seqs_b[0..13], &bseqs);
+    @memcpy(seqs_b[13..26], &bseqs);
+    const opts: frame.Options = .{ .level = 7, .checksum = false, .advanced = .{ .block_delimiters = .explicit } };
+    var fa: [2048]u8 = undefined;
+    var fb: [2048]u8 = undefined;
+    const na = try comp.compressSequences(&fa, &seqs_a, sa, opts);
+    const nb = try comp.compressSequences(&fb, &seqs_b, sb, opts);
+    try decodesTo(gpa, fa[0..na], sa);
+    try decodesTo(gpa, fb[0..nb], sb);
+    const a1 = blockInfo(&fa, headerLen(&fa));
+    const a2 = blockInfo(&fa, a1.next);
+    const a3 = blockInfo(&fa, a2.next);
+    const b1 = blockInfo(&fb, headerLen(&fb));
+    const b2 = blockInfo(&fb, b1.next);
+    try std.testing.expectEqual(@as(u2, 2), a2.kind);
+    try std.testing.expectEqual(@as(u2, 2), a3.kind);
+    try std.testing.expectEqualSlices(u8, fb[b2.at..b2.next], fa[a3.at..a3.next][0..]);
+}
+
+test "compressSequencesAndLiterals: the literal limit is libzstd 1.5.7's 128 KB, not max_block_size or the window; and its refusals" {
+    // zstd_compress.c:7536 (`compressedSeqsSize > blockSizeMax`) after
+    // huf_compress.c:1352 (HUF_BLOCKSIZE_MAX); frames and errors measured on
+    // libzstd 1.5.7 (ZSTD_compressSequencesAndLiterals, level 3, one block of
+    // 'q' literals, `ZSTD_c_maxBlockSize` / `ZSTD_c_windowLog` as listed)
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    const q = try gpa.alloc(u8, 300_000);
+    defer gpa.free(q);
+    @memset(q, 'q');
+    const dst = try gpa.alloc(u8, 4096);
+    defer gpa.free(dst);
+    const Case = struct { n: u32, max_block: ?u32, wlog: ?u32, want: []const u8 };
+    const cases = [_]Case{
+        .{ .n = 1024, .max_block = 1024, .wlog = null, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x00, 0x03, 0x25, 0x00, 0x00, 0x05, 0x40, 0x71, 0x00 } },
+        .{ .n = 1025, .max_block = 1024, .wlog = null, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x01, 0x03, 0x25, 0x00, 0x00, 0x15, 0x40, 0x71, 0x00 } },
+        .{ .n = 1100, .max_block = 1024, .wlog = null, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x4c, 0x03, 0x25, 0x00, 0x00, 0xc5, 0x44, 0x71, 0x00 } },
+        .{ .n = 2000, .max_block = 1024, .wlog = null, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x60, 0xd0, 0x06, 0x25, 0x00, 0x00, 0x05, 0x7d, 0x71, 0x00 } },
+        .{ .n = 1025, .max_block = null, .wlog = 10, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x00, 0x01, 0x03, 0x25, 0x00, 0x00, 0x15, 0x40, 0x71, 0x00 } },
+        .{ .n = 2000, .max_block = null, .wlog = 10, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x00, 0xd0, 0x06, 0x25, 0x00, 0x00, 0x05, 0x7d, 0x71, 0x00 } },
+        .{ .n = 5000, .max_block = null, .wlog = 10, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x00, 0x88, 0x12, 0x2d, 0x00, 0x00, 0x8d, 0x38, 0x01, 0x71, 0x00 } },
+        .{ .n = 131072, .max_block = null, .wlog = null, .want = &.{ 0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0x02, 0x00, 0x2d, 0x00, 0x00, 0x0d, 0x00, 0x20, 0x71, 0x00 } },
+    };
+    for (cases) |c| {
+        const opts: frame.Options = .{ .level = 3, .checksum = false, .advanced = .{ .block_delimiters = .explicit, .max_block_size = c.max_block, .window_log = c.wlog } };
+        const n = try comp.compressSequencesAndLiterals(dst, &.{delim(c.n)}, q[0..c.n], c.n, opts);
+        try std.testing.expectEqualSlices(u8, c.want, dst[0..n]);
+        if (c.wlog == null) try decodesTo(gpa, dst[0..n], q[0..c.n]);
+    }
+    const expl: frame.Options = .{ .level = 3, .checksum = false, .advanced = .{ .block_delimiters = .explicit } };
+    for ([_]u32{ 131073, 200_000, 300_000 }) |n| {
+        try std.testing.expectError(error.CannotProduceUncompressedBlock, comp.compressSequencesAndLiterals(dst, &.{delim(n)}, q[0..n], n, expl));
+    }
+
+    // two blocks of five literals, as libzstd frames them; a match with no literal before it
+    // (offset 5 into a 100-byte raw dictionary) is no empty frame
+    const ten = "abcdefghij";
+    var n = try comp.compressSequencesAndLiterals(dst, &.{ delim(5), delim(5) }, ten, 10, expl);
+    try std.testing.expectEqualSlices(u8, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x0a, 0x3c, 0x00, 0x00, 0x28, 'a', 'b', 'c', 'd', 'e', 0x00, 0x3d, 0x00, 0x00, 0x28, 'f', 'g', 'h', 'i', 'j', 0x00 }, dst[0..n]);
+    try decodesTo(gpa, dst[0..n], ten);
+    var dict: [100]u8 = undefined;
+    for (&dict, 0..) |*b, i| b.* = ten[i % 10];
+    n = try comp.compressSequencesAndLiterals(dst, &.{ .{ .offset = 5, .lit_length = 0, .match_length = 20 }, delim(0) }, "", 20, .{ .level = 3, .checksum = false, .dict = .{ .raw = .{ .bytes = &dict } }, .advanced = .{ .block_delimiters = .explicit } });
+    try std.testing.expectEqualSlices(u8, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x14, 0x35, 0x00, 0x00, 0x00, 0x01, 0x00, 0xa0, 0x0b, 0x10 }, dst[0..n]);
+    // blocks that do not compress cannot be stored raw without the input
+    try std.testing.expectError(error.CannotProduceUncompressedBlock, comp.compressSequencesAndLiterals(dst, &.{delim(10)}, ten, 10, expl));
+    try std.testing.expectError(error.CannotProduceUncompressedBlock, comp.compressSequencesAndLiterals(dst, &.{ delim(0), delim(10) }, ten, 10, expl));
+    try std.testing.expectError(error.ExternalSequencesInvalid, comp.compressSequencesAndLiterals(dst, &.{delim(0)}, "", 0, expl));
+
+    // at least one end-of-block; the literals consumed entirely and exactly; a bad parameter
+    try std.testing.expectError(error.ExternalSequencesInvalid, comp.compressSequencesAndLiterals(dst, &.{}, "", 0, expl));
+    try std.testing.expectError(error.ExternalSequencesInvalid, comp.compressSequencesAndLiterals(dst, &.{ delim(5), delim(5) }, "abcdefghijk", 10, expl));
+    try std.testing.expectError(error.ParameterOutOfBound, comp.compressSequencesAndLiterals(dst, &.{delim(10)}, "abcdefghij", 10, .{ .level = 3, .checksum = false, .advanced = .{ .block_delimiters = .explicit, .window_log = 99 } }));
+}
+
+test "compressSequences: a block that barely compresses is stored raw (ZSTD_entropyCompressSeqStore)" {
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var dst: [2048]u8 = undefined;
+    const expl: params.Advanced = .{ .block_delimiters = .explicit };
+
+    // 128 uniformly random symbols: the Huffman-coded literals cross the "worth it" line
+    // somewhere in this range; the frame path (ZSTD_entropyCompressSeqStore_wExtLitBuffer)
+    // and the sequence path must put every length on the same side
+    var rp: RunProducer = .{ .n_seq = 0, .n_lit = 1 };
+    var buf: [1024]u8 = undefined;
+    var len: usize = 340;
+    var raw_seen = false;
+    var coded_seen = false;
+    while (len <= 380) : (len += 1) {
+        noise(buf[0..len], 0x2545f491);
+        for (buf[0..len]) |*b| b.* &= 0x7f;
+        const a = try comp.compressSequences(&dst, &.{delim(@intCast(len))}, buf[0..len], .{ .level = 3, .checksum = false, .advanced = expl });
+        const kind_a = blockInfo(&dst, headerLen(&dst)).kind;
+        var f2: [2048]u8 = undefined;
+        _ = a;
+        _ = try comp.compressFrame(&f2, buf[0..len], .{ .level = 3, .checksum = false, .sequence_producer = rp.producer() });
+        const kind_b = blockInfo(&f2, headerLen(&f2)).kind;
+        try std.testing.expectEqual(kind_b, kind_a);
+        // block types libzstd 1.5.7 (ZSTD_compressSequences, level 3) gives for the same bytes:
+        // raw up to 348, compressed 349, raw 350-351, compressed 352-354, raw 355-361,
+        // compressed 362-368, raw 369-371, compressed from 372
+        const coded_ref = (len == 349) or (len >= 352 and len <= 354) or (len >= 362 and len <= 368) or len >= 372;
+        try std.testing.expectEqual(@as(@TypeOf(kind_a), if (coded_ref) 2 else 0), kind_a);
+        raw_seen = raw_seen or kind_a == 0;
+        coded_seen = coded_seen or kind_a == 2;
+    }
+    try std.testing.expect(raw_seen and coded_seen);
+}
+
+test "compressSequencesAndLiterals: whatever the room, a block that does not fit is an error, never a bad slice" {
+    const gpa = std.testing.allocator;
+    var comp: Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    var lits: [600]u8 = undefined;
+    words(&lits, 81);
+    var dst: [1024]u8 = undefined;
+    const expl: frame.Options = .{ .level = 3, .checksum = false, .advanced = .{ .block_delimiters = .explicit } };
+    const full = try comp.compressSequencesAndLiterals(&dst, &.{ delim(300), delim(300) }, &lits, 600, expl);
+    var fits = false;
+    var room: usize = 18; // below it the header may not fit
+    while (room <= full + 32) : (room += 1) {
+        const n = comp.compressSequencesAndLiterals(dst[0..room], &.{ delim(300), delim(300) }, &lits, 600, expl) catch |e| {
+            try std.testing.expectEqual(error.DstSizeTooSmall, e);
+            try std.testing.expect(!fits); // once it fits, more room fits too
+            continue;
+        };
+        fits = true;
+        try std.testing.expectEqual(full, n);
+    }
+    try std.testing.expect(fits);
 }
