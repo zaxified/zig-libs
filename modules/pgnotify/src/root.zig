@@ -275,7 +275,10 @@ pub const Listener = struct {
             const before = l.sessions.load(.acquire);
             l.session(&msg_buf, &msg) catch |e| {
                 if (e == error.Canceled) return;
-                l.handler.call(l.handler.ctx, .{ .disconnected = .{ .err = e, .message = msg } }) catch {};
+                // ignored, but a cancellation is delivered once: swallowed, `cancel` would wait for ever
+                l.handler.call(l.handler.ctx, .{ .disconnected = .{ .err = e, .message = msg } }) catch |he| {
+                    if (he == error.Canceled) return;
+                };
             };
             if (l.stopping.load(.acquire)) return;
             // the first failure in a row (or the first after a session that connected) pauses `reconnect_min`
@@ -416,7 +419,9 @@ pub const Listener = struct {
                 .idle => .idle,
                 else => unreachable,
             };
-            l.handler.call(l.handler.ctx, .{ .handler_error = .{ .err = e, .during = during } }) catch {};
+            l.handler.call(l.handler.ctx, .{ .handler_error = .{ .err = e, .during = during } }) catch |he| {
+                if (he == error.Canceled) return he;
+            };
         };
     }
 };
@@ -535,6 +540,41 @@ test "a server that cannot be reached: disconnected events, a growing pause, sto
     try testing.expect(rec.last_err != null);
     try testing.expect(!l.connected());
     try testing.expectEqual(@as(usize, 0), l.sessions.load(.acquire));
+}
+
+test "no-panic 2026-12-22: a cancellation that reaches the handler of an ignored event ends the session" {
+    const io = testing.io;
+    const Cancels = struct {
+        calls: usize = 0,
+        listener: *Listener = undefined,
+        fn call(ctx: ?*anyopaque, ev: Event) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.calls += 1;
+            if (s.calls >= 3) s.listener.stop(); // so that a swallowed cancellation fails, not hangs
+            return if (ev == .idle) error.Boom else error.Canceled;
+        }
+    };
+    const Dial = struct {
+        fn dial(_: ?*anyopaque, _: std.Io, _: pg.conn.DialTarget, _: []u8, _: []u8) pg.conn.DialError!pg.conn.Transport {
+            return error.ConnectFailed;
+        }
+    };
+    const cfg: pg.Config = .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "u", .tls = .{ .mode = .disable }, .dial = .{ .dial = Dial.dial } };
+    var seen: Cancels = .{};
+    var l: Listener = .init(testing.allocator, io, &cfg, .{
+        .channels = &.{"c"},
+        .reconnect_min = .fromMilliseconds(1),
+        .poll = .fromMilliseconds(1),
+        .on_handler_error = .@"continue",
+    }, .{ .ctx = &seen, .call = Cancels.call });
+    seen.listener = &l;
+    // from `.disconnected`
+    l.run();
+    try testing.expectEqual(@as(usize, 1), seen.calls);
+    // from `.handler_error` (the `.idle` it reports on carries a connection nobody reads here)
+    seen.calls = 0;
+    try testing.expectError(error.Canceled, l.deliver(.{ .idle = undefined }));
+    try testing.expectEqual(@as(usize, 2), seen.calls);
 }
 
 test "stop before run: run returns at once" {

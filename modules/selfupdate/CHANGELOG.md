@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (fix):** a version whose pre-release identifier begins with more digits than a `usize`
+  holds and goes on with letters (`2.0.0-99999999999999999999a`) is refused (`BadOptions`, `BadManifest`, `BadRelease`):
+  `std.SemanticVersion.order` runs into `unreachable` on it, so a signed manifest naming one crashed every program.
+  `publish` refuses (`BadRelease`) a release no program would take: a file or patch name over 200 characters, or notes
+  that make the manifest `max_manifest` long or longer (before, it was published, and the next `publish` failed too).
+- **2026-12-22** — **Fix:** the way back works for a program whose own file name has a space or another character a
+  source file name may not have (`My Shop.exe`): a version that never confirmed stayed installed and the kept old files
+  were never deleted.
 - **2026-12-22** — **BEHAVIOURAL:** in a build without zstd's slower strategies (`-Dprofile=small`) `Release.zstd_level`
   defaults to 3 (level 19 does not exist there, and `publish` of a compressed file or a patch always failed); a level the
   build lacks is `error.LevelUnsupported`, no longer `WriteFailed`. Other builds: the default stays 19.

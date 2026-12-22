@@ -84,7 +84,10 @@ const max_scale = 16383;
 
 const blanks = " \t\r\n\x0b\x0c";
 
-/// The most bytes `repeat`, `lpad` and `rpad` build; past it they are
+/// The most bytes a function builds that can make a text longer than the one
+/// it was given (`repeat`, `lpad`, `rpad`, `replace`, `regexp_replace`,
+/// `overlay`, `like_escape`, `similar_to_escape`, the separators of
+/// `array_to_string`, an array written as text); past it they are
 /// `Unsupported` (the server's limit is 1 GB, then its 54000).
 pub const max_built_text = 1 << 20;
 /// The largest `factorial` computed (2,568 digits); above it up to the server's
@@ -262,6 +265,13 @@ fn inRange(n: i64, t: Type) Error!i64 {
 
 fn dayInRange(day: i64) Error!i64 {
     return if (day < day_min or day > day_max) error.OutOfRange else day;
+}
+
+/// Refuses a text of `len` bytes built from one of `from`: longer than it and
+/// than `max_built_text`. Without it `replace` inside `replace` doubles a text
+/// at every level of an expression.
+fn grown(len: u64, from: usize) Error!void {
+    if (len > max_built_text and len > from) return error.Unsupported;
 }
 
 /// The microseconds of a timestamp or a timestamptz.
@@ -536,6 +546,14 @@ const Ctx = struct {
         return false;
     }
 
+    /// The text of a value that is not NULL. An array doubles its backslashes
+    /// and quotes, so an array of an array's text is bounded like a built one.
+    fn written(c: Ctx, v: Value) Error![]const u8 {
+        const s = (try print(c.a, v, c.row.time_zone)).?;
+        if (v == .array) try grown(s.len, 0);
+        return s;
+    }
+
     /// `array_to_string(a, delimiter [, null_string])`: the elements in storage order;
     /// a NULL one is left out, or `null_string` when that is not null.
     fn arrayToString(c: Ctx, args: []const *const Node) Error!Value {
@@ -545,9 +563,16 @@ const Ctx = struct {
         if (a == .null or sep == .null) return .null;
         var out: std.ArrayList(u8) = .empty;
         var first = true;
+        // the bytes the separators and `null_string` add to the elements
+        var added: usize = 0;
         for (a.array.items) |e| {
             const s = try print(c.a, e, c.row.time_zone) orelse if (missing == .null) continue else missing.text;
-            if (!first) try out.appendSlice(c.a, sep.text);
+            if (e == .null) added += s.len;
+            if (!first) {
+                added += sep.text.len;
+                try out.appendSlice(c.a, sep.text);
+            }
+            if (added > max_built_text) return error.Unsupported;
             first = false;
             try out.appendSlice(c.a, s);
         }
@@ -696,7 +721,7 @@ const Ctx = struct {
         const zone = c.row.time_zone;
         const day = datetime.usecs_per_day;
         const r: Value = if (from == to or (from.isInt() and to.isInt())) v else switch (to) {
-            .text => .{ .text = if (v == .bool) (if (v.bool) "true" else "false") else (try print(c.a, v, zone)).? },
+            .text => .{ .text = if (v == .bool) (if (v.bool) "true" else "false") else try c.written(v) },
             .numeric => if (v == .int) .{ .numeric = BigDecimal.fromInt(c.a, v.int) catch return error.OutOfMemory } else try input(c.a, v.text, to, zone),
             .int2, .int4, .int8 => switch (v) {
                 .numeric => |d| .{ .int = (try scaled(c.a, d, 0, .half_up)).coeff.toInt(i64) catch return error.OutOfRange },
@@ -837,7 +862,7 @@ const Ctx = struct {
                     if (x == .null) continue;
                     if (!first) try out.appendSlice(c.a, sep);
                     first = false;
-                    try out.appendSlice(c.a, (try print(c.a, x, c.row.time_zone)).?);
+                    try out.appendSlice(c.a, try c.written(x));
                 }
                 return .{ .text = out.items };
             },
@@ -864,6 +889,7 @@ const Ctx = struct {
             .regexp_substring, .similar_substring, .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace, .regexp_replace_at => unreachable,
             .similar_to_escape => {
                 const sim = are.similarEscape(c.a, a.text, if (args.len > 1) b.text else null) catch |e| return regexErr(e);
+                try grown(sim.text.len, a.text.len);
                 return .{ .text = sim.text };
             },
             .abs => switch (a) {
@@ -886,7 +912,11 @@ const Ctx = struct {
             .btrim, .ltrim, .rtrim => return .{ .text = trim(a.text, if (args.len > 1) b.text else " ", f != .rtrim, f != .ltrim) },
             .lower => return .{ .text = try c.mapCase(a.text, .lower) },
             .upper => return .{ .text = try c.mapCase(a.text, .upper) },
-            .like_escape => return .{ .text = try likeEscape(c.a, a.text, b.text) },
+            .like_escape => {
+                const out = try likeEscape(c.a, a.text, b.text);
+                try grown(out.len, a.text.len);
+                return .{ .text = out };
+            },
             .left, .right => {
                 // a negative count: all but so many of the other end
                 const len: i64 = @intCast(characters(a.text));
@@ -914,6 +944,9 @@ const Ctx = struct {
             },
             .replace => {
                 if (b.text.len == 0) return a;
+                // counted in `u64`: on a 32-bit target the product may not fit `usize`
+                const hits: u64 = std.mem.count(u8, a.text, b.text);
+                try grown(a.text.len - hits * b.text.len + hits * third.text.len, a.text.len);
                 const out = std.mem.replaceOwned(u8, c.a, a.text, b.text, third.text) catch return error.OutOfMemory;
                 return .{ .text = out };
             },
@@ -985,7 +1018,10 @@ const Ctx = struct {
                 const after = std.math.cast(i32, start + count) orelse return error.OutOfRange;
                 const head = prefix(a.text, @intCast(start - 1));
                 const skip = prefix(a.text, @intCast(@max(after, 1) - 1));
-                return .{ .text = try std.mem.concat(c.a, u8, &.{ head, b.text, a.text[skip.len..] }) };
+                // a count below zero repeats a part of the text
+                const rest = a.text[skip.len..];
+                try grown(@as(u64, head.len) + b.text.len + rest.len, a.text.len);
+                return .{ .text = try std.mem.concat(c.a, u8, &.{ head, b.text, rest }) };
             },
             // a negative value in two's complement of its own width
             .to_hex => return .{ .text = if (args[0].type == .int8)
@@ -1297,10 +1333,12 @@ const Ctx = struct {
                     if (n > 0 and seen != n) continue;
                     try out.appendSlice(c.a, text[done..m.start]);
                     try expand(.{ .list = &out, .a = c.a }, repl, text, m, prog.groups);
+                    try grown(out.items.len, text.len);
                     done = m.end;
                     if (n > 0) break;
                 }
                 try out.appendSlice(c.a, text[done..]);
+                try grown(out.items.len, text.len);
                 return .{ .text = out.items };
             },
         }
@@ -1960,7 +1998,11 @@ fn expand(out: ?Sink, repl: []const u8, text: []const u8, m: @import("regex").Sp
             // what follows is copied as it is
             else => "\\",
         };
-        if (out) |o| try o.list.appendSlice(o.a, piece);
+        if (out) |o| {
+            try o.list.appendSlice(o.a, piece);
+            // one replacement may name its match many times
+            try grown(o.list.items.len, text.len);
+        }
     }
 }
 

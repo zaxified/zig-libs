@@ -736,11 +736,11 @@ pub fn referencedBy(conn: *Conn, arena: Allocator, name: Name) Error![]const Inc
         if (!std.mem.eql(u8, con_oid, last_oid)) {
             try b.close();
             last_oid = try dupe(arena, con_oid);
-            try owners.append(arena, .{ try dupe(arena, r.get(14)), try dupe(arena, r.get(15)) });
         }
+        const before = b.out.items.len;
         try b.add(.{
             .name = r.get(0) orelse "",
-            .contype = 'f', // the query's own filter: every key is kept, so `owners` stays aligned
+            .contype = 'f', // the query's own filter
             .column = r.get(2),
             .ref_schema = r.get(3),
             .ref_table = r.get(4),
@@ -753,6 +753,8 @@ pub fn referencedBy(conn: *Conn, arena: Allocator, name: Name) Error![]const Inc
             .definition = r.get(11) orelse "",
             .comment = r.get(12),
         });
+        // one owner per key the builder began, whatever the oid column says
+        if (b.out.items.len != before) try owners.append(arena, .{ try dupe(arena, r.get(14)), try dupe(arena, r.get(15)) });
     }
     const keys = try b.finish();
     const out = try arena.alloc(IncomingKey, keys.len);
@@ -1191,13 +1193,15 @@ pub fn collationFor(conn: *Conn, arena: Allocator, locale: []const u8) Error!?[]
 pub fn typmodOf(type_name: []const u8, typmod: i32) Typmod {
     if (typmod < 0) return .{};
     const eq = std.mem.eql;
-    // PostgreSQL names an array type `_` + its element type
-    if (type_name.len > 1 and type_name[0] == '_') return typmodOf(type_name[1..], typmod);
-    if (eq(u8, type_name, "varchar") or eq(u8, type_name, "bpchar")) {
+    // PostgreSQL names an array type `_` + its element type (a loop: the name is
+    // the caller's or the server's, any number of `_`)
+    var base = type_name;
+    while (base.len > 1 and base[0] == '_') base = base[1..];
+    if (eq(u8, base, "varchar") or eq(u8, base, "bpchar")) {
         // VARHDRSZ (4) is added to the declared length
         return if (typmod >= 4) .{ .max_len = @intCast(typmod - 4) } else .{};
     }
-    if (eq(u8, type_name, "numeric")) {
+    if (eq(u8, base, "numeric")) {
         if (typmod < 4) return .{};
         const v: u32 = @intCast(typmod - 4);
         // the scale is an 11-bit signed field since PostgreSQL 15 (a
@@ -1206,11 +1210,11 @@ pub fn typmodOf(type_name: []const u8, typmod: i32) Typmod {
         const scale: i32 = if (raw_scale & 0x400 != 0) @as(i32, @intCast(raw_scale)) - 0x800 else @intCast(raw_scale);
         return .{ .precision = (v >> 16) & 0xffff, .scale = scale };
     }
-    if (eq(u8, type_name, "bit") or eq(u8, type_name, "varbit")) return .{ .max_len = @intCast(typmod) };
-    if (eq(u8, type_name, "timestamp") or eq(u8, type_name, "timestamptz") or
-        eq(u8, type_name, "time") or eq(u8, type_name, "timetz"))
+    if (eq(u8, base, "bit") or eq(u8, base, "varbit")) return .{ .max_len = @intCast(typmod) };
+    if (eq(u8, base, "timestamp") or eq(u8, base, "timestamptz") or
+        eq(u8, base, "time") or eq(u8, base, "timetz"))
         return .{ .precision = @intCast(typmod) };
-    if (eq(u8, type_name, "interval")) {
+    if (eq(u8, base, "interval")) {
         // the low 16 bits are the precision, 0xFFFF when only a range
         // (`interval day to hour`) is given
         const p: u32 = @intCast(typmod & 0xffff);
@@ -1288,6 +1292,18 @@ test "type modifiers: lengths, numeric precision and scale, seconds" {
     try testing.expectEqual(Typmod{}, typmodOf("varchar", -1));
     try testing.expectEqual(Typmod{}, typmodOf("numeric", -1));
     try testing.expectEqual(Typmod{}, typmodOf("text", 44));
+}
+
+test "no-panic 2026-12-22: an array type name of any number of underscores" {
+    const n = 4 << 20;
+    const name = try testing.allocator.alloc(u8, n + "varchar".len);
+    defer testing.allocator.free(name);
+    @memset(name[0..n], '_');
+    @memcpy(name[n..], "varchar");
+    try testing.expectEqual(@as(?u32, 40), typmodOf(name, 44).max_len);
+    // every family is read by the element's name, not by the array's
+    try testing.expectEqual(@as(?u32, 12), typmodOf("_numeric", (12 << 16 | 2) + 4).precision);
+    try testing.expectEqual(@as(?u32, 2), typmodOf("_interval", 2).precision);
 }
 
 test "serial defaults" {
