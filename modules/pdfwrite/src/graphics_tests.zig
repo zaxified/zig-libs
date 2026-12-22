@@ -174,6 +174,8 @@ test "an arc: counterclockwise as seen, pieces of at most a quarter" {
             try p.arc(50, 50, 10, 10, 0, 135, s); // 2 pieces, ends at 135 degrees
             try p.arc(50, 50, 10, 10, 0, 90.5, s); // 2 pieces
             try p.arc(50, 50, 10, 10, 0, 360, s); // 4 pieces
+            try p.arc(50, 50, 0, 10, 0, 90, s); // a radius of nothing is a line
+            try p.arc(50, 50, 10, 0, 0, 90, s);
         }
     }.draw,
         \\0 G 0.5 w 60 50 m 60 55.5228 55.5228 60 50 60 c S
@@ -181,6 +183,8 @@ test "an arc: counterclockwise as seen, pieces of at most a quarter" {
         \\0 G 0.5 w 60 50 m 60 54.0446 57.5636 57.691 53.8268 59.2388 c 50.0901 60.7866 45.7889 59.931 42.9289 57.0711 c S
         \\0 G 0.5 w 60 50 m 60 52.6673 58.9344 55.224 57.0401 57.1019 c 55.1459 58.9797 52.5799 60.0229 49.9127 59.9996 c S
         \\0 G 0.5 w 60 50 m 60 55.5228 55.5228 60 50 60 c 44.4772 60 40 55.5228 40 50 c 40 44.4772 44.4772 40 50 40 c 55.5228 40 60 44.4772 60 50 c S
+        \\0 G 0.5 w 50 50 m 50 55.5228 50 60 50 60 c S
+        \\0 G 0.5 w 60 50 m 60 50 55.5228 50 50 50 c S
         \\
     );
 }
@@ -206,6 +210,8 @@ test "arcs of no angle, more than a turn or a negative radius are refused" {
     try testing.expectError(error.BadPath, p.roundedRect(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, -1, s));
     try testing.expectError(error.BadNumber, p.roundedRect(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, std.math.nan(f64), s));
     try testing.expectError(error.BadNumber, p.roundedRect(.{ .x = 0, .y = 0, .w = std.math.nan(f64), .h = 1 }, 1, s));
+    // a size past the limit, though the corners it makes are inside
+    try testing.expectError(error.BadNumber, p.roundedRect(.{ .x = -1e9, .y = 0, .w = 1.5e9, .h = 1 }, 1, s));
     try testing.expectEqual(@as(usize, 0), p.content.written().len);
 }
 
@@ -218,12 +224,15 @@ test "a rounded rectangle: four edges and four corner curves" {
             try p.roundedRect(.{ .x = 10, .y = 10, .w = 60, .h = 40 }, 1000, .{ .stroke = .{} });
             // a negative size is the same rectangle
             try p.roundedRect(.{ .x = 70, .y = 50, .w = -60, .h = -40 }, 0, .{ .fill = .black });
+            // the shorter side is the width here
+            try p.roundedRect(.{ .x = 10, .y = 10, .w = 40, .h = 60 }, 1000, .{ .fill = .black });
         }
     }.draw,
         \\0 g 15 90 m 65 90 l 67.7614 90 70 87.7614 70 85 c 70 55 l 70 52.2386 67.7614 50 65 50 c 15 50 l 12.2386 50 10 52.2386 10 55 c 10 85 l 10 87.7614 12.2386 90 15 90 c h f
         \\0 g 10 90 m 70 90 l 70 50 l 10 50 l 10 90 l h f
         \\0 G 0.5 w 30 90 m 50 90 l 61.0457 90 70 81.0457 70 70 c 70 70 l 70 58.9543 61.0457 50 50 50 c 30 50 l 18.9543 50 10 58.9543 10 70 c 10 70 l 10 81.0457 18.9543 90 30 90 c h S
         \\0 g 10 90 m 70 90 l 70 50 l 10 50 l 10 90 l h f
+        \\0 g 30 90 m 30 90 l 41.0457 90 50 81.0457 50 70 c 50 50 l 50 38.9543 41.0457 30 30 30 c 30 30 l 18.9543 30 10 38.9543 10 50 c 10 70 l 10 81.0457 18.9543 90 30 90 c h f
         \\
     );
 }
