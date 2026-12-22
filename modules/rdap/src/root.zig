@@ -1222,7 +1222,15 @@ pub const Client = struct {
         // Same gate as the primary — including the https requirement, so a
         // `related` href cannot walk the exchange off TLS. A refused hop falls
         // back to the document we already have, as a failed one always did.
-        const followed = c.fetchAndParse(related, body_buf, null) catch return parsed;
+        // A cancel or an allocation failure is not a "failed hop": it is the
+        // caller's own signal and must not be swallowed (no-panic sweep 2026-12-22).
+        const followed = c.fetchAndParse(related, body_buf, null) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => {
+                parsed.deinit();
+                return err;
+            },
+            else => return parsed,
+        };
         parsed.deinit();
         return followed;
     }
@@ -4162,4 +4170,79 @@ test "HttpFetcher.fetchFn: a cancel while probing for more body than fits surfac
     const result = fut.cancel(io);
     try testing.expect(reached);
     try testing.expectError(error.Canceled, result);
+}
+
+test "sweep: a cancel or an allocation failure on the related hop is returned, not swallowed" {
+    const Cancelling = struct {
+        calls: usize = 0,
+        fail: FetchError,
+        fn fetchFn(ctx: *anyopaque, url: []const u8, body_buf: []u8) FetchError!Fetcher.Result {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.calls += 1;
+            if (s.calls == 1) {
+                _ = url;
+                @memcpy(body_buf[0..domain_json.len], domain_json);
+                return .{ .status = 200, .body_len = domain_json.len };
+            }
+            return s.fail;
+        }
+    };
+    var stub: Cancelling = .{ .fail = error.Canceled };
+    var client: Client = .{
+        .fetcher = .{ .ctx = &stub, .fetchFn = Cancelling.fetchFn },
+        .gpa = testing.allocator,
+    };
+    var buf: [8192]u8 = undefined;
+    try testing.expectError(error.Canceled, client.query(
+        "https://rdap.verisign.com/com/v1",
+        .domain,
+        "example.com",
+        .{ .follow_related = true },
+        &buf,
+        null,
+    ));
+    try testing.expectEqual(@as(usize, 2), stub.calls);
+    // An ordinary failure of the hop still falls back to the first document.
+    stub = .{ .fail = error.FetchFailed };
+    var parsed = try client.query(
+        "https://rdap.verisign.com/com/v1",
+        .domain,
+        "example.com",
+        .{ .follow_related = true },
+        &buf,
+        null,
+    );
+    defer parsed.deinit();
+    try testing.expectEqualStrings("2336799_DOMAIN_COM-VRSN", parsed.document.object.handle.?);
+}
+
+test "sweep: an allocation failure on the related hop is never reported as a degraded success" {
+    const registrar_json =
+        \\{"objectClassName": "domain", "handle": "REGR-1", "ldhName": "example.com"}
+    ;
+    var stub: StubFetcher = .{ .entries = &.{
+        .{ .url = "https://rdap.verisign.com/com/v1/domain/example.com", .body = domain_json },
+        .{ .url = "https://rdap.markmonitor.com/rdap/domain/example.com", .body = registrar_json },
+    } };
+    var buf: [8192]u8 = undefined;
+    var saw_oom = false;
+    var saw_followed = false;
+    var n: usize = 0;
+    while (n < 400) : (n += 1) {
+        stub.call_count = 0;
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = n });
+        var client: Client = .{ .fetcher = stub.fetcher(), .gpa = failing.allocator() };
+        if (client.query("https://rdap.verisign.com/com/v1", .domain, "example.com", .{ .follow_related = true }, &buf, null)) |parsed_ok| {
+            var parsed = parsed_ok;
+            defer parsed.deinit();
+            // the only successful answer is the followed one
+            try testing.expectEqualStrings("REGR-1", parsed.document.object.handle.?);
+            saw_followed = true;
+        } else |err| {
+            try testing.expect(err == error.OutOfMemory);
+            saw_oom = true;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(saw_oom and saw_followed);
 }

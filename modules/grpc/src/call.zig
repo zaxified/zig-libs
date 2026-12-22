@@ -192,7 +192,7 @@ pub const Timeout = struct {
         };
         for (ladder) |step| {
             const scale, const unit = step;
-            const v = (ns + scale - 1) / scale; // round up: never shorten
+            const v = ns / scale + @intFromBool(ns % scale != 0); // round up: never shorten; cannot overflow (`fromMillis(huge)` lands here)
             if (v <= max_value) return .{ .value = v, .unit = unit };
         }
         return .{ .value = max_value, .unit = .hours };
@@ -202,10 +202,14 @@ pub const Timeout = struct {
         return fromNanos(ms *| 1_000_000);
     }
 
-    /// Render into `out` (`out.len >= max_len`).
+    /// Render into `out` (`out.len >= max_len`). A `value` above `max_value`
+    /// (the field is public) is written as `max_value`; an `out` too short for
+    /// the wire form gets the empty string, never a trap.
     pub fn write(t: Timeout, out: []u8) []const u8 {
-        std.debug.assert(t.value <= max_value);
-        const digits = std.mem.print(out, "{d}", .{t.value}) catch unreachable;
+        var digits_buf: [max_len]u8 = undefined;
+        const digits = std.mem.print(&digits_buf, "{d}", .{@min(t.value, max_value)}) catch return out[0..0];
+        if (out.len < digits.len + 1) return out[0..0];
+        @memcpy(out[0..digits.len], digits);
         out[digits.len] = @backingInt(t.unit);
         return out[0 .. digits.len + 1];
     }
@@ -736,4 +740,23 @@ test "content-type: a media type of the same length is not application/grpc; OWS
     try testing.expect(isGrpcContentType("application/grpc ;charset=x"));
     try testing.expect(isGrpcContentType("application/grpc;x"));
     try testing.expect(isGrpcContentType("APPLICATION/GRPC+proto"));
+}
+
+test "sweep timeout: a huge nanosecond or millisecond count saturates instead of overflowing" {
+    var buf: [Timeout.max_len]u8 = undefined;
+    // maxInt(u64) ns is 5124095.6 hours, rounded up
+    try testing.expectEqualStrings("5124096H", Timeout.fromNanos(std.math.maxInt(u64)).write(&buf));
+    try testing.expectEqualStrings("5124096H", Timeout.fromMillis(std.math.maxInt(u64)).write(&buf));
+    try testing.expectEqualStrings("5124096H", Timeout.fromNanos(std.math.maxInt(u64) - 1).write(&buf));
+    // in-range values are unchanged
+    try testing.expectEqualStrings("100n", Timeout.fromNanos(100).write(&buf));
+}
+
+test "sweep timeout: write never traps on an oversized value or a short buffer" {
+    var buf: [Timeout.max_len]u8 = undefined;
+    try testing.expectEqualStrings("99999999n", (Timeout{ .value = std.math.maxInt(u64), .unit = .nanoseconds }).write(&buf));
+    var small: [5]u8 = undefined; // the 5 digits fit, the unit does not
+    try testing.expectEqual(@as(usize, 0), (Timeout{ .value = 12345, .unit = .seconds }).write(&small).len);
+    var exact: [6]u8 = undefined;
+    try testing.expectEqualStrings("12345S", (Timeout{ .value = 12345, .unit = .seconds }).write(&exact));
 }

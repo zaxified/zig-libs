@@ -546,7 +546,7 @@ fn renderMultipart(
 /// so the random tail needs no further escaping.
 fn drawBoundary(buf: []u8, random: std.Random, opts: RenderOptions) ![]const u8 {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-    const n = opts.boundary_prefix.len + opts.boundary_entropy;
+    const n = opts.boundary_prefix.len +| opts.boundary_entropy;
     if (n > @min(buf.len, 70)) return error.NoSpaceLeft;
     @memcpy(buf[0..opts.boundary_prefix.len], opts.boundary_prefix);
     for (buf[opts.boundary_prefix.len..n]) |*c| c.* = alphabet[random.uintLessThan(u8, alphabet.len)];
@@ -1297,4 +1297,10 @@ test "7bit is chosen only for ASCII within the line limit" {
     try testing.expectEqual(Encoding.seven_bit, autoTextEncoding("aaaa", 4));
     try testing.expectEqual(Encoding.quoted_printable, autoTextEncoding("aaaaa", 4));
     try testing.expectEqual(Encoding.seven_bit, autoTextEncoding("aaaa\naaaa\r\naaaa", 4));
+}
+
+test "sweep: a boundary entropy of maxInt(usize) is refused, not an overflow" {
+    var buf: [96]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(1);
+    try testing.expectError(error.NoSpaceLeft, drawBoundary(&buf, prng.random(), .{ .boundary_entropy = std.math.maxInt(usize) }));
 }

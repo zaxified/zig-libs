@@ -91,13 +91,14 @@ pub const StatusError = error{
     Unauthenticated,
 };
 
-/// The error for a non-OK status. `.ok` has no error and is a caller bug —
-/// asserted rather than silently turned into `Unknown`. A code outside 0–16
+/// The error for a non-OK status. `.ok` has no error and is a caller bug; it
+/// maps to `error.Unknown` (never to success, and never to undefined behaviour:
+/// an `unreachable` here would be UB in ReleaseFast). A code outside 0–16
 /// maps to `Unknown`, matching what other implementations do with a status
 /// they cannot name.
 pub fn toError(s: Status) StatusError {
     return switch (s) {
-        .ok => unreachable,
+        .ok => error.Unknown,
         .cancelled => error.Cancelled,
         .unknown => error.Unknown,
         .invalid_argument => error.InvalidArgument,
@@ -185,17 +186,18 @@ fn hexVal(c: u8) ?u8 {
 }
 
 /// Decode a percent-encoded `grpc-message` into `out`, returning the used
-/// prefix. `out.len >= value.len` always suffices (decoding only shrinks).
+/// prefix. `out.len >= value.len` always suffices (decoding only shrinks); a
+/// shorter `out` receives the decoded prefix that fits, nothing is written
+/// past it.
 ///
 /// A `%` that is not followed by two hex digits is **passed through
 /// verbatim**, as the spec directs: the field carries a human-readable
 /// message that may legitimately contain a stray percent sign, and a peer
 /// that under-encodes must not cost us the rest of the string.
 pub fn decodeMessage(value: []const u8, out: []u8) []u8 {
-    std.debug.assert(out.len >= value.len);
     var n: usize = 0;
     var i: usize = 0;
-    while (i < value.len) {
+    while (i < value.len and n < out.len) {
         if (value[i] == '%' and i + 2 < value.len) {
             if (hexVal(value[i + 1])) |hi| {
                 if (hexVal(value[i + 2])) |lo| {
@@ -228,18 +230,21 @@ pub fn encodedMessageLen(message: []const u8) usize {
     return n;
 }
 
-/// Percent-encode `message` into `out` (`out.len >= encodedMessageLen`).
+/// Percent-encode `message` into `out` (`out.len >= encodedMessageLen`). A
+/// shorter `out` receives the prefix of whole characters that fit (an escape
+/// is never split).
 /// Present for symmetry and for tests that must produce a wire value; the
 /// client itself never sends `grpc-message`.
 pub fn encodeMessage(message: []const u8, out: []u8) []u8 {
-    std.debug.assert(out.len >= encodedMessageLen(message));
     const hex = "0123456789ABCDEF";
     var n: usize = 0;
     for (message) |c| {
         if (unencoded(c)) {
+            if (n >= out.len) break;
             out[n] = c;
             n += 1;
         } else {
+            if (out.len - n < 3) break;
             out[n] = '%';
             out[n + 1] = hex[c >> 4];
             out[n + 2] = hex[c & 0xf];
@@ -334,4 +339,18 @@ test "grpc-message: the edges of the unencoded range, and upper-case hex" {
     try testing.expectEqualStrings("%", decodeMessage("%25", &buf));
     try testing.expectEqualStrings("\xab", decodeMessage("%AB", &buf));
     try testing.expectEqualStrings("a%4", decodeMessage("a%4", &buf)); // a cut escape stays
+}
+
+test "sweep status: toError(.ok) is an error, not unreachable" {
+    try testing.expectEqual(error.Unknown, toError(.ok));
+}
+
+test "sweep status buffer: a short out is filled to its length, never overrun" {
+    var small: [4]u8 = undefined;
+    try testing.expectEqualStrings("ab c", decodeMessage("ab c%41%42", &small));
+    var tiny: [4]u8 = undefined;
+    // "a" + "%0A" + "b" needs 7 bytes; 4 hold "a%0A", the next char does not fit
+    try testing.expectEqualStrings("a%0A", encodeMessage("a\nb", &tiny));
+    var three: [2]u8 = undefined;
+    try testing.expectEqualStrings("", encodeMessage("\n", &three));
 }

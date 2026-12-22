@@ -100,17 +100,21 @@ pub fn parseHeader(bytes: *const [header_len]u8) Header {
 }
 
 /// Frame `message` into `out`, which must be `header_len + message.len`
-/// bytes. No allocation.
-pub fn encodeInto(out: []u8, message: []const u8) void {
-    std.debug.assert(out.len == header_len + message.len);
+/// bytes. No allocation. `error.MessageTooLarge`: the length does not fit the
+/// 4-byte prefix; `error.WrongBufferSize`: `out` is not exactly that size.
+pub fn encodeInto(out: []u8, message: []const u8) error{ MessageTooLarge, WrongBufferSize }!void {
+    if (message.len > std.math.maxInt(u32)) return error.MessageTooLarge;
+    if (out.len != header_len + message.len) return error.WrongBufferSize;
     writeHeader(out[0..header_len], false, @intCast(message.len));
     @memcpy(out[header_len..], message);
 }
 
 /// Frame `message` into a fresh, exactly-sized buffer the caller owns.
-pub fn encodeAlloc(gpa: Allocator, message: []const u8) Allocator.Error![]u8 {
+pub fn encodeAlloc(gpa: Allocator, message: []const u8) error{ OutOfMemory, MessageTooLarge }![]u8 {
+    if (message.len > std.math.maxInt(u32)) return error.MessageTooLarge;
     const buf = try gpa.alloc(u8, header_len + message.len);
-    encodeInto(buf, message);
+    writeHeader(buf[0..header_len], false, @intCast(message.len));
+    @memcpy(buf[header_len..], message);
     return buf;
 }
 
@@ -411,4 +415,27 @@ test "deframe: one stray octet at the end of the stream is a truncated message" 
     try d.push(gpa, &.{0});
     try testing.expectEqual(@as(usize, 1), d.pending());
     try testing.expectError(error.TruncatedMessage, d.endOfStream());
+}
+
+test "sweep frame: encodeInto refuses a wrong-sized buffer instead of asserting" {
+    var small: [4]u8 = undefined;
+    try testing.expectError(error.WrongBufferSize, encodeInto(&small, "abc"));
+    var exact: [header_len + 3]u8 = undefined;
+    try encodeInto(&exact, "abc");
+    try testing.expectEqualStrings("abc", exact[header_len..]);
+}
+
+test "sweep frame: a length beyond the 4-byte prefix is refused before any byte is touched" {
+    // A slice that claims 2^32 bytes at an address that is never read: both entry points
+    // must answer from the length alone.
+    const huge: []const u8 = @as([*]const u8, @ptrFromInt(0x1000))[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    var out: [8]u8 = undefined;
+    try testing.expectError(error.MessageTooLarge, encodeInto(&out, huge));
+    try testing.expectError(error.MessageTooLarge, encodeAlloc(testing.allocator, huge));
+    // exactly maxInt(u32) passes the length check and is then a wrong-sized buffer
+    const edge: []const u8 = huge[0..std.math.maxInt(u32)];
+    try testing.expectError(error.WrongBufferSize, encodeInto(&out, edge));
+    // an oversized buffer is just as wrong as an undersized one
+    var big: [header_len + 4]u8 = undefined;
+    try testing.expectError(error.WrongBufferSize, encodeInto(&big, "abc"));
 }

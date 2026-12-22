@@ -182,6 +182,10 @@ pub fn writeEncodedWords(f: *Folder, text: []const u8, opts: Options) HeaderErro
     if (overhead + 4 > 75) return error.LineTooLong; // absurd charset name
 
     var rest = text;
+    // `preferQ(rest)` for every word re-scanned the whole remaining text: quadratic in the
+    // header length. The Q cost is additive per byte, so it is carried and reduced by what
+    // each word consumes (same decisions, linear).
+    var q_rest = qCost(text);
     while (rest.len != 0) {
         // RFC 2047 §2 caps a word at 75 octets, but a word must also FIT the
         // fold width where it lands, or every header would end up one word per
@@ -201,7 +205,8 @@ pub fn writeEncodedWords(f: *Folder, text: []const u8, opts: Options) HeaderErro
         if (avail < overhead + 1) return error.LineTooLong;
 
         const budget = @min(@as(usize, 75), avail) - overhead;
-        const use_q = preferQ(rest);
+        // Q when it is not longer than B: Q keeps ASCII-mostly text readable in a raw header.
+        const use_q = q_rest <= 4 * ((rest.len + 2) / 3);
         var taken: usize = 0;
         var cost: usize = 0;
         while (taken < rest.len) {
@@ -235,6 +240,7 @@ pub fn writeEncodedWords(f: *Folder, text: []const u8, opts: Options) HeaderErro
         }
         bw.writeAll("?=") catch return error.LineTooLong;
         try f.token(bw.buffered());
+        q_rest -= qCost(rest[0..taken]);
         rest = rest[taken..];
     }
 }
@@ -245,14 +251,6 @@ fn qCost(seq: []const u8) usize {
     var n: usize = 0;
     for (seq) |c| n += if (c != ' ' and needsEncoding(c)) @as(usize, 3) else 1;
     return n;
-}
-
-/// Pick Q when it is not longer than B — Q keeps ASCII-mostly text readable,
-/// which matters when a human reads a raw header.
-fn preferQ(text: []const u8) bool {
-    const q = qCost(text);
-    const b = 4 * ((text.len + 2) / 3);
-    return q <= b;
 }
 
 fn writeQWord(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
@@ -1270,4 +1268,41 @@ test "base64 body, verbatim CRLF and line-length checks at their edges" {
     try testing.expectError(error.LineTooLong, checkLineLengths("aaaaa\r\n", 4));
     try testing.expectError(error.LineTooLong, checkLineLengths("aaaaa\n", 4));
     try testing.expectError(error.LineTooLong, checkLineLengths("ok\naaaaa", 4));
+}
+
+test "sweep: encoding a large header text takes linear time (preferQ rescanned the whole rest per word)" {
+    const gpa = testing.allocator;
+    const text = try gpa.alloc(u8, 512 * 1024);
+    defer gpa.free(text);
+    for (0..text.len / 2) |i| {
+        text[2 * i] = 0xc5;
+        text[2 * i + 1] = 0xbe;
+    }
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var f: Folder = .init(&aw.writer, .{ .fold_at = 200 });
+    const t0 = std.Io.Clock.awake.now(testing.io);
+    try writeEncodedWords(&f, text, .{ .fold_at = 200 });
+    const ms = t0.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds();
+    try testing.expect(ms < 3000);
+    try testing.expect(aw.written().len > text.len);
+}
+
+test "sweep: the Q-or-B choice follows the text that is left, not the whole text" {
+    const gpa = testing.allocator;
+    // 40 x U+017E needs B (Q costs 3 per octet); the 300 'a' that follow need Q.
+    const text = strRepeat("\xc5\xbe", 40) ++ strRepeat("a", 300);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var f: Folder = .init(&aw.writer, .{ .fold_at = 200 });
+    try writeEncodedWords(&f, text, .{ .fold_at = 200 });
+    var last: []const u8 = "";
+    var it = std.mem.tokenizeAny(u8, aw.written(), " \r\n");
+    var first: ?[]const u8 = null;
+    while (it.next()) |w| {
+        if (first == null) first = w;
+        last = w;
+    }
+    try testing.expect(std.mem.find(u8, first.?, "?B?") != null);
+    try testing.expect(std.mem.find(u8, last, "?Q?") != null);
 }

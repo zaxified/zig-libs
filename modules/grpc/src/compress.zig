@@ -96,7 +96,11 @@ const Inflater = struct {
 /// Inflate `in` (one whole message body, which the frame says is `enc`) into a
 /// fresh buffer of at most `limit` bytes. Free with `gpa`.
 pub fn decompress(gpa: Allocator, enc: Encoding, in: []const u8, limit: usize) Error![]u8 {
-    std.debug.assert(enc != .identity);
+    // `.identity` is a copy, not a caller-contract assert (UB in ReleaseFast).
+    if (enc == .identity) {
+        if (in.len > limit) return error.TooLarge;
+        return gpa.dupe(u8, in);
+    }
     // ~100 KiB of state: not on the stack.
     const st = try gpa.create(Inflater);
     defer gpa.destroy(st);
@@ -125,14 +129,14 @@ pub fn decompress(gpa: Allocator, enc: Encoding, in: []const u8, limit: usize) E
 
 /// Compress `message` as `enc` into a fresh buffer. Free with `gpa`.
 pub fn compress(gpa: Allocator, enc: Encoding, message: []const u8) Allocator.Error![]u8 {
-    std.debug.assert(enc != .identity);
+    if (enc == .identity) return gpa.dupe(u8, message);
     const scratch = try gpa.create(http.gzip.Scratch);
     defer gpa.destroy(scratch);
     var out: std.Io.Writer.Allocating = try .initCapacity(gpa, @max(64, message.len / 2));
     errdefer out.deinit();
     const failed = error.OutOfMemory; // an Allocating writer fails only that way
     switch (enc) {
-        .identity => unreachable,
+        .identity => unreachable, // handled above
         .gzip => {
             const w = scratch.begin(&out.writer, 6) catch return failed;
             w.writeAll(message) catch return failed;
@@ -254,4 +258,15 @@ test "mutation: Accept.allows and header() follow the two flags" {
     try testing.expectEqualStrings("gzip,identity", gz_only.header());
     try testing.expectEqualStrings("deflate,identity", df_only.header());
     try testing.expectEqualStrings("identity", none.header());
+}
+
+test "sweep compress: identity is a copy, not an assert" {
+    const gpa = testing.allocator;
+    const c = try compress(gpa, .identity, "plain");
+    defer gpa.free(c);
+    try testing.expectEqualStrings("plain", c);
+    const d = try decompress(gpa, .identity, "plain", 5);
+    defer gpa.free(d);
+    try testing.expectEqualStrings("plain", d);
+    try testing.expectError(error.TooLarge, decompress(gpa, .identity, "plain", 4));
 }

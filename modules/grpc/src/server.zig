@@ -720,12 +720,16 @@ pub const Call = struct {
     /// and the decoded request is released when the handler returns —
     /// i.e. before the status reaches the wire. Storing the slice would be a
     /// use-after-free in the most obvious usage there is.
+    ///
+    /// `.ok` is no failure: it is recorded as `.unknown`, so a failed call never
+    /// reports success (and the call cannot trap, as an assert would in a safe
+    /// build and silently pass in ReleaseFast).
     pub fn fail(c: *Call, s: Status, message: []const u8) status_mod.StatusError {
-        std.debug.assert(s != .ok);
-        c.status = s;
+        const code: Status = if (s == .ok) .unknown else s;
+        c.status = code;
         c.status_message = c.arena.dupe(u8, message) catch "";
         c.status_set = true;
-        return status_mod.toError(s);
+        return status_mod.toError(code);
     }
 
     /// Attach `details` to the status the call ends with, as the
