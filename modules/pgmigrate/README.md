@@ -50,6 +50,7 @@ switch (r.state) {
   `GRANT`s for the others into the files. `SELECT` on the history goes to PUBLIC, so that every
   program can say how it stands.
 - `Options.holder` names the session that holds the lock while `apply` or `baseline` waits for it (`error.Busy` after `Options.wait`): pid, application name, client address, when it connected, its state and the start of its query. The module does not log it.
+- `Options.target` (Flyway's `target`): `apply` stops after that version, `inspect` counts up to it; a later `apply` without it goes on. A target below the database's version, or 0, applies nothing (no error); past the list's end it is the end.
 - `writeScript` gives what waits as a script for `psql`, for an administrator who runs it alone.
 
 ## Verify

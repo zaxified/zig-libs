@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — ADDED `Options.target` (`?u32`, default null; Flyway's `target`): `apply` stops after that version and `inspect` counts only what lies up to it.
+  A target below the database's version, or 0, applies nothing and is no error; one past the list's end is the end. Additive: a new field with a default,
+  no existing caller sees a change. Verified by `src/session_test.zig` (an in-memory server) and live in `tools/interop.zig`.
 - **2026-12-22** — ADDED `Options.holder` (`?*pgmigrate.Holder`) and `pgmigrate.Holder`: while another program holds the advisory lock, `apply` and
   `baseline` fill it with that session's `pid`, `application_name`, `client_addr`, `backend_start`, `state` and `query_start` (from `pg_locks` joined to
   `pg_stat_activity`), before every `waiting` event and before `error.Busy` is returned, so that the waiting program can say who it waits for. Nothing is

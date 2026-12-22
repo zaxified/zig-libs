@@ -189,6 +189,13 @@ pub const Options = struct {
     /// event, and before `Busy` is returned): who it is. Left untouched when
     /// the lock is free at once. The module does not log it.
     holder: ?*Holder = null,
+    /// Flyway's `target`: `apply` stops after this version (and `inspect`
+    /// counts only what lies up to it). `null`: the whole list. A target below
+    /// the database's version applies nothing and is no error; a target above
+    /// the last version of the list is the last version (an upper bound, as in
+    /// Flyway); 0 applies nothing. A later `apply` without it (or with a higher
+    /// one) goes on from where this one stopped.
+    target: ?u32 = null,
 
     pub const Observer = struct {
         ctx: ?*anyopaque = null,
@@ -411,6 +418,12 @@ const Place = struct {
     }
 };
 
+/// How many versions of the list the run is to have applied.
+fn goalOf(o: *const Options, len: usize) usize {
+    const t = o.target orelse return len;
+    return @min(@as(usize, t), len);
+}
+
 fn checkOptions(o: *const Options) Error!void {
     for ([_][]const u8{ o.table, o.component }) |s| {
         if (s.len == 0 or s.len > max_name or std.mem.findScalar(u8, s, 0) != null) return error.BadOption;
@@ -501,8 +514,8 @@ fn compare(c: *Conn, migrations: []const Migration, o: *const Options, p: *const
         // (with a history table it is another component's database, and this
         // one's versions start here)
         r.state = .unmanaged;
-    } else if (r.applied < migrations.len) {
-        r.state = .{ .pending = @intCast(migrations.len - r.applied) };
+    } else if (r.applied < goalOf(o, migrations.len)) {
+        r.state = .{ .pending = @intCast(goalOf(o, migrations.len) - r.applied) };
     }
     return r;
 }
@@ -660,6 +673,8 @@ fn tell(o: *const Options, e: Event) error{Stopped}!void {
 /// nothing to do. A version that fails leaves nothing behind (but see
 /// `Migration.transaction`) and the ones before it stay; `fault` says why.
 /// A database whose newer versions are all compatible is left alone (0).
+/// `Options.target` stops after that version; the database may be above it
+/// (nothing is applied, no error).
 ///
 /// The connection's settings `statement_timeout`, `lock_timeout`,
 /// `idle_in_transaction_session_timeout` and `search_path` are set for the
@@ -683,15 +698,16 @@ pub fn apply(c: *Conn, migrations: []const Migration, o: Options, fault: ?*Fault
     }
     if (!p.may_apply) return error.NotOwner;
     try createHistory(c, &p);
-    for (migrations[r.applied..]) |*m| {
+    const goal = goalOf(&o, migrations.len);
+    for (migrations[r.applied..goal]) |*m| {
         try tell(&o, .{ .applying = m });
         const millis = try run(&s, &p, m, fault);
         // (applied is applied: stopping here is stopping before the next)
         if (o.observer) |ob| if (!ob.func(ob.ctx, .{ .applied = .{ .migration = m, .millis = millis } })) {
-            if (m.version < migrations.len) return error.Stopped;
+            if (m.version < goal) return error.Stopped;
         };
     }
-    return @intCast(migrations.len - r.applied);
+    return @intCast(goal - r.applied);
 }
 
 fn createHistory(c: *Conn, p: *const Place) Error!void {
@@ -868,6 +884,7 @@ fn writeLiteral(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 test {
     _ = @import("tests.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("session_test.zig");
 }
 
 test "cut: whole characters only, the whole text when it fits" {

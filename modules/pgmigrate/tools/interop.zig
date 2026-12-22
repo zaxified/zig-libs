@@ -320,6 +320,24 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         expectErr(error.NoSchema, pgmigrate.inspect(c, &second, .{}), "no schema");
     }
 
+    step("target");
+    {
+        // Flyway's `target`: stops at N, a later apply goes on, below the database's version is nothing
+        const c = try x.fresh("target");
+        defer c.close();
+        check(try pgmigrate.apply(c, &files, .{ .target = 2 }, &fault) == 2, "target 2", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 2, "target 2: rows", .{});
+        check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'a_t'") == 0, "target 2: the third ran", .{});
+        check((try pgmigrate.inspect(c, &files, .{ .target = 2 })).state == .current, "target 2: current", .{});
+        check((try pgmigrate.inspect(c, &files, .{})).state.pending == 1, "target 2: one waits", .{});
+        check(try pgmigrate.apply(c, &files, .{ .target = 1 }, &fault) == 0, "a target below the database", .{});
+        check(try pgmigrate.apply(c, &files, .{ .target = 0 }, &fault) == 0, "target 0", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 2, "below: rows", .{});
+        check(try pgmigrate.apply(c, &files, .{ .target = 99 }, &fault) == 1, "a target past the list continues", .{});
+        check(try count(c, "SELECT count(*) FROM pg_index WHERE indexrelid = 'a_t'::regclass AND indisvalid") == 1, "the third, after the target", .{});
+        check((try pgmigrate.inspect(c, &files, .{})).state == .current, "target: all done", .{});
+    }
+
     step("50 programs");
     {
         const c = try x.fresh("many");

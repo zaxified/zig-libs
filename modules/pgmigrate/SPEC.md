@@ -49,8 +49,8 @@ at once, against the real server); components in one table; **older programs ref
 author marks the file compatible**, with the mark kept in the history; the files checked at compile
 time; both divergence checks always on; the whole of it run against PostgreSQL 19 with 50 programs at
 once. **No speed claim:** a few statements at a program's start. · **Where we are behind:**
-no repeatable migrations, no migrations written as code, no placeholders, no target version
-(→ Backlog items).
+no repeatable migrations, no migrations written as code, no placeholders (→ Backlog items; the target
+version is done, 2026-12-22).
 
 ## What this module is, and what it is not
 
@@ -95,6 +95,18 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
   component is new, not unmanaged.
 - **Who may apply** is a member of the owner of the history table. CREATE on the schema would not do: it
   does not let a role alter the tables that are there.
+- **A target version (2026-12-22, Flyway `target`).** `Options.target` (`?u32`, default none = the whole list):
+  `apply` stops after that version and `inspect` counts only what lies up to it (`.current` when nothing up to it
+  waits), so the program that rolls out in steps sees the same state it acts on. Followed from Flyway's source (repository
+  head, read 2026-12-22): `ResolvedMigration.getState` gives a versioned migration above the target the state `ABOVE_TARGET`
+  (lines 85-88) and `MigrationInfoImpl.validate` skips such a migration (line 208, "Migrations above target are also ignored as the
+  user explicitly asked"); nothing in `DbMigrate.migrate` refuses a target below the schema's version, the pending set is
+  simply empty. So: **a target below the database's version applies nothing and is no error** (the database's versions stay
+  as they are, and are still checked against the list); **0 applies nothing**; **a target past the last version of the
+  list is the last version**, an upper bound: Flyway raises "No migration with a target version … could be found"
+  only when `failOnMissingTarget` is set (`MigrationInfoServiceImpl` lines 145-151 and 254-266; default off), and this module
+  has no such switch (a caller that wants it compares with the list's length). The observer's `Stopped` is not raised
+  after the last file of the target (there is nothing to stop before).
 - **Settings.** A file runs with `statement_timeout` and `idle_in_transaction_session_timeout` off and
   with a short `lock_timeout`, so that it does not queue before everybody's queries; the caller's values
   and `search_path` are set again before every file and at the end.
@@ -167,8 +179,8 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 - **Placeholders** (Flyway `${name}`, goose `ENVSUB`, tern templates): the caller passes values;
   `${name}` in a file is replaced before it runs. Open question: the checksum over the text as
   written, or after the substitution (Flyway's answer was not on the page read). Effort S to M.
-- **A target version** (Flyway `target`, refinery, tern, golang-migrate): `apply` stops at version N,
-  for a rollout in steps or a test of an intermediate state. Effort S.
+- ~~**A target version** (Flyway `target`, refinery, tern, golang-migrate)~~ — done 2026-12-22: `Options.target`
+  (Design decisions).
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The four items above are the
   gaps the reference or most have. The rest:
   - **Deliberately not: down or undo migrations** (golang-migrate, goose, dbmate, tern; Flyway's undo
