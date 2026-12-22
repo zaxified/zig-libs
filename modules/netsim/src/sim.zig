@@ -503,8 +503,6 @@ pub const Sim = struct {
 
     /// Failures `send` can report on top of `Allocator.Error`.
     pub const SendError = Allocator.Error || error{
-        /// `from` or `to` is not a node of the simulation.
-        UnknownNode,
         /// `max_live_bytes` is set and this payload copy would push the
         /// run's cumulative delivered-byte count over it (audit F11).
         LiveBytesExceeded,
@@ -525,8 +523,9 @@ pub const Sim = struct {
     /// the link's latency/jitter/loss/dup/reorder and any one-shot fault armed
     /// on it. Connectivity (link-down / partition / crashed receiver) is checked
     /// at DELIVERY time, so a link that fails after send drops the in-flight message.
+    /// Without a link (an id that is not a node has none) the message is logged
+    /// as dropped: a protocol may well follow an address out of a hostile packet.
     pub fn send(self: *Sim, from: NodeId, to: NodeId, payload: []const u8) SendError!void {
-        if (!self.hasNode(from) or !self.hasNode(to)) return error.UnknownNode;
         const link = self.findLink(from, to) orelse {
             self.append(.{ .tag = .drop, .a = from, .b = to });
             return;
@@ -1812,10 +1811,12 @@ test "send: no PRNG draw for a plain link, jitter and reorder reach their top va
         const before = s.prng.state;
         try s.send(0, 1, "x");
         try testing.expectEqual(before, s.prng.state);
-        // A sender just outside the topology is refused, and nothing is logged.
-        const logged = log.entries.items.len;
-        try testing.expectError(error.UnknownNode, s.send(2, 0, "x"));
-        try testing.expectEqual(logged, log.entries.items.len);
+        for ([_][2]NodeId{ .{ 2, 0 }, .{ 0, 2 }, .{ 7, 7 } }) |p| { // an end just outside the topology: logged as a drop, not a crash
+            const logged = log.entries.items.len;
+            try s.send(p[0], p[1], "x");
+            try testing.expectEqual(logged + 1, log.entries.items.len);
+            try testing.expectEqual(LogEntry.Tag.drop, log.entries.items[logged].tag);
+        }
     }
     const cfgs = [_]LinkConfig{ .{ .latency = 3, .jitter = 1 }, .{ .latency = 3, .reorder_extra = 1, .reorder_permille = 1000 } };
     for (cfgs) |cfg| {
@@ -1870,7 +1871,6 @@ test "sweep: a node id that was never added is UnknownNode, and leaves no half l
     for ([_][2]NodeId{ .{ a, 1 }, .{ 1, a }, .{ 7, 7 } }) |p| {
         try testing.expectError(error.UnknownNode, sim.addLink(p[0], p[1], .{}));
         try testing.expectError(error.UnknownNode, sim.addBiLink(p[0], p[1], .{}));
-        try testing.expectError(error.UnknownNode, sim.send(p[0], p[1], "x"));
     }
     try testing.expectError(error.InvalidPermille, sim.addBiLink(a, a, .{ .loss_permille = 1001 }));
     try testing.expectEqual(@as(usize, 0), sim.links.items.len);
