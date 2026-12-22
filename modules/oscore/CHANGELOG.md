@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** `OscoreOption.encodePartialIv` returns `error{PartialIvTooLarge}![]const u8`
+  (a value above `max_partial_iv` indexed past its 5-byte buffer), and `DeriveKeyError` gains `OutputTooLong`
+  (`deriveKey` with more than `max_derived_len` = 8160 bytes of output hit a std assert).
+- **2026-12-22** — **BEHAVIOURAL:** `SenderContext.resumeAfterRestart` rounds its result up to a multiple of `k`.
+  Before, a second restart that came before the next multiple of `k` resumed at the same number again and
+  **reused AEAD nonces**. `k == 0` or `f == 0` is now `SequenceNumberExhausted`, and `needsCheckpoint(0)` answers
+  `true`; both were assertions, undefined behaviour in ReleaseFast.
+
 - **2026-12-13** — Tests only: delta mutation of `protect` and `unprotect` (37/39, 2 equivalent); no new test was needed.
 - **2026-12-12** — `protect`/`unprotect` seal and open with the sibling `aesccm`
   module (`Aes128Ccm8Nonce13`) instead of std's `Aes128Ccm8`; new dependency row

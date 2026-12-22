@@ -76,9 +76,21 @@ pub fn unixAddr(path: [:0]const u8) linux.sockaddr.un {
     return addr;
 }
 
+/// The longest pathname a `sockaddr.un` holds (108 bytes with the NUL).
+pub const max_path_len = 107;
+
+/// Whether `path` names, in a `sockaddr.un`, the file the caller means: not
+/// cut short, not empty or NUL-led (Linux reads that as an abstract socket,
+/// which no file permission protects), and without an interior NUL.
+fn usablePath(path: []const u8) bool {
+    return path.len != 0 and path.len <= max_path_len and std.mem.findScalar(u8, path, 0) == null;
+}
+
 /// Connect to a listening unix socket at `path`. The fd is opened `CLOEXEC` so
-/// it is never leaked across a `fork`+`exec` in the owning process.
+/// it is never leaked across a `fork`+`exec` in the owning process. A path
+/// that is empty, longer than `max_path_len` or holds a NUL is `ConnectFailed`.
 pub fn connectUnix(path: [:0]const u8) TransportError!Fd {
+    if (!usablePath(path)) return error.ConnectFailed;
     const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(s) != .SUCCESS) return error.SocketFailed;
     const fd: Fd = @intCast(s);
@@ -93,7 +105,9 @@ pub fn connectUnix(path: [:0]const u8) TransportError!Fd {
 /// spawns children via `fork`+`exec` must not leak the listening fd, or a
 /// connect could succeed through a child's inherited fd even after the owner
 /// dies — defeating owner-liveness detection and hanging on the missing reply.
+/// A path `connectUnix` would refuse is `BindFailed`.
 pub fn listenUnix(path: [:0]const u8) TransportError!Fd {
+    if (!usablePath(path)) return error.BindFailed;
     const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(s) != .SUCCESS) return error.SocketFailed;
     const fd: Fd = @intCast(s);
@@ -380,6 +394,8 @@ pub const Server = struct {
 
     /// `listen` with an explicit peer admission policy.
     pub fn listenWithPolicy(path: [:0]const u8, policy: PeerPolicy) TransportError!Server {
+        // Before the unlink: it would remove the file named by the part before a NUL.
+        if (!usablePath(path)) return error.BindFailed;
         _ = linux.unlink(path.ptr);
         const fd = try listenUnix(path);
         return .{ .listen_fd = fd, .path = path, .policy = policy, .own_uid = linux.geteuid() };
@@ -844,12 +860,16 @@ pub fn Bus(comptime max_keys: usize) type {
                 self.version += 1;
                 return;
             }
-            if (self.map.count() >= max_keys) self.evictOne();
+            // Everything that can fail runs before the eviction: a failed
+            // `set` changes nothing, and `key` / `value` may borrow from the
+            // entry about to be evicted.
             const kdup = try self.gpa.dupe(u8, key);
             errdefer self.gpa.free(kdup);
             const vdup = try self.gpa.dupe(u8, value);
             errdefer self.gpa.free(vdup);
-            try self.map.put(self.gpa, kdup, vdup);
+            try self.map.ensureUnusedCapacity(self.gpa, 1);
+            if (self.map.count() >= max_keys) self.evictOne();
+            self.map.putAssumeCapacity(kdup, vdup);
             self.version += 1;
         }
 
@@ -1982,4 +2002,64 @@ test "writeAllFd: a peer that closed before reading is WriteFailed, not a SIGPIP
     const st: u32 = @bitCast(status);
     try testing.expect(linux.W.IFEXITED(st)); // not killed by SIGPIPE
     try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
+}
+
+test "sweep: a socket path the address cannot hold is refused, not truncated" {
+    var buf: [200]u8 = undefined;
+    const base = testSocketPath(&buf);
+    // A server at exactly the 107 bytes a `sockaddr.un` holds.
+    var full: [120:0]u8 = @splat('x');
+    @memcpy(full[0..base.len], base);
+    full[107] = 0;
+    var srv = try Server.listen(full[0..107 :0]);
+    defer srv.deinit();
+    try testing.expectEqual(@as(usize, 107), max_path_len);
+    // One byte more names another file; before, it reached the server above.
+    full[107] = 'y';
+    full[108] = 0;
+    try testing.expectError(error.ConnectFailed, connectUnix(full[0..108 :0]));
+    try testing.expectError(error.BindFailed, listenUnix(full[0..108 :0]));
+    // An empty path, or one starting with NUL, would name an abstract socket,
+    // which no file permission protects.
+    try testing.expectError(error.BindFailed, listenUnix(""));
+    try testing.expectError(error.ConnectFailed, connectUnix(""));
+    try testing.expectError(error.BindFailed, listenUnix("\x00abstract"));
+    // An interior NUL would be cut by `unlink` and kept by `bind`.
+    try testing.expectError(error.BindFailed, listenUnix("/tmp/ipcbus-t\x00tail"));
+
+    var buf2: [200]u8 = undefined;
+    const bystander = testSocketPath(&buf2);
+    var other = try Server.listen(bystander);
+    defer other.deinit();
+    var cut: [200:0]u8 = @splat('z');
+    @memcpy(cut[0..bystander.len], bystander);
+    cut[bystander.len] = 0;
+    cut[bystander.len + 5] = 0;
+    try testing.expectError(error.BindFailed, Server.listen(cut[0 .. bystander.len + 5 :0]));
+    closeFd(try connectUnix(bystander));
+}
+
+test "sweep: Bus.set from a value borrowed from the entry it evicts" {
+    var bus = Bus(1).init(testing.allocator);
+    defer bus.deinit();
+    try bus.set("old", "payload-to-keep");
+    try bus.set("new", bus.get("old").?);
+    try testing.expectEqualStrings("payload-to-keep", bus.get("new").?);
+    try testing.expectEqual(@as(usize, 1), bus.count());
+}
+
+test "sweep: a Bus.set that fails leaves the full bus as it was" {
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var bus = Bus(1).init(failing.allocator());
+        defer bus.deinit();
+        try bus.set("old", "v");
+        const version = bus.version;
+        failing.fail_index = failing.alloc_index + fail_at;
+        if (bus.set("new", "w")) |_| break else |_| {
+            try testing.expectEqualStrings("v", bus.get("old").?);
+            try testing.expectEqual(version, bus.version);
+        }
+    }
 }

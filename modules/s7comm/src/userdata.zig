@@ -213,10 +213,7 @@ pub const DataBlock = struct {
 
     pub fn encode(rc: items.ReturnCode, ts: items.DataTransportSize, payload: []const u8, out: []u8) Error![]u8 {
         if (out.len < 4 + payload.len) return error.BufferTooSmall;
-        const raw: u16 = if (ts.lengthInBits())
-            @intCast(payload.len * 8)
-        else
-            @intCast(payload.len);
+        const raw = try items.encodeLength(ts, payload.len);
         out[0] = @backingInt(rc);
         out[1] = @backingInt(ts);
         out[2] = @intCast(raw >> 8);

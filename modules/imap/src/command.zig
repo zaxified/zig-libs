@@ -202,6 +202,14 @@ pub const Encoder = struct {
         return e.raw(s);
     }
 
+    /// The octet count of a literal: `number64` (RFC 9051 §9), so no `u32`
+    /// narrowing of the caller's length.
+    fn literalSize(e: *Encoder, len: usize) Error!void {
+        var buf: [20]u8 = undefined;
+        const s = std.mem.print(&buf, "{d}", .{len}) catch unreachable; // 20 digits hold any u64
+        return e.raw(s);
+    }
+
     /// A quoted string, escaping `"` and `\`. Assumes the value is otherwise
     /// quotable; use `string` to choose the form. The three bytes a quoted
     /// string can never hold are checked rather than assumed, because this is
@@ -246,7 +254,7 @@ pub const Encoder = struct {
 
         if (non_sync) {
             try e.raw("{");
-            try e.number(@intCast(s.len));
+            try e.literalSize(s.len);
             try e.raw("+}\r\n");
             try e.raw(s);
             return;
@@ -258,7 +266,7 @@ pub const Encoder = struct {
         // flush matters: the server cannot answer a request still sitting in
         // our buffer.
         try e.raw("{");
-        try e.number(@intCast(s.len));
+        try e.literalSize(s.len);
         try e.raw("}\r\n");
         e.w.flush() catch return error.WriteFailed;
         wait(e.opts.sync_ctx) catch return error.SyncFailed;
@@ -957,4 +965,29 @@ test "corpus: every command seed reaches the builders, and the argument octets a
     try testing.expectEqual(@as(usize, 5), literal_plus);
     try testing.expectEqual(@as(usize, 3), no_sync_cb);
     try testing.expectEqual(@as(usize, 3), read_only);
+}
+
+test "sweep: a literal longer than 32 bits announces its full length" {
+    const Stop = struct {
+        fn wait(_: ?*anyopaque) anyerror!void {
+            return error.Refused;
+        }
+    };
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var e = Encoder.init(std.testing.allocator, &w, .{ .on_sync = Stop.wait });
+    // The continuation is refused, so only the header goes out and the payload
+    // (of which this slice has one real byte) is never read.
+    const one: [1]u8 = .{'x'};
+    const huge = @as([*]const u8, &one)[0 .. (1 << 32) + 5];
+    try std.testing.expectError(error.SyncFailed, e.literal(huge));
+    try std.testing.expectEqualStrings("{4294967301}\r\n", w.buffered());
+
+    // The non-synchronising form: a writer with room for the header only fails
+    // before it reads any payload.
+    var exact: [15]u8 = undefined;
+    var w2 = std.Io.Writer.fixed(&exact);
+    var plus = Encoder.init(std.testing.allocator, &w2, .{ .literal_plus = true });
+    try std.testing.expectError(error.WriteFailed, plus.literal(huge));
+    try std.testing.expectEqualStrings("{4294967301+}\r\n", w2.buffered());
 }

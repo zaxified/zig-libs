@@ -64,7 +64,7 @@ const protected = try oscore.protect(allocator, &client_ctx, plaintext, .{
     // `OscoreOption.encode` uses on the wire (§5.4/§6.1) — this message
     // IS the request, so it is this call's own about-to-be-consumed
     // sequence number, encoded via the same helper `encode` uses.
-    .request_piv = oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf),
+    .request_piv = try oscore.OscoreOption.encodePartialIv(client_ctx.sender.sequence_number, &piv_buf),
 }, true, null);
 // protected.option  -> encode via OscoreOption.encode for the CoAP OSCORE option
 // protected.ciphertext -> the CoAP payload
@@ -114,7 +114,8 @@ const protected = try oscore.protect(allocator, &client_ctx, plaintext, aad, tru
 
 // ... reboot ...
 var client_ctx = try oscore.deriveContext(allocator, master_secret, master_salt, id_context, sender_id, recipient_id, .aes_ccm_16_64_128);
-// SSN2 = SSN1 + K + F; F covers the storage's own write delay.
+// SSN2 = SSN1 + K + F, rounded up to a multiple of K (so the next checkpoint is
+// due at once); F covers the storage's own write delay.
 try client_ctx.sender.resumeAfterRestart(try nonvolatile.read(), k, 1);
 
 // Receiving side, B.1.2: once the CoAP layer has verified ONE request as

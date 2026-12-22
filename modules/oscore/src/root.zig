@@ -191,10 +191,10 @@ pub const SenderContext = struct {
     /// the NEXT `protect` call will consume a sequence number that is a
     /// multiple of `k` — the caller then persists `sequence_number`
     /// BEFORE calling `protect`. `k` trades storage writes for burned
-    /// sequence numbers (a restart skips up to `k + f` of them).
+    /// sequence numbers (a restart skips up to `2k + f` of them). `k == 0`
+    /// answers `true`: persist before every message.
     pub fn needsCheckpoint(sc: SenderContext, k: u64) bool {
-        std.debug.assert(k > 0);
-        return sc.sequence_number % k == 0;
+        return k == 0 or sc.sequence_number % k == 0;
     }
 
     /// RFC 8613 Appendix B.1.1, the read side after a reboot: "SSN2 =
@@ -205,13 +205,21 @@ pub const SenderContext = struct {
     /// Sequence Number used before reboot is never larger than SSN2", and
     /// if no such `f` can be guaranteed for the storage at hand, this
     /// method MUST NOT be used (re-derive with fresh randomness instead,
-    /// Appendix B.2). Fails with `error.SequenceNumberExhausted` when the
-    /// resumed value would exceed `max_partial_iv`: the context has no
-    /// safe nonce left and must be re-established (§7.2.1), never resumed.
+    /// Appendix B.2). The result is rounded up to a multiple of `k`, so
+    /// that `needsCheckpoint(k)` fires before the first message after the
+    /// restart: without that, a second restart before the next multiple
+    /// would resume at the same number again and reuse nonces. Fails with
+    /// `error.SequenceNumberExhausted` when the resumed value would exceed
+    /// `max_partial_iv`, or when `k` or `f` is zero (no safe number can be
+    /// derived): the context must then be re-established (§7.2.1), never
+    /// resumed.
     pub fn resumeAfterRestart(sc: *SenderContext, stored: u64, k: u64, f: u64) error{SequenceNumberExhausted}!void {
-        std.debug.assert(k > 0 and f > 0);
+        if (k == 0 or f == 0) return error.SequenceNumberExhausted;
         const step = std.math.add(u64, k, f) catch return error.SequenceNumberExhausted;
-        const resumed = std.math.add(u64, stored, step) catch return error.SequenceNumberExhausted;
+        const lowest = std.math.add(u64, stored, step) catch return error.SequenceNumberExhausted;
+        const past = lowest % k;
+        const resumed = if (past == 0) lowest else std.math.add(u64, lowest, k - past) catch
+            return error.SequenceNumberExhausted;
         if (resumed > max_partial_iv) return error.SequenceNumberExhausted;
         sc.sequence_number = resumed;
     }
@@ -757,8 +765,7 @@ pub const OscoreOption = struct {
         var piv_wide: [max_partial_iv_bytes]u8 = undefined;
         var piv_bytes: []const u8 = &.{};
         if (opt.partial_iv) |piv| {
-            if (pivEncodedLen(piv) > max_partial_iv_bytes) return error.PartialIvTooLarge;
-            piv_bytes = encodePartialIv(piv, &piv_wide);
+            piv_bytes = try encodePartialIv(piv, &piv_wide);
         }
         if (opt.kid_context) |kc| {
             if (kc.len > 255) return error.KidContextTooLong;
@@ -806,8 +813,10 @@ pub const OscoreOption = struct {
     /// private minimal-encoding rule.
     ///
     /// Returns a slice into `buf` (`max_partial_iv_bytes` long); `buf` may
-    /// be undefined on entry.
-    pub fn encodePartialIv(piv: u64, buf: *[max_partial_iv_bytes]u8) []const u8 {
+    /// be undefined on entry. A `piv` above `max_partial_iv` needs more than
+    /// those bytes and is `error.PartialIvTooLarge`.
+    pub fn encodePartialIv(piv: u64, buf: *[max_partial_iv_bytes]u8) error{PartialIvTooLarge}![]const u8 {
+        if (piv > max_partial_iv) return error.PartialIvTooLarge;
         const n = pivEncodedLen(piv);
         var wide: [8]u8 = undefined;
         std.mem.writeInt(u64, &wide, piv, .big);
@@ -861,7 +870,13 @@ pub const OscoreOption = struct {
 
 // ── crypto cores (RFC 8613 §3.2.1 / §5.2 / §8) ───────────────────────────
 
-pub const DeriveKeyError = std.mem.Allocator.Error;
+pub const DeriveKeyError = std.mem.Allocator.Error || error{
+    /// `out` is longer than HKDF-SHA-256 can produce (`max_derived_len`).
+    OutputTooLong,
+};
+
+/// The longest output of one `deriveKey`: 255 HMAC-SHA-256 blocks (RFC 5869 §2.3).
+pub const max_derived_len: usize = 255 * 32;
 
 /// RFC 8613 §3.2.1: `output = HKDF-Expand(HKDF-Extract(salt, ikm), info,
 /// L)`. `out.len` IS this call's `L` (16 for a Sender/Recipient Key, 13
@@ -901,7 +916,8 @@ pub fn deriveKey(
     label: KeyLabel,
     out: []u8,
 ) DeriveKeyError!void {
-    return burn.run(burn.derive_burn, DeriveKeyError!void, deriveKeyBody, .{ allocator, master_secret, master_salt, id, id_context, algorithm, label, out });
+    if (out.len > max_derived_len) return error.OutputTooLong;
+    return burn.run(burn.derive_burn, DeriveContextError!void, deriveKeyBody, .{ allocator, master_secret, master_salt, id, id_context, algorithm, label, out });
 }
 
 fn deriveKeyBody(
@@ -913,7 +929,7 @@ fn deriveKeyBody(
     algorithm: Algorithm,
     label: KeyLabel,
     out: []u8,
-) DeriveKeyError!void {
+) DeriveContextError!void {
     const info = try encodeInfo(allocator, id, id_context, algorithm, label, @intCast(out.len));
     defer allocator.free(info);
     const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
@@ -1477,9 +1493,9 @@ test "encodeEncStructure wraps external_aad as Enc_structure's third element" {
 
 test "OscoreOption.encodePartialIv: minimal-length big-endian, matches encode()'s own field" {
     var buf: [OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, &.{0x00}, OscoreOption.encodePartialIv(0, &buf));
-    try std.testing.expectEqualSlices(u8, &.{0x14}, OscoreOption.encodePartialIv(20, &buf));
-    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x00 }, OscoreOption.encodePartialIv(256, &buf));
+    try std.testing.expectEqualSlices(u8, &.{0x00}, try OscoreOption.encodePartialIv(0, &buf));
+    try std.testing.expectEqualSlices(u8, &.{0x14}, try OscoreOption.encodePartialIv(20, &buf));
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x00 }, try OscoreOption.encodePartialIv(256, &buf));
 
     // Cross-check against encode(): the Partial IV bytes it emits after
     // the flag byte must be exactly what encodePartialIv produces for the
@@ -1488,7 +1504,7 @@ test "OscoreOption.encodePartialIv: minimal-length big-endian, matches encode()'
     const opt = OscoreOption{ .partial_iv = 300 };
     const wire = try opt.encode(allocator);
     defer allocator.free(wire);
-    try std.testing.expectEqualSlices(u8, OscoreOption.encodePartialIv(300, &buf), wire[1..]);
+    try std.testing.expectEqualSlices(u8, try OscoreOption.encodePartialIv(300, &buf), wire[1..]);
 }
 
 test "OscoreOption round-trips through encode/decode, including present-but-empty kid" {
@@ -1725,7 +1741,7 @@ fn fuzzOscoreExchange(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     client.sender.sequence_number = seq;
 
     var piv_buf: [OscoreOption.max_partial_iv_bytes]u8 = undefined;
-    const request_piv = OscoreOption.encodePartialIv(seq, &piv_buf);
+    const request_piv = try OscoreOption.encodePartialIv(seq, &piv_buf);
     const aad: AadParams = .{ .request_kid = cid, .request_piv = request_piv, .options = class_i };
 
     const prot = try protect(gpa, &client, pt, aad, true, null);
@@ -2040,4 +2056,49 @@ test "protect and unprotect: an oversized AAD is AadTooLarge, a response is neve
     defer gpa.free(pt);
     try std.testing.expectEqualStrings("hello", pt);
     try std.testing.expectEqual(before, server.recipient.replay_window);
+}
+
+test "sweep: a second restart before the next checkpoint reuses no sequence number" {
+    // RFC 8613 B.1.1 with the caller's loop: persist when `needsCheckpoint`
+    // says so, then use the number.
+    const k = 4;
+    var stored: u64 = 8;
+    var highest_used: u64 = 8;
+    for (0..3) |_| {
+        var sc: SenderContext = .{ .id = "", .key = @splat(0) };
+        try sc.resumeAfterRestart(stored, k, 1);
+        for (0..3) |_| { // fewer than `k`, then the process dies
+            if (sc.needsCheckpoint(k)) stored = sc.sequence_number;
+            try std.testing.expect(sc.sequence_number > highest_used);
+            highest_used = sc.sequence_number;
+            sc.sequence_number += 1;
+        }
+    }
+}
+
+test "sweep: a zero checkpoint step or margin is not undefined behaviour" {
+    var sc: SenderContext = .{ .id = "", .key = @splat(0), .sequence_number = 7 };
+    try std.testing.expect(sc.needsCheckpoint(0)); // persist before every message
+    try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(8, 0, 1));
+    try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(8, 4, 0));
+    // The rounding up to a multiple of `k` overflows `u64` here.
+    try std.testing.expectError(error.SequenceNumberExhausted, sc.resumeAfterRestart(std.math.maxInt(u64) - 10, 8, 1));
+    try std.testing.expectEqual(@as(u64, 7), sc.sequence_number);
+}
+
+test "sweep: deriveKey refuses more output than HKDF-SHA-256 can give" {
+    const gpa = std.testing.allocator;
+    const out = try gpa.alloc(u8, 70_000);
+    defer gpa.free(out);
+    const max = 255 * 32;
+    try deriveKey(gpa, "secret", "", "", null, .aes_ccm_16_64_128, .key, out[0..max]);
+    try std.testing.expectError(error.OutputTooLong, deriveKey(gpa, "secret", "", "", null, .aes_ccm_16_64_128, .key, out[0 .. max + 1]));
+    try std.testing.expectError(error.OutputTooLong, deriveKey(gpa, "secret", "", "", null, .aes_ccm_16_64_128, .key, out));
+}
+
+test "sweep: encodePartialIv refuses a Partial IV wider than 5 bytes" {
+    var buf: [OscoreOption.max_partial_iv_bytes]u8 = undefined;
+    try std.testing.expectError(error.PartialIvTooLarge, OscoreOption.encodePartialIv(max_partial_iv + 1, &buf));
+    try std.testing.expectError(error.PartialIvTooLarge, OscoreOption.encodePartialIv(std.math.maxInt(u64), &buf));
+    try std.testing.expectEqualSlices(u8, &@as([5]u8, @splat(0xff)), try OscoreOption.encodePartialIv(max_partial_iv, &buf));
 }

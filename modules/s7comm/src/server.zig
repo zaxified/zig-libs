@@ -569,7 +569,7 @@ pub const Responder = struct {
             userdata.SzlId.module_identification => blk: {
                 if (self.config.szl_0011.len == 0) break :blk null;
                 const rl: u16 = 28;
-                const n: u16 = @intCast(self.config.szl_0011.len / rl);
+                const n = std.math.cast(u16, self.config.szl_0011.len / rl) orelse return error.BufferTooSmall;
                 break :blk try userdata.SzlResponse.encode(
                     .{ .id = req.id, .index = req.index, .record_length = rl, .record_count = n },
                     self.config.szl_0011,
