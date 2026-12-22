@@ -483,3 +483,44 @@ test "a font without line metrics gets lines 1.2 times its size apart" {
     defer testing.allocator.free(ap);
     try testing.expect(has(ap, "Tj\n0 -24 Td "));
 }
+
+fn taggedFile(refuse: bool, out: *Out) !void {
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, tagged);
+    defer d.deinit();
+    const font = try d.addFont(t.fixture, 0);
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    const r: pdf.Rect = .{ .x = 1, .y = 1, .w = 50, .h = 20 };
+    if (refuse) try testing.expectError(error.Untagged, p.freeText(r, "x", .{ .font = font, .size = 10 }, .{})); // no Annot element open
+    try p.tagOpen(.annot, .{});
+    try p.freeText(r, "AB", .{ .font = font, .size = 10 }, .{});
+    try p.tagClose();
+    try p.end();
+    try d.finish();
+}
+
+test "tagged: a free text refused for want of its element records no glyph" {
+    var a: Out = .init(testing.allocator);
+    defer a.deinit();
+    var b: Out = .init(testing.allocator);
+    defer b.deinit();
+    try taggedFile(false, &a);
+    try taggedFile(true, &b);
+    try testing.expectEqualStrings(a.written(), b.written());
+}
+
+test "a rectangle with a side beyond the limit is refused though its corners are in range" {
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
+    defer d.deinit();
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    // x + w = 1e9 - 4 is in range, w is not
+    const wide: pdf.Rect = .{ .x = -5, .y = 1, .w = 1e9 + 1, .h = 10 };
+    try testing.expectError(error.BadNumber, p.annotSquare(wide, .{}, .{}));
+    try testing.expectError(error.BadNumber, p.annotCircle(wide, .{}, .{}));
+    try p.end();
+    try d.finish();
+    try testing.expect(!has(out.written(), "/Subtype /Square"));
+}

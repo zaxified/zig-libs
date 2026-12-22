@@ -48,7 +48,7 @@ PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's R
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
 no alpha or luminosity masks, no uncoloured patterns,
-no kerning (gopdf, fpdf2, pdfkit), no free-text box annotation, no colour fonts, no PDF/A-1 (krilla, printpdf). **Where we
+no kerning (gopdf, fpdf2, pdfkit), no colour fonts, no PDF/A-1 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
 ## What this module is, and what it is not
@@ -305,8 +305,42 @@ a line of text. Decisions:
   is the content), so it may be empty.
 - **Refused:** no rectangle, or one whose width or height is not above zero: new error `BadAnnotation`; numbers beyond ±1e9 or not
   numbers `BadNumber`; in a pattern's cell `BadPattern`. A refused call leaves the page as it was.
-- **Left out:** the free-text box (Backlog), popups and replies, `/IRT`, `/CA` opacity of an annotation, `/RC` rich text, and a
+- **Left out:** popups and replies, `/IRT`, `/CA` opacity of an annotation, `/RC` rich text, and a
   separate icon picture for each `NoteIcon` (the name is written, the picture is one).
+
+**Free text, line, square, circle (done 2026-12-22).** `Page.freeText(rect, text, FreeTextStyle, AnnotSpec)` is a `/FreeText`
+annotation (ISO 32000-1 12.5.6.6); `Page.annotLine(from, to, ShapeStyle, AnnotSpec)`, `Page.annotSquare(rect, ShapeStyle, AnnotSpec)` and
+`Page.annotCircle(rect, ShapeStyle, AnnotSpec)` are `/Line`, `/Square` and `/Circle` (12.5.6.7, 12.5.6.8). The names have the
+`annot` prefix because `Page.line` is the drawing call. Decisions:
+- **The free text's appearance needs the font before `finish` knows it.** The page's resources are one object with a fixed number
+  (3), written by `finish`, with each font as `/F<index>` once a text has named it. The appearance stream is a form whose
+  `/Resources` is that object (`/Resources 3 0 R`), so it draws with `/F<index> Tf` and the subset's glyph codes (assigned when the
+  call is made, as `Page.text` does) without any font object number: nothing is deferred and the stream is written at once, like
+  a note's. The call names the font in the document's resources (`named`), so a font used by nothing else is still embedded.
+- **`/DA`** is `/F<index> <size> Tf <colour>` (ISO 32000-1 12.5.6.6: required; the font name is looked up in the `AcroForm`'s
+  `/DR`, 12.7.3.3). A file with a free text therefore has a catalog `/AcroForm << /Fields [] /DR << /Font << /F0 n 0 R … >> >> >>`:
+  no fields, no `/NeedAppearances` (PDF/A forbids it true), every named font in `/DR`. A document with no free text has no
+  `/AcroForm` (its bytes did not change). veraPDF 1.30.4 takes it at 3b, 3u, 3a, 2b, 2u, 2a and PDF/UA-1 (no rule asks for a
+  `/DA` or a `/DR`; the form is there because the standard says where a `/DA` font is found, and readers that regenerate the
+  appearance, such as Acrobat's editing of the box, need it).
+- **Layout.** Left aligned from the box's top: the first baseline at the top minus the frame, 2 points and the font's ascent,
+  each next line one line down (`hhea` ascent - descent + line gap, 1.2 em for a font with none). A line ends at `\n` (a `\r`
+  before it is dropped); there is **no wrapping** (the caller breaks lines; `Document.textWidth` measures) and what does not fit
+  is cut off by a clip to the box inside its frame. `/Q 0`. The text is also the `/Contents` (a PDF text string, UTF-16BE beyond
+  ASCII); `AnnotSpec.contents` and `color` are not used. The appearance has the background (`FreeTextStyle.fill`), the frame
+  (`border`, `border_width`, kept inside the rectangle, `/BS`) and the text colour; `/C` is not written.
+- **The three shapes** use `ShapeStyle` (outline colour = `/C`, width, dash = `/BS /S /D`, fill = `/IC` for the two closed ones).
+  The outline lies inside the rectangle (inset by half its width), so no `/RD` is needed; a circle is four Beziers with the
+  usual control distance 0.5523; a line is `/L [x1 y1 x2 y2]` with plain ends (`/LE [/None /None]`), its `/Rect` the points'
+  box grown by the width on every side (a horizontal line still has an area). No caption, no arrow heads, no cloud border.
+- **Flags, tagging, texts, PDF/A, PDF/UA** as for notes and markups: `/F 4`, an appearance stream, a kid of the open `annot` element.
+- **Refused:** `BadAnnotation` for no text, a size or a rectangle that is not above 0, a font that is not the document's, an outline
+  or frame that is not above 0 or not under half the shorter side, two equal end points, a dash that is none (a negative part, or
+  parts adding to under a thousandth; one part may be 0); `BadNumber`, `InvalidUtf8`, `UnmappedText` (levels U and A, as
+  `Page.text`), `Untagged`, `BadPattern` (a cell) as for the other annotations. A refused call leaves the document as it was: every
+  check comes before the first glyph is recorded (tested by byte-identical files).
+- **Left out:** automatic wrapping and alignment, rich text (`/RC`, `/DS`), callouts (`/CL`), `/RD`, line ends and captions,
+  polygon and polyline, popups, ink, stamp, file attachment.
 
 **PDF/A-2.** `PdfA.part` (`.three` default, `.two`) changes `pdfaid:part` and one rule: **part 2 has no attachments**. ISO 19005-2
 6.8 allows an embedded file only if it is itself PDF/A (ISO 19005-1 or -2 conforming), which the module cannot prove of the bytes
@@ -698,9 +732,10 @@ meets soonest):
   spread (krilla's `Repeat`/`Reflect`; the caller can repeat the stops), opacity stops.
 - ~~**Page labels** (`/PageLabels`)~~ — done 2026-12-22 (same section).
 - ~~**Annotations beyond links** (notes, highlights, underlines; krilla, pdfkit, fpdf2, libharu)~~ — done 2026-12-22 (see
-  "Annotations beyond links and PDF/A-2"). Left out: the **free-text box** (`/FreeText`: its appearance must draw text, which
-  needs the font's object numbers that only `finish` knows, and a `/DA` string with a font of an `AcroForm`; effort M),
-  and the popup, line, square, circle, ink, stamp and file-attachment annotations (nobody asked). Effort S each.
+  "Annotations beyond links and PDF/A-2"); ~~the **free-text box** (`/FreeText`) and the line, square and circle
+  annotations~~ — done 2026-12-22 (same section, "Free text, line, square, circle"). Left out: the popup, ink, stamp and
+  file-attachment annotations (nobody asked; effort S each), and for the free text automatic wrapping, alignment and rich
+  text (effort S to M).
 - **Colour fonts** (COLR/CPAL, SVG and bitmap glyphs; krilla): needs `fontsubset` to keep and read the tables and
   the writer to paint the glyphs as XObjects or Type 3. Effort L; reopen with a consumer that shows emoji.
 - ~~PDF/A-2 (b, u, a)~~ — done 2026-12-22 (same section). PDF/A-1 (part 1 of ISO 19005): **not planned while the module writes
