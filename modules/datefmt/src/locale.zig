@@ -1270,7 +1270,7 @@ fn skipPunctuation(t: []const u8) []const u8 {
         const len = std.unicode.utf8ByteSequenceLength(t[i]) catch break;
         if (i + len > t.len) break;
         const c = std.unicode.utf8Decode(t[i..][0..len]) catch break;
-        if (!(c == ' ' or c == '\t' or isSpaceOrMark(c) or isPunctuation(c))) break;
+        if (!(isSpaceOrMark(c) or isPunctuation(c))) break;
         i += len;
     }
     return t[i..];
@@ -1545,7 +1545,7 @@ test "parseLocale: no punctuation before the date, any after it (ICU)" {
     try testing.expect(!isPartialLocale("-", de, .{}));
     try testing.expect(!isPartialLocale("\u{2013} 31.", de, .{}));
     // spaces and bidi marks before the date, as before
-    for ([_][]const u8{ " \t31.1.2026", "\u{A0}31.1.2026", "\u{200F}31.1.2026", "\u{3000}\u{2009}31.1.2026" }) |text| {
+    for ([_][]const u8{ " \t31.1.2026", "\u{A0}31.1.2026", "\u{200F}31.1.2026", "\u{3000}\u{2009}31.1.2026", "\x0b31.1.2026", "\x0c31.1.2026" }) |text| {
         try testing.expectEqual(@as(u32, 31), (try parseLocale(text, de, .{})).day);
     }
     // after the date punctuation stays, as ICU reads it
@@ -1562,6 +1562,15 @@ test "parseLocale: no punctuation before the date, any after it (ICU)" {
     try testing.expectEqual(@as(u32, 31), got.day);
     try testing.expectEqual(@as(u32, 13), got.hour);
     try testing.expect(isPartialDateTimeLocale("13:45 - 1/31", ee, .{}));
+    try testing.expectEqual(@as(u32, 31), (try parseDateTimeLocale("13:45 - \u{200F}- 1/31/26", ee, .{})).day);
+    // a quote of a pattern is no text of it (`'die' d MMM y G`)
+    var quoted: usize = 0;
+    for (0..localeCount()) |li| {
+        const loc = localeDates(localeNameAt(li)).?;
+        try testing.expectError(error.InvalidFormat, parseLocale("'2026-01-31", loc, .{}));
+        for (loc.row.patterns) |pi| quoted += @intFromBool(std.mem.startsWith(u8, cldr.patterns[pi], "'"));
+    }
+    try testing.expect(quoted > 0);
 }
 
 test "the only punctuation a pattern begins with is the tsheg" {
