@@ -32,7 +32,9 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
         error.NegativeLength => &.{"22011"},
         // an offset of 16 hours or more: the server refuses it, the module does not read it
         // a field the server has no value of for the type: 0A000
-        error.Unsupported => &.{ "22009", "0A000" },
+        // a regular expression the server refuses (2201B), a SIMILAR pattern with more than
+        // two escape-double-quotes (2200C): the module refuses them too
+        error.Unsupported => &.{ "22009", "0A000", "2201B", "2200C" },
         else => null,
     };
 }

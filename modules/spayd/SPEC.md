@@ -6,7 +6,7 @@
 
 **Scope:** core — ČBA's SPAYD 1.0 page and cz-qr-platba (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-19 (212/214, 2 eq) · src 59bf298fe3fde31c
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (358/362, 4 eq) · src d119f2b07f21dcf1
 
 **Hardening:** fuzz 2026-12-19 (1,000,000-run driver verdict clean, SPAYD_FUZZ `spayd-both-ways`: a descriptor is refused or reads, writes and reads back the same) · ct n/a — the text is printed on an invoice
 
@@ -45,15 +45,22 @@ every IBAN, symbols, dates that exist and the domestic mod 11 are enforced (the 
 enforces less, cz-qr-platba and the Rust validator about as much); amounts are whole
 hundredths, never a float; the checksum is read in four readings (the others read one, *inferred*
 from their READMEs). The field is a string of some 100 bytes: no speed question. · **Where we are
-behind:** no QR invoice (`X-INV` with SID) and no SIND reading, no custom `X-` keys (→ Backlog items);
-no CRC32 on writing and no ASCII-only mode, both deliberate.
+behind:** no standalone SID (its own QR code or `.sind` file; the SID inside `X-INV` is done 2026-12-22, as are
+custom `X-` keys), no check of the SID's own CRC32 (→ Backlog items); no CRC32 on writing and no ASCII-only mode, both
+deliberate.
 
 ## What this module is, and what it is not
 
 SPAYD 1.0 as https://qr-platba.cz/pro-vyvojare/specifikace-formatu/ describes it (read
 2026-12-19): the attributes of its tables 1 and 2, written in one order and read in any.
 
-**Not here:** the QR symbol (the sibling `qr`), Slovakia's other format PAY by square (compressed,
+**Also here (2026-12-22):** keys of the payee's own (`Payment.extra`, `X-` and a name, up to eight) and the QR invoice
+(`Payment.invoice`), the Chamber of Tax Advisors' "QR Faktura" descriptor (SID, "Short Invoice Descriptor") under
+`X-INV`, from https://www.kdpcr.cz/informace/qr-faktura/popis-formatu (table 1: ID, DD, TP, TD, SA, MSG, ON, VII, INI,
+VIR, INR, DUZP, DPPD, TB0..T2, NTB, FX, FXA; table 2: X-SW, X-URL) and
+https://www.kdpcr.cz/informace/qr-faktura/integrace-s-qr-platbou (how it goes into a payment), both read 2026-12-22.
+
+**Not here:** a SID of its own (as a QR code or a `.sind` file), the QR symbol (the sibling `qr`), Slovakia's other format PAY by square (compressed,
 proprietary), EPC/SEPA codes of other countries, whether a bank code exists.
 
 ## Design decisions
@@ -78,15 +85,53 @@ proprietary), EPC/SEPA codes of other countries, whether a bank code exists.
   5, 10, 9, 7, 3, 6 from the right) in the prefix and the number, so one wrong digit is caught
   before it becomes a valid IBAN of somebody else.
 - **Two alternative accounts** at most: the format's field holds no more.
+- **Custom keys** (`Payment.extra`): `X-`, then capitals, digits and hyphens, three to 32 characters; the format
+  names no limits for them, these are ours. Up to eight, written after the format's own keys, value of at most 140
+  characters (as `X-URL`), checked like the others. A key the format names itself (`X-VS`, `X-INV` ...) or one that
+  stands twice is `BadKey`. `parse` returns them in order, trims and cuts them like the other texts, leaves out an
+  empty one (as `write` does), refuses a second of the same name (`BadAttributes`) and a ninth (`TooLong`: dropping
+  it would lose data silently). Keys of other forms (no `X-`) are still passed over. Before 2026-12-22 `parse`
+  passed over every unknown key.
+- **The invoice goes in as `X-INV`, last, and the keys it shares with the payment are written once, in the
+  payment** (the integration page: `ACC`, `AM`, `CC`, `DT` are moved into the payment, `VS` becomes `X-VS`). The
+  SID's text has its stars as `%2A` and then the ordinary percent coding of a value; a star or a `%2A` inside an invoice
+  text is refused (`BadInvoice`), as the page says no value may hold one, and `parse` decodes **once**: a second
+  decoding would make a message's `%` ambiguous. `MSG` and `X-URL` inside the SID are the invoice's own (the page:
+  "allowed in both, different meanings"); `Invoice.description` and `Invoice.url`.
+- **An invoice needs a positive amount** (`NoAmount`), both ways: the integration page says a payment without a valid
+  account and a positive amount of at most ten characters is not to carry an invoice (it goes in a QR code of its own).
+- **Amounts of the invoice** are signed hundredths (`TB0`, `T0` ..., `NTB`; the page's example 2 has `NTB:-0.24`),
+  at most 18 characters as written, sign and point included; `FX` is thousandths. Written with the decimals always;
+  read with or without a point.
+- **The SID's own `CRC32` is not written and only read for its shape** (eight hex digits): the page says the sum is
+  taken over the header and the other attributes sorted by key, each with its star, but not whether the shared keys
+  moved into the payment are in it, and none of its examples carries one. The payment's own `CRC32`, checked as
+  before, covers these bytes anyway.
+- **Reading an invoice is lenient where the page is:** keys of the payment (`AM`, `ACC` ...) and keys we do not know are
+  passed over, a later 1.x is read, texts too long are cut (numbers and dates are not), the star behind the last
+  value is allowed. An empty attribute (`**`), a missing `ID` or `DD`, a key twice, a code `TP`, `TD`, `SA` the page
+  does not list are refused.
 
 ## Limits and refusals
 
-See `Error` and `ParseError`. `parse` needs a buffer as long as the text, and reads at most
+See `Error` and `ParseError` (`BadKey`, `BadInvoice`, `NoAmount` since 2026-12-22). `parse` needs a buffer as long as the text, and reads at most
 `max_text` = 4296 bytes, the capitals and digits the largest QR code holds (`TooLong`): sorting for the
 checksum without memory is quadratic. The length of an IBAN is checked for Czech and Slovak ones; others
 need 15 to 34 characters and right check digits.
 
 ## Anchoring
+
+The invoice: the two examples of https://www.kdpcr.cz/informace/qr-faktura/priklady, "Příklad 1" and "Příklad 2", as
+the page prints them, with the payment's own keys, **read through a page-fetch tool that summarises** (the strings were
+fetched twice for the first and once for the second, so a transcription slip is possible; the IBANs in them pass the
+mod 97 check, which `parse` enforces). Read by `parse` into the expected payment and invoice, and written and read back.
+Three things in the page's strings are not ours to follow, and the tests say so: a space after `X-INV:`, which is markup
+(a leading space around a value is forbidden), `%2A%2A` after `DUZP` in example 2 (an empty attribute: refused as
+`Malformed`, tested), and the due date 2018 in example 2's payment against 2014 in its invoice (read as it stands).
+No program was run against our output: the one library with an invoice writer found, dfridrich/QRPlatba, is PHP, and
+neither `php` nor any other PHP/Python/JS reader of `X-INV` was available here (a runtime was not to be installed);
+SpaydParserLib (C#) is archived. So the oracle for the invoice is the page's own examples, and the custom keys' is the
+format's reservation of `X-`: **class B stays, the invoice half is not cross-checked by a foreign implementation.**
 
 The format page's example and its account samples, the IBAN registry's samples for seven
 countries (`src/root.zig`, "IBANs", "domestic account numbers"), checksums by zlib (Python).
@@ -97,20 +142,42 @@ The choice of what is percent-coded is ours.
 ## Verification
 
 `scripts/modtest spayd`: samples, every field both ways, every refusal and the limits beside
-them, what `parse` accepts beyond our own writing, the checksums. `src/fuzz_test.zig`: both ways
-from random pieces.
+them, what `parse` accepts beyond our own writing, the checksums; custom keys (order, trimming, cutting, every refusal on
+both sides, the eighth and the ninth) and the invoice (the page's two examples, every key, every refusal of `write`,
+about fifty refusals of `parse`, the amounts at their 18 characters). `src/fuzz_test.zig`: both ways
+from random pieces, now with custom keys and invoices among them, right and wrong.
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzBothWaysSmith
 
 The harness draws a payment or a descriptor put together from parts; there is no byte string to
 be faithful to.
 
+**Fuzz 2026-12-22:** 1,000,000 runs of the driver (`SPAYD_FUZZ`) clean after the change; reach 44,774 descriptors with a
+custom key read and 7,035 with an invoice (of 274,574 read).
+
 **Mutation 2026-12-19 (whole module, 212/214, 2 equivalent).** Conditions turned round, operators,
 constants and bounds changed, statements left out, in every function. Equivalent or not observable:
 the order of the two trials only; at the end of the text the loop body finds nothing.
 
+**Mutation 2026-12-22 (delta: custom keys and the invoice, 146/148, 2 equivalent, 0 open).** Schemata build, baseline
+first, 148 mutants on the new code: `check` (the custom-key and invoice branches, the amount rule), `checkExtraKey`
+(length bounds, prefix, character set, the reserved keys), `checkInvoice` (each text and its limit, VAT numbers,
+company numbers, each date, each amount's sign test, the exchange rate, the units), `checkSidText`, `decimalFits`,
+`writeInvoice` (every key, the advance flag), `sidText`/`sidDecimal`, the custom-key branch of `parse` (key copy,
+offsets, trim, cut, duplicate, empty, ninth), `parseDate`, `parseInvoice` (version, empty attribute, key syntax,
+unknown key, duplicate, trim, every prong, `FXA`, `CRC32` shape, required keys), `parseCode`, `parseDecimal`, `clip`.
+Four survivors on the first run. Two got their tests and died (a ninth digit in the recipient's company number; a
+negative base too large, the sign test of the first rate). Two are equivalent: the `decimals.len > places` bound of
+`parseDecimal` (the next line, `checkDigits(decimals, places)`, refuses the same text with the same error), and the sign
+passed to `decimalFits` inside `parseDecimal` (the final `check(&p)` of `parse` repeats the test with the right sign
+and returns the same error; the call there protects the cast to `i64`, which holds with either sign). Not mutated: the
+literals of `writeInvoice`'s header, the format strings of `sidDate`/`sidDecimal` (compared whole by the tests), the
+first prong of `writeEscaped` (`*`, `%`, `+` would be coded by `else` anyway; unchanged since the first run). The
+tables are in the campaign's directory, not in the repository.
+
 ## What is deliberately not done
 
+- **A SID's own `CRC32` on writing and its check on reading** (see Design decisions): the page leaves open what it covers.
 - **Stripping accents** for a smaller code: the caller's choice of words.
 
 ## Open
@@ -119,18 +186,21 @@ None.
 
 ## Backlog / deferred
 
-- Invoice data in the same code (`SID`, "QR Faktura"), when a consumer prints it (survey evidence below).
-- **Custom `X-` keys: `parse` returns unknown `X-` keys** (cz-qr-platba does; the format reserves `X-` for
-  local extensions): a payee's own `X-` key (an order id) would be readable, and `write` could take
-  a list of them, checked like the others. Effort S.
+- ~~Invoice data in the same code (`SID`, "QR Faktura")~~ — done 2026-12-22 as `X-INV` (the specification is public:
+  kdpcr.cz, popis-formatu, priklady, integrace-s-qr-platbou).
+- ~~**Custom `X-` keys: `parse` returns unknown `X-` keys**~~ — done 2026-12-22 (`Payment.extra`).
+- **A SID of its own** (its QR code, a `.sind` file, MIME `application/x-shortinvoicedescriptor`): the same keys with
+  `ACC`, `AM` (signed: a corrective document has a negative total), `CC`, `DT`, `VS` in the descriptor and the page's
+  `CRC32` over it; `msimecek/SpaydParserLib` reads it. Effort S on top of the invoice type; waits for a consumer that
+  prints the invoice as its own code, and for an example with a CRC32 to say what the sum covers.
+- **Check the SID's `CRC32`** when a published example or a bank's validator shows which bytes it covers (embedded keys
+  only, or the standalone descriptor); today it is read for its shape only.
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The adopted
-  gaps are the invoice item and the `X-` item above; the rest of the verdicts:
-  - **Missing and it matters (existing item, now with evidence):** the QR invoice. dfridrich/QRPlatba
-    writes it and SpaydParserLib reads it; the format is the Chamber of Tax Advisors' "QR Faktura"
-    (`SID*1.0*ID:…*DD:…*VII:…`, a separate descriptor with its own CRC32 over its sorted keys),
-    carried in a SPAYD under the key `X-INV` with `*` as `%2A` (https://www.kdpcr.cz/informace/qr-faktura/popis-formatu,
-    search-result summary only: read the page before building). Today `parse` passes `X-INV`
-    over. Effort M; a consumer printing invoices decides.
+  gaps were the invoice item and the `X-` item, both done 2026-12-22 (above); the rest of the verdicts:
+  - **Missing and it matters:** the QR invoice. dfridrich/QRPlatba writes it and SpaydParserLib reads it; the format
+    is the Chamber of Tax Advisors' "QR Faktura" (`SID*1.0*ID:…*DD:…*VII:…`, with its own CRC32 over its sorted
+    keys), carried in a SPAYD under `X-INV` with `*` as `%2A`. **Done 2026-12-22:** the specification turned out to be
+    public (the three kdpcr.cz pages above, no registration), the survey's search-result summary was checked against them.
   - **Deliberately not: CRC32 on writing** (cz-qr-platba, optional): the SPEC's reasoning stands, the
     page leaves open what the sum covers and a wrong one makes a bank refuse; `parse` reads it.
   - **Deliberately not: an ASCII-only/accent-stripping mode** (cz-qr-platba `alphanumeric`): already

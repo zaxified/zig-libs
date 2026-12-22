@@ -10,6 +10,11 @@
 //! of the table, a computed field shown before the record is saved, the text
 //! `pg_get_constraintdef` prints (its casts, `= ANY (ARRAY[…])`, `~~`).
 //!
+//! Regular expressions (`~`, `SIMILAR TO`, `substring … FROM pattern`, the
+//! `regexp_*` functions) run on the `regex` module, the pattern rewritten
+//! from PostgreSQL's ARE language in `are.zig`; what that engine cannot
+//! match exactly as the server's does is refused.
+//!
 //! `compile` refuses what it does not know (`error.Unsupported`) instead of
 //! guessing: the caller leaves such a rule to the server. So do values it
 //! has no form for while computing.
@@ -25,14 +30,14 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 
 pub const meta = .{
-    .doc = "A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server",
+    .doc = "A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, regular expressions and SIMILAR TO, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "PostgreSQL's expression evaluation (parse_expr.c's type resolution, numeric.c, like_match.c), checked against a live server",
-    .deps = .{ "decimal", "datefmt", "unitext", "tz" },
+    .deps = .{ "decimal", "datefmt", "unitext", "tz", "regex" },
 };
 
 pub const Type = ast.Type;
@@ -106,7 +111,7 @@ pub fn compile(gpa: Allocator, text: []const u8, columns: []const Column, diag: 
 pub fn compileWith(gpa: Allocator, text: []const u8, columns: []const Column, options: Options, diag: ?*Diagnostic) CompileError!Expr {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
-    var p: parse.Parser = .{ .arena = arena.allocator(), .src = text, .columns = columns };
+    var p: parse.Parser = .{ .arena = arena.allocator(), .src = text, .columns = columns, .case = options.case_mapping };
     const root = p.run() catch |e| {
         if (diag) |d| d.* = .{ .offset = p.tok.at, .reason = p.reason };
         return e;
@@ -236,6 +241,8 @@ test {
     _ = @import("datetime_kill_test.zig");
     _ = @import("temporal_test.zig");
     _ = @import("kill_test.zig");
+    _ = @import("are.zig");
+    _ = @import("regex_test.zig");
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -919,19 +926,21 @@ test "type names" {
     try testing.expectEqual(Type.other, Type.of(""));
 }
 
-test "text functions: SUBSTRING with a pattern is refused, the place given" {
+test "text functions: SUBSTRING by place and by pattern" {
     const row = [_]?[]const u8{ null, null, "2", null, "abc", null, null };
     try expectText("bc", "substring(kind from 2)", &row);
     try expectText("b", "substring(kind from qty for 1)", &row);
     try expectText("ab", "substring(kind for 2)", &row);
     try expectText("3", "strpos(kind, 'b') + position('' in kind)", &row);
-    for ([_][]const u8{ "substring(kind, '2')", "substring(kind from 'b.')", "substring(kind, kind)", "substring(kind from 'b' for '#')" }) |src| {
-        var d: Diagnostic = .{};
-        try testing.expectError(error.Unsupported, compile(testing.allocator, src, &cols, &d));
-        try testing.expectEqualStrings("SUBSTRING with a pattern", d.reason);
-    }
-    // `SIMILAR` is an operator the expression parser stops at first
-    try testing.expectError(error.Unsupported, compile(testing.allocator, "substring(kind similar 'a%' escape '#')", &cols, null));
+    // a text where the place stands is a pattern
+    try expectText(null, "substring(kind, '2')", &row);
+    try expectText("bc", "substring(kind from 'b.')", &row);
+    try expectText("abc", "substring(kind, kind)", &row);
+    try expectText("b", "substring(kind from 'a#\"b#\"c' for '#')", &row);
+    try expectText("b", "substring(kind similar '%#\"b#\"%' escape '#')", &row);
+    try expectText("b", "substring(kind, '_#\"_#\"_', '#')", &row);
+    // a literal place beside a number count is a number
+    try testing.expectError(error.InvalidLiteral, compile(testing.allocator, "substring(kind from 'b' for 2)", &cols, null));
     try testing.expectError(error.NegativeLength, expectText(null, "substr(kind, 1, -1)", &row));
 }
 

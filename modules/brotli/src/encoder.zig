@@ -6496,6 +6496,10 @@ pub const Core = struct {
                 var best_k: usize = 0;
                 var best_bits: usize = std.math.maxInt(usize);
                 const own = c.cmds;
+                // While the loop runs `c.cmds` aliases a parse; a failing
+                // `writeBest` must hand `own` back, or `deinit` frees that
+                // parse twice.
+                errdefer c.cmds = own;
                 for (&c.parses, 0..) |*l, k| {
                     c.cmds = l.*;
                     c.trial.resumeAt(c.w.mark());

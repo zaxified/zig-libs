@@ -1752,10 +1752,15 @@ pub const Compressor = struct {
             const last_block: u32 = @intFromBool(block.n_seq == seqs.len);
             // discrepancy: Sequences require more literals than present in buffer
             if (block.lit_size > lits.len) return error.ExternalSequencesInvalid;
-            // literals past a block's size cannot be coded (the section's header holds
-            // 18 bits, and the length is a `u32`): the block would end in an error
-            // below anyway, after copying them; libzstd gives `dstSize_tooSmall` there
-            if (block.lit_size > comp.block_size_max) return error.CannotProduceUncompressedBlock;
+            // More than 128 KB of literals cannot be coded: HUF_compress refuses them
+            // (libzstd 1.5.7 huf_compress.c:1352, HUF_BLOCKSIZE_MAX), the raw section is
+            // then bigger than a block, and zstd_compress.c:7536 (`compressedSeqsSize >
+            // blockSizeMax`) turns that into cannotProduce_uncompressedBlock. Neither
+            // `max_block_size` nor the window is looked at: fewer literals that
+            // compress (a run) are a valid block however small they make the block
+            // limit (measured on libzstd 1.5.7: 1025, 2000 and 5000 literals of one
+            // byte at maxBlockSize 1024 or windowLog 10 succeed; 131072 does, 131073 does not).
+            if (block.lit_size > block_size_max_abs) return error.CannotProduceUncompressedBlock;
             c.ss.reset();
             try seqapi.convertBlockSequences(&c.ss, .{ .prev = &c.prev.rep, .next = &c.next.rep }, &c.seq, seqs[0..block.n_seq], c.seq.repcode_resolution);
             seqs = seqs[block.n_seq..];

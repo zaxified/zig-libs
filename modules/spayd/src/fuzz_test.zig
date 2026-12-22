@@ -9,6 +9,7 @@
 //!     written, and what is written reads back as the same payment;
 //!   - what is written has only printable ASCII, and a star only between
 //!     attributes;
+//!   - custom `X-` keys and an invoice (`X-INV`) are among the pieces, right and wrong;
 //!   - a domestic account number is refused or gives a valid IBAN.
 
 const std = @import("std");
@@ -17,7 +18,7 @@ const testkit = @import("testkit");
 const spayd = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, read, account_refused, account_read };
+const Label = enum { refused, read, extra_read, invoice_read, account_refused, account_read };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -29,11 +30,17 @@ fn mark(comptime l: Label) void {
 pub fn fuzzBothWays(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     _ = gpa;
     const pieces = [_][]const u8{
-        "AM:1.5",                                    "AM:9999999.99",                                             "AM:0",     "CC:CZK",          "DT:20240229", "MSG: a ",   "MSG:%2A%25%2b%C4%8d",
-        "MSG:",                                      "RN:x:y",                                                    "RF:12",    "PT:IP",           "PT:PP",       "NT:P",      "NT:E",
-        "NTA:+420123",                               "NTA:a%2Bb@c.cz",                                            "X-PER:30", "X-VS:0",          "X-SS:1",      "X-KS:0308", "X-ID:%09",
-        "X-URL:HTTP://A.B",                          "X-OTHER:1",                                                 "CRC32:1",  "MSG:\u{10d}\x01", "MSG:%C2%A0a", "AM:1.",     "",
-        "ALT-ACC:CZ5855000000001265098001+RZBCCZPP", "ALT-ACC:CZ9106000000000000000123,SK3112000000198742637541",
+        "AM:1.5",                                                                                                         "AM:9999999.99",                                             "AM:0",                                 "CC:CZK",                                                                               "DT:20240229",                                                     "MSG: a ",                                           "MSG:%2A%25%2b%C4%8d",
+        "MSG:",                                                                                                           "RN:x:y",                                                    "RF:12",                                "PT:IP",                                                                                "PT:PP",                                                           "NT:P",                                              "NT:E",
+        "NTA:+420123",                                                                                                    "NTA:a%2Bb@c.cz",                                            "X-PER:30",                             "X-VS:0",                                                                               "X-SS:1",                                                          "X-KS:0308",                                         "X-ID:%09",
+        "X-URL:HTTP://A.B",                                                                                               "X-OTHER:1",                                                 "CRC32:1",                              "MSG:\u{10d}\x01",                                                                      "MSG:%C2%A0a",                                                     "AM:1.",                                             "",
+        "ALT-ACC:CZ5855000000001265098001+RZBCCZPP",                                                                      "ALT-ACC:CZ9106000000000000000123,SK3112000000198742637541",
+        // custom keys, twice, empty, wrongly shaped
+        "X-FOO:1",                              "X-BAR: %2A %C4%8D ",                                                                   "X-FOO:2",                                                         "X-EMPTY:",                                          "X-",
+        "X-A:%20",                                                                                                        "X-LONG-KEY-LONG-KEY-LONG-KEY-LONG:1",
+        // the invoice: right, with every kind of field, and wrong in each way
+                              "X-INV:SID%2A1.0%2AID:1%2ADD:20240229", "X-INV:SID%2A1.0%2AID:%C4%8D %2ADD:20240229%2ATB0:-1.5%2AFX:1.25%2ATP:2%2ATD:9%2ASA:1", "X-INV:SID%2A1.0%2AID:1",                                          "X-INV:SID%2A1.0%2AID:1%2ADD:20240230",              "X-INV:SID%2A1.0%2AID:%2ADD:20240229%2A",
+        "X-INV:SID%2A1.0%2AID:1%2ADD:20240229%2AMSG: x %2AVII:CZ1%2AX-SW:s%2AINI:12%2ADUZP:20240101%2ACRC32:1234ABCD%2A", "X-INV:SID*1.0*ID:1",                                        "X-INV:PAY%2A1.0",                      "X-INV:SID%2A1.0%2AID:1%2ADD:20240229%2AID:2",                                          "X-INV:SID%2A1.0%2AID:1%2ADD:20240229%2ATB0:99999999999999999.99", "X-INV:SID%2A1.0%2AID:1%2ADD:20240229%2AVII:CZ%2D1",
     };
     var text_buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&text_buf);
@@ -48,6 +55,11 @@ pub fn fuzzBothWays(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     var buf: [1024]u8 = undefined;
     if (spayd.parse(text, &buf)) |p| {
         mark(.read);
+        for (p.extra) |e| if (e != null) {
+            mark(.extra_read);
+            break;
+        };
+        if (p.invoice != null) mark(.invoice_read);
         var again_buf: [4096]u8 = undefined;
         var again: std.Io.Writer = .fixed(&again_buf);
         try spayd.write(&again, &p);
