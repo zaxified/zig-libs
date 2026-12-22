@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-04 · mutation 2026-12-13 (331/369, 38 eq) · src 64c407a05e925989
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DISKUSAGE_FUZZ) · ct n/a — filesystem walking (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DISKUSAGE_FUZZ) · ct n/a — filesystem walking (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; directory fds closed on a failed scan, path memory linear in depth, cancelation not swallowed)
 
 **Performance:** not measured
 
@@ -550,9 +550,30 @@ directory with content: identical in the default mode, `--apparent-size`, `--cou
 together, sequential; with `-j 3` identical except that the hard-linked file may be counted under
 the other directory (documented under "Parallel traversal"). The example's `-a` is that run.
 
+## No-panic sweep 2026-12-22
+
+Checked: `scanAt`, `scanPath`, `scan.fileKind`, `scan.classify`, `scan.openedAsExpected`,
+`Totals.add`/`addEntry`, the `ErrorSink`/`DirSink`/`FileSink`/`DescendFilter` callbacks,
+`stat.detect`, `stat.lstatAt`, `stat.lstatPath`, `stat.decodeDev`, the `FileStat` methods.
+Asserts kept: `frames.items.len == depth` (the walk pushes a frame for every directory it
+enters), `dir_refs == 0` in the parallel walk, and `familyStruct`'s comptime `unreachable`.
+No recursion; sums over file sizes saturate; names are bytes, never decoded.
+
+Fixed: a scan that failed with directories entered closed none of them
+(`SelectiveWalker.deinit` closes nothing); the sinks' paths cost O(depth^2) memory in both
+walks; `error.Canceled` from a directory read or open was counted as an unreadable directory.
+
 ## Backlog / deferred
 
-None open.
+No-panic sweep 2026-12-22 (LOW, not fixed):
+
+- `Options.threads` is not clamped: `walk` calls `Group.async` that many times, so `maxInt(u32)`
+  takes minutes before it returns.
+- The sequential walk holds one descriptor per level: below the process's descriptor limit a
+  directory is counted in `errors` and its content left out of the total (GNU `du` reopens).
+- `scan.classify` adds with plain `+=`: a hand-built `Report` with a counter at `maxInt` overflows.
+- The parallel walk rebuilds a directory's path from its ancestors, O(depth) per directory when a
+  callback is set: quadratic time over one very deep chain (as the output itself is).
 
 ## Provenance
 

@@ -69,14 +69,17 @@ pub const Stats = struct {
     peak_active: usize = 0,
 };
 
-const Fatal = error{ OutOfMemory, SinkFailed };
+const Fatal = error{ OutOfMemory, SinkFailed, Canceled };
 
 const Node = struct {
     parent: ?*Node,
-    /// Path relative to the scan root; empty unless a callback can read it.
-    path: []const u8,
-    /// NUL-terminated basename, needed only until the directory is opened.
+    /// NUL-terminated basename, null for the root. Kept until the node is
+    /// destroyed: its path is rebuilt from its and its ancestors' names, so
+    /// a deep tree does not cost a path copy per level (O(depth^2) bytes).
     name: ?[:0]const u8,
+    /// Length of the path relative to the scan root; 0 for the root, and
+    /// always 0 unless a callback can read it.
+    path_len: usize,
     /// `(dev, ino)` of the directory as `lstat`'ed by its parent; what the
     /// opened fd must turn out to be.
     st_id: stat.Id,
@@ -106,6 +109,9 @@ const Run = struct {
     cond: std.Io.Condition = .init,
     // Everything below is guarded by `mutex`, except `aborted`.
     stack: std.ArrayList(*Node) = .empty,
+    /// Scratch for a queued or finishing node's path. Its capacity is reserved
+    /// when the node is queued, so building the path there cannot fail.
+    emit_path: std.ArrayList(u8) = .empty,
     active: usize = 0,
     links: std.AutoHashMapUnmanaged(stat.Id, void) = .empty,
     report: Report = .{},
@@ -174,9 +180,15 @@ const Run = struct {
         }
     }
 
+    /// `n`'s path in `emit_path`. Mutex held.
+    fn pathLocked(run: *Run, n: *const Node) []const u8 {
+        run.emit_path.items.len = n.path_len;
+        writePath(n, run.emit_path.items);
+        return run.emit_path.items;
+    }
+
     fn destroyNode(run: *Run, n: *Node) void {
         std.debug.assert(n.dir_refs == 0);
-        run.gpa.free(n.path);
         if (n.name) |nm| run.gpa.free(nm);
         run.gpa.destroy(n);
     }
@@ -187,7 +199,7 @@ const Run = struct {
     fn completeLocked(run: *Run, start: *Node) void {
         var n = start;
         while (true) {
-            run.emitDirLocked(n.path, n.depth, n.totals);
+            if (run.options.on_directory != null) run.emitDirLocked(run.pathLocked(n), n.depth, n.totals);
             const parent = n.parent;
             const t = n.totals;
             run.destroyNode(n);
@@ -203,6 +215,24 @@ const Run = struct {
         }
     }
 };
+
+/// Fill `buf`, `n.path_len` bytes, with `n`'s root-relative path. An
+/// ancestor's name and length never change after it is queued, and it is not
+/// destroyed before its children.
+fn writePath(n: *const Node, buf: []u8) void {
+    var end = n.path_len;
+    var at = n;
+    while (end != 0) {
+        const name = at.name.?;
+        @memcpy(buf[end - name.len .. end], name);
+        end -= name.len;
+        at = at.parent.?;
+        if (end != 0) {
+            end -= 1;
+            buf[end] = '/';
+        }
+    }
+}
 
 fn mergeCounters(dst: *Report, src: Report) void {
     inline for (@typeInfo(Report).@"struct".field_names) |fname| {
@@ -241,6 +271,7 @@ pub fn walk(
         .stats = stats,
     };
     defer r.stack.deinit(gpa);
+    defer r.emit_path.deinit(gpa);
     defer r.links.deinit(gpa);
 
     const root_node = try gpa.create(Node);
@@ -248,8 +279,8 @@ pub fn walk(
     root_totals.addEntry(root_stat);
     root_node.* = .{
         .parent = null,
-        .path = &.{},
         .name = null,
+        .path_len = 0,
         .st_id = root_stat.id(),
         .depth = 0,
         .totals = root_totals,
@@ -314,8 +345,6 @@ fn processNode(r: *Run, node: *Node) void {
         defer r.unlock();
         r.releaseDirLocked(parent);
         r.releaseDirLocked(node); // its own scan will never run
-        r.gpa.free(node.name.?);
-        node.name = null;
         node.pending = 0;
         r.completeLocked(node);
         return;
@@ -327,9 +356,6 @@ fn processNode(r: *Run, node: *Node) void {
         .iterate = true,
         .follow_symlinks = false,
     });
-    r.gpa.free(node.name.?);
-    node.name = null;
-
     var failure: ?anyerror = null;
     if (opened) |d| {
         // The same identity re-check as the sequential walk. With
@@ -348,8 +374,12 @@ fn processNode(r: *Run, node: *Node) void {
     if (failure) |err| {
         // An unreadable directory is counted, reported, and still holds its
         // own size — exactly what the sequential walk does.
-        r.report.errors +|= 1;
-        r.emitErrorLocked(node.path, err);
+        // A cancelation is delivered once: counted as an unreadable
+        // directory it would be lost, so it ends the run.
+        if (err == error.Canceled) r.failLocked(error.Canceled) else {
+            r.report.errors +|= 1;
+            r.emitErrorLocked(r.pathLocked(node), err);
+        }
         r.releaseDirLocked(node); // its own scan will never run
         node.pending = 0;
         r.completeLocked(node);
@@ -370,21 +400,31 @@ fn scanNode(r: *Run, node: *Node) void {
     var mine: Totals = .{};
     var path_buf: std.ArrayList(u8) = .empty;
     defer path_buf.deinit(gpa);
+    // This directory's own path, the prefix of every entry's.
+    if (node.path_len != 0) {
+        if (path_buf.resize(gpa, node.path_len)) |_| {
+            writePath(node, path_buf.items);
+        } else |_| r.fail(error.OutOfMemory);
+    }
 
     // A child was opened a moment ago; the root is the caller's handle, whose
     // cursor may have been used, so it is rewound.
     var it = if (node.parent == null) dir.iterate() else dir.iterateAssumeFirstIteration();
     scanning: while (!r.isAborted()) {
         const entry = it.next(r.io) catch |err| {
+            if (err == error.Canceled) {
+                r.fail(error.Canceled);
+                break;
+            }
             local.errors +|= 1;
-            r.emitError(node.path, err);
+            r.emitError(path_buf.items[0..node.path_len], err);
             break;
         } orelse break;
 
         var name_buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
         if (entry.name.len >= name_buf.len) {
             local.errors +|= 1;
-            r.emitError(node.path, error.NameTooLong);
+            r.emitError(path_buf.items[0..node.path_len], error.NameTooLong);
             continue;
         }
         @memcpy(name_buf[0..entry.name.len], entry.name);
@@ -394,10 +434,9 @@ fn scanNode(r: *Run, node: *Node) void {
         // The entry's root-relative path, only when something can read it.
         var path: []const u8 = "";
         if (r.track_paths) {
-            path_buf.clearRetainingCapacity();
+            path_buf.shrinkRetainingCapacity(node.path_len);
             const ok = blk: {
-                if (node.path.len != 0) {
-                    path_buf.appendSlice(gpa, node.path) catch break :blk false;
+                if (node.path_len != 0) {
                     path_buf.append(gpa, '/') catch break :blk false;
                 }
                 path_buf.appendSlice(gpa, entry.name) catch break :blk false;
@@ -491,26 +530,23 @@ fn scanNode(r: *Run, node: *Node) void {
             r.fail(error.OutOfMemory);
             break :scanning;
         };
-        const path_copy: []const u8 = if (r.track_paths) gpa.dupe(u8, path) catch {
-            gpa.free(name_copy);
-            gpa.destroy(child);
-            r.fail(error.OutOfMemory);
-            break :scanning;
-        } else &.{};
         child.* = .{
             .parent = node,
-            .path = path_copy,
             .name = name_copy,
+            .path_len = path.len,
             .st_id = st.id(),
             .depth = depth,
             .totals = sub,
         };
         r.lock();
-        r.stack.append(gpa, child) catch {
+        const queued = if (r.emit_path.ensureTotalCapacity(gpa, path.len)) |_|
+            r.stack.append(gpa, child)
+        else |err|
+            err;
+        queued catch {
             r.failLocked(error.OutOfMemory);
             r.unlock();
             gpa.free(name_copy);
-            gpa.free(path_copy);
             gpa.destroy(child);
             break :scanning;
         };
