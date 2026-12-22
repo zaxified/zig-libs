@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-12-22 (217/229, 12 eq) · src da26d6f617d286c4
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PSBT_FUZZ) · ct n/a — public partial transactions (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PSBT_FUZZ) · ct n/a — public partial transactions (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built Psbt/Map records of the wrong shape give errors or absent values, never an unreachable or an out-of-range read)
 
 **Performance:** not measured
 
@@ -334,6 +334,10 @@ PSBT dominated by one dense map; size for the dense figure if map size isn't bou
 - **A typed accessor for `PROPRIETARY` (`0xFC`, every scope).** It stays opaque passthrough like any other
   unrecognized key type, round-trips byte-for-byte and has no convenience decoder.
 
+**No-panic sweep 2026-12-22.** Fixed (MED, `src/panic_test.zig` crashes 3 of 4 tests before the fix): `combine` `orelse unreachable` on `UNSIGNED_TX`, fixed-width accessors reading `value[0..4]` without a length check, `extract` indexing `vin[i]` by the input-map count. Delta mutation over this diff was not run (sweep cut short).
+
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `Bip32Path.at(i)`, `TapBip32Derivation.leafHash(i)` and `Participants.get(i)` take a caller index on a borrowed view without a range check.
+- No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `TapTree` with `offset > bytes.len`; `finalizeTaprootScriptPath` scans `inputTapScriptSig` per leaf (quadratic only on a very large PSBT); v2 output amounts are not range-checked.
+- No-panic sweep 2026-12-22 (LOW, not fixed): delta mutation of the sweep diff not run.

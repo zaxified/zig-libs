@@ -260,10 +260,9 @@ pub const Psbt = struct {
     /// 0xffffffff, the locktime of `lockTime`) and fails with
     /// `error.ConflictingLocktimes` when no locktime satisfies all inputs.
     /// Every `Psbt` this module hands back (from `parse` or `combine`) has
-    /// the fields this needs — constructing a `Psbt` any other way and calling
-    /// this is a caller-construction contract, not untrusted-input territory
-    /// (a missing field is `unreachable` here; `bitcointx.serializeSegwit`
-    /// refuses its analogous witness-count mismatch with a typed error).
+    /// the fields this needs; one built by hand without them (`Psbt` and `Map`
+    /// are plain public structs) gets `error.MissingRequiredField` (version 2)
+    /// or the `bitcointx` decode error of its transaction (version 0), never a panic.
     pub fn unsignedTx(self: Psbt, allocator: Allocator) UnsignedTxError!bitcointx.Transaction {
         if (self.global.find(global_key.UNSIGNED_TX)) |r| return bitcointx.deserialize(allocator, r.value);
         return v2.buildTx(allocator, self, false);
@@ -274,6 +273,7 @@ pub const Psbt = struct {
     /// effective version.
     pub fn version(self: Psbt) ?u32 {
         const r = self.global.find(global_key.VERSION) orelse return null;
+        if (r.value.len != 4) return null; // a hand-built map; `parse` refuses it
         return std.mem.readInt(u32, r.value[0..4], .little);
     }
 
@@ -286,6 +286,7 @@ pub const Psbt = struct {
 
 fn globalVersion(global: Map) u32 {
     const r = global.find(global_key.VERSION) orelse return 0;
+    if (r.value.len != 4) return 0; // a hand-built map (`parse` refuses it): counts as omitted
     return std.mem.readInt(u32, r.value[0..4], .little);
 }
 
@@ -320,7 +321,10 @@ pub const Bip32Path = struct {
     }
 };
 
-fn decodeBip32Value(value: []const u8) Bip32Path {
+/// `null` for a value of the wrong shape: `parse` and the setters never store one, but `Map` is a plain
+/// public struct a caller can fill by hand.
+fn decodeBip32Value(value: []const u8) ?Bip32Path {
+    if (value.len < 4 or (value.len - 4) % 4 != 0) return null;
     var fp: [4]u8 = undefined;
     @memcpy(&fp, value[0..4]);
     return .{ .fingerprint = fp, .path_bytes = value[4..] };
@@ -348,6 +352,7 @@ pub fn globalXpubDerivation(m: Map, xpub: []const u8) ?Bip32Path {
 /// `PSBT_IN_SIGHASH_TYPE`, or `null` if omitted.
 pub fn inputSighashType(m: Map) ?u32 {
     const r = m.find(input_key.SIGHASH_TYPE) orelse return null;
+    if (r.value.len != 4) return null; // a hand-built map; `parse` refuses it
     return std.mem.readInt(u32, r.value[0..4], .little);
 }
 
@@ -859,8 +864,9 @@ pub fn combine(allocator: Allocator, a: Psbt, b: Psbt) CombineError!Psbt {
         const b_id = try v2.uniqueId(allocator, b);
         if (!std.mem.eql(u8, &a_id, &b_id)) return error.DifferentTransactions;
     } else {
-        const a_tx = a.global.find(global_key.UNSIGNED_TX) orelse unreachable;
-        const b_tx = b.global.find(global_key.UNSIGNED_TX) orelse unreachable;
+        // A `Psbt` built by hand may lack it; `parse` never returns one that does.
+        const a_tx = a.global.find(global_key.UNSIGNED_TX) orelse return error.MissingRequiredField;
+        const b_tx = b.global.find(global_key.UNSIGNED_TX) orelse return error.MissingRequiredField;
         if (!std.mem.eql(u8, a_tx.value, b_tx.value)) return error.DifferentTransactions;
     }
 
@@ -988,6 +994,7 @@ test {
     _ = @import("update_test.zig");
     _ = @import("bip371_test.zig");
     _ = @import("finalize_taproot_test.zig");
+    _ = @import("panic_test.zig");
 }
 
 test "meta.deps names bitcointx, bitcoinscript, ripemd160 and bip340" {

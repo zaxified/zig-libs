@@ -906,6 +906,8 @@ pub fn extract(allocator: Allocator, ps: psbt.Psbt) ExtractError!bitcointx.Trans
     defer utx.deinit(allocator);
 
     const n = ps.inputs.len;
+    // `parse` and `combine` keep the maps and the transaction's inputs in step; a `Psbt` built by hand may not.
+    if (utx.vin.len != n) return error.MissingRequiredField;
     const vin = try allocator.alloc(bitcointx.TxIn, n);
     errdefer allocator.free(vin);
     var any_witness = false;
