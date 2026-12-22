@@ -50,7 +50,7 @@ ext-values are refused (RFC 8187 reserves them). Built since the survey: every p
   the input header (string fields point into it — the header must outlive them). Reentrant, no
   shared state. Clean-room from RFC 8288 (Web Linking) — see the README's `Provenance:` line.
 - **Modelled param set:** `rel` (required), `anchor`, `title`, `title*` (`title_star`, raw
-  ext-value), `type`, `hreflang`, `media`; first occurrence of each wins (RFC 8288 §3.3/§3.4).
+  ext-value), `type`, `hreflang`, `media`; first occurrence of each wins (RFC 8288 §3.3/§3.4), an empty first `rel` included (a later one never replaces it; the link is then dropped).
   **Every** param — modelled, unknown or repeated (`hreflang` may legally repeat) — is reachable on a
   parsed link through `Link.params()` (a borrowed `ParamIterator` over `Link.raw_params`, the link's
   param region with trailing whitespace trimmed) and `Link.param(name)` (first match, ASCII
@@ -148,7 +148,7 @@ deterministic driver, harnesses `linkheader-parse`, `linkheader-roundtrip`, `lin
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `assign` lets a later `rel` replace an earlier EMPTY one (`if (link.rel.len == 0) link.rel = p.value`, `root.zig:394`), so `<a>; rel=""; rel="next"` parses as `next` although the module's rule is that the first occurrence of a param wins and every other param tests `== null`. A wrong-result corner, not a panic; the fix is a `rel_seen` flag in `Iterator.next`, and it changes what a malformed header parses to (BEHAVIOURAL), so it is left for the owner's call.
+- ~~**No-panic sweep 2026-12-22 (LOW):** a later `rel` replaced an earlier empty one.~~ Done 2026-12-22: `Iterator.next` keeps a `rel_seen` flag, so the first `rel` wins even when empty and `<a>; rel=""; rel="next"` is dropped (RFC 8288 §3.3). BEHAVIOURAL for that malformed header.
 
 ## Anchoring
 
