@@ -764,6 +764,12 @@ test "sweep: a hand-built Range with min above max is refused, and an oversized 
     try testing.expectError(error.IndexRangeInvalid, readRange(arena.allocator(), s, &bad));
     try testing.expectError(error.IndexRangeInvalid, writeRange(arena.allocator(), s, s, &bad));
 
+    for ([_]u8{ 0, max_dims + 1 }) |n| {
+        const r: Range = .{ .n = n };
+        try testing.expectError(error.IndexRangeInvalid, readRange(arena.allocator(), v, &r));
+        try testing.expectError(error.IndexRangeInvalid, writeRange(arena.allocator(), v, v, &r));
+    }
+
     const long: Range = .{ .n = 200, .dims = @splat(.{ .min = 0, .max = 0 }) };
     try testing.expectEqual(@as(usize, max_dims), long.slice().len);
 }

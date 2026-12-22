@@ -5209,9 +5209,15 @@ test "sweep: the request and sequence counters of a channel wrap instead of over
 }
 
 test "sweep: a server that sends empty intermediate chunks forever is refused" {
+    // 1024 chunks are still read (the input then ends); one more is too many
+    try expectEmptyChunks(1024, error.EndOfStream);
+    try expectEmptyChunks(1025, error.MessageTooLarge);
+}
+
+fn expectEmptyChunks(count: usize, expected: anyerror) !void {
     var wire: std.Io.Writer.Allocating = .init(testing.allocator);
     defer wire.deinit();
-    for (0..1100) |_| {
+    for (0..count) |_| {
         // MSG, 'C', 24 bytes: channel id, token id, sequence number, request id 1, no payload
         try wire.writer.writeAll("MSGC\x18\x00\x00\x00\x07\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00");
     }
@@ -5220,5 +5226,5 @@ test "sweep: a server that sends empty intermediate chunks forever is refused" {
     var in: std.Io.Reader = .fixed(wire.written());
     var conn = transport.Connection.init(&in, &out);
     var ch: Channel = .{ .conn = &conn, .allocator = testing.allocator, .request_id = 1 };
-    try testing.expectError(error.MessageTooLarge, ch.recvService(.message, CloseSecureChannelResponse, type_id.close_secure_channel_response, decodeCloseSecureChannelResponse, closeChannelResultForSweep));
+    try testing.expectError(expected, ch.recvService(.message, CloseSecureChannelResponse, type_id.close_secure_channel_response, decodeCloseSecureChannelResponse, closeChannelResultForSweep));
 }

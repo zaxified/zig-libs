@@ -12523,7 +12523,29 @@ test "sweep: a caller clock at the end of its range does not overflow a deadline
     rig.now_ms = std.math.maxInt(i64) - 1;
     const sub = try createSubscription(&rig, 100, 10);
     const items = try rigCreateMonitoredItemSampling(&rig, sub.subscription_id, rig.answer_id, 1, 100);
+    const item_id = items.results.?[0].monitored_item_id;
     services.freeCreateMonitoredItemsResponse(testing.allocator, items);
+    const modified = try rig.call(.message, services.type_id.modify_subscription_request, services.ModifySubscriptionRequest, .{
+        .request_header = rig.header(rig.authToken()),
+        .subscription_id = sub.subscription_id,
+        .requested_publishing_interval = 500,
+        .requested_lifetime_count = 100,
+        .requested_max_keep_alive_count = 10,
+        .max_notifications_per_publish = 0,
+        .priority = 0,
+    }, services.encodeModifySubscriptionRequest, services.ModifySubscriptionResponse, services.type_id.modify_subscription_response, services.decodeModifySubscriptionResponse, services.result_fns.modify_subscription);
+    services.freeModifySubscriptionResponse(testing.allocator, modified);
+    const changes = [_]services.MonitoredItemModifyRequest{.{
+        .monitored_item_id = item_id,
+        .requested_parameters = .{ .client_handle = 1, .sampling_interval = 200, .filter = services.no_filter, .queue_size = 1, .discard_oldest = true },
+    }};
+    const item_answer = try rig.call(.message, services.type_id.modify_monitored_items_request, services.ModifyMonitoredItemsRequest, .{
+        .request_header = rig.header(rig.authToken()),
+        .subscription_id = sub.subscription_id,
+        .timestamps_to_return = .both,
+        .items_to_modify = &changes,
+    }, services.encodeModifyMonitoredItemsRequest, services.ModifyMonitoredItemsResponse, services.type_id.modify_monitored_items_response, services.decodeModifyMonitoredItemsResponse, modifyMonitoredItemsResult);
+    services.freeModifyMonitoredItemsResponse(testing.allocator, item_answer);
     rig.srv.sessions.items[0].subscriptions.items[0].next_publish_ms = std.math.maxInt(i64);
     rig.srv.sessions.items[0].subscriptions.items[0].monitored_items.items[0].next_sample_ms = std.math.maxInt(i64);
     try rig.tick(std.math.maxInt(i64));
@@ -12546,11 +12568,31 @@ test "sweep: publishing, sampling and session bounds a caller configures badly d
     defer rig.deinit();
     try rig.connect();
     const sub = try createSubscription(&rig, 100, 10);
+    // with the lower bound above the upper one, the upper one wins
+    try testing.expectEqual(@as(f64, 1), sub.revised_publishing_interval);
+    try testing.expectEqual(@as(f64, 1e6), rig.srv.sessions.items[0].timeout_ms);
     const items = try rigCreateMonitoredItemSampling(&rig, sub.subscription_id, rig.answer_id, 1, 100);
     services.freeCreateMonitoredItemsResponse(testing.allocator, items);
     const items2 = try rigCreateMonitoredItemSampling(&rig, sub.subscription_id, rig.answer_id, 2, 0);
     services.freeCreateMonitoredItemsResponse(testing.allocator, items2);
     try rig.tick(10);
+}
+
+test "sweep: a NaN or infinite configured interval gives a deadline, not a trap" {
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |bound| {
+        var rig: TestRig = undefined;
+        var config = TestRig.defaultConfig();
+        config.min_publishing_interval_ms = bound;
+        config.max_publishing_interval_ms = std.math.inf(f64);
+        try rig.init(testing.allocator, config);
+        defer rig.deinit();
+        try rig.connect();
+        // 0 asks for the configured minimum
+        const sub = try createSubscription(&rig, 0, 10);
+        try testing.expect(sub.subscription_id != 0);
+        const next = rig.srv.sessions.items[0].subscriptions.items[0].next_publish_ms;
+        try testing.expect(next >= rig.now_ms);
+    }
 }
 
 test "sweep: allocation failures while browsing into a continuation point free nothing twice" {
