@@ -158,12 +158,12 @@ test "what stands between the tokens, and what ends a number, is checked: 22P02"
 }
 
 test "a token that is none is reported before a number past numeric, as the server reads ahead" {
-    for ([_][]const u8{ "[1e99999999999x]", "[1e99999999999_]", "[1e99999999999\u{e9}]", "[1e99999999999 x]", "[1e99999999999 ;1]", "[1e99999999999 \"\\x\"]", "[1e99999999999 1.]", "1e99999999999\u{b}" }) |v| {
+    for ([_][]const u8{ "[1e99999999999x]", "[1e99999999999_]", "[1e99999999999\u{e9}]", "[1e99999999999 x]", "[1e99999999999 ;1]", "[1e99999999999 \"\\x\"]", "[1e99999999999 1.]", "1e99999999999\u{b}", "[1e99999999999true]", "[1e99999999999 true_]", "[1e99999999999 true\u{e9}]" }) |v| {
         errdefer std.debug.print("{s}\n", .{v});
         try testing.expectError(error.InvalidText, run("t::jsonb", with(null, null, v)));
     }
     // a token that may not stand there is found after the number is read
-    for ([_][]const u8{ "[1e99999999999 1]", "[1e99999999999 \"a\"]", "[1e99999999999, \"\\u0000\"]", "[1e99999999999 {]", "1e99999999999 ", "[1e99999999999", "[1e99999999999 1e2000]" }) |v| {
+    for ([_][]const u8{ "[1e99999999999 1]", "[1e99999999999 \"a\"]", "[1e99999999999, \"\\u0000\"]", "[1e99999999999 {]", "1e99999999999 ", "[1e99999999999", "[1e99999999999 1e2000]", "[1e99999999999 true]" }) |v| {
         errdefer std.debug.print("{s}\n", .{v});
         try testing.expectError(error.OutOfRange, run("t::jsonb", with(null, null, v)));
     }
