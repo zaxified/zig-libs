@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-03 · mutation 2026-12-15 (190/214, 24 eq) · src ca6d25d3b849c8f6
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — LSP flooding (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — LSP flooding (keyword review, 2026-10-07) · panic 2026-12-22 (any circuit index and config value is taken; deadlines saturate)
 
 **Performance:** not measured
 
@@ -223,8 +223,7 @@ the cursor parked in the middle of the space).
   the advertised range — a hostile neighbour that grows the area past the buffer
   cannot make us claim coverage we do not have. No per-hostile-input allocation
   anywhere; each window costs exactly one `summarise` pass.
-- **Config is caller-supplied, and `init`'s asserts do not exist in
-  ReleaseFast.** `lsp_entries_per_pdu` is therefore **clamped** to
+- **Config is caller-supplied.** `lsp_entries_per_pdu` is **clamped** to
   `[1, snp.max_entries_per_pdu]` where it is used, at both emitters. Zero
   makes the chunker's group empty forever. Above 15 the clamp only keeps the
   value in the field's documented range (one #9 TLV): since `snp.buildPsnp` /
@@ -361,6 +360,13 @@ No third-party code ported (the README's `Provenance:` line). Like the sibling `
 - **Socket I/O.** The scheduler returns effects; the caller owns the wire.
 - **LSP purge-specific flooding.** A purge is an LSP with SRM set by the LSDB; the SRM flag already
   encodes it.
+
+**No-panic sweep 2026-12-22.** Every pub entry point of `scheduler` and `snp` was read for caller-contract asserts,
+unchecked indices, integer overflow and unbounded work. Fixed, each with a test in `scheduler.zig` that crashes
+without the fix (both MED, a caller's value): `setDis(255, …)` indexed past the 255 per-circuit arrays, and `init`
+asserted the range of `lsp_entries_per_pdu`, which `entriesPerPdu` clamps anyway. All timer arithmetic already
+saturates. The one remaining `assert` (summary ids strictly ascending in `emitCsnp`) is internal: `summarise` sorts
+the distinct keys of a map.
 
 ## Backlog / deferred
 
