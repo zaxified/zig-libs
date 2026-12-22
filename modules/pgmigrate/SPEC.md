@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-21 · mutation 2026-12-21 (206/211, 5 eq) · src 6adc65dc6110760c
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (227/232, 5 eq) · src 2b721c7753a14659
 
 **Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret
 
@@ -33,6 +33,15 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
   add a switch for it). The key is one `bigint` from SHA-256 of the table and the component, a space
   apart from the application's own two-key locks. It must never change: programs of different ages have
   to meet at it (pinned by a test).
+- **Who holds the lock is data, not a log line (2026-12-22).** `Options.holder` (`*Holder`): while `lock` waits, it asks
+  the server, with the lock's number, for the session that holds it: `pg_locks` (`locktype = 'advisory'`, granted,
+  `objsubid` 1 for a one-key lock, `classid`/`objid` the high and low halves of the key, in this database) joined to
+  `pg_stat_activity`, which gives the pid, `application_name`, `client_addr`, `backend_start`, `state` and `query_start`
+  (the documented way to read a bigint key from `pg_locks`). The answer is written before every `waiting` event, so an
+  observer may read it, and before `error.Busy`. The module logs nothing; a role that may not see another role's session
+  gets the pid and empty texts; a question that fails leaves `pid` 0 and does not end the waiting. The texts are cut at 64
+  bytes (the `application_name` of the server is at most 63). The connecting session never holds the lock it waits for
+  (`pg_try_advisory_lock` would have succeeded), so the query leaves its own pid out only for safety.
 - **The history table is made under a lock of its own**, one number for every table and component, held
   by the transaction that makes it (`historyLockKey`): two components meet at one table with two different
   run locks, and two `CREATE TABLE IF NOT EXISTS` at once make one of them fail (23505 on `pg_type`). Found
@@ -97,6 +106,17 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   checksum. One survived the first harness (`>=` for `>` at the version limit): the digits now include the values around
   2147483647 and 4294967296. These do not enter the card's counts (the code was not changed).
 
+- **Delta mutation 2026-12-22 (`Holder`, `Session.who`/`holderOf`, the query, 21 mutants, 21 killed, 0 open):** the six columns
+  of `Holder.fromColumns` each read from the wrong column, the length check (too few columns, one more or one fewer), the
+  pid parse, the copy cut, the null text, `found`, the call before the `waiting` event and the assignment of the answer
+  (killed by `src/tests.zig`, 12 mutants); the SQL (the shift of the key, the lock type, `granted`, the database, `objsubid`,
+  the own pid, `|` for `&`; seven mutants) and the two calls (killed by the live check of `tools/interop.zig`, which holds the lock in one
+  session, queues a foreign `pg_advisory_lock` on the same number and holds the same number in another database; the last two
+  needed both of those sessions to connect before the holder, so that their backends are first in `pg_stat_activity`: a query
+  that took the first row it saw took theirs). The failed-question path (`else => .{}` after a failed query) is not mutated
+  and not tested: nothing in a live run makes the diagnostic query fail (the views are readable by PUBLIC); it returns
+  "nobody found". The live check ran against the pinned image (PostgreSQL 19.0).
+
 ## Backlog / deferred
 
-- `pg_stat_activity` of the one that holds the lock, so that the waiting program can say who it is.
+None.
