@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL, not breaking:** on Linux `get` and `delete` search only the default collection (`ReadAlias("default")`, else `"session"`, then `Collection.SearchItems`), the one `put` writes into, as go-keyring does; before they searched every collection (`Service.SearchItems`, libsecret's way). The signatures, the errors and the ids are the same. What differs: an item of the same id in another collection, which `get` could return and `delete` could remove, is now neither found nor touched; a desktop with neither alias set answers `get` with null and `delete` with false. Not breaking because the module only ever wrote into the default collection, so an item it wrote is still found; two more bus calls per lookup (`ReadAlias`, and `Unlock` of the found item, which answers at once for an open one).
 - **2026-12-22** — **ADDITIVE:** `Memory`, an in-memory store for the caller's own tests (go-keyring `MockInit`,
   keyring-rs's mock credential): `Memory.init`, `deinit`, `store(io)`, `count`, and `fail` to make every call answer
   an error. It has the limits and errors of the real stores and wipes what it drops; it keeps nothing past `deinit`

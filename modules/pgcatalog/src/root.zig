@@ -30,7 +30,7 @@ const Allocator = std.mem.Allocator;
 const Conn = pg.conn.Conn;
 
 pub const meta = .{
-    .doc = "PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels (of arrays' elements too); primary key, unique, foreign-key (multi-column, actions), check and exclusion constraints, the foreign keys that reference a table; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model",
+    .doc = "PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels (of arrays' elements too), sequences with their owning column; primary key, unique, foreign-key (multi-column, actions), check and exclusion constraints, the foreign keys that reference a table; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -861,6 +861,94 @@ pub fn listEnums(conn: *Conn, arena: Allocator, schema: ?[]const u8) Error![]con
         if (r.get(2)) |l| try labels.append(arena, try arena.dupe(u8, l));
     }
     if (out.items.len > 0) out.items[out.items.len - 1].labels = try labels.toOwnedSlice(arena);
+    return out.toOwnedSlice(arena);
+}
+
+// ── sequences ─────────────────────────────────────────────────────────────────
+
+/// The column a sequence is OWNED BY (a `serial` column, an identity column,
+/// or `ALTER SEQUENCE .. OWNED BY`).
+///
+/// PostgreSQL requires the sequence to be in the table's schema (`ALTER
+/// SEQUENCE .. OWNED BY` refuses otherwise), so the table is in the
+/// sequence's `schema`.
+pub const SequenceOwner = struct {
+    table: []const u8,
+    column: []const u8,
+};
+
+pub const Sequence = struct {
+    schema: []const u8,
+    name: []const u8,
+    /// `smallint`, `integer` or `bigint`, as `format_type` writes it.
+    data_type: []const u8,
+    start: i64,
+    increment: i64,
+    min: i64,
+    max: i64,
+    cache: i64,
+    cycle: bool,
+    /// The column that owns the sequence; null for a standalone one.
+    owner: ?SequenceOwner,
+    /// The sequence is the implicit one of an identity column (`pg_depend`
+    /// `deptype` 'i'), not of a `serial` column or a standalone one.
+    identity: bool,
+};
+
+/// One row per sequence of the visible schemas. The owner is the `pg_depend`
+/// row from the sequence to a column of a relation: `a` (serial, OWNED BY)
+/// or `i` (identity), as `pg_dump`'s `getOwnedSeqs` reads it.
+const sequences_sql =
+    \\SELECT n.nspname, c.relname, format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement,
+    \\       s.seqmin, s.seqmax, s.seqcache, s.seqcycle, d.deptype, t.relname, a.attname
+    \\FROM pg_sequence s
+    \\JOIN pg_class c ON c.oid = s.seqrelid
+    \\JOIN pg_namespace n ON n.oid = c.relnamespace
+    \\LEFT JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = c.oid
+    \\     AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i')
+    \\LEFT JOIN pg_class t ON t.oid = d.refobjid
+    \\LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+    \\WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
+    \\  AND ($1::text IS NULL OR n.nspname = $1)
+    \\  AND has_schema_privilege(n.oid, 'USAGE')
+    \\ORDER BY n.nspname, c.relname
+;
+
+/// The sequences outside the system schemas, ordered by schema and name;
+/// `schema` null: every schema the role has USAGE on (a schema it has not is
+/// left out, as `listEnums`). The implicit sequences of `serial` and identity
+/// columns are listed, with their owner; `identity` tells the two apart. Not
+/// a view of the sequence's current value (`pg_sequences.last_value` needs
+/// USAGE/SELECT on each sequence). (SQLAlchemy `get_sequence_names`, which lists
+/// every `relkind` 'S' relation, `pg_dump`'s `getOwnedSeqs` for the owner.)
+pub fn listSequences(conn: *Conn, arena: Allocator, schema: ?[]const u8) Error![]const Sequence {
+    var rows = try conn.query(sequences_sql, .{ .values = &.{schema} });
+    defer rows.deinit();
+    var out: std.ArrayList(Sequence) = .empty;
+    while (try rows.next()) |r| {
+        const sch = r.get(0) orelse "";
+        const nm = r.get(1) orelse "";
+        // a sequence has one owner; should a second row come, the first stays
+        if (out.items.len > 0 and std.mem.eql(u8, out.items[out.items.len - 1].schema, sch) and
+            std.mem.eql(u8, out.items[out.items.len - 1].name, nm)) continue;
+        const owner: ?SequenceOwner = if (r.get(11) != null) .{
+            .table = try dupe(arena, r.get(10)),
+            .column = try dupe(arena, r.get(11)),
+        } else null;
+        try out.append(arena, .{
+            .schema = try arena.dupe(u8, sch),
+            .name = try arena.dupe(u8, nm),
+            .data_type = try dupe(arena, r.get(2)),
+            .start = int(i64, r.get(3)) orelse 0,
+            .increment = int(i64, r.get(4)) orelse 0,
+            .min = int(i64, r.get(5)) orelse 0,
+            .max = int(i64, r.get(6)) orelse 0,
+            .cache = int(i64, r.get(7)) orelse 0,
+            .cycle = yes(r.get(8)),
+            .owner = owner,
+            .identity = char(r.get(9)) == 'i',
+        });
+    }
     return out.toOwnedSlice(arena);
 }
 

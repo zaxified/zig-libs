@@ -66,7 +66,12 @@ const oracle =
     \\        print(i.get_label(), bytes(i.get_secret().get()).hex())
     \\else:
     \\    v = Secret.Value.new(sys.argv[4], -1, 'text/plain')
-    \\    Secret.password_store_binary_sync(S, a, Secret.COLLECTION_DEFAULT, 'theirs', v, None)
+    \\    if what == 'put-session':
+    \\        svc = Secret.Service.get_sync(Secret.ServiceFlags.OPEN_SESSION, None)
+    \\        col = Secret.Collection.for_alias_sync(svc, 'session', Secret.CollectionFlags.NONE, None)
+    \\        Secret.Item.create_sync(col, S, a, 'theirs', v, Secret.ItemCreateFlags.NONE, None)
+    \\    else:
+    \\        Secret.password_store_binary_sync(S, a, Secret.COLLECTION_DEFAULT, 'theirs', v, None)
 ;
 
 const Ctx = struct {
@@ -103,7 +108,7 @@ const Ctx = struct {
         defer if (got) |g| secretstore.free(x.gpa, g);
         if (want) |w| {
             check(got != null and std.mem.eql(u8, got.?, w), "get returns another secret", .{});
-        } else check(got == null, "get finds what is not there", .{});
+        } else check(got == null, "get finds what is not there: {?s}", .{got});
     }
 };
 
@@ -231,6 +236,25 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         try x.holds(store, third, "by libsecret: č");
         try store.put(third, "ours", "ours now");
         try x.reads(third, "ours", "ours now");
+    }
+
+    step("an item of the same id in another collection");
+    {
+        // the session collection is a second one that needs no window; libsecret's lookup sees both
+        const dup: Id = .{ .service = "Interop", .account = "in two collections" };
+        const said = try x.run(&.{ "/usr/bin/python3", "-I", "-c", oracle, "put-session", dup.service, dup.account, "in session" });
+        gpa.free(said);
+        try x.reads(dup, "theirs", "in session");
+        // only the other collection has it: not found, and nothing to delete
+        try x.holds(store, dup, null);
+        check(!try store.delete(dup), "delete deleted an item of another collection", .{});
+        try x.reads(dup, "theirs", "in session");
+        // the default one has it too: the default one answers, and delete takes only that one
+        try store.put(dup, "ours", "in default");
+        try x.holds(store, dup, "in default");
+        check(try store.delete(dup), "delete finds the default one", .{});
+        try x.holds(store, dup, null);
+        try x.reads(dup, "theirs", "in session");
     }
 
     step("the abstract address");

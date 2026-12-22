@@ -6,7 +6,7 @@
 
 **Scope:** core — SQLAlchemy `Inspector` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (495/535, 40 eq) · src 2decfe38dec635f7
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (534/577, 43 eq) · src ec978eb4c4fbd6b7
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
 
@@ -42,7 +42,7 @@ array/domain element resolution on the column; decoded type modifiers (`typmodOf
 constraints (sea-schema has them, `Inspector` has no method); text rules and a collation for a
 locale; names as bound values with `to_regclass` and a `has_schema_privilege` guard (no
 permission error halfway); the keys of a schema in dependency order (`sortByReferences`) as a pure function. · **Where we are behind:** nothing
-of the Inspector's list that a form generator or a diff needs is left open (sequences wait for a consumer); the schema-wide read
+of the Inspector's list that a form generator or a diff needs is left open; sequences, the schema-wide read
 and the dependency order were added 2026-12-22, indexes, view definitions and the list of enum types 2026-12-21.
 
 ## What this module is, and what it is not
@@ -55,7 +55,7 @@ and is the model for what is asked; the catalog columns and functions (`format_t
 `pg_get_expr`, `pg_get_constraintdef`, `to_regclass`) are PostgreSQL's own.
 
 **Not here (not now):**
-sequences, functions, triggers, row-level security policies, partition bounds, table inheritance, materialized view refresh
+functions, triggers, row-level security policies, partition bounds, table inheritance, materialized view refresh
 state. Each is a further query of the same kind; they wait for a consumer (*Backlog*).
 
 **Not here (never):** writing to the catalog (DDL generation, migrations) — that is a module of
@@ -103,6 +103,18 @@ its own on top of this one; caching of answers — the consumer knows when its s
   SQLAlchemy (its Inspector passes sorted names) and here by (schema, name) whatever the input order, so a shuffled
   input gives the same answer. The reverse of `order` is the order to delete in.
 
+- **Sequences** (`listSequences`, 2026-12-22): one query over `pg_sequence`, `pg_class`, `pg_namespace` and, for the
+  owner, a `pg_depend` row from the sequence to a column (`refobjsubid > 0`): `deptype` `a` (a `serial` column,
+  `OWNED BY`) or `i` (an identity column), as `pg_dump`'s `getOwnedSeqs` reads it. **What is listed:** every
+  sequence, the implicit ones of `serial` and identity columns too, each with its owner (table and column; PostgreSQL keeps an owned sequence in its table's schema) and
+  `identity` telling an identity column's from a `serial` one's. SQLAlchemy's `get_sequence_names` lists every
+  `relkind` 'S' relation (names only, the schemas of the search path); `pg_dump` skips an owned sequence on its own
+  and dumps it with its table. This module follows SQLAlchemy in listing them, because a consumer that wants to hide
+  them has `owner` and a consumer that wants them has no other way; it follows `pg_dump` for the owner. Data type,
+  start, increment, min, max, cache and cycle are `pg_sequence`'s columns, 64-bit. No current value (it is not in the
+  catalog; `pg_sequences.last_value` is NULL without privileges). Schemas as `listEnums`: system schemas out, only
+  those with USAGE, ordered by schema and name.
+
 ## Limits and refusals
 
 None of its own: every result is as large as the catalog's answer, in the caller's arena.
@@ -116,7 +128,7 @@ the grouping's own contract.
 
 The queries are anchored **externally**: `tools/interop.zig` starts the pinned PostgreSQL 19
 image (the digest `modules/pg/tools/interop.zig` uses), creates a schema written for the check
-(every feature in *What this module is*), and compares what `describe`, `listTables`,
+(every feature in *What this module is*, sequences included: serial, identity ALWAYS and BY DEFAULT, one OWNED BY, a standalone one with CYCLE, a negative increment and a cache, one in a schema without USAGE), and compares what `describe`, `listTables`,
 `enumLabels`, `textRules` and `collationFor` return with what that schema means — the expected
 values are written from the DDL, not captured. The server can fail us: a wrong catalog column, a
 wrong join or a wrong order shows as a mismatch.
@@ -161,6 +173,8 @@ wrong join or a wrong order shows as a mismatch.
 **Mutation 2026-12-19 (delta: the privileges and the constraint's comment, 18/18).** Each `yes(…)` held true and held false, each comment dropped. Their query clauses were not mutated; `tools/interop.zig` asserts every privilege for an owner and for a role with single grants, against a live server.
 
 **Mutation 2026-12-22 (delta: `describeSchema`, its detail reading, `sortByReferences`; 81 mutants, 78 killed, 3 equivalent, 0 open).** 57 mutants of the Zig code (all of `order.zig`: the empty guard, both comparisons and the tie, the rank, the name key and its separator, first-of-a-name, the foreign-key and `references` filters, the self-reference guard, the compressed adjacency, every comparison and update of the Tarjan walk, the two-table component test, which keys are reported, the level loop; in `root.zig`: the empty guards of `describeSchema` and `readDetails`, the oid array text, the three `orelse continue` of the foreign rows, the enum and constraint grouping, the assignments of the results) ran in the test binary (unit, scripted-session and fuzz-reach tests; ReleaseSafe, one build, one run per mutant, baseline first) and 24 variants of the new SQL (each clause of `schema_rels_sql`: schema test, partition filter, each relkind, the USAGE guard and its privilege, the order; the `ORDER BY` keys and the oid columns of the three detail statements, and the filter by the oid array) in ONE process and ONE container against the live PostgreSQL 19 oracle (a runtime switch in a copy; the oracle's `describeSchema` and ordering checks ran per mutant; a server error counts as a kill). Survivors that became tests: roles with USAGE but not CREATE on a schema (`clerk` and `teller` must read the four relations of `sales`; kills `'CREATE'` for `'USAGE'`), two tables of one name (first wins, input order kept), a unique constraint beside a cyclic table's keys (only foreign keys are reported), the same enum attnum in two tables, and a stray enum row of an oid nobody asked for (mutant 47, killed by a third build). Equivalent: the `n == 0` guard of `sortByReferences` (cost-only: every loop is empty), the fresh `ConstraintBuilder` between tables (`finish` empties it), and `ORDER BY a.attrelid` of the columns statement (rows are grouped by their oid column through a hash and keep attnum order). Verdicts: the campaign's `pg-survey2-mut/pgcatalog-verdicts.tsv`.
+
+**Mutation 2026-12-22 (delta: `listSequences`; 42 mutants, 39 killed, 3 equivalent, 0 open).** 15 mutants of the Zig reading (the two guards of the repeated-owner row and the `> 0` of its length test, the owner test and each of the owner, type, start, increment, min, max, cache, cycle and identity columns, the identity letter) ran in the test binary (ReleaseSafe, one build, one run per mutant, baseline first); the first run left two alive, and `scripted_test.zig` gained rows for the same name in another schema, another name in the same schema and a repeated first row (all killed after the rebuild). 27 variants of `sequences_sql` (each `pg_depend` condition and join, the `deptype` list, the owner joins, the system-schema tests, the schema parameter, the USAGE guard and its privilege, the order, the type, bound, cache and cycle columns) ran in ONE process and ONE container against the live PostgreSQL oracle (a runtime switch in a copy; `sequencesStep` per mutant; a server error counts as a kill). The oracle gained a sequence in `information_schema` and a temporary one for the system-schema tests. Equivalent: dropping `d.refobjsubid > 0` (a row with attnum 0 joins no attribute, so the owner is none either way); dropping `d.classid = 'pg_class'::regclass` and `d.refclassid = 'pg_class'::regclass` (UNOBSERVABLE: they need an a/i dependency row of another catalog with the sequence's oid number, or from a sequence onto a non-relation). Verdicts: the campaign's `small-items3-mut/pgcatalog-verdicts.tsv`.
 
 ## What is deliberately not done
 
@@ -208,7 +222,9 @@ wrong join or a wrong order shows as a mismatch.
 - ~~**List the enum types of a schema**~~ — done 2026-12-21: `listEnums(conn, arena, schema)` with
   labels in `enumsortorder`; an enum without labels is listed with none; only schemas the role has
   USAGE on, as `enumLabels`.
-- **Sequences** (`get_sequence_names`): when a consumer asks.
+- ~~**Sequences**~~ (`get_sequence_names`) — done 2026-12-22: `listSequences(conn, arena, schema)`, see *Design decisions*.
+  Not done: the per-column link in `describe` (`Column` already says serial or identity; the sequence's name is
+  `listSequences`'s `owner` read the other way, and `pg_get_serial_sequence` costs a call per column).
 - ~~**Older servers in the oracle**~~ — done 2026-12-22: `PGCATALOG_IMAGE=<tag> zig build interop-pgcatalog`
   ran against 13, 14, 15, 16, 17 and the pinned image. It found two defects, fixed: `collationFor` did
   not find an ICU collation by its locale on 13 and 14 (the locale is in `collcollate` there), and

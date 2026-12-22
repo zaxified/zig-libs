@@ -433,23 +433,40 @@ pub const service = struct {
         body.end(list);
     }
 
-    /// The item's path, unlocked; caller frees. Null: there is none.
+    /// The path of the collection behind the alias `default`, else `session`
+    /// (Secret Service API 0.2, "Aliases"); caller frees. Null: neither exists.
+    fn aliasCollection(bus: *dbus.Bus) Failure!?[]const u8 {
+        for ([_][]const u8{ "default", "session" }) |alias| {
+            var body: dbus.Body = .{ .gpa = bus.gpa };
+            defer body.deinit();
+            try body.string(alias);
+            var m = try bus.call(.{ .destination = name, .path = root_path, .interface = iface, .member = "ReadAlias", .signature = "s", .body = body.out.items });
+            defer m.deinit(bus.gpa);
+            const path = try m.body.string();
+            if (!std.mem.eql(u8, path, "/")) return try bus.gpa.dupe(u8, path);
+        }
+        return null;
+    }
+
+    /// The item's path, unlocked; caller frees. Null: there is none. Only the
+    /// default collection is searched (`Collection.SearchItems`, as go-keyring
+    /// does), the one `put` writes into: an item of the same id in another
+    /// collection is not this id's.
     fn findItem(bus: *dbus.Bus, prompt: bool, id: Id) Failure!?[]const u8 {
+        const collection = (try aliasCollection(bus)) orelse return null;
+        defer bus.gpa.free(collection);
         var body: dbus.Body = .{ .gpa = bus.gpa };
         defer body.deinit();
         try attributes(&body, id);
-        var m = try bus.call(.{ .destination = name, .path = root_path, .interface = iface, .member = "SearchItems", .signature = "a{ss}", .body = body.out.items });
+        var m = try bus.call(.{ .destination = name, .path = collection, .interface = "org.freedesktop.Secret.Collection", .member = "SearchItems", .signature = "a{ss}", .body = body.out.items });
         defer m.deinit(bus.gpa);
-        for ([_]bool{ false, true }) |locked| {
-            const end = try m.body.array(4);
-            if (m.body.at < end) {
-                const path = try bus.gpa.dupe(u8, try m.body.string());
-                errdefer bus.gpa.free(path);
-                if (locked) try unlock(bus, prompt, path);
-                return path;
-            }
-        }
-        return null;
+        const end = try m.body.array(4);
+        if (m.body.at >= end) return null;
+        const path = try bus.gpa.dupe(u8, try m.body.string());
+        errdefer bus.gpa.free(path);
+        // (a collection answers with locked items too; an open one answers the unlock with `/`)
+        try unlock(bus, prompt, path);
+        return path;
     }
 
     fn unlock(bus: *dbus.Bus, prompt: bool, path: []const u8) Failure!void {
