@@ -379,6 +379,20 @@ pub fn toUpperCp(cp: u21) u21 {
 pub fn toTitleCp(cp: u21) u21 {
     return simple(.title, cp);
 }
+/// Full case folding of one code point (CaseFolding.txt status C and F), the mapping
+/// `casefold` applies to it: `buf[0..n]`, n in 1..3.
+pub fn foldFullCp(cp: u21, buf: *[3]u21) usize {
+    const v: i32 = ucd.look(t.fold, cp);
+    if (v & 1 != 0) {
+        if (findSpecial(t.special_fold, cp)) |e| {
+            for (e.m[0..e.len], buf[0..e.len]) |m, *o| o.* = @intCast(m);
+            return e.len;
+        }
+    }
+    buf[0] = simple(.fold, cp);
+    return 1;
+}
+
 /// Simple case folding (CaseFolding.txt status C and S; Go's `unicode.SimpleFold` is an
 /// orbit step, not this; Python has no per-character equivalent).
 pub fn foldCp(cp: u21) u21 {

@@ -55,7 +55,8 @@ comptime {
     for (t.unaccent_letters) |e| if (e.cp < 0x80) @compileError("an unaccent letter is ASCII");
 }
 
-fn letterOf(cp: u21) ?u8 {
+/// The ASCII letter `cp` folds to by `unaccent_letters` (ł -> l), or null.
+pub fn letterOf(cp: u21) ?u8 {
     var lo: usize = 0;
     var hi: usize = t.unaccent_letters.len;
     while (lo < hi) {
@@ -67,7 +68,8 @@ fn letterOf(cp: u21) ?u8 {
     return null;
 }
 
-fn expansionOf(cp: u21) ?t.UnaccentExpansion {
+/// The ASCII letters `cp` expands to by `unaccent_expansions` (æ -> ae), or null.
+pub fn expansionOf(cp: u21) ?t.UnaccentExpansion {
     var lo: usize = 0;
     var hi: usize = t.unaccent_expansions.len;
     while (lo < hi) {

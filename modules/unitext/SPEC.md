@@ -6,7 +6,7 @@
 
 **Scope:** core — CPython `str` + `unicodedata`, Rust std (`str::to_lowercase`, `to_uppercase`) + `unicode-normalization`, Go `golang.org/x/text` (`unicode/norm`, `cases`, `runes`), ICU (surveyed 2026-11-09 from their documentation, not by reading their source; CPython and Rust were then RUN over the module's inputs, see Anchoring). What a pandas / polars string column user needs is here; what a Go or ICU user also expects and is missing (language-tailored case, `unicodedata.name`, grapheme and sentence segmentation) is under *What is deliberately not done* with reasons.
 
-**Audit:** review 2026-11-09 · mutation 2026-12-21 (454/499, 45 eq) · src ed572eec23e70606
+**Audit:** review 2026-11-09 · mutation 2026-12-22 (481/532, 51 eq) · src 9610fa916dd30977
 
 **Hardening:** fuzz 2026-11-09 (300,000 runs clean in ReleaseSafe after the UR-1 fix, `UNITEXT_FUZZ`, 15 s; the harness is described under Anchoring; no planted-mutant check yet, see Open) · ct n/a — no secret: the module transforms caller-supplied text · panic 2026-11-09 (independent sweep of every pub entry point, `src/unit_test.zig` "sweep: …": per-code-point functions clamp any `u21` (surrogates, above U+10FFFF) to the default record before indexing; every string form decodes through `utf8.step`, whose reads are guarded by `i + k >= s.len`; the 256-byte emitter block is checked before each append; `ListOut` checks `bytes.len > cap - len` with `len <= cap` by construction; the normalization working buffer is capped by `max_segment` and the output by `max_output`, zero caps give `error.TooLarge` or an empty result; sort and compose are linear or n log n, Final_Sigma look-ahead crosses each case-ignorable run at most once; no finding, no `unreachable`/`assert` on a caller value)
 
@@ -58,7 +58,7 @@ Also here, as `unitext.idna`: UTS #46 domain-name processing (`toAscii`, `toUnic
 
 **Single-property lookups** (`props.zig`; CPython `unicodedata`). `decimalValue` / `digitValue` (`?u8`) and `numericValue` (`?Numeric`, an exact `num / den`, `toF64()` is CPython's float; the Numeric_Value comes from `DerivedNumericValues.txt`, so the CJK numerals have one, and U+0F33 is -1/2); `bidiClass` (`?BidiClass`, UnicodeData's field, null where UnicodeData lists no entry: CPython's `''`, the unassigned defaults of DerivedBidiClass.txt are not applied); `isMirrored`; `eastAsianWidth` (the value of EastAsianWidth.txt, `.n` for everything it does not list, as CPython); `decomposition` (the one-level mapping of UnicodeData field 5 with its `<tag>` as data, null for none; `normalize` uses the full recursive tables) and `decompositionText` (CPython's string form, a Hangul syllable spelled as its jamo as CPython does). A value above U+10FFFF reads as the default record (null / `.n` / false).
 
-**Folded search** (`search.zig`). `findFolded` compares `casefold(unaccent(·))` of the needle (folded once into a `FoldedNeedle`) with the haystack folded one code point at a time, and returns the matched byte range of the original haystack. A match starts and ends on code point boundaries of the haystack: a needle that starts or ends inside one code point's fold takes that code point (`s` in `ß` → `ss`; `se` in `Straße` → `ße`, `eu` in `Œuvre` → `Œu`; fixed 2026-12-17, the first version missed matches starting inside an expansion), never on a code point whose fold is empty, and takes in the following code points whose fold is empty (nonspacing marks). Per code point folding equals the whole-string fold except where NFC composes two code points that are not base + nonspacing mark (Hangul jamo, some Indic vowel signs). ICU `usearch` (primary strength) and Go `x/text/search` match collation elements with locale tailoring and grapheme-aligned bounds; this is the plain fold PostgreSQL's `unaccent` + `ILIKE` applies.
+**Folded search** (`search.zig`). `findFolded` compares `casefold(unaccent(·))` of the needle (folded once into a `FoldedNeedle`) with the haystack folded one code point at a time, and returns the matched byte range of the original haystack. A match starts and ends on code point boundaries of the haystack: a needle that starts or ends inside one code point's fold takes that code point (`s` in `ß` → `ss`; `se` in `Straße` → `ße`, `eu` in `Œuvre` → `Œu`; fixed 2026-12-17, the first version missed matches starting inside an expansion), never on a code point whose fold is empty, and takes in the following code points whose fold is empty (nonspacing marks). Per code point folding equals the whole-string fold except where NFC composes two code points that are not base + nonspacing mark (Hangul jamo, some Indic vowel signs). The fold of one code point is read from the tables (2026-12-22): U+0080..U+07FF from a compile-time table of the folded bytes, the rest from the code point's canonical decomposition, the unaccent lists and the full case folding; the few code points whose `unaccent` would end in an NFC that composes (none Latin) take `unaccentTo` + `casefoldTo`, the definition, which a test compares with the fast path for every code point. ICU `usearch` (primary strength) and Go `x/text/search` match collation elements with locale tailoring and grapheme-aligned bounds; this is the plain fold PostgreSQL's `unaccent` + `ILIKE` applies.
 
 **Tables** (`tables.zig`, `tools/ucd_gen/gen.py`). Every per-code-point table is three-stage (`vals[leaf[(t2[(t1[cp>>(a+b)]<<b)|((cp>>a)&mb)]<<a)|(cp&ma)]]`, shifts chosen per table by size): `gcflags` 23.2 KB (category, Uppercase / Lowercase / Cased / Case_Ignorable / space / Alphabetic, Numeric_Type; the Alphabetic bit cost 132 B), `norm` 12.0 KB (ccc, quick-check values), `decomp` 50.7 KB + 25.7 KB pool + `compose_pairs` 11.5 KB, `lower` / `upper` / `title` / `fold` 3.7-4.1 KB each + the `special_*` lists (about 5 KB), `unaccent_*` about 3 KB, `uprops` (Bidi_Class, Bidi_Mirrored, East_Asian_Width) 20 KB, `numrec` 9 KB, `rawdecomp` 59 KB + 24 KB pool. A `look` above U+10FFFF reads U+10FFFF (a noncharacter), so a `u21` argument cannot index out of range.
 
@@ -90,6 +90,33 @@ Both sides allocate the result. 5 rounds, ratio ours / Rust by wall time, spread
 
 Normalization is faster than the Rust crate (0.67 to 0.72), case mapping is faster than std (`lower` 0.65, `upper` 0.73; was 1.65 and 1.42 before the 2026-12-05 fast path: the profile showed the general per-scalar path, `utf8.step` call plus three dependent table loads for the mapping and three more for the flags, as the cost, with Rust's `to_lowercase` taking an ASCII run at a time). No fastest-in-field comparison (ICU, Go `x/text` not built). The card's
 Performance line is not changed by this entry. Size, ReleaseSmall, stripped, single-threaded, `std.heap.page_allocator`, a program that reads one argument and prints the result: baseline (copy the argument) 120,632 B; calling only `lower` 149,912 B (+29,280 B); calling only `normalize` (NFKC) 226,560 B (+105,928 B). Unused tables are not linked (Zig compiles only what is referenced).
+
+**`findFolded` (2026-12-22).** Rows `fold_cs` (a 200 KiB fixed-seed Czech corpus of business sentences, precomposed
+Latin-1 and Latin Extended-A, 204,827 B / 180,065 code points; needle `kotouc`, 392 matches) and `fold_mixed` (the
+corpus above, 204,816 B / 133,382 code points; needle `creme`, 958 matches): every match, each search from the end of
+the last. Field comparison: ICU 78.2 `usearch` with the root collator at primary strength
+(`tools/icu_bench/foreign_bench.c`; UTF-16 conversion outside the timing), the same match counts. Rust has no such
+operation, so the rows stay out of the reference verdict. A/B in the bench shield (`taskset -c 3`), ReleaseFast LLVM,
+the old and the committed build in three interleaved cycles, 3 rounds each; range over the cycles (spread within a
+row 0.2–5.0 %):
+
+| workload | before (unaccentTo + casefoldTo per code point) | after (tables) | gain | ICU `usearch` |
+|---|--:|--:|--:|--:|
+| `fold_cs` | 4.22–4.28 ms, 23.5–23.8 ns/cp, 48 MB/s | 2.00–2.04 ms, 11.1–11.3 ns/cp, 101–102 MB/s | 2.07–2.13× | 6.72–6.88 ms, 37–38 ns/cp |
+| `fold_mixed` | 8.19–8.22 ms, 61.4–61.6 ns/cp, 25 MB/s | 2.06–2.08 ms, 15.5–15.6 ns/cp, 99 MB/s | 3.95–3.98× | 5.39–5.50 ms, 40–41 ns/cp |
+
+An earlier session of four builds (below) gave 2.04–2.11× and 3.84–4.01× for the same change.
+
+The profile before (perf, `fold_cs`) put about 65 % of the time in the per-code-point fold (about 110 ns per Czech
+letter: `norm.run` twice, an allocator and two fixed writers) and 35 % in the ring of folded bytes. Levers measured in
+one session (three interleaved cycles): the chosen one (`foldDirect` from the decomposition, the unaccent lists and the full case folding,
+plus a compile-time table of the folds of U+0080..U+07FF) 2.05× / 3.98×; the same without the table 1.83× / 3.51×; a
+64-entry cache of recent folds in front of the old fold 1.83× / 1.21× (and a reset per call, which a short cell pays in
+full). After the change the profile is about three quarters the ring (decode, the per-byte source range, the
+comparison) and a quarter the fold call: the next lever, if one is needed, is the ring, not the fold. The other rows,
+in the same session as the old build: within their spread (`lower` 0.65–0.67, `upper` 0.71–0.79, NFC 0.68–0.72, NFD
+0.61–0.63, NFKC 0.63–0.65 against 0.65 / 0.73 / 0.70 / 0.72 / 0.67 of 2026-12-05; that session was noisy, spreads up
+to 24 %, and the new code is not on their paths).
 
 ## Anchoring
 
@@ -184,6 +211,19 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
   comparison, the trailing marks), 16 killed, 0 open. The test that named `ĥ` was wrong (`ĥ` folds to `h`); the new tests use
   `Ж` and an ill-formed byte after the ring has turned.
 - **Delta mutation 2026-12-17, second (`search.zig`: the start-inside-a-fold change `ead869570`: the `for (0..first_fold.len) |skip|` loop and its continuation-byte skip, `matchFrom` (head compare, the loop over the rest, the end-of-haystack return, the trailing-marks loop), `foldOne`/`foldChecked`, the empty-needle guard):** 35 mutants in one ReleaseSafe schemata build, 33 killed, 2 equivalent, 0 open. Expected values worked out by hand from `casefold(unaccent(haystack))` (ß folds to ss, U+0587 folds to U+0565 U+0582, marks fold to nothing, ill-formed bytes compare as themselves). New cases in `findFolded: expansions, from, ill-formed bytes`: U+0587 (a fold whose second code point starts with a lead byte, so a continuation test with a wrong mask skips it), a needle ending inside a later code point's fold (`stras` in `Straße`), and a lone 0x80 byte as the first byte of a match (the continuation-byte skip applies only after the first fold byte). Equivalent: `k += f.len` for `k += m` (once they differ k is past the needle length either way); dropping `!st.valid` in `foldChecked` (cost-only: an ill-formed step has U+FFFD, `unaccentTo` rejects it under the default policy, and `foldOne` returns the bytes).
+- **Delta mutation 2026-12-22 (`search.zig`: `foldOne` and `foldDirect`, the table-driven fold of `f01657799`; `case.zig`:
+  `foldFullCp`; the compile-time builders of `flat_fold`, `unaccent_blocks` and `max_nfd` are data, mutated through their
+  use — the switch returns the original at compile time):** 33 mutants in one ReleaseSafe schemata build, the mutated
+  files' own tests first and the survivors on the whole suite: 27 killed, 6 equivalent, 0 open. Expected values: the old
+  per-code-point fold (`foldSlow`, `unaccentTo` + `casefoldTo`), which the test "foldOne: every code point equals the
+  definition" compares with `foldOne` and `foldDirect` for all 1,112,064 scalar values. One gap found, now a test in
+  `findFolded: an ill-formed byte matches only the same ill-formed byte`: dropping `foldOne`'s ill-formed guard made two
+  different ill-formed bytes compare equal (both decode to U+FFFD), and no test had two different ones. Equivalent:
+  four cost-only (skipping the flat table, skipping `foldDirect`, ASCII of a decomposition kept as a wide code point,
+  ASCII folded by `foldFullCp` instead of `toLower`); always reading the flat table (no entry below U+0800 is
+  `flat_slow` in Unicode 18.0, which the test now checks for every two-byte code point); NFC_QC `!= Yes` as `== No` (no
+  code point whose kept decomposition has two or more code points has NFC_QC Maybe; the exhaustive comparison shows no
+  difference).
 
 ## What is deliberately not done
 
@@ -204,9 +244,10 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 
 ## Backlog / deferred
 
-- **The fold of one non-ASCII code point costs ~30 ns** (`foldOne`: `unaccentTo` then `casefoldTo` through fixed writers),
-  so `findFolded` reads Czech text at ~30 MB/s. A small cache of recent folds, or a fast path for Latin letters, when a
-  consumer searches long texts.
+- ~~**The fold of one non-ASCII code point costs ~30 ns**~~ — **done 2026-12-22:** measured at about 110 ns per Czech
+  letter (`findFolded` 48–50 MB/s on Czech text); the fold now comes from the tables (`foldDirect` and a compile-time
+  table for U+0080..U+07FF), byte-identical for every code point: 101–102 MB/s on Czech, 2.07–2.13×; mixed-script
+  3.8–4.0× (§ Performance). The cache of recent folds was measured and rejected (1.83× / 1.21×).
 - **Consumer demand for collation (2026-12-16, a business UI).** Collation stays out of this
   module (*What is deliberately not done*), but a consumer now needs it: a Czech business UI
   sorts lookup lists and datasheet columns by byte order, so "Řezný" lands after "Zásuvka"

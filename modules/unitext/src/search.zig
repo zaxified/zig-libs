@@ -29,6 +29,8 @@ const std = @import("std");
 const utf8 = @import("utf8.zig");
 const case = @import("case.zig");
 const unaccent_mod = @import("unaccent.zig");
+const ucd = @import("ucd.zig");
+const t = @import("tables.zig");
 
 /// A byte range of the haystack: `haystack[start..end]`.
 pub const Match = struct { start: usize, end: usize };
@@ -155,18 +157,32 @@ fn marksAfter(haystack: []const u8, j0: usize) usize {
 const fold_max = 64;
 
 /// `casefold(unaccent(cp))` into `out`; the bytes themselves when ill-formed.
-/// The fallback for a step that runs out of room never fires: the test
-/// "foldOne: every code point folds within its buffers" walks all of them.
+/// ASCII is lowercased in place; U+0080..U+07FF reads `flat_fold`; the rest
+/// goes through `foldDirect`, and what that leaves undecided (an `unaccent`
+/// whose NFC could compose two code points) through `foldSlow`, the
+/// definition. The test "foldOne: every code point equals the definition"
+/// walks all of them.
 fn foldOne(bytes: []const u8, st: utf8.Step, out: *[fold_max]u8) []const u8 {
-    return foldChecked(bytes, st, out) catch bytes;
-}
-
-fn foldChecked(bytes: []const u8, st: utf8.Step, out: *[fold_max]u8) ![]const u8 {
     if (!st.valid) return bytes;
     if (st.cp < 0x80) {
         out[0] = std.ascii.toLower(@intCast(st.cp));
         return out[0..1];
     }
+    if (st.cp < flat_n) {
+        const v = flat_fold[st.cp];
+        if (v != flat_slow) {
+            std.mem.writeInt(u32, out[0..4], v, .little);
+            return out[0 .. 4 - @clz(v) / 8];
+        }
+    } else if (foldDirect(st.cp, out)) |n| return out[0..n];
+    // The fallback for a step that runs out of room never fires: the same
+    // test folds every code point through `foldSlow` without `catch`.
+    return foldSlow(bytes, out) catch bytes;
+}
+
+/// The definition: `unaccentTo` then `casefoldTo` of the code point's bytes,
+/// through fixed writers (~100 ns for a Czech letter).
+fn foldSlow(bytes: []const u8, out: *[fold_max]u8) ![]const u8 {
     var scratch: [1024]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
     var mid_buf: [fold_max]u8 = undefined;
@@ -177,20 +193,170 @@ fn foldChecked(bytes: []const u8, st: utf8.Step, out: *[fold_max]u8) ![]const u8
     return w.buffered();
 }
 
-test "foldOne: every code point folds within its buffers" {
-    var out: [fold_max]u8 = undefined;
+/// Longest canonical decomposition of one code point in `t.decomp`, in code points.
+const max_nfd = blk: {
+    @setEvalBranchQuota(100_000);
+    var m: usize = 1;
+    for (t.decomp.vals) |r| m = @max(m, r.nfd_len);
+    break :blk m;
+};
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    // `foldDirect` keeps at most three ASCII letters per decomposed code point.
+    for (t.unaccent_expansions) |e| if (e.len > 3) @compileError("an unaccent expansion is longer than 3");
+}
+
+/// Bit `cp >> 8` is set when an `unaccent_letters` or `unaccent_expansions`
+/// entry lies in that block of 256 code points: outside them neither list
+/// needs a search.
+const unaccent_blocks = blk: {
+    @setEvalBranchQuota(100_000);
+    var b: std.StaticBitSet(0x1100) = .empty;
+    for (t.unaccent_letters) |e| b.set(e.cp >> 8);
+    for (t.unaccent_expansions) |e| b.set(e.cp >> 8);
+    break :blk b;
+};
+
+/// `casefold(unaccent(cp))` of a well-formed code point at or above U+0080,
+/// read from the tables `unaccent` and `casefold` use, into `out`; its
+/// length, or null where `unaccent`'s closing NFC could compose two code
+/// points (`foldSlow` decides those). For one code point `unaccent` is its
+/// full canonical decomposition (already in canonical order), the filter
+/// (drop Mn, map `unaccent_letters`, expand `unaccent_expansions`), then
+/// NFC. When the filter changes nothing that is NFC(cp): the one code point
+/// of a singleton decomposition (U+2126 OHM SIGN -> U+03A9, the CJK
+/// compatibility ideographs), else cp itself when its NFC_QC is Yes. When it
+/// changes something and leaves only ASCII (nothing composes into or out of
+/// ASCII alone) or a single code point of the decomposition (which has none
+/// of its own), NFC has nothing to do.
+fn foldDirect(cp: u21, out: *[fold_max]u8) ?usize {
+    // A Hangul syllable is not in the table, so it reads as its own
+    // decomposition: its jamo (Lo, outside the unaccent lists) would pass
+    // the filter unchanged and NFC would give the syllable back anyway.
+    var dec: [max_nfd]u21 = undefined;
+    var nd: usize = 1;
+    const rec = ucd.look(t.decomp, cp);
+    if (rec.nfd_len == 0) {
+        dec[0] = cp;
+    } else {
+        for (t.decomp_pool[rec.nfd_off..][0..rec.nfd_len], dec[0..rec.nfd_len]) |d, *o| o.* = @intCast(d);
+        nd = rec.nfd_len;
+    }
+    // What the filter keeps: ASCII bytes, or code points of the decomposition.
+    var kept: [3 * max_nfd]u21 = undefined;
+    var nk: usize = 0;
+    var wide: usize = 0; // kept code points above ASCII
+    var changed = false;
+    for (dec[0..nd]) |c| {
+        if (c < 0x80) {
+            kept[nk] = c;
+            nk += 1;
+            continue;
+        }
+        if (ucd.category(c) == .Mn) {
+            changed = true;
+            continue;
+        }
+        if (unaccent_blocks.isSet(c >> 8)) {
+            if (unaccent_mod.letterOf(c)) |a| {
+                kept[nk] = a;
+                nk += 1;
+                changed = true;
+                continue;
+            }
+            if (unaccent_mod.expansionOf(c)) |e| {
+                for (e.ascii[0..e.len]) |a| {
+                    kept[nk] = a;
+                    nk += 1;
+                }
+                changed = true;
+                continue;
+            }
+        }
+        kept[nk] = c;
+        nk += 1;
+        wide += 1;
+    }
+    if (!changed) {
+        // NFC of a decomposition of one code point is that code point; of
+        // several, it is `cp` itself when its NFC_QC is Yes.
+        if (nd > 1 and ucd.nfcQc(cp) != .yes) return null;
+        kept[0] = if (nd == 1) dec[0] else cp;
+        nk = 1;
+    } else if (wide != 0 and nk > 1) return null;
+    var o: usize = 0;
+    for (kept[0..nk]) |c| {
+        if (c < 0x80) {
+            out[o] = std.ascii.toLower(@intCast(c));
+            o += 1;
+            continue;
+        }
+        var m: [3]u21 = undefined;
+        for (m[0..case.foldFullCp(c, &m)]) |x| o += utf8.encode(x, out[o..][0..4]);
+    }
+    return o;
+}
+
+/// `foldDirect` of U+0000..U+07FF (every two-byte sequence: Latin-1, Latin
+/// Extended-A/B, IPA, Greek, Cyrillic, Armenian, Hebrew, Arabic) computed at
+/// compile time: the folded bytes little-endian in a `u32` (a fold byte is
+/// never 0, so the length is the count of non-zero bytes), `flat_slow` where
+/// `foldDirect` does not decide or the fold is longer than four bytes.
+const flat_n = 0x800;
+const flat_slow: u32 = 0xFFFF_FFFF; // 0xFF is never a UTF-8 byte
+const flat_fold: [flat_n]u32 = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var a: [flat_n]u32 = @splat(flat_slow);
+    for (0x80..flat_n) |c| {
+        var o: [fold_max]u8 = undefined;
+        const n = foldDirect(@intCast(c), &o) orelse continue;
+        if (n > 4) continue;
+        var v: u32 = 0;
+        for (o[0..n], 0..) |b, i| v |= @as(u32, b) << @intCast(8 * i);
+        a[c] = v;
+    }
+    break :blk a;
+};
+
+test "foldOne: every code point equals the definition, within its buffers" {
+    var want_buf: [fold_max]u8 = undefined;
+    var got_buf: [fold_max]u8 = undefined;
+    var direct_buf: [fold_max]u8 = undefined;
     var enc: [4]u8 = undefined;
+    var undecided: usize = 0;
     var cp: u21 = 0x80;
     while (cp <= 0x10FFFF) : (cp += 1) {
         if (cp >= 0xD800 and cp <= 0xDFFF) continue;
         const n = std.unicode.utf8Encode(cp, &enc) catch unreachable;
         const st = utf8.step(enc[0..n], 0);
         try std.testing.expect(st.valid and st.len == n);
-        _ = foldChecked(enc[0..n], st, &out) catch |e| {
+        const want = foldSlow(enc[0..n], &want_buf) catch |e| {
             std.debug.print("U+{X:0>4}: {t}\n", .{ cp, e });
             return e;
         };
+        const got = foldOne(enc[0..n], st, &got_buf);
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print("U+{X:0>4}: foldOne {x} != definition {x}\n", .{ cp, got, want });
+            return error.TestUnexpectedResult;
+        }
+        if (foldDirect(cp, &direct_buf)) |d| {
+            if (!std.mem.eql(u8, want, direct_buf[0..d])) {
+                std.debug.print("U+{X:0>4}: foldDirect {x} != definition {x}\n", .{ cp, direct_buf[0..d], want });
+                return error.TestUnexpectedResult;
+            }
+        } else undecided += 1;
     }
+    // The undecided ones are those whose unaccent keeps a code point above
+    // ASCII beside another one, or whose decomposition NFC does not give
+    // back (composition exclusions without a nonspacing mark): a handful.
+    if (undecided >= 100) {
+        std.debug.print("foldDirect leaves {d} code points undecided\n", .{undecided});
+        return error.TestUnexpectedResult;
+    }
+    // Every two-byte code point is decided by the flat table (Unicode 18.0);
+    // `flat_slow` stays for tables where that would not hold.
+    for (0x80..flat_n) |c| try std.testing.expect(flat_fold[c] != flat_slow);
 }
 
 fn expectMatch(haystack: []const u8, needle: []const u8, want: ?[]const u8) !void {
@@ -277,6 +443,11 @@ test "findFolded: an ill-formed byte matches only the same ill-formed byte (revi
     try expectMatch(&h, &long, null);
     try expectMatch(&h, "\xD0zx", "\xD0zx");
     try expectMatch("\xE0\xA0", "\xE0\xA0", "\xE0\xA0");
+    // two different ill-formed bytes never match each other (both decode to
+    // U+FFFD, which must not be what is compared)
+    try expectMatch("a\x80b", "\xFFb", null);
+    try expectMatch("\xC3x", "\xFFx", null);
+    try expectMatch("\xC3x", "\xC3X", "\xC3x");
 }
 
 test "findFolded: a long haystack moves the window, offsets stay in the original bytes" {
