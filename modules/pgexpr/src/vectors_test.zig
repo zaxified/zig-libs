@@ -4,6 +4,7 @@
 //! (`tools/gen_vectors.py` wrote `testdata/vectors.tsv`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const root = @import("root.zig");
 const tz = @import("tz");
@@ -15,6 +16,9 @@ const embedded = @embedFile("testdata/vectors.tsv");
 /// The committed answers, or the file `PGEXPR_VECTORS` names (another seed or time zone
 /// of `tools/gen_vectors.py`, compared and not committed).
 fn vectors(gpa: std.mem.Allocator) ![]const u8 {
+    // the variable is read on POSIX only: Windows keeps its environment in UTF-16,
+    // WASI hands it over through its own calls
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return embedded;
     const path = std.testing.environ.getPosix("PGEXPR_VECTORS") orelse return embedded;
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64 << 20));
 }

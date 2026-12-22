@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1850/1936, 86 eq) · src 86b029ac42bdcae8
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1850/1936, 86 eq) · src 9960a19daacdba52
 
 **Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with the escapes of `E''` strings, after 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -437,6 +437,11 @@ count below the upper bound (`width_bucket(999999999999999999999, 0, 10000000000
 holds (`width_bucket(1e400, …)` takes the numeric form), `gcd`/`lcm` of two texts or timestamps, `overlay` with five
 arguments. Equivalent: `repeat` with a count of 0 taking the general path (it builds the same empty text), and the
 rounding mode of `trim_scale` (scaling to the smallest scale drops only zeros, nothing is rounded).
+
+**Source re-pin 2026-12-22 (no run, `86b029ac42bdcae8` → `9960a19daacdba52`):** after the delta, `repeat` and `pad`
+narrow their checked byte counts to `usize` (32-bit and wasm32 targets did not compile), and the vectors test reads
+`PGEXPR_VECTORS` on POSIX only; no condition or arithmetic the mutants covered changed. Two refusals of a four-byte fill
+at the int4 maximum were added to the `max_built_text` test.
 
 ## What is deliberately not done
 

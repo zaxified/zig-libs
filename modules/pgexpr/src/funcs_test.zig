@@ -108,6 +108,8 @@ test "the texts repeat, lpad and rpad build are at most max_built_text bytes" {
     // a fill of several bytes counts them
     try expectError(error.Unsupported, "lpad('', 524289, 'ž')", empty);
     try expect("524288", "length(lpad('', 524288, 'ž'))", empty);
+    try expectError(error.Unsupported, "lpad('', 2147483647, '\u{1F600}')", empty);
+    try expectError(error.Unsupported, "rpad('x', 2147483647, 'a\u{1F600}')", empty);
     // cutting and an empty fill build nothing
     try expect("x", "rpad('x', 2147483647, '')", empty);
     try expect("ab", "lpad('abc', 2, 'xyz')", empty);

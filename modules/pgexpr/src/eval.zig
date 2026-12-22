@@ -731,8 +731,9 @@ const Ctx = struct {
             .repeat => {
                 // a count below zero is none; the server's limit is 1 GB, the module's `max_built_text`
                 if (a.text.len == 0 or b.int <= 0) return .{ .text = "" };
-                const count: u64 = @intCast(b.int);
-                if (count > max_built_text / a.text.len) return error.Unsupported;
+                const wide: u64 = @intCast(b.int);
+                if (wide > max_built_text / a.text.len) return error.Unsupported;
+                const count: usize = @intCast(wide); // at most `max_built_text`, fits 32 bits
                 const out = try c.a.alloc(u8, count * a.text.len);
                 for (0..count) |i| @memcpy(out[i * a.text.len ..][0..a.text.len], a.text);
                 return .{ .text = out };
@@ -1429,9 +1430,11 @@ fn pad(a: Allocator, s: []const u8, len_in: i64, fill: []const u8, left: bool) E
     if (fill.len == 0) return keep;
     const per = characters(fill);
     const rest = prefix(fill, missing % per);
-    const fill_bytes = missing / per * fill.len + rest.len;
-    // the server's limit is 1 GB, the module's `max_built_text`
-    if (fill_bytes > max_built_text) return error.Unsupported;
+    // the server's limit is 1 GB, the module's `max_built_text`; `len` is an int4,
+    // so the product cannot overflow a u64, and fits `usize` once checked
+    const fill_wide = missing / per * fill.len + rest.len;
+    if (fill_wide > max_built_text) return error.Unsupported;
+    const fill_bytes: usize = @intCast(fill_wide);
     const out = try a.alloc(u8, fill_bytes + keep.len);
     const at = if (left) out[0..fill_bytes] else out[keep.len..];
     @memcpy(if (left) out[fill_bytes..] else out[0..keep.len], keep);
