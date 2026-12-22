@@ -278,6 +278,8 @@ Run: `scripts/modtest ibe` (the whole module is `heavy`); `IBE_FUZZ=<runs>` for 
   width, burn sizes, block width), the `@call(.never_inline, ...)` modifier, which cannot take a runtime switch, and
   constant-time-only differences (a secret-indexed lookup computes the same value), which are the ctgrind rows'
   evidence.
+- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants, 4 killed, 0 open. One survived the first run
+  and got a test: a zero check that looks at the last byte of `sigma` only.
 - **Delta mutation 2026-11-25** (`gid.pow`, the key burn raised to 40 KiB, ReleaseFast): 8 mutants, 7 killed, 1
   equivalent, 0 open. Equivalent: a 16 KiB burn after `extract` still covers its ~12.3 KiB of dirtied stack (the 40 KiB
   constant is sized by `setup`, where 16 KiB is killed).

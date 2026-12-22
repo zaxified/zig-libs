@@ -395,6 +395,9 @@ cannot see an error both sides share.
   The 3 unobservable: an identity `A` (in `verifyMultiple` and `verifyBatch`; a valid proof with `A = O` would
   give a discrete-log relation among the NUMS generators) and `verifyBatch` ignoring `replayChallenges`' identity
   refusal (a valid range proof with an identity `L`/`R` cannot be made; the unrefused replay leaves the challenges undefined and the equation fails).
+- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 34 mutants (each challenge check, stage check, wipe,
+  length and generator guard, dropped or weakened), 34 killed, 0 open. Two survived the first run and got a test: the
+  wipe of a party whose randomness fails, and the bit-commitment bound of `auditShare`.
 - **Delta mutation 2026-12-22 (the three "unobservable" ones, 3 mutants, 3 killed, 0 open):** no proof that verifies
   carries an identity `A` (it would be a discrete-log relation among the generators), and the verdict of a refused proof is
   `false` with or without the refusal, so the verdict cannot show the refusal; what it leaves behind can. dalek refuses an

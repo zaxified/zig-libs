@@ -26,6 +26,7 @@ const G2 = bn254.G2;
 
 const t1_zkey = @embedFile("testdata/snarkjs/t1.zkey");
 const t_wtns = @embedFile("testdata/snarkjs/t.wtns");
+const pot_ptau = @embedFile("testdata/snarkjs/pot.ptau");
 
 fn u(v: u64) Fr {
     return field.frFromU64(v);
@@ -63,6 +64,7 @@ test "sweep: fft and poly refuse lengths they are not defined for" {
     try testing.expectError(error.InvalidLength, fft.mulViaFFT(4, v[0..3], v[3..5], v[5..8])); // out one short
     try testing.expectError(error.InvalidLength, fft.mulViaFFT(4, v[0..5], v[3..6], v[6..9])); // 5 > 4 coefficients
     try testing.expectError(error.InvalidLength, fft.mulViaFFT(4, v[0..4], v[0..5], v[0..0])); // operand longer than the domain
+    try testing.expectError(error.InvalidLength, fft.mulViaFFT(4, v[0..4], v[0..0], v[0..5]));
     var four: [4]Fr = undefined;
     try fft.mulViaFFT(4, &four, v[0..2], v[2..5]); // exactly the domain
 
@@ -105,6 +107,10 @@ test "sweep: a constraint over a missing variable and a witness of the wrong len
     try testing.expectError(error.InvalidCircuit, square_sys.evalConstraint(&ev, 0, square_wit[0..2]));
     try testing.expectError(error.InvalidCircuit, square_sys.evalConstraint(&ev, 1, &square_wit));
     try testing.expectError(error.InvalidCircuit, qap.checkDivisible(2, square_sys, square_wit[0..2]));
+    // One value too many is refused as well, although every constraint fits.
+    const long = square_wit ++ [_]Fr{Fr.one};
+    try testing.expect(!square_sys.isSatisfied(&long));
+    try testing.expectError(error.InvalidCircuit, qap.checkDivisible(2, square_sys, &long));
     for (&outside) |*cons| {
         const sys: r1cs.System = .{ .num_vars = 3, .constraints = cons };
         var rand: prover.Randomizers = .{ .r = u(3), .s = u(4) };
@@ -172,6 +178,12 @@ test "sweep: zkprove refuses a hand-changed key" {
     bad[8].c = z.c[1..];
     bad[9].h = z.h[1..];
     for (bad) |k| try testing.expectError(error.InvalidKey, zkprove.prove(gpa, k, w, &rand));
+    // Three evaluations with sections that fit them: only the size is wrong.
+    var three = z;
+    three.domain_size = 3;
+    three.h = z.h[0..3];
+    three.coefs = z.coefs[0..0];
+    try testing.expectError(error.InvalidKey, zkprove.prove(gpa, three, w, &rand));
     var huge = z;
     huge.domain_size = 1 << 31;
     try testing.expectError(error.DomainTooLarge, zkprove.prove(gpa, huge, w, &rand));
@@ -237,6 +249,14 @@ test "sweep: a verifying key without ic[0] and a contract name that is no identi
         try testing.expectError(error.WriteFailed, solidity.writeVerifier(&w, vk, name)); // accepted, the buffer is short
 }
 
+test "sweep: the G1 accessor of a .ptau refuses the G2 basis" {
+    const p = try ptau.Ptau.parse(pot_ptau);
+    try testing.expectError(error.BadIndex, p.lagrangeG1(.tau_g2, 0, 0));
+    _ = try p.lagrangeG2(0, 0);
+}
+
+// `Allocator.free` poisons the block in the safe modes, so the missing wipe
+// shows only in ReleaseFast and ReleaseSmall.
 test "sweep: a refused witness file is wiped before its memory is freed" {
     // The second value is not below r: the first one is decoded and then dropped.
     const file = try testing.allocator.dupe(u8, t_wtns);

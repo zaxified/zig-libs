@@ -361,6 +361,7 @@ agrees with itself: a forged one with its own hash parses, so the caller compare
 
 ## Backlog / deferred
 
+- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants (the clamp of each accessor), 4 killed, 0 open.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `verifyRound` checks the point, not the bytes** — a hand-built `Round` whose
   `sig_g1` / `sig_g2` is a genuine signature and whose `sig_bytes` are something else verifies, and `randomness` is
   compared with the hash of those bytes. `parseRound` sets both from one string, so no document reaches it. Fix:

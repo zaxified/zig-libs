@@ -189,6 +189,10 @@ Every line below holds for both suites (the §8.3/D.1 vectors mirror §8.4/D.2).
 - **Delta mutation 2026-11-25** (the stack-burn sizes and their five call sites, ReleaseFast): 8 mutants, 8 killed,
   0 open. Skipping the wipe in `SecretKey.toBytes` / `fromBytes` first survived — the stack probe never called them; a
   new probe test covers both.
+- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 8 mutants (every guard, wipe and zero check the sweep
+  added, dropped or weakened), 7 killed, 1 equivalent, 0 open. Equivalent: the identity-key guard of `proofVerify`. With
+  W the identity the pairing equation leaves `e(Bbar, P2) = 1`, so only an identity `Bbar` passes, and
+  `Proof.fromBytes` refuses that one. The guard stays, because it does not depend on that decoder.
 - **Delta mutation 2026-12-22 (the two "unobservable" ones, 2 mutants, 2 killed, 0 open):** both were called unobservable
   because the real hash would have to land on a degenerate value (probability about 2^-255). `keyGenWith` and `Scheme`
   take the ciphersuite as a type, so the degenerate value can be injected: a suite whose `hash_to_scalar` returns 0

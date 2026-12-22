@@ -1183,8 +1183,13 @@ test "sweep: every age encryption consumes its randomness and refuses a used one
     var no_key = fixed_rnd;
     no_key.file_key = @splat(0);
     try testing.expectError(error.UsedRandomness, encrypt(&buf, "abc", pub1000(), 1000, quicknet_chain, &no_key));
+    sink = .fixed(&buf);
+    var src: std.Io.Reader = .fixed("abc");
+    try testing.expectError(error.UsedRandomness, encryptStream(gpa, &sink, &src, pub1000(), 1000, quicknet_chain, &no_key));
+    try testing.expectEqual(@as(usize, 0), sink.end);
     var no_sigma = fixed_rnd;
     no_sigma.sigma = @splat(0);
+    try testing.expect(no_sigma.isUsed());
     try testing.expectError(error.UsedRandomness, encrypt(&buf, "abc", pub1000(), 1000, quicknet_chain, &no_sigma));
     // The nonce is public and may be anything.
     var no_nonce = fixed_rnd;

@@ -374,6 +374,11 @@ stderr). Test classes:
   `tools/snarkjs/g16.zig` is the command line). The 10 000-constraint `big` run is not committed (its keys are 5 MB; `gen.sh big` reruns it).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
+- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 68 mutants (each length, index, key and randomizer check
+  and each wipe, dropped or weakened), 68 killed, 0 open. Six survived the first run and got a test or a mode: a witness
+  one value too long (twice), an operand longer than the domain beside an empty one, a domain of three, the G2 basis
+  through the G1 accessor, and the wipe of a refused witness. The last one is visible only in ReleaseFast and
+  ReleaseSmall: `Allocator.free` poisons the block in the safe modes before the test can look.
 - **Delta mutation 2026-11-28** (everything since 2026-11-20, ~12 % of production: `phase2`, `ptau`, `snarkjs_export`,
   `solidity`): 76 mutants, 71 killed, 5 equivalent (three burns with slack, two wipes inside the contribute burn). New
   tests: `readCut`'s refusals, `cutLen`'s section-12 rule, points at infinity written as zeros, allocation failures, and

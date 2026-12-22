@@ -84,6 +84,14 @@ test "sweep: a party refuses a zero or non-canonical x and ends the run" {
     }
 }
 
+test "sweep: a party whose randomness fails keeps nothing" {
+    const gens = try Generators.initParties(talloc, 8, 2);
+    defer gens.deinit(talloc);
+    var p: mpc.Party = undefined;
+    try testing.expectError(error.EntropyUnavailable, mpc.Party.init(&p, talloc, std.Io.failing, gens, 1, 0xA5, &sc(77)));
+    for ([_]*const [32]u8{ &p.gamma, &p.alpha, &p.rho, &p.tau1, &p.tau2 }) |s| try testing.expectEqualSlices(u8, &scalarvec.zero, s);
+}
+
 test "sweep: a party answers each round once and in order" {
     const gens = try Generators.initParties(talloc, 8, 2);
     defer gens.deinit(talloc);
@@ -168,6 +176,9 @@ test "sweep: the dealer refuses rounds out of order, and audits nothing before t
     defer for (shares) |s| s.deinit(talloc);
     try testing.expect(dealer.auditShare(1, shares[1]));
     try testing.expect(!dealer.auditShare(2, shares[1])); // no such party
+    var short = dealer; // a hand-changed dealer: fewer bit than poly commitments
+    short.bcs = bcs[0..1];
+    try testing.expect(!short.auditShare(1, shares[1]));
     // None of the refused calls touched the transcript.
     const proof = try dealer.receiveShares(talloc, &shares, &bad);
     defer proof.deinit(talloc);

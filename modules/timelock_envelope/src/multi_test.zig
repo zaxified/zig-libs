@@ -110,8 +110,13 @@ test "sweep: sealMulti takes one coin set per recipient, consumes the randomness
             2 => part.file_key = @splat(0),
             else => coins[k - 3] = @splat(0),
         }
+        try testing.expect(part.isUsed());
         try testing.expectError(error.UsedRandomness, Env.sealMultiWithRandomness(gpa, plaintext, &eks, pub_key, sec.seal_round, &part, .{}));
     }
+    // A caller's own wipe reaches every secret of a value nothing consumed.
+    var dropped = fixedMultiRandomness(coins[0..2]);
+    dropped.wipe();
+    for ([_][]const u8{ &dropped.s_time, &dropped.tlock_sigma, &dropped.file_key, &coins[0], &coins[1] }) |s| try testing.expect(std.mem.allEqual(u8, s, 0));
 
     const max: usize = std.math.maxInt(usize);
     try testing.expectEqual(max, Env.multiSealedLen(max, 0));

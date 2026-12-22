@@ -597,6 +597,9 @@ test "sweep: encrypt consumes sigma, and refuses a used one" {
     try std.testing.expect(std.mem.allEqual(u8, &sigma, 0));
     try std.testing.expectError(error.UsedRandomness, Default.encrypt(mpk, "a", &m, &sigma));
     try std.testing.expectEqualSlices(u8, &testEncrypt(Default, mpk, "a", m, drawn).toBytes(), &ct.toBytes());
+    sigma = @splat(0);
+    sigma[0] = 1; // whichever byte holds it
+    _ = try Default.encrypt(mpk, "a", &m, &sigma);
 }
 
 /// Whether every byte is zero: no valid draw, and what consumed randomness
