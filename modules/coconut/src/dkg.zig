@@ -743,10 +743,9 @@ test "dkg: t-of-n issue and verify with the DKG output (property, several shapes
         const attrs = try allocator.alloc(Fr, sh.q);
         defer allocator.free(attrs);
         for (attrs, 0..) |*m, i| m.* = frOf(1000 + i);
-        const h = try p.commonBase(attrs);
         const partials = try allocator.alloc(credential.PartialCredential, run.shares.len);
         defer allocator.free(partials);
-        for (partials, run.shares) |*pc, *share| pc.* = try credential.signPartial(share, h, attrs);
+        for (partials, run.shares) |*pc, *share| pc.* = try credential.signPartial(share, p, attrs);
         const tt: usize = @intCast(sh.t);
         const first = try credential.aggregateCredential(allocator, partials[0..tt], sh.t);
         const last = try credential.aggregateCredential(allocator, partials[partials.len - tt ..], sh.t);

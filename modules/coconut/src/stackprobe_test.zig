@@ -405,8 +405,8 @@ fn apiSigningExponent(sk: *const keys.SecretKey, attrs: []const Fr) Fr {
 fn apiPsSign(sk: *const keys.SecretKey, h: g1.Affine, attrs: []const Fr) cred.Credential {
     return cred.psSignWithSecret(sk, h, attrs) catch unreachable;
 }
-fn apiSignPartial(sh: *const keys.SecretKeyShare, h: g1.Affine, attrs: []const Fr) cred.PartialCredential {
-    return cred.signPartial(sh, h, attrs) catch unreachable;
+fn apiSignPartial(sh: *const keys.SecretKeyShare, p: params_mod.Parameters, attrs: []const Fr) cred.PartialCredential {
+    return cred.signPartial(sh, p, attrs) catch unreachable;
 }
 fn apiProve(a: std.mem.Allocator, random: std.Random, p: params_mod.Parameters, vk: keys.VerificationKey, c: cred.Credential, attrs: []const Fr) cred.ShowProof {
     return cred.proveCredentialSeededForTest(a, random, p, vk, c, attrs, &disclosed_mask, "probe") catch unreachable;
@@ -481,7 +481,7 @@ noinline fn callPsSign() void {
     std.mem.doNotOptimizeAway(&cred_sink);
 }
 noinline fn callSignPartial() void {
-    partial_sink = apiSignPartial(&cur_keys.sk_shares[1], cur_h, &cur_attrs);
+    partial_sink = apiSignPartial(&cur_keys.sk_shares[1], cur_params, &cur_attrs);
     std.mem.doNotOptimizeAway(&partial_sink);
 }
 noinline fn callProve() void {

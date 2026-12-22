@@ -6,7 +6,7 @@
 
 **Scope:** mvp — asonnino/coconut, public-attribute issuance only (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (363/376, 13 eq) · src 946c8d647b25f0fa
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (373/386, 13 eq) · src bdf818dd4a3ef593
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`coconut-protocol` at its scale, 200), COCONUT_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a blind request whose commitment does not hold the claimed public attributes refused, attribute counts and limits are errors; 7 LOW noted)
 
@@ -54,7 +54,13 @@ attributes, `t`-of-`n` authorities.
   Lagrange-**in-exponent** over any `t` shares.
 
 - **Sign (§4.2, per authority)** — authority `j` returns the partial credential
-  `σⱼ = (h, sⱼ)` with `sⱼ = [x(j) + Σ mᵢ yᵢ(j)] h`.
+  `σⱼ = (h, sⱼ)` with `sⱼ = [x(j) + Σ mᵢ yᵢ(j)] h`. `signPartial(share, parameters, attributes)` computes `h`
+  itself (since 2026-12-23; before, the caller passed it). A PS signature is linear in the attributes for a fixed
+  `h`: from `s_a` and `s_b` on one base, `[λ] s_a + [1 − λ] s_b` signs `λ·m_a + (1 − λ)·m_b`, a vector no authority
+  saw. By the binding of `cm` one `h` belongs to one vector, as long as the authority derives it from the attributes
+  it signs and from its own `parameters`. `blindSign` gets the same from the request's `cm` and its proof (§1b).
+  The base is hash-to-curve output, so it needs no identity or subgroup check; `psSignWithSecret`, the reference
+  oracle that still takes `h`, keeps both.
 
 - **AggCred (§4.4)** — `σ = (h, Σ [lⱼ] sⱼ)` where `lⱼ` is authority `j`'s
   Lagrange coefficient at `x = 0`. By linearity the exponent Lagrange-
@@ -213,7 +219,7 @@ forgeable, and no golden vector would catch it; only the independent soundness
 controls do. Coconut is therefore *more* Fable than `bbs` (which at least had the
 IETF mocked-RNG fixtures). Honest per-core tiering:
 
-- `signPartial` — Sonnet-tier in isolation (a share-keyed PS scalar-mul).
+- `signPartial` — Sonnet-tier in isolation (the common base and a share-keyed PS scalar-mul).
 - `aggregateCredential` — Sonnet/Opus-tier (Lagrange-in-exponent; the mechanical
   helper `lagrange.coefficientAtZero` already exists and is tested; the residual
   is index/threshold bookkeeping + the mutual-consistency contract with the base
@@ -328,6 +334,10 @@ Run: `scripts/modtest coconut` (heavy: pairing arithmetic; ReleaseSafe is the us
   obtains the forged credential. Equivalent: two length checks of `proveCredential` that `kappaPlain` repeats with the
   same error, and the `q + 1` overflow in `keygen`, where the next allocation fails with the same `OutOfMemory`.
 
+- **Delta mutation 2026-12-23 (`signPartial` computes its base):** 10 mutants over `signPartial` and its body (length
+  check, base, exponent, every field of the result) and the two length checks of `commitAttributes` it relies on
+  (ReleaseSafe), and its stack burn (ReleaseFast, killed by the stack probe): 10 killed.
+
 **No-panic sweep 2026-12-22.** Every pub entry point (`Parameters.generate`, `commitAttributes`, `commonBase`,
 `g1Base`, `g2Base`; `indexScalar`, `coefficientAtZero`; `Entropy.scalar`, `keygen`, `VerificationKey.fromSecret`,
 `VerificationKeyShare.fromShare`, `evalPoly`, `aggregateVerificationKeys`; the codecs of `Credential`,
@@ -369,7 +379,6 @@ them. Do not use either outside a test.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `signPartial` takes the base `h` from the caller** — it cannot see that `h` belongs to the attributes; an authority that takes `h` from the requester can be made to sign twice on one base. Documented there and in the README. Taking `Parameters` instead of `h` would close it.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregateVerificationKeys` does not know the threshold** — fewer than `t` shares give a key under which nothing verifies.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): cubic work in the number of partials or key shares** — `coefficientAtZero` compares every pair of indices again for each one; the caller chooses how many it aggregates.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `proveCredential` does not check that the verification key is in G2** — a `β` with a small-order part, put into the struct by hand, shows the attribute modulo that order in `κ`. `bls12_381`'s decoder refuses such a point.

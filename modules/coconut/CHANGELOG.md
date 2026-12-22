@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING, SECURITY, FIX (forged credentials by misuse):** A requester could forge a credential when an authority took the signing base `h` of `signPartial` from them, and the documentation did not warn of it. Affected: tags 2026-08-15 to 2026-12-19. `signPartial(share, parameters, attributes)` computes the base itself (`parameters.commonBase(attributes)`); before, it was `signPartial(share, h, attributes)`. An authority that took `h` from the requester could be made to sign two attribute vectors on one base, and the two signatures combine into a valid credential on a third vector nobody issued. Callers drop their `commonBase` call and pass their own `Parameters`; the partial is byte for byte the same as before for a base that was computed that way. The share, the parameters and the attributes must agree on the attribute count (`error.MismatchedAttributes`); `error.InvalidEncoding` for a bad base can no longer happen here. A call costs the authority one attribute commitment (a G1 multiplication per attribute) and one hash-to-curve more, which it had to spend anyway to use the function safely. `psSignWithSecret`, the single-signer reference path, still takes `h`.
 - **2026-12-22** — **BREAKING, SECURITY, FIX (forged credentials, HIGH):** A requester of blind issuance could
   forge a credential with public attributes that no authority had agreed to. Affected: tags 2026-11-25 to
   2026-12-19.

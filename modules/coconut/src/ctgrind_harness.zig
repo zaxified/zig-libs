@@ -265,15 +265,14 @@ const TaintedRandom = struct {
 
 /// `authority_sign`: an authority's Shamir key share entering `signPartial`
 /// (§4.2 `Sign`). TAINTED: `x(j)`, `y_1(j)..y_q(j)`. PUBLIC: the attribute
-/// vector and the common base `h` (public issuance; see the module doc
-/// comment).
+/// vector and the common base `h` that `signPartial` derives from it (public
+/// issuance; see the module doc comment).
 fn runAuthoritySign(allocator: std.mem.Allocator, tainted: bool) !void {
     const q = 3;
     const p = try coconut.params.Parameters.generate(allocator, q);
     defer p.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(11), frOf(22), frOf(33) };
-    const h = try p.commonBase(&attrs);
 
     var ys: [q]Fr = undefined;
     for (&ys, 0..) |*y, i| y.* = try secretFr("ctgrind-coconut-authority-y-v1", @as(u64, i), tainted);
@@ -285,7 +284,7 @@ fn runAuthoritySign(allocator: std.mem.Allocator, tainted: bool) !void {
     // (the same reason `ct25519`/`bls12_381`'s harnesses do not scrub
     // their secrets either); production callers still own that contract.
     const share = coconut.SecretKeyShare{ .index = 1, .x = x, .ys = &ys };
-    const partial = try coconut.signPartial(&share, h, &attrs);
+    const partial = try coconut.signPartial(&share, p, &attrs);
 
     std.debug.print("partial.s={x}\n", .{bls.g1.toBytesCompressed(partial.s)});
 }
