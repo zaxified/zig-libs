@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — BEHAVIOURAL: `replay.SvGuard` with `smp_rate` set refuses a first `smpCnt` of `smp_rate` or more
+  (`reject_sample_out_of_window`); it took it as the reference, and a later in-range frame overflowed the window
+  subtraction (a panic in safe builds; reachable by a publisher configured with another rate). No-panic sweep.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `ber.read` and `ber.writeHeader` run on the new `asn1ber` module (`.der` policy); every input keeps its verdict and error (`Truncated` for fewer than two octets first, `UnsupportedTag`, `InvalidLength` for indefinite / non-minimal / too wide, `Truncated` for an overrun). New dependency `asn1ber`.
 - **2026-12-04** — **Fixed:** `ber.lengthSize` / `ber.encodedSize` answered five length octets for every n over 0xffffff, and on 64-bit `ber.writeHeader` then wrote a four-octet length truncated from an n of 4 GiB or more. They now follow X.690 §8.1.3.5 (`0x85` + five octets for 2^32, up to `0x88` + eight); `writeHeader` writes the full length or returns `BufferTooSmall`, never a truncated one.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time):** the private byte-slice comparison (a size switch over `timing_safe.eql` with an xor-loop fallback; `goose.constantTimeEql` keeps its signature) is replaced by a length check and `std.crypto.timing_safe.compare(u8, a, b, .big) == .eq` (duplicate-code pass); same verdicts.
