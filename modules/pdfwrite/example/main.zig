@@ -17,7 +17,7 @@
 //! caps and joins, and links to a page and to names; `png` adds a page with the PNG files that follow,
 //! each in a 100 point square of a grid, for the pixel claims of `tools/png_check.py`; `patterns` adds a page of
 //! tiling patterns: a checker, cells with gaps, a turned one, one holding an image, one a gradient, one an opacity,
-//! for the pixel claims of `tools/verapdf_check.py`; `annots` adds a page of text notes, highlight, underline and
+//! for the pixel claims of `tools/verapdf_check.py`; `annots` adds a page of text notes, a free-text box, line, square, circle, highlight, underline and
 //! strike-out, each with its appearance; `sweep` adds a page of three sweep gradients, for the pixel claims of
 //! `tools/check.py`). A profile of `-` means none; a level with a 2 after it (`b2`, `u2`, `a2`)
 //! makes PDF/A-2 and leaves out the attachment, which part 2 refuses. `tools/verapdf_check.py` asks veraPDF.
@@ -330,6 +330,25 @@ fn annotsPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void {
     try close(&page, on);
     try open(&page, on, .annot, .{ .alt = "A remark" });
     try page.note(.{ .x = 300, .y = 90 }, .comment, .{ .contents = "A text note with 😀 and Žluť", .author = "Ann" });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "A free-text box" });
+    try page.freeText(.{ .x = 300, .y = 130, .w = 230, .h = 70 }, "Free text: Příliš žluťoučký kůň\nthe second line of the box", .{
+        .font = font,
+        .size = 12,
+        .color = .{ .b = 160 },
+        .border = .{ .b = 200 },
+        .border_width = 1.5,
+        .fill = .{ .r = 255, .g = 250, .b = 205 },
+    }, .{ .author = "Ann" });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "A square" });
+    try page.annotSquare(.{ .x = 300, .y = 230, .w = 100, .h = 50 }, .{ .width = 2, .color = .{ .g = 130 }, .fill = .{ .r = 210, .g = 240, .b = 210 } }, .{ .contents = "A square" });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "A circle" });
+    try page.annotCircle(.{ .x = 420, .y = 230, .w = 110, .h = 50 }, .{ .width = 1.5, .color = .{ .b = 200 }, .dash = .{ 4, 2 } }, .{ .contents = "A circle" });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "A line" });
+    try page.annotLine(.{ .x = 300, .y = 320 }, .{ .x = 530, .y = 300 }, .{ .width = 2 }, .{ .contents = "A line" });
     try close(&page, on);
     try close(&page, on); // the Sect
     try page.end();

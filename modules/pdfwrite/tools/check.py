@@ -70,9 +70,18 @@ with tempfile.TemporaryDirectory() as tmp:
     objs = json.loads(out)["qpdf"][1] if code == 0 else {}
     annots = [v["value"] for v in objs.values() if isinstance(v.get("value"), dict) and v["value"].get("/Type") == "/Annot" and v["value"]["/Subtype"] != "/Link"]
     kinds = sorted(a["/Subtype"] for a in annots)
-    claim("qpdf: the file has a highlight, a note, a strike-out and an underline", kinds == ["/Highlight", "/StrikeOut", "/Text", "/Underline"], kinds)
+    claim("qpdf: the file has a highlight, a note, a strike-out, an underline, a free text, a line, a square and a circle",
+          kinds == ["/Circle", "/FreeText", "/Highlight", "/Line", "/Square", "/StrikeOut", "/Text", "/Underline"], kinds)
     claim("each has an appearance stream (/AP /N), the print flag and a rectangle",
-          all("/N" in a.get("/AP", {}) and a.get("/F", 0) & 4 for a in annots) and len(annots) == 4, annots)
+          all("/N" in a.get("/AP", {}) and a.get("/F", 0) & 4 for a in annots) and len(annots) == 8, annots)
+    ft = [a for a in annots if a["/Subtype"] == "/FreeText"]
+    acro = [v["value"]["/AcroForm"] for v in objs.values() if isinstance(v.get("value"), dict) and "/AcroForm" in v["value"]]
+    dr_fonts = acro[0].get("/DR", {}).get("/Font", {}) if acro else {}
+    claim("the free text has its text in UTF-16 as /Contents and a /DA that names a font of the AcroForm's /DR",
+          len(ft) == 1 and ft[0]["/Contents"].startswith("u:Free text: Příliš žluťoučký kůň") and re.match(r"/F\d+ 12 Tf ", ft[0]["/DA"])
+          and "/" + ft[0]["/DA"].split()[0][1:] in dr_fonts and acro[0].get("/Fields") == [], (ft, acro))
+    ln = [a for a in annots if a["/Subtype"] == "/Line"]
+    claim("the line has its end points", len(ln) == 1 and len(ln[0]["/L"]) == 4, ln)
     hl = [a for a in annots if a["/Subtype"] == "/Highlight"]
     claim("the highlight has one quadrilateral per line (8 numbers each), its comment in UTF-16 is read as text",
           len(hl) == 1 and len(hl[0]["/QuadPoints"]) == 16 and hl[0]["/Contents"] == "u:Příliš žluťoučký kůň" and hl[0]["/T"] == "u:Ann", hl)
@@ -89,6 +98,16 @@ with tempfile.TemporaryDirectory() as tmp:
           any(at(x, 96)[2] < 60 and at(x, 96)[0] > 200 for x in range(50, 200)), at(60, 96))
     claim("poppler draws the underline's appearance (green)", any(at(x, y)[1] - at(x, y)[0] > 60 for x in range(50, 200) for y in (162, 163)), at(60, 162))
     claim("poppler leaves the paper white elsewhere", at(450, 600) == (255, 255, 255), at(450, 600))
+    near = lambda a, b, d=30: all(abs(i - j) <= d for i, j in zip(a, b))
+    # the free text: the cornsilk fill in a corner no text reaches, a blue frame, dark blue text pixels inside; the square's
+    # green fill, the circle's blue dashed outline on its left edge, the red line through its middle
+    claim("poppler draws the free text's background", near(at(520, 195), (255, 250, 205), 8), at(520, 195))
+    claim("poppler draws the free text's frame", any(near(at(x, 165), (0, 0, 200), 70) for x in (300, 301, 302)), [at(x, 165) for x in (300, 301, 302)])
+    claim("poppler draws the free text's text", any(at(x, y)[0] < 120 and at(x, y)[2] > 100 for x in range(305, 420) for y in range(136, 150)), at(310, 142))
+    claim("poppler draws the square's fill", near(at(350, 255), (210, 240, 210), 8), at(350, 255))
+    claim("poppler draws the circle: outline on its left edge, nothing in the corner of its box",
+          any(near(at(x, 255), (0, 0, 200), 90) for x in (420, 421, 422)) and at(423, 233) == (255, 255, 255), (at(421, 255), at(423, 233)))
+    claim("poppler draws the line (red at its middle)", any(near(at(415, y), (220, 0, 0), 90) for y in range(307, 314)), [at(415, y) for y in range(305, 316)])
 
     # sweep gradients (the example's `sweep` page, the third page): poppler's pixels at known angles about
     # a centre, against the stops' blends (ISO 32000-1 8.7.4.5.2 and the function of the module's SPEC)

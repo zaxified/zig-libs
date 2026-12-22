@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial, radial and sweep gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-2 and -3 (levels B, U, A; attached files under -3), annotations (links, text notes, highlight, underline, strike-out; each with an appearance), opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial, radial and sweep gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-2 and -3 (levels B, U, A; attached files under -3), annotations (links, text notes, free-text boxes, highlight, underline, strike-out, line, square, circle; each with an appearance), opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -295,6 +295,33 @@ pub const AnnotSpec = struct {
     /// The colour of the note's icon or of the markup; null: yellow for a note
     /// and a highlight, green for an underline, red for a strike-out.
     color: ?Color = null,
+};
+
+/// What a free-text box (`Page.freeText`) looks like.
+pub const FreeTextStyle = struct {
+    /// The font and the em of the text, in points; the size is above 0.
+    font: FontId,
+    size: f64,
+    color: Color = .black,
+    /// The colour of the frame; null draws none.
+    border: ?Color = null,
+    /// The thickness of the frame, in points: above 0 and under half the
+    /// shorter side of the box.
+    border_width: f64 = 1,
+    /// The background of the box; null leaves it clear.
+    fill: ?Color = null,
+};
+
+/// The look of a line, square or circle annotation.
+pub const ShapeStyle = struct {
+    /// The colour of the outline (`/C`).
+    color: Color = .{ .r = 220 },
+    /// The thickness of the outline, above 0 (`BadAnnotation` otherwise).
+    width: f64 = 1,
+    /// Lengths of a dash and the gap behind it (`/BS /D`).
+    dash: ?[2]f64 = null,
+    /// The inside of a square or circle (`/IC`); a line has none.
+    fill: ?Color = null,
 };
 
 /// The side of a text note's icon, in points.
@@ -634,6 +661,9 @@ pub const Document = struct {
     open_tags: std.ArrayList(u32) = .empty,
     parents: std.ArrayList(ParentEntry) = .empty,
     next_key: u32 = 0,
+    /// A free-text annotation names a font in its `/DA`: the catalog then has
+    /// an `/AcroForm` whose `/DR` holds the fonts.
+    has_free_text: bool = false,
 
     /// Starts the document. `out` and the strings of `opts` must outlive it.
     /// A call refused for what it was given (any error but `OutOfMemory` and
@@ -730,6 +760,20 @@ pub const Document = struct {
     /// The font as read: its metrics, and whether it has a character.
     pub fn fontInfo(d: *const Document, id: FontId) *const fontsubset.Font {
         return &d.fonts.items[@backingInt(id)].font;
+    }
+
+    /// The codes of the characters left in `it`, four hex digits each, and the
+    /// subset's record of the glyphs and what they stand for.
+    fn writeGlyphs(d: *Document, f: *Font, w: *Writer, it: *std.unicode.Utf8Iterator) Error!void {
+        while (it.nextCodepoint()) |cp| {
+            const gid = f.font.glyph(cp) orelse 0;
+            try f.chars.ensureUnusedCapacity(d.gpa, 1);
+            const id = try f.used.add(d.gpa, gid);
+            // two characters can share a glyph (a space and a no-break
+            // space): copied text gets the one met first
+            if (id == f.chars.items.len) f.chars.appendAssumeCapacity(cp);
+            try w.print("{x:0>4}", .{id});
+        }
     }
 
     /// How wide the text will be, in points.
@@ -1225,6 +1269,12 @@ pub const Document = struct {
                 try w.writeAll(" /Lang ");
                 try writeString(w, d.opts.language);
             }
+            if (d.has_free_text) {
+                // the fonts a free text's `/DA` may name (ISO 32000-2 12.5.6.6)
+                try w.writeAll(" /AcroForm << /Fields [] /DR << /Font <<");
+                for (font_ids, 0..) |id, i| if (id != 0) try w.print(" /F{d} {d} 0 R", .{ i, id });
+                try w.writeAll(" >> >> >>");
+            }
             if (d.opts.title.len > 0) try w.writeAll(" /ViewerPreferences << /DisplayDocTitle true >>");
             try w.writeAll(" >>");
             try d.end(id_catalog);
@@ -1672,15 +1722,7 @@ pub const Page = struct {
             try writeNumbers(w, &.{ x, p.size.h - y });
             try w.writeAll("Td <");
         }
-        while (it.nextCodepoint()) |cp| {
-            const gid = f.font.glyph(cp) orelse 0;
-            try f.chars.ensureUnusedCapacity(d.gpa, 1);
-            const id = try f.used.add(d.gpa, gid);
-            // two characters can share a glyph (a space and a no-break
-            // space): copied text gets the one met first
-            if (id == f.chars.items.len) f.chars.appendAssumeCapacity(cp);
-            try w.print("{x:0>4}", .{id});
-        }
+        try d.writeGlyphs(f, w, &it);
         try w.writeAll("> Tj ET\n");
         try p.endContent(marked);
     }
@@ -2176,6 +2218,235 @@ pub const Page = struct {
         }, spec);
     }
 
+    /// A box of text (`/FreeText`, ISO 32000-1 12.5.6.6) on the rectangle `r`:
+    /// `words` (UTF-8; `\n` ends a line, a `\r` before it is dropped) is its
+    /// `/Contents` and is drawn left aligned from the top of the box in the
+    /// font of `style`, which the document embeds (only the glyphs used). Lines
+    /// are the caller's: none is wrapped, and what does not fit is cut off at
+    /// the frame. The appearance stream (`/AP /N`) draws the background, the
+    /// frame and the text with the document's font object (the shared
+    /// resources of the page, written by `Document.finish`); `/DA` names that
+    /// font, so `finish` adds an `/AcroForm` without fields whose `/DR` holds
+    /// the fonts (ISO 32000-2 12.5.6.6 finds a `/DA` font there).
+    /// `BadAnnotation` for no text, a size or a rectangle that is not above 0,
+    /// a font that is not the document's, a frame that is not above 0 or is
+    /// thicker than half the shorter side; `UnmappedText` as `Page.text` has it.
+    /// `spec.contents` and `spec.color` are not used; the rest, the flags and
+    /// the tagging are as for `note`.
+    pub fn freeText(p: *Page, r: Rect, words: []const u8, style: FreeTextStyle, spec: AnnotSpec) Error!void {
+        try checkRect(r);
+        try checkNumbers(&.{ style.size, style.border_width });
+        if (!(r.w > 0 and r.h > 0) or !(style.size > 0) or words.len == 0) return error.BadAnnotation;
+        const d = p.doc;
+        if (@backingInt(style.font) >= d.fonts.items.len) return error.BadAnnotation;
+        const bw: f64 = if (style.border != null) style.border_width else 0;
+        if (style.border != null and !(bw > 0 and bw * 2 < @min(r.w, r.h))) return error.BadAnnotation;
+        // everything that can be refused is refused before a glyph is recorded
+        try p.annotPreflight(spec);
+        if (!std.unicode.utf8ValidateSlice(words)) return error.InvalidUtf8;
+        const f = &d.fonts.items[@backingInt(style.font)];
+        if (d.unicodeText()) {
+            var chk = (try std.unicode.Utf8View.init(words)).iterator();
+            while (chk.nextCodepoint()) |cp| {
+                if (cp == '\n' or cp == '\r') continue;
+                if ((f.font.glyph(cp) orelse 0) == 0 or !unicodeAllowed(cp)) return error.UnmappedText;
+            }
+        }
+        const upem: f64 = @floatFromInt(f.font.units_per_em);
+        const ascent = @as(f64, @floatFromInt(f.font.ascent)) * style.size / upem;
+        var lead = @as(f64, @floatFromInt(@as(i32, f.font.ascent) - f.font.descent + f.font.line_gap)) * style.size / upem;
+        if (!(lead > 0)) lead = style.size * 1.2;
+        const x = r.x;
+        const y = p.size.h - r.y - r.h;
+        const pad = 2 + bw;
+
+        var ap: Writer.Allocating = .init(d.gpa);
+        defer ap.deinit();
+        const w = &ap.writer;
+        try w.writeAll("q\n");
+        if (style.fill) |c| {
+            try writeColor(w, c, false);
+            try w.writeByte(' ');
+            try writeNumbers(w, &.{ x, y, r.w, r.h });
+            try w.writeAll("re f\n");
+        }
+        if (style.border) |c| {
+            try writeColor(w, c, true);
+            try w.writeByte(' ');
+            try writeNumbers(w, &.{bw});
+            try w.writeAll("w ");
+            try writeNumbers(w, &.{ x + bw / 2, y + bw / 2, r.w - bw, r.h - bw });
+            try w.writeAll("re S\n");
+        }
+        try writeNumbers(w, &.{ x + bw, y + bw, r.w - 2 * bw, r.h - 2 * bw });
+        try w.writeAll("re W n\n");
+        try writeColor(w, style.color, false);
+        try w.print(" BT /F{d} ", .{@backingInt(style.font)});
+        try writeNumbers(w, &.{style.size});
+        try w.writeAll("Tf ");
+        try writeNumbers(w, &.{ x + pad, y + r.h - pad - ascent });
+        try w.writeAll("Td\n");
+        var lines = std.mem.splitScalar(u8, words, '\n');
+        var first = true;
+        while (lines.next()) |raw| {
+            if (!first) {
+                try writeNumbers(w, &.{ 0, -lead });
+                try w.writeAll("Td ");
+            }
+            first = false;
+            const row = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+            if (row.len == 0) continue;
+            var it = (try std.unicode.Utf8View.init(row)).iterator();
+            try w.writeByte('<');
+            try d.writeGlyphs(f, w, &it);
+            try w.writeAll("> Tj\n");
+        }
+        try w.writeAll("ET\nQ\n");
+        f.named = true;
+        d.has_free_text = true;
+
+        var extra: Writer.Allocating = .init(d.gpa);
+        defer extra.deinit();
+        const e = &extra.writer;
+        try e.print(" /DA (/F{d} ", .{@backingInt(style.font)});
+        try writeNumbers(e, &.{style.size});
+        try e.writeAll("Tf ");
+        try writeColor(e, style.color, false);
+        try e.print(") /Q 0 /BS << /Type /Border /W ", .{});
+        try writeNumber(e, bw);
+        try e.writeAll(" /S /S >>");
+        var res: [32]u8 = undefined;
+        var s2 = spec;
+        s2.contents = words;
+        return p.addAnnot(.{
+            .subtype = "FreeText",
+            .rect = .{ x, y, x + r.w, y + r.h },
+            .flags = 4,
+            .extra = extra.written(),
+            .ap_content = ap.written(),
+            .ap_resources = std.mem.print(&res, " /Resources {d} 0 R", .{id_resources}) catch unreachable,
+            .color = null,
+        }, s2);
+    }
+
+    /// A rectangle annotation (`/Square`, ISO 32000-1 12.5.6.8) on `r`; the
+    /// outline lies inside it. `BadAnnotation` for a rectangle that is not
+    /// above 0, an outline that is not above 0 or is thicker than half the
+    /// shorter side, a dash that is none. Flags, texts, tagging as for `note`.
+    pub fn annotSquare(p: *Page, r: Rect, style: ShapeStyle, spec: AnnotSpec) Error!void {
+        return p.shape(.square, r, style, spec);
+    }
+
+    /// An ellipse annotation (`/Circle`) inscribed in `r`; as `annotSquare`.
+    pub fn annotCircle(p: *Page, r: Rect, style: ShapeStyle, spec: AnnotSpec) Error!void {
+        return p.shape(.circle, r, style, spec);
+    }
+
+    /// A straight line annotation (`/Line`, ISO 32000-1 12.5.6.7) between two
+    /// points, with plain ends and no caption; `style.fill` is not used.
+    /// `BadAnnotation` for two points that are one or an outline that is not
+    /// above 0. Flags, texts, tagging as for `note`.
+    pub fn annotLine(p: *Page, from: Point, to: Point, style: ShapeStyle, spec: AnnotSpec) Error!void {
+        try checkNumbers(&.{ from.x, from.y, to.x, to.y });
+        try checkShapeStyle(style);
+        if (from.x == to.x and from.y == to.y) return error.BadAnnotation;
+        const h = p.size.h;
+        const x1 = from.x;
+        const y1 = h - from.y;
+        const x2 = to.x;
+        const y2 = h - to.y;
+        const pad = style.width;
+        var ap: Writer.Allocating = .init(p.doc.gpa);
+        defer ap.deinit();
+        const w = &ap.writer;
+        try writeShapeStart(w, style);
+        try writeNumbers(w, &.{ x1, y1 });
+        try w.writeAll("m ");
+        try writeNumbers(w, &.{ x2, y2 });
+        try w.writeAll("l S\n");
+        var extra: Writer.Allocating = .init(p.doc.gpa);
+        defer extra.deinit();
+        try extra.writer.writeAll(" /L [");
+        try writeNumbers(&extra.writer, &.{ x1, y1, x2, y2 });
+        try extra.writer.writeAll("] /LE [/None /None]");
+        try writeBorderStyle(&extra.writer, style);
+        return p.addAnnot(.{
+            .subtype = "Line",
+            .rect = .{ @min(x1, x2) - pad, @min(y1, y2) - pad, @max(x1, x2) + pad, @max(y1, y2) + pad },
+            .flags = 4,
+            .extra = extra.written(),
+            .ap_content = ap.written(),
+            .ap_resources = "",
+            .color = style.color,
+        }, spec);
+    }
+
+    fn shape(p: *Page, kind: enum { square, circle }, r: Rect, style: ShapeStyle, spec: AnnotSpec) Error!void {
+        try checkRect(r);
+        try checkShapeStyle(style);
+        if (!(r.w > 0 and r.h > 0) or !(style.width * 2 < @min(r.w, r.h))) return error.BadAnnotation;
+        const hw = style.width / 2;
+        const x = r.x + hw;
+        const y = p.size.h - r.y - r.h + hw;
+        const w2 = r.w - style.width;
+        const h2 = r.h - style.width;
+        var ap: Writer.Allocating = .init(p.doc.gpa);
+        defer ap.deinit();
+        const w = &ap.writer;
+        try writeShapeStart(w, style);
+        if (kind == .square) {
+            try writeNumbers(w, &.{ x, y, w2, h2 });
+            try w.writeAll("re ");
+        } else {
+            // four Beziers, k the control distance of a quarter circle
+            const k = 0.5522847498;
+            const cx = x + w2 / 2;
+            const cy = y + h2 / 2;
+            const rx = w2 / 2;
+            const ry = h2 / 2;
+            try writeNumbers(w, &.{ cx + rx, cy });
+            try w.writeAll("m ");
+            const q = [_][2]f64{ .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 }, .{ 0, -1 }, .{ 1, 0 } };
+            for (q[0..4], q[1..5]) |a, b| {
+                try writeNumbers(w, &.{
+                    cx + rx * (a[0] + k * b[0]), cy + ry * (a[1] + k * b[1]),
+                    cx + rx * (b[0] + k * a[0]), cy + ry * (b[1] + k * a[1]),
+                    cx + rx * b[0],              cy + ry * b[1],
+                });
+                try w.writeAll("c ");
+            }
+            try w.writeAll("h ");
+        }
+        try w.writeAll(if (style.fill != null) "B\n" else "S\n");
+        var extra: Writer.Allocating = .init(p.doc.gpa);
+        defer extra.deinit();
+        const e = &extra.writer;
+        try writeBorderStyle(e, style);
+        if (style.fill) |c| {
+            try e.writeAll(" /IC [");
+            try writeNumbers(e, &.{ @as(f64, @floatFromInt(c.r)) / 255, @as(f64, @floatFromInt(c.g)) / 255, @as(f64, @floatFromInt(c.b)) / 255 });
+            try e.writeByte(']');
+        }
+        return p.addAnnot(.{
+            .subtype = if (kind == .square) "Square" else "Circle",
+            .rect = .{ r.x, p.size.h - r.y - r.h, r.x + r.w, p.size.h - r.y },
+            .flags = 4,
+            .extra = extra.written(),
+            .ap_content = ap.written(),
+            .ap_resources = "",
+            .color = style.color,
+        }, spec);
+    }
+
+    /// What `addAnnot` refuses for the spec, asked first by a call that
+    /// records glyphs before it gets there.
+    fn annotPreflight(p: *Page, spec: AnnotSpec) Error!void {
+        if (p.tile != null) return error.BadPattern;
+        if (!std.unicode.utf8ValidateSlice(spec.author)) return error.InvalidUtf8;
+        if (spec.modified) |m| if (!m.valid()) return error.BadNumber;
+        if (p.doc.opts.tagged and p.doc.openRole(.annot) == null) return error.Untagged;
+    }
+
     const AnnotParts = struct {
         subtype: []const u8,
         /// Lower left and upper right, in PDF's coordinates.
@@ -2186,7 +2457,8 @@ pub const Page = struct {
         ap_content: []const u8,
         /// ` /Resources << … >>` or nothing.
         ap_resources: []const u8,
-        color: Color,
+        /// `/C`; null writes none.
+        color: ?Color,
     };
 
     /// Writes an annotation that is not a link: its appearance stream, then
@@ -2219,9 +2491,12 @@ pub const Page = struct {
         const w = d.begin();
         try w.print("<< /Type /Annot /Subtype /{s} /F {d} /Rect [", .{ a.subtype, a.flags });
         try writeNumbers(w, &a.rect);
-        try w.writeAll("] /C [");
-        try writeNumbers(w, &.{ @as(f64, @floatFromInt(a.color.r)) / 255, @as(f64, @floatFromInt(a.color.g)) / 255, @as(f64, @floatFromInt(a.color.b)) / 255 });
         try w.writeByte(']');
+        if (a.color) |c| {
+            try w.writeAll(" /C [");
+            try writeNumbers(w, &.{ @as(f64, @floatFromInt(c.r)) / 255, @as(f64, @floatFromInt(c.g)) / 255, @as(f64, @floatFromInt(c.b)) / 255 });
+            try w.writeByte(']');
+        }
         if (contents.len > 0) {
             try w.writeAll(" /Contents ");
             try writeString(w, contents);
@@ -3407,6 +3682,43 @@ fn writeNumbers(w: *Writer, values: []const f64) Error!void {
     }
 }
 
+fn checkShapeStyle(s: ShapeStyle) Error!void {
+    try checkNumbers(&.{s.width});
+    if (!(s.width > 0)) return error.BadAnnotation;
+    const dash = s.dash orelse return;
+    try checkNumbers(&dash);
+    if (dash[0] < 0 or dash[1] < 0 or dash[0] + dash[1] < 0.001) return error.BadAnnotation;
+}
+
+/// The colours, the thickness and the dash of a shape's appearance stream.
+fn writeShapeStart(w: *Writer, s: ShapeStyle) Error!void {
+    if (s.fill) |c| {
+        try writeColor(w, c, false);
+        try w.writeByte(' ');
+    }
+    try writeColor(w, s.color, true);
+    try w.writeByte(' ');
+    try writeNumbers(w, &.{s.width});
+    try w.writeAll("w ");
+    if (s.dash) |dash| {
+        try w.writeByte('[');
+        try writeNumbers(w, &dash);
+        try w.writeAll("] 0 d ");
+    }
+}
+
+/// ` /BS << … >>`: solid, or dashed with the pattern.
+fn writeBorderStyle(w: *Writer, s: ShapeStyle) Error!void {
+    try w.writeAll(" /BS << /Type /Border /W ");
+    try writeNumber(w, s.width);
+    if (s.dash) |dash| {
+        try w.writeAll(" /S /D /D [");
+        try writeNumbers(w, &dash);
+        try w.writeByte(']');
+    } else try w.writeAll(" /S /S");
+    try w.writeAll(" >>");
+}
+
 fn writeColor(w: *Writer, c: Color, stroke: bool) Error!void {
     const part = struct {
         fn of(v: u8) f64 {
@@ -3495,6 +3807,7 @@ test {
     _ = @import("tests.zig");
     _ = @import("pdfa_tests.zig");
     _ = @import("annot_tests.zig");
+    _ = @import("freetext_tests.zig");
     _ = @import("graphics_tests.zig");
     _ = @import("tagged_tests.zig");
     _ = @import("features_tests.zig");
