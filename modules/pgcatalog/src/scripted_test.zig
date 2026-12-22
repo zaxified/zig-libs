@@ -336,6 +336,30 @@ test "describe: the table's privileges the other way round" {
     try testing.expectEqual(root.TablePrivileges{ .select = false, .insert = true, .update = true, .delete = false, .select_xmin = true }, t.privileges);
 }
 
+test "describe: xmin of a view is never readable, even where the server says true (PostgreSQL 13); a materialized view keeps it" {
+    const script = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        break :blk trust_ok ++
+            result(10, &.{&.{ "7", "public", "v", "v", null, "t", "f", "f", "f", "t" }}) ++
+            result(19, &.{}) ++ result(2, &.{}) ++ result(13, &.{}) ++
+            result(10, &.{&.{ "8", "public", "mv", "m", null, "t", "f", "f", "f", "t" }}) ++
+            result(19, &.{}) ++ result(2, &.{}) ++ result(13, &.{});
+    };
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const v = try root.describe(c, arena.allocator(), .{ .name = "v" });
+    try testing.expectEqual(root.RelKind.view, v.kind);
+    try testing.expect(v.privileges.select and !v.privileges.select_xmin);
+    const mv = try root.describe(c, arena.allocator(), .{ .name = "mv" });
+    try testing.expectEqual(root.RelKind.materialized_view, mv.kind);
+    try testing.expect(mv.privileges.select_xmin);
+}
+
 test "describe: a name that resolves to nothing is NoSuchTable, after one query" {
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(10, &.{})) };
     defer p.deinit();

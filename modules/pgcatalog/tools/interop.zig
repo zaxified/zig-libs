@@ -40,6 +40,10 @@
 //!   - `podman` (rootless) and the pinned image (the digest of
 //!     `modules/pg/tools/interop.zig`; pulled if missing).
 //!
+//! `PGCATALOG_IMAGE=13 zig build interop-pgcatalog` runs the same checks against
+//! another server (a bare tag, or a full image reference), to test the release
+//! claim of PostgreSQL 13 and later.
+//!
 //! PostgreSQL is a black box here (PostgreSQL License): not distributed with
 //! the module.
 
@@ -48,7 +52,16 @@ const pg = @import("pg");
 const pgcatalog = @import("pgcatalog");
 const net = std.Io.net;
 
-const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
+const pinned_image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
+
+/// The image the oracle runs against: `PGCATALOG_IMAGE` when set (a bare tag such as
+/// `13` or `17` means `docker.io/library/postgres:<tag>`; anything with a `/`
+/// is a full reference), else the pinned one.
+fn imageFor(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    const v = env.get("PGCATALOG_IMAGE") orelse return gpa.dupe(u8, pinned_image);
+    if (std.mem.findScalar(u8, v, '/') != null) return gpa.dupe(u8, v);
+    return std.mem.concat(gpa, u8, &.{ "docker.io/library/postgres:", v });
+}
 
 const setup_sql = [_][]const u8{
     "CREATE SCHEMA sales",
@@ -188,7 +201,6 @@ const setup_sql = [_][]const u8{
     "GRANT SELECT ON sales.open_invoice TO teller",
     "GRANT SELECT (id, xmin) ON customer TO teller",
     "GRANT DELETE ON customer TO teller",
-    "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'",
     "CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'",
     "CREATE DATABASE lc TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8'",
 };
@@ -228,18 +240,24 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     gpa.free(podman_version);
+    const image = try imageFor(gpa, env);
+    defer gpa.free(image);
+    std.debug.print("interop-pgcatalog: image {s}\n", .{image});
     if (run(gpa, io, env, &.{ "podman", "image", "exists", image })) |o| gpa.free(o) else |_| {
         std.debug.print("interop-pgcatalog: pulling {s}\n", .{image});
         gpa.free(try run(gpa, io, env, &.{ "podman", "pull", "-q", image }));
     }
 
     std.debug.print("interop-pgcatalog: step server\n", .{});
-    var server = try Server.start(gpa, io, env);
+    var server = try Server.start(gpa, io, env, image);
     defer server.stop(gpa, io, env);
 
     const c = try connect(gpa, io, server.port, "postgres");
     defer c.close();
     for (setup_sql) |sql| try exec(c, sql);
+    // a database with its own ICU provider exists from PostgreSQL 15 (LOCALE_PROVIDER, ICU_LOCALE); 13 and 14 only have libc
+    const has_icu_db = serverNum(c) >= 150000;
+    if (has_icu_db) try exec(c, "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'");
     // a superuser may create in `information_schema`; its enums are system ones and must not be listed
     _ = c.exec("CREATE TYPE information_schema.hidden AS ENUM ('h')", .{}) catch {};
     // fails on the duplicates and leaves an INVALID index behind
@@ -256,13 +274,13 @@ pub fn main(init: std.process.Init) !u8 {
     try namesStep(c, arena);
     try referencedStep(c, arena);
     try enumsStep(c, arena);
-    try viewStep(c, arena);
+    try viewStep(c, arena, serverNum(c));
     try indexesStep(c, arena);
     std.debug.print("interop-pgcatalog: step list\n", .{});
     try listStep(c, arena);
     try privilegeStep(c, arena);
     std.debug.print("interop-pgcatalog: step text rules\n", .{});
-    try textStep(gpa, io, server.port, c, arena);
+    try textStep(gpa, io, server.port, c, arena, has_icu_db);
 
     if (failures != 0) {
         std.debug.print("interop-pgcatalog: {d} failure(s)\n", .{failures});
@@ -582,18 +600,21 @@ fn enumsStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     check((try pgcatalog.listEnums(c, arena, "pg_catalog")).len == 0, "no system enums", .{});
 }
 
-fn viewStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+fn viewStep(c: *pg.conn.Conn, arena: std.mem.Allocator, server_num: u32) !void {
+    // The server's own text: through PostgreSQL 15 pretty-printing qualifies the columns of a
+    // single-table view (`invoice.year`), from 16 it does not (observed on 13, 14, 15 and 17, 19).
+    const q = server_num < 160000;
     // `CREATE VIEW sales.open_invoice AS SELECT year, no FROM sales.invoice`
-    expectStr("view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .parse("sales.open_invoice"))), "SELECT year, no FROM sales.invoice;");
+    expectStr("view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .parse("sales.open_invoice"))), if (q) "SELECT invoice.year, invoice.no FROM sales.invoice;" else "SELECT year, no FROM sales.invoice;");
     // a materialized view, by an unqualified name on the search_path
-    expectStr("matview definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .parse("mv"))), "SELECT id FROM customer;");
+    expectStr("matview definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .parse("mv"))), if (q) "SELECT customer.id FROM customer;" else "SELECT id FROM customer;");
     // a name that needs quoting; the server drops the qualifier of the only table in the FROM
-    expectStr("quoted view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .{ .schema = "Odd Schema", .name = "Odd View" })), "SELECT x FROM \"Odd Schema\".\"Odd Tab\";");
+    expectStr("quoted view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .{ .schema = "Odd Schema", .name = "Odd View" })), if (q) "SELECT \"Odd Tab\".x FROM \"Odd Schema\".\"Odd Tab\";" else "SELECT x FROM \"Odd Schema\".\"Odd Tab\";");
     // pretty-printed: no parenthesis around each comparison (`WHERE ((year > 2000) AND (no < 5))` unpretty)
     const big = try pgcatalog.viewDefinition(c, arena, .parse("sales.big_invoice"));
     check(std.mem.indexOf(u8, big, "((") == null and std.mem.indexOf(u8, big, "WHERE") != null, "big_invoice definition {s}", .{big});
     // an unqualified name that needs quoting, found on the search_path
-    expectStr("mixed-case view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .{ .name = "Mixed View" })), "SELECT \"Odd Col\" FROM \"Mixed Case\";");
+    expectStr("mixed-case view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .{ .name = "Mixed View" })), if (q) "SELECT \"Mixed Case\".\"Odd Col\" FROM \"Mixed Case\";" else "SELECT \"Odd Col\" FROM \"Mixed Case\";");
     // a table, a type, nothing, an empty part: no view of that name
     for ([_]pgcatalog.Name{ .parse("customer"), .parse("sales.invoice"), .parse("mood"), .parse("no_such_view"), .{ .name = "" }, .parse("sales.") }) |n| {
         if (pgcatalog.viewDefinition(c, arena, n)) |_| check(false, "viewDefinition({s}) resolved", .{n.name}) else |e| check(e == error.NoSuchTable, "viewDefinition({s}): {t}", .{ n.name, e });
@@ -818,7 +839,7 @@ fn expectColumn(comptime what: []const u8, col: pgcatalog.Column, want: pgcatalo
     check(std.meta.eql(col.privileges, want), what ++ ".{s}: {any}, want {any}", .{ col.name, col.privileges, want });
 }
 
-fn textStep(gpa: std.mem.Allocator, io: std.Io, port: u16, c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+fn textStep(gpa: std.mem.Allocator, io: std.Io, port: u16, c: *pg.conn.Conn, arena: std.mem.Allocator, has_icu_db: bool) !void {
     // the image's default database: libc, en_US.utf8
     const libc = try pgcatalog.textRules(c, arena);
     expectStr("encoding", libc.encoding, "UTF8");
@@ -860,6 +881,7 @@ fn textStep(gpa: std.mem.Allocator, io: std.Io, port: u16, c: *pg.conn.Conn, are
     expectStr("lc collate", lcr.collate, "C");
     expectStr("lc ctype", lcr.ctype, "en_US.utf8");
 
+    if (!has_icu_db) return;
     const ic = try connect(gpa, io, port, "icu");
     defer ic.close();
     const icu = try pgcatalog.textRules(ic, arena);
@@ -886,6 +908,14 @@ fn connect(gpa: std.mem.Allocator, io: std.Io, port: u16, dbname: []const u8) !*
     };
 }
 
+/// `server_version_num` of the connection's server (0 when unreadable).
+fn serverNum(c: *pg.conn.Conn) u32 {
+    var rows = c.query("SELECT current_setting('server_version_num')", .{}) catch return 0;
+    defer rows.deinit();
+    const row = (rows.next() catch return 0) orelse return 0;
+    return std.fmt.parseInt(u32, row.get(0) orelse return 0, 10) catch 0;
+}
+
 fn exec(c: *pg.conn.Conn, sql: []const u8) !void {
     _ = c.exec(sql, .{}) catch |e| {
         const msg: []const u8 = if (c.serverError()) |se| se.messageText() else "";
@@ -898,7 +928,7 @@ const Server = struct {
     id: []u8,
     port: u16,
 
-    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Server {
+    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, image: []const u8) !Server {
         const port = try freePort(io);
         var port_arg: [16]u8 = undefined;
         const port_set = try std.mem.print(&port_arg, "port={d}", .{port});
