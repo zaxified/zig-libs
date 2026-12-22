@@ -192,6 +192,9 @@ fn openBody(keys: *const DirKeys, hdr: record.PlaintextHeader, fragment: []const
     if (fragment.len < keys.bulk.overhead()) return error.RecordTooShort;
     const pt_len = fragment.len - keys.bulk.overhead();
     if (out.len < pt_len) return error.BufferTooShort;
+    // The additional data carries the plaintext length in 16 bits: a longer
+    // fragment cannot be authentic (no-panic sweep 2026-12-22; `@intCast`).
+    if (pt_len > std.math.maxInt(u16)) return error.DecryptionFailed;
     var n: [12]u8 = undefined;
     var body = fragment;
     switch (keys.bulk) {
@@ -239,7 +242,7 @@ pub const CidHeader = struct {
     length: u16,
 
     pub fn len(cid_len: usize) usize {
-        return 11 + cid_len + 2;
+        return 11 +| cid_len +| 2;
     }
 };
 
@@ -338,6 +341,9 @@ fn openCidBody(keys: *const DirKeys, hdr: CidHeader, fragment: []const u8, out: 
     if (fragment.len < keys.bulk.overhead() + 1) return error.RecordTooShort;
     const inner_len = fragment.len - keys.bulk.overhead();
     if (out.len < inner_len) return error.BufferTooShort;
+    // `hdr` is a plain struct: its CID must fit the additional-data buffer, and
+    // the inner length the 16-bit field (no-panic sweep 2026-12-22).
+    if (hdr.cid.len > max_cid_len or inner_len > std.math.maxInt(u16)) return error.DecryptionFailed;
     var n: [12]u8 = undefined;
     var body = fragment;
     switch (keys.bulk) {

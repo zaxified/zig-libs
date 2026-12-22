@@ -223,6 +223,10 @@ pub const ConfigError = error{
     /// `Config.alpn_protocols` holds an empty name, a name over 255 bytes,
     /// or more than `max_alpn_list_len` bytes once encoded (RFC 7301 §3.1).
     InvalidAlpnProtocols,
+    /// `Config.resumption` or `Config.resumption12` holds a ticket whose
+    /// `ticket_len` exceeds `max_ticket_len` (a hand-built or corrupted
+    /// value): `identity()` would slice past its array.
+    InvalidResumptionTicket,
     /// `Config.srtp_profiles` holds more than `max_srtp_profiles` entries or
     /// the reserved value 0x0000.
     InvalidSrtpProfiles,
@@ -977,6 +981,10 @@ pub const Config = struct {
         }
         if (self.srtp_profiles.len > max_srtp_profiles) return error.InvalidSrtpProfiles;
         if (self.connection_id) |c| if (c.len > max_cid_len) return error.InvalidConnectionId;
+        // A ticket is a plain value with public fields (a caller may load one
+        // from storage): its length must fit the array it indexes.
+        if (self.resumption) |t| if (t.ticket_len > max_ticket_len) return error.InvalidResumptionTicket;
+        if (self.resumption12) |t| if (t.ticket_len > max_ticket_len) return error.InvalidResumptionTicket;
         for (self.srtp_profiles) |p| if (p == 0) return error.InvalidSrtpProfiles;
         switch (self.key_exchange) {
             .psk => {
@@ -4049,7 +4057,7 @@ pub const Connection = struct {
                 n_exts += 1;
             }
             // RFC 8446 §4.2.11.1: the age in milliseconds plus `ticket_age_add`, mod 2^32.
-            const age_s: i64 = @max(0, self.config.now_sec - t.received_at_s);
+            const age_s: i64 = @max(0, self.config.now_sec -| t.received_at_s);
             const age_ms: u32 = @truncate(@as(u64, @intCast(age_s)) *% 1000);
             const identities = [_]messages.PskIdentity{.{ .identity = t.identity(), .obfuscated_ticket_age = age_ms +% t.ticket_age_add }};
             const binders = [_][]const u8{suitehash.zeros(t.suite.hash())};
@@ -4157,7 +4165,7 @@ pub const Connection = struct {
         var piece_buf: [max_send_fragment_inner]u8 = undefined;
         const cap = @min(frag_cap, piece_buf.len - handshake.header_len);
         var cursor: usize = 0;
-        while (fr.next(cap, &piece_buf)) |piece| {
+        while (try fr.next(cap, &piece_buf)) |piece| {
             const rec = switch (kind) {
                 .epoch0_plaintext => try self.writeEpoch0One(piece, out[cursor..]),
                 .epoch2_protected => try self.protectHandshakeOne(piece, out[cursor..]),
@@ -6225,7 +6233,17 @@ fn unprotectDispatch(
     };
 }
 
-fn snMaskDispatch(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) !void {
+fn snMaskDispatch(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) error{ RecordTooShort, Malformed }!void {
+    // Every caller passes a 1..2 byte sequence field and the suite's own key,
+    // so `aead`'s `InvalidLength` cannot happen here; were an invariant to
+    // break it is a refused record, not undefined behaviour.
+    snMaskRaw(suite, keys, sample, seq_bytes) catch |e| switch (e) {
+        error.RecordTooShort => return error.RecordTooShort,
+        else => return error.Malformed,
+    };
+}
+
+fn snMaskRaw(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) aead.RecordProtectionError!void {
     return switch (suite) {
         .aes_128_gcm_sha256, .aes_128_ccm_sha256, .aes_128_ccm_8_sha256 => if (keys.sn_aes == .a128)
             aead.encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, &keys.sn_aes.a128, sample, seq_bytes)
@@ -6457,7 +6475,7 @@ fn cipherSuiteFromU16(v: u16) ?CipherSuite {
 fn frameHandshakeMessage(msg_type: u8, message_seq: u16, body: []const u8, frag_out: []u8) HandshakeError![]const u8 {
     var fragmenter = handshake.Fragmenter.init(msg_type, message_seq, body);
     const max_len = if (frag_out.len > handshake.header_len) frag_out.len - handshake.header_len else 0;
-    return fragmenter.next(max_len, frag_out) orelse return error.BufferTooShort;
+    return (try fragmenter.next(max_len, frag_out)) orelse return error.BufferTooShort;
 }
 
 /// Decodes ONE self-contained (single-fragment) handshake message from

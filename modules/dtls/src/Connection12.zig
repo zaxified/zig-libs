@@ -2053,7 +2053,7 @@ pub const Connection12 = struct {
                 const take = @min(frag_cap, fr.body.len - fr.pos);
                 const dst = o.rest();
                 if (dst.len < record.plaintext_header_len + handshake.header_len + take) return error.BufferTooShort;
-                const frag = fr.next(take, dst[record.plaintext_header_len..]) orelse break;
+                const frag = (try fr.next(take, dst[record.plaintext_header_len..])) orelse break;
                 if (self.send_seq[0] == max_send_seq) return error.SequenceNumberExhausted;
                 _ = try record.encodePlaintext(.{ .content_type = content_handshake, .epoch = 0, .sequence_number = self.send_seq[0], .length = @intCast(frag.len) }, dst);
                 self.send_seq[0] += 1;

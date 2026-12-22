@@ -26,6 +26,11 @@ pub const RecordProtectionError = error{
     DecryptionFailed,
     RecordTooShort,
     BufferTooShort,
+    /// A caller-supplied length no mask can take: a sequence-number field
+    /// longer than the 16-byte mask, or a mask key whose length is not the
+    /// suite's (no-panic sweep 2026-12-22; these were asserts and an
+    /// `unreachable`).
+    InvalidLength,
 };
 
 /// Binds one AEAD type to RFC 9147 §4.2's record-protection operations.
@@ -242,7 +247,7 @@ fn encryptSequenceNumberAesCtxBody(
     seq_bytes: []u8,
 ) RecordProtectionError!void {
     if (ciphertext_sample.len < 16) return error.RecordTooShort;
-    std.debug.assert(seq_bytes.len <= 16);
+    if (seq_bytes.len > 16) return error.InvalidLength;
     var mask: [16]u8 = undefined;
     ctx.encrypt(&mask, ciphertext_sample[0..16]);
     for (seq_bytes, 0..) |*b, i| b.* ^= mask[i];
@@ -254,7 +259,7 @@ fn encryptSequenceNumberAesBody(
     seq_bytes: []u8,
 ) RecordProtectionError!void {
     if (ciphertext_sample.len < 16) return error.RecordTooShort;
-    std.debug.assert(seq_bytes.len <= 16);
+    if (seq_bytes.len > 16) return error.InvalidLength;
     var mask: [16]u8 = undefined;
     const src: *const [16]u8 = ciphertext_sample[0..16];
     // `aesct`, not std's `initEnc`: std's software key expansion indexes its
@@ -272,7 +277,7 @@ fn encryptSequenceNumberAesBody(
             aesct.Aes256.initEncInto(&ctx, sn_key[0..32]);
             ctx.encrypt(&mask, src);
         },
-        else => unreachable, // sn_key length is fixed by the negotiated suite
+        else => return error.InvalidLength,
     }
     for (seq_bytes, 0..) |*b, i| b.* ^= mask[i];
 }
@@ -296,8 +301,7 @@ fn encryptSequenceNumberChaCha20Body(
     seq_bytes: []u8,
 ) RecordProtectionError!void {
     if (ciphertext_sample.len < 16) return error.RecordTooShort;
-    std.debug.assert(sn_key.len == 32);
-    std.debug.assert(seq_bytes.len <= 16);
+    if (sn_key.len != 32 or seq_bytes.len > 16) return error.InvalidLength;
     const counter = std.mem.readInt(u32, ciphertext_sample[0..4], .little);
     const chacha_nonce: [12]u8 = ciphertext_sample[4..16].*;
     var keystream: [16]u8 = @as([16]u8, @splat(0));

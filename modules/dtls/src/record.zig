@@ -139,7 +139,9 @@ pub fn decodeUnified(buf: []const u8, negotiated_cid_len: usize) RecordError!Dec
     var cid: ?[]const u8 = null;
     if (has_cid) {
         if (negotiated_cid_len == 0) return error.UnsupportedCidLength;
-        if (buf.len < i + negotiated_cid_len) return error.BufferTooShort;
+        // `buf.len - i`, not `i + negotiated_cid_len`: a huge caller value
+        // must not overflow the sum (no-panic sweep 2026-12-22).
+        if (buf.len - i < negotiated_cid_len) return error.BufferTooShort;
         cid = buf[i..][0..negotiated_cid_len];
         i += negotiated_cid_len;
     }
@@ -228,7 +230,7 @@ fn recordWireLen(buf: []const u8, cid_len: usize) ?usize {
     }
     if (buf[0] == tls12_cid_content_type) {
         // RFC 9146 §4: `type || version || epoch || seq || cid || length`.
-        if (buf.len < plaintext_header_len + cid_len) return null;
+        if (buf.len < plaintext_header_len or buf.len - plaintext_header_len < cid_len) return null;
         const len = std.mem.readInt(u16, buf[11 + cid_len ..][0..2], .big);
         if (buf.len - plaintext_header_len - cid_len < len) return null;
         return plaintext_header_len + cid_len + len;
