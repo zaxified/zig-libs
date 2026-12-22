@@ -1127,7 +1127,7 @@ pub const Page = struct {
         var it = (try std.unicode.Utf8View.init(s)).iterator();
         if (s.len == 0) return;
         if (d.unicodeText()) while (it.nextCodepoint()) |cp| {
-            if ((f.font.glyph(cp) orelse 0) == 0 or cp == 0 or cp == 0xfffe or cp == 0xffff) return error.UnmappedText;
+            if ((f.font.glyph(cp) orelse 0) == 0 or !unicodeAllowed(cp)) return error.UnmappedText;
         };
         it = (try std.unicode.Utf8View.init(s)).iterator();
         const marked = try p.beginContent();
@@ -1608,6 +1608,12 @@ fn artifactName(k: ArtifactKind) []const u8 {
     };
 }
 
+/// Whether a ToUnicode map may name the character (ISO 19005-3 6.2.11.7.2
+/// forbids U+0000, U+FFFE and U+FFFF there).
+fn unicodeAllowed(cp: u21) bool {
+    return cp != 0 and cp != 0xfffe and cp != 0xffff;
+}
+
 /// Whether `child` may stand in `parent` (null: the `Document`): the
 /// structure of lists and tables (14.8.4.3, 14.8.4.4) is fixed, the rest free.
 fn childAllowed(parent: ?Role, child: Role) bool {
@@ -1887,7 +1893,8 @@ fn checkProfile(p: []const u8) error{BadProfile}!void {
 fn checkPdfA(pa: PdfA, o: *const Options) Error!void {
     try checkProfile(pa.profile);
     if ((pa.conformance == .a or pa.pdfua) and !o.tagged) return error.BadTag;
-    if (pa.pdfua and (o.title.len == 0 or o.language.len == 0)) return error.BadTag;
+    // (a language is needed by every tagged document, which `init` checks)
+    if (pa.pdfua and o.title.len == 0) return error.BadTag;
     if (!std.unicode.utf8ValidateSlice(pa.condition)) return error.InvalidUtf8;
     // the strings of `o` become XML text
     for ([_][]const u8{ o.title, o.author, o.subject, o.creator, o.language, pa.condition }) |s|
@@ -2108,6 +2115,7 @@ pub const test_hooks = if (@import("builtin").is_test) struct {
     pub const fragment = checkFragment;
     pub const profile = checkProfile;
     pub const xmpDate = writeXmpDate;
+    pub const unicodeOk = unicodeAllowed;
 } else struct {};
 
 test {

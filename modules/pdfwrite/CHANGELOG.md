@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — Tagged PDF and PDF/A-3 levels U and A: `Options.tagged` (needs a language) writes `/MarkInfo`,
+- **2026-12-22** — Tagged PDF (screen readers, PDF/UA-1) and PDF/A-3 levels U and A: `Options.tagged` (needs a language) writes `/MarkInfo`,
   a `/StructTreeRoot` with a `Document`, a `/ParentTree`, `/Tabs /S` on the pages and a `/StructParents` key per
   page; `Page.tagOpen(role, Tag)` / `tagClose` open and close structure elements of the standard types (`Sect`,
   `H1`-`H6`, `P`, `L`/`LI`/`Lbl`/`LBody`, `Table`/`TR`/`TH`/`TD`, `Figure`, `Link`, `Span`) with `Alt`, `Lang`

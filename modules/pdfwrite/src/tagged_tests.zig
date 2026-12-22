@@ -246,6 +246,10 @@ test "tagOpen: where each element may stand, and what it needs" {
     try p.tagOpen(.td, .{ .scope = .row });
     try p.tagClose();
     try p.tagClose();
+    try p.tagOpen(.tr, .{});
+    try p.tagOpen(.th, .{ .scope = .column });
+    try p.tagClose();
+    try p.tagClose();
     try p.tagClose();
     // artifacts: not inside one, and no element opens in them
     try testing.expectError(error.BadTag, p.artifactClose());
@@ -263,11 +267,50 @@ test "tagOpen: where each element may stand, and what it needs" {
     var n: usize = 0;
     var id = root + 2;
     while (id < f.offsets.len and std.mem.startsWith(u8, f.object(id), "<< /Type /StructElem")) : (id += 1) n += 1;
-    try testing.expectEqual(@as(usize, 1 + 12 + 1 + 6 + 4), n);
+    try testing.expectEqual(@as(usize, 1 + 12 + 1 + 6 + 4 + 2), n);
     try expectFmt(f, root + 3, "<< /Type /StructElem /S /Sect /P {d} 0 R >>", .{root + 2}); // no kids: no /K
     try testing.expect(std.mem.find(u8, f.object(root + 2 + 22), "/S /TH /P ") != null);
     try testing.expect(std.mem.find(u8, f.object(root + 2 + 22), "/A << /O /Table /Scope /Both >>") != null);
     try testing.expect(std.mem.find(u8, f.object(root + 2 + 23), "/A << /O /Table /Scope /Row >>") != null);
+    try testing.expect(std.mem.find(u8, f.object(root + 2 + 25), "/S /TH /P ") != null);
+    try testing.expect(std.mem.find(u8, f.object(root + 2 + 25), "/A << /O /Table /Scope /Column >>") != null);
+}
+
+test "a font that maps U+0000 and the noncharacters is still refused them" {
+    const gpa = testing.allocator;
+    const bytes = try gpa.dupe(u8, t.fixture);
+    defer gpa.free(bytes);
+    // the fixture's format 12 subtable: groups of (start, end, first glyph) from byte 708;
+    // the first group is the space, the last U+1F600 and U+1F601
+    const groups = 708;
+    const put = struct {
+        fn at(b: []u8, g: usize, start: u32, end: u32) void {
+            const e = b[groups + 12 * g ..][0..8];
+            std.mem.writeInt(u32, e[0..4], start, .big);
+            std.mem.writeInt(u32, e[4..8], end, .big);
+        }
+    }.at;
+    try testing.expectEqual(@as(u32, 32), std.mem.readInt(u32, bytes[groups..][0..4], .big));
+    try testing.expectEqual(@as(u32, 128512), std.mem.readInt(u32, bytes[groups + 12 * 21 ..][0..4], .big));
+    put(bytes, 0, 0, 0);
+    put(bytes, 21, 0xfffe, 0xffff);
+    var out: Out = .init(gpa);
+    defer out.deinit();
+    var d: pdf.Document = try .init(gpa, &out.writer, tagged);
+    defer d.deinit();
+    const style: pdf.TextStyle = .{ .font = try d.addFont(bytes, 0), .size = 12 };
+    for ([_]u21{ 0, 0xfffe, 0xffff }) |cp| try testing.expect(d.fontInfo(style.font).glyph(cp) != null);
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    try p.tagOpen(.p, .{});
+    for ([_][]const u8{ "\x00", "A\x00", "\u{fffe}", "\u{ffff}", "B\u{ffff}" }) |s| try testing.expectError(error.UnmappedText, p.text(style, 1, 1, s));
+    try p.text(style, 1, 20, "AB");
+}
+
+test "what a ToUnicode map may name" {
+    const ok = pdf.test_hooks.unicodeOk;
+    for ([_]u21{ 0, 0xfffe, 0xffff }) |cp| try testing.expect(!ok(cp));
+    for ([_]u21{ 1, 'A', 0xfffd, 0x1_0000, 0x10_ffff }) |cp| try testing.expect(ok(cp));
 }
 
 test "an untagged document has no tagging calls" {
@@ -365,6 +408,7 @@ test "a page given up takes its marked content and links out of the structure" {
     const root = try f.ref(1, "/StructTreeRoot ");
     const b = root + 2;
     const page = try f.ref(2, "/Kids ");
+    try expectFmt(f, b, "<< /Type /StructElem /S /Document /P {d} 0 R /K [{d} 0 R] >>", .{ root, b + 1 }); // the Link stays
     try expectFmt(f, b + 1, "<< /Type /StructElem /S /Link /P {d} 0 R /K [<< /Type /MCR /Pg {d} 0 R /MCID 0 >>] >>", .{ b, page });
     // keys 0 and 1 (the page and its annotation) went with the page; the next page has 2
     try expectFmt(f, root + 1, "<< /Nums [2 [{d} 0 R]] >>", .{b + 1});
@@ -435,6 +479,9 @@ test "what a tagged or PDF/A document is asked for" {
     try testing.expectError(error.BadTag, pdf.Document.init(testing.allocator, &out.writer, .{ .pdfa = ua, .tagged = true, .title = "T" }));
     var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .pdfa = ua, .tagged = true, .language = "en", .title = "T" });
     d.deinit();
+    // the claim of PDF/UA is of a tagged document at any level
+    const ub: pdf.PdfA = .{ .profile = srgb, .conformance = .u, .pdfua = true };
+    try testing.expectError(error.BadTag, pdf.Document.init(testing.allocator, &out.writer, .{ .pdfa = ub, .language = "en", .title = "T" }));
     // level U needs no tagging
     var u: pdf.Document = try .init(testing.allocator, &out.writer, .{ .pdfa = .{ .profile = srgb, .conformance = .u } });
     u.deinit();
@@ -475,6 +522,13 @@ test "the XMP packet says the level, and PDF/UA with its extension schema" {
     try testing.expect(std.mem.find(u8, x[schemas..], "<pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>\n <pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>\n") != null);
     try testing.expect(std.mem.find(u8, x[schemas..], "<pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType><pdfaProperty:category>internal</pdfaProperty:category>") != null);
     try testing.expect(std.mem.find(u8, x[schemas..], "</rdf:li>\n<rdf:li>mine</rdf:li></rdf:Bag></pdfaExtension:schemas>") != null);
+    // the PDF/UA schema stands in the Bag also when the caller has none of its own
+    var o3: Out = .init(testing.allocator);
+    defer o3.deinit();
+    const h = try packetOf(.{ .tagged = true, .language = "en", .title = "T", .pdfa = .{ .profile = srgb, .conformance = .a, .pdfua = true } }, &o3);
+    defer h.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, o3.written(), "<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType=\"Resource\">\n <pdfaSchema:schema>PDF/UA identification schema</pdfaSchema:schema>") != null);
+    try testing.expect(std.mem.find(u8, o3.written(), "</rdf:li>\n</rdf:Bag></pdfaExtension:schemas>") != null);
     // PDF/UA also names the title for the window bar
     try testing.expect(std.mem.find(u8, f.object(1), "/ViewerPreferences << /DisplayDocTitle true >>") != null);
     // and without it nothing of PDF/UA is written
