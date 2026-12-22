@@ -481,6 +481,7 @@ test "the range a CHECK allows a timestamptz column" {
         // not a timestamptz column: its range would depend on the writer's zone
         .{ .c = "(w > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = null, .local = null },
         .{ .c = "(day > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = null, .local = null },
+        .{ .c = "((w)::timestamp with time zone > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = null, .local = null },
         // values the module does not read
         .{ .c = "(d > '-infinity'::timestamp with time zone)", .utc = null, .local = null },
         .{ .c = "(d < 'infinity'::timestamp with time zone)", .utc = null, .local = null },
