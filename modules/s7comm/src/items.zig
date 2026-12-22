@@ -689,6 +689,11 @@ test "element widths of the transport sizes (IEC 61131-3 widths: TOD 4, DATE_AND
     try testing.expectEqual(@as(?u16, 4), TransportSize.dword.elementBytes());
     try testing.expectEqual(@as(?u16, 4), TransportSize.tod.elementBytes());
     try testing.expectEqual(@as(?u16, 8), TransportSize.dt.elementBytes());
+    // Not anchored by a source this module cites (SPEC Backlog): these three pin
+    // the widths as they are, so that a change of them is a decision.
+    try testing.expectEqual(@as(?u16, 4), TransportSize.iec_timer.elementBytes());
+    try testing.expectEqual(@as(?u16, 4), TransportSize.iec_counter.elementBytes());
+    try testing.expectEqual(@as(?u16, 2), TransportSize.hs_counter.elementBytes());
 }
 
 test "counter and timer areas address elements: byteOffset is the raw address, bitOffset 0" {
