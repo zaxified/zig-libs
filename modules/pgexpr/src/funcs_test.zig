@@ -469,13 +469,13 @@ test "quotient scale: the same as reading the text, over digit counts around eac
     }
 }
 
-test "quotient scale: operands of 100 000 digits are no longer read as text" {
-    // The old estimate read both coefficients as decimal text, quadratic in
-    // the digits: 845 ms for these (ReleaseFast, 49 ms at 25 000 digits, 209 ms at 50 000) against 6 ms now. The check is
-    // that the estimate costs far less than that read, a margin of 4 where the
-    // measured one is 140.
+test "quotient scale: operands of 100 000 digits" {
+    // The old estimate read both coefficients as decimal text, quadratic in the
+    // digits: 845 ms at 100 000 digits (ReleaseFast; 49 ms at 25 000, 209 ms at
+    // 50 000) against 6 ms now. Measured once, not asserted: an upper bound on
+    // measured time would make the module a `timing` one (build.zig), so the
+    // test checks only the answer on operands that large.
     const a = testing.allocator;
-    const report = false;
     for ([_]usize{ 25_000, 50_000, 100_000 }) |n| {
         const x = try a.alloc(u8, n);
         defer a.free(x);
@@ -487,19 +487,7 @@ test "quotient scale: operands of 100 000 digits are no longer read as text" {
         defer bx.deinit();
         var by = try BigDec.parse(a, y);
         defer by.deinit();
-        const t0 = std.Io.Clock.awake.now(testing.io);
-        const got = try eval.quotientScale(a, bx, by);
-        const t1 = std.Io.Clock.awake.now(testing.io);
-        const tx = try bx.coeff.toConst().toStringAlloc(a, 10, .lower);
-        defer a.free(tx);
-        const ty = try by.coeff.toConst().toStringAlloc(a, 10, .lower);
-        defer a.free(ty);
-        const t2 = std.Io.Clock.awake.now(testing.io);
-        const fast = t0.durationTo(t1).toMilliseconds();
-        const slow = t1.durationTo(t2).toMilliseconds();
-        if (report) std.debug.print("TIMING n={d}: quotientScale {d} ms, reading both as text {d} ms\n", .{ n, fast, slow });
         // 77..7 (weight 24999) over 33..3 (weight 12499): 7 > 3, weight 12500, no places
-        try testing.expectEqual(0, got);
-        if (n == 100_000) try testing.expect(fast * 4 < slow);
+        try testing.expectEqual(0, try eval.quotientScale(a, bx, by));
     }
 }
