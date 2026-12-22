@@ -903,6 +903,7 @@ fn classify(err: modbus.Client.Error) []const u8 {
         // ── never left this process ─────────────────────────────────────────
         error.InvalidQuantity => "LOCAL InvalidQuantity — over the spec limit for this function code; no bytes were sent",
         error.AddressOverflow => "LOCAL AddressOverflow — address + quantity runs past the 16-bit space",
+        error.InvalidFunction => "LOCAL InvalidFunction — a read request for a function code that is not FC 01-04; no bytes were sent",
         error.PduTooLong, error.BufferTooSmall => "LOCAL a buffer/PDU size limit; no bytes were sent",
 
         // ── the conversation broke ──────────────────────────────────────────
