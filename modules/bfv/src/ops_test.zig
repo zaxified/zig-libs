@@ -295,6 +295,16 @@ test "sweep: add and sub take a fresh ciphertext and a product in either order; 
         try testing.expectEqual((y + 16 - x) % 16, u);
     }
 
+    // What sits past `len` is not part of the ciphertext.
+    var junk = fresh;
+    junk.components[2] = ab.components[2];
+    const want_sum = B.Plaintext.addRef(&m, &c);
+    for ([_]B.Ciphertext{ inst.add(&junk, &ab), inst.add(&ab, &junk) }) |sum| {
+        try testing.expectEqualSlices(u64, &want_sum.coeffs, &inst.decrypt(&kp.sk, &sum).coeffs);
+    }
+    const kept = inst.relinearize(&junk, &rlk);
+    try testing.expectEqualSlices(u64, &c.coeffs, &inst.decrypt(&kp.sk, &kept).coeffs);
+
     const same = inst.relinearize(&fresh, &rlk);
     try testing.expectEqual(@as(usize, 2), same.len);
     try testing.expectEqualSlices(u64, &c.coeffs, &inst.decrypt(&kp.sk, &same).coeffs);
