@@ -93,6 +93,8 @@ test "a small tagged document: marked content, structure tree, parent tree" {
     try expectFmt(f, b + 2, "<< /Type /StructElem /S /P /P {d} 0 R /Lang (cs) /K [<< /Type /MCR /Pg 5 0 R /MCID 1 >> << /Type /MCR /Pg 5 0 R /MCID 2 >>] >>", .{b});
     try expectFmt(f, b + 3, "<< /Type /StructElem /S /Figure /P {d} 0 R /Alt (A dot) /K [<< /Type /MCR /Pg 5 0 R /MCID 3 >>] >>", .{b});
     try expectFmt(f, tree, "<< /Nums [0 [{d} 0 R {d} 0 R {d} 0 R {d} 0 R]] >>", .{ b + 1, b + 2, b + 2, b + 3 });
+    // no number of the table is left free: the structure took exactly the ones it wrote
+    for (f.offsets[1..]) |o| try testing.expect(o != 0);
     // every glyph maps to Unicode: the font carries its ToUnicode map
     try testing.expect(std.mem.find(u8, out.written(), "/ToUnicode ") != null);
 }
@@ -262,6 +264,7 @@ test "tagOpen: where each element may stand, and what it needs" {
     var id = root + 2;
     while (id < f.offsets.len and std.mem.startsWith(u8, f.object(id), "<< /Type /StructElem")) : (id += 1) n += 1;
     try testing.expectEqual(@as(usize, 1 + 12 + 1 + 6 + 4), n);
+    try expectFmt(f, root + 3, "<< /Type /StructElem /S /Sect /P {d} 0 R >>", .{root + 2}); // no kids: no /K
     try testing.expect(std.mem.find(u8, f.object(root + 2 + 22), "/S /TH /P ") != null);
     try testing.expect(std.mem.find(u8, f.object(root + 2 + 22), "/A << /O /Table /Scope /Both >>") != null);
     try testing.expect(std.mem.find(u8, f.object(root + 2 + 23), "/A << /O /Table /Scope /Row >>") != null);
@@ -311,6 +314,29 @@ test "a link is a kid of its Link element, with the annotation in the parent tre
     try expectFmt(f, b + 2, "<< /Type /StructElem /S /Link /P {d} 0 R /Alt (The site) /K [<< /Type /MCR /Pg 5 0 R /MCID 0 >> << /Type /OBJR /Pg 5 0 R /Obj 6 0 R >>] >>", .{b + 1});
     try expectFmt(f, b + 3, "<< /Type /StructElem /S /Link /P {d} 0 R /K [<< /Type /OBJR /Pg 5 0 R /Obj 7 0 R >>] >>", .{b + 1});
     try expectFmt(f, root + 1, "<< /Nums [0 [{d} 0 R] 1 {d} 0 R 2 {d} 0 R] >>", .{ b + 2, b + 2, b + 3 });
+}
+
+test "a tagged page with only artifacts has no marked content to key" {
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, tagged);
+    defer d.deinit();
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    try p.artifactOpen(.plain);
+    try p.line(1, 2, 3, 4, .{});
+    try p.end(); // the artifact is closed by the page
+    try testing.expectError(error.BadTag, p.artifactClose());
+    var q = try d.addPage(.{ .w = 200, .h = 100 });
+    defer q.deinit();
+    try q.end();
+    try d.finish();
+    const f: File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    try testing.expectEqualStrings("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100 ] /Resources 3 0 R /Contents 6 0 R /Tabs /S >>", f.object(5));
+    const root = try f.ref(1, "/StructTreeRoot ");
+    try expectFmt(f, root + 1, "<< /Nums [] >>", .{});
+    try expectFmt(f, root, "<< /Type /StructTreeRoot /K {d} 0 R /ParentTree {d} 0 R /ParentTreeNextKey 2 >>", .{ root + 2, root + 1 });
 }
 
 test "a page given up takes its marked content and links out of the structure" {
