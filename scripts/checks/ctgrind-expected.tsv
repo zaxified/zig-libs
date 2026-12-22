@@ -187,7 +187,7 @@ bn254	ReleaseFast	field	1	1	e6846e4ec6c4207e	831aa25b5c3d2f05
 # `Fr.toBytes` reduce with bn254's own CIOS behind a `blackBox` barrier instead
 # of `std.crypto.ff`'s `fromMontgomery`; exactly the three contexts attributed
 # to std's ff went (9 -> 6 total), output byte-identical.
-bn254	ReleaseFast	scalarmul	1	2	315fc6809feff742	1bba83824af4d763
+bn254	ReleaseFast	scalarmul	1	2	3d9ed870b68c9375	1bba83824af4d763
 chachapoly	ReleaseFast	poly1305	1	0	c9e4962406cd23b5	ff3ba8f00b851bdf
 chachapoly	ReleaseSafe	poly1305	1	>=1	c9e4962406cd23b5	ff3ba8f00b851bdf
 # The AEAD's own claim (added 2026-09-02). SPEC.md and root.zig state that the
@@ -690,7 +690,7 @@ slhdsa	ReleaseFast	seed	1	4	960caaf9efdcbd42	e0fdde7f5c62a2d6
 slhdsa	ReleaseFast	prf	1	9	960caaf9efdcbd42	e0fdde7f5c62a2d6
 falcon	ReleaseFast	sign	1	<=133	63787693d6e8ffac	3f5a6dbb61a76d9d
 falcon	ReleaseFast	sign_expanded	1	<=133	63787693d6e8ffac	3f5a6dbb61a76d9d
-bls12_381	ReleaseFast	field	1	1	34554e58b5249b0f	c1e8a3c184eada53
+bls12_381	ReleaseFast	field	1	1	89daf930572ca392	c1e8a3c184eada53
 # 2026-10-02 — Fr off std.crypto.ff, bls12_381 ctSelect + Fp2.isZero barriers.
 # `Fr` (bls12_381, bn254) is now `montint.Field`; ff branched on secrets in
 # ReleaseFast (montint `ffcontrol`). The old counts here held two contexts per
@@ -715,8 +715,8 @@ bls12_381	ReleaseFast	field	1	1	34554e58b5249b0f	c1e8a3c184eada53
 # the authorities); ibe's Miller loop over `d_id` (the pairing makes no
 # constant-time claim — ibe SPEC); and the FO re-encryption compare in ibe/tlock
 # decrypt (`std.mem.eql`, accept/reject public by the code's own comment).
-bls12_381	ReleaseFast	g1_scalarmul	1	2	31721074ff468564	b53b0d7808e48c1c
-bls12_381	ReleaseFast	g2_scalarmul	1	2	8603d8cf833d0d9b	7f4e15a241002b3f
+bls12_381	ReleaseFast	g1_scalarmul	1	2	ddcf4a94c9562410	b53b0d7808e48c1c
+bls12_381	ReleaseFast	g2_scalarmul	1	2	2e37e8e178702d16	7f4e15a241002b3f
 # Re-pin 2026-09-15. Every moved bound below was diffed context-by-context
 # against a --stacks run of the tree at 0c0ef527:
 #   bip340 sign 79 -> 80   The F5 seam (f3c75612) moved sign's body into

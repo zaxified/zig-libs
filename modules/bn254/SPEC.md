@@ -6,7 +6,7 @@
 
 **Scope:** core — go-ethereum `core/vm` alt_bn128 precompiles + gnark-crypto (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-25 (535/550, 15 eq) · src c8da8a96b0dfcdb9
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (554/572, 15 eq) · src 21de5c7655702c3c
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BN254_FUZZ; ecadd and ecmul at 1/4, ecpairing at 1/10, algebra at 1/100 of it) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (a degenerate pairing walk gives zero instead of a trap; `Fr.reduceWide` takes any length)
 
@@ -585,6 +585,7 @@ Test classes, all in `src/*.zig` test blocks:
 - **Constant time:** the ctgrind rows below.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 109 mutants over the new `hash_to_curve.zig` (whole) and every `pairing.zig` function the projective / NAF / shared multi-pairing Miller-loop rewrite touched; all 109 killed (16 of them only by an `unreachable` panic, re-run in ReleaseFast and killed there too). One new test for `isSquareFp(0)`.
+- **Delta mutation 2026-12-22 (the no-panic sweep: `pairing`, `scalar`):** 22 mutants, 19 killed, 3 open. Killed: the degenerate flag dropped or not sticky, either select dropped, each slot of `isZeroCt` and of the `Fp12` select dropped, the old `reduceWide` assert put back, `io.random` in place of `entropy.fill`. Open: the flag of ONE addition site (the loop, either tail addition) ignored. No point of the twist raises the flag at any of them (the gcd argument at `additionStepJac`), so no decoded `Q` can tell; an off-curve `Q` that raises it at that site alone could, and the tests' off-curve points raise it at several. The `groth16` stack probe (ReleaseFast) finds no residue of `Fr.randomInto` with `entropy.fill` below it.
 
 ## NOTICE
 

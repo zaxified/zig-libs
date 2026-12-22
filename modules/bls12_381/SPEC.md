@@ -6,7 +6,7 @@
 
 **Scope:** core — blst v0.3.17 (surveyed 2026-10-06; raised from mvp 2026-10-06 when all six ciphersuites, batch verification, EIP-2333 and the G1/G2 MSM landed)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-05 (221/233, 12 eq) · src 18039d9906b44e6b
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (261/273, 12 eq) · src ef81196ff07be7d6
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BLS12_381_FUZZ; codec at 1/10, sign-verify at 1/200 of it) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (empty verification vector refused; a degenerate pairing walk gives zero; KZG lengths and `Fr.reduceWide` no longer assert)
 
@@ -904,6 +904,11 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
   which neither group has since #E(Fp) and #E'(Fp2) are odd; the two `secureZero`s inside a body that
   `burn.run` already zeroes). The burn-skip mutants die in the ReleaseFast stack probe. New test in
   `msm.zig`: the batch-affine rounds with `min_pairs = 0` (the mutant hung).
+- **Delta mutation 2026-12-22 (the no-panic sweep: `threshold`, `kzg`, `pairing`, `scalar`, `fp`):** 40 mutants, 40 killed, 0
+  open: every new length and shape check dropped or shifted by one, the degenerate flag dropped or not sticky, either select
+  dropped, each slot of `isZeroCt` dropped, the old `reduceWide` assert put back. `ctgrind.sh --check`: counts unchanged here and
+  in `tlock`, `ibe`, `bbs`, `coconut`, natively and with `cpu=x86_64`; it caught a first version that tested the Miller value with
+  the short-circuiting `Fp12.isZero`.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 **No-panic sweep 2026-12-22.** Every pub entry point of `fp`, `fp2`, `fp6`, `fp12`, `scalar`, `g1`, `g2`, `msm`, `pairing`,
