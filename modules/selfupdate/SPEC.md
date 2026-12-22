@@ -47,22 +47,25 @@ TUF, which no other library here claims), **a version that fails to confirm is t
 installed again**, an app name in the manifest against a foreign signature, a swap that never
 leaves the program's name pointing to nothing on POSIX, and the whole of it checked
 against the real `minisign` program in both directions. **No speed claim.** · **Where we are
-behind:** no compressed files and no delta updates (Sparkle, Velopack, minio have deltas;
-two Go and Rust libraries have archives), no macOS, no ready-made hosting on a release page, Windows
-never run (→ Backlog items).
+behind:** no delta updates (Sparkle, Velopack, minio have deltas), no macOS, Windows
+never run (→ Backlog items). Compressed files (zstd, 2026-12-22; two Go and Rust libraries take archives) and hosting on a
+release page or storage (README, tested against a local redirecting server, 2026-12-22) are done.
 
 ## What this module is, and what it is not
 
 A single-file program in a directory its user may write to, updated from a place that is **not** trusted.
 **Never:** elevation, a system service, running anything during the update, a file that is not verified.
-**Not now:** deltas, compressed files, programs of more than one file, staged rollout, macOS bundles.
+**Not now:** deltas, archives (only a single zstd-compressed file), programs of more than one file, staged rollout, macOS bundles.
 
 ## The files
 
 `manifest.json` (UTF-8 JSON, at most 256 KiB; unknown fields are ignored, `format` other than 1 is
 refused) and `manifest.json.minisig`, the prehashed minisign signature of its bytes. Fields: `format`,
 `app`, `version`, `min_version?`, `notes`, `released`, `expires?`, `files[]{target, name, size, sha256}`.
-A file's name is a plain one (`goodName`), in the same directory.
+A file's name is a plain one (`goodName`), in the same directory. A file may also carry `encoding`
+(`"zstd"`, nothing else) and `stored_size` (required with it, refused without; at most `size + size/128 + 1024`):
+the file `name` is then one or more zstd frames of the program. `size` and `sha256` are always those of the
+program as installed (see "The hash covers the installed bytes").
 
 Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.new` when checked,
 `.<version>.old` the previous one until `confirm`. In the state directory `update.json`: `seen`,
@@ -89,6 +92,17 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
   architecture, a missing library) counts nothing and stays; the manifest's `target` is the only guard.
 - **A version marked bad** is the one that did not confirm, and the one whose file turned out to be another
   version than its manifest says (it would be installed at every start).
+- **The hash covers the installed bytes** (2026-12-22, compressed files). The signature is the trust, and what
+  the user runs is the decoded file, so the signed SHA-256 and `size` are of the program, not of the `.zst`:
+  it is the only hash that `.new` can be checked against again before the swap (`.new` is the decoded file),
+  and a publisher signs one value per release whatever the form it ships. The stored bytes get no hash of their
+  own: if they decode to the signed bytes they are, for this purpose, the same file. The decoder runs on input
+  that is not yet verified (the hash is known only at the end), so it is the module's own `zstd` decoder, bounded:
+  at most `size` bytes out (one read of `size + 1` stops a bomb at the declared size, wherever the frame says
+  the content ends), at most `stored_size` bytes in, a window of at most 2^27 (zstd's default). An unfinished
+  frame, a frame that does not decode, a stored file shorter than `stored_size` or output that is not `size`
+  bytes is `BadDownload` and leaves nothing. Bytes beyond `stored_size` are never read. Frame checksums are checked
+  by the decoder as a second net. A format other than zstd, a dictionary, deltas: not now.
 - **The hash is checked again before the swap**: `.new` may have lain there for weeks.
 - **`restart` uses the path read at `init`**: after the swap the system names the old file.
 - **Semantic versions** (`std.SemanticVersion`): a pre-release is older than its release.
@@ -107,6 +121,17 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
 - The state file is read as data: only `<name>.<version>.old` and `<name>.bad.old` beside the program are
   brought back (`begin`) or deleted (`confirm`), whatever the file says (review 2026-12-21).
 
+## Hosting on a release page or storage
+
+The manifest names files by plain names in one directory, so any place that serves the files under those
+names works: the assets of a release (`.../releases/latest/download/<name>`, which answers 302 to a storage
+URL), a bucket, a web server. `http`'s `Client.request` follows redirects (default on, `max_redirects` 10;
+an `https` to `http` hop refused), and `check` and `download` use it as it is: **no change to `http` was needed**.
+Checked 2026-12-22 against a loopback `http.Server` that answers 302 to another path for the manifest, the
+signature and the file (test `hosting on a release page`). Not tried: a live GitHub, TLS (the client's own tests),
+a redirect to another origin (the client drops credentials there; this module sends none). The README has the
+publish steps.
+
 ## Anchoring
 
 `tools/interop.zig`: processes on Linux that replace themselves (same process id, arguments kept, a running
@@ -121,6 +146,13 @@ Windows refuses. Not anchored: Windows itself (compiled, never run), a real web 
 - `src/fuzz_test.zig` (`SELFUPDATE_FUZZ=<runs>`): a manifest from drawn parts, signed inside the harness with a fresh key; the
   undamaged one verifies, damaged text or a foreign or damaged signature is `BadSignature`, any signed text (JSON half) is a
   format-1 manifest or `BadManifest`.
+- `selfupdate-download` (same variable): a payload stored as it is or as one to three zstd frames (levels -5 to 9,
+  with and without checksum), handed to `download` by an offer written by hand, undamaged or with the stored file
+  cut, one byte changed, extended; the signed size smaller or larger, or the hash another. The undamaged file is
+  installed byte for byte; everything else is `BadDownload` with nothing left behind (or, after a change that
+  altered nothing, the same bytes); the counter never passes the signed size.
+- `zstd` frames made by the `zstd` command 1.5.7 (two frames, `--check`), a bomb (16 MiB of zeros under a declared
+  4096 bytes), cut and damaged frames, a manifest with every combination of `encoding` and `stored_size`.
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzVerifySmith
 
@@ -138,7 +170,8 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 ## Backlog / deferred
 
 - Run the swap and the restart on Windows (NTFS, Defender, a program on a share).
-- Compressed files (`zstd`), when a program is large enough to matter (survey 2026-12-22: go-selfupdate and self_update take zip, gz, tar.gz, xz; the SPEC's own `zstd` stays the choice, one format).
+- ~~Compressed files (`zstd`)~~ — done 2026-12-22, see "The hash covers the installed bytes". One format by choice
+  (go-selfupdate and self_update take zip, gz, tar.gz, xz).
 - **Delta updates** (Sparkle `.delta`, Velopack delta packages, minio/selfupdate patches; the reference
   and two others have them): a manifest entry naming a patch from one exact earlier file hash, applied to
   the installed file and checked against the new file's signed SHA-256, falling back to the whole
@@ -147,10 +180,9 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 - **macOS** (every competitor reads has it; the single-file POSIX swap is probably enough): run the
   swap and restart there, decide what a quarantined or unsigned download needs (Gatekeeper,
   code signing, notarisation); bundles stay "Not now". Effort M.
-- **Document hosting on a release page or object storage** (go-selfupdate, self_update: GitHub, GitLab,
-  S3, a static `manifest.json`): our manifest is source-neutral, so a release's asset URL or a bucket
-  serves it. Check that `http` follows the redirect of `releases/latest/download/…`, then say so in the
-  README with the publish steps. Effort XS to S.
+- ~~**Document hosting on a release page or object storage**~~ — done 2026-12-22: `http` follows the redirect
+  (test), README has the publish steps; see "Hosting on a release page or storage". Still open from it: one run against
+  a real release page.
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The adopted gaps are the four
   items above (compressed files, deltas, macOS, hosting); the Windows item stands. The rest:
   - **Deliberately not: a second network layer or source API** (GitHub/GitLab/Gitea/S3 clients in

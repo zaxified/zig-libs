@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const minisign = @import("minisign");
+const zstd = @import("zstd");
 const selfupdate = @import("root.zig");
 const swapping = @import("swap.zig");
 const Allocator = std.mem.Allocator;
@@ -18,11 +19,16 @@ pub const Release = struct {
     released: i64,
     expires: ?i64 = null,
     files: []const Built,
+    /// The level of zstd for a file with `zstd` set.
+    zstd_level: i32 = 19,
 
     pub const Built = struct {
         /// As `selfupdate.native_target` of that build: `x86_64-windows`.
         target: []const u8,
         path: []const u8,
+        /// Store the file compressed with zstd (`<name>.zst`, `encoding` and `stored_size` in the
+        /// manifest). The hash and size in the manifest stay those of the program itself.
+        zstd: bool = false,
     };
 };
 
@@ -60,8 +66,8 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
     }
     const files = try a.alloc(Manifest.File, release.files.len);
     for (release.files, files) |f, *out| {
-        const name = try a.print("{s}-{s}-{s}{s}", .{ release.app, release.version, f.target, if (std.mem.endsWith(u8, f.target, "-windows")) ".exe" else "" });
-        out.* = try put(a, io, f.path, to, name);
+        const name = try a.print("{s}-{s}-{s}{s}{s}", .{ release.app, release.version, f.target, if (std.mem.endsWith(u8, f.target, "-windows")) ".exe" else "", if (f.zstd) ".zst" else "" });
+        out.* = try put(a, io, f.path, to, name, if (f.zstd) release.zstd_level else null);
         out.target = f.target;
     }
     const m: Manifest = .{
@@ -93,7 +99,7 @@ fn current(a: Allocator, io: Io, key: *const minisign.KeyPair, to: Io.Dir) !?Man
     return selfupdate.verify(a, &.{key.publicKey()}, text, signature) catch |e| if (e == error.OutOfMemory) e else error.ForeignManifest;
 }
 
-fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8) !Manifest.File {
+fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8, zstd_level: ?i32) !Manifest.File {
     const from = try Io.Dir.cwd().openFile(io, path, .{});
     defer from.close(io);
     var out = try to.createFileAtomic(io, name, .{ .replace = true, .permissions = .executable_file });
@@ -102,7 +108,24 @@ fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8) !Ma
     var r = from.reader(io, &.{});
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
     var size: u64 = 0;
-    while (true) {
+    var stored: ?u64 = null;
+    if (zstd_level) |level| {
+        // the hash and size are those of the program; the file gets the frame, with its own checksum
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = out.file.writerStreaming(io, &fbuf);
+        var z = try zstd.StreamWriter.init(a, &fw.interface, &.{}, .{ .level = level, .checksum = true });
+        defer z.deinit();
+        while (true) {
+            const n = try r.interface.readSliceShort(buf);
+            hash.update(buf[0..n]);
+            size += n;
+            try z.writer.writeAll(buf[0..n]);
+            if (n < buf.len) break;
+        }
+        try z.finish(); // (an empty file is refused below, and its temporary file is not kept)
+        try fw.interface.flush();
+        stored = fw.logicalPos();
+    } else while (true) {
         const n = try r.interface.readSliceShort(buf);
         hash.update(buf[0..n]);
         size += n;
@@ -113,5 +136,5 @@ fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8) !Ma
     try out.file.sync(io);
     try out.replace(io);
     const digest = hash.finalResult();
-    return .{ .target = "", .name = name, .size = size, .sha256 = try a.print("{x}", .{&digest}) };
+    return .{ .target = "", .name = name, .size = size, .sha256 = try a.print("{x}", .{&digest}), .encoding = if (stored != null) "zstd" else null, .stored_size = stored };
 }

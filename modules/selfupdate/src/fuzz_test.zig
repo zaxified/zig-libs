@@ -12,11 +12,19 @@
 //!   - the signature of another key, or damage to the signature file: refused, or (a changed
 //!     untrusted comment) the same manifest as before;
 //!   - no leak: everything verify allocates comes from the arena over the passed allocator.
+//!
+//! Harness `selfupdate-download`: a payload (text, random or zeros), stored as it is or as one to three
+//! zstd frames, handed to `Updater.download` by an offer written by hand, undamaged or with the stored
+//! file cut, one byte changed, extended, or the signed size or hash wrong. Properties: the undamaged
+//! file is installed byte for byte; whatever else happens is `BadDownload` and leaves no `.new` or
+//! `.new.part`, or (damage that changed nothing) the same bytes; the byte counter never passes the
+//! signed size (a bomb stops there); no leak.
 
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
 const minisign = @import("minisign");
+const zstd = @import("zstd");
 const selfupdate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
@@ -156,6 +164,155 @@ pub fn fuzzVerify(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     }
 }
 
+fn sha256(data: []const u8) [32]u8 {
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &d, .{});
+    return d;
+}
+
+const DLabel = enum { installed, refused, bomb_stopped, plain, compressed };
+
+var dcounts: [@typeInfo(DLabel).@"enum".field_names.len]usize = @splat(0);
+
+fn dmark(comptime l: DLabel) void {
+    dcounts[@backingInt(l)] += 1;
+    fuzz_driver.hit(@tagName(l));
+}
+
+const pay_text = "selfupdate fuzz payload: the quick brown fox jumps over the lazy dog; ";
+
+fn dpayload(comptime S: type, src: *S, a: std.mem.Allocator) ![]u8 {
+    const n = 1 + src.index(@as(usize, 1) << @intCast(4 + src.index(12)));
+    const out = try a.alloc(u8, n);
+    switch (src.index(3)) {
+        0 => for (out, 0..) |*b, i| {
+            b.* = pay_text[i % pay_text.len];
+        },
+        1 => src.bytes(out),
+        else => @memset(out, 0),
+    }
+    return out;
+}
+
+/// The payload as one to three zstd frames written one after the other.
+fn frames(comptime S: type, src: *S, a: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const parts = 1 + src.index(3);
+    const levels = [_]i32{ -5, 1, 3, 9 };
+    const level = levels[src.index(levels.len)];
+    const checksum = src.index(2) == 0;
+    var from: usize = 0;
+    for (0..parts) |i| {
+        const to = if (i + 1 == parts) data.len else from + src.index(data.len - from + 1);
+        const piece = data[from..to];
+        const buf = try a.alloc(u8, zstd.compressBound(piece.len));
+        const n = try zstd.compress(a, buf, piece, .{ .level = level, .checksum = checksum });
+        try out.appendSlice(a, buf[0..n]);
+        from = to;
+    }
+    return out.items;
+}
+
+pub fn fuzzDownload(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    const data = try dpayload(S, src, a);
+    const packed_form = src.index(4) != 0;
+    const whole = if (packed_form) try frames(S, src, a, data) else data;
+    var stored: []u8 = try a.dupe(u8, whole);
+    var claim: u64 = stored.len;
+    var size: u64 = data.len;
+    var sha: []const u8 = try a.print("{x}", .{&sha256(data)});
+    const Expect = enum { install, refuse, either };
+    var expect: Expect = .install;
+    switch (src.index(8)) {
+        0, 1 => {},
+        2 => { // cut; `stored_size` says what the file was, or what is left of it
+            stored = stored[0..src.index(stored.len)];
+            if (src.index(2) == 0) claim = stored.len;
+            // (a plain file is too short; of several frames the cut may drop only ones that are empty)
+            expect = if (packed_form) .either else .refuse;
+        },
+        3 => {
+            stored[src.index(stored.len)] ^= src.valueRangeAtMost(u8, 1, 255);
+            expect = .either;
+        },
+        4 => { // more after what `stored_size` names is never read; a plain file is too long then
+            const more = try a.alloc(u8, 1 + src.index(64));
+            src.bytes(more);
+            stored = try std.mem.concat(a, u8, &.{ stored, more });
+            if (!packed_form) expect = .refuse;
+        },
+        5 => { // a smaller size than the real one
+            size = 1 + src.index(data.len);
+            if (size != data.len) expect = .refuse;
+        },
+        6 => {
+            size = data.len + 1 + src.index(4096);
+            expect = .refuse;
+        },
+        else => {
+            sha = try a.print("{x}", .{&sha256("other bytes")});
+            expect = .refuse;
+        },
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "source");
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.writeFile(io, .{ .sub_path = "source/f.bin", .data = stored });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/shop", .data = "old", .flags = .{ .permissions = .executable_file } });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pb[0..try tmp.dir.realPath(io, &pb)];
+    const keys = [_][]const u8{"RWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
+    var u = try selfupdate.Updater.init(gpa, io, .{
+        .app = "shop",
+        .version = "1.0.0",
+        .source = try a.print("{s}/source", .{root}),
+        .public_keys = &keys,
+        .program = try a.print("{s}/app/shop", .{root}),
+    }, try a.print("{s}/state", .{root}));
+    defer u.deinit();
+    const offer: selfupdate.Offer = .{ .version = "1.1.0", .notes = "", .released = 0, .required = false, .file = .{
+        .target = selfupdate.native_target,
+        .name = "f.bin",
+        .size = size,
+        .sha256 = sha,
+        .encoding = if (packed_form) "zstd" else null,
+        .stored_size = if (packed_form) claim else null,
+    } };
+    var done: std.atomic.Value(u64) = .init(0);
+    if (u.download(&offer, &done)) {
+        if (expect == .refuse) return error.BadFileInstalled;
+        const got = try tmp.dir.readFileAlloc(io, "app/shop.new", a, .limited(1 << 20));
+        if (!std.mem.eql(u8, got, data)) return error.OtherBytesInstalled;
+        dmark(.installed);
+    } else |err| {
+        if (err != error.BadDownload) return err;
+        if (expect == .install) return error.GoodFileRefused;
+        for ([_][]const u8{ "app/shop.new", "app/shop.new.part" }) |name| {
+            tmp.dir.access(io, name, .{}) catch continue;
+            return error.LeftoverAfterRefusal;
+        }
+        if (size < data.len and packed_form) dmark(.bomb_stopped);
+        dmark(.refused);
+    }
+    if (done.load(.monotonic) > size) return error.CounterPassedSignedSize;
+    if (packed_form) dmark(.compressed) else dmark(.plain);
+}
+
+fn fuzzDownloadSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzDownload(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: download over stored and compressed files, undamaged and damaged" {
+    try testing.fuzz({}, fuzzDownloadSmith, .{});
+}
+
 fn fuzzVerifySmith(_: void, smith: *testing.Smith) !void {
     try fuzzVerify(testing.Smith, smith, testing.allocator);
 }
@@ -165,7 +322,10 @@ test "fuzz: verify over signed and damaged manifests" {
 }
 
 test "fuzz driver: SELFUPDATE_FUZZ" {
-    try fuzz_driver.runAll(.{.{ fuzzVerify, .{ .prefix = "SELFUPDATE_FUZZ", .name = "selfupdate-verify" } }});
+    try fuzz_driver.runAll(.{
+        .{ fuzzVerify, .{ .prefix = "SELFUPDATE_FUZZ", .name = "selfupdate-verify" } },
+        .{ fuzzDownload, .{ .prefix = "SELFUPDATE_FUZZ", .name = "selfupdate-download" } },
+    });
 }
 
 test "fuzz harness: 2000 seeds reach every label" {
@@ -180,6 +340,22 @@ test "fuzz harness: 2000 seeds reach every label" {
     }
     for (counts, 0..) |c, i| if (c == 0) {
         std.debug.print("reach: label {t} never hit in 2000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}
+
+test "fuzz harness: 600 download seeds reach every label" {
+    dcounts = @splat(0);
+    for (0..600) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzDownload(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("download seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+    }
+    for (dcounts, 0..) |c, i| if (c == 0) {
+        std.debug.print("reach: label {t} never hit in 600 seeds\n", .{@as(DLabel, @fromBackingInt(@intCast(i)))});
         return error.HarnessDoesNotReach;
     };
 }
