@@ -108,14 +108,17 @@ pub const BlindSignRequest = struct {
 
     /// Encoded length for `p` private of `q` attributes:
     /// `p (u64 BE) ‖ cm ‖ p·(a ‖ b) ‖ challenge ‖ rr ‖ p·rk ‖ q·rm`
-    /// (compressed G1 points, 32-byte big-endian scalars).
+    /// (compressed G1 points, 32-byte big-endian scalars). Saturates.
     pub fn encodedLen(p: usize, q: usize) usize {
-        return 8 + g1.compressed_bytes * (1 + 2 * p) + Fr.encoded_bytes * (2 + p + q);
+        return 8 +| g1.compressed_bytes *| (1 +| 2 *| p) +| Fr.encoded_bytes *| (2 +| p +| q);
     }
 
     /// Encode into a fresh allocation (`encodedLen(ciphertexts.len, rm.len)`).
-    pub fn toBytes(self: *const BlindSignRequest, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    /// `error.MismatchedAttributes` for a proof whose `rk` / `rm` do not belong
+    /// to the ciphertexts.
+    pub fn toBytes(self: *const BlindSignRequest, allocator: std.mem.Allocator) BlindError![]u8 {
         const p = self.ciphertexts.len;
+        if (self.proof.rk.len != p or self.proof.rm.len < p) return error.MismatchedAttributes;
         const out = try allocator.alloc(u8, encodedLen(p, self.proof.rm.len));
         std.mem.writeInt(u64, out[0..8], @intCast(p), .big);
         var off: usize = 8;
@@ -286,7 +289,7 @@ fn prepareFrom(
     private_attributes: []const Fr,
     public_attributes: []const Fr,
 ) BlindError!BlindSignRequest {
-    if (private_attributes.len + public_attributes.len != parameters.q) return error.MismatchedAttributes;
+    if (private_attributes.len +| public_attributes.len != parameters.q or !parameters.consistent()) return error.MismatchedAttributes;
     if (jac(gamma).isIdentity() or !inG1(gamma)) return error.InvalidEncoding;
     return burn.run(burn.prove_burn, BlindError!BlindSignRequest, prepareBody, .{ allocator, entropy, parameters, gamma, private_attributes, public_attributes });
 }
@@ -376,7 +379,7 @@ pub fn verifyBlindSignRequest(
     public_attributes: []const Fr,
 ) BlindError!bool {
     const p = request.ciphertexts.len;
-    if (p + public_attributes.len != parameters.q) return error.MismatchedAttributes;
+    if (p +| public_attributes.len != parameters.q or !parameters.consistent()) return error.MismatchedAttributes;
     if (request.proof.rk.len != p or request.proof.rm.len != parameters.q) return error.MismatchedAttributes;
     if (jac(gamma).isIdentity() or !inG1(gamma) or !inG1(request.cm)) return false;
     for (request.ciphertexts) |c| if (!inG1(c.a) or !inG1(c.b)) return false;
@@ -506,7 +509,7 @@ test "blind issuance end to end: 2-of-3 authorities sign hidden attributes; the 
     const attrs = private ++ public;
     try testing.expect(credential.psVerifyPlain(s.kk.master_vk, cred, &attrs));
     // It is the PS signature under the master key on the blinded base.
-    const direct = credential.psSignWithSecret(&s.kk.master_sk, req.base(), &attrs);
+    const direct = try credential.psSignWithSecret(&s.kk.master_sk, req.base(), &attrs);
     try testing.expect(direct.s.x.eql(cred.s.x) and direct.s.y.eql(cred.s.y));
     // And it shows like a publicly issued credential, hiding the private two.
     const mask = [_]bool{ false, false, true, true };
@@ -1015,4 +1018,30 @@ test "sweep: blindSign refuses public attributes that cm does not hold (two on o
         if (credential.psVerifyPlain(s.kk.master_vk, .{ .h = h, .s = forged }, &third)) return error.BlindCredentialForged;
     }
     try testing.expect(on_a == null and on_b == null);
+}
+
+test "sweep: a blind request of inconsistent lengths is refused, not encoded or indexed" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0x5EE2);
+    defer s.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(5);
+    const private = [_]Fr{ frOf(1), frOf(2) };
+    const public = [_]Fr{ frOf(3), frOf(4) };
+    var req = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private, &public);
+    defer req.deinit(allocator);
+    var bad = req;
+    bad.proof.rk = req.proof.rk[0..1];
+    try testing.expectError(error.MismatchedAttributes, bad.toBytes(allocator));
+    bad.proof.rk = req.proof.rk;
+    bad.proof.rm = req.proof.rm[0..1];
+    try testing.expectError(error.MismatchedAttributes, bad.toBytes(allocator));
+    // Parameters whose `hs` is not `q` long.
+    var params = s.p;
+    params.hs = s.p.hs[0..3];
+    try testing.expectError(error.MismatchedAttributes, prepareBlindSignSeededForTest(allocator, prng.random(), params, s.eg.gamma, &private, &public));
+    try testing.expectError(error.MismatchedAttributes, verifyBlindSignRequest(allocator, params, s.eg.gamma, &req, &public));
+    // An attribute count no request can have.
+    try testing.expectEqual(std.math.maxInt(usize), BlindSignRequest.encodedLen(1, std.math.maxInt(usize)));
+    const zeros: [8]u8 = @splat(0);
+    try testing.expectError(error.InvalidEncoding, BlindSignRequest.fromBytes(allocator, &zeros, std.math.maxInt(usize)));
 }

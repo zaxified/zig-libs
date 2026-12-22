@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-11-28 (316/326, 10 eq) · src 54754e8dde12c035
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`coconut-protocol` at its scale, 200), COCONUT_FUZZ) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`coconut-protocol` at its scale, 200), COCONUT_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a blind request whose commitment does not hold the claimed public attributes refused, attribute counts and limits are errors; 7 LOW noted)
 
 **Performance:** not measured
 
@@ -323,6 +323,22 @@ Run: `scripts/modtest coconut` (heavy: pairing arithmetic; ReleaseSafe is the us
   above).
 
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Parameters.generate`, `commitAttributes`, `commonBase`,
+`g1Base`, `g2Base`; `indexScalar`, `coefficientAtZero`; `Entropy.scalar`, `keygen`, `VerificationKey.fromSecret`,
+`VerificationKeyShare.fromShare`, `evalPoly`, `aggregateVerificationKeys`; the codecs of `Credential`,
+`PartialCredential`, `ShowProof`, `BlindSignRequest`, `BlindSignature`; `signingExponent`, `psSignWithSecret`,
+`kappaPlain`, `psVerifyPlain`, `signPartial`, `aggregateCredential`, `proveCredential`, `verifyCredential`;
+`elgamalKeyGen`, `prepareBlindSign`, `verifyBlindSignRequest`, `blindSign`, `unblind`; `dkg.part1`, `part2`, `part3`,
+`verifyProofOfKnowledge`, `freeRound2Packages`; every `deinit` and `SeededForTest` variant) was read for `assert` /
+`unreachable` on caller or participant values, unchecked arithmetic, and a base, blinding or nonce used twice. Fixed:
+the blind-issuance proof did not tie the public attributes to `cm` (section 1b), so one base could be signed for two
+attribute vectors; the attribute counts of five functions were an `assert`; `ShowProof.toBytes` truncated a count above
+65535; hand-built `Parameters`, requests and DKG secret packages were indexed by their claimed sizes. In order before:
+every blinding and witness is drawn inside the call and wiped; duplicate and zero indices, too few partials, an
+identity or small-order point are refused; the DKG takes exactly `n - 1` distinct senders of `1..n`. The remaining
+`unreachable` are `u64` values below the group order and the inverse of a product of differences of distinct indices.
+Tests: `sweep:` in `src/blind.zig`, `src/credential.zig` and `src/dkg.zig`.
+
 ## Public test-only entry points, unguarded
 
 `keygenSeededForTest` and `proveCredentialSeededForTest` are public and carry no
@@ -348,6 +364,12 @@ them. Do not use either outside a test.
 
 ## Backlog / deferred
 
-- None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `signPartial` takes the base `h` from the caller** — it cannot see that `h` belongs to the attributes; an authority that takes `h` from the requester can be made to sign twice on one base. Documented there and in the README. Taking `Parameters` instead of `h` would close it.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregateVerificationKeys` does not know the threshold** — fewer than `t` shares give a key under which nothing verifies.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): cubic work in the number of partials or key shares** — `coefficientAtZero` compares every pair of indices again for each one; the caller chooses how many it aggregates.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `proveCredential` does not check that the verification key is in G2** — a `β` with a small-order part, put into the struct by hand, shows the attribute modulo that order in `κ`. `bls12_381`'s decoder refuses such a point.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `unblind` does not check a hand-built `BlindSignature`** — `[d] a` for a small-order `a` shows `d` modulo that order if the result is published. `BlindSignature.fromBytes` refuses such a point.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part3` does not repeat the proofs of knowledge** — it must get the packages `part2` checked; with others the DKG has no protection against a rogue key.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a constant generator makes the `SeededForTest` functions loop forever** — test-only entry points.
 
 
