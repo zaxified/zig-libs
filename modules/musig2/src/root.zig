@@ -343,7 +343,14 @@ pub const SecNonce = struct {
 // hash → `int(...) mod n` → `k·G`), with a richer preimage encoding; no
 // parity ambiguity, no rogue-key surface.
 
-pub const NonceGenError = error{InvalidNonce};
+pub const NonceGenError = error{
+    /// `rand_prime` is all zero: it was never filled, or this module already
+    /// consumed it in an earlier call. (Also a derived nonce of zero, which has
+    /// negligible probability.)
+    InvalidNonce,
+    /// `extra_in` is 2^32 bytes or longer: BIP327 encodes its length in 4 bytes.
+    ExtraInputTooLong,
+};
 
 pub const NonceGenResult = struct {
     secnonce: SecNonce,
@@ -354,6 +361,15 @@ pub const NonceGenResult = struct {
 /// spec's freshly-drawn-uniformly-at-random `rand'` — taken as an explicit
 /// parameter (like `bip340.sign`'s `aux_rand`) so the whole algorithm is
 /// deterministic and testable; a production caller draws it from a CSPRNG.
+///
+/// `rand_prime` is consumed: zeroed on entry, whatever the outcome, and an
+/// all-zero value is `error.InvalidNonce`. Two calls with one `rand'` and the
+/// same other arguments return the same secret nonce, and two partial
+/// signatures under it give away the secret key; so a buffer passed again
+/// without a new draw is refused. This does not protect against a caller that
+/// kept its own copy of `rand'` (or refills the buffer with the same bytes), nor
+/// against a random source that repeats itself.
+///
 /// All five of `sk`/`aggpk`/`msg`/`extra_in` are optional per the spec
 /// (`pk` is the only mandatory public-key argument — see the spec's
 /// "Signing with Tweaked Individual Keys" remark on why `pk` must always be
@@ -366,7 +382,7 @@ pub fn nonceGen(
     aggpk: ?[32]u8,
     msg: ?[]const u8,
     extra_in: ?[]const u8,
-    rand_prime: *const [32]u8,
+    rand_prime: *[32]u8,
     io: std.Io,
 ) NonceGenError!void {
     return burn.run(burn.nonce_burn, NonceGenError!void, nonceGenBody, .{ out, sk, pk, aggpk, msg, extra_in, rand_prime, io });
@@ -379,17 +395,28 @@ fn nonceGenBody(
     aggpk: ?[32]u8,
     msg: ?[]const u8,
     extra_in: ?[]const u8,
-    rand_prime: *const [32]u8,
+    rand_prime: *[32]u8,
     io: std.Io,
 ) NonceGenError!void {
     _ = io;
     // Zeroed on every error path: `out` carries a secret nonce only on success.
     out.* = .{ .secnonce = SecNonce.fromBytes(@splat(0)), .pubnonce = undefined };
 
-    // rand = rand' xor taggedHash(MuSig/aux, rand') if sk given, else rand'.
+    // Consume the caller's rand' before anything can fail, as `sign` does with
+    // its secnonce. The whole value is read, then one branch on the verdict.
     var rand: [32]u8 = rand_prime.*;
+    defer std.crypto.secureZero(u8, &rand);
+    std.crypto.secureZero(u8, rand_prime);
+    var any: u8 = 0;
+    for (rand) |b| any |= b;
+    if (any == 0) return error.InvalidNonce;
+
+    const extra: []const u8 = extra_in orelse &[_]u8{};
+    const extra_len = std.math.cast(u32, extra.len) orelse return error.ExtraInputTooLong;
+
+    // rand = rand' xor taggedHash(MuSig/aux, rand') if sk given, else rand'.
     if (sk) |sk_bytes| {
-        const aux_hash = bip340.taggedHash(aux_tag, rand_prime);
+        const aux_hash = bip340.taggedHash(aux_tag, &rand);
         for (&rand, sk_bytes, aux_hash) |*r, s, a| r.* = s ^ a;
     }
 
@@ -412,9 +439,8 @@ fn nonceGenBody(
         } else {
             hasher.update(&[_]u8{0});
         }
-        const extra: []const u8 = extra_in orelse &[_]u8{};
         var extra_len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &extra_len_buf, @as(u32, @intCast(extra.len)), .big);
+        std.mem.writeInt(u32, &extra_len_buf, extra_len, .big);
         hasher.update(&extra_len_buf);
         hasher.update(extra);
         hasher.update(&[_]u8{@intCast(i)});
@@ -839,8 +865,9 @@ pub const PartialSignature = struct {
         return .{ .bytes = bytes };
     }
 
-    pub fn toScalar(ps: PartialSignature) Scalar {
-        return Scalar.fromBytes(ps.bytes, .big) catch unreachable; // canonical, checked at fromBytes
+    /// Checks the range again: `bytes` may have been set by hand.
+    pub fn toScalar(ps: PartialSignature) PartialSignatureError!Scalar {
+        return Scalar.fromBytes(ps.bytes, .big) catch return error.InvalidPartialSignature;
     }
 };
 
@@ -1001,7 +1028,9 @@ noinline fn burnSignStack() void {
 
 // ── DeterministicSign (BIP327 §"Deterministic and Stateless Signing for a Single Signer") ──
 
-pub const DeterministicSignError = SignError || NonceGenError || error{
+pub const DeterministicSignError = SignError || error{
+    /// A derived nonce is zero (negligible probability).
+    InvalidNonce,
     /// `aggothernonce` is not the aggregate of valid public nonces (BIP327
     /// "invalid contribution: aggothernonce"): a half that is not a point,
     /// or that is the point at infinity.
@@ -1227,11 +1256,11 @@ pub const PartialSigAggError = SessionError || PartialSignatureError;
 ///      property, asserted end-to-end in `kat_test.zig`).
 pub fn partialSigAgg(psigs: []const PartialSignature, ctx: SessionContext) PartialSigAggError![64]u8 {
     if (psigs.len == 0) return error.InvalidPartialSignature;
-    for (psigs) |ps| _ = Scalar.fromBytes(ps.bytes, .big) catch return error.InvalidPartialSignature;
+    for (psigs) |ps| _ = try ps.toScalar();
     const sv = try getSessionValues(ctx);
 
     var s = sv.e.mul(gFromQ(sv.q)).mul(sv.tacc);
-    for (psigs) |ps| s = s.add(ps.toScalar());
+    for (psigs) |ps| s = s.add(try ps.toScalar());
 
     var sig: [64]u8 = undefined;
     sig[0..32].* = sv.r.affineCoordinates().x.toBytes(.big);

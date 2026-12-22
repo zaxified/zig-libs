@@ -184,13 +184,18 @@ pub const Part1Error = error{
     OutOfMemory,
     /// `min_signers < 2`, `max_signers < min_signers`,
     /// `coefficients.len != min_signers`, or a zero coefficient or nonce
-    /// (its commitment would be the identity). frost-core:
+    /// (its commitment would be the identity), or an `identifier` that is
+    /// zero or not canonical. frost-core:
     /// `InvalidMinSigners` / `InvalidMaxSigners` / `InvalidCoefficients`.
     InvalidParameters,
 };
 
 pub const Part2Error = error{
     OutOfMemory,
+    /// A sender's identifier, or the participant's own, is zero or not
+    /// canonical (built by hand: `Identifier`'s constructors refuse both). The
+    /// share for a zero identifier would be this participant's secret.
+    InvalidIdentifier,
     /// Not exactly `max_signers - 1` round-1 packages.
     IncorrectNumberOfPackages,
     /// The participant's own identifier among the senders.
@@ -206,6 +211,8 @@ pub const Part2Error = error{
 
 pub const Part3Error = error{
     OutOfMemory,
+    /// As in `Part2Error`.
+    InvalidIdentifier,
     /// Not exactly `max_signers - 1` round-1 packages, or not as many
     /// round-2 shares as round-1 packages.
     IncorrectNumberOfPackages,
@@ -215,7 +222,8 @@ pub const Part3Error = error{
     DuplicatedIdentifier,
     /// A round-1 sender with no round-2 share.
     IncorrectPackage,
-    /// A sender's commitment does not have `min_signers` elements.
+    /// A sender's commitment, or the participant's own in `secret`, does not
+    /// have `min_signers` elements, or `min_signers` is 0.
     IncorrectNumberOfCommitments,
     /// A sender's share is not on its committed polynomial (or its
     /// commitment holds an invalid element); the sender is written to
@@ -259,6 +267,7 @@ noinline fn part1Burned(
 ) Part1Error!Round1Package {
     if (min_signers < 2 or max_signers < min_signers) return error.InvalidParameters;
     if (coefficients.len != min_signers) return error.InvalidParameters;
+    _ = identifier.scalar() catch return error.InvalidParameters;
 
     const commitment = try allocator.alloc(Element, min_signers);
     errdefer allocator.free(commitment);
@@ -338,7 +347,7 @@ noinline fn part2Burned(
     round1_packages: []const Round1Received,
     culprit: ?*Identifier,
 ) Part2Error![]Round2Package {
-    if (round1_packages.len != @as(usize, secret.max_signers) - 1) return error.IncorrectNumberOfPackages;
+    if (round1_packages.len + 1 != secret.max_signers) return error.IncorrectNumberOfPackages;
     try checkSenders(Round1Received, round1_packages, secret.identifier);
     for (round1_packages) |p| {
         if (p.package.commitment.len != secret.min_signers) return error.IncorrectNumberOfCommitments;
@@ -355,14 +364,15 @@ noinline fn part2Burned(
     for (packages, round1_packages) |*dst, p| {
         dst.* = .{
             .recipient = p.sender,
-            .signing_share = SigningShare.fromScalar(evalPolynomial(secret.coefficients, p.sender.scalar())),
+            .signing_share = SigningShare.fromScalar(evalPolynomial(secret.coefficients, try p.sender.scalar())),
         };
     }
+    const own_x = try secret.identifier.scalar();
     const commitment = try allocator.dupe(Element, secret.commitment);
     out.* = .{
         .identifier = secret.identifier,
         .commitment = commitment,
-        .secret_share = SigningShare.fromScalar(evalPolynomial(secret.coefficients, secret.identifier.scalar())),
+        .secret_share = SigningShare.fromScalar(evalPolynomial(secret.coefficients, own_x)),
         .min_signers = secret.min_signers,
         .max_signers = secret.max_signers,
     };
@@ -378,9 +388,12 @@ fn evalPolynomial(coefficients: []const Scalar, x: Scalar) Scalar {
     return acc;
 }
 
-/// No sender equals `own`, no sender twice (frost-core's map keys).
-fn checkSenders(comptime T: type, list: []const T, own: Identifier) error{ UnknownIdentifier, DuplicatedIdentifier }!void {
+/// Every identifier valid, no sender equals `own`, no sender twice
+/// (frost-core's map keys).
+fn checkSenders(comptime T: type, list: []const T, own: Identifier) error{ InvalidIdentifier, UnknownIdentifier, DuplicatedIdentifier }!void {
+    _ = try own.scalar();
     for (list, 0..) |a, i| {
+        _ = try a.sender.scalar();
         if (std.mem.eql(u8, &a.sender.bytes, &own.bytes)) return error.UnknownIdentifier;
         for (list[i + 1 ..]) |b| {
             if (std.mem.eql(u8, &a.sender.bytes, &b.sender.bytes)) return error.DuplicatedIdentifier;
@@ -419,10 +432,11 @@ noinline fn part3Burned(
     round2_packages: []const Round2Received,
     culprit: ?*Identifier,
 ) Part3Error!PublicKeyPackage {
-    if (round1_packages.len != @as(usize, secret.max_signers) - 1) return error.IncorrectNumberOfPackages;
+    if (round1_packages.len + 1 != secret.max_signers) return error.IncorrectNumberOfPackages;
     try checkSenders(Round1Received, round1_packages, secret.identifier);
     try checkSenders(Round2Received, round2_packages, secret.identifier);
     if (round1_packages.len != round2_packages.len) return error.IncorrectNumberOfPackages;
+    if (secret.min_signers == 0 or secret.commitment.len != secret.min_signers) return error.IncorrectNumberOfCommitments;
     for (round1_packages) |p| {
         if (findRound2(round2_packages, p.sender) == null) return error.IncorrectPackage;
         if (p.package.commitment.len != secret.min_signers) return error.IncorrectNumberOfCommitments;
@@ -465,7 +479,7 @@ noinline fn part3Burned(
         }
     }.lessThan);
     for (shares) |*e| {
-        const x = e.identifier.scalar().toBytes(.big);
+        const x = (try e.identifier.scalar()).toBytes(.big);
         var acc = group[t - 1];
         var k: usize = t - 1;
         while (k > 0) : (k -= 1) {

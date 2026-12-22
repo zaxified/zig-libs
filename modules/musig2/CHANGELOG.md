@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** `nonceGen` takes `rand_prime: *[32]u8` and consumes it: the buffer is zeroed on every
+  call, and an all-zero one is `error.InvalidNonce`. The same `rand'` twice gave the same secret nonce twice, which
+  costs the secret key. Migration: pass a mutable buffer filled with fresh random bytes for each call.
+- **2026-12-22** — **BREAKING:** `NonceGenError` gains `ExtraInputTooLong` (an `extra_in` of 2^32 bytes or more
+  hit an `@intCast`), and `PartialSignature.toScalar` returns `PartialSignatureError!Scalar` (a hand-built value at
+  or above the group order was `unreachable`). `DeterministicSignError` is unchanged.
+
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 - **2026-11-21** — **New public API: `deterministicSign`, adaptor sessions.** `deterministicSign` is BIP327's `DeterministicSign` (`det_sign_vectors.json` embedded, byte-exact), returning the signer's public nonce and partial signature in one call. `SessionContext` gains `adaptor: ?PlainPublicKey = null` (final nonce `R' + T`, as secp256k1-zkp), with `partialSigVerifyAdaptor` and `nonceNeedsNegation` for the sibling `adaptor` module's pre-signatures; `SessionError` gains `InvalidAdaptorPoint`, which is source-breaking for an exhaustive `switch` over it (the examples were rebuilt). Tests: all `det_sign` cases, and (in `adaptor`) the two-signer flow with both nonce parities, tweaked and untweaked.
 - **2026-11-14** — tests only: stale-audit restore (delta mutation run over `nonceGen`/`nonceGenBody`, `sign`/`signBurned`, `burnSignStack`, `getSecondKey`, `reduceToScalar`, `cbytesExt` and the secnonce guards they read; 51 mutants, 46 killed, 5 equivalent or unobservable). New test: `getSecondKey` on an empty list returns the zero marker and does not slice past the end. No code change.

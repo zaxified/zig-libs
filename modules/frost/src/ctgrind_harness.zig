@@ -265,10 +265,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // NOT be shared"). The share is used only to seed the nonces
             // here, exactly as a real `commit` caller would.
             const signing_share = taintedShare("ctgrind-frost-harness-commit-share-v1", tainted);
-            const hiding_random = taintedRandom32("ctgrind-frost-harness-commit-hiding-random-v1", tainted);
-            const binding_random = taintedRandom32("ctgrind-frost-harness-commit-binding-random-v1", tainted);
+            var hiding_random = taintedRandom32("ctgrind-frost-harness-commit-hiding-random-v1", tainted);
+            var binding_random = taintedRandom32("ctgrind-frost-harness-commit-binding-random-v1", tainted);
             var nonces: frost.SigningNonces = undefined;
-            frost.generateNonces(&nonces, &signing_share, hiding_random, binding_random);
+            try frost.generateNonces(&nonces, &signing_share, &hiding_random, &binding_random);
 
             const pair = try frost.round1Commit(&nonces);
 
@@ -290,10 +290,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // defends against a weak RNG alone) AND round2Sign's own
             // signature-share equation below.
             const signing_share = taintedShare("ctgrind-frost-harness-sign-share-v1", tainted);
-            const hiding_random = taintedRandom32("ctgrind-frost-harness-sign-hiding-random-v1", tainted);
-            const binding_random = taintedRandom32("ctgrind-frost-harness-sign-binding-random-v1", tainted);
+            var hiding_random = taintedRandom32("ctgrind-frost-harness-sign-hiding-random-v1", tainted);
+            var binding_random = taintedRandom32("ctgrind-frost-harness-sign-binding-random-v1", tainted);
             var nonces: frost.SigningNonces = undefined;
-            frost.generateNonces(&nonces, &signing_share, hiding_random, binding_random);
+            try frost.generateNonces(&nonces, &signing_share, &hiding_random, &binding_random);
 
             // The signer's own published commitments, computed from an
             // UNTAINTED twin of the same inputs (same bytes, never marked):
@@ -301,12 +301,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // and no harness-side ladder in this row's count (see the module
             // doc comment).
             var own_nonces: frost.SigningNonces = undefined;
+            var own_hiding = taintedRandom32("ctgrind-frost-harness-sign-hiding-random-v1", false);
+            var own_binding = taintedRandom32("ctgrind-frost-harness-sign-binding-random-v1", false);
             frost.generateNonces(
                 &own_nonces,
                 &taintedShare("ctgrind-frost-harness-sign-share-v1", false),
-                taintedRandom32("ctgrind-frost-harness-sign-hiding-random-v1", false),
-                taintedRandom32("ctgrind-frost-harness-sign-binding-random-v1", false),
-            );
+                &own_hiding,
+                &own_binding,
+            ) catch unreachable; // fixed seeds, not zero
             const own = frost.round1Commit(&own_nonces) catch unreachable; // fixed seeds, nonzero nonces
 
             // PUBLIC group info + a one-entry commitment list (this signer's

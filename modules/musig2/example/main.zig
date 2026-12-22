@@ -108,7 +108,9 @@ pub fn main() !void {
     for (pubkeys, &signers) |pk, *s| {
         const is_alice = std.mem.eql(u8, &pk.bytes, &alice_pk.bytes);
         const sk = if (is_alice) alice_sk else bob_sk;
-        const rand = if (is_alice) alice_rand else bob_rand;
+        // A fresh draw per call, in a mutable buffer: `nonceGen` zeroes it, and
+        // refuses a buffer that was not refilled.
+        var rand = if (is_alice) alice_rand else bob_rand;
         var generated: musig2.NonceGenResult = undefined;
         musig2.nonceGen(
             &generated,
@@ -123,9 +125,10 @@ pub fn main() !void {
             // Negligible but not impossible; a signer redraws rather than
             // publishing a commitment it cannot open.
             error.InvalidNonce => {
-                std.debug.print("degenerate nonce, redraw\n", .{});
+                std.debug.print("no fresh randomness, redraw\n", .{});
                 return;
             },
+            error.ExtraInputTooLong => unreachable, // no `extra_in`
         };
         s.* = .{ .sk = sk, .pk = pk, .secnonce = generated.secnonce, .pubnonce = generated.pubnonce };
     }
@@ -212,6 +215,7 @@ pub fn main() !void {
     const outsider_sk = try bip340.SecretKey.fromBytes(@splat(0x11));
     const outsider_pk = try plainPubkey(outsider_sk);
     var outsider_nonce: musig2.NonceGenResult = undefined;
+    var outsider_rand: [32]u8 = @splat(0x99);
     try musig2.nonceGen(
         &outsider_nonce,
         &outsider_sk.bytes,
@@ -219,7 +223,7 @@ pub fn main() !void {
         channel_key,
         sighash,
         null,
-        &@as([32]u8, @splat(0x99)),
+        &outsider_rand,
         io,
     );
     var outsider_secnonce = outsider_nonce.secnonce;

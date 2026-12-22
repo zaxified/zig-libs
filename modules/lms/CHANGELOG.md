@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL:** the `Position` after the last signature has `q[0] = 2^h` of the top tree (was all
+  zero) beside `exhausted = true`. A caller that saved only `q` restored such a key at leaf 0 and **signed at used
+  leaves again**; it now gets `error.InvalidPosition`. Positions saved before this change restore as before.
+- **2026-12-22** — **BREAKING:** caller-contract assertions (undefined behaviour in ReleaseFast) became errors.
+  `Tree.init` / `initParallel` / `initCached` / `initCachedParallel` and `LmsSecretKey.init` return the new
+  `TreeInitError` (`Allocator.Error` plus `InvalidLevels` for a mixed LMS / LM-OTS pair and `InvalidCacheHeight`);
+  `core.otsSign` returns `error{OutputTooSmall}![]u8` (a longer buffer is accepted) and `core.otsCandidate`
+  `error{InvalidLength}![32]u8`: add `try`. `Position.next` takes any position and any level list (it indexed past
+  its eight levels and overflowed at `maxInt(u32)`). README says how to restart a key.
+
 - **2026-11-28** — NO CONSUMER-VISIBLE CHANGE: whole-module mutation run; the stack probes now require each entry point's own burn length (a skipped `Tree.init` or sign burn passed before), a probe for `Tree.signWithRandomizer`, and 4 new tests.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `Tree.initCached`, `initParallel`, `initCachedParallel` (one task) (`src/stackprobe3_test.zig`). Clean. Test only.
 - **2026-11-24** — **New (opt-in):** parallel key generation. `Parallel{ .io, .threads }` with `Tree.initParallel` / `initCachedParallel`, `SecretKey.initParallel` (lower trees built at signing time use it too) and `SigningKey.initInPlaceParallel`: the independent height-`c` subtrees are taken from an atomic counter by the caller and up to `threads - 1` `std.Io.Group.concurrent` tasks (0 = the CPU count); keys and signatures are byte-identical to the serial build, and each worker wipes its stack like `Tree.init`. Default behaviour unchanged. H15/W4 in ReleaseFast: 10.0 s serial, 3.1 s on 4 tasks, 2.7 s on 8.

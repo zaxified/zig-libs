@@ -78,6 +78,14 @@ pub const TreeSignError = error{
     OutputTooSmall,
 };
 
+/// `Tree.init` and its variants, `LmsSecretKey.init`.
+pub const TreeInitError = Allocator.Error || error{
+    /// `lms` and `ots` differ in hash or length (one `H` per key, RFC 9858 §5).
+    InvalidLevels,
+    /// `initCached` / `initCachedParallel`: the cache height is above the tree's.
+    InvalidCacheHeight,
+};
+
 /// Opt-in multi-task key generation (cisco/hash-sigs' thread count): the
 /// `2^(h-c)` height-`c` subtrees of a `Tree` are independent, so up to `threads`
 /// tasks of `io` (the calling thread is one of them) take them from a shared
@@ -143,28 +151,43 @@ pub const Tree = struct {
     /// stack the body dirtied is zeroed. On error `out` holds no secret
     /// (`deinit` on it is a no-op).
     ///
-    /// `lms` and `ots` must use the same hash and length
-    /// (`lms.matches(ots)`, asserted). For a 24-byte set the SEED is
-    /// `seed[0..24]`.
-    pub fn init(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8) Allocator.Error!void {
+    /// `lms` and `ots` must use the same hash and length (`lms.matches(ots)`),
+    /// else `error.InvalidLevels`. For a 24-byte set the SEED is `seed[0..24]`.
+    pub fn init(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8) TreeInitError!void {
         return initCached(out, gpa, lms, ots, id, seed, cacheHeight(lms));
     }
 
     /// `init` with the subtrees spread over `par.io`'s tasks (see `Parallel`);
     /// the result is byte-identical to `init`.
-    pub fn initParallel(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, par: Parallel) Allocator.Error!void {
+    pub fn initParallel(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, par: Parallel) TreeInitError!void {
         return initCachedParallel(out, gpa, lms, ots, id, seed, cacheHeight(lms), par);
     }
 
-    /// `init` with an explicit cache height `c <= h`: nodes at heights `>= c`
-    /// are kept (`2^(h-c+1) - 1` of them), the `c` lowest path levels are
+    /// `init` with an explicit cache height `c <= h` (above it
+    /// `error.InvalidCacheHeight`): nodes at heights `>= c` are kept (`2^(h-c+1) - 1` of them), the `c` lowest path levels are
     /// recomputed per signature. Signatures are identical for every `c`.
-    pub fn initCached(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, c: u5) Allocator.Error!void {
-        return burn.run(burn.init_burn, Allocator.Error!void, build, .{ out, gpa, lms, ots, id, seed, c, null });
+    pub fn initCached(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, c: u5) TreeInitError!void {
+        try checkParams(out, gpa, lms, ots, id, c);
+        return initUnchecked(out, gpa, lms, ots, id, seed, c, null);
     }
 
     /// `initCached` with the subtrees spread over `par.io`'s tasks.
-    pub fn initCachedParallel(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, c: u5, par: Parallel) Allocator.Error!void {
+    pub fn initCachedParallel(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, c: u5, par: Parallel) TreeInitError!void {
+        try checkParams(out, gpa, lms, ots, id, c);
+        return initUnchecked(out, gpa, lms, ots, id, seed, c, par);
+    }
+
+    /// The caller's half of `build`'s contract. On error `out` is an empty
+    /// tree: no secret, and `deinit` on it is a no-op.
+    fn checkParams(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, c: u5) TreeInitError!void {
+        out.* = .{ .gpa = gpa, .lms = lms, .ots = ots, .id = id, .seed = @splat(0), .cache_h = c, .nodes = &.{} };
+        if (!lms.matches(ots)) return error.InvalidLevels;
+        if (c > lms.height()) return error.InvalidCacheHeight;
+    }
+
+    /// `initCached` / `initCachedParallel` for parameters already checked.
+    // secret-api-ok: the seed goes by pointer into `build`, which runs under `init_burn`
+    fn initUnchecked(out: *Tree, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8, c: u5, par: ?Parallel) Allocator.Error!void {
         return burn.run(burn.init_burn, Allocator.Error!void, build, .{ out, gpa, lms, ots, id, seed, c, par });
     }
 
@@ -298,7 +321,7 @@ pub const Tree = struct {
         const c = self.cache_h;
         const ots_len = self.ots.sigLen();
         std.mem.writeInt(u32, out[0..4], q, .big);
-        core.otsSign(self.ots, &self.id, q, &self.seed, rnd, msg, out[4..][0..ots_len]);
+        _ = core.otsSign(self.ots, &self.id, q, &self.seed, rnd, msg, out[4..][0..ots_len]) catch unreachable; // exactly `sigLen`
         std.mem.writeInt(u32, out[4 + ots_len ..][0..4], self.lms.typecode(), .big);
         const path = out[8 + ots_len ..];
         const m: usize = self.lms.mLen();
@@ -331,8 +354,11 @@ pub const LmsSecretKey = struct {
     q: u32,
 
     /// Builds the key into `out` (see `Tree.init`; the seed goes in by pointer).
+    /// It always starts at leaf 0. **After a restart** set `key.q` to the saved
+    /// value before the first `sign`: a key rebuilt from the same `(SEED, I)`
+    /// without it signs new messages at leaves already used.
     // secret-api-ok: a thin wrapper -- the seed goes by pointer into `Tree.init` (-> `initCached`, burned) and is never copied in this frame
-    pub fn init(out: *LmsSecretKey, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8) Allocator.Error!void {
+    pub fn init(out: *LmsSecretKey, gpa: Allocator, lms: ParamSet, ots: OtsParamSet, id: [id_len]u8, seed: *const [n]u8) TreeInitError!void {
         out.q = 0;
         return Tree.init(&out.tree, gpa, lms, ots, id, seed);
     }
@@ -366,20 +392,32 @@ pub const LmsSecretKey = struct {
 /// signs next. `q[L-1]` is the message leaf, `q[i]` the leaf that certified
 /// the level `i+1` tree. Persist this (with the secret seed, `I_0` and the
 /// level list) before releasing each signature.
+///
+/// To restart, pass the saved value to `SecretKey.init` as `restore_at`, with
+/// the same SEED, `I_0` and level list: another list derives other lower
+/// trees, and the parent leaves in `q` would sign those too.
 pub const Position = struct {
     q: [max_levels]u32 = @splat(0),
-    /// Set once the last leaf of the last tree has been used.
+    /// Set once the last leaf of the last tree has been used. `q[0]` is then
+    /// the top tree's leaf count, one past its last leaf, so a caller that
+    /// saved only `q` gets `error.InvalidPosition` instead of a key at leaf 0.
     exhausted: bool = false,
 
-    /// The position after one more signature (mixed-radix increment).
+    /// The position after one more signature (mixed-radix increment). It is
+    /// exhausted for an exhausted `self` and for a `levels` no key can have
+    /// (`levels.len` outside 1..8).
     pub fn next(self: Position, levels: []const Level) Position {
         var p = self;
-        var i = levels.len;
-        while (i > 0) {
-            i -= 1;
-            p.q[i] += 1;
-            if (p.q[i] < levels[i].lms.leaves()) return p;
-            p.q[i] = 0;
+        if (p.exhausted) return p;
+        if (levels.len >= 1 and levels.len <= max_levels) {
+            var i = levels.len;
+            while (i > 0) {
+                i -= 1;
+                p.q[i] +|= 1;
+                if (p.q[i] < levels[i].lms.leaves()) return p;
+                p.q[i] = 0;
+            }
+            p.q[0] = levels[0].lms.leaves();
         }
         p.exhausted = true;
         return p;
@@ -439,7 +477,8 @@ pub const SecretKey = struct {
     /// `seed` is the secret (by pointer, so no frame holds a copy) and `id`
     /// the 16-byte identifier of the top tree, both per Appendix A; the caller
     /// supplies them (no RNG in this module) from a CSPRNG. `restore_at`
-    /// restores an existing key; null starts at 0. On error `out` holds no
+    /// restores an existing key (the last persisted `Position`, see there);
+    /// null starts at 0, so it is for a new SEED only. On error `out` holds no
     /// secret.
     // secret-api-ok: the seed arrives by pointer, is copied only into the caller's `out`, and the tree build runs under `Tree.initCached`'s burn
     pub fn init(out: *SecretKey, gpa: Allocator, levels: []const Level, seed: *const [n]u8, id: [id_len]u8, restore_at: ?Position) InitError!void {
@@ -474,11 +513,8 @@ pub const SecretKey = struct {
         };
         @memcpy(out.levels[0..levels.len], levels);
         out.trees[0] = @as(Tree, undefined);
-        const built = if (par) |p|
-            Tree.initParallel(&out.trees[0].?, gpa, levels[0].lms, levels[0].ots, id, seed, p)
-        else
-            Tree.init(&out.trees[0].?, gpa, levels[0].lms, levels[0].ots, id, seed);
-        built catch |e| {
+        const top = levels[0]; // checked above
+        Tree.initUnchecked(&out.trees[0].?, gpa, top.lms, top.ots, id, seed, cacheHeight(top.lms), par) catch |e| {
             out.trees[0] = null;
             std.crypto.secureZero(u8, &out.seed);
             return e;
@@ -575,11 +611,7 @@ pub const SecretKey = struct {
             const lv = self.levels[i];
             self.trees[i] = @as(Tree, undefined);
             const tree = &self.trees[i].?;
-            const built = if (self.par) |p|
-                Tree.initParallel(tree, self.gpa, lv.lms, lv.ots, child_id, &child_seed, p)
-            else
-                Tree.init(tree, self.gpa, lv.lms, lv.ots, child_id, &child_seed);
-            built catch |e| {
+            Tree.initUnchecked(tree, self.gpa, lv.lms, lv.ots, child_id, &child_seed, cacheHeight(lv.lms), self.par) catch |e| {
                 self.trees[i] = null;
                 return e;
             };

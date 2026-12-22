@@ -321,7 +321,7 @@ fn buildNeedles(needles: *Needles, used: ?u32) void {
                 var masked: [n]u8 = undefined;
                 for (&masked, value, bm) |*o, x, y| o.* = x ^ y;
                 needles.addValue(if (is_used) 4 else 5, &masked);
-                xmss.chain(&value, pos, 1, &pub_seed, &a);
+                xmss.chain(&value, pos, 1, &pub_seed, &a) catch unreachable;
             }
         }
     }

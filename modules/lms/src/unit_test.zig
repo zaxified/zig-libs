@@ -737,7 +737,7 @@ test "HSS: a position persisted as exhausted restores as exhausted and never sig
     last.q[1] = 31;
     const done = last.next(&levels);
     try std.testing.expect(done.exhausted);
-    try std.testing.expectEqual(@as(u32, 0), done.q[0]);
+    try std.testing.expectEqual(@as(u32, 32), done.q[0]); // one past the last leaf
     try std.testing.expectEqual(@as(u32, 0), done.q[1]);
     var sk: lms.SecretKey = undefined;
     try lms.SecretKey.init(&sk, gpa, &levels, &seedOf(2), idOf(2), done);
@@ -791,7 +791,7 @@ test "SigningKey: the position is durable before any signature byte exists; the 
         const sig = try handle.sign("m", buf);
         try std.testing.expect(!probe.bad);
         try std.testing.expectEqual(i + 1, probe.calls);
-        try std.testing.expectEqual(@as(u32, @intCast(i + 1)) % 32, probe.last.q[0]);
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), probe.last.q[0]);
         try std.testing.expectEqual(i == 31, probe.last.exhausted);
         try std.testing.expectEqual(@as(u32, @intCast(i)), std.mem.readInt(u32, sig[4..8], .big));
     }
@@ -1193,4 +1193,88 @@ test "mutation 2026-11-28: a restored exhausted position needs no valid leaf ind
     const nine: [9]Level = @splat(.{ .lms = .sha256_m32_h5, .ots = .sha256_n32_w8 });
     try std.testing.expectEqual(@as(usize, 0), lms.hssSignatureLength(&nine));
     try std.testing.expect(lms.hssSignatureLength(&levels) > 0);
+}
+
+test "sweep: Tree.init and LmsSecretKey.init refuse a mixed parameter pair and a cache height above h" {
+    const seed = seedOf(5);
+    const id = idOf(6);
+    var t: lms.Tree = undefined;
+    // SHA-256/256 tree over SHAKE256/256 and SHA-256/192 one-time keys.
+    inline for (.{ lms.OtsParamSet.shake_n32_w8, lms.OtsParamSet.sha256_n24_w8 }) |ots| {
+        try std.testing.expectError(error.InvalidLevels, lms.Tree.init(&t, gpa, .sha256_m32_h5, ots, id, &seed));
+        try std.testing.expect(std.mem.allEqual(u8, &t.seed, 0)); // no secret left behind
+        try std.testing.expectEqual(@as(usize, 0), t.nodes.len);
+        t.deinit(); // and nothing to free
+        const par: lms.Parallel = .{ .io = std.testing.io, .threads = 1 };
+        try std.testing.expectError(error.InvalidLevels, lms.Tree.initParallel(&t, gpa, .sha256_m32_h5, ots, id, &seed, par));
+        try std.testing.expectError(error.InvalidLevels, lms.Tree.initCachedParallel(&t, gpa, .sha256_m32_h5, ots, id, &seed, 0, par));
+        var key: lms.LmsSecretKey = undefined;
+        try std.testing.expectError(error.InvalidLevels, lms.LmsSecretKey.init(&key, gpa, .sha256_m32_h5, ots, id, &seed));
+        key.deinit();
+    }
+    for ([_]u5{ 6, 31 }) |c| {
+        try std.testing.expectError(error.InvalidCacheHeight, lms.Tree.initCached(&t, gpa, .sha256_m32_h5, .sha256_n32_w1, id, &seed, c));
+        try std.testing.expectError(error.InvalidCacheHeight, lms.Tree.initCachedParallel(&t, gpa, .sha256_m32_h5, .sha256_n32_w1, id, &seed, c, .{ .io = std.testing.io, .threads = 1 }));
+        t.deinit();
+    }
+}
+
+test "sweep: core.otsSign refuses a short buffer, core.otsCandidate a wrong y length" {
+    const seed = seedOf(5);
+    const id = idOf(6);
+    const rnd: [32]u8 = @splat(7);
+    const ots: lms.OtsParamSet = .sha256_n32_w8;
+    const len = ots.sigLen();
+    var buf: [2000]u8 = @splat(0xa5);
+    try std.testing.expectError(error.OutputTooSmall, core.otsSign(ots, &id, 3, &seed, &rnd, "m", buf[0 .. len - 1]));
+    try std.testing.expectError(error.OutputTooSmall, core.otsSign(ots, &id, 3, &seed, &rnd, "m", &.{}));
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0xa5));
+    const sig = try core.otsSign(ots, &id, 3, &seed, &rnd, "m", &buf);
+    try std.testing.expectEqual(len, sig.len);
+    try std.testing.expectEqual(@as(u8, 0xa5), buf[len]);
+    const y = sig[4 + 32 ..];
+    const k = core.otsPublicKeyHash(ots, &id, 3, &seed);
+    try std.testing.expectEqualSlices(u8, &k, &try core.otsCandidate(ots, &id, 3, &rnd, y, "m"));
+    try std.testing.expectError(error.InvalidLength, core.otsCandidate(ots, &id, 3, &rnd, y[0 .. y.len - 1], "m"));
+    try std.testing.expectError(error.InvalidLength, core.otsCandidate(ots, &id, 3, &rnd, buf[36 .. len + 1], "m"));
+    try std.testing.expectError(error.InvalidLength, core.otsCandidate(ots, &id, 3, &rnd, &.{}, "m"));
+}
+
+test "sweep: Position.next takes any position and any level list" {
+    const lv: Level = .{ .lms = .sha256_m32_h5, .ots = .sha256_n32_w1 };
+    const top: Level = .{ .lms = .sha256_m32_h10, .ots = .sha256_n32_w1 };
+    const wild: lms.Position = .{ .q = @splat(std.math.maxInt(u32)) };
+    const p = wild.next(&.{ top, lv });
+    try std.testing.expect(p.exhausted);
+    try std.testing.expectEqual(@as(u32, 1024), p.q[0]); // the TOP tree's leaf count
+    // No key has 0 or 9 levels: nothing to advance, so never a usable leaf.
+    const nine: [9]Level = @splat(lv);
+    try std.testing.expect((lms.Position{}).next(&nine).exhausted);
+    try std.testing.expect((lms.Position{}).next(&.{}).exhausted);
+    // Eight is the most, and its last digit is the message leaf.
+    const eight = (lms.Position{}).next(nine[0..8]);
+    try std.testing.expect(!eight.exhausted);
+    try std.testing.expectEqual(@as(u32, 1), eight.q[7]);
+    // One level: 31 is the last leaf; the position after it, and after that.
+    const end = (lms.Position{ .q = @splat(31) }).next(&.{lv});
+    try std.testing.expect(end.exhausted);
+    try std.testing.expectEqual(end, end.next(&.{lv}));
+    // Two levels: the exhausted position stays as it is, lower digits too.
+    try std.testing.expectEqual(p, p.next(&.{ top, lv }));
+}
+
+test "sweep: an exhausted position saved without its flag does not restore as a fresh key" {
+    const levels: [2]Level = @splat(.{ .lms = .sha256_m32_h5, .ots = .sha256_n32_w8 });
+    const seed = seedOf(5);
+    var log: Log = .{};
+    var handle: lms.SigningKey = undefined;
+    try lms.SigningKey.initInPlace(&handle, gpa, &levels, &seed, idOf(6), .{ .q = .{ 31, 31, 0, 0, 0, 0, 0, 0 } }, log.hook());
+    defer handle.deinit();
+    const buf = try gpa.alloc(u8, handle.sk.signatureLength());
+    defer gpa.free(buf);
+    _ = try handle.sign("last", buf);
+    try std.testing.expect(log.last.exhausted);
+    // The caller stored the leaf indices only: leaf (0, 0) would be the key's first again.
+    var again: lms.SecretKey = undefined;
+    try std.testing.expectError(error.InvalidPosition, lms.SecretKey.init(&again, gpa, &levels, &seed, idOf(6), .{ .q = log.last.q }));
 }
