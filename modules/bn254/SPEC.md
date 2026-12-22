@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BN254_FUZZ; ecadd and ecmul at 1/4, ecpairing at 1/10, algebra at 1/100 of it) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (a degenerate pairing walk gives zero instead of a trap; `Fr.reduceWide` takes any length)
 
-**Performance:** ref 1.84–1.93× gnark-crypto v0.19.2 · fastest ? (measured 2026-11-24)
+**Performance:** ref 1.98–2.32× gnark-crypto v0.19.2 · fastest ? (measured 2026-12-22)
 
 **Known defects:** none recorded
 
@@ -262,7 +262,9 @@ re-verification — byte-exact-checked against the pinned KAT vectors.
 **Performance.** `zig build bench-bn254` (`tools/bench.zig`, Go side `tools/go_bench`, gnark-crypto v0.19.2 from the
 module cache, offline): e(P, Q), the two-pair check and the two-pair Miller loop; the sides agree on the check's
 verdict (gnark's final exponentiation returns a fixed power of the canonical pairing, so values are not compared).
-2026-11-24: 1.84–1.93× gnark (the card line). Before the walk changes the same bench read 3.49–4.95×. In-process
+2026-12-22, three runs: 1.98–2.32× gnark (the card line). 2026-11-24 read 1.84–1.93×; the binary of that day reads
+1.85–2.14× now, so the host moved, not the code. The degenerate-walk flag and the zero test of the final exponentiation
+(2026-12-22) cost 1–3 %, at the edge of the noise. Before the walk changes the same bench read 3.49–4.95×. In-process
 A/B (`BN254_BENCH=1`, `pairing.zig`'s bench test, 2-pair Miller loop): projective steps 0.33×, NAF 0.91×, sparse
 fold 0.92×, shared walk 0.96× (the last three within the loaded host's spread individually), all together 0.23×
 (2-pair pairing check 0.35×).
