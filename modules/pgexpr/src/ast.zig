@@ -136,7 +136,7 @@ pub const Value = union(enum) {
 /// `numeric(p, s)` and `varchar(n)` of a cast.
 pub const Mod = union(enum) {
     none,
-    numeric: struct { precision: u16, scale: u16 },
+    numeric: struct { precision: u16, scale: i16 },
     length: u32,
     /// Places of a second of a `timestamp(p)`, `time(p)`, `interval(p)`.
     precision: u8,

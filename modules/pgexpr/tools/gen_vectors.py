@@ -72,6 +72,15 @@ EDGES = [
     # types
     "t = 'abc'", "t <> 'abc'", "coalesce(t, 'x')", "i + '1'", "'1' + i", "d - '2026-01-01'", "'2026-02-01' - d", "b::boolean", "d::date", "i::integer",
     "nullif(i, p)", "nullif('12', i)", "nullif(s, l)", "nullif(l, s)", "p::numeric(1)", "0.5::numeric(1)", "n::numeric(1000)", "p::numeric(0)",
+    # PostgreSQL 15: a negative scale rounds to tens, hundreds…; a scale above the precision leaves no digit before the point
+    "p::numeric(4,-1)", "p::numeric(3,-2)", "p::numeric(1,-1)", "p::numeric(3,-3)", "n::numeric(40,-5)", "n::numeric(5,-30)", "l::numeric(12,-2)",
+    "i::numeric(3,-1)", "i::numeric(2,-5)", "s::numeric(1,-4)", "q::numeric(2,3)", "q::numeric(1,4)", "n::numeric(3,6)", "p::numeric(3,5)",
+    "0.5::numeric(1,-1)", "5::numeric(1,-1)", "15::numeric(1,-1)", "95::numeric(1,-1)", "-15::numeric(1,-1)", "1234.5678::numeric(3,-1)",
+    "99999::numeric(2,-3)", "99500::numeric(2,-3)", "0::numeric(2,-3)", "0.0004::numeric(2,5)", "0.00012::numeric(2,5)", "0.000124::numeric(2,5)",
+    "0.0001::numeric(1,5)", "-0.00012::numeric(2,5)", "0.000995::numeric(2,5)", "1::numeric(1,1)", "0.5::numeric(1,1)", "0.95::numeric(1,1)",
+    "n::numeric(1000,1000)", "p::numeric(1,1000)", "p::numeric(1,-1000)", "p::numeric(1,1001)", "p::numeric(1,-1001)", "p::numeric(5,-0)",
+    "p::numeric(5, - 2)", "p::numeric(5,+2)", "p::numeric(-1)", "p::numeric(-1,-1)", "p::numeric(3,--2)", "cast(p as numeric(3,-1))", "p::decimal(3,-1)",
+    "p::numeric(4,-1) + 1", "round(p::numeric(4,-1), 1)", "p::numeric(4,-1) = 20", "-p::numeric(3,-2)", "coalesce(n::numeric(40,-5), 1)",
     "p::numeric(1001)", "i::int4(3)", "t::text(3)", "t::varchar(3, 2)", "t::varchar(0)", "i = t", "d = t", "b = i", "case when i then 1 end",
     # functions
     "length(i)", "length(b)", "length()", "length(t, t)", "left(i, 1)", "left(t, 9000000000)", "left(t)", "left(t, '2')", "round(p, '1')", "round(t)",

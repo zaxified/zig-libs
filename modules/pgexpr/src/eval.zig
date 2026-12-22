@@ -522,9 +522,13 @@ const Ctx = struct {
             .none => return if (r == .int) .{ .int = try inRange(r.int, to) } else r,
             .length => |n| return .{ .text = prefix(r.text, n) },
             .numeric => |m| {
+                // PostgreSQL 15+ (`apply_typmod`): rounded at the scale (a negative one rounds to
+                // tens, hundreds…), then no more digits than the precision allows; the result of a
+                // negative scale is written with no places. A scale above the precision leaves no
+                // digit before the point and `scale - precision` zeros after it.
                 const d = try scaled(c.a, r.numeric, m.scale, .half_up);
                 if (!d.isZero() and try d.precision(c.a) > m.precision) return error.OutOfRange;
-                return .{ .numeric = d };
+                return .{ .numeric = if (m.scale < 0) try scaled(c.a, d, 0, .half_up) else d };
             },
         }
     }
