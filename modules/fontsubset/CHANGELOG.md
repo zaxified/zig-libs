@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL, not breaking (same glyphs and rules, fewer bytes):** a web font's
+  `GSUB`, `GPOS` and `GDEF` are packed as fontTools' packer packs them: equal subtables (coverages,
+  class definitions, rule sets, anchors, devices, features, lookups) written once, in its order,
+  Extension lookups only when a 16-bit offset would overflow otherwise; a single substitution
+  whose glyphs all move by one delta is written in format 1. Every table is now the size fontTools
+  writes for the same content (Inter's GSUB 5 162 → 2 028 bytes, fontTools 1 992; GPOS 3 920 →
+  3 890, fontTools 3 830; SPEC § Anchoring).
 - **2026-12-22** — **BREAKING (exhaustive switches over `SubsetError`); ADDITIVE; BEHAVIOURAL:**
   a variable TrueType font is no longer refused with `VariableFont`: every subset of it is a
   static instance, as fontTools' instancer writes it with every axis pinned (`gvar` deltas with

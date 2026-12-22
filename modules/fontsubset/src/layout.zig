@@ -322,14 +322,36 @@ fn valueSize(f: u16) usize {
 
 // ── writing ────────────────────────────────────────────────────────────────
 
-/// A table written front to back: a parent's fixed part first, its children
-/// behind it, every offset counted from the start of the table holding it.
+/// A table written front to back as a tree: a parent's fixed part first, its
+/// children behind it. Offsets are not filled in here but recorded (`links`);
+/// `pack` lays the tables out again, equal ones once.
 const W = struct {
     gpa: Allocator,
     buf: std.ArrayList(u8) = .empty,
+    links: std.ArrayList(Link) = .empty,
+    /// Tables whose coverage goes behind their other children (fontTools'
+    /// `sortCoverageLast` of alternate and ligature substitution).
+    coverage_last: std.ArrayList(usize) = .empty,
+
+    const Mark = struct { buf: usize, links: usize, coverage_last: usize };
 
     fn pos(w: *const W) usize {
         return w.buf.items.len;
+    }
+
+    fn mark(w: *const W) Mark {
+        return .{ .buf = w.buf.items.len, .links = w.links.items.len, .coverage_last = w.coverage_last.items.len };
+    }
+
+    /// Back to `m`: what was written since is gone.
+    fn reset(w: *W, m: Mark) void {
+        w.buf.shrinkRetainingCapacity(m.buf);
+        w.links.shrinkRetainingCapacity(m.links);
+        w.coverage_last.shrinkRetainingCapacity(m.coverage_last);
+    }
+
+    fn clear(w: *W) void {
+        w.reset(.{ .buf = 0, .links = 0, .coverage_last = 0 });
     }
 
     fn int(w: *W, comptime T: type, v: T) Error!void {
@@ -353,18 +375,228 @@ const W = struct {
         std.mem.writeInt(T, w.buf.items[field..][0..@divExact(@bitSizeOf(T), 8)], v, .big);
     }
 
-    /// Points the 16-bit offset at `field`, counted from `base`, at what is
-    /// written next.
-    fn link(w: *W, field: usize, base: usize) WriteError!void {
-        const d = w.pos() - base;
-        if (d > 0xffff) return error.Overflow;
-        w.put(u16, field, @intCast(d));
+    /// The 16-bit offset at `field` of the table that starts at `base` points
+    /// at what is written next.
+    fn link(w: *W, field: usize, base: usize) Error!void {
+        try w.links.append(w.gpa, .{ .field = field, .base = base, .target = w.pos(), .size = 2 });
     }
 
-    fn link32(w: *W, field: usize, base: usize) WriteError!void {
-        const d = w.pos() - base;
-        if (d > 0xffffffff) return error.Overflow;
-        w.put(u32, field, @intCast(d));
+    fn link32(w: *W, field: usize, base: usize) Error!void {
+        try w.links.append(w.gpa, .{ .field = field, .base = base, .target = w.pos(), .size = 4 });
+    }
+
+    /// An Extension subtable's 32-bit offset: what it points to is packed on
+    /// its own, shared with nothing outside it (fontTools).
+    fn extension(w: *W, field: usize, base: usize) Error!void {
+        try w.links.append(w.gpa, .{ .field = field, .base = base, .target = w.pos(), .size = 4, .ext = true });
+    }
+};
+
+// ── packing ────────────────────────────────────────────────────────────────
+
+/// An offset of the tree `W` wrote: at `field` of the table starting at
+/// `base`, to the table written at `target`.
+const Link = struct { field: usize, base: usize, target: usize, size: u8, ext: bool = false };
+
+/// A table of the packed graph: its own bytes (offsets zero), its offsets.
+const Node = struct {
+    own: []u8,
+    edges: []Edge,
+    coverage_last: bool,
+    /// An Extension subtable: what it points to is packed apart.
+    ext: bool,
+};
+
+const Edge = struct { at: usize, size: u8, child: u32 };
+
+/// Where a table lands: `domain` 0 is the table, each Extension subtable's
+/// child opens a domain of its own.
+const Placed = struct { node: u32, domain: u32 };
+
+/// Lays out the tree `w` wrote as fontTools' packer does (`otBase`
+/// `OTTableWriter`, without HarfBuzz's repacker): tables with the same bytes
+/// and the same children are written once and every offset to them points
+/// there (`_doneWriting`), except the three lists under a GSUB or GPOS
+/// header (`share_top` false: fontTools' `DontShare`) and across Extension
+/// subtables; then each table comes before its children, a table named twice
+/// after the last parent that names it (`_gatherTables`), a coverage of an
+/// alternate or ligature substitution behind the subtable's other children.
+/// `error.Overflow` when an offset does not fit its field.
+fn pack(arena: Allocator, w: *const W, share_top: bool) WriteError![]u8 {
+    const buf = w.buf.items;
+    // the tables: the root and every target; each one's own bytes run up to
+    // the next one's start (`W` writes a table's fixed part before its children)
+    var starts: std.ArrayList(usize) = .empty;
+    try starts.append(arena, 0);
+    for (w.links.items) |l| try starts.append(arena, l.target);
+    std.sort.pdq(usize, starts.items, {}, std.sort.asc(usize));
+    const n = uniqSorted(usize, starts.items).len;
+    const tables = starts.items[0..n];
+    // by field: each table's offsets are then one run
+    const links = try arena.dupe(Link, w.links.items);
+    std.sort.pdq(Link, links, {}, struct {
+        fn less(_: void, a: Link, b: Link) bool {
+            return a.field < b.field;
+        }
+    }.less);
+    const cov_last = try arena.dupe(usize, w.coverage_last.items);
+    std.sort.pdq(usize, cov_last, {}, std.sort.asc(usize));
+    // the tables the root points to
+    var top_list: std.ArrayList(usize) = .empty;
+    for (links) |l| if (l.base == 0) try top_list.append(arena, l.target);
+    std.sort.pdq(usize, top_list.items, {}, std.sort.asc(usize));
+    const top_tables = top_list.items;
+
+    // children before parents (a child is written behind its parent): equal
+    // tables get one node
+    const canon = try arena.alloc(u32, n);
+    var nodes: std.ArrayList(Node) = .empty;
+    var interned: std.StringHashMapUnmanaged(u32) = .empty;
+    var key: std.ArrayList(u8) = .empty;
+    var run_end = links.len;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const start = tables[i];
+        const end = if (i + 1 < n) tables[i + 1] else buf.len;
+        var first = run_end;
+        while (first > 0 and links[first - 1].field >= start) first -= 1;
+        const own_links = links[first..run_end];
+        run_end = first;
+        const own = try arena.dupe(u8, buf[start..end]);
+        const edges = try arena.alloc(Edge, own_links.len);
+        var ext = false;
+        var top = false;
+        for (own_links, edges) |l, *e| {
+            std.debug.assert(l.base == start and l.field + l.size <= end);
+            @memset(own[l.field - start ..][0..l.size], 0);
+            e.* = .{ .at = l.field - start, .size = l.size, .child = canon[indexOf(tables, l.target)] };
+            ext = ext or l.ext;
+        }
+        if (!share_top) top = indexOfOpt(top_tables, start) != null;
+        const node: Node = .{ .own = own, .edges = edges, .coverage_last = indexOfOpt(cov_last, start) != null, .ext = ext };
+        if (top or i == 0) {
+            canon[i] = @intCast(nodes.items.len);
+            try nodes.append(arena, node);
+            continue;
+        }
+        key.clearRetainingCapacity();
+        try key.print(arena, "{d}:{d}:", .{ own.len, @intFromBool(node.coverage_last) });
+        try key.appendSlice(arena, own);
+        for (edges) |e| try key.print(arena, ",{d}/{d}/{d}", .{ e.at, e.size, e.child });
+        const got = try interned.getOrPut(arena, key.items);
+        if (!got.found_existing) {
+            got.key_ptr.* = try arena.dupe(u8, key.items);
+            got.value_ptr.* = @intCast(nodes.items.len);
+            try nodes.append(arena, node);
+        }
+        canon[i] = got.value_ptr.*;
+    }
+
+    // the order, fontTools' `_gatherTables`: every table before its children
+    var g: Gather = .{
+        .arena = arena,
+        .nodes = nodes.items,
+        .main_done = try arena.alloc(bool, nodes.items.len),
+        .ext_done = try arena.alloc(u32, nodes.items.len),
+        .ext_domain = try arena.alloc(u32, nodes.items.len),
+    };
+    @memset(g.main_done, false);
+    @memset(g.ext_done, 0);
+    try g.gather(canon[0], 0);
+    std.mem.reverse(Placed, g.main.items);
+    std.mem.reverse(Placed, g.ext.items);
+
+    var place_of: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    var size: usize = 0;
+    for ([_][]const Placed{ g.main.items, g.ext.items }) |list| for (list) |p| {
+        try place_of.put(arena, placeKey(p), size);
+        size += nodes.items[p.node].own.len;
+    };
+    var out = try arena.alloc(u8, size);
+    var pos: usize = 0;
+    for ([_][]const Placed{ g.main.items, g.ext.items }) |list| for (list) |p| {
+        const node = nodes.items[p.node];
+        @memcpy(out[pos..][0..node.own.len], node.own);
+        for (node.edges) |e| {
+            const domain = if (node.ext) g.ext_domain[p.node] else p.domain;
+            const child = place_of.get(placeKey(.{ .node = e.child, .domain = domain })).?;
+            if (child < pos) return error.Overflow;
+            const off = child - pos;
+            if (off > @as(u64, if (e.size == 2) 0xffff else 0xffffffff)) return error.Overflow;
+            if (e.size == 2) {
+                std.mem.writeInt(u16, out[pos + e.at ..][0..2], @intCast(off), .big);
+            } else std.mem.writeInt(u32, out[pos + e.at ..][0..4], @intCast(off), .big);
+        }
+        pos += node.own.len;
+    };
+    return out;
+}
+
+fn placeKey(p: Placed) u64 {
+    return @as(u64, p.domain) << 32 | p.node;
+}
+
+fn uniqSorted(comptime T: type, items: []T) []T {
+    var k: usize = 0;
+    for (items) |v| {
+        if (k > 0 and items[k - 1] == v) continue;
+        items[k] = v;
+        k += 1;
+    }
+    return items[0..k];
+}
+
+fn indexOfOpt(sorted: []const usize, v: usize) ?usize {
+    return std.sort.binarySearch(usize, sorted, v, struct {
+        fn order(k: usize, x: usize) std.math.Order {
+            return std.math.order(k, x);
+        }
+    }.order);
+}
+
+fn indexOf(sorted: []const usize, v: usize) usize {
+    return indexOfOpt(sorted, v).?;
+}
+
+const Gather = struct {
+    arena: Allocator,
+    nodes: []const Node,
+    main_done: []bool,
+    /// The domain an Extension subtable's child was last gathered in.
+    ext_done: []u32,
+    /// The domain each Extension subtable opened.
+    ext_domain: []u32,
+    domains: u32 = 0,
+    main: std.ArrayList(Placed) = .empty,
+    ext: std.ArrayList(Placed) = .empty,
+
+    fn done(g: *const Gather, node: u32, domain: u32) bool {
+        return if (domain == 0) g.main_done[node] else g.ext_done[node] == domain;
+    }
+
+    /// A table after its children, these in reverse; the list is turned
+    /// round at the end.
+    fn gather(g: *Gather, node: u32, domain: u32) Error!void {
+        if (domain == 0) g.main_done[node] = true else g.ext_done[node] = domain;
+        const nd = g.nodes[node];
+        var inner = domain;
+        if (nd.ext) {
+            g.domains += 1;
+            inner = g.domains;
+            g.ext_domain[node] = inner;
+        }
+        if (nd.coverage_last) for (nd.edges) |e| {
+            if (e.at == 2 and !g.done(e.child, inner)) try g.gather(e.child, inner);
+        };
+        var k = nd.edges.len;
+        while (k > 0) {
+            k -= 1;
+            const e = nd.edges[k];
+            if (nd.coverage_last and e.at == 2) continue;
+            if (!g.done(e.child, inner)) try g.gather(e.child, inner);
+        }
+        try (if (domain == 0) &g.main else &g.ext).append(g.arena, .{ .node = node, .domain = domain });
     }
 };
 
@@ -453,7 +685,7 @@ const Child = struct {
 const Later = std.ArrayList(Child);
 
 /// Writes the children of the table that starts at `base`.
-fn flush(cx: *Cx, w: *W, base: usize, later: *Later) WriteError!void {
+fn flush(cx: *Cx, w: *W, base: usize, later: *Later) Error!void {
     for (later.items) |c| {
         try w.link(c.field, base);
         switch (c.what) {
@@ -484,7 +716,7 @@ fn copyValue(cx: *Cx, w: *W, f: u16, src: []const u8, off: usize, src_base: []co
 
 /// An anchor with its devices behind it. Without hinting a contour point
 /// (format 2) and pixel-size devices go, as fontTools' `prune_hints`.
-fn writeAnchor(cx: *Cx, w: *W, a: []const u8) WriteError!void {
+fn writeAnchor(cx: *Cx, w: *W, a: []const u8) Error!void {
     const format = try at(u16, a, 0);
     const x = try at(u16, a, 2);
     const y = try at(u16, a, 4);
@@ -574,7 +806,7 @@ const ClassMap = struct {
 
 // ── GSUB subtables ─────────────────────────────────────────────────────────
 
-fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn singleSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
@@ -591,6 +823,20 @@ fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     if (ents.items.len == 0) return false;
     sortEnts(ents.items);
     const base = w.pos();
+    // format 1 when every glyph moves by the same delta, as fontTools'
+    // `SingleSubst.preWrite` chooses
+    const delta: u16 = @as(u16, @intCast(ents.items[0].i)) -% ents.items[0].g;
+    const constant = for (ents.items) |e| {
+        if (e.g +% delta != e.i) break false;
+    } else true;
+    if (constant) {
+        try w.int(u16, 1);
+        const cov_at = try w.hole(2);
+        try w.int(u16, delta);
+        try w.link(cov_at, base);
+        try writeCoverage(w, try glyphsOf(cx, ents.items));
+        return true;
+    }
     try w.int(u16, 2);
     const cov_at = try w.hole(2);
     try w.int(u16, @intCast(ents.items.len));
@@ -602,7 +848,7 @@ fn singleSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
 
 /// Multiple (a glyph to a sequence: every glyph of it kept) and alternate
 /// substitution (a glyph to a choice: the kept ones, at least one).
-fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
+fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const count = try at(u16, d, 4);
@@ -623,6 +869,7 @@ fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
     }
     if (ents.items.len == 0) return false;
     const base = w.pos();
+    if (alternate) try w.coverage_last.append(w.gpa, base);
     try w.int(u16, 1);
     const cov_at = try w.hole(2);
     try w.int(u16, @intCast(ents.items.len));
@@ -644,7 +891,7 @@ fn sequences(cx: *Cx, d: []const u8, w: *W, alternate: bool) WriteError!bool {
     return true;
 }
 
-fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     var ents: std.ArrayList(Ent) = .empty;
@@ -669,6 +916,7 @@ fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     }
     if (ents.items.len == 0) return false;
     const base = w.pos();
+    try w.coverage_last.append(w.gpa, base);
     try w.int(u16, 1);
     const cov_at = try w.hole(2);
     try w.int(u16, @intCast(ents.items.len));
@@ -693,7 +941,7 @@ fn ligatureSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
 }
 
 /// Reverse chaining single substitution (GSUB 8).
-fn reverseSubst(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn reverseSubst(cx: *Cx, d: []const u8, w: *W) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const back: usize = try at(u16, d, 4);
@@ -810,7 +1058,7 @@ fn writeRule(cx: *Cx, w: *W, r: Rule, chain: bool, maps: ?*const [3]ClassMap) Er
     }
 }
 
-fn context(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn context(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     return switch (try at(u16, d, 0)) {
         1 => contextGlyphs(cx, d, w, chain),
         2 => contextClasses(cx, d, w, chain),
@@ -820,7 +1068,7 @@ fn context(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
 }
 
 /// Writes rule sets (null ones as offset 0) behind the offsets at `offs`.
-fn writeRuleSets(cx: *Cx, w: *W, base: usize, offs: usize, sets: []const ?[]const Rule, chain: bool, maps: ?*const [3]ClassMap) WriteError!void {
+fn writeRuleSets(cx: *Cx, w: *W, base: usize, offs: usize, sets: []const ?[]const Rule, chain: bool, maps: ?*const [3]ClassMap) Error!void {
     for (sets, 0..) |set, k| {
         const rules = set orelse continue;
         try w.link(offs + k * 2, base);
@@ -852,7 +1100,7 @@ fn keptRules(cx: *Cx, set: []const u8, chain: bool, maps: ?*const [3]ClassMap) E
     return if (rules.items.len == 0) null else rules.items;
 }
 
-fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     const cov = try Coverage.read(cx, try need(d, 2));
     var ents: std.ArrayList(Ent) = .empty;
     var sets: std.ArrayList(?[]const Rule) = .empty;
@@ -874,7 +1122,7 @@ fn contextGlyphs(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
     return true;
 }
 
-fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     const cov = try Coverage.read(cx, try need(d, 2));
     const covered = try keptOf(cx, cov, std.math.maxInt(usize));
     if (covered.len == 0) return false;
@@ -924,7 +1172,7 @@ fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
     return true;
 }
 
-fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool {
+fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     var counts: [3]usize = .{ 0, 0, 0 };
     var fields: [3]usize = .{ 0, 0, 0 };
     var records: []const u8 = undefined;
@@ -977,7 +1225,7 @@ fn contextCoverages(cx: *Cx, d: []const u8, w: *W, chain: bool) WriteError!bool 
 
 // ── GPOS subtables ─────────────────────────────────────────────────────────
 
-fn singlePos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn singlePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     if (format != 1 and format != 2) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
@@ -1003,7 +1251,7 @@ fn singlePos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     return true;
 }
 
-fn pairPos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn pairPos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     const format = try at(u16, d, 0);
     const cov = try Coverage.read(cx, try need(d, 2));
     const vf1 = try at(u16, d, 4);
@@ -1089,7 +1337,7 @@ fn pairPos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
     }
 }
 
-fn cursivePos(cx: *Cx, d: []const u8, w: *W) WriteError!bool {
+fn cursivePos(cx: *Cx, d: []const u8, w: *W) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const cov = try Coverage.read(cx, try need(d, 2));
     const ents = try keptOf(cx, cov, try at(u16, d, 4));
@@ -1114,7 +1362,7 @@ const Attach = enum { base, ligature, mark };
 /// Mark-to-base, mark-to-ligature and mark-to-mark: the kept marks, their
 /// classes that are left renumbered, the kept bases (ligatures) that have an
 /// anchor for one of them.
-fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) WriteError!bool {
+fn markPos(cx: *Cx, d: []const u8, w: *W, kind: Attach) Error!bool {
     if (try at(u16, d, 0) != 1) return error.Malformed;
     const mark_cov = try Coverage.read(cx, try need(d, 2));
     const base_cov = try Coverage.read(cx, try need(d, 4));
@@ -1252,9 +1500,9 @@ fn lookupCount(list: ?[]const u8) Error!usize {
 
 /// Subsets one subtable into `w`; false (and nothing written) when nothing
 /// of it is left.
-fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) WriteError!bool {
-    const start = w.pos();
-    errdefer w.buf.shrinkRetainingCapacity(start);
+fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) Error!bool {
+    const start = w.mark();
+    errdefer w.reset(start);
     const kept = if (gsub) switch (kind) {
         1 => try singleSubst(cx, d, w),
         2 => try sequences(cx, d, w, false),
@@ -1275,7 +1523,7 @@ fn subtable(cx: *Cx, gsub: bool, kind: u16, d: []const u8, w: *W) WriteError!boo
         8 => try context(cx, d, w, true),
         else => return error.Malformed,
     };
-    if (!kept) w.buf.shrinkRetainingCapacity(start);
+    if (!kept) w.reset(start);
     return kept;
 }
 
@@ -2082,8 +2330,8 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
         const l = try Lookup.read(h.list.?, li, gsub);
         var kept: std.ArrayList(u16) = .empty;
         for (0..l.count) |i| {
-            scratch.buf.clearRetainingCapacity();
-            const left = subtable(cx, gsub, l.kind, try l.subtable(i), &scratch) catch |e| return overflowIsMalformed(e);
+            scratch.clear();
+            const left = try subtable(cx, gsub, l.kind, try l.subtable(i), &scratch);
             if (left) try kept.append(cx.arena, @intCast(i));
         }
         kept_subtables[li] = kept.items;
@@ -2103,8 +2351,8 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
         defer cx.refs = null;
         const l = try Lookup.read(h.list.?, li, gsub);
         for (kept_subtables[li]) |i| {
-            scratch.buf.clearRetainingCapacity();
-            _ = subtable(cx, gsub, l.kind, try l.subtable(i), &scratch) catch |e| return overflowIsMalformed(e);
+            scratch.clear();
+            _ = try subtable(cx, gsub, l.kind, try l.subtable(i), &scratch);
         }
         r.* = list.items;
     }
@@ -2116,23 +2364,16 @@ fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error
     for (h.lookups.items, 0..) |li, p| by_source[li] = @intCast(p);
     for ([_]bool{ false, true }) |extension| {
         var w: W = .{ .gpa = cx.arena };
-        writeTable(cx, &w, &h, kept_subtables, used_sets, extension) catch |e| switch (e) {
+        try writeTable(cx, &w, &h, kept_subtables, used_sets, extension);
+        return pack(cx.arena, &w, false) catch |e| switch (e) {
             error.Overflow => continue,
             else => |other| return other,
         };
-        return w.buf.items;
     }
     return null; // one subtable alone is too large for its offsets: the table is left out
 }
 
-fn overflowIsMalformed(e: WriteError) Error {
-    return switch (e) {
-        error.Overflow => error.Malformed, // a scratch subtable cannot overflow but by its own size
-        else => |other| other,
-    };
-}
-
-fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const u16, used_sets: []const u16, extension: bool) WriteError!void {
+fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const u16, used_sets: []const u16, extension: bool) Error!void {
     try w.int(u32, 0x00010000);
     const lists = try w.hole(6);
 
@@ -2202,7 +2443,7 @@ fn writeTable(cx: *Cx, w: *W, h: *const Header, kept_subtables: []const []const 
     }
     for (stubs.items) |s| {
         const l = try Lookup.read(h.list.?, s.li, h.gsub);
-        try w.link32(s.at + 4, s.at);
+        try w.extension(s.at + 4, s.at);
         if (!try subtable(cx, h.gsub, l.kind, try l.subtable(s.i), w)) return error.Malformed;
     }
 }
@@ -2311,7 +2552,7 @@ fn gdefSubset(cx: *Cx, d: []const u8, used_sets: *std.ArrayList(u16)) WriteError
             try writeCoverage(&w, s);
         }
     }
-    return w.buf.items;
+    return try pack(cx.arena, &w, true);
 }
 
 test "a coverage answers each glyph's index, of a list and of ranges" {

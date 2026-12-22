@@ -302,7 +302,11 @@ def check_layout(name, ours, order, fonttools):
     b = layout_dump.dump(theirs, {n: src_id[n] for n in theirs.getGlyphOrder()})
     kept = [t for t in LAYOUT if t in ours]
     if a == b:
-        sizes = ", ".join("%s %d B (fontTools %d)" % (t, len(ours.reader[t]), len(theirs.reader[t])) for t in kept)
+        # fontTools' subset numbers its glyphs in the source's order (longer
+        # runs for coverages and class ranges); our tables packed by fontTools
+        # compares the encoding and packing alone
+        sizes = ", ".join("%s %d B (fontTools %d, ours packed by fontTools %d)" % (
+            t, len(ours.reader[t]), len(theirs.reader[t]), len(ours[t].compile(ours))) for t in kept)
         return "%s %s fontTools' (%d lines)%s" % ("/".join(kept) or "no layout table", "equal to" if kept else "as",
                                                  len(a), ": " + sizes if sizes else "")
     diff = [("-", x) for x in b if x not in set(a)][:6] + [("+", x) for x in a if x not in set(b)][:6]

@@ -74,8 +74,9 @@ default location's.
 sanitizer wants. Leave it off for PDF. A web font also keeps the font's `GSUB`, `GPOS` and
 `GDEF` (ligatures, marks, kerning, contextual and Arabic forms), subset as fontTools' subsetter does
 with its default features; the glyphs those rules can produce from the set are added behind the
-set's ids. `.layout = false` leaves the layout tables out; a damaged one refuses the web font
-(`error.Malformed`). What a browser is served:
+set's ids. Equal subtables are written once, as fontTools' packer does. `.layout = false` leaves
+the layout tables out; a damaged one refuses the web font (`error.Malformed`). What a browser is
+served:
 
 ```zig
 // WOFF 2.0: Brotli (quality 11) with the glyf/loca transform, as fontTools makes it

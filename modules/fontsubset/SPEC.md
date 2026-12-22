@@ -217,12 +217,22 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     `size`), languages equal to the script's default, and features equal to one of the same tag
     removed; lookup and feature indices renumbered. GSUB and GPOS are written even when empty;
     GDEF is left out when nothing in it remains, version 1.2 only with mark glyph sets.
-  - **Writer:** each table laid out as a tree (a parent's fixed part, then its children), every
-    coverage in the shorter format, a class definition in format 1 only when strictly shorter,
-    single substitution always format 2 (fontTools chooses format 1 when the delta is constant:
-    same glyphs, a few bytes more). When a 16-bit offset would overflow, the table is written
-    again with every lookup behind an Extension (GSUB 7, GPOS 9) subtable; when that overflows
-    too, the table is left out (GDEF likewise). Extension lookups of the source are unwrapped.
+  - **Writer:** each table written as a tree (a parent's fixed part, then its children, every
+    offset recorded), every coverage in the shorter format, a class definition in format 1 only
+    when strictly shorter, single substitution in format 1 when every glyph moves by the same
+    delta, else format 2 (fontTools' `SingleSubst.preWrite`). Then packed as fontTools' packer does
+    without HarfBuzz's repacker (`otBase.OTTableWriter`, 2026-12-22): tables with the same bytes
+    and the same children are written once and every offset to them points there (coverages,
+    class definitions, rule sets, anchors, devices, features, lookups), except the script,
+    feature and lookup lists under the header (fontTools' `DontShare`) and across Extension
+    subtables; each table is placed before its children, one named twice behind the last parent
+    that names it, an alternate or ligature substitution's coverage behind its other children
+    (`_gatherTables`). Every offset is checked against its field: when one does not fit, the
+    table is packed again with every lookup behind an Extension (GSUB 7, GPOS 9) subtable, each
+    packed on its own; when that does not fit either, the table is left out (GDEF likewise).
+    fontTools instead splits the overflowing subtable or promotes that one lookup, which keeps
+    more sharing; a subset of a web page's text is far from 64 KiB. Extension lookups of the
+    source are unwrapped.
   - **Hinting off** (`Options.hinting = false`) drops the device tables of GPOS value records and
     anchors and turns anchor format 2 into format 1, as fontTools' `hinting=False` does.
   - **Variation data dropped:** `VariationIndex` device tables, GDEF's item variation store and
@@ -375,7 +385,8 @@ everywhere after one that changes the length, counts that disagree, records past
 must be equal (or refuse where fontTools fails), and so must the closure of our subset.
 The run was repeated on the final code (a coverage and its array disagreeing, and records past
 their input, refused): closure and tables still equal everywhere, OTS accepting every file.
-Sizes of the tables written (ours / fontTools'), web fonts of the same text:
+Sizes of the tables written (ours / fontTools'), web fonts of the same text, before the packer
+shared equal subtables (first run of 2026-12-22):
 
 | Font | GSUB | GPOS | GDEF |
 |---|---|---|---|
@@ -387,9 +398,28 @@ Sizes of the tables written (ours / fontTools'), web fonts of the same text:
 | Noto Sans Arabic | 302 / 250 | 32 / 32 | 66 / 84 |
 | Noto Sans CJK face 0 | 1 716 / 976 | 2 414 / 2 306 | — |
 
-The dumps are equal line for line, so the sizes differ only in how the same data is encoded:
-ours is larger where fontTools shares equal subtables (Backlog); where ours is smaller (three
-GDEFs) the cause was not looked into.
+With the packer (fontTools' `otBase` sharing and order) and single substitution format 1, run
+2026-12-22 on the fixture, DejaVu Sans, Inter, Noto Sans Arabic and the ten variable fonts (on
+the code that also sets the layout of an instance to its location: below):
+ours / fontTools' subset / fontTools packing our own tables (`tools/oracle.py` loads our table
+and compiles it again):
+
+| Font | GSUB | GPOS | GDEF |
+|---|---|---|---|
+| fixture | 508 / 512 / 508 | 740 / 744 / 740 | 126 / 116 / 126 |
+| DejaVu Sans | 464 / 476 / 464 | 950 / 988 / 950 | 40 / 100 / 40 |
+| Inter (CFF) | 2 028 / 1 992 / 2 028 | 3 890 / 3 830 / 3 890 | 88 / 64 / 88 |
+| Noto Sans Arabic | 280 / 250 / 280 | 32 / 32 / 32 | 66 / 84 / 66 |
+| IBM Plex Sans Var Roman, default | 318 / 318 / 318 | 10 232 / 10 276 / 10 232 | 76 / 46 / 76 |
+| Ubuntu Sans, default | 1 448 / 1 448 / 1 448 | 7 274 / 8 056 / 7 274 | 164 / 174 / 164 |
+| Ubuntu Mono, default | 1 304 / 1 316 / 1 304 | 16 / 16 / 16 | 64 / 88 / 64 |
+
+Every table of every web font of the run (86 jobs) is the size fontTools writes for the same
+content, to the byte. What still differs from fontTools' own subset comes from the glyph ids:
+ours follow the set's order, fontTools' the source's, so its coverages and class ranges run
+longer or shorter (Inter's GSUB 1.8 % larger, DejaVu's 2.5 % smaller; Noto Sans Arabic's GSUB
+30 bytes larger). The variable fonts' GPOS of fontTools' subset is larger because the instancer
+leaves its pair subtables as the variable font had them, value formats included.
 Not checked: shaping with HarfBuzz (`hb-shape`/uharfbuzz not installed here; Backlog).
 
 Variable fonts (2026-12-22): `tools/make_var_fixture.py` draws `fixture_var.ttf` with fontTools'
@@ -468,7 +498,10 @@ damaged three ways (format, coverage order, a glyph past the font); a table of d
 and headers, one row each (class definitions, mark glyph sets, devices, value formats, classes past
 their counts, empty contexts and ligatures, extensions, required and listed features, lookups past
 the list) next to valid odd ones; the step budget and 64 nested lookups but not 65; a GSUB too
-large for 16-bit offsets written with Extension lookups.
+large for 16-bit offsets written with Extension lookups, equal coverages shared by two plain
+lookups and not across Extension subtables; a GSUB that fits 16-bit offsets only once its equal
+coverages are shared written plainly; GDEF's tables placed in fontTools' order; a single
+substitution with one delta in format 1, without in format 2.
 Variable fonts (`src/var.zig`, `root.zig`): inferred deltas on hand-built contours (one point
 touched, two, none, equal coordinates, falling order, all touched); shared and private point
 numbers, every packed-delta run form, a store of one value per point, the work budget; point
@@ -605,10 +638,11 @@ None.
     2026-12-22); fontTools' instancer applies `FeatureVariations` (IBM Plex Sans Var swaps one glyph
     at narrow widths) and adds `VariationIndex` deltas to anchors and values. Effort M; oracle the
     same run (`interop-fontsubset` compares the closure and notes the difference).
-  - **Equal subtables written once** (fontTools' packer shares every equal object: coverages,
-    class definitions, rule sets, anchors): the tree layout writes each where it is named, so
-    our GSUB was up to 2.6 times fontTools' (Inter, 5 162 B against 1 992 B; Anchoring) and
-    GPOS up to 1.2 times. Same glyphs and rules, only bytes. Effort M; oracle the same run.
+  - ~~**Equal subtables written once**~~ **Done 2026-12-22**: fontTools' packer (equal objects
+    shared, its order, Extension lookups when an offset overflows; Design decisions, Anchoring);
+    every table is the size fontTools writes for the same content. Left: on an overflow fontTools
+    splits the subtable or promotes only the lookup that overflows, ours moves every lookup behind
+    an Extension (or leaves GDEF out): a web page's subset is far from 64 KiB.
   - **A shaping check** (hb-shape or uharfbuzz over the source and the subset: the same glyphs
     and positions for the kept text): not installed here; the structural comparison with
     fontTools stands in for it. Effort S.

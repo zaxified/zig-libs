@@ -1028,7 +1028,8 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
         const kinds = try gpa.alloc(u16, n);
         defer gpa.free(kinds);
         @memset(kinds, 1);
-        // single substitution format 2 of glyphs 1..3000 to glyph + 3000 + lookup
+        // single substitution format 2 of glyphs 1..3000, reversed, to
+        // 6001 + lookup - glyph (no constant delta: format 2 again when written)
         for (0..n) |k| {
             var b: std.ArrayList(u8) = .empty;
             defer b.deinit(gpa);
@@ -1037,7 +1038,7 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
             wr(b.items, 0, 2);
             wr(b.items, 2, 6 + 2 * glyphs);
             wr(b.items, 4, glyphs);
-            for (0..glyphs) |g| wr(b.items, 6 + g * 2, @intCast(1 + g + glyphs + k));
+            for (0..glyphs) |g| wr(b.items, 6 + g * 2, @intCast(2 * glyphs + k - g));
             const cov = 6 + 2 * glyphs;
             wr(b.items, cov, 1);
             wr(b.items, cov + 2, glyphs);
@@ -1060,6 +1061,13 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
             // two lookups fit plainly (the source's extensions unwrapped); twelve (6 KB each) do not
             try testing.expectEqual(@as(u16, if (n == 12) 7 else 1), kind);
         }
+        // every lookup's coverage is glyphs 1..3000: one table for both lookups
+        // written plainly, one per Extension subtable (fontTools shares nothing
+        // across Extension subtables, whose offsets may be far apart)
+        const first_cov = coverageAt(got, 0);
+        for (1..n) |i| {
+            if (n == 12) try testing.expect(coverageAt(got, i) != first_cov) else try testing.expectEqual(first_cov, coverageAt(got, i));
+        }
         // the written table subsets to itself, its closure the source's
         var again = try layout.subset(gpa, .{ .gsub = got }, map, true);
         defer again.deinit(gpa);
@@ -1070,9 +1078,99 @@ test "a table too large for 16-bit offsets is written with Extension lookups" {
             set.set(5);
             try layout.closure(gpa, t, &set);
             try testing.expectEqual(1 + n, set.count());
-            for (0..n) |k| try testing.expect(set.isSet(5 + glyphs + k));
+            for (0..n) |k| try testing.expect(set.isSet(2 * glyphs + k - 4));
         }
     }
+}
+
+test "a single substitution whose glyphs all move by one delta is written in format 1, as fontTools" {
+    const gpa = testing.allocator;
+    // format 2 of glyphs 1..4: to 6..9 (delta 5), or to 9, 8, 7, 6 (none)
+    for ([_]struct { [4]u16, u16 }{ .{ .{ 6, 7, 8, 9 }, 1 }, .{ .{ 9, 8, 7, 6 }, 2 } }) |c| {
+        const single = try wordsAlloc(gpa, &.{ 2, 14, 4, c[0][0], c[0][1], c[0][2], c[0][3], 1, 4, 1, 2, 3, 4 });
+        defer gpa.free(single);
+        const table = try buildGsub(gpa, &.{1}, &.{single}, 1);
+        defer gpa.free(table);
+        var map: [10]u16 = undefined;
+        for (&map, 0..) |*m, g| m.* = @intCast(g);
+        var out = try layout.subset(gpa, .{ .gsub = table }, &map, true);
+        defer out.deinit(gpa);
+        const got = out.gsub.?;
+        const st = subtableAt(got, 0, 0);
+        try testing.expectEqual(c[1], rd(got, st));
+        if (c[1] == 1) try testing.expectEqual(@as(u16, 5), rd(got, st + 4));
+        // the same glyphs reached from the written table
+        var set: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, 10);
+        defer set.deinit(gpa);
+        set.set(2);
+        try layout.closure(gpa, got, &set);
+        try testing.expectEqual(2, set.count());
+        try testing.expect(set.isSet(c[0][1]));
+    }
+}
+
+/// Where subtable `k` of lookup `i` of a written GSUB or GPOS starts, an
+/// Extension subtable unwrapped.
+fn subtableAt(o: []const u8, i: usize, k: usize) usize {
+    const ll = rd(o, 8);
+    const lk = @as(usize, ll) + rd(o, ll + 2 + i * 2);
+    var st = lk + rd(o, lk + 6 + k * 2);
+    if (rd(o, lk) == 7 or rd(o, lk) == 9) st += std.mem.readInt(u32, o[st + 4 ..][0..4], .big);
+    return st;
+}
+
+/// Where the coverage of lookup `i`'s first subtable starts (a single
+/// substitution, or a context of coverages: its first).
+fn coverageAt(o: []const u8, i: usize) usize {
+    const st = subtableAt(o, i, 0);
+    return st + rd(o, st + @as(usize, if (rd(o, st) == 3) 6 else 2));
+}
+
+test "a table that fits 16-bit offsets only when its equal subtables are written once is written plainly" {
+    const gpa = testing.allocator;
+    const n = 12;
+    const glyphs = 3000;
+    // context format 3, each calling the next lookup at its one place, all on
+    // one coverage of every other glyph (6 KB): 72 KB written as a tree
+    var subs: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (subs.items) |b| gpa.free(b);
+        subs.deinit(gpa);
+    }
+    var words: std.ArrayList(u16) = .empty;
+    defer words.deinit(gpa);
+    for (0..n) |k| {
+        words.clearRetainingCapacity();
+        try words.appendSlice(gpa, &.{ 3, 1, 1, 12, 0, @intCast((k + 1) % n), 1, glyphs });
+        for (0..glyphs) |j| try words.append(gpa, @intCast(1 + 2 * j));
+        try subs.append(gpa, try wordsAlloc(gpa, words.items));
+    }
+    const kinds: [n]u16 = @splat(5);
+    const table = try buildGsub(gpa, &kinds, subs.items, n);
+    defer gpa.free(table);
+    try testing.expect(table.len > 0x10000);
+    const count = 2 * glyphs + 1;
+    const map = try gpa.alloc(u16, count);
+    defer gpa.free(map);
+    for (map, 0..) |*m, i| m.* = @intCast(i);
+    var out = try layout.subset(gpa, .{ .gsub = table }, map, true);
+    defer out.deinit(gpa);
+    const got = out.gsub.?;
+    try testing.expect(got.len < 0x10000);
+    const ll = rd(got, 8);
+    try testing.expectEqual(n, rd(got, ll));
+    const cov = coverageAt(got, 0);
+    try testing.expectEqual(@as(u16, glyphs), rd(got, cov + 2));
+    for (0..n) |i| {
+        const st = subtableAt(got, i, 0);
+        try testing.expectEqual(@as(u16, 5), rd(got, ll + rd(got, ll + 2 + i * 2))); // not behind an Extension
+        try testing.expectEqual(cov, coverageAt(got, i));
+        try testing.expectEqual(@as(u16, @intCast((i + 1) % n)), rd(got, st + 10)); // its own lookup record
+    }
+    // the written table subsets to itself
+    var again = try layout.subset(gpa, .{ .gsub = got }, map, true);
+    defer again.deinit(gpa);
+    try testing.expectEqualSlices(u8, got, again.gsub.?);
 }
 
 fn numbers(gpa: std.mem.Allocator, text: []const u8) ![]u16 {
@@ -1302,9 +1400,10 @@ test "damaged subtables and headers, one row each, refuse; odd valid ones do not
         .{ .what = "chained context format 3 of no input, lookahead read as its coverage", .table = .gsub, .kind = 6, .words = &.{ 3, 0, 0, 10, 30, 1, 1, 1, 30, 30, 30, 30, 30, 30, 0, 1, 1, 5 }, .drop = 5 },
         // a ligature caret list of glyph 1, one format 3 caret at 300: with a
         // variation index it is written as format 1, with a device kept as
-        // format 3 and its device behind it
-        .{ .what = "GDEF caret of a variation index becomes format 1", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 22, 1, 6, 1, 4, 3, 300, 6, 0, 0, 0x8000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 14 }, .{ 18, 1 }, .{ 20, 4 }, .{ 22, 1 }, .{ 24, 300 }, .{ 26, 1 }, .{ 28, 1 }, .{ 30, 1 } } } },
-        .{ .what = "GDEF caret with a device stays format 3", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 24, 1, 6, 1, 4, 3, 300, 6, 12, 12, 1, 0x4000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 12, 24 }, .{ 22, 3 }, .{ 24, 300 }, .{ 26, 6 }, .{ 28, 12 }, .{ 30, 12 }, .{ 32, 1 }, .{ 34, 0x4000 }, .{ 38, 1 } } } },
+        // format 3 and its device behind it; laid out as fontTools lays them
+        // (the list, its coverage, the glyph's carets, the caret)
+        .{ .what = "GDEF caret of a variation index becomes format 1", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 22, 1, 6, 1, 4, 3, 300, 6, 0, 0, 0x8000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 6 }, .{ 14, 1 }, .{ 16, 12 }, .{ 18, 1 }, .{ 20, 1 }, .{ 22, 1 }, .{ 24, 1 }, .{ 26, 4 }, .{ 28, 1 }, .{ 30, 300 } } } },
+        .{ .what = "GDEF caret with a device stays format 3", .table = .gdef, .words = &.{ 1, 0, 0, 0, 12, 0, 24, 1, 6, 1, 4, 3, 300, 6, 12, 12, 1, 0x4000, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 8, 12 }, .{ 12, 6 }, .{ 16, 12 }, .{ 22, 1 }, .{ 24, 1 }, .{ 26, 4 }, .{ 28, 3 }, .{ 30, 300 }, .{ 32, 6 }, .{ 34, 12 }, .{ 36, 12 }, .{ 38, 1 }, .{ 40, 0x4000 } } } },
         .{ .what = "GDEF of glyph classes only", .table = .gdef, .words = &.{ 1, 0, 12, 0, 0, 0, 1, 1, 1, 1 }, .ok = true, .check = .{ .at = &.{ .{ 0, 1 }, .{ 2, 0 }, .{ 4, 12 }, .{ 6, 0 }, .{ 8, 0 }, .{ 10, 0 }, .{ 12, 1 } } } },
     };
     for (rows) |row| {
