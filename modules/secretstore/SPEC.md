@@ -6,7 +6,7 @@
 
 **Scope:** core — zalando/go-keyring v0.2.9 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-21 (201/205, 4 eq) · src 5069278a2e311440
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (221/225, 4 eq) · src 56886773bf94b306
 
 **Hardening:** fuzz 2026-12-21 (1,600,000-run driver verdict clean, `SECRETSTORE_FUZZ` `secretstore-receive`: one D-Bus conversation cut, damaged or extended, read through `service.getFrom`; ReleaseSafe, 8 jobs, 4 s each) · ct n/a — a secret is copied, never compared or computed with
 
@@ -145,6 +145,11 @@ The harness writes the conversation with its own encoder and draws only where an
   Result: 201 killed, 4 equivalent, none open. Equivalent: two `pad(8)` calls at offsets already 8-aligned (a fresh body;
   right after `begin(8)`), `pad(4)` against `pad(8)` at offset 16, and the flush of `BEGIN` left out (the `Hello` call that
   follows flushes the same bytes in the same order).
+- **Mutation 2026-12-22 (delta: `Memory` and the three dispatch lines of `Store`, 20 mutants, schemata build, ReleaseFast, baseline first):**
+  20 killed, none open, none equivalent. They drop each dispatch to `Memory`, the wipe of a replaced, a deleted and a dropped secret
+  (killed only in ReleaseFast, where the spies see the freed bytes), each free (leak check), the separator between service and
+  account, the three `fail` checks, the copy of the secret, the answers of `delete`, `count` and `store`. Table: the campaign's
+  `store-update-mut/secretstore-verdicts.tsv`.
 
 ## Backlog / deferred
 
