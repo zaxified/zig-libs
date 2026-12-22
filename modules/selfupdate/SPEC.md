@@ -6,9 +6,9 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (181/189, 8 eq) · src 2ce341d6dec2f990
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (233/245, 12 eq) · src 1b57c5342d9b6451
 
-**Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong; ReleaseSafe, 8 jobs of 5,000 runs of each, 38 s; ~170 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
+**Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
 
 **Performance:** n/a — one small file every few hours
 
@@ -235,6 +235,23 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
   `n > left` check, the cut at `stored_size`, the declared-size bound, the `left != 0` check, the error mapping); the check
   that the stored file was all there was MISSED until the variant "`stored_size` names more than the file holds" was added.
   The manifest checks (mutants 11 to 19, `check`) are outside that harness and are killed by the unit tests only.
+
+- **Mutation 2026-12-22 (delta: delta updates, 56 mutants in `root.zig` and `publish.zig`, schemata build, ReleaseSafe, baseline first, three
+  builds):** 52 killed, 4 not (3 equivalent, 1 unobservable), none open. They drop or flip each manifest check of `deltas` (the count both
+  ways, the name, the hash, the `stored_size` bounds), the selection by the installed file's hash, the prefix, the fallback (which errors
+  fall back, the counted answer, the restart of `done`), the two limits of 64 MiB on both programs (exact, and one byte over), an empty or
+  unreadable base, the decoder's out-of-memory, and in `publish` the number of bases, the same-file and duplicate skips, the name of a patch
+  (the 16 hex, `.zst` cut), the window (old + new, at least 2^10), long-distance matching, the margin (both operators and the constant,
+  and against the stored size, not the program's) and the file limit. Found missing tests (added): a patch's window must reach a base far back
+  (a window of the new program only gave no patch), a single failed allocation (`FailOnce`: with `FailingAllocator`, which keeps failing, a
+  fallback to the whole file also failed and hid the mutant), exactly `max_deltas` bases, an empty base that would pay, the limit on the installed
+  program with a patch whose base is that very file. Equivalent: dropping the `deltas.len != 0` guard (the list is then empty and no patch
+  is picked; one read of the installed file more, cost only), the `built.from.len == 0` guard of `publish` (an empty loop; one read of the new
+  file more, cost only), and skipping `setLength(0)` before the whole file after a failed patch (the whole file is written from byte 0 and
+  has exactly `size` bytes, the patch wrote at most `size`: every byte is overwritten). Unobservable: the check that the installed file was read
+  whole (`n != bytes.len`): it differs only when the file is cut between `statFile` and the read, which needs a truncating writer inside that
+  window (no seam to inject one). Verdicts: the campaign's `selfupdate-delta-mut/verdicts.tsv`. The fuzz harness covers the download side
+  (a third of its runs offer a patch; `delta_used`, `delta_fell_back`, `delta_not_matching` are reached 499, 242 and 59 times per 5,000 runs).
 
 - **Source re-pin 2026-12-22 (no run, `d622e2503ccee90f` → `2ce341d6dec2f990`):** after the delta the only change
   under `src/` is in `tests.zig`: the release-page redirect test is a comptime branch that Windows does not compile
