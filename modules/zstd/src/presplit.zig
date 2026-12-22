@@ -181,3 +181,12 @@ test "no split before the frame has saved anything" {
     var ws: Workspace = .{};
     try std.testing.expectEqual(@as(usize, full_block), optimalBlockSize(&buf, full_block, 0, 1, 0, &ws));
 }
+
+test "the first block splits from savings of 3 bytes, not of 2 (`ZSTD_optimalBlockSize`: savings < 3)" {
+    var buf: [full_block]u8 = undefined;
+    @memset(buf[0 .. full_block / 4], 'a');
+    @memset(buf[full_block / 4 ..], 'z');
+    var ws: Workspace = .{};
+    try std.testing.expectEqual(@as(usize, full_block), optimalBlockSize(&buf, full_block, 0, 1, 2, &ws));
+    try std.testing.expectEqual(@as(usize, 32 * 1024), optimalBlockSize(&buf, full_block, 0, 1, 3, &ws));
+}

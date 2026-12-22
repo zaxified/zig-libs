@@ -53,6 +53,9 @@ norm 6 0 31 50 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 0 0 2 0 0 1	a 
 norm 9 1 52 1 8 15 22 6 13 20 4 11 18 2 9 16 23 7 14 21 5 12 19 3 10 17 1 8 15 22 6 13 20 4 11 18 2 9 16 23 7 14 21 5 12 19 3 10 17 1 8 15 22 6 13 20	every symbol, low-probability ones
 norm 8 0 35 0 13 26 39 12 0 38 11 24 37 0 23 36 9 22 0 8 21 34 7 0 33 6 19 32 0 18 31 4 17 0 3 16 29 2 1	short zero runs
 norm 6 0 28 500 0 0 200 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1	two symbols near the low threshold
+norm 6 1 31 1 374 2 1 363 1 1 1 1 0 1 1 2 0 1 187 1893 1 1 2 2 2 2 2 0 851 1 0 1 1 1868 1	m2-relow: the second pass lowers lowOne and re-assigns small symbols
+norm 6 0 31 2 0 2 2 934 2 0 2896 883 1 2 2 1 2 2 1 1 0 944 2 1 0 2 2 2 1 209 0 2 2 1 2	m2-relow: a count equal to the lowered lowOne is assigned
+norm 6 1 30 1 2 2 2 1 1 0 2 2 133 1 0 2835 2028 1 2 2 2 1 0 2 2 2 1 1 0 2 0 2 1 177	m2-relow: the last symbol is re-assigned too
 huf 11 1 47 16 64 0 512 1 128 0 0 0 256 128 1 32 4 4 512 16 0 0 512 32 4 64 256 1 2 256 128 0 2048 0 0 0 512 64 2 0 1024 256 1 0 0 0 128 0 1024 0 8	optimal depth: the size grows by more than 1, then shrinks
 huf 11 1 38 32 1 1024 2048 256 0 8 128 128 0 64 2 8 8 2 2048 256 8 64 0 0 256 16 0 1 128 1024 128 512 512 8 0 512 1024 32 1024 1024 0 1	optimal depth: the size grows by more than 1, then shrinks
 huf 11 1 40 0 512 8 2048 4 16 16 2 32 1024 256 2 0 2048 16 512 2048 128 2 512 128 128 4 64 32 512 1 32 1024 2 512 0 2 256 2048 2 4 0 64 2 8	optimal depth: the size grows by more than 1, then shrinks

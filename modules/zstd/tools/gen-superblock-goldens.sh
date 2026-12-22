@@ -209,6 +209,20 @@ runs = [  # layout, params, levels, must hold a block without sequences[, least 
     # a small last sub-block under a big table description: the least room
     # libzstd succeeds in (the port must not ask for the description again)
     ("RN2T", whole, (7,), False, True),
+    # (batch 8, open mutants of frame.zig and sequences.zig) blocks of one
+    # KiB each of its own: a block that builds the sequence tables, a few
+    # with so few sequences that the predefined table is chosen (the repeat
+    # mode is reset), and a block that could repeat -- the tables the
+    # blocks in between leave behind decide the next block's mode
+    *[(l, "maxBlockSize=1024", (1, 3, 5, 7), False) for l in (
+        "WTW", "WTTW", "WWTWW", "WNTW", "WTNW", "WWTTWW", "WRTW", "TWT", "WWWTWWW", "WNNTWW",
+        "WTWTW", "8W", "WTRWT", "W2TW", "WT2W", "2W3T2W", "W4TW", "WTTTTW", "WNWTWNW", "TWWTWWT",
+        "mix:21", "mix:22", "mix:23", "mix:24")],
+    # the block splitter and the superblock path over mixes of tables,
+    # tiny blocks and incompressible runs, at the levels that choose them
+    *[(l, "splitAfterSequences=1", (3, 12, 19), False) for l in (
+        "24(WT)", "6(WWTR)", "mix:31", "mix:32", "mix:33", "mix:34", "8(WTN)", "16(WT)4R16(TW)")],
+    *[(l, "blockSplitterLevel=5", (19,), False) for l in ("12(WT)8R12(TW)", "mix:35", "mix:36", "8(WNR)")],
 ]
 rows = []
 def capacity(zref, level, src_path, params, cap):
