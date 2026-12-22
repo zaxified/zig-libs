@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-12-15 (287/296, 9 eq) · src a171f64ecc35e2b0
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IMAP_FUZZ) · ct none
+**Hardening:** fuzz 2026-12-22 (200,000-run budget per harness clean, IMAP_FUZZ) · ct none · panic 2026-12-22 (every pub entry point read; `select` use-after-free, double free after a failed copy, LIST / LSUB / STATUS noise kept in the caller's allocator and a literal over 4 GiB fixed; 2 LOW noted)
 
 **Performance:** not measured
 
@@ -339,6 +339,18 @@ binary.
 The mutation score is the card's `**Audit:**` line above, cumulative over the
 last whole-module mutation run and the delta runs after it.
 
+**No-panic sweep 2026-12-22.** Every pub entry point of `wire`, `response`, `fetch`, `search`, `list`, `utf7`,
+`command` and `client` was read for `assert` / `unreachable` on server or caller data, unchecked casts,
+allocation, recursion, quadratic work, length arithmetic and swallowed errors. Server data is bounded:
+`max_line`, `max_literal` (checked before the allocation), `max_literal_total`, `max_depth` for lists and
+`fetch.Options.max_depth` for bodies; `SEARCH` sets are kept as written. The one `catch unreachable` prints an
+integer into a buffer sized for it; the asserts in `fetch.zig` / `search.zig` are in test helpers. Fixed:
+(1, MED) `select(c.mailbox.name, …)` sent the name after freeing it; (2, MED) a failed copy of `FLAGS` /
+`PERMANENTFLAGS` left the old list freed and referenced, freed again by `deinit`; (3, MED) `listMailboxes`,
+`lsubMailboxes` and `statusMailbox` parsed into the caller's allocator, where every untagged line stayed (the
+`FETCH` / `SEARCH` case of audit F5); (4, LOW) a literal argument over 4 GiB - 1 panicked in `@intCast`. Each
+has a `sweep:` test that fails without the fix. Delta mutation of the changed lines: 11 of 11 killed.
+
 **Instruments:** `tools/` holds a differential oracle for the UTF-7 codec
 against pymap's server-side codec (`tools/README.md`).
 
@@ -358,3 +370,5 @@ against pymap's server-side codec (`tools/README.md`).
 - **Mailbox management: `CREATE`, `DELETE`, `RENAME`, `SUBSCRIBE`/`UNSUBSCRIBE`** *(survey 2026-09-30)*. Effort: small. Fits §2.
 - **`NAMESPACE`, `ENABLE`, `ID`** (read-only `EXAMINE` is already `select(…, true)`) *(survey 2026-09-30)*. Namespace is needed to list mailboxes correctly on Dovecot/Cyrus setups with prefixes; `ENABLE` is required to turn on UTF8/CONDSTORE. Effort: small each. Fits §2.
 - **`CONDSTORE`/`QRESYNC` (RFC 7162), `SORT`/`THREAD`, `COMPRESS=DEFLATE`** *(survey 2026-09-30)*. Efficient resync of large mailboxes; go-imap v2 supports several of them *(inferred)*. Effort: medium each; COMPRESS needs a deflate stream (sibling compression modules exist, not checked). Fits §2 only with a sibling for COMPRESS.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `search.encode` walks `Criteria.not` / `either` recursively with no depth limit** — a caller-built tree tens of thousands deep, or a cyclic one, overflows the stack; the same holds for `wire.Options.max_depth` raised far above its default. A limit needs a new error member.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): the `*std.Io.Reader` handed to `Client.init` must have a buffer** — `peekByte` on a reader with a zero-length buffer is a std assert. State it on `init`, or refuse it.
