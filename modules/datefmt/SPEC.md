@@ -127,8 +127,13 @@ of era; `formatPattern` takes a CLDR pattern of the caller's and refuses other f
 `parseLocale(text, loc, opts)` reads what a person types: ISO first (as Babel), then numbers in the order of the style's
 pattern, a month name in place of the month number (format or stand-alone, wide or abbreviated, case-folded with the
 table's fold pairs; the longest name wins, so cs `července` is July and `června` June), weekday names (ignored) and era
-names (BC), separated by ASCII punctuation, the space-likes and bidi marks, or any character of the locale's own pattern
-literals. With a named month, a number of three or four digits is the year when the name stands between the two numbers (`2026 Dec 5`)
+names (BC), separated by punctuation, the space-likes and bidi marks, or any character of the locale's own pattern
+literals. Before the first number or name no punctuation (2026-12-23): `– 31.1.2026` is how a range field writes
+"until", and `-31.1.2026` is no date. The reference for this is ICU 76.1 `SimpleDateFormat.parse`, the source of the
+separator rule: in de and cs it refuses every leading `- – . .. /`, strict and lenient, except that lenient `-31` is a
+negative day (2025-11-30); it accepts the same marks after the date, and so does this module. Babel `parse_date`
+accepts both. The one exception is punctuation a pattern of the locale begins with (dz, the tsheg of `སྤྱི་ལོ་`). In a
+time-first locale (ee) what stands between the time and the date is not "before the date". With a named month, a number of three or four digits is the year when the name stands between the two numbers (`2026 Dec 5`)
 or the locale writes them in that order (so cs `2026-13` is no start of `2026-13 ledna`); other pairs go by a pattern that writes the name: the style's own, or the long one when the style has a month number (sv short `y-MM-dd`,
 long `d MMMM y`: `29 januari 24` is 2024-01-29). A day the month does not have is refused, never read as the year. A name that is a month and a weekday alike (br `Meurzh`) is settled after the whole text is read. All-digit
 names (dz) are numbers. Two-digit years land in `[century_start, century_start + 99]` (2000, Babel's choice; ICU's

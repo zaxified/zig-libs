@@ -176,7 +176,8 @@ Every locale Babel 2.17 knows (1066): CLDR's short/medium/long/full patterns, mo
 weekday and era names (`LocaleDates.monthName`, `dayName`, `eraName`). `formatPattern` takes a CLDR pattern of your own.
 `parseLocale` reads the locale's numeric order, month names in any case and grammatical case, ISO dates, two-digit
 years (`century_start`) and dates without a year (`default_year`). Checked against Babel's `format_date`/`parse_date`;
-every locale's every style reads back. `isPartialLocale` tells whether typed text can still become such a date (a
+every locale's every style reads back.
+Punctuation before the date is refused (`– 31.1.2026`, `-31.1.2026`), after it ignored. `isPartialLocale` tells whether typed text can still become such a date (a
 date field's keystroke check: `5. pros` yes, `5. 13. 2026` no). Week data of the locale's region:
 
 ```zig

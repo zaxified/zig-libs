@@ -320,7 +320,7 @@ test "isPartialLocale: each ending tried finishes a text no other one does" {
         .{ .loc = "en", .text = "2/29/2" }, // 04: the year 204 is a leap one
         .{ .loc = "en", .text = "Feb 29" }, // 4: so is the year 4
         .{ .loc = "cs", .text = "30 2" }, // a month name: 30 January of the year 2, no 30 February
-        .{ .loc = "en", .text = ".20" }, // a month name and a year: no month 20
+        .{ .loc = "en", .text = "20." }, // a month name and a year: no month 20
         .{ .loc = "en", .text = "J" }, // January, a day and a year
         .{ .loc = "cs", .text = "sob" }, // sobota, then a whole date
         .{ .loc = "cs", .text = "1900-0" }, // 1900-01-01
