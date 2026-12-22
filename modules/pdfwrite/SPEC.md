@@ -6,7 +6,7 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1086/1106, 20 eq) · src 07291ac92623c428
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1128/1148, 20 eq) · src ddea16c89fd7632f
 
 **Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging, PNG input and annotation calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole; every annotation that is not a link has the print flag and an appearance that is a form) · ct n/a — a document for people to read
 
@@ -47,7 +47,7 @@ README read states it for another library: *inferred*); **PDF/A-3 with attached 
 PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's README lists validated PDF/A and PDF/UA exports, printpdf a
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
-no alpha or luminosity masks, no sweep gradients or uncoloured patterns,
+no alpha or luminosity masks, no uncoloured patterns,
 no kerning (gopdf, fpdf2, pdfkit), no free-text box annotation, no colour fonts, no PDF/A-1 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
@@ -203,8 +203,25 @@ attached XML is what its schema says; that extension schemas the caller wrote ar
   both turn the page with `1 0 0 -1 0 H cm` first, so a gradient's coordinates are the caller's (y down) and
   one gradient serves pages of any height. Colours are DeviceRGB, so PDF/A needs the output intent it
   already writes; no transparency is used.
-- **Not done:** shading patterns (`PatternType 2`: `sh` inside a clip does the same), meshes (types 4-7), function-based shadings (type 1),
-  gradient strokes and text fills.
+- **Sweep gradient (done 2026-12-22):** `Document.addSweepShading(Sweep)`: centre, `start_angle`, `end_angle` (null:
+  one turn), the same stop list. The PDF has no angular shading, so, as krilla does (its `serialize_postscript_shading`:
+  a function shading whose calculator function holds the stops as nested `ifelse`), it is a `ShadingType 1` over a
+  rectangle `area` (a function shading has a finite domain, so the caller says what it covers; nothing is painted
+  outside) with a type 4 function (7.10.5) of `x y`: `y - cy` negated and `x - cx` into `atan` (degrees, counterclockwise as
+  seen, since the page's y is down), the start angle taken off and the rest brought into 0..360 with
+  `dup 360 div floor 360 mul sub`, divided by the span to give t, then one `dup B lt { A sub S div ... } {` per pair of stops
+  that blends the three channels (`u * (c1 - c0) + c0`), `pop r g b` as the last arm, so past `end_angle` the last colour
+  goes on. Why this and not a fan of axial patches or a type 6/7 mesh: one function object and one shading per sweep,
+  exact at every pixel (a mesh would approximate the angle with its patches), and veraPDF accepts type 4 functions in
+  PDF/A-2 and -3. Cost: the function is evaluated per sample by the viewer (poppler and ghostscript do it for every cell
+  of the area) and its stops cannot be a type 3 stitching function, so they are written out in the code; hence at most 97
+  stops (krilla's limit; a stack of 100 is the standard's minimum, the code uses 4). Refusals are `BadShading` (fewer than
+  two stops or offsets that are not 0..1, an end before the start, a span over 360, an area without size, more than 97 stops)
+  and `BadNumber`; no new `Error` member, no new enum arm, so nothing breaks. A viewer draws the seam (the start angle) as
+  a hard edge, as it should; poppler paints function shadings as bilinear cells, so its pixels near the seam and the
+  centre are blended (the checker samples away from both, tolerance 24 of 255).
+- **Not done:** shading patterns (`PatternType 2`: `sh` inside a clip does the same), meshes (types 4-7), other
+  function-based shadings than the sweep, gradient strokes and text fills.
 
 ## Tiling patterns (done 2026-12-22)
 
@@ -424,6 +441,24 @@ corner cut away, and the long axis of the ink of text turned by 90 and 30 degree
 Sans (poppler and ghostscript): all claims hold; with wrong numbers (a point moved, the circle smaller, an
 angle of 0) it fails. `tools/verapdf_check.py` on the same example, now with its gradients: PDF/A-3B,
 compliant, 0 failed rules (veraPDF 1.30.4, 2026-12-22).
+
+**Sweep gradient, 2026-12-22.** The example's `sweep` page (`tools/check.py`, `tools/verapdf_check.py`; DejaVu Sans) has a full turn of
+red, green and blue about (120, 200), the same two colours from 90 to 270 degrees about (350, 200) with blue beyond, and a
+white-to-black turn inside a triangle clip. `check.py` renders it with poppler and samples the colour at six angles of the
+first, five of the second, four inside the clip, the white outside the clip and outside the area, each against the stops' blend
+worked out from the angle (tolerance 24 of 255, a bilinear mesh of cells is poppler's way; ghostscript, probed by hand, gives the
+same numbers within 2); with the angles of the example moved (the end angle left at 360 for a start of 90) it failed, which is how
+the span default was found. `verapdf_check.py` asks veraPDF 1.30.4 for PDF/A-3b, 3u, 3a, 2b, 2u, 2a and PDF/UA-1 of the same
+page: compliant, 0 failed rules, and counts three type 1 shadings with three type 4 functions in the file. Fuzz: the call grammar
+has sweeps (arbitrary numbers, start and end angles, areas, two or three stops, the full turn), label `sweep` must be
+reached: 1,000,000 runs of `PDFWRITE_FUZZ` in ReleaseSafe clean, 57,966 of them with a sweep made (the driver prints its progress
+to stderr, which `modtest` reports as "OK-but-stderr"; the test itself passed). Mutation (delta, mutant schemata, 42 mutants of
+`addSweepShading` and `writeSweepCode`: each guard of the refusals, the number checks, the span, the area, the object numbers, the
+centre, the sign and order of the angle, the start angle and span, the comparison and the offsets of each arm, the blend's
+arithmetic, the channel order, the last arm and the closing braces): 41 killed on the first run, the survivor (`h >= 0` for an
+area of no height: the test had only a negative one) killed by a new case; 42 of 42, 0 open, 0 equivalent. Not mutated: the
+literals of the dictionaries beyond the code string (compared whole by the tests), the deflate of the function stream
+(cost-only, the tests write it raw), and the allocation-failure paths.
 
 PDF/A-3b: `tools/verapdf_check.py` runs the example with a profile and asks veraPDF 1.30.4 (the
 reference validator, GPL/MPL, a foreign program) for the PDF/A-3b profile: compliant, 0 failed
@@ -658,8 +693,9 @@ meets soonest):
   patterns"). Left out: **uncoloured patterns** (`PaintType 2`, krilla has them: a cell with no colour of its own,
   painted in the colour of the fill; needs `scn` with components and an `/Pattern [/DeviceRGB]` colour space for the cell; veraPDF
   was not asked), strokes and text filled with a pattern, text in a cell. Effort S each.
-- **The sweep gradient** (krilla; angular, a `ShadingType 1` function shading, or a mesh): today "Not done" under shadings.
-  Effort M.
+- ~~**The sweep gradient** (krilla; angular, a `ShadingType 1` function shading, or a mesh)~~ — done 2026-12-22 (see "Curves,
+  rotated text and gradients": a type 1 shading with a type 4 function, as krilla). Left out: a repeating or reflecting
+  spread (krilla's `Repeat`/`Reflect`; the caller can repeat the stops), opacity stops.
 - ~~**Page labels** (`/PageLabels`)~~ — done 2026-12-22 (same section).
 - ~~**Annotations beyond links** (notes, highlights, underlines; krilla, pdfkit, fpdf2, libharu)~~ — done 2026-12-22 (see
   "Annotations beyond links and PDF/A-2"). Left out: the **free-text box** (`/FreeText`: its appearance must draw text, which

@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-2 and -3 (levels B, U, A; attached files under -3), annotations (links, text notes, highlight, underline, strike-out; each with an appearance), opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial, radial and sweep gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-2 and -3 (levels B, U, A; attached files under -3), annotations (links, text notes, highlight, underline, strike-out; each with an appearance), opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -169,6 +169,23 @@ pub const Radial = struct {
     stops: []const Stop,
     extend_start: bool = true,
     extend_end: bool = true,
+};
+
+/// A gradient that turns about the centre (`cx`, `cy`), in page coordinates
+/// (shading type 1 with a PostScript calculator function, the way krilla does
+/// it; the PDF has no sweep of its own). Angles are in degrees, counterclockwise
+/// as seen from the +x direction (the page's y is down). The stops run over
+/// `start_angle` to `end_angle`, at most 360 degrees apart (null: one full
+/// turn, `start_angle` + 360); beyond `end_angle` the last colour goes on. The shading
+/// paints only inside `area` (a function shading has a finite domain), so give
+/// it what the gradient is to cover. At most 97 stops.
+pub const Sweep = struct {
+    cx: f64,
+    cy: f64,
+    start_angle: f64 = 0,
+    end_angle: ?f64 = null,
+    area: Rect,
+    stops: []const Stop,
 };
 
 /// A page's width and height in points.
@@ -825,6 +842,41 @@ pub const Document = struct {
         try writeExtend(w, r.extend_start, r.extend_end);
         try d.end(id);
         d.shadings.appendAssumeCapacity(id);
+        return @fromBackingInt(@intCast(d.shadings.items.len - 1));
+    }
+
+    /// An angular gradient (see `Sweep`): a type 1 shading whose type 4
+    /// function (ISO 32000-1 7.10.5) turns the point into an angle, then into
+    /// the colour between the two stops around it. PDF/A-2 and -3 allow type 4
+    /// functions; the colours are DeviceRGB as in the other gradients.
+    pub fn addSweepShading(d: *Document, s: Sweep) Error!ShadingId {
+        try checkNumbers(&.{ s.cx, s.cy, s.start_angle, s.end_angle orelse 0 });
+        try checkRect(s.area);
+        try checkStops(s.stops);
+        const span = if (s.end_angle) |e| e - s.start_angle else 360;
+        if (!(span >= 0.01 and span <= 360) or s.stops.len > max_sweep_stops) return error.BadShading;
+        if (!(s.area.w > 0 and s.area.h > 0)) return error.BadShading;
+        try d.shadings.ensureUnusedCapacity(d.gpa, 1);
+        var code: std.Io.Writer.Allocating = .init(d.gpa);
+        defer code.deinit();
+        try writeSweepCode(&code.writer, s, span);
+        const fid = try d.newId();
+        const sid = try d.newId();
+        // the domain is the area, so the function takes the page's own x and y
+        var dict: [160]u8 = undefined;
+        var dw: Writer = .fixed(&dict);
+        dw.writeAll("/FunctionType 4 /Domain [") catch unreachable;
+        try writeNumbers(&dw, &.{ s.area.x, s.area.x + s.area.w, s.area.y });
+        try writeNumber(&dw, s.area.y + s.area.h);
+        dw.writeAll("] /Range [0 1 0 1 0 1]") catch unreachable;
+        try d.writeStream(fid, dw.buffered(), code.written(), .deflate);
+        const w = d.begin();
+        try w.writeAll("<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [");
+        try writeNumbers(w, &.{ s.area.x, s.area.x + s.area.w, s.area.y });
+        try writeNumber(w, s.area.y + s.area.h);
+        try w.print("] /Function {d} 0 R >>", .{fid});
+        try d.end(sid);
+        d.shadings.appendAssumeCapacity(sid);
         return @fromBackingInt(@intCast(d.shadings.items.len - 1));
     }
 
@@ -2609,6 +2661,55 @@ fn checkStops(stops: []const Stop) error{ BadNumber, BadShading }!void {
     for (stops[1..], stops[0 .. stops.len - 1]) |b, a| {
         if (!(@round(b.offset * 10000) > @round(a.offset * 10000))) return error.BadShading;
     }
+}
+
+const max_sweep_stops = 97;
+
+/// The calculator function of a sweep: from x y to the angle about the
+/// centre, brought into 0..span as a fraction t of the sweep, then one
+/// `ifelse` per pair of stops that blends the colours by t (past the last
+/// stop it is the last colour).
+fn writeSweepCode(w: *Writer, s: Sweep, span: f64) Error!void {
+    const part = struct {
+        fn of(v: u8) f64 {
+            return @as(f64, @floatFromInt(v)) / 255;
+        }
+    }.of;
+    try w.writeAll("{ ");
+    try writeNumbers(w, &.{s.cy});
+    try w.writeAll("sub neg exch ");
+    try writeNumbers(w, &.{s.cx});
+    try w.writeAll("sub atan ");
+    try writeNumbers(w, &.{s.start_angle});
+    try w.writeAll("sub dup 360 div floor 360 mul sub ");
+    try writeNumbers(w, &.{span});
+    try w.writeAll("div\n");
+    for (s.stops[1..], s.stops[0 .. s.stops.len - 1]) |b, a| {
+        try w.writeAll("dup ");
+        try writeNumbers(w, &.{b.offset});
+        try w.writeAll("lt { ");
+        try writeNumbers(w, &.{a.offset});
+        try w.writeAll("sub ");
+        try writeNumbers(w, &.{b.offset - a.offset});
+        try w.writeAll("div ");
+        // the colour a + u * (b - a), one channel after the other
+        const ca = [3]u8{ a.color.r, a.color.g, a.color.b };
+        const cb = [3]u8{ b.color.r, b.color.g, b.color.b };
+        for (ca, cb, 0..) |x, y, i| {
+            if (i < 2) try w.writeAll("dup ");
+            try writeNumbers(w, &.{part(y) - part(x)});
+            try w.writeAll("mul ");
+            try writeNumbers(w, &.{part(x)});
+            try w.writeAll("add ");
+            if (i < 2) try w.writeAll("exch ");
+        }
+        try w.writeAll("} {\n");
+    }
+    const last = s.stops[s.stops.len - 1].color;
+    try w.writeAll("pop ");
+    try writeNumbers(w, &.{ part(last.r), part(last.g), part(last.b) });
+    for (0..s.stops.len - 1) |_| try w.writeAll("} ifelse ");
+    try w.writeAll("}");
 }
 
 /// `/Extend [a b]` and the end of the shading dictionary.

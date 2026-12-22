@@ -397,6 +397,21 @@ with tempfile.TemporaryDirectory() as tmp:
     rejected("a part-3 file that claims part 2 (it holds an attachment)", patched(tmp, data, "part", b"<pdfaid:part>3<", b"<pdfaid:part>2<"), "2b")
     # (a part-2 file without attachments is a valid part-3 file too, veraPDF says so: only 2b can refuse the claim)
     rejected("a part-2 file that claims part 3 (2b)", patched(tmp, open(plain2, "rb").read(), "part", b"<pdfaid:part>2<", b"<pdfaid:part>3<"), "2b")
+    # ── sweep gradients (the example's `sweep` page): a type 1 shading with a type 4 function ────────────────
+    for lv, flavours in (("b", ("3b",)), ("u", ("3u",)), ("a", ("3a", "ua1"))):
+        swp = os.path.join(tmp, "sweep_%s.pdf" % lv)
+        subprocess.run([example, font, swp, icc, lv, "no", "sweep"], check=True)
+        for fl in flavours:
+            compliant(swp, fl, "ua" if fl == "ua1" else fl)
+        two = os.path.join(tmp, "sweep2_%s.pdf" % lv)
+        subprocess.run([example, font, two, icc, lv + "2", "no", "sweep"], check=True)
+        compliant(two, "2" + lv, "2" + lv)
+    swd = open(os.path.join(tmp, "sweep_b.pdf"), "rb").read()
+    claim("the sweeps are in the file: three type 1 shadings, three type 4 functions",
+          swd.count(b"/ShadingType 1 ") == 3 and swd.count(b"/FunctionType 4 ") == 3, (swd.count(b"/ShadingType 1 "), swd.count(b"/FunctionType 4 ")))
+    code, out, err = run("qpdf", "--check", "--warning-exit-0", os.path.join(tmp, "sweep_a.pdf"))
+    claim("qpdf finds no error in the sweep file", code == 0 and "WARNING" not in out + err, out + err)
+
     rejected("an annotation of a tagged file whose Annot element is no standard type (ua1)",
              patched(tmp, ad, "annot type", b"/S /Annot ", b"/S /Annox ", 4), "ua1")
 

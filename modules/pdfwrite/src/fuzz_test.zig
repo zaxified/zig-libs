@@ -27,7 +27,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled, note, highlight, underline, strike_out, annot_tagged, annot_checked };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled, note, highlight, underline, strike_out, annot_tagged, annot_checked, sweep };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -564,10 +564,19 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
                 .{ .offset = if (src.index(8) == 0) number(src) else 1, .color = .{ .b = src.value(u8) } },
             };
             const s = stops[0 .. 2 + src.index(2)];
-            if (shading.* == null or src.index(3) == 0) shading.* = if (src.index(2) == 0)
-                try d.addAxialShading(.{ .x0 = number(src), .y0 = number(src), .x1 = number(src), .y1 = number(src), .stops = s })
-            else
-                try d.addRadialShading(.{ .x0 = number(src), .y0 = number(src), .r0 = number(src), .x1 = number(src), .y1 = number(src), .r1 = number(src), .stops = s });
+            if (shading.* == null or src.index(3) == 0) {
+                const kind = src.index(3);
+                shading.* = if (kind == 0)
+                    try d.addAxialShading(.{ .x0 = number(src), .y0 = number(src), .x1 = number(src), .y1 = number(src), .stops = s })
+                else if (kind == 1)
+                    try d.addRadialShading(.{ .x0 = number(src), .y0 = number(src), .r0 = number(src), .x1 = number(src), .y1 = number(src), .r1 = number(src), .stops = s })
+                else sweep: {
+                    const start = number(src);
+                    const id = try d.addSweepShading(.{ .cx = number(src), .cy = number(src), .start_angle = start, .end_angle = if (src.index(4) == 0) number(src) else start + 1 + @as(f64, @floatFromInt(src.index(360))), .area = rect(src), .stops = s });
+                    mark(.sweep);
+                    break :sweep id;
+                };
+            }
             if (src.index(2) == 0) try p.shade(shading.*.?) else try p.fillShading(rect(src), shading.*.?);
             mark(.graphics);
         },
