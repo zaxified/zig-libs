@@ -170,7 +170,7 @@ fn sha256(data: []const u8) [32]u8 {
     return d;
 }
 
-const DLabel = enum { installed, refused, bomb_stopped, plain, compressed };
+const DLabel = enum { installed, refused, bomb_stopped, plain, compressed, delta_used, delta_fell_back, delta_not_matching };
 
 var dcounts: [@typeInfo(DLabel).@"enum".field_names.len]usize = @splat(0);
 
@@ -268,12 +268,71 @@ pub fn fuzzDownload(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         },
     }
 
+    // a third of the runs also offer a patch from the installed program (`old`) to `data`
+    const PatchExpect = enum { none, good, bad, either, not_matching };
+    var pe: PatchExpect = .none;
+    var old: []const u8 = "old";
+    var patch: []u8 = &.{};
+    var patch_claim: u64 = 0;
+    var from_sha: []const u8 = "";
+    if (src.index(3) == 0) {
+        old = try dold(S, src, a, data);
+        const buf = try a.alloc(u8, zstd.compressBound(data.len));
+        const n = try zstd.compress(a, buf, data, .{
+            .level = if (src.index(2) == 0) 1 else 3,
+            .checksum = src.index(2) == 0,
+            .dictionary = .{ .prefix = .{ .bytes = old } },
+            .advanced = .{ .window_log = @max(10, std.math.log2_int_ceil(u64, old.len + data.len)) },
+        });
+        patch = try a.dupe(u8, buf[0..n]);
+        patch_claim = patch.len;
+        from_sha = try a.print("{x}", .{&sha256(old)});
+        pe = .good;
+        switch (src.index(9)) {
+            0, 1, 2 => {},
+            3 => { // cut; `stored_size` says what the file was, or what is left of it
+                patch = patch[0..src.index(patch.len)];
+                if (src.index(2) == 0) patch_claim = patch.len;
+                pe = .either;
+            },
+            4 => {
+                patch[src.index(patch.len)] ^= src.valueRangeAtMost(u8, 1, 255);
+                pe = .either;
+            },
+            5 => { // more than `stored_size` is never read
+                patch = try std.mem.concat(a, u8, &.{ patch, "junk after the frame" });
+            },
+            6 => { // `stored_size` names more than the file holds
+                patch_claim += 1 + src.index(64);
+                pe = .bad;
+            },
+            7 => { // a base that is not the installed program
+                from_sha = try a.print("{x}", .{&sha256("another program")});
+                pe = .not_matching;
+            },
+            else => { // a bomb: zeros of 1 MiB in a frame of a few bytes
+                const zeros = try a.alloc(u8, 1 << 20);
+                @memset(zeros, 0);
+                const bomb = try a.alloc(u8, zstd.compressBound(zeros.len));
+                const m = try zstd.compress(a, bomb, zeros, .{ .level = 1, .checksum = true, .dictionary = .{ .prefix = .{ .bytes = old } }, .advanced = .{ .window_log = 21 } });
+                patch = bomb[0..m];
+                patch_claim = m;
+                pe = .bad;
+            },
+        }
+        // the signed size or hash is another: nothing can decode to it
+        if (size != data.len or !std.mem.eql(u8, sha, try a.print("{x}", .{&sha256(data)}))) {
+            if (pe != .not_matching) pe = .bad;
+        }
+    }
+
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "source");
     try tmp.dir.createDirPath(io, "app");
     try tmp.dir.writeFile(io, .{ .sub_path = "source/f.bin", .data = stored });
-    try tmp.dir.writeFile(io, .{ .sub_path = "app/shop", .data = "old", .flags = .{ .permissions = .executable_file } });
+    if (pe != .none) try tmp.dir.writeFile(io, .{ .sub_path = "source/p.zstpatch", .data = patch });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/shop", .data = old, .flags = .{ .permissions = .executable_file } });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const root = pb[0..try tmp.dir.realPath(io, &pb)];
     const keys = [_][]const u8{"RWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
@@ -292,16 +351,34 @@ pub fn fuzzDownload(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
         .sha256 = sha,
         .encoding = if (packed_form) "zstd" else null,
         .stored_size = if (packed_form) claim else null,
+        .deltas = if (pe == .none) &.{} else &.{.{ .from_sha256 = from_sha, .name = "p.zstpatch", .stored_size = patch_claim }},
     } };
     var done: std.atomic.Value(u64) = .init(0);
-    if (u.download(&offer, &done)) {
-        if (expect == .refuse) return error.BadFileInstalled;
+    if (u.downloadVia(&offer, &done)) |via| {
         const got = try tmp.dir.readFileAlloc(io, "app/shop.new", a, .limited(1 << 20));
         if (!std.mem.eql(u8, got, data)) return error.OtherBytesInstalled;
+        switch (via) {
+            .delta => {
+                // only a good patch gives the program, whatever the whole file is
+                if (pe == .none or pe == .bad or pe == .not_matching) return error.BadPatchApplied;
+                dmark(.delta_used);
+            },
+            .whole, .whole_after_failed_delta => {
+                if (expect == .refuse) return error.BadFileInstalled;
+                if (pe == .good) return error.GoodPatchNotUsed;
+                if (pe == .not_matching and via != .whole) return error.PatchTriedForAnotherBase;
+                if ((pe == .bad or pe == .either) and via != .whole_after_failed_delta) return error.FailedPatchNotCounted;
+                if (pe == .none and via != .whole) return error.FallbackWithoutPatch;
+                if (pe == .not_matching) dmark(.delta_not_matching);
+                if (pe == .bad or pe == .either) dmark(.delta_fell_back);
+            },
+            .already_downloaded => return error.NothingWasThere,
+        }
         dmark(.installed);
     } else |err| {
         if (err != error.BadDownload) return err;
         if (expect == .install) return error.GoodFileRefused;
+        if (pe == .good) return error.GoodPatchRefused;
         for ([_][]const u8{ "app/shop.new", "app/shop.new.part" }) |name| {
             tmp.dir.access(io, name, .{}) catch continue;
             return error.LeftoverAfterRefusal;
@@ -311,6 +388,27 @@ pub fn fuzzDownload(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
     }
     if (done.load(.monotonic) > size) return error.CounterPassedSignedSize;
     if (packed_form) dmark(.compressed) else dmark(.plain);
+}
+
+/// The installed program the patch is made from: `data` with a few bytes changed, with a tail, or another file.
+fn dold(comptime S: type, src: *S, a: std.mem.Allocator, data: []const u8) ![]u8 {
+    switch (src.index(3)) {
+        0 => {
+            const out = try a.dupe(u8, data);
+            for (0..1 + src.index(4)) |_| out[src.index(out.len)] ^= src.valueRangeAtMost(u8, 1, 255);
+            return out;
+        },
+        1 => {
+            const tail = try a.alloc(u8, 1 + src.index(64));
+            src.bytes(tail);
+            return std.mem.concat(a, u8, &.{ data, tail });
+        },
+        else => {
+            const out = try a.alloc(u8, 1 + src.index(data.len + 64));
+            src.bytes(out);
+            return out;
+        },
+    }
 }
 
 fn fuzzDownloadSmith(_: void, smith: *testing.Smith) !void {

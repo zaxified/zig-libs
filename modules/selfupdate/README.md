@@ -43,7 +43,7 @@ if (try u.check(arena)) |offer| {
 | `begin` | installs what was downloaded; counts the starts of a new version and, after two without `confirm`, brings the previous one back and never takes that version again |
 | `confirm` | the running version works: the previous file is deleted |
 | `check` | the manifest, verified; an `Offer` when it names a newer version. `offer.required`: the running one is older than `min_version` |
-| `download` | `<program>.new` beside the program, checked by size and SHA-256 (of the program itself, also when the stored file is compressed) |
+| `download`, `downloadVia` | `<program>.new` beside the program, checked by size and SHA-256 (of the program itself, also when the stored file is compressed or made from a patch); `downloadVia` also says which way it went (`Via`: `whole`, `delta`, `whole_after_failed_delta`, `already_downloaded`) |
 | `install`, `restart` | the swap; the same process with the new program (POSIX), a new process (Windows) |
 
 `check` fails with `Unreachable`, `BadSignature`, `BadManifest`, `OtherApp`, `Stale`, `Downgrade` or
@@ -84,6 +84,27 @@ writes `<program>.new`.
 - **Other encodings** (`gzip`…) make a manifest `BadManifest`. A manifest without `encoding` is the one earlier
   versions wrote, byte for byte; a program older than this field fails on the hash (`BadDownload`), it never
   installs a compressed file.
+
+### Delta updates
+
+`.from = &.{ "dist/old/billing-1.4.0", … }` on a `Release.Built` (earlier builds of the same target, as they were
+installed; at most 16) makes a patch from each: `billing-1.5.0-x86_64-linux-from-<16 hex of the old SHA-256>.zstpatch`,
+a zstd frame of the new program made with the old one as a raw-content prefix, a window that covers both and
+long-distance matching, which is **byte for byte what `zstd --patch-from=<old> <new>` writes** (and the `zstd`
+command applies it: `zstd -d --patch-from=<old> <patch>`). The manifest lists them in the signed file entry:
+`"deltas": [{"from_sha256": "…", "name": "….zstpatch", "stored_size": 12345}]`.
+
+- **The program uses a patch only when the installed file's SHA-256 is its `from_sha256`**, applies it into
+  `<program>.new` with the installed file as the prefix, and checks the result against the new file's signed `size`
+  and `sha256` as for a whole file. **Any failure** (patch missing, damaged, cut, decodes to other bytes, a window
+  above 128 MiB) **is followed by the whole file**; `downloadVia` answers `whole_after_failed_delta` and `done`
+  restarts at 0. No patch for the installed file is not a failure (`whole`).
+- **Limits:** both programs at most `max_delta_file` (64 MiB), so that the window (old + new) stays within 128 MiB
+  and the program holds old and new in memory; above that nothing is published and the whole file is taken.
+  `publish` keeps a patch only when it is at least 10 % smaller than the whole stored file, and skips a base that
+  is the same file, empty, too big or a duplicate. Time: a patch at level 19 of a few tens of MB takes seconds.
+- **A program before this field ignores `deltas`** (the manifest parser skips unknown fields) and downloads the
+  whole file: nothing breaks, nothing is saved. A release without `from` writes the manifest earlier versions wrote.
 
 ### On a release page or object storage
 

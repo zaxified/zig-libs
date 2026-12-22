@@ -91,9 +91,13 @@ pub const Manifest = struct {
         /// The bytes of the file `name` itself; required with `encoding`, refused without.
         /// A bound on what is read from the source, before it is decoded.
         stored_size: ?u64 = null,
+        /// Patches to this file from earlier builds (at most `max_deltas`); empty: none.
+        /// Each is used only when the installed file's SHA-256 is its `from_sha256`; any
+        /// failure falls back to the whole file. A program older than this field ignores it.
+        deltas: []const Delta = &.{},
 
-        /// A file stored as it is writes the four first fields only, so that the manifest
-        /// of an uncompressed release is the one earlier versions wrote.
+        /// A file stored as it is, with no patches, writes the four first fields only, so that
+        /// the manifest of an uncompressed release is the one earlier versions wrote.
         pub fn jsonStringify(f: File, jw: anytype) !void {
             try jw.beginObject();
             inline for (.{ "target", "name", "size", "sha256" }) |field| {
@@ -108,10 +112,33 @@ pub const Manifest = struct {
                 try jw.objectField("stored_size");
                 try jw.write(n);
             }
+            if (f.deltas.len != 0) {
+                try jw.objectField("deltas");
+                try jw.write(f.deltas);
+            }
             try jw.endObject();
         }
     };
+
+    /// A patch from one exact earlier file: a zstd frame of the new program made with the
+    /// earlier program as a raw-content prefix (what `zstd --patch-from=<old> <new>` writes).
+    /// The new file's signed `size` and `sha256` are what the result is checked against.
+    pub const Delta = struct {
+        /// Hexadecimal SHA-256 of the earlier program as it was installed.
+        from_sha256: []const u8,
+        /// In the same directory, as `File.name`.
+        name: []const u8,
+        /// The bytes of the file `name`; a bound on what is read before it is decoded.
+        stored_size: u64,
+    };
 };
+
+/// No more patches than this belong to a file: each is one more file a publisher keeps.
+pub const max_deltas = 16;
+/// A patch is offered and applied only for a program, old and new, of at most this many bytes:
+/// the decoder holds the old file and the new one, and a window of both (at most 2^27, the
+/// decoder's default limit). A larger program is always downloaded whole.
+pub const max_delta_file: u64 = 64 << 20;
 
 pub const Offer = struct {
     version: []const u8,
@@ -155,6 +182,20 @@ pub const InstallError = Allocator.Error || Io.Cancelable || error{
     NothingReady,
     NotWritable,
     StateNotKept,
+};
+
+/// How `downloadVia` got the file.
+pub const Via = enum {
+    /// `<program>.new` was there already, checked: nothing was fetched.
+    already_downloaded,
+    /// The whole file (decoded when it is stored compressed): no patch fits the installed
+    /// program, or the file is above `max_delta_file`.
+    whole,
+    /// A patch applied to the installed program.
+    delta,
+    /// A patch fitted the installed program but failed (missing, damaged, wrong result):
+    /// the whole file was fetched instead.
+    whole_after_failed_delta,
 };
 
 pub const Options = struct {
@@ -419,7 +460,7 @@ pub const Updater = struct {
         for (m.files) |f| {
             if (!std.mem.eql(u8, f.target, u.options.target)) continue;
             if (!goodName(f.name) or f.sha256.len != 64 or f.size == 0 or f.size > u.options.max_size) return error.BadManifest;
-            if (!goodEncoding(f)) return error.BadManifest;
+            if (!goodEncoding(f) or !goodDeltas(f)) return error.BadManifest;
             return .{
                 .version = m.version,
                 .notes = m.notes,
@@ -469,6 +510,14 @@ pub const Updater = struct {
     /// Puts the offered file beside the program, checked. The next `begin`
     /// installs it, or `install` now. `done` counts the bytes.
     pub fn download(u: *Updater, offer: *const Offer, done: ?*std.atomic.Value(u64)) DownloadError!void {
+        _ = try u.downloadVia(offer, done);
+    }
+
+    /// `download`, and which way it went. With patches in the offer the installed program is
+    /// hashed; a patch from exactly that file is downloaded and applied (the result is checked
+    /// against the signed size and hash as a whole file is), and a failure of it (`BadDownload`,
+    /// `Unreachable`) is followed by the whole file. `done` restarts at 0 then.
+    pub fn downloadVia(u: *Updater, offer: *const Offer, done: ?*std.atomic.Value(u64)) DownloadError!Via {
         var arena: std.heap.ArenaAllocator = .init(u.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -477,9 +526,11 @@ pub const Updater = struct {
         if (done) |d| d.store(0, .monotonic);
         if (try u.holds(new, &ready)) {
             if (done) |d| d.store(ready.size, .monotonic);
-            return u.keepReady(a, ready);
+            try u.keepReady(a, ready);
+            return .already_downloaded;
         }
         const part = try u.beside(a, "new.part");
+        var via: Via = .whole;
         const mode = if (u.place.statFile(u.io, u.name, .{})) |st| st.permissions else |_| Io.File.Permissions.executable_file;
         {
             const f = u.place.createFile(u.io, part, .{ .truncate = false, .permissions = mode, .lock = .exclusive, .lock_nonblocking = true }) catch |e| return switch (e) {
@@ -490,12 +541,13 @@ pub const Updater = struct {
             defer f.close(u.io);
             errdefer u.place.deleteFile(u.io, part) catch {};
             f.setLength(u.io, 0) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
-            try u.stream(a, f, offer, done);
+            via = try u.fill(a, f, &offer.file, done);
             f.sync(u.io) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
         }
         errdefer u.place.deleteFile(u.io, part) catch {};
         u.place.rename(part, u.place, new, u.io) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
-        return u.keepReady(a, ready);
+        try u.keepReady(a, ready);
+        return via;
     }
 
     fn keepReady(u: *Updater, a: Allocator, ready: State.Ready) (Allocator.Error || Io.Cancelable || error{StateNotKept})!void {
@@ -506,50 +558,104 @@ pub const Updater = struct {
         return u.store(a, &s);
     }
 
-    fn stream(u: *Updater, a: Allocator, f: Io.File, offer: *const Offer, done: ?*std.atomic.Value(u64)) DownloadError!void {
+    /// A file of the source and how to read it: as it is, or as zstd frames of `stored_size`
+    /// bytes, with `prefix` (the installed program) as the history of the first frame.
+    const Form = struct {
+        name: []const u8,
+        stored_size: ?u64,
+        prefix: []const u8 = &.{},
+    };
+
+    /// Fills `f` with the program: by a patch when one fits the installed file, else whole.
+    fn fill(u: *Updater, a: Allocator, f: Io.File, want: *const Manifest.File, done: ?*std.atomic.Value(u64)) DownloadError!Via {
+        var failed = false;
+        if (want.deltas.len != 0 and want.size <= max_delta_file) {
+            const old = try u.installedBytes();
+            defer if (old) |o| u.gpa.free(o);
+            if (old) |bytes| if (pickDelta(want, bytes)) |d| {
+                const form: Form = .{ .name = d.name, .stored_size = d.stored_size, .prefix = bytes };
+                if (u.stream(a, f, form, want, done)) |_| return .delta else |e| switch (e) {
+                    error.BadDownload, error.Unreachable => failed = true,
+                    else => |x| return x,
+                }
+                // (what the patch wrote is not kept: the whole file is written from the start)
+                f.setLength(u.io, 0) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
+                if (done) |c| c.store(0, .monotonic);
+            };
+        }
+        try u.stream(a, f, .{ .name = want.name, .stored_size = want.stored_size }, want, done);
+        return if (failed) .whole_after_failed_delta else .whole;
+    }
+
+    /// The installed program, when it can be a patch's base: not empty, at most `max_delta_file`
+    /// bytes, and read whole. Null: no patch.
+    fn installedBytes(u: *Updater) (Allocator.Error || Io.Cancelable)!?[]u8 {
+        const st = u.place.statFile(u.io, u.name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else null;
+        if (st.size == 0 or st.size > max_delta_file) return null;
+        const f = u.place.openFile(u.io, u.name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else null;
+        defer f.close(u.io);
+        const bytes = try u.gpa.alloc(u8, @intCast(st.size));
+        errdefer u.gpa.free(bytes);
+        var r = f.reader(u.io, &.{});
+        const n = r.interface.readSliceShort(bytes) catch {
+            try u.io.checkCancel();
+            u.gpa.free(bytes);
+            return null;
+        };
+        if (n != bytes.len) {
+            u.gpa.free(bytes);
+            return null;
+        }
+        return bytes;
+    }
+
+    fn stream(u: *Updater, a: Allocator, f: Io.File, form: Form, want: *const Manifest.File, done: ?*std.atomic.Value(u64)) DownloadError!void {
         if (u.isUrl()) {
             var client: http.Client = .init(u.io, u.gpa, u.options.client);
             defer client.deinit();
-            var res = client.request(.get, try u.url(a, offer.file.name), .{}) catch |e| return switch (e) {
+            var res = client.request(.get, try u.url(a, form.name), .{}) catch |e| return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Canceled => error.Canceled,
                 else => error.Unreachable,
             };
             defer res.deinit();
             if (res.status != 200) return error.Unreachable;
-            return u.copy(res.reader(), f, &offer.file, done);
+            return u.copy(res.reader(), f, form, want, done);
         }
         var dir = Io.Dir.cwd().openDir(u.io, u.options.source, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer dir.close(u.io);
-        const from = dir.openFile(u.io, offer.file.name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
+        const from = dir.openFile(u.io, form.name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer from.close(u.io);
         var buf: [4096]u8 = undefined;
         var r = from.reader(u.io, &buf);
-        return u.copy(&r.interface, f, &offer.file, done);
+        return u.copy(&r.interface, f, form, want, done);
     }
 
-    /// Writes what `from` gives to `to`, decoded when the manifest says the file is compressed;
+    /// Writes what `from` gives to `to`, decoded when the form says the file is compressed;
     /// at most `want.size` bytes of it, whatever the source sends (a zstd bomb stops at one
     /// read past the declared size), and the SHA-256 of what was written must be the signed one.
-    fn copy(u: *Updater, from: *Io.Reader, to: Io.File, want: *const Manifest.File, done: ?*std.atomic.Value(u64)) DownloadError!void {
+    fn copy(u: *Updater, from: *Io.Reader, to: Io.File, form: Form, want: *const Manifest.File, done: ?*std.atomic.Value(u64)) DownloadError!void {
         const buf = try u.gpa.alloc(u8, 64 * 1024);
         defer u.gpa.free(buf);
         var w = to.writer(u.io, &.{});
         var hash: Sha256 = .init(.{});
         var left = want.size;
 
-        // (only with `encoding`) the stored bytes are cut at the signed `stored_size`, then decoded
+        // (only a compressed form) the stored bytes are cut at the signed `stored_size`, then decoded
+        const compressed = form.stored_size != null;
         var no_buf: [0]u8 = .{};
-        const packed_buf: []u8 = if (want.encoding != null) try u.gpa.alloc(u8, 64 * 1024) else &no_buf;
-        defer if (want.encoding != null) u.gpa.free(packed_buf);
-        var limited = from.limited(.limited64(want.stored_size orelse 0), packed_buf);
+        const packed_buf: []u8 = if (compressed) try u.gpa.alloc(u8, 64 * 1024) else &no_buf;
+        defer if (compressed) u.gpa.free(packed_buf);
+        var limited = from.limited(.limited64(form.stored_size orelse 0), packed_buf);
         var decoder: zstd.DecompressReader = undefined;
-        if (want.encoding != null) decoder = zstd.DecompressReader.init(u.gpa, &limited.interface, &.{}, .{}) catch |e| return switch (e) {
+        if (compressed) decoder = zstd.DecompressReader.init(u.gpa, &limited.interface, &.{}, .{
+            .prefix = if (form.prefix.len != 0) form.prefix else null,
+        }) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.BadDownload,
         };
-        defer if (want.encoding != null) decoder.deinit();
-        const source: *Io.Reader = if (want.encoding != null) &decoder.interface else from;
+        defer if (compressed) decoder.deinit();
+        const source: *Io.Reader = if (compressed) &decoder.interface else from;
 
         while (true) {
             // one byte more than is left: enough to see that the source has more
@@ -557,7 +663,7 @@ pub const Updater = struct {
             const n = source.readSliceShort(room) catch {
                 try u.io.checkCancel();
                 // a frame that does not decode is a bad file; a source that failed is not there
-                return if (want.encoding != null and decoder.err != null) error.BadDownload else error.Unreachable;
+                return if (compressed and decoder.err != null) error.BadDownload else error.Unreachable;
             };
             if (n > left) return error.BadDownload;
             left -= n;
@@ -570,7 +676,7 @@ pub const Updater = struct {
             if (n < room.len) break;
         }
         // (the stored file was all there: a shorter one ends inside the last frame or before `stored_size`)
-        if (want.encoding != null and limited.remaining != .nothing) return error.BadDownload;
+        if (compressed and limited.remaining != .nothing) return error.BadDownload;
         if (left != 0 or !sameHash(&hash, want.sha256)) return error.BadDownload;
     }
 
@@ -696,6 +802,32 @@ fn goodEncoding(f: Manifest.File) bool {
     if (!std.mem.eql(u8, e, "zstd")) return false;
     const n = f.stored_size orelse return false;
     return n != 0 and n <= storedAtMost(f.size);
+}
+
+/// The patch made from exactly this program, if the manifest has one.
+fn pickDelta(f: *const Manifest.File, installed: []const u8) ?Manifest.Delta {
+    var digest: [32]u8 = undefined;
+    Sha256.hash(installed, &digest, .{});
+    for (f.deltas) |d| {
+        var from: [32]u8 = undefined;
+        const got = std.fmt.hexToBytes(&from, d.from_sha256) catch continue;
+        if (got.len == 32 and std.mem.eql(u8, &digest, &from)) return d;
+    }
+    return null;
+}
+
+/// The patches of a file the manifest offers are well formed: few, plain names of other files,
+/// a hash of 64 hexadecimal digits, a stored size a frame of `size` bytes can have.
+fn goodDeltas(f: Manifest.File) bool {
+    if (f.deltas.len > max_deltas) return false;
+    for (f.deltas) |d| {
+        if (!goodName(d.name) or std.mem.eql(u8, d.name, f.name)) return false;
+        var from: [32]u8 = undefined;
+        const got = std.fmt.hexToBytes(&from, d.from_sha256) catch return false;
+        if (got.len != 32) return false;
+        if (d.stored_size == 0 or d.stored_size > storedAtMost(f.size)) return false;
+    }
+    return true;
 }
 
 /// A plain name of a file on every system, and as it stands in a URL.

@@ -29,8 +29,17 @@ pub const Release = struct {
         /// Store the file compressed with zstd (`<name>.zst`, `encoding` and `stored_size` in the
         /// manifest). The hash and size in the manifest stay those of the program itself.
         zstd: bool = false,
+        /// Earlier builds of the same target (files as they were installed, not compressed;
+        /// at most `selfupdate.max_deltas`): a patch from each is published beside this file
+        /// when it is smaller than the whole stored file by `min_delta_gain_percent`, and
+        /// neither program is above `selfupdate.max_delta_file`. A build that gives no
+        /// patch (same file, too big, not smaller) is skipped without an error.
+        from: []const []const u8 = &.{},
     };
 };
+
+/// A patch is kept only when it is at most this much smaller than the stored whole file.
+pub const min_delta_gain_percent = 10;
 
 pub const Error = error{
     /// A name, a version, notes or a target that cannot be, two files for one
@@ -56,7 +65,7 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
     }
     if (!selfupdate.goodName(release.app) or release.files.len == 0 or !std.unicode.utf8ValidateSlice(release.notes)) return error.BadRelease;
     for (release.files, 0..) |f, i| {
-        if (!selfupdate.goodName(f.target)) return error.BadRelease;
+        if (!selfupdate.goodName(f.target) or f.from.len > selfupdate.max_deltas) return error.BadRelease;
         for (release.files[0..i]) |g| if (std.mem.eql(u8, f.target, g.target)) return error.BadRelease;
     }
     if (try current(a, io, key, to)) |m| {
@@ -69,6 +78,7 @@ pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *c
         const name = try a.print("{s}-{s}-{s}{s}{s}", .{ release.app, release.version, f.target, if (std.mem.endsWith(u8, f.target, "-windows")) ".exe" else "", if (f.zstd) ".zst" else "" });
         out.* = try put(a, io, f.path, to, name, if (f.zstd) release.zstd_level else null);
         out.target = f.target;
+        out.deltas = try deltas(gpa, a, io, f, out.*, release.zstd_level, to);
     }
     const m: Manifest = .{
         .app = release.app,
@@ -137,4 +147,54 @@ fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8, zst
     try out.replace(io);
     const digest = hash.finalResult();
     return .{ .target = "", .name = name, .size = size, .sha256 = try a.print("{x}", .{&digest}), .encoding = if (stored != null) "zstd" else null, .stored_size = stored };
+}
+
+/// A patch from each earlier build, as `zstd --patch-from=<old> <new>` makes it: the new program
+/// compressed with the old one as a raw-content prefix, a window that covers both, and
+/// long-distance matching. Written beside the files; a patch that does not pay is not.
+fn deltas(gpa: Allocator, a: Allocator, io: Io, built: Release.Built, whole: Manifest.File, level: i32, to: Io.Dir) ![]const Manifest.Delta {
+    if (built.from.len == 0 or whole.size > selfupdate.max_delta_file) return &.{};
+    const new = try readProgram(gpa, io, built.path, selfupdate.max_delta_file) orelse return &.{};
+    defer gpa.free(new);
+    var list: std.ArrayList(Manifest.Delta) = .empty;
+    const whole_stored = whole.stored_size orelse whole.size;
+    for (built.from) |path| {
+        const old = try readProgram(gpa, io, path, selfupdate.max_delta_file) orelse continue;
+        defer gpa.free(old);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(old, &digest, .{});
+        const from_hex = try a.print("{x}", .{&digest});
+        if (std.mem.eql(u8, from_hex, whole.sha256)) continue;
+        const name = try a.print("{s}-from-{s}.zstpatch", .{ std.mem.cutSuffix(u8, whole.name, ".zst") orelse whole.name, from_hex[0..16] });
+        var seen = false;
+        for (list.items) |d| seen = seen or std.mem.eql(u8, d.name, name);
+        if (seen) continue;
+
+        const buf = try gpa.alloc(u8, zstd.compressBound(new.len));
+        defer gpa.free(buf);
+        const window = std.math.log2_int_ceil(u64, old.len + new.len);
+        const n = try zstd.compress(gpa, buf, new, .{
+            .level = level,
+            .checksum = true,
+            .advanced = .{ .window_log = @max(window, 10), .long_distance_matching = .enable },
+            .dictionary = .{ .prefix = .{ .bytes = old } },
+        });
+        if (n * 100 > whole_stored * (100 - min_delta_gain_percent)) continue;
+        try swapping.writeWhole(io, to, name, buf[0..n]);
+        try list.append(a, .{ .from_sha256 = from_hex, .name = name, .stored_size = n });
+    }
+    return list.items;
+}
+
+/// The whole file, or null when it is empty or longer than `limit`.
+fn readProgram(gpa: Allocator, io: Io, path: []const u8, limit: u64) !?[]u8 {
+    const f = try Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const size = (try f.stat(io)).size;
+    if (size == 0 or size > limit) return null;
+    const bytes = try gpa.alloc(u8, @intCast(size));
+    errdefer gpa.free(bytes);
+    var r = f.reader(io, &.{});
+    if (try r.interface.readSliceShort(bytes) != bytes.len) return error.FileChanged;
+    return bytes;
 }
