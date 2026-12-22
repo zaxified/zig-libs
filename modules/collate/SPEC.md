@@ -6,11 +6,11 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 97 CLDR locales and root, with every option a sorted list or a lookup needs (strength, alternate with max variable, case level, case first, backwards, numeric, a script order); the collation variants a business list asks for (phonebook German, traditional Spanish …); what is missing (CJK, the `search`, `eor` and Bengali/Kannada traditional variants) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-22 (499/581, 82 eq) · src 7c0de6e0ef1a95c9
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (545/635, 90 eq) · src a30b23543346481b
 
-**Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable` and `reorder`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
+**Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable`, `reorder` and strings that share a prefix: total preorder, key order = compare (also across `compare`'s prefix skip), canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
-**Performance:** ref 1.7–82× ICU4C 78.2 (ucol; ICU is also the fastest; ICU4X and feruca not measured) (measured 2026-12-22)
+**Performance:** ref 1.3–6.5× ICU4C 78.2 (ucol; ICU is also the fastest; ICU4X and feruca not measured) (measured 2026-12-22)
 
 **Known defects:** none recorded
 
@@ -263,7 +263,15 @@ left out instead.
   (de-CH), none in the chain (fr, es `phonebk`) and a variant with an option); `src/boundary_test.zig` (variant resolution: the chain, the standard fallback, the unbuilt and
   unknown types refused, `@collation=` long names; ill-formed UTF-8 table, locale-name
   normalisation, sort-key layout per level, canonical equivalence incl. Hangul, discontiguous contractions,
-  implicit order, long inputs and window refill) and data-bound tests in `src/root.zig`.
+  implicit order, long inputs and window refill; the common-prefix skip of `compare`, each case checked against the
+  sort keys, which never skip: a contraction across the cut (cs "ch", traditional Spanish "ll", Danish "AA" after a
+  precomposed U+00C0, Maltese "għ", Thai prevowels), a mark after the cut that canonical ordering moves into the
+  prefix, a cut inside a character or after a truncated one, a variable element before the cut under `shifted`
+  (U+0A70 after "-"), digits across the cut under `numeric`, backwards accents (fr-CA, pa-u-kb, a starter with a
+  small secondary after one with a large one), case level, case first, `kr` and ru's `[reorder]`, a table that is
+  a caller's copy, and 64 marks after the cut where the normaliser's window cuts the segment) and data-bound tests
+  in `src/root.zig` (also: the tables derived at compile time hold every non-first code point of every key, and the
+  ASCII shortcut is the lookups' answer; the vectorised common prefix is `std.mem.findDiff`'s).
 - `COLLATE_FUZZ=<runs> scripts/modtest collate --fresh` — the deterministic driver over `src/fuzz_test.zig`
   (`collate-compare`): strings from raw bytes, tricky fragments and a pool with canonically equivalent
   spellings, under random locale, strength, alternate (or the locale's), `max_variable`, `case_level`,
@@ -271,7 +279,8 @@ left out instead.
   preorder, a coarser difference survives finer strengths (under `case_level` not from or to primary
   strength, whose case level follows the primary one directly, as in ICU), sort-key order = `compare`, canonical equivalence,
   ill-formed UTF-8 = U+FFFD per maximal subpart by a WHATWG reference decoder, ASCII case no primary difference,
-  leading zeros without effect under `numeric`).
+  leading zeros without effect under `numeric`, and strings that share a prefix (the third string before the first
+  two, and the first before the second) order as their sort keys, which `compare`'s prefix skip must not change).
 - `zig build example-collate` — a consumer example (`example/main.zig`, CONVENTIONS §7.2).
 - Mutation (2026-12-16, whole module, mutant schemata, `root.zig` only; the generated tables are data): 279 mutants,
   237 killed (9 of them loops that cannot end; some only by `COLLATE_FUZZ=3000`), 40 EQUIVALENT (each argued in
@@ -341,6 +350,17 @@ left out instead.
   `others` in a CLDR `[reorder]`, merges with different shifts, `[last primary ignorable]`, used by search only).
   The fuzz driver's first run found that a difference at primary strength under `case_level` need not survive
   finer strengths (ICU: "á" < "A" at level1-kc, > at level2-kc); the property now skips that case.
+- **Delta mutation 2026-12-22 (the common-prefix skip and the ASCII shortcut: `compare`, `compareFrom`, `safeCut`,
+  `safeAt`, `commonPrefix`, `TableFacts.unsafe`, `sortedHas`, `tableFacts`, `Iter.initAt`, `Iter.unsure`, `weight`'s
+  context tracking, `Queue.long`, `Queue.fill`'s ASCII break, `refill`'s shortcut and its key-extension guard):**
+  54 mutants in one ReleaseSafe schemata build, 46 killed (1 of them a loop that cannot end), 8 equivalent, 0 open.
+  A first run left U+00C0 alive (`c0 > 0xC0`, the first code point that decomposes, tested as itself at the cut);
+  killed by Danish "xA\u{C0}" > "xAb" (A + grave after A is the letter "AA"). Equivalent, all cost-only: the
+  return for byte-equal strings, the skip itself, refusing a cut at the end of a string, iterators started at 0
+  (they compare the whole strings and fall back more often), the two resets of the shifted context (more
+  fallbacks), the ASCII break in `fill` (an ASCII code point is its own decomposition and a starter) and the ASCII
+  shortcut (the derived-tables test pins it to the lookups' answer). The tables derived at compile time
+  (`nonFirst`, `factsOf`, `ascii_ces`) take no runtime switch; the data-bound test checks them against the keys.
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`
@@ -357,38 +377,58 @@ oracle stays ICU 76 (`tools/interop.zig`). ICU4X `icu_collator` and feruca are n
 is in the offline cargo registry on this machine (feruca has no locales and no sort keys anyway).
 Corpora are generated from fixed seeds (1024 strings = 512 pairs per workload, the same files for both
 sides, neither side allocates per op). Ratios are ours/ICU by user-mode cycles, each side best of 5
-alternating rounds. The table gives the ratio over two full runs (`hw run --slots 4 --name
-cb-run -- zig build bench-collate`, 2026-12-22, run 1 / run 2) and ns per pair or per key (range of both).
+alternating rounds. The table gives the state before and after the common-prefix skip and the ASCII shortcut
+(2026-12-22, the same loaded machine, `hw run --slots 4 -- zig build bench-collate`, two full runs each):
+the ratio of each run (run 1 / run 2) and ns per pair or per key (range of both runs; ICU's from the runs
+after). Every count agreed with ICU's in all four runs.
 
-| workload | ours ns | ICU ns | ours/ICU | | workload | ours ns | ICU ns | ours/ICU |
-|---|---|---|---|---|---|---|---|---|
-| c_root_short (5–12 ASCII) | 124–134 | 26–31 | 4.3 / 4.8 | | k_root_short | 1229–1982 | 290–443 | 4.2 / 4.2 |
-| c_root_mixed (diacritics) | 184–237 | 27–34 | 6.9 / 7.1 | | k_root_mixed | 1946–2621 | 518–557 | 3.9 / 4.7 |
-| c_root_long (~100 chars) | 129–171 | 26–30 | 5.3 / 5.8 | | k_root_long | 13448–16011 | 2286–3160 | 5.8 / 5.1 |
-| c_root_ascii (letters, digits, punct.) | 109–149 | 24–33 | 4.5 / 4.9 | | k_root_ascii | 2195–3065 | 523–721 | 4.1 / 4.4 |
-| c_root_near (~100 chars, last 3 differ) | 7572–10549 | 106–146 | 71 / 73 | | k_root_near | 13575–15825 | 2355–2779 | 5.8 / 5.7 |
-| c_de_mixed | 146–168 | 25–26 | 5.5 / 6.6 | | k_de_mixed | 1511–1729 | 356–368 | 4.4 / 4.6 |
-| c_cs_short (many "ch") | 210–211 | 25–26 | 8.4 / 8.2 | | k_cs_short | 2601–2691 | 436–441 | 5.9 / 6.1 |
-| c_sv_mixed | 214–215 | 24–25 | 8.8 / 9.0 | | k_sv_mixed | 2522–2575 | 357–364 | 6.8 / 7.1 |
-| c_cjk_root (2–6 ideographs, root) | 173–186 | 82–97 | 2.1 / 1.9 | | k_cjk_root | 954–1011 | 280–296 | 3.4 / 3.4 |
-| c_th_shifted | 292–312 | 127–128 | 2.4 / 2.3 | | k_th_shifted | 3042–3124 | 546–564 | 5.7 / 5.4 |
+| workload | before: ours ns | before: ours/ICU | after: ours ns | ICU ns | after: ours/ICU |
+|---|--:|--:|--:|--:|--:|
+| c_root_short | 111–113 | 4.63 / 4.62 | 90–93 | 24 | 3.77 / 3.80 |
+| k_root_short | 1207–1214 | 4.37 / 4.53 | 995–1028 | 264–272 | 3.79 / 3.71 |
+| c_root_mixed | 156–164 | 6.53 / 6.63 | 136 | 23 | 5.88 / 5.88 |
+| k_root_mixed | 1820–1921 | 4.60 / 4.58 | 1527–1586 | 386–398 | 4.08 / 3.89 |
+| c_root_long | 131 | 5.49 / 5.37 | 109–112 | 23–26 | 4.23 / 4.83 |
+| k_root_long | 13802–14083 | 5.89 / 5.70 | 10796–11135 | 2256–2326 | 4.75 / 4.69 |
+| c_root_ascii | 112–114 | 4.61 / 4.62 | 87–91 | 24 | 3.71 / 3.77 |
+| k_root_ascii | 2193–2195 | 4.04 / 4.01 | 1752–1758 | 534–535 | 3.25 / 3.28 |
+| c_root_near | 7614–8258 | 61 / 70 | 139–142 | 107 | 1.30 / 1.34 |
+| k_root_near | 13639–14026 | 5.87 / 5.67 | 10833–10861 | 2309–2315 | 4.70 / 4.68 |
+| c_de_mixed | 135–136 | 5.55 / 5.71 | 114–116 | 23–24 | 4.71 / 4.84 |
+| k_de_mixed | 1506–1594 | 4.66 / 4.39 | 1328–1590 | 369–438 | 3.61 / 3.71 |
+| c_cs_short | 212–221 | 8.75 / 8.42 | 170–206 | 27–35 | 6.38 / 5.93 |
+| k_cs_short | 2618–2702 | 5.72 / 5.86 | 1988–2397 | 468–608 | 4.26 / 3.88 |
+| c_sv_mixed | 215–223 | 9.21 / 8.98 | 163–203 | 25–35 | 6.49 / 5.98 |
+| k_sv_mixed | 2551–2568 | 6.75 / 6.79 | 1761–2071 | 372–460 | 4.76 / 4.57 |
+| k_cjk_root | 953–976 | 3.31 / 3.35 | 1038–1287 | 290–412 | 3.61 / 3.21 |
+| c_th_shifted | 306–323 | 2.54 / 2.39 | 298–366 | 134–195 | 2.24 / 2.01 |
+| k_th_shifted | 3124–3781 | 5.73 / 5.42 | 3231–4015 | 616–721 | 5.04 / 5.43 |
 
-A third run (before the result-count fix, ratios by the same rule) gave 1.7–82× at the extremes; the
-card quotes that range. **Caveat: the machine was loaded** by other agents' builds and test lanes
-(2–4 other jobs ran throughout; no CPU shield was used), so the spreads of the rows are 2–100 % (the bench flags anything over 5 %) and
-the best-of-5 ns figures move by up to 1.5× between runs; the ratios stay within about 15 % between the
-runs, except the noisy ones. The conclusion (ICU 2–9× faster on ordinary pairs, ~70× on long pairs
-with a common prefix) does not depend on that. `c_cjk_root` was measured with 494 against ICU's
+`c_root_near` (the acceptance workload: ~100 characters, the last 3 differ) went from 61–70× to 1.30–1.34×:
+`compare` now skips the bytes both strings share, as ICU's `ucol_strcoll` does, and only the last
+characters are collated. The other rows gained 10–30 % from the ASCII shortcut (an ASCII character
+with one root element and no key takes it from a table instead of the lookups), from loading the
+iterator in place (it was built in a temporary and copied, 7 % of the profile) and from a 16-byte
+common-prefix scan; `k_cjk_root` and the Thai rows, which use none of these, stayed where they were
+(their spread covers the difference). **Caveat: the machine was loaded** by other agents' builds,
+fuzzers and mutation runs (2–4 other jobs throughout, memory pressure at times; no CPU shield), so
+the spreads of the rows are up to 100 % (the bench flags anything over 5 %) and single rows move by up
+to 1.2× between runs; the conclusion (the near row at the reference, ordinary pairs 3.7–6.5× ICU) does
+not depend on that. A profiling run of the near row alone, after the change, measured it at 0.95×.
+
+`c_cjk_root` was measured with 494 against ICU's
 result count in the last two runs: ICU 78 (Unicode 17) orders at least one of its 512 random pairs
 (it contains U+7F11 and U+7E0B) differently from CLDR 46 (Unicode 16): a data-version difference, not
 a defect (the oracle is ICU 76). The row is therefore off by default (`BENCH_CJK_COMPARE=1` runs it;
-the run then fails on the count, after printing the table); the ratio above is from before that change.
+the run then fails on the count, after printing the table); the 2026-12-22 run before that change gave 2.1 / 1.9.
 `k_` rows count strings, since the sort-key formats differ.
 
-Flat profile (`perf record`, one round, `c_root_near`, `c_sv_mixed`, `k_root_long`; percentages of the
-whole sample, ICU's side included in the denominator): `Iter.nextCe` 6–15 %, `Queue.fill` 6–9 %,
-`longestKeyFrom` 5–7 %, `lookup` 4–7 %, `Iter.nextWeight` 2–6 %, `Collator.compare` 5 % (sv),
-`decomposeInto` 2–3 %. No single hot spot: the cost is walking both strings in full for every level.
+Profile before (`perf record`, one round, `c_root_near`, `c_sv_mixed`, `k_root_long`; percentages of the
+whole sample, ICU's side included): flat, `Iter.nextCe` 6–15 %, `Queue.fill` 6–9 %, `longestKeyFrom`
+5–7 %, `lookup` 4–7 %: the cost was walking both strings in full for every level. After (`c_root_near`
+alone, ICU's side 56 % of the sample): `compareFrom` 9 %, `compare` 7 % (the prefix scan), `nextCe` 5 %,
+`Queue.fill` 5 %, `safeAt` 4 %, `nextWeight` 3 %, `decode` 3 %, `decomposeInto` 3 %: no hot spot left.
+Sort keys still walk each string once per level (one pass for the primary and secondary levels, see Backlog).
 
 Commands: `zig build bench-collate` (all, `BENCH_ROUNDS=5` default; arguments filter, e.g. `c_root_near`);
 `BENCH_DUMP=<workload> zig build bench-collate` prints our result per pair, to diff against the
@@ -414,7 +454,7 @@ locales with `[reorder]`, case first, French-Canadian accents and Thai's shifted
 order, case level, max variable, a caller's script order, sort keys, the `-u-` keywords
 PostgreSQL's collation names carry, checked pair by pair against ICU 76. **Where we are behind:**
 ICU and ICU4X have the CJK collations and the `search`/`eor` variants (→ Backlog), and ICU is
-2–82 times faster (→ Performance, under Verification).
+1.3–6.5 times faster (→ Performance, under Verification).
 
 ## What is deliberately not done
 
@@ -423,9 +463,10 @@ ICU and ICU4X have the CJK collations and the `search`/`eor` variants (→ Backl
 
 ## Open
 
-- Performance: 1.7–82× slower than ICU 78.2 (Verification, "Performance"). `compare` decodes,
-  normalizes and matches both strings once per level it needs (one level for most pairs) and has no
-  common-prefix skip; sort keys pay that once per string when many rows are sorted.
+- Performance: 1.3–6.5× slower than ICU 78.2 (Verification, "Performance"; long pairs with a shared
+  prefix 1.3×, ordinary pairs 3.7–6.5×). `compare` skips a shared prefix, then decodes, normalizes and
+  matches what is left once per level it needs (one level for most pairs); sort keys walk each string
+  once per level, and ICU's Latin fast path (`CollationFastLatin`) has no counterpart here.
 
 ## Backlog / deferred
 
@@ -464,14 +505,17 @@ ICU and ICU4X have the CJK collations and the `search`/`eor` variants (→ Backl
   All of them: about +124 KB of data, `tailorings.zig` 482 KB → about 1015 KB. Adding one is a line in
   `BUILT_VARIANTS` (gen.py) and its oracle rows; the run time already resolves and refuses them.
 - (2026-12-22) Done: `-u-kv` and `Options.max_variable` (space, punct, symbol, currency).
-- **Performance: 1.7–82× ICU 78.2** (2026-12-22, table under Verification → Performance); ICU4X and feruca
-  not measured (not in the offline cargo registry). Fixes, in order; acceptance workload `c_root_near`
-  (71–73× today; the goal is the owner's P2 = ≤ 1.1× the reference, P1 = ≤ 1.0 and fastest ≤ 1.25):
-  1. A common-prefix skip in `compare`, backing off to a safe boundary as ICU's `ucol_strcoll` does
-     (it compares the code units up to the first difference and steps back to a position where no
-     contraction, no non-zero combining class and no shifted variable context can span the cut; see
-     ICU `collationcompare.cpp` / `CollationIterator`, Unicode License v3). It needs the differential oracle
-     and the fuzz driver around it (contractions, starters with ccc ≠ 0, alternate shifted), so it is its own
-     campaign.
-  2. An ASCII fast path in `lookup` (`longestKeyFrom`): per-byte table for the root's ASCII.
-  3. One pass for the primary and secondary levels instead of re-iterating the strings per level.
+- **Performance: 1.3–6.5× ICU 78.2** (2026-12-22, table under Verification → Performance; was 1.7–82×);
+  ICU4X and feruca not measured (not in the offline cargo registry). Acceptance workload `c_root_near`:
+  61–70× → 1.30–1.34× (the owner's P2 = ≤ 1.1× the reference, P1 = ≤ 1.0 and fastest ≤ 1.25; not reached).
+  1. ~~A common-prefix skip in `compare`, backing off to a safe boundary as ICU's `ucol_strcoll` does~~
+     (2026-12-22, done: `safeCut`; where the rest cannot be told to collate on its own, a variable element
+     before the cut under `shifted` or a segment of 30 or more marks, the whole strings decide).
+  2. ~~An ASCII fast path in `lookup` (`longestKeyFrom`): per-byte table for the root's ASCII~~ (2026-12-22,
+     done in `refill`, per table: `TableFacts.simple_ascii`; with it the iterator built in place and a
+     16-byte prefix scan).
+  3. One pass for the primary and secondary levels instead of re-iterating the strings per level (open:
+     helps sort keys and pairs that tie at the primary level; the `k_` rows are 3.3–5.4×).
+  4. A Latin fast path like ICU's `CollationFastLatin` (precomputed mini-weights for Latin letters, ASCII
+     digits and punctuation, compared two levels at a time) for ordinary short pairs, which are 3.7–6.5×
+     ICU (open; per tailoring, and ICU's own table has the `kr`/`kv` blind spots the oracle works around).
