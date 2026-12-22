@@ -155,6 +155,10 @@ pub const ReadOptions = struct {
 /// A column picked by `ReadOptions.columns`: by field name or by position in the schema.
 pub const ColumnRef = union(enum) { name: []const u8, index: usize };
 
+/// What a delta of a streamed dictionary costs besides its body (its batch metadata),
+/// counted against `ReadOptions.max_body_bytes`.
+const held_per_chunk = 1024;
+
 /// A selector entry meaning "a null cell" (also what `ColumnData.get` reads past the end).
 const none = std.math.maxInt(usize);
 const us_per_day: i64 = 86_400 * df.timestamp_units_per_second;
@@ -1311,6 +1315,11 @@ const RDict = struct {
     /// `StreamReader` only: this dictionary's chunks, generations and decoded values live in
     /// its own arena, dropped when a replacement arrives (so N replacements cost one dictionary).
     own: ?std.heap.ArenaAllocator = null,
+    /// `data` of a streamed dictionary, apart from `own` so that decoding it again after a
+    /// delta frees the copy before.
+    decoded: ?std.heap.ArenaAllocator = null,
+    /// Body bytes `chunks` holds in `own` (a streamed dictionary; `held_per_chunk` each on top).
+    held: u64 = 0,
     /// `StreamReader` only: chunks arrived since `data` was decoded.
     dirty: bool = false,
     /// Planned inside another dictionary's values: a `StreamReader` refuses to replace or extend it
@@ -1783,6 +1792,7 @@ const Reader = struct {
             d.chunks = .empty;
             d.data = .nulls;
             d.len = 0;
+            d.held = 0;
             d.dirty = false;
         }
         const batch_a = r.a;
@@ -1796,10 +1806,15 @@ const Reader = struct {
         d.len +|= std.math.cast(usize, n) orelse std.math.maxInt(usize);
         d.gens.items[d.gens.items.len - 1].len +|= n;
         if (!d.used) return;
+        // A batch of no entries extends nothing; kept, a stream of them would grow forever.
+        if (n == 0) return;
         const owned = if (db.data.compression == null) try r.a.dupe(u8, body) else body;
         var c = try r.prepare(db.data, owned, d.ctr, null);
         if (r.big) c.body = try r.swapBody(c, (&d.value)[0..1]);
         c.seq = r.seq;
+        // One message is bounded by `max_body_bytes`; so is what deltas pile up.
+        d.held +|= c.body.len +| held_per_chunk;
+        if (d.held > r.opts.max_body_bytes) return error.LimitExceeded;
         try d.chunks.append(r.a, c);
         d.dirty = true;
     }
@@ -1812,7 +1827,9 @@ const Reader = struct {
         defer r.cells = saved;
         for (r.dicts.items) |d| if (d.used and d.dirty) {
             r.cells = 0;
-            r.a = d.own.?.allocator();
+            if (d.decoded == null) d.decoded = std.heap.ArenaAllocator.init(d.own.?.child_allocator);
+            _ = d.decoded.?.reset(.retain_capacity);
+            r.a = d.decoded.?.allocator();
             d.data = try r.decode(&d.value, d.chunks.items);
             d.dirty = false;
         };
@@ -3302,9 +3319,7 @@ pub const StreamWriter = struct {
         if (self.prev[id]) |p| if (t.valid == null and t.offsets.len >= p.offs.len) {
             const same_offs = std.mem.eql(usize, p.offs, t.offsets[0..p.offs.len]);
             const pn = p.offs.len -| 1;
-            const lo = if (p.offs.len > 0) p.offs[0] else 0;
-            const hi = if (p.offs.len > 0) p.offs[pn] else 0;
-            if (same_offs and std.mem.eql(u8, p.bytes, t.bytes[lo..hi])) {
+            if (same_offs and if (dictSpan(t.bytes, p.offs)) |s| std.mem.eql(u8, p.bytes, s) else false) {
                 if (n == pn) return; // unchanged
                 delta_from = pn;
             }
@@ -3321,11 +3336,11 @@ pub const StreamWriter = struct {
         if (t.valid != null) return; // never compared: sent in full every time
         const offs = try self.gpa.dupe(usize, t.offsets[0..@min(t.offsets.len, n + 1)]);
         errdefer self.gpa.free(offs);
-        const lo = if (offs.len > 0) offs[0] else 0;
-        const hi = if (offs.len > 0) offs[offs.len - 1] else 0;
+        // Offsets outside the bytes write as null cells: nothing to compare the next batch with.
+        const span = dictSpan(t.bytes, offs) orelse return self.gpa.free(offs);
         // The bytes first: a result location written before a failing `try` would leave `prev`
         // half set next to the errdefer above.
-        const bytes = try self.gpa.dupe(u8, t.bytes[lo..hi]);
+        const bytes = try self.gpa.dupe(u8, span);
         self.prev[id] = .{ .offs = offs, .bytes = bytes };
     }
 
@@ -3344,6 +3359,16 @@ pub const StreamWriter = struct {
         try self.flush();
     }
 };
+
+/// The bytes a dictionary's offsets run over, null when they do not lie inside `bytes`
+/// (a caller's malformed column).
+fn dictSpan(bytes: []const u8, offs: []const usize) ?[]const u8 {
+    if (offs.len == 0) return bytes[0..0];
+    const lo = offs[0];
+    const hi = offs[offs.len - 1];
+    if (lo > hi or hi > bytes.len) return null;
+    return bytes[lo..hi];
+}
 
 fn dupeColumns(a: Allocator, cols: []const Column) Allocator.Error![]Column {
     const out = try a.alloc(Column, cols.len);
@@ -3410,8 +3435,9 @@ fn readExact(in: *std.Io.Reader, buf: []u8) StreamReadError!void {
 }
 
 /// Reads an Arrow IPC stream from a `std.Io.Reader` one record batch at a time. Memory is
-/// bounded by one batch plus the current dictionaries (a replacement frees the old one); the
-/// input is not borrowed. Limits (`ReadOptions.max_rows`, `max_cells`, `max_body_bytes`)
+/// bounded by one batch plus the current dictionaries (a replacement frees the old one; the
+/// deltas of one dictionary together stay within `max_body_bytes`, `error.LimitExceeded`
+/// past it); the input is not borrowed. Limits (`ReadOptions.max_rows`, `max_cells`, `max_body_bytes`)
 /// apply per message; a message larger than `max_body_bytes` is `error.LimitExceeded`.
 /// A categorical column's categories are the dictionary current when its batch was read.
 /// A dictionary inside another dictionary's values cannot be replaced or extended once sent
@@ -3462,7 +3488,10 @@ pub const StreamReader = struct {
 
     pub fn deinit(self: *StreamReader) void {
         const gpa = self.gpa;
-        for (self.r.dicts.items) |d| if (d.own) |*o| o.deinit();
+        for (self.r.dicts.items) |d| {
+            if (d.own) |*o| o.deinit();
+            if (d.decoded) |*o| o.deinit();
+        }
         self.batch.deinit();
         self.state.deinit();
         gpa.destroy(self);
@@ -3498,7 +3527,12 @@ pub const StreamReader = struct {
             r.cells = 0;
             r.inflated = 0;
             switch (m.msg.header_type) {
-                .dictionary_batch => try r.takeDictStream(self.gpa, m.msg, m.body),
+                .dictionary_batch => {
+                    try r.takeDictStream(self.gpa, m.msg, m.body);
+                    // The dictionary keeps its own copy: dropping the message here keeps a
+                    // run of dictionary batches from piling up until the next record batch.
+                    _ = self.batch.reset(.retain_capacity);
+                },
                 .record_batch => {
                     const chunks = [1]Chunk{try r.takeBatch(&self.top, m.msg, m.body)};
                     try r.decodeDirty();
