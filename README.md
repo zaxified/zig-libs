@@ -591,7 +591,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | Module | [Grade](#module-grades) | What it does | Platform | Deps |
 |---|:-:|---|---|---|
 | [`adaptor`](modules/adaptor/README.md) | 3 (S,E,H,P) | Schnorr adaptor signatures over BIP340 (scriptless scripts for Lightning PTLCs / atomic swaps) — preSign, adapt, extract. | any | bip340, k256 |
-| [`aeadframe`](modules/aeadframe/README.md) | 3 (S,H,P) | Per-key AEAD record layer — seal/open with a monotonic nonce (never reused), epoch rekey, anti-replay window, AAD binding. | any | chachapoly, aesgcm |
+| [`aeadframe`](modules/aeadframe/README.md) | 3 (S,P) | Per-key AEAD record layer — seal/open with a monotonic nonce (never reused), epoch rekey, anti-replay window, AAD binding. | any | chachapoly, aesgcm |
 | [`aes192`](modules/aes192/README.md) | 2 (S,E,P) | AES-192 block cipher (FIPS-197 Nk=6/Nr=12) on std's AES-NI / ARMv8 rounds or std 0.17's bitsliced constant-time core, shaped like std's Aes128/Aes256 so modes can be generic over it | any (AES-NI / ARMv8 Crypto via std, bitsliced software fallback) | aesct |
 | [`aesccm`](modules/aesccm/README.md) | 4 (H) | AES-CCM AEAD (NIST SP 800-38C / RFC 3610) with any nonce length 7..13 and tag 4..16 — the 12-byte-nonce TLS/DTLS 1.3 CCM and CCM_8 profile std lacks, plus COSE/OSCORE's 13-byte one | any | aes192, aesct |
 | [`aesct`](modules/aesct/README.md) | 3 (P) | std's Aes128/Aes256 contexts with a constant-time key expansion on every backend (Boyar–Peralta S-box circuit, no secret-indexed table), byte-identical to std's; hosts std 0.17's bitsliced core | any (AES hardware: std's init; software: own CT schedule + std's bitsliced rounds) | — |
