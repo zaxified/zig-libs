@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NEW, BREAKING (`ast.Func`):** string, count and exact-number functions with the server's types,
+  NULL rules and errors: `concat`, `concat_ws`, `lpad`, `rpad`, `repeat`, `reverse`, `split_part` (negative fields
+  too), `translate`, `octet_length`, `bit_length`, `ascii`, `chr`, `overlay` (`PLACING … FROM … [FOR …]` and the
+  comma form), `to_hex`, `initcap`, `num_nulls`, `num_nonnulls`, `sign`, `div`, `gcd`, `lcm`, `scale`, `min_scale`,
+  `trim_scale`, `factorial`, `width_bucket` (its `numeric` and `double precision` forms). `ast.Func` has a new member
+  for each, so an exhaustive `switch` over it needs the new arms. Client limits, past which the answer is
+  `Unsupported`: a text built by `repeat`/`lpad`/`rpad` above `eval.max_built_text` (1 MiB) and `factorial` above
+  `eval.max_factorial` (1000). `initcap` is refused under an ICU collation (`case_mapping = .full`) and computed only
+  over ASCII text under `.simple`; `sign` of an integer (a `double precision` on the server) and `VARIADIC` are
+  refused. The server's errors 22023, 54000 and 2201G are `Unsupported`, as before. 12,821 vectors (PostgreSQL 17.12).
 - **2026-12-22** — **BEHAVIOURAL, not breaking:** an `E'…'` string reads every backslash escape PostgreSQL's lexer
   reads (`scan.l`): `\b`, `\f`, `\v`, octal `\o`…`\ooo` (the value cut to a byte, `\501` is `A`), `\xh`/`\xhh`,
   `\uXXXX`, `\UXXXXXXXX` (a high surrogate followed by the escape of a low one is one character), and any other

@@ -1271,6 +1271,8 @@ pub const Parser = struct {
             }, .{ .clock = k });
         }
         if (eq(u8, w, "case")) return p.caseNode();
+        // `concat(VARIADIC array)`: the module has no arrays
+        if (eq(u8, w, "variadic")) return p.fail(error.Unsupported, "VARIADIC");
         if (eq(u8, w, "cast")) {
             try p.next();
             try p.need(.lparen);
@@ -1334,7 +1336,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with, similar_to_escape, regexp_like, regexp_count, regexp_instr, regexp_substr, regexp_replace, concat, concat_ws, lpad, rpad, repeat, reverse, split_part, translate, octet_length, bit_length, ascii, chr, overlay, to_hex, initcap, num_nulls, num_nonnulls, sign, div, gcd, lcm, scale, min_scale, trim_scale, factorial, width_bucket };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1345,6 +1347,7 @@ pub const Parser = struct {
             .extract => return p.extract(),
             .position => return p.position(),
             .substring => return p.substring(),
+            .overlay => return p.overlay(),
             else => {},
         }
         if (p.tok.kind == .op and std.mem.eql(u8, p.tok.text, "*")) return p.fail(error.Syntax, "");
@@ -1534,7 +1537,124 @@ pub const Parser = struct {
                 return p.regexOf(args[0], args[1], if (args.len > 2) args[2] else null, false, false);
             },
             .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace => return p.regexpCall(f, args),
-            .trim, .extract, .position, .substring => unreachable,
+            .concat, .concat_ws, .num_nulls, .num_nonnulls => {
+                // VARIADIC "any": each value as it is, at least one; a literal is a text
+                if (args.len < @as(usize, if (f == .concat_ws) 2 else 1)) return p.fail(error.TypeMismatch, "the number of arguments");
+                const counts = f == .num_nulls or f == .num_nonnulls;
+                for (args, 0..) |*a, i| {
+                    // the separator of concat_ws is a text
+                    if (a.*.unknown or f == .concat_ws and i == 0) {
+                        a.* = try p.coerce(a.*, .text);
+                    } else if (!counts and a.*.type == .other) return p.fail(error.Unsupported, "the text of a type the module has no values of");
+                }
+                return p.callNode(if (counts) .int4 else .text, switch (f) {
+                    .concat => .concat,
+                    .concat_ws => .concat_ws,
+                    .num_nulls => .num_nulls,
+                    else => .num_nonnulls,
+                }, args);
+            },
+            .lpad, .rpad => {
+                try p.count(args, 2, 3);
+                args[0] = try p.coerce(args[0], .text);
+                args[1] = try p.coerce(args[1], .int4);
+                if (args.len > 2) args[2] = try p.coerce(args[2], .text);
+                return p.callNode(.text, if (f == .lpad) .lpad else .rpad, args);
+            },
+            .repeat => {
+                try p.count(args, 2, 2);
+                args[0] = try p.coerce(args[0], .text);
+                args[1] = try p.coerce(args[1], .int4);
+                return p.callNode(.text, .repeat, args);
+            },
+            .reverse, .initcap, .octet_length, .bit_length, .ascii => {
+                try p.count(args, 1, 1);
+                // ICU's word breaks and its locale's rules (Dutch `ij`) decide INITCAP
+                if (f == .initcap and p.case == .full) return p.fail(error.Unsupported, "INITCAP under an ICU collation");
+                args[0] = try p.coerce(args[0], .text);
+                return switch (f) {
+                    .reverse => p.callNode(.text, .reverse, args),
+                    .initcap => p.callNode(.text, .initcap, args),
+                    .octet_length => p.callNode(.int4, .octet_length, args),
+                    .bit_length => p.callNode(.int4, .bit_length, args),
+                    else => p.callNode(.int4, .ascii, args),
+                };
+            },
+            .split_part => {
+                try p.count(args, 3, 3);
+                try p.textArgs(args[0..2]);
+                args[2] = try p.coerce(args[2], .int4);
+                return p.callNode(.text, .split_part, args);
+            },
+            .translate => {
+                try p.count(args, 3, 3);
+                try p.textArgs(args);
+                return p.callNode(.text, .translate, args);
+            },
+            .chr => {
+                try p.count(args, 1, 1);
+                args[0] = try p.coerce(args[0], .int4);
+                return p.callNode(.text, .chr, args);
+            },
+            .to_hex => {
+                try p.count(args, 1, 1);
+                // a literal fits int4 and int8 alike: the server's 42725
+                if (!args[0].type.isInt()) return p.fail(if (args[0].type == .other) error.Unsupported else error.TypeMismatch, "an integer is expected");
+                // integer and bigint both take a smallint: the server calls it ambiguous (42725)
+                if (args[0].type == .int2) return p.fail(error.TypeMismatch, "TO_HEX of a smallint is ambiguous");
+                return p.callNode(.text, .to_hex, args);
+            },
+            .sign => {
+                try p.count(args, 1, 1);
+                try p.number1(args[0]);
+                // of an integer PostgreSQL takes the double precision function
+                if (args[0].type != .numeric) return p.fail(error.Unsupported, "SIGN of an integer gives a double precision");
+                return p.callNode(.numeric, .sign, args);
+            },
+            .div => {
+                try p.count(args, 2, 2);
+                for (args) |*a| a.* = try p.coerce(a.*, .numeric);
+                return p.callNode(.numeric, .div, args);
+            },
+            .gcd, .lcm => {
+                try p.count(args, 2, 2);
+                // two literals fit every form: the server's 42725
+                var t = try p.common(args);
+                if (!t.isNumber()) return p.fail(error.TypeMismatch, "a number is expected");
+                // no operand of integer, bigint or numeric: three forms fit equally (42725)
+                if (t == .int2) return p.fail(error.TypeMismatch, "GCD or LCM of smallints is ambiguous");
+                for (args) |*a| a.* = try p.coerce(a.*, t);
+                return p.callNode(t, if (f == .gcd) .gcd else .lcm, args);
+            },
+            .scale, .min_scale, .trim_scale => {
+                try p.count(args, 1, 1);
+                args[0] = try p.coerce(args[0], .numeric);
+                return switch (f) {
+                    .scale => p.callNode(.int4, .scale, args),
+                    .min_scale => p.callNode(.int4, .min_scale, args),
+                    else => p.callNode(.numeric, .trim_scale, args),
+                };
+            },
+            .factorial => {
+                try p.count(args, 1, 1);
+                args[0] = try p.coerce(args[0], .int8);
+                return p.callNode(.numeric, .factorial, args);
+            },
+            .width_bucket => {
+                try p.count(args, 4, 4);
+                args[3] = try p.coerce(args[3], .int4);
+                // a numeric operand chooses the numeric form, else the server takes double precision
+                var numeric_form = false;
+                for (args[0..3]) |a| if (a.type == .numeric) {
+                    numeric_form = true;
+                };
+                if (numeric_form) {
+                    for (args[0..3]) |*a| a.* = try p.coerce(a.*, .numeric);
+                } else for (args[0..3]) |a| if (!a.type.isInt() and !isFloat8(a))
+                    return p.fail(if (a.unknown or a.type == .other) error.Unsupported else error.TypeMismatch, "WIDTH_BUCKET of double precision takes integers or numbers cast to it");
+                return p.callNode(.int4, .width_bucket, args);
+            },
+            .trim, .extract, .position, .substring, .overlay => unreachable,
         }
     }
 
@@ -1681,6 +1801,28 @@ pub const Parser = struct {
         try p.need(.rparen);
         try p.textArgs(args);
         return p.callNode(.int4, .strpos, args);
+    }
+
+    /// `OVERLAY(text PLACING new FROM start [FOR count])`, the form `pg_get_expr`
+    /// prints, and `overlay(text, new, start [, count])`.
+    fn overlay(p: *Parser) Error!*const Node {
+        var list: std.ArrayList(*const Node) = .empty;
+        try list.append(p.arena, try p.expr(Prec.none));
+        if (try p.takeWord("placing")) {
+            try list.append(p.arena, try p.expr(Prec.none));
+            try p.needWord("from");
+            try list.append(p.arena, try p.expr(Prec.none));
+            if (try p.takeWord("for")) try list.append(p.arena, try p.expr(Prec.none));
+        } else while (p.tok.kind == .comma) {
+            try p.next();
+            try list.append(p.arena, try p.expr(Prec.none));
+        }
+        try p.need(.rparen);
+        const args = list.items;
+        try p.count(args, 3, 4);
+        try p.textArgs(args[0..2]);
+        for (args[2..]) |*a| a.* = try p.coerce(a.*, .int4);
+        return p.callNode(.text, .overlay, args);
     }
 
     /// `SUBSTRING(text FROM from [FOR count])`, `SUBSTRING(text FOR count)` and

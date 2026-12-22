@@ -34,8 +34,9 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
         // an offset of 16 hours or more: the server refuses it, the module does not read it
         // a field the server has no value of for the type: 0A000
         // a regular expression the server refuses (2201B), a SIMILAR pattern with more than
-        // two escape-double-quotes (2200C): the module refuses them too
-        error.Unsupported => &.{ "22009", "0A000", "2201B", "2200C" },
+        // two escape-double-quotes (2200C): the module refuses them too; a text or a character
+        // past what the server builds (54000), an argument WIDTH_BUCKET refuses (2201G)
+        error.Unsupported => &.{ "22009", "0A000", "2201B", "2200C", "54000", "2201G" },
         else => null,
     };
 }

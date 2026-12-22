@@ -25,7 +25,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone, regex, regex_unsupported, regex_value, funcs };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -65,13 +65,15 @@ const samples = [cols.len][]const []const u8{
 };
 
 const tokens = [_][]const u8{
-    "b",    "s",     "i",        "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50", "1e3", "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",         ")",        "[",            "]",                  ",",                 "+",          "-",        "*",           "/",                       "%",
-    "||",   "=",     "<>",       "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",  "or",  "not",     "is",           "null",    "true",           "false",     "distinct", "from",         "in",                 "between",           "like",       "case",     "when",        "then",                    "else",
-    "end",  "any",   "array",    "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim", "--",  "/*",      "*/",           ";",       "$1",             "ilike",     "escape",   "lower",        "upper",              "~~*",               "'A!%'",      "'!'",      "ts",          "tz",                      "tm",
-    "iv",   "now()", "interval", "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",    "!~*", "similar", "to",           "'a.*'",   "regexp_replace", "substring", "'#\"'",    "regexp_count",
+    "b",    "s",      "i",         "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50",   "1e3",       "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",            ")",          "[",            "]",                  ",",                 "+",          "-",        "*",           "/",                       "%",
+    "||",   "=",      "<>",        "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",    "or",        "not",     "is",           "null",    "true",           "false",        "distinct",   "from",         "in",                 "between",           "like",       "case",     "when",        "then",                    "else",
+    "end",  "any",    "array",     "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim",   "--",        "/*",      "*/",           ";",       "$1",             "ilike",        "escape",     "lower",        "upper",              "~~*",               "'A!%'",      "'!'",      "ts",          "tz",                      "tm",
+    "iv",   "now()",  "interval",  "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",      "!~*",       "similar", "to",           "'a.*'",   "regexp_replace", "substring",    "'#\"'",      "regexp_count",
     // E'' escapes: valid, a lone surrogate, too few digits, bytes that are no UTF-8, a string cut after a backslash
     "E'\\xc5\\xbe\\101'", "E'\\uD83D\\uDE00'", "E'\\uD83D'", "E'\\u12'", "E'\\377\\0'", "E'\\U0010FFFF\\b\\v\\q'", "E'\\x4g",
     "E'\\",
+    // the string, count and numeric functions
+    "concat", "concat_ws", "lpad",     "split_part",         "overlay",   "placing", "for",  "repeat",       "chr",            "initcap",     "to_hex", "num_nulls", "gcd",     "lcm",          "div",     "factorial",      "width_bucket", "trim_scale", "variadic",
 };
 
 /// Pieces of a pattern: the ARE's syntax, its errors, what the module
@@ -194,7 +196,34 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(")");
             },
         },
-        .int => switch (src.index(5)) {
+        .int => switch (src.index(6)) {
+            5 => {
+                mark(.funcs);
+                switch (src.index(5)) {
+                    0 => try call(src, w, if (src.value(bool)) "num_nulls(" else "num_nonnulls(", any, any, d),
+                    1 => try call(src, w, if (src.value(bool)) "gcd(" else "lcm(", .int, .int, d),
+                    2 => {
+                        try w.writeAll("width_bucket(");
+                        try build(src, w, if (src.value(bool)) .num else .int, d);
+                        const bounds = [_][]const u8{ ", 0, 10, ", ", 10, 0, ", ", -1.5, 1e20, ", ", 1, 1, " };
+                        try w.writeAll(bounds[src.index(bounds.len)]);
+                        try build(src, w, .int, d);
+                        try w.writeAll(")");
+                    },
+                    3 => {
+                        const f = [_][]const u8{ "octet_length(", "bit_length(", "ascii(" };
+                        try w.writeAll(f[src.index(f.len)]);
+                        try build(src, w, .text, d);
+                        try w.writeAll(")");
+                    },
+                    else => {
+                        const f = [_][]const u8{ "scale(", "min_scale(" };
+                        try w.writeAll(f[src.index(f.len)]);
+                        try build(src, w, .num, d);
+                        try w.writeAll(")");
+                    },
+                }
+            },
             4 => {
                 mark(.regex);
                 try w.writeAll(if (src.value(bool)) "regexp_count(" else "regexp_instr(");
@@ -215,7 +244,24 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::int");
             },
         },
-        .num => switch (src.index(4)) {
+        .num => switch (src.index(5)) {
+            4 => {
+                mark(.funcs);
+                switch (src.index(4)) {
+                    0 => try call(src, w, if (src.value(bool)) "div(" else "gcd(", .num, if (src.value(bool)) .num else .int, d),
+                    1 => {
+                        try w.writeAll(if (src.value(bool)) "trim_scale(" else "sign(");
+                        try build(src, w, .num, d);
+                        try w.writeAll(")");
+                    },
+                    2 => {
+                        try w.writeAll("factorial(");
+                        try build(src, w, .int, d);
+                        try w.writeAll(")");
+                    },
+                    else => try call(src, w, "lcm(", .num, .num, d),
+                }
+            },
             0, 1 => try infix(src, w, &.{ " + ", " - ", " * ", " / ", " % " }, .num, if (src.value(bool)) .num else .int, d),
             2 => {
                 const f = [_][]const u8{ "round(", "trunc(" };
@@ -226,7 +272,69 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::numeric(8,3)");
             },
         },
-        .text => switch (src.index(7)) {
+        .text => switch (src.index(8)) {
+            7 => {
+                mark(.funcs);
+                switch (src.index(9)) {
+                    0 => {
+                        try w.writeAll(if (src.value(bool)) "concat(" else "concat_ws(");
+                        for (0..1 + src.index(3)) |i| {
+                            if (i > 0) try w.writeAll(", ");
+                            try build(src, w, any, d);
+                        }
+                        try w.writeAll(")");
+                    },
+                    1 => {
+                        try call(src, w, if (src.value(bool)) "lpad(" else "rpad(", .text, .int, d);
+                        if (src.value(bool)) {
+                            w.undo(1);
+                            try w.writeAll(", ");
+                            try build(src, w, .text, d);
+                            try w.writeAll(")");
+                        }
+                    },
+                    2 => try call(src, w, "repeat(", .text, .int, d),
+                    3 => {
+                        try call(src, w, "split_part(", .text, .text, d);
+                        w.undo(1);
+                        try w.writeAll(", ");
+                        try build(src, w, .int, d);
+                        try w.writeAll(")");
+                    },
+                    4 => {
+                        try call(src, w, "translate(", .text, .text, d);
+                        w.undo(1);
+                        try w.writeAll(", ");
+                        try build(src, w, .text, d);
+                        try w.writeAll(")");
+                    },
+                    5 => {
+                        try w.writeAll("overlay(");
+                        try build(src, w, .text, d);
+                        try w.writeAll(" placing ");
+                        try build(src, w, .text, d);
+                        try w.writeAll(" from ");
+                        try build(src, w, .int, d);
+                        if (src.value(bool)) {
+                            try w.writeAll(" for ");
+                            try build(src, w, .int, d);
+                        }
+                        try w.writeAll(")");
+                    },
+                    6 => {
+                        const f = [_][]const u8{ "reverse(", "initcap(", "to_hex(", "chr(" };
+                        const which = src.index(f.len);
+                        try w.writeAll(f[which]);
+                        try build(src, w, if (which < 2) .text else .int, d);
+                        try w.writeAll(")");
+                    },
+                    else => {
+                        try w.writeAll("concat_ws(");
+                        try build(src, w, .text, d);
+                        try w.writeAll(", variadic array['a', 'b'])");
+                    },
+                }
+            },
             5 => {
                 mark(.regex);
                 const f = [_][]const u8{ "substring(", "regexp_substr(", "substring(" };
