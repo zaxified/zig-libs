@@ -6,7 +6,7 @@
 
 **Scope:** mvp — asonnino/coconut, public-attribute issuance only (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (363/376, 13 eq) · src 946c8d647b25f0fa
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (373/386, 13 eq) · src bdf818dd4a3ef593
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`coconut-protocol` at its scale, 200), COCONUT_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a blind request whose commitment does not hold the claimed public attributes refused, attribute counts and limits are errors; 7 LOW noted)
 
@@ -333,6 +333,10 @@ Run: `scripts/modtest coconut` (heavy: pairing arithmetic; ReleaseSafe is the us
   native); 47 killed, 3 equivalent, 0 open. With the check of the public responses off, the `sweep:` test in `blind.zig`
   obtains the forged credential. Equivalent: two length checks of `proveCredential` that `kappaPlain` repeats with the
   same error, and the `q + 1` overflow in `keygen`, where the next allocation fails with the same `OutOfMemory`.
+
+- **Delta mutation 2026-12-23 (`signPartial` computes its base):** 10 mutants over `signPartial` and its body (length
+  check, base, exponent, every field of the result) and the two length checks of `commitAttributes` it relies on
+  (ReleaseSafe), and its stack burn (ReleaseFast, killed by the stack probe): 10 killed.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`Parameters.generate`, `commitAttributes`, `commonBase`,
 `g1Base`, `g2Base`; `indexScalar`, `coefficientAtZero`; `Entropy.scalar`, `keygen`, `VerificationKey.fromSecret`,
