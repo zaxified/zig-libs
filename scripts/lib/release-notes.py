@@ -13,8 +13,8 @@ refs give the same bytes.
 
 The text comes from the module changelogs, because only the author of a change
 knows what a consumer notices. A bullet counts as added when no bullet of the
-previous version starts the same way, so a later edit to an old entry's tail does
-not make it new. Classified by its bold labels, as written across the collection:
+previous version starts the same way after its bold label, so a later edit to an old
+entry's label or tail does not make it new. Classified by its bold labels, as written across the collection:
 SECURITY anywhere in the first bold label, whatever else that label says, goes into the
 Security section at the top, once; then BREAKING; CONSUMER-VISIBLE (with BEHAVIOURAL,
 ADDITIVE and API CHANGE, each of which §8 or the changelogs use for something a consumer
@@ -103,7 +103,10 @@ def entries(text):
 
 
 def identity(body):
-    return " ".join(body.split())[:100]
+    """The start of the text after the bold label: relabelling an old entry
+    (adding SECURITY to it) does not make it new."""
+    text = " ".join(body.split())
+    return (re.sub(r"^\*\*.+?\*\*\s*", "", text) or text)[:100]
 
 
 def added_entries(old_text, new_text):
@@ -339,6 +342,7 @@ def self_test():
     cut = summary("word " * 30 + "`" + "code " * 60 + "` tail")
     expect("truncation closes no span in half", cut.count("`") % 2 == 0)
     expect("tail edit is not a new bullet", added_entries("- **2026-01-01** — " + "a" * 120, "- **2026-01-01** — " + "a" * 120 + " more") == [])
+    expect("a relabelled entry is not a new bullet", added_entries("- **2026-01-01** — **Fix:** a b c\n", "- **2026-01-01** — **Fix, SECURITY:** a b c\n") == [])
     expect("added", len(added_entries("- **2026-01-01** — old\n", "- **2026-01-02** — new\n- **2026-01-01** — old\n")) == 1)
     expect("identical bullets are a multiset", len(added_entries("- **2026-01-01** — same\n", "- **2026-01-01** — same\n- **2026-01-01** — same\n")) == 1)
     expect("summary bounded", len(summary("x" * 500).encode()) <= 204)
