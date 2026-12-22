@@ -635,8 +635,11 @@ pub const Lsdb = struct {
             }
             return error.DatabaseFull;
         }
-        const gop = try self.map.getOrPut(self.alloc, id);
-        gop.value_ptr.* = try self.newEntry(lsp, bytes, now, from_peer);
+        // The entry is built first: a slot taken before the copy of the PDU
+        // could be allocated would stay in the map uninitialised.
+        const entry = try self.newEntry(lsp, bytes, now, from_peer);
+        errdefer self.alloc.free(entry.bytes);
+        try self.map.put(self.alloc, id, entry);
         self.applyNewer(id, arrival_iface);
         return .{ .ordering = .newer, .stored = true, .lsp_id = id };
     }
@@ -693,7 +696,7 @@ pub const Lsdb = struct {
             .checksum = lsp.checksum,
             .flags = lsp.flags,
             .set_now = now,
-            .purge_deadline = if (lsp.remaining_lifetime == 0) now + self.cfg.zero_age_lifetime else null,
+            .purge_deadline = if (lsp.remaining_lifetime == 0) now +| self.cfg.zero_age_lifetime else null,
             .self_originated = std.mem.eql(u8, lsp.lsp_id[0..6], &self.cfg.local_system_id),
             .refresh_pending = false,
             .is_request = false,
@@ -729,7 +732,7 @@ pub const Lsdb = struct {
         e.checksum = lsp.checksum;
         e.flags = lsp.flags;
         e.set_now = now;
-        e.purge_deadline = if (lsp.remaining_lifetime == 0) now + self.cfg.zero_age_lifetime else null;
+        e.purge_deadline = if (lsp.remaining_lifetime == 0) now +| self.cfg.zero_age_lifetime else null;
         e.self_originated = std.mem.eql(u8, lsp.lsp_id[0..6], &self.cfg.local_system_id);
         e.refresh_pending = false;
         e.is_request = false;
@@ -827,7 +830,7 @@ pub const Lsdb = struct {
                 continue;
             }
             if (rem == 0) {
-                e.purge_deadline = now + self.cfg.zero_age_lifetime;
+                e.purge_deadline = now +| self.cfg.zero_age_lifetime;
                 self.retainHeaderOnly(e);
                 self.setSrmAll(kv.key_ptr.*);
                 rep.entered_purge += 1;
@@ -855,7 +858,7 @@ pub const Lsdb = struct {
                 // SNP full of fabricated LSP-IDs occupy the database
                 // forever, so it is timed out.
                 if (e.is_request) {
-                    if (now >= e.set_now + self.cfg.request_timeout) {
+                    if (now >= e.set_now +| self.cfg.request_timeout) {
                         self.tick_victims.append(self.alloc, kv.key_ptr.*) catch break;
                     }
                     continue;
@@ -901,7 +904,7 @@ pub const Lsdb = struct {
                     rep.overload_cleared = true;
                 }
             } else {
-                self.overload_clear_at = now + self.cfg.overload_recovery;
+                self.overload_clear_at = now +| self.cfg.overload_recovery;
             }
         }
 
@@ -2826,4 +2829,63 @@ test "RFC 6232: an aged-out purge carries our system id in a #13 TLV when purge_
     _ = try plain.insert(orig, 0, 0);
     _ = plain.tick(10);
     try testing.expectEqual(isis.pdu.lsp_fixed_len, plain.get(idOf(sys_other, 0), 10).?.bytes.len);
+}
+
+test "panic sweep: an allocation failure while storing a new LSP leaves the database unchanged" {
+    var buf: [128]u8 = undefined;
+    const wire = buildLsp(&buf, sys_other, 0, 1, 1000);
+    // Not `checkAllAllocationFailures`: the flag queues drop an id under
+    // memory pressure on purpose, so an induced failure may be swallowed.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var db = Lsdb.init(failing.allocator(), testCfg());
+        defer db.deinit();
+        if (db.insert(wire, 0, 0)) |r| {
+            try testing.expect(r.stored);
+            try testing.expectEqual(@as(usize, 1), db.count());
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            try testing.expectEqual(@as(usize, 0), db.count());
+            try testing.expect(db.get(idOf(sys_other, 0), 0) == null);
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    // The PDU copy and the map's table are the two the insert cannot go without.
+    try testing.expect(fail_index >= 2);
+}
+
+test "panic sweep: deadlines at the end of the clock saturate" {
+    const end = std.math.maxInt(Time);
+    var cfg = testCfg();
+    cfg.capacity = 2;
+    var db = Lsdb.init(testing.allocator, cfg);
+    defer db.deinit();
+    var buf: [128]u8 = undefined;
+    // A new LSP, a purge of it, and a second one that ages out.
+    _ = try db.insert(buildLsp(&buf, sys_other, 0, 1, 1000), 0, end - 2000);
+    _ = try db.insert(buildLsp(&buf, sys_other, 0, 2, 0), 0, end - 1);
+    try testing.expect(db.get(idOf(sys_other, 0), end - 1).?.is_purge);
+    _ = try db.insert(buildLsp(&buf, sys_other, 1, 1, 1), 0, end - 30);
+    // The store is full: the next LSP-ID puts it into overload.
+    try testing.expectError(error.DatabaseFull, db.insert(buildLsp(&buf, sys_other, 2, 1, 1000), 0, end - 30));
+    const rep = db.tick(end - 2);
+    try testing.expectEqual(@as(usize, 1), rep.entered_purge);
+    try testing.expectEqual(@as(usize, 0), rep.removed);
+    // Both purge holds reach to the end of the clock, not past it.
+    try testing.expectEqual(@as(usize, 2), db.tick(end).removed);
+    // The recovery deadline was set by that tick; the next one reaches it.
+    try testing.expect(db.tick(end).overload_cleared);
+}
+
+test "panic sweep: a request placeholder made at the end of the clock still times out there" {
+    const end = std.math.maxInt(Time);
+    var db = Lsdb.init(testing.allocator, testCfg());
+    defer db.deinit();
+    var buf: [128]u8 = undefined;
+    var psnp = try isis.pdu.PsnpBuilder.init(&buf, .{ .source_id = .{ 0, 0, 0, 0, 0, 0xB, 0 } });
+    try isis.tlvs.addLspEntries(&psnp.tlvs, &.{.{ .remaining_lifetime = 100, .lsp_id = idOf(sys_other, 0), .sequence_number = 1, .checksum = 1 }});
+    db.reconcilePsnp(try isis.Psnp.decode(psnp.finish()), 0, end - 1);
+    try testing.expectEqual(@as(usize, 0), db.tick(end - 1).requests_expired);
+    try testing.expectEqual(@as(usize, 1), db.tick(end).requests_expired);
 }

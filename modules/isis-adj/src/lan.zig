@@ -235,7 +235,7 @@ pub const LanCircuit = struct {
     pub fn start(self: *LanCircuit, now: Time) void {
         self.started = true;
         self.len = 0;
-        self.next_hello_due = now + self.interval();
+        self.next_hello_due = now +| self.interval();
     }
 
     /// Stop the circuit; every neighbour is dropped. Returns how many were Up.
@@ -243,17 +243,17 @@ pub const LanCircuit = struct {
         const up = self.upCount();
         self.started = false;
         self.len = 0;
-        self.counters.adjacency_changes += @intCast(up);
+        self.counters.adjacency_changes +|= @intCast(up);
         return up;
     }
 
     fn note(self: *LanCircuit, eff: Effect) Effect {
         if (eff.rejected) |r| {
-            self.counters.rejected_total += 1;
-            self.counters.rejected.getPtr(r).* += 1;
+            self.counters.rejected_total +|= 1;
+            self.counters.rejected.getPtr(r).* +|= 1;
         }
         inline for (.{ eff.event, eff.event2 }) |maybe| if (maybe) |ev| switch (ev.kind) {
-            .up, .down => self.counters.adjacency_changes += 1,
+            .up, .down => self.counters.adjacency_changes +|= 1,
             else => {},
         };
         return eff;
@@ -269,14 +269,14 @@ pub const LanCircuit = struct {
             while (i < self.len) {
                 const nb = self.storage[i];
                 if (now >= nb.hold_deadline) {
-                    self.counters.hold_expirations += 1;
+                    self.counters.hold_expirations +|= 1;
                     if (nb.state == .up) {
-                        self.counters.adjacency_changes += 1;
+                        self.counters.adjacency_changes +|= 1;
                         if (n < out.len) {
                             out[n] = .{ .kind = .down, .snpa = nb.snpa, .system_id = nb.system_id, .reason = .hold_expired };
                             n += 1;
                         }
-                    } else self.counters.init_fails += 1;
+                    } else self.counters.init_fails +|= 1;
                     if (n < out.len) {
                         out[n] = .{ .kind = .deleted, .snpa = nb.snpa, .system_id = nb.system_id, .reason = .hold_expired };
                         n += 1;
@@ -288,7 +288,7 @@ pub const LanCircuit = struct {
         var send = false;
         if (self.started and now >= self.next_hello_due) {
             send = true;
-            self.next_hello_due = now + self.interval();
+            self.next_hello_due = now +| self.interval();
         }
         return .{ .events = out[0..n], .send_hello = send };
     }
@@ -452,7 +452,7 @@ pub const LanCircuit = struct {
                 if (rs.rr and nb.state == .up and std.mem.eql(u8, &nb.system_id, &rx.source_id)) {
                     if (!nb.helper.restart_mode) {
                         nb.helper.restart_mode = true;
-                        nb.hold_deadline = now + @as(Time, rx.holding_time);
+                        nb.hold_deadline = now +| @as(Time, rx.holding_time);
                     }
                     if (rs.sa != nb.helper.suppress) {
                         nb.helper.suppress = rs.sa;
@@ -460,7 +460,7 @@ pub const LanCircuit = struct {
                     }
                     nb.priority = rx.priority;
                     nb.lan_id = rx.lan_id;
-                    self.counters.hellos_accepted += 1;
+                    self.counters.hellos_accepted +|= 1;
                     eff.ack = nb.system_id;
                     eff.send_csnp = self.iAmCsnpRouter();
                     return eff;
@@ -479,11 +479,11 @@ pub const LanCircuit = struct {
                 .priority = rx.priority,
                 .lan_id = rx.lan_id,
                 .circuit_type = rx.circuit_type,
-                .hold_deadline = now + @as(Time, rx.holding_time),
+                .hold_deadline = now +| @as(Time, rx.holding_time),
                 .usage = usage,
             };
             self.len += 1;
-            self.counters.hellos_accepted += 1;
+            self.counters.hellos_accepted +|= 1;
             eff.event = .{ .kind = .new_neighbor, .snpa = rx.snpa, .system_id = rx.source_id };
             if (new_state == .up) eff.event2 = .{ .kind = .up, .snpa = rx.snpa, .system_id = rx.source_id };
             eff.send_hello = self.cfg.triggered_hello;
@@ -507,15 +507,15 @@ pub const LanCircuit = struct {
                 .priority = rx.priority,
                 .lan_id = rx.lan_id,
                 .circuit_type = rx.circuit_type,
-                .hold_deadline = now + @as(Time, rx.holding_time),
+                .hold_deadline = now +| @as(Time, rx.holding_time),
                 .usage = usage,
             };
-            self.counters.hellos_accepted += 1;
+            self.counters.hellos_accepted +|= 1;
             eff.send_hello = self.cfg.triggered_hello;
             return eff;
         }
-        self.counters.hellos_accepted += 1;
-        nb.hold_deadline = now + @as(Time, rx.holding_time);
+        self.counters.hellos_accepted +|= 1;
+        nb.hold_deadline = now +| @as(Time, rx.holding_time);
         nb.circuit_type = rx.circuit_type;
         const was = nb.state;
         nb.state = new_state;
@@ -639,3 +639,56 @@ pub const LanCircuit = struct {
         return self.buildHello(buf, .{ .ack = .{ .neighbor = neighbor, .remaining_time = left } });
     }
 };
+
+test "panic sweep: LAN timers and counters saturate at the end of their range" {
+    const end = std.math.maxInt(Time);
+    const max = std.math.maxInt(u32);
+    var storage: [2]Neighbor = undefined;
+    var c = LanCircuit.init(.{ .system_id = .{ 0, 0, 0, 0, 0, 0xA }, .snpa = .{ 2, 0, 0, 0, 0, 0xA }, .level = .l1, .graceful_restart_helper = true }, &storage);
+    c.counters = .{ .adjacency_changes = max, .init_fails = max, .hellos_accepted = max, .hold_expirations = max, .rejected_total = max };
+    c.counters.rejected.set(.level_mismatch, max);
+    c.start(end);
+    try std.testing.expectEqual(@as(Time, end), c.next_hello_due);
+    var rx: RxHello = .{
+        .snpa = .{ 2, 0, 0, 0, 0, 0xB },
+        .level = .l1,
+        .source_id = .{ 0, 0, 0, 0, 0, 0xB },
+        .holding_time = 30,
+        .circuit_type = .level1_2,
+        .priority = 64,
+        .lan_id = .{ 0, 0, 0, 0, 0, 0xB, 1 },
+    };
+    // New neighbour, initializing; then the same one again.
+    _ = c.rxHello(rx, end - 1);
+    try std.testing.expectEqual(@as(Time, end), storage[0].hold_deadline);
+    _ = c.rxHello(rx, end - 1);
+    // Another system on the same SNPA, up, then a restart request from it.
+    const snpas = [_]u8{ 2, 0, 0, 0, 0, 0xA };
+    rx.source_id = .{ 0, 0, 0, 0, 0, 0xC };
+    rx.neighbor_tlvs = &.{&snpas};
+    _ = c.rxHello(rx, end - 1);
+    try std.testing.expectEqual(@as(Time, end), storage[0].hold_deadline);
+    try std.testing.expectEqual(NeighborState.up, storage[0].state);
+    rx.restart = .{ .rr = true };
+    _ = c.rxHello(rx, end - 1);
+    try std.testing.expectEqual(@as(Time, end), storage[0].hold_deadline);
+    var out: [4]Event = undefined;
+    const r = c.tick(end, &out);
+    try std.testing.expectEqual(@as(usize, 2), r.events.len);
+    try std.testing.expect(r.send_hello);
+    try std.testing.expectEqual(@as(Time, end), c.next_hello_due);
+    // An initializing neighbour that expires, a rejection, and a stop with one up.
+    rx.restart = null;
+    rx.neighbor_tlvs = &.{};
+    _ = c.rxHello(rx, end - 1);
+    _ = c.tick(end, &out);
+    rx.level = .l2;
+    _ = c.rxHello(rx, end);
+    rx.level = .l1;
+    rx.neighbor_tlvs = &.{&snpas};
+    _ = c.rxHello(rx, end);
+    try std.testing.expectEqual(@as(usize, 1), c.stop());
+    for ([_]u32{ c.counters.adjacency_changes, c.counters.init_fails, c.counters.hellos_accepted, c.counters.hold_expirations, c.counters.rejected_total }) |v|
+        try std.testing.expectEqual(@as(u32, max), v);
+    try std.testing.expectEqual(@as(u32, max), c.counters.rejected.get(.level_mismatch));
+}

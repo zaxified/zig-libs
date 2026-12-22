@@ -235,7 +235,6 @@ pub const Scheduler = struct {
     prev_up: InterfaceSet = InterfaceSet.empty,
 
     pub fn init(alloc: std.mem.Allocator, cfg: Config) Scheduler {
-        std.debug.assert(cfg.lsp_entries_per_pdu >= 1 and cfg.lsp_entries_per_pdu <= snp.max_entries_per_pdu);
         return .{ .alloc = alloc, .cfg = cfg };
     }
 
@@ -250,6 +249,7 @@ pub const Scheduler = struct {
     /// a system that is not the DIS sends none on that circuit. No effect on a
     /// point-to-point circuit.
     pub fn setDis(self: *Scheduler, iface: u8, is_dis: bool) void {
+        if (iface >= max_interfaces) return; // no such circuit: `poll` visits 0..254
         if (is_dis == self.dis.isSet(iface)) return;
         if (is_dis) {
             self.dis.set(iface);
@@ -515,15 +515,12 @@ pub const Scheduler = struct {
 
         snp.sortEntries(entries[0..m]);
 
-        // `Config.lsp_entries_per_pdu` is caller-supplied and `init`'s
-        // `std.debug.assert` is the only thing that keeps it in
-        // `1..=max_entries_per_pdu` — and that assert is compiled OUT in
-        // ReleaseFast. `entriesPerPdu` clamps BOTH ends, because the assert
-        // did: `0` makes `j == i` forever. Above `snp.max_entries_per_pdu`
-        // the clamp only keeps the value in the field's documented range (one
-        // #9 TLV); a longer chunk would still be built, split over several
-        // TLVs by `snp.addEntriesPacked`, so it is not a livelock guard. See
-        // CHANGELOG.
+        // `Config.lsp_entries_per_pdu` is caller-supplied, so `entriesPerPdu`
+        // clamps BOTH ends: `0` makes `j == i` forever. Above
+        // `snp.max_entries_per_pdu` the clamp only keeps the value in the
+        // field's documented range (one #9 TLV); a longer chunk would still be
+        // built, split over several TLVs by `snp.addEntriesPacked`, so it is
+        // not a livelock guard. See CHANGELOG.
         const per = self.entriesPerPdu(.psnp);
         const src = self.sourceId();
         var i: usize = 0;
@@ -627,8 +624,7 @@ pub const Scheduler = struct {
         // i == 0` on the first pass, `j >= m` is false, and `chunk_end =
         // entries[j - 1]` underflows `j - 1` (`usize` 0 - 1). In
         // Debug/ReleaseSafe that is a caught "integer overflow" panic; in
-        // ReleaseFast — where safety checks (and `init`'s guarding assert)
-        // are BOTH compiled out — it is an out-of-bounds read at an
+        // ReleaseFast — where safety checks are compiled out — it is an out-of-bounds read at an
         // address `usize.max` slots past `entries`, undefined behaviour on
         // a public function driven entirely by caller-supplied `Config`.
         const per = self.entriesPerPdu(.csnp);
@@ -1553,17 +1549,10 @@ test "last-sent map is pruned when SRM clears (bounded by the SRM-flagged set)" 
     try testing.expectEqual(@as(usize, 0), sched.last_sent.count()); // pruned
 }
 
-// ── fail-open guard: Config.lsp_entries_per_pdu is caller-supplied, and
-// `init`'s `std.debug.assert(cfg.lsp_entries_per_pdu >= 1 ...)` is the ONLY
-// thing that ever kept it there — an assert the compiler removes entirely in
-// ReleaseFast. Found while building `example/main.zig`: the
-// example's own happy path never sets this to 0 (it always goes through
-// `init` with a sane default or a positive override, same as every existing
-// test in this file), so nothing here was ever red — the gap was found by
-// reading `emitPsnp`/`emitCsnp` while writing the example, not by the example
-// itself failing. Fixed at both use sites with `@max(1, ...)` rather than
-// relying on the constructor-time assert (CONVENTIONS: fix the invariant
-// where it is used, not only where it is declared) — see CHANGELOG.
+// ── fail-open guard: Config.lsp_entries_per_pdu is caller-supplied ──────────
+// Found while building `example/main.zig`: the value was kept in range by a
+// constructor-time assert alone, which ReleaseFast removes. Fixed where it is
+// used (`entriesPerPdu`), not only where it is declared — see CHANGELOG.
 
 test "fail-open guard: lsp_entries_per_pdu == 0 does not underflow emitCsnp / stall emitPsnp" {
     var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 8 });
@@ -1575,11 +1564,7 @@ test "fail-open guard: lsp_entries_per_pdu == 0 does not underflow emitCsnp / st
     // emitCsnp's chunker, where the underflow actually lived.
     try arrivalDb(&db, buildLsp(&lbuf, sys_other, 0, 1, 1000), idOf(sys_other, 0));
 
-    // Bypass `Scheduler.init`'s public-API guard on purpose: its assert is
-    // the only thing a Debug/ReleaseSafe build uses to keep this value
-    // sane, and a ReleaseFast build has no such backstop at all — so a
-    // ReleaseFast caller can reach `poll` with this value exactly as this
-    // struct literal does.
+    // Built as a struct literal: the clamp at the use site alone is under test.
     var sched: Scheduler = .{
         .alloc = testing.allocator,
         .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 0 },
@@ -1785,7 +1770,7 @@ test "CSNP chunks tile a SPARSE id space with no gap — the successor rule, on 
 test "fail-open guard: lsp_entries_per_pdu ABOVE snp.max_entries_per_pdu is clamped and the backlog drains" {
     // `entriesPerPdu` clamps the caller-supplied `lsp_entries_per_pdu` to
     // `1..=snp.max_entries_per_pdu` (one #9 TLV, the field's documented
-    // range), because `init`'s assert is gone in ReleaseFast. Above the
+    // range), where the value is used. Above the
     // ceiling the builders would now split the entries over several TLVs, so
     // the clamp is a range rule, not a livelock guard; what stays checked is
     // that a config typo of 100 still makes progress: PDUs out, flags
@@ -1799,8 +1784,7 @@ test "fail-open guard: lsp_entries_per_pdu ABOVE snp.max_entries_per_pdu is clam
         try arrivalDb(&db, buildLsp(&lbuf, sys_other, @intCast(n), 1, 1000), idOf(sys_other, @intCast(n)));
     }
 
-    // Bypass `init` on purpose, exactly as the sibling tests above do: its
-    // assert is all a Debug build has and all a ReleaseFast build does not.
+    // Built as a struct literal, as in the sibling tests above.
     var sched: Scheduler = .{
         .alloc = testing.allocator,
         .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 100 },
@@ -2288,7 +2272,7 @@ test "snp_pdu_len leaves room for the Authentication TLV of the key; lsp_entries
     try testing.expect(c0.bytes.len <= 1492);
     try testing.expectEqual(@as(usize, 89), try entryCountOf((try isis.Csnp.decode(c0.bytes)).tlv_bytes));
 
-    // `lsp_entries_per_pdu` above 15 is clamped to one TLV (bypassing `init`'s assert, as ReleaseFast does).
+    // `lsp_entries_per_pdu` above 15 is clamped to one TLV (set on the struct, past `init`).
     var db2 = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 64 });
     defer db2.deinit();
     for (0..20) |n| _ = try db2.insert(buildLsp(&lbuf, sys_other, @intCast(n), 1, 1000), arrival, 0);
@@ -2459,4 +2443,25 @@ test "every SNP effect names the circuit it is for" {
     try testing.expectEqual(@as(usize, 1), countKind(r.effects, .psnp));
     try testing.expectEqual(@as(usize, 1), countKind(r.effects, .csnp));
     for (r.effects) |e| try testing.expectEqual(@as(u8, 2), e.iface);
+}
+
+test "panic sweep: setDis takes any circuit index" {
+    var sched = Scheduler.init(testing.allocator, testCfg());
+    defer sched.deinit();
+    sched.setDis(255, true);
+    sched.setDis(255, false);
+    sched.setDis(254, true);
+    try testing.expect(sched.dis.isSet(254));
+    try testing.expect(!sched.dis.isSet(255));
+}
+
+test "panic sweep: init takes any lsp_entries_per_pdu and the chunkers clamp it" {
+    for ([_]usize{ 0, snp.max_entries_per_pdu + 1, std.math.maxInt(usize) }) |n| {
+        var cfg = testCfg();
+        cfg.lsp_entries_per_pdu = n;
+        var sched = Scheduler.init(testing.allocator, cfg);
+        defer sched.deinit();
+        const per = sched.entriesPerPdu(.csnp);
+        try testing.expect(per >= 1 and per <= snp.max_entries_per_pdu);
+    }
 }

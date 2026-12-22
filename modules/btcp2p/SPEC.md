@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Bitcoin Core v31 `protocol.h` message set; btcd `wire` / rust-bitcoin `p2p` (surveyed 2026-10-05)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (311/311) · src ce9b11e4a3350834
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (311/311) · src 133fc9cf71d66153
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BTCP2P_FUZZ) · ct n/a — public wire messages (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built addrv2 entries of the wrong length are refused and decodeBlock frees on allocation failure)
 
@@ -252,15 +252,15 @@ Fixed (MED, `src/panic_test.zig`): `addrv2.Entry.usable`/`toTimedNetAddr` indexe
 network's length; `decodeBlock` leaked a decoded transaction when the list could not grow (LOW). The
 `catch unreachable` in `Writer.putCompactSize` is internal: 9 bytes hold any CompactSize.
 
+**Source re-pin 2026-12-22 (no run, `ce9b11e4a3350834` → `133fc9cf71d66153`):** only `src/panic_test.zig` changed (its
+block of two transactions now carries an output and a witness, since `bitcointx` no longer leaks on them).
+
 ## Backlog / deferred
 
 - No-panic sweep 2026-12-22 (LOW, not fixed): `message.Reader.pos` is a public field; a value past `bytes.len`
   underflows `remaining`.
 - No-panic sweep 2026-12-22 (LOW, not fixed): the serializers of `inv` and `addr` do not apply the decoder's entry
   caps (the peer refuses the message).
-- No-panic sweep 2026-12-22 (LOW, not fixed): `decodeBlock`, `decodeBlockTxn` and `decodeCmpctBlock` can still leak
-  under allocation failure through `bitcointx.deserializePartial`, which drops an owned `vin`/`vout` slice when a
-  later `toOwnedSlice` fails.
 
 ## Roadmap
 

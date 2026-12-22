@@ -1177,14 +1177,28 @@ fn addLanArcs(
         if (require_two_way and !pn_lists.contains(pnKey(pn, member))) continue;
         try admitted.append(gpa, .{ .member = member, .pn = pn, .metric = kv.value_ptr.* });
     }
-    for (admitted.items) |x| for (admitted.items) |y| {
-        if (!std.mem.eql(u8, &x.pn, &y.pn) or std.mem.eql(u8, &x.member, &y.member)) continue;
-        var key: [12]u8 = undefined;
-        key[0..6].* = x.member;
-        key[6..12].* = y.member;
-        const gop = try arcs.getOrPut(gpa, key);
-        if (!gop.found_existing or x.metric < gop.value_ptr.*) gop.value_ptr.* = x.metric;
-    };
+    // One pass per LAN: pairing every membership with every other one and then
+    // comparing LAN ids costs the square of the whole database's memberships.
+    std.mem.sort(Admitted, admitted.items, {}, struct {
+        fn lt(_: void, x: Admitted, y: Admitted) bool {
+            return std.mem.order(u8, &x.pn, &y.pn) == .lt;
+        }
+    }.lt);
+    var start: usize = 0;
+    while (start < admitted.items.len) {
+        var end = start + 1;
+        while (end < admitted.items.len and std.mem.eql(u8, &admitted.items[end].pn, &admitted.items[start].pn)) end += 1;
+        const lan = admitted.items[start..end];
+        for (lan) |x| for (lan) |y| {
+            if (std.mem.eql(u8, &x.member, &y.member)) continue;
+            var key: [12]u8 = undefined;
+            key[0..6].* = x.member;
+            key[6..12].* = y.member;
+            const gop = try arcs.getOrPut(gpa, key);
+            if (!gop.found_existing or x.metric < gop.value_ptr.*) gop.value_ptr.* = x.metric;
+        };
+        start = end;
+    }
 }
 
 fn addDirected(
@@ -3878,4 +3892,36 @@ test "ECT mode: BridgeID = Bridge Priority ‖ SYSID, the priority outranks any 
         const want = if (c.want_x) c.x else c.y;
         try testing.expectEqual(@as(?SystemId, want), try ectNextHop(gpa, &db, one, w17_ect, dst));
     }
+}
+
+test "panic sweep: LAN expansion joins the members of one pseudonode only, over many pseudonodes" {
+    const gpa = testing.allocator;
+    var pn_lists: std.AutoHashMapUnmanaged([13]u8, void) = .empty;
+    defer pn_lists.deinit(gpa);
+    var to_pn: std.AutoHashMapUnmanaged([13]u8, spf.Weight) = .empty;
+    defer to_pn.deinit(gpa);
+    var arcs: std.AutoHashMapUnmanaged([12]u8, spf.Weight) = .empty;
+    defer arcs.deinit(gpa);
+    // 10 000 two-member LANs. The expansion must cost each LAN's size, not the
+    // square of all memberships in the database (4e8 comparisons here).
+    const lans = 10_000;
+    var i: u32 = 0;
+    while (i < lans * 2) : (i += 1) {
+        var member: SystemId = @splat(0);
+        std.mem.writeInt(u32, member[2..6], i, .big);
+        var pn: [7]u8 = @splat(0);
+        std.mem.writeInt(u32, pn[2..6], i / 2, .big);
+        pn[6] = 1;
+        try addToPseudonode(gpa, &to_pn, member, pn, i + 1);
+        try pn_lists.put(gpa, pnKey(pn, member), {});
+    }
+    try addLanArcs(gpa, &arcs, &pn_lists, &to_pn, true);
+    try testing.expectEqual(@as(u32, lans * 2), arcs.count());
+    // Each arc costs the sender's metric toward the LAN.
+    var key: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, key[2..6], 6, .big);
+    std.mem.writeInt(u32, key[8..12], 7, .big);
+    try testing.expectEqual(@as(?spf.Weight, 7), arcs.get(key));
+    std.mem.writeInt(u32, key[8..12], 8, .big);
+    try testing.expectEqual(@as(?spf.Weight, null), arcs.get(key));
 }

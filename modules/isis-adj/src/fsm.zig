@@ -443,7 +443,7 @@ pub const Adjacency = struct {
     helper: restart_mod.HelperState = .{},
 
     /// Absolute deadline (in `now` units) past which the neighbour is considered
-    /// gone. Refreshed to `now + neighbour.holding_time` on every accepted IIH.
+    /// gone. Refreshed to `now +| neighbour.holding_time` on every accepted IIH.
     hold_deadline: Time = 0,
     /// Absolute time at which the next IIH is due. `tick` emits when `now` passes
     /// it and reschedules by `hello_interval`.
@@ -479,7 +479,7 @@ pub const Adjacency = struct {
         self.usage = null;
         self.helper = .{};
         self.hold_deadline = 0;
-        self.next_hello_due = now + self.cfg.hello_interval;
+        self.next_hello_due = now +| self.cfg.hello_interval;
         var eff: Effect = .{ .send_hello = self.helloFields() };
         if (prev != .down) {
             eff.transition = .{ .from = prev, .to = .down };
@@ -564,13 +564,13 @@ pub const Adjacency = struct {
 
     /// Fold an `Effect` into `counters`.
     fn note(self: *Adjacency, eff: Effect) Effect {
-        if (eff.adjacency_up or eff.adjacency_down != null) self.counters.adjacency_changes += 1;
+        if (eff.adjacency_up or eff.adjacency_down != null) self.counters.adjacency_changes +|= 1;
         if (eff.transition) |t| {
-            if (t.from == .initializing and t.to == .down) self.counters.init_fails += 1;
+            if (t.from == .initializing and t.to == .down) self.counters.init_fails +|= 1;
         }
         if (eff.rejected) |r| {
-            self.counters.rejected_total += 1;
-            self.counters.rejected.getPtr(r).* += 1;
+            self.counters.rejected_total +|= 1;
+            self.counters.rejected.getPtr(r).* +|= 1;
         }
         return eff;
     }
@@ -594,12 +594,12 @@ pub const Adjacency = struct {
             self.helper = .{};
             eff.transition = .{ .from = prev, .to = .down };
             if (prev == .up) eff.adjacency_down = .hold_expired;
-            self.counters.hold_expirations += 1;
+            self.counters.hold_expirations +|= 1;
         }
 
         if (now >= self.next_hello_due) {
             eff.send_hello = self.helloFields();
-            self.next_hello_due = now + self.cfg.hello_interval;
+            self.next_hello_due = now +| self.cfg.hello_interval;
         }
         return self.note(eff);
     }
@@ -776,7 +776,7 @@ pub const Adjacency = struct {
                 var eff: Effect = .{};
                 if (!self.helper.restart_mode) {
                     self.helper.restart_mode = true;
-                    self.hold_deadline = now + @as(Time, rx.holding_time);
+                    self.hold_deadline = now +| @as(Time, rx.holding_time);
                     eff.restart_mode = true;
                 }
                 if (rx.three_way) |tw| self.neighbor_ext_circuit_id = tw.extended_local_circuit_id;
@@ -784,7 +784,7 @@ pub const Adjacency = struct {
                     self.helper.suppress = rs.sa;
                     eff.suppress_adjacency = rs.sa;
                 }
-                self.counters.hellos_accepted += 1;
+                self.counters.hellos_accepted +|= 1;
                 eff.send_hello = self.restartAck(now);
                 eff.send_csnp = true;
                 return eff;
@@ -840,8 +840,8 @@ pub const Adjacency = struct {
         // ── accepted: refresh hold + record the neighbour ───────────────────
         const prev_usage = self.usage;
         self.usage = new_usage;
-        self.counters.hellos_accepted += 1;
-        self.hold_deadline = now + @as(Time, rx.holding_time);
+        self.counters.hellos_accepted +|= 1;
+        self.hold_deadline = now +| @as(Time, rx.holding_time);
         self.neighbor_system_id = rx.source_id;
         self.neighbor_local_circuit_id = rx.local_circuit_id;
         // Unconditional, not just when a 240 is present: an accepted IIH that
@@ -2190,4 +2190,45 @@ test "stop from Up reports adjacency_down = stopped" {
     const e = adj.stop();
     try testing.expectEqual(DownReason.stopped, e.adjacency_down.?);
     try testing.expectEqual(State.down, adj.currentState());
+}
+
+test "panic sweep: P2P timers and counters saturate at the end of their range" {
+    const end = std.math.maxInt(Time);
+    var cfg = cfgA();
+    cfg.graceful_restart_helper = true;
+    var adj = Adjacency.init(cfg);
+    adj.counters.rejected_total = std.math.maxInt(u32);
+    adj.counters.rejected.set(.looped_back, std.math.maxInt(u32));
+    adj.counters.hellos_accepted = std.math.maxInt(u32);
+    adj.counters.adjacency_changes = std.math.maxInt(u32);
+    adj.counters.init_fails = std.math.maxInt(u32);
+    adj.counters.hold_expirations = std.math.maxInt(u32);
+    _ = adj.start(end);
+    try testing.expectEqual(@as(Time, end), adj.nextHelloDue());
+    var rx: RxHello = .{ .source_id = sys_a, .holding_time = 30, .circuit_type = .level1_2, .local_circuit_id = 1 };
+    try testing.expectEqual(RejectReason.looped_back, adj.rxHello(rx, end).rejected.?);
+    rx.source_id = sys_b;
+    rx.three_way = .{
+        .state = .initializing,
+        .extended_local_circuit_id = 0xB1,
+        .neighbor = .{ .system_id = sys_a, .extended_local_circuit_id = 0xA1 },
+    };
+    try testing.expect(adj.rxHello(rx, end - 1).adjacency_up);
+    try testing.expectEqual(@as(Time, end), adj.hold_deadline);
+    // A restart request holds the adjacency to the same end.
+    rx.restart = .{ .rr = true };
+    try testing.expectEqual(@as(?bool, true), adj.rxHello(rx, end - 1).restart_mode);
+    try testing.expectEqual(@as(Time, end), adj.hold_deadline);
+    // The hold expires at the end of the clock, and the next hello stays there.
+    const eff = adj.tick(end);
+    try testing.expectEqual(@as(?DownReason, .hold_expired), eff.adjacency_down);
+    try testing.expectEqual(@as(Time, end), adj.nextHelloDue());
+    // An Initializing adjacency that expires counts an init failure.
+    rx.restart = null;
+    rx.three_way = null;
+    _ = adj.rxHello(rx, end - 1);
+    try testing.expectEqual(State.initializing, adj.currentState());
+    _ = adj.tick(end);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), adj.counters.init_fails);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), adj.counters.hellos_accepted);
 }

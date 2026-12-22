@@ -85,7 +85,9 @@ pub fn compute(bytes: []const u8, csum_off: usize) error{ChecksumFieldOutOfRange
 
     // B.3.4 with 1-based n = csum_off + 1 and L = bytes.len, so (L - n) is
     // (bytes.len - csum_off - 1).
-    const span: i32 = @intCast(bytes.len - csum_off - 1);
+    // Reduced mod 255, which leaves the residue below unchanged: unreduced, the
+    // product with C0 passes `i32` from about 8 MB of input.
+    const span: i32 = @intCast((bytes.len - csum_off - 1) % 255);
     var x: i32 = @mod(span * c0 - c1, 255);
     // B.2 b): 0 and 255 are the same residue; pick 255 so no checksum octet is
     // ever zero (RFC 3719 §7 — a zero checksum must stay distinguishable).
@@ -237,4 +239,15 @@ test "the offset is load-bearing: computing at the wrong offset does not verify"
     other[12] = @intCast(c >> 8);
     other[13] = @intCast(c & 0xFF);
     try testing.expect(!verify(&other));
+}
+
+test "panic sweep: compute over a buffer far longer than any PDU" {
+    // The span times C0 product passes 2^31 from about 8.4 MB up.
+    const buf = try testing.allocator.alloc(u8, 16 << 20);
+    defer testing.allocator.free(buf);
+    @memset(buf, 1);
+    const c = try compute(buf, 0);
+    buf[0] = @intCast(c >> 8);
+    buf[1] = @intCast(c & 0xFF);
+    try testing.expect(verify(buf));
 }
