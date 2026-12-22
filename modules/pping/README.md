@@ -6,7 +6,7 @@
 
 **Scope:** core — pollere/pping TCP-timestamp technique, one flow per estimator (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after ICMP/ICMPv6 echo RTT matching landed)
 
-**Audit:** review 2026-07-19 · mutation 2026-11-20 (125/128, 3 eq) · src 68f6daef329bc26e
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (127/130, 3 eq) · src 75c009488b34662d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PPING_FUZZ) · ct n/a — passive ping (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `TsTable.removeAt` out of range removes nothing)
 
@@ -180,6 +180,8 @@ from iputils `ping` with `tools/capture_icmp_echo.sh`; the IPv6 ones are built b
 `observe` / `observeEcho` / `tableCount`) was read for `assert` / `unreachable` on caller values, header lengths
 against the bytes, time arithmetic (ages and RTTs saturate, a clock stepping back is harmless), sequence wrap
 (exact-value matching) and growth (both tables are allocated once). Fixed: `TsTable.removeAt` asserted on its index.
+
+**Delta mutation 2026-12-22.** 2 mutants over the `removeAt` range check, both killed, 0 open.
 
 ## Backlog / deferred
 

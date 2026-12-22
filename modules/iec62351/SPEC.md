@@ -6,7 +6,7 @@
 
 **Scope:** core — libiec61850 v1.6.2.1 (its IEC 62351-3/4 support; no open reference exists for -6) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-04 (353/368, 15 eq) · src 03815fe5b0469961
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (355/370, 15 eq) · src cc12580362900a61
 
 **Hardening:** fuzz 2026-10-10 (IEC62351_FUZZ: `iec62351-goose` and `iec62351-replay` 200,000-run budget clean; `iec62351-acse` at `.scale` 4 = 50,000 runs — a signed token in an AARQ; RSA-PSS sealers are not driven; the existing parser harnesses are unchanged) · ct 2026-10-10 (ctgrind: GOOSE/SV MAC key through computeMac/verifyMac, all HMAC and GMAC algorithms; 0 in-file; signature profiles via rsa/p256) · panic 2026-12-22 (every pub entry point read; `SvGuard` refuses a first `smpCnt` past `smp_rate`)
 **Performance:** not measured
@@ -549,6 +549,8 @@ Measured once with a throwaway test in ReleaseFast on an x86-64 desktop (best of
 the bytes, a MAC compared before its length, counter ends and clock arithmetic, fixed buffers against caller sizes and
 failures that end in acceptance. Fixed (HIGH): `SvGuard` took a first `smpCnt` of `smp_rate` or more as its
 reference, and the next in-range frame more than `smp_rate` below it overflowed the subtraction.
+
+**Delta mutation 2026-12-22.** 2 mutants over `SvGuard.check`'s rate check and counter delta, both killed, 0 open.
 
 ## Backlog / deferred
 
