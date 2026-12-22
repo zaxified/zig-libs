@@ -370,6 +370,52 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         check(fault.version == 1 and std.mem.eql(u8, &fault.sqlstate, "42601"), "no placeholders: {d} {s}", .{ fault.version, fault.sqlstate });
     }
 
+    step("code");
+    {
+        // a version that is a function: inside the version's transaction, rolled back with its row when it fails
+        const c = try x.fresh("code");
+        defer c.close();
+        const Probe = struct {
+            var in_tx: bool = false;
+            var fail: bool = true;
+            fn fix(_: ?*anyopaque, conn: *Conn) anyerror!void {
+                in_tx = conn.transactionStatus() == .in_transaction;
+                _ = try conn.exec("UPDATE prices SET amount = amount * 2", .{});
+                _ = try conn.exec("INSERT INTO prices VALUES (7)", .{});
+                if (fail) return error.NotToday;
+            }
+            fn broken(_: ?*anyopaque, conn: *Conn) anyerror!void {
+                _ = try conn.exec("INSERT INTO prices VALUES (8)", .{});
+                _ = try conn.exec("INSERT INTO nowhere VALUES (1)", .{});
+            }
+        };
+        const base = pgmigrate.list(&.{
+            .{ .file = "0001_prices.sql", .sql = "CREATE TABLE prices (amount int); INSERT INTO prices VALUES (1), (2)" },
+            .{ .file = "0002_double.code", .code = .{ .func = Probe.fix, .identity = "double 1" } },
+            .{ .file = "0003_after.sql", .sql = "CREATE TABLE after (id int)" },
+        });
+        expectErr(error.CodeFailed, pgmigrate.apply(c, &base, .{}, &fault), "a code version that fails");
+        check(fault.version == 2 and fault.code_error != null and std.mem.eql(u8, fault.code_error.?, "NotToday"), "code fault: {d}", .{fault.version});
+        check(Probe.in_tx, "the code ran outside a transaction", .{});
+        check(try count(c, "SELECT count(*) FROM prices") == 2 and try count(c, "SELECT sum(amount) FROM prices") == 3, "the work of the failed code stayed", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 1, "the row of the failed code stayed", .{});
+        // a server error inside the code is the server's
+        var broken = base;
+        broken[1].code.?.func = Probe.broken;
+        expectErr(error.ServerError, pgmigrate.apply(c, &broken, .{}, &fault), "a server error in the code");
+        check(fault.version == 2 and std.mem.eql(u8, &fault.sqlstate, "42P01"), "code server error: {d} {s}", .{ fault.version, fault.sqlstate });
+        check(try count(c, "SELECT count(*) FROM prices") == 2, "the insert before the server error stayed", .{});
+        // mended: committed with its row, and the file after it runs
+        Probe.fail = false;
+        check(try pgmigrate.apply(c, &base, .{}, &fault) == 2, "the mended code", .{});
+        check(try count(c, "SELECT sum(amount) FROM prices") == 13 and try count(c, "SELECT count(*) FROM prices") == 3, "the work of the code", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history WHERE version = 2 AND name = 'double' AND checksum = encode(sha256('double 1'), 'hex')") == 1, "the code's row", .{});
+        check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'after'") == 1, "the file after the code", .{});
+        var changed = base;
+        changed[1].code.?.identity = "double 2";
+        check((try pgmigrate.inspect(c, &changed, .{})).state.differs.version == 2, "a changed identity", .{});
+    }
+
     step("50 programs");
     {
         const c = try x.fresh("many");

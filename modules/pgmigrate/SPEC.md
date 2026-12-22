@@ -49,8 +49,8 @@ at once, against the real server); components in one table; **older programs ref
 author marks the file compatible**, with the mark kept in the history; the files checked at compile
 time; both divergence checks always on; the whole of it run against PostgreSQL 19 with 50 programs at
 once. **No speed claim:** a few statements at a program's start. · **Where we are behind:**
-no repeatable migrations, no migrations written as code (→ Backlog items; the target version and the
-placeholders are done, 2026-12-22).
+no repeatable migrations (→ Backlog item; the target version, the placeholders and migrations
+written as code are done, 2026-12-22).
 
 ## What this module is, and what it is not
 
@@ -131,6 +131,19 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
     (SqlMigrationResolver lines 91-101) takes the checksum after replacement **only for a repeatable migration**
     (`repeatable && placeholderReplacement`) and over the raw resource otherwise. So changing a value never makes
     `differs` for a versioned file (the history keeps what ran, not the values), and the same file with other values is the same version.
+- **A migration as code (2026-12-22).** `File.code` (`Code`: `func`, `ctx`, `identity`, `compatible`): a version whose body is a
+  function of the caller's, named `0008_name.code` with `sql` empty (any other pairing of extension and body is `BadFileName`),
+  mixed with the files in the one ordered list (`list` takes both; the versions are still 1, 2, 3 …). **It gets the connection
+  inside the version's transaction**: `BEGIN`, the function, the history row, `COMMIT` (the same as a file, so a failure takes the
+  work and the row away together and the versions before stay); it has the run's session settings, and a `COMMIT` or `ROLLBACK`
+  of its own is `TransactionEnded`. **The checksum is of a value the caller gives** (`identity`: SHA-256 of its bytes), since the module cannot read
+  a function: the program keeps it as long as the code does what it did, and changing it is `Differs` like a changed file.
+  A server error inside it is `ServerError` with the `Fault` of the server (line 0: the position is in the code's statement,
+  not in a file); `Canceled` goes through; any other error is `error.CodeFailed` with the error's name in `Fault.code_error`.
+  It may run again when a table is in use (`Options.lock_tries`). Not in a script for `psql` (`error.CodeMigration`, refused before
+  anything is written), not through placeholders, never outside a transaction (a `no-transaction` code version is not offered:
+  `CREATE INDEX CONCURRENTLY` is a file's). The shape follows goose and tern (Go functions) and refinery (Rust modules); Flyway's Java
+  migrations take the checksum from `getChecksum()` of the class, the same idea (a value the class gives).
 - **Settings.** A file runs with `statement_timeout` and `idle_in_transaction_session_timeout` off and
   with a short `lock_timeout`, so that it does not queue before everybody's queries; the caller's values
   and `search_path` are set again before every file and at the end.
@@ -196,10 +209,8 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   whose history row holds the latest checksum instead of a version; they are not versions, so the
   history table needs a way to say so. Effort M; decide with a consumer that keeps views or
   functions in files.
-- **A migration as code** (goose and tern Go functions, refinery Rust modules, Flyway Java
-  migrations): a version whose body is a function that gets the connection inside the file's
-  transaction, for a data fix that SQL alone cannot say. The checksum would be of a name or
-  a version number the author gives. Effort M.
+- ~~**A migration as code** (goose and tern Go functions, refinery Rust modules, Flyway Java
+  migrations)~~ — done 2026-12-22: `File.code` (Design decisions).
 - ~~**Placeholders** (Flyway `${name}`, goose `ENVSUB`, tern templates)~~ — done 2026-12-22: `Options.placeholders`
   (Design decisions; the checksum is of the text as written, for a versioned file).
 - ~~**A target version** (Flyway `target`, refinery, tern, golang-migrate)~~ — done 2026-12-22: `Options.target`

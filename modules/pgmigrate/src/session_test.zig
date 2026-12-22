@@ -51,6 +51,9 @@ pub const Fake = struct {
     /// A statement that holds this text fails (XX000) and ends the transaction it is in.
     fail_on: ?[]const u8 = null,
     terminated: bool = false,
+    /// Statements the model does not know, run in a transaction and not committed yet, and committed.
+    work_pending: usize = 0,
+    work_committed: usize = 0,
     c: *pg.conn.Conn = undefined,
 
     fn stream(r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
@@ -270,9 +273,12 @@ pub const Fake = struct {
     fn commit(s: *Fake) !void {
         try s.history.appendSlice(s.gpa, s.pending.items);
         s.pending.clearRetainingCapacity();
+        s.work_committed += s.work_pending;
+        s.work_pending = 0;
     }
 
     fn rollback(s: *Fake) void {
+        s.work_pending = 0;
         for (s.pending.items) |r| s.freeRow(r);
         s.pending.clearRetainingCapacity();
     }
@@ -329,6 +335,10 @@ pub const Fake = struct {
         if (std.mem.find(u8, sql, "CREATE TABLE IF NOT EXISTS") != null) {
             s.has_table = true;
             return s.complete("CREATE TABLE");
+        }
+        // (the work of the files and the code under test, not the module's own statements)
+        if (std.mem.startsWith(u8, sql, "UPDATE ") or std.mem.startsWith(u8, sql, "CREATE ")) {
+            if (s.status == 'I') s.work_committed += 1 else s.work_pending += 1;
         }
         return s.complete("OK");
     }
@@ -608,4 +618,203 @@ test "placeholders: a file that fails after the replacement rolls back with its 
     var fault: pgmigrate.Fault = .{};
     try testing.expectError(error.ServerError, pgmigrate.apply(rig.c, &pl, .{ .placeholders = values("app", "ix", &vb) }, &fault));
     try testing.expectEqual(@as(usize, 0), rig.f.history.items.len + rig.f.pending.items.len);
+}
+
+// ---- migrations as code -------------------------------------------------------
+
+const Counter = struct { n: u32 = 0 };
+
+fn bump(ctx: ?*anyopaque, c: *pg.conn.Conn) anyerror!void {
+    const k: *Counter = @ptrCast(@alignCast(ctx.?));
+    k.n += 1;
+    _ = try c.exec("UPDATE prices SET amount = amount * 2", .{});
+}
+
+fn boom(_: ?*anyopaque, c: *pg.conn.Conn) anyerror!void {
+    _ = try c.exec("UPDATE prices SET amount = 0", .{});
+    return error.Boom;
+}
+
+fn serverFail(_: ?*anyopaque, c: *pg.conn.Conn) anyerror!void {
+    _ = try c.exec("UPDATE prices SET amount = 0", .{});
+    _ = try c.exec("SELECT explode", .{});
+}
+
+fn commits(_: ?*anyopaque, c: *pg.conn.Conn) anyerror!void {
+    _ = try c.exec("UPDATE prices SET amount = 1", .{});
+    _ = try c.exec("COMMIT", .{});
+}
+
+fn cancelled(_: ?*anyopaque, _: *pg.conn.Conn) anyerror!void {
+    return error.Canceled;
+}
+
+var counter: Counter = .{};
+
+const mixed = pgmigrate.list(&.{
+    .{ .file = "0001_prices.sql", .sql = "CREATE TABLE prices (amount int)" },
+    .{ .file = "0002_double.code", .code = .{ .func = bump, .ctx = &counter, .identity = "double 1", .compatible = true } },
+    .{ .file = "0003_after.sql", .sql = "CREATE TABLE after (id int)" },
+});
+
+fn withCode(func: *const fn (?*anyopaque, *pg.conn.Conn) anyerror!void) [3]Migration {
+    var m = mixed;
+    m[1].code.?.func = func;
+    return m;
+}
+
+test "code: mixed with files in one ordered list, in the version's transaction, with its row" {
+    counter = .{};
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [16]u32 = undefined;
+    try testing.expectEqual(@as(u32, 3), try pgmigrate.apply(rig.c, &mixed, .{}, null));
+    try testing.expectEqual(@as(u32, 1), counter.n);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, rig.f.versions(&buf));
+    // between the file before and the file after, in a transaction that is committed with its row
+    try testing.expectEqual(@as(u8, 'T'), rig.f.statusOf("UPDATE prices"));
+    try testing.expect(rig.f.first("CREATE TABLE prices") < rig.f.first("UPDATE prices"));
+    try testing.expect(rig.f.first("UPDATE prices") < rig.f.first("CREATE TABLE after"));
+    var begins: usize = 0;
+    var commits_before_update: usize = 0;
+    for (rig.f.log.items, 0..) |e, i| {
+        if (std.mem.eql(u8, e[2..], "BEGIN")) begins += 1;
+        if (std.mem.eql(u8, e[2..], "COMMIT") and i < rig.f.first("UPDATE prices")) commits_before_update += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), begins);
+    try testing.expectEqual(@as(usize, 1), commits_before_update);
+    try testing.expectEqual(@as(usize, 3), rig.f.work_committed);
+    // its row: the caller's name, the caller's compatible mark, a checksum of the caller's value
+    const row = rig.f.history.items[1];
+    try testing.expectEqualStrings("double", row.name);
+    try testing.expect(row.compatible);
+    // sha256("double 1"), python3 -c 'import hashlib;print(hashlib.sha256(b"double 1").hexdigest())'
+    try testing.expectEqualStrings("cc8fed75322e0aaed9243a62cb7bc2c044b5877711e1461e758ab1f65eb0c6e1", row.checksum);
+}
+
+test "code: the checksum is of the identity, a changed one is a difference, the function is not looked at" {
+    counter = .{};
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    try testing.expectEqual(@as(u32, 3), try pgmigrate.apply(rig.c, &mixed, .{}, null));
+    try testing.expect((try pgmigrate.inspect(rig.c, &mixed, .{})).state == .current);
+    // another function under the same identity: the same version
+    const other = withCode(boom);
+    try testing.expect((try pgmigrate.inspect(rig.c, &other, .{})).state == .current);
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &other, .{}, null));
+    try testing.expectEqual(@as(u32, 1), counter.n);
+    var changed = mixed;
+    changed[1].code.?.identity = "double 2";
+    const r = try pgmigrate.inspect(rig.c, &changed, .{});
+    try testing.expect(r.state == .differs and r.state.differs.version == 2 and r.state.differs.what == .checksum);
+    try testing.expectError(error.Differs, pgmigrate.apply(rig.c, &changed, .{}, null));
+    // a file of the same name and number is not the code
+    var as_file = mixed;
+    as_file[1] = try Migration.parse(.{ .file = "0002_double.sql", .sql = "other" });
+    try testing.expect((try pgmigrate.inspect(rig.c, &as_file, .{})).state == .differs);
+}
+
+test "code: an error rolls the version back with its work and its row, the versions before stay" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [16]u32 = undefined;
+    var fault: pgmigrate.Fault = .{};
+    const failing = withCode(boom);
+    try testing.expectError(error.CodeFailed, pgmigrate.apply(rig.c, &failing, .{}, &fault));
+    try testing.expectEqual(@as(u32, 2), fault.version);
+    try testing.expectEqualStrings("Boom", fault.code_error.?);
+    try testing.expectEqual(@as(u32, 0), fault.line);
+    try testing.expectEqualSlices(u32, &.{1}, rig.f.versions(&buf));
+    try testing.expectEqual(@as(usize, 1), rig.f.work_committed); // the CREATE TABLE of version 1
+    try testing.expectEqual(@as(usize, 0), rig.f.work_pending);
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("UPDATE prices SET amount = 0"));
+    try testing.expectEqual(@as(u8, 'I'), rig.f.status);
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("CREATE TABLE after"));
+    // the mended one goes on from there, without a repair
+    try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, &mixed, .{}, &fault));
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, rig.f.versions(&buf));
+}
+
+test "code: a server error inside the code is the server's, with its message" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var buf: [16]u32 = undefined;
+    var fault: pgmigrate.Fault = .{};
+    rig.f.fail_on = "explode";
+    const failing = withCode(serverFail);
+    try testing.expectError(error.ServerError, pgmigrate.apply(rig.c, &failing, .{}, &fault));
+    try testing.expectEqual(@as(u32, 2), fault.version);
+    try testing.expectEqualStrings("XX000", &fault.sqlstate);
+    try testing.expectEqualStrings("injected failure", fault.message());
+    try testing.expect(fault.code_error == null);
+    try testing.expectEqual(@as(u32, 0), fault.line);
+    try testing.expectEqualSlices(u32, &.{1}, rig.f.versions(&buf));
+    try testing.expectEqual(@as(usize, 0), rig.f.work_pending);
+    try testing.expectEqual(@as(u8, 'I'), rig.f.status);
+}
+
+test "code: ending the transaction is TransactionEnded, Canceled goes through as it is" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var fault: pgmigrate.Fault = .{};
+    const ends = withCode(commits);
+    try testing.expectError(error.TransactionEnded, pgmigrate.apply(rig.c, &ends, .{}, &fault));
+    try testing.expectEqual(@as(u32, 2), fault.version);
+    const cancels = withCode(cancelled);
+    try testing.expectError(error.Canceled, pgmigrate.apply(rig.c, &cancels, .{}, &fault));
+    try testing.expect(fault.code_error == null);
+}
+
+test "code: not run above the target, and nothing in it is looked at as SQL" {
+    counter = .{};
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    try testing.expectEqual(@as(u32, 1), try pgmigrate.apply(rig.c, &mixed, .{ .target = 1 }, null));
+    try testing.expectEqual(@as(u32, 0), counter.n);
+    // placeholders are for files
+    var vb: [2]pgmigrate.Placeholder = undefined;
+    try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, &mixed, .{ .placeholders = values("x", "y", &vb) }, null));
+    try testing.expectEqual(@as(u32, 1), counter.n);
+}
+
+test "code: the name, the extension and the body have to agree; a script cannot hold code" {
+    const bad = [_]pgmigrate.File{
+        .{ .file = "0002_double.sql", .sql = "", .code = .{ .func = bump, .identity = "x" } },
+        .{ .file = "0002_double.code", .sql = "SELECT 1", .code = .{ .func = bump, .identity = "x" } },
+        .{ .file = "0002_double.code", .sql = "SELECT 1" },
+        .{ .file = "0002_double.code" },
+        .{ .file = "0002_Double.code", .code = .{ .func = bump, .identity = "x" } },
+        .{ .file = "0_double.code", .code = .{ .func = bump, .identity = "x" } },
+        .{ .file = "2.code", .code = .{ .func = bump, .identity = "x" } },
+    };
+    for (bad) |f| try testing.expectError(error.BadFileName, Migration.parse(f));
+    const m = try Migration.parse(.{ .file = "0002_double.code", .code = .{ .func = bump, .identity = "x" } });
+    try testing.expect(m.code != null and m.transaction and !m.compatible and m.sql.len == 0);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.CodeMigration, pgmigrate.writeScript(&out.writer, &mixed, 0, .{}));
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    // the part of the list that is files only is a script
+    try testing.expectError(error.CodeMigration, pgmigrate.writeScript(&out.writer, &mixed, 1, .{}));
+    try pgmigrate.writeScript(&out.writer, &mixed, 2, .{});
+}
+
+test "code: baseline writes its row without running it" {
+    counter = .{};
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    rig.f.others = true;
+    var buf: [16]u32 = undefined;
+    try pgmigrate.baseline(rig.c, &mixed, 2, .{});
+    try testing.expectEqual(@as(u32, 0), counter.n);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, rig.f.versions(&buf));
+    try testing.expectEqualStrings(&mixed[1].checksum(), rig.f.history.items[1].checksum);
+    try testing.expectEqual(@as(u32, 1), try pgmigrate.apply(rig.c, &mixed, .{}, null));
 }

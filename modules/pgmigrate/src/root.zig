@@ -26,7 +26,9 @@
 //! has to be idempotent) and `-- pgmigrate: compatible` (programs that do not
 //! know this version yet may go on working).
 //!
-//! `Options.target` stops `apply` after a version. `Options.placeholders`
+//! A version may be code instead of a file (`File.code`): a function that gets
+//! the connection inside the version's transaction, for a data fix SQL cannot
+//! say; its checksum is of a value the caller gives. `Options.target` stops `apply` after a version. `Options.placeholders`
 //! replaces `${name}` in the files with the caller's values before they run
 //! (Flyway's placeholders; the checksum stays that of the file as written).
 //!
@@ -53,9 +55,35 @@ pub const meta = .{
 
 /// A schema file as the program embeds it.
 pub const File = struct {
-    /// `0007_invoice_notes.sql`: the version and a name.
+    /// `0007_invoice_notes.sql`: the version and a name. A version that is code
+    /// (`code` set) is `0008_fix_prices.code`, with `sql` empty.
     file: []const u8,
-    sql: []const u8,
+    sql: []const u8 = "",
+    /// The body of the version, instead of SQL.
+    code: ?Code = null,
+};
+
+/// A version whose body is a function of the caller's, for what SQL alone cannot say
+/// (a data fix, a recomputation). It runs on the run's connection between `BEGIN`
+/// and the history row's `INSERT`, in the version's transaction: what it did and the row
+/// are committed together, and an error it returns rolls both back (the earlier versions stay).
+/// It has the run's session settings (`statement_timeout` off, a short `lock_timeout`),
+/// has to leave no result open and the transaction as it found it (a `COMMIT` or `ROLLBACK` is
+/// `error.TransactionEnded`), and may run again when a table is in use (`Options.lock_tries`),
+/// so it must not have effects outside the database that cannot be repeated.
+pub const Code = struct {
+    ctx: ?*anyopaque = null,
+    /// `error.ServerError` and `error.Canceled` are returned by `apply` as they are
+    /// (`Fault` has the server's message); any other error is `error.CodeFailed`, and
+    /// `Fault.code_error` has its name.
+    func: *const fn (ctx: ?*anyopaque, c: *Conn) anyerror!void,
+    /// What the code is as a version: any text, kept by the program as long as the
+    /// code does what it did. Its SHA-256 is the version's checksum, so changing it is
+    /// `Differs` for a database that has the old one, as a changed file is. Not the
+    /// code's bytes (the module cannot see them): a name and a number, `"fix-prices 1"`.
+    identity: []const u8,
+    /// As `-- pgmigrate: compatible` in a file.
+    compatible: bool = false,
 };
 
 pub const Migration = struct {
@@ -66,6 +94,8 @@ pub const Migration = struct {
     transaction: bool = true,
     /// A program that does not know this version may go on working.
     compatible: bool = false,
+    /// Set: the version is this function (and `sql` is empty).
+    code: ?Code = null,
 
     pub const ParseError = error{
         /// Not `<digits>_<a-z, 0-9, _>.sql`, or the version is 0.
@@ -75,7 +105,10 @@ pub const Migration = struct {
     };
 
     pub fn parse(f: File) ParseError!Migration {
-        const stem = if (std.mem.endsWith(u8, f.file, ".sql")) f.file[0 .. f.file.len - 4] else return error.BadFileName;
+        const ext = if (f.code != null) ".code" else ".sql";
+        // a version is a file or code, not both
+        if (f.code != null and f.sql.len != 0) return error.BadFileName;
+        const stem = if (std.mem.endsWith(u8, f.file, ext)) f.file[0 .. f.file.len - ext.len] else return error.BadFileName;
         const at = std.mem.findScalar(u8, stem, '_') orelse return error.BadFileName;
         var m: Migration = .{ .version = 0, .name = stem[at + 1 ..], .sql = f.sql };
         for (stem[0..at]) |ch| {
@@ -83,6 +116,11 @@ pub const Migration = struct {
             m.version = m.version *| 10 +| (ch - '0');
         }
         if (m.version == 0 or m.version > max_version or !validName(m.name)) return error.BadFileName;
+        if (f.code) |code| {
+            m.code = code;
+            m.compatible = code.compatible;
+            return m;
+        }
         try m.readDirectives();
         return m;
     }
@@ -110,9 +148,15 @@ pub const Migration = struct {
     pub const Checksum = [2 * Sha256.digest_length]u8;
 
     /// SHA-256 of the file, in hexadecimal. A byte order mark and the CR of a
-    /// CRLF do not count: a checkout on Windows is the same file.
+    /// CRLF do not count: a checkout on Windows is the same file. Of code:
+    /// SHA-256 of `Code.identity`.
     pub fn checksum(m: *const Migration) Checksum {
         var h: Sha256 = .init(.{});
+        // code: of the value the caller gave
+        if (m.code) |code| {
+            h.update(code.identity);
+            return std.fmt.bytesToHex(h.finalResult(), .lower);
+        }
         var rest = body(m.sql);
         while (std.mem.find(u8, rest, "\r\n")) |at| {
             h.update(rest[0..at]);
@@ -402,6 +446,8 @@ pub const Fault = struct {
     line: u32 = 0,
     message_buf: [512]u8 = undefined,
     message_len: u16 = 0,
+    /// `error.CodeFailed`: the name of the error the code returned. Static text.
+    code_error: ?[]const u8 = null,
 
     /// The server's message.
     pub fn message(f: *const Fault) []const u8 {
@@ -425,7 +471,10 @@ pub const Fault = struct {
         const text = se.field('M') orelse "";
         f.message_len = @intCast(cut(text, f.message_buf.len));
         @memcpy(f.message_buf[0..f.message_len], text[0..f.message_len]);
-        if (se.field('P')) |p| f.line = lineAt(body(m.sql), std.fmt.parseInt(usize, p, 10) catch 0);
+        // (the position is in a statement of the code's, not in a file)
+        if (m.code == null) if (se.field('P')) |p| {
+            f.line = lineAt(body(m.sql), std.fmt.parseInt(usize, p, 10) catch 0);
+        };
     }
 };
 
@@ -478,6 +527,9 @@ pub const Error = pg.conn.CallError || pg.conn.RowsError || std.Io.Cancelable ||
     /// `Options.placeholders` has values and a file to apply (or to write into
     /// a script) holds a placeholder without one; `Fault` names it. Nothing was applied.
     UnknownPlaceholder,
+    /// The function of a code version returned an error other than `ServerError`
+    /// and `Canceled`; `Fault.code_error` names it. The version's transaction was rolled back.
+    CodeFailed,
 };
 
 // ---- what the database has -------------------------------------------------
@@ -634,6 +686,8 @@ const Session = struct {
     c: *Conn,
     o: *const Options,
     locked: bool = false,
+    /// The name of the error a code version returned (for `Fault`).
+    code_error: ?[]const u8 = null,
 
     fn start(c: *Conn, o: *const Options) Error!Session {
         if (c.transactionStatus() != .idle) return error.InTransaction;
@@ -869,8 +923,11 @@ fn run(s: *Session, p: *const Place, m: *const Migration, fault: ?*Fault) Error!
         const t0 = std.Io.Clock.awake.now(c.io);
         return once(s, p, m, t0) catch |e| {
             var f: Fault = .{ .version = m.version };
+            f.code_error = s.code_error;
             // the server's last error is that of this file only when the server refused it
-            if (e == error.ServerError) f.set(m, c);
+            if (e == error.ServerError) {
+                f.set(m, c);
+            }
             if (fault) |x| x.* = f;
             if (c.transactionStatus() != .idle) _ = c.exec("ROLLBACK", .{}) catch {};
             const in_use = std.mem.eql(u8, &f.sqlstate, "55P03") or std.mem.eql(u8, &f.sqlstate, "40P01");
@@ -885,10 +942,22 @@ fn run(s: *Session, p: *const Place, m: *const Migration, fault: ?*Fault) Error!
 fn once(s: *Session, p: *const Place, m: *const Migration, t0: std.Io.Timestamp) Error!u32 {
     const c = s.c;
     try s.forFile();
+    s.code_error = null;
     var owned: ?[]u8 = null;
     defer if (owned) |b| c.gpa.free(b);
     const text = try textOf(c.gpa, m, &s.o.placeholders, &owned);
-    if (m.transaction) {
+    if (m.code) |code| {
+        _ = try c.exec("BEGIN", .{});
+        code.func(code.ctx, c) catch |e| switch (e) {
+            error.ServerError => return error.ServerError,
+            error.Canceled => return error.Canceled,
+            else => {
+                s.code_error = @errorName(e);
+                return error.CodeFailed;
+            },
+        };
+        if (c.transactionStatus() != .in_transaction) return error.TransactionEnded;
+    } else if (m.transaction) {
         _ = try c.exec("BEGIN", .{});
         try script(c, text);
         if (c.transactionStatus() != .in_transaction) return error.TransactionEnded;
@@ -899,7 +968,7 @@ fn once(s: *Session, p: *const Place, m: *const Migration, t0: std.Io.Timestamp)
     }
     const millis: u32 = @intCast(std.math.clamp(t0.durationTo(std.Io.Clock.awake.now(c.io)).toMilliseconds(), 0, std.math.maxInt(i32)));
     try record(c, p, s.o, m, millis);
-    if (m.transaction) _ = try c.exec("COMMIT", .{});
+    if (m.transaction or m.code != null) _ = try c.exec("COMMIT", .{});
     return millis;
 }
 
@@ -941,7 +1010,12 @@ pub fn baseline(c: *Conn, migrations: []const Migration, version: u32, o: Option
 
 // ---- a script --------------------------------------------------------------
 
-pub const ScriptError = std.Io.Writer.Error || ListError || error{ BadOption, UnknownPlaceholder };
+pub const ScriptError = std.Io.Writer.Error || ListError || error{
+    BadOption,
+    UnknownPlaceholder,
+    /// A version is code: a script for `psql` cannot hold it.
+    CodeMigration,
+};
 
 /// The versions after `applied` as a script for `psql -f`, for a customer
 /// whose administrator runs what he has read. Each one checks first that the
@@ -951,6 +1025,7 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
     checkOptions(&o) catch return error.BadOption;
     try check(migrations);
     if (applied > migrations.len) return error.NotConsecutive;
+    for (migrations[applied..]) |*m| if (m.code != null) return error.CodeMigration;
     if (o.app_version) |v| if (std.mem.findScalar(u8, v, 0) != null) return error.BadOption;
     var tbuf: [2 * max_name + 2]u8 = undefined;
     var tw: std.Io.Writer = .fixed(&tbuf);

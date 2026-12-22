@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING** (only for a program that switches exhaustively over `pgmigrate.Error` or `ScriptError`): `Error` gains `error.CodeFailed` and `ScriptError`
+  gains `error.CodeMigration`. ADDED migrations as code: `File.code` (`pgmigrate.Code`: `func`, `ctx`, `identity`, `compatible`) and `Migration.code`, a version whose body is a
+  function that gets the connection inside the version's transaction (a file `0008_name.code`, `sql` empty), mixed with files in one list; the checksum is the SHA-256 of
+  `identity`, the caller's value; an error of the function rolls the version back with its row; `Fault.code_error` names an error that is not the server's. `File.sql` now has a
+  default (empty). Everything else is additive: a program that has no code version sees no change.
 - **2026-12-22** — **BREAKING** (only for a program that switches exhaustively over `pgmigrate.Error` or `ScriptError`): both gain `error.UnknownPlaceholder`.
   ADDED `Options.placeholders` (`pgmigrate.Placeholders`: `values` of `Placeholder{ name, value }`, `prefix` `${`, `suffix` `}`) and `pgmigrate.replacePlaceholders`: with
   values passed, every `${name}` in a file is replaced (name without regard to ASCII case, a later value of the name wins, no escape, an unknown name is an
