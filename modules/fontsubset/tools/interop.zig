@@ -52,6 +52,10 @@ const Case = struct {
     /// Characters whose glyphs are taken, in this order.
     text: []const u8,
     cmap: bool = false,
+    /// `Options.hinting` and `Options.desubroutinize`; fontTools' subsetter
+    /// is run with the same two and every charstring compared.
+    hinting: bool = true,
+    desubroutinize: bool = false,
     /// A variable font's location; `variable` says the job is one.
     axes: []const fontsubset.AxisValue = &.{},
     variable: bool = false,
@@ -99,8 +103,14 @@ fn locations(arena: std.mem.Allocator, font: *const fontsubset.Font) ![]const st
 const fixtures = [_]Case{
     .{ .name = "cff-plain", .path = testdata ++ "fixture_cff.otf", .text = "DCBA 😀" },
     .{ .name = "cff-web", .path = testdata ++ "fixture_cff.otf", .text = "ABD😀", .cmap = true },
+    .{ .name = "cff-nohint", .path = testdata ++ "fixture_cff.otf", .text = "DCBA 😀", .hinting = false },
+    .{ .name = "cff-nohint-web", .path = testdata ++ "fixture_cff.otf", .text = "ABD😀", .cmap = true, .hinting = false },
+    .{ .name = "cff-desub", .path = testdata ++ "fixture_cff.otf", .text = "ABD😀", .cmap = true, .desubroutinize = true },
+    .{ .name = "cff-nohint-desub", .path = testdata ++ "fixture_cff.otf", .text = "ABD😀", .cmap = true, .hinting = false, .desubroutinize = true },
     .{ .name = "cff-kept-subrs", .path = testdata ++ "fixture_cff.otf", .text = "FA´", .cmap = true },
     .{ .name = "cid-two-fds", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e09}\u{4e04}\u{4e05}\u{4e0a}" },
+    .{ .name = "cid-nohint", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e09}\u{4e04}\u{4e05}\u{4e0a}", .hinting = false },
+    .{ .name = "cid-nohint-desub", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e09}\u{4e04}\u{4e05}\u{4e0a}", .hinting = false, .desubroutinize = true },
     .{ .name = "cid-all", .path = testdata ++ "fixture_cid.otf", .text = "\u{4e0b}\u{4e0a}\u{4e09}\u{4e08}\u{4e07}\u{4e06}\u{4e05}\u{4e04}\u{4e03}\u{4e02}\u{4e01}", .cmap = true },
     .{ .name = "ttf-web", .path = testdata ++ "fixture.ttf", .text = "AÁǺ½x😀\u{2201}", .cmap = true },
     .{ .name = "layout-web", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT A\u{301}e\u{323} \u{628}1", .cmap = true },
@@ -148,6 +158,15 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
                 .face = face,
                 .text = sample,
                 .cmap = web,
+            });
+            if (font.outlines == .cff) for ([_]bool{ false, true }) |desub| try cases.append(arena, .{
+                .name = try arena.print("{s}-nohint{s}-web", .{ label, if (desub) "-desub" else "" }),
+                .path = path,
+                .face = face,
+                .text = sample,
+                .cmap = true,
+                .hinting = false,
+                .desubroutinize = desub,
             });
             try cases.append(arena, .{
                 .name = try arena.print("{s}-chosen-web", .{label}),
@@ -197,7 +216,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         while (it.nextCodepoint()) |cp| if (font.glyph(cp)) |g| {
             _ = try set.add(gpa, g);
         };
-        const opts: fontsubset.Options = .{ .cmap = c.cmap, .hinting = true, .axes = c.axes, .layout_features = c.features, .layout_scripts = c.scripts };
+        const opts: fontsubset.Options = .{ .cmap = c.cmap, .hinting = c.hinting, .desubroutinize = c.desubroutinize, .axes = c.axes, .layout_features = c.features, .layout_scripts = c.scripts };
         const out = try fontsubset.subset(gpa, &font, &set, opts);
         defer gpa.free(out);
         // the order of the subset as the font's own ids, behind it any components
@@ -230,8 +249,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             },
         }
         const job = try arena.print(
-            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\"{s}{s}{s}{s}}}",
-            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "", choice.written() },
+            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\",\"hinting\":{},\"desubroutinize\":{}{s}{s}{s}{s}}}",
+            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, c.hinting, c.desubroutinize, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "", choice.written() },
         );
         const base = try arena.print("{s}/{s}", .{ scratch, c.name });
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.font", .{base}), .data = out });
