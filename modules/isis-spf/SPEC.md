@@ -369,7 +369,7 @@ Test classes (`src/root.zig` unless noted):
 caller-contract asserts, unchecked indices, integer overflow and unbounded work. Fixed (both MED): `leak.covers`
 indexed the 16-octet address with a hand-built `Prefix.len` above 128; the LAN expansion compared every pseudonode
 membership in the database with every other one, so its time grew with the square of an LSPDB a neighbour fills (the
-test's 20 000 memberships took about a minute or more in Debug, under 1 s now). Metrics are summed in `u64` from
+test has 20 000 memberships). Metrics are summed in `u64` from
 at most 24- and 32-bit terms; the `unreachable`s cover errors the passed options cannot produce, and
 `MissingBridgeId` with one bridge id per node; `.?` lookups are of ids inserted a few lines above.
 
