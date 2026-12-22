@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **ADDITIVE:** `wasm32` is a declared target (`meta.targets`). The cache-line alignment of the three hot match finders (`align(64)`) is now 1 on wasm, which refuses a function alignment; a module that depends on `brotli` (`fontsubset`, for WOFF2) failed to compile for wasm32 because of it.
 - **2026-12-22** — **Fix:** `compressWith` (and every encoder entry point) at `.q11` no longer frees one buffer twice when an allocation fails while the candidate parses are trial-written; it returns `error.OutOfMemory` as documented. Found by an every-allocation-fails test of a WOFF2 writer; now pinned by one in `encoder.zig` over every effort and both modes.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** the encoder's dictionary-form cut bound `hi = @min(n - 4, 9)` is typed `usize` (it was a `u4`; `hi + 1` fit only because the bound is 9). One-time `@min`/`@max` narrowing audit; no input overflowed.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** SPEC R18: the parallel speed-up's flattening at 2.3–2.6× is the bench host (three physical cores with hyper-threading, ~15 % from a sibling; 8 jobs over 3 workers; shared cache), measured per topology — not a code gap. Docs only.

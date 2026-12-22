@@ -69,6 +69,11 @@
 //! stream it accepted without needing that implementation present.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// The hot match finders are aligned to a cache line where the target allows
+/// a function alignment; wasm does not (a compile error there).
+const hot_align: u32 = if (builtin.cpu.arch.isWasm()) 1 else 64;
 const huffman = @import("huffman.zig");
 const tables = @import("tables.zig");
 const dictionary = @import("dictionary.zig");
@@ -1578,7 +1583,7 @@ fn MatcherT(comptime wide: bool) type {
         /// measuring host (a Kaby Lake, which pays for jumps across 32-byte
         /// lines) that alone moved `.q6` by 5–10 % between builds; aligned, the
         /// bench of the unchanged encoder was 3–10 % faster.
-        fn find(self: *const Self, comptime ring_n: u3, comptime px: bool, comptime tagged: bool, comptime simd: bool, p: usize, max_dist: usize, limit: usize) align(64) ?Match {
+        fn find(self: *const Self, comptime ring_n: u3, comptime px: bool, comptime tagged: bool, comptime simd: bool, p: usize, max_dist: usize, limit: usize) align(hot_align) ?Match {
             if (p + hash_len > limit) return null;
             const max_len = @min(limit - p, max_match);
             const own = self.findOwn(ring_n, tagged, simd, p, max_dist, max_len);
@@ -1685,7 +1690,7 @@ fn MatcherT(comptime wide: bool) type {
         /// bytes, as a whole or with its last 1–9 bytes cut off (the
         /// OMIT_LAST transforms). `out_max`: how far back the output reaches —
         /// a word's distance lies beyond it and a prefix dictionary's.
-        fn findWord(self: *Self, p: usize, out_max: usize, limit: usize) align(64) ?Match {
+        fn findWord(self: *Self, p: usize, out_max: usize, limit: usize) align(hot_align) ?Match {
             if (self.dict_matches < self.dict_lookups >> 7) return null;
             if (p + 4 > limit) return null;
             const max_len = limit - p;
@@ -2336,7 +2341,7 @@ fn buildCommands(
     end: usize,
     max_dist: usize,
     out: *std.ArrayListUnmanaged(Cmd),
-) align(64) std.mem.Allocator.Error!void {
+) align(hot_align) std.mem.Allocator.Error!void {
     const sparse = skip_after != std.math.maxInt(usize);
     var p = start;
     var lit_start = start;
