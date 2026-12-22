@@ -6,9 +6,9 @@
 
 **Scope:** mvp — opendnp3 3.1.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-17 (2224/2281, 57 eq) · src 01eba5757aa15c25
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (2243/2301, 58 eq) · src 6cebd0baf3dfbf07
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DNP3_FUZZ: `dnp3-fragment` and `dnp3-session` over the structured hostile-field generator, plus damaged genuine reads and damaged link frames; `dnp3-sa` Secure Authentication wrap / MAC / g120 objects as an oracle; 2026-11-19 `dnp3-sa` extended to the SAv5 status-bound wrap, 4 × 50,000 seeds clean) · ct 2026-11-19 (ctgrind: SA session key through every MAC + reply MAC 0; update/session keys through key wrap 2 = aeskw integrity verdict; SAv5 status-bound wrap `keys5` 6 = the same verdict per call site, see "Key-wrap layout")
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DNP3_FUZZ: `dnp3-fragment` and `dnp3-session` over the structured hostile-field generator, plus damaged genuine reads and damaged link frames; `dnp3-sa` Secure Authentication wrap / MAC / g120 objects as an oracle; 2026-11-19 `dnp3-sa` extended to the SAv5 status-bound wrap, 4 × 50,000 seeds clean) · ct 2026-11-19 (ctgrind: SA session key through every MAC + reply MAC 0; update/session keys through key wrap 2 = aeskw integrity verdict; SAv5 status-bound wrap `keys5` 6 = the same verdict per call site, see "Key-wrap layout") · panic 2026-12-22 (sweep of every pub entry point: u64 clock arithmetic saturates in master, link session, outstation and SA, Segmenter.next no longer asserts on a short buffer, EventBuffer no longer asserts on the none channel)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -571,6 +571,10 @@ foreign SA master computes the same.
   IEEE 1815 (IIN and quality-octet bit tables, group/variation layouts, 16-octet block arithmetic), the McGrew and Viega
   GCM vectors and hand-built wire bytes, never from what the module prints.
 
+- **No-panic sweep 2026-12-22.** Every pub entry point of `link`, `transport`, `application`, `objects`, `records`, `outstation`, `master`, `link_session`, `sa` and `secure_auth` read against the sweep's list. Hostile wire bytes were already safe (lengths compared with the input, bounded loops, the existing fuzz harnesses). The findings were on the caller's side. MEDIUM: the clock is a u64 and the timing configuration (`response_timeout_ms`, the poll periods, `task_retry_ms`, `select_timeout_ms`, `max_seconds`) is u64 too, so `now_ms + cfg.x` in `master.zig` (ten sites), `outstation.zig` `nextDeadline`, `link_session.zig` (three sites) and `sa.zig` `KeyExpiry.expired` is a safety panic in Debug/ReleaseSafe and a wrap to "already due" in ReleaseFast when a period is "never" (`maxInt(u64)`) or the clock is near the top; all are `+|` now. MEDIUM, undefined behaviour in ReleaseFast: `transport.Segmenter.next` `std.debug.assert`ed `out.len >= 1 + max_segment_payload`; it now returns null for an empty buffer and writes a shorter segment into a short one. LOW: `EventBuffer.markInFlight`, `confirmOf` and `releaseOf` asserted `channel != .none`; they are no-ops for it now. The sweep tests (`sweep: ...` in `transport.zig`, `link_session.zig`, `master.zig`, `outstation.zig`, `sa.zig`) fail without the fixes.
+
+- **Delta mutation 2026-12-22:** 20 mutants over the sweep diff (`link_session`, `master`, `outstation`, `sa`: each `+|` as `+`; the `Segmenter.next` short-buffer guards; the three `EventBuffer` `none` returns): 19 killed, 1 equivalent (`releaseOf(.none)` without its guard: `release` skips events that are not in flight anyway). The first round left six survivors; three added tests (`master.zig` top-of-clock, `outstation.zig` select deadline) killed them. The card carries the cumulative score.
+
 ## What is deliberately not done
 
 - **Transport I/O (TCP/serial/TLS).** `Session` consumes and produces byte slices; running it over a
@@ -609,6 +613,7 @@ foreign SA master computes the same.
 - *BOUNCED (waits-external):* **Portable ctgrind trap counts for `keys5`** (waits on a std change, external): include std soft-AES pad-lane definedness
   reaching post-verdict public plaintext (`sa.zig` unwrap); revisit if std stops padding with
   undefined.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `objects.g50.V1`/`V2` write `@truncate(ms_since_epoch)` into the 48-bit wire field (`objects.zig:707`): a time past 2^48 ms (year 10889) wraps silently; it is the documented field width, not an error.
 
 ## Anchoring
 

@@ -126,7 +126,7 @@ pub const Primary = struct {
     /// reset, then `onSecondary` returns `send_data` once the reset is ACKed.
     pub fn start(self: *Primary, now_ms: u64) Action {
         self.attempts = 0;
-        self.deadline_ms = now_ms + self.cfg.response_timeout_ms;
+        self.deadline_ms = now_ms +| self.cfg.response_timeout_ms;
         if (!self.reset) {
             self.phase = .wait_reset_ack;
             return .send_reset;
@@ -146,7 +146,7 @@ pub const Primary = struct {
                     self.fcb = true;
                     self.phase = .wait_data_ack;
                     self.attempts = 0;
-                    self.deadline_ms = now_ms + self.cfg.response_timeout_ms;
+                    self.deadline_ms = now_ms +| self.cfg.response_timeout_ms;
                     return .send_data;
                 },
                 .nack => return self.fail(),
@@ -169,7 +169,7 @@ pub const Primary = struct {
         if (self.phase == .idle or now_ms < self.deadline_ms) return .none;
         if (self.attempts >= self.cfg.retries) return self.fail();
         self.attempts += 1;
-        self.deadline_ms = now_ms + self.cfg.response_timeout_ms;
+        self.deadline_ms = now_ms +| self.cfg.response_timeout_ms;
         return if (self.phase == .wait_reset_ack) .retransmit_reset else .retransmit_data;
     }
 
@@ -302,4 +302,15 @@ test "primary: RESET carries FCB 0, retries restart after the reset ACK, deadlin
     try testing.expectEqual(Action.send_reset, p.start(310));
     try testing.expectEqual(Action.send_data, p.onSecondary(sc(.ack), 311));
     try testing.expect(p.dataControl().fcb);
+}
+
+test "sweep: a clock at the top of the u64 range saturates the deadline instead of overflowing" {
+    var p = Primary.init(true, .{ .response_timeout_ms = 1000 });
+    const late = std.math.maxInt(u64) - 5;
+    try testing.expectEqual(Action.send_reset, p.start(late));
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), p.nextDeadline());
+    try testing.expectEqual(Action.none, p.poll(late)); // not due yet
+    try testing.expectEqual(Action.send_data, p.onSecondary(.{ .dir = false, .prm = false, .fcb = false, .fcv_or_dfc = false, .function = @backingInt(link.SecondaryFunction.ack) }, late));
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), p.nextDeadline());
+    try testing.expectEqual(Action.retransmit_data, p.poll(std.math.maxInt(u64)));
 }

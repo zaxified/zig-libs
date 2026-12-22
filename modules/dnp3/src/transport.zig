@@ -60,15 +60,17 @@ pub const Segmenter = struct {
         return .{ .data = data };
     }
 
-    /// Writes the next segment into `out` (must be >= 1 + max_segment_payload)
-    /// and returns the slice of `out` used, or `null` once every segment of
-    /// the fragment has been produced.
+    /// Writes the next segment into `out` (>= 1 + max_segment_payload keeps the
+    /// segments full-size) and returns the slice of `out` used, or `null` once
+    /// every segment of the fragment has been produced. A shorter `out` yields
+    /// shorter segments (any size up to the maximum is legal on the wire); an
+    /// empty `out` yields `null` without consuming anything.
     pub fn next(self: *Segmenter, out: []u8) ?[]const u8 {
         if (self.done) return null;
-        std.debug.assert(out.len >= 1 + max_segment_payload);
+        if (out.len == 0) return null; // no room for even the header octet (it was an `assert` on the length)
 
         const remaining = self.data.len - self.pos;
-        const n = @min(remaining, max_segment_payload);
+        const n = @min(remaining, max_segment_payload, out.len - 1);
         const fir = self.pos == 0;
         const at_end = self.pos + n >= self.data.len;
 
@@ -263,4 +265,26 @@ test "transport octet: the sequence number is the low six bits (IEEE 1815 §8.1)
     try testing.expectEqual(@as(u6, 0), TransportHeader.fromByte(0xC0).seq);
     try testing.expectEqual(@as(u8, 0x20), (TransportHeader{ .fin = false, .fir = false, .seq = 32 }).toByte());
     try testing.expectEqual(@as(u8, 0x3F), (TransportHeader{ .fin = false, .fir = false, .seq = 63 }).toByte());
+}
+
+test "sweep: a short or empty output buffer gives shorter segments or null, not an assert (undefined behaviour in ReleaseFast)" {
+    // 3 octets of `out` = 1 header + 2 payload octets per segment: "hello" in "he", "ll", "o".
+    var seg = Segmenter.init("hello");
+    var reasm_buf: [8]u8 = undefined;
+    var reasm = Reassembler.init(&reasm_buf);
+    var small: [3]u8 = undefined;
+    var result: ?[]const u8 = null;
+    var n: usize = 0;
+    while (seg.next(&small)) |s| {
+        n += 1;
+        result = try reasm.feed(s);
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualSlices(u8, "hello", result.?);
+    // No room for even the header: null, and nothing consumed.
+    var again = Segmenter.init("hello");
+    var none: [0]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), again.next(&none));
+    var one: [1 + max_segment_payload]u8 = undefined;
+    try testing.expectEqualSlices(u8, "hello", again.next(&one).?[1..]);
 }
