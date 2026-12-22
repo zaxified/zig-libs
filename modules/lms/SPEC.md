@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-03 · mutation 2026-11-28 (241/255, 14 eq) · src 56a9040b0cdf17dd
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `lms-sign-verify` at scale 100 = 2,000 runs and `hss-sign-verify` at scale 200 = 1,000 runs, each a real signature, LMS_FUZZ) · ct 2026-10-10 (ctgrind: seed through LMS H5/W4 and 2-level HSS keygen + sign; `lms` 4 / `hss` 4 in-file (6 before 2026-11-23: two inlined copies of the same loop) = chain lengths from the message digest over the PUBLISHED randomizer C, an artefact)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `lms-sign-verify` at scale 100 = 2,000 runs and `hss-sign-verify` at scale 200 = 1,000 runs, each a real signature, LMS_FUZZ) · ct 2026-10-10 (ctgrind: seed through LMS H5/W4 and 2-level HSS keygen + sign; `lms` 4 / `hss` 4 in-file (6 before 2026-11-23: two inlined copies of the same loop) = chain lengths from the message digest over the PUBLISHED randomizer C, an artefact) · panic 2026-12-22 (every pub entry point read; an exhausted position saved without its flag restored a fresh key, and six caller-contract assertions, fixed; 6 LOW noted)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -124,7 +124,7 @@ computation).
   `sign` builds the others, and crossing a lower-tree boundary costs `O(2^h)` hashing for
   that one signature.
 - **What is not stored or exposed:** there is no serialisation of the private key. A
-  restart is `SecretKey.init(levels, SEED, I_0, saved_position)`.
+  restart is `SecretKey.init(levels, SEED, I_0, saved_position)`; README lists the steps.
 
 ## Statefulness — the key hazard
 
@@ -273,7 +273,8 @@ and every cached node against §5.3's recursive definition.
   `i >= c` in `Tree.sign` (a cached node equals the recomputed one), `<=` for `<` in the HSS non-final length check
   (rejected later by `lmsCandidate`), `catch break` for `catch return false` on the certified next key (the unadvanced
   offset leaves a slice longer than any signature of that key), skipping the position check of `SecretKey.init`
-  when `exhausted` is set (a position `next` produced then holds only zeros), and `keep < built` and `keep < total` in
+  when `exhausted` is set (until 2026-12-22 a position `next` produced then held only zeros; it now holds `q[0] = 2^h`,
+  and a restored exhausted position must be accepted, so the mutant is no longer equivalent), and `keep < built` and `keep < total` in
   `ensureTrees` (`keep` is only compared with `built` afterwards). Not mutated: stack burns and the wipes of internal
   buffers (visible only to the ReleaseFast probe). Tests added in `src/unit_test.zig`: the randomizer and `deriveX`
   spelled out, eight-byte public keys, a hand-built nine-level HSS signature against keys naming eight and nine
@@ -294,6 +295,19 @@ and every cached node against §5.3's recursive definition.
   4 new tests in `src/unit_test.zig` (truncated hashers, public-key lengths, an HSS signature cut inside the next
   public key, a restored exhausted position).
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Tree.init` / `initParallel` / `initCached` /
+`initCachedParallel` / `sign` / `signWithRandomizer` / `root` / `publicKey` / `deinit`; `LmsSecretKey`;
+`Position.next`; `SecretKey.init` / `initParallel` / `sign` / `signPersisting` and accessors; `SigningKey`;
+`lmsVerify`, `hssVerify`, the public-key parsers and encoders, the length functions, the parameter tables; in `core`
+the hash functions, `coef`, `withChecksum`, `deriveX`, `deriveRandomizer`, `otsPublicKeyHash`, `otsSign`,
+`otsCandidate`, `lmsCandidate`) was read for `assert` / `unreachable` on caller or peer values, unchecked arithmetic
+and index reuse. Fixed: a mixed parameter pair and a cache height above `h` in the `Tree` constructors, the buffer
+lengths of `core.otsSign` / `otsCandidate`, `Position.next` past eight levels and at `maxInt(u32)` (all assertions or
+unchecked), and an exhausted position that restored as a fresh key when its flag was lost. Every size read from a key
+or signature comes from the typecode tables and is compared with the slice before use. The remaining assertions state
+facts of the module's own arithmetic (`subtreeRoot`'s stack holds one node, `signBody` behind `checkedOut`, the summed
+signature length, the path length after the total was checked). Tests: `sweep:` in `src/unit_test.zig`.
+
 ## What is deliberately not done
 
 - **Fast HSS restart (serialised node caches or traversal state).** Every restart rebuilds the top tree and, on the
@@ -305,7 +319,12 @@ and every cached node against §5.3's recursive definition.
 
 ## Backlog / deferred
 
-_(none)_
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `HashFn` with `len > 32`** — `core.chainHash`, `leafHash`, `intrHash`, `messageHash` and `deriveX` slice 32-byte values by it; every `HashFn` this module makes has 24 or 32.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `core.coef` with an index outside `S`** — a building block with the RFC's precondition; the module calls it with `i < 8 * len / w` only.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a `Persist.write` hook that signs with the same `SigningKey`** — deadlocks on the guard it is called under.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a key used after `deinit` or after a failed `init`** — `root` / `publicKey` / `sign` index an empty node cache.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): two bare `LmsSecretKey.sign` / `SecretKey.sign` calls racing** — use the same leaf (documented; `SigningKey` locks).
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a restart with another level list** — the lower trees derive from the path, not from the parameter sets, so the parent leaf that certified the old lower tree signs a second key. The level list is part of the saved state (README); the module cannot see that it changed.
 
 ## Anchoring
 

@@ -281,7 +281,7 @@ pub fn messageHash(hf: HashFn, id: *const [id_len]u8, q: u32, c: *const [n]u8, m
 }
 
 /// Algorithm 4b, step 3: the public-key candidate `Kc` from `y[0..p]`
-/// (`y.len == p * n`, checked by the caller), the randomizer and the message.
+/// (`y.len != p * n` is `error.InvalidLength`), the randomizer and the message.
 pub fn otsCandidate(
     ots: OtsParamSet,
     id: *const [id_len]u8,
@@ -289,8 +289,8 @@ pub fn otsCandidate(
     c: *const [n]u8,
     y: []const u8,
     msg: []const u8,
-) [n]u8 {
-    std.debug.assert(y.len == @as(usize, ots.p()) * ots.nLen());
+) error{InvalidLength}![n]u8 {
+    if (y.len != @as(usize, ots.p()) * ots.nLen()) return error.InvalidLength;
     return switch (ots.hashFn().hash) {
         inline else => |h| Impl(h).otsCandidate(ots, id, q, c, y, msg),
     };
@@ -337,8 +337,8 @@ pub fn otsPublicKeyHash(ots: OtsParamSet, id: *const [id_len]u8, q: u32, seed: *
 }
 
 /// Algorithm 3: the LM-OTS signature `u32str(type) || C || y[0] || ... ||
-/// y[p-1]` of `msg` under leaf `q`, written to `out` (`out.len == ots.sigLen()`).
-/// `c` is the randomizer (see `deriveRandomizer`).
+/// y[p-1]` of `msg` under leaf `q`, written to `out[0..ots.sigLen()]`, which is
+/// returned; a shorter `out` is `error.OutputTooSmall` (nothing written). `c` is the randomizer (see `deriveRandomizer`).
 // secret-api-ok: a building block: the chain values come from deriveX (burned) and the frames below are the caller's to burn (Tree's init_burn / sign_burn, module doc)
 pub fn otsSign(
     ots: OtsParamSet,
@@ -348,11 +348,13 @@ pub fn otsSign(
     c: *const [n]u8,
     msg: []const u8,
     out: []u8,
-) void {
-    std.debug.assert(out.len == ots.sigLen());
+) error{OutputTooSmall}![]u8 {
+    if (out.len < ots.sigLen()) return error.OutputTooSmall;
+    const sig = out[0..ots.sigLen()];
     switch (ots.hashFn().hash) {
-        inline else => |h| Impl(h).otsSign(ots, id, q, seed, c, msg, out),
+        inline else => |h| Impl(h).otsSign(ots, id, q, seed, c, msg, sig),
     }
+    return sig;
 }
 
 // ─── wire formats ────────────────────────────────────────────────────────────
@@ -521,7 +523,7 @@ pub fn lmsCandidate(pk: LmsPublicKey, msg: []const u8, sig: []const u8) ?[n]u8 {
     var c: [n]u8 = @splat(0);
     @memcpy(c[0..nb], sig[8..][0..nb]);
     const y = sig[8 + nb .. 4 + ots_len];
-    const kc = otsCandidate(pk.ots, &pk.id, q, &c, y, msg);
+    const kc = otsCandidate(pk.ots, &pk.id, q, &c, y, msg) catch return null; // never: `sig.len` fixes `y.len`
 
     const path = sig[8 + ots_len ..];
     std.debug.assert(path.len == h * m);

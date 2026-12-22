@@ -50,7 +50,27 @@ durable *before* the signature leaves the process, never sign from a restored
 backup or from two copies of the key, and partition leaves if a key must be shared.
 `SigningKey` wraps `SecretKey` with a `Persist` hook called before any signature
 byte exists, a lock, and a copy guard. If you cannot guarantee that discipline, use
-`slhdsa`. A CNSA 2.0 signer must additionally keep key and state in an HSM; see
+`slhdsa`.
+
+**Restarting a key.** Save three things: SEED and `I` (once, secret), the level list, and the whole
+`Position` including `exhausted` (after every signature). Then:
+
+```zig
+// `saved` is the last Position that reached stable storage. null is for a NEW seed only:
+// it starts at leaf 0, and with a seed that has signed before it uses the same leaves again.
+try lms.SigningKey.initInPlace(&key, gpa, &levels, &seed, id, saved, persist);
+```
+
+1. The hook (or, with a bare `SecretKey`, the caller after `sign`) writes the new position and syncs it
+   **before** the signature leaves the process. A position ahead of the released signatures wastes a leaf; one
+   behind them repeats a leaf.
+2. Restore the newest position ever written, never one from a backup, a snapshot or a cloned machine.
+3. Use the same level list: another parameter set for a lower level makes the parent leaf sign a second key.
+4. After `error.PersistFailed` or `error.OutOfMemory` nothing was spent; the call can be repeated.
+5. `LmsSecretKey.init` and `Tree.init` know no position. Set `key.q` to the saved value before the first
+   `sign`.
+
+A CNSA 2.0 signer must additionally keep key and state in an HSM; see
 SPEC.md for what a software library cannot supply.
 
 **Cost.** Key generation computes every leaf of the top tree once: `2^h` leaves of

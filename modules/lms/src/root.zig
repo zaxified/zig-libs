@@ -97,6 +97,7 @@ pub const Persist = sign.Persist;
 pub const Parallel = sign.Parallel;
 pub const SignError = sign.SignError;
 pub const TreeSignError = sign.TreeSignError;
+pub const TreeInitError = sign.TreeInitError;
 pub const HssError = sign.HssError;
 pub const InitError = sign.InitError;
 

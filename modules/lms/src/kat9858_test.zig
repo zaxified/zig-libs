@@ -81,8 +81,8 @@ fn checkCommon(c: Case) !void {
     @memcpy(rnd[0..nb], ots_sig[4..][0..nb]);
     const seed = seed32(c);
     var got: [2048]u8 = undefined;
-    core.otsSign(c.ots, &c.id, q, &seed, &rnd, c.msg, got[0..ots_sig.len]);
-    try std.testing.expectEqualSlices(u8, ots_sig, got[0..ots_sig.len]);
+    const made = try core.otsSign(c.ots, &c.id, q, &seed, &rnd, c.msg, &got);
+    try std.testing.expectEqualSlices(u8, ots_sig, made);
 }
 
 /// The H5 cases: the whole key from SEED and I, and the LMS signature.
