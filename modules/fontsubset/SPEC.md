@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-19 · mutation 2026-12-22 (414/427, 13 eq) · src 0d5739daf1a71203
 
-**Hardening:** fuzz 2026-12-22 (600,000-run driver verdict clean, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font is refused or gives a valid subset, for PDF or as a web font) · ct n/a — a font is public
+**Hardening:** fuzz 2026-12-22 (280,000-run driver verdict clean, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; earlier the same day 600,000 runs clean before WOFF) · ct n/a — a font is public
 
 **Performance:** not measured
 
@@ -44,9 +44,10 @@ tested); a CFF subset **CID-keyed with subroutines pruned and renumbered**, 4 to
 fontTools' for the real fonts of the run and equal in every glyph, where fontTools' subsetter itself
 fails on two of our fixtures (a computed call number; a global subroutine calling locals of two
 font dicts); web fonts accepted by the sanitiser of Chrome and Firefox (OTS 9.2.0); a fuzzed
-refusal of damaged fonts. **No speed claim:** not measured (the card says so), and hb-subset is
+refusal of damaged fonts; WOFF 2.0 whose transformed `glyf` is fontTools' byte for byte (2026-12-22).
+**No speed claim:** not measured (the card says so), and hb-subset is
 believed to be faster. · **Where we are behind:** no layout tables (GSUB/GPOS closure), no variable
-fonts or CFF2, no WOFF/WOFF2, no bench against the fastest (→ Backlog items).
+fonts or CFF2, no `hmtx` transform in WOFF 2.0, no bench against the fastest (→ Backlog items).
 
 ## What this module is, and what it is not
 
@@ -113,6 +114,33 @@ installable fonts, variable fonts (CFF2 included).
   map (65 535 bytes). With it `name` and `OS/2` are copied (OS/2's first and last character
   set from the map) and `post` is written as version 3, no glyph names: browsers' sanitizer
   (OTS) refuses a font without them. Off by default: a PDF shows text by glyph id.
+- **WOFF 2.0 and WOFF 1.0 (`Options.flavor`, 2026-12-22)** pack the web font (they imply
+  `cmap`) as fontTools' `woff2`/`woff` flavors do (`src/woff.zig`):
+  - **WOFF 2.0:** the tables in the font file's (sorted) order, one Brotli stream through the
+    `brotli` module at **quality 11, font mode** (fontTools' `brotli.compress(…, mode=MODE_FONT)`,
+    whose quality defaults to 11), the window the encoder picks for
+    the size (16 bits up to 64 KiB, else 21; fontTools' 22 only matters past 2 MiB). Known tags
+    by index, others written out (index 63); no metadata or private block; major and minor
+    version from `head`'s fontRevision, as fontTools.
+  - **The `glyf`/`loca` transform (§5.1–5.3)** is applied whenever there is a `glyf`, as
+    fontTools' encoder does by default: contour counts, points per contour
+    (255UInt16), one flag byte and a triplet per point in the shortest form (§5.2, the choice
+    fontTools makes), instructions, component records copied as they are, the overlap flag of a
+    simple glyph's first point in the optional bitmap, a box written only for composites and
+    where it is not the points' own; `loca` is not stored. A glyph with cubic curves (flag bit
+    7) cannot be carried: both tables then go in untransformed (version 3), as fontTools does.
+    Every negative contour count is a composite (as `subset` reads it) and is written as -1.
+    `head` flag bit 11 is set (fontTools). CFF fonts: no transform (§5 defines none).
+  - **Long `loca` offsets when a decoder's `glyf` could need them:** decoders rebuild `glyf`
+    in their own encoding and may pad each glyph to 4 (fontTools pads to 4 before it transforms,
+    because the reference decoder expects it), which can be longer than the subset's; when an upper bound of it (header, end points, instructions, 5 bytes a point, 3 of
+    padding; a composite no longer than given) passes 131 070 bytes, the subset's `loca` is long
+    (and `head` says so), or short offsets would overflow in the decoder. `totalSfntSize` is the
+    font file with that bound for `glyf` (the spec makes it a hint; OTS needs it at least the
+    WOFF's length).
+  - **WOFF 1.0:** each table zlib-compressed (std's `flate`, level 6 as fontTools) when that is
+    smaller, `head` stored as it is (fontTools), tables 4-aligned, the font file's check sums;
+    a decoder gets the font file of `.sfnt` back byte for byte.
 
 ## Limits and refusals
 
@@ -139,6 +167,14 @@ without its bytes, CFF2's operators: `Malformed`.
   dict's (readers disagree on how to combine them; no such font is known).
 - A format 4 map is left out when it would pass 65 535 bytes (more than ~8 000 runs); format
   12 then carries the whole map.
+- WOFF 2.0 reads only the font file `subset` wrote, but its outlines are the source's bytes:
+  end points that go back, a contour of 65 536 points, a repeated flag past the points, a
+  composite or its instructions past the glyph's end, `loca` offsets that fall or pass `glyf`
+  are `Malformed` (the font file itself, and WOFF 1.0, carry such bytes as they are). Reading
+  stops at the first cubic flag, so a damaged glyph whose flags reach one before the damage is
+  carried untransformed with the rest, as it is, its `loca` long when the damaged end points
+  push the bound past 131 070 (the fuzz harness found such a glyph). Every
+  size written is checked to fit 32 bits.
 
 ## Anchoring
 
@@ -168,6 +204,35 @@ fontTools' subsetter's for the real fonts (no glyph names), up to 58 bytes large
 fixtures (the CID header); fontTools' subsetter itself fails on two fixture cases (a computed call number; a
 global subroutine calling locals of two font dicts).
 
+WOFF 2.0 and WOFF 1.0 (2026-12-22): `tools/make_fixtures.py` also writes fontTools' WOFF 2.0
+transform of `glyf` for both goldens (`woff2_glyf_hinted.bin`, `woff2_glyf_unhinted.bin`), which
+the module's transform must equal byte for byte. `zig build interop-fontsubset` writes every web
+font also as `.woff2` and `.woff`; `tools/oracle.py` checks with fontTools 4.61.1 that both open
+and draw every glyph as the font file does, that `woff2.decompress` gives back every table (`head`
+but for its check sum adjustment, flag bit 11 and the index format; `glyf` as each glyph's outline,
+box and instructions), that WOFF 1.0 gives back every table byte for byte, that for TrueType the
+transformed `glyf` in our Brotli stream equals the one fontTools' encoder makes of the same font
+file, and with `OTS_SANITIZE` that ots-sanitize 9.2.0 accepts both. Run 2026-12-22: the four
+fixture web fonts and, as web fonts, Inter Regular, Nimbus Sans Regular, Noto Sans CJK Regular
+face 0 (CFF) and DejaVu Sans, Liberation Serif, Noto Sans, JetBrains Mono NL, FreeSans
+(TrueType): all accepted, every transformed `glyf` identical to fontTools'. The WOFF 2.0 files
+were 0.1 % smaller to 2.9 % larger than fontTools' (the Brotli encoders differ, the transform does
+not), the WOFF 1.0 files within 0.2 %:
+
+| Font (57–64 glyphs, web) | font file | WOFF2 ours | WOFF2 fontTools | WOFF ours | WOFF fontTools |
+|---|--:|--:|--:|--:|--:|
+| Inter Regular (CFF) | 10 276 | 5 396 | 5 400 | 6 092 | 6 088 |
+| Nimbus Sans Regular (CFF) | 6 036 | 4 768 | 4 780 | 5 192 | 5 192 |
+| Noto Sans CJK Regular, face 0 (CFF) | 10 032 | 7 608 | 7 580 | 8 052 | 8 056 |
+| DejaVu Sans | 27 696 | 10 676 | 10 380 | 12 936 | 12 916 |
+| Liberation Serif | 19 876 | 10 280 | 10 252 | 12 384 | 12 372 |
+| Noto Sans | 15 084 | 7 616 | 7 564 | 9 176 | 9 176 |
+| JetBrains Mono NL | 14 052 | 6 724 | 6 728 | 8 296 | 8 296 |
+| FreeSans | 16 364 | 7 836 | 7 720 | 9 892 | 9 876 |
+| fixture `ttf-web` | 1 312 | 624 | 620 | 1 112 | 1 116 |
+| fixture `cff-web` | 1 028 | 568 | 560 | 864 | 864 |
+| fixture `cid-all` | 1 168 | 644 | 628 | 956 | 956 |
+
 Checked once by hand, 2026-12-19: subsets of 60 Czech and typographic characters from Inter,
 Inter SemiBold, JetBrains Mono, DejaVu Sans, FreeSans, Liberation Serif and Noto Sans, with and
 without hinting: every outline drawn by fontTools and every metric equal to the source's.
@@ -188,7 +253,20 @@ FDArray and Top DICT checks of a CID-keyed font; the Top DICT's FontMatrix moved
 seac in and outside the set; font dicts dropped; a subset of a whole subset is the same file (TrueType, CFF, CID, web or not);
 the web font's map over all of Unicode against the source's, its format 4 header, format 12
 alone; every truncation of the CFF fixture; every allocation failing.
-`src/fuzz_test.zig`: the three fixtures damaged at random, subsets for PDF and as web fonts.
+WOFF (`src/woff.zig`, `src/woff_test.zig`): 255UInt16 and UIntBase128 at every boundary; every
+triplet form with both signs at its limits, read back and in the shortest form; the bound of a
+rebuilt `glyf`; the transformed `glyf` equal to fontTools' goldens; every fixture's WOFF 2.0 read
+back by a decoder written from the W3C text (tables, outlines, boxes, instructions, `head` bit 11
+and its check sum adjustment); a CFF font's WOFF 2.0 the font file again; WOFF 1.0 the font file
+again byte for byte; the overlap flag, a box not the points', a composite with instructions, a
+contour count below -1, cubic curves left untransformed, damaged outlines refused (a contour of
+65 536 points among them), a font file `subset` does not write refused (a table past the end, a
+`head` too short, `loca` going back or past `glyf`, instructions or a component past the glyph),
+long offsets when the rebuilt `glyf` could pass 128 KiB, short ones one glyph earlier and at
+exactly 131 070 bytes, an unknown tag; every allocation failing.
+`src/fuzz_test.zig`: the three fixtures damaged at random, subsets for PDF and as web fonts, as
+the font file, WOFF 1.0 (read back: the font file) or WOFF 2.0 (read back: the same tables and
+outlines).
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzDamagedSmith
 
@@ -213,9 +291,20 @@ ranges (the FDSelect checks refuse both); no glyphs in `maxp` (hhea's metric cou
 format 12 group count bound (each group is read bounds-checked); one glyph past a group's end (its
 character is checked against the map and found again); a format 4 length of 0xffff (it is even).
 
+**Mutation 2026-12-22, WOFF (delta: `src/woff.zig` whole, `root.zig`'s flavor, `head` bit 11, web
+tables and long `loca` choice; 82/83, 1 equivalent).** The first run left 10 alive; the tests they
+asked for are an off-curve point in the crafted glyph, a contour of 65 536 points whose flags are
+all there, a font file `subset` does not write (a table past the end, a `head` too short, `loca`
+going back or past `glyf`, instructions or a component past the glyph) and short offsets at
+exactly 131 070 bytes. Equivalent: the 10-byte minimum of a glyph (every path reads a
+bounds-checked field at offset 10 or later before it slices the box).
+
 ## What is deliberately not done
 
-- **Woff, Type 1, bitmap fonts:** no document writer needs them from here.
+- **Type 1, bitmap fonts:** no document writer needs them from here. (WOFF and WOFF 2.0 were
+  here until 2026-12-22; they are made for the web font now.)
+- **WOFF metadata and private blocks, WOFF 2.0 font collections:** a subset is one face and
+  carries no extended metadata.
 - **Repairing fonts:** a damaged font is refused.
 
 ## Open
@@ -245,10 +334,11 @@ None.
   subsetting; the existing "Kerning from GPOS" item is the smallest part of it): without them a web
   subset loses ligatures, marks and kerning the page relied on. Closure over GSUB first, then
   GPOS and GDEF filtered to the kept glyphs. Effort L; oracle fontTools and OTS.
-- **WOFF2 (and WOFF) for the web font** (fontTools, Allsorts, the Rust `font-subset` crate): a browser
-  is served `.woff2`, not raw `.ttf`. The `brotli` module has the encoder; the work is the WOFF2
-  transform of `glyf`/`loca`. Reopens the "Woff" line of "What is deliberately not done" for the web
-  path only. Effort M; oracle fontTools' `woff2` and OTS.
+- ~~**WOFF2 (and WOFF) for the web font**~~ **Done 2026-12-22**: `Options.flavor` `.woff2` (Brotli
+  quality 11, `glyf`/`loca` transform byte-identical to fontTools') and `.woff` (zlib); fontTools
+  and OTS accept both (Design decisions, Anchoring).
+- **The WOFF 2.0 `hmtx` transform (§5.4)**: left side bearings equal to the glyph's xMin are left
+  out. fontTools leaves it off by default (we follow it). A few hundred bytes on a subset. Effort S; oracle fontTools with `transform_tables={"glyf","loca","hmtx"}`.
 - **A bench against hb-subset, fontTools and typst's subsetter** (the card's performance is not
   measured; hb-subset is believed fastest): subsets of 60 glyphs from the fixture and real fonts,
   ReleaseFast, ratios on the card. Effort S.

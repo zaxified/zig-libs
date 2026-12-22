@@ -127,6 +127,19 @@ for hinting in (True, False):
 with open(os.path.join(HERE, "subset_glyphs.txt"), "w") as out:
     out.write("".join("%d\n" % i for i in ids))
 
+# fontTools' WOFF 2.0 transform of `glyf` (W3C WOFF 2.0, §5.1) for both
+# subsets: the tests compare the module's transform with it byte for byte.
+import io
+from fontTools.ttLib import woff2
+
+for kind in ("hinted", "unhinted"):
+    buf = io.BytesIO()
+    woff2.compress(os.path.join(HERE, "subset_%s.ttf" % kind), buf)
+    buf.seek(0)
+    reader = woff2.WOFF2Reader(buf)
+    with open(os.path.join(HERE, "woff2_glyf_%s.bin" % kind), "wb") as out:
+        out.write(reader.tables["glyf"].loadData(reader.transformBuffer))
+
 
 # ── CFF (PostScript) outlines ────────────────────────────────────────────────
 # Two fonts with charstrings written here by hand, so the subroutines are

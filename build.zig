@@ -370,7 +370,7 @@ pub const module_list = [_]Module{
     .{ .name = "csvstream", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "csvsafe", .libs = &.{"format"}, .deps = &.{"csvstream"} },
     .{ .name = "numparse", .libs = &.{"format"}, .deps = &.{ "decimal", "localeid" } },
-    .{ .name = "fontsubset", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
+    .{ .name = "fontsubset", .libs = &.{"format"}, .deps = &.{"brotli"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
     .{ .name = "pdfwrite", .libs = &.{"format"}, .deps = &.{"fontsubset"}, .test_deps = &.{"testkit"} }, // PDF 1.7 writer: text in embedded fonts, lines, images, links, bookmarks
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops

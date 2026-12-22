@@ -15,13 +15,17 @@
 //!     and its new header); a CFF subset is CID-keyed and adds no glyphs;
 //!   - a web font maps each character asked for to the glyph's new id; a
 //!     subset for PDF has no map;
-//!   - a subset of the whole subset is the same file.
+//!   - a subset of the whole subset is the same file;
+//!   - a web font packed as WOFF 1.0 unpacks to the same font file, as WOFF
+//!     2.0 to the same tables and the same outlines (`woff_test.zig`'s
+//!     decoder), or both refuse it as the font file does.
 
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
 const fs = @import("root.zig");
 const cff = @import("cff.zig");
+const woff_back = @import("woff_test.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
 const fixtures = [_][]const u8{
@@ -31,7 +35,7 @@ const fixtures = [_][]const u8{
 };
 const longest = @max(fixtures[0].len, fixtures[1].len, fixtures[2].len);
 
-const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added };
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -76,13 +80,48 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     }
     _ = f.advance(src.value(u16));
 
-    const opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0, .cmap = src.index(3) == 0 };
-    const out = fs.subset(gpa, &f, &set, opts) catch |err| switch (err) {
+    var opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0, .cmap = src.index(3) == 0 };
+    if (opts.cmap) opts.flavor = switch (src.index(4)) {
+        0 => .woff,
+        1 => .woff2,
+        else => .sfnt,
+    };
+    const packed_out = fs.subset(gpa, &f, &set, opts) catch |err| switch (err) {
         error.OutOfMemory, error.NoSuchGlyph => return err,
         error.SeacGlyph => return mark(.seac_refused),
+        error.Malformed => {
+            // the font file was made; only WOFF 2.0's transform refuses what it carries
+            if (opts.flavor != .woff2) return mark(.subset_refused);
+            var plain_opts = opts;
+            plain_opts.flavor = .sfnt;
+            // (rare from random damage: the unit tests refuse each such outline)
+            const plain = fs.subset(gpa, &f, &set, plain_opts) catch return mark(.subset_refused);
+            gpa.free(plain);
+            return;
+        },
         else => return mark(.subset_refused),
     };
-    defer gpa.free(out);
+    defer gpa.free(packed_out);
+    // a packed web font: unpacked, and compared with the font file
+    const out = switch (opts.flavor) {
+        .sfnt => packed_out,
+        .woff => try woff_back.decodeWoff1(gpa, packed_out),
+        .woff2 => try woff_back.decodeWoff2(gpa, packed_out),
+    };
+    defer if (opts.flavor != .sfnt) gpa.free(out);
+    if (opts.flavor != .sfnt) {
+        var plain_opts = opts;
+        plain_opts.flavor = .sfnt;
+        const plain = try fs.subset(gpa, &f, &set, plain_opts);
+        defer gpa.free(plain);
+        if (opts.flavor == .woff) {
+            mark(.woff_made);
+            if (!std.mem.eql(u8, plain, out)) return error.WoffNotTheFontFile;
+        } else {
+            mark(.woff2_made);
+            try woff_back.expectSameFont(gpa, plain, out);
+        }
+    }
     mark(.subset_made);
     const s = try fs.Font.parse(out, 0);
     if (s.outlines != f.outlines) return error.OutlinesChanged;
@@ -105,6 +144,8 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         };
     } else if (s.cmap != null) return error.MapWithoutOption;
     for (set.glyphs(), 0..) |old, new| if (f.advance(old) != s.advance(@intCast(new))) return error.AdvanceChanged;
+    // WOFF 2.0: the decoder rebuilt glyf and loca, the sum is the file's it was made from
+    if (opts.flavor == .woff2) return;
     var sum: u32 = 0;
     for (std.mem.bytesAsSlice([4]u8, out)) |w| sum +%= std.mem.readInt(u32, &w, .big);
     if (sum != 0xb1b0afba) return error.ChecksumWrong;
@@ -114,7 +155,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     for (0..s.glyph_count) |g| _ = try again.add(gpa, @intCast(g));
     const twice = try fs.subset(gpa, &s, &again, opts);
     defer gpa.free(twice);
-    if (!std.mem.eql(u8, out, twice)) return error.SecondSubsetDiffers;
+    if (!std.mem.eql(u8, packed_out, twice)) return error.SecondSubsetDiffers;
 }
 
 fn fuzzDamagedSmith(_: void, smith: *testing.Smith) !void {

@@ -8,7 +8,7 @@ is a web font instead, with a character map.
 
 - **Model after:** typst's `subsetter` (Rust) for the shape of the result; fontTools
   (`pyftsubset`) as the oracle. **Platform:** any. **Role:** codec. **Concurrency:** reentrant
-  (a `Font` is a value that points into the caller's bytes). **Deps:** none.
+  (a `Font` is a value that points into the caller's bytes). **Deps:** `brotli` (WOFF 2.0).
 - **Status: in development** (a new module; its first consumer writes PDF reports).
 
 ## Use
@@ -53,7 +53,14 @@ refused.
 
 **Web fonts:** `.{ .cmap = true }` adds a `cmap` of the characters whose glyphs were asked for
 (format 4, and 12 beyond the basic plane), `name`, `OS/2` and `post` (version 3): what browsers'
-sanitizer wants. Leave it off for PDF.
+sanitizer wants. Leave it off for PDF. What a browser is served:
+
+```zig
+// WOFF 2.0: Brotli (quality 11) with the glyf/loca transform, as fontTools makes it
+const woff2 = try fontsubset.subset(gpa, &font, &used, .{ .flavor = .woff2 }); // implies .cmap
+defer gpa.free(woff2); // serve as font/woff2
+// WOFF 1.0 (zlib per table) for old browsers: .{ .flavor = .woff }
+```
 
 A runnable version: [`example/main.zig`](example/main.zig).
 
@@ -64,9 +71,11 @@ scripts/modtest fontsubset
 ```
 
 `zig build interop-fontsubset [-- fonts…]` checks subsets against fontTools (needs python3 with
-fontTools; `OTS_SANITIZE=<ots-sanitize>` adds the browsers' sanitizer), see SPEC § Anchoring.
+fontTools; `OTS_SANITIZE=<ots-sanitize>` adds the browsers' sanitizer; web fonts also as WOFF 2.0
+and WOFF), see SPEC § Anchoring.
 
 Provenance: original work of the zig-libs authors (MIT). The design of the subset (closure over
 composite glyphs, renumbering, the tables kept, CID-keyed CFF) was studied in typst's
-`subsetter`, the handling of CFF subroutines in fontTools' subsetter, see [`NOTICE`](NOTICE); no
-code was copied. The test fonts are drawn by `tools/make_fixtures.py`.
+`subsetter`, the handling of CFF subroutines in fontTools' subsetter, the WOFF 2.0 and WOFF writers'
+choices in fontTools, see [`NOTICE`](NOTICE); no code was copied. WOFF follows the W3C WOFF 1.0
+and WOFF 2.0 Recommendations. The test fonts are drawn by `tools/make_fixtures.py`.

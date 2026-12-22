@@ -15,22 +15,24 @@
 //! PDF's `FontFile2`; of a CFF one, the `CFF ` table (`Font.cff` of the
 //! subset parsed again) is a CID-keyed font for `FontFile3` /CIDFontType0C.
 //! `Options.cmap` makes a web font instead: with a `cmap` of the characters
-//! kept, `name`, `OS/2` and `post`.
+//! kept, `name`, `OS/2` and `post`; `Options.flavor` packs it as WOFF 2.0
+//! (Brotli, `glyf`/`loca` transformed) or WOFF 1.0 (zlib) for a browser.
 //! Every read is checked: a damaged or hostile font is an error, never a crash.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cff = @import("cff.zig");
+const woff = @import("woff.zig");
 
 pub const meta = .{
-    .doc = "OpenType font reader and subsetter for embedding fonts in documents, TrueType (glyf) and CFF outlines: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; CFF subsets CID-keyed with their subroutines pruned and renumbered; optionally a cmap of the characters kept, for web fonts; typst's subsetter as the model, fontTools as the oracle",
+    .doc = "OpenType font reader and subsetter for embedding fonts in documents, TrueType (glyf) and CFF outlines: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; CFF subsets CID-keyed with their subroutines pruned and renumbered; optionally a cmap of the characters kept, for web fonts, packed as WOFF2 (Brotli, glyf/loca transform) or WOFF; typst's subsetter as the model, fontTools as the oracle",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "typst/subsetter (Rust); pyftsubset (fontTools)",
-    .deps = .{},
+    .deps = .{"brotli"},
 };
 
 pub const Error = error{
@@ -325,6 +327,23 @@ pub const Options = struct {
     /// names) a browser's font sanitizer asks for. Off for PDF, where text is
     /// shown by glyph id (Identity-H) and those tables are dead weight.
     cmap: bool = false,
+    /// How the file is packed. `.woff2` and `.woff` are what a browser is
+    /// served, and imply `cmap`.
+    flavor: Flavor = .sfnt,
+
+    pub const Flavor = enum {
+        /// An OpenType font file (`.ttf`, `.otf`), as embedded in a PDF.
+        sfnt,
+        /// WOFF 1.0: each table zlib-compressed; a decoder gets the font
+        /// file of `.sfnt` back byte for byte.
+        woff,
+        /// WOFF 2.0: all tables in one Brotli stream (quality 11, as
+        /// fontTools), `glyf` and `loca` transformed (a TrueType font only);
+        /// `head` says so in its flags (bit 11). A decoder gets the same
+        /// outlines, instructions and boxes back, not the same bytes. The
+        /// smallest of the three, by far for TrueType.
+        woff2,
+    };
 };
 
 /// A table of the subset.
@@ -350,7 +369,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     var long_loca = false;
     switch (font.outlines) {
         .truetype => {
-            long_loca = try glyfSubset(gpa, font, &all, opts.hinting, &glyf, &loca);
+            long_loca = try glyfSubset(gpa, font, &all, opts.hinting, opts.flavor == .woff2, &glyf, &loca);
             try tables.appendSlice(gpa, &.{ .{ .name = "glyf", .data = glyf.items }, .{ .name = "loca", .data = loca } });
             if (opts.hinting) for ([_]Table{
                 .{ .name = "cvt ", .data = font.cvt orelse &.{} },
@@ -382,6 +401,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     var new_head = font.head[0..54].*;
     put(u32, &new_head, 8, 0); // the whole file's check sum, below
     put(i16, &new_head, 50, @intFromBool(long_loca));
+    if (opts.flavor == .woff2) new_head[16] |= 0x08; // flags bit 11: a lossless modifying transform
     var new_hhea = font.hhea[0..36].*;
     put(u16, &new_hhea, 34, @intCast(metrics));
     const maxp = try gpa.dupe(u8, font.maxp);
@@ -399,7 +419,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     var os2: []u8 = &.{};
     defer gpa.free(os2);
     var post: [32]u8 = @splat(0);
-    if (opts.cmap) {
+    if (opts.cmap or opts.flavor != .sfnt) {
         const chars = try keptCharacters(gpa, font, set);
         defer gpa.free(chars);
         try writeCmap(gpa, &cmap, chars);
@@ -418,12 +438,17 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
         put(u32, &post, 0, 0x00030000);
         try tables.append(gpa, .{ .name = "post", .data = &post });
     }
-    return writeFont(gpa, if (font.outlines == .cff) tag("OTTO") else 0x00010000, tables.items);
+    const sfnt = try writeFont(gpa, if (font.outlines == .cff) tag("OTTO") else 0x00010000, tables.items);
+    if (opts.flavor == .sfnt) return sfnt;
+    defer gpa.free(sfnt);
+    return if (opts.flavor == .woff2) woff.woff2(gpa, sfnt) else woff.woff1(gpa, sfnt);
 }
 
 /// The outlines of `all`, which grows by the components of composites, and
-/// their offsets; answers whether the offsets are long.
-fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, glyf: *std.ArrayList(u8), loca_out: *[]u8) SubsetError!bool {
+/// their offsets; answers whether the offsets are long. For WOFF 2.0 they are
+/// also long when the `glyf` a decoder rebuilds could pass what short ones
+/// address.
+fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, woff2: bool, glyf: *std.ArrayList(u8), loca_out: *[]u8) SubsetError!bool {
     // components may have components: the list grows while it is read
     var i: usize = 0;
     var raw_len: usize = 0;
@@ -449,7 +474,7 @@ fn glyfSubset(gpa: Allocator, font: *const Font, all: *GlyphSet, hinting: bool, 
         if (glyf.items.len % 2 != 0) try glyf.append(gpa, 0);
         end.* = std.math.cast(u32, glyf.items.len) orelse return error.Malformed;
     }
-    const long_loca = glyf.items.len > 2 * 0xffff;
+    const long_loca = glyf.items.len > 2 * 0xffff or (woff2 and try woff.glyfBound(glyf.items, ends) > 2 * 0xffff);
     const loca = try gpa.alloc(u8, ends.len * @as(usize, if (long_loca) 4 else 2));
     for (ends, 0..) |end, n| {
         if (long_loca) put(u32, loca, n * 4, end) else put(u16, loca, n * 2, @intCast(end / 2));
@@ -907,6 +932,7 @@ const fixture = @embedFile("testdata/fixture.ttf");
 test {
     _ = @import("fuzz_test.zig");
     _ = @import("cff.zig");
+    _ = @import("woff_test.zig");
 }
 
 fn tableOf(data: []const u8, name: *const [4]u8) ![]const u8 {
