@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-10 · mutation 2026-12-06 (212/248, 36 eq) · src 603be50b30e64edc
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `doubleratchet-session` at `.scale` 2 = 100,000 runs, `doubleratchet-state` (state codec) 10,000 runs at `.scale` 2 on 2026-11-17, DOUBLERATCHET_FUZZ) · ct 2026-09-09 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `doubleratchet-session` at `.scale` 2 = 100,000 runs, `doubleratchet-state` (state codec) 10,000 runs at `.scale` 2 on 2026-11-17, DOUBLERATCHET_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a reused peer ratchet key corrupting the `evict_oldest` order and a receive-counter overflow fixed; 2 LOW noted)
 
 **Performance:** not measured
 
@@ -267,9 +267,21 @@ design, zeroed by `deinit`); a caller's own frames and the heap; registers and t
 - Interop of the version-2 state encoding with vodozemac's pickles or any OMEMO library's storage (own layout, as version 1).
 - Header encryption also for the new suites (neither Olm nor OMEMO uses it).
 
+**No-panic sweep 2026-12-22.** Read: `Header.toBytes` / `fromBytes`, `Message.deinit`, `Session.initAlice` /
+`initBob` / `initSenderFromChain` / `initReceiverFromChain` / `deinit` / `encrypt` / `decrypt` (both receive models)
+/ `encodedLength` / `toBytes` / `fromBytes`. Fixed: (1, HIGH) with `evict_oldest`, a peer that returned to an
+earlier ratchet key made the same `(key, n)` pairs be skipped twice, so `skip_order` outgrew the table and `toBytes`
+wrote past `encodedLength()` (an assert in safe builds, out of bounds in ReleaseFast); (2, LOW) a `.spec` message
+numbered 2^32 - 1 overflowed `nr`. Each has a `sweep:` test that fails without the fix. Work per message is bounded
+(at most `max_skip` keys on each of two chains, or `max_gap`), and `encrypt` and `decrypt` change the state only on
+success. The remaining `assert`s in `toBytes` and the `catch unreachable` around AES-CBC and padding are internal
+invariants. Nonces are a function of the message key, so a rewound or copied state repeats them: README *A restored
+state must not rewind the sending chain*.
+
 ## Backlog / deferred
 
-None.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a caller-made copy of a `State` seals under the same message keys and nonces** — nothing can detect it; the README states what a restored or copied state must not do.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `initAlice` with a low-order key returns without wiping its freshly drawn key pair outside the stack burn** — the key is never used.
 
 ## Roadmap
 

@@ -112,6 +112,13 @@ defer allocator.free(pt);                          // pt == "hello"
   try doubleratchet.State.fromBytes(allocator, bytes, &restored);
   defer restored.deinit(allocator);
   ```
+- **A restored state must not rewind the sending chain.** `toBytes` is a
+  snapshot: a state restored from an older one (or a second copy of a live
+  state) derives the same message key and nonce again, and two plaintexts
+  under one key and nonce are exposed. After every `encrypt`, store the new
+  state durably BEFORE the ciphertext leaves; keep exactly one live copy of a
+  session; after restoring a backup whose age you do not know, do not send on
+  it — establish a new session.
 - **Not provided**: header encryption (HE) and interop of the persisted
   state with other implementations (it is this module's own layout, not
   libsignal's `SessionStructure`; a non-goal). See [SPEC.md](SPEC.md). Under PQXDH, seed the

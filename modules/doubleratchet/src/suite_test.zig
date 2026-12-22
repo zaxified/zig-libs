@@ -1480,3 +1480,49 @@ test "cbc-hmac: the intermediate decrypted buffer is wiped before it is freed" {
     try testing.expect(fc.copies.items.len > 0);
     for (fc.copies.items) |c| try testing.expect(std.mem.indexOf(u8, c, marker) == null);
 }
+
+// The peer picks its own ratchet keys, so nothing stops it from coming back to
+// one it used before. The same (key, n) pairs are then skipped a second time.
+test "sweep: evict_oldest keeps its order list in step when the peer reuses a ratchet key" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(Fifo, io);
+    defer p.deinit();
+    const X = std.crypto.dh.X25519;
+    const a = X.KeyPair.generateDeterministic(@splat(0x11));
+    const b = X.KeyPair.generateDeterministic(@splat(0x22));
+
+    for ([_]struct { key: X.KeyPair, n: u32 }{
+        .{ .key = a, .n = 3 },
+        .{ .key = b, .n = 0 },
+        .{ .key = a, .n = 3 },
+    }) |step| {
+        // The peer's sending chain, derived the way the receiver will derive it.
+        const dh = try X.scalarmult(step.key.secret_key, p.bob.dhs.public_key);
+        const prk = Hkdf.extract(&p.bob.rk, &dh);
+        var okm: [64]u8 = undefined;
+        Hkdf.expand(&okm, fifo_like.kdf_rk_info, prk);
+        var peer: Fifo = undefined;
+        Fifo.initSenderFromChain(okm[0..32], okm[32..64], p.bob.ad, &step.key, &peer);
+        defer peer.deinit(testing.allocator);
+        peer.pn = p.bob.nr;
+        // Message number `step.n` of that chain: the earlier ones stay behind.
+        for (0..step.n) |_| {
+            const lost = try peer.encrypt(testing.allocator, "lost");
+            lost.deinit(testing.allocator);
+        }
+        const m = try peer.encrypt(testing.allocator, "again");
+        defer m.deinit(testing.allocator);
+        try testing.expect(opens(&p.bob, m, io));
+        try testing.expectEqual(p.bob.mkskipped.count(), p.bob.skip_order.items.len);
+    }
+    try testing.expectEqual(@as(usize, 3), p.bob.mkskipped.count());
+
+    // The encoding sizes itself from the table and writes from the list.
+    const bytes = try snapshot(&p.bob);
+    defer freeSecret(bytes);
+    var back: Fifo = undefined;
+    try Fifo.fromBytes(testing.allocator, bytes, &back);
+    back.deinit(testing.allocator);
+}
