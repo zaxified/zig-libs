@@ -191,7 +191,7 @@ fn ratchetBaseBody(
 ) Error!void {
     if (leaf_index >= n_leaves) return error.NodeIndexOutOfRange;
     var leaf_secret: [S.Nh]u8 = undefined;
-    try nodeSecretBody(S, encryption_secret, n_leaves, leaf_index * 2, &leaf_secret);
+    try nodeSecretBody(S, encryption_secret, n_leaves, leaf_index *| 2, &leaf_secret);
     try crypto.ExpandWithLabel(S, &leaf_secret, kind.label(), "", out);
 }
 
@@ -880,4 +880,13 @@ test "mutation 2026-11-25: EpochTree.init does not depend on the allocator's fil
     const w = try t.ratchet(2, .application);
     const want = try tBase(TestSuite, es, 3, 2, .application);
     try testing.expectEqualSlices(u8, &want, &w.ratchet.secret);
+}
+
+test "no-panic sweep: a leaf index whose node index does not fit usize is NodeIndexOutOfRange" {
+    const es = @as([TestSuite.Nh]u8, @splat(0x4c));
+    const max = std.math.maxInt(usize);
+    var out: [TestSuite.Nh]u8 = undefined;
+    for ([_]usize{ 1 << 63, (1 << 63) + 1, max - 1 }) |leaf| {
+        try testing.expectError(error.NodeIndexOutOfRange, ratchetBaseSecret(TestSuite, &es, max, leaf, .application, &out));
+    }
 }

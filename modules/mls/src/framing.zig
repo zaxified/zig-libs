@@ -511,7 +511,8 @@ pub const PublicMessage = struct {
     pub fn encodedLen(self: PublicMessage) usize {
         return self.content.encodedLen() +
             self.auth.encodedLenFor(self.content.contentType()) +
-            (if (self.membership_tag) |t| varintLen(t.len) + t.len else 0);
+            // `encode` writes the tag for a `member` sender and nobody else.
+            (if (self.content.sender == .member) (if (self.membership_tag) |t| varintLen(t.len) + t.len else 0) else 0);
     }
 
     pub fn encode(self: PublicMessage, w: *codec.Writer) Error!void {
@@ -1002,7 +1003,12 @@ fn protectPrivateBody(comptime S: type, allocator: std.mem.Allocator, params: Pr
     };
 
     // §6.3.1's PrivateMessageContent: body || auth || zero padding.
-    const pt_len = params.content.body.encodedLen() + auth.encodedLenFor(ct) + params.padding_len;
+    // The ciphertext is an `opaque<V>`, so its length — padding, a caller's
+    // number, included — has to fit the varint.
+    const tag_len = S.Aead.tag_length;
+    const pt_len = std.math.add(usize, params.content.body.encodedLen() + auth.encodedLenFor(ct), params.padding_len) catch
+        return error.VectorTooLong;
+    if (pt_len > codec.varint.max_value - tag_len) return error.VectorTooLong;
     const pt = try allocator.alloc(u8, pt_len);
     defer allocator.free(pt);
     @memset(pt, 0);
@@ -1013,7 +1019,6 @@ fn protectPrivateBody(comptime S: type, allocator: std.mem.Allocator, params: Pr
         std.debug.assert(w.finish().len + params.padding_len == pt_len);
     }
 
-    const tag_len = S.Aead.tag_length;
     const ciphertext = try allocator.alloc(u8, pt_len + tag_len);
     defer allocator.free(ciphertext);
 
@@ -1824,4 +1829,37 @@ test "the MLSMessage fuzz harness reaches all five sub-decoders (reachability)" 
     const bytes = try msg.encodeAlloc(a);
     defer a.free(bytes);
     try testing.expectEqual(WireFormat.mls_group_info, try fuzzDecodeOnce(a, bytes));
+}
+
+test "no-panic sweep: a membership_tag on a non-member's PublicMessage is not counted, and an impossible padding is refused" {
+    const gpa = testing.allocator;
+    var pm: PublicMessage = .{
+        .content = .{ .group_id = "g", .epoch = 1, .sender = .new_member_proposal, .body = .{ .proposal = .{ .remove = 2 } } },
+        .auth = .{ .signature = &@as([64]u8, @splat(1)) },
+    };
+    const without = try pm.encodeAlloc(gpa);
+    defer gpa.free(without);
+    pm.membership_tag = &@as([32]u8, @splat(2));
+    try testing.expectEqual(without.len, pm.encodedLen());
+    const with = try pm.encodeAlloc(gpa);
+    defer gpa.free(with);
+    try testing.expectEqualSlices(u8, without, with);
+
+    const gc = try testGroupContext(gpa);
+    defer gpa.free(gc);
+    const kp = try TestSuite.Sig.KeyPair.generateDeterministic(@splat(3));
+    const kn: secrettree.KeyNonce(TestSuite) = .{ .key = @splat(4), .nonce = @splat(5) };
+    const sds: [TestSuite.Nh]u8 = @splat(6);
+    for ([_]usize{ std.math.maxInt(usize), codec.varint.max_value }) |padding| {
+        try testing.expectError(error.VectorTooLong, protectPrivate(TestSuite, gpa, .{
+            .signature_key_pair = &kp,
+            .group_context = gc,
+            .content = .{ .group_id = "group", .epoch = 7, .sender = .{ .member = 1 }, .body = .{ .application = "x" } },
+            .key_nonce = &kn,
+            .generation = 0,
+            .reuse_guard = @splat(0),
+            .sender_data_secret = &sds,
+            .padding_len = padding,
+        }));
+    }
 }

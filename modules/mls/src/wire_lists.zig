@@ -118,7 +118,9 @@ pub fn encodeVarVecAny(comptime T: type, w: *codec.Writer, items: []const T) !vo
 /// calling `T.decode` until the vector's aliased byte range is exhausted —
 /// works for both allocator-free element decoders (`fn (*codec.Reader)
 /// codec.Error!T`) and allocator-owning ones (`fn (std.mem.Allocator,
-/// *codec.Reader) !T`), selected by `comptime needs_allocator`.
+/// *codec.Reader) !T`), selected by `comptime needs_allocator`. An
+/// allocator-owning element type has `deinit(allocator)`: on an error every
+/// element already decoded is released with it.
 pub fn decodeVarVec(
     comptime T: type,
     comptime needs_allocator: bool,
@@ -129,10 +131,42 @@ pub fn decodeVarVec(
     const bytes = try r.readVector();
     var sub = codec.Reader.init(bytes);
     var list: std.ArrayList(T) = .empty;
-    errdefer list.deinit(allocator);
+    errdefer {
+        if (needs_allocator) for (list.items) |it| it.deinit(allocator);
+        list.deinit(allocator);
+    }
     while (!sub.atEnd()) {
-        const item = if (needs_allocator) try decodeItem(allocator, &sub) else try decodeItem(&sub);
-        try list.append(allocator, item);
+        // Room first, so a decoded element always has an owner.
+        try list.ensureUnusedCapacity(allocator, 1);
+        list.appendAssumeCapacity(if (needs_allocator) try decodeItem(allocator, &sub) else try decodeItem(&sub));
     }
     return try list.toOwnedSlice(allocator);
+}
+
+// ── tests ─────────────────────────────────────────────────────────────
+
+test "decodeVarVec: elements already decoded are released when a later one is malformed or memory runs out" {
+    const testing = std.testing;
+    const Item = struct {
+        list: []u16,
+        fn decode(a: std.mem.Allocator, r: *codec.Reader) anyerror!@This() {
+            return .{ .list = try decodeU16Vec(a, r) };
+        }
+        pub fn deinit(self: @This(), a: std.mem.Allocator) void {
+            a.free(self.list);
+        }
+        fn whole(a: std.mem.Allocator) !void {
+            var r = codec.Reader.init(&.{ 6, 2, 0, 1, 2, 0, 2 });
+            const items = try decodeVarVec(@This(), true, a, &r, @This().decode);
+            defer a.free(items);
+            defer for (items) |it| it.deinit(a);
+            try testing.expectEqual(@as(usize, 2), items.len);
+            try testing.expectEqual(@as(u16, 2), items[1].list[0]);
+        }
+    };
+    // Two good items, then one of odd length. The testing allocator reports
+    // what is not freed.
+    var r = codec.Reader.init(&.{ 8, 2, 0, 1, 2, 0, 2, 1, 9 });
+    try testing.expectError(error.Malformed, decodeVarVec(Item, true, testing.allocator, &r, Item.decode));
+    try testing.checkAllAllocationFailures(testing.allocator, Item.whole, .{});
 }

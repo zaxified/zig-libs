@@ -117,7 +117,8 @@ const secrettree = @import("secrettree.zig");
 
 pub const Error = error{
     /// `FramedContent.epoch` did not equal the group's current epoch
-    /// (§12.4.2's first bullet).
+    /// (§12.4.2's first bullet) — or, creating or processing a Commit, the
+    /// group is at epoch 2^64 - 1, which no Commit can leave.
     WrongEpoch,
     /// The message was not a Commit (or, for a proposal, not a Proposal).
     WrongContentType,
@@ -394,8 +395,33 @@ const default_extension_types = [_]u16{ 1, 2, 3, 4, 5 };
 const default_proposal_types = [_]u16{ 1, 2, 3, 4, 5, 6, 7 };
 const extension_required_capabilities: u16 = 3;
 
-fn supportsType(listed: []const u16, defaults: []const u16, t: u16) bool {
-    return std.mem.findScalar(u16, defaults, t) != null or std.mem.findScalar(u16, listed, t) != null;
+/// Above this many comparisons `allSupported` builds a set instead. Both list
+/// lengths are the sender's, so the product must not be the cost.
+const small_type_product: usize = 4096;
+
+fn typeOf(comptime T: type, item: T) u16 {
+    return if (T == tree.Extension) item.extension_type else std.mem.readInt(u16, &item, .big);
+}
+
+/// True when the type of every item — an `Extension`, or a type as its two
+/// wire bytes — is in `listed` or `defaults`.
+fn allSupported(comptime T: type, items: []const T, listed: []const u16, defaults: []const u16) bool {
+    if (items.len *| listed.len > small_type_product) return allSupportedLarge(T, items, listed, defaults);
+    for (items) |it| {
+        const t = typeOf(T, it);
+        if (std.mem.findScalar(u16, defaults, t) == null and std.mem.findScalar(u16, listed, t) == null) return false;
+    }
+    return true;
+}
+
+/// `noinline`: the 8 KiB set must not widen the frame of a caller that goes on
+/// to handle secrets.
+noinline fn allSupportedLarge(comptime T: type, items: []const T, listed: []const u16, defaults: []const u16) bool {
+    var known: std.StaticBitSet(1 << 16) = .empty;
+    for (listed) |t| known.set(t);
+    for (defaults) |t| known.set(t);
+    for (items) |it| if (!known.isSet(typeOf(T, it))) return false;
+    return true;
 }
 
 /// RFC 9420 §11.1's `RequiredCapabilities`, as the three raw `u16` vectors.
@@ -421,18 +447,14 @@ const RequiredCapabilities = struct {
     }
 
     fn supportedBy(self: RequiredCapabilities, caps: tree.Capabilities) bool {
-        return allSupported(self.extension_types, caps.extensions, &default_extension_types) and
-            allSupported(self.proposal_types, caps.proposals, &default_proposal_types) and
-            allSupported(self.credential_types, caps.credentials, &.{});
+        return allSupported([2]u8, pairs(self.extension_types), caps.extensions, &default_extension_types) and
+            allSupported([2]u8, pairs(self.proposal_types), caps.proposals, &default_proposal_types) and
+            allSupported([2]u8, pairs(self.credential_types), caps.credentials, &.{});
     }
 
-    fn allSupported(required: []const u8, listed: []const u16, defaults: []const u16) bool {
-        var i: usize = 0;
-        while (i < required.len) : (i += 2) {
-            const t = std.mem.readInt(u16, required[i..][0..2], .big);
-            if (!supportsType(listed, defaults, t)) return false;
-        }
-        return true;
+    /// `find` refused an odd length.
+    fn pairs(bytes: []const u8) []const [2]u8 {
+        return std.mem.bytesAsSlice([2]u8, bytes);
     }
 };
 
@@ -1454,7 +1476,7 @@ pub fn Group(comptime S: type) type {
             // this one has no epoch transition to hang it on, and skipping it
             // here left the single largest untrusted input in the module
             // unchecked for it — see `checkTreeKeyUniqueness`.
-            if (params.policy.check_key_uniqueness) try checkTreeKeyUniqueness(&rt);
+            if (params.policy.check_key_uniqueness) try checkTreeKeyUniqueness(gpa, &rt);
 
             // ── §8: the epoch, entered at joiner_secret.
             const gc_bytes = group_info.raw.?.group_context;
@@ -1870,6 +1892,8 @@ pub fn Group(comptime S: type) type {
 
             // Bullet 1: the epoch must match.
             if (ac.content.epoch != self.epoch) return error.WrongEpoch;
+            // The epoch a group was joined at is the inviter's number.
+            const next_epoch = std.math.add(u64, self.epoch, 1) catch return error.WrongEpoch;
             if (ac.content.contentType() != .commit) return error.WrongContentType;
 
             // The body is read BEFORE the signature check rather than after,
@@ -2027,6 +2051,9 @@ pub fn Group(comptime S: type) type {
                 // No public key in the UpdatePath may already appear in the
                 // tree (a committer replaying another node's key would make
                 // the path secrets decryptable by its owner).
+                // Bounded first: the count is the sender's, and the exact
+                // comparison with the filtered direct path comes later.
+                if (path.nodes.len > treemath.max_path_len) return error.Malformed;
                 try rejectReusedPathKeys(&w.ratchet_tree, path);
                 // Nor may one be low-order: every later path Commit whose
                 // resolution reaches it would fail to encrypt.
@@ -2042,7 +2069,7 @@ pub fn Group(comptime S: type) type {
                 const provisional: keyschedule.GroupContext = .{
                     .cipher_suite = S.id,
                     .group_id = w.group_id,
-                    .epoch = w.epoch + 1,
+                    .epoch = next_epoch,
                     .tree_hash = &merged_tree_hash,
                     .confirmed_transcript_hash = w.confirmed_transcript_hash[0..w.confirmed_len],
                     .extensions = new_extensions,
@@ -2083,7 +2110,7 @@ pub fn Group(comptime S: type) type {
             const new_gc: keyschedule.GroupContext = .{
                 .cipher_suite = S.id,
                 .group_id = w.group_id,
-                .epoch = w.epoch + 1,
+                .epoch = next_epoch,
                 .tree_hash = &new_tree_hash,
                 .confirmed_transcript_hash = &hashes.confirmed,
                 .extensions = new_extensions,
@@ -2127,7 +2154,7 @@ pub fn Group(comptime S: type) type {
             try checkTreeCapabilities(w.policy, &w.ratchet_tree, new_extensions);
 
             // Bullet 13: adopt.
-            w.epoch += 1;
+            w.epoch = next_epoch;
             w.tree_hash = new_tree_hash;
             w.confirmed_transcript_hash = hashes.confirmed;
             // ⭐ The LENGTH travels with the hash. `commitInner` maintains
@@ -2499,6 +2526,8 @@ pub fn Group(comptime S: type) type {
             const arena = msgs.allocator();
             const external = mode == .external;
             if (self.reinit != null) return error.GroupReinitialized;
+            // A joiner's epoch is the number its GroupInfo carried.
+            const next_epoch = std.math.add(u64, self.epoch, 1) catch return error.WrongEpoch;
 
             const old_gc = try self.groupContextAlloc(gpa);
             defer gpa.free(old_gc);
@@ -2649,7 +2678,7 @@ pub fn Group(comptime S: type) type {
                 const provisional: keyschedule.GroupContext = .{
                     .cipher_suite = S.id,
                     .group_id = w.group_id,
-                    .epoch = w.epoch + 1,
+                    .epoch = next_epoch,
                     .tree_hash = &merged_tree_hash,
                     .confirmed_transcript_hash = w.confirmed_transcript_hash[0..w.confirmed_len],
                     .extensions = applied.extensions,
@@ -2709,7 +2738,7 @@ pub fn Group(comptime S: type) type {
             const new_gc: keyschedule.GroupContext = .{
                 .cipher_suite = S.id,
                 .group_id = w.group_id,
-                .epoch = w.epoch + 1,
+                .epoch = next_epoch,
                 .tree_hash = &new_tree_hash,
                 .confirmed_transcript_hash = &confirmed,
                 .extensions = applied.extensions,
@@ -2809,7 +2838,10 @@ pub fn Group(comptime S: type) type {
                 .signer = w.my_leaf_index,
                 .signature = &.{},
             };
-            const gi_sig = try gi.sign(S, gpa, params.signature_key_pair);
+            // §12.4.3: the signer is a leaf of the tree THIS GroupInfo
+            // describes, so after a §7.5 signature-key change it is the new
+            // key that verifies.
+            const gi_sig = try gi.sign(S, gpa, leaf_signer);
             const gi_sig_bytes = S.encodeSignature(gi_sig);
             gi.signature = gi_sig_bytes.slice();
             const gi_msg: framing.MLSMessage = .{ .group_info = gi };
@@ -2842,7 +2874,7 @@ pub fn Group(comptime S: type) type {
                     slot.* = .{ .node = n.node, .path_secret = try arena.dupe(u8, &n.path_secret) };
                 }
             }
-            w.epoch += 1;
+            w.epoch = next_epoch;
             w.tree_hash = new_tree_hash;
             w.confirmed_transcript_hash = confirmed;
             w.confirmed_len = S.Hash.digest_length;
@@ -3671,18 +3703,14 @@ pub fn Group(comptime S: type) type {
                     errdefer gpa.free(enc);
                     var w = codec.Writer.init(enc);
                     try id.encode(&w);
-                    // The `errdefer` above frees `enc` on this return; an
-                    // explicit free here as well was a double free, reached
-                    // by any Commit — sent or RECEIVED — naming one PSK twice
-                    // (found by the 2026-10-06 mutation run).
-                    for (psk_ids.items) |seen| {
-                        if (std.mem.eql(u8, seen, enc)) return error.InvalidProposalList;
-                    }
+                    // Compared below, over the sorted list: a Commit can
+                    // name 2^16 PSKs.
                     try psk_ids.append(gpa, enc);
                 },
                 .add => |kp| try add_keys.append(gpa, kp.leaf_node.signature_key),
             };
 
+            if (hasDuplicate(psk_ids.items)) return error.InvalidProposalList;
             // "multiple Update and/or Remove proposals that apply to the
             // same leaf" — `appendUnique` reports the collision.
             if (n_gce > 1) return error.InvalidProposalList;
@@ -3990,10 +4018,8 @@ pub fn Group(comptime S: type) type {
         fn checkLeafPolicy(policy: Policy, leaf: tree.LeafNode) !void {
             if (isUnusableHpkeKey(S, leaf.encryption_key)) return error.LeafNodeInvalid;
             if (policy.check_leaf_extensions_supported) {
-                for (leaf.extensions) |ext| {
-                    if (!supportsType(leaf.capabilities.extensions, &default_extension_types, ext.extension_type))
-                        return error.LeafNodeInvalid;
-                }
+                if (!allSupported(tree.Extension, leaf.extensions, leaf.capabilities.extensions, &default_extension_types))
+                    return error.LeafNodeInvalid;
             }
             if (policy.credential_validator) |cv| {
                 if (!cv.validate(cv.context, leaf.credential, leaf.signature_key)) return error.CredentialRejected;
@@ -4006,7 +4032,7 @@ pub fn Group(comptime S: type) type {
         /// not of any one leaf, and no earlier point can see it.
         fn checkKeyUniqueness(self: *const Self) !void {
             if (!self.policy.check_key_uniqueness) return;
-            return checkTreeKeyUniqueness(&self.ratchet_tree);
+            return checkTreeKeyUniqueness(self.gpa, &self.ratchet_tree);
         }
 
         /// The same rules over a tree that is not yet installed in a group —
@@ -4022,31 +4048,32 @@ pub fn Group(comptime S: type) type {
         /// `key_package`-sourced LeafNode at two indices — §7.2 binds neither
         /// `group_id` nor `leaf_index` for that source, so both copies verify
         /// — and the joiner would report two members with one identity.
-        fn checkTreeKeyUniqueness(t: *const tree.RatchetTree) !void {
-            const nodes = t.nodes;
-            for (nodes, 0..) |maybe_a, i| {
-                const a = maybe_a orelse continue;
-                const a_enc = switch (a) {
+        ///
+        /// By sorting: comparing every pair is quadratic in a tree somebody
+        /// else sized.
+        fn checkTreeKeyUniqueness(gpa: std.mem.Allocator, t: *const tree.RatchetTree) !void {
+            const buf = try gpa.alloc([]const u8, t.nodes.len);
+            defer gpa.free(buf);
+            var n: usize = 0;
+            for (t.nodes) |maybe| {
+                const node = maybe orelse continue;
+                buf[n] = switch (node) {
                     .leaf => |l| l.encryption_key,
                     .parent => |p| p.encryption_key,
                 };
-                for (nodes[i + 1 ..]) |maybe_b| {
-                    const b = maybe_b orelse continue;
-                    const b_enc = switch (b) {
-                        .leaf => |l| l.encryption_key,
-                        .parent => |p| p.encryption_key,
-                    };
-                    if (std.mem.eql(u8, a_enc, b_enc)) return error.DuplicateKeyInTree;
-                    switch (a) {
-                        .leaf => |la| switch (b) {
-                            .leaf => |lb| if (std.mem.eql(u8, la.signature_key, lb.signature_key))
-                                return error.DuplicateKeyInTree,
-                            .parent => {},
-                        },
-                        .parent => {},
-                    }
-                }
+                n += 1;
             }
+            if (hasDuplicate(buf[0..n])) return error.DuplicateKeyInTree;
+            n = 0;
+            for (t.nodes) |maybe| {
+                const node = maybe orelse continue;
+                buf[n] = switch (node) {
+                    .leaf => |l| l.signature_key,
+                    .parent => continue,
+                };
+                n += 1;
+            }
+            if (hasDuplicate(buf[0..n])) return error.DuplicateKeyInTree;
         }
 
         // ── private-state bookkeeping ─────────────────────────────────────
@@ -4334,6 +4361,19 @@ fn rejectLowOrderPathKeys(comptime S: type, path: treekem.UpdatePath) error{ Lea
     }
 }
 
+/// True when two of `items` are equal byte strings. Sorts `items`.
+fn hasDuplicate(items: [][]const u8) bool {
+    std.mem.sort([]const u8, items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    for (items, 0..) |a, i| {
+        if (i > 0 and std.mem.eql(u8, items[i - 1], a)) return true;
+    }
+    return false;
+}
+
 /// The lowest node that is an ancestor of both leaves — §12.4.3.1's "the
 /// lowest node contained in the direct paths of both the committer and the
 /// new member", which is where a `GroupSecrets.path_secret` belongs.
@@ -4341,8 +4381,8 @@ fn commonAncestor(t: *const tree.RatchetTree, a: usize, b: usize) !usize {
     const n = t.nLeaves();
     var buf_a: [treemath.max_path_len]usize = undefined;
     var buf_b: [treemath.max_path_len]usize = undefined;
-    const pa = try treemath.direct_path(a * 2, n, &buf_a);
-    const pb = try treemath.direct_path(b * 2, n, &buf_b);
+    const pa = treemath.direct_path(a *| 2, n, &buf_a) catch return error.Malformed;
+    const pb = treemath.direct_path(b *| 2, n, &buf_b) catch return error.Malformed;
     for (pa) |x| {
         for (pb) |y| if (x == y) return x;
     }
@@ -4383,7 +4423,7 @@ fn derivePathSecretsUp(
     out: *std.ArrayList(treekem.PathSecretEntry),
 ) !void {
     var buf: [treemath.max_path_len]usize = undefined;
-    const dp = try treemath.direct_path(leaf * 2, t.nLeaves(), &buf);
+    const dp = treemath.direct_path(leaf *| 2, t.nLeaves(), &buf) catch return error.Malformed;
     var secret: [S.Nh]u8 = undefined;
     @memcpy(&secret, path_secret);
     var seen_start = false;
@@ -10315,5 +10355,187 @@ test "mutation 2026-12-15: a receiver whose private key is not its leaf's is ref
         defer c2.deinit(gpa);
         c.my_encryption_priv[0] ^= 1;
         try testing.expectError(error.WrongKeyLength, c.processCommit(.{ .commit_msg = c2.commit }));
+    }
+}
+
+test "no-panic sweep: a group at the last epoch refuses to commit, to process and to be joined externally" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const alice = try TestClient.init(aa, "alice", 1);
+    const bob = try TestClient.init(aa, "bob", 2);
+    const carol = try TestClient.init(aa, "carol", 3);
+    const last = std.math.maxInt(u64);
+
+    // Whoever builds a group picks its epoch: the Welcome and the GroupInfo
+    // below are properly signed and say 2^64 - 1.
+    var a = try tCreate(gpa, .{ .io = io, .group_id = "last", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv });
+    defer a.deinit();
+    a.epoch = last - 1;
+    const c1 = try a.createCommit(gpa, .{
+        .io = io,
+        .signature_key_pair = &alice.sig,
+        .proposals = &.{.{ .by_value = .{ .add = bob.kp } }},
+        .include_external_pub = true,
+    });
+    defer c1.deinit(gpa);
+    var b = try bob.join(gpa, c1.welcome.?, &.{});
+    defer b.deinit();
+    try testing.expectEqual(@as(u64, last), b.epoch);
+
+    try testing.expectError(error.WrongEpoch, b.createCommit(gpa, .{ .io = io, .signature_key_pair = &bob.sig }));
+    try testing.expectError(error.WrongEpoch, tExternalJoin(gpa, gpa, .{
+        .io = io,
+        .group_info_msg = c1.group_info,
+        .key_package_msg = carol.kp_msg,
+        .signature_key_pair = &carol.sig,
+    }));
+    // The epoch itself still works.
+    const m = try a.protectApplication(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .data = "bye" });
+    defer gpa.free(m);
+    const got = try b.unprotectApplication(gpa, m);
+    defer got.deinit(gpa);
+    try testing.expectEqualSlices(u8, "bye", got.data);
+
+    // A Commit every check of which passes, at the last epoch.
+    a.epoch = last - 1;
+    const c2 = try a.createCommit(gpa, .{ .io = io, .signature_key_pair = &alice.sig });
+    defer c2.deinit(gpa);
+    const reframed = try reframeMemberMessage(gpa, aa, c2.commit, alice.sig, &b, .{ .epoch = last });
+    defer gpa.free(reframed);
+    try testing.expectError(error.WrongEpoch, b.processCommit(.{ .commit_msg = reframed }));
+    try testing.expectEqual(@as(u64, last), b.epoch);
+}
+
+test "no-panic sweep: an external join against a tree of zero nodes, or one ending in a blank, is refused" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const alice = try TestClient.init(aa, "alice", 1);
+    const carol = try TestClient.init(aa, "carol", 3);
+    var a = try tCreate(gpa, .{ .io = io, .group_id = "empty", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv });
+    defer a.deinit();
+    const c = try a.createCommit(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .include_external_pub = true, .include_ratchet_tree = false });
+    defer c.deinit(gpa);
+    const good = try a.ratchet_tree.encode(aa);
+    // Its one node, then a blank: the vector's length and one more octet.
+    var r = codec.Reader.init(good);
+    const body = try r.readVector();
+    const longer = try aa.alloc(u8, body.len + 1 + 4);
+    var w = codec.Writer.init(longer);
+    try w.writeVectorConcat(&.{ body, &.{0} });
+    for ([_][]const u8{ &.{0}, w.finish() }) |bad| {
+        try testing.expectError(error.Malformed, tExternalJoin(gpa, gpa, .{
+            .io = io,
+            .group_info_msg = c.group_info,
+            .key_package_msg = carol.kp_msg,
+            .signature_key_pair = &carol.sig,
+            .ratchet_tree = bad,
+        }));
+    }
+    var j = try tExternalJoin(gpa, gpa, .{
+        .io = io,
+        .group_info_msg = c.group_info,
+        .key_package_msg = carol.kp_msg,
+        .signature_key_pair = &carol.sig,
+        .ratchet_tree = good,
+    });
+    defer j.group.deinit();
+    defer j.messages.deinit(gpa);
+    try a.processCommit(.{ .commit_msg = j.messages.commit });
+    try expectSameEpoch(&a, &j.group);
+}
+
+test "§12.4.3: a Commit that changes the committer's signature key AND adds a member signs the GroupInfo with the new key" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const alice = try TestClient.init(aa, "alice", 1);
+    const bob = try TestClient.init(aa, "bob", 2);
+    var a = try tCreate(gpa, .{ .io = io, .group_id = "rotate", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv });
+    defer a.deinit();
+    const new_sig = try TestSuite.Sig.KeyPair.generateDeterministic(@splat(0x77));
+    const c = try a.createCommit(gpa, .{
+        .io = io,
+        .signature_key_pair = &alice.sig,
+        .proposals = &.{.{ .by_value = .{ .add = bob.kp } }},
+        .leaf_content = .{ .signature_key_pair = &new_sig },
+    });
+    defer c.deinit(gpa);
+    var b = try bob.join(gpa, c.welcome.?, &.{});
+    defer b.deinit();
+    try expectSameEpoch(&a, &b);
+}
+
+test "no-panic sweep: capability lists too long to compare pairwise get the same answers, and duplicates need not be neighbours" {
+    const gpa = testing.allocator;
+    const n = 3000;
+    const listed = try gpa.alloc(u16, n);
+    defer gpa.free(listed);
+    const items = try gpa.alloc([2]u8, n);
+    defer gpa.free(items);
+    for (listed, items, 0..) |*l, *it, i| {
+        l.* = @intCast(1000 + i);
+        std.mem.writeInt(u16, it, @intCast(1000 + (n - 1 - i)), .big);
+    }
+    try testing.expect(allSupported([2]u8, items, listed, &.{}));
+    std.mem.writeInt(u16, &items[n - 1], 5, .big);
+    try testing.expect(!allSupported([2]u8, items, listed, &.{}));
+    try testing.expect(!allSupported([2]u8, items, listed, &.{4}));
+    try testing.expect(allSupported([2]u8, items, listed, &.{5}));
+    // Few enough to compare one by one.
+    try testing.expect(allSupported([2]u8, items[0..1], listed[n - 1 ..], &.{}));
+    try testing.expect(!allSupported([2]u8, items[0..2], listed[n - 1 ..], &.{}));
+
+    var abab = [_][]const u8{ "b", "a", "c", "b" };
+    try testing.expect(hasDuplicate(&abab));
+    var abc = [_][]const u8{ "b", "a", "c", "ab", "" };
+    try testing.expect(!hasDuplicate(&abc));
+    try testing.expect(!hasDuplicate(&.{}));
+}
+
+test "§7.3: an imported tree with one signature key in two leaves, or one encryption key in two nodes, is refused" {
+    const gpa = testing.allocator;
+    const K = struct {
+        fn leaf(enc: []const u8, sig: []const u8) tree.Node {
+            return .{ .leaf = .{
+                .encryption_key = enc,
+                .signature_key = sig,
+                .credential = .{ .basic = "" },
+                .capabilities = .{ .versions = &.{}, .cipher_suites = &.{}, .extensions = &.{}, .proposals = &.{}, .credentials = &.{} },
+                .leaf_node_source = .update,
+                .extensions = &.{},
+                .signature = &.{},
+            } };
+        }
+        fn parent(enc: []const u8) tree.Node {
+            return .{ .parent = .{ .encryption_key = enc, .parent_hash = "", .unmerged_leaves = &.{} } };
+        }
+    };
+    const Case = struct { nodes: [3]?tree.Node, ok: bool };
+    for ([_]Case{
+        .{ .nodes = .{ K.leaf("e0", "s0"), K.parent("p"), K.leaf("e1", "s1") }, .ok = true },
+        // The two kinds of key are separate name spaces.
+        .{ .nodes = .{ K.leaf("e0", "s0"), K.parent("s1"), K.leaf("s0", "s1") }, .ok = true },
+        .{ .nodes = .{ K.leaf("e0", "s"), K.parent("p"), K.leaf("e1", "s") }, .ok = false },
+        .{ .nodes = .{ K.leaf("e", "s0"), null, K.leaf("e", "s1") }, .ok = false },
+        .{ .nodes = .{ K.leaf("e0", "s0"), K.parent("e1"), K.leaf("e1", "s1") }, .ok = false },
+    }) |c| {
+        var nodes = c.nodes;
+        const t: tree.RatchetTree = .{ .allocator = gpa, .nodes = &nodes };
+        const got = Group(TestSuite).checkTreeKeyUniqueness(gpa, &t);
+        if (c.ok) try got else try testing.expectError(error.DuplicateKeyInTree, got);
     }
 }

@@ -61,6 +61,9 @@ pub const Error = error{
     /// tree's actual path length — grow it (`max_path_len` is a safe
     /// bound for any tree this module can index at all).
     BufferTooShort,
+    /// `direct_path`/`copath`/`common_ancestor_semantic`: the start node
+    /// lies outside the tree, so it has no path to the root.
+    InvalidNodeIndex,
 };
 
 /// RFC 9420 Appendix C `log2(x)`: "The exponent of the largest power of 2
@@ -69,9 +72,7 @@ pub const Error = error{
 /// function here relies on at `x = 0`).
 fn log2(x: usize) usize {
     if (x == 0) return 0;
-    var k: usize = 0;
-    while ((x >> @intCast(k)) > 0) : (k += 1) {}
-    return k - 1;
+    return @bitSizeOf(usize) - 1 - @clz(x);
 }
 
 /// RFC 9420 Appendix C `level(x)`: leaves (even indices) are level 0;
@@ -81,19 +82,17 @@ fn log2(x: usize) usize {
 /// one" — the array encoding makes this fall out of the bit pattern
 /// directly rather than needing a recursive tree walk).
 pub fn level(x: usize) usize {
-    if (x & 1 == 0) return 0;
-    var k: usize = 0;
-    while ((x >> @intCast(k)) & 1 == 1) : (k += 1) {}
-    return k;
+    return @ctz(~x);
 }
 
 /// RFC 9420 Appendix C `node_width(n)`: the number of array slots needed
 /// to hold a tree with `n` leaves. `0` leaves is the empty tree (`0`
 /// nodes) — every other `n` needs `2*(n-1)+1` slots (`n` leaves + `n-1`
-/// internal nodes).
+/// internal nodes). Saturates for a leaf count whose width `usize` cannot
+/// hold.
 pub fn node_width(n_leaves: usize) usize {
     if (n_leaves == 0) return 0;
-    return 2 * (n_leaves - 1) + 1;
+    return 2 *| (n_leaves - 1) +| 1;
 }
 
 /// RFC 9420 Appendix C `root(n)`: the index of the root of a tree with
@@ -131,17 +130,21 @@ pub fn right(x: usize) ?usize {
 
 /// RFC 9420 Appendix C `parent(x, n)`: the parent of `x` in a tree with
 /// `n` leaves, or `null` if `x` is the root (the RFC's Python raises
-/// `Exception('root node has no parent')`).
+/// `Exception('root node has no parent')`) or lies outside the tree. The
+/// tree's index space is `0 ..= 2 * root(n)`: when `n` is not a power of two
+/// the RFC's walk passes through nodes at and beyond `node_width(n)`, so that
+/// width is not the bound.
 pub fn parent(x: usize, n_leaves: usize) ?usize {
     const r = root(n_leaves);
-    if (x == r) return null;
+    if (x == r or x > 2 * r) return null;
     const k = level(x);
     const b = (x >> @intCast(k + 1)) & 1;
     return (x | (@as(usize, 1) << @intCast(k))) ^ (b << @intCast(k + 1));
 }
 
 /// RFC 9420 Appendix C `sibling(x, n)`: the other child of `x`'s parent,
-/// or `null` if `x` is the root (no parent, hence no sibling).
+/// or `null` if `x` is the root or outside the tree (no parent, hence no
+/// sibling).
 pub fn sibling(x: usize, n_leaves: usize) ?usize {
     const p = parent(x, n_leaves) orelse return null;
     // `p` is always an internal node (the parent of something), so
@@ -155,16 +158,18 @@ pub fn sibling(x: usize, n_leaves: usize) ?usize {
 /// (EXCLUSIVE of `x` itself, INCLUSIVE of the root), ordered leaf-to-root.
 /// Empty if `x` is already the root. Writes into caller-supplied `out`
 /// (bounded — `max_path_len` is always sufficient) and returns the used
-/// prefix, `error.BufferTooShort` if `out` is too small (never a panic on
-/// an oversized/attacker-influenced tree).
+/// prefix, `error.BufferTooShort` if `out` is too small,
+/// `error.InvalidNodeIndex` if `x` is not a node of the tree (never a panic
+/// on an oversized/attacker-influenced tree).
 pub fn direct_path(x: usize, n_leaves: usize, out: []usize) Error![]usize {
     const r = root(n_leaves);
     if (x == r) return out[0..0];
     var count: usize = 0;
     var cur = x;
     while (cur != r) {
-        // `cur != r` at loop entry guarantees `parent` is non-null.
-        cur = parent(cur, n_leaves) orelse unreachable;
+        // Null here means "outside the tree" (`cur != r`). Every parent of a
+        // node inside is inside, so only `x` itself can be refused.
+        cur = parent(cur, n_leaves) orelse return error.InvalidNodeIndex;
         if (count >= out.len) return error.BufferTooShort;
         out[count] = cur;
         count += 1;
@@ -220,8 +225,10 @@ pub fn common_ancestor_direct(x: usize, y: usize) usize {
     // One is an ancestor of the other.
     const lx = level(x) + 1;
     const ly = level(y) + 1;
-    if (lx <= ly and (x >> @intCast(ly)) == (y >> @intCast(ly))) return y;
-    if (ly <= lx and (x >> @intCast(lx)) == (y >> @intCast(lx))) return x;
+    // `std.math.shr`/`shl`: a shift by the whole word is 0, not a trap.
+    const shr = std.math.shr;
+    if (lx <= ly and shr(usize, x, ly) == shr(usize, y, ly)) return y;
+    if (ly <= lx and shr(usize, x, lx) == shr(usize, y, lx)) return x;
     var xn = x;
     var yn = y;
     var k: usize = 0;
@@ -230,7 +237,7 @@ pub fn common_ancestor_direct(x: usize, y: usize) usize {
         yn >>= 1;
         k += 1;
     }
-    return (xn << @intCast(k)) + (@as(usize, 1) << @intCast(k - 1)) - 1;
+    return std.math.shl(usize, xn, k) + (@as(usize, 1) << @intCast(k - 1)) - 1;
 }
 
 // ── tests ─────────────────────────────────────────────────────────────
@@ -384,4 +391,43 @@ test "common_ancestor_semantic/direct: every node pair of every full tree up to 
             try testing.expectEqual(best, common_ancestor_direct(x, y));
         };
     }
+}
+
+test "no-panic sweep: a node outside the tree, and leaf counts at the end of usize" {
+    const max = std.math.maxInt(usize);
+    var buf: [max_path_len]usize = undefined;
+    // Node 4 is not in the two-leaf tree (nodes 0..2): its walk never meets
+    // the root.
+    for ([_]usize{ 3, 4, 6, max - 1, max }) |x| {
+        try testing.expectEqual(@as(?usize, null), parent(x, 2));
+        try testing.expectEqual(@as(?usize, null), sibling(x, 2));
+        try testing.expectError(error.InvalidNodeIndex, direct_path(x, 2, &buf));
+        try testing.expectError(error.InvalidNodeIndex, copath(x, 2, &buf));
+        try testing.expectError(error.InvalidNodeIndex, common_ancestor_semantic(0, x, 2));
+        try testing.expectError(error.InvalidNodeIndex, common_ancestor_semantic(x, 0, 2));
+    }
+    // A three-leaf tree: node 5 lies past `node_width(3)` = 5 slots but on
+    // leaf 2's path, so the bound is twice the root and not the width.
+    try testing.expectEqual(@as(?usize, 5), parent(4, 3));
+    try testing.expectEqualSlices(usize, &.{ 5, 3 }, try direct_path(4, 3, &buf));
+    try testing.expectEqual(@as(?usize, 5), parent(6, 3));
+    try testing.expectEqual(@as(?usize, null), parent(7, 3));
+    // The empty tree has the root index 0 and no other node.
+    try testing.expectError(error.InvalidNodeIndex, direct_path(1, 0, &buf));
+
+    try testing.expectEqual(@as(usize, 64), level(max));
+    try testing.expectEqual(@as(usize, 63), level(max >> 1));
+    try testing.expect(left(max) != null and right(max) != null);
+    const half = @as(usize, 1) << 63;
+    try testing.expectEqual(max, node_width(half));
+    try testing.expectEqual(max, node_width(max));
+    try testing.expectEqual(half - 1, root(half));
+    try testing.expectEqual(half - 1, root(max));
+    const p = try direct_path(0, max, &buf);
+    try testing.expectEqual(@as(usize, 63), p.len);
+    try testing.expectEqual(half - 1, p[62]);
+
+    try testing.expectEqual(half - 1, common_ancestor_direct(0, half));
+    try testing.expectEqual(max, common_ancestor_direct(0, max));
+    try testing.expectEqual(max, common_ancestor_direct(max, 3));
 }
