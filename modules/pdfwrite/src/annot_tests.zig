@@ -162,6 +162,7 @@ test "tagged: a note is a kid of its Annot element, with the annotation in the p
     try testing.expect(std.mem.find(u8, f.object(9), "/Contents (own) /StructParent 2 /QuadPoints") != null);
     const root = try f.ref(1, "/StructTreeRoot ");
     const e = root + 2 + 2; // Document, Link, Annot
+    try expectFmt(f, root + 1, "<< /Nums [1 {d} 0 R 2 {d} 0 R] >>", .{ e, e });
     try expectFmt(f, e, "<< /Type /StructElem /S /Annot /P {d} 0 R /Alt (A remark) /K [<< /Type /OBJR /Pg 5 0 R /Obj 7 0 R >> << /Type /OBJR /Pg 5 0 R /Obj 9 0 R >>] >>", .{root + 2});
 }
 
@@ -239,4 +240,87 @@ test "PDF/A part 2 refuses an attachment and stays as it was; part 3 and no PDF/
         try d.finish();
         try testing.expect(std.mem.find(u8, out.written(), "/Filespec") != null);
     }
+}
+
+/// A page with the refused calls first, or without them, then one note and one markup.
+fn withRefused(refuse: bool, out: *Out) !void {
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
+    defer d.deinit();
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    if (refuse) {
+        const ok: pdf.Rect = .{ .x = 1, .y = 1, .w = 5, .h = 5 };
+        // a place that is in range itself but whose rectangle is not, or the other way round
+        try testing.expectError(error.BadNumber, p.note(.{ .x = 0, .y = 1e9 + 5 }, .note, .{}));
+        try testing.expectError(error.BadNumber, p.note(.{ .x = 1e9, .y = 0 }, .note, .{}));
+        try testing.expectError(error.BadNumber, p.markup(.highlight, &.{ ok, .{ .x = std.math.nan(f64), .y = 1, .w = 5, .h = 5 } }, .{}));
+        try testing.expectError(error.BadNumber, p.markup(.highlight, &.{.{ .x = 1, .y = -1e9, .w = 5, .h = 5 }}, .{}));
+        try testing.expectError(error.BadAnnotation, p.markup(.highlight, &.{.{ .x = 1, .y = 1, .w = 5, .h = 0 }}, .{}));
+        try testing.expectError(error.BadAnnotation, p.markup(.highlight, &.{.{ .x = 1, .y = 1, .w = 0, .h = 5 }}, .{}));
+        try testing.expectError(error.InvalidUtf8, p.note(.{ .x = 0, .y = 0 }, .note, .{ .contents = "\xff" }));
+        try testing.expectError(error.InvalidUtf8, p.note(.{ .x = 0, .y = 0 }, .note, .{ .author = "\xc3" }));
+        try testing.expectError(error.BadNumber, p.note(.{ .x = 0, .y = 0 }, .note, .{ .modified = .{ .year = 2026, .month = 0, .day = 1 } }));
+    }
+    try p.note(.{ .x = 5, .y = 5 }, .note, .{ .contents = "n" });
+    try p.markup(.underline, &.{.{ .x = 1, .y = 40, .w = 30, .h = 10 }}, .{});
+    try p.end();
+    try d.finish();
+}
+
+test "a refused annotation writes nothing: the file is the one made without the call" {
+    var a: Out = .init(testing.allocator);
+    defer a.deinit();
+    var b: Out = .init(testing.allocator);
+    defer b.deinit();
+    try withRefused(false, &a);
+    try withRefused(true, &b);
+    try testing.expectEqualStrings(a.written(), b.written());
+    try testing.expect(std.mem.count(u8, b.written(), "/Subtype /Text") == 1 and std.mem.count(u8, b.written(), "/Subtype /Underline") == 1);
+}
+
+test "the default colours, and every icon's name" {
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, plain);
+    defer d.deinit();
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    const r: pdf.Rect = .{ .x = 1, .y = 1, .w = 5, .h = 5 };
+    try p.markup(.highlight, &.{r}, .{});
+    try p.markup(.underline, &.{r}, .{});
+    try p.markup(.strike_out, &.{r}, .{});
+    try p.note(.{ .x = 0, .y = 0 }, .note, .{});
+    try p.end();
+    try d.finish();
+    const f: File = try .read(testing.allocator, out.written());
+    defer f.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, f.object(7), "/C [1 0.9216 0 ]") != null);
+    try testing.expect(std.mem.find(u8, f.object(9), "/C [0 0.6275 0 ]") != null);
+    try testing.expect(std.mem.find(u8, f.object(11), "/C [0.8627 0 0 ]") != null);
+    try testing.expect(std.mem.find(u8, f.object(13), "/C [1 0.8392 0 ]") != null);
+
+    inline for (.{ .{ pdf.NoteIcon.note, "Note" }, .{ pdf.NoteIcon.comment, "Comment" }, .{ pdf.NoteIcon.key, "Key" }, .{ pdf.NoteIcon.help, "Help" }, .{ pdf.NoteIcon.insert, "Insert" }, .{ pdf.NoteIcon.paragraph, "Paragraph" } }) |pair| {
+        var o: Out = .init(testing.allocator);
+        defer o.deinit();
+        var d2: pdf.Document = try .init(testing.allocator, &o.writer, plain);
+        defer d2.deinit();
+        var p2 = try d2.addPage(.{ .w = 200, .h = 100 });
+        defer p2.deinit();
+        try p2.note(.{ .x = 0, .y = 0 }, pair[0], .{});
+        try p2.end();
+        try d2.finish();
+        try testing.expect(std.mem.find(u8, o.written(), " /Name /" ++ pair[1] ++ " /Open false") != null);
+    }
+}
+
+test "PDF/A without a PDF/UA claim takes an annotation with no text" {
+    var out: Out = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .compress = false, .pdfa = .{ .profile = srgb, .part = .two } });
+    defer d.deinit();
+    var p = try d.addPage(.{ .w = 200, .h = 100 });
+    defer p.deinit();
+    try p.note(.{ .x = 0, .y = 0 }, .note, .{});
+    try p.end();
+    try d.finish();
 }
