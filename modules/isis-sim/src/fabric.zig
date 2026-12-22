@@ -5292,6 +5292,15 @@ test "sweep: a flooding poll, a LAN crash and an exhaustion wait at the end of t
     _ = try fab.runToConvergence(end);
     try testing.expectEqual(@as(?anyerror, null), fab.violation);
 
+    // A link cut at the very end: the third node still hears the news there
+    // and arms its flooding poll.
+    const ring = [_]Edge{ .{ .a = 0, .b = 1, .metric = 10 }, .{ .a = 1, .b = 2, .metric = 10 }, .{ .a = 0, .b = 2, .metric = 10 } };
+    var cut = try Fabric.init(gpa, .{ .node_count = 3, .edges = &ring }, 1);
+    defer cut.deinit();
+    try cut.failLinkAt(0, 1, end);
+    _ = try cut.runToConvergence(end);
+    try testing.expectEqual(@as(?anyerror, null), cut.violation);
+
     const members = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 } };
     const lans = [_]Lan{.{ .members = &members }};
     var lan = try Fabric.init(gpa, .{ .node_count = 2, .edges = &.{}, .lans = &lans }, 1);
