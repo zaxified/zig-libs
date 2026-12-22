@@ -6,7 +6,7 @@
 
 **Scope:** core — cisco/hash-sigs (RFC 8554 reference), pyhsslms, hbs-lms-rust, Bouncy Castle (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-11-28 (241/255, 14 eq) · src 56a9040b0cdf17dd
+**Audit:** review 2026-10-03 · mutation 2026-12-22 (262/276, 14 eq) · src c1591eff0be6ac1c
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `lms-sign-verify` at scale 100 = 2,000 runs and `hss-sign-verify` at scale 200 = 1,000 runs, each a real signature, LMS_FUZZ) · ct 2026-10-10 (ctgrind: seed through LMS H5/W4 and 2-level HSS keygen + sign; `lms` 4 / `hss` 4 in-file (6 before 2026-11-23: two inlined copies of the same loop) = chain lengths from the message digest over the PUBLISHED randomizer C, an artefact) · panic 2026-12-22 (every pub entry point read; an exhausted position saved without its flag restored a fresh key, and six caller-contract assertions, fixed; 6 LOW noted)
 **Performance:** not measured
@@ -294,6 +294,10 @@ and every cached node against §5.3's recursive definition.
   an `Io.Threaded` limited to one worker, whose stack is measured); the card counts them killed.
   4 new tests in `src/unit_test.zig` (truncated hashers, public-key lengths, an HSS signature cut inside the next
   public key, a restored exhausted position).
+
+**Delta mutation 2026-12-22 (the no-panic sweep's changes):** 21 mutants over `checkParams` and its two callers,
+`Position.next`, the exhausted-position check of `SecretKey.init` and the two length checks in `core.zig`; 21 killed.
+The run found that no test advanced an exhausted position of a two-level key; the assertion was added.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`Tree.init` / `initParallel` / `initCached` /
 `initCachedParallel` / `sign` / `signWithRandomizer` / `root` / `publicKey` / `deinit`; `LmsSecretKey`;

@@ -6,7 +6,7 @@
 
 **Scope:** core — libsecp256k1 v0.8.0 `musig` module (BIP327) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-11-25 (110/125, 15 eq) · src e7adee792415922d
+**Audit:** review 2026-10-08 · mutation 2026-12-22 (121/137, 16 eq) · src 87c5ea658e0361a4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, MUSIG2_FUZZ; psig at 1/4, session at 1/20 of it) · ct 2026-09-09 (ctgrind; `detsign` <=192 in-file 2026-11-21, the `sign` classes plus the nonce-derivation verdicts; `sign` <=103 in-file since Zig 0.17.0, 2026-10-18: +2 = k256 `Fe.fromBytes`'s canonicity test inside `cpoint`'s `lift`, no longer folded into the identical check of `XOnlyPublicKey.fromBytes`, over the signer's own public key and public nonce that partial-signature self-verification parses -- public values) · panic 2026-12-22 (every pub entry point read; reuse of `rand'` refused, `extra_in` length and hand-built `PartialSignature` made errors; 3 LOW noted)
 
@@ -291,6 +291,10 @@ zkp's `musig_nonce_parity`, `_adapt` and `_extract_adaptor`; tested end to end i
 - **Delta mutation 2026-11-25:** 33 mutants, 25 killed, 8 equivalent or unobservable (wipes inside burned entry points:
   the enclosing burn zeroes the same bytes), 0 open. `SessionContext.adaptor`, `nonceNeedsNegation` and
   `partialSigVerifyAdaptor` had no test in the module; `kat_test.zig` now covers them.
+
+**Delta mutation 2026-12-22 (the no-panic sweep's changes):** 12 mutants over `nonceGen` and
+`PartialSignature.toScalar`; 11 killed, 1 equivalent (the wipe of the local copy of `rand'`: the enclosing burn zeroes
+the same frame).
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`keySort`, `keyAgg`, `findInvalidPubkey`, `findInvalidPubNonce`,
 `KeyAggContext.applyTweak` / `getXonlyPubkey` / `getPlainPubkey`, `nonceGen`, `nonceAgg`, `getSessionValues`,

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — ZcashFoundation/frost frost-core 3.0.0, secp256k1 suite only (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-11-25 (150/157, 7 eq) · src 7cf6e292dcd5bc50
+**Audit:** review 2026-10-08 · mutation 2026-12-22 (176/187, 11 eq) · src f02f561a5eb1f954
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`frost-protocol` at its scale, 1,000), FROST_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; reuse of a nonce pair and of its randomness refused, a zero DKG identifier, the 65535-participant overflow and hand-built scalars fixed; 6 LOW noted)
 
@@ -345,6 +345,12 @@ Run `scripts/modtest frost` (the dead-stack probe runs in ReleaseFast only; Debu
 - **Example:** `example/main.zig` drives dealer, two participants and the Coordinator through the published
   module only.
 - **Delta mutation 2026-11-25:** 81 mutants over the new `dkg.zig` (all of it) and the `root.zig` functions it touched; 77 killed, 4 equivalent. The first stack probes of the DKG parts found their frames 33-36 KB deep against the 32 KiB burn (residue below the burn after `part3`); fixed 2026-11-26 with a 64 KiB DKG burn, and the three skip-the-burn mutants plus four heap-wipe mutants are killed by the ReleaseFast probes.
+
+**Delta mutation 2026-12-22 (the no-panic sweep's changes):** 30 mutants over `generateNonces`, `round2Sign`, the
+scalar accessors, `trustedDealerKeygen` and the DKG checks; 26 killed, 4 equivalent (the wipes of the two local copies
+of the randomness, which the enclosing burn zeroes too, and the two identifier checks of `secretShareCombine`: every
+identifier passes both, so either alone refuses a bad one). `vssVerify` over a zero identifier survived the first run;
+the test now uses a constant polynomial, where only the identifier check can refuse.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`h1`..`h5`, `hdkg`, `computeChallenge`, `nonceGenerate`,
 `generateNonces`, the list operations, `deriveInterpolatingValue`, `computeBindingFactors`, `computeGroupCommitment`,

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — xmss-reference (RFC 8391 reference code), go-xmssmt (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-27 (275/301, 26 eq) · src 1b44a0362cd530d0
+**Audit:** review 2026-09-11 · mutation 2026-12-22 (282/308, 26 eq) · src 66f505c417db8e68
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `xmss-sign-verify` at scale 200 = 1,000 runs, each a real signature, XMSS_FUZZ) · ct 2026-10-10 (ctgrind: SK_SEED/SK_PRF through keyGen + 5 signs at h=4; 2 in-file = WOTS chain lengths from H_msg over the PUBLISHED r, an artefact) · panic 2026-12-22 (every pub entry point read; the range assertion of `chain` fixed; 2 LOW noted)
 **Performance:** not measured
@@ -289,6 +289,10 @@ scheme's security argument collapses per-index, not per-signature.
   The probe gained chain-value needles for `wotsPkGen`/`wotsSign`. Nine burn/wipe mutants survive singly because
   the layers cover each other (skipping the WOTS burn together with both `Hasher.final` wipes is red on
   `DeadStackResidue`): kept as defence in depth, each recorded equivalent with the covering site.
+
+**Delta mutation 2026-12-22 (the no-panic sweep's changes):** 7 mutants over the range check of `chain` and the
+`sign` call under the lock; 7 killed. A `chain` that accepts the range and does nothing survived the first run; the
+test now also asks that the value changes.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`keyGen`, `sign`, `buildAuth`, `rootFromSig`, `verify`,
 `PublicKey.toBytes` / `fromBytes`, `SecretKey.zeroize`, `SigningKey.init` / `index` / `zeroize` / `sign`; the suite's
