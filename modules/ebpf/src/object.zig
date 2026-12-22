@@ -8205,3 +8205,96 @@ test "no-panic: a kconfig extern larger than the whole area allowed" {
     defer gpa.free(bytes);
     try testing.expectError(error.UnsupportedExternType, open(gpa, bytes, .{}));
 }
+
+test "no-panic: a map definition with more members than any map has" {
+    const gpa = testing.allocator;
+    var r = try RawB.init(gpa);
+    defer r.deinit(gpa);
+    const n_int = try r.str(gpa, "int");
+    const n_max = try r.str(gpa, "max_entries");
+    const n_map = try r.str(gpa, "m");
+    const n_maps = try r.str(gpa, ".maps");
+    const int4 = try r.rec(gpa, n_int, btf_mod.K_INT, 0, false, 4, &.{32});
+    const arr = try r.rec(gpa, 0, btf_mod.K_ARRAY, 0, false, 0, &.{ int4, int4, 1 });
+    const ptr = try r.rec(gpa, 0, btf_mod.K_PTR, 0, false, arr, &.{});
+    var members: [(max_map_def_members + 1) * 3]u32 = undefined;
+    for (0..max_map_def_members + 1) |i| members[i * 3 ..][0..3].* = .{ n_max, ptr, 0 };
+    const st = try r.rec(gpa, 0, btf_mod.K_STRUCT, max_map_def_members + 1, false, 8, &members);
+    const v = try r.rec(gpa, n_map, btf_mod.K_VAR, 0, false, st, &.{1});
+    _ = try r.rec(gpa, n_maps, btf_mod.K_DATASEC, 1, false, 8, &.{ v, 0, 8 });
+    const blob = try r.finish(gpa);
+    defer gpa.free(blob);
+    var b = ObjB.init(gpa);
+    defer b.deinit();
+    const zeros: [8]u8 = @splat(0);
+    const ms = try b.sec(.{ .name = ".maps", .ty = 1, .flags = 3, .data = &zeros });
+    _ = try b.sec(.{ .name = ".BTF", .ty = 1, .data = blob });
+    _ = try b.sym(.{ .name = "m", .info = OBJ_SYM, .shndx = ms, .size = 8 });
+    try testing.expectError(error.MalformedMapDefinition, openObj(&b, .{}));
+}
+
+/// An object whose `section` DATASEC declares `n` undefined variables `e0`, `e1`, …
+/// each a `char[elem]`.
+fn npExterns(gpa: std.mem.Allocator, section: []const u8, n: u16, elem: u32) !Object {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r = try RawB.init(gpa);
+    defer r.deinit(gpa);
+    const n_int = try r.str(gpa, "int");
+    const n_ch = try r.str(gpa, "char");
+    const n_sec = try r.str(gpa, section);
+    const int4 = try r.rec(gpa, n_int, btf_mod.K_INT, 0, false, 4, &.{32});
+    const chr = try r.rec(gpa, n_ch, btf_mod.K_INT, 0, false, 1, &.{8});
+    const arr = try r.rec(gpa, 0, btf_mod.K_ARRAY, 0, false, 0, &.{ chr, int4, elem });
+    var b = ObjB.init(gpa);
+    defer b.deinit();
+    const entries = try a.alloc(u32, @as(usize, n) * 3);
+    for (0..n) |i| {
+        const name = try a.print("e{d}", .{i});
+        const v = try r.rec(gpa, try r.str(gpa, name), btf_mod.K_VAR, 0, false, arr, &.{2});
+        entries[i * 3 ..][0..3].* = .{ v, 0, elem };
+        _ = try b.sym(.{ .name = name, .info = 0x10, .shndx = 0 });
+    }
+    _ = try r.rec(gpa, n_sec, btf_mod.K_DATASEC, n, false, 0, entries);
+    const blob = try r.finish(gpa);
+    defer gpa.free(blob);
+    const code = cat(.{ I_MOV0, I_EXIT });
+    _ = try b.sec(.{ .name = "xdp", .ty = 1, .flags = ObjB.EXEC, .data = &code });
+    _ = try b.sec(.{ .name = ".BTF", .ty = 1, .data = blob });
+    return openObj(&b, .{});
+}
+
+test "no-panic: the externs of one object, and their kconfig area, are bounded together" {
+    const gpa = testing.allocator;
+    var ok = try npExterns(gpa, ".ksyms", 2, 1);
+    ok.deinit();
+    try testing.expectError(error.ExternSymbolUnsupported, npExterns(gpa, ".ksyms", max_externs + 1, 1));
+    // two of 3 MiB: each fits, the two together do not
+    var one = try npExterns(gpa, ".kconfig", 1, 3 << 20);
+    one.deinit();
+    try testing.expectError(error.UnsupportedExternType, npExterns(gpa, ".kconfig", 2, 3 << 20));
+}
+
+test "no-panic: subprograms copied into many callers are bounded in total" {
+    const gpa = testing.allocator;
+    const big = try gpa.alloc(Insn, max_program_insns - 1);
+    defer gpa.free(big);
+    @memset(big, std.mem.zeroes(Insn));
+    const small = [_]Insn{std.mem.zeroes(Insn)};
+    // nine copies of a big callee, or of nine big callers, pass 8 Mi records
+    for ([_]bool{ false, true }) |big_caller| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var one = small;
+        var progs: [9]ProgramSpec = undefined;
+        for (&progs) |*p| {
+            p.* = mtSpec("caller", 1, if (big_caller) big else &one);
+            p.call_sites = try a.dupe(CallSite, &.{.{ .kind = .call, .insn_idx = 0, .sec_idx = 2, .sec_byte_off = 0 }});
+        }
+        var callee_insns = small;
+        const callee = mtSpec("sub", 2, if (big_caller) &callee_insns else big);
+        try testing.expectError(error.ProgramTooLarge, linkSubprograms(a, &progs, &.{callee}));
+    }
+}

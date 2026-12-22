@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests for the remaining limits of the no-panic sweep (field offsets past `u64`, map definition members, externs and kconfig area, subprogram copies); test code only.
+
 - **2026-12-22** — **BREAKING:** `btfext.SectionInfo.raw`/`funcInfo`/`lineInfo`/`coreRelo` return `error{IndexOutOfRange}!T` (was an `assert`); `btfext.CoreError` gains `TypeSearchTooWide`.
 - **2026-12-22** — **BEHAVIOURAL:** limits against crafted objects. BTF strings over `btf.max_string_len` (32 KiB) are `MalformedBtf`; qualifier and pointer cycles end with `TypeChainTooDeep`, `type_matches` has a visit budget, a bitfield on a type too wide for a load is `BitfieldTooWide`, offset sums that overflow are `FieldOffsetOverflow`, a `map_value` offset past `i32` is `RelocationOutOfRange` (was a panic), one object may declare at most 4096 maps, programs and externs, 4 MiB of kconfig externs and 8 Mi instructions; the DATASEC fixup and extern lookup are no longer quadratic.
 - **2026-12-22** — **BEHAVIOURAL (path traversal):** a map or program name that is empty, `.`, `..` or contains `/` or NUL is refused with `error.InvalidArgument` by `Object.pinMaps`/`pinPrograms`/`unpinMaps`/`unpinPrograms` and by by-name pinning in `load`. The names come from the object file; `unpin` could delete a file outside the pin directory.

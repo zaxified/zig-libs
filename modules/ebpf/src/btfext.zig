@@ -3171,3 +3171,39 @@ test "no-panic: type matching that would take exponential time is refused" {
     defer t.deinit();
     try testing.expectError(error.TypeSearchTooWide, computeRelo(&t.parsed, &t.parsed, typeRelo(12, td, a0)));
 }
+
+test "no-panic: field offsets that leave u64" {
+    const Case = struct { local_off: u32, target_off: u32, anonymous: bool = false };
+    for ([_]Case{
+        .{ .local_off = 0xFFFF_FFF8, .target_off = 0xFFFF_FFF8 }, // the local walk
+        .{ .local_off = 0, .target_off = 0xFFFF_FFF8 }, // the target walk
+        .{ .local_off = 0, .target_off = 0xFFFF_FFF8, .anonymous = true }, // an anonymous member
+    }) |c| {
+        var sides: [2]TestBlob = undefined;
+        var access: u32 = 0;
+        var root: u32 = 0;
+        for (&sides, [_]u32{ c.local_off, c.target_off }, 0..) |*b, off, side| {
+            b.* = try TestBlob.init();
+            const n_s = try b.str("S");
+            const n_n = try b.str("n");
+            const n_x = try b.str("x");
+            const a = try b.str("4294967295:0:0");
+            const int4 = try b.rec(0, btf.K_INT, 0, false, 4, &.{32});
+            // `S.n.x`; the anonymous form puts `x` in an unnamed struct inside
+            // `n`, at the offset that overflows.
+            const n_ty = if (side == 1 and c.anonymous) blk: {
+                const unnamed = try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ n_x, int4, 0 });
+                break :blk try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ 0, unnamed, off });
+            } else try b.rec(0, btf.K_STRUCT, 1, false, 4, &.{ n_x, int4, if (c.anonymous) 0 else off });
+            // index 0xffff_ffff times 2^29 bytes is just under 2^64 bits
+            const s = try b.rec(n_s, btf.K_STRUCT, 1, false, 1 << 29, &.{ n_n, n_ty, off });
+            if (side == 0) {
+                access = a;
+                root = s;
+            }
+            try b.finish();
+        }
+        defer for (&sides) |*b| b.deinit();
+        try testing.expectError(error.FieldOffsetOverflow, computeRelo(&sides[0].parsed, &sides[1].parsed, typeRelo(0, root, access)));
+    }
+}
