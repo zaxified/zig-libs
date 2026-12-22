@@ -42,6 +42,15 @@ rule the client cannot compute is simply not checked early.
   operands' scales, a quotient at least 16 significant digits estimated from the first
   base-10000 digits as the server does, rounding is half away from zero. At most 131072 digits
   before the point (`OutOfRange`) and 16383 after it (rounded).
+- **`numeric(p, s)` as PostgreSQL 15 and later have it** (release notes 15, Data Types: "Allow the scale of a
+  `numeric` value to be negative, or greater than its precision (Dean Rasheed, Tom Lane)", commit `085f931f5`;
+  `src/backend/utils/adt/numeric.c`, `numeric_typmod_check` and `apply_typmod`). The precision is 1 to 1000 and the
+  scale -1000 to 1000. The value is rounded half away from zero at the scale, so a negative scale rounds to tens,
+  hundreds… (`'1234'::numeric(4,-2)` is 1200, written with no places); then it may have no more digits than
+  `p - s` before the point, which for a scale above the precision means none, and `s - p` zeros after it
+  (`0.00012::numeric(2,5)` is 0.00012, `0.0004` is 0.00040, `0.001` is the server's 22003 `OutOfRange`); zero keeps
+  its places. A negative precision or a `+` before the scale is refused, as the server refuses them (22023, 42601 and
+  the like). The module's `Mod.numeric.scale` is an `i16`.
 - **Three-valued logic, the server's order of evaluation:** `AND`/`OR` stop at the operand that
   decides, `CASE` and `COALESCE` compute only what they reach. The planner's constant folding is
   not imitated: `CASE WHEN false THEN 1/0 END` is NULL here, an error on the server.
@@ -129,7 +138,7 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 4,934 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 9,172 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
@@ -228,4 +237,3 @@ None.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - Regular expressions (`~`, `SUBSTRING` with a pattern or `SIMILAR`).
-- `numeric` scale above its precision or negative.

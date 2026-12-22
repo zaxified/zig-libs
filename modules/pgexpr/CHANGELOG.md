@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only: the vectors (9,172, regenerated from PostgreSQL 17.12) hold casts to a negative scale or a scale above the precision, with sums and products of them.
 - **2026-12-22** — **NEW (additive):** `numeric(p, s)` with a negative scale or a scale above the precision, as PostgreSQL 15 and later have it
   (`'1234'::numeric(4,-2)` is 1200; `0.00012::numeric(2,5)` is 0.00012, `0.0004::numeric(2,5)` is 0.00040 and a value that needs more than the
   precision's digits is the server's 22003). The scale is -1000 to 1000 as there; before, both were refused (`Unsupported`). `ast.Mod.numeric.scale` is an `i16`

@@ -71,7 +71,7 @@ const row: pgexpr.Row = .{ .values = …, .now = unix_us, .time_zone = tz.find("
 
 | | |
 |---|---|
-| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `text`, `varchar(n)`, `date`, `timestamp(p)`, `timestamptz(p)`, `time(p)`, `interval`; a column of any other type only under `IS [NOT] NULL` |
+| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)` (a negative scale or a scale above the precision as PostgreSQL 15 and later), `text`, `varchar(n)`, `date`, `timestamp(p)`, `timestamptz(p)`, `time(p)`, `interval`; a column of any other type only under `IS [NOT] NULL` |
 | Operators | `+ - * / %`, `= <> != < <= > >=`, `\|\|`, `AND OR NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (…)`, `op ANY/ALL (ARRAY[…])`, `[NOT] LIKE`, `[NOT] ILIKE`, `… ESCAPE e`, `~~`, `!~~`, `~~*`, `!~~*` |
 | Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'`, comments; `date ± integer`, `date + time`, `± interval`, the difference of two timestamps |
 | Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right lower upper like_escape extract` (of a date), `now transaction_timestamp`, `CURRENT_DATE CURRENT_TIMESTAMP LOCALTIMESTAMP LOCALTIME` |

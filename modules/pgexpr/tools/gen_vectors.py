@@ -80,6 +80,7 @@ EDGES = [
     "0.0001::numeric(1,5)", "-0.00012::numeric(2,5)", "0.000995::numeric(2,5)", "1::numeric(1,1)", "0.5::numeric(1,1)", "0.95::numeric(1,1)",
     "n::numeric(1000,1000)", "p::numeric(1,1000)", "p::numeric(1,-1000)", "p::numeric(1,1001)", "p::numeric(1,-1001)", "p::numeric(5,-0)",
     "p::numeric(5, - 2)", "p::numeric(5,+2)", "p::numeric(-1)", "p::numeric(-1,-1)", "p::numeric(3,--2)", "cast(p as numeric(3,-1))", "p::decimal(3,-1)",
+    "p::numeric(4,-1) * 2.5", "p::numeric(3,-2) * 1.5", "p::numeric(4,-1) / 3", "p::numeric(4,-1) - 0.25", "q::numeric(2,3) * 2.5", "q::numeric(2,3) + 1", "n::numeric(40,-5) * 1.25",
     "p::numeric(4,-1) + 1", "round(p::numeric(4,-1), 1)", "p::numeric(4,-1) = 20", "-p::numeric(3,-2)", "coalesce(n::numeric(40,-5), 1)",
     "p::numeric(1001)", "i::int4(3)", "t::text(3)", "t::varchar(3, 2)", "t::varchar(0)", "i = t", "d = t", "b = i", "case when i then 1 end",
     # functions
