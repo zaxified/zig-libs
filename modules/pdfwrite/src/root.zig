@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Writes PDF 1.7 documents: pages with text in embedded TrueType fonts,
+//! Writes PDF 1.7 documents: pages with text in embedded TrueType or CFF fonts,
 //! lines, rectangles, images, links and bookmarks.
 //!
 //! The caller lays the page out; this module only writes down what stands
@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
