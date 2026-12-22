@@ -202,3 +202,79 @@ test "categories of a language" {
     try testing.expectEqual(.other, ak.ordinal(.fromInt(1)));
     try testing.expectEqual(set(&.{.other}), ak.ordinalCategories());
 }
+
+test "ranges: Intl.PluralRules.selectRange in every locale it was asked" {
+    // tools/plural_ranges_oracle.js; its locales are those whose rules and ranges
+    // CLDR 45 (Bun's ICU 75) and CLDR 46 agree on
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("testdata/intl_ranges.txt"), '\n');
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "# Intl.PluralRules.selectRange, ICU "));
+    var compared: usize = 0;
+    var non_other: usize = 0;
+    while (lines.next()) |line| {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const locale = cols.next().?;
+        const start = num(cols.next().?);
+        const end = num(cols.next().?);
+        const want = std.meta.stringToEnum(Category, cols.next().?).?;
+        const r = plural.rules(locale).?;
+        testing.expectEqual(want, r.cardinalRange(start, end)) catch |err| {
+            std.debug.print("{s}: {any} to {any}\n", .{ locale, start, end });
+            return err;
+        };
+        try testing.expectEqual(want, r.selectRange(r.cardinal(start), r.cardinal(end)));
+        try testing.expectEqual(want, plural.selectRange(locale, r.cardinal(start), r.cardinal(end)).?);
+        compared += 1;
+        non_other += @intFromBool(want != .other);
+    }
+    try testing.expect(compared > 2500);
+    try testing.expect(non_other > 500);
+}
+
+test "ranges: by hand" {
+    const ru = plural.rules("ru").?;
+    try testing.expectEqual(.few, ru.cardinalRange(.fromInt(1), .fromInt(2))); // 1-2 дня
+    try testing.expectEqual(.many, ru.cardinalRange(.fromInt(1), .fromInt(5))); // 1-5 дней
+    try testing.expectEqual(.one, ru.cardinalRange(.fromInt(21), .fromInt(31)));
+    const en = plural.rules("en-US").?;
+    try testing.expectEqual(.other, en.cardinalRange(.fromInt(1), .fromInt(2)));
+    try testing.expectEqual(.other, en.cardinalRange(.fromInt(1), .fromInt(1)));
+    const da = plural.rules("da").?;
+    try testing.expectEqual(.one, da.selectRange(.one, .one));
+    try testing.expectEqual(.one, da.selectRange(.other, .one));
+    try testing.expectEqual(.other, da.selectRange(.one, .other));
+    // the order of the ends matters
+    const ka = plural.rules("ka").?;
+    try testing.expectEqual(.one, ka.selectRange(.one, .other));
+    try testing.expectEqual(.other, ka.selectRange(.other, .one));
+    // ICU's fallback is `other`: for a language with no ranges, and for a pair the ranges do not list
+    const ast = plural.rules("ast").?;
+    try testing.expectEqual(null, ast.row.ranges);
+    for ([_]Category{ .one, .other, .zero }) |a| for ([_]Category{ .one, .other, .many }) |b|
+        try testing.expectEqual(.other, ast.selectRange(a, b));
+    try testing.expectEqual(.other, en.selectRange(.many, .few));
+    // an unknown language has no rules, so no answer
+    try testing.expectEqual(null, plural.selectRange("xx", .one, .one));
+    try testing.expectEqual(Category.one, plural.selectRange("pt_BR", .one, .one).?);
+}
+
+test "ranges: the table" {
+    // every set is one entry per start and end at most, and every language that has ranges
+    // lists a result for the pair of its two most common forms
+    for (cldr.range_sets) |set| {
+        try testing.expect(set.len > 0);
+        for (set, 0..) |a, i| for (set[i + 1 ..]) |b| try testing.expect(a.start != b.start or a.end != b.end);
+    }
+    var with: usize = 0;
+    for (cldr.rows) |row| {
+        const set = row.ranges orelse continue;
+        with += 1;
+        try testing.expect(set < cldr.range_sets.len);
+        const r: plural.Rules = .{ .row = &row };
+        // a range with `other` at both ends is listed
+        var listed = false;
+        for (cldr.range_sets[set]) |e| listed = listed or (e.start == .other and e.end == .other);
+        try testing.expect(listed);
+        try testing.expect(r.cardinalCategories().contains(.other));
+    }
+    try testing.expect(with > 80);
+}
