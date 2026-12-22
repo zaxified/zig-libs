@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix (BEHAVIOURAL):** `init` returns `error.InvalidConfig` for a
+  `node_count` below the protocol's nodes and for an AC event with a tag index past the table;
+  a scenario with more nodes than `node_count` is a violation with the same error instead of an
+  out-of-bounds access. BUM origination stops after sequence 63 (it asserted). `holders` with an
+  unknown tag or a short buffer is bounded, and the window checks saturate.
 - **2026-12-16** — **Directed fabric graph; the one-way-core known limit is
   closed.** **BREAKING** (wire): `Hello` is 29 octets (was 25: new `heard`, the
   sender's adjacency LSP as a 32-bit set of link neighbours), so 25-octet Hellos
