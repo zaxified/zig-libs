@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL (fix):** `threshold.VerificationVector.fromBytesAlloc` refuses a commitment count of 0 (`error.InvalidEncoding`). Four zero bytes decoded to a vector without commitments, and `groupPublicKey`/`derivePublicKeyShare` then read `commitments[0]` out of bounds (a panic in checked builds, undefined behaviour in ReleaseFast). Both are now total for a hand-built empty vector: the identity, which every verifier refuses. The length check no longer overflows a 32-bit `usize`, and `splitSecretKey` no longer overflows its counter at `n = 2^32 - 1`.
+
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the generic `expandXofParts` engine moved to `sha2.expandMessageXof`; `expandMessageXof`/`expandMessageXofParts` keep their signatures and bytes. The K.4/K.5 SHAKE128 engine vectors now live in sha2's tests; the K.6 and oversize-DST tests stay here.
 
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the code since the 2026-11-20 card (157/165, 8 eq); one new test in `src/msm.zig` (batch-affine rounds with `min_pairs = 0`). Test only.
