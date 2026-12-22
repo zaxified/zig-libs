@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (233/245, 12 eq) · src df1756f311e16f06
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (235/247, 12 eq) · src 115169efa05f631e
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign`
 
@@ -136,7 +136,8 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
   looking at the window (and allocates none): no memory is at risk there.
 - **`publish` and the patches.** `Release.Built.from` lists earlier builds' files (uncompressed, as installed); each gives
   `<name>-from-<first 16 hex of its SHA-256>.zstpatch` (the whole file's name without `.zst`), made at
-  `Release.zstd_level` with the frame checksum. **A patch is kept only if it is at least 10 % smaller than the whole stored
+  `Release.zstd_level` with the frame checksum. A build without zstd's slower strategies
+  (`-Dprofile=small`) has no level 19: the default is 3 there, and a level it lacks is `error.LevelUnsupported`. **A patch is kept only if it is at least 10 % smaller than the whole stored
   file** (the `.zst` when the file is compressed, else the file), because a patch that saves nothing is one more file to
   keep and one more thing to fail; a base equal to the new file, empty, above the cap, or repeated (same hash) is
   skipped without an error; more than 16 is `BadRelease`. The patches are written before the manifest, so nobody sees
@@ -258,6 +259,11 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
   (`http.Server` is POSIX-only); no code the mutants covered changed.
 
 **Source re-pin 2026-12-22 (no run, `1b57c5342d9b6451` → `df1756f311e16f06`):** tests only. The fuzz harness `fuzzDownload` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
+
+- **Mutation 2026-12-22 (delta: a zstd level the build lacks, 2 mutants in `publish.zig`, schemata build, ReleaseSafe,
+  `-Dprofile=small`, baseline first):** 2 killed, 0 open. Both drop the writer's own error (`z.err`) and report `WriteFailed`,
+  one while the program is written, one at the end of the frame; the second lived until the test published an empty file.
+  The default level per build is asserted as a value. Card cumulative (233/245 + 2/2).
 
 ## Backlog / deferred
 
