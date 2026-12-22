@@ -9,7 +9,8 @@ hundred entries in a bfchar block. No code was copied; the formats follow
 ISO 32000-1.
 
 `src/testdata/fixture.ttf` is the font `fontsubset` draws for its tests
-(`modules/fontsubset/tools/make_fixtures.py`): our own shapes.
+(`modules/fontsubset/tools/make_fixtures.py`): our own shapes; `src/testdata/fixture_cff.otf`
+is its CFF counterpart from the same script.
 
 `src/testdata/srgb.icc` is written by `tools/make_srgb_icc.py` from the numbers of the sRGB
 standard (IEC 61966-2-1: primaries, white point, transfer curve): our own file, MIT like the rest,

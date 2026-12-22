@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (717/725, 8 eq) · src 092a660496c391ef
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (719/727, 8 eq) · src 1240bc1fbf83ce92
 
 **Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
 
@@ -177,7 +177,8 @@ from the commit before this feature).
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
 their size (`BadImage`), a JPEG be baseline or progressive; a font is refused for `fontsubset`'s
-reasons. Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
+reasons, and a font with CFF outlines is refused (`CffOutlines`: `fontsubset` reads them since 2026-12-22,
+but only `/FontFile2` is written). Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
 refuses for its arguments leaves the document as it was. After an error from the writer or
 the allocator, or of `finish`, the document can only be released. `popClip` without `pushClip` is
 `NoClip`; clips left open close with the page. A page freed without `end` is not in the document, nor are
@@ -281,6 +282,9 @@ check, which `tagged` already requires), removed. Not mutated: the literals of t
 by tests), the allocation-failure paths (`checkAllAllocationFailures` runs them), and `src/tagged_tests.zig`.
 The fuzz driver (`PDFWRITE_FUZZ`) alone also kills the mutants of `dropPage` and of the page key within 2 s.
 
+**Mutation 2026-12-22 (delta: the CFF refusal in `addFont`, 2/2).** Removing the check and inverting it: the
+first fails the test that adds `fixture_cff.otf`, the second refuses the TrueType fixture in 25 tests.
+
 **PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
 relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
 out of room) and `tools/verapdf_check.py` (veraPDF 1.30.4: PDF/A-3B compliant, 0 failed rules, and the
@@ -302,3 +306,5 @@ None.
 - ~~Tagged PDF for screen readers~~ — done 2026-12-22 (same section). Left out of it: custom types and `RoleMap`, `Caption`/`THead`/`TBody`, `Form`, `ActualText`, `RowSpan`/`ColSpan`.
 - ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (`/Pattern` fills; `sh` inside a clip does the same), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS`.
+- CFF fonts: embed `fontsubset`'s CID-keyed CFF subset as `/FontFile3` `/Subtype /CIDFontType0C` under a
+  `CIDFontType0` descendant (Adobe-Identity-0); until then `addFont` refuses them (`CffOutlines`).

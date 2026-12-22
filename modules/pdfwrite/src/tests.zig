@@ -9,6 +9,7 @@ const testing = std.testing;
 const pdf = @import("root.zig");
 
 pub const fixture = @embedFile("testdata/fixture.ttf");
+const fixture_cff = @embedFile("testdata/fixture_cff.otf");
 
 /// A finished document, read through its own table of objects.
 pub const File = struct {
@@ -860,4 +861,13 @@ test "an untagged document is byte for byte what the module wrote before tagging
         }
     }
     if (bad) return error.DigestDiffers;
+}
+
+test "a font with CFF outlines is refused, the document stays usable" {
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
+    defer d.deinit();
+    try testing.expectError(error.CffOutlines, d.addFont(fixture_cff, 0));
+    const font = try d.addFont(fixture, 0);
+    try testing.expect(try d.textWidth(.{ .font = font, .size = 10 }, "A") > 0);
 }

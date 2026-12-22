@@ -454,9 +454,13 @@ pub const Document = struct {
     }
 
     /// Takes a TrueType font into the document; its bytes must outlive it.
+    /// A font with CFF outlines is refused (`error.CffOutlines`).
     /// Only the glyphs used go into the file, nothing when no text names it.
     pub fn addFont(d: *Document, bytes: []const u8, face: u32) Error!FontId {
         const font: fontsubset.Font = try .parse(bytes, face);
+        // `fontsubset` reads CFF outlines too, but this writer embeds a subset as
+        // `/FontFile2` (TrueType) only; `/FontFile3` with CIDFontType0C is Backlog.
+        if (font.outlines == .cff) return error.CffOutlines;
         if (!font.embedding.allowsSubset()) return error.EmbeddingForbidden;
         try d.fonts.ensureUnusedCapacity(d.gpa, 1);
         var used: fontsubset.GlyphSet = try .init(d.gpa);
