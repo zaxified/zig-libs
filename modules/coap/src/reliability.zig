@@ -118,7 +118,7 @@ pub const Retransmit = struct {
             // `ack_timeout_ms` near `maxInt(u32)` with a large factor overflows
             // the window type, and a wrapped window is worse than a long one.
             .timeout_ms = std.math.lossyCast(u32, initial),
-            .deadline_ms = now_ms + initial,
+            .deadline_ms = now_ms +| initial,
         };
     }
 
@@ -142,7 +142,7 @@ pub const Retransmit = struct {
         // self-inflicted packet storm at the moment the network is worst. RFC
         // 7252 §4.2's backoff is monotone by design; saturating keeps it so.
         self.timeout_ms *|= 2;
-        self.deadline_ms = now_ms + self.timeout_ms;
+        self.deadline_ms = now_ms +| self.timeout_ms;
         return .retransmit;
     }
 
@@ -230,7 +230,7 @@ pub const Dedup = struct {
         }
         self.len = keep;
         if (found) return .duplicate;
-        const fresh_entry: Entry = .{ .mid = mid, .expiry_ms = now_ms + self.lifetime_ms };
+        const fresh_entry: Entry = .{ .mid = mid, .expiry_ms = now_ms +| self.lifetime_ms };
         if (self.len == self.entries.len) {
             // Full even after compaction: evict the soonest-to-expire entry.
             self.entries[min_idx] = fresh_entry;
@@ -245,6 +245,21 @@ pub const Dedup = struct {
 // ── tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "sweep: a clock or lifetime near maxInt(u64) saturates instead of overflowing" {
+    const max = std.math.maxInt(u64);
+    // `lifetime_ms = maxInt` is the natural spelling of "remember forever".
+    var store: [4]Dedup.Entry = undefined;
+    var d = Dedup.init(&store, max);
+    try testing.expectEqual(Dedup.Verdict.fresh, d.check(7, 10));
+    try testing.expectEqual(Dedup.Verdict.duplicate, d.check(7, 11));
+    // A caller clock at the top of the range.
+    var r = Retransmit.init(.{}, max - 5, 0);
+    try testing.expectEqual(@as(u64, max), r.deadline_ms);
+    try testing.expectEqual(Retransmit.Action.waiting, r.poll(max - 1));
+    try testing.expectEqual(Retransmit.Action.retransmit, r.poll(max));
+    try testing.expectEqual(@as(u64, max), r.deadline_ms);
+}
 
 test "Retransmit.init: jitter selects within [ack_timeout, ack_timeout×factor]" {
     const j0 = Retransmit.init(.{}, 100, 0);

@@ -616,6 +616,9 @@ pub fn encode(allocator: Allocator, params: EncodeParams, sign_input: SignInput)
 }
 
 fn encodeBody(allocator: Allocator, params: EncodeParams, sign_input: SignInput) ![]u8 {
+    // The timestamp field is 35 bits wide: a larger value used to be written as `timestamp mod 2^35`
+    // (a signed invoice carrying a different time), e.g. for a clock in milliseconds.
+    if (params.timestamp > (1 << 35) - 1) return error.TimestampTooLarge;
     var amt_buf: [32]u8 = undefined;
     const amt_str: []const u8 = if (params.amount_msat) |m| formatAmount(m, &amt_buf) else "";
     const hrp = try allocator.print("ln{s}{s}", .{ networkPrefix(params.network), amt_str });
@@ -2126,4 +2129,22 @@ test "mutation: a tagged field holds at most 1023 quintets (639 bytes of descrip
     @memcpy(bad_fields[0..2], &base);
     bad_fields[2] = .{ .description = &long };
     try testing.expectError(error.TaggedFieldTooLong, encode(a, .{ .network = .mainnet, .timestamp = 1, .fields = &bad_fields }, .{ .private_key = &spec_privkey }));
+}
+
+test "sweep: a timestamp that does not fit the 35-bit field is an error, not a silently different time" {
+    const a = testing.allocator;
+    const fields = [_]TaggedFieldOut{
+        .{ .payment_hash = @splat(0x11) },
+        .{ .payment_secret = @splat(0x22) },
+        .{ .description = "t" },
+    };
+    const max35: u64 = (1 << 35) - 1;
+    const ok = try encode(a, .{ .network = .mainnet, .timestamp = max35, .fields = &fields }, .{ .private_key = &spec_privkey });
+    defer a.free(ok);
+    var inv = try decode(a, ok);
+    defer inv.deinit(a);
+    try testing.expectEqual(max35, inv.timestamp);
+    // A millisecond clock (1.7e12) is the likely mistake: it used to encode as `ts mod 2^35`.
+    try testing.expectError(error.TimestampTooLarge, encode(a, .{ .network = .mainnet, .timestamp = max35 + 1, .fields = &fields }, .{ .private_key = &spec_privkey }));
+    try testing.expectError(error.TimestampTooLarge, encode(a, .{ .network = .mainnet, .timestamp = 1_700_000_000_000, .fields = &fields }, .{ .private_key = &spec_privkey }));
 }
