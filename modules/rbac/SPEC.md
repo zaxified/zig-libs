@@ -6,7 +6,7 @@
 
 **Scope:** core — Casbin v3.11.0 (RBAC + ABAC) (surveyed 2026-09-30); raised from mvp 2026-09-30 with revoke/remove
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (190/193, 3 eq) · src 67ce556f4a684e7e
+**Audit:** review 2026-08-06 · mutation 2026-12-23 (204/207, 3 eq) · src f6077c4608e2b294
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — role permissions, no keys (keyword review, 2026-10-07) · panic 2026-12-22 (hierarchy walk made iterative and once per role; `in` over an incomparable list is an error)
 
@@ -311,6 +311,9 @@ integer id against a list of strings; it is `TypeMismatch` now.
 
 **Delta mutation 2026-12-22** (no-panic sweep): 10 mutants over the changed lines, ReleaseSafe, full module suite: 10 killed (one by the watchdog), 0 open. The source
 hash then moved `3071feac85e6c518` → `67ce556f4a684e7e` for doc comments only (no run).
+
+**Delta mutation 2026-12-23** (static SoD on the hierarchy, removal with borrowed strings): 14 mutants over the changed
+lines, ReleaseSafe, full module suite: 14 killed, 0 open.
 
 ## Backlog / deferred
 
