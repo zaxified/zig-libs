@@ -208,15 +208,15 @@ pub const UpdateOrderCtx = struct {
     old_dist: []const spf.Distance,
     new_dist: []const spf.Distance,
 
-    /// Class A ("migrate early"): strictly-decreased distance to the
-    /// destination, newly-reachable included (`old_dist` is the
-    /// `unreachable_dist` sentinel, i.e. +inf, so any finite `new_dist`
-    /// classifies as a decrease).
     /// The distance of `n`; a node the tree does not cover is unreachable.
     pub fn distOf(dist: []const spf.Distance, n: NodeId) spf.Distance {
         return if (n < dist.len) dist[n] else spf.unreachable_dist;
     }
 
+    /// Class A ("migrate early"): strictly-decreased distance to the
+    /// destination, newly-reachable included (`old_dist` is the
+    /// `unreachable_dist` sentinel, i.e. +inf, so any finite `new_dist`
+    /// classifies as a decrease).
     pub fn migratesEarly(self: UpdateOrderCtx, n: NodeId) bool {
         return distOf(self.new_dist, n) < distOf(self.old_dist, n);
     }

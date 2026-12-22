@@ -6,7 +6,7 @@
 
 **Scope:** mvp — RFC 6976 ordered-FIB (oFIB) / Francois et al.; no open implementation found (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-22 (263/282, 19 eq) · src 099f1a62f520eaa3
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (263/282, 19 eq) · src 0ecf2c7e1d383187
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — FIB ordering (keyword review, 2026-10-07) · panic 2026-12-22 (trees of different size, ring and time bounds)
 
@@ -239,6 +239,8 @@ Fixed: (1, MED) the FIB diff and update order asserted that both trees have the 
 read past the table; (3, MED) two ring assertions in the fabric, one reachable when frames are lost; (4, MED)
 delay and apply times overflowed; (5, MED) `findFailing` with `start > end`, and a delivery to a node past the
 fabric. Delta mutation of the changed lines: 17 of 19 killed, 2 equivalent.
+
+**Source re-pin 2026-12-22 (no run, `099f1a62f520eaa3` → `0ecf2c7e1d383187`):** only a doc comment in `fib.zig` moved back to `migratesEarly`.
 
 ## Backlog / deferred
 

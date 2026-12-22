@@ -480,8 +480,10 @@ pub const Sim = struct {
         return self.nodes.items.len;
     }
 
-    /// The node's OWN observed clock (global time + its skew/jump offset).
+    /// The node's OWN observed clock (global time + its skew/jump offset); the
+    /// global time for an id that is not a node.
     pub fn clock(self: *const Sim, node: NodeId) i64 {
+        if (!self.hasNode(node)) return self.now_as_i64();
         return self.now_as_i64() +| self.nodes.items[node].clock_offset;
     }
 
@@ -1875,6 +1877,8 @@ test "sweep: a node id that was never added is UnknownNode, and leaves no half l
     var nb: [1]NodeId = undefined;
     try testing.expectError(error.UnknownNode, sim.neighbors(1, &nb));
     try testing.expectError(error.UnknownNode, sim.setTimer(1, 0, 0));
+    try testing.expectEqual(@as(i64, 0), sim.clock(1));
+    try testing.expectEqual(@as(i64, 0), sim.clock(std.math.maxInt(NodeId)));
     try testing.expectEqual(@as(usize, 0), try sim.neighbors(a, &nb));
     try testing.expectEqual(@as(usize, 0), sim.queue.items.items.len);
 }

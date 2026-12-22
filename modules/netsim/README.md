@@ -6,7 +6,7 @@
 
 **Scope:** core — tokio-rs/turmoil 0.7.2, TigerBeetle VOPR methodology, protocol-level; real `std.Io` code and disk faults are the sibling `simio` (surveyed 2026-10-05)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-22 (182/184, 2 eq) · src 6aee5c1f578a850b
+**Audit:** review 2026-09-15 · mutation 2026-12-22 (182/184, 2 eq) · src fe9090c4d651a484
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — network simulation (keyword review, 2026-10-07) · panic 2026-12-22 (unknown node ids, time overflow)
 
@@ -167,8 +167,10 @@ VOPR, not its code.
 `findFailing`, `ddmin`, `cloneSubset`, `Prng`, the fault generator and the log) was read for `assert` /
 `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded loops.
 Fixed: (1, HIGH) `addLink`, `addBiLink`, `send`, `setTimer` and `neighbors` indexed past the node table for an
-unknown id; (2, MED) latencies, delays and clock offsets overflowed. Delta mutation of the changed lines: 18
-of 18 killed.
+unknown id; (2, MED) latencies, delays and clock offsets overflowed; (3, LOW) `clock` of an unknown node and
+`cloneSubset` with an index past the events. Delta mutation of the changed lines of (1) and (2): 18 of 18 killed.
+
+**Source re-pin 2026-12-22 (no run, `6aee5c1f578a850b` → `fe9090c4d651a484`):** the two guards of item (3) above and their tests; no mutant was made of them.
 
 ## Backlog / deferred
 
@@ -185,8 +187,6 @@ of 18 killed.
   persisted state). Plan: an optional `onCrashFn` hook so a protocol can drop volatile state at the crash
   instant (effort S).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `clock` of an unknown node is out of bounds (it returns a plain `i64`).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `cloneSubset` trusts the kept indices.
 - **No-panic sweep 2026-12-22 (LOW, not fixed):** `fault.generate` with `max_events` at the top of its type overflows.
 - **No-panic sweep 2026-12-22 (LOW, not fixed):** The event queue is bounded only by `max_events_cap` and `max_live_bytes`.
 - **No-panic sweep 2026-12-22 (LOW, not fixed):** Shrinking reads an allocation failure as a trace that does not reproduce.

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (548/585, 36 eq) · src c80c4d8690dbed48
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (548/585, 36 eq) · src e38a99b67070cd30
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07) · panic 2026-12-22 (topology, options and ids)
 
@@ -631,6 +631,8 @@ were asserts, and an edge naming a node past `node_count` indexed out of bounds;
 with impossible parameters was an assert; (4, MED) times near the end of the range overflowed. Delta mutation
 of the changed lines: 45 of 48 killed, 2 equivalent, 1 open. The open one is the saturating add in `setPoll`:
 neither a link cut nor a shutdown at the end of the range drove a flooding poll near the end.
+
+**Source re-pin 2026-12-22 (no run, `c80c4d8690dbed48` → `e38a99b67070cd30`):** only a stray comment in `fabric.zig` moved off `InitError`.
 
 ## Backlog / deferred
 

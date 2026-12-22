@@ -190,10 +190,6 @@ pub fn compile(gpa: std.mem.Allocator, topo: Topology, ifindex: u32) Error!Plan 
     return .{ .ops = try ops.toOwnedSlice(gpa) };
 }
 
-/// Recursively assign handles + validate one subtree pinned to `cpu`.
-/// `parent_handle` is the attach point of `node`'s class (the queue HTB root
-/// for a top-level node, else the parent class); `parent_ceil` is the
-/// effective ceil to check `node` against (null at the top level).
 /// The children of a node still to be assigned.
 const Frame = struct {
     children: []const Node,
@@ -229,6 +225,10 @@ fn assign(
     }
 }
 
+/// Assign handles to and validate one node of a subtree pinned to `cpu`.
+/// `parent_handle` is the attach point of `node`'s class (the queue HTB root
+/// for a top-level node, else the parent class); `parent_ceil` is the
+/// effective ceil to check `node` against (null at the top level).
 fn assignOne(
     gpa: std.mem.Allocator,
     hs: *handles.HandleSpace,

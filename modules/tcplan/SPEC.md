@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS v2.2 shaping-tree generation (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after several classifiers per subscriber + HTB burst/cburst/prio/quantum knobs)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (198/210, 12 eq) · src 423f4eac04e4480e
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (198/210, 12 eq) · src 30326f658e90c893
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07) · panic 2026-12-22 (deep topologies, prefix and CPU bounds)
 
@@ -255,6 +255,8 @@ caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
 `compile` recursed once per level of the topology and overflowed the stack on a deep one; (2, MED)
 `Match.overlaps` with a prefix length past the address was an assert; (3, MED) `nextClassMinor` and `nextPrio`
 indexed past their tables for a CPU outside the space. Delta mutation of the changed lines: 7 of 7 killed.
+
+**Source re-pin 2026-12-22 (no run, `423f4eac04e4480e` → `30326f658e90c893`):** only a doc comment in `compile.zig` moved to `assignOne`.
 
 ## Backlog / deferred
 

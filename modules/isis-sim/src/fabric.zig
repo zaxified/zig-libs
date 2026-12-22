@@ -595,8 +595,10 @@ pub const Fabric = struct {
     /// last-was-a-purge flag for pseudonode LSPs, `nodes × lans × nodes` entries.
     seen_pn_seq: []u32,
     seen_pn_purge: []bool,
-    /// The LAN circuits of the last `runToConvergence` that were DIS at the end
-    /// are read through `disOf`/`isDis`.
+
+    // The LAN circuits of the last `runToConvergence` that were DIS at the end
+    // are read through `disOf`/`isDis`.
+
     pub const InitError = Allocator.Error || error{ InvalidTopology, InvalidOptions };
 
     /// The rules of `initWithOptions`; reads only, allocates nothing.

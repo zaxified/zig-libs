@@ -166,25 +166,36 @@ pub fn ddmin(gpa: Allocator, n: usize, ctx: anytype) Allocator.Error![]usize {
 }
 
 /// Deep-copy the kept events (including partition cut slices) into a fresh,
-/// self-owned trace.
+/// self-owned trace. An index past `events` is left out.
 pub fn cloneSubset(gpa: Allocator, events: []const fault.FaultEvent, kept: []const usize) Allocator.Error!fault.FaultTrace {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
 
     const out = try a.alloc(fault.FaultEvent, kept.len);
-    for (kept, 0..) |idx, i| {
+    var n: usize = 0;
+    for (kept) |idx| {
+        if (idx >= events.len) continue;
         var ev = events[idx];
         switch (ev.kind) {
             .partition => |p| ev.kind = .{ .partition = .{ .id = p.id, .cut = try a.dupe(NodeId, p.cut) } },
             else => {},
         }
-        out[i] = ev;
+        out[n] = ev;
+        n += 1;
     }
-    return .{ .arena = arena, .events = out };
+    return .{ .arena = arena, .events = out[0..n] };
 }
 
 const testing = std.testing;
+
+test "sweep: cloneSubset leaves out an index past the events" {
+    const events = [_]fault.FaultEvent{ crashEvent(10, 1), crashEvent(20, 0) };
+    var trace = try cloneSubset(testing.allocator, &events, &.{ 2, 1, std.math.maxInt(usize) });
+    defer trace.deinit();
+    try testing.expectEqual(@as(usize, 1), trace.events.len);
+    try testing.expectEqual(@as(NodeId, 0), trace.events[0].kind.crash_node.node);
+}
 
 fn noopOnMessage(_: *anyopaque, _: *sim.Sim, _: sim.NodeId, _: sim.NodeId, _: []const u8) anyerror!void {}
 
