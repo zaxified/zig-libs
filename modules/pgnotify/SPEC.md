@@ -6,7 +6,7 @@
 
 **Scope:** core — jackc/pgxlisten (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-18 · mutation 2026-12-21 (99/107, 8 eq) · src cfc659ccd0bc1b54
+**Audit:** review 2026-12-18 · mutation 2026-12-22 (116/124, 8 eq) · src 606aa8e703001546
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s)
 
@@ -120,6 +120,8 @@ a server that cannot be reached.
 **Mutation 2026-12-18 (delta: losses counted on a live session, 11/12, 1 equivalent).** One mutant per condition and operator class over `epoch`, `countDropped` (the early return, the difference, the add, the remembered value), the start value in `session` and its three call sites (the session's end, before each wait, before a notification). The equivalent: the early return skipped adds zero (cost-only).
 
 **Mutation 2026-12-21 (delta: channels changed while running, 17/17).** One mutant per condition and operator class over `change` (the no-op test, which list gets the entry, the set update on add and on remove, the queue entry and its direction), `seed` (the early return, the flag), `applyPending` (the verb, taking the queue, call order), the session's snapshot (dropping the queue it covers, using the copied set) and `listen`/`unlisten` direction. All ran in the in-memory test binary. Not mutated as equivalent: `swapRemove` for `orderedRemove` (the set's order is not observable), a missing `break` in the lookup (names in the set are unique), and the `+ 1` capacity of `seed` (`change` reserves its own).
+
+**Mutation 2026-12-22 (delta: config per attempt and handler-error policy, 17/17, 0 equivalent).** One mutant per guard and operator class over `deliver` (the cancellation arm dropped, the policy test inverted, forced true, forced false, each arm of the event-to-kind mapping, the `err` and the call of the `.handler_error` report, an error from the report propagated), the three call sites of `deliver` (`.connected`, `.idle`, `.notification` going straight to the handler), the attempt counter (not incremented, off by one) and the config source (never used, its error swallowed). All ran in the in-memory test binary (ReleaseSafe, one build, baseline first); one test was added for them (a cancellation under `.@"continue"` ends `run` without a `.handler_error`). Verdicts: the campaign's `pg-survey2-mut/pgnotify-verdicts.tsv`.
 
 ## Open
 
