@@ -15,11 +15,14 @@ The text comes from the module changelogs, because only the author of a change
 knows what a consumer notices. A bullet counts as added when no bullet of the
 previous version starts the same way, so a later edit to an old entry's tail does
 not make it new. Classified by its bold labels, as written across the collection:
-BREAKING; CONSUMER-VISIBLE (with BEHAVIOURAL, ADDITIVE, API CHANGE and SECURITY, each
-of which §8 or the changelogs use for something a consumer can see); other changes (Added,
-New, Fix, Fixed, Changed), below those; NO CONSUMER-VISIBLE CHANGE and bullets that only
-record a no-panic sweep, counted; everything else counted too. The output is capped at
-MAX_BYTES, the lowest group first, with a pointer to the changelogs.
+SECURITY anywhere in the first bold label, whatever else that label says, goes into the
+Security section at the top, once; then BREAKING; CONSUMER-VISIBLE (with BEHAVIOURAL,
+ADDITIVE and API CHANGE, each of which §8 or the changelogs use for something a consumer
+can see); other changes (Added, New, Fix, Fixed, Changed), below those; NO
+CONSUMER-VISIBLE CHANGE and bullets that only record a no-panic sweep, counted; everything
+else counted too. A Security line is the label, the first sentence and the bullet's
+`Affected: …` sentence, wherever in the bullet that stands. The output is capped at
+MAX_BYTES, the lowest group first and Security last, with a pointer to the changelogs.
 
 Bullets are Markdown that lands in a Release, so backticks stay and everything outside
 a code span is neutralised: no bullet can mention a user or link an issue.
@@ -47,7 +50,15 @@ SPAN_RE = re.compile(r"(`[^`]*`)")
 MENTION_RE = re.compile(r"[@#][A-Za-z0-9]|\bGH-\d")
 TOKEN_RE = re.compile(r"(\S*(?:[@#][A-Za-z0-9]|\bGH-\d)\S*)")
 MARKDOWN_RE = re.compile(r"([\\*_\[\]<>~|!])")
-VISIBLE_RE = re.compile(r"\*\*(?:CONSUMER-VISIBLE|BEHAVIOU?RAL|ADDITIVE|API CHANGE|Behaviou?r change|SECURITY)", re.I)
+VISIBLE_RE = re.compile(r"\*\*(?:CONSUMER-VISIBLE|BEHAVIOU?RAL|ADDITIVE|API CHANGE|Behaviou?r change)", re.I)
+LABEL_RE = re.compile(r"\*\*(.+?)\*\*")
+SECURITY_RE = re.compile(r"\bSECURITY\b", re.I)
+# Ends at the first full stop before a space: `v0.1.0` and `2026-11-05.1` hold none.
+AFFECTED_RE = re.compile(r"\bAffected:\s.*?(?:\.(?=\s|$)|$)")
+SECURITY_INTRO = (
+    "These defects are in tags already published: each entry names the affected ones. "
+    "If your pin is in a named range, move it to this tag."
+)
 
 
 def git(*args, check=True):
@@ -109,6 +120,9 @@ def added_entries(old_text, new_text):
 
 def classify(body):
     head = body[:300]
+    label = LABEL_RE.search(head)
+    if label and SECURITY_RE.search(label.group(1)):
+        return "security"
     if BREAKING_RE.search(head):
         return "breaking"
     if NOT_VISIBLE_RE.search(head):
@@ -150,6 +164,16 @@ def summary(body, limit=200):
     if len(text.encode()) > limit:
         text = close(text.encode()[:limit].decode("utf-8", "ignore").rstrip()) + "…"
     return neutralise(text)
+
+
+def security_line(body):
+    text = " ".join(body.split())
+    line = summary(body, 300)
+    found = AFFECTED_RE.search(text.replace("**", ""))
+    affected = neutralise(found.group(0)) if found else "Affected tags: not stated, see the changelog."
+    if BREAKING_RE.search(body[:300]) and "BREAKING" not in line:
+        line = f"BREAKING. {line}"
+    return line if affected in line else f"{line} {affected}"
 
 
 def claim(new):
@@ -196,7 +220,7 @@ def notes(prev, new, max_bytes=MAX_BYTES):
         # Lower is better; a `?` (provisional) sorts after the plain number.
         (raised if (b.rstrip("?"), b) < (a.rstrip("?"), a) else lowered).append(f"{m} {a} -> {b}")
 
-    groups = {"breaking": [], "visible": [], "changed": []}
+    groups = {"security": [], "breaking": [], "visible": [], "changed": []}
     counts = collections.Counter()
     for m in sorted(touched):
         if "CHANGELOG.md" not in touched[m]:
@@ -206,10 +230,12 @@ def notes(prev, new, max_bytes=MAX_BYTES):
             kind = classify(body)
             counts[kind] += 1
             if kind in groups:
-                groups[kind].append(f"- **{m}** ({date}): {summary(body)}")
+                line = security_line(body) if kind == "security" else summary(body)
+                groups[kind].append(f"- **{m}** ({date}): {line}")
     total = sum(counts.values())
 
-    head = [f"{count} commit{'' if count == 1 else 's'} since {prev}.", "", claim(new), ""]
+    top = [f"{count} commit{'' if count == 1 else 's'} since {prev}.", "", claim(new), ""]
+    head = []
     if created:
         head += [f"## New modules ({len(created)})", ""]
         head += [", ".join(f"{m} (grade {grade_at(new, m) or '?'})" for m in created), ""]
@@ -225,17 +251,24 @@ def notes(prev, new, max_bytes=MAX_BYTES):
     head += [
         f"## Changelog bullets added: {total}",
         "",
-        f"{counts['breaking']} BREAKING, {counts['visible']} consumer-visible, "
+        f"{counts['security']} security, {counts['breaking']} BREAKING, {counts['visible']} consumer-visible, "
         f"{counts['changed']} other change{'' if counts['changed'] == 1 else 's'}, "
         f"{counts['none']} marked no consumer-visible change, {counts['sweep']} sweep-only, "
         f"{counts['other']} other (the last three counted, not listed).",
         "",
     ]
 
-    # BREAKING first, because it is the group that may not be lost to the budget.
+    # Security is budgeted first and BREAKING next: the last groups that may be cut.
     reserve = 300  # the truncation pointer always fits
-    budget = max_bytes - len("\n".join(head).encode()) - reserve
-    body, omitted = [], collections.Counter()
+    budget = max_bytes - len("\n".join(top + head).encode()) - reserve
+    security, body, omitted = [], [], collections.Counter()
+    if groups["security"]:
+        section = [f"## Security ({counts['security']})", "", SECURITY_INTRO, ""]
+        budget -= len("\n".join(section).encode()) + 1
+        kept, cut = bounded(groups["security"], max(budget, 0))
+        budget -= sum(len(k.encode()) + 1 for k in kept)
+        security = section + kept + [""]
+        omitted["Security"] = cut
     for kind, title in (("breaking", "BREAKING"), ("visible", "CONSUMER-VISIBLE"), ("changed", "Other changes")):
         if not groups[kind]:
             continue
@@ -248,7 +281,7 @@ def notes(prev, new, max_bytes=MAX_BYTES):
     if sum(omitted.values()):
         detail = ", ".join(f"{n} {t}" for t, n in omitted.items() if n)
         body += [f"Truncated: {detail} not listed. Every entry is in modules/<name>/CHANGELOG.md.", ""]
-    return "\n".join(head + body).rstrip() + "\n"
+    return "\n".join(top + security + head + body).rstrip() + "\n"
 
 
 def self_test():
@@ -275,7 +308,17 @@ def self_test():
     expect("continuation folded", "Second line" in es[0][1] and "Paragraph" in es[0][1])
     expect("classes", [classify(b) for _, b in es] == ["breaking", "visible", "none", "visible", "other"])
     expect("'not breaking' is not BREAKING", classify("**BEHAVIOURAL, not breaking:** x") == "visible")
-    expect("a security fix is listed", classify("**SECURITY:** bounds") == "visible")
+    expect("a security fix has its own group", classify("**SECURITY:** bounds") == "security")
+    expect("BREAKING and SECURITY is listed as security", classify("**BREAKING, SECURITY:** x") == "security")
+    expect("SECURITY later in the label", classify("**Fix, SECURITY (code injection):** x") == "security")
+    expect("a security sweep is not just counted", classify("**FIX, SECURITY (no-panic sweep):** x") == "security")
+    expect("the word outside the label does not count", classify("**Fix:** the security module") == "changed")
+    long = "**BREAKING, SECURITY:** A peer could crash the reader of a frame. " + "Words. " * 60 + "Affected: tags v0.1.0 to 2026-11-05.1."
+    got = security_line(long)
+    expect("a security line keeps BREAKING", got.startswith("BREAKING, SECURITY:"))
+    expect("a security line ends with the whole range", got.endswith("Affected: tags v0.1.0 to 2026-11-05.1."))
+    expect("the range is said once", security_line("**SECURITY:** x. Affected: tag 2026-01-01.").count("Affected") == 1)
+    expect("a missing range is said", "not stated" in security_line("**SECURITY:** a peer could crash the reader of a frame."))
     expect("Added is the third group", classify("**Added:** `f`") == "changed")
     expect("New is the third group", classify("**New:** `f`") == "changed")
     expect("Fixed is the third group", classify("**Fixed:** a thing") == "changed")
@@ -331,7 +374,9 @@ def self_test():
         put("modules/a/SPEC.md", "## Maturity\n\n**Grade:** 2 · S2 *(generated)*\n")
         put(
             "modules/a/CHANGELOG.md",
-            "# a\n\n## Unreleased\n\n- **2026-02-02** — **BREAKING:** `f` moved.\n"
+            "# a\n\n## Unreleased\n\n- **2026-02-04** — **BREAKING, SECURITY:** a peer could crash the reader of a frame. "
+            "`f` changed. Affected: tags 2026-01-01 to 2026-01-31.\n"
+            "- **2026-02-02** — **BREAKING:** `f` moved.\n"
             "- **2026-02-01** — **NO CONSUMER-VISIBLE CHANGE:** tidy.\n"
             "- **2026-01-31** — **CONSUMER-VISIBLE:** new `g`.\n- **2026-01-30** — **Added:** new `h`.\n- **2026-01-01** — New module.\n",
         )
@@ -347,7 +392,10 @@ def self_test():
         expect("grade change", "Better: a 3 -> 2" in out)
         expect("no grade change for an untouched module", "same" not in out)
         expect("template is not a module", "_template" not in out)
-        expect("counts", "1 BREAKING, 1 consumer-visible, 1 other change, 1 marked no consumer-visible change, 0 sweep-only, 1 other" in out)
+        expect("counts", "1 security, 1 BREAKING, 1 consumer-visible, 1 other change, 1 marked no consumer-visible change, 0 sweep-only, 1 other" in out)
+        expect("Security is the first section", out.index("## Security (1)") < out.index("## New modules") < out.index("### BREAKING (1)"))
+        expect("a security entry is listed once", out.count("a peer could crash the reader") == 1)
+        expect("the range is in the line", "Affected: tags 2026-01-01 to 2026-01-31." in out)
         expect("BREAKING before CONSUMER-VISIBLE", out.index("### BREAKING") < out.index("### CONSUMER-VISIBLE"))
         expect("the invisible bullet is not listed", "tidy" not in out)
         expect("the third group comes after CONSUMER-VISIBLE", out.index("### CONSUMER-VISIBLE") < out.index("### Other changes"))
@@ -356,13 +404,15 @@ def self_test():
 
         # Truncation: BREAKING survives, the pointer appears, the bound holds.
         many = "".join(f"- **2026-03-01** — **CONSUMER-VISIBLE:** item {i} {'x' * 150}.\n" for i in range(50))
-        put("modules/a/CHANGELOG.md", "# a\n\n## Unreleased\n\n- **2026-03-02** — **BREAKING:** kept.\n" + many)
+        put("modules/a/CHANGELOG.md", "# a\n\n## Unreleased\n\n- **2026-03-03** — **SECURITY:** a peer could crash it. Affected: tag old.\n"
+            "- **2026-03-02** — **BREAKING:** kept.\n" + many)
         commit("many")
         small = notes("old", "HEAD", max_bytes=3000)
         expect("bounded", len(small.encode()) <= 3000)
         expect("truncation points at the changelogs", "Truncated:" in small and "CHANGELOG.md" in small)
         expect("BREAKING survives truncation", "kept." in small)
-        expect("the count is the whole count", "Changelog bullets added: 52" in small)
+        expect("Security survives truncation", "a peer could crash it." in small and "Affected: tag old." in small)
+        expect("the count is the whole count", "Changelog bullets added: 53" in small)
         os.chdir(cwd)
 
     if fails:
