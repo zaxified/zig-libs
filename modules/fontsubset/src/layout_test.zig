@@ -1182,7 +1182,7 @@ test "synthetic GSUBs close as fontTools closes them, and so do their subsets" {
         };
         try testing.expectEqual(want_again, again.count());
     }
-    try testing.expectEqual(20, cases);
+    try testing.expectEqual(21, cases);
 }
 
 /// The first subtable of the first lookup of a written GSUB or GPOS.
