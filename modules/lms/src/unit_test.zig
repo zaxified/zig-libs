@@ -1259,6 +1259,8 @@ test "sweep: Position.next takes any position and any level list" {
     const end = (lms.Position{ .q = @splat(31) }).next(&.{lv});
     try std.testing.expect(end.exhausted);
     try std.testing.expectEqual(end, end.next(&.{lv}));
+    // Two levels: the exhausted position stays as it is, lower digits too.
+    try std.testing.expectEqual(p, p.next(&.{ top, lv }));
 }
 
 test "sweep: an exhausted position saved without its flag does not restore as a fresh key" {
