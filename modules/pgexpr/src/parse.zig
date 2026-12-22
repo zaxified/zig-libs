@@ -1193,13 +1193,12 @@ pub const Parser = struct {
         every[0] = x;
         @memcpy(every[1..], list);
         const t = try p.operands(every);
-        if (op != .eq and op != .ne) try p.ordered(t);
         for (list) |*n| n.* = try p.coerce(n.*, t);
         return p.node(.bool, .{ .any = .{ .arg = try p.forComparison(x, t), .op = op, .list = list, .all = all } });
     }
 
-    /// `x = ANY (array)`, or `ALL`. An `ARRAY[…]` (as PostgreSQL prints an `IN`
-    /// list, with the casts it puts on the elements and on the array) stays the list it is.
+    /// `x = ANY (array)`, or `ALL`. The elements keep the type of the array, also those of
+    /// an `ARRAY[…]` (as PostgreSQL prints an `IN` list): only the operator widens them.
     fn anyOf(p: *Parser, x: *const Node, op: ast.Cmp) Error!*const Node {
         const all = p.word("all");
         try p.next();
@@ -1208,7 +1207,6 @@ pub const Parser = struct {
         const n = try p.expr(Prec.none);
         try p.need(.rparen);
         try p.settled(n);
-        if (n.op == .array) return p.listNode(x, op, try p.arena.dupe(*const Node, n.op.array), all);
         if (n.unknown) {
             // an undecided literal is an array of what stands before the operator
             const t = if (x.unknown) .text else x.type;
@@ -1263,7 +1261,7 @@ pub const Parser = struct {
     fn keepArray(p: *Parser, items: []const *const Node) Error!*const Node {
         const reason = p.reason;
         const n = p.arrayOf(items) catch |e| blk: {
-            if (e == error.OutOfMemory or e == error.TooDeep) return e;
+            if (e == error.OutOfMemory) return e;
             p.reason = reason;
             break :blk try p.node(.other, .{ .array = items });
         };
@@ -1468,7 +1466,7 @@ pub const Parser = struct {
             // the server casts the elements as they were written
             if (hasArray(l.items)) return p.fail(error.Unsupported, "an array of arrays");
             const items = try p.arena.alloc(*const Node, l.items.len);
-            for (items, l.items) |*o, e| o.* = try p.castNode(e, .{ .type = to.elem().?, .mod = ty.mod, .varchar = to == .varchar_array });
+            for (items, l.items) |*o, e| o.* = try p.castNode(e, .{ .type = to.elem().?, .mod = ty.mod });
             return p.withVarchar(try p.node(to, .{ .array = items }), false);
         };
         try p.settled(n);

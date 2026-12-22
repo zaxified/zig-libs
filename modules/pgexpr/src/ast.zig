@@ -520,9 +520,9 @@ pub const Node = struct {
         is: struct { arg: *const Node, what: enum { null, true, false }, negate: bool },
         /// `IS [NOT] DISTINCT FROM`.
         distinct: struct { a: *const Node, b: *const Node, negate: bool },
-        /// `x op ANY (list)`, or `ALL`.
+        /// `x IN (list)`, or `NOT IN`: an array computed first.
         any: struct { arg: *const Node, op: Cmp, list: []const *const Node, all: bool },
-        /// `x op ANY (array)`, or `ALL`: any array but an `ARRAY[…]`.
+        /// `x op ANY (array)`, or `ALL`.
         any_array: struct { arg: *const Node, op: Cmp, array: *const Node, all: bool },
         /// `ARRAY[…]`: the elements, all of one type.
         array: []const *const Node,

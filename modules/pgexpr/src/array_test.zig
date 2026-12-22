@@ -54,37 +54,38 @@ fn expectFail(want: anyerror, src: []const u8) !void {
 test "what the server answers and the module refuses, never answers differently" {
     for ([_][]const u8{
         // joining and changing arrays
-        "ia || 4",                      "4 || ia",                                "ia || ia",                                        "ia || '{4}'",
-        "ta || 'x'",                    "array_append(ia, 4)",                    "array_cat(ia, ia)",                               "array_remove(ia, 1)",
-        "array_replace(ia, 1, 2)",      "array_positions(ia, 1)",                 "trim_array(ia, 1)",                               "array_fill(1, ARRAY[2])",
-        "string_to_array(t, ',')",      "array_prepend(1, ia)",
+        "ia || 4",                                 "4 || ia",                                "ia || ia",                                        "ia || '{4}'",
+        "ta || 'x'",                               "array_append(ia, 4)",                    "array_cat(ia, ia)",                               "array_remove(ia, 1)",
+        "array_replace(ia, 1, 2)",                 "array_positions(ia, 1)",                 "trim_array(ia, 1)",                               "array_fill(1, ARRAY[2])",
+        "string_to_array(t, ',')",                 "array_prepend(1, ia)",
         // slices, arrays of arrays, a subquery
                           "ia[1:2]",                                         "ia[:2]",
-        "ia[2:]",                       "ia[:]",                                  "ARRAY[[1,2],[3,4]]",                              "ARRAY[ia]",
-        "ARRAY[ARRAY[1]]",              "ARRAY[ia]::int[]",                       "ARRAY[ia]::text[]",                               "ARRAY(SELECT 1)",
+        "ia[2:]",                                  "ia[:]",                                  "ARRAY[[1,2],[3,4]]",                              "ARRAY[ia]",
+        "ARRAY[ARRAY[1]]",                         "ARRAY[ia]::int[]",                       "ARRAY[ia]::text[]",                               "ARRAY(SELECT 1)",
         "i = ANY (SELECT 1)",
         // element types the module has no arrays of
-                  "'{1}'::float8[]",                        "'{1}'::double precision[]",                       "ARRAY[1]::float8[]",
-        "'{1}'::json[]",                "ARRAY['1'::json]",                       "'{a}'::uuid[]",                                   "ARRAY[u]",
+                             "'{1}'::float8[]",                        "'{1}'::double precision[]",                       "ARRAY[1]::float8[]",
+        "'{1}'::json[]",                           "ARRAY['1'::json]",                       "'{a}'::uuid[]",                                   "ARRAY[u]",
         // two types the server may bring together
-        "coalesce(ia, la)",             "CASE WHEN i = 1 THEN ia ELSE la END",    "coalesce(ta, va)",
+        "coalesce(ia, la)",                        "CASE WHEN i = 1 THEN ia ELSE la END",    "coalesce(ta, va)",
         // `t` may be a character varying: beside text[] the server refuses it then
                                        "ta = ARRAY[t]",
-        "ta @> ARRAY[t]",               "va && ARRAY[t]",                         "ARRAY[t] = ARRAY[t]",                             "nullif(ta, ARRAY[t])",
-        "ta = ARRAY[coalesce(t, 'a')]", "ta = ARRAY[CASE WHEN i = 1 THEN t END]", "ta = ARRAY[CASE WHEN i = 1 THEN 'a' ELSE t END]", "ta = ARRAY[va[1]]",
-        "ta = ARRAY[nullif(t, 'a')]",   "ta = ARRAY['a'::varchar]",               "ta = CASE WHEN i = 1 THEN ARRAY[t] END",          "ta = ARRAY[(ARRAY[t])[1]]",
+        "ta @> ARRAY[t]",                          "va && ARRAY[t]",                         "ARRAY[t] = ARRAY[t]",                             "nullif(ta, ARRAY[t])",
+        "ta = ARRAY[coalesce(t, 'a')]",            "ta = ARRAY[CASE WHEN i = 1 THEN t END]", "ta = ARRAY[CASE WHEN i = 1 THEN 'a' ELSE t END]", "ta = ARRAY[va[1]]",
+        "ta = ARRAY[nullif(t, 'a')]",              "ta = ARRAY['a'::varchar]",               "ta = CASE WHEN i = 1 THEN ARRAY[t] END",          "ta = ARRAY[(ARRAY[t])[1]]",
         // the order of texts
-        "ta < ta",                      "t < ANY (ta)",                           "t > ALL ('{a}')",                                 "greatest(ta, '{a}')",
+        "ta < ta",                                 "t < ANY (ta)",                           "t > ALL ('{a}')",                                 "greatest(ta, '{a}')",
         "ta BETWEEN '{a}' AND '{b}'",
         // a column only tested for null
-          "u[1]",                                   "cardinality(u)",                                  "u @> '{x}'",
-        "i = ANY (u)",                  "array_to_string(u, ',')",                "jb #> u",                                         "array_position(u, 'x')",
-        "u = ANY ('{x}')",              "jb[1]",                                  "concat(VARIADIC ta)",
+                     "u[1]",                                   "cardinality(u)",                                  "u @> '{x}'",
+        "i = ANY (u)",                             "array_to_string(u, ',')",                "jb #> u",                                         "array_position(u, 'x')",
+        "u = ANY ('{x}')",                         "jb[1]",                                  "concat(VARIADIC ta)",
         // casts of a jsonb to a scalar, an infinite time, a number past what the module computes
                                     "ARRAY[jb]::int[]",
-        "ARRAY['1'::jsonb]::bool[]",    "za = '{infinity}'",                      "'{1e1000000}'::numeric[]",                        "'{1}'::int ARRAY[1][1]",
+        "ARRAY['1'::jsonb]::bool[]",               "za = '{infinity}'",                      "'{1e1000000}'::numeric[]",                        "'{1}'::int ARRAY[1][1]",
         // the server's 54000
-        "ia[1][1][1][1][1][1][1]",
+        "ia[1][1][1][1][1][1][1]",                 "ia[u]",                                  "ia = u",                                          "u = ia",
+        "i = ANY (WITH x AS (SELECT 1) SELECT 1)", "ta = ARRAY[i::varchar]",                 "i = ANY (ARRAY[ia])::text",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try testing.expectError(error.Unsupported, root.compile(testing.allocator, src, &cols, null));
@@ -107,26 +108,83 @@ test "a text known not to be a character varying goes beside text[]" {
 
 test "types that do not go together" {
     for ([_][]const u8{
-        "ia = la",                     "ta = va",             "ia = 1",                 "ia @> 1",                "ia && t",            "jb && jb",              "'{1}' && '{1}'",
-        "i[1]",                        "t[1]",                "('{1}')[1]",             "ia[t]",                  "ia[true]",           "ia::int",               "i::int[]",
-        "ia::date[]",                  "i = ANY (i)",         "i = ANY (ta)",           "ia = ANY ('{1}')",       "coalesce(ia, 1)",    "cardinality(i)",        "cardinality('{1}')",
-        "cardinality(ia, 1)",          "array_length(ia)",    "array_length(ia, l)",    "array_position(ia, ia)", "array_position(ia)", "array_position(ta, 1)", "array_position(ia, 1, l)",
-        "array_to_string('{1}', ',')", "array_to_string(ia)", "array_to_string(ia, 1)", "jb #> ia",               "jb ?| ia",           "ARRAY[]",               "(ARRAY[])",
-        "ARRAY[1, true]",              "va = ARRAY['x']",     "nullif(ta, va)",         "ia + 1",                 "-ia",                "NOT ia",                "ia LIKE '1'",
-        "ARRAY[1, true]::text[] = ia",
+        "ia = la",                     "ta = va",             "ia = 1",                 "ia @> 1",                 "ia && t",            "jb && jb",              "'{1}' && '{1}'",
+        "i[1]",                        "t[1]",                "('{1}')[1]",             "ia[t]",                   "ia[true]",           "ia::int",               "i::int[]",
+        "ia::date[]",                  "i = ANY (i)",         "i = ANY (ta)",           "ia = ANY ('{1}')",        "coalesce(ia, 1)",    "cardinality(i)",        "cardinality('{1}')",
+        "cardinality(ia, 1)",          "array_length(ia)",    "array_length(ia, l)",    "array_position(ia, ia)",  "array_position(ia)", "array_position(ta, 1)", "array_position(ia, 1, l)",
+        "array_to_string('{1}', ',')", "array_to_string(ia)", "array_to_string(ia, 1)", "jb #> ia",                "jb ?| ia",           "ARRAY[]",               "(ARRAY[])",
+        "ARRAY[1, true]",              "va = ARRAY['x']",     "nullif(ta, va)",         "ia + 1",                  "-ia",                "NOT ia",                "ia LIKE '1'",
+        "ARRAY[1, true]::text[] = ia", "ia = ARRAY[t]",       "ARRAY[t] = ia",          "i = ANY (ARRAY[])::text", "jb::int[]",          "ARRAY[jb]::int",        "i::json",
+        "i::time",                     "time '10:00'::date",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try testing.expectError(error.TypeMismatch, root.compile(testing.allocator, src, &cols, null));
     }
-    for ([_][]const u8{ "ARRAY[1,'a']", "(ARRAY[1,'a'])", "i = ANY (ARRAY[1,'a'])::text", "'{1'::int[]", "ia = '{x}'", "i = ANY ('{x}')", "ia['x']", "ARRAY['x']::int[]" }) |src| {
+    for ([_][]const u8{ "ARRAY[1,'a']", "(ARRAY[1,'a'])", "i = ANY (ARRAY[1,'a'])::text", "'{1'::int[]", "ia = '{x}'", "i = ANY ('{x}')", "ia['x']", "ARRAY['x']::int[]", "'[0:2147483646]={1}'::int[]", "'[1:1]x{1}'::int[]", "'1,2'::int[]", "''::int[]", "'{{}{}}'::int[]" }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try testing.expectError(error.InvalidLiteral, root.compile(testing.allocator, src, &cols, null));
     }
-    for ([_][]const u8{ "ia[]", "ia[1", "ia[1)", "a : b", "'{1}'::int ARRAY[]", "'{1}'::int[1.5]", "'{1}'::int[x]", "timestamp with time zone[] '{1}'" }) |src| {
+    for ([_][]const u8{ "ia[]", "ia[1", "ia[1)", "a : b", "'{1}'::int ARRAY[]", "'{1}'::int[1.5]", "'{1}'::int[x]", "'{1}'::int[\"3\"]", "'{1}'::int['3']", "timestamp without time zone 20260101", "timestamp with time zone[] '{1}'" }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         const e = root.compile(testing.allocator, src, &cols, null);
         if (std.mem.eql(u8, src, "a : b")) try testing.expectError(error.UnknownColumn, e) else try testing.expectError(error.Syntax, e);
     }
+}
+
+test "a refusal by its reason" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "ta = va", "text[] beside character varying[]" },
+        .{ "i @> '1'", "an operator of jsonb or of arrays" },
+        .{ "ARRAY[ia]", "an array of arrays" },
+        .{ "ARRAY[ia, i]", "an array of arrays" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var d: root.Diagnostic = .{};
+        if (root.compile(testing.allocator, c[0], &cols, &d)) |ok| {
+            var e = ok;
+            e.deinit(testing.allocator);
+            return error.Answered;
+        } else |_| try testing.expectEqualStrings(c[1], d.reason);
+    }
+}
+
+test "equality and order of arrays, a NULL and the dimensions counted" {
+    try expect("t", "ARRAY[]::int[] = '{}'");
+    try expect(null, "array_ndims(ARRAY[]::int[])");
+    try expect("f", "'{1}'::int[] = '{NULL}'");
+    try expect("f", "'{NULL}'::int[] = '{1}'");
+    try expect("t", "'{{1}}'::int[] < '{1,1}'");
+    // strings of a jsonb are equal by their bytes, their order is the collation's
+    try expect("f", "ARRAY['\"a\"'::jsonb] = ARRAY['\"b\"'::jsonb]");
+    // a list of arrays is compared one by one, and none after the first that decides
+    try expect("t", "ia IN ('{1,2,3}', ('{1' || '')::int[])");
+    try expectFail(error.InvalidText, "ia IN ('{4}', ('{1' || '')::int[])");
+    try expect("1", "('{{{{{{1}}}}}}'::int[])[1][1][1][1][1][1]");
+}
+
+test "a cast behind an array is one of the array, not of what it was written with" {
+    try expect("{2}", "ARRAY[1.5]::int[]::text[]");
+    try expect("{1,2}", "ARRAY[1,2]::text");
+    try expect("t", "ta @> ARRAY[CASE WHEN i = 2 THEN 'a' ELSE lower('b') END]");
+    try expect("t", "ARRAY[t] = '{b}'");
+}
+
+test "ANY and ALL widen as the operator does: a date past every timestamp is no error" {
+    try expect("f", "timestamp '2026-01-01' = ANY ('{5874897-01-01}'::date[])");
+    try expect("t", "timestamp '2026-01-01' < ANY ('{5874897-01-01}'::date[])");
+    try expect("t", "timestamp '2026-01-01' < ALL ('{5874897-01-01,2026-01-02}'::date[])");
+    try expect("f", "timestamp '2026-01-01' > ALL ('{5874897-01-01}'::date[])");
+    try expect("f", "timestamp '2026-01-01' = ANY (ARRAY[date '5874897-01-01'])");
+    try expect("t", "timestamp '2026-01-01' < ALL (ARRAY[date '5874897-01-01', date '2026-01-02'])");
+    // brought together by the list or by a cast, it is one (22008)
+    try expectFail(error.OutOfRange, "timestamp '2026-01-01' IN (date '5874897-01-01', date '2026-01-02')");
+    try expectFail(error.OutOfRange, "timestamp '2026-01-01' = ANY (ARRAY[date '5874897-01-01', timestamp '2026-01-01'])");
+    try expectFail(error.OutOfRange, "('{294277-01-01}'::date[])::timestamp[]");
+    const berlin = tz.full.find("Europe/Berlin").?;
+    const got = (try run("timestamptz '2026-01-01 00:00+00' < ALL ('{5874897-01-01,2026-01-02}'::date[])", row0, berlin)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("t", got);
+    try expect("t", "t <> ANY ('{b,c}')");
 }
 
 test "a sign before a cast is not the literal's" {
@@ -143,6 +201,8 @@ test "errors while computing, by name" {
     try expectFail(error.InvalidText, "('{1' || '')::int[]");
     try expectFail(error.InvalidText, "('{x}' || '')::int[]");
     try expectFail(error.OutOfRange, "('{40000}' || '')::int2[]");
+    // out of place before out of range
+    try expectFail(error.InvalidText, "('{{1}99999}' || '')::int2[]");
     try expectFail(error.OutOfRange, "'{40000}'::int[]::int2[]");
     try expectFail(error.OutOfRange, "ia[9000000000]");
     // the server's 0A000, 22004, 2202E and 54000
@@ -178,6 +238,9 @@ test "IS NULL of an array column does not read the array" {
     defer testing.allocator.free(b);
     try testing.expectEqualStrings("t", b);
     try testing.expectError(error.InvalidText, run("cardinality(ia)", row, null));
+    // of any other column, what is no value is an error (the server has no such row)
+    row[0] = "x";
+    try testing.expectError(error.InvalidText, run("i IS NULL", row, null));
     // a row shorter than its columns
     var e = try root.compile(testing.allocator, "ia IS NULL", &cols, null);
     defer e.deinit(testing.allocator);

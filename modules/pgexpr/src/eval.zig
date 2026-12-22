@@ -674,7 +674,7 @@ const Ctx = struct {
         if (v == .null) return .null;
         // the factor of an interval: `float8` reads the number itself
         if (mod == .float8) return v;
-        if (mod == .compared) return c.castCompared(v, from, to) catch |e| switch (e) {
+        if (mod == .compared and v != .array) return c.castCompared(v, from, to) catch |e| switch (e) {
             error.OutOfRange => switch (to) {
                 // past either end of the range: below or above every timestamp
                 .timestamp => .{ .timestamp = datetime.beyond(v) },

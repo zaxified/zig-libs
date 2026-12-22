@@ -334,7 +334,7 @@ rule the client cannot compute is simply not checked early.
   **`op ANY/ALL (array)`** picks the operator by the element (`integer = ANY (bigint[])` widens, dates and timestamps compare
   past each other's range), looks at every element whatever the dimensions, answers `false`/`true` for an empty array even
   for a NULL operand, and NULL for a NULL array; an undecided literal is an array of the operand's type. An `ARRAY[…]` there
-  stays the list it was (every element computed). **Equality** wants the same dimensions and bounds and takes two NULLs for
+  is an array as any other (every element computed). **Equality** wants the same dimensions and bounds and takes two NULLs for
   equal; **the order** is by elements (NULL last), then their number, the dimensions, lengths, bounds; **`@>` `<@` `&&`** ignore
   dimensions and match no NULL. `IS NULL` of a column does not read its text. `array_position` of several dimensions (0A000)
   and with a NULL start (22004) and the errors 2202E and 54000 of a literal are `Unsupported`. **Order of texts:** as for
