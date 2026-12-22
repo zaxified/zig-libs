@@ -149,6 +149,15 @@ pub fn hotp(comptime alg: Algorithm, key: []const u8, counter: u64, digits: u5) 
 }
 
 pub const FmtCodeError = error{
+    /// `digits` outside `min_digits..max_digits` (the table lookup `10^digits`
+    /// would be out of bounds; the assert it used to be vanishes in ReleaseFast).
+    InvalidDigits,
+    /// `code >= 10^digits`: the code does not fit the requested width.
+    CodeTooLarge,
+    /// `totpFmt`: `period == 0`.
+    InvalidPeriod,
+    /// `totpFmt`: `unix_time < t0` (this module takes unsigned unix time).
+    TimeBeforeT0,
     /// `out.len < digits`. Returned rather than asserted: `out` is a
     /// caller-supplied buffer, and ReleaseFast compiles the assert (and the
     /// bounds check on the `out[i]` writes below) out together, turning an
@@ -159,14 +168,14 @@ pub const FmtCodeError = error{
 
 /// Write `code` as exactly `digits` ASCII decimal digits, left-padded with
 /// '0', into the front of `out`; returns the written slice `out[0..digits]`.
-/// `out.len < digits` is `error.OutputTooSmall`. Asserts `code < 10^digits`
-/// (a malformed `code`/`digits` pairing is a caller bug, not a runtime
-/// condition — `code` only ever comes from this module's own `hotp`/`totp`,
-/// which cannot produce a value out of range for their own `digits`).
+/// `out.len < digits` is `error.OutputTooSmall`; `digits` outside
+/// `min_digits..max_digits` is `error.InvalidDigits` and `code >= 10^digits`
+/// is `error.CodeTooLarge` (both were asserts, i.e. undefined behaviour in
+/// ReleaseFast, until the 2026-12-22 no-panic sweep).
 pub fn fmtCode(code: u32, digits: u5, out: []u8) FmtCodeError![]u8 {
-    std.debug.assert(digits >= min_digits and digits <= max_digits);
+    if (digits < min_digits or digits > max_digits) return error.InvalidDigits;
     if (out.len < digits) return error.OutputTooSmall;
-    std.debug.assert(code < pow10[digits]);
+    if (code >= pow10[digits]) return error.CodeTooLarge;
     var rem = code;
     var i: usize = digits;
     while (i > 0) {
@@ -180,6 +189,7 @@ pub fn fmtCode(code: u32, digits: u5, out: []u8) FmtCodeError![]u8 {
 /// `hotp` + `fmtCode` in one call: the zero-left-padded ASCII code (what an
 /// authenticator app displays). Returns `out[0..digits]`.
 pub fn hotpFmt(comptime alg: Algorithm, key: []const u8, counter: u64, digits: u5, out: []u8) FmtCodeError![]u8 {
+    if (digits < min_digits or digits > max_digits) return error.InvalidDigits;
     return fmtCode(hotp(alg, key, counter, digits), digits, out);
 }
 
@@ -204,6 +214,9 @@ pub fn totp(comptime alg: Algorithm, key: []const u8, unix_time: u64, period: u3
 /// `totp` + `fmtCode`: the zero-left-padded ASCII code. Returns
 /// `out[0..digits]`.
 pub fn totpFmt(comptime alg: Algorithm, key: []const u8, unix_time: u64, period: u32, t0: u64, digits: u5, out: []u8) FmtCodeError![]u8 {
+    if (digits < min_digits or digits > max_digits) return error.InvalidDigits;
+    if (period == 0) return error.InvalidPeriod;
+    if (unix_time < t0) return error.TimeBeforeT0;
     return fmtCode(totp(alg, key, unix_time, period, t0, digits), digits, out);
 }
 
@@ -219,16 +232,25 @@ pub fn totpFmt(comptime alg: Algorithm, key: []const u8, unix_time: u64, period:
 /// compare itself carries no data-dependent branch on the expected code.
 /// (OTP codes are low-entropy short-lived secrets; the guessing attack to
 /// rate-limit is online submission, per RFC 4226 §7.3.)
+///
+/// Fails closed: `digits` outside `min_digits..max_digits`, `period == 0` or
+/// `unix_time < t0` return false instead of asserting (a verifier fed a wrong
+/// clock or a bad configuration must not crash, and must not accept). Steps
+/// past `maxInt(u64)` are skipped.
 pub fn totpVerify(comptime alg: Algorithm, key: []const u8, unix_time: u64, period: u32, t0: u64, digits: u5, code: u32, skew_steps: u32) bool {
+    if (digits < min_digits or digits > max_digits or period == 0 or unix_time < t0) return false;
     const step = timeStep(unix_time, period, t0);
     const skew: u64 = skew_steps;
     var matched: u1 = 0;
     var i: u64 = 0;
     while (i <= 2 * skew) : (i += 1) {
-        // Candidate step = step - skew + i; skip while it would underflow
-        // below step 0 (i.e. predate t0).
-        if (step + i < skew) continue;
-        const candidate = hotp(alg, key, step + i - skew, digits);
+        // Skip candidates that would underflow below step 0 (i.e. predate t0).
+        // Candidate step = step - skew + i, computed without the intermediate
+        // `step + i` (which can pass maxInt(u64) when the clock is near the top).
+        const cand = if (step >= skew)
+            std.math.add(u64, step - skew, i) catch continue // past maxInt(u64): no such step
+        else if (i >= skew - step) i - (skew - step) else continue;
+        const candidate = hotp(alg, key, cand, digits);
         // Constant-time equality over the 4-byte code representation. A
         // scalar `u32 ==` is already a single-instruction (constant-time)
         // compare, but `timing_safe.eql` makes the intent explicit and
@@ -461,4 +483,46 @@ test {
     _ = @import("stackprobe2_test.zig");
     _ = @import("kat_vectors.zig");
     _ = @import("kat_test.zig");
+}
+
+test "sweep: totpVerify at the top of the step range does not overflow" {
+    const key = "12345678901234567890";
+    const max = std.math.maxInt(u64);
+    // Period 1 at unix_time maxInt(u64): step == maxInt(u64), so the +skew window
+    // end does not exist. The steps that do exist are still checked.
+    const code_at = hotp(.sha1, key, max, 6);
+    const code_before = hotp(.sha1, key, max - 1, 6);
+    try std.testing.expect(totpVerify(.sha1, key, max, 1, 0, 6, code_at, 1));
+    try std.testing.expect(totpVerify(.sha1, key, max, 1, 0, 6, code_before, 1));
+    // No step wraps round to counter 0.
+    try std.testing.expect(!totpVerify(.sha1, key, max, 1, 0, 6, hotp(.sha1, key, 0, 6), 1));
+    // Near the bottom: the same window with a skew that reaches below step 0.
+    try std.testing.expect(totpVerify(.sha1, key, 0, 30, 0, 6, hotp(.sha1, key, 1, 6), 1));
+    try std.testing.expect(!totpVerify(.sha1, key, 0, 30, 0, 6, hotp(.sha1, key, 2, 6), 1));
+}
+
+test "sweep: totpVerify fails closed on a bad configuration or clock" {
+    const key = "12345678901234567890";
+    const c = hotp(.sha1, key, 1, 6);
+    try std.testing.expect(!totpVerify(.sha1, key, 59, 0, 0, 6, c, 1)); // period 0
+    try std.testing.expect(!totpVerify(.sha1, key, 59, 30, 0, 0, 0, 1)); // digits 0
+    try std.testing.expect(!totpVerify(.sha1, key, 59, 30, 0, 10, 0, 1)); // digits 10
+    try std.testing.expect(!totpVerify(.sha1, key, 10, 30, 11, 6, c, 1)); // clock before t0
+    try std.testing.expect(totpVerify(.sha1, key, 59, 30, 0, 6, c, 0)); // the sound call still accepts
+}
+
+test "sweep: fmtCode and the Fmt helpers refuse what used to be an assert" {
+    var out: [16]u8 = undefined;
+    const key = "12345678901234567890";
+    try std.testing.expectError(error.InvalidDigits, fmtCode(1, 0, &out));
+    try std.testing.expectError(error.InvalidDigits, fmtCode(1, 10, &out));
+    try std.testing.expectError(error.CodeTooLarge, fmtCode(1_000_000, 6, &out));
+    try std.testing.expectEqualStrings("999999", try fmtCode(999_999, 6, &out));
+    try std.testing.expectError(error.InvalidDigits, hotpFmt(.sha1, key, 0, 12, &out));
+    try std.testing.expectError(error.InvalidDigits, totpFmt(.sha1, key, 59, 30, 0, 0, &out));
+    try std.testing.expectError(error.InvalidPeriod, totpFmt(.sha1, key, 59, 0, 0, 6, &out));
+    try std.testing.expectError(error.TimeBeforeT0, totpFmt(.sha1, key, 5, 30, 6, 6, &out));
+    try std.testing.expectEqualStrings("287082", try totpFmt(.sha1, key, 59, 30, 0, 6, &out));
+    try std.testing.expectEqualStrings("755224", try totpFmt(.sha1, key, 7, 30, 7, 6, &out)); // unix_time == t0 is step 0
+    try std.testing.expect(totpVerify(.sha1, key, 7, 30, 7, 6, 755224, 0));
 }

@@ -61,19 +61,25 @@ pub const KeyUri = struct {
     counter: u64 = 0,
 
     pub const WrongKind = error{WrongKind};
+    /// `WrongKind` plus the field checks of `totpCode` / `hotpCode`: a
+    /// `KeyUri` built by hand (not by `parse`) can carry any `digits` / `period`.
+    pub const CodeError = error{ WrongKind, InvalidDigits, InvalidPeriod };
 
     /// The TOTP code for `unix_time` (RFC 6238, `t0 = 0`). Runtime-dispatches
     /// `algorithm` to `root.totp`.
-    pub fn totpCode(self: KeyUri, unix_time: u64) WrongKind!u32 {
+    pub fn totpCode(self: KeyUri, unix_time: u64) CodeError!u32 {
         if (self.kind != .totp) return error.WrongKind;
+        if (self.digits < root.min_digits or self.digits > root.max_digits) return error.InvalidDigits;
+        if (self.period == 0) return error.InvalidPeriod;
         return switch (self.algorithm) {
             inline else => |a| root.totp(a, self.secret, unix_time, self.period, 0, self.digits),
         };
     }
 
     /// The HOTP code for `counter` (RFC 4226).
-    pub fn hotpCode(self: KeyUri, counter: u64) WrongKind!u32 {
+    pub fn hotpCode(self: KeyUri, counter: u64) CodeError!u32 {
         if (self.kind != .hotp) return error.WrongKind;
+        if (self.digits < root.min_digits or self.digits > root.max_digits) return error.InvalidDigits;
         return switch (self.algorithm) {
             inline else => |a| root.hotp(a, self.secret, counter, self.digits),
         };
@@ -926,4 +932,21 @@ test "format: digits in label and issuer stay literal; HOTP ignores an out-of-ra
         "otpauth://hotp/x?secret=MZXW6&counter=1",
         try render(&out, .{ .kind = .hotp, .secret = "foo", .account = "x", .counter = 1, .period = max_period + 1 }),
     );
+}
+
+test "sweep: a hand-built KeyUri with a bad digits or period is an error, not an out-of-range table read" {
+    const base: KeyUri = .{ .kind = .totp, .secret = rfc_sha1, .account = "x" };
+    var k = base;
+    k.digits = 10;
+    try testing.expectError(error.InvalidDigits, k.totpCode(59));
+    k.digits = 0;
+    try testing.expectError(error.InvalidDigits, k.totpCode(59));
+    k = base;
+    k.period = 0;
+    try testing.expectError(error.InvalidPeriod, k.totpCode(59));
+    var h: KeyUri = .{ .kind = .hotp, .secret = rfc_sha1, .account = "x", .digits = 31 };
+    try testing.expectError(error.InvalidDigits, h.hotpCode(0));
+    h.digits = 6;
+    try testing.expectEqual(@as(u32, 755224), try h.hotpCode(0));
+    try testing.expectEqual(@as(u32, 287082), try base.totpCode(59));
 }

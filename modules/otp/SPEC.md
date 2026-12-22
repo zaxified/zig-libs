@@ -6,9 +6,9 @@
 
 **Scope:** core — pyotp and pquerna/otp (surveyed 2026-09-30); raised from mvp 2026-09-30 with base32 secrets + `otpauth://` parse/format
 
-**Audit:** review 2026-07-18 · mutation 2026-11-21 (157/160, 3 eq) · src 88437129baafe40b
+**Audit:** review 2026-07-18 · mutation 2026-12-22 (177/181, 4 eq) · src 6b45ed9a225e784d
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OTP_FUZZ) · ct 2026-10-10 (ctgrind: secret through hotp/totp/fmt/verify, SHA-1/256/512, `code` 0 in-file after the truncation fix (was 18); `uri` 0 after base32 went constant-time (was 8))
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OTP_FUZZ) · ct 2026-10-10 (ctgrind: secret through hotp/totp/fmt/verify, SHA-1/256/512, `code` 0 in-file after the truncation fix (was 18); `uri` 0 after base32 went constant-time (was 8)) · panic 2026-12-22 (every pub entry point read; `fmtCode` / `totpFmt` / `KeyUri.totpCode` / `totpVerify` now report a bad digits, period, clock or oversized code instead of asserting, and `totpVerify` no longer overflows near the top of the step range; 2 LOW noted)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -52,11 +52,13 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `offset + 4 ≤ 19 ≤ mac_length` for every supported hash, so the slice
   is always in bounds. `dynamicTruncate` is exported so the RFC 4226 §5.4
   intermediate value (count 0 → `1284755224`) is directly assertable.
-- **Digits**: 1..9, asserted (not an error union — an out-of-range
-  `digits` is a caller bug). 9 is the hard ceiling: `P < 2^31 < 10^10`
+- **Digits**: 1..9. `hotp` / `totp` assert it (they return a plain number, not an
+  error union); `fmtCode`, `hotpFmt`, `totpFmt`, `totpVerify` and `KeyUri.totpCode` / `hotpCode`
+  check it and report it (error or `false`). 9 is the hard ceiling: `P < 2^31 < 10^10`
   and `10^d` must fit in `u32`. RFC deployments use 6..8.
 - **TOTP**: `T = floor((unix_time - t0) / period)`, unsigned unix time
-  (pre-1970 out of scope, asserted), `period != 0` asserted. RFC defaults
+  (pre-1970 out of scope; `timeStep` / `totp` assert it, `totpFmt` returns `error.TimeBeforeT0`,
+  `totpVerify` returns false), `period != 0` (same split). RFC defaults
   `period = 30`, `t0 = 0` are the caller's to pass — no hidden defaults.
 - **Verification** (`totpVerify`): checks the code against all steps in
   `±skew_steps` (RFC 6238 §5.2), skipping steps that would underflow
@@ -164,9 +166,14 @@ Format: Google Authenticator "Key Uri Format"
   algorithms that library has): 320,000 cases (seeds 1 and 2), identical code strings. Run through `hw run`.
 - **Mutation run:** Whole-module mutation run (mutant schemata, ReleaseSafe; 160 mutants over `root.zig` and `otpauth.zig`: truncation, `totpVerify`/`hotpVerify`/`hotpResync` windows and compares, `fmtCode`, `parse`, `format`): 157 killed, 3 equivalent, 0 open. Equivalent: an empty query pair (`pair.len == 0` skip: its empty name matches no known parameter and is ignored anyway); `secret=` with the explicit `value.len == 0` check removed and the `n == 0` check removed (each alone: an empty value decodes to 0 bytes and the other check yields the same `InvalidSecret`; for a non-empty value the decoder never returns 0 bytes, because `=`-only text fails `.padding = .optional`). Not mutated: the comptime `Hmac` type selection (pinned by every RFC vector).
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`dynamicTruncate`, `hotp`, `hotpFmt`, `fmtCode`, `timeStep`, `totp`, `totpFmt`, `totpVerify`, `hotpVerify`, `hotpResync`, `otpauth.parse`, `format`, `KeyUri.totpCode`, `KeyUri.hotpCode`) was read for `assert` / `unreachable` on caller data, casts, length arithmetic, bounds and unbounded work. `parse` is clean: it caps the URI at 2048 bytes, decodes into the caller's buffer after a `buf.len` check, uses checked `mul` / `add` for the numbers, and `@intCast` follows a 6..8 range check; the one `catch unreachable` in `format` encodes 40-byte chunks into an exactly sized 64-byte buffer. Findings: (MED) `totpVerify` computed `step + i` before subtracting the skew, which overflowed when the clock was near the top of the range (a `u64` clock with a small period, skew 1 and up): a panic in Debug / ReleaseSafe, a wrapped, wrong candidate in ReleaseFast. It now computes `step - skew + i` with a checked add and skips a step past `maxInt(u64)`. (MED) `totpVerify` also asserted `period != 0`, `unix_time >= t0` and the digits range (a bad configuration, or a clock behind `t0`, was UB in ReleaseFast): it now returns false. (MED) `fmtCode` asserted `digits` in range (an out-of-range table read in ReleaseFast) and `code < 10^digits` (higher digits silently dropped): `error.InvalidDigits` / `error.CodeTooLarge`; `hotpFmt` and `totpFmt` check their digits, period and clock first (`InvalidPeriod`, `TimeBeforeT0`). (MED) `KeyUri.totpCode` / `hotpCode` on a hand-built `KeyUri` (digits 0 or 10..31, period 0) reached the same asserts: `error.InvalidDigits` / `error.InvalidPeriod` (new `KeyUri.CodeError`). Each has a test that crashes without the fix.
+
+**Delta mutation 2026-12-22 (sweep diff, 21 mutants):** the digits / code-range / period / clock checks of `fmtCode`, `hotpFmt`, `totpFmt`, `totpVerify`, `KeyUri.totpCode` / `hotpCode` (each dropped, and the boundary comparisons flipped), and the candidate-step arithmetic of `totpVerify` (both guards and the checked add); 20 killed, 1 equivalent (`step > skew` for `step >= skew`: at equality both arms give the same candidate), 0 open. Instruments deleted.
+
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `hotp`, `timeStep` and `totp` (`src/root.zig`, the `std.debug.assert` calls on `digits`, `period != 0` and `unix_time >= t0`) return a plain number, so a bad argument is UB in ReleaseFast. They are documented caller contracts and every checked entry point in front of them (`*Fmt`, `totpVerify`, `KeyUri`) now validates first; an error-union return would break every caller, so this waits for an API revision.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `totpVerify` has no cap on `skew_steps` (a `u32`): `maxInt(u32)` is 2^33 HMACs. `hotpVerify` caps its window (`max_hotp_window`, `error.WindowTooLarge`). The value is caller configuration, never peer data; a cap needs a new failure channel (the function returns `bool`) and so a signature change.
 
 ## Anchoring
 

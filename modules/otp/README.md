@@ -51,7 +51,7 @@ pub fn totpVerify(comptime alg: Algorithm, key: []const u8, unix_time: u64, peri
 pub fn fmtCode(code: u32, digits: u5, out: []u8) FmtCodeError![]u8;
 ```
 
-`digits` must be 1..9 (asserted); authenticator apps use 6..8. Codes are
+`digits` must be 1..9 (`hotp` / `totp` assert it; `fmtCode`, the `*Fmt` helpers, `totpVerify` and `KeyUri` code methods report it as an error or `false`); authenticator apps use 6..8. Codes are
 returned as numbers — use the `*Fmt` helpers (or `fmtCode`) for the exact
 zero-left-padded string an app displays (e.g. `07081804`).
 
