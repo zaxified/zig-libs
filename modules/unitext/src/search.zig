@@ -225,10 +225,11 @@ const unaccent_blocks = blk: {
 /// full canonical decomposition (already in canonical order), the filter
 /// (drop Mn, map `unaccent_letters`, expand `unaccent_expansions`), then
 /// NFC. When the filter changes nothing that is NFC(cp): the one code point
-/// of a singleton decomposition (U+2126 OHM SIGN -> U+03A9, the CJK compatibility
-/// ideographs), else cp itself when its NFC_QC is Yes. When it changes something and leaves only ASCII
-/// (nothing composes into or out of ASCII alone) or a single code point of
-/// the decomposition (which has none of its own), NFC has nothing to do.
+/// of a singleton decomposition (U+2126 OHM SIGN -> U+03A9, the CJK
+/// compatibility ideographs), else cp itself when its NFC_QC is Yes. When it
+/// changes something and leaves only ASCII (nothing composes into or out of
+/// ASCII alone) or a single code point of the decomposition (which has none
+/// of its own), NFC has nothing to do.
 fn foldDirect(cp: u21, out: *[fold_max]u8) ?usize {
     // A Hangul syllable is not in the table, so it reads as its own
     // decomposition: its jamo (Lo, outside the unaccent lists) would pass
@@ -353,8 +354,9 @@ test "foldOne: every code point equals the definition, within its buffers" {
         std.debug.print("foldDirect leaves {d} code points undecided\n", .{undecided});
         return error.TestUnexpectedResult;
     }
-    // Latin-1 and Latin Extended-A are decided by the flat table, none left undecided.
-    for (0xC0..0x180) |c| try std.testing.expect(flat_fold[c] != flat_slow);
+    // Every two-byte code point is decided by the flat table (Unicode 18.0);
+    // `flat_slow` stays for tables where that would not hold.
+    for (0x80..flat_n) |c| try std.testing.expect(flat_fold[c] != flat_slow);
 }
 
 fn expectMatch(haystack: []const u8, needle: []const u8, want: ?[]const u8) !void {
@@ -441,6 +443,11 @@ test "findFolded: an ill-formed byte matches only the same ill-formed byte (revi
     try expectMatch(&h, &long, null);
     try expectMatch(&h, "\xD0zx", "\xD0zx");
     try expectMatch("\xE0\xA0", "\xE0\xA0", "\xE0\xA0");
+    // two different ill-formed bytes never match each other (both decode to
+    // U+FFFD, which must not be what is compared)
+    try expectMatch("a\x80b", "\xFFb", null);
+    try expectMatch("\xC3x", "\xFFx", null);
+    try expectMatch("\xC3x", "\xC3X", "\xC3x");
 }
 
 test "findFolded: a long haystack moves the window, offsets stay in the original bytes" {
