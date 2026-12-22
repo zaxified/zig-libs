@@ -453,8 +453,8 @@ const Translator = struct {
             if (q.fixed) try t.out.print(t.a, "{{{d}}}", .{q.min}) else try t.out.print(t.a, "{{{d},{d}}}", .{ q.min, m });
         } else try t.out.print(t.a, "{{{d},}}", .{q.min});
         if (q.lazy) try t.emit("?");
-        // a quantifier of a quantifier is the server's error
-        if (try t.tok()) |c| if (c == '*' or c == '+' or c == '?' or (c == '{' and t.boundFollows())) return t.bad("a quantifier after a quantifier");
+        // a quantifier right after this one is the server's error too: the
+        // next atom finds it with nothing before it
         if (q.fixed) return atom_.greed;
         return if (q.lazy) .lazy else .greedy;
     }
@@ -498,14 +498,13 @@ const Translator = struct {
         return q;
     }
 
-    /// A count of a bound, at most 255 (`DUPMAX`).
+    /// A count of a bound, at most 255 (`DUPMAX`). Leading zeros count
+    /// for nothing (`scannum`: `{0001}` is 1), so the value saturates
+    /// instead of the digits being counted.
     fn number(t: *Translator) Error!u32 {
         var n: u32 = 0;
-        var digits: usize = 0;
         while (t.pos < t.src.len and std.ascii.isDigit(t.src[t.pos])) : (t.pos += 1) {
-            digits += 1;
-            if (digits > 3) return t.bad("a bound above 255");
-            n = n * 10 + (t.src[t.pos] - '0');
+            n = @min(n * 10 + (t.src[t.pos] - '0'), 256);
         }
         if (n > 255) return t.bad("a bound above 255");
         return n;
@@ -730,7 +729,9 @@ const Translator = struct {
                     },
                     '[' => blk: {
                         const n = try t.peek() orelse return t.bad("a bracket expression without its end");
-                        if (n == '.' or n == '=' or n == ':') return t.bad("a range that ends with a class or a collating element");
+                        // `[a-[.z.]]` is a range to a collating element (`brackpart`)
+                        if (n == '.') return t.refuse("a collating element or an equivalence class");
+                        if (n == '=' or n == ':') return t.bad("a range that ends with a class");
                         break :blk e;
                     },
                     else => e,

@@ -358,6 +358,15 @@ EDGES = [
     r"regexp_replace(t, 'X', '-', 0)", r"regexp_replace(t, 'X', '-', 1, -1)", r"regexp_replace(t, '', '-', 'g')", r"regexp_replace(t, 'X', '-', 'gz')",
     r"regexp_replace(t, 'X', NULL)", r"regexp_replace(t, 'X', '-', 'gi')", r"regexp_replace(t, 'ř|ž', '_', 'g')", r"regexp_replace(t, '(b)', '<\&>')",
     r"regexp_replace(t, 'X', '-', '1')", r"regexp_replace(t, 'X', '-', 3, 1)", r"regexp_replace(t, 'X', '-', 1, 5)", r"regexp_replace(t, '^', '>', 'g')",
+    "similar_to_escape('[#\"]a', '#')", r"similar_to_escape('[a\]b', '#')", r"similar_to_escape('[[:digit:]%]')", r"'aa{' ~ 'a*{'", r"'b1' ~ '^\u00621$'",
+    r"'-' ~ '[-a]'", r"'a' ~ '[a-a]'", r"'A' ~ '[a]'", r"'B' ~ '[a-c]'", r"'abc' ~ '***='", r"'abc' ~ '(?q).'", r"'a.c' ~ '(?q).'", r"'ž5' ~ '[[:xdigit:]]'",
+    r"'a' ~* '[[:upper:]]'", r"regexp_substr('aab', 'a+b*?')", r"t ~ '{1}a'", r"t ~ '(?i'", r"t ~ 'a{12345678901}'", r"'ž' ~ '\ž'", r"E'a\nb' ~ 'a.b'",
+    r"t ~ lower('ABC')", r"t ~ upper(t)", "substring(t similar '%*#\"a#\"' escape '#')",
+    "substring('žlutý' similar '%#\"%#\"_' escape '#')", "substring('žýž' similar '_#\"%#\"' escape '#')", r"'x' ~ '[^a-zc]'", r"'a' ~ '(?i.a'", r"t ~ 'a*{2}'", r"t ~ 'a{2x'", r"t ~ 'a{2,3x'",
+    # no edge with U+10FFFF in a literal: it is lost between psql and this file (the
+    # expression comes back without it while the answer was computed with it), so
+    # a class's complement reaching U+10FFFF is a unit test in regex_test.zig
+    r"'a' ~ 'a{0001}'", r"'aa' ~ '^a{0002}$'", r"t ~ 'a{2550}'", r"'!' ~ '\ca'", "'\x01' ~ '\\ca'", "'a\x07' ~ 'a\\007'", "'\x018' ~ '^\\018$'",
     r"regexp_replace(t, '$', '<', 'g')", r"regexp_replace(t, 'b', '\&\&', 'g')", r"regexp_replace(t, '.', '\0', 'g')", r"regexp_replace(t)",
 ]
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",

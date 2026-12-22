@@ -53,6 +53,21 @@ test "regular expressions the server reads and the module refuses before any row
     try expectRefused("t ~ '[[=a=]]'", "collating");
     try expectRefused("t ~ '\\x000000041'", "eight digits");
     try expectRefused("t ~ '[^\\x00-\\U0010FFFF]'", "nothing");
+    // a surrogate is a character of the server's pattern, never of a text
+    try expectRefused("t ~ '\\uD800'", "no character");
+    try expectRefused("t ~ '\\uDFFF'", "no character");
+    try expectRun("f", .simple, "t ~ '\\uD7FF|\\uE000'", "a", null);
+    // the complement of a class reaches U+10FFFF (PostgreSQL 17.12: t; the oracle's
+    // output loses U+10FFFF, so the vectors cannot hold it)
+    try expectRun("t", .simple, "t ~ '[^\\x01-\\x10FFFE]'", "\u{10FFFF}", null);
+    try expectRun("f", .simple, "t ~ '[^\\x01-\\x10FFFF]'", "\u{10FFFF}", null);
+    // a range may end with a collating element on the server
+    try expectRefused("t ~ '[a-[.z.]]'", "collating");
+    // case-insensitive ranges walk at most 100,000 characters
+    try expectRun("t", .simple, "t ~* '[\\x0001-\\x186A0]'", "a", null);
+    try expectRefused("t ~* '[\\x0001-\\x186A1]'", "too many");
+    // the parts of a SIMILAR substring are split between characters, never inside one
+    try expectRun("žlut", .simple, "substring(t similar '%#\"%#\"_' escape '#')", "žlutý", null);
     var deep: [256]u8 = undefined;
     const opens: []const u8 = comptime &@as([101]u8, @splat('('));
     const closes: []const u8 = comptime &@as([101]u8, @splat(')'));
@@ -63,6 +78,8 @@ test "regular expressions the server reads and the module refuses before any row
     try expectRefused("regexp_count(t, 'x(a+?)')", "shortest");
     try expectRefused("substring(t from 'a{1,3}?b*')", "shortest");
     try expectRefused("regexp_replace(t, '.??', '-')", "shortest");
+    // a count without a range keeps what it repeats: still the shortest
+    try expectRefused("regexp_substr(t, '(?:a+?){2}')", "shortest");
     // what parentheses match follows Spencer's rules, not the engine's
     try expectRefused("substring(t from '(b)')", "parentheses");
     try expectRefused("regexp_instr(t, 'b', 1, 1, 0, '', 1)", "subexpression");
@@ -81,10 +98,10 @@ test "regular expressions the server reads and the module refuses before any row
 
 test "a pattern the server refuses is the error of a row that is not null" {
     for ([_][]const u8{
-        "t ~ '('",                           "t ~ 'a{2,1}'", "t ~ 'a**'",                "t ~ '[z-a]'",              "t ~ '\\q'",
-        "t ~ '[[:foo:]]'",                   "t ~ '(?z)a'",  "regexp_like(t, 'a', 'g')", "regexp_like(t, 'a', 'z')", "regexp_count(t, 'a', 1, 'g')",
+        "t ~ '('",             "t ~ 'a{2,1}'",    "t ~ 'a**'",                         "t ~ '[z-a]'",              "t ~ '\\q'",
+        "t ~ '[[:foo:]]'",     "t ~ '(?z)a'",     "regexp_like(t, 'a', 'g')",          "regexp_like(t, 'a', 'z')", "regexp_count(t, 'a', 1, 'g')",
         "t ~ '[ǅ-ǅ'",
-        "regexp_replace(t, 'a', 'b', 'gz')", "t ~ p",
+        "t ~ '[!-[:alpha:]]'", "t ~ '[!-[=a=]]'", "regexp_replace(t, 'a', 'b', 'gz')", "t ~ p",
     }) |src| {
         try expectRun(null, .simple, src, null, "(");
         try testing.expectError(error.Unsupported, run(.simple, src, "abc", "("));

@@ -10,6 +10,11 @@
 //! of the table, a computed field shown before the record is saved, the text
 //! `pg_get_constraintdef` prints (its casts, `= ANY (ARRAY[…])`, `~~`).
 //!
+//! Regular expressions (`~`, `SIMILAR TO`, `substring … FROM pattern`, the
+//! `regexp_*` functions) run on the `regex` module, the pattern rewritten
+//! from PostgreSQL's ARE language in `are.zig`; what that engine cannot
+//! match exactly as the server's does is refused.
+//!
 //! `compile` refuses what it does not know (`error.Unsupported`) instead of
 //! guessing: the caller leaves such a rule to the server. So do values it
 //! has no form for while computing.
@@ -25,7 +30,7 @@ const eval = @import("eval.zig");
 const tz = @import("tz");
 
 pub const meta = .{
-    .doc = "A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server",
+    .doc = "A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, regular expressions and SIMILAR TO, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,

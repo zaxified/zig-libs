@@ -760,7 +760,6 @@ pub const Parser = struct {
         try p.texts(&.{ a, b }, "a regular expression takes texts");
         const pattern = try p.coerce(b, .text);
         const f = if (flags) |x| try p.coerce(x, .text) else null;
-        if (f) |x| if (x.type != .text) return p.fail(error.TypeMismatch, "the flags are a text");
         return p.node(.bool, .{ .regex = .{
             .arg = try p.coerce(a, .text),
             .pattern = pattern,
@@ -1515,7 +1514,7 @@ pub const Parser = struct {
                 use = .replace;
                 if (args.len < 3) return p.fail(error.TypeMismatch, "the number of arguments");
                 // the fourth argument is the flags or the start: a literal is a text, as the server prefers
-                if (args.len == 4 and (args[3].unknown or args[3].type == .text)) {
+                if (args.len == 4 and args[3].type == .text) {
                     const with_start = try p.arena.alloc(*const Node, 5);
                     @memcpy(with_start[0..3], args[0..3]);
                     with_start[3] = try p.node(.int4, .{ .constant = one });
@@ -1648,7 +1647,7 @@ pub const Parser = struct {
         try p.need(.rparen);
         args = args[0..n];
         // a literal FROM beside a number FOR is a number too: substring(text, int, int)
-        const third_text = n == 3 and (args[2].unknown or args[2].type == .text);
+        const third_text = n == 3 and args[2].type == .text;
         if (n >= 2 and (args[1].type == .text and !args[1].unknown or args[1].unknown and (n == 2 or third_text))) {
             if (n == 3) return p.similarSubstring(args);
             try p.texts(args, "a regular expression takes texts");
