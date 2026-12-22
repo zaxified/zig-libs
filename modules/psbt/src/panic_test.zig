@@ -36,6 +36,14 @@ test "panic sweep: accessors on hand-built records of the wrong length answer nu
     var sighash = [_]psbt.Record{.{ .keytype = psbt.input_key.SIGHASH_TYPE, .keydata = &.{}, .value = "abc" }};
     try testing.expectEqual(@as(?u32, null), psbt.inputSighashType(.{ .records = &sighash }));
 
+    // Too long is as wrong as too short: the first four bytes are not the value.
+    var long_version = [_]psbt.Record{.{ .keytype = psbt.global_key.VERSION, .keydata = &.{}, .value = "\x02\x00\x00\x00\x00" }};
+    const pl: psbt.Psbt = .{ .global = .{ .records = &long_version }, .inputs = &.{}, .outputs = &.{} };
+    try testing.expectEqual(@as(?u32, null), pl.version());
+    try testing.expectEqual(@as(u32, 0), pl.psbtVersion());
+    var long_sighash = [_]psbt.Record{.{ .keytype = psbt.input_key.SIGHASH_TYPE, .keydata = &.{}, .value = "\x01\x00\x00\x00\x00" }};
+    try testing.expectEqual(@as(?u32, null), psbt.inputSighashType(.{ .records = &long_sighash }));
+
     const pk: [33]u8 = @splat(2);
     for ([_][]const u8{ "", "abc", "abcdef", "abcdefg" }) |value| {
         var bip32 = [_]psbt.Record{.{ .keytype = psbt.input_key.BIP32_DERIVATION, .keydata = &pk, .value = value }};
@@ -58,4 +66,11 @@ test "panic sweep: extract refuses a hand-built Psbt with more input maps than t
     var maps = [_]psbt.Map{ .{ .records = &fin }, .{ .records = &fin } };
     const ps: psbt.Psbt = .{ .global = made.global, .inputs = &maps, .outputs = made.outputs };
     try testing.expectError(error.MissingRequiredField, psbt.extract(a, ps));
+
+    // Fewer input maps than inputs: not a transaction with the last input left out.
+    var tx = oneInputTx();
+    tx.vin = @constCast(&[_]bitcointx.TxIn{ tx.vin[0], .{ .prevout = .{ .txid = @splat(1), .vout = 1 }, .script_sig = &.{}, .sequence = 0xffffffff } });
+    const two = try psbt.fromUnsignedTx(a, tx);
+    const short: psbt.Psbt = .{ .global = two.global, .inputs = maps[0..1], .outputs = two.outputs };
+    try testing.expectError(error.MissingRequiredField, psbt.extract(a, short));
 }
