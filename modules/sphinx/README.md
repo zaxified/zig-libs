@@ -82,6 +82,9 @@ WITHOUT their bigsize length prefix — `construct` adds it per hop):
 var secrets: [n]sphinx.HopSecret = undefined;
 try sphinx.deriveHopSecrets(&session_key, hop_pubkeys, &secrets);
 
+// `session_key`: 32 fresh random octets for EVERY packet. All hop keys and
+// stream-cipher pads derive from it, so two packets under one key and route
+// expose the XOR of their payloads.
 const pkt = try sphinx.construct(&session_key, hop_pubkeys, hop_payloads, associated_data);
 
 const result = try sphinx.process(&node_privkey, pkt, associated_data);

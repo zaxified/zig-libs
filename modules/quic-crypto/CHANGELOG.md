@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING:** `headerprot.computeMaskAes` / `computeMaskChaCha20` return `HeaderProtectionError!Mask` and `HeaderProtectionError` gains `InvalidKeyLength` and `InvalidPacketNumberLength` (returned by `apply`): add `try` at the mask call and, in an exhaustive `switch`, the two branches. A wrong key length or a `pn_len` outside 1..4 was an `unreachable` / assert (undefined behaviour in ReleaseFast: a key read past the slice, a mask read past its end); the packet is left unchanged.
 - **2026-12-08** — `packet_burn` is 28 KiB on std's software AES backend (the AES-256 header-protection mask reached 25.0 KiB there, ReleaseFast `-Dcpu=x86_64`; the stack probe was red at 4 KiB); AES hardware unchanged.
 - **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** the AES header-protection mask builds its key schedule with `aesct` (new dependency) instead of std's `initEnc`, which on std's software AES backend (x86-64 without AES-NI/AVX, arm64 without the Crypto Extensions) indexes an S-box by the secret key bytes. Same bytes; the context is wiped after use.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — `Keyed.initInto` (appended to `src/stackprobe_test.zig`). Clean. Test only.

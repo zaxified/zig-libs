@@ -88,7 +88,10 @@ the original left off (same ciphertexts and signatures from an outbound
 session, same decrypts and refusals from an inbound one; the inbound
 `signing_key_verified` flag is kept — `exportAt`/`fromExportedKey` drops
 it). A pickle is a snapshot: restoring an outbound one rewinds the ratchet, so
-never resume the same one twice (message indices would be reused). See
+never resume the same one twice (message indices would be reused, and with them
+the AES key and IV). Store the new pickle durably after every `encrypt` and
+BEFORE the message is sent; if the age of a pickle is not certain, drop it and
+start a new outbound session (`init`). See
 [SPEC.md](SPEC.md) "Session pickles" for the layout.
 
 ```zig

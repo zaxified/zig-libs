@@ -75,7 +75,7 @@ const n = try P.seal(&k.key, k.iv, packet_number, header_bytes, payload, &out);
 // receiver: const m = try P.open(&k.key, k.iv, pn, header_bytes, ciphertext, &buf);
 
 // §5.4 header protection.
-const mask = quic.headerprot.computeMaskAes(&k.hp, sample);
+const mask = try quic.headerprot.computeMaskAes(&k.hp, sample);
 try quic.headerprot.apply(packet, .long, pn_offset, pn_len, mask);          // send
 const r = try quic.headerprot.remove(packet, .long, pn_offset, mask);        // receive => r.pn_len
 ```

@@ -780,6 +780,8 @@ pub fn Session(comptime suite: Suite) type {
             const limits = suite.receive.spec;
             // With `evict_oldest` a full store makes room at commit instead of refusing.
             const store_limit: usize = if (evicts) std.math.maxInt(usize) else limits.max_skip_store;
+            // `nr` would have to count past this one.
+            if (header.n == std.math.maxInt(u32)) return error.MessageKeyNotAvailable;
             // 1. Already skipped? Try that stored key first (spec
             //    TrySkippedMessageKeys). Only remove it on a successful open,
             //    so a tampered replay does not consume a still-valid key.
@@ -1331,6 +1333,22 @@ pub fn Session(comptime suite: Suite) type {
             // (the older pending ones are zeroed by the caller's defer).
             const start = pending.len -| store_cap;
             const fresh = pending[start..];
+            // A peer that reuses a ratchet key makes us skip the same (key, n)
+            // again: the older entry goes, from the table and from the order,
+            // which must stay one entry per stored key.
+            var repeated = false;
+            for (fresh) |e| if (self.mkskipped.contains(e.key)) {
+                self.dropSkipped(e.key);
+                repeated = true;
+            };
+            if (repeated) {
+                var kept: usize = 0;
+                for (self.skip_order.items) |k| if (self.mkskipped.contains(k)) {
+                    self.skip_order.items[kept] = k;
+                    kept += 1;
+                };
+                self.skip_order.shrinkRetainingCapacity(kept);
+            }
             const overflow = (self.mkskipped.count() + fresh.len) -| store_cap;
             for (self.skip_order.items[0..overflow]) |old| self.dropSkipped(old);
             if (overflow > 0) self.skip_order.replaceRangeAssumeCapacity(0, overflow, &.{});
@@ -2849,4 +2867,23 @@ test "persistence: a receiving chain key without a remote ratchet key is refused
     std.mem.writeInt(u32, raw[State.fixed_length + 32 - 4 ..][0..4], 0, .little);
     var st: State = undefined;
     try testing.expectError(error.InvalidState, State.fromBytes(testing.allocator, &raw, &st));
+}
+
+test "sweep: a message numbered 2^32 - 1 is refused, not counted past the counter" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSession(io);
+    defer p.alice.deinit(testing.allocator);
+    defer p.bob.deinit(testing.allocator);
+    try sendRecv(&p.alice, &p.bob, "first", io);
+
+    // A peer holding the chain key can seal any number; `encrypt` will not.
+    const step = kdfCk(p.alice.cks.?);
+    const header: Header = .{ .dh = p.alice.dhs.public_key, .pn = 0, .n = std.math.maxInt(u32) };
+    const sealed = try State.seal(testing.allocator, step.mk, header, "last", &p.alice.ad);
+    defer testing.allocator.free(sealed.ct);
+    p.bob.ckr = p.alice.cks;
+    p.bob.nr = std.math.maxInt(u32);
+    try testing.expectError(error.MessageKeyNotAvailable, p.bob.decrypt(testing.allocator, header, sealed.ct, io));
 }

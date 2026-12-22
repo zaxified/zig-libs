@@ -121,7 +121,7 @@ pub const Message = struct {
     /// For a decoded message this is the RECEIVED range verbatim, never a
     /// re-encoding. Caller frees.
     pub fn macBytes(self: *const Message, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        if (self.received_signed) |s| return allocator.dupe(u8, s[0 .. s.len - wire_mac_len]);
+        if (self.received_signed) |s| return allocator.dupe(u8, s[0..s.len -| wire_mac_len]);
         return encodePayload(allocator, self.message_index, self.ciphertext);
     }
 
@@ -895,4 +895,19 @@ fn messageRound(smith: *std.testing.Smith, knobs: *MessageKnobs) !void {
         knobs.from_b64 += 1;
         m.deinit(allocator);
     } else |_| {}
+}
+
+test "sweep: a hand-built Message with a short received span does not index before it" {
+    var short = [_]u8{ version, 0x08, 0x00 };
+    var ct: [16]u8 = @splat(0);
+    const msg: Message = .{
+        .message_index = 0,
+        .ciphertext = &ct,
+        .mac = @splat(0),
+        .signature = @splat(0),
+        .received_signed = &short,
+    };
+    const got = try msg.macBytes(testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 0), got.len);
 }

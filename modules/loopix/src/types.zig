@@ -168,6 +168,9 @@ pub const LoopixConfig = struct {
         if (self.providers > self.clients) return error.InvalidConfig;
         if (self.fetch_batch == 0 or self.fetch_batch > 16) return error.InvalidConfig; // protocol.max_fetch_batch
         if (self.fetch_period == 0 or self.real_period == 0 or self.cover_mean_interval == 0) return error.InvalidConfig;
+        // Periods are added to the clock and sampled as delays: bounded, so neither overflows.
+        const periods = [_]Time{ self.real_period, self.cover_mean_interval, self.fifo_delay, self.fetch_period, self.loop_slack, self.mix_loop_interval };
+        for (periods) |p| if (p > 1 << 20) return error.InvalidConfig;
         // Holds are carried as u32 and drawn through f64; keep the mean far
         // from where either stops being exact.
         if (self.mean_delay > 1 << 20) return error.InvalidConfig;
@@ -447,17 +450,17 @@ pub const MixHeader = struct {
 
     /// The mix this packet should be AT right now (valid while `hop < n_hops`).
     pub fn currentMix(self: MixHeader) NodeId {
-        return self.route[self.hop];
+        return self.route[@min(self.hop, max_hops - 1)];
     }
 
     /// Where this packet goes next: the next mix, or the destination client
     /// once the last mix has been cleared.
     pub fn nextHop(self: MixHeader) NodeId {
-        return self.route[self.hop + 1];
+        return self.route[@min(@as(usize, self.hop) + 1, max_hops - 1)];
     }
 
     pub fn atLastMix(self: MixHeader) bool {
-        return self.hop + 1 == self.n_hops;
+        return @as(u16, self.hop) + 1 == self.n_hops;
     }
 };
 
@@ -730,4 +733,27 @@ test "corpus: every header reaches decode, and the decoded count is pinned" {
     // and 0 hops — the same empty slice ten times. After:
     try testing.expectEqual(@as(usize, 5), decoded);
     try testing.expectEqual(@as(usize, 15), hops);
+}
+
+test "sweep: every period in the config is bounded" {
+    const huge: Time = (1 << 20) + 1;
+    const fields = [_][]const u8{ "real_period", "cover_mean_interval", "fifo_delay", "fetch_period", "loop_slack", "mix_loop_interval" };
+    inline for (fields) |name| {
+        var cfg: LoopixConfig = .{};
+        @field(cfg, name) = 1 << 20;
+        try cfg.validate();
+        @field(cfg, name) = huge;
+        try testing.expectError(error.InvalidConfig, cfg.validate());
+    }
+}
+
+test "sweep: the hop accessors stay inside the route" {
+    var h: MixHeader = .{ .kind = .real, .id = 1, .hop = max_layers, .n_hops = max_layers, .route = .{ 1, 2, 3, 4, 5, 6, 7 } };
+    try testing.expectEqual(@as(NodeId, 7), h.currentMix());
+    try testing.expectEqual(@as(NodeId, 7), h.nextHop());
+    h.hop = 255;
+    h.n_hops = 0;
+    try testing.expectEqual(@as(NodeId, 7), h.currentMix());
+    try testing.expectEqual(@as(NodeId, 7), h.nextHop());
+    try testing.expect(!h.atLastMix());
 }

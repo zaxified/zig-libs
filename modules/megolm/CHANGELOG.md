@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **FIX:** `Message.macBytes` on a hand-built `Message` whose `received_signed` is shorter than the MAC indexed before the slice; it now yields an empty MAC input.
 - **2026-12-06** — The strict signature check moved from the private `src/edverify.zig` to `ct25519.verifyEd25519Dalek`, shared with `olm`; same accept/reject set. `meta.deps` gains `ct25519`.
 - **2026-12-06** — **FIX (behaviour change, no API change):** message and session-key signatures are verified like vodozemac 0.12.0's `verify_strict` (new private `src/edverify.zig`): cofactorless equation, small-order public key or R refused. `Signature.verify` (cofactored) accepted a key holder's signature with a small-order R, so one message had several valid signatures. `InvalidSignature` is returned for them from `SessionKey.decode` and `InboundGroupSession.decrypt`; honest signatures are unaffected. SPEC *vodozemac 0.12.0 and the Soatok critique* records the re-check (0.11.0 to 0.12.0 has no Megolm wire/ratchet change) and per-finding verdicts. Scope now 0.12.0.
 
