@@ -203,6 +203,15 @@ test "the depth of an array counts for what is around it" {
     var e = try root.compile(testing.allocator, w.buffered()["t = ANY (".len .. w.end - 1], &cols, null);
     e.deinit(testing.allocator);
     try testing.expectError(error.TooDeep, root.compile(testing.allocator, w.buffered(), &cols, null));
+    // one level less fits: no cast stands where the types agree
+    for ([_][2][]const u8{ .{ "t = ANY (ARRAY[t", "])" }, .{ "array_position(ARRAY[t", "], t)" } }) |c| {
+        w.end = 0;
+        try w.writeAll(c[0]);
+        for (0..root.max_depth - 3) |_| try w.writeAll("||t");
+        try w.writeAll(c[1]);
+        var fits = try root.compile(testing.allocator, w.buffered(), &cols, null);
+        fits.deinit(testing.allocator);
+    }
 }
 
 test "a sign before a cast is not the literal's" {
