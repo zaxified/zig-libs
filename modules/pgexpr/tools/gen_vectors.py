@@ -363,11 +363,24 @@ EDGES = [
     r"'a' ~* '[[:upper:]]'", r"regexp_substr('aab', 'a+b*?')", r"t ~ '{1}a'", r"t ~ '(?i'", r"t ~ 'a{12345678901}'", r"'ž' ~ '\ž'", r"E'a\nb' ~ 'a.b'",
     r"t ~ lower('ABC')", r"t ~ upper(t)", "substring(t similar '%*#\"a#\"' escape '#')",
     "substring('žlutý' similar '%#\"%#\"_' escape '#')", "substring('žýž' similar '_#\"%#\"' escape '#')", r"'x' ~ '[^a-zc]'", r"'a' ~ '(?i.a'", r"t ~ 'a*{2}'", r"t ~ 'a{2x'", r"t ~ 'a{2,3x'",
-    # no edge with U+10FFFF in a literal: it is lost between psql and this file (the
-    # expression comes back without it while the answer was computed with it), so
-    # a class's complement reaching U+10FFFF is a unit test in regex_test.zig
-    r"'a' ~ 'a{0001}'", r"'aa' ~ '^a{0002}$'", r"t ~ 'a{2550}'", r"'!' ~ '\ca'", "'\x01' ~ '\\ca'", "'a\x07' ~ 'a\\007'", "'\x018' ~ '^\\018$'",
+    # no edge with a raw U+10FFFF in a literal: it is lost between psql and this file (the
+    # expression comes back without it while the answer was computed with it); written as
+    # an E'' escape the expression stays ASCII, and the raw character is a unit test
+    r"'a' ~ 'a{0001}'", r"'aa' ~ '^a{0002}$'", r"t ~ 'a{2550}'", r"'!' ~ '\ca'", r"E'\x01' ~ '\ca'", r"E'a\x07' ~ 'a\007'", r"E'\x018' ~ '^\018$'",
+    r"E'\U0010FFFF' ~ '[^\x01-\x10FFFE]'", r"E'\U0010FFFF' ~ '[^\x01-\x10FFFF]'",
     r"regexp_replace(t, '$', '<', 'g')", r"regexp_replace(t, 'b', '\&\&', 'g')", r"regexp_replace(t, '.', '\0', 'g')", r"regexp_replace(t)",
+    # E'' escapes as the server's lexer reads them (scan.l, states xe and xeu); a value
+    # with a control character is compared, not printed, so that the line stays whole;
+    # a bare literal is the server's `unknown`, so a value is concatenated to a text
+    r"'' || E'\x41\x4A'", r"'' || E'\x411'", r"E'\x4g' = E'\004g'", r"length(E'\x4g')", r"'' || E'\xg'", r"E'\x7f' = E'\177'", r"'' || E'\101\1012'", r"'' || E'\501'",
+    r"E'\777'", r"E'\400'", r"E'a\400b'", r"E'\0'", r"E'\x00'", r"E'a\0b'", r"E'\18' = E'\x018'", r"length(E'\18')", r"'' || E'\xc5\xbe'",
+    r"'' || E'\305\276'", r"E'\xc5'", r"E'\xc5a'", r"E'\x80'", r"E'\xed\xa0\x80'", r"E'\xf4\x90\x80\x80'", r"E'\xf4\x8f\xbf\xbf' = E'\U0010FFFF'",
+    r"'' || E'\u017e\U0001F600'", r"E'\uD83D\uDE00' = E'\U0001F600'", r"E'\uD83D\U0000DE00' = E'\U0001F600'", r"E'\U0000D83D\uDE00' = E'\U0001F600'",
+    r"E'\uD800\uDC00' = E'\U00010000'", r"E'\uD7FF\uE000' = E'\xed\x9f\xbf\xee\x80\x80'", r"E'\u00015' = E'\0015'", r"E'\uD83D'", r"E'\uD83Dx'",
+    r"E'\uD83D\x41'", r"E'\uDE00'", r"E'\uD83D\uD83D'", r"E'\U00110000'", r"E'\u0000'", r"E'\UFFFFFFFF'", r"E'\uD83D\U0001F600'",
+    r"E'\uDBFF\uE000'", r"E'\uDC00'", r"E'\uDFFF'", r"E'\uD83DxuDE00'", r"E'\u12'", r"E'\u'", r"E'\U0001F60'", r"E'\uD83D\u12'", r"E'\uD83D''x'", r"E'\b\f\r\t\v' = E'\010\014\015\011\013'",
+    r"length(E'\b\f\n\r\t\v')", r"'' || E'\q\8\'\\'", r"'' || E'\ž'", r"t || E'\x41\u017e'", r"E'\x41' = 'A' AND t IS NULL", r"E'\v' = 'v'",
+    r"E'\x41' || E'\xc5' || E'\xbe'", r"E'\1' = E'\x1'", r"E'\U0001f600' = E'\U0001F600'",
 ]
 FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
           "century", "decade", "millennium", "julian"]

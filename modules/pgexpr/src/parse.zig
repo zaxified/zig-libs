@@ -239,31 +239,104 @@ pub const Parser = struct {
         return s[at..i];
     }
 
-    /// The rest of a string literal, `pos` after its opening quote.
+    /// The rest of a string literal, `pos` after its opening quote. In an
+    /// `E'…'` string the backslash escapes as PostgreSQL's lexer reads them
+    /// (`scan.l`, states `xe` and `xeu`): `\b \f \n \r \t \v`, octal `\o`…`\ooo`
+    /// (the value cut to a byte), `\xh`/`\xhh`, `\uXXXX`/`\UXXXXXXXX` (a high
+    /// surrogate must be followed at once by the escape of a low one), any other
+    /// character after a backslash is itself.
     fn string(p: *Parser, escapes: bool) Error![]const u8 {
         if (!escapes) return p.doubled('\'');
+        const s = p.src;
         var out: std.ArrayList(u8) = .empty;
-        while (p.pos < p.src.len) {
-            const c = p.src[p.pos];
+        // A byte from an escape that is 0 or above 0x7F: the whole text is then
+        // checked when it ends, as `pg_verifymbstr` does (22021).
+        var unchecked = false;
+        while (p.pos < s.len) {
+            const c = s[p.pos];
             p.pos += 1;
             if (c == '\'') {
-                if (p.pos >= p.src.len or p.src[p.pos] != '\'') return out.items;
-                p.pos += 1;
-                try out.append(p.arena, '\'');
-            } else if (c == '\\') {
-                if (p.pos >= p.src.len) break;
-                const e = p.src[p.pos];
-                p.pos += 1;
-                try out.append(p.arena, switch (e) {
-                    '\\', '\'' => e,
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    else => return p.fail(error.Unsupported, "a backslash escape"),
-                });
-            } else try out.append(p.arena, c);
+                if (p.pos < s.len and s[p.pos] == '\'') {
+                    p.pos += 1;
+                    try out.append(p.arena, '\'');
+                    continue;
+                }
+                if (unchecked and (std.mem.findScalar(u8, out.items, 0) != null or !std.unicode.utf8ValidateSlice(out.items)))
+                    return p.fail(error.InvalidLiteral, "an escape that makes a byte no UTF-8 text has");
+                return out.items;
+            }
+            if (c != '\\') {
+                try out.append(p.arena, c);
+                continue;
+            }
+            if (p.pos >= s.len) break;
+            const e = s[p.pos];
+            p.pos += 1;
+            const byte: u8 = switch (e) {
+                'u', 'U' => {
+                    var cp = try p.unicodeEscape(e);
+                    if (cp >= 0xD800 and cp <= 0xDBFF) {
+                        if (p.pos + 1 >= s.len or s[p.pos] != '\\' or (s[p.pos + 1] != 'u' and s[p.pos + 1] != 'U'))
+                            return p.fail(error.Syntax, "a Unicode surrogate without its second half");
+                        p.pos += 2;
+                        const low = try p.unicodeEscape(s[p.pos - 1]);
+                        if (low < 0xDC00 or low > 0xDFFF) return p.fail(error.Syntax, "a Unicode surrogate without its second half");
+                        cp = ((cp & 0x3FF) << 10) + 0x10000 + (low & 0x3FF);
+                    } else if (cp >= 0xDC00 and cp <= 0xDFFF) {
+                        return p.fail(error.Syntax, "a Unicode surrogate without its first half");
+                    }
+                    if (cp == 0 or cp > 0x10FFFF) return p.fail(error.Syntax, "a Unicode escape of no character");
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(@intCast(cp), &buf) catch unreachable;
+                    try out.appendSlice(p.arena, buf[0..n]);
+                    continue;
+                },
+                'x' => blk: {
+                    var v: u8 = 0;
+                    var digits: usize = 0;
+                    while (digits < 2 and p.pos < s.len) : (digits += 1) {
+                        const d = std.fmt.charToDigit(s[p.pos], 16) catch break;
+                        v = v * 16 + d;
+                        p.pos += 1;
+                    }
+                    break :blk if (digits == 0) 'x' else v;
+                },
+                '0'...'7' => blk: {
+                    // `strtoul` of up to three digits, stored in an `unsigned char`: `\501` is `A`
+                    var v: u16 = e - '0';
+                    var digits: usize = 1;
+                    while (digits < 3 and p.pos < s.len and s[p.pos] >= '0' and s[p.pos] <= '7') : (digits += 1) {
+                        v = v * 8 + (s[p.pos] - '0');
+                        p.pos += 1;
+                    }
+                    break :blk @truncate(v);
+                },
+                'b' => 0x08,
+                'f' => 0x0C,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'v' => 0x0B,
+                else => e,
+            };
+            if (byte == 0 or byte >= 0x80) unchecked = true;
+            try out.append(p.arena, byte);
         }
         return p.fail(error.Syntax, "a string without its closing quote");
+    }
+
+    /// The four or eight hex digits of `\u` or `\U`, `pos` after the letter;
+    /// fewer are the server's 22025.
+    fn unicodeEscape(p: *Parser, letter: u8) Error!u32 {
+        const width: usize = if (letter == 'u') 4 else 8;
+        var v: u32 = 0;
+        for (0..width) |_| {
+            if (p.pos >= p.src.len) return p.fail(error.InvalidLiteral, "a Unicode escape without its digits");
+            const d = std.fmt.charToDigit(p.src[p.pos], 16) catch return p.fail(error.InvalidLiteral, "a Unicode escape without its digits");
+            v = v * 16 + d;
+            p.pos += 1;
+        }
+        return v;
     }
 
     fn doubled(p: *Parser, quote: u8) Error![]const u8 {

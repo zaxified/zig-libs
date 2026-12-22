@@ -870,6 +870,55 @@ test "LIKE … ESCAPE, and the like_escape the server prints for it" {
     try testing.expectError(error.InvalidPattern, expectText(null, "'x' LIKE 'x' ESCAPE 'ab'", &row));
 }
 
+test "the backslash escapes of an E'' string, as the server's lexer reads them" {
+    const values = [_]struct { []const u8, []const u8 }{
+        // hex: one or two digits; no digit is the letter itself
+        .{ "AJ", "E'\\x41\\x4A'" },          .{ "A1", "E'\\x411'" },                             .{ "\x04g", "E'\\x4g'" },         .{ "xg", "E'\\xg'" },
+        .{ "\x7f", "E'\\x7f'" },
+        // octal: one to three digits, the value cut to a byte
+                    .{ "AA2", "E'\\101\\1012'" },                       .{ "A", "E'\\501'" },             .{ "\x07", "E'\\7'" },
+        .{ "\x018", "E'\\18'" },             .{ "\x3f", "E'\\77'" },
+        // two escaped bytes that are one character
+        .{ "ž", "E'\\xc5\\xbe'" },
+        .{ "ž", "E'\\305\\276'" },
+        // Unicode: four or eight digits, a surrogate pair from two escapes of either kind
+        .{ "ž😀", "E'\\u017e\\U0001F600'" },
+        .{ "😀", "E'\\uD83D\\uDE00'" },
+        .{ "😀", "E'\\uD83D\\U0000DE00'" },
+        .{ "😀", "E'\\U0000D83D\\uDE00'" },
+        .{ "\u{10FFFF}", "E'\\U0010FFFF'" }, .{ "\u{10000}", "E'\\uD800\\uDC00'" },              .{ "\u{1}", "E'\\u0001'" },       .{ "\u{D7FF}\u{E000}", "E'\\uD7FF\\uE000'" },
+        .{ "\u{1}5", "E'\\u00015'" },
+        // the letters, and any other character is itself
+               .{ "\x08\x0c\n\r\t\x0b", "E'\\b\\f\\n\\r\\t\\v'" }, .{ "q8'\\", "E'\\q\\8\\'\\\\'" },
+        .{ "ž", "E'\\ž'" },
+        .{ "a''b", "E'a\\'''b'" },
+    };
+    for (values) |c| try expectText(c[0], c[1], &.{});
+
+    const refused = [_]struct { CompileError, []const u8 }{
+        // a zero byte, or bytes that are no UTF-8: 22021
+        .{ error.InvalidLiteral, "E'\\x00'" },        .{ error.InvalidLiteral, "E'\\0'" },             .{ error.InvalidLiteral, "E'a\\400'" },
+        .{ error.InvalidLiteral, "E'\\xc5'" },        .{ error.InvalidLiteral, "E'\\xc5a'" },          .{ error.InvalidLiteral, "E'\\777'" },
+        .{ error.InvalidLiteral, "E'\\x80'" },        .{ error.InvalidLiteral, "E'\\xed\\xa0\\x80'" }, .{ error.InvalidLiteral, "E'\\xf4\\x90\\x80\\x80'" },
+        // too few digits after \u or \U: 22025
+        .{ error.InvalidLiteral, "E'\\u12'" },        .{ error.InvalidLiteral, "E'\\u'" },             .{ error.InvalidLiteral, "E'\\U0001F60'" },
+        .{ error.InvalidLiteral, "E'\\uD83D\\u12'" }, .{ error.InvalidLiteral, "E'\\u12" },            .{ error.InvalidLiteral, "E'\\U0001F60" },
+        // a lone surrogate, an escape of no character: 42601
+        .{ error.Syntax, "E'\\uD83D'" },              .{ error.Syntax, "E'\\uD83Dx'" },                .{ error.Syntax, "E'\\uD83D\\x41'" },
+        .{ error.Syntax, "E'\\uDE00'" },              .{ error.Syntax, "E'\\uD83D\\uD83D'" },          .{ error.Syntax, "E'\\U00110000'" },
+        .{ error.Syntax, "E'\\u0000'" },              .{ error.Syntax, "E'\\UFFFFFFFF'" },             .{ error.Syntax, "E'\\uD83D\\U0001F600'" },
+        .{ error.Syntax, "E'\\uDBFF\\uE000'" },       .{ error.Syntax, "E'\\uDC00'" },                 .{ error.Syntax, "E'\\uDFFF'" },
+        .{ error.Syntax, "E'\\uD83DxuDE00'" },        .{ error.Syntax, "E'\\uDBFF\\uDBFF'" },          .{ error.Syntax, "E'\\uD83D" },
+        .{ error.Syntax, "E'\\uD83D\\" },             .{ error.Syntax, "E'\\x4" },                     .{ error.Syntax, "E'\\12" },
+    };
+    for (refused) |c| {
+        var d: Diagnostic = .{};
+        errdefer std.debug.print("{s}: {s}\n", .{ c[1], d.reason });
+        try testing.expectError(c[0], compile(testing.allocator, c[1], &cols, &d));
+        try testing.expectEqual(@as(usize, 0), d.offset);
+    }
+}
+
 test "a record shorter than the columns" {
     try testing.expectError(error.Unsupported, expectText(null, "qty", &.{ "t", null }));
 }

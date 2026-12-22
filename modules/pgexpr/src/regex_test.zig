@@ -61,6 +61,9 @@ test "regular expressions the server reads and the module refuses before any row
     // output loses U+10FFFF, so the vectors cannot hold it)
     try expectRun("t", .simple, "t ~ '[^\\x01-\\x10FFFE]'", "\u{10FFFF}", null);
     try expectRun("f", .simple, "t ~ '[^\\x01-\\x10FFFF]'", "\u{10FFFF}", null);
+    // the same subject written as an escape of an E'' string
+    try expectRun("t", .simple, "E'\\U0010FFFF' ~ '[^\\x01-\\x10FFFE]'", null, null);
+    try expectRun("f", .simple, "E'\\uDBFF\\uDFFF' ~ '[^\\x01-\\x10FFFF]'", null, null);
     // a range may end with a collating element on the server
     try expectRefused("t ~ '[a-[.z.]]'", "collating");
     // case-insensitive ranges walk at most 100,000 characters

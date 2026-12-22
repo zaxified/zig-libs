@@ -65,10 +65,13 @@ const samples = [cols.len][]const []const u8{
 };
 
 const tokens = [_][]const u8{
-    "b",   "s",     "i",        "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50", "1e3", "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",         ")",        "[",            "]",     ",",       "+",     "-",    "*",    "/",    "%",
-    "||",  "=",     "<>",       "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",  "or",  "not",     "is",           "null",    "true",           "false",     "distinct", "from",         "in",    "between", "like",  "case", "when", "then", "else",
-    "end", "any",   "array",    "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim", "--",  "/*",      "*/",           ";",       "$1",             "ilike",     "escape",   "lower",        "upper", "~~*",     "'A!%'", "'!'",  "ts",   "tz",   "tm",
-    "iv",  "now()", "interval", "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",    "!~*", "similar", "to",           "'a.*'",   "regexp_replace", "substring", "'#\"'",    "regexp_count",
+    "b",    "s",     "i",        "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50", "1e3", "'abc'",   "'2026-01-31'", "E'\\\\'", "\"b\"",          "(",         ")",        "[",            "]",                  ",",                 "+",          "-",        "*",           "/",                       "%",
+    "||",   "=",     "<>",       "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",  "or",  "not",     "is",           "null",    "true",           "false",     "distinct", "from",         "in",                 "between",           "like",       "case",     "when",        "then",                    "else",
+    "end",  "any",   "array",    "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim", "--",  "/*",      "*/",           ";",       "$1",             "ilike",     "escape",   "lower",        "upper",              "~~*",               "'A!%'",      "'!'",      "ts",          "tz",                      "tm",
+    "iv",   "now()", "interval", "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz", "~",    "!~*", "similar", "to",           "'a.*'",   "regexp_replace", "substring", "'#\"'",    "regexp_count",
+    // E'' escapes: valid, a lone surrogate, too few digits, bytes that are no UTF-8, a string cut after a backslash
+    "E'\\xc5\\xbe\\101'", "E'\\uD83D\\uDE00'", "E'\\uD83D'", "E'\\u12'", "E'\\377\\0'", "E'\\U0010FFFF\\b\\v\\q'", "E'\\x4g",
+    "E'\\",
 };
 
 /// Pieces of a pattern: the ARE's syntax, its errors, what the module
