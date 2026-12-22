@@ -144,7 +144,8 @@ pub fn sampleExpDelay(prng: *Prng, mean: Time) Time {
     // matches the adversary's exp(−1/mean) kernel to O(1/mean²), so the mix's
     // own hold pmf is ∝ the adversary's likelihood — no departure stands out.
     const u = prng.unit(); // (0,1) open ⇒ ln(u) finite and < 0
-    const survive = 1.0 - 1.0 / @as(f64, @floatFromInt(mean)); // (0,1) ⇒ ln < 0
+    // Capped: near 2^54 `1 - 1/mean` rounds to 1 and the quotient below is infinite.
+    const survive = 1.0 - 1.0 / @as(f64, @floatFromInt(@min(mean, 1 << 40))); // (0,1) ⇒ ln < 0
     const k = @log(u) / @log(survive); // (neg)/(neg) ⇒ ≥ 0
     return @intFromFloat(k); // ⌊·⌋ (k ≥ 0, so truncation == floor)
 }
@@ -181,7 +182,7 @@ pub fn scheduleRelease(prng: *Prng, cfg: LoopixConfig, arrival: Time) Time {
     // `protocol.zig`'s `Relay.release` (a real caught defect: front-first
     // release made the shipped mix order-preserving, fraction 0, while the
     // departure timeline still looked exponential).
-    return arrival + sampleExpDelay(prng, cfg.mean_delay);
+    return arrival +| sampleExpDelay(prng, cfg.mean_delay);
 }
 
 // ── tests: the PRNG is real and seeded; the gated core is only type-checked ──
@@ -280,4 +281,17 @@ test "shuffle: a permutation, and every position is reachable" {
         try testing.expectEqual(@as(u8, 6), sum);
     }
     for (seen) |row| for (row) |x| try testing.expect(x);
+}
+
+test "sweep: a huge mean delay is sampled, not converted from infinity" {
+    var prng = Prng.init(7);
+    for ([_]Time{ 1 << 54, std.math.maxInt(Time) }) |mean| {
+        for (0..16) |_| try testing.expect(sampleExpDelay(&prng, mean) <= 1 << 46);
+    }
+}
+
+test "sweep: a release time at the end of the clock does not wrap" {
+    var prng = Prng.init(7);
+    const last = std.math.maxInt(Time);
+    for (0..16) |_| try testing.expectEqual(last, scheduleRelease(&prng, .{}, last));
 }

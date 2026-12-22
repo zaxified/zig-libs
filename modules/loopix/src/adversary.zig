@@ -121,7 +121,8 @@ pub const DelayModel = union(enum) {
         if (hold < 0) return 0.0; // causal: a packet cannot depart before it arrived
         const d: f64 = @floatFromInt(hold);
         return switch (self) {
-            .exponential => |mean| std.math.exp(-d / mean),
+            // A mean that is not positive (NaN included) means no hold at all.
+            .exponential => |mean| if (mean > 0) std.math.exp(-d / mean) else @floatFromInt(@intFromBool(hold == 0)),
             .constant => |c| blk: {
                 const target: f64 = @floatFromInt(c.delta);
                 const tol: f64 = @floatFromInt(c.tol);
@@ -424,7 +425,14 @@ pub fn measureEndToEnd(
             if (hop == 0) {
                 @memset(row, 0);
                 if (origin_of.get(t.id)) |o| {
-                    if (!o.from_mix) row[o.client] = 1;
+                    if (!o.from_mix) {
+                        if (o.client < c) {
+                            row[o.client] = 1;
+                        } else {
+                            @memset(row, uniform);
+                            fallbacks += 1;
+                        }
+                    }
                 } else {
                     @memset(row, uniform);
                     fallbacks += 1;
@@ -467,7 +475,7 @@ pub fn measureEndToEnd(
     for (transits, 0..) |t, i| {
         if (t.kind != .real or t.hop != last_hop) continue;
         const o = origin_of.get(t.id) orelse continue;
-        if (o.from_mix) continue;
+        if (o.from_mix or o.client >= c) continue;
         const src = o.client;
         // The sender is a client (the packet is real), so condition on that:
         // mass the adversary put on "a mix sent it" is not a client's.
@@ -608,6 +616,7 @@ pub fn measureReceiver(
         if (t.kind != .real or t.hop != 0) continue;
         const o = origin_of.get(t.id) orelse continue;
         const dst = o.recipient orelse continue;
+        if (dst >= c) continue;
         const row = r_in[i * c ..][0..c];
         var mass: f64 = 0;
         for (row) |p| mass += p;
@@ -1003,4 +1012,31 @@ test "measureReceiver: composes forward over two layers; an unobserved next hop 
     const cut = [_]Transit{ ts[0], ts[1], ts[2] };
     const c = try measureReceiver(gpa, &cut, &os, &rows, 2, 1, .{ .exponential = 5 });
     try testing.expect(c.fallbacks > 0);
+}
+
+test "sweep: a client or recipient outside the client count is not used as a row index" {
+    const gpa = testing.allocator;
+    const transits = [_]Transit{.{ .mix = 0, .arrival = 0, .departure = 5, .kind = .real, .id = 1, .to = 0 }};
+    const bad = [_]Origin{.{ .id = 1, .client = 2, .recipient = 2 }};
+    const s = try measureEndToEnd(gpa, &transits, &bad, 2, 0, .{ .exponential = 4 });
+    try testing.expectEqual(@as(usize, 0), s.targets);
+    try testing.expect(s.fallbacks > 0);
+    const rows = [_]f64{ 1, 0 };
+    const r = try measureReceiver(gpa, &transits, &bad, &rows, 2, 0, .{ .exponential = 4 });
+    try testing.expectEqual(@as(usize, 0), r.targets);
+}
+
+test "sweep: a zero, negative or NaN mean delay does not report full anonymity" {
+    const gpa = testing.allocator;
+    const transits = [_]Transit{
+        .{ .mix = 0, .arrival = 0, .departure = 0, .kind = .real, .id = 1 },
+        .{ .mix = 0, .arrival = 100, .departure = 100, .kind = .real, .id = 2 },
+    };
+    const origins = [_]Origin{ .{ .id = 1, .client = 0 }, .{ .id = 2, .client = 1 } };
+    for ([_]f64{ 0, -4, std.math.nan(f64) }) |mean| {
+        const s = try measureEndToEnd(gpa, &transits, &origins, 2, 0, .{ .exponential = mean });
+        try testing.expectEqual(@as(f64, 1), s.max_link_prob);
+        const m = try measure(gpa, &transits, .{ .exponential = mean });
+        try testing.expectEqual(@as(f64, 1), m.max_link_prob);
+    }
 }
