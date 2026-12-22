@@ -23,6 +23,9 @@
 //!   near   ~100 characters, a pair differs only in its last 3 characters
 //!   de/cs/sv  5-12 letters of that language's alphabet (cs: with many "ch")
 //!   cjk    2-6 CJK ideographs                th     5-12 Thai letters, vowels and tone marks
+//!   ru     5-12 Cyrillic letters (some capital, some ё)
+//!   el     5-12 Greek letters (some with tonos, some capital)
+//!   ar     5-12 Arabic letters (some harakat)
 //! Workloads `c_<name>` (one op = `compare` of the 512 pairs; ICU:
 //! `ucol_strcollUTF8`; count = sum of results + 1, which must agree) and
 //! `k_<name>` (one op = a sort key of each of the 1024 strings into a reused
@@ -42,7 +45,7 @@ const default_lib_dir = "/usr/lib/x86_64-linux-gnu";
 
 const n_strings = 1024;
 
-const Corpus = enum { short, mixed, long, ascii, near, de, cs, sv, cjk, th };
+const Corpus = enum { short, mixed, long, ascii, near, de, cs, sv, cjk, th, ru, el, ar };
 
 const Spec = struct { name: []const u8, ours_locale: []const u8, icu_locale: []const u8, corpus: Corpus };
 const specs = [_]Spec{
@@ -56,6 +59,9 @@ const specs = [_]Spec{
     .{ .name = "sv_mixed", .ours_locale = "sv", .icu_locale = "sv", .corpus = .sv },
     .{ .name = "cjk_root", .ours_locale = "root", .icu_locale = "", .corpus = .cjk },
     .{ .name = "th_shifted", .ours_locale = "th", .icu_locale = "th", .corpus = .th },
+    .{ .name = "ru_mixed", .ours_locale = "ru", .icu_locale = "ru", .corpus = .ru },
+    .{ .name = "el_mixed", .ours_locale = "el", .icu_locale = "el", .corpus = .el },
+    .{ .name = "ar_short", .ours_locale = "ar", .icu_locale = "ar", .corpus = .ar },
 };
 
 const Op = struct { keys: bool = false, w: usize = 0 };
@@ -128,6 +134,27 @@ fn thaiCp(r: std.Random) u21 {
     return 0x0E48 + r.uintLessThan(u21, 4); // tone marks
 }
 
+fn cyrillicCp(r: std.Random) u21 {
+    const k = r.uintLessThan(u32, 100);
+    if (k < 5) return 0x0451; // ё
+    if (k < 20) return 0x0410 + r.uintLessThan(u21, 32); // capitals
+    return 0x0430 + r.uintLessThan(u21, 32);
+}
+
+const greek_tonos = [_]u21{ 0x03AC, 0x03AD, 0x03AE, 0x03AF, 0x03CC, 0x03CD, 0x03CE };
+
+fn greekCp(r: std.Random) u21 {
+    const k = r.uintLessThan(u32, 100);
+    if (k < 15) return greek_tonos[r.uintLessThan(usize, greek_tonos.len)];
+    if (k < 25) return 0x0391 + r.uintLessThan(u21, 17); // capitals Α..Ρ
+    return 0x03B1 + r.uintLessThan(u21, 25); // α..ω
+}
+
+fn arabicCp(r: std.Random) u21 {
+    if (r.uintLessThan(u32, 100) < 10) return 0x064B + r.uintLessThan(u21, 8); // harakat
+    return 0x0627 + r.uintLessThan(u21, 0x064B - 0x0627);
+}
+
 fn genString(arena: std.mem.Allocator, r: std.Random, c: Corpus) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     switch (c) {
@@ -168,9 +195,14 @@ fn genString(arena: std.mem.Allocator, r: std.Random, c: Corpus) ![]const u8 {
                 try appendCp(arena, &out, cp);
             }
         },
-        .th => {
+        .th, .ru, .el, .ar => {
             const n = 5 + r.uintLessThan(usize, 8);
-            for (0..n) |_| try appendCp(arena, &out, thaiCp(r));
+            for (0..n) |_| try appendCp(arena, &out, switch (c) {
+                .th => thaiCp(r),
+                .ru => cyrillicCp(r),
+                .el => greekCp(r),
+                else => arabicCp(r),
+            });
         },
     }
     return out.items;
