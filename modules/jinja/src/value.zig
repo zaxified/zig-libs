@@ -565,7 +565,7 @@ pub fn floatTo(writer: *std.Io.Writer, f: f64) Error!void {
 pub const BinOp = enum { add, sub, mul, div, floordiv, mod, pow, concat };
 pub const CmpOp = enum { eq, ne, lt, le, gt, ge, in, not_in };
 
-fn asFloat(v: Value) ?f64 {
+pub fn asFloat(v: Value) ?f64 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
         .float => |f| f,
@@ -582,7 +582,7 @@ fn asInt(v: Value) ?i64 {
     };
 }
 
-fn isNumeric(v: Value) bool {
+pub fn isNumeric(v: Value) bool {
     return v == .integer or v == .float or v == .boolean;
 }
 
@@ -755,6 +755,8 @@ fn repeatStr(arena: std.mem.Allocator, s: Str, times: i64) Error!Value {
     // loop below an undersized buffer — an out-of-bounds write, not a panic.
     const total = std.math.mul(usize, s.bytes.len, n) catch return error.OutOfRange;
     if (total > max_alloc) return error.OutOfRange;
+    // An empty operand repeated any number of times is empty: do not run the copy loop `n` times.
+    if (total == 0) return .{ .string = .{ .bytes = "", .safe = s.safe } };
     const out = try arena.alloc(u8, total);
     var i: usize = 0;
     while (i < n) : (i += 1) @memcpy(out[i * s.bytes.len ..][0..s.bytes.len], s.bytes);
@@ -767,6 +769,7 @@ fn repeatList(arena: std.mem.Allocator, l: []const Value, times: i64) Error!Valu
     // Same shape as `repeatStr`: form the product only after it is known to fit.
     const total = std.math.mul(usize, l.len, n) catch return error.OutOfRange;
     if (total > max_items) return error.OutOfRange;
+    if (total == 0) return .{ .list = &.{} };
     const out = try arena.alloc(Value, total);
     var i: usize = 0;
     while (i < n) : (i += 1) @memcpy(out[i * l.len ..][0..l.len], l);
@@ -896,13 +899,103 @@ fn pairsEql(a: []const Pair, b: []const Pair) bool {
     return true;
 }
 
+/// First index `>= begin` where `needle` occurs in `hay`, or null. Worst case O(hay.len) time and
+/// no allocation (Crochemore–Perrin two-way matching): `std.mem.find` is Boyer–Moore–Horspool,
+/// which costs O(hay.len * needle.len) on a haystack that nearly matches at every position, and
+/// both strings come from a template. An empty needle matches at `begin`.
+pub fn findFrom(hay: []const u8, begin: usize, needle: []const u8) ?usize {
+    if (begin > hay.len) return null;
+    if (needle.len == 0) return begin;
+    if (needle.len == 1) return std.mem.findScalarPos(u8, hay, begin, needle[0]);
+    if (hay.len - begin < needle.len) return null;
+    const y = hay[begin..];
+    const x = needle;
+    const m = x.len;
+    const n = y.len;
+    // Critical factorisation: the larger of the maximal suffixes under `<` and under `>`.
+    const a = maxSuffix(x, false);
+    const b = maxSuffix(x, true);
+    const ell: isize = if (a.ms > b.ms) a.ms else b.ms;
+    const p0: usize = if (a.ms > b.ms) a.period else b.period;
+    const el: usize = @intCast(ell + 1); // length of the left part
+    var j: usize = 0;
+    if (std.mem.eql(u8, x[0..el], x[p0..][0..el])) {
+        // x is periodic with period p0: keep the matched prefix in `memory` so no byte is compared twice.
+        var memory: usize = 0; // number of leading bytes known to match
+        while (j <= n - m) {
+            var i: usize = @max(el, memory);
+            while (i < m and x[i] == y[i + j]) i += 1;
+            if (i >= m) {
+                var k: usize = el;
+                while (k > memory and x[k - 1] == y[k - 1 + j]) k -= 1;
+                if (k <= memory) return begin + j;
+                j += p0;
+                memory = m - p0;
+            } else {
+                j += i - el + 1;
+                memory = 0;
+            }
+        }
+    } else {
+        const per = @max(el, m - el) + 1;
+        while (j <= n - m) {
+            var i: usize = el;
+            while (i < m and x[i] == y[i + j]) i += 1;
+            if (i >= m) {
+                var k: usize = el;
+                while (k > 0 and x[k - 1] == y[k - 1 + j]) k -= 1;
+                if (k == 0) return begin + j;
+                j += per;
+            } else {
+                j += i - el + 1;
+            }
+        }
+    }
+    return null;
+}
+
+const Suffix = struct { ms: isize, period: usize };
+
+/// Maximal suffix of `x` under the order `<` (`rev` false) or its reverse, as the index before its
+/// first byte (-1: the whole string) and its period.
+fn maxSuffix(x: []const u8, rev: bool) Suffix {
+    var ms: isize = -1;
+    var j: isize = 0;
+    var k: isize = 1;
+    var p: isize = 1;
+    const m: isize = @intCast(x.len);
+    while (j + k < m) {
+        const c = x[@intCast(j + k)];
+        const d = x[@intCast(ms + k)];
+        const less = if (rev) c > d else c < d;
+        if (less) {
+            j += k;
+            k = 1;
+            p = j - ms;
+        } else if (c == d) {
+            if (k != p) {
+                k += 1;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j;
+            j = ms + 1;
+            k = 1;
+            p = 1;
+        }
+    }
+    return .{ .ms = ms, .period = @intCast(p) };
+}
+
 /// `needle in haystack`: substring for strings, membership for lists, **key**
 /// membership for maps.
 pub fn contains(haystack: Value, needle: Value) Error!bool {
     return switch (haystack) {
         .string => |s| blk: {
             if (needle != .string) return error.TypeMismatch;
-            break :blk std.mem.find(u8, s.bytes, needle.string.bytes) != null;
+            break :blk findFrom(s.bytes, 0, needle.string.bytes) != null;
         },
         .list, .tuple => |l| blk: {
             for (l) |e| if (valueEql(e, needle)) break :blk true;
@@ -982,4 +1075,34 @@ pub fn length(v: Value) Error!usize {
         .undef => error.UndefinedValue,
         else => error.TypeMismatch,
     };
+}
+
+test "findFrom agrees with a naive search on every haystack, needle and start over a small alphabet" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    var hay: [24]u8 = undefined;
+    var nd: [9]u8 = undefined;
+    var iter: usize = 0;
+    while (iter < 20000) : (iter += 1) {
+        const alpha: u8 = 2 + r.uintLessThan(u8, 2); // 'a'..'b' or 'a'..'c': periodic needles are common
+        const hl = r.uintAtMost(usize, hay.len);
+        const nl = r.uintAtMost(usize, nd.len);
+        for (hay[0..hl]) |*c| c.* = 'a' + r.uintLessThan(u8, alpha);
+        for (nd[0..nl]) |*c| c.* = 'a' + r.uintLessThan(u8, alpha);
+        if (nl > 0 and nl <= hl and r.boolean()) @memcpy(hay[r.uintAtMost(usize, hl - nl)..][0..nl], nd[0..nl]);
+        var begin: usize = 0;
+        while (begin <= hl + 1) : (begin += 1) {
+            const want: ?usize = if (begin > hl) null else std.mem.findPos(u8, hay[0..hl], begin, nd[0..nl]);
+            try std.testing.expectEqual(want, findFrom(hay[0..hl], begin, nd[0..nl]));
+        }
+    }
+    // A haystack that nearly matches everywhere (the case BMH needs O(n*m) for) is one linear pass.
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'a');
+    var needle: [2049]u8 = undefined;
+    @memset(&needle, 'a');
+    needle[1024] = 'b';
+    try std.testing.expectEqual(@as(?usize, null), findFrom(&big, 0, &needle));
+    big[3000] = 'b';
+    try std.testing.expectEqual(@as(?usize, 3000 - 1024), findFrom(&big, 0, &needle));
 }

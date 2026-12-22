@@ -158,6 +158,23 @@ pub const Frozen = struct {
         return self.header.item_count;
     }
 
+    /// The children of an internal node are the next unconsumed nodes of the level below: the
+    /// builder lays the internal nodes down in order, each taking the block that starts where the
+    /// previous internal node's ended (the first starts at 0). A buffer in which two nodes name
+    /// the same children is not one the builder wrote, and is the only way a query can decode
+    /// more nodes than the buffer holds (a node of 65 535 children pointing at the same block
+    /// costs 65 535 decodes per visit, which `max_visited` does not count). Called before an
+    /// internal node's children are read, so the decodes of one query are at most the nodes of
+    /// the buffer, each as a child once.
+    fn checkBlock(self: Frozen, node: format.NodeView) format.DecodeError!void {
+        var want: u32 = 0;
+        if (node.index > 0) {
+            const prev = try self.nodes.at(node.index - 1);
+            if (!prev.leaf) want = std.math.add(u32, prev.data, prev.child_count) catch return error.Corrupt;
+        }
+        if (node.data != want) return error.Corrupt;
+    }
+
     // ── bbox ───────────────────────────────────────────────────────────────
     //
     // Edge contract: the rectangle is CLOSED — a point exactly on an edge or
@@ -246,6 +263,7 @@ pub const Frozen = struct {
                 out[n_out] = m;
                 n_out += 1;
             } else {
+                try self.checkBlock(node);
                 var c: u32 = 0;
                 while (c < node.child_count) : (c += 1) {
                     const child_index = std.math.add(u32, node.data, c) catch return error.Corrupt;
@@ -317,6 +335,7 @@ pub const Frozen = struct {
                 out[n_out] = .{ .value = node.data, .lat = node.min_lat, .lon = node.min_lon, .max_lat = node.max_lat, .max_lon = node.max_lon, .dist2 = d2 };
                 n_out += 1;
             } else {
+                try self.checkBlock(node);
                 var c: u32 = 0;
                 while (c < node.child_count) : (c += 1) {
                     const child_index = std.math.add(u32, node.data, c) catch return error.Corrupt;
@@ -398,6 +417,7 @@ pub const Frozen = struct {
                 n_out += 1;
             } else {
                 const node = try self.nodes.at(e.node_index);
+                try self.checkBlock(node);
                 var c: u32 = 0;
                 while (c < node.child_count) : (c += 1) {
                     const child_index = std.math.add(u32, node.data, c) catch return error.Corrupt;
@@ -421,8 +441,11 @@ pub const Frozen = struct {
 /// needs more than the scratch holds returns `error.ScratchTooSmall`, never
 /// over-reads and never drops a candidate.
 pub fn knnScratchLen(k: usize, fanout: u16, item_count: u64) usize {
-    const cap = @min(item_count, @as(u64, k) + 1) + item_count / @max(@as(u64, 1), fanout - 1) + fanout + 8;
-    return @intCast(@min(cap, item_count + fanout + 8));
+    // `fanout` is read from a header an untrusted file wrote (0 and 1 included), `k` and `item_count`
+    // are the caller's: every step saturates, none can trap.
+    const f: u64 = fanout;
+    const cap = @min(item_count, @as(u64, k) +| 1) +| item_count / @max(@as(u64, 1), f -| 1) +| f +| 8;
+    return std.math.cast(usize, @min(cap, item_count +| f +| 8)) orelse std.math.maxInt(usize);
 }
 
 /// Build the heap entry for a node view: a point entry for a leaf (exact distance to the
@@ -1427,4 +1450,67 @@ test "knnScratchLen is an estimate: a grid query can need more, gets ScratchTooS
     const r = try f.knn(qlat, qlon, k, &out, scratch, .{});
     try testing.expectEqual(@as(usize, k), r.items.len);
     try testing.expectEqual(KnnStatus.complete, r.status);
+}
+
+// ── no-panic sweep 2026-12-22 ────────────────────────────────────────────────
+
+test "knnScratchLen: a header fanout of 0 or 1 and a huge k or item_count do not trap" {
+    // `fanout` comes from the header (`f.header.fanout`), which `Header.load` does not check: a file
+    // written with 0 made `fanout - 1` wrap or trap.
+    const buf = try build(&.{
+        .{ .lat = 1, .lon = 1, .value = 1 }, .{ .lat = 2, .lon = 2, .value = 2 }, .{ .lat = 3, .lon = 3, .value = 3 },
+        .{ .lat = 4, .lon = 4, .value = 4 }, .{ .lat = 5, .lon = 5, .value = 5 },
+    });
+    defer testing.allocator.free(buf);
+    const forged = try testing.allocator.dupe(u8, buf);
+    defer testing.allocator.free(forged);
+    std.mem.writeInt(u16, forged[18..20], 0, .little); // fanout 0, header CRC re-sealed
+    std.mem.writeInt(u32, forged[36..40], std.hash.Crc32.hash(forged[0..36]), .little);
+    const f = try Frozen.load(forged);
+    try testing.expectEqual(@as(u16, 0), f.header.fanout);
+    const len = knnScratchLen(3, f.header.fanout, f.header.item_count);
+    try testing.expectEqual(@as(usize, 13), len); // min(5, 4) + 5 / 1 + 0 + 8 = 17, capped at 5 + 0 + 8
+    const scratch = try testing.allocator.alloc(HeapEntry, len);
+    defer testing.allocator.free(scratch);
+    var out: [3]Neighbor = undefined;
+    const r = try f.knn(0, 0, 3, &out, scratch, .{});
+    try testing.expectEqual(@as(usize, 3), r.items.len);
+    try testing.expectEqual(@as(usize, 14), knnScratchLen(8, 1, 5)); // 5 + 5 + 1 + 8 = 19, capped at 5 + 1 + 8
+    // a k of usize max (`k + 1` wrapped), an item_count of u64 max
+    try testing.expectEqual(@as(usize, 1024), knnScratchLen(std.math.maxInt(usize), 16, 1000));
+    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), knnScratchLen(1, 0, std.math.maxInt(u64)));
+}
+
+test "a node whose children are another node's too is Corrupt, not a walk that decodes them again per visit" {
+    // The builder gives every internal node its own block of children, each starting where the
+    // previous one's ended. This buffer is 2000 internal nodes that all name [0, i): node i
+    // scans i children, and every query decodes them again for each visit (`max_visited` counts
+    // visits, not the children scanned). 10 of them meet the query box, so the walk is 2^10 paths
+    // that all end at the one leaf: 1 024 copies of it in `bbox`, before the fix.
+    const n_int: usize = 2000;
+    const buf = try testing.allocator.alloc(u8, format.header_size + (n_int + 1) * format.node_size_bytes);
+    defer testing.allocator.free(buf);
+    @memset(buf, 0);
+    for (0..n_int + 1) |i| {
+        const base = format.header_size + i * format.node_size_bytes;
+        const near = i == 0 or i + 10 > n_int;
+        buf[base + format.off_flags] = if (i == 0) format.leaf_bit else 0;
+        const lo: f64 = if (i == 0) 0 else if (near) -5 else 80;
+        const hi: f64 = if (i == 0) 0 else if (near) 5 else 81;
+        format.writeF64(buf, base + format.off_min_lat, lo);
+        format.writeF64(buf, base + format.off_min_lon, lo);
+        format.writeF64(buf, base + format.off_max_lat, hi);
+        format.writeF64(buf, base + format.off_max_lon, hi);
+        std.mem.writeInt(u32, buf[base + format.off_data ..][0..4], 0, .little);
+        std.mem.writeInt(u16, buf[base + format.off_child_count ..][0..2], @intCast(i), .little);
+    }
+    const header = format.Header{ .flags = 0, .node_count = n_int + 1, .fanout = 16, .item_count = 1, .root_index = n_int };
+    header.encode(buf, buf[format.header_size..]);
+    const f = try Frozen.load(buf);
+    var out: [4096]Match = undefined;
+    try testing.expectError(error.Corrupt, f.bbox(-1, 1, -1, 1, &out, .{}));
+    var nout: [4096]Neighbor = undefined;
+    try testing.expectError(error.Corrupt, f.within(0, 0, 3, &nout, .{}));
+    var scratch: [4096]HeapEntry = undefined;
+    try testing.expectError(error.Corrupt, f.knn(0, 0, 3, &nout, &scratch, .{}));
 }
