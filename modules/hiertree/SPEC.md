@@ -6,7 +6,7 @@
 
 **Scope:** core — DevExpress TreeList bound mode (documentation only) for the model, bigtree and ego-tree/indextree for the tree libraries (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-21 (83/84, 1 eq) · src 4632567ba2a240ef
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (102/104, 2 eq) · src 06e0b59d81287b07
 
 **Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, HIERTREE_FUZZ `hiertree-build`) · ct n/a — no secrets
 
@@ -96,6 +96,10 @@ Fuzz 2026-12-22: 300,000 runs clean, every label reached (`lca_found` 19.7 M, `l
   checks fails) and one more; `shown` asks `isOpen` only about rows with children, as its doc comment says. Result: 83
   killed, 1 unobservable, none open: the same limit in `build`, which reads every link before it allocates, so the
   boundary needs `max_rows` real links (16 GB).
+
+- **Delta mutation 2026-12-22 (`commonAncestor`, `distance`, `path`, 20 mutants, schemata build, baseline first):** 19 killed, 1
+  equivalent (mutant 7: the `orelse` of the second row in the climb is never taken, both rows being at one depth and a row without a
+  parent being exactly a row of depth 0, so the first row's `orelse` fires first). None open.
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzTargetSmith
 
