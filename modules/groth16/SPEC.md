@@ -6,9 +6,9 @@
 
 **Scope:** core — snarkjs 0.7.6 + circom 2.2.3 (reference), rapidsnark v0.0.8, arkworks-rs/groth16 0.6.0 (surveyed 2026-10-05)
 
-**Audit:** review 2026-10-02 · mutation 2026-12-22 (660/714, 54 eq) · src f4405754e03659a4
+**Audit:** review 2026-10-02 · mutation 2026-12-22 (660/714, 54 eq) · src e3216354b435fcd7
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; the provers consume `r`, `s`, lengths, indexes and hand-built keys are errors; 5 LOW noted)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; the provers consume `r`, `s`, lengths, indexes and hand-built keys are errors; 4 LOW noted)
 
 **Performance:** not measured
 
@@ -379,6 +379,8 @@ stderr). Test classes:
   one value too long (twice), an operand longer than the domain beside an empty one, a domain of three, the G2 basis
   through the G1 accessor, and the wipe of a refused witness. The last one is visible only in ReleaseFast and
   ReleaseSmall: `Allocator.free` poisons the block in the safe modes before the test can look.
+- **Source re-pin 2026-12-22 (no run, `f4405754e03659a4` → `e3216354b435fcd7`):** test-only change, `fakeIo()` of the stack
+  probe follows `bn254`'s `entropy.fill`.
 - **Delta mutation 2026-11-28** (everything since 2026-11-20, ~12 % of production: `phase2`, `ptau`, `snarkjs_export`,
   `solidity`): 76 mutants, 71 killed, 5 equivalent (three burns with slack, two wipes inside the contribute burn). New
   tests: `readCut`'s refusals, `cutLen`'s section-12 rule, points at infinity written as zeros, allocation failures, and
@@ -457,8 +459,6 @@ Missing and it matters, most-hit first:
   hand** — `parseR1cs` bounds them by the file's size.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `w[0] == 1` is not checked by `isSatisfied` and the provers** — a
   witness with another constant proves nothing the verifier accepts; `parseWitness` checks it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Randomizers.randomInto` draws with `io.random`** — through
-  `bn254.Fr.randomInto`. That call cannot report missing entropy; `io.randomSecure` could. The change belongs to `bn254`.
 
 ## Roadmap
 

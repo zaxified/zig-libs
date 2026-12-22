@@ -104,7 +104,7 @@ pub const meta = .{
     .role = .util, // pure computation — no I/O, no wire framing
     .concurrency = .reentrant, // every type is a plain value type, no shared state
     .model_after = "BN254 / alt-bn128 (EIP-196/197) field tower; Fp is this module's own constant-time CIOS/SOS Montgomery arithmetic over four 64-bit limbs (Fr is montint.Field), modelled on the sibling bls12_381 module and adapted to BN254's modulus/non-residues",
-    .deps = .{ "montint", "sha2" }, // montint.Field is `Fr`'s constant-time arithmetic; sha2: RFC 9380 expand_message_xmd
+    .deps = .{ "entropy", "montint", "sha2" }, // entropy backs `Fr.random`; montint.Field is `Fr`'s constant-time arithmetic; sha2: RFC 9380 expand_message_xmd
 };
 
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────

@@ -444,7 +444,7 @@ pub const module_list = [_]Module{
     // already has frozen. The published `ibe` module never imports it --
     // `zig build check-testonly` proves that.
     .{ .name = "ibe", .libs = &.{"crypto"}, .deps = &.{ "bls12_381", "entropy" }, .test_deps = &.{ "tlock", "testkit" }, .heavy = true },
-    .{ .name = "bn254", .libs = &.{"crypto"}, .deps = &.{ "montint", "sha2" }, .test_deps = &.{"testkit"}, .heavy = true },
+    .{ .name = "bn254", .libs = &.{"crypto"}, .deps = &.{ "entropy", "montint", "sha2" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "ed448", .libs = &.{"crypto"}, .deps = &.{ "entropy", "sha2" }, .test_deps = &.{"testkit"} },
     .{ .name = "decaf448", .libs = &.{"crypto"}, .deps = &.{ "ed448", "sha2" }, .test_deps = &.{"testkit"} },
     .{ .name = "paillier", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"}, .heavy = true },

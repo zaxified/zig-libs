@@ -147,11 +147,9 @@ pub const Fr = struct {
     /// unlike `fromBytes` (which REJECTS non-canonical input). A BLS
     /// `hash_to_field` draws MORE than 32 bytes per scalar (RFC 9380
     /// §5.3's `L` = 48 here) to bound the statistical bias. Constant time
-    /// in the bytes (work depends on the length only). Inputs wider than
-    /// 64 bytes are a caller bug (assert — the width is static at every
-    /// call site).
+    /// in the bytes (work depends on the length only, linearly). Any length is
+    /// accepted; the empty string is 0.
     pub fn reduceWide(bytes: []const u8) Fr {
-        std.debug.assert(bytes.len <= 64);
         return .{ .v = F.reduceBytesBE(bytes) };
     }
 
@@ -298,4 +296,27 @@ test "Fr.randomInto produces canonical, distinct draws in place" {
     _ = try Fr.fromBytes(a.toBytes());
     _ = try Fr.fromBytes(b.toBytes());
     try std.testing.expect(!a.eql(b));
+}
+
+test "no-panic: Fr.reduceWide takes any length" {
+    // 0 bytes is 0; leading zero bytes change nothing; 65 and 200 bytes agree
+    // with the value built from 32-byte digits by Horner's rule.
+    try std.testing.expect(Fr.reduceWide(&.{}).isZero());
+    var buf: [200]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i * 37 + 11);
+    var base: [33]u8 = @splat(0);
+    base[0] = 1; // 2^256
+    const digit = Fr.reduceWide(&base);
+    for ([_]usize{ 1, 31, 63, 64, 65, 96, 199, 200 }) |len| {
+        const bytes = buf[0..len];
+        var want = Fr.zero;
+        const first = len % 32;
+        want = want.add(Fr.reduceWide(bytes[0..first]));
+        var off = first;
+        while (off < len) : (off += 32) want = want.mul(digit).add(Fr.reduceWide(bytes[off..][0..32]));
+        try std.testing.expect(Fr.reduceWide(bytes).eql(want));
+        var padded: [264]u8 = @splat(0);
+        @memcpy(padded[264 - len ..], bytes);
+        try std.testing.expect(Fr.reduceWide(&padded).eql(want));
+    }
 }
