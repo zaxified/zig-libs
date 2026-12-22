@@ -12,8 +12,8 @@
 //! A `Domains` policy has one more field per record, the domain, in Casbin's place for it: `p, role, domain,
 //! resource, action`, `g, user, role, domain`, `g2, senior, junior, domain`, `sod, a, b, domain`, `r, role,
 //! domain`. A role is declared by any mention in a role position, so a file need not list `r` lines and need
-//! not be ordered: loading declares every role first, then applies permissions, hierarchy edges, SoD pairs and
-//! assignments (in that order, so a SoD pair also constrains the assignments of the same file).
+//! not be ordered: loading declares every role first, then applies permissions, SoD pairs, hierarchy edges and
+//! assignments (in that order, so a SoD pair also constrains the `g2` and `g` records of the same file).
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -111,7 +111,7 @@ fn parseLine(arena: Allocator, line_in: []const u8, with_domain: bool) Error!?Re
     return rec;
 }
 
-/// Pass numbers: 0 syntax only, 1 declare roles, 2 permissions, 3 hierarchy, 4 SoD, 5 assignments.
+/// Pass numbers: 0 syntax only, 1 declare roles, 2 permissions, 3 SoD, 4 hierarchy, 5 assignments.
 fn apply(target: anytype, text: []const u8, with_domain: bool, diag: ?*Diag) (Error)!void {
     var pass: usize = 0;
     while (pass <= 5) : (pass += 1) {
@@ -148,8 +148,8 @@ fn applyRecord(target: anytype, rec: Record, pass: usize) Error!void {
             },
         },
         2 => if (rec.kind == .p) try e.addPermission(rec.f[0], .{ .resource = rec.f[1], .action = rec.f[2] }),
-        3 => if (rec.kind == .g2) try e.addHierarchy(rec.f[0], rec.f[1]),
-        4 => if (rec.kind == .sod) try e.addStaticSoD(rec.f[0], rec.f[1]),
+        3 => if (rec.kind == .sod) try e.addStaticSoD(rec.f[0], rec.f[1]),
+        4 => if (rec.kind == .g2) try e.addHierarchy(rec.f[0], rec.f[1]),
         5 => if (rec.kind == .g) try e.assignRole(rec.f[0], rec.f[1]),
         else => unreachable,
     }
@@ -312,8 +312,9 @@ fn writeEngine(gpa: Allocator, e: *const Engine, w: *std.Io.Writer, domain: ?[]c
 
 pub const SaveError = Allocator.Error || std.Io.Writer.Error || error{Unrepresentable};
 
-/// Writes `e` as policy text (the file `load` reads back to an equal policy). Nothing is written when a name
-/// holds a line break (`Unrepresentable`). `Engine.match` is not part of the text: give it again at `fromPolicy`.
+/// Writes `e` as policy text (the file `load` reads back to an equal policy). One exception: a SoD pair declared
+/// over assignments or edges that already break it is written as held, and `load` refuses that text with
+/// `ConflictingRole`. Nothing is written when a name holds a line break (`Unrepresentable`). `Engine.match` is not part of the text: give it again at `fromPolicy`.
 pub fn save(e: *const Engine, w: *std.Io.Writer) SaveError!void {
     try checkBreaks(e);
     try writeEngine(e.gpa, e, w, null);
