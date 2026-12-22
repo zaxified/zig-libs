@@ -344,12 +344,12 @@ pub const Collator = struct {
     }
 
     /// The order of `a` and `b` (ICU `ucol_strcoll`). No allocation.
-    pub fn compare(self: Collator, a: []const u8, b: []const u8) std.math.Order {
+    pub fn compare(self: *const Collator, a: []const u8, b: []const u8) std.math.Order {
         // ICU's `RuleBasedCollator::doCompare` (rulebasedcollator.cpp, Unicode License v3): the bytes both
         // strings share are skipped, backed off to a place where the rest of each string collates
         // on its own (`safeCut`); where that cannot be told in advance, the whole strings decide.
-        // Then the fast path for Latin text, else the full path. Nothing here takes the collator's
-        // address (that copied it, 256 bytes, on every call)
+        // Then the fast path for Latin text, else the full path. The collator comes by address:
+        // by value, every call copied all 256 bytes of it (`Options.reorder`), the fast path's too
         const same = commonPrefix(a, b) orelse return .eq;
         const facts = tableFacts(self.tailoring);
         const cut = self.safeCut(facts, a, b, same);
@@ -360,7 +360,7 @@ pub const Collator = struct {
     }
 
     /// `compare` on the full path, from the cut, else from the start.
-    noinline fn compareRest(self: Collator, a: []const u8, b: []const u8, cut: usize) std.math.Order {
+    noinline fn compareRest(self: *const Collator, a: []const u8, b: []const u8, cut: usize) std.math.Order {
         if (cut > 0) if (self.compareFrom(a, b, cut)) |o| return o;
         return self.compareFrom(a, b, 0).?;
     }
@@ -368,10 +368,13 @@ pub const Collator = struct {
     /// `compareFrom` on the fast path for Latin text (`LatinIter`); null where the full path must
     /// decide. A level's walk stops at the first weight that differs: what follows a character
     /// cannot change its elements there (`LatinIter.load` looks at the next byte).
-    fn latinCompare(self: Collator, table: ?*const TableFacts, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
+    inline fn latinCompare(self: *const Collator, table: ?*const TableFacts, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
         const facts = table orelse return null;
         if (self.backwards() or self.options.reorder != null) return null;
         var x: LatinCtx = .init(self);
+        // the table's `[reorder]` keeps the order of every primary weight the table yields: a
+        // comparison that stays in it needs none (and the primary words hold unmoved weights)
+        if (facts.latin_raw) x.setMoves(&.{});
         // the primary level decides most pairs: the list of levels only after it (built byte by
         // byte, it stalled the load that copied it: 15 % of `compare` in a profile)
         const p = latinLevel(facts.latin, &x, .primary, a, b, from) orelse return null;
@@ -393,8 +396,8 @@ pub const Collator = struct {
     fn latinSortKey(self: *const Collator, kw: *KeyWriter, s: []const u8, ls: *const Levels) std.Io.Writer.Error!bool {
         const facts = tableFacts(self.tailoring) orelse return false;
         if (self.backwards() or self.options.reorder != null) return false;
-        var x: LatinCtx = .init(self.*);
-        x.addCase(self.*);
+        var x: LatinCtx = .init(self);
+        x.addCase(self);
         // one walk over the whole string first, nothing written: the full path decides alone where
         // it must. Each level's weights go to a buffer of its own on the way; a string too long
         // for them is walked again per level
@@ -490,14 +493,15 @@ pub const Collator = struct {
     /// on). The state that remains, a variable element before the cut (`alternate = .shifted`)
     /// and the normaliser's window, `Iter.unsure` reports.
     /// `table` is `tableFacts` of the collator's table (none: no cut).
-    fn safeCut(self: Collator, table: ?*const TableFacts, a: []const u8, b: []const u8, same: usize) usize {
+    inline fn safeCut(self: *const Collator, table: ?*const TableFacts, a: []const u8, b: []const u8, same: usize) usize {
         const facts = table orelse return 0;
         var k = same;
-        while (k > 0 and !(self.safeAt(facts, a, k) and self.safeAt(facts, b, k))) k -= 1;
+        const numeric = self.options.numeric;
+        while (k > 0 and !(safeAt(numeric, facts, a, k) and safeAt(numeric, facts, b, k))) k -= 1;
         return k;
     }
 
-    fn safeAt(self: Collator, facts: *const TableFacts, s: []const u8, k: usize) bool {
+    fn safeAt(numeric: bool, facts: *const TableFacts, s: []const u8, k: usize) bool {
         if (k == s.len) return true;
         if (s[k] & 0xC0 == 0x80) return false; // inside a character (or a stray continuation byte)
         var p = k;
@@ -508,12 +512,12 @@ pub const Collator = struct {
             c0 = d[0];
         }
         if (ccc(c0) != 0) return false;
-        if (self.options.numeric and digitOf(c0) != null) return false;
+        if (numeric and digitOf(c0) != null) return false;
         return !facts.unsafe(c0);
     }
 
     /// `compare(a, b) == .eq` at this collator's strength.
-    pub fn equal(self: Collator, a: []const u8, b: []const u8) bool {
+    pub fn equal(self: *const Collator, a: []const u8, b: []const u8) bool {
         return self.compare(a, b) == .eq;
     }
 
@@ -528,22 +532,66 @@ pub const Collator = struct {
         var kw: KeyWriter = .{ .w = w };
         const ls = self.levels();
         const fast = !(builtin.is_test and test_hooks.no_fast_latin) and try self.latinSortKey(&kw, s, &ls);
-        if (!fast) for (ls.items[0..ls.len], 0..) |level, k| {
-            if (k > 0) try kw.put(0, levelWidth(ls.items[k - 1]));
-            if (level == .secondary and self.backwards()) {
-                var bw: Backwards = .{ .c = &self, .s = s };
-                while (bw.next()) |wt| try kw.put(wt, levelWidth(level));
-                continue;
+        if (!fast) {
+            if (!self.backwards() and !(builtin.is_test and test_hooks.no_one_walk)) {
+                try self.sortKeyOneWalk(&kw, s, &ls);
+            } else for (ls.items[0..ls.len], 0..) |level, k| {
+                if (k > 0) try kw.put(0, levelWidth(ls.items[k - 1]));
+                if (level == .secondary and self.backwards()) {
+                    var bw: Backwards = .{ .c = &self, .s = s };
+                    while (bw.next()) |wt| try kw.put(wt, levelWidth(level));
+                    continue;
+                }
+                var it: Iter = .init(&self, s);
+                while (it.nextWeight(level)) |wt| try kw.put(wt, levelWidth(level));
             }
-            var it: Iter = .init(&self, s);
-            while (it.nextWeight(level)) |wt| try kw.put(wt, levelWidth(level));
-        };
+        }
         if (self.options.strength == .identical) {
             try kw.put(0, levelWidth(ls.items[ls.len - 1]));
             var n: Nfd = .{ .s = s };
             while (n.next()) |cp| try kw.put(identicalWeight(cp), 3);
         }
         try kw.flush();
+    }
+
+    /// `sortKey`'s levels on the full path in one walk (not for `backwards`): the primary weights
+    /// straight to the key, each later level's to a buffer of its own; a level whose buffer runs
+    /// full is walked again on its own afterwards. One walk serves every level because
+    /// `Iter.weight` changes its state (the variable element before, under `alternate =
+    /// .shifted`) alike at every level: the weights of an element at each level are those of a
+    /// walk per level. ICU's `CollationKeys::writeSortKeyUpToQuaternary` walks once too.
+    fn sortKeyOneWalk(self: *const Collator, kw: *KeyWriter, s: []const u8, ls: *const Levels) std.Io.Writer.Error!void {
+        var bufs: [4][key_level_cap]u8 = undefined;
+        var lens: [4]usize = @splat(0);
+        var full: [4]bool = @splat(false);
+        const later = ls.items[1..ls.len];
+        var it: Iter = .init(self, s);
+        while (it.nextCe()) |ce| {
+            const wp = it.weight(ce, .primary);
+            if (wp != 0) try kw.put(wp, levelWidth(.primary));
+            for (later, bufs[0..later.len], lens[0..later.len], full[0..later.len]) |level, *buf, *n, *f| {
+                const wt = switch (level) {
+                    inline else => |l| it.weight(ce, l),
+                };
+                if (wt == 0 or f.*) continue;
+                if (n.* + 4 > key_level_cap) {
+                    f.* = true;
+                    continue;
+                }
+                const width = levelWidth(level);
+                std.mem.writeInt(u32, buf[n.*..][0..4], wt << @intCast(32 - 8 * width), .big);
+                n.* += width;
+            }
+        }
+        for (later, bufs[0..later.len], lens[0..later.len], full[0..later.len], 0..) |level, *buf, n, f, k| {
+            try kw.put(0, levelWidth(ls.items[k]));
+            if (!f) {
+                try kw.putSlice(buf[0..n]);
+                continue;
+            }
+            var again: Iter = .init(self, s);
+            while (again.nextWeight(level)) |wt| try kw.put(wt, levelWidth(level));
+        }
     }
 
     /// `sortKey` into a new slice the caller frees.
@@ -555,26 +603,26 @@ pub const Collator = struct {
     }
 
     /// The case order in effect: the options', else the locale's.
-    fn caseFirst(self: Collator) CaseFirst {
+    inline fn caseFirst(self: *const Collator) CaseFirst {
         if (self.options.case_first) |cf| return cf;
         return if (self.tailoring) |t| t.case_first else .off;
     }
 
     /// Whether secondary weights compare from the end: the options', else the locale's.
-    fn backwards(self: Collator) bool {
+    inline fn backwards(self: *const Collator) bool {
         if (self.options.backwards) |b| return b;
         return if (self.tailoring) |t| t.backwards else false;
     }
 
     /// Whether variable elements are ignorable: the options', else the locale's.
-    fn shifted(self: Collator) bool {
+    inline fn shifted(self: *const Collator) bool {
         if (self.options.alternate) |a| return a == .shifted;
         return if (self.tailoring) |t| t.shifted else false;
     }
 
     /// The levels compared, in order (ICU: the case level after the secondary one). The primary
     /// level is always the first (`latinCompare` relies on it).
-    fn levels(self: Collator) Levels {
+    inline fn levels(self: *const Collator) Levels {
         var l: Levels = .{};
         const st = self.options.strength;
         l.add(.primary);
@@ -1149,6 +1197,10 @@ const TableFacts = struct {
     simple_ascii: u128,
     /// The table of the fast path (`LatinIter`).
     latin: *const LatinTable,
+    /// The table's `[reorder]` keeps the order of every primary weight `latin` can yield, so
+    /// `compare` may weigh them as they are (`rawOrderKept`); always with no `[reorder]`. Without
+    /// it the primary words are not used (`LatinCtx.setMoves`).
+    latin_raw: bool,
 
     fn unsafe(self: *const TableFacts, cp: u21) bool {
         if (cp < 0x80) return (self.unsafe_ascii >> @intCast(cp)) & 1 != 0;
@@ -1224,13 +1276,72 @@ fn factsOf(comptime t: ?tl.Tailoring) TableFacts {
         const c = tt.cps[e.key_off];
         if (c < 0x80) first |= @as(u128, 1) << c;
     };
+    const latin = latinOf(if (t) |*tt| tt else null);
     return .{
         .unsafe_ascii = asciiMask(root_unsafe) | asciiMask(own),
         .unsafe_root = root_unsafe,
         .unsafe_own = own,
         .simple_ascii = root_simple_ascii & ~first,
-        .latin = latinOf(if (t) |*tt| tt else null),
+        .latin = latin,
+        .latin_raw = if (t) |tt| rawOrderKept(latin, tt.reorder) else true,
     };
+}
+
+/// Orders the elements with a primary weight by it, those without a secondary weight first
+/// (`reordered` leaves those alone).
+fn primLess(x: Ce, y: Ce) bool {
+    const kx = (@as(u64, ceP(x)) << 1) | @intFromBool(ceS(x) != 0);
+    const ky = (@as(u64, ceP(y)) << 1) | @intFromBool(ceS(y) != 0);
+    return kx < ky;
+}
+
+/// The root Latin table's elements with a primary weight, by `primLess`.
+const latin_root_by_primary = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var out: [latin_root.ces.len]Ce = undefined;
+    var n: usize = 0;
+    for (latin_root.ces) |ce| {
+        if (ceP(ce) == 0) continue;
+        var i = n;
+        while (i > 0 and primLess(ce, out[i - 1])) : (i -= 1) out[i] = out[i - 1];
+        out[i] = ce;
+        n += 1;
+    }
+    const final = out[0..n].*;
+    break :blk final;
+};
+
+/// Whether `moves` keeps the order of the primary weights of every element `latin` can yield
+/// (its own pool and the root's, which its shared entries use): no two compare otherwise after
+/// `reordered` than before, equal ones stay equal. Then a comparison that never leaves the table
+/// may compare them unmoved. Every `[reorder]` of CLDR 46 does but Greek's, which puts U+00B5
+/// (micro sign, a Greek letter) before the Latin letters (the derived-tables test); there the
+/// primary words stay unused and the table's entries weigh every character, moved.
+fn rawOrderKept(comptime latin: *const LatinTable, comptime moves: []const tl.Reorder) bool {
+    comptime {
+        if (moves.len == 0) return true;
+        @setEvalBranchQuota(10_000_000);
+        var all: [latin_root_by_primary.len + latin.ces.len]Ce = undefined;
+        @memcpy(all[0..latin_root_by_primary.len], &latin_root_by_primary);
+        var n: usize = latin_root_by_primary.len;
+        if (latin != &latin_root) for (latin.ces) |ce| {
+            if (ceP(ce) == 0) continue;
+            var i = n;
+            while (i > 0 and primLess(ce, all[i - 1])) : (i -= 1) all[i] = all[i - 1];
+            all[i] = ce;
+            n += 1;
+        };
+        for (all[0..n], 0..) |ce, i| {
+            if (i == 0) continue;
+            const prev = all[i - 1];
+            const r = reordered(moves, ce);
+            const rp = reordered(moves, prev);
+            if (ceP(ce) == ceP(prev)) {
+                if (r != rp) return false;
+            } else if (r <= rp) return false;
+        }
+        return true;
+    }
 }
 
 /// The Latin table of `t`: its own, or the root's where they would be the same.
@@ -1695,6 +1806,11 @@ const LatinTable = struct {
     map: [latin_limit]LatinEntry,
     ces: []const Ce,
     conts: []const LatinCont,
+    /// Each character's primary word for `LatinIter.primaryStep`, derived from `map` (`primWord`).
+    prim: [latin_limit]u32,
+    /// The ASCII characters that start a suffix of some head's key: after a head, any other ASCII
+    /// character leaves the head alone.
+    head_next: u128,
 
     fn pool(self: *const LatinTable, e: LatinEntry) []const Ce {
         return if (e.own) self.ces else latin_root.ces;
@@ -1867,8 +1983,66 @@ fn buildLatin(comptime t: ?*const tl.Tailoring) ?LatinTable {
         }
         const ces = b.ces[0..b.n_ces].*;
         const conts = b.conts[0..b.n_conts].*;
-        return .{ .map = map, .ces = &ces, .conts = &conts };
+        // the primary words and the head suffixes, from the finished map: an entry the table
+        // shares with the root's points into the root's pool and contraction list
+        var prim: [latin_limit]u32 = undefined;
+        var head_next: u128 = 0;
+        for (map, &prim) |e, *w| {
+            const pool: []const Ce = if (e.own or t == null) &ces else latin_root.ces;
+            const cl: []const LatinCont = if (e.own or t == null) &conts else latin_root.conts;
+            w.* = primWord(e, pool, cl);
+            if (e.kind == .head) for (cl[e.off..][0..e.len]) |c| {
+                if (c.len > 0 and c.suffix[0] < 0x80) head_next |= @as(u128, 1) << @intCast(c.suffix[0]);
+            };
+        }
+        for (0..10) |d| prim['0' + d] |= prim_digit;
+        return .{ .map = map, .ces = &ces, .conts = &conts, .prim = prim, .head_next = head_next };
     }
+}
+
+// The primary word of a Latin character (`LatinTable.prim`): after ICU's `CollationFastLatin`
+// `primaries[]` (collationfastlatin.cpp, ICU 76, Unicode License v3), which `compareUTF8` reads
+// first and leaves only when it is 0. Here the word is the primary weight of the character's one
+// element that has one, `<< 8`, and flags in the low byte; a flag set under the collator's options
+// (`LatinCtx.prim_mask`) sends the character to the table's entry (`LatinIter.load`). ICU's own
+// weights are two-byte mini primaries; these stay the module's 24-bit ones, so the word is the
+// weight itself and nothing past the primary level needs a second table.
+
+/// The character has no single primary weight: none (completely ignorable), several (an expansion
+/// such as "ß"), or the entry bails out.
+const prim_multi: u32 = 1 << 0;
+/// Its primary is variable under some `max_variable` (under `alternate = .shifted` it may be ignorable).
+const prim_variable: u32 = 1 << 1;
+/// An ASCII digit (under `numeric` it starts a number).
+const prim_digit: u32 = 1 << 2;
+/// A contraction may start here: the weight is the character's alone, taken when what follows
+/// starts none of its keys (`LatinTable.head_next`).
+const prim_head: u32 = 1 << 3;
+/// Set in every word: a mask with it sends every character to the table's entries (a `[reorder]`
+/// that `TableFacts.latin_raw` does not allow to leave out).
+const prim_any: u32 = 1 << 4;
+
+fn primWord(e: LatinEntry, pool: []const Ce, conts: []const LatinCont) u32 {
+    const ces: []const Ce = switch (e.kind) {
+        .bail => return prim_any | prim_multi,
+        .ces => pool[e.off..][0..e.len],
+        // the head alone: the last candidate, the empty suffix
+        .head => blk: {
+            const c = conts[e.off..][0..e.len][e.len - 1];
+            if (c.len != 0) @compileError("a head's last candidate is not the head alone");
+            break :blk pool[c.ce_off..][0..c.ce_len];
+        },
+    };
+    var p: u32 = 0;
+    var variable = false;
+    for (ces) |ce| {
+        if (ceP(ce) == 0) continue;
+        if (p != 0) return prim_any | prim_multi;
+        p = ceP(ce);
+        for ([_]MaxVariable{ .space, .punct, .symbol, .currency }) |mv| variable = variable or isVariable(ce, variableTop(mv));
+    }
+    if (p == 0) return prim_any | prim_multi;
+    return (p << 8) | prim_any | (if (variable) prim_variable else 0) | (if (e.kind == .head) prim_head else 0);
 }
 
 const latin_root: LatinTable = buildLatin(null).?;
@@ -1883,19 +2057,35 @@ const LatinCtx = struct {
     case_first: CaseFirst = .off,
     upper_first: bool = false,
     case_primary: bool = false,
+    /// The flags of a primary word (`LatinTable.prim`) that send its character to the table's
+    /// entry under these options, `prim_head` aside (`LatinIter.primaryStep`).
+    prim_mask: u32,
 
-    /// `c` has no `reorder` of its own (the fast path leaves that to the full path). By value: a
-    /// pointer to `compare`'s collator made it copy the collator on every call.
-    fn init(c: Collator) LatinCtx {
-        return .{
+    /// `c` has no `reorder` of its own (the fast path leaves that to the full path). Inline, as
+    /// every helper `compare` calls with the collator: a call that passed it on copied it.
+    inline fn init(c: *const Collator) LatinCtx {
+        var x: LatinCtx = .{
             .moves = if (c.tailoring) |t| t.reorder else &.{},
             .shifted = c.shifted(),
             .var_top = variableTop(c.options.max_variable),
             .numeric = c.options.numeric,
+            .prim_mask = 0,
         };
+        x.setMoves(x.moves);
+        return x;
     }
 
-    fn addCase(self: *LatinCtx, c: Collator) void {
+    /// The primary weights moved by `moves` (none: as they are), and the mask that goes with it:
+    /// the primary words hold unmoved weights.
+    fn setMoves(self: *LatinCtx, moves: []const tl.Reorder) void {
+        self.moves = moves;
+        self.prim_mask = prim_multi | prim_head |
+            (if (self.shifted) prim_variable else 0) |
+            (if (self.numeric) prim_digit else 0) |
+            (if (moves.len != 0) prim_any else 0);
+    }
+
+    inline fn addCase(self: *LatinCtx, c: *const Collator) void {
         self.case_first = if (c.options.case_level) .off else c.caseFirst();
         self.upper_first = c.caseFirst() == .upper;
         self.case_primary = c.options.strength == .primary;
@@ -1932,6 +2122,9 @@ const LatinIter = struct {
     /// `latin_bail` where the full path must decide.
     inline fn nextWeight(self: *LatinIter, x: *const LatinCtx, comptime level: Level) u32 {
         while (true) {
+            if (level == .primary and self.ces.len == 0 and self.pos < self.s.len) {
+                if (self.primaryStep(x)) |w| return w;
+            }
             const ce = self.nextCe(x);
             if (ce >= latin_end) return if (ce == latin_end) 0 else latin_bail;
             const w = x.weight(level, ce);
@@ -1953,6 +2146,38 @@ const LatinIter = struct {
         return ce;
     }
 
+    /// The primary weight of the character at `pos` from its primary word, when one word tells
+    /// it (`LatinTable.prim`); null sends the character to `load`, which decides as before. The
+    /// conditions are `load`'s: a byte after the character that may be a mark of it goes to
+    /// `load` (which bails out), and so does a head that what follows may continue. `ces` is
+    /// empty and `pos` inside the string.
+    inline fn primaryStep(self: *LatinIter, x: *const LatinCtx) ?u32 {
+        if (builtin.is_test and test_hooks.no_prim_words) return null;
+        const s = self.s;
+        const b0 = s[self.pos];
+        var cp: u21 = b0;
+        var q = self.pos + 1;
+        if (b0 >= 0x80) {
+            if (b0 -% 0xC2 > 0xC5 - 0xC2 or q >= s.len) return null;
+            const b1 = s[q];
+            if (b1 & 0xC0 != 0x80) return null;
+            cp = (@as(u21, b0 & 0x1F) << 6) | (b1 & 0x3F);
+            q += 1;
+        }
+        const w = self.tbl.prim[cp];
+        const f = w & x.prim_mask;
+        if (q < s.len) {
+            const nb = s[q];
+            if (nb >= 0x80) {
+                // a mark, or a character of the table that a head's key may take
+                if (f != 0 or nb -% 0xC2 > 0xC5 - 0xC2) return null;
+            } else if (f != 0 and (f != prim_head or (self.tbl.head_next >> @intCast(nb)) & 1 != 0)) return null;
+        } else if (f & ~prim_head != 0) return null;
+        self.pos = q;
+        if (builtin.is_test) test_hooks.prim_steps += 1;
+        return w >> 8;
+    }
+
     /// Load the elements of the character (or contraction) at `pos`; false where the full path
     /// must decide.
     inline fn load(self: *LatinIter, x: *const LatinCtx) bool {
@@ -1966,7 +2191,11 @@ const LatinIter = struct {
             .ces => {
                 self.ces = self.tbl.pool(e)[e.off..][0..e.len];
             },
-            .head => p = self.matchHead(e, p) orelse return false,
+            .head => {
+                const m = matchHead(self.tbl, s, e, p) orelse return false;
+                self.ces = m.ces;
+                p = m.end;
+            },
         }
         // what follows may be a mark of this character: only a Latin character or ASCII may
         if (p < s.len) {
@@ -1976,34 +2205,33 @@ const LatinIter = struct {
         self.pos = p;
         return true;
     }
-
-    /// The longest key of head `e` that the characters at `s[p..]` continue: its elements into
-    /// `ces`, and where it ends; null where the full path must decide. Not inline: `load` is, and
-    /// most characters are no head.
-    noinline fn matchHead(self: *LatinIter, e: LatinEntry, p: usize) ?usize {
-        const s = self.s;
-        for (self.tbl.contsOf(e)) |c| {
-            var q = p;
-            const matched = for (c.suffix[0..c.len]) |want| {
-                if (q >= s.len) break false;
-                const z = latinDecode(s, &q) orelse return null;
-                const zb = latin_nfd.first[z];
-                // a decomposed character whose letter continues the key: the key takes the
-                // letter and leaves its mark
-                if (zb != z) {
-                    if (zb == want) return null;
-                    break false;
-                }
-                if (z != want) break false;
-            } else true;
-            if (matched) {
-                self.ces = self.tbl.pool(e)[c.ce_off..][0..c.ce_len];
-                return q;
-            }
-        }
-        return null; // not reached: the last candidate, the head alone, always matches
-    }
 };
+
+/// The elements of a head's longest key and where it ends.
+const HeadMatch = struct { ces: []const Ce, end: usize };
+
+/// The longest key of head `e` (in `tbl`) that the characters at `s[p..]` continue; null where
+/// the full path must decide. Not inline: `load` is, and most characters are no head. Takes no
+/// iterator, so the callers' stay in registers.
+noinline fn matchHead(tbl: *const LatinTable, s: []const u8, e: LatinEntry, p: usize) ?HeadMatch {
+    for (tbl.contsOf(e)) |c| {
+        var q = p;
+        const matched = for (c.suffix[0..c.len]) |want| {
+            if (q >= s.len) break false;
+            const z = latinDecode(s, &q) orelse return null;
+            const zb = latin_nfd.first[z];
+            // a decomposed character whose letter continues the key: the key takes the
+            // letter and leaves its mark
+            if (zb != z) {
+                if (zb == want) return null;
+                break false;
+            }
+            if (z != want) break false;
+        } else true;
+        if (matched) return .{ .ces = tbl.pool(e)[c.ce_off..][0..c.ce_len], .end = q };
+    }
+    return null; // not reached: the last candidate, the head alone, always matches
+}
 
 /// One level of `Collator.latinCompare`.
 fn latinLevel(tbl: *const LatinTable, x: *const LatinCtx, comptime level: Level, a: []const u8, b: []const u8, from: usize) ?std.math.Order {
@@ -2022,6 +2250,12 @@ fn latinLevel(tbl: *const LatinTable, x: *const LatinCtx, comptime level: Level,
 pub const test_hooks = if (builtin.is_test) struct {
     /// Turns the fast path off in `compare` and `sortKey`.
     pub var no_fast_latin = false;
+    /// Turns the single walk of the full path's sort keys off: a walk per level.
+    pub var no_one_walk = false;
+    /// Turns the primary words off: every character goes to the Latin table's entries.
+    pub var no_prim_words = false;
+    /// Characters whose primary weight came from their primary word.
+    pub var prim_steps: usize = 0;
 
     /// What the fast path answers in `compare` (after the shared prefix), null where it leaves
     /// the comparison to the full path.
@@ -2029,6 +2263,23 @@ pub const test_hooks = if (builtin.is_test) struct {
         const same = commonPrefix(a, b) orelse return .eq;
         const facts = tableFacts(c.tailoring);
         return c.latinCompare(facts, a, b, c.safeCut(facts, a, b, same));
+    }
+
+    /// How many characters of `s` the primary level of `compare` weighs by their primary words
+    /// (`LatinIter.primaryStep`); null where the fast path leaves `s` to the full path.
+    pub fn primaryWords(c: Collator, s: []const u8) ?usize {
+        const facts = tableFacts(c.tailoring) orelse return null;
+        var x: LatinCtx = .init(&c);
+        if (facts.latin_raw) x.setMoves(&.{});
+        const was = prim_steps;
+        prim_steps = 0;
+        defer prim_steps = was;
+        var it: LatinIter = .{ .tbl = facts.latin, .s = s, .pos = 0 };
+        while (true) {
+            const w = it.nextWeight(&x, .primary);
+            if (w == latin_bail) return null;
+            if (w == 0) return prim_steps;
+        }
     }
 
     /// `compare` on the full path.
@@ -2044,6 +2295,16 @@ pub const test_hooks = if (builtin.is_test) struct {
         const was = no_fast_latin;
         no_fast_latin = true;
         defer no_fast_latin = was;
+        return c.sortKeyAlloc(gpa, s);
+    }
+
+    /// `sortKey` on the full path, walking the string once per level.
+    pub fn sortKeyPerLevel(c: Collator, gpa: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
+        const was = .{ no_fast_latin, no_one_walk };
+        no_fast_latin = true;
+        no_one_walk = true;
+        defer no_fast_latin = was[0];
+        defer no_one_walk = was[1];
         return c.sortKeyAlloc(gpa, s);
     }
 } else struct {};
@@ -2214,7 +2475,7 @@ fn fullCes(c: *const Collator, s: []const u8, out: []Ce) []const Ce {
 
 /// The elements `LatinIter` loads for `s`, null where it bails out.
 fn latinCes(tbl: *const LatinTable, s: []const u8, out: []Ce) ?[]const Ce {
-    const x: LatinCtx = .init(Collator.root);
+    const x: LatinCtx = .init(&Collator.root);
     var it: LatinIter = .{ .tbl = tbl, .s = s, .pos = 0 };
     var n: usize = 0;
     while (true) {
@@ -2306,6 +2567,90 @@ test "derived tables: a Latin table's elements are Iter's, alone and before or a
     try std.testing.expect(own_tables > 20);
     // the root's heads: "l" and "L" (with U+00B7)
     try std.testing.expect(latin_root.map['l'].kind == .head and latin_root.map['a'].kind == .ces);
+}
+
+test "derived tables: a primary word is its entry's one primary weight, the flags and the head suffixes are the entries'" {
+    var raw_tables: usize = 0;
+    var not_kept: usize = 0;
+    for (0..1 + tl.all.len + tl.variants.len) |i| {
+        const t: ?*const tl.Tailoring = if (i == 0) null else if (i <= tl.all.len) &tl.all[i - 1] else &tl.variants[i - 1 - tl.all.len];
+        const facts = tableFacts(t).?;
+        const tbl = facts.latin;
+        var head_next: u128 = 0;
+        for (0..latin_limit) |cp| {
+            const e = tbl.map[cp];
+            const w = tbl.prim[cp];
+            try std.testing.expect(w & prim_any != 0);
+            try std.testing.expectEqual(cp >= '0' and cp <= '9', w & prim_digit != 0);
+            try std.testing.expectEqual(e.kind == .head, w & prim_head != 0);
+            const ces: []const Ce = switch (e.kind) {
+                .bail => {
+                    try std.testing.expect(w & prim_multi != 0);
+                    continue;
+                },
+                .ces => tbl.pool(e)[e.off..][0..e.len],
+                .head => blk: {
+                    const cs = tbl.contsOf(e);
+                    for (cs) |c| {
+                        if (c.len > 0 and c.suffix[0] < 0x80) head_next |= @as(u128, 1) << @intCast(c.suffix[0]);
+                    }
+                    try std.testing.expectEqual(@as(u8, 0), cs[cs.len - 1].len);
+                    break :blk tbl.pool(e)[cs[cs.len - 1].ce_off..][0..cs[cs.len - 1].ce_len];
+                },
+            };
+            var n: usize = 0;
+            var p: u32 = 0;
+            var variable = false;
+            for (ces) |ce| if (ceP(ce) != 0) {
+                n += 1;
+                p = ceP(ce);
+                variable = isVariable(ce, variableTop(.currency)) or isVariable(ce, variableTop(.symbol)) or
+                    isVariable(ce, variableTop(.punct)) or isVariable(ce, variableTop(.space));
+            };
+            try std.testing.expectEqual(n != 1, w & prim_multi != 0);
+            if (n == 1) {
+                try std.testing.expectEqual(p, w >> 8);
+                try std.testing.expectEqual(variable, w & prim_variable != 0);
+            }
+        }
+        try std.testing.expectEqual(head_next, tbl.head_next);
+        // the `[reorder]` keeps the order of the elements the table may yield: sorted by their
+        // moved weights here (`rawOrderKept` sorts by the unmoved ones), the unmoved ones rise too
+        const moves = if (t) |tt| tt.reorder else &.{};
+        if (moves.len > 0) {
+            raw_tables += 1;
+            var list: std.ArrayList(Ce) = .empty;
+            defer list.deinit(std.testing.allocator);
+            for ([_][]const Ce{ tbl.ces, latin_root.ces }) |pool| for (pool) |ce| {
+                if (ceP(ce) != 0) try list.append(std.testing.allocator, ce);
+            };
+            const ByMoved = struct {
+                fn less(m: []const tl.Reorder, x: Ce, y: Ce) bool {
+                    return reordered(m, x) < reordered(m, y);
+                }
+            };
+            std.mem.sort(Ce, list.items, moves, ByMoved.less);
+            var kept = true;
+            for (list.items[0 .. list.items.len - 1], list.items[1..]) |x, y| {
+                if (std.math.order(reordered(moves, x), reordered(moves, y)) != std.math.order(ceP(x), ceP(y))) kept = false;
+            }
+            try std.testing.expectEqual(kept, facts.latin_raw);
+            if (!kept) not_kept += 1;
+        } else try std.testing.expect(facts.latin_raw);
+    }
+    try std.testing.expect(raw_tables > 40);
+    // of CLDR 46's `[reorder]`s only Greek's moves a character of the table: U+00B5 (micro sign)
+    // is a Greek letter, which Greek puts before the Latin ones
+    try std.testing.expectEqual(@as(usize, 1), not_kept);
+    try std.testing.expect(!tableFacts(find("el")).?.latin_raw);
+    try std.testing.expect(tableFacts(find("ru")).?.latin_raw);
+    // a few words by hand: "a" one weight, "ß" two, U+00AD none, "-" variable, "l" a head
+    try std.testing.expect(latin_root.prim['a'] & ~(prim_any) == latin_root.prim['a'] & ~@as(u32, 0xFF));
+    try std.testing.expect(latin_root.prim[0xDF] & prim_multi != 0);
+    try std.testing.expect(latin_root.prim[0xAD] & prim_multi != 0);
+    try std.testing.expect(latin_root.prim['-'] & prim_variable != 0);
+    try std.testing.expect(latin_root.prim['l'] & prim_head != 0);
+    try std.testing.expect(tableFacts(find("cs")).?.latin.head_next >> 'h' & 1 != 0);
 }
 
 test "data bounds the code relies on: the shape of locale names" {

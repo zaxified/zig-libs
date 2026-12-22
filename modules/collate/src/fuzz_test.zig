@@ -45,7 +45,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix, fast_latin, fast_latin_cut };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix, fast_latin, fast_latin_cut, fast_latin_words, key_one_walk };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -347,15 +347,23 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     // the fast path for Latin text answers as the full path where it answers, and writes the
     // full path's sort keys (`test_hooks`)
     for ([_][2][]const u8{ .{ a, b }, .{ b, d }, .{ a, d } }) |p| {
+        const steps = collate.test_hooks.prim_steps;
         if (collate.test_hooks.latinCompare(c, p[0], p[1])) |fast| {
             if (fast != collate.test_hooks.compareFull(c, p[0], p[1])) return error.FastLatinDiffers;
             mark(.fast_latin);
+            // characters weighed by their primary words (`LatinIter.primaryStep`)
+            if (collate.test_hooks.prim_steps != steps) mark(.fast_latin_words);
         }
     }
     for (strs, keys) |s, k| {
         const full = try collate.test_hooks.sortKeyFull(c, gpa, s);
         defer gpa.free(full);
         if (!std.mem.eql(u8, full, k)) return error.FastLatinKeyDiffers;
+        // the full path's single walk against a walk per level
+        const per = try collate.test_hooks.sortKeyPerLevel(c, gpa, s);
+        defer gpa.free(per);
+        if (!std.mem.eql(u8, full, per)) return error.OneWalkKeyDiffers;
+        if (s.len > 0 and c.options.backwards == false) mark(.key_one_walk); // no backwards: one walk
     }
 
     // the common-prefix skip of `compare` against the sort keys, which never skip: d ++ a against

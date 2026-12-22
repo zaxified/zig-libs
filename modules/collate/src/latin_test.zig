@@ -182,6 +182,117 @@ test "fast path: sort keys of strings longer than one walk's buffers are the ful
     }
 }
 
+/// The primary words weigh `words` characters of `s` on the primary level (null: the fast path
+/// leaves `s` to the full path), and pairs with `s` compare as on the full path.
+fn expectWords(c: Collator, s: []const u8, words: ?usize) !void {
+    const got = hooks.primaryWords(c, s);
+    if (got != words) {
+        std.debug.print("{s} \"{s}\": {any} characters by their primary words, expected {any}\n", .{ c.locale(), s, got, words });
+        return error.TestUnexpectedResult;
+    }
+    for ([_][]const u8{ "", "a", "b", "z", "ch", "l", "\u{E9}", s }) |t| {
+        try expectPair(c, s, t, hooks.latinCompare(c, s, t) != null);
+        try expectPair(c, t, s, hooks.latinCompare(c, t, s) != null);
+    }
+}
+
+test "primary words: a character with one primary weight is weighed by its word" {
+    const root = Collator.root;
+    try expectWords(root, "abc", 3);
+    try expectWords(root, "Zebra", 5);
+    try expectWords(root, "\u{E9}t\u{E9}", 3); // é: a letter and a mark, one primary weight
+    try expectWords(root, "\u{C4}\u{17F}", 2); // two-byte characters, the last of the table
+    try expectWords(root, "a-b c", 5); // not shifted: punctuation and spaces are weights like letters
+    try expectWords(root, "a1", 2); // not numeric: a digit is a weight
+    try expectWords(init("de", .{}), "Stra\u{DF}e", 5); // ß is two weights: its entry, the rest by words
+    try expectWords(init("sv", .{}), "\u{E5}\u{E4}\u{F6}", 3); // tailored letters of the table's own
+}
+
+test "primary words: what they leave to the table's entries" {
+    const root = Collator.root;
+    // several primary weights or none: the entry
+    try expectWords(root, "\u{DF}", 0); // ß
+    try expectWords(root, "\u{C6}", 0); // Æ
+    try expectWords(root, "a\u{AD}b", 2); // soft hyphen: completely ignorable
+    try expectWords(root, "\u{1}", 0); // a control character
+    // a variable character under alternate shifted: the entry, which bails out
+    const shifted = root.withOptions(.{ .alternate = .shifted });
+    try expectWords(shifted, "a-b", null);
+    try expectWords(shifted, "ab", 2);
+    // under max_variable space, "-" is no longer variable: the entry weighs it
+    try expectWords(root.withOptions(.{ .alternate = .shifted, .max_variable = .space }), "a-b", 2);
+    // a digit under numeric: the entry, which bails out
+    try expectWords(root.withOptions(.{ .numeric = true }), "a1", null);
+    try expectWords(root.withOptions(.{ .numeric = true }), "ab", 2);
+    // a mark or a character past the table after a letter: the entry, which bails out
+    try expectWords(root, "e\u{301}", null);
+    // even where the letter alone would already decide: Danish "a" + U+030A is "å", after "z"
+    try expectPair(init("da", .{}), "a\u{30A}", "b", false);
+    try testing.expectEqual(std.math.Order.gt, init("da", .{}).compare("a\u{30A}", "b"));
+    try expectWords(root, "a\u{3B3}", null);
+    // a lead byte without its continuation, an overlong form, a stray continuation byte
+    try expectWords(root, "\xc3A", null);
+    try expectWords(root, "\xc0\x80", null);
+    try expectWords(root, "\x80", null);
+    try expectWords(root, "a\xc3", null);
+}
+
+test "primary words: a head is weighed alone where what follows starts none of its keys" {
+    const root = Collator.root;
+    // the root's heads "l" and "L" (with U+00B7): any ASCII character after them leaves them alone
+    try expectWords(root, "la", 2);
+    try expectWords(root, "l", 1);
+    try expectWords(root, "Lh", 2);
+    try expectWords(root, "l\u{B7}a", 1); // a two-byte character after the head: its entry
+    try expectWords(root, "l\u{E9}", 1);
+    const cs = init("cs", .{});
+    try expectWords(cs, "ca", 2);
+    try expectWords(cs, "c", 1); // the head at the end
+    try expectWords(cs, "cha", 1); // "h" starts a key: the entry matches "ch"
+    try expectWords(cs, "cHa", 1);
+    try expectWords(cs, "c\u{125}a", null); // ĥ: its letter continues "ch", the full path decides
+    // a head's ASCII suffixes are one mask per table: "z" after "n" in Hungarian is a key's
+    // letter elsewhere ("dz"), so the entry looks, and leaves "n" alone
+    const hu = init("hu", .{});
+    try expectWords(hu, "nz", 1);
+    try expectWords(hu, "dzs", 0);
+    try expectWords(hu, "dzsa", 1);
+    const da = init("da", .{});
+    try expectWords(da, "aa", 0);
+    try expectWords(da, "ab", 2);
+}
+
+test "primary words: a table's own [reorder] is left out where it keeps the order, a caller's goes to the full path" {
+    // Russian moves Cyrillic before Latin: the Latin letters keep their order, so the words weigh
+    // them unmoved, within the fast path
+    const ru = init("ru", .{});
+    try expectWords(ru, "abc", 3);
+    try expectWords(ru, "a1-", 3);
+    // and `compare` itself uses them there
+    const before = hooks.prim_steps;
+    try testing.expectEqual(std.math.Order.lt, hooks.latinCompare(ru, "abc", "bcd").?);
+    try testing.expectEqual(before + 2, hooks.prim_steps); // "a" and "b" decide
+    // Greek moves U+00B5 (micro sign, a Greek letter) before the Latin letters: the words, which
+    // hold unmoved weights, stay unused, and the table's entries weigh every character, moved
+    const el = init("el", .{});
+    try expectWords(el, "abc", 0);
+    try expectWords(el, "\u{B5}a", 0);
+    try expectPair(el, "\u{B5}", "a", true);
+    try expectPair(el, "z", "\u{B5}", true);
+    // a script order of the caller's own: no fast path at all
+    const own = Collator.root.withOptions(.{ .reorder = collate.Reorder.init(&.{ "Grek", "Latn" }) catch unreachable });
+    try testing.expect(hooks.latinCompare(own, "a", "b") == null);
+}
+
+test "primary words off: the table's entries alone give the same answers" {
+    hooks.no_prim_words = true;
+    defer hooks.no_prim_words = false;
+    const cs = init("cs", .{});
+    try expectWords(cs, "chata", 0);
+    try expectPair(cs, "chata", "hrad", true);
+    try expectPair(Collator.root, "abc", "abd", true);
+}
+
 /// Characters for generated strings: every Latin code point a table's keys use, then these.
 const common = [_][]const u8{
     "a",       "b",    "c",       "d",       "e",       "h",      "l",       "n",      "o",      "s",       "z",      "A",      "C",      "H",      "L",       "Z",
@@ -224,6 +335,7 @@ test "fast path = full path: every table, every option, generated strings" {
     for (collate.tailoredLocales()) |*t| try tables.append(arena, t);
     for (collate.collationVariants()) |*t| try tables.append(arena, t);
     var answered: usize = 0;
+    var by_words: usize = 0;
     var pairs: usize = 0;
     for (tables.items) |t| {
         // the Latin characters the table's keys use, each as UTF-8
@@ -252,18 +364,77 @@ test "fast path = full path: every table, every option, generated strings" {
                 }
                 const full = hooks.compareFull(c, a, b);
                 pairs += 1;
+                const steps = hooks.prim_steps;
                 if (hooks.latinCompare(c, a, b)) |got| {
                     answered += 1;
+                    if (hooks.prim_steps != steps) by_words += 1;
                     if (got != full) {
                         std.debug.print("{s} {any}: \"{s}\" vs \"{s}\": fast path {any}, full path {any}\n", .{ c.locale(), o, a, b, got, full });
                         return error.TestUnexpectedResult;
                     }
                 }
+                // the table's entries alone, without the primary words
+                hooks.no_prim_words = true;
+                const entries = hooks.latinCompare(c, a, b);
+                hooks.no_prim_words = false;
+                if (entries) |got| if (got != full) {
+                    std.debug.print("{s} {any}: \"{s}\" vs \"{s}\": fast path without words {any}, full path {any}\n", .{ c.locale(), o, a, b, got, full });
+                    return error.TestUnexpectedResult;
+                };
                 try testing.expectEqual(full, c.compare(a, b));
                 try expectSameKey(c, a);
             }
         }
     }
-    // the fast path is taken for a good share of the pairs (most strings stay Latin)
+    // the fast path is taken for a good share of the pairs (most strings stay Latin), and the
+    // primary words weigh characters of most of those
     try testing.expect(answered * 4 > pairs);
+    try testing.expect(by_words * 2 > answered);
+}
+
+test "full path sort keys: one walk gives the keys of a walk per level, past the buffers too" {
+    const gpa = testing.allocator;
+    var long: [900]u8 = undefined;
+    var n: usize = 0;
+    // marks on every letter: the secondary and tertiary buffers of the single walk run full
+    const piece = "a\u{301}\u{E0}\u{E5}x\u{300}";
+    while (n + piece.len <= long.len) : (n += piece.len) @memcpy(long[n..][0..piece.len], piece);
+    var thai: [600]u8 = undefined;
+    var m: usize = 0;
+    const tpiece = "\u{E01}\u{E34} \u{E40}";
+    while (m + tpiece.len <= thai.len) : (m += tpiece.len) @memcpy(thai[m..][0..tpiece.len], tpiece);
+    const strings = [_][]const u8{
+        "",                        "\u{E01}\u{E32}\u{E23}",  "\u{E40}\u{E01}-\u{E21}", "\u{3B1}\u{301}\u{3B2}",
+        "\u{4E00}\u{4E8C}",        "e\u{301}\u{323}t\u{E9}", "a-b c\u{AD}d",           "a 12 b 012",
+        "\u{1C4}\u{1C5}\u{1C6}",   "\u{FFFE}x\u{FFFF}",      "\xff\xc3(",              long[0..n],
+        long[0 .. 30 * piece.len], thai[0..m],               "Stra\u{DF}e \u{1E9E}",
+    };
+    const option_sets = [_]collate.Options{
+        .{},
+        .{ .strength = .primary },
+        .{ .strength = .secondary },
+        .{ .strength = .quaternary, .alternate = .shifted },
+        .{ .strength = .identical, .alternate = .shifted },
+        .{ .case_level = true },
+        .{ .case_level = true, .strength = .primary },
+        .{ .case_first = .upper },
+        .{ .numeric = true },
+        .{ .alternate = .shifted, .max_variable = .symbol },
+        .{ .reorder = collate.Reorder.init(&.{ "Grek", "Thai", "Latn" }) catch unreachable },
+    };
+    for ([_][]const u8{ "root", "th", "cs", "el", "da", "fr-CA", "de-u-co-phonebk" }) |name| {
+        for (option_sets) |o| {
+            const c = init(name, o);
+            for (strings) |s| {
+                const one = try hooks.sortKeyFull(c, gpa, s);
+                defer gpa.free(one);
+                const per = try hooks.sortKeyPerLevel(c, gpa, s);
+                defer gpa.free(per);
+                if (!std.mem.eql(u8, one, per)) {
+                    std.debug.print("{s} {any} \"{s}\": one walk {x}, a walk per level {x}\n", .{ name, o, s, one, per });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
 }

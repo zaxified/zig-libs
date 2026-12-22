@@ -364,3 +364,24 @@ test "CLDR CollationTest SHIFTED (every 8th line, root)" {
     const n = try conformance(@embedFile("testdata/collation_test_shifted.txt"), Collator.root.withOptions(.{ .strength = .identical, .alternate = .shifted }));
     try testing.expect(n > 28_000);
 }
+
+test "compare and equal take the collator by address: method calls on a const, a var, a parameter and an rvalue" {
+    const c = try Collator.init("cs", .{});
+    try testing.expectEqual(std.math.Order.gt, c.compare("chata", "hrad"));
+    var v = c;
+    _ = &v;
+    try testing.expect(v.equal("chata", "chata"));
+    // an rvalue: Zig takes the address of the temporary
+    try testing.expectEqual(std.math.Order.gt, (try Collator.init("cs", .{})).compare("chata", "hrad"));
+    try testing.expect(Collator.root.withOptions(.{ .strength = .primary }).equal("Zl\u{ED}n", "zlin"));
+    try testing.expectEqual(std.math.Order.lt, Collator.root.compare("chata", "hrad"));
+    // a parameter taken by value, as `lessThan` takes it (the `std.mem.sort` context)
+    const T = struct {
+        fn viaParam(p: Collator) std.math.Order {
+            return p.compare("chata", "hrad");
+        }
+    };
+    try testing.expectEqual(std.math.Order.gt, T.viaParam(c));
+    try testing.expect(c.lessThan("hrad", "chata"));
+    try testing.expectEqual(std.math.Order.gt, Collator.compare(&c, "chata", "hrad"));
+}
