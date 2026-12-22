@@ -752,9 +752,20 @@ pub const Decoder = struct {
         // `take` bounds-checks against the reader's remaining input itself
         // (surfacing `error.EndOfStream`, part of `DecodeError` via
         // `std.Io.Reader.Error`), so a hostile huge length can't force a huge
-        // allocation below — it fails here first.
-        const bytes = try d.reader.take(n);
-        return try d.allocator.dupe(u8, bytes);
+        // allocation below — it fails here first. It may only be asked for
+        // what the reader's buffer holds: a streaming reader asserts beyond it.
+        if (n <= d.reader.buffer.len) return try d.allocator.dupe(u8, try d.reader.take(n));
+
+        // Longer than the buffer: collect in bounded steps, so the claimed
+        // length costs no memory before the bytes arrive.
+        var list: std.ArrayList(u8) = .empty;
+        errdefer list.deinit(d.allocator);
+        while (list.items.len < n) {
+            const step = @min(n - list.items.len, 4096);
+            try list.ensureUnusedCapacity(d.allocator, step);
+            try d.reader.readSliceAll(list.addManyAsSliceAssumeCapacity(step));
+        }
+        return try list.toOwnedSlice(d.allocator);
     }
 
     pub fn decodeDateTime(d: *Decoder) DecodeError!DateTime {
@@ -2190,4 +2201,21 @@ test "DiagnosticInfo nesting: a chain of 101 levels decodes, 102 is NestingTooDe
             try std.testing.expectError(error.NestingTooDeep, d.decodeDiagnosticInfo());
         }
     }
+}
+
+// ── no-panic sweep ──────────────────────────────────────────────────────────
+
+test "sweep: a claimed string length beyond a streaming reader's buffer is read, or ends the stream, not asserted" {
+    const testing = std.testing;
+    var rbuf: [16]u8 = undefined;
+    const data: [64]u8 = @splat('a');
+    var short = std.testing.Reader.init(&rbuf, &.{ .{ .buffer = "\xe8\x03\x00\x00" }, .{ .buffer = &data } });
+    var d = Decoder.init(&short.interface, testing.allocator);
+    try testing.expectError(error.EndOfStream, d.decodeString());
+
+    var whole = std.testing.Reader.init(&rbuf, &.{ .{ .buffer = "\x40\x00\x00\x00" }, .{ .buffer = &data } });
+    var d2 = Decoder.init(&whole.interface, testing.allocator);
+    const s = (try d2.decodeString()).?;
+    defer testing.allocator.free(s);
+    try testing.expectEqualSlices(u8, &data, s);
 }
