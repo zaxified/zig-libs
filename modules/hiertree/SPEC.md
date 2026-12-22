@@ -53,7 +53,7 @@ speed was measured by anyone here, so no row is marked **fastest**.
 cycles; bigtree's page is silent on both); the numbers of nested sets without storing them; **no recursion** and
 linear time over 100,000 rows in a chain; the lines of a tree with closed nodes (`shown`), the roots of a
 selection (`tops`) and the neighbours indent/outdent need, which the libraries leave to the caller. **No speed claim:** not measured against any entry. ·
-**Where we are behind:** no common ancestor or path between two rows, no change of a parent without building anew (Backlog).
+**Where we are behind:** no change of a parent without building anew (Backlog).
 
 ## Design decisions
 
@@ -64,6 +64,14 @@ selection (`tops`) and the neighbours indent/outdent need, which the libraries l
   the cut keep their parents.
 - **`.none` and `.missing` differ,** because a row whose parent is filtered out or may not be read is something to be told.
 - **No recursion;** what is still to come waits in the arrays of the result.
+- **Common ancestor and path (bigtree, `ltree` `lca`).** A row counts as its own ancestor (`commonAncestor(a, a) = a`; `a` over
+  `b` gives `a`), the usual definition of the lowest common ancestor. `ltree`'s `lca` is strict (its documentation: the
+  `lca` of `1.2.3` and `1.2.3.4.5.6` is `1.2`); a caller who wants that takes the parent of the answer when it is one of the
+  two rows. The forest `build` made is the model: a
+  root, an `.orphan` and the cut row of a loop (`.looped`) each begin a tree of their own, so rows in different ones have **no**
+  common ancestor, `null` for `commonAncestor`, `distance` and `path` (not an error: asking is not a mistake); inside the tree of an
+  orphan or of a cut loop the answers are those of any tree, the rest of the loop standing under the cut row. `path` lists the ends
+  and the ancestor once, `distance + 1` rows, into the caller's `out` (room for all rows, like `shown`).
 
 ## Limits and refusals
 
@@ -79,7 +87,9 @@ The naive reading in `src/fuzz_test.zig` follows the definition (a row's ancesto
 ## Verification
 
 `scripts/modtest hiertree`: the order, siblings, moves, loops, a chain of 100,000 rows; memory running out. `src/fuzz_test.zig`: up to 24
-random links with loops and missing parents, everything the result says compared with the naive reading.
+random links with loops and missing parents, everything the result says compared with the naive reading, the common
+ancestor, the distance and the path of every pair too (the naive one walks `b` up until it meets the chain of `a`'s ancestors).
+Fuzz 2026-12-22: 300,000 runs clean, every label reached (`lca_found` 19.7 M, `lca_apart` 35 M pairs).
 
 - **Mutation 2026-12-21 (whole module, 84 mutants, schemata build, baseline first):** first pass 81 killed (five by
   hangs), 3 survivors. New tests: `link` with exactly `max_rows` rows (a slice never read, the allocation that follows the
@@ -94,9 +104,7 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
 ## Backlog / deferred
 
 - A move inside a built forest, when a consumer has trees so large that building anew shows.
-- **Common ancestor of two rows and the path between them** (bigtree, `ltree` `lca`): a person comparing two chosen rows
-  (the shared account group of two lines). Over `order` and `ends` it is a walk up by depth; small. Missing and it matters
-  to more than one entry.
+- ~~**Common ancestor of two rows and the path between them**~~ — done 2026-12-22 (`commonAncestor`, `path`, `distance`; model-fuzz against a naive common ancestor).
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The rest:
   - **Deliberately not: other traversal orders** (bigtree's post-order, level-order, zigzag): a grid wants depth first with
     ranges; a caller can walk `depths`.
