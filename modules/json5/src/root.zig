@@ -170,6 +170,17 @@ pub const ParseOptions = struct {
     /// serde); `null` lifts it, for a `T` whose own depth you bound. Ignored
     /// for a `std.json.Value` target, which has no limit.
     max_depth: ?usize = 128,
+    /// Most members of any one object, and with it a budget on the sum of
+    /// members² over the document (`jsontext.default_max_probe_work`); over
+    /// either it is `error.TooManyMembers`. `std.json`'s object map has a fixed
+    /// hash seed, so keys chosen to collide cost the square of the count. `null`
+    /// removes both bounds: only for a document the caller trusts.
+    /// Objects nested deeper than 1024 levels are counted as one by the
+    /// two-stage path (a typed `T`, or a diagnostic), so a very deep document
+    /// with many members in total is refused there.
+    /// `preprocess` alone checks nothing: who parses its output with `std.json`
+    /// runs `jsontext.checkLimits` on it first.
+    max_object_members: ?usize = jsontext.default_max_members,
 };
 
 /// JSON5 text → `T` in one call: `preprocessWithOptions` then
@@ -199,6 +210,17 @@ pub fn parseFromSlice(comptime T: type, alloc: std.mem.Allocator, input: []const
     const text = try preprocessWithOptions(alloc, input, o5);
     defer alloc.free(text);
 
+    if (opts.max_object_members) |m| {
+        if (jsontext.findViolation(text, .{ .max_members = m })) |v| {
+            if (diagnostic) |d| {
+                const off = @min(map.sourceOffset(@intCast(v.offset)), input.len);
+                const lc = lineCol(input, off);
+                d.* = .{ .line = lc.line, .col = lc.col, .offset = off, .len = 0, .message = "TooManyMembers" };
+            }
+            return error.TooManyMembers;
+        }
+    }
+
     var scanner = std.json.Scanner.initCompleteInput(alloc, text);
     defer scanner.deinit();
     var diag: std.json.Diagnostics = .{};
@@ -227,7 +249,7 @@ fn parseValueDirect(alloc: std.mem.Allocator, input: []const u8, opts: ParseOpti
     var o5 = opts.json5;
     o5.diagnostic = null;
     o5.source_map = null;
-    var r: ValueReader = .{ .in = input, .arena = arena.allocator(), .o5 = o5, .jo = opts.json };
+    var r: ValueReader = .{ .in = input, .arena = arena.allocator(), .o5 = o5, .jo = opts.json, .max_members = opts.max_object_members };
     if (try r.document()) |v| {
         if (@import("builtin").is_test) _ = direct_taken.fetchAdd(1, .monotonic);
         return .{ .arena = arena, .value = v };
@@ -265,6 +287,13 @@ const ValueReader = struct {
     arena: std.mem.Allocator,
     o5: Options,
     jo: std.json.ParseOptions,
+    /// `ParseOptions.max_object_members`; over it (or over the work budget) the
+    /// two-stage path takes over and refuses.
+    max_members: ?usize,
+    /// Members read so far in each open object, duplicates included (the count
+    /// `jsontext` makes), and the sum of their squares.
+    members: std.ArrayList(usize) = .empty,
+    work: u64 = 0,
     /// Decoded string / normalized number text, reused.
     scratch: std.ArrayList(u8) = .empty,
 
@@ -294,6 +323,7 @@ const ValueReader = struct {
                         break :blk .{ .object = .empty };
                     }
                     try stack.append(.{ .object = .empty });
+                    try r.members.append(r.arena, 0);
                     try stack.append(.{ .string = try r.key() });
                     continue :outer;
                 },
@@ -330,6 +360,13 @@ const ValueReader = struct {
                     .string => |k| {
                         _ = stack.pop();
                         const obj = &stack.items[stack.items.len - 1].object;
+                        if (r.max_members) |m| {
+                            const n = &r.members.items[r.members.items.len - 1];
+                            if (n.* >= m) return error.Fallback;
+                            r.work +|= 2 * @as(u64, n.*) + 1;
+                            if (r.work > jsontext.default_max_probe_work) return error.Fallback;
+                            n.* += 1;
+                        }
                         const gop = try obj.getOrPut(r.arena, k);
                         if (!gop.found_existing) {
                             gop.value_ptr.* = v;
@@ -342,6 +379,7 @@ const ValueReader = struct {
                             try stack.append(.{ .string = try r.key() });
                             continue :outer;
                         }
+                        _ = r.members.pop();
                         v = stack.pop().?;
                     },
                     else => unreachable,
@@ -4648,11 +4686,14 @@ test "max_depth: a std.json.Value target has no limit (iterative, heap only)" {
     const gpa = std.testing.allocator;
     const huge = try deepDoc(gpa, 20_000);
     defer gpa.free(huge);
-    const v = try parseFromSlice(std.json.Value, gpa, huge, .{});
+    // Past 1024 levels `jsontext` counts the members of all deeper objects
+    // together, so a document like this one is read without the member bound.
+    const lifted: ParseOptions = .{ .max_object_members = null };
+    const v = try parseFromSlice(std.json.Value, gpa, huge, lifted);
     v.deinit();
     // Both Value paths: the single-pass reader above, and the two-stage path a diagnostic selects.
     var d: Diagnostic = .{};
-    const w = try parseFromSlice(std.json.Value, gpa, huge, .{ .diagnostic = &d });
+    const w = try parseFromSlice(std.json.Value, gpa, huge, .{ .diagnostic = &d, .max_object_members = null });
     w.deinit();
 }
 
@@ -4675,4 +4716,37 @@ test "recovery expansion is linear: about 15 output bytes per input byte at most
         try std.testing.expect(r.out.len <= 16 * in.items.len);
         try std.testing.expect(r.out.len > in.items.len);
     }
+}
+
+test "parseFromSlice: an object over max_object_members, or a document over the work budget, is TooManyMembers" {
+    const gpa = std.testing.allocator;
+    var one: std.ArrayList(u8) = .empty;
+    defer one.deinit(gpa);
+    try one.append(gpa, '{');
+    for (0..1001) |i| try one.print(gpa, "k{d}:0,", .{i});
+    try one.append(gpa, '}');
+    // The single-pass `Value` reader and the two-stage path agree.
+    var d: Diagnostic = .{};
+    try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, one.items, .{}));
+    try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, one.items, .{ .diagnostic = &d }));
+    try std.testing.expectEqual(@as(u32, 1), d.line);
+    try std.testing.expect(d.offset > 0 and d.offset < one.items.len);
+    for ([_]?usize{ 1001, null }) |cap| {
+        const p = try parseFromSlice(std.json.Value, gpa, one.items, .{ .max_object_members = cap });
+        p.deinit();
+    }
+    // Duplicates are members, as `jsontext` counts them.
+    try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, "{a:1,a:2,a:3}", .{ .max_object_members = 2, .json = .{ .duplicate_field_behavior = .use_last } }));
+    (try parseFromSlice(std.json.Value, gpa, "[{a:1,b:2},{a:1,b:2}]", .{ .max_object_members = 2 })).deinit();
+    // 401 objects of 1000 members: each within the cap, together over the budget.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(gpa);
+    try many.append(gpa, '[');
+    for (0..401) |_| {
+        try many.append(gpa, '{');
+        for (0..1000) |i| try many.print(gpa, "k{d}:0,", .{i});
+        try many.appendSlice(gpa, "},");
+    }
+    try many.append(gpa, ']');
+    try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, many.items, .{}));
 }
