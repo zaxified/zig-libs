@@ -68,6 +68,11 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 - **Encryption** is written and read like any field: a snapshot with it removed is a snapshot of a room that was not encrypted; the file is as trusted as the disk it is on, which is the same trust the client places in the directory of its session.
 - A room's state content is kept as text and parsed on use (`stateContent`), so a content that is not JSON is read as absent, never trapped on.
 
+**Keys the server or a member chooses.** Room state, members, display names and
+rooms are tables hashed with keyed SipHash (`keyedhash`) under a key drawn from
+addresses (`Key.fromAddress`, its limits there). `std`'s maps hash with a fixed
+seed, and seeding the same hash does not help.
+
 ## Compared with matrix-sdk-base
 
 `tools/sdk-base` feeds 60 cases (about 200 rooms and members) of `/sync` responses to matrix-sdk-base 0.20.0; `src/sdk_base_test.zig` replays its answers. Agreeing: membership of every room and member, names, aliases, encryption, counts, the kind of the room's name and its text with heroes (the SDK's wording put in order). The differences, each decided from specification v1.19, are listed in the test with the reason:

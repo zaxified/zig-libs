@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, fix:** room state, members, display names and rooms were kept in tables with `std`'s fixed hash, so state keys, user IDs or names chosen to collide (by any member, or the server) made a sync cost the square of their number. They are keyed SipHash now (`keyedhash`, new dependency). `Room.members`, `Room.names`, `Rooms.map` and `Room.state` change their types; `get`, `contains`, `count`, `keys`, `values` and `iterator` read as before. **BREAKING** only for code that names those types or writes to them.
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** the OAuth 2.0 logins against a real server moved from the test suite to
   `tools/interop.zig` (`zig build interop-matrix-client`), because they run a foreign program, the browser of the test.
 - **2026-12-14** — **New:** `rooms.Room.inviter`, who invited the user, also after a restart. An application needs it to
