@@ -3,8 +3,8 @@
 QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)) on the wire: everything that turns octets
 into values and back. Version 1 and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)).
 
-**Status: codecs only.** No connection, no state machine, no I/O. Loss recovery, streams, the
-connection and an endpoint are to be built on top; packet protection is the sibling `quic-crypto`.
+**Status: codecs and streams.** No connection and no I/O. Loss recovery, the connection and an
+endpoint are to be built on top; packet protection is the sibling `quic-crypto`.
 
 | Part | What it gives |
 |---|---|
@@ -13,9 +13,11 @@ connection and an endpoint are to be built on top; packet protection is the sibl
 | `quic.rules` | which frame may stand in which packet type and from which side; ack-eliciting, probing, in flight |
 | `quic.transport_params` | the TLS extension of §18, with `version_information` and `grease_quic_bit` |
 | `quic.varint`, `quic.packet_number` | §16, §17.1 and appendix A |
+| `quic.streams` | the streams of one connection: states, reassembly, send buffer, flow control, limits, priorities (RFC 9218), events |
+| `quic.recv_buffer`, `quic.send_buffer`, `quic.flow`, `quic.pool` | the parts of the stream layer; `recv_buffer` also serves CRYPTO data |
 | `StreamId`, `Side`, `Dir`, `Ecn`, `Cid`, `TransportError`, `Instant`, `Address` | the shared types |
 
-Nothing allocates and nothing panics on input: any octets give a value or an error. Parsed values
+The codecs allocate nothing; the streams allocate through the pool and return `OutOfMemory`. Nothing panics on input: any octets give a value or an error. Parsed values
 borrow from the input.
 
 ## Errors, and what closes a connection
@@ -56,6 +58,39 @@ A complete program that also builds the packet: [`example/main.zig`](example/mai
 off in place. `packet.writeLong` leaves the Length field two octets wide and `packet.setLength` patches it, so the
 header's size does not depend on the payload's. `frame.writeStreamHeader` writes everything before
 the data; `frame.maxStreamData(space, id, offset, explicit)` says how much data fits.
+
+## Streams
+
+```zig
+var pool: quic.pool.Pool = .init(gpa, .{});
+defer pool.deinit();
+var streams: quic.streams.Streams = .init(&pool, .client, .{});
+defer streams.deinit();
+streams.setPeerLimits(&peer_parameters);
+
+const id = try streams.openStream(.bidi);
+_ = try streams.write(id, "GET /"); // copied; `writeBorrowed` does not copy
+try streams.finish(id);
+
+// Into a packet of the connection; keep `w.record` with it.
+const w = try streams.writeFrames(payload, now_us, rtt_us);
+// Later, once per record: onAcked(w.record) or onLost(w.record).
+
+// Frames that arrived. A fault closes the connection.
+if (try streams.onFrame(frame)) |fault| return close(fault.code, fault.frame_type);
+while (streams.event()) |event| switch (event) {
+    .readable => |s| while (true) {
+        const r = try streams.peek(s); // no copy
+        if (r.bytes.len == 0 and !r.fin) break;
+        try take(r.bytes);
+        streams.consume(s, r.bytes.len); // gives flow control back
+        if (r.fin) break;
+    },
+    else => {},
+};
+```
+
+States, rules, faults and memory bounds: [`SPEC.md`](SPEC.md) § Streams.
 
 ## Tests and tools
 
