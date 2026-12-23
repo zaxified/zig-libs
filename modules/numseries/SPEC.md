@@ -165,19 +165,11 @@ state.
 ## Open
 
 
+**A `Pattern` comes from `parse` (2026-12-23).** Its fields are public for reading; a hand-filled value is the
+caller's fault, stated at the type.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a `Pattern` is what `parse` returns. One built by hand whose `len` does not match its tokens indexes
-past a text in `match` and reaches the `unreachable` of the private `cellAt` through `mayCollide`; one with
-`counter_digits` of 20 or more overflows `maxCounter`, and `tokens_len` above 16 slices past the array.
-No text a user types produces such a value.
-
-- **Detect a changed fiscal start month** (review 2026-12-22): a series whose `fiscal_start_month` changes while it has
-  numbers starts fresh counters (`FY2026-04` beside `FY2026-01`), so the same number can be issued twice under
-  one year label unless the consumer carries the counter over (`setCounter`/`adopt`). Uniqueness is what the
-  module promises, so `next` could refuse (or report) a take whose period overlaps a counter of the same series
-  under another start month, found by a key query without a stored marker. Owner decision: refuse, or keep the
-  documented carry-over.
 - ~~**Survey**~~ — done 2026-12-21 (`## Compared with`, Scope `core`). Adopted gaps follow; the
   rest of the verdicts:
   - **Deliberately not: reuse of the freed number when the last document is deleted** (POHODA).
@@ -210,6 +202,16 @@ No text a user types produces such a value.
   `Series.numberYear`/`periodKey`/`format`.
 - ~~**A reason table for explained gaps**~~ (Flexi, Money) — done 2026-12-22: `Store.explainGap`,
   `Store.gaps`, the table `numseries_gap` (`Store.gap_table`).
+
+## Roadmap
+
+- **Detect a changed fiscal start month** (review 2026-12-22): a series whose `fiscal_start_month` changes while it has
+  numbers starts fresh counters (`FY2026-04` beside `FY2026-01`), so the same number can be issued twice under
+  one year label unless the consumer carries the counter over (`setCounter`/`adopt`). Uniqueness is what the
+  module promises, so `next` could refuse (or report) a take whose period overlaps a counter of the same series
+  under another start month, found by a key query without a stored marker. Owner decision: refuse, or keep the
+  documented carry-over.
+  Waits for the owner's decision. Size: S.
 
 ## No-panic sweep 2026-12-22
 
