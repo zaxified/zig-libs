@@ -785,6 +785,154 @@ fn initIntoBody(out: *Client, input: *Reader, output: *Writer, options: Options)
     out.* = try initBody(input, output, options);
 }
 
+/// zig-libs tlsclient: what the handshake keeps of the server's Certificate message
+/// (`acceptServerCertificate`).
+const ServerCertificate = struct {
+    /// The leaf's key, for the CertificateVerify (TLS 1.2: the
+    /// ServerKeyExchange) signature.
+    public_key: CertificatePublicKey = undefined,
+    /// The certificates as sent, leaf first: slices into the message.
+    chain: [verify.max_chain_len][]const u8 = undefined,
+    chain_len: usize = 0,
+    /// The leaf's notAfter (seconds).
+    not_after: i64 = std.math.maxInt(i64),
+
+    fn certificates(sc: *const ServerCertificate) []const []const u8 {
+        return sc.chain[0..sc.chain_len];
+    }
+};
+
+/// zig-libs tlsclient: the server's Certificate message judged: every certificate well-formed,
+/// the leaf for `cert_host`, the chain per `options.ca`; the session view
+/// (`options.connection_info`) gets the chain, the path and the leaf's
+/// OCSP response and SCTs. `hsd`: the message body. `ech_rejected`:
+/// `cert_host` is the ECH public name, checked whatever `options.host` says.
+/// Returns the certificate_list. The one place a server's chain is accepted,
+/// for every transport.
+fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, version: tls.ProtocolVersion, hsd: *tls.Decoder, cert_host: []const u8, ech_rejected: bool, now_sec: i64) InitError!tls.Decoder {
+    const info = options.connection_info;
+    switch (version) {
+        .tls_1_3 => {
+            try hsd.ensure(1 + 3);
+            const cert_req_ctx_len = hsd.decode(u8);
+            if (cert_req_ctx_len != 0) return error.TlsIllegalParameter;
+        },
+        .tls_1_2 => try hsd.ensure(3),
+        else => unreachable,
+    }
+    const certs_size = hsd.decode(u24);
+    const certs = try hsd.sub(certs_size);
+
+    const peer_chain = &out.chain;
+    var peer_chain_len: usize = 0;
+    var cert_index: usize = 0;
+    // The leaf as std parses it; null when std cannot (a certificate whose
+    // own signature is RSASSA-PSS), whose key and expiry come from x509.
+    var prev_cert: ?Certificate.Parsed = null;
+    var leaf_expiry: u64 = 0;
+    var certs_decoder = certs;
+    while (!certs_decoder.eof()) {
+        try certs_decoder.ensure(3);
+        const cert_size = certs_decoder.decode(u24);
+        const certd = try certs_decoder.sub(cert_size);
+
+        if (version == .tls_1_3) {
+            try certs_decoder.ensure(2);
+            const total_ext_size = certs_decoder.decode(u16);
+            const all_extd = try certs_decoder.sub(total_ext_size);
+            // zig-libs tlsclient: the leaf's OCSP response and
+            // SCTs ride in its entry (RFC 8446 §4.4.2.1).
+            if (cert_index == 0) if (info) |ci| try leafEntryExtensions(ci, all_extd, options.request_ocsp, options.request_scts);
+        }
+
+        // zig-libs tlsclient: every certificate is proven
+        // well-formed before std's parser sees it, and the
+        // chain is judged whole after this loop -- see
+        // verify.zig. (std: parse bare, verify link by link.)
+        const der = certd.rest();
+        try verify.checkWellFormed(der);
+        if (peer_chain_len == verify.max_chain_len) return error.TlsCertificateNotVerified;
+        peer_chain[peer_chain_len] = der;
+        peer_chain_len += 1;
+
+        if (cert_index == 0) {
+            // zig-libs tlsclient: std's parser refuses a
+            // certificate signed with RSASSA-PSS (an OID it
+            // does not know); its key and expiry are read
+            // with x509 then, whose chain check handles PSS.
+            const parsed: ?Certificate.Parsed = (Certificate{ .buffer = der, .index = 0 }).parse() catch |e| switch (e) {
+                error.CertificateHasUnrecognizedObjectId => null,
+                else => return e,
+            };
+            // Verify the host on the first certificate.
+            // zig-libs tlsclient: Go's rules via `x509.hostname`
+            // (RFC 9525): SAN only -- no commonName fallback,
+            // which std's `verifyHostName` still had -- and IP
+            // hosts against iPAddress entries, which std could
+            // not match at all.
+            switch (options.host) {
+                .no_verification => {},
+                .explicit => x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
+                    error.CertificateHostMismatch => error.CertificateHostMismatch,
+                    else => error.TlsCertificateNotVerified,
+                },
+            }
+            // zig-libs tlsclient: ECH declined -- the public
+            // name is checked even without host verification
+            // (Go checks it whatever InsecureSkipVerify says).
+            if (ech_rejected and options.host == .no_verification) x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
+                error.CertificateHostMismatch => error.CertificateHostMismatch,
+                else => error.TlsCertificateNotVerified,
+            };
+
+            // Keep track of the public key for the
+            // certificate_verify message later.
+            if (parsed) |subject| {
+                try out.public_key.init(.ofStd(subject.pub_key_algo), subject.pubKey());
+                leaf_expiry = subject.validity.not_after;
+            } else {
+                // zig-libs tlsclient (2026-12-03): an ML-DSA
+                // leaf, which std's parser does not know, too.
+                const spki = x509.spkiOf(der) catch return error.TlsCertificateNotVerified;
+                const algo = KeyAlgo.ofSpki(spki) orelse return error.TlsCertificateNotVerified;
+                try out.public_key.init(algo, spki.key_bits);
+                leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
+            }
+            prev_cert = parsed;
+        }
+        cert_index += 1;
+    }
+
+    // An empty list: nothing to trust (std left the state
+    // at .certificate and failed on the next message).
+    if (peer_chain_len == 0) return error.TlsCertificateNotVerified;
+    out.chain_len = peer_chain_len;
+    out.not_after = std.math.cast(i64, leaf_expiry) orelse std.math.maxInt(i64);
+    // zig-libs tlsclient: the session view keeps the chain.
+    if (info) |ci| for (peer_chain[0..peer_chain_len]) |der| {
+        ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
+        ci.peer_certificates_len += 1;
+    };
+    switch (options.ca) {
+        .no_verification => {},
+        .self_signed => {
+            // The leaf against its own key. A certificate
+            // std cannot read is checked by x509 when it
+            // is ML-DSA, and refused otherwise (RSASSA-PSS).
+            try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
+        },
+        .bundle => |ca| {
+            try ca.lock.lockShared(ca.io);
+            defer ca.lock.unlockShared(ca.io);
+            if (info) |ci| {
+                var path: [verify.max_path_len][]const u8 = undefined;
+                try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
+            } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
+        },
+    }
+    return certs;
+}
+
 /// zig-libs tlsclient: TLS 1.2 resumption -- as Go does, a handshake that
 /// fails after a cached session was loaded (or a half-made entry reserved)
 /// throws that entry away: a ticket the server mishandles must not be
@@ -1007,20 +1155,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     var tls_version: tls.ProtocolVersion = .tls_1_0;
     var chain: Certificate.Chain = if (Certificate.Chain != void) .empty;
     defer if (Certificate.Chain != void) chain.deinit();
-    // These are used for two purposes:
-    // * Detect whether a certificate is the first one presented, in which case
-    //   we need to verify the host name.
-    var cert_index: usize = 0;
-    // * Flip back and forth between the two cleartext buffers in order to keep
-    //   the previous certificate in memory so that it can be verified by the
-    //   next one.
+    // Flip back and forth between the two cleartext buffers in order to keep
+    // the certificates in memory (`server_cert.chain`) until `init` returns.
     var cert_buf_index: usize = 0;
     var write_seq: u64 = 0;
     var read_seq: u64 = 0;
-    // The leaf as std parses it; null when std cannot (a certificate whose
-    // own signature is RSASSA-PSS), whose key and expiry come from x509.
-    var prev_cert: ?Certificate.Parsed = null;
-    var leaf_expiry: u64 = 0;
     const CipherState = enum {
         /// No cipher is in use
         cleartext,
@@ -1051,7 +1190,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // zig-libs tlsclient: ALPN -- the server's choice, one of ours.
     var alpn_selected: ?[]const u8 = null;
     var handshake_cipher: cipher.HandshakeCipher = undefined;
-    var main_cert_pub_key: CertificatePublicKey = undefined;
+    // zig-libs tlsclient: the leaf's key, the chain and the leaf's expiry
+    // (resumption keeps the last two); the slices stay valid until `init`
+    // returns (the record buffers flip only per Certificate).
+    var server_cert: ServerCertificate = .{};
     var tls12_negotiated_group: ?tls.NamedGroup = null;
     // zig-libs tlsclient: session view.
     var negotiated_group: ?tls.NamedGroup = null;
@@ -1081,9 +1223,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     var ticket12_toolong = false;
     var entry12: ?*ClientSession = null;
     var entry12_gen: u64 = 0;
-    var saved_chain: [verify.max_chain_len][]const u8 = undefined;
-    var saved_chain_len: usize = 0;
-    var leaf_not_after: i64 = std.math.maxInt(i64);
     const now_sec = options.realtime_now.toSeconds();
 
     var cleartext_fragment_start: usize = 0;
@@ -1757,126 +1896,8 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             inline else => |*p| p.transcript_hash.update(wrapped_handshake),
                         }
 
-                        switch (tls_version) {
-                            .tls_1_3 => {
-                                try hsd.ensure(1 + 3);
-                                const cert_req_ctx_len = hsd.decode(u8);
-                                if (cert_req_ctx_len != 0) return error.TlsIllegalParameter;
-                            },
-                            .tls_1_2 => try hsd.ensure(3),
-                            else => unreachable,
-                        }
-                        const certs_size = hsd.decode(u24);
-                        const certs = try hsd.sub(certs_size);
-
-                        var peer_chain: [verify.max_chain_len][]const u8 = undefined;
-                        var peer_chain_len: usize = 0;
-                        var certs_decoder = certs;
-                        while (!certs_decoder.eof()) {
-                            try certs_decoder.ensure(3);
-                            const cert_size = certs_decoder.decode(u24);
-                            const certd = try certs_decoder.sub(cert_size);
-
-                            if (tls_version == .tls_1_3) {
-                                try certs_decoder.ensure(2);
-                                const total_ext_size = certs_decoder.decode(u16);
-                                const all_extd = try certs_decoder.sub(total_ext_size);
-                                // zig-libs tlsclient: the leaf's OCSP response and
-                                // SCTs ride in its entry (RFC 8446 §4.4.2.1).
-                                if (cert_index == 0) if (info) |ci| try leafEntryExtensions(ci, all_extd, options.request_ocsp, options.request_scts);
-                            }
-
-                            // zig-libs tlsclient: every certificate is proven
-                            // well-formed before std's parser sees it, and the
-                            // chain is judged whole after this loop -- see
-                            // verify.zig. (std: parse bare, verify link by link.)
-                            const der = certd.rest();
-                            try verify.checkWellFormed(der);
-                            if (peer_chain_len == verify.max_chain_len) return error.TlsCertificateNotVerified;
-                            peer_chain[peer_chain_len] = der;
-                            peer_chain_len += 1;
-
-                            if (cert_index == 0) {
-                                // zig-libs tlsclient: std's parser refuses a
-                                // certificate signed with RSASSA-PSS (an OID it
-                                // does not know); its key and expiry are read
-                                // with x509 then, whose chain check handles PSS.
-                                const parsed: ?Certificate.Parsed = (Certificate{ .buffer = der, .index = 0 }).parse() catch |e| switch (e) {
-                                    error.CertificateHasUnrecognizedObjectId => null,
-                                    else => return e,
-                                };
-                                // Verify the host on the first certificate.
-                                // zig-libs tlsclient: Go's rules via `x509.hostname`
-                                // (RFC 9525): SAN only -- no commonName fallback,
-                                // which std's `verifyHostName` still had -- and IP
-                                // hosts against iPAddress entries, which std could
-                                // not match at all.
-                                switch (options.host) {
-                                    .no_verification => {},
-                                    .explicit => x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
-                                        error.CertificateHostMismatch => error.CertificateHostMismatch,
-                                        else => error.TlsCertificateNotVerified,
-                                    },
-                                }
-                                // zig-libs tlsclient: ECH declined -- the public
-                                // name is checked even without host verification
-                                // (Go checks it whatever InsecureSkipVerify says).
-                                if (ech_rejected and options.host == .no_verification) x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
-                                    error.CertificateHostMismatch => error.CertificateHostMismatch,
-                                    else => error.TlsCertificateNotVerified,
-                                };
-
-                                // Keep track of the public key for the
-                                // certificate_verify message later.
-                                if (parsed) |subject| {
-                                    try main_cert_pub_key.init(.ofStd(subject.pub_key_algo), subject.pubKey());
-                                    leaf_expiry = subject.validity.not_after;
-                                } else {
-                                    // zig-libs tlsclient (2026-12-03): an ML-DSA
-                                    // leaf, which std's parser does not know, too.
-                                    const spki = x509.spkiOf(der) catch return error.TlsCertificateNotVerified;
-                                    const algo = KeyAlgo.ofSpki(spki) orelse return error.TlsCertificateNotVerified;
-                                    try main_cert_pub_key.init(algo, spki.key_bits);
-                                    leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
-                                }
-                                prev_cert = parsed;
-                            }
-                            cert_index += 1;
-                        }
-
-                        // An empty list: nothing to trust (std left the state
-                        // at .certificate and failed on the next message).
-                        if (peer_chain_len == 0) return error.TlsCertificateNotVerified;
-                        // zig-libs tlsclient: resumption keeps the chain and the
-                        // leaf's expiry; the slices stay valid until `init`
-                        // returns (the record buffers flip only per Certificate).
-                        @memcpy(saved_chain[0..peer_chain_len], peer_chain[0..peer_chain_len]);
-                        saved_chain_len = peer_chain_len;
-                        leaf_not_after = std.math.cast(i64, leaf_expiry) orelse std.math.maxInt(i64);
-                        // zig-libs tlsclient: the session view keeps the chain.
-                        if (info) |ci| for (peer_chain[0..peer_chain_len]) |der| {
-                            ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
-                            ci.peer_certificates_len += 1;
-                        };
-                        switch (options.ca) {
-                            .no_verification => handshake_state = .trust_chain_established,
-                            .self_signed => {
-                                // The leaf against its own key. A certificate
-                                // std cannot read is checked by x509 when it
-                                // is ML-DSA, and refused otherwise (RSASSA-PSS).
-                                try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
-                                handshake_state = .trust_chain_established;
-                            },
-                            .bundle => |ca| {
-                                try ca.lock.lockShared(ca.io);
-                                defer ca.lock.unlockShared(ca.io);
-                                if (info) |ci| {
-                                    var path: [verify.max_path_len][]const u8 = undefined;
-                                    try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
-                                } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
-                                handshake_state = .trust_chain_established;
-                            },
-                        }
+                        const certs = try acceptServerCertificate(&server_cert, &options, tls_version, &hsd, cert_host, ech_rejected, now_sec);
+                        handshake_state = .trust_chain_established;
 
                         // zig-libs tlsclient: a server that will issue a TLS 1.2
                         // ticket (it announced the extension): the entry for it
@@ -1890,9 +1911,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             defer cache.release();
                             if (cache.reserve(host)) |e| {
                                 e.wipe();
-                                e.leaf_not_after_s = leaf_not_after;
+                                e.leaf_not_after_s = server_cert.not_after;
                                 e.verification = verificationOf(options.ca);
-                                _ = e.setChain(saved_chain[0..saved_chain_len]);
+                                _ = e.setChain(server_cert.certificates());
                                 entry12 = e;
                                 entry12_gen = e.generation;
                                 track.* = e.generation;
@@ -1900,7 +1921,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         }
 
                         if (Certificate.Chain != void) {
-                            certs_decoder = certs;
+                            var certs_decoder = certs;
                             while (!certs_decoder.eof()) {
                                 try certs_decoder.ensure(3);
                                 const cert_size = certs_decoder.decode(u24);
@@ -1995,11 +2016,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             else => false,
                         };
                         const key_ok = if (ecdsa_suite)
-                            main_cert_pub_key.algo == .X9_62_id_ecPublicKey or main_cert_pub_key.algo == .curveEd25519
+                            server_cert.public_key.algo == .X9_62_id_ecPublicKey or server_cert.public_key.algo == .curveEd25519
                         else
-                            main_cert_pub_key.algo == .rsaEncryption or main_cert_pub_key.algo == .rsassa_pss;
+                            server_cert.public_key.algo == .rsaEncryption or server_cert.public_key.algo == .rsassa_pss;
                         if (!key_ok) return error.TlsBadSignatureScheme;
-                        try main_cert_pub_key.verifySignature(.tls_1_2, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }, options.signature_algorithms);
+                        try server_cert.public_key.verifySignature(.tls_1_2, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }, options.signature_algorithms);
                         // zig-libs tlsclient: one of our groups (and not the
                         // TLS 1.3-only ML-KEM groups); its key pair is made now.
                         if (named_group == .x25519_ml_kem768 or named_group == secp256r1_mlkem768 or named_group == secp384r1_mlkem1024 or named_group == mlkem1024 or
@@ -2192,7 +2213,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 // 64 octets, so it cannot fail.
                                 var cv_content: [tls13.certverify.max_signed_content_len]u8 = undefined;
                                 const content = tls13.certverify.buildSignedContent(.server, &p.transcript_hash.peek(), &cv_content) catch unreachable;
-                                try main_cert_pub_key.verifySignature(.tls_1_3, &hsd, &.{content}, options.signature_algorithms);
+                                try server_cert.public_key.verifySignature(.tls_1_3, &hsd, &.{content}, options.signature_algorithms);
                                 p.transcript_hash.update(wrapped_handshake);
                             },
                         }
@@ -2309,9 +2330,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                                 // A full handshake: the old ticket (another secret) is gone.
                                                 e.usable = false;
                                                 e.ticket_len = 0;
-                                                e.leaf_not_after_s = leaf_not_after;
+                                                e.leaf_not_after_s = server_cert.not_after;
                                                 e.verification = verificationOf(options.ca);
-                                                if (!psk_accepted) _ = e.setChain(saved_chain[0..saved_chain_len]);
+                                                if (!psk_accepted) _ = e.setChain(server_cert.certificates());
                                             }
                                             session_entry = e;
                                             session_generation = e.generation;
