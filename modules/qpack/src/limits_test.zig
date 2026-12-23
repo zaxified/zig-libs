@@ -377,9 +377,9 @@ test "stream cancellation releases every section of the stream only" {
     try testing.expectEqual(@as(u62, 4), p.e.sections.items[0].stream_id);
     try p.feed(&.{0x40}); // again: nothing to do
     try testing.expectEqual(@as(usize, 1), p.e.sections.items.len);
-    try testing.expectError(error.DecoderStreamError, p.feed(&.{0x80}));
     try p.feed(&.{0x84});
     try testing.expectEqual(@as(usize, 0), p.e.streams.count());
+    // Nothing of stream 4 is left to acknowledge. The last use of this encoder.
     try testing.expectError(error.DecoderStreamError, p.feed(&.{0x84}));
 }
 

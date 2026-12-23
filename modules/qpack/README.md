@@ -65,5 +65,7 @@ Octets sent over names plus values, ours / ls-qpack: static 0.647 / 0.646 and
 Provenance: clean-room from RFC 9204 and RFC 7541; `src/static_table.zig` and
 `src/huffman_table.zig` are the normative tables of those RFCs, generated from
 their text by `tools/gen_tables.py`. No implementation's source was ported.
+ls-qpack (MIT) is the reference studied and compared: its README, its public
+header and its behaviour.
 ls-qpack (MIT) and the interop corpus (MIT) are used as a black-box oracle by
 the programs in `tools/`; nothing of them is committed.

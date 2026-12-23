@@ -96,7 +96,8 @@ a field section: a reference copies a whole entry into the decoded list, up to
 | integer | 62 bits, 10 octets | RFC 9204 4.1.1 |
 
 `FieldSectionTooLarge`, `BlockedBytesExceeded`, `StreamBlocked` and
-`DecoderStreamBacklog` leave the decoder usable; `DecompressionFailed`,
+`DecoderStreamBacklog` leave the decoder usable (after the first two, cancel
+the stream); `DecompressionFailed`,
 `TooManyBlockedStreams`, `EncoderStreamError` and `DecoderStreamError` are
 connection errors.
 
@@ -106,10 +107,13 @@ connection errors.
   both sides (`src/rfc_test.zig`); the tables generated from the RFC texts.
 - **External anchor:** `zig build interop-qpack` (`tools/interop.zig`): 528
   files written by six other encoders decode to their source fields, and
-  ls-qpack's decoder reads what our encoder writes.
+  ls-qpack's decoder reads what our encoder writes; where streams may block,
+  its driver hands it sections ahead of their instructions. Our decoder stream is not fed to a foreign
+  encoder.
 - **External anchor:** `src/testdata/coder_vectors.txt`, Huffman verdicts of
-  golang.org/x/net/http2/hpack and prefix integers at every boundary, made by
-  `tools/go_vectors`.
+  golang.org/x/net/http2/hpack, made by `tools/go_vectors`.
+- **Re-derived:** prefix integers at every boundary, which `tools/go_vectors`
+  computes from the RFC 7541 5.1 pseudocode itself.
 - **Re-derived:** the table-driven Huffman decoder against a bit-by-bit reading
   of RFC 7541 5.2 (every two-octet input, random and damaged ones).
 
@@ -148,4 +152,10 @@ No security review by a second reader yet. nghttp3 is not timed.
   knowing the encoder stream's credit; a caller with little credit can only
   choose `static_only`. Needs a byte budget argument.
 - **Insertion policy**: 0.162 against ls-qpack's 0.152 on response headers.
+- **The encoder's index after long churn**: std hash map removal leaves
+  tombstones, so a missed lookup may walk a large map. Not measured; `rehash`
+  every so many evictions if it shows.
+- **A peer that never acknowledges** makes every `encodeSection` walk the
+  tracked sections (at most 4096) to count the streams at risk. A counter
+  would remove the walk.
 - **Decode and static encode speed**: 1.06–1.35× and 1.16–1.20×.

@@ -13,8 +13,8 @@ fn must(ok: bool, src: std.builtin.SourceLocation) void {
 }
 
 pub fn main() !void {
-    var da: std.heap.DebugAllocator(.{}) = .init;
-    defer if (da.deinit() == .leak) @panic("leak");
+    var da: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer if (da.deinit() != 0) @panic("leak");
     const gpa = da.allocator();
 
     // The server advertises these in its SETTINGS frame.

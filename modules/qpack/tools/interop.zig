@@ -204,8 +204,13 @@ fn encodeFile(gpa: Allocator, sections: []const Section, capacity: u64, blocked:
         for (s) |p| try fields.append(gpa, .{ .name = p.name, .value = p.value });
         sec.clearRetainingCapacity();
         try e.encodeSection(@intCast(stream), fields.items, &sec, &ins);
-        if (ins.items.len != 0) try appendBlock(gpa, file, 0, ins.items);
+        // ls-qpack's interop-decode delays each encoder stream block past the
+        // next section, so that sections block, but only in a file that begins
+        // with a section.
+        const late = blocked != 0 and file.items.len == 0;
+        if (!late and ins.items.len != 0) try appendBlock(gpa, file, 0, ins.items);
         try appendBlock(gpa, file, stream, sec.items);
+        if (late and ins.items.len != 0) try appendBlock(gpa, file, 0, ins.items);
         sent += ins.items.len + sec.items.len;
         if (immediate_ack) {
             try d.feedEncoderStream(ins.items);
@@ -411,6 +416,10 @@ pub fn main(init: std.process.Init) !u8 {
         const t = ours.get(k).?;
         std.debug.print("  ours {s}: ratio {d:.3}\n", .{ k, ratio(t) });
     }
+    // A run that compared nothing has proved nothing.
+    if (all.files == 0) fail("no encoded file of another encoder found", .{});
+    if (ours_keys.items.len == 0) fail("no qif file found", .{});
+    if (decoder != null and foreign_files == 0) fail("the foreign decoder read nothing", .{});
     std.debug.print("failures: {d}\n", .{failures});
     return if (failures == 0) 0 else 1;
 }
