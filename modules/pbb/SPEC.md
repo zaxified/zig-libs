@@ -245,13 +245,13 @@ Run `scripts/modtest pbb` (Debug), `-Doptimize=ReleaseFast`, and `zig fmt --chec
 **No-panic sweep 2026-12-22.** Every pub entry point (`encode`, `encodeAlloc`, `decode`, `encodedLen`,
 `headerLen`, `peekCustomerTags`, `hasBTag`, `isSTag`, `groupBMacIsid`, `isidGroupBMac`, `bvid`) was read for
 `assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
-loops. Short and malformed frames are errors. No source change.
+loops. Short and malformed frames are errors. No source change. `encodedLen` adds the header to a customer length without a check:
+the length is that of a slice in memory, so no caller can bring the sum near the top of `usize`.
 
 ## Backlog / deferred
 
 None open.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `encodedLen` overflows for a customer length near the top of `usize`, which no slice can have.
 
 ## Anchoring
 
