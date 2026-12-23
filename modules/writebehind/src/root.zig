@@ -966,8 +966,7 @@ pub const Coordinator = struct {
             @memcpy(key, lease.partition);
             if (res) |_| {
                 _ = self.ackLanded(key, lease);
-            } else |e| {
-                if (e == error.Canceled) self.io.recancel();
+            } else |_| {
                 // Back to the WAL as any failed write is (a dead-lettered one
                 // is counted, a retried one waits `retry_backoff_ns`).
                 self.flushFailed(key, lease);
@@ -1477,9 +1476,7 @@ pub const Coordinator = struct {
                 self.forgetLatest(key);
             }
             return .landed;
-        } else |e| {
-            // A sink called on this thread may have taken the cancellation.
-            if (e == error.Canceled) self.io.recancel();
+        } else |_| {
             if (hold) {
                 if (self.held.append(self.gpa, .{ .lease = lease, .kind = .rejected })) |_| return .held else |_| {}
             }
