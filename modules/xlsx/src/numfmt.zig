@@ -201,11 +201,11 @@ test "what a format code shows" {
         } },
         .{ .datetime, &.{
             "m/d/yy h:mm", "yyyy\\-mm\\-dd\\Thh:mm:ss.000", "aaaa\\ h:mm", "h:mm d.m.", "h:mm:ss m", "m h", "[h]:mm d",
-            "mm hh:mm",
+            "mm hh:mm",    "h mmm",                         "[h] d",
         } },
         .{ .elapsed, &.{
             "[h]",     "[m]",  "[ss]", "[mm]", "[s].000", "[h]:mm:ss", "[h]:mm;[=0]\\-", "[>=100][Magenta][s].00", "[Blue]\\+[h]:mm;[Red]\\-[h]:mm;[Green][h]:mm",
-            "mm:[ss]", "[HH]",
+            "mm:[ss]", "[HH]", "[hH]",
         } },
         .{
             .number,
@@ -213,14 +213,13 @@ test "what a format code shows" {
                 "",                                                   "\\Y000000",                                      "0_ ;[Red]\\-0\\ ",        "#,##0.0####\" YMD\"",
                 "[>=100][Magenta].00",                                "#,##0\\ [$\\u20bd-46D]",                         "[>=100][Magenta]General", "\"$\"#,##0_);[Red](\"$\"#,##0)",
                 "\"Y: \"0.00\"m\";\"Y: \"-0.00\"m\";\"Y: <num>m\";@", "#,##0.00\\ _M\"H\"_);[Red]#,##0.00\\ _M\"S\"_)", "0\"x\"*d",                "#,##0*y",
-                "0.0\"*\"\" ms\"",                                    "\"SKU_\"000\" pcs\"",                            "\\a\\a",                  "\"aaa\"0",
-                "[$-411]0",                                           "0\\B",                                           "[Blue]0",                 "0\\e",
-                "General",                                            "GENERAL",                                        "0.0e+00",                 "##0.0E-0",
-                "\"$\"General",                                       "@",                                              "b",                       "a",
-                "[]0",                                                "[hm]0",                                          "0;yyyy",
+                "0 aa",                                               "0.0\"*\"\" ms\"",                                "\"SKU_\"000\" pcs\"",     "\\a\\a",
+                "\"aaa\"0",                                           "[$-411]0",                                       "0\\B",                    "[Blue]0",
+                "0\\e",                                               "General",                                        "GENERAL",                 "0.0e+00",
+                "##0.0E-0",                                           "\"$\"General",                                   "@",                       "b",
+                "a",                                                  "[]0",                                            "[hm]0",                   "0;yyyy",
                 // Not closed: nothing behind it counts.
-                                 "0\"yyyy",
-                "[h",                                                 "0\\",
+                "0\"yyyy",                                            "[h",                                             "0\\",
             },
         },
     };

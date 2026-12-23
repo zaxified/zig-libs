@@ -427,13 +427,21 @@ test "serial numbers of dates" {
     for ([_]u32{ 1, 59, 61, 46023, 2958465 }) |n| try expect(n, try serialFromDate(try dateFromSerial(n)));
     try std.testing.expectError(error.InvalidDate, dateFromSerial(60));
     try std.testing.expectError(error.InvalidDate, dateFromSerial(0));
+    try std.testing.expectError(error.DateOutOfRange, dateFromSerial(2958466));
+    // Not a date in any year.
+    for ([_]Date{ .{ .year = 1899, .month = 13, .day = 1 }, .{ .year = 1899, .month = 0, .day = 1 }, .{ .year = 1899, .month = 1, .day = 0 } }) |d|
+        try std.testing.expectError(error.InvalidDate, serialFromDate(d));
 }
 
 test "fraction of a day" {
     try std.testing.expectEqual(@as(f64, 0.5), try fractionFromTime(.{ .hour = 12 }));
     try std.testing.expectEqual(@as(f64, 1.0), try fractionFromTime(.{ .hour = 24 }));
     try std.testing.expectError(error.InvalidDate, fractionFromTime(.{ .hour = 24, .second = 1 }));
-    try std.testing.expectError(error.InvalidDate, fractionFromTime(.{ .hour = 0, .minute = 60 }));
+    for ([_]Time{
+        .{ .hour = 0, .minute = 60 },             .{ .hour = 0, .second = 60 },
+        .{ .hour = 0, .microsecond = 1_000_000 }, .{ .hour = 24, .microsecond = 1 },
+        .{ .hour = 24, .minute = 1 },             .{ .hour = 25 },
+    }) |t| try std.testing.expectError(error.InvalidDate, fractionFromTime(t));
 }
 
 test "numbers that would lose digits become text" {
@@ -497,7 +505,7 @@ test "sheet names are checked and made" {
     const wide: [40][3]u8 = @splat("€".*);
     try std.testing.expectEqual(@as(usize, 93), sheetName(&buf, @ptrCast(&wide)).len);
     try std.testing.expectEqualStrings("a x0041 x0042_", sheetName(&buf, "a_x0041_x0042_"));
-    for ([_][]const u8{ "", "a:b", "'a", "a'", "History", "a\nb", "a_x0041_", "abcdefghijklmnopqrstuvwxyz123456" }) |bad|
+    for ([_][]const u8{ "", "a:b", "'a", "a'", "History", "a\nb", "a_x0041_", "abcdefghijklmnopqrstuvwxyz123456", "a\xff", "a\u{FFFF}" }) |bad|
         try std.testing.expect(!validSheetName(bad));
     try std.testing.expect(validSheetName("It's"));
 }
@@ -567,10 +575,11 @@ test "days and times as ISO 8601 has them" {
     try expect(Time{ .hour = 24 }, parseIso("24:00:00", .second).?[1].?);
     try expect(Time{ .hour = 1, .minute = 0, .second = 1 }, parseIso("01:00:00.5", .second).?[1].?);
     for ([_][]const u8{
-        "",           "2026",       "2026-1-31", "2026-02-30",  "2026-13-01", "2026-01-31T",    "2026-01-31X08:30",
-        "20x6-01-31", "2026-01-3",  "8:30",      "08:30:",      "08:30:0",    "08:30:00.",      "08:30:00.x",
-        "24:00:01",   "25:00",      "08:60",     "08:30:60",    "08-30",      "08:30:00+01:00", "2026-01-31T08:30:00+01:00",
-        "2026-01-00", "2026/01/31", "Z",         "2026-01-31Z",
+        "",             "2026",         "2026-1-31", "2026-02-30",  "2026-13-01", "2026-01-31T",    "2026-01-31X08:30",
+        "20x6-01-31",   "2026-01-3",    "8:30",      "08:30:",      "08:30:0",    "08:30:00.",      "08:30:00.x",
+        "24:00:01",     "25:00",        "08:60",     "08:30:60",    "08-30",      "08:30:00+01:00", "2026-01-31T08:30:00+01:00",
+        "2026-01-00",   "2026/01/31",   "Z",         "2026-01-31Z", "2026-01/31", "08:30-00",       "08:30:00,5",
+        "08:30:00.1e1", "08:30:00.1_1",
     }) |bad| {
         errdefer std.debug.print("{s}\n", .{bad});
         try std.testing.expect(parseIso(bad, .second) == null);

@@ -614,26 +614,34 @@ pub fn zipTarget(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
 
 // `Smith` answers a ranged draw with its minimum outside `--fuzz`, so the
 // choices are read from one slice instead.
-fn smithOf(comptime target: anytype) fn (void, *testing.Smith) anyerror!void {
-    return struct {
-        fn one(_: void, smith: *testing.Smith) anyerror!void {
-            var script: [1024]u8 = undefined;
-            var src: testkit.fuzz.ScriptSource = .init(script[0..smith.slice(&script)]);
-            try target(testkit.fuzz.ScriptSource, &src, testing.allocator);
-        }
-    }.one;
+fn scripted(comptime target: anytype, smith: *testing.Smith) !void {
+    var script: [1024]u8 = undefined;
+    var src: testkit.fuzz.ScriptSource = .init(script[0..smith.slice(&script)]);
+    try target(testkit.fuzz.ScriptSource, &src, testing.allocator);
+}
+
+fn fuzzRound(_: void, smith: *testing.Smith) !void {
+    try scripted(roundTarget, smith);
+}
+
+fn fuzzParts(_: void, smith: *testing.Smith) !void {
+    try scripted(partsTarget, smith);
+}
+
+fn fuzzZip(_: void, smith: *testing.Smith) !void {
+    try scripted(zipTarget, smith);
 }
 
 test "fuzz: round trip" {
-    try testing.fuzz({}, smithOf(roundTarget), .{});
+    try testing.fuzz({}, fuzzRound, .{});
 }
 
 test "fuzz: parts" {
-    try testing.fuzz({}, smithOf(partsTarget), .{});
+    try testing.fuzz({}, fuzzParts, .{});
 }
 
 test "fuzz: zip" {
-    try testing.fuzz({}, smithOf(zipTarget), .{});
+    try testing.fuzz({}, fuzzZip, .{});
 }
 
 test "the reader's fuzz harnesses: a fixed set of seeds" {

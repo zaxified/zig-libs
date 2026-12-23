@@ -152,7 +152,7 @@ pub fn find(archive: *const zipstream.Archive, name: []const u8) ?*const zipstre
 /// starts with `/`, else from the folder of the part that has the relationship.
 pub fn resolve(arena: Allocator, folder: []const u8, target: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, folder.len + target.len + 2);
+    try out.ensureTotalCapacityPrecise(arena, folder.len + 1 + target.len);
     const absolute = target.len != 0 and (target[0] == '/' or target[0] == '\\');
     for ([_][]const u8{ if (absolute) "" else folder, target }) |path| {
         var it = std.mem.tokenizeAny(u8, path, "/\\");
@@ -172,6 +172,14 @@ pub fn resolve(arena: Allocator, folder: []const u8, target: []const u8) Allocat
 /// The folder of a part, "" at the root.
 pub fn folderOf(name: []const u8) []const u8 {
     return name[0 .. std.mem.findScalarLast(u8, name, '/') orelse 0];
+}
+
+/// The limit a part of these sizes exceeds.
+fn tooLarge(size: u64, compressed: u64, options: *const Options, held: bool) ?Limit {
+    if (size > options.max_part_bytes) return .max_part_bytes;
+    if (size <= ratio_from) return null;
+    const limit: Limit, const ratio = if (held) .{ .max_held_ratio, options.max_held_ratio } else .{ .max_ratio, options.max_ratio };
+    return if (size > compressed *| ratio) limit else null;
 }
 
 /// An open part. Large, and it points into itself: it stays where it is.
@@ -202,11 +210,7 @@ pub const Part = struct {
         };
         // The declared sizes suffice: no more is ever read or given out.
         const size = entry.uncompressed_size;
-        if (size > options.max_part_bytes) return diag.over(.max_part_bytes);
-        if (size > ratio_from) {
-            const ratio = if (held) options.max_held_ratio else options.max_ratio;
-            if (size / @max(entry.compressed_size, 1) > ratio) return diag.over(if (held) .max_held_ratio else .max_ratio);
-        }
+        if (tooLarge(size, entry.compressed_size, options, held)) |limit| return diag.over(limit);
         p.diag = diag;
         p.size = size;
         p.ns_len = 0;
@@ -350,12 +354,31 @@ test "targets of relationships" {
         .{ "", "xl/workbook.xml", "xl/workbook.xml" },
         .{ "xl", "../../../x", "x" },
         .{ "xl", "worksheets\\sheet1.xml", "xl/worksheets/sheet1.xml" },
+        .{ "xl", "\\xl\\a.xml", "xl/a.xml" },
         .{ "xl", "", "xl" },
         .{ "", "", "" },
     };
     for (cases) |c| try std.testing.expectEqualStrings(c[2], try resolve(arena.allocator(), c[0], c[1]));
     try std.testing.expectEqualStrings("xl/worksheets", folderOf("xl/worksheets/sheet1.xml"));
     try std.testing.expectEqualStrings("", folderOf("workbook.xml"));
+}
+
+test "parts too large, and too much larger than their bytes in the file" {
+    const expect = std.testing.expectEqual;
+    const o: Options = .{ .max_part_bytes = 100 << 20, .max_ratio = 1000, .max_held_ratio = 100 };
+    for ([_]bool{ false, true }) |held| {
+        try expect(@as(?Limit, null), tooLarge(64 << 20, 0, &o, held));
+        try expect(@as(?Limit, .max_part_bytes), tooLarge((100 << 20) + 1, 100 << 20, &o, held));
+    }
+    const size = 100 << 20;
+    try expect(@as(?Limit, null), tooLarge(size, size / 1000 + 1, &o, false));
+    try expect(@as(?Limit, .max_ratio), tooLarge(size, size / 1000, &o, false));
+    try expect(@as(?Limit, null), tooLarge(size, size / 100, &o, true));
+    try expect(@as(?Limit, .max_held_ratio), tooLarge(size, size / 100 - 1, &o, true));
+    // A ratio that is met to the byte.
+    try expect(@as(?Limit, null), tooLarge(100_000_000, 100_000, &o, false));
+    try expect(@as(?Limit, .max_ratio), tooLarge(100_000_001, 100_000, &o, false));
+    try expect(@as(?Limit, .max_ratio), tooLarge((64 << 20) + 1, 0, &o, false));
 }
 
 test "values of attributes" {

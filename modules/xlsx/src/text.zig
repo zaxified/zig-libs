@@ -245,5 +245,6 @@ test "escapes are decoded once, left to right" {
     try expectDecoded("__A_", "___x0041__");
     try expectDecoded("\x00\u{FFFE}é", "_x0000__xFFFE__x00E9_");
     try expectDecoded("\u{1F4F7}!", "_xD83D__xDCF7_!");
+    try expectDecoded("\u{FFFD}_yDCF7_", "_xD83D__yDCF7_");
     try expectDecoded("\u{FFFD}x\u{FFFD}\u{FFFD}A", "_xD83D_x_xDCF7__xD83D__x0041_");
 }

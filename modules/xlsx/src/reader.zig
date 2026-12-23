@@ -720,7 +720,8 @@ pub const SheetReader = struct {
         s.book.gpa.destroy(s);
     }
 
-    /// Bytes of the sheet's XML read so far, of `size`.
+    /// Bytes of the sheet's XML read so far, of `size`; `size` after its end and
+    /// after an error.
     pub fn position(s: *const SheetReader) u64 {
         return if (s.part.is_open and s.state == .rows) s.part.xml.offset() else s.size;
     }
@@ -1094,12 +1095,12 @@ const powers_of_ten: [16]f64 = .{ 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9
 test "numbers" {
     const expect = std.testing.expectEqual;
     for ([_][]const u8{
-        "0",               "1",                  "12.5",               "0.1",   "-7.25",           "+3",                     ".5",       "5.",
-        "1E-3",            "1.1000000000000001", "46023.520833333336", "1e300", "123456789012345", "1234567890123456789012", "4.9e-324", "0.30000000000000004",
-        "999999999999999", "0.000000000000001",  "-0.99999999999999",  "1e+5",
+        "0",               "1",                  "12.5",               "0.1",   "-7.25",              "+3",                     ".5",       "5.",
+        "1E-3",            "1.1000000000000001", "46023.520833333336", "1e300", "123456789012345",    "1234567890123456789012", "4.9e-324", "0.30000000000000004",
+        "999999999999999", "0.000000000000001",  "-0.99999999999999",  "1e+5",  "0.1234567890123456", ".1234567890123456",
     }) |s| try expect(try std.fmt.parseFloat(f64, s), parseNumber(s).?);
     try std.testing.expect(std.math.signbit(parseNumber("-0").?));
-    for ([_][]const u8{ "-", "+", ".", "e5", "1e", "1e+", "1,5", "0x10", "1_000", "inf", "NaN", "INF", "1 2", "1e999", "--1", "1.2.3", "1e5.5", "1f", "1e5x" }) |s| {
+    for ([_][]const u8{ "-", "+", ".", "e5", "1e", "1e+", "1,5", "0x10", "1_000", "inf", "NaN", "INF", "1 2", "1e999", "--1", "1.2.3", "1e5.5", "1f", "1e5x", "1e1_0" }) |s| {
         errdefer std.debug.print("{s}\n", .{s});
         try expect(@as(?f64, null), parseNumber(s));
     }

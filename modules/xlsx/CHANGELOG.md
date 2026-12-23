@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — BEHAVIOURAL: `max_ratio` and `max_held_ratio` are compared to the byte; a part up to one ratio step
+  over them was read before.
 - **2026-12-23** — BEHAVIOURAL: `cellName` and `columnName` panic on a cell outside the sheet, in every build mode; in
   the optimized ones they had no defined result there.
 - **2026-12-23** — ADDITIVE: a reader (`Reader`, `SheetReader`): the sheets of a workbook with their visibility, rows

@@ -14,11 +14,15 @@ pub const File = struct { []const u8, []const u8 };
 
 /// A zip archive of these files, the caller's to free.
 pub fn pack(gpa: Allocator, files: []const File) ![]u8 {
+    return packAs(gpa, files, .deflate);
+}
+
+fn packAs(gpa: Allocator, files: []const File, method: zipstream.WriteMethod) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var zip: zipstream.ArchiveWriter = .init(gpa, &out.writer);
     defer zip.deinit();
-    for (files) |f| try zip.addEntry(f[0], f[1], .{});
+    for (files) |f| try zip.addEntry(f[0], f[1], .{ .method = method });
     try zip.finish();
     return out.toOwnedSlice();
 }
@@ -127,6 +131,7 @@ fn dump(gpa: Allocator, file: []const u8, options: xlsx.ReadOptions) ![]u8 {
         // An error is final.
         try testing.expectError(e, s.next());
         try testing.expectError(e, s.finish());
+        try testing.expectEqual(s.size, s.position());
         return e;
     }) |row| {
         printRow(&out.writer, row) catch return error.OutOfMemory;
@@ -204,6 +209,16 @@ test "strings: shared, inline, of formulas; runs, reading aids, escapes, white s
     });
 }
 
+test "strings: only a <t> has text, only `xml:space` keeps its ends" {
+    try expectCells(
+        \\1: A="a" B="a" C="ab" D=" a "
+        \\
+    ,
+        \\<row><c t="inlineStr"><is><t space="preserve"> a </t></is></c><c t="inlineStr"><is><t xml:space="default"> a </t></is></c>
+        \\<c t="inlineStr"><is><r><x>no</x><t>a</t></r><x>no</x><t>b</t></is></c><c t="inlineStr"><is><t xml:space="preserve"> a </t></is></c></row>
+    , &.{workbook});
+}
+
 test "places: rows and cells without a reference, out of order, twice" {
     try expectCells(
         \\1: A=1 B=2 D=4 E=5
@@ -213,13 +228,14 @@ test "places: rows and cells without a reference, out of order, twice" {
         \\20: C=3 D=4
         \\5: hidden >3 A=1
         \\6: A=11 B=2 C=3
+        \\7: >7
         \\
     ,
         \\<row><c><v>1</v></c><c><v>2</v></c><c r="D1"><v>4</v></c><c r=""><v>5</v></c></row>
         \\<row><c><v>1</v></c></row><row r=" 7"><c r="B9"><v>7</v></c></row><row/>
         \\<row><c r="c20"><v>3</v></c><c><v>4</v></c></row>
         \\<row r="5" hidden="1" outlineLevel="3" spans="1:3"><c r="A5"><v>1</v></c></row>
-        \\<row><c r="C6"><v>3</v></c><c r="A6"><v>1</v></c><c r="B6"><v>2</v></c><c r="A6"><v>11</v></c></row><other/>
+        \\<row><c r="C6"><v>3</v></c><c r="A6"><v>1</v></c><c r="B6"><v>2</v></c><c r="A6"><v>11</v></c></row><other/><row hidden="maybe" outlineLevel="9"/>
     , &.{workbook});
 }
 
@@ -228,15 +244,17 @@ test "values: numbers, booleans, errors, days in ISO 8601, and what fits no type
         \\1: A=0.1 B=-3000 C=- D=- E="abc"? F="1e999"? G=12
         \\2: A=true B=false C=true D="2"? E=- F=#N/A G=#WHAT?
         \\3: A=2026-01-31 B=2026-01-31T10:20:30.500000 C=10:20:30 D="2026-02-31"? E=2026-01-31 F=10:20:30
-        \\4: A="7"? B=5{1+B1<2} C=-{SUM(A1:A2)#0@C6} D=-{#0} E=3{TRANSPOSE(A1)@F4} F=-
+        \\4: A="7"? B=5{1+B1<2} C=-{SUM(A1:A2)#0@C6} D=-{#0} E=3{TRANSPOSE(A1)@F4} F=- G=-{A1}
+        \\5: A=10:20:30
         \\
     ,
         \\<row><c><v>0.1</v></c><c t="n"><v>-3.0E3</v></c><c><v/></c><c/><c><v>abc</v></c><c t="n"><v>1e999</v></c><c><v>
         \\ 12 <!-- twelve --></v><extLst/></c></row>
         \\<row><c t="b"><v>1</v></c><c t="b"><v>false</v></c><c t="b"><v>TRUE</v></c><c t="b"><v>2</v></c><c t="b"><v/></c><c t="e"><v>#N/A</v></c><c t="e"><v>#WHAT?</v></c></row>
         \\<row><c t="d"><v>2026-01-31</v></c><c t="d"><v>2026-01-31T10:20:30.5</v></c><c t="d"><v>10:20:30</v></c><c t="d"><v>2026-02-31</v></c><c t="d" s="1"><v>2026-01-31T00:00:00</v></c><c t="d" s="2"><v>1899-12-30T10:20:30</v></c></row>
-        \\<row><c t="zz"><v>7</v></c><c><f>1+B1&lt;2</f><v>5</v></c><c><f t="shared" ref="C4:C6" si="0">SUM(A1:A2)</f></c><c><f t="shared" si="0"/></c><c><f t="array" ref="E4:F4">TRANSPOSE(A1)</f><v>3</v></c><c/></row>
-    , &.{ workbook, formats(&.{ 14, 21 }, &.{}) });
+        \\<row><c t="zz"><v>7</v></c><c><f>1+B1&lt;2</f><v>5</v></c><c><f t="shared" ref="C4:C6" si="0">SUM(A1:A2)</f></c><c><f t="shared" si="0"/></c><c><f t="array" ref="E4:F4">TRANSPOSE(A1)</f><v>3</v></c><c/><c><f t="normal" si="3">A1</f></c></row>
+        \\<row><c t="d" s="3"><v>1899-12-30T10:20:30</v></c></row>
+    , &.{ workbook, formats(&.{ 14, 21, 46 }, &.{}) });
 }
 
 const days =
@@ -260,7 +278,7 @@ test "days: the number format tells, in both systems; numbers that name none" {
 
 test "a day keeps its number and what the file wrote" {
     const gpa = testing.allocator;
-    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet("<row><c s=\"1\"><v>46023.7500</v></c><c t=\"str\"><v>x</v></c></row>"), formats(&.{14}, &.{}) });
+    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet("<row><c s=\"1\"><v>46023.7500</v></c><c t=\"str\"><v>x</v></c><c t=\"s\"><v>0</v></c></row>"), formats(&.{14}, &.{}), strings("<si><t>y</t></si>") });
     defer gpa.free(file);
     const source: xlsx.MemorySource = .{ .bytes = file };
     var book = try xlsx.Reader.init(gpa, source.source(), .{});
@@ -276,6 +294,9 @@ test "a day keeps its number and what the file wrote" {
     try testing.expectEqualStrings("mm-dd-yy", book.formatCode(c.style).?);
     try testing.expectEqual(@as(?f64, null), row.cells[1].number);
     try testing.expectEqualStrings("General", book.formatCode(row.cells[1].style).?);
+    // The number of a shared string says nothing.
+    try testing.expectEqualStrings("y", row.cells[2].value.text);
+    try testing.expectEqualStrings("", row.cells[2].raw);
     try testing.expect(s.position() < s.size);
 }
 
@@ -344,8 +365,8 @@ test "merged cells, links and the filter stand behind the rows" {
     const gpa = testing.allocator;
     const tail =
         \\<autoFilter ref="A1:B9"><filterColumn colId="0"/></autoFilter>
-        \\<mergeCells count="3"><mergeCell ref="A1:B2"/><mergeCell ref="#REF!"/><mergeCell ref="C3:C1"/></mergeCells>
-        \\<hyperlinks><hyperlink ref="A1" r:id="l1" location="top"/><hyperlink ref="A2:B2" location="S!A1" display="x"/><hyperlink ref="A3" r:id="l9"/><hyperlink ref="A4"/><hyperlink/></hyperlinks><pageMargins/>
+        \\<mergeCells count="3"><other ref="A7:B7"/><mergeCell ref="A1:B2"/><mergeCell ref="#REF!"/><mergeCell ref="C3:C1"/></mergeCells>
+        \\<hyperlinks><hyperlink ref="A1" r:id="l1" location="top"/><hyperlink ref="A2:B2" location="S!A1" display="x"/><other ref="A8" location="x"/><hyperlink ref="A3" r:id="l9"/><hyperlink ref="A4" id="l1" r:location="x"/><hyperlink/></hyperlinks><pageMargins/>
     ;
     const files = [_]File{
         package_rels,
@@ -383,7 +404,7 @@ test "merged cells, links and the filter stand behind the rows" {
         try testing.expectEqual(@as(u32, 4), x.skipped);
     }
     // With no address to look up.
-    const no_links = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheetWith("", "<hyperlinks><hyperlink ref=\"A1\"/></hyperlinks>") });
+    const no_links = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheetWith("", "<autoFilter ref=\"#REF!\"/><hyperlinks><hyperlink ref=\"A1\"/></hyperlinks>") });
     defer gpa.free(no_links);
     const other: xlsx.MemorySource = .{ .bytes = no_links };
     var other_book = try xlsx.Reader.init(gpa, other.source(), .{});
@@ -392,7 +413,8 @@ test "merged cells, links and the filter stand behind the rows" {
     defer s.close();
     try s.finish();
     try testing.expectEqual(@as(usize, 0), s.extras.links.len);
-    try testing.expectEqual(@as(u32, 1), s.extras.skipped);
+    try testing.expectEqual(@as(?xlsx.Range, null), s.extras.filter);
+    try testing.expectEqual(@as(u32, 2), s.extras.skipped);
 
     try expectLimit(.max_merged, &files, .{ .max_merged = 1 });
     try expectLimit(.max_links, &files, .{ .max_links = 1 });
@@ -415,10 +437,13 @@ test "files that are no workbook say what they are" {
     try expectOpenError(error.NotZip, "a;b\n1;2\n");
     try expectOpenError(error.DamagedZip, "PK\x03\x04 and then nothing");
     try expectOpenError(error.XlsFile, "\x09\x08\x10\x00\x00\x06\x05\x00");
+    try expectOpenError(error.Encrypted, &@import("container.zig").oleFile("EncryptedPackage"));
+    try expectOpenError(error.XlsFile, &@import("container.zig").oleFile("Workbook"));
     _ = try expectFail(error.NotAWorkbook, &.{.{ "mimetype", "application/vnd.oasis.opendocument.spreadsheet" }}, .{});
     _ = try expectFail(error.NotAWorkbook, &.{.{ "_rels/.rels", "<Relationships/>" }}, .{});
     const target = "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"";
     _ = try expectFail(error.NotAWorkbook, &.{ .{ "_rels/.rels", target ++ "word/document.xml\"/></Relationships>" }, .{ "word/document.xml", "<document/>" } }, .{});
+    _ = try expectFail(error.NotAWorkbook, &.{ .{ "_rels/.rels", "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" TargetMode=\"External\" Target=\"xl/workbook.xml\"/></Relationships>" }, workbook }, .{});
     _ = try expectFail(error.XlsbFile, &.{ .{ "_rels/.rels", target ++ "xl/workbook.bin\"/></Relationships>" }, .{ "xl/workbook.bin", "\x83\x01" } }, .{});
     const d = try expectFail(error.MissingPart, &.{package_rels}, .{});
     try testing.expectEqualStrings("xl/workbook.xml", d.part());
@@ -437,16 +462,24 @@ test "malformed parts: which one, where, and what for" {
         const d = try expectFail(error.MalformedPart, &(good ++ [_]File{ sheet("<row r=\"3\"/>" ++ rows), strings("<si/>") }), .{});
         try testing.expectEqualStrings("xl/worksheets/sheet1.xml", d.part());
         try testing.expect(d.offset > std.mem.find(u8, sheet("")[1], "</sheetData>").?);
-        try testing.expect(d.row.? >= 2);
+        try testing.expectEqual(@as(?u32, 3), d.row);
     }
     var d = try expectFail(error.MalformedPart, &(good ++ [_]File{ sheet(""), .{ "xl/sharedStrings.xml", "<sst><si></sst>" } }), .{});
     try testing.expectEqualStrings("xl/sharedStrings.xml", d.part());
     try testing.expectEqual(error.MismatchedTag, d.xml.?);
     d = try expectFail(error.MalformedPart, &(good ++ [_]File{ sheet(""), .{ "xl/styles.xml", "" } }), .{});
     try testing.expectEqualStrings("xl/styles.xml", d.part());
+    d = try expectFail(error.MalformedPart, &(good ++ [_]File{sheet("<row r=\"7\"><c r=\"0\"/></row>")}), .{});
+    try testing.expectEqual(@as(?u32, 6), d.row);
+    d = try expectFail(error.MalformedPart, &(good ++ [_]File{.{ "xl/worksheets/sheet1.xml", "<worksheet><sheetData><row/></sheetData></worksheet><more/>" }}), .{});
+    try testing.expectEqual(error.MultipleRootElements, d.xml.?);
     // The rows are good, but not what follows them.
     d = try expectFail(error.MalformedPart, &(good ++ [_]File{sheetWith("<row/>", "<a></b>")}), .{});
     try testing.expectEqual(@as(?u32, null), d.row);
+    // A namespace no program has.
+    const uri: [300]u8 = @splat('u');
+    d = try expectFail(error.MalformedPart, &(good ++ [_]File{.{ "xl/worksheets/sheet1.xml", "<worksheet xmlns=\"" ++ uri ++ "\"/>" }}), .{});
+    try testing.expectEqualStrings("xl/worksheets/sheet1.xml", d.part());
     _ = try expectFail(error.UnsupportedEncoding, &(good ++ [_]File{.{ "xl/worksheets/sheet1.xml", "\xff\xfe<\x00a\x00/\x00>\x00" }}), .{});
     d = try expectFail(error.LimitExceeded, &(good ++ [_]File{sheet(nested(300))}), .{});
     try testing.expectEqual(xlsx.Limit.xml, d.limit.?);
@@ -498,6 +531,38 @@ test "limits" {
     try expectLimit(.max_sheets, &files, .{ .max_sheets = 0 });
     try expectLimit(.max_workbook_bytes, &files, .{ .max_workbook_bytes = 20 });
     try expectLimit(.max_part_bytes, &files, .{ .max_part_bytes = 200 });
+    try expectLimit(.max_styles, &.{ package_rels, workbook_rels, workbook, sheet(""), .{ "xl/styles.xml", "<styleSheet><fonts><font/><font/></fonts></styleSheet>" } }, .{ .max_styles = 1 });
+    try expectLimit(.max_styles, &.{ package_rels, workbook_rels, workbook, sheet(""), .{ "xl/styles.xml", "<styleSheet><numFmts><numFmt numFmtId=\"1\" formatCode=\"\"/><numFmt numFmtId=\"2\" formatCode=\"\"/></numFmts></styleSheet>" } }, .{ .max_styles = 1 });
+    // More than a cell can name.
+    const xfs: [65_537]["<xf/>".len]u8 = @splat("<xf/>".*);
+    try expectLimit(.max_styles, &.{ package_rels, workbook_rels, workbook, sheet(""), .{ "xl/styles.xml", "<styleSheet><cellXfs>" ++ @as([]const u8, @ptrCast(&xfs)) ++ "</cellXfs></styleSheet>" } }, .{ .max_styles = 100_000 });
+    // Runs of text count together, and what a row had is forgotten by the next.
+    const runs = "<r><t>01234</t></r><r><t>56789</t></r>";
+    const in_cell = sheet("<row><c t=\"inlineStr\"><is>" ++ runs ++ "</is></c></row>");
+    for ([_][2]File{ .{ in_cell, strings("") }, .{ sheet(""), strings("<si>" ++ runs ++ "</si>") } }) |two| {
+        const package = try pack(gpa, &.{ package_rels, workbook_rels, workbook, two[0], two[1] });
+        defer gpa.free(package);
+        gpa.free(try dump(gpa, package, .{ .max_text = 10 }));
+        var diag: xlsx.Diagnostics = .{};
+        try testing.expectError(error.LimitExceeded, dump(gpa, package, .{ .max_text = 9, .diagnostics = &diag }));
+        try testing.expectEqual(L.max_text, diag.limit.?);
+    }
+    const long = "<c t=\"inlineStr\"><is><t>" ++ @as([]const u8, &@as([3000]u8, @splat('x'))) ++ "</t></is></c>";
+    const two_rows: [4]File = .{ package_rels, workbook_rels, workbook, sheet("<row>" ++ long ++ long ++ "</row><row>" ++ long ++ long ++ "</row>") };
+    const long_file = try pack(gpa, &two_rows);
+    defer gpa.free(long_file);
+    gpa.free(try dump(gpa, long_file, .{ .max_row_bytes = 6000 }));
+    try expectLimit(.max_row_bytes, &two_rows, .{ .max_row_bytes = 5999 });
+    // The size of the largest part is enough.
+    gpa.free(try dump(gpa, long_file, .{ .max_part_bytes = two_rows[3][1].len }));
+    try expectLimit(.max_part_bytes, &two_rows, .{ .max_part_bytes = two_rows[3][1].len - 1 });
+    // Opening a sheet again counts nothing twice.
+    {
+        const source: xlsx.MemorySource = .{ .bytes = file };
+        var book = try xlsx.Reader.init(gpa, source.source(), enough);
+        defer book.deinit();
+        for (0..2) |_| (try book.openSheet(0)).close();
+    }
     // Empty ones cost memory too.
     try expectLimit(.max_string_bytes, &.{ package_rels, workbook_rels, workbook, sheet(""), strings("<si/><si/><si/>") }, .{ .max_string_bytes = 23 });
     // Each sheet keeps the name of its part, and may share a long one.
@@ -506,6 +571,7 @@ test "limits" {
     try expectLimit(.max_workbook_bytes, &many, .{ .max_workbook_bytes = 1000 });
     // Many relationships that say nothing.
     try expectLimit(.max_workbook_bytes, &.{ .{ "_rels/.rels", "<Relationships><Relationship Id=\"\" Type=\"\" Target=\"\"/><Relationship Id=\"\" Type=\"\" Target=\"\"/></Relationships>" }, sheet("") }, .{ .max_workbook_bytes = 127 });
+    _ = try expectFail(error.NotAWorkbook, &.{ .{ "_rels/.rels", "<Relationships><Relationship Id=\"\" Type=\"\" Target=\"\"/><Relationship Id=\"\" Type=\"\" Target=\"\"/></Relationships>" }, sheet("") }, .{ .max_workbook_bytes = 128 });
     // Many cells in one place are too many as well.
     try expectLimit(.max_columns, &.{ package_rels, workbook_rels, workbook, sheet("<row><c r=\"A1\"/><c r=\"A1\"/><c r=\"A1\"/></row>") }, .{ .max_columns = 2 });
     // The largest there are, and one more.
@@ -532,6 +598,26 @@ test "a part that is not what was written" {
     try testing.expectError(error.ChecksumMismatch, dump(gpa, out.written(), .{ .diagnostics = &diag }));
     try testing.expectEqualStrings("xl/worksheets/sheet1.xml", diag.part());
 
+    // Flags that say the entries are encrypted.
+    const locked = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet(rows) });
+    defer gpa.free(locked);
+    var from: usize = 0;
+    while (std.mem.findPos(u8, locked, from, "PK\x01\x02")) |i| : (from = i + 4) locked[i + 8] |= 1;
+    try testing.expectError(error.Encrypted, dump(gpa, locked, .{}));
+
+    // A part of a few bytes that says it holds 65 MiB.
+    for ([_]struct { []const u8, xlsx.Limit }{ .{ "xl/sharedStrings.xml", .max_held_ratio }, .{ "xl/worksheets/sheet1.xml", .max_ratio } }) |c| {
+        const bomb = try pack(gpa, &.{ package_rels, workbook_rels, workbook, strings(""), sheet(rows) });
+        defer gpa.free(bomb);
+        from = 0;
+        while (std.mem.findPos(u8, bomb, from, "PK\x01\x02")) |i| : (from = i + 4) {
+            if (std.mem.startsWith(u8, bomb[i + 46 ..], c[0])) std.mem.writeInt(u32, bomb[i + 24 ..][0..4], 65 << 20, .little);
+        }
+        try testing.expectError(error.LimitExceeded, dump(gpa, bomb, .{ .diagnostics = &diag }));
+        try testing.expectEqual(c[1], diag.limit.?);
+        try testing.expectEqualStrings(c[0], diag.part());
+    }
+
     // Deflate data that is none.
     const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet(rows) });
     defer gpa.free(file);
@@ -542,8 +628,6 @@ test "a part that is not what was written" {
 
 test "a source that fails is told from a damaged file" {
     const gpa = testing.allocator;
-    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet("<row><c><v>1</v></c></row>") });
-    defer gpa.free(file);
     const Failing = struct {
         bytes: []const u8,
         good: *usize,
@@ -555,32 +639,36 @@ test "a source that fails is told from a damaged file" {
             return m.source().readAt(offset, buf);
         }
     };
-    var failed: usize = 0;
-    for (0..100) |n| {
-        var good = n;
-        const f: Failing = .{ .bytes = file, .good = &good };
-        const source: xlsx.Source = .{ .context = &f, .read_at = Failing.readAt, .size = file.len };
-        var book = xlsx.Reader.init(gpa, source, .{}) catch |e| {
-            // `zipstream` calls a directory it cannot read a bad one.
-            try testing.expect(e == error.ReadFailed or e == error.DamagedZip);
-            failed += 1;
-            continue;
-        };
-        defer book.deinit();
-        const s = book.openSheet(0) catch |e| {
-            try testing.expectEqual(error.ReadFailed, e);
-            failed += 1;
-            continue;
-        };
-        defer s.close();
-        s.finish() catch |e| {
-            try testing.expectEqual(error.ReadFailed, e);
-            failed += 1;
-            continue;
-        };
-        break;
-    } else return error.TestUnexpectedResult;
-    try testing.expect(failed > 5);
+    for ([_]zipstream.WriteMethod{ .deflate, .store }) |method| {
+        const file = try packAs(gpa, &.{ package_rels, workbook_rels, workbook, sheet("<row><c><v>1</v></c></row>") }, method);
+        defer gpa.free(file);
+        var failed: usize = 0;
+        for (0..100) |n| {
+            var good = n;
+            const f: Failing = .{ .bytes = file, .good = &good };
+            const source: xlsx.Source = .{ .context = &f, .read_at = Failing.readAt, .size = file.len };
+            var book = xlsx.Reader.init(gpa, source, .{}) catch |e| {
+                // `zipstream` calls a directory it cannot read a bad one.
+                try testing.expect(e == error.ReadFailed or e == error.DamagedZip);
+                failed += 1;
+                continue;
+            };
+            defer book.deinit();
+            const s = book.openSheet(0) catch |e| {
+                try testing.expectEqual(error.ReadFailed, e);
+                failed += 1;
+                continue;
+            };
+            defer s.close();
+            s.finish() catch |e| {
+                try testing.expectEqual(error.ReadFailed, e);
+                failed += 1;
+                continue;
+            };
+            break;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(failed > 5);
+    }
 }
 
 test "what a row gives stays in place while the row grows" {
@@ -614,6 +702,56 @@ test "what a row gives stays in place while the row grows" {
         }
     }
     try testing.expectEqual(@as(usize, 3), rows);
+
+    // A value that moves while it is read, its first run in the old place.
+    const a: [3000]u8 = @splat('a');
+    const b: [3000]u8 = @splat('b');
+    try expectCells("1: A=\"x\" B=\"" ++ a ++ b ++ "\"\n", "<row><c t=\"str\"><v>x</v></c><c t=\"inlineStr\"><is><r><t>" ++ a ++ "</t></r><r><t>" ++ b ++ "</t></r></is></c></row>", &.{workbook});
+}
+
+test "what is not known, or not of the part's namespace, is passed over" {
+    const rels = "<Relationships xmlns=\"" ++ rels_ns ++ "\" xmlns:o=\"urn:o\">";
+    const good_sheet = "<Relationship Id=\"rId1\" Type=\"x/worksheet\" Target=\"worksheets/sheet1.xml\"/>";
+    // Something else with the sheet's id.
+    try expectDump("1: A=1\n", &.{ package_rels, .{ "xl/_rels/workbook.xml.rels", rels ++ good_sheet ++ "<Other Id=\"rId1\" Type=\"x/worksheet\" Target=\"none.xml\"/></Relationships>" }, workbook, sheet("<row><c><v>1</v></c></row>") });
+    // Another attribute with the name of a relationship.
+    try expectDump("1: A=1\n", &.{ package_rels, workbook_rels, .{ "xl/workbook.xml", "<workbook xmlns:r=\"" ++ r_ns ++ "\"><sheets><sheet name=\"S\" r:id=\"rId1\" r:other=\"rId3\"/></sheets></workbook>" }, sheet("<row><c><v>1</v></c></row>") });
+    // Shared strings that are not in the package, though a part has their name.
+    _ = try expectFail(error.MalformedPart, &.{ package_rels, .{ "xl/_rels/workbook.xml.rels", rels ++ good_sheet ++ "<Relationship Id=\"rId2\" Type=\"x/sharedStrings\" Target=\"sharedStrings.xml\" TargetMode=\"External\"/></Relationships>" }, workbook, sheet("<row><c t=\"s\"><v>0</v></c></row>"), strings("<si/>") }, .{});
+}
+
+test "styles: what a cell format says, and what it leaves open" {
+    const gpa = testing.allocator;
+    const file = try pack(gpa, &.{
+        package_rels, workbook_rels, workbook, sheet("<row><c s=\"0\"/><c s=\"1\"/><c s=\"2\"/><c s=\"3\"/><c s=\"4\"/><c s=\"5\"/></row>"),
+        .{
+            "xl/styles.xml",
+            \\<styleSheet><numFmts><other numFmtId="14" formatCode="0"/><numFmt numFmtId="170" formatCode="0.0"/><numFmt numFmtId="15" formatCode="GENERAL"/></numFmts>
+            \\<fonts><font/><font><b/><strike/><other/></font><font><b val="0"/><strike val="false"/></font><font><b val="?"/><i/></font></fonts>
+            \\<cellXfs><xf/><xf numFmtId="14" fontId="1" quotePrefix="1"><other wrapText="1"/><alignment wrapText="1" indent="2"/></xf>
+            \\<xf numFmtId="164" fontId="2"/><xf numFmtId="170" fontId="3"/><xf numFmtId="15" fontId="9"/><xf><alignment indent="1"/><other indent="3"/></xf></cellXfs></styleSheet>
+        },
+    });
+    defer gpa.free(file);
+    const source: xlsx.MemorySource = .{ .bytes = file };
+    var book = try xlsx.Reader.init(gpa, source.source(), .{});
+    defer book.deinit();
+    const s = try book.openSheet(0);
+    defer s.close();
+    const plain: xlsx.Style = .{ .wrap = false, .quote_prefix = false };
+    const want = [_]struct { xlsx.Style, xlsx.Shows }{
+        .{ plain, .number },
+        .{ .{ .format = .{ .builtin = 14 }, .bold = true, .strike = true, .wrap = true, .indent = 2, .quote_prefix = true }, .date },
+        .{ plain, .number },
+        .{ .{ .format = .{ .code = "0.0" }, .bold = true, .wrap = false, .quote_prefix = false }, .number },
+        .{ plain, .number },
+        .{ .{ .indent = 1, .wrap = false, .quote_prefix = false }, .number },
+    };
+    const row = (try s.next()).?;
+    for (want, row.cells) |w, c| {
+        try testing.expectEqualDeep(w[0], book.style(c.style));
+        try testing.expectEqual(w[1], c.shows);
+    }
 }
 
 pub const all_parts = [_]File{

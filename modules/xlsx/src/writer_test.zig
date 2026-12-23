@@ -149,6 +149,7 @@ test "frozen panes, widths, autofilter and its name" {
     try s.row(&.{.{ .value = .{ .text = "h" } }}, .{});
     try s.autofilter(.{ .first_row = 0, .last_row = 50, .first_col = 0, .last_col = 3 });
     try testing.expectError(error.BadRange, s.autofilter(.{ .first_row = 1, .last_row = 0, .first_col = 0, .last_col = 0 }));
+    try testing.expectError(error.BadRange, s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 1, .last_col = 0 }));
     _ = try s.finish();
     const t = try b.wb.addSheet("It's two", .{ .frozen_columns = 2 });
     try t.autofilter(.{ .first_row = 0, .last_row = 1, .first_col = 26, .last_col = 27 });
@@ -281,7 +282,7 @@ test "a link's address is a valid URI reference: every % is an escape, one # at 
     const bad = try std.mem.print(&grows, "https://{s}%", .{long});
     for ([_][]const u8{
         "https://x/?d=100%",
-        "https://x/?a=%zz&b=%2&c=%41",
+        "https://x/?a=%zz&b=%2&c=%41&d=%g1&e=%1g",
         "https://x/#a#b",
         bad,
     }) |url| try s.row(&.{.{ .value = .{ .link = .{ .url = url, .text = "x" } } }}, .{});
@@ -289,7 +290,7 @@ test "a link's address is a valid URI reference: every % is an escape, one # at 
     try b.wb.finish();
     const rels = "xl/worksheets/_rels/sheet1.xml.rels";
     try b.expectIn(rels, "Target=\"https://x/?d=100%25\"");
-    try b.expectIn(rels, "Target=\"https://x/?a=%25zz&amp;b=%252&amp;c=%41\"");
+    try b.expectIn(rels, "Target=\"https://x/?a=%25zz&amp;b=%252&amp;c=%41&amp;d=%25g1&amp;e=%251g\"");
     try b.expectIn(rels, "Target=\"https://x/#a%23b\"");
     try testing.expectEqual(@as(u64, 1), report.links_dropped);
 }
@@ -339,25 +340,26 @@ test "a float Excel cannot hold is text, and counted" {
         .{ .value = .{ .float = -5e-324 } },
         .{ .value = .{ .float = 9.99999999999999e307 } },
         .{ .value = .{ .float = 0 } },
+        .{ .value = .{ .float = 1e-300 } },
     }, .{});
     const report = try s.finish();
     try b.wb.finish();
     try testing.expectEqual(@as(u64, 2), report.numbers_as_text);
     try b.expectIn(sheet1, "<is><t>1.7e308</t></is>");
     try b.expectIn(sheet1, "<is><t>-5e-324</t></is>");
-    try b.expectIn(sheet1, "<c r=\"C1\"><v>9.99999999999999e307</v></c><c r=\"D1\"><v>0</v></c>");
+    try b.expectIn(sheet1, "<c r=\"C1\"><v>9.99999999999999e307</v></c><c r=\"D1\"><v>0</v></c><c r=\"E1\"><v>1e-300</v></c>");
 }
 
 test "a narrow column is not hidden, names that are values are quoted" {
     var b: Book = undefined;
     try b.init();
     defer b.deinit();
-    const s = try b.wb.addSheet("True", .{ .columns = &.{.{ .width_px = 0.01 }} });
+    const s = try b.wb.addSheet("True", .{ .columns = &.{ .{ .width_px = 0.01 }, .{ .width_px = 0 }, .{ .width_px = -1 }, .{ .width_px = std.math.nan(f32) } } });
     try s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 0, .last_col = 0 });
     _ = try s.finish();
     try testing.expectError(error.SheetClosed, s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 0, .last_col = 0 }));
     try b.wb.finish();
-    try b.expectIn(sheet1, "width=\"0.00390625\"");
+    try b.expectIn(sheet1, "<cols><col min=\"1\" max=\"1\" width=\"0.00390625\" customWidth=\"1\"/></cols>");
     try b.expectIn("xl/workbook.xml", ">'True'!$A$1:$A$1<");
 }
 
@@ -372,6 +374,17 @@ test "a formula's length is counted in characters" {
     try s.row(&.{.{ .formula = formula }}, .{});
     try testing.expectError(error.BadFormula, s.row(&.{.{ .formula = formula ++ "a" }}, .{}));
     _ = try s.finish();
+}
+
+test "only a plain text is marked as typed after an apostrophe" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("S", .{});
+    try s.row(&.{ .{ .value = .{ .link = .{ .url = "https://x/", .text = "=1+1" } } }, .{ .formula = "A1", .value = .{ .text = "=1+1" } } }, .{});
+    _ = try s.finish();
+    try b.wb.finish();
+    try b.expectNotIn("xl/styles.xml", "quotePrefix");
 }
 
 test "a long text is cut and counted" {
@@ -410,6 +423,8 @@ test "a refused row writes nothing" {
         .{ .cell = .{ .value = .{ .time = .{ .hour = 25 } } }, .err = error.InvalidDate },
         .{ .cell = .{ .formula = "=1" }, .err = error.BadFormula },
         .{ .cell = .{ .formula = "" }, .err = error.BadFormula },
+        .{ .cell = .{ .formula = "1", .value = .{ .link = .{ .url = "https://x/", .text = "x" } } }, .err = error.BadFormula },
+        .{ .cell = .{ .value = .{ .link = .{ .url = "https://x/", .text = "\xff" } } }, .err = error.InvalidUtf8 },
         .{ .cell = .{ .style = @fromBackingInt(7) }, .err = error.BadStyle },
     }) |c| try testing.expectError(c.err, s.row(&.{ ok, c.cell }, .{}));
     try s.row(&.{ok}, .{});
@@ -429,6 +444,8 @@ test "limits and the order of calls" {
     defer testing.allocator.free(columns);
     @memset(columns, .{});
     try testing.expectError(error.TooManyColumns, b.wb.addSheet("S", .{ .columns = columns }));
+    try testing.expectError(error.TooManyColumns, b.wb.addSheet("S", .{ .frozen_columns = xlsx.max_columns }));
+    try testing.expectError(error.TooManyRows, b.wb.addSheet("S", .{ .frozen_rows = xlsx.max_rows }));
     const s = try b.wb.addSheet("Účty", .{});
     try testing.expectError(error.SheetOpen, b.wb.addSheet("T", .{}));
     try testing.expectError(error.SheetOpen, b.wb.finish());
@@ -437,6 +454,14 @@ test "limits and the order of calls" {
     @memset(cells, .{});
     try testing.expectError(error.TooManyColumns, s.row(cells, .{}));
     try testing.expectError(error.TooManyRows, s.autofilter(.{ .first_row = 0, .last_row = xlsx.max_rows, .first_col = 0, .last_col = 0 }));
+    try testing.expectError(error.TooManyColumns, s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 0, .last_col = xlsx.max_columns }));
+    // As if the sheet had all the links it may have.
+    const a_link: xlsx.Cell = .{ .value = .{ .link = .{ .url = "https://x/", .text = "x" } } };
+    try s.links.ensureTotalCapacity(testing.allocator, xlsx.max_links);
+    s.links.items.len = xlsx.max_links - 1;
+    try s.row(&.{ a_link, a_link }, .{});
+    try testing.expectEqual(@as(u64, 1), s.report.links_dropped);
+    s.links.items.len = 0;
     s.report.rows = xlsx.max_rows;
     try testing.expectError(error.TooManyRows, s.row(&.{}, .{}));
     _ = try s.finish();
@@ -444,6 +469,8 @@ test "limits and the order of calls" {
     try testing.expectError(error.SheetClosed, s.finish());
     // Excel takes these for one name.
     try testing.expectError(error.BadSheetName, b.wb.addSheet("ÚČTY", .{}));
+    // But not these.
+    for ([_][]const u8{ "Účt", "Účty2" }) |name| _ = try (try b.wb.addSheet(name, .{})).finish();
     try b.wb.finish();
     try testing.expectError(error.Finished, b.wb.finish());
     try testing.expectError(error.Finished, b.wb.addSheet("T", .{}));
