@@ -371,6 +371,10 @@ pub const RouteTable = struct {
 /// its own advertised metric. `RouteTable.asymmetric_links` still reports how
 /// many such links there were, for callers (802.1aq fabrics) that require
 /// symmetry for reasons of their own.
+///
+/// A LAN of `n` members becomes `n`² arcs, and only the database's
+/// `Config.capacity` bounds `n` (4096 members are 16 million arcs). Running out of
+/// memory is `error.OutOfMemory`.
 pub fn compute(gpa: Allocator, db: *const lsdb.Lsdb, local: SystemId, now: Time) Allocator.Error!RouteTable {
     return computeWith(gpa, db, local, now, .{ .reject_asymmetric = false }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,

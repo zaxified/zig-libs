@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: what a large LAN costs `compute`.
+
 - **2026-12-22** — **Fix:** `leak.covers` answers false for a hand-built prefix longer than 128 bits instead of reading past the address.
 - **2026-12-22** — **Performance:** the pseudonode (LAN) expansion pairs the members of each LAN only, instead of comparing every membership in the database with every other. Same routes.
 
