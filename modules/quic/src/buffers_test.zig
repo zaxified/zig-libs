@@ -367,8 +367,12 @@ test "send buffer: no room for an octet, reports past what was sent, and reports
     _ = try b.onAcked(&pool, 0, 100, false);
     try testing.expectEqual(@as(u64, 4), b.base);
 
-    _ = b.abort(&pool);
-    try testing.expectEqual(b.sent, b.base);
-    try b.onLost(testing.allocator, 0, 4, false);
-    try testing.expect(!b.hasLost());
+    var c: SendBuffer = .empty;
+    defer c.deinit(&pool);
+    _ = try c.write(&pool, "0123456789", 100);
+    c.markSent(testing.allocator, c.next(4, 100).?);
+    _ = c.abort(&pool);
+    try testing.expectEqual(c.sent, c.base);
+    try c.onLost(testing.allocator, 0, 4, false);
+    try testing.expect(!c.hasLost());
 }

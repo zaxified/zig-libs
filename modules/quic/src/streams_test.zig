@@ -1445,7 +1445,9 @@ test "RESET_STREAM and STOP_SENDING are written once, each on its own" {
     const s = &o.s;
     const a = try s.openStream(.bidi);
     s.reset(a, 0);
-    try expectFrames(s, &.{.reset_stream});
+    // Written but not acknowledged: the flag has to be cleared by the writing.
+    const written = try take(s, 100);
+    try written.expectKinds(&.{.reset_stream});
     s.stopSending(a, 0);
     try expectFrames(s, &.{.stop_sending});
     const b = try s.openStream(.bidi);
@@ -1507,4 +1509,39 @@ test "the table of frames in flight does not grow while packets keep being ackno
         previous = p.record;
     }
     try testing.expect(s.descs.items.len <= 4);
+}
+
+test "a finished stream is not writable, and leaves no turn behind" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{ .send_conn_cap = 100 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [200]u8 = @splat('x');
+    const a = try s.openStream(.uni);
+    try testing.expectEqual(@as(usize, 100), try s.write(a, &x));
+    try s.finish(a);
+    var p: Sent = .{};
+    try flushOne(s, &p, 4096);
+    try expectEvents(s, &.{.{ .stream_done = a }});
+
+    // A packet filled to its last octet leaves nothing to say.
+    const b = try s.openStream(.uni);
+    _ = try s.write(b, "0123456789");
+    try p.write(s, 4096);
+    const len = p.len;
+    const c = try s.openStream(.uni);
+    _ = try s.write(c, "0123456789");
+    try p.write(s, len);
+    try testing.expectEqual(len, p.len);
+    try testing.expect(!s.wantsWrite());
+}
+
+test "windows above what a varint holds are clamped" {
+    var pool = Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var s = Streams.init(&pool, .client, .{ .max_data = std.math.maxInt(u64), .max_data_window = std.math.maxInt(u64) });
+    defer s.deinit();
+    var p: transport_params.Parameters = .{};
+    s.transportParameters(&p);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u62)), p.initial_max_data);
 }
