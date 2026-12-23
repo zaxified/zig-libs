@@ -958,10 +958,7 @@ batch bounds of the Miller loop, all of them values the module makes itself. The
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fp.random` draws from `io.random`** — it has no error channel for missing entropy; no secret comes from it today.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Fp.reduceWide` of 96 bytes gives a non-reduced element for an input `>= p * R`** — a documented precondition; the module calls it with 64 bytes only.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `kzg.loadTrustedSetup` leaks one allocation when a later one fails.**
-- **No-panic sweep 2026-12-22 (LOW, not fixed): quadratic work in the number of inputs** — the distinct-message check of `scheme.aggregateVerify` (Basic) and `threshold.combineSignatures`, both documented; bound the count before the call.
+Nothing open.
 
 ## Roadmap
 

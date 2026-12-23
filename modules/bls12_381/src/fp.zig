@@ -459,7 +459,9 @@ pub const Fp = struct {
     /// `Fp` element — the `OS2IP(tv) mod p` step of RFC 9380 §5.2's
     /// `hash_to_field`. `nbytes` must be a multiple of 8 and `≤ 2·L·8`
     /// (≤ 96); the input value must be `< p·R` (any hash-to-field wide
-    /// input — ≤ 512 bits here — trivially satisfies this). Montgomery
+    /// input — ≤ 512 bits here — trivially satisfies this). It is not
+    /// checked: a larger 96-byte value gives an element that is not reduced,
+    /// so `eql` and `toBytes` answer wrongly for it. Montgomery
     /// reduce the padded `2L`-word value (`X·R⁻¹`), then two `toMont`
     /// passes yield `(X mod p)·R` — the Montgomery form of `X mod p`.
     pub fn reduceWide(comptime nbytes: usize, bytes: [nbytes]u8) Fp {
@@ -581,6 +583,11 @@ pub const Fp = struct {
     /// A uniformly random field element (rejection sampling `< p`; never a
     /// biased `bytes mod p` reduction, which skews the low probability
     /// mass for this "prime just under a byte boundary" field).
+    ///
+    /// ⚠ Not for secrets: it draws from `io.random`, which falls back to a
+    /// guessable seed without an error when the system has no entropy, and
+    /// this function has no error to report it with. Take a secret from
+    /// `io.randomSecure` and decode or reduce it.
     pub fn random(io: std.Io) Fp {
         var buf: [encoded_bytes]u8 = undefined;
         while (true) {

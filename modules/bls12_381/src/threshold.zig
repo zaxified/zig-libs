@@ -604,7 +604,8 @@ pub fn Threshold(comptime variant: schememod.Variant, comptime scheme: schememod
         /// as a Lagrange node would silently return that partial VERBATIM
         /// instead of interpolating). All index arithmetic is over PUBLIC
         /// values (see the module doc comment's const-time note); `Fr.inv`
-        /// is constant-time regardless.
+        /// is constant-time regardless. Bound `partials.len` before the call
+        /// when a peer chooses it: the work is quadratic in it.
         pub fn combineSignatures(partials: []const Layer.PartialSignature, t: u32) ThresholdError!Suite.Signature {
             if (t == 0 or partials.len < t) return error.InsufficientShares;
             for (partials, 0..) |a, i| {

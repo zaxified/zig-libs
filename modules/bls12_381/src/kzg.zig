@@ -492,7 +492,10 @@ pub fn loadTrustedSetup(allocator: std.mem.Allocator) KzgError!TrustedSetup {
 
     var fresh = try parseAndValidateEmbeddedSetup();
     const gpa = std.heap.page_allocator; // global-alloc-ok: publishes into validated_setup_cache, the same process-wide cache
-    const boxed = gpa.create(TrustedSetup) catch return error.OutOfMemory;
+    const boxed = gpa.create(TrustedSetup) catch {
+        fresh.deinit(gpa);
+        return error.OutOfMemory;
+    };
     boxed.* = fresh;
     if (validated_setup_cache.cmpxchgStrong(null, boxed, .acq_rel, .acquire)) |raced| {
         // Another thread published first — ours was redundant work.
