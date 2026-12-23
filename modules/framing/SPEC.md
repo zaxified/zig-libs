@@ -6,7 +6,7 @@
 
 **Scope:** parity — tokio-util `LengthDelimitedCodec` 0.7.19 (surveyed 2026-11-02; every builder option closed or rejected, see Compared with)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-23 (105/113, 8 eq) · src 11ead27a973dae37
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (105/113, 8 eq) · src d348c40940eb1433
 
 **Hardening:** fuzz 2026-11-03 (driver `FRAMING_FUZZ`: a PRNG-drawn config (width, endian, offset 0-20, adjustment incl. the i32 extremes, max_frame 0-400, skip) and stream (written frames, truncated, bit-flipped or random); `Decoder` fed in pieces, `readFrame` and `readFrameAlloc` compared with a literal in-tree model of the format, and what the writer emits read back by the model as the payloads written; 400 000 seeds green in ReleaseFast, 300 000 in Debug; the model is written by the same author as `decodeHead`, so it shares misreadings of the format, which the tokio differential below is there to catch; the whole-module mutation run of 2026-12-15 covers this code) + 2026-10-04 (2000-stream deterministic driver) · ct n/a — length-prefix framing (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: readFrameAlloc no longer allocates the announced length up front, EnvelopeCodec strings no longer alias the frame buffer (alloc_always); delta audit 9/10 + 1 eq)
 
@@ -162,3 +162,5 @@ None open.
 - **Oracle n/a** — class C/D carries no anchor debt, so there is no oracle grade to give.
 
 **What the tests actually contain.** own length-prefix + JSON envelope wire shape invented here, no external spec for the default; the configurable form (offset, adjustment, skip, widths 1-8) is additionally differenced against tokio-util 0.7.19 (`tools/diff.zig`, not a live CI oracle: the Rust side is built by hand) and golden frames derived from it; the fuzz harness compares against a literal in-tree model
+
+**Source re-pin 2026-12-23 (no run, `11ead27a973dae37` → `d348c40940eb1433`):** a doc comment and one more test case; no code of the module changed.
