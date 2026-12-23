@@ -32,7 +32,6 @@ pub const HeaderList = struct {
     }
 };
 
-/// The connection error codes of RFC 9204 6.
 /// The two QPACK settings (RFC 9204 5), as a decoder advertises them and an
 /// encoder is given them.
 pub const Settings = struct {
@@ -42,6 +41,7 @@ pub const Settings = struct {
     max_blocked_streams: u64 = 0,
 };
 
+/// The connection error codes of RFC 9204 6.
 pub const ErrorCode = enum(u16) {
     decompression_failed = 0x200,
     encoder_stream_error = 0x201,

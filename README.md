@@ -410,7 +410,7 @@ Every one of the 308 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`matrix-client`](modules/matrix-client/README.md) | 3 (S,P) | Matrix client-server API: requests, login (password, OAuth 2.0) and token renewal, /sync parsing, room state with display names; a driver over http. | any | http, matrix-json, oauthdevice, wipealloc |
 | [`metrics`](modules/metrics/README.md) | 1 | Prometheus registry (counter/gauge/histogram) + `/metrics` + request middleware with a per-request hook (access logging: `accesslog`) | posix | router, http, procnet, clock |
 | [`openapi`](modules/openapi/README.md) | 1 | OpenAPI 3.1 spec generated from the route table + `/openapi.json` | any | router, http, jsontext |
-| [`qpack`](modules/qpack/README.md) | 3 (S,A,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
+| [`qpack`](modules/qpack/README.md) | 3 (S,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
 | [`ratelimit`](modules/ratelimit/README.md) | 1 | Token-bucket per-client rate limit → 429 + Retry-After; per-user connection-rate limit for `on_connect` | any | router, http, netaddr, clock |
 | [`rbac`](modules/rbac/README.md) | 3 (S,P) | Authorization decision engine — NIST RBAC (hierarchical + static SoD) and a depth-bounded ABAC condition-tree evaluator with structural default-deny | any | — |
 | [`requestid`](modules/requestid/README.md) | 1 | Request/correlation-ID middleware — adopts incoming `X-Request-Id` or generates one, echoes on response, exposed via `current()` | any | router, http, clock |
@@ -760,7 +760,7 @@ Every one of the 308 modules above claims `.linux64` (Linux, amd64 or arm64) —
 |---|:-:|---|---|---|
 | [`decimal`](modules/decimal/README.md) *(storage)* | 2 (S,E,P) | Exact i128 fixed-point decimal for money math with IEEE/GDA rounding modes and rescale — float-free arithmetic, f64 only at an explicit fromFloat/toFloat boundary. | any | — |
 | [`http`](modules/http/README.md) *(web)* | 1 | HTTP/1.1 client **and** server, hardened for direct exposure (slowloris caps, gzip, multipart, Range, negotiation); also speaks HTTP/2 (h2c/h2 client+server). Not `std.http`. | any | netaddr, datefmt, tlsclient, crc32, b64ct, proxyproto, tlsserver, deadline |
-| [`qpack`](modules/qpack/README.md) *(web)* | 3 (S,A,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
+| [`qpack`](modules/qpack/README.md) *(web)* | 3 (S,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
 
 ### Host / OS / agent — process, sandboxing, IPC, and the agent-side glue
 
