@@ -594,3 +594,54 @@ test "StringArrayMap keeps insertion order under a key of its own" {
     try given.put(gpa, "a", {});
     try testing.expectEqualSlices(u8, &@as([16]u8, @splat(7)), &given.key.bytes);
 }
+
+test "keys: drawn ones differ, the address input and the stream agree with the one-shot" {
+    const a: Key = .random(testing.io);
+    const b: Key = .random(testing.io);
+    try testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
+    const c: Key = .fromAddress(0x1234);
+    try testing.expectEqual(@as(u64, 0x1234), std.mem.readInt(u64, c.bytes[8..16], .little));
+    try testing.expect(std.mem.readInt(u64, c.bytes[0..8], .little) != 0);
+    var h = a.hasher();
+    h.update("abc");
+    try testing.expectEqual(a.hash("abc"), h.finalInt());
+    try testing.expect(a.hash("abc") != b.hash("abc"));
+}
+
+test "contexts: hashes follow key and octets, eql compares them" {
+    const k: Key = .{ .bytes = @splat(3) };
+    const other: Key = .{ .bytes = @splat(4) };
+    const s: StringContext = .{ .key = k };
+    try testing.expectEqual(k.hash("ab"), s.hash("ab"));
+    try testing.expect(s.eql("ab", "ab") and !s.eql("ab", "ac"));
+    const sa: StringArrayContext = .{ .key = k };
+    try testing.expectEqual(@as(u32, @truncate(k.hash("ab"))), sa.hash("ab"));
+    try testing.expect(sa.eql("ab", "ab", 0) and !sa.eql("ab", "ac", 0));
+    const au: AutoContext(u64) = .{ .key = k };
+    try testing.expect(au.hash(1) != au.hash(2));
+    try testing.expect(au.hash(1) != (AutoContext(u64){ .key = other }).hash(1));
+    try testing.expect(au.eql(1, 1) and !au.eql(1, 2));
+    const ar: AutoArrayContext(u64) = .{ .key = k };
+    try testing.expect(ar.hash(1) != ar.hash(2));
+    try testing.expect(ar.hash(1) != (AutoArrayContext(u64){ .key = other }).hash(1));
+    try testing.expect(ar.eql(1, 1, 0) and !ar.eql(1, 2, 0));
+}
+
+test "maps draw a key at the first use that inserts, and keep it" {
+    const gpa = testing.allocator;
+    const zero: [16]u8 = @splat(0);
+    inline for (.{ StringMap(u32), StringArrayMap(u32) }) |M| {
+        var m: M = .empty;
+        defer m.deinit(gpa);
+        try testing.expect(!m.keyed);
+        try m.put(gpa, "a", 1);
+        try testing.expect(m.keyed and !std.mem.eql(u8, &zero, &m.key.bytes));
+        const first = m.key.bytes;
+        try m.ensureUnusedCapacity(gpa, 1);
+        try testing.expectEqualSlices(u8, &first, &m.key.bytes);
+        var given: M = .initKey(.{ .bytes = @splat(9) });
+        defer given.deinit(gpa);
+        try given.put(gpa, "a", 1);
+        try testing.expectEqualSlices(u8, &@as([16]u8, @splat(9)), &given.key.bytes);
+    }
+}
