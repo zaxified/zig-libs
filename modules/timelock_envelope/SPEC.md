@@ -335,18 +335,16 @@ Run `scripts/modtest timelock_envelope`.
   burn starts within 1 KiB of its entry (deleting a `burn.run` passed before).
 - **Wire layout:** `security_test.zig` recomputes the version-1 header, both lock regions, tag and content from `tlock.encrypt`, `Kem.encaps`, `deriveKeys` and the AEAD, and checks `parse`'s views; `stream_test.zig` does the same for the version-2 header and locks.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
-
-## Backlog / deferred
-
 - **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 22 mutants, 21 killed, 1 equivalent on 64-bit targets,
   0 open. Equivalent: `overhead +% pt_len` for `overhead +| pt_len` in `parse`; a 32-bit length plus a constant fits a
   64-bit `usize`. On a 32-bit target it would not be equivalent: a `pt_len` just below 2^32 wraps the sum below
   `overhead`, a buffer of that length passes the comparison, and the fixed fields are then sliced past its end. No
   32-bit target is in `meta.targets`. Two survived the first run and got a test: `MultiRandomness.wipe` and `isUsed` for
   `tlock_sigma`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a beacon public key at infinity is accepted** — the time lock then opens with
-  any signature; the recipient's lock still holds. Comes from `tlock.encrypt` (its Backlog has the fix); no chain
-  publishes such a key.
+
+## Backlog / deferred
+
+Nothing open.
 
 ## Anchoring
 

@@ -202,6 +202,9 @@ fn gtToDrandRepr(gt: Fp12) Fp12 {
 pub const EncryptError = error{
     /// `sigma` is all zero: it was consumed by an earlier call, or never drawn.
     UsedRandomness,
+    /// The beacon public key is the point at infinity, which no chain publishes: a
+    /// message encrypted to it opens with any signature.
+    InvalidPublicKey,
 };
 
 pub const DecryptError = error{
@@ -250,8 +253,10 @@ pub const DecryptError = error{
 /// One `sigma` serves one message: `W = M XOR H4(sigma)`, so two messages
 /// under one `sigma` give away their difference, before the round is
 /// published. The call zeroes `sigma`, and an all-zero one (which is what a
-/// used one is; no draw gives it) is `error.UsedRandomness`.
+/// used one is; no draw gives it) is `error.UsedRandomness`. `p_pub` at
+/// infinity is `error.InvalidPublicKey` and leaves `sigma` untouched.
 pub fn encrypt(p_pub: g2.Affine, round: u64, message: *const [block_bytes]u8, sigma: *[block_bytes]u8) EncryptError!Ciphertext {
+    if (p_pub.infinity) return error.InvalidPublicKey;
     if (ciphersuite.allZero(sigma)) return error.UsedRandomness;
     defer std.crypto.secureZero(u8, sigma);
     return burn.run(burn.crypt_burn, Ciphertext, encryptBody, .{ p_pub, round, message, sigma });
@@ -408,6 +413,7 @@ pub const CiphertextSigG2 = struct {
 /// `encrypt`'s. Randomness (`sigma` is consumed), secrecy and the dead-stack
 /// burn: as `encrypt`.
 pub fn encryptSigG2(p_pub: g1.Affine, round: u64, message: *const [block_bytes]u8, sigma: *[block_bytes]u8) EncryptError!CiphertextSigG2 {
+    if (p_pub.infinity) return error.InvalidPublicKey;
     if (ciphersuite.allZero(sigma)) return error.UsedRandomness;
     defer std.crypto.secureZero(u8, sigma);
     return burn.run(burn.crypt_burn, CiphertextSigG2, encryptSigG2Body, .{ p_pub, round, message, sigma });

@@ -98,6 +98,8 @@ test "sweep: sealMulti takes one coin set per recipient, consumes the randomness
     var rnd = fixedMultiRandomness(coins[0..2]);
     try testing.expectError(error.OutOfMemory, Env.sealMultiWithRandomness(testing.failing_allocator, plaintext, &eks, pub_key, sec.seal_round, &rnd, .{}));
     try testing.expect(!rnd.isUsed());
+    try testing.expectError(error.InvalidPublicKey, Env.sealMultiWithRandomness(testing.failing_allocator, plaintext, &eks, .identity, sec.seal_round, &rnd, .{}));
+    try testing.expect(!rnd.isUsed());
     gpa.free(try Env.sealMultiWithRandomness(gpa, plaintext, &eks, pub_key, sec.seal_round, &rnd, .{}));
     for ([_][]const u8{ &rnd.s_time, &rnd.tlock_sigma, &rnd.file_key, &coins[0], &coins[1] }) |s| try testing.expect(std.mem.allEqual(u8, s, 0));
     try testing.expectError(error.UsedRandomness, Env.sealMultiWithRandomness(testing.failing_allocator, "another", &eks, pub_key, sec.seal_round, &rnd, .{}));

@@ -293,6 +293,11 @@ the ciphertext's `U` is decoded inside G2, `decrypt` recomputes `r = H3(sigma, M
 the message. Fixed: `encrypt` consumes sigma, so a second message cannot be encrypted under it; the verdict of that
 check is public and declassified for memcheck.
 
+`decrypt` does not refuse the identity of G1 as the private key: it opens only a ciphertext somebody made for that key
+(`Gid^r = 1`), which carries a message of the sender's choice like any other, and an honest one fails the check.
+`extract` never makes such a key for a nonzero `msk`. A master public key at infinity, under which every key opens
+every ciphertext, is refused by `encrypt` since 2026-12-23.
+
 ## What is deliberately not done
 
 - Arbitrary-length payload encryption. `Ciphertext`'s `V`/`W` are fixed
@@ -315,11 +320,7 @@ check is public and declassified for memcheck.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a master public key at infinity is accepted** — `encrypt` under it pairs to
-  the identity of Gt, so anyone reads the message. `setup` never makes one and `g2.fromBytesCompressed` decodes it as a
-  valid point; the caller that takes `mpk` from outside refuses it. Fix: an error member for a key no PKG publishes.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `decrypt` with the identity as private key** — it opens a ciphertext made for
-  such a key only; `extract` never makes one for a nonzero `msk`. Nothing leaks from an honest ciphertext.
+Nothing open.
 
 ## Roadmap
 

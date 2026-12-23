@@ -361,13 +361,7 @@ The remaining `unreachable`s follow lengths the module computed itself.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a beacon public key at infinity is accepted** — an encryption to it opens
-  with any signature. No chain publishes one, and `drand.parseInfo` refuses it; a caller that decodes a key itself does
-  not get the refusal here. Fix: an error member of `EncryptError`, one comparison per call.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `age.ArmorWriter.finish` called twice** writes a second END line, which
-  `dearmor` refuses. Fix: a finished flag and `error.WriteFailed`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): reading an `age.ArmorReader` again after `ReadFailed`** continues behind the
-  bad line. The payload's own tags still refuse the file. Fix: keep `err` and answer it again.
+Nothing open.
 
 ## Anchoring
 

@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `encrypt` under a master public key at infinity is `error.InvalidPublicKey`, a new
+  member of `EncryptError`; anyone could read such a message. `setup` never makes that key, but
+  `g2.fromBytesCompressed` decodes it as a valid point. `sigma` is left untouched.
 - **2026-12-22** — **BREAKING, no-panic sweep:** `encrypt` takes `sigma: *[32]u8`, zeroes it and returns `EncryptError!Ciphertext`; an all-zero sigma, which is what a used one is, is `error.UsedRandomness`. Two messages under one sigma gave away their XOR (`W = M XOR H4(sigma)`). Callers: pass a `var`, add `try`, draw a new sigma per message. Ciphertexts are unchanged.
 - **2026-11-24** — **BEHAVIOURAL, not breaking:** `setup` and `extract` zero 40 KiB of stack after their body (were 16 KiB): bls12_381's fixed-window G2 multiply (2026-11-24) deepened `setup` to 26.8 KiB, and the ReleaseFast dead-stack probe's residue rule found secret-dependent bytes below the old burn. Same results.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.

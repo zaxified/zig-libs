@@ -25,6 +25,7 @@ pub const ArmorWriter = struct {
     pending: [per_line]u8 = undefined,
     pending_len: usize = 0,
     started: bool = false,
+    finished: bool = false,
     writer: Writer,
 
     /// `buffer` may be empty (every write then reaches `drain`).
@@ -46,6 +47,7 @@ pub const ArmorWriter = struct {
 
     fn feed(self: *ArmorWriter, bytes: []const u8) Writer.Error!void {
         if (bytes.len == 0) return;
+        if (self.finished) return error.WriteFailed;
         try self.begin();
         var rest = bytes;
         while (rest.len != 0) {
@@ -73,20 +75,23 @@ pub const ArmorWriter = struct {
         return n + splat * data[data.len - 1].len;
     }
 
-    /// Write the buffered bytes, the last (short) line and the END line.
+    /// Write the buffered bytes, the last (short) line and the END line. The
+    /// file ends here: a second call and later writes are `error.WriteFailed`.
     pub fn finish(self: *ArmorWriter) Writer.Error!void {
+        if (self.finished) return error.WriteFailed;
         try self.writer.flush();
         try self.begin();
         if (self.pending_len != 0) try self.line(self.pending[0..self.pending_len]);
         self.pending_len = 0;
         try self.out.writeAll(age.armor_end ++ "\n");
+        self.finished = true;
     }
 };
 
 /// A `std.Io.Reader` (`.reader`) of the binary bytes of the armored stream
 /// `in`. A malformed armor ends the stream with `error.ReadFailed` and
-/// `err = error.MalformedArmor`; a failure of `in` is `ReadFailed` with
-/// `err = null` (the cause is `in`'s). `in` needs a buffer of at least 72
+/// `err = error.MalformedArmor`, and every later read answers the same; a
+/// failure of `in` is `ReadFailed` with `err = null` (the cause is `in`'s). `in` needs a buffer of at least 72
 /// bytes (one armor line with CRLF). After the END line the rest of `in` is
 /// read to its end and must be whitespace.
 pub const ArmorReader = struct {
@@ -169,6 +174,7 @@ pub const ArmorReader = struct {
 
     fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const self: *ArmorReader = @alignCast(@fieldParentPtr("reader", r));
+        if (self.err != null) return error.ReadFailed;
         if (self.line_pos == self.line_len) {
             self.fill() catch |e| switch (e) {
                 error.EndOfStream => return error.EndOfStream,
@@ -342,6 +348,31 @@ test "mutation 2026-11-25: ArmorReader accepts a missing final newline and blank
             try testing.expectError(error.MalformedArmor, readAll(gpa, c.text));
         }
     }
+}
+
+test "ArmorWriter is finished once, and ArmorReader stays failed behind a bad line" {
+    const gpa = testing.allocator;
+    var bin: [48]u8 = undefined;
+    pattern(&bin);
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var aw = ArmorWriter.init(&out.writer, &.{});
+    try aw.writer.writeAll(&bin);
+    try aw.finish();
+    const len = out.written().len;
+    try testing.expectError(error.WriteFailed, aw.finish());
+    try testing.expectError(error.WriteFailed, aw.writer.writeAll("x"));
+    try testing.expectEqual(len, out.written().len);
+
+    // A bad line, then a good one and the END line.
+    const good = out.written()[age.armor_begin.len + 1 ..];
+    const text = try std.fmt.allocPrint(gpa, "{s}\n!!!!\n{s}", .{ age.armor_begin, good });
+    defer gpa.free(text);
+    var src: Reader = .fixed(text);
+    var rb: [8]u8 = undefined;
+    var ar = ArmorReader.init(&src, &rb);
+    for (0..3) |_| try testing.expectError(error.ReadFailed, ar.reader.takeByte());
+    try testing.expectEqual(@as(?age.ArmorError, error.MalformedArmor), ar.err);
 }
 
 test "mutation 2026-11-25: ArmorReader reports a line longer than its input buffer as MalformedArmor, and stays at the end after END" {

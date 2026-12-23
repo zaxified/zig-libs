@@ -152,6 +152,8 @@ test "sweep: seal consumes its randomness, and a used value is refused before an
     // Refused for other reasons: untouched.
     try testing.expectError(error.OutOfMemory, Env.seal(testing.failing_allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &rnd));
     try testing.expectEqual(fixedRandomness(), rnd);
+    try testing.expectError(error.InvalidPublicKey, Env.seal(testing.failing_allocator, plaintext, &kp.ek, .identity, seal_round, &rnd));
+    try testing.expectEqual(fixedRandomness(), rnd);
     testing.allocator.free(try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &rnd));
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&rnd), 0));
     try testing.expectError(error.UsedRandomness, Env.seal(testing.failing_allocator, "another", &kp.ek, quicknetPubkey(), seal_round, &rnd));

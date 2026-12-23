@@ -174,6 +174,7 @@ pub fn Multi(comptime Kem: type) type {
             if (recipients.len > limits.max_recipients) return error.TooManyRecipients;
             if (rnd.kem_coins.len != recipients.len) return error.CoinCountMismatch;
             if (plaintext.len > std.math.maxInt(u32)) return error.PlaintextTooLarge;
+            if (p_pub.infinity) return error.InvalidPublicKey;
             if (rnd.isUsed()) return error.UsedRandomness;
             return burn.run(burn.envelope_burn, MultiSealError![]u8, sealBody, .{ allocator, plaintext, recipients, p_pub, round, rnd });
         }

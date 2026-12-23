@@ -106,6 +106,9 @@ pub const SealError = std.mem.Allocator.Error || error{
     /// The randomness was consumed by an earlier seal, or never drawn: one of
     /// its secrets is all zero.
     UsedRandomness,
+    /// The beacon public key is the point at infinity, which no chain
+    /// publishes: the time lock would open with any signature.
+    InvalidPublicKey,
 };
 
 /// Errors `open` can return (besides the allocator's). Every malformed
@@ -330,6 +333,7 @@ pub fn Envelope(comptime Kem: type) type {
             rnd: *SealRandomness,
         ) SealError![]u8 {
             if (plaintext.len > std.math.maxInt(u32)) return error.PlaintextTooLarge;
+            if (p_pub.infinity) return error.InvalidPublicKey;
             if (rnd.isUsed()) return error.UsedRandomness;
             const out = try allocator.alloc(u8, overhead +| plaintext.len);
             errdefer allocator.free(out);
