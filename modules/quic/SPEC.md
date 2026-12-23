@@ -272,7 +272,9 @@ controller instead of window / RTT, and a third arm of `congestion.Controller`. 
 
 **Verification of this part.** `recovery_oracle_test` carries the pseudo-code of RFC 9002 appendices A and B as a
 second, naive implementation and compares after each of 1200 steps of 300 random traces, with the differences above
-written into it; the traces have to reach losses, probes, persistent congestion, marks and discarded spaces a stated
+written into it. Whether a window was in full use it decides for itself, from §7.8 and from what the trace still
+wanted to send: the window must grow when it was full or would have been without pacing, must not when the sender
+had less than half of it and was more than a burst short, and either is right in between. The traces have to reach losses, probes, persistent congestion, marks and discarded spaces a stated
 number of times. `congestion_vectors_test` compares CUBIC with HyStart++ with curves of ngtcp2 on six scripted links
 (limit 1 %, all six agree to the octet or within 0.01 %). `recovery_net_test` is the bottleneck, `recovery_test`
 the rules and attacks, `recovery_parts_test` the tables against naive models, `recovery_check` the invariants after
@@ -285,6 +287,12 @@ were added for them, or the statement was found to have no effect and removed. N
 
 **Source re-pin 2026-12-23 (no run, `1f26234a5c83eae1` → `f0dc5330eea77cf5`):** one `pub` removed inside a private
 type, and two tests that build that type field by field.
+
+**Mutation 2026-12-23, delta of the fixes after the review (163 mutants of every function they changed):** 161
+killed, 2 equivalent, 0 open. Equivalent: the early end of an ACK once no packet of the table is left (cost only);
+visiting the entry of the largest number in the search for losses. One of the killed hangs (a loss time equal to
+now that is never taken). Eight mutants of the first pass only ran out of the 20 s limit on a loaded machine; run
+again with 60 s, one was killed, one is the hang and six had survived, for which tests were added.
 
 ## Simulation rig (test only)
 
@@ -355,14 +363,16 @@ The Initial read is the padding scan, a loop of a few instructions whose speed o
 build happens to place it: 83 ns in an earlier build of the same scan, with three quarters of its micro-ops from
 the decoded cache against one fifth in this one.
 
-Recovery, the same build in a cpuset of its own, three runs within 1 %:
+Recovery, in a cpuset of its own, best of three runs (2026-12-23, after the fixes of the review). The code before
+those fixes, measured in the same session, gave 70, 309, 182 and 665 ns. The receiving lines now also report the
+packet that carries the ACK (`packetSent`), which ends the schedule:
 
 | workload, per packet of 1200 octets | ns |
 |---|--:|
-| receive a packet and write half an ACK | 68 |
-| the same with every 20th number missing, 32 ranges per ACK | 309 |
-| send a packet with 1000 in flight and take in half an ACK, the first line included | 177 |
-| the same with every 20th packet lost, the second line included | 643 |
+| receive a packet and write half an ACK | 74 |
+| the same with every 20th number missing, 32 ranges per ACK | 320 |
+| send a packet with 1000 in flight and take in half an ACK, the first line included | 186 |
+| the same with every 20th packet lost, the second line included | 658 |
 
 No foreign codec was measured, and the recovery of ngtcp2 or quinn-proto cannot be driven without their
 connection, so the card says "not measured".
