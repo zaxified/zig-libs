@@ -218,7 +218,7 @@ inside the burned bodies; a caller's own frames and the heap; registers and the 
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `PreKeyBundle` with `one_time_prekey` set and `one_time_prekey_id == null` makes `initiateUnverified` / `initiate` use the one-time prekey in the four DHs but send `one_time_prekey_id = null` in the message; the peer then derives a different `SK` and `respond` fails with `InitialMessageAuthenticationFailed` (fail closed, no panic). `PreKeyBundle.fromBytes` never builds such a bundle; refuse it with an error when a use for the field pair appears.
+Nothing open.
 
 ## Anchoring
 
