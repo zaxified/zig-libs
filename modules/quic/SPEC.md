@@ -186,8 +186,13 @@ The cube root in CUBIC's K is exact to one unit of 1/1024 s, rounded down.
 
 **Rules chosen where the RFCs leave one, or where the pseudo-code of RFC 9002 is not followed.**
 
-- The window grows only for packets that were under way while it (or the pacer) held something back (§7.8). The
-  caller says so by asking `mayTransmit`, which is why it is to be asked only with something to send.
+- The window grows only for packets that were under way while it was in full use (§7.8). The caller says so by asking
+  `mayTransmit`, which is why it is to be asked only with something to send. A full window counts. A refusal of the
+  pacer counts only when the window is nearly used (in slow start half of it, after it within one burst of the
+  pacer): §7.8 exempts a paced sender only if it would have filled the window, and what the caller still has is not
+  known here. Counting every refusal let the window of a sender of 150 datagrams per round trip grow from 24 KB to
+  39 MB in 300 round trips with 180 KB in flight at most. The same rule, in effect, as Linux's test of whether the
+  window limits the sender.
 - A probe timeout counts from the later of the last ack-eliciting packet and the last probe timeout *of its space*;
   the pseudo-code knows only the first and would fire again at once if the probe could not leave.
 - A client keeps a timer also with nothing but 0-RTT under way; the pseudo-code has none then, and a lost first

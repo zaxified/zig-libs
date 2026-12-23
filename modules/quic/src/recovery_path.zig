@@ -109,7 +109,7 @@ pub const Path = struct {
     in_flight: u64 = 0,
     /// Packets sent up to here belong to the recovery period (RFC 9002 §7.3.2).
     recovery_start: ?Instant = null,
-    /// When the window or the pacer last held a packet back: then the window was in full use.
+    /// When the window, or the pacer with the window nearly used, last held a packet back.
     held_back: ?Instant = null,
     last_sent: Instant = 0,
     max_datagram: u16,
@@ -131,6 +131,20 @@ pub const Path = struct {
 
     pub fn windowFull(p: *const Path) bool {
         return p.in_flight +| p.max_datagram > p.congestion.window();
+    }
+
+    /// The pacer held a packet back. A paced sender is not application limited if it would have
+    /// filled the window (RFC 9002 §7.8), but what it still has is not known here. So the pause
+    /// counts only with the window nearly in use: half of it in slow start, within one burst of the
+    /// pacer after it. Otherwise one refusal per burst lets the window of an application that sends
+    /// in bursts grow without end.
+    pub fn pacerHeldBack(p: *Path, now: Instant) void {
+        const window = p.congestion.window();
+        const nearly = if (p.congestion.inSlowStart())
+            p.in_flight *| 2 >= window
+        else
+            p.in_flight +| p.pacer.burst() >= window;
+        if (nearly) p.held_back = now;
     }
 
     pub fn inRecovery(p: *const Path, sent: Instant) bool {

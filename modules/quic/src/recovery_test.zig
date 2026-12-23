@@ -7,6 +7,7 @@ const std = @import("std");
 const testing = std.testing;
 const recovery = @import("recovery.zig");
 const check = @import("recovery_check.zig");
+const congestion = @import("congestion.zig");
 const frame = @import("frame.zig");
 const Subject = check.Subject;
 const ms = check.ms;
@@ -771,8 +772,9 @@ test "probe timeouts of two spaces that are both overdue come in one call, each 
 
 // ── Attacks (rows 3 to 5 of the design's table), each with its bound and without ──
 
-/// What a peer gets that acknowledges faster than anything can arrive: 50 ms and 10 Mbit/s, about 50
-/// packets, against a sender with endless data. Returns the window after a second.
+/// What a peer gets that acknowledges more than can have arrived: 50 ms and 10 Mbit/s, about 50
+/// packets a round trip, against a sender with endless data. Once a round trip it claims all that has
+/// left. Returns the window after a second.
 fn optimistic(comptime bounds: recovery.Bounds, never_sent: bool, sent: *usize) !u64 {
     const R = recovery.RecoveryWith(check.Record, bounds);
     var r: R = .init(.{ .side = .server, .seed = @splat(5) });
@@ -780,12 +782,15 @@ fn optimistic(comptime bounds: recovery.Bounds, never_sent: bool, sent: *usize) 
     var l: check.Ledger = .{ .gpa = testing.allocator };
     defer l.deinit();
     r.handshakeConfirmed(0);
+    // The handshake has measured the path; a lie about numbers far ahead gives no sample.
+    r.path().rtt.update(0, 50 * ms, 0);
     var now: u64 = 0;
     while (now < 1000 * ms) : (now += 1 * ms) {
         _ = try r.handleTimeout(now, &l);
         while (sent.* < 200_000 and r.mayTransmit(now) == .octets) : (sent.* += 1) {
             try r.packetSent(testing.allocator, now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try l.add() });
         }
+        if (now % (50 * ms) != 49 * ms) continue;
         const next: u62 = @intCast(r.spaces[2].next);
         // Row 4 names numbers far ahead; row 5 guesses what must have left by now.
         const largest = if (never_sent) next + 1_000_000 else next -| 5;
@@ -1101,4 +1106,33 @@ test "ECN: once failed always failed, and capable only by packets that were mark
     // Number 10 carried no mark; that the peer counts none is right and proves nothing.
     _ = try u.ack(.application, &.{.{ .smallest = 10, .largest = 10 }}, marked(0, 0, 0));
     try testing.expectEqual(.unknown, u.r.path().ecn.state);
+}
+
+test "a sender of bursts keeps a window near what it uses (RFC 9002 7.8)" {
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = algorithm });
+        defer s.deinit();
+        s.r.spaces[2].skips = null;
+        s.r.paths[0].ecn.state = .failed;
+        s.r.handshakeConfirmed(s.now);
+        // 150 datagrams every 100 ms and then nothing, 300 times.
+        var peak: u64 = 0;
+        for (0..300) |_| {
+            const start = s.now;
+            const first = s.r.spaces[2].next;
+            var sent: usize = 0;
+            while (sent < 150) switch (s.r.mayTransmit(s.now)) {
+                .octets => {
+                    _ = try s.send(.application, .{});
+                    sent += 1;
+                },
+                .paced => |t| s.now = t,
+                .congested => break,
+            };
+            peak = @max(peak, s.r.path().in_flight);
+            s.now = @max(s.now, start + 100 * ms);
+            _ = try s.ackOne(.application, @intCast(first), @intCast(s.r.spaces[2].next - 1));
+        }
+        try testing.expect(s.r.path().congestion.window() <= 4 * peak);
+    }
 }

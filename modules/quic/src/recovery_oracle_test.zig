@@ -57,8 +57,12 @@ const Rfc = struct {
     congestion_window: f64 = kInitialWindow,
     congestion_recovery_start_time: u64 = 0,
     ssthresh: f64 = std.math.inf(f64),
-    /// When the window last kept a packet back; see IsAppOrFlowControlLimited.
-    last_blocked: u64 = 0,
+    /// The last time the window had to count as in full use, and the last time it was allowed to;
+    /// see IsAppOrFlowControlLimited.
+    must_full: u64 = 0,
+    may_full: u64 = 0,
+    /// Octets of the ACK in hand that may grow the window or not.
+    grey: u64 = 0,
     /// What SendOne… asks for.
     probe: ?struct { space: usize, one: bool } = null,
     lost_log: std.ArrayList(u64) = .empty,
@@ -311,9 +315,24 @@ const Rfc = struct {
         return sent_time <= o.congestion_recovery_start_time;
     }
 
-    /// The RFC leaves the test open. Ours: the window was not full since the packet was sent.
+    /// The RFC leaves the test open and says (§7.8): a sender is not limited by the application
+    /// when the window is full, or when it "would have fully utilized the congestion window without
+    /// pacing delay". The trace knows what it still wanted to send, `wanted`; pacing holds back
+    /// no more than one burst, and a burst is at most the initial window (§7.7).
+    ///
+    /// The implementation cannot know `wanted`. It may also count a window that is nearly used: by
+    /// half, or up to one burst. Between the two either answer is right.
+    fn Refused(o: *Rfc, wanted: u64) void {
+        const window: u64 = @intFromFloat(o.congestion_window);
+        const would = o.bytes_in_flight + @min(wanted, kInitialWindow);
+        const half = 2 * o.bytes_in_flight >= window;
+        const full = o.bytes_in_flight + max_datagram_size > window;
+        if (full or (half and would >= window)) o.must_full = o.now;
+        if (full or half or would >= window or o.bytes_in_flight + kInitialWindow >= window) o.may_full = o.now;
+    }
+
     fn IsAppOrFlowControlLimited(o: *const Rfc, sent_time: u64) bool {
-        return o.last_blocked < sent_time;
+        return o.must_full < sent_time;
     }
 
     fn OnPacketsAcked(o: *Rfc, acked_packets: []const SentPacket) void {
@@ -323,8 +342,11 @@ const Rfc = struct {
     fn OnPacketAcked(o: *Rfc, acked_packet: SentPacket) void {
         if (!acked_packet.in_flight) return;
         o.bytes_in_flight -= acked_packet.sent_bytes;
-        if (o.IsAppOrFlowControlLimited(acked_packet.time_sent)) return;
         if (o.InCongestionRecovery(acked_packet.time_sent)) return;
+        if (o.IsAppOrFlowControlLimited(acked_packet.time_sent)) {
+            if (o.may_full >= acked_packet.time_sent) o.grey += acked_packet.sent_bytes;
+            return;
+        }
         const sent_bytes: f64 = @floatFromInt(acked_packet.sent_bytes);
         if (o.congestion_window < o.ssthresh) {
             o.congestion_window += sent_bytes;
@@ -390,6 +412,10 @@ const Coverage = struct {
     marks: usize = 0,
     late_acks: usize = 0,
     discarded: usize = 0,
+    /// ACKs after which either window was right.
+    grey: usize = 0,
+    /// Refusals of the pacer.
+    paced: usize = 0,
     loss_timers: usize = 0,
     avoidance: usize = 0,
 };
@@ -447,15 +473,17 @@ const Trace = struct {
         const ecn = t.s.r.ecnToSend();
         const pn = try t.s.send(@fromBackingInt(@intCast(space)), .{ .size = size, .eliciting = ack_eliciting, .in_flight = in_flight });
         try t.o.OnPacketSent(pn, space, ack_eliciting, in_flight, size);
-        if (in_flight and t.s.r.path().windowFull()) t.o.last_blocked = t.s.now;
+        if (in_flight and t.s.r.path().windowFull()) t.o.Refused(0);
         try t.wire[space].append(t.s.gpa, pn);
         if (ecn == .ect0) t.marked[space].set(@intCast(pn));
     }
 
     fn sendWhatIsAllowed(t: *Trace, space: usize, n: usize) !void {
-        for (0..n) |_| {
-            if (t.s.r.mayTransmit(t.s.now) != .octets) {
-                t.o.last_blocked = t.s.now;
+        for (0..n) |i| {
+            const permit = t.s.r.mayTransmit(t.s.now);
+            if (permit != .octets) {
+                t.cov.paced += @intFromBool(permit == .paced);
+                t.o.Refused((n - i) * max_datagram_size);
                 return;
             }
             try t.send(space, !t.chance(4), true);
@@ -579,9 +607,18 @@ const Trace = struct {
         // Ours stops slow start at the threshold, the text up to a datagram beyond it, and it
         // divides without a remainder: one datagram and half a percent.
         const window: f64 = @floatFromInt(p.congestion.window());
-        if (@abs(window - o.congestion_window) > 1200 + o.congestion_window / 200) {
+        const slack = 1200 + o.congestion_window / 200;
+        const grey: f64 = @floatFromInt(o.grey);
+        const grew = window > o.congestion_window + grey + slack;
+        const held = window < o.congestion_window - slack;
+        if (grew or held) {
             std.debug.print("window {d}, the RFC {d}; threshold {d}, the RFC {d}\n", .{ window, o.congestion_window, p.congestion.threshold(), o.ssthresh });
-            return error.WindowDiffers;
+            return if (grew) error.GrewThoughItMustNot else error.DidNotGrowThoughItMust;
+        }
+        if (o.grey != 0) {
+            t.cov.grey += 1;
+            o.congestion_window = window;
+            o.grey = 0;
         }
         t.cov.avoidance += @intFromBool(!p.congestion.inSlowStart());
     }

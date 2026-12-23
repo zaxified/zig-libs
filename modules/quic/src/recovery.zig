@@ -210,8 +210,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         };
 
         /// May a datagram with something in flight leave? Ask only with something to send: a refusal
-        /// is how the controller learns that the window is in full use. Packets with nothing but an
-        /// ACK, and probes, need no permit.
+        /// is how the controller learns that the window is in full use (a refusal of the pacer
+        /// counts only with the window nearly used). Packets with nothing but an ACK, and probes,
+        /// need no permit.
         pub fn mayTransmit(r: *Self, now: Instant) Permit {
             const p = r.path();
             r.pacer_wake = null;
@@ -222,7 +223,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             switch (p.pacer.check(now, p.max_datagram)) {
                 .octets => |n| return .{ .octets = @min(n, p.congestion.window() - p.in_flight) },
                 .wait_until => |t| {
-                    p.held_back = now;
+                    p.pacerHeldBack(now);
                     r.pacer_wake = t;
                     return .{ .paced = t };
                 },

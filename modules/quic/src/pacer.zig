@@ -72,6 +72,11 @@ pub const Pacer = struct {
         return .{ .wait_until = now +| wait };
     }
 
+    /// What may leave at once when the bucket is full.
+    pub fn burst(p: *const Pacer) u64 {
+        return p.capacity >> token_bits;
+    }
+
     /// `octets` left. What may leave regardless of the pacer (a probe) empties the bucket at most.
     pub fn spend(p: *Pacer, now: Instant, octets: u64) void {
         p.fill(now);

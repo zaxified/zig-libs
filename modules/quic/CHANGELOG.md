@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `quic.recovery`: a refusal of the pacer marks the window as in full
+  use only when the window is nearly used. Fix: a sender of bursts grew its window without bound.
+
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the constructor of recovery's skipped numbers is no
   longer `pub`; the type around it never was, so nothing outside could name it.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `quic.recovery` before its first release: statements
