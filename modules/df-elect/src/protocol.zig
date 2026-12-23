@@ -2641,5 +2641,10 @@ test "a Hello period of 0 is refused, and a node count whose table size overflow
     cfg.hello_period = 0;
     try std.testing.expectError(error.InvalidConfig, DfElect.init(gpa, NODE_N, cfg));
     try std.testing.expectError(error.InvalidConfig, DfElect.initUnchecked(gpa, NODE_N, cfg, false));
-    try std.testing.expectError(error.OutOfMemory, BrokenAlwaysDf.init(gpa, std.math.maxInt(usize) / 2, DEFAULT_CFG));
+    // Refused before anything is allocated.
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    // The smallest count whose square overflows: every other table would fit.
+    const too_many = @as(usize, 1) << (@bitSizeOf(usize) / 2);
+    try std.testing.expectError(error.OutOfMemory, BrokenAlwaysDf.init(failing.allocator(), too_many, DEFAULT_CFG));
+    try std.testing.expect(!failing.has_induced_failure);
 }
