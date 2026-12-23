@@ -1358,6 +1358,7 @@ pub fn minOutputLen(cfg: *const Config, ck: *const CertifiedKey) usize {
         request = 4 + 1 + 2 + 6 + 2 * ca.schemes.len + 6;
         for (ca.authorities) |dn| request += 2 + dn.len;
     }
+    if (cfg.quic) |q| request += 4 + q.transport_parameters.len; // in the EncryptedExtensions
     // A client's `record_size_limit` may bring records down to 63 octets.
     const frag: usize = @min(fragmentLen(cfg), min_record_size_limit - 1);
     var tickets: usize = 0;
@@ -6433,6 +6434,22 @@ test "QUIC: what RFC 9001 requires of a ClientHello, levels, and the record-laye
     const tls_cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
     s = .init(&tls_cfg, &joiner, &out);
     try testing.expectError(error.WrongTransport, s.quicFeed(.initial, "x"));
+}
+
+test "minOutputLen counts the configured QUIC transport parameters" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const long: [9000]u8 = @splat(0x5a);
+    const quic: Quic = .{ .transport_parameters = &long };
+    const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .alpn_protocols = &.{"h3"}, .quic = &quic };
+    const rec = try buildRecord(testing.allocator, .{ .alpn = &.{"h3"}, .quic_tp = "client" });
+    defer testing.allocator.free(rec);
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    const out = try testing.allocator.alloc(u8, minOutputLen(&cfg, testKey()));
+    defer testing.allocator.free(out);
+    var s: Server = .init(&cfg, &joiner, out);
+    _ = try s.quicFeed(.initial, rec[5..]);
+    s.discardOutput(s.quicOutput().?.data.len);
+    try testing.expect(std.mem.indexOf(u8, s.quicOutput().?.data, &([_]u8{ 0, 57, 9000 >> 8, 9000 & 0xff } ++ long)) != null);
 }
 
 test "RFC 7250: certificate types as rustls negotiates them; refusals are handshake_failure" {
