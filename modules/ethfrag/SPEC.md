@@ -225,8 +225,7 @@ a distinct weakness introduced by this module).
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Reassembler.expireOlderThan` (`src/root.zig:526`) swallows an allocation failure of its scratch list (`catch break`): fewer datagrams are reclaimed this round, so `insert` can answer `TableFull` or `BudgetExceeded` where memory pressure was the cause. No panic, no leak, documented in the code; an `OutOfMemory`-reporting variant would need a changed signature.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `ReassemblerConfig.max_total_bytes` defaults to `null` (`src/root.zig:269`): without it the memory held for a peer is `max_inflight` x up to 64 KiB, chosen by the caller. Bounded, not unbounded; a smaller default (or a documented sizing rule next to `max_inflight`) would remove the footgun.
+Nothing is open.
 
 ## Anchoring
 

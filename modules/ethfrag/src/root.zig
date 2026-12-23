@@ -231,6 +231,8 @@ pub const ReassemblerConfig = struct {
     /// Maximum number of concurrently tracked in-flight datagrams
     /// (distinct `frag_id`s). Bounds the incomplete-reassembly memory-
     /// exhaustion class. Must be at least 1.
+    /// With `max_total_bytes` left null, a peer can make the table hold
+    /// `max_inflight` times `max_frame_len` bytes: size the two together.
     max_inflight: usize,
     /// Per-datagram reassembly buffer size cap in bytes. Must be at least 1
     /// and at most `max_frame_len`; defaults to `max_frame_len`.
@@ -507,28 +509,34 @@ pub const Reassembler = struct {
     /// e.g. from a periodic caller-side tick; also called internally from
     /// `insert` when the table is full and room is needed.
     pub fn expireOlderThan(self: *Reassembler, now_ns: u64) usize {
-        var doomed: std.ArrayListUnmanaged(u16) = .empty;
-        defer doomed.deinit(self.allocator);
-
+        // Allocates nothing, so the reclaim is complete also when memory has
+        // run out: the map may not be modified under its iterator, so victims
+        // are gathered a batch at a time and the walk starts over while a
+        // batch comes back full.
         const lifetime_cap = lifetimeCap(self.config);
-        var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            const idle_expired = now_ns -| kv.value_ptr.last_seen_ns > self.config.timeout_ns;
-            // Audit F2: an entry that a steady trickle of fresh fragments
-            // keeps continuously "not idle" is otherwise never reclaimed —
-            // this is the absolute half of the check, measured from
-            // `created_ns` rather than `last_seen_ns`.
-            const lifetime_expired = now_ns -| kv.value_ptr.created_ns > lifetime_cap;
-            if (idle_expired or lifetime_expired) {
-                // Best-effort: on OOM here we simply expire fewer entries
-                // this round (no leak, no corruption — just deferred to the
-                // next call).
-                doomed.append(self.allocator, kv.key_ptr.*) catch break;
+        var batch: [64]u16 = undefined;
+        var expired: usize = 0;
+        while (true) {
+            var n: usize = 0;
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                const idle_expired = now_ns -| kv.value_ptr.last_seen_ns > self.config.timeout_ns;
+                // Audit F2: an entry that a steady trickle of fresh fragments
+                // keeps continuously "not idle" is otherwise never reclaimed —
+                // this is the absolute half of the check, measured from
+                // `created_ns` rather than `last_seen_ns`.
+                const lifetime_expired = now_ns -| kv.value_ptr.created_ns > lifetime_cap;
+                if (!idle_expired and !lifetime_expired) continue;
+                batch[n] = kv.key_ptr.*;
+                n += 1;
+                if (n == batch.len) break;
             }
+            for (batch[0..n]) |id| self.dropEntry(id);
+            expired += n;
+            if (n < batch.len) break;
         }
-        for (doomed.items) |id| self.dropEntry(id);
-        self.tally.expired +|= doomed.items.len;
-        return doomed.items.len;
+        self.tally.expired +|= expired;
+        return expired;
     }
 
     /// Feeds one wire fragment (`header_len` header bytes + payload, as
@@ -2204,4 +2212,21 @@ test "mutation: buffer growth doubles, is capped at max_frame_len, and is trimme
         try testing.expectEqual(InsertResult.incomplete, try r.insert(testWire(&buf, 1, 0, 100, true), 0));
         try testing.expectError(error.BudgetExceeded, r.insert(testWire(&buf, 1, 100, 60, true), 0));
     }
+}
+
+test "expireOlderThan reclaims every expired datagram, over several batches, without allocating" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var r = try Reassembler.init(failing.allocator(), .{ .max_inflight = 200, .timeout_ns = 100 });
+    defer r.deinit();
+    var frag: [header_len + 5]u8 = undefined;
+    @memset(frag[header_len..], 'A');
+    var id: u16 = 0;
+    while (id < 150) : (id += 1) {
+        (Header{ .frag_id = id, .offset = 0, .length = 5, .more = true }).encode(frag[0..header_len]);
+        try testing.expectEqual(InsertResult.incomplete, try r.insert(&frag, if (id < 140) 0 else 1000));
+    }
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectEqual(@as(usize, 140), r.expireOlderThan(1000));
+    try testing.expectEqual(@as(usize, 10), r.inflightCount());
 }
