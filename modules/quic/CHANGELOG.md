@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `quic.recovery.Recovery.probeTimeout`, the PTO with the peer's
+  `max_ack_delay`. Documented: what `seed` must be, the range of the ACK delay parameters, up to how
+  many packets in flight the bitmap of received numbers serves.
 - **2026-12-23** — Fix: `quic.recovery`: ECN validation judges only the test packets whose loss it can
   see, so test packets with nothing but an ACK no longer keep a path that drops marks "unknown".
 - **2026-12-23** — Fix: `quic.ack_tracker` keeps the lowest unreported straggler and reports it also

@@ -1326,3 +1326,16 @@ test "ECN: test packets with nothing but an ACK do not keep a dead path marked u
     try testing.expectEqual(@as(usize, 1), s.l.count(.lost));
     try testing.expectEqual(.failed, s.r.path().ecn.state);
 }
+
+test "the probe timeout with the peer's delay, of the active path" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    s.r.setPeerParameters(40 * ms, 3);
+    try testing.expectEqual(@as(u64, (100 + 200 + 40) * ms), s.r.probeTimeout());
+    const index = s.r.openPath();
+    s.r.usePath(s.now, index);
+    try testing.expectEqual(@as(u64, (333 + 666 + 40) * ms), s.r.probeTimeout());
+    s.r.setPeerParameters(std.math.maxInt(u64), 3);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), s.r.probeTimeout());
+}

@@ -246,6 +246,10 @@ ahead, the number that is left out, one of another space) and changes nothing.
 
 Each of the first three is a test that also runs with the bound taken away and then sees the attack succeed.
 
+The bitmap holds an honest peer up to about 8000 packets in flight (about 9.6 MB in datagrams of 1200 octets). At
+10 Gbit/s with 60 ms of reordering some 62 000 packets arrive in between: the late ones are `too_old`, so data that
+did arrive is sent again.
+
 **Against an honest peer.** 6 MiB window, 100 ms, 5 % loss in both directions: in order, no packet is given up
 that had arrived, and none that is new is refused; with 5 % of the packets late by up to 60 ms still none is refused,
 while 4.3 % are retransmitted needlessly, which is what the RFC's thresholds give under such reordering.

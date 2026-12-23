@@ -91,7 +91,10 @@ Report every packet, also one with nothing but an ACK, and in this order: reserv
 send. A number used for two packets is a nonce used twice with one key. `reserve` takes a count (a GSO batch), and
 `packetSent` refuses any number but the next one (`WrongPacketNumber`). Ask `mayTransmit` only with something to send: a
 refusal is how the controller learns that the window is in full use. `ProtocolViolation` from `ackReceived` closes
-the connection. `seed` has to be secret and random, or a peer can acknowledge packets it has not seen.
+the connection. `seed` is 16 octets from a CSPRNG (`io.randomSecure`), fresh for every
+connection, never derived from anything on the wire and not reused for tokens or reset keys; a peer that knows it can
+acknowledge packets it has not seen. `r.probeTimeout()` is the PTO with `max_ack_delay`, for close, idle timeout and
+key update.
 
 ## Tests and tools
 

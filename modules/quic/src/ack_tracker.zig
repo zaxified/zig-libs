@@ -15,8 +15,10 @@ const Range = frame.Range;
 
 /// Ranges in one ACK frame, as ngtcp2 (`NGTCP2_MAX_ACK_RANGES`).
 pub const max_reported = 32;
-/// Numbers remembered of 1-RTT and 0-RTT packets: more than a window of 6 MiB has packets, so that an
-/// honest peer loses nothing to it even if a packet is a whole round trip late.
+/// Numbers remembered of 1-RTT and 0-RTT packets, 8128 to 8192 of them: more than a window of 6 MiB
+/// has packets, so that an honest peer with up to about 8000 packets in flight loses nothing to it even
+/// if a packet is a whole round trip late. With more in flight a packet later than that is `too_old`:
+/// discarded unacknowledged, and the peer sends its data again.
 pub const window = 8192;
 /// The same for Initial and Handshake packets, of which there are few.
 pub const early_window = 256;

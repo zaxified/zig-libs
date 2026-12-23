@@ -49,14 +49,19 @@ pub const Space = enum(u2) { initial, handshake, application };
 
 pub const Options = struct {
     side: types.Side,
-    /// Secret and random: from it comes which packet numbers are skipped.
+    /// Which packet numbers are skipped comes from it, so a peer that knew it could acknowledge
+    /// packets it has not seen. 16 octets from a CSPRNG (`io.randomSecure`), fresh for every
+    /// connection; never derived from connection IDs, time, addresses or anything on the wire, and
+    /// not reused for tokens or reset keys. Held by value and not wiped. If it is derived from a
+    /// long-term key, that derivation handles a secret (CONVENTIONS 2.1.1).
     seed: [16]u8,
     algorithm: congestion.Algorithm = .cubic,
     /// UDP payload; at least 1200, a smaller value counts as that.
     max_datagram: u16 = 1200,
     /// RFC 9002 §6.2.2, kInitialRtt.
     initial_rtt: u64 = 333 * std.time.ns_per_ms,
-    /// What this endpoint announces in its transport parameters.
+    /// What this endpoint announces in its transport parameters. Not checked here: less than
+    /// 2^14 ms and at most 20 (RFC 9000 §18.2), which `transport_params` holds a peer to.
     max_ack_delay: u64 = 25 * std.time.ns_per_ms,
     ack_delay_exponent: u5 = 3,
 };
@@ -242,6 +247,13 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             var n = s.next;
             if (s.skips) |k| n += @intFromBool(n == k.next);
             return std.math.cast(u62, n) orelse error.PacketNumbersExhausted;
+        }
+
+        /// The probe timeout with the peer's `max_ack_delay` and without back-off (RFC 9002
+        /// §6.2.1), on the active path: the PTO that the closing and draining periods (three of
+        /// it), the idle timeout and a key update count in (RFC 9000 §10, RFC 9001 §6.5).
+        pub fn probeTimeout(r: *const Self) u64 {
+            return r.paths[r.active].rtt.probeTimeout() +| r.peer_ack_delay;
         }
 
         /// For `packet_number.encodedLen`.
@@ -731,7 +743,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         // ── Events of the connection ────────────────────────────────────────
 
         /// What the peer's transport parameters say (RFC 9000 §18.2). 0-RTT begins with remembered ones;
-        /// the final ones come before `handshakeConfirmed`, which starts the timer they decide.
+        /// the final ones come before `handshakeConfirmed`, which starts the timer they decide. The
+        /// values are not checked here: pass what `transport_params` accepted (less than 2^14 ms, at
+        /// most 20).
         pub fn setPeerParameters(r: *Self, max_ack_delay: u64, ack_delay_exponent: u5) void {
             r.peer_ack_delay = max_ack_delay;
             r.peer_ack_delay_exponent = ack_delay_exponent;
