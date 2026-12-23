@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT
+
+//! Test only: a handler that knows every packet, and the invariants of `recovery` that hold after
+//! every step whatever happened.
+
+const std = @import("std");
+const recovery = @import("recovery.zig");
+const Instant = @import("types.zig").Instant;
+
+/// The record is the ordinal of the packet in `Ledger.fates`.
+pub const Record = struct { id: u64 };
+pub const Recovery = recovery.Recovery(Record);
+
+pub const Fate = enum { flying, acked, lost, dropped };
+
+pub const Ledger = struct {
+    gpa: std.mem.Allocator,
+    fates: std.ArrayList(Fate) = .empty,
+    counts: [4]usize = @splat(0),
+    wrong: usize = 0,
+    /// Fail the n-th call from now, to see what an allocation failure above leaves behind.
+    fail_in: ?usize = null,
+
+    pub fn deinit(l: *Ledger) void {
+        l.fates.deinit(l.gpa);
+    }
+
+    pub fn add(l: *Ledger) !Record {
+        try l.fates.append(l.gpa, .flying);
+        return .{ .id = l.fates.items.len - 1 };
+    }
+
+    fn put(l: *Ledger, record: Record, fate: Fate) error{OutOfMemory}!void {
+        const f = &l.fates.items[@intCast(record.id)];
+        if (f.* != .flying) l.wrong += 1;
+        f.* = fate;
+        l.counts[@backingInt(fate)] += 1;
+        if (l.fail_in) |*n| {
+            if (n.* == 0) {
+                l.fail_in = null;
+                return error.OutOfMemory;
+            }
+            n.* -= 1;
+        }
+    }
+
+    pub fn count(l: *const Ledger, fate: Fate) usize {
+        return l.counts[@backingInt(fate)];
+    }
+
+    pub fn onAcked(l: *Ledger, _: recovery.Space, _: recovery.Packet, record: Record) error{OutOfMemory}!void {
+        return l.put(record, .acked);
+    }
+
+    pub fn onLost(l: *Ledger, _: recovery.Space, _: recovery.Packet, record: Record) error{OutOfMemory}!void {
+        return l.put(record, .lost);
+    }
+
+    pub fn onDropped(l: *Ledger, _: recovery.Space, _: recovery.Packet, record: Record) error{OutOfMemory}!void {
+        return l.put(record, .dropped);
+    }
+};
+
+/// `ledger` holds a record for every packet in the tables, and for no other a `flying`.
+pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
+    if (ledger.wrong != 0) return error.PacketSettledTwice;
+    var flying: usize = 0;
+    var in_flight: [2]u64 = .{ 0, 0 };
+    var eliciting_total: usize = 0;
+    for (&r.spaces) |*s| {
+        var eliciting: usize = 0;
+        var before: ?u62 = null;
+        for (0..s.sent.len) |i| {
+            const e = s.sent.at(i);
+            if (before != null and before.? >= e.pn) return error.TableOutOfOrder;
+            before = e.pn;
+            if (e.pn >= s.next) return error.NumberFromTheFuture;
+            if (s.largest_acked) |l| {
+                // What bounds the work of an ACK: nothing old stays.
+                if (!e.flags.settled and e.pn < l and l - e.pn > recovery.packet_threshold + 4) return error.OldEntryKept;
+            }
+            if (e.flags.settled) continue;
+            flying += 1;
+            if (ledger.fates.items[@intCast(e.record.id)] != .flying) return error.SettledPacketInTable;
+            if (e.flags.in_flight) in_flight[e.flags.path] += e.size;
+            eliciting += @intFromBool(e.flags.ack_eliciting);
+        }
+        if (s.sent.len > 0 and s.sent.at(0).flags.settled) return error.SettledPacketInFront;
+        if (eliciting != s.eliciting) return error.ElicitingCount;
+        eliciting_total += eliciting;
+    }
+    if (flying != ledger.fates.items.len - ledger.count(.acked) - ledger.count(.lost) - ledger.count(.dropped)) return error.PacketMissing;
+    for (&r.paths, in_flight) |*p, n| {
+        if (p.in_flight != n) return error.BytesInFlight;
+        // The datagram size may have grown since the window was last cut.
+        const window = p.congestion.window();
+        if (window < 2 * 1200 or window > @import("congestion.zig").max_window) return error.WindowOutOfRange;
+        if (p.pacer.tokens > p.pacer.capacity) return error.PacerOverfull;
+    }
+    if (r.timer) |t| {
+        const nothing = switch (t.kind) {
+            .loss => flying == 0,
+            .probe => eliciting_total == 0,
+            .unblock => r.peer_validated,
+        };
+        if (nothing) return error.TimerForNothing;
+        if (t.kind != .loss and r.amplification_blocked) return error.TimerWhileBlocked;
+    }
+}
+
+/// After `handleTimeout(now)`.
+pub fn timeoutHandled(r: *const Recovery, now: Instant) !void {
+    if (r.nextTimeout()) |t| if (t <= now) return error.TimeoutNotHandled;
+}
+
+const frame = @import("frame.zig");
+pub const ms = std.time.ns_per_ms;
+
+/// One end with a clock, and short words for what a test does to it.
+pub const Subject = struct {
+    gpa: std.mem.Allocator,
+    r: Recovery,
+    l: Ledger,
+    now: Instant = 1000 * ms,
+
+    pub fn init(gpa: std.mem.Allocator, o: recovery.Options) Subject {
+        return .{ .gpa = gpa, .r = .init(o), .l = .{ .gpa = gpa } };
+    }
+
+    /// A server after the handshake, NewReno, no number skipped, ECN off.
+    pub fn plain(gpa: std.mem.Allocator) Subject {
+        var s: Subject = .init(gpa, .{ .side = .server, .seed = @splat(1), .algorithm = .new_reno });
+        s.r.spaces[2].skips = null;
+        s.r.paths[0].ecn.state = .failed;
+        s.r.handshakeConfirmed(s.now);
+        return s;
+    }
+
+    pub fn deinit(s: *Subject) void {
+        s.r.deinit(s.gpa);
+        s.l.deinit();
+    }
+
+    pub const Kind = struct { size: u16 = 1200, eliciting: bool = true, in_flight: bool = true, acked: ?u62 = null, zero_rtt: bool = false, path: ?u1 = null, ecn: ?@import("types.zig").Ecn = null };
+
+    pub fn send(s: *Subject, space: recovery.Space, k: Kind) !u62 {
+        const pn = try s.r.nextPacketNumber(space);
+        const tracked = k.eliciting or k.in_flight;
+        try s.r.packetSent(s.gpa, s.now, space, .{
+            .size = k.size,
+            .ack_eliciting = k.eliciting,
+            .in_flight = k.in_flight,
+            .ecn = k.ecn orelse s.r.ecnToSend(),
+            .acked = k.acked,
+            .zero_rtt = k.zero_rtt,
+            .record = if (tracked) try s.l.add() else .{ .id = std.math.maxInt(u64) },
+            .path = k.path,
+        });
+        try invariants(&s.r, &s.l);
+        return pn;
+    }
+
+    pub fn sendMany(s: *Subject, space: recovery.Space, n: usize) !void {
+        for (0..n) |_| _ = try s.send(space, .{});
+    }
+
+    pub const AckOptions = struct { delay: u62 = 0, ecn: ?frame.EcnCounts = null };
+
+    /// `ranges` highest first, as pairs (smallest, largest).
+    pub fn ack(s: *Subject, space: recovery.Space, ranges: []const frame.Range, o: AckOptions) !Recovery.Outcome {
+        var buf: [4096]u8 = undefined;
+        const n = try frame.writeAck(&buf, o.delay, ranges, o.ecn);
+        const parsed = try frame.parse(buf[0..n]);
+        const out = try s.r.ackReceived(s.gpa, s.now, space, &parsed.frame.ack, &s.l);
+        try invariants(&s.r, &s.l);
+        return out;
+    }
+
+    pub fn ackOne(s: *Subject, space: recovery.Space, smallest: u62, largest: u62) !Recovery.Outcome {
+        return s.ack(space, &.{.{ .smallest = smallest, .largest = largest }}, .{});
+    }
+
+    /// Goes to the next timeout and handles it.
+    pub fn fire(s: *Subject) !Recovery.Due {
+        s.now = @max(s.now, s.r.nextTimeout() orelse return error.NoTimeout);
+        const due = try s.r.handleTimeout(s.now, &s.l);
+        try invariants(&s.r, &s.l);
+        try timeoutHandled(&s.r, s.now);
+        return due;
+    }
+};

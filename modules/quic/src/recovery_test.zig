@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: MIT
+
+//! The rules of `recovery` one by one. Whole traces against the text of the RFC are in
+//! `recovery_oracle_test.zig`, behaviour on a network in `recovery_net_test.zig`.
+
+const std = @import("std");
+const testing = std.testing;
+const recovery = @import("recovery.zig");
+const check = @import("recovery_check.zig");
+const frame = @import("frame.zig");
+const Subject = check.Subject;
+const ms = check.ms;
+const Range = frame.Range;
+
+fn expectProbes(due: check.Recovery.Due, space: ?recovery.Space, count: u8) !void {
+    var want: [3]u8 = @splat(0);
+    if (space) |s| want[@backingInt(s)] = count;
+    try testing.expectEqual(want, due.probes);
+}
+
+test "an acknowledged packet leaves once, a second ACK changes nothing" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    try s.sendMany(.application, 5);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().in_flight);
+    s.now += 40 * ms;
+    const first = try s.ackOne(.application, 1, 2);
+    try testing.expectEqual(@as(usize, 2), first.acked);
+    try testing.expectEqual(@as(usize, 0), first.lost);
+    try testing.expectEqual(@as(u64, 3600), s.r.path().in_flight);
+    const before = s.r;
+    const again = try s.ackOne(.application, 1, 2);
+    try testing.expectEqual(@as(usize, 0), again.acked);
+    // An older ACK that arrives late.
+    const old = try s.ackOne(.application, 1, 1);
+    try testing.expectEqual(@as(usize, 0), old.acked);
+    try testing.expectEqualDeep(before.paths, s.r.paths);
+    try testing.expectEqual(before.timer, s.r.timer);
+    try testing.expectEqual(@as(?u62, 2), s.r.largestAcked(.application));
+}
+
+test "RTT: first sample, smoothing, the peer's delay before and after confirmation" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.confirmed = false;
+    s.r.setPeerParameters(25 * ms, 3);
+    try testing.expectEqual(@as(u64, 333 * ms), s.r.path().rtt.smoothed);
+    _ = try s.send(.application, .{});
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 0, 0);
+    try testing.expectEqual(@as(u64, 100 * ms), s.r.path().rtt.smoothed);
+    try testing.expectEqual(@as(u64, 50 * ms), s.r.path().rtt.variance);
+    try testing.expectEqual(@as(u64, 100 * ms), s.r.path().rtt.min);
+
+    // 200 ms with 80 ms of delay (10000 units of 8 us): taken off in full before confirmation.
+    _ = try s.send(.application, .{});
+    s.now += 200 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 1, .largest = 1 }}, .{ .delay = 10_000 });
+    try testing.expectEqual(@as(u64, (100 * 7 + 120) * ms / 8), s.r.path().rtt.smoothed);
+    try testing.expectEqual(@as(u64, (50 * 3 + 20) * ms / 4), s.r.path().rtt.variance);
+    try testing.expectEqual(@as(u64, 100 * ms), s.r.path().rtt.min);
+    try testing.expectEqual(@as(u64, 200 * ms), s.r.path().rtt.latest);
+
+    // Afterwards no more than the 25 ms the peer announced.
+    s.r.handshakeConfirmed(s.now);
+    s.r.path().rtt = .init(100 * ms);
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    _ = try s.send(.application, .{});
+    s.now += 200 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 2, .largest = 2 }}, .{ .delay = 10_000 });
+    try testing.expectEqual(@as(u64, (100 * 7 + 175) * ms / 8), s.r.path().rtt.smoothed);
+
+    // A delay that would push the sample under the minimum is not believed.
+    s.r.path().rtt = .init(100 * ms);
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    _ = try s.send(.application, .{});
+    s.now += 110 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 3, .largest = 3 }}, .{ .delay = 10_000 });
+    try testing.expectEqual(@as(u64, (100 * 7 + 110) * ms / 8), s.r.path().rtt.smoothed);
+}
+
+test "RTT: a delay in an Initial or Handshake ACK is not used" {
+    for ([_]recovery.Space{ .initial, .handshake }) |space| {
+        var s: Subject = .plain(testing.allocator);
+        defer s.deinit();
+        s.r.path().rtt.update(s.now, 10 * ms, 0);
+        _ = try s.send(space, .{});
+        s.now += 90 * ms;
+        _ = try s.ack(space, &.{.{ .smallest = 0, .largest = 0 }}, .{ .delay = 1000 });
+        try testing.expectEqual(@as(u64, (10 * 7 + 90) * ms / 8), s.r.path().rtt.smoothed);
+    }
+}
+
+test "RTT: only from the largest number, and only with something ack-eliciting" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    _ = try s.send(.application, .{});
+    s.now += 10 * ms;
+    _ = try s.ackOne(.application, 1, 1);
+    try testing.expectEqual(@as(u64, 10 * ms), s.r.path().rtt.latest);
+    s.now += 1 * ms;
+    // The largest is known already; packet 0 is new but old.
+    _ = try s.ackOne(.application, 0, 1);
+    try testing.expectEqual(@as(u64, 10 * ms), s.r.path().rtt.latest);
+    // PADDING only: in flight, not ack-eliciting.
+    _ = try s.send(.application, .{ .eliciting = false });
+    s.now += 50 * ms;
+    const out = try s.ackOne(.application, 0, 2);
+    try testing.expectEqual(@as(usize, 1), out.acked);
+    try testing.expectEqual(@as(u64, 10 * ms), s.r.path().rtt.latest);
+}
+
+test "loss: the packet threshold is 3, and a skipped number does not count into it" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    try s.sendMany(.application, 5);
+    s.now += 1 * ms;
+    const two = try s.ackOne(.application, 2, 2);
+    try testing.expectEqual(@as(usize, 0), two.lost);
+    const three = try s.ackOne(.application, 2, 3);
+    try testing.expectEqual(@as(usize, 1), three.lost);
+    try testing.expectEqual(check.Fate.lost, s.l.fates.items[0]);
+    try testing.expectEqual(check.Fate.flying, s.l.fates.items[1]);
+
+    var k: Subject = .plain(testing.allocator);
+    defer k.deinit();
+    k.r.spaces[2].skips = .init(@splat(9));
+    k.r.spaces[2].skips.?.next = 2;
+    try k.sendMany(.application, 4);
+    try testing.expectEqual(@as(u62, 5), try k.r.nextPacketNumber(.application));
+    k.now += 1 * ms;
+    // 0 1 _ 3 4: packet 3 overtook two packets, not three.
+    const near = try k.ackOne(.application, 3, 3);
+    try testing.expectEqual(@as(usize, 0), near.lost);
+    const far = try k.ackOne(.application, 3, 4);
+    try testing.expectEqual(@as(usize, 1), far.lost);
+}
+
+test "loss: the time threshold is 9/8 of the RTT, at least 1 ms, and has its timer" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    const start = s.now;
+    try s.sendMany(.application, 2);
+    s.now += 80 * ms;
+    _ = try s.ackOne(.application, 1, 1);
+    try testing.expectEqual(@as(?u64, start + 90 * ms), s.r.nextTimeout());
+    s.now = start + 90 * ms - 1;
+    const early = try s.r.handleTimeout(s.now, &s.l);
+    try testing.expectEqual(@as(usize, 0), early.lost);
+    const due = try s.fire();
+    try testing.expectEqual(@as(usize, 1), due.lost);
+    try expectProbes(due, null, 0);
+    try testing.expectEqual(@as(?u64, null), s.r.nextTimeout());
+
+    var f: Subject = .plain(testing.allocator);
+    defer f.deinit();
+    try f.sendMany(.application, 2);
+    const sent = f.now;
+    f.now += 1000;
+    _ = try f.ackOne(.application, 1, 1);
+    try testing.expectEqual(@as(?u64, sent + ms), f.r.nextTimeout());
+}
+
+test "an ACK of a packet never sent, or of the number left out, is a violation" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 0, 0));
+    try s.sendMany(.application, 3);
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 0, 3));
+    try testing.expectEqual(@as(usize, 0), s.l.count(.acked));
+    // The numbers of one space are not those of another.
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.initial, 0, 0));
+
+    s.r.spaces[2].skips = .init(@splat(9));
+    s.r.spaces[2].skips.?.next = 3;
+    try testing.expectEqual(@as(u62, 4), try s.r.nextPacketNumber(.application));
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 3, 3));
+    try testing.expectEqual(@as(u62, 4), try s.send(.application, .{}));
+    _ = try s.ack(.application, &.{ .{ .smallest = 4, .largest = 4 }, .{ .smallest = 0, .largest = 2 } }, .{});
+    // Everything has left the table; the number is remembered all the same.
+    try testing.expectEqual(@as(usize, 0), s.r.spaces[2].sent.len);
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 3, 3));
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 0, 4));
+}
+
+test "skipped numbers: the first within 512, the distance growing to 256K, by the seed alone" {
+    const T = check.Recovery;
+    var distances: [14]u64 = undefined;
+    for ([_]u8{ 1, 2, 3 }) |seed| {
+        var r: T = .init(.{ .side = .server, .seed = @splat(seed) });
+        defer r.deinit(testing.allocator);
+        const s = &r.spaces[2];
+        var at: u64 = 0;
+        for (&distances, 0..) |*d, i| {
+            const next = s.skips.?.next;
+            try testing.expect(next > at);
+            d.* = next - at;
+            try testing.expect(d.* <= @min(@as(u64, 512) << @intCast(i), 256 * 1024) + 1);
+            s.next = next;
+            const pn = try r.nextPacketNumber(.application);
+            try testing.expectEqual(next + 1, pn);
+            // ACK-only: takes no place.
+            try r.packetSent(testing.failing_allocator, 0, .application, .{ .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
+            try testing.expectEqual(@as(usize, 0), s.sent.len);
+            at = pn;
+        }
+        try testing.expect(std.mem.max(u64, &distances) > 32 * 1024);
+        var twin: T = .init(.{ .side = .client, .seed = @splat(seed) });
+        defer twin.deinit(testing.allocator);
+        try testing.expectEqual(distances[0], twin.spaces[2].skips.?.next);
+    }
+    // Initial and Handshake numbers are not skipped.
+    var r: T = .init(.{ .side = .server, .seed = @splat(1) });
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.spaces[0].skips == null and r.spaces[1].skips == null);
+}
+
+test "packet numbers end at 2^62 - 1" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.spaces[2].next = std.math.maxInt(u62);
+    try testing.expectEqual(@as(u62, std.math.maxInt(u62)), try s.send(.application, .{}));
+    try testing.expectError(error.PacketNumbersExhausted, s.r.nextPacketNumber(.application));
+    try testing.expectError(error.PacketNumbersExhausted, s.r.packetSent(s.gpa, s.now, .application, .{ .size = 1, .ack_eliciting = true, .record = .{ .id = 0 } }));
+    _ = try s.ackOne(.application, std.math.maxInt(u62), std.math.maxInt(u62));
+    try testing.expectEqual(@as(usize, 1), s.l.count(.acked));
+}
+
+test "probe timeout: smoothed + 4 variances + the peer's delay, doubling, two probes" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    const start = s.now;
+    _ = try s.send(.application, .{});
+    var wait: u64 = (100 + 4 * 50 + 25) * ms;
+    try testing.expectEqual(@as(?u64, start + wait), s.r.nextTimeout());
+    for (0..5) |_| {
+        const before = s.now;
+        const due = try s.fire();
+        try testing.expectEqual(before + wait, s.now);
+        try expectProbes(due, .application, 2);
+        try testing.expectEqual(@as(usize, 0), due.lost);
+        wait *= 2;
+        try testing.expectEqual(@as(?u64, s.now + wait), s.r.nextTimeout());
+    }
+    var it = s.r.outstanding(.application);
+    try testing.expectEqual(@as(u62, 0), it.next().?.packet.pn);
+    try testing.expectEqual(null, it.next());
+    // An acknowledgment ends the back-off.
+    _ = try s.send(.application, .{});
+    _ = try s.ackOne(.application, 1, 1);
+    try testing.expectEqual(@as(u6, 0), s.r.probe_count);
+}
+
+test "probe timeout: the back-off ends at 30 doublings, the end of time is never" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().rtt.update(s.now, 1, 0);
+    _ = try s.send(.application, .{});
+    for (0..40) |_| _ = try s.fire();
+    try testing.expectEqual(@as(u6, 30), s.r.probe_count);
+    s.now = std.math.maxInt(u64) - 1;
+    _ = try s.r.handleTimeout(s.now, &s.l);
+    try testing.expectEqual(null, s.r.nextTimeout());
+}
+
+test "application data waits for the handshake to be confirmed" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    try testing.expectEqual(null, s.r.nextTimeout());
+    _ = try s.send(.handshake, .{});
+    try testing.expectEqual(@as(?u64, s.now + 999 * ms), s.r.nextTimeout());
+    try testing.expectEqual(recovery.Space.handshake, s.r.timer.?.space);
+    s.r.handshakeConfirmed(s.now);
+    try s.r.discardSpace(s.gpa, s.now, .handshake, &s.l);
+    try testing.expectEqual(@as(usize, 1), s.l.count(.dropped));
+    try testing.expectEqual(@as(?u64, s.now + 1024 * ms), s.r.nextTimeout());
+    try check.invariants(&s.r, &s.l);
+}
+
+test "a client keeps a timer while the server may be short of octets" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.initial, .{});
+    s.now += 100 * ms;
+    _ = try s.ackOne(.initial, 0, 0);
+    // Nothing is in flight, yet the server has not seen a Handshake packet.
+    try testing.expectEqual(@as(?u64, s.now + 300 * ms), s.r.nextTimeout());
+    var due = try s.fire();
+    try expectProbes(due, .initial, 1);
+    s.r.handshakeKeysInstalled(s.now);
+    due = try s.fire();
+    try expectProbes(due, .handshake, 1);
+    // An ACK in the Initial space does not end the back-off, the first one in Handshake does.
+    _ = try s.send(.initial, .{});
+    _ = try s.send(.handshake, .{});
+    _ = try s.ackOne(.initial, 1, 1);
+    try testing.expectEqual(@as(u6, 2), s.r.probe_count);
+    _ = try s.ackOne(.handshake, 0, 0);
+    try testing.expectEqual(@as(u6, 0), s.r.probe_count);
+    try testing.expectEqual(null, s.r.nextTimeout());
+
+    // Also with nothing but 0-RTT under way, where the pseudo-code of the RFC sets no timer.
+    var z: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer z.deinit();
+    _ = try z.send(.initial, .{});
+    _ = try z.send(.application, .{ .zero_rtt = true });
+    z.now += 100 * ms;
+    _ = try z.ackOne(.initial, 0, 0);
+    try testing.expectEqual(@as(?u64, z.now + 300 * ms), z.r.nextTimeout());
+}
+
+test "a server at the amplification limit has no probe timer" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1) });
+    defer s.deinit();
+    const start = s.now;
+    _ = try s.send(.initial, .{});
+    s.r.setAmplificationBlocked(s.now, true);
+    try testing.expectEqual(null, s.r.nextTimeout());
+    s.now += 5000 * ms;
+    s.r.setAmplificationBlocked(s.now, false);
+    // It would have fired long ago: due at once.
+    try testing.expectEqual(@as(?u64, start + 999 * ms), s.r.nextTimeout());
+    const due = try s.fire();
+    try expectProbes(due, .initial, 2);
+}
+
+test "persistent congestion: two losses further apart than three timeouts, nothing between" {
+    // The period is 3 * (smoothed + 4 variances + 25 ms) at the time of the verdict.
+    const Case = struct { gap_ms: u64, ack_between: bool = false, eliciting: bool = true, want: bool };
+    for ([_]Case{
+        .{ .gap_ms = 1600, .want = true },
+        .{ .gap_ms = 700, .want = false },
+        .{ .gap_ms = 1600, .ack_between = true, .want = false },
+        .{ .gap_ms = 1600, .eliciting = false, .want = false },
+    }) |c| {
+        var s: Subject = .plain(testing.allocator);
+        defer s.deinit();
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        _ = try s.ackOne(.application, 0, 0);
+        s.now += 1 * ms;
+        _ = try s.send(.application, .{ .eliciting = c.eliciting });
+        s.now += c.gap_ms / 2 * ms;
+        _ = try s.send(.application, .{});
+        s.now += c.gap_ms / 2 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 200 * ms;
+        _ = try s.send(.application, .{});
+        s.now += 100 * ms;
+        const window = s.r.path().congestion.window();
+        const last: Range = .{ .smallest = 4, .largest = 4 };
+        _ = try s.ack(.application, if (c.ack_between) &.{ last, .{ .smallest = 2, .largest = 2 } } else &.{last}, .{});
+        if (c.want) {
+            try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
+            try testing.expectEqual(null, s.r.path().recovery_start);
+        } else {
+            try testing.expectEqual(window / 2, s.r.path().congestion.window());
+            try testing.expectEqual(@as(?u64, s.now), s.r.path().recovery_start);
+        }
+    }
+}
+
+test "persistent congestion: not from packets sent before the first RTT sample, and the minimum RTT is new" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    s.now += 5000 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 100 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 10 * ms;
+    _ = try s.ackOne(.application, 2, 2);
+    try testing.expectEqual(@as(usize, 2), s.l.count(.lost));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+
+    s.now += 1 * ms;
+    try s.sendMany(.application, 1);
+    s.now += 2000 * ms;
+    try s.sendMany(.application, 1);
+    s.now += 100 * ms;
+    try s.sendMany(.application, 1);
+    s.now += 60 * ms;
+    _ = try s.ackOne(.application, 5, 5);
+    try testing.expectEqual(@as(u64, 2400), s.r.path().congestion.window());
+    try testing.expectEqual(@as(u64, 60 * ms), s.r.path().rtt.min);
+}
+
+test "one reduction per round trip" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    try s.sendMany(.application, 9);
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, 3, 3);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.threshold());
+    // More of the same flight is lost: still the same event.
+    _ = try s.ackOne(.application, 7, 7);
+    try testing.expectEqual(@as(usize, 4), s.l.count(.lost));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    // Sent after the reduction: another one.
+    s.now += 1 * ms;
+    try s.sendMany(.application, 5);
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, 13, 13);
+    try testing.expectEqual(@as(u64, 3000), s.r.path().congestion.window());
+}
+
+test "the window grows only when it was in full use" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    // Half a window, again and again.
+    for (0..20) |_| {
+        const first = s.r.spaces[2].next;
+        try s.sendMany(.application, 5);
+        s.now += 50 * ms;
+        _ = try s.ackOne(.application, @intCast(first), @intCast(first + 4));
+    }
+    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
+    // A full one: every octet of it counts, also in the ACK that comes when nothing is left to send.
+    const first = s.r.spaces[2].next;
+    try s.sendMany(.application, 10);
+    try testing.expectEqual(check.Recovery.Permit.congested, s.r.mayTransmit(s.now));
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, @intCast(first), @intCast(first + 4));
+    _ = try s.ackOne(.application, @intCast(first), @intCast(first + 9));
+    try testing.expectEqual(@as(u64, 24000), s.r.path().congestion.window());
+    // Held back by the pacer is held back: the packet that waited counts.
+    try s.sendMany(.application, 11);
+    const held = s.r.mayTransmit(s.now);
+    try testing.expect(held == .paced);
+    try testing.expectEqual(@as(?u64, held.paced), s.r.nextTimeout());
+    const due = try s.fire();
+    try testing.expect(due.send);
+    try testing.expect(s.r.mayTransmit(s.now) == .octets);
+}
+
+test "0-RTT rejected: out of flight, not lost, the numbers go on" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    for (0..4) |_| _ = try s.send(.application, .{ .zero_rtt = true });
+    _ = try s.send(.application, .{});
+    const window = s.r.path().congestion.window();
+    try s.r.rejectEarlyData(s.now, &s.l);
+    try check.invariants(&s.r, &s.l);
+    try testing.expectEqual(@as(usize, 4), s.l.count(.dropped));
+    try testing.expectEqual(@as(usize, 0), s.l.count(.lost));
+    try testing.expectEqual(@as(u64, 1200), s.r.path().in_flight);
+    try testing.expectEqual(window, s.r.path().congestion.window());
+    try testing.expectEqual(@as(u62, 5), try s.r.nextPacketNumber(.application));
+    s.r.handshakeConfirmed(s.now);
+    s.now += 10 * ms;
+    const out = try s.ackOne(.application, 4, 4);
+    try testing.expectEqual(@as(usize, 1), out.acked);
+    try testing.expectEqual(@as(usize, 0), out.lost);
+
+    // Accepted: 0-RTT and 1-RTT are acknowledged alike.
+    var a: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer a.deinit();
+    for (0..4) |i| _ = try a.send(.application, .{ .zero_rtt = i < 2 });
+    a.now += 10 * ms;
+    try testing.expectEqual(@as(usize, 4), (try a.ackOne(.application, 0, 3)).acked);
+}
+
+test "a Retry voids what was sent and starts window and round trip afresh" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.initial, .{});
+    _ = try s.send(.application, .{ .zero_rtt = true });
+    _ = try s.fire();
+    s.r.path().congestion.onCongestion(1200);
+    try s.r.retryReceived(s.now, &s.l);
+    try check.invariants(&s.r, &s.l);
+    try testing.expectEqual(@as(usize, 2), s.l.count(.dropped));
+    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
+    try testing.expectEqual(@as(u6, 0), s.r.probe_count);
+    try testing.expectEqual(@as(u62, 1), try s.r.nextPacketNumber(.initial));
+}
+
+test "a handler that runs out of memory leaves the sums right" {
+    inline for (.{ "ack", "lose", "discard", "retry" }) |what| {
+        for (0..3) |n| {
+            var s: Subject = .plain(testing.allocator);
+            defer s.deinit();
+            try s.sendMany(.application, 6);
+            _ = try s.send(.initial, .{});
+            s.l.fail_in = n;
+            const got = if (comptime std.mem.eql(u8, what, "ack"))
+                s.ackOne(.application, 0, 5)
+            else if (comptime std.mem.eql(u8, what, "lose"))
+                s.ackOne(.application, 5, 5)
+            else if (comptime std.mem.eql(u8, what, "discard"))
+                s.r.discardSpace(s.gpa, s.now, .application, &s.l)
+            else
+                s.r.retryReceived(s.now, &s.l);
+            try testing.expectError(error.OutOfMemory, got);
+            // Everything was done and told all the same.
+            try check.invariants(&s.r, &s.l);
+            const told = [_]usize{ s.l.count(.acked), s.l.count(.lost), s.l.count(.dropped) };
+            try testing.expectEqual(if (comptime std.mem.eql(u8, what, "ack"))
+                [_]usize{ 6, 0, 0 }
+            else if (comptime std.mem.eql(u8, what, "lose"))
+                [_]usize{ 1, 3, 0 }
+            else if (comptime std.mem.eql(u8, what, "discard"))
+                [_]usize{ 0, 0, 6 }
+            else
+                [_]usize{ 0, 0, 7 }, told);
+        }
+    }
+}
+
+fn marked(ect0: u62, ect1: u62, ce: u62) Subject.AckOptions {
+    return .{ .ecn = .{ .ect0 = ect0, .ect1 = ect1, .ce = ce } };
+}
+
+fn ecnSubject() Subject {
+    var s: Subject = .plain(testing.allocator);
+    s.r.paths[0].ecn = .{};
+    return s;
+}
+
+test "ECN: ten packets marked, then none until one is acknowledged with its count" {
+    var s = ecnSubject();
+    defer s.deinit();
+    for (0..10) |_| {
+        try testing.expectEqual(.ect0, s.r.ecnToSend());
+        _ = try s.send(.application, .{ .size = 100 });
+    }
+    try testing.expectEqual(.not_ect, s.r.ecnToSend());
+    _ = try s.send(.application, .{ .size = 100 });
+    s.now += 10 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 3 }}, marked(4, 0, 0));
+    try testing.expectEqual(.capable, s.r.path().ecn.state);
+    try testing.expectEqual(.ect0, s.r.ecnToSend());
+
+    // Three probe timeouts end the test too.
+    var t = ecnSubject();
+    defer t.deinit();
+    t.r.path().rtt.update(t.now, 100 * ms, 0);
+    _ = try t.send(.application, .{});
+    t.now += 900 * ms;
+    _ = try t.send(.application, .{});
+    try testing.expectEqual(.ect0, t.r.ecnToSend());
+    t.now += 1;
+    _ = try t.send(.application, .{});
+    try testing.expectEqual(.not_ect, t.r.ecnToSend());
+}
+
+test "ECN: what fails the validation" {
+    const Case = struct { ranges: []const Range = &.{.{ .smallest = 0, .largest = 3 }}, o: Subject.AckOptions, then: ?Subject.AckOptions = null, want: @import("recovery_path.zig").EcnState.State };
+    for ([_]Case{
+        .{ .o = .{}, .want = .failed },
+        .{ .o = marked(4, 0, 0), .want = .capable },
+        .{ .o = marked(1, 0, 3), .want = .capable },
+        .{ .o = marked(3, 0, 0), .want = .failed },
+        .{ .o = marked(4, 1, 0), .want = .failed },
+        // More than were sent with the mark.
+        .{ .o = marked(6, 0, 0), .want = .capable },
+        .{ .o = marked(7, 0, 0), .want = .failed },
+        .{ .o = marked(4, 0, 3), .want = .failed },
+        .{ .o = marked(std.math.maxInt(u62), 0, std.math.maxInt(u62)), .want = .failed },
+        // Counts that go back.
+        .{ .o = marked(3, 0, 1), .then = marked(6, 0, 0), .want = .failed },
+        .{ .o = marked(4, 0, 0), .then = marked(3, 0, 3), .want = .failed },
+        .{ .o = marked(4, 0, 0), .then = marked(5, 0, 0), .want = .failed },
+        .{ .o = marked(4, 0, 0), .then = .{}, .want = .failed },
+        .{ .o = marked(4, 0, 0), .then = marked(5, 0, 1), .want = .capable },
+    }) |c| {
+        var s = ecnSubject();
+        defer s.deinit();
+        try s.sendMany(.application, 6);
+        s.now += 10 * ms;
+        _ = try s.ack(.application, c.ranges, c.o);
+        if (c.then) |o| _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 5 }}, o);
+        try testing.expectEqual(c.want, s.r.path().ecn.state);
+    }
+}
+
+test "ECN: an ACK that does not raise the largest number fails nothing" {
+    var s = ecnSubject();
+    defer s.deinit();
+    try s.sendMany(.application, 6);
+    s.now += 1 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 4, .largest = 4 }}, marked(2, 0, 0));
+    _ = try s.ack(.application, &.{.{ .smallest = 2, .largest = 3 }}, marked(1, 0, 0));
+    try testing.expectEqual(.capable, s.r.path().ecn.state);
+}
+
+test "ECN: nothing arrives while marked, so the marks are given up" {
+    var s = ecnSubject();
+    defer s.deinit();
+    try s.sendMany(.application, 11);
+    s.now += 10 * ms;
+    _ = try s.ackOne(.application, 10, 10);
+    s.now += 100 * ms;
+    _ = try s.r.handleTimeout(s.now, &s.l);
+    try testing.expectEqual(@as(usize, 10), s.l.count(.lost));
+    try testing.expectEqual(.failed, s.r.path().ecn.state);
+    try testing.expectEqual(.not_ect, s.r.ecnToSend());
+}
+
+test "ECN: a CE mark is a congestion event, once per round trip" {
+    var s = ecnSubject();
+    defer s.deinit();
+    try s.sendMany(.application, 8);
+    s.now += 10 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 1 }}, marked(1, 0, 1));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    try testing.expectEqual(@as(usize, 0), s.l.count(.lost));
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 3 }}, marked(1, 0, 3));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    s.now += 1 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 10 * ms;
+    // The same count again is no news.
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 7 }}, marked(5, 0, 3));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    _ = try s.ack(.application, &.{.{ .smallest = 0, .largest = 8 }}, marked(5, 0, 4));
+    try testing.expectEqual(@as(u64, 3000), s.r.path().congestion.window());
+}
+
+test "ECN: packets with nothing but an ACK are counted, and a peer that acknowledges only those" {
+    var s = ecnSubject();
+    defer s.deinit();
+    const ack_only: Subject.Kind = .{ .eliciting = false, .in_flight = false, .size = 40, .ecn = .ect0 };
+    _ = try s.send(.application, .{});
+    for (0..5) |_| _ = try s.send(.application, ack_only);
+    try testing.expectEqual(@as(u64, 6), s.r.spaces[2].ect0_sent);
+    try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
+    // The honest count of what arrived. Packet 0 stays open, so nothing is proven yet.
+    s.now += 1 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 1, .largest = 2 }}, marked(2, 0, 0));
+    try testing.expectEqual(.testing, s.r.path().ecn.state);
+    // A CE mark on one of them waits for a packet with a send time.
+    _ = try s.ack(.application, &.{.{ .smallest = 1, .largest = 5 }}, marked(4, 0, 1));
+    try testing.expectEqual(.testing, s.r.path().ecn.state);
+    try testing.expectEqual(@as(usize, 1), s.l.count(.lost));
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+    s.now += 1 * ms;
+    _ = try s.send(.application, .{});
+    s.now += 1 * ms;
+    _ = try s.ack(.application, &.{.{ .smallest = 1, .largest = 6 }}, marked(5, 0, 1));
+    try testing.expectEqual(.capable, s.r.path().ecn.state);
+    try testing.expectEqual(@as(u64, 3000), s.r.path().congestion.window());
+    // More than all of them together is a lie.
+    _ = try s.send(.application, ack_only);
+    _ = try s.ack(.application, &.{.{ .smallest = 1, .largest = 7 }}, marked(8, 0, 1));
+    try testing.expectEqual(.failed, s.r.path().ecn.state);
+}
+
+test "a second path has its own round trip, window and marks; the first one's packets count for it no more" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    s.r.path().congestion.onCongestion(1200);
+    try s.sendMany(.application, 3);
+    const index = s.r.openPath();
+    try testing.expectEqual(@as(u1, 1), index);
+    // A probe of the new path while the old one is in use.
+    _ = try s.send(.application, .{ .path = index });
+    try testing.expectEqual(@as(u64, 1200), s.r.paths[1].in_flight);
+    try testing.expectEqual(@as(u64, 3600), s.r.paths[0].in_flight);
+    s.r.usePath(s.now, index);
+    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
+    try testing.expectEqual(null, s.r.path().rtt.first_sample);
+    s.now += 30 * ms;
+    _ = try s.ackOne(.application, 0, 3);
+    try testing.expectEqual(@as(u64, 30 * ms), s.r.paths[1].rtt.smoothed);
+    try testing.expectEqual(@as(u64, 100 * ms), s.r.paths[0].rtt.smoothed);
+    try testing.expectEqual(@as(u64, 6000), s.r.paths[0].congestion.window());
+
+    // The slot is taken again while packets of the old path are open: they are found lost, and
+    // neither the new window nor the new round trip hears of it.
+    try s.sendMany(.application, 4);
+    _ = s.r.openPath();
+    s.r.usePath(s.now, 0);
+    try s.sendMany(.application, 1);
+    const again = s.r.openPath();
+    s.r.usePath(s.now, again);
+    try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
+    try testing.expectEqual(@as(usize, 5), s.r.spaces[2].eliciting);
+    s.now += 500 * ms;
+    const out = try s.ackOne(.application, 7, 7);
+    try testing.expectEqual(@as(usize, 1), out.acked);
+    try testing.expectEqual(@as(usize, 3), out.lost);
+    try testing.expectEqual(null, s.r.path().rtt.first_sample);
+    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
+}
+
+test "an ACK of ours that arrived shortens the next ones" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    var buf: [600]u8 = undefined;
+    for ([_]u62{ 0, 2, 4, 6 }) |pn| try testing.expectEqual(.new, s.r.packetReceived(s.now, .application, pn, true, .not_ect));
+    try testing.expect(s.r.ackDue(.application) and s.r.ackPending(.application));
+    const w = s.r.writeAck(s.now, .application, &buf).?;
+    try testing.expectEqual(@as(u62, 6), w.largest);
+    try testing.expect(!s.r.ackDue(.application) and !s.r.ackPending(.application));
+    _ = try s.send(.application, .{ .acked = w.largest });
+    s.now += 1 * ms;
+    _ = try s.ackOne(.application, 0, 0);
+    try testing.expectEqual(.new, s.r.packetReceived(s.now, .application, 7, true, .not_ect));
+    const next = s.r.writeAck(s.now, .application, &buf).?;
+    const parsed = try frame.parse(buf[0..next.len]);
+    var it = parsed.frame.ack.ranges();
+    try testing.expectEqualDeep(@as(?Range, .{ .smallest = 6, .largest = 7 }), it.next());
+    try testing.expectEqual(null, it.next());
+}
+
+test "the low half of an acknowledged number is enough" {
+    var t: @import("ack_tracker.zig").AckTrackerOf(256, 32) = .init(0);
+    try testing.expectEqual(@as(u62, 0), t.wholeNumber(5));
+    _ = t.received(0, 0x1_0000_0005, false, .not_ect);
+    try testing.expectEqual(@as(u62, 0x1_0000_0005), t.wholeNumber(5));
+    try testing.expectEqual(@as(u62, 0x1_0000_0002), t.wholeNumber(2));
+    try testing.expectEqual(@as(u62, 0xffff_fff0), t.wholeNumber(0xffff_fff0));
+}
+
+test "a delayed ACK is part of the one timeout" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = s.r.packetReceived(s.now, .application, 0, true, .not_ect);
+    try testing.expect(!s.r.ackDue(.application));
+    try testing.expectEqual(@as(?u64, s.now + 25 * ms), s.r.nextTimeout());
+    const due = try s.fire();
+    try testing.expect(due.ack);
+    try expectProbes(due, null, 0);
+    try testing.expect(s.r.ackDue(.application));
+    try testing.expectEqual(null, s.r.nextTimeout());
+}
+
+test "memory for a packet comes before the packet" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.OutOfMemory, s.r.reserve(failing.allocator(), .application));
+    try testing.expectError(error.OutOfMemory, s.r.packetSent(failing.allocator(), s.now, .application, .{ .size = 1200, .ack_eliciting = true, .record = .{ .id = 0 } }));
+    try testing.expectEqual(@as(u62, 0), try s.r.nextPacketNumber(.application));
+    try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
+    try s.r.reserve(s.gpa, .application);
+    try s.r.packetSent(testing.failing_allocator, s.now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
+}
+
+test "datagrams under 1200 octets do not exist" {
+    var r: check.Recovery = .init(.{ .side = .server, .seed = @splat(0), .max_datagram = 0, .initial_rtt = 0 });
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(u16, 1200), r.path().max_datagram);
+    r.setMaxDatagram(0, 1452);
+    try testing.expectEqual(@as(u16, 1452), r.path().max_datagram);
+    r.setMaxDatagram(0, 100);
+    try testing.expectEqual(@as(u16, 1200), r.path().max_datagram);
+}
+
+test "sizes" {
+    try testing.expectEqual(@as(usize, 32), @sizeOf(@import("sent_packets.zig").SentPackets(check.Record).Entry));
+    // The state of a connection beside its tables.
+    try testing.expect(@sizeOf(check.Recovery) <= 2800);
+}
+
+test "probe timeouts of two spaces that are both overdue come in one call, each with its own" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.initial, .{});
+    _ = try s.send(.handshake, .{});
+    s.now += 60_000 * ms;
+    const due = try s.fire();
+    try testing.expectEqual([3]u8{ 2, 2, 0 }, due.probes);
+    try testing.expectEqual(@as(u6, 2), s.r.probe_count);
+}
+
+// ── Attacks (rows 3 to 5 of the design's table), each with its bound and without ──
+
+/// What a peer gets that acknowledges faster than anything can arrive: 50 ms and 10 Mbit/s, about 50
+/// packets, against a sender with endless data. Returns the window after a second.
+fn optimistic(comptime bounds: recovery.Bounds, never_sent: bool, sent: *usize) !u64 {
+    const R = recovery.RecoveryWith(check.Record, bounds);
+    var r: R = .init(.{ .side = .server, .seed = @splat(5) });
+    defer r.deinit(testing.allocator);
+    var l: check.Ledger = .{ .gpa = testing.allocator };
+    defer l.deinit();
+    r.handshakeConfirmed(0);
+    var now: u64 = 0;
+    while (now < 1000 * ms) : (now += 1 * ms) {
+        _ = try r.handleTimeout(now, &l);
+        while (sent.* < 200_000 and r.mayTransmit(now) == .octets) : (sent.* += 1) {
+            try r.packetSent(testing.allocator, now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try l.add() });
+        }
+        const next: u62 = @intCast(r.spaces[2].next);
+        // Row 4 names numbers far ahead; row 5 guesses what must have left by now.
+        const largest = if (never_sent) next + 1_000_000 else next -| 5;
+        const lie: frame.Ack = .{ .largest = largest, .delay = 0, .first_range = largest };
+        _ = try r.ackReceived(testing.allocator, now + ms / 2, .application, &lie, &l);
+    }
+    return r.path().congestion.window();
+}
+
+test "row 4: an ACK of packets never sent closes; unchecked it opens the window" {
+    var sent: usize = 0;
+    try testing.expectError(error.ProtocolViolation, optimistic(.{}, true, &sent));
+    try testing.expect(sent <= 10);
+    sent = 0;
+    try testing.expect(try optimistic(.{ .never_sent = false, .skipped = false }, true, &sent) > 1 << 20);
+}
+
+test "row 5: an ACK ahead of the packets runs into the number left out; without one it opens the window" {
+    var sent: usize = 0;
+    try testing.expectError(error.ProtocolViolation, optimistic(.{}, false, &sent));
+    // The first number left out is among the first 512.
+    try testing.expect(sent <= 700);
+    sent = 0;
+    // The path carries a window of 60 000 octets.
+    try testing.expect(try optimistic(.{ .skipped = false }, false, &sent) > 1 << 20);
+}
+
+test "row 3: every other number received does not make the answers grow" {
+    const flood = struct {
+        fn run(comptime reported: usize) !usize {
+            const tracker = @import("ack_tracker.zig");
+            var t: tracker.AckTrackerOf(tracker.window, reported) = .init(25 * ms);
+            var buf: [4096]u8 = undefined;
+            var out: usize = 0;
+            for (0..1000) |i| {
+                try testing.expectEqual(.new, t.received(i, @intCast(2 * i), true, .not_ect));
+                try testing.expect(t.isDue() or i == 0);
+                if (t.write(i, 3, &buf)) |w| out += w.len;
+            }
+            return out / 1000;
+        }
+    }.run;
+    const tracker = @import("ack_tracker.zig");
+    // Octets of ACK per packet of 30 octets.
+    try testing.expect(try flood(tracker.max_reported) <= 80);
+    try testing.expect(try flood(4096) > 500);
+}
+
+test "a number far ahead costs nothing, in either direction" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    try s.sendMany(.application, 3);
+    const ring = s.r.spaces[2].sent.ring.len;
+    try testing.expectEqual(.new, s.r.packetReceived(s.now, .application, 1 << 61, true, .not_ect));
+    try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 1 << 60, 1 << 61));
+    try testing.expectEqual(ring, s.r.spaces[2].sent.ring.len);
+}
+
+test "the most ranges against a full table: each entry is looked at once" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    // 5000 packets in flight, every second one acknowledged: 1200 octets hold about 590 ranges.
+    for (0..5000) |_| {
+        try s.r.packetSent(s.gpa, s.now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
+    }
+    var ranges: [590]Range = undefined;
+    for (&ranges, 0..) |*r, i| r.* = .{ .smallest = @intCast(4999 - 2 * i), .largest = @intCast(4999 - 2 * i) };
+    s.now += 10 * ms;
+    const out = try s.ack(.application, &ranges, .{});
+    try testing.expectEqual(@as(usize, 590), out.acked);
+    // All the rest is settled with it, except the one that was overtaken by two only.
+    try testing.expectEqual(@as(usize, 5000 - 590 - 1), out.lost);
+    try testing.expectEqual(@as(usize, 2), s.r.spaces[2].sent.len);
+    const again = try s.ack(.application, &ranges, .{});
+    try testing.expectEqual(@as(usize, 0), again.acked + again.lost);
+}
+
+test "packets with nothing but an ACK take no memory while one old packet stays open" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    for (0..100_000) |_| {
+        try s.r.packetSent(s.gpa, s.now, .application, .{ .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
+    }
+    try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
+    try testing.expectEqual(@as(usize, 32), s.r.spaces[2].sent.ring.len);
+}

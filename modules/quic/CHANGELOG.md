@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `quic.recovery`: loss detection, probe timeouts, congestion control,
+  pacing and ECN validation of a connection's three packet number spaces (RFC 9002), sans-I/O. A
+  packet carries a caller's record of up to 8 octets that comes back with its verdict.
 - **2026-12-23** — **ADDITIVE:** `quic.congestion` (NewReno and CUBIC with HyStart++ behind one
   union, integers only) and `quic.ack_tracker` (duplicates, ranges, ECN counts and due time of the
   packets received), with the table of sent packets, round trip and pacer they are used with.

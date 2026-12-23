@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MIT
+
+//! `recovery` on both ends of the simulated network (`sim/net.zig`): throughput at a bottleneck, how
+//! long its queue gets, how two flows share it, an honest peer on a long lossy path, and the
+//! attacks on ACKs with their bound switched off.
+//!
+//! No packet format: a datagram is a small header and an ACK frame. One octet on the simulated
+//! wire stands for ten, so that a second of traffic stays small; rates are scaled alike.
+
+const std = @import("std");
+const testing = std.testing;
+const netsim = @import("netsim");
+const net = @import("sim/net.zig");
+const recovery = @import("recovery.zig");
+const congestion = @import("congestion.zig");
+const check = @import("recovery_check.zig");
+const frame = @import("frame.zig");
+const testkit = @import("testkit");
+const Recovery = check.Recovery;
+const ms = check.ms;
+
+const scale = 10;
+const mss = 1200;
+const wire = mss / scale;
+const sec = std.time.us_per_s;
+
+const Header = extern struct { flow: u32, eliciting: u32, pn: u64 };
+
+const End = struct {
+    r: Recovery,
+    l: check.Ledger,
+    /// Bulk data to send, from `starts_us` on.
+    sender: bool,
+    starts_us: u64 = 0,
+    probes: usize = 0,
+    gen: u32 = 0,
+    acks_sent: usize = 0,
+    /// What arrived, by number; and the record of what was sent, by number.
+    got: std.DynamicBitSetUnmanaged = .{},
+    ids: std.ArrayList(u64) = .empty,
+    // Results.
+    received: usize = 0,
+    duplicates: usize = 0,
+    too_old: usize = 0,
+    longest_ack: usize = 0,
+    table_peak: usize = 0,
+    ring_peak: usize = 0,
+    probe_events: usize = 0,
+    violation: bool = false,
+
+    fn deinit(e: *End, gpa: std.mem.Allocator) void {
+        e.r.deinit(gpa);
+        e.l.deinit();
+        e.got.deinit(gpa);
+        e.ids.deinit(gpa);
+    }
+};
+
+const Flow = struct {
+    ends: [2]End,
+    /// Keeps the window of the sender here, whatever the controller says.
+    fixed_window: ?u64 = null,
+    /// Octets received after `measure_from`.
+    counted: u64 = 0,
+};
+
+const Setup = struct {
+    algorithms: []const congestion.Algorithm = &.{.cubic},
+    second_starts_us: u64 = 0,
+    fixed_window: ?u64 = null,
+    seconds: u64 = 20,
+    measure_from_us: u64 = 0,
+    seed: u64 = 1,
+};
+
+const World = struct {
+    gpa: std.mem.Allocator,
+    n: net.Net,
+    flows: []Flow,
+    s: Setup,
+    queue_peak: usize = 0,
+    queue_sum: u64 = 0,
+    queue_seen: u64 = 0,
+
+    const timer_end: u64 = 9 << 56;
+    const limit = 1 << 18;
+
+    fn init(gpa: std.mem.Allocator, profile: *const net.Profile, s: Setup) !*World {
+        const w = try gpa.create(World);
+        w.* = .{ .gpa = gpa, .n = .init(gpa, profile, s.seed, null), .flows = try gpa.alloc(Flow, s.algorithms.len), .s = s };
+        for (w.flows, s.algorithms, 0..) |*f, algorithm, i| {
+            f.* = .{ .ends = undefined, .fixed_window = s.fixed_window };
+            for (&f.ends, 0..) |*e, side| {
+                e.* = .{
+                    .r = .init(.{ .side = if (side == 0) .client else .server, .seed = @splat(@intCast(s.seed + i)), .algorithm = algorithm }),
+                    .l = .{ .gpa = gpa },
+                    .sender = side == 0,
+                    .starts_us = if (i == 0) 0 else s.second_starts_us,
+                    .got = try .initEmpty(gpa, limit),
+                };
+                e.r.handshakeConfirmed(0);
+            }
+        }
+        return w;
+    }
+
+    fn deinit(w: *World) void {
+        for (w.flows) |*f| for (&f.ends) |*e| e.deinit(w.gpa);
+        w.gpa.free(w.flows);
+        w.n.deinit();
+        w.gpa.destroy(w);
+    }
+
+    fn run(w: *World) !void {
+        const r = try netsim.replay(w.gpa, .{
+            .seed = w.s.seed,
+            .scenario = net.Net.scenario,
+            .protocol = .{ .ctx = w, .onStartFn = onStart, .onMessageFn = onMessage, .onTimerFn = onTimer, .resetFn = reset },
+            .until = w.s.seconds * sec,
+            .max_events_cap = 100_000_000,
+        }, &.{}, null);
+        try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+        for (w.flows) |*f| for (&f.ends) |*e| try check.invariants(&e.r, &e.l);
+    }
+
+    fn reset(_: *anyopaque) void {}
+
+    fn onStart(ctx: *anyopaque, sim: *netsim.Sim, node: netsim.NodeId) anyerror!void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        if (node == 0) for (w.flows, 0..) |*f, i| {
+            if (f.ends[0].starts_us == 0) try w.pump(sim, i, 0) else try sim.setTimer(0, f.ends[0].starts_us, timer_end | i << 32);
+        };
+    }
+
+    fn onTimer(ctx: *anyopaque, sim: *netsim.Sim, node: netsim.NodeId, id: u64) anyerror!void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        const value = id & 0x00ff_ffff_ffff_ffff;
+        if (id >> 56 == net.timer_flight >> 56) return net.Net.land(sim, node, value);
+        const flow: usize = @intCast(value >> 32);
+        const e = &w.flows[flow].ends[@intCast(node)];
+        if (@as(u32, @truncate(value)) != e.gen) return;
+        try w.pump(sim, flow, @intCast(node));
+    }
+
+    fn onMessage(ctx: *anyopaque, sim: *netsim.Sim, node: netsim.NodeId, _: netsim.NodeId, payload: []const u8) anyerror!void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        const a = w.n.arrive(node, payload) orelse return;
+        const h = std.mem.bytesToValue(Header, a.bytes[0..@sizeOf(Header)]);
+        const f = &w.flows[h.flow];
+        const e = &f.ends[@intCast(node)];
+        const now = sim.timeNow() * 1000;
+        const pn: u62 = @intCast(h.pn);
+        switch (e.r.packetReceived(now, .application, pn, h.eliciting != 0, a.ecn)) {
+            .new => {
+                e.received += 1;
+                try testing.expect(!e.got.isSet(pn));
+                e.got.set(pn);
+                if (sim.timeNow() >= w.s.measure_from_us and node == 1) f.counted += mss;
+                const rest = a.bytes[@sizeOf(Header)..];
+                if (rest.len > 0 and rest[0] != 0) {
+                    const parsed = try frame.parse(rest);
+                    _ = try e.r.ackReceived(w.gpa, now, .application, &parsed.frame.ack, &e.l);
+                }
+            },
+            .duplicate => e.duplicates += 1,
+            .too_old => e.too_old += 1,
+        }
+        try w.pump(sim, h.flow, @intCast(node));
+    }
+
+    fn pump(w: *World, sim: *netsim.Sim, flow: usize, side: u1) !void {
+        const f = &w.flows[flow];
+        const e = &f.ends[side];
+        const now = sim.timeNow() * 1000;
+        const due = try e.r.handleTimeout(now, &e.l);
+        try check.timeoutHandled(&e.r, now);
+        e.probes += due.probes[2];
+        e.probe_events += @intFromBool(due.probes[2] != 0);
+        if (e.sender and sim.timeNow() >= e.starts_us) {
+            while (true) {
+                if (f.fixed_window) |n| {
+                    e.r.path().congestion.cubic.window = n;
+                    e.r.path().congestion.cubic.threshold = n;
+                }
+                if (e.probes > 0) e.probes -= 1 else if (e.r.mayTransmit(now) != .octets) break;
+                try w.send(sim, flow, side, true);
+            }
+        }
+        while (e.probes > 0) : (e.probes -= 1) try w.send(sim, flow, side, true);
+        if (e.r.ackDue(.application)) {
+            e.acks_sent += 1;
+            // Now and then something to acknowledge, so that old ranges can be forgotten (§13.2.4).
+            try w.send(sim, flow, side, e.acks_sent % 32 == 0);
+        }
+        e.table_peak = @max(e.table_peak, e.r.spaces[2].sent.len);
+        e.ring_peak = @max(e.ring_peak, e.r.spaces[2].sent.ring.len);
+        e.gen +%= 1;
+        if (e.r.nextTimeout()) |t| {
+            try sim.setTimer(side, std.math.divCeil(u64, t - now, 1000) catch unreachable, timer_end | flow << 32 | e.gen);
+        }
+    }
+
+    fn send(w: *World, sim: *netsim.Sim, flow: usize, side: u1, eliciting: bool) !void {
+        const e = &w.flows[flow].ends[side];
+        const now = sim.timeNow() * 1000;
+        const pn = try e.r.nextPacketNumber(.application);
+        var buf: [@sizeOf(Header) + 1200]u8 = @splat(0);
+        buf[0..@sizeOf(Header)].* = std.mem.toBytes(Header{ .flow = @intCast(flow), .eliciting = @intFromBool(eliciting), .pn = pn });
+        var len: usize = @sizeOf(Header);
+        var acked: ?u62 = null;
+        if (e.r.ackPending(.application)) if (e.r.writeAck(now, .application, buf[len..])) |a| {
+            len += a.len;
+            acked = a.largest;
+            e.longest_ack = @max(e.longest_ack, a.len);
+        };
+        if (e.sender) len = @max(len, wire);
+        const size: u16 = if (e.sender) mss else @intCast(len);
+        const ecn = e.r.ecnToSend();
+        while (e.ids.items.len <= pn) try e.ids.append(w.gpa, std.math.maxInt(u64));
+        const record: check.Record = if (eliciting) try e.l.add() else .{ .id = std.math.maxInt(u64) };
+        e.ids.items[@intCast(pn)] = record.id;
+        try e.r.packetSent(w.gpa, now, .application, .{ .size = size, .ack_eliciting = eliciting, .ecn = ecn, .acked = acked, .record = record });
+        const local = if (side == 0) net.client_local[0] else net.server_addr;
+        const remote = if (side == 0) net.server_addr else w.n.public[0];
+        try w.n.send(sim, side, local, remote, ecn, buf[0..len]);
+        if (side == 0 and w.n.profile.up.rate != null) {
+            // `send` has just taken out what is gone by now.
+            const q = &w.n.queues[0];
+            const waiting = q.left.items.len - q.head;
+            w.queue_peak = @max(w.queue_peak, waiting);
+            w.queue_sum += waiting;
+            w.queue_seen += 1;
+        }
+    }
+
+    /// Percent of the bottleneck that arrived as new packets.
+    fn utilization(w: *const World, flow: usize) u64 {
+        const span = w.s.seconds * sec - w.s.measure_from_us;
+        return w.flows[flow].counted * 100 / (w.n.profile.up.rate.? * scale * span / sec);
+    }
+
+    /// Packets given up that had arrived all the same.
+    fn spurious(w: *const World, flow: usize) usize {
+        const f = &w.flows[flow];
+        var n: usize = 0;
+        for (f.ends[0].ids.items, 0..) |id, pn| {
+            if (id == std.math.maxInt(u64)) continue;
+            if (f.ends[0].l.fates.items[@intCast(id)] == .lost and f.ends[1].got.isSet(pn)) n += 1;
+        }
+        return n;
+    }
+
+    fn say(w: *const World, name: []const u8) void {
+        if (testkit.getEnv("QUIC_RECOVERY_STATS") == null) return;
+        std.debug.print("{s}: ", .{name});
+        for (w.flows, 0..) |*f, i| {
+            const a = &f.ends[0];
+            const b = &f.ends[1];
+            std.debug.print("[{t} {d} %, sent {d}, lost {d}, spurious {d}, received {d}, dup {d}, too old {d}, ack {d} octets, table {d}/{d}, probes {d}, acks {d}] ", .{
+                a.r.algorithm, if (w.n.profile.up.rate != null) w.utilization(i) else 0, a.l.fates.items.len, a.l.count(.lost), w.spurious(i),
+                b.received,    b.duplicates,                                             b.too_old,           b.longest_ack,    a.table_peak,
+                a.ring_peak,   a.probe_events,                                           b.acks_sent,
+            });
+        }
+        std.debug.print("queue peak {d}, mean {d}; dropped {d}, marked {d}\n", .{ w.queue_peak, w.queue_sum / @max(1, w.queue_seen), w.n.stats.drops(.queue), w.n.stats.marked });
+    }
+};
+
+/// 10 Mbit/s and 40 ms: a bandwidth delay product of 42 packets.
+fn link(l: net.Link) net.Profile {
+    var up = l;
+    up.delay_us = 20_000;
+    up.rate = 1_250_000 / scale;
+    return .{ .name = "bottleneck", .up = up, .down = .{ .delay_us = 20_000 } };
+}
+
+test "bottleneck: NewReno and CUBIC fill the link and leave the queue in peace" {
+    const Case = struct { name: []const u8, l: net.Link, least: [2]u64 };
+    for ([_]Case{
+        .{ .name = "queue of one BDP", .l = .{ .queue_limit = 42 }, .least = .{ 90, 90 } },
+        .{ .name = "queue of a quarter BDP", .l = .{ .queue_limit = 10 }, .least = .{ 70, 80 } },
+        .{ .name = "one BDP, 0.1 % loss", .l = .{ .queue_limit = 42, .loss_pm = 1 }, .least = .{ 80, 85 } },
+    }) |c| {
+        for ([_]congestion.Algorithm{ .new_reno, .cubic }, c.least) |algorithm, least| {
+            const profile = link(c.l);
+            const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{algorithm}, .seconds = 30, .measure_from_us = 2 * sec });
+            defer w.deinit();
+            try w.run();
+            w.say(c.name);
+            try testing.expect(w.utilization(0) >= least);
+            // Overflow is the signal, not the way of life: under 2 % of the packets.
+            try testing.expect(w.n.stats.drops(.queue) * 50 < w.flows[0].ends[0].l.fates.items.len);
+            try testing.expectEqual(@as(usize, 0), w.spurious(0));
+        }
+    }
+}
+
+test "bottleneck: CE marks keep a queue short that nothing else bounds" {
+    for ([_]congestion.Algorithm{ .new_reno, .cubic }) |algorithm| {
+        const Case = struct { ecn: net.EcnPath, bounded: bool };
+        for ([_]Case{ .{ .ecn = .keep, .bounded = true }, .{ .ecn = .erase, .bounded = false } }) |c| {
+            const profile = link(.{ .queue_limit = 1_000_000, .mark_at = 20, .ecn = c.ecn });
+            const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{algorithm}, .seconds = 30, .measure_from_us = 2 * sec });
+            defer w.deinit();
+            try w.run();
+            w.say(if (c.bounded) "marks" else "marks erased");
+            try testing.expect(w.utilization(0) >= 90);
+            try testing.expectEqual(@as(u64, 0), w.n.stats.drops(.queue));
+            const state = w.flows[0].ends[0].r.path().ecn.state;
+            if (c.bounded) {
+                try testing.expectEqual(.capable, state);
+                // After slow start: the marking point and one round trip of growth.
+                try testing.expect(w.queue_sum / w.queue_seen < 25);
+                try testing.expect(w.queue_peak < 150);
+                try testing.expect(w.n.stats.marked > 0);
+            } else {
+                // The peer counts none of the marks sent: validation fails and ECN is off.
+                try testing.expectEqual(.failed, state);
+                try testing.expect(w.queue_peak > 200);
+            }
+        }
+    }
+}
+
+test "bottleneck: two flows share within a factor of two, also when one comes later" {
+    const Case = struct { a: congestion.Algorithm, b: congestion.Algorithm, late: u64 };
+    for ([_]Case{
+        .{ .a = .new_reno, .b = .new_reno, .late = 0 },
+        .{ .a = .cubic, .b = .cubic, .late = 0 },
+        .{ .a = .new_reno, .b = .new_reno, .late = 10 },
+        .{ .a = .cubic, .b = .cubic, .late = 10 },
+        .{ .a = .cubic, .b = .new_reno, .late = 0 },
+    }) |c| {
+        var shares: [2]u64 = .{ 0, 0 };
+        // A single run can lock two deterministic flows into step.
+        for (0..2) |i| {
+            const profile = link(.{ .queue_limit = 42, .jitter_us = 200 * (i + 1) });
+            const w: *World = try .init(testing.allocator, &profile, .{ .algorithms = &.{ c.a, c.b }, .second_starts_us = c.late * sec, .seconds = 45, .measure_from_us = 20 * sec, .seed = i + 1 });
+            defer w.deinit();
+            try w.run();
+            w.say("two flows");
+            const x = w.utilization(0);
+            const y = w.utilization(1);
+            try testing.expect(x + y >= 90);
+            shares[0] += x;
+            shares[1] += y;
+        }
+        try testing.expect(shares[0] <= 2 * shares[1] and shares[1] <= 2 * shares[0]);
+    }
+}
+
+test "an honest peer: a 6 MiB window, 5 % loss both ways, reordering" {
+    // 5243 packets in flight on 100 ms: 500 Mbit/s. No queue; the controller is held at the window,
+    // which no real one would keep at such a loss, so that every bound sees the worst.
+    const Case = struct { name: []const u8, up: net.Link, blackouts: []const net.Window = &.{}, spurious_pm: u64 };
+    const base: net.Link = .{ .delay_us = 50_000, .loss_pm = 50 };
+    var jittery = base;
+    jittery.reorder_pm = 20;
+    jittery.reorder_us = 3_000;
+    var wild = base;
+    wild.reorder_pm = 50;
+    wild.reorder_us = 60_000;
+    for ([_]Case{
+        .{ .name = "in order", .up = base, .spurious_pm = 0 },
+        .{ .name = "2 % late by up to 3 ms", .up = jittery, .spurious_pm = 25 },
+        .{ .name = "5 % late by up to 60 ms", .up = wild, .spurious_pm = 60 },
+    }) |c| {
+        const profile: net.Profile = .{ .name = c.name, .up = c.up, .down = .{ .delay_us = 50_000, .loss_pm = 50 }, .blackouts = c.blackouts };
+        const w: *World = try .init(testing.allocator, &profile, .{ .fixed_window = 6 << 20, .seconds = 2 });
+        defer w.deinit();
+        try w.run();
+        w.say(c.name);
+        const a = &w.flows[0].ends[0];
+        const b = &w.flows[0].ends[1];
+        const sent = a.l.fates.items.len;
+        // Progress: 95 % of what was sent arrives, and nearly a window each round trip leaves.
+        try testing.expect(b.received > sent * 85 / 100 - 5300);
+        try testing.expect(sent > 15 * 5000);
+        // Nothing that was received stays unacknowledged except what overtaking explains.
+        try testing.expect(w.spurious(0) * 1000 <= sent * c.spurious_pm);
+        try testing.expectEqual(@as(usize, 0), b.too_old);
+        // The table holds the window and no more.
+        try testing.expect(a.table_peak <= 5243 + 700);
+        try testing.expect(a.ring_peak <= 8192);
+    }
+}
