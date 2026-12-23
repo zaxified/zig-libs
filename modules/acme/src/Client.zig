@@ -29,6 +29,7 @@
 //! thread at a time — they share the account state machine.
 
 const std = @import("std");
+const jsontext = @import("jsontext");
 const testkit = @import("testkit");
 const http = @import("http");
 const datefmt = @import("datefmt");
@@ -2209,6 +2210,9 @@ fn ensureDirectory(c: *Client) Error!void {
         // member of a shape we do not read, must not make the CA unusable.
         meta: ?std.json.Value = null,
     };
+    // `meta` is read as a `std.json.Value`, whose object map cannot be seeded:
+    // bound the members before a CA's colliding keys are hashed.
+    jsontext.checkLimits(body, .{}) catch return error.MalformedResponse;
     const parsed = std.json.parseFromSlice(DirectoryJson, c.gpa, body, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -6398,6 +6402,36 @@ test "review M2: a CA that stalls mid-body ends in Timeout (body_timeout_ms)" {
     const t0 = std.Io.Clock.awake.now(io);
     try testing.expectError(error.Timeout, c.profiles());
     try testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 5000);
+}
+
+test "a directory with an object of more than 1000 members is MalformedResponse" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try body.appendSlice(testing.allocator, "{\"newNonce\":\"http://a/n\",\"newAccount\":\"http://a/a\",\"newOrder\":\"http://a/o\",\"meta\":{\"x0\":0");
+    for (1..1001) |i| try body.print(testing.allocator, ",\"x{d}\":0", .{i});
+    try body.appendSlice(testing.allocator, "}}");
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err|
+        return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const response = try testing.allocator.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.items.len, body.items });
+    defer testing.allocator.free(response);
+    var peer: OneShotPeer = .{ .io = io, .listener = &listener, .response = response, .hold = false };
+    const th = try std.Thread.spawn(.{}, OneShotPeer.run, .{&peer});
+    defer th.join();
+    defer peer.release(port);
+    var transport = http.Client.init(io, testing.allocator, .{});
+    defer transport.deinit();
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    var url_buf: [64]u8 = undefined;
+    var c = try oneShotClient(io, &transport, port, &account_key, &url_buf, .{});
+    defer c.deinit();
+    try testing.expectError(error.MalformedResponse, c.profiles());
 }
 
 test "review L9: a directory whose meta is null, or a profile's description not a string, still loads" {

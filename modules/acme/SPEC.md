@@ -269,6 +269,8 @@ the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of
   maps costs one storage read; only a base64url token (HTTP-01) or a hostname SNI (TLS-ALPN-01) reaches storage.
 - **Directory `meta`** is parsed into a `std.json.Value` (bounded by the 1 MiB body, freed after use).
 
+**Object members (2026-12-23).** The directory is the one answer read into a `std.json.Value` (`meta`): `jsontext.checkLimits` (1000 members per object, sum of members² at most 4e8) runs before the parse, since that map has a fixed hash seed. The other answers are typed and skip unknown members.
+
 ## Verification
 
 Run: `scripts/modtest acme` (`zig build test-acme`) — all offline + loopback, no real CA is ever contacted by the

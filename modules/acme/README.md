@@ -14,7 +14,7 @@ renewal predicate.
   refill from every response, badNonce retry, POST-as-GET) and certbot's
   flow shape. Wire behavior straight from RFC 8555 (+ RFC 7515 JWS,
   RFC 7638 JWK thumbprint, RFC 2986 PKCS#10, RFC 5915 EC keys).
-- **Deps:** `http` (all ACME requests via `http.Client`; the challenge
+- **Deps:** `jsontext` (the object-member bound before a parse), `http` (all ACME requests via `http.Client`; the challenge
   server is `http.Server`), `router` (the challenge responder middleware),
   `p256` / `p384` / `p521` (the ES256 / ES384 / ES512 account and certificate
   key types), `rsa` (RS256 keys), `entropy` (key generation), `datefmt` (RFC
