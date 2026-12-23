@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** documented and pinned by a test: an ACK whose largest
+  number is a packet with nothing but an ACK gives `quic.recovery` no RTT sample.
+
 - **2026-12-23** — **ADDITIVE:** `quic.recovery.Sent.mtu_probe`: the loss of a path MTU probe is
   reported without a congestion reaction (RFC 9000 §14.4).
 

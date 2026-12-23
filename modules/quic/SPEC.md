@@ -206,6 +206,10 @@ The cube root in CUBIC's K is exact to one unit of 1/1024 s, rounded down.
 - A larger datagram size lifts window and threshold to the minimum window of the new size, and with nothing in
   flight the window never holds a datagram back: only an ACK could open it, and none would come. A smaller size
   grows nothing.
+- **No RTT sample when the largest acknowledged number is a packet with nothing but an ACK**, although something
+  ack-eliciting is newly acknowledged (§5.1 would take one). Such a packet has no entry, so no send time. Effect:
+  at an endpoint that mostly receives, RTT and probe timeout follow a change of the path late; the probe it then
+  sends is ack-eliciting and its ACK gives a sample (→ Backlog).
 - After persistent congestion the minimum RTT starts again with the latest sample (§5.2 permits it).
 - A Retry starts window and round trip afresh and voids everything sent; packet numbers go on.
 - There is no "send one packet at once after a loss" (§7.3.2 permits it, nothing needs it here).
@@ -365,6 +369,8 @@ connection, so the card says "not measured".
   a call asks the peer for a rate.
 - **Reordering threshold that adapts** (RFC 9002 §6.1.1 permits it) — needs the same memory of lost packets as the
   undo; `packet_threshold` becomes a field of `Path`.
+- **RTT from an ACK whose largest number is ACK-only** (§5.1) — a small ring per space of number and send time of the
+  last such packets, sampled when `ack.largest` matches one and something ack-eliciting is newly acknowledged.
 - **An ACK of ours that is never acknowledged** keeps up to 32 old ranges in every frame. A receiver that sends
   nothing else should add a PING now and then (RFC 9000 §13.2.4): the connection's decision.
 - **Streams** (reassembly, send buffer, flow control, stream table, priorities).

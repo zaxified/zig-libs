@@ -1195,3 +1195,20 @@ test "a lost MTU probe is reported and is no sign of congestion (RFC 9000 14.4)"
     _ = try s.ackOne(.application, b, b);
     try testing.expectEqual(@as(u64, 70 * ms), s.r.path().rtt.latest);
 }
+
+test "an acknowledgment whose largest number is ACK-only samples no RTT and harms nothing" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    s.now += 100 * ms;
+    _ = try s.ackOne(.application, 0, 0);
+    const before = s.r.path().rtt;
+    _ = try s.send(.application, .{});
+    _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40 });
+    s.now += 500 * ms;
+    const out = try s.ackOne(.application, 1, 2);
+    try testing.expectEqual(@as(usize, 1), out.acked);
+    try testing.expectEqual(@as(usize, 0), out.lost);
+    try testing.expectEqualDeep(before, s.r.path().rtt);
+    try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
+}
