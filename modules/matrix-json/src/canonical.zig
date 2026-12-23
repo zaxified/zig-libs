@@ -34,8 +34,9 @@ pub const default_max_members: usize = 10_000;
 pub const ParseOptions = struct {
     max_depth: usize = default_max_depth,
     /// Most members of any one object, checked before the parse together with a
-    /// budget on the sum of members² over the text
-    /// (`jsontext.default_max_probe_work`): `std.json`'s object map has a fixed
+    /// budget on the sum of members² over the text (`jsontext.probeWorkBudget`:
+    /// it grows with the text and is never below this cap squared, so raising
+    /// the cap lets one object of that size through): `std.json`'s object map has a fixed
     /// hash seed, so keys chosen to collide cost the square of the count. The
     /// default is above what Matrix answers need (power levels, `/keys/query`
     /// and `/sync` maps pass 1000).
@@ -43,7 +44,14 @@ pub const ParseOptions = struct {
     duplicate_keys: DuplicateKeys = .reject,
 };
 
-pub const ParseError = Allocator.Error || error{ InvalidJson, DuplicateKey, TooDeep };
+pub const ParseError = Allocator.Error || error{
+    InvalidJson,
+    DuplicateKey,
+    TooDeep,
+    /// An object over `ParseOptions.max_members`, or a text over the work
+    /// budget that goes with it. Raising `max_members` lifts both.
+    TooManyMembers,
+};
 
 /// Parse `text` into a `std.json.Value` whose numbers are exact.
 ///
@@ -66,7 +74,7 @@ pub const ParseError = Allocator.Error || error{ InvalidJson, DuplicateKey, TooD
 /// The result points only into `arena`, not into `text`; free it with the arena.
 pub fn parse(arena: Allocator, text: []const u8, options: ParseOptions) ParseError!Value {
     if (!jsontext.depthWithin(text, options.max_depth)) return error.TooDeep;
-    jsontext.checkLimits(text, .{ .max_members = options.max_members }) catch return error.InvalidJson;
+    jsontext.checkLimits(text, .{ .max_members = options.max_members }) catch return error.TooManyMembers;
     var value = std.json.parseFromSliceLeaky(Value, arena, text, .{
         .parse_numbers = false,
         .allocate = .alloc_always,
@@ -513,9 +521,9 @@ test "parse: an object over max_members is refused before the parse" {
     const a = arena.allocator();
     _ = try parse(a, try wideObject(a, "", default_max_members), .{});
     const over = try wideObject(a, "", default_max_members + 1);
-    try std.testing.expectError(error.InvalidJson, parse(a, over, .{}));
+    try std.testing.expectError(error.TooManyMembers, parse(a, over, .{}));
     _ = try parse(a, over, .{ .max_members = default_max_members + 1 });
-    try std.testing.expectError(error.InvalidJson, parse(a, "{\"a\":1,\"b\":2}", .{ .max_members = 1 }));
+    try std.testing.expectError(error.TooManyMembers, parse(a, "{\"a\":1,\"b\":2}", .{ .max_members = 1 }));
 }
 
 /// `{<prefix>"x0":0,...}` with `n` members after `prefix`.

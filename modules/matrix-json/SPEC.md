@@ -77,7 +77,7 @@ Signatures: ruma verifies with dalek's `verify`, this module with the stricter `
 - Media IDs: `A-Z a-z 0-9 - _` only, so one placed in a request path cannot leave its segment.
 - Base64 with non-zero spare bits is refused, as vodozemac refuses it; padding is optional, so compare decoded bytes. The published test key's text has such bits.
 
-**Object members (2026-12-23).** `parse` runs `jsontext.checkLimits` before the parse: `ParseOptions.max_members` (default 10 000, above what power levels, `/keys/query` and `/sync` maps need) per object and a sum of members² of at most 4e8 (about 0.9 s of a full hash collision, whatever the size). `std.json`'s object map has a fixed hash seed.
+**Object members (2026-12-23).** `parse` runs `jsontext.checkLimits` before the parse: `ParseOptions.max_members` (default 10 000, above what power levels, `/keys/query` and `/sync` maps need) per object and a sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap); over either it is `error.TooManyMembers`. `std.json`'s object map has a fixed hash seed.
 
 **Mutation delta (2026-12-23):** 1 mutant over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
