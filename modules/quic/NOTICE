@@ -1,0 +1,10 @@
+quic — provenance note
+
+No third-party source is ported or copied, and this file carries no condition.
+
+- ngtcp2 (MIT, https://github.com/ngtcp2/ngtcp2) is the reference for behaviour where the RFCs
+  leave a choice.
+- quinn-proto (MIT OR Apache-2.0, https://github.com/quinn-rs/quinn) is the model of the API shape.
+- quic-go (MIT, https://github.com/quic-go/quic-go) was run, through tools/quicgo-vectors, to
+  serialize the frames and transport parameters in src/quicgo_vectors.zig. The octets are its
+  output for values chosen here.
