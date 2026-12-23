@@ -6,9 +6,9 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs, loss recovery and congestion control; no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (260/266, 6 eq) · src a634e2ffac90ed57
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (590/598, 8 eq) · src 1f26234a5c83eae1
 
-**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; recovery with an arbitrary peer and clock; 520,000 seeds) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver)
+**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; recovery with an arbitrary peer and clock; 520,000 seeds) · ct n/a — holds no key; the seed of the packet numbers left out goes through SipHash and is compared with nothing, and which numbers are missing shows on the wire anyway; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver)
 
 **Performance:** not measured
 
@@ -246,6 +246,11 @@ number of times. `congestion_vectors_test` compares CUBIC with HyStart++ with cu
 (limit 1 %, all six agree to the octet or within 0.01 %). `recovery_net_test` is the bottleneck, `recovery_test`
 the rules and attacks, `recovery_parts_test` the tables against naive models, `recovery_check` the invariants after
 every step. The fuzz driver is `quic-recovery`.
+
+**Mutation 2026-12-23, delta of the recovery (332 mutants of the seven new source files):** 330 killed, 2 equivalent,
+0 open. Equivalent: leaving out the early end once no packet of the table is left (cost only); visiting the entry of
+the largest number in the search for losses (it is settled by then). Seventy-nine of the first pass survived: tests
+were added for them, or the statement was found to have no effect and removed. No defect behind them.
 
 ## Simulation rig (test only)
 
