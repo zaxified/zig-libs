@@ -357,6 +357,8 @@ pub const ConnectionInfo = struct {
     version: tls.ProtocolVersion = .tls_1_3,
     cipher_suite: tls.CipherSuite = @fromBackingInt(@intCast(0)),
     negotiated_group: ?tls.NamedGroup = null,
+    /// Over QUIC a copy in `storage`; over TCP the caller's own slice, one of
+    /// `Options.alpn_protocols`.
     alpn_protocol: ?[]const u8 = null,
     hello_retry_request: bool = false,
     did_resume: bool = false,
@@ -377,6 +379,12 @@ pub const ConnectionInfo = struct {
     ocsp_response: []const u8 = "",
     scts_buf: [max_scts][]const u8 = undefined,
     scts_len: usize = 0,
+    /// The certificates of the session on offer (`hold`), one after the other
+    /// at the end of `storage`; null when they do not fit there. For the
+    /// handshake only.
+    held_chain: ?[]const u8 = null,
+    held_lens: [session.max_chain_len]u16 = undefined,
+    held_count: usize = 0,
 
     pub const max_scts = 16;
 
@@ -418,11 +426,48 @@ pub const ConnectionInfo = struct {
     }
 
     fn keep(ci: *ConnectionInfo, bytes: []const u8) error{ConnectionInfoTooSmall}![]const u8 {
-        if (ci.storage.len - ci.used < bytes.len) return error.ConnectionInfoTooSmall;
+        const room = ci.storage.len - ci.used;
+        if (room < bytes.len) return error.ConnectionInfoTooSmall;
+        // What is held gives way: whether it is needed is not known yet.
+        if (ci.held_chain) |h| if (room - bytes.len < h.len) {
+            ci.held_chain = null;
+        };
         const out = ci.storage[ci.used..][0..bytes.len];
         @memcpy(out, bytes);
         ci.used += bytes.len;
         return out;
+    }
+
+    /// The chain kept with `e`, the session about to be offered, copied while
+    /// the caller holds the cache lock: by the time the server accepts,
+    /// another connection may have the entry.
+    fn hold(ci: *ConnectionInfo, e: *const ClientSession) void {
+        var buf: [session.max_chain_len][]const u8 = undefined;
+        const chain = e.chain(&buf);
+        var n: usize = 0;
+        for (chain, ci.held_lens[0..chain.len]) |der, *len| {
+            len.* = @intCast(der.len);
+            n += der.len;
+        }
+        ci.held_count = chain.len;
+        if (n > ci.storage.len - ci.used) return;
+        const at = ci.storage[ci.storage.len - n ..];
+        @memcpy(at, e.chain_buf[0..n]);
+        ci.held_chain = at;
+    }
+
+    /// The server accepted the session on offer: what was held becomes
+    /// `peerCertificates`.
+    fn takeHeld(ci: *ConnectionInfo) error{ConnectionInfoTooSmall}!void {
+        const held = ci.held_chain orelse return error.ConnectionInfoTooSmall;
+        var rest = ci.storage[ci.used..][0..held.len];
+        @memmove(rest, held);
+        ci.used += held.len;
+        for (ci.held_lens[0..ci.held_count], ci.peer_certificates_buf[0..ci.held_count]) |n, *der| {
+            der.* = rest[0..n];
+            rest = rest[n..];
+        }
+        ci.peer_certificates_len = ci.held_count;
     }
 
     fn reset(ci: *ConnectionInfo) void {
@@ -720,8 +765,9 @@ pub const InitError = error{
     /// The ClientHello (shares, host, ALPN, a cookie, tickets) would exceed
     /// `hello.max_len`.
     ClientHelloTooLarge,
-    /// The cache entry this connection resumed was replaced by another
-    /// connection before the handshake ended; connect again.
+    /// Not returned since 2026-12-23 (before: another connection had taken
+    /// the cache entry this one resumed): the session view's certificates are
+    /// copied with the ticket.
     SessionReplaced,
     /// `host` over 255 bytes (RFC 6066 §3: a HostName is at most 2^8 - 1
     /// in practice, DNS names 253): it would not fit the ClientHello.
@@ -783,6 +829,154 @@ pub fn initInto(out: *Client, input: *Reader, output: *Writer, options: Options)
 
 fn initIntoBody(out: *Client, input: *Reader, output: *Writer, options: Options) InitError!void {
     out.* = try initBody(input, output, options);
+}
+
+/// zig-libs tlsclient: what the handshake keeps of the server's Certificate message
+/// (`acceptServerCertificate`).
+const ServerCertificate = struct {
+    /// The leaf's key, for the CertificateVerify (TLS 1.2: the
+    /// ServerKeyExchange) signature.
+    public_key: CertificatePublicKey = undefined,
+    /// The certificates as sent, leaf first: slices into the message.
+    chain: [verify.max_chain_len][]const u8 = undefined,
+    chain_len: usize = 0,
+    /// The leaf's notAfter (seconds).
+    not_after: i64 = std.math.maxInt(i64),
+
+    pub fn certificates(sc: *const ServerCertificate) []const []const u8 {
+        return sc.chain[0..sc.chain_len];
+    }
+};
+
+/// zig-libs tlsclient: the server's Certificate message judged: every certificate well-formed,
+/// the leaf for `cert_host`, the chain per `options.ca`; the session view
+/// (`options.connection_info`) gets the chain, the path and the leaf's
+/// OCSP response and SCTs. `hsd`: the message body. `ech_rejected`:
+/// `cert_host` is the ECH public name, checked whatever `options.host` says.
+/// Returns the certificate_list. The one place a server's chain is accepted,
+/// for every transport.
+fn acceptServerCertificate(out: *ServerCertificate, options: *const Options, version: tls.ProtocolVersion, hsd: *tls.Decoder, cert_host: []const u8, ech_rejected: bool, now_sec: i64) InitError!tls.Decoder {
+    const info = options.connection_info;
+    switch (version) {
+        .tls_1_3 => {
+            try hsd.ensure(1 + 3);
+            const cert_req_ctx_len = hsd.decode(u8);
+            if (cert_req_ctx_len != 0) return error.TlsIllegalParameter;
+        },
+        .tls_1_2 => try hsd.ensure(3),
+        else => unreachable,
+    }
+    const certs_size = hsd.decode(u24);
+    const certs = try hsd.sub(certs_size);
+
+    const peer_chain = &out.chain;
+    var peer_chain_len: usize = 0;
+    var cert_index: usize = 0;
+    // The leaf as std parses it; null when std cannot (a certificate whose
+    // own signature is RSASSA-PSS), whose key and expiry come from x509.
+    var prev_cert: ?Certificate.Parsed = null;
+    var leaf_expiry: u64 = 0;
+    var certs_decoder = certs;
+    while (!certs_decoder.eof()) {
+        try certs_decoder.ensure(3);
+        const cert_size = certs_decoder.decode(u24);
+        const certd = try certs_decoder.sub(cert_size);
+
+        if (version == .tls_1_3) {
+            try certs_decoder.ensure(2);
+            const total_ext_size = certs_decoder.decode(u16);
+            const all_extd = try certs_decoder.sub(total_ext_size);
+            // zig-libs tlsclient: the leaf's OCSP response and
+            // SCTs ride in its entry (RFC 8446 §4.4.2.1).
+            if (cert_index == 0) if (info) |ci| try leafEntryExtensions(ci, all_extd, options.request_ocsp, options.request_scts);
+        }
+
+        // zig-libs tlsclient: every certificate is proven
+        // well-formed before std's parser sees it, and the
+        // chain is judged whole after this loop -- see
+        // verify.zig. (std: parse bare, verify link by link.)
+        const der = certd.rest();
+        try verify.checkWellFormed(der);
+        if (peer_chain_len == verify.max_chain_len) return error.TlsCertificateNotVerified;
+        peer_chain[peer_chain_len] = der;
+        peer_chain_len += 1;
+
+        if (cert_index == 0) {
+            // zig-libs tlsclient: std's parser refuses a
+            // certificate signed with RSASSA-PSS (an OID it
+            // does not know); its key and expiry are read
+            // with x509 then, whose chain check handles PSS.
+            const parsed: ?Certificate.Parsed = (Certificate{ .buffer = der, .index = 0 }).parse() catch |e| switch (e) {
+                error.CertificateHasUnrecognizedObjectId => null,
+                else => return e,
+            };
+            // Verify the host on the first certificate.
+            // zig-libs tlsclient: Go's rules via `x509.hostname`
+            // (RFC 9525): SAN only -- no commonName fallback,
+            // which std's `verifyHostName` still had -- and IP
+            // hosts against iPAddress entries, which std could
+            // not match at all.
+            switch (options.host) {
+                .no_verification => {},
+                .explicit => x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
+                    error.CertificateHostMismatch => error.CertificateHostMismatch,
+                    else => error.TlsCertificateNotVerified,
+                },
+            }
+            // zig-libs tlsclient: ECH declined -- the public
+            // name is checked even without host verification
+            // (Go checks it whatever InsecureSkipVerify says).
+            if (ech_rejected and options.host == .no_verification) x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
+                error.CertificateHostMismatch => error.CertificateHostMismatch,
+                else => error.TlsCertificateNotVerified,
+            };
+
+            // Keep track of the public key for the
+            // certificate_verify message later.
+            if (parsed) |subject| {
+                try out.public_key.init(.ofStd(subject.pub_key_algo), subject.pubKey());
+                leaf_expiry = subject.validity.not_after;
+            } else {
+                // zig-libs tlsclient (2026-12-03): an ML-DSA
+                // leaf, which std's parser does not know, too.
+                const spki = x509.spkiOf(der) catch return error.TlsCertificateNotVerified;
+                const algo = KeyAlgo.ofSpki(spki) orelse return error.TlsCertificateNotVerified;
+                try out.public_key.init(algo, spki.key_bits);
+                leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
+            }
+            prev_cert = parsed;
+        }
+        cert_index += 1;
+    }
+
+    // An empty list: nothing to trust (std left the state
+    // at .certificate and failed on the next message).
+    if (peer_chain_len == 0) return error.TlsCertificateNotVerified;
+    out.chain_len = peer_chain_len;
+    out.not_after = std.math.cast(i64, leaf_expiry) orelse std.math.maxInt(i64);
+    // zig-libs tlsclient: the session view keeps the chain.
+    if (info) |ci| for (peer_chain[0..peer_chain_len]) |der| {
+        ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
+        ci.peer_certificates_len += 1;
+    };
+    switch (options.ca) {
+        .no_verification => {},
+        .self_signed => {
+            // The leaf against its own key. A certificate
+            // std cannot read is checked by x509 when it
+            // is ML-DSA, and refused otherwise (RSASSA-PSS).
+            try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
+        },
+        .bundle => |ca| {
+            try ca.lock.lockShared(ca.io);
+            defer ca.lock.unlockShared(ca.io);
+            if (info) |ci| {
+                var path: [verify.max_path_len][]const u8 = undefined;
+                try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
+            } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
+        },
+    }
+    return certs;
 }
 
 /// zig-libs tlsclient: TLS 1.2 resumption -- as Go does, a handshake that
@@ -914,8 +1108,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
             if (!storedChainValid(e, &options, host, @divFloor(now_ms, 1000))) {
                 _ = cache.drop(host);
             } else {
-                offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(@intCast(now_ms - e.received_ms), e.ticket_age_add) };
+                offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(now_ms), e.ticket_age_add) };
                 @memcpy(offer.?.ticket_buf[0..e.ticket_len], e.ticket());
+                if (info) |ci| ci.hold(e);
             }
         };
     };
@@ -946,6 +1141,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     offer12 = .{ .entry = e, .generation = e.generation, .ticket_len = e.ticket_len, .suite = e.suite12, .ems = e.ems12, .group = e.group12 };
                     @memcpy(offer12.?.master[0..], e.resumption_secret[0..48]);
                     @memcpy(offer12.?.ticket_buf[0..e.ticket_len], e.ticket());
+                    if (info) |ci| ci.hold(e);
                     track.* = e.generation;
                 }
             }
@@ -1007,20 +1203,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     var tls_version: tls.ProtocolVersion = .tls_1_0;
     var chain: Certificate.Chain = if (Certificate.Chain != void) .empty;
     defer if (Certificate.Chain != void) chain.deinit();
-    // These are used for two purposes:
-    // * Detect whether a certificate is the first one presented, in which case
-    //   we need to verify the host name.
-    var cert_index: usize = 0;
-    // * Flip back and forth between the two cleartext buffers in order to keep
-    //   the previous certificate in memory so that it can be verified by the
-    //   next one.
+    // Flip back and forth between the two cleartext buffers in order to keep
+    // the certificates in memory (`server_cert.chain`) until `init` returns.
     var cert_buf_index: usize = 0;
     var write_seq: u64 = 0;
     var read_seq: u64 = 0;
-    // The leaf as std parses it; null when std cannot (a certificate whose
-    // own signature is RSASSA-PSS), whose key and expiry come from x509.
-    var prev_cert: ?Certificate.Parsed = null;
-    var leaf_expiry: u64 = 0;
     const CipherState = enum {
         /// No cipher is in use
         cleartext,
@@ -1051,7 +1238,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // zig-libs tlsclient: ALPN -- the server's choice, one of ours.
     var alpn_selected: ?[]const u8 = null;
     var handshake_cipher: cipher.HandshakeCipher = undefined;
-    var main_cert_pub_key: CertificatePublicKey = undefined;
+    // zig-libs tlsclient: the leaf's key, the chain and the leaf's expiry
+    // (resumption keeps the last two); the slices stay valid until `init`
+    // returns (the record buffers flip only per Certificate).
+    var server_cert: ServerCertificate = .{};
     var tls12_negotiated_group: ?tls.NamedGroup = null;
     // zig-libs tlsclient: session view.
     var negotiated_group: ?tls.NamedGroup = null;
@@ -1081,9 +1271,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     var ticket12_toolong = false;
     var entry12: ?*ClientSession = null;
     var entry12_gen: u64 = 0;
-    var saved_chain: [verify.max_chain_len][]const u8 = undefined;
-    var saved_chain_len: usize = 0;
-    var leaf_not_after: i64 = std.math.maxInt(i64);
     const now_sec = options.realtime_now.toSeconds();
 
     var cleartext_fragment_start: usize = 0;
@@ -1739,7 +1926,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         if (psk_accepted) {
                             handshake_state = .finished;
                             if (info) |ci| {
-                                try copyKeptChainVerified(ci, options.session_cache.?, offer.?.entry, offer.?.generation, &options, now_sec);
+                                try takeKeptChainVerified(ci, &options, now_sec);
                                 fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, false);
                                 ci.did_resume = true;
                                 if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -1757,126 +1944,8 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             inline else => |*p| p.transcript_hash.update(wrapped_handshake),
                         }
 
-                        switch (tls_version) {
-                            .tls_1_3 => {
-                                try hsd.ensure(1 + 3);
-                                const cert_req_ctx_len = hsd.decode(u8);
-                                if (cert_req_ctx_len != 0) return error.TlsIllegalParameter;
-                            },
-                            .tls_1_2 => try hsd.ensure(3),
-                            else => unreachable,
-                        }
-                        const certs_size = hsd.decode(u24);
-                        const certs = try hsd.sub(certs_size);
-
-                        var peer_chain: [verify.max_chain_len][]const u8 = undefined;
-                        var peer_chain_len: usize = 0;
-                        var certs_decoder = certs;
-                        while (!certs_decoder.eof()) {
-                            try certs_decoder.ensure(3);
-                            const cert_size = certs_decoder.decode(u24);
-                            const certd = try certs_decoder.sub(cert_size);
-
-                            if (tls_version == .tls_1_3) {
-                                try certs_decoder.ensure(2);
-                                const total_ext_size = certs_decoder.decode(u16);
-                                const all_extd = try certs_decoder.sub(total_ext_size);
-                                // zig-libs tlsclient: the leaf's OCSP response and
-                                // SCTs ride in its entry (RFC 8446 §4.4.2.1).
-                                if (cert_index == 0) if (info) |ci| try leafEntryExtensions(ci, all_extd, options.request_ocsp, options.request_scts);
-                            }
-
-                            // zig-libs tlsclient: every certificate is proven
-                            // well-formed before std's parser sees it, and the
-                            // chain is judged whole after this loop -- see
-                            // verify.zig. (std: parse bare, verify link by link.)
-                            const der = certd.rest();
-                            try verify.checkWellFormed(der);
-                            if (peer_chain_len == verify.max_chain_len) return error.TlsCertificateNotVerified;
-                            peer_chain[peer_chain_len] = der;
-                            peer_chain_len += 1;
-
-                            if (cert_index == 0) {
-                                // zig-libs tlsclient: std's parser refuses a
-                                // certificate signed with RSASSA-PSS (an OID it
-                                // does not know); its key and expiry are read
-                                // with x509 then, whose chain check handles PSS.
-                                const parsed: ?Certificate.Parsed = (Certificate{ .buffer = der, .index = 0 }).parse() catch |e| switch (e) {
-                                    error.CertificateHasUnrecognizedObjectId => null,
-                                    else => return e,
-                                };
-                                // Verify the host on the first certificate.
-                                // zig-libs tlsclient: Go's rules via `x509.hostname`
-                                // (RFC 9525): SAN only -- no commonName fallback,
-                                // which std's `verifyHostName` still had -- and IP
-                                // hosts against iPAddress entries, which std could
-                                // not match at all.
-                                switch (options.host) {
-                                    .no_verification => {},
-                                    .explicit => x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
-                                        error.CertificateHostMismatch => error.CertificateHostMismatch,
-                                        else => error.TlsCertificateNotVerified,
-                                    },
-                                }
-                                // zig-libs tlsclient: ECH declined -- the public
-                                // name is checked even without host verification
-                                // (Go checks it whatever InsecureSkipVerify says).
-                                if (ech_rejected and options.host == .no_verification) x509.hostname.verify(der, cert_host) catch |e| return switch (e) {
-                                    error.CertificateHostMismatch => error.CertificateHostMismatch,
-                                    else => error.TlsCertificateNotVerified,
-                                };
-
-                                // Keep track of the public key for the
-                                // certificate_verify message later.
-                                if (parsed) |subject| {
-                                    try main_cert_pub_key.init(.ofStd(subject.pub_key_algo), subject.pubKey());
-                                    leaf_expiry = subject.validity.not_after;
-                                } else {
-                                    // zig-libs tlsclient (2026-12-03): an ML-DSA
-                                    // leaf, which std's parser does not know, too.
-                                    const spki = x509.spkiOf(der) catch return error.TlsCertificateNotVerified;
-                                    const algo = KeyAlgo.ofSpki(spki) orelse return error.TlsCertificateNotVerified;
-                                    try main_cert_pub_key.init(algo, spki.key_bits);
-                                    leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
-                                }
-                                prev_cert = parsed;
-                            }
-                            cert_index += 1;
-                        }
-
-                        // An empty list: nothing to trust (std left the state
-                        // at .certificate and failed on the next message).
-                        if (peer_chain_len == 0) return error.TlsCertificateNotVerified;
-                        // zig-libs tlsclient: resumption keeps the chain and the
-                        // leaf's expiry; the slices stay valid until `init`
-                        // returns (the record buffers flip only per Certificate).
-                        @memcpy(saved_chain[0..peer_chain_len], peer_chain[0..peer_chain_len]);
-                        saved_chain_len = peer_chain_len;
-                        leaf_not_after = std.math.cast(i64, leaf_expiry) orelse std.math.maxInt(i64);
-                        // zig-libs tlsclient: the session view keeps the chain.
-                        if (info) |ci| for (peer_chain[0..peer_chain_len]) |der| {
-                            ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
-                            ci.peer_certificates_len += 1;
-                        };
-                        switch (options.ca) {
-                            .no_verification => handshake_state = .trust_chain_established,
-                            .self_signed => {
-                                // The leaf against its own key. A certificate
-                                // std cannot read is checked by x509 when it
-                                // is ML-DSA, and refused otherwise (RSASSA-PSS).
-                                try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
-                                handshake_state = .trust_chain_established;
-                            },
-                            .bundle => |ca| {
-                                try ca.lock.lockShared(ca.io);
-                                defer ca.lock.unlockShared(ca.io);
-                                if (info) |ci| {
-                                    var path: [verify.max_path_len][]const u8 = undefined;
-                                    try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
-                                } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
-                                handshake_state = .trust_chain_established;
-                            },
-                        }
+                        const certs = try acceptServerCertificate(&server_cert, &options, tls_version, &hsd, cert_host, ech_rejected, now_sec);
+                        handshake_state = .trust_chain_established;
 
                         // zig-libs tlsclient: a server that will issue a TLS 1.2
                         // ticket (it announced the extension): the entry for it
@@ -1890,9 +1959,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             defer cache.release();
                             if (cache.reserve(host)) |e| {
                                 e.wipe();
-                                e.leaf_not_after_s = leaf_not_after;
+                                e.leaf_not_after_s = server_cert.not_after;
                                 e.verification = verificationOf(options.ca);
-                                _ = e.setChain(saved_chain[0..saved_chain_len]);
+                                _ = e.setChain(server_cert.certificates());
                                 entry12 = e;
                                 entry12_gen = e.generation;
                                 track.* = e.generation;
@@ -1900,7 +1969,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         }
 
                         if (Certificate.Chain != void) {
-                            certs_decoder = certs;
+                            var certs_decoder = certs;
                             while (!certs_decoder.eof()) {
                                 try certs_decoder.ensure(3);
                                 const cert_size = certs_decoder.decode(u24);
@@ -1995,11 +2064,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             else => false,
                         };
                         const key_ok = if (ecdsa_suite)
-                            main_cert_pub_key.algo == .X9_62_id_ecPublicKey or main_cert_pub_key.algo == .curveEd25519
+                            server_cert.public_key.algo == .X9_62_id_ecPublicKey or server_cert.public_key.algo == .curveEd25519
                         else
-                            main_cert_pub_key.algo == .rsaEncryption or main_cert_pub_key.algo == .rsassa_pss;
+                            server_cert.public_key.algo == .rsaEncryption or server_cert.public_key.algo == .rsassa_pss;
                         if (!key_ok) return error.TlsBadSignatureScheme;
-                        try main_cert_pub_key.verifySignature(.tls_1_2, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }, options.signature_algorithms);
+                        try server_cert.public_key.verifySignature(.tls_1_2, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }, options.signature_algorithms);
                         // zig-libs tlsclient: one of our groups (and not the
                         // TLS 1.3-only ML-KEM groups); its key pair is made now.
                         if (named_group == .x25519_ml_kem768 or named_group == secp256r1_mlkem768 or named_group == secp384r1_mlkem1024 or named_group == mlkem1024 or
@@ -2192,7 +2261,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 // 64 octets, so it cannot fail.
                                 var cv_content: [tls13.certverify.max_signed_content_len]u8 = undefined;
                                 const content = tls13.certverify.buildSignedContent(.server, &p.transcript_hash.peek(), &cv_content) catch unreachable;
-                                try main_cert_pub_key.verifySignature(.tls_1_3, &hsd, &.{content}, options.signature_algorithms);
+                                try server_cert.public_key.verifySignature(.tls_1_3, &hsd, &.{content}, options.signature_algorithms);
                                 p.transcript_hash.update(wrapped_handshake);
                             },
                         }
@@ -2299,7 +2368,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         // connection's secret replaces the entry's, so tickets an
                                         // older connection on the same entry receives later would
                                         // be derived from the wrong secret (review F3, 2026-10-26).
-                                        if (cache.reserve(host)) |e| {
+                                        // zig-libs tlsclient: none when the entry this connection
+                                        // resumed is another's since: that session is the newer
+                                        // one, and there is no chain here to keep with this one's.
+                                        const slot = if (psk_accepted and !reuse) null else cache.reserve(host);
+                                        if (slot) |e| {
                                             // zig-libs tlsclient: a TLS 1.2 session of this host
                                             // (its master secret) is replaced by this one.
                                             if (!reuse) e.wipe();
@@ -2309,9 +2382,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                                 // A full handshake: the old ticket (another secret) is gone.
                                                 e.usable = false;
                                                 e.ticket_len = 0;
-                                                e.leaf_not_after_s = leaf_not_after;
+                                                e.leaf_not_after_s = server_cert.not_after;
                                                 e.verification = verificationOf(options.ca);
-                                                if (!psk_accepted) _ = e.setChain(saved_chain[0..saved_chain_len]);
+                                                _ = e.setChain(server_cert.certificates());
                                             }
                                             session_entry = e;
                                             session_generation = e.generation;
@@ -2354,7 +2427,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         // transcript through the server's.
                                         p.transcript_hash.update(wrapped_handshake);
                                         if (info) |ci| {
-                                            try copyKeptChainVerified(ci, options.session_cache.?, offer12.?.entry, offer12.?.generation, &options, now_sec);
+                                            try takeKeptChainVerified(ci, &options, now_sec);
                                             fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, ems_negotiated);
                                             ci.did_resume = true;
                                             if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2629,6 +2702,40 @@ fn initHandshakeCipher(hc: *cipher.HandshakeCipher, suite: tls.CipherSuite) erro
     }
 }
 
+/// zig-libs tlsclient: what `quic.zig` (the handshake over QUIC) shares with
+/// this handshake, so that neither has a copy of its own. NOT an API: it
+/// changes without a CHANGELOG entry.
+pub const internal = struct {
+    pub const KeyShare = Client.KeyShare;
+    pub const CertRequest = Client.CertRequest;
+    pub const ServerCertificate = Client.ServerCertificate;
+    pub const ResumeOffer = Client.ResumeOffer;
+    pub const acceptServerCertificate = Client.acceptServerCertificate;
+    pub const readCertRequest = Client.readCertRequest;
+    pub const clientAuthMessages = Client.clientAuthMessages;
+    pub const resetInfo = ConnectionInfo.reset;
+    pub const keepInInfo = ConnectionInfo.keep;
+    pub const holdInInfo = ConnectionInfo.hold;
+    pub const fillInfo = Client.fillInfo;
+    pub const alpnExtension = Client.alpnExtension;
+    pub const alpnSelected = Client.alpnSelected;
+    pub const keyShareGroups = Client.keyShareGroups;
+    pub const checkGroups = Client.checkGroups;
+    pub const checkSchemes = Client.checkSchemes;
+    pub const fillBinder = Client.fillBinder;
+    pub const hashKindOf = Client.hashKindOf;
+    pub const HashOf = Client.HashOf;
+    pub const storedChainValid = Client.storedChainValid;
+    pub const resumableUnder = Client.resumableUnder;
+    pub const verificationOf = Client.verificationOf;
+    pub const takeKeptChainVerified = Client.takeKeptChainVerified;
+    pub const keepTicket = Client.keepTicket;
+    pub const echOuter = Client.echOuter;
+    pub const echShConfirmed = Client.echShConfirmed;
+    pub const echHrrConfirmed = Client.echHrrConfirmed;
+    pub const ech_required_alert = Client.ech_required_alert;
+};
+
 // ── zig-libs tlsclient: TLS 1.3 resumption helpers ───────────────────────
 
 /// A cached ticket copied out for one handshake.
@@ -2641,10 +2748,10 @@ const ResumeOffer = struct {
     ticket_len: u16,
     age: u32,
 
-    fn ticket(o: *const ResumeOffer) []const u8 {
+    pub fn ticket(o: *const ResumeOffer) []const u8 {
         return o.ticket_buf[0..o.ticket_len];
     }
-    fn hashLen(o: *const ResumeOffer) usize {
+    pub fn hashLen(o: *const ResumeOffer) usize {
         return switch (o.hash) {
             .sha256 => 32,
             .sha384 => 48,
@@ -2746,10 +2853,11 @@ fn fillBinder(comptime H: type, msg: []u8, psk: *const [64]u8, prefix: *const H)
     tlsresume.psk.computeBinder(Hkdf, Hmac, msg[msg.len - n ..][0..n], &bk, &th);
 }
 
-/// A resumed session's view: the certificates kept with the ticket and,
-/// under `.bundle`, the path they verify along now (`verifiedChain`).
-fn copyKeptChainVerified(ci: *ConnectionInfo, cache: *SessionCache, entry: *ClientSession, generation: u64, options: *const Options, now_s: i64) (error{ ConnectionInfoTooSmall, SessionReplaced } || verify.Error || std.Io.Cancelable)!void {
-    try copyKeptChain(ci, cache, entry, generation);
+/// A resumed session's view: the certificates kept with the ticket (held
+/// since the offer) and, under `.bundle`, the path they verify along now
+/// (`verifiedChain`).
+fn takeKeptChainVerified(ci: *ConnectionInfo, options: *const Options, now_s: i64) (error{ConnectionInfoTooSmall} || verify.Error || std.Io.Cancelable)!void {
+    try ci.takeHeld();
     switch (options.ca) {
         .bundle => |ca| {
             try ca.lock.lockShared(ca.io);
@@ -2758,21 +2866,6 @@ fn copyKeptChainVerified(ci: *ConnectionInfo, cache: *SessionCache, entry: *Clie
             try ci.keepPath(try verify.verifyPathWith(ci.peerCertificates(), ca.bundle, options.anchors, now_s, &path), ci.peerCertificates());
         },
         else => {},
-    }
-}
-
-/// A resumed session's view: the certificates kept with the ticket.
-fn copyKeptChain(ci: *ConnectionInfo, cache: *SessionCache, entry: *ClientSession, generation: u64) error{ ConnectionInfoTooSmall, SessionReplaced }!void {
-    cache.acquire();
-    defer cache.release();
-    // Taken by another connection meanwhile: the view would have no chain,
-    // and the hook must not judge a resumption on that.
-    if (entry.generation != generation) return error.SessionReplaced;
-    var buf: [session.max_chain_len][]const u8 = undefined;
-    for (entry.chain(&buf)) |der| {
-        if (ci.peer_certificates_len == verify.max_chain_len) break;
-        ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
-        ci.peer_certificates_len += 1;
     }
 }
 
@@ -2852,6 +2945,13 @@ fn storeTicket(c: *Client, msg: []const u8) void {
     cache.acquire();
     defer cache.release();
     if (entry.generation != c.session_generation) return;
+    keepTicket(entry, &t, c.handshake_time_ms);
+}
+
+/// `t` (at most `session.max_ticket_len` octets of ticket) and the PSK
+/// derived from it into `entry`, whose resumption secret is the
+/// connection's. The caller holds the cache lock.
+fn keepTicket(entry: *ClientSession, t: *const tlsresume.ticket.NewSessionTicket, received_ms: i64) void {
     switch (entry.hash) {
         inline else => |k| {
             const H = HashOf(k);
@@ -2863,7 +2963,7 @@ fn storeTicket(c: *Client, msg: []const u8) void {
     entry.ticket_len = @intCast(t.ticket.len);
     entry.ticket_age_add = t.ticket_age_add;
     entry.ticket_lifetime_s = @min(t.ticket_lifetime, session.max_lifetime_s);
-    entry.received_ms = c.handshake_time_ms;
+    entry.received_ms = received_ms;
     entry.usable = true;
 }
 
@@ -3014,7 +3114,7 @@ const CertRequest = struct {
     scheme: tls.SignatureScheme = .ed25519,
 
     const max_schemes = 64;
-    const max_cas = 64;
+    pub const max_cas = 64;
 
     fn offered(req: *const CertRequest) []const tls.SignatureScheme {
         return req.schemes[0..req.schemes_len];
@@ -3022,7 +3122,8 @@ const CertRequest = struct {
 
     /// Pick the credential (the callback's, else `client_auth`) and the
     /// first of the server's schemes it fits; no fit: an empty Certificate.
-    fn choose(req: *CertRequest, options: *const Options, version: tls.ProtocolVersion, cas: []const []const u8) void {
+    /// secret-api-ok: picks by the key's type and the server's schemes; the key's octets are not read.
+    pub fn choose(req: *CertRequest, options: *const Options, version: tls.ProtocolVersion, cas: []const []const u8) void {
         req.auth = if (options.client_auth_select) |sel| blk: {
             const info: CertificateRequestInfo = .{ .version = version, .signature_schemes = req.offered(), .certificate_authorities = cas };
             break :blk sel.select(sel.context, &info);
@@ -3078,9 +3179,18 @@ fn readCas(cas: *[CertRequest.max_cas][]const u8, d: *tls.Decoder) !usize {
     return n;
 }
 
+/// `readCertRequest` with the one error `InitError` has for a request this
+/// client cannot use: over TCP no alert tells the server which it was.
+fn parseCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas_len: *usize) !CertRequest {
+    return readCertRequest(hsd, cas, cas_len) catch |e| return switch (e) {
+        error.TlsMissingExtension => error.TlsIllegalParameter,
+        else => |x| x,
+    };
+}
+
 /// A TLS 1.3 CertificateRequest (RFC 8446 §4.3.2): the context, the
 /// signature_algorithms (mandatory, once) and certificate_authorities.
-fn parseCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas_len: *usize) !CertRequest {
+fn readCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas_len: *usize) !CertRequest {
     var req: CertRequest = .{};
     try hsd.ensure(1);
     req.context_len = hsd.decode(u8);
@@ -3105,7 +3215,7 @@ fn parseCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, ca
             else => {},
         }
     }
-    if (!seen) return error.TlsIllegalParameter;
+    if (!seen) return error.TlsMissingExtension; // RFC 8446 §9.2
     return req;
 }
 
@@ -3135,7 +3245,7 @@ fn parseCertRequest12(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, 
 /// proceeds, `-Verify` aborts with certificate_required).
 /// `noinline`: one instance per suite's transcript type, each with a
 /// signature buffer, would otherwise sit side by side in `init`'s frame.
-noinline fn clientAuthMessages(buf: *[max_client_auth_len]u8, req: *const CertRequest, transcript: anytype, random: std.Random) ![]const u8 {
+noinline fn clientAuthMessages(buf: []u8, req: *const CertRequest, transcript: anytype, random: std.Random) ![]const u8 {
     var w: Writer = .fixed(buf);
     const send_chain = req.scheme_ok;
     const chain: []const []const u8 = if (send_chain) req.auth.?.certificate_chain else &.{};
@@ -3922,7 +4032,7 @@ const KeyShare = struct {
         crypto.dh.X25519.shared_length,
     );
 
-    fn init(seed: *const [176]u8) KeyShare {
+    pub fn init(seed: *const [176]u8) KeyShare {
         return .{
             .ml_kem768_kp = undefined,
             .ml_kem1024_kp = undefined,
@@ -3947,7 +4057,8 @@ const KeyShare = struct {
     /// (ML-KEM 0..64, P-256 64..96, P-384 96..144, X25519 144..176), so a
     /// std-shaped hello carries std's keys; P-521, which std lacks, takes an
     /// HKDF expansion of the whole seed.
-    fn ensure(ks: *KeyShare, group: tls.NamedGroup) error{ IdentityElement, TlsIllegalParameter }!void {
+    // burn-arms-ok: not for callers of the module (`internal`): `init` and `QuicClient` run it under their burn.
+    pub fn ensure(ks: *KeyShare, group: tls.NamedGroup) error{ IdentityElement, TlsIllegalParameter }!void {
         switch (group) {
             .x25519_ml_kem768 => {
                 try ks.ensure(.x25519);
@@ -4044,7 +4155,8 @@ const KeyShare = struct {
     }
 
     /// The key_share / ClientKeyExchange bytes of a generated group.
-    fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
+    /// secret-api-ok: a borrowed view of a public key.
+    pub fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
         assert(ks.has(group));
         return switch (group) {
             .x25519_ml_kem768 => &ks.hybrid_pub,
@@ -4059,7 +4171,8 @@ const KeyShare = struct {
         };
     }
 
-    fn exchange(
+    // burn-arms-ok: as `ensure`.
+    pub fn exchange(
         ks: *KeyShare,
         named_group: tls.NamedGroup,
         server_pub_key: []const u8,
@@ -4145,7 +4258,13 @@ const KeyShare = struct {
         }
     }
 
-    fn getSharedSecret(ks: *const KeyShare) ?[]const u8 {
+    /// Every private key and the shared secret zeroed; no pair exists after,
+    /// and no `seed` to make one from until the caller sets it.
+    pub fn wipe(ks: *KeyShare) void {
+        crypto.secureZero(u8, mem.asBytes(ks));
+    }
+
+    pub fn getSharedSecret(ks: *const KeyShare) ?[]const u8 {
         return if (ks.sk_len > 0) ks.sk_buf[0..ks.sk_len] else null;
     }
 };
@@ -4349,7 +4468,7 @@ const CertificatePublicKey = struct {
     /// randoms plus ECDHE params with a 255-byte point (4 + 255) is 323.
     const max_signed_len = 512;
 
-    fn verifySignature(
+    pub fn verifySignature(
         cert_pub_key: *const CertificatePublicKey,
         version: tls.ProtocolVersion,
         sigd: *tls.Decoder,
@@ -4840,17 +4959,42 @@ test "CertRequest.choose: a credential with no certificate answers with an empty
     try std.testing.expect(req2.scheme_ok);
 }
 
-test "copyKeptChain: an entry replaced since the offer is SessionReplaced, never an empty view (review 2026-11-13)" {
-    var entries: [1]ClientSession = undefined;
-    var cache: SessionCache = .init(&entries, null);
-    const entry = cache.reserve("a.test").?;
-    try std.testing.expect(entry.setChain(&.{"leaf"}));
-    var storage: [64]u8 = undefined;
+test "ConnectionInfo.hold: the chain of the session on offer waits at the end of the storage, gives way to what is kept, and becomes the view" {
+    var e: ClientSession = .{};
+    try std.testing.expect(e.setChain(&.{ "leaf", "issuer" }));
+    var storage: [16]u8 = undefined;
     var ci: ConnectionInfo = .init(&storage);
-    try copyKeptChain(&ci, &cache, entry, entry.generation);
-    try std.testing.expectEqual(@as(usize, 1), ci.peerCertificates().len);
+    // Fits exactly beside six octets kept meanwhile; the entry is not read
+    // again.
+    ci.hold(&e);
+    e.wipe();
+    try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
+    try std.testing.expectEqualStrings("staple", try ci.keep("staple"));
+    try ci.takeHeld();
+    try std.testing.expectEqual(@as(usize, 2), ci.peerCertificates().len);
+    try std.testing.expectEqualStrings("leaf", ci.peerCertificates()[0]);
+    try std.testing.expectEqualStrings("issuer", ci.peerCertificates()[1]);
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.keep("x"));
+    // One more octet kept takes its room: too small only if it is needed.
     ci.reset();
-    try std.testing.expectError(error.SessionReplaced, copyKeptChain(&ci, &cache, entry, entry.generation - 1));
+    try std.testing.expect(e.setChain(&.{ "leaf", "issuer" }));
+    ci.hold(&e);
+    try std.testing.expectEqualStrings("staples", try ci.keep("staples"));
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    try std.testing.expectEqualStrings("the rest.", try ci.keep("the rest."));
+    // A storage it fills, and one it does not fit into at all.
+    ci = .init(storage[0..10]);
+    ci.hold(&e);
+    try ci.takeHeld();
+    try std.testing.expectEqualStrings("issuer", ci.peerCertificates()[1]);
+    ci = .init(storage[0..9]);
+    ci.hold(&e);
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    // A session made without verification may have no chain.
+    e.chain_count = 0;
+    ci.hold(&e);
+    try ci.takeHeld();
+    try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
 }
 
 test "storeTicket: a NewSessionTicket for an entry another connection has taken is ignored (audit 2026-10-26, mutant 56)" {

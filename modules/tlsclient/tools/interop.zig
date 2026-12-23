@@ -12,6 +12,7 @@
 //!
 //!   zig build interop-tlsclient              # judge and compare; exit 1 on any surprise
 //!   zig build interop-tlsclient -- chain     # only the cases whose id contains "chain"
+//!   zig build interop-tlsclient -- --quic-capture   # the QUIC cases alone, into src/quic_vectors.zig
 //!
 //! The Go side builds the PKI and the cases (versions, every TLS 1.2 AEAD
 //! suite, every group with and without HelloRetryRequest, every server key
@@ -21,6 +22,9 @@
 //! group, HelloRetryRequest, ALPN, resumption, verified client certificates,
 //! SNI and 32 octets of exporter output (see `go_oracle/main.go`). A client's
 //! verdict is "ok" when its handshake succeeds and that line arrives.
+//!
+//! The handshake over QUIC has cases of its own against Go's
+//! `tls.QUICServer` (ids `quic-…`, `quic_interop.zig`).
 //!
 //! For each case this program checks:
 //!
@@ -41,6 +45,7 @@
 const std = @import("std");
 const tlsclient = @import("tlsclient");
 const Client = tlsclient.Client;
+const quic_interop = @import("quic_interop.zig");
 const tls = std.crypto.tls;
 
 const work_dir = ".zig-cache/interop-tlsclient";
@@ -357,7 +362,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer dir.close(io);
     const abs = try cwd.realPathFileAlloc(io, work_dir, arena);
     const args = try init.minimal.args.toSlice(arena);
-    const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
+    var filters: []const [:0]const u8 = if (args.len > 1) args[1..] else &.{};
+    const quic_capture = filters.len == 1 and std.mem.eql(u8, filters[0], "--quic-capture");
+    if (quic_capture) filters = &.{};
 
     var env_map = try init.environ_map.clone(arena);
     // The oracle is Go's client and server at one pinned release: their
@@ -368,6 +375,13 @@ pub fn main(init: std.process.Init) !u8 {
     try env_map.put("GOTOOLCHAIN", go_toolchain);
     try env_map.put("GOPROXY", "off");
     try env_map.put("GOFLAGS", "-mod=readonly");
+    if (quic_capture) {
+        var buf: [1024]u8 = undefined;
+        var so = std.Io.File.stdout().writerStreaming(io, &buf);
+        const t = try quic_interop.run(io, arena, &env_map, abs, go_toolchain, filters, true, &so.interface);
+        try so.interface.flush();
+        return if (t.surprises == 0) 0 else 1;
+    }
     const exe = try arena.print("{s}/go_oracle", .{abs});
     const build = std.process.run(arena, io, .{
         .argv = &.{ "go", "build", "-o", exe, "." },
@@ -474,6 +488,12 @@ pub fn main(init: std.process.Init) !u8 {
         try tsv.writer.print("resume-13-interleaved\tresume\town\t-\t{s}\t{s}\t-\n", .{ if (ok) "ok" else r, if (ok) "as expected" else "SURPRISE" });
         if (!ok) try w.print("SURPRISE resume-13-interleaved (own): {s}\n", .{r});
     };
+    const q = try quic_interop.run(io, arena, &env_map, abs, go_toolchain, filters, false, w);
+    if (q.cases != 0) {
+        try families.put(arena, "quic", .{ .cases = q.cases, .surprises = q.surprises });
+        total.cases += q.cases;
+        total.surprises += q.surprises;
+    }
     try dir.writeFile(io, .{ .sub_path = "verdicts.tsv", .data = tsv.written() });
 
     try w.print("\nGo {s} crypto/tls, {d} cases\n", .{ go_version, total.cases });

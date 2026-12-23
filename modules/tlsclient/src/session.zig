@@ -15,6 +15,19 @@
 //! PSK): the caller owns their lifetime and wiping (`deinit` zeroes them).
 //! Thread safety: give `lock` when clients on several threads share a cache;
 //! each access holds it briefly.
+//!
+//! A ticket belongs to the transport it came over (`Kind`): one from a TCP
+//! connection is never offered over QUIC and none from QUIC over TCP (RFC
+//! 9001 §4.6.1 gives `max_early_data_size` another meaning there, and 0-RTT
+//! needs the transport parameters remembered with it). One `SessionCache`
+//! may serve both: an entry is found under its kind AND its name, so a server
+//! reached both ways takes two entries -- size the storage for that. The
+//! replacement rule does not look at the kind: the entry stored longest ago
+//! goes first, so many new TCP names can push out QUIC sessions and the other
+//! way round. A cache per kind keeps them apart.
+//!
+//! The entries are plain memory with no serialized form. A `ClientSession`
+//! filled by hand without naming a kind is a TCP one.
 
 const std = @import("std");
 const tls = std.crypto.tls;
@@ -30,12 +43,22 @@ pub const max_chain_len = 10;
 pub const max_lifetime_s = 7 * 24 * 3600;
 pub const max_key_len = 255;
 
+/// The longest transport parameters of a QUIC server kept with a ticket (they
+/// are some 100 octets). With longer ones the ticket still resumes, without
+/// 0-RTT.
+pub const max_transport_parameters_len = 512;
+
 pub const HashKind = enum { sha256, sha384, sha512 };
+
+/// The transport a session was made over.
+pub const Kind = enum { tcp, quic };
 
 /// The tag of `Client.Options.ca`.
 pub const Verification = enum { no_verification, self_signed, bundle };
 
 pub const ClientSession = struct {
+    /// Set at `reserve`; kept by `wipe`, as the name is.
+    kind: Kind = .tcp,
     key_buf: [max_key_len]u8 = undefined,
     key_len: u8 = 0,
     /// 0: free. Assigned at `reserve`, so a client holding an entry can tell
@@ -71,6 +94,46 @@ pub const ClientSession = struct {
     chain_lens: [max_chain_len]u16 = undefined,
     chain_count: u8 = 0,
 
+    // QUIC only (all from the connection the ticket came over).
+
+    /// The cipher suite (code point), which 0-RTT packets are protected with.
+    suite13: u16 = 0,
+    /// The ticket's `max_early_data_size`: 0xffffffff allows 0-RTT over QUIC
+    /// (RFC 9001 §4.6.1), 0 does not.
+    max_early_data: u32 = 0,
+    /// The ALPN protocol: 0-RTT is for this one only.
+    alpn_buf: [255]u8 = undefined,
+    alpn_len: u8 = 0,
+    /// The server's transport parameters (RFC 9000 §7.4.1 has the client
+    /// remember them for 0-RTT); null: none kept.
+    transport_parameters_buf: [max_transport_parameters_len]u8 = undefined,
+    transport_parameters_len: ?u16 = null,
+
+    pub fn alpn(s: *const ClientSession) []const u8 {
+        return s.alpn_buf[0..s.alpn_len];
+    }
+
+    pub fn transportParameters(s: *const ClientSession) ?[]const u8 {
+        return s.transport_parameters_buf[0 .. s.transport_parameters_len orelse return null];
+    }
+
+    /// What 0-RTT with the ticket just stored needs (false: the parameters
+    /// are over `max_transport_parameters_len` or the name over 255 octets;
+    /// the ticket then resumes without 0-RTT).
+    pub fn setQuic(s: *ClientSession, suite: u16, max_early_data: u32, protocol: []const u8, transport_parameters: []const u8) bool {
+        s.suite13 = suite;
+        s.max_early_data = 0;
+        s.alpn_len = 0;
+        s.transport_parameters_len = null;
+        if (transport_parameters.len > max_transport_parameters_len or protocol.len > s.alpn_buf.len) return false;
+        @memcpy(s.alpn_buf[0..protocol.len], protocol);
+        s.alpn_len = @intCast(protocol.len);
+        @memcpy(s.transport_parameters_buf[0..transport_parameters.len], transport_parameters);
+        s.transport_parameters_len = @intCast(transport_parameters.len);
+        s.max_early_data = max_early_data;
+        return true;
+    }
+
     /// Whether a TLS 1.2 session may be offered at `now_ms`: Go checks only the
     /// leaf's notAfter (the ticket's lifetime hint is advisory, RFC 5077 §3.3,
     /// and Go ignores it -- the server refuses a ticket it no longer honours).
@@ -79,16 +142,18 @@ pub const ClientSession = struct {
         return @divFloor(now_ms, 1000) < s.leaf_not_after_s;
     }
 
-    /// Zero everything but the key and the generation (secrets included).
+    /// Zero everything but the key, the kind and the generation (secrets included).
     pub fn wipe(s: *ClientSession) void {
         const k = s.key_buf;
         const kl = s.key_len;
         const g = s.generation;
+        const kind = s.kind;
         std.crypto.secureZero(u8, mem.asBytes(s));
         s.* = .{};
         s.key_buf = k;
         s.key_len = kl;
         s.generation = g;
+        s.kind = kind;
     }
 
     pub fn key(s: *const ClientSession) []const u8 {
@@ -145,6 +210,14 @@ pub const ClientSession = struct {
         if (age_ms < 0 or age_ms >= @as(i64, s.ticket_lifetime_s) * 1000) return false;
         return @divFloor(now_ms, 1000) < s.leaf_not_after_s;
     }
+
+    /// The ticket's age in milliseconds at `now_ms`, for the
+    /// `obfuscated_ticket_age` (RFC 8446 §4.2.11.1). Every clock gives a
+    /// number: 0 before the ticket arrived, the most a u32 holds after 49.7
+    /// days.
+    pub fn ageMs(s: *const ClientSession, now_ms: i64) u32 {
+        return @intCast(std.math.clamp(now_ms -| s.received_ms, 0, std.math.maxInt(u32)));
+    }
 };
 
 pub const SessionCache = struct {
@@ -180,27 +253,46 @@ pub const SessionCache = struct {
     /// (caller holds the lock). Go: `Put(key, nil)`.
     // secret-api-ok: zeroes the entry for `k` (a wipe); `k` is the cache key (server name + port), public
     pub fn drop(c: *SessionCache, k: []const u8) bool {
-        const e = c.find(k) orelse return false;
+        return c.dropKind(.tcp, k);
+    }
+
+    /// `drop` for the entry of one kind.
+    // secret-api-ok: zeroes the entry for `k` (a wipe); `k` is the cache key, public
+    pub fn dropKind(c: *SessionCache, kind: Kind, k: []const u8) bool {
+        const e = c.findKind(kind, k) orelse return false;
         std.crypto.secureZero(u8, mem.asBytes(e));
         e.* = .{};
         return true;
     }
 
     /// secret-api-ok: compares only the cache key (the server name + port, public); the session secrets are not read.
-    /// The entry for `key`, if any (caller holds the lock).
+    /// The TCP entry for `key`, if any (caller holds the lock).
     pub fn find(c: *SessionCache, k: []const u8) ?*ClientSession {
+        return c.findKind(.tcp, k);
+    }
+
+    /// secret-api-ok: compares only the public cache key and the kind.
+    /// The entry of one kind for `key`, if any (caller holds the lock).
+    pub fn findKind(c: *SessionCache, kind: Kind, k: []const u8) ?*ClientSession {
         for (c.entries) |*e| {
-            if (e.generation != 0 and mem.eql(u8, e.key(), k)) return e;
+            if (e.generation != 0 and e.kind == kind and mem.eql(u8, e.key(), k)) return e;
         }
         return null;
     }
 
     /// secret-api-ok: picks a slot by the public cache key and generation counters; no session secret is read or copied.
-    /// The entry `key` is stored in from now on: its own, else a free one,
-    /// else the oldest. Gets a new generation (caller holds the lock).
+    /// The entry the TCP session of `key` is stored in from now on: its own,
+    /// else a free one, else the oldest of either kind. Gets a new generation
+    /// (caller holds the lock).
     pub fn reserve(c: *SessionCache, k: []const u8) ?*ClientSession {
+        return c.reserveKind(.tcp, k);
+    }
+
+    /// secret-api-ok: as `reserve`.
+    /// `reserve` for a session of `kind`.
+    pub fn reserveKind(c: *SessionCache, kind: Kind, k: []const u8) ?*ClientSession {
         if (k.len == 0 or k.len > max_key_len or c.entries.len == 0) return null;
-        const e = c.find(k) orelse blk: {
+        const e = c.findKind(kind, k) orelse blk: {
             var oldest: *ClientSession = &c.entries[0];
             for (c.entries) |*x| {
                 if (x.generation == 0) break :blk x;
@@ -208,9 +300,9 @@ pub const SessionCache = struct {
             }
             break :blk oldest;
         };
-        if (e.generation == 0 or !mem.eql(u8, e.key(), k)) {
+        if (e.generation == 0 or e.kind != kind or !mem.eql(u8, e.key(), k)) {
             std.crypto.secureZero(u8, mem.asBytes(e));
-            e.* = .{};
+            e.* = .{ .kind = kind };
             @memcpy(e.key_buf[0..k.len], k);
             e.key_len = @intCast(k.len);
         }
@@ -231,6 +323,25 @@ test "ClientSession.fresh: an extreme clock is not fresh, not an overflow (sweep
     try testing.expect(!s.fresh(std.math.minInt(i64)));
     s.received_ms = 0;
     try testing.expect(s.fresh(1));
+}
+
+test "ClientSession.ageMs: exact to the millisecond, and no clock overflows it (review 2026-12-23)" {
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    var s: ClientSession = .{};
+    for ([_]struct { received: i64, now: i64, age: u32 }{
+        .{ .received = 1000, .now = 6000, .age = 5000 },
+        .{ .received = 1000, .now = 1000, .age = 0 },
+        .{ .received = 1000, .now = 999, .age = 0 },
+        .{ .received = -5, .now = 5, .age = 10 },
+        .{ .received = 0, .now = std.math.maxInt(u32), .age = std.math.maxInt(u32) },
+        .{ .received = 0, .now = 1 << 32, .age = std.math.maxInt(u32) },
+        .{ .received = min, .now = max, .age = std.math.maxInt(u32) },
+        .{ .received = max, .now = min, .age = 0 },
+    }) |case| {
+        s.received_ms = case.received;
+        try testing.expectEqual(case.age, s.ageMs(case.now));
+    }
 }
 
 test "SessionCache: one entry per key, the oldest replaced, generations move" {
@@ -358,4 +469,86 @@ test "SessionCache.reserve: an empty key or one over max_key_len is refused (no 
     var empty: [0]ClientSession = .{};
     var z: SessionCache = .init(&empty, null);
     try testing.expect(z.reserve("a.test") == null);
+}
+
+test "SessionCache: a name's TCP and QUIC sessions are two entries; find, reserve and drop without a kind mean TCP" {
+    var storage: [2]ClientSession = undefined;
+    var c: SessionCache = .init(&storage, null);
+    defer c.deinit();
+    const t = c.reserve("a.test").?;
+    try testing.expectEqual(Kind.tcp, t.kind);
+    try testing.expect(c.findKind(.quic, "a.test") == null);
+    const q = c.reserveKind(.quic, "a.test").?;
+    try testing.expect(t != q);
+    try testing.expectEqual(Kind.quic, q.kind);
+    try testing.expectEqual(t, c.find("a.test").?);
+    try testing.expectEqual(t, c.findKind(.tcp, "a.test").?);
+    try testing.expectEqual(q, c.findKind(.quic, "a.test").?);
+    try testing.expectEqual(q, c.reserveKind(.quic, "a.test").?);
+    q.wipe();
+    try testing.expectEqual(Kind.quic, q.kind); // still found under its kind
+    try testing.expectEqual(q, c.findKind(.quic, "a.test").?);
+    try testing.expect(c.drop("a.test"));
+    try testing.expect(c.find("a.test") == null);
+    try testing.expectEqual(q, c.findKind(.quic, "a.test").?);
+    try testing.expect(!c.drop("a.test"));
+    try testing.expect(c.dropKind(.quic, "a.test"));
+    try testing.expect(c.findKind(.quic, "a.test") == null);
+}
+
+test "SessionCache: the entry stored longest ago is replaced whatever its kind, and takes the new kind" {
+    var storage: [3]ClientSession = undefined;
+    var c: SessionCache = .init(&storage, null);
+    defer c.deinit();
+    const q1 = c.reserveKind(.quic, "q1").?;
+    const t1 = c.reserve("t1").?;
+    const q2 = c.reserveKind(.quic, "q2").?;
+    // Full. TCP names go on arriving: QUIC's oldest goes first, then TCP's
+    // own oldest, then the younger QUIC one -- the order they were stored in.
+    @memset(&q1.psk, 0xaa);
+    try testing.expect(q1.setQuic(0x1301, 0xffffffff, "h3", "tp"));
+    const n1 = c.reserve("n1").?;
+    try testing.expectEqual(q1, n1);
+    try testing.expectEqual(Kind.tcp, n1.kind);
+    try testing.expect(n1.transportParameters() == null and n1.alpn_len == 0 and n1.max_early_data == 0);
+    try testing.expect(c.findKind(.quic, "q1") == null and c.find("q1") == null);
+    try testing.expect(c.findKind(.quic, "q2") != null and c.find("t1") != null);
+    // Storing t1 again makes it the youngest, so q2 is next, then n1.
+    try testing.expectEqual(t1, c.reserve("t1").?);
+    try testing.expectEqual(q2, c.reserve("n2").?);
+    try testing.expectEqual(n1, c.reserveKind(.quic, "q3").?);
+    try testing.expect(c.find("t1") != null and c.find("n2") != null and c.findKind(.quic, "q3") != null);
+    // And one kind alone still keeps its own order.
+    try testing.expectEqual(t1, c.reserveKind(.quic, "q4").?);
+}
+
+test "ClientSession.setQuic: parameters at the cap are kept, over it 0-RTT is off and nothing of the old ones stays" {
+    var s: ClientSession = .{};
+    const big: [max_transport_parameters_len + 1]u8 = @splat(5);
+    try testing.expect(s.setQuic(0x1302, 0xffffffff, "h3", big[0..max_transport_parameters_len]));
+    try testing.expectEqual(@as(usize, max_transport_parameters_len), s.transportParameters().?.len);
+    try testing.expectEqualStrings("h3", s.alpn());
+    try testing.expectEqual(@as(u32, 0xffffffff), s.max_early_data);
+    try testing.expect(!s.setQuic(0x1301, 0xffffffff, "h3", &big));
+    try testing.expect(s.transportParameters() == null);
+    try testing.expectEqual(@as(u32, 0), s.max_early_data);
+    try testing.expectEqual(@as(u8, 0), s.alpn_len);
+    try testing.expectEqual(@as(u16, 0x1301), s.suite13);
+    const name: [256]u8 = @splat('a');
+    try testing.expect(s.setQuic(1, 1, name[0..255], ""));
+    try testing.expectEqual(@as(usize, 0), s.transportParameters().?.len); // kept, and empty
+    try testing.expect(!s.setQuic(1, 1, &name, ""));
+}
+
+test "SessionCache: a one-entry cache gives the same name's entry to the other kind, emptied" {
+    var storage: [1]ClientSession = undefined;
+    var c: SessionCache = .init(&storage, null);
+    defer c.deinit();
+    const t = c.reserve("a.test").?;
+    t.usable = true;
+    @memset(&t.psk, 0xaa);
+    const q = c.reserveKind(.quic, "a.test").?;
+    try testing.expectEqual(t, q);
+    try testing.expectEqual(Kind.quic, q.kind);
+    try testing.expect(!q.usable and c.find("a.test") == null);
 }

@@ -213,14 +213,16 @@ pub const Sealer = union(enum) {
 };
 
 /// §5.1 and §6.1.3: the `EncodedClientHelloInner` of the inner ClientHello
-/// message `inner` (header, body with a 32-octet session id) into `out`:
+/// message `inner` (header, body with a 32-octet
+/// session id, or none as over QUIC) into `out`:
 /// the body with an empty session id, then zero padding.
 /// `sni_len`: the inner server_name's length (0: none).
 pub fn encodeInner(out: []u8, inner: []const u8, sni_len: usize, maximum_name_length: u8) error{NoSpaceLeft}![]u8 {
-    if (inner.len < 4 + 2 + 32 + 1 + 32) return error.NoSpaceLeft;
+    if (inner.len < 4 + 2 + 32 + 1) return error.NoSpaceLeft;
     const body = inner[4..];
-    if (body[34] != 32) return error.NoSpaceLeft;
-    const rest = body[2 + 32 + 1 + 32 ..];
+    const id_len: usize = body[34];
+    if ((id_len != 32 and id_len != 0) or body.len < 2 + 32 + 1 + id_len) return error.NoSpaceLeft;
+    const rest = body[2 + 32 + 1 + id_len ..];
     const len = 2 + 32 + 1 + rest.len;
     // §6.1.3: pad the name to maximum_name_length (or 9 + it without one),
     // then the whole to a multiple of 32.
@@ -615,4 +617,17 @@ test "mutation 2026-11-28: ech confirmation is RFC 9849 §7.2's HKDF-Expand-Labe
     Hmac.create(&t1, &info, &prk);
     const got = confirmation(std.crypto.kdf.hkdf.HkdfSha256, &random, label, &th);
     try testing.expectEqualSlices(u8, t1[0..8], &got);
+}
+
+test "ech encodeInner: a hello without a session id (QUIC) encodes as the same hello with one" {
+    var with: [4 + 2 + 32 + 1 + 32 + 40]u8 = @splat(7);
+    with[4 + 34] = 32;
+    var without: [with.len - 32]u8 = undefined;
+    @memcpy(without[0 .. 4 + 34], with[0 .. 4 + 34]);
+    without[4 + 34] = 0;
+    @memcpy(without[4 + 35 ..], with[4 + 35 + 32 ..]);
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    try testing.expectEqualSlices(u8, try encodeInner(&a, &with, 3, 9), try encodeInner(&b, &without, 3, 9));
+    try testing.expectError(error.NoSpaceLeft, encodeInner(&b, without[0 .. 4 + 34], 0, 0));
 }

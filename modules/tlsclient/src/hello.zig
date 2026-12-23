@@ -23,6 +23,7 @@ pub const ext_extended_master_secret: u16 = 23; // RFC 7627
 pub const ext_renegotiation_info: u16 = 0xff01; // RFC 5746
 pub const hs_certificate_status: u8 = 22; // RFC 6066 §8
 pub const ext_session_ticket: u16 = 35; // RFC 5077
+pub const ext_quic_transport_parameters: u16 = 57; // RFC 9001 §8.2
 
 /// The longest ClientHello this module writes (handshake message, without
 /// the record header): every share at once is ~1.6 KiB, a ticket identity
@@ -89,7 +90,10 @@ pub const Psk = struct {
 
 pub const Params = struct {
     random: *const [32]u8,
-    session_id: *const [32]u8,
+    /// legacy_session_id, at most 32 octets: 32 random ones over TCP (the
+    /// middlebox compatibility mode, RFC 8446 §D.4), none over QUIC
+    /// (RFC 9001 §8.4).
+    session_id: []const u8,
     /// The cipher_suites vector as std writes it (u16 length + suites).
     cipher_suites: []const u8,
     /// SNI host name; empty: no server_name extension.
@@ -112,6 +116,12 @@ pub const Params = struct {
     session_ticket: ?[]const u8 = null,
     /// A HelloRetryRequest's cookie to echo (RFC 8446 §4.2.2), or "".
     cookie: []const u8 = "",
+    /// QUIC: the client's transport parameters (RFC 9001 §8.2), the
+    /// `quic_transport_parameters` extension's data; null: no extension.
+    quic_transport_parameters: ?[]const u8 = null,
+    /// The empty early_data extension (RFC 8446 §4.2.10): 0-RTT data under
+    /// `psk` follows.
+    early_data: bool = false,
     /// A prebuilt encrypted_client_hello extension (type, length, data;
     /// RFC 9849 §5), or "".
     ech_ext: []const u8 = "",
@@ -131,7 +141,8 @@ pub fn write(buf: []u8, p: Params) Error![]u8 {
     const msg_len = try w.hole(3);
     try w.int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)); // legacy_version
     try w.bytes(p.random);
-    try w.byte(32);
+    if (p.session_id.len > 32) return error.NoSpaceLeft; // opaque legacy_session_id<0..32>
+    try w.byte(@intCast(p.session_id.len));
     try w.bytes(p.session_id);
     try w.bytes(p.cipher_suites);
     try w.bytes(&.{ 1, 0 }); // compression methods: null
@@ -206,6 +217,13 @@ pub fn write(buf: []u8, p: Params) Error![]u8 {
         try w.bytes(p.cookie);
         w.close(e);
     }
+    if (p.quic_transport_parameters) |tp| {
+        const e = try w.ext(ext_quic_transport_parameters);
+        if (tp.len > std.math.maxInt(u16)) return error.NoSpaceLeft;
+        try w.bytes(tp);
+        w.close(e);
+    }
+    if (p.early_data) w.close(try w.ext(@backingInt(tls.ExtensionType.early_data)));
     try w.bytes(p.ech_ext);
     if (p.psk) |psk| {
         const e = try w.ext(@backingInt(tls.ExtensionType.pre_shared_key));
@@ -450,4 +468,51 @@ test "hello: a buffer of exactly the message's size suffices, one byte less is N
     var exact: [max_len]u8 = undefined;
     try testing.expectEqual(n, (try write(exact[0..n], p)).len);
     try testing.expectError(error.NoSpaceLeft, write(exact[0 .. n - 1], p));
+}
+
+test "hello: a QUIC ClientHello has an empty session id, its transport parameters and early_data, the PSK last" {
+    var buf: [max_len]u8 = undefined;
+    const r: [32]u8 = @splat(1);
+    var p: Params = .{
+        .random = &r,
+        .session_id = "",
+        .cipher_suites = &.{ 0, 2, 0x13, 0x01 },
+        .host = "",
+        .versions = &.{.tls_1_3},
+        .groups = &.{.x25519},
+        .shares = &.{},
+    };
+    const plain = try write(&buf, p);
+    try testing.expectEqual(@as(u8, 0), plain[4 + 2 + 32]);
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 0x13, 0x01 }, plain[4 + 2 + 32 + 1 ..][0..4]);
+    const plain_len = plain.len;
+    p.quic_transport_parameters = "params";
+    p.early_data = true;
+    p.psk = .{ .identity = "t", .obfuscated_ticket_age = 0, .binder_len = 32 };
+    const m = try write(&buf, p);
+    const psk_len = 4 + 2 + 2 + 1 + 4 + 2 + 1 + 32;
+    try testing.expectEqual(plain_len + 4 + 6 + 4 + psk_len, m.len);
+    const tail = m[plain_len..];
+    try testing.expectEqualSlices(u8, "\x00\x39\x00\x06params\x00\x2a\x00\x00\x00\x29", tail[0..16]);
+    try testing.expectEqual(m.len - 4, mem.readInt(u24, m[1..4], .big));
+    // Parameters may be empty: the extension is still sent.
+    p.quic_transport_parameters = "";
+    try testing.expectEqual(m.len - 6, (try write(&buf, p)).len);
+}
+
+test "hello: a session id over 32 octets is refused, exactly 32 is written" {
+    var buf: [max_len]u8 = undefined;
+    const r: [33]u8 = @splat(1);
+    var p: Params = .{ .random = r[0..32], .session_id = &r, .cipher_suites = &.{ 0, 2, 0x13, 0x01 }, .host = "", .versions = &.{.tls_1_3}, .groups = &.{.x25519}, .shares = &.{} };
+    try testing.expectError(error.NoSpaceLeft, write(&buf, p));
+    p.session_id = r[0..32];
+    try testing.expectEqual(@as(u8, 32), (try write(&buf, p))[4 + 2 + 32]);
+}
+
+test "hello: transport parameters over the extension's 16-bit length are refused in any buffer" {
+    var buf: [100_000]u8 = undefined;
+    const r: [32]u8 = @splat(1);
+    const tp: [65536]u8 = @splat(2);
+    const p: Params = .{ .random = &r, .session_id = "", .cipher_suites = &.{ 0, 2, 0x13, 0x01 }, .host = "", .versions = &.{.tls_1_3}, .groups = &.{.x25519}, .shares = &.{}, .quic_transport_parameters = &tp };
+    try testing.expectError(error.NoSpaceLeft, write(&buf, p));
 }
