@@ -455,8 +455,8 @@ test "quic: a full handshake with every suite -- secrets, exporter, ALPN and tra
         inline for (.{ "seed", "master", "hs_read", "hs_write", "early_write" }) |f| try testing.expect(mem.allEqual(u8, &@field(c, f), 0));
         c.deinit();
         try expectWiped(&c);
+        try testing.expectError(error.TlsUnexpectedMessage, c.feed(.initial, "\x02")); // what a new client reads first
         try testing.expectError(error.TlsUnexpectedMessage, c.feed(.application, "x"));
-        try testing.expectError(error.TlsUnexpectedMessage, c.feed(.initial, "\x02"));
     }
 }
 

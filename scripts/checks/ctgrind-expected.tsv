@@ -1543,6 +1543,12 @@ tlsclient	ReleaseFast	cv	1	22	ea9a4bc42d921c98	a92e71f50313cf2b
 # 2026-12-13: load, ClientKeyPair.fromPem of DER keys (see ssh ecload): keycodec's scalar range verdict and
 # the key-to-leaf compare of public keys with its result (3 per curve), P-256's identity verdict. The same on x86_64.
 tlsclient	ReleaseFast	load	1	7	52381b4971dc89d9	b026f0029e0aaf41
+# 2026-12-23: quic, QuicClient through a whole resumed handshake with 0-RTT (binder, early secret, ECDHE, both
+# Finished, exporter, a ticket's PSK; key-share secrets and the session's PSK tainted). 4 = kex's three key
+# generation verdicts (keygen.zig: scalar range P-256 and P-384, the p256 comb's identity) and the branch on
+# whether the server's Finished is right (quic.zig onFinished), which the refusal tells anyway. kex, cv and load
+# re-measured the same day: unchanged (3, 22, 7).
+tlsclient	ReleaseFast	quic	1	4	0000000000000000	0000000000000000
 # dtls (2026-10-10) — hs: in-memory PSK handshake (AES-128-GCM), the PSK
 # tainted on both sides; app: after an untainted handshake both directions'
 # record keys (key, IV, sn mask key) tainted, send/recv both ways under

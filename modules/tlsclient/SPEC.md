@@ -543,6 +543,15 @@ Run `scripts/modtest tlsclient` (Debug; the OpenSSL tests skip when `openssl` is
   reaches (`versionOffered` refuses a 1.3 ServerHello first). The two comptime constants (swapped P-384/X25519 in
   `default_groups`; `default_key_share_groups` ending in X25519) cannot sit behind a switch: each was applied by hand in
   a separate build and failed the byte-pinning tests of the default ClientHello and the HelloRetryRequest interop.
+- **Delta mutation 2026-12-23** (`QuicClient`: `quic.zig` whole, the QUIC parts of `hello.zig`, `session.zig` and
+  `ech.zig`, the two burns): 292 mutants, 286 killed, 6 equivalent or unobservable. The first run left 64 of 301 open:
+  they got tests in `quic_test.zig`, or showed code that decided nothing, which was removed. Two mutants, the
+  burns after `initInto` and after the ServerHello, only the ReleaseFast stack probe can see. Not killed: an empty host
+  name in `checkSession` (no entry is stored under one); the entry's generation in `loadSession` (needs another thread
+  between two calls); the chain kept without a session cache (cost only); the bound of the list of seen extensions (no
+  message has that many); the PSK wipe before `offer = null` after a HelloRetryRequest (the assignment overwrites the
+  octets in ReleaseSafe and ReleaseFast, which the language does not promise, so the wipe stays); the burn after the
+  Finished (every callee that holds a secret burns its own frame; it stays as a second layer).
 - **Bench:** `zig build bench-tlsclient` (`tools/bench.zig`) measures the client's CPU per handshake
   against the same Go server, beside `tools/go_bench` (Go's client) and `tools/rust_fast_bench` (a rustls +
   aws-lc-rs client); the card's Performance line has the figures.
