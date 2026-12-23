@@ -176,6 +176,7 @@ fn handshake(c: *QuicClient, conn: *Conn, options: *const quic.Options, in: []u8
   protects it; `Result.early_data` is the server's answer. Data sent in 0-RTT can be replayed.
 - **Tickets** arrive at the application level after the handshake: go on feeding it if a session cache is set. `SPEC.md`,
   *QUIC*, has the table of what to copy before the object is released.
+- **What is lent** (`Options`) can go at `handshake_done`, but for the session cache and the two buffers, which stay until `deinit`.
 - The stack needs some 400 KiB while a certificate chain is verified (`initInto`).
 
 ## Not provided

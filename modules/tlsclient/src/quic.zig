@@ -100,9 +100,22 @@ pub const Buffers = struct {
 };
 
 /// `Client.Options`' fields with the same meaning and defaults, where QUIC
-/// has a use for them. What the fields point to is borrowed until
-/// `Result.handshake_done`; `session_cache` and `alpn_protocols` until
-/// `deinit`. `entropy` only during `initInto`.
+/// has a use for them. How long what is lent has to stay as it is:
+///
+/// | Lent | Until |
+/// |---|---|
+/// | this struct, `entropy` | `initInto` returns |
+/// | `host`, `server_name`, `ca` with its lock and bundle, `anchors` | `Result.handshake_done` |
+/// | `signature_algorithms`, `groups`, `key_share_groups` | `Result.handshake_done` |
+/// | `alpn_protocols`, `transport_parameters`, `ech_config_list` | `Result.handshake_done` |
+/// | `client_auth` with its chain and key, `client_auth_select`'s context | `Result.handshake_done` |
+/// | `connection_info` with its storage, `verify_connection`'s context | `Result.handshake_done` |
+/// | `session_cache`, its entries and its lock | `deinit` |
+/// | `Buffers.in`, `Buffers.out` | `deinit` |
+///
+/// An error from `feed` ends the loans of `handshake_done` too. After it the
+/// client reads its own memory, the buffers and the session cache, whatever
+/// the server sends.
 pub const Options = struct {
     host: @FieldType(Client.Options, "host"),
     ca: @FieldType(Client.Options, "ca"),
@@ -238,6 +251,7 @@ const State = enum {
 /// shares), holds secrets, not to be copied; it may move between calls, not
 /// during one. One thread at a time.
 pub const QuicClient = struct {
+    /// The caller's: read before `.connected` only, but for `session_cache`.
     opts: Client.Options,
     transport_parameters: []const u8,
     buffers: Buffers,
@@ -290,7 +304,9 @@ pub const QuicClient = struct {
 
     suite: ?tls.CipherSuite,
     group: ?tls.NamedGroup,
-    alpn: ?[]const u8,
+    /// The name agreed on, none while empty: a copy, as tickets need it.
+    alpn_buf: [255]u8,
+    alpn_len: u8,
     transcript: Transcript,
     server_cert: shared.ServerCertificate,
     cert_request: ?shared.CertRequest,
@@ -410,7 +426,7 @@ pub const QuicClient = struct {
         c.ech_rejected = false;
         c.suite = null;
         c.group = null;
-        c.alpn = null;
+        c.alpn_len = 0;
         c.transcript = .none;
         c.server_cert = .{};
         c.cert_request = null;
@@ -689,8 +705,8 @@ pub const QuicClient = struct {
         }
     }
 
-    /// The handshake is over because of `e`: nothing to send, no secret left,
-    /// and a ticket that led here is not offered again (as Go does).
+    /// The connection is over because of `e`: nothing to send, no secret left,
+    /// and a ticket the handshake failed with is not offered again (as Go does).
     fn fail(c: *QuicClient, e: Error) void {
         if (c.offer) |*o| {
             const cache = c.opts.session_cache.?;
@@ -937,7 +953,11 @@ pub const QuicClient = struct {
         while (try exts.next()) |ext| {
             const data = ext.data.rest();
             switch (ext.type) {
-                @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => c.alpn = try shared.alpnSelected(o.alpn_protocols, data),
+                @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => {
+                    const name = try shared.alpnSelected(o.alpn_protocols, data);
+                    @memcpy(c.alpn_buf[0..name.len], name);
+                    c.alpn_len = @intCast(name.len); // 1 to 255, as in the offer
+                },
                 hello.ext_quic_transport_parameters => params = data,
                 @backingInt(tls.ExtensionType.early_data) => {
                     // An answer only to this hello's own offer, under its PSK.
@@ -960,7 +980,7 @@ pub const QuicClient = struct {
                 else => return misplaced(ext.type),
             }
         }
-        const alpn = c.alpn orelse return error.TlsNoApplicationProtocol;
+        const alpn = c.alpnProtocol() orelse return error.TlsNoApplicationProtocol;
         const p = params orelse return error.TlsMissingExtension;
         if (c.early) |*e| if (e.accepted == null) {
             // RFC 8446 §4.2.10: accepted only as the ticket had it.
@@ -984,7 +1004,7 @@ pub const QuicClient = struct {
             c.state = .finished;
             if (info) |ci| {
                 try shared.takeKeptChainVerified(ci, o, o.realtime_now.toSeconds());
-                shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, c.alpn, c.retried, false);
+                shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, try shared.keepInInfo(ci, c.alpnProtocol().?), c.retried, false);
                 ci.did_resume = true;
                 if (o.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
             }
@@ -1040,7 +1060,7 @@ pub const QuicClient = struct {
         c.transcript.update(msg);
         c.state = .finished;
         if (c.opts.connection_info) |ci| {
-            shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, c.alpn, c.retried, false);
+            shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, try shared.keepInInfo(ci, c.alpnProtocol().?), c.retried, false);
             if (!c.ech_rejected) if (c.opts.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
         }
     }
@@ -1099,6 +1119,9 @@ pub const QuicClient = struct {
         // The chain is in the cache by now, or nowhere.
         c.kept = c.params_len.?;
         c.wipeHandshake();
+        // The offer has done its work: a failure from here on is no reason to
+        // drop a ticket, and `fail` would read the host name for it.
+        c.offer = null;
         c.state = .connected;
         c.read_level = .application;
     }
@@ -1143,7 +1166,7 @@ pub const QuicClient = struct {
         defer cache.release();
         if (entry.generation != c.entry_generation) return false; // another connection's now
         shared.keepTicket(entry, &t, c.now_ms);
-        _ = entry.setQuic(@backingInt(c.suite.?), max_early, c.alpn.?, c.peerTransportParameters().?);
+        _ = entry.setQuic(@backingInt(c.suite.?), max_early, c.alpnProtocol().?, c.peerTransportParameters().?);
         return true;
     }
 
@@ -1190,9 +1213,9 @@ pub const QuicClient = struct {
     }
 
     /// The protocol agreed on, one of `Options.alpn_protocols`; null before
-    /// EncryptedExtensions.
+    /// EncryptedExtensions. A slice of this object.
     pub fn alpnProtocol(c: *const QuicClient) ?[]const u8 {
-        return c.alpn;
+        return if (c.alpn_len == 0) null else c.alpn_buf[0..c.alpn_len];
     }
 
     /// The server's transport parameters (see `Result.transport_parameters`).

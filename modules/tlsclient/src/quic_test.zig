@@ -1655,7 +1655,141 @@ test "quic: a certificate for another name, an unknown issuer, an expired chain"
     }
 }
 
-// ── shared caches (review 2026-12-23) ───────────────────────────────────────
+// ── what the caller lent, and shared caches (review 2026-12-23) ─────────────
+
+/// Pages that hold everything a caller lends for the handshake; `revoke`
+/// makes them unreadable, so that a later use is a fault and not luck.
+const Lent = struct {
+    pages: []align(std.heap.page_size_min) u8,
+    fba: std.heap.FixedBufferAllocator,
+
+    fn init() !Lent {
+        const pages = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 256 * 1024);
+        return .{ .pages = pages, .fba = .init(pages) };
+    }
+
+    fn deinit(l: *Lent) void {
+        std.process.protectMemory(l.pages, .{ .read = true, .write = true }) catch return; // leaked, in a test
+        std.heap.page_allocator.free(l.pages);
+    }
+
+    fn revoke(l: *Lent) !void {
+        try std.process.protectMemory(l.pages, .{});
+    }
+
+    fn put(l: *Lent, value: anytype) !*@TypeOf(value) {
+        const p = try l.fba.allocator().create(@TypeOf(value));
+        p.* = value;
+        return p;
+    }
+
+    fn slice(l: *Lent, comptime T: type, items: []const T) ![]T {
+        return l.fba.allocator().dupe(T, items);
+    }
+
+    fn slices(l: *Lent, items: []const []const u8) ![][]const u8 {
+        const out = try l.slice([]const u8, items);
+        for (out) |*s| s.* = try l.slice(u8, s.*);
+        return out;
+    }
+};
+
+test "quic: after handshake_done nothing the caller lent is read -- a KeyUpdate, a damaged ticket, a CertificateRequest, a ticket" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [2]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    // A full handshake with a client certificate, a resumed one, one resumed
+    // with 0-RTT, one with ECH.
+    for (0..4) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        var lent: Lent = try .init();
+        defer lent.deinit();
+        const p: *Peer = try .create(w, .{
+            .suites = &.{.aes_128_gcm_sha256},
+            .tickets = true,
+            .early = true,
+            .client_auth = if (round == 0) .mandatory else .off,
+            .ech = if (round == 3) .right_key else .off,
+        });
+        defer p.destroy();
+        const g = lent.fba.allocator();
+        const bundle = try lent.put(std.crypto.Certificate.Bundle.empty);
+        try bundle.bytes.appendSlice(g, w.bundle.bytes.items);
+        try bundle.parseCert(g, 0, base_s);
+        const entropy = try lent.put(entropyOf(300 + round));
+        const info = try lent.put(Client.ConnectionInfo.init(try g.alloc(u8, 16 * 1024)));
+        const key: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = client_p256_der[7..39].* };
+        const o = try lent.put(quic.Options{
+            .host = .{ .explicit = try lent.slice(u8, host) },
+            .ca = .{ .bundle = .{ .gpa = g, .io = testing.io, .lock = try lent.put(std.Io.RwLock.init), .bundle = bundle } },
+            .anchors = try lent.slices(&.{derFromPem(@embedFile("testdata/root.pem"))}),
+            .signature_algorithms = try lent.slice(tls.SignatureScheme, &hello.signature_algorithms),
+            .groups = try lent.slice(tls.NamedGroup, &Client.default_groups),
+            .key_share_groups = try lent.slice(tls.NamedGroup, &Client.default_key_share_groups),
+            .alpn_protocols = try lent.slices(&.{ "other", "h3" }),
+            .transport_parameters = try lent.slice(u8, client_tp),
+            .client_auth = .{ .certificate_chain = try lent.slices(&.{derFromPem(@embedFile("testdata/client-p256.pem"))}), .key = try lent.put(key) },
+            .connection_info = info,
+            .verify_connection = .{ .context = try lent.put(@as(u8, 0)), .verify = Verdict.accept },
+            .session_cache = &cache,
+            .early_data = round == 2,
+            .ech_config_list = if (round == 3) try lent.slice(u8, try w.echList("public.example")) else null,
+            .realtime_now = at(0),
+            .entropy = entropy,
+        });
+        var c: QuicClient = undefined;
+        try c.initInto(o, buffers(o));
+        defer c.deinit();
+        // The server's tickets wait until the memory is gone.
+        while (!p.server.isConnected()) {
+            while (c.output()) |x| {
+                _ = try p.server.quicFeed(@fromBackingInt(@backingInt(x.level)), x.data);
+                c.discardOutput(x.data.len);
+            }
+            while (p.server.quicOutput()) |y| {
+                if (y.level == .application) break;
+                _ = try c.feed(@fromBackingInt(@backingInt(y.level)), y.data);
+                p.server.discardOutput(y.data.len);
+            }
+        }
+        try testing.expectEqual(round != 0, c.didResume());
+        try testing.expectEqual(round == 3, info.ech_accepted);
+        try testing.expectEqualStrings("h3", info.alpn_protocol.?);
+        try testing.expectEqual(@as(?bool, if (round == 2) true else null), c.earlyDataAccepted());
+        try lent.revoke();
+
+        const start = "\x00\x00\x0e\x10\x01\x02\x03\x04\x02no";
+        for ([_]struct { m: []const u8, err: quic.Error, code: u64 }{
+            .{ .m = "\x18\x00\x00\x01\x00", .err = error.TlsUnexpectedMessage, .code = 0x10a },
+            .{ .m = "\x04\x00\x00\x0b" ++ start, .err = error.TlsDecodeError, .code = 0x132 },
+            .{ .m = "\x0d\x00\x00\x03\x00\x00\x00", .err = error.QuicPostHandshakeAuth, .code = 0x0a },
+        }) |bad| {
+            var d = c;
+            try expectFailure(&d, .application, bad.m, bad.err, bad.code);
+            d.deinit();
+            // The server is authentic and the entry this connection's: it stays.
+            try testing.expect(cache.findKind(.quic, host) != null);
+        }
+        c.setTime(at(1));
+        var stored: usize = 0;
+        while (p.server.quicOutput()) |y| {
+            if ((try c.feed(.application, y.data)).ticket_stored) stored += 1;
+            p.server.discardOutput(y.data.len);
+        }
+        try testing.expect(stored != 0);
+        const e = cache.findKind(.quic, host).?;
+        try testing.expectEqualStrings("h3", e.alpn());
+        try testing.expectEqualStrings(server_tp, e.transportParameters().?);
+        try testing.expectEqualStrings("h3", c.alpnProtocol().?);
+        try testing.expectEqualStrings(server_tp, c.peerTransportParameters().?);
+        try testing.expectEqualSlices(u8, entropyOf(300 + round)[0..32], c.clientRandom());
+        var km: [16]u8 = undefined;
+        try c.exportKeyingMaterial("EXPORTER-test", null, &km);
+        try testing.expect(c.output() == null and c.secret(.write, .application) != null);
+    }
+}
 
 test "quic: connections resuming one ticket at once, with a session view -- none fails when another takes the cache entry" {
     const w: *World = try .create(testing.allocator);

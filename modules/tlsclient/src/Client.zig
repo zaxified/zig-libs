@@ -357,6 +357,8 @@ pub const ConnectionInfo = struct {
     version: tls.ProtocolVersion = .tls_1_3,
     cipher_suite: tls.CipherSuite = @fromBackingInt(@intCast(0)),
     negotiated_group: ?tls.NamedGroup = null,
+    /// Over QUIC a copy in `storage`; over TCP the caller's own slice, one of
+    /// `Options.alpn_protocols`.
     alpn_protocol: ?[]const u8 = null,
     hello_retry_request: bool = false,
     did_resume: bool = false,

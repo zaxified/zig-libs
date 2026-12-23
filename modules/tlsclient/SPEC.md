@@ -617,8 +617,8 @@ and, with a session cache, the certificate chain until Finished (a chain that le
 kept, and the connection makes no session). The output has to be drained before the first `feed`: no server can have
 answered a hello that was not sent.
 
-**Refusals.** The error stays: every later call gives it, all secrets are wiped, no output, and a ticket that was offered
-leaves the cache (as Go). `alert` is the TLS alert, `errorCode` the number for CONNECTION_CLOSE:
+**Refusals.** The error stays: every later call gives it, all secrets are wiped, no output, and a ticket offered in
+a handshake that fails leaves the cache (as Go). `alert` is the TLS alert, `errorCode` the number for CONNECTION_CLOSE:
 
 | What | Error | `errorCode` |
 |---|---|---|
@@ -663,15 +663,30 @@ only if it is a NewSessionTicket; the stack that cannot tell keeps the object fo
 | Handshake secrets | after the `feed` of the ServerHello | the object; wiped at `handshake_done` | take after that `feed` |
 | Application secrets | from `handshake_done` | the object, wiped by `deinit` | copy, or derive the packet keys; both start the key updates (`"quic ku"`) |
 | Suite, resumed or not, 0-RTT verdict | from the ServerHello / EncryptedExtensions | plain values | read |
-| ALPN protocol | after EncryptedExtensions | the caller's `alpn_protocols` | keep the slice while the list lives |
+| ALPN protocol | after EncryptedExtensions | the object | copy |
 | Server's transport parameters (`peerTransportParameters`) | after EncryptedExtensions; authenticated at `handshake_done` | `Buffers.in`, until `deinit` | parse or copy |
 | 0-RTT offer (`earlyOffer`) | after `initInto` | the object | copy the parameters if they are compared later |
 | Certificates, chain, OCSP, SCTs, retry configs | as `ConnectionInfo` says | the caller's `ConnectionInfo` storage | nothing |
 | Exporter (`exportKeyingMaterial`) | from `handshake_done` | needs a secret that `deinit` wipes | derive every value the application will want |
 | Client random (`clientRandom`) | after `initInto`; final from the ServerHello | the object | copy for `SSLKEYLOGFILE` |
 
-What the caller lent stays until `handshake_done`: the options and what they point to; `alpn_protocols`, `session_cache` and
-the buffers until `deinit`; `entropy` only during `initInto`.
+What the caller lends, and until when it has to stay as it is:
+
+| Lent | Until | Why |
+|---|---|---|
+| the `Options` struct, `entropy` | `initInto` returns | both are copied |
+| `host`, `server_name`, `ca` with its lock and bundle, `anchors` | `handshake_done` | the certificate, a failure's cache key |
+| `signature_algorithms`, `groups`, `key_share_groups` | `handshake_done` | a second hello, the CertificateVerify |
+| `alpn_protocols`, `transport_parameters`, `ech_config_list` | `handshake_done` | a second hello, the server's choice |
+| `client_auth` with its chain and key, `client_auth_select`'s context | `handshake_done` | signed in the `feed` of the Finished |
+| `connection_info` with its storage, `verify_connection`'s context | `handshake_done` | filled during the handshake |
+| `session_cache`, its entries and its lock | `deinit` | tickets come later |
+| `Buffers.in`, `Buffers.out` | `deinit` | the server's transport parameters; the last flight |
+
+An error from `feed` ends the loans of `handshake_done` too. After either, nothing the server sends (a ticket, a KeyUpdate, octets
+that are no message) makes the client read the first six rows: it has its own copy of the ALPN name, and the cache entry its tickets
+go to is found by pointer and generation, not by name. The test lends everything from pages that it makes unreadable at
+`handshake_done`.
 
 **Stack.** 160 KiB in `initInto` and in the `feed` of the ServerHello, 32 KiB in that of the Finished, each zeroed below the caller
 afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML-DSA as over TCP.
