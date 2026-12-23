@@ -156,7 +156,9 @@ pub const Options = struct {
 pub const Error = Client.InitError || error{
     /// `Options.alpn_protocols` is empty.
     AlpnRequired,
-    /// No `quic_transport_parameters` in EncryptedExtensions (RFC 9001 §8.2).
+    /// No `quic_transport_parameters` in EncryptedExtensions (RFC 9001 §8.2),
+    /// no key_share in a ServerHello, no signature_algorithms in a
+    /// CertificateRequest (RFC 8446 §9.2).
     TlsMissingExtension,
     /// An extension that answers nothing this client sent.
     TlsUnsupportedExtension,
@@ -1018,7 +1020,7 @@ pub const QuicClient = struct {
         var d: tls.Decoder = .fromTheirSlice(msg[4..]);
         var cas: [shared.CertRequest.max_cas][]const u8 = undefined;
         var cas_len: usize = 0;
-        var req = try shared.parseCertRequest(&d, &cas, &cas_len);
+        var req = try shared.readCertRequest(&d, &cas, &cas_len);
         // RFC 8446 §4.3.2: the context is for post-handshake requests, which
         // QUIC has not.
         if (!d.eof()) return error.TlsDecodeError;

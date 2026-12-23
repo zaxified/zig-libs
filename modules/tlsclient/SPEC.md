@@ -626,7 +626,7 @@ a handshake that fails leaves the cache (as Go). `alert` is the TLS alert, `erro
 | Octets of a level left at a key change, or more of an old level (§4.1.3) | `QuicDataAfterKeyChange` | 0x0a |
 | CertificateRequest after the handshake (§4.4) | `QuicPostHandshakeAuth` | 0x0a |
 | A ticket with `max_early_data_size` other than 0xffffffff (§4.6.1) | `QuicTicketEarlyData` | 0x0a |
-| No transport parameters | `TlsMissingExtension` | 0x16d |
+| No transport parameters, no key_share, a CertificateRequest without signature_algorithms | `TlsMissingExtension` | 0x16d |
 | An extension twice, or one the client knows in a message it does not belong to (RFC 8446 §4.2; asked in every message); a field out of its range | `TlsIllegalParameter` | 0x12f |
 | An extension that answers nothing sent | `TlsUnsupportedExtension` | 0x16e |
 | No ALPN protocol | `TlsNoApplicationProtocol` | 0x178 |

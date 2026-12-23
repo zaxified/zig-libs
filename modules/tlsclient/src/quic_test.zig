@@ -1726,9 +1726,10 @@ test "quic: after handshake_done nothing the caller lent is read -- a KeyUpdate,
     var storage: [2]session.ClientSession = undefined;
     var cache: session.SessionCache = .init(&storage, null);
     defer cache.deinit();
-    // A full handshake with a client certificate, a resumed one, one resumed
-    // with 0-RTT, one with ECH.
-    for (0..4) |round| {
+    // A full handshake with a client certificate, whose ticket the server
+    // declines without one; a resumed one, one resumed with 0-RTT, one with
+    // ECH.
+    for (0..5) |round| {
         errdefer std.debug.print("round {d}\n", .{round});
         var lent: Lent = try .init();
         defer lent.deinit();
@@ -1737,7 +1738,7 @@ test "quic: after handshake_done nothing the caller lent is read -- a KeyUpdate,
             .tickets = true,
             .early = true,
             .client_auth = if (round == 0) .mandatory else .off,
-            .ech = if (round == 3) .right_key else .off,
+            .ech = if (round == 4) .right_key else .off,
         });
         defer p.destroy();
         const g = lent.fba.allocator();
@@ -1760,9 +1761,9 @@ test "quic: after handshake_done nothing the caller lent is read -- a KeyUpdate,
             .connection_info = info,
             .verify_connection = .{ .context = try lent.put(@as(u8, 0)), .verify = Verdict.accept },
             .session_cache = &cache,
-            .early_data = round == 2,
-            .ech_config_list = if (round == 3) try lent.slice(u8, try w.echList("public.example")) else null,
-            .realtime_now = at(0),
+            .early_data = round == 3,
+            .ech_config_list = if (round == 4) try lent.slice(u8, try w.echList("public.example")) else null,
+            .realtime_now = at(@intCast(round)),
             .entropy = entropy,
         });
         var c: QuicClient = undefined;
@@ -1780,10 +1781,12 @@ test "quic: after handshake_done nothing the caller lent is read -- a KeyUpdate,
                 p.server.discardOutput(y.data.len);
             }
         }
-        try testing.expectEqual(round != 0, c.didResume());
-        try testing.expectEqual(round == 3, info.ech_accepted);
+        try testing.expectEqual(round >= 2, c.didResume());
+        try testing.expectEqual(round == 4, info.ech_accepted);
         try testing.expectEqualStrings("h3", info.alpn_protocol.?);
-        try testing.expectEqual(@as(?bool, if (round == 2) true else null), c.earlyDataAccepted());
+        // Neither the caller's list nor the client, which goes first.
+        try testing.expect(@intFromPtr(info.alpn_protocol.?.ptr) -% @intFromPtr(info.storage.ptr) < info.storage.len);
+        try testing.expectEqual(@as(?bool, if (round == 3) true else null), c.earlyDataAccepted());
         try lent.revoke();
 
         const start = "\x00\x00\x0e\x10\x01\x02\x03\x04\x02no";
@@ -1798,7 +1801,7 @@ test "quic: after handshake_done nothing the caller lent is read -- a KeyUpdate,
             // The server is authentic and the entry this connection's: it stays.
             try testing.expect(cache.findKind(.quic, host) != null);
         }
-        c.setTime(at(1));
+        c.setTime(at(@intCast(round + 1)));
         var stored: usize = 0;
         while (p.server.quicOutput()) |y| {
             if ((try c.feed(.application, y.data)).ticket_stored) stored += 1;
@@ -2058,6 +2061,8 @@ test "TLS 1.3 over TCP: connections resuming one ticket at once, with a session 
         try testing.expect(a.info.did_resume);
         if (i != 0) continue;
         try testing.expect(b.info.did_resume);
+        try testing.expectEqual(b.client.session_generation, cache.find(host).?.generation);
+        try testing.expect(b.client.session_entry != null and a.client.session_entry == null);
         // The entry is the other connection's, with its chain and tickets:
         // a third connection resumes.
         const c: *TcpPair = try .create(w, setup, 339);
@@ -2653,7 +2658,14 @@ test "quic: a known extension in a message it does not belong to -- CertificateR
     try g.client(&c);
     _ = try c.feed(.initial, g.sh);
     _ = try c.feed(.handshake, g.message(0));
-    try expectFailure(&c, .handshake, msgOf(11, &.{ "\x00\x00", &len16(3 + chain[0].len + 2 + 3), "\x00", &len16(chain[0].len), chain[0], "\x00\x03\x7a\x7a\x00" }), error.TlsDecodeError, 0x132);
+    try expectFailure(&c, .handshake, msgOf(11, &.{ "\x00\x00", &len16(2 * (3 + 2) + chain[0].len + chain[1].len + 3), "\x00", &len16(chain[0].len), chain[0], "\x00\x03\x7a\x7a\x00", "\x00", &len16(chain[1].len), chain[1], "\x00\x00" }), error.TlsDecodeError, 0x132);
+    // A request without signature_algorithms (RFC 8446 §9.2).
+    for ([_][]const u8{ "\x00\x00\x00", "\x00\x00\x04\x00\x30\x00\x00" }) |body| {
+        try g.client(&c);
+        _ = try c.feed(.initial, g.sh);
+        _ = try c.feed(.handshake, g.message(0));
+        try expectFailure(&c, .handshake, msgOf(13, &.{body}), error.TlsMissingExtension, 0x16d);
+    }
 }
 
 test "quic: a damaged self-signed certificate of every key type is the server's fault, never internal_error" {

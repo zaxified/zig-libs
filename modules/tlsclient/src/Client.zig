@@ -450,7 +450,6 @@ pub const ConnectionInfo = struct {
             n += der.len;
         }
         ci.held_count = chain.len;
-        ci.held_chain = null;
         if (n > ci.storage.len - ci.used) return;
         const at = ci.storage[ci.storage.len - n ..];
         @memcpy(at, e.chain_buf[0..n]);
@@ -461,7 +460,6 @@ pub const ConnectionInfo = struct {
     /// `peerCertificates`.
     fn takeHeld(ci: *ConnectionInfo) error{ConnectionInfoTooSmall}!void {
         const held = ci.held_chain orelse return error.ConnectionInfoTooSmall;
-        ci.held_chain = null;
         var rest = ci.storage[ci.used..][0..held.len];
         @memmove(rest, held);
         ci.used += held.len;
@@ -2713,7 +2711,7 @@ pub const internal = struct {
     pub const ServerCertificate = Client.ServerCertificate;
     pub const ResumeOffer = Client.ResumeOffer;
     pub const acceptServerCertificate = Client.acceptServerCertificate;
-    pub const parseCertRequest = Client.parseCertRequest;
+    pub const readCertRequest = Client.readCertRequest;
     pub const clientAuthMessages = Client.clientAuthMessages;
     pub const resetInfo = ConnectionInfo.reset;
     pub const keepInInfo = ConnectionInfo.keep;
@@ -3181,9 +3179,18 @@ fn readCas(cas: *[CertRequest.max_cas][]const u8, d: *tls.Decoder) !usize {
     return n;
 }
 
+/// `readCertRequest` with the one error `InitError` has for a request this
+/// client cannot use: over TCP no alert tells the server which it was.
+fn parseCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas_len: *usize) !CertRequest {
+    return readCertRequest(hsd, cas, cas_len) catch |e| return switch (e) {
+        error.TlsMissingExtension => error.TlsIllegalParameter,
+        else => |x| x,
+    };
+}
+
 /// A TLS 1.3 CertificateRequest (RFC 8446 §4.3.2): the context, the
 /// signature_algorithms (mandatory, once) and certificate_authorities.
-fn parseCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas_len: *usize) !CertRequest {
+fn readCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, cas_len: *usize) !CertRequest {
     var req: CertRequest = .{};
     try hsd.ensure(1);
     req.context_len = hsd.decode(u8);
@@ -3208,7 +3215,7 @@ fn parseCertRequest(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, ca
             else => {},
         }
     }
-    if (!seen) return error.TlsIllegalParameter;
+    if (!seen) return error.TlsMissingExtension; // RFC 8446 §9.2
     return req;
 }
 
@@ -4975,7 +4982,11 @@ test "ConnectionInfo.hold: the chain of the session on offer waits at the end of
     try std.testing.expectEqualStrings("staples", try ci.keep("staples"));
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
     try std.testing.expectEqualStrings("the rest.", try ci.keep("the rest."));
-    // A storage it does not fit into at all.
+    // A storage it fills, and one it does not fit into at all.
+    ci = .init(storage[0..10]);
+    ci.hold(&e);
+    try ci.takeHeld();
+    try std.testing.expectEqualStrings("issuer", ci.peerCertificates()[1]);
     ci = .init(storage[0..9]);
     ci.hold(&e);
     try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
