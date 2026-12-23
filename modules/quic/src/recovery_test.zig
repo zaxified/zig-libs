@@ -1339,3 +1339,30 @@ test "the probe timeout with the peer's delay, of the active path" {
     s.r.setPeerParameters(std.math.maxInt(u64), 3);
     try testing.expectEqual(@as(u64, std.math.maxInt(u64)), s.r.probeTimeout());
 }
+
+test "ECN: an MTU probe is not one of the packets that judge the marks" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .new_reno });
+    defer s.deinit();
+    s.r.spaces[2].skips = null;
+    s.r.handshakeConfirmed(s.now);
+    _ = try s.send(.application, .{});
+    _ = try s.send(.application, .{ .size = 1400, .mtu_probe = true });
+    for (0..8) |_| _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40 });
+    try s.sendMany(.application, 4);
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, 10, 13);
+    try testing.expectEqual(.failed, s.r.path().ecn.state);
+}
+
+test "a discarded space: an ACK changes nothing, whatever it names, and no memory is taken" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.initial, .{});
+    s.r.handshakeKeysInstalled(s.now);
+    try s.r.discardSpace(s.gpa, s.now, .initial, &s.l);
+    const out = try s.ackOne(.initial, 0, 5000);
+    try testing.expectEqual(@as(usize, 0), out.acked);
+    try testing.expectEqual(null, s.r.largestAcked(.initial));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try s.r.reserve(failing.allocator(), .initial, 10);
+}

@@ -749,3 +749,58 @@ test "windows stop at 4 GiB, with every argument at its end" {
         }
     }
 }
+
+/// The ranges of the frame `t` writes now, as pairs of smallest and largest.
+fn expectFrame(t: *AckTracker, want: []const [2]u62) !void {
+    var buf: [200]u8 = undefined;
+    const w = t.write(0, 3, &buf).?;
+    const p = try frame.parse(buf[0..w.len]);
+    var it = p.frame.ack.ranges();
+    for (want) |pair| try testing.expectEqualDeep(@as(?Range, .{ .smallest = pair[0], .largest = pair[1] }), it.next());
+    try testing.expectEqual(null, it.next());
+    t.sent();
+}
+
+fn receiveBut(t: *AckTracker, first: u62, last: u62, missing: []const u62) void {
+    var pn = first;
+    while (pn <= last) : (pn += 1) {
+        if (std.mem.findScalar(u62, missing, pn) == null) _ = t.received(0, pn, true, .not_ect);
+    }
+}
+
+test "stragglers: the lowest keeps the acknowledged number below it, whichever came first" {
+    for ([_][2]u62{ .{ 50, 57 }, .{ 57, 50 } }) |order| {
+        var t: AckTracker = .init(0);
+        receiveBut(&t, 0, 100, &.{ 50, 55, 57, 58 });
+        try expectFrame(&t, &.{ .{ 59, 100 }, .{ 56, 56 }, .{ 51, 54 }, .{ 0, 49 } });
+        for (order) |pn| _ = t.received(0, pn, true, .not_ect);
+        // An ACK of ours from before the two arrived.
+        t.onAckAcked(100);
+        try testing.expectEqual(@as(?u62, 49), t.known);
+        try expectFrame(&t, &.{ .{ 59, 100 }, .{ 56, 57 }, .{ 0, 54 } });
+    }
+}
+
+test "stragglers: an older ACK of ours raises what is known as far as it reaches, no further" {
+    var t: AckTracker = .init(0);
+    receiveBut(&t, 0, 100, &.{ 41, 70, 75 });
+    try expectFrame(&t, &.{ .{ 76, 100 }, .{ 71, 74 }, .{ 42, 69 }, .{ 0, 40 } });
+    _ = t.received(0, 70, true, .not_ect);
+    t.onAckAcked(30);
+    try testing.expectEqual(@as(?u62, 30), t.known);
+}
+
+test "stragglers: one that has fallen out of the bitmap makes way, and holds nothing down" {
+    var t: AckTracker = .init(0);
+    receiveBut(&t, 0, 100, &.{10});
+    _ = t.received(0, 10, true, .not_ect);
+    // It falls out before any frame has left.
+    receiveBut(&t, 101, 400, &.{ 300, 350 });
+    try testing.expect(t.bottom() > 10);
+    t.onAckAcked(200);
+    try testing.expectEqual(@as(?u62, 200), t.known);
+    // A new one takes its place.
+    _ = t.received(0, 300, true, .not_ect);
+    t.onAckAcked(400);
+    try testing.expectEqual(@as(?u62, 299), t.known);
+}
