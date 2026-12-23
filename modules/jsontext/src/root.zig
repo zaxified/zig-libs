@@ -960,6 +960,11 @@ test "checkLimits: past the counted levels the counters are shared, never lost" 
     try text.appendSlice(gpa, "[{\"a\":1},{\"a\":1},[{\"a\":1}]]");
     try checkLimits(text.items, .{ .max_members = 3 });
     try testing.expectError(error.TooManyMembers, checkLimits(text.items, .{ .max_members = 2 }));
+    // Siblings that open the first shared level do not reset its counter.
+    text.clearRetainingCapacity();
+    for (0..counted_levels - 1) |_| try text.append(gpa, '[');
+    try text.appendSlice(gpa, "{\"a\":1},{\"a\":1},{\"a\":1}");
+    try testing.expectError(error.TooManyMembers, checkLimits(text.items, .{ .max_members = 2 }));
     // The level above the shared one is still counted on its own.
     text.clearRetainingCapacity();
     for (0..counted_levels - 3) |_| try text.append(gpa, '[');
