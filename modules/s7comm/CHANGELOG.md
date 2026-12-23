@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the cost of block listing; what a negotiated PDU length of 0 does.
+
 - **2026-12-22** — **BREAKING:** `s7plus.value.Error` (and `s7plus.client.Error`) gains `ValueOutOfRange`; an exhaustive `switch` needs the new prong. **BEHAVIOURAL:** `s7plus.value.encodeScalar` refuses a value outside its datatype's range instead of cutting it to size; `userdata.DataBlock.encode` returns `BadDataLength` for a payload its length field cannot hold. **Fix:** no trap on such a payload, on a very large byte offset given to `items.Item.at`, or in a `Responder` configured with more than 65535 records of SZL `0x0011`.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** tests only: a scripted peer drives the S7CommPlus client through hostile and boundary replies (wrong opcode, function or sequence number, short replies, exact-fit buffers, integrity stamping, receive-buffer compaction) and the responder's argument and size checks; the VLQ cursor and the blob bound of the S7CommPlus value codec are pinned.
 

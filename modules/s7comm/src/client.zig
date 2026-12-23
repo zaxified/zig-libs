@@ -143,6 +143,10 @@ pub const Client = struct {
 
     /// COTP connect followed by `Setup communication`. On return
     /// `pduLength()` is authoritative.
+    ///
+    /// A peer that negotiates a PDU length of 0 is accepted: every call that splits
+    /// by PDU length then fails with `PduTooSmall`, and the raw userdata calls run
+    /// bounded by their buffers only.
     pub fn connect(self: *Client) Error!void {
         try self.cotpConnect();
         try self.setup();
