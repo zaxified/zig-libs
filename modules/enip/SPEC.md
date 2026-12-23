@@ -619,10 +619,13 @@ containment, not confidentiality or integrity against an active attacker:
 - **CIP Sync / time synchronisation (Volume 2 ch. 7, IEEE 1588).** Not implemented: the module's references (pycomm3, OpENer) were surveyed from their documentation and neither documents it, and the clause is not available to this project to implement from, so there is no citable behaviour to follow.
 - **More adapter objects, remainder.** Not served on the target side: the **Connection** object (0x05) and the **Connection Configuration** object (0xF3); a client can still address them with the generic attribute services. Reason: nothing this module has settles their attribute layouts (state, instance type, transport class trigger, produced/consumed ids and sizes, path and string members), and writing them from recollection of the volumes would be guessing. A reference that serves them would have settled it, and the one that was expected to, OpENer 2.3, does not: measured on its sample application (2026-12-13), classes 0x05, 0xF3 and 0xF4 all answer `path_destination_unknown` (`0x05`) to `Get_Attributes_All` and `Get_Attribute_Single`; it has no Connection, Connection Configuration or Port object. pycomm3 is only a client and has no object layout to offer. Mapping Connection instances onto the adapter's slots is a design that waits on a source for those layouts. Also left out: Message Router attribute 4 (Active Connections) and its class attributes beyond 1, 2, 3, 6 and 7; Port attributes 4 (name), 7 (type name), 8 (description), 10 (node address), 11 (routing capabilities). The Message Router and Port objects were compared with OpENer 2.3 on 2026-12-13: it serves the Message Router's class attributes only (every instance attribute `0x14`, `Get_Attributes_All` `0x08`; row O5) and no Port object, so the Port object's octets rest on *Anchoring* alone.
 
+**Two internal invariants kept (2026-12-23).** `types.decodeValue` ends in `else => unreachable`: the arm is
+reached only if `elementSize` lists a type the switch above it lacks, which no input can cause. `epath.Iterator.next`
+asserts that it advanced: every segment decoder returns a positive length.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `types.decodeValue` (`types.zig:193`) ends in `else => unreachable`, safe only while `elementSize` and the switch above it list the same types; a new type added to one and not the other would turn a wire byte into undefined behaviour.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `epath.Iterator.next` `std.debug.assert`s that it advanced (`self.off > start`); an internal invariant, held by every segment decoder returning a positive length.
+Nothing is open.
 
 ## Template Object and user-defined types
 
