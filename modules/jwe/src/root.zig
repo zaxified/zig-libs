@@ -1532,6 +1532,18 @@ test "objects with more than 1000 members are refused before the parse" {
     defer gpa.free(padded);
     try std.testing.expectError(error.MalformedToken, decryptJson(gpa, .{ .symmetric = &kek }, padded, .{}));
 
+    // A wide protected header is refused as such, not by the later parse of
+    // the merged header (which would say InvalidJson).
+    var protected_json: std.ArrayList(u8) = .empty;
+    defer protected_json.deinit(gpa);
+    try protected_json.print(gpa, "{{\"alg\":\"A128KW\",\"enc\":\"A128GCM\",\"x\":{s}}}", .{wide.items});
+    const b64 = std.base64.url_safe_no_pad.Encoder;
+    const pb = try gpa.alloc(u8, b64.calcSize(protected_json.items.len));
+    defer gpa.free(pb);
+    const wide_protected = try std.fmt.allocPrint(gpa, "{{\"protected\":\"{s}\",\"iv\":\"AAAA\",\"ciphertext\":\"AAAA\",\"tag\":\"AAAA\"}}", .{b64.encode(pb, protected_json.items)});
+    defer gpa.free(wide_protected);
+    try std.testing.expectError(error.MalformedToken, decryptJson(gpa, .{ .symmetric = &kek }, wide_protected, .{}));
+
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const hdr = try std.fmt.allocPrint(arena.allocator(), "{{\"alg\":\"A128KW\",\"enc\":\"A128GCM\",\"x\":{s}}}", .{wide.items});
