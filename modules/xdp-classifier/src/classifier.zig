@@ -532,7 +532,8 @@ pub const CpumapSteerOptions = struct {
     /// CPU is `class % cpu_count` (see the CPU-selection note). Must be
     /// non-zero — a 0 divisor is both a build error here and a verifier
     /// rejection (BPF_MOD by zero); `buildCpumapSteerProgram` returns
-    /// `SteerBuildError.InvalidCpuCount` for it.
+    /// `SteerBuildError.InvalidCpuCount` for it, and for a count above
+    /// `maxInt(i32)` (it is a signed immediate in the program).
     cpu_count: u32,
     /// Which IPv4 address field the LPM key is drawn from — same meaning and
     /// same 26/30 offsets as `ClassifierOptions.key_field`. `.src` keys on the
@@ -557,7 +558,7 @@ pub const CpumapSteerOptions = struct {
 };
 
 pub const SteerBuildError = error{
-    /// `cpu_count == 0` — see `CpumapSteerOptions.cpu_count`.
+    /// `cpu_count` is 0 or above `maxInt(i32)` — see `CpumapSteerOptions.cpu_count`.
     InvalidCpuCount,
     /// `cpu_count > cpumap_max_entries` — see
     /// `CpumapSteerOptions.cpumap_max_entries`.
@@ -591,12 +592,14 @@ pub const SteerBuildError = error{
 ///    the normal stack, exactly the classifier's "unclassified = best-effort"
 ///    default).
 ///
-/// Returns `SteerBuildError.InvalidCpuCount` if `opts.cpu_count == 0`. Same
+/// Returns `SteerBuildError.InvalidCpuCount` if `opts.cpu_count` is 0 or above
+/// `maxInt(i32)`. Same
 /// file-scope-buffer storage contract as `buildClassifierProgram`, but a
 /// SEPARATE buffer (`steer_prog_buf`) so a caller may build and hold both a
 /// classifier and a steer program at once.
 pub fn buildCpumapSteerProgram(opts: CpumapSteerOptions) SteerBuildError![]const Insn {
-    if (opts.cpu_count == 0) return SteerBuildError.InvalidCpuCount;
+    // The count becomes a signed immediate of the BPF_MOD instruction.
+    if (opts.cpu_count == 0 or opts.cpu_count > std.math.maxInt(i32)) return SteerBuildError.InvalidCpuCount;
     if (opts.cpu_count > opts.cpumap_max_entries) return SteerBuildError.CpuCountExceedsCpumap;
 
     const R = Insn.Reg;
@@ -1188,6 +1191,12 @@ test "buildCpumapSteerProgram: a cpu_count past the CPUMAP is a build error, not
     // Equal and smaller build: every reduced index is inside the map.
     _ = try buildCpumapSteerProgram(.{ .lpm_map_fd = 7, .cpumap_fd = 9, .cpu_count = 4, .cpumap_max_entries = 4 });
     _ = try buildCpumapSteerProgram(.{ .lpm_map_fd = 7, .cpumap_fd = 9, .cpu_count = 4, .cpumap_max_entries = 8 });
+}
+
+test "buildCpumapSteerProgram: a cpu_count past maxInt(i32) is refused, the largest one is not" {
+    const max: u32 = std.math.maxInt(i32);
+    try testing.expectError(SteerBuildError.InvalidCpuCount, buildCpumapSteerProgram(.{ .lpm_map_fd = 7, .cpumap_fd = 9, .cpu_count = max + 1, .cpumap_max_entries = max + 1 }));
+    _ = try buildCpumapSteerProgram(.{ .lpm_map_fd = 7, .cpumap_fd = 9, .cpu_count = max, .cpumap_max_entries = max });
 }
 
 test "buildCpumapSteerProgram: cpu_count = 0 is a build error, not a div-by-zero program" {

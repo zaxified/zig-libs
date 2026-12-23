@@ -380,17 +380,18 @@ as they are: the 128-instruction buffers (the largest program is 99, pinned by a
 miss jumps (at most 9 are recorded) and the jump offsets within one program. `vm.zig` is test
 code and not exported. No source change.
 
-## Backlog / deferred
+## The map helpers ask the kernel what a descriptor is (2026-12-23)
 
-No-panic sweep 2026-12-22 (LOW, not fixed):
+`bpf(2)` takes no length for a map element: a lookup writes, and an update reads, as many bytes
+as the map's own sizes say. `readScratchClass*` and `writeScratchClassAll` size their buffers for
+the scratch map and `populateRule*`/`populateCpu` for their keys and values, so each asks
+`BPF_OBJ_GET_INFO_BY_FD` first and refuses another type, key size or value size with `WrongMap`,
+before any element operation. A wider map read through `readScratchClass` was a write past a
+stack buffer.
 
-- `readScratchClass`/`readScratchClassAll` size their buffers for the scratch map and do not ask
-  the kernel what the descriptor is: a map with a larger value makes it write past them.
-- `populateRule` on an IPv6 trie (or a map with a larger key) makes the kernel read past the key.
-- `populateRuleSet`/`populateRuleSet6` stop at the first failure and leave the rules before it
-  loaded.
-- `buildCpumapSteerProgram` puts `cpu_count` into a signed immediate: a count above `maxInt(i32)`
-  (no kernel allows such a cpumap) gives a wrong modulus.
+`populateRuleSet`/`populateRuleSet6` are not atomic and are documented so: the trie has no
+transaction, and deleting what was already loaded could remove entries that were there before the
+call. A caller that must never classify by a partial table loads a fresh map and switches to it.
 
 ## Anchoring
 

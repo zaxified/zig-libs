@@ -170,7 +170,51 @@ pub fn createScratchMap() !linux.fd_t {
     return BPF.map_create(scratch_map_type, scratch_key_size, scratch_value_size, scratch_max_entries);
 }
 
+/// What `requireMap` wants a descriptor to be.
+const MapShape = struct {
+    map_type: BPF.MapType,
+    key_size: u32,
+    value_size: u32,
+
+    fn fits(want: MapShape, info: ebpf.bpfsys.MapInfo) bool {
+        return info.type == @backingInt(want.map_type) and
+            info.key_size == want.key_size and info.value_size == want.value_size;
+    }
+};
+
+const lpm4_shape: MapShape = .{ .map_type = .lpm_trie, .key_size = lpm_key_size, .value_size = lpm_value_size };
+const lpm6_shape: MapShape = .{ .map_type = .lpm_trie, .key_size = lpm6_key_size, .value_size = lpm_value_size };
+const scratch_shape: MapShape = .{ .map_type = scratch_map_type, .key_size = scratch_key_size, .value_size = scratch_value_size };
+
+const MapCheckError = error{ BadFd, PermissionDenied, Unexpected, WrongMap };
+
+fn mapInfo(fd: linux.fd_t) MapCheckError!ebpf.bpfsys.MapInfo {
+    var info: ebpf.bpfsys.MapInfo = std.mem.zeroes(ebpf.bpfsys.MapInfo);
+    var attr = BPF.Attr{ .info = .{ .bpf_fd = fd, .info_len = @sizeOf(ebpf.bpfsys.MapInfo), .info = @intFromPtr(&info) } };
+    const rc = linux.bpf(.obj_get_info_by_fd, &attr, @sizeOf(BPF.InfoAttr));
+    return switch (linux.errno(rc)) {
+        .SUCCESS => info,
+        // `obj_get_info_by_fd` answers EBADFD where the element commands
+        // answer EBADF.
+        .BADF, .BADFD => error.BadFd,
+        .PERM => error.PermissionDenied,
+        // Not a BPF object at all.
+        .INVAL => error.WrongMap,
+        else => error.Unexpected,
+    };
+}
+
+/// `bpf(2)` takes no buffer length for a map element: it reads and writes as
+/// many bytes as the MAP says. So every helper here asks the kernel what the
+/// descriptor is before it hands over a buffer of its own.
+fn requireMap(fd: linux.fd_t, want: MapShape) MapCheckError!void {
+    if (!want.fits(try mapInfo(fd))) return error.WrongMap;
+}
+
 pub const PopulateError = error{
+    /// The descriptor is not the map the call is for (type, key size or value
+    /// size differ). Nothing was read or written.
+    WrongMap,
     BadFd,
     NotFound,
     PermissionDenied,
@@ -205,6 +249,11 @@ pub fn ruleValueBytes(class: u32) [4]u8 {
 }
 
 pub fn populateRule(lpm_map_fd: linux.fd_t, rule: rules.ClassifierRule) PopulateError!void {
+    try requireMap(lpm_map_fd, lpm4_shape);
+    return updateRule(lpm_map_fd, rule);
+}
+
+fn updateRule(lpm_map_fd: linux.fd_t, rule: rules.ClassifierRule) PopulateError!void {
     const key = rules.LpmKey.fromPrefix(rule.prefix).toBytes();
     const value = ruleValueBytes(rule.class);
     BPF.map_update_elem(lpm_map_fd, &key, &value, 0) catch |e| return mapPopulateError(e);
@@ -216,22 +265,35 @@ pub fn populateRule(lpm_map_fd: linux.fd_t, rule: rules.ClassifierRule) Populate
 /// `DuplicatePrefix` has no ordering-dependent surprises left, but this
 /// function does not itself re-check that invariant (single-responsibility:
 /// validation is `rules.zig`'s job, population is this file's).
+///
+/// **Not atomic.** The trie has no transaction: on an error the rules before
+/// the failing one stay loaded and the ones after it are missing. A program
+/// that is already attached to this map classifies by that partial table, so
+/// load into a fresh map and switch the program to it only after success.
 pub fn populateRuleSet(lpm_map_fd: linux.fd_t, rule_set: rules.RuleSet) PopulateError!void {
-    for (rule_set.rules) |rule| try populateRule(lpm_map_fd, rule);
+    try requireMap(lpm_map_fd, lpm4_shape);
+    for (rule_set.rules) |rule| try updateRule(lpm_map_fd, rule);
 }
 
 /// Load one IPv6 rule into the IPv6 LPM map (`createLpm6TrieMap`), keyed by
 /// `rules.LpmKey6` — the 20-byte layout the generated program builds on its
 /// stack for an IPv6 packet.
 pub fn populateRule6(lpm6_map_fd: linux.fd_t, rule: rules.ClassifierRule6) PopulateError!void {
+    try requireMap(lpm6_map_fd, lpm6_shape);
+    return updateRule6(lpm6_map_fd, rule);
+}
+
+fn updateRule6(lpm6_map_fd: linux.fd_t, rule: rules.ClassifierRule6) PopulateError!void {
     const key = rules.LpmKey6.fromPrefix(rule.prefix).toBytes();
     const value = ruleValueBytes(rule.class);
     BPF.map_update_elem(lpm6_map_fd, &key, &value, 0) catch |e| return mapPopulateError(e);
 }
 
 /// Load a validated `RuleSet6` (call `RuleSet6.validate` first), in order.
+/// Not atomic, like `populateRuleSet`.
 pub fn populateRuleSet6(lpm6_map_fd: linux.fd_t, rule_set: rules.RuleSet6) PopulateError!void {
-    for (rule_set.rules) |rule| try populateRule6(lpm6_map_fd, rule);
+    try requireMap(lpm6_map_fd, lpm6_shape);
+    for (rule_set.rules) |rule| try updateRule6(lpm6_map_fd, rule);
 }
 
 pub const ScratchReadError = error{
@@ -242,6 +304,9 @@ pub const ScratchReadError = error{
     /// This machine has more possible CPUs than `scratch_max_stack_cpus`. Use
     /// `readScratchClassAll`, which sizes from the heap.
     TooManyCpus,
+    /// The descriptor is not a scratch map (`createScratchMap`): another type,
+    /// key size or value size. Nothing was read or written.
+    WrongMap,
 };
 
 /// Bytes `bpf(2)` will transfer for one scratch-map lookup or update on this
@@ -277,6 +342,7 @@ pub fn readScratchClass(scratch_map_fd: linux.fd_t) !u32 {
     const ncpu = ebpf.possibleCpuCount() catch return error.CpuEnumerationFailed;
     if (ncpu > scratch_max_stack_cpus) return error.TooManyCpus;
 
+    try requireMap(scratch_map_fd, scratch_shape);
     var value: [scratch_max_stack_cpus * scratch_percpu_stride]u8 = undefined;
     const need = @as(usize, scratch_percpu_stride) * ncpu;
     try BPF.map_lookup_elem(scratch_map_fd, &scratch_key_bytes, value[0..need]);
@@ -292,6 +358,7 @@ pub fn readScratchClass(scratch_map_fd: linux.fd_t) !u32 {
 pub fn readScratchClassAll(gpa: std.mem.Allocator, scratch_map_fd: linux.fd_t) ![]u32 {
     const ncpu = ebpf.possibleCpuCount() catch return error.CpuEnumerationFailed;
 
+    try requireMap(scratch_map_fd, scratch_shape);
     const raw = try gpa.alloc(u8, @as(usize, scratch_percpu_stride) * ncpu);
     defer gpa.free(raw);
 
@@ -315,6 +382,7 @@ pub fn readScratchClassAll(gpa: std.mem.Allocator, scratch_map_fd: linux.fd_t) !
 pub fn writeScratchClassAll(gpa: std.mem.Allocator, scratch_map_fd: linux.fd_t, class: u32) !void {
     const ncpu = ebpf.possibleCpuCount() catch return error.CpuEnumerationFailed;
 
+    try requireMap(scratch_map_fd, scratch_shape);
     const raw = try gpa.alloc(u8, @as(usize, scratch_percpu_stride) * ncpu);
     defer gpa.free(raw);
     @memset(raw, 0);
@@ -357,11 +425,20 @@ pub fn createCpuMap(max_entries: u32) !linux.fd_t {
 /// non-null `prog_fd` attaches an optional per-CPU XDP program run after the
 /// redirect. The value is written in native `CpumapVal` (C-ABI) layout, which
 /// is exactly what the kernel copies into `struct bpf_cpumap_val`.
+///
+/// A CPUMAP with the 4-byte value (`qsize` only) is accepted when `prog_fd` is
+/// null; with a program it is `WrongMap`, as the program would be left out.
 pub fn populateCpu(map_fd: linux.fd_t, cpu: u32, qsize: u32, prog_fd: ?linux.fd_t) PopulateError!void {
+    if (!cpumapFits(try mapInfo(map_fd), prog_fd != null)) return error.WrongMap;
     var key: [4]u8 = undefined;
     std.mem.writeInt(u32, &key, cpu, @import("builtin").cpu.arch.endian());
     var value: CpumapVal = .{ .qsize = qsize, .bpf_prog = .{ .fd = prog_fd orelse 0 } };
     BPF.map_update_elem(map_fd, &key, std.mem.asBytes(&value), 0) catch |e| return mapPopulateError(e);
+}
+
+fn cpumapFits(info: ebpf.bpfsys.MapInfo, with_prog: bool) bool {
+    if (info.type != @backingInt(BPF.MapType.cpumap) or info.key_size != cpumap_key_size) return false;
+    return info.value_size == cpumap_value_size or (!with_prog and info.value_size == @sizeOf(u32));
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
@@ -705,4 +782,66 @@ test "scratchTransferLen is exactly the rounded stride times the possible CPU co
     };
     const need = try scratchTransferLen();
     try testing.expectEqual(@as(usize, 8) * ncpu, need);
+}
+
+test "a descriptor's shape is compared in type, key size and value size" {
+    var info = std.mem.zeroes(ebpf.bpfsys.MapInfo);
+    info.type = @backingInt(BPF.MapType.lpm_trie);
+    info.key_size = 8;
+    info.value_size = 4;
+    try testing.expect(lpm4_shape.fits(info));
+    try testing.expect(!lpm6_shape.fits(info));
+    info.key_size = 20;
+    try testing.expect(lpm6_shape.fits(info));
+    try testing.expect(!lpm4_shape.fits(info));
+    info.value_size = 8;
+    try testing.expect(!lpm6_shape.fits(info));
+    info = std.mem.zeroes(ebpf.bpfsys.MapInfo);
+    info.type = @backingInt(BPF.MapType.percpu_array);
+    info.key_size = 4;
+    info.value_size = 4;
+    try testing.expect(scratch_shape.fits(info));
+    info.type = @backingInt(BPF.MapType.array);
+    try testing.expect(!scratch_shape.fits(info));
+
+    info.type = @backingInt(BPF.MapType.cpumap);
+    try testing.expect(cpumapFits(info, false));
+    try testing.expect(!cpumapFits(info, true));
+    info.value_size = 8;
+    try testing.expect(cpumapFits(info, true));
+    try testing.expect(cpumapFits(info, false));
+    info.value_size = 16;
+    try testing.expect(!cpumapFits(info, false));
+    info.value_size = 8;
+    info.key_size = 8;
+    try testing.expect(!cpumapFits(info, false));
+    info.key_size = 4;
+    info.type = @backingInt(BPF.MapType.array);
+    try testing.expect(!cpumapFits(info, false));
+}
+
+// The kernel would write `value_size` bytes per CPU into the 8 the helpers
+// size for, and read `key_size` bytes from an 8-byte key.
+test "a map of another shape is WrongMap, and nothing is read or written (needs CAP_BPF/root)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wide = BPF.map_create(.percpu_array, scratch_key_size, 4096, 1) catch |e| switch (e) {
+        error.PermissionDenied => return error.SkipZigTest,
+        else => return e,
+    };
+    defer _ = linux.close(wide);
+    try testing.expectError(error.WrongMap, readScratchClass(wide));
+    try testing.expectError(error.WrongMap, readScratchClassAll(testing.allocator, wide));
+    try testing.expectError(error.WrongMap, writeScratchClassAll(testing.allocator, wide, 1));
+
+    const lpm4 = try createLpmTrieMap(4);
+    defer _ = linux.close(lpm4);
+    const lpm6 = try createLpm6TrieMap(4);
+    defer _ = linux.close(lpm6);
+    const rule: rules.ClassifierRule = .{ .prefix = .{ .addr = .{ 10, 0, 0, 0 }, .prefix_len = 8 }, .class = 1 };
+    const rule6: rules.ClassifierRule6 = .{ .prefix = .{ .addr = @splat(0), .prefix_len = 0 }, .class = 1 };
+    try testing.expectError(PopulateError.WrongMap, populateRule(lpm6, rule));
+    try testing.expectError(PopulateError.WrongMap, populateRuleSet(lpm6, .{ .rules = &.{rule} }));
+    try testing.expectError(PopulateError.WrongMap, populateRule6(lpm4, rule6));
+    try testing.expectError(PopulateError.WrongMap, populateRuleSet6(lpm4, .{ .rules = &.{rule6} }));
+    try testing.expectError(PopulateError.WrongMap, populateCpu(lpm4, 0, 192, null));
 }
