@@ -6,7 +6,7 @@
 
 **Scope:** mvp — lightning-onion (lnd's `sphinx`) / LDK `onion_utils` (BOLT#4) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (328/343, 15 eq) · src a90117e0a08d19ae
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (329/344, 15 eq) · src 16c28855998ac5f2
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `sphinx-packet` at `.scale` 2 = 100,000 runs, `sphinx-route` at `.scale` 4 = 50,000, `sphinx-forged` 200,000, SPHINX_FUZZ) · ct 2026-10-06 (ctgrind) · panic 2026-12-22 (every pub entry point read; an out-of-bounds write on a mismatched `deriveHopSecrets` output and two shift asserts fixed; 3 LOW noted)
 
@@ -414,11 +414,11 @@ reach `process` and the failure / fulfillment readers, which check lengths befor
 **Delta mutation 2026-12-22 (no-panic sweep).** 5 mutants over the output-length check and the two shift clamps: 5
 killed, 0 open.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 1 mutant, 1 killed.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `bigsize.write` indexes past a short `out`** — bounds-checked, not an error; `writeHopFrame` checks first.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `failure.packetLen` overflows for a `failure_len` near `maxInt(usize)`.**
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `failure.unwrap` / `unwrapAttributed` take a packet of any length** — work is 27 times its size; a genuine one is at most `max_packet_len`, so a caller can refuse longer.
+Nothing is open.
 
 ## Anchoring
 

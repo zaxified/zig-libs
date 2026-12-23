@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd SPF (10.7, `isis_spf.c` behaviour) and holo-isis `spf.rs` (v0.9.0), ISO 10589 §7.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (120/138, 18 eq) · src 9786027787182d51
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (120/138, 18 eq) · src 94a37f1dd8491a6a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_SPF_FUZZ) · ct n/a — SPF computation (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built prefix lengths are refused; LAN expansion no longer quadratic in the database)
 
@@ -376,10 +376,11 @@ at most 24- and 32-bit terms; the `unreachable`s cover errors the passed options
 **Delta mutation run 2026-12-22** (no-panic sweep): 3 mutants (the length bound in `covers`, the LAN grouping bound, the self-arc
 skip inside it), all killed.
 
+**Source re-pin 2026-12-23 (no run, `9786027787182d51` → `94a37f1dd8491a6a`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): a LAN of `n` members becomes `n²` arcs; only `Config.capacity` of the
-  database bounds `n` (4096 members are 16 million arcs), and running out of memory there is an error, not a crash.
+Nothing is open.
 
 ## Anchoring
 

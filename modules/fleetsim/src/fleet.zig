@@ -493,6 +493,9 @@ pub const Fleet = struct {
     /// Run every event due at or before `to_ms`. Returns how many fired.
     /// Frames the fleet wants transmitted are in `outbound()` afterwards; they
     /// stay valid until the next `advance`.
+    ///
+    /// Costs one step per due event: a short period and a distant `to_ms` take that
+    /// long.
     pub fn advance(self: *Fleet, to_ms: Time) Error!usize {
         self.out_frames.clearRetainingCapacity();
         self.out_origin.clearRetainingCapacity();

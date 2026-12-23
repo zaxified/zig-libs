@@ -746,11 +746,15 @@ pub const Lsdb = struct {
     /// comparison event re-attempts it, so nothing is silently lost forever,
     /// only deferred.
     fn queueSrm(self: *Lsdb, id: LspId, iface: u8) void {
+        // A circuit that does not exist is never drained, and `dequeueAll`
+        // does not reach it: its queue would only grow.
+        if (iface >= self.cfg.interface_count) return;
         self.srm_queue.put(self.alloc, iface, id);
     }
 
     /// Add `id` to interface `iface`'s SSN queue. See `queueSrm`.
     fn queueSsn(self: *Lsdb, id: LspId, iface: u8) void {
+        if (iface >= self.cfg.interface_count) return;
         self.ssn_queue.put(self.alloc, iface, id);
     }
 
@@ -2888,4 +2892,16 @@ test "panic sweep: a request placeholder made at the end of the clock still time
     db.reconcilePsnp(try isis.Psnp.decode(psnp.finish()), 0, end - 1);
     try testing.expectEqual(@as(usize, 0), db.tick(end - 1).requests_expired);
     try testing.expectEqual(@as(usize, 1), db.tick(end).requests_expired);
+}
+
+test "a circuit index past interface_count queues nothing" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 8 });
+    defer db.deinit();
+    const id: LspId = .{ 1, 2, 3, 4, 5, 6, 0, 0 };
+    db.queueSrm(id, 1);
+    db.queueSsn(id, 2);
+    db.queueSrm(id, 200);
+    try testing.expectEqual(@as(usize, 1), db.srm_queue.len(1));
+    try testing.expectEqual(@as(usize, 0), db.srm_queue.len(200));
+    try testing.expectEqual(@as(usize, 0), db.ssn_queue.len(2));
 }

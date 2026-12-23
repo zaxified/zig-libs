@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: a circuit index at or past `interface_count` passed to `insert` or an SNP reconcile no longer fills a queue nothing drains.
+
 - **2026-12-22** — **Fix, SECURITY:** Running out of memory while storing a new LSP left an uninitialised
   entry that was later freed. Affected: tags 2026-08-15 to 2026-12-19.
   `insert` leaves the database unchanged when an allocation fails while storing a new LSP (it left an

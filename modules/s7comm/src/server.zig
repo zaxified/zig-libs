@@ -115,6 +115,9 @@ pub const Clock = struct {
 /// byte-identical to the capture's.
 pub const error_item_length: u16 = 4;
 
+/// Blocks are counted and found by rescanning the configuration, so a
+/// block-list request costs cubic time in the number of bound DB areas: it matters
+/// from thousands of blocks on.
 pub const Responder = struct {
     config: Config,
     areas: []const AreaBinding,

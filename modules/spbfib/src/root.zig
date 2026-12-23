@@ -298,6 +298,9 @@ pub const FibSetError = Allocator.Error || error{
 
 /// One `build` per `tables` entry, keyed by its Base VID. Every FIB uses the same `bmac_map`
 /// (a node's B-MAC does not depend on the B-VID).
+///
+/// Cost: the B-MAC lookup is linear in `bmac_map` for each egress, and the set is
+/// quadratic in the number of members. Bound both where they come from a peer.
 pub fn buildSet(gpa: Allocator, tables: []const VidTable, bmac_map: []const BmacEntry) FibSetError!FibSet {
     for (tables, 0..) |t, i| {
         for (tables[0..i]) |u| if (u.base_vid == t.base_vid) return error.DuplicateBaseVid;

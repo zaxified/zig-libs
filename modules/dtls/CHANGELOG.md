@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the contracts of `UseSrtp.profile` and `SessionTicket*.identity`.
+
 - **2026-12-22** — **BREAKING:** No-panic sweep: caller-contract checks that were `assert` / `unreachable` (undefined behaviour in ReleaseFast) or unchecked arithmetic are errors or saturate now.
   (1) `handshake.Fragmenter.next` returns `FrameError!?[]const u8` instead of `?[]const u8`: a body past the 24-bit length field is `error.FragmentOutOfRange`, an `out` shorter than header plus fragment is `error.BufferTooShort`, and a `max_fragment_len` of 0 with bytes left is `error.BufferTooShort` (it never advanced, so a caller draining the iterator never finished); `Fragmenter.init` no longer asserts.
   (2) `aead.RecordProtectionError` gains `InvalidLength`: the sequence-number masks (`encryptSequenceNumberAes`, `…AesCtx`, `…ChaCha20` and their decrypt twins) refuse a sequence field over 16 bytes and a key of the wrong length (AES: not 16 or 32; ChaCha20: not 32) instead of asserting / reaching `unreachable`; a `switch` over that set must handle it.

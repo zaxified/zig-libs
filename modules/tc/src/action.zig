@@ -1204,7 +1204,7 @@ pub const CtWire = struct {
     helper_name_len: u8 = 0,
 
     pub fn helperName(w: *const CtWire) []const u8 {
-        return w.helper_name_buf[0..w.helper_name_len];
+        return w.helper_name_buf[0..@min(w.helper_name_len, w.helper_name_buf.len)];
     }
 };
 
@@ -1256,7 +1256,7 @@ pub const SimpleWire = struct {
     data_len: u8 = 0,
 
     pub fn data(w: *const SimpleWire) []const u8 {
-        return w.data_buf[0..w.data_len];
+        return w.data_buf[0..@min(w.data_len, w.data_buf.len)];
     }
 };
 
@@ -1424,7 +1424,7 @@ pub const BpfActWire = struct {
     name_len: u8 = 0,
 
     pub fn name(w: *const BpfActWire) []const u8 {
-        return w.name_buf[0..w.name_len];
+        return w.name_buf[0..@min(w.name_len, w.name_buf.len)];
     }
 };
 
@@ -2170,11 +2170,11 @@ pub const Action = struct {
     tm: ?Tm = null,
 
     pub fn kind(a: *const Action) []const u8 {
-        return a.kind_buf[0..a.kind_len];
+        return a.kind_buf[0..@min(a.kind_len, a.kind_buf.len)];
     }
 
     pub fn cookie(a: *const Action) []const u8 {
-        return a.cookie_buf[0..a.cookie_len];
+        return a.cookie_buf[0..@min(a.cookie_len, a.cookie_buf.len)];
     }
 };
 
@@ -3727,4 +3727,16 @@ test "no-panic: a pedit munge past the 32-bit offset range is refused" {
     try testing.expectEqual(@as(usize, 1), last.len);
     try testing.expectEqual(@as(u32, top - 3), last[0].off);
     try testing.expectEqual(@as(u32, 0xab), last[0].val);
+}
+
+test "the readback accessors stay inside their buffers when a length field is set past them" {
+    var ct: CtWire = .{};
+    ct.helper_name_len = 255;
+    try std.testing.expectEqual(ct.helper_name_buf.len, ct.helperName().len);
+    var simple: SimpleWire = .{};
+    simple.data_len = 255;
+    try std.testing.expectEqual(simple.data_buf.len, simple.data().len);
+    var bpf_act: BpfActWire = .{};
+    bpf_act.name_len = 255;
+    try std.testing.expectEqual(bpf_act.name_buf.len, bpf_act.name().len);
 }

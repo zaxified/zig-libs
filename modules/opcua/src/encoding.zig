@@ -663,6 +663,10 @@ pub const Encoder = struct {
     /// *not* in this order (bit 0x04 is the LocalizedText index, bit 0x08 is
     /// Locale) — the mask numbers the fields differently than the order they
     /// are written in.
+    ///
+    /// Recurses once per `inner_diagnostic_info`: the stack used grows with the
+    /// chain the caller built, which must therefore be a short, finite one (a
+    /// cycle overflows the stack).
     pub fn encodeDiagnosticInfo(e: *Encoder, value: DiagnosticInfo) EncodeError!void {
         var mask: u8 = 0;
         if (value.symbolic_id != null) mask |= 0x01;
@@ -690,6 +694,12 @@ pub const Encoder = struct {
 /// QualifiedName/LocalizedText/ExtensionObject/DiagnosticInfo need (their
 /// bytes cannot simply borrow the reader's internal buffer past the next
 /// read) — callers arena/free per message.
+///
+/// Decode into an arena. The composite decoders, here (`ExpandedNodeId`,
+/// `LocalizedText`, `ExtensionObject`, `DataValue`, `DiagnosticInfo`, ...) and
+/// the `decode*` functions of `services`, do not free what they had already
+/// built when a later field fails: with a general-purpose allocator a
+/// malformed message leaks.
 pub const Decoder = struct {
     reader: *std.Io.Reader,
     allocator: std.mem.Allocator,

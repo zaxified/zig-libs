@@ -6,7 +6,7 @@
 
 **Scope:** mvp — grpc-go / gRPC C-core (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (393/423, 30 eq) · src b7fcf9dbc57193f9
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (393/423, 30 eq) · src d60a7f08bb4febfe
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GRPC_FUZZ) · ct n/a — RPC framing (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; 5 MED fixed: `Timeout.fromNanos` overflow, `statusToError(.ok)` / `ServerCall.fail(.ok)`, identity in `compression.*`, `frame.encodeInto` / `encodeAlloc`, short buffers in `statusDecodeMessage` / `statusEncodeMessage`; 2 LOW noted)
 
@@ -464,10 +464,14 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 **Delta mutation 2026-12-22 (18 mutants):** the new guards in `Timeout.fromNanos` / `write`, `toError(.ok)`, `decodeMessage` / `encodeMessage` bounds, identity `compress` / `decompress`, both length checks and the size check of `frame`, and `ServerCall.fail(.ok)`; 18/18 killed, 0 open (survivor-free first run). Instruments deleted.
 
+**Web trailer block length (2026-12-23).** The block's length goes into a `u32` unchecked: it would take more than
+4 GiB of trailing metadata from the application's own handler, held in memory.
+
+**Source re-pin 2026-12-23 (no run, `b7fcf9dbc57193f9` → `d60a7f08bb4febfe`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `metadata.encodeValue` (`src/metadata.zig:50`) and `web.Decoder.push` (`src/web.zig:108`) write into a caller buffer sized by `encodedValueLen` / `maxOut` without checking it: a shorter buffer is a bounds trap (undefined behaviour in ReleaseFast). Every call inside the module sizes the buffer exactly; return an error when the API is exposed beyond the module.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `server.zig:903` (`@intCast(lines.items.len)` of the web-text trailer block to `u32`): needs more than 4 GiB of trailing metadata from a handler; return `SendMessageTooLarge` when it can be reached.
+Nothing is open.
 
 ## Roadmap
 

@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 8613 MTI suite; libOSCORE, aiocoap (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-12-22 (321/341, 20 eq) · src 05a3079b79109694
+**Audit:** review 2026-09-11 · mutation 2026-12-23 (323/343, 20 eq) · src 24bb7767e1779dcc
 
 **Hardening:** fuzz 2026-12-22 (200,000-run budget per harness clean, OSCORE_FUZZ; exchange at 1/2 of it) · ct 2026-09-08 (ctgrind) · panic 2026-12-22 (every pub entry point read; nonce reuse after a second restart, a zero checkpoint step, an over-long `deriveKey` output and `encodePartialIv` out of bounds fixed; 2 LOW noted)
 
@@ -425,11 +425,11 @@ buffer. Each has a `sweep:` test that fails without the fix. Delta mutation of t
   README. A `coap` + `oscore` integration example would be the natural place.
 - **Other AEAD algorithms** (ChaCha20-Poly1305, COSE 24; AES-GCM): the reference, liboscore, is "RFC 8613 only" (*Compared with*), and RFC 8613 makes only AES-CCM-16-64-128 mandatory. `Algorithm` keeps its one member, so the AEAD nonce, the ID width and the 8-byte tag stay constants of the module.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
+
 ## Backlog / deferred
 
 - *BOUNCED (waits-external):* **Group OSCORE** (draft-ietf-core-oscore-groupcomm): multicast use; needs signature countersignatures. Large; fits §2. Moving draft, not an RFC yet as far as checked *(inferred)*; defer.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `protect` does not check `kid_context.len`** — a context over 255 bytes spends a sequence number and then fails in `OscoreOption.encode`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `OscoreOption.decode` accepts trailing bytes when the `k` flag is clear** — they are ignored rather than refused.
 
 ## Roadmap
 

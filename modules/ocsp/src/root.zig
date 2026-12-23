@@ -2151,3 +2151,15 @@ test "daysFromCivil: a month past 14 wraps within the year, as it always did" {
     try eq(daysFromCivil(2025, 12, 31) + 1, daysFromCivil(2026, 1, 1));
     try eq(@as(i64, 1740787200), ymdhmsToUnix(2025, 3, 1, 0, 0, 0));
 }
+
+test "an input of 4 GiB or more is Malformed before any octet is read" {
+    if (@sizeOf(usize) <= 4) return error.SkipZigTest;
+    // The walkers keep positions as `u32`; a longer input never reaches them,
+    // because no element may end past 4 GiB and the outer one must end at
+    // `bytes.len`. Only the header is real: a SEQUENCE claiming 2^32 - 1 content octets,
+    // whose end does not fit a `u32` although it is inside the slice.
+    var header = [_]u8{ 0x30, 0x84, 0xff, 0xff, 0xff, 0xff };
+    const huge = @as([*]const u8, &header)[0 .. @as(usize, std.math.maxInt(u32)) + 16];
+    try std.testing.expectError(error.Malformed, parseResponse(huge));
+    try std.testing.expectError(error.Malformed, parseRequest(huge));
+}

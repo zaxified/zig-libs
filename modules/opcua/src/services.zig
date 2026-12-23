@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const encoding = @import("encoding.zig");
+const DecodeTracker = @import("decode_tracker.zig").DecodeTracker;
 const transport = @import("transport.zig");
 const security = @import("security.zig");
 
@@ -1858,7 +1859,9 @@ pub const ReadAtTimeDetails = struct {
         return .{ .count = count, .body = body, .use_simple_bounds = body[body.len - 1] == 1 };
     }
 
+    /// The `i`-th requested time; `i >= count` is a `@panic`.
     pub fn reqTime(v: ReadAtTimeDetails, i: usize) encoding.DateTime {
+        if (i >= v.count) @panic("opcua: ReadAtTimeDetails.reqTime index past count");
         return std.mem.readInt(i64, v.body[4 + i * 8 ..][0..8], .little);
     }
 };
@@ -3195,70 +3198,6 @@ pub fn freeSetMonitoringModeResponse(a: std.mem.Allocator, v: SetMonitoringModeR
 /// multiple chunks is out of scope here (see the module doc comment).
 const max_chunk_body: usize = 65536;
 const max_message_size: usize = 65536;
-
-/// The allocator `Channel.recvService` decodes through: a pass-through to
-/// `backing` that remembers every block still live, so a refused response
-/// can be freed whole — including the fields of a struct a truncated body
-/// cut short, which no `free*` function could reach — and an accepted one
-/// is handed to the caller as ordinary `backing` memory (the caller frees it
-/// with `backing`, as before).
-const DecodeTracker = struct {
-    backing: std.mem.Allocator,
-    live: std.AutoHashMapUnmanaged(usize, Block) = .empty,
-
-    const Block = struct { len: usize, alignment: std.mem.Alignment };
-
-    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
-
-    fn allocator(t: *DecodeTracker) std.mem.Allocator {
-        return .{ .ptr = t, .vtable = &vtable };
-    }
-
-    /// Forget the bookkeeping; the blocks stay with whoever owns them now.
-    fn deinit(t: *DecodeTracker) void {
-        t.live.deinit(t.backing);
-    }
-
-    /// Free every block still live — the refusal path.
-    fn freeAll(t: *DecodeTracker) void {
-        var it = t.live.iterator();
-        while (it.next()) |entry| {
-            const ptr: [*]u8 = @ptrFromInt(entry.key_ptr.*);
-            t.backing.rawFree(ptr[0..entry.value_ptr.len], entry.value_ptr.alignment, @returnAddress());
-        }
-        t.live.clearRetainingCapacity();
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const t: *DecodeTracker = @ptrCast(@alignCast(ctx));
-        t.live.ensureUnusedCapacity(t.backing, 1) catch return null;
-        const ptr = t.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
-        t.live.putAssumeCapacity(@intFromPtr(ptr), .{ .len = len, .alignment = alignment });
-        return ptr;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const t: *DecodeTracker = @ptrCast(@alignCast(ctx));
-        if (!t.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        if (t.live.getPtr(@intFromPtr(memory.ptr))) |block| block.len = new_len;
-        return true;
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const t: *DecodeTracker = @ptrCast(@alignCast(ctx));
-        t.live.ensureUnusedCapacity(t.backing, 1) catch return null;
-        const ptr = t.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        _ = t.live.remove(@intFromPtr(memory.ptr));
-        t.live.putAssumeCapacity(@intFromPtr(ptr), .{ .len = new_len, .alignment = alignment });
-        return ptr;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const t: *DecodeTracker = @ptrCast(@alignCast(ctx));
-        _ = t.live.remove(@intFromPtr(memory.ptr));
-        t.backing.rawFree(memory, alignment, ret_addr);
-    }
-};
 
 /// The low-level "send one service request, receive one service response"
 /// helper `root.zig`'s `SecureChannel`/`Session` are built on: owns the

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `Reassembler.expireOlderThan` allocates nothing, so it reclaims every expired datagram also when memory has run out. Doc: sizing `max_inflight` when `max_total_bytes` is null.
+
 - **2026-11-16** — **BREAKING:** `Reassembler.init` returns `InitError!Reassembler`; an invalid config (`max_inflight`,
   `max_fragments_per_datagram` or a set `max_total_bytes` of 0, `max_frame_len` 0 or too large) is `error.InvalidConfig`
   instead of a `@panic` (no consumer-reachable panic). Callers add `try`.

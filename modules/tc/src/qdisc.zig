@@ -2656,7 +2656,7 @@ pub const Qdisc = struct {
 
     /// The qdisc kind string ("netem", "noqueue", "fq_codel", …).
     pub fn kind(q: *const Qdisc) []const u8 {
-        return q.kind_buf[0..q.kind_len];
+        return q.kind_buf[0..@min(q.kind_len, q.kind_buf.len)];
     }
 };
 
@@ -2676,7 +2676,7 @@ pub const Class = struct {
     stats: ?Stats = null,
 
     pub fn kind(c: *const Class) []const u8 {
-        return c.kind_buf[0..c.kind_len];
+        return c.kind_buf[0..@min(c.kind_len, c.kind_buf.len)];
     }
 };
 

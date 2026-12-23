@@ -165,6 +165,9 @@ pub const HeaderProfile = struct {
 
     /// Encode `ext_len` (and the presence flag) into the two reserved fields,
     /// preserving any other `Reserved 1` bits the caller set.
+    ///
+    /// With the length in the low octet, a `flag_bit` below 8 lies inside it:
+    /// no extension can be written under such a profile.
     fn encodeReserved(p: HeaderProfile, reserved1_extra: u16, ext_len: usize) EncodeError!struct { u16, u16 } {
         var r1 = reserved1_extra;
         var r2: u16 = 0;
@@ -176,6 +179,9 @@ pub const HeaderProfile = struct {
             .reserved1_low_byte => {
                 if (ext_len > 0xff) return error.ExtensionTooLong;
                 if (r1 & 0xff != 0) return error.ReservedBitsConflict;
+                // The flag would be OR-ed into the length, and `parse` would
+                // read a different one.
+                if (ext_len > 0 and p.flag_bit != null and p.flag_bit.? < 8) return error.ReservedBitsConflict;
                 r1 |= @intCast(ext_len);
             },
         }
@@ -228,6 +234,10 @@ pub const Frame = struct {
     /// through the end of the APDU, inclusive of `Length`/`Reserved 1`/
     /// `Reserved 2` and exclusive of the Extension. This is the *only*
     /// definition of the covered range in the module.
+    ///
+    /// For a `Frame` that `parse` returned. One built by hand must keep
+    /// `apdu_offset + apdu.len` within `bytes`: a longer `apdu` is a bounds
+    /// panic in safe builds, undefined behaviour in ReleaseFast.
     pub fn macDomain(f: Frame) []const u8 {
         return f.bytes[0 .. apdu_offset + f.apdu.len];
     }
@@ -739,7 +749,7 @@ pub const EncodeError = error{
     /// The extension does not fit in the profile's length field.
     ExtensionTooLong,
     /// The 2007 profile needs the low octet of `Reserved 1` for the length,
-    /// but the caller set bits there.
+    /// but the caller set bits there, or the profile's own `flag_bit` does.
     ReservedBitsConflict,
     /// `Length` would exceed 65535 octets.
     FrameTooLong,
@@ -1765,4 +1775,13 @@ test "mutation: RSA tag length rounds the modulus up to whole octets" {
     try testing.expectEqual(@as(usize, 256), s.tagLen());
     const v: Verifier = .{ .rsa_pss_sha256 = pk };
     try testing.expectEqual(@as(usize, 256), v.maxTagLen());
+}
+
+test "a flag bit inside the length octet refuses an extension instead of writing a frame parse rejects" {
+    const bad: HeaderProfile = .{ .flag_bit = 3, .length_field = .reserved1_low_byte };
+    try testing.expectError(error.ReservedBitsConflict, bad.encodeReserved(0, 5));
+    // Without an extension nothing is overlaid.
+    try testing.expectEqual(@as(u16, 0), (try bad.encodeReserved(0, 0))[0]);
+    const high: HeaderProfile = .{ .flag_bit = 8, .length_field = .reserved1_low_byte };
+    try testing.expectEqual(@as(u16, 0x0105), (try high.encodeReserved(0, 5))[0]);
 }

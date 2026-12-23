@@ -6,7 +6,7 @@
 
 **Scope:** core — Linux kernel IP reassembly behaviour, smoltcp (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-17 (159/164, 5 eq) · src 31e42323faa82fab
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (162/167, 5 eq) · src a4312d8cea08b309
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ETHFRAG_FUZZ) · ct n/a — frame fragmentation (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; no panic, UB or unbounded path found; 2 LOW noted)
 
@@ -223,10 +223,11 @@ a distinct weakness introduced by this module).
 
 **No-panic sweep 2026-12-22.** Read: `fragment`, `freeFragments`, `Fragment.deinit` and the whole `Reassembler` (`init`, `insert`, `expireOlderThan`, `stats`, `resetStats`, `inflightCount`, `totalBytes`, `deinit`). Nothing is an `assert` on peer or caller data: `Reassembler.init` returns `InvalidConfig`, `fragment` checks `header_overhead + header_len` with `std.math.add` and the frame length against the 16-bit field before every `@intCast`, the wire header is decoded with explicit length checks, every interval and length sum is widened to `usize`, and the overlap search is a binary search over a sorted interval list (per-datagram work is bounded by `max_fragments_per_datagram`, 4096 by default). The two `unreachable` / `assert` sites (`divCeil` after `payload_cap >= 1` was established, `Header.encode` on an exactly sized slice) sit behind the checks that make them true. No HIGH or MED finding; two LOW items are in the Backlog.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 3 mutants, 3 killed.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Reassembler.expireOlderThan` (`src/root.zig:526`) swallows an allocation failure of its scratch list (`catch break`): fewer datagrams are reclaimed this round, so `insert` can answer `TableFull` or `BudgetExceeded` where memory pressure was the cause. No panic, no leak, documented in the code; an `OutOfMemory`-reporting variant would need a changed signature.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `ReassemblerConfig.max_total_bytes` defaults to `null` (`src/root.zig:269`): without it the memory held for a peer is `max_inflight` x up to 64 KiB, chosen by the caller. Bounded, not unbounded; a smaller default (or a documented sizing rule next to `max_inflight`) would remove the footgun.
+Nothing is open.
 
 ## Anchoring
 

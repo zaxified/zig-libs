@@ -357,10 +357,13 @@ pub const MultiOptions = struct {
     run_ms: u64 = 0,
     /// Stop once this many inbound reads have been served across all peers.
     max_frames: usize = 0,
+    /// Buffer size per direction and peer. 0 ends a session at its first read.
     read_buf: usize = 8192,
     /// How many peers may be connected **at the same time**. Beyond this, a
     /// new connection is accepted and immediately closed rather than left
     /// hanging in the backlog pretending to be served.
+    /// Keep it below the process's descriptor limit: above it `poll` fails on
+    /// every round and the loop spins.
     max_peers: usize = 8,
 };
 

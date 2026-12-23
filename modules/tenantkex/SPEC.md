@@ -6,7 +6,7 @@
 
 **Scope:** core — snow / WireGuard `Noise_IK` (no reference for a per-tenant prologue-bound IK driver) (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-15 (50/50) · src 30c31362a17ff44d
+**Audit:** review 2026-08-06 · mutation 2026-12-23 (52/52) · src 34399e78def95efd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 2 = 100,000 runs — a run is a whole handshake, TENANTKEX_FUZZ) · ct 2026-10-10 (ctgrind: Noise_IK both PEs, static private keys + ephemerals tainted; 9 in-file = std X25519 identity checks, AEAD verdicts and the pinned-static verdict, none a tenantkex branch on a key; Noise_XX row `xx` 2026-11-17, 9 in-file, the same classes) · panic 2026-12-22 (every pub entry point read; no finding above LOW, 3 LOW noted)
 **Performance:** not measured
@@ -290,11 +290,11 @@ of order is `WrongState`, a failed one leaves a handshake that accepts nothing f
 keys come from a fresh ephemeral per handshake, so no key or nonce repeats unless the caller copies the object or
 injects the ephemeral.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a failed `readMessage1` / `readMessage2` / `readMessage3` leaves the handshake half advanced** — a later genuine message is refused (`DecryptionFailed`), also after `error.BufferTooSmall` with a short `payload_out`; `wipe` and start again. Size `payload_out` to the message.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a copied `Initiator` / `Responder` / `Xx*` object can produce the same transport keys (or, XX, the same nonce) twice** — one live copy per handshake.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `message1Len` and the other length helpers overflow for a `payload_len` near `maxInt(usize)`; no 65535-octet Noise limit is checked.**
+Nothing is open.
 
 ## Anchoring
 

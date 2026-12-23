@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `Session` keeps the wire size computed by `beginTransaction` and announces that; a body the caller changed before `MAIL FROM` no longer reaches an `unreachable`.
+
 - **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** `reply.Limits.max_line = maxInt(usize)` no longer overflows in `Parser.next` (`+| 1`); `Client.init` with a `body_chunk` near `maxInt(usize)` fails with `OutOfMemory` instead of overflowing `body_chunk * 4`; `RenderOptions.boundary_entropy` near `maxInt(usize)` is refused (`BoundaryCollision`) instead of overflowing. `mime.writeEncodedWords` (display names, `Subject`, …) is linear in the text length: it re-scanned the whole remaining text for every encoded word (a 512 KiB text took tens of seconds); the bytes it writes are unchanged. Tests: the `sweep …` tests in `reply.zig`, `mime.zig`, `message.zig`, `client.zig`. Delta mutation: see SPEC.
 
 - **2026-12-04** — **FIXED (allocation failure, consumer-reachable):** `Session.feedReply` released the recorded reply and the capabilities (`deinit()` leaves them undefined) before the `clone` / `parse` that replaces them; when that allocation failed, `Session.deinit` freed garbage. Each is reset to null / empty first. Test: an allocation-failure sweep through a BDAT transaction and the HELO fallback.

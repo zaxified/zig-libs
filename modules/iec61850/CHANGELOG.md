@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the contract of `redundancy.appendRct`.
+
 - **2026-12-22** — **BEHAVIOURAL, SECURITY (fix) + ADDITIVE:** An SCL document of about 1 KiB could make
   `scl.resolve` use gigabytes of memory and run for minutes. Affected: tags 2026-08-15 to 2026-12-19.
   No-panic sweep. `scl.resolve` of a data-type template graph in which types refer to shared types many times

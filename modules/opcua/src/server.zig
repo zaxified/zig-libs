@@ -3941,12 +3941,12 @@ pub const Connection = struct {
                     more.* = true;
                     break;
                 }
-                const dv = item.queue.orderedRemove(0);
-                // Move the value into the arena so the response outlives the
-                // server-allocated queue entry, then release the original.
-                const copy = try nodestore.dupDataValue(arena, dv);
-                encoding.freeDataValue(owner, dv);
+                // Copy the value into the arena so the response outlives the
+                // server-allocated queue entry, and only then take the entry
+                // off the queue: a failed allocation leaves it there.
+                const copy = try nodestore.dupDataValue(arena, item.queue.items[0]);
                 try items.append(arena, .{ .client_handle = item.client_handle, .value = copy });
+                encoding.freeDataValue(owner, item.queue.orderedRemove(0));
                 budget -= 1;
             }
         }
@@ -4013,6 +4013,55 @@ fn encodeStatusCodeArray(e: *encoding.Encoder, items: ?[]const encoding.StatusCo
 // half of the verification: a real open62541 client driving this server.
 
 const testing = std.testing;
+
+test "collectNotifications leaves the queue entry in place on OutOfMemory" {
+    const gpa = testing.allocator;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var sub: Subscription = .{
+            .id = 1,
+            .publishing_interval_ms = 100,
+            .max_keep_alive_count = 1,
+            .lifetime_count = 3,
+            .max_notifications_per_publish = 8,
+            .publishing_enabled = true,
+            .priority = 0,
+            .next_publish_ms = 0,
+        };
+        defer sub.deinit(gpa);
+        try sub.monitored_items.append(gpa, .{
+            .id = 1,
+            .client_handle = 7,
+            .node_id = .{ .numeric = .{ .namespace = 0, .id = 1 } },
+            .attribute_id = 13,
+            .monitoring_mode = .reporting,
+            .sampling_interval_ms = 100,
+            .queue_size = 4,
+            .discard_oldest = true,
+            .timestamps_to_return = .both,
+            .next_sample_ms = 0,
+        });
+        const item = &sub.monitored_items.items[0];
+        try item.queue.ensureUnusedCapacity(gpa, 1);
+        item.queue.appendAssumeCapacity(try nodestore.dupDataValue(gpa, .{ .value = .{ .scalar = .{ .string = "sampled" } } }));
+
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        var more = false;
+        if (Connection.collectNotifications(arena.allocator(), gpa, &sub, &more)) |_| {
+            try testing.expectEqual(@as(usize, 0), item.queue.items.len);
+            break;
+        } else |err| {
+            try testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            // Either the value is still queued, or it had already been copied
+            // out and released; it is never dropped without being freed, which
+            // the testing allocator checks.
+            try testing.expect(item.queue.items.len <= 1);
+        }
+    }
+    try testing.expect(fail_index > 0);
+}
 
 fn modifyMonitoredItemsResult(r: services.ModifyMonitoredItemsResponse) encoding.StatusCode {
     return r.response_header.service_result;

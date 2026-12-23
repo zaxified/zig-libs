@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Linux bridge FDB / EVPN PE behaviour; no FDB events (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-25 (134/138, 4 eq) · src 2bbd97e37780241a
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (140/144, 4 eq) · src 467c041e12f1758d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, L2FORWARD_FUZZ) · ct n/a — L2 forwarding (keyword review, 2026-10-07) · panic 2026-12-22 (nothing to fix)
 
@@ -203,11 +203,10 @@ greater — age exactly `aging_ticks` is still fresh; a boundary test pins this)
 spuriously expired. `forward`/`lookup` treat an expired entry as a miss *without
 removing it* (lazy: forwarding stays correct between ticks); `tick(now)` is the
 reclaimer that physically frees expired dynamic entries. Static entries ignore
-ageing entirely. Because forwarding is already correct pre-reclamation, `tick`
-may make partial or no progress under allocator pressure without affecting
-correctness — it collects victims into a scratch list (a safe-removal buffer, as
-the map iterator is invalidated by in-place removal) and, on scratch-alloc
-failure, reclaims what it gathered and leaves the rest for the next tick.
+ageing entirely. `tick` and `removeMember` allocate
+nothing: the map may not be modified under its iterator, so victims are gathered
+a batch at a time on the stack and the walk starts over while a batch comes back
+full.
 
 ## Capacity / DoS bound
 
@@ -398,12 +397,11 @@ Offline only — pure logic, no live-interop surface. `scripts/modtest l2forward
 `assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
 loops. Unknown I-SIDs, full tables and short input come back as errors or refusals. No source change.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 6 mutants, 6 killed.
+
 ## Backlog / deferred
 
 None open.
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `addMember` that fails to allocate can leave the I-SID created.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `removeMember` and the pruning it does can be left partial when an allocation fails.
 
 ## Roadmap
 

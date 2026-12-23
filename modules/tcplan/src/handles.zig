@@ -43,18 +43,19 @@ pub fn mqRoot() tc.Handle {
     return tc.Handle.init(mq_root_major, 0);
 }
 
-/// The `mq` child a CPU-`c` HTB root attaches under, `0x7FFF:(c+1)`.
+/// The `mq` child a CPU-`c` HTB root attaches under, `0x7FFF:(c+1)`. There is
+/// no handle for CPU 65535: it is a `@panic`.
 pub fn mqParent(cpu: u16) tc.Handle {
     return tc.Handle.init(mq_root_major, cpuToQueue(cpu));
 }
 
-/// A CPU-`c` HTB root qdisc handle, `(c+1):0`.
+/// A CPU-`c` HTB root qdisc handle, `(c+1):0`. CPU 65535 has none: `@panic`.
 pub fn htbRoot(cpu: u16) tc.Handle {
     return tc.Handle.init(cpuToQueue(cpu), 0);
 }
 
 fn cpuToQueue(cpu: u16) u16 {
-    return @intCast(@as(u32, cpu) + 1);
+    return std.math.cast(u16, @as(u32, cpu) + 1) orelse @panic("tcplan: CPU 65535 has no qdisc handle");
 }
 
 pub const Error = error{

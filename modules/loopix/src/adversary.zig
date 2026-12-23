@@ -390,6 +390,9 @@ const Index = struct {
 /// Sender anonymity of every real packet that completed hop `last_hop`, given
 /// the transcript, every packet's origin, the number of clients and the mixes'
 /// hold law. `O(Σ_mix pool² × clients)`.
+///
+/// Allocates `transits.len * clients` rows and is quadratic in the busiest
+/// group: an analysis tool for harness-sized runs.
 pub fn measureEndToEnd(
     gpa: Allocator,
     transits: []const Transit,
@@ -536,6 +539,9 @@ pub const ReceiverResult = struct {
 /// `LoopixConfig.exitRows`: row `node * clients ..`). Scored per real
 /// packet: effective set `2^H` over the clients and the mass on the true
 /// recipient (`Origin.recipient`). `O(Σ_mix pool² × clients)`.
+///
+/// Allocates `transits.len * clients` rows and is quadratic in the busiest
+/// group: an analysis tool for harness-sized runs.
 pub fn measureReceiver(
     gpa: Allocator,
     transits: []const Transit,

@@ -6,7 +6,7 @@
 
 **Scope:** core — snow v0.10.0, Noise rev 34 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (275/286, 11 eq) · src 41327752d9222486
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (275/286, 11 eq) · src 0f4d3c1c5a39ac9d
 
 **Hardening:** fuzz 2026-10-10 (`noise-transport` 200,000-run budget clean; `noise-handshake` at `.scale` 3 = 66,666 runs over every catalog pattern + XXpsk3 + IKpsk2 with one message damaged; NOISE_FUZZ) · ct 2026-10-10 (ctgrind: XXpsk3 statics/ephemerals/PSK + transport keys tainted, `hs` 8 / `transport` 6 in-file, all std verdicts — X25519 identity check, AEAD tag outcome — none a noise branch) · ct 2026-12-09 (`hfs`: XXhfs ML-KEM-768, e1 seed + encaps randomness tainted, 12 in-file, all public-outcome verdicts) · panic 2026-12-22 (every pub entry point read; a handshake driven on after a failed message no longer indexes past its PSKs; 3 LOW noted)
 **Performance:** not measured
@@ -256,11 +256,11 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 
 **Delta mutation 2026-12-22 (sweep diff, 4 mutants):** the `psk_index >= psks.len` guard in `writeMessage` and `readMessage`, each dropped and flipped to `>`; 4/4 killed by the sweep test, 0 open. Instruments deleted.
 
+**Source re-pin 2026-12-23 (no run, `41327752d9222486` → `0f4d3c1c5a39ac9d`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `CipherState.rekey` (`src/state.zig`, `rekeyBody`) asserts `has_key`; the Noise spec makes `Rekey` a precondition and the function returns `void`, so a call on an empty state derives a key from zeros in ReleaseFast (no memory fault, but the key is never installed). An error return would break every caller.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `HandshakeState.initialize` is the unchecked twin of `init` (documented): a pattern whose keys are missing, a name over the buffer, or an `e1` token on a classical suite reaches `.?`, `assert` and `unreachable` there. `init` validates all of that first; `initialize` stays for comptime-known patterns.
-- No-panic sweep 2026-12-22 (LOW, not fixed): no 65535-byte message cap (Noise rev 34 §3): `writeMessage` / `encryptWithAd` produce, and `readMessage` accepts, messages of any length the caller's buffers hold. Not a panic; a transport that frames Noise messages enforces it.
+Nothing is open.
 
 - Decided: KEM-only PQNoise patterns (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) are built only on a consumer's or a
   specification's request; the HFS hybrid covers the deployed use (libp2p).

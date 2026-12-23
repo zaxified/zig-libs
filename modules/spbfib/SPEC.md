@@ -6,7 +6,7 @@
 
 **Scope:** mvp — IEEE 802.1aq / RFC 6329 SPBM FIB derivation; no open reference implementation (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-11 (67/71, 4 eq) · src 81798c72ab5e84f7
+**Audit:** review 2026-08-06 · mutation 2026-12-11 (67/71, 4 eq) · src 212ad899852d577b
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — SPB FIB lookup (keyword review, 2026-10-07) · panic 2026-12-22 (nothing to fix)
 
@@ -245,11 +245,11 @@ unicast `Entry` or of an `egress_bmacs` element) to the caller's egress interfac
 values, unchecked casts and indexes, overflowing arithmetic and unbounded loops. Unknown nodes, VIDs and
 addresses come back as errors or null. No source change.
 
+**Source re-pin 2026-12-23 (no run, `81798c72ab5e84f7` → `212ad899852d577b`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
 None.
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `lookupNode` is linear for each egress and `buildSet` quadratic in the number of members.
 
 ## Open
 

@@ -432,6 +432,10 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
 
             /// §5.1 `Rekey()`: `k = ENCRYPT(k, 2^64-1, zerolen, zeros[32])`
             /// truncated to 32 bytes — the optional key-update procedure.
+            ///
+            /// Only with a key installed (Noise makes that the precondition).
+            /// Without one it asserts, which in ReleaseFast derives from zeros
+            /// and installs nothing.
             pub fn rekey(self: *CipherState) void {
                 defer burnStack();
                 self.rekeyBody();
@@ -794,7 +798,9 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
             /// hold one 32-byte key per `psk` token in the pattern.
             /// Unchecked: a missing key or PSK is a null unwrap / bounds
             /// panic later (undefined behaviour in ReleaseFast) — `init`
-            /// validates first.
+            /// validates first. So do a protocol name over the buffer and an
+            /// `e1` token on a suite without a KEM. For patterns known at
+            /// compile time.
             pub fn initialize(
                 self: *HandshakeState,
                 pattern: patterns.HandshakePattern,
@@ -989,6 +995,10 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
             /// cryptographically secure in production (e.g.
             /// `std.Random.IoSource`); it is only drawn from when an `e`
             /// token fires with no pre-set ephemeral.
+            ///
+            /// Noise's 65535-byte message limit (rev 34 §3) is not checked here,
+            /// in `readMessage` or in the cipher calls: the transport that
+            /// frames the messages enforces it.
             pub fn writeMessage(
                 self: *HandshakeState,
                 random: std.Random,

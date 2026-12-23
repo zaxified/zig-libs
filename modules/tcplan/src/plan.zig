@@ -83,6 +83,8 @@ pub const Plan = struct {
     /// installed handle is unique. This is both an invariant a valid plan must
     /// satisfy and the hook the permanent positive-control test drives RED by
     /// forging a collision.
+    ///
+    /// Compares every pair of operations: quadratic in the size of the plan.
     pub fn findHandleCollision(self: Plan) ?tc.Handle {
         for (self.ops, 0..) |a, i| {
             const ha = a.installedHandle() orelse continue;
@@ -101,6 +103,8 @@ pub const Plan = struct {
     /// an `mq` *child* (`0x7FFF:q`) the kernel auto-creates, so it counts as
     /// available once the `mq` qdisc itself has been emitted. Every other
     /// parent must equal an already-installed qdisc or class handle.
+    ///
+    /// Compares every pair of operations: quadratic in the size of the plan.
     pub fn firstOrderingViolation(self: Plan, gpa: std.mem.Allocator) std.mem.Allocator.Error!?usize {
         var seen: std.ArrayList(u32) = .empty;
         defer seen.deinit(gpa);

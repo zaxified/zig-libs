@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `tlsprofile.inspectCertificate` refuses a certificate that carries an extension twice (`MalformedExtensions`); before, the last one won. Building a frame under a `HeaderProfile` whose `flag_bit` lies inside the length octet is `ReservedBitsConflict` when there is an extension; before, the frame written was one `parse` refused. Doc: the contract of a hand-built `goose.Frame`.
+
 - **2026-12-22** — **BEHAVIOURAL, SECURITY:** A publisher of sampled values could crash a subscriber that
   checks them with `SvGuard`. Affected: tags 2026-08-15 to 2026-12-19.
   `replay.SvGuard` with `smp_rate` set refuses a first `smpCnt` of `smp_rate` or more

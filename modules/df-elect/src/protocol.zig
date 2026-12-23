@@ -299,6 +299,9 @@ pub const DfElect = struct {
     /// first Hello round — only the negative control uses it.
     pub fn initUnchecked(gpa: Allocator, node_count: usize, cfg: ElectConfig, check_config: bool) InitError!DfElect {
         if (check_config and cfg.df_wait <= cfg.hello_period) return error.InvalidConfig;
+        // A Hello timer of period 0 re-arms at the same instant: simulated
+        // time never advances and the run ends only at the event cap.
+        if (cfg.hello_period == 0) return error.InvalidConfig;
         if (node_count > types.max_fabric_nodes) return error.InvalidConfig; // `Hello.heard` is a 32-bit set
         // The per-node tables are indexed by the node ids of `segments`, which
         // name nodes up to `NODE_N - 1`.
@@ -995,7 +998,8 @@ pub const BrokenAlwaysDf = struct {
     delivery: checks.DeliveryChecker = .{ .duplicates_fatal = true },
 
     pub fn init(gpa: Allocator, node_count: usize, cfg: ElectConfig) Allocator.Error!BrokenAlwaysDf {
-        const bum_seen = try gpa.alloc(u64, node_count * node_count);
+        const cells = std.math.mul(usize, node_count, node_count) catch return error.OutOfMemory;
+        const bum_seen = try gpa.alloc(u64, cells);
         errdefer gpa.free(bum_seen);
         const bum_seq = try gpa.alloc(u32, node_count);
         errdefer gpa.free(bum_seq);
@@ -2629,4 +2633,18 @@ test "sweep: holders of a tag past the role table is empty" {
     const seg: EdgeSegment = .{ .id = 1, .esi = @splat(0), .members = &members, .tags = &tags };
     var buf: [types.max_members]NodeId = undefined;
     try testing.expectEqual(@as(usize, 0), df.holders(seg, MAX_TAGS + 1, &buf).len);
+}
+
+test "a Hello period of 0 is refused, and a node count whose table size overflows is OutOfMemory" {
+    const gpa = std.testing.allocator;
+    var cfg = DEFAULT_CFG;
+    cfg.hello_period = 0;
+    try std.testing.expectError(error.InvalidConfig, DfElect.init(gpa, NODE_N, cfg));
+    try std.testing.expectError(error.InvalidConfig, DfElect.initUnchecked(gpa, NODE_N, cfg, false));
+    // Refused before anything is allocated.
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    // The smallest count whose square overflows: every other table would fit.
+    const too_many = @as(usize, 1) << (@bitSizeOf(usize) / 2);
+    try std.testing.expectError(error.OutOfMemory, BrokenAlwaysDf.init(failing.allocator(), too_many, DEFAULT_CFG));
+    try std.testing.expect(!failing.has_induced_failure);
 }

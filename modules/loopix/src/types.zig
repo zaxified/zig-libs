@@ -90,6 +90,11 @@ pub const MixStrategy = enum {
 /// The delay/rate fields drive the (gated) Poisson mixing core; the `_period`
 /// fields drive the deterministic test-traffic timers (not part of the mixing
 /// strategy itself, exactly like `df-elect`'s `bum_period`).
+///
+/// The accessors and the routing functions expect a config that passed
+/// `validate()` and ids it produced. An unvalidated one (width 0, over 6 layers),
+/// or a `dest` that is not a client when there are providers, divides by zero or
+/// indexes past the route.
 pub const LoopixConfig = struct {
     /// L — number of stratified mix layers a message traverses.
     layers: u8 = 3,

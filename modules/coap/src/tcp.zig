@@ -128,14 +128,15 @@ pub fn frameLen(bytes: []const u8, max_body: usize) DecodeError!usize {
     if (tkl > coap.max_token_len) return error.BadTokenLength;
     const ext = extBytes(nib);
     if (bytes.len < 1 + ext) return error.Incomplete;
-    const body: usize = switch (nib) {
-        13 => @as(usize, bytes[1]) + ext_1,
-        14 => @as(usize, std.mem.readInt(u16, bytes[1..][0..2], .big)) + ext_2,
-        15 => @as(usize, std.mem.readInt(u32, bytes[1..][0..4], .big)) + ext_4,
+    // `u64`: the 4-octet form plus its offset does not fit a 32-bit `usize`.
+    const body: u64 = switch (nib) {
+        13 => @as(u64, bytes[1]) + ext_1,
+        14 => @as(u64, std.mem.readInt(u16, bytes[1..][0..2], .big)) + ext_2,
+        15 => @as(u64, std.mem.readInt(u32, bytes[1..][0..4], .big)) + ext_4,
         else => nib,
     };
     if (body > max_body) return error.TooLarge;
-    return 1 + ext + 1 + tkl + body;
+    return std.math.cast(usize, 1 + ext + 1 + tkl + body) orelse error.TooLarge;
 }
 
 /// One decoded message and the number of octets it occupied.
@@ -662,4 +663,13 @@ test "Abort: a 2-octet Bad-CSM-Option number is read, another option is not take
     try testing.expect(s2.onMessage(.{ .code = code.csm }) == .csm);
     const a2 = s2.onMessage(.{ .code = code.abort, .options = &.{.{ .number = option.hold_off, .value = &.{7} }} });
     try testing.expectEqual(@as(?u16, null), a2.peer_abort.bad_csm_option);
+}
+
+test "frameLen: the longest length form does not overflow a 32-bit usize" {
+    const wire = [_]u8{ 0xF0, 0xff, 0xff, 0xff, 0xff };
+    const got = frameLen(&wire, std.math.maxInt(usize));
+    if (@sizeOf(usize) == 4)
+        try std.testing.expectError(error.TooLarge, got)
+    else
+        try std.testing.expectEqual(@as(u64, 0xffff_ffff) + 65805 + 1 + 4 + 1, @as(u64, try got));
 }

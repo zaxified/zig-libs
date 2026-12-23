@@ -6,7 +6,7 @@
 
 **Scope:** mvp — open62541 v1.5.8 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-22 (1052/1133, 81 eq) · src 8f00835ff53f3054
+**Audit:** review 2026-10-06 · mutation 2026-12-23 (1058/1140, 82 eq) · src 91a359937396f3cc
 
 **Hardening:** fuzz 2026-10-10 (OPCUA_FUZZ: `opcua-session` / `opcua-secure` — a recorded client conversation, SecurityPolicy None resp. Basic256Sha256 SignAndEncrypt, replayed with one chunk damaged / dropped / duplicated / swapped / replaced — clean at `.scale` 16 = 12,500 runs each, a rig per run; the DER harness and `fuzzConnection` are unchanged) · ct 2026-10-10 (ctgrind: channel nonces through deriveKeys 0; keys + body through sign/encrypt and decrypt/verify 14 in-file = the HMAC verdict and post-MAC padding/length handling) · panic 2026-12-22 (all eight source files, both roles: use after free in CreateSession / CreateSubscription and two double frees fixed, caller-contract asserts and unreachables are errors, clock and configuration arithmetic cannot trap)
 **Performance:** not measured
@@ -522,20 +522,11 @@ Server side, deliberately out of scope for this part — each is a Bad status, n
 
 **What the tests actually contain.** P-SHA256/AES KAT EXTERNAL; binary framing self round-trip; open62541 interop skips if unreachable
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 7 mutants, 6 killed, 1 equivalent. The equivalent one differs only where the original panics.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** (1) `Channel` / `SecureChannel` use `@panic` (defined behaviour, not
-  illegal behaviour) when a secured mode lacks credentials, the pinned server certificate, the random source or the
-  channel keys. (2) The public `decode*` functions of `services` and the composite decoders of `encoding`
-  (`ExpandedNodeId`, `LocalizedText`, `ExtensionObject`, `DataValue`, `DiagnosticInfo`, the notification structs, and
-  `decodeNotifications` in `root.zig`) leak what they had built when a later field fails, unless the caller decodes into an
-  arena (`Channel.recvService` does the equivalent with its tracker). (3) `ReadAtTimeDetails.reqTime(i)` does not check
-  `i`. (4) `encodeDiagnosticInfo` recurses as deep as the caller's chain. (5) A server response is bounded only by the
-  product of the configured limits (operations × references or value size) before it is `ResponseTooLarge`.
-  (6) `NodeStore.addNamespace` traps on the 65536th namespace (`@intCast` to `u16`), and `addNode` / `addReference` /
-  `collectNotifications` leak on `OutOfMemory`. (7) `transport.Connection` needs a reader buffer of at least 4 bytes
-  (the `std.Io.Reader.takeArray` contract).
-
+Nothing is open.
 
 ## Roadmap
 

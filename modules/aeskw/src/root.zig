@@ -86,6 +86,9 @@ pub const Error = error{
 /// `plaintext.len + 8` bytes to `out` and returns that slice.
 ///
 /// KAT: RFC 3394 §4.1–§4.6 (this file's tests below).
+///
+/// `out` must not overlap the input: in place is not supported. Overlap panics
+/// in safe builds and is undefined behaviour in ReleaseFast.
 pub fn wrap(kek: []const u8, plaintext: []const u8, out: []u8) Error![]u8 {
     return burn.run(burn.wrap_burn, Error![]u8, wrapBody, .{ kek, plaintext, out });
 }
@@ -145,6 +148,9 @@ const aiv_prefix = [4]u8{ 0xA6, 0x59, 0x59, 0xA6 };
 /// RustCrypto `aes-kw` and OpenSSL refuse it too.
 ///
 /// KAT: RFC 5649 §6 (this file's tests below).
+///
+/// `out` must not overlap the input: in place is not supported. Overlap panics
+/// in safe builds and is undefined behaviour in ReleaseFast.
 pub fn wrapPad(kek: []const u8, plaintext: []const u8, out: []u8) Error![]u8 {
     return burn.run(burn.wrap_burn, Error![]u8, wrapPadBody, .{ kek, plaintext, out });
 }
@@ -190,6 +196,9 @@ fn wrapPadBody(kek: []const u8, plaintext: []const u8, out: []u8) Error![]u8 {
 /// the AES round-key schedule inside `encBlock`/`decBlock`. `kek` and `out` are
 /// caller-owned slices (Z2). There is no Z1 storage here: this module allocates
 /// nothing and keeps nothing between calls.
+///
+/// `out` must not overlap the input: in place is not supported. Overlap panics
+/// in safe builds and is undefined behaviour in ReleaseFast.
 pub fn unwrap(kek: []const u8, ciphertext: []const u8, out: []u8) Error![]u8 {
     return burn.run(burn.wrap_burn, Error![]u8, unwrapBody, .{ kek, ciphertext, out });
 }
@@ -264,6 +273,9 @@ fn unwrapInto(kek: []const u8, ciphertext: []const u8, r: []u8) error{Unsupporte
 /// and the `8n - MLI` padding bytes being zero — is folded into ONE verdict
 /// without early exit; any failure is `error.Unauthentic` and the whole `out[0..8n]` is zeroed, as in
 /// `unwrap`. Zeroization posture as `unwrap`.
+///
+/// `out` must not overlap the input: in place is not supported. Overlap panics
+/// in safe builds and is undefined behaviour in ReleaseFast.
 pub fn unwrapPad(kek: []const u8, ciphertext: []const u8, out: []u8) Error![]u8 {
     return burn.run(burn.wrap_burn, Error![]u8, unwrapPadBody, .{ kek, ciphertext, out });
 }

@@ -177,9 +177,10 @@ pub const Topology = struct {
 };
 
 /// Convenience: megabit/s → bytes/s (the unit `Node.rate_bps`/`ceil_bps` and
-/// `tc`'s htb/cake rates use). 1 Mbit/s = 125 000 bytes/s.
+/// `tc`'s htb/cake rates use). 1 Mbit/s = 125 000 bytes/s. Saturates at
+/// `maxInt(u64)` bytes/s instead of wrapping.
 pub fn mbit(mbits: u64) u64 {
-    return mbits * 125_000;
+    return mbits *| 125_000;
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -276,4 +277,9 @@ test "sweep: overlaps with a prefix length past the address compares the whole a
     try testing.expect(!a.overlaps(c));
     const six: Match = .{ .ipv6 = .{ .addr = @splat(7), .prefix_len = 255 } };
     try testing.expect(six.overlaps(six));
+}
+
+test "mbit saturates instead of overflowing" {
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), mbit(std.math.maxInt(u64)));
+    try testing.expectEqual(@as(u64, 1_000_000), mbit(8));
 }

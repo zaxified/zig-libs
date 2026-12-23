@@ -6,7 +6,7 @@
 
 **Scope:** core — openrdap/rdap v0.10.2 (Go) and icann-rdap v1.0.0 (Rust) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (456/466, 10 eq) · src 07bce1e3d68b50c8
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (456/466, 10 eq) · src fcc8689c9d869bca
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RDAP_FUZZ) · ct n/a — public registry queries (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `Client.query` with `follow_related` swallowed a cancel or an allocation failure of the related hop and now returns it; 1 LOW noted)
 
@@ -153,9 +153,11 @@ names a loopback/RFC 1918 host — never dialed).
 
 **Delta mutation 2026-12-22 (4 mutants):** the new arm in `Client.query`: the whole arm made to swallow, only `OutOfMemory` swallowed, only `Canceled` swallowed, the `parsed.deinit()` skipped (a leak); 4/4 killed, 0 open (the last by the leak report). Instruments deleted.
 
+**Source re-pin 2026-12-23 (no run, `07bce1e3d68b50c8` → `fcc8689c9d869bca`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `parseResponse` / `parseBootstrap` build the `std.json.Value` tree before any mapping: a body of nothing but `[` allocates a tree node per byte (tens of bytes each), so the memory is a multiple of `body_buf`. Bounded by the caller's buffer; size `body_buf` accordingly (the HTTP transport defaults are small).
+Nothing is open.
 
 ## Anchoring
 

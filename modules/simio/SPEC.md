@@ -329,14 +329,15 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
 - **Simulated `io_uring`** (turmoil has one) — in Zig `io_uring` is an `std.Io` implementation, not an API
   the code under test calls.
 
+**Limits of the harness itself (2026-12-23).** The world is built by the test's own author, and these are not guarded:
+routing runs a Dijkstra over all hosts and links for every packet (a large full mesh is slow); the internal
+`Net.link` trusts its host numbers, unlike `Sim.link`; a fault schedule's one-shot drop and duplicate counters are
+`u32` added without saturation; a splat or gather list whose total passes `usize` is not checked;
+`FaultConfig.disk.max_events` near the limit asks for that many events.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** routing is a Dijkstra over all hosts and all
-  links for every packet, so a large full mesh is slow; `Net.link` (not exported) trusts its host
-  numbers, unlike `Sim.link`; a fault schedule's one-shot drop and duplicate counters are `u32`
-  added without saturation; a `splat` or gather list whose total passes `usize` is not checked;
-  `FaultConfig.disk.max_events` near the limit asks for that many events.
-
+Nothing is open.
 
 ## Anchoring
 

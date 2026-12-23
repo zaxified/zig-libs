@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: attaching a ninth endpoint to `LoopNetwork` is a `@panic` in every build mode (undefined behaviour in ReleaseFast before).
+
 - **2026-12-22** — **BEHAVIOURAL, not breaking (reverses the 2026-12-21 entry below):** the SC hub answers an Advertisement-Solicitation
   that has no destination (addressed to the hub itself, the connection peer: Addendum bj to 135-2016 YY.2.9) and does not relay it; one to the
   all-ones broadcast VMAC is relayed to the other nodes and not answered by the hub (YY.5.3: the hub function has no VMAC; YY.5.3.3: a broadcast is

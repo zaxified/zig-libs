@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the memory a hostile body can make `parseResponse` / `parseBootstrap` use.
+
 - **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** `Client.query` with `follow_related = true` no longer swallows `error.Canceled` or `error.OutOfMemory` from the related hop: it frees the first document and returns the error (the cancel was lost, an allocation failure answered with the less specific registry document). Any other failure of the hop still falls back to the first document. Tests: `sweep: a cancel or an allocation failure on the related hop is returned, not swallowed`, `sweep: an allocation failure on the related hop is never reported as a degraded success`. Delta mutation: see SPEC.
 
 - **2026-11-17** — Whole-module mutation of `src/root.zig` (462 mutants incl. the 19 earlier delta, 452 killed, 10 EQUIVALENT/UNOBSERVABLE; card now carries whole-module counts). 30 tests added, no behaviour change; test-only `FetchCancelPeer` gained a `response` field.

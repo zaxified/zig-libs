@@ -87,6 +87,11 @@ pub fn Protection(comptime Aead: type) type {
         /// (ciphertext followed by the tag); returns that count. The AEAD
         /// output replaces the payload on the wire; header protection (§5.4)
         /// is then applied on top by `headerprot.zig`.
+        ///
+        /// Packet numbers are not tracked and not range-checked: the caller
+        /// must never seal two payloads under one key with one number (the
+        /// nonce would repeat, which breaks the AEAD), and must keep it at or
+        /// below 2^62 - 1 (RFC 9000 §12.3).
         pub fn seal(
             key: *const [key_length]u8,
             iv: [nonce_length]u8,
@@ -189,7 +194,8 @@ pub fn Protection(comptime Aead: type) type {
                 std.crypto.secureZero(u8, std.mem.asBytes(self));
             }
 
-            /// `Protection.seal` under the cached key schedule.
+            /// `Protection.seal` under the cached key schedule; the same rules for
+            /// `packet_number`.
             pub fn seal(
                 self: *const Keyed,
                 packet_number: u64,

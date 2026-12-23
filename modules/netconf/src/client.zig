@@ -128,7 +128,9 @@ pub const Options = struct {
     max_queued_notifications: usize = 1024,
     /// Refuse to buffer more than this many out-of-order replies (see
     /// `Client.receiveReply`'s reply queue); beyond it a `receiveReply` call
-    /// fails rather than growing without bound.
+    /// fails rather than growing without bound. The reply that overflows the
+    /// cap is kept (the queue holds at most one more than this), and nothing
+    /// more is read until the caller takes a buffered reply.
     max_queued_replies: usize = 1024,
     /// Consecutive `Transport.read` calls that returned 0 ("nothing this
     /// round") before `receive` gives up with `error.IdleTimeout`, instead of
@@ -437,8 +439,11 @@ pub const Client = struct {
         self.next_id += 1;
         const payload = try rpc_mod.buildRpc(self.gpa, id, rpc);
         defer self.gpa.free(payload);
+        // Reserved before the write: once the request is on the wire, tracking
+        // it must not fail, or its reply would arrive as `MessageIdMismatch`.
+        try self.outstanding_ids.ensureUnusedCapacity(self.gpa, 1);
         try self.sendRaw(payload);
-        try self.outstanding_ids.append(self.gpa, id);
+        self.outstanding_ids.appendAssumeCapacity(id);
         return id;
     }
 
@@ -457,6 +462,10 @@ pub const Client = struct {
             if (matchesId(r, id)) return self.pending_replies.orderedRemove(i);
         }
         while (true) {
+            // An over-full queue is reported before the next message is
+            // taken off the wire, so that no reply is lost to the cap.
+            if (self.pending_replies.items.len > self.opts.max_queued_replies)
+                return error.ReplyQueueFull;
             const msg = try self.receive();
             switch (reply_mod.classify(msg)) {
                 .notification => try self.queueNotification(msg),
@@ -471,13 +480,14 @@ pub const Client = struct {
                     // outstanding — otherwise a forged or stale id would sit
                     // buffered forever instead of failing loudly, exactly
                     // like a real correlation failure should.
-                    // `errdefer r.deinit()` above covers both error returns
+                    // `errdefer r.deinit()` above covers the error returns
                     // below — do not also deinit by hand, or it double-frees.
                     const other_id = self.findOutstanding(&r) orelse return error.MessageIdMismatch;
-                    self.removeOutstanding(other_id);
-                    if (self.pending_replies.items.len >= self.opts.max_queued_replies)
-                        return error.ReplyQueueFull;
                     try self.pending_replies.append(self.gpa, r);
+                    // Past the append the queue owns `r`, and the check at
+                    // the top of the loop reports the overflow: no error may
+                    // be returned here, the `errdefer` would free it.
+                    self.removeOutstanding(other_id);
                 },
                 // A client never receives <hello> twice or an <rpc>.
                 .hello, .rpc, .unknown => return error.UnexpectedMessage,
@@ -1333,6 +1343,49 @@ test "receiveReply enforces max_queued_replies rather than growing without bound
     // reach C. Before this had a test, `C-REPLYQ-DEL` survived the suite
     // green.
     try testing.expectError(error.ReplyQueueFull, client.receiveReply(id_c));
+    // Still full: nothing more is read, C stays on the wire.
+    try testing.expectError(error.ReplyQueueFull, client.receiveReply(id_c));
+
+    // No reply was lost: both buffered ones are delivered, then C.
+    var ra = try client.receiveReply(1);
+    ra.deinit();
+    var rc = try client.receiveReply(id_c);
+    rc.deinit();
+    var rb = try client.receiveReply(2);
+    rb.deinit();
+    try testing.expectEqual(@as(usize, 0), client.outstandingCount());
+}
+
+test "send reserves the tracking slot before the request reaches the wire" {
+    const gpa = testing.allocator;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{});
+        const peer = try gpa.create(FakePeer);
+        peer.* = FakePeer.init(gpa, &.{ capabilities.cap_base_1_0, capabilities.cap_base_1_1 });
+        defer {
+            peer.deinit();
+            gpa.destroy(peer);
+        }
+        var client = try Client.init(failing.allocator(), peer.transport(), .{});
+        defer client.deinit();
+        try client.hello();
+        peer.hold_next_reply = true;
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        const result = client.send(.discard_changes);
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (result) |_| {
+            try testing.expectEqual(@as(usize, 1), client.outstandingCount());
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            // Nothing reached the peer, so there is no reply to lose.
+            try testing.expectEqual(@as(usize, 0), peer.held.items.len);
+        }
+    }
+    try testing.expect(fail_index > 0);
 }
 
 test "receive gives up with IdleTimeout instead of spinning forever on a Transport that always returns 0" {

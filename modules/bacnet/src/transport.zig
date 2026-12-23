@@ -211,8 +211,9 @@ pub const LoopNetwork = struct {
     endpoints: [8]?*LoopTransport = @splat(null),
     count: usize = 0,
 
+    /// Attaching more endpoints than `endpoints` holds is a `@panic`.
     pub fn attach(self: *LoopNetwork, ep: *LoopTransport) void {
-        std.debug.assert(self.count < self.endpoints.len);
+        if (self.count >= self.endpoints.len) @panic("bacnet: LoopNetwork is full");
         self.endpoints[self.count] = ep;
         self.count += 1;
         ep.net = self;
@@ -427,4 +428,14 @@ test "loop transport: a broadcast counts as a datagram sent" {
     try testing.expectEqual(@as(usize, 1), a.sent_count);
     try testing.expectEqual(@as(usize, 1), b.pending());
     try testing.expectEqual(@as(usize, 0), a.pending());
+}
+
+test "a LoopNetwork takes as many endpoints as it holds" {
+    var net: LoopNetwork = .{};
+    var eps: [8]LoopTransport = undefined;
+    for (&eps) |*ep| {
+        ep.* = .init(.{ .ip = @splat(0) });
+        net.attach(ep);
+    }
+    try std.testing.expectEqual(eps.len, net.count);
 }

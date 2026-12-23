@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS v2.2 shaping-tree generation (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after several classifiers per subscriber + HTB burst/cburst/prio/quantum knobs)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (198/210, 12 eq) · src 30326f658e90c893
+**Audit:** review 2026-08-06 · mutation 2026-12-23 (200/212, 12 eq) · src 41dae016ca0a1bbf
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07) · panic 2026-12-22 (deep topologies, prefix and CPU bounds)
 
@@ -208,7 +208,6 @@ goes RED, so a regression that breaks handle uniqueness cannot pass silently.
 - **None of LibreQoS's XDP steering, billing/CRM integrations or telemetry:** the steering half is the sibling
   `xdp-classifier`'s job, the rest is platform, not a tree compiler.
 
-
 ## Verification
 
 Run: `scripts/modtest tcplan`. Everything is pure logic, so the tests need no privilege and no network.
@@ -258,13 +257,11 @@ indexed past their tables for a CPU outside the space. Delta mutation of the cha
 
 **Source re-pin 2026-12-22 (no run, `423f4eac04e4480e` → `30326f658e90c893`):** only a doc comment in `compile.zig` moved to `assignOne`.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
+
 ## Backlog / deferred
 
 None open.
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `htbRoot` and `mqParent` panic for CPU 65535 (`compile` never passes it).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** The duplicate-name check, `findHandleCollision` and `firstOrderingViolation` are quadratic in the number of nodes.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `mbit` overflows for a rate above `maxInt(u64) / 1_000_000`.
 
 ## Roadmap
 

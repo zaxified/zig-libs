@@ -6,7 +6,7 @@
 
 **Scope:** core — lettre 0.11 (Rust) as reference client; Go `net/smtp` / go-smtp as baseline (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-22 (940/968, 28 eq) · src ddf9fbaa448fce50
+**Audit:** review 2026-09-17 · mutation 2026-12-23 (942/970, 28 eq) · src 4dfad7c39f0c0261
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean, SMTP_FUZZ `smtp-client`: a whole conversation — plain, STARTTLS + AUTH with TLS required, STARTTLS stripped, opportunistic without TLS — with one server reply damaged / dropped / re-coded / garbage / doubled; the per-parser harnesses are unchanged) · ct 2026-10-10 (ctgrind: AUTH PLAIN/LOGIN password; 312 -> 6 in-file after the b64ct + masked credential-check fix, the 6 = one validity verdict per call; 2026-12-03 3 with the PLAIN message from `sasl`: SMTP's NUL/CR/LF verdict, `sasl`'s NUL verdict, LOGIN's) · panic 2026-12-22 (every pub entry point read; `reply.Parser` overflowed on `max_line = maxInt(usize)`, `writeEncodedWords` was quadratic and is linear; 3 further caller-limit overflows made saturating; 1 LOW noted)
 **Performance:** not measured
@@ -465,10 +465,11 @@ CONVENTIONS.md §5 also puts outside NOTICE's scope.
 
 **Delta mutation 2026-12-22 (7 mutants):** the saturating limit checks of `reply.zig` (two) and `message.zig` / `client.zig`, the carried Q cost of `writeEncodedWords` (initial value, per-word reduction, the Q-or-B comparison); 7/7 killed, 0 open (three by an overflow trap, four by a failing assertion). Instruments deleted.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
+
 ## Backlog / deferred
 
 - *BOUNCED (tool):* **Differential oracle against karlseguin's library** — IDEA (not scheduled). `karlseguin/smtp_client.zig`. Point both clients at one recording SMTP server with the same message and compare the command/DATA transcripts: dot-stuffing, line endings, EHLO parameters and AUTH. It would live in `tools/` as a differential oracle (CONVENTIONS §9); the library is MIT, but its last commit predates Zig 0.16, so it needs a port or a 0.15 toolchain first. *The library's last commit predates Zig 0.16: it needs a port or an old toolchain first, and the oracle is only worth the port if a second client's transcript is wanted.*
-- No-panic sweep 2026-12-22 (LOW, not fixed): `session.zig:985` `data_mod.messageSize(...) catch unreachable` relies on `beginTransaction` having run the same call on the same body; an envelope whose body slice was changed between the two calls (a caller bug) would reach it. Carry the size computed in `beginTransaction` instead of recomputing it.
 
 
 ## Roadmap

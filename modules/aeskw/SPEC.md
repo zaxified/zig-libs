@@ -6,7 +6,7 @@
 
 **Scope:** core — RustCrypto `aes-kw` 0.3.1 (RFC 3394 + 5649) (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-08 (81/87, 6 eq) · src dc6c08796521276a
+**Audit:** review 2026-08-06 · mutation 2026-12-08 (81/87, 6 eq) · src 0aa7d12c73a686a8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean, AESKW_FUZZ); 2026-11-16 `unwrapPad` (200,000 driver runs clean, ReleaseSafe, AESKW_PAD_FUZZ; every outcome reached) · ct 2026-11-16 (ctgrind: KEK + wrapped key through wrap/unwrap/tampered unwrap and the RFC 5649 wrapPad/unwrapPad/tampered unwrapPad, AES-128/192/256; 12 in-file = each integrity verdict after its constant-time compare, twice per KEK size per construction) · panic 2026-12-22 (sweep of every pub entry point: no data-reachable panic, every length is checked before use and failures wipe the output; the undocumented no-overlap contract of the buffers is in the backlog)
 **Performance:** not measured
@@ -162,6 +162,8 @@ the README), each byte-exact in both directions.
 
 None.
 
+**Source re-pin 2026-12-23 (no run, `dc6c08796521276a` → `0aa7d12c73a686a8`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** the buffers must not overlap and the doc comments do not say so. `wrap` copies the plaintext into `out[8..]` with `@memcpy` (`root.zig:98`, `164`) and `unwrapInto` copies `ciphertext[8..]` into `out` (`:221`), so wrapping or unwrapping in place trips Zig's alias check in Debug/ReleaseSafe; for `n == 1` the block is read from `ciphertext` AFTER that copy (`:224`), so a tolerant copy alone would not make in-place correct. Add "`out` must not overlap the input" to the four entry points' docs, or support in place by reading first and copying with `copyForwards`.
+Nothing is open.

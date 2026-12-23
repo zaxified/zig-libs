@@ -6,7 +6,7 @@
 
 **Scope:** core — Debian/Marco d'Itri `whois` client (rfc1036/whois), likexian/whois v1.15.7 as library yardstick (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-03 (244/255, 11 eq) · src 4b717869d19155e0
+**Audit:** review 2026-09-15 · mutation 2026-12-23 (244/257, 13 eq) · src 7035b7fe9a26869c
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, WHOIS_FUZZ) · ct n/a — public registry queries (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; nothing to fix, 1 LOW noted)
 
@@ -112,9 +112,11 @@ Run: `scripts/modtest whois` (the `whois` build step; the module is tagged `timi
 
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `formatQuery`, `idnQuery`, `arinIpQuery` / `verisignDomainQuery` / `denicDomainQuery` / `jpnicEnglishQuery`, `serverQuery`, `fieldValue`, `parseServerRef`, `nextServer`, `isSpecialUseHost`, `Chain`, `lookup`, `Transport.exchange` and `TcpTransport`. Every query is length-checked against `max_query_len` before any write (the prefixed forms against the room left after the prefix), a transport's claimed length is checked against the buffer, the response is scanned in one pass, the referral chain is capped at `Chain.capacity` hosts, `parseInetAton` bounds every part before narrowing, and the IDN scratch is a fixed 32 KiB (a larger query is `QueryTooLong`). No `unreachable`, `assert` or unchecked cast on peer or caller data. No finding; no source change.
 
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 0 killed, 2 equivalent. Both equivalent: only `append` writes `lens`, and `count` never exceeds `capacity`.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Chain.get(i)` (`src/root.zig:589`) indexes `hosts[i]` with a caller index and no check against `count`; `i >= Chain.capacity` is a bounds trap (undefined behaviour in ReleaseFast). `lookup` returns the chain with a valid `count`; return `?[]const u8` when the accessor is used by callers that do not loop to `count`.
+Nothing is open.
 
 ## Anchoring
 

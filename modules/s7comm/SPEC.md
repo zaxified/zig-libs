@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Snap7 1.4.2; no cyclic services (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-22 (1537/1597, 60 eq) · src e0a0c79c77af8556
+**Audit:** review 2026-09-17 · mutation 2026-12-22 (1537/1597, 60 eq) · src a3bc1ffe467ad213
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, S7COMM_FUZZ) · ct n/a — PLC protocol, no auth in scope (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; traps on caller values and one silent cut of caller values fixed; 3 LOW noted)
 
@@ -650,7 +650,13 @@ robustness and containment, not confidentiality or integrity against an active a
   capture between two independent stacks rather than being hand-derived, and the coverage
   assertion pins what they contain, so this is an extra check, not a missing one.
 
+**Source re-pin 2026-12-23 (no run, `e0a0c79c77af8556` → `a3bc1ffe467ad213`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
+
+Nothing is open.
+
+## Roadmap
 
 - **IEC timer / counter and HS counter element widths** (`items.zig` `TransportSize.elementBytes`: 4, 4 and 2
   octets). No source cited by this module states them, so a test could only repeat the number. Needs a
@@ -661,19 +667,12 @@ robustness and containment, not confidentiality or integrity against an active a
   counter `0x1C` and timer `0x1D`); gopacket `layers/s7comm.go` (BSD-style; names and codes `0x1E` IEC TIMER,
   `0x1F` IEC COUNTER, `0x20` HS COUNTER are confirmed, but no element size: its length conversion treats these
   as plain octet counts). Wireshark and snap7 (GPL/LGPL) were not opened. So 4, 4 and 2 stay unanchored.
+  Waits for the source named in the item. Size: a constant and its test, hours.
 - **SZL 0x0424 record header octets** (`server.zig`, the first three octets of the synthesised record,
   `0x51 0x44 0xFF`). The status octet is anchored (a third-party decoder reads it); the three octets before
   it are not specified by a source this module cites. Needs the record layout from Siemens' SZL
   documentation or a captured answer.
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Responder` counts and finds blocks by rescanning
-  (`countOf`/`findBlock` call `nthBlock`, which scans the configuration again), so a block-list
-  request costs cubic time in the number of bound DB areas; it matters only for thousands of blocks.
-  `Client.readBytes`/`writeBytes` add `start + done` in `usize`, which overflows on a 32-bit target
-  for a `start` near 2^32 (no address above 2^21 is accepted anyway). `Client.connect` accepts a
-  PDU length of 0 from the peer; every call that splits by PDU length then fails with
-  `PduTooSmall`, but the raw userdata calls run with no negotiated ceiling (the buffers still bound
-  them).
+  Waits for the source named in the item. Size: the record layout and its test, hours.
 
 ## No-panic sweep 2026-12-22
 
@@ -685,6 +684,9 @@ size) and now returns `BadDataLength`; `items.Item.at` overflowed on a very larg
 `s7plus.value.encodeScalar` trapped on a value outside `udint`/`aid`/`ulint`/`dint` and silently cut
 one outside the narrower types, so a controller would have been written a different value: all of them
 are now `ValueOutOfRange`. Delta mutation: 13 mutants, 12 killed, 1 equivalent.
+
+**32-bit `usize` (2026-12-23).** `Client.readBytes` / `writeBytes` add `start + done` unchecked; no address above
+2^21 is accepted, so the sum stays far from the top.
 
 ## Anchoring
 

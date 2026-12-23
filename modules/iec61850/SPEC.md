@@ -6,7 +6,7 @@
 
 **Scope:** core — libiec61850 v1.6.2.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (2371/2470, 99 eq) · src 572fa5ab9e0e5f6d
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (2371/2470, 99 eq) · src 451e76ad7fba288e
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC61850_FUZZ) · ct n/a — no authentication in scope (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: scl.resolve work and memory are bounded (a ~1 KiB SCL document with a fanned-out DAG type graph used 3 GB and minutes), TooLarge is returned beyond max_nodes)
 
@@ -519,6 +519,11 @@ are advertised only with a store. libiec61850's file services are the reference 
 and was not read); the encodings follow ISO 9506-2 and the captured client requests in `goldens.zig`, and the responses
 are checked against this module's own client decoders, not against a third-party peer.
 
+**Caller's clock (2026-12-23).** Timers add a `u32` timeout to the caller's `u64` millisecond clock with a plain
+`+`. A monotonic clock comes within 2^32 ms of `maxInt(u64)` after 584 million years: not guarded.
+
+**Source re-pin 2026-12-23 (no run, `572fa5ab9e0e5f6d` → `451e76ad7fba288e`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
 - *BOUNCED (paywalled):* **R-GOOSE / R-SMV (IEC 61850-90-5, UDP)**: libiec61850's R-Session; growing use in wide-area protection; medium, fits §2.
@@ -529,6 +534,4 @@ are checked against this module's own client decoders, not against a third-party
   open what the LIs and the payload length count, the algorithm codes and whether the key id is length-prefixed; the
   reference's source and Wireshark's dissector are copyleft and unread, and no R-GOOSE peer or capture is available.
   An encoder written from the prose would be a guess nothing here can check. Unblock: one capture or a peer.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** timers add a u32 timeout to the caller's u64 clock with a plain `+` (`control.zig:706,722,759,978,1008,1015,1057`, `publisher.zig:169,172`, `server.zig:1381`, `subscriber.zig:200`); this overflows only for a clock within 2^32 ms of `maxInt(u64)`, so it is theoretical; `+|` would remove it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `redundancy.appendRct(out, len, ...)` slices `out[0..len]` with the caller's `len` (`redundancy.zig:117`); a `len` above `out.len` is a bounds panic, a caller-contract error.
 

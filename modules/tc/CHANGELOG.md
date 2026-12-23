@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: the accessors of parsed values (`kind`, `name`, `data`, `helperName`, `cookie`) stay inside their buffers when a length field was set by hand past them.
+
 - **2026-12-22** — **BREAKING:** `action.PeditMungeError` gains `OffsetOverflow`: `peditMunge` with `off + data.len` past `u32` panicked. An exhaustive `switch` over the set needs the new prong.
 - **2026-12-22** — **Fix:** arguments that panicked: `redparams.maxPFor` with NaN, a negative or a huge probability (NaN and negative give 0), `redparams.stabFor` with `wlog` 0, `ticks` 0 or `scell_log` above 63, `ratespec.calcRateTable` with a `cell_log` override above 31 (now read as `max_cell_log`), `Psched.calcXmitTime` near the top of `u128`, and the default HTB burst of a rate near `u64`.
 

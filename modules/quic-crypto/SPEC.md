@@ -6,7 +6,7 @@
 
 **Scope:** core — rustls `quic` API and ngtcp2_crypto (surveyed 2026-09-30); raised from mvp 2026-09-30 with Retry integrity + QUIC v2
 
-**Audit:** review 2026-07-18 · mutation 2026-12-22 (136/141, 5 eq) · src f12b2f316fdfca74
+**Audit:** review 2026-07-18 · mutation 2026-12-22 (136/141, 5 eq) · src 4e62364e40dcf55a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
 **Performance:** not measured
@@ -296,10 +296,11 @@ of the wrong length was `unreachable` (AES) or an assert before a read past the 
 **Delta mutation 2026-12-22 (no-panic sweep).** 7 mutants over the key-length and packet-number-length checks: 7
 killed, 0 open.
 
+**Source re-pin 2026-12-23 (no run, `f12b2f316fdfca74` → `4e62364e40dcf55a`):** comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Protection.seal` does not track packet numbers** — a repeated number under one key repeats the nonce; uniqueness is the caller's (RFC 9000 §12.3).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): no check that `packet_number` is at most 2^62 - 1.**
+Nothing is open.
 
 ## Anchoring
 

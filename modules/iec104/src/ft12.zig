@@ -272,9 +272,10 @@ pub const Framer = struct {
     /// Octets of the frame `next` returned last, removed on the next call.
     consumed: usize = 0,
 
-    /// `buf` holds at least `max_frame_len` octets.
+    /// `buf` holds at least `max_frame_len` octets; a shorter one, under which a
+    /// long frame could never be delivered, is a `@panic`.
     pub fn init(buf: []u8, alen: AddressLen) Framer {
-        std.debug.assert(buf.len >= max_frame_len);
+        if (buf.len < max_frame_len) @panic("iec104: Framer buffer shorter than max_frame_len");
         return .{ .buf = buf, .alen = alen };
     }
 

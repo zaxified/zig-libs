@@ -492,7 +492,13 @@ pub const Table = struct {
     /// against `max_isids`; a brand-new I-SID starts with zero members, so
     /// `TooManyMembers` can only arise on an already-populated I-SID.
     pub fn addMember(self: *Table, isid: Isid, pe: PeId) AddMemberError!void {
+        const created = !self.isids.contains(isid);
         const ie = try self.getOrCreateIsid(isid);
+        // A refused or failed call leaves no I-SID behind that it made itself.
+        errdefer if (created) {
+            ie.members.deinit(self.alloc);
+            _ = self.isids.remove(isid);
+        };
         if (!ie.members.contains(pe) and ie.members.count() >= self.options.max_pes_per_isid)
             return error.TooManyMembers;
         try ie.members.put(self.alloc, pe, {});
@@ -506,20 +512,16 @@ pub const Table = struct {
     /// instead makes those MACs immediately unknown, so the next frame for
     /// them floods to the remaining members (the correct fallback) rather
     /// than being silently dropped by forwarding to a PE that is no longer
-    /// there. Same victims-then-remove shape as `pruneIsid`, for the same
-    /// iterator-invalidation reason.
+    /// there. Allocates nothing, so the purge is always complete.
     pub fn removeMember(self: *Table, isid: Isid, pe: PeId) void {
         const ie = self.isids.getPtr(isid) orelse return;
         _ = ie.members.remove(pe);
 
-        var victims: std.ArrayList(Mac) = .empty;
-        defer victims.deinit(self.alloc);
-        var it = ie.fdb.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.loc == .pe and kv.value_ptr.loc.pe == pe)
-                victims.append(self.alloc, kv.key_ptr.*) catch break;
-        }
-        for (victims.items) |mac| _ = ie.fdb.remove(mac);
+        removeEntries(&ie.fdb, pe, struct {
+            fn match(gone: PeId, entry: FdbEntry) bool {
+                return entry.loc == .pe and entry.loc.pe == gone;
+            }
+        }.match);
     }
 
     /// True iff `pe` is a member of `isid`.
@@ -812,9 +814,8 @@ pub const Table = struct {
 
     /// Reclaim every dynamic FDB entry older than `Options.aging_ticks` across
     /// all I-SIDs. Static entries are kept. Memory reclamation only —
-    /// `forward`/`lookup` already treat an over-age entry as a miss, so this can
-    /// safely make no progress under allocator pressure (a partially-reclaimed
-    /// table stays correct; the rest is caught on the next tick).
+    /// `forward`/`lookup` already treat an over-age entry as a miss, so nothing
+    /// depends on when it runs. Allocates nothing.
     pub fn tick(self: *Table, now: Time) void {
         var it = self.isids.iterator();
         while (it.next()) |kv| self.pruneIsid(kv.value_ptr, now);
@@ -936,20 +937,34 @@ pub const Table = struct {
         try ie.fdb.put(self.alloc, mac, entry);
     }
 
-    /// Remove `ie`'s expired dynamic entries. Collects victims into a scratch
-    /// list (safe removal — the map iterator would be invalidated by in-place
-    /// removal); on scratch-allocation failure it reclaims what it gathered and
-    /// leaves the rest for a later tick (see `tick`'s contract).
+    /// Remove `ie`'s expired dynamic entries.
     fn pruneIsid(self: *Table, ie: *IsidEntry, now: Time) void {
         self.prune_sweeps += 1;
-        var victims: std.ArrayList(Mac) = .empty;
-        defer victims.deinit(self.alloc);
-        var it = ie.fdb.iterator();
-        while (it.next()) |kv| {
-            if (self.isExpired(kv.value_ptr.*, now))
-                victims.append(self.alloc, kv.key_ptr.*) catch break;
+        const At = struct { table: *const Table, now: Time };
+        removeEntries(&ie.fdb, At{ .table = self, .now = now }, struct {
+            fn match(at: At, entry: FdbEntry) bool {
+                return at.table.isExpired(entry, at.now);
+            }
+        }.match);
+    }
+
+    /// Remove every entry `match` selects, without allocating: the map may not
+    /// be modified under its iterator, so victims are gathered a batch at a time
+    /// on the stack and the walk starts over while a batch comes back full.
+    fn removeEntries(fdb: *Fdb, context: anytype, comptime match: fn (@TypeOf(context), FdbEntry) bool) void {
+        var batch: [128]Mac = undefined;
+        while (true) {
+            var n: usize = 0;
+            var it = fdb.iterator();
+            while (it.next()) |kv| {
+                if (!match(context, kv.value_ptr.*)) continue;
+                batch[n] = kv.key_ptr.*;
+                n += 1;
+                if (n == batch.len) break;
+            }
+            for (batch[0..n]) |mac| _ = fdb.remove(mac);
+            if (n < batch.len) return;
         }
-        for (victims.items) |mac| _ = ie.fdb.remove(mac);
     }
 };
 
@@ -2285,6 +2300,48 @@ test "max_mac_moves = 0: the very first move is refused and quarantines (documen
     try testing.expectEqual(LearnOutcome.learned, try t.learn(1, macOf(1), 2, 0));
     try testing.expectEqual(LearnOutcome.duplicate_detected, try t.learn(1, macOf(1), 3, 1));
     try testing.expect(t.isQuarantined(1, macOf(1)));
+}
+
+fn addMemberUnderFailure(a: std.mem.Allocator) !void {
+    var t = Table.init(a, .{});
+    defer t.deinit();
+    t.addMember(1, 2) catch |err| {
+        try testing.expectEqual(@as(usize, 0), t.isids.count());
+        return err;
+    };
+    try testing.expectEqual(@as(usize, 1), t.memberCount(1));
+}
+
+test "addMember that fails leaves no I-SID it created" {
+    try testing.checkAllAllocationFailures(testing.allocator, addMemberUnderFailure, .{});
+
+    var none = Table.init(testing.allocator, .{ .max_pes_per_isid = 0 });
+    defer none.deinit();
+    try testing.expectError(error.TooManyMembers, none.addMember(1, 2));
+    try testing.expectEqual(@as(usize, 0), none.isids.count());
+    // One that was there before stays.
+    try none.addIsid(1);
+    try testing.expectError(error.TooManyMembers, none.addMember(1, 2));
+    try testing.expectEqual(@as(usize, 1), none.isids.count());
+}
+
+test "removeMember and tick remove every entry without allocating, over several batches" {
+    var fa = testing.FailingAllocator.init(testing.allocator, .{});
+    var t = Table.init(fa.allocator(), .{ .max_macs_per_isid = 1000, .aging_ticks = 10 });
+    defer t.deinit();
+    try t.addMember(1, 2);
+    try t.addMember(1, 3);
+    var i: u16 = 0;
+    while (i < 600) : (i += 1) {
+        const mac: Mac = .{ 0x02, 0, 0, 0, @intCast(i >> 8), @truncate(i) };
+        _ = try t.learn(1, mac, if (i % 2 == 0) 2 else 3, 0);
+    }
+    fa.fail_index = fa.alloc_index;
+    fa.resize_fail_index = fa.resize_index;
+    t.removeMember(1, 2);
+    try testing.expectEqual(@as(usize, 300), t.fdbCount(1));
+    t.tick(100);
+    try testing.expectEqual(@as(usize, 0), t.fdbCount(1));
 }
 
 test "learn counts an allocator failure and reports it" {

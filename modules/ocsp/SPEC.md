@@ -6,7 +6,7 @@
 
 **Scope:** core — golang.org/x/crypto/ocsp and OpenSSL `ocsp` (surveyed 2026-09-30; raised from mvp 2026-09-30 with ECDSA P-384 responders)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (502/529, 27 eq) · src 3134a747a21b4835
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (502/529, 27 eq) · src 3078e2b19a070c44
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSP_FUZZ) · ct 2026-12-13 (ctgrind: ECDSA P-384 signing and key pair, `sign` 0 / `pair` 0 in-file; the codec is public data) · panic 2026-12-22 (every pub entry point read; the freshness bound `thisUpdate + max_age_seconds` now saturates where a caller bound of `maxInt(i64)` used to overflow; 1 LOW noted)
 
@@ -353,9 +353,15 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 
 **Delta mutation 2026-12-22 (sweep diff, 2 mutants):** the saturating add in `finishVerdict` as a plain `+` (panics in ReleaseSafe) and as a wrapping `+%` (stale instead of fresh); 2/2 killed by the sweep test, 0 open. Instruments deleted.
 
+**Source re-pin 2026-12-23 (no run, `3134a747a21b4835` → `3078e2b19a070c44`):** tests and comments only; no mutated line changed behaviour.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): the walkers keep offsets as `u32` and `@intCast` a slice position to it (`src/root.zig`: `Request.iterator`, `resolveDelegate`'s certificate walk, `findMatchingSingle`). A response or request buffer of 4 GiB or more panics there. No transport hands this module such a buffer (responses are a few KiB, the cache caps them at `max_response_bytes`); return `error.Malformed` for a longer input when a use for one appears.
+**No length guard for 4 GiB inputs (2026-12-23).** The walkers keep positions as `u32`, but `parseResponse` /
+`parseRequest` accept only an outer SEQUENCE that ends at `bytes.len`, and `x509`'s `parseElement` refuses an element
+ending past `maxInt(u32)`: a longer input is already `error.Malformed`, and no walker runs. A test holds it.
+
+Nothing is open.
 
 ## Anchoring
 
