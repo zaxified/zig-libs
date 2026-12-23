@@ -201,6 +201,8 @@ The cube root in CUBIC's K is exact to one unit of 1/1024 s, rounded down.
 - A lost packet with only PADDING in flight counts for the window, not for persistent congestion.
 - The peer's `max_ack_delay` caps the reported delay once the handshake is confirmed (§5.3); in Initial and
   Handshake it is ignored.
+- A path MTU probe (`Sent.mtu_probe`) is counted in flight and reported lost like any packet, but its loss is no
+  congestion event, takes no part in persistent congestion (RFC 9000 §14.4) and does not count against ECN.
 - A larger datagram size lifts window and threshold to the minimum window of the new size, and with nothing in
   flight the window never holds a datagram back: only an ACK could open it, and none would come. A smaller size
   grows nothing.

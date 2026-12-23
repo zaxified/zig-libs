@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `quic.recovery.Sent.mtu_probe`: the loss of a path MTU probe is
+  reported without a congestion reaction (RFC 9000 §14.4).
+
 - **2026-12-23** — **BEHAVIOURAL:** `quic.recovery.setMaxDatagram` with a larger size lifts the window
   to the minimum window of that size. Fix: a raise above the window stopped the connection for good.
 

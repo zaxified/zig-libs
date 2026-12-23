@@ -263,6 +263,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             /// The largest number of the ACK frame in the packet.
             acked: ?u62 = null,
             zero_rtt: bool = false,
+            /// A path MTU probe (RFC 9000 §14.4), larger than the datagrams the path is known to
+            /// take. It counts in flight and is reported lost like any packet, but its loss is no
+            /// congestion event, has no part in persistent congestion and says nothing about ECN.
+            mtu_probe: bool = false,
             record: Record,
             /// Null: the active path.
             path: ?u1 = null,
@@ -282,7 +286,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const where = &r.paths[index];
             if (p.ecn == .ect0) {
                 s.ect0_sent += 1;
-                where.ecn.onSent(now, where.rtt.probeTimeout());
+                if (!p.mtu_probe) where.ecn.onSent(now, where.rtt.probeTimeout());
             }
             if (!tracked) return;
             where.last_sent = now;
@@ -302,6 +306,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     .zero_rtt = p.zero_rtt,
                     .has_ack = p.acked != null,
                     .path = index,
+                    .mtu_probe = p.mtu_probe,
                 },
             });
             if (p.ack_eliciting) {
@@ -550,7 +555,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                     continue;
                 }
                 const p = &r.paths[e.flags.path];
-                if (e.flags.in_flight) {
+                // A lost MTU probe was too large, or unlucky (RFC 9000 §14.4).
+                if (e.flags.in_flight and !e.flags.mtu_probe) {
                     run.newest = @max(e.time_sent, run.newest orelse 0);
                     if (e.flags.ect0) p.ecn.onLost();
                     const sampled = p.rtt.first_sample;

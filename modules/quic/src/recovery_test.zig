@@ -1163,3 +1163,35 @@ test "nothing in flight is always a permit, whatever the window" {
     s.r.path().congestion.new_reno.window = 1000;
     try testing.expect(s.r.mayTransmit(s.now) != .congested);
 }
+
+test "a lost MTU probe is reported and is no sign of congestion (RFC 9000 14.4)" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().rtt.update(s.now, 100 * ms, 0);
+    const window = s.r.path().congestion.window();
+    const probe = try s.send(.application, .{ .size = 9000, .mtu_probe = true });
+    try s.sendMany(.application, 3);
+    try testing.expectEqual(@as(u64, 9000 + 3 * 1200), s.r.path().in_flight);
+    s.now += 50 * ms;
+    const out = try s.ackOne(.application, probe + 1, probe + 3);
+    try testing.expectEqual(@as(usize, 1), out.lost);
+    try testing.expectEqual(window, s.r.path().congestion.window());
+    try testing.expectEqual(@as(?u64, null), s.r.path().recovery_start);
+    try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
+
+    // Two of them far apart, nothing acknowledged between: no persistent congestion.
+    const a = try s.send(.application, .{ .size = 1400, .mtu_probe = true });
+    s.now += 10_000 * ms;
+    _ = try s.send(.application, .{ .size = 1400, .mtu_probe = true });
+    try s.sendMany(.application, 3);
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, a + 2, a + 4);
+    try testing.expectEqual(@as(usize, 3), s.l.count(.lost));
+    try testing.expectEqual(window, s.r.path().congestion.window());
+
+    // Acknowledged, it is a packet like any other.
+    const b = try s.send(.application, .{ .size = 1400, .mtu_probe = true });
+    s.now += 70 * ms;
+    _ = try s.ackOne(.application, b, b);
+    try testing.expectEqual(@as(u64, 70 * ms), s.r.path().rtt.latest);
+}

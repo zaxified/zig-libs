@@ -25,7 +25,9 @@ pub const Flags = packed struct(u16) {
     /// The packet carried an ACK frame; `ack_low` is set.
     has_ack: bool = false,
     path: u1 = 0,
-    _: u8 = 0,
+    /// A path MTU probe: its loss says nothing about congestion.
+    mtu_probe: bool = false,
+    _: u7 = 0,
 };
 
 /// `Record` is what the layer above wants back with the packet, at most 8 octets.

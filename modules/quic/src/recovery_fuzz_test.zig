@@ -111,6 +111,7 @@ const World = struct {
             .ecn = w.r.ecnToSend(),
             .acked = if (src.index(4) == 0) number(src, u62) else null,
             .zero_rtt = src.index(4) == 0,
+            .mtu_probe = src.index(8) == 0,
             .record = record,
         }) catch |err| switch (err) {
             error.OutOfMemory => {

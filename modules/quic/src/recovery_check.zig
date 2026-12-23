@@ -149,7 +149,7 @@ pub const Subject = struct {
         s.l.deinit();
     }
 
-    pub const Kind = struct { size: u16 = 1200, eliciting: bool = true, in_flight: bool = true, acked: ?u62 = null, zero_rtt: bool = false, path: ?u1 = null, ecn: ?@import("types.zig").Ecn = null };
+    pub const Kind = struct { size: u16 = 1200, eliciting: bool = true, in_flight: bool = true, acked: ?u62 = null, zero_rtt: bool = false, mtu_probe: bool = false, path: ?u1 = null, ecn: ?@import("types.zig").Ecn = null };
 
     pub fn send(s: *Subject, space: recovery.Space, k: Kind) !u62 {
         const pn = try s.r.nextPacketNumber(space);
@@ -161,6 +161,7 @@ pub const Subject = struct {
             .ecn = k.ecn orelse s.r.ecnToSend(),
             .acked = k.acked,
             .zero_rtt = k.zero_rtt,
+            .mtu_probe = k.mtu_probe,
             .record = if (tracked) try s.l.add() else .{ .id = std.math.maxInt(u64) },
             .path = k.path,
         });
