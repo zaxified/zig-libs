@@ -332,6 +332,8 @@ test "stopSending: STOP_SENDING out, later data counted and dropped" {
     try s.onLost(p.record);
     try p.write(s, 100);
     try p.expectKinds(&.{ .max_data, .stop_sending });
+    // Reading on after giving up ends nothing early.
+    s.consume(sid(0), 0);
     try testing.expect(!s.kinds[0].list.items[0].flags.recv_done);
     try s.onAcked(p.record);
     try testing.expect(s.kinds[0].list.items[0].flags.recv_done);

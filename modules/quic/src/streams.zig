@@ -667,9 +667,10 @@ pub const Streams = struct {
         if (s.window.due(s.consumed, s.recv_high, s.peer_blocked)) s.max_data_owed = true;
     }
 
-    fn checkStreamWindow(s: *Streams, st: *Stream) void {
-        if (st.flags.recv_done or st.flags.peer_reset or st.flags.stopped) return;
-        if (st.recv.finalSize() != null or !st.window.due(st.recv.read_off, st.recv.high(), st.flags.peer_blocked)) return;
+    /// `high` is the stream's `recv.high()`.
+    fn checkStreamWindow(s: *Streams, st: *Stream, high: u64) void {
+        if (!st.window.due(st.recv.read_off, high, st.flags.peer_blocked)) return;
+        if (st.flags.recv_done or st.flags.peer_reset or st.flags.stopped or st.recv.finalSize() != null) return;
         st.flags.ctl_window = true;
         s.queueCtl(st);
     }
@@ -692,7 +693,7 @@ pub const Streams = struct {
                 s.recvDone(st);
                 s.maybeReap(st);
             }
-        } else s.checkStreamWindow(st);
+        } else s.checkStreamWindow(st, st.recv.high());
     }
 
     fn writeTarget(s: *Streams, id: StreamId) WriteError!*Stream {
@@ -819,7 +820,7 @@ pub const Streams = struct {
                 .stream => |st| blk: {
                     if (x.limit == st.window.limit) {
                         st.flags.peer_blocked = true;
-                        s.checkStreamWindow(st);
+                        s.checkStreamWindow(st, st.recv.high());
                     }
                     break :blk null;
                 },
@@ -886,8 +887,10 @@ pub const Streams = struct {
         };
         if (mark == .tiny_range) s.tiny_fragments +|= 1;
         s.recv_high += more;
-        s.checkWindow();
-        s.checkStreamWindow(st);
+        if (more != 0) {
+            s.checkWindow();
+            s.checkStreamWindow(st, end);
+        }
         if (st.recv.ready_end != ready or (!ended and st.recv.finalSize() == st.recv.ready_end))
             s.raise(st, .readable);
         return null;
