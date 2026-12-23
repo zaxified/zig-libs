@@ -123,3 +123,17 @@ test "schedules found by search byte-exact against libzstd" {
         }
     }
 }
+
+test "the raw sequence store moves through what a block consumes" {
+    const ldm = @import("ldm.zig");
+    var seqs = [_]ldm.RawSeq{ .{ .offset = 9, .lit_length = 2, .match_length = 5 }, .{ .offset = 9, .lit_length = 4, .match_length = 6 } };
+    var s: ldm.RawSeqStore = .{ .seq = &seqs, .size = 2 };
+    s.skipSequences(8, 4); // all of the first and one literal of the second
+    try std.testing.expectEqual(@as(usize, 1), s.pos);
+    try std.testing.expectEqual(ldm.RawSeq{ .offset = 9, .lit_length = 0, .match_length = 0 }, seqs[0]);
+    try std.testing.expectEqual(ldm.RawSeq{ .offset = 9, .lit_length = 3, .match_length = 6 }, seqs[1]);
+    var past: ldm.RawSeqStore = .{ .seq = &seqs, .size = 2, .pos = 1, .pos_in_sequence = 1 };
+    past.skipBytes(100); // beyond the last sequence
+    try std.testing.expectEqual(@as(usize, 2), past.pos);
+    try std.testing.expectEqual(@as(usize, 0), past.pos_in_sequence);
+}

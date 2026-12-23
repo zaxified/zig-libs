@@ -6,6 +6,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only; more byte-exactness cases against libzstd for the `fast` and `dfast` parsers over two window segments and an attached dictionary.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only; long-distance matching cases against libzstd (multithreaded jobs of several search chunks among them) and a unit test of the raw sequence store.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only; more byte-exactness cases against libzstd for the lazy-family parsers (hash chain, row, binary tree, dedicated dictionary search) over two window segments, attached dictionaries and saved repeat offsets.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`chunk_test.zig`, cases, goldens and recipe in `tools/`): chunk layouts and stream schedules that exercise the `fast` and `dfast` match finders' window, segment and repeat-offset handling, byte for byte with libzstd 1.5.7.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only (golden rows and corpus entries for the optimal parsers: LDM candidates over literal-only stretches and across block ends, btultra with offsets past 2^20, the 3-byte-hash candidate at a window edge, btultra2 one-literal pricing, an attached dictionary at btultra2).
