@@ -82,6 +82,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const rsa = @import("rsa");
+const jsontext = @import("jsontext");
 
 pub const header = @import("header.zig");
 pub const enc = @import("enc.zig");
@@ -104,7 +105,7 @@ pub const meta = .{
     .role = .codec, // pure wire codec + crypto dispatch, no I/O of its own
     .concurrency = .reentrant, // no shared/global state; every call is self-contained
     .model_after = "RFC 7516 (JWE) + RFC 7518 (JWA encryption algs) + RFC 3394 (AES Key Wrap); sibling of this repo's `jwt` (RFC 7515 JWS)",
-    .deps = .{ "rsa", "p256", "p384", "p521", "aescbc", "aeskw", "aes192", "aesgcm" }, // p256 / p384 / p521 supply the ECDH-ES NIST curves (p256 byte-exact to std.crypto.ecc.P256); X25519 stays on std; aescbc/aeskw supply the shared CBC + RFC 3394 key-wrap cores; aes192 the AES-192 block cipher; aesgcm all A128/A192/A256GCM (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
+    .deps = .{ "jsontext", "rsa", "p256", "p384", "p521", "aescbc", "aeskw", "aes192", "aesgcm" }, // p256 / p384 / p521 supply the ECDH-ES NIST curves (p256 byte-exact to std.crypto.ecc.P256); X25519 stays on std; aescbc/aeskw supply the shared CBC + RFC 3394 key-wrap cores; aes192 the AES-192 block cipher; aesgcm all A128/A192/A256GCM (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
 };
 
 /// Key management algorithm (`alg` header parameter, RFC 7518 §4 names).
@@ -968,6 +969,9 @@ fn decryptJsonBody(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    // The document is the sender's and no key has been used yet: bound its
+    // members before std.json hashes them.
+    jsontext.checkLimits(json, .{}) catch return error.MalformedToken;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return error.MalformedToken;
     const top = switch (root) {
         .object => |o| o,
@@ -980,6 +984,7 @@ fn decryptJsonBody(
         if (pb.len == 0) return error.MalformedToken;
         if (pb.len > header.max_header_b64_len) return error.HeaderTooLarge;
         const pj = try decodeSegmentAlloc(arena, pb);
+        jsontext.checkLimits(pj, .{}) catch return error.MalformedToken;
         const pv = std.json.parseFromSliceLeaky(std.json.Value, arena, pj, .{}) catch return error.MalformedToken;
         protected_obj = switch (pv) {
             .object => |o| o,
@@ -1509,6 +1514,28 @@ test "JSON serialization: flattened and general round-trip; tampering and a wron
     }
     try std.testing.expectError(error.MalformedToken, decryptJson(gpa, .{ .symmetric = &kek }, "[]", .{}));
     try std.testing.expectError(error.MalformedToken, decryptJson(gpa, .{ .symmetric = &kek }, "{\"iv\":\"AA\"}", .{}));
+}
+
+test "objects with more than 1000 members are refused before the parse" {
+    const gpa = std.testing.allocator;
+    var wide: std.ArrayList(u8) = .empty;
+    defer wide.deinit(gpa);
+    try wide.appendSlice(gpa, "{\"x0\":0");
+    for (1..jsontext.default_max_members + 1) |i| try wide.print(gpa, ",\"x{d}\":0", .{i});
+    try wide.append(gpa, '}');
+
+    const kek: [16]u8 = @splat(0x5a);
+    const doc = try encryptJson(gpa, .flattened, .A128KW, .A128GCM, .{ .symmetric = &kek }, "json form", seededForTest(), .{});
+    defer gpa.free(doc);
+    // A token that decrypts, with an unrelated wide member added.
+    const padded = try std.fmt.allocPrint(gpa, "{{\"extra\":{s},{s}", .{ wide.items, doc[1..] });
+    defer gpa.free(padded);
+    try std.testing.expectError(error.MalformedToken, decryptJson(gpa, .{ .symmetric = &kek }, padded, .{}));
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const hdr = try std.fmt.allocPrint(arena.allocator(), "{{\"alg\":\"A128KW\",\"enc\":\"A128GCM\",\"x\":{s}}}", .{wide.items});
+    try std.testing.expectError(error.InvalidJson, header.parse(arena.allocator(), hdr));
 }
 
 test "JSON serialization: a two-recipient general JWE decrypts for either recipient; shared header names must be unique; aad is bound" {

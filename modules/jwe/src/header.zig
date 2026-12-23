@@ -19,6 +19,7 @@
 //! and the Concat KDF live in `ecdhes.zig`.
 
 const std = @import("std");
+const jsontext = @import("jsontext");
 const b64 = std.base64.url_safe_no_pad;
 
 const root = @import("root.zig");
@@ -108,6 +109,9 @@ pub const ParsedEpk = struct {
 /// `decryptCompact` call). Malformed input never panics — everything maps to
 /// a `ParseError`.
 pub fn parse(arena: std.mem.Allocator, header_json: []const u8) ParseError!Parsed {
+    // std.json's object map cannot be seeded: bound the members before it
+    // hashes a sender's keys (`jsontext.checkLimits`).
+    jsontext.checkLimits(header_json, .{}) catch return error.InvalidJson;
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena, header_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
