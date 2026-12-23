@@ -72,7 +72,7 @@ An import and an export together: [example/main.zig](example/main.zig).
   `missing`.
 - **To cancel**, stop calling `next` and `close` the sheet, at any row. Inside a call only the source can stop: make its
   read fail. A cancelation of the `Io` task (`error.Canceled`) that meets a read arrives as `error.ReadFailed`, and
-  std delivers it once: check for it yourself before you call it a broken disk.
+  std tells it once: whoever canceled has to remember it, or the import looks like a broken disk.
 - **A day is a number with a format that shows one.** `ReadCell.number` always has the number. What a format cannot
   show as a day (0 and 60 of the 1900 system, a negative one, one past 9999) is `.float` with `misfit`; a day and
   a half under a duration format is `.float` too, without `misfit`: read `number`. **A time without a day** (0 up to 1 in
