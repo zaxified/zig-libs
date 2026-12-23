@@ -124,10 +124,20 @@ const Keep = struct {
         return .{ .arena = .init(gpa), .left = max, .limit = limit };
     }
 
+    fn take(k: *Keep, p: *Part, n: usize) error{LimitExceeded}!void {
+        if (n > k.left) return p.over(k.limit);
+        k.left -= n;
+    }
+
     fn dupe(k: *Keep, p: *Part, s: []const u8) Error![]const u8 {
-        if (s.len > k.left) return p.over(k.limit);
-        k.left -= s.len;
+        try k.take(p, s.len);
         return k.arena.allocator().dupe(u8, s);
+    }
+
+    /// `parts.resolve`: many sheets may name one long target.
+    fn resolve(k: *Keep, p: *Part, folder: []const u8, target: []const u8) Error![]const u8 {
+        try k.take(p, folder.len +| target.len);
+        return parts.resolve(k.arena.allocator(), folder, target);
     }
 };
 
@@ -282,6 +292,9 @@ const Relationship = struct {
 
 const Relationships = std.StringHashMapUnmanaged(Relationship);
 
+/// What an entry of it costs besides its texts, about.
+const relationship_cost = 64;
+
 /// The relationships an open part lists, their texts in `keep`.
 fn readRelationships(p: *Part, keep: *Keep) Error!Relationships {
     var list: Relationships = .empty;
@@ -292,6 +305,7 @@ fn readRelationships(p: *Part, keep: *Keep) Error!Relationships {
         const target = e.attr("", "Target") orelse continue;
         const kind = e.attr("", "Type") orelse continue;
         const mode = e.attr("", "TargetMode") orelse "";
+        try keep.take(p, relationship_cost);
         const own_id = try keep.dupe(p, id);
         try list.put(keep.arena.allocator(), own_id, .{
             .kind = try keep.dupe(p, kind[if (std.mem.findScalarLast(u8, kind, '/')) |i| i + 1 else 0..]),
@@ -421,7 +435,7 @@ pub const Reader = struct {
             var it = list.valueIterator();
             while (it.next()) |rel| {
                 if (std.mem.eql(u8, rel.kind, "officeDocument") and !rel.external)
-                    break :part try parts.resolve(arena, "", rel.target);
+                    break :part try r.keep.resolve(p, "", rel.target);
             }
             return error.NotAWorkbook;
         };
@@ -436,8 +450,8 @@ pub const Reader = struct {
         var it = rels.valueIterator();
         while (it.next()) |rel| {
             if (rel.external) continue;
-            if (std.mem.eql(u8, rel.kind, "sharedStrings")) r.strings_part = try parts.resolve(arena, folder, rel.target);
-            if (std.mem.eql(u8, rel.kind, "styles")) r.styles_part = try parts.resolve(arena, folder, rel.target);
+            if (std.mem.eql(u8, rel.kind, "sharedStrings")) r.strings_part = try r.keep.resolve(p, folder, rel.target);
+            if (std.mem.eql(u8, rel.kind, "styles")) r.styles_part = try r.keep.resolve(p, folder, rel.target);
         }
 
         try r.open(p, book_part, diag);
@@ -477,7 +491,7 @@ pub const Reader = struct {
                 for (kinds) |k| {
                     if (std.mem.eql(u8, rel.kind, k[0])) info.kind = k[1];
                 }
-                if (!rel.external) info.part = try parts.resolve(r.keep.arena.allocator(), folder, rel.target);
+                if (!rel.external) info.part = try r.keep.resolve(p, folder, rel.target);
             } else if (std.mem.eql(u8, a.local, "name")) {
                 info.name = try r.keep.dupe(p, a.value);
             } else if (std.mem.eql(u8, a.local, "state")) {
@@ -518,13 +532,17 @@ pub const Reader = struct {
                 continue;
             }
             // An empty one counts too: the cells go by the number.
-            if (s.ends.items.len >= r.options.max_strings) return p.over(.max_strings);
+            const n = s.ends.items.len;
+            if (n >= r.options.max_strings) return p.over(.max_strings);
+            // Where each one ends costs memory too.
+            const ends = (n + 1) *| @sizeOf(usize);
+            if (ends > r.options.max_string_bytes) return p.over(.max_string_bytes);
             var sink: StringSink = .{
                 .gpa = r.gpa,
                 .out = s,
                 .from = s.bytes.items.len,
                 .max_text = r.options.max_text,
-                .max_bytes = r.options.max_string_bytes,
+                .max_bytes = r.options.max_string_bytes - ends,
             };
             try readString(p, &sink);
             try s.ends.append(r.gpa, s.bytes.items.len);
@@ -537,7 +555,9 @@ pub const Reader = struct {
         const max = @min(r.options.max_styles, 65_536);
         const Xf = struct { format: u32, font: u32, quote: bool, wrap: bool = false, indent: u8 = 0 };
         const Font = struct { bold: bool = false, strike: bool = false };
-        var codes: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        // What a code shows is found once: many formats may use one long code.
+        const Code = struct { text: []const u8, shows: Shows };
+        var codes: std.AutoHashMapUnmanaged(u32, Code) = .empty;
         var fonts: std.ArrayList(Font) = .empty;
         var xfs: std.ArrayList(Xf) = .empty;
         _ = try p.root();
@@ -548,7 +568,7 @@ pub const Reader = struct {
                     const id = parts.parseUnsigned(u32, e.attr("", "numFmtId") orelse continue) orelse continue;
                     const code = e.attr("", "formatCode") orelse continue;
                     if (codes.count() >= max) return p.over(.max_styles);
-                    try codes.put(arena, id, try r.style_keep.dupe(p, code));
+                    try codes.put(arena, id, .{ .text = try r.style_keep.dupe(p, code), .shows = numfmt.classify(code) });
                 }
             } else if (p.is(group.name, "fonts")) {
                 while (try p.child()) |e| {
@@ -603,9 +623,9 @@ pub const Reader = struct {
             };
             // A code of the file's own wins over a format known by number.
             if (codes.get(xf.format)) |code| {
-                if (std.ascii.eqlIgnoreCase(code, "General")) continue;
-                f.style.format = .{ .code = code };
-                f.shows = numfmt.classify(code);
+                if (std.ascii.eqlIgnoreCase(code.text, "General")) continue;
+                f.style.format = .{ .code = code.text };
+                f.shows = code.shows;
             } else if (xf.format != 0 and xf.format < styles.first_custom_format) {
                 f.style.format = .{ .builtin = @intCast(xf.format) };
                 f.shows = numfmt.classifyBuiltin(xf.format);

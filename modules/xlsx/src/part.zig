@@ -111,11 +111,12 @@ pub const Options = struct {
     /// The same for a part that is kept in memory, such as the shared strings.
     max_held_ratio: u32 = 250,
     max_sheets: u32 = 10_000,
-    /// The names of sheets, number formats and relationships together.
+    /// The names of sheets and parts, number formats and relationships together,
+    /// 64 bytes more for each relationship.
     max_workbook_bytes: usize = 16 << 20,
     /// Cell formats, fonts and number formats, each; at most 65 536.
     max_styles: u32 = 65_536,
-    /// Shared strings, and their bytes together.
+    /// Shared strings, and their bytes together, 8 more for each.
     max_strings: usize = 1 << 25,
     max_string_bytes: usize = 512 << 20,
     /// A row's number.
@@ -128,7 +129,8 @@ pub const Options = struct {
     max_row_bytes: usize = 64 << 20,
     max_merged: usize = 1 << 20,
     max_links: usize = 1 << 17,
-    max_link_bytes: usize = 16 << 20,
+    /// The addresses of a sheet's links together, 64 bytes more for each.
+    max_link_bytes: usize = 64 << 20,
 };
 
 /// Parts no larger than this are never refused for their ratio.

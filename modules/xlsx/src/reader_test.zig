@@ -478,7 +478,7 @@ test "limits" {
         .max_sheets = 1,
         .max_styles = 3,
         .max_strings = 2,
-        .max_string_bytes = 80,
+        .max_string_bytes = 96,
         .max_rows = 9,
         .max_columns = 4,
         .max_text = 40,
@@ -498,6 +498,14 @@ test "limits" {
     try expectLimit(.max_sheets, &files, .{ .max_sheets = 0 });
     try expectLimit(.max_workbook_bytes, &files, .{ .max_workbook_bytes = 20 });
     try expectLimit(.max_part_bytes, &files, .{ .max_part_bytes = 200 });
+    // Empty ones cost memory too.
+    try expectLimit(.max_string_bytes, &.{ package_rels, workbook_rels, workbook, sheet(""), strings("<si/><si/><si/>") }, .{ .max_string_bytes = 23 });
+    // Each sheet keeps the name of its part, and may share a long one.
+    const sheets: [50]["<sheet name=\"S\" r:id=\"rId1\"/>".len]u8 = @splat("<sheet name=\"S\" r:id=\"rId1\"/>".*);
+    const many: [3]File = .{ package_rels, workbook_rels, .{ "xl/workbook.xml", "<workbook xmlns:r=\"" ++ r_ns ++ "\"><sheets>" ++ @as([]const u8, @ptrCast(&sheets)) ++ "</sheets></workbook>" } };
+    try expectLimit(.max_workbook_bytes, &many, .{ .max_workbook_bytes = 1000 });
+    // Many relationships that say nothing.
+    try expectLimit(.max_workbook_bytes, &.{ .{ "_rels/.rels", "<Relationships><Relationship Id=\"\" Type=\"\" Target=\"\"/><Relationship Id=\"\" Type=\"\" Target=\"\"/></Relationships>" }, sheet("") }, .{ .max_workbook_bytes = 127 });
     // Many cells in one place are too many as well.
     try expectLimit(.max_columns, &.{ package_rels, workbook_rels, workbook, sheet("<row><c r=\"A1\"/><c r=\"A1\"/><c r=\"A1\"/></row>") }, .{ .max_columns = 2 });
     // The largest there are, and one more.

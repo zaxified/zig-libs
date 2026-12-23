@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — BEHAVIOURAL: `cellName` and `columnName` panic on a cell outside the sheet, in every build mode; in
+  the optimized ones they had no defined result there.
 - **2026-12-23** — ADDITIVE: a reader (`Reader`, `SheetReader`): the sheets of a workbook with their visibility, rows
   one after another with typed cells, number formats, formulas and dates in both systems, merged cells, links and the
   filter; Transitional and Strict files; limits and diagnostics for files from strangers. `Reader` and all types it

@@ -306,15 +306,17 @@ pub fn classifyNumber(s: []const u8) error{InvalidNumber}!Number {
 /// Bytes `cellName` needs at most ("XFD1048576").
 pub const cell_name_len = 10;
 
-/// "A1" for row 0, column 0. `row < max_rows`, `col < max_columns`.
+/// "A1" for row 0, column 0. Panics unless `row < max_rows` and `col < max_columns`.
 pub fn cellName(buf: *[cell_name_len]u8, row: u32, col: u32) []const u8 {
+    if (row >= max_rows) @panic("xlsx.cellName: no such row");
     var letters: [3]u8 = undefined;
     const col_name = columnName(&letters, col);
     return std.mem.print(buf, "{s}{d}", .{ col_name, row + 1 }) catch unreachable;
 }
 
-/// "A" for column 0, "XFD" for the last one.
+/// "A" for column 0, "XFD" for the last one. Panics unless `col < max_columns`.
 pub fn columnName(buf: *[3]u8, col: u32) []const u8 {
+    if (col >= max_columns) @panic("xlsx.columnName: no such column");
     var n = col + 1;
     var i: usize = buf.len;
     while (n != 0) {
