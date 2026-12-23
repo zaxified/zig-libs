@@ -14,6 +14,8 @@
 //!     applies the whole file.
 //!   - `CREATE INDEX CONCURRENTLY` under the held lock; two statements in a
 //!     file outside a transaction are refused.
+//!   - A file that ends its transaction, also one that begins another, and one
+//!     whose index an earlier build left invalid are not recorded.
 //!   - A role without rights reads the state and is not let in.
 //!   - A program older than the database; a database without a history and its
 //!     baseline; two components in one database, each with its own lock.
@@ -662,6 +664,27 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         const ends = four("CREATE TABLE p (id int); COMMIT; CREATE TABLE q (id int)");
         expectErr(error.TransactionEnded, pgmigrate.apply(c, &ends, .{}, &fault), "a file with COMMIT");
         check(fault.version == 4, "a file with COMMIT: version {d}", .{fault.version});
+        // The server says "in a transaction" again; it is not the module's.
+        const again = four("CREATE TABLE IF NOT EXISTS p (id int); COMMIT; BEGIN; CREATE TABLE q2 (id int)");
+        expectErr(error.TransactionEnded, pgmigrate.apply(c, &again, .{}, &fault), "a file with COMMIT and BEGIN");
+        check((try pgmigrate.inspect(c, &again, .{})).applied == 3, "a file with COMMIT and BEGIN was recorded", .{});
+    }
+
+    step("an index left invalid");
+    {
+        const c = try x.fresh("invalid");
+        defer c.close();
+        _ = try pgmigrate.apply(c, &files, .{}, &fault);
+        try exec(c, "CREATE TABLE twice (i int)");
+        try exec(c, "INSERT INTO twice VALUES (1), (1)");
+        expectErr(error.ServerError, exec(c, "CREATE UNIQUE INDEX CONCURRENTLY twice_i ON twice (i)"), "a unique index over equal rows");
+        check(try count(c, "SELECT count(*) FROM pg_index WHERE indexrelid = 'twice_i'::regclass AND NOT indisvalid") == 1, "the server left no invalid index", .{});
+        const index = four("-- pgmigrate: no-transaction\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS twice_i ON twice (i)");
+        expectErr(error.InvalidIndex, pgmigrate.apply(c, &index, .{}, &fault), "an invalid index");
+        check((try pgmigrate.inspect(c, &index, .{})).applied == 3, "an invalid index was recorded", .{});
+        try exec(c, "DROP INDEX twice_i");
+        try exec(c, "DELETE FROM twice WHERE ctid = (SELECT min(ctid) FROM twice)");
+        check(try pgmigrate.apply(c, &index, .{}, &fault) == 1, "after the index was dropped", .{});
     }
 
     step("rights");
