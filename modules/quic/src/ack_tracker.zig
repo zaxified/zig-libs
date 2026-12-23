@@ -51,7 +51,8 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
         /// When the largest number arrived.
         largest_time: Instant = 0,
         largest_eliciting: ?u62 = null,
-        /// The last packet that was not the newest: reported even if many ranges lie above it.
+        /// The lowest packet that was not the newest and that no frame that left has reported:
+        /// reported even if many ranges lie above it, and `known` stays below it.
         straggler: ?u62 = null,
         ect0: u62 = 0,
         ect1: u62 = 0,
@@ -139,7 +140,11 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
         pub fn received(t: *Self, now: Instant, pn: u62, ack_eliciting: bool, ecn: types.Ecn) Reception {
             const verdict = t.check(pn);
             if (verdict != .new) return verdict;
-            if (t.largest == null or pn > t.largest.?) t.largest_time = now else t.straggler = pn;
+            if (t.largest == null or pn > t.largest.?) {
+                t.largest_time = now;
+            } else if (t.straggler == null or t.straggler.? < t.bottom() or pn < t.straggler.?) {
+                t.straggler = pn;
+            }
             t.mark(pn);
             switch (ecn) {
                 .not_ect => {},
@@ -238,6 +243,10 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
         pub fn onAckAcked(t: *Self, low: u32) void {
             if (t.largest == null) return;
             t.known = @max(t.wholeNumber(low), t.known orelse 0);
+            // That ACK may be older than a straggler that has no report yet.
+            if (t.straggler) |pn| if (pn >= t.bottom() and pn <= t.known.?) {
+                t.known = if (pn == 0) null else pn - 1;
+            };
         }
     };
 }

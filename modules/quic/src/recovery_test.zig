@@ -1288,3 +1288,41 @@ test "an ACK is owed until a packet has carried it" {
     _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40, .acked = v.largest });
     try testing.expect(s.r.ackPending(.application));
 }
+
+test "stragglers are reported even after an older ACK of ours arrived" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    for (0..101) |i| {
+        // 55 is lost for good: it keeps the two apart.
+        if (i != 50 and i != 55 and i != 60) _ = s.r.packetReceived(s.now, .application, @intCast(i), true, .not_ect);
+    }
+    var buf: [200]u8 = undefined;
+    const first = s.r.writeAck(s.now, .application, &buf).?;
+    _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40, .acked = first.largest });
+    _ = s.r.packetReceived(s.now, .application, 50, true, .not_ect);
+    _ = s.r.packetReceived(s.now, .application, 60, true, .not_ect);
+    s.r.received.onAckAcked(@intCast(first.largest));
+    const w = s.r.writeAck(s.now, .application, &buf).?;
+    const parsed = try frame.parse(buf[0..w.len]);
+    var seen: [2]bool = @splat(false);
+    var it = parsed.frame.ack.ranges();
+    while (it.next()) |r| for ([_]u62{ 50, 60 }, &seen) |pn, *hit| {
+        if (r.smallest <= pn and pn <= r.largest) hit.* = true;
+    };
+    try testing.expectEqual([2]bool{ true, true }, seen);
+}
+
+test "ECN: test packets with nothing but an ACK do not keep a dead path marked unknown" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .new_reno });
+    defer s.deinit();
+    s.r.spaces[2].skips = null;
+    s.r.handshakeConfirmed(s.now);
+    _ = try s.send(.application, .{});
+    for (0..9) |_| _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40 });
+    try testing.expectEqual(.unknown, s.r.path().ecn.state);
+    try s.sendMany(.application, 4);
+    s.now += 50 * ms;
+    _ = try s.ackOne(.application, 10, 13);
+    try testing.expectEqual(@as(usize, 1), s.l.count(.lost));
+    try testing.expectEqual(.failed, s.r.path().ecn.state);
+}

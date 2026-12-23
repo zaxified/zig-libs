@@ -218,11 +218,16 @@ ahead, the number that is left out, one of another space) and changes nothing.
 - After persistent congestion the minimum RTT starts again with the latest sample (§5.2 permits it).
 - The ACK schedule ends with `packetSent` of the packet that carries the frame, not with `writeAck`; what arrived in
   between stays owed.
+- A packet that arrives late is reported: the lowest such one that no frame has carried keeps its place in the frame,
+  also after an older ACK of ours was acknowledged. With more than 32 ranges arriving between two frames the others in
+  the middle can be left out; the peer then retransmits them.
 - A discarded space stays discarded: a late packet is `.discarded`, a late ACK is ignored, sending is an error.
 - A Retry starts window and round trip afresh and voids everything sent; packet numbers go on.
 - There is no "send one packet at once after a loss" (§7.3.2 permits it, nothing needs it here).
 - CUBIC takes the window as base of a reduction, not the octets in flight: a window that is not in full use does
   not grow here, so the two stay close.
+- ECN validation fails when every test packet that has a table entry is lost; packets with nothing but an ACK and MTU
+  probes count among the ten, but not in that test.
 - **ECN counts include packets with nothing but an ACK.** Every packet marked ECT(0) is counted when it is sent,
   although such a packet has no entry; the peer counts them too, so its ECT(0) + CE must not exceed that number. A CE
   on such a packet has no send time here; the reduction comes with the next ACK of a packet that has one.

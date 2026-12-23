@@ -64,6 +64,8 @@ pub const Rtt = struct {
 pub const EcnState = struct {
     state: State = .testing,
     sent: u32 = 0,
+    /// Those of them that have a table entry, so that their loss can be seen.
+    judged: u32 = 0,
     lost: u32 = 0,
     first_sent: Instant = 0,
 
@@ -87,17 +89,27 @@ pub const EcnState = struct {
         };
     }
 
-    pub fn onSent(e: *EcnState, now: Instant, probe_timeout: u64) void {
+    /// A packet left marked. `judged`: it is in the table and will be acknowledged or lost (not one
+    /// with nothing but an ACK, nor an MTU probe, whose loss has another cause).
+    pub fn onSent(e: *EcnState, now: Instant, probe_timeout: u64, judged: bool) void {
         if (e.state != .testing) return;
         if (e.sent == 0) e.first_sent = now;
         e.sent += 1;
-        if (e.sent >= test_packets or now -| e.first_sent > probe_timeout *| 3) e.state = .unknown;
+        e.judged += @intFromBool(judged);
+        if (e.sent >= test_packets or now -| e.first_sent > probe_timeout *| 3) {
+            e.state = .unknown;
+            e.judge();
+        }
     }
 
     /// A marked packet was lost. If none of the test packets gets through, the marks are to blame.
     pub fn onLost(e: *EcnState) void {
         e.lost +|= 1;
-        if (e.state == .unknown and e.lost >= e.sent) e.state = .failed;
+        e.judge();
+    }
+
+    fn judge(e: *EcnState) void {
+        if (e.state == .unknown and e.judged > 0 and e.lost >= e.judged) e.state = .failed;
     }
 };
 

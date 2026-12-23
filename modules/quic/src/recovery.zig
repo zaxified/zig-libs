@@ -304,7 +304,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             const where = &r.paths[index];
             if (p.ecn == .ect0) {
                 s.ect0_sent += 1;
-                if (!p.mtu_probe) where.ecn.onSent(now, where.rtt.probeTimeout());
+                where.ecn.onSent(now, where.rtt.probeTimeout(), tracked and !p.mtu_probe);
             }
             if (!tracked) return;
             where.last_sent = now;

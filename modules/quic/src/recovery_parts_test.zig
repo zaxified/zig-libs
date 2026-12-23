@@ -430,10 +430,10 @@ test "RTT: the peer's delay is taken off down to the minimum and not below" {
 
 test "ECN: while the test packets are leaving, losses do not decide" {
     var e: recovery_path.EcnState = .{};
-    for (0..3) |_| e.onSent(0, 100 * ms);
+    for (0..3) |_| e.onSent(0, 100 * ms, true);
     for (0..3) |_| e.onLost();
     try testing.expectEqual(.testing, e.state);
-    for (0..7) |_| e.onSent(0, 100 * ms);
+    for (0..7) |_| e.onSent(0, 100 * ms, true);
     try testing.expectEqual(.unknown, e.state);
     for (0..6) |_| e.onLost();
     try testing.expectEqual(.unknown, e.state);
