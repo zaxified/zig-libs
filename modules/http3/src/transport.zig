@@ -3,7 +3,7 @@
 //! The contract between HTTP/3 and "a QUIC connection". What runs HTTP/3 is generic over a type `T`
 //! that `assertTransport` accepts; whose code moves the octets, where and when is none of its
 //! business. A transport declares `pub const caps: Caps` and these functions, with exactly these types
-//! (`self` is `*T` or `*const T`):
+//! (`self` is `*T` or `*const T`; functions, not constants that point to one):
 //!
 //! ```
 //! event(*T) ?Event
@@ -31,16 +31,19 @@
 //! **Events.**
 //! - `stream_opened` comes before any other event of the stream. Take the streams with `acceptStream`
 //!   until null: ids of one direction come in increasing order without gaps. On `OutOfMemory` the
-//!   stream stays and no event repeats it.
+//!   stream stays, no `stream_opened` repeats it, and its own events come all the same: ignore those
+//!   of a stream not yet accepted, call `acceptStream` again in every turn, and look at what the
+//!   stream has when it is there.
 //! - `readable` is an edge: octets or the FIN arrived since. One event may stand for many arrivals,
 //!   and there may be nothing left to read. It does not come again for octets left unread.
 //! - `writable` follows a short `write`, `streams_available` an `error.StreamLimit`. Both may be
-//!   spurious.
+//!   spurious. Another try before them is no mistake, only of little use.
 //! - `stream_reset` ends reading; octets not yet consumed are gone.
 //! - `stop_sending`: the peer wants no more. The transport has already reset the sending side.
 //! - The sending side of a finished stream ends with exactly one of `stream_done`, `stop_sending` or
 //!   our own `reset`. `stream_done` says the peer's transport has everything, not that the peer's
-//!   application read it.
+//!   application read it: a `close` after it takes nothing from the peer. Nothing says so of a stream
+//!   that never ends or of a reset.
 //! - Events of different streams come in any order. A call may notice a reset, a stop or a close
 //!   before its event was taken.
 //! - `early_data_rejected`: every stream so far is gone and stream ids count from the start again.
@@ -54,19 +57,25 @@
 //! `closed.local`.
 //!
 //! **Each function**, and what it does on a stream that is gone or was never there:
-//! - `openStream`: `Closed` after a close. The peer learns of the stream with the first octet, the FIN
-//!   or a reset, not before.
+//! - `openStream`: `Closed` after a close. `StreamLimit` also until the peer's limits are known, which
+//!   without early data is when the handshake completes: a session opens its first streams when it
+//!   can, not once at the start. The peer learns of the stream with the first octet, the FIN, a reset
+//!   or a `stopSending`, not before.
 //! - `peek`: `UnknownStream`. Contiguous octets, any number from 1 up when there are some; `fin` only
-//!   with the last of them. They are valid until the next call, and may be an argument of that call.
+//!   with the last of them. They are valid until the next call, and may be an argument of that call
+//!   if it is `write`; never of `writeBorrowed`, which would keep them.
 //!   After a reset `Reset` or `UnknownStream`; after the FIN was consumed empty with `fin`, or
 //!   `UnknownStream`.
 //! - `consume`: ignored. At most what the last `peek` of this stream gave, and with no `event` or
 //!   arrival in between: a FIN that came meanwhile could be consumed unseen. The FIN is consumed too,
 //!   if need be with 0 octets: until then the stream lives and holds a place under the peer's limit.
+//!   0 octets only after a `peek` that showed `fin`.
 //! - `write`: `UnknownStream`. Copies and says how much, 0 to all of it; a short write is followed by
 //!   `writable`. `OutOfMemory`: nothing was taken and no event follows.
-//! - `writeBorrowed`: the same, but the octets stay with the caller unchanged until `Release` is
-//!   called, once for what was taken, at the latest when the transport is destroyed.
+//! - `writeBorrowed`: for octets that exist anyway (a cache, a mapped file). It takes all of them,
+//!   whether the peer reads or not: no back-pressure, no `writable`. The caller bounds what it has
+//!   lent. The octets stay with it, unchanged, until `Release` is called, once for each call that
+//!   took any, at the latest when the transport is destroyed. Errors as `write`.
 //! - `finish`: `UnknownStream`. Never short. A second one does nothing; after `reset` it is `Finished`.
 //! - `reset`, `stopSending`: ignored. That direction is over for the caller at once. A `stream_done` or
 //!   `stop_sending` that was on its way may still come after `reset`; no `readable` or `stream_reset`
@@ -98,11 +107,16 @@ pub const Caps = struct {
     /// that the transport already took.
     priorities: bool,
     /// Unread octets of one stream do not hold up the others, up to the transport's window for the
-    /// whole connection. False: a stream nobody reads stops reading for all of them, events included.
-    /// Then a session never leaves octets of one stream here while it waits for something that has to
-    /// come through this same connection (a control stream, another stream): it takes them into
-    /// bounded memory of its own and, over the bound, calls `stopSending`. A reader that is only slow
-    /// is not such a case: its octets stay here, everything waits for it, nothing is aborted.
+    /// whole connection, which a session cannot see. False: a stream nobody reads stops reading for
+    /// all of them, events included, a cancel of that very stream and a close too.
+    ///
+    /// The cap makes a standstill rarer, not impossible. Whatever it says:
+    /// - While a session waits for something that comes through this connection (a control stream,
+    ///   another stream, and also `writable`), it leaves no octets here: it takes them into bounded
+    ///   memory of its own and, over the bound, gives the stream up (`stopSending`).
+    /// - A reader that is only slow may leave its octets here, everything waits for it. But slow and
+    ///   stuck look the same, and nothing reports it: the session bounds, by a clock of its own, how
+    ///   long octets stay unread without any being taken, and then calls `stopSending`.
     per_stream_backpressure: bool,
     /// Error codes of 62 bits pass both ways. False: 32 bits. The transport maps what the session
     /// gives it with `fitCode`; a received code that did not fit may read as any other, so a session

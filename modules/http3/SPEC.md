@@ -62,6 +62,9 @@ runs over both.
   a good answer. Our engine has everything that came before the close. An adapter over a socket takes what the
   socket still gives before it reports the close; whether a kernel gives it, only the kernel can say, and the model
   loses it by chance.
+- **The server name and the peer's certificate are not in it.** The server takes them from the engine when it accepts
+  the connection: over a kernel's socket they come from the TLS side in user space, which the connection knows nothing
+  of.
 
 ### Which differences of a kernel's connection show here
 
@@ -77,39 +80,44 @@ runs over both.
 
 ## What a session must not assume
 
-1. **That octets it does not read hold up only their stream.** Without `per_stream_backpressure` one full stream stops
-   every event but `writable`, the close included. Before waiting for anything that comes through this connection (an
-   encoder stream, a control stream, another request) take what blocks it into memory of your own; over a bound,
-   `stopSending`. A handler that is only slow is no such case: leave its octets, let the connection wait, abort nothing.
-2. **That the cap makes this free.** Over `quic` unread octets count against the window of the whole connection. A
-   peer that says when it is blocked can use the rest of it; one that does not may stop once more than 7/8 of the
-   window is unread. So here too: leave no octets unread while waiting for something of the same connection.
-3. **That a write takes a whole frame.** It may take 1 octet of a frame header, or none. Keep the position, go on at
-   `writable`, and do not try before. After `OutOfMemory` no `writable` comes.
-4. **That a frame arrives whole**, or that `peek` shows all there is. Read until it is empty without `fin`: `readable`
+1. **That unread octets hold up only their stream.** Without `per_stream_backpressure` one full stream stops every
+   event but `writable`, the peer's cancel and the close included; with it, all streams together still share one window
+   that nobody shows. So whatever the cap says: before waiting for anything of this connection (an encoder or control
+   stream, another request, **room to write**) take what came into memory of your own; over a bound, `stopSending`.
+2. **That a reader is only slow.** Slow and stuck look alike, and nothing reports it. A slow one may leave its octets, the
+   connection waits. The session's own clock bounds how long none is taken, then `stopSending`.
+3. **That the window comes back by itself.** Over `quic` a peer that says when it is blocked gets the rest of it; one that
+   never does may stop once more than 7/8 of the connection's window is unread.
+4. **That streams can be opened at the start.** Without early data `openStream` is `StreamLimit` until the handshake
+   completes: open the control and encoder streams when it works, again after `streams_available`.
+5. **That a write takes a whole frame.** It may take 1 octet of a frame header, or none. Keep the position, go on at
+   `writable`. After `OutOfMemory` no `writable` comes.
+6. **That lending is paced.** `writeBorrowed` takes everything, read or not. Bound what is out.
+7. **That a frame arrives whole**, or that `peek` shows all there is. Read until it is empty without `fin`: `readable`
    does not come again for the rest.
-5. **That the FIN comes with the last octets.** It may come alone, and has to be consumed with 0 octets, or the
-   stream keeps its place for ever. After it was consumed do not peek: the answer differs.
-6. **That peeked octets outlive the next call**, or may be consumed after an `event`.
-7. **Any order between streams**: data of a request before the control stream's SETTINGS, the second request before the
-   first. Only `stream_opened` comes before the stream's own events.
-8. **That an event comes before its effect.** `write` may say `Stopped`, `peek` `Reset`, `openStream` `Closed` first.
-   Take it as "stop, the event follows".
-9. **That `stream_reset` ends the stream.** It ends reading; our direction stays open until we finish or reset it.
-   `stop_sending` in turn has already reset ours.
-10. **That `stream_done` means read.** It means the peer's transport has it. It is also the only sign that a `close`
-    will not throw an answer away: wait for it before closing.
-11. **Anything about a stream it reset**: `stream_done` or `stop_sending` for it may still come. An id it no longer
+8. **That the FIN comes with the last octets.** It may come alone, and has to be consumed with 0 octets, or the stream
+   keeps its place for ever. Consume 0 octets only when `peek` showed `fin`, and do not peek after it.
+9. **That peeked octets outlive the next call**, may be consumed after an `event`, or be lent on.
+10. **Any order between streams**: data of a request before the control stream's SETTINGS, the second request before the
+    first. Only `stream_opened` comes before the stream's own events.
+11. **That an event comes before its effect.** `write` may say `Stopped`, `peek` `Reset`, `openStream` `Closed` first.
+    Take it as "stop, the event follows".
+12. **That `stream_reset` ends the stream.** It ends reading; our direction stays open until we finish or reset it.
+    `stop_sending` in turn has already reset ours.
+13. **That `stream_done` means read.** It means the peer's transport has it. It is also the only sign that a `close` will
+    not throw an answer away. GOAWAY on the control stream and a reset with H3_REQUEST_REJECTED have no such sign:
+    between them and `close` wait by a timer of your own.
+14. **Anything about a stream it reset**: `stream_done` or `stop_sending` for it may still come. An id it no longer
     knows is no error there.
-12. **That priorities do anything.** Order your own writes, and write little ahead: what was taken stays in line.
-13. **A cause in a close, or a code in a reset.** `Closed.unknown` is no orderly end: requests without an answer may
+15. **That priorities do anything.** Order your own writes, and write little ahead: what was taken stays in line.
+16. **A cause in a close, or a code in a reset.** `Closed.unknown` is no orderly end: requests without an answer may
     or may not have been carried out. A code may be 0x100 in place of another.
-14. **That a close finds everything read.** At `closed` read each open stream once more: with `fin` the message is
-    whole, without it never will be. Over a socket even a message that had arrived may be lost.
-15. **That the peer sees a stream when it is opened.** It sees the first octet, the FIN or a reset.
-16. **That an early request stays early.** Ask `earlyData` when the head is taken; it turns false for good when the
+17. **That a close finds everything read.** At `closed` peek and consume each open stream until `fin` or empty: with `fin`
+    the message is whole, without it never will be. Over a socket even a message that had arrived may be lost.
+18. **That the peer sees a stream when it is opened.** It sees the first octet, the FIN, a reset or a `stopSending`.
+19. **That an early request stays early.** Ask `earlyData` when the head is taken; it turns false for good when the
     handshake completes. After `early_data_rejected` all streams are gone, the control stream too, and ids count from 0.
-17. **That `event` returned null for good.** Call it again after every other call, before waiting.
+20. **That `event` returned null for good.** Call it again after every other call, before waiting.
 
 ## Verification
 
@@ -125,9 +133,12 @@ runs over both.
 - `socket_model_test`: one test for each row above that shows, and for each rule a session leans on (what is owed once,
   what a call after a close or on half a stream does), over both transports; what only the model does, over it alone.
 - `toy` and `toy_test`: a small session over both, `inline for (.{ StreamsTransport, SocketModel })`: the same plan
-  ends the same. A session that ignores rule 1 stands still over the model (the test asks for that) and not over
-  `Streams`; a slow reader of a body larger than every buffer gets all of it; closes at any moment; early data;
-  allocation failure at every step.
+  ends the same, outcome and stop code of every request. Both sides ask and answer; echoes keep both directions of a
+  stream busy; cancels while the request or the answer is on its way. A session that ignores rule 1 or 2 stands still
+  (the tests ask for that): with one waiting stream or a stuck reader over the model, with several waiting over both,
+  with echoes at both ends for want of room to write. A slow reader of a body larger than every buffer gets all of it.
+  Closes at any moment: what was `stream_done` is read whole. Early data; limits known late; allocation failure at
+  every step.
 - `fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-toy`): random plans over both.
 
 **How the next part uses them:** a test function that takes the transport type `T`, makes a `T.Pair`, gives each side
