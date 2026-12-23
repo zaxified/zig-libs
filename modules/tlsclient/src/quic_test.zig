@@ -2652,7 +2652,7 @@ const fuzz_key: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = clie
 /// Records the scenarios once; what they point to stays for the process.
 fn ensureScenarios() !void {
     if (scenarios_ready) return;
-    const w: *World = try .create(std.heap.smp_allocator);
+    const w: *World = try .create(std.heap.smp_allocator); // global-alloc-ok: process-lifetime fuzz fixture, recorded once; outlives the per-test testing.allocator
     fuzz_cache = .init(&fuzz_storage, null);
     for (std.enums.values(Kind)) |k| {
         const sc = &scenarios[@backingInt(k)];
