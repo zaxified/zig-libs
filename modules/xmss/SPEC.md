@@ -313,8 +313,7 @@ are comptime (tree height, suite shape).
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.bds` restored from damaged storage** — `bds.stackoffset` and the stack levels are used as indices unchecked. README restores with `.bds = .{}`, which has nothing to damage.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): two bare `sign` calls racing** — use the same leaf and can corrupt the traversal state (documented under *Threat notes*; `SigningKey` locks).
+Nothing open.
 
 ## Roadmap
 
