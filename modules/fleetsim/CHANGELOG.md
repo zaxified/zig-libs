@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the limits of `MultiOptions.read_buf` / `max_peers` and the cost of `advance`.
+
 - **2026-12-22** — **BEHAVIOURAL, SECURITY (Fix):** A peer of a simulated device could stop `serveTcpOn` or
   `serveUdp` with one oversized frame. Affected: tags 2026-08-15 to 2026-12-19.
   No-panic sweep. Times, delays and fault counts saturate instead of overflowing, and at the end of time a

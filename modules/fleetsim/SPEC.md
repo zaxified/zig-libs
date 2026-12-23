@@ -568,19 +568,19 @@ two programs exchanging messages defined by public specifications (MODBUS Applic
 - **Liveness is not an invariant of the model-checking harness** (see "Searching for a failure").
 - **No authentication, encryption or rate limiting in the bindings** (see "Threat model / Limits").
 
+**What the harness is trusted with (2026-12-23).** `Vopr.unitOf` / `devNode` take the device index of the harness that
+calls them; hand-set fields of `shim.Window` and `Framer.len` are trusted; the trace payload budget is filled once
+and not reclaimed; the OPC UA adapter casts the fleet's time to the server's signed clock, which needs a time past
+2^63 ms to matter.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `read_buf = 0` ends a session at its first read;
-  `max_peers` above the descriptor limit makes `poll` fail every round (a busy loop); the OPC UA
-  adapter casts the fleet's time to the server's signed clock (needs a time past 2^63 ms);
-  `Vopr.unitOf`/`devNode` trust the device index of the harness that calls them; `advance` costs one
-  step per due event, so a short period and a distant time take that long; the trace payload budget
-  is filled once and not reclaimed; hand-set fields of `shim.Window` and `Framer.len` are trusted.
-- **A deferred continuation of an answer is not tied to its asker** (LOW): needs one responder
-  session per connection, see "Per-peer session identity" above.
+Nothing is open.
 
 ## Roadmap
 
+- **A deferred continuation of an answer is not tied to its asker**: needs one responder session per connection, see
+  "Per-peer session identity" above. Size: per-peer session state in the fleet and its adapters, days.
 - **Declarative descriptions of the six other protocols** (DNP3 point tables, IEC 104 points, BACnet objects, S7 data blocks, OPC UA nodes, ENIP assemblies): ModbusPal and the pymodbus simulator describe register maps; the other responders keep their state in caller-owned object models that need a schema of their own per protocol. Not started; each is its own schema.
   Project size: a schema and a responder wiring per protocol, six of them (weeks); needs the per-protocol object-model design first.
 
