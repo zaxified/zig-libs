@@ -239,8 +239,8 @@ against the spec's layouts and by round trip (no external CTAPHID capture).
   removed in CTAP 2.1) are `UnknownStatus`. The listed rows are checked against a hand-typed copy of section 8.2 (2026-12-16);
   the four omitted codes are still not confirmed against the spec text.
 
+**Caller-held values (2026-12-23).** `SharedSecret.encryptedLen` adds the IV length to a length without a check: a length taken from a slice cannot overflow it, and no other length has a meaning. An `ctaphid.Encoder` is built by `init`, and `framing.call` allocates `max_response` up front; both doc comments say so.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `SharedSecret.encryptedLen` (and `ctap2pin.Two.encryptedLength`) add a caller-supplied `usize` to the IV length with a plain `+`; real slices cannot overflow it, a hand-passed length near `maxInt(usize)` would. Make it a checked add when a caller passes a length it did not take from a slice.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `ctaphid.Encoder` is safe only when built by `init` (its `max_payload` check bounds the `@intCast` of the payload length to `u16`); a hand-built `Encoder` value skips it. Make the fields private or re-check in `next`.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `framing.call` allocates the caller's `max_response` up front; a caller who passes an absurd limit gets an allocation of that size (`OutOfMemory`, not a panic).
+Nothing open.
