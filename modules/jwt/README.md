@@ -73,7 +73,8 @@ copied.
   `ParsedToken`/`JwkSet` owns its arena; a `JwkSet` is immutable after parse),
   **except `Provider`**, which holds one mutable JWKS cache and needs external
   sync under a threaded server — inject `ResourceServer.lock` (see its docs).
-- **Deps:** `http` (the `HttpFetcher` + the middleware's request/response
+- **Deps:** `jsontext` (the object-member bound before every parse of outside
+  JSON), `http` (the `HttpFetcher` + the middleware's request/response
   types, and P7's `TokenRequest.method`), `router` (the middleware), `p256`
   (the fast ES256 curve — byte-exact to `std.crypto.sign.ecdsa.EcdsaP256Sha256`),
   `p384` (ES384; std's P-384 was 2.8–4.2× golang-jwt), `p521` (ES512:

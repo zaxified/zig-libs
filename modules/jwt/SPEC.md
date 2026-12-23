@@ -38,7 +38,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 ## Design & invariants
 
-- **Dependencies:** deps `http`, `router`, `p256`, `p384`, `p521`, `rsa`, `ct25519`, `b64ct`, `sha2`, `keycodec`, `clock` (wall-clock read for `Clock.system`); the canonical list is `pub const meta` in `src/root.zig`.
+- **Dependencies:** deps `http`, `router`, `p256`, `p384`, `p521`, `rsa`, `ct25519`, `b64ct`, `sha2`, `keycodec`, `clock` (wall-clock read for `Clock.system`), `jsontext` (the member bound before a parse); the canonical list is `pub const meta` in `src/root.zig`.
 - **Layered, offline core first:** parse+claims (P1) → HS/ES/EdDSA verify (P2) → RS256/384/512
   (P3) → JWKS by-`kid` (P4) → networked `Provider` = OIDC discovery + JWKS fetch + cache (P5) →
   `ResourceServer` `router` middleware **+ framework-agnostic `Guard`** (P6) → OAuth2/OIDC
@@ -107,6 +107,8 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `error.IssuerNotConfigured`.
 - **Verified-token cache:** `VerifiedCache(Value)` in `cache.zig`, opt-in. See § "Verified-token cache"
   below for the argument that a hit answers exactly what verifying again would.
+
+**Object members (2026-12-23).** Every JSON parse of outside text is preceded by `jsontext.checkLimits` (1000 members per object, sum of members² at most 4e8): `std.json`'s object map has a fixed hash seed.
 
 ## Threat model / out of scope
 
