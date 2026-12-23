@@ -206,6 +206,7 @@ fn roundTrips(h2: bool) !void {
         try testing.expectEqual(if (h2) Client.Proto.http2 else Client.Proto.http1_1, res.proto());
         try testing.expectEqual(case.status, res.status);
         try testing.expectEqualStrings(if (h2) "h2" else "h1", res.header("x-protocol").?);
+        if (!h2) try testing.expectEqual(4096, res.reader().buffer.len);
         if (h2) {
             // Client streams 1, 3, 5 ... on the one connection.
             try testing.expectEqual(@as(u64, 2 * i + 1), try std.fmt.parseInt(u64, res.header("x-stream").?, 10));
@@ -289,6 +290,15 @@ test "synthetic stream: one octet at a time, known and unknown length, trailers 
         }
         try testing.expectEqual(1, source.closes);
     }
+}
+
+test "synthetic stream: its reader reaches as far as a framed response's" {
+    var client = testClient(.{});
+    defer client.deinit();
+    var source: Source = .{ .data = "abc" };
+    var res = try client.synthetic(.{ .stream = source.body(null) });
+    defer res.deinit();
+    try testing.expectEqual(4096, res.reader().buffer.len);
 }
 
 test "synthetic stream: length bounds the read, a short source and a failing one are ReadFailed, abandoned closes once" {
@@ -391,6 +401,137 @@ test "synthetic: a 101 hands no connection over, a socket being what it does not
     defer res.deinit();
     try testing.expectEqual(101, res.status);
     try testing.expectEqual(null, res.upgraded());
+}
+
+test "synthetic stream: the head's Content-Length frames the stream" {
+    var client = testClient(.{});
+    defer client.deinit();
+    const ten: []const http.Header = &.{.{ .name = "content-length", .value = "10" }};
+
+    var short: Source = .{ .data = "abcd" };
+    {
+        var res = try client.synthetic(.{ .headers = ten, .stream = short.body(null) });
+        defer res.deinit();
+        try testing.expectError(error.ReadFailed, res.readAllAlloc(testing.allocator, 100));
+    }
+    var long: Source = .{ .data = "0123456789abc" };
+    {
+        var res = try client.synthetic(.{ .headers = ten, .stream = long.body(null) });
+        defer res.deinit();
+        try expectBody(&res, "0123456789");
+        try testing.expectEqual(10, long.at);
+    }
+    var agreeing: Source = .{ .data = "0123456789" };
+    {
+        var res = try client.synthetic(.{ .headers = ten, .stream = agreeing.body(10) });
+        defer res.deinit();
+        try expectBody(&res, "0123456789");
+    }
+    const two: []const http.Header = &.{ ten[0], .{ .name = "Content-Length", .value = "11" } };
+    const junk: []const http.Header = &.{.{ .name = "Content-Length", .value = "+10" }};
+    for ([_]struct { headers: []const http.Header, length: ?u64 }{
+        .{ .headers = ten, .length = 20 },
+        .{ .headers = ten, .length = 9 },
+        .{ .headers = two, .length = null },
+        .{ .headers = junk, .length = null },
+    }) |case| {
+        var source: Source = .{ .data = "abc" };
+        try testing.expectError(error.InvalidHeader, client.synthetic(.{ .headers = case.headers, .stream = source.body(case.length) }));
+        try testing.expectEqual(1, source.closes);
+    }
+    // A 204 or 304 announces nothing about the stream.
+    for ([_]u16{ 204, 304 }) |status| {
+        var source: Source = .{ .data = "abc" };
+        var res = try client.synthetic(.{ .status = status, .headers = ten, .stream = source.body(3) });
+        defer res.deinit();
+        try expectBody(&res, "");
+    }
+    // Beside `Transfer-Encoding: chunked` the header counts for nothing.
+    var chunked: Source = .{ .data = "abc" };
+    var res = try client.synthetic(.{ .headers = &.{ .{ .name = "Transfer-Encoding", .value = "chunked" }, ten[0] }, .stream = chunked.body(null) });
+    defer res.deinit();
+    try expectBody(&res, "abc");
+}
+
+test "synthetic decompress: a Content-Length counts the encoded octets" {
+    const text = "abcdefgh";
+    const gz = try gzipOf(testing.allocator, text);
+    defer testing.allocator.free(gz);
+    var len_buf: [8]u8 = undefined;
+    var client = testClient(.{ .decompress = .gzip(1 << 20) });
+    defer client.deinit();
+    for ([_]usize{ gz.len, gz.len - 1 }) |announced| {
+        var source: Source = .{ .data = gz };
+        var res = try client.synthetic(.{ .headers = &.{
+            .{ .name = "Content-Encoding", .value = "gzip" },
+            .{ .name = "Content-Length", .value = try std.mem.print(&len_buf, "{d}", .{announced}) },
+        }, .stream = source.body(null), .decompress = true });
+        defer res.deinit();
+        if (announced == gz.len) try expectBody(&res, text) else try testing.expectError(error.CorruptGzip, res.readAllAlloc(testing.allocator, 100));
+    }
+}
+
+/// Fails once, then says it has ended.
+const FailOnce = struct {
+    failed: bool = false,
+    reader: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+    fn stream(r: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const f: *FailOnce = @alignCast(@fieldParentPtr("reader", r));
+        if (f.failed) return error.EndOfStream;
+        f.failed = true;
+        return error.ReadFailed;
+    }
+};
+
+test "synthetic stream: a failure stays a failure" {
+    var client = testClient(.{});
+    defer client.deinit();
+    for ([_]?u64{ null, 5 }) |length| {
+        var source: FailOnce = .{};
+        var res = try client.synthetic(.{ .stream = .{ .reader = &source.reader, .length = length, .trailer = Source.trailer } });
+        defer res.deinit();
+        try testing.expectError(error.ReadFailed, res.reader().takeByte());
+        try testing.expectError(error.ReadFailed, res.reader().takeByte());
+        try testing.expectEqual(null, res.trailer("x-sum"));
+    }
+    // So does a short body, asked again.
+    var short: Source = .{ .data = "ab" };
+    var res = try client.synthetic(.{ .stream = short.body(5) });
+    defer res.deinit();
+    try testing.expectError(error.ReadFailed, res.readAllAlloc(testing.allocator, 100));
+    short.data = "abcde";
+    try testing.expectError(error.ReadFailed, res.reader().takeByte());
+}
+
+const HeadAnswer = struct {
+    source: Source = .{ .data = "" },
+    gzip: bool = false,
+
+    fn roundTrip(ctx: ?*anyopaque, c: *Client, _: Client.RoundTripRequest) Client.Error!Client.Response {
+        const h: *HeadAnswer = @ptrCast(@alignCast(ctx.?));
+        return c.synthetic(.{ .headers = &.{
+            .{ .name = "Content-Length", .value = "10" },
+            .{ .name = "Content-Encoding", .value = if (h.gzip) "gzip" else "identity" },
+        }, .stream = h.source.body(null), .decompress = true });
+    }
+};
+
+test "synthetic stream: the answer to a HEAD over a round tripper has no body" {
+    for ([_]bool{ false, true }) |compressed| {
+        var h: HeadAnswer = .{ .gzip = compressed };
+        var client = testClient(.{ .round_tripper = .{ .ctx = &h, .round_trip = HeadAnswer.roundTrip }, .decompress = .gzip(100) });
+        defer client.deinit();
+        {
+            var res = try client.request(.head, "http://example.test/", .{});
+            defer res.deinit();
+            try expectBody(&res, "");
+            try testing.expect(!res.uncompressed);
+            try testing.expectEqualStrings("10", res.header("content-length").?);
+            try testing.expectEqual(null, res.trailer("x-sum"));
+        }
+        try testing.expectEqual(1, h.source.closes);
+    }
 }
 
 test "synthetic stream: no body for 204, and close still runs once" {

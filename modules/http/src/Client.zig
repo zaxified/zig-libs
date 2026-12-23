@@ -776,8 +776,12 @@ pub const SyntheticBody = struct {
     reader: *std.Io.Reader,
     /// The body's length: exactly this many octets are read, and the reader
     /// ending sooner is a truncated body (`error.ReadFailed`). Also sent as
-    /// `Content-Length` when `headers` has none. Null: the body ends when the
-    /// reader ends.
+    /// `Content-Length` when `headers` has none. Null: the length is that of a
+    /// `Content-Length` in `headers`, and without one the body ends when the
+    /// reader ends. The two disagreeing is `error.InvalidHeader`. The octets
+    /// counted are the encoded ones (`SyntheticOptions.decompress`). For the
+    /// answer to a HEAD leave it null; over a `RoundTripper` the client gives
+    /// such a response no body.
     length: ?u64 = null,
     ctx: ?*anyopaque = null,
     close: ?*const fn (ctx: ?*anyopaque) void = null,
@@ -790,19 +794,29 @@ const StreamedBody = struct {
     source: *std.Io.Reader,
     left: ?u64,
     ended: bool,
+    /// The source failed or ended short: every later read fails too.
+    failed: bool = false,
     reader: std.Io.Reader,
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const b: *StreamedBody = @alignCast(@fieldParentPtr("reader", r));
+        if (b.failed) return error.ReadFailed;
         if (b.drained()) return error.EndOfStream;
         const bounded = if (b.left) |n| limit.min(.limited64(n)) else limit;
         const n = b.source.stream(w, bounded) catch |err| switch (err) {
             error.EndOfStream => {
-                if (b.left != null) return error.ReadFailed; // short of `length`
+                if (b.left != null) { // short of `length`
+                    b.failed = true;
+                    return error.ReadFailed;
+                }
                 b.ended = true;
                 return error.EndOfStream;
             },
-            else => |e| return e,
+            error.ReadFailed => {
+                b.failed = true;
+                return error.ReadFailed;
+            },
+            error.WriteFailed => return error.WriteFailed,
         };
         if (b.left) |*left| left.* -= n;
         return n;
@@ -814,7 +828,9 @@ const StreamedBody = struct {
 };
 
 /// Buffer in front of a `SyntheticBody.reader`.
-const synthetic_stream_buffer = 4096;
+/// The size a response framed by `Content-Length` or chunks has too, so `peek`
+/// and `take` reach as far on either.
+const synthetic_stream_buffer = body_scratch_len;
 
 /// A `Response` that owns no connection: status, headers and body as given
 /// (copied), `Content-Length` added unless `headers` carries it or a
@@ -849,7 +865,20 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
     w.writeAll("\r\n") catch return error.InvalidHeader;
     const head_text = w.buffered();
     @memcpy(slab[head_text.len..][0..body.len], body);
+    // Also refuses two different `Content-Length` fields and one that is not
+    // a number.
     const head = h1.ResponseHead.parse(head_text) catch return error.InvalidHeader;
+    // A stream is held to the length the head announces, as a socket is. A 204
+    // or 304 header describes no body, nor does one beside `Transfer-Encoding`
+    // (the parser drops it for `chunked`).
+    var stream_length: ?u64 = null;
+    if (o.stream) |s| {
+        stream_length = s.length;
+        if (!no_body) if (head.content_length) |n| {
+            if (s.length) |l| if (l != n) return error.InvalidHeader;
+            stream_length = n;
+        };
+    }
     const conn = try gpa.create(Conn);
     errdefer gpa.destroy(conn);
     conn.* = .{
@@ -872,7 +901,7 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         conn.synthetic_body = s;
         if (!no_body) conn.body = .{ .streamed = .{
             .source = s.reader,
-            .left = s.length,
+            .left = stream_length,
             .ended = false,
             .reader = .{
                 .vtable = &.{ .stream = StreamedBody.stream },
@@ -883,7 +912,8 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         } };
     }
     var res: Response = .{ .status = head.status, .reason = head.reason, .head = head, .conn = conn };
-    const has_body = !no_body and (length == null or length.? != 0);
+    const body_length = if (o.stream != null) stream_length else length;
+    const has_body = !no_body and (body_length == null or body_length.? != 0);
     if (o.decompress and has_body) if (c.options.decompress) |d| if (head.header("content-encoding")) |ce| {
         if (std.ascii.eqlIgnoreCase(ce, "gzip")) {
             const g = try gpa.create(Gunzip);
@@ -919,6 +949,17 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .body = current_body,
         });
         errdefer res.deinit();
+        // A HEAD answer has no body whatever its head announces, and a stream
+        // given for it is only closed.
+        if (current_method == .head and res.conn.synthetic) {
+            res.conn.body = .{ .none = .fixed("") };
+            // A decoder set up over the stream has nothing to decode.
+            if (res.gunzip) |g| {
+                c.mem().destroy(g);
+                res.gunzip = null;
+                res.uncompressed = false;
+            }
+        }
         const status = res.status;
         if (!options.follow_redirects) return res;
         const next_method = http.redirectMethodFor(res.status, current_method) orelse return res;
