@@ -124,13 +124,13 @@ pub const Generators = struct {
         errdefer allocator.free(g_vec);
         const h_vec = try allocator.alloc(Ristretto255, len);
         errdefer allocator.free(h_vec);
-        for (0..parties) |j| {
+        if (n > 0) for (0..parties) |j| { // no output, no walk over the chains
             const party: u32 = std.math.cast(u32, j) orelse return error.OutOfMemory;
             var g_chain = GeneratorsChain.init(&chainLabel('G', party));
             for (g_vec[j * n ..][0..n]) |*p| p.* = g_chain.next();
             var h_chain = GeneratorsChain.init(&chainLabel('H', party));
             for (h_vec[j * n ..][0..n]) |*p| p.* = h_chain.next();
-        }
+        };
         return .{
             .g = Ristretto255.basePoint,
             .h = blindingBase(),

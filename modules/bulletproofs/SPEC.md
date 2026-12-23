@@ -424,11 +424,4 @@ transcript is the caller's, as its comment says.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Transcript.appendMessage` / `challengeBytes` cast the length to
-  `u32`** — a message of 4 GiB or more panics in safe builds; Merlin's own framing has a 32-bit length, so there is no
-  correct answer to give, and the function has no error to return.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Generators.initParties(0, huge)`** — walks `huge` chains for no
-  output until the 32-bit party index runs out. The caller's own number.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): widths of 256 bits and more** — a power of two above the field size
-  makes the range claim empty (every scalar has such a representation). `prove` takes `u64` values, so only a verifier
-  with its own oversized generators would see it; dalek allows 8, 16, 32 and 64.
+Nothing open.

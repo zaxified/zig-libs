@@ -185,6 +185,48 @@ test "sweep: the dealer refuses rounds out of order, and audits nothing before t
     try testing.expectError(error.WrongStage, dealer.receiveShares(talloc, &shares, &bad));
 }
 
+test "generators for no bits are empty however many parties are asked for" {
+    const parties = 1 << 40; // one walk over the chains per party would not end
+    const gens = try Generators.initParties(talloc, 0, parties);
+    defer gens.deinit(talloc);
+    try testing.expectEqual(0, gens.g_vec.len);
+    try testing.expectEqual(parties, gens.parties);
+}
+
+test "a width of 256 bits is refused by the prover and both verifiers" {
+    // Every scalar has a 256-bit representation, so the claim would be empty.
+    const wide = try Generators.initParties(talloc, 256, 1);
+    defer wide.deinit(talloc);
+    const values = [_]u64{ 1, 2, 3, 4 };
+    const gammas = [_][32]u8{ sc(1), sc(2), sc(3), sc(4) };
+    {
+        var t = Transcript.init("wide");
+        try testing.expectError(error.InvalidGenerators, rp.proveMultiple(talloc, testing.io, wide, &t, values[0..1], gammas[0..1]));
+    }
+    // A proof with the round count of 256 bits, so the width is what refuses:
+    // the transcript is still as it was.
+    const gens = try Generators.initParties(talloc, 64, 4);
+    defer gens.deinit(talloc);
+    var tp = Transcript.init("wide");
+    var proof = try rp.proveMultiple(talloc, testing.io, gens, &tp, &values, &gammas);
+    defer proof.deinit(talloc);
+    var fresh = Transcript.init("wide");
+    const want = fresh.challengeScalar("c");
+    const v = [_]std.crypto.ecc.Ristretto255{wide.g};
+    var t1 = Transcript.init("wide");
+    try testing.expect(!rp.verifyMultiple(wide, &t1, &v, proof));
+    try testing.expectEqual(want, t1.challengeScalar("c"));
+    var t2 = Transcript.init("wide");
+    try testing.expect(!try rp.verifyBatch(wide, testing.io, &.{.{ .transcript = &t2, .commitments = &v, .proof = proof }}));
+    try testing.expectEqual(want, t2.challengeScalar("c"));
+    // 128 is a claim (a value below 2^128) and still one the prover makes.
+    const half = try Generators.init(talloc, 128);
+    defer half.deinit(talloc);
+    var t3 = Transcript.init("half");
+    var ok = try rp.proveMultiple(talloc, testing.io, half, &t3, values[0..1], gammas[0..1]);
+    ok.deinit(talloc);
+}
+
 test "sweep: a hand-built generator set is InvalidGenerators for the prover, the party and the dealer" {
     const good = try Generators.initParties(talloc, 8, 2);
     defer good.deinit(talloc);
