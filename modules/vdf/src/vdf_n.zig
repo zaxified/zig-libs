@@ -28,6 +28,13 @@ pub fn Vdf(comptime bits: u16) type {
         /// representative `min(y, N-y)` (`g.canonicalize`) — the form `verify`
         /// requires of `y`, and the reason a VDF output is ONE value: in Z_N*
         /// itself a proof for `y` proves `N-y` just as well (see `g.zig`).
+        ///
+        /// `x` must be an element for this `m`: built with `Fe.fromBytes(m, …)` (or
+        /// returned by this module) and not in Montgomery form. An `Fe` does not name
+        /// its modulus, so a value from a larger one, or one left in Montgomery form,
+        /// is not refused with an error: it reaches an `unreachable` (a panic in
+        /// Debug and ReleaseSafe, undefined behaviour in ReleaseFast). `prove` and
+        /// `verify` take bytes and check them.
         pub fn eval(m: g.Modulus, x: g.Fe, t: u64) g.Fe {
             // Montgomery-resident: convert `x` into the Montgomery domain ONCE, perform
             // the `T` sequential squarings there (each a single `montint` Montgomery
@@ -196,6 +203,9 @@ pub fn Vdf(comptime bits: u16) type {
         /// here is public — `l` derives from the public `(N, x, y, T)` binding —
         /// so the data-dependent branch is not a side-channel concern (see
         /// `root.zig`'s "not constant-time" caveat).
+        ///
+        /// `l_bytes` holds a number of at least 2 (`prove` passes a 256-bit prime):
+        /// with 0 the remainder is never reduced and overflows.
         pub fn streamingQuotientPow(m: g.Modulus, x: g.Fe, l_bytes: *const [base.prime_bytes]u8, t: u64) g.Fe {
             const l = std.mem.readInt(RemUint, l_bytes, .big);
             // The `g.Modulus`-sized squaring/multiply move onto montint's fast

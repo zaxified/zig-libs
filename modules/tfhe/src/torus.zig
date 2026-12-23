@@ -36,7 +36,8 @@ pub fn encode(m: u32, delta: Torus) Torus {
 
 /// Decode `μ` back to a message in `[0, p)` where `p = 2^p_log` and the scale
 /// is `Δ = q/p` (so `delta_log = log_q − p_log`). Round-to-nearest:
-/// `⌊(μ + Δ/2) / Δ⌋ mod p`.
+/// `⌊(μ + Δ/2) / Δ⌋ mod p`. `delta_log` is at least 1 (a constant of the
+/// encoding, not data): 0 overflows, undefined behaviour in ReleaseFast.
 pub fn decode(mu: Torus, delta_log: u6, p_log: u6) u32 {
     const half: u64 = @as(u64, 1) << @intCast(delta_log - 1);
     const q = (@as(u64, mu) + half) >> @intCast(delta_log);
@@ -60,7 +61,9 @@ pub fn modSwitch(x: Torus, comptime log_m: u6) usize {
 
 /// Gadget weight `q / B^{level+1} = 2^{log_q − (level+1)·b_bits}` as a torus
 /// scalar (`level` 0-based). Used by GGSW / key-switch key generation and by
-/// the (gated) external product's recomposition.
+/// the (gated) external product's recomposition. `(level + 1)·b_bits ≤ 32`,
+/// which `Params.validate` guarantees for a level of the gadget; a larger level
+/// overflows, undefined behaviour in ReleaseFast.
 pub fn gadgetWeight(comptime b_bits: u6, level: usize) Torus {
     const shift: u32 = @intCast(log_q - @as(u32, b_bits) * @as(u32, @intCast(level + 1)));
     return @as(Torus, 1) << @intCast(shift);

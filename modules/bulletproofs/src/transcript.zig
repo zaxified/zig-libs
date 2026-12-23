@@ -151,7 +151,9 @@ pub const Transcript = struct {
     }
 
     /// Merlin's `append_message`. `msg.len` must fit in a `u32` (Merlin
-    /// asserts the same); every caller here appends at most 32 bytes.
+    /// asserts the same); every caller here appends at most 32 bytes. A
+    /// longer one has no encoding: a panic in a safe build, undefined in
+    /// ReleaseFast.
     pub fn appendMessage(self: *Transcript, label: []const u8, msg: []const u8) void {
         var len: [4]u8 = undefined;
         std.mem.writeInt(u32, &len, @intCast(msg.len), .little);
@@ -190,7 +192,8 @@ pub const Transcript = struct {
         self.appendMessage(label, &s);
     }
 
-    /// Merlin's `challenge_bytes`.
+    /// Merlin's `challenge_bytes`. `out.len` must fit in a `u32`, as in
+    /// `appendMessage`.
     pub fn challengeBytes(self: *Transcript, label: []const u8, out: []u8) void {
         var len: [4]u8 = undefined;
         std.mem.writeInt(u32, &len, @intCast(out.len), .little);

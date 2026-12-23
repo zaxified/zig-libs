@@ -625,13 +625,25 @@ pub const SigningCommitments = struct {
 /// by-identifier order (§4.3: "This list MUST be sorted in ascending
 /// order by identifier" — stated as a precondition on every function
 /// that takes a `commitment_list`, not performed automatically by any of
-/// them). REAL — a plain comparison sort, no cryptographic content.
+/// them; `round2Sign`, `aggregate` and `verifySignatureShare` refuse another
+/// order with `error.InvalidCommitmentList`). REAL — a plain comparison sort, no cryptographic content.
 pub fn sortCommitmentsByIdentifier(commitment_list: []SigningCommitments) void {
     std.sort.block(SigningCommitments, commitment_list, {}, struct {
         fn lessThan(_: void, a: SigningCommitments, b: SigningCommitments) bool {
             return Identifier.lessThan({}, a.identifier, b.identifier);
         }
     }.lessThan);
+}
+
+/// RFC 9591 §4.3's MUST on every `commitment_list`: strictly ascending by
+/// identifier, so also no participant twice. Signers that hash the list in
+/// different orders make shares that do not verify together.
+fn listAscending(commitment_list: []const SigningCommitments) bool {
+    if (commitment_list.len < 2) return true;
+    for (commitment_list[0 .. commitment_list.len - 1], commitment_list[1..]) |a, b| {
+        if (!Identifier.lessThan({}, a.identifier, b.identifier)) return false;
+    }
+    return true;
 }
 
 // ── Signature (RFC 9591 Appendix A canonical encoding) ───────────────────
@@ -785,6 +797,9 @@ pub const DeriveInterpolatingValueError = error{
 /// inputs/outputs are all public and its `invert()` calls
 /// (`Secp256k1.scalar.Scalar.invert`) are already constant-time per
 /// std's own implementation).
+///
+/// Compares every pair of `participant_list`: a caller that takes the list
+/// from outside bounds it (`max_participants` is the natural limit).
 pub fn deriveInterpolatingValue(participant_list: []const Identifier, x_i: Identifier) DeriveInterpolatingValueError!Scalar {
     // RFC 9591 §4.2's two "invalid parameters" cases, surfaced as
     // distinct errors: x_i must appear in the list, and no x-coordinate
@@ -798,7 +813,12 @@ pub fn deriveInterpolatingValue(participant_list: []const Identifier, x_i: Ident
         if (std.mem.eql(u8, &x_j.bytes, &x_i.bytes)) found = true;
     }
     if (!found) return error.NotInList;
+    return interpolatingValue(participant_list, x_i);
+}
 
+/// `deriveInterpolatingValue` for a list known to hold no participant twice
+/// and `x_i` once; linear in it.
+fn interpolatingValue(participant_list: []const Identifier, x_i: Identifier) DeriveInterpolatingValueError!Scalar {
     // numerator = prod x_j; denominator = prod (x_j - x_i), over j != i.
     // (Equivalently prod (0 - x_j)/(x_i - x_j): both signs flip, so the
     // quotient is identical — this is the RFC's own pseudocode form.)
@@ -982,8 +1002,8 @@ noinline fn round1CommitBurned(nonces_ptr: *const SigningNonces) Round1CommitErr
 pub const Round2SignError = error{
     OutOfMemory,
     /// A sub-step (`computeBindingFactors`, `computeGroupCommitment`,
-    /// `deriveInterpolatingValue`) failed, or `identifier` is not in
-    /// `commitment_list`.
+    /// `deriveInterpolatingValue`) failed, `identifier` is not in
+    /// `commitment_list`, or the list is not strictly ascending by identifier.
     InvalidCommitmentList,
     /// The commitments `commitment_list` lists for `identifier` are not the
     /// ones `nonces` commit to (RFC 9591 §5.2: each participant MUST ensure
@@ -1043,6 +1063,12 @@ pub const Round2SignError = error{
 /// the signer runs round 1 again. (`musig2.sign` does the same; frost-core
 /// leaves it to the caller.) A copy the caller kept is out of reach.
 ///
+/// ⚠ This function does not know the threshold: over a `commitment_list` with
+/// fewer than `MIN_PARTICIPANTS` entries the shares add up to a signature
+/// that no verifier accepts, and nothing here says so. Compare its length with
+/// `MIN_PARTICIPANTS` first (frost-core takes it from its key package), and
+/// with `MAX_PARTICIPANTS` when it comes from a Coordinator.
+///
 /// `nonces` by pointer, for the reason given at `round1Commit`.
 pub fn round2Sign(
     allocator: std.mem.Allocator,
@@ -1076,6 +1102,8 @@ noinline fn round2SignBurned(
     var sk_i = signing_share.*;
     defer sk_i.deinit();
 
+    if (!listAscending(commitment_list)) return error.InvalidCommitmentList;
+
     // RFC 9591 §5.2's MUST: this signer's own round-1 commitments are the
     // ones listed for it. The commitments are public; the comparison is on
     // public values (combMulBase is constant-time in the nonce).
@@ -1096,7 +1124,7 @@ noinline fn round2SignBurned(
 
     const participant_list = try participantsFromCommitmentList(allocator, commitment_list);
     defer allocator.free(participant_list);
-    const lambda_i = deriveInterpolatingValue(participant_list, identifier) catch
+    const lambda_i = interpolatingValue(participant_list, identifier) catch
         return error.InvalidCommitmentList;
 
     const challenge = computeChallenge(group_commitment, group_public_key, msg);
@@ -1117,6 +1145,8 @@ const burnStack = @import("burn.zig").burnStack;
 
 pub const AggregateError = error{
     OutOfMemory,
+    /// The list is not strictly ascending by identifier, holds an invalid
+    /// element, or its length is not that of `sig_shares`.
     InvalidCommitmentList,
 };
 
@@ -1135,6 +1165,10 @@ pub const AggregateError = error{
 /// match a share to its signer — that matching only matters for
 /// `verifySignatureShare`, called separately per RFC 9591 §5.3's own
 /// "MAY verify each signature share individually" escape hatch).
+/// Another number of shares than commitments is `error.InvalidCommitmentList`.
+/// Fewer than `MIN_PARTICIPANTS` of both give a signature that does not
+/// `verify`, without an error (the threshold is not an input): check the
+/// result, as `aggregateVerified` does.
 ///
 /// Byte-exact target: RFC 9591 Appendix E.5's final `sig` (65 bytes: the
 /// `R` component pins down `computeGroupCommitment`; the `z` component,
@@ -1148,6 +1182,7 @@ pub fn aggregate(
     group_public_key: GroupPublicKey,
     sig_shares: []const SignatureShare,
 ) AggregateError!Signature {
+    if (sig_shares.len != commitment_list.len or !listAscending(commitment_list)) return error.InvalidCommitmentList;
     const binding_factor_list = try computeBindingFactors(allocator, group_public_key, commitment_list, msg);
     defer allocator.free(binding_factor_list);
     const group_commitment = computeGroupCommitment(commitment_list, binding_factor_list) catch
@@ -1208,6 +1243,7 @@ pub fn verifySignatureShare(
     group_public_key: GroupPublicKey,
     msg: []const u8,
 ) VerifySignatureShareError!bool {
+    if (!listAscending(commitment_list)) return error.InvalidCommitmentList;
     const binding_factor_list = try computeBindingFactors(allocator, group_public_key, commitment_list, msg);
     defer allocator.free(binding_factor_list);
     // `identifier` absent from commitment_list is the documented
@@ -1231,7 +1267,7 @@ pub fn verifySignatureShare(
 
     const participant_list = try participantsFromCommitmentList(allocator, commitment_list);
     defer allocator.free(participant_list);
-    const lambda_i = deriveInterpolatingValue(participant_list, identifier) catch
+    const lambda_i = interpolatingValue(participant_list, identifier) catch
         return error.InvalidCommitmentList;
 
     const challenge = computeChallenge(group_commitment, group_public_key, msg);
@@ -1268,7 +1304,9 @@ pub const AggregateVerifiedError = AggregateError || error{
 ///
 /// Here `sig_shares[i]` and `verifying_shares[i]` belong to
 /// `commitment_list[i].identifier` (index-aligned with the sorted list);
-/// a length mismatch is `error.InvalidCommitmentList`.
+/// a length mismatch is `error.InvalidCommitmentList`. Naming the culprit
+/// is quadratic in the number of signers (every share check hashes the whole
+/// list), so bound the list when signers can add themselves to it.
 pub fn aggregateVerified(
     allocator: std.mem.Allocator,
     commitment_list: []const SigningCommitments,
@@ -1537,7 +1575,7 @@ pub const SecretShareCombineError = error{
 /// `group_secret_key` from the vector's own `P1 participant_share` +
 /// `P3 participant_share` (matching the vector's own `participant_list:
 /// 1,3`), and from other 2-of-3 subsets of the same official shares
-/// (`kat_test.zig`).
+/// (`kat_test.zig`). Quadratic in `shares.len`.
 pub fn secretShareCombine(shares: []const ParticipantShare) SecretShareCombineError!Scalar {
     // Appendix C.1's own "invalid parameters" cases: fewer than 2
     // shares, or duplicate identifiers (deriveInterpolatingValue's

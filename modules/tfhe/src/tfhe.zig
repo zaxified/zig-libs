@@ -213,7 +213,9 @@ pub fn Tfhe(comptime P: params.Params) type {
         }
 
         /// Bootstrap key: a GGSW encryption of each LWE secret bit `s_i` under
-        /// the GLWE key. Heap-allocated (`n` GGSWs).
+        /// the GLWE key. Heap-allocated (`n` GGSWs): `alloc`, the generators and
+        /// the readers make a slice of that length. One set by hand must have it
+        /// too, the functions that take the key index it unchecked.
         pub const BootstrapKey = struct {
             ggsw: []Ggsw,
 
@@ -233,7 +235,9 @@ pub fn Tfhe(comptime P: params.Params) type {
 
         /// Key-switch key: for each big-key coordinate `j` and gadget level, an
         /// `LweN` encryption of `s_ext[j]·q/B_ks^{level+1}` under the small
-        /// key. Heap-allocated, `kN·ℓ_ks` rows, least significant level first.
+        /// key. Heap-allocated, `kN·ℓ_ks` rows, least significant level first:
+        /// `alloc`, the generators and the readers make a slice of that length.
+        /// One set by hand must have it too, the key switch indexes it unchecked.
         pub const KeySwitchKey = struct {
             rows: []LweN,
 
@@ -242,7 +246,7 @@ pub fn Tfhe(comptime P: params.Params) type {
             }
 
             /// Row of big-key coordinate `j`, gadget `level` (0 = most
-            /// significant).
+            /// significant). `j < kN` and `level < ℓ_ks`, unchecked.
             pub fn row(self: *const KeySwitchKey, j: usize, level: usize) *const LweN {
                 return &self.rows[j * ell_ks + (ell_ks - 1 - level)];
             }
@@ -271,7 +275,10 @@ pub fn Tfhe(comptime P: params.Params) type {
         /// the digits are already small.
         pub const PreparedBootstrapKey = struct {
             /// `n·(k+1)·ℓ·(k+1)` transformed polynomials, index
-            /// `((i·rows + row)·(k+1) + component)`.
+            /// `((i·rows + row)·(k+1) + component)`. In every function here that
+            /// takes a slot `i`, `i < n` (the index of a key bit, not data): a
+            /// larger one is an index out of bounds, undefined behaviour in
+            /// ReleaseFast.
             polys: [][N]u64,
 
             const per_ggsw = rows * (k + 1);

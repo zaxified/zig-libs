@@ -198,14 +198,15 @@ pub fn MpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
 
         /// Reject byte-identical seeds among the `2k` supplied. See the module
         /// doc for why this specific failure is worth a check when "use good
-        /// randomness" is otherwise left to the caller.
+        /// randomness" is otherwise left to the caller. No early exit inside a
+        /// comparison: the seeds are secret, which pair is equal is not.
         fn requireDistinctSeeds(s0: *const [k]Seed, s1: *const [k]Seed) GenError!void {
             var all: [2 * k]Seed = undefined;
             for (s0, 0..) |s, j| all[j] = s;
             for (s1, 0..) |s, j| all[k + j] = s;
             for (all, 0..) |a, i| {
                 for (all[0..i]) |b| {
-                    if (std.mem.eql(u8, &a, &b)) return error.SeedReuse;
+                    try dpf_mod.requireDistinctSeeds(&a, &b);
                 }
             }
         }

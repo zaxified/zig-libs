@@ -221,6 +221,11 @@ pub fn pow2Times(k: usize, m: *const Int) Int {
 }
 
 // ── the prover's own sampling (not a KAT path: the fixtures record the nonces) ─────
+//
+// `random`, here and in every `init` of the module, must be a cryptographically secure
+// generator. The samplers redraw until a value fits and do not count the redraws, so a
+// constant one can loop forever (`sampleScalar` panics after 100 zero draws); one that
+// repeats its output gives away the key share, which nothing here can notice.
 
 /// `from_rng_half_pm(range)` with the prover's randomness. Uniform; rejection sampling
 /// whose iteration count depends only on discarded draws.

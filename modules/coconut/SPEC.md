@@ -6,7 +6,7 @@
 
 **Scope:** mvp — asonnino/coconut, public-attribute issuance only (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-23 (373/386, 13 eq) · src bdf818dd4a3ef593
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (382/395, 13 eq) · src 856b32a17ae848f4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`coconut-protocol` at its scale, 200), COCONUT_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a blind request whose commitment does not hold the claimed public attributes refused, attribute counts and limits are errors; 7 LOW noted)
 
@@ -59,8 +59,9 @@ attributes, `t`-of-`n` authorities.
   `h`: from `s_a` and `s_b` on one base, `[λ] s_a + [1 − λ] s_b` signs `λ·m_a + (1 − λ)·m_b`, a vector no authority
   saw. By the binding of `cm` one `h` belongs to one vector, as long as the authority derives it from the attributes
   it signs and from its own `parameters`. `blindSign` gets the same from the request's `cm` and its proof (§1b).
-  The base is hash-to-curve output, so it needs no identity or subgroup check; `psSignWithSecret`, the reference
-  oracle that still takes `h`, keeps both.
+  The base is hash-to-curve output, so it needs no identity or subgroup check. `psSignWithSecret`, the single-key
+  reference oracle, computes it the same way; `credential.psSignWithBaseForTest` takes `h`, checks both, and exists for
+  this module's tests only.
 
 - **AggCred (§4.4)** — `σ = (h, Σ [lⱼ] sⱼ)` where `lⱼ` is authority `j`'s
   Lagrange coefficient at `x = 0`. By linearity the exponent Lagrange-
@@ -337,6 +338,7 @@ Run: `scripts/modtest coconut` (heavy: pairing arithmetic; ReleaseSafe is the us
 - **Delta mutation 2026-12-23 (`signPartial` computes its base):** 10 mutants over `signPartial` and its body (length
   check, base, exponent, every field of the result) and the two length checks of `commitAttributes` it relies on
   (ReleaseSafe), and its stack burn (ReleaseFast, killed by the stack probe): 10 killed.
+- **Delta mutation 2026-12-23 (`psSignWithSecret` and the index check of the aggregation):** 9 mutants, 9 killed, 0 open. Two survived the first run; the aggregation tests now have a repeated and a zero index.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`Parameters.generate`, `commitAttributes`, `commonBase`,
 `g1Base`, `g2Base`; `indexScalar`, `coefficientAtZero`; `Entropy.scalar`, `keygen`, `VerificationKey.fromSecret`,
@@ -379,14 +381,4 @@ them. Do not use either outside a test.
 
 ## Backlog / deferred
 
-- **`psSignWithSecret(sk, h, attributes)` still takes the base from the caller** (found 2026-12-23, LOW): the single-key
-  reference path has the hazard `signPartial` lost that day. Nothing but tests calls it in this repository. Option: the
-  public form takes `Parameters`, the form with `h` becomes test-only (BREAKING).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregateVerificationKeys` does not know the threshold** — fewer than `t` shares give a key under which nothing verifies.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): cubic work in the number of partials or key shares** — `coefficientAtZero` compares every pair of indices again for each one; the caller chooses how many it aggregates.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `proveCredential` does not check that the verification key is in G2** — a `β` with a small-order part, put into the struct by hand, shows the attribute modulo that order in `κ`. `bls12_381`'s decoder refuses such a point.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `unblind` does not check a hand-built `BlindSignature`** — `[d] a` for a small-order `a` shows `d` modulo that order if the result is published. `BlindSignature.fromBytes` refuses such a point.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part3` does not repeat the proofs of knowledge** — it must get the packages `part2` checked; with others the DKG has no protection against a rogue key.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a constant generator makes the `SeededForTest` functions loop forever** — test-only entry points.
-
-
+Nothing open.

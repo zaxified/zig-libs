@@ -572,7 +572,8 @@ pub fn encryptedLenSigG2(round: u64, plaintext_len: usize) usize {
 ///
 /// `rnd` is consumed: once the arguments are accepted it is zeroed before the
 /// call returns, and a zero file key or sigma (a used `rnd`, or one never
-/// drawn) is `error.UsedRandomness`. After `NoSpaceLeft` it is untouched.
+/// drawn) is `error.UsedRandomness`. After `NoSpaceLeft` or `InvalidPublicKey`
+/// (`p_pub` at infinity) it is untouched.
 pub fn encrypt(
     out: []u8,
     plaintext: []const u8,
@@ -608,6 +609,7 @@ fn encryptOf(
 ) EncryptError![]u8 {
     const total = encryptedLenOf(sch, round, plaintext.len);
     if (out.len < total) return error.NoSpaceLeft;
+    if (p_pub.infinity) return error.InvalidPublicKey;
     if (rnd.isUsed()) return error.UsedRandomness;
     defer rnd.wipe();
     // The body runs one frame down and is burned after (`burn.zig`): it holds
@@ -697,7 +699,7 @@ fn encryptAllocOf(
     errdefer if (opts.armor) gpa.free(res);
     _ = encryptOf(sch, bin, plaintext, p_pub, round, chain_hash, rnd) catch |err| switch (err) {
         error.NoSpaceLeft => unreachable, // sized above
-        error.UsedRandomness => |e| return e,
+        error.UsedRandomness, error.InvalidPublicKey => |e| return e,
     };
     if (opts.armor) _ = armor(res, bin) catch unreachable;
     return res;
@@ -877,6 +879,7 @@ fn encryptStreamBody(
     chain_hash: [chain_hash_bytes]u8,
     rnd: *Randomness,
 ) EncryptStreamError!void {
+    if (p_pub.infinity) return error.InvalidPublicKey;
     if (rnd.isUsed()) return error.UsedRandomness;
     defer rnd.wipe();
     const head_max = comptime headerLenOf(sch, std.math.maxInt(u64)) + nonce_bytes;
@@ -1203,6 +1206,20 @@ test "sweep: a refused age encryption leaves the randomness, a failed one does n
     var small: [100]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, encrypt(&small, "abc", pub1000(), 1000, quicknet_chain, &rnd));
     try testing.expectEqual(fixed_rnd, rnd);
+    {
+        // A key at infinity (2026-12-23), before anything is written.
+        const inf2: g2.Affine = .identity;
+        const inf1: g1.Affine = .identity;
+        var big: [1000]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&big);
+        var in: std.Io.Reader = .fixed("abc");
+        try testing.expectError(error.InvalidPublicKey, encrypt(&big, "abc", inf2, 1000, quicknet_chain, &rnd));
+        try testing.expectError(error.InvalidPublicKey, encryptSigG2(&big, "abc", inf1, 1000, quicknet_chain, &rnd));
+        try testing.expectError(error.InvalidPublicKey, encryptAlloc(gpa, "abc", inf2, 1000, quicknet_chain, &rnd, .{}));
+        try testing.expectError(error.InvalidPublicKey, encryptStream(gpa, &out, &in, inf2, 1000, quicknet_chain, &rnd));
+        try testing.expectEqual(@as(usize, 0), out.buffered().len);
+        try testing.expectEqual(fixed_rnd, rnd);
+    }
     for (0..2) |k| {
         var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = k });
         try testing.expectError(error.OutOfMemory, encryptAlloc(fa.allocator(), "abc", pub1000(), 1000, quicknet_chain, &rnd, .{ .armor = true }));

@@ -6,7 +6,7 @@
 
 **Scope:** core — dalek-cryptography/bulletproofs, single and aggregated proofs, batch verification (surveyed 2026-09-30, aggregation and batching 2026-10-02)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-22 (454/473, 19 eq) · src 5d875bb66837f2ee
+**Audit:** review 2026-09-15 · mutation 2026-12-23 (462/481, 19 eq) · src 1c443f675f156ff1
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BULLETPROOFS_FUZZ; rp-decode at 1/4, prove-verify at 1/40 of it) · ct 2026-09-15 (ctgrind) · panic 2026-12-22 (every pub entry point read; an `mpc` party refuses bad, repeated and out-of-order challenges and keeps nothing after a refusal, hand-built generators are errors; 3 LOW noted)
 
@@ -405,6 +405,7 @@ cannot see an error both sides share.
   nothing else (checked through `verifyMultiple` and `verifyBatch`); and an entry whose IPA has an identity `L` is refused
   before the two random weights of the entry are drawn (`test_random_count` stays 0, 2 for a valid entry). New tests in
   `src/batch_test.zig`.
+- **Delta mutation 2026-12-23 (the width checks and `Generators.initParties`):** 8 mutants, 8 killed, 0 open.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 102 mutants over the whole of the new `mpc.zig` (multi-party aggregated range proof; additive, ~24 % of production lines, so a delta rather than a whole-module run; `rangeproof.zig` only gained two `pub`); 96 killed, 6 equivalent; new tests in `src/mpc_mutation_test.zig`.
 
@@ -424,11 +425,4 @@ transcript is the caller's, as its comment says.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Transcript.appendMessage` / `challengeBytes` cast the length to
-  `u32`** — a message of 4 GiB or more panics in safe builds; Merlin's own framing has a 32-bit length, so there is no
-  correct answer to give, and the function has no error to return.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Generators.initParties(0, huge)`** — walks `huge` chains for no
-  output until the 32-bit party index runs out. The caller's own number.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): widths of 256 bits and more** — a power of two above the field size
-  makes the range claim empty (every scalar has such a representation). `prove` takes `u64` values, so only a verifier
-  with its own oversized generators would see it; dalek allows 8, 16, 32 and 64.
+Nothing open.

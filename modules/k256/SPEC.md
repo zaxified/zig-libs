@@ -6,7 +6,7 @@
 
 **Scope:** core — libsecp256k1 v0.8.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-11 (503/564, 61 eq) · src edb871291cc6dbed
+**Audit:** review 2026-10-08 · mutation 2026-12-11 (503/564, 61 eq) · src acc24fc291992b96
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, K256_FUZZ; mul at 1/4, sign at 1/4 of it) · ct 2026-09-15 (ctgrind) · panic 2026-12-22 (no peer or caller value reaches an `assert` or `unreachable`; two checked `@panic`s on caller contracts stay)
 
@@ -460,6 +460,7 @@ adds the opt-in ns/op micro-benchmark (`src/bench.zig`).
   refused by `Fe.fromBytes` either way). The `x(R) ≥ n` branch is killed only by the constructed
   signature test. Fuzz after the change: `K256_FUZZ=200000` `k256-mul` (the multiply differential,
   `mul` included), 50,000 runs clean, ReleaseSafe.
+- **Source re-pin 2026-12-23 (no run, `edb871291cc6dbed` → `acc24fc291992b96`):** doc comments only, `module-fingerprints` of the module unchanged.
 
 ## Performance
 
@@ -512,7 +513,6 @@ undefined behaviour.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Blinding.random` draws from `io.random`** — it has no error channel for missing entropy. The value only blinds a side channel; no key or nonce comes from it.
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `secp256k1_jdouble`/`secp256k1_jadd`, `bignum_mul_p256k1`/`bignum_sqr_p256k1`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - *BOUNCED (hardware):* **aarch64 field asm**: arm64 (Lightning nodes on ARM boards, phones) runs the portable limb-level
   path only; decred's package ships amd64 assembly, libsecp256k1 has 32/64-bit generic and ARM asm.

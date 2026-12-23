@@ -217,8 +217,7 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
         };
 
         /// A decoded Falcon secret key basis (f, g, F; G is not stored in
-        /// the encoding and is not needed for anything this module
-        /// implements). f/g are trimmed to `fg_bits` bits (6 at n = 512,
+        /// the encoding, `signingKey` recovers it for signing). f/g are trimmed to `fg_bits` bits (6 at n = 512,
         /// 5 at n = 1024 — the spec's per-degree secret-key encoding
         /// width); F is always 8 bits.
         pub const SecretKey = struct {
@@ -256,6 +255,16 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
                 var pk = Self.PublicKey{ .h = h, .h_ntt = h };
                 Ring.ntt(&pk.h_ntt);
                 return pk;
+            }
+
+            /// The signing key of this secret key, into the caller's `out`:
+            /// the encoding leaves G out, so it is recovered as g*F/f mod q,
+            /// and the basis is checked once as key generation checks it
+            /// (f*G - g*F = q, both norm bounds). A basis that fails, which
+            /// the signer could not use safely, is `error.InvalidSecretKey`
+            /// with `out` zeroed. Costs about as much as one signature.
+            pub fn signingKey(sk: *const @This(), out: *Self.SigningKey) error{InvalidSecretKey}!void {
+                return Self.Keygen.fromParts(out, &sk.f, &sk.g, &sk.big_f) catch error.InvalidSecretKey;
             }
         };
 
@@ -306,8 +315,10 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
         }
 
         /// Randomized signing (production entry point): draws the nonce
-        /// and every internal sampling decision from `rng`, a real
-        /// CSPRNG. Writes the nonce to `nonce_out` and the compressed
+        /// and every internal sampling decision from `rng`, which must be a
+        /// CSPRNG. Signing cannot notice a stuck one: constant bytes give
+        /// every message the same nonce and sampling tape, and such signatures
+        /// leak the key. Writes the nonce to `nonce_out` and the compressed
         /// signature field to `sig_out` (see `sign.Signer.signWithRng`
         /// for the exact contract).
         pub fn signRandomized(
@@ -324,7 +335,8 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
         /// layout): the compressed s2 must fit `padded_sig_length - 41`
         /// bytes — a draw that does not is re-drawn, as the reference
         /// does — and the rest is zero. The signing itself is
-        /// `signRandomized`'s (burned, retry-bounded).
+        /// `signRandomized`'s (burned, retry-bounded, and `rng` must be a
+        /// CSPRNG as there).
         pub fn signPadded(
             sk: *const Self.SigningKey,
             msg: []const u8,

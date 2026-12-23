@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** encrypting to a public key at infinity is `error.InvalidPublicKey`, a new member of
+  `EncryptError` (`encrypt`, `encryptSigG2` and every `age` encryption). Such a ciphertext opened with any signature. No
+  chain publishes that key and `drand.parseInfo` refuses it; a caller that decoded a key itself got no refusal. The
+  randomness is left untouched.
+- **2026-12-23** — **BEHAVIOURAL (fix):** `age.ArmorWriter.finish` called a second time, or a write after it, is
+  `error.WriteFailed` (it wrote a second END line, which no reader accepts). `age.ArmorReader` keeps answering
+  `error.ReadFailed` after a malformed line; a caller that read on got the bytes behind it.
 - **2026-12-22** — **BREAKING, no-panic sweep:** one draw of randomness serves one encryption. `encrypt` / `encryptSigG2` take
   `sigma: *[16]u8`, zero it and return `EncryptError!Ciphertext` (`error.UsedRandomness` for an all-zero sigma, which is
   what a used one is); two messages under one sigma gave away their XOR before the round. The age layer's `encrypt`,

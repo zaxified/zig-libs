@@ -6,7 +6,7 @@
 
 **Scope:** core — snarkjs 0.7.6 + circom 2.2.3 (reference), rapidsnark v0.0.8, arkworks-rs/groth16 0.6.0 (surveyed 2026-10-05)
 
-**Audit:** review 2026-10-02 · mutation 2026-12-22 (660/714, 54 eq) · src e3216354b435fcd7
+**Audit:** review 2026-10-02 · mutation 2026-12-23 (665/719, 54 eq) · src 9d01b912cb8f0936
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; the provers consume `r`, `s`, lengths, indexes and hand-built keys are errors; 4 LOW noted)
 
@@ -381,6 +381,7 @@ stderr). Test classes:
   ReleaseSmall: `Allocator.free` poisons the block in the safe modes before the test can look.
 - **Source re-pin 2026-12-22 (no run, `f4405754e03659a4` → `e3216354b435fcd7`):** test-only change, `fakeIo()` of the stack
   probe follows `bn254`'s `entropy.fill`.
+- **Delta mutation 2026-12-23 (the refused γ and δ at infinity):** 5 mutants, 5 killed, 0 open.
 - **Delta mutation 2026-11-28** (everything since 2026-11-20, ~12 % of production: `phase2`, `ptau`, `snarkjs_export`,
   `solidity`): 76 mutants, 71 killed, 5 equivalent (three burns with slack, two wipes inside the contribute burn). New
   tests: `readCut`'s refusals, `cutLen`'s section-12 rule, points at infinity written as zeros, allocation failures, and
@@ -448,17 +449,6 @@ remaining `unreachable` follow a length fixed by `n` or compared a few lines abo
 Missing and it matters, most-hit first:
 
 1. *BOUNCED (other):* **snarkjs's circuit hash and contribution proof:** needed for snarkjs's `zkey verify` to accept keys made or contributed here (§ 4b) — hit by a ceremony that mixes snarkjs and this module, not by proving. Black-box only; 29 340 hash constructions tried, so possibly infeasible without reading GPL source. Ideal: byte-identical `newZkey` and a `contribute` whose record snarkjs checks. Blocked: the only reference is snarkjs's GPL-3.0 source, which is not read.
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `zkey.parse` accepts γ or δ at infinity** — `verifyingKey()` of such
-  a file verifies proofs it should not; only a key from a trusted source is meaningful (§ 5b), and `phase2.verify`
-  refuses both.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): writing a hand-built `ZKey`, `R1cs` or witness** — `zkey.write` casts
-  section lengths to `u32` and has no answer for an `order` with a section number outside 1 to 10; `ZKey.power` asserts
-  a nonzero domain; `circom.writeWitness` casts the count. Nothing a reader of this module returns gets there.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `R1cs.nPublic` and `phase2.newZkey` with counts near 2^32 set by
-  hand** — `parseR1cs` bounds them by the file's size.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `w[0] == 1` is not checked by `isSatisfied` and the provers** — a
-  witness with another constant proves nothing the verifier accepts; `parseWitness` checks it.
 
 ## Roadmap
 

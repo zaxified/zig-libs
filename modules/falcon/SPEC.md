@@ -6,7 +6,7 @@
 
 **Scope:** core — Falcon Round-3 reference as shipped in liboqs 0.16.0 / PQClean (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (1309/1450, 141 eq) · src 24ebebc90c2f7526
+**Audit:** review 2026-09-03 · mutation 2026-12-23 (1319/1466, 147 eq) · src 2c8c75d683e75586
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FALCON_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; key generation with a stuck random source and the signer PRNG's counter overflow fixed; 4 LOW noted)
 
@@ -203,12 +203,13 @@ is executed).
   the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-12-22** (the limits of key generation, its error path, the PRNG counter): 11 mutants, 11 killed
   (1 as a hang, the behaviour before the fix), 0 open.
+- **Delta mutation 2026-12-23 (`SecretKey.signingKey`, `ntru.complete` and the shortest output):** 16 mutants, 10 killed, 6 equivalent or unobservable, 0 open. G = 128 passes: equivalent, G = 128 is truncated to -128, and the NTRU equation then fails: the centred G is unique. 5 dropped wipes: equivalent, the burn around `fromParts` zeroes the same frame; `STACKPROBE` measures `SecretKey.signingKey` clean without it. Four survived the first run and have tests now.
 - **Delta mutation 2026-12-11** (expanded key): 13 mutants over the tree builder, the tree sampler, the expanded target/map-back, the Gram product and the wipe: 13 killed (3 as hangs), by the sign-KAT replay through the expanded key and the expanded/plain byte-equality test.
 - **Delta mutation 2026-11-25** (padded signatures): 26 mutants, 26 killed, 0 open; one new test in `padded_test.zig`.
 
 **No-panic sweep 2026-12-22.** Every pub entry point, at both degrees, was read for `assert` / `unreachable` on peer
 or caller values, unchecked casts, length arithmetic, loops without an end and secrets left by an error path:
-`PublicKey.fromBytes` / `toBytes` / `verify` / `verifyPadded`, `SecretKey.fromBytes` / `publicKey`,
+`PublicKey.fromBytes` / `toBytes` / `verify` / `verifyPadded`, `SecretKey.fromBytes` / `publicKey` / `signingKey`,
 `openNistSignedMessage`, `generateKeyPair`, `signRandomized`, `signPadded`, `SigningKey.toSecretKeyBytes` / `secureZero`,
 `ExpandedSigningKey.fromSigningKey` / `signRandomized` / `signPadded` / `secureZero`; and what the public sub-modules
 export: `poly.Ring` (`ntt`, `intt`, `pointwiseMul`, `pointwiseDiv`, `fromSmall`, `computePublic`), `codec.Codec`
@@ -231,7 +232,8 @@ export: `poly.Ring` (`ntt`, `intt`, `pointwiseMul`, `pointwiseDiv`, `fromSmall`,
 - *Stays, documented at the type:* a key basis written into `SigningKey`, `ffsampling.Tree` or `Expanded` by hand is
   not checked. Only key generation fills them, and no decoder does. With a basis that does not solve the NTRU
   equation the sampler's conversions are illegal behaviour or its rejection loop does not end; the check that would
-  exclude it costs FFTs in every signature (see *Backlog*). `Poly` values outside `[0, q)`, `logn` outside `1..10` and
+  exclude it costs FFTs in every signature. A key that went through its encoding does not need filling by hand:
+  `SecretKey.signingKey` recovers `G` and makes that check once. `Poly` values outside `[0, q)`, `logn` outside `1..10` and
   buffers shorter than the degree are preconditions of the arithmetic layer; no value this module returns violates them.
 
 ## Keygen + sign
@@ -352,10 +354,6 @@ publishes only hashes of its padded KAT responses.
   this module goes stale: expect a header-byte / domain-separation / pre-hash
   revision, not an NTT/math revision. Moderate, pure Zig. No
   Initial Public Draft as of 2026-11-21.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): no way from a decoded `SecretKey` back to a `SigningKey`** — the encoding omits `G`, so a caller that restarts must compute `G` and fill the fields by hand, and nothing checks the result. A `SigningKey.fromSecretKey` (recover `G = g F / f` mod q as the reference's `complete_private`, then check the equation and the Gram-Schmidt norm once) would remove the reason to write a basis by hand.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `trimI8Encode` wraps a coefficient outside its width** — `toSecretKeyBytes` of a hand-written key then encodes another key without an error; stated in the doc comment.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a `sig_out` that is too short is reported after 64 complete signatures** — `error.NoSpaceLeft` is right but slow (about 0.25 s at Falcon-512, 0.5 s at Falcon-1024); a lower bound on the compressed length would refuse at once.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): signing cannot notice a stuck random source** — constant bytes give the same nonce and sampling tape for every message, which breaks the scheme's security argument. `rng` must be a CSPRNG.
 
 ## Anchoring
 

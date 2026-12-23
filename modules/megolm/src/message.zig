@@ -278,6 +278,8 @@ fn readVarint(buf: []const u8) (error{ Truncated, VarintTooLong })!Varint {
     while (i < max_varint_bytes) {
         if (i >= buf.len) return error.Truncated;
         const b = buf[i];
+        // The tenth octet holds bit 63 alone; more would be dropped by the shift.
+        if (i == max_varint_bytes - 1 and b > 1) return error.VarintTooLong;
         const shift: u6 = @intCast(i * 7);
         value |= @as(u64, b & 0x7f) << shift;
         i += 1;
@@ -346,6 +348,12 @@ test "readVarint rejects a truncated buffer and an over-long varint" {
     try testing.expectError(error.Truncated, readVarint(&.{0x80}));
     const all_continuation = @as([11]u8, @splat(0x80));
     try testing.expectError(error.VarintTooLong, readVarint(&all_continuation));
+    // Ten octets: bit 63 fits, bit 64 does not (it used to be dropped).
+    var ten = @as([10]u8, @splat(0x80));
+    ten[9] = 1;
+    try testing.expectEqual(1 << 63, (try readVarint(&ten)).value);
+    ten[9] = 2;
+    try testing.expectError(error.VarintTooLong, readVarint(&ten));
 }
 
 fn dummyMessage(allocator: std.mem.Allocator) !Message {

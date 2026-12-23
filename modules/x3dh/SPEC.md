@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libsignal v0.103.1 and the Signal specifications (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (186/201, 15 eq) · src 2835e263d07fea46
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (186/201, 15 eq) · src 6eb15e6260bbb1fc
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `x3dh-agreement` at `.scale` 2 = 100,000 runs, X3DH_FUZZ) · ct none · panic 2026-12-22 (every pub entry point read; `InitialMessage.toBytes` refuses a ciphertext past the 4-byte length field and `Protocol.signPreKey` / `generateSignedPreKey` return an error for an unusable Ed25519 identity, both were UB in ReleaseFast; 1 LOW noted)
 
@@ -216,9 +216,11 @@ inside the burned bodies; a caller's own frames and the heap; registers and the 
 
 **Delta mutation 2026-12-22 (sweep diff, 4 mutants):** the length cast of both `toBytes` as a truncation (2), `signPreKey`'s `catch` as `unreachable` (1), and the wipe of the fresh secret key on the error path of `generateSignedPreKey` (1). 3 killed by the sweep tests; the wipe is UNOBSERVABLE to a unit test (it clears a dead local on an error return; only a ReleaseFast dead-stack probe on a mismatched identity would see it), counted equivalent. 0 open. Instruments deleted.
 
+**Source re-pin 2026-12-23 (no run, `2835e263d07fea46` → `6eb15e6260bbb1fc`):** doc comments only, `module-fingerprints` of the module unchanged.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `PreKeyBundle` with `one_time_prekey` set and `one_time_prekey_id == null` makes `initiateUnverified` / `initiate` use the one-time prekey in the four DHs but send `one_time_prekey_id = null` in the message; the peer then derives a different `SK` and `respond` fails with `InitialMessageAuthenticationFailed` (fail closed, no panic). `PreKeyBundle.fromBytes` never builds such a bundle; refuse it with an error when a use for the field pair appears.
+Nothing open.
 
 ## Anchoring
 

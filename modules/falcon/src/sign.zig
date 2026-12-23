@@ -87,8 +87,9 @@ pub fn Signer(comptime Ring: type) type {
         pub const sig_header: u8 = 0x20 + @as(u8, Ring.logn);
 
         pub const SignError = error{
-            /// `sig_out` cannot hold a signature. Returned up front when it
-            /// cannot hold even the header byte, and after `max_attempts`
+            /// `sig_out` cannot hold a signature. Returned up front, with
+            /// nothing written, when it is shorter than the shortest one
+            /// (`min_sig_len`), and after `max_attempts`
             /// draws every one of which `compEncode` refused for want of
             /// room — i.e. the buffer is too small for this key's typical
             /// compressed length, not merely unlucky.
@@ -99,6 +100,11 @@ pub fn Signer(comptime Ring: type) type {
             /// zeroed `SigningKey` reaches here), not that signing is hard.
             TooManyRetries,
         };
+
+        /// Length of the shortest compressed signature field: the header byte
+        /// and, for each coefficient, a sign bit, seven low bits and the
+        /// one-bit terminator of an empty unary part. Real ones are longer.
+        pub const min_sig_len: usize = 1 + (Ring.n * 9 + 7) / 8;
 
         /// Retry ceiling for the rejection-sampling loop.
         ///
@@ -134,6 +140,10 @@ pub fn Signer(comptime Ring: type) type {
         /// essentially never iterates more than once or twice for an
         /// honest sampler.
         ///
+        /// `rng` must be a CSPRNG. Nothing here notices a stuck one: the same
+        /// bytes again mean the same nonce and sampling tape for every message,
+        /// and such signatures break the scheme's security argument.
+        ///
         /// The signing runs one frame down and the stack it dirtied (the
         /// Gram matrix, the FFT scratch, the ChaCha state, the candidate
         /// short vector) is zeroed (`burn.zig`).
@@ -156,7 +166,7 @@ pub fn Signer(comptime Ring: type) type {
             sig_out: []u8,
             sig_bound: u64,
         ) SignError!usize {
-            if (sig_out.len == 0) return error.NoSpaceLeft;
+            if (sig_out.len < min_sig_len) return error.NoSpaceLeft;
             // Which failure caused the last rejection, so an exhausted loop
             // can name the cause instead of reporting a generic timeout.
             var out_of_room = false;

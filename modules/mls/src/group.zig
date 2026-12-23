@@ -684,8 +684,10 @@ pub fn Group(comptime S: type) type {
         /// `resumption_psk` per epoch lived through, for §8.4 resumption
         /// PSKs — key material a Commit can name by epoch rather than by
         /// value, and which therefore has to be remembered rather than
-        /// asked of the application. Bounded by the session length, like
-        /// the arena.
+        /// asked of the application. One entry (an epoch number and `Nh`
+        /// octets) per Commit, and nothing drops the old ones: §8.4 sets no
+        /// age at which a Commit may no longer name one. A group that lives
+        /// for very many Commits bounds it by moving to a successor (`reinit`).
         resumption_history: std.ArrayList(ResumptionEntry),
 
         /// This epoch's §9 secret tree, created on the first `PrivateMessage`
@@ -845,6 +847,27 @@ pub fn Group(comptime S: type) type {
             peek,
         };
 
+        /// An application message copied out for the caller while its key can
+        /// still be used again.
+        const ApplicationCopy = struct {
+            allocator: std.mem.Allocator,
+            msg: ApplicationMessage = undefined,
+
+            fn take(c: *ApplicationCopy, fc: framing.FramedContent) !void {
+                const data = switch (fc.body) {
+                    .application => |d| d,
+                    else => return error.WrongContentType,
+                };
+                const out_data = try c.allocator.dupe(u8, data);
+                errdefer c.allocator.free(out_data);
+                c.msg = .{
+                    .sender = fc.sender.member,
+                    .data = out_data,
+                    .authenticated_data = try c.allocator.dupe(u8, fc.authenticated_data),
+                };
+            }
+        };
+
         /// RFC 9420 §6.3.2 and §6.3.1 for a `PrivateMessage` of THIS epoch:
         /// decrypt the sender data, check that `leaf_index` names a member,
         /// take the key for `generation` from that leaf's ratchet of the
@@ -859,6 +882,7 @@ pub fn Group(comptime S: type) type {
             pm: framing.PrivateMessage,
             gc: []const u8,
             use: KeyUse,
+            copy: ?*ApplicationCopy,
         ) !framing.AuthenticatedContent {
             if (pm.epoch != self.epoch) return error.WrongEpoch;
             const sd = try framing.decryptSenderData(S, gpa, pm, &self.secrets.sender_data_secret);
@@ -882,6 +906,8 @@ pub fn Group(comptime S: type) type {
             const pt = try framing.decryptContent(S, arena, pm, &kn, sd.reuse_guard);
             const ac = try framing.parsePrivateContent(arena, pm, pt, sd.leaf_index);
             try framing.verifyFramedContent(S, gpa, key, ac, gc);
+            // The caller's copy first: out of memory there must not cost the key.
+            if (copy) |c| try c.take(ac.content);
             if (use == .consume) w.* = trial;
             return ac;
         }
@@ -1002,7 +1028,8 @@ pub fn Group(comptime S: type) type {
         /// `WrongEpoch` for another epoch, `UnknownMember` when the sender
         /// data names no member, `GenerationConsumed` /
         /// `GenerationTooFarAhead` from the ratchet, `DecryptionFailed`, and
-        /// a signature failure.
+        /// a signature failure. On any error, `OutOfMemory` included, the key
+        /// is not consumed and the message can be tried again.
         pub fn unprotectApplication(self: *Self, allocator: std.mem.Allocator, msg: []const u8) @TypeOf(unprotectApplicationBody(self, allocator, msg)) {
             return burn.run(burn.group_burn, @TypeOf(unprotectApplicationBody(self, allocator, msg)), unprotectApplicationBody, .{ self, allocator, msg });
         }
@@ -1022,18 +1049,9 @@ pub fn Group(comptime S: type) type {
             if (pm.content_type != .application) return error.WrongContentType;
             const gc = try self.groupContextAlloc(gpa);
             defer gpa.free(gc);
-            const ac = try self.openPrivate(arena, gpa, pm, gc, .consume);
-            const data = switch (ac.content.body) {
-                .application => |d| d,
-                else => return error.WrongContentType,
-            };
-            const out_data = try allocator.dupe(u8, data);
-            errdefer allocator.free(out_data);
-            return .{
-                .sender = ac.content.sender.member,
-                .data = out_data,
-                .authenticated_data = try allocator.dupe(u8, ac.content.authenticated_data),
-            };
+            var copy: ApplicationCopy = .{ .allocator = allocator };
+            _ = try self.openPrivate(arena, gpa, pm, gc, .consume, &copy);
+            return copy.msg;
         }
 
         // ── the Commit transaction ────────────────────────────────────────
@@ -1700,7 +1718,9 @@ pub fn Group(comptime S: type) type {
         /// §11.3's receiver side): resolves the predecessor PSK from this
         /// group's current epoch and runs the receiver checks
         /// (`error.InvalidSuccessor`). `usage` is `reinit` (this group
-        /// adopted a ReInit) or `branch`.
+        /// adopted a ReInit) or `branch`. The members of the two groups are
+        /// compared pairwise, so the work grows with the square of the group
+        /// size; that size was admitted when this group was joined.
         pub fn joinSuccessor(
             self: *const Self,
             comptime S2: type,
@@ -1866,7 +1886,7 @@ pub fn Group(comptime S: type) type {
                 const prm = msg.private_message;
                 if (prm.epoch != self.epoch) return error.WrongEpoch;
                 if (prm.content_type != .commit) return error.WrongContentType;
-                const pac = try self.openPrivate(arena, gpa, prm, old_gc, .peek);
+                const pac = try self.openPrivate(arena, gpa, prm, old_gc, .peek, null);
                 return self.processCommitContent(params, msgs, pac, null, old_gc);
             }
             const pm = switch (msg) {
@@ -3361,7 +3381,7 @@ pub fn Group(comptime S: type) type {
                         if (!er.atEnd()) return error.Malformed;
                         break :blk own;
                     }
-                    break :blk try self.openPrivate(arena, gpa, p, old_gc, .peek);
+                    break :blk try self.openPrivate(arena, gpa, p, old_gc, .peek, null);
                 },
                 else => return error.WrongContentType,
             };
@@ -5013,6 +5033,19 @@ test "§6.3/§9: application messages through the group's secret tree — out of
         const got = try b.unprotectApplication(gpa, sent[i]);
         defer got.deinit(gpa);
         try testing.expectEqual(@as(u8, '0' + @as(u8, @intCast(i))), got.data[1]);
+    }
+    // Out of memory for the caller's copy does not cost the key.
+    {
+        const m = try a.protectApplication(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .data = "again", .authenticated_data = "ad" });
+        defer gpa.free(m);
+        for (0..2) |n| {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = n });
+            try testing.expectError(error.OutOfMemory, b.unprotectApplication(failing.allocator(), m));
+        }
+        const got = try b.unprotectApplication(gpa, m);
+        defer got.deinit(gpa);
+        try testing.expectEqualSlices(u8, "again", got.data);
+        try testing.expectError(error.GenerationConsumed, b.unprotectApplication(gpa, m));
     }
     // Each key opens once (§9.2), and the sender's own key is gone.
     try testing.expectError(error.GenerationConsumed, b.unprotectApplication(gpa, sent[1]));

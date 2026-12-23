@@ -678,7 +678,8 @@ fn protectPublicBody(comptime S: type, allocator: std.mem.Allocator, params: Pro
 
 /// RFC 9420 §6.2's decode path: "the application MUST check membership_tag
 /// and MUST check that the FramedContentAuthData is valid". Both are done
-/// here; the returned `PublicMessage` aliases `bytes` and owns the
+/// here, and bytes after the message are `error.Malformed`; the returned
+/// `PublicMessage` aliases `bytes` and owns the
 /// allocations its `deinit` frees.
 ///
 /// The signature public key is the caller's to supply, because finding it
@@ -695,6 +696,7 @@ pub fn unprotectPublic(
     var r = codec.Reader.init(bytes);
     const pm = try PublicMessage.decode(allocator, &r);
     errdefer pm.deinit(allocator);
+    if (!r.atEnd()) return error.Malformed;
     try verifyMembershipTag(S, allocator, membership_key, pm, group_context);
     try verifyFramedContent(S, allocator, signature_public_key, pm.authenticatedContent(), group_context);
     return pm;
@@ -850,7 +852,9 @@ fn decryptSenderDataBody(
         return error.DecryptionFailed;
 
     var r = codec.Reader.init(pt);
-    return SenderData.decode(&r);
+    const sd = try SenderData.decode(&r);
+    if (!r.atEnd()) return error.Malformed;
+    return sd;
 }
 
 /// The AEAD-opened plaintext of a `PrivateMessage.ciphertext` — i.e. an
@@ -1303,6 +1307,14 @@ test "protectPublic/unprotectPublic: a proposal round-trips and the tags are che
         error.MacMismatch,
         unprotectPublic(TestSuite, testing.allocator, bytes, kp.public_key, &wrong, gc),
     );
+
+    // Nothing may follow the message.
+    const longer = try std.mem.concat(testing.allocator, u8, &.{ bytes, &.{0} });
+    defer testing.allocator.free(longer);
+    try testing.expectError(
+        error.Malformed,
+        unprotectPublic(TestSuite, testing.allocator, longer, kp.public_key, &membership_key, gc),
+    );
 }
 
 test "protectPublic: application content is refused (RFC 9420 §6's MUST)" {
@@ -1370,6 +1382,24 @@ test "protectPrivate/unprotect: application data round-trips through both AEADs"
     try testing.expectEqual(@as(u32, 1), sd.leaf_index);
     try testing.expectEqual(@as(u32, 0), sd.generation);
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4 }, &sd.reuse_guard);
+
+    // A sender that seals one octet more than the three fields is refused.
+    {
+        const Aead = TestSuite.Aead;
+        var keys: secrettree.SenderDataKeys(TestSuite) = undefined;
+        try secrettree.senderDataKeys(TestSuite, &sender_data_secret, pmsg.ciphertext, &keys);
+        var aad_buf: [64]u8 = undefined;
+        const aad = try pmsg.senderDataAad(&aad_buf);
+        const body = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4, 0 };
+        inline for (.{ body.len - 1, body.len }) |len| {
+            var sealed: [len + Aead.tag_length]u8 = undefined;
+            Aead.encrypt(sealed[0..len], sealed[len..], body[0..len], aad, keys.nonce, keys.key);
+            var other = pmsg;
+            other.encrypted_sender_data = &sealed;
+            const got = decryptSenderData(TestSuite, testing.allocator, other, &sender_data_secret);
+            if (len == body.len) try testing.expectError(error.Malformed, got) else try testing.expectEqual(@as(u32, 1), (try got).leaf_index);
+        }
+    }
 
     const pt = try decryptContent(TestSuite, testing.allocator, pmsg, &kn, sd.reuse_guard);
     defer testing.allocator.free(pt);

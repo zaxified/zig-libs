@@ -175,6 +175,12 @@ fn generateKeyPairBody(io: std.Io, out: *X25519.KeyPair) void {
 /// X3DH degrades gracefully to three DHs instead of four (spec explicitly
 /// allows this, at a documented forward-secrecy cost for that one
 /// session).
+///
+/// The two one-time fields are set together or not at all, as `fromBytes` always
+/// makes them. Nothing checks it in a bundle built by hand: a key without its id is
+/// used in the agreement but not named in the message (and `toBytes` writes id 0),
+/// so Bob derives another secret and `respond` fails with
+/// `InitialMessageAuthenticationFailed`; an id without a key is ignored.
 pub const PreKeyBundle = struct {
     identity_key: [key_length]u8,
     signed_prekey: [key_length]u8,

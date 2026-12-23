@@ -6,7 +6,7 @@
 
 **Scope:** core — google/distributed_point_functions PIR (two-server DPF family) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (264/282, 18 eq) · src 06db7d8634b44fd0
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (264/282, 18 eq) · src 2851c97de73a646f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PIR_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (record index, word length and equal root seeds are errors; LOW in Backlog)
 
@@ -771,7 +771,11 @@ function.
 
 **Delta mutation 2026-12-22 (the sweep's checks):** 2 mutants, 2 killed, 0 open (`Database.record` bound, `wordsPerRecord` zero word).
 
+**Source re-pin 2026-12-23 (no run, `06db7d8634b44fd0` → `2851c97de73a646f`):** doc comments only; the module fingerprint moved with its dependency `fss`.
+
 ## Backlog / deferred
+
+Nothing open.
 
 ### Performance note: wide word loads/stores (2026-12-05, shield, ReleaseFast)
 
@@ -783,8 +787,6 @@ ABAB, 6 rounds, pinned core, ns/record (median [min-max]), old / `fss` change on
 79.7 [78.1-81.1] / 49.1 [48.6-50.0]; `word_bytes=4` 80.2 [78.6-80.9] / 77.3 [76.4-79.4] / 77.4 [75.3-77.6] (u32 never
 had the problem).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Database` is an open struct: one built as a literal with `record_len = 0` divides by zero in `count()` (`init` refuses it).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Pir.wordAt(record, j)` computes `j * word_bytes` unchecked, and `Verified.tagWords` adds one to `answerWords` unchecked; both overflow only near `maxInt(usize)`.
 
 ## Anchoring — no external vector exists, and why
 

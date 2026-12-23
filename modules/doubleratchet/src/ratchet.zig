@@ -385,6 +385,11 @@ fn checkSuite(comptime suite: Suite) void {
 /// once**, which frees that store AND `secureZero`s every secret the state
 /// holds (root key, both chain keys, the local DH secret key, every stored
 /// message key, every receiver chain).
+///
+/// **One live copy.** A struct copy (or one state restored twice) derives the
+/// same message keys and nonces as the original, and sealing from both exposes
+/// the two plaintexts. Nothing here can detect a copy: pass the state by
+/// pointer, and see the README for what a restored state must not do.
 pub fn Session(comptime suite: Suite) type {
     comptime checkSuite(suite);
     return struct {

@@ -115,12 +115,14 @@ pub fn Suite(comptime kind: Kind) type {
         fn encodePoint(pk_string: *const PublicKey, alpha_string: []const u8) P256 {
             switch (kind) {
                 .tai => {
+                    // Everything before the counter is hashed once.
+                    var prefix = Sha256.init(.{});
+                    prefix.update(&[_]u8{ suite_string, 0x01 });
+                    prefix.update(pk_string);
+                    prefix.update(alpha_string);
                     var ctr: u8 = 0;
                     while (true) : (ctr +%= 1) {
-                        var st = Sha256.init(.{});
-                        st.update(&[_]u8{ suite_string, 0x01 });
-                        st.update(pk_string);
-                        st.update(alpha_string);
+                        var st = prefix;
                         st.update(&[_]u8{ ctr, 0x00 });
                         var s: [pt_len]u8 = undefined;
                         s[0] = 0x02;

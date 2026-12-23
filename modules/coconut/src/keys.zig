@@ -68,7 +68,8 @@ pub const Entropy = union(enum) {
     /// **TEST ONLY.** A caller-seeded generator, so this module's own suites
     /// can reproduce an issuance/show. Using this to generate a real
     /// authority key hands every credential in the system to whoever
-    /// recovers the seed.
+    /// recovers the seed. Zero and out-of-range draws are drawn again without
+    /// a limit, so a generator stuck on such a value loops forever.
     seeded_for_test: std.Random,
 
     /// A uniformly-random `Fr` (rejection sampling — a raw wide reduction
@@ -238,7 +239,8 @@ pub fn keygen(
 /// vector to anchor against (SPEC §3), so this module's own tests are the only
 /// legitimate caller. A key generated here is a deterministic function of the
 /// seed: using it in production hands every credential in the system to
-/// whoever recovers that seed. Production callers want `keygen`.
+/// whoever recovers that seed. Production callers want `keygen`. A constant
+/// generator that never gives a valid nonzero scalar loops forever.
 pub fn keygenSeededForTest(
     out: *ThresholdKeys,
     allocator: std.mem.Allocator,
@@ -363,6 +365,11 @@ fn evalPolyBody(out: *Fr, poly: []const Fr, x: Fr) void {
 /// hold at least `t` shares with distinct nonzero indices (extra shares
 /// are fine — Lagrange over any `t`-or-more consistent points gives the
 /// same result). Caller frees the returned key.
+///
+/// The function does not know `t`: fewer than `t` shares give a well-formed key
+/// under which no credential verifies, without an error. Compare `subset.len`
+/// with the deployment's `t` first. The work is quadratic in `subset.len`
+/// (cheap index arithmetic; `q + 1` point multiplications per share).
 pub fn aggregateVerificationKeys(
     allocator: std.mem.Allocator,
     subset: []const VerificationKeyShare,
@@ -376,6 +383,7 @@ pub fn aggregateVerificationKeys(
         if (s.betas.len != q) return error.MismatchedAttributes;
         ix.* = s.index;
     }
+    try lagrange.checkIndices(indices);
 
     var alpha = g2.Jacobian.identity;
     const betas = try allocator.alloc(g2.Affine, q);
@@ -385,7 +393,7 @@ pub fn aggregateVerificationKeys(
     for (betas_acc) |*b| b.* = g2.Jacobian.identity;
 
     for (subset) |s| {
-        const l = try lagrange.coefficientAtZero(indices, s.index);
+        const l = lagrange.coefficientChecked(indices, s.index);
         alpha = alpha.add(g2.Jacobian.fromAffine(s.alpha).scalarMul(l));
         for (betas_acc, s.betas) |*acc, b| {
             acc.* = acc.add(g2.Jacobian.fromAffine(b).scalarMul(l));
@@ -437,6 +445,12 @@ test "aggregateVerificationKeys: Lagrange-in-exponent recovers the master vk" {
     const agg2 = try aggregateVerificationKeys(allocator, &subset2);
     defer agg2.deinit(allocator);
     try std.testing.expect(g2Eql(agg2.alpha, keys.master_vk.alpha));
+
+    const twice = [_]VerificationKeyShare{ keys.vk_shares[1], keys.vk_shares[2], keys.vk_shares[1] };
+    try std.testing.expectError(error.DuplicateIndex, aggregateVerificationKeys(allocator, &twice));
+    var zero = subset;
+    zero[2].index = 0;
+    try std.testing.expectError(error.InvalidIndex, aggregateVerificationKeys(allocator, &zero));
 }
 
 test "SecretKey/SecretKeyShare.deinit zeroes the secret Fr material" {

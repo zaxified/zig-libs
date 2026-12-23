@@ -42,7 +42,10 @@ pub fn Permutation(comptime inst: params.Instance) type {
         const mds = params.mdsRow(inst);
         const rc = params.roundConstants(inst);
 
-        /// Round constants for the first half-round of round `r`.
+        /// Round constants for the first half-round of round `r`. Here, in
+        /// `ark2` and in `applyRound`, `r` is below `rounds`: a round index is a
+        /// constant of the program, and a larger one is an index out of bounds
+        /// (undefined behaviour in ReleaseFast).
         pub fn ark1(r: usize) *const [inst.m]gl.Fe {
             return @ptrCast(rc[r * 2 * inst.m ..][0..inst.m]);
         }
@@ -85,7 +88,7 @@ pub fn Permutation(comptime inst: params.Instance) type {
             for (state, ark) |*s, k| s.* = gl.add(s.*, k);
         }
 
-        /// One RPO round.
+        /// One RPO round, `r < rounds` (see `ark1`).
         pub fn applyRound(state: *State, r: usize) void {
             applyMds(state);
             addConstants(state, ark1(r));

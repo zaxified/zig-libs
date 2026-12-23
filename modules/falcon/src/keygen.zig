@@ -46,7 +46,8 @@ pub fn Keygen(comptime Ring: type) type {
         /// (f, g, F, G) plus its precomputed ffSampling tree. `G` and the
         /// tree are never part of the wire secret-key encoding (see
         /// `toSecretKeyBytes`) — they are only held here, for signing.
-        /// Filled by `generate`; the fields are not checked again, so a key
+        /// Filled by `generate`, or from a decoded key by `SecretKey.signingKey`
+        /// (`root.zig`); the fields are not checked again, so a key
         /// written by hand must satisfy `ffsampling.Tree`'s precondition.
         pub const SigningKey = struct {
             f: [Ring.n]i8,
@@ -124,17 +125,41 @@ pub fn Keygen(comptime Ring: type) type {
             return burn.run(burn.by(Ring.logn, burn.keygen_burn), KeygenError!void, generateBody, .{ rng, sk, h });
         }
 
+        /// The signing key of a decoded secret key (f, g, F): recovers G and
+        /// checks the basis as key generation does (`ntru.Ntru.complete`).
+        /// `sk` is zeroed on error; the stack the work dirtied is zeroed.
+        pub fn fromParts(
+            sk: *SigningKey,
+            f: *const [Ring.n]i8,
+            g: *const [Ring.n]i8,
+            big_f: *const [Ring.n]i8,
+        ) error{InvalidBasis}!void {
+            return burn.run(burn.by(Ring.logn, burn.keygen_burn), error{InvalidBasis}!void, fromPartsBody, .{ sk, f, g, big_f });
+        }
+
+        fn fromPartsBody(sk: *SigningKey, f: *const [Ring.n]i8, g: *const [Ring.n]i8, big_f: *const [Ring.n]i8) error{InvalidBasis}!void {
+            errdefer sk.secureZero();
+            var basis: N.Basis = undefined;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&basis));
+            try N.complete(f, g, big_f, &basis);
+            fill(sk, &basis);
+        }
+
+        inline fn fill(sk: *SigningKey, basis: *const N.Basis) void {
+            sk.f = basis.f;
+            sk.g = basis.g;
+            sk.big_f = basis.big_f;
+            sk.big_g = basis.big_g;
+            ffsampling.buildTree(Ring, &sk.tree, &basis.f, &basis.g, &basis.big_f, &basis.big_g);
+        }
+
         fn generateBody(rng: std.Random, sk: *SigningKey, h: *Ring.Poly) KeygenError!void {
             errdefer sk.secureZero();
             var basis: N.Basis = undefined;
             defer std.crypto.secureZero(u8, std.mem.asBytes(&basis));
             try N.generate(rng, &basis); // NTRUGen + NTRUSolve (ntru.zig)
             h.* = try Ring.computePublic(&basis.f, &basis.g); // REUSED, already KAT-verified
-            sk.f = basis.f;
-            sk.g = basis.g;
-            sk.big_f = basis.big_f;
-            sk.big_g = basis.big_g;
-            ffsampling.buildTree(Ring, &sk.tree, &basis.f, &basis.g, &basis.big_f, &basis.big_g);
+            fill(sk, &basis);
         }
     };
 }

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — google/distributed_point_functions and libfss (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (217/221, 4 eq) · src 98b89f1dc7ff0e7e
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (219/223, 4 eq) · src 68171dc69d68d862
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FSS_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (equal root seeds refused, evaluator ranges and buffer lengths are errors; LOW in Backlog)
 
@@ -582,6 +582,8 @@ read). The checks stand at the public boundary, not in the per-leaf walk. The as
 **Source re-pin 2026-12-22 (no run, `658668f62749d310` → `98b89f1dc7ff0e7e`):** only a doc comment moved back
 to its declaration (`Key.fromBytesTagged`'s error set in `dpf.zig`); the ctgrind source digests follow it, counts unchanged.
 
+**Delta mutation 2026-12-23 (the seed check of `Mpf`):** 2 mutants, 2 killed, 0 open. One survived the first run; the seed test now covers every pair.
+
 ## Backlog / deferred
 
 ### Performance note: wide integer loads/stores (2026-12-05, shield, ReleaseFast)
@@ -593,9 +595,6 @@ fill their storage, `u72`/`u200`, keep `std.mem`) is used by `prg.zig` `convert`
 and the key codecs. Interleaved ABAB, 6 rounds, pinned core, `Dpf` over fixed-key AES, 2^14 domain, best-of-40 per
 round: `evalFull` L=8 35.8 -> 24.5 ns/pt, L=16 45.9 -> 24.9 ns/pt, L=32 60.2 -> 28.8 ns/pt (round spread <= 1.5 ns);
 single-point `eval` L=8 455 -> 369 ns, L=16/L=32 unchanged within spread (357-366 vs 369; 376-380 vs 353-356).
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `group.Vector.get` / `Tuple` component helpers take an index without a check (a component index `>= k` is an out-of-range shift).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Mpf`'s own distinctness check compares seeds with `std.mem.eql`, which stops at the first difference; `dpf.requireDistinctSeeds` does not.
 
 ## Anchoring
 

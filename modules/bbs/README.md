@@ -111,6 +111,11 @@ and an array with a zero in it is refused (`error.RandomScalarCountMismatch`),
 so every proof needs its own draw. Two proofs from one draw would reveal the
 signature and the undisclosed messages.
 
+`disclosed_indexes` is strictly ascending (`error.DisclosedIndexesNotAscending`).
+`proofVerify` does work linear in the proof's length; a verifier that takes
+proofs from the network compares the length with
+`Proof.encodedLen(hidden message count)` first.
+
 ## Secrets and the stack
 
 The secret entry points take secrets by pointer (`sk: *const SecretKey`,

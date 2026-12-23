@@ -70,11 +70,16 @@ inline fn signMask(d: u64) u64 {
     return @bitCast(@as(i64, @bitCast(d)) >> 63);
 }
 
+/// `a + b mod q` for `a, b < q < 2^62`. The operands are not checked: a larger
+/// one gives a result `>= q`, or overflows the sum (a panic in safe builds,
+/// undefined in ReleaseFast).
 pub fn addMod(a: u64, b: u64, q: u64) u64 {
     const s = a + b; // a,b < q < 2^62 ⇒ s < 2^63, no overflow
     return csub(s, q);
 }
 
+/// `a - b mod q` for `a, b < q < 2^62`. The operands are not checked: a larger
+/// one gives a wrong result.
 pub fn subMod(a: u64, b: u64, q: u64) u64 {
     const d = a -% b; // a,b < q < 2^62: bit 63 of d is set iff a < b
     return d +% (q & signMask(d)); // see `csub`
@@ -84,7 +89,8 @@ pub fn subMod(a: u64, b: u64, q: u64) u64 {
 /// oracle** `Modulus`/`Shoup` are differentially tested against (and used by
 /// the cold setup paths `powMod`/`invMod`/`isPrime`/`primitive2NthRoot`, where
 /// the precompute would cost more than it saves). Hot paths must use
-/// `Modulus` or `Shoup`.
+/// `Modulus` or `Shoup`. `q` must not be 0: this divides by it (a panic in safe
+/// builds, undefined in ReleaseFast), as do `powMod`, `invMod` and `Shoup.init`.
 pub fn mulMod(a: u64, b: u64, q: u64) u64 {
     const p: u128 = @as(u128, a) * @as(u128, b);
     return @intCast(p % q);
@@ -161,6 +167,8 @@ pub const Shoup = struct {
     w: u64,
     wp: u64,
 
+    /// Requires `w < q`: asserted, so a larger `w` panics in safe builds and
+    /// gives wrong products in ReleaseFast.
     pub fn init(w: u64, q: u64) Shoup {
         std.debug.assert(w < q);
         return .{ .w = w, .wp = @truncate((@as(u128, w) << 64) / q) };
@@ -174,7 +182,7 @@ pub const Shoup = struct {
 };
 
 /// `base^exp mod q` by square-and-multiply. Not constant-time (public
-/// exponents only — twiddle/table setup, never a secret).
+/// exponents only — twiddle/table setup, never a secret). `q` must not be 0.
 pub fn powMod(base: u64, exp: u64, q: u64) u64 {
     var result: u64 = 1 % q;
     var b = base % q;
@@ -222,7 +230,9 @@ pub fn isPrime(n: u64) bool {
 /// Find a primitive `2N`-th root of unity `psi` mod `q` (i.e. `psi^N == -1`),
 /// the twiddle base for the negacyclic NTT. Requires `q` prime and
 /// `2N | (q-1)`. Deterministic: scans `a = 2,3,...` and returns the first
-/// `a^((q-1)/2N)` of exact order `2N`.
+/// `a^((q-1)/2N)` of exact order `2N`. `q >= 1`, and `n` a power of two below
+/// `2^63`; neither is checked here (`Ntt.init` checks both before the call):
+/// `n = 0` divides by zero, `q = 0` underflows.
 pub fn primitive2NthRoot(q: u64, n: usize) !u64 {
     const two_n: u64 = 2 * @as(u64, n);
     if ((q - 1) % two_n != 0) return error.NoRootExists;

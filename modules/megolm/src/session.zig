@@ -148,6 +148,10 @@ pub const OutboundSession = struct {
     /// ratchet by one (spec: "After each message is encrypted, the
     /// ratchet is advanced"). Caller owns the returned `Message`
     /// (`msg.deinit(allocator)`).
+    ///
+    /// The index is 32 bits and wraps to 0 after 2^32 messages, as in libolm.
+    /// No message key repeats, but receivers refuse the rewound index
+    /// (`error.MessageIndexTooOld`); start a new session long before.
     pub fn encrypt(self: *OutboundSession, allocator: std.mem.Allocator, plaintext: []const u8) !Message {
         return burn.runInferred(burn.session_burn, encryptBody, .{ self, allocator, plaintext });
     }
@@ -326,6 +330,10 @@ pub const InboundGroupSession = struct {
     /// Verify the signature, locate the ratchet, verify the MAC, then
     /// decrypt. See this file's module doc comment for why these are four
     /// distinct typed errors. Caller owns the returned plaintext.
+    ///
+    /// The fast-forward cache may move although the MAC then fails: only a
+    /// message the sender signed gets that far, and older indices still derive
+    /// from the first-known ratchet, which stays. No message is lost.
     ///
     /// **`signing_key_verified` is advisory-only and NOT consulted here.**
     /// The Ed25519 signature this function checks proves the message was

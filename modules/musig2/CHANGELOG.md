@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `partialSigAgg` returns `error.InvalidPartialSignature` when the number of partial signatures is not the number of keys in `ctx`; it returned a signature that no verifier accepts. Docs: checking every part with `partialSigVerify` is quadratic, `nonceGen` leaves a `pk` of another key to `sign`.
 - **2026-12-22** — **BREAKING:** `nonceGen` takes `rand_prime: *[32]u8` and consumes it: the buffer is zeroed on every
   call, and an all-zero one is `error.InvalidNonce`. The same `rand'` twice gave the same secret nonce twice, which
   costs the secret key. Migration: pass a mutable buffer filled with fresh random bytes for each call.

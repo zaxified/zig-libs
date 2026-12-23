@@ -61,7 +61,12 @@ pub fn Xmss(comptime cfg: suite.Config, comptime tree_height: u5, comptime wire_
             root: [n]u8,
             /// Public seed SEED for keys/bitmasks.
             pub_seed: [n]u8,
-            /// BDS auth-path traversal state; kept in lockstep with `idx`.
+            /// BDS auth-path traversal state; kept in lockstep with `idx`. Its
+            /// offsets and levels are used as indices without a check, so bytes
+            /// read back from storage that can be damaged must be verified (a
+            /// checksum or MAC over the whole key) before they become a
+            /// `SecretKey`, or left out: with `.bds = .{}` the state is rebuilt
+            /// from the seeds on the next `sign`.
             bds: BdsState,
 
             /// Wipe the two secret seeds. `SecretKey` is a value type with no
@@ -550,6 +555,10 @@ pub fn Xmss(comptime cfg: suite.Config, comptime tree_height: u5, comptime wire_
         /// recomputing it O(2^h). The emitted signature is byte-identical to
         /// a from-scratch auth-path build. Errors with KeyExhausted once all
         /// 2^h one-time keys are used.
+        ///
+        /// Not for two threads on one key: racing calls can sign with the same
+        /// leaf, which allows forgeries, and corrupt the traversal state, whose
+        /// fields are indices. `SigningKey.sign` holds a lock.
         ///
         /// Zeroes the stack the computation used before returning, on the
         /// error path too (see `burn.zig`).

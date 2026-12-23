@@ -330,13 +330,16 @@ noinline fn publicKeyUnburned(sk: *const SecretKey) PublicKey {
 /// `int_to_string(ctr, 1)` genuinely cannot represent 256, so exhausting
 /// the loop is a `@panic`, not a caller-observable error.
 pub fn encodeToCurve(pk_string: PublicKey, alpha_string: []const u8) PublicKey {
+    // Everything before the counter is hashed once: the counter comes last, and
+    // `alpha_string` can be long.
+    var prefix = Sha512.init(.{});
+    prefix.update(&[_]u8{suite_string});
+    prefix.update(&[_]u8{0x01}); // encode_to_curve_domain_separator_front
+    prefix.update(&pk_string);
+    prefix.update(alpha_string);
     var ctr: u16 = 0;
     while (ctr < 256) : (ctr += 1) {
-        var st = Sha512.init(.{});
-        st.update(&[_]u8{suite_string});
-        st.update(&[_]u8{0x01}); // encode_to_curve_domain_separator_front
-        st.update(&pk_string);
-        st.update(alpha_string);
+        var st = prefix;
         st.update(&[_]u8{@intCast(ctr)}); // ctr_string = int_to_string(ctr, 1)
         st.update(&[_]u8{0x00}); // encode_to_curve_domain_separator_back
         var hash_string: [64]u8 = undefined;

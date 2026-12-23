@@ -6,7 +6,7 @@
 
 **Scope:** core — drand/tlock v1.2.0 (`tle`, Go) (surveyed 2026-09-30; mvp -> core 2026-10-06 after the age layer landed and a whole Go-`tle` file decrypts byte-exactly)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (133/146, 13 eq) · src a6f7a2e0fb95799d
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (141/154, 13 eq) · src 6594fdf189ec36d4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `tlock-age-file` at scale 100 = 2,000 runs, one pairing-heavy encrypt plus up to four decrypts each, TLOCK_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (encryptions consume their randomness; STREAM shape and length errors instead of asserts)
 
@@ -356,18 +356,13 @@ The remaining `unreachable`s follow lengths the module computed itself.
 - **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 24 mutants, 24 killed, 0 open. Two survived the first run
   and got a test: the randomness check of `encryptStream` when only the file key is missing (`encrypt` refuses a missing
   `sigma` by itself), and `Randomness.isUsed` for a missing `sigma`.
+- **Delta mutation 2026-12-23 (the refused beacon key at infinity and the armor streams):** 8 mutants, 8 killed, 0 open.
 - **Delta mutation 2026-11-25:** 74 mutants over the changes since 2026-11-17 (the armored stream); 65 killed, 7 equivalent, 2 unobservable (age-level burns with no spilled secret to observe). `encryptStream` / `decryptStream` got stack probes for both schemes. One mutant is killable only by a ReleaseSafe bounds check and was run in a Safe build.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a beacon public key at infinity is accepted** — an encryption to it opens
-  with any signature. No chain publishes one, and `drand.parseInfo` refuses it; a caller that decodes a key itself does
-  not get the refusal here. Fix: an error member of `EncryptError`, one comparison per call.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `age.ArmorWriter.finish` called twice** writes a second END line, which
-  `dearmor` refuses. Fix: a finished flag and `error.WriteFailed`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): reading an `age.ArmorReader` again after `ReadFailed`** continues behind the
-  bad line. The payload's own tags still refuse the file. Fix: keep `err` and answer it again.
+Nothing open.
 
 ## Anchoring
 

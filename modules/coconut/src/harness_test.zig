@@ -96,7 +96,7 @@ test "POSITIVE CONTROL: psVerifyPlain accepts Lagrange aggregation, rejects Lagr
     const good = try BrokenCoconut.aggregateLagrange(&indices, &partials);
     try std.testing.expect(cred.psVerifyPlain(kk.master_vk, good, &attrs));
     // ...and byte-matches the single-signer oracle (Lagrange reconstructs x+Σmᵢyᵢ).
-    const oracle = try cred.psSignWithSecret(&kk.master_sk, h, &attrs);
+    const oracle = try cred.psSignWithSecret(&kk.master_sk, p, &attrs);
     try std.testing.expect(g1Eql(good.s, oracle.s));
 
     // The Lagrange-ignoring aggregation is CAUGHT by the pairing check.

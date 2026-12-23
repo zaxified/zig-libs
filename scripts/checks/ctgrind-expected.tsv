@@ -381,8 +381,8 @@ ct25519	ReleaseFast	x25519	1	0	f3648fece5a6a4c9	8af2fe8213b778aa
 # ct25519 sign (2026-11-25): signEd25519 with the seed tainted; 0 in-file (the R = O verdict is declassified, R is the
 # returned signature's public half; without the declassify that branch is 1 in-file context, measured).
 ct25519	ReleaseFast	sign	1	0	9e034a0b2943693c	d582fbce54fcf8d1
-decaf448	ReleaseFast	scalarmul	1	0	89ee227f5f43c8f1	77a1bd1038ca1053
-decaf448	ReleaseFast	invert	1	0	28dac2687f0a4b4a	3108a171dc3725b6
+decaf448	ReleaseFast	scalarmul	1	0	201ab16070d1082e	77a1bd1038ca1053
+decaf448	ReleaseFast	invert	1	0	333e931e1c4f8d5f	3108a171dc3725b6
 # ecvrf prove 3 -> 0 (4db1e627): the three contexts were try-and-increment
 # branches on H, which is derived from the PUBLIC key. The harness now
 # declassifies Y, so what remains is a claim about the secret alone.
@@ -394,8 +394,8 @@ decaf448	ReleaseFast	invert	1	0	28dac2687f0a4b4a	3108a171dc3725b6
 # "x = 0 with sign bit 1" refusal inside Edwards25519.fromBytes, reached via
 # stringToPoint and via verify's decode of H: public alpha only, and the same
 # refusal stringToPoint already made itself.
-ecvrf	ReleaseFast	prove	1	0	4ee511666bbe0b29	f676793e0800a787
-ecvrf	ReleaseFast	verify	1	>=1	4ee511666bbe0b29	087c8ff4d336d9b1
+ecvrf	ReleaseFast	prove	1	0	2a8b974a074a0eed	f676793e0800a787
+ecvrf	ReleaseFast	verify	1	>=1	2a8b974a074a0eed	087c8ff4d336d9b1
 # ecvrf P-256 suites (2026-11-21): x = SK tainted through KeyPair.init + prove, Y declassified.
 # 10 in-file contexts each, all verdicts, none a branch on a digit of x or k (--stacks):
 # init: Scalar.fromBytes range verdict on SK (:86), isZero (:88), Y = x*B rejectIdentity
@@ -404,8 +404,8 @@ ecvrf	ReleaseFast	verify	1	>=1	4ee511666bbe0b29	087c8ff4d336d9b1
 # verdicts (RFC 6979's re-derive loop, as p256's own sign row); fromBytes range verdict on the
 # published challenge c (:154). Lines as of 2026-12-22, when the SK check of prove moved to its
 # start and became an error (contexts re-read with --stacks: the same ten).
-ecvrf	ReleaseFast	p256_tai	1	10	3b2145797e2de579	663bc7677e9568a2
-ecvrf	ReleaseFast	p256_sswu	1	10	3b2145797e2de579	f76f0676dd5adaed
+ecvrf	ReleaseFast	p256_tai	1	10	145b4751c4997f14	663bc7677e9568a2
+ecvrf	ReleaseFast	p256_sswu	1	10	145b4751c4997f14	f76f0676dd5adaed
 ed448	ReleaseFast	full	1	3	0cddbe27f24c4815	5853bb35135afb85
 ed448	ReleaseFast	ladder	1	0	76021f6217987e2f	43db8426e0d6c6e7
 # ed448 condsub (2026-12-16): `scalar.add` on two tainted canonical scalars, i.e. one `condSubBy`.
@@ -524,19 +524,19 @@ k256	ReleaseFast	field	1	0	9c5fdd3356dee680	4f13cccddea81376
 #                base point, which let LLVM fold `mul`'s per-call table (not
 #                the ECDH binary).
 #   ecdsa 10 -> 11   16/11/5/0 (G7 19a05328, `sign` handles R.x >= n).
-k256	ReleaseFast	mul	1	1	8b9b858dd97f1b51	6721fcb36b5e2ecd
-k256	ReleaseFast	comb	1	1	8b9b858dd97f1b51	cdfc5773d52775d3
-k256	ReleaseFast	sign	1	11	2c37d37ee6d37f69	bb06c2ed85209b8d
+k256	ReleaseFast	mul	1	1	2ccde04560e3fad1	6721fcb36b5e2ecd
+k256	ReleaseFast	comb	1	1	2ccde04560e3fad1	cdfc5773d52775d3
+k256	ReleaseFast	sign	1	11	cb1078c58005407b	bb06c2ed85209b8d
 # Zig 0.17.0 (2026-10-18): ecdsa 11 -> 10 (decrease). One of signInner's five own contexts
 # (ecdsa_recover.zig) is gone in the LLVM 22 build; every other context has the same shape (the
 # harness frame now prints as `ctgrind_harness.main`). Normalised --stacks diff vs B0.
-k256	ReleaseFast	ecdsa	1	10	7f7f149fae2ee443	8ff4812d21149442
+k256	ReleaseFast	ecdsa	1	10	18595b5bbaaafe38	8ff4812d21149442
 # k256 2026-11-21 — the blinded fixed-base paths (`Blinding`, libsecp256k1's context randomisation): scalar/key AND
 # the whole blinding state tainted. combblind = comb's one `rejectIdentityOneBranch` (on the final s·G); the
 # reduction of s + (n − b) is masked integer arithmetic (std's `Scalar.fromBytes64` read 2 more, removed).
-k256	ReleaseFast	combblind	1	1	8b9b858dd97f1b51	31b63b5e1ab5d793
-k256	ReleaseFast	signblind	1	11	2c37d37ee6d37f69	9bb769bcd1b73254
-k256	ReleaseFast	ecdsablind	1	10	7f7f149fae2ee443	cdc0d7699f169fcf
+k256	ReleaseFast	combblind	1	1	2ccde04560e3fad1	31b63b5e1ab5d793
+k256	ReleaseFast	signblind	1	11	cb1078c58005407b	9bb769bcd1b73254
+k256	ReleaseFast	ecdsablind	1	10	18595b5bbaaafe38	cdc0d7699f169fcf
 # montint — all three dispatch sizes clean, no residual. `small` (L=4) and
 # `portable` (L=16) were DEFECT rows at 7 and 5 when the harness was added:
 # ReleaseFast lowered `condSubTop`'s masked select, and `sub`'s masked add-back,
@@ -689,9 +689,9 @@ slhdsa	ReleaseFast	seed	1	4	960caaf9efdcbd42	e0fdde7f5c62a2d6
 # them only as the harness doc says (an honest consequence, not a secret the signature hides).
 # Signing is not constant-time hardened (SPEC.md); seed 4 SAME.
 slhdsa	ReleaseFast	prf	1	9	960caaf9efdcbd42	e0fdde7f5c62a2d6
-falcon	ReleaseFast	sign	1	<=133	dfb5610ceef96982	3f5a6dbb61a76d9d
-falcon	ReleaseFast	sign_expanded	1	<=133	dfb5610ceef96982	3f5a6dbb61a76d9d
-bls12_381	ReleaseFast	field	1	1	89daf930572ca392	c1e8a3c184eada53
+falcon	ReleaseFast	sign	1	<=133	7f4fc5c446a237c1	3f5a6dbb61a76d9d
+falcon	ReleaseFast	sign_expanded	1	<=133	7f4fc5c446a237c1	3f5a6dbb61a76d9d
+bls12_381	ReleaseFast	field	1	1	df10ed371b1360c8	c1e8a3c184eada53
 # 2026-10-02 — Fr off std.crypto.ff, bls12_381 ctSelect + Fp2.isZero barriers.
 # `Fr` (bls12_381, bn254) is now `montint.Field`; ff branched on secrets in
 # ReleaseFast (montint `ffcontrol`). The old counts here held two contexts per
@@ -716,8 +716,8 @@ bls12_381	ReleaseFast	field	1	1	89daf930572ca392	c1e8a3c184eada53
 # the authorities); ibe's Miller loop over `d_id` (the pairing makes no
 # constant-time claim — ibe SPEC); and the FO re-encryption compare in ibe/tlock
 # decrypt (`std.mem.eql`, accept/reject public by the code's own comment).
-bls12_381	ReleaseFast	g1_scalarmul	1	2	ddcf4a94c9562410	b53b0d7808e48c1c
-bls12_381	ReleaseFast	g2_scalarmul	1	2	2e37e8e178702d16	7f4e15a241002b3f
+bls12_381	ReleaseFast	g1_scalarmul	1	2	3a61a28f244dc772	b53b0d7808e48c1c
+bls12_381	ReleaseFast	g2_scalarmul	1	2	69b46f6b5ea5cbbc	7f4e15a241002b3f
 # Re-pin 2026-09-15. Every moved bound below was diffed context-by-context
 # against a --stacks run of the tree at 0c0ef527:
 #   bip340 sign 79 -> 80   The F5 seam (f3c75612) moved sign's body into
@@ -796,12 +796,12 @@ blindrsa	ReleaseFast	sign	1	4	9cebace56a7e11e3	4d5e3740a158032d
 # rangeproof.zig, the IPA transcript replay and challenge products moved into
 # `ipa.replayChallenges`/`challengeProducts`, verifier side only). Both rows
 # re-measured unchanged.
-bulletproofs	ReleaseFast	rangeproof	1	0	59cf409f8b1d5c4d	RANDOMIZED
-bulletproofs	ReleaseFast	ipa	1	0	d9a6ac8c4d94d55a	2ade41bb2f418497
+bulletproofs	ReleaseFast	rangeproof	1	0	cec46e6b69ce6f1e	RANDOMIZED
+bulletproofs	ReleaseFast	ipa	1	0	dfa81465d0a03f8b	2ade41bb2f418497
 # bulletproofs party (2026-11-23): mpc.Party init + applyBitChallenge + applyPolyChallenge with v and
 # gamma tainted, fixed public challenges. 0 in-file, 4 witness (the printed share). RANDOMIZED for the
 # same reason as rangeproof: init draws alpha/rho/s_L/s_R/tau1/tau2 from the Io.
-bulletproofs	ReleaseFast	party	1	0	dd235c33ea91550c	RANDOMIZED
+bulletproofs	ReleaseFast	party	1	0	059b6962ee175eb8	RANDOMIZED
 # paillier 2026-10-02 — decrypt, gPow and the homomorphic products moved onto
 # montint.DynModint; the L-function is DynModint.divExact (Hensel) instead of
 # std.math.big.int divFloor. crt 325 -> 2, noncrt 133 -> 3, mul 9 -> 0,
@@ -809,10 +809,10 @@ bulletproofs	ReleaseFast	party	1	0	dd235c33ea91550c	RANDOMIZED
 # error.InvalidCiphertext: decrypt's `x = 0` and `x - 1` not a multiple of n
 # (both rows), plus noncrt's malformed-key `lambda = 0`. mul lost its
 # `k.isZero()` short-circuit (montint gives c^0 = 1).
-paillier	ReleaseFast	crt	1	2	f1efbb41e394e405	ca16fc01b4ebb44c
-paillier	ReleaseFast	noncrt	1	3	f1efbb41e394e405	ca16fc01b4ebb44c
-paillier	ReleaseFast	mul	1	0	f1efbb41e394e405	b2221403ad3dad41
-paillier	ReleaseFast	addm	1	0	f1efbb41e394e405	526f0de009c0cbfb
+paillier	ReleaseFast	crt	1	2	08e0fff9199a53b9	ca16fc01b4ebb44c
+paillier	ReleaseFast	noncrt	1	3	08e0fff9199a53b9	ca16fc01b4ebb44c
+paillier	ReleaseFast	mul	1	0	08e0fff9199a53b9	b2221403ad3dad41
+paillier	ReleaseFast	addm	1	0	08e0fff9199a53b9	526f0de009c0cbfb
 # paillier keygen (2026-10-03) — fromPrimes (checked factors) on the harness's
 # 1024-bit p, q, tainted. λ = montint.nt.lcm, µ = λ⁻¹ mod n (inverse), the CRT
 # exponents by nt.divExact + reduction, the Garner coefficient by inverse,
@@ -851,7 +851,7 @@ paillier	ReleaseFast	addm	1	0	f1efbb41e394e405	526f0de009c0cbfb
 # paillier keygen <=314 -> exact 270 (2026-11-21): three --check runs with the harness's fixed
 # seed measured 270 in-file / 272 total each time, so the count is deterministic and is pinned
 # exactly; every context is one of the classes listed above.
-paillier	ReleaseFast	keygen	1	270	f1efbb41e394e405	61a35e2d95a376cf
+paillier	ReleaseFast	keygen	1	270	08e0fff9199a53b9	61a35e2d95a376cf
 # tlock/ibe re-pinned 2026-09-16, after 32e751ad (inversion-free Miller loop):
 # tlock fp12pow 8 -> 2, tlock decrypt 11 -> 3, ibe decrypt 14 -> 7. The counts
 # FELL because the Miller loop stopped inverting -- 32e751ad dropped
@@ -875,16 +875,16 @@ paillier	ReleaseFast	keygen	1	270	f1efbb41e394e405	61a35e2d95a376cf
 # fp12pow, and the pairing final-exp inv, (the FO
 # re-encryption compare: toBytesCompressed + mem.eql) for decrypt; the leaves
 # are in bls12_381 (field/fp/fp2/g2.zig) since tlock moved onto it.
-tlock	ReleaseFast	fp12pow	1	5	7f39cd1dd70efb18	b904bd817d356db7
-tlock	ReleaseFast	decrypt	1	8	7f39cd1dd70efb18	3a939f7ff5b39d03
-tlock	ReleaseFast	fp12pow_g2	1	3	7f39cd1dd70efb18	f9eec98083832b27
-tlock	ReleaseFast	decrypt_g2	1	6	7f39cd1dd70efb18	3a939f7ff5b39d03
-ibe	ReleaseFast	extract	1	1	d6b5509ef2aa3406	686f0732e74c5ef7
+tlock	ReleaseFast	fp12pow	1	5	5538be702cc5f06b	b904bd817d356db7
+tlock	ReleaseFast	decrypt	1	8	5538be702cc5f06b	3a939f7ff5b39d03
+tlock	ReleaseFast	fp12pow_g2	1	3	5538be702cc5f06b	f9eec98083832b27
+tlock	ReleaseFast	decrypt_g2	1	6	5538be702cc5f06b	3a939f7ff5b39d03
+ibe	ReleaseFast	extract	1	1	6b47a79e4873fc8a	686f0732e74c5ef7
 # Zig 0.17.0 (2026-10-18): decrypt 10 -> 8 (decrease, inlining only): millerLoopBatch's 3
 # contexts are one in multiMillerLoop (merged by inlining), and the FO compare's 2 `eqlBytes`
 # contexts are now 1 there + 1 attributed to decryptBody. Same sites.
-ibe	ReleaseFast	decrypt	1	8	912fda8f280817ce	fb52b6c55cc51706
-ibe	ReleaseFast	fp12pow	1	0	d6b5509ef2aa3406	d2e187260f9f18a2
+ibe	ReleaseFast	decrypt	1	8	395be2d4cbb434ff	fb52b6c55cc51706
+ibe	ReleaseFast	fp12pow	1	0	6b47a79e4873fc8a	d2e187260f9f18a2
 # frost sign 5 -> 13 (audit 2026-10-08): round2Sign now recomputes its own
 # commitments (RFC 9591 §5.2's MUST check) -- the two combMulBase ladders and
 # two Element.fromPoint of round1Commit (the classes the commit row already
@@ -899,8 +899,8 @@ ibe	ReleaseFast	fp12pow	1	0	d6b5509ef2aa3406	d2e187260f9f18a2
 # buffers: the second context is not a second leak. The most the two show is
 # which buffer was all zero. round2Sign's check that a nonce pair was not used
 # before adds none.
-frost	ReleaseFast	commit	1	10	f8b93a2c37d50db8	94a2e96655c4ce21
-frost	ReleaseFast	sign	1	15	f8b93a2c37d50db8	1da8c496388f45b0
+frost	ReleaseFast	commit	1	10	e3e229dfc14481b8	94a2e96655c4ce21
+frost	ReleaseFast	sign	1	15	e3e229dfc14481b8	1da8c496388f45b0
 # Zig 0.17.0 (2026-10-18): sign 101 -> 103 (bound <=101 -> <=103), BENIGN (public input). k256
 # `Fe.fromBytes`'s `v >= p` test (field.zig) now shows under BOTH `XOnlyPublicKey.fromBytes`
 # and `lift` inside musig2 `cpoint` (x3 each, was x3): LLVM 22 no longer folds lift's repeated
@@ -908,7 +908,7 @@ frost	ReleaseFast	sign	1	15	f8b93a2c37d50db8	1da8c496388f45b0
 # parse of the signer's own public key and public nonce -- values the signer publishes, tainted
 # because the harness derives them from the secrets. One group.add context in mulPublicGlv gone
 # (inlining). musig2 SPEC.md CT note.
-musig2	ReleaseFast	sign	1	<=103	3c395b3a1d191ce2	2a2f275cd0c5c7c5
+musig2	ReleaseFast	sign	1	<=103	85cce4937f5a9a97	2a2f275cd0c5c7c5
 # musig2 detsign (2026-11-21, new row): `deterministicSign` with the secret key and `rand` tainted (the nonces are derived
 # inside, so there is no SecNonce to taint). 194 total, 192 in-file, 2 witness, 0 unattributed. The in-file contexts are the
 # `sign` row's classes (the mandatory self-verify, 4 `Fe.fromBytes`/`sqrt` re-parses of the published pubnonce and key,
@@ -917,7 +917,7 @@ musig2	ReleaseFast	sign	1	<=103	3c395b3a1d191ce2	2a2f275cd0c5c7c5
 # the `isZero` verdict on each derived nonce (2, root.zig `if (k[0].isZero() or k[1].isZero()) return error.InvalidNonce`,
 # fail-closed at 2^-256) and the re-parse of the published pubnonce and the aggregate of the other signers' nonces (public).
 # No branch on the key or a nonce that is not a final verdict. musig2 SPEC.md CT note.
-musig2	ReleaseFast	detsign	1	<=192	3c395b3a1d191ce2	220709ea2784e7e8
+musig2	ReleaseFast	detsign	1	<=192	85cce4937f5a9a97	220709ea2784e7e8
 # taproot secret 10 -> 9 (re-pin 2026-09-15). The row was already stale at
 # 0c0ef527: a --stacks run of that tree reads 9, with the SAME context set as
 # today. The source pin never moved, so the drop came from a dependency before
@@ -961,16 +961,16 @@ spake2plus	ReleaseFast	verifierfinish	1	6	277c47794bc94e5e	dbdff43379a90cf5
 # now), made affine (toAffine) and encoded -- plus the
 # zero-check of the blinding scalar r1 (next to r2.inv). Every
 # context is on a value the proof publishes or on "is this random scalar 0".
-bbs	ReleaseFast	sign	1	3	d255e68a69428998	0929643a5972b8ba
-bbs	ReleaseFast	proofgen	1	15	d255e68a69428998	464ac571cf1943c2
-coconut	ReleaseFast	authority_sign	1	2	37e5fff7c4e1206b	3492f1201b641f09
+bbs	ReleaseFast	sign	1	3	e46c3de8a30b52be	0929643a5972b8ba
+bbs	ReleaseFast	proofgen	1	15	e46c3de8a30b52be	464ac571cf1943c2
+coconut	ReleaseFast	authority_sign	1	2	902f1509cad1a067	3492f1201b641f09
 coconut	ReleaseFast	user_issue	1	17	4c78f60de0bdc28f	af24664cb307a403
 # Count 27 -> 26 on 2026-10-09 (dead-stack sweep: proveCredential's body runs one
 # frame down under `burn.run`, `Entropy.scalar` writes in place). --stacks diff vs
 # the base: every context is the same site renamed (proveCredentialFrom ->
 # proveBody < run@burn.zig) except the Fr.fromBytes rejection-sampler context
 # reached from Entropy.scalar, 5 -> 4 distinct chains. No new site.
-coconut	ReleaseFast	user_show	1	26	37e5fff7c4e1206b	286e5ea12d924b29
+coconut	ReleaseFast	user_show	1	26	902f1509cad1a067	286e5ea12d924b29
 # coconut blind issuance (2026-11-21): three targets over blind.zig (paper section 4.3), read
 # context by context from a --stacks run.
 # blind_prepare 45 = user's private attributes + every random draw (o, k_i, witnesses) tainted:
@@ -993,9 +993,9 @@ coconut	ReleaseFast	user_show	1	26	37e5fff7c4e1206b	286e5ea12d924b29
 #   points (blindSignBody's a, b) + the harness's encoding of them (2). The proof check runs
 #   before the share is read.
 # unblind 2 = ElGamal secret d tainted: `toAffine` identity verdict of s + the harness's encoding.
-coconut	ReleaseFast	blind_prepare	1	42	4e45b20b866450ba	15befcc0e62b9977
-coconut	ReleaseFast	blind_sign	1	4	4e45b20b866450ba	3bfff44503633af4
-coconut	ReleaseFast	unblind	1	2	4e45b20b866450ba	77d4ab19fd73fe6f
+coconut	ReleaseFast	blind_prepare	1	42	36d0c04d194e5c45	15befcc0e62b9977
+coconut	ReleaseFast	blind_sign	1	4	36d0c04d194e5c45	3bfff44503633af4
+coconut	ReleaseFast	unblind	1	2	36d0c04d194e5c45	77d4ab19fd73fe6f
 # hpke x25519 (2026-11-01): X25519 moved from std to ct25519 -- std's curve25519.zig isZero context is gone (ct25519's identity check is constant time): x25519 1->0 / 2->0 in-file, xwing 2->1.
 hpke	ReleaseFast	x25519_decap	1	0	dd2c9585ba4f7a67	c0cee0a8c6bf72c3
 hpke	ReleaseFast	x25519_authdecap	1	0	dd2c9585ba4f7a67	05af25d1d0e3943d
@@ -1045,7 +1045,7 @@ hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
 xeddsa	ReleaseFast	sign	1	1	61816f20065b086f	b2a0053066d93a75
 # 2026-12-06 — doubleratchet generic over Suite (default suite byte-identical): same counts, same contexts (std X25519 ladder + chachapoly tag verdict) -> digest re-pinned. CBC-HMAC / chains paths have no ctgrind target yet.
 # 2026-12-06 — fromBytes accepts a fresh init-from-chain sender (decoder only): same contexts, digest re-pinned.
-doubleratchet	ReleaseFast	ratchet	1	2	cf7d013655d83a9e	92ab00fad0ce5c41
+doubleratchet	ReleaseFast	ratchet	1	2	001355ce7915ff26	92ab00fad0ce5c41
 # sphinx construct 10 -> 8 (re-pin 2026-09-15): its two ECDH `k256.mul` calls
 # (core.zig `deriveHopSecretsBody`) read 2 contexts each on the old ladder and 1 each now --
 # `rejectIdentity` at group.zig via `mulInner`, exactly k256/mul's 2 -> 1.
@@ -1090,7 +1090,7 @@ ctap2pin	ReleaseFast	one	1	5	035b0f294dcf4bd4	12de2588e792c80e
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 ctap2pin	ReleaseFast	two	1	5	035b0f294dcf4bd4	4f76909ff534c3cc
 ctap2pin	ReleaseFast	token	1	0	035b0f294dcf4bd4	076a3a6729a924b0
-fss	ReleaseFast	gen	1	0	8f7d8217c253b6e9	b40b02f9cf423f05
+fss	ReleaseFast	gen	1	0	1ac50a5273adef1d	b40b02f9cf423f05
 # Was `>=1` and a confirmed defect: `dpf.zig`'s xorMasked compiled to
 # `test $0x1,%r9b` / `je` on the secret control bit at THIS call site while
 # staying branch-free at genWithSeeds'. Fixed by laundering the mask through
@@ -1100,15 +1100,15 @@ fss	ReleaseFast	gen	1	0	8f7d8217c253b6e9	b40b02f9cf423f05
 # `key.cw_final & (0 -% @as(Elem, t))` (dpf.zig) compiled to `test $0x1,%r13b` / `je` over the
 # load of cw_final -- a jump on the secret final control bit. Every secret-bit mask over an `Elem`
 # now goes through `secretMask` (asm-laundered word, dpf.zig); back to 0.
-fss	ReleaseFast	eval	1	0	8f7d8217c253b6e9	da79011b1ab46d96
-bfv	ReleaseFast	keygen	1	<=29	6a986e1a0ccdd7e3	85d334608120f4fc
-bfv	ReleaseFast	encrypt	1	<=17	6a986e1a0ccdd7e3	e4cdbb1aa2e9c9dc
-bfv	ReleaseFast	decrypt	1	<=6	6a986e1a0ccdd7e3	51de1d1011ed3c4c
-tfhe	ReleaseFast	keygen	1	0	8c530e4dfed31d2e	69d480284dbfd7e8
-tfhe	ReleaseFast	encrypt	1	0	8c530e4dfed31d2e	01f895b45b944863
-tfhe	ReleaseFast	decrypt	1	0	8606c3d979962240	3d8c08984d3541f6
-tfhe	ReleaseFast	bootstrap	1	0	34dd87f02fc527de	88cf61492d6e15bc
-tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
+fss	ReleaseFast	eval	1	0	1ac50a5273adef1d	da79011b1ab46d96
+bfv	ReleaseFast	keygen	1	<=29	b6ba896f7d102a1f	85d334608120f4fc
+bfv	ReleaseFast	encrypt	1	<=17	b6ba896f7d102a1f	e4cdbb1aa2e9c9dc
+bfv	ReleaseFast	decrypt	1	<=6	b6ba896f7d102a1f	51de1d1011ed3c4c
+tfhe	ReleaseFast	keygen	1	0	6a2b4956b46e7208	69d480284dbfd7e8
+tfhe	ReleaseFast	encrypt	1	0	6a2b4956b46e7208	01f895b45b944863
+tfhe	ReleaseFast	decrypt	1	0	fbf82c153652c4af	3d8c08984d3541f6
+tfhe	ReleaseFast	bootstrap	1	0	3818f23ea0cc378f	88cf61492d6e15bc
+tfhe	ReleaseFast	noise	1	0	3385c172d9096843	57f844d8aeb1660a
 # threshold_ecdsa -- the module makes no constant-time claim (see its
 # ctgrind_harness.zig); the row is a measurement, kept so a change in it is seen.
 # 2026-12-07: the GG20 rows (share nonce betaprime fac pimod piprm prime auxgen
@@ -1132,7 +1132,7 @@ tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
 # those listed here and below. The portable extras: the echo-hash compare in `round2` (`mem.eql`,
 # public, +2 in keygen and refresh) and `k256`'s `rejectIdentity` split in two on a public point
 # (`glvCombine`, +5 in reshare). No context in a table select.
-threshold_ecdsa	ReleaseFast	reshare	1	<=110	5e7b243ea66cb7e7	2d7bccb3fa55f5a8
+threshold_ecdsa	ReleaseFast	reshare	1	<=110	4bbde9e4ed86febe	2d7bccb3fa55f5a8
 # 2026-12-12: rows for the protocol parties (grade evidence). One party (index 0) with its
 # secrets and every byte it draws tainted, clean peers; what it broadcasts is declassified
 # where it is finished (`common.declassify`). Measured in-file: prims 4, keygen 48, refresh 57,
@@ -1152,11 +1152,11 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	5e7b243ea66cb7e7	2d7bccb3fa55f5a8
 # `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
 # `aux` leaves the peer's public work out (a whole two-party run takes ~33 min here; target
 # `auxparty`, by hand, 2026-12-12: 115 contexts, the same classes). `aux` ~10 min and `sign` ~5 min per run, three runs each.
-threshold_ecdsa	ReleaseFast	prims	1	4	8ac06a79631cdecf	78a8046a1e0205d7
-threshold_ecdsa	ReleaseFast	keygen	1	<=60	8ac06a79631cdecf	088bc4e9906e8505
-threshold_ecdsa	ReleaseFast	refresh	1	<=70	8ac06a79631cdecf	90c521a32c157100
-threshold_ecdsa	ReleaseFast	sign	1	<=190	8ac06a79631cdecf	e580dc5bbf4e20f5
-threshold_ecdsa	ReleaseFast	aux	1	<=125	8ac06a79631cdecf	6cf803c908ed8914
+threshold_ecdsa	ReleaseFast	prims	1	4	4d51045743462d5f	78a8046a1e0205d7
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	4d51045743462d5f	088bc4e9906e8505
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	4d51045743462d5f	90c521a32c157100
+threshold_ecdsa	ReleaseFast	sign	1	<=190	4d51045743462d5f	e580dc5bbf4e20f5
+threshold_ecdsa	ReleaseFast	aux	1	<=125	4d51045743462d5f	6cf803c908ed8914
 # 2026-12-13: `confirm` = `confirmation.make`, the proof of the new share that closes a refresh or a
 # reshare (the share, the nonce and its randomness tainted; `R` and the response are published).
 # Measured in-file: 7 native, 7 at `-Dcpu=x86_64`, all of the classes above: std
@@ -1167,7 +1167,7 @@ threshold_ecdsa	ReleaseFast	aux	1	<=125	8ac06a79631cdecf	6cf803c908ed8914
 # secret: LLVM turned std's bitmask select `cmovznzU64` (in `pcSelect`, the table lookup of `mul`)
 # into `test $0x100 / je` for one limb, taken by whether a nibble of the secret scalar is 1 (read
 # in the disassembly). That is why the module multiplies on `k256`.
-threshold_ecdsa	ReleaseFast	confirm	1	<=12	5d4d169d14d51b48	8f3b868dfa91d624
+threshold_ecdsa	ReleaseFast	confirm	1	<=12	81ebafef665bc73e	8f3b868dfa91d624
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return
@@ -1295,8 +1295,8 @@ cookies	ReleaseFast	topen	1	2	b9b25d90743a6a64	c63e696876bcc630
 # SPEC.md says the soft fallback leaks the query index. A row whose colour
 # depends on the gate's CPU says nothing. ⛔ So a green `query` row is NOT a
 # claim about the default instantiation on a soft-AES target.
-pir	ReleaseFast	query	1	1	5499baed7c5338fc	0dba0d89ed6fb4ab
-pir	ReleaseFast	reconstruct	1	1	f05077b431b7ccee	b6ecd96f96e9b339
+pir	ReleaseFast	query	1	1	c718df654f61cca2	0dba0d89ed6fb4ab
+pir	ReleaseFast	reconstruct	1	1	2246647d32f6ce45	b6ecd96f96e9b339
 # ── opaque and bip32: first harnesses, 2026-09-16 (A1 opaque M5, bip32 M6) ──
 # First pinned 2026-09-15. Each target taints ONE party's secrets, and the
 # other party runs untainted first, so nothing public on the wire counts as
@@ -1401,12 +1401,12 @@ aesgcm	ReleaseFast	generic	1	6	da19e0e1cf3f90e4	b60805fea700d105
 # the default Pippenger MSM, variable-time in the witness by design (SPEC.md
 # § 5b item 4); 26 in-file when pinned, bound >=10 so a compiler change in
 # the bucket loop does not turn the control red for nothing.
-groth16	ReleaseFast	zkprove_ct	1	6	7c922ebcb68442f1	928bc8e1cc116243
+groth16	ReleaseFast	zkprove_ct	1	6	15d8c4599b4aa179	928bc8e1cc116243
 # Zig 0.17.0 (2026-10-18): zkprove_vt 26 -> 54 in-file (bound >=10 holds). All added contexts are
 # the Pippenger `small` path's per-bit `if ((byte >> bit) & 1 == 1)` (msm.zig) and its zero/one
 # shortcuts, at more instruction addresses: LLVM 22 unrolls the 8-bit loop (19 jumps in the
 # ReleaseFast binary). Variable-time in the witness by design (SPEC § 5b item 4); zkprove_ct 6 SAME.
-groth16	ReleaseFast	zkprove_vt	1	>=10	7c922ebcb68442f1	928bc8e1cc116243
+groth16	ReleaseFast	zkprove_vt	1	>=10	15d8c4599b4aa179	928bc8e1cc116243
 # ripemd160 (2026-10-09) — unkeyed, so the MESSAGE is tainted: a hashed preimage
 # or key fed through hash160 is the case a branch in `compress` would leak.
 # hash: one-shot at 0/1/55/56/64/1000 B + a 3-chunk stream; hash160: std
@@ -1722,7 +1722,7 @@ quic-crypto	ReleaseFast	chacha	1	4	f74c914ae4ff7144	d1cf9a5cadb2a284
 # (b64ct.zig, one branch at the end). pickle 26 = the AEAD verdict 2, std Ed25519 keygen/sign on
 # the decrypted seed, and parsing of the decrypted pickle (checkFrame,
 # counters, Ratchet.advanceTo to the stored index, the public-key compare).
-megolm	ReleaseFast	msg	1	16	6865328bde1c822a	505eb3dc7b45f5cd
+megolm	ReleaseFast	msg	1	16	34e3d38c8e3e5e19	505eb3dc7b45f5cd
 # 2026-10-17 (dedupe wave 3): skey 26 -> 23 — the private b64ct.zig became the b64ct
 # module, whose verdict is declassified by contract (`public`); the 3 verdict contexts
 # (b64ct.zig) are gone, nothing else moved.
@@ -1740,8 +1740,8 @@ megolm	ReleaseFast	msg	1	16	6865328bde1c822a	505eb3dc7b45f5cd
 # 2026-12-06 (later): the strict check moved to ct25519.verifyEd25519Dalek (shared with olm): skey 31 -> 32.
 # The verify contexts are now ct25519's verifyTailFast (wNAF digits, table loads, the 4A small-order
 # test), its fromBytes of A and R and the verdicts -- all over the session key's public key and R. BENIGN.
-megolm	ReleaseFast	skey	1	32	6865328bde1c822a	a22db1b8b5220a74
-megolm	ReleaseFast	pickle	1	26	6865328bde1c822a	f06f4b1b938d2036
+megolm	ReleaseFast	skey	1	32	34e3d38c8e3e5e19	a22db1b8b5220a74
+megolm	ReleaseFast	pickle	1	26	34e3d38c8e3e5e19	f06f4b1b938d2036
 # mls (2026-10-10, suite 0x0001) — ks: deriveEpoch with init/commit/PSK
 # secrets tainted; tree: every node secret, ratchet base, Ratchet and Window
 # under a tainted encryption secret; priv: protectPrivate with the content
@@ -1756,10 +1756,10 @@ megolm	ReleaseFast	pickle	1	26	6865328bde1c822a	f06f4b1b938d2036
 # contexts (sign's KeyMismatch compare, pcMul16 rejectIdentity) are gone from
 # priv (4 -> 2) and group (2 -> 0); the cpu=x86_64 rows (5, 3: std's portable
 # field added one) now equal native and were dropped.
-mls	ReleaseFast	ks	1	0	d9bf90008b3f7a6d	cbdae823f31fa99e
-mls	ReleaseFast	tree	1	0	d9bf90008b3f7a6d	22ea84b82599122e
-mls	ReleaseFast	priv	1	2	d9bf90008b3f7a6d	616cb338b933af50
-mls	ReleaseFast	group	1	0	fb568d9451a7bc27	f4c3dc710c6be88a
+mls	ReleaseFast	ks	1	0	2f4449b1cc3749a8	cbdae823f31fa99e
+mls	ReleaseFast	tree	1	0	2f4449b1cc3749a8	22ea84b82599122e
+mls	ReleaseFast	priv	1	2	2f4449b1cc3749a8	616cb338b933af50
+mls	ReleaseFast	group	1	0	65921819c49826f9	f4c3dc710c6be88a
 mls	ReleaseFast	mldsa	1	<=57	1fc3e02a07bc2456	504d4cc942d46149
 # otp (2026-10-10) — code: the shared secret through hotp/totp/hotpFmt/
 # totpVerify for SHA-1/256/512. FIX: the RFC 4226 dynamic truncation read
@@ -1956,18 +1956,18 @@ sha2	ReleaseFast	hmac	1	0	63d27dca03449c91	f0186875cfa058e3
 # base-w digit of H_msg(r, root, idx, M), and r = PRF(SK_PRF, idx) is
 # tainted though it is PUBLISHED in the signature. An artefact of tainting
 # SK_PRF, not a leak.
-xmss	ReleaseFast	sign	1	2	2d0956185cf3961b	eb0cb3d6777ae4c6
+xmss	ReleaseFast	sign	1	2	90e04c4cfef190b7	eb0cb3d6777ae4c6
 # lms (2026-10-10) — lms: H5/W4 keygen + 2 signs; hss: 2-level H5/W4 keygen
 # + 2 signs; seed tainted. lms 4 / hss 6 = the LM-OTS chain loop (core.zig `otsSign`)
 # whose count is a digit of Q = H(I||q||D_MESG||C||msg); C is derived from
 # the seed but published in the signature. Same artefact as xmss.
 # 2026-11-23 (RFC 9858 sets, hash dispatched per family): hss 6 -> 4, the same
 # otsSign chain-loop context at one code location instead of two inlined copies.
-lms	ReleaseFast	lms	1	4	7ab3fd4a75d0be9a	570900fe0d49b5a9
-lms	ReleaseFast	hss	1	4	7ab3fd4a75d0be9a	43dd64bf2e77e52a
+lms	ReleaseFast	lms	1	4	16993341a8a434b0	570900fe0d49b5a9
+lms	ReleaseFast	hss	1	4	16993341a8a434b0	43dd64bf2e77e52a
 # RFC 9858 sets (2026-11-23): SHAKE256/256 and SHA-256/192 H5/W4, the same 4 otsSign chain-loop contexts.
-lms	ReleaseFast	shake	1	4	7ab3fd4a75d0be9a	7e6656d92a385acb
-lms	ReleaseFast	n24	1	4	7ab3fd4a75d0be9a	7444bf492bb5ddf0
+lms	ReleaseFast	shake	1	4	16993341a8a434b0	7e6656d92a385acb
+lms	ReleaseFast	n24	1	4	16993341a8a434b0	7444bf492bb5ddf0
 # timelock_envelope (2026-10-10) — kdf: s_time + s_pq through deriveKeys and
 # deriveStreamKey: 0. env: Envelope128 seal (randomness + plaintext tainted)
 # and open (HQC dk tainted). 8, none in this module's own code: the AEAD
@@ -1975,8 +1975,8 @@ lms	ReleaseFast	n24	1	4	7ab3fd4a75d0be9a	7444bf492bb5ddf0
 # tlock.encrypt (h3 scalar reduction, g2 toAffine inversion and compressed
 # encoding of U = r*G2, which is the PUBLIC ciphertext half) 5, HQC's
 # dkParse fixed-weight rejection sampling on the decapsulation key 2.
-timelock_envelope	ReleaseFast	kdf	1	0	0223eb41621fc9bc	1dd423b6c587c4a7
-timelock_envelope	ReleaseFast	env	1	8	0223eb41621fc9bc	eb40a7f3ed6eaa0a
+timelock_envelope	ReleaseFast	kdf	1	0	bd856517d7c902af	1dd423b6c587c4a7
+timelock_envelope	ReleaseFast	env	1	8	bd856517d7c902af	eb40a7f3ed6eaa0a
 # snmp (2026-10-10) — kdf: password through passwordToUserKey + localizeKey
 # (MD5, SHA-1); auth: localized key through computeDigestInto, all six
 # protocols; aes: AES-128-CFB privacy round trip. All 0. des: DES-CBC
@@ -2465,8 +2465,8 @@ saml	ReleaseFast	sign	1	45	043b67a3a38eac25	88075a41bcf0b2bb
 # A1/A2 -- std soft AES: secret-indexed masked S-box loads in the key expansion (A1); where
 # control/trap are pinned, std's undefined bitsliced padding (A2, untainted). Measured 2026-11-18,
 # -mcpu=x86_64.
-fss	ReleaseFast	gen	1	0	8f7d8217c253b6e9	b40b02f9cf423f05	cpu=x86_64 control=4 trap=4
-fss	ReleaseFast	eval	1	0	8f7d8217c253b6e9	da79011b1ab46d96	cpu=x86_64 control=2 trap=2
+fss	ReleaseFast	gen	1	0	1ac50a5273adef1d	b40b02f9cf423f05	cpu=x86_64 control=4 trap=4
+fss	ReleaseFast	eval	1	0	1ac50a5273adef1d	da79011b1ab46d96	cpu=x86_64 control=2 trap=2
 # 2026-12-08: aesgcm/aesccm/quic-crypto/aeskw/aeadframe build their AES-128/256 schedules through `aesct`;
 #   on cpu=x86_64 std's `soft.zig` sbox_lookup contexts are gone and each in-file count equals the module's
 #   AES-NI row (oscore 80/81 -> 0/1 on 2026-12-12, when it moved to aesccm, so its cpu= rows are gone; aesgcm 226->6, aesccm 192->8, quic-crypto aes 84->4, aeskw 694->12, aeadframe aes 157->5).
@@ -2609,11 +2609,11 @@ jwe	ReleaseFast	pbes2	1	27	c1bb8210d83f4c99	45882587fad30673	cpu=x86_64 control=
 # harness printHex); with nothing tainted a report there is an `undefined`-padding context by construction, never a
 # secret one. The mechanism of the rise (the old control saw 1) was not traced with --track-origins; the trap total (108)
 # is unchanged.
-megolm	ReleaseFast	msg	1	18	6865328bde1c822a	505eb3dc7b45f5cd	cpu=x86_64 control=14 trap=108
+megolm	ReleaseFast	msg	1	18	34e3d38c8e3e5e19	505eb3dc7b45f5cd	cpu=x86_64 control=14 trap=108
 # 2026-12-06 (later), portable: ct25519.verifyEd25519Dalek (std tail without MULX): skey 42 -> 36, msg trap
 # 111 -> 108 -- fewer std mulDoubleBasePublic contexts than megolm's former edverify + std verifyStrict. BENIGN.
-megolm	ReleaseFast	skey	1	36	6865328bde1c822a	a22db1b8b5220a74	cpu=x86_64
-megolm	ReleaseFast	pickle	1	28	6865328bde1c822a	f06f4b1b938d2036	cpu=x86_64
+megolm	ReleaseFast	skey	1	36	34e3d38c8e3e5e19	a22db1b8b5220a74	cpu=x86_64
+megolm	ReleaseFast	pickle	1	28	34e3d38c8e3e5e19	f06f4b1b938d2036	cpu=x86_64
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): xmlenc portable in-file cbc 72 -> 16, kw 182 -> 4; control (16/6)
 # and trap (16/6) totals unchanged. A1 is gone (0 soft.zig frames). Per --stacks, cbc 16 (+ 2 printHex witness): A2 14 (shared
 # with the control) = xmlenc `aesCbcDecrypt` root.zig:1169/1170 alloc / mmap / memcpy sized by the decrypted plaintext length
@@ -2664,11 +2664,11 @@ tls13	ReleaseFast	x25519mlkem768_server	1	1	744d59b89491d5d8	3335c00d4dcdf9e5	cp
 coconut	ReleaseFast	user_issue	1	23	4c78f60de0bdc28f	af24664cb307a403	cpu=x86_64
 # coconut blind_prepare +6 on the portable lane (2026-11-21): the same bls12_381 fp.zig sqrt shape as
 # user_issue above, reached through hash-to-curve of the published cm.
-coconut	ReleaseFast	blind_prepare	1	48	4e45b20b866450ba	15befcc0e62b9977	cpu=x86_64
+coconut	ReleaseFast	blind_prepare	1	48	36d0c04d194e5c45	15befcc0e62b9977	cpu=x86_64
 # paillier keygen on the portable lane (2026-11-21): 260 in-file in one CTGRIND_CPU=x86_64 run (the native
 # row is 270, deterministic over three runs). Measured once only, so this row keeps a bound;
 # its contexts were not re-read frame by frame (the bound is the native exact count).
-paillier	ReleaseFast	keygen	1	<=270	f1efbb41e394e405	61a35e2d95a376cf	cpu=x86_64
+paillier	ReleaseFast	keygen	1	<=270	08e0fff9199a53b9	61a35e2d95a376cf	cpu=x86_64
 # voprf p384-server (+4 at p384 field.zig, objdump of the x86_64 harness, 2026-11-18): all 4 are
 # `Use of uninitialised value of size 8` at 0x10d9c0d `mov (%rsi),%r12`, the first load of the out-of-
 # line `mulPortable` through a pointer to the wNAF table point. Callers: group.zig addAffineVt
@@ -2693,8 +2693,8 @@ webhooksig	ReleaseFast	sign	1	61	99ebf741d5c4c50b	854ae236c5fea038	cpu=x86_64
 # falcon -- the OPEN fpr question (SPEC Threat model: 112 of 133 native contexts in fpr.zig), larger
 # on x86_64: pack +67, add +88, half -26, sampler -12 vs native. A bound, as the native row; not a
 # resolution.
-falcon	ReleaseFast	sign	1	<=222	dfb5610ceef96982	3f5a6dbb61a76d9d	cpu=x86_64
-falcon	ReleaseFast	sign_expanded	1	<=222	dfb5610ceef96982	3f5a6dbb61a76d9d	cpu=x86_64
+falcon	ReleaseFast	sign	1	<=222	7f4fc5c446a237c1	3f5a6dbb61a76d9d	cpu=x86_64
+falcon	ReleaseFast	sign_expanded	1	<=222	7f4fc5c446a237c1	3f5a6dbb61a76d9d	cpu=x86_64
 #
 # chachapoly ReleaseSafe -- the poly1305 positive control (>=1) exists only on the AVX2 lane path; the
 # scalar MAC has no checked lane arithmetic. Dropped for x86_64 with this reason; the other controls
@@ -2706,11 +2706,11 @@ chachapoly	ReleaseSafe	poly1305	1	0	c9e4962406cd23b5	ff3ba8f00b851bdf	cpu=x86_64
 # goldilocks.zig (the k256/montint trap) `permute`, `hash` and `merge` had 147-168
 # contexts (`reduce128`, `condSub`) and `sboxinv` 21: LLVM turned the masks back into
 # jumps on the element. Every target prints its tainted result as the witness.
-rescue	ReleaseFast	permute	1	0	f461b94ca6e7d658	8cf1a644c8fe0d12
-rescue	ReleaseFast	hash	1	0	f461b94ca6e7d658	2b9038eb8f346a3a
-rescue	ReleaseFast	merge	1	0	f461b94ca6e7d658	570fdc96c61a36e0
-rescue	ReleaseFast	sbox	1	0	f461b94ca6e7d658	1c692cc2fb039562
-rescue	ReleaseFast	sboxinv	1	0	f461b94ca6e7d658	1b4260a7113d9ce0
+rescue	ReleaseFast	permute	1	0	3594d663ae55ec57	8cf1a644c8fe0d12
+rescue	ReleaseFast	hash	1	0	3594d663ae55ec57	2b9038eb8f346a3a
+rescue	ReleaseFast	merge	1	0	3594d663ae55ec57	570fdc96c61a36e0
+rescue	ReleaseFast	sbox	1	0	3594d663ae55ec57	1c692cc2fb039562
+rescue	ReleaseFast	sboxinv	1	0	3594d663ae55ec57	1b4260a7113d9ce0
 # hashdigest (2026-11-21) — keyed: blake3Keyed under a tainted 32-byte key over data of 0/63/64/1500 bytes and outputs of 16/32/100;
 # derive: blake3DeriveKey with tainted material (0/32/2000 bytes); blake2b: blake2bVar with a tainted 1/32/64-byte key. All 0 in-file
 # (std's BLAKE3 and our BLAKE2b are in the pattern).

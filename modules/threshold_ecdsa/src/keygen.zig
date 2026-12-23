@@ -173,7 +173,9 @@ const HashCom = struct {
 };
 
 /// `HashCom{sid, party_index, decommitment}` (`threshold.rs:104-111, 216-220`), without
-/// the `hd-wallet` field (`HdWallet.off`).
+/// the `hd-wallet` field (`HdWallet.off`). Linear in the lists of `d`, whose lengths are
+/// checked only after the hash is compared: `codec` bounds them, a caller with a
+/// transport of its own bounds the size of a message.
 pub fn hashCommitment(sid: []const u8, j: u16, d: *const Round2Broad) [32]u8 {
     return hashCommitmentHd(sid, j, d, .off);
 }

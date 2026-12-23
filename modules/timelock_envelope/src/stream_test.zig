@@ -328,6 +328,8 @@ test "sweep: sealStream consumes its randomness, also when the writer fails, and
     var r: std.Io.Reader = .fixed("secret");
     try testing.expectError(error.OutOfMemory, Env.sealStream(testing.failing_allocator, &w, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &rnd));
     try testing.expectEqual(fx.fixedRandomness(), rnd);
+    try testing.expectError(error.InvalidPublicKey, Env.sealStream(testing.failing_allocator, &w, &r, &kp.ek, .identity, fx.seal_round, &rnd));
+    try testing.expectEqual(fx.fixedRandomness(), rnd);
     try testing.expectError(error.WriteFailed, Env.sealStream(testing.allocator, &w, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &rnd));
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&rnd), 0));
 

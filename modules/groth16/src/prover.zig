@@ -365,6 +365,9 @@ fn setupBody(
 ///   - `πC = Σ_{priv} wᵢ·l_query[i] + Σⱼ Hⱼ·h_query[j] + s·πA + r·πB_g1 − r·s·δ·G1`
 ///     where `πB_g1 = (β + R + s·δ)·G1` is `B` computed in `G1`.
 ///
+/// Neither `w[0] == 1` nor that the witness satisfies `sys` is checked; the
+/// proof of one that does not is refused by the verifier.
+///
 /// `rand` is taken by pointer and consumed: once the arguments are accepted
 /// both scalars are zeroed before `prove` returns. The body
 /// runs one frame down and the stack it dirtied (the witness-derived

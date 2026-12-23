@@ -36,7 +36,7 @@ pub const Params = struct {
         if (self.n == 0 or (self.n & (self.n - 1)) != 0) return error.DegreeNotPowerOfTwo;
         if (self.t < 2) return error.PlaintextModulusTooSmall;
         if (self.primes.len == 0) return error.EmptyPrimeChain;
-        const two_n: u64 = 2 * @as(u64, self.n);
+        const two_n: u128 = 2 * @as(u128, self.n); // u128: `n = 2^63` is a power of two
         for (self.primes, 0..) |p, i| {
             if (p >= (@as(u64, 1) << ma.max_prime_bits)) return error.PrimeTooLarge;
             if (!ma.isPrime(p)) return error.NotPrime;
@@ -322,4 +322,7 @@ test "validate rejects n = 0, an empty chain, a prime >= 2^62 and a prime = 1 mo
     try testing.expectError(error.PrimeTooLarge, (Params{ .n = 8, .t = 4, .primes = &.{@as(u64, 1) << 62} }).validate());
     // 41 - 1 = 40: divisible by N = 8, not by 2N = 16.
     try testing.expectError(error.PrimeNotNttFriendly, (Params{ .n = 8, .t = 4, .primes = &.{41} }).validate());
+    // 2n does not fit a u64 (2026-12-23: it overflowed).
+    const top: usize = 1 << (@bitSizeOf(usize) - 1);
+    try testing.expectError(error.PrimeNotNttFriendly, (Params{ .n = top, .t = 4, .primes = &.{17} }).validate());
 }

@@ -337,6 +337,11 @@ fn Suite(comptime is1024: bool) type {
             std.mem.doNotOptimizeAway(&pk_sink);
         }
 
+        noinline fn callSigningKey() void {
+            dec_sink.signingKey(&sk_sink) catch unreachable;
+            std.mem.doNotOptimizeAway(&sk_sink);
+        }
+
         noinline fn callSign() void {
             sig_len = (if (is1024) falcon.signRandomized1024(&cur_sk, msg, rng_state.random(), &nonce_sink, &sig_sink) else falcon.signRandomized(&cur_sk, msg, rng_state.random(), &nonce_sink, &sig_sink)) catch unreachable;
             std.mem.doNotOptimizeAway(&sig_sink);
@@ -538,6 +543,11 @@ fn Suite(comptime is1024: bool) type {
                 needles.reset();
                 keyNeedles(&cur_sk);
                 bad += try run("SecretKey.publicKey" ++ tag, callPublicKey);
+            }
+            {
+                needles.reset();
+                keyNeedles(&cur_sk);
+                bad += try run("SecretKey.signingKey" ++ tag, callSigningKey);
             }
 
             // sign (rng reseeded for every repetition, so the stream replays)

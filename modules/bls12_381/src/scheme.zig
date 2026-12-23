@@ -272,7 +272,8 @@ pub fn Bls(comptime variant: Variant, comptime scheme: Scheme) type {
         /// `AggregateVerify((PK_1..PK_n), (m_1..m_n), signature)` with the
         /// scheme's rogue-key rule:
         ///  • Basic (§3.1.1): INVALID if any two messages are equal — the
-        ///    check is pairwise (`O(n^2)` comparisons, no allocator);
+        ///    check is pairwise (`O(n^2)` comparisons, no allocator), so
+        ///    bound `msgs.len` before the call when a peer chooses it;
         ///  • MessageAugmentation (§3.2.3): each `m_i` is verified as
         ///    `PK_i || m_i`;
         ///  • ProofOfPossession (§3.3.3): plain, the keys' proofs having

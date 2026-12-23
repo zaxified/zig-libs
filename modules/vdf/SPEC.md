@@ -6,7 +6,7 @@
 
 **Scope:** mvp — chiavdf (class-group Wesolowski, the deployed VDF), poanetwork/vdf (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-12-15 (166/178, 12 eq) · src 904ae35ebd8b668d
+**Audit:** review 2026-09-11 · mutation 2026-12-15 (166/178, 12 eq) · src 57244346953c5f77
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean for the codec harness; verify at 1/20 and eval at 1/50 of it (10,000 and 4,000 runs, ~200 and ~80 runs/s), VDF_FUZZ) · ct n/a — every input is public and the code is not constant-time by design (see Caveats in root.zig); the squarings run on montint's Montgomery core, covered by montint's own ctgrind rows; vdf has no harness or row of its own · panic 2026-12-22 (every entry point returns errors or false on bad data; LOW in Backlog)
 
@@ -347,14 +347,14 @@ or `false`; a proof has one fixed length; `t = 0` is the identity delay and veri
 `t`. `eval` and `prove` cost `t` squarings, which is the delay itself: a caller taking `t` from another party bounds it.
 The `unreachable`s left are on lengths and ranges the function produced itself. No code change.
 
+**Source re-pin 2026-12-23 (no run, `904ae35ebd8b668d` → `57244346953c5f77`):** doc comments only, `module-fingerprints` of the module unchanged.
+
 ## Backlog / deferred
 
 The class-group variant and Pietrzak's proof are the two biggest gaps against the
 competition; both are refused above under *What is deliberately not done* with a
-reason, so they are not repeated here as backlog. What is open:
+reason, so they are not repeated here as backlog. Nothing else is open.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `eval` takes a field element on trust: one built for a larger modulus, or left in Montgomery form, reaches a `catch unreachable` in `group_n.toMont`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Vdf(bits).streamingQuotientPow` with `l = 0` overflows its remainder accumulator (`prove` always passes a 256-bit prime).
 
 ## Roadmap
 

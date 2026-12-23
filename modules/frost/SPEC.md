@@ -6,7 +6,7 @@
 
 **Scope:** mvp — ZcashFoundation/frost frost-core 3.0.0, secp256k1 suite only (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-22 (176/187, 11 eq) · src f02f561a5eb1f954
+**Audit:** review 2026-10-08 · mutation 2026-12-23 (183/194, 11 eq) · src 2ce74e1d8788464a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`frost-protocol` at its scale, 1,000), FROST_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; reuse of a nonce pair and of its randomness refused, a zero DKG identifier, the 65535-participant overflow and hand-built scalars fixed; 6 LOW noted)
 
@@ -352,6 +352,8 @@ of the randomness, which the enclosing burn zeroes too, and the two identifier c
 identifier passes both, so either alone refuses a bad one). `vssVerify` over a zero identifier survived the first run;
 the test now uses a constant polynomial, where only the identifier check can refuse.
 
+**Delta mutation 2026-12-23 (the commitment-list check):** 7 mutants, 7 killed, 0 open.
+
 **No-panic sweep 2026-12-22.** Every pub entry point (`h1`..`h5`, `hdkg`, `computeChallenge`, `nonceGenerate`,
 `generateNonces`, the list operations, `deriveInterpolatingValue`, `computeBindingFactors`, `computeGroupCommitment`,
 `round1Commit`, `round2Sign`, `aggregate`, `aggregateVerified`, `verifySignatureShare`, `verify`,
@@ -378,12 +380,7 @@ before. The remaining `unreachable` follow a check in the same function or a val
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregate` accepts another number of shares than commitments** — the signature then fails `verify`; `aggregateVerified` refuses it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `round2Sign` and `aggregate` do not know the threshold** — fewer than `min_participants` signers produce a signature that fails `verify`. frost-core checks `min_signers` from its key package.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): the commitment list is not checked to be sorted** — RFC 9591 makes it a precondition; signers that got different orders produce shares that do not verify.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): quadratic work in the number of participants** — `deriveInterpolatingValue`, `dkg.checkSenders` and the failure path of `aggregateVerified` compare every pair, `secretShareCombine` too; a caller bounds the list it accepts from a Coordinator.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part2` does not consume the round-1 secret package** — calls with different sender lists evaluate the polynomial at more points; `min_signers` of them are the secret. frost-core takes the package by value. The doc comment asks for `deinit` after `part2`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part1` does not consume its proof nonce** — the same nonce and constant coefficient under two identifiers give away the coefficient.
+Nothing open.
 
 ## Roadmap
 

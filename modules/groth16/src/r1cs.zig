@@ -97,7 +97,10 @@ pub const System = struct {
 
     /// Returns `true` iff `witness` satisfies EVERY constraint. `false` for a
     /// witness that is not `num_vars` long and for a constraint that names a
-    /// variable the witness does not have. Runs one frame down and zeroes the stack it
+    /// variable the witness does not have. The constraints are all it looks at:
+    /// `w[0] == 1` is the caller's (`circom.parseWitness` checks it). With
+    /// another value there `true` says nothing about the statement, because a
+    /// verifier fixes the constant at 1 and refuses the proof. Runs one frame down and zeroes the stack it
     /// dirtied (the witness and its dot products are secret).
     pub fn isSatisfied(self: System, witness: []const Fr) bool {
         if (witness.len != self.num_vars) return false;

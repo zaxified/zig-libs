@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **Fix:** `Params.validate` answers `error.PrimeNotNttFriendly` for `n = 2^63`; it overflowed `2 * n`.
 - **2026-12-22** — **BREAKING:** `mul`, `mulRnsNtt`, `mulBehz`, `mulExactRef`
   and `applyGalois` return `ComponentError!Ciphertext`, `tensorExactLift` and
   `tensorAll` return `ComponentError!void` (`error.BadComponentCount`) for an

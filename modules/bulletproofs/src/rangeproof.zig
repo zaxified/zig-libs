@@ -424,16 +424,23 @@ pub const ProveError = error{
     EntropyUnavailable,
     /// The `Io` operation was canceled (same transcript caveat).
     Canceled,
-    /// `gens` is hand-built and unusable: `n` is zero or not a power of two,
+    /// `gens` is unusable: `n` is not a range width (`validWidth`),
     /// `parties` is zero, or a generator vector is shorter than the values
     /// need. Checked before the transcript is touched.
     InvalidGenerators,
 };
 
-/// Whether `gens` can carry `m` values: `n` a nonzero power of two (the
-/// inner-product argument halves it), both vectors at least `n * m` long.
+/// Whether `n` is a width a range claim can have: a power of two, because the
+/// inner-product argument halves it, and at most 128. From 256 bits on every
+/// scalar has an `n`-bit representation, so a proof would say nothing.
+fn validWidth(n: usize) bool {
+    return n != 0 and std.math.isPowerOfTwo(n) and n <= 128;
+}
+
+/// Whether `gens` can carry `m` values: `n` a valid width, both vectors at
+/// least `n * m` long.
 pub fn generatorsCover(gens: Generators, m: usize) bool {
-    if (!std.math.isPowerOfTwo(@max(gens.n, 1)) or gens.n == 0) return false;
+    if (!validWidth(gens.n)) return false;
     const nm = std.math.mul(usize, gens.n, m) catch return false;
     return gens.g_vec.len >= nm and gens.h_vec.len >= nm;
 }
@@ -830,7 +837,7 @@ pub fn verifyMultipleTraced(
 ) bool {
     const n = gens.n;
     const m = commitments.len;
-    if (n == 0 or !std.math.isPowerOfTwo(n)) return false;
+    if (!validWidth(n)) return false;
     if (m == 0 or !std.math.isPowerOfTwo(m) or m > gens.parties) return false;
     const gens_len = std.math.mul(usize, n, gens.parties) catch return false;
     if (gens.g_vec.len != gens_len or gens.h_vec.len != gens_len) return false;
@@ -1016,7 +1023,7 @@ pub const VerifyBatchError = error{ EntropyUnavailable, Canceled };
 /// allocator and OOM rejects, like `verify`.
 pub fn verifyBatch(gens: Generators, io: std.Io, entries: []const BatchEntry) VerifyBatchError!bool {
     const n = gens.n;
-    if (n == 0 or !std.math.isPowerOfTwo(n)) return false;
+    if (!validWidth(n)) return false;
     const gens_len = std.math.mul(usize, n, gens.parties) catch return false;
     if (gens.g_vec.len != gens_len or gens.h_vec.len != gens_len) return false;
     if (entries.len == 0) return true;

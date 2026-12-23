@@ -273,14 +273,26 @@ fn signingExponentBody(out: *Fr, x: *const Fr, ys: []const Fr, attributes: []con
 }
 
 /// A single-signer PS credential `σ = (h, [x + Σ mᵢ yᵢ] h)` from a KNOWN
-/// secret key. REAL, mechanical — the oracle a correct threshold
-/// aggregation must reproduce byte-for-byte. The key comes in by pointer;
-/// the body runs one frame down and the stack it dirtied is zeroed after it
-/// (`burn.zig`). Refuses a wrong attribute count and a base that is the
-/// identity or outside G1 (`[e] T` for a `T` of small order reveals `e` modulo
-/// that order). It cannot see whether `h` belongs to `attributes`: see
-/// `signPartial`, which computes its base itself.
-pub fn psSignWithSecret(sk: *const SecretKey, h: g1.Affine, attributes: []const Fr) CoconutError!Credential {
+/// secret key, `h = parameters.commonBase(attributes)`. REAL, mechanical —
+/// the oracle a correct threshold aggregation must reproduce byte-for-byte.
+/// The base is computed here and is not a parameter, for the reason given at
+/// `signPartial`: two signatures on one base combine into a third.
+///
+/// `error.MismatchedAttributes` unless the key, `parameters` and `attributes`
+/// agree on the attribute count. The key comes in by pointer; the body runs
+/// one frame down and the stack it dirtied is zeroed after it (`burn.zig`).
+pub fn psSignWithSecret(sk: *const SecretKey, parameters: Parameters, attributes: []const Fr) CoconutError!Credential {
+    if (sk.ys.len != attributes.len) return error.MismatchedAttributes;
+    const h = try parameters.commonBase(attributes); // no secret in it, so outside the burned body
+    return burn.run(burn.sign_burn, Credential, psSignBody, .{ sk, h, attributes });
+}
+
+/// **TEST ONLY** — `psSignWithSecret` over a base the caller chooses, to
+/// compare with a blind issuance (`BlindSignRequest.base`). Never in
+/// production: a base used for two attribute vectors forges a third. Refuses a
+/// base that is the identity or outside G1 (`[e] T` for a `T` of small order
+/// reveals `e` modulo that order).
+pub fn psSignWithBaseForTest(sk: *const SecretKey, h: g1.Affine, attributes: []const Fr) CoconutError!Credential {
     if (sk.ys.len != attributes.len) return error.MismatchedAttributes;
     if (g1.Jacobian.fromAffine(h).isIdentity() or !inG1(h)) return error.InvalidEncoding;
     return burn.run(burn.sign_burn, Credential, psSignBody, .{ sk, h, attributes });
@@ -452,7 +464,10 @@ fn signPartialBody(share: *const SecretKeyShare, h: g1.Affine, attributes: []con
 /// (`lagrange.coefficientAtZero`) for authority `j`'s index. The result
 /// must be byte-equal to `psSignWithSecret` under the reconstructed group
 /// key. GATED core. `partials` must have distinct nonzero indices; at
-/// least `t` are required. Caller supplies `t` for the count check.
+/// least `t` are required. Caller supplies `t` for the count check. The work
+/// is quadratic in `partials.len` (cheap index arithmetic; one point
+/// multiplication per partial), so pass no more partials than the deployment
+/// has authorities.
 pub fn aggregateCredential(
     allocator: std.mem.Allocator,
     partials: []const PartialCredential,
@@ -465,16 +480,17 @@ pub fn aggregateCredential(
             return error.InconsistentBase;
     }
     // Public authority indices for the Lagrange coefficients at x = 0.
-    // Duplicate / zero indices are rejected inside `coefficientAtZero`.
     const indices = try allocator.alloc(u64, partials.len);
     defer allocator.free(indices);
     for (indices, partials) |*ix, p| ix.* = p.index;
+    // Duplicate / zero indices, once for the whole set.
+    try lagrange.checkIndices(indices);
 
     // Lagrange-in-EXPONENT: s = Σ [lⱼ] sⱼ = [Σ lⱼ (x(j) + Σ mᵢ yᵢ(j))] h
     // = [x + Σ mᵢ yᵢ] h — byte-equal to the single-signer oracle.
     var acc = g1.Jacobian.identity;
     for (partials) |p| {
-        const l = try lagrange.coefficientAtZero(indices, p.index);
+        const l = lagrange.coefficientChecked(indices, p.index);
         acc = acc.add(g1.Jacobian.fromAffine(p.s).scalarMul(l));
     }
     return .{ .h = h, .s = acc.toAffine() };
@@ -507,6 +523,11 @@ pub fn aggregateCredential(
 /// names the verifier (audience). The proof then verifies only there and
 /// only once per nonce — the replay protection is the verifier's nonce
 /// discipline; an empty context gives none.
+///
+/// **The verification key must come from `VerificationKey.fromBytes`,
+/// `fromSecret` or `aggregateVerificationKeys` over decoded shares.** It is not checked again
+/// here: a `β_i` outside G2 put into the struct by hand (or decoded without the
+/// subgroup check) shows `mᵢ` modulo its small order in `κ`, a hidden attribute included.
 pub fn proveCredential(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -523,7 +544,8 @@ pub fn proveCredential(
 /// **TEST ONLY** — `proveCredential` over a caller-seeded `std.Random`, so a
 /// suite can reproduce a show. Two shows from the same seed leak the hidden
 /// attributes to anyone who sees both (see `proveCredential`'s entropy note).
-/// Production callers want `proveCredential`.
+/// Production callers want `proveCredential`. A constant generator that never
+/// gives a valid nonzero scalar loops forever.
 pub fn proveCredentialSeededForTest(
     allocator: std.mem.Allocator,
     random: std.Random,
@@ -766,14 +788,13 @@ test "psSignWithSecret / psVerifyPlain: valid credential accepted, tamper reject
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(10), frOf(20), frOf(30) };
-    const h = try p.commonBase(&attrs);
-    const cred = try psSignWithSecret(&kk.master_sk, h, &attrs);
+    const cred = try psSignWithSecret(&kk.master_sk, p, &attrs);
 
     try std.testing.expect(psVerifyPlain(kk.master_vk, cred, &attrs));
 
     // tampered s → reject
     var bad = cred;
-    bad.s = g1.Jacobian.fromAffine(cred.s).add(g1.Jacobian.fromAffine(h)).toAffine();
+    bad.s = g1.Jacobian.fromAffine(cred.s).add(g1.Jacobian.fromAffine(cred.h)).toAffine();
     try std.testing.expect(!psVerifyPlain(kk.master_vk, bad, &attrs));
 
     // wrong attribute → reject
@@ -840,7 +861,7 @@ test "SOUNDNESS: a point outside G1 is no credential (no authority signed anythi
     try std.testing.expectError(error.InvalidEncoding, Credential.fromBytes(forged.toBytes()));
     // A signer that takes its base from outside would hand out `[e] T`, i.e.
     // its signing exponent mod the order of T.
-    try std.testing.expectError(error.InvalidEncoding, psSignWithSecret(&kk.master_sk, t, &attrs));
+    try std.testing.expectError(error.InvalidEncoding, psSignWithBaseForTest(&kk.master_sk, t, &attrs));
 
     // Show proof from public data only: σ₁' = T, σ₂' = ν = 1, blinding r = 0
     // (so ν = [0] T and no scalar is reduced mod r against a point of another
@@ -903,7 +924,7 @@ const Fixture = struct {
         try keys.keygenSeededForTest(&kk, allocator, prng.random(), 3, 2, 3);
         errdefer kk.deinit(allocator);
         const attrs = [_]Fr{ frOf(10), frOf(20), frOf(30) };
-        const c = try psSignWithSecret(&kk.master_sk, try p.commonBase(&attrs), &attrs);
+        const c = try psSignWithSecret(&kk.master_sk, p, &attrs);
         return .{ .p = p, .kk = kk, .attrs = attrs, .cred = c };
     }
 
@@ -1192,6 +1213,10 @@ test "aggregateCredential refuses partials whose bases differ only in x or only 
     const a = try signPartial(&f.kk.sk_shares[0], f.p, &f.attrs);
     const b = try signPartial(&f.kk.sk_shares[1], f.p, &f.attrs);
     _ = try aggregateCredential(allocator, &.{ a, b }, 2);
+    try std.testing.expectError(error.DuplicateIndex, aggregateCredential(allocator, &.{ a, a }, 2));
+    var zero = b;
+    zero.index = 0;
+    try std.testing.expectError(error.InvalidIndex, aggregateCredential(allocator, &.{ a, zero }, 2));
     var bx = b;
     bx.h.x = bx.h.x.add(bls.Fp.one);
     try std.testing.expectError(error.InconsistentBase, aggregateCredential(allocator, &.{ a, bx }, 2));
@@ -1325,8 +1350,7 @@ test "Credential / PartialCredential codec round-trips" {
     try keys.keygenSeededForTest(&kk, allocator, prng.random(), 2, 2, 3);
     defer kk.deinit(allocator);
     const attrs = [_]Fr{ frOf(3), frOf(4) };
-    const h = try p.commonBase(&attrs);
-    const cred = try psSignWithSecret(&kk.master_sk, h, &attrs);
+    const cred = try psSignWithSecret(&kk.master_sk, p, &attrs);
 
     const back = try Credential.fromBytes(cred.toBytes());
     try std.testing.expect(g1Eql(back.h, cred.h) and g1Eql(back.s, cred.s));
@@ -1782,19 +1806,26 @@ test "sweep: a wrong attribute count or an unusable base is an error in every si
     defer kk.deinit(allocator);
     const attrs = [_]Fr{ frOf(1), frOf(2), frOf(3) };
     const h = try p.commonBase(attrs[0..2]);
-    const good = try psSignWithSecret(&kk.master_sk, h, attrs[0..2]);
+    const good = try psSignWithSecret(&kk.master_sk, p, attrs[0..2]);
+    try std.testing.expect(g1Eql(good.h, h));
+    try std.testing.expect(g1Eql(good.s, (try psSignWithBaseForTest(&kk.master_sk, h, attrs[0..2])).s));
     for ([_][]const Fr{ attrs[0..1], attrs[0..3] }) |wrong| {
         var e: Fr = undefined;
         try std.testing.expectError(error.MismatchedAttributes, signingExponent(&e, &kk.master_sk, wrong));
-        try std.testing.expectError(error.MismatchedAttributes, psSignWithSecret(&kk.master_sk, h, wrong));
+        try std.testing.expectError(error.MismatchedAttributes, psSignWithSecret(&kk.master_sk, p, wrong));
+        try std.testing.expectError(error.MismatchedAttributes, psSignWithBaseForTest(&kk.master_sk, h, wrong));
         try std.testing.expectError(error.MismatchedAttributes, kappaPlain(kk.master_vk, wrong));
         try std.testing.expect(!psVerifyPlain(kk.master_vk, good, wrong));
         try std.testing.expectError(error.MismatchedAttributes, p.commitAttributes(wrong));
         try std.testing.expectError(error.MismatchedAttributes, p.commonBase(wrong));
     }
     // `[e] T` for a small-order `T` would give `e` modulo that order.
-    try std.testing.expectError(error.InvalidEncoding, psSignWithSecret(&kk.master_sk, cofactorTorsionPoint(), attrs[0..2]));
-    try std.testing.expectError(error.InvalidEncoding, psSignWithSecret(&kk.master_sk, g1.Affine.identity, attrs[0..2]));
+    try std.testing.expectError(error.InvalidEncoding, psSignWithBaseForTest(&kk.master_sk, cofactorTorsionPoint(), attrs[0..2]));
+    try std.testing.expectError(error.InvalidEncoding, psSignWithBaseForTest(&kk.master_sk, g1.Affine.identity, attrs[0..2]));
+    // Parameters for more attributes than the key has.
+    const three = try params_mod.Parameters.generate(allocator, 3);
+    defer three.deinit(allocator);
+    try std.testing.expectError(error.MismatchedAttributes, psSignWithSecret(&kk.master_sk, three, attrs[0..3]));
     // Parameters whose `hs` is not `q` long.
     var odd = p;
     odd.hs = p.hs[0..1];

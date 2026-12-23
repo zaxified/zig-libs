@@ -67,7 +67,8 @@ pub fn elgamalKeyGen(io: std.Io, out: *ElGamalKeyPair) void {
     return burn.run(burn.sign_burn, void, elgamalKeyGenBody, .{ keys.Entropy{ .io = io }, out });
 }
 
-/// **TEST ONLY** — `elgamalKeyGen` over a caller-seeded generator.
+/// **TEST ONLY** — `elgamalKeyGen` over a caller-seeded generator. A constant
+/// one that never gives a valid nonzero scalar loops forever.
 pub fn elgamalKeyGenSeededForTest(random: std.Random, out: *ElGamalKeyPair) void {
     return burn.run(burn.sign_burn, void, elgamalKeyGenBody, .{ keys.Entropy{ .seeded_for_test = random }, out });
 }
@@ -269,7 +270,8 @@ pub fn prepareBlindSign(
 
 /// **TEST ONLY** — `prepareBlindSign` over a caller-seeded generator. Two
 /// requests from one seed share their witnesses and leak the private
-/// attributes by two-transcript extraction.
+/// attributes by two-transcript extraction. A constant generator that never
+/// gives a valid nonzero scalar loops forever.
 pub fn prepareBlindSignSeededForTest(
     allocator: std.mem.Allocator,
     random: std.Random,
@@ -445,6 +447,11 @@ fn blindSignBody(share: *const SecretKeyShare, request: *const BlindSignRequest,
 /// §4.3 `Unblind`: decrypt an authority's `c̃` with the user's ElGamal secret
 /// into the partial credential `(h, b − [d] a)`, ready for
 /// `aggregateCredential`. The key comes in by pointer; the body is burned.
+///
+/// `sig` must come from `BlindSignature.fromBytes` (or `blindSign`), which
+/// refuses a point outside G1; it is not checked again. With an `a` of small
+/// order put in by hand the partial shows `d` modulo that order to whoever
+/// sees it.
 pub fn unblind(kp: *const ElGamalKeyPair, sig: *const BlindSignature) PartialCredential {
     return burn.run(burn.sign_burn, PartialCredential, unblindBody, .{ kp, sig });
 }
@@ -509,7 +516,7 @@ test "blind issuance end to end: 2-of-3 authorities sign hidden attributes; the 
     const attrs = private ++ public;
     try testing.expect(credential.psVerifyPlain(s.kk.master_vk, cred, &attrs));
     // It is the PS signature under the master key on the blinded base.
-    const direct = try credential.psSignWithSecret(&s.kk.master_sk, req.base(), &attrs);
+    const direct = try credential.psSignWithBaseForTest(&s.kk.master_sk, req.base(), &attrs);
     try testing.expect(direct.s.x.eql(cred.s.x) and direct.s.y.eql(cred.s.y));
     // And it shows like a publicly issued credential, hiding the private two.
     const mask = [_]bool{ false, false, true, true };

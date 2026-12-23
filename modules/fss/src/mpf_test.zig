@@ -693,6 +693,13 @@ test "SELF: genWithSeeds rejects byte-identical seeds anywhere among the 2k" {
     var s1c = good[1];
     s1c[0] = good[0][0];
     try testing.expectError(error.SeedReuse, M.genWithSeeds(&alphas, &betas, &good[0], &s1c, &scratch));
+
+    // every pair of the six
+    for (0..6) |i| for (0..i) |j| {
+        var s = good;
+        s[i / 3][i % 3] = s[j / 3][j % 3];
+        try testing.expectError(error.SeedReuse, M.genWithSeeds(&alphas, &betas, &s[0], &s[1], &scratch));
+    };
 }
 
 test "LEAK: with seeds REUSED across instances, the shared index prefix is readable" {

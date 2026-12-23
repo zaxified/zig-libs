@@ -59,6 +59,7 @@ const fpr_ptwo31m1: f64 = @bitCast(@as(u64, 4746794007244308480)); // 2^31-1
 const fpr_mtwo31m1: f64 = @bitCast(@as(u64, 13970166044099084288)); // -(2^31-1)
 const fpr_ptwo63m1: f64 = @bitCast(@as(u64, 4890909195324358656)); // 2^63-1 (rounded)
 const fpr_mtwo63m1: f64 = @bitCast(@as(u64, 14114281232179134464)); // -(2^63-1) (rounded)
+const poly_q: i32 = @import("poly.zig").q;
 const fpr_bnorm_max: f64 = @bitCast(@as(u64, 4670353323383631276)); // 16822.4121
 
 // ---- Small primes for the RNS/CRT big-integer arithmetic ----
@@ -1803,6 +1804,104 @@ pub fn Ntru(comptime Ring: type) type {
             big_g: [Ring.n]i8,
         };
 
+        /// ||(g,-f)||^2 < floor(1.17^2 * q) + 1 = 16823.
+        inline fn shortEnough(f: *const [Ring.n]i8, g: *const [Ring.n]i8) bool {
+            const normf = polySmallSqnorm(f);
+            const normg = polySmallSqnorm(g);
+            const norm = (normf +% normg) | (0 -% ((normf | normg) >> 31));
+            return norm < 16823;
+        }
+
+        /// Orthogonalized-vector norm bound (FP, byte-exact fft). The three
+        /// buffers are scratch the caller wipes.
+        inline fn gramSchmidtShortEnough(
+            f: *const [Ring.n]i8,
+            g: *const [Ring.n]i8,
+            rt1: *[Ring.n]f64,
+            rt2: *[Ring.n]f64,
+            rt3: *[Ring.n]f64,
+        ) bool {
+            const logn = Ring.logn;
+            for (rt1, rt2, f, g) |*x1, *x2, fu, gu| {
+                x1.* = fpr.of(fu);
+                x2.* = fpr.of(gu);
+            }
+            fft.fftRaw(rt1, logn);
+            fft.fftRaw(rt2, logn);
+            fft.polyInvnorm2Fft(rt3, rt1, rt2, logn);
+            fft.polyAdjFft(rt1, logn);
+            fft.polyAdjFft(rt2, logn);
+            fft.polyMulconst(rt1, fpr.q, logn);
+            fft.polyMulconst(rt2, fpr.q, logn);
+            fft.polyMulAutoadjFft(rt1, rt3, logn);
+            fft.polyMulAutoadjFft(rt2, rt3, logn);
+            fft.ifftRaw(rt1, logn);
+            fft.ifftRaw(rt2, logn);
+            var bnorm: f64 = 0.0;
+            for (rt1, rt2) |x1, x2| {
+                bnorm = fpr.add(bnorm, fpr.sqr(x1));
+                bnorm = fpr.add(bnorm, fpr.sqr(x2));
+            }
+            return fpr.lt(bnorm, fpr_bnorm_max);
+        }
+
+        /// Recover G from (f, g, F), which is all the wire encoding holds:
+        /// G = h*F mod q with h = g/f, centred (the reference's
+        /// `complete_private`). Then check what `generate` guarantees and the
+        /// sampler relies on: |G| <= 127, f*G - g*F = q over the integers and
+        /// both norm bounds. `out` gets the whole basis; on error the caller
+        /// wipes it. Only the verdict depends on a branch.
+        pub fn complete(
+            f: *const [Ring.n]i8,
+            g: *const [Ring.n]i8,
+            big_f: *const [Ring.n]i8,
+            out: *Basis,
+        ) error{InvalidBasis}!void {
+            const n = Ring.n;
+            var a = Ring.computePublic(f, g) catch return error.InvalidBasis;
+            defer std.crypto.secureZero(u16, &a);
+            var b: Ring.Poly = undefined;
+            defer std.crypto.secureZero(u16, &b);
+            Ring.fromSmall(&b, big_f);
+            Ring.ntt(&a);
+            Ring.ntt(&b);
+            Ring.pointwiseMul(&a, &b);
+            Ring.intt(&a); // h*F mod q
+            var bad: u32 = 0;
+            out.f = f.*;
+            out.g = g.*;
+            out.big_f = big_f.*;
+            for (a, &out.big_g) |x, *y| {
+                const v: i32 = x;
+                const over = (@divTrunc(poly_q, 2) - v) >> 31; // -1 when v > q/2
+                const w = v - (over & poly_q);
+                // 0 .. 254 for |w| <= 127, anything else has a higher bit.
+                bad |= @as(u32, @bitCast(w + 127)) & ~@as(u32, 0xff);
+                bad |= @intFromBool(w == 128);
+                y.* = @truncate(w);
+            }
+
+            // f*G - g*F mod x^n + 1; |coefficient| <= 2 * 1024 * 128^2 < 2^31.
+            var eq: [n]i32 = @splat(0);
+            defer std.crypto.secureZero(i32, &eq);
+            for (0..n) |i| {
+                for (0..n - i) |j| {
+                    eq[i + j] += @as(i32, out.f[i]) * out.big_g[j] - @as(i32, out.g[i]) * out.big_f[j];
+                }
+                for (n - i..n) |j| {
+                    eq[i + j - n] -= @as(i32, out.f[i]) * out.big_g[j] - @as(i32, out.g[i]) * out.big_f[j];
+                }
+            }
+            eq[0] -= poly_q;
+            for (eq) |x| bad |= @as(u32, @bitCast(x));
+
+            var rt: [3][n]f64 = undefined;
+            defer for (&rt) |*r| std.crypto.secureZero(f64, r);
+            bad |= @intFromBool(!shortEnough(f, g));
+            bad |= @intFromBool(!gramSchmidtShortEnough(f, g, &rt[0], &rt[1], &rt[2]));
+            if (bad != 0) return error.InvalidBasis;
+        }
+
         /// Generate a fresh NTRU basis (reference Zf(keygen)'s loop,
         /// minus the h output — `keygen.zig` recomputes h via the
         /// already-KAT-verified `poly.Ring.computePublic`).
@@ -1862,34 +1961,8 @@ pub fn Ntru(comptime Ring: type) type {
                     }
                 }
 
-                // ||(g,-f)||^2 < floor(1.17^2 * q) + 1 = 16823.
-                const normf = polySmallSqnorm(&basis.f);
-                const normg = polySmallSqnorm(&basis.g);
-                const norm = (normf +% normg) | (0 -% ((normf | normg) >> 31));
-                if (norm >= 16823) continue;
-
-                // Orthogonalized-vector norm bound (FP, byte-exact fft).
-                for (0..n) |u| {
-                    rt1[u] = fpr.of(basis.f[u]);
-                    rt2[u] = fpr.of(basis.g[u]);
-                }
-                fft.fftRaw(&rt1, logn);
-                fft.fftRaw(&rt2, logn);
-                fft.polyInvnorm2Fft(&rt3, &rt1, &rt2, logn);
-                fft.polyAdjFft(&rt1, logn);
-                fft.polyAdjFft(&rt2, logn);
-                fft.polyMulconst(&rt1, fpr.q, logn);
-                fft.polyMulconst(&rt2, fpr.q, logn);
-                fft.polyMulAutoadjFft(&rt1, &rt3, logn);
-                fft.polyMulAutoadjFft(&rt2, &rt3, logn);
-                fft.ifftRaw(&rt1, logn);
-                fft.ifftRaw(&rt2, logn);
-                var bnorm: f64 = 0.0;
-                for (0..n) |u| {
-                    bnorm = fpr.add(bnorm, fpr.sqr(rt1[u]));
-                    bnorm = fpr.add(bnorm, fpr.sqr(rt2[u]));
-                }
-                if (!fpr.lt(bnorm, fpr_bnorm_max)) continue;
+                if (!shortEnough(&basis.f, &basis.g)) continue;
+                if (!gramSchmidtShortEnough(&basis.f, &basis.g, &rt1, &rt2, &rt3)) continue;
 
                 // f must be invertible mod q (h = g/f computable).
                 _ = Ring.computePublic(&basis.f, &basis.g) catch continue;
@@ -2400,4 +2473,97 @@ test "polyBigToFp converts two's-complement limbs, negative ones included" {
     var d: [4]f64 = undefined;
     polyBigToFp(&d, &limbs, 2, 2, 2);
     for (d, want) |got, w| try std.testing.expectEqual(@as(f64, @floatFromInt(w)), got);
+}
+
+test "complete refuses a basis that solves the NTRU equation but breaks one norm bound" {
+    // Both bounds are key generation's own; a basis outside either sends the
+    // sampler out of its precondition although f*G - g*F = q holds.
+    const Ring = @import("poly.zig").Ring512;
+    const N = Ntru(Ring);
+    const S = struct {
+        var pool: [8 * Ring.n + 64]u32 = undefined;
+        var rt: [3][Ring.n]f64 = undefined;
+    };
+    const primes = computePrimes();
+    var prng = std.Random.DefaultPrng.init(0xc0b1);
+    var b: N.Basis = undefined;
+    var out: N.Basis = undefined;
+    var seen = [_]bool{ false, false, false }; // good, only the short bound, only the Gram-Schmidt bound
+    for (0..4000) |_| {
+        if (seen[0] and seen[1] and seen[2]) break;
+        try polySmallMkgauss(prng.random(), &b.f, Ring.logn);
+        try polySmallMkgauss(prng.random(), &b.g, Ring.logn);
+        const short = N.shortEnough(&b.f, &b.g);
+        const gs = N.gramSchmidtShortEnough(&b.f, &b.g, &S.rt[0], &S.rt[1], &S.rt[2]);
+        if (!short and !gs) continue;
+        const class: usize = if (short and gs) 0 else if (gs) 1 else 2;
+        if (seen[class]) continue;
+        _ = Ring.computePublic(&b.f, &b.g) catch continue;
+        if (!solveNtru(Ring.logn, &b.f, &b.g, &b.big_f, &b.big_g, 127, &S.pool, &primes)) continue;
+        seen[class] = true;
+        if (class == 0) {
+            try N.complete(&b.f, &b.g, &b.big_f, &out);
+            try std.testing.expectEqualSlices(i8, &b.big_g, &out.big_g);
+        } else try std.testing.expectError(error.InvalidBasis, N.complete(&b.f, &b.g, &b.big_f, &out));
+    }
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &seen);
+}
+
+test "the short-vector bound: 16822 passes, 16823 does not" {
+    const Ring = @import("poly.zig").Ring512;
+    const N = Ntru(Ring);
+    var f: [Ring.n]i8 = @splat(0);
+    var g: [Ring.n]i8 = @splat(0);
+    f[0] = 127; // 16129
+    g[7] = -26; // + 676
+    f[9] = 4; // + 16
+    g[511] = 1; // = 16822
+    try std.testing.expect(N.shortEnough(&f, &g));
+    f[511] = -1;
+    try std.testing.expect(!N.shortEnough(&f, &g));
+}
+
+test "complete refuses G = -128, which an i8 holds and the NTRU equation accepts" {
+    // Adding k * x^i * (f, g) to (F, G) keeps f*G - g*F = q, so one key gives
+    // bases with any largest coefficient. Key generation's limit is 127.
+    const Ring = @import("poly.zig").Ring512;
+    const N = Ntru(Ring);
+    const S = struct {
+        var out: N.Basis = undefined;
+        var b: N.Basis = undefined;
+        fn shifted(d: *[Ring.n]i32, base: *const [Ring.n]i8, p: *const [Ring.n]i8, k: i32, i: usize) void {
+            for (d, base) |*x, y| x.* = y;
+            for (p, 0..) |y, j| {
+                if (i + j < Ring.n) d[i + j] += k * y else d[i + j - Ring.n] -= k * y;
+            }
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0xc0b2);
+    try N.generate(prng.random(), &S.b);
+    var refused = false;
+    var accepted = false;
+    var k: i32 = 1;
+    while (k <= 24 and !(refused and accepted)) : (k += 1) {
+        for (0..Ring.n) |i| {
+            var bf: [Ring.n]i32 = undefined;
+            var bg: [Ring.n]i32 = undefined;
+            S.shifted(&bf, &S.b.big_f, &S.b.f, k, i);
+            S.shifted(&bg, &S.b.big_g, &S.b.g, k, i);
+            if (std.mem.min(i32, &bf) < -127 or std.mem.max(i32, &bf) > 127) continue;
+            const low = std.mem.min(i32, &bg);
+            if (low < -128 or std.mem.max(i32, &bg) > 127) continue;
+            if (if (low == -128) refused else accepted) continue;
+            var big_f: [Ring.n]i8 = undefined;
+            for (&big_f, bf) |*x, y| x.* = @intCast(y);
+            if (low == -128) {
+                refused = true;
+                try std.testing.expectError(error.InvalidBasis, N.complete(&S.b.f, &S.b.g, &big_f, &S.out));
+            } else {
+                accepted = true;
+                try N.complete(&S.b.f, &S.b.g, &big_f, &S.out);
+                for (S.out.big_g, bg) |x, y| try std.testing.expectEqual(y, @as(i32, x));
+            }
+        }
+    }
+    try std.testing.expect(refused and accepted);
 }

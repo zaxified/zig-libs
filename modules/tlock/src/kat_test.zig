@@ -671,6 +671,16 @@ test "sweep: encrypt and encryptSigG2 consume sigma, and refuse a used one" {
     try std.testing.expectError(error.UsedRandomness, tlock.encryptSigG2(g1.Affine.generator, 1, &m, &sigma));
 }
 
+test "encrypt and encryptSigG2 refuse a public key at infinity and leave sigma alone" {
+    // 2026-12-23: such a ciphertext opened with every round's signature.
+    const m = hexBytes(16, "00112233445566778899aabbccddeeff");
+    const drawn = hexBytes(16, "00000000000000000000000000000001");
+    var sigma = drawn;
+    try std.testing.expectError(error.InvalidPublicKey, tlock.encrypt(g2.Affine.identity, 1, &m, &sigma));
+    try std.testing.expectError(error.InvalidPublicKey, tlock.encryptSigG2(g1.Affine.identity, 1, &m, &sigma));
+    try std.testing.expectEqual(drawn, sigma);
+}
+
 // ── fuzz: Ciphertext.fromBytes / decrypt on hostile ciphertext bytes ────
 //
 // `decrypt` (and the `Ciphertext.fromBytes` decode step in front of it)

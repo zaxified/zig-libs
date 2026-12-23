@@ -77,7 +77,9 @@ pub fn rejectNonCanonical(s: CompressedScalar) ScalarError!void {
 }
 
 /// `a + b (mod l)` — REAL, delegates to `ed448.scalar.add` via `toEd448`/
-/// `fromEd448`.
+/// `fromEd448`. Both canonical (`< l`), not checked: a value of `l` or above
+/// gives a wrong or non-canonical result without an error (`sub` and `negate`
+/// too). Decode a peer's scalar with `rejectNonCanonical` first.
 pub fn add(a: CompressedScalar, b: CompressedScalar) CompressedScalar {
     return fromEd448(ed448.scalar.add(toEd448(a), toEd448(b)));
 }
@@ -106,7 +108,7 @@ pub fn negate(a: CompressedScalar) CompressedScalar {
     return fromEd448(ed448.scalar.add(diff, ed448.scalar.zero));
 }
 
-/// `a - b (mod l)`, both canonical. Constant-time (`negate` then `add`).
+/// `a - b (mod l)`, both canonical (see `add`). Constant-time (`negate` then `add`).
 pub fn sub(a: CompressedScalar, b: CompressedScalar) CompressedScalar {
     return add(a, negate(b));
 }

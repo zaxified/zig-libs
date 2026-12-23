@@ -6,7 +6,7 @@
 
 **Scope:** mvp — xmss-reference (RFC 8391 reference code), go-xmssmt (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-12-22 (282/308, 26 eq) · src 66f505c417db8e68
+**Audit:** review 2026-09-11 · mutation 2026-12-22 (282/308, 26 eq) · src ed03cd6832acae41
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `xmss-sign-verify` at scale 200 = 1,000 runs, each a real signature, XMSS_FUZZ) · ct 2026-10-10 (ctgrind: SK_SEED/SK_PRF through keyGen + 5 signs at h=4; 2 in-file = WOTS chain lengths from H_msg over the PUBLISHED r, an artefact) · panic 2026-12-22 (every pub entry point read; the range assertion of `chain` fixed; 2 LOW noted)
 **Performance:** not measured
@@ -294,6 +294,8 @@ scheme's security argument collapses per-index, not per-signature.
 `sign` call under the lock; 7 killed. A `chain` that accepts the range and does nothing survived the first run; the
 test now also asks that the value changes.
 
+**Source re-pin 2026-12-23 (no run, `66f505c417db8e68` → `ed03cd6832acae41`):** doc comments only, `module-fingerprints` of the module unchanged.
+
 **No-panic sweep 2026-12-22.** Every pub entry point (`keyGen`, `sign`, `buildAuth`, `rootFromSig`, `verify`,
 `PublicKey.toBytes` / `fromBytes`, `SecretKey.zeroize`, `SigningKey.init` / `index` / `zeroize` / `sign`; the suite's
 `prf`, `hashF`, `hashH`, `hashMsg`, `prfKeygen`, `chainStep`, `chain`, `randHash`, `wotsSkGen`, `wotsPkGen`,
@@ -313,8 +315,7 @@ are comptime (tree height, suite shape).
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.bds` restored from damaged storage** — `bds.stackoffset` and the stack levels are used as indices unchecked. README restores with `.bds = .{}`, which has nothing to damage.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): two bare `sign` calls racing** — use the same leaf and can corrupt the traversal state (documented under *Threat notes*; `SigningKey` locks).
+Nothing open.
 
 ## Roadmap
 

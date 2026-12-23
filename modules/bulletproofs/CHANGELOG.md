@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** a generator set of 256 bits or more per value is refused: `error.InvalidGenerators` from the prover, `false` from `verify`, `verifyMultiple` and `verifyBatch`. Every scalar has a 256-bit representation, so such a proof said nothing. Widths of 1 to 128 are unchanged. **Performance:** `Generators.initParties(gpa, 0, parties)` returns at once instead of deriving one empty chain per party.
 - **2026-12-22** — **BREAKING, SECURITY, FIX (HIGH, `mpc`: a party's value and blinding were not protected
   from the dealer):** A dealer that does not follow the protocol could learn an `mpc` party's value and
   commitment blinding. Affected: tags 2026-11-25 to 2026-12-19.

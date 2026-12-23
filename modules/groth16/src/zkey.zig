@@ -70,6 +70,13 @@ pub const Contribution = struct {
     }
 };
 
+/// A proving key. `parse` and `phase2.newZkey` return a consistent one, and
+/// what this module does with those cannot overflow. A key written by hand is
+/// the caller's to keep in the format's limits: `domain_size` a power of two
+/// (`power` of 0 is illegal behaviour), every array the length its section
+/// has and every count below 2^32, `order` a permutation of 1 to 10 (`write`
+/// panics in a safe build and is undefined in ReleaseFast otherwise).
+/// `zkprove` checks the shape again and refuses with `error.InvalidKey`.
 pub const ZKey = struct {
     n_vars: u32,
     n_public: u32,
@@ -127,7 +134,11 @@ pub const ZKey = struct {
     }
 };
 
-pub const Error = ParseError || Allocator.Error;
+pub const Error = error{
+    /// The key's γ or δ is the point at infinity, so its verifying key would
+    /// accept proofs of false statements.
+    DegenerateKey,
+} || ParseError || Allocator.Error;
 
 /// Largest domain BN254's `Fr` has roots of unity for (2-adicity 28).
 pub const max_domain_power = 28;
@@ -136,7 +147,9 @@ pub const max_domain_power = 28;
 /// a verifier or a contribution check consumes — the verifying key's β, γ,
 /// δ and every record's `g2_spx` — are checked in `G2` too
 /// (`error.NotInSubgroup`), so `verifyingKey()` of a parsed key is safe to
-/// hand to `bn254.groth16Verify`. The bulk `b_g2` section (prover only) is
+/// hand to `bn254.groth16Verify`; γ or δ at infinity is `error.DegenerateKey`.
+/// Safe is not trusted: whoever made the key may know its toxic waste, which
+/// only `phase2.verify` over a ceremony answers. The bulk `b_g2` section (prover only) is
 /// not; `phase2.verify` compares it against a freshly derived key.
 /// The result owns its arrays; `bytes` may be freed afterwards.
 pub fn parse(allocator: Allocator, bytes: []const u8) Error!ZKey {
@@ -200,6 +213,7 @@ pub fn parse(allocator: Allocator, bytes: []const u8) Error!ZKey {
         .order = order,
     };
     errdefer z.deinit(allocator);
+    if (z.gamma_g2.infinity or z.delta_g1.infinity or z.delta_g2.infinity) return error.DegenerateKey;
 
     z.ic = try g1Section(allocator, f, 3, n_public + 1);
     z.a = try g1Section(allocator, f, 5, n_vars);
@@ -297,7 +311,8 @@ fn sectionSize(z: ZKey, ty: u8) u64 {
     };
 }
 
-/// Writes `z` in snarkjs's `.zkey` format, sections in `z.order`.
+/// Writes `z` in snarkjs's `.zkey` format, sections in `z.order`. A `z`
+/// written by hand must be within the limits `ZKey` names.
 pub fn write(z: ZKey, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try bin.writeHeader(w, magic, 1, 10);
     for (z.order) |ty| {

@@ -6,7 +6,7 @@
 
 **Scope:** core — cisco/hash-sigs (RFC 8554 reference), pyhsslms, hbs-lms-rust, Bouncy Castle (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-12-22 (262/276, 14 eq) · src c1591eff0be6ac1c
+**Audit:** review 2026-10-03 · mutation 2026-12-22 (262/276, 14 eq) · src 46f1286229c744e9
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `lms-sign-verify` at scale 100 = 2,000 runs and `hss-sign-verify` at scale 200 = 1,000 runs, each a real signature, LMS_FUZZ) · ct 2026-10-10 (ctgrind: seed through LMS H5/W4 and 2-level HSS keygen + sign; `lms` 4 / `hss` 4 in-file (6 before 2026-11-23: two inlined copies of the same loop) = chain lengths from the message digest over the PUBLISHED randomizer C, an artefact) · panic 2026-12-22 (every pub entry point read; an exhausted position saved without its flag restored a fresh key, and six caller-contract assertions, fixed; 6 LOW noted)
 **Performance:** not measured
@@ -299,6 +299,8 @@ and every cached node against §5.3's recursive definition.
 `Position.next`, the exhausted-position check of `SecretKey.init` and the two length checks in `core.zig`; 21 killed.
 The run found that no test advanced an exhausted position of a two-level key; the assertion was added.
 
+**Source re-pin 2026-12-23 (no run, `c1591eff0be6ac1c` → `46f1286229c744e9`):** doc comments only, `module-fingerprints` of the module unchanged.
+
 **No-panic sweep 2026-12-22.** Every pub entry point (`Tree.init` / `initParallel` / `initCached` /
 `initCachedParallel` / `sign` / `signWithRandomizer` / `root` / `publicKey` / `deinit`; `LmsSecretKey`;
 `Position.next`; `SecretKey.init` / `initParallel` / `sign` / `signPersisting` and accessors; `SigningKey`;
@@ -323,12 +325,7 @@ signature length, the path length after the total was checked). Tests: `sweep:` 
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `HashFn` with `len > 32`** — `core.chainHash`, `leafHash`, `intrHash`, `messageHash` and `deriveX` slice 32-byte values by it; every `HashFn` this module makes has 24 or 32.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `core.coef` with an index outside `S`** — a building block with the RFC's precondition; the module calls it with `i < 8 * len / w` only.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a `Persist.write` hook that signs with the same `SigningKey`** — deadlocks on the guard it is called under.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a key used after `deinit` or after a failed `init`** — `root` / `publicKey` / `sign` index an empty node cache.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): two bare `LmsSecretKey.sign` / `SecretKey.sign` calls racing** — use the same leaf (documented; `SigningKey` locks).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a restart with another level list** — the lower trees derive from the path, not from the parameter sets, so the parent leaf that certified the old lower tree signs a second key. The level list is part of the saved state (README); the module cannot see that it changed.
+Nothing open.
 
 ## Anchoring
 

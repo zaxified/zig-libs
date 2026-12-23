@@ -45,6 +45,9 @@ pub const ImportError = error{
     NotInSubgroup,
     /// `nPublic` disagrees with the number of `IC` entries.
     PublicCountMismatch,
+    /// A verifying key's γ or δ is the point at infinity: it would accept
+    /// proofs of false statements.
+    DegenerateKey,
     OutOfMemory,
 };
 
@@ -190,6 +193,7 @@ pub fn parseVerifyingKey(allocator: std.mem.Allocator, json: []const u8) ImportE
     vk.beta_g2 = try g2From(try member(o, "vk_beta_2"));
     vk.gamma_g2 = try g2From(try member(o, "vk_gamma_2"));
     vk.delta_g2 = try g2From(try member(o, "vk_delta_2"));
+    if (vk.gamma_g2.infinity or vk.delta_g2.infinity) return error.DegenerateKey;
     const ic = try allocator.alloc(G1.Affine, ic_json.len);
     errdefer allocator.free(ic);
     for (ic_json, ic) |j, *p| p.* = try g1From(j);
@@ -404,6 +408,13 @@ test "parseVerifyingKey refuses wrong tags, nPublic mismatch, empty IC; parsePub
     try testing.expectError(error.NotOnCurve, parseVerifyingKey(testing.allocator, bad));
     const empty = try std.fmt.bufPrint(&buf, "{{{s},\"vk_alpha_1\":[\"1\",\"2\",\"1\"],\"vk_beta_2\":{s},\"vk_gamma_2\":{s},\"vk_delta_2\":{s},\"IC\":[]}}", .{ tags, good_b, good_b, good_b });
     try testing.expectError(error.InvalidShape, parseVerifyingKey(testing.allocator, empty));
+
+    // γ or δ at infinity: the pairing with it is 1 whatever the proof says.
+    const inf_b = "[[\"0\",\"0\"],[\"1\",\"0\"],[\"0\",\"0\"]]";
+    for ([_][2][]const u8{ .{ inf_b, good_b }, .{ good_b, inf_b } }) |gd| {
+        const text = try std.fmt.bufPrint(&buf, "{{{s},\"vk_alpha_1\":[\"1\",\"2\",\"1\"],\"vk_beta_2\":{s},\"vk_gamma_2\":{s},\"vk_delta_2\":{s},\"IC\":[[\"1\",\"2\",\"1\"]]}}", .{ tags, good_b, gd[0], gd[1] });
+        try testing.expectError(error.DegenerateKey, parseVerifyingKey(testing.allocator, text));
+    }
 
     try testing.expectError(error.NonCanonicalNumber, parsePublic(testing.allocator, "[\"21888242871839275222246405745257275088548364400416034343698204186575808495617\"]"));
     try testing.expectError(error.NonCanonicalNumber, parsePublic(testing.allocator, "[\"007\"]"));

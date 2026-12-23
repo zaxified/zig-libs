@@ -242,6 +242,11 @@ pub const Part3Error = error{
 /// `a_i0` with `nonce` (`k`, secret, fresh). Writes the secret package to
 /// `out` (owned; `Round1SecretPackage.deinit`) and returns the package to
 /// broadcast (owned; `Round1Package.deinit`).
+///
+/// ⚠ `coefficients` and `nonce` serve one call: wipe both after it. They are
+/// not consumed here. The same `nonce` and `a_i0` under another identifier (or
+/// another commitment) give a second equation `μ = k + a_i0·c`, and two of them
+/// give away `a_i0`.
 pub fn part1(
     allocator: Allocator,
     out: *Round1SecretPackage,
@@ -328,6 +333,12 @@ pub fn verifyProofOfKnowledge(sender: Identifier, package: Round1Package) bool {
 /// writes the secret package for `part3` to `out` (owned;
 /// `Round2SecretPackage.deinit`). On `error.InvalidProofOfKnowledge` the
 /// first failing sender is written to `culprit` (when not null).
+///
+/// ⚠ One successful call per `secret`, then `secret.deinit` (frost-core takes
+/// the package by value; here it stays usable). Calls with other senders
+/// evaluate the polynomial at other points, and `min_signers` of those values
+/// are the secret coefficients. The senders are compared pairwise, after their
+/// number was checked against `max_signers`.
 pub fn part2(
     allocator: Allocator,
     out: *Round2SecretPackage,

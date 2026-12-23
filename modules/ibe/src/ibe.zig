@@ -180,6 +180,9 @@ fn setupBody(out: *KeyPair, io: std.Io) void {
 pub const EncryptError = error{
     /// `sigma` is all zero: it was consumed by an earlier call, or never drawn.
     UsedRandomness,
+    /// The master public key is the point at infinity, which no PKG publishes: a
+    /// message encrypted to it opens with any private key.
+    InvalidPublicKey,
 };
 
 pub const DecryptError = error{
@@ -346,8 +349,10 @@ pub fn Scheme(comptime cs: type) type {
         /// One `sigma` serves one message: `W = M XOR H4(sigma)`, so two
         /// messages under one `sigma` give away their difference. The call
         /// zeroes `sigma`, and an all-zero one (which is what a used one is;
-        /// no draw gives it) is `error.UsedRandomness`.
+        /// no draw gives it) is `error.UsedRandomness`. `mpk` at infinity is
+        /// `error.InvalidPublicKey` and leaves `sigma` untouched.
         pub fn encrypt(mpk: g2.Affine, id: []const u8, message: *const [cs.block_bytes]u8, sigma: *[cs.block_bytes]u8) EncryptError!Self.Ciphertext {
+            if (mpk.infinity) return error.InvalidPublicKey;
             if (allZero(sigma)) return error.UsedRandomness;
             defer std.crypto.secureZero(u8, sigma);
             return burn.run(burn.crypt_burn, Self.Ciphertext, encryptBody, .{ mpk, id, message, sigma });
@@ -600,6 +605,14 @@ test "sweep: encrypt consumes sigma, and refuses a used one" {
     sigma = @splat(0);
     sigma[0] = 1; // whichever byte holds it
     _ = try Default.encrypt(mpk, "a", &m, &sigma);
+}
+
+test "encrypt refuses a master public key at infinity and leaves sigma alone" {
+    // 2026-12-23: such a ciphertext opened with every identity's key.
+    const m = @as([block_bytes]u8, @splat(0x5a));
+    var sigma: [block_bytes]u8 = @splat(7);
+    try std.testing.expectError(error.InvalidPublicKey, Default.encrypt(g2.Affine.identity, "a", &m, &sigma));
+    try std.testing.expect(std.mem.allEqual(u8, &sigma, 7));
 }
 
 /// Whether every byte is zero: no valid draw, and what consumed randomness

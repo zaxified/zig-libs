@@ -370,6 +370,10 @@ pub const NonceGenResult = struct {
 /// kept its own copy of `rand'` (or refills the buffer with the same bytes), nor
 /// against a random source that repeats itself.
 ///
+/// `pk` must be the public key of the signer's `sk`. A mismatch is not checked
+/// here (it would cost a base multiplication): `sign` finds it,
+/// `error.SecretKeyMismatch`, after the nonces were exchanged.
+///
 /// All five of `sk`/`aggpk`/`msg`/`extra_in` are optional per the spec
 /// (`pk` is the only mandatory public-key argument — see the spec's
 /// "Signing with Tweaked Individual Keys" remark on why `pk` must always be
@@ -1144,6 +1148,11 @@ pub const PartialSigVerifyError = SessionError || NonceAggError || PartialSignat
 /// `pubkeys[signer_index].point()` validates the signer's own key (catches
 /// "Invalid pubkey" vectors) independently of `nonceAgg` — matching both
 /// official `verify_error_test_cases`.
+///
+/// Every call derives the session again from all `u` keys and nonces, so
+/// checking all `u` partial signatures costs O(u²). Aggregate first and
+/// verify the BIP340 signature; check the parts only to name the culprit when
+/// that fails.
 pub fn partialSigVerify(
     psig: PartialSignature,
     pubnonces: []const PubNonce,
@@ -1241,6 +1250,9 @@ pub const PartialSigAggError = SessionError || PartialSignatureError;
 /// (ctx)` then validates every pubkey (catches any "invalid pubkey"
 /// vector).
 ///
+/// One partial signature per key of `ctx` (BIP327's `u` is one number): any
+/// other count is `error.InvalidPartialSignature`.
+///
 /// The crypto core, only reached once every `psigs[i]` is individually
 /// valid AND `getSessionValues` succeeds:
 ///   1. `g = 1` if `has_even_y(sv.q)`, else `g = -1 mod n` (`gFromQ`).
@@ -1255,7 +1267,7 @@ pub const PartialSigAggError = SessionError || PartialSignatureError;
 ///      knowledge that it was produced by MuSig2 (the scheme's headline
 ///      property, asserted end-to-end in `kat_test.zig`).
 pub fn partialSigAgg(psigs: []const PartialSignature, ctx: SessionContext) PartialSigAggError![64]u8 {
-    if (psigs.len == 0) return error.InvalidPartialSignature;
+    if (psigs.len == 0 or psigs.len != ctx.pubkeys.len) return error.InvalidPartialSignature;
     for (psigs) |ps| _ = try ps.toScalar();
     const sv = try getSessionValues(ctx);
 

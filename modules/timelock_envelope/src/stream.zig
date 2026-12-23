@@ -69,8 +69,9 @@ pub const stream_header_bytes: usize = 4 + 1 + 1 + 1 + 8;
 
 const round_off = 7;
 
-/// Errors `sealStream` can return. `UsedRandomness`: see `envelope.SealError`.
-pub const StreamSealError = std.mem.Allocator.Error || error{ ReadFailed, WriteFailed, UsedRandomness };
+/// Errors `sealStream` can return. `UsedRandomness`, `InvalidPublicKey`: see
+/// `envelope.SealError`.
+pub const StreamSealError = std.mem.Allocator.Error || error{ ReadFailed, WriteFailed, UsedRandomness, InvalidPublicKey };
 
 /// Errors `openStream` can return. Every malformed or under-authorized
 /// input maps to one of these; nothing panics or reads past the input.
@@ -177,6 +178,7 @@ pub fn Stream(comptime Kem: type) type {
             round: u64,
             rnd: *Env.SealRandomness,
         ) StreamSealError!void {
+            if (p_pub.infinity) return error.InvalidPublicKey;
             if (rnd.isUsed()) return error.UsedRandomness;
             const buf = try gpa.alloc(u8, chunk_bytes + 1 + sealed_chunk_bytes);
             defer {

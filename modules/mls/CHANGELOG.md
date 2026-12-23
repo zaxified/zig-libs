@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `framing.unprotectPublic` refuses bytes after the `PublicMessage`, and `framing.decryptSenderData` bytes after the three fields of `SenderData`, with `error.Malformed` (both were ignored). **Fix:** `Group.unprotectApplication` copies the plaintext out before it uses up the ratchet key, so a message is no longer lost when the caller's allocator fails; `RatchetTree.addLeaf` changes nothing and leaves the leaf to the caller when it runs out of memory (it kept the leaf, and half of the unmerged-leaves lists).
 - **2026-12-22** — **Fix (RFC 9420 §12.4.3):** a Commit that changes the committer's signature key (`CreateCommitParams.leaf_content`, §7.5) and adds a member signed the `GroupInfo` with the OLD key, while the tree it describes already holds the new one, so every invited member refused the Welcome. It is signed with the key of the new leaf now.
 - **2026-12-22** — **BEHAVIOURAL, SECURITY:** The creator of a group could crash an invited member with an
   epoch number at the end of its range. Affected: tags 2026-08-15 to 2026-12-19.

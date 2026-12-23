@@ -6,7 +6,7 @@
 
 **Scope:** core — Boneh-Franklin FullIdent; Encryption4All/ibe, drand/tlock (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (74/80, 6 eq) · src d078f7526472f2ed
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (75/81, 6 eq) · src 7e70ad32b93272df
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IBE_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (`encrypt` consumes sigma and refuses a used one)
 
@@ -280,6 +280,7 @@ Run: `scripts/modtest ibe` (the whole module is `heavy`); `IBE_FUZZ=<runs>` for 
   evidence.
 - **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants, 4 killed, 0 open. One survived the first run
   and got a test: a zero check that looks at the last byte of `sigma` only.
+- **Delta mutation 2026-12-23 (the refused key at infinity):** 1 mutant, 1 killed, 0 open.
 - **Delta mutation 2026-11-25** (`gid.pow`, the key burn raised to 40 KiB, ReleaseFast): 8 mutants, 7 killed, 1
   equivalent, 0 open. Equivalent: a 16 KiB burn after `extract` still covers its ~12.3 KiB of dirtied stack (the 40 KiB
   constant is sized by `setup`, where 16 KiB is killed).
@@ -292,6 +293,11 @@ fixed by its type and an identity of any length is hashed, the empty one include
 the ciphertext's `U` is decoded inside G2, `decrypt` recomputes `r = H3(sigma, M)` and compares `U` before it releases
 the message. Fixed: `encrypt` consumes sigma, so a second message cannot be encrypted under it; the verdict of that
 check is public and declassified for memcheck.
+
+`decrypt` does not refuse the identity of G1 as the private key: it opens only a ciphertext somebody made for that key
+(`Gid^r = 1`), which carries a message of the sender's choice like any other, and an honest one fails the check.
+`extract` never makes such a key for a nonzero `msk`. A master public key at infinity, under which every key opens
+every ciphertext, is refused by `encrypt` since 2026-12-23.
 
 ## What is deliberately not done
 
@@ -315,11 +321,7 @@ check is public and declassified for memcheck.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a master public key at infinity is accepted** — `encrypt` under it pairs to
-  the identity of Gt, so anyone reads the message. `setup` never makes one and `g2.fromBytesCompressed` decodes it as a
-  valid point; the caller that takes `mpk` from outside refuses it. Fix: an error member for a key no PKG publishes.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `decrypt` with the identity as private key** — it opens a ciphertext made for
-  such a key only; `extract` never makes one for a nonzero `msk`. Nothing leaks from an honest ciphertext.
+Nothing open.
 
 ## Roadmap
 

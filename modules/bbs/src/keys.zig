@@ -69,7 +69,9 @@ pub const SecretKey = struct {
 
     /// REAL — delegates to `Fr.fromBytes` (rejects `>= r`). Does NOT
     /// reject a decoded zero (a degenerate key, not a malformed
-    /// encoding) — `keyGen` itself never returns one. The key is written to
+    /// encoding) — `keyGen` itself never returns one. Under a zero key
+    /// nothing verifies: `skToPk` gives the identity, which
+    /// `PublicKey.fromBytes`, `verify` and `proofVerify` refuse. The key is written to
     /// `out` (zeroed on error); `bytes` comes in by pointer. The body runs one
     /// frame down and the stack it dirtied is zeroed after it (`burn.zig`).
     pub fn fromBytes(out: *SecretKey, bytes: *const [encoded_bytes]u8) FrError!void {

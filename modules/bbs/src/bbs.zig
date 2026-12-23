@@ -67,6 +67,10 @@ pub const BbsError = error{
     /// `proofGen`'s `disclosed_indexes.len > messages.len` (draft
     /// §3.6.3 step 6: "if R > L, return INVALID").
     TooManyDisclosedIndexes,
+    /// `proofGen`'s `disclosed_indexes` is not strictly ascending: an index
+    /// after a larger one, or the same one twice (draft §3.5.3 defines the
+    /// argument as "in ascending order").
+    DisclosedIndexesNotAscending,
     /// `proofGen`'s `random_scalars.len != 3 + (messages.len -
     /// disclosed_indexes.len)` (draft §3.7.1 step 5's ABORT condition,
     /// generalized to the Interface-level `random_scalars` input this
@@ -394,11 +398,11 @@ fn calculateChallenge(
 }
 
 /// The ascending complement of `disclosed_indexes` within `0..total` —
-/// draft §3.6.3/§3.6.4's `undisclosed_indexes` set. Duplicate disclosed
-/// indexes shrink the marked set, so the returned length exceeding
-/// `total - disclosed_indexes.len` is the callers' duplicate-detection
-/// signal (each caller pre-validates every index `< total`). Caller
-/// owns the returned slice.
+/// draft §3.6.3/§3.6.4's `undisclosed_indexes` set. Every index must be
+/// `< total` (each caller checks). Duplicate disclosed indexes shrink the
+/// marked set, so the returned length then exceeds `total -
+/// disclosed_indexes.len`: `proofVerify` detects them by it (`proofGen`
+/// refuses them before). Caller owns the returned slice.
 fn undisclosedIndexes(allocator: std.mem.Allocator, total: usize, disclosed_indexes: []const usize) std.mem.Allocator.Error![]usize {
     const marks = try allocator.alloc(bool, total);
     defer allocator.free(marks);
@@ -618,6 +622,11 @@ pub fn Scheme(comptime Suite: type) type {
         /// entropy; `ciphersuite.mockedRandomScalars`/`calculateRandomScalars` are
         /// the two intended sources.
         ///
+        /// `disclosed_indexes` MUST be strictly ascending
+        /// (`error.DisclosedIndexesNotAscending` otherwise): the challenge hashes
+        /// them in the given order, so a proof over another order verifies with
+        /// no other implementation.
+        ///
         /// Construction (draft-12 §3.6.3 + §3.7.1 + §3.7.4 + §3.7.2, composed;
         /// `L = messages.len`, `R = disclosed_indexes.len`, `U = L - R`,
         /// `undisclosed_indexes = {0..L-1} \ disclosed_indexes`, both ascending):
@@ -684,6 +693,9 @@ pub fn Scheme(comptime Suite: type) type {
             const allocator = wipe.allocator();
             if (disclosed_indexes.len > messages.len) return error.TooManyDisclosedIndexes;
             for (disclosed_indexes) |i| if (i >= messages.len) return error.DisclosedIndexOutOfRange;
+            if (disclosed_indexes.len > 1) {
+                for (disclosed_indexes[0 .. disclosed_indexes.len - 1], disclosed_indexes[1..]) |a, b| if (a >= b) return error.DisclosedIndexesNotAscending;
+            }
             const undisclosed_count = messages.len - disclosed_indexes.len;
             if (random_scalars.len != randomScalarCount(undisclosed_count)) return error.RandomScalarCountMismatch;
 
@@ -697,11 +709,6 @@ pub fn Scheme(comptime Suite: type) type {
 
             const undisclosed = try undisclosedIndexes(allocator, messages.len, disclosed_indexes);
             defer allocator.free(undisclosed);
-            // A DUPLICATE disclosed index makes the true undisclosed count exceed
-            // `L - R`, so `random_scalars.len == 5 + (L - R)` can no longer be
-            // the right count for the actual undisclosed set — surfaced as the
-            // same count-mismatch error.
-            if (undisclosed.len != undisclosed_count) return error.RandomScalarCountMismatch;
             // A zero among the scalars is no valid draw (probability ~2^-255
             // each) and hides nothing: `r1 = 0` makes `Abar` the identity,
             // `r2 = 0` makes `D` the identity and `r3` undefined, and a zero
@@ -770,6 +777,15 @@ pub fn Scheme(comptime Suite: type) type {
         /// (`error.DisclosedMessageCountMismatch` otherwise). `L` and `U` are
         /// recovered without an explicit parameter: `U = Proof.fromBytes`'s
         /// derived `m_hat.len`, `L = disclosed_indexes.len + U` (§3.7.3 steps 1-4).
+        /// Pass the indexes in ascending order, as `proofGen` takes them: another
+        /// order hashes to another challenge and the answer is `false`.
+        ///
+        /// ⚠ The work and the memory are linear in `proof.len`, and the prover
+        /// chooses it: every 32 octets after the first `Proof.floor_bytes` add one
+        /// generator (a hash to the curve) and one scalar multiplication before
+        /// anything is refused. A verifier that takes proofs from the network
+        /// knows how many messages its credential has and compares `proof.len`
+        /// with `Proof.encodedLen(that count - disclosed_indexes.len)` first.
         ///
         /// Construction (draft-12 §3.6.4 + §3.7.3 + §3.7.4, composed;
         /// `undisclosed_indexes = {0..L-1} \ disclosed_indexes`, ascending):
@@ -1008,15 +1024,11 @@ test "proofGen validates disclosed_indexes/random_scalars count before touching 
     ));
 }
 
-test "proofGen REJECTS a duplicate disclosed index instead of silently under-counting undisclosed messages" {
-    // disclosed_indexes = {0, 0} makes the FORMULA's undisclosed_count
-    // (messages.len - disclosed_indexes.len = 3 - 2 = 1) diverge from the
-    // TRUE undisclosed set ({1, 2}, length 2) once duplicates collapse —
-    // this is the exact case root.zig's doc comment on `undisclosedIndexes`
-    // calls out as "callers' duplicate-detection signal". A caller that
-    // supplies random_scalars sized to the (wrong) formula count must be
-    // rejected, not silently proceed with a mismatched undisclosed/m_tilde
-    // pairing (which would zip two different-length slices).
+test "proofGen refuses disclosed indexes that are not strictly ascending" {
+    // {0, 0}: the formula's undisclosed count (3 - 2 = 1) differs from the
+    // true undisclosed set ({1, 2}), which would zip two slices of different
+    // length. {2, 0} and {0, 2, 1}: the proof would hash the indexes in an
+    // order no other verifier uses.
     const messages = [_][]const u8{ "a", "b", "c" };
     var sig_bytes: [Signature.encoded_bytes]u8 = @splat(0);
     sig_bytes[0..G1.compressed_bytes].* = G1.toBytesCompressed(G1.Affine.generator);
@@ -1035,16 +1047,12 @@ test "proofGen REJECTS a duplicate disclosed index instead of silently under-cou
     one_bytes[31] = 1;
     const one = try Fr.fromBytes(one_bytes);
     var random_scalars = @as([6]Fr, @splat(one)); // 5 + formula's undisclosed_count(1)
-    try testing.expectError(error.RandomScalarCountMismatch, proofGen(
-        testing.allocator,
-        pk,
-        &sig_bytes,
-        "",
-        "",
-        &messages,
-        &.{ 0, 0 },
-        &random_scalars,
-    ));
+    for ([_][]const usize{ &.{ 0, 0 }, &.{ 2, 0 } }) |indexes| {
+        try testing.expectError(error.DisclosedIndexesNotAscending, proofGen(testing.allocator, pk, &sig_bytes, "", "", &messages, indexes, &random_scalars));
+    }
+    try testing.expectError(error.DisclosedIndexesNotAscending, proofGen(testing.allocator, pk, &sig_bytes, "", "", &messages, &.{ 0, 2, 1 }, random_scalars[0..5]));
+    // Refused before the scalars are taken.
+    for (random_scalars) |r| try testing.expect(r.eql(one));
 }
 
 test "proofVerify validates disclosed_messages/disclosed_indexes count before touching the core" {

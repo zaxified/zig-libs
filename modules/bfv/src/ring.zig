@@ -16,6 +16,13 @@ const nttmod = @import("ntt.zig");
 pub const Domain = enum { coeff, ntt };
 
 /// `RnsPoly(N, L)` — an element of `R_q` with `L` RNS limbs of degree `N`.
+///
+/// The `domain` tag is asserted, not returned as an error: `addAssign` and
+/// `subAssign` need both operands in one domain, `toNtt` and `mul` `.coeff`
+/// ones, `fromNtt` and `mulPointwise` `.ntt` ones. A mix-up panics in safe builds and
+/// gives a wrong polynomial in ReleaseFast. Every scheme function returns and
+/// every decoder produces `.coeff` polynomials, so only a caller that
+/// transforms a ciphertext's `components` in place can get there.
 pub fn RnsPoly(comptime N: usize, comptime L: usize) type {
     return struct {
         const Self = @This();

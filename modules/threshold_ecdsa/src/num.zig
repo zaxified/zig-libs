@@ -43,7 +43,8 @@ pub const Int = struct {
         return r;
     }
 
-    /// `2^k`.
+    /// `2^k`, `k < 8191`: asserted (undefined behaviour in ReleaseFast), because every
+    /// exponent is a constant of the protocol, not data.
     pub fn pow2(k: usize) Int {
         std.debug.assert(k < bits - 1);
         var r = zero;

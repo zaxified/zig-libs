@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 9496 decaf448 as in RustCrypto `ed448-goldilocks` (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after the full scalar field — sub/negate/invert/random/wide reduction — and `hash_to_decaf448`/RFC 9497 `HashToScalar` landed)
 
-**Audit:** review 2026-07-18 · mutation 2026-12-05 (117/129, 12 eq) · src f00f5363cc5ddafd
+**Audit:** review 2026-07-18 · mutation 2026-12-05 (117/129, 12 eq) · src 8bb046a47fc0688b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DECAF448_FUZZ; decode at 1/2, group at 1/8, hash at 1/4 of it) · ct 2026-08-11 (ctgrind) · panic 2026-12-22 (every pub entry point read; no reachable panic, no source change; 1 LOW noted)
 
@@ -290,10 +290,11 @@ to `ct25519`: `std.crypto.ecc.Edwards25519.mul` ends in a
 `Point.mul` — which is what decaf448 rides — has no such rejection and
 no error union at all.
 
+**Source re-pin 2026-12-23 (no run, `f00f5363cc5ddafd` → `8bb046a47fc0688b`):** doc comments only, `module-fingerprints` of the module unchanged.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `scalar.add` / `sub` / `negate` do not check that their inputs are canonical** — a value of `l` or above gives a wrong or non-canonical result without an error (`mul`, `invert`, `reduce` and `Element.scalarMul` accept any 56 bytes). Decode peer scalars with `rejectNonCanonical` first; stated in the doc comments of `sub` and `negate`, not at `add`.
-
+Nothing open.
 
 ## Anchoring
 

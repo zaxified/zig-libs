@@ -93,7 +93,8 @@ fn fromHmac(p: Secp256k1, chain_code: *const ChainCode, ib: *const [4]u8, first:
 /// Derives along `path` from `parent` (the crate's `derive_additive_shift`,
 /// `signing.rs:1580-1599`, and `derive_child_public_key`): the sum of the step shifts and
 /// the last child. An empty path gives shift 0 and `parent` itself. Cost: one HMAC-SHA512
-/// and one point multiplication per index.
+/// and one point multiplication per index; the length of `path` has no limit here, so a
+/// caller that takes it from somebody else sets one (BIP-32 itself stops at depth 255).
 pub fn deriveShift(parent: *const ExtendedPublicKey, path: []const u32) Error!DerivedShift {
     const p = common.pointFromSec1(&parent.public_key) catch return error.InvalidPublicKey;
     if (common.isIdentity(p)) return error.InvalidPublicKey;
