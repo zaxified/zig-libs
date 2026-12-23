@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS / xdp-cpumap-tc data plane (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after VLAN tag skip (802.1Q/QinQ, vlan_depth 0..2) + IPv6 classification)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-25 (311/340, 29 eq) · src 7fa1da2b73ac5936
+**Audit:** review 2026-09-11 · mutation 2026-12-23 (320/349, 29 eq) · src ef8b6bf399e935a8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, XDP_FUZZ) · ct n/a — XDP classifier (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; no finding above LOW, no code change)
 
@@ -346,6 +346,8 @@ pattern again, not a dynamic offset:
   the delta runs after it.
 - **Delta mutation 2026-11-25** (IHL >= 5 accepted: `jlt`, the VM, the reference matcher): 10 mutants, 10 killed, 0
   open.
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 9 of 9 killed (map shape checks, cpumap value sizes, the cpu_count bound). Two survived the first run for want of a test that needs no privilege: a descriptor that is no map.
 
 ## What is deliberately not done
 

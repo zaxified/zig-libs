@@ -6,7 +6,7 @@
 
 **Scope:** core — GNU coreutils du 9.12 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-04 · mutation 2026-12-22 (352/390, 38 eq) · src 1bdb48e2784ac3aa
+**Audit:** review 2026-09-04 · mutation 2026-12-23 (358/396, 38 eq) · src 1ed058261de3a527
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DISKUSAGE_FUZZ) · ct n/a — filesystem walking (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; directory fds closed on a failed scan, path memory linear in depth, cancelation not swallowed)
 
@@ -518,6 +518,8 @@ Run: `scripts/modtest diskusage` (the module's tests, in `src/stat.zig`, `src/sc
 - **ctgrind:** n/a, no secret material.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. Delta run 2026-12-13 over `Options.on_file`: `scan.fileKind`, the `on_file` block of `scanAt`, `Run.emitFileLocked`, the `track_paths` guard of `walk` and the `on_file` block of `scanNode`: 19 mutants in one ReleaseSafe schemata build, 19 killed (one by hang, one by panic: the dropped lock and unlock), none equivalent. Two lived in the first suite: the `aborted` guard of `emitFileLocked` and the `on_file` term of `track_paths`; the tests `once a call has failed the sink is never called again` and `on_file alone is enough to get paths` kill them.
 - Delta run 2026-12-22 over the no-panic sweep's changes: the drain of the walker on exit, the `error.Canceled` branches of both walks, the shared path buffer and `closeFrame`, `writePath`, `Run.pathLocked` and the reserved capacity: 21 mutants in one ReleaseSafe schemata build, 21 killed. Four lived in the first suite (the drain, the two directory-open cancelations, the path left over after a failed read); the descriptor count, `FailingOpen` and a file below `outer/inner` kill them.
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 6 of 6 killed (worker cap, saturating counters).
 
 ## Open
 

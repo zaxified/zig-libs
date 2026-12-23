@@ -6,7 +6,7 @@
 
 **Scope:** core — ethtool(8) 6.19 (surveyed 2026-09-30); raised from mvp 2026-09-30 with `-i` drvinfo and `-S` driver stats over ioctl
 
-**Audit:** review 2026-09-02 · mutation 2026-11-27 (737/781, 44 eq) · src f9ce97bf9904e402
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (742/786, 44 eq) · src 919a4a35e93fd7a4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ETHTOOL_FUZZ) · ct n/a — netlink ethtool queries (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; no finding above LOW, no code change)
 
@@ -462,6 +462,8 @@ test time and skips when no interface answers.
   that bite only on a host with `gretap0` / two ethtool devices in the namespace were counted unobservable so
   the score holds on any runner. No production defect. 48 tests (`src/mutation_test.zig`, `client.zig`,
   `ioctl.zig`).
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 5 of 5 killed (raw attribute length, the drain before a request, the interrupted flag). One survived the first run: a walk that saw an interrupted message must yield no later record.
 
 ## No-panic sweep 2026-12-22
 

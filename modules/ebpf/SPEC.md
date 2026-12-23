@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libbpf 1.7.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (2007/2268, 259 eq) · src 95f99bbc1068bcd3
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (2031/2292, 261 eq) · src 2c91451571fa9693
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, EBPF_FUZZ) · ct n/a — bpf program loader (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; a use-after-free, a double free, pin paths leaving the pin directory and a per-CPU write past the caller's buffer fixed, and crafted objects bounded; LOW noted)
 
@@ -1192,6 +1192,8 @@ timeout), 5 equivalent (a `u32` by `u32` product cannot overflow `usize`, twice;
 what `checkValue` answers anyway; the DATASEC length cap only saves work before the map cap), 2 open: the
 section-count cap, visible only with a mix of program and `.text` sections past 4096, and the second map cap,
 which needs more than 4096 `struct_ops` variables.
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 24 of 26 killed, 2 unobservable: the deadline of `epollWait` after a signal (needs a signal during the call and an upper bound on measured time) and out of memory while `/proc/config.gz` is read (neither the test host nor the VM image has one). Two of the killed are the mutants left open on 2026-12-22 (the section-count cap and the struct_ops map cap).
 
 ## Anchoring
 

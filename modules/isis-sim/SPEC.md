@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (548/585, 36 eq) · src e38a99b67070cd30
+**Audit:** review 2026-09-03 · mutation 2026-12-23 (555/592, 37 eq) · src bacb3c4c31e8f2b5
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07) · panic 2026-12-22 (topology, options and ids)
 
@@ -645,6 +645,8 @@ can be simulated; `validate` stays allocation-free.
 
 The open mutant of the sweep's delta run (the saturating add in `setPoll`) is killed by a test
 that arms a poll one tick before the end of the range.
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 7 of 8 killed, 1 equivalent: the `now < horizon` guard of the truncated poll may read `<=` (a poll armed at horizon+1 lies beyond the time the simulator is given and is never delivered). One of the killed is the mutant left open on 2026-12-22, the saturating add in `setPoll`.
 
 ## Roadmap
 
