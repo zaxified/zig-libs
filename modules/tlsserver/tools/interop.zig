@@ -125,6 +125,11 @@ const Case = struct {
     /// server's transport parameters, `setQuicResumptionData`): 0-RTT is
     /// declined though everything else allows it.
     quic_veto: bool = false,
+    /// QUIC: the `Config` has other transport parameters and the connection
+    /// gets `interop_server_tp` by `setQuicTransportParameters`; the `Server`
+    /// and its buffers are released once `handshake_done` was reported and
+    /// the output sent, and the client's secrets and ticket are checked after.
+    quic_own_params: bool = false,
     /// RFC 9849: the server holds `interop_ech_key` (config id 7, public
     /// name "public.example") and the Go client encrypts its ClientHello to
     /// it; the server must have accepted.
@@ -257,6 +262,8 @@ const cases = [_]Case{
     .{ .name = "quic-early-vetoed", .client = .go_quic, .why = "QUIC 0-RTT declined by Quic.accept_early (RFC 9001 §4.6.2): resumed, early data rejected", .seed = 86, .alpn = &.{"h3"}, .tickets = true, .resumed = true, .early_data = true, .quic_veto = true, .args = &.{ "-sess-in", "go-quic.sess", "-early" }, .expect = &.{ "resumed: true", "early_rejected: true" } },
     .{ .name = "quic-mtls", .client = .go_quic, .why = "QUIC with a client certificate (ECDSA P-256): Certificate and CertificateVerify at the Handshake level", .seed = 85, .alpn = &.{"h3"}, .client_auth = .mandatory, .client_cert = .p256, .expect = &.{"alpn: h3"} },
     .{ .name = "quic-early", .client = .go_quic, .why = "QUIC 0-RTT taken: the client's early secret, no EndOfEarlyData (RFC 9001 §8.3)", .seed = 84, .alpn = &.{"h3"}, .tickets = true, .resumed = true, .early_data = true, .early_accepted = true, .args = &.{ "-sess-in", "go-quic.sess", "-early" }, .expect = &.{"resumed: true"} },
+    .{ .name = "quic-own-params", .client = .go_quic, .live_only = true, .why = "QUIC: the connection's own transport parameters, the Server released at handshake_done, its ticket taken", .seed = 87, .alpn = &.{"h3"}, .tickets = true, .quic_own_params = true, .args = &.{ "-sess-out", "go-quic-own.sess" }, .expect = &.{ "saved: true", "alpn: h3", "peer_tp: " ++ std.fmt.comptimePrint("{x}", .{&interop_server_tp}) } },
+    .{ .name = "quic-own-params-resume", .client = .go_quic, .live_only = true, .why = "QUIC: resumption with the ticket of a Server that was released", .seed = 88, .alpn = &.{"h3"}, .tickets = true, .resumed = true, .quic_own_params = true, .args = &.{ "-sess-in", "go-quic-own.sess" }, .expect = &.{ "resumed: true", "peer_tp: " ++ std.fmt.comptimePrint("{x}", .{&interop_server_tp}) } },
     .{ .name = "go-mtls-p256", .client = .go, .why = "a client certificate (ECDSA P-256) the server requires", .seed = 50, .client_auth = .mandatory, .client_cert = .p256, .expect = &.{"peer_certs: 1"} },
     .{ .name = "go-mtls-rsa2048", .client = .go, .why = "an RSA client certificate (RSA-PSS CertificateVerify)", .seed = 51, .client_auth = .mandatory, .client_cert = .rsa2048, .expect = &.{"peer_certs: 1"} },
     .{ .name = "go-mtls-ed25519", .client = .go, .why = "an Ed25519 client certificate", .seed = 52, .client_auth = .mandatory, .client_cert = .ed25519, .expect = &.{"peer_certs: 1"} },
@@ -647,7 +654,7 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, work: std.Io.Dir, keys: *const Ke
     const ech_cfg: tlsserver.ech.Ech = .{ .keys = &.{.{ .config = interopEchConfig(&ech_config_buf), .private_key = &interop_ech_key }} };
     var ech_buf: [tlsserver.ech.bufferLen(8192)]u8 = undefined;
     var veto = c.quic_veto;
-    const quic_cfg: tlsserver.server.Quic = .{ .transport_parameters = &interop_server_tp, .accept_early = .{ .ctx = &veto, .accept = quicAcceptEarly } };
+    const quic_cfg: tlsserver.server.Quic = .{ .transport_parameters = if (c.quic_own_params) "not these" else &interop_server_tp, .accept_early = .{ .ctx = &veto, .accept = quicAcceptEarly } };
     const early: tlsserver.server.EarlyData = .{ .max_size = interop_max_early_data, .replay = tlsserver.server.strikeRegisterGuard(&strikes) };
     const cfg: tlsserver.Config = .{
         .certificate = .{ .fixed = &ck },
@@ -671,11 +678,18 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, work: std.Io.Dir, keys: *const Ke
     server.setPeerBuffer(&peer);
     if (c.ech) server.setEchBuffer(&ech_buf);
     if (c.client == .go_quic) try server.setQuicResumptionData(&interop_server_tp);
+    if (c.quic_own_params) try server.setQuicTransportParameters(&interop_server_tp);
     defer server.deinit();
 
     const poke: ?*std.Io.Writer = if (c.key_update and c.client == .openssl) &stdin_w.interface else null;
     var seen: QuicSecrets = .{};
     const served = if (c.client == .go_quic) serveQuic(gpa, io, stream, &server, rec, &seen) else serve(gpa, io, stream, &server, rec, c.key_update, poke);
+    if (c.quic_own_params) {
+        // Only plain values are read from it below.
+        server.deinit();
+        @memset(joiner, 0xaa);
+        @memset(out, 0xaa);
+    }
     child.stdin.?.close(io);
     child.stdin = null;
 

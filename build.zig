@@ -177,6 +177,7 @@ pub const module_list = [_]Module{
     // `zig build check-testonly` proves the published module never needs it.
     .{ .name = "http", .libs = &.{ "web", "crypto", "format", "net" }, .deps = &.{ "netaddr", "datefmt", "tlsclient", "crc32", "b64ct", "proxyproto", "tlsserver", "deadline" }, .test_deps = &.{ "testkit", "workerpool" }, .loopback = true },
     .{ .name = "websocket", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "qpack", .libs = &.{ "web", "format" }, .test_deps = &.{"testkit"} }, // RFC 9204; sans-I/O, no dependency on `http`
     .{ .name = "accesslog", .libs = &.{"web"}, .deps = &.{ "http", "router", "datefmt", "jsontext" }, .test_deps = &.{"testkit"} },
     .{ .name = "staticfiles", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{"testkit"} },
     .{ .name = "brotli", .libs = &.{"web"}, .test_deps = &.{"testkit"} },
@@ -375,8 +376,8 @@ pub const module_list = [_]Module{
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "xlsx", .libs = &.{"format"}, .deps = &.{ "zipstream", "xml", "datefmt", "csvsafe", "unitext" }, .test_deps = &.{"testkit"} }, // XLSX workbooks, streamed; zipstream: the package; xml: its parts, read; datefmt: the calendar; csvsafe: which texts Excel would take for formulas; unitext: sheet names without case
     .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
-    .{ .name = "chartscale", .libs = &.{"format"}, .deps = &.{ "decimal", "datefmt" } }, // chart axes: round ticks, band places, date steps, stacks, shares
-    .{ .name = "labelsheet", .libs = &.{"format"} }, // where each label goes on a sheet of labels; common A4 sheets
+    .{ .name = "chartscale", .libs = &.{"format"}, .deps = &.{ "decimal", "datefmt" }, .test_deps = &.{"testkit"} }, // chart axes: round ticks, band places, date steps, stacks, shares
+    .{ .name = "labelsheet", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // where each label goes on a sheet of labels; common A4 sheets
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
     .{ .name = "localeid", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // locale names: canonical BCP 47/POSIX tag and the CLDR parentLocales fallback chain
     .{ .name = "plural", .libs = &.{"format"}, .deps = &.{"localeid"}, .test_deps = &.{"testkit"} }, // CLDR plural rules: the cardinal and ordinal category of a number in a language
@@ -392,6 +393,7 @@ pub const module_list = [_]Module{
     .{ .name = "base32", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "syslog", .libs = &.{"net"}, .deps = &.{ "datefmt", "clock" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsclient"} },
     .{ .name = "sntp", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
+    .{ .name = "udpio", .libs = &.{"net"}, .test_deps = &.{ "testkit", "simio" }, .loopback = true },
     .{ .name = "stun", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "opcua", .libs = &.{"net"}, .deps = &.{ "rsa", "x509" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "noise", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "mlkem" }, .test_deps = &.{"testkit"} },
@@ -408,6 +410,7 @@ pub const module_list = [_]Module{
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
+    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{"quic-crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },
     .{ .name = "bip340", .libs = &.{"crypto"}, .deps = &.{"k256"}, .test_deps = &.{"testkit"} },

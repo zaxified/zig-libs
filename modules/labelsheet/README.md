@@ -35,6 +35,8 @@ Labels that reach the edge of the paper lose what falls in the strip a printer c
 
 ```
 scripts/modtest labelsheet
+LABELSHEET_FUZZ=300000 scripts/modtest labelsheet --fresh   # the fuzz driver
+zig build bench-labelsheet
 ```
 
 Provenance: the code is original work of the zig-libs authors (MIT), nothing was ported. Most built-in sheet measures are

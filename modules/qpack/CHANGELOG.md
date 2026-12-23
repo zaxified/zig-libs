@@ -1,0 +1,30 @@
+# `qpack` — changelog
+
+Newest first. See the root [`CHANGELOG.md`](../../CHANGELOG.md) for which
+release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
+
+## Unreleased
+
+- **2026-12-23** — New module: QPACK field compression for HTTP/3 (RFC 9204),
+  encoder and decoder, sans-I/O: static and dynamic table, both instruction
+  streams in any chunking, blocked streams, limits and exact error codes.
+  Verified against the RFC 9204 Appendix B exchange octet for octet.
+- **2026-12-23** — Decoding is faster: Huffman strings are looked up 11 bits at a
+  time instead of 4, and a decoder keeps its working buffers (up to 4 KiB)
+  between field sections. Benchmark `zig build bench-qpack` against ls-qpack.
+- **2026-12-23** — Fix: on a 32-bit target, measuring the Huffman length of a
+  string above 143 MiB overflowed; it is counted in 64 bits.
+- **2026-12-23** — Fix: an allocation failure inside an insert left half an
+  instruction for the peer. `instructions` now holds whole instructions and
+  `section` is unchanged after `OutOfMemory`; the encoder stays usable.
+- **2026-12-23** — `nextUnblocked` returns `error{DecoderStreamBacklog,
+  OutOfMemory}!?Unblocked` and keeps the section on those two (it was lost).
+  `cancelStream` drops the blocked section before it queues the instruction.
+- **2026-12-23** — A Duplicate or a name reference no longer copies what it
+  refers to (table names and values are reference counted), and the decoder's
+  working buffers follow the instruction's length.
+- **2026-12-23** — `Decoder.settings` returns what to put into SETTINGS.
+- **2026-12-23** — `setPeerSettings` may be called again (0-RTT): capacity 0 may
+  become non-zero and blocked streams may rise; another change is
+  `DecoderStreamError` or `SettingsReduced`. `setTableCapacity` with no table is
+  `NotEnabled` instead of writing an instruction.

@@ -380,6 +380,122 @@ fn replayQuic(gpa: std.mem.Allocator, v: vectors.Case) !void {
     try testing.expectEqual(@import("alert.zig").Description.unexpected_message, s.quicAlert().?);
 }
 
+test "QUIC: a Server is released at handshake_done; what was taken from it stays right (tickets included)" {
+    // The recorded Go sessions once more, with everything the QUIC stack lends
+    // or leaves behind made invalid at the earliest moment the documentation
+    // allows: the transport parameters (this connection's own, over a Config
+    // that has others) after the `quicFeed` that answered the ClientHello, the
+    // resumption data at `handshake_done`, and the Server with its buffers
+    // once the output is drained. The octets sent must still be the recorded.
+    const gpa = testing.allocator;
+    var keys: Keys = try .init(gpa);
+    defer keys.deinit(gpa);
+    var tickets: std.ArrayList(u8) = .empty; // the last ticket of "quic-resume-new"
+    defer tickets.deinit(gpa);
+    var cases: usize = 0;
+    for (vectors.cases) |v| {
+        if (!v.quic) continue;
+        cases += 1;
+        errdefer std.debug.print("case {s}\n", .{v.name});
+        const h: *Harness = try .create(gpa, v, &keys);
+        var live = true;
+        defer if (live) h.destroy();
+        h.quic_cfg.transport_parameters = "the configured ones";
+        const s = &h.conn.server;
+        var params = vectors.quic_server_tp;
+        try s.setQuicTransportParameters(&params);
+        var resumption = vectors.quic_server_tp;
+        try s.setQuicResumptionData(&resumption);
+
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        var at: usize = 0;
+        var done = false;
+        while (at < v.client.len) {
+            try testing.expect(!done); // nothing comes after the client's Finished
+            const n = std.mem.readInt(u32, v.client[at + 1 ..][0..4], .big);
+            const r = try s.quicFeed(@fromBackingInt(@intCast(v.client[at])), v.client[at + 5 ..][0..n]);
+            at += 5 + n;
+            if (s.quicSecret(.write, .handshake) != null) @memset(&params, 0xaa);
+            if (r.event) |e| done = e == .handshake_done;
+            if (done) @memset(&resumption, 0xaa);
+            // The application read secret exists from the client's Finished.
+            try testing.expectEqual(done, s.quicSecret(.read, .application) != null);
+            while (s.quicOutput()) |o| {
+                var hdr: [5]u8 = undefined;
+                hdr[0] = @backingInt(o.level);
+                std.mem.writeInt(u32, hdr[1..5], @intCast(o.data.len), .big);
+                try got.appendSlice(gpa, &hdr);
+                try got.appendSlice(gpa, o.data);
+                if (done) { // at the application level: the tickets
+                    try testing.expectEqual(server_mod.QuicLevel.application, o.level);
+                    tickets.clearRetainingCapacity();
+                    try tickets.appendSlice(gpa, o.data);
+                }
+                s.discardOutput(o.data.len);
+            }
+        }
+        try testing.expect(done);
+
+        // What a QUIC stack takes: values and copies.
+        const L = s.cipherSuite().?.hashLen().?;
+        var read_secret: [48]u8 = undefined;
+        var write_secret: [48]u8 = undefined;
+        @memcpy(read_secret[0..L], s.quicSecret(.read, .application).?);
+        @memcpy(write_secret[0..L], s.quicSecret(.write, .application).?);
+        try testing.expect(!std.mem.eql(u8, read_secret[0..L], write_secret[0..L]));
+        const alpn = s.alpnProtocol().?; // the Config's memory
+        const sni = try gpa.dupe(u8, s.serverName().?);
+        defer gpa.free(sni);
+        const peer: ?[]u8 = if (s.peerCertificate()) |p| try gpa.dupe(u8, p) else null;
+        defer if (peer) |p| gpa.free(p);
+        const received: ?[]u8 = if (s.quicResumptionData()) |d| try gpa.dupe(u8, d) else null;
+        defer if (received) |d| gpa.free(d);
+        var exported: [32]u8 = undefined;
+        try s.exportKeyingMaterial(&exported, "EXPORTER-test", "");
+        const resumed = s.isResumed();
+
+        // The client's CRYPTO data at the application level can only be an
+        // error (RFC 9001 §6, RFC 8446 §4.6): the stack answers it itself.
+        for (0..256) |t| {
+            var probe = s.*;
+            try testing.expectError(error.UnexpectedMessage, probe.quicFeed(.application, &.{ @intCast(t), 0, 0, 0 }));
+        }
+
+        s.deinit();
+        for ([_]server_mod.Server.QuicDirection{ .read, .write }) |d| for (std.enums.values(server_mod.QuicLevel)) |l|
+            try testing.expectEqual(null, s.quicSecret(d, l));
+        try testing.expectError(error.HandshakeNotComplete, s.exportKeyingMaterial(&exported, "EXPORTER-test", ""));
+        @memset(h.joiner, 0xaa);
+        @memset(h.out, 0xaa);
+        @memset(h.peer, 0xaa);
+        h.destroy(); // frees the Server, its buffers and its Config
+        live = false;
+
+        try testing.expectEqualSlices(u8, v.server, got.items);
+        try testing.expectEqualStrings("h3", alpn);
+        try testing.expectEqualStrings("localhost", sni);
+        try testing.expectEqual(v.resumed, resumed);
+        if (wantPeer(v)) |p| try testing.expectEqualSlices(u8, p, peer.?) else try testing.expectEqual(null, peer);
+        if (v.resumed) try testing.expectEqualSlices(u8, &vectors.quic_server_tp, received.?) else try testing.expectEqual(null, received);
+        // "quic-resume" resumes with a ticket of this Server, which is gone.
+        if (std.mem.eql(u8, v.name, "quic-resume-new")) {
+            const next = (try caseNamed("quic-resume")).client;
+            var m: []const u8 = tickets.items;
+            var used = false;
+            while (m.len != 0) {
+                const len = std.mem.readInt(u24, m[1..4], .big);
+                const nonce_len = m[12];
+                const t = m[13 + nonce_len ..];
+                used = used or std.mem.indexOf(u8, next, t[2..][0..std.mem.readInt(u16, t[0..2], .big)]) != null;
+                m = m[4 + len ..];
+            }
+            try testing.expect(used);
+        }
+    }
+    try testing.expectEqual(@as(usize, 7), cases);
+}
+
 test "OpenSSL and Go client sessions replay byte-exact through Connection" {
     for (vectors.cases) |v| {
         if (v.quic) {

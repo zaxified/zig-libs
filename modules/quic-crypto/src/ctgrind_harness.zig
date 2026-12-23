@@ -19,6 +19,11 @@
 //!    protection `computeMaskAes` + `apply`, and the receiver's
 //!    `computeMaskAes` + `remove` + `open` on the protected packet.
 //!  * `chacha` — the same with ChaCha20-Poly1305 and `computeMaskChaCha20`.
+//!  * `suite` — the run-time suite, each of the three in turn: `Keys.initInto`
+//!    from a tainted secret (SHA-384 for AES-256-GCM), `PacketKey.seal`,
+//!    `HeaderKey.mask` on both sides, `PacketKey.open` of the genuine packet
+//!    and of one with a flipped tag bit, `PacketKey.initNext`, and a packet
+//!    under the next key.
 //!
 //! Header protection hides the packet-number length and the packet number
 //! from observers, but `remove` must read the unmasked length to know how
@@ -38,7 +43,7 @@ const q = @import("root.zig");
 const aesgcm = @import("aesgcm");
 
 const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
-const Target = enum { aes, chacha };
+const Target = enum { aes, chacha, suite };
 const Taint = enum { yes, no };
 
 fn secretBytes(comptime n: usize, label: []const u8) [n]u8 {
@@ -98,6 +103,43 @@ fn run(comptime key_len: usize, comptime Aead: type, comptime mask: anytype, sec
     std.debug.print("ctgrind_result={x}\n", .{ku.next_secret ++ ku.key ++ ku.iv});
 }
 
+/// One suite through `Keys`, `PacketKey` and `HeaderKey`.
+fn runSuite(suite: q.Suite, secret: []u8) !void {
+    var keys: q.Keys = undefined;
+    try keys.initInto(suite, .v1, secret);
+    const pn: u64 = 0x1234;
+    var pkt: [128]u8 = undefined;
+    pkt[0] = 0x41; // short header, pn_len = 2
+    @memset(pkt[1..9], 0xab);
+    std.mem.writeInt(u16, pkt[9..11], @truncate(pn), .big);
+    const hdr_len = 11;
+    const pn_off = 9;
+    const payload = "QUIC 1-RTT payload under a tainted key, padded to sample";
+    const total = hdr_len + try keys.packet.seal(pn, pkt[0..hdr_len], payload, pkt[hdr_len..]);
+    try q.headerprot.apply(pkt[0..total], .short, pn_off, 2, keys.header.mask(pkt[pn_off + 4 ..][0..16]));
+
+    var rm = try q.headerprot.remove(pkt[0..total], .short, pn_off, keys.header.mask(pkt[pn_off + 4 ..][0..16]));
+    // The unmasked header is public to the endpoint, see `run`.
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&rm));
+    std.valgrind.memcheck.makeMemDefined(pkt[0 .. pn_off + 4]);
+    const hl = pn_off + rm.pn_len;
+    var plain: [payload.len]u8 = undefined;
+    _ = try keys.packet.open(pn, pkt[0..hl], pkt[hl..total], &plain);
+    std.debug.print("ctgrind_result={x}\n", .{plain});
+    // A forged packet: refused, and nothing but the verdict depends on the key.
+    pkt[total - 1] ^= 1;
+    if (keys.packet.open(pn, pkt[0..hl], pkt[hl..total], &plain)) |_| return error.ForgeryAccepted else |_| {}
+    std.debug.print("ctgrind_result={x}\n", .{plain});
+
+    // The next epoch, and a packet under it.
+    keys.packet.wipe();
+    try keys.packet.initNext(suite, .v1, secret);
+    const n2 = try keys.packet.seal(pn + 1, pkt[0..hdr_len], payload, pkt[hdr_len..]);
+    std.debug.print("ctgrind_result={x}\n", .{pkt[0 .. hdr_len + n2]});
+    std.debug.print("ctgrind_result={x}\n", .{secret});
+    keys.wipe();
+}
+
 fn maskAes(hp: *const [16]u8, sample: [16]u8) q.headerprot.Mask {
     return q.headerprot.computeMaskAes(hp, sample) catch unreachable; // 16 octets, by type
 }
@@ -122,5 +164,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     switch (target) {
         .aes => try run(16, aesgcm.Aes128Gcm, maskAes, &secret),
         .chacha => try run(32, std.crypto.aead.chacha_poly.ChaCha20Poly1305, maskChaCha, &secret),
+        .suite => inline for (comptime std.enums.values(q.Suite)) |st| {
+            // The suite itself is public. 48 octets for SHA-384: the tainted
+            // 32 twice, cut.
+            var long: [64]u8 = secret ++ secret;
+            try runSuite(st, long[0..comptime st.secretLength()]);
+        },
     }
 }

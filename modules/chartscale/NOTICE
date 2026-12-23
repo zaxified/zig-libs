@@ -14,6 +14,9 @@ in Zig on exact decimals.
   d3-shape  48978638595cf677f6e6c0bdf195e132568fca58
             src/offset/diverging.js, test/offset/diverging-test.js
 
+`src/d3_vectors.txt` is not D3's code: it is what d3-array 3.2.4 and d3-scale 4.0.2 answered for
+random ranges, written by `tools/d3_vectors.mjs`.
+
 Their licence (the same text in each of the four repositories, years as theirs):
 
 Copyright 2010-2026 Mike Bostock

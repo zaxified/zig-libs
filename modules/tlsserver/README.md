@@ -78,6 +78,11 @@ but gives a client that puts ChaCha20-Poly1305 first (no AES hardware) its ChaCh
 `.cipher_suites = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }` every
 other client gets AES-128. `.server_order = true` applies the server's order to the groups as well.
 
+**QUIC.** With `Config.quic` set, a QUIC stack drives a `Server` directly: `setQuicTransportParameters` (this connection's
+own parameters, before the first `quicFeed`), `quicFeed(level, crypto_data)`, `quicOutput` / `discardOutput`, and
+`quicSecret(direction, level)` after each call; packet keys come from `quic-crypto`. After `handshake_done`, with the output
+taken, the server can be released: `SPEC.md`, "Releasing a QUIC server", lists what to copy out first.
+
 The record layer alone (`tlsserver.record.Protection`: `init` from a traffic secret, `seal` and
 `open` in place) is shown in `example/main.zig`.
 

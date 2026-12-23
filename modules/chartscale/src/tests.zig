@@ -191,6 +191,22 @@ test "linear.ticks(X) spans linear.nice(X).domain()" {
     }
 }
 
+test "nice: where the step never stays, the ends of the first widening" {
+    // Each widening of -1..1 asks for a longer step: 2, 5, 10, 20, ... Ten turns
+    // of that must not come out as an axis a thousand times too wide.
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        .{ "-1", "1", "-2", "2", "-2 0 2" },
+        .{ "1", "-1", "2", "-2", "2 0 -2" },
+        .{ "-10", "10", "-20", "20", "-20 0 20" },
+        .{ "-0.3", "0.4", "-0.5", "0.5", "-0.5 0 0.5" },
+    }) |c| {
+        const n = try cs.nice(dec(c[0]), dec(c[1]), 1, .{});
+        try testing.expectEqual(dec(c[2]).raw, n.lo.raw);
+        try testing.expectEqual(dec(c[3]).raw, n.hi.raw);
+        try expectTicks(c[4], n.step);
+    }
+}
+
 test "nice: a round end outside a Decimal is an error" {
     const top: Decimal = .{ .raw = std.math.maxInt(i128) };
     try testing.expectError(error.Overflow, cs.nice(.zero, top, 5, .{}));
@@ -273,6 +289,39 @@ test "band hit: the whole place, and nothing beyond the ends or for no categorie
     try testing.expectEqual(@as(?usize, null), empty.hit(50));
     _ = empty.pos(0);
     try testing.expectEqual(@as(?usize, null), cs.Band.init(3, 5, 5, 0, 0).hit(5));
+}
+
+test "a Step filled in by hand is cut to a Decimal, not a panic" {
+    const max = std.math.maxInt(i128);
+    const min = std.math.minInt(i128);
+    const big: cs.Step = .{ .first = max, .count = 3, .factor = 5, .power = 26 };
+    try testing.expectEqual(@as(i128, max), big.at(2).raw);
+    const low: cs.Step = .{ .first = min, .count = 3, .factor = 1, .power = -12 };
+    try testing.expectEqual(@as(i128, min), low.at(0).raw);
+    try testing.expectEqual(@as(i128, min) + 2, low.at(2).raw);
+    // Past the last value of a Decimal by one unit, and below the first.
+    const over: cs.Step = .{ .first = max, .count = 2, .factor = 1, .power = -12 };
+    try testing.expectEqual(@as(i128, max), over.at(1).raw);
+    try testing.expectEqual(@as(i128, min), (cs.Step{ .first = min, .count = 1, .factor = 2, .power = -12 }).at(0).raw);
+    // A power outside -12..26 is read as the nearer end.
+    try testing.expectEqual(@as(i128, 7), (cs.Step{ .first = 7, .count = 1, .factor = 1, .power = -128 }).at(0).raw);
+    try testing.expectEqual(@as(i128, max), (cs.Step{ .first = 7, .count = 1, .factor = 1, .power = 127 }).at(0).raw);
+    try testing.expectEqual(@as(i128, -100_000_000_000_000_000_000_000_000_000_000_000_000), (cs.Step{ .first = -1, .count = 1, .factor = 1, .power = 127 }).at(0).raw);
+    try testing.expectEqual(@as(i128, 0), (cs.Step{ .first = 7, .count = 1, .factor = 0, .power = 0 }).at(0).raw);
+    try testing.expectEqual(@as(u8, 128), (cs.Step{ .first = 0, .count = 0, .factor = 1, .power = -128 }).places());
+}
+
+test "a Dates filled in by hand runs to its end, not a panic" {
+    for ([_]cs.Span{ .day, .week, .month, .quarter, .year }) |span| {
+        for ([_]i64{ std.math.minInt(i64), std.math.maxInt(i64), 0 }) |day| {
+            for ([_]bool{ false, true }) |down| {
+                var it: cs.Dates = .{ .day = day, .left = 3, .span = span, .down = down };
+                var n: u32 = 0;
+                while (it.next()) |_| n += 1;
+                try testing.expectEqual(@as(u32, 3), n);
+            }
+        }
+    }
 }
 
 // ── dates ──
@@ -457,4 +506,113 @@ test "property: shares always add up to 100 and each is within one unit of exact
         }
         try testing.expectEqual(100 * Decimal.scale_factor, sum);
     }
+}
+
+// ── D3 itself ──
+
+fn number(d: Decimal) !f64 {
+    var buf: [Decimal.str_buf_len]u8 = undefined;
+    return std.fmt.parseFloat(f64, d.toString(&buf));
+}
+
+/// A number of the vector file (JavaScript may write an exponent).
+fn vectorValue(text: []const u8) !Decimal {
+    const f = try std.fmt.parseFloat(f64, text);
+    var buf: [400]u8 = undefined;
+    return Decimal.parse(try std.mem.print(&buf, "{d}", .{f}));
+}
+
+test "ticks and nice ends are those of D3 itself (frozen vectors, tools/d3_vectors.mjs)" {
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("d3_vectors.txt"), '\n');
+    var cases: usize = 0;
+    var unstable: usize = 0;
+    var rounded: usize = 0;
+    while (lines.next()) |line| {
+        errdefer std.debug.print("case: {s}\n", .{line});
+        var parts = std.mem.splitScalar(u8, line, ';');
+        var head = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        const lo = try vectorValue(head.next().?);
+        const hi = try vectorValue(head.next().?);
+        const want = try std.fmt.parseInt(u32, head.next().?, 10);
+
+        const s = cs.ticks(lo, hi, want, .{});
+        var expected = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        var i: u32 = 0;
+        while (expected.next()) |e| : (i += 1) {
+            try testing.expect(i < s.count);
+            try testing.expectEqual(try std.fmt.parseFloat(f64, e), try number(s.at(i)));
+        }
+        try testing.expectEqual(s.count, i);
+
+        var ends = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        const a = try std.fmt.parseFloat(f64, ends.next().?);
+        const b = try std.fmt.parseFloat(f64, ends.next().?);
+        const n = try cs.nice(lo, hi, want, .{});
+        const ours = [2]f64{ try number(n.lo), try number(n.hi) };
+        const given = [2]f64{ try number(lo), try number(hi) };
+        const d3 = [2]f64{ a, b };
+        if (ours[0] != d3[0] or ours[1] != d3[1]) {
+            if (d3[0] == given[0] and d3[1] == given[1]) {
+                // D3 gave up and left the ends as they were.
+                try testing.expect(want <= 2);
+                unstable += 1;
+            } else {
+                // D3 rounds in floating point: -1.1 * -50 is 55.000000000000007,
+                // so an end that already is on the step 0.02 moves a step out.
+                const step = @abs(try number(n.step.at(1)) - try number(n.step.at(0)));
+                for (ours, given, d3) |o, g, e| {
+                    if (o == e) continue;
+                    try testing.expectEqual(g, o);
+                    try testing.expectApproxEqRel(step, @abs(e - o), 1e-6);
+                }
+                rounded += 1;
+            }
+        }
+        cases += 1;
+    }
+    try testing.expectEqual(@as(usize, 600), cases);
+    // 15 where D3 gave up (ours takes the first widening), 2 where D3 rounds.
+    try testing.expectEqual(@as(usize, 15), unstable);
+    try testing.expectEqual(@as(usize, 2), rounded);
+}
+
+// ── edges that decide an answer ──
+
+test "a Step without ticks gives zero; a single zero needs no decimals" {
+    try testing.expectEqual(@as(i128, 0), t("0", "1", 0).at(0).raw);
+    try testing.expectEqual(@as(u8, 0), t("0", "0", 3).places());
+}
+
+test "band: a negative outer padding counts as none, no padding leaves no infinite step" {
+    try testing.expectEqual(@as(f64, 100), cs.Band.init(3, 0, 300, 0, -1).step);
+    const b = cs.Band.init(1, 0, 100, 1, 0);
+    try testing.expectEqual(@as(f64, 100), b.step);
+    try testing.expectEqual(@as(f64, 50), b.pos(0));
+}
+
+test "band hit: nothing at the far end, nothing for a step made by hand that goes back" {
+    try testing.expectEqual(@as(?usize, null), cs.Band.init(3, 0, 300, 0, 0).hit(300));
+    const back: cs.Band = .{ .step = -10, .width = 5, .start = 100, .n = 3, .reversed = false };
+    try testing.expectEqual(@as(?usize, null), back.hit(95));
+}
+
+test "dates: day 0 is no day, 10,000 periods are the most" {
+    try testing.expectError(error.InvalidDate, cs.dates(date(2026, 1, 0), date(2026, 1, 2), .day));
+    var it = try cs.dates(date(2000, 1, 1), date(2027, 5, 18), .day);
+    try testing.expectEqual(cs.max_periods, it.count());
+    _ = it.next();
+    try testing.expectError(error.TooMany, cs.dates(date(2000, 1, 1), date(2027, 5, 19), .day));
+}
+
+test "labelled: months in steps of two" {
+    const two: cs.DateStep = .{ .span = .month, .every = 2 };
+    try testing.expect(try cs.labelled(date(2026, 3, 1), .month, two));
+    try testing.expect(!try cs.labelled(date(2026, 2, 1), .month, two));
+}
+
+test "date step: half steps are for month and quarter data only, want is capped" {
+    try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 1 }, try cs.dateStep(date(2026, 1, 1), date(2026, 12, 31), 6, .day));
+    try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 1 }, try cs.dateStep(date(2026, 1, 1), date(2027, 3, 1), 3, .day));
+    try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 2 }, try cs.dateStep(date(2026, 1, 1), date(2027, 12, 31), 4, .quarter));
+    try testing.expectEqual(cs.DateStep{ .span = .year, .every = 10 }, try cs.dateStep(date(1, 1, 1), date(9999, 12, 31), std.math.maxInt(u32), .day));
 }

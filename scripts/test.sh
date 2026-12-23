@@ -465,22 +465,37 @@ stamps_record() {
     echo "stamps: $(wc -w <<< "$mods") module(s) recorded green for '$lane' in $STAMPS_FILE"
 }
 
-# The selecting arguments the lane was given (-Dgroup, -Dmodule) into SEL_ARGS,
-# plus `-Dmodule=` for each module of $1 when it is a strict subset of the
-# lane's modules $2 -- the whole lane needs no further narrowing.
+# The selecting arguments the lane was given (-Dgroup, -Dmodule) into SEL_ARGS;
+# when the modules of $1 are a strict subset of the lane's modules $2, a
+# `-Dmodule=` for each of them REPLACES the lane's own.
+#
+# ⚠ Replaces, because `-Dmodule` is a union (only -Dgroup narrows it, by AND). The
+# `small` lane names its ~116 modules itself; until 2026-12-23 the pending ones
+# were added to that list, so each half of the lane compiled all of them on every
+# run: 72 minutes for 10 pending modules (full CI 51195127095), 83 for 42 -- a
+# minute short of the lane's 90-minute limit.
 SEL_ARGS=()
-# NARROW_ARGS: just the added `-Dmodule=`s, for steps that already pass
-# EXTRA_ZIG_ARGS (which carry the lane's own -Dgroup/-Dmodule).
+# NARROW_ARGS: just the pending modules, for steps that take no lane arguments.
 NARROW_ARGS=()
+# BUILD_ARGS: every argument of the lane, with its selection narrowed.
+BUILD_ARGS=()
 stamps_narrow() {
     SEL_ARGS=()
-    local a m
-    for a in "${EXTRA_ZIG_ARGS[@]}"; do
-        case "$a" in -Dgroup=* | -Dmodule=*) SEL_ARGS+=("$a") ;; esac
-    done
     NARROW_ARGS=()
-    [[ "$(wc -w <<< "$1")" -eq "$(wc -w <<< "$2")" ]] && return 0
-    for m in $1; do SEL_ARGS+=("-Dmodule=$m"); NARROW_ARGS+=("-Dmodule=$m"); done
+    BUILD_ARGS=()
+    local a m narrow=0
+    [[ "$(wc -w <<< "$1")" -ne "$(wc -w <<< "$2")" ]] && narrow=1
+    for a in ${EXTRA_ZIG_ARGS[@]+"${EXTRA_ZIG_ARGS[@]}"}; do
+        case "$a" in
+            -Dmodule=*) (( narrow )) && continue; SEL_ARGS+=("$a") ;;
+            -Dgroup=*) SEL_ARGS+=("$a") ;;
+        esac
+        BUILD_ARGS+=("$a")
+    done
+    (( narrow )) || return 0
+    for m in $1; do NARROW_ARGS+=("-Dmodule=$m"); done
+    SEL_ARGS+=(${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"})
+    BUILD_ARGS+=(${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"})
 }
 
 # The harness itself changed (this script, test-lib.sh, capped, or a CI lane).
@@ -1786,7 +1801,7 @@ cmd_changed() {
     # declarations and its build carries `test_deps` a consumer never gets.
     # Proven on l2disco 2026-08-21: dropping `pub` from a type its API needs
     # left both `test-l2disco` and `check-pubfn-reach` green, and only this red.
-    (( mc )) && step "check-examples" zig build check-examples "${EXTRA_ZIG_ARGS[@]}" ${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"}
+    (( mc )) && step "check-examples" zig build check-examples ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
     # ⚠ `zig build run-examples` USED TO BE HERE, running all 230 examples on
     # every scoped push under a comment claiming "only the full lane pays it".
     # It did not: this step is unconditional, so the scoped lane paid ~68 s of
@@ -2553,7 +2568,7 @@ cmd_interop() {
             k=$((k + 1))
             if (( k % batch_size == 0 )) || (( k == cn )); then
                 stamps_narrow "${batch# }" "$compile_mods"
-                step "check-interop ($k of $cn modules)" zig build check-interop "${EXTRA_ZIG_ARGS[@]}" ${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"}
+                step "check-interop ($k of $cn modules)" zig build check-interop ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
                 stamps_record "${batch# }" "$compile_lane"
                 batch=""
             fi
@@ -2799,7 +2814,7 @@ cmd_modules() {
     else
         step "check-pubfn-reach" zig build check-pubfn-reach ${SEL_ARGS[@]+"${SEL_ARGS[@]}"}
     fi
-    step "build (all modules)" zig build "${EXTRA_ZIG_ARGS[@]}" ${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"}
+    step "build (all modules)" zig build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
     _ZL_PARTIAL_MODS="$todo" _ZL_PARTIAL_LANE="$lane" _ZL_ON_FAIL=stamps_partial
     ZL_RUN_EXAMPLES=0 run_modules "$todo"
     _ZL_ON_FAIL=""
@@ -2828,7 +2843,7 @@ cmd_examples() {
     fi
     stamps_narrow "$todo" "$(lane_modules)"  # the WHOLE lane: a split half must still narrow
     CAP_MODS="$todo" capability_check
-    step "check-examples" zig build check-examples "${EXTRA_ZIG_ARGS[@]}" ${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"}
+    step "check-examples" zig build check-examples ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
     run_examples_for "$todo"
     stamps_record "$todo" "$lane"
     summary
@@ -2889,8 +2904,8 @@ cmd_build() {
         k=$((k + 1))
         if (( k % batch_size == 0 )) || (( k == n )); then
             stamps_narrow "${batch# }" "$(lane_modules)"  # the WHOLE lane: a split half must still narrow
-            step "build ($k of $n modules)" zig build "${EXTRA_ZIG_ARGS[@]}" ${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"}
-            step "check-examples ($k of $n)" zig build check-examples "${EXTRA_ZIG_ARGS[@]}" ${NARROW_ARGS[@]+"${NARROW_ARGS[@]}"}
+            step "build ($k of $n modules)" zig build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
+            step "check-examples ($k of $n)" zig build check-examples ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
             stamps_record "${batch# }" "$lane"
             batch=""
         fi

@@ -16,6 +16,7 @@ const initial = @import("initial.zig");
 const keyschedule = @import("keyschedule.zig");
 const protection = @import("protection.zig");
 const headerprot = @import("headerprot.zig");
+const suite = @import("suite.zig");
 const chachapoly = @import("chachapoly");
 const aesgcm = @import("aesgcm");
 
@@ -274,4 +275,39 @@ test "RFC 9369 A.5: v2 ChaCha20-Poly1305 key/iv/hp, key-update secret and the 21
     try testing.expectEqualSlices(u8, &hexToC(5, "97580e32bf"), &mask);
     try headerprot.apply(&pkt, .short, 1, 3, mask);
     try testing.expectEqualSlices(u8, &hexToC(21, "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"), &pkt);
+}
+
+test "RFC 9369 A.2, A.3, A.5 through suite.Keys: from the secret to the octets on the wire, and back" {
+    var s: initial.InitialSecrets = undefined;
+    initial.deriveInitialSecretsFor(.v2, &s, &dcid);
+    var a2_payload = @as([a2_payload_len]u8, @splat(0));
+    @memcpy(a2_payload[0..rfc9369_a2_crypto_frame.len], &rfc9369_a2_crypto_frame);
+    const Row = struct { suite: suite.Suite, secret: []const u8, form: headerprot.HeaderForm, pn: u64, pn_len: usize, header: []const u8, payload: []const u8, wire: []const u8 };
+    for ([_]Row{
+        .{ .suite = .aes_128_gcm_sha256, .secret = &s.client_initial_secret, .form = .long, .pn = 2, .pn_len = 4, .header = &a2_header, .payload = &a2_payload, .wire = &rfc9369_a2_protected },
+        .{ .suite = .aes_128_gcm_sha256, .secret = &s.server_initial_secret, .form = .long, .pn = 1, .pn_len = 2, .header = &a3_header, .payload = &rfc9369_a3_payload, .wire = &rfc9369_a3_protected },
+        .{ .suite = .chacha20_poly1305_sha256, .secret = &a5_secret, .form = .short, .pn = 654360564, .pn_len = 3, .header = &hexToC(4, "4200bff4"), .payload = &.{0x01}, .wire = &hexToC(21, "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba") },
+    }) |row| {
+        var k: suite.Keys = undefined;
+        try k.initInto(row.suite, .v2, row.secret);
+        defer k.wipe();
+        var pkt: [1200]u8 = undefined;
+        @memcpy(pkt[0..row.header.len], row.header);
+        const n = row.header.len + try k.packet.seal(row.pn, row.header, row.payload, pkt[row.header.len..]);
+        const pn_offset = row.header.len - row.pn_len;
+        try headerprot.apply(pkt[0..n], row.form, pn_offset, row.pn_len, k.header.mask(pkt[pn_offset + 4 ..][0..16]));
+        try testing.expectEqualSlices(u8, row.wire, pkt[0..n]);
+
+        const r = try headerprot.remove(pkt[0..n], row.form, pn_offset, k.header.mask(pkt[pn_offset + 4 ..][0..16]));
+        try testing.expectEqual(row.pn_len, r.pn_len);
+        var out: [a2_payload_len]u8 = undefined;
+        const m = try k.packet.open(row.pn, pkt[0..row.header.len], pkt[row.header.len..n], &out);
+        try testing.expectEqualSlices(u8, row.payload, out[0..m]);
+    }
+    // The key update of A.5 ("quicv2 ku").
+    var secret = a5_secret;
+    var next: suite.PacketKey = undefined;
+    try next.initNext(.chacha20_poly1305_sha256, .v2, &secret);
+    defer next.wipe();
+    try testing.expectEqualSlices(u8, &a5_ku, &secret);
 }

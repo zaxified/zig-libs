@@ -8,7 +8,7 @@
 
 **Ahead:** feature — Encrypted Client Hello server, RFC 9849: 45 BoGo ECH-Server tests, Go 1.26's ECH client live and replayed (measured 2026-10-22) · feature — offloaded asynchronous CertificateVerify signing for HSM/KMS or a signing thread: BoGo's 49 Async tests through it (measured 2026-10-22) · feature — delegated credentials, RFC 9345: BoGo's DelegatedCredentials server tests (measured 2026-10-22) · feature — sealed connection migration to another process, serialize and deserialize (measured 2026-10-22) · feature — 0-RTT on stateless tickets with a replay guard (measured 2026-10-22) · feature — RFC 8449 record_size_limit: tlsfuzzer test-record-size-limit, every TLS 1.3 case (measured 2026-10-22) · feature — dynamic record sizing with an idle reset (measured 2026-10-22) · feature — the JA4 client fingerprint (measured 2026-10-22)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-17 (1782/1897, 115 eq) · src 36dd2cafc9be9014
+**Audit:** review 2026-11-12 · mutation 2026-12-23 (1793/1909, 116 eq) · src f39705e4c9f6e76e
 
 **Hardening:** fuzz 2026-10-22 (after the grade-1 features, ReleaseSafe driver, 4 jobs: `tlsserver-ech` 1,000,000 runs clean, new — the inner hello rebuilt from a model, every fault refused with its error; `tlsserver-hello` 4,000,000, `tlsserver-server` 160,000 (ECH recordings included), `tlsserver-keyupdate` 400,000 (its model fixed: an empty record no longer refills the budget), `tlsserver-quic` 800,000, `tlsserver-record` 8,000,000, `tlsserver-inbound` 1,200,000, `tlsserver-keys` 400,000, `tlsserver-clientauth` 1,200,000, all clean; earlier: `tlsserver-quic`, 800,000 runs, clean, TLSSERVER_FUZZ: recorded Go QUICClient sessions whole, in pieces, flipped, at a wrong level, cut short; reach 8/8 in 400 seeds; `tlsserver-record`, 12,000,000-run budget, clean, TLSSERVER_FUZZ; 5 planted mutants all caught; `tlsserver-inbound`, 1,200,000 runs, clean, 5 planted mutants caught; `tlsserver-hello`, 4,000,000 runs, clean, 6 planted mutants caught; `tlsserver-server`, 160,000 runs, clean, 5 planted mutants caught) · ct 2026-12-13 (ctgrind, target `load` added: ECDSA key files with the scalar tainted, 13 in-file, all public verdicts and scans; 2026-10-22 target `ech` added: the recorded Go ECH sessions with the ECH private key tainted, 456 in-file contexts all on the decrypted inner hello, none on the key; hs/app/ticket unchanged 28/8/77; earlier the ClientHello to the first flight with the randomness and certificate key tainted, record seal/open per suite with the traffic secret tainted, ticket issue + resumption with the STEK tainted; `hs` 28 / `app` 8 / `ticket` 77 in-file, none a branch on a key — signing/kex verdicts below `tls13`/`p256`/std, AEAD/binder/Finished verdicts, the padding scan and the parse of decrypted tickets and records) · panic 2026-10-28 (independent sweep of every pub entry point: ECH retry-config buffer, `findShare` linear, caller-contract asserts made total or errors; hello 300,000 + server 30,000 driver runs clean after it)
 
@@ -480,6 +480,47 @@ stack's resumption data and resumes over QUIC only (ticket formats `format_quic`
 `src/server.zig`); `pendingOutput` gives one level at a time. Offloaded signing works the same way (`quicFeed`
 reports `signature_needed`).
 
+*Transport parameters per connection.* `Quic.transport_parameters` is one value for the whole `Config`, but a QUIC server's
+parameters carry connection IDs of the connection (RFC 9000 §7.3: `original_destination_connection_id`,
+`initial_source_connection_id`, after a Retry `retry_source_connection_id`) and perhaps a `stateless_reset_token`.
+`Server.setQuicTransportParameters(bytes)` replaces them for one connection; the module does not parse them. It must come
+before the first `quicFeed`, even one that brings only a part of the ClientHello (`TransportParametersTooLate`): the rule then
+does not depend on how the client cut its hello. Over 65535 octets is `TransportParametersTooLong`, on a TLS server
+`WrongTransport`; after an error the earlier value stays. The bytes are borrowed until the `quicFeed` that answers the
+ClientHello returns, recognised by `quicSecret(.write, .handshake)` (after a HelloRetryRequest that is the second
+ClientHello's). Parameters that fit their own extension but not the EncryptedExtensions' 2^16-1 octets, or not the output buffer,
+fail the handshake (`InternalError`, `OutputFull`; both `internal_error`). `minOutputLen` counts the configured ones.
+
+*Releasing a QUIC server.* Over TCP a `Server` lives as long as its connection. Over QUIC it has nothing to do after the
+client's Finished: packets are the QUIC stack's, a TLS KeyUpdate is forbidden (RFC 9001 §6), and every handshake message a
+client could still send is `unexpected_message`. So it, its joiner, its output and its peer buffers can be released once
+
+1. `quicFeed` reported `handshake_done`,
+2. `quicOutput` is null, everything it gave having been copied out by the stack for retransmission: the NewSessionTickets
+   are made in the same call that reports `handshake_done`, all of them, and none later; and
+3. the stack holds its own copy of what it needs, from the table.
+
+| What | Available | Lives in | Before the release |
+|---|---|---|---|
+| Handshake secrets, early read secret (`quicSecret`) | after the `quicFeed` that answered the ClientHello | the `Server`; wiped at `handshake_done` | take after that `quicFeed`; at `handshake_done` they are already gone |
+| Application write secret | after the server's Finished is queued (with an offloaded key: after `provideSignature`) | the `Server`, wiped by `deinit` | copy, or derive the packet keys from it |
+| Application read secret | from `handshake_done` | the `Server`, wiped by `deinit` | copy, or derive the packet keys from it; both are also the start of the key updates (`"quic ku"`) |
+| Suite, group, resumed or not, early data verdict | after the ClientHello | plain values | read |
+| ALPN protocol (`alpnProtocol`) | after the ClientHello | the `Config` (`alpn_protocols`) | keep the slice while the `Config` lives |
+| SNI (`serverName`), JA4 (`ja4`) | after the ClientHello | the `Server` | copy |
+| Client's transport parameters (`QuicResult.transport_parameters`) | from the `quicFeed` that took the ClientHello | the joiner, until the next `quicFeed` | parse or copy at once |
+| Resumption data received (`quicResumptionData`) | after the ClientHello | the `Server` | copy |
+| Client certificate (`peerCertificate`, `peerCertificates`, `peerSignatureScheme`, `peerRawPublicKey`) | once the client's CertificateVerify verified, at the latest `handshake_done`; on a resumption from the ClientHello, and only the ticket's claim until `handshake_done` | the caller's peer and chain buffers | copy, or keep the buffers; the accessors need the `Server` |
+| Exporter (`exportKeyingMaterial`) | from `handshake_done` (half-RTT: `canWrite`) | needs a secret that `deinit` wipes | derive every value the application will want |
+
+What the caller lent must stay until: the transport parameters as above, the resumption data (`setQuicResumptionData`) until
+`handshake_done`, the `Config` and what it points to until the release. CRYPTO data that arrives at the application level after
+the release has no `Server` to judge it: the stack closes with CRYPTO_ERROR 0x10a (`unexpected_message`), as the server would.
+Handshake-level data needs no answer: the handshake is confirmed at `handshake_done` (RFC 9001 §4.1.2) and that level's keys are
+discarded. After a failure: `quicAlert`, then release. Proof: the test "QUIC: a Server is released at handshake_done" over the
+recorded Go sessions, and the live cases `quic-own-params` and `quic-own-params-resume` (`tools/interop.zig`), where Go's client
+saves the ticket of a server that is released and resumes with it.
+
 **HelloRetryRequest** (RFC 8446 §4.1.4, rustls 0.23 rules): when the client sent no share for
 the chosen group, the server fixes the suite, answers with a HelloRetryRequest naming the group
 (no cookie) and a compatibility CCS, and restarts the transcript as
@@ -939,7 +980,8 @@ Harness `tlsserver-ech`: the inner ClientHello rebuilt from a model (the outer e
 replaced in one pass); every fault is refused with its error.
 
 Harness `tlsserver-quic`: recorded Go `tls.QUICClient` sessions fed to the QUIC entry points whole, in pieces, with bits
-flipped, at a wrong encryption level and cut short.
+flipped, at a wrong encryption level and cut short; the server's transport parameters come from the `Config` or, over other
+configured ones, from `setQuicTransportParameters`.
 
 The driver prefix of every harness is `TLSSERVER_FUZZ=<runs>[,<first seed>]`.
 
@@ -984,6 +1026,10 @@ Test classes, by area:
 - **Delta mutation 2026-12-13 (second, `keys.zig`)**: the refusal of the twelve SLH-DSA parameter sets (two switch arms, six names each; a name cannot be dropped from an arm at run time, so one mutant per arm turns its error into `MalformedKey`): 2 mutants, 2 killed, 0 open. The first arm (SHA2) was killed by the old single key; the SHAKE arm had no test: a test in `mutation2_test.zig` (not `keys.zig`, whose ctgrind pin counts the file) loads all twelve OpenSSL 3.5.5 keys (the files of keycodec's `vectors_slh.zig`) and expects `UnsupportedKey` for each. The record layer (`Protection.seal` / `open` / `burnRecord`) was covered by the paragraph above (16 mutants, burn probes); no further mutant of this wave touches it.
 - **Delta mutation 2026-12-17** (group choice and HelloRetryRequest, `server.zig`; after the test-only change that moved the HRR test to X25519 and added the P-384 default-share test): 23 mutants; 22 killed, 1 equivalent, 0 open. `chooseGroup` both orders (6: the order flag flipped, the first group skipped, a non-listed group accepted, no overlap answered with the server's first group in either order), the client-share lookup `findShare` (6: duplicate-share check, the seen and listed bookkeeping, the supported_groups and obsolete-group checks, a share taken for the wrong group), the retried-hello checks (early data refused, a second missing share refused) and `helloRetry` bookkeeping (group, `retried`, `early_hrr`, the state, the early-data skip budget) and the three obsolete-group range edges (0x0016, 0x001a, 0xff02): all killed by existing tests. One survivor turned into a test: with `server_order` and no group in common `chooseGroup` returned the server's first group instead of null (a HelloRetryRequest for a group the client never listed instead of handshake_failure); `server_order: no group in common is a handshake_failure` pins it (RFC 8446 §4.1.1, §4.2.7; expected error and alert 40 from the RFC). Equivalent: dropping `if (retried) group = self.group`: the second hello must carry the same supported_groups (`helloDigest` compare precedes it) and the configuration is const, so `chooseGroup` returns the first hello's group again. Production code untouched, a test added in `server.zig`.
 - **Delta mutation 2026-12-15** (the change of 2026-12-13, `281672c5e`: the key-to-certificate check multiplies in `p256` / `p384`; production lines changed since the card's run: `keys.matches` (three arms) and `keys.ecMatches`, plus the `keys.ecScalar` it reads): 20 mutants; 16 killed, 2 equivalent, 2 unobservable, 0 open. Mutated: the curve OID passed per arm (P-256 / P-384 / P-521 each given another curve's), a zero scalar passed per arm, the EC algorithm check (drop, flip), the named-curve requirement (RFC 5480 §2.1.1: a leaf without parameters), the curve comparison (drop, flip), the three error classes (off-curve point is `MalformedCertificate`, scalar 0 is `MalformedKey`), the final point comparison (drop, flip, and x-coordinate only). Two survived the old tests and got one each, both with expected values from the standards: an x-only comparison of the points accepted the key n - d for the leaf of d (the same x, the negated y; n typed by hand from FIPS 186-4 D.1.2.3-D.1.2.5, cross-checked against the decimal orders; test in `mutation2_test.zig`, P-256, P-384 and P-521), and the scalar 0 reported as a bad certificate (test in `keys.zig` calling `ecMatches` with the zero scalar on all three curves: SEC 1 §2.3.6, 1 <= d < n). A test for a leaf whose point is (0, 0), on none of the three curves, is added too (`MalformedCertificate`; it pins what the old tests already pinned through the delegated-credential path). Equivalent: `ecScalar`'s `scalarInto` error class (keycodec has refused a non-EC algorithm and an empty or over-long scalar before) and `SecretKey.fromBytes`' range check (repeats keycodec's `[1, n)`; `fromSecretKey` in `ecMatches` is a second guard). Unobservable: the two wipes of the key check (`ecMatches` key pair, `ecScalar` scalar buffer): one ReleaseFast build of the stack probe with both removed passes 14/14, because `fromPem`'s `key_burn` (64 KiB, the unburned depth is 17.7 KiB) zeroes the frames they sit in; only a shrink of `key_burn` below that depth would show them, and that constant was not changed. `keys.zig` gained a test block, so the `load` digest of the ctgrind pin changes (re-pin).
+- **Delta mutation 2026-12-23** (`setQuicTransportParameters` and what reads it, the QUIC term of `minOutputLen`; `server.zig`): 12
+  mutants (each refusal dropped and its bound moved, the parameters not stored, not sent, not settled by `quicFeed`, a second call
+  ignored); 11 killed, 1 equivalent, 0 open. Equivalent: the term without the 4 octets of the extension's header, because the
+  estimate counts at least 22 octets of record framing per message, which QUIC output does not have.
 
 ## What is deliberately not done
 

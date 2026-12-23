@@ -44,8 +44,9 @@ pub const Options = struct {
 };
 
 /// The ticks of an axis: tick `i` is `(first + i) * factor * 10^power`. Made by
-/// `ticks` and `nice`; one filled in by hand must keep to what they give
-/// (`power` -12 to 26, every tick within a `Decimal`), which nothing checks.
+/// `ticks` and `nice`, whose ticks are always exact. Filled in by hand, a
+/// `power` outside -12..26 is read as the nearer of the two, and a tick outside
+/// a `Decimal` as its greatest or least value.
 pub const Step = struct {
     first: i128,
     count: u32,
@@ -60,11 +61,20 @@ pub const Step = struct {
     pub fn at(s: Step, i: u32) Decimal {
         if (s.count == 0) return .zero;
         const j = @min(i, s.count - 1);
-        const n = s.first + @as(i128, if (s.reversed) s.count - 1 - j else j);
-        const inc: Inc = .{ .factor = s.factor, .exp = @intCast(s.power + places_of_raw) };
+        const k: u32 = if (s.reversed) s.count - 1 - j else j;
+        const exp = std.math.clamp(@as(i16, s.power) + places_of_raw, 0, 38);
         // The step itself may not fit a `Decimal`, but then zero is the only
-        // tick. A tick is inside the ends it was made from, so it fits.
-        return .{ .raw = @intCast(n * inc.raw()) };
+        // tick. A tick of `ticks` is inside its ends, so only a `Step` made by
+        // hand is cut here (saturating: the sum can only pass the upper end,
+        // and a product that does not fit is past the end of its sign).
+        const n = s.first +| k;
+        if (n == 0 or s.factor == 0) return .zero;
+        const unit = @mulWithOverflow(@as(i128, s.factor), pow10(@intCast(exp)));
+        if (unit[1] == 0) {
+            const v = @mulWithOverflow(n, unit[0]);
+            if (v[1] == 0) return .{ .raw = v[0] };
+        }
+        return .{ .raw = if (n < 0) std.math.minInt(i128) else std.math.maxInt(i128) };
     }
 
     /// Decimal places needed to write every tick.
@@ -75,10 +85,18 @@ pub const Step = struct {
 
 /// `10^e` for the exponents a raw `Decimal` can hold (0..38).
 fn pow10(e: u8) i128 {
-    var r: i128 = 1;
-    for (0..e) |_| r *= 10;
-    return r;
+    return pows[e];
 }
+
+const pows: [39]i128 = blk: {
+    var t: [39]i128 = undefined;
+    var r: i128 = 1;
+    for (&t, 0..) |*v, i| {
+        v.* = r;
+        if (i != 38) r *= 10;
+    }
+    break :blk t;
+};
 
 const Inc = struct {
     factor: u8,
@@ -93,12 +111,27 @@ const Inc = struct {
 
 const Spec = struct { inc: Inc, first: i128, count: u32 };
 
+/// Ends below this are counted in machine words (fast), others in wide ones.
+/// 2^59 raw units is 576,460 as a value.
+const small: u128 = 1 << 59;
+
+fn isSmall(lo: i128, hi: i128) bool {
+    return @abs(lo) < small and @abs(hi) < small;
+}
+
 /// `lo < hi`, `1 <= want <= max_want`.
 fn spec(lo: i128, hi: i128, want: u32, whole: bool) Spec {
-    const range: u512 = @intCast(@as(i256, hi) - lo);
+    // Small ends give a range below 2^60 and a step below 2^61, so the squares
+    // below fit 128 bits and the quotients 64.
+    return if (isSmall(lo, hi)) specIn(i64, u128, lo, hi, want, whole) else specIn(i256, u512, lo, hi, want, whole);
+}
+
+/// `S` holds the ends and the step, `W` the squares of the range.
+fn specIn(comptime S: type, comptime W: type, lo: i128, hi: i128, want: u32, whole: bool) Spec {
+    const range: W = @intCast(@as(i256, hi) - lo);
     // The largest power of ten not over range / want; never below the last place.
     var exp: u8 = 0;
-    var unit: u512 = want;
+    var unit: W = want;
     while (unit * 10 <= range) : (unit *= 10) exp += 1;
     // D3's thresholds are the geometric middles √50, √10, √2 of 1, 2, 5, 10.
     const e2 = range * range;
@@ -113,9 +146,9 @@ fn spec(lo: i128, hi: i128, want: u32, whole: bool) Spec {
         .{ .factor = 1, .exp = exp };
     if (whole and inc.exp < places_of_raw) inc = .{ .factor = 1, .exp = places_of_raw };
 
-    const s: i256 = inc.raw();
-    const first = -@divFloor(-@as(i256, lo), s);
-    const last = @divFloor(@as(i256, hi), s);
+    const s: S = @intCast(inc.raw());
+    const first = -@divFloor(-@as(S, @intCast(lo)), s);
+    const last = @divFloor(@as(S, @intCast(hi)), s);
     // No tick between the ends although one was wanted: look closer.
     if (last < first and want == 1) return spec(lo, hi, 2, whole);
     return .{ .inc = inc, .first = @intCast(first), .count = @intCast(@max(0, last - first + 1)) };
@@ -147,27 +180,62 @@ pub fn ticks(lo: Decimal, hi: Decimal, want: u32, opts: Options) Step {
 
 pub const Nice = struct { lo: Decimal, hi: Decimal, step: Step };
 
+/// `a` down and `b` up to multiples of the step `s`.
+fn outwards(a: i128, b: i128, s: i256) struct { i256, i256 } {
+    if (isSmall(a, b) and s < small) {
+        const x: i64 = @intCast(a);
+        const y: i64 = @intCast(b);
+        const d: i64 = @intCast(s);
+        return .{ @divFloor(x, d) * @as(i256, d), -@divFloor(-y, d) * @as(i256, d) };
+    }
+    return .{ @divFloor(@as(i256, a), s) * s, -@divFloor(-@as(i256, b), s) * s };
+}
+
 /// The ends moved outwards to round values, with the ticks between them, so
 /// that the first and last tick are the ends (d3 `linear.nice`). Equal ends and
 /// `want` 0 leave the ends as they are. `error.Overflow` when a round end does
 /// not fit a `Decimal`.
+///
+/// Where D3 finds no step that stays after widening (mostly `want` 1 around
+/// zero, each widening asking for a longer step), it leaves the ends as they
+/// were; here they are the ends of the first widening, on its step.
 pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!Nice {
     var a = @min(lo.raw, hi.raw);
     var b = @max(lo.raw, hi.raw);
     const reversed = hi.raw < lo.raw;
     if (a != b and want != 0) {
+        var first: ?struct { a: i128, b: i128, inc: Inc } = null;
         var before: ?i256 = null;
         // Wider ends may ask for a longer step; it settles in two or three turns.
         for (0..10) |_| {
-            const s = spec(a, b, @min(want, max_want), opts.whole).inc.raw();
+            const inc = spec(a, b, @min(want, max_want), opts.whole).inc;
+            const s = inc.raw();
             if (before == s) break;
-            const down = @divFloor(@as(i256, a), s) * s;
-            const up = -@divFloor(-@as(i256, b), s) * s;
-            if (down < std.math.minInt(i128) or up > std.math.maxInt(i128)) return error.Overflow;
+            const down, const up = outwards(a, b, s);
+            if (down < std.math.minInt(i128) or up > std.math.maxInt(i128)) {
+                if (first == null) return error.Overflow;
+                break;
+            }
             a = @intCast(down);
             b = @intCast(up);
             before = s;
+            if (first == null) first = .{ .a = a, .b = b, .inc = inc };
         }
+        const stood = before == spec(a, b, @min(want, max_want), opts.whole).inc.raw();
+        if (!stood) if (first) |f| {
+            const s = f.inc.raw();
+            return .{
+                .lo = .{ .raw = if (reversed) f.b else f.a },
+                .hi = .{ .raw = if (reversed) f.a else f.b },
+                .step = .{
+                    .first = @intCast(@divExact(@as(i256, f.a), s)),
+                    .count = @intCast(@divExact(@as(i256, f.b) - f.a, s) + 1),
+                    .factor = f.inc.factor,
+                    .power = @intCast(f.inc.exp - places_of_raw),
+                    .reversed = reversed,
+                },
+            };
+        };
     }
     const from: Decimal = .{ .raw = if (reversed) b else a };
     const to: Decimal = .{ .raw = if (reversed) a else b };
@@ -175,6 +243,26 @@ pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!
 }
 
 // ── positions ───────────────────────────────────────────────────────────────
+
+/// `a - b` as a float. The distance of two `i128` always fits a `u128`; a wider
+/// integer must not be converted here, LLVM cannot do it on arm64 and riscv64.
+fn difference(a: i128, b: i128) f64 {
+    const down = a < b;
+    const distance: u128 = @bitCast(if (down) b -% a else a -% b);
+    const f: f64 = @floatFromInt(distance);
+    return if (down) -f else f;
+}
+
+test "difference: signs, zero and the widest distance" {
+    const lo = std.math.minInt(i128);
+    const hi = std.math.maxInt(i128);
+    try std.testing.expectEqual(@as(f64, 0), difference(5, 5));
+    try std.testing.expectEqual(@as(f64, 7), difference(4, -3));
+    try std.testing.expectEqual(@as(f64, -7), difference(-3, 4));
+    try std.testing.expectEqual(@as(f64, 0x1p128), difference(hi, lo));
+    try std.testing.expectEqual(@as(f64, -0x1p128), difference(lo, hi));
+    try std.testing.expectEqual(@as(f64, 0x1p127), difference(0, lo));
+}
 
 /// Values `lo`..`hi` on the length `from`..`to`; either pair may run downwards.
 pub const Linear = struct {
@@ -185,11 +273,8 @@ pub const Linear = struct {
 
     /// Where `v` is, also outside the ends. Equal ends put everything in the middle.
     pub fn pos(l: Linear, v: Decimal) f64 {
-        const range = @as(i256, l.hi.raw) - l.lo.raw;
-        const t: f64 = if (range == 0)
-            0.5
-        else
-            @as(f64, @floatFromInt(@as(i256, v.raw) - l.lo.raw)) / @as(f64, @floatFromInt(range));
+        if (l.hi.raw == l.lo.raw) return l.from + 0.5 * (l.to - l.from);
+        const t: f64 = difference(v.raw, l.lo.raw) / difference(l.hi.raw, l.lo.raw);
         return l.from + t * (l.to - l.from);
     }
 };
@@ -269,10 +354,11 @@ fn dayNumber(d: Date) error{InvalidDate}!i64 {
 /// month, year or (for years) year 0. Weeks start on Monday.
 fn floorTo(day: i64, step: DateStep) i64 {
     const every: u32 = @max(1, step.every);
-    if (step.span == .week) return day - (datefmt.isoWeekday(day) - 1);
+    // Saturating: a `Dates` filled in by hand may hold any day.
+    if (step.span == .week) return day -| (datefmt.isoWeekday(day) - 1);
     const d = datefmt.epochDayToYmd(day);
     return switch (step.span) {
-        .day => day - (d.day - 1) % every,
+        .day => day -| (d.day - 1) % every,
         .week => unreachable,
         .month => datefmt.ymdToEpochDay(d.year, d.month - (d.month - 1) % every, 1),
         .quarter => datefmt.ymdToEpochDay(d.year, d.month - (d.month - 1) % (3 * every), 1),
@@ -283,8 +369,8 @@ fn floorTo(day: i64, step: DateStep) i64 {
 /// First day of the period after the one that starts on `start`.
 fn following(start: i64, span: Span) i64 {
     const months: i32 = switch (span) {
-        .day => return start + 1,
-        .week => return start + 7,
+        .day => return start +| 1,
+        .week => return start +| 7,
         .month => 1,
         .quarter => 3,
         .year => 12,
@@ -350,7 +436,7 @@ pub const Dates = struct {
         const d = datefmt.epochDayToYmd(it.day);
         it.left -= 1;
         if (it.left != 0)
-            it.day = if (it.down) floorTo(it.day - 1, .{ .span = it.span, .every = 1 }) else following(it.day, it.span);
+            it.day = if (it.down) floorTo(it.day -| 1, .{ .span = it.span, .every = 1 }) else following(it.day, it.span);
         return d;
     }
 };
@@ -470,4 +556,5 @@ fn above(values: []const ?Decimal, whole: i256, total: i256, cut: i256) i256 {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
 }
