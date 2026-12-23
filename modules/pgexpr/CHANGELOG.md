@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — No behaviour change: the open remainders of the surveys moved to the Roadmap; the memory bound of one computation is a design decision.
 - **2026-12-23** — **ADDITIVE + BEHAVIOURAL (fix):** `columnBounds` answers for a `timestamptz` column: the bound is in UTC (`2020-01-01 10:30:00+00`); it was null for every such column. New `columnBoundsIn(…, time_zone)` reads constants written without an offset in the session's zone and prints the bound in it, as the server does; without a zone such a constant stays null. A `date` or `timestamp` column compared with a `timestamptz` constant stays null. Requested by a consumer deriving field ranges. Other column types unchanged.
 - **2026-12-22** — **BEHAVIOURAL (fix):** `max_built_text` (1 MiB) bounds every function that can make a text longer
   than the one it was given, not only `repeat`, `lpad` and `rpad`: `replace`, `regexp_replace`, `overlay` (a count below
