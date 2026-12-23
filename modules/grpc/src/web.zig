@@ -94,6 +94,9 @@ pub const Decoder = struct {
 
     /// Decode `in` (any length) into `out` (at least `maxOut(in.len)` bytes);
     /// the bytes produced.
+    ///
+    /// A shorter `out` is a bounds panic in safe builds, undefined behaviour in
+    /// ReleaseFast.
     pub fn push(d: *Decoder, in: []const u8, out: []u8) Error![]u8 {
         var o: usize = 0;
         for (in) |c| {

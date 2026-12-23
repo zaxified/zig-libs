@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the buffer contracts of `metadata.encodeValue` and `web.Decoder.push`.
+
 - **2026-12-22** — **BREAKING (no-panic sweep):** `frame.encodeInto(out, message)` returns `error{ MessageTooLarge, WrongBufferSize }!void` (was `void`, with an `assert` on the buffer size and an unchecked `@intCast` of the length), and `frame.encodeAlloc` gains `error.MessageTooLarge` (a message over 4 GiB - 1 no longer fits the 4-byte prefix). **BEHAVIOURAL:** `Timeout.fromNanos` / `fromMillis` no longer overflow for a count near `maxInt(u64)` (rounding up is `ns / scale + 1` when there is a remainder); `Timeout.write` clamps a value above `Timeout.max_value` and returns the empty string for a buffer that cannot hold the wire form; `statusToError(.ok)` is `error.Unknown` and `ServerCall.fail(.ok, …)` records `.unknown` (was `unreachable` / an assert); `compression.compress` / `decompress` with `.identity` copy (were an assert); `statusDecodeMessage` / `statusEncodeMessage` fill a too-short `out` with what fits instead of asserting. Tests: the `sweep …` tests in `call.zig`, `status.zig`, `compress.zig`, `frame.zig`, `server_test.zig`. Delta mutation: see SPEC.
 
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run, 359 of 405 killed, 30 equivalent or unobservable, 16 open; about 30 tests added at the edges of the frame limits, the gzip/zlib trailers, the reserved metadata names, the status-message escaping, the handler pool admission, the deadline checks and the content-type and timeout parsers. No source line of the module changed.

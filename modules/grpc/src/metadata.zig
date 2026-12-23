@@ -45,6 +45,9 @@ pub fn encodedValueLen(entry: Entry) usize {
 }
 
 /// Render `entry`'s wire value into `out` (`out.len >= encodedValueLen`).
+///
+/// A shorter `out` is a bounds panic in safe builds, undefined behaviour in
+/// ReleaseFast.
 pub fn encodeValue(entry: Entry, out: []u8) []const u8 {
     if (!isBinary(entry.name)) {
         @memcpy(out[0..entry.value.len], entry.value);
