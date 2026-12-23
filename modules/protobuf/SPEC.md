@@ -21,7 +21,6 @@ encoding specification is a public specification (CONVENTIONS.md §5 merger doct
 entry); clean-room, no third-party source ported. The Python `protobuf` package is executed as a
 black-box compatibility oracle only, which CONVENTIONS.md §5 explicitly says needs no entry.
 
-
 ## Compared with
 
 Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date. A protobuf user's yardstick is the
@@ -378,10 +377,11 @@ Four layers, in increasing order of what they can prove.
 
 **Delta mutation 2026-12-22 (3 mutants):** the saturating clamp in `src/wkt.zig` (`clampSeconds`): dropped, lower bound replaced by 0, upper bound replaced by 0; 3/3 killed, 0 open, by the new sweep test. Instruments deleted.
 
+**Sizes (2026-12-23).** More than `maxInt(u32)` entries of one map field are `OutOfMemory`. `encode.zig` adds sizes in `usize` without checks: the module declares 64-bit targets only, where the sum cannot wrap for data that exists in memory.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `schema`/`decode.zig:484` (`dedupeMap`) `@intCast`s a map entry index to `u32`: more than 2^32 entries of one map field would trap. Needs `max_arena_bytes` lifted and a 4 GiB input; index with `usize` or refuse when a target above 32 bits needs it.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `encode.zig` size arithmetic is `usize` addition without overflow checks: on a 32-bit target a message above 4 GiB would wrap. No 32-bit target is declared (`.targets = .{.linux64}`).
+Nothing open.
 
 ## Roadmap
 
@@ -393,7 +393,6 @@ Four layers, in increasing order of what they can prove.
 
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
 - **Oracle MIXED** — anchored for some paths, self for others — the evidence below names which.
-
 
 **What the tests actually contain.** codec goldens hand-transcribed from spec; python-protobuf oracle skips if missing
 
