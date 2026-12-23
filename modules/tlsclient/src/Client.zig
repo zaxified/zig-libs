@@ -797,7 +797,7 @@ const ServerCertificate = struct {
     /// The leaf's notAfter (seconds).
     not_after: i64 = std.math.maxInt(i64),
 
-    fn certificates(sc: *const ServerCertificate) []const []const u8 {
+    pub fn certificates(sc: *const ServerCertificate) []const []const u8 {
         return sc.chain[0..sc.chain_len];
     }
 };
@@ -2650,6 +2650,39 @@ fn initHandshakeCipher(hc: *cipher.HandshakeCipher, suite: tls.CipherSuite) erro
     }
 }
 
+/// zig-libs tlsclient: what `quic.zig` (the handshake over QUIC) shares with
+/// this handshake, so that neither has a copy of its own. NOT an API: it
+/// changes without a CHANGELOG entry.
+pub const internal = struct {
+    pub const KeyShare = Client.KeyShare;
+    pub const CertRequest = Client.CertRequest;
+    pub const ServerCertificate = Client.ServerCertificate;
+    pub const ResumeOffer = Client.ResumeOffer;
+    pub const acceptServerCertificate = Client.acceptServerCertificate;
+    pub const parseCertRequest = Client.parseCertRequest;
+    pub const clientAuthMessages = Client.clientAuthMessages;
+    pub const resetInfo = ConnectionInfo.reset;
+    pub const keepInInfo = ConnectionInfo.keep;
+    pub const fillInfo = Client.fillInfo;
+    pub const alpnExtension = Client.alpnExtension;
+    pub const alpnSelected = Client.alpnSelected;
+    pub const keyShareGroups = Client.keyShareGroups;
+    pub const checkGroups = Client.checkGroups;
+    pub const checkSchemes = Client.checkSchemes;
+    pub const fillBinder = Client.fillBinder;
+    pub const hashKindOf = Client.hashKindOf;
+    pub const HashOf = Client.HashOf;
+    pub const storedChainValid = Client.storedChainValid;
+    pub const resumableUnder = Client.resumableUnder;
+    pub const verificationOf = Client.verificationOf;
+    pub const copyKeptChainVerified = Client.copyKeptChainVerified;
+    pub const keepTicket = Client.keepTicket;
+    pub const echOuter = Client.echOuter;
+    pub const echShConfirmed = Client.echShConfirmed;
+    pub const echHrrConfirmed = Client.echHrrConfirmed;
+    pub const ech_required_alert = Client.ech_required_alert;
+};
+
 // ── zig-libs tlsclient: TLS 1.3 resumption helpers ───────────────────────
 
 /// A cached ticket copied out for one handshake.
@@ -2662,10 +2695,10 @@ const ResumeOffer = struct {
     ticket_len: u16,
     age: u32,
 
-    fn ticket(o: *const ResumeOffer) []const u8 {
+    pub fn ticket(o: *const ResumeOffer) []const u8 {
         return o.ticket_buf[0..o.ticket_len];
     }
-    fn hashLen(o: *const ResumeOffer) usize {
+    pub fn hashLen(o: *const ResumeOffer) usize {
         return switch (o.hash) {
             .sha256 => 32,
             .sha384 => 48,
@@ -2873,6 +2906,13 @@ fn storeTicket(c: *Client, msg: []const u8) void {
     cache.acquire();
     defer cache.release();
     if (entry.generation != c.session_generation) return;
+    keepTicket(entry, &t, c.handshake_time_ms);
+}
+
+/// `t` (at most `session.max_ticket_len` octets of ticket) and the PSK
+/// derived from it into `entry`, whose resumption secret is the
+/// connection's. The caller holds the cache lock.
+fn keepTicket(entry: *ClientSession, t: *const tlsresume.ticket.NewSessionTicket, received_ms: i64) void {
     switch (entry.hash) {
         inline else => |k| {
             const H = HashOf(k);
@@ -2884,7 +2924,7 @@ fn storeTicket(c: *Client, msg: []const u8) void {
     entry.ticket_len = @intCast(t.ticket.len);
     entry.ticket_age_add = t.ticket_age_add;
     entry.ticket_lifetime_s = @min(t.ticket_lifetime, session.max_lifetime_s);
-    entry.received_ms = c.handshake_time_ms;
+    entry.received_ms = received_ms;
     entry.usable = true;
 }
 
@@ -2930,6 +2970,7 @@ fn echOuter(out: []u8, inner_msg: []const u8, inner: *const hello.Params, p: *co
     params.random = outer_random;
     params.host = p.public_name;
     params.psk = null;
+    params.early_data = false; // never without the PSK
     params.ech_ext = ext;
     const msg = hello.write(out, params) catch return error.ClientHelloTooLarge;
     const data = ech.findExt(msg, ech.ext_encrypted_client_hello) orelse return error.ClientHelloTooLarge;
@@ -3035,7 +3076,7 @@ const CertRequest = struct {
     scheme: tls.SignatureScheme = .ed25519,
 
     const max_schemes = 64;
-    const max_cas = 64;
+    pub const max_cas = 64;
 
     fn offered(req: *const CertRequest) []const tls.SignatureScheme {
         return req.schemes[0..req.schemes_len];
@@ -3043,7 +3084,7 @@ const CertRequest = struct {
 
     /// Pick the credential (the callback's, else `client_auth`) and the
     /// first of the server's schemes it fits; no fit: an empty Certificate.
-    fn choose(req: *CertRequest, options: *const Options, version: tls.ProtocolVersion, cas: []const []const u8) void {
+    pub fn choose(req: *CertRequest, options: *const Options, version: tls.ProtocolVersion, cas: []const []const u8) void {
         req.auth = if (options.client_auth_select) |sel| blk: {
             const info: CertificateRequestInfo = .{ .version = version, .signature_schemes = req.offered(), .certificate_authorities = cas };
             break :blk sel.select(sel.context, &info);
@@ -3156,7 +3197,7 @@ fn parseCertRequest12(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, 
 /// proceeds, `-Verify` aborts with certificate_required).
 /// `noinline`: one instance per suite's transcript type, each with a
 /// signature buffer, would otherwise sit side by side in `init`'s frame.
-noinline fn clientAuthMessages(buf: *[max_client_auth_len]u8, req: *const CertRequest, transcript: anytype, random: std.Random) ![]const u8 {
+noinline fn clientAuthMessages(buf: []u8, req: *const CertRequest, transcript: anytype, random: std.Random) ![]const u8 {
     var w: Writer = .fixed(buf);
     const send_chain = req.scheme_ok;
     const chain: []const []const u8 = if (send_chain) req.auth.?.certificate_chain else &.{};
@@ -3943,7 +3984,7 @@ const KeyShare = struct {
         crypto.dh.X25519.shared_length,
     );
 
-    fn init(seed: *const [176]u8) KeyShare {
+    pub fn init(seed: *const [176]u8) KeyShare {
         return .{
             .ml_kem768_kp = undefined,
             .ml_kem1024_kp = undefined,
@@ -3968,7 +4009,7 @@ const KeyShare = struct {
     /// (ML-KEM 0..64, P-256 64..96, P-384 96..144, X25519 144..176), so a
     /// std-shaped hello carries std's keys; P-521, which std lacks, takes an
     /// HKDF expansion of the whole seed.
-    fn ensure(ks: *KeyShare, group: tls.NamedGroup) error{ IdentityElement, TlsIllegalParameter }!void {
+    pub fn ensure(ks: *KeyShare, group: tls.NamedGroup) error{ IdentityElement, TlsIllegalParameter }!void {
         switch (group) {
             .x25519_ml_kem768 => {
                 try ks.ensure(.x25519);
@@ -4065,7 +4106,7 @@ const KeyShare = struct {
     }
 
     /// The key_share / ClientKeyExchange bytes of a generated group.
-    fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
+    pub fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
         assert(ks.has(group));
         return switch (group) {
             .x25519_ml_kem768 => &ks.hybrid_pub,
@@ -4080,7 +4121,7 @@ const KeyShare = struct {
         };
     }
 
-    fn exchange(
+    pub fn exchange(
         ks: *KeyShare,
         named_group: tls.NamedGroup,
         server_pub_key: []const u8,
@@ -4166,7 +4207,14 @@ const KeyShare = struct {
         }
     }
 
-    fn getSharedSecret(ks: *const KeyShare) ?[]const u8 {
+    /// Every private key and the shared secret zeroed; no pair exists after.
+    pub fn wipe(ks: *KeyShare) void {
+        const seed = ks.seed;
+        crypto.secureZero(u8, mem.asBytes(ks));
+        ks.seed = seed;
+    }
+
+    pub fn getSharedSecret(ks: *const KeyShare) ?[]const u8 {
         return if (ks.sk_len > 0) ks.sk_buf[0..ks.sk_len] else null;
     }
 };
@@ -4370,7 +4418,7 @@ const CertificatePublicKey = struct {
     /// randoms plus ECDHE params with a 255-byte point (4 + 255) is 323.
     const max_signed_len = 512;
 
-    fn verifySignature(
+    pub fn verifySignature(
         cert_pub_key: *const CertificatePublicKey,
         version: tls.ProtocolVersion,
         sigd: *tls.Decoder,
