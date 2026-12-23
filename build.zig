@@ -376,6 +376,7 @@ pub const module_list = [_]Module{
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "xlsx", .libs = &.{"format"}, .deps = &.{ "zipstream", "xml", "datefmt", "csvsafe", "unitext" }, .test_deps = &.{"testkit"} }, // XLSX workbooks, streamed; zipstream: the package; xml: its parts, read; datefmt: the calendar; csvsafe: which texts Excel would take for formulas; unitext: sheet names without case
     .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
+    .{ .name = "tabfile", .libs = &.{"format"}, .deps = &.{ "csvstream", "xlsx", "encoding", "unitext" }, .test_deps = &.{ "testkit", "zipstream" } }, // a CSV or XLSX file as rows of typed cells; unitext: captions without case; zipstream: the tests' damaged workbooks
     .{ .name = "chartscale", .libs = &.{"format"}, .deps = &.{ "decimal", "datefmt" }, .test_deps = &.{"testkit"} }, // chart axes: round ticks, band places, date steps, stacks, shares
     .{ .name = "labelsheet", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // where each label goes on a sheet of labels; common A4 sheets
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes

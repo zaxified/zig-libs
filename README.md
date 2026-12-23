@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 310 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 311 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -292,7 +292,7 @@ those crypto and format modules are yours too without going looking.
 | `net` | 90 | [`http`](modules/http/README.md) (web) · [`ramcache`](modules/ramcache/README.md) (storage) · [`resilience`](modules/resilience/README.md) (web) · [`kvtree`](modules/kvtree/README.md) (storage) · [`rsa`](modules/rsa/README.md) (crypto) · [`sasl`](modules/sasl/README.md) (crypto) · [`xml`](modules/xml/README.md) (web) · [`x509`](modules/x509/README.md) (crypto) · [`tlsclient`](modules/tlsclient/README.md) (crypto) · [`tlsserver`](modules/tlsserver/README.md) (crypto) · [`quic`](modules/quic/README.md) (web) · [`sphinx`](modules/sphinx/README.md) (crypto) · [`aesgcm`](modules/aesgcm/README.md) (crypto) · [`asn1ber`](modules/asn1ber/README.md) (format) |
 | `storage` | 19 | [`lz4`](modules/lz4/README.md) (format) · [`zstd`](modules/zstd/README.md) (format) · [`crc32`](modules/crc32/README.md) (format) · [`crc32c`](modules/crc32c/README.md) (format) · [`crc64`](modules/crc64/README.md) (format) · [`hashdigest`](modules/hashdigest/README.md) (crypto) |
 | `crypto` | 100 | [`http`](modules/http/README.md) (web) · [`aescbc`](modules/aescbc/README.md) (web) · [`matrix-json`](modules/matrix-json/README.md) (format) · [`asn1ber`](modules/asn1ber/README.md) (format) |
-| `format` | 44 | [`http`](modules/http/README.md) (web) · [`qpack`](modules/qpack/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
+| `format` | 45 | [`http`](modules/http/README.md) (web) · [`qpack`](modules/qpack/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
 | `os` | 18 | [`framing`](modules/framing/README.md) (format) |
 <!-- END GENERATED: check-libs-table -->
 
@@ -303,9 +303,9 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 310 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 310 modules — a linux64-only module has nothing further to show here.
+Every one of the 311 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 311 modules — a linux64-only module has nothing further to show here.
 
-71 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 118 declared pairs, 117 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
+72 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 119 declared pairs, 118 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
 **A blank cell means the module never claimed that target.** That is a different fact from a `known-failing` cell next to it — one is an absent claim, the other is a claim currently broken and tracked — and this table exists so the two are never shown as the same thing.
 
@@ -375,6 +375,7 @@ Every one of the 310 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `sort` | compiles | compiles | compiles |
 | `spayd` | compiles | compiles | compiles |
 | `stun` | compiles | — | — |
+| `tabfile` | — | compiles | — |
 | `tar` | compiles | — | — |
 | `traceroute` | compiles | — | — |
 | `tz` | — | compiles | — |
@@ -749,6 +750,7 @@ Every one of the 310 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`regex`](modules/regex/README.md) | 2 (P) | RE2-syntax regular expressions at parity with Go regexp — linear time, comptime compile, alloc-free match | any | unitext |
 | [`safelink`](modules/safelink/README.md) | 3 (S,E) | The URL a program may open for a web address, an e-mail address or a phone number kept as text: http, https, mailto and tel only, rewritten from what was understood (IDNA host, no user name, no header fields, no control characters), or nothing | any | unitext |
 | [`spayd`](modules/spayd/README.md) | 3 (S,E) | SPAYD (Short Payment Descriptor, the Czech/Slovak "QR Platba" text): write with every field checked (IBAN mod 97, symbols, lengths, amount), parse with percent-decoding and checksum, custom X- keys, the QR invoice (SID in X-INV), and Czech/Slovak domestic account numbers (mod 11) to IBAN | any | — |
+| [`tabfile`](modules/tabfile/README.md) | 5 (H) | A CSV or XLSX file read as rows of typed cells: a private UTF-8 copy of a text in any code page, delimiter and header recognised, hidden and totals rows marked, bounded memory | any | csvstream, xlsx, encoding, unitext |
 | [`tar`](modules/tar/README.md) | 2 (S,P) | ustar/GNU tar reader+writer (preserves uid/gid/mtime) + gzip. | any (packer: linux) | — |
 | [`tz`](modules/tz/README.md) | 2 (S,E,P) | IANA time-zone offset lookup — zone name → UTC offset/DST/abbreviation at a given instant (598 zones + POSIX-TZ footer). | any | datefmt |
 | [`unitext`](modules/unitext/README.md) | 3 (S) | Unicode text algorithms on UTF-8: full case mapping (lower/upper/title/capitalize/swapcase/casefold), NFC/NFD/NFKC/NFKD normalization, unaccent, Python-str classification, IDNA, stringprep/SASLprep; Unicode 18.0.0 | any | — |
