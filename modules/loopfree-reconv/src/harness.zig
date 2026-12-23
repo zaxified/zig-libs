@@ -96,8 +96,16 @@ const ShrinkCtx = struct {
         defer self.gpa.free(sub);
         for (subset, 0..) |idx, i| sub[i] = self.events[idx];
         self.f.setSchedule(sub);
-        const r = netsim.replay(self.gpa, self.case, sub, null) catch return false;
-        return r.outcome == .violated and r.violation.?.err == self.target;
+        // Running out of memory is not an answer about the subset: ddmin would
+        // take it for "does not reproduce" and keep events it could drop.
+        const r = netsim.replay(self.gpa, self.case, sub, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        if (r.outcome != .violated) return false;
+        const err = r.violation.?.err;
+        if (err == error.OutOfMemory and self.target != error.OutOfMemory) return error.OutOfMemory;
+        return err == self.target;
     }
 };
 
@@ -325,6 +333,26 @@ test "ShrinkCtx.keeps: true only for a subset that reproduces the target error" 
     var broken = ShrinkCtx{ .gpa = gpa, .f = &f, .case = case, .target = error.ForwardingLoop, .events = evs };
     broken.case.scenario = alwaysFails;
     try std.testing.expect(!try broken.keeps(&.{2}));
+}
+
+test "ShrinkCtx.keeps: an allocation failure is an error, not a case that does not reproduce" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 300 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const evs = try loopTrace(&arena, false);
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var ctx = ShrinkCtx{ .gpa = fa.allocator(), .f = &f, .case = case, .target = error.ForwardingLoop, .events = evs };
+        if (ctx.keeps(&.{2})) |kept| {
+            try std.testing.expect(kept);
+            if (!fa.has_induced_failure) break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+    try std.testing.expect(fail_index > 2);
 }
 
 test "shrink and cloneSubset: an allocation failure frees what was taken so far" {

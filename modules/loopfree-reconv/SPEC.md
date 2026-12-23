@@ -246,9 +246,6 @@ fabric. Delta mutation of the changed lines: 17 of 19 killed, 2 equivalent.
 
 None.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** The conductor's timer ids collide with the FIB apply ids for a schedule of a million steps or more.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `ShrinkCtx.keeps` reports an allocation failure as a case that does not reproduce.
-
 ## Anchoring
 
 **Anchor grade:** class C · oracle n/a

@@ -84,7 +84,9 @@ const MAX_PENDING: usize = 256;
 
 const ORIGIN_TIMER: u64 = 0;
 const CONDUCTOR_BASE: u64 = 1_000_000;
-const FIB_APPLY_BASE: u64 = 2_000_000;
+/// Above every conductor id (`CONDUCTOR_BASE` + an index into the schedule,
+/// which is a slice in memory), so the two ranges cannot meet.
+const FIB_APPLY_BASE: u64 = 1 << 63;
 
 const EdgeDef = struct { a: NodeId, b: NodeId, weight: spf.Weight };
 
@@ -800,4 +802,10 @@ test "sweep: a node the fabric has no FIB entry for forwards nothing" {
     const case = netsim.Case{ .seed = 1, .scenario = biggerScenario, .protocol = f.protocol(), .until = 200 };
     const r = try netsim.replay(gpa, case, &.{}, null);
     try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+}
+
+test "no schedule index can reach the FIB apply timer ids" {
+    // `onTimer` tells the two apart by range alone.
+    const most_events = std.math.maxInt(usize) / @sizeOf(netsim.FaultEvent);
+    try std.testing.expect(CONDUCTOR_BASE + most_events < FIB_APPLY_BASE);
 }

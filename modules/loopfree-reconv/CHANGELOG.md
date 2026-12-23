@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: conductor timer ids could collide with FIB apply ids for a schedule of a million events or more; shrinking reports an allocation failure as `error.OutOfMemory` instead of taking the subset for one that does not reproduce.
+
 - **2026-12-22** — **Fix (BEHAVIOURAL):** trees of different size (a topology that changed
   between two computations) are accepted by the FIB diff and update order, a missing node
   counting as unreachable; `rankOf` returns null outside the schedule; delay and apply times
