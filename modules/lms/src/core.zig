@@ -245,7 +245,8 @@ pub fn intrHash(hf: HashFn, id: *const [id_len]u8, r: u32, left: *const [n]u8, r
 }
 
 /// `coef(S, i, w)` of §3.1.3. `i` must address a w-bit element inside `S`
-/// (callers pass `i < p`, and `S` is `Q || Cksm(Q)`, `n + 2` bytes).
+/// (callers pass `i < p`, and `S` is `Q || Cksm(Q)`, `n + 2` bytes); past its
+/// end is a panic in a safe build and undefined in ReleaseFast.
 pub fn coef(s: []const u8, i: usize, w: u4) u8 {
     const wide: usize = w;
     const mask: u8 = @intCast((@as(u16, 1) << w) - 1);

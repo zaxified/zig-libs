@@ -14,6 +14,9 @@ pub const Hash = enum {
 };
 
 /// A parameter set's hash and output length `n` (LM-OTS) / `m` (LMS) in bytes.
+/// `ParamSet.hashFn` and `OtsParamSet.hashFn` make it. One written by hand must
+/// have a `len` of 24 or 32: `core`'s functions slice 32-byte values by it, and
+/// more than 32 is a panic in a safe build and undefined in ReleaseFast.
 pub const HashFn = struct {
     hash: Hash,
     /// 24 or 32.

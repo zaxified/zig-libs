@@ -230,7 +230,10 @@ pub const Tree = struct {
     }
 
     /// Frees the node cache and wipes the seed. The cache holds only public
-    /// nodes (hashes of the OTS public keys), so it needs no wipe.
+    /// nodes (hashes of the OTS public keys), so it needs no wipe. The tree is
+    /// not usable afterwards, nor after an `init` that failed: `root`,
+    /// `publicKey` and `sign` read the cache, and on an empty one they panic in
+    /// a safe build and are undefined in ReleaseFast.
     pub fn deinit(self: *Tree) void {
         self.gpa.free(self.nodes);
         std.crypto.secureZero(u8, &self.seed);
@@ -347,7 +350,8 @@ pub const Tree = struct {
 /// `q` durable before the signature leaves the process is the caller's job:
 /// there is no persistence hook here — for a signer that needs one, use HSS
 /// with `L = 1` (`SigningKey`), whose signatures are the LMS ones behind a
-/// four-byte prefix. Not thread-safe.
+/// four-byte prefix. Not thread-safe: two racing `sign` calls can use one
+/// leaf for two messages, which breaks the scheme.
 pub const LmsSecretKey = struct {
     tree: Tree,
     /// Next unused leaf.
@@ -435,7 +439,9 @@ pub const InitError = Allocator.Error || error{
 pub const Persist = struct {
     ctx: *anyopaque,
     /// Called with the position that must be on stable storage before the
-    /// signature at the *previous* position is released.
+    /// signature at the *previous* position is released. It must not call
+    /// `sign` on the same `SigningKey`: it runs under that key's guard, so the
+    /// inner call waits for itself forever.
     write: *const fn (ctx: *anyopaque, next: Position) anyerror!void,
     /// The `std.Io` that `write` blocks in, if any. `SigningKey.sign` holds
     /// its guard across `write`; with an `Io` a second signer parks on an
@@ -450,8 +456,8 @@ pub const HssError = SignError || Allocator.Error || error{
     PersistFailed,
 };
 
-/// HSS private key (RFC 8554 §6). Bare form: **not thread-safe**, no copy
-/// guard, no persistence hook — see `SigningKey` for those.
+/// HSS private key (RFC 8554 §6). Bare form: **not thread-safe** (two racing
+/// `sign` calls can use one leaf twice, which breaks the scheme), no copy guard, no persistence hook — see `SigningKey` for those.
 pub const SecretKey = struct {
     gpa: Allocator,
     /// Secret. Every tree's SEED derives from it.
@@ -523,7 +529,8 @@ pub const SecretKey = struct {
         out.built = 1;
     }
 
-    /// Wipes the seeds and frees the caches.
+    /// Wipes the seeds and frees the caches. The key is not usable afterwards
+    /// (see `Tree.deinit`).
     pub fn deinit(self: *SecretKey) void {
         for (&self.trees) |*t| if (t.*) |*tree| {
             tree.deinit();

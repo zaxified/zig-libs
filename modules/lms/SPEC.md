@@ -323,12 +323,7 @@ signature length, the path length after the total was checked). Tests: `sweep:` 
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `HashFn` with `len > 32`** — `core.chainHash`, `leafHash`, `intrHash`, `messageHash` and `deriveX` slice 32-byte values by it; every `HashFn` this module makes has 24 or 32.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `core.coef` with an index outside `S`** — a building block with the RFC's precondition; the module calls it with `i < 8 * len / w` only.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a `Persist.write` hook that signs with the same `SigningKey`** — deadlocks on the guard it is called under.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a key used after `deinit` or after a failed `init`** — `root` / `publicKey` / `sign` index an empty node cache.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): two bare `LmsSecretKey.sign` / `SecretKey.sign` calls racing** — use the same leaf (documented; `SigningKey` locks).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a restart with another level list** — the lower trees derive from the path, not from the parameter sets, so the parent leaf that certified the old lower tree signs a second key. The level list is part of the saved state (README); the module cannot see that it changed.
+Nothing open.
 
 ## Anchoring
 
