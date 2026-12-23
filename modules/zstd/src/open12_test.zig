@@ -31,15 +31,16 @@ fn blockEnds(f: []const u8, ends: []usize) usize {
 
 test "a split block with room for no block header after a partition is dstSize_tooSmall" {
     if (!params.all_strategies) return error.SkipZigTest;
-    // two halves of different vocabularies: the post-splitter cuts the block
+    // the first half is noise with a short match now and then, the second
+    // codes well: the post-splitter cuts between them
     const src = try gpa.alloc(u8, 120_000);
     defer gpa.free(src);
     var prng: std.Random.DefaultPrng = .init(92);
     const r = prng.random();
-    for (src, 0..) |*c, i| {
-        const alphabet: []const u8 = if (i < src.len / 2) "abcdefgh" else "01234567";
-        c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
-    }
+    r.bytes(src[0 .. src.len / 2]);
+    var at: usize = 300;
+    while (at + 5 < src.len / 2) : (at += 150) @memcpy(src[at..][0..5], src[at - 200 ..][0..5]);
+    for (src[src.len / 2 ..]) |*c| c.* = "01234567"[r.uintLessThan(usize, 8)];
     const dst = try gpa.alloc(u8, zstd.compressBound(src.len));
     defer gpa.free(dst);
     const n = try zstd.compress(gpa, dst, src, .{ .level = 19, .checksum = false });
@@ -58,19 +59,32 @@ test "a split block with room for no block header after a partition is dstSize_t
 test "compressSequencesAndLiterals: every destination too small is dstSize_tooSmall" {
     // two explicit blocks of matches at offset 1 over runs
     const seqs = [_]zstd.Sequence{
-        .{ .offset = 1, .lit_length = 4, .match_length = 200 },
+        .{ .offset = 1, .lit_length = 100, .match_length = 200 },
         .{ .offset = 0, .lit_length = 0, .match_length = 0 },
         .{ .offset = 1, .lit_length = 4, .match_length = 200 },
         .{ .offset = 0, .lit_length = 0, .match_length = 0 },
     };
-    const lits = "abcdefgh";
+    var lits: [104]u8 = undefined;
+    for (&lits, 0..) |*c, i| c.* = @intCast(i);
     var comp: frame.Compressor = .initEmpty(gpa);
     defer comp.deinit();
     const opts: frame.Options = .{ .level = 3, .checksum = false, .advanced = .{ .block_delimiters = .explicit } };
     var dst: [256]u8 = undefined;
-    const n = try comp.compressSequencesAndLiterals(&dst, &seqs, lits, 408, opts);
+    const n = try comp.compressSequencesAndLiterals(&dst, &seqs, &lits, 504, opts);
     for (0..n) |cap| {
-        try std.testing.expectError(error.DstSizeTooSmall, comp.compressSequencesAndLiterals(dst[0..cap], &seqs, lits, 408, opts));
+        try std.testing.expectError(error.DstSizeTooSmall, comp.compressSequencesAndLiterals(dst[0..cap], &seqs, &lits, 504, opts));
+    }
+}
+
+test "a frame header that leaves no room for a block header is dstSize_tooSmall" {
+    // an 8-byte content size and a dictionary ID: 18 bytes of header
+    var comp: frame.Compressor = .initEmpty(gpa);
+    defer comp.deinit();
+    const seqs = [_]zstd.Sequence{ .{ .offset = 1, .lit_length = 4, .match_length = 200 }, .{ .offset = 0, .lit_length = 0, .match_length = 0 } };
+    const opts: frame.Options = .{ .level = 3, .checksum = false, .dict = .{ .raw = .{ .bytes = @embedFile("testdata/zd-bytes.zdict") } }, .advanced = .{ .block_delimiters = .explicit } };
+    var dst: [32]u8 = undefined;
+    for (18..21) |cap| {
+        try std.testing.expectError(error.DstSizeTooSmall, comp.compressSequencesAndLiterals(dst[0..cap], &seqs, "abcd", 1 << 33, opts));
     }
 }
 

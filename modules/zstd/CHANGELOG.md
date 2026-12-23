@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only: searched attached and dedicated dictionary cases and longer long-distance inputs for the optimal parser, recorded from libzstd 1.5.7.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`opt_open_test.zig`, `open12_test.zig`, a recipe in `tools/`): inputs built to reach single branches of the optimal parser, compared with libzstd 1.5.7; destinations too small for a block header, raw and RLE blocks of caller sequences, a stable input ended with little room, progress after a multithreaded frame.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests only; more byte-exactness cases against libzstd for the `fast`, `dfast` and lazy-family parsers (two window segments, attached dictionaries) and for long-distance matching.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only (`chunk_test.zig`, cases, goldens and recipe in `tools/`): chunk layouts and stream schedules that exercise the `fast` and `dfast` match finders' window, segment and repeat-offset handling, byte for byte with libzstd 1.5.7.

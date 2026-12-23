@@ -35,12 +35,19 @@ fn runCase(gpa: std.mem.Allocator, c: inputs.Case) !void {
     switch (c.dict) {
         .none => {},
         .cdict => {
-            const dict = try gpa.alloc(u8, inputs.dmsDictLen(c.input));
+            const dict = try gpa.alloc(u8, inputs.dictLen(c.input));
             defer gpa.free(dict);
-            inputs.fillDmsDict(c.input, src, dict);
+            try inputs.fillDict(gpa, c.input, src, dict);
             cdict = try zstd.CDict.init(gpa, dict, c.level);
         },
         .cdict_full => cdict = try zstd.CDict.init(gpa, bytes_dict, c.level),
+        .load_full => {},
+        .cdict_adv => {
+            const dict = try gpa.alloc(u8, inputs.dictLen(c.input));
+            defer gpa.free(dict);
+            try inputs.fillDict(gpa, c.input, src, dict);
+            cdict = try zstd.CDict.initAdvanced(gpa, dict, .{ .level = c.level, .content_type = .raw_content, .advanced = adv });
+        },
     }
 
     const out = try gpa.alloc(u8, zstd.compressBound(src.len));
@@ -49,7 +56,7 @@ fn runCase(gpa: std.mem.Allocator, c: inputs.Case) !void {
         .level = c.level,
         .checksum = false,
         .advanced = adv,
-        .dictionary = if (cdict) |*cd| .{ .cdict = cd } else .none,
+        .dictionary = if (cdict) |*cd| .{ .cdict = cd } else if (c.dict == .load_full) .{ .raw = .{ .bytes = bytes_dict } } else .none,
     });
 
     const g = try goldenOf(c.name);

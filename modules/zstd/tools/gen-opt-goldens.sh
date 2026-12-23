@@ -49,6 +49,8 @@ HEAD
         arg=-
         if [ "$dict" = raw ]; then arg="cdict:0:$work/$name.dict"; fi
         if [ "$dict" = full ]; then arg="cdict:0:$mod/src/testdata/zd-bytes.zdict"; fi
+        if [ "$dict" = load ]; then arg="load:0:$mod/src/testdata/zd-bytes.zdict"; fi
+        if [ "$dict" = adv ]; then arg="cdictadv:1:$work/$name.dict"; fi
         "$work/zref" "$level" 0 "$work/$name" "$work/out" 0 0 0 "$params" "$arg"
         printf '    .{ .name = "%s", .len = %s, .sha256 = "%s" },\n' \
             "$name" "$(stat -c %s "$work/out")" "$(sha256sum "$work/out" | cut -d' ' -f1)"

@@ -12,6 +12,11 @@ pub const DictKind = enum {
     /// `cdict` of a zstd-format dictionary whose literal table covers all
     /// 256 bytes (`testdata/zd-bytes.zdict`).
     cdict_full,
+    /// The same dictionary loaded into the context (`ZSTD_CCtx_loadDictionary`).
+    load_full,
+    /// `ZSTD_createCDict_advanced2` of the generated raw content, with the
+    /// case's parameters (the `lz_*` inputs).
+    cdict_adv,
 };
 
 pub const Case = struct {
@@ -28,6 +33,10 @@ pub const Input = enum {
     /// 1000: the only match ends at the block's end, after one block's worth
     /// of literals.
     litrun_block,
+    /// The same with a tail of bytes the dictionary codes cheaply (mostly
+    /// 0xFF), so that literals up to the block's end stay cheaper than the
+    /// match there and the parser prices a run of the whole block.
+    litrun_cheap,
     /// 300 000 bytes with no repeated 3 bytes, except eight rare 3-byte runs
     /// repeated exactly 2^18 bytes later (the limit of the 3-byte hash), whose
     /// slots no other position takes.
@@ -46,11 +55,35 @@ pub const Input = enum {
     /// from position 5000: the long-distance match starts after more literals
     /// than the first block holds.
     ldm_after_block,
+    /// Literals of a small alphabet and copies of earlier spans (`lzOf`):
+    /// the dictionary is the first part, the input continues it. Found by a
+    /// search over such inputs; `lz_dms_*` for the binary tree of an attached
+    /// CDict, `lz_dds_*` for the chains of the dedicated dictionary search.
+    lz_dms_a,
+    lz_dms_b,
+    lz_dds_a,
+    lz_dds_b,
+    lz_dds_c,
 };
+
+pub const Lz = struct { seed: u64, dict_len: usize, len: usize, alphabet: u64, far: u64, max_copy: u64 };
+
+pub fn lzOf(input: Input) ?Lz {
+    return switch (input) {
+        .lz_dms_a => .{ .seed = 5530, .dict_len = 2777, .len = 29, .alphabet = 5, .far = 4000, .max_copy = 2000 },
+        .lz_dms_b => .{ .seed = 51009, .dict_len = 157, .len = 60, .alphabet = 5, .far = 4000, .max_copy = 2000 },
+        .lz_dds_a => .{ .seed = 66656, .dict_len = 2832, .len = 120, .alphabet = 8, .far = 2832, .max_copy = 200 },
+        .lz_dds_b => .{ .seed = 51280, .dict_len = 1597, .len = 1095, .alphabet = 15, .far = 1597, .max_copy = 20 },
+        .lz_dds_c => .{ .seed = 31301, .dict_len = 22198, .len = 17, .alphabet = 2, .far = 22198, .max_copy = 20 },
+        else => null,
+    };
+}
 
 pub const cases = [_]Case{
     .{ .name = "litrun-16", .level = 16, .params = "-", .input = .litrun_block },
     .{ .name = "litrun-19", .level = 19, .params = "-", .input = .litrun_block },
+    .{ .name = "litrun-cheap-16", .level = 16, .params = "minMatch=4", .input = .litrun_cheap, .dict = .load_full },
+    .{ .name = "litrun-cheap-19", .level = 19, .params = "minMatch=4", .input = .litrun_cheap, .dict = .load_full },
     .{ .name = "hash3-limit-btultra", .level = 19, .params = "strategy=8,minMatch=3,windowLog=19", .input = .hash3_limit },
     .{ .name = "hash3-limit-btopt", .level = 16, .params = "strategy=7,minMatch=3,windowLog=19", .input = .hash3_limit },
     .{ .name = "dms-4100-19", .level = 19, .params = "forceAttachDict=1", .input = .dms_long_4100, .dict = .cdict },
@@ -59,10 +92,15 @@ pub const cases = [_]Case{
     .{ .name = "dms-4096-16", .level = 16, .params = "forceAttachDict=1", .input = .dms_long_4096, .dict = .cdict },
     .{ .name = "bytes-dict-16", .level = 16, .params = "-", .input = .skewed_bytes, .dict = .cdict_full },
     .{ .name = "bytes-dict-19", .level = 19, .params = "-", .input = .skewed_bytes, .dict = .cdict_full },
-    .{ .name = "ldm-across-16", .level = 16, .params = "enableLongDistanceMatching=1,windowLog=20", .input = .ldm_across_block },
-    .{ .name = "ldm-across-19", .level = 19, .params = "enableLongDistanceMatching=1,windowLog=20", .input = .ldm_across_block },
-    .{ .name = "ldm-after-16", .level = 16, .params = "enableLongDistanceMatching=1,windowLog=20", .input = .ldm_after_block },
-    .{ .name = "ldm-after-19", .level = 19, .params = "enableLongDistanceMatching=1,windowLog=20", .input = .ldm_after_block },
+    .{ .name = "ldm-across-16", .level = 16, .params = "enableLongDistanceMatching=1,windowLog=20,nbWorkers=1", .input = .ldm_across_block },
+    .{ .name = "ldm-across-19", .level = 19, .params = "enableLongDistanceMatching=1,windowLog=20,nbWorkers=1", .input = .ldm_across_block },
+    .{ .name = "ldm-after-16", .level = 16, .params = "enableLongDistanceMatching=1,windowLog=20,nbWorkers=1", .input = .ldm_after_block },
+    .{ .name = "ldm-after-19", .level = 19, .params = "enableLongDistanceMatching=1,windowLog=20,nbWorkers=1", .input = .ldm_after_block },
+    .{ .name = "dms-tree-a", .level = 16, .params = "forceAttachDict=1,searchLog=4", .input = .lz_dms_a, .dict = .cdict_adv },
+    .{ .name = "dms-tree-b", .level = 16, .params = "forceAttachDict=1,chainLog=6,searchLog=8,minMatch=3", .input = .lz_dms_b, .dict = .cdict_adv },
+    .{ .name = "dds-chain-a", .level = 8, .params = "enableDedicatedDictSearch=1,hashLog=8,chainLog=6,searchLog=12", .input = .lz_dds_a, .dict = .cdict_adv },
+    .{ .name = "dds-chain-b", .level = 8, .params = "enableDedicatedDictSearch=1,hashLog=7,chainLog=6", .input = .lz_dds_b, .dict = .cdict_adv },
+    .{ .name = "dds-chain-c", .level = 6, .params = "enableDedicatedDictSearch=1,chainLog=9,searchLog=9,minMatch=4", .input = .lz_dds_c, .dict = .cdict_adv },
 };
 
 /// xorshift64*, so both sides build the same bytes.
@@ -86,36 +124,65 @@ const Rng = struct {
 };
 
 pub fn len(input: Input) usize {
+    if (lzOf(input)) |z| return z.len;
     return switch (input) {
-        .litrun_block => 1 << 17,
+        .litrun_block, .litrun_cheap => 1 << 17,
         .hash3_limit => 300_000,
-        .dms_long_4100, .dms_long_4096 => 6000,
+        .dms_long_4100, .dms_long_4096 => 6001,
         .skewed_bytes => 4000,
-        .ldm_across_block => 300_000,
-        .ldm_after_block => 134_000,
+        // above 512 KiB, so that a worker takes the frame and one sequence
+        // store spans its blocks
+        .ldm_across_block => 600_000,
+        .ldm_after_block => 600_000,
+        .lz_dms_a, .lz_dms_b, .lz_dds_a, .lz_dds_b, .lz_dds_c => unreachable,
     };
 }
 
 /// The bytes of `input`; `buf.len` must be `len(input)`.
 pub fn fill(gpa: std.mem.Allocator, input: Input, buf: []u8) !void {
     std.debug.assert(buf.len == len(input));
+    if (lzOf(input)) |z| {
+        const all = try gpa.alloc(u8, z.dict_len + z.len);
+        defer gpa.free(all);
+        fillLz(z, all);
+        @memcpy(buf, all[z.dict_len..]);
+        return;
+    }
     var r: Rng = .{ .s = 0x9E3779B97F4A7C15 };
     switch (input) {
         .litrun_block => {
             try fillUnique(gpa, buf, &r, null);
             @memcpy(buf[buf.len - 9 ..], buf[1000..][0..9]);
         },
-        .hash3_limit => try fillUnique(gpa, buf, &r, hash3_plants),
-        .dms_long_4100, .dms_long_4096 => r.fill(buf),
+        .litrun_cheap => {
+            try fillUnique(gpa, buf, &r, null);
+            const tail = [9]u8{ 0xff, 0xff, 0, 0xff, 0xff, 1, 0xff, 0xff, 2 };
+            buf[1000..][0..9].* = tail;
+            buf[buf.len - 9 ..][0..9].* = tail;
+        },
+        .hash3_limit => {
+            try fillUnique(gpa, buf, &r, hash3_plants);
+            // ordinary matches in the first two blocks, so that the literal
+            // statistics grow and the rare bytes of the runs become dear
+            var at: usize = 6500;
+            while (at < 260_000) : (at += 4000) @memcpy(buf[at..][0..40], buf[at - 2000 ..][0..40]);
+        },
+        .dms_long_4100, .dms_long_4096 => {
+            r.fill(buf);
+            buf[0] = buf[1] ^ 0x33;
+        },
         .skewed_bytes => for (buf) |*b| {
             const x = r.below(256);
             const y = r.below(256);
             b.* = if (r.below(4) == 0) 0xff else @intCast(@min(x, y));
         },
         .ldm_across_block => {
-            r.fill(buf[0..200_000]);
-            @memcpy(buf[200_000..], buf[0..100_000]);
+            r.fill(buf);
+            @memcpy(buf[300_000..400_000], buf[0..100_000]);
+            // a second long match after the one a block ends in
+            @memcpy(buf[450_000..500_000], buf[150_000..200_000]);
         },
+        .lz_dms_a, .lz_dms_b, .lz_dds_a, .lz_dds_b, .lz_dds_c => unreachable,
         .ldm_after_block => {
             r.fill(buf);
             @memcpy(buf[132_072..][0..1000], buf[5000..][0..1000]);
@@ -123,19 +190,61 @@ pub fn fill(gpa: std.mem.Allocator, input: Input, buf: []u8) !void {
     }
 }
 
-/// The raw content dictionary of a `dms_long_*` input `src`.
-pub fn dmsDictLen(input: Input) usize {
-    return 6000 + 200 + @as(usize, if (input == .dms_long_4100) 4100 else 4096) + 100;
+/// The length of the generated dictionary of `input`.
+pub fn dictLen(input: Input) usize {
+    if (lzOf(input)) |z| return z.dict_len;
+    return 6210 + @as(usize, if (input == .dms_long_4100) 4100 else 4096) + 100;
 }
 
-pub fn fillDmsDict(input: Input, src: []const u8, dict: []u8) void {
-    std.debug.assert(dict.len == dmsDictLen(input));
+/// The generated dictionary of a `dms_long_*` (from its input `src`) or
+/// `lz_*` case.
+pub fn fillDict(gpa: std.mem.Allocator, input: Input, src: []const u8, dict: []u8) !void {
+    std.debug.assert(dict.len == dictLen(input));
+    if (lzOf(input)) |z| {
+        const all = try gpa.alloc(u8, z.dict_len + z.len);
+        defer gpa.free(all);
+        fillLz(z, all);
+        @memcpy(dict, all[0..z.dict_len]);
+        return;
+    }
     const n: usize = if (input == .dms_long_4100) 4100 else 4096;
     var r: Rng = .{ .s = 0x2545F4914F6CDD1D };
     r.fill(dict);
-    @memcpy(dict[0..6000], src[0..6000]);
-    @memcpy(dict[6200..][0..n], src[0..n]);
-    dict[6200 + n] = src[n] ^ 0x55;
+    // not at the dictionary's first index, which the tree walk never visits
+    const b = src[1..];
+    @memcpy(dict[10..][0..6000], b);
+    @memcpy(dict[6210..][0..n], b[0..n]);
+    dict[6210 + n] = b[n] ^ 0x55;
+}
+
+/// splitmix64 driven literals and copies.
+fn fillLz(z: Lz, buf: []u8) void {
+    var state: u64 = z.seed;
+    const below = struct {
+        fn f(s: *u64, n: u64) u64 {
+            s.* +%= 0x9E3779B97F4A7C15;
+            var v = s.*;
+            v = (v ^ (v >> 30)) *% 0xBF58476D1CE4E5B9;
+            v = (v ^ (v >> 27)) *% 0x94D049BB133111EB;
+            return (v ^ (v >> 31)) % n;
+        }
+    }.f;
+    // the search drew the lengths and the shape first
+    for (0..6) |_| _ = below(&state, 1);
+    var i: usize = 0;
+    while (i < buf.len) {
+        if (i < 8 or below(&state, 4) == 0) {
+            buf[i] = @intCast('a' + below(&state, z.alphabet));
+            i += 1;
+        } else {
+            const d: usize = @intCast(1 + below(&state, @min(i, if (below(&state, 3) == 0) 8 else z.far)));
+            var n = 3 + below(&state, if (below(&state, 6) == 0) z.max_copy else 30);
+            while (n > 0 and i < buf.len) : (n -= 1) {
+                buf[i] = buf[i - d];
+                i += 1;
+            }
+        }
+    }
 }
 
 const Plant = struct { at: usize, bytes: [4]u8 };

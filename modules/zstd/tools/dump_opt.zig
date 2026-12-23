@@ -6,7 +6,8 @@
 //!       -Minputs=modules/zstd/src/testdata/opt_inputs.zig -- <out-dir>
 //!
 //! `<out-dir>/manifest.txt`: "name level params dict", `dict` being "-",
-//! "raw" (`<name>.dict`) or "full" (`zd-bytes.zdict`); `<out-dir>/samples/`
+//! "raw" (`<name>.dict`), "full" or "load" (`zd-bytes.zdict`, as a CDict or
+//! loaded) or "adv" (`<name>.dict` through `ZSTD_createCDict_advanced2`); `<out-dir>/samples/`
 //! holds the training samples.
 
 const std = @import("std");
@@ -35,10 +36,10 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(buf);
         try inputs.fill(gpa, c.input, buf);
         try dir.writeFile(io, .{ .sub_path = c.name, .data = buf });
-        if (c.dict == .cdict) {
-            const dict = try gpa.alloc(u8, inputs.dmsDictLen(c.input));
+        if (c.dict == .cdict or c.dict == .cdict_adv) {
+            const dict = try gpa.alloc(u8, inputs.dictLen(c.input));
             defer gpa.free(dict);
-            inputs.fillDmsDict(c.input, buf, dict);
+            try inputs.fillDict(gpa, c.input, buf, dict);
             const sub = try std.mem.print(&name_buf, "{s}.dict", .{c.name});
             try dir.writeFile(io, .{ .sub_path = sub, .data = dict });
         }
@@ -46,6 +47,8 @@ pub fn main(init: std.process.Init) !void {
             .none => "-",
             .cdict => "raw",
             .cdict_full => "full",
+            .load_full => "load",
+            .cdict_adv => "adv",
         };
         try manifest.print(gpa, "{s} {d} {s} {s}\n", .{ c.name, c.level, c.params, kind });
     }
