@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 304 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 305 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -292,7 +292,7 @@ those crypto and format modules are yours too without going looking.
 | `net` | 89 | [`http`](modules/http/README.md) (web) · [`ramcache`](modules/ramcache/README.md) (storage) · [`resilience`](modules/resilience/README.md) (web) · [`kvtree`](modules/kvtree/README.md) (storage) · [`rsa`](modules/rsa/README.md) (crypto) · [`sasl`](modules/sasl/README.md) (crypto) · [`xml`](modules/xml/README.md) (web) · [`x509`](modules/x509/README.md) (crypto) · [`tlsclient`](modules/tlsclient/README.md) (crypto) · [`tlsserver`](modules/tlsserver/README.md) (crypto) · [`sphinx`](modules/sphinx/README.md) (crypto) · [`aesgcm`](modules/aesgcm/README.md) (crypto) · [`asn1ber`](modules/asn1ber/README.md) (format) |
 | `storage` | 19 | [`lz4`](modules/lz4/README.md) (format) · [`zstd`](modules/zstd/README.md) (format) · [`crc32`](modules/crc32/README.md) (format) · [`crc32c`](modules/crc32c/README.md) (format) · [`crc64`](modules/crc64/README.md) (format) · [`hashdigest`](modules/hashdigest/README.md) (crypto) |
 | `crypto` | 100 | [`http`](modules/http/README.md) (web) · [`aescbc`](modules/aescbc/README.md) (web) · [`matrix-json`](modules/matrix-json/README.md) (format) · [`asn1ber`](modules/asn1ber/README.md) (format) |
-| `format` | 41 | [`http`](modules/http/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
+| `format` | 42 | [`http`](modules/http/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
 | `os` | 18 | [`framing`](modules/framing/README.md) (format) |
 <!-- END GENERATED: check-libs-table -->
 
@@ -303,9 +303,9 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 304 modules — a linux64-only module has nothing further to show here.
+Every one of the 305 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 305 modules — a linux64-only module has nothing further to show here.
 
-67 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 112 declared pairs, 111 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
+68 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 113 declared pairs, 112 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
 **A blank cell means the module never claimed that target.** That is a different fact from a `known-failing` cell next to it — one is an absent claim, the other is a claim currently broken and tracked — and this table exists so the two are never shown as the same thing.
 
@@ -318,6 +318,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `blobmsg` | compiles | — | — |
 | `blobstore` | compiles | — | — |
 | `brotli` | compiles | compiles | compiles |
+| `chartscale` | — | compiles | — |
 | `clock` | compiles | compiles | — |
 | `collate` | compiles | compiles | compiles |
 | `conntrack` | compiles | — | — |
@@ -338,6 +339,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `json5` | — | compiles | — |
 | `jsontext` | compiles | compiles | — |
 | `l2disco` | compiles | — | — |
+| `labelsheet` | — | compiles | — |
 | `localeid` | compiles | compiles | compiles |
 | `mcp` | — | compiles | — |
 | `minisign` | — | compiles | — |
@@ -378,6 +380,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `uci` | compiles | — | — |
 | `unitext` | compiles | compiles | compiles |
 | `wireguard` | known-failing | — | — |
+| `xlsx` | — | compiles | — |
 | `zipstream` | — | compiles | — |
 | `zstd` | compiles | compiles | compiles |
 
@@ -709,6 +712,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`blobmsg`](modules/blobmsg/README.md) | 2 (S,E,P) | OpenWRT ubus client + blob/blobmsg wire codec. | **linux** (codec itself: any) | — |
 | [`bzip2`](modules/bzip2/README.md) | 2 (S,P) | bzip2 (.bz2 and ZIP method 12): byte-exact libbzip2 1.0.8 compressor (levels 1-9) and a streaming CRC-checked decompressor with a bomb cap | any | — |
 | [`cbor`](modules/cbor/README.md) | 3 (S,P) | CBOR (RFC 8949) codec — all 8 major types, deterministic encoding and strict decoding, sequences, diagnostic notation, streaming reader/writer, typed struct mapping; untrusted-input hardened; plus a minimal COSE (RFC 9052) layer. | any | jsontext |
+| [`chartscale`](modules/chartscale/README.md) | 5 (H) | The arithmetic of chart axes on exact decimals: round ticks and nice ends (D3's rule), band places of categories, steps and periods of a date axis, stacking with negatives, percent shares that add up to 100. | any | decimal, datefmt |
 | [`collate`](modules/collate/README.md) | 3 (S,P) | Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 97 locales (cs, sk, pl, ru, el, he, ar, hi, my, th, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted with max variable, numbers by value, script reordering (the locale's or the caller's), case first, case level, backwards accents, collation variants (phonebook, traditional …); CLDR 46 = ICU 76 | any | unitext, localeid |
 | [`cookies`](modules/cookies/README.md) | 1 | HTTP cookies (RFC 6265) — request `Cookie` parser plus `Set-Cookie` builder (Secure/HttpOnly/SameSite), injection-guarded; signed/encrypted values (cookie-rs format), client jar. | any | http, aesgcm, datefmt, unitext |
 | [`crc32`](modules/crc32/README.md) | 2 (S,E,P) | CRC-32 (IEEE: gzip/zlib/PNG) — x86-64 PCLMULQDQ folding and ARMv8 CRC instructions picked at run time, slicing-by-8 fallback; drop-in for std.hash.Crc32, streaming, extend, combine. | any (x86-64 PCLMULQDQ / arm64 CRC asm + portable fallback) | — |
@@ -725,6 +729,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`jinja`](modules/jinja/README.md) | 3 (S,P) | Jinja2-compatible template engine — expressions, control flow, template inheritance/macros/imports, over a symlink-contained loader. | any | unitext, jsontext |
 | [`json5`](modules/json5/README.md) | 1 | Single-pass JSON5→JSON preprocessor (comments, unquoted keys, trailing commas, single-quoted strings, JSON5 numbers, line continuations). | any | jsontext |
 | [`jsontext`](modules/jsontext/README.md) | 2 (S,E,P) | JSON text helpers: string-literal writer (RFC 8259 §7; U+FFFD / byte-escape / reject for ill-formed UTF-8, ASCII-only and HTML-safe options) and a string-aware nesting-depth prescan | any | — |
+| [`labelsheet`](modules/labelsheet/README.md) | 5 (H) | Label sheets: the measures of a sheet with a validity check, the page and position of the n-th label from any start position, across or down, with a printer offset, and a list of common A4 sheets. | any | — |
 | [`linkheader`](modules/linkheader/README.md) | 3 (S,E,P) | Web Linking (RFC 8288) `Link` header build + parse: every param (anchor/media/title*/extensions), RFC 8187 ext-values, unquote, RFC 3986 target resolution, `pagination` + `find(rel)`; zero-alloc, injection-safe builder. | any | — |
 | [`localeid`](modules/localeid/README.md) | 3 (S,P) | Locale names: BCP 47 and POSIX (`cs_CZ.UTF-8@euro`) to one canonical tag, and the CLDR 46 fallback chain (shorter names, parentLocales main and collations) a module walks against its own table; no allocation. | any | — |
 | [`lz4`](modules/lz4/README.md) | 3 (S) | LZ4 block and frame (.lz4) codec: fast greedy compressor with acceleration, bounded decompressor for frames (checksums, linked blocks, skippable, legacy) and raw blocks | any | — |
@@ -742,6 +747,7 @@ Every one of the 304 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`tar`](modules/tar/README.md) | 2 (S,P) | ustar/GNU tar reader+writer (preserves uid/gid/mtime) + gzip. | any (packer: linux) | — |
 | [`tz`](modules/tz/README.md) | 2 (S,E,P) | IANA time-zone offset lookup — zone name → UTC offset/DST/abbreviation at a given instant (598 zones + POSIX-TZ footer). | any | datefmt |
 | [`unitext`](modules/unitext/README.md) | 3 (S) | Unicode text algorithms on UTF-8: full case mapping (lower/upper/title/capitalize/swapcase/casefold), NFC/NFD/NFKC/NFKD normalization, unaccent, Python-str classification, IDNA, stringprep/SASLprep; Unicode 18.0.0 | any | — |
+| [`xlsx`](modules/xlsx/README.md) | 5 (H) | XLSX workbooks written row by row: typed cells, shared styles, column widths, frozen panes, autofilter, outline levels, formulas with a cached value, links; bounded memory, reproducible bytes | any | zipstream, datefmt, csvsafe, unitext |
 | [`yaml`](modules/yaml/README.md) | 3 (S,P) | YAML 1.2 reader and emitter (not 1.1) — scanner → parser → composer over the core schema (no `yes`/`no` booleans), typed struct mapping, opt-in `<<` merge keys; cyclic aliases rejected. | any | — |
 | [`zipstream`](modules/zipstream/README.md) | 2 (S,P) | Streaming ZIP archive reader — walks the central directory once, streams decompressed member bytes on demand. | any | zstd, bzip2, lzma, aes192, encoding, crc32, datefmt, aesct |
 | [`zstd`](modules/zstd/README.md) | 2 (S,A,P) | Zstandard (RFC 8878) compressor, levels 1-22 and negative levels — byte-identical to libzstd 1.5.7 `ZSTD_compress2` and `ZSTD_compressStream2`, with libzstd's advanced parameters (magicless frames, explicit window/strategy, splitters, block size, long-distance matching as `--long`, targetCBlockSize superblocks), the sequence-level API (compressSequences, generateSequences, a block-level sequence producer) and reusable contexts in one workspace of exactly estimated size, caller-provided if wanted — and a decoder ported from libzstd's, one-shot and streaming (`ZSTD_decompressStream`, a `std.Io.Reader`), checksums, concatenated and skippable frames, frame queries | any | — |
