@@ -507,3 +507,71 @@ test "property: shares always add up to 100 and each is within one unit of exact
         try testing.expectEqual(100 * Decimal.scale_factor, sum);
     }
 }
+
+// ── D3 itself ──
+
+fn number(d: Decimal) !f64 {
+    var buf: [Decimal.str_buf_len]u8 = undefined;
+    return std.fmt.parseFloat(f64, d.toString(&buf));
+}
+
+/// A number of the vector file (JavaScript may write an exponent).
+fn vectorValue(text: []const u8) !Decimal {
+    const f = try std.fmt.parseFloat(f64, text);
+    var buf: [400]u8 = undefined;
+    return Decimal.parse(try std.mem.print(&buf, "{d}", .{f}));
+}
+
+test "ticks and nice ends are those of D3 itself (frozen vectors, tools/d3_vectors.mjs)" {
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("d3_vectors.txt"), '\n');
+    var cases: usize = 0;
+    var unstable: usize = 0;
+    var rounded: usize = 0;
+    while (lines.next()) |line| {
+        errdefer std.debug.print("case: {s}\n", .{line});
+        var parts = std.mem.splitScalar(u8, line, ';');
+        var head = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        const lo = try vectorValue(head.next().?);
+        const hi = try vectorValue(head.next().?);
+        const want = try std.fmt.parseInt(u32, head.next().?, 10);
+
+        const s = cs.ticks(lo, hi, want, .{});
+        var expected = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        var i: u32 = 0;
+        while (expected.next()) |e| : (i += 1) {
+            try testing.expect(i < s.count);
+            try testing.expectEqual(try std.fmt.parseFloat(f64, e), try number(s.at(i)));
+        }
+        try testing.expectEqual(s.count, i);
+
+        var ends = std.mem.tokenizeScalar(u8, parts.next().?, ' ');
+        const a = try std.fmt.parseFloat(f64, ends.next().?);
+        const b = try std.fmt.parseFloat(f64, ends.next().?);
+        const n = try cs.nice(lo, hi, want, .{});
+        const ours = [2]f64{ try number(n.lo), try number(n.hi) };
+        const given = [2]f64{ try number(lo), try number(hi) };
+        const d3 = [2]f64{ a, b };
+        if (ours[0] != d3[0] or ours[1] != d3[1]) {
+            if (d3[0] == given[0] and d3[1] == given[1]) {
+                // D3 gave up and left the ends as they were.
+                try testing.expect(want <= 2);
+                unstable += 1;
+            } else {
+                // D3 rounds in floating point: -1.1 * -50 is 55.000000000000007,
+                // so an end that already is on the step 0.02 moves a step out.
+                const step = @abs(try number(n.step.at(1)) - try number(n.step.at(0)));
+                for (ours, given, d3) |o, g, e| {
+                    if (o == e) continue;
+                    try testing.expectEqual(g, o);
+                    try testing.expectApproxEqRel(step, @abs(e - o), 1e-6);
+                }
+                rounded += 1;
+            }
+        }
+        cases += 1;
+    }
+    try testing.expectEqual(@as(usize, 600), cases);
+    // 15 where D3 gave up (ours takes the first widening), 2 where D3 rounds.
+    try testing.expectEqual(@as(usize, 15), unstable);
+    try testing.expectEqual(@as(usize, 2), rounded);
+}
