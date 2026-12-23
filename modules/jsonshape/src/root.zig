@@ -154,6 +154,13 @@ pub const ShapeSpec = struct {
     /// The scan counts containers opened plus `,` separators plus one, an
     /// upper bound of the values within one of the number of empty containers.
     max_nodes: u64 = 0,
+    /// Most members of any one object, checked before the parse
+    /// (`error.NodeLimit`), together with a budget on the sum of members² over
+    /// the document (`jsontext.default_max_probe_work`, about 1.4 s of a full
+    /// hash collision). `std.json`'s object map has a fixed hash seed, so keys
+    /// chosen to collide cost the square of this number. 0 removes both bounds:
+    /// only for a feed the caller trusts.
+    max_object_members: usize = jsontext.default_max_members,
     /// A document repeating an object key. `.reject` (`error.BadJson`) is the
     /// safe reading: two parsers of one feed can disagree on it. `.last` keeps
     /// the last value, as serde_json, Go's `encoding/json` and jq do.
@@ -224,6 +231,12 @@ fn checkNodes(bytes: []const u8, max: u64) Error!void {
     }
 }
 
+/// The bound of `ShapeSpec.max_object_members`.
+fn checkMembers(bytes: []const u8, max: usize) Error!void {
+    if (max == 0) return;
+    jsontext.checkLimits(bytes, .{ .max_members = max }) catch return Error.NodeLimit;
+}
+
 /// Parse `bytes`, resolve `spec.path` to array item(s), project each item to a row.
 ///
 /// `spec.path` accepts two dialects:
@@ -245,7 +258,7 @@ fn checkNodes(bytes: []const u8, max: u64) Error!void {
 /// A `.array` declared column (it needs a width the spec cannot give) or a `.map` one is
 /// `error.UnsupportedColumnType`.
 pub fn shape(a: std.mem.Allocator, bytes: []const u8, spec: ShapeSpec) ShapeError!Frame {
-    const root = try parseDocument(a, bytes, .{ .max_depth = spec.max_depth, .max_nodes = spec.max_nodes, .duplicate_keys = spec.duplicate_keys });
+    const root = try parseDocument(a, bytes, .{ .max_depth = spec.max_depth, .max_nodes = spec.max_nodes, .max_object_members = spec.max_object_members, .duplicate_keys = spec.duplicate_keys });
     var work: Work = .{ .limit = spec.max_work orelse 1_000_000 +| 16 *| bytes.len };
     const items = try resolveItems(a, root, spec.path, spec.max_matches, &work, spec.strict);
 
@@ -353,6 +366,8 @@ pub const DocumentOptions = struct {
     max_depth: u32 = 512,
     /// Opt-in value ceiling; see `ShapeSpec.max_nodes`.
     max_nodes: u64 = 0,
+    /// See `ShapeSpec.max_object_members`.
+    max_object_members: usize = jsontext.default_max_members,
     duplicate_keys: DuplicateKeys = .reject,
 };
 
@@ -361,6 +376,7 @@ pub const DocumentOptions = struct {
 pub fn parseDocument(a: std.mem.Allocator, bytes: []const u8, opts: DocumentOptions) Error!std.json.Value {
     try checkDepth(bytes, opts.max_depth);
     try checkNodes(bytes, opts.max_nodes);
+    try checkMembers(bytes, opts.max_object_members);
     return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{
         .duplicate_field_behavior = switch (opts.duplicate_keys) {
             .reject => .@"error",
@@ -3508,6 +3524,36 @@ test "singularFound and compareLit are runQuery(...).found and compare, with the
             try std.testing.expectEqual(w1.used, w2.used);
         }
     };
+}
+
+test "an object over max_object_members, or a document over the work budget, is NodeLimit before the parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "[{\"k0\":0");
+    for (1..1001) |i| try doc.print(a, ",\"k{d}\":0", .{i});
+    try doc.appendSlice(a, "}]");
+    const cols = &.{JsonCol{ .key = "k0", .name = "v", .type = .int }};
+    try std.testing.expectError(error.NodeLimit, shape(a, doc.items, .{ .columns = cols }));
+    try std.testing.expectError(error.NodeLimit, parseDocument(a, doc.items, .{}));
+    _ = try shape(a, doc.items, .{ .columns = cols, .max_object_members = 1001 });
+    _ = try shape(a, doc.items, .{ .columns = cols, .max_object_members = 0 });
+    _ = try parseDocument(a, doc.items, .{ .max_object_members = 0 });
+    // 401 objects of 1000 members: each within the cap, together over the budget.
+    var many: std.ArrayList(u8) = .empty;
+    try many.append(a, '[');
+    for (0..401) |o| {
+        if (o != 0) try many.append(a, ',');
+        try many.append(a, '{');
+        for (0..1000) |i| {
+            if (i != 0) try many.append(a, ',');
+            try many.print(a, "\"k{d}\":0", .{i});
+        }
+        try many.append(a, '}');
+    }
+    try many.append(a, ']');
+    try std.testing.expectError(error.NodeLimit, parseDocument(a, many.items, .{}));
 }
 
 test "mutation 2026-11-25: checkNodes counts past a string end and past an escape" {
