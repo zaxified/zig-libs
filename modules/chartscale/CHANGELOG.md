@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: a `Step` or a `Dates` filled in by hand no longer panics (`at` cuts to the ends of a
+  `Decimal`, a `power` outside -12..26 is read as the nearer end); what `ticks`, `nice` and `dates` make is unchanged.
 - **2026-12-23** — NO CONSUMER-VISIBLE CHANGE: what weeks do with `every`, what `stack` leaves behind on `Overflow` and
   what a hand-made `Step` may hold are documented; the zero ticks of the reference cases are compared too.
 - **2026-12-23** — New module: the arithmetic of chart axes on exact decimals (round ticks, nice ends, band places, date

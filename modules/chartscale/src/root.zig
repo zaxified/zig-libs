@@ -44,8 +44,9 @@ pub const Options = struct {
 };
 
 /// The ticks of an axis: tick `i` is `(first + i) * factor * 10^power`. Made by
-/// `ticks` and `nice`; one filled in by hand must keep to what they give
-/// (`power` -12 to 26, every tick within a `Decimal`), which nothing checks.
+/// `ticks` and `nice`, whose ticks are always exact. Filled in by hand, a
+/// `power` outside -12..26 is read as the nearer of the two, and a tick outside
+/// a `Decimal` as its greatest or least value.
 pub const Step = struct {
     first: i128,
     count: u32,
@@ -60,11 +61,18 @@ pub const Step = struct {
     pub fn at(s: Step, i: u32) Decimal {
         if (s.count == 0) return .zero;
         const j = @min(i, s.count - 1);
-        const n = s.first + @as(i128, if (s.reversed) s.count - 1 - j else j);
-        const inc: Inc = .{ .factor = s.factor, .exp = @intCast(s.power + places_of_raw) };
+        const n = @as(i256, s.first) + (if (s.reversed) s.count - 1 - j else j);
+        const exp = std.math.clamp(@as(i16, s.power) + places_of_raw, 0, 38);
+        const inc: Inc = .{ .factor = s.factor, .exp = @intCast(exp) };
         // The step itself may not fit a `Decimal`, but then zero is the only
-        // tick. A tick is inside the ends it was made from, so it fits.
-        return .{ .raw = @intCast(n * inc.raw()) };
+        // tick. A tick of `ticks` is inside its ends, so only a `Step` made by
+        // hand is cut here.
+        const unit = inc.raw();
+        if (unit == 0 or n == 0) return .zero;
+        const most: i256 = std.math.maxInt(i128);
+        const least: i256 = std.math.minInt(i128);
+        if (@abs(n) > @divTrunc(-least, unit)) return .{ .raw = if (n < 0) std.math.minInt(i128) else std.math.maxInt(i128) };
+        return .{ .raw = @intCast(std.math.clamp(n * unit, least, most)) };
     }
 
     /// Decimal places needed to write every tick.
@@ -269,10 +277,11 @@ fn dayNumber(d: Date) error{InvalidDate}!i64 {
 /// month, year or (for years) year 0. Weeks start on Monday.
 fn floorTo(day: i64, step: DateStep) i64 {
     const every: u32 = @max(1, step.every);
-    if (step.span == .week) return day - (datefmt.isoWeekday(day) - 1);
+    // Saturating: a `Dates` filled in by hand may hold any day.
+    if (step.span == .week) return day -| (datefmt.isoWeekday(day) - 1);
     const d = datefmt.epochDayToYmd(day);
     return switch (step.span) {
-        .day => day - (d.day - 1) % every,
+        .day => day -| (d.day - 1) % every,
         .week => unreachable,
         .month => datefmt.ymdToEpochDay(d.year, d.month - (d.month - 1) % every, 1),
         .quarter => datefmt.ymdToEpochDay(d.year, d.month - (d.month - 1) % (3 * every), 1),
@@ -283,8 +292,8 @@ fn floorTo(day: i64, step: DateStep) i64 {
 /// First day of the period after the one that starts on `start`.
 fn following(start: i64, span: Span) i64 {
     const months: i32 = switch (span) {
-        .day => return start + 1,
-        .week => return start + 7,
+        .day => return start +| 1,
+        .week => return start +| 7,
         .month => 1,
         .quarter => 3,
         .year => 12,
@@ -350,7 +359,7 @@ pub const Dates = struct {
         const d = datefmt.epochDayToYmd(it.day);
         it.left -= 1;
         if (it.left != 0)
-            it.day = if (it.down) floorTo(it.day - 1, .{ .span = it.span, .every = 1 }) else following(it.day, it.span);
+            it.day = if (it.down) floorTo(it.day -| 1, .{ .span = it.span, .every = 1 }) else following(it.day, it.span);
         return d;
     }
 };

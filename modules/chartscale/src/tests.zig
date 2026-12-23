@@ -275,6 +275,39 @@ test "band hit: the whole place, and nothing beyond the ends or for no categorie
     try testing.expectEqual(@as(?usize, null), cs.Band.init(3, 5, 5, 0, 0).hit(5));
 }
 
+test "a Step filled in by hand is cut to a Decimal, not a panic" {
+    const max = std.math.maxInt(i128);
+    const min = std.math.minInt(i128);
+    const big: cs.Step = .{ .first = max, .count = 3, .factor = 5, .power = 26 };
+    try testing.expectEqual(@as(i128, max), big.at(2).raw);
+    const low: cs.Step = .{ .first = min, .count = 3, .factor = 1, .power = -12 };
+    try testing.expectEqual(@as(i128, min), low.at(0).raw);
+    try testing.expectEqual(@as(i128, min) + 2, low.at(2).raw);
+    // Past the last value of a Decimal by one unit, and below the first.
+    const over: cs.Step = .{ .first = max, .count = 2, .factor = 1, .power = -12 };
+    try testing.expectEqual(@as(i128, max), over.at(1).raw);
+    try testing.expectEqual(@as(i128, min), (cs.Step{ .first = min, .count = 1, .factor = 2, .power = -12 }).at(0).raw);
+    // A power outside -12..26 is read as the nearer end.
+    try testing.expectEqual(@as(i128, 7), (cs.Step{ .first = 7, .count = 1, .factor = 1, .power = -128 }).at(0).raw);
+    try testing.expectEqual(@as(i128, max), (cs.Step{ .first = 7, .count = 1, .factor = 1, .power = 127 }).at(0).raw);
+    try testing.expectEqual(@as(i128, -100_000_000_000_000_000_000_000_000_000_000_000_000), (cs.Step{ .first = -1, .count = 1, .factor = 1, .power = 127 }).at(0).raw);
+    try testing.expectEqual(@as(i128, 0), (cs.Step{ .first = 7, .count = 1, .factor = 0, .power = 0 }).at(0).raw);
+    try testing.expectEqual(@as(u8, 128), (cs.Step{ .first = 0, .count = 0, .factor = 1, .power = -128 }).places());
+}
+
+test "a Dates filled in by hand runs to its end, not a panic" {
+    for ([_]cs.Span{ .day, .week, .month, .quarter, .year }) |span| {
+        for ([_]i64{ std.math.minInt(i64), std.math.maxInt(i64), 0 }) |day| {
+            for ([_]bool{ false, true }) |down| {
+                var it: cs.Dates = .{ .day = day, .left = 3, .span = span, .down = down };
+                var n: u32 = 0;
+                while (it.next()) |_| n += 1;
+                try testing.expectEqual(@as(u32, 3), n);
+            }
+        }
+    }
+}
+
 // ── dates ──
 
 fn date(y: i32, m: u32, d: u32) cs.Date {
