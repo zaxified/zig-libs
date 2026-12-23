@@ -31,6 +31,7 @@ pub fn Plaintext(comptime N: usize) type {
         }
 
         /// Coefficient encoding: reduce each supplied coefficient mod `t`.
+        /// `t` must not be 0 (it divides; `Params.validate` asks for 2 or more).
         pub fn fromCoeffs(t: u64, raw: [N]u64) Self {
             var out = Self{ .coeffs = raw, .t = t };
             for (&out.coeffs) |*c| c.* %= t;

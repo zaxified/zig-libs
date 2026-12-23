@@ -410,6 +410,9 @@ pub fn Bfv(comptime P: params.Params) type {
         /// a multiply. `len ∈ {2,3}`.
         pub const Ciphertext = struct {
             components: [3]Ring,
+            /// 2 or 3; every function of the scheme and the decoder keep it so.
+            /// It is not checked again: another value set by hand indexes past
+            /// `components` (a panic in safe builds, undefined in ReleaseFast).
             len: usize,
 
             pub fn numComponents(self: *const Ciphertext) usize {
