@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs only, no connection
 
-**Audit:** review none · mutation 2026-12-23 (220/226, 6 eq) · src 1bbe2d4b4a4d6682
+**Audit:** review none · mutation 2026-12-23 (260/266, 6 eq) · src 82506440714ce067
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
@@ -59,7 +59,7 @@ caller's to apply between `packet` and `frame`.
   const variant. Removing header protection changes the first octet and the packet number only; connection IDs,
   token and `Walker.first_dcid` stay as read.
 - **What the next layer asks for**: `packet_number.read`/`decodeBytes` over the unmasked octets,
-  `rules.PacketType.of`/`ofLong`, `Iterator.frame_type` (the type as received, for CONNECTION_CLOSE) and
+  `rules.PacketType.of`/`ofLong`, `Iterator.frameType` (the type as received, for CONNECTION_CLOSE) and
   `Kind.wireType`, `packet.minPayload` for padding.
 
 ## Refusals and the codes they map to
@@ -129,6 +129,8 @@ set of the two server-only frames (`one` against `app` differs only in 0-RTT, wh
 empty-list guard of `rangesValid` (the writer refuses an empty list itself); `maxCryptoData` at `space == head`
 (both ways null); two cost-only changes of the padding scan. The run found no defect; twelve survivors of the
 first pass got tests.
+**Mutation 2026-12-23, delta after review (40 mutants of the changed code):** 40 killed, 0 open; five survivors
+of the first pass (which error names an unusable packet cut short, and a Retry with a clear fixed bit) got tests.
 
 ## Performance
 
@@ -137,10 +139,14 @@ first pass got tests.
 
 | workload | ns per packet |
 |---|--:|
-| 1-RTT, one STREAM of 1 150 octets: write / read | 12.8 / 18.9 |
-| ACK of 8 ranges with ECN: write / read | 60 / 89 |
-| 1 200 octet Initial, CRYPTO and padding: write / read | 16 / 83 |
-| client transport parameters: write / read | 3.5 / 39 |
+| 1-RTT, one STREAM of 1 150 octets: write / read | 13.5 / 19 |
+| ACK of 8 ranges with ECN: write / read | 62 / 87 |
+| 1 200 octet Initial, CRYPTO and padding: write / read | 16 / 97 |
+| client transport parameters: write / read | 3.6 / 40 |
+
+The Initial read is the padding scan, a loop of a few instructions whose speed on this CPU follows where the
+build happens to place it: 83 ns in an earlier build of the same scan, with three quarters of its micro-ops from
+the decoded cache against one fifth in this one.
 
 No foreign codec was measured, so the card says "not measured".
 

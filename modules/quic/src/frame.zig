@@ -49,7 +49,7 @@ pub const Kind = enum {
     handshake_done,
 
     /// The lowest frame type of the kind, for the Frame Type field of CONNECTION_CLOSE (§19.19)
-    /// when the frame was not received. A received one has its exact type in `Iterator.frame_type`.
+    /// when the frame was not received. A received one has its exact type in `Iterator.frameType`.
     pub fn wireType(k: Kind) u62 {
         return switch (k) {
             .padding => 0x00,
@@ -626,9 +626,8 @@ pub const Iterator = struct {
     payload: []const u8,
     pos: usize = 0,
     done: bool = false,
-    /// The frame type, as received, of the frame `next` returned or refused last: what
-    /// CONNECTION_CLOSE names when `rules.allowed` says no, or after an error.
-    frame_type: u62 = 0,
+    /// Where the frame `next` returned or refused last begins.
+    last: usize = 0,
 
     pub fn init(payload: []const u8) Iterator {
         return .{ .payload = payload };
@@ -637,20 +636,20 @@ pub const Iterator = struct {
     /// The next frame, null after the last. An error ends the walk: the connection closes.
     pub fn next(it: *Iterator) Error!?Frame {
         if (it.done or (it.pos != 0 and it.pos >= it.payload.len)) return null;
-        const rest = it.payload[it.pos..];
-        it.frame_type = if (rest.len == 0)
-            0
-        else if (rest[0] < 0x40)
-            rest[0]
-        else if (varint.read(rest)) |r|
-            r.value
-        else |_|
-            0;
-        const p = parse(rest) catch |err| {
+        it.last = it.pos;
+        const p = parse(it.payload[it.pos..]) catch |err| {
             it.done = true;
             return err;
         };
         it.pos += p.len;
         return p.frame;
+    }
+
+    /// The frame type, as received, of the frame `next` returned or refused last: what
+    /// CONNECTION_CLOSE names when `rules.allowed` says no, or after an error. 0 where there is
+    /// none to read.
+    pub fn frameType(it: *const Iterator) u62 {
+        const r = varint.read(it.payload[it.last..]) catch return 0;
+        return r.value;
     }
 };
