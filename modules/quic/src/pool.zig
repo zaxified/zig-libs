@@ -240,3 +240,26 @@ test "pool: small blocks are reused by size, up to the cap" {
     p.release(u64, a);
     p.release(u64, b);
 }
+
+test "pool: small blocks are kept by size, up to the cap, again and again" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var p = Pool.init(count.allocator(), .{ .max_free = 2 });
+    defer p.deinit();
+    for (0..3) |round| {
+        const a = try p.alloc(u64, 4);
+        const b = try p.alloc(u64, 4);
+        const c = try p.alloc(u64, 4);
+        // Two of the three come back from the pool.
+        try testing.expectEqual(3 + round, count.allocations);
+        p.release(u64, a);
+        p.release(u64, b);
+        p.release(u64, c);
+    }
+    const small = try p.alloc(u64, 4);
+    const other = try p.alloc(u64, 8);
+    p.release(u64, other);
+    p.release(u64, small);
+    const wide = try p.alloc(u64, 8);
+    @memset(wide, 1);
+    p.release(u64, wide);
+}
