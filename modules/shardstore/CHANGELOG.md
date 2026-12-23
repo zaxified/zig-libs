@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `init` returns `ShardCountMismatch` when there is no manifest and the shard files on disk are not `0 .. n_shards-1`; it recorded whatever count was given, and keys then read as absent.
 - **2026-12-22** — **Fix:** `Store.init` checks and creates the manifest under the store lock, and only after the shard table is allocated; a losing or failing creator no longer leaves its shard count on disk.
 - **2026-12-16** — **Behaviour change:** `Store.init` refuses a manifest file longer than one 16-byte record with `error.CorruptManifest` (it used to read the first record and ignore the rest). Owner decision 2026-12-16; found by the 2026-12-15 mutation run.
 - **2026-10-06** — ADDED: merge-sorted scan across all shards — `Store.scan(ScanOptions)` →

@@ -335,11 +335,11 @@ every later open with the right one.
 
 **Delta mutation 2026-12-22** (no-panic sweep): 3 mutants over the changed lines, ReleaseSafe, full module suite: 3 killed, 0 open.
 
+**Shard index and a lost manifest (2026-12-23).** `shardAt` returns a pointer, so an index out of range has no error to give: stated at the function. A store without a manifest but with shard files (written before manifests, or the manifest lost) is opened only with the count whose files are exactly there; otherwise `ShardCountMismatch`.
+
 ## Backlog / deferred
 
 Refusals stay in "What it does NOT guarantee".
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `shardAt` does not check its index** — out of range is a panic in safe builds and undefined in ReleaseFast; it returns a pointer, so it has no error to give.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a missing manifest beside existing shard files** — is created with whatever count the caller gives.
 
 ## Roadmap
 

@@ -98,7 +98,8 @@ pub const InitError = kvtree.OpenError || Allocator.Error || error{
     /// suffix too long).
     ShardNameTooLong,
     /// The store's manifest records a different `n_shards` than this `init`
-    /// asked for. Routing is `hash % n_shards`, so opening with the wrong count
+    /// asked for, or there is no manifest and the shard files on disk are not
+    /// `0 .. n_shards-1`. Routing is `hash % n_shards`, so opening with the wrong count
     /// would look for existing keys in the wrong shard files and silently read
     /// empty for most of them. Reopen with the recorded count.
     ShardCountMismatch,
@@ -322,7 +323,10 @@ pub const Store = struct {
         defer store.close(h);
 
         const size = try store.size(h);
-        if (size == 0) return true; // absent: the caller records it
+        if (size == 0) { // absent: the caller records it
+            try checkUnrecorded(store, options);
+            return true;
+        }
 
         if (size != manifest_len) return error.CorruptManifest;
 
@@ -335,6 +339,33 @@ pub const Store = struct {
         const recorded = std.mem.readInt(u64, rec[manifest_magic.len..][0..8], .little);
         if (recorded != options.n_shards) return error.ShardCountMismatch;
         return false;
+    }
+
+    /// No manifest. Shard files already there (one written before manifests
+    /// existed, or whose manifest was lost) must be exactly `0 .. n_shards-1`,
+    /// else the count asked for is not the one that routed their keys.
+    fn checkUnrecorded(store: Storage, options: Options) InitError!void {
+        if (!try shardExists(store, options, 0)) return;
+        var index: usize = 1;
+        while (index < options.n_shards) : (index += 1) {
+            if (!try shardExists(store, options, index)) return error.ShardCountMismatch;
+        }
+        if (try shardExists(store, options, options.n_shards)) return error.ShardCountMismatch;
+    }
+
+    fn shardExists(store: Storage, options: Options, index: usize) InitError!bool {
+        var buf: [512]u8 = undefined;
+        const path = std.mem.print(
+            &buf,
+            "{s}-{d:0>5}{s}",
+            .{ options.name_prefix, index, options.name_suffix },
+        ) catch return error.ShardNameTooLong;
+        const h = store.open(path, .read_only) catch |e| switch (e) {
+            error.FileNotFound => return false,
+            else => |other| return other,
+        };
+        store.close(h);
+        return true;
     }
 
     fn writeManifest(store: Storage, options: Options) InitError!void {
@@ -398,7 +429,8 @@ pub const Store = struct {
     }
 
     /// The shard at `index` (`index < n_shards`), e.g. to drive one dedicated
-    /// writer thread per shard.
+    /// writer thread per shard. There is no error for an index out of range:
+    /// it is a panic in safe builds and undefined behaviour otherwise.
     pub fn shardAt(self: *Store, index: usize) *Db {
         return &self.shards[index];
     }
@@ -2182,4 +2214,24 @@ test "sweep: a shard count too large to allocate is not recorded in the manifest
     try testing.expectError(error.OutOfMemory, Store.init(failing.allocator(), sim.storage(), .{ .n_shards = 1_000_000 }));
     var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 2 });
     store.deinit();
+}
+
+test "a lost manifest beside shard files is not recorded anew with another count" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true; // kvtree is a COW page store: meta slots overwrite in place
+    const store = sim.storage();
+    {
+        var s = try Store.init(testing.allocator, store, .{ .n_shards = 4, .name_prefix = "p" });
+        defer s.deinit();
+        try s.put("k", "v");
+    }
+    try store.delete("p.manifest");
+    for ([_]usize{ 2, 3, 5, 8 }) |wrong| {
+        try testing.expectError(error.ShardCountMismatch, Store.init(testing.allocator, store, .{ .n_shards = wrong, .name_prefix = "p" }));
+    }
+    // The right count is recorded again.
+    var s = try Store.init(testing.allocator, store, .{ .n_shards = 4, .name_prefix = "p" });
+    s.deinit();
+    try testing.expectError(error.ShardCountMismatch, Store.init(testing.allocator, store, .{ .n_shards = 8, .name_prefix = "p" }));
 }
