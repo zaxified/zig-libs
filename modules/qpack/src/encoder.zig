@@ -100,10 +100,7 @@ pub const Encoder = struct {
     };
 
     /// The decoder's SETTINGS (RFC 9204 5).
-    pub const PeerSettings = struct {
-        max_table_capacity: u64 = 0,
-        max_blocked_streams: u64 = 0,
-    };
+    pub const PeerSettings = common.Settings;
 
     const Section = struct {
         stream_id: u62,
@@ -145,18 +142,30 @@ pub const Encoder = struct {
         e.* = undefined;
     }
 
-    /// Record the peer's SETTINGS, once. Unless the policy is static only, this
+    /// Record the peer's SETTINGS. Unless the policy is static only, this
     /// sets the table capacity and appends the instruction to `instructions`
     /// (grown, like every output list, with the encoder's allocator). Before it,
     /// the encoder uses no dynamic table (3.2.3).
+    ///
+    /// With 0-RTT, call it with the remembered values and again with those of
+    /// the SETTINGS frame: a capacity of 0 may become any value and the blocked
+    /// streams may rise. A changed non-zero capacity is `DecoderStreamError`
+    /// (QPACK_DECODER_STREAM_ERROR, RFC 9204 3.2.3); fewer blocked streams is
+    /// `SettingsReduced` (H3_SETTINGS_ERROR, 0x109, RFC 9114 7.2.4.2). Both
+    /// close the connection; neither changes the encoder.
     pub fn setPeerSettings(
         e: *Encoder,
         settings: PeerSettings,
         instructions: *std.ArrayList(u8),
-    ) error{ SettingsAlreadySet, OutOfMemory }!void {
-        if (e.peer != null) return error.SettingsAlreadySet;
+    ) error{ DecoderStreamError, SettingsReduced, OutOfMemory }!void {
+        const old: PeerSettings = e.peer orelse .{};
+        if (old.max_table_capacity != 0 and settings.max_table_capacity != old.max_table_capacity)
+            return error.DecoderStreamError;
+        if (settings.max_blocked_streams < old.max_blocked_streams) return error.SettingsReduced;
         const capacity: usize = @intCast(@min(settings.max_table_capacity, e.options.max_table_capacity));
-        if (e.options.policy != .static_only and capacity != 0) {
+        // Only the first non-zero capacity is applied: `setTableCapacity` may
+        // have lowered it since.
+        if (old.max_table_capacity == 0 and e.options.policy != .static_only and capacity != 0) {
             try wire.appendInt(e.gpa, instructions, 0x20, 5, capacity);
             e.table.setCapacity(e.gpa, capacity);
         }
@@ -171,7 +180,8 @@ pub const Encoder = struct {
 
     /// Change the table capacity (Set Dynamic Table Capacity, 4.3.1).
     pub fn setTableCapacity(e: *Encoder, capacity: usize, instructions: *std.ArrayList(u8)) TableError!void {
-        if (e.options.policy == .static_only) return error.NotEnabled;
+        // With no table no instruction may be sent at all (3.2.3).
+        if (e.options.policy == .static_only or e.capacityLimit() == 0) return error.NotEnabled;
         if (capacity > e.capacityLimit()) return error.CapacityTooLarge;
         if (e.table.size > capacity and e.table.bytesBelow(e.evictLimit(e.sectionsMinRef())) < e.table.size - capacity)
             return error.CapacityBlocked;

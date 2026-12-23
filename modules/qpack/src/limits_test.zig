@@ -418,7 +418,7 @@ test "settings: once, the capacity is the smaller one, and the RIC wraps by the 
     try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 1 }, &ins);
     try testing.expectEqualSlices(u8, &.{ 0x3f, 0x45 }, ins.items);
     try testing.expectEqual(@as(u64, 128), e.max_entries);
-    try testing.expectError(error.SettingsAlreadySet, e.setPeerSettings(.{}, &ins));
+    try testing.expectError(error.DecoderStreamError, e.setPeerSettings(.{}, &ins));
     try testing.expectError(error.CapacityTooLarge, e.setTableCapacity(101, &ins));
 }
 
@@ -907,6 +907,48 @@ test "a backlog or an allocation failure keeps the unblocked section" {
     defer second.deinit(a);
     try testing.expectEqualStrings("b", second.fields[0].value);
     try testing.expectEqual(@as(usize, 0), d.blockedCount());
+}
+
+test "settings() is what both ends may rely on" {
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 1 << 30, .max_blocked_streams = 100_000 });
+    defer d.deinit();
+    const s = d.settings();
+    try testing.expectEqual(@as(u64, 1 << 20), s.max_table_capacity);
+    try testing.expectEqual(@as(u64, 4096), s.max_blocked_streams);
+}
+
+test "settings remembered for 0-RTT, then the real ones" {
+    var e: Encoder = .init(gpa, .{});
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    try e.setPeerSettings(.{ .max_blocked_streams = 2 }, &ins);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 3 }, &ins);
+    try testing.expectEqualSlices(u8, &.{ 0x3f, 0xe1, 0x1f }, ins.items);
+    try testing.expectEqual(@as(u64, 128), e.max_entries);
+    ins.clearRetainingCapacity();
+    try e.setTableCapacity(100, &ins);
+    ins.clearRetainingCapacity();
+    // The same again: nothing to send, and the lowered capacity stays.
+    try e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 3 }, &ins);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    try testing.expectEqual(@as(usize, 100), e.table.capacity);
+    try testing.expectError(error.DecoderStreamError, e.setPeerSettings(.{ .max_table_capacity = 8192, .max_blocked_streams = 3 }, &ins));
+    try testing.expectError(error.DecoderStreamError, e.setPeerSettings(.{ .max_blocked_streams = 3 }, &ins));
+    try testing.expectError(error.SettingsReduced, e.setPeerSettings(.{ .max_table_capacity = 4096, .max_blocked_streams = 2 }, &ins));
+    try testing.expectEqual(@as(u64, 3), e.peer.?.max_blocked_streams);
+}
+
+test "no instruction at all without a table" {
+    var e: Encoder = .init(gpa, .{});
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    try testing.expectError(error.NotEnabled, e.setTableCapacity(0, &ins));
+    try e.setPeerSettings(.{}, &ins);
+    try testing.expectError(error.NotEnabled, e.setTableCapacity(0, &ins));
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
 }
 
 test "cancellation drops the blocked section even when it cannot be queued" {

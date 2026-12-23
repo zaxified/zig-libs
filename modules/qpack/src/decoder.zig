@@ -42,10 +42,12 @@ pub const Decoder = struct {
     known_received: u64 = 0,
 
     pub const Options = struct {
-        /// SETTINGS_QPACK_MAX_TABLE_CAPACITY we advertise; clamped to 1 MiB.
+        /// Table capacity we allow the peer; clamped to 1 MiB. Advertise
+        /// what `settings` returns, never this value as passed: the Required
+        /// Insert Count arithmetic of both ends rests on the same number.
         max_table_capacity: usize = 4096,
-        /// SETTINGS_QPACK_BLOCKED_STREAMS we advertise; clamped to
-        /// `max_blocked_streams_limit`.
+        /// Streams we allow the peer to block; clamped to
+        /// `max_blocked_streams_limit`, and advertised through `settings`.
         max_blocked_streams: u32 = 16,
         /// Cap of one decoded field section, name + value + 32 per field
         /// (RFC 9114 4.2.2).
@@ -110,6 +112,14 @@ pub const Decoder = struct {
         o.max_table_capacity = @min(o.max_table_capacity, table_mod.max_capacity_limit);
         o.max_blocked_streams = @min(o.max_blocked_streams, max_blocked_streams_limit);
         return .{ .gpa = gpa, .options = o };
+    }
+
+    /// What to put into SETTINGS: the options after clamping.
+    pub fn settings(d: *const Decoder) common.Settings {
+        return .{
+            .max_table_capacity = d.options.max_table_capacity,
+            .max_blocked_streams = d.options.max_blocked_streams,
+        };
     }
 
     pub fn deinit(d: *Decoder) void {

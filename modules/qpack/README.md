@@ -27,6 +27,7 @@ The caller owns the QUIC streams. Each side of a connection has one `Encoder`
 
 | You have | Call | Send |
 |---|---|---|
+| your own SETTINGS to write | `Decoder.settings` | its two numbers, as SETTINGS |
 | the peer's SETTINGS | `Encoder.setPeerSettings` | the instructions, on your encoder stream |
 | header fields | `Encoder.encodeSection` | instructions on the encoder stream, the section in a HEADERS frame |
 | octets of the peer's encoder stream | `Decoder.feedEncoderStream`, then `try nextUnblocked` until null | — |
@@ -34,6 +35,11 @@ The caller owns the QUIC streams. Each side of a connection has one `Encoder`
 | after either of the two | `Decoder.writeDecoderStream` | its output, on your decoder stream |
 | octets of the peer's decoder stream | `Encoder.feedDecoderStream` | — |
 | a stream reset or abandoned | `Decoder.cancelStream` | (queued for `writeDecoderStream`) |
+
+Advertise what `Decoder.settings` returns, not the values you passed: the
+options are clamped, and both ends count in the advertised capacity. With
+0-RTT, call `setPeerSettings` with the remembered values and again with the
+real ones; see its documentation for what closes the connection.
 
 A whole exchange, built by `zig build check-examples`:
 [`example/main.zig`](example/main.zig).
