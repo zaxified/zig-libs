@@ -65,4 +65,9 @@ test {
     _ = @import("vectors_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("nopanic_test.zig");
+    _ = @import("sim/toy.zig");
+    _ = @import("sim/run_test.zig");
+    _ = @import("sim/net_test.zig");
+    _ = @import("sim/scripts_test.zig");
+    _ = @import("sim/rig_test.zig");
 }
