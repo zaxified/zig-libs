@@ -116,7 +116,7 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
 
 **Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `b02ea8665b41da17` → `947f13f9bf910140`.
 
-**Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` seeds its key map from an address, so colliding keys cannot be prepared in advance. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
+**Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` keys its key map with SipHash under a key from addresses (`keyedhash`), so colliding keys cannot be prepared in advance; the earlier seeded Wyhash did not protect, some keys collide under every seed. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
 
 ## Backlog / deferred
 
