@@ -166,6 +166,7 @@ pub const module_list = [_]Module{
     .{ .name = "benchkit", .libs = &.{"os"}, .test_deps = &.{"testkit"} }, // bench-only: handed to every tools/bench.zig (was testkit.bench until 2026-11-14)
     .{ .name = "fastmem", .libs = &.{"os"} },
     .{ .name = "clock", .libs = &.{"os"} },
+    .{ .name = "keyedhash", .libs = &.{ "storage", "format", "net" }, .test_deps = &.{"testkit"} }, // SipHash-1-3 map contexts for keys an outside party chooses
     .{ .name = "netaddr", .libs = &.{ "net", "web" }, .test_deps = &.{"testkit"}, .bench_deps = &.{"sort"}, .loopback = true },
     // `workerpool` is a TEST-only dep: `h2_server.Options.dispatcher` is an
     // injectable seam (a function pointer + a context pointer), so the

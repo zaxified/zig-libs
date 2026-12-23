@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: MIT
+
+//! keyedhash — SipHash-1-3 contexts for hash tables whose keys an outside party
+//! chooses.
+//!
+//! `std`'s `HashMap` and `ArrayHashMap` hash with `std.hash.Wyhash`, by default
+//! with a fixed seed. Anyone can then compute keys that share one probe chain,
+//! and a table of n such keys costs n^2/2 comparisons to fill. A secret seed
+//! does not repair this: Wyhash has keys whose 64-bit hashes are equal under
+//! EVERY seed (16 octets of which 8 are fixed to a constant of the algorithm
+//! make a multiply operand zero, so the other 8 and the seed drop out). SipHash
+//! is a keyed pseudorandom function: without the key no such set can be built.
+//!
+//! ```zig
+//! const key: keyedhash.Key = .random(io);
+//! var map: keyedhash.StringHashMap(u32) = .empty;
+//! defer map.deinit(gpa);
+//! try map.putContext(gpa, name, 1, .{ .key = key });
+//! _ = map.getContext(name, .{ .key = key });
+//! ```
+//!
+//! A table that stores its context (`std.HashMap(K, V, keyedhash.StringContext,
+//! 80).initContext(gpa, .{ .key = key })`) takes it once.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const meta = .{
+    .doc = "SipHash-1-3 keyed contexts for `HashMap`/`ArrayHashMap` whose keys come from outside — no seed-independent collisions, unlike a seeded Wyhash",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .util,
+    .concurrency = .reentrant,
+    .model_after = "Rust std `HashMap` (`RandomState` + SipHash-1-3); CPython's `str` hash",
+    .deps = .{},
+};
+
+/// The hash itself.
+pub const Sip = std.crypto.auth.siphash.SipHash64(1, 3);
+
+/// The secret a table is hashed under. One key per table, or per object that
+/// owns tables; it need not outlive them and is never written anywhere.
+pub const Key = struct {
+    bytes: [Sip.key_length]u8,
+
+    /// A key from `io`. Use this wherever an `Io` is at hand. `io.random`, not
+    /// `randomSecure`: the key guards processing time, not data.
+    pub fn random(io: std.Io) Key {
+        var k: Key = undefined;
+        io.random(&k.bytes);
+        return k;
+    }
+
+    /// A key for code without an `Io`, from the address of a stack variable and
+    /// `input` (pass an address of the data about to be indexed).
+    ///
+    /// It is only as unpredictable as address space layout randomisation makes
+    /// it. That is enough against input prepared in advance. It is no
+    /// protection against an attacker who can learn this process's addresses,
+    /// and none at all without ASLR (freestanding, or switched off).
+    pub fn fromAddress(input: usize) Key {
+        var here: u8 = 0;
+        std.mem.doNotOptimizeAway(&here);
+        var k: Key = undefined;
+        std.mem.writeInt(u64, k.bytes[0..8], @intFromPtr(&here), .little);
+        std.mem.writeInt(u64, k.bytes[8..16], input, .little);
+        return k;
+    }
+
+    /// The hash of `bytes` under this key.
+    pub fn hash(key: *const Key, bytes: []const u8) u64 {
+        return Sip.toInt(bytes, &key.bytes);
+    }
+
+    /// A streaming state under this key, for a context over a key of several
+    /// parts: `update` each, then `finalInt`. Delimit parts of variable length.
+    pub fn hasher(key: *const Key) Sip {
+        return Sip.init(&key.bytes);
+    }
+};
+
+/// Key comparisons made through the contexts of this module on this thread,
+/// counted in test builds only (`builtin.is_test`), 0 otherwise. A test of a
+/// table's owner bounds it to show that no input makes its probe chains long.
+pub threadlocal var test_compares: usize = 0;
+
+/// Adds one to `test_compares`; for a context of the caller's own.
+pub inline fn countCompare() void {
+    if (builtin.is_test) test_compares += 1;
+}
+
+/// Context of `HashMap([]const u8, …)`.
+pub const StringContext = struct {
+    key: Key,
+
+    pub fn hash(self: StringContext, s: []const u8) u64 {
+        return self.key.hash(s);
+    }
+
+    pub fn eql(_: StringContext, a: []const u8, b: []const u8) bool {
+        countCompare();
+        return std.mem.eql(u8, a, b);
+    }
+};
+
+/// Context of `ArrayHashMap([]const u8, …)`, with `store_hash = true`.
+pub const StringArrayContext = struct {
+    key: Key,
+
+    pub fn hash(self: StringArrayContext, s: []const u8) u32 {
+        return @truncate(self.key.hash(s));
+    }
+
+    pub fn eql(_: StringArrayContext, a: []const u8, b: []const u8, _: usize) bool {
+        countCompare();
+        return std.mem.eql(u8, a, b);
+    }
+};
+
+fn requireBytes(comptime K: type) void {
+    if (!std.meta.hasUniqueRepresentation(K)) {
+        @compileError("keyedhash hashes a key's octets, and " ++ @typeName(K) ++
+            " has padding or pointers: write a context that feeds its parts to Key.hasher");
+    }
+}
+
+/// Context of `HashMap(K, …)` for integers, arrays of them and structs without
+/// padding.
+pub fn AutoContext(comptime K: type) type {
+    requireBytes(K);
+    return struct {
+        key: Key,
+
+        pub fn hash(self: @This(), k: K) u64 {
+            return self.key.hash(std.mem.asBytes(&k));
+        }
+
+        pub fn eql(_: @This(), a: K, b: K) bool {
+            countCompare();
+            return std.meta.eql(a, b);
+        }
+    };
+}
+
+/// `AutoContext` for `ArrayHashMap(K, …)`.
+pub fn AutoArrayContext(comptime K: type) type {
+    requireBytes(K);
+    return struct {
+        key: Key,
+
+        pub fn hash(self: @This(), k: K) u32 {
+            return @truncate(self.key.hash(std.mem.asBytes(&k)));
+        }
+
+        pub fn eql(_: @This(), a: K, b: K, _: usize) bool {
+            countCompare();
+            return std.meta.eql(a, b);
+        }
+    };
+}
+
+/// Unmanaged map over string keys; every call takes the context
+/// (`putContext`, `getContext`, `getOrPutContext`, …).
+pub fn StringHashMap(comptime V: type) type {
+    return std.HashMapUnmanaged([]const u8, V, StringContext, std.hash_map.default_max_load_percentage);
+}
+
+/// Unmanaged map over integer-like keys.
+pub fn AutoHashMap(comptime K: type, comptime V: type) type {
+    return std.HashMapUnmanaged(K, V, AutoContext(K), std.hash_map.default_max_load_percentage);
+}
+
+/// Unmanaged insertion-ordered map over string keys.
+pub fn StringArrayHashMap(comptime V: type) type {
+    return std.array_hash_map.Custom([]const u8, V, StringArrayContext, true);
+}
+
+/// Unmanaged insertion-ordered map over integer-like keys.
+pub fn AutoArrayHashMap(comptime K: type, comptime V: type) type {
+    return std.array_hash_map.Custom(K, V, AutoArrayContext(K), true);
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+const Vector = struct { key: [16]u8, len: usize, hash: u64 };
+
+/// SipHash-1-3 of the octets 0, 1, …, len-1, from CPython (tools/gen_kat.py).
+const vectors = [_]Vector{
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 1, .hash = 0x68a914128e01e473 },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 7, .hash = 0x2f098ab0c751325a },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 8, .hash = 0xead411e67ebe2eea },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 9, .hash = 0x75927f9d95124362 },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 15, .hash = 0xf30eb725bb91c9ea },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 16, .hash = 0x8972188433a5c5b7 },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 17, .hash = 0x4883c49a2c009c1d },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 31, .hash = 0x169739443111d49b },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 32, .hash = 0x31ef8061c910629b },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 33, .hash = 0x7fb71d24dfa4c9f6 },
+    .{ .key = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*, .len = 64, .hash = 0x75e05fd5bbc870c6 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 1, .hash = 0xce880c366bcf3489 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 7, .hash = 0xce280fabc397fbda },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 8, .hash = 0x60866c3c108c6afb },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 9, .hash = 0x68814005f7469e03 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 15, .hash = 0x94ace24d68c18cf8 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 16, .hash = 0x339176f3ac59ce05 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 17, .hash = 0xed2706b414c296f1 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 31, .hash = 0x06f3af51bda71c61 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 32, .hash = 0x26f2ecd47de50371 },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 33, .hash = 0x0c2f62fe705a39bc },
+    .{ .key = "\xaf\x90\xcd\x68\xd3\x4f\x50\xdc\xc1\xe9\x99\xfe\x9f\xbb\x20\xb9".*, .len = 64, .hash = 0x91639ef7de8d52cb },
+};
+
+test "SipHash-1-3 agrees with CPython" {
+    var msg: [64]u8 = undefined;
+    for (&msg, 0..) |*b, i| b.* = @intCast(i);
+    for (vectors) |v| {
+        const key: Key = .{ .bytes = v.key };
+        try testing.expectEqual(v.hash, key.hash(msg[0..v.len]));
+        var h = key.hasher();
+        h.update(msg[0 .. v.len / 2]);
+        h.update(msg[v.len / 2 .. v.len]);
+        try testing.expectEqual(v.hash, h.finalInt());
+    }
+}
+
+/// 16-octet strings that `std.hash.Wyhash` maps to one value under any seed:
+/// octets 0..4 and 8..12 are the halves of the constant that the first round
+/// xors them with.
+fn wyhashColliding(i: u32) [16]u8 {
+    const secret1: u64 = 0xe7037ed1a0b428db;
+    var k: [16]u8 = undefined;
+    std.mem.writeInt(u32, k[0..4], @intCast(secret1 >> 32), .little);
+    std.mem.writeInt(u32, k[8..12], @truncate(secret1), .little);
+    std.mem.writeInt(u32, k[4..8], i, .little);
+    std.mem.writeInt(u32, k[12..16], i *% 7, .little);
+    return k;
+}
+
+test "keys a seeded Wyhash cannot tell apart stay apart, and fill a table cheaply" {
+    const gpa = testing.allocator;
+    const n = 1000;
+    const keys = try gpa.alloc([16]u8, n);
+    defer gpa.free(keys);
+    for (keys, 0..) |*k, i| k.* = wyhashColliding(@intCast(i));
+    for ([_]u64{ 0, 1, 0x1234567890abcdef }) |seed| {
+        for (keys) |*k| try testing.expectEqual(std.hash.Wyhash.hash(seed, &keys[0]), std.hash.Wyhash.hash(seed, k));
+    }
+
+    const ctx: StringContext = .{ .key = .fromAddress(@intFromPtr(keys.ptr)) };
+    var map: StringHashMap(u32) = .empty;
+    defer map.deinit(gpa);
+    var hashes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer hashes.deinit(gpa);
+    test_compares = 0;
+    for (keys, 0..) |*k, i| {
+        try map.putContext(gpa, k, @intCast(i), ctx);
+        try hashes.put(gpa, ctx.hash(k), {});
+    }
+    try testing.expectEqual(@as(u32, n), hashes.count());
+    for (keys, 0..) |*k, i| try testing.expectEqual(@as(?u32, @intCast(i)), map.getContext(k, ctx));
+    // One comparison per successful lookup, and the rare 7-bit fingerprint
+    // coincidence; a single chain would need about n^2 / 2.
+    try testing.expect(test_compares >= n and test_compares < 2 * n);
+}
+
+test "two keys order the same entries differently" {
+    const gpa = testing.allocator;
+    var order: [2][64]u8 = undefined;
+    for (&order, 1..) |*o, seed| {
+        const key: Key = .{ .bytes = @splat(@intCast(seed)) };
+        var map: AutoHashMap(u8, void) = .empty;
+        defer map.deinit(gpa);
+        for (0..64) |i| try map.putContext(gpa, @intCast(i), {}, .{ .key = key });
+        var it = map.keyIterator();
+        var n: usize = 0;
+        while (it.next()) |k| : (n += 1) o[n] = k.*;
+        try testing.expectEqual(@as(usize, 64), n);
+    }
+    try testing.expect(!std.mem.eql(u8, &order[0], &order[1]));
+}
+
+test "the array-map contexts find what they stored, in insertion order" {
+    const gpa = testing.allocator;
+    const key: Key = .random(testing.io);
+    var strings: StringArrayHashMap(u8) = .empty;
+    defer strings.deinit(gpa);
+    try strings.putContext(gpa, "b", 1, .{ .key = key });
+    try strings.putContext(gpa, "a", 2, .{ .key = key });
+    try testing.expectEqual(@as(?usize, 1), strings.getIndexContext("a", .{ .key = key }));
+    try testing.expectEqual(@as(?usize, null), strings.getIndexContext("c", .{ .key = key }));
+
+    var ints: AutoArrayHashMap([2]u16, u8) = .empty;
+    defer ints.deinit(gpa);
+    try ints.putContext(gpa, .{ 1, 2 }, 9, .{ .key = key });
+    try testing.expectEqual(@as(?u8, 9), ints.getContext(.{ 1, 2 }, .{ .key = key }));
+    try testing.expectEqual(@as(?u8, null), ints.getContext(.{ 2, 1 }, .{ .key = key }));
+}
+
+test "Key.random and Key.fromAddress draw from their source" {
+    const a: Key = .random(testing.io);
+    const b: Key = .random(testing.io);
+    try testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
+    const c: Key = .fromAddress(1);
+    const d: Key = .fromAddress(2);
+    try testing.expectEqualSlices(u8, c.bytes[0..8], d.bytes[0..8]);
+    try testing.expect(std.mem.readInt(u64, d.bytes[8..16], .little) == 2);
+}
