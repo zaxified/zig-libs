@@ -434,11 +434,12 @@ pub fn partsTarget(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     }
     const file = try reader_test.pack(gpa, &files);
     defer gpa.free(file);
-    try readAll(gpa, src, file);
+    try readAll(gpa, src, file, 64);
 }
 
-/// Read all there is, and hold the reader to its word.
-fn readAll(gpa: Allocator, src: anytype, file: []const u8) !void {
+/// Read all there is, and hold the reader to its word. It may take
+/// `bytes_for_each` byte of the file.
+fn readAll(gpa: Allocator, src: anytype, file: []const u8, bytes_for_each: usize) !void {
     var options: xlsx.ReadOptions = .{ .time_unit = pick(xlsx.TimeUnit, src, &.{ .second, .millisecond, .microsecond }) };
     if (chance(src, 6)) {
         options.max_text = src.index(12);
@@ -489,7 +490,7 @@ fn readAll(gpa: Allocator, src: anytype, file: []const u8) !void {
         } else if (chance(src, 2)) if (s.finish()) try expectExtras(s, options) else |e| try refused(e, &s.diagnostics, "rows refused");
     }
     // A reader has some 100 KiB of buffers, and up to three small sheets are open.
-    try testing.expect(counting.peak < (512 << 10) + 64 * file.len);
+    try testing.expect(counting.peak < (512 << 10) + bytes_for_each * file.len);
 }
 
 fn refused(e: anyerror, diag: *const xlsx.Diagnostics, comptime label: []const u8) !void {
@@ -612,7 +613,9 @@ pub fn zipTarget(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
             },
         }
     }
-    try readAll(gpa, src, file.items);
+    // Deflate that was changed can become one tag or one text, 1032 bytes of it
+    // for each byte of the file, in a buffer that grows by copying.
+    try readAll(gpa, src, file.items, 4 * 1032);
 }
 
 // `Smith` answers a ranged draw with its minimum outside `--fuzz`, so the

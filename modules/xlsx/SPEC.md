@@ -127,7 +127,8 @@ undo in shared strings, dates with a time under a format that shows only a date 
 ### Limits of the reader
 
 All in `ReadOptions`; `Diagnostics.limit` says which was exceeded. A row or column past Excel's last is over a limit,
-never moved. Not options: 256 levels of elements, 2 MiB of one tag (`Limit.xml`).
+never moved. Not options: 256 levels of elements, 2 MiB of one tag (`Limit.xml`). A tag is held whole, so a damaged file
+of 2 KB that inflates to one tag without an end takes 2.4 MB before it is refused (found by the fuzz driver).
 
 How far an honest sheet shrinks, measured 2026-12-23: a million rows of ten equal numbers 15 times (this writer and
 XlsxWriter), 22 times by LibreOffice; the same with one number that differs 14 and 20 times; a string table of one text

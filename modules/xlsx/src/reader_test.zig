@@ -614,6 +614,22 @@ test "malformed parts: which one, where, and what for" {
     try testing.expectEqual(xlsx.Limit.xml, d.limit.?);
 }
 
+test "a tag without an end is held up to its limit, not up to the end of the part" {
+    const gpa = testing.allocator;
+    const part = try gpa.alloc(u8, 40 << 20);
+    defer gpa.free(part);
+    @memset(part, 'a');
+    part[0] = '<';
+    const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, .{ "xl/worksheets/sheet1.xml", part } });
+    defer gpa.free(file);
+    var counting: Counting = .{ .child = gpa };
+    var diag: xlsx.Diagnostics = .{};
+    try testing.expectError(error.LimitExceeded, dump(counting.allocator(), file, .{ .diagnostics = &diag }));
+    try testing.expectEqual(xlsx.Limit.xml, diag.limit.?);
+    try testing.expect(counting.peak > 2 << 20);
+    try testing.expect(counting.peak < 6 << 20);
+}
+
 fn nested(comptime n: usize) []const u8 {
     const all: [n][3]u8 = @splat("<a>".*);
     return @ptrCast(&all);
