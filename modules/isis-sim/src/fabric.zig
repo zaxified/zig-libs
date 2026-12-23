@@ -83,8 +83,9 @@ pub const SystemId = [6]u8;
 /// The deterministic node ↔ system-id map: netsim node *n* ⇒ system-id of
 /// `n + 1`, so node 0 is `…:00:01` (never the all-zero id).
 pub fn systemIdForNode(node: NodeId) SystemId {
-    const v: u16 = @intCast(node + 1);
-    return .{ 0, 0, 0, 0, @intCast(v >> 8), @intCast(v & 0xFF) };
+    var id: SystemId = undefined;
+    std.mem.writeInt(u48, &id, @as(u48, node) + 1, .big);
+    return id;
 }
 
 fn lspIdOf(sys: SystemId, lsp_num: u8) isis_lsdb.LspId {
@@ -1715,7 +1716,7 @@ pub const Fabric = struct {
         // retransmit path run at all, and it is still self-terminating because
         // `poll` returns `next_wakeup == null` once SRM/SSN have drained.
         if (r.truncated) {
-            if (now + 1 <= self.horizon) try self.setPoll(sim, node, 1);
+            if (now < self.horizon) try self.setPoll(sim, node, 1);
         } else if (r.next_wakeup) |w| {
             if (w > now and w <= self.horizon) try self.setPoll(sim, node, w - now);
         }
@@ -4433,6 +4434,27 @@ test "setPoll: an earlier request replaces a later armed poll, a later one does 
     try testing.expectEqual(@as(?Time, 3), fab.nodes[1].poll_due);
     try fab.setPoll(&d.sim, 1, 10);
     try testing.expectEqual(@as(?Time, 3), fab.nodes[1].poll_due);
+}
+
+test "setPoll: a poll armed next to the end of the time range is due at its last tick" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 0xCC);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    d.sim.now = std.math.maxInt(Time) - 1;
+    fab.nodes[1].poll_due = null;
+    try fab.setPoll(&d.sim, 1, 10);
+    try testing.expectEqual(@as(?Time, std.math.maxInt(Time)), fab.nodes[1].poll_due);
+}
+
+test "systemIdForNode is total, and numbers the nodes of a fabric as before" {
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 0, 1 }, systemIdForNode(0));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 1, 0 }, systemIdForNode(255));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 0xFF, 0xFF }, systemIdForNode(65534));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 1, 0, 0 }, systemIdForNode(65535));
+    try testing.expectEqual(SystemId{ 0, 1, 0, 0, 0, 0 }, systemIdForNode(std.math.maxInt(NodeId)));
 }
 
 test "the hello timer re-arms for a tick due exactly at the horizon" {

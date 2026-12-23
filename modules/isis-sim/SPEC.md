@@ -634,11 +634,17 @@ neither a link cut nor a shutdown at the end of the range drove a flooding poll 
 
 **Source re-pin 2026-12-22 (no run, `c80c4d8690dbed48` → `e38a99b67070cd30`):** only a stray comment in `fabric.zig` moved off `InitError`.
 
-## Backlog / deferred
+**The LOW items of the sweep (2026-12-23).** `systemIdForNode` is total (the number fills the
+whole six-byte id; a fabric's nodes, at most 65535, keep the ids they had). The re-poll after a
+truncated poll is armed only while `now < horizon`, so `now + 1` is never formed at the last
+tick of the range. `parse` finds duplicate edges, edges on a LAN pair and unknown failed edges
+in a set of pairs, and refuses a `lan` line at its ninth member. Rejected: the check of a
+topology costs nodes times edges. The run it precedes floods every node's LSP over every edge,
+which is that same product many times over, so the check is never what bounds a topology that
+can be simulated; `validate` stays allocation-free.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `systemIdForNode` panics for a node of 65535 or more.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** Validating a topology costs nodes times edges, and `parse` checks for duplicates quadratically.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** After a truncated poll at the last tick of the range `now + 1` still overflows; no run within `max_events_cap` was found that gets there.
+The open mutant of the sweep's delta run (the saturating add in `setPoll`) is killed by a test
+that arms a poll one tick before the end of the range.
 
 ## Roadmap
 
