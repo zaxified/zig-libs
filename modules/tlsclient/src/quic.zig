@@ -1467,5 +1467,11 @@ test "loadSession: the entry is judged again under the lock -- a ticket dated la
         e.received_ms = case.loaded;
         c.loadSession(generation, false);
         try std.testing.expectEqual(case.age, if (c.offer) |*o| o.age else null);
+        // Another connection's session under the name: not the one checked.
+        c.offer = null;
+        e.received_ms = case.checked;
+        _ = cache.reserveKind(.quic, "a.test").?;
+        c.loadSession(generation, false);
+        try std.testing.expect(c.offer == null);
     }
 }
