@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 9381 (suites 0x01-0x04: 0x03 as in ProtonMail/go-ecvrf) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-16 · mutation 2026-12-22 (114/136, 22 eq) · src cea2706bbdc62064
+**Audit:** review 2026-09-16 · mutation 2026-12-23 (118/140, 22 eq) · src ff2a2cc6e76f3f8b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ECVRF_FUZZ; verify at 1/2, prove-verify at 1/4 of it) · ct 2026-09-16 (ctgrind) · panic 2026-12-22 (every pub entry point read; the P-256 `KeyPair.prove` on a hand-filled or wiped `SK` was undefined behaviour in ReleaseFast, now an error; 1 LOW noted)
 
@@ -298,6 +298,7 @@ writes the key pair through `out` (the edwards25519 `KeyPair.fromSecretKey` shap
   stack probe now calls `ell2.prove` / `proveKeyPair` (their burns were never probed).
 - **Delta mutation 2026-12-22** (the `SK` checks of the P-256 `KeyPair.prove`): 4 mutants, 4 killed, 0 open; two of
   them are the behaviour before the fix.
+- **Delta mutation 2026-12-23 (the shared hash prefix of try-and-increment):** 4 mutants, 4 killed, 0 open.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`secretScalar`, `publicKey`, `encodeToCurve`,
 `nonceGenerationString`, `nonceGeneration`, `decodeProof`, `validateKey`, `stringToPoint`, `KeyPair.fromSecretKey` /

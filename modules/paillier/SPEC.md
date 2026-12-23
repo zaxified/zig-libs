@@ -6,7 +6,7 @@
 
 **Scope:** core — data61/python-paillier (phe) 1.5.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-22 (142/175, 33 eq) · src 82437fa2397f3afb
+**Audit:** review 2026-09-17 · mutation 2026-12-23 (149/182, 33 eq) · src b4f09583aa6b3953
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `paillier-roundtrip` at scale 20 = 10,000 runs at a 512-bit key, PAILLIER_FUZZ) · ct 2026-10-06 (ctgrind) · panic 2026-12-22 (every pub entry point read; a randomizer used twice and one not below n refused, unpack and the signed helpers no longer unreachable on a caller value; 6 LOW noted)
 
@@ -299,6 +299,7 @@ the protocol. None of that is in this module. The sibling `threshold_ecdsa` (CGG
   `toSigned`, `pack` and `unpack` (kit schemata, ReleaseFast, native); 19 killed, 6 equivalent (wipes inside a frame that
   `encrypt` or `unpack` burns after the call), 0 open. Each of the four new stack burns is needed: the probe finds the
   plaintext with any one of them off.
+- **Delta mutation 2026-12-23 (the refused `mu = 0` and Montgomery-form operands):** 7 mutants, 7 killed, 0 open.
 - **Delta mutation 2026-11-25:** 28 mutants, 23 killed, 5 equivalent or unobservable, 0 open. New: `pack` / `unpack` at
   every width 1..64; the stack probe now also calls `pack`, `unpack` and `fromPrimes` (whose burn was never probed).
 - **Delta audit 2026-12-05 (prime search moved to `montint.prime`, 3fd830131):** own review of the production diff: `bitLen`/`limbsToBe`/`setBitBe`/`bytesModCt`/`topBitsMatch` and the sieve tables are deleted here and called from `montint.prime` (audited there); `generatePrime` is `montint.prime.generate(…, null, mr_rounds)`; the golden-prime tests of 2026-12-04 pin the output bit for bit. No consumer-reachable panic, no behaviour change. 12 mutants on the call sites: `n_bits` ±2 into the Fermat-closeness guard, the `limbsToBe` limb counts (n, n², g, CRT exponent), `generatePrime`'s bit length and round count, the sieve verdict in `factorIsPrime` (dropped, flipped residue), the `topBitsMatch` guard in `generateByValue` (dropped, flipped). 9 killed, 3 equivalent, 0 open: the top limb of `n` and of `g = n + 1` is zero (the size cap rejects limbs above `modulus_bits / 64`), and the `factorIsPrime` sieve is a pre-filter (cost-only). One survivor was a missing test: `generatePrime` with `mr_rounds = 1` (killed by a new test that offers a known prime and counts the draws, 1 + `mr_rounds`). ctgrind rows: counts unchanged, digests refreshed.

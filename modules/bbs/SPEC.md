@@ -6,7 +6,7 @@
 
 **Scope:** core — draft-irtf-cfrg-bbs-signatures -12 and zkryptium (draft-10) (surveyed 2026-09-30; mvp -> core 2026-10-06 after the pin moved to -12 and the SHAKE-256 suite landed, both suites byte-exact on the draft's vectors)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (150/152, 2 eq) · src 4874977f826b8228
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (153/155, 2 eq) · src 909a809f31267696
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; the two verify oracles at scale 200 = 1,000 runs each (a sign or proof plus up to five pairing checks per run), BBS_FUZZ) · ct 2026-10-06 (ctgrind) · panic 2026-12-22 (every pub entry point read; `proofGen` consumes its random scalars and refuses a zero one, the identity public key refused by both verifiers; 3 LOW noted)
 
@@ -199,6 +199,7 @@ Every line below holds for both suites (the §8.3/D.1 vectors mirror §8.4/D.2).
   (`keyGen` must refuse it: `InvalidSecretKey`, output zeroed; a non-zero result is a key), and a suite whose generators
   and domain make `B = P1 + (-1) * Q_1` the identity (`sign` must refuse: `InvalidSignatureEncoding`; the same wiring
   with the real generators and domain signs). New tests in `src/keys.zig` and `src/bbs.zig`.
+- **Delta mutation 2026-12-23 (the order check of `proofGen`):** 3 mutants, 3 killed, 0 open.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 

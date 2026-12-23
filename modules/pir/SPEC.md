@@ -6,7 +6,7 @@
 
 **Scope:** core — google/distributed_point_functions PIR (two-server DPF family) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (264/282, 18 eq) · src 06db7d8634b44fd0
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (264/282, 18 eq) · src 2851c97de73a646f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PIR_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (record index, word length and equal root seeds are errors; LOW in Backlog)
 
@@ -770,6 +770,8 @@ Read: `Database` (`init`, `count`, `record`), `domainBitsFor`, `wordsPerRecord`,
 function.
 
 **Delta mutation 2026-12-22 (the sweep's checks):** 2 mutants, 2 killed, 0 open (`Database.record` bound, `wordsPerRecord` zero word).
+
+**Source re-pin 2026-12-23 (no run, `06db7d8634b44fd0` → `2851c97de73a646f`):** doc comments only; the module fingerprint moved with its dependency `fss`.
 
 ## Backlog / deferred
 

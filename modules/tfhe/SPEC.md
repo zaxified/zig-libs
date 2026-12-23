@@ -6,7 +6,7 @@
 
 **Scope:** core — tfhe-rs 1.8.1 `boolean` API and TFHE-lib (surveyed 2026-10-05)
 
-**Audit:** review 2026-10-02 · mutation 2026-11-25 (459/477, 18 eq) · src b9f7345fd90f6070
+**Audit:** review 2026-10-02 · mutation 2026-12-23 (462/480, 18 eq) · src c41170a718704b57
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean, TFHE_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (decoders and parameter validation return errors; LOW in Backlog)
 
@@ -231,6 +231,7 @@ struct for user-defined sets, as tfhe-rs's `BooleanParameters`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
 - **Delta mutation 2026-11-25:** 36 mutants over the changes since 2026-11-17; 35 killed, 1 equivalent; one new test of `encryptWith`.
+- **Delta mutation 2026-12-23 (`Params.validate`):** 3 mutants, 3 killed, 0 open.
 
 ## Open
 

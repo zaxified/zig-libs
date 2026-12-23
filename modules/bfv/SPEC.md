@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Microsoft SEAL 4.4.5, BFV part (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (363/387, 24 eq) · src 3632d9c866291ae0
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (364/388, 24 eq) · src 217983b89544a03c
 
 **Hardening:** fuzz 2026-11-21 (200,000-run budget per harness clean, BFV_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (component counts and RNS basis shapes are errors, mixed-size add/sub defined; LOW in Backlog)
 
@@ -346,6 +346,8 @@ Galois element and residue ranges, and ciphertexts of two parameter sets are dif
 
 **Source re-pin 2026-12-22 (no run, `970bb9ee814d0a6b` → `3632d9c866291ae0`):** only a doc comment moved back
 to its declaration (`Ciphertext` in `bfv.zig`); the ctgrind source digests follow it, counts unchanged.
+
+**Delta mutation 2026-12-23 (`Params.validate`):** 1 mutant, 1 killed, 0 open.
 
 ## Backlog / deferred
 

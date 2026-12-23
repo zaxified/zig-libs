@@ -6,7 +6,7 @@
 
 **Scope:** core — Boneh-Franklin FullIdent; Encryption4All/ibe, drand/tlock (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (74/80, 6 eq) · src d078f7526472f2ed
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (75/81, 6 eq) · src 7e70ad32b93272df
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IBE_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (`encrypt` consumes sigma and refuses a used one)
 
@@ -280,6 +280,7 @@ Run: `scripts/modtest ibe` (the whole module is `heavy`); `IBE_FUZZ=<runs>` for 
   evidence.
 - **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants, 4 killed, 0 open. One survived the first run
   and got a test: a zero check that looks at the last byte of `sigma` only.
+- **Delta mutation 2026-12-23 (the refused key at infinity):** 1 mutant, 1 killed, 0 open.
 - **Delta mutation 2026-11-25** (`gid.pow`, the key burn raised to 40 KiB, ReleaseFast): 8 mutants, 7 killed, 1
   equivalent, 0 open. Equivalent: a 16 KiB burn after `extract` still covers its ~12.3 KiB of dirtied stack (the 40 KiB
   constant is sized by `setup`, where 16 KiB is killed).

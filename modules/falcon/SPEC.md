@@ -6,7 +6,7 @@
 
 **Scope:** core — Falcon Round-3 reference as shipped in liboqs 0.16.0 / PQClean (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (1309/1450, 141 eq) · src 24ebebc90c2f7526
+**Audit:** review 2026-09-03 · mutation 2026-12-23 (1319/1466, 147 eq) · src 2c8c75d683e75586
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FALCON_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; key generation with a stuck random source and the signer PRNG's counter overflow fixed; 4 LOW noted)
 
@@ -203,6 +203,7 @@ is executed).
   the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-12-22** (the limits of key generation, its error path, the PRNG counter): 11 mutants, 11 killed
   (1 as a hang, the behaviour before the fix), 0 open.
+- **Delta mutation 2026-12-23 (`SecretKey.signingKey`, `ntru.complete` and the shortest output):** 16 mutants, 10 killed, 6 equivalent or unobservable, 0 open. G = 128 passes: equivalent, G = 128 is truncated to -128, and the NTRU equation then fails: the centred G is unique. 5 dropped wipes: equivalent, the burn around `fromParts` zeroes the same frame; `STACKPROBE` measures `SecretKey.signingKey` clean without it. Four survived the first run and have tests now.
 - **Delta mutation 2026-12-11** (expanded key): 13 mutants over the tree builder, the tree sampler, the expanded target/map-back, the Gram product and the wipe: 13 killed (3 as hangs), by the sign-KAT replay through the expanded key and the expanded/plain byte-equality test.
 - **Delta mutation 2026-11-25** (padded signatures): 26 mutants, 26 killed, 0 open; one new test in `padded_test.zig`.
 

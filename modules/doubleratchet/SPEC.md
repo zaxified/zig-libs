@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libsignal v0.103.1 and the Signal specifications (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (218/254, 36 eq) · src bd4387b439034c98
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (218/254, 36 eq) · src 82b719b45adafd0d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `doubleratchet-session` at `.scale` 2 = 100,000 runs, `doubleratchet-state` (state codec) 10,000 runs at `.scale` 2 on 2026-11-17, DOUBLERATCHET_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; a reused peer ratchet key corrupting the `evict_oldest` order and a receive-counter overflow fixed; 2 LOW noted)
 
@@ -282,6 +282,8 @@ state must not rewind the sending chain*.
 
 **Delta mutation 2026-12-22 (no-panic sweep).** 6 mutants over the lines of the two fixes (the counter check, the
 re-skipped key removed from the table and the order compacted): 6 killed, 0 open.
+
+**Source re-pin 2026-12-23 (no run, `bd4387b439034c98` → `82b719b45adafd0d`):** doc comments only, `module-fingerprints` of the module unchanged.
 
 ## Backlog / deferred
 

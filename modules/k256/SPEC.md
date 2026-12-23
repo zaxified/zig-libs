@@ -6,7 +6,7 @@
 
 **Scope:** core — libsecp256k1 v0.8.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-11 (503/564, 61 eq) · src edb871291cc6dbed
+**Audit:** review 2026-10-08 · mutation 2026-12-11 (503/564, 61 eq) · src acc24fc291992b96
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, K256_FUZZ; mul at 1/4, sign at 1/4 of it) · ct 2026-09-15 (ctgrind) · panic 2026-12-22 (no peer or caller value reaches an `assert` or `unreachable`; two checked `@panic`s on caller contracts stay)
 
@@ -460,6 +460,7 @@ adds the opt-in ns/op micro-benchmark (`src/bench.zig`).
   refused by `Fe.fromBytes` either way). The `x(R) ≥ n` branch is killed only by the constructed
   signature test. Fuzz after the change: `K256_FUZZ=200000` `k256-mul` (the multiply differential,
   `mul` included), 50,000 runs clean, ReleaseSafe.
+- **Source re-pin 2026-12-23 (no run, `edb871291cc6dbed` → `acc24fc291992b96`):** doc comments only, `module-fingerprints` of the module unchanged.
 
 ## Performance
 

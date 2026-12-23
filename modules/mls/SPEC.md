@@ -6,7 +6,7 @@
 
 **Scope:** mvp — OpenMLS v0.9.0, RFC 9420 (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-11 · mutation 2026-12-22 (307/357, 50 eq) · src eb0a2e3a7d0bc032
+**Audit:** review 2026-08-11 · mutation 2026-12-23 (314/364, 50 eq) · src 62b87248e03f9629
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean at `.scale` 8 = 25,000 runs each — a run is a whole group exchange, MLS_FUZZ) · ct 2026-10-10 (ctgrind: key schedule, secret tree + ratchets, PrivateMessage protect/decrypt, since 2026-11-21 `Group.protectApplication` from a real group; `ks` 0 / `tree` 0 / `priv` 2 / `group` 0 in-file — AEAD tag verdicts; `mldsa` ≤ 57, all std ML-DSA reference-level rejection/public contexts (2026-12-09); signing on `ct25519.signEd25519` since 2026-11-25; TreeKEM/HPKE via hpke) · panic 2026-12-22 (every pub entry point read; an empty ratchet tree read out of bounds, the last epoch, indices outside the tree, quadratic checks, a double free and a leak on error paths fixed; 7 LOW noted)
 **Performance:** ref 0.49–0.72× OpenMLS 0.9.0 (openmls_rust_crypto 0.6.0) · fastest ? (measured 2026-11-25 in the bench shield, 5 rounds, wall time; suite 0x0001 application messages: protect+open 64 B 0.64×, 1 KiB 0.67×, 16 KiB 0.72×, protect alone 64 B 0.49×, 16 KiB 0.68×; Ed25519 on `ct25519` since 2026-11-25)
@@ -1683,6 +1683,7 @@ residues expected.
   longer one; and three that change only the cost (the node count of an UpdatePath checked early, the exact check comes
   later; the size above which capability lists are compared through a set, both ways). The quadratic key-uniqueness, PSK and capability comparisons have no test that fails on the old code: the answers are the
   same, and a test may not bound time.
+- **Delta mutation 2026-12-23 (the trailing-octet checks, `unprotectApplication` and `addLeaf`):** 7 mutants, 7 killed, 0 open.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 

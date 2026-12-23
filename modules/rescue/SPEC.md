@@ -6,7 +6,7 @@
 
 **Scope:** core — miden-crypto 0.28.1 `Rpo256` and the RPO reference implementation (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (161/163, 2 eq) · src 56ec70cb91d80e04
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (161/163, 2 eq) · src 255136f163b134ff
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RESCUE_FUZZ) · ct 2026-11-21 (ctgrind: Rpo256 permute/hash/merge and both S-box layers, state tainted, 0 in-file contexts after the flag barrier; found 147-168 before it) · panic 2026-12-22 (one assert)
 
@@ -359,6 +359,8 @@ for `assert` / `unreachable` on caller values, unchecked casts and indexes, over
 unbounded loops. No caller chooses a state length or a number of rounds: both are fixed by the types. Fixed:
 (1, MED) `invModPMinus1` of an `x` with no inverse was an assert. Delta mutation of the changed lines: 2 of 2
 killed.
+
+**Source re-pin 2026-12-23 (no run, `56ec70cb91d80e04` → `255136f163b134ff`):** doc comments only, `module-fingerprints` of the module unchanged.
 
 ## Backlog / deferred
 

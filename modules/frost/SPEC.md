@@ -6,7 +6,7 @@
 
 **Scope:** mvp — ZcashFoundation/frost frost-core 3.0.0, secp256k1 suite only (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-22 (176/187, 11 eq) · src f02f561a5eb1f954
+**Audit:** review 2026-10-08 · mutation 2026-12-23 (183/194, 11 eq) · src 2ce74e1d8788464a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`frost-protocol` at its scale, 1,000), FROST_FUZZ) · ct 2026-09-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; reuse of a nonce pair and of its randomness refused, a zero DKG identifier, the 65535-participant overflow and hand-built scalars fixed; 6 LOW noted)
 
@@ -351,6 +351,8 @@ scalar accessors, `trustedDealerKeygen` and the DKG checks; 26 killed, 4 equival
 of the randomness, which the enclosing burn zeroes too, and the two identifier checks of `secretShareCombine`: every
 identifier passes both, so either alone refuses a bad one). `vssVerify` over a zero identifier survived the first run;
 the test now uses a constant polynomial, where only the identifier check can refuse.
+
+**Delta mutation 2026-12-23 (the commitment-list check):** 7 mutants, 7 killed, 0 open.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`h1`..`h5`, `hdkg`, `computeChallenge`, `nonceGenerate`,
 `generateNonces`, the list operations, `deriveInterpolatingValue`, `computeBindingFactors`, `computeGroupCommitment`,

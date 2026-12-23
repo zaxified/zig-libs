@@ -6,7 +6,7 @@
 
 **Scope:** core — blst v0.3.17 (surveyed 2026-10-06; raised from mvp 2026-10-06 when all six ciphersuites, batch verification, EIP-2333 and the G1/G2 MSM landed)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (261/273, 12 eq) · src ef81196ff07be7d6
+**Audit:** review 2026-09-09 · mutation 2026-12-23 (261/274, 13 eq) · src 8a807afaaeed83c5
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BLS12_381_FUZZ; codec at 1/10, sign-verify at 1/200 of it) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (empty verification vector refused; a degenerate pairing walk gives zero; KZG lengths and `Fr.reduceWide` no longer assert)
 
@@ -909,6 +909,7 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
   dropped, each slot of `isZeroCt` dropped, the old `reduceWide` assert put back. `ctgrind.sh --check`: counts unchanged here and
   in `tlock`, `ibe`, `bbs`, `coconut`, natively and with `cpu=x86_64`; it caught a first version that tested the Miller value with
   the short-circuiting `Fp12.isZero`.
+- **Delta mutation 2026-12-23 (the error path of `kzg.loadTrustedSetup`):** 1 mutant, 0 killed, 1 equivalent or unobservable, 0 open. Setup not freed when the box fails: unobservable, the function takes its memory from `std.heap.page_allocator` directly, a test cannot make it fail.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 **No-panic sweep 2026-12-22.** Every pub entry point of `fp`, `fp2`, `fp6`, `fp12`, `scalar`, `g1`, `g2`, `msm`, `pairing`,

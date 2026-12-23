@@ -6,7 +6,7 @@
 
 **Scope:** core — drand Go client (drand/drand v2.1.7) (surveyed 2026-09-30; mvp -> core after chained `pedersen-bls-chained` verification of the default network landed 2026-10-06)
 
-**Audit:** review 2026-09-16 · mutation 2026-12-22 (162/166, 4 eq) · src d5225929a8a24b68
+**Audit:** review 2026-09-16 · mutation 2026-12-23 (165/169, 4 eq) · src 96a1ca16906c1cf7
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; the two verify harnesses at scale 20 = 10,000 runs, DRAND_FUZZ) · ct n/a — public beacon verification (keyword review, 2026-10-07) · panic 2026-12-22 (length fields of a hand-built `ChainInfo` / `Round` are cut to their buffers)
 
@@ -324,6 +324,7 @@ Run with `scripts/modtest drand` (`zig build test-drand`).
   covers `json_uint.zig`, `round.zig`, `chaininfo.zig` and `verify.zig`; the
   pairing equation itself lives in `bls12_381.scheme` and is not mutated here.
 - **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants (the clamp of each accessor), 4 killed, 0 open.
+- **Delta mutation 2026-12-23 (the byte comparison in `verifyRound`):** 3 mutants, 3 killed, 0 open.
 - **Source re-pin (2026-12-15, no run):** `e6e91d16f` (comments) and `3ccbcde03` (a genuine fastnet beacon test and its fixtures inside `verify.zig`'s test blocks; `verifyRoundPoints` and the scheme code are untouched). No production line changed since the 2026-11-18 run, so no mutants were run; the counts and the date stay, only `src` moved.
 
 ## Provenance

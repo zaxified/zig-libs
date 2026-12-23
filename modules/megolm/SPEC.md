@@ -6,7 +6,7 @@
 
 **Scope:** core — vodozemac 0.12.0 Megolm (surveyed 2026-12-06 against 0.12.0 and the 2026-02-17 Soatok critique; first survey 2026-09-30 against 0.11.0; mvp -> core 2026-10-06 after session pickling for both session types landed)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (329/369, 40 eq) · src 9b004fe59686e1c0
+**Audit:** review 2026-08-06 · mutation 2026-12-23 (332/372, 40 eq) · src 584b49ac722a5ac1
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, MEGOLM_FUZZ) · ct 2026-10-17 (ctgrind: ratchet + signing key through encrypt/decrypt, session-key base64, sealed pickles; `msg` 16 / `skey` 23 / `pickle` 26 in-file, none a megolm branch on a key; `skey` was 40 before the private b64ct copy (2026-10-10), 26 with it, 23 with the `b64ct` module; 25 on Zig 0.17.0 (2026-10-18): std `Edwards25519.fromBytes` added RFC 8032 §5.1.3's `x = 0` + sign-bit refusal, 2 contexts over the session key's Ed25519 public key inside signature verification, public input; 31 with strict verification (2026-12-06), 32 since it runs in `ct25519.verifyEd25519Dalek` (its fast verify over the public key and R, public input)) · panic 2026-12-22 (every pub entry point read; a short hand-built `received_signed` fixed; 3 LOW noted)
 **Performance:** not measured
@@ -398,6 +398,8 @@ buffer of the padded length) are internal invariants. Fixed: (LOW) `macBytes` of
 IV: README *Persistence*.
 
 **Delta mutation 2026-12-22 (no-panic sweep).** 1 mutant (the saturating subtraction in `macBytes`): killed.
+
+**Delta mutation 2026-12-23 (the tenth octet of a varint):** 3 mutants, 3 killed, 0 open.
 
 ## Backlog / deferred
 
