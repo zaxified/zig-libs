@@ -31,9 +31,10 @@ var doc = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
 chosen to collide make its parse cost grow with the square of the member count
 (100 000 members in 1.1 MB: tens of seconds). `checkLimits` refuses a text with
 an object of more than `max_members` (1000) members, or whose sum of members²
-exceeds `max_probe_work` (4e8, about 0.9 s of a full collision), before the parse.
-`findViolation` also says where. Raising `max_members` alone does not raise the
-total: that is the budget's job.
+exceeds `max_probe_work`, before the parse. Left null, that budget is `probeWorkBudget(text.len, max_members)`: the larger of 4e8 (about 0.9 s of a full collision) and `max_members` squared plus 16 units per octet of text.
+`findViolation` also says where. Raising `max_members` raises the derived budget
+only as far as one object of that size (`max_members²`); several of them need an
+explicit `max_probe_work`.
 
 `StringOptions` are `comptime`: `.invalid_utf8` (`replace` | `escape_bytes` |
 `reject` | `replace_per_byte` | `escape_all_high_if_invalid` | `verbatim`), `.ascii_only`, `.html_safe`,

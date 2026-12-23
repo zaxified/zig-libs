@@ -421,21 +421,43 @@ pub fn depthWithin(bytes: []const u8, max_depth: usize) bool {
 /// `Limits.max_members` when not set.
 pub const default_max_members: usize = 1000;
 
-/// `Limits.max_probe_work` when not set: the sum, over all objects of the
-/// document, of the square of their member counts. A full hash collision in
-/// `std.json.Value` costs about 2.2 ns per unit (ReleaseSafe, x86-64,
-/// 2026-12-23), so this is about 0.9 s of one core. Ordinary documents stay far below it: 64 MiB of 20-member
-/// objects is about 6e7, one object of 10 000 members is 1e8.
+/// The smallest budget `probeWorkBudget` gives, on the sum, over all objects
+/// of the document, of the square of their member counts. A full hash
+/// collision in `std.json.Value` costs about 2.2 ns per unit (ReleaseSafe,
+/// x86-64, 2026-12-23), so this is about 0.9 s of one core.
 pub const default_max_probe_work: u64 = 400_000_000;
+
+/// The units of members² `probeWorkBudget` allows for each octet of text.
+/// An honest `std.json.Value` parse costs 12 to 15 ns per octet; 16 units of a
+/// full collision cost about 35 ns. So past the floor a hostile text costs a
+/// small multiple (about 3) of an honest one of the same size, at any size.
+pub const probe_work_per_octet: u64 = 16;
+
+/// The budget `Limits.max_probe_work = null` stands for: the larger of
+///
+/// - `default_max_probe_work` (4e8), so that small texts have room;
+/// - `probe_work_per_octet` (16) times `len`, plus `max_members` squared.
+///
+/// The first term of the sum keeps honest objects within the budget while
+/// their member count is at most 16 times the octets of an average member, at
+/// any size (100 members of 7 octets, 200 of 13); the second lets one object of
+/// the size the caller allows through, whatever surrounds it.
+///
+/// Above 4e8, a text of wide objects made of very short members is still
+/// refused (1000 members of 7 octets each are 145 units per octet).
+pub fn probeWorkBudget(len: usize, max_members: usize) u64 {
+    const m: u64 = max_members;
+    return @max(default_max_probe_work, m *| m +| probe_work_per_octet *| @as(u64, len));
+}
 
 /// Bounds `checkLimits` and `findViolation` enforce.
 pub const Limits = struct {
     /// Members of any one object.
     max_members: usize = default_max_members,
-    /// The sum of members² over all objects (see `default_max_probe_work`).
-    /// This is what bounds the total cost: a cap per object alone leaves it
-    /// growing with the size of the document.
-    max_probe_work: u64 = default_max_probe_work,
+    /// The sum of members² over all objects. This is what bounds the total
+    /// cost: a cap per object alone leaves it growing with the size of the
+    /// document times the cap. Null: `probeWorkBudget(text.len, max_members)`.
+    max_probe_work: ?u64 = null,
     /// Open `[`/`{` at once, the same count as `depthWithin`; null: not checked.
     max_depth: ?usize = null,
 };
@@ -467,6 +489,7 @@ pub fn findViolation(bytes: []const u8, limits: Limits) ?Violation {
     counts[counted_levels] = 0;
     var depth: usize = 0;
     var work: u64 = 0;
+    const budget = limits.max_probe_work orelse probeWorkBudget(bytes.len, limits.max_members);
     var i: usize = 0;
     while (i < bytes.len) : (i += 1) {
         switch (bytes[i]) {
@@ -488,7 +511,7 @@ pub fn findViolation(bytes: []const u8, limits: Limits) ?Violation {
                 // (n+1)² - n²
                 work +|= 2 * @as(u64, c.*) + 1;
                 c.* +|= 1;
-                if (work > limits.max_probe_work) return .{ .err = error.TooMuchProbeWork, .offset = i };
+                if (work > budget) return .{ .err = error.TooMuchProbeWork, .offset = i };
             },
             else => {},
         }
@@ -939,6 +962,63 @@ test "checkLimits: many objects at the cap are refused by the work budget, one p
     const sync = try objects(gpa, 20_000, 20);
     defer gpa.free(sync);
     try checkLimits(sync, .{});
+}
+
+test "probeWorkBudget: the floor, or the cap squared plus 16 an octet" {
+    try testing.expectEqual(400_000_000, probeWorkBudget(0, 1000));
+    try testing.expectEqual(400_000_000, probeWorkBudget(24_937_500, 1000));
+    try testing.expectEqual(400_000_016, probeWorkBudget(24_937_501, 1000));
+    try testing.expectEqual(400_040_001, probeWorkBudget(0, 20_001));
+    try testing.expectEqual(400_040_017, probeWorkBudget(1, 20_001));
+    try testing.expectEqual(1_601_000_000, probeWorkBudget(100_000_000, 1000));
+    try testing.expectEqual(std.math.maxInt(u64), probeWorkBudget(1, std.math.maxInt(usize)));
+}
+
+/// `[{…},{…},…]`: `records` copies of one object of `fields` members.
+fn records(gpa: std.mem.Allocator, count: usize, fields: usize, comptime fmt: []const u8) ![]u8 {
+    var one: std.ArrayList(u8) = .empty;
+    defer one.deinit(gpa);
+    try one.append(gpa, '{');
+    for (0..fields) |i| try one.print(gpa, fmt, .{i});
+    one.items[one.items.len - 1] = '}';
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(gpa);
+    try text.ensureTotalCapacityPrecise(gpa, count * (one.items.len + 1) + 1);
+    text.appendAssumeCapacity('[');
+    for (0..count) |_| {
+        text.appendSliceAssumeCapacity(one.items);
+        text.appendAssumeCapacity(',');
+    }
+    text.items[text.items.len - 1] = ']';
+    return text.toOwnedSlice(gpa);
+}
+
+test "checkLimits: a large honest feed passes, whatever the number of records" {
+    const gpa = testing.allocator;
+    // Work 4.0001e8 and 4.0004e8, both over the floor: allowed by the size.
+    for ([_][2]usize{ .{ 40_001, 100 }, .{ 10_001, 200 } }) |feed| {
+        const text = try records(gpa, feed[0], feed[1], "\"field{d:0>3}\":0,");
+        defer gpa.free(text);
+        try checkLimits(text, .{});
+        try testing.expectError(error.TooMuchProbeWork, checkLimits(text, .{ .max_probe_work = default_max_probe_work }));
+    }
+}
+
+test "checkLimits: full objects of the shortest members are held to the budget at any size" {
+    const gpa = testing.allocator;
+    // 1000 members of 5 to 7 octets: 145 units an octet, nine times the rate.
+    const small = try records(gpa, 200, 1000, "\"\":{d},");
+    defer gpa.free(small);
+    try testing.expect(small.len > 1 << 20);
+    try checkLimits(small, .{}); // 2e8, under the floor
+    const large = try records(gpa, 9800, 1000, "\"\":{d},");
+    defer gpa.free(large);
+    try testing.expect(large.len > 64 << 20);
+    const v = findViolation(large, .{}).?;
+    try testing.expectEqual(error.TooMuchProbeWork, v.err);
+    // Refused after budget / 1e6 objects, not at the end of the text.
+    const refused_after = probeWorkBudget(large.len, default_max_members) / 1_000_000;
+    try testing.expect(v.offset > large.len / 9800 * refused_after and v.offset < large.len / 9800 * (refused_after + 2));
 }
 
 test "checkLimits: max_depth counts like depthWithin, and is off by default" {
