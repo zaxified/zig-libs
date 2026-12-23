@@ -14,6 +14,8 @@
 
 **Evidence:** model-fuzz — what becomes of every request follows from the drawn plan alone; the session's result over each of two unlike transports is compared with it
 
+**Model:** src/toy_test.zig:expected · src/socket_model.zig:SocketModel
+
 **Known defects:** none recorded
 
 **Downstream consumer:** no

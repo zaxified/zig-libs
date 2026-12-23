@@ -50,5 +50,5 @@ Frames, a session, a server, a client, an adapter for a connection of `quic`: se
 `scripts/modtest http3`; `HTTP3_FUZZ=10000 scripts/modtest http3 -Doptimize=ReleaseSafe` for the fuzz
 driver.
 
-Provenance: written from RFC 9114 and RFC 9000, and for the kernel's manners from the public
+Provenance: original work, written from RFC 9114 and RFC 9000, and for the kernel's manners from the public
 description of its socket interface; no source of it was read.
