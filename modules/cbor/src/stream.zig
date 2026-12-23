@@ -158,6 +158,11 @@ pub const Reader = struct {
     /// its item), checking its structure as `decode` would — the same errors
     /// for the same input. `max_depth` is `DecodeOptions.max_depth`'s
     /// meaning. On an error `pos` is left unchanged.
+    ///
+    /// The walk is recursive and `max_depth` is all that bounds it: raised past
+    /// a few thousand it turns `DepthLimitExceeded` into a stack overflow on
+    /// input the sender chose (see the measurements at
+    /// `DecodeOptions.max_depth`). The same holds for `rawValue`.
     pub fn skipValue(self: *Reader, max_depth: u32) DecodeError!void {
         var p = self.pos;
         try self.skipAt(&p, 0, max_depth);

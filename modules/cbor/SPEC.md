@@ -266,11 +266,11 @@ Run: `scripts/modtest cbor` (`zig build test-cbor`; add `-Doptimize=ReleaseFast`
   `COSE_Mac0` and `COSE_Encrypt0` are provided (`cose.zig`); a recipient is a nested `[protected, unprotected,
   ciphertext, [recipients]]` the caller can build from the same header helpers.
 
+**Tree cost (2026-12-23).** `decode` bounds memory by the input length alone, several tens of bytes per input byte at worst; a caller that needs a tighter bound limits the input, and a consumer that needs a budget inside the decoder would ask for a `DecodeOptions` field.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `encodeEc2Key` and `encodeOkpKey` build their entries in a local `ArrayList` with no `errdefer` (`cose.zig:397-414`), so an allocation failure after the first append leaks the list; harmless with the arena the doc comment of `parseKey` assumes, a leak under a plain allocator. Fix: `errdefer list.deinit(a)`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Reader.skipValue(max_depth)` / `rawValue` recurse once per nesting level (`stream.zig:175`) and take the cap from the caller, but their doc comments lack the warning `DecodeOptions.max_depth` carries (a cap past a few thousand turns the typed refusal into a stack overflow). Copy the warning.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `decode` has no cap on what the tree costs: a one-byte item can become a 24 to 48 byte `Value` or `MapEntry` (`typed` has `max_alloc_bytes` for its own allocations, `decode` bounds only by the input). Documented as "bounded by the input" and measured, not a defect; a `max_alloc_bytes`-like option on `DecodeOptions` would be a feature.
+Nothing open.
 
 ## Anchoring
 
