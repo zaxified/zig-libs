@@ -7961,13 +7961,6 @@ test "mutation run 2: detach — a push of exactly the writable credit goes out,
         fn idle(_: ?*anyopaque, d: Detached) IdleVerdict {
             const id: u31 = @intCast(sid_g.?);
             writable_before = d.writable(id);
-            d.push(id, "data: x\n\n") catch return .close; // 9 octets: all of it
-            exact_ok = true;
-            writable_after = d.writable(id);
-            unknown_writable = d.writable(99);
-            d.push(99, "y") catch |err| {
-                unknown_gone = err == error.StreamGone;
-            };
             // An id no HTTP/2 stream can have, one whose low 31 bits are
             // the open stream's: it must not reach that stream.
             const wide: u62 = @as(u62, id) + (1 << 31);
@@ -7975,6 +7968,13 @@ test "mutation run 2: detach — a push of exactly the writable credit goes out,
                 if (d.push(wide, "z")) |_| false else |err| err == error.StreamGone;
             d.close(wide);
             count_after_wide_close = d.count();
+            d.push(id, "data: x\n\n") catch return .close; // 9 octets: all of it
+            exact_ok = true;
+            writable_after = d.writable(id);
+            unknown_writable = d.writable(99);
+            d.push(99, "y") catch |err| {
+                unknown_gone = err == error.StreamGone;
+            };
             d.close(id);
             count_after_close = d.count();
             d.flush() catch {};
@@ -10415,6 +10415,8 @@ const LiveProbe = struct {
     held: std.atomic.Value(bool) = .init(false),
     end: std.atomic.Value(u8) = .init(0xff),
     done: std.atomic.Value(bool) = .init(false),
+    attached: bool = false,
+    wide_attached: bool = true,
     err: ?anyerror = null,
 
     fn onGone(ctx: ?*anyopaque) void {
@@ -10439,6 +10441,23 @@ const LiveProbe = struct {
                 d.sleep(p.io) catch {};
             }
             p.saw_gone.store(pw.gone(), .release);
+        } else if (std.mem.eql(u8, req.path, "/wide")) {
+            const live = req.h2_live.?;
+            // An id no HTTP/2 stream can have, one whose low 31 bits are
+            // this stream's: it must neither attach to it nor detach it.
+            const wide = live.id + (1 << 31);
+            var w: held.Watcher = .{ .hook = .{ .ctx = p, .f = onGone } };
+            p.wide_attached = live.attachFn(live.ctx, wide, &w);
+            p.attached = live.attachFn(live.ctx, live.id, &w);
+            defer live.detachFn(live.ctx, live.id);
+            live.detachFn(live.ctx, wide);
+            p.started.store(true, .release);
+            var waited: u32 = 0;
+            while (!w.gone.load(.acquire) and waited < 5000) : (waited += 2) {
+                const d: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(2), .clock = .awake };
+                d.sleep(p.io) catch {};
+            }
+            p.saw_gone.store(w.gone.load(.acquire), .release);
         } else if (std.mem.eql(u8, req.path, "/latewatch")) {
             const d: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(250), .clock = .awake };
             d.sleep(p.io) catch {};
@@ -10514,6 +10533,43 @@ test "PeerWatch over h2 (dispatcher): RST_STREAM on the stream fires the hook" {
     try testing.expectEqual(@as(?anyerror, null), probe.err);
     try testing.expect(probe.saw_gone.load(.acquire));
     try testing.expect(probe.hook_ran.load(.acquire));
+}
+
+test "h2 stream liveness: an id wider than 31 bits neither attaches to nor detaches a stream" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try stageGet(&peer, "/wide");
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendRstStream(&peer.wire, sid, .cancel);
+    const stage1 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage1);
+    peer.wire.clearRetainingCapacity();
+
+    var probe: LiveProbe = .{ .io = io };
+    var rbuf: [4096]u8 = undefined;
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .gate = &probe.started, .bytes = stage1 },
+        .{ .gate = &probe.done, .bytes = "" },
+    }, &rbuf);
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var pd = try PoolDispatcher.init(gpa, io, 2, 4);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = LiveProbe.handler, .context = &probe, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try testing.expect(!probe.wide_attached);
+    try testing.expect(probe.attached);
+    try testing.expect(probe.saw_gone.load(.acquire));
 }
 
 test "PeerWatch / Hold over h2 without a dispatcher: Unsupported" {

@@ -60,6 +60,18 @@ test "alt_svc: absent by default, never on 100 Continue, and a value bind would 
     try testing.expectEqualStrings(alt, rec.responses[1].header("alt-svc").?);
 }
 
+fn switching(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    rw.setStatus(101);
+    try rw.writeAll("");
+}
+
+test "alt_svc: none on a 1xx status a handler sets itself" {
+    var rec = try record(.{ .handler = switching, .server_name = null, .alt_svc = alt }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    defer rec.deinit();
+    try testing.expect(std.mem.startsWith(u8, rec.raw, "HTTP/1.1 101 "));
+    try testing.expect(std.mem.find(u8, rec.raw, "Alt-Svc") == null);
+}
+
 fn bodyReader(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
     _ = try req.reader().discardRemaining();
     try rw.writeAll("ok");
@@ -320,6 +332,35 @@ test "synthetic stream: length bounds the read, a short source and a failing one
         res.deinit();
     }
     try testing.expectEqual(1, abandoned.closes);
+}
+
+test "synthetic stream: a source that writes all it may is cut at the length, and wins over `body`" {
+    var client = testClient(.{});
+    defer client.deinit();
+    var bulk: std.Io.Reader = .fixed("abcdefgh");
+    {
+        var res = try client.synthetic(.{ .stream = .{ .reader = &bulk, .length = 3 } });
+        defer res.deinit();
+        try expectBody(&res, "abc");
+        try testing.expectEqualStrings("defgh", bulk.buffered());
+    }
+    // `body` is ignored, also one longer than the buffer the stream gets.
+    var source: Source = .{ .data = "xyz" };
+    var res = try client.synthetic(.{ .body = &@as([8192]u8, @splat('b')), .stream = source.body(3) });
+    defer res.deinit();
+    try expectBody(&res, "xyz");
+}
+
+test "synthetic decompress: a response with no body gets no decoder" {
+    var client = testClient(.{ .decompress = .gzip(1 << 20) });
+    defer client.deinit();
+    const headers: []const http.Header = &.{.{ .name = "Content-Encoding", .value = "gzip" }};
+    for ([_]u16{ 204, 200 }) |status| {
+        var res = try client.synthetic(.{ .status = status, .headers = headers, .decompress = true });
+        defer res.deinit();
+        try testing.expect(!res.uncompressed);
+        try expectBody(&res, "");
+    }
 }
 
 test "synthetic: a 101 hands no connection over, a socket being what it does not have" {
