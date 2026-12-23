@@ -14,6 +14,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   between field sections. Benchmark `zig build bench-qpack` against ls-qpack.
 - **2026-12-23** — Fix: on a 32-bit target, measuring the Huffman length of a
   string above 143 MiB overflowed; it is counted in 64 bits.
+- **2026-12-23** — Fix: an allocation failure inside an insert left half an
+  instruction for the peer. `instructions` now holds whole instructions and
+  `section` is unchanged after `OutOfMemory`; the encoder stays usable.
 - **2026-12-23** — `nextUnblocked` returns `error{DecoderStreamBacklog,
   OutOfMemory}!?Unblocked` and keeps the section on those two (it was lost).
   `cancelStream` drops the blocked section before it queues the instruction.

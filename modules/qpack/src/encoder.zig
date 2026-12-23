@@ -346,6 +346,9 @@ pub const Encoder = struct {
             .{ .copy = f.name };
         const p = try e.table.prepare(e.gpa, name, .{ .copy = f.value });
         errdefer p.release(e.gpa);
+        // Never half an instruction: a failure below takes back what it wrote.
+        const start = instructions.items.len;
+        errdefer instructions.shrinkRetainingCapacity(start);
         if (run) |r| {
             try wire.appendInt(e.gpa, instructions, 0xc0, 6, r[0]);
         } else if (named) |abs| {
@@ -414,8 +417,11 @@ pub const Encoder = struct {
 
     /// Encode `fields` as one section of `stream_id`: the section is appended
     /// to `section`, the instructions it needs to `instructions`. Both must
-    /// reach the peer, in order, or the connection is broken (also after
-    /// `OutOfMemory`).
+    /// reach the peer, in order, or the connection is broken.
+    ///
+    /// On `OutOfMemory` `section` is as it was, and `instructions` holds whole
+    /// instructions the encoder's table already contains: send them all the
+    /// same. The encoder stays usable.
     pub fn encodeSection(
         e: *Encoder,
         stream_id: u62,
@@ -435,6 +441,7 @@ pub const Encoder = struct {
             try e.streams.ensureUnusedCapacity(e.gpa, 1);
         }
         const start = section.items.len;
+        errdefer section.shrinkRetainingCapacity(start);
         for (fields) |f| try e.encodeField(&ctx, f, section, instructions);
 
         // The prefix goes in front of the representations (4.5.1).

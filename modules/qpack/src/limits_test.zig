@@ -881,6 +881,58 @@ test "fields that are sensitive without being told" {
     try testing.expect(!qpack.isDefaultSensitive(.{ .name = "cookie", .value = "01234567890123456789" }));
     try testing.expect(!qpack.isDefaultSensitive(.{ .name = "set-cookie", .value = "a" }));
 }
+
+test "out of memory anywhere leaves no half instruction, and the same pair goes on" {
+    var long: [60]u8 = @splat('v');
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = std.math.maxInt(usize) });
+        const a = failing.allocator();
+        var e: Encoder = .init(a, .{});
+        defer e.deinit();
+        var d: Decoder = .init(gpa, .{ .max_table_capacity = 300 });
+        defer d.deinit();
+        var section: std.ArrayList(u8) = .empty;
+        defer section.deinit(a);
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(a);
+        try e.setPeerSettings(d.settings(), &ins);
+        try d.feedEncoderStream(ins.items);
+        ins.clearAndFree(a);
+        const fields = [_]qpack.Field{
+            .{ .name = "x-one", .value = &long },
+            .{ .name = "x-two", .value = &long },
+            .{ .name = ":path", .value = &long },
+            .{ .name = "x-one", .value = "short" },
+        };
+        failing.fail_index = failing.alloc_index + k;
+        failing.resize_fail_index = failing.resize_index;
+        var failed = false;
+        e.encodeSection(0, &fields, &section, &ins) catch {
+            failed = true;
+            try testing.expectEqual(@as(usize, 0), section.items.len);
+        };
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        // Whatever was written is whole, and both tables hold the same.
+        try d.feedEncoderStream(ins.items);
+        try testing.expectEqual(e.table.insertCount(), d.insertCount());
+        ins.clearRetainingCapacity();
+        section.clearRetainingCapacity();
+        const later = [_]qpack.Field{ fields[0], fields[3], .{ .name = "x-three", .value = "3" } };
+        try e.encodeSection(4, &later, &section, &ins);
+        try d.feedEncoderStream(ins.items);
+        var list = (try d.decodeSection(4, section.items)).fields;
+        defer list.deinit(gpa);
+        for (later, list.fields) |want, got| {
+            try testing.expectEqualStrings(want.name, got.name);
+            try testing.expectEqualStrings(want.value, got.value);
+        }
+        if (!failed) break;
+    }
+    try testing.expect(k > 5);
+}
+
 test "a backlog or an allocation failure keeps the unblocked section" {
     var failing: std.testing.FailingAllocator = .init(gpa, .{});
     const a = failing.allocator();
