@@ -203,11 +203,10 @@ greater — age exactly `aging_ticks` is still fresh; a boundary test pins this)
 spuriously expired. `forward`/`lookup` treat an expired entry as a miss *without
 removing it* (lazy: forwarding stays correct between ticks); `tick(now)` is the
 reclaimer that physically frees expired dynamic entries. Static entries ignore
-ageing entirely. Because forwarding is already correct pre-reclamation, `tick`
-may make partial or no progress under allocator pressure without affecting
-correctness — it collects victims into a scratch list (a safe-removal buffer, as
-the map iterator is invalidated by in-place removal) and, on scratch-alloc
-failure, reclaims what it gathered and leaves the rest for the next tick.
+ageing entirely. `tick` and `removeMember` allocate
+nothing: the map may not be modified under its iterator, so victims are gathered
+a batch at a time on the stack and the walk starts over while a batch comes back
+full.
 
 ## Capacity / DoS bound
 
@@ -402,8 +401,6 @@ loops. Unknown I-SIDs, full tables and short input come back as errors or refusa
 
 None open.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `addMember` that fails to allocate can leave the I-SID created.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `removeMember` and the pruning it does can be left partial when an allocation fails.
 
 ## Roadmap
 
