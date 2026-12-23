@@ -391,9 +391,12 @@ pub const ParseLocaleOptions = struct {
 ///     (sv `29 januari 24`, though its short date is `2024-01-29`);
 ///   - a weekday name anywhere (ignored) and an era name (`BC` makes the year
 ///     a BC one);
-///   - between them, any ASCII punctuation or space, U+00A0/U+202F/U+2009,
+///   - between and after them, any punctuation or space, U+00A0/U+202F/U+2009,
 ///     bidi marks, and any character of the locale's own pattern literals
-///     (`年`, `de`, `г.`).
+///     (`年`, `de`, `г.`). Before the first number or name no punctuation
+///     (`-31.1.2026`, `– 31.1.2026` are refused, as ICU does): spaces, marks,
+///     the letters of a literal, and punctuation only where a pattern of the
+///     locale begins with it (dz: the tsheg of `སྤྱི་ལོ་`).
 ///
 /// Unlike Babel, a month above 12 is refused, not swapped with the day.
 /// `error.InvalidFormat` when the text does not have that shape,
@@ -411,9 +414,11 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
     var nums_before: [2]usize = undefined; // numbers typed before each
     var n_months: usize = 0;
     var bc = false;
+    var started = false; // a number or a name has been read
     var i: usize = 0;
     while (i < text.len) {
         if (matchName(text[i..], loc)) |m| {
+            started = true;
             if (m.month != null) {
                 if (n_months == months.len) return error.InvalidFormat;
                 months[n_months] = m;
@@ -434,12 +439,15 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
             if (n_nums == nums.len) return error.InvalidFormat;
             nums[n_nums] = .{ .value = v, .digits = @intCast(i - start) };
             n_nums += 1;
+            started = true;
             continue;
         }
         const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return error.InvalidFormat;
         if (i + len > text.len) return error.InvalidFormat;
         const cp = std.unicode.utf8Decode(text[i..][0..len]) catch return error.InvalidFormat;
         if (!isSeparator(cp) and !inLiterals(cp, loc)) return error.InvalidFormat;
+        // `– 31.1.2026` is not a date (a range's "until"), as ICU reads it
+        if (!started and isPunctuation(cp) and !inLeadingLiterals(cp, loc)) return error.InvalidFormat;
         i += len;
     }
 
@@ -961,7 +969,7 @@ pub fn parseDateTimeLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLoc
         if (time_first) {
             // ee `{0} {1}`: `1:45 12/17/26`
             const t = parseTimeLocale(head, loc) catch continue;
-            const date = parseLocale(glueTrimmed(text[k..], loc), loc, opts) catch continue;
+            const date = parseLocale(skipPunctuation(glueTrimmed(text[k..], loc)), loc, opts) catch continue;
             return withTime(date, t);
         }
         const date = parseLocale(head, loc, opts) catch continue;
@@ -1057,7 +1065,7 @@ pub fn isPartialDateTimeLocale(text_in: []const u8, loc: LocaleDates, opts: Pars
             k -= 1;
             if (!splitsAt(text, k)) continue;
             _ = parseTimeLocale(trimSeparatorsEnd(text[0..k]), loc) catch continue;
-            if (isPartialLocale(skipGlue(text[k..], loc), loc, opts)) return true;
+            if (isPartialLocale(skipPunctuation(skipGlue(text[k..], loc)), loc, opts)) return true;
         }
         return false;
     }
@@ -1241,6 +1249,33 @@ fn isSeparator(cp: u21) bool {
     };
 }
 
+/// A separator that is neither a space nor a mark: punctuation, and the ASCII
+/// symbols.
+fn isPunctuation(cp: u21) bool {
+    if (cp < 0x80) {
+        const c: u8 = @intCast(cp);
+        return std.ascii.isPrint(c) and c != ' ' and !std.ascii.isAlphanumeric(c);
+    }
+    return switch (unitext.generalCategory(cp)) {
+        .Pc, .Pd, .Ps, .Pe, .Pi, .Pf, .Po => true,
+        else => false,
+    };
+}
+
+/// `t` without the punctuation and spaces at its start: what stands between the
+/// time and the date in a time-first locale.
+fn skipPunctuation(t: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < t.len) {
+        const len = std.unicode.utf8ByteSequenceLength(t[i]) catch break;
+        if (i + len > t.len) break;
+        const c = std.unicode.utf8Decode(t[i..][0..len]) catch break;
+        if (!(isSpaceOrMark(c) or isPunctuation(c))) break;
+        i += len;
+    }
+    return t[i..];
+}
+
 /// Whether `cp` occurs in the literal text of one of the locale's patterns
 /// (`年` in ja, `г` in ru, `d` `e` of es `de`).
 fn inLiterals(cp: u21, loc: LocaleDates) bool {
@@ -1258,6 +1293,28 @@ fn inLiterals(cp: u21, loc: LocaleDates) bool {
             }
             if (!quoted and c < 0x80 and std.ascii.isAlphabetic(@intCast(c))) continue; // a field
             if (fold(c) == fold(cp)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `cp` stands in the text one of the locale's patterns begins with,
+/// before its first field.
+fn inLeadingLiterals(cp: u21, loc: LocaleDates) bool {
+    for (loc.row.patterns) |pi| {
+        const pat = cldr.patterns[pi];
+        var i: usize = 0;
+        var quoted = false;
+        while (i < pat.len) {
+            const len = std.unicode.utf8ByteSequenceLength(pat[i]) catch return false;
+            const c = std.unicode.utf8Decode(pat[i..][0..len]) catch return false;
+            i += len;
+            if (c == '\'') {
+                quoted = !quoted;
+                continue;
+            }
+            if (!quoted and c < 0x80 and std.ascii.isAlphabetic(@intCast(c))) break; // a field
+            if (c == cp) return true;
         }
     }
     return false;
@@ -1468,6 +1525,74 @@ test "parseLocale: canonical equivalents, Turkic I, punctuation and stand-alone 
     try testing.expectError(error.InvalidFormat, parseLocale("5 Deć 2026", en, .{}));
     // a symbol is not punctuation
     try testing.expectError(error.InvalidFormat, parseLocale("6\u{20AC}Jan 2026", en, .{}));
+}
+
+test "parseLocale: no punctuation before the date, any after it (ICU)" {
+    const de = localeDates("de").?;
+    const cs = localeDates("cs").?;
+    // ICU 76.1 refuses each of these in de and cs (lenient `-31` is a negative day)
+    for ([_][]const u8{
+        "\u{2013} 31.1.2026", "- 31.1.2026", "..31.1.2026",     "-31.1.2026",
+        ". 31.1.2026",        "/31.1.2026",  " - 31.1.2026",    "\u{A0}\u{2013}31.1.2026",
+        "+31.1.2026",         "~31.1.2026",  "!31.1.2026",      "\u{3001}31.1.2026",
+        "\u{2014}Jan 6 2026", "-2026-01-31", ",31. ledna 2026", "\u{F0B}31.1.2026",
+    }) |text| {
+        try testing.expectError(error.InvalidFormat, parseLocale(text, cs, .{}));
+        try testing.expectError(error.InvalidFormat, parseLocale(text, de, .{}));
+        try testing.expectError(error.InvalidFormat, parseDateTimeLocale(text, de, .{}));
+        try testing.expect(!isPartialLocale(text, de, .{}));
+    }
+    try testing.expect(!isPartialLocale("-", de, .{}));
+    try testing.expect(!isPartialLocale("\u{2013} 31.", de, .{}));
+    // spaces and bidi marks before the date, as before
+    for ([_][]const u8{ " \t31.1.2026", "\u{A0}31.1.2026", "\u{200F}31.1.2026", "\u{3000}\u{2009}31.1.2026", "\x0b31.1.2026", "\x0c31.1.2026" }) |text| {
+        try testing.expectEqual(@as(u32, 31), (try parseLocale(text, de, .{})).day);
+    }
+    // after the date punctuation stays, as ICU reads it
+    for ([_][]const u8{ "31.1.2026 \u{2013}", "31.1.2026 -", "31.1.2026..", "31.1.2026-" }) |text| {
+        try testing.expectEqual(@as(u32, 31), (try parseLocale(text, de, .{})).day);
+    }
+    // once a name has been read the date has begun
+    const en = localeDates("en").?;
+    try testing.expectEqual(@as(u32, 6), (try parseLocale("Jan-6-2026", en, .{})).day);
+    try testing.expectEqual(@as(u32, 6), (try parseLocale("Tue\u{2013}Jan 6 2026", en, .{})).day);
+    // time first (ee): what stands between the time and the date is not before the date
+    const ee = localeDates("ee").?;
+    const got = try parseDateTimeLocale("13:45 - 1/31/26", ee, .{});
+    try testing.expectEqual(@as(u32, 31), got.day);
+    try testing.expectEqual(@as(u32, 13), got.hour);
+    try testing.expect(isPartialDateTimeLocale("13:45 - 1/31", ee, .{}));
+    try testing.expectEqual(@as(u32, 31), (try parseDateTimeLocale("13:45 - \u{200F}- 1/31/26", ee, .{})).day);
+    // a quote of a pattern is no text of it (`'die' d MMM y G`)
+    var quoted: usize = 0;
+    for (0..localeCount()) |li| {
+        const loc = localeDates(localeNameAt(li)).?;
+        try testing.expectError(error.InvalidFormat, parseLocale("'2026-01-31", loc, .{}));
+        for (loc.row.patterns) |pi| quoted += @intFromBool(std.mem.startsWith(u8, cldr.patterns[pi], "'"));
+    }
+    try testing.expect(quoted > 0);
+}
+
+test "the only punctuation a pattern begins with is the tsheg" {
+    // parseLocale refuses other punctuation before the date; a regenerated
+    // table that begins a pattern with some shows up here
+    for (cldr.patterns) |pat| {
+        var i: usize = 0;
+        var quoted = false;
+        while (i < pat.len) {
+            const len = try std.unicode.utf8ByteSequenceLength(pat[i]);
+            const c = try std.unicode.utf8Decode(pat[i..][0..len]);
+            i += len;
+            if (c == '\'') {
+                quoted = !quoted;
+                continue;
+            }
+            if (!quoted and c < 0x80 and std.ascii.isAlphabetic(@intCast(c))) break; // a field
+            if (isPunctuation(c)) try testing.expectEqual(@as(u21, 0x0F0B), c);
+        }
+    }
+    const dz = localeDates("dz").?;
+    try testing.expectError(error.InvalidFormat, parseLocale("- 2026-01-31", dz, .{}));
 }
 
 test "formatLocale and parseLocale: differential against Babel format_date / parse_date" {

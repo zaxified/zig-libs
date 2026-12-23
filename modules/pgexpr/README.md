@@ -51,6 +51,10 @@ const b = (try pgexpr.columnBounds(gpa, pgexpr.checkCondition("CHECK (((price > 
 // b.min: "0", .numeric, exclusive; b.max: "9999.99", .numeric, inclusive (texts are gpa's)
 ```
 
+A `timestamptz` bound is in UTC (`2020-01-01 10:30:00+00`). `columnBoundsIn` takes the session's zone too: the bound
+is printed in it, and a constant written without an offset (`'2020-01-01'::date`) is read in it; without a zone such a
+condition gives no bounds.
+
 `holds` reads a condition as `CHECK` does (NULL passes), `isTrue` as `WHERE` does (NULL does
 not). Errors while computing are the server's (`DivisionByZero`, `OutOfRange`, `InvalidText`,
 `InvalidPattern`) or `Unsupported`: a value the module has no form for (`NaN`, `infinity`, a

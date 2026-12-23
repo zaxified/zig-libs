@@ -28,6 +28,7 @@ const ast = @import("ast.zig");
 const parse = @import("parse.zig");
 const eval = @import("eval.zig");
 const tz = @import("tz");
+const datetime = @import("datetime.zig");
 
 pub const meta = .{
     .doc = "A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, regular expressions and SIMILAR TO, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server",
@@ -128,7 +129,9 @@ pub fn compileWith(gpa: Allocator, text: []const u8, columns: []const Column, op
 /// One end of the range a `CHECK` allows a column.
 pub const Bound = struct {
     /// The constant as the server prints a value of `type`, without quotes
-    /// or casts: `0`, `9.99`, `2000-01-01`.
+    /// or casts: `0`, `9.99`, `2000-01-01`, `2020-01-01 11:30:00+01`. A
+    /// `timestamptz` is written in the zone given to `columnBoundsIn`, else in
+    /// UTC (`+00`).
     text: []const u8,
     /// The type the comparison is made in (`numeric` for `qty > 0.5` over
     /// an integer column).
@@ -146,7 +149,22 @@ pub const Bounds = struct {
 /// `BETWEEN`) joined by `AND`; the tightest one wins at each end. Null for
 /// any other condition, one about another column too, and one `compile`
 /// refuses. The texts of the bounds are `gpa`'s: the caller frees them.
+///
+/// Without the session's zone: a `timestamptz` bound is in UTC, and a
+/// constant that only that zone can read (written without an offset, a date,
+/// a `timestamp`) gives null. `columnBoundsIn` takes the zone. Null too for a
+/// column of another type compared as a `timestamptz` (a `date` or `timestamp`
+/// column beside such a constant): what the column may hold then depends on the
+/// zone of whoever writes it. `infinity` is not read, so it gives null.
 pub fn columnBounds(gpa: Allocator, condition: []const u8, columns: []const Column, column: []const u8) Allocator.Error!?Bounds {
+    return columnBoundsIn(gpa, condition, columns, column, null);
+}
+
+/// `columnBounds` for a session whose `TimeZone` is `time_zone` (as
+/// `Row.time_zone`): constants without an offset are read in it and a
+/// `timestamptz` bound is printed in it, as the server prints one. Null as
+/// `time_zone` is `columnBounds`.
+pub fn columnBoundsIn(gpa: Allocator, condition: []const u8, columns: []const Column, column: []const u8, time_zone: ?*const datetime.Zone) Allocator.Error!?Bounds {
     const idx: u32 = for (columns, 0..) |c, i| {
         if (std.mem.eql(u8, c.name, column)) break @intCast(i);
     } else return null;
@@ -155,7 +173,8 @@ pub fn columnBounds(gpa: Allocator, condition: []const u8, columns: []const Colu
     const a = scratch.allocator();
     const e = compile(a, condition, columns, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     var b: Bounds = .{};
-    if (!try bounds(a, e.root, idx, e.slots, &b)) return null;
+    const q: Query = .{ .column = idx, .type = columns[idx].type, .slots = e.slots, .zone = time_zone };
+    if (!try bounds(a, e.root, q, &b)) return null;
     if (b.min == null and b.max == null) return null;
     const min_text = if (b.min) |m| try gpa.dupe(u8, m.text) else null;
     errdefer if (min_text) |t| gpa.free(t);
@@ -164,19 +183,30 @@ pub fn columnBounds(gpa: Allocator, condition: []const u8, columns: []const Colu
     return b;
 }
 
-/// Adds what `n` says of column `idx` to `b`; false when it says anything else.
-fn bounds(a: Allocator, n: *const ast.Node, idx: u32, slots: u32, b: *Bounds) Allocator.Error!bool {
+/// What `bounds` reads: the column asked about and the compiled condition's
+/// slot count, and the session's zone if the caller has it.
+const Query = struct { column: u32, type: Type, slots: u32, zone: ?*const datetime.Zone };
+
+/// Adds what `n` says of the column to `b`; false when it says anything else.
+fn bounds(a: Allocator, n: *const ast.Node, q: Query, b: *Bounds) Allocator.Error!bool {
     switch (n.op) {
-        .@"and" => |ab| return try bounds(a, ab[0], idx, slots, b) and try bounds(a, ab[1], idx, slots, b),
+        .@"and" => |ab| return try bounds(a, ab[0], q, b) and try bounds(a, ab[1], q, b),
         .cmp => |x| {
             // the column on the left: `0 < qty` is `qty > 0`
-            const left = isColumn(x.a, idx);
-            if (!left and !isColumn(x.b, idx)) return false;
+            const left = isColumn(x.a, q.column);
+            if (!left and !isColumn(x.b, q.column)) return false;
             const other = if (left) x.b else x.a;
             if (other.vars) return false;
-            const v = eval.run(a, other, slots, .{ .values = &.{} }, .simple) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            const v = eval.run(a, other, q.slots, .{ .values = &.{}, .time_zone = q.zone }, .simple) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
             if (v == .null) return false;
-            const text = (eval.print(a, v, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
+            const text = if (v == .timestamptz) text: {
+                // a `date` or `timestamp` column compared as an instant
+                if (q.type != .timestamptz) return false;
+                // a date far outside the range is converted to a mark beyond it
+                _ = datetime.inRange(v.timestamptz) catch return false;
+                if (q.zone == null) break :text try datetime.printTimestamp(a, v.timestamptz, 0);
+                break :text (eval.print(a, v, q.zone) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
+            } else (eval.print(a, v, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
             const bound: Bound = .{ .text = text, .type = other.type, .inclusive = x.op != .lt and x.op != .gt };
             const op: ast.Cmp = if (left) x.op else switch (x.op) {
                 .lt => .gt,
@@ -418,6 +448,73 @@ test "the range a CHECK allows a column" {
             gpa.free(b.max.?.text);
         }
     }.run, .{&bcols});
+}
+
+test "the range a CHECK allows a timestamptz column" {
+    const zcols = [_]Column{
+        .{ .name = "d", .type = .timestamptz },
+        .{ .name = "w", .type = .timestamp },
+        .{ .name = "day", .type = .date },
+    };
+    const prague = tz.find("Europe/Prague").?;
+    const End = struct { []const u8, bool };
+    const Want = struct { min: ?End = null, max: ?End = null };
+    // `utc` is the answer without a zone, `local` with Europe/Prague
+    const cases = [_]struct { c: []const u8, utc: ?Want, local: ?Want }{
+        // the server's form of a constant, TimeZone UTC
+        .{ .c = "(d > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = .{ .min = .{ "2020-01-01 10:30:00+00", false } }, .local = .{ .min = .{ "2020-01-01 11:30:00+01", false } } },
+        .{ .c = "(d >= '2020-07-01 10:30:00+05:30'::timestamp with time zone)", .utc = .{ .min = .{ "2020-07-01 05:00:00+00", true } }, .local = .{ .min = .{ "2020-07-01 07:00:00+02", true } } },
+        .{ .c = "(d < '2020-01-01 00:00:00-08'::timestamp with time zone)", .utc = .{ .max = .{ "2020-01-01 08:00:00+00", false } }, .local = .{ .max = .{ "2020-01-01 09:00:00+01", false } } },
+        .{ .c = "(d <= '2020-01-01 10:30:00.000001+00'::timestamp with time zone)", .utc = .{ .max = .{ "2020-01-01 10:30:00.000001+00", true } }, .local = .{ .max = .{ "2020-01-01 11:30:00.000001+01", true } } },
+        .{ .c = "((d >= '2020-01-01 00:00:00.5+00'::timestamp with time zone) AND (d <= '2021-01-01 00:00:00+00'::timestamp with time zone))", .utc = .{ .min = .{ "2020-01-01 00:00:00.5+00", true }, .max = .{ "2021-01-01 00:00:00+00", true } }, .local = .{ .min = .{ "2020-01-01 01:00:00.5+01", true }, .max = .{ "2021-01-01 01:00:00+01", true } } },
+        .{ .c = "d BETWEEN '2020-01-01 00:00:00+00' AND '2021-01-01 00:00:00+00'", .utc = .{ .min = .{ "2020-01-01 00:00:00+00", true }, .max = .{ "2021-01-01 00:00:00+00", true } }, .local = .{ .min = .{ "2020-01-01 01:00:00+01", true }, .max = .{ "2021-01-01 01:00:00+01", true } } },
+        // the tighter of two ends, written with different offsets
+        .{ .c = "((d > '2020-01-01 12:00:00+02'::timestamptz) AND (d >= '2020-01-01 10:00:00+00'::timestamptz))", .utc = .{ .min = .{ "2020-01-01 10:00:00+00", false } }, .local = .{ .min = .{ "2020-01-01 11:00:00+01", false } } },
+        // BC
+        .{ .c = "(d > '0044-03-15 12:00:00+00 BC'::timestamp with time zone)", .utc = .{ .min = .{ "0044-03-15 12:00:00+00 BC", false } }, .local = .{ .min = .{ "0044-03-15 13:00:00+01 BC", false } } },
+        .{ .c = "((d > '0044-03-15 12:00:00+00 BC'::timestamptz) AND (d > '0001-01-01 00:00:00+00'::timestamptz))", .utc = .{ .min = .{ "0001-01-01 00:00:00+00", false } }, .local = .{ .min = .{ "0001-01-01 01:00:00+01", false } } },
+        // without an offset the constant is the session's to read, never UTC
+        .{ .c = "(d > '2020-01-01 10:30:00'::timestamp with time zone)", .utc = null, .local = .{ .min = .{ "2020-01-01 10:30:00+01", false } } },
+        .{ .c = "(d > '2020-01-01'::date)", .utc = null, .local = .{ .min = .{ "2020-01-01 00:00:00+01", false } } },
+        .{ .c = "(d > '2020-01-01 10:30:00'::timestamp without time zone)", .utc = null, .local = .{ .min = .{ "2020-01-01 10:30:00+01", false } } },
+        .{ .c = "((d > '2020-01-01 10:00:00+00'::timestamptz) AND (d < '2021-01-01'::timestamptz))", .utc = null, .local = .{ .min = .{ "2020-01-01 11:00:00+01", false }, .max = .{ "2021-01-01 00:00:00+01", false } } },
+        // not a timestamptz column: its range would depend on the writer's zone
+        .{ .c = "(w > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = null, .local = null },
+        .{ .c = "(day > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = null, .local = null },
+        .{ .c = "((w)::timestamp with time zone > '2020-01-01 10:30:00+00'::timestamp with time zone)", .utc = null, .local = null },
+        // values the module does not read
+        .{ .c = "(d > '-infinity'::timestamp with time zone)", .utc = null, .local = null },
+        .{ .c = "(d < 'infinity'::timestamp with time zone)", .utc = null, .local = null },
+        .{ .c = "(d < '294276-12-31'::date)", .utc = null, .local = .{ .max = .{ "294276-12-31 00:00:00+01", false } } },
+        .{ .c = "(d < '294278-01-01'::date)", .utc = null, .local = null },
+        .{ .c = "(d < now())", .utc = null, .local = null },
+    };
+    for (cases) |c| {
+        const column = c.c[std.mem.findAny(u8, c.c, "dw").?..][0..if (std.mem.indexOf(u8, c.c, "day ") != null) 3 else 1];
+        for ([_]?*const datetime.Zone{ null, prague }, [_]?Want{ c.utc, c.local }) |zone, want| {
+            errdefer std.debug.print("{s} with a zone: {}\n", .{ c.c, zone != null });
+            const got = try columnBoundsIn(testing.allocator, c.c, &zcols, column, zone) orelse {
+                try testing.expect(want == null);
+                continue;
+            };
+            defer for ([_]?Bound{ got.min, got.max }) |b| if (b) |x| testing.allocator.free(x.text);
+            const w = want orelse return error.TestUnexpectedResult;
+            for ([_]?Bound{ got.min, got.max }, [_]?End{ w.min, w.max }) |g, x| {
+                const end = x orelse {
+                    try testing.expect(g == null);
+                    continue;
+                };
+                const b = g orelse return error.TestUnexpectedResult;
+                try testing.expectEqualStrings(end[0], b.text);
+                try testing.expectEqual(Type.timestamptz, b.type);
+                try testing.expectEqual(end[1], b.inclusive);
+            }
+        }
+    }
+    // the two-argument form is the one without a zone
+    const b = (try columnBounds(testing.allocator, "(d > '2020-01-01 10:30:00+00'::timestamp with time zone)", &zcols, "d")).?;
+    defer testing.allocator.free(b.min.?.text);
+    try testing.expectEqualStrings("2020-01-01 10:30:00+00", b.min.?.text);
 }
 
 test "rules over timestamps, with the caller's clock and time zone" {
