@@ -120,8 +120,8 @@ test "range set against a bit set" {
         defer s.deinit(testing.allocator);
         var naive: [64]bool = @splat(false);
         for (0..60) |_| {
-            const a = r.uintLessThan(u64, 64);
-            const b = @min(64, a + r.uintLessThan(u64, 12));
+            const a: usize = r.uintLessThan(usize, 64);
+            const b: usize = @min(64, a + r.uintLessThan(usize, 12));
             const adding = r.boolean();
             if (adding) {
                 var touches = false;
@@ -138,7 +138,7 @@ test "range set against a bit set" {
                 try testing.expect(x.start < x.end);
                 try testing.expect(n == 0 or x.start > below);
                 below = x.end;
-                for (x.start..x.end) |i| got[i] = true;
+                for (@as(usize, @intCast(x.start))..@intCast(x.end)) |i| got[i] = true;
             }
             try testing.expectEqualSlices(bool, &naive, &got);
         }

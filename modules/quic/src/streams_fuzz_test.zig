@@ -54,7 +54,7 @@ fn octet(id: u64, offset: u64) u8 {
 }
 
 fn fill(id: u64, offset: u64, out: []u8) void {
-    for (out, offset..) |*b, at| b.* = octet(id, at);
+    for (out, 0..) |*b, i| b.* = octet(id, offset + i);
 }
 
 // ── quic-streams-frames ─────────────────────────────────────────────────────
@@ -122,7 +122,7 @@ const Model = struct {
         while (m.next[t] <= n) : (m.next[t] += 1) {}
     }
 
-    fn materialize(m: *Model, t: usize, n: u64) *M {
+    fn materialize(m: *Model, t: usize, n: usize) *M {
         const x = &m.s[t][n];
         if (!x.state) {
             x.state = true;
@@ -132,7 +132,7 @@ const Model = struct {
         return x;
     }
 
-    fn settle(m: *Model, t: usize, n: u64) void {
+    fn settle(m: *Model, t: usize, n: usize) void {
         const x = &m.s[t][n];
         if (!x.state or x.gone or !x.recv_done or !x.send_done) return;
         if (!isLocal(t) and n >= m.accept[t]) return;
@@ -174,16 +174,16 @@ const Model = struct {
     fn onStream(m: *Model, id: u64, off: u64, len: u64, fin: bool) ?TransportError {
         if (m.address(id, false)) |e| return e;
         const t: usize = @intCast(id & 3);
-        if (m.s[t][id >> 2].gone) {
+        if (m.s[t][@intCast(id >> 2)].gone) {
             Fr.mark(.closed_stream);
             return null;
         }
-        const x = m.materialize(t, id >> 2);
+        const x = m.materialize(t, @intCast(id >> 2));
         const end = off + len;
         const empty = len == 0 and !fin;
         if (m.content(x, end, fin, empty)) |e| return e;
         if (empty) {
-            m.settle(t, id >> 2);
+            m.settle(t, @intCast(id >> 2));
             return null;
         }
         m.conn_high += end -| x.high;
@@ -193,18 +193,18 @@ const Model = struct {
             if (fin) x.final = end;
             if (x.stopped and x.final != null) x.recv_done = true;
         } else {
-            @memset(x.have[off..end], true);
+            @memset(x.have[@intCast(off)..@intCast(end)], true);
             if (fin) x.final = end;
         }
-        m.settle(t, id >> 2);
+        m.settle(t, @intCast(id >> 2));
         return null;
     }
 
     fn onReset(m: *Model, id: u64, final: u64) ?TransportError {
         if (m.address(id, false)) |e| return e;
         const t: usize = @intCast(id & 3);
-        if (m.s[t][id >> 2].gone) return null;
-        const x = m.materialize(t, id >> 2);
+        if (m.s[t][@intCast(id >> 2)].gone) return null;
+        const x = m.materialize(t, @intCast(id >> 2));
         if (m.content(x, final, true, false)) |e| return e;
         if (x.recv_done or x.peer_reset) return null;
         if (x.final != null and x.final.? == x.read) return null;
@@ -214,7 +214,7 @@ const Model = struct {
         x.final = final;
         x.read = final;
         if (x.stopped) x.recv_done = true else x.peer_reset = true;
-        m.settle(t, id >> 2);
+        m.settle(t, @intCast(id >> 2));
         return null;
     }
 
@@ -222,10 +222,10 @@ const Model = struct {
     fn onOther(m: *Model, id: u64, sending: bool, stop: bool) ?TransportError {
         if (m.address(id, sending)) |e| return e;
         const t: usize = @intCast(id & 3);
-        if (m.s[t][id >> 2].gone) return null;
-        const x = m.materialize(t, id >> 2);
+        if (m.s[t][@intCast(id >> 2)].gone) return null;
+        const x = m.materialize(t, @intCast(id >> 2));
         if (stop and !x.send_done) x.send_done = true;
-        m.settle(t, id >> 2);
+        m.settle(t, @intCast(id >> 2));
         return null;
     }
 };
@@ -247,7 +247,7 @@ fn flush(s: *Streams, m: *Model) !void {
             },
             .max_stream_data => |x| {
                 const id = @backingInt(x.id);
-                const st = &m.s[@intCast(id & 3)][id >> 2];
+                const st = &m.s[@intCast(id & 3)][@intCast(id >> 2)];
                 if (x.max <= st.limit) return error.LimitNotRaised;
                 st.limit = x.max;
                 Fr.mark(.max_stream_data);
@@ -275,10 +275,10 @@ fn drain(s: *Streams, m: *Model) !void {
         switch (e) {
             .stream_reset => |r| {
                 const id = @backingInt(r.id);
-                const x = &m.s[@intCast(id & 3)][id >> 2];
+                const x = &m.s[@intCast(id & 3)][@intCast(id >> 2)];
                 if (!x.peer_reset or x.recv_done) return error.UnexpectedReset;
                 x.recv_done = true;
-                m.settle(@intCast(id & 3), id >> 2);
+                m.settle(@intCast(id & 3), @intCast(id >> 2));
             },
             else => {},
         }
@@ -304,7 +304,9 @@ fn compareTable(s: *const Streams, m: *const Model) !void {
 /// Mostly an id a frame may name, so that a run goes on; now and then any.
 fn anyId(src: anytype, m: *const Model) u62 {
     if (src.index(16) != 0) {
-        const t = src.index(4);
+        var t = src.index(4);
+        // None of ours opened yet: one of the peer's instead, or most runs would end at once.
+        if (Model.isLocal(t) and m.next[t] == 0) t ^= 1;
         const below: u64 = if (Model.isLocal(t)) m.next[t] else m.max[t];
         if (below != 0) return @intCast(src.index(@intCast(@min(below, numbers))) * 4 + t);
     }
@@ -333,8 +335,8 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     const steps = 4 + src.index(80);
     for (0..steps) |_| {
         const id = anyId(src, &m);
-        const t: usize = id & 3;
-        const n: usize = id >> 2;
+        const t: usize = @intCast(id & 3);
+        const n: usize = @intCast(id >> 2);
         const x = &m.s[t][n];
         const live = x.state and !x.gone;
         var want: ?TransportError = null;
@@ -378,10 +380,10 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
                     while (true) {
                         const r = try s.peek(@fromBackingInt(id));
                         var ready = x.read;
-                        while (ready < offsets and x.have[ready]) ready += 1;
+                        while (ready < offsets and x.have[@intCast(ready)]) ready += 1;
                         if (r.bytes.len > ready - x.read or (r.bytes.len == 0) != (ready == x.read)) return error.WrongLength;
                         if (r.fin != (x.final != null and x.read + r.bytes.len == x.final.?)) return error.WrongFin;
-                        for (r.bytes, x.read..) |b, at| if (b != octet(id, at)) return error.WrongData;
+                        for (r.bytes, 0..) |b, i| if (b != octet(id, x.read + i)) return error.WrongData;
                         const take = @min(budget, r.bytes.len);
                         s.consume(@fromBackingInt(id), take);
                         x.read += take;
@@ -404,9 +406,9 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
                 const accepted = try s.acceptStream(dir);
                 if (before < m.next[theirs]) {
                     if (accepted == null or @backingInt(accepted.?) != before * 4 + theirs) return error.WrongAccept;
-                    _ = m.materialize(theirs, before);
+                    _ = m.materialize(theirs, @intCast(before));
                     m.accept[theirs] = before + 1;
-                    m.settle(theirs, before);
+                    m.settle(theirs, @intCast(before));
                 } else if (accepted != null) return error.AcceptedNothing;
             },
             10 => {
@@ -445,7 +447,7 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
                 if (m.next[local] < 3) {
                     const opened = try s.openStream(dir);
                     if (@backingInt(opened) != m.next[local] * 4 + local) return error.WrongOpen;
-                    _ = m.materialize(local, m.next[local]);
+                    _ = m.materialize(local, @intCast(m.next[local]));
                     m.next[local] += 1;
                 } else try testing.expectError(error.StreamLimit, s.openStream(dir));
             },
@@ -527,18 +529,18 @@ fn pairOctet(id: u64, offset: u64) u8 {
 }
 
 fn pairFill(id: u64, offset: u64, out: []u8) void {
-    for (out, offset..) |*b, at| b.* = pairOctet(id, at);
+    for (out, 0..) |*b, i| b.* = pairOctet(id, offset + i);
 }
 
 fn readSome(p: *Pair, side: u1, id: u64, budget: usize) !void {
     const e = &p.ends[side];
-    const h = &p.flows[1 - side][id];
+    const h = &p.flows[1 - side][@intCast(id)];
     var left = budget;
     while (true) {
         const r = e.s.peek(@fromBackingInt(@intCast(id))) catch |err| switch (err) {
             error.Reset, error.UnknownStream => return,
         };
-        for (r.bytes, h.read..) |b, at| if (b != pairOctet(id, at)) return error.WrongData;
+        for (r.bytes, 0..) |b, i| if (b != pairOctet(id, h.read + i)) return error.WrongData;
         const take = @min(left, r.bytes.len);
         if (r.fin and take == r.bytes.len) {
             if (h.saw_end) return;
@@ -554,7 +556,7 @@ fn readSome(p: *Pair, side: u1, id: u64, budget: usize) !void {
 
 fn writeSome(comptime S: type, src: *S, p: *Pair, side: u1, id: u64) !void {
     const e = &p.ends[side];
-    const h = &p.flows[side][id];
+    const h = &p.flows[side][@intCast(id)];
     if (h.finished or h.cut) return;
     var buf: [700]u8 = undefined;
     const n = 1 + src.index(buf.len);
@@ -572,11 +574,11 @@ var lend_table: [max_ids * 4][251 + 700]u8 = undefined;
 
 fn lendSome(comptime S: type, src: *S, p: *Pair, side: u1, id: u64) !void {
     const e = &p.ends[side];
-    const h = &p.flows[side][id];
+    const h = &p.flows[side][@intCast(id)];
     if (h.finished or h.cut) return;
     const start: usize = @intCast(h.written % 251);
     const n = 1 + src.index(700);
-    const took = e.s.writeBorrowed(@fromBackingInt(@intCast(id)), lend_table[id][start..][0..n], .{ .ctx = e, .func = End.release }) catch |err| switch (err) {
+    const took = e.s.writeBorrowed(@fromBackingInt(@intCast(id)), lend_table[@intCast(id)][start..][0..n], .{ .ctx = e, .func = End.release }) catch |err| switch (err) {
         error.Stopped, error.Finished, error.UnknownStream => return,
         error.OutOfMemory => return err,
     };
@@ -587,7 +589,7 @@ fn lendSome(comptime S: type, src: *S, p: *Pair, side: u1, id: u64) !void {
 }
 
 fn finishStream(p: *Pair, side: u1, id: u64) !void {
-    const h = &p.flows[side][id];
+    const h = &p.flows[side][@intCast(id)];
     if (h.finished or h.cut) return;
     p.ends[side].s.finish(@fromBackingInt(@intCast(id))) catch |err| switch (err) {
         error.Stopped, error.Finished, error.UnknownStream => return,
@@ -603,12 +605,12 @@ fn pairEvents(p: *Pair, side: u1) !void {
         switch (ev) {
             .stream_opened => |dir| while (try e.s.acceptStream(dir)) |_| {},
             .stream_reset => |r| {
-                if (!p.flows[1 - side][@backingInt(r.id)].cut) return error.ResetNobodyAsked;
+                if (!p.flows[1 - side][@intCast(@backingInt(r.id))].cut) return error.ResetNobodyAsked;
             },
             .stop_sending => |r| {
-                p.flows[side][@backingInt(r.id)].cut = true;
+                p.flows[side][@intCast(@backingInt(r.id))].cut = true;
             },
-            .stream_done => |id| if (!p.flows[side][@backingInt(id)].finished) return error.DoneNotFinished,
+            .stream_done => |id| if (!p.flows[side][@intCast(@backingInt(id))].finished) return error.DoneNotFinished,
             .streams_available => Pa.mark(.streams_limit),
             .readable, .writable => {},
         }
@@ -725,11 +727,11 @@ pub fn fuzzPair(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
                     const has_recv = id & 2 == 0 or id & 1 != side;
                     if (src.value(bool) and has_send) {
                         e.s.reset(@fromBackingInt(@intCast(id)), 1);
-                        p.flows[side][id].cut = true;
+                        p.flows[side][@intCast(id)].cut = true;
                         Pa.mark(.reset);
                     } else if (has_recv) {
                         e.s.stopSending(@fromBackingInt(@intCast(id)), 2);
-                        p.flows[1 - side][id].cut = true;
+                        p.flows[1 - side][@intCast(id)].cut = true;
                         Pa.mark(.stopped);
                     }
                 }

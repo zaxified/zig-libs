@@ -783,7 +783,7 @@ test "transport parameters in and out" {
     try out.write(&s, 100);
     var lens: [2]usize = @splat(0);
     for (out.frames[0..out.n]) |f| if (f == .stream) {
-        lens[@backingInt(f.stream.id) >> 1] = f.stream.data.len;
+        lens[@intCast(@backingInt(f.stream.id) >> 1)] = f.stream.data.len;
     };
     try testing.expectEqualSlices(usize, &.{ 3, 5 }, &lens);
     // And for a stream the peer opens it is "local".
