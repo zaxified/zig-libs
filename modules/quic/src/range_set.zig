@@ -475,6 +475,28 @@ fn blockSetSparse(seed: u64) !void {
     }
 }
 
+test "block set: a split joins its lower half to a sparse block in front" {
+    const gpa = testing.allocator;
+    var s: BlockSet = .empty;
+    defer s.deinit(gpa);
+    // Two full blocks, then the first drained to 14 ranges.
+    for (0..128) |i| {
+        const at = s.locate(10 * i);
+        try s.reserve(gpa, at);
+        s.add(gpa, at, 10 * i, 10 * i + 1);
+    }
+    for (0..50) |_| s.popFront(gpa);
+    try testing.expectEqual(@as(usize, 2), s.list().len);
+    // One more in the second: 32 go to each half, and the lower one belongs with the first.
+    const at = s.locate(645);
+    try s.reserve(gpa, at);
+    s.add(gpa, at, 645, 646);
+    const blocks = s.list();
+    try testing.expectEqual(@as(usize, 2), blocks.len);
+    try testing.expectEqual(@as(u32, 14 + 33), blocks[0].len);
+    try testing.expectEqual(@as(u32, 32), blocks[1].len);
+}
+
 test "block set: blocks left sparse by merges and drops are joined" {
     for (0..8) |seed| try blockSetSparse(seed);
 }
