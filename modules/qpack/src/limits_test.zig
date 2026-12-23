@@ -1089,3 +1089,16 @@ test "cancellation drops the blocked section even when it cannot be queued" {
     try testing.expectError(error.DecoderStreamBacklog, d.cancelStream(1));
     try testing.expectEqual(@as(usize, 0), d.blockedCount());
 }
+
+test "a short instruction under a big capacity allocates for itself only" {
+    var meter: Meter = .{ .child = gpa };
+    var d: Decoder = .init(meter.allocator(), .{ .max_table_capacity = 1 << 20 });
+    defer d.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    try wire.appendInt(gpa, &ins, 0x20, 5, 1 << 20);
+    try d.feedEncoderStream(ins.items);
+    const before = meter.total;
+    try d.feedEncoderStream(&.{ 0x41, 'n', 0x01, 'v' });
+    try testing.expect(meter.total - before < 1024);
+}
