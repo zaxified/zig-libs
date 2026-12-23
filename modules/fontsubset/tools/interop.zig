@@ -269,6 +269,15 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             defer gpa.free(packed_font);
             try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.{t}", .{ base, flavor }), .data = packed_font });
         };
+        // and with the transform of `hmtx`, which is asked for
+        if (c.cmap) {
+            var packed_opts = opts;
+            packed_opts.flavor = .woff2;
+            packed_opts.woff2_hmtx = true;
+            const packed_font = try fontsubset.subset(gpa, &font, &set, packed_opts);
+            defer gpa.free(packed_font);
+            try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.hmtx.woff2", .{base}), .data = packed_font });
+        }
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.json", .{base}), .data = job });
         std.debug.print("{s}: {d} glyphs asked, {d} in the subset, {d} of {d} bytes\n", .{ c.name, set.glyphs().len, sub.glyph_count, out.len, bytes.len });
         try argv.append(arena, try arena.print("{s}.json", .{base}));

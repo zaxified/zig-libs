@@ -279,6 +279,12 @@ pub const Options = struct {
     /// may differ is documented in SPEC "Parallel traversal": the order of
     /// sibling directories at the sinks, and which link of a multiply linked
     /// file is the one counted. Every callback still runs one at a time.
+    /// At most 1024 workers are started, whatever the number says.
+    ///
+    /// The sequential walk (`1`) holds one descriptor per level of the tree.
+    /// A directory deeper than the process's descriptor limit allows cannot be
+    /// opened: it is counted in `Report.errors` (and passed to `on_error`) and
+    /// its content is missing from the totals. `du` reopens instead.
     threads: u32 = 1,
 };
 
@@ -564,13 +570,13 @@ pub fn openedAsExpected(backend: stat.Backend, handle: i32, expected: stat.Id) b
 
 pub fn classify(report: *Report, s: stat.FileStat) void {
     if (s.isDir()) {
-        report.directories += 1;
+        report.directories +|= 1;
     } else if (s.isSymLink()) {
-        report.symlinks += 1;
+        report.symlinks +|= 1;
     } else if (s.isRegular()) {
-        report.regular_files += 1;
+        report.regular_files +|= 1;
     } else {
-        report.other += 1;
+        report.other +|= 1;
     }
 }
 
@@ -1808,4 +1814,18 @@ test "on_file: once a call has failed the sink is never called again (SPEC: call
         }));
         try testing.expectEqual(@as(usize, 3), c.calls);
     }
+}
+
+test "classify saturates a counter a caller built at its end" {
+    const top = std.math.maxInt(u64);
+    var report: Report = .{ .directories = top, .regular_files = top, .symlinks = top, .other = top };
+    for ([_]u32{ linux.S.IFDIR, linux.S.IFLNK, linux.S.IFREG, linux.S.IFIFO }) |mode| {
+        var st = std.mem.zeroes(stat.FileStat);
+        st.mode = @intCast(mode);
+        classify(&report, st);
+    }
+    try testing.expectEqual(@as(u64, top), report.directories);
+    try testing.expectEqual(@as(u64, top), report.symlinks);
+    try testing.expectEqual(@as(u64, top), report.regular_files);
+    try testing.expectEqual(@as(u64, top), report.other);
 }

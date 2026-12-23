@@ -24,7 +24,9 @@ pub const Insn = programs.Insn;
 /// Returns the loaded program's fd (caller closes it, e.g. via
 /// `std.os.linux.close`).
 pub fn load(prog: Program, license: []const u8) !linux.fd_t {
-    return BPF.prog_load(prog.prog_type, prog.insns, null, license, 0, 0);
+    var buf: [128]u8 = undefined;
+    if (prog.insns.len > std.math.maxInt(u32)) return error.InvalidProgram;
+    return BPF.prog_load(prog.prog_type, prog.insns, null, try licenseZ(license, &buf), 0, 0);
 }
 
 /// Same as `load`, but captures the verifier's human-readable log into
@@ -33,8 +35,22 @@ pub fn load(prog: Program, license: []const u8) !linux.fd_t {
 /// `BPF_PROG_LOAD`'s verifier log is the primary offline-adjacent debugging
 /// tool short of a full golden-vector cross-check (see `../SPEC.md`).
 pub fn loadWithLog(prog: Program, license: []const u8, log_buf: []u8, flags: u32) !linux.fd_t {
-    var log: BPF.Log = .{ .level = 1, .buf = log_buf };
-    return BPF.prog_load(prog.prog_type, prog.insns, &log, license, 0, flags);
+    var buf: [128]u8 = undefined;
+    if (prog.insns.len > std.math.maxInt(u32)) return error.InvalidProgram;
+    var log: BPF.Log = .{ .level = 1, .buf = log_buf[0..@min(log_buf.len, std.math.maxInt(u32))] };
+    return BPF.prog_load(prog.prog_type, prog.insns, &log, try licenseZ(license, &buf), 0, flags);
+}
+
+/// The kernel reads the licence as a C string of at most 127 bytes: `license`
+/// is copied into `buf` and terminated there (one trailing NUL of the caller's
+/// is dropped). `InvalidProgram` for a longer one, or for a NUL inside, at
+/// which the kernel would cut it.
+fn licenseZ(license: []const u8, buf: *[128]u8) error{InvalidProgram}![:0]const u8 {
+    const text = if (license.len != 0 and license[license.len - 1] == 0) license[0 .. license.len - 1] else license;
+    if (text.len >= buf.len or std.mem.findScalar(u8, text, 0) != null) return error.InvalidProgram;
+    @memcpy(buf[0..text.len], text);
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
@@ -130,4 +146,17 @@ test "loadWithLog: a rejected program's verifier log is actually captured, not j
         error.PermissionDenied => return error.SkipZigTest,
         else => return e,
     }
+}
+
+test "a licence is passed on as the C string it is, or refused" {
+    var buf: [128]u8 = @splat(0xAA);
+    const gpl = try licenseZ("GPL", &buf);
+    try testing.expectEqualStrings("GPL", gpl);
+    try testing.expectEqual(@as(u8, 0), gpl.ptr[3]);
+    try testing.expectEqualStrings("GPL", try licenseZ("GPL\x00", &buf));
+    try testing.expectEqualStrings("", try licenseZ("", &buf));
+    const long: [128]u8 = @splat('a');
+    try testing.expectEqualStrings(long[0..127], try licenseZ(long[0..127], &buf));
+    try testing.expectError(error.InvalidProgram, licenseZ(&long, &buf));
+    try testing.expectError(error.InvalidProgram, licenseZ("G\x00PL", &buf));
 }

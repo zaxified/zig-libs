@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `RequestError` gains `InconsistentDump`: a dump the kernel marks `NLM_F_DUMP_INTR` was returned as complete. Ask again.
+- **2026-12-23** — Fix: an `NLMSG_DONE` that carries an errno (the dump died part way) is that error; the partial list was returned as complete.
+- **2026-12-23** — Fix: a dump given up part way no longer makes the next one `Busy`: what is queued on the command socket is read off before a request is sent. Accessors of a hand-built struct stop at their buffer.
+- **2026-12-23** — **BEHAVIOURAL:** `raw` refuses attributes the netlink length field cannot count with `InvalidRequest`.
 - **2026-12-21** — NO CONSUMER-VISIBLE CHANGE: the two survivors of the 2026-10-05 mutation run (`param` name echo, `collect` first message) re-run against the 2026-11-28 transport seam and killed; card 151/155, 4 eq, 0 unexplained.
 - **2026-11-28** — NO CONSUMER-VISIBLE CHANGE: `Devlink` is now `Client(genl.Socket)`, the same methods over a private generic body, so the tests drive the whole client over a socket that replays scripted reply datagrams. Five tests through the public methods (`newPort`, `portParams`, `portParam`, `param`, `healthDiagnose`) kill the 7 reply-check mutants the delta run had left unobservable; card 149/155, 4 eq. Backlog item "injectable transport" closed.
 - **2026-11-28** — NO CONSUMER-VISIBLE CHANGE: the 2026-11-28 delta mutation run adds 9 tests (health reporters, port functions and params, the notification filter).

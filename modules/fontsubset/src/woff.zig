@@ -9,7 +9,8 @@
 //! into streams of contour counts, point counts, flags, coordinate triplets,
 //! components, bounding boxes and instructions, `loca` left for the decoder
 //! to rebuild. A CFF font's tables go in as they are (the spec defines no
-//! CFF transform). WOFF 1.0 compresses each table with zlib on its own (level
+//! CFF transform). The transform of `hmtx` (§5.4) is there on request, off by
+//! default as in fontTools. WOFF 1.0 compresses each table with zlib on its own (level
 //! 6, fontTools' default), `head` stored as it is, a table that does not
 //! shrink stored as it is.
 //!
@@ -71,8 +72,10 @@ fn find(tables: []const Table, name: *const [4]u8) ?[]const u8 {
 /// A font file (`ttf`/`otf`, one face) as WOFF 2.0; the caller frees it. The
 /// `head` table goes in as it is: `subset` already set its flag for "a
 /// lossless modifying transform" (bit 11), so its check sum adjustment is
-/// that of the font file given.
-pub fn woff2(gpa: Allocator, sfnt: []const u8) Error![]u8 {
+/// that of the font file given. `hmtx_transform` asks for the transformed
+/// `hmtx` (§5.4) too: the side bearings that equal their glyph's `xMin` are
+/// left out (both arrays, or the one that can be).
+pub fn woff2(gpa: Allocator, sfnt: []const u8, hmtx_transform: bool) Error![]u8 {
     const tables = try readTables(gpa, sfnt);
     defer gpa.free(tables);
     const head = find(tables, "head") orelse return error.Malformed;
@@ -86,6 +89,10 @@ pub fn woff2(gpa: Allocator, sfnt: []const u8) Error![]u8 {
         glyf_t = try transformGlyf(gpa, glyf, loca, try at(u16, maxp, 4), index_format);
     };
 
+    // only beside a transformed `glyf`, from whose boxes a decoder takes the bearings
+    const hmtx_t: ?[]u8 = if (hmtx_transform and glyf_t != null) try transformHmtx(gpa, tables, index_format == 1) else null;
+    defer if (hmtx_t) |h| gpa.free(h);
+
     var dir: std.ArrayList(u8) = .empty;
     defer dir.deinit(gpa);
     var data: std.ArrayList(u8) = .empty;
@@ -95,8 +102,9 @@ pub fn woff2(gpa: Allocator, sfnt: []const u8) Error![]u8 {
         const is_glyf = std.mem.eql(u8, t.tag, "glyf");
         const glyf_or_loca = is_glyf or std.mem.eql(u8, t.tag, "loca");
         const index = knownIndex(t.tag);
-        // glyf and loca: version 0 is the transform, 3 none; every other table: 0 is none
-        const version: u8 = if (glyf_or_loca and glyf_t == null) 3 else 0;
+        const is_hmtx = hmtx_t != null and std.mem.eql(u8, t.tag, "hmtx");
+        // glyf and loca: version 0 is the transform, 3 none; hmtx: 1 is the transform; else 0 is none
+        const version: u8 = if (glyf_or_loca and glyf_t == null) 3 else @intFromBool(is_hmtx);
         try dir.append(gpa, index | version << 6);
         if (index == arbitrary_tag) try dir.appendSlice(gpa, t.tag);
         try putBase128(gpa, &dir, try size32(t.data.len));
@@ -108,6 +116,9 @@ pub fn woff2(gpa: Allocator, sfnt: []const u8) Error![]u8 {
             try putBase128(gpa, &dir, try size32(stored.len));
             try data.appendSlice(gpa, stored);
             if (is_glyf) decoded_len = g.bound;
+        } else if (is_hmtx) {
+            try putBase128(gpa, &dir, try size32(hmtx_t.?.len));
+            try data.appendSlice(gpa, hmtx_t.?);
         } else try data.appendSlice(gpa, t.data);
         sfnt_size += std.mem.alignForward(usize, decoded_len, 4);
     }
@@ -268,6 +279,48 @@ fn transformGlyf(gpa: Allocator, glyf: []const u8, loca: []const u8, num_glyphs:
     if (has_overlap) w.writeAll(overlap) catch unreachable;
     std.debug.assert(w.end == total);
     return .{ .data = out, .bound = try glyfBound(glyf, ends) };
+}
+
+/// `hmtx` as WOFF 2.0's transformed `hmtx` (§5.4), as fontTools writes it: a
+/// flag byte, the advances, then each array of side bearings only when one of
+/// its bearings differs from its glyph's `xMin` (0 for a glyph without
+/// contours). Null when neither can be left out.
+fn transformHmtx(gpa: Allocator, tables: []const Table, long_loca: bool) Error!?[]u8 {
+    const hmtx = find(tables, "hmtx") orelse return null;
+    const glyf = find(tables, "glyf") orelse return null;
+    const loca = find(tables, "loca") orelse return null;
+    const num_glyphs = try at(u16, find(tables, "maxp") orelse return error.Malformed, 4);
+    const metrics: usize = try at(u16, find(tables, "hhea") orelse return error.Malformed, 34);
+    if (metrics > num_glyphs or (metrics == 0 and num_glyphs != 0)) return error.Malformed;
+    const bearings = num_glyphs - metrics;
+    if (hmtx.len != 4 * metrics + 2 * bearings) return error.Malformed;
+    const ends = try glyphEnds(gpa, glyf, loca, num_glyphs, long_loca);
+    defer gpa.free(ends);
+
+    var has: [2]bool = .{ false, false }; // of the two arrays, which must be written
+    for (0..num_glyphs) |i| {
+        const g = glyf[ends[i]..ends[i + 1]];
+        const x_min: i16 = if (g.len == 0 or try at(i16, g, 0) == 0) 0 else try at(i16, g, 2);
+        const long = i < metrics;
+        const off = if (long) i * 4 + 2 else metrics * 4 + (i - metrics) * 2;
+        if (try at(i16, hmtx, off) != x_min) has[@intFromBool(!long)] = true;
+    }
+    if (has[0] and has[1]) return null;
+
+    const size = 1 + 2 * metrics + (if (has[0]) 2 * metrics else 0) + (if (has[1]) 2 * bearings else 0);
+    const out = try gpa.alloc(u8, size);
+    out[0] = @as(u8, @intFromBool(!has[0])) | @as(u8, @intFromBool(!has[1])) << 1;
+    var w: usize = 1;
+    for (0..metrics) |i| {
+        @memcpy(out[w..][0..2], hmtx[i * 4 ..][0..2]);
+        w += 2;
+    }
+    if (has[0]) for (0..metrics) |i| {
+        @memcpy(out[w..][0..2], hmtx[i * 4 + 2 ..][0..2]);
+        w += 2;
+    };
+    if (has[1]) @memcpy(out[w..], hmtx[metrics * 4 ..]);
+    return out;
 }
 
 /// A composite glyph's components into their stream, its instructions into theirs.
@@ -560,8 +613,8 @@ test "a table without a known tag is named in full" {
     put(u16, &h, 50, 0);
     const font = try back.writeSfnt(gpa, 0x00010000, &.{ .{ .tag = "head".*, .data = &h }, .{ .tag = "zzzz".*, .data = "the rest" } });
     defer gpa.free(font);
-    try testing.expectError(error.Malformed, woff2(gpa, sfnt)); // index format 0x0707
-    const w2 = try woff2(gpa, font);
+    try testing.expectError(error.Malformed, woff2(gpa, sfnt, false)); // index format 0x0707
+    const w2 = try woff2(gpa, font, false);
     defer gpa.free(w2);
     try testing.expectEqualSlices(u8, &.{ 1, 54, 63, 'z', 'z', 'z', 'z', 8 }, w2[48..56]);
     const b2 = try back.decodeWoff2(gpa, w2);
@@ -575,8 +628,108 @@ test "a table without a known tag is named in full" {
     // a font file without head is not one `subset` wrote
     const headless = try back.writeSfnt(gpa, 0x00010000, &.{.{ .tag = "zzzz".*, .data = "the rest" }});
     defer gpa.free(headless);
-    try testing.expectError(error.Malformed, woff2(gpa, headless));
+    try testing.expectError(error.Malformed, woff2(gpa, headless, false));
     try testing.expectError(error.Malformed, woff1(gpa, headless));
+}
+
+test "the transformed hmtx is fontTools' byte for byte" {
+    const gpa = testing.allocator;
+    const goldens = [_]struct { []const u8, []const u8 }{
+        .{ @embedFile("testdata/subset_hinted.ttf"), @embedFile("testdata/woff2_hmtx_hinted.bin") },
+        .{ @embedFile("testdata/subset_unhinted.ttf"), @embedFile("testdata/woff2_hmtx_unhinted.bin") },
+    };
+    for (goldens) |g| {
+        const sfnt, const want = g;
+        const tables = try readTables(gpa, sfnt);
+        defer gpa.free(tables);
+        const t = (try transformHmtx(gpa, tables, try at(u16, find(tables, "head").?, 50) == 1)).?;
+        defer gpa.free(t);
+        try testing.expectEqualSlices(u8, want, t);
+    }
+}
+
+test "the hmtx transform leaves out each array of side bearings on its own" {
+    const gpa = testing.allocator;
+    // three glyphs, two with an advance of their own: a box from x = 5, none, a box from x = -3
+    var glyf: [20]u8 = @splat(0);
+    put(i16, &glyf, 0, 1);
+    put(i16, &glyf, 2, 5);
+    put(i16, &glyf, 10, 1);
+    put(i16, &glyf, 12, -3);
+    const loca = [_]u8{ 0, 0, 0, 5, 0, 5, 0, 10 };
+    var maxp: [6]u8 = @splat(0);
+    put(u16, &maxp, 4, 3);
+    var hhea: [36]u8 = @splat(0);
+    put(u16, &hhea, 34, 2);
+    const Case = struct { lsb: [3]i16, flags: ?u8, len: usize };
+    for ([_]Case{
+        .{ .lsb = .{ 5, 0, -3 }, .flags = 3, .len = 5 }, // both left out
+        .{ .lsb = .{ 5, 1, -3 }, .flags = 2, .len = 9 }, // an empty glyph's xMin is 0
+        .{ .lsb = .{ 5, 0, 7 }, .flags = 1, .len = 7 },
+        .{ .lsb = .{ 4, 0, 7 }, .flags = null, .len = 0 }, // nothing to leave out
+    }) |c| {
+        var hmtx: [10]u8 = undefined;
+        put(u16, &hmtx, 0, 600);
+        put(i16, &hmtx, 2, c.lsb[0]);
+        put(u16, &hmtx, 4, 700);
+        put(i16, &hmtx, 6, c.lsb[1]);
+        put(i16, &hmtx, 8, c.lsb[2]);
+        const tables = [_]Table{
+            .{ .tag = "glyf", .checksum = 0, .data = &glyf },
+            .{ .tag = "hhea", .checksum = 0, .data = &hhea },
+            .{ .tag = "hmtx", .checksum = 0, .data = &hmtx },
+            .{ .tag = "loca", .checksum = 0, .data = &loca },
+            .{ .tag = "maxp", .checksum = 0, .data = &maxp },
+        };
+        const got = try transformHmtx(gpa, &tables, false);
+        defer if (got) |t| gpa.free(t);
+        const flags = c.flags orelse {
+            try testing.expectEqual(null, got);
+            continue;
+        };
+        try testing.expectEqual(flags, got.?[0]);
+        try testing.expectEqual(c.len, got.?.len);
+        var whole: std.ArrayList(u8) = .empty;
+        defer whole.deinit(gpa);
+        try back.rebuildHmtx(gpa, got.?, 2, 3, 0, &glyf, &loca, &whole);
+        try testing.expectEqualSlices(u8, &hmtx, whole.items);
+    }
+    // metrics past the glyphs, none at all, and an `hmtx` of another length
+    for ([_]struct { u16, usize }{ .{ 4, 10 }, .{ 0, 6 }, .{ 2, 9 }, .{ 2, 12 } }) |c| {
+        put(u16, &hhea, 34, c[0]);
+        const hmtx: [12]u8 = @splat(0);
+        const tables = [_]Table{
+            .{ .tag = "glyf", .checksum = 0, .data = &glyf },
+            .{ .tag = "hhea", .checksum = 0, .data = &hhea },
+            .{ .tag = "hmtx", .checksum = 0, .data = hmtx[0..c[1]] },
+            .{ .tag = "loca", .checksum = 0, .data = &loca },
+            .{ .tag = "maxp", .checksum = 0, .data = &maxp },
+        };
+        try testing.expectError(error.Malformed, transformHmtx(gpa, &tables, false));
+    }
+}
+
+test "the hmtx transform takes a glyph without contours to have an xMin of 0" {
+    const gpa = testing.allocator;
+    // one glyph of ten bytes with no contours and a box from x = 9
+    var glyf: [10]u8 = @splat(0);
+    put(i16, &glyf, 2, 9);
+    const loca = [_]u8{ 0, 0, 0, 5 };
+    var maxp: [6]u8 = @splat(0);
+    put(u16, &maxp, 4, 1);
+    var hhea: [36]u8 = @splat(0);
+    put(u16, &hhea, 34, 1);
+    const hmtx = [_]u8{ 2, 88, 0, 0 };
+    const tables = [_]Table{
+        .{ .tag = "glyf", .checksum = 0, .data = &glyf },
+        .{ .tag = "hhea", .checksum = 0, .data = &hhea },
+        .{ .tag = "hmtx", .checksum = 0, .data = &hmtx },
+        .{ .tag = "loca", .checksum = 0, .data = &loca },
+        .{ .tag = "maxp", .checksum = 0, .data = &maxp },
+    };
+    const got = (try transformHmtx(gpa, &tables, false)).?;
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 88 }, got);
 }
 
 test "the transformed glyf is fontTools' byte for byte" {

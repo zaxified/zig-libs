@@ -655,6 +655,8 @@ pub const Document = struct {
     labels: std.ArrayList(Label) = .empty,
     gstates: std.ArrayList(GState) = .empty,
     dests: std.ArrayList(Dest) = .empty,
+    /// The names in `dests`, borrowed from it.
+    dest_names: std.StringHashMapUnmanaged(void) = .empty,
     /// The names links go to, to check that each has a destination at `finish`.
     dest_refs: std.ArrayList([]u8) = .empty,
     bookmarks: std.ArrayList(Bookmark) = .empty,
@@ -738,6 +740,7 @@ pub const Document = struct {
         d.gstates.deinit(gpa);
         for (d.dests.items) |x| gpa.free(x.name);
         d.dests.deinit(gpa);
+        d.dest_names.deinit(gpa);
         for (d.dest_refs.items) |x| gpa.free(x);
         d.dest_refs.deinit(gpa);
         d.offsets.deinit(gpa);
@@ -1162,9 +1165,7 @@ pub const Document = struct {
         if (d.finished) return error.Finished;
         // before anything is written: a link to a name nobody defined is the caller's slip
         for (d.dest_refs.items) |ref| {
-            var found = false;
-            for (d.dests.items) |x| found = found or std.mem.eql(u8, x.name, ref);
-            if (!found) return error.BadDestination;
+            if (!d.dest_names.contains(ref)) return error.BadDestination;
         }
         if (d.pages.items.len == 0) { // a document has at least a page
             var p = try d.addPage(.a4);
@@ -2119,9 +2120,11 @@ pub const Page = struct {
         if (!destName(name)) return error.BadDestination;
         if (p.tile != null) return error.BadPattern;
         const d = p.doc;
-        for (d.dests.items) |x| if (std.mem.eql(u8, x.name, name)) return error.BadDestination;
+        if (d.dest_names.contains(name)) return error.BadDestination;
         try d.dests.ensureUnusedCapacity(d.gpa, 1);
+        try d.dest_names.ensureUnusedCapacity(d.gpa, 1);
         const copy = try d.gpa.dupe(u8, name);
+        d.dest_names.putAssumeCapacity(copy, {});
         d.dests.appendAssumeCapacity(.{ .name = copy, .page = p.id, .y = p.size.h - y });
     }
 
@@ -2282,6 +2285,8 @@ pub const Page = struct {
         if (!(lead > 0)) lead = style.size * 1.2;
         const x = r.x;
         const y = p.size.h - r.y - r.h;
+        // the annotation's own rectangle, which `addAnnot` checks after the glyphs
+        try checkNumbers(&.{ x, y, x + r.w, y + r.h });
         const pad = 2 + bw;
 
         var ap: Writer.Allocating = .init(d.gpa);

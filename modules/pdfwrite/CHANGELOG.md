@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Performance: `destination` and `finish` look names up in a set instead of a list. Fix: a `freeText` rectangle with an edge past ±1e9 is refused before the font is named in the document.
 - **2026-12-22** — **BREAKING** (two new `Error` members, `textWidth` may return `BadFont` and `fontInfo`
   returns an error union, so callers add `try`): calls that indexed out of bounds or reached an `assert` are errors. A `FontId` that is not the document's is `BadFont`
   (`fontInfo` too,

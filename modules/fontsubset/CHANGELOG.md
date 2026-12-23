@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `Options.woff2_hmtx` (default off, as fontTools): the WOFF 2.0 transform of
+  `hmtx` (§5.4), which leaves out the side bearings that equal their glyph's `xMin`. TrueType only.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests of the no-panic work limits and of CFF
   dehinting and desubroutinizing against fontTools' bytes (delta mutation run, SPEC).
 - **2026-12-22** — **Fix:** `Options.desubroutinize` on a CID-keyed font whose global subroutine calls

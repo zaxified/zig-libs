@@ -211,6 +211,23 @@ def check_woff(name, font_path, ours):
         notes.append("transformed glyf %s fontTools'" % ("identical to" if same else "DIFFERS from"))
     ots2 = ots_accepts(name, w2_path)
 
+    # WOFF 2.0 with the hmtx transform: the same metrics back, fontTools' bytes
+    hx_path = base + ".hmtx.woff2"
+    if truetype and os.path.exists(hx_path):
+        hx_bytes = open(hx_path, "rb").read()
+        buf = io.BytesIO()
+        woff2.decompress(hx_path, buf)
+        hx = TTFont(io.BytesIO(buf.getvalue()))
+        if {n: hx["hmtx"][n] for n in order} != {n: ours["hmtx"][n] for n in order}:
+            fail(name, "woff2 hmtx: metrics differ after decompression")
+        th = io.BytesIO()
+        woff2.compress(io.BytesIO(raw), th, transform_tables={"glyf", "loca", "hmtx"})
+        same = woff2_tables(hx_bytes)["hmtx"] == woff2_tables(th.getvalue())["hmtx"]
+        if not same:
+            fail(name, "woff2 hmtx: table differs from fontTools'")
+        notes.append("hmtx as fontTools' (%d of %d bytes)" % (len(woff2_tables(hx_bytes)["hmtx"]), len(ours.reader["hmtx"])))
+        ots_accepts(name, hx_path)
+
     # WOFF 1.0: every table the same bytes
     w1_path = base + ".woff"
     w1 = TTFont(w1_path)

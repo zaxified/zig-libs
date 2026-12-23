@@ -71,7 +71,7 @@ pub const Function = struct {
     has_devlink: bool = false,
 
     pub fn hwAddr(f: *const Function) ?[]const u8 {
-        return if (f.has_hw_addr) f.hw_addr_buf[0..f.hw_addr_len] else null;
+        return if (f.has_hw_addr) f.hw_addr_buf[0..@min(f.hw_addr_len, f.hw_addr_buf.len)] else null;
     }
 
     pub fn hasCap(f: Function, cap: u32) bool {
@@ -137,11 +137,11 @@ pub const Port = struct {
     function: ?Function = null,
 
     pub fn netdevName(p: *const Port) []const u8 {
-        return p.netdev_name_buf[0..p.netdev_name_len];
+        return p.netdev_name_buf[0..@min(p.netdev_name_len, p.netdev_name_buf.len)];
     }
 
     pub fn ibdevName(p: *const Port) []const u8 {
-        return p.ibdev_name_buf[0..p.ibdev_name_len];
+        return p.ibdev_name_buf[0..@min(p.ibdev_name_len, p.ibdev_name_buf.len)];
     }
 
     /// The port handle, for feeding straight back into a `PORT_SET`/`SPLIT`.

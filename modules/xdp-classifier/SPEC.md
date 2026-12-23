@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS / xdp-cpumap-tc data plane (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after VLAN tag skip (802.1Q/QinQ, vlan_depth 0..2) + IPv6 classification)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-25 (311/340, 29 eq) · src 7fa1da2b73ac5936
+**Audit:** review 2026-09-11 · mutation 2026-12-23 (320/349, 29 eq) · src ef8b6bf399e935a8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, XDP_FUZZ) · ct n/a — XDP classifier (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; no finding above LOW, no code change)
 
@@ -347,6 +347,8 @@ pattern again, not a dynamic offset:
 - **Delta mutation 2026-11-25** (IHL >= 5 accepted: `jlt`, the VM, the reference matcher): 10 mutants, 10 killed, 0
   open.
 
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 9 of 9 killed (map shape checks, cpumap value sizes, the cpu_count bound). Two survived the first run for want of a test that needs no privilege: a descriptor that is no map.
+
 ## What is deliberately not done
 
 - **More than two VLAN tags, TPIDs other than `0x8100`/`0x88A8`** (legacy `0x9100`/`0x9200` QinQ), **classifying by
@@ -380,17 +382,18 @@ as they are: the 128-instruction buffers (the largest program is 99, pinned by a
 miss jumps (at most 9 are recorded) and the jump offsets within one program. `vm.zig` is test
 code and not exported. No source change.
 
-## Backlog / deferred
+## The map helpers ask the kernel what a descriptor is (2026-12-23)
 
-No-panic sweep 2026-12-22 (LOW, not fixed):
+`bpf(2)` takes no length for a map element: a lookup writes, and an update reads, as many bytes
+as the map's own sizes say. `readScratchClass*` and `writeScratchClassAll` size their buffers for
+the scratch map and `populateRule*`/`populateCpu` for their keys and values, so each asks
+`BPF_OBJ_GET_INFO_BY_FD` first and refuses another type, key size or value size with `WrongMap`,
+before any element operation. A wider map read through `readScratchClass` was a write past a
+stack buffer.
 
-- `readScratchClass`/`readScratchClassAll` size their buffers for the scratch map and do not ask
-  the kernel what the descriptor is: a map with a larger value makes it write past them.
-- `populateRule` on an IPv6 trie (or a map with a larger key) makes the kernel read past the key.
-- `populateRuleSet`/`populateRuleSet6` stop at the first failure and leave the rules before it
-  loaded.
-- `buildCpumapSteerProgram` puts `cpu_count` into a signed immediate: a count above `maxInt(i32)`
-  (no kernel allows such a cpumap) gives a wrong modulus.
+`populateRuleSet`/`populateRuleSet6` are not atomic and are documented so: the trie has no
+transaction, and deleting what was already loaded could remove entries that were there before the
+call. A caller that must never classify by a partial table loads a fresh map and switches to it.
 
 ## Anchoring
 

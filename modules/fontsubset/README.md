@@ -94,6 +94,7 @@ What a browser is served:
 // WOFF 2.0: Brotli (quality 11) with the glyf/loca transform, as fontTools makes it
 const woff2 = try fontsubset.subset(gpa, &font, &used, .{ .flavor = .woff2 }); // implies .cmap
 defer gpa.free(woff2); // serve as font/woff2
+// (.woff2_hmtx = true adds the hmtx transform, a few hundred bytes; off by default)
 // WOFF 1.0 (zlib per table) for old browsers: .{ .flavor = .woff }
 ```
 

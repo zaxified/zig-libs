@@ -131,7 +131,7 @@ pub fn main() !void {
         return error.UnexpectedAccept;
     } else |err| switch (err) {
         error.BadFd => std.debug.print("populateRule(fd=-1): BadFd (expected -- real kernel fd lookup, no CAP_BPF needed)\n", .{}),
-        error.NotFound, error.PermissionDenied, error.Unexpected => return err,
+        error.NotFound, error.PermissionDenied, error.Unexpected, error.WrongMap => return err,
     }
 
     // ── 4. LIVE, gated on CAP_BPF: real map creation + real verifier load ──

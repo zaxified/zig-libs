@@ -193,7 +193,7 @@ pub fn btfFdById(id: u32) Error!linux.fd_t {
 /// struct: the kernel copies `min(len, its size)` bytes and zero is what a
 /// field an older kernel lacks reads as).
 pub fn objInfo(fd: linux.fd_t, out: []u8) Error!void {
-    var buf: AttrBuf = .{ .info = .{ .bpf_fd = fd, .info_len = @intCast(out.len), .info = @intFromPtr(out.ptr) } };
+    var buf: AttrBuf = .{ .info = .{ .bpf_fd = fd, .info_len = std.math.lossyCast(u32, out.len), .info = @intFromPtr(out.ptr) } };
     const rc = linux.bpf(.obj_get_info_by_fd, @ptrCast(&buf), @sizeOf(BPF.InfoAttr));
     return switch (linux.errno(rc)) {
         .SUCCESS => {},
@@ -213,7 +213,7 @@ pub const BtfName = struct {
 pub fn btfNameInfo(btf_fd: linux.fd_t, name_buf: []u8) Error!BtfName {
     var info: BtfInfo = std.mem.zeroes(BtfInfo);
     info.name = @intFromPtr(name_buf.ptr);
-    info.name_len = @intCast(name_buf.len);
+    info.name_len = std.math.lossyCast(u32, name_buf.len);
     try objInfo(btf_fd, std.mem.asBytes(&info));
     const n = @min(std.mem.findScalar(u8, name_buf, 0) orelse name_buf.len, name_buf.len);
     return .{ .kernel_btf = info.kernel_btf != 0, .name = name_buf[0..n] };

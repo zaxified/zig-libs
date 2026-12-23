@@ -453,6 +453,8 @@ pub fn buildProgLoadAttr(
     if (opts.func_info.len != 0 or opts.line_info.len != 0) {
         if (opts.prog_btf_fd == null) return error.MissingProgBtf;
     }
+    if (insns.len > std.math.maxInt(u32)) return error.ProgramTooLarge;
+    if (opts.func_info.len > std.math.maxInt(u32) or opts.line_info.len > std.math.maxInt(u32)) return error.InvalidArgument;
     var attr: ProgLoadAttr = .{
         .prog_type = @backingInt(prog_type),
         .insn_cnt = @intCast(insns.len),
@@ -467,7 +469,7 @@ pub fn buildProgLoadAttr(
     };
     if (opts.log) |l| {
         attr.log_buf = @intFromPtr(l.ptr);
-        attr.log_size = @intCast(l.len);
+        attr.log_size = std.math.lossyCast(u32, l.len);
         attr.log_level = if (opts.log_level == 0) 1 else opts.log_level;
     }
     if (opts.prog_name) |n| {

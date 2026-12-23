@@ -66,7 +66,7 @@ pub const Bytes = struct {
     len: u8 = 0,
 
     pub fn get(b: *const Bytes) []const u8 {
-        return b.buf[0..b.len];
+        return b.buf[0..@min(b.len, b.buf.len)];
     }
 
     pub fn from(s: []const u8) error{InvalidRequest}!Bytes {
@@ -148,7 +148,7 @@ pub const Param = struct {
     values: []ParamValue = &.{},
 
     pub fn name(p: *const Param) []const u8 {
-        return p.name_buf[0..p.name_len];
+        return p.name_buf[0..@min(p.name_len, p.name_buf.len)];
     }
 
     /// The value in one configuration mode, or null when the parameter does

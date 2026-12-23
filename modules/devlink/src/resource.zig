@@ -77,7 +77,7 @@ pub const Resource = struct {
     children: []Resource = &.{},
 
     pub fn name(r: *const Resource) []const u8 {
-        return r.name_buf[0..r.name_len];
+        return r.name_buf[0..@min(r.name_len, r.name_buf.len)];
     }
 
     /// Is a `RESOURCE_SET` on this resource pending a reload?

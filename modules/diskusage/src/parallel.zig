@@ -242,6 +242,15 @@ fn mergeCounters(dst: *Report, src: Report) void {
     }
 }
 
+/// The most workers one walk starts: `Options.threads` is a `u32`, and each
+/// worker is one `Group.async` call whether or not the `Io` has a thread for it.
+pub const max_threads = 1024;
+
+/// The number of workers for `requested` (`0` = one per logical CPU).
+fn workerCount(requested: u32, cpus: usize) usize {
+    return @min(if (requested == 0) cpus else requested, max_threads);
+}
+
 /// Run the parallel walk of the already opened, already stat'ed root
 /// directory. Does not close `root`. `options.threads` may be 0 (one worker
 /// per logical CPU) or any count; 1 also works and runs on the caller alone.
@@ -254,10 +263,7 @@ pub fn walk(
     options: Options,
     stats: ?*Stats,
 ) scan.ScanError!Report {
-    const threads: usize = if (options.threads == 0)
-        (std.Thread.getCpuCount() catch 1)
-    else
-        options.threads;
+    const threads = workerCount(options.threads, std.Thread.getCpuCount() catch 1);
 
     var r: Run = .{
         .gpa = gpa,
@@ -1425,4 +1431,14 @@ test "an induced allocation failure is always reported by a parallel scan, never
         try testing.expect(failing.failed());
         try testing.expectError(error.OutOfMemory, result);
     }
+}
+
+test "the worker count is the request, one per CPU for 0, and capped" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 7), workerCount(7, 4));
+    try t.expectEqual(@as(usize, 4), workerCount(0, 4));
+    try t.expectEqual(@as(usize, 1024), workerCount(1024, 4));
+    try t.expectEqual(@as(usize, 1024), workerCount(1025, 4));
+    try t.expectEqual(@as(usize, 1024), workerCount(std.math.maxInt(u32), 4));
+    try t.expectEqual(@as(usize, 1024), workerCount(0, 4096));
 }

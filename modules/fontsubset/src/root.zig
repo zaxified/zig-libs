@@ -401,6 +401,11 @@ pub const Options = struct {
     /// How the file is packed. `.woff2` and `.woff` are what a browser is
     /// served, and imply `cmap`.
     flavor: Flavor = .sfnt,
+    /// `.woff2` of a TrueType font: the transform of `hmtx` as well (WOFF 2.0
+    /// §5.4), which leaves out the side bearings that equal their glyph's
+    /// `xMin`. A few hundred bytes on a subset. Off by default, as in
+    /// fontTools. Ignored by the other flavors and for CFF outlines.
+    woff2_hmtx: bool = false,
     /// A web font (`cmap`, or `flavor` other than `.sfnt`) keeps `GSUB`,
     /// `GPOS` and `GDEF` subset to its glyphs, as fontTools' subsetter does:
     /// its default features only (`layout_features`), and the glyphs their
@@ -428,7 +433,11 @@ pub const Options = struct {
     /// `cvt ` (with hinting) by `cvar`, `hhea`, `OS/2` and `post` by `MVAR`;
     /// `fvar`, `gvar`, `avar`, `cvar`, `HVAR`, `MVAR` and `STAT` are not
     /// written. A variable font with no axes named gives its default
-    /// instance. A web font's GSUB, GPOS and GDEF are the location's too, as
+    /// instance. The work and the memory of an instance are bounded by a budget
+    /// of points, 2^24 plus 64 a byte of `glyf` and `gvar`: a crafted font of
+    /// ~100 KB that spends all of it holds around a gigabyte while `subset`
+    /// runs (a real font spends a small part); a caller with less gives
+    /// `subset` an allocator that refuses at its limit. A web font's GSUB, GPOS and GDEF are the location's too, as
     /// the instancer makes them: the first `FeatureVariations` record whose
     /// conditions hold there puts its features in place (glyphs it
     /// substitutes enter the closure), and GDEF's item variation deltas
@@ -602,7 +611,7 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     const sfnt = try writeFont(gpa, if (font.outlines == .cff) tag("OTTO") else 0x00010000, tables.items);
     if (opts.flavor == .sfnt) return sfnt;
     defer gpa.free(sfnt);
-    return if (opts.flavor == .woff2) woff.woff2(gpa, sfnt) else woff.woff1(gpa, sfnt);
+    return if (opts.flavor == .woff2) woff.woff2(gpa, sfnt, opts.woff2_hmtx) else woff.woff1(gpa, sfnt);
 }
 
 /// A glyph's advance and left side bearing, as `hmtx` holds them.

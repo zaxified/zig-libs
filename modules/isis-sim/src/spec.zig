@@ -212,6 +212,8 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Spec {
     var prios: std.ArrayList(Priority) = .empty;
     var crash: ?NodeTime = null;
     var restart: ?NodeTime = null;
+    // The node pairs that have an edge, smaller number first.
+    var pairs: std.AutoHashMapUnmanaged([2]u32, void) = .empty;
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -228,9 +230,7 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Spec {
             const metric: u24 = if (it.next()) |m| try num(u24, m) else 10;
             if (x >= n or y >= n) return error.NodeOutOfRange;
             if (x == y) return error.SelfLoop;
-            for (edges.items) |e| {
-                if ((e.a == x and e.b == y) or (e.a == y and e.b == x)) return error.DuplicateEdge;
-            }
+            if ((try pairs.getOrPut(a, .{ @min(x, y), @max(x, y) })).found_existing) return error.DuplicateEdge;
             try edges.append(a, .{ .a = x, .b = y, .metric = metric });
         } else if (std.mem.eql(u8, word, "lan")) {
             const n = node_count orelse return error.MissingNodes;
@@ -241,10 +241,11 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Spec {
                 const node = try num(u32, parts.next().?);
                 const prio: u7 = if (parts.next()) |p| std.math.cast(u7, try num(u16, p)) orelse return error.BadNumber else 64;
                 if (node >= n) return error.NodeOutOfRange;
+                if (members.items.len == fabric.max_lan_members) return error.LanSize;
                 for (members.items) |m| if (m.node == node) return error.DuplicateLanMember;
                 try members.append(a, .{ .node = node, .priority = prio });
             }
-            if (members.items.len == 0 or members.items.len > fabric.max_lan_members) return error.LanSize;
+            if (members.items.len == 0) return error.LanSize;
             if (lans.items.len >= 254) return error.TooManyLans;
             try lans.append(a, .{ .members = members.items, .metric = metric });
         } else if (std.mem.eql(u8, word, "fail")) {
@@ -271,9 +272,7 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Spec {
     for (lans.items, 0..) |l, li| {
         for (l.members, 0..) |m, i| {
             for (l.members[i + 1 ..]) |o| {
-                for (edges.items) |e| {
-                    if ((e.a == m.node and e.b == o.node) or (e.a == o.node and e.b == m.node)) return error.PairOnEdgeAndLan;
-                }
+                if (pairs.contains(.{ @min(m.node, o.node), @max(m.node, o.node) })) return error.PairOnEdgeAndLan;
                 for (lans.items[li + 1 ..]) |l2| {
                     var ina = false;
                     var inb = false;
@@ -288,11 +287,7 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Spec {
     }
     for (failures.items) |f| {
         if (f.a >= n or f.b >= n) return error.NodeOutOfRange;
-        var found = false;
-        for (edges.items) |e| {
-            if ((e.a == f.a and e.b == f.b) or (e.a == f.b and e.b == f.a)) found = true;
-        }
-        if (!found) return error.NoSuchEdge;
+        if (!pairs.contains(.{ @min(f.a, f.b), @max(f.a, f.b) })) return error.NoSuchEdge;
     }
     for (prios.items) |p| {
         if (p.lan >= lans.items.len) return error.NoSuchLan;

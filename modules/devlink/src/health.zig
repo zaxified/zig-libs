@@ -64,7 +64,7 @@ pub const Reporter = struct {
     burst_period: ?u64 = null,
 
     pub fn name(r: *const Reporter) []const u8 {
-        return r.name_buf[0..r.name_len];
+        return r.name_buf[0..@min(r.name_len, r.name_buf.len)];
     }
 
     pub fn isHealthy(r: Reporter) ?bool {

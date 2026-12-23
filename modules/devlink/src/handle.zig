@@ -92,11 +92,11 @@ pub const Owned = struct {
     dev_len: u8 = 0,
 
     pub fn bus(o: *const Owned) []const u8 {
-        return o.bus_buf[0..o.bus_len];
+        return o.bus_buf[0..@min(o.bus_len, o.bus_buf.len)];
     }
 
     pub fn dev(o: *const Owned) []const u8 {
-        return o.dev_buf[0..o.dev_len];
+        return o.dev_buf[0..@min(o.dev_len, o.dev_buf.len)];
     }
 
     /// A borrowed view, valid as long as `o` is. Handy for feeding a decoded

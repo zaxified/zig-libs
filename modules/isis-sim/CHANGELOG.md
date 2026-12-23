@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `systemIdForNode` takes any `NodeId` (the ids of nodes below 65535 are unchanged); `Spec.parse` checks edge pairs in linear time and stops a `lan` line at its ninth member; the re-poll at the last tick no longer overflows.
 - **2026-12-22** — **BREAKING:** what was an assertion or an out-of-bounds access on caller
   data is now an error. `init`/`initWithOptions` return `InitError` (`InvalidTopology`,
   `InvalidOptions`); `setLanPriorityAt` adds `NoSuchLan` and `NotALanMember`; `shutdownAt` and

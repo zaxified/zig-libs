@@ -64,9 +64,14 @@ fn id(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
 
 const max_depth: u32 = 12;
 
+/// What the nested types of one skeleton may spend on fields (a field costs its
+/// name and 16). Composites are written inline, so a type whose members share a
+/// type multiplies at every level; past the budget one is a byte array.
+const max_field_bytes: usize = 1 << 20;
+
 /// Write the Zig type for BTF type `type_id`. `false` when it has to be an
 /// opaque byte array (the caller then writes `[size]u8`).
-fn writeType(b: *const Btf, type_id: u32, w: *std.Io.Writer, depth: u32) Error!bool {
+fn writeType(b: *const Btf, type_id: u32, w: *std.Io.Writer, depth: u32, budget: *usize) Error!bool {
     if (depth > max_depth) return false;
     if (type_id == 0) return false;
     const t = b.resolve(type_id) catch return false;
@@ -115,18 +120,18 @@ fn writeType(b: *const Btf, type_id: u32, w: *std.Io.Writer, depth: u32) Error!b
             const a = b.arrayInfo(t) catch return false;
             // a flexible array (0 elements) keeps its place as a zero-length array
             try w.print("[{d}]", .{a.nelems});
-            if (!try writeType(b, a.elem_type, w, depth + 1)) {
+            if (!try writeType(b, a.elem_type, w, depth + 1, budget)) {
                 const esz = b.sizeOf(a.elem_type) catch return false;
                 try w.print("[{d}]u8", .{esz});
             }
             return true;
         },
-        .@"struct", .@"union" => return writeComposite(b, t, w, depth),
+        .@"struct", .@"union" => return writeComposite(b, t, w, depth, budget),
         else => return false,
     }
 }
 
-fn writeComposite(b: *const Btf, t: btf.Type, w: *std.Io.Writer, depth: u32) Error!bool {
+fn writeComposite(b: *const Btf, t: btf.Type, w: *std.Io.Writer, depth: u32, budget: *usize) Error!bool {
     // A bitfield, or an unnamed member, cannot be mirrored as a field.
     var i: u16 = 0;
     while (i < t.vlen) : (i += 1) {
@@ -134,6 +139,14 @@ fn writeComposite(b: *const Btf, t: btf.Type, w: *std.Io.Writer, depth: u32) Err
         if (m.bitfield_size != 0) return false;
         if (m.bit_offset % 8 != 0) return false;
     }
+    var cost: usize = 0;
+    i = 0;
+    while (i < t.vlen) : (i += 1) {
+        const m = b.member(t, i) catch return false;
+        cost +|= (if (b.str(m.name_off)) |s| s.len else 0) + 16;
+    }
+    if (cost > budget.*) return false;
+    budget.* -= cost;
     const is_union = t.kind == .@"union";
     try w.writeAll(if (is_union) "extern union { " else "extern struct { ");
     var at: u64 = 0; // byte offset reached so far
@@ -153,7 +166,7 @@ fn writeComposite(b: *const Btf, t: btf.Type, w: *std.Io.Writer, depth: u32) Err
             try id(w, name);
             try w.writeAll(": ");
         }
-        if (!try writeType(b, m.type_id, w, depth + 1)) {
+        if (!try writeType(b, m.type_id, w, depth + 1, budget)) {
             const sz = b.sizeOf(m.type_id) catch return false;
             try w.print("[{d}]u8", .{sz});
         }
@@ -171,6 +184,7 @@ fn writeDataStruct(
     m: object.MapSpec,
     name: []const u8,
     w: *std.Io.Writer,
+    budget: *usize,
 ) Error!void {
     const b = &(obj.btf orelse return);
     const vars = try obj.dataVariables(m.name);
@@ -187,7 +201,7 @@ fn writeDataStruct(
         try w.writeAll("    ");
         try id(w, v.name);
         try w.writeAll(": ");
-        if (!try writeType(b, v.type_id, w, 0)) try w.print("[{d}]u8", .{v.size});
+        if (!try writeType(b, v.type_id, w, 0, budget)) try w.print("[{d}]u8", .{v.size});
         try w.writeAll(",\n");
         at = @as(u64, v.offset) + v.size;
     }
@@ -219,6 +233,7 @@ pub fn generate(gpa: std.mem.Allocator, obj: *Object, opts: Options, w: *std.Io.
     }
     var maps_with_data: std.ArrayList(usize) = .empty;
     defer maps_with_data.deinit(gpa);
+    var budget: usize = max_field_bytes;
     for (obj.maps, 0..) |m, mi| {
         if (m.origin != .internal) continue;
         const vars = try obj.dataVariables(m.name);
@@ -231,7 +246,7 @@ pub fn generate(gpa: std.mem.Allocator, obj: *Object, opts: Options, w: *std.Io.
         const nm = sectionIdent(buf, m.name);
         names.append(gpa, nm) catch return error.OutOfMemory;
         maps_with_data.append(gpa, mi) catch return error.OutOfMemory;
-        try writeDataStruct(obj, m, nm, w);
+        try writeDataStruct(obj, m, nm, w, &budget);
     }
 
     try w.writeAll("\npub const Program = enum {\n");
@@ -276,12 +291,16 @@ pub fn generate(gpa: std.mem.Allocator, obj: *Object, opts: Options, w: *std.Io.
     );
     for (names.items, maps_with_data.items) |nm, mi| {
         const m = obj.maps[mi];
-        try w.print(
+        // A section without bytes (`.bss`) is zeroed by the kernel: nothing to seed.
+        if (m.initial_data.len != 0) try w.print(
             \\
             \\    /// The `{[sec]f}` contents the map is seeded with: edit before `load`.
             \\    pub fn seed{[n]s}(self: *Skeleton) *{[n]s} {{
             \\        return @ptrCast(@alignCast(self.obj.initialData("{[sec]f}").?.ptr));
             \\    }}
+            \\
+        , .{ .sec = std.zig.fmtString(m.name), .n = nm });
+        try w.print(
             \\
             \\    /// The live `{[sec]f}` after `load`; `deinit` the result.
             \\    pub fn map{[n]s}(self: *Skeleton) ebpf.object.MapDataError!ebpf.object.MappedData {{
@@ -382,7 +401,8 @@ test "writeType: the BTF kinds the skeleton mirrors, and the ones it makes opaqu
         fn of(bb: *const Btf, tid: u32, alloc: std.mem.Allocator) !?[]u8 {
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
-            if (!try writeType(bb, tid, &aw.writer, 0)) {
+            var budget: usize = max_field_bytes;
+            if (!try writeType(bb, tid, &aw.writer, 0, &budget)) {
                 aw.deinit();
                 return null;
             }
@@ -423,7 +443,8 @@ test "skeleton: the .kconfig map is the externs' fields at the loader's offsets"
 fn mtWrite(b: *const Btf, tid: u32, depth: u32, alloc: std.mem.Allocator) !?[]u8 {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     errdefer aw.deinit();
-    if (!try writeType(b, tid, &aw.writer, depth)) {
+    var budget: usize = max_field_bytes;
+    if (!try writeType(b, tid, &aw.writer, depth, &budget)) {
         aw.deinit();
         return null;
     }
@@ -544,4 +565,42 @@ test "no-panic: a path or a name cannot add code to the generated file" {
     try parsesClean(gpa, src);
     try testing.expect(std.mem.find(u8, src, "\nconst injected") == null);
     try testing.expect(std.mem.find(u8, src, "\n\";`x") == null);
+}
+
+test "skeleton: a section without bytes has a map accessor and no seed" {
+    const gpa = testing.allocator;
+    var obj = try object.open(gpa, fx_rodata, .{});
+    defer obj.deinit();
+    for (obj.maps) |*m| {
+        if (m.origin == .internal) m.initial_data = m.initial_data[0..0];
+    }
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try generate(gpa, &obj, .{ .object_path = "probe.bpf.o" }, &aw.writer);
+    try testing.expect(std.mem.find(u8, aw.written(), "seedRodata") == null);
+    try testing.expect(std.mem.find(u8, aw.written(), "pub fn mapRodata(self: *Skeleton)") != null);
+}
+
+test "skeleton: types that share their members' types do not multiply without bound" {
+    const gpa = testing.allocator;
+    var r = try btf.RawBtf.init(gpa);
+    defer r.deinit(gpa);
+    const n = try r.str(gpa, "a");
+    var tid = try r.rec(gpa, 0, btf.K_INT, 0, false, 4, &.{32});
+    var size: u32 = 4;
+    for (0..8) |_| {
+        var members: [8 * 3]u32 = undefined;
+        for (0..8) |i| members[i * 3 ..][0..3].* = .{ n, tid, @intCast(i * size * 8) };
+        size *= 8;
+        tid = try r.rec(gpa, 0, btf.K_STRUCT, 8, false, size, &members);
+    }
+    const blob = try r.finish(gpa);
+    defer gpa.free(blob);
+    var b = try btf.parse(gpa, blob, .{});
+    defer b.deinit();
+    const got = (try mtWrite(&b, tid, 0, gpa)).?;
+    defer gpa.free(got);
+    try testing.expect(got.len < 2 * max_field_bytes);
+    // past the budget a composite is bytes
+    try testing.expect(std.mem.find(u8, got, "]u8, ") != null);
 }

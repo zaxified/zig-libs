@@ -97,6 +97,9 @@ pub const RequestError = error{
     /// family message — a kernel bug or a socket fed by something other than
     /// the kernel would otherwise spin the caller forever. See `Walk.next`.
     TooManyMessages,
+    /// The kernel marked the dump `NLM_F_DUMP_INTR`: its tables changed while it
+    /// was walking them, so what it sent may miss or repeat objects. Ask again.
+    InconsistentDump,
     /// **W2 audit finding, campaign C-10 (`ethtool` F3)**: an `exchangeGet`
     /// reply's echoed header names a different device than the one that was
     /// asked about. Correlation used to rest solely on `Walk`'s `(portid,
@@ -856,6 +859,7 @@ pub const Ethtool = struct {
     /// Send a raw request and collect every family reply. An ACK-only command
     /// yields an empty list. Free with `freeRawReplies`.
     pub fn raw(cl: *Ethtool, req: RawRequest) RequestError![]Reply {
+        if (req.attrs.len > max_raw_attrs) return error.InvalidRequest;
         const gpa = cl.allocator();
         var msg: std.ArrayList(u8) = .empty;
         errdefer msg.deinit(gpa);
@@ -982,6 +986,7 @@ pub const Ethtool = struct {
     }
 
     fn send(cl: *Ethtool, msg: []const u8) RequestError!void {
+        discardPending(cl.sock.handle());
         cl.sock.send(msg) catch |e| return switch (e) {
             error.AccessDenied => error.AccessDenied,
             error.SystemResources => error.SystemResources,
@@ -1046,6 +1051,30 @@ fn checkDeviceEcho(target: header.Target, got: header.Device) RequestError!void 
     }
 }
 
+/// Read and drop whatever is still queued for the command socket.
+///
+/// A dump given up part way (a malformed reply, a failed allocation) stays
+/// running in the kernel, which answers the next dump on the socket with
+/// `EBUSY`. Each receive makes it queue the next part, so reading until there
+/// is nothing left ends the dump. Never blocks; on a socket with nothing
+/// queued it costs one system call.
+fn discardPending(fd: i32) void {
+    var scrap: [16]u8 = undefined;
+    var left: u32 = max_walk_messages;
+    while (left != 0) : (left -= 1) {
+        const rc = linux.recvfrom(fd, &scrap, scrap.len, linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(rc)) {
+            // `NOBUFS` is reported once, ahead of what is still queued.
+            .SUCCESS, .INTR, .NOBUFS => {},
+            else => return,
+        }
+    }
+}
+
+/// The most attribute bytes a `raw` request can carry: the netlink length field
+/// is a `u32` and counts the two headers in front of them.
+const max_raw_attrs = std.math.maxInt(u32) - codec.header_len - 4;
+
 /// One family reply message. `attrs` borrows the socket's receive buffer and is
 /// valid only until the next `Walk.next` call.
 const WalkMessage = struct {
@@ -1074,10 +1103,11 @@ const Walk = struct {
     seq: u32,
     it: codec.MessageIterator = .{ .buf = &.{} },
     finished: bool = false,
+    interrupted: bool = false,
     msgs: u32 = 0,
 
     fn next(w: *Walk) RequestError!?WalkMessage {
-        return walkStep(w.cl, w.seq, &w.it, &w.finished, &w.msgs);
+        return walkStep(w.cl, w.seq, &w.it, &w.finished, &w.interrupted, &w.msgs);
     }
 };
 
@@ -1092,6 +1122,7 @@ fn walkStep(
     seq: u32,
     it: *codec.MessageIterator,
     finished: *bool,
+    interrupted: *bool,
     msgs: *u32,
 ) RequestError!?WalkMessage {
     while (true) {
@@ -1104,28 +1135,36 @@ fn walkStep(
             it.* = .{ .buf = dgram };
             continue;
         };
-        if (m.pid != cl.sock.portid or m.seq != seq) continue;
-        switch (m.type) {
-            codec.NLMSG_DONE => {
+        // The kernel keeps an interrupted dump running until its `NLMSG_DONE`,
+        // so it is read to the end before the error is reported.
+        var step = codec.classifyDumpMessage(m, cl.sock.portid, seq);
+        if (step == .restart) {
+            interrupted.* = true;
+            if (m.type != codec.NLMSG_DONE and m.type != codec.NLMSG_ERROR) continue;
+            var plain = m;
+            plain.flags &= ~codec.NLM_F_DUMP_INTR;
+            step = codec.classifyDumpMessage(plain, cl.sock.portid, seq);
+        }
+        switch (step) {
+            .skip, .restart => continue,
+            .done => {
                 finished.* = true;
+                if (interrupted.*) return error.InconsistentDump;
                 return null;
             },
-            codec.NLMSG_ERROR => {
-                const code = m.errorCode() catch return error.MalformedReply;
-                if (code != 0) {
-                    // Keep the kernel's own sentence before mapping the
-                    // errno — "EOPNOTSUPP" alone loses the interesting half.
-                    cl.noteErrorMessage(m);
-                    return errnoToError(code);
-                }
-                finished.* = true;
-                return null;
+            // An `NLMSG_ERROR`, or an `NLMSG_DONE` that carries the errno of a
+            // dump which died part way.
+            .failed => |code| {
+                // Keep the kernel's own sentence before mapping the errno:
+                // "no such region" says far more than ENODEV.
+                cl.noteErrorMessage(m);
+                return errnoToError(code);
             },
-            codec.NLMSG_NOOP => continue,
-            codec.NLMSG_OVERRUN => return error.SystemResources,
-            else => {
-                if (m.type != cl.family_id) continue;
-                const p = genl.splitPayload(m.payload) catch return error.MalformedReply;
+            .overrun => return error.SystemResources,
+            .malformed => return error.MalformedReply,
+            .record => |rec| {
+                if (interrupted.* or rec.type != cl.family_id) continue;
+                const p = genl.splitPayload(rec.payload) catch return error.MalformedReply;
                 return .{ .cmd = p.cmd, .attrs = p.attrs };
             },
         }
@@ -1521,8 +1560,9 @@ test "Walk.next errors out instead of looping forever on a never-DONE reply" {
     var cl: MockEthtool = .{ .sock = .{ .portid = pid, .datagram = dgram }, .family_id = family_id };
     var it: codec.MessageIterator = .{ .buf = &.{} };
     var finished = false;
+    var interrupted = false;
     var msgs: u32 = 0;
-    try testing.expectError(error.TooManyMessages, walkStep(&cl, seq, &it, &finished, &msgs));
+    try testing.expectError(error.TooManyMessages, walkStep(&cl, seq, &it, &finished, &interrupted, &msgs));
     try testing.expectEqual(max_walk_messages, msgs);
 }
 
@@ -1786,13 +1826,14 @@ test "mutation 2026-11-27: walkStep skips foreign pid and seq, and a finished wa
     var cl: ScriptEthtool = .{ .sock = .{ .portid = pid, .dgrams = &[_][]const u8{d1.items} }, .family_id = family };
     var it: codec.MessageIterator = .{ .buf = &.{} };
     var finished = false;
+    var interrupted = false;
     var msgs: u32 = 0;
-    const first = (try walkStep(&cl, seq, &it, &finished, &msgs)).?;
+    const first = (try walkStep(&cl, seq, &it, &finished, &interrupted, &msgs)).?;
     try testing.expectEqual(@as(u8, 5), first.cmd);
-    try testing.expect((try walkStep(&cl, seq, &it, &finished, &msgs)) == null);
+    try testing.expect((try walkStep(&cl, seq, &it, &finished, &interrupted, &msgs)) == null);
     try testing.expect(finished);
     // finished is final: no further read, however often it is asked
-    try testing.expect((try walkStep(&cl, seq, &it, &finished, &msgs)) == null);
+    try testing.expect((try walkStep(&cl, seq, &it, &finished, &interrupted, &msgs)) == null);
     try testing.expectEqual(@as(u32, 1), cl.sock.recvs);
 }
 
@@ -1809,9 +1850,10 @@ test "mutation 2026-11-27: walkStep: an ACK ends the walk, an errno is noted and
         var cl: ScriptEthtool = .{ .sock = .{ .portid = pid, .dgrams = &[_][]const u8{ack.items} }, .family_id = family };
         var it: codec.MessageIterator = .{ .buf = &.{} };
         var finished = false;
+        var interrupted = false;
         var msgs: u32 = 0;
-        try testing.expect((try walkStep(&cl, seq, &it, &finished, &msgs)) == null);
-        try testing.expect((try walkStep(&cl, seq, &it, &finished, &msgs)) == null);
+        try testing.expect((try walkStep(&cl, seq, &it, &finished, &interrupted, &msgs)) == null);
+        try testing.expect((try walkStep(&cl, seq, &it, &finished, &interrupted, &msgs)) == null);
         try testing.expectEqual(@as(u32, 1), cl.sock.recvs);
         try testing.expectEqual(@as(u32, 0), cl.noted);
     }
@@ -1824,8 +1866,9 @@ test "mutation 2026-11-27: walkStep: an ACK ends the walk, an errno is noted and
         var cl: ScriptEthtool = .{ .sock = .{ .portid = pid, .dgrams = &[_][]const u8{err.items} }, .family_id = family };
         var it: codec.MessageIterator = .{ .buf = &.{} };
         var finished = false;
+        var interrupted = false;
         var msgs: u32 = 0;
-        try testing.expectError(error.AccessDenied, walkStep(&cl, seq, &it, &finished, &msgs));
+        try testing.expectError(error.AccessDenied, walkStep(&cl, seq, &it, &finished, &interrupted, &msgs));
         try testing.expectEqual(@as(u32, 1), cl.noted);
     }
     var over: std.ArrayList(u8) = .empty;
@@ -1835,8 +1878,9 @@ test "mutation 2026-11-27: walkStep: an ACK ends the walk, an errno is noted and
         var cl: ScriptEthtool = .{ .sock = .{ .portid = pid, .dgrams = &[_][]const u8{over.items} }, .family_id = family };
         var it: codec.MessageIterator = .{ .buf = &.{} };
         var finished = false;
+        var interrupted = false;
         var msgs: u32 = 0;
-        try testing.expectError(error.SystemResources, walkStep(&cl, seq, &it, &finished, &msgs));
+        try testing.expectError(error.SystemResources, walkStep(&cl, seq, &it, &finished, &interrupted, &msgs));
     }
 }
 
@@ -2076,4 +2120,99 @@ test "mutation 2026-11-27: an unprivileged SET is answered AccessDenied, and a S
         },
         else => return error.SkipZigTest,
     };
+}
+
+test "a dump the kernel marks interrupted, or ends with an errno, is not returned as complete" {
+    const gpa = testing.allocator;
+    const pid: u32 = 9;
+    const seq: u32 = 3;
+    const family: u16 = 0x17;
+    const nomem = -@as(i32, @backingInt(linux.E.NOMEM));
+    const cases = [_]struct { flags: u16, done_flags: u16, done: i32, want: ?RequestError }{
+        .{ .flags = codec.NLM_F_DUMP_INTR, .done_flags = 0, .done = 0, .want = error.InconsistentDump },
+        .{ .flags = 0, .done_flags = codec.NLM_F_DUMP_INTR, .done = 0, .want = error.InconsistentDump },
+        .{ .flags = 0, .done_flags = 0, .done = nomem, .want = error.SystemResources },
+        // The errno wins over the flag.
+        .{ .flags = codec.NLM_F_DUMP_INTR, .done_flags = 0, .done = nomem, .want = error.SystemResources },
+        .{ .flags = 0, .done_flags = 0, .done = 0, .want = null },
+    };
+    for (cases) |c| {
+        var d: std.ArrayList(u8) = .empty;
+        defer d.deinit(gpa);
+        const hdr = try codec.appendHeader(gpa, &d, family, codec.NLM_F_MULTI | c.flags, seq, pid);
+        try d.appendSlice(gpa, &.{ 1, 1, 0, 0 });
+        codec.finishHeader(&d, hdr);
+        const term = try codec.appendHeader(gpa, &d, codec.NLMSG_DONE, codec.NLM_F_MULTI | c.done_flags, seq, pid);
+        var word: [4]u8 = undefined;
+        std.mem.writeInt(i32, &word, c.done, @import("builtin").cpu.arch.endian());
+        try d.appendSlice(gpa, &word);
+        codec.finishHeader(&d, term);
+
+        var cl: ScriptEthtool = .{ .sock = .{ .portid = pid, .dgrams = &[_][]const u8{d.items} }, .family_id = family };
+        var it: codec.MessageIterator = .{ .buf = &.{} };
+        var finished = false;
+        var interrupted = false;
+        var msgs: u32 = 0;
+        var records: u32 = 0;
+        const result: ?RequestError = while (walkStep(&cl, seq, &it, &finished, &interrupted, &msgs)) |m| {
+            if (m == null) break null;
+            records += 1;
+        } else |err| err;
+        try testing.expectEqual(c.want, result);
+        // A record flagged interrupted is not handed to the caller.
+        if (c.flags == 0) try testing.expectEqual(@as(u32, 1), records) else try testing.expectEqual(@as(u32, 0), records);
+    }
+}
+
+test "a dump given up part way does not make the next one Busy" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // nlctrl stands in for the family: it always exists, needs no privilege and
+    // its dump takes more than one receive.
+    const sock = genl.Socket.open(testing.allocator) catch return error.SkipZigTest;
+    var cl: Ethtool = .{ .sock = sock, .family_id = 0x10 };
+    defer cl.close();
+
+    const msg = try genl.buildListFamiliesRequest(testing.allocator, cl.sock.nextSeq());
+    defer testing.allocator.free(msg);
+    try cl.sock.send(msg); // and never read: the kernel's dump stays running
+
+    const replies = try cl.raw(.{ .cmd = 3, .version = 1, .dump = true });
+    defer Ethtool.freeRawReplies(testing.allocator, replies);
+    try testing.expect(replies.len > 1);
+}
+
+test "raw refuses attributes the netlink length field cannot count" {
+    const sock = genl.Socket.open(testing.allocator) catch return error.SkipZigTest;
+    var cl: Ethtool = .{ .sock = sock, .family_id = 0x10 };
+    defer cl.close();
+    // The length is checked before a byte of the slice is read.
+    var byte: [1]u8 = .{0};
+    const huge = @as([*]u8, &byte)[0 .. max_raw_attrs + 1];
+    try testing.expectError(error.InvalidRequest, cl.raw(.{ .cmd = 3, .attrs = huge }));
+}
+
+test "a walk that saw an interrupted message yields no later record" {
+    const gpa = testing.allocator;
+    const family: u16 = 0x19;
+    const seq: u32 = 5;
+    const pid: u32 = 100;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, family, codec.NLM_F_MULTI | codec.NLM_F_DUMP_INTR, seq, pid);
+    try list.appendSlice(gpa, &.{ 1, 1, 0, 0 });
+    codec.finishHeader(&list, hdr);
+    // the kernel marks only what it wrote after noticing; this one is not marked
+    const clean = try codec.appendHeader(gpa, &list, family, codec.NLM_F_MULTI, seq, pid);
+    try list.appendSlice(gpa, &.{ 1, 1, 0, 0 });
+    codec.finishHeader(&list, clean);
+    const done = try codec.appendHeader(gpa, &list, codec.NLMSG_DONE, codec.NLM_F_MULTI, seq, pid);
+    try list.appendSlice(gpa, &.{ 0, 0, 0, 0 });
+    codec.finishHeader(&list, done);
+
+    var cl: MockEthtool = .{ .sock = .{ .portid = pid, .datagram = list.items }, .family_id = family };
+    var it: codec.MessageIterator = .{ .buf = &.{} };
+    var finished = false;
+    var interrupted = false;
+    var msgs: u32 = 0;
+    try testing.expectError(error.InconsistentDump, walkStep(&cl, seq, &it, &finished, &interrupted, &msgs));
 }

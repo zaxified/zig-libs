@@ -526,8 +526,8 @@ fn kprobeRetprobeBit() u6 {
     return std.fmt.parseInt(u6, text[prefix.len..], 10) catch 0;
 }
 
-/// Read at most `buf.len` bytes of a small sysfs file. `null` on any failure
-/// (missing file, no permission, read error) — every caller treats "could not
+/// A small sysfs file, whole. `null` on any failure (missing file, no
+/// permission, read error, a file longer than `buf`) — every caller treats "could not
 /// read" as "this kernel feature is unavailable", never as a hard error.
 fn readSmallFile(path: [*:0]const u8, buf: []u8) ?[]u8 {
     const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -546,10 +546,18 @@ fn readSmallFile(path: [*:0]const u8, buf: []u8) ?[]u8 {
             .INTR => continue,
             else => return null,
         }
-        if (r == 0) break;
+        if (r == 0) return buf[0..n];
         n += r;
     }
-    return buf[0..n];
+    var more: [1]u8 = undefined;
+    while (true) {
+        const r = linux.read(fd, &more, 1);
+        switch (linux.errno(r)) {
+            .SUCCESS => return if (r == 0) buf[0..n] else null,
+            .INTR => continue,
+            else => return null,
+        }
+    }
 }
 
 // ── the perf-event-backed probe handle (uprobe / tracepoint) ────────────────
@@ -2731,4 +2739,14 @@ test "no-panic: a symbol offset that leaves the file offsets" {
         -1,
         .{ .symbol_offset = std.math.maxInt(u64) },
     ));
+}
+
+test "a small file is read whole or not at all" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var exact: [6]u8 = undefined;
+    try testing.expectEqualStrings("Linux\n", readSmallFile("/proc/sys/kernel/ostype", &exact).?);
+    var short: [5]u8 = undefined;
+    try testing.expectEqual(null, readSmallFile("/proc/sys/kernel/ostype", &short));
+    var long: [64]u8 = undefined;
+    try testing.expectEqualStrings("Linux\n", readSmallFile("/proc/sys/kernel/ostype", &long).?);
 }

@@ -6,11 +6,11 @@
 
 **Scope:** core — fontTools 4.61.1 `subset` (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1175/1235, 60 eq) · src 3245389970e3ca4e
+**Audit:** review 2026-12-19 · mutation 2026-12-23 (1185/1245, 60 eq) · src 0df8704810a784ea
 
 **Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public · panic 2026-12-22 (sweep of every pub entry point, `Font`, `GlyphSet`, `subset` and the readers behind them: one HIGH and six MED fixed, each shown by a test that failed before: a tangle of composites over empty glyphs walked 2^depth times from 1 KB, unused tuples of `gvar` read unbudgeted, overlapping `cmap` format 12 groups, a CFF glyph set running 65 536 tokens a glyph, 256 font dicts naming one Private DICT, a class context walking its coverage once a glyph; plus a 1 024-axis cap and 32-bit arithmetic)
 
-**Performance:** ref 0.01× fontTools 4.61.1 · fastest ? (worst of nine subsetting jobs, 0.0004–0.0097×; fontTools is Python; hb-subset, believed fastest, not installed and not measured) (measured 2026-12-22)
+**Performance:** ref 0.01× fontTools 4.61.1 · fastest 1.75× hb-subset 12.3.2 (worst row noto_cjk_pdf; 0.13–1.75× over eight subsetting jobs) (measured 2026-12-23)
 
 **Known defects:** none recorded
 
@@ -22,8 +22,8 @@ Surveyed 2026-12-22 per `SURVEY-PLAYBOOK.md`; stars and pushes from the GitHub A
 module's README names **typst's `subsetter`** as the model for the shape of the result and
 **fontTools** as the oracle; the survey makes **fontTools the reference** (it is what a user
 compares a subset with, and the oracle already runs against it) and typst's crate the same-purpose
-peer. The field's fastest is believed to be HarfBuzz's `hb-subset` (C++): *inferred, no bench was run
-and none is kept here*. Licences: fontTools MIT (API), typst/subsetter "MIT and Apache 2.0" in the
+peer. The field's fastest is taken to be HarfBuzz's `hb-subset` (C++), measured beside fontTools since
+2026-12-23 (Verification, "Performance"); typst's crate is not measured. Licences: fontTools MIT (API), typst/subsetter "MIT and Apache 2.0" in the
 README (API: Apache-2.0), fontations and Allsorts Apache-2.0 (API), fontkit MIT (API), HarfBuzz
 `COPYING` read: "the so-called Old MIT license" (the API reports `NOASSERTION`). **No source of any
 entry was read**; READMEs, documentation pages and API descriptions only.
@@ -47,14 +47,13 @@ font dicts); web fonts accepted by the sanitiser of Chrome and Firefox (OTS 9.2.
 refusal of damaged fonts; WOFF 2.0 whose transformed `glyf` is fontTools' byte for byte (2026-12-22);
 web fonts whose GSUB closure and GSUB, GPOS and GDEF are fontTools' line for line on six real fonts
 (2026-12-22).
-**Speed:** 100 to 2,300 times faster than
-fontTools on the same jobs (Verification, "Performance"); that is a comparison with a Python library,
-not with the field's fastest, and hb-subset, believed to be that, is not measured: no claim against
-it. · **Where we are behind:** the layout features are fontTools' defaults, not
+**Speed:** 75 to 2,000 times faster than
+fontTools on the same jobs, and 0.13 to 1.75 times hb-subset's time (Verification, "Performance"):
+faster for a TrueType or CFF PDF subset of Latin text, slower for web fonts, CJK and instances. · **Where we are behind:** the layout features are fontTools' defaults, not
 chosen by the caller, and variation data in layout tables is dropped (an instance's layout is the
 default location's); variable TrueType fonts are pinned to a static instance (2026-12-22), but not
-limited to a smaller range, and variable CFF2 fonts are refused; no `hmtx` transform in WOFF 2.0,
-no bench against hb-subset or typst's crate (→ Backlog items).
+limited to a smaller range, and variable CFF2 fonts are refused; up to 1.75 times hb-subset's time;
+no bench against typst's crate (→ Roadmap).
 
 ## What this module is, and what it is not
 
@@ -189,6 +188,9 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     (and `head` says so), or short offsets would overflow in the decoder. `totalSfntSize` is the
     font file with that bound for `glyf` (the spec makes it a hint; OTS needs it at least the
     WOFF's length).
+  - **`hmtx` transform (`Options.woff2_hmtx`, 2026-12-23):** off by default, as in fontTools. Each
+    of the two bearing arrays is left out when all its bearings equal the glyph's `xMin` (0 for a
+    glyph without contours); the table and fontTools' are compared byte for byte.
   - **WOFF 1.0:** each table zlib-compressed (std's `flate`, level 6 as fontTools) when that is
     smaller, `head` stored as it is (fontTools), tables 4-aligned, the font file's check sums;
     a decoder gets the font file of `.sfnt` back byte for byte.
@@ -698,30 +700,33 @@ writing the list: `desubroutinize` kept a global subroutine's inlined body acros
 
 ### Performance
 
-`zig build bench-fontsubset` (`tools/bench.zig`, ReleaseFast, with `tools/bench_fonttools.py`;
-fontTools 4.61.1 on Python 3.14.4, 2026-12-22). One operation on both sides: font bytes in memory
-in, `Font.parse` or `TTFont`, the glyph set of a text, the subset, the font file in memory, and its
-glyph count, which must agree. Interpreter start and imports (180 ms here) are **not** counted.
-fontTools pins a variable font after subsetting it, its cheaper order. The two sides alternate for
-three rounds; a round keeps the best of five batches here and of three (two over a second) for
-fontTools. Median of the rounds, spread = (slowest - fastest) / median, wall time, on a machine
-with a load of about 11 from other work (no core to itself), so read one digit.
+`zig build bench-fontsubset` (`tools/bench.zig`, ReleaseFast, with `tools/bench_fonttools.py` and
+`tools/bench_hbsubset.c`; fontTools 4.61.1 on Python 3.14.4, HarfBuzz 12.3.2, 2026-12-23). One
+operation on every side: font bytes in memory in, open, the glyph set of a text, the subset, the
+font file in memory, and its glyph count, which agreed in every job. Interpreter and process start
+and Python's imports are **not** counted. fontTools pins a variable font after subsetting it, its
+cheaper order. The sides alternate for three rounds; a round keeps the best of five batches here
+and for hb-subset and of three (two over a second) for fontTools. Median of the rounds, spread =
+(slowest - fastest) / median, wall time, on cores of its own (the machine's load was 16 on the
+others).
 
-| job (glyphs) | ours | spread | fontTools | spread | ours/fontTools |
-|---|--:|--:|--:|--:|--:|
-| DejaVuSans, Latin, web font (84) | 0.49 ms | 31 % | 137 ms | 31 % | 0.0036 |
-| DejaVuSans, Latin, PDF (79) | 16 µs | 32 % | 37 ms | 47 % | 0.0004 |
-| Inter Regular (CFF), Latin, web (105) | 4.3 ms | 10 % | 440 ms | 14 % | 0.0097 |
-| Inter Regular (CFF), Latin, PDF (71) | 97 µs | 31 % | 54 ms | 32 % | 0.0018 |
-| Noto Sans CJK Bold, 300 ideographs, web (433) | 9.6 ms | 1 % | 1.04 s | 5 % | 0.0093 |
-| Noto Sans CJK Bold, 300 ideographs, PDF (301) | 6.4 ms | 5 % | 825 ms | 32 % | 0.0078 |
-| Ubuntu variable, wght 600 wdth 90, web (109) | 4.3 ms | 4 % | 1.50 s | 12 % | 0.0029 |
-| Ubuntu variable, wght 600 wdth 90, PDF (81) | 0.57 ms | 2 % | 101 ms | 13 % | 0.0056 |
+| job (glyphs) | ours | spread | fontTools | spread | hb-subset | spread | ours/fontTools | ours/hb-subset |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| DejaVuSans, Latin, web font (84) | 0.31 ms | 2 % | 86 ms | 3 % | 0.28 ms | 6 % | 0.0036 | 1.12 |
+| DejaVuSans, Latin, PDF (79) | 13 µs | 2 % | 28 ms | 2 % | 101 µs | 6 % | 0.0005 | 0.13 |
+| Inter Regular (CFF), Latin, web (105) | 4.1 ms | 2 % | 312 ms | 8 % | 3.1 ms | 7 % | 0.0130 | 1.32 |
+| Inter Regular (CFF), Latin, PDF (71) | 51 µs | 1 % | 46 ms | 24 % | 343 µs | 3 % | 0.0011 | 0.15 |
+| Noto Sans CJK Bold, 300 ideographs, web (433) | 6.2 ms | 1 % | 625 ms | 5 % | 4.9 ms | 4 % | 0.0099 | 1.26 |
+| Noto Sans CJK Bold, 300 ideographs, PDF (301) | 4.2 ms | 1 % | 394 ms | 8 % | 2.4 ms | 4 % | 0.0106 | 1.75 |
+| Ubuntu variable, wght 600 wdth 90, web (109) | 2.6 ms | 1 % | 687 ms | 2 % | 1.9 ms | 0 % | 0.0038 | 1.35 |
+| Ubuntu variable, wght 600 wdth 90, PDF (81) | 0.35 ms | 1 % | 49 ms | 1 % | 0.26 ms | 1 % | 0.0071 | 1.35 |
 
-Opening the font alone (not part of the ratio; fontTools reads tables lazily and here the character
-map): DejaVuSans 0.39 µs against 8.5 ms, Inter 1.1 µs against 11 ms, Noto CJK 4.4 µs against 98 ms,
-Ubuntu 0.89 µs against 3.3 ms. The run takes about a minute and a half with the build done. The
-fonts are the system's; a job whose font is missing fails.
+Opening the font alone (not part of the ratios): DejaVuSans 0.39 µs against 7.1 ms (fontTools) and
+0.78 µs (hb-subset), Inter 0.54 µs against 5.7 ms and 0.79 µs, Noto CJK 2.6 µs against 60 ms and
+0.89 µs, Ubuntu 0.54 µs against 1.7 ms and 0.89 µs. The fonts are the system's; a job whose font is
+missing fails.
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 10 of 10 killed (the `hmtx` transform). Two survived the first run: an `hmtx` longer than its metrics, and a glyph of no contours with a box.
 
 ## What is deliberately not done
 
@@ -736,6 +741,10 @@ fonts are the system's; a job whose font is missing fails.
 None.
 
 ## Backlog / deferred
+
+None.
+
+## Roadmap
 
 - ~~CFF outlines (`FontFile3`): subsetting charstrings and turning SID- into CID-keyed CFF.~~
   **Done 2026-12-22**: CFF (version 1) fonts are read and subset CID-keyed, subroutines pruned
@@ -781,13 +790,13 @@ None.
 - ~~**WOFF2 (and WOFF) for the web font**~~ **Done 2026-12-22**: `Options.flavor` `.woff2` (Brotli
   quality 11, `glyf`/`loca` transform byte-identical to fontTools') and `.woff` (zlib); fontTools
   and OTS accept both (Design decisions, Anchoring).
-- **The WOFF 2.0 `hmtx` transform (§5.4)**: left side bearings equal to the glyph's xMin are left
-  out. fontTools leaves it off by default (we follow it). A few hundred bytes on a subset. Effort S; oracle fontTools with `transform_tables={"glyf","loca","hmtx"}`.
-- No-panic sweep 2026-12-22 (LOW, not fixed): the budget of an instance's points (2^24 plus 64 a byte of `glyf` and `gvar`) is a bound of time, and also of memory: a font of ~100 KB that spends all of it holds around a gigabyte in the instance's arena (each point a few dozen bytes). A real font spends a small part. Lower it when a caller with less memory needs the refusal, or take the bound from the memory limit it knows.
-- **A bench against hb-subset and typst's subsetter** (fontTools is measured, Verification,
-  "Performance"; the card says `fastest ?`): the same jobs, hb-subset through a C driver, both
-  counted the same way. Needs HarfBuzz's subset library installed. Effort S.
-- ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The four items above are the
+- ~~**The WOFF 2.0 `hmtx` transform (§5.4)**~~ **Done 2026-12-23**: `Options.woff2_hmtx` (Design
+  decisions).
+- **Time against `hb-subset`** (up to 1.75 times, CJK for PDF; web fonts and instances 1.1 to
+  1.35): profile the CFF and `glyf` paths of those jobs. Effort M.
+- **A bench against typst's subsetter** (the same jobs through a Rust driver; fontTools and
+  hb-subset are measured). Effort S; needs the crate fetched.
+- ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The items above are the
   gaps the reference has and we lack; the existing items "drop CFF hints" and "desubroutinize"
   (fontTools, hb-subset, Allsorts) now have the same evidence. The rest:
   - **Deliberately not: `retain_gids`** (fontTools, hb-subset): the ids in the order of use are the

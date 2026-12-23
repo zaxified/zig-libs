@@ -6,7 +6,7 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1266/1286, 20 eq) · src bd9236a64023a39e
+**Audit:** review 2026-12-19 · mutation 2026-12-23 (1271/1291, 20 eq) · src 393d3b2afb3e4285
 
 **Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging, PNG input and annotation calls included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole; every annotation that is not a link has the print flag and an appearance that is a form) · ct n/a — a document for people to read · panic 2026-12-22 (every pub entry point read; unknown ids, double end/finish, a tile page deinit and a pattern matrix overflow fixed; 2 LOW noted)
 
@@ -731,11 +731,6 @@ None.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `finish` checks every link name against every
-destination, and `destination` every name against the ones before it, so both cost the square of their
-number (matters from some 10^4 names). `Page.freeText` on a box whose edges pass ±1e9 is refused only by the
-annotation's own check, after the glyphs were recorded: the refusal is `BadNumber` as it should be, but the
-font stays named in the document.
 Adopted from the survey of 2026-12-22 (the reference or most of the field has it; first the ones a report or an invoice
 meets soonest):
 
@@ -762,14 +757,10 @@ meets soonest):
   annotations~~ — done 2026-12-22 (same section, "Free text, line, square, circle"). Left out: the popup, ink, stamp and
   file-attachment annotations (nobody asked; effort S each), and for the free text automatic wrapping, alignment and rich
   text (effort S to M).
-- **Colour fonts** (COLR/CPAL, SVG and bitmap glyphs; krilla): needs `fontsubset` to keep and read the tables and
-  the writer to paint the glyphs as XObjects or Type 3. Effort L; reopen with a consumer that shows emoji.
 - ~~PDF/A-2 (b, u, a)~~ — done 2026-12-22 (same section). PDF/A-1 (part 1 of ISO 19005): **not planned while the module writes
   transparency** (opacity, blend modes, soft-masked images with alpha, `ca`/`CA`/`BM` in `/ExtGState`: ISO 19005-1 6.4 forbids
   all of it), and it has no level U; it would need a mode that refuses every call that makes transparency, and a soft-mask-free
   image path. krilla writes A-1 to A-4, printpdf A-1b and A-2b. PDF/A-4 needs PDF 2.0: not planned.
-- Kerning (`TJ`), once `fontsubset` reads `GPOS` (gopdf, fpdf2 with shaping, pdfkit via fontkit have it; krilla's
-  README does not mention kerning or shaping).
 - ~~PDF/A-3 level U and A~~ — done 2026-12-22 (see "Tagged PDF and PDF/A-3 levels U and A").
 - ~~Tagged PDF for screen readers~~ — done 2026-12-22 (same section). Left out of it: custom types and `RoleMap`, `Caption`/`THead`/`TBody`, `Form`, `ActualText`, `RowSpan`/`ColSpan`.
 - ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (`sh` inside a clip does the same; tiling patterns are done), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
@@ -800,6 +791,17 @@ meets soonest):
   - **Nobody does this** *(inferred from the READMEs read)*: a statement and a test that the same calls give the same
     bytes; a veraPDF-run claim file for each of PDF/A-3b, 3u, 3a and PDF/UA-1 with refused negatives in the repository.
 
+The LOW items of the sweep (2026-12-23): link names and destinations are looked up in a set, so
+`destination` and `finish` are linear in their number; `freeText` checks the edges of its
+rectangle before it records a glyph.
+
+## Roadmap
+
+- **Colour fonts** (COLR/CPAL, SVG and bitmap glyphs; krilla): needs `fontsubset` to keep and read the tables and
+  the writer to paint the glyphs as XObjects or Type 3. Effort L; reopen with a consumer that shows emoji.
+- **Kerning** (`TJ`), once `fontsubset` reads `GPOS` (gopdf, fpdf2 with shaping, pdfkit via fontkit have it; krilla's
+  README does not mention kerning or shaping).
+
 ## No-panic sweep 2026-12-22
 
 Every pub entry point was read for two things: data and limits come back as errors, and no check of a
@@ -815,3 +817,5 @@ on a zero offset in the object writers are internal: the guards above keep every
 
 **Delta mutation 2026-12-22:** 16 mutants over the changed lines, all killed (run again after `fontInfo`
 returned `BadFont` in place of a panic, which no test could observe).
+
+**Mutation 2026-12-23** (delta of the changed lines, schemata): 5 of 5 killed (destination names, the far corner of a free text). One survived the first run: the upper corner out of bounds with the lower one inside.

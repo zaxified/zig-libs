@@ -116,11 +116,11 @@ pub const Version = struct {
     value_len: u8 = 0,
 
     pub fn name(v: *const Version) []const u8 {
-        return v.name_buf[0..v.name_len];
+        return v.name_buf[0..@min(v.name_len, v.name_buf.len)];
     }
 
     pub fn value(v: *const Version) []const u8 {
-        return v.value_buf[0..v.value_len];
+        return v.value_buf[0..@min(v.value_len, v.value_buf.len)];
     }
 };
 
@@ -137,20 +137,20 @@ pub const Info = struct {
     versions: []Version = &.{},
 
     pub fn driverName(i: *const Info) []const u8 {
-        return i.driver_name_buf[0..i.driver_name_len];
+        return i.driver_name_buf[0..@min(i.driver_name_len, i.driver_name_buf.len)];
     }
 
     /// The device's serial number, usually the PCI DSN. **Personally
     /// identifying for a machine** — it is stable across reinstalls — so treat
     /// it the way you would a MAC address.
     pub fn serialNumber(i: *const Info) []const u8 {
-        return i.serial_buf[0..i.serial_len];
+        return i.serial_buf[0..@min(i.serial_len, i.serial_buf.len)];
     }
 
     /// The *board's* serial number, which on a multi-port card is shared by
     /// every function on it.
     pub fn boardSerialNumber(i: *const Info) []const u8 {
-        return i.board_serial_buf[0..i.board_serial_len];
+        return i.board_serial_buf[0..@min(i.board_serial_len, i.board_serial_buf.len)];
     }
 
     /// The first version of `kind` named `n`, or null.
