@@ -548,11 +548,13 @@ test "limits" {
         try testing.expectEqual(L.max_text, diag.limit.?);
     }
     const long = "<c t=\"inlineStr\"><is><t>" ++ @as([]const u8, &@as([3000]u8, @splat('x'))) ++ "</t></is></c>";
-    const two_rows: [4]File = .{ package_rels, workbook_rels, workbook, sheet("<row>" ++ long ++ long ++ "</row><row>" ++ long ++ long ++ "</row>") };
+    const four = long ++ long ++ long ++ long;
+    const two_rows: [4]File = .{ package_rels, workbook_rels, workbook, sheet("<row>" ++ four ++ "</row><row>" ++ four ++ "</row>") };
     const long_file = try pack(gpa, &two_rows);
     defer gpa.free(long_file);
-    gpa.free(try dump(gpa, long_file, .{ .max_row_bytes = 6000 }));
-    try expectLimit(.max_row_bytes, &two_rows, .{ .max_row_bytes = 5999 });
+    gpa.free(try dump(gpa, long_file, .{ .max_row_bytes = 12_000 }));
+    // One row alone: what it left in the buffer it has outgrown counts too.
+    try expectLimit(.max_row_bytes, &.{ package_rels, workbook_rels, workbook, sheet("<row>" ++ four ++ "</row>") }, .{ .max_row_bytes = 11_999 });
     // The size of the largest part is enough.
     gpa.free(try dump(gpa, long_file, .{ .max_part_bytes = two_rows[3][1].len }));
     try expectLimit(.max_part_bytes, &two_rows, .{ .max_part_bytes = two_rows[3][1].len - 1 });
@@ -718,6 +720,38 @@ test "what is not known, or not of the part's namespace, is passed over" {
     try expectDump("1: A=1\n", &.{ package_rels, workbook_rels, .{ "xl/workbook.xml", "<workbook xmlns:r=\"" ++ r_ns ++ "\"><sheets><sheet name=\"S\" r:id=\"rId1\" r:other=\"rId3\"/></sheets></workbook>" }, sheet("<row><c><v>1</v></c></row>") });
     // Shared strings that are not in the package, though a part has their name.
     _ = try expectFail(error.MalformedPart, &.{ package_rels, .{ "xl/_rels/workbook.xml.rels", rels ++ good_sheet ++ "<Relationship Id=\"rId2\" Type=\"x/sharedStrings\" Target=\"sharedStrings.xml\" TargetMode=\"External\"/></Relationships>" }, workbook, sheet("<row><c t=\"s\"><v>0</v></c></row>"), strings("<si/>") }, .{});
+}
+
+test "a part's name: exactly, else the first without case; a sheet without a part has none" {
+    const gpa = testing.allocator;
+    const named = struct {
+        fn named(comptime part: []const u8, comptime sheet_name: []const u8) File {
+            return .{ part, "<workbook xmlns:r=\"" ++ r_ns ++ "\"><sheets><sheet name=\"" ++ sheet_name ++ "\" r:id=\"a\"/></sheets></workbook>" };
+        }
+    }.named;
+    // A sheet that is elsewhere, and an entry without a name.
+    const outside: File = .{ "xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"a\" Type=\"x/worksheet\" Target=\"x.xml\" TargetMode=\"External\"/></Relationships>" };
+    const nothing: File = .{ "$", "<worksheet/>" };
+    const cases = [_][5]File{
+        .{ package_rels, outside, nothing, named("XL/workbook.xml", "loose"), named("xl/workbook.xml", "right") },
+        .{ package_rels, outside, nothing, named("XL/workbook.xml", "right"), named("XL/WORKBOOK.xml", "loose") },
+    };
+    for (&cases) |*files| {
+        const file = try pack(gpa, files);
+        defer gpa.free(file);
+        // The writer of archives refuses an empty name: `$` becomes the comment.
+        var from: usize = 0;
+        while (std.mem.findPos(u8, file, from, "PK\x01\x02")) |i| : (from = i + 4) {
+            if (file[i + 46] != '$') continue;
+            std.mem.writeInt(u16, file[i + 28 ..][0..2], 0, .little);
+            std.mem.writeInt(u16, file[i + 32 ..][0..2], 1, .little);
+        }
+        const source: xlsx.MemorySource = .{ .bytes = file };
+        var book = try xlsx.Reader.init(gpa, source.source(), .{});
+        defer book.deinit();
+        try testing.expectEqualStrings("right", book.sheets[0].name);
+        try testing.expectError(error.MissingPart, book.openSheet(0));
+    }
 }
 
 test "styles: what a cell format says, and what it leaves open" {
