@@ -1690,15 +1690,13 @@ const Lent = struct {
     fba: std.heap.FixedBufferAllocator,
 
     fn init() !Lent {
-        // global-alloc-ok: a test fixture that takes whole pages, to make them unreadable
-        const pages = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 256 * 1024);
+        const pages = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 256 * 1024); // global-alloc-ok: a test fixture that takes whole pages, to make them unreadable
         return .{ .pages = pages, .fba = .init(pages) };
     }
 
     fn deinit(l: *Lent) void {
         std.process.protectMemory(l.pages, .{ .read = true, .write = true }) catch return; // leaked, in a test
-        // global-alloc-ok: a test fixture that takes whole pages, to make them unreadable
-        std.heap.page_allocator.free(l.pages);
+        std.heap.page_allocator.free(l.pages); // global-alloc-ok: a test fixture that takes whole pages, to make them unreadable
     }
 
     fn revoke(l: *Lent) !void {
