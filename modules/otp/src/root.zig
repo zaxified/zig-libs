@@ -142,7 +142,9 @@ test "truncateCt equals the RFC 4226 indexed truncation for every offset" {
 /// RFC 4226 HOTP: `Truncate(HMAC-alg(key, counter)) mod 10^digits`,
 /// returned as a number. Left-zero-pad to `digits` when displaying (use
 /// `hotpFmt` / `fmtCode` for the exact ASCII form). `digits` must be in
-/// `min_digits..max_digits` (asserted).
+/// `min_digits..max_digits`: a caller contract, asserted, so a value outside
+/// it panics in a safe build and is undefined behaviour in ReleaseFast. Check
+/// untrusted settings first, or use `hotpFmt`, which refuses them.
 pub fn hotp(comptime alg: Algorithm, key: []const u8, counter: u64, digits: u5) u32 {
     std.debug.assert(digits >= min_digits and digits <= max_digits);
     return dynamicTruncate(alg, key, counter) % pow10[digits];
@@ -197,7 +199,9 @@ pub fn hotpFmt(comptime alg: Algorithm, key: []const u8, counter: u64, digits: u
 
 /// RFC 6238 §4.2: the time-step counter `T = floor((unix_time - t0) /
 /// period)`. Asserts `period != 0` and `unix_time >= t0` (this module
-/// takes unsigned unix time; pre-1970 clocks are out of scope).
+/// takes unsigned unix time; pre-1970 clocks are out of scope). Both are
+/// caller contracts: broken, they panic in a safe build and are undefined
+/// behaviour in ReleaseFast.
 pub fn timeStep(unix_time: u64, period: u32, t0: u64) u64 {
     std.debug.assert(period != 0);
     std.debug.assert(unix_time >= t0);
@@ -206,7 +210,9 @@ pub fn timeStep(unix_time: u64, period: u32, t0: u64) u64 {
 
 /// RFC 6238 TOTP: `HOTP(key, T)` with `T = floor((unix_time - t0) /
 /// period)`. RFC defaults: `period = 30`, `t0 = 0`. The caller supplies
-/// `unix_time` (no wall-clock is read here).
+/// `unix_time` (no wall-clock is read here). `digits`, `period` and
+/// `unix_time >= t0` are the contracts of `hotp` and `timeStep`: undefined
+/// behaviour in ReleaseFast when broken (`totpFmt` and `totpVerify` check).
 pub fn totp(comptime alg: Algorithm, key: []const u8, unix_time: u64, period: u32, t0: u64, digits: u5) u32 {
     return hotp(alg, key, timeStep(unix_time, period, t0), digits);
 }
@@ -237,6 +243,10 @@ pub fn totpFmt(comptime alg: Algorithm, key: []const u8, unix_time: u64, period:
 /// `unix_time < t0` return false instead of asserting (a verifier fed a wrong
 /// clock or a bad configuration must not crash, and must not accept). Steps
 /// past `maxInt(u64)` are skipped.
+///
+/// `skew_steps` is NOT capped: every call computes `2 * skew_steps + 1` HMACs,
+/// so it must be a small number from configuration (1 or 2), never anything a
+/// peer sends.
 pub fn totpVerify(comptime alg: Algorithm, key: []const u8, unix_time: u64, period: u32, t0: u64, digits: u5, code: u32, skew_steps: u32) bool {
     if (digits < min_digits or digits > max_digits or period == 0 or unix_time < t0) return false;
     const step = timeStep(unix_time, period, t0);

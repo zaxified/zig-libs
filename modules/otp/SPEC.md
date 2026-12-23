@@ -170,10 +170,11 @@ Format: Google Authenticator "Key Uri Format"
 
 **Delta mutation 2026-12-22 (sweep diff, 21 mutants):** the digits / code-range / period / clock checks of `fmtCode`, `hotpFmt`, `totpFmt`, `totpVerify`, `KeyUri.totpCode` / `hotpCode` (each dropped, and the boundary comparisons flipped), and the candidate-step arithmetic of `totpVerify` (both guards and the checked add); 20 killed, 1 equivalent (`step > skew` for `step >= skew`: at equality both arms give the same candidate), 0 open. Instruments deleted.
 
+**Unchecked arguments (2026-12-23).** `hotp`, `timeStep` and `totp` return a plain number, so their bounds are caller contracts, stated in the doc comments; every checked entry point in front of them validates first. `totpVerify` takes any `skew_steps` because it is configuration, never peer data, and the function returns only `bool`; the doc comment states the cost.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `hotp`, `timeStep` and `totp` (`src/root.zig`, the `std.debug.assert` calls on `digits`, `period != 0` and `unix_time >= t0`) return a plain number, so a bad argument is UB in ReleaseFast. They are documented caller contracts and every checked entry point in front of them (`*Fmt`, `totpVerify`, `KeyUri`) now validates first; an error-union return would break every caller, so this waits for an API revision.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `totpVerify` has no cap on `skew_steps` (a `u32`): `maxInt(u32)` is 2^33 HMACs. `hotpVerify` caps its window (`max_hotp_window`, `error.WindowTooLarge`). The value is caller configuration, never peer data; a cap needs a new failure channel (the function returns `bool`) and so a signature change.
+Nothing open.
 
 ## Anchoring
 
