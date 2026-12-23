@@ -103,9 +103,7 @@ const ShrinkCtx = struct {
             else => return false,
         };
         if (r.outcome != .violated) return false;
-        const err = r.violation.?.err;
-        if (err == error.OutOfMemory and self.target != error.OutOfMemory) return error.OutOfMemory;
-        return err == self.target;
+        return r.violation.?.err == self.target;
     }
 };
 
