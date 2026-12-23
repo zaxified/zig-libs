@@ -449,17 +449,6 @@ Missing and it matters, most-hit first:
 
 1. *BOUNCED (other):* **snarkjs's circuit hash and contribution proof:** needed for snarkjs's `zkey verify` to accept keys made or contributed here (§ 4b) — hit by a ceremony that mixes snarkjs and this module, not by proving. Black-box only; 29 340 hash constructions tried, so possibly infeasible without reading GPL source. Ideal: byte-identical `newZkey` and a `contribute` whose record snarkjs checks. Blocked: the only reference is snarkjs's GPL-3.0 source, which is not read.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `zkey.parse` accepts γ or δ at infinity** — `verifyingKey()` of such
-  a file verifies proofs it should not; only a key from a trusted source is meaningful (§ 5b), and `phase2.verify`
-  refuses both.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): writing a hand-built `ZKey`, `R1cs` or witness** — `zkey.write` casts
-  section lengths to `u32` and has no answer for an `order` with a section number outside 1 to 10; `ZKey.power` asserts
-  a nonzero domain; `circom.writeWitness` casts the count. Nothing a reader of this module returns gets there.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `R1cs.nPublic` and `phase2.newZkey` with counts near 2^32 set by
-  hand** — `parseR1cs` bounds them by the file's size.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `w[0] == 1` is not checked by `isSatisfied` and the provers** — a
-  witness with another constant proves nothing the verifier accepts; `parseWitness` checks it.
-
 ## Roadmap
 
 Project-size items (weeks of work each); not Backlog, they do not block the mutation campaign.

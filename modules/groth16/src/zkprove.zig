@@ -89,6 +89,9 @@ pub const Options = struct {
 /// a second proof with the same pair is `error.InvalidRandomizers` (it would
 /// leak the witness difference).
 ///
+/// Neither `w[0] == 1` nor that the witness satisfies the circuit is checked;
+/// the proof of one that does not is refused by the verifier.
+///
 /// The witness is the caller's to wipe. The body runs one frame down and the stack it dirtied is zeroed
 /// after it; the heap scratch (evaluations, the Pippenger limbs and buckets) is
 /// wiped before it goes back to `allocator`.

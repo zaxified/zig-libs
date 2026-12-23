@@ -530,6 +530,20 @@ test "zkey header refusals: protocol, prime, counts, domain, section size" {
     }
 }
 
+test "zkey: γ or δ at infinity is refused" {
+    const h2 = sectionAt(t1_zkey, 2).payload;
+    // Offsets of γ₂, δ₁, δ₂ in the header; the zero encoding is infinity.
+    for ([_][2]usize{ .{ 340, 128 }, .{ 468, 64 }, .{ 532, 128 } }) |at| {
+        var f = t1_zkey.*;
+        @memset(f[h2 + at[0] ..][0..at[1]], 0);
+        try expectZkeyError(error.DegenerateKey, &f);
+    }
+    var ok = t1_zkey.*;
+    @memset(ok[h2 + 84 ..][0..64], 0); // α₁ alone is not what this refuses
+    var z = try zkey.parse(testing.allocator, &ok);
+    z.deinit(testing.allocator);
+}
+
 test "zkey coefficient and contribution refusals" {
     const c4 = sectionAt(t1_zkey, 4).payload + 4; // first entry
     {

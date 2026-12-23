@@ -58,7 +58,10 @@ fn parseWitnessBody(allocator: Allocator, bytes: []const u8) Error![]Fr {
 }
 
 /// Writes a witness vector as a `.wtns` (what circom's witness generator
-/// writes), so a witness computed here can be handed to snarkjs.
+/// writes), so a witness computed here can be handed to snarkjs. The format
+/// counts in 32 bits: 2^32 values or more panic in a safe build and are
+/// undefined in ReleaseFast. Entry 0 is written as given; `parseWitness`
+/// refuses the file unless it is 1.
 pub fn writeWitness(w: *std.Io.Writer, witness: []const Fr) std.Io.Writer.Error!void {
     // The encoded values pass through this frame: one frame down, then a stack
     // wipe. What lands in `w`'s buffer and sink is the caller's.
@@ -75,7 +78,10 @@ fn writeWitnessBody(w: *std.Io.Writer, witness: []const Fr) std.Io.Writer.Error!
 }
 
 /// A circom constraint system. `system` borrows `terms` and `constraints`;
-/// everything is owned by this struct.
+/// everything is owned by this struct. `parseR1cs` bounds the counts by the
+/// file's size; in one written by hand `n_pub_out + n_pub_in + 1` must not
+/// exceed `n_wires`, or `nPublic` and `phase2.newZkey` overflow (a panic in a
+/// safe build, undefined in ReleaseFast).
 pub const R1cs = struct {
     n_wires: u32,
     n_pub_out: u32,
