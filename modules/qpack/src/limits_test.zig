@@ -8,6 +8,7 @@ const qpack = @import("root.zig");
 const hex = @import("rfc_test.zig").hex;
 const expectFields = @import("rfc_test.zig").expectFields;
 const wire = @import("wire.zig");
+const huffman = @import("huffman.zig");
 const Encoder = qpack.Encoder;
 const Decoder = qpack.Decoder;
 const gpa = testing.allocator;
@@ -556,4 +557,326 @@ fn exchangeUnderAllocationFailure(a: std.mem.Allocator) !void {
 
 test "every allocation failure leaves both ends freeable, without a leak" {
     try testing.checkAllAllocationFailures(gpa, exchangeUnderAllocationFailure, .{});
+}
+
+// ── boundaries ──────────────────────────────────────────────────────────────
+
+/// An encoder and a decoder with the same settings and nothing in flight: every
+/// instruction and acknowledgment arrives at once.
+const Loop = struct {
+    p: Pair,
+    d: Decoder,
+    back: std.ArrayList(u8) = .empty,
+
+    fn init(options: Encoder.Options, capacity: u32, blocked: u32) !Loop {
+        var p = try Pair.init(options, .{ .max_table_capacity = capacity, .max_blocked_streams = blocked });
+        errdefer p.deinit();
+        var d: Decoder = .init(gpa, .{ .max_table_capacity = capacity, .max_blocked_streams = blocked });
+        errdefer d.deinit();
+        // The Set Dynamic Table Capacity `Pair.init` dropped.
+        var set: std.ArrayList(u8) = .empty;
+        defer set.deinit(gpa);
+        if (capacity != 0) try wire.appendInt(gpa, &set, 0x20, 5, p.e.table.capacity);
+        try d.feedEncoderStream(set.items);
+        return .{ .p = p, .d = d };
+    }
+
+    fn deinit(l: *Loop) void {
+        l.p.deinit();
+        l.d.deinit();
+        l.back.deinit(gpa);
+    }
+
+    fn round(l: *Loop, stream: u62, fields: []const qpack.Field) !void {
+        l.p.section.clearRetainingCapacity();
+        l.p.ins.clearRetainingCapacity();
+        try l.p.e.encodeSection(stream, fields, &l.p.section, &l.p.ins);
+        try l.d.feedEncoderStream(l.p.ins.items);
+        var list = (try l.d.decodeSection(stream, l.p.section.items)).fields;
+        defer list.deinit(gpa);
+        try testing.expectEqual(fields.len, list.fields.len);
+        for (fields, list.fields) |want, got| {
+            try testing.expectEqualStrings(want.name, got.name);
+            try testing.expectEqualStrings(want.value, got.value);
+        }
+        l.back.clearRetainingCapacity();
+        try l.d.writeDecoderStream(&l.back);
+        try l.p.e.feedDecoderStream(l.back.items);
+    }
+};
+
+test "Required Insert Count wraps many times over a small table" {
+    var l = try Loop.init(.{}, 220, 4);
+    defer l.deinit();
+    var value: [8]u8 = undefined;
+    for (0..100) |i| {
+        const v = try std.mem.print(&value, "v{d}", .{i});
+        // The second sighting inserts once the table is full.
+        const f = [_]qpack.Field{.{ .name = "x-a", .value = v }};
+        try l.round(0, &f);
+        try l.round(4, &f);
+    }
+    try testing.expect(l.d.insertCount() > 2 * 2 * (220 / 32));
+}
+
+test "a section keeps the entries it refers to while it inserts" {
+    var l = try Loop.init(.{}, 200, 4);
+    defer l.deinit();
+    for ([_][]const u8{ "val-0", "val-1", "val-2", "val-3", "val-4" }) |v| {
+        l.p.ins.clearRetainingCapacity();
+        try testing.expect(try l.p.e.insert(.{ .name = "x-a", .value = v }, &l.p.ins));
+        try l.d.feedEncoderStream(l.p.ins.items);
+    }
+    l.back.clearRetainingCapacity();
+    try l.d.writeDecoderStream(&l.back);
+    try l.p.e.feedDecoderStream(l.back.items);
+    // 80 octets as an entry: seen once, so that the next sighting would insert.
+    const big: qpack.Field = .{ .name = "x-b", .value = "0123456789012345678901234567890123456789012" };
+    try l.round(0, &.{big});
+    try testing.expectEqual(@as(u64, 5), l.d.insertCount());
+    try l.round(4, &.{ .{ .name = "x-a", .value = "val-1" }, big });
+    try testing.expectEqual(@as(u64, 0), l.p.e.table.dropped);
+}
+
+test "a duplicate the decoder has not acknowledged is not referred to without blocking" {
+    var p = try Pair.init(.{ .policy = .dynamic_no_blocking }, .{ .max_table_capacity = 80 });
+    defer p.deinit();
+    try testing.expect(try p.e.insert(.{ .name = "a", .value = "1" }, &p.ins));
+    try testing.expect(try p.e.insert(.{ .name = "b", .value = "2" }, &p.ins));
+    try p.feed(&.{0x02});
+    // "a" is at the old end of a nearly full table: it is duplicated, and the
+    // section still refers to nothing unacknowledged.
+    try p.send(0, "b", "2");
+    try p.send(4, "a", "1");
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    try d.feedEncoderStream(&.{ 0x3f, 0x31, 0x41, 'a', 0x01, '1', 0x41, 'b', 0x01, '2' });
+    var r = try d.decodeSection(4, p.section.items);
+    try testing.expect(r == .fields);
+    r.fields.deinit(gpa);
+}
+
+test "which fields are inserted: size, room and second sighting" {
+    var p = try Pair.init(.{}, .{ .max_table_capacity = 128, .max_blocked_streams = 100 });
+    defer p.deinit();
+    // Above three quarters of the capacity: a literal.
+    const long: [70]u8 = @splat('l');
+    try p.send(0, "x", &long);
+    try testing.expectEqual(@as(u64, 0), p.e.table.insertCount());
+    // While there is room, on first sight.
+    try p.send(0, "a", "1");
+    try p.send(0, "b", "2");
+    try p.send(0, "c", "3");
+    try testing.expectEqual(@as(u64, 3), p.e.table.insertCount());
+    try p.feed(&.{ 0x80, 0x80, 0x80 });
+    // Full: not on first sight, on the second.
+    try p.send(4, "d", "4444444444");
+    try testing.expectEqual(@as(u64, 3), p.e.table.insertCount());
+    try p.send(4, "d", "4444444444");
+    try testing.expectEqual(@as(u64, 4), p.e.table.insertCount());
+}
+
+test "an entry that fits by evicting exactly what may go is inserted" {
+    var p = try Pair.init(.{}, .{ .max_table_capacity = 68, .max_blocked_streams = 100 });
+    defer p.deinit();
+    try testing.expect(try p.e.insert(.{ .name = "a", .value = "1" }, &p.ins));
+    try testing.expect(try p.e.insert(.{ .name = "b", .value = "2" }, &p.ins));
+    // Unacknowledged entries do not go.
+    try testing.expect(!(try p.e.insert(.{ .name = "c", .value = "3" }, &p.ins)));
+    try p.feed(&.{0x01});
+    try testing.expect(try p.e.insert(.{ .name = "c", .value = "3" }, &p.ins));
+    try testing.expectEqual(@as(u64, 1), p.e.table.dropped);
+}
+
+test "the encoder's index keeps the newest entry of a name and forgets evicted ones" {
+    var p = try Pair.init(.{}, .{ .max_table_capacity = 100, .max_blocked_streams = 100 });
+    defer p.deinit();
+    var value: [8]u8 = undefined;
+    for (0..50) |i| {
+        var name: [8]u8 = undefined;
+        const n = try std.mem.print(&name, "n{d}", .{i / 2});
+        const v = try std.mem.print(&value, "v{d}", .{i});
+        try testing.expect(try p.e.insert(.{ .name = n, .value = v }, &p.ins));
+        try p.feed(&.{0x01});
+        // Two entries of this size stay; the older of one name goes first.
+        // The maps hold exactly the names and pairs that are in the table.
+        const same_name = i % 2 == 1;
+        try testing.expectEqual(@as(usize, if (i == 0 or same_name) 1 else 2), p.e.name_index.count());
+        try testing.expectEqual(@as(u32, @intCast(p.e.table.entries.len)), p.e.pair_index.count());
+    }
+}
+
+test "insert and duplicate refuse what is not there" {
+    var p = try Pair.init(.{}, .{ .max_table_capacity = 100, .max_blocked_streams = 100 });
+    defer p.deinit();
+    try testing.expect(!(try p.e.insert(.{ .name = "x", .value = "y", .sensitive = true }, &p.ins)));
+    try testing.expect(!(try p.e.duplicate(0, &p.ins)));
+    try testing.expect(try p.e.insert(.{ .name = "a", .value = "1" }, &p.ins));
+    try testing.expect(!(try p.e.duplicate(1, &p.ins)));
+    try testing.expectEqual(@as(u64, 1), p.e.table.insertCount());
+    try testing.expectError(error.CapacityBlocked, p.e.setTableCapacity(0, &p.ins));
+    try p.feed(&.{0x01});
+    try p.e.setTableCapacity(0, &p.ins);
+    try testing.expectError(error.NotEnabled, p.e.insert(.{ .name = "a", .value = "1" }, &p.ins));
+}
+
+test "an Insert Count Increment past what was sent is refused after an acknowledgment too" {
+    var p = try Pair.init(.{}, .{ .max_table_capacity = 4096, .max_blocked_streams = 100 });
+    defer p.deinit();
+    try p.send(0, "a", "1");
+    try p.send(4, "b", "2");
+    try p.feed(&.{0x80});
+    try testing.expectError(error.DecoderStreamError, p.feed(&.{0x02}));
+}
+
+test "a stream stops counting against the blocking limit once its entries are acknowledged" {
+    var p = try Pair.init(.{}, .{ .max_table_capacity = 4096, .max_blocked_streams = 1 });
+    defer p.deinit();
+    try p.send(0, "a", "1");
+    try p.send(4, "b", "2");
+    try testing.expect(!p.dynamic());
+    // Stream 0's section stays unacknowledged, but nothing of it is unseen.
+    try p.feed(&.{0x02});
+    try p.send(8, "c", "3");
+    try testing.expect(p.dynamic());
+}
+
+test "a sensitive value under a name inserted by the same section" {
+    var l = try Loop.init(.{}, 4096, 4);
+    defer l.deinit();
+    const fields = [_]qpack.Field{
+        .{ .name = "x-k", .value = "public" },
+        .{ .name = "x-k", .value = "secret", .sensitive = true },
+    };
+    try l.round(0, &fields);
+    // Post-base name reference, N set: 0000 1 000, then the plain value.
+    try testing.expect(std.mem.endsWith(u8, l.p.section.items, &(.{ 0x08, 0x06 } ++ "secret".*)));
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    try d.feedEncoderStream(&.{ 0x3f, 0xe1, 0x1f });
+    try d.feedEncoderStream(l.p.ins.items);
+    var list = (try d.decodeSection(0, l.p.section.items)).fields;
+    defer list.deinit(gpa);
+    try testing.expect(!list.fields[0].sensitive);
+    try testing.expect(list.fields[1].sensitive);
+}
+
+test "encoder options and settings at their edges" {
+    var e: Encoder = .init(gpa, .{ .max_table_capacity = 1 << 30, .max_unacked_sections = 1 << 30 });
+    defer e.deinit();
+    try testing.expectEqual(qpack.max_table_capacity_limit, e.options.max_table_capacity);
+    try testing.expectEqual(qpack.max_unacked_sections_limit, e.options.max_unacked_sections);
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    // A peer without a table is told nothing.
+    try e.setPeerSettings(.{}, &ins);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+    var s: Encoder = .init(gpa, .{ .policy = .static_only });
+    defer s.deinit();
+    try s.setPeerSettings(.{ .max_table_capacity = 4096 }, &ins);
+    try testing.expectEqual(@as(usize, 0), ins.items.len);
+}
+
+test "decoder limits, exactly at and one past them" {
+    // Blocked bytes: a section of exactly the budget is held; cancelling it
+    // gives the budget back.
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 220, .max_blocked_streams = 4, .max_blocked_bytes = 1 });
+    defer d.deinit();
+    const blocked = [_]u8{ 0x02, 0x00, 0x80 };
+    try testing.expect((try d.decodeSection(1, &blocked)) == .blocked);
+    try testing.expectError(error.BlockedBytesExceeded, d.decodeSection(5, &blocked));
+    try d.cancelStream(1);
+    try testing.expect((try d.decodeSection(5, &blocked)) == .blocked);
+
+    // Decoder stream backlog.
+    var q: Decoder = .init(gpa, .{ .max_decoder_stream_bytes = 1 });
+    defer q.deinit();
+    try q.cancelStream(1);
+    try testing.expectError(error.DecoderStreamBacklog, q.cancelStream(2));
+
+    // A field with nothing in it is 32 octets.
+    var f: Decoder = .init(gpa, .{ .max_field_section_size = 32 });
+    defer f.deinit();
+    var list = (try f.decodeSection(1, &.{ 0x00, 0x00, 0x20, 0x00 })).fields;
+    try testing.expectEqual(@as(usize, 1), list.fields.len);
+    list.deinit(gpa);
+
+    // The largest encoded Required Insert Count (2 * MaxEntries) is a count.
+    var w: Decoder = .init(gpa, .{ .max_table_capacity = 220, .max_blocked_streams = 1 });
+    defer w.deinit();
+    try w.feedEncoderStream(&.{ 0x3f, 0xbd, 0x01, 0x41, 'a', 0x00 });
+    for (0..10) |_| try w.feedEncoderStream(&.{0x00});
+    try testing.expectEqual(@as(u64, 11), w.insertCount());
+    var last = (try w.decodeSection(1, &.{ 0x0c, 0x00, 0x80 })).fields;
+    last.deinit(gpa);
+}
+
+test "never-indexed post-base name reference" {
+    var d = try filled(.{});
+    defer d.deinit();
+    // Required Insert Count 2, Base 0, name of entry 0 (:authority), N set.
+    var list = (try d.decodeSection(1, &.{ 0x03, 0x81, 0x08, 0x01, 'v' })).fields;
+    defer list.deinit(gpa);
+    try testing.expectEqualStrings(":authority", list.fields[0].name);
+    try testing.expect(list.fields[0].sensitive);
+}
+
+test "encoder stream strings up to what an entry can hold, however they are coded" {
+    // Capacity 64: a value of 32 line feeds is 120 coded octets (30 bits each)
+    // and still a 32-octet value.
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 4096 });
+    defer d.deinit();
+    const lf: [32]u8 = @splat('\n');
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    try wire.appendInt(gpa, &ins, 0x20, 5, 64);
+    try wire.appendString(gpa, &ins, 0x40, 5, "", .never);
+    try wire.appendInt(gpa, &ins, 0x80, 7, 120);
+    try ins.ensureUnusedCapacity(gpa, 120);
+    huffman.encode(ins.unusedCapacitySlice()[0..120], &lf);
+    ins.items.len += 120;
+    try d.feedEncoderStream(ins.items);
+    try testing.expectEqual(@as(u64, 1), d.insertCount());
+
+    // The Huffman buffer grows with the capacity.
+    ins.clearRetainingCapacity();
+    try wire.appendInt(gpa, &ins, 0x20, 5, 4096);
+    const long: [200]u8 = @splat('a');
+    try wire.appendString(gpa, &ins, 0x40, 5, "n", .never);
+    try wire.appendString(gpa, &ins, 0x00, 7, &long, .auto);
+    try d.feedEncoderStream(ins.items);
+    try testing.expectEqual(@as(u64, 2), d.insertCount());
+    try testing.expectEqualStrings(&long, d.table.get(1).?.value());
+}
+
+test "a cut instruction leaves nothing behind once it is complete" {
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 4096 });
+    defer d.deinit();
+    const ins = [_]u8{ 0x3f, 0x45, 0x41, 'n', 0x08 } ++ "topsecrt".*;
+    try d.feedEncoderStream(ins[0..7]);
+    try d.feedEncoderStream(ins[7..]);
+    for (d.partial.allocatedSlice()) |b| try testing.expect(b != 't' and b != 'o' and b != 'p');
+}
+
+test "Huffman is used when it is not longer" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try wire.appendString(gpa, &out, 0x00, 7, "www.example.com", .auto);
+    try testing.expectEqual(@as(u8, 0x80 | 12), out.items[0]);
+    out.clearRetainingCapacity();
+    // 8 bits for one octet: as long, so coded.
+    try wire.appendString(gpa, &out, 0x00, 7, "X", .auto);
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0xfc }, out.items);
+    out.clearRetainingCapacity();
+    // 13 bits: longer, so plain.
+    try wire.appendString(gpa, &out, 0x00, 7, &.{0x00}, .auto);
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x00 }, out.items);
+}
+
+test "fields that are sensitive without being told" {
+    try testing.expect(qpack.isDefaultSensitive(.{ .name = "authorization", .value = "a" }));
+    try testing.expect(qpack.isDefaultSensitive(.{ .name = "proxy-authorization", .value = "a" }));
+    try testing.expect(qpack.isDefaultSensitive(.{ .name = "cookie", .value = "0123456789012345678" }));
+    try testing.expect(!qpack.isDefaultSensitive(.{ .name = "cookie", .value = "01234567890123456789" }));
+    try testing.expect(!qpack.isDefaultSensitive(.{ .name = "set-cookie", .value = "a" }));
 }

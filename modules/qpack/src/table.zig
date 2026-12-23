@@ -102,3 +102,21 @@ pub const Table = struct {
         t.size += size;
     }
 };
+
+test "lookups outside the table, and eviction down to any capacity" {
+    const gpa = std.testing.allocator;
+    var t: Table = .{};
+    defer t.deinit(gpa);
+    t.setCapacity(gpa, 100);
+    t.commit(gpa, try t.prepare(gpa, "name", "value"));
+    t.commit(gpa, try t.prepare(gpa, "name", "other"));
+    try std.testing.expectEqual(@as(usize, 41), t.bytesBelow(1));
+    try std.testing.expectEqual(@as(usize, 82), t.bytesBelow(std.math.maxInt(u64)));
+    try std.testing.expect(t.get(2) == null);
+    t.setCapacity(gpa, 81);
+    try std.testing.expectEqual(@as(usize, 41), t.size);
+    try std.testing.expect(t.get(0) == null);
+    try std.testing.expectEqual(@as(usize, 0), t.bytesBelow(1));
+    t.setCapacity(gpa, 40);
+    try std.testing.expectEqual(@as(usize, 0), t.size);
+}
