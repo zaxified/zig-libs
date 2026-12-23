@@ -499,3 +499,61 @@ test "the working buffers of a big section are not kept, a small one's are reuse
         if (i == 3) try testing.expect(d.field_storage.capacity != 0);
     }
 }
+
+fn exchangeUnderAllocationFailure(a: std.mem.Allocator) !void {
+    var d: Decoder = .init(a, .{ .max_table_capacity = 220, .max_blocked_streams = 2 });
+    defer d.deinit();
+    var e: Encoder = .init(a, .{ .max_table_capacity = 220 });
+    defer e.deinit();
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(a);
+    var instructions: std.ArrayList(u8) = .empty;
+    defer instructions.deinit(a);
+    var back: std.ArrayList(u8) = .empty;
+    defer back.deinit(a);
+
+    try e.setPeerSettings(.{ .max_table_capacity = 220, .max_blocked_streams = 2 }, &instructions);
+    // Two sections that block, then enough further fields to evict and
+    // duplicate.
+    const first = [_]qpack.Field{ .{ .name = "x-first", .value = "a value that is long enough to matter" }, .{ .name = ":path", .value = "/sample/path" } };
+    try e.encodeSection(0, &first, &section, &instructions);
+    const cut = instructions.items.len;
+    var second: std.ArrayList(u8) = .empty;
+    defer second.deinit(a);
+    try e.encodeSection(4, &first, &second, &instructions);
+    for ([_][]const u8{ section.items, second.items }, [_]u62{ 0, 4 }) |bytes, id| {
+        var r = try d.decodeSection(id, bytes);
+        if (r == .fields) r.fields.deinit(a);
+    }
+    // Cut inside an instruction, so that the decoder has to keep a part.
+    try d.feedEncoderStream(instructions.items[0 .. cut - 3]);
+    try d.feedEncoderStream(instructions.items[cut - 3 ..]);
+    while (d.nextUnblocked()) |u| {
+        var list = try u.result;
+        list.deinit(a);
+    }
+    try d.writeDecoderStream(&back);
+    try e.feedDecoderStream(back.items);
+    try d.cancelStream(12);
+
+    var value: [40]u8 = @splat('z');
+    for (0..12) |i| {
+        value[0] = 'A' + @as(u8, @intCast(i % 3));
+        const more = [_]qpack.Field{ .{ .name = "x-more", .value = &value }, .{ .name = "x-first", .value = "other" } };
+        instructions.clearRetainingCapacity();
+        section.clearRetainingCapacity();
+        try e.encodeSection(8, &more, &section, &instructions);
+        _ = try e.insert(.{ .name = "x-inserted", .value = &value }, &instructions);
+        _ = try e.duplicate(0, &instructions);
+        try d.feedEncoderStream(instructions.items);
+        var r = try d.decodeSection(8, section.items);
+        if (r == .fields) r.fields.deinit(a);
+        back.clearRetainingCapacity();
+        try d.writeDecoderStream(&back);
+        try e.feedDecoderStream(back.items);
+    }
+}
+
+test "every allocation failure leaves both ends freeable, without a leak" {
+    try testing.checkAllAllocationFailures(gpa, exchangeUnderAllocationFailure, .{});
+}
