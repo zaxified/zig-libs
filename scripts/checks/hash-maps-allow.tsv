@@ -46,10 +46,6 @@ modules/simio/src/fs.zig	3	baseline 2026-12-23, this file not judged one by one
 modules/simio/src/net.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/staticfiles/src/root.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/tlsresume/src/replay.zig	1	baseline 2026-12-23, this file not judged one by one
-modules/tsdb/src/root.zig	4	baseline 2026-12-23, this file not judged one by one
-modules/uci/src/batch.zig	1	baseline 2026-12-23, this file not judged one by one
-modules/uci/src/diff.zig	5	baseline 2026-12-23, this file not judged one by one
-modules/uci/src/edit.zig	5	baseline 2026-12-23, this file not judged one by one
 modules/validate/src/root.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/writebehind/src/root.zig	10	baseline 2026-12-23, this file not judged one by one
 modules/writebehind/src/sqlsink.zig	6	baseline 2026-12-23, this file not judged one by one
