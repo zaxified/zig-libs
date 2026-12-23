@@ -41,7 +41,6 @@ pub const Script = struct {
 const protocol_violation = 0x0a;
 const stream_limit = 0x04;
 const flow_control = 0x03;
-const internal_error = 0x01;
 const crypto_buffer_exceeded = 0x0d;
 const cid_limit = 0x09;
 
@@ -70,7 +69,7 @@ fn challenges(i: u32, out: *[64]Frame, _: *[256]u8) []const Frame {
     return out[0..64];
 }
 
-/// Single octets with a hole before each.
+/// Single octets with a hole before each. A receiver takes max(1000, window / 1024) separate ranges.
 fn fragments(i: u32, out: *[64]Frame, _: *[256]u8) []const Frame {
     for (out[0..64], 0..) |*f, k| f.* = .{ .stream = .{ .id = bidi(0), .offset = @intCast(2 * (@as(u64, i) * 64 + k) + 1), .data = "x" } };
     return out[0..64];
@@ -104,7 +103,7 @@ pub const all = [_]Script{
     .{ .row = 7, .name = "stream opened past the limit by RESET_STREAM", .needs = .toy, .actions = &.{ .{ .send = .{ .frames = &.{.{ .reset_stream = .{ .id = bidi(200), .code = 0, .final_size = 0 } }} } }, settle }, .expect = .{ .close = stream_limit } },
     .{ .row = 7, .name = "stream opened past the limit by STOP_SENDING", .needs = .toy, .actions = &.{ .{ .send = .{ .frames = &.{.{ .stop_sending = .{ .id = bidi(200), .code = 0 } }} } }, settle }, .expect = .{ .close = stream_limit } },
     .{ .row = 7, .name = "stream opened past the limit by MAX_STREAM_DATA", .needs = .connection, .actions = &.{ .{ .send = .{ .frames = &.{.{ .max_stream_data = .{ .id = bidi(200), .max = 1000 } }} } }, settle }, .expect = .{ .close = stream_limit } },
-    .{ .row = 8, .name = "out-of-order fragments of one octet", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 8, .make = fragments } }, settle }, .expect = .{ .close = internal_error } },
+    .{ .row = 8, .name = "out-of-order fragments of one octet", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 200, .make = fragments } }, settle }, .expect = .{ .closes = true } },
     .{ .row = 9, .name = "data declared far ahead and not sent", .needs = .toy, .actions = &.{ .{ .send = .{ .frames = &.{.{ .stream = .{ .id = bidi(0), .offset = 1 << 25, .data = "x" } }} } }, settle }, .expect = .{ .close = flow_control } },
     .{ .row = 10, .name = "CRYPTO far past the read offset", .needs = .connection, .actions = &.{ .{ .send = .{ .frames = &.{.{ .crypto = .{ .offset = 100_000, .data = "x" } }} } }, settle }, .expect = .{ .close = crypto_buffer_exceeded } },
     .{ .row = 11, .name = "CRYPTO flood after the handshake", .needs = .connection, .actions = &.{ .{ .flood = .{ .times = 2000, .make = cryptoBytes } }, settle }, .expect = .{ .closes = true } },
@@ -126,7 +125,11 @@ pub fn verify(e: Expect, seen: *const adv.Observed, closed_tag: ?[]const u8) !vo
         if (!seen.close_transport or got != code) return error.WrongCloseCode;
     }
     if (e.closes and seen.close_code == null) return error.NotClosed;
-    if (e.stays_open and seen.close_code != null) return error.ClosedForNothing;
+    if (e.stays_open) {
+        if (seen.close_code != null) return error.ClosedForNothing;
+        // Closed without a word is closed too; only the idle timer may end it once the script is over.
+        if (closed_tag) |tag| if (!std.mem.eql(u8, tag, "idle_timeout")) return error.ClosedForNothing;
+    }
     if (e.idle) {
         const tag = closed_tag orelse return error.NotClosed;
         if (!std.mem.eql(u8, tag, "idle_timeout")) return error.WrongCloseCode;

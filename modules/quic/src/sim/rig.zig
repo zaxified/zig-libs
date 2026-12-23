@@ -251,6 +251,8 @@ pub fn Rig(comptime C: type, comptime S: type) type {
         progress: u64 = 0,
         progress_at: u64 = 0,
         closer_woken: bool = false,
+        /// What `transmit` writes into; here and not on the stack, where every safe build fills it anew.
+        out: [65536]u8 = undefined,
 
         const Path = struct { addr: api.Address, received: u64 = 0, sent: u64 = 0, validated: bool = false };
 
@@ -470,7 +472,6 @@ pub fn Rig(comptime C: type, comptime S: type) type {
 
         fn pump(r: *Self, comptime node: netsim.NodeId, sim: *netsim.Sim) !void {
             const s = r.end(node);
-            var buf: [65536]u8 = undefined;
             var rounds: u32 = 0;
             while (true) {
                 var events: u32 = 0;
@@ -481,14 +482,14 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 }
                 const moved = try r.application(node, sim);
                 var sends: u32 = 0;
-                while (s.transmit(instant(sim.timeNow()), &buf, 64)) |t| {
+                while (s.transmit(instant(sim.timeNow()), &r.out, 64)) |t| {
                     sends += 1;
                     if (sends > r.opts.calls_max) return error.TransmitDoesNotEnd;
-                    if (t.len == 0 or t.len > buf.len or t.segment_size == 0) return error.BadTransmit;
+                    if (t.len == 0 or t.len > r.out.len or t.segment_size == 0) return error.BadTransmit;
                     var at: usize = 0;
                     while (at < t.len) {
                         const n = @min(t.segment_size, t.len - at);
-                        try r.put(node, sim, t.local, t.remote, t.ecn, buf[at..][0..n]);
+                        try r.put(node, sim, t.local, t.remote, t.ecn, r.out[at..][0..n]);
                         at += n;
                     }
                 }
@@ -533,6 +534,10 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                 .stream_done => |id| if (find(app, id)) |st| {
                     st.done = true;
                     @memset(st.borrowed, junk);
+                },
+                // The subject may forget the stream once it has told: `peek` need not say it again.
+                .stream_reset => |x| if (find(app, x.id)) |st| {
+                    st.reset_seen = true;
                 },
                 .stop_sending => |x| if (find(app, x.id)) |st| {
                     if (End(node).caps.reset and !st.reset_sent) {

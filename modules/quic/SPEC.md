@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs only, no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (260/266, 6 eq) · src 6ff5bb93aa085916
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (260/266, 6 eq) · src a634e2ffac90ed57
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
@@ -167,6 +167,10 @@ switch) and by an adversary (`adversary.zig`) that runs one script per transport
 7. The adversary needs keys: it derives 1-RTT keys itself for the toy; for a connection with a handshake, give
    it the handshake and 0-RTT keys through `adversary.Script.session`. Scripts marked `.connection` wait for a subject
    that has the bound they test; run them by changing the mark.
+
+**Source re-pin 2026-12-23 (no run, `6ff5bb93aa085916` → `a634e2ffac90ed57`):** test files of the rig only: a reset is
+taken from its event too, `stays_open` no longer passes a server that closed without a word, the fragment script
+sends more ranges than any window allows.
 
 **Mutation 2026-12-23** of the network layer, the invariant checks and `scripts.verify` (151 mutants, the pinned
 fingerprint switched off): 149 killed, 2 equivalent (both cost-only, extra timer events), 0 open.

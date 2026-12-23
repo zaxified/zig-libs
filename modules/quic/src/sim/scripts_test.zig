@@ -90,6 +90,9 @@ test "sim: the expectations tell every failure apart" {
     try scripts.verify(.{ .close = 3, .closes = true, .max_octets = 100, .max_path_responses = 2, .max_ack_ranges = 40 }, &seen, null);
     try testing.expectError(error.NotClosed, scripts.verify(.{ .closes = true }, &.{}, null));
     try testing.expectError(error.ClosedForNothing, scripts.verify(.{ .stays_open = true }, &seen, null));
+    try testing.expectError(error.ClosedForNothing, scripts.verify(.{ .stays_open = true }, &.{}, "local"));
+    try scripts.verify(.{ .stays_open = true }, &.{}, "idle_timeout");
+    try scripts.verify(.{ .stays_open = true }, &.{}, null);
     try testing.expectError(error.NotClosed, scripts.verify(.{ .idle = true }, &.{}, null));
     try testing.expectError(error.WrongCloseCode, scripts.verify(.{ .idle = true }, &.{}, "peer"));
     try scripts.verify(.{ .idle = true }, &.{}, "idle_timeout");
