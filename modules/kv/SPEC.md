@@ -623,6 +623,14 @@ VOPR is the model-based fuzz. No constant-time claim (a key-value store).
 - **Delta mutation 2026-11-25:** 34 mutants, 32 killed, 2 equivalent, 0 open. Mutant 34 (the `syncData` EBADF fallback)
   is killed outside this module, by simio's kv pilot over a simulated file; two new tests.
 
+**Keys chosen to collide.** The keydir hashes with keyed SipHash
+(`keyedhash`): a random key from `Storage.io`, else one drawn from addresses
+(`Key.fromAddress`, its limits there). `std`'s maps hash with a fixed seed, and
+seeding the same hash does not help (some keys collide under every seed). The
+keydir's order therefore differs between runs; `merge` and `compact` sort by
+data file and offset, so what reaches the storage does not depend on it (the
+fault simulator relies on that).
+
 ## Performance
 
 `zig build bench-kv` (always ReleaseFast; `tools/bench.zig` with its Go reference side under

@@ -12,7 +12,8 @@ zig build-exe -OReleaseSafe -femit-bin="$out/scan_probe" --cache-dir "$out/c" --
   --dep pagecache --dep kvtree -Mroot="$here/probe.zig" \
   --dep kvtree --dep ramcache -Mpagecache="$m/pagecache/src/root.zig" \
   --dep kv --dep crc32 -Mkvtree="$m/kvtree/src/root.zig" \
-  -Mkv="$m/kv/src/root.zig" -Mcrc32="$m/crc32/src/root.zig" -Mramcache="$m/ramcache/src/root.zig"
+  --dep clock --dep keyedhash -Mkv="$m/kv/src/root.zig" -Mcrc32="$m/crc32/src/root.zig" -Mramcache="$m/ramcache/src/root.zig" \
+  -Mclock="$m/clock/src/root.zig" -Mkeyedhash="$m/keyedhash/src/root.zig"
 "$out/scan_probe"
 for cfg in "2000 200 100 10" "2000 200 100 2" "2000 200 180 10"; do
   echo "sqlite     N/C/H/passes = $cfg"
