@@ -187,6 +187,28 @@ pub fn encodeHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror
     if (batch.controls.len != batch.datagrams.len) return error.BatchLength;
 }
 
+/// `zig build --fuzz` over the decoder. One `slice` draw: the corpus entry is
+/// the control octets themselves.
+fn fuzzDecodeControl(_: void, smith: *std.testing.Smith) !void {
+    var bytes: [256]u8 = undefined;
+    const n = smith.slice(&bytes);
+    const a = root.decodeControl(bytes[0..n]);
+    var shifted: [257]u8 = undefined;
+    @memcpy(shifted[1..][0..n], bytes[0..n]);
+    try testing.expectEqualDeep(a, root.decodeControl(shifted[1..][0..n]));
+}
+
+/// A header claiming the whole entry (`IP_TOS`, ECN 3), and one claiming more
+/// (little-endian 64-bit layout; elsewhere they are just octets).
+const corpus = [_][]const u8{
+    testkit.fuzz.seed(&.{ 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3 }),
+    testkit.fuzz.seed(&.{ 99, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 104, 0, 0, 0, 176, 4, 0, 0 }),
+};
+
+test "fuzz: decodeControl takes any octets at any alignment" {
+    try testing.fuzz({}, fuzzDecodeControl, .{ .corpus = &corpus });
+}
+
 test "fuzz driver: UDPIO_FUZZ (raw)" {
     try fuzz_driver.run(rawHarness, .{ .prefix = "UDPIO_FUZZ", .name = "udpio-raw" });
 }

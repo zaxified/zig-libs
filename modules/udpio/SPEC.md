@@ -6,7 +6,7 @@
 
 **Scope:** core — quinn-udp 0.6.3 (surveyed 2026-12-23)
 
-**Audit:** review none · mutation 2026-12-23 (112/120, 8 eq) · src 46aabf5502e52281
+**Audit:** review none · mutation 2026-12-23 (112/120, 8 eq) · src 2bae483bf7d63193
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret
 
@@ -92,6 +92,9 @@ the first run left 22 survivors and asked for tests of the wrapped-socket probes
 ECN, every send errno and the address conversion; on the last run 112 are killed and 8 are equivalent (six of
 them change only the number of system calls, one a loop bound, one adds a `UDP_SEGMENT` message that segments
 nothing), none open.
+
+**Source re-pin 2026-12-23 (no run, `46aabf5502e52281` → `2bae483bf7d63193`):** only `fuzz_test.zig` changed (a
+`testing.fuzz` target over `decodeControl`).
 
 ## Backlog / deferred
 
