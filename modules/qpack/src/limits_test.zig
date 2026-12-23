@@ -639,18 +639,19 @@ test "a section keeps the entries it refers to while it inserts" {
 }
 
 test "a duplicate the decoder has not acknowledged is not referred to without blocking" {
-    var p = try Pair.init(.{ .policy = .dynamic_no_blocking }, .{ .max_table_capacity = 80 });
+    var p = try Pair.init(.{ .policy = .dynamic_no_blocking }, .{ .max_table_capacity = 70 });
     defer p.deinit();
     try testing.expect(try p.e.insert(.{ .name = "a", .value = "1" }, &p.ins));
     try testing.expect(try p.e.insert(.{ .name = "b", .value = "2" }, &p.ins));
     try p.feed(&.{0x02});
-    // "a" is at the old end of a nearly full table: it is duplicated, and the
-    // section still refers to nothing unacknowledged.
+    // "a" is at the old end of a nearly full table (68 of 70): it is
+    // duplicated, and the section still refers to nothing unacknowledged.
     try p.send(0, "b", "2");
     try p.send(4, "a", "1");
+    try testing.expectEqual(@as(u64, 3), p.e.table.insertCount());
     var d: Decoder = .init(gpa, .{});
     defer d.deinit();
-    try d.feedEncoderStream(&.{ 0x3f, 0x31, 0x41, 'a', 0x01, '1', 0x41, 'b', 0x01, '2' });
+    try d.feedEncoderStream(&.{ 0x3f, 0x27, 0x41, 'a', 0x01, '1', 0x41, 'b', 0x01, '2' });
     var r = try d.decodeSection(4, p.section.items);
     try testing.expect(r == .fields);
     r.fields.deinit(gpa);
