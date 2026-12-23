@@ -43,7 +43,9 @@ pub const Options = struct {
     whole: bool = false,
 };
 
-/// The ticks of an axis: tick `i` is `(first + i) * factor * 10^power`.
+/// The ticks of an axis: tick `i` is `(first + i) * factor * 10^power`. Made by
+/// `ticks` and `nice`; one filled in by hand must keep to what they give
+/// (`power` -12 to 26, every tick within a `Decimal`), which nothing checks.
 pub const Step = struct {
     first: i128,
     count: u32,
@@ -250,7 +252,8 @@ pub const Date = datefmt.DateParts;
 
 pub const Span = enum { day, week, month, quarter, year };
 
-/// Every `every`-th `span`: a tick each 2 months, each 5 years.
+/// Every `every`-th `span`: a tick each 2 months, each 5 years. 0 counts as 1.
+/// Weeks have no number to count from: with `.week` it is every week.
 pub const DateStep = struct { span: Span, every: u16 };
 
 /// The most periods `dates` gives.
@@ -389,6 +392,7 @@ pub fn labelled(date: Date, data: Span, step: DateStep) error{InvalidDate}!bool 
 /// The parts of one stack, in series order (d3 `stackOffsetDiverging`):
 /// positive values pile up from zero, negative ones down from zero; each
 /// `out[i]` is its lower and upper end. Zero and a missing value are `0, 0`.
+/// After `error.Overflow` the first parts of `out` may be written.
 pub fn stack(values: []const ?Decimal, out: [][2]Decimal) error{ Overflow, LengthMismatch }!void {
     if (values.len != out.len) return error.LengthMismatch;
     var up: Decimal = .zero;

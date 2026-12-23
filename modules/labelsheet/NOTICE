@@ -1,7 +1,8 @@
 labelsheet — third-party attribution
 ====================================
 
-Measures of label sheets in the `sheets` table of `src/root.zig` are taken from
+Measures of the sheets marked `published` in the `sheets` table of
+`src/root.zig` (and the values its test compares them with) are taken from
 the gLabels template database: https://github.com/jimevins/glabels-qt,
 commit 0f8bad33b5a96bb10c72b52dd465812b24a57b85, directory `templates/`.
 No code was taken. Its licence:

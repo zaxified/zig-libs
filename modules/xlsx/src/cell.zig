@@ -18,7 +18,7 @@ pub const max_sheet_name = 31;
 pub const max_url = 2079;
 /// Links one sheet can hold.
 pub const max_links = 65_530;
-/// Bytes of a formula that Excel takes.
+/// UTF-16 units of a formula that Excel takes.
 pub const max_formula = 8192;
 /// Significant digits a number keeps in Excel.
 pub const max_digits = 15;
@@ -33,7 +33,8 @@ pub const DateTime = struct { date: Date, time: Time };
 
 pub const Link = struct {
     /// Written as it is but for characters a URL cannot hold, which are
-    /// percent-encoded. Whether it is safe to open is the caller's question.
+    /// percent-encoded, a `%` that starts no escape included. Whether it is safe
+    /// to open is the caller's question (`safelink`).
     url: []const u8,
     text: []const u8,
 };
@@ -48,17 +49,21 @@ pub const Value = union(enum) {
     /// than `max_digits` significant digits, or one a workbook cannot hold,
     /// is written as text so that nothing is lost, and counted.
     number: []const u8,
-    /// Must be finite.
+    /// Must be finite. One a workbook cannot hold is written as text, and counted.
     float: f64,
     boolean: bool,
     /// 1900-01-01 to 9999-12-31, else `error.DateOutOfRange`.
     date: Date,
     time: Time,
+    /// `24:00` is midnight of the next day.
     datetime: DateTime,
     link: Link,
 };
 
 pub const DateError = error{ InvalidDate, DateOutOfRange };
+
+/// 9999-12-31.
+const last_serial = 2_958_465;
 
 /// The day number a workbook stores (the 1900 system). Day 60 is Excel's
 /// 29 February 1900, which never was: it is never produced.
@@ -74,7 +79,7 @@ pub fn serialFromDate(d: Date) DateError!u32 {
 /// The day of a stored number. 0 and 60 name no day.
 pub fn dateFromSerial(serial: u32) DateError!Date {
     if (serial == 0 or serial == 60) return error.InvalidDate;
-    if (serial > 2_958_465) return error.DateOutOfRange;
+    if (serial > last_serial) return error.DateOutOfRange;
     const offset: i64 = if (serial < 60) 25568 else 25569;
     const p = datefmt.epochDayToYmd(@as(i64, serial) - offset);
     return .{ .year = p.year, .month = @intCast(p.month), .day = @intCast(p.day) };
@@ -88,6 +93,28 @@ pub fn fractionFromTime(t: Time) DateError!f64 {
     const seconds = @as(u32, t.hour) * 3600 + @as(u32, t.minute) * 60 + t.second;
     const us = @as(u64, seconds) * 1_000_000 + t.microsecond;
     return @as(f64, @floatFromInt(us)) / 86_400_000_000.0;
+}
+
+/// The day and the fraction together, always on the day of `d` but for `24:00`.
+pub fn serialFromDateTime(d: DateTime) DateError!f64 {
+    const day = try serialFromDate(d.date);
+    const fraction = try fractionFromTime(d.time);
+    // Day 60 is skipped.
+    const after: u32 = if (day == 59) 61 else day + 1;
+    if (fraction == 1) {
+        if (after > last_serial) return error.DateOutOfRange;
+        return @floatFromInt(after);
+    }
+    const midnight: f64 = @floatFromInt(day + 1);
+    const sum = @as(f64, @floatFromInt(day)) + fraction;
+    // A double far from zero has no room for the last microseconds of a day.
+    return if (sum < midnight) sum else std.math.nextAfter(f64, midnight, 0);
+}
+
+/// Whether a workbook can hold the finite `v` as a number: Excel's largest and
+/// smallest magnitudes.
+pub fn holds(v: f64) bool {
+    return v == 0 or (@abs(v) <= 9.99999999999999e307 and @abs(v) >= 2.2250738585072014e-308);
 }
 
 pub const Number = enum {
@@ -143,9 +170,8 @@ pub fn classifyNumber(s: []const u8) error{InvalidNumber}!Number {
     }
     if (digits > max_digits) return .text;
     const v = std.fmt.parseFloat(f64, s) catch return error.InvalidNumber;
-    // Excel's largest and smallest magnitudes.
-    if (@abs(v) > 9.99999999999999e307 or (!zero and @abs(v) < 2.2250738585072014e-308)) return .text;
-    return .number;
+    // Digits that are not all zeros but give 0 are too small.
+    return if (holds(v) and (zero or v != 0)) .number else .text;
 }
 
 /// Bytes `cellName` needs at most ("XFD1048576").
@@ -181,9 +207,10 @@ fn forbiddenInName(c: u8) bool {
     };
 }
 
-/// Whether Excel takes `name` for a sheet. "History" it keeps to itself.
+/// Whether Excel takes `name` for a sheet. "History" it keeps to itself. A
+/// name with a `_xHHHH_` in it is refused too: it might be read as another.
 pub fn validSheetName(name: []const u8) bool {
-    if (name.len == 0 or !text.isPlain(name)) return false;
+    if (name.len == 0 or !text.isPlain(name) or text.hasEscape(name)) return false;
     if (text.utf16Units(name) > max_sheet_name) return false;
     if (name[0] == '\'' or name[name.len - 1] == '\'') return false;
     for (name) |c| if (forbiddenInName(c)) return false;
@@ -193,8 +220,8 @@ pub fn validSheetName(name: []const u8) bool {
 /// Bytes `sheetName` needs at most.
 pub const sheet_name_len = max_sheet_name * 3;
 
-/// A valid sheet name made from any title: forbidden characters become spaces,
-/// the rest is cut. "Sheet1" when nothing is left.
+/// A valid sheet name made from any title: forbidden characters and the `_` that
+/// starts a `_xHHHH_` become spaces, the rest is cut. "Sheet1" when nothing is left.
 pub fn sheetName(buf: *[sheet_name_len]u8, raw: []const u8) []const u8 {
     const fallback = "Sheet1";
     if (!std.unicode.utf8ValidateSlice(raw)) return fallback;
@@ -206,6 +233,7 @@ pub fn sheetName(buf: *[sheet_name_len]u8, raw: []const u8) []const u8 {
         var ch = raw[i..][0..len];
         i += len;
         if (len == 1 and forbiddenInName(ch[0])) ch = " ";
+        if (ch[0] == '_' and text.startsEscape(raw[i - 1 ..])) ch = " ";
         if (len == 3 and ch[0] == 0xEF and ch[1] == 0xBF and ch[2] >= 0xBE) ch = " ";
         // Nothing may start the name that would have to be trimmed.
         if (n == 0 and (ch[0] == ' ' or ch[0] == '\'')) continue;
@@ -269,6 +297,20 @@ test "zeros that end an integer are not digits to lose" {
     try expect(Number.text, try classifyNumber("1000000000000000.5"));
 }
 
+test "a date with a time: whole days, day 60, the end of the calendar" {
+    const expect = std.testing.expectEqual;
+    const midnight: Time = .{ .hour = 24 };
+    const late: Time = .{ .hour = 23, .minute = 59, .second = 59, .microsecond = 999_999 };
+    try expect(46023.5, try serialFromDateTime(.{ .date = .{ .year = 2026, .month = 1, .day = 1 }, .time = .{ .hour = 12 } }));
+    try expect(46024, try serialFromDateTime(.{ .date = .{ .year = 2026, .month = 1, .day = 1 }, .time = midnight }));
+    try expect(61, try serialFromDateTime(.{ .date = .{ .year = 1900, .month = 2, .day = 28 }, .time = midnight }));
+    try expect(59.5, try serialFromDateTime(.{ .date = .{ .year = 1900, .month = 2, .day = 28 }, .time = .{ .hour = 12 } }));
+    try expect(2958465, try serialFromDateTime(.{ .date = .{ .year = 9999, .month = 12, .day = 30 }, .time = midnight }));
+    try std.testing.expectError(error.DateOutOfRange, serialFromDateTime(.{ .date = .{ .year = 9999, .month = 12, .day = 31 }, .time = midnight }));
+    const v = try serialFromDateTime(.{ .date = .{ .year = 9999, .month = 12, .day = 31 }, .time = late });
+    try std.testing.expect(v < 2958466 and v > 2958465.99999999);
+}
+
 test "names of cells" {
     var buf: [cell_name_len]u8 = undefined;
     try std.testing.expectEqualStrings("A1", cellName(&buf, 0, 0));
@@ -288,7 +330,8 @@ test "sheet names are checked and made" {
     try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz1234", sheetName(&buf, long));
     const wide: [40][3]u8 = @splat("€".*);
     try std.testing.expectEqual(@as(usize, 93), sheetName(&buf, @ptrCast(&wide)).len);
-    for ([_][]const u8{ "", "a:b", "'a", "a'", "History", "a\nb", "abcdefghijklmnopqrstuvwxyz123456" }) |bad|
+    try std.testing.expectEqualStrings("a x0041 x0042_", sheetName(&buf, "a_x0041_x0042_"));
+    for ([_][]const u8{ "", "a:b", "'a", "a'", "History", "a\nb", "a_x0041_", "abcdefghijklmnopqrstuvwxyz123456" }) |bad|
         try std.testing.expect(!validSheetName(bad));
     try std.testing.expect(validSheetName("It's"));
 }

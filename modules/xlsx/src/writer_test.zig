@@ -12,6 +12,22 @@ const Allocator = std.mem.Allocator;
 const zipstream = @import("zipstream");
 const xlsx = @import("root.zig");
 
+/// The bytes of a part of the workbook `file`, the caller's to free.
+pub fn readPart(gpa: Allocator, file: []const u8, name: []const u8) ![]u8 {
+    const source: zipstream.MemorySource = .{ .bytes = file };
+    var archive: zipstream.Archive = undefined;
+    try archive.initSource(gpa, source.source(), .{});
+    defer archive.deinit();
+    const entry = archive.find(name) orelse return error.NoSuchPart;
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    const er = try gpa.create(zipstream.EntryReader);
+    defer gpa.destroy(er);
+    try er.init(&archive, entry, window);
+    defer er.deinit();
+    return er.reader().allocRemaining(gpa, .unlimited);
+}
+
 const Book = struct {
     out: std.Io.Writer.Allocating,
     wb: xlsx.Writer,
@@ -29,18 +45,7 @@ const Book = struct {
 
     /// The bytes of a part of the finished file, the caller's to free.
     fn part(b: *Book, name: []const u8) ![]u8 {
-        const source: zipstream.MemorySource = .{ .bytes = b.out.written() };
-        var archive: zipstream.Archive = undefined;
-        try archive.initSource(testing.allocator, source.source(), .{});
-        defer archive.deinit();
-        const entry = archive.find(name) orelse return error.NoSuchPart;
-        const window = try testing.allocator.alloc(u8, std.compress.flate.max_window_len);
-        defer testing.allocator.free(window);
-        const er = try testing.allocator.create(zipstream.EntryReader);
-        defer testing.allocator.destroy(er);
-        try er.init(&archive, entry, window);
-        defer er.deinit();
-        return er.reader().allocRemaining(testing.allocator, .unlimited);
+        return readPart(testing.allocator, b.out.written(), name);
     }
 
     fn expectIn(b: *Book, name: []const u8, expected: []const u8) !void {
@@ -250,6 +255,110 @@ test "hyperlinks, their relationships and what does not fit" {
 }
 const cell_url_max = xlsx.max_url;
 
+test "a link's address is a valid URI reference: every % is an escape, one # at most" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("S", .{});
+    // Longer than the limit only once its `%` are written as `%25`.
+    const long: [cell_url_max - 9]u8 = @splat('a');
+    var grows: [cell_url_max]u8 = undefined;
+    const bad = try std.mem.print(&grows, "https://{s}%", .{long});
+    for ([_][]const u8{
+        "https://x/?d=100%",
+        "https://x/?a=%zz&b=%2&c=%41",
+        "https://x/#a#b",
+        bad,
+    }) |url| try s.row(&.{.{ .value = .{ .link = .{ .url = url, .text = "x" } } }}, .{});
+    const report = try s.finish();
+    try b.wb.finish();
+    const rels = "xl/worksheets/_rels/sheet1.xml.rels";
+    try b.expectIn(rels, "Target=\"https://x/?d=100%25\"");
+    try b.expectIn(rels, "Target=\"https://x/?a=%25zz&amp;b=%252&amp;c=%41\"");
+    try b.expectIn(rels, "Target=\"https://x/#a%23b\"");
+    try testing.expectEqual(@as(u64, 1), report.links_dropped);
+}
+
+test "a name, formula or format code a reader might unescape is refused" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    try testing.expectError(error.BadSheetName, b.wb.addSheet("a_x0041_", .{}));
+    try testing.expectError(error.BadStyle, b.wb.style(.{ .format = .{ .code = "0\"_x0041_\"" } }));
+    const s = try b.wb.addSheet("a_x0041", .{});
+    try testing.expectError(error.BadFormula, s.row(&.{.{ .formula = "\"_x000d_\"" }}, .{}));
+    _ = try s.finish();
+}
+
+test "a date-time stays on its day and in the calendar" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("S", .{});
+    const last: xlsx.Date = .{ .year = 9999, .month = 12, .day = 31 };
+    const night: xlsx.Time = .{ .hour = 23, .minute = 59, .second = 59, .microsecond = 999_999 };
+    try testing.expectError(error.DateOutOfRange, s.row(&.{
+        .{ .value = .{ .datetime = .{ .date = last, .time = .{ .hour = 24 } } } },
+    }, .{}));
+    try s.row(&.{
+        .{ .value = .{ .datetime = .{ .date = last, .time = night } } },
+        .{ .value = .{ .datetime = .{ .date = .{ .year = 1900, .month = 2, .day = 28 }, .time = .{ .hour = 24 } } } },
+        .{ .value = .{ .datetime = .{ .date = .{ .year = 2026, .month = 1, .day = 1 }, .time = .{ .hour = 24 } } } },
+    }, .{});
+    _ = try s.finish();
+    try b.wb.finish();
+    // The double next below 2958466: the sum of the parts rounds up to it.
+    try b.expectIn(sheet1, "<v>2958465.9999999995</v>");
+    // Day 60 is no day: midnight after 28 February is 1 March.
+    try b.expectIn(sheet1, "<v>61</v>");
+    try b.expectIn(sheet1, "<v>46024</v>");
+}
+
+test "a float Excel cannot hold is text, and counted" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("S", .{});
+    try s.row(&.{
+        .{ .value = .{ .float = 1.7e308 } },
+        .{ .value = .{ .float = -5e-324 } },
+        .{ .value = .{ .float = 9.99999999999999e307 } },
+        .{ .value = .{ .float = 0 } },
+    }, .{});
+    const report = try s.finish();
+    try b.wb.finish();
+    try testing.expectEqual(@as(u64, 2), report.numbers_as_text);
+    try b.expectIn(sheet1, "<is><t>1.7e308</t></is>");
+    try b.expectIn(sheet1, "<is><t>-5e-324</t></is>");
+    try b.expectIn(sheet1, "<c r=\"C1\"><v>9.99999999999999e307</v></c><c r=\"D1\"><v>0</v></c>");
+}
+
+test "a narrow column is not hidden, names that are values are quoted" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("True", .{ .columns = &.{.{ .width_px = 0.01 }} });
+    try s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 0, .last_col = 0 });
+    _ = try s.finish();
+    try testing.expectError(error.SheetClosed, s.autofilter(.{ .first_row = 0, .last_row = 0, .first_col = 0, .last_col = 0 }));
+    try b.wb.finish();
+    try b.expectIn(sheet1, "width=\"0.00390625\"");
+    try b.expectIn("xl/workbook.xml", ">'True'!$A$1:$A$1<");
+}
+
+test "a formula's length is counted in characters" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("S", .{});
+    // 8192 characters in 12 288 bytes, then one more.
+    const wide: [4096][3]u8 = @splat("aé".*);
+    const formula: []const u8 = @ptrCast(&wide);
+    try s.row(&.{.{ .formula = formula }}, .{});
+    try testing.expectError(error.BadFormula, s.row(&.{.{ .formula = formula ++ "a" }}, .{}));
+    _ = try s.finish();
+}
+
 test "a long text is cut and counted" {
     var b: Book = undefined;
     try b.init();
@@ -264,8 +373,11 @@ test "a long text is cut and counted" {
     const report = try s.finish();
     try b.wb.finish();
     try testing.expectEqual(@as(u64, 1), report.cut_texts);
-    try b.expectIn(sheet1, "xx</t></is></c></row>");
-    try b.expectNotIn(sheet1, "\u{1F600}");
+    // Exactly the units before the pair.
+    const got = try b.part(sheet1);
+    defer testing.allocator.free(got);
+    const from = std.mem.find(u8, got, "<t>").? + "<t>".len;
+    try testing.expectEqual(from + xlsx.max_cell_units - 1, std.mem.findPos(u8, got, from, "</t></is></c></row>").?);
 }
 
 test "a refused row writes nothing" {

@@ -6,9 +6,9 @@
 
 **Scope:** core — XlsxWriter for the writer's behaviour, rust_xlsxwriter and excelize for the field (surveyed 2026-12-23)
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-23 · mutation none · src ?
 
-**Hardening:** fuzz none · ct n/a — no secrets
+**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, a cell's text read back by a decoder of our own; `xlsx-row` 100,000 runs, about 9,700 of them rows the writer took: every part parsed by `xml`, a taken row has its cells and links, a refused one left nothing) · ct n/a — no secrets
 
 **Performance:** not measured
 
@@ -38,7 +38,10 @@ Surveyed 2026-12-23; stars and pushes from the GitHub API that day, features fro
 - A literal `_xHHHH_` is escaped at every underscore that starts one, overlapping ones included and those a following
   control character's escape would complete (XlsxWriter's substitution does not overlap).
 - No theme and no document properties in the package.
-- Links have no screen tip and no internal targets.
+- Links have no screen tip and no internal targets. Each `%` that starts no escape is encoded, and each `#` after the
+  first (XlsxWriter leaves an address alone once it holds one escape).
+- A literal `_xHHHH_` in a sheet name, formula or format code is refused; XlsxWriter writes it as it is. ECMA-376 types
+  these as strings with escapes (`ST_Xstring`), Excel's own reading of them is not known here.
 
 ## What this module is, and what it is not
 
@@ -52,7 +55,7 @@ ECMA-376 SpreadsheetML in a zip (`zipstream`). Parts: `[Content_Types].xml`, `_r
 streamed first (entries with data descriptors), the other parts follow. A sheet's elements stand as
 `sheetPr, sheetViews, sheetFormatPr, cols, sheetData, autoFilter, hyperlinks, pageMargins`; `dimension` is left out,
 the extent not being known in time. Dates are day numbers of the 1900 system, where day 60 (29 February 1900) is
-skipped.
+skipped. The last microseconds of a day that a double cannot tell from midnight stay on their day.
 
 ## Limits and refusals
 
@@ -83,7 +86,7 @@ day earlier than Excel does; the numbers follow Excel.
 autofilter and its name, element order, outline, formulas, links, limits, refused rows, a failing writer, allocation
 failures, peak memory for 1 000 against 100 000 rows, reproducible bytes), and unit tests of escaping, dates, numbers
 and names. Fuzz harnesses (`XLSX_FUZZ`): any text written and decoded back (`xlsx-text`), any cells taken or refused
-(`xlsx-row`). `python3 modules/xlsx/tools/check.py` as above. The card's `**Audit:**` line is the current review and
+and every part read by the `xml` module (`xlsx-row`). `python3 modules/xlsx/tools/check.py` as above. The card's `**Audit:**` line is the current review and
 mutation score.
 
 ## What is deliberately not done
@@ -97,7 +100,11 @@ mutation score.
 ## Backlog / deferred
 
 - **Reader** (rows of `Cell`, shared and inline strings, rich runs, `_xHHHH_`, dates told from the number format,
-  limits against hostile files, fuzzed). It needs a pull reader in the `xml` module first.
+  limits against hostile files, fuzzed), on `xml.Reader` and `zipstream`. Known from readers of real workbooks: `r` is
+  optional on rows and cells (the next one is meant); `<si/>` keeps its index; `<rPh>` is not text; a relationship's
+  target may start at the package root; a time is the fraction ROUNDED to the unit wanted (truncated, half of all seconds
+  come out one too early); column references and the string table need caps.
 - **Check in Excel**: that the package (no `dimension`, no theme, data descriptors) opens without repair, and how it
-  shows built-in date formats in other locales.
+  shows built-in date formats in other locales; how it reads `_xHHHH_` in a sheet name or formula; how many custom number
+  formats it takes (its documentation says 200 to 250, the module does not count them).
 - **A sheet over 4 GiB of XML** (`zipstream`'s zip64 for a streamed entry), if anyone needs it.

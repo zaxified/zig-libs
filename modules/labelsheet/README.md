@@ -6,7 +6,7 @@ paper; drawing is the caller's.
 
 - **Model after:** the label setup of Microsoft Access and Word, and gLabels templates. **Platform:** any.
   **Role:** util. **Concurrency:** reentrant. **Deps:** none.
-- **Status: in development** (a new module; its first consumer is a desktop application that prints labels).
+- **Status: in development** (a new module).
 
 ## Use
 

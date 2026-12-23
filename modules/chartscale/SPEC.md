@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-23 · mutation none · src ?
 
 **Hardening:** fuzz none · ct n/a — no secrets · panic none
 
@@ -46,7 +46,8 @@ rounds to whole pixels (the caller rounds).
 ## Anchoring
 
 The expected values of the ported cases are D3's own test expectations (`NOTICE` names the files and commits), written as
-decimal texts. The NaN and infinity cases have no counterpart.
+decimal texts. Of the date cases those of single days and of weeks are adapted and the ones over many years are our own
+(marked in `src/tests.zig`). The NaN and infinity cases have no counterpart.
 
 **Anchor grade:** class D · oracle n/a
 
@@ -58,4 +59,4 @@ ends, even, 1/2/5, count, text round trip) and 3,000 random share lists, the lim
 ## Backlog / deferred
 
 - Fuzz driver over the public entry points: not written yet.
-- No-panic sweep, review and mutation run: not done yet.
+- No-panic sweep and mutation run: not done yet.

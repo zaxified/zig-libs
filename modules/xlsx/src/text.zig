@@ -50,10 +50,18 @@ fn escapedAt(s: []const u8) ?u16 {
 /// Whether a reader would take the `_` that starts `s` for the start of an
 /// escape once `s` is written: `_xHHHH` followed by `_`, or by a character
 /// whose own escape brings the `_`.
-fn looksEscaped(s: []const u8) bool {
+pub fn startsEscape(s: []const u8) bool {
     if (s.len < 7 or s[0] != '_' or s[1] != 'x') return false;
     for (s[2..6]) |c| if (!std.ascii.isHex(c)) return false;
     return s[6] == '_' or escapedAt(s[6..]) != null;
+}
+
+/// Whether `s` holds a `_xHHHH_` as it stands. ECMA-376 types sheet names,
+/// formulas and format codes as strings with such escapes; whether Excel undoes
+/// them there is not known, so the writer refuses what the two readings differ on.
+pub fn hasEscape(s: []const u8) bool {
+    for (s, 0..) |c, i| if (c == '_' and startsEscape(s[i..])) return true;
+    return false;
 }
 
 /// The content of a `<t>` element. `s` is valid UTF-8. CR LF becomes LF.
@@ -70,7 +78,7 @@ pub fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
                 else => "&gt;",
             });
             i += 1;
-        } else if (c == '_' and looksEscaped(s[i..])) {
+        } else if (c == '_' and startsEscape(s[i..])) {
             try w.writeAll(s[from..i]);
             try w.writeAll("_x005F_");
             i += 1;
@@ -96,8 +104,8 @@ pub fn needsPreserve(s: []const u8) bool {
     return std.ascii.isWhitespace(s[0]) or std.ascii.isWhitespace(s[s.len - 1]);
 }
 
-/// XML entities only: for attribute values and formula text, which have no
-/// `_xHHHH_` form. The caller has refused control characters (`isPlain`).
+/// XML entities only: for attribute values and formula text. The caller has
+/// refused control characters (`isPlain`) and, where it matters, `hasEscape`.
 pub fn writeXml(w: *Writer, s: []const u8) Writer.Error!void {
     var from: usize = 0;
     for (s, 0..) |c, i| {
@@ -165,6 +173,13 @@ test "clip cuts between characters and counts UTF-16 units" {
     try std.testing.expectEqualStrings("a\u{1F600}", clip("a\u{1F600}b", 3));
     try std.testing.expectEqualStrings("žž", clip("žžž", 2));
     try std.testing.expectEqual(@as(usize, 4), utf16Units("až\u{1F600}"));
+}
+
+test "hasEscape finds a whole pattern only" {
+    try std.testing.expect(hasEscape("a_x0041_"));
+    try std.testing.expect(hasEscape("__x00fF_b"));
+    for ([_][]const u8{ "", "_", "_x0041", "_X0041_", "_x004_", "_x00G1_" }) |s|
+        try std.testing.expect(!hasEscape(s));
 }
 
 test "isPlain refuses what XML cannot hold" {

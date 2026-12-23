@@ -295,7 +295,9 @@ fn expectDateTicks(from: cs.Date, to: cs.Date, want: u32, expected: []const cs.D
     try testing.expectEqual(expected.len, n);
 }
 
-// d3 timeticks-test.js, from a day up; weeks start on Monday here
+// After d3-time's test/ticks-test.js, from a day up. As there: 2 days, months,
+// quarters, years. Adapted: single days from a midnight (there from 16:28), weeks
+// on Mondays (there Sundays). The steps of 5 and 2000 years are our own cases.
 test "timeTicks(start, stop, count) can generate 1-day and 2-day ticks" {
     try expectDateTicks(date(2011, 1, 1), date(2011, 1, 5), 4, &.{ date(2011, 1, 1), date(2011, 1, 2), date(2011, 1, 3), date(2011, 1, 4), date(2011, 1, 5) });
     try expectDateTicks(date(2011, 1, 2), date(2011, 1, 9), 4, &.{ date(2011, 1, 3), date(2011, 1, 5), date(2011, 1, 7), date(2011, 1, 9) });
@@ -323,7 +325,7 @@ test "date step: empty range, data period, month data, upside down, want 0" {
     try testing.expectEqual(cs.DateStep{ .span = .month, .every = 2 }, try cs.dateStep(date(2026, 1, 1), date(2026, 12, 31), 6, .month));
     try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 2 }, try cs.dateStep(date(2026, 1, 1), date(2027, 12, 31), 4, .month));
     try testing.expectEqual(try cs.dateStep(date(2026, 1, 1), date(2026, 12, 31), 6, .month), try cs.dateStep(date(2026, 12, 31), date(2026, 1, 1), 6, .month));
-    _ = try cs.dateStep(date(2026, 1, 1), date(2026, 12, 31), 0, .day);
+    try testing.expectEqual(try cs.dateStep(date(2026, 1, 1), date(2026, 3, 31), 1, .day), try cs.dateStep(date(2026, 1, 1), date(2026, 3, 31), 0, .day));
 }
 
 test "labelled: a week is labelled when the 1st of a month falls into it" {

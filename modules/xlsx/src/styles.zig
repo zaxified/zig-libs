@@ -87,19 +87,18 @@ const fonts = blk: {
 
 const unresolved = std.math.maxInt(u16);
 
-/// A style as asked for, and the `<xf>` of each kind of content met so far.
-const Asked = struct {
-    xf: Xf,
-    wrap: ?bool,
-    quote: ?bool,
-    variants: [32]u16 = @splat(unresolved),
-};
+/// A style as asked for.
+const Asked = struct { xf: Xf, wrap: ?bool, quote: ?bool };
+
+/// The `<xf>` of each kind of content met so far.
+const Variants = [32]u16;
 
 pub const Styles = struct {
     xfs: std.AutoArrayHashMapUnmanaged(Xf, void) = .empty,
     /// Custom format codes, owned; the index is the id less 164.
     codes: std.StringArrayHashMapUnmanaged(void) = .empty,
-    asked: std.ArrayList(Asked) = .empty,
+    /// The index is the `StyleId`.
+    asked: std.AutoArrayHashMapUnmanaged(Asked, Variants) = .empty,
 
     pub fn init(gpa: Allocator) Error!Styles {
         var s: Styles = .{};
@@ -125,7 +124,7 @@ pub const Styles = struct {
                 return n;
             },
             .code => |c| {
-                if (c.len == 0 or c.len > 255 or !text.isPlain(c)) return error.BadStyle;
+                if (c.len == 0 or c.len > 255 or !text.isPlain(c) or text.hasEscape(c)) return error.BadStyle;
                 if (s.codes.getIndex(c)) |i| return @intCast(first_custom_format + i);
                 if (s.codes.count() >= max_styles - first_custom_format) return error.TooManyStyles;
                 const owned = try gpa.dupe(u8, c);
@@ -155,21 +154,18 @@ pub const Styles = struct {
             .wrap = style.wrap,
             .quote = style.quote_prefix,
         };
-        for (s.asked.items, 0..) |have, i| {
-            if (std.meta.eql(have.xf, a.xf) and have.wrap == a.wrap and have.quote == a.quote)
-                return @fromBackingInt(@as(u16, @intCast(i)));
-        }
-        if (s.asked.items.len >= max_styles) return error.TooManyStyles;
-        try s.asked.append(gpa, a);
-        return @fromBackingInt(@as(u16, @intCast(s.asked.items.len - 1)));
+        if (s.asked.getIndex(a)) |i| return @fromBackingInt(@as(u16, @intCast(i)));
+        if (s.asked.count() >= max_styles) return error.TooManyStyles;
+        try s.asked.put(gpa, a, @splat(unresolved));
+        return @fromBackingInt(@as(u16, @intCast(s.asked.count() - 1)));
     }
 
     /// The `s=` of a cell with this style and this content.
     pub fn resolve(s: *Styles, gpa: Allocator, id: StyleId, t: Traits) Error!u16 {
         const i = @backingInt(id);
-        if (i >= s.asked.items.len) return error.BadStyle;
-        const a = &s.asked.items[i];
-        const slot = &a.variants[t.index()];
+        if (i >= s.asked.count()) return error.BadStyle;
+        const a = s.asked.keys()[i];
+        const slot = &s.asked.values()[i][t.index()];
         if (slot.* != unresolved) return slot.*;
         var xf = a.xf;
         xf.wrap = a.wrap orelse t.wrap;

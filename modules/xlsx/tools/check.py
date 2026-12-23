@@ -7,7 +7,8 @@
 The workbook is the module's example (`zig build run-example-xlsx`). Claimed:
 every XML part is well-formed (xmllint); LibreOffice, headless, reads every
 value back; and what it computes itself from the formulas is what the file
-states as their values. Run it from anywhere in the repository; it needs
+states as their values (that it does compute is shown with a copy of the file
+whose stored value is wrong). Run it from anywhere in the repository; it needs
 `zig`, `xmllint` and `soffice`. Exit status 0: every claim holds.
 
 LibreOffice is lenient: this does not show that Excel opens the file without
@@ -15,6 +16,7 @@ repair.
 """
 import csv
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -120,6 +122,23 @@ try:
             diff = [(i + 1, a, b) for i, (a, b) in enumerate(zip(rows, have)) if a != b]
             claim("%s, %s: %d rows" % (name, label, len(rows)), len(have) == len(rows) and not diff,
                   "%d rows; (row, want, got) %r" % (len(have), diff))
+
+    # The control: one stored value made wrong. Unless it is shown as stored and
+    # put right by the recalculation, "recalculated" above proves nothing.
+    wrong = os.path.join(tmp, "wrong.xlsx")
+    changed = 0
+    with zipfile.ZipFile(book) as src, zipfile.ZipFile(wrong, "w", zipfile.ZIP_DEFLATED) as dst:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == "xl/worksheets/sheet1.xml":
+                data, changed = re.subn(rb"(<f>[^<]*</f><v>)[^<]*(</v>)", rb"\g<1>1\g<2>", data, count=1)
+            dst.writestr(part, data)
+    first = "Faktury 2026"
+    claim("the control file differs in one value", changed == 1)
+    claim("a wrong stored value is shown when nothing is recalculated",
+          convert(wrong, tmp, "wrong-stored", False).get(first) != want[first])
+    claim("and put right by the recalculation",
+          convert(wrong, tmp, "wrong-computed", True).get(first) == want[first])
 
     if len(sys.argv) == 3 and sys.argv[1] == "--keep":
         shutil.copyfile(book, sys.argv[2])

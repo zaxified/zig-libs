@@ -7,7 +7,7 @@ computed value, several sheets.
 - **Model after:** [XlsxWriter](https://github.com/jmcnamara/XlsxWriter) (its constant-memory mode), excelize's stream
   writer. **Platform:** any. **Role:** codec (writer). **Concurrency:** reentrant.
   **Deps:** zipstream, datefmt, csvsafe, unitext.
-- **Status: in development** (a new module; its first consumer is a business application that exports its tables).
+- **Status: in development** (a new module).
 
 ## Use
 
@@ -36,8 +36,9 @@ try wb.finish();
   apostrophe (`quotePrefix`). A formula is written only from `Cell.formula`. Saving such a workbook as CSV from a
   spreadsheet loses the mark: that file is not guarded.
 - **Numbers keep their digits.** A `number` is your digit string. Over 15 significant digits (what Excel keeps), out of
-  Excel's range, or `NaN`/`Infinity`, it becomes a text cell and is counted in the report.
-- **Dates** run from 1900-01-01 to 9999-12-31; others are `error.DateOutOfRange`, for you to write as text. There is no
+  Excel's range, or `NaN`/`Infinity`, it becomes a text cell and is counted in the report. A `float` out of that range too.
+- **Dates** run from 1900-01-01 to 9999-12-31; others are `error.DateOutOfRange`, for you to write as text. `24:00` in a date-time is
+  midnight of the next day. There is no
   time zone: write the wall clock you want shown.
 - **A date, time or date-time cell** whose style has no format of its own gets the built-in one (14, 21, 22), which the
   reader's locale shows its way.
@@ -46,6 +47,10 @@ try wb.finish();
   opened.
 - **A refused row** (`RowError`) writes nothing; you may write it again differently. After a failed write to `out` the
   writer is `error.Broken`.
+- **A link's address** gets the percent-encoding it needs to be a valid URI; existing escapes stay. Whether it is safe to
+  open (`javascript:`, `file:`) is for you to check, for example with `safelink`.
+- **A literal `_xHHHH_`** (four hexadecimal digits) is kept in a cell's text, and refused in a sheet name, a formula or a
+  format code, where readers may disagree about it. `sheetName` makes a valid name from any title.
 - **Limits:** 1 048 576 rows, 16 384 columns, 32 767 UTF-16 units per cell (longer is cut and counted), 65 530 links a
   sheet (more are plain text), 65 490 cell formats. A sheet of more than 4 GiB of XML is refused.
 - **Widths** are fixed when the sheet is added, in pixels at 96 dpi.

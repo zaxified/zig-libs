@@ -27,7 +27,8 @@ pub const Cell = struct {
     value: Value = .empty,
     style: StyleId = .default,
     /// A formula without the leading `=`, in the file's syntax (English
-    /// function names, `,` between arguments). It comes from the program,
+    /// function names, `,` between arguments), at most 8192 characters. A literal
+    /// `_xHHHH_` in it is refused. It comes from the program,
     /// never from data: nothing in this module turns a value into one.
     formula: ?[]const u8 = null,
 };
@@ -61,7 +62,7 @@ pub const SheetReport = struct {
     rows: u32 = 0,
     /// Texts longer than a cell takes, cut.
     cut_texts: u64 = 0,
-    /// `Value.number` cells written as text to keep their digits.
+    /// Numbers written as text: too many digits, or outside what Excel holds.
     numbers_as_text: u64 = 0,
     /// Links written as plain text: too long an address, or too many.
     links_dropped: u64 = 0,
@@ -257,9 +258,10 @@ fn sameName(a: []const u8, b: []const u8) bool {
 /// always allowed, so only the plainest names go without.
 fn bareName(name: []const u8) bool {
     for (name) |c| if (!std.ascii.isAlphabetic(c)) return false;
-    // R and C name a row and a column in the other notation.
-    return !(std.ascii.eqlIgnoreCase(name, "r") or std.ascii.eqlIgnoreCase(name, "c") or
-        std.ascii.eqlIgnoreCase(name, "rc"));
+    // R and C name a row and a column in the other notation, TRUE and FALSE are values.
+    for ([_][]const u8{ "r", "c", "rc", "true", "false" }) |taken|
+        if (std.ascii.eqlIgnoreCase(name, taken)) return false;
+    return true;
 }
 
 /// The hidden names an autofilter needs besides its element.
@@ -325,8 +327,9 @@ fn writeHead(w: *Io.Writer, o: SheetOptions) Io.Writer.Error!void {
         if (!(px > 0)) continue;
         if (!any) try w.writeAll("<cols>");
         any = true;
-        // Characters of the default font, whose digit is 7 px wide, in steps of 1/256.
-        const width = @min(255.0, @floor(@as(f64, px) * 256.0 / 7.0) / 256.0);
+        // Characters of the default font, whose digit is 7 px wide, in steps of
+        // 1/256; at least one, because a width of 0 hides the column.
+        const width = @min(255.0, @max(1.0, @floor(@as(f64, px) * 256.0 / 7.0)) / 256.0);
         try w.print("<col min=\"{d}\" max=\"{d}\" width=\"{d}\" customWidth=\"1\"/>", .{ n, n, width });
     }
     if (any) try w.writeAll("</cols>");
@@ -340,8 +343,12 @@ fn writeFloat(w: *Io.Writer, v: f64) Io.Writer.Error!void {
     return w.print("{d}", .{v});
 }
 
-fn needsEncoding(c: u8) bool {
-    return switch (c) {
+/// Whether byte `i` of an address is percent-encoded. `fragment`: a `#` stands
+/// before it, and a URI has one at most.
+fn needsEncoding(url: []const u8, i: usize, fragment: bool) bool {
+    return switch (url[i]) {
+        '%' => url.len - i < 3 or !std.ascii.isHex(url[i + 1]) or !std.ascii.isHex(url[i + 2]),
+        '#' => fragment,
         ' ', '"', '<', '>', '[', ']', '^', '`', '{', '|', '}', '\\' => true,
         else => false,
     };
@@ -350,18 +357,22 @@ fn needsEncoding(c: u8) bool {
 /// An address as a relationship target: what a URL cannot hold is
 /// percent-encoded, existing escapes stay.
 fn writeUrl(w: *Io.Writer, url: []const u8) Io.Writer.Error!void {
-    for (url) |c| {
-        if (needsEncoding(c)) {
+    var fragment = false;
+    for (url, 0..) |c, i| {
+        if (needsEncoding(url, i, fragment)) {
             try w.print("%{X:0>2}", .{c});
-        } else try text.writeXml(w, (&c)[0..1]);
+        } else try text.writeXml(w, url[i..][0..1]);
+        if (c == '#') fragment = true;
     }
 }
 
 fn urlLength(url: []const u8) usize {
     var n = url.len;
-    for (url) |c| if (needsEncoding(c)) {
-        n += 2;
-    };
+    var fragment = false;
+    for (url, 0..) |c, i| {
+        if (needsEncoding(url, i, fragment)) n += 2;
+        if (c == '#') fragment = true;
+    }
     return n;
 }
 
@@ -388,10 +399,10 @@ pub const Sheet = struct {
     }
 
     fn check(s: *const Sheet, c: Cell) RowError!void {
-        if (@backingInt(c.style) >= s.wb.styles.asked.items.len) return error.BadStyle;
+        if (@backingInt(c.style) >= s.wb.styles.asked.count()) return error.BadStyle;
         if (c.formula) |f| {
-            if (f.len == 0 or f.len > cell.max_formula or f[0] == '=' or !text.isPlain(f))
-                return error.BadFormula;
+            if (f.len == 0 or f[0] == '=' or !text.isPlain(f) or text.hasEscape(f)) return error.BadFormula;
+            if (text.utf16Units(f) > cell.max_formula) return error.BadFormula;
             if (c.value == .link) return error.BadFormula;
         }
         switch (c.value) {
@@ -401,10 +412,7 @@ pub const Sheet = struct {
             .float => |v| if (!std.math.isFinite(v)) return error.NotFinite,
             .date => |d| _ = try cell.serialFromDate(d),
             .time => |t| _ = try cell.fractionFromTime(t),
-            .datetime => |d| {
-                _ = try cell.serialFromDate(d.date);
-                _ = try cell.fractionFromTime(d.time);
-            },
+            .datetime => |d| _ = try cell.serialFromDateTime(d),
             .link => |l| {
                 if (!std.unicode.utf8ValidateSlice(l.text)) return error.InvalidUtf8;
                 if (!text.isPlain(l.url)) return error.BadUrl;
@@ -413,7 +421,8 @@ pub const Sheet = struct {
     }
 
     /// Add the next row, cells from column A. A refused row (`RowError`) writes
-    /// nothing and leaves the sheet as it was.
+    /// nothing and leaves the sheet as it was. Any other error, `TooManyStyles`
+    /// for one cell format too many among them, leaves the writer `Broken`.
     pub fn row(s: *Sheet, cells: []const Cell, o: RowOptions) !void {
         try s.wb.usable();
         if (!s.wb.open) return error.SheetClosed;
@@ -517,7 +526,14 @@ pub const Sheet = struct {
                 }
                 try s.writeStored(c, ref, .none, "", .{ .digits = n });
             },
-            .float => |v| try s.writeStored(c, ref, .none, "", .{ .float = v }),
+            .float => |v| {
+                if (!cell.holds(v)) {
+                    var digits: [32]u8 = undefined;
+                    s.report.numbers_as_text += 1;
+                    return s.writeText(c, ref, std.mem.print(&digits, "{e}", .{v}) catch unreachable, false);
+                }
+                try s.writeStored(c, ref, .none, "", .{ .float = v });
+            },
             .boolean => |v| try s.writeStored(c, ref, .none, "b", .{ .digits = if (v) "1" else "0" }),
             .date => |d| {
                 const n = cell.serialFromDate(d) catch unreachable;
@@ -528,9 +544,7 @@ pub const Sheet = struct {
                 try s.writeStored(c, ref, .time, "", .{ .float = f });
             },
             .datetime => |d| {
-                const n = cell.serialFromDate(d.date) catch unreachable;
-                const f = cell.fractionFromTime(d.time) catch unreachable;
-                try s.writeStored(c, ref, .datetime, "", .{ .float = @as(f64, @floatFromInt(n)) + f });
+                try s.writeStored(c, ref, .datetime, "", .{ .float = cell.serialFromDateTime(d) catch unreachable });
             },
             .link => |l| {
                 const fits = l.url.len != 0 and urlLength(l.url) <= cell.max_url and s.links.items.len < cell.max_links;
@@ -545,7 +559,8 @@ pub const Sheet = struct {
 
     /// Filter buttons over `range`, whose first row is the header. It may reach
     /// rows not yet written. One per sheet; a second call replaces it.
-    pub fn autofilter(s: *Sheet, range: Range) error{ TooManyRows, TooManyColumns, BadRange }!void {
+    pub fn autofilter(s: *Sheet, range: Range) error{ SheetClosed, TooManyRows, TooManyColumns, BadRange }!void {
+        if (!s.wb.open) return error.SheetClosed;
         if (range.last_row >= cell.max_rows) return error.TooManyRows;
         if (range.last_col >= cell.max_columns) return error.TooManyColumns;
         if (range.first_row > range.last_row or range.first_col > range.last_col) return error.BadRange;

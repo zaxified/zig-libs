@@ -5,7 +5,7 @@ categories, the steps of a date axis, stacks and percent shares. No drawing, no 
 
 - **Model after:** D3 (`ticks`, `linear.nice`, `band`, `timeTicks`, `stackOffsetDiverging`). **Platform:** any.
   **Role:** util. **Concurrency:** reentrant. **Deps:** `decimal`, `datefmt`.
-- **Status: in development** (a new module; its first consumer is a desktop application with charts).
+- **Status: in development** (a new module).
 
 ## Use
 
@@ -13,7 +13,8 @@ categories, the steps of a date axis, stacks and percent shares. No drawing, no 
 const chartscale = @import("chartscale");
 
 // The value axis of bars: zero is in, the ends are round.
-const axis = try chartscale.nice(.zero, highest, 5, .{ .whole = counting });
+// `low` at most zero and `high` at least zero, so that the axis starts or ends there.
+const axis = try chartscale.nice(low, high, 5, .{ .whole = counting });
 const y: chartscale.Linear = .{ .lo = axis.lo, .hi = axis.hi, .from = bottom, .to = top };
 for (0..axis.step.count) |i| line(y.pos(axis.step.at(@intCast(i))), axis.step.places());
 

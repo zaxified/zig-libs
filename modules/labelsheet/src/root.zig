@@ -146,7 +146,8 @@ pub const Mark = enum {
     /// The measures are those of a published template of others (not read
     /// from the maker of the paper); see SPEC and NOTICE.
     published,
-    /// Margins computed as if the block of labels were centred on the paper.
+    /// Margins computed as if the block of labels were centred on the paper;
+    /// the size and the pitch are nominal ones.
     computed,
 };
 
@@ -166,7 +167,7 @@ fn a4(left: f64, top: f64, width: f64, height: f64, pitch_x: f64, pitch_y: f64, 
 /// the offset before printing on stock.
 pub const sheets = [_]Named{
     .{ .name = "70x36", .codes = "Zweckform 3490, Herma 4360", .mark = .published, .sheet = a4(0, 4.5, 70, 36, 70, 36, 3, 8) },
-    .{ .name = "70x37", .codes = "Zweckform 3474", .mark = .published, .sheet = a4(0, 0, 70, 37.125, 70, 37.125, 3, 8) },
+    .{ .name = "70x37", .codes = "Zweckform 3474", .mark = .computed, .sheet = a4(0, 0, 70, 37.125, 70, 37.125, 3, 8) },
     .{ .name = "70x41", .codes = "Zweckform 3481", .mark = .published, .sheet = a4(0, 5, 70, 41, 70, 41, 3, 7) },
     .{ .name = "70x42.3", .mark = .computed, .sheet = a4(0, 0.45, 70, 42.3, 70, 42.3, 3, 7) },
     .{ .name = "105x37", .codes = "Herma 4620", .mark = .published, .sheet = a4(0, 0, 105, 37.04, 105, 37.04, 2, 8) },
@@ -183,12 +184,12 @@ pub const sheets = [_]Named{
     .{ .name = "96x50.8", .codes = "Herma 4099", .mark = .published, .sheet = a4(8, 21.5, 96, 50.8, 99, 50.8, 2, 5) },
     .{ .name = "L4770", .codes = "Avery L4770, J8654, L7654", .mark = .published, .sheet = a4(10, 22, 45.7, 25.4, 48.5, 25.4, 4, 10) },
     .{ .name = "L7159", .codes = "Avery L7159", .mark = .computed, .sheet = a4(7.25, 12.9, 63.5, 33.9, 66, 33.9, 3, 8) },
-    .{ .name = "L7160", .codes = "Avery L7160, J8160", .mark = .published, .sheet = a4(7.25, 15.15, 63.5, 38.1, 66, 38.1, 3, 7) },
+    .{ .name = "L7160", .codes = "Avery L7160, J8160", .mark = .computed, .sheet = a4(7.25, 15.15, 63.5, 38.1, 66, 38.1, 3, 7) },
     .{ .name = "L7161", .codes = "Avery L7161, J8161", .mark = .published, .sheet = a4(7.41, 8.11, 63.57, 46.74, 65.93, 46.74, 3, 6) },
     .{ .name = "L7162", .codes = "Avery L7162", .mark = .published, .sheet = a4(3.99, 12.98, 99.1, 33.9, 102.48, 33.9, 2, 8) },
-    .{ .name = "L7163", .codes = "Avery L7163", .mark = .published, .sheet = a4(4.65, 15.15, 99.1, 38.1, 101.6, 38.1, 2, 7) },
+    .{ .name = "L7163", .codes = "Avery L7163", .mark = .computed, .sheet = a4(4.65, 15.15, 99.1, 38.1, 101.6, 38.1, 2, 7) },
     .{ .name = "L7164", .codes = "Avery L7164, J8164", .mark = .published, .sheet = a4(7.35, 3.53, 63.5, 71.98, 66, 71.98, 3, 4) },
-    .{ .name = "L7165", .codes = "Avery L7165, J8165", .mark = .published, .sheet = a4(4.67, 13.05, 99.1, 67.7, 101.6, 67.73, 2, 4) },
+    .{ .name = "L7165", .codes = "Avery L7165, J8165", .mark = .published, .sheet = a4(4.67, 13.04, 99.06, 67.73, 101.64, 67.73, 2, 4) },
     .{ .name = "L7169", .codes = "Avery L7169", .mark = .published, .sheet = a4(5.01, 7.06, 99.1, 138.99, 101.49, 138.99, 2, 2) },
     .{ .name = "L7651", .codes = "Avery L7651, L8651, J8651", .mark = .published, .sheet = a4(4.7, 10.9, 38.1, 21.2, 40.6, 21.2, 5, 13) },
 };
@@ -221,8 +222,51 @@ test "a computed margin is the centred one" {
         const sh = s.sheet;
         const right = sh.paper_width - (origin(sh.left, sh.pitch_x, sh.cols - 1) + sh.width);
         const bottom = sh.paper_height - (origin(sh.top, sh.pitch_y, sh.rows - 1) + sh.height);
-        try testing.expectApproxEqAbs(sh.left, right, 0.11);
-        try testing.expectApproxEqAbs(sh.top, bottom, 0.11);
+        try testing.expectApproxEqAbs(sh.left, right, 0.0051);
+        try testing.expectApproxEqAbs(sh.top, bottom, 0.0051);
+    }
+}
+
+test "a published sheet has the measures of its template" {
+    // From the XML of the gLabels templates named in SPEC, converted to mm.
+    const templates = [_]struct { name: []const u8, part: []const u8, sheet: Sheet }{
+        .{ .name = "70x36", .part = "Herma 4360", .sheet = a4(0.000, 4.500, 70.000, 36.000, 70.000, 36.000, 3, 8) },
+        .{ .name = "70x41", .part = "Zweckform 3481", .sheet = a4(0.000, 5.000, 70.000, 41.000, 70.000, 41.000, 3, 7) },
+        .{ .name = "105x37", .part = "Herma 4620", .sheet = a4(0.000, 0.000, 105.128, 37.042, 105.128, 37.042, 2, 8) },
+        .{ .name = "105x42.3", .part = "Herma 4625", .sheet = a4(0.000, 0.000, 105.000, 42.300, 105.000, 42.300, 2, 7) },
+        .{ .name = "105x48", .part = "Herma 4457", .sheet = a4(0.000, 5.500, 105.000, 48.000, 105.000, 48.000, 2, 6) },
+        .{ .name = "48.3x25.4", .part = "Herma 4102", .sheet = a4(8.500, 8.500, 48.300, 25.400, 48.300, 25.400, 4, 11) },
+        .{ .name = "48.5x25.4", .part = "Zweckform 4780", .sheet = a4(8.114, 19.011, 48.500, 25.400, 48.500, 25.400, 4, 10) },
+        .{ .name = "63.5x29.6", .part = "Herma 4098", .sheet = a4(7.800, 15.500, 63.500, 29.600, 66.500, 29.600, 3, 9) },
+        .{ .name = "63.5x38.1", .part = "Herma 4103", .sheet = a4(6.750, 15.500, 63.500, 38.100, 66.500, 38.100, 3, 7) },
+        .{ .name = "96x50.8", .part = "Herma 4099", .sheet = a4(8.000, 21.500, 96.000, 50.800, 99.000, 50.800, 2, 5) },
+        .{ .name = "L4770", .part = "Avery L4770", .sheet = a4(10.000, 22.000, 45.700, 25.400, 48.500, 25.400, 4, 10) },
+        .{ .name = "L7161", .part = "Avery L7161", .sheet = a4(7.408, 8.114, 63.571, 46.778, 65.934, 46.743, 3, 6) },
+        .{ .name = "L7162", .part = "Avery L7162", .sheet = a4(3.986, 12.982, 99.095, 33.902, 102.482, 33.902, 2, 8) },
+        .{ .name = "L7164", .part = "Avery L7164", .sheet = a4(7.352, 3.528, 63.500, 71.980, 65.998, 71.980, 3, 4) },
+        .{ .name = "L7165", .part = "Avery 7165", .sheet = a4(4.670, 13.040, 99.060, 67.730, 101.640, 67.730, 2, 4) },
+        .{ .name = "L7169", .part = "Avery L7169", .sheet = a4(5.009, 7.056, 99.095, 138.994, 101.494, 138.994, 2, 2) },
+        .{ .name = "L7651", .part = "Avery 8651", .sheet = a4(4.699, 10.901, 38.100, 21.198, 40.601, 21.198, 5, 13) },
+    };
+    var published: usize = 0;
+    for (sheets) |s| published += @intFromBool(s.mark == .published);
+    try testing.expectEqual(templates.len, published);
+    for (templates) |t| {
+        errdefer std.debug.print("{s} ({s})\n", .{ t.name, t.part });
+        const s = find(t.name).?;
+        try testing.expectEqual(Mark.published, s.mark);
+        var want = t.sheet;
+        // Two labels of the template's width are wider than the paper.
+        if (std.mem.eql(u8, t.name, "105x37")) {
+            want.width = 105;
+            want.pitch_x = 105;
+        }
+        // The template's labels are higher than their pitch.
+        if (std.mem.eql(u8, t.name, "L7161")) want.height = want.pitch_y;
+        inline for (.{ "left", "top", "width", "height", "pitch_x", "pitch_y" }) |field|
+            try testing.expectApproxEqAbs(@field(want, field), @field(s.sheet, field), 0.0051);
+        try testing.expectEqual(want.cols, s.sheet.cols);
+        try testing.expectEqual(want.rows, s.sheet.rows);
     }
 }
 

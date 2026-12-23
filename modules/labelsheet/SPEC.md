@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-23 · mutation none · src ?
 
 **Hardening:** fuzz none · ct n/a — no secrets · panic none
 
@@ -33,13 +33,14 @@ negative; labels may not overlap or end beyond the paper (0.001 mm of slack for 
 The template database of gLabels, repository <https://github.com/jimevins/glabels-qt>, commit
 `0f8bad33b5a96bb10c72b52dd465812b24a57b85`, files `templates/{avery,zweckform,herma}-iso-templates.xml`, under the
 permissive licence of that directory (`templates/LICENSE`, reproduced in [`NOTICE`](NOTICE); the programs beside it are
-under another licence and were not opened). Points are converted to mm and rounded to 0.01. **No measure comes from a
+under another licence and were not opened). Points are converted to mm and rounded to 0.01; a test
+compares every `published` row with the template's own values. **No measure comes from a
 maker's own dimension sheet and none was measured on paper.**
 
 | Sheet | Mark | Source and doubts |
 |---|---|---|
 | 70x36 | published | Herma 4360 (4.5 top); Zweckform 3490 has 4.43 |
-| 70x37 | published | Zweckform 3474 |
+| 70x37 | computed | the sheet that fills A4: 297 / 8 = 37.125 high. Zweckform 3474 is sold as the same size; its gLabels template says 37, which leaves 1 mm at the foot (0.875 mm at the last row) |
 | 70x41, 48.3x25.4, 63.5x29.6, 96x50.8 | published | Zweckform 3481; Herma 4102, 4098, 4099 |
 | 63.5x38.1 | published | Herma 4103: size of L7160, other margins |
 | 105x37 | published | Herma 4620, which says 105.13 wide: that ends beyond A4, so 105 is used |
@@ -48,9 +49,9 @@ maker's own dimension sheet and none was measured on paper.**
 | 48.5x25.4 | published | Zweckform 4780: top 19.01, **off centre** by 2.5 mm (centred would be 21.5) |
 | L4770, L7162, L7164, L7169 | published | Avery templates; L7162 is off centre by 0.2 mm, **L7164 by 1 mm** (top 3.53), **L7169 by 2.4 mm** (top 7.06) |
 | L7161 | published | Avery template; its height 46.78 exceeds its own pitch 46.74, so 46.74 is used |
-| L7160 | published | other third-party template pages: top 15.15, side about 7.2, pitch 66; gLabels has 0.3 mm more on each margin |
-| L7163 | published | other third-party template pages: side 4.65..4.7, pitch 101.6; gLabels' 3.35 / 103.01 is **off centre** and was not taken |
-| L7165, L7651 | published | the Avery templates 7165 and 8651 |
+| L7160 | computed | size 63.5 × 38.1 and pitch 66 as other template pages give them, known from a search summary only (the pages were not opened); gLabels has 7.48 / 15.49 and pitch 66.04 |
+| L7163 | computed | size 99.1 × 38.1 and pitch 101.6 from the same kind of source; gLabels' 3.35 / 103.01 is **off centre** and was not taken |
+| L7165, L7651 | published | the Avery templates 7165 and 8651; L7165 is nominally 99.1 × 67.7 |
 | L7159, 70x42.3, 105x74, 105x148.5, 210x297, 52.5x29.7 | computed | sizes from shops, margins computed as centred |
 
 Near but not the same, so not taken: Zweckform 3651 is 52 × 29.5 with 1 mm margins (not the 52.5 × 29.7 sheet, which
@@ -60,10 +61,10 @@ names no code); Herma 10809 is 105 × 148 (not 148.5).
 
 ## Verification
 
-`scripts/modtest labelsheet`: every built-in sheet valid and computed margins centred, order, start, page count,
+`scripts/modtest labelsheet`: every built-in sheet valid, published ones equal to their templates, computed margins centred, order, start, page count,
 offsets, the faults of `valid`, counts up to 2^32 - 1.
 
 ## Backlog / deferred
 
 - Measure the built-in sheets on paper, or take them from the makers' own templates.
-- Fuzz driver, no-panic sweep, review and mutation run: not done yet.
+- Fuzz driver, no-panic sweep and mutation run: not done yet.
