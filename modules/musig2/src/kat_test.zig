@@ -765,6 +765,9 @@ test "end-to-end: 3 signers with an x-only (Taproot-style) tweak — aggregate v
         try musig2.partialSigVerify(psigs[i], &pubnonces, &pks, &tweaks, msg, i);
     }
 
+    // One partial signature per key, no more and no less.
+    try std.testing.expectError(error.InvalidPartialSignature, musig2.partialSigAgg(psigs[0..2], ctx));
+    try std.testing.expectError(error.InvalidPartialSignature, musig2.partialSigAgg(&(psigs ++ psigs[0..1].*), ctx));
     const sig = try musig2.partialSigAgg(&psigs, ctx);
 
     // The aggregate verifies under the TWEAKED x-only key (the Taproot

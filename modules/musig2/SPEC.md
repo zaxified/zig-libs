@@ -318,6 +318,4 @@ scalars, `k·G` for a nonzero `k`). Tests: `sweep:` in `src/kat_test.zig`.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `partialSigAgg` does not compare `psigs.len` with the number of keys** — a missing or extra partial signature gives a signature that `bip340.verify` refuses.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): checking all `n` partial signatures with `partialSigVerify` is O(n²)** — each call derives the session values again; a cached `SessionValues` overload would make it O(n).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `nonceGen` does not check that `pk` belongs to `sk`** — the mismatch is found by `sign` (`SecretKeyMismatch`), after the nonce exchange.
+Nothing open.
