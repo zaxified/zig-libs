@@ -183,6 +183,7 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         1 => .woff2,
         else => .sfnt,
     };
+    if (opts.flavor == .woff2) opts.woff2_hmtx = src.index(2) == 0;
     // the caller's features and scripts
     var features: [feature_pool.len][4]u8 = undefined;
     var scripts: [script_pool.len]fs.LayoutScript = undefined;

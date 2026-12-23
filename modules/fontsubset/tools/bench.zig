@@ -2,13 +2,15 @@
 
 //! Comparative benchmark: `fontsubset` against fontTools' `subset` (pyftsubset),
 //! the program behind the `**Performance:**` line of the maturity card
-//! (CONVENTIONS.md §9, kept instrument kind 3). fontTools is the reference of
-//! the survey. It is Python (with a few compiled extensions); the fastest in the
-//! field, HarfBuzz's `hb-subset`, is not measured here.
+//! (CONVENTIONS.md §9, kept instrument kind 3), and against HarfBuzz's
+//! `hb-subset`. fontTools is the reference of the survey, Python (with a few
+//! compiled extensions); `hb-subset` (C++) is the fastest in the field
+//! (`tools/bench_hbsubset.c`, compiled here with `cc` against the system's
+//! libharfbuzz-subset; without it that side is left out and said so).
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-fontsubset` runs it (always
 //! ReleaseFast); `zig build check-interop` compiles it. Needs python3 with
-//! fontTools and these fonts (Ubuntu packages fonts-dejavu-core, fonts-inter,
+//! fontTools, for the third side cc and libharfbuzz-dev, and these fonts (Ubuntu packages fonts-dejavu-core, fonts-inter,
 //! fonts-noto-cjk, fonts-ubuntu); run from the repository root.
 //!
 //! Both sides do the same job in one process, from the font's bytes in memory:
@@ -28,8 +30,10 @@
 //! `benchkit.timeIt` does (the best of five batches) and fontTools as the best
 //! of three (two when one operation takes over a second). Printed per side: the
 //! median of the rounds and their spread, (slowest - fastest) / median. Ratios
-//! are wall time, the median of ours / the median of fontTools. Arguments
-//! filter workloads.
+//! are wall time, the median of ours / the median of the other side. A glyph
+//! count that differs from fontTools' ends the run; one that differs from
+//! hb-subset's is printed, its closure being its own. Arguments filter
+//! workloads.
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -38,6 +42,7 @@ const fontsubset = @import("fontsubset");
 const bench_name = "bench-fontsubset";
 const work_dir = ".zig-cache/bench-fontsubset";
 const script = "modules/fontsubset/tools/bench_fonttools.py";
+const hb_source = "modules/fontsubset/tools/bench_hbsubset.c";
 
 const latin = "Příliš žluťoučký kůň úpěl ďábelské ódy. The quick brown fox jumps over the lazy dog. " ++
     "AVATAR Office 0123456789 fi ffl 1/2 “quotes” — (ÄÖÜ) @ #";
@@ -103,6 +108,19 @@ const Timed = struct {
     }
 };
 
+/// Compile the hb-subset side; null when there is no compiler or library.
+fn buildHb(arena: std.mem.Allocator, io: std.Io, abs: []const u8) !?[]const u8 {
+    const out = try arena.print("{s}/bench_hbsubset", .{abs});
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "cc", "-O2", "-I/usr/include/harfbuzz", "-o", out, hb_source, "-lharfbuzz-subset", "-lharfbuzz" },
+        .stdin = .close,
+    }) catch return null;
+    return switch (try child.wait(io)) {
+        .exited => |code| if (code == 0) out else null,
+        else => null,
+    };
+}
+
 fn once(x: *Ctx) u64 {
     return subsetOnce(x) catch |e| std.debug.panic("{s}: {s}: {t}", .{ bench_name, jobs[x.op.job].name, e });
 }
@@ -158,21 +176,32 @@ pub fn main(init: std.process.Init) !u8 {
     const w = &stdout.interface;
     const ours_ns = try arena.alloc(f64, rounds);
     const ref_ns = try arena.alloc(f64, rounds);
+    const hb_ns = try arena.alloc(f64, rounds);
+    const hb = try buildHb(arena, io, abs);
+    var hb_banner: []const u8 = "";
+    var hb_worst: f64 = 0;
+    var hb_best: f64 = std.math.inf(f64);
     var banner: []const u8 = "";
     var worst: f64 = 0;
     var best: f64 = std.math.inf(f64);
-    try w.print("{s:<18} {s:>12} {s:>7} {s:>14} {s:>7} {s:>9}  glyphs\n", .{ "workload", "ours ns", "spread", "fontTools ns", "spread", "ratio" });
+    try w.print("{s:<18} {s:>12} {s:>7} {s:>14} {s:>7} {s:>9} {s:>12} {s:>7} {s:>9}  glyphs\n", .{ "workload", "ours ns", "spread", "fontTools ns", "spread", "ratio", "hb ns", "spread", "ratio" });
     try w.flush();
     for (ws.items) |op| {
         if (!bench.selected(op.name, filters)) continue;
         ctx.op = op;
         var count: u64 = 0;
+        var hb_count: u64 = 0;
         for (0..rounds) |r| {
             const ref = try bench.foreign(arena, io, bench_name, exe, abs, op.name, &banner);
             const ours = bench.timeIt(io, .{ .fd = null }, once, .{ctx}, true);
             if (ours.count != ref.count) {
                 std.debug.print("{s}: {s}: {d} glyphs here, {d} in fontTools\n", .{ bench_name, op.name, ours.count, ref.count });
                 return 1;
+            }
+            if (hb) |exe_hb| {
+                const theirs = try bench.foreign(arena, io, bench_name, exe_hb, abs, op.name, &hb_banner);
+                hb_ns[r] = theirs.ns;
+                hb_count = theirs.count;
             }
             ours_ns[r] = ours.ns;
             ref_ns[r] = ref.ns;
@@ -185,13 +214,27 @@ pub fn main(init: std.process.Init) !u8 {
             worst = @max(worst, ratio);
             best = @min(best, ratio);
         }
-        try w.print("{s:<18} {d:>12.0} {d:>6.0}% {d:>14.0} {d:>6.0}% {d:>9.5}  {d}{s}\n", .{
-            op.name,                                                ours.median, 100 * ours.spread, ref.median, 100 * ref.spread, ratio, count,
-            if (op.mode == .load) "  (not in the verdict)" else "",
+        try w.print("{s:<18} {d:>12.0} {d:>6.0}% {d:>14.0} {d:>6.0}% {d:>9.5}", .{
+            op.name, ours.median, 100 * ours.spread, ref.median, 100 * ref.spread, ratio,
         });
+        if (hb != null) {
+            const theirs: Timed = .of(hb_ns);
+            const hb_ratio = ours.median / theirs.median;
+            if (op.mode != .load) {
+                hb_worst = @max(hb_worst, hb_ratio);
+                hb_best = @min(hb_best, hb_ratio);
+            }
+            try w.print(" {d:>12.0} {d:>6.0}% {d:>9.5}", .{ theirs.median, 100 * theirs.spread, hb_ratio });
+        }
+        try w.print("  {d}", .{count});
+        if (hb != null and hb_count != count) try w.print(" (hb-subset {d})", .{hb_count});
+        try w.print("{s}\n", .{if (op.mode == .load) "  (not in the verdict)" else ""});
         try w.flush();
     }
     try w.print("reference: {s}\nrounds: {d}; ours/fontTools {d:.5} to {d:.5}\n", .{ std.mem.trimEnd(u8, banner, "\n"), rounds, best, worst });
+    if (hb != null) {
+        try w.print("{s}; ours/hb-subset {d:.5} to {d:.5}\n", .{ std.mem.trimEnd(u8, hb_banner, "\n"), hb_best, hb_worst });
+    } else try w.writeAll("hb-subset: not measured (cc or libharfbuzz-subset missing)\n");
     try w.flush();
     return 0;
 }

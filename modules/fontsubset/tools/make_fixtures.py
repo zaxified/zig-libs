@@ -139,6 +139,14 @@ for kind in ("hinted", "unhinted"):
     reader = woff2.WOFF2Reader(buf)
     with open(os.path.join(HERE, "woff2_glyf_%s.bin" % kind), "wb") as out:
         out.write(reader.tables["glyf"].loadData(reader.transformBuffer))
+    # and of `hmtx` (§5.4), which fontTools applies only when asked
+    buf = io.BytesIO()
+    woff2.compress(os.path.join(HERE, "subset_%s.ttf" % kind), buf, transform_tables={"glyf", "loca", "hmtx"})
+    buf.seek(0)
+    reader = woff2.WOFF2Reader(buf)
+    assert reader.tables["hmtx"].transformed
+    with open(os.path.join(HERE, "woff2_hmtx_%s.bin" % kind), "wb") as out:
+        out.write(reader.tables["hmtx"].loadData(reader.transformBuffer))
 
 
 # ── CFF (PostScript) outlines ────────────────────────────────────────────────

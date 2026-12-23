@@ -159,6 +159,7 @@ pub fn decodeWoff2(gpa: Allocator, bytes: []const u8) ![]u8 {
         const glyf_or_loca = std.mem.eql(u8, &r.tag, "glyf") or std.mem.eql(u8, &r.tag, "loca");
         r.transformed = switch (flags >> 6) {
             0 => glyf_or_loca,
+            1 => if (std.mem.eql(u8, &r.tag, "hmtx")) true else return error.BadWoff,
             3 => if (glyf_or_loca) false else return error.BadWoff,
             else => return error.BadWoff, // no other transform is written here
         };
@@ -185,10 +186,15 @@ pub fn decodeWoff2(gpa: Allocator, bytes: []const u8) ![]u8 {
     defer gpa.free(entries);
     var pos: usize = 0;
     var transformed: usize = 0;
-    for (recs, entries) |r, *e| {
+    var hmtx_at: ?usize = null;
+    var hmtx: std.ArrayList(u8) = .empty;
+    defer hmtx.deinit(gpa);
+    for (recs, entries, 0..) |r, *e, i| {
         var data = stream[pos..][0..r.stored];
         pos += r.stored;
-        if (r.transformed) {
+        if (r.transformed and std.mem.eql(u8, &r.tag, "hmtx")) {
+            hmtx_at = i; // after the loop: it needs `hhea`, `maxp` and the rebuilt `glyf`
+        } else if (r.transformed) {
             transformed += 1;
             if (std.mem.eql(u8, &r.tag, "glyf")) {
                 index_format = try rebuildGlyf(gpa, data, &glyf, &loca);
@@ -202,6 +208,18 @@ pub fn decodeWoff2(gpa: Allocator, bytes: []const u8) ![]u8 {
         e.* = .{ .tag = r.tag, .data = data };
     }
     if (transformed != 0 and transformed != 2) return error.BadWoff; // glyf and loca together
+    if (hmtx_at) |i| {
+        if (index_format == null) return error.BadWoff; // the bearings come from the rebuilt glyf
+        var metrics: ?usize = null;
+        var num: ?usize = null;
+        for (entries) |e| {
+            if (std.mem.eql(u8, &e.tag, "hhea")) metrics = try rd(u16, e.data, 34);
+            if (std.mem.eql(u8, &e.tag, "maxp")) num = try rd(u16, e.data, 4);
+        }
+        try rebuildHmtx(gpa, entries[i].data, metrics orelse return error.BadWoff, num orelse return error.BadWoff, index_format.?, glyf.items, loca.items, &hmtx);
+        if (hmtx.items.len != recs[i].orig) return error.BadWoff;
+        entries[i].data = hmtx.items;
+    }
     if (index_format) |fmt| for (entries) |e| {
         if (std.mem.eql(u8, &e.tag, "head") and try rd(u16, e.data, 50) != fmt) return error.BadWoff;
     };
@@ -211,6 +229,32 @@ pub fn decodeWoff2(gpa: Allocator, bytes: []const u8) ![]u8 {
         return error.BadWoff; // the header promised less
     }
     return sfnt;
+}
+
+/// `hmtx` from its transformed form (§5.4): a bearing array left out is the
+/// glyphs' `xMin`, read in the rebuilt `glyf`.
+pub fn rebuildHmtx(gpa: Allocator, t: []const u8, metrics: usize, num: usize, fmt: u16, glyf: []const u8, loca: []const u8, out: *std.ArrayList(u8)) !void {
+    var c: Cursor = .{ .data = t };
+    const flags = try c.int(u8);
+    if (flags & 0xfc != 0 or flags == 0) return error.BadWoff;
+    if (metrics == 0 or metrics > num) return error.BadWoff;
+    const advances = try c.take(2 * metrics);
+    const lsb: ?[]const u8 = if (flags & 1 == 0) try c.take(2 * metrics) else null;
+    const rest: ?[]const u8 = if (flags & 2 == 0) try c.take(2 * (num - metrics)) else null;
+    if (!c.done()) return error.BadWoff;
+    for (0..num) |i| {
+        const from: usize, const to: usize = if (fmt == 1)
+            .{ try rd(u32, loca, i * 4), try rd(u32, loca, i * 4 + 4) }
+        else
+            .{ 2 * @as(usize, try rd(u16, loca, i * 2)), 2 * @as(usize, try rd(u16, loca, i * 2 + 2)) };
+        const x_min: i16 = if (from == to) 0 else try rd(i16, glyf, from + 2);
+        if (i < metrics) {
+            try out.appendSlice(gpa, advances[i * 2 ..][0..2]);
+            if (lsb) |l| try out.appendSlice(gpa, l[i * 2 ..][0..2]) else try append(gpa, out, i16, x_min);
+        } else if (rest) |r| {
+            try out.appendSlice(gpa, r[(i - metrics) * 2 ..][0..2]);
+        } else try append(gpa, out, i16, x_min);
+    }
 }
 
 /// `glyf` and `loca` from a transformed `glyf` (§5.1, §5.3); answers the
@@ -503,7 +547,8 @@ fn woff2Flags(bytes: []const u8, name: *const [4]u8) !u8 {
         const tag = if (flags & 63 == 63) (try dir.take(4))[0..4] else woff.known_tags[flags & 63];
         _ = try dir.base128();
         const glyf_or_loca = std.mem.eql(u8, tag, "glyf") or std.mem.eql(u8, tag, "loca");
-        if (glyf_or_loca and flags >> 6 == 0) _ = try dir.base128();
+        const hmtx_form = std.mem.eql(u8, tag, "hmtx") and flags >> 6 == 1;
+        if ((glyf_or_loca and flags >> 6 == 0) or hmtx_form) _ = try dir.base128();
         if (std.mem.eql(u8, tag, name)) return flags;
     }
     return error.NoSuchTable;
@@ -546,12 +591,33 @@ test "WOFF 2.0: the web font comes back, its outlines drawn the same" {
     };
 }
 
+test "WOFF 2.0 with the hmtx transform: the same metrics back, off unless asked" {
+    const gpa = testing.allocator;
+    for (cases) |c| {
+        const plain = try subsetOf(c[0], c[1], .{ .cmap = true });
+        defer gpa.free(plain);
+        const without = try subsetOf(c[0], c[1], .{ .flavor = .woff2 });
+        defer gpa.free(without);
+        const with = try subsetOf(c[0], c[1], .{ .flavor = .woff2, .woff2_hmtx = true });
+        defer gpa.free(with);
+        const back = try decodeWoff2(gpa, with);
+        defer gpa.free(back);
+        try expectSameFont(gpa, plain, back);
+        try testing.expectEqualSlices(u8, (try tableOf(plain, "hmtx")).?, (try tableOf(back, "hmtx")).?);
+        try testing.expectEqual(3, try woff2Flags(without, "hmtx"));
+        // CFF outlines have no transform
+        const truetype = c[0].ptr == fixture.ptr;
+        try testing.expectEqual(@as(u8, if (truetype) 3 | 1 << 6 else 3), try woff2Flags(with, "hmtx"));
+        if (!truetype) try testing.expectEqualSlices(u8, without, with);
+    }
+}
+
 test "WOFF 2.0 of a font file: every table but glyf and loca the same bytes" {
     const gpa = testing.allocator;
     for (cases) |c| {
         const plain = try subsetOf(c[0], c[1], .{ .cmap = true });
         defer gpa.free(plain);
-        const packed_font = try woff.woff2(gpa, plain);
+        const packed_font = try woff.woff2(gpa, plain, false);
         defer gpa.free(packed_font);
         const back = try decodeWoff2(gpa, packed_font);
         defer gpa.free(back);
@@ -717,7 +783,7 @@ test "WOFF 2.0 and 1.0 of a font file that subset does not write" {
         const rec = try recordOf(sfnt, p.table);
         const off = if (p.in_dir) rec + p.at else try rd(u32, sfnt, rec + 8) + p.at;
         @memcpy(sfnt[off..][0..p.bytes.len], p.bytes);
-        try testing.expectError(error.Malformed, woff.woff2(gpa, sfnt));
+        try testing.expectError(error.Malformed, woff.woff2(gpa, sfnt, false));
         if (p.woff1_too) {
             try testing.expectError(error.Malformed, woff.woff1(gpa, sfnt));
         } else gpa.free(try woff.woff1(gpa, sfnt)); // WOFF 1.0 reads no outline
