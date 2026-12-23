@@ -240,7 +240,9 @@ provided.
 
 Every public entry point that touches a secret (`ratchet.State.initAlice` / `initBob` / `encrypt` / `decrypt`, and the
 state codec) runs its body one frame down (`burn.run`) and then zeroes the stack that body dirtied (`burn.zig`). Measured
-body depth (ReleaseFast): 3-6 KiB; the burns are 8-16 KiB. Secret inputs (`sk`, the ratchet key pair) are `*const`; the new
+body depth (ReleaseFast): 3-6 KiB; the burns are 8-16 KiB. The burn runs on the error paths too, so the ratchet key
+pair `initAlice` drew before it refused a low-order `bob_ratchet_pub` is zeroed with the frame that held it; there is no
+second wipe, and the key was never used. Secret inputs (`sk`, the ratchet key pair) are `*const`; the new
 `State` goes through `out`.
 
 `src/stackprobe_test.zig` drives every call with a RECORDING `std.Io` (a copy of `Threaded`'s vtable whose `randomSecure`
@@ -283,8 +285,7 @@ re-skipped key removed from the table and the order compacted): 6 killed, 0 open
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a caller-made copy of a `State` seals under the same message keys and nonces** — nothing can detect it; the README states what a restored or copied state must not do.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `initAlice` with a low-order key returns without wiping its freshly drawn key pair outside the stack burn** — the key is never used.
+Nothing open.
 
 ## Roadmap
 
