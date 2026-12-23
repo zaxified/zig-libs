@@ -83,7 +83,8 @@ runs over both.
 1. **That unread octets hold up only their stream.** Without `per_stream_backpressure` one full stream stops every
    event but `writable`, the peer's cancel and the close included; with it, all streams together still share one window
    that nobody shows. So whatever the cap says: before waiting for anything of this connection (an encoder or control
-   stream, another request, **room to write**) take what came into memory of your own; over a bound, `stopSending`.
+   stream, another request, **room to write**) take what came into memory of your own. At the bound: with the cap,
+   stop taking and leave the rest, so the peer is slowed down and the clock of item 2 decides; without it, `stopSending`.
 2. **That a reader is only slow.** Slow and stuck look alike, and nothing reports it. A slow one may leave its octets, the
    connection waits. The session's own clock bounds how long none is taken, then `stopSending`.
 3. **That the window comes back by itself.** Over `quic` a peer that says when it is blocked gets the rest of it; one that
