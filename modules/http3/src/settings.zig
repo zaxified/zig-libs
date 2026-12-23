@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+
+//! The SETTINGS frame (RFC 9114 section 7.2.4, RFC 9204 section 5).
+
+const std = @import("std");
+const quic = @import("quic");
+const varint = quic.varint;
+
+const id_qpack_max_table_capacity: u62 = 0x01;
+const id_max_field_section_size: u62 = 0x06;
+const id_qpack_blocked_streams: u62 = 0x07;
+/// A reserved identifier, sent so that peers keep skipping what they do not know.
+const id_grease: u62 = 0x21;
+
+/// More entries than this in one frame are refused.
+pub const max_entries = 64;
+
+pub const Settings = struct {
+    /// The default is no limit.
+    max_field_section_size: u64 = std.math.maxInt(u62),
+    qpack_max_table_capacity: u64 = 0,
+    qpack_blocked_streams: u64 = 0,
+};
+
+pub const Error = error{
+    /// H3_FRAME_ERROR: the frame stops inside a parameter.
+    Truncated,
+    /// H3_SETTINGS_ERROR: a setting of HTTP/2, or one twice.
+    Invalid,
+    /// H3_EXCESSIVE_LOAD.
+    TooMany,
+};
+
+pub fn parse(payload: []const u8) Error!Settings {
+    var out: Settings = .{};
+    var seen: [max_entries]u62 = undefined;
+    var n: usize = 0;
+    var at: usize = 0;
+    while (at < payload.len) {
+        const id = varint.read(payload[at..]) catch return error.Truncated;
+        at += id.len;
+        const value = varint.read(payload[at..]) catch return error.Truncated;
+        at += value.len;
+        // Identifiers of HTTP/2 with no counterpart (section 7.2.4.1).
+        switch (id.value) {
+            0x00, 0x02, 0x03, 0x04, 0x05 => return error.Invalid,
+            else => {},
+        }
+        for (seen[0..n]) |s| if (s == id.value) return error.Invalid;
+        if (n == max_entries) return error.TooMany;
+        seen[n] = id.value;
+        n += 1;
+        switch (id.value) {
+            id_max_field_section_size => out.max_field_section_size = value.value,
+            id_qpack_max_table_capacity => out.qpack_max_table_capacity = value.value,
+            id_qpack_blocked_streams => out.qpack_blocked_streams = value.value,
+            else => {},
+        }
+    }
+    return out;
+}
+
+/// The longest payload `write` produces.
+pub const max_written_len = 4 * 16;
+
+/// Writes our own settings. Defaults are left out, except the field section size, which is always a
+/// limit here.
+pub fn write(out: *[max_written_len]u8, s: Settings) []const u8 {
+    var at: usize = 0;
+    const entries = [_]struct { u62, u64, bool }{
+        .{ id_max_field_section_size, s.max_field_section_size, true },
+        .{ id_qpack_max_table_capacity, s.qpack_max_table_capacity, s.qpack_max_table_capacity != 0 },
+        .{ id_qpack_blocked_streams, s.qpack_blocked_streams, s.qpack_blocked_streams != 0 },
+        .{ id_grease, 0, true },
+    };
+    for (entries) |e| {
+        if (!e[2]) continue;
+        at += varint.write(out[at..], e[0]) catch unreachable; // 64 octets hold four pairs
+        at += varint.write(out[at..], @intCast(@min(e[1], std.math.maxInt(u62)))) catch unreachable;
+    }
+    return out[0..at];
+}
+
+test "what is written reads back, and what HTTP/2 had is refused" {
+    const t = std.testing;
+    var buf: [max_written_len]u8 = undefined;
+    const s: Settings = .{ .max_field_section_size = 65536, .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 };
+    try t.expectEqual(s, try parse(write(&buf, s)));
+    try t.expectEqual(Settings{ .max_field_section_size = 100 }, try parse(write(&buf, .{ .max_field_section_size = 100 })));
+    try t.expectEqual(Settings{}, try parse(""));
+    try t.expectError(error.Truncated, parse("\x01"));
+    try t.expectError(error.Truncated, parse("\x06\x40"));
+    for ([_]u8{ 0, 2, 3, 4, 5 }) |id| try t.expectError(error.Invalid, parse(&.{ id, 0 }));
+    try t.expectError(error.Invalid, parse("\x21\x00\x02\x00"));
+    try t.expectError(error.Invalid, parse("\x40\x40\x00\x40\x40\x00"));
+    // Identifiers of two octets each, all different.
+    var wide: [3 * (max_entries + 1)]u8 = undefined;
+    for (0..max_entries + 1) |i| wide[3 * i ..][0..3].* = .{ 0x41, @intCast(i), 0 };
+    try t.expectError(error.TooMany, parse(&wide));
+    _ = try parse(wide[0 .. 3 * max_entries]);
+}

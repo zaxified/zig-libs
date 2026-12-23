@@ -4,6 +4,11 @@
 //! whatever carries a QUIC connection, with the check that a type meets it.
 
 pub const transport = @import("transport.zig");
+/// HTTP/3 over a transport: `Session(T)`, its events, limits and errors.
+pub const session = @import("session.zig");
+pub const Session = session.Session;
+pub const Limits = session.Limits;
+pub const error_code = @import("error_code.zig");
 
 pub const meta = .{
     .doc = "HTTP/3 (RFC 9114), in development: the contract a QUIC transport has to meet, checked at compile time; no HTTP yet.",
@@ -13,15 +18,22 @@ pub const meta = .{
     .role = .both,
     .concurrency = .single_owner,
     .model_after = "nghttp3 (behaviour), h3 (a transport behind an interface)",
-    .deps = .{"quic"},
+    .deps = .{ "quic", "qpack" },
 };
 
 test {
     _ = transport;
     _ = @import("transport_test.zig");
+    _ = session;
+    _ = error_code;
+    _ = @import("frame.zig");
+    _ = @import("settings.zig");
+    _ = @import("priority.zig");
+    _ = @import("message.zig");
     _ = @import("streams_transport.zig");
     _ = @import("socket_model.zig");
     _ = @import("socket_model_test.zig");
     _ = @import("toy_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("session_test.zig");
 }

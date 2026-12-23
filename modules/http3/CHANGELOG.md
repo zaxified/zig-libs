@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `Session(T)`, HTTP/3 over a transport for both sides:
+  control and QPACK streams, frames, field sections, SETTINGS, GOAWAY, priorities,
+  bounds on what a peer can cost. New dependency: `qpack`.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** less code in the test session, more
   tests of it.
 - **2026-12-23** — **BEHAVIOURAL, not breaking:** the contract's rules say more of a
