@@ -6,9 +6,9 @@
 
 **Scope:** core — libxml2 2.15 / libexpat 2.8 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-15 (364/387, 23 eq) · src 09bbec28cac3a588
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (651/689, 37 eq) · src 061d89f1875b458a
 
-**Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted)
+**Hardening:** fuzz 2026-12-23 (XML_FUZZ, 200,000 runs per harness clean, `xml-reader` added: random chunk sizes against `parse`) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted)
 
 **Performance:** not measured
 
@@ -339,6 +339,14 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
   documented limit, pinned by a test).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
+- **Delta audit 2026-12-23 (the pull reader and the grammar it shares with `parse`):** all of `reader.zig`, the functions of
+  `root.zig` the work made or touched and the writer's name checks, 302 mutants: 287 killed (5 of them hangs), 14
+  equivalent, 1 open. A first run (305) left 56; it led to tests with verdicts by hand for code both parsers share
+  (comparing them cannot see a defect they have in common), to the removal of six statements nothing depended on, and
+  to one fix (the window grew for character data). Of the equivalent ones 12 only do linear work twice, with the
+  same events and errors; one swaps in a branch that gives the same answer because no entity is declared, one widens a bound that
+  the `Char` check repeats. Open: dropping the `@memset` of the namespace buckets. No test had walked a chain
+  to its end; one does now (`namespaces: hundreds of bindings`, on memory full of 0xFF), but its kill was not run.
 
 ## Anchoring
 
