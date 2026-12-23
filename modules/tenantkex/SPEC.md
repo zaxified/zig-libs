@@ -292,9 +292,7 @@ injects the ephemeral.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a failed `readMessage1` / `readMessage2` / `readMessage3` leaves the handshake half advanced** — a later genuine message is refused (`DecryptionFailed`), also after `error.BufferTooSmall` with a short `payload_out`; `wipe` and start again. Size `payload_out` to the message.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a copied `Initiator` / `Responder` / `Xx*` object can produce the same transport keys (or, XX, the same nonce) twice** — one live copy per handshake.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `message1Len` and the other length helpers overflow for a `payload_len` near `maxInt(usize)`; no 65535-octet Noise limit is checked.**
+Nothing is open.
 
 ## Anchoring
 

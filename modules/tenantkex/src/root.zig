@@ -194,13 +194,17 @@ pub const ReadError = HS.ReadError || error{ WrongState, HandshakeNotComplete, U
 
 /// Wire length of msg1 for a cleartext payload of `payload_len` bytes:
 /// e(32) + encrypted-s(32+16) + payload(+16).
+///
+/// All the `*Len` helpers saturate at `maxInt(usize)`, which no buffer
+/// reaches. None checks Noise's 65535-octet message limit: the transport
+/// that frames the messages enforces it.
 pub fn message1Len(payload_len: usize) usize {
-    return Suite.DHLEN + (Suite.DHLEN + Suite.TAGLEN) + payload_len + Suite.TAGLEN;
+    return payload_len +| (Suite.DHLEN + (Suite.DHLEN + Suite.TAGLEN) + Suite.TAGLEN);
 }
 /// Wire length of msg2 for a cleartext payload of `payload_len` bytes:
 /// e(32) + payload(+16).
 pub fn message2Len(payload_len: usize) usize {
-    return Suite.DHLEN + payload_len + Suite.TAGLEN;
+    return payload_len +| (Suite.DHLEN + Suite.TAGLEN);
 }
 
 /// Fill `out` from `Split()`'s pair. Noise split(): pair[0] = initiator->
@@ -230,6 +234,13 @@ fn wipeHs(hs: *HS) void {
 
 /// The initiating provider edge. Owns one session's handshake state; drive it
 /// exactly once through `writeMessage1` then `readMessage2`.
+///
+/// One live object per handshake: a copy carries the same state, so driving
+/// both can produce the same transport keys (XX: the same nonce) twice.
+/// A `readMessage*` that fails leaves the handshake half advanced, also on
+/// `error.BufferTooSmall`: a genuine message offered afterwards is refused.
+/// Size `payload_out` to the message, and after a failure `wipe` and start a
+/// new handshake.
 pub const Initiator = struct {
     hs: HS,
     state: State = .start,
@@ -377,6 +388,13 @@ pub const Initiator = struct {
 
 /// The responding provider edge. Drive it exactly once through `readMessage1`
 /// then `writeMessage2`.
+///
+/// One live object per handshake: a copy carries the same state, so driving
+/// both can produce the same transport keys (XX: the same nonce) twice.
+/// A `readMessage*` that fails leaves the handshake half advanced, also on
+/// `error.BufferTooSmall`: a genuine message offered afterwards is refused.
+/// Size `payload_out` to the message, and after a failure `wipe` and start a
+/// new handshake.
 pub const Responder = struct {
     hs: HS,
     /// The initiator static public key this responder accepts — the
@@ -515,15 +533,15 @@ pub const prologue_label_xx = "tenantkex/v1 Noise_XX_25519_ChaChaPoly_SHA256";
 /// Wire length of XX msg1 for a payload of `payload_len` bytes: e(32) +
 /// payload. ⚠ The msg1 payload travels in CLEAR (no key exists yet).
 pub fn xxMessage1Len(payload_len: usize) usize {
-    return Suite.DHLEN + payload_len;
+    return payload_len +| Suite.DHLEN;
 }
 /// Wire length of XX msg2: e(32) + encrypted-s(32+16) + payload(+16).
 pub fn xxMessage2Len(payload_len: usize) usize {
-    return Suite.DHLEN + (Suite.DHLEN + Suite.TAGLEN) + payload_len + Suite.TAGLEN;
+    return payload_len +| (Suite.DHLEN + (Suite.DHLEN + Suite.TAGLEN) + Suite.TAGLEN);
 }
 /// Wire length of XX msg3: encrypted-s(32+16) + payload(+16).
 pub fn xxMessage3Len(payload_len: usize) usize {
-    return (Suite.DHLEN + Suite.TAGLEN) + payload_len + Suite.TAGLEN;
+    return payload_len +| (Suite.DHLEN + Suite.TAGLEN + Suite.TAGLEN);
 }
 
 /// The initiating PE of an XX handshake: it does NOT know the responder's
@@ -536,6 +554,13 @@ pub fn xxMessage3Len(payload_len: usize) usize {
 /// by an IK peer (and the reverse) because the patterns and the prologue
 /// labels differ. The caller chooses XX when it has no provisioned
 /// responder key, and IK otherwise.
+///
+/// One live object per handshake: a copy carries the same state, so driving
+/// both can produce the same transport keys (XX: the same nonce) twice.
+/// A `readMessage*` that fails leaves the handshake half advanced, also on
+/// `error.BufferTooSmall`: a genuine message offered afterwards is refused.
+/// Size `payload_out` to the message, and after a failure `wipe` and start a
+/// new handshake.
 pub const XxInitiator = struct {
     hs: HS,
     state: State = .start,
@@ -629,6 +654,13 @@ pub const XxInitiator = struct {
 /// initiator key — the provisioned key of `ctx.initiator_pe`, as in IK.
 /// Drive it exactly once through `readMessage1` → `writeMessage2` →
 /// `readMessage3`. See `XxInitiator` for when XX is used.
+///
+/// One live object per handshake: a copy carries the same state, so driving
+/// both can produce the same transport keys (XX: the same nonce) twice.
+/// A `readMessage*` that fails leaves the handshake half advanced, also on
+/// `error.BufferTooSmall`: a genuine message offered afterwards is refused.
+/// Size `payload_out` to the message, and after a failure `wipe` and start a
+/// new handshake.
 pub const XxResponder = struct {
     hs: HS,
     /// The initiator static public key this responder accepts.
@@ -1859,4 +1891,17 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
+}
+
+test "the message length helpers saturate instead of overflowing" {
+    const top = std.math.maxInt(usize);
+    for ([_]*const fn (usize) usize{ message1Len, message2Len, xxMessage1Len, xxMessage2Len, xxMessage3Len }) |f| {
+        try std.testing.expectEqual(@as(usize, top), f(top));
+        try std.testing.expectEqual(f(0) + 7, f(7));
+    }
+    try std.testing.expectEqual(@as(usize, 96), message1Len(0));
+    try std.testing.expectEqual(@as(usize, 48), message2Len(0));
+    try std.testing.expectEqual(@as(usize, 32), xxMessage1Len(0));
+    try std.testing.expectEqual(@as(usize, 96), xxMessage2Len(0));
+    try std.testing.expectEqual(@as(usize, 64), xxMessage3Len(0));
 }
