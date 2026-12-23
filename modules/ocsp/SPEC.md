@@ -355,7 +355,7 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): the walkers keep offsets as `u32` and `@intCast` a slice position to it (`src/root.zig`: `Request.iterator`, `resolveDelegate`'s certificate walk, `findMatchingSingle`). A response or request buffer of 4 GiB or more panics there. No transport hands this module such a buffer (responses are a few KiB, the cache caps them at `max_response_bytes`); return `error.Malformed` for a longer input when a use for one appears.
+Nothing is open.
 
 ## Anchoring
 

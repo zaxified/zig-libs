@@ -788,6 +788,8 @@ pub const CertIdIterator = struct {
 /// garbage, an empty `requestList` and every non-DER encoding the response
 /// parser rejects; the request's `CertID`s are decoded on iteration.
 pub fn parseRequest(bytes: []const u8) ParseError!Request {
+    // The walkers keep positions as `u32`.
+    if (bytes.len > std.math.maxInt(u32)) return error.Malformed;
     const outer = try el(bytes, 0);
     try wantTag(outer, TAG_SEQUENCE);
     if (outer.slice.end != bytes.len) return error.Malformed;
@@ -1254,6 +1256,8 @@ pub const ParseError = error{Malformed};
 /// Bounds-checked DER decode of an `OCSPResponse`. Never allocates, never
 /// panics on malformed input, rejects trailing garbage past the outer SEQUENCE.
 pub fn parseResponse(bytes: []const u8) ParseError!Response {
+    // The walkers keep positions as `u32`.
+    if (bytes.len > std.math.maxInt(u32)) return error.Malformed;
     const outer = try el(bytes, 0);
     try wantTag(outer, TAG_SEQUENCE);
     if (outer.slice.end != bytes.len) return error.Malformed; // no trailing garbage
@@ -2150,4 +2154,13 @@ test "daysFromCivil: a month past 14 wraps within the year, as it always did" {
     try eq(daysFromCivil(2025, 3, 1), daysFromCivil(2025, 15, 1));
     try eq(daysFromCivil(2025, 12, 31) + 1, daysFromCivil(2026, 1, 1));
     try eq(@as(i64, 1740787200), ymdhmsToUnix(2025, 3, 1, 0, 0, 0));
+}
+
+test "an input of 4 GiB or more is Malformed before any octet is read" {
+    if (@sizeOf(usize) <= 4) return error.SkipZigTest;
+    // Only the length is looked at; the slice points at one real octet.
+    var one = [_]u8{0x30};
+    const huge = @as([*]const u8, &one)[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    try std.testing.expectError(error.Malformed, parseResponse(huge));
+    try std.testing.expectError(error.Malformed, parseRequest(huge));
 }
