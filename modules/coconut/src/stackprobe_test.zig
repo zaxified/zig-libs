@@ -402,8 +402,8 @@ fn apiSigningExponent(sk: *const keys.SecretKey, attrs: []const Fr) Fr {
     cred.signingExponent(&e, sk, attrs) catch unreachable;
     return e;
 }
-fn apiPsSign(sk: *const keys.SecretKey, h: g1.Affine, attrs: []const Fr) cred.Credential {
-    return cred.psSignWithSecret(sk, h, attrs) catch unreachable;
+fn apiPsSign(sk: *const keys.SecretKey, p: params_mod.Parameters, attrs: []const Fr) cred.Credential {
+    return cred.psSignWithSecret(sk, p, attrs) catch unreachable;
 }
 fn apiSignPartial(sh: *const keys.SecretKeyShare, p: params_mod.Parameters, attrs: []const Fr) cred.PartialCredential {
     return cred.signPartial(sh, p, attrs) catch unreachable;
@@ -431,7 +431,6 @@ var nd: Needles = .{};
 var cur_keys: keys.ThresholdKeys = undefined;
 var cur_params: params_mod.Parameters = undefined;
 var cur_attrs: [Q]Fr = undefined;
-var cur_h: g1.Affine = undefined;
 var cur_cred: cred.Credential = undefined;
 var cur_seed: u64 = 0;
 var call_prng: std.Random.DefaultPrng = undefined;
@@ -477,7 +476,7 @@ noinline fn callFromShare() void {
     vks_sink.deinit(a);
 }
 noinline fn callPsSign() void {
-    cred_sink = apiPsSign(&cur_keys.master_sk, cur_h, &cur_attrs);
+    cred_sink = apiPsSign(&cur_keys.master_sk, cur_params, &cur_attrs);
     std.mem.doNotOptimizeAway(&cred_sink);
 }
 noinline fn callSignPartial() void {
@@ -565,8 +564,7 @@ test "STACKPROBE: no key, share, attribute or witness residue on the dead stack 
         cur_params = try params_mod.Parameters.generate(gpa, Q);
         defer cur_params.deinit(gpa);
         for (&cur_attrs, 0..) |*m, i| m.* = frFrom("coconut-attr", ci, i);
-        cur_h = try cur_params.commonBase(&cur_attrs);
-        cur_cred = apiPsSign(&cur_keys.master_sk, cur_h, &cur_attrs);
+        cur_cred = apiPsSign(&cur_keys.master_sk, cur_params, &cur_attrs);
 
         // keygen: the master key, the shares, the Shamir coefficients.
         nd.reset();

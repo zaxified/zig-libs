@@ -44,23 +44,31 @@ pub fn indexScalar(i: u64) Fr {
     return Fr.fromBytes(buf) catch unreachable;
 }
 
+/// `indices` can be interpolated over: not empty, no zero, no two equal.
+/// Compares every pair, so an aggregation calls it once and then
+/// `coefficientChecked` per node.
+pub fn checkIndices(indices: []const u64) LagrangeError!void {
+    if (indices.len == 0) return error.InvalidIndex;
+    for (indices, 0..) |a, ai| {
+        if (a == 0) return error.InvalidIndex;
+        for (indices[ai + 1 ..]) |b| if (a == b) return error.DuplicateIndex;
+    }
+}
+
 /// The Lagrange coefficient `lⱼ = Πₖ≠ⱼ (0 − iₖ)/(iⱼ − iₖ)` for node
 /// `i` (which must be one of `indices`), evaluated at `x = 0`. Real,
 /// mechanical, constant folding aside — used by both the credential and
-/// verification-key aggregation.
+/// verification-key aggregation. Quadratic in `indices.len` (`checkIndices`).
 pub fn coefficientAtZero(indices: []const u64, i: u64) LagrangeError!Fr {
-    if (indices.len == 0 or i == 0) return error.InvalidIndex;
+    if (i == 0) return error.InvalidIndex;
+    try checkIndices(indices);
+    if (std.mem.findScalar(u64, indices, i) == null) return error.NotAnIndex;
+    return coefficientChecked(indices, i);
+}
 
-    var found = false;
-    for (indices, 0..) |a, ai| {
-        if (a == 0) return error.InvalidIndex;
-        if (a == i) found = true;
-        for (indices[ai + 1 ..]) |b| {
-            if (a == b) return error.DuplicateIndex;
-        }
-    }
-    if (!found) return error.NotAnIndex;
-
+/// `coefficientAtZero` for `indices` that passed `checkIndices` and an `i`
+/// taken from them; linear in `indices.len`.
+pub fn coefficientChecked(indices: []const u64, i: u64) Fr {
     const xi = indexScalar(i);
     var num = Fr.one;
     var den = Fr.one;

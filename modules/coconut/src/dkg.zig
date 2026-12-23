@@ -233,7 +233,8 @@ pub fn part1(
 
 /// **TEST ONLY** — `part1` over a caller-seeded generator. The polynomials
 /// are a function of the seed: whoever recovers it holds this participant's
-/// contribution to the group key.
+/// contribution to the group key. A constant generator that never gives a valid
+/// nonzero scalar loops forever.
 pub fn part1SeededForTest(
     allocator: Allocator,
     random: std.Random,
@@ -460,8 +461,10 @@ fn checkSenders(comptime T: type, list: []const T, own: u64, n: u64) error{ Unkn
 /// commitment, sums them into this participant's `SecretKeyShare` (written
 /// to `out`; `SecretKeyShare.deinit`), and derives the group verification
 /// key and every authority's verification-key share from the summed
-/// commitments. `round1_packages` must be the ones `part2` was given (they
-/// were checked there). Returns the `PublicKeyPackage` (owned; `deinit`),
+/// commitments. `round1_packages` must be the ones `part2` accepted: it checked
+/// their proofs of knowledge, and this function does not repeat that. Packages
+/// it did not see let a participant choose its commitment after the others'
+/// (a rogue key), and so the group key. Returns the `PublicKeyPackage` (owned; `deinit`),
 /// identical at every participant. On `error.InvalidSecretShare` the first
 /// failing sender is written to `culprit` (when not null).
 pub fn part3(

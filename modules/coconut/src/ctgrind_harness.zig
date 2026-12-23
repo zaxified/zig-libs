@@ -325,8 +325,7 @@ fn runUserShow(allocator: std.mem.Allocator, tainted: bool) !void {
     try coconut.keygenSeededForTest(&kk, allocator, prng.random(), q, 2, 3);
     defer kk.deinit(allocator);
     const setup_attrs = [_]Fr{ frOf(1), frOf(2), frOf(3), frOf(4) };
-    const setup_h = try p.commonBase(&setup_attrs);
-    const cred = try coconut.psSignWithSecret(&kk.master_sk, setup_h, &setup_attrs);
+    const cred = try coconut.psSignWithSecret(&kk.master_sk, p, &setup_attrs);
 
     var attrs: [q]Fr = undefined;
     for (&attrs, 0..) |*m, i| m.* = try secretFr("ctgrind-coconut-user-show-attr-v1", @as(u64, i), tainted);
