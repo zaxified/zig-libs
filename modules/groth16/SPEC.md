@@ -160,6 +160,10 @@ non-canonical number (empty, sign, leading zero, non-digit, too large, or `>= p`
 the twist, a G2 point outside the order-`r` subgroup, an `nPublic` mismatch (`snarkjs_import.zig`). The export
 tests' values round-trip, and snarkjs's own fixture proof verifies under the parsed key.
 
+A file with an object of more than 1000 members, or whose sum of members² exceeds 4e8, is `InvalidJson` before it is
+parsed (`jsontext.checkLimits`, 2026-12-23): `std.json`'s map has a fixed hash seed. The files have about ten members
+per object.
+
 ## 5. The Fable-vs-Opus tier call — **this core is Opus, not Fable**
 
 This is the key deliverable. The matured tier heuristic is: **a complete
