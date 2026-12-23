@@ -155,7 +155,7 @@ names a loopback/RFC 1918 host — never dialed).
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `parseResponse` / `parseBootstrap` build the `std.json.Value` tree before any mapping: a body of nothing but `[` allocates a tree node per byte (tens of bytes each), so the memory is a multiple of `body_buf`. Bounded by the caller's buffer; size `body_buf` accordingly (the HTTP transport defaults are small).
+Nothing is open.
 
 ## Anchoring
 

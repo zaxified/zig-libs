@@ -424,6 +424,10 @@ pub const ParseError = error{
 /// else maps to `Object`, tolerating missing, extra and wrong-typed members —
 /// sparse or surprising (but well-formed) JSON never fails. All strings are
 /// copied into the result's arena; `json_text` may be reused afterwards.
+///
+/// The JSON tree is built before anything is mapped, so a hostile body costs
+/// memory in a multiple of its length (tens of bytes for each `[`): cap the body,
+/// and `gpa` if that multiple is too much.
 pub fn parseResponse(gpa: std.mem.Allocator, json_text: []const u8) ParseError!Parsed {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     arena.* = std.heap.ArenaAllocator.init(gpa);
@@ -896,6 +900,10 @@ pub fn bootstrapLookup(registry: *const Bootstrap, key: []const u8) ?[]const []c
 /// two** arrays as `[keys, urls]`, which also accepts the three-element
 /// object-tag form (RFC 8521 prepends a contact array); malformed entries
 /// are skipped.
+///
+/// The JSON tree is built before anything is mapped, so a hostile body costs
+/// memory in a multiple of its length (tens of bytes for each `[`): cap the body,
+/// and `gpa` if that multiple is too much.
 pub fn parseBootstrap(gpa: std.mem.Allocator, json_text: []const u8) ParseError!Bootstrap {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     arena.* = std.heap.ArenaAllocator.init(gpa);
