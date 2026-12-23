@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, BEHAVIOURAL:** `modern.classify` no longer parses a body that `mcp` refuses for its object members (`Server.max_object_members`); an unauthenticated POST could cost minutes of one core through keys chosen to collide.
 - **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the `Sessions.create` reserve-before-evict change (14/16, 1 equivalent, 1 unobservable); 3 tests (a full table refuses before any allocation, a zero-capacity table refuses, idle time saturates).
 - **2026-12-08** — **FIX:** a `create` on a full table evicts the idle session only after every allocation of the new one succeeded; an OOM no longer frees a session whose peer handle no caller saw (so `mcp.Server.forgetPeer` never ran for it). 1 test (every allocation index failed in turn: the table is unchanged on each OOM).
 - **2026-12-08** — **FIX:** an `initialize` that fails on the SSE POST path (the stream had already sent the new `Mcp-Session-Id`) now releases its session at once, as the JSON path does; the announced id answers 404 afterwards, so failed handshakes no longer hold a `max_sessions` slot until idle eviction.
