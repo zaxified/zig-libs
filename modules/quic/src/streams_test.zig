@@ -1843,16 +1843,21 @@ test "rejected 0-RTT: every stream is gone, borrowed pieces come back once, old 
     var new: Sent = .{};
     try new.write(s, 1200);
     drainEvents(s);
+    // The record from before is not the one just written, though it was made alike: reporting it
+    // does nothing, and the new one can still be lost and sent again.
     try s.onAcked(old.record);
     try testing.expectEqual(null, s.event());
     try s.onLost(old.record);
-    var p: Sent = .{};
-    try p.write(s, 1200);
-    for (p.frames[0..p.n]) |f| try testing.expect(f != .stream);
-    // The handshake's credit, not the one in force before.
-    for (new.frames[0..new.n]) |f| if (f == .stream) {
+    try s.onLost(new.record);
+    var again: Sent = .{};
+    try again.write(s, 1200);
+    var sent: usize = 0;
+    for (again.frames[0..again.n]) |f| if (f == .stream) {
+        // The handshake's credit, not the one in force before.
         try testing.expectEqualStrings("a longer s", f.stream.data);
+        sent += 1;
     };
+    try testing.expectEqual(@as(usize, 1), sent);
     try testing.expectEqual(@as(usize, 1), releases.n);
 }
 
@@ -1877,4 +1882,54 @@ test "accepted 0-RTT: a limit below the remembered one is refused" {
     higher.initial_max_data += 1;
     try o.s.acceptEarlyData(&big_peer, &higher);
     try testing.expectEqual(higher.initial_max_data, o.s.send_max);
+}
+
+test "with the credit used up there is nothing to write, with data waiting or without" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    s.send_max = 3;
+    const id = try s.openStream(.uni);
+    _ = try s.write(id, "abc");
+    var p: Sent = .{};
+    try flushOne(s, &p, 1200);
+    // Used up and nothing waiting: nobody is blocked.
+    try testing.expect(!s.wantsWrite());
+    _ = try s.write(id, "def");
+    try testing.expect(s.wantsWrite());
+    try flushOne(s, &p, 1200);
+    try p.expectKinds(&.{.data_blocked});
+    // Said once; the data stays where it is.
+    try testing.expect(!s.wantsWrite());
+}
+
+test "a lost copy of an acknowledged STOP_SENDING is not sent again" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(0, 0, "x", false));
+    s.stopSending(sid(0), 5);
+    var first: Sent = .{};
+    try first.write(s, 1200);
+    try first.expectKinds(&.{.stop_sending});
+    try s.retransmit(first.record);
+    var probe: Sent = .{};
+    try probe.write(s, 1200);
+    try probe.expectKinds(&.{.stop_sending});
+    try s.onAcked(probe.record);
+    try s.onLost(first.record);
+    try testing.expect(!s.wantsWrite());
+}
+
+test "small writes one after another make one piece, not one each" {
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var o: One = undefined;
+    o.init(counting.allocator(), .client, .{});
+    defer o.deinit();
+    const id = try o.s.openStream(.uni);
+    for (0..8192) |_| try testing.expectEqual(@as(usize, 1), try o.s.write(id, "x"));
+    // Four chunks of octets; a note for each write would be hundreds of kilobytes.
+    try testing.expect(counting.allocated_bytes - counting.freed_bytes <= 32 << 10);
 }

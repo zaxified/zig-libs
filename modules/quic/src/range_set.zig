@@ -424,6 +424,61 @@ fn blockSetAgainstBits(seed: u64, space: u64, longest: u64) !void {
     }
 }
 
+/// Thousands of ranges, then merges of up to hundreds of them, drops from the front and new ones in
+/// the holes, so that blocks grow sparse in every place; checked after every step.
+fn blockSetSparse(seed: u64) !void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const gpa = testing.allocator;
+    var s: BlockSet = .empty;
+    defer s.deinit(gpa);
+    var x: u64 = 0;
+    while (x < 4096) : (x += 2) {
+        const at = s.locate(x);
+        try s.reserve(gpa, at);
+        s.add(gpa, at, x, x + 1);
+    }
+    for (0..3000) |_| {
+        switch (r.uintLessThan(u32, 4)) {
+            0 => for (0..1 + r.uintLessThan(u32, 12)) |_| s.popFront(gpa),
+            1 => {
+                // Merges the ranges from somewhere in a block on.
+                const a = r.uintLessThan(u64, 4096);
+                const b = a + 1 + r.uintLessThan(u64, if (r.boolean()) 16 else 200);
+                const at = s.locate(a);
+                try s.reserve(gpa, at);
+                s.add(gpa, at, a, b);
+            },
+            else => {
+                const a = r.uintLessThan(u64, 4096);
+                const at = s.locate(a);
+                try s.reserve(gpa, at);
+                s.add(gpa, at, a, a + 1);
+            },
+        }
+        var n: u32 = 0;
+        const blocks = s.list();
+        for (blocks, 0..) |block, i| {
+            n += block.len;
+            try testing.expect(block.len != 0 and block.len <= block_len);
+            if (i != 0) try testing.expect(blocks[i - 1].len + block.len > joined_len);
+        }
+        try testing.expectEqual(s.count(), n);
+        var it = s.iterate(s.locate(0));
+        var end: u64 = 0;
+        var first = true;
+        while (it.next()) |q| {
+            try testing.expect(q.start < q.end and (first or q.start > end));
+            end = q.end;
+            first = false;
+        }
+    }
+}
+
+test "block set: blocks left sparse by merges and drops are joined" {
+    for (0..8) |seed| try blockSetSparse(seed);
+}
+
 test "block set against an array of bits: many ranges, long merges, the blocks stay filled" {
     var seed: u64 = 0;
     while (seed < 6) : (seed += 1) {

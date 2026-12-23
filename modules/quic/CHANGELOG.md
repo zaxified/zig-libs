@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests of the block set of ranges, small writes,
+  an exhausted connection credit, a repeated STOP_SENDING and rejected 0-RTT.
 - **2026-12-23** — Streams, before the first release, after review. API: `onFrame` takes the frame
   type as received, `RecvBuffer.insert` takes the window and returns a `Mark`, `max_gaps` is gone;
   new `takeTinyFragments`, `rejectEarlyData`, `acceptEarlyData`. Fixed: an honest peer on a lossy
