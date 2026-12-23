@@ -1205,7 +1205,7 @@ test "quic: a HelloRetryRequest for another hash takes the PSK out of the object
     }
 }
 
-test "quic: setTime dates the tickets that follow" {
+test "quic: setTime dates the tickets that follow; no clock, set back or at its ends, stops a next connection" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
     var storage: [1]session.ClientSession = undefined;
@@ -1223,7 +1223,33 @@ test "quic: setTime dates the tickets that follow" {
     c.setTime(.{ .nanoseconds = std.math.maxInt(i96) }); // ignored
     var seen: Seen = .{};
     try drive(&c, &p.server, .whole, &seen);
-    try testing.expectEqual((base_s + 50) * 1000, cache.findKind(.quic, host).?.received_ms);
+    const entry = cache.findKind(.quic, host).?;
+    try testing.expectEqual((base_s + 50) * 1000, entry.received_ms);
+    // The clock set back, and at its ends: every pair of a ticket's time and
+    // a next connection's gives an offer with an age or none.
+    const ms = std.time.ns_per_ms;
+    const now: i96 = (base_s + 50) * 1000;
+    const times = [_]i96{ std.math.minInt(i64), 0, now - 7 * 24 * 3600 * 1000, now - 1, now, now + 1, std.math.maxInt(i64) };
+    for (times) |then| {
+        c.setTime(.{ .nanoseconds = then * ms });
+        try testing.expect((try c.feed(.application, msgOf(4, &.{"\x00\x09\x3a\x80\x00\x00\x00\x00\x01n\x00\x01t\x00\x00"}))).ticket_stored);
+        try testing.expectEqual(@as(i64, @intCast(then)), entry.received_ms);
+        for (times) |next| {
+            var other: QuicClient = undefined;
+            var in: [quic.min_input_len]u8 = undefined;
+            var out: [hello.max_len]u8 = undefined;
+            o.realtime_now = .{ .nanoseconds = next * ms };
+            const kept = entry.*;
+            defer entry.* = kept; // out of the certificates' validity it is dropped
+            try other.initInto(&o, .{ .in = &in, .out = &out });
+            defer other.deinit();
+            const fresh = next >= then and next - then < 7 * 24 * 3600 * 1000 and next >= now - 7 * 24 * 3600 * 1000 and next <= now + 1;
+            const psk = ech.findExt(other.output().?.data, 41);
+            try testing.expectEqual(fresh, psk != null);
+            // One identity, the ticket "t", then its age.
+            if (psk) |x| try testing.expectEqual(@as(u32, @intCast(next - then)), mem.readInt(u32, x[4 + 1 ..][0..4], .big));
+        }
+    }
 }
 
 // ── Encrypted Client Hello ──────────────────────────────────────────────────

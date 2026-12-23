@@ -210,6 +210,14 @@ pub const ClientSession = struct {
         if (age_ms < 0 or age_ms >= @as(i64, s.ticket_lifetime_s) * 1000) return false;
         return @divFloor(now_ms, 1000) < s.leaf_not_after_s;
     }
+
+    /// The ticket's age in milliseconds at `now_ms`, for the
+    /// `obfuscated_ticket_age` (RFC 8446 §4.2.11.1). Every clock gives a
+    /// number: 0 before the ticket arrived, the most a u32 holds after 49.7
+    /// days.
+    pub fn ageMs(s: *const ClientSession, now_ms: i64) u32 {
+        return @intCast(std.math.clamp(now_ms -| s.received_ms, 0, std.math.maxInt(u32)));
+    }
 };
 
 pub const SessionCache = struct {
@@ -315,6 +323,25 @@ test "ClientSession.fresh: an extreme clock is not fresh, not an overflow (sweep
     try testing.expect(!s.fresh(std.math.minInt(i64)));
     s.received_ms = 0;
     try testing.expect(s.fresh(1));
+}
+
+test "ClientSession.ageMs: exact to the millisecond, and no clock overflows it (review 2026-12-23)" {
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    var s: ClientSession = .{};
+    for ([_]struct { received: i64, now: i64, age: u32 }{
+        .{ .received = 1000, .now = 6000, .age = 5000 },
+        .{ .received = 1000, .now = 1000, .age = 0 },
+        .{ .received = 1000, .now = 999, .age = 0 },
+        .{ .received = -5, .now = 5, .age = 10 },
+        .{ .received = 0, .now = std.math.maxInt(u32), .age = std.math.maxInt(u32) },
+        .{ .received = 0, .now = 1 << 32, .age = std.math.maxInt(u32) },
+        .{ .received = min, .now = max, .age = std.math.maxInt(u32) },
+        .{ .received = max, .now = min, .age = 0 },
+    }) |case| {
+        s.received_ms = case.received;
+        try testing.expectEqual(case.age, s.ageMs(case.now));
+    }
 }
 
 test "SessionCache: one entry per key, the oldest replaced, generations move" {

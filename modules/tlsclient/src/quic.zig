@@ -497,14 +497,16 @@ pub const QuicClient = struct {
     }
 
     /// The session `checkSession` found good, copied out under the cache
-    /// lock; not if another connection has taken the entry since.
+    /// lock; not if another connection has taken the entry since. The one that
+    /// made the session may have stored its next ticket, which is no new
+    /// generation: whether it is fresh is asked again.
     fn loadSession(c: *QuicClient, generation: u64, want_early: bool) void {
         const cache = c.opts.session_cache.?;
         cache.acquire();
         defer cache.release();
         const e = cache.findKind(.quic, c.explicitHost()) orelse return;
-        if (e.generation != generation) return;
-        c.offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(@intCast(c.now_ms - e.received_ms), e.ticket_age_add) };
+        if (e.generation != generation or !e.fresh(c.now_ms)) return;
+        c.offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(c.now_ms), e.ticket_age_add) };
         @memcpy(c.offer.?.ticket_buf[0..e.ticket_len], e.ticket());
         if (c.opts.connection_info) |ci| shared.holdInInfo(ci, e);
 
@@ -1387,3 +1389,51 @@ const Extensions = struct {
         return .{ .type = t, .data = try x.d.sub(n) };
     }
 };
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+test "loadSession: the entry is judged again under the lock -- a ticket dated later, a lifetime over, a clock at its ends (review 2026-12-23)" {
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    var in: [min_input_len]u8 = undefined;
+    var out: [hello.max_len]u8 = undefined;
+    const entropy: [Client.Options.entropy_len]u8 = @splat(7);
+    var c: QuicClient = undefined;
+    const now: i64 = 1_000_000_000_000;
+    const min = std.math.minInt(i64);
+    const max = std.math.maxInt(i64);
+    // What another connection does to the entry between the check and the
+    // copy, without a new generation: a ticket of its own arrives.
+    for ([_]struct { now: i64, checked: i64, loaded: i64, age: ?u32, lifetime_s: u32 = session.max_lifetime_s }{
+        .{ .now = now, .checked = now - 5, .loaded = now - 5, .age = 5 },
+        .{ .now = now, .checked = now - 5, .loaded = now, .age = 0 },
+        .{ .now = now, .checked = now - 5, .loaded = now + 1, .age = null },
+        .{ .now = now, .checked = now - 5, .loaded = max, .age = null },
+        .{ .now = now, .checked = now - 5, .loaded = min, .age = null },
+        .{ .now = now, .checked = now - 5, .loaded = now - 8 * 24 * 3600 * 1000, .age = null },
+        .{ .now = min / 1_000_000, .checked = min / 1_000_000, .loaded = max, .age = null },
+        // An entry filled by hand, older than 2^32 milliseconds.
+        .{ .now = now, .checked = now - 5, .loaded = now - (1 << 32) - 9, .age = std.math.maxInt(u32), .lifetime_s = std.math.maxInt(u32) },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        try c.prepare(&.{
+            .host = .{ .explicit = "a.test" },
+            .ca = .no_verification,
+            .alpn_protocols = &.{"h3"},
+            .transport_parameters = "",
+            .session_cache = &cache,
+            .realtime_now = .{ .nanoseconds = @as(i96, case.now) * std.time.ns_per_ms },
+            .entropy = &entropy,
+        }, .{ .in = &in, .out = &out });
+        const e = cache.reserveKind(.quic, "a.test").?;
+        e.usable = true;
+        e.ticket_lifetime_s = case.lifetime_s;
+        e.leaf_not_after_s = max;
+        e.received_ms = case.checked;
+        const generation = c.checkSession().?;
+        e.received_ms = case.loaded;
+        c.loadSession(generation, false);
+        try std.testing.expectEqual(case.age, if (c.offer) |*o| o.age else null);
+    }
+}

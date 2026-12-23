@@ -1110,7 +1110,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
             if (!storedChainValid(e, &options, host, @divFloor(now_ms, 1000))) {
                 _ = cache.drop(host);
             } else {
-                offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(@intCast(now_ms - e.received_ms), e.ticket_age_add) };
+                offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(e.ageMs(now_ms), e.ticket_age_add) };
                 @memcpy(offer.?.ticket_buf[0..e.ticket_len], e.ticket());
                 if (info) |ci| ci.hold(e);
             }
