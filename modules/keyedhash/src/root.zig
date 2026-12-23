@@ -645,3 +645,35 @@ test "maps draw a key at the first use that inserts, and keep it" {
         try testing.expectEqualSlices(u8, &@as([16]u8, @splat(9)), &given.key.bytes);
     }
 }
+
+// Keys and operations from the input: the keyed map answers as std's does.
+fn fuzzStringMap(_: void, smith: *testing.Smith) !void {
+    var buf: [256]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+    const gpa = testing.allocator;
+    var keyed: StringMap(usize) = .empty;
+    defer keyed.deinit(gpa);
+    var model: std.StringHashMapUnmanaged(usize) = .empty;
+    defer model.deinit(gpa);
+    var i: usize = 0;
+    while (i < input.len) {
+        const op = input[i];
+        const len = @min(op & 7, input.len - i - 1);
+        const k = input[i + 1 ..][0..len];
+        i += 1 + len;
+        if (op & 0x80 != 0) {
+            try testing.expectEqual(model.remove(k), keyed.remove(k));
+        } else {
+            try keyed.put(gpa, k, i);
+            try model.put(gpa, k, i);
+        }
+        try testing.expectEqual(model.get(k), keyed.get(k));
+        try testing.expectEqual(model.count(), keyed.count());
+    }
+}
+
+test "fuzz: StringMap agrees with std's map" {
+    try testing.fuzz({}, fuzzStringMap, .{ .corpus = &.{
+        @import("testkit").fuzz.seed("\x02ab\x02ab\x82ab\x01c\x00\x80"),
+    } });
+}
