@@ -51,6 +51,8 @@ const rows = [_]Row{
     .{ .name = "quic-early", .why = "0-RTT accepted, twice (each connection brings the next ticket)", .args = &.{ "-tickets", "-early" }, .early = true, .want = &.{ .{}, .{ .resumed = true, .early = true }, .{ .resumed = true, .early = true } } },
     .{ .name = "quic-early-refused", .why = "resumed, 0-RTT refused", .args = &.{ "-tickets", "-early", "-refuse-early" }, .early = true, .want = &.{ .{}, .{ .resumed = true, .early = false } } },
     .{ .name = "quic-early-retry", .why = "HelloRetryRequest after a 0-RTT offer", .args = &.{ "-tickets", "-early", "-second-groups", "P-256" }, .early = true, .want = &.{ .{}, .{ .resumed = true, .retry = true, .early = false } } },
+    .{ .name = "quic-sha384", .why = "TLS_AES_256_GCM_SHA384: a full handshake, then resumed with 0-RTT", .args = &.{ "-tickets", "-early", "-suite", "4866" }, .early = true, .want = &.{ .{}, .{ .resumed = true, .early = true } } },
+    .{ .name = "quic-chacha20", .why = "TLS_CHACHA20_POLY1305_SHA256", .args = &.{ "-suite", "4867" }, .want = &.{.{}} },
     .{ .name = "quic-ech", .why = "Encrypted Client Hello accepted, resumed with it", .args = &.{"-tickets"}, .ech = true, .want = &.{ .{}, .{ .resumed = true } } },
 };
 

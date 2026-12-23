@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the replayed connections with Go's `tls.QUICServer` (`src/quic_vectors.zig`) include SHA-384, full and resumed with 0-RTT, and ChaCha20.
 - **2026-12-23** — **BEHAVIOURAL (`QuicClient`, not in a release yet):** a CertificateRequest without `signature_algorithms` is `error.TlsMissingExtension`, alert `missing_extension` (RFC 8446 §9.2), instead of `illegal_parameter`. The TCP client, which sends no alert there, keeps `error.TlsIllegalParameter`.
 - **2026-12-23** — **BEHAVIOURAL (`QuicClient`, not in a release yet):** an extension the client knows, `quic_transport_parameters` among them, in a CertificateRequest, a certificate's entry or a ticket it does not belong to ends the connection with `illegal_parameter` (RFC 8446 §4.2); unknown ones are ignored there. The TCP client ignores both, as Go's does.
 - **2026-12-23** — **FIXED (`QuicClient`, not in a release yet):** a ticket that another connection stored between this one's check of the cached session and its copy could be dated after this one's clock, and the age then failed an integer cast (a panic in safe builds). Freshness is asked again under the lock, and the age is `ClientSession.ageMs` (new), which every clock gives a number; the TCP client uses it too, where only an entry filled by hand with a lifetime over 49.7 days could reach the cast.

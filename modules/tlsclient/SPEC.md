@@ -697,7 +697,7 @@ afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML
 - Recorded connections with Go 1.26.12's `tls.QUICServer` (`src/quic_vectors.zig`) replayed octet for octet: hello, client flight and
   secrets from the same entropy. Written by `zig build interop-tlsclient -- --quic-capture`, which also runs them live
   (`tools/quic_interop.zig`, `tools/go_quic_server`): full, HelloRetryRequest, client certificate, resumption, 0-RTT accepted,
-  refused and after a HelloRetryRequest, ECH.
+  refused and after a HelloRetryRequest, SHA-384 (full and resumed), ChaCha20, ECH.
 - Fuzz harness `tlsclient-quic`: genuine flights of five kinds, one message dropped, doubled, moved to another level, cut,
   replaced or damaged, in pieces; a connection must end only on the genuine octets, no server message may end in
   `internal_error`, and after an error no secret is left. Random octets and random calls in every state.

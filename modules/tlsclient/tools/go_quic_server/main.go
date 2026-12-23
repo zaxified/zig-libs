@@ -19,6 +19,7 @@
 //	go-quic-server -cert chain.pem -key key.pem -tp HEX [-alpn h3]
 //	    [-groups P-256] [-second-groups P-256] [-client-ca ca.pem]
 //	    [-tickets] [-early] [-refuse-early] [-ech-config HEX -ech-key HEX]
+//	    [-suite 4866]
 package main
 
 import (
@@ -34,7 +35,14 @@ import (
 	"io"
 	"os"
 	"strings"
+	_ "unsafe" // for go:linkname
 )
+
+// The server's TLS 1.3 suites in its order, which crypto/tls gives no option
+// for: on a CPU with AES instructions it is AES-128 for every client here.
+//
+//go:linkname defaultCipherSuitesTLS13 crypto/tls.defaultCipherSuitesTLS13
+var defaultCipherSuitesTLS13 []uint16
 
 var groupNames = map[string]tls.CurveID{
 	"X25519MLKEM768": tls.X25519MLKEM768,
@@ -108,7 +116,11 @@ func main() {
 	refuse := flag.Bool("refuse-early", false, "refuse 0-RTT on a resumption")
 	echConfig := flag.String("ech-config", "", "ECHConfig (hex)")
 	echKey := flag.String("ech-key", "", "its X25519 private key (hex)")
+	suite := flag.Uint("suite", 0, "the only cipher suite, as its number (4866 is TLS_AES_256_GCM_SHA384)")
 	flag.Parse()
+	if *suite != 0 {
+		defaultCipherSuitesTLS13 = []uint16{uint16(*suite)}
+	}
 
 	pair, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
