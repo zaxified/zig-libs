@@ -1,0 +1,45 @@
+# chartscale
+
+**The arithmetic of a chart's axes**, on exact decimals: round ticks and nice ends of a value axis, the places of
+categories, the steps of a date axis, stacks and percent shares. No drawing, no text, no allocation.
+
+- **Model after:** D3 (`ticks`, `linear.nice`, `band`, `timeTicks`, `stackOffsetDiverging`). **Platform:** any.
+  **Role:** util. **Concurrency:** reentrant. **Deps:** `decimal`, `datefmt`.
+- **Status: in development** (a new module; its first consumer is a desktop application with charts).
+
+## Use
+
+```zig
+const chartscale = @import("chartscale");
+
+// The value axis of bars: zero is in, the ends are round.
+const axis = try chartscale.nice(.zero, highest, 5, .{ .whole = counting });
+const y: chartscale.Linear = .{ .lo = axis.lo, .hi = axis.hi, .from = bottom, .to = top };
+for (0..axis.step.count) |i| line(y.pos(axis.step.at(@intCast(i))), axis.step.places());
+
+// Categories side by side.
+const x = chartscale.Band.init(months, left, right, 0.2, 0.1);
+bar(x.pos(i), x.width);
+const under_mouse = x.hit(mouse_x); // ?usize
+
+// Months without gaps, and which of them get a label.
+const step = try chartscale.dateStep(first_day, last_day, 6, .month);
+var it = try chartscale.dates(first_day, last_day, .month);
+while (it.next()) |day| if (try chartscale.labelled(day, .month, step)) label(day);
+
+try chartscale.stack(values_of_one_category, parts); // positive up, negative down
+try chartscale.shares(values, percents, 1);          // add up to exactly 100
+```
+
+- A tick is `(first + i) * factor * 10^power` with factor 1, 2 or 5: exact, and `places` says how many decimals to print.
+  No step is finer than the last place of a `Decimal` (10^-12).
+- Ends given upside down give the same ticks from the top down. Equal ends give that one value; `want` 0 gives none.
+- A date is a `datefmt.DateParts` (only year, month and day are read), years 1..9999. Weeks start on Monday.
+
+## Verify
+
+```
+scripts/modtest chartscale
+```
+
+Provenance: ported from D3 (ISC), with its test cases; terms and commits in [`NOTICE`](NOTICE).
