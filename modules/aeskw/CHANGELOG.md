@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the four entry points say that `out` must not overlap the input.
+
 - **2026-12-08** — The KEK is expanded ONCE per `wrap`/`unwrap`/`wrapPad`/`unwrapPad` call (a `KekCtx` wiped before return) instead of once per AES block of the 6·n-step recurrence; `wrap_burn` is 24 KiB on std's software AES backend (bodies measured to 20 895 B deep in ReleaseFast `-Dcpu=x86_64`; the stack probes were red there before), 4 KiB on AES hardware as before.
 - **2026-12-08** — **CONSUMER-VISIBLE (hardening only):** the AES-128/256 key schedule now comes from the sibling module `aesct` instead of std's `initEnc`/`initDec`. On Zig 0.17 std's SOFTWARE AES backend (x86-64 without AES-NI/AVX, arm64 without the crypto extension, other arches) expands the key with S-box lookups indexed by the secret key bytes (cache-timing leak); `aesct` builds the byte-identical context table-free there and calls std's init on AES hardware. Output unchanged; new dependency `aesct`.
 

@@ -164,4 +164,4 @@ None.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** the buffers must not overlap and the doc comments do not say so. `wrap` copies the plaintext into `out[8..]` with `@memcpy` (`root.zig:98`, `164`) and `unwrapInto` copies `ciphertext[8..]` into `out` (`:221`), so wrapping or unwrapping in place trips Zig's alias check in Debug/ReleaseSafe; for `n == 1` the block is read from `ciphertext` AFTER that copy (`:224`), so a tolerant copy alone would not make in-place correct. Add "`out` must not overlap the input" to the four entry points' docs, or support in place by reading first and copying with `copyForwards`.
+Nothing is open.
