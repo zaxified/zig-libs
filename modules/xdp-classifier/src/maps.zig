@@ -845,3 +845,14 @@ test "a map of another shape is WrongMap, and nothing is read or written (needs 
     try testing.expectError(PopulateError.WrongMap, populateRuleSet6(lpm4, .{ .rules = &.{rule6} }));
     try testing.expectError(PopulateError.WrongMap, populateCpu(lpm4, 0, 192, null));
 }
+
+test "a descriptor that is no map at all is WrongMap, not passed to an element operation" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const rc = linux.openat(linux.AT.FDCWD, "/dev/null", .{}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const rule: rules.ClassifierRule = .{ .prefix = .{ .addr = .{ 10, 0, 0, 0 }, .prefix_len = 8 }, .class = 1 };
+    try std.testing.expectError(error.WrongMap, populateRule(fd, rule));
+    try std.testing.expectError(error.WrongMap, populateCpu(fd, 0, 64, null));
+}

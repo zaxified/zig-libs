@@ -2142,3 +2142,29 @@ test "raw refuses attributes the netlink length field cannot count" {
     const huge = @as([*]u8, &byte)[0 .. max_raw_attrs + 1];
     try testing.expectError(error.InvalidRequest, cl.raw(.{ .cmd = 3, .attrs = huge }));
 }
+
+test "a walk that saw an interrupted message yields no later record" {
+    const gpa = testing.allocator;
+    const family: u16 = 0x19;
+    const seq: u32 = 5;
+    const pid: u32 = 100;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, family, codec.NLM_F_MULTI | codec.NLM_F_DUMP_INTR, seq, pid);
+    try list.appendSlice(gpa, &.{ 1, 1, 0, 0 });
+    codec.finishHeader(&list, hdr);
+    // the kernel marks only what it wrote after noticing; this one is not marked
+    const clean = try codec.appendHeader(gpa, &list, family, codec.NLM_F_MULTI, seq, pid);
+    try list.appendSlice(gpa, &.{ 1, 1, 0, 0 });
+    codec.finishHeader(&list, clean);
+    const done = try codec.appendHeader(gpa, &list, codec.NLMSG_DONE, codec.NLM_F_MULTI, seq, pid);
+    try list.appendSlice(gpa, &.{ 0, 0, 0, 0 });
+    codec.finishHeader(&list, done);
+
+    var cl: MockDevlink = .{ .sock = .{ .portid = pid, .datagram = list.items }, .family_id = family };
+    var it: codec.MessageIterator = .{ .buf = &.{} };
+    var finished = false;
+    var interrupted = false;
+    var msgs: u32 = 0;
+    try testing.expectError(error.InconsistentDump, walkStep(&cl, seq, &it, &finished, &interrupted, &msgs));
+}
