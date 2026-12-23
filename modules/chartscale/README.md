@@ -35,12 +35,16 @@ try chartscale.shares(values, percents, 1);          // add up to exactly 100
 - A tick is `(first + i) * factor * 10^power` with factor 1, 2 or 5: exact, and `places` says how many decimals to print.
   No step is finer than the last place of a `Decimal` (10^-12).
 - Ends given upside down give the same ticks from the top down. Equal ends give that one value; `want` 0 gives none.
+- `nice` with `want` 1 around zero has no step that stays; it gives the first widening (-1..1 → -2..2), D3 the ends as
+  they were.
 - A date is a `datefmt.DateParts` (only year, month and day are read), years 1..9999. Weeks start on Monday.
 
 ## Verify
 
 ```
 scripts/modtest chartscale
+CHARTSCALE_FUZZ=200000 scripts/modtest chartscale --fresh   # the fuzz driver
+zig build bench-chartscale                                  # against D3 under bun
 ```
 
 Provenance: ported from D3 (ISC), with its test cases; terms and commits in [`NOTICE`](NOTICE).
