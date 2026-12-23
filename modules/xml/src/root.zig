@@ -541,9 +541,10 @@ pub const ParseError = error{
 
 // ── entry point ─────────────────────────────────────────────────────────────
 
-/// Parse a UTF-8 XML document. On success the returned Document owns all
-/// memory (backed by an arena whose child allocator is `gpa`); call
-/// `Document.deinit`. On error nothing is leaked.
+/// Parse a UTF-8 XML document. On success the returned Document owns all the
+/// memory allocated for it (an arena whose child allocator is `gpa`); call
+/// `Document.deinit`. Names, PI targets and `Document.source` are slices of
+/// `source`, which must outlive the Document. On error nothing is leaked.
 pub fn parse(gpa: std.mem.Allocator, source: []const u8, options: Options) ParseError!Document {
     return parseCounted(gpa, source, options, null);
 }
@@ -1004,7 +1005,6 @@ const Parser = struct {
             self.i += 1;
             if (c == '[' and self.opts.doctype == .internal_entities and skip.outside()) {
                 try self.parseInternalSubset();
-                skip = .{};
             } else if (try skip.push(c)) return;
         }
         return error.UnexpectedEof;
@@ -1829,9 +1829,9 @@ const DoctypeSkip = struct {
     /// How much of `<!--` (outside a comment) or `--` (inside) was just seen.
     seen: u8 = 0,
 
-    /// Not in the internal subset, a literal or a comment.
+    /// Not in a literal or a comment.
     fn outside(self: DoctypeSkip) bool {
-        return !self.in_subset and self.quote == 0 and !self.in_comment;
+        return self.quote == 0 and !self.in_comment;
     }
 
     /// True when `c` is the `>` that ends the declaration.
@@ -1908,7 +1908,8 @@ const CharRef = struct {
 
     /// The code point, once the `;` is reached.
     pub fn finish(self: CharRef) ParseError!u21 {
-        if (!self.digits or !isXmlChar(self.cp)) return error.InvalidCharRef;
+        // No digits at all leave U+0000, which is no `Char`.
+        if (!isXmlChar(self.cp)) return error.InvalidCharRef;
         return @intCast(self.cp);
     }
 };

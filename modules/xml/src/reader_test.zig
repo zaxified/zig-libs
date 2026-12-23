@@ -91,6 +91,8 @@ fn seeEvent(seen: *Seen, r: *Reader, event: xml.reader.Event, options: xml.reade
             try viewStart(gpa, v, e.name.prefix, e.name.local, e.name.uri, e.attributes, e.ns_decls);
             for (e.attributes) |a| try testing.expectEqualStrings(e.attr(a.uri, a.local).?, a.value);
             for (e.ns_decls) |d| try testing.expectEqualStrings(r.resolveNs(d.prefix).?, d.uri);
+            // Lookup stays short: never more bindings than buckets.
+            try testing.expect(r.buckets.len >= r.bindings.items.len);
         },
         .element_end => |n| try v.print(gpa, "</{s}:{s}{{{s}}} {d}>\n", .{ n.prefix, n.local, n.uri, r.offset() }),
         .text => |p| try seePiece(seen, r, .T, "", p.bytes, p.last, options),
@@ -303,8 +305,8 @@ test "reader = parse: documents aimed at the seams" {
         "<a>&#x00000000000000000000000000000041;&#0000000000000000000066;</a>",
         "<a>&#x;</a>",
         "<a>&#;</a>",
-        "<a>&#xx1;</a>",
-        "<a>&#1x1;</a>",
+        "<a>&#xx41;</a>",
+        "<a>&#65x1;</a>",
         "<a>&#1A;</a>",
         "<a>&#1114112;</a>",
         "<a>&#1114111;&#x10FFFF;</a>",
@@ -353,6 +355,8 @@ test "reader = parse: documents aimed at the seams" {
         "<p:a xmlns:p='u'></p.a>",
         "<xmlns:a/>",
         "<xmlns/>",
+        "<xml:a><xml:b/></xml:a>",
+        "<a xmlns:xml='http://www.w3.org/XML/1998/namespace'><xml:b/></a>",
         "<a xmlns:p='u' xmlns:p='u'/>",
         "<a xmlns='u'><b xmlns=''><c/></b><d/></a>",
         "<a xmlns:p='1'><p:b xmlns:p='2'><p:c/></p:b><p:d/></a>",
@@ -518,16 +522,124 @@ test "limits are exact, and errors" {
     try eq(null, try errorOf("<?xml version='1.0'?><a/>", .{ .max_tag_len = 21 }));
     try eq(error.TagTooLong, try errorOf("<?xml version='1.0'?><a/>", .{ .max_tag_len = 20 }));
     try eq(error.TagTooLong, try errorOf("<a/>", .{ .max_tag_len = 0 }));
+    try eq(null, try errorOf("<aaaa></aaaa>", .{ .max_tag_len = 7 }));
+    try eq(error.TagTooLong, try errorOf("<aaaa></aaaa>", .{ .max_tag_len = 6 }));
+    // A tag that is broken at a '<' is broken, not long.
+    try eq(error.UnexpectedChar, try errorOf("<a b='<" ++ "0123456789012345678901234567890123456789'/>", .{ .max_tag_len = 20 }));
+    try eq(error.NamespaceError, try errorOf("<xmlns:a/>", .{}));
+
+    // The smallest window and piece there are.
+    try eq(null, try errorOf("<abcdefghijklmnopqrst>\u{10151}\u{10151}</abcdefghijklmnopqrst>", .{ .buffer_size = 0, .max_piece = 0 }));
 
     // Open elements: the names add up over depth and are given back.
     const open = "<aaaa><bbbb/><bbbb><cc/></bbbb></aaaa>";
     try eq(null, try errorOf(open, .{ .max_open_bytes = 10 }));
     try eq(error.OpenElementsTooLarge, try errorOf(open, .{ .max_open_bytes = 9 }));
     // A declaration costs its bytes and a record.
-    const declared = "<a xmlns:p='uvw'><b/></a>";
-    var needed: usize = 0;
-    while (try errorOf(declared, .{ .max_open_bytes = needed }) != null) needed += 1;
-    try testing.expect(needed >= 6 + 32 and needed <= 6 + 64);
+    const record = try openBytes("<a xmlns:p='uvw'/>") - 5;
+    try testing.expect(record >= 32 and record <= 64);
+    try testing.expectEqual(record + 6, try openBytes("<a xmlns:pp='uvw'/>"));
+    try testing.expectEqual(record + 6, try openBytes("<a xmlns:p='uvwx'/>"));
+    try testing.expectEqual(record + 6, try openBytes("<a xmlns:p='uvw'><b/></a>"));
+    try testing.expectEqual(2 * record + 10, try openBytes("<a xmlns:p='uvw'><b xmlns:q='xyz'/></a>"));
+}
+
+/// The least `max_open_bytes` that lets `s` through.
+fn openBytes(s: []const u8) !usize {
+    var n: usize = 0;
+    while (try errorOf(s, .{ .max_open_bytes = n }) != null) n += 1;
+    return n;
+}
+
+test "reader = parse: every byte in every place" {
+    const gpa = testing.allocator;
+    var doc: [64]u8 = undefined;
+    for (0..256) |b| {
+        const c: u8 = @intCast(b);
+        inline for (.{
+            "<a>x{c}y</a>",             "<a b='x{c}y'/>",         "<a b=\"x{c}y\"/>", "<a{c}/>",
+            "<{c}/>",                   "<a b{c}='1'/>",          "<a b='1'{c}/>",    "<a></a{c}>",
+            "<a><![CDATA[x{c}y]]></a>", "<!--x{c}y--><a/>",       "<?p x{c}y?><a/>",  "<?p{c}?><a/>",
+            "{c}<a/>",                  "<a/>{c}",                "<a>&#x4{c};</a>",  "<a>&{c}lt;</a>",
+            "<!DOCTYPE a{c}><a/>",      "<!DOCTYPE a [{c}]><a/>",
+        }) |fmt| {
+            const s = try std.mem.print(&doc, fmt, .{c});
+            var chunks: Chunks = .{ .data = s, .size = 3 };
+            _ = try compare(gpa, s, &chunks.interface, .{ .doctype = .ignore, .buffer_size = 16 });
+        }
+    }
+}
+
+test "the end of the input is asked for once" {
+    // A file that grows, or a terminal: more after the end is not read.
+    const Grows = struct {
+        parts: []const ?[]const u8,
+        interface: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("interface", r);
+            const part = self.parts[0] orelse {
+                self.parts = self.parts[1..];
+                return error.EndOfStream;
+            };
+            const n = try w.write(limit.sliceConst(part));
+            self.parts = self.parts[1..];
+            return n;
+        }
+    };
+    var input: Grows = .{ .parts = &.{ "<a/>", null, "<b/>", null } };
+    var r: Reader = .init(testing.allocator, &input.interface, .{});
+    defer r.deinit();
+    _ = try r.next();
+    _ = try r.next();
+    for (0..3) |_| try testing.expect(try r.next() == .end_of_document);
+}
+
+test "memory: a name past its limit, values that need rewriting, wide characters" {
+    const gpa = testing.allocator;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+
+    // Refused after the limit, not after the name.
+    try doc.appendSlice(gpa, "<?");
+    try doc.appendNTimes(gpa, 'n', 1 << 16);
+    {
+        var counting: std.testing.FailingAllocator = .init(gpa, .{});
+        var input: std.Io.Reader = .fixed(doc.items);
+        var r: Reader = .init(counting.allocator(), &input, .{ .max_name_len = 100, .buffer_size = 64 });
+        defer r.deinit();
+        try testing.expectError(error.NameTooLong, r.next());
+        try testing.expect(counting.allocated_bytes < 1024);
+    }
+
+    doc.clearRetainingCapacity();
+    try doc.appendSlice(gpa, "<r>");
+    for (0..2000) |_| try doc.appendSlice(gpa, "<c a='x&amp;y'/>");
+    try doc.appendSlice(gpa, "</r>");
+    {
+        var counting: std.testing.FailingAllocator = .init(gpa, .{});
+        var input: std.Io.Reader = .fixed(doc.items);
+        var r: Reader = .init(counting.allocator(), &input, .{});
+        defer r.deinit();
+        for (0..200) |_| _ = try r.next();
+        const warm = counting.allocated_bytes;
+        while (try r.next() != .end_of_document) {}
+        try testing.expectEqual(warm, counting.allocated_bytes);
+    }
+
+    // The window never grows for character data.
+    for (0..4) |shift| {
+        doc.clearRetainingCapacity();
+        try doc.appendSlice(gpa, "<a>");
+        try doc.appendNTimes(gpa, 'x', shift);
+        for (0..200) |_| try doc.appendSlice(gpa, "\u{10151}");
+        try doc.appendSlice(gpa, "</a>");
+        var input: std.Io.Reader = .fixed(doc.items);
+        var r: Reader = .init(gpa, &input, .{ .buffer_size = 16 });
+        defer r.deinit();
+        while (try r.next() != .end_of_document) {}
+        try testing.expectEqual(@as(usize, 16), r.buf.len);
+    }
 }
 
 test "no limit on text, comments, CDATA, PI data, white space or a reference" {
@@ -684,6 +796,35 @@ test "namespaces: hundreds of bindings, shadowed and given back" {
     }
     var tally: Tally = .{};
     try compareAll(doc.items, &tally);
+    try testing.expectEqual(@as(usize, 2), tally.accepted);
+
+    // Nothing relies on fresh memory being zero.
+    const dirty = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(dirty);
+    @memset(dirty, 0xFF);
+    var fixed: std.heap.FixedBufferAllocator = .init(dirty);
+    var input: std.Io.Reader = .fixed(doc.items);
+    var r: Reader = .init(fixed.allocator(), &input, .{});
+    defer r.deinit();
+    while (try r.next() != .end_of_document) {}
+}
+
+test "namespaces: two prefixes with the same hash" {
+    const gpa = testing.allocator;
+    var seen: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer seen.deinit(gpa);
+    var buf: [16]u8 = undefined;
+    // 2^17.. prefixes give a pair of equal 32-bit hashes.
+    const pair: [2]u32 = for (0..1 << 20) |i| {
+        const p = try std.mem.print(&buf, "p{d}", .{i});
+        const gop = try seen.getOrPut(gpa, @truncate(std.hash.Wyhash.hash(0, p)));
+        if (gop.found_existing) break .{ gop.value_ptr.*, @intCast(i) };
+        gop.value_ptr.* = @intCast(i);
+    } else return error.NoCollision;
+    const doc = try gpa.print("<a xmlns:p{0d}='1' xmlns:p{1d}='2'><p{0d}:b/><p{1d}:b/></a>", .{ pair[0], pair[1] });
+    defer gpa.free(doc);
+    var tally: Tally = .{};
+    try compareAll(doc, &tally);
     try testing.expectEqual(@as(usize, 2), tally.accepted);
 }
 

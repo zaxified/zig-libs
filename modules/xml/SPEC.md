@@ -278,6 +278,9 @@ the input, the open elements and, inside long character data, which kind it is.
   most once per token and grows by doubling. Namespace lookup is a chained hash over the stack of bindings: the
   newest binding is always the first removed, so removal restores one link and there are no tombstones to
   accumulate. No recursion.
+- **Speed** (2026-12-23, `tools/bench_reader.zig`, ReleaseFast, isolated cores of an i7-7920HQ, three runs of nine passes,
+  medians within 3 % between runs): a worksheet of 100 000 rows and 20 cells takes 88 ns per tag, libexpat 2.7.4 with
+  namespaces 144, `parse` 291; long text reads at 536 MB/s, libexpat 285. No single step dominates (attributes 10 %).
 - **Provisional.** An event says nothing about what follows; only `.end_of_document` means well-formed.
 
 ## Verification

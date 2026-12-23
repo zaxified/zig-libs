@@ -304,8 +304,8 @@ pub const Reader = struct {
 
     // ── the window ──────────────────────────────────────────────────────────
 
-    /// At least one more byte into the window, `buf[pos..]` kept (it may
-    /// move). False at the end of the input.
+    /// Read some more into the window, `buf[pos..]` kept (it may move). False
+    /// at the end of the input; true is no promise that anything came.
     fn more(self: *Reader) Error!bool {
         if (self.eof) return false;
         if (self.end == self.buf.len) {
@@ -320,18 +320,15 @@ pub const Reader = struct {
                 self.buf = try self.gpa.realloc(self.buf, size);
             }
         }
-        while (true) {
-            var into = [1][]u8{self.buf[self.end..]};
-            const n = self.input.readVec(&into) catch |e| switch (e) {
-                error.EndOfStream => {
-                    self.eof = true;
-                    return false;
-                },
-                error.ReadFailed => return error.ReadFailed,
-            };
-            self.end += n;
-            if (n != 0) return true;
-        }
+        var into = [1][]u8{self.buf[self.end..]};
+        self.end += self.input.readVec(&into) catch |e| switch (e) {
+            error.EndOfStream => {
+                self.eof = true;
+                return false;
+            },
+            error.ReadFailed => return error.ReadFailed,
+        };
+        return true;
     }
 
     /// The byte `i` places after `pos`, or null past the end of the input.
@@ -455,8 +452,8 @@ pub const Reader = struct {
     fn skipDoctype(self: *Reader) Error!void {
         if (!isWs(try self.byteAt(0) orelse 0)) return error.UnexpectedChar;
         try self.skipWs();
-        const name = try self.parseLoadedName(TagParser.parseNameRaw);
-        self.pos += name.len;
+        // No character of a name means anything to `end`.
+        _ = try self.parseLoadedName(TagParser.parseNameRaw);
         var end: internal.DoctypeEnd = .{};
         while (try self.byteAt(0)) |c| {
             const n = if (c < 0x80) 1 else (try self.sequenceAt(0, c))[0];
@@ -519,9 +516,9 @@ pub const Reader = struct {
             var k: usize = 0;
             while (k < limit and plain[ahead[k]]) k += 1;
             len += k;
-            // The window is full of this run: make room for what follows, of
-            // which no case below looks at more than 4 bytes.
-            if (self.pos == 0 and self.end == self.buf.len and self.end - len < 4) try self.takeRun(&len);
+            // No case below looks at more than 4 bytes. When this run leaves no
+            // room for them, move it out rather than grow the window.
+            if (self.end - self.pos - len < 4 and len + 4 > self.buf.len) try self.takeRun(&len);
             const c = try self.byteAt(len) orelse return switch (run) {
                 .text => error.UnclosedElement,
                 .cdata => error.MalformedCData,
@@ -700,7 +697,7 @@ pub const Reader = struct {
         const tag: StartTag = ahead: {
             if (self.parseStartTag(self.buf[self.pos..self.end])) |t| {
                 if (t.len <= self.options.max_tag_len) break :ahead t;
-            } else |e| if (e == error.OutOfMemory) return e;
+            } else |_| {}
             break :ahead try self.parseStartTag(try self.loadTag());
         };
         const uri = try self.openElement(tag);
