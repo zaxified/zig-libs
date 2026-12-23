@@ -319,8 +319,7 @@ pub const Streams = struct {
         s.raiseMaxStreams(.uni, p.initial_max_streams_uni);
         for (&s.kinds) |*k| for (k.list.items) |st| {
             if (!s.hasSend(st.id)) continue;
-            st.send_max = @max(st.send_max, s.initialSendMax(st.id));
-            s.updateSched(st);
+            s.raiseStreamLimit(st, s.initialSendMax(st.id));
         };
     }
 
@@ -872,13 +871,17 @@ pub const Streams = struct {
             .closed => return null,
             .fault => |c| return c,
         };
-        if (x.max > st.send_max) {
-            st.send_max = x.max;
-            st.flags.blocked_sent = false;
-            st.flags.ctl_blocked = false;
-            s.updateSched(st);
-        }
+        s.raiseStreamLimit(st, x.max);
         return null;
+    }
+
+    /// The peer's limit for one stream; a lower or equal one is ignored.
+    fn raiseStreamLimit(s: *Streams, st: *Stream, max: u64) void {
+        if (max <= st.send_max) return;
+        st.send_max = max;
+        st.flags.blocked_sent = false;
+        st.flags.ctl_blocked = false;
+        s.updateSched(st);
     }
 
     fn raiseMaxData(s: *Streams, max: u64) void {

@@ -321,3 +321,54 @@ test "send buffer: reset releases every borrowed piece once and keeps the final 
     b.deinit(&pool);
     try testing.expectEqual(@as(usize, 2), released.count);
 }
+
+test "pool: chunks handed out again are kept again" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var pool = Pool.init(count.allocator(), .{ .max_free = 2 });
+    defer pool.deinit();
+    for (0..3) |_| {
+        const a = try pool.get();
+        const b = try pool.get();
+        pool.put(a, 0);
+        pool.put(b, 0);
+    }
+    try testing.expectEqual(@as(usize, 2), count.allocations);
+}
+
+test "send buffer: a write that runs out of memory part of the way says how much it took" {
+    const x: [5000]u8 = @splat('x');
+    var partial: usize = 0;
+    for (0..8) |fail_at| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        var pool = Pool.init(failing.allocator(), .{});
+        defer pool.deinit();
+        var b: SendBuffer = .empty;
+        defer b.deinit(&pool);
+        const n = b.write(&pool, &x, x.len) catch {
+            try testing.expectEqual(@as(u64, 0), b.end);
+            continue;
+        };
+        try testing.expectEqual(@as(u64, n), b.end);
+        if (n < x.len) partial += 1;
+    }
+    try testing.expect(partial != 0);
+}
+
+test "send buffer: no room for an octet, reports past what was sent, and reports after a reset" {
+    var pool = Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var b: SendBuffer = .empty;
+    defer b.deinit(&pool);
+    _ = try b.write(&pool, "0123456789", 100);
+    b.markSent(testing.allocator, b.next(4, 100).?);
+    try b.onLost(testing.allocator, 0, 4, false);
+    try testing.expectEqual(null, b.next(0, 100));
+    // An acknowledgement of more than was sent counts for what was sent.
+    _ = try b.onAcked(&pool, 0, 100, false);
+    try testing.expectEqual(@as(u64, 4), b.base);
+
+    _ = b.abort(&pool);
+    try testing.expectEqual(b.sent, b.base);
+    try b.onLost(testing.allocator, 0, 4, false);
+    try testing.expect(!b.hasLost());
+}
