@@ -315,10 +315,11 @@ hash then moved `3071feac85e6c518` → `67ce556f4a684e7e` for doc comments only 
 **Delta mutation 2026-12-23** (static SoD on the hierarchy, removal with borrowed strings): 14 mutants over the changed
 lines, ReleaseSafe, full module suite: 14 killed, 0 open.
 
+**A static SoD pair of one role (2026-12-23).** `addStaticSoD(a, a)` refuses every new assignment of `a` and every new edge with `a` as the junior, the first included: the reading of Casbin's source puts a role that is in both halves into violation at once.
+
 ## Backlog / deferred
 
-- **A pair of one role with itself** (`addStaticSoD(a, a)`): the first assignment of `a` is accepted and a
-  repeated one is `ConflictingRole`; the Casbin source read would refuse the first. Found 2026-12-23, not changed.
+Nothing open.
 
 ## Anchoring
 
