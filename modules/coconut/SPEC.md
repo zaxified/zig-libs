@@ -379,6 +379,9 @@ them. Do not use either outside a test.
 
 ## Backlog / deferred
 
+- **`psSignWithSecret(sk, h, attributes)` still takes the base from the caller** (found 2026-12-23, LOW): the single-key
+  reference path has the hazard `signPartial` lost that day. Nothing but tests calls it in this repository. Option: the
+  public form takes `Parameters`, the form with `h` becomes test-only (BREAKING).
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregateVerificationKeys` does not know the threshold** — fewer than `t` shares give a key under which nothing verifies.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): cubic work in the number of partials or key shares** — `coefficientAtZero` compares every pair of indices again for each one; the caller chooses how many it aggregates.
 - **No-panic sweep 2026-12-22 (LOW, not fixed): `proveCredential` does not check that the verification key is in G2** — a `β` with a small-order part, put into the struct by hand, shows the attribute modulo that order in `κ`. `bls12_381`'s decoder refuses such a point.
