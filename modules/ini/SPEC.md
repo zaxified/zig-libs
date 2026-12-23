@@ -163,6 +163,11 @@ buffer's size already is, unless it is the last and has no `\n`. `interpolated` 
 references followed; the second and third are this module's, safe defaults, since
 ten levels of doubling references would otherwise be a memory and time bomb.
 
+**Names chosen to collide.** The section and key indexes of `Document` and
+`Editor` are hashed with SipHash-1-3 under a key drawn from addresses
+(`keyedhash`). The earlier seeded Wyhash did not protect: some names collide
+under every seed.
+
 ## What is deliberately not done
 
 Each is named in *Compared with*; the reason is here.

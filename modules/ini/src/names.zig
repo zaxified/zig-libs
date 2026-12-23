@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-//! Section and key names as hash-table keys: seeded, optionally ASCII-case-folded.
+//! Section and key names as hash-table keys: keyed SipHash, optionally ASCII-case-folded.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 
-/// Hash of a name, ASCII-case-folded when `fold`, keyed by `seed`.
-pub fn hash(seed: u64, fold: bool, s: []const u8) u64 {
-    if (!fold) return std.hash.Wyhash.hash(seed, s);
-    var h = std.hash.Wyhash.init(seed);
+/// Hash of a name of group `group`, ASCII-case-folded when `fold`, under `key`.
+pub fn hash(key: keyedhash.Key, group: u32, fold: bool, s: []const u8) u64 {
+    var h = key.hasher();
+    h.update(std.mem.asBytes(&group));
+    if (!fold) {
+        h.update(s);
+        return h.finalInt();
+    }
     var buf: [64]u8 = undefined;
     var i: usize = 0;
     while (i < s.len) {
@@ -16,7 +21,7 @@ pub fn hash(seed: u64, fold: bool, s: []const u8) u64 {
         h.update(buf[0..n]);
         i += n;
     }
-    return h.final();
+    return h.finalInt();
 }
 
 pub fn eql(fold: bool, a: []const u8, b: []const u8) bool {

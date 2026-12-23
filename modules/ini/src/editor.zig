@@ -15,6 +15,7 @@
 //! arena keeps until `deinit` or `compact`.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 const root = @import("root.zig");
 const Options = root.Options;
@@ -70,11 +71,12 @@ const Group = struct {
 
 const NameCtx = struct {
     fold: bool,
-    seed: u64,
+    key: keyedhash.Key,
     pub fn hash(c: NameCtx, s: []const u8) u64 {
-        return names.hash(c.seed, c.fold, s);
+        return names.hash(c.key, 0, c.fold, s);
     }
     pub fn eql(c: NameCtx, a: []const u8, b: []const u8) bool {
+        keyedhash.countCompare();
         return names.eql(c.fold, a, b);
     }
 };
@@ -99,11 +101,12 @@ const NewEntry = struct {
 
 const KeyCtx = struct {
     fold: bool,
-    seed: u64,
+    key: keyedhash.Key,
     pub fn hash(c: KeyCtx, k: GroupKey) u64 {
-        return names.hash(c.seed +% @as(u64, k.group) *% 0x9E3779B97F4A7C15, c.fold, k.key);
+        return names.hash(c.key, k.group, c.fold, k.key);
     }
     pub fn eql(c: KeyCtx, a: GroupKey, b: GroupKey) bool {
+        keyedhash.countCompare();
         return a.group == b.group and names.eql(c.fold, a.key, b.key);
     }
 };
@@ -132,7 +135,7 @@ pub const Editor = struct {
     groups: std.ArrayList(Group) = .empty,
     sec_map: std.HashMapUnmanaged([]const u8, u32, NameCtx, 80) = .empty,
     key_map: std.HashMapUnmanaged(GroupKey, u32, KeyCtx, 80) = .empty,
-    seed: u64,
+    hash_key: keyedhash.Key,
 
     /// Read `text` under `opts`. A strict parse refuses what `parse` refuses.
     pub fn init(gpa: Allocator, text: []const u8, opts: Options) (root.ParseError || Allocator.Error)!Editor {
@@ -145,7 +148,7 @@ pub const Editor = struct {
         var self: Editor = .{
             .arena = .init(gpa),
             .opts = opts,
-            .seed = std.hash.Wyhash.hash(@intFromPtr(text.ptr) ^ (text.len *% 0x9E3779B97F4A7C15), std.mem.asBytes(&info_addr)),
+            .hash_key = .fromAddress(@intFromPtr(text.ptr) ^ text.len ^ info_addr),
         };
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
@@ -511,11 +514,11 @@ pub const Editor = struct {
     }
 
     fn nameCtx(self: *const Editor) NameCtx {
-        return .{ .fold = self.opts.case_insensitive_sections, .seed = self.seed };
+        return .{ .fold = self.opts.case_insensitive_sections, .key = self.hash_key };
     }
 
     fn keyCtx(self: *const Editor) KeyCtx {
-        return .{ .fold = self.opts.case_insensitive_keys, .seed = self.seed };
+        return .{ .fold = self.opts.case_insensitive_keys, .key = self.hash_key };
     }
 
     fn group(self: *const Editor, section: []const u8) ?u32 {
