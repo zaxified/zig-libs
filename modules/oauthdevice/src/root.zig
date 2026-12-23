@@ -32,6 +32,9 @@ pub const meta = .{
 
 /// The largest answer read from any endpoint (libpq's MAX_OAUTH_RESPONSE_SIZE).
 pub const max_response = 256 * 1024;
+/// Most fields of the top-level object of an answer: `parseJson` keeps them in a
+/// map with a fixed hash seed, so their number is bounded.
+const max_fields = 1000;
 /// The deepest nesting a JSON answer may have, its top-level object counted
 /// as the first level (libpq's MAX_OAUTH_NESTING_LEVEL): a field's value
 /// may hold `max_nesting - 1` levels of containers.
@@ -585,6 +588,7 @@ fn parseJson(a: Allocator, res: Response, comptime specs: []const Spec, d: *Diag
             .object_end => break,
             else => return bad(d, ctx, "the response is not JSON", .{}),
         };
+        if (seen.count() >= max_fields) return bad(d, ctx, "too many fields", .{});
         const gop = try seen.getOrPut(a, key);
         if (gop.found_existing) return bad(d, ctx, "field \"{s}\" is duplicated", .{key});
         const t = sc.peekNextTokenType() catch |e| return notJson(d, ctx, e);

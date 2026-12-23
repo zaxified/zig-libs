@@ -622,6 +622,18 @@ test "discovery: the issuer must match exactly, the endpoints must be HTTPS, a d
     testing.allocator.free(tok);
 }
 
+test "answers: more than 1000 top-level fields are refused" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try body.appendSlice(testing.allocator, "{\"x0\":0");
+    for (1..1001) |i| try body.print(testing.allocator, ",\"x{d}\":0", .{i});
+    try body.append(testing.allocator, '}');
+    var x: Ctx = .{};
+    defer x.deinit();
+    try testing.expectError(od.Error.InvalidResponse, run(&.{.{ .method = .get, .url = disc_url, .status = 200, .content_type = "application/json", .body = body.items }}, .{}, x.out()));
+    try testing.expectEqualStrings("could not parse OpenID discovery document: too many fields", x.d.message());
+}
+
 test "answers: status, content type, size, and JSON as libpq reads it" {
     const p = "could not parse OpenID discovery document: ";
     const cases = [_]struct { status: u16 = 200, ct: ?[]const u8 = "application/json", body: []const u8, err: od.Error, msg: []const u8 }{

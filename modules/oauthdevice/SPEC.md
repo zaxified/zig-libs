@@ -124,6 +124,8 @@ deep; unknown fields are skipped.
 | wait after failed polls | interval x 2^n, at most 60 s (twice the interval if longer); ends at `expires_in` | RFC 8628 §3.5; oauth2-rs |
 | redirects | none | OIDC Discovery §4 (an issuer's documents are not redirected) |
 
+**Fields (2026-12-23).** An answer's top-level object with more than 1000 fields is `error.InvalidResponse`: their names go into a map with a fixed hash seed. Nested objects are skipped without one.
+
 ## Anchoring
 
 **External, live: `tools/interop.zig`** (`zig build interop-oauthdevice`, since 2026-12-04). It
