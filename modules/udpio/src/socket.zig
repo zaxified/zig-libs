@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: MIT
+
+//! The socket: options that must precede `bind`, batched receive, GSO send with
+//! a fallback, and the steering program. The handle is a `std.Io.net.Socket`,
+//! so everything of `std.Io` still works on it.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const Io = std.Io;
+const net = std.Io.net;
+const IpAddress = net.IpAddress;
+const control = @import("control.zig");
+const steer = @import("steer.zig");
+
+const Meta = control.Meta;
+const Outgoing = control.Outgoing;
+
+/// Most datagrams one `receive` returns and one system call carries.
+pub const batch_max = 64;
+/// Most segments of one GSO send (`UDP_MAX_SEGMENTS`).
+pub const segments_max = 64;
+/// The largest UDP payload over IPv4.
+pub const payload_max = 65507;
+
+pub const DontFragment = enum {
+    /// The kernel's default: path MTU discovery from ICMP, fragmentation by it.
+    off,
+    /// `IP_PMTUDISC_PROBE`: DF set, ICMP "fragmentation needed" not believed.
+    /// A datagram above the interface MTU is `error.MessageOversize`.
+    probe,
+};
+
+pub const Options = struct {
+    /// `SO_REUSEPORT`: several sockets share one port (one per worker).
+    reuse_port: bool = false,
+    /// `IPV6_V6ONLY`; null keeps the system's default. false = dual stack.
+    ip6_only: ?bool = null,
+    /// Report the local address and interface of every datagram.
+    pktinfo: bool = true,
+    /// Report the ECN bits of every datagram.
+    ecn: bool = true,
+    /// Let the kernel coalesce datagrams of one flow (`UDP_GRO`). Give every
+    /// receive slot 64 KiB or datagrams are truncated.
+    gro: bool = true,
+    /// Send with `UDP_SEGMENT` where the kernel and the device take it.
+    gso: bool = true,
+    dont_fragment: DontFragment = .probe,
+    /// `SO_RCVBUF` / `SO_SNDBUF`; the kernel doubles the value and caps it at
+    /// `net.core.rmem_max` / `wmem_max`.
+    recv_buffer: ?u31 = null,
+    send_buffer: ?u31 = null,
+    /// Report the count of datagrams the kernel dropped (`SO_RXQ_OVFL`).
+    drop_counter: bool = true,
+};
+
+pub const WrapOptions = struct {
+    /// false: the handle is not a kernel descriptor, or must not be touched
+    /// directly (a simulated `std.Io`, a fiber runtime with its own ring).
+    /// Then `receive` is one `std.Io` operation per call and `send` is one
+    /// message per segment through `std.Io`; ECN, source address, interface,
+    /// GSO, GRO, the metadata and steering are not available.
+    syscalls: bool = true,
+};
+
+pub const BindError = error{
+    AccessDenied,
+    AddressInUse,
+    AddressUnavailable,
+    AddressFamilyUnsupported,
+    SystemResources,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    /// The kernel refused one of the options.
+    OptionUnsupported,
+    Unexpected,
+};
+
+pub const SendError = error{
+    AccessDenied,
+    AddressFamilyMismatch,
+    AddressFamilyUnsupported,
+    AddressUnavailable,
+    /// The datagram is larger than what the socket may send.
+    MessageOversize,
+    NetworkDown,
+    NetworkUnreachable,
+    HostUnreachable,
+    SystemResources,
+    /// The kernel answered EINVAL or EIO to a plain message.
+    Rejected,
+    Unexpected,
+} || Io.Cancelable;
+
+pub const ReceiveError = net.Socket.ReceiveTimeoutError;
+
+pub const SteerError = error{ AccessDenied, OptionUnsupported, Unexpected };
+
+/// One received message: with GRO it is a run of datagrams from one peer.
+pub const Datagram = struct {
+    from: IpAddress,
+    /// Points into the buffer given to `receive`.
+    data: []u8,
+    meta: Meta,
+    /// The slot was too small: the end of the payload is lost.
+    truncated: bool,
+    /// The control buffer was too small (`MSG_CTRUNC`): `meta` is incomplete.
+    control_truncated: bool,
+
+    /// The datagrams inside `data`.
+    pub fn segments(d: *const Datagram) Segments {
+        return .{ .rest = d.data, .size = d.meta.segment_size };
+    }
+};
+
+pub const Segments = struct {
+    rest: []u8,
+    size: u16,
+    done: bool = false,
+
+    pub fn next(it: *Segments) ?[]u8 {
+        if (it.done) return null;
+        const n = if (it.size == 0) it.rest.len else @min(it.size, it.rest.len);
+        const segment = it.rest[0..n];
+        it.rest = it.rest[n..];
+        if (it.rest.len == 0) it.done = true;
+        return segment;
+    }
+};
+
+/// Where `receive` puts things; all memory is the caller's.
+pub const Batch = struct {
+    datagrams: []Datagram,
+    controls: []Control,
+    buffer: []u8,
+
+    pub const Control = struct { bytes: [control.receive_control_len]u8 align(linux.cmsg_align) };
+
+    /// `datagrams.len` slots (at most `batch_max` are used), each with an equal
+    /// share of `buffer`. `controls` has to be at least as long as `datagrams`;
+    /// a shorter one limits the slots.
+    pub fn init(datagrams: []Datagram, controls: []Control, buffer: []u8) Batch {
+        const n = @min(datagrams.len, controls.len, batch_max);
+        return .{ .datagrams = datagrams[0..n], .controls = controls[0..n], .buffer = buffer };
+    }
+
+    fn slot(b: Batch, i: usize) []u8 {
+        const each = b.buffer.len / b.datagrams.len;
+        return b.buffer[i * each ..][0..each];
+    }
+};
+
+pub const Socket = struct {
+    net: net.Socket,
+    /// GSO is still tried. Cleared for good by a refusal that a plain send of
+    /// the same data did not get.
+    gso: bool,
+    /// The socket coalesces what it receives.
+    gro: bool,
+    syscalls: bool,
+    /// Test seam: the errno every GSO `sendmsg` answers instead of sending.
+    gso_fault: if (builtin.is_test) ?linux.E else void = if (builtin.is_test) null else {},
+    /// Test seam: how many `sendmsg` calls answer EAGAIN first.
+    again_faults: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
+    /// Test seam: the control room `receive` offers, to force `MSG_CTRUNC`.
+    control_cap: if (builtin.is_test) usize else void =
+        if (builtin.is_test) control.receive_control_len else {},
+
+    fn controlRoom(s: *const Socket) usize {
+        return if (builtin.is_test) s.control_cap else control.receive_control_len;
+    }
+
+    /// The bound address, with the port the kernel chose when 0 was asked.
+    pub fn address(s: *const Socket) IpAddress {
+        return s.net.address;
+    }
+
+    /// A socket somebody else made. With `syscalls` the features are probed on
+    /// it but no option is set.
+    pub fn wrap(socket: net.Socket, opts: WrapOptions) Socket {
+        return .{
+            .net = socket,
+            .gso = opts.syscalls and hasSegment(socket.handle),
+            .gro = opts.syscalls and getOption(socket.handle, linux.IPPROTO.UDP, linux.UDP.GRO) == 1,
+            .syscalls = opts.syscalls,
+        };
+    }
+
+    /// A UDP socket with `opts`, bound to `addr`. The system calls go to the
+    /// kernel directly: `io` is not asked, because `std.Io` has no way to set
+    /// an option before `bind`.
+    pub fn bind(io: Io, addr: IpAddress, opts: Options) BindError!Socket {
+        _ = io;
+        const family: u32 = switch (addr) {
+            .ip4 => linux.AF.INET,
+            .ip6 => linux.AF.INET6,
+        };
+        const rc = linux.socket(family, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, linux.IPPROTO.UDP);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .ACCES, .PERM => return error.AccessDenied,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        const fd: linux.fd_t = @intCast(rc);
+        errdefer _ = linux.close(fd);
+
+        if (opts.reuse_port) try setOption(fd, linux.SOL.SOCKET, linux.SO.REUSEPORT, 1);
+        const v6 = family == linux.AF.INET6;
+        if (v6) if (opts.ip6_only) |only| try setOption(fd, linux.SOL.IPV6, linux.IPV6.V6ONLY, @intFromBool(only));
+        // The IPv4 options go on an IPv6 socket too: they govern the v4-mapped
+        // half of a dual stack.
+        if (opts.pktinfo) {
+            try setOption(fd, linux.SOL.IP, linux.IP.PKTINFO, 1);
+            if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVPKTINFO, 1);
+        }
+        if (opts.ecn) {
+            try setOption(fd, linux.SOL.IP, linux.IP.RECVTOS, 1);
+            if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.RECVTCLASS, 1);
+        }
+        if (opts.dont_fragment == .probe) {
+            try setOption(fd, linux.SOL.IP, linux.IP.MTU_DISCOVER, linux.IP.PMTUDISC_PROBE);
+            if (v6) try setOption(fd, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, linux.IPV6.PMTUDISC_PROBE);
+        }
+        if (opts.recv_buffer) |n| try setOption(fd, linux.SOL.SOCKET, linux.SO.RCVBUF, n);
+        if (opts.send_buffer) |n| try setOption(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, n);
+        if (opts.drop_counter) try setOption(fd, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, 1);
+        // A kernel without GRO just receives one datagram at a time.
+        var gro = false;
+        if (opts.gro) gro = if (setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 1)) |_| true else |_| false;
+
+        var storage: SockAddr = undefined;
+        var len = storage.set(addr);
+        switch (linux.errno(linux.bind(fd, &storage.any, len))) {
+            .SUCCESS => {},
+            .ACCES, .PERM => return error.AccessDenied,
+            .ADDRINUSE => return error.AddressInUse,
+            .ADDRNOTAVAIL, .NODEV => return error.AddressUnavailable,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        len = @sizeOf(SockAddr);
+        if (linux.errno(linux.getsockname(fd, &storage.any, &len)) != .SUCCESS) return error.Unexpected;
+        return .{
+            .net = .{ .handle = fd, .address = storage.get() },
+            .gso = opts.gso and hasSegment(fd),
+            .gro = gro,
+            .syscalls = true,
+        };
+    }
+
+    pub fn close(s: *const Socket, io: Io) void {
+        s.net.close(io);
+    }
+
+    /// The receive buffer the kernel actually granted.
+    pub fn receiveBufferSize(s: *const Socket) SteerError!u32 {
+        if (!s.syscalls) return error.OptionUnsupported;
+        return getOption(s.net.handle, linux.SOL.SOCKET, linux.SO.RCVBUF) orelse error.Unexpected;
+    }
+
+    /// Waits for the first datagram (through `io`: cancelable, with `timeout`),
+    /// then takes whatever else has already arrived without waiting. Returns
+    /// the filled start of `batch.datagrams`; empty only for an empty batch.
+    pub fn receive(s: *const Socket, io: Io, batch: Batch, timeout: Io.Timeout) ReceiveError![]Datagram {
+        if (batch.datagrams.len == 0) return batch.datagrams;
+        var message: net.IncomingMessage = .init;
+        message.control = batch.controls[0].bytes[0..s.controlRoom()];
+        const failed, const count = s.net.receiveManyTimeout(io, (&message)[0..1], batch.slot(0), .{}, timeout);
+        if (failed) |err| return err;
+        std.debug.assert(count == 1);
+        batch.datagrams[0] = .{
+            .from = message.from,
+            .data = message.data,
+            .meta = if (s.syscalls) control.decodeControl(message.control) else .{},
+            .truncated = message.flags.trunc,
+            .control_truncated = s.syscalls and message.flags.ctrunc,
+        };
+        if (!s.syscalls) return batch.datagrams[0..1];
+        return batch.datagrams[0 .. 1 + s.drain(batch)];
+    }
+
+    /// Fills the slots from 1 on with what is queued. An error here is left for
+    /// the next `receive` to report.
+    fn drain(s: *const Socket, batch: Batch) usize {
+        const rest = batch.datagrams.len - 1;
+        if (rest == 0) return 0;
+        var headers: [batch_max]linux.mmsghdr = undefined;
+        var names: [batch_max]SockAddr = undefined;
+        var vectors: [batch_max]std.posix.iovec = undefined;
+        for (headers[0..rest], names[0..rest], vectors[0..rest], 1..) |*h, *name, *vector, i| {
+            const slot = batch.slot(i);
+            vector.* = .{ .base = slot.ptr, .len = slot.len };
+            h.* = .{ .len = 0, .hdr = .{
+                .name = &name.any,
+                .namelen = @sizeOf(SockAddr),
+                .iov = vector[0..1],
+                .iovlen = 1,
+                .control = &batch.controls[i].bytes,
+                .controllen = s.controlRoom(),
+                .flags = 0,
+            } };
+        }
+        while (true) {
+            const rc = linux.recvmmsg(s.net.handle, &headers, @intCast(rest), linux.MSG.DONTWAIT, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = rc;
+                    for (headers[0..n], names[0..n], 1..) |*h, *name, i| {
+                        batch.datagrams[i] = .{
+                            .from = name.get(),
+                            .data = batch.slot(i)[0..h.len],
+                            .meta = control.decodeControl(batch.controls[i].bytes[0..h.hdr.controllen]),
+                            .truncated = h.hdr.flags & linux.MSG.TRUNC != 0,
+                            .control_truncated = h.hdr.flags & linux.MSG.CTRUNC != 0,
+                        };
+                    }
+                    return n;
+                },
+                .INTR => continue,
+                else => return 0,
+            }
+        }
+    }
+
+    /// Sends `m.data`, as one datagram or, with `m.segment_size`, as
+    /// consecutive datagrams of that size: by GSO where the kernel and the
+    /// device take it, else one message per segment. Data beyond 64 segments or
+    /// 64 KiB goes in several system calls. After an error some datagrams may
+    /// have left.
+    ///
+    /// ⚠ When the send buffer is full this blocks the calling THREAD in
+    /// `poll(2)` (10 ms slices, `io.checkCancel` between them), not through
+    /// `io`. A fiber runtime has to submit its own `sendmsg` with the octets of
+    /// `encodeControl`, or wrap the socket with `.syscalls = false`.
+    pub fn send(s: *Socket, io: Io, m: Outgoing) SendError!void {
+        const size: usize = m.segment_size;
+        const segmented = size != 0 and m.data.len > size;
+        if (!s.syscalls) return s.sendThroughIo(io, m);
+        if (!segmented) return s.sendOne(io, m);
+
+        const per_call = @max(1, @min(segments_max, payload_max / size));
+        var rest = m.data;
+        while (s.gso and rest.len != 0 and per_call > 1) {
+            var chunk = m;
+            chunk.data = rest[0..@min(rest.len, per_call * size)];
+            s.sendOne(io, chunk) catch |err| switch (err) {
+                error.Rejected => {
+                    // EINVAL has two meanings: no GSO here, or this message is
+                    // wrong (a segment above the MTU). Only if plain messages
+                    // go through is it the former.
+                    try s.sendPlain(io, m, rest);
+                    s.gso = false;
+                    return;
+                },
+                else => |e| return e,
+            };
+            rest = rest[chunk.data.len..];
+        }
+        if (rest.len != 0) try s.sendPlain(io, m, rest);
+    }
+
+    /// One `sendmsg`.
+    fn sendOne(s: *Socket, io: Io, m: Outgoing) SendError!void {
+        var buffer: control.SendControl align(linux.cmsg_align) = undefined;
+        const ancillary = try control.encodeControl(&buffer, m);
+        const segmented = m.segment_size != 0 and m.data.len > m.segment_size;
+        var name: SockAddr = undefined;
+        var vector: std.posix.iovec_const = .{ .base = m.data.ptr, .len = m.data.len };
+        const header: linux.msghdr_const = .{
+            .namelen = name.set(m.to.*),
+            .name = &name.any,
+            .iov = (&vector)[0..1],
+            .iovlen = 1,
+            .control = if (ancillary.len == 0) null else ancillary.ptr,
+            .controllen = ancillary.len,
+            .flags = 0,
+        };
+        while (true) {
+            var e: linux.E = undefined;
+            if (builtin.is_test and s.again_faults != 0) {
+                s.again_faults -= 1;
+                e = .AGAIN;
+            } else if (builtin.is_test and segmented and s.gso_fault != null) {
+                e = s.gso_fault.?;
+            } else {
+                e = linux.errno(linux.sendmsg(s.net.handle, &header, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL));
+            }
+            switch (e) {
+                .SUCCESS => return,
+                .INTR => {},
+                .AGAIN => try s.waitWritable(io),
+                else => return sendErrno(e),
+            }
+        }
+    }
+
+    /// `rest` of `m.data` as one message per segment, with `sendmmsg`.
+    fn sendPlain(s: *Socket, io: Io, m: Outgoing, rest: []const u8) SendError!void {
+        const size: usize = m.segment_size;
+        var one = m;
+        one.segment_size = 0;
+        var buffer: control.SendControl align(linux.cmsg_align) = undefined;
+        const ancillary = try control.encodeControl(&buffer, one);
+        var name: SockAddr = undefined;
+        const name_len = name.set(m.to.*);
+        var headers: [batch_max]linux.mmsghdr = undefined;
+        var vectors: [batch_max]std.posix.iovec = undefined;
+        var left = rest;
+        while (left.len != 0) {
+            var n: usize = 0;
+            var at: usize = 0;
+            while (n < batch_max and at < left.len) : (n += 1) {
+                const len = @min(size, left.len - at);
+                vectors[n] = .{ .base = @constCast(left[at..].ptr), .len = len };
+                headers[n] = .{ .len = 0, .hdr = .{
+                    .name = &name.any,
+                    .namelen = name_len,
+                    .iov = vectors[n..][0..1],
+                    .iovlen = 1,
+                    .control = if (ancillary.len == 0) null else @constCast(ancillary.ptr),
+                    .controllen = ancillary.len,
+                    .flags = 0,
+                } };
+                at += len;
+            }
+            const rc = linux.sendmmsg(s.net.handle, &headers, @intCast(n), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+            switch (linux.errno(rc)) {
+                // `rc` of the `n` went; the next call reports why the rest did not.
+                .SUCCESS => for (vectors[0..rc]) |v| {
+                    left = left[v.len..];
+                },
+                .INTR => {},
+                .AGAIN => try s.waitWritable(io),
+                else => |e| return sendErrno(e),
+            }
+        }
+    }
+
+    fn waitWritable(s: *const Socket, io: Io) SendError!void {
+        var fds = [_]linux.pollfd{.{ .fd = s.net.handle, .events = linux.POLL.OUT, .revents = 0 }};
+        while (true) {
+            try io.checkCancel();
+            const rc = linux.poll(&fds, 1, 10);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc != 0) return,
+                .INTR => {},
+                .NOMEM => return error.SystemResources,
+                else => return error.Unexpected,
+            }
+        }
+    }
+
+    fn sendThroughIo(s: *const Socket, io: Io, m: Outgoing) SendError!void {
+        const size: usize = if (m.segment_size == 0) m.data.len else m.segment_size;
+        var messages: [batch_max]net.OutgoingMessage = undefined;
+        var at: usize = 0;
+        while (true) {
+            var n: usize = 0;
+            while (n < batch_max) {
+                const len = @min(size, m.data.len - at);
+                messages[n] = .{ .address = m.to, .data_ptr = m.data[at..].ptr, .data_len = len };
+                n += 1;
+                at += len;
+                if (at == m.data.len) break;
+            }
+            s.net.sendMany(io, messages[0..n], .{}) catch |err| return switch (err) {
+                error.Canceled,
+                error.AccessDenied,
+                error.AddressFamilyUnsupported,
+                error.MessageOversize,
+                error.NetworkDown,
+                error.NetworkUnreachable,
+                error.HostUnreachable,
+                error.SystemResources,
+                => |e| e,
+                else => error.Unexpected,
+            };
+            if (at == m.data.len) return;
+        }
+    }
+
+    /// Makes the kernel pick the socket of this `SO_REUSEPORT` group by one
+    /// octet of the payload (see `Steering`); the program belongs to the group,
+    /// so attaching it once, on any member, is enough. No privilege needed.
+    /// Socket index = order of `bind`, and it shifts when a member closes.
+    ///
+    /// ⚠ With GRO on the receiving socket, a GSO batch or a coalesced run is
+    /// steered once, by its FIRST datagram. A peer that packs datagrams naming
+    /// different sockets into one batch reaches one socket with all of them:
+    /// route every segment again after `receive` and hand the strays over.
+    pub fn attachCidSteering(s: *const Socket, steering: steer.Steering) SteerError!void {
+        if (!s.syscalls) return error.OptionUnsupported;
+        const instructions = steer.program(steering);
+        const Program = extern struct { len: u16, filter: [*]const steer.Instruction };
+        const fprog: Program = .{ .len = instructions.len, .filter = &instructions };
+        const rc = linux.setsockopt(
+            s.net.handle,
+            linux.SOL.SOCKET,
+            linux.SO.ATTACH_REUSEPORT_CBPF,
+            @ptrCast(&fprog),
+            @sizeOf(Program),
+        );
+        return switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .ACCES, .PERM => error.AccessDenied,
+            .INVAL, .NOPROTOOPT, .OPNOTSUPP => error.OptionUnsupported,
+            else => error.Unexpected,
+        };
+    }
+};
+
+fn sendErrno(e: linux.E) SendError {
+    return switch (e) {
+        .ACCES, .PERM => error.AccessDenied,
+        .AFNOSUPPORT => error.AddressFamilyUnsupported,
+        .ADDRNOTAVAIL => error.AddressUnavailable,
+        .MSGSIZE => error.MessageOversize,
+        .NETDOWN => error.NetworkDown,
+        .NETUNREACH => error.NetworkUnreachable,
+        .HOSTUNREACH => error.HostUnreachable,
+        .NOBUFS, .NOMEM => error.SystemResources,
+        .INVAL, .IO => error.Rejected,
+        else => error.Unexpected,
+    };
+}
+
+fn setOption(fd: linux.fd_t, level: i32, name: u32, value: u32) error{OptionUnsupported}!void {
+    const v: u32 = value;
+    const rc = linux.setsockopt(fd, level, name, std.mem.asBytes(&v), @sizeOf(u32));
+    if (linux.errno(rc) != .SUCCESS) return error.OptionUnsupported;
+}
+
+fn getOption(fd: linux.fd_t, level: i32, name: u32) ?u32 {
+    var value: u32 = 0;
+    var len: linux.socklen_t = @sizeOf(u32);
+    const rc = linux.getsockopt(fd, level, name, std.mem.asBytes(&value), &len);
+    return if (linux.errno(rc) == .SUCCESS) value else null;
+}
+
+/// Whether the kernel knows `UDP_SEGMENT`. One that does not would ignore the
+/// control message and send the whole buffer as one datagram.
+fn hasSegment(fd: linux.fd_t) bool {
+    return getOption(fd, linux.IPPROTO.UDP, linux.UDP.SEGMENT) != null;
+}
+
+const SockAddr = extern union {
+    any: linux.sockaddr,
+    in: linux.sockaddr.in,
+    in6: linux.sockaddr.in6,
+
+    fn set(s: *SockAddr, a: IpAddress) linux.socklen_t {
+        switch (a) {
+            .ip4 => |ip4| {
+                s.in = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @as(*align(1) const u32, @ptrCast(&ip4.bytes)).* };
+                return @sizeOf(linux.sockaddr.in);
+            },
+            .ip6 => |ip6| {
+                s.in6 = .{
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                return @sizeOf(linux.sockaddr.in6);
+            },
+        }
+    }
+
+    fn get(s: *const SockAddr) IpAddress {
+        if (s.any.family == linux.AF.INET6) return .{ .ip6 = .{
+            .port = std.mem.bigToNative(u16, s.in6.port),
+            .bytes = s.in6.addr,
+            .flow = s.in6.flowinfo,
+            .interface = .{ .index = s.in6.scope_id },
+        } };
+        return .{ .ip4 = .{
+            .port = std.mem.bigToNative(u16, s.in.port),
+            .bytes = @as(*const [4]u8, @ptrCast(&s.in.addr)).*,
+        } };
+    }
+};
+
+test {
+    _ = @import("socket_test.zig");
+}

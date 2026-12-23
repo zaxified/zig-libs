@@ -1,0 +1,20 @@
+[package]
+name = "rust_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Rust side of `tools/bench.zig` (modules/udpio): quinn-udp (MIT OR Apache-2.0),
+# the same four modes over 127.0.0.1.
+[dependencies]
+quinn-udp = "0.6"
+libc = "0.2"
+socket2 = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Not part of any enclosing Cargo workspace.
+[workspace]
