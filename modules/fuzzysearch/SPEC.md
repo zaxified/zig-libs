@@ -253,14 +253,11 @@ Run with `scripts/modtest fuzzysearch` (or `zig build test-fuzzysearch`
 
 **What the tests actually contain.** in-process trie+DP fuzzy match; brute-force self oracle only (`Oracle` in `src/root.zig`)
 
+**Search cost (2026-12-23).** `max_visited` counts trie nodes because that is what a well-formed set costs; the work per node grows with its label, and only a buffer written to do so makes that large. `search` allocates nothing, so its row table and stack are on the caller's stack (about 350 KB). Both are stated in the doc comments.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed, estimated and not measured): `max_visited` counts trie nodes, not the
-  per-node dynamic-programming row (up to 256 symbols wide). A crafted v2 trie file whose nodes share 255-byte tails
-  can make one query cost up to ~50 000 visits x 256 x 256 cells (~3e9). A caller that loads a file it did not write
-  should verify it (`loadVerified`) and keep `max_visited` low.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `search` keeps its row table on the stack (`row_store`, 1025 x 257 bytes,
-  ~350 KB with its frames); not documented. A caller on a small thread stack (or wasm) needs to know.
+Nothing open.
 
 ## Roadmap
 
