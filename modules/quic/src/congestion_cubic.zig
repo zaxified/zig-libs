@@ -69,7 +69,6 @@ pub const Cubic = struct {
         if (first and c.start.onAck(a)) {
             // §4.2: the threshold is the window. RFC 9438 §4.10: begin on the plateau.
             c.threshold = c.window;
-            c.max = 0;
             c.begin(a.now);
         }
     }
@@ -79,15 +78,13 @@ pub const Cubic = struct {
         c.paused = null;
         if (c.max != 0) return;
         c.max = c.window;
-        c.k = 0;
         c.estimate = c.window;
-        if (c.prior == 0) c.prior = c.window;
     }
 
     fn avoidance(c: *Cubic, a: *const congestion.Acked, octets: u64) void {
         if (c.epoch == null) c.begin(a.now);
         if (c.paused) |since| {
-            c.epoch = @min(a.now, c.epoch.? +| (a.sent -| since));
+            c.epoch = c.epoch.? +| (a.sent -| since);
             c.paused = null;
         }
         const t = a.now -| c.epoch.?;
@@ -118,7 +115,7 @@ pub const Cubic = struct {
         const d: u64 = @min(max_time, if (x < c.k) c.k - x else x - c.k);
         // 0.4 * mss * d^3, d in 1/1024 s: below 2^63 for the longest d and the largest datagram.
         const delta = ((d * d >> 10) * d >> 10) * mss * 2 / 5 >> 10;
-        return if (x < c.k) c.max -| delta else @min(max_window * 2, c.max + delta);
+        return if (x < c.k) c.max -| delta else c.max + delta;
     }
 
     /// §4.6, §4.7, with the window rather than the octets in flight as the base: only a window in
@@ -163,6 +160,7 @@ pub const HyStart = struct {
     samples: u32 = 0,
     /// The round of conservative slow start, 0: standard slow start.
     css_round: u8 = 0,
+    /// The minimum it began with; only then of meaning.
     css_baseline: u64 = none,
 
     const none = std.math.maxInt(u64);
@@ -193,7 +191,6 @@ pub const HyStart = struct {
         if (h.css_round != 0) {
             if (enough and h.current_min < h.css_baseline) {
                 // The growth was an accident: back to standard slow start.
-                h.css_baseline = none;
                 h.css_round = 0;
                 return false;
             }

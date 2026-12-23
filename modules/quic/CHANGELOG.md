@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `quic.recovery` before its first release: statements
+  without effect removed after mutation testing, tests for the limits of HyStart++, the pacer and what a
+  Retry, a discarded space and a change of path leave behind; 32-bit targets build.
 - **2026-12-23** — **ADDITIVE:** `quic.recovery`: loss detection, probe timeouts, congestion control,
   pacing and ECN validation of a connection's three packet number spaces (RFC 9002), sans-I/O. A
   packet carries a caller's record of up to 8 octets that comes back with its verdict.

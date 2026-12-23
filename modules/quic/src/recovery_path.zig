@@ -39,7 +39,7 @@ pub const Rtt = struct {
         const adjusted = if (r.latest >= r.min +| ack_delay) r.latest - ack_delay else r.latest;
         const off = if (adjusted > r.smoothed) adjusted - r.smoothed else r.smoothed - adjusted;
         r.variance = weigh(r.variance, off, 4);
-        r.smoothed = @max(1, weigh(r.smoothed, adjusted, 8));
+        r.smoothed = weigh(r.smoothed, adjusted, 8);
     }
 
     /// (n - 1)/n of `old` plus 1/n of `new`, without overflow for any value.
@@ -96,7 +96,6 @@ pub const EcnState = struct {
 
     /// A marked packet was lost. If none of the test packets gets through, the marks are to blame.
     pub fn onLost(e: *EcnState) void {
-        if (e.state != .testing and e.state != .unknown) return;
         e.lost +|= 1;
         if (e.state == .unknown and e.lost >= e.sent) e.state = .failed;
     }

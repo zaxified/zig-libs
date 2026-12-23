@@ -128,7 +128,7 @@ const World = struct {
     fn onStart(ctx: *anyopaque, sim: *netsim.Sim, node: netsim.NodeId) anyerror!void {
         const w: *World = @ptrCast(@alignCast(ctx));
         if (node == 0) for (w.flows, 0..) |*f, i| {
-            if (f.ends[0].starts_us == 0) try w.pump(sim, i, 0) else try sim.setTimer(0, f.ends[0].starts_us, timer_end | i << 32);
+            if (f.ends[0].starts_us == 0) try w.pump(sim, i, 0) else try sim.setTimer(0, f.ends[0].starts_us, timer_end | @as(u64, i) << 32);
         };
     }
 
@@ -153,8 +153,8 @@ const World = struct {
         switch (e.r.packetReceived(now, .application, pn, h.eliciting != 0, a.ecn)) {
             .new => {
                 e.received += 1;
-                try testing.expect(!e.got.isSet(pn));
-                e.got.set(pn);
+                try testing.expect(!e.got.isSet(@intCast(pn)));
+                e.got.set(@intCast(pn));
                 if (sim.timeNow() >= w.s.measure_from_us and node == 1) f.counted += mss;
                 const rest = a.bytes[@sizeOf(Header)..];
                 if (rest.len > 0 and rest[0] != 0) {
@@ -196,7 +196,7 @@ const World = struct {
         e.ring_peak = @max(e.ring_peak, e.r.spaces[2].sent.ring.len);
         e.gen +%= 1;
         if (e.r.nextTimeout()) |t| {
-            try sim.setTimer(side, std.math.divCeil(u64, t - now, 1000) catch unreachable, timer_end | flow << 32 | e.gen);
+            try sim.setTimer(side, std.math.divCeil(u64, t - now, 1000) catch unreachable, timer_end | @as(u64, flow) << 32 | e.gen);
         }
     }
 

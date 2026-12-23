@@ -69,7 +69,7 @@ pub const Pacer = struct {
         const missing = want - p.tokens;
         // tokens stay below 2^36: the shift is safe.
         const wait = std.math.divCeil(u64, missing << (rate_bits - token_bits), p.rate) catch unreachable;
-        return .{ .wait_until = now +| @max(1, wait) };
+        return .{ .wait_until = now +| wait };
     }
 
     /// `octets` left. What may leave regardless of the pacer (a probe) empties the bucket at most.

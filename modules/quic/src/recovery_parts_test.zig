@@ -211,6 +211,8 @@ test "when an ACK is due" {
         // A gap, the packet that fills it, and quiet after that.
         .{ .steps = &.{ .{ .pn = 0, .due = false }, .{ .pn = 2, .due = true }, .{ .pn = 1, .due = true }, .{ .pn = 3, .due = false } } },
         .{ .steps = &.{ .{ .pn = 0, .due = false }, .{ .pn = 2, .due = true }, .{ .pn = 3, .due = false } } },
+        // The older of two arrives second: what comes next is no gap.
+        .{ .steps = &.{ .{ .pn = 0, .due = false }, .{ .pn = 5, .due = true }, .{ .pn = 3, .due = true }, .{ .pn = 6, .due = false } } },
         // The first packet is not number 0.
         .{ .steps = &.{.{ .pn = 1, .due = true }} },
         .{ .steps = &.{.{ .pn = 0, .ecn = .ce, .due = true }} },
@@ -230,6 +232,43 @@ test "when an ACK is due" {
             }
         }
     }
+}
+
+test "an ACK that leaves early takes the delay with it" {
+    var t: AckTracker = .init(25 * ms);
+    _ = t.received(0, 0, true, .not_ect);
+    try testing.expectEqual(@as(?u64, 25 * ms), t.timeout());
+    var buf: [64]u8 = undefined;
+    _ = t.write(1 * ms, 3, &buf).?;
+    try testing.expectEqual(null, t.timeout());
+    try testing.expect(!t.isDue());
+}
+
+test "a straggler at the lower end is reported, one that has fallen out is not" {
+    for ([_]bool{ false, true }) |gone| {
+        var t: AckTracker = .init(0);
+        // 64 is the lowest number remembered beside 319; 50 ranges lie above it.
+        for (0..50) |i| _ = t.received(0, @intCast(221 + 2 * i), true, .not_ect);
+        try testing.expectEqual(@as(u62, 64), t.bottom());
+        try testing.expectEqual(.new, t.received(0, 64, true, .not_ect));
+        if (gone) _ = t.received(0, 320, true, .not_ect);
+        var buf: [200]u8 = undefined;
+        const w = t.write(0, 3, &buf).?;
+        const p = try frame.parse(buf[0..w.len]);
+        var it = p.frame.ack.ranges();
+        var last: Range = undefined;
+        var n: usize = 0;
+        while (it.next()) |x| : (n += 1) last = x;
+        try testing.expectEqual(@as(usize, 32), n);
+        try testing.expectEqual(!gone, last.smallest == 64);
+    }
+}
+
+test "a full window high up is one range, found within the window" {
+    var t: AckTracker = .init(0);
+    const base: u62 = 1 << 60;
+    for (0..320) |i| _ = t.received(0, base + @as(u62, @intCast(i)), true, .not_ect);
+    try expectRanges(&t, &.{.{ base + 64, base + 319 }});
 }
 
 test "a delayed ACK keeps the time of the first packet, and is reported with its delay" {
@@ -370,6 +409,29 @@ test "more ranges than are reported: the highest, and the one a straggler joined
 
 // ── Round trip, pacer ───────────────────────────────────────────────────────
 
+test "RTT: the peer's delay is taken off down to the minimum and not below" {
+    const Rtt = recovery_path.Rtt;
+    for ([_][2]u64{ .{ 10, 50 }, .{ 11, 60 }, .{ 9, 51 } }) |c| {
+        var r: Rtt = .init(333 * ms);
+        r.update(0, 50 * ms, 0);
+        r.update(0, 60 * ms, c[0] * ms);
+        try testing.expectEqual((7 * 50 * ms + c[1] * ms) / 8, r.smoothed);
+    }
+}
+
+test "ECN: while the test packets are leaving, losses do not decide" {
+    var e: recovery_path.EcnState = .{};
+    for (0..3) |_| e.onSent(0, 100 * ms);
+    for (0..3) |_| e.onLost();
+    try testing.expectEqual(.testing, e.state);
+    for (0..7) |_| e.onSent(0, 100 * ms);
+    try testing.expectEqual(.unknown, e.state);
+    for (0..6) |_| e.onLost();
+    try testing.expectEqual(.unknown, e.state);
+    e.onLost();
+    try testing.expectEqual(.failed, e.state);
+}
+
 test "RTT arithmetic holds at the ends of the type" {
     const top = std.math.maxInt(u64);
     var r: recovery_path.Rtt = .init(top);
@@ -466,6 +528,20 @@ test "pacer: time standing still or going back gives nothing, a long pause one b
 
 // ── Windows ─────────────────────────────────────────────────────────────────
 
+test "pacer: time before a change counts at the old rate, time before a probe as well" {
+    var p: Pacer = .init(1200);
+    // 12.5 MB/s after the gain: 12 500 octets a millisecond.
+    p.update(0, 1_000_000, 100 * ms, false, 1200);
+    p.spend(0, 1 << 20);
+    p.update(1 * ms, 100_000, 100 * ms, false, 1200);
+    try testing.expectApproxEqAbs(12_000, @as(f64, @floatFromInt(p.tokens >> 16)), 1);
+    p.update(1 * ms, 1_000_000, 100 * ms, false, 1200);
+    p.spend(1 * ms, 1 << 20);
+    // A second of rest fills the bucket of 12 500 before the probe takes 2400 out.
+    p.spend(1001 * ms, 2400);
+    try testing.expectApproxEqAbs(10_100, @as(f64, @floatFromInt(p.check(1001 * ms, 1200).octets)), 1);
+}
+
 test "windows of RFC 9002 7.2" {
     try testing.expectEqual(@as(u64, 12_000), congestion.initialWindow(1200));
     try testing.expectEqual(@as(u64, 14_720), congestion.initialWindow(1472));
@@ -509,6 +585,133 @@ test "NewReno: slow start by octets, then one datagram per window, half at a los
     try testing.expectEqual(@as(u64, 8500 + 1200), c.window());
     for (0..10) |_| c.onCongestion(1200);
     try testing.expectEqual(@as(u64, 2400), c.window());
+}
+
+test "a reduction leaves nothing behind but what the RFCs keep" {
+    var n: congestion.NewReno = .{ .window = 100_000, .threshold = 1, .carry = 99_999 };
+    n.onCongestion(1200);
+    try testing.expectEqual(congestion.NewReno{ .window = 50_000, .threshold = 50_000 }, n);
+    n.carry = 49_999;
+    n.onPersistentCongestion(1200);
+    try testing.expectEqual(congestion.NewReno{ .window = 2400, .threshold = 50_000 }, n);
+
+    const used: congestion.Cubic = .{ .window = 1_000_000, .threshold = 1, .prior = 5, .max = 7, .k = 9, .estimate = 11, .epoch = 13, .paused = 15, .carry = 17, .estimate_carry = 19, .start = .{ .samples = 21 } };
+    var c = used;
+    c.onCongestion(1200);
+    // K = cbrt(300 000 / 1200 / 0.4) = 8.5499 s.
+    try testing.expectEqual(congestion.Cubic{ .window = 700_000, .threshold = 700_000, .prior = 1_000_000, .max = 1_000_000, .k = 8755, .estimate = 700_000, .start = used.start }, c);
+    c = used;
+    c.onPersistentCongestion(1200);
+    try testing.expectEqual(congestion.Cubic{ .window = 2400, .threshold = 1, .prior = 5, .estimate = 11 }, c);
+}
+
+test "NewReno at 4 GiB stays there in congestion avoidance" {
+    var c: congestion.NewReno = .{ .window = congestion.max_window, .threshold = 1 };
+    c.onAcked(&acked(0, congestion.max_window));
+    try testing.expectEqual(congestion.max_window, c.window);
+}
+
+test "CUBIC: a window not in full use stops the clock of the curve" {
+    var c: congestion.Cubic = .{ .window = 1_000_000, .threshold = 1, .max = 1_000_000 };
+    c.onAcked(&acked(100 * ms, 1200));
+    try testing.expectEqual(@as(?u64, 100 * ms), c.epoch);
+    try testing.expectEqual(c.window, c.max);
+    // Two ACKs that say nothing about a full window: the first one counts.
+    c.onAcked(&acked(200 * ms, 0));
+    c.onAcked(&acked(300 * ms, 0));
+    try testing.expectEqual(@as(?u64, 200 * ms), c.paused);
+    var a = acked(5000 * ms, 1200);
+    a.sent = 4950 * ms;
+    c.onAcked(&a);
+    try testing.expectEqual(@as(?u64, 4850 * ms), c.epoch);
+    try testing.expectEqual(null, c.paused);
+    // Nothing under way after this one.
+    a = acked(6000 * ms, 1200);
+    a.idle = true;
+    c.onAcked(&a);
+    try testing.expectEqual(@as(?u64, 6000 * ms), c.paused);
+}
+
+test "CUBIC: small pieces are not lost, and the estimate never pulls the window down" {
+    // The target is 1.5 windows: half an octet for each one acknowledged.
+    var c: congestion.Cubic = .{ .window = 1_000_000, .threshold = 1, .max = 100_000_000, .estimate = 1_000_000, .epoch = 0 };
+    for (0..100) |_| c.onAcked(&acked(1, 1));
+    try testing.expect(c.window >= 1_000_049 and c.window <= 1_000_050);
+
+    c = .{ .window = 100_000, .threshold = 1, .max = 60_000, .estimate = 90_000, .epoch = 0 };
+    c.onAcked(&acked(1, 1200));
+    try testing.expectEqual(@as(u64, 100_000), c.window);
+    try testing.expect(c.estimate < 100_000);
+}
+
+/// A round of slow start: `samples` ACKs of packets sent after the last round began.
+fn round(c: *congestion.Cubic, now: *u64, rtt: u64, samples: usize) void {
+    const began = now.*;
+    for (0..samples) |i| {
+        now.* += 1;
+        var a = acked(now.*, 1200);
+        a.newest_sent = began + 1;
+        a.last_sent = began + samples;
+        if (i > 0) a.newest_sent = began;
+        a.rtt = rtt;
+        c.onAcked(&a);
+    }
+    now.* = began + samples;
+}
+
+test "HyStart++: when the round trip grows by an eighth, within 4 and 16 ms, over eight samples" {
+    const Case = struct { base: u64, next: u64, samples: usize = 8, slower: bool };
+    for ([_]Case{
+        .{ .base = 80 * ms, .next = 90 * ms, .slower = true },
+        .{ .base = 80 * ms, .next = 90 * ms - 1, .slower = false },
+        .{ .base = 80 * ms, .next = 95 * ms, .samples = 7, .slower = false },
+        .{ .base = 8 * ms, .next = 12 * ms - 1, .slower = false },
+        .{ .base = 8 * ms, .next = 12 * ms, .slower = true },
+        .{ .base = 400 * ms, .next = 416 * ms - 1, .slower = false },
+        .{ .base = 400 * ms, .next = 416 * ms, .slower = true },
+    }) |k| {
+        var c: congestion.Cubic = .{ .window = 1 << 20 };
+        var now: u64 = 1000 * ms;
+        round(&c, &now, k.base, 8);
+        round(&c, &now, k.next, k.samples);
+        try testing.expectEqual(k.slower, c.start.css_round != 0);
+        // Not again after a loss, whatever the round trip does.
+        c = .{ .window = 1 << 20, .threshold = 1 << 30 };
+        round(&c, &now, k.base, 8);
+        round(&c, &now, k.next, k.samples);
+        try testing.expectEqual(cubic.HyStart{}, c.start);
+        try testing.expectEqual(@as(u64, (1 << 20) + 1200 * @as(u64, 8 + k.samples)), c.window);
+    }
+}
+
+test "HyStart++: five slower rounds end slow start, a shorter round trip in between ends them" {
+    var c: congestion.Cubic = .{ .window = 1 << 20 };
+    var now: u64 = 1000 * ms;
+    round(&c, &now, 80 * ms, 8);
+    round(&c, &now, 95 * ms, 8);
+    try testing.expectEqual(@as(u8, 1), c.start.css_round);
+    const before = c.window;
+    round(&c, &now, 95 * ms, 8);
+    // A quarter of the growth.
+    try testing.expectEqual(before + 8 * 300, c.window);
+    // Seven samples below the baseline say nothing yet, the eighth does.
+    round(&c, &now, 94 * ms, 7);
+    try testing.expect(c.start.css_round != 0);
+    round(&c, &now, 94 * ms, 8);
+    try testing.expectEqual(@as(u8, 0), c.start.css_round);
+
+    round(&c, &now, 110 * ms, 8);
+    for (1..5) |i| {
+        try testing.expectEqual(@as(u8, @intCast(i)), c.start.css_round);
+        round(&c, &now, 110 * ms, 8);
+        try testing.expectEqual(congestion.no_threshold, c.threshold);
+    }
+    round(&c, &now, 110 * ms, 1);
+    // On the plateau, the estimate beside the window.
+    try testing.expectEqual(c.window, c.threshold);
+    try testing.expectEqual(c.window, c.max);
+    try testing.expectEqual(c.window, c.estimate);
+    try testing.expectEqual(@as(?u64, now), c.epoch);
 }
 
 test "windows stop at 4 GiB, with every argument at its end" {

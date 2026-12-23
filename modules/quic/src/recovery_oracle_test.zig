@@ -449,7 +449,7 @@ const Trace = struct {
         try t.o.OnPacketSent(pn, space, ack_eliciting, in_flight, size);
         if (in_flight and t.s.r.path().windowFull()) t.o.last_blocked = t.s.now;
         try t.wire[space].append(t.s.gpa, pn);
-        if (ecn == .ect0) t.marked[space].set(pn);
+        if (ecn == .ect0) t.marked[space].set(@intCast(pn));
     }
 
     fn sendWhatIsAllowed(t: *Trace, space: usize, n: usize) !void {
@@ -468,8 +468,8 @@ const Trace = struct {
         const i = if (t.chance(85)) 0 else t.rand.uintLessThan(usize, w.items.len);
         const pn = w.orderedRemove(i);
         if (t.chance(loss)) return;
-        t.arrived[space].set(pn);
-        if (t.marked[space].isSet(pn)) {
+        t.arrived[space].set(@intCast(pn));
+        if (t.marked[space].isSet(@intCast(pn))) {
             if (t.chance(ce)) {
                 t.ce[space] += 1;
                 t.cov.marks += 1;

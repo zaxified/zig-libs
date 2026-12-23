@@ -169,14 +169,13 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         pub fn init(o: Options) Self {
             const max_datagram = @max(1200, o.max_datagram);
-            const initial_rtt = @max(1, o.initial_rtt);
-            const fresh: Path = .init(o.algorithm, max_datagram, initial_rtt);
+            const fresh: Path = .init(o.algorithm, max_datagram, o.initial_rtt);
             var r: Self = .{
                 .received = .init(o.max_ack_delay),
                 .paths = .{ fresh, fresh },
                 .side = o.side,
                 .algorithm = o.algorithm,
-                .initial_rtt = initial_rtt,
+                .initial_rtt = o.initial_rtt,
                 .ack_delay_exponent = o.ack_delay_exponent,
                 .peer_validated = o.side == .server,
             };
@@ -358,7 +357,6 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         const Tally = struct {
             /// While the window was in full use.
             used: u64 = 0,
-            used_sent: Instant = 0,
             /// The part of it sent outside the recovery period.
             growing: u64 = 0,
             growing_sent: Instant = 0,
@@ -410,7 +408,6 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                         t.newest_sent = @max(t.newest_sent, e.time_sent);
                         if (p.inFullUse(e.time_sent)) {
                             t.used += e.size;
-                            t.used_sent = @max(t.used_sent, e.time_sent);
                             if (!p.inRecovery(e.time_sent)) {
                                 t.growing += e.size;
                                 t.growing_sent = @max(t.growing_sent, e.time_sent);
@@ -466,17 +463,15 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 // A new recovery period takes in everything that was under way; after persistent
                 // congestion there is none and slow start begins with this frame (appendix B.8).
                 var growing = t.growing;
-                var growing_sent = t.growing_sent;
                 if (persistent[i]) {
                     growing = t.used;
-                    growing_sent = t.used_sent;
                 } else if (!std.meta.eql(p.recovery_start, starts[i])) {
                     growing = 0;
                 }
                 p.congestion.onAcked(&.{
                     .now = now,
                     .octets = growing,
-                    .sent = growing_sent,
+                    .sent = t.growing_sent,
                     .newest_sent = t.newest_sent,
                     .last_sent = p.last_sent,
                     .rtt = if (sampled[i]) p.rtt.latest else null,
@@ -587,7 +582,6 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// The packet threshold. Numbers that were never sent do not count as overtaking.
         fn tooFar(s: *const PacketSpace, pn: u62, largest: u62) bool {
             const distance = largest - pn;
-            if (distance < packet_threshold) return false;
             const missing = if (s.skips) |*k| k.within(pn, largest) else 0;
             return distance - missing >= packet_threshold;
         }
@@ -707,7 +701,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         // ── Events of the connection ────────────────────────────────────────
 
-        /// What the peer's transport parameters say (RFC 9000 §18.2). 0-RTT begins with remembered ones.
+        /// What the peer's transport parameters say (RFC 9000 §18.2). 0-RTT begins with remembered ones;
+        /// the final ones come before `handshakeConfirmed`, which starts the timer they decide.
         pub fn setPeerParameters(r: *Self, max_ack_delay: u64, ack_delay_exponent: u5) void {
             r.peer_ack_delay = max_ack_delay;
             r.peer_ack_delay_exponent = ack_delay_exponent;
@@ -785,8 +780,6 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
                 };
             }
             s.sent.popSettled();
-            if (s.eliciting == 0) s.last_eliciting = 0;
-            s.probed_at = 0;
             // A time that belonged to a packet dropped here fires once for nothing.
             if (s.sent.len == 0) s.loss_time = null;
             if (failed) return error.OutOfMemory;

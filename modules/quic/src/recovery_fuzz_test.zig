@@ -277,8 +277,9 @@ const World = struct {
                 mark(.path_given_up);
             },
             6 => w.r.usePath(w.now, src.valueRangeAtMost(u1, 0, 1)),
-            7 => w.r.handshakeKeysInstalled(w.now),
-            else => w.r.setPeerParameters(number(src, u64), src.valueRangeAtMost(u5, 0, 20)),
+            7 => if (src.index(2) == 0) w.r.handshakeKeysInstalled(w.now) else w.r.handshakeConfirmed(w.now),
+            // They come with the handshake.
+            else => if (!w.r.confirmed) w.r.setPeerParameters(number(src, u64), src.valueRangeAtMost(u5, 0, 20)),
         }
         if (w.l.count(.dropped) > dropped) mark(.dropped);
     }
@@ -315,8 +316,13 @@ fn fuzzRecovery(comptime Source: type, src: *Source, gpa: std.mem.Allocator) !vo
     };
     defer w.l.deinit();
     defer w.r.deinit(gpa);
+    if (src.index(4) == 0) w.r.setPeerParameters(number(src, u64), src.valueRangeAtMost(u5, 0, 20));
     if (src.index(3) != 0) w.r.handshakeConfirmed(w.now);
-    if (src.index(32) == 0) w.r.spaces[2].next = @as(u64, (1 << 62) - 1) - number(src, u8);
+    if (src.index(32) == 0) {
+        const s = &w.r.spaces[2];
+        s.next = @as(u64, (1 << 62) - 1) - number(src, u8);
+        s.skips.?.next = s.next + number(src, u6);
+    }
 
     const busy = 1 + src.index(5);
     for (0..40 + src.index(260)) |_| {

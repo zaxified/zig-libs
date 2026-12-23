@@ -67,6 +67,11 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             return .{ .max_delay = max_delay };
         }
 
+        /// Where the bits of the 64 numbers from `64 * word` are.
+        fn place(word: u64) usize {
+            return @intCast(word % words);
+        }
+
         /// Every number below has been forgotten.
         pub fn bottom(t: *const Self) u62 {
             return ((t.largest orelse 0) / 64 -| (words - 1)) * 64;
@@ -77,16 +82,16 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             const l = t.largest orelse return .new;
             if (pn > l) return .new;
             if (pn < t.bottom()) return .too_old;
-            return if (t.seen[pn / 64 % words] >> @truncate(pn) & 1 == 1) .duplicate else .new;
+            return if (t.seen[place(pn / 64)] >> @truncate(pn) & 1 == 1) .duplicate else .new;
         }
 
         fn mark(t: *Self, pn: u62) void {
             if (t.largest) |l| {
                 // The words between have not been used for these numbers yet.
                 const ahead = pn / 64 -| l / 64;
-                for (0..@min(ahead, words)) |i| t.seen[(l / 64 + 1 + i) % words] = 0;
+                for (0..@min(ahead, words)) |i| t.seen[place(l / 64 + 1 + i)] = 0;
             }
-            t.seen[pn / 64 % words] |= @as(u64, 1) << @truncate(pn);
+            t.seen[place(pn / 64)] |= @as(u64, 1) << @truncate(pn);
             t.largest = @max(pn, t.largest orelse 0);
         }
 
@@ -96,7 +101,7 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             var word = from / 64;
             var mask = @as(u64, std.math.maxInt(u64)) >> @truncate(63 - from % 64);
             while (true) {
-                const bits = t.seen[word % words];
+                const bits = t.seen[place(word)];
                 const hits = (if (was_received) bits else ~bits) & mask;
                 if (hits != 0) {
                     const pn = word * 64 + (63 - @clz(hits));
@@ -148,17 +153,11 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             t.eliciting +|= 1;
             if (t.eliciting >= eliciting_threshold or t.max_delay == 0 or ecn == .ce) t.at_once = true;
             // §13.2.1: reordered, or numbers are missing since the last ack-eliciting packet.
-            if (t.largest_eliciting) |l| {
-                if (pn < l or t.down(pn, @max(l, t.bottom()), false) != null or t.bottom() > l) t.at_once = true;
-            } else if (t.bottom() > 0 or t.down(pn, 0, false) != null) {
-                t.at_once = true;
-            }
-            t.largest_eliciting = @max(pn, t.largest_eliciting orelse 0);
-            if (t.at_once) {
-                t.due = null;
-            } else if (t.due == null) {
-                t.due = now +| t.max_delay;
-            }
+            const l = t.largest_eliciting orelse 0;
+            if (pn < l or t.down(pn, @max(l, t.bottom()), false) != null) t.at_once = true;
+            t.largest_eliciting = @max(pn, l);
+            // The delay runs from the first packet: a second one does not wait.
+            t.due = if (t.at_once) null else now +| t.max_delay;
             return .new;
         }
 
