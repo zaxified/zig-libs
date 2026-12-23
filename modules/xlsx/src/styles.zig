@@ -22,6 +22,8 @@ pub const Style = struct {
     /// `general` on a cell with a date or a time becomes the built-in one.
     format: NumberFormat = .general,
     bold: bool = false,
+    /// Struck through.
+    strike: bool = false,
     /// Null: on for a text with a line break.
     wrap: ?bool = null,
     /// Steps of indentation, at most 250.
@@ -63,8 +65,25 @@ const Xf = struct {
     quote: bool = false,
 };
 
+// A font's number is the sum of what it has: all eight are always written.
 const font_bold = 1;
 const font_link = 2;
+const font_strike = 4;
+const font_count = 8;
+
+const fonts = blk: {
+    var list: []const u8 = std.fmt.comptimePrint("<fonts count=\"{d}\">", .{font_count});
+    for (0..font_count) |i| {
+        list = list ++ "<font>" ++
+            (if (i & font_bold != 0) "<b/>" else "") ++
+            (if (i & font_strike != 0) "<strike/>" else "") ++
+            (if (i & font_link != 0) "<u/>" else "") ++
+            "<sz val=\"11\"/>" ++
+            (if (i & font_link != 0) "<color rgb=\"FF0563C1\"/>" else "") ++
+            "<name val=\"Calibri\"/><family val=\"2\"/></font>";
+    }
+    break :blk list ++ "</fonts>";
+};
 
 const unresolved = std.math.maxInt(u16);
 
@@ -130,7 +149,7 @@ pub const Styles = struct {
         const a: Asked = .{
             .xf = .{
                 .format = try s.formatId(gpa, style.format),
-                .font = if (style.bold) font_bold else 0,
+                .font = @as(u8, if (style.bold) font_bold else 0) | @as(u8, if (style.strike) font_strike else 0),
                 .indent = style.indent,
             },
             .wrap = style.wrap,
@@ -178,10 +197,7 @@ pub const Styles = struct {
             }
             try w.writeAll("</numFmts>");
         }
-        const tail = "<sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>";
-        const link = "<u/><sz val=\"11\"/><color rgb=\"FF0563C1\"/><name val=\"Calibri\"/><family val=\"2\"/></font>";
-        try w.writeAll("<fonts count=\"4\"><font>" ++ tail ++ "<font><b/>" ++ tail ++
-            "<font>" ++ link ++ "<font><b/>" ++ link ++ "</fonts>" ++
+        try w.writeAll(fonts ++
             "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>" ++
             "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>" ++
             "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
@@ -237,4 +253,34 @@ test "content adds to a style only where the style leaves it open" {
     try std.testing.expectError(error.BadStyle, s.resolve(gpa, @fromBackingInt(99), .{}));
     try std.testing.expectError(error.BadStyle, s.add(gpa, .{ .format = .{ .code = "a\nb" } }));
     try std.testing.expectError(error.BadStyle, s.add(gpa, .{ .format = .{ .builtin = 164 } }));
+}
+
+test "a font's number names what it has, struck through included" {
+    const gpa = std.testing.allocator;
+    var s = try Styles.init(gpa);
+    defer s.deinit(gpa);
+    const struck = try s.add(gpa, .{ .strike = true });
+    try std.testing.expect(struck != try s.add(gpa, .{}));
+    const all = try s.add(gpa, .{ .strike = true, .bold = true });
+    // resolved first: it may move the list
+    const one = try s.resolve(gpa, struck, .{});
+    const three = try s.resolve(gpa, all, .{ .link = true });
+    try std.testing.expectEqual(font_strike, s.xfs.keys()[one].font);
+    try std.testing.expectEqual(font_bold + font_strike + font_link, s.xfs.keys()[three].font);
+
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try s.write(&out.writer);
+    const xml = out.written();
+    const from = std.mem.find(u8, xml, "<fonts count=\"8\">").?;
+    const to = std.mem.find(u8, xml, "</fonts>").?;
+    var it = std.mem.splitSequence(u8, xml[from..to], "<font>");
+    _ = it.next();
+    var i: usize = 0;
+    while (it.next()) |font| : (i += 1) {
+        try std.testing.expectEqual(i & font_bold != 0, std.mem.find(u8, font, "<b/>") != null);
+        try std.testing.expectEqual(i & font_strike != 0, std.mem.find(u8, font, "<strike/>") != null);
+        try std.testing.expectEqual(i & font_link != 0, std.mem.find(u8, font, "<u/>") != null);
+    }
+    try std.testing.expectEqual(@as(usize, font_count), i);
 }

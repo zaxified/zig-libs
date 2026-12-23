@@ -1,7 +1,7 @@
 # xlsx
 
 **XLSX workbooks written row by row.** Typed cells (text, exact decimal numbers, booleans, dates and times, links),
-shared styles and number formats, column widths, frozen panes, autofilter, outline levels, indent, formulas with their
+shared styles (bold, struck through) and number formats, column widths, frozen panes, autofilter, outline levels, indent, formulas with their
 computed value, several sheets.
 
 - **Model after:** [XlsxWriter](https://github.com/jmcnamara/XlsxWriter) (its constant-memory mode), excelize's stream
