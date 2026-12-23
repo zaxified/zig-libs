@@ -35,6 +35,7 @@ pub const ids = @import("ids.zig");
 pub const uri = @import("uri.zig");
 
 pub const parse = canonical.parse;
+pub const default_max_members = canonical.default_max_members;
 pub const sign = signing.sign;
 pub const verify = signing.verify;
 

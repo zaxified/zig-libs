@@ -28,8 +28,18 @@ pub const DuplicateKeys = enum {
     last,
 };
 
+/// `ParseOptions.max_members` when not set.
+pub const default_max_members: usize = 10_000;
+
 pub const ParseOptions = struct {
     max_depth: usize = default_max_depth,
+    /// Most members of any one object, checked before the parse together with a
+    /// budget on the sum of members² over the text
+    /// (`jsontext.default_max_probe_work`): `std.json`'s object map has a fixed
+    /// hash seed, so keys chosen to collide cost the square of the count. The
+    /// default is above what Matrix answers need (power levels, `/keys/query`
+    /// and `/sync` maps pass 1000).
+    max_members: usize = default_max_members,
     duplicate_keys: DuplicateKeys = .reject,
 };
 
@@ -56,6 +66,7 @@ pub const ParseError = Allocator.Error || error{ InvalidJson, DuplicateKey, TooD
 /// The result points only into `arena`, not into `text`; free it with the arena.
 pub fn parse(arena: Allocator, text: []const u8, options: ParseOptions) ParseError!Value {
     if (!jsontext.depthWithin(text, options.max_depth)) return error.TooDeep;
+    jsontext.checkLimits(text, .{ .max_members = options.max_members }) catch return error.InvalidJson;
     var value = std.json.parseFromSliceLeaky(Value, arena, text, .{
         .parse_numbers = false,
         .allocate = .alloc_always,
@@ -494,4 +505,24 @@ test "an allocation failure anywhere is OutOfMemory and leaks nothing" {
         }
     }.run;
     try testing.checkAllAllocationFailures(testing.allocator, run, .{});
+}
+
+test "parse: an object over max_members is refused before the parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try parse(a, try wideObject(a, "", default_max_members), .{});
+    const over = try wideObject(a, "", default_max_members + 1);
+    try std.testing.expectError(error.InvalidJson, parse(a, over, .{}));
+    _ = try parse(a, over, .{ .max_members = default_max_members + 1 });
+    try std.testing.expectError(error.InvalidJson, parse(a, "{\"a\":1,\"b\":2}", .{ .max_members = 1 }));
+}
+
+/// `{<prefix>"x0":0,...}` with `n` members after `prefix`.
+fn wideObject(a: std.mem.Allocator, prefix: []const u8, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{{{s}", .{prefix});
+    for (0..n) |i| try out.print(a, "{s}\"x{d}\":0", .{ if (i == 0 and prefix.len == 0) "" else ",", i });
+    try out.append(a, '}');
+    return out.items;
 }

@@ -77,6 +77,8 @@ Signatures: ruma verifies with dalek's `verify`, this module with the stricter `
 - Media IDs: `A-Z a-z 0-9 - _` only, so one placed in a request path cannot leave its segment.
 - Base64 with non-zero spare bits is refused, as vodozemac refuses it; padding is optional, so compare decoded bytes. The published test key's text has such bits.
 
+**Object members (2026-12-23).** `parse` runs `jsontext.checkLimits` before the parse: `ParseOptions.max_members` (default 10 000, above what power levels, `/keys/query` and `/sync` maps need) per object and a sum of members² of at most 4e8 (about 1.4 s of a full hash collision, whatever the size). `std.json`'s object map has a fixed hash seed.
+
 ## Anchoring
 
 - **External anchor:** the specification's canonical JSON examples and JSON signing vectors (`canonical.zig`, `signing.zig`); ruma's verdict on 619 cases (`src/ruma_test.zig`) and on 890 link cases (`src/uri_test.zig`), produced by `tools/ruma/`; the specification's link examples (`uri.zig`).

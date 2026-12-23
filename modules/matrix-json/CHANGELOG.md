@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, BEHAVIOURAL:** `parse` refuses, as `InvalidJson`, a text with an object of more than `ParseOptions.max_members` (new, default 10 000) members or whose sum of members² exceeds `jsontext.default_max_probe_work`. `std.json`'s maps have a fixed hash seed: keys chosen to collide made a parse cost the square of their number (220 KB: 1.2 s). Affects `matrix-client`, `matrix-crypto`, `matrix-backup` and `matrix-sas`, which parse through it.
 - **2026-12-13** — **Fix, memory safety (no release tag had the defect):** `signing.decodeBase64` wrote past
   its output when the text had the padded length but no padding: 44 characters
   for a 32-byte value decode to 33 bytes, 88 for 64 to 66. `signatureBy` and
