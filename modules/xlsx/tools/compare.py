@@ -32,14 +32,37 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 TMP = os.path.join(ROOT, ".zig-cache", "xlsx-compare")
 CALAMINE = os.path.join(HERE, "calamine")
 
-# Where the two are meant to differ (SPEC.md, "What differs from calamine").
+# Where the two are meant to differ (SPEC.md, "What differs from calamine"), and in how many places.
 KNOWN = {
-    "bool_cell_values.xlsx": "a boolean that is none: calamine refuses the sheet, here the cell is marked",
-    "invalid_relationship_errors.xlsx": "both refuse it, with another message",
-    "password_protected.xlsx": "both refuse it, with another message",
-    "oversized_sparse_range.xlsx": "calamine's range is a dense table and too large; the rows are read here",
-    "zip_local_header_mismatch.xlsx": "the central directory alone says what is where",
-    "new_error_values.xlsx": "#GETTING_DATA is called #DATA! by calamine",
+    "bool_cell_values.xlsx": (2, "a boolean that is none: calamine refuses the sheet, here the cell is marked"),
+    "invalid_relationship_errors.xlsx": (1, "both refuse it, with another message"),
+    "password_protected.xlsx": (1, "both refuse it, with another message"),
+    "oversized_sparse_range.xlsx": (2, "calamine's range is a dense table and too large; the rows are read here"),
+    "zip_local_header_mismatch.xlsx": (2, "the central directory alone says what is where"),
+    "new_error_values.xlsx": (1, "#GETTING_DATA is called #DATA! by calamine"),
+}
+# The cells that are not what they say they are: sheet and place. No others may be marked.
+MISFITS = {
+    # Booleans that are neither.
+    "bool_cell_values.xlsx": {(0, c) for c in "G1 H1 I1 J1 M1 N1".split()},
+    # Half a day, but no day, under formats of a day alone.
+    "date_east_asian.xlsx": {(0, "B%d" % r) for r in (1, 2, 3, 4, 5, 10, 11, 12, 15, 18, 19, 21, 25)},
+    "date_east_asian_explicit.xlsx": {(0, "B3")},
+}
+# How many values openpyxl gives otherwise (SPEC.md, after the list for calamine).
+OPENPYXL = {
+    "date_east_asian.xlsx": 4,  # a time for no day; a duration without its fraction of a millisecond
+    "date_east_asian_explicit.xlsx": 1,
+    "encoded_entities.xlsx": 1,  # white space at the ends of texts, here and in the last two
+    "whitespace_trim.xlsx": 6,
+    "worksheet_range_does_not_overflow.xlsx": 1,
+    "has_x000D_.xlsx": 1,  # _xHHHH_ left as it is
+    "has_x000D_inline.xlsx": 1,
+    "has_x000D_str.xlsx": 1,
+    "string_bom.xlsx": 1,
+    "openpyxl.xlsx": 2,
+    "macro_sheets.xlsm": 3,  # False for formulas without a value
+    "strict_iso_paths.xlsx": 1,  # no sheets
 }
 FIXTURES = """
     strict_iso_paths issues date_1904 date_iso date_east_asian_explicit hyperlinks_escaped merged_range rph
@@ -180,21 +203,47 @@ def formulas(ours, theirs):
     return wrong
 
 
+def number(bits):
+    return struct.unpack(">d", bytes.fromhex(bits))[0]
+
+
+def same_day(ours, full):
+    """A day, a time or both here, both there."""
+    if "T" in ours:
+        return ours == full
+    if ":" in ours:
+        return full.endswith("T" + ours) or (ours == "24:00:00.000" and full.endswith("T00:00:00.000"))
+    return full.startswith(ours + "T")
+
+
 def same_cell(a, b):
+    misfit = a[-1] == "misfit"
+    if misfit:
+        a = a[:-1]
     if a[:5] != b[:5]:
         return False
-    if a[3] != "d" or len(a) == 5:  # no day at all: the number is what it is
-        return True
-    full = b[5]
-    if "T" in a[5]:
-        return a[5] == full
-    if ":" in a[5]:
-        return full.endswith("T" + a[5]) or (a[5] == "24:00:00.000" and full.endswith("T00:00:00.000"))
-    return full.startswith(a[5] + "T")
+    if misfit:  # MISFITS has it: the number or the text is what it is
+        return len(a) == 5
+    if a[3] == "d":
+        return len(a) == 6 and same_day(a[5], b[5])
+    if a[3] == "i":  # calamine gives the text
+        iso = a[4][:-1] if a[4].endswith("Z") else a[4]
+        if ":" not in iso:
+            return len(a) == 6 and a[5] == iso
+        if "-" not in iso:
+            return len(a) == 6 and a[5] == datetime.time.fromisoformat(iso).isoformat("milliseconds")
+        return len(a) == 6 and same_day(a[5], D.fromisoformat(iso).isoformat(timespec="milliseconds"))
+    if a[3] == "D" and 0 <= number(a[4]) < 1:
+        ms = round(number(a[4]) * 86_400_000)
+        return len(a) == 6 and a[5] == "%02d:%02d:%02d.%03d" % (ms // 3_600_000, ms // 60_000 % 60, ms // 1000 % 60, ms % 1000)
+    return len(a) == 5
 
 
-def against_calamine(ours, theirs):
+def against_calamine(ours, theirs, misfits):
     wrong = []
+    marked = {(int(l[1]), l[2]) for l in ours if l[0] == "cell" and l[-1] == "misfit"}
+    if marked != misfits:
+        wrong.append("marked as misfits, but not listed: %r; listed, but not marked: %r" % (sorted(marked - misfits), sorted(misfits - marked)))
     for kind in ("fail", "sheet", "merged", "link"):
         a = [l for l in ours if l[0] == kind]
         b = [l for l in theirs if l[0] == kind]
@@ -242,14 +291,13 @@ def against_openpyxl(path, ours):
             if isinstance(v, bool):
                 ok = kind == "b" and value == str(v).lower()
             elif isinstance(v, (int, float)):
-                ok = kind in "nd" and struct.unpack(">d", bytes.fromhex(value))[0] == v
+                ok = kind in "nd" and number(value) == v
             elif isinstance(v, datetime.timedelta):
                 # To the microsecond: it keeps no number.
-                ok = kind == "D" and abs(struct.unpack(">d", bytes.fromhex(value))[0] - v.total_seconds() / 86400) < 1e-10
+                ok = kind == "D" and abs(number(value) - v.total_seconds() / 86400) < 1e-10
             elif isinstance(v, (D, datetime.time, datetime.date)):
                 text = v.isoformat(timespec="milliseconds") if not isinstance(v, datetime.date) or isinstance(v, D) else v.isoformat()
-                ok = kind == "i" or (kind == "d" and len(got) == 3 and (text == got[2] or (isinstance(v, D) and (
-                    text.startswith(got[2] + "T") or text.endswith("T" + got[2])))))
+                ok = kind in "id" and len(got) == 3 and (text == got[2] or (isinstance(v, D) and same_day(got[2], text)))
             else:
                 ok = kind in "se" and value == escape(v)
             if not ok:
@@ -281,24 +329,25 @@ def main():
         if r.returncode not in (0, 1):
             sys.exit("%s: xlsx-dump gave %d: %s" % (name, r.returncode, r.stderr.decode(errors="replace")))
         ours, theirs = lines(r.stdout), run([side, "dump", book], timeout=60)
-        wrong, n = against_calamine(ours, lines(theirs))
+        wrong, n = against_calamine(ours, lines(theirs), MISFITS.get(name, set()))
         total += 1
         cells += n
-        if wrong and name in KNOWN:
-            print("known  %s: %s" % (name, KNOWN[name]))
+        expected, why = KNOWN.get(name, (0, ""))
+        if len(wrong) != expected:
+            failed += 1
+            print("DIFFER %s in %d places, not in %d" % (name, len(wrong), expected))
         elif wrong:
-            failed += 1
-            print("DIFFER %s" % name)
-            for w in wrong[:8]:
-                print("       " + w[:300])
-        elif name in KNOWN:
-            failed += 1
-            print("AGREE  %s, though listed as known" % name)
+            print("known  %s: %s" % (name, why))
+        for w in wrong[:8]:
+            print("       " + w[:300])
         count, wrong = against_openpyxl(book, ours)
         if count is None:
             print("       %s: %s" % (name, wrong))
         else:
             seen += count
+            if len(wrong) != OPENPYXL.get(name, 0):
+                failed += 1
+                print("DIFFER %s from openpyxl in %d places, not in %d" % (name, len(wrong), OPENPYXL.get(name, 0)))
             for w in wrong[:4]:
                 print("openpyxl %s: %s" % (name, w[:300]))
         stem = os.path.splitext(name)[0]
@@ -308,7 +357,7 @@ def main():
             shutil.copyfile(book, os.path.join(to, name))
             with open(os.path.join(to, stem + ".tsv"), "wb") as f:
                 f.write(theirs)
-    print("%d books, %d cells, %d of them seen by openpyxl; %d differ from calamine" % (total, cells, seen, failed))
+    print("%d books, %d cells, %d of them seen by openpyxl; %d differ in a way that is not known" % (total, cells, seen, failed))
     sys.exit(1 if failed else 0)
 
 

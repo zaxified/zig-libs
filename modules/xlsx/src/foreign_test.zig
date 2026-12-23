@@ -9,6 +9,7 @@ const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const xlsx = @import("root.zig");
+const parseRef = @import("cell.zig").parseRef;
 
 const Book = struct { name: []const u8, file: []const u8, want: []const u8 };
 
@@ -73,6 +74,10 @@ fn rangeName(arena: Allocator, r: xlsx.Range) ![]const u8 {
     return arena.print("{s}:{s}", .{ xlsx.cellName(&a, r.first_row, r.first_col), xlsx.cellName(&b, r.last_row, r.last_col) });
 }
 
+/// The cells that name no day, though they say so: the only ones to be marked.
+/// calamine makes up a day for them.
+const misfits = [_][]const u8{"date_east_asian_explicit 0 B3"};
+
 /// calamine gives every day as a date with a time.
 fn expectDay(c: xlsx.ReadCell, full: []const u8) !void {
     var buf: [32]u8 = undefined;
@@ -80,23 +85,36 @@ fn expectDay(c: xlsx.ReadCell, full: []const u8) !void {
         .date => |d| .{ d, null },
         .time => |t| .{ null, t },
         .datetime => |d| .{ d.date, d.time },
-        // No day at all; calamine makes one up.
-        .float => return testing.expect(c.misfit),
         else => return error.TestUnexpectedResult,
     };
     const day, const clock = std.mem.cutScalar(u8, full, 'T').?;
     if (date) |d| try testing.expectEqualStrings(day, try std.mem.print(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(d.year)), d.month, d.day }));
-    if (time) |t| try testing.expectEqualStrings(clock, try std.mem.print(&buf, "{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ t.hour, t.minute, t.second, t.microsecond / 1000 }));
+    if (time) |t| {
+        const got = try std.mem.print(&buf, "{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{ t.hour, t.minute, t.second, t.microsecond / 1000 });
+        // The text in ISO 8601 has no thousandths.
+        try testing.expectEqualStrings(clock, got[0..@min(got.len, clock.len)]);
+    }
 }
 
 fn expectCell(arena: Allocator, c: xlsx.ReadCell, kind: []const u8, value: []const u8, full: []const u8) !void {
+    if (c.misfit) {
+        if (kind[0] != 'd') return error.UnexpectedMisfit;
+        try testing.expectEqual(c.number.?, c.value.float);
+        return testing.expectEqual(try std.fmt.parseInt(u64, value, 16), @as(u64, @bitCast(c.number.?)));
+    }
     switch (kind[0]) {
         's' => try testing.expectEqualStrings(value, try escaped(arena, c.value.text)),
         'b' => try testing.expectEqualStrings(value, if (c.value.boolean) "true" else "false"),
         'e' => try testing.expectEqualStrings(value, c.value.err),
         'i' => {
             try testing.expectEqualStrings(value, c.raw);
-            try testing.expect(c.value == .date or c.value == .time or c.value == .datetime);
+            const iso = std.mem.cutSuffix(u8, value, "Z") orelse value;
+            const has_day = std.mem.containsAtLeastScalar(u8, iso, '-', 1);
+            const has_time = std.mem.containsAtLeastScalar(u8, iso, ':', 1);
+            if (!has_day) try testing.expect(c.value == .time);
+            if (!has_time) try testing.expect(c.value == .date);
+            if (has_day and has_time) return expectDay(c, iso);
+            try expectDay(c, try arena.print("{s}T{s}", .{ if (has_day) iso else "", if (has_time) iso else "" }));
         },
         'n', 'd', 'D' => {
             try testing.expectEqual(try std.fmt.parseInt(u64, value, 16), @as(u64, @bitCast(c.number.?)));
@@ -110,10 +128,11 @@ fn expectCell(arena: Allocator, c: xlsx.ReadCell, kind: []const u8, value: []con
     }
 }
 
-const Formula = struct { at: []const u8, text: []const u8, shared: bool };
+const Formula = struct { at: []const u8, text: []const u8, shared: bool, array: ?xlsx.Range };
 
 test "books of other programs, as calamine reads them" {
     var cells: usize = 0;
+    var marked: usize = 0;
     for (books) |b| {
         errdefer std.debug.print("{s}\n", .{b.name});
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -142,10 +161,15 @@ test "books of other programs, as calamine reads them" {
                 var buf: [xlsx.cell_name_len]u8 = undefined;
                 const at = xlsx.cellName(&buf, row.index, c.col);
                 errdefer std.debug.print("sheet {d} cell {s}\n", .{ i, at });
-                if (c.formula) |f| try formulas.append(arena, .{ .at = try arena.dupe(u8, at), .text = try escaped(arena, f.text), .shared = f.shared != null });
+                if (c.formula) |f| try formulas.append(arena, .{ .at = try arena.dupe(u8, at), .text = try escaped(arena, f.text), .shared = f.shared != null, .array = if (f.shared == null) f.range else null });
                 if (c.value == .empty) continue;
                 const line = (try want.next()).?;
                 try testing.expectEqualStrings(line[0], at);
+                if (c.misfit) {
+                    if (marked == misfits.len) return error.UnexpectedMisfit;
+                    try testing.expectEqualStrings(misfits[marked], try arena.print("{s} {d} {s}", .{ b.name, i, at }));
+                    marked += 1;
+                }
                 try expectCell(arena, c, line[1], line[2], line[3]);
                 cells += 1;
             };
@@ -160,6 +184,20 @@ test "books of other programs, as calamine reads them" {
                     if (std.mem.eql(u8, line[0], f.at)) break line;
                 } else return error.NoSuchFormula;
                 if (f.text.len != 0 or !f.shared) try testing.expectEqualStrings(line[1], f.text);
+            }
+
+            // And none that is not here.
+            want = of(b.want, "formula", i);
+            lines: while (try want.next()) |line| {
+                errdefer std.debug.print("formula only in calamine: {s} {s}\n", .{ line[0], line[1] });
+                const at = parseRef(line[0]).?;
+                for (formulas.items) |f| {
+                    if (std.mem.eql(u8, f.at, line[0])) continue :lines;
+                    const r = f.array orelse continue;
+                    if (at.row.? >= r.first_row and at.row.? <= r.last_row and at.col.? >= r.first_col and at.col.? <= r.last_col and
+                        std.mem.eql(u8, f.text, line[1])) continue :lines;
+                }
+                return error.FormulaLost;
             }
 
             want = of(b.want, "merged", i);
@@ -177,5 +215,6 @@ test "books of other programs, as calamine reads them" {
         var beyond: Lines = .{ .it = std.mem.splitScalar(u8, b.want, '\n'), .kind = "sheet", .sheet = book.sheets.len };
         try testing.expectEqual(@as(?[4][]const u8, null), try beyond.next());
     }
+    try testing.expectEqual(misfits.len, marked);
     try testing.expect(cells > 1000);
 }

@@ -50,6 +50,7 @@ fn printError(w: *Writer, sheet: ?usize, e: anyerror, diag: *const xlsx.Diagnost
     if (sheet) |i| try w.print("\t{d}", .{i});
     try w.print("\t{t}\t{s}\toffset {d}", .{ e, diag.part(), diag.offset });
     if (diag.row) |r| try w.print(" row {d}", .{r + 1});
+    if (diag.column) |c| try w.print(" column {d}", .{c + 1});
     if (diag.limit) |l| try w.print(" {t}", .{l});
     if (diag.xml) |x| try w.print(" {t}", .{x});
     try w.writeByte('\n');
@@ -86,7 +87,7 @@ fn rows(w: *Writer, s: *xlsx.SheetReader, i: usize, bits: bool) !void {
             if (c.value != .empty) {
                 try w.print("cell\t{d}\t{s}\t", .{ i, at });
                 try cell(w, c, bits);
-                if (c.misfit and !bits) try w.writeAll("\tmisfit");
+                if (c.misfit) try w.writeAll("\tmisfit");
                 try w.writeByte('\n');
             }
             if (c.formula) |f| {
@@ -135,13 +136,14 @@ fn cell(w: *Writer, c: xlsx.ReadCell, bits: bool) !void {
             else => 'd',
         },
     };
-    const n = c.number orelse {
+    if (c.number) |n| {
+        try w.print("{c}\t", .{kind});
+        if (bits) try w.print("{x:0>16}", .{@as(u64, @bitCast(n))}) else try w.print("{d}", .{n});
+    } else {
         // A day in ISO 8601.
         try w.writeAll("i\t");
-        return writeText(w, std.mem.trim(u8, c.raw, " \t\r\n"));
-    };
-    try w.print("{c}\t", .{kind});
-    if (bits) try w.print("{x:0>16}", .{@as(u64, @bitCast(n))}) else try w.print("{d}", .{n});
+        try writeText(w, std.mem.trim(u8, c.raw, " \t\r\n"));
+    }
     switch (c.value) {
         .date => |d| {
             try w.writeByte('\t');
