@@ -435,3 +435,20 @@ test "RFC 9001 A.3 twice in one datagram: header protection comes off in place, 
     }
     try testing.expectEqual(@as(usize, 2), count);
 }
+
+test "what makes a packet unusable is named before what else is missing, and refuses a Retry too" {
+    var retry: [7 + 17]u8 = @splat(0);
+    retry[0] = 0xb0; // fixed bit clear
+    retry[4] = 1;
+    try testing.expectError(error.FixedBitClear, packet.parse(&retry, opts));
+    try testing.expect((try packet.parse(&retry, .{ .short_dcid_len = 0, .grease_bit = true })) == .retry);
+
+    // An Initial with a clear fixed bit, cut inside the token length, the token, the Length, and
+    // inside what the Length announces.
+    var initial = [_]u8{ 0x80, 0, 0, 0, 1, 0, 0, 2, 't', 'k', 30 } ++ @as([30]u8, @splat(0));
+    for ([_]usize{ 7, 9, 10, 20 }) |n|
+        try testing.expectError(error.FixedBitClear, packet.parse(initial[0..n], opts));
+    initial[0] = 0xc0;
+    for ([_]usize{ 7, 9, 10, 20 }) |n|
+        try testing.expectError(error.Truncated, packet.parse(initial[0..n], opts));
+}
