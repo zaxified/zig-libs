@@ -210,6 +210,9 @@ pub const Options = struct {
     context: ?*anyopaque = null,
     /// Auto `server` response header; null = omit.
     server_name: ?[]const u8 = null,
+    /// See `Server.Options.alt_svc`. A value that could not be sent is
+    /// dropped when the connection starts.
+    alt_svc: ?[]const u8 = null,
     /// See `Server.Options.error_headers` (names sent lowercased).
     error_headers: []const http.Header = &.{},
     /// Wall-clock source for the auto `date` header; null = omit.
@@ -692,6 +695,9 @@ fn checkedOptions(opts: Options) Options {
     var out = opts;
     if (opts.server_name) |name| {
         if (!h1.isValidFieldValue(name)) out.server_name = null;
+    }
+    if (opts.alt_svc) |v| {
+        if (v.len == 0 or !h1.isValidFieldValue(v)) out.alt_svc = null;
     }
     return out;
 }
@@ -2384,6 +2390,7 @@ const Session = struct {
             .head_request = method == .head,
             .date = date,
             .server_name = s.opts.server_name,
+            .alt_svc = s.opts.alt_svc,
             .compression = if (compression_on) s.opts.compression else null,
             .gzip_scratch = gzip_scratch,
             .accept_gzip = accept_gzip,
@@ -2494,7 +2501,7 @@ const Session = struct {
         // a server with a clock, and these are the answers no handler ever
         // saw to add one.
         var date_buf: [Server.http_date_len]u8 = undefined;
-        var fields: [5 + Server.max_error_headers]hpack.Field = undefined;
+        var fields: [6 + Server.max_error_headers]hpack.Field = undefined;
         var lower_names: [Server.max_error_headers][64]u8 = undefined;
         var n: usize = 0;
         fields[n] = .{ .name = ":status", .value = status_str };
@@ -2507,6 +2514,15 @@ const Session = struct {
             fields[n] = .{ .name = "server", .value = sn };
             n += 1;
         }
+        if (s.opts.alt_svc) |v| if (status != 421) {
+            var named = false;
+            var eh = Server.usableErrorHeaders(s.opts.error_headers);
+            while (eh.next()) |h| named = named or std.ascii.eqlIgnoreCase(h.name, "alt-svc");
+            if (!named) {
+                fields[n] = .{ .name = "alt-svc", .value = v };
+                n += 1;
+            }
+        };
         fields[n] = .{ .name = "content-type", .value = "text/plain" };
         n += 1;
         fields[n] = .{ .name = "content-length", .value = len_str };
@@ -3898,6 +3914,34 @@ test "h2c serve: error_headers ride the server's own 500, lowercased" {
     try testing.expectEqualStrings("nosniff", fail.header("x-content-type-options").?);
     try testing.expect(fail.header("server") == null);
     try testing.expect(peer.resp(sid_ok).header("x-content-type-options") == null);
+}
+
+test "h2c serve: alt_svc rides a handled response and the server's own 500; an entry of error_headers wins there" {
+    const gpa = testing.allocator;
+    const value = "h3=\":443\"";
+    const Case = struct { alt_svc: ?[]const u8, extra: []const http.Header = &.{}, handled: ?[]const u8, own: ?[]const u8 };
+    for ([_]Case{
+        .{ .alt_svc = value, .handled = value, .own = value },
+        .{ .alt_svc = value, .extra = &.{.{ .name = "Alt-Svc", .value = "clear" }}, .handled = value, .own = "clear" },
+        .{ .alt_svc = null, .handled = null, .own = null },
+        .{ .alt_svc = "", .handled = null, .own = null },
+        .{ .alt_svc = "a\r\nx: y", .handled = null, .own = null },
+    }) |case| {
+        var peer: TestPeer = .init(gpa, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid_fail = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/fail"), true);
+        const sid_ok = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/hello"), true);
+        var out_buf: [8192]u8 = undefined;
+        try runOffline(&peer, .{ .handler = testHandler, .alt_svc = case.alt_svc, .error_headers = case.extra }, &out_buf);
+        try testing.expectEqual(@as(u16, 500), peer.resp(sid_fail).status);
+        for ([_]u31{ sid_fail, sid_ok }, [_]?[]const u8{ case.own, case.handled }) |sid, want| {
+            if (want) |w| try testing.expectEqualStrings(w, peer.resp(sid).header("alt-svc").?) else try testing.expectEqual(null, peer.resp(sid).header("alt-svc"));
+            var n: usize = 0;
+            for (peer.resp(sid).headers.?.fields) |f| n += @intFromBool(std.mem.eql(u8, f.name, "alt-svc"));
+            try testing.expectEqual(@as(usize, @intFromBool(want != null)), n);
+        }
+    }
 }
 
 test "h2c serve: handler error → 500; 404 and HEAD framing (offline)" {

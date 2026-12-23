@@ -817,6 +817,15 @@ pub const Options = struct {
     /// to turn it off — this field, and `server_name` becoming optional
     /// above, close that gap.
     emit_date: bool = true,
+    /// `Alt-Svc` (RFC 7838) on every final response over HTTP/1.1 and HTTP/2,
+    /// the server's own error answers included, e.g.
+    /// `h3=":443"; ma=86400`. A handler that sets `Alt-Svc` itself wins (so
+    /// does an `error_headers` entry, on the answers no handler makes). Never
+    /// on 1xx, nor on 421: a client must ignore it there (RFC 7838 section 6).
+    /// `bind` refuses an empty value, or one that cannot be a field value
+    /// (CR, LF, NUL, another control octet), with `error.InvalidOptions`.
+    /// The value's syntax is not checked. Null (default) = not sent.
+    alt_svc: ?[]const u8 = null,
     kernel_backlog: u31 = 128,
     /// SO_REUSEADDR, as Go sets on every listener: a restart can bind while
     /// the previous run's closed connections sit in TIME_WAIT (otherwise
@@ -1141,6 +1150,7 @@ pub fn bind(s: *Server) BindError!void {
     if (s.options.read_buffer_size == 0 or slabSize(&s.options) == null) return error.InvalidOptions;
     if (!tls_enabled and s.options.tls != null) return error.InvalidOptions;
     if (tls_enabled) if (s.options.tls) |t| if (t.config.early_data != null) return error.InvalidOptions;
+    if (s.options.alt_svc) |v| if (v.len == 0 or !h1.isValidFieldValue(v)) return error.InvalidOptions;
     s.last_bind_error = null;
     const n = @max(1, s.options.accept_threads);
     // The multicore engine needs SO_REUSEPORT on every listener; the kernel
@@ -1877,6 +1887,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .handler = o.handler,
                 .context = o.context,
                 .server_name = o.server_name,
+                .alt_svc = o.alt_svc,
                 .error_headers = o.error_headers,
                 .now = if (o.emit_date) .{ .ctx = @ptrCast(&s.io), .epochSeconds = ioEpochSeconds } else null,
                 .peer = peer,
@@ -1917,6 +1928,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         .handler = o.handler,
         .context = o.context,
         .server_name = o.server_name,
+        .alt_svc = o.alt_svc,
         .error_headers = o.error_headers,
         .now = if (o.emit_date) .{ .ctx = @ptrCast(&s.io), .epochSeconds = ioEpochSeconds } else null,
         .peer = peer,
@@ -2516,6 +2528,9 @@ pub const StreamOptions = struct {
     context: ?*anyopaque = null,
     /// Auto `Server` response header; null = omit.
     server_name: ?[]const u8 = "zig-libs-http/0.1",
+    /// See `Options.alt_svc`. There is no `bind` here: a value it would
+    /// refuse is not sent.
+    alt_svc: ?[]const u8 = null,
     /// See `Options.error_headers`.
     error_headers: []const http.Header = &.{},
     /// Wall-clock source for the auto `Date` header; null = omit Date.
@@ -3067,6 +3082,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .http1_0 = head.http1_0,
         .date = date,
         .server_name = opts.server_name,
+        .alt_svc = usableAltSvc(opts.alt_svc),
         .close_connection = !keep_alive,
         .serving = &opts,
         .compression = if (compression_on) opts.compression else null,
@@ -3251,10 +3267,24 @@ fn writeErrorResponse(opts: StreamOptions, out: *Writer, date: ?[]const u8, stat
     try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
     if (date) |d| try out.print("Date: {s}\r\n", .{d});
     if (opts.server_name) |sn| try out.print("Server: {s}\r\n", .{sn});
+    if (usableAltSvc(opts.alt_svc)) |v| if (status != 421 and !hasErrorHeader(opts.error_headers, "alt-svc"))
+        try out.print("Alt-Svc: {s}\r\n", .{v});
     var it = usableErrorHeaders(opts.error_headers);
     while (it.next()) |h| try out.print("{s}: {s}\r\n", .{ h.name, h.value });
     try out.print("Content-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{reason.len + 1});
     try out.print("{s}\n", .{reason});
+}
+
+fn usableAltSvc(value: ?[]const u8) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v.len != 0 and h1.isValidFieldValue(v)) v else null;
+}
+
+/// Whether a usable `error_headers` entry already carries `name`.
+fn hasErrorHeader(hs: []const http.Header, name: []const u8) bool {
+    var it = usableErrorHeaders(hs);
+    while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return true;
+    return false;
 }
 
 /// Method-token lookup against the shared vocabulary (case-sensitive, as
@@ -3989,6 +4019,7 @@ pub const ResponseWriter = struct {
     chunk_buf: []u8,
     date: ?[]const u8,
     server_name: ?[]const u8,
+    alt_svc: ?[]const u8 = null,
     head_request: bool,
     http1_0: bool,
     close_connection: bool,
@@ -4164,6 +4195,10 @@ pub const ResponseWriter = struct {
         date: ?[]const u8 = null,
         /// Auto Server header; null = omit.
         server_name: ?[]const u8 = null,
+        /// `Alt-Svc` for a final response that carries none and is not 421;
+        /// null = omit. Must be a valid field value (not checked here) and
+        /// outlive the writer.
+        alt_svc: ?[]const u8 = null,
         /// Emit `Connection: close` (the connection won't be reused).
         close_connection: bool = false,
         /// The h1 serving loop's options, asked when the head is written
@@ -4222,6 +4257,7 @@ pub const ResponseWriter = struct {
             .chunk_buf = chunk_buf,
             .date = opts.date,
             .server_name = opts.server_name,
+            .alt_svc = opts.alt_svc,
             .head_request = opts.head_request,
             .http1_0 = opts.http1_0,
             .close_connection = opts.close_connection,
@@ -5376,6 +5412,11 @@ pub const ResponseWriter = struct {
         }
         if (!saw_date) if (rw.date) |d| try out.print("Date: {s}\r\n", .{d});
         if (!saw_server) if (rw.server_name) |sn| try out.print("Server: {s}\r\n", .{sn});
+        if (rw.altSvcToAdd()) |v| {
+            try out.writeAll("Alt-Svc: ");
+            try out.writeAll(v);
+            try out.writeAll("\r\n");
+        }
         // Cache safety: while compression is enabled, every response
         // could differ by Accept-Encoding — tell caches so, whether or
         // not this particular response is compressed (Go gzip-handler
@@ -5404,6 +5445,16 @@ pub const ResponseWriter = struct {
         try out.writeAll("\r\n");
         rw.sent_head = true;
         rw.fireHeadHook();
+    }
+
+    /// The `Alt-Svc` this head still lacks (see `Options.alt_svc`).
+    fn altSvcToAdd(rw: *const ResponseWriter) ?[]const u8 {
+        const v = rw.alt_svc orelse return null;
+        if (rw.status < 200 or rw.status == 421) return null;
+        for (rw.headers[0..rw.headers_len]) |hd| {
+            if (std.ascii.eqlIgnoreCase(hd.name, "alt-svc")) return null;
+        }
+        return v;
     }
 
     fn fireHeadHook(rw: *ResponseWriter) void {
@@ -5480,6 +5531,7 @@ pub const ResponseWriter = struct {
         }
         if (!saw_date) if (rw.date) |d| try sink.put(sink.ctx, "date", d);
         if (!saw_server) if (rw.server_name) |sn| try sink.put(sink.ctx, "server", sn);
+        if (rw.altSvcToAdd()) |v| try sink.put(sink.ctx, "alt-svc", v);
         if (rw.compression != null and !vary_covered)
             try sink.put(sink.ctx, "vary", "Accept-Encoding");
         if (rw.content_encoding) |ce| try sink.put(sink.ctx, "content-encoding", ce);
