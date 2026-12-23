@@ -148,11 +148,11 @@ outputs in an `i64`; `buildHtlcTx` indexed `p.htlcs` and `c.tx.vout` from `c.kin
 key, a hash or a script number of at most 5 bytes. `RevocationStore` indexes by the trailing zeros of a `u48`, at
 most 48 of 49 slots.
 
+**Hand-built and mismatched values (2026-12-23).** `buildHtlcTx` refuses (`AmountOutOfRange`) a fee larger than the HTLC output. `DerSignature.len` is a public field of a value only the module builds; the bound is stated at `slice`.
+
 ## Backlog / deferred
 
 - No-panic sweep 2026-12-22 (LOW, not fixed): `buildHtlcTx` given a `p` with a higher feerate than the commitment
-  was built with returns an output of negative value instead of an error.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `DerSignature.slice` on a hand-built value with `len > 73`.
 
 ## Anchoring
 

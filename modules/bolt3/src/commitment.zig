@@ -608,7 +608,8 @@ pub const HtlcTx = struct {
 /// and 0 for a success, sequence 1 under anchors and 0 otherwise, one output of the HTLC amount minus
 /// the fee into the `to_local`-style script.
 /// `error.NotAnHtlcOutput` also when `output_index` or the HTLC it names does not exist, which a `p` or a
-/// `c` that do not go together can cause.
+/// `c` that do not go together can cause. `error.AmountOutOfRange` when the fee at `p`'s feerate is
+/// more than the HTLC output carries (a feerate above the one the commitment was trimmed with).
 pub fn buildHtlcTx(allocator: Allocator, p: CommitmentParams, c: Commitment, output_index: usize) Error!HtlcTx {
     if (output_index >= c.kinds.len) return error.NotAnHtlcOutput;
     const hi = switch (c.kinds[output_index]) {
@@ -624,6 +625,7 @@ pub fn buildHtlcTx(allocator: Allocator, p: CommitmentParams, c: Commitment, out
     const txid = try c.tx.txid(a);
     const spent = c.tx.vout[output_index].value;
     const fee = try toI64(htlcTxFee(p.feerate_per_kw, h.offered, p.format));
+    if (fee > spent) return error.AmountOutOfRange;
     const out_script = try toLocalScript(a, p.keys.revocation_pubkey, p.to_self_delay, p.keys.local_delayed_pubkey);
     const vin = try a.alloc(bitcointx.TxIn, 1);
     vin[0] = .{ .prevout = .{ .txid = txid, .vout = @intCast(output_index) }, .script_sig = &.{}, .sequence = if (p.format.anchors) 1 else 0 };
@@ -653,6 +655,8 @@ pub const DerSignature = struct {
     buf: [73]u8,
     len: u8,
 
+    /// `len` is at most 73 in a value this module built; a larger one set by hand panics in a safe build
+    /// and reads past `buf` in ReleaseFast.
     pub fn slice(self: *const DerSignature) []const u8 {
         return self.buf[0..self.len];
     }

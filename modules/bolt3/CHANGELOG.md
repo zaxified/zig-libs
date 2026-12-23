@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — BEHAVIOURAL: `buildHtlcTx` returns `error.AmountOutOfRange` when the fee at the given feerate exceeds the HTLC amount, instead of an output of negative value.
 - **2026-12-22** — **Fix, SECURITY (no-panic sweep), no signature change:** A channel peer could crash the
   process with its dust limit or HTLC amounts. Affected: tags 2026-11-25 to 2026-12-19.
   `htlcUntrimmed` no longer overflows on a dust limit near 2^64 (the peer's value); `buildCommitment` under
