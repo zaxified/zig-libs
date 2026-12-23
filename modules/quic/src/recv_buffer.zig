@@ -91,8 +91,8 @@ pub const RecvBuffer = struct {
         if (start < end) {
             if (start == b.ready_end and b.ranges.count() == 0) {
                 // In order with nothing waiting: no range bookkeeping.
-                try b.ensure(pool, start, end);
-                b.copy(pool, start, data[@intCast(start - offset)..]);
+                const i = try b.ensure(pool, start, end);
+                b.copy(pool, i, start, data[@intCast(start - offset)..]);
                 b.ready_end = end;
             } else {
                 // Looked up once: nothing below changes the ranges before `add`.
@@ -104,16 +104,16 @@ pub const RecvBuffer = struct {
                 try b.ranges.reserve(pool.gpa, at);
                 // Every chunk first: an insert that fails has then written no octet, so none is
                 // left that no range names and that would escape the wiping.
-                try b.ensure(pool, start, end);
+                const low = try b.ensure(pool, start, end);
                 var cursor = start;
                 var it = b.ranges.iterate(at);
                 while (it.next()) |r| {
                     if (r.end <= cursor) continue;
                     if (r.start >= end) break;
-                    if (r.start > cursor) b.copy(pool, cursor, data[@intCast(cursor - offset)..@intCast(r.start - offset)]);
+                    if (r.start > cursor) b.copy(pool, low, cursor, data[@intCast(cursor - offset)..@intCast(r.start - offset)]);
                     cursor = r.end;
                 }
-                if (cursor < end) b.copy(pool, cursor, data[@intCast(cursor - offset)..]);
+                if (cursor < end) b.copy(pool, low, cursor, data[@intCast(cursor - offset)..]);
                 b.ranges.add(pool.gpa, at, start, end);
                 const first = b.ranges.first().?;
                 if (first.start <= b.ready_end) {
@@ -147,12 +147,17 @@ pub const RecvBuffer = struct {
         return lo;
     }
 
-    /// The chunks under `[start, end)`, which is not empty.
-    fn ensure(b: *RecvBuffer, pool: *Pool, start: u64, end: u64) error{OutOfMemory}!void {
+    /// The chunks under `[start, end)`, which is not empty. They lie next to each other in the deque;
+    /// returns the position of the first.
+    fn ensure(b: *RecvBuffer, pool: *Pool, start: u64, end: u64) error{OutOfMemory}!u32 {
+        // One division for the whole insert: it is a measurable part of receiving a packet.
         var index = start / pool.chunk_size;
-        const last = (end - 1) / pool.chunk_size;
-        while (index <= last) : (index += 1) {
-            const i = b.find(index);
+        const low = b.find(index);
+        var i = low;
+        while (index * pool.chunk_size < end) : ({
+            index += 1;
+            i += 1;
+        }) {
             if (i != b.chunks.len and b.chunks.at(i).index == index) continue;
             const ptr = try pool.get();
             b.chunks.insert(pool, i, .{ .index = index, .ptr = ptr }) catch |err| {
@@ -160,20 +165,21 @@ pub const RecvBuffer = struct {
                 return err;
             };
         }
+        return low;
     }
 
-    /// Writes into chunks `ensure` made.
-    fn copy(b: *RecvBuffer, pool: *const Pool, offset: u64, data: []const u8) void {
-        const size = pool.chunk_size;
-        var at = offset;
+    /// Writes into chunks `ensure` made; `from` is the position of one at or before `offset`'s.
+    fn copy(b: *RecvBuffer, pool: *const Pool, from: u32, offset: u64, data: []const u8) void {
+        const size: u64 = pool.chunk_size;
+        var i = from;
+        while ((b.chunks.at(i).index + 1) * size <= offset) i += 1;
+        var in: usize = @intCast(offset - b.chunks.at(i).index * size);
         var rest = data;
-        while (rest.len != 0) {
-            const i = b.find(at / size);
-            const in: usize = @intCast(at % size);
-            const n = @min(rest.len, @as(usize, size - in));
+        while (rest.len != 0) : (i += 1) {
+            const n = @min(rest.len, @as(usize, @intCast(size)) - in);
             @memcpy(b.chunks.at(i).ptr[in..][0..n], rest[0..n]);
             rest = rest[n..];
-            at += n;
+            in = 0;
         }
     }
 

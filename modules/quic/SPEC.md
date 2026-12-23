@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs and the stream layer, no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (532/557, 25 eq) · src 7aaad42760fa28ba
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (611/642, 31 eq) · src 25916e77e25974e9
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
@@ -249,6 +249,16 @@ alive: rules without a test (late or repeated reports, once-per-limit frames, ev
 keeps), now tested, and one defect (a limit raised by the peer's transport parameters did not report being blocked
 again). Equivalent: guards and flag clearings that a later check repeats (most of them in the handling of a stream
 whose final size is known), costs only (chunk search, waking waiters), and clamps that cannot be reached.
+
+**Review 2026-12-23 of the stream layer** (one high, three medium and seven low findings, all fixed; of L4 the
+MAX_DATA part, the sorted list is in the backlog). Its new tests include a pair with a window of 6 MiB and 5 to
+10 % loss, rejected and accepted 0-RTT, and failed allocations in both directions.
+
+**Mutation 2026-12-23, delta over what the review changed (85 mutants):** 79 killed (one of them a hang), 6
+equivalent, 0 open. The first run left 16 alive: rules without a test (blocks left sparse, a split beside a sparse
+block, silence once the credit is used up, a repeated STOP_SENDING, small writes making one piece, records after a
+rejected 0-RTT), now tested. Equivalent: which half takes a range at a split, how eagerly blocks are joined,
+unwaiting that reaping repeats, and the order in which waiting writers are told.
 
 ## Performance
 

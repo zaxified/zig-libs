@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** receiving a frame divides by the chunk size once
+  again, not three times (about 40 cycles a packet).
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests of the block set of ranges and its split, small writes,
   an exhausted connection credit, a repeated STOP_SENDING and rejected 0-RTT.
 - **2026-12-23** — Streams, before the first release, after review. API: `onFrame` takes the frame
