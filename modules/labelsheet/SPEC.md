@@ -14,6 +14,8 @@
 
 **Evidence:** model — hand-computed positions, published templates, and the fuzz driver's invariants (no label off the paper or over its neighbour, every position used once)
 
+**Model:** src/fuzz_test.zig:sheetHarness
+
 **Known defects:** none recorded
 
 **Downstream consumer:** no

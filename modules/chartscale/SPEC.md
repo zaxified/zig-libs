@@ -14,6 +14,8 @@
 
 **Evidence:** model — D3's own test cases, D3's answers for 600 random ranges (`src/d3_vectors.txt`, `tools/d3_vectors.mjs`) and properties checked by the fuzz driver
 
+**Model:** src/d3_vectors.txt · src/fuzz_test.zig:checkTicks · src/fuzz_test.zig:periodOf
+
 **Known defects:** none recorded
 
 **Downstream consumer:** no
