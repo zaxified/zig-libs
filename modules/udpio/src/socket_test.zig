@@ -35,6 +35,25 @@ fn bind(addr: IpAddress, opts: root.Options) !Socket {
     };
 }
 
+/// Whether the sockets are a user-mode emulator's: it has no `SO_RXQ_OVFL`,
+/// which every kernel this module runs on has. Asked of the raw system call,
+/// not of the module, so that a module defect cannot turn a test into a skip.
+fn emulated() bool {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const on: u32 = 1;
+    const set = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, std.mem.asBytes(&on), 4);
+    return linux.errno(set) == .NOPROTOOPT;
+}
+
+/// Skips where the control messages or options a test observes do not reach the
+/// kernel.
+fn needKernel() error{SkipZigTest}!void {
+    if (emulated()) return testkit.skip("a user-mode emulator lacks some socket options (the drop counter, reuseport BPF)", .{});
+}
+
 /// A receive area: `n` slots of `size` octets.
 fn Area(comptime n: usize, comptime size: usize) type {
     return struct {
@@ -434,7 +453,8 @@ test "options: reuse port, buffer sizes, don't-fragment" {
 
     var bare = try bind(ip4(1, 0), .{ .pktinfo = false, .ecn = false, .gro = false, .drop_counter = false });
     defer bare.close(io);
-    try testing.expect(!bare.gro);
+    try testing.expect(!bare.gro and !bare.drop_counter);
+    try testing.expect(!Socket.wrap(bare.net, .{}).drop_counter);
     var tx = try bind(ip4(1, 0), .{});
     defer tx.close(io);
     const to = bare.address();
@@ -461,8 +481,12 @@ test "a privileged port is AccessDenied" {
 }
 
 test "drop counter: datagrams the kernel dropped are counted" {
+    try needKernel();
     var rx = try bind(ip4(1, 0), .{ .recv_buffer = 4096, .gro = false });
     defer rx.close(io);
+    try testing.expect(rx.drop_counter);
+    try testing.expect(Socket.wrap(rx.net, .{}).drop_counter);
+    try testing.expect(!Socket.wrap(rx.net, .{ .syscalls = false }).drop_counter);
     var tx = try bind(ip4(1, 0), .{});
     defer tx.close(io);
     const to = ip4(1, portOf(rx.address()));
@@ -638,6 +662,7 @@ fn walk(group: []Socket, to: *const IpAddress, out: *[spread]usize) !void {
 }
 
 test "steering: the payload octet picks the socket whatever the source port" {
+    try needKernel();
     var wanted: [spread]usize = undefined;
     for (&wanted, 0..) |*w, k| w.* = k % 4;
     for ([_]IpAddress{ ip4(1, 0), one6 }) |loop| {
@@ -668,6 +693,7 @@ test "steering: the payload octet picks the socket whatever the source port" {
 }
 
 test "steering: a GSO batch is steered once, by its first datagram" {
+    try needKernel();
     var group: [4]Socket = undefined;
     try bindGroup(&group, ip4(1, 0), .{ .reuse_port = true });
     defer for (&group) |*s| s.close(io);
@@ -688,6 +714,7 @@ test "steering: a GSO batch is steered once, by its first datagram" {
 }
 
 test "steering: a socket without reuseport has no group to attach to" {
+    try needKernel();
     var s = try bind(ip4(1, 0), .{});
     defer s.close(io);
     try testing.expectError(error.OptionUnsupported, s.attachCidSteering(.{}));

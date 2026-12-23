@@ -50,7 +50,8 @@ pub const Options = struct {
     /// `net.core.rmem_max` / `wmem_max`.
     recv_buffer: ?u31 = null,
     send_buffer: ?u31 = null,
-    /// Report the count of datagrams the kernel dropped (`SO_RXQ_OVFL`).
+    /// Report the count of datagrams the kernel dropped (`SO_RXQ_OVFL`); see
+    /// `Socket.drop_counter`.
     drop_counter: bool = true,
 };
 
@@ -157,6 +158,9 @@ pub const Socket = struct {
     gso: bool,
     /// The socket coalesces what it receives.
     gro: bool,
+    /// `Meta.drops` will be reported (false also for a wrapped socket that did
+    /// not ask for it, and under an emulator without the option).
+    drop_counter: bool,
     syscalls: bool,
     /// Test seam: the errno every GSO `sendmsg` answers instead of sending.
     gso_fault: if (builtin.is_test) ?linux.E else void = if (builtin.is_test) null else {},
@@ -182,6 +186,7 @@ pub const Socket = struct {
             .net = socket,
             .gso = opts.syscalls and hasSegment(socket.handle),
             .gro = opts.syscalls and getOption(socket.handle, linux.IPPROTO.UDP, linux.UDP.GRO) == 1,
+            .drop_counter = opts.syscalls and getOption(socket.handle, linux.SOL.SOCKET, linux.SO.RXQ_OVFL) == 1,
             .syscalls = opts.syscalls,
         };
     }
@@ -227,7 +232,9 @@ pub const Socket = struct {
         }
         if (opts.recv_buffer) |n| try setOption(fd, linux.SOL.SOCKET, linux.SO.RCVBUF, n);
         if (opts.send_buffer) |n| try setOption(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, n);
-        if (opts.drop_counter) try setOption(fd, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, 1);
+        // The counter and GRO are extras: a socket without them is still good.
+        var drop_counter = false;
+        if (opts.drop_counter) drop_counter = if (setOption(fd, linux.SOL.SOCKET, linux.SO.RXQ_OVFL, 1)) |_| true else |_| false;
         // A kernel without GRO just receives one datagram at a time.
         var gro = false;
         if (opts.gro) gro = if (setOption(fd, linux.IPPROTO.UDP, linux.UDP.GRO, 1)) |_| true else |_| false;
@@ -249,6 +256,7 @@ pub const Socket = struct {
             .net = .{ .handle = fd, .address = storage.get() },
             .gso = opts.gso and hasSegment(fd),
             .gro = gro,
+            .drop_counter = drop_counter,
             .syscalls = true,
         };
     }

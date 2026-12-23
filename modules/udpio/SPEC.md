@@ -6,7 +6,7 @@
 
 **Scope:** core — quinn-udp 0.6.3 (surveyed 2026-12-23)
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review none · mutation 2026-12-23 (110/118, 8 eq) · src e7cfcb4ce7f94f4e
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret
 
@@ -86,6 +86,12 @@ full send buffer through test seams, and steer four sockets against the unfilter
 (`UDPIO_FUZZ`) checks `decodeControl` against a model on built message lists and for alignment independence on raw
 octets, and `encodeControl`, `Segments` and `Batch.init` on any sizes. The kernel's refusal of GSO by a device
 without the offload is not reproduced on loopback: it is forced by the seam.
+
+**Mutation 2026-12-23** (whole module, 118 mutants over `control.zig`, `socket.zig`, `steer.zig`, ReleaseSafe):
+the first run left 22 survivors and asked for tests of the wrapped-socket probes, the plain send path's source and
+ECN, every send errno and the address conversion; on the second run 110 are killed and 8 are equivalent (six of
+them change only the number of system calls, one a loop bound, one adds a `UDP_SEGMENT` message that segments
+nothing), none open.
 
 ## Backlog / deferred
 
