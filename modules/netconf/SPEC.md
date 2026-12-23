@@ -395,9 +395,7 @@ What this module does **not** do, with the reason:
 ## Backlog / deferred
 
 Open survey findings; *What is deliberately not done* is the prose list of what is not done.
-
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Client.receiveReply` (`src/client.zig:476-480`) removes the outstanding id before checking `max_queued_replies`: when the queue is full the reply is dropped, `error.ReplyQueueFull` is returned and the request can no longer be received. Check the cap before `removeOutstanding`.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Client.send` (`src/client.zig:439-442`) records the message id in `outstanding_ids` after the request is on the wire: an allocation failure there leaves a sent request untracked, so its reply later fails as `MessageIdMismatch`. Reserve the slot before sending.
+Nothing is open.
 
 ## Roadmap
 
