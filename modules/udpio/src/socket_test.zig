@@ -335,9 +335,52 @@ test "without GSO: segments still arrive one datagram each" {
     var tx = try bind(ip4(1, 0), .{ .gso = false });
     defer tx.close(io);
     try testing.expect(!tx.gso);
+    // Nothing goes near the GSO path, and a full buffer is waited out here too.
+    tx.gso_fault = .NETUNREACH;
+    tx.again_faults = 2;
     // More than one `sendmmsg` of 64.
     try roundTrip(&tx, &rx, 1505, 10);
     try testing.expect(!tx.gso);
+    try testing.expectEqual(@as(u8, 0), tx.again_faults);
+
+    // The plain path carries ECN and the source address as well.
+    const to = ip4(1, portOf(rx.address()));
+    var area: Area(4, 64) = .{};
+    var from_two = try bind(any4, .{ .gso = false });
+    defer from_two.close(io);
+    try from_two.send(io, .{ .to = &to, .data = "abcd", .segment_size = 2, .ecn = .ce, .source = ip4(2, 0) });
+    var seen: usize = 0;
+    while (seen < 2) {
+        for (try rx.receive(io, area.batch(), patience)) |d| {
+            try testing.expectEqual(root.Ecn.ce, d.meta.ecn.?);
+            try testing.expectEqualDeep(ip4(2, portOf(from_two.address())), d.from);
+            seen += 1;
+        }
+    }
+}
+
+test "every send errno has its error" {
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    tx.gso = true;
+    const to = ip4(1, 9);
+    for ([_]struct { linux.E, anyerror }{
+        .{ .ACCES, error.AccessDenied },
+        .{ .PERM, error.AccessDenied },
+        .{ .AFNOSUPPORT, error.AddressFamilyUnsupported },
+        .{ .ADDRNOTAVAIL, error.AddressUnavailable },
+        .{ .MSGSIZE, error.MessageOversize },
+        .{ .NETDOWN, error.NetworkDown },
+        .{ .NETUNREACH, error.NetworkUnreachable },
+        .{ .HOSTUNREACH, error.HostUnreachable },
+        .{ .NOBUFS, error.SystemResources },
+        .{ .NOMEM, error.SystemResources },
+        .{ .BADMSG, error.Unexpected },
+    }) |case| {
+        tx.gso_fault = case[0];
+        try testing.expectError(case[1], tx.send(io, .{ .to = &to, .data = "abcd", .segment_size = 2 }));
+    }
+    try testing.expect(tx.gso);
 }
 
 fn sendForever(s: *Socket, to: *const IpAddress) root.SendError!void {
@@ -454,6 +497,17 @@ test "wrap: a socket bound elsewhere keeps its options and gets the features" {
     const d = (try rx.receive(io, area.batch(), patience))[0];
     try testing.expectEqualStrings("hi", d.data);
     try testing.expectEqualDeep(root.Meta{}, d.meta);
+
+    var coalescing = try bind(ip4(1, 0), .{});
+    defer coalescing.close(io);
+    try testing.expectEqual(coalescing.gro, Socket.wrap(coalescing.net, .{}).gro);
+
+    // A handle that is no UDP socket has neither feature.
+    const any: IpAddress = ip4(1, 0);
+    var server = try any.listen(io, .{});
+    defer server.deinit(io);
+    const stream = Socket.wrap(server.socket, .{});
+    try testing.expect(!stream.gso and !stream.gro);
 }
 
 test "wrap without system calls: segments, datagrams and refusals through std.Io" {
@@ -478,6 +532,7 @@ test "wrap without system calls: segments, datagrams and refusals through std.Io
 
     // Receive takes one message per call and reports no metadata.
     var meta_rx = Socket.wrap(rx.net, .{ .syscalls = false });
+    meta_rx.control_cap = @sizeOf(linux.cmsghdr);
     for (0..2) |_| try tx.send(io, .{ .to = &to, .data = "ab" });
     for (0..2) |_| {
         const got = try meta_rx.receive(io, area.batch(), patience);
@@ -636,4 +691,10 @@ test "steering: a socket without reuseport has no group to attach to" {
     var s = try bind(ip4(1, 0), .{});
     defer s.close(io);
     try testing.expectError(error.OptionUnsupported, s.attachCidSteering(.{}));
+    // Nor does a wrapped one reach the kernel, group or not.
+    var shared = try bind(ip4(1, 0), .{ .reuse_port = true });
+    defer shared.close(io);
+    var wrapped = Socket.wrap(shared.net, .{ .syscalls = false });
+    try testing.expectError(error.OptionUnsupported, wrapped.attachCidSteering(.{}));
+    try shared.attachCidSteering(.{});
 }

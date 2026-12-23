@@ -382,8 +382,7 @@ pub const Socket = struct {
         };
         while (true) {
             var e: linux.E = undefined;
-            if (builtin.is_test and s.again_faults != 0) {
-                s.again_faults -= 1;
+            if (s.injectAgain()) {
                 e = .AGAIN;
             } else if (builtin.is_test and segmented and s.gso_fault != null) {
                 e = s.gso_fault.?;
@@ -428,17 +427,30 @@ pub const Socket = struct {
                 } };
                 at += len;
             }
-            const rc = linux.sendmmsg(s.net.handle, &headers, @intCast(n), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
-            switch (linux.errno(rc)) {
+            var rc: usize = 0;
+            var e: linux.E = .AGAIN;
+            if (!s.injectAgain()) {
+                rc = linux.sendmmsg(s.net.handle, &headers, @intCast(n), linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+                e = linux.errno(rc);
+            }
+            switch (e) {
                 // `rc` of the `n` went; the next call reports why the rest did not.
                 .SUCCESS => for (vectors[0..rc]) |v| {
                     left = left[v.len..];
                 },
                 .INTR => {},
                 .AGAIN => try s.waitWritable(io),
-                else => |e| return sendErrno(e),
+                else => return sendErrno(e),
             }
         }
+    }
+
+    /// Test seam: whether this system call is to answer EAGAIN.
+    fn injectAgain(s: *Socket) bool {
+        if (!builtin.is_test) return false;
+        if (s.again_faults == 0) return false;
+        s.again_faults -= 1;
+        return true;
     }
 
     fn waitWritable(s: *const Socket, io: Io) SendError!void {
@@ -584,6 +596,18 @@ const SockAddr = extern union {
         } };
     }
 };
+
+test "socket addresses keep every field, port in network order" {
+    var a: SockAddr = undefined;
+    const six: IpAddress = .{ .ip6 = .{ .port = 0x1234, .bytes = @splat(7), .flow = 0x55, .interface = .{ .index = 9 } } };
+    try std.testing.expectEqual(@as(linux.socklen_t, @sizeOf(linux.sockaddr.in6)), a.set(six));
+    try std.testing.expectEqualDeep(six, a.get());
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, std.mem.asBytes(&a.in6.port));
+    const four: IpAddress = .{ .ip4 = .{ .port = 0x1234, .bytes = .{ 127, 0, 0, 3 } } };
+    try std.testing.expectEqual(@as(linux.socklen_t, @sizeOf(linux.sockaddr.in)), a.set(four));
+    try std.testing.expectEqualDeep(four, a.get());
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, std.mem.asBytes(&a.in.port));
+}
 
 test {
     _ = @import("socket_test.zig");
