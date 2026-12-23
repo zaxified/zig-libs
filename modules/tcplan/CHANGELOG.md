@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `mbit` saturates instead of overflowing; `htbRoot` / `mqParent` for CPU 65535 are a `@panic` in every build mode (undefined behaviour in ReleaseFast before). Docs: the quadratic checks.
+
 - **2026-12-22** — **Fix (BEHAVIOURAL):** `compile` walks the topology without recursion, so a
   very deep topology no longer overflows the stack. `Match.overlaps` with a prefix length past
   the address compares the whole address instead of asserting. `HandleSpace.nextClassMinor` and

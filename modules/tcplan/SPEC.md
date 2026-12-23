@@ -262,9 +262,6 @@ indexed past their tables for a CPU outside the space. Delta mutation of the cha
 
 None open.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `htbRoot` and `mqParent` panic for CPU 65535 (`compile` never passes it).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** The duplicate-name check, `findHandleCollision` and `firstOrderingViolation` are quadratic in the number of nodes.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `mbit` overflows for a rate above `maxInt(u64) / 1_000_000`.
 
 ## Roadmap
 

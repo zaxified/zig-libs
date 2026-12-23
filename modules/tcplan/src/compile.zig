@@ -82,6 +82,9 @@ const Resolved = struct {
     htb: topology.HtbKnobs,
 };
 
+/// The duplicate-name check compares every pair of nodes: quadratic in the
+/// size of the topology, which the caller bounds.
+///
 /// Compile `topo` for interface `ifindex`. Caller owns the returned plan
 /// (`Plan.deinit`).
 pub fn compile(gpa: std.mem.Allocator, topo: Topology, ifindex: u32) Error!Plan {
