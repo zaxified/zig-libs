@@ -86,7 +86,7 @@ pub const Chunks = struct {
     search_log: u32 = 1,
     min_match: u32,
     target_length: u32,
-    strategy: enum(u32) { fast = 1, dfast = 2, btopt = 7 },
+    strategy: enum(u32) { fast = 1, dfast = 2, greedy = 3, lazy = 4, lazy2 = 5, btlazy2 = 6, btopt = 7 },
     block: bool,
     dict_off: usize,
     dict_len: usize,
@@ -144,6 +144,16 @@ pub const chunks = [_]Chunks{
     .{ .name = "saved-reps-dfast-11", .input = .{ .kind = .random, .len = 700, .seed = 11, .mask = 0x1f, .copies = &.{ .{ .dst = 250, .src = 50, .len = 16 }, .{ .dst = 300, .src = 295, .len = 24 }, .{ .dst = 596, .src = 591, .len = 12 }, .{ .dst = 608, .src = 408, .len = 30 } } }, .window_log = 17, .chain_log = 12, .hash_log = 12, .search_log = 1, .min_match = 4, .target_length = 0, .strategy = .dfast, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 396:100 496:100 596:104" },
     .{ .name = "saved-reps-dfast-12", .input = .{ .kind = .random, .len = 700, .seed = 12, .mask = 0x1f, .copies = &.{ .{ .dst = 250, .src = 50, .len = 16 }, .{ .dst = 300, .src = 295, .len = 24 }, .{ .dst = 596, .src = 591, .len = 12 }, .{ .dst = 608, .src = 408, .len = 30 } } }, .window_log = 17, .chain_log = 12, .hash_log = 12, .search_log = 1, .min_match = 4, .target_length = 0, .strategy = .dfast, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 396:100 496:100 596:104" },
     .{ .name = "stale-rep-btopt", .input = .{ .kind = .random, .len = 6200, .seed = 4, .copies = &.{ .{ .dst = 4100, .src = 1000, .len = 40 }, .{ .dst = 5240, .src = 4140, .len = 40 } } }, .window_log = 10, .chain_log = 12, .hash_log = 12, .search_log = 4, .min_match = 4, .target_length = 32, .strategy = .btopt, .block = false, .dict_off = 0, .dict_len = 2000, .correct_often = false, .ops = "4000:1000 5000:200 5200:1000" },
+    .{ .name = "match-1760", .input = .{ .kind = .two_symbols, .len = 3000, .seed = 13, .mask = 0x07 }, .window_log = 10, .chain_log = 6, .hash_log = 7, .min_match = 7, .target_length = 0, .strategy = .dfast, .block = true, .dict_off = 0, .dict_len = 3000, .correct_often = false, .ops = "253:1024 175:40 215:16 633:700 1333:12 1345:300 0:16 16:10 0:16 1180:16 0:10" },
+    .{ .name = "match-16", .input = .{ .kind = .random, .len = 20000, .seed = 8, .reps = 87 }, .window_log = 10, .chain_log = 8, .hash_log = 7, .min_match = 4, .target_length = 0, .strategy = .dfast, .block = false, .dict_off = 0, .dict_len = 3000, .correct_often = true, .ops = "0:40 3823:1024 0:12 0:24" },
+    .{ .name = "match-412", .input = .{ .kind = .words, .len = 400, .seed = 15, .reps = 747 }, .window_log = 10, .chain_log = 8, .hash_log = 6, .min_match = 4, .target_length = 0, .strategy = .dfast, .block = true, .dict_off = 0, .dict_len = 100, .correct_often = false, .ops = "0:9 4:20 24:16 40:33 73:16 0:16 41:33" },
+    .{ .name = "match-240", .input = .{ .kind = .mix, .len = 20000, .seed = 16, .reps = 572 }, .window_log = 12, .chain_log = 9, .hash_log = 9, .min_match = 4, .target_length = 0, .strategy = .dfast, .block = true, .dict_off = 0, .dict_len = 100, .correct_often = true, .ops = "0:1024 1024:1024 2048:7 2055:100 0:2000 2000:1024 19900:100" },
+    .{ .name = "match-2156", .input = .{ .kind = .two_symbols, .len = 1200, .seed = 10 }, .window_log = 12, .chain_log = 6, .hash_log = 11, .min_match = 5, .target_length = 0, .strategy = .dfast, .block = true, .dict_off = 0, .dict_len = 1000, .correct_often = false, .ops = "60:9 69:33 102:13 101:9 107:33 788:16 804:100 0:40" },
+    .{ .name = "match-184822", .input = .{ .kind = .random, .len = 20000, .seed = 16, .reps = 225 }, .window_log = 12, .chain_log = 9, .hash_log = 7, .min_match = 6, .target_length = 16, .strategy = .fast, .block = true, .dict_off = 14354, .dict_len = 3000, .correct_often = false, .ops = "3000:4096 3276:2000 19468:9 19477:7 18976:1024 5236:1 13398:12 6789:4096 14354:24 14354:16 10943:2000" },
+    // Both repeat offsets out of reach at a block without a match in the fast
+    // extDict loop: the second one must come back as itself in the block after.
+    .{ .name = "saved-reps-ext-3", .input = .{ .kind = .random, .len = 2000, .seed = 3, .mask = 0x3f, .copies = &.{ .{ .dst = 300, .src = 100, .len = 16 }, .{ .dst = 340, .src = 40, .len = 16 }, .{ .dst = 1906, .src = 1606, .len = 24 }, .{ .dst = 1930, .src = 1730, .len = 24 } } }, .window_log = 10, .chain_log = 12, .hash_log = 12, .min_match = 7, .target_length = 0, .strategy = .fast, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 1000:900 1900:100" },
+    .{ .name = "saved-reps-ext-9", .input = .{ .kind = .random, .len = 2000, .seed = 9, .mask = 0x1f, .copies = &.{ .{ .dst = 300, .src = 100, .len = 20 }, .{ .dst = 340, .src = 40, .len = 20 }, .{ .dst = 1906, .src = 1606, .len = 24 }, .{ .dst = 1930, .src = 1730, .len = 24 } } }, .window_log = 10, .chain_log = 12, .hash_log = 12, .min_match = 6, .target_length = 0, .strategy = .fast, .block = false, .dict_off = 0, .dict_len = 0, .correct_often = false, .ops = "0:400 1000:900 1900:100" },
 };
 
 /// A streaming run, scheduled as `stream_test.zig` and `tools/zstream.c`
@@ -154,11 +164,24 @@ pub const Streamed = struct {
     input: Input,
     level: i32,
     schedule: []const u8,
-    dict_mode: enum { none, raw, prefix },
+    /// `cdictadv`: a `CDict` of the dictionary as raw content, digested with
+    /// `level` and the schedule's parameters.
+    dict_mode: enum { none, raw, prefix, cdictadv },
     dict: ?struct { input: Input, from_src: bool },
+    /// Needs a strategy above `dfast`, which `-Dprofile=small` leaves out.
+    full_only: bool = false,
 };
 
 pub const streams = [_]Streamed{
     .{ .name = "stream-290", .input = .{ .kind = .alternating, .len = 2500, .seed = 15 }, .level = -3, .schedule = "minMatch=7,e*", .dict_mode = .none, .dict = null },
     .{ .name = "stream-490", .input = .{ .kind = .sparse_far, .len = 300000, .seed = 24 }, .level = 4, .schedule = "hashLog=9,stableInBuffer=1,c3000,c65536,f3000,c3000,f8,c1024,c3000,c1024,c3000,c2000,f1023,f8,f2048,c2000,f3000,c3000,c3000,c3000,c3000,c500,c3000,c1000,c2048,f65536,f3000,c3000,f100,f2048,c3000,c1023,c1023,f3000,f8,f1023,c9000,c3000,c8,c3000,f3000,c3000,c*,e0", .dict_mode = .none, .dict = null },
+    .{ .name = "match-451", .input = .{ .kind = .alternating, .len = 20000, .seed = 17, .reps = 206 }, .level = -3, .schedule = "strategy=2,windowLog=10,f3000,f16,f500,f3000,f11,f33,f16,f500,f50,f3000,f10,f12,f3000,f3000,f20,f3000,f832,c*,e0", .dict_mode = .none, .dict = null },
+    .{ .name = "match-1191", .input = .{ .kind = .alternating, .len = 9000, .seed = 8, .reps = 906 }, .level = 1, .schedule = "strategy=1,windowLog=10,minMatch=7,hashLog=8,targetLength=1,f100,f20,f10,f100,f100,f100,f33,f100,f50,f16,f100,f50,f16,f100,f500,f11,f13,f50,f100,f100,f50,f50,f13,f100,f100,f10,f100,f100,f100,f9,c*,e0", .dict_mode = .none, .dict = null },
+    .{ .name = "match-2659", .input = .{ .kind = .mix, .len = 20000, .seed = 11, .mask = 0x01 }, .level = 3, .schedule = "strategy=2,minMatch=4,hashLog=10,targetLength=4,e*", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .two_symbols, .len = 8, .seed = 8, .reps = 653 }, .from_src = false } },
+    .{ .name = "match-359", .input = .{ .kind = .words, .len = 2500, .seed = 19, .mask = 0x01 }, .level = 2, .schedule = "strategy=1,windowLog=11,minMatch=6,hashLog=9,f50,f100,f50,f500,f50,f50,f20,f33,f50,f11,f1586,c*,e0", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .mix, .len = 8, .seed = 3, .reps = 430 }, .from_src = true } },
+    .{ .name = "match-1817", .input = .{ .kind = .words, .len = 20000, .seed = 7, .mask = 0x01 }, .level = 3, .schedule = "strategy=2,minMatch=7,hashLog=12,f3000,f3000,f3000,f33,f9,f10,f3000,f3000,f3000,f10,f1938,c*,e0", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .words, .len = 9000, .seed = 10 }, .from_src = true } },
+    .{ .name = "match-315", .input = .{ .kind = .random, .len = 20000, .seed = 2, .reps = 962 }, .level = 3, .schedule = "strategy=1,minMatch=4,hashLog=11,chainLog=9,f13,f11,f11,f13,f3000,f11,f16,f11,f11,f11,f11,f500,f11,f11,f11,f11,f50,f11,f11,f20,f11,f13,f11,f13,f16,f13,f11,f12,f500,f11,c*,e0", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .random, .len = 12, .seed = 2, .reps = 962 }, .from_src = false } },
+    .{ .name = "match-60977", .input = .{ .kind = .csv, .len = 1100, .seed = 5, .mask = 0x01 }, .level = 2, .schedule = "strategy=1,windowLog=12,e*", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .csv, .len = 40, .seed = 15, .mask = 0x03 }, .from_src = false } },
+    .{ .name = "match-12453", .input = .{ .kind = .words, .len = 100, .seed = 7 }, .level = 3, .schedule = "strategy=2,windowLog=10,hashLog=6,targetLength=1,e*", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .alternating, .len = 3000, .seed = 9, .reps = 81 }, .from_src = true } },
+    .{ .name = "match-537", .input = .{ .kind = .zeros, .len = 2500, .seed = 13, .reps = 40 }, .level = -3, .schedule = "strategy=2,hashLog=12,f33,f9,f13,f9,f13,f33,f13,f9,f10,f50,f500,f20,f13,f13,f13,f1024,f10,f13,f10,f11,f11,f20,f13,f50,f13,f574,c*,e0", .dict_mode = .raw, .dict = .{ .input = .{ .kind = .sparse_matches, .len = 8, .seed = 14, .mask = 0x01 }, .from_src = false } },
 };

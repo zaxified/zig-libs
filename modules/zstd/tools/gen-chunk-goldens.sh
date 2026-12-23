@@ -57,6 +57,7 @@ HEAD
             dict=()
             if [ "$mode" = raw ]; then dict=("load:0:$work/$name.dict"); fi
             if [ "$mode" = prefix ]; then dict=("prefix:1:$work/$name.dict"); fi
+            if [ "$mode" = cdictadv ]; then dict=("cdictadv:1:$work/$name.dict"); fi
             "$work/zstream-$ocf" "$level" 0 "$work/$name" "$work/out" "$schedule" "${dict[@]}"
         fi
         printf '    .{ .name = "%s", .len = %s, .sha256 = "%s" },\n' \

@@ -12,6 +12,7 @@ const frame = @import("frame.zig");
 const match = @import("match.zig");
 const params = @import("params.zig");
 const stream_test = @import("stream_test.zig");
+const param_test = @import("param_test.zig");
 const cases = @import("testdata/chunk_cases.zig");
 const goldens = @import("testdata/chunk_goldens.zig");
 
@@ -86,6 +87,7 @@ test "schedules found by search byte-exact against libzstd" {
     for ([_]bool{ true, false }) |asm_on| {
         match.setBlockAsmForTest(asm_on);
         for (cases.streams) |c| {
+            if (c.full_only and !params.all_strategies) continue;
             const src = try gpa.alloc(u8, c.input.len);
             defer gpa.free(src);
             c.input.fill(src);
@@ -99,10 +101,20 @@ test "schedules found by search byte-exact against libzstd" {
                     @memcpy(dict[0..n], src[src.len / 3 ..][0..n]);
                 }
             }
+            var cdict: ?zstd.CDict = null;
+            defer if (cdict) |*cd| cd.deinit();
             const dictionary: zstd.Dictionary = switch (c.dict_mode) {
                 .none => .none,
                 .raw => .{ .raw = .{ .bytes = dict } },
                 .prefix => .{ .prefix = .{ .bytes = dict } },
+                .cdictadv => blk: {
+                    var adv: zstd.Advanced = .{};
+                    var hint: ?u32 = null;
+                    var it = std.mem.tokenizeScalar(u8, c.schedule, ',');
+                    while (it.next()) |tok| _ = try param_test.applyParam(&adv, &hint, tok);
+                    cdict = try zstd.CDict.initAdvanced(gpa, dict, .{ .level = c.level, .content_type = .raw_content, .advanced = adv });
+                    break :blk .{ .cdict = &cdict.? };
+                },
             };
             errdefer std.debug.print("case {s}, block asm {}\n", .{ c.name, asm_on });
             const res = try stream_test.runOn(gpa, null, src, c.level, false, c.schedule, dictionary);
