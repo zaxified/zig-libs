@@ -4749,4 +4749,10 @@ test "parseFromSlice: an object over max_object_members, or a document over the 
     }
     try many.append(gpa, ']');
     try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, many.items, .{}));
+    // The budget to the unit: 400 full objects are exactly on it, one more member is over.
+    many.shrinkRetainingCapacity(many.items.len - (many.items.len - 1) / 401 - 1);
+    try many.appendSlice(gpa, "{a:0}]");
+    try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, many.items, .{}));
+    // After a nested object closes, the outer one goes on from its own count.
+    try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, "{a:1,b:2,c:{z:1},d:4}", .{ .max_object_members = 3 }));
 }
