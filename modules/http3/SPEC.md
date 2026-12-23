@@ -6,7 +6,7 @@
 
 **Scope:** poc — nghttp3 1.20.0 (surveyed 2026-12-23); the contract with the transport only, no HTTP/3 yet
 
-**Audit:** review none · mutation 2026-12-23 (210/210) · src cbccad6c25402caa
+**Audit:** review none · mutation 2026-12-23 (266/267, 1 eq) · src 7664121b8aea007f
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (the public part is types, a comptime check and `fitCode`, which is total; the test transports are not public)
 
