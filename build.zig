@@ -267,7 +267,7 @@ pub const module_list = [_]Module{
     .{ .name = "shardstore", .libs = &.{"net"}, .deps = &.{"kvtree"} },
     .{ .name = "writebehind", .libs = &.{"net"}, .deps = &.{ "ramcache", "workerpool", "jobqueue", "kvtree" } },
     .{ .name = "pagecache", .libs = &.{"net"}, .deps = &.{ "kvtree", "ramcache" } },
-    .{ .name = "tsdb", .libs = &.{"storage"}, .deps = &.{ "kvtree", "regex" }, .test_deps = &.{"testkit"} },
+    .{ .name = "tsdb", .libs = &.{"storage"}, .deps = &.{ "kvtree", "regex", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "entropy", .libs = &.{ "crypto", "web" } },
     .{ .name = "wipealloc", .libs = &.{"crypto"} },
     .{ .name = "hashdigest", .libs = &.{ "crypto", "storage" }, .deps = &.{"sha2"}, .test_deps = &.{"testkit"} },

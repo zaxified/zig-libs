@@ -390,6 +390,9 @@ few samples gains little (the block key dominates, and a 1-sample block costs mo
 - **`compact` with `chunk_points` below `min_run` packs nothing.** It returns `done` silently; the
   documented behaviour of the two options together.
 
+**Names chosen to collide.** Series names and labels come from whoever sends
+samples; every string table is a `keyedhash` table (key drawn from addresses).
+
 ## Verification
 
 `scripts/modtest tsdb` (`zig build test-tsdb`): no skips, green in Debug, ReleaseSafe and ReleaseFast.
