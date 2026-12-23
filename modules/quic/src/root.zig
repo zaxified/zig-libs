@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-//! quic — QUIC (RFC 9000) on the wire: everything that turns octets into values and back. There is
-//! no connection and no state machine here; loss recovery, streams and the connection are built on
-//! these codecs.
+//! quic — QUIC (RFC 9000) on the wire: everything that turns octets into values and back, and loss
+//! recovery on top of it. There is no connection here.
 //!
 //! - `packet`: long, short, Retry and Version Negotiation headers of version 1 and 2, coalesced
 //!   datagrams, unknown versions by the invariants of RFC 8999. Header protection stays on.
 //! - `frame`: every frame of RFC 9000 §19; `rules` says which may stand where.
 //! - `transport_params`: the TLS extension of §18.
 //! - `varint`, `packet_number`, `StreamId`, `TransportError`.
+//! - `recovery`: loss detection, probe timeouts, congestion control, pacing and ECN of a connection
+//!   (RFC 9002); `congestion` and `ack_tracker` are its parts.
 //!
-//! Nothing allocates, nothing does I/O, and no input makes a function panic: any octets give a value
-//! or an error. Parsed values borrow from the input. Packet protection is `quic-crypto`.
+//! Nothing does I/O or reads a clock, only `recovery` allocates, and no input makes a function panic:
+//! any octets give a value or an error. Parsed values borrow from the input. Packet protection is `quic-crypto`.
 
 const std = @import("std");
 const quic_crypto = @import("quic-crypto");
@@ -41,12 +42,12 @@ pub const Version = quic_crypto.Version;
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "QUIC (RFC 9000) wire codecs — varints, packet numbers, version 1 and 2 headers with coalescing, every frame, the frame-by-packet-type table, transport parameters; total parsers, no allocation, no connection state yet.",
+    .doc = "QUIC (RFC 9000) wire codecs — varints, packet numbers, version 1 and 2 headers with coalescing, every frame, the frame-by-packet-type table, transport parameters; total parsers without allocation; loss recovery, NewReno and CUBIC, pacing and ECN (RFC 9002) without I/O; no connection yet.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
     .role = .codec,
-    // Pure transforms of caller-owned octets; no shared or global state.
+    // Caller-owned octets and values; no shared or global state.
     .concurrency = .reentrant,
     .model_after = "ngtcp2 (behaviour), quinn-proto (API shape)",
     .deps = .{"quic-crypto"},

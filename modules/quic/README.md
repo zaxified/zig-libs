@@ -3,8 +3,8 @@
 QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)) on the wire: everything that turns octets
 into values and back. Version 1 and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)).
 
-**Status: codecs only.** No connection, no state machine, no I/O. Loss recovery, streams, the
-connection and an endpoint are to be built on top; packet protection is the sibling `quic-crypto`.
+**Status: codecs and loss recovery.** No connection and no I/O yet; packet protection is the sibling
+`quic-crypto`.
 
 | Part | What it gives |
 |---|---|
@@ -13,9 +13,12 @@ connection and an endpoint are to be built on top; packet protection is the sibl
 | `quic.rules` | which frame may stand in which packet type and from which side; ack-eliciting, probing, in flight |
 | `quic.transport_params` | the TLS extension of §18, with `version_information` and `grease_quic_bit` |
 | `quic.varint`, `quic.packet_number` | §16, §17.1 and appendix A |
+| `quic.recovery` | loss detection, probe timeouts, congestion control, pacing and ECN validation of a connection (RFC 9002), without I/O or a clock |
+| `quic.congestion` | the controllers it uses: NewReno, CUBIC with HyStart++ |
+| `quic.ack_tracker` | duplicates, and the ACK frame for what was received |
 | `StreamId`, `Side`, `Dir`, `Ecn`, `Cid`, `TransportError`, `Instant`, `Address` | the shared types |
 
-Nothing allocates and nothing panics on input: any octets give a value or an error. Parsed values
+The codecs do not allocate (`recovery` does, for its table of packets in flight) and nothing panics on input: any octets give a value or an error. Parsed values
 borrow from the input.
 
 ## Errors, and what closes a connection
@@ -57,12 +60,43 @@ off in place. `packet.writeLong` leaves the Length field two octets wide and `pa
 header's size does not depend on the payload's. `frame.writeStreamHeader` writes everything before
 the data; `frame.maxStreamData(space, id, offset, explicit)` says how much data fits.
 
+## Loss recovery
+
+```zig
+var r: quic.recovery.Recovery(u64) = .init(.{ .side = .client, .seed = secret_random });
+defer r.deinit(gpa);
+
+// Something to send:
+switch (r.mayTransmit(now)) {
+    .octets => |n| {
+        try r.reserve(gpa, .application);
+        const pn = try r.nextPacketNumber(.application);
+        const ecn = r.ecnToSend();
+        // ... build, protect and send at most n octets with number pn ...
+        try r.packetSent(gpa, now, .application, .{ .size = size, .ack_eliciting = true, .ecn = ecn, .record = id });
+    },
+    .congested, .paced => {},
+}
+// An ACK frame arrived. `handler` has onAcked, onLost and onDropped(space, packet, record).
+_ = try r.ackReceived(gpa, now, .application, &ack, &handler);
+// The one timer:
+if (r.nextTimeout()) |t| if (t <= now) {
+    const due = try r.handleTimeout(now, &handler);
+    _ = due.probes; // so many ack-eliciting datagrams per space, whatever the window says
+};
+```
+
+Report every packet, also one with nothing but an ACK. Ask `mayTransmit` only with something to send: a
+refusal is how the controller learns that the window is in full use. `ProtocolViolation` from `ackReceived` closes
+the connection. `seed` has to be secret and random, or a peer can acknowledge packets it has not seen.
+
 ## Tests and tools
 
 `scripts/modtest quic`; `QUIC_FUZZ=<runs>` for the fuzz driver. `tools/quicgo-vectors` rewrites
-`src/quicgo_vectors.zig` (needs Go and quic-go in the module cache); `tools/bench.zig` is
+`src/quicgo_vectors.zig` (needs Go and quic-go in the module cache); `tools/ngtcp2-cubic` prints the
+window curves of `src/cubic_vectors.zig` (needs a C compiler and an ngtcp2 checkout); `tools/bench.zig` is
 `zig build bench-quic`.
 
-Provenance: written from RFC 8999, 9000, 9001, 9221, 9368 and 9369; no third-party source ported.
+Provenance: written from RFC 8999, 9000, 9001, 9002, 9221, 9368, 9369, 9406 and 9438; no third-party source ported.
 quic-go wrote the test vectors and ngtcp2 and quinn-proto are the named references, see
 [`NOTICE`](NOTICE).
