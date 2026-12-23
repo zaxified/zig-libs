@@ -596,6 +596,9 @@ foreign SA master computes the same.
   masters means one `Outstation` per association over a shared point database, as both reference
   stacks do.
 
+**Time fields are 48 bits (2026-12-23).** `objects.g50.V1` / `V2` truncate the time to the width of the wire
+field: the value wraps past 2^48 ms (year 10889). That is the format, not an error to report.
+
 ## Backlog / deferred
 
 - *BOUNCED (paywalled):* **Secure Authentication, what the outstation integration leaves out** (the object layouts and procedures are in IEEE 1815-2012 Annex A / SAv5-SAv6 text, which is paywalled and not in hand): the SAv5/SAv6
@@ -613,7 +616,6 @@ foreign SA master computes the same.
 - *BOUNCED (waits-external):* **Portable ctgrind trap counts for `keys5`** (waits on a std change, external): include std soft-AES pad-lane definedness
   reaching post-verdict public plaintext (`sa.zig` unwrap); revisit if std stops padding with
   undefined.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `objects.g50.V1`/`V2` write `@truncate(ms_since_epoch)` into the 48-bit wire field (`objects.zig:707`): a time past 2^48 ms (year 10889) wraps silently; it is the documented field width, not an error.
 
 ## Anchoring
 
