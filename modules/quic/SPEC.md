@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs, loss recovery and congestion control; no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (590/598, 8 eq) · src f0dc5330eea77cf5
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (751/761, 10 eq) · src d49f57ed45028740
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; recovery with an arbitrary peer and clock; 520,000 seeds) · ct n/a — holds no key; the seed of the packet numbers left out goes through SipHash and is compared with nothing, and which numbers are missing shows on the wire anyway; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver)
 
