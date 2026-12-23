@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Changes to the module before its first release (ADDITIVE):
+  `trySend`, `TrySendError`, `SockAddr`, `ConnectionRefused` in the send and
+  receive errors. `receive` no longer reaches std's `unreachable` on a
+  non-blocking or `SO_RCVTIMEO` descriptor; destination port 0 is refused; a GSO
+  segment above the MTU goes plain and does not switch GSO off.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests for what a mutation run left unobserved; the EAGAIN test seam now covers both send paths.
 - **2026-12-23** — New module (ADDITIVE): a Linux UDP socket with `SO_REUSEPORT`,
   local address and ECN per datagram, GSO with fallback, GRO, batched receive and

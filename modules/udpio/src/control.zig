@@ -78,6 +78,46 @@ pub fn v4Of(a: IpAddress) ?[4]u8 {
     };
 }
 
+/// A `sockaddr` of either family, for a caller that builds `msg_name` itself.
+pub const SockAddr = extern union {
+    any: linux.sockaddr,
+    in: linux.sockaddr.in,
+    in6: linux.sockaddr.in6,
+
+    /// Writes `a` and returns the length that goes with it.
+    pub fn set(s: *SockAddr, a: IpAddress) linux.socklen_t {
+        switch (a) {
+            .ip4 => |ip4| {
+                s.in = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @as(*align(1) const u32, @ptrCast(&ip4.bytes)).* };
+                return @sizeOf(linux.sockaddr.in);
+            },
+            .ip6 => |ip6| {
+                s.in6 = .{
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                return @sizeOf(linux.sockaddr.in6);
+            },
+        }
+    }
+
+    /// The address the kernel wrote; anything that is not IPv6 is read as IPv4.
+    pub fn get(s: *const SockAddr) IpAddress {
+        if (s.any.family == linux.AF.INET6) return .{ .ip6 = .{
+            .port = std.mem.bigToNative(u16, s.in6.port),
+            .bytes = s.in6.addr,
+            .flow = s.in6.flowinfo,
+            .interface = .{ .index = s.in6.scope_id },
+        } };
+        return .{ .ip4 = .{
+            .port = std.mem.bigToNative(u16, s.in.port),
+            .bytes = @as(*const [4]u8, @ptrCast(&s.in.addr)).*,
+        } };
+    }
+};
+
 const Writer = struct {
     out: []u8,
     len: usize = 0,
@@ -212,4 +252,16 @@ pub fn decodeControl(control: []const u8) Meta {
 
 test {
     _ = @import("control_test.zig");
+}
+
+test "socket addresses keep every field, port in network order" {
+    var a: SockAddr = undefined;
+    const six: IpAddress = .{ .ip6 = .{ .port = 0x1234, .bytes = @splat(7), .flow = 0x55, .interface = .{ .index = 9 } } };
+    try std.testing.expectEqual(@as(linux.socklen_t, @sizeOf(linux.sockaddr.in6)), a.set(six));
+    try std.testing.expectEqualDeep(six, a.get());
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, std.mem.asBytes(&a.in6.port));
+    const four: IpAddress = .{ .ip4 = .{ .port = 0x1234, .bytes = .{ 127, 0, 0, 3 } } };
+    try std.testing.expectEqual(@as(linux.socklen_t, @sizeOf(linux.sockaddr.in)), a.set(four));
+    try std.testing.expectEqualDeep(four, a.get());
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, std.mem.asBytes(&a.in.port));
 }

@@ -54,6 +54,19 @@ fn needKernel() error{SkipZigTest}!void {
     if (emulated()) return testkit.skip("a user-mode emulator lacks some socket options (the drop counter, reuseport BPF)", .{});
 }
 
+/// Whether the kernel takes `UDP_SEGMENT` / `UDP_GRO`: asked of the raw system
+/// call, as `emulated` is, so that a module defect cannot turn a test into a
+/// skip.
+fn kernelTakes(option: u32) bool {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    const value: u32 = if (option == linux.UDP.GRO) 1 else 1200;
+    const set = linux.setsockopt(fd, linux.IPPROTO.UDP, option, std.mem.asBytes(&value), 4);
+    return linux.errno(set) == .SUCCESS;
+}
+
 /// A receive area: `n` slots of `size` octets.
 fn Area(comptime n: usize, comptime size: usize) type {
     return struct {
@@ -217,7 +230,8 @@ test "GSO: one send arrives as equal datagrams, the last shorter" {
     defer rx.close(io);
     var tx = try bind(ip4(1, 0), .{});
     defer tx.close(io);
-    if (!tx.gso) return testkit.skip("this kernel has no UDP_SEGMENT", .{});
+    if (!kernelTakes(linux.UDP.SEGMENT)) return testkit.skip("this kernel has no UDP_SEGMENT", .{});
+    try testing.expect(tx.gso);
     try roundTrip(&tx, &rx, 1050, 100);
     // More than 64 segments, and more than 64 KiB, take several system calls.
     try roundTrip(&tx, &rx, 2000, 10);
@@ -265,7 +279,9 @@ test "GRO: a batch arrives in one message that names its segment size" {
     defer rx.close(io);
     var tx = try bind(ip4(1, 0), .{});
     defer tx.close(io);
-    if (!rx.gro or !tx.gso) return testkit.skip("this kernel has no UDP_GRO / UDP_SEGMENT", .{});
+    if (!kernelTakes(linux.UDP.GRO) or !kernelTakes(linux.UDP.SEGMENT))
+        return testkit.skip("this kernel has no UDP_GRO / UDP_SEGMENT", .{});
+    try testing.expect(rx.gro and tx.gso);
     var data: [1050]u8 = undefined;
     fill(&data);
     const to = ip4(1, portOf(rx.address()));
@@ -331,21 +347,101 @@ test "GSO refused for the message, not the feature: GSO stays on" {
     var tx = try bind(ip4(1, 0), .{});
     defer tx.close(io);
     tx.gso = true;
-    // A segment above any UDP datagram: the plain path refuses it too.
-    var data: [70_000]u8 = @splat(1);
     const to = ip4(1, portOf(rx.address()));
-    try testing.expectError(error.MessageOversize, tx.send(io, .{ .to = &to, .data = &data, .segment_size = 65_530 }));
-    try testing.expect(tx.gso);
+    // EINVAL with a segment that may be above some path's MTU, and EMSGSIZE:
+    // the data goes plain and GSO is tried again next time.
+    for ([_]linux.E{ .INVAL, .MSGSIZE }) |refusal| {
+        tx.gso_fault = refusal;
+        try roundTrip(&tx, &rx, 4200, 1400);
+        try testing.expect(tx.gso);
+    }
     // EINVAL from GSO and then a failing plain send: still on.
     tx.gso_fault = .INVAL;
+    var data: [300]u8 = @splat(1);
     var foreign = ip4(1, 0);
     foreign.ip4.bytes = .{ 192, 0, 2, 1 };
-    try testing.expect(std.meta.isError(tx.send(io, .{ .to = &to, .data = data[0..300], .segment_size = 100, .source = foreign })));
+    try testing.expect(std.meta.isError(tx.send(io, .{ .to = &to, .data = &data, .segment_size = 100, .source = foreign })));
     try testing.expect(tx.gso);
     // Errors that are no refusal of GSO are reported as they are.
     tx.gso_fault = .NETUNREACH;
-    try testing.expectError(error.NetworkUnreachable, tx.send(io, .{ .to = &to, .data = data[0..300], .segment_size = 100 }));
+    try testing.expectError(error.NetworkUnreachable, tx.send(io, .{ .to = &to, .data = &data, .segment_size = 100 }));
     try testing.expect(tx.gso);
+    // The device's refusal and a segment every path carries end it.
+    for ([_]struct { linux.E, u16 }{ .{ .IO, 1400 }, .{ .INVAL, 1232 } }) |case| {
+        tx.gso = true;
+        tx.gso_fault = case[0];
+        try roundTrip(&tx, &rx, 4200, case[1]);
+        try testing.expect(!tx.gso);
+    }
+}
+
+test "trySend: whole datagrams that left, WouldBlock only when none did" {
+    var rx = try bind(ip4(1, 0), roomy);
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    const to = ip4(1, portOf(rx.address()));
+    var data: [100_000]u8 = undefined;
+    fill(&data);
+    var out: [100_000]u8 = undefined;
+    var sizes: [512]usize = undefined;
+    var area: Area(64, 2048) = .{};
+
+    try testing.expectEqual(@as(usize, 4), try tx.trySend(.{ .to = &to, .data = "abcd" }));
+    _ = try drainInto(&rx, &area, &out, 4, &sizes);
+    tx.again_faults = 1;
+    try testing.expectError(error.WouldBlock, tx.trySend(.{ .to = &to, .data = "abcd" }));
+    tx.again_faults = 1;
+    try testing.expectError(error.WouldBlock, tx.trySend(.{ .to = &to, .data = &data, .segment_size = 1000 }));
+    tx.gso = false;
+    tx.again_faults = 1;
+    try testing.expectError(error.WouldBlock, tx.trySend(.{ .to = &to, .data = &data, .segment_size = 1000 }));
+
+    // The buffer fills after the first system call: its datagrams are counted.
+    tx.again_after = 1;
+    tx.again_faults = 1;
+    try testing.expectEqual(@as(usize, 640), try tx.trySend(.{ .to = &to, .data = data[0..1505], .segment_size = 10 }));
+    _ = try drainInto(&rx, &area, &out, 640, &sizes);
+
+    if (kernelTakes(linux.UDP.SEGMENT)) {
+        tx.gso = true;
+        tx.again_after = 1;
+        tx.again_faults = 1;
+        try testing.expectEqual(@as(usize, 64_000), try tx.trySend(.{ .to = &to, .data = &data, .segment_size = 1000 }));
+        _ = try drainInto(&rx, &area, &out, 64_000, &sizes);
+        // GSO refused on the second call: the rest goes plain, nothing twice.
+        tx.gso_after = 1;
+        tx.gso_fault = .IO;
+        try roundTrip(&tx, &rx, 100_000, 1000);
+        try testing.expect(!tx.gso);
+        // And when the plain rest cannot go either, the first part is counted.
+        tx.gso = true;
+        tx.gso_after = 1;
+        tx.again_after = 2;
+        tx.again_faults = 1;
+        try testing.expectEqual(@as(usize, 64_000), try tx.trySend(.{ .to = &to, .data = &data, .segment_size = 1000 }));
+        try testing.expect(tx.gso);
+        _ = try drainInto(&rx, &area, &out, 64_000, &sizes);
+    }
+    // `send` goes on where `trySend` stopped.
+    tx.gso_fault = null;
+    tx.gso = false;
+    tx.again_after = 1;
+    tx.again_faults = 1;
+    try roundTrip(&tx, &rx, 1505, 10);
+    try testing.expectEqual(@as(u8, 0), tx.again_faults);
+}
+
+test "destination port 0 is refused on every path" {
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    const to = ip4(1, 0);
+    try testing.expectError(error.Rejected, tx.send(io, .{ .to = &to, .data = "x" }));
+    try testing.expectError(error.Rejected, tx.trySend(.{ .to = &to, .data = "x" }));
+    var wrapped = Socket.wrap(tx.net, .{ .syscalls = false });
+    try testing.expectError(error.Rejected, wrapped.send(io, .{ .to = &to, .data = "x" }));
+    const there = ip4(1, 9);
+    try testing.expectError(error.OptionUnsupported, wrapped.trySend(.{ .to = &there, .data = "x" }));
 }
 
 test "without GSO: segments still arrive one datagram each" {
@@ -388,10 +484,13 @@ test "every send errno has its error" {
         .{ .PERM, error.AccessDenied },
         .{ .AFNOSUPPORT, error.AddressFamilyUnsupported },
         .{ .ADDRNOTAVAIL, error.AddressUnavailable },
-        .{ .MSGSIZE, error.MessageOversize },
         .{ .NETDOWN, error.NetworkDown },
         .{ .NETUNREACH, error.NetworkUnreachable },
         .{ .HOSTUNREACH, error.HostUnreachable },
+        .{ .HOSTDOWN, error.HostUnreachable },
+        .{ .NONET, error.NetworkUnreachable },
+        .{ .NODEV, error.NetworkUnreachable },
+        .{ .CONNREFUSED, error.ConnectionRefused },
         .{ .NOBUFS, error.SystemResources },
         .{ .NOMEM, error.SystemResources },
         .{ .BADMSG, error.Unexpected },
@@ -503,6 +602,198 @@ test "drop counter: datagrams the kernel dropped are counted" {
     try tx.send(io, .{ .to = &to, .data = &data });
     const after = try rx.receive(io, area.batch(), patience);
     try testing.expectEqual(@as(u32, @intCast(200 - received)), after[0].meta.drops.?);
+}
+
+// ── waiting ─────────────────────────────────────────────────────────────────
+
+fn sendLater(tx: *Socket, to: IpAddress) void {
+    io.sleep(.fromMilliseconds(40), .awake) catch return;
+    tx.send(io, .{ .to = &to, .data = "0123456789", .ecn = .ce }) catch return;
+}
+
+fn expectLate(rx: *const Socket, tx: *Socket, timeout: Io.Timeout) !void {
+    var area: Area(4, 64) = .{};
+    const thread = try std.Thread.spawn(.{}, sendLater, .{ tx, rx.address() });
+    defer thread.join();
+    const got = try rx.receive(io, area.batch(), timeout);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("0123456789", got[0].data);
+    try testing.expectEqual(root.Ecn.ce, got[0].meta.ecn.?);
+    try testing.expectEqualDeep(tx.address(), got[0].from);
+}
+
+fn setNonBlocking(s: *const Socket) void {
+    var o: linux.O = @bitCast(@as(u32, @truncate(linux.fcntl(s.net.handle, linux.F.GETFL, 0))));
+    o.NONBLOCK = true;
+    _ = linux.fcntl(s.net.handle, linux.F.SETFL, @as(u32, @bitCast(o)));
+}
+
+fn receiveForever(s: *const Socket) root.ReceiveError!void {
+    var area: Area(1, 64) = .{};
+    _ = try s.receive(io, area.batch(), .none);
+}
+
+const brief: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(15) } };
+
+test "receive waits for a late datagram: blocking, non-blocking and SO_RCVTIMEO descriptors" {
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    for (0..3) |kind| {
+        var rx = try bind(ip4(1, 0), .{});
+        defer rx.close(io);
+        switch (kind) {
+            0 => {},
+            1 => {
+                setNonBlocking(&rx);
+                rx = Socket.wrap(rx.net, .{});
+            },
+            // std.Io.Threaded calls the EAGAIN of this one unreachable.
+            else => {
+                const limit: linux.timeval = .{ .sec = 0, .usec = 5000 };
+                const rc = linux.setsockopt(rx.net.handle, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&limit), @sizeOf(linux.timeval));
+                try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+                rx = Socket.wrap(rx.net, .{});
+            },
+        }
+        try testing.expectEqual(kind != 0, rx.own_wait);
+        try expectLate(&rx, &tx, .none);
+        try expectLate(&rx, &tx, patience);
+        var area: Area(1, 64) = .{};
+        try testing.expectError(error.Timeout, rx.receive(io, area.batch(), brief));
+
+        var future = io.concurrent(receiveForever, .{&rx}) catch continue;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+        try testing.expectError(error.Canceled, future.cancel(io));
+    }
+}
+
+fn receiveBusy(s: *Socket) !void {
+    var area: Area(1, 64) = .{};
+    const to = s.address();
+    while (true) {
+        try s.send(io, .{ .to = &to, .data = "x" });
+        _ = try s.receive(io, area.batch(), patience);
+    }
+}
+
+test "receive is a cancelation point also when data is always queued" {
+    var s = try bind(ip4(1, 0), .{});
+    defer s.close(io);
+    var future = io.concurrent(receiveBusy, .{&s}) catch return testkit.skip("this Io runs nothing concurrently", .{});
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+    try testing.expectError(error.Canceled, future.cancel(io));
+}
+
+test "a datagram that is waited for reports truncation of payload and control data" {
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    var rx = try bind(ip4(1, 0), .{});
+    defer rx.close(io);
+    rx.control_cap = @sizeOf(linux.cmsghdr);
+    var area: Area(1, 8) = .{};
+    const thread = try std.Thread.spawn(.{}, sendLater, .{ &tx, rx.address() });
+    defer thread.join();
+    const got = try rx.receive(io, area.batch(), .none);
+    try testing.expect(got[0].truncated and got[0].control_truncated);
+    try testing.expectEqualStrings("01234567", got[0].data);
+}
+
+const Raced = struct { got: usize = 0, timed_out: bool = false };
+
+fn race(rx: *const Socket, out: *Raced) void {
+    var area: Area(1, 64) = .{};
+    const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } };
+    if (rx.receive(io, area.batch(), timeout)) |got| {
+        out.got = got.len;
+    } else |err| out.timed_out = err == error.Timeout;
+}
+
+test "two receivers polling one socket: the one that loses the datagram goes on waiting" {
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    var rx = try bind(ip4(1, 0), .{});
+    defer rx.close(io);
+    setNonBlocking(&rx);
+    rx = Socket.wrap(rx.net, .{});
+    for (0..3) |_| {
+        var results: [2]Raced = @splat(.{});
+        const a = try std.Thread.spawn(.{}, race, .{ &rx, &results[0] });
+        const b = try std.Thread.spawn(.{}, race, .{ &rx, &results[1] });
+        const to = rx.address();
+        io.sleep(.fromMilliseconds(30), .awake) catch {};
+        try tx.send(io, .{ .to = &to, .data = "one" });
+        a.join();
+        b.join();
+        try testing.expectEqual(@as(usize, 1), results[0].got + results[1].got);
+        try testing.expect(results[0].timed_out != results[1].timed_out);
+    }
+}
+
+test "a GSO send goes out in calls of up to 64 KiB" {
+    var rx = try bind(ip4(1, 0), .{ .recv_buffer = 4 << 20 });
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    if (!kernelTakes(linux.UDP.GRO) or !kernelTakes(linux.UDP.SEGMENT))
+        return testkit.skip("this kernel has no UDP_GRO / UDP_SEGMENT", .{});
+    const to = rx.address();
+    const data: [100_000]u8 = @splat(3);
+    try tx.send(io, .{ .to = &to, .data = &data, .segment_size = 1400 });
+    // GRO hands over each call's run whole: 46 segments, then the other 26.
+    var area: Area(4, 65536) = .{};
+    var runs: [4]usize = @splat(0);
+    var n: usize = 0;
+    var got: usize = 0;
+    while (got < data.len) {
+        for (try rx.receive(io, area.batch(), patience)) |d| {
+            runs[n] = d.data.len;
+            got += d.data.len;
+            n += 1;
+        }
+    }
+    try testing.expectEqualSlices(usize, &.{ 46 * 1400, 100_000 - 46 * 1400 }, runs[0..n]);
+}
+
+test "a message the kernel refuses with EINVAL is Rejected" {
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    // A multicast address is no source.
+    const to = ip4(1, 9);
+    const group: IpAddress = .{ .ip4 = .{ .bytes = .{ 224, 0, 0, 1 }, .port = 0 } };
+    try testing.expectError(error.Rejected, tx.send(io, .{ .to = &to, .data = "x", .source = group }));
+}
+
+test "a batch built by hand with too few control buffers is cut, not overrun" {
+    var rx = try bind(ip4(1, 0), roomy);
+    defer rx.close(io);
+    var tx = try bind(ip4(1, 0), .{});
+    defer tx.close(io);
+    const to = rx.address();
+    for (0..3) |_| try tx.send(io, .{ .to = &to, .data = "x" });
+    var datagrams: [4]root.Datagram = undefined;
+    var controls: [1]root.Batch.Control = undefined;
+    var buffer: [64]u8 = undefined;
+    const got = try rx.receive(io, .{ .datagrams = &datagrams, .controls = &controls, .buffer = &buffer }, patience);
+    try testing.expectEqual(@as(usize, 1), got.len);
+}
+
+test "a connected socket reports the peer's ICMP refusal by name" {
+    var gone = try bind(ip4(1, 0), .{});
+    const dead = gone.address();
+    gone.close(io);
+    var unconnected = try bind(ip4(1, 0), .{});
+    defer unconnected.close(io);
+    var peer: root.SockAddr = undefined;
+    const len = peer.set(dead);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(unconnected.net.handle, &peer.any, len)));
+    var s = Socket.wrap(unconnected.net, .{});
+    try testing.expect(s.own_wait);
+    var area: Area(1, 64) = .{};
+    try s.send(io, .{ .to = &dead, .data = "x" });
+    try testing.expectError(error.ConnectionRefused, s.receive(io, area.batch(), patience));
+    try s.send(io, .{ .to = &dead, .data = "x" });
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectError(error.ConnectionRefused, s.send(io, .{ .to = &dead, .data = "x" }));
 }
 
 // ── wrap ────────────────────────────────────────────────────────────────────
@@ -692,6 +983,28 @@ test "steering: the payload octet picks the socket whatever the source port" {
     }
 }
 
+test "steering: a closed member's index goes to the last one of the group" {
+    try needKernel();
+    var group: [4]Socket = undefined;
+    try bindGroup(&group, ip4(1, 0), .{ .reuse_port = true });
+    var open: [3]Socket = .{ group[0], group[2], group[3] };
+    defer for (&open) |*s| s.close(io);
+    try group[0].attachCidSteering(.{});
+    const to = group[0].address();
+    group[1].close(io);
+    // Index 1 is now the socket bound last; index 2 is unchanged.
+    for (0..8) |_| {
+        try testing.expectEqual(@as(usize, 2), try sendFresh(&open, &to, &.{ 0x40, 1 }));
+        try testing.expectEqual(@as(usize, 1), try sendFresh(&open, &to, &.{ 0x40, 2 }));
+    }
+    // And no socket has index 3 any more: the hash picks.
+    var hit: [3]bool = @splat(false);
+    for (0..64) |_| hit[try sendFresh(&open, &to, &.{ 0x40, 3 })] = true;
+    var sockets: usize = 0;
+    for (hit) |h| sockets += @intFromBool(h);
+    try testing.expect(sockets > 1);
+}
+
 test "steering: a GSO batch is steered once, by its first datagram" {
     try needKernel();
     var group: [4]Socket = undefined;
@@ -700,7 +1013,9 @@ test "steering: a GSO batch is steered once, by its first datagram" {
     try group[2].attachCidSteering(.{});
     var tx = try bind(ip4(1, 0), .{});
     defer tx.close(io);
-    if (!tx.gso or !group[0].gro) return testkit.skip("this kernel has no UDP_GRO / UDP_SEGMENT", .{});
+    if (!kernelTakes(linux.UDP.GRO) or !kernelTakes(linux.UDP.SEGMENT))
+        return testkit.skip("this kernel has no UDP_GRO / UDP_SEGMENT", .{});
+    try testing.expect(tx.gso and group[0].gro);
     var data: [200]u8 = @splat(0);
     data[0..2].* = .{ 0x40, 1 };
     data[100..102].* = .{ 0x40, 2 };

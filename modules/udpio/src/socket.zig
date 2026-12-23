@@ -14,6 +14,7 @@ const control = @import("control.zig");
 const steer = @import("steer.zig");
 
 const Meta = control.Meta;
+const SockAddr = control.SockAddr;
 const Outgoing = control.Outgoing;
 
 /// Most datagrams one `receive` returns and one system call carries.
@@ -26,7 +27,8 @@ pub const payload_max = 65507;
 pub const DontFragment = enum {
     /// The kernel's default: path MTU discovery from ICMP, fragmentation by it.
     off,
-    /// `IP_PMTUDISC_PROBE`: DF set, ICMP "fragmentation needed" not believed.
+    /// `IP_PMTUDISC_PROBE` / `IPV6_PMTUDISC_PROBE`: not fragmented, ICMP
+    /// "fragmentation needed" not believed.
     /// A datagram above the interface MTU is `error.MessageOversize`.
     probe,
 };
@@ -56,6 +58,10 @@ pub const Options = struct {
 };
 
 pub const WrapOptions = struct {
+    /// With false, a handle that IS a kernel descriptor has to be blocking and
+    /// without `SO_RCVTIMEO`: `std.Io.Threaded` calls EAGAIN unreachable, and
+    /// this mode may not look at the descriptor.
+    ///
     /// false: the handle is not a kernel descriptor, or must not be touched
     /// directly (a simulated `std.Io`, a fiber runtime with its own ring).
     /// Then `receive` is one `std.Io` operation per call and `send` is one
@@ -88,12 +94,26 @@ pub const SendError = error{
     NetworkUnreachable,
     HostUnreachable,
     SystemResources,
-    /// The kernel answered EINVAL or EIO to a plain message.
+    /// A connected socket only: the peer answered an earlier datagram with
+    /// ICMP port unreachable.
+    ConnectionRefused,
+    /// Destination port 0, or EINVAL or EIO from the kernel to a plain message.
     Rejected,
     Unexpected,
 } || Io.Cancelable;
 
-pub const ReceiveError = net.Socket.ReceiveTimeoutError;
+/// What `trySend` can say: it never waits, so also that it would have to.
+pub const TrySendError = SendError || error{
+    WouldBlock,
+    /// A socket wrapped with `.syscalls = false` has no way not to wait.
+    OptionUnsupported,
+};
+
+pub const ReceiveError = net.Socket.ReceiveTimeoutError || error{
+    /// A socket that was connected when wrapped, as in `SendError`. One
+    /// connected afterwards reports it as `Unexpected`.
+    ConnectionRefused,
+};
 
 pub const SteerError = error{ AccessDenied, OptionUnsupported, Unexpected };
 
@@ -108,7 +128,10 @@ pub const Datagram = struct {
     /// The control buffer was too small (`MSG_CTRUNC`): `meta` is incomplete.
     control_truncated: bool,
 
-    /// The datagrams inside `data`.
+    /// The datagrams inside `data`. Look at `truncated` and `control_truncated`
+    /// first: a cut run ends in a short piece that looks like a datagram, and a
+    /// run whose control data was lost looks like one big datagram. Slots under
+    /// 64 KiB with `gro` on are the usual way there.
     pub fn segments(d: *const Datagram) Segments {
         return .{ .rest = d.data, .size = d.meta.segment_size };
     }
@@ -129,7 +152,8 @@ pub const Segments = struct {
     }
 };
 
-/// Where `receive` puts things; all memory is the caller's.
+/// Where `receive` puts things; all memory is the caller's. Make it with
+/// `init`.
 pub const Batch = struct {
     datagrams: []Datagram,
     controls: []Control,
@@ -151,6 +175,8 @@ pub const Batch = struct {
     }
 };
 
+/// One thread may receive while another sends. Two threads sending on one
+/// socket race on `gso`.
 pub const Socket = struct {
     net: net.Socket,
     /// GSO is still tried. Cleared for good by a refusal that a plain send of
@@ -162,10 +188,16 @@ pub const Socket = struct {
     /// not ask for it, and under an emulator without the option).
     drop_counter: bool,
     syscalls: bool,
+    /// `receive` polls instead of waiting through `io`; see there.
+    own_wait: bool = false,
     /// Test seam: the errno every GSO `sendmsg` answers instead of sending.
     gso_fault: if (builtin.is_test) ?linux.E else void = if (builtin.is_test) null else {},
     /// Test seam: how many `sendmsg` calls answer EAGAIN first.
     again_faults: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
+    /// Test seam: how many calls go through before `again_faults` apply.
+    again_after: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
+    /// Test seam: how many GSO sends go through before `gso_fault` applies.
+    gso_after: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
     /// Test seam: the control room `receive` offers, to force `MSG_CTRUNC`.
     control_cap: if (builtin.is_test) usize else void =
         if (builtin.is_test) control.receive_control_len else {},
@@ -180,7 +212,8 @@ pub const Socket = struct {
     }
 
     /// A socket somebody else made. With `syscalls` the features are probed on
-    /// it but no option is set.
+    /// it but no option is set; what `receive` cannot use `std.Io` for
+    /// (non-blocking, `SO_RCVTIMEO`, connected) is looked up here, once.
     pub fn wrap(socket: net.Socket, opts: WrapOptions) Socket {
         return .{
             .net = socket,
@@ -188,6 +221,7 @@ pub const Socket = struct {
             .gro = opts.syscalls and getOption(socket.handle, linux.IPPROTO.UDP, linux.UDP.GRO) == 1,
             .drop_counter = opts.syscalls and getOption(socket.handle, linux.SOL.SOCKET, linux.SO.RXQ_OVFL) == 1,
             .syscalls = opts.syscalls,
+            .own_wait = opts.syscalls and needsOwnWait(socket.handle),
         };
     }
 
@@ -274,33 +308,84 @@ pub const Socket = struct {
     /// Waits for the first datagram (through `io`: cancelable, with `timeout`),
     /// then takes whatever else has already arrived without waiting. Returns
     /// the filled start of `batch.datagrams`; empty only for an empty batch.
+    ///
+    /// A socket that `wrap` found non-blocking, with `SO_RCVTIMEO` (neither of
+    /// which `std.Io.Threaded` can receive on) or connected is waited for here
+    /// instead, in `poll(2)` slices of 10 ms with `io.checkCancel` between
+    /// them: that blocks the calling thread. `wrap` looks once: do not set
+    /// those on `net.handle` afterwards (a non-blocking descriptor received on
+    /// through `std.Io.Threaded` is `unreachable`).
     pub fn receive(s: *const Socket, io: Io, batch: Batch, timeout: Io.Timeout) ReceiveError![]Datagram {
-        if (batch.datagrams.len == 0) return batch.datagrams;
+        // Again: the fields are public, and `init` is what bounds them.
+        const b: Batch = .init(batch.datagrams, batch.controls, batch.buffer);
+        if (b.datagrams.len == 0) return b.datagrams;
+        if (s.own_wait) return s.receivePolling(io, b, timeout);
         var message: net.IncomingMessage = .init;
-        message.control = batch.controls[0].bytes[0..s.controlRoom()];
-        const failed, const count = s.net.receiveManyTimeout(io, (&message)[0..1], batch.slot(0), .{}, timeout);
+        message.control = b.controls[0].bytes[0..s.controlRoom()];
+        const failed, const count = s.net.receiveManyTimeout(io, (&message)[0..1], b.slot(0), .{}, timeout);
         if (failed) |err| return err;
         std.debug.assert(count == 1);
-        batch.datagrams[0] = .{
+        b.datagrams[0] = .{
             .from = message.from,
             .data = message.data,
             .meta = if (s.syscalls) control.decodeControl(message.control) else .{},
             .truncated = message.flags.trunc,
             .control_truncated = s.syscalls and message.flags.ctrunc,
         };
-        if (!s.syscalls) return batch.datagrams[0..1];
-        return batch.datagrams[0 .. 1 + s.drain(batch)];
+        if (!s.syscalls) return b.datagrams[0..1];
+        // An error here is lost: `recvmmsg` has consumed it. An unconnected
+        // socket has none, and a connected one does not come this way unless it
+        // was connected after `wrap`.
+        return b.datagrams[0 .. 1 + (s.drain(b, 1) catch 0)];
     }
 
-    /// Fills the slots from 1 on with what is queued. An error here is left for
-    /// the next `receive` to report.
-    fn drain(s: *const Socket, batch: Batch) usize {
-        const rest = batch.datagrams.len - 1;
-        if (rest == 0) return 0;
+    /// Whether `std.Io` must not be the one to wait on this descriptor.
+    fn needsOwnWait(handle: linux.fd_t) bool {
+        const flags = linux.fcntl(handle, linux.F.GETFL, 0);
+        if (linux.errno(flags) != .SUCCESS) return false;
+        const o: linux.O = @bitCast(@as(u32, @truncate(flags)));
+        if (o.NONBLOCK) return true;
+        var limit: linux.timeval = .{ .sec = 0, .usec = 0 };
+        var len: linux.socklen_t = @sizeOf(linux.timeval);
+        const rc = linux.getsockopt(handle, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&limit), &len);
+        if (linux.errno(rc) == .SUCCESS and (limit.sec != 0 or limit.usec != 0)) return true;
+        // Connected: `std.Io` has no name for the peer's ICMP refusal.
+        var peer: SockAddr = undefined;
+        var peer_len: linux.socklen_t = @sizeOf(SockAddr);
+        return linux.errno(linux.getpeername(handle, &peer.any, &peer_len)) == .SUCCESS;
+    }
+
+    fn receivePolling(s: *const Socket, io: Io, batch: Batch, timeout: Io.Timeout) ReceiveError![]Datagram {
+        const deadline = timeout.toTimestamp(io);
+        var fds = [_]linux.pollfd{.{ .fd = s.net.handle, .events = linux.POLL.IN, .revents = 0 }};
+        while (true) {
+            try io.checkCancel();
+            const n = try s.drain(batch, 0);
+            if (n != 0) return batch.datagrams[0..n];
+            var slice: i32 = 10;
+            if (deadline) |d| {
+                const left = d.durationFromNow(io).raw;
+                if (left.toNanoseconds() <= 0) return error.Timeout;
+                slice = @intCast(std.math.clamp(left.toMilliseconds(), 1, 10));
+            }
+            const rc = linux.poll(&fds, 1, slice);
+            switch (linux.errno(rc)) {
+                .SUCCESS, .INTR => {},
+                .NOMEM => return error.SystemResources,
+                else => return error.Unexpected,
+            }
+        }
+    }
+
+    /// Fills the slots from `first` on with what is queued, without waiting;
+    /// returns how many.
+    fn drain(s: *const Socket, batch: Batch, first: usize) ReceiveError!usize {
+        const count = batch.datagrams.len - first;
+        if (count == 0) return 0;
         var headers: [batch_max]linux.mmsghdr = undefined;
         var names: [batch_max]SockAddr = undefined;
         var vectors: [batch_max]std.posix.iovec = undefined;
-        for (headers[0..rest], names[0..rest], vectors[0..rest], 1..) |*h, *name, *vector, i| {
+        for (headers[0..count], names[0..count], vectors[0..count], first..) |*h, *name, *vector, i| {
             const slot = batch.slot(i);
             vector.* = .{ .base = slot.ptr, .len = slot.len };
             h.* = .{ .len = 0, .hdr = .{
@@ -314,11 +399,11 @@ pub const Socket = struct {
             } };
         }
         while (true) {
-            const rc = linux.recvmmsg(s.net.handle, &headers, @intCast(rest), linux.MSG.DONTWAIT, null);
+            const rc = linux.recvmmsg(s.net.handle, &headers, @intCast(count), linux.MSG.DONTWAIT, null);
             switch (linux.errno(rc)) {
                 .SUCCESS => {
                     const n: usize = rc;
-                    for (headers[0..n], names[0..n], 1..) |*h, *name, i| {
+                    for (headers[0..n], names[0..n], first..) |*h, *name, i| {
                         batch.datagrams[i] = .{
                             .from = name.get(),
                             .data = batch.slot(i)[0..h.len],
@@ -330,7 +415,11 @@ pub const Socket = struct {
                     return n;
                 },
                 .INTR => continue,
-                else => return 0,
+                .AGAIN => return 0,
+                .CONNREFUSED => return error.ConnectionRefused,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                .NETDOWN => return error.NetworkDown,
+                else => return error.Unexpected,
             }
         }
     }
@@ -339,41 +428,86 @@ pub const Socket = struct {
     /// consecutive datagrams of that size: by GSO where the kernel and the
     /// device take it, else one message per segment. Data beyond 64 segments or
     /// 64 KiB goes in several system calls. After an error some datagrams may
-    /// have left.
+    /// have left (`trySend` tells how many).
+    ///
+    /// An error concerns this `m` (its destination, source, interface or size);
+    /// a server drops the reply and goes on.
     ///
     /// ⚠ When the send buffer is full this blocks the calling THREAD in
     /// `poll(2)` (10 ms slices, `io.checkCancel` between them), not through
-    /// `io`. A fiber runtime has to submit its own `sendmsg` with the octets of
-    /// `encodeControl`, or wrap the socket with `.syscalls = false`.
+    /// `io`. A fiber runtime uses `trySend` with its own wait, submits its own
+    /// `sendmsg` with `encodeControl`, or wraps the socket with
+    /// `.syscalls = false`.
     pub fn send(s: *Socket, io: Io, m: Outgoing) SendError!void {
-        const size: usize = m.segment_size;
-        const segmented = size != 0 and m.data.len > size;
+        // The kernel answers EINVAL, which `std.Io` takes for a bug.
+        if (m.to.getPort() == 0) return error.Rejected;
         if (!s.syscalls) return s.sendThroughIo(io, m);
-        if (!segmented) return s.sendOne(io, m);
-
-        const per_call = @max(1, @min(segments_max, payload_max / size));
-        var rest = m.data;
-        while (s.gso and rest.len != 0 and per_call > 1) {
-            var chunk = m;
-            chunk.data = rest[0..@min(rest.len, per_call * size)];
-            s.sendOne(io, chunk) catch |err| switch (err) {
-                error.Rejected => {
-                    // EINVAL has two meanings: no GSO here, or this message is
-                    // wrong (a segment above the MTU). Only if plain messages
-                    // go through is it the former.
-                    try s.sendPlain(io, m, rest);
-                    s.gso = false;
-                    return;
+        var rest = m;
+        while (true) {
+            const n = s.trySend(rest) catch |err| switch (err) {
+                error.WouldBlock => {
+                    try s.waitWritable(io);
+                    continue;
                 },
+                // Only without `syscalls`, which went the other way above.
+                error.OptionUnsupported => return error.Unexpected,
                 else => |e| return e,
             };
-            rest = rest[chunk.data.len..];
+            rest.data = rest.data[n..];
+            if (rest.data.len == 0) return;
         }
-        if (rest.len != 0) try s.sendPlain(io, m, rest);
     }
 
-    /// One `sendmsg`.
-    fn sendOne(s: *Socket, io: Io, m: Outgoing) SendError!void {
+    /// `send` without waiting. Returns how many octets of `m.data` left, always
+    /// whole datagrams; the caller sends `m.data[n..]` again when `n` is short.
+    /// `error.WouldBlock` and every other error only when nothing left: after a
+    /// partial send the count is returned, and the next call meets the cause if
+    /// it is still there.
+    pub fn trySend(s: *Socket, m: Outgoing) TrySendError!usize {
+        if (m.to.getPort() == 0) return error.Rejected;
+        if (!s.syscalls) return error.OptionUnsupported;
+        const size: usize = m.segment_size;
+        const segmented = size != 0 and m.data.len > size;
+        if (!segmented) return switch (try s.sendOne(m)) {
+            .SUCCESS => m.data.len,
+            .AGAIN => error.WouldBlock,
+            else => |e| sendErrno(e),
+        };
+
+        const per_call = @max(1, @min(segments_max, payload_max / size));
+        var sent: usize = 0;
+        var refused: linux.E = .SUCCESS;
+        while (s.gso and sent < m.data.len and per_call > 1) {
+            var chunk = m;
+            chunk.data = m.data[sent..][0..@min(m.data.len - sent, per_call * size)];
+            const e = try s.sendOne(chunk);
+            switch (e) {
+                .SUCCESS => sent += chunk.data.len,
+                // No GSO here, or this message is wrong (a segment above the
+                // MTU is EINVAL or EMSGSIZE, and plain messages may fragment).
+                .INVAL, .IO, .MSGSIZE => {
+                    refused = e;
+                    break;
+                },
+                else => {
+                    if (sent != 0) return sent;
+                    return if (e == .AGAIN) error.WouldBlock else sendErrno(e);
+                },
+            }
+        }
+        if (sent == m.data.len) return sent;
+        const plain = s.sendPlain(m, m.data[sent..]) catch |err| {
+            if (sent != 0) return sent;
+            return err;
+        };
+        // Given up for good only when the refusal cannot have been about the
+        // MTU: EIO is the device, and every path carries 1232 octets.
+        if (refused == .IO or (refused == .INVAL and size <= 1232)) s.gso = false;
+        return sent + plain;
+    }
+
+    /// One `sendmsg`; the errno, never EINTR.
+    fn sendOne(s: *Socket, m: Outgoing) control.EncodeError!linux.E {
         var buffer: control.SendControl align(linux.cmsg_align) = undefined;
         const ancillary = try control.encodeControl(&buffer, m);
         const segmented = m.segment_size != 0 and m.data.len > m.segment_size;
@@ -392,22 +526,18 @@ pub const Socket = struct {
             var e: linux.E = undefined;
             if (s.injectAgain()) {
                 e = .AGAIN;
-            } else if (builtin.is_test and segmented and s.gso_fault != null) {
-                e = s.gso_fault.?;
+            } else if (s.injectGso(segmented)) |fault| {
+                e = fault;
             } else {
                 e = linux.errno(linux.sendmsg(s.net.handle, &header, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL));
             }
-            switch (e) {
-                .SUCCESS => return,
-                .INTR => {},
-                .AGAIN => try s.waitWritable(io),
-                else => return sendErrno(e),
-            }
+            if (e != .INTR) return e;
         }
     }
 
-    /// `rest` of `m.data` as one message per segment, with `sendmmsg`.
-    fn sendPlain(s: *Socket, io: Io, m: Outgoing, rest: []const u8) SendError!void {
+    /// `rest` of `m.data` as one message per segment, with `sendmmsg`; returns
+    /// the octets that left, an error only when none did.
+    fn sendPlain(s: *Socket, m: Outgoing, rest: []const u8) TrySendError!usize {
         const size: usize = m.segment_size;
         var one = m;
         one.segment_size = 0;
@@ -447,18 +577,36 @@ pub const Socket = struct {
                     left = left[v.len..];
                 },
                 .INTR => {},
-                .AGAIN => try s.waitWritable(io),
-                else => return sendErrno(e),
+                else => {
+                    if (left.len != rest.len) break;
+                    return if (e == .AGAIN) error.WouldBlock else sendErrno(e);
+                },
             }
         }
+        return rest.len - left.len;
     }
 
     /// Test seam: whether this system call is to answer EAGAIN.
     fn injectAgain(s: *Socket) bool {
         if (!builtin.is_test) return false;
         if (s.again_faults == 0) return false;
+        if (s.again_after != 0) {
+            s.again_after -= 1;
+            return false;
+        }
         s.again_faults -= 1;
         return true;
+    }
+
+    /// Test seam: the errno this GSO send is to answer, if any.
+    fn injectGso(s: *Socket, segmented: bool) ?linux.E {
+        if (!builtin.is_test) return null;
+        if (!segmented or s.gso_fault == null) return null;
+        if (s.gso_after != 0) {
+            s.gso_after -= 1;
+            return null;
+        }
+        return s.gso_fault;
     }
 
     fn waitWritable(s: *const Socket, io: Io) SendError!void {
@@ -507,7 +655,9 @@ pub const Socket = struct {
     /// Makes the kernel pick the socket of this `SO_REUSEPORT` group by one
     /// octet of the payload (see `Steering`); the program belongs to the group,
     /// so attaching it once, on any member, is enough. No privilege needed.
-    /// Socket index = order of `bind`, and it shifts when a member closes.
+    ///
+    /// Socket index = order of `bind`. When a member closes, the LAST member of
+    /// the group takes its index (`socket(7)`); no other index changes.
     ///
     /// ⚠ With GRO on the receiving socket, a GSO batch or a coalesced run is
     /// steered once, by its FIRST datagram. A peer that packs datagrams naming
@@ -541,8 +691,10 @@ fn sendErrno(e: linux.E) SendError {
         .ADDRNOTAVAIL => error.AddressUnavailable,
         .MSGSIZE => error.MessageOversize,
         .NETDOWN => error.NetworkDown,
-        .NETUNREACH => error.NetworkUnreachable,
-        .HOSTUNREACH => error.HostUnreachable,
+        // NODEV: the interface index of an old datagram, and it is gone.
+        .NETUNREACH, .NONET, .NODEV => error.NetworkUnreachable,
+        .HOSTUNREACH, .HOSTDOWN => error.HostUnreachable,
+        .CONNREFUSED => error.ConnectionRefused,
         .NOBUFS, .NOMEM => error.SystemResources,
         .INVAL, .IO => error.Rejected,
         else => error.Unexpected,
@@ -568,55 +720,7 @@ fn hasSegment(fd: linux.fd_t) bool {
     return getOption(fd, linux.IPPROTO.UDP, linux.UDP.SEGMENT) != null;
 }
 
-const SockAddr = extern union {
-    any: linux.sockaddr,
-    in: linux.sockaddr.in,
-    in6: linux.sockaddr.in6,
-
-    fn set(s: *SockAddr, a: IpAddress) linux.socklen_t {
-        switch (a) {
-            .ip4 => |ip4| {
-                s.in = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @as(*align(1) const u32, @ptrCast(&ip4.bytes)).* };
-                return @sizeOf(linux.sockaddr.in);
-            },
-            .ip6 => |ip6| {
-                s.in6 = .{
-                    .port = std.mem.nativeToBig(u16, ip6.port),
-                    .flowinfo = ip6.flow,
-                    .addr = ip6.bytes,
-                    .scope_id = ip6.interface.index,
-                };
-                return @sizeOf(linux.sockaddr.in6);
-            },
-        }
-    }
-
-    fn get(s: *const SockAddr) IpAddress {
-        if (s.any.family == linux.AF.INET6) return .{ .ip6 = .{
-            .port = std.mem.bigToNative(u16, s.in6.port),
-            .bytes = s.in6.addr,
-            .flow = s.in6.flowinfo,
-            .interface = .{ .index = s.in6.scope_id },
-        } };
-        return .{ .ip4 = .{
-            .port = std.mem.bigToNative(u16, s.in.port),
-            .bytes = @as(*const [4]u8, @ptrCast(&s.in.addr)).*,
-        } };
-    }
-};
-
-test "socket addresses keep every field, port in network order" {
-    var a: SockAddr = undefined;
-    const six: IpAddress = .{ .ip6 = .{ .port = 0x1234, .bytes = @splat(7), .flow = 0x55, .interface = .{ .index = 9 } } };
-    try std.testing.expectEqual(@as(linux.socklen_t, @sizeOf(linux.sockaddr.in6)), a.set(six));
-    try std.testing.expectEqualDeep(six, a.get());
-    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, std.mem.asBytes(&a.in6.port));
-    const four: IpAddress = .{ .ip4 = .{ .port = 0x1234, .bytes = .{ 127, 0, 0, 3 } } };
-    try std.testing.expectEqual(@as(linux.socklen_t, @sizeOf(linux.sockaddr.in)), a.set(four));
-    try std.testing.expectEqualDeep(four, a.get());
-    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, std.mem.asBytes(&a.in.port));
-}
-
 test {
     _ = @import("socket_test.zig");
+    _ = @import("netns_test.zig");
 }

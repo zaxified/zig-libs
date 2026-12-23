@@ -6,7 +6,7 @@
 
 **Scope:** core — quinn-udp 0.6.3 (surveyed 2026-12-23)
 
-**Audit:** review none · mutation 2026-12-23 (112/120, 8 eq) · src 2bae483bf7d63193
+**Audit:** review none · mutation 2026-12-23 (138/147, 9 eq) · src aba41a6dd556a642
 
 **Hardening:** fuzz 2026-12-23 (200,000-run budget per harness clean, UDPIO_FUZZ) · ct n/a — the module holds no secret
 
@@ -26,8 +26,8 @@ Surveyed 2026-12-23 against quinn-udp 0.6.3 (MIT OR Apache-2.0), source read for
 | ECN in and out, destination address and interface in, source address out | done |
 | IPv4-mapped destinations on a dual-stack socket | done |
 | `IP_PMTUDISC_PROBE` | done (`dont_fragment`) |
-| `IPV6_DONTFRAG` in addition to the probe mode | backlog |
-| GSO refused (EIO, EINVAL): stop using it | done, and only when plain messages then go through: a segment above the MTU also answers EINVAL and does not switch GSO off |
+| `IPV6_DONTFRAG` in addition to the probe mode | not needed: `IPV6_PMTUDISC_PROBE` already refuses above the interface MTU (tested in a network namespace) |
+| GSO refused (EIO, EINVAL): stop using it | done: the message goes plain (also on EMSGSIZE); GSO stays off after EIO, and after EINVAL only for segments of at most 1232 octets, which no MTU explains |
 | retry without `IP_TOS` on EINVAL (old kernels) | not done: no kernel this collection targets refuses it |
 | `EMSGSIZE` swallowed on send | not done: reported as `MessageOversize` |
 | receive timestamps (`SO_TIMESTAMPNS`) | backlog |
@@ -42,10 +42,10 @@ shield, three rounds, medians; CPU seconds per GB of each side's volume, sender 
 
 | mode | ours send / recv | quinn-udp send / recv | datagrams/s ours / quinn-udp |
 |---|---|---|---|
-| plain (one `sendmsg` each) | 4.70 / 3.46 | 4.34 / 3.38 | 0.177 M / 0.192 M |
-| `sendmmsg` (GSO off) | 3.64 / 2.61 | (no such mode) | 0.229 M / - |
-| GSO | 0.495 / 0.489 | 0.477 / 0.637 | 1.68 M / 1.31 M |
-| GSO + GRO | 0.175 / 0.112 | 0.179 / 0.130 | 4.73 M / 4.66 M |
+| plain (one `sendmsg` each) | 4.76 / 3.46 | 4.37 / 3.44 | 0.175 M / 0.191 M |
+| `sendmmsg` (GSO off) | 3.71 / 2.64 | (no such mode) | 0.225 M / - |
+| GSO | 0.492 / 0.489 | 0.484 / 0.660 | 1.68 M / 1.27 M |
+| GSO + GRO | 0.178 / 0.115 | 0.183 / 0.131 | 4.68 M / 4.55 M |
 
 The worst ratio is the plain send (1.09). In the GSO row quinn-udp's receiver drops about a quarter of the datagrams.
 Program: `tools/bench.zig` and `tools/rust_bench/`.
@@ -55,8 +55,13 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
 - `bind` makes the socket with raw system calls (the options that must precede `bind` have no place in
   `std.Io.net`'s `BindOptions`) and wraps the handle in a `std.Io.net.Socket`.
 - `receive` waits for the first message through `io.operateTimeout`, so cancelation and timeouts are `std.Io`'s, then
-  drains the queue with one `recvmmsg(MSG_DONTWAIT)`. Each slot has its own equal share of the caller's buffer;
+  drains the queue with one `recvmmsg(MSG_DONTWAIT)`. `std.Io.Threaded` calls EAGAIN unreachable there and has no name
+  for ECONNREFUSED, so `wrap` marks a socket that is non-blocking, has `SO_RCVTIMEO` or is connected, and `receive`
+  waits for it with `poll(2)` and `io.checkCancel` instead. The check is at `wrap`, not per call: per wait it cost up
+  to a third of the receive side's CPU. Each slot has its own equal share of the caller's buffer;
   `std`'s `receiveManyTimeout` packs messages into one buffer and would truncate a GRO run.
+- `trySend` never waits and counts what left; `send` is `trySend` plus the wait. A multi-destination batch is not
+  offered.
 - `send` calls `sendmsg`/`sendmmsg` itself: `std.Io`'s send treats EINVAL as a programmer bug and has no name for EIO,
   and both are ordinary answers to GSO. On EAGAIN it polls in 10 ms slices with `io.checkCancel`; this blocks the
   calling thread, not the `io` task.
@@ -70,6 +75,7 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
 - **Steering and GRO:** a GSO batch, or datagrams GRO has coalesced, are steered once, by the first datagram. A peer
   that puts datagrams naming different sockets into one batch reaches one socket with all of them. A server routes
   every segment again after `receive` and hands the strays over.
+- A group member that closes gives its index to the last member (`socket(7)`); tested.
 - A socket wrapped with `.syscalls = false` uses `std.Io` operations only, for simulated `Io`s and fiber runtimes.
 
 ## Threat model / out of scope
@@ -87,21 +93,21 @@ full send buffer through test seams, and steer four sockets against the unfilter
 octets, and `encodeControl`, `Segments` and `Batch.init` on any sizes. The kernel's refusal of GSO by a device
 without the offload is not reproduced on loopback: it is forced by the seam.
 
-**Mutation 2026-12-23** (whole module, 120 mutants over `control.zig`, `socket.zig`, `steer.zig`, ReleaseSafe):
-the first run left 22 survivors and asked for tests of the wrapped-socket probes, the plain send path's source and
-ECN, every send errno and the address conversion; on the last run 112 are killed and 8 are equivalent (six of
-them change only the number of system calls, one a loop bound, one adds a `UDP_SEGMENT` message that segments
-nothing), none open.
+**Mutation 2026-12-23** (whole module, 147 mutants over `control.zig`, `socket.zig`, `steer.zig`, ReleaseSafe): 138
+killed, 9 equivalent, none open. The equivalent ones change only the number or kind of waiting and batching system
+calls, or add a branch whose other arm gives the same answer (the port check of `trySend` against the kernel's EINVAL,
+for one).
 
-**Source re-pin 2026-12-23 (no run, `46aabf5502e52281` → `2bae483bf7d63193`):** only `fuzz_test.zig` changed (a
-`testing.fuzz` target over `decodeControl`).
+Tests that need an interface MTU run in a forked child with its own user and network namespace and skip by name where
+that is not permitted.
 
 ## Backlog / deferred
 
 - **Receive timestamps** (`SO_TIMESTAMPNS`): a field of `Meta` and an option; needed for delay measurement.
 - **ICMP errors** (`IP_RECVERR` and the error queue): a caller that wants them for path MTU discovery. Deliberately
   not on by default: the probe mode exists not to believe them.
-- **`IPV6_DONTFRAG`** beside the probe mode, so an IPv6 datagram above the interface MTU is refused, not fragmented.
+- **Send to several destinations in one system call** (`sendmmsg` over many `Outgoing`): a server with many
+  connections pays one call per datagram run today.
 - **Plain send is 1.09× quinn-udp** per datagram; not profiled.
 
 ## Anchoring

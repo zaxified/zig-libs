@@ -34,9 +34,14 @@ var datagrams: [16]udpio.Datagram = undefined;
 var controls: [16]udpio.Batch.Control = undefined;
 var buffer: [16 * 65536]u8 = undefined; // 64 KiB a slot because of GRO
 for (try s.receive(io, .init(&datagrams, &controls, &buffer), .none)) |*d| {
+    if (d.truncated or d.control_truncated) continue;
     var it = d.segments();
     while (it.next()) |datagram| {
-        try s.send(io, .{ .to = &d.from, .data = datagram, .source = d.meta.local });
+        // One peer's datagram can make its reply fail; drop that reply only.
+        s.send(io, .{ .to = &d.from, .data = datagram, .source = d.meta.local }) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => std.log.debug("reply to {f}: {t}", .{ d.from, err }),
+        };
     }
 }
 ```
@@ -48,17 +53,32 @@ workers (`zig build run-example-udpio`).
 
 - **`send` blocks the calling thread** in `poll(2)` when the send buffer is
   full, in 10 ms slices with `io.checkCancel` between them; it does not block
-  through `io`. A fiber-based `std.Io` has to submit its own `sendmsg` and
-  `recvmsg` with `encodeControl` / `decodeControl`, or use the next point.
+  through `io`. **`trySend` never waits**: it returns how many octets left (whole
+  datagrams), or `error.WouldBlock` when none did. A fiber-based `std.Io` uses
+  it with its own wait, submits its own `sendmsg` and `recvmsg` with
+  `encodeControl` / `decodeControl` / `SockAddr`, or uses the next point.
+- **`receive` waits through `std.Io`**, except on a socket that `wrap` found
+  non-blocking, with `SO_RCVTIMEO` or connected, which it polls itself (the
+  thread blocks). `wrap` looks once: do not set these on `net.handle` later.
+- **Send errors are per datagram.** Port 0, a broadcast or multicast address as
+  the source (`meta.local` is the address the request was sent to, so it may be
+  one), an interface that is gone: drop the reply and go on.
+- **One thread may receive while another sends.** Two threads sending on one
+  `Socket` race.
 - **`Socket.wrap(socket, .{ .syscalls = false })`** goes through `std.Io`
   operations only: for a simulated `Io` or a handle that is not a kernel
   descriptor. One message per receive, one per segment on send; no ECN, source
-  address, GSO, GRO, metadata or steering.
+  address, GSO, GRO, metadata or steering. A real descriptor given this way has
+  to be blocking and without `SO_RCVTIMEO` (`std.Io.Threaded` cannot take
+  EAGAIN).
 - **Steering and GRO:** a GSO batch or a coalesced run is steered once, by its
   first datagram. Route every segment again after `receive` and hand over the
   ones that name another worker.
-- **Socket index = order of `bind`**, and it shifts when a member closes.
-- With GRO on, give every slot 64 KiB; a smaller one truncates.
+- **Socket index = order of `bind`.** When a member closes, the last member of
+  the group takes its index (`socket(7)`); the others keep theirs. A map from
+  worker ids to indices has to follow that.
+- With GRO on, give every slot 64 KiB; a smaller one truncates, and the last
+  piece of a truncated run looks like a datagram: check `truncated`.
 
 Provenance: written from the Linux manual pages (`udp(7)`, `ip(7)`, `ipv6(7)`,
 `socket(7)`, `cmsg(3)`) and the public kernel ABI headers (constants);

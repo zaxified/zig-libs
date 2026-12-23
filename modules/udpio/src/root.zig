@@ -30,6 +30,7 @@ pub const Datagram = socket.Datagram;
 pub const Segments = socket.Segments;
 pub const BindError = socket.BindError;
 pub const SendError = socket.SendError;
+pub const TrySendError = socket.TrySendError;
 pub const ReceiveError = socket.ReceiveError;
 pub const SteerError = socket.SteerError;
 pub const batch_max = socket.batch_max;
@@ -38,6 +39,7 @@ pub const payload_max = socket.payload_max;
 
 pub const Outgoing = control.Outgoing;
 pub const Meta = control.Meta;
+pub const SockAddr = control.SockAddr;
 pub const Ecn = control.Ecn;
 pub const EncodeError = control.EncodeError;
 pub const ReceiveControl = control.ReceiveControl;
