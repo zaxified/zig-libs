@@ -442,6 +442,20 @@ test "links by key" {
     try testing.expectEqual(7, Link.to(7).row());
 }
 
+test "links by key: many keys, each parent is its own key and no other" {
+    // Enough rows that the key table's short fingerprints collide, so a
+    // comparison that trusted the hash alone would join different keys.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var keys: [1000][]const u8 = undefined;
+    var parents: [1000]?[]const u8 = undefined;
+    for (&keys, 0..) |*k, i| k.* = try a.print("k{d}", .{i});
+    for (&parents, 0..) |*p, i| p.* = if (i == 0) null else keys[i - 1];
+    const links = try link(a, &keys, &parents);
+    for (links[1..], 0..) |l, i| try testing.expectEqual(Link.to(@intCast(i)), l);
+}
+
 test "closed rows hide theirs" {
     var f = try make(&.{ -1, 0, -1, 1, 0, 2 });
     defer f.deinit(testing.allocator);

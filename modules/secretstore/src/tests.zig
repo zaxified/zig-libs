@@ -624,6 +624,19 @@ test "get: the bodies of the calls" {
     try testing.expect(k.done());
 }
 
+test "put: a label longer than a message is refused before the bus is asked" {
+    const label = try gpa.alloc(u8, dbus.max_message + 1);
+    defer gpa.free(label);
+    @memset(label, 'l');
+    var p = try Peer.init();
+    defer p.deinit();
+    var c: Client = undefined;
+    try c.init(&p);
+    defer c.deinit();
+    // The peer has no answer to give: asking it would be `BusFailed`.
+    try testing.expectError(error.MessageTooLarge, service.putInto(&c.bus, false, id, label, "s3cret"));
+}
+
 test "put: the body, for every length of the label" {
     // the dict entries are 8-aligned wherever the label ends
     const label = "abcdefghijklmnop";

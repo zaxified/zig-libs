@@ -2341,6 +2341,14 @@ test "multipartBody: the edges of the name length, of the MIME bytes, and a boun
     try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-1", in_type.content_type);
 }
 
+test "multipartBody: a zero after the boundary stem takes only boundary 0" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // "...-01" contains boundary 0 and not boundary 1
+    const mp = try multipartBody(arena.allocator(), .{ .filename = "f", .mime_type = "text/plain", .data = "----llmclient-boundary-01" });
+    try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-1", mp.content_type);
+}
+
 test "multipartBody: the closing delimiter, the blank line before the data and the leading dashes are the RFC 2046 ones" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

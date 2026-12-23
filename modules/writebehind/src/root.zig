@@ -2133,6 +2133,30 @@ test "a cancellation ends the flushAll wait and stays pending for the caller" {
     try testing.expectEqual(@as(usize, 1), c.pendingCount());
 }
 
+test "a cancellation ends the wait of a put at capacity and stays pending for the caller" {
+    var rig: FailRig = undefined;
+    rig.init(.{ .gpa = testing.allocator, .reject_key = "k" });
+    defer rig.deinit();
+    const io = rig.threaded.io();
+    const c = try rig.open(0);
+    defer c.deinitNoFlush();
+    c.max_unflushed = 1;
+    c.put_block_ns = 5 * std.time.ns_per_s; // ends the test where cancel is lost
+    try c.put("k", "v");
+
+    const Task = struct {
+        fn run(coord: *Coordinator, task_io: std.Io) bool {
+            coord.put("other", "w") catch {};
+            task_io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    var future = try io.concurrent(Task.run, .{ c, io });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expect(future.cancel(io)); // the request survived the wait
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+}
+
 test "F2: a durably-flushed delete's tombstone is reclaimed, and the stale cache entry with it" {
     var rig: Rig = undefined;
     rig.init();

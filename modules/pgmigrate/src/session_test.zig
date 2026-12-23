@@ -68,6 +68,8 @@ pub const Fake = struct {
     c: *pg.conn.Conn = undefined,
     /// The transaction under way has `SET LOCAL pgmigrate.in_file`.
     marked: bool = false,
+    /// A session-wide `SET pgmigrate.in_file`, which outlives the transaction.
+    session_marked: bool = false,
     /// An index of the name asked for is invalid.
     invalid_index: bool = false,
     /// Clean-up statements that ran where a cancellation could reach them.
@@ -325,11 +327,18 @@ pub const Fake = struct {
             s.status = 'T';
             return s.complete("BEGIN");
         }
+        // A file that marks the whole session and then ends its transaction.
+        if (eql(u8, sql, "SET pgmigrate.in_file = 'on'; COMMIT")) {
+            s.session_marked = true;
+            s.marked = false;
+            s.status = 'I';
+            return s.complete("COMMIT");
+        }
         if (eql(u8, sql, "SET LOCAL pgmigrate.in_file = 'on'")) {
             s.marked = true;
             return s.complete("SET");
         }
-        if (std.mem.find(u8, sql, "current_setting('pgmigrate.in_file'") != null) return s.rows(1, &.{&.{flag(s.marked)}});
+        if (std.mem.find(u8, sql, "current_setting('pgmigrate.in_file'") != null) return s.rows(1, &.{&.{flag(s.marked or s.session_marked)}});
         // A file that ends its transaction and begins another.
         if (std.mem.find(u8, sql, "COMMIT; BEGIN") != null) {
             s.marked = false;
@@ -1260,6 +1269,15 @@ test "a file that commits and begins again is TransactionEnded, not recorded" {
     try testing.expectError(error.TransactionEnded, pgmigrate.apply(rig.c, &one, .{}, null));
     try testing.expectEqual(@as(usize, 0), rig.f.history.items.len);
     try testing.expectEqual(@as(usize, 0), rig.f.pending.items.len);
+}
+
+test "a file that sets the mark for the session and commits is TransactionEnded" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    const one = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "SET pgmigrate.in_file = 'on'; COMMIT" }});
+    try testing.expectError(error.TransactionEnded, pgmigrate.apply(rig.c, &one, .{}, null));
+    try testing.expectEqual(@as(usize, 0), rig.f.history.items.len);
 }
 
 test "a file outside a transaction that opens one is TransactionEnded, not recorded" {
