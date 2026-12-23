@@ -262,6 +262,8 @@ Design references: none beyond the BIP341 specification text itself,
 
 **No-panic sweep 2026-12-22.** Every pub entry point was read for caller-contract asserts, unchecked indices and unbounded work. Fixed (MED, test fails before, passes after, `src/panic_test.zig` and `tree_test.zig`): `controlBlock`/`controlBlockLen` (assert and unchecked `leaves[i]`), a shared-child `Node` DAG expanding to `2^depth` leaves (now `max_leaves`/`TooManyLeaves`), a hand-built `ControlBlock` with a ragged `path` (out-of-range read in `merkleRoot`/`verifyCommitment`).
 
+**Leaf index width (2026-12-23).** `huffmanLeaves` narrows a leaf index to `u32` after refusing more than `max_leaves` (65 536) leaves, so the cast cannot fail.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `huffmanLeaves` casts the leaf index to `u32`; unreachable now that `max_leaves` bounds it.
+Nothing open.
