@@ -788,8 +788,6 @@ pub const CertIdIterator = struct {
 /// garbage, an empty `requestList` and every non-DER encoding the response
 /// parser rejects; the request's `CertID`s are decoded on iteration.
 pub fn parseRequest(bytes: []const u8) ParseError!Request {
-    // The walkers keep positions as `u32`.
-    if (bytes.len > std.math.maxInt(u32)) return error.Malformed;
     const outer = try el(bytes, 0);
     try wantTag(outer, TAG_SEQUENCE);
     if (outer.slice.end != bytes.len) return error.Malformed;
@@ -1256,8 +1254,6 @@ pub const ParseError = error{Malformed};
 /// Bounds-checked DER decode of an `OCSPResponse`. Never allocates, never
 /// panics on malformed input, rejects trailing garbage past the outer SEQUENCE.
 pub fn parseResponse(bytes: []const u8) ParseError!Response {
-    // The walkers keep positions as `u32`.
-    if (bytes.len > std.math.maxInt(u32)) return error.Malformed;
     const outer = try el(bytes, 0);
     try wantTag(outer, TAG_SEQUENCE);
     if (outer.slice.end != bytes.len) return error.Malformed; // no trailing garbage
@@ -2158,9 +2154,12 @@ test "daysFromCivil: a month past 14 wraps within the year, as it always did" {
 
 test "an input of 4 GiB or more is Malformed before any octet is read" {
     if (@sizeOf(usize) <= 4) return error.SkipZigTest;
-    // Only the length is looked at; the slice points at one real octet.
-    var one = [_]u8{0x30};
-    const huge = @as([*]const u8, &one)[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    // The walkers keep positions as `u32`; a longer input never reaches them,
+    // because no element may end past 4 GiB and the outer one must end at
+    // `bytes.len`. Only the header is real: a SEQUENCE claiming 2^32 - 1 content octets,
+    // whose end does not fit a `u32` although it is inside the slice.
+    var header = [_]u8{ 0x30, 0x84, 0xff, 0xff, 0xff, 0xff };
+    const huge = @as([*]const u8, &header)[0 .. @as(usize, std.math.maxInt(u32)) + 16];
     try std.testing.expectError(error.Malformed, parseResponse(huge));
     try std.testing.expectError(error.Malformed, parseRequest(huge));
 }

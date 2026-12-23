@@ -355,6 +355,10 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 
 ## Backlog / deferred
 
+**No length guard for 4 GiB inputs (2026-12-23).** The walkers keep positions as `u32`, but `parseResponse` /
+`parseRequest` accept only an outer SEQUENCE that ends at `bytes.len`, and `x509`'s `parseElement` refuses an element
+ending past `maxInt(u32)`: a longer input is already `error.Malformed`, and no walker runs. A test holds it.
+
 Nothing is open.
 
 ## Anchoring
