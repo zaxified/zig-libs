@@ -9471,6 +9471,26 @@ fn waitNoConns(io: std.Io, server: *Server) !void {
     }
 }
 
+/// Counts the connections a test's server took. It only grows, so waiting on
+/// it cannot miss a connection that has already ended again, which waiting on
+/// `activeConnections() != 0` could -- and then waited for ever.
+const ConnSeen = struct {
+    n: std.atomic.Value(u32) = .init(0),
+
+    fn record(ctx: ?*anyopaque, _: ?net.IpAddress, state: ConnState) void {
+        const c: *ConnSeen = @ptrCast(@alignCast(ctx.?));
+        if (state == .new) _ = c.n.fetchAdd(1, .release);
+    }
+
+    fn wait(c: *ConnSeen, io: std.Io) !void {
+        var waited: u32 = 0;
+        while (c.n.load(.acquire) == 0) : (waited += 5) {
+            if (waited > 5000) return error.ConnectionNeverSeen;
+            try sleepMs(io, 5);
+        }
+    }
+};
+
 fn expectOneTimeout(log: *const ErrorLogForTest, want: anyerror) !void {
     var timed: usize = 0;
     for (log.events[0..log.n]) |e| if (e.kind == .timed_out) {
@@ -9633,9 +9653,12 @@ test "on_error: a client that stops reading is reported as WriteTimeout" {
     defer threaded.deinit();
     const io = threaded.io();
     var log: ErrorLogForTest = .{};
+    var seen: ConnSeen = .{};
     var server = init(io, testing.allocator, .{
         .handler = bigHandler,
         .write_timeout_ms = 150,
+        .on_conn_state = ConnSeen.record,
+        .on_conn_state_ctx = &seen,
         .on_error = ErrorLogForTest.record,
         .on_error_ctx = &log,
     });
@@ -9654,7 +9677,7 @@ test "on_error: a client that stops reading is reported as WriteTimeout" {
     var sw = stream.writer(io, &wbuf);
     try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     try sw.interface.flush();
-    while (server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     try waitNoConns(io, &server);
     try expectOneTimeout(&log, error.WriteTimeout);
 }
@@ -9750,11 +9773,14 @@ fn bigSummary(write_timeout_ms: u32, reset: bool) !SummaryRec {
     defer threaded.deinit();
     const io = threaded.io();
     var rec: SummaryRec = .{};
+    var seen: ConnSeen = .{};
     const began_ns = nowNs(io);
     {
         var server = init(io, testing.allocator, .{
             .handler = bigHandler,
             .write_timeout_ms = write_timeout_ms,
+            .on_conn_state = ConnSeen.record,
+            .on_conn_state_ctx = &seen,
             .on_conn_closed = SummaryRec.record,
             .on_conn_closed_ctx = &rec,
         });
@@ -9773,7 +9799,7 @@ fn bigSummary(write_timeout_ms: u32, reset: bool) !SummaryRec {
             var sw = stream.writer(io, &wbuf);
             try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
             try sw.interface.flush();
-            while (server.activeConnections() == 0) try sleepMs(io, 5);
+            try seen.wait(io);
             if (reset) {
                 // Let the server fill the socket buffers and block in its write.
                 try sleepMs(io, 100);
@@ -11366,7 +11392,13 @@ test "integration: a client that stops reading is dropped after the write timeou
     defer threaded.deinit();
     const io = threaded.io();
 
-    var server = init(io, testing.allocator, .{ .handler = bigHandler, .write_timeout_ms = 150 });
+    var seen: ConnSeen = .{};
+    var server = init(io, testing.allocator, .{
+        .handler = bigHandler,
+        .write_timeout_ms = 150,
+        .on_conn_state = ConnSeen.record,
+        .on_conn_state_ctx = &seen,
+    });
     defer server.deinit();
     server.bind() catch |err| {
         return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
@@ -11387,7 +11419,7 @@ test "integration: a client that stops reading is dropped after the write timeou
     try sw.interface.flush();
     // Never read: the response (far larger than both socket buffers) stalls,
     // and the server must give up on the connection.
-    while (server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     var waited: u32 = 0;
     while (server.activeConnections() != 0) : (waited += 10) {
         if (waited > 5000) return error.ConnectionNeverDropped;
@@ -13425,6 +13457,9 @@ test "wave3: response_timeout_ms bounds a write blocked under a longer write_tim
     var log: ErrorLogForTest = .{};
     o.on_error = ErrorLogForTest.record;
     o.on_error_ctx = &log;
+    var seen: ConnSeen = .{};
+    o.on_conn_state = ConnSeen.record;
+    o.on_conn_state_ctx = &seen;
     const l = try W3Live.start(o);
     defer l.stop();
     const io = l.io();
@@ -13437,7 +13472,7 @@ test "wave3: response_timeout_ms bounds a write blocked under a longer write_tim
     try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     try sw.interface.flush();
     const started = nowNs(io);
-    while (l.server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     try waitNoConns(io, &l.server);
     // Not the 4 s write stall: the response deadline cut the blocked write.
     try testing.expect((nowNs(io) - started) / std.time.ns_per_ms < 2_000);
@@ -14778,6 +14813,9 @@ fn maStalledReaderTimeout(opts: Options, want: anyerror) !void {
     o.handler = bigHandler;
     o.on_error = ErrorLogForTest.record;
     o.on_error_ctx = &log;
+    var seen: ConnSeen = .{};
+    o.on_conn_state = ConnSeen.record;
+    o.on_conn_state_ctx = &seen;
     var server = init(io, testing.allocator, o);
     defer server.deinit();
     server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
@@ -14794,7 +14832,7 @@ fn maStalledReaderTimeout(opts: Options, want: anyerror) !void {
     var sw = stream.writer(io, &wbuf);
     try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     try sw.interface.flush();
-    while (server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     try waitNoConns(io, &server);
     try expectOneTimeout(&log, want);
 }
