@@ -12,16 +12,16 @@ pub const Files = struct {
     io: Io,
     dir: Io.Dir,
 
-    pub fn rename(f: Files, from: []const u8, to: []const u8) !void {
+    fn rename(f: Files, from: []const u8, to: []const u8) !void {
         return f.dir.rename(from, f.dir, to, f.io);
     }
-    pub fn delete(f: Files, name: []const u8) !void {
+    fn delete(f: Files, name: []const u8) !void {
         return f.dir.deleteFile(f.io, name);
     }
-    pub fn link(f: Files, from: []const u8, to: []const u8) !void {
+    fn link(f: Files, from: []const u8, to: []const u8) !void {
         return f.dir.hardLink(from, f.dir, to, f.io, .{});
     }
-    pub fn copy(f: Files, from: []const u8, to: []const u8) !void {
+    fn copy(f: Files, from: []const u8, to: []const u8) !void {
         return f.dir.copyFile(from, f.dir, to, f.io, .{});
     }
 };
