@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs and the stream layer, no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (613/645, 32 eq) · src 753ac4dfc4e6fb80
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (632/665, 33 eq) · src 979af94f8deba0f8
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
@@ -266,6 +266,10 @@ unwaiting that reaping repeats, and the order in which waiting writers are told.
 Three more for the one-division rewrite of the insert: 2 killed, 1 equivalent (stopping a chunk early copies
 nothing).
 
+**Mutation 2026-12-23, delta: the rule for window updates (20 mutants):** 19 killed, 1 equivalent (the check of a
+packet without new octets), 0 open. The first form of the rule left two redundant conditions alive; they are gone.
+`quic-streams-pair` ran 200,000 seeds clean on it.
+
 **Source re-pin 2026-12-23 (no run, `3dd5dad9711528d7` → `753ac4dfc4e6fb80`):** the stream layer and the
 simulation rig were joined; neither changes a file of the other, only `root.zig` lists both.
 
@@ -347,6 +351,9 @@ stream data, without an AEAD:
 |---|--:|--:|
 | receive: the frame in, read, window updates written and acknowledged | 134 | 248 |
 | send: 1 150 octets written, one packet filled, one acknowledged | 188 | 209 |
+
+The credit check on arrival (2026-12-23, after these numbers) costs receiving about 65 cycles a packet with one stream
+(484 to 550) and 45 with 100 (927 to 972); the profile shows no single place for it.
 
 No other stack was measured: their stream layers are internal types, not
 callable without a whole connection.
