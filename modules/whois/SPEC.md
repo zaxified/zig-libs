@@ -114,7 +114,7 @@ Run: `scripts/modtest whois` (the `whois` build step; the module is tagged `timi
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Chain.get(i)` (`src/root.zig:589`) indexes `hosts[i]` with a caller index and no check against `count`; `i >= Chain.capacity` is a bounds trap (undefined behaviour in ReleaseFast). `lookup` returns the chain with a valid `count`; return `?[]const u8` when the accessor is used by callers that do not loop to `count`.
+Nothing is open.
 
 ## Anchoring
 

@@ -586,7 +586,9 @@ pub const Chain = struct {
     lens: [capacity]usize = @splat(0),
     count: usize = 0,
 
+    /// The `i`-th host; empty for an `i` at or past `count`.
     pub fn get(c: *const Chain, i: usize) []const u8 {
+        if (i >= c.count or i >= capacity) return "";
         return c.hosts[i][0..c.lens[i]];
     }
 
@@ -2378,4 +2380,15 @@ test "mutation 2026-11-25: lookup passes its own idna options to idnQuery" {
     _ = try lookup(t, "a..\xc3\xbc", .{ .root = "whois.example" }, &resp);
     try testing.expectEqualStrings("a..xn--tda\r\n", Rec.seen[0..Rec.len]);
     try testing.expectError(error.InvalidQuery, lookup(t, "a..\xc3\xbc", .{ .root = "whois.example", .idna = .{ .verify_dns_length = true } }, &resp));
+}
+
+test "Chain.get past count is empty, not a read past the array" {
+    var c: Chain = .{};
+    try std.testing.expectEqualStrings("", c.get(0));
+    try std.testing.expectEqualStrings("", c.get(Chain.capacity));
+    try std.testing.expectEqualStrings("", c.get(std.math.maxInt(usize)));
+    c.count = 1;
+    c.lens[0] = 1;
+    c.hosts[0][0] = 'a';
+    try std.testing.expectEqualStrings("a", c.get(0));
 }

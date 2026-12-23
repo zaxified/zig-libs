@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `Chain.get` answers an empty name for an index at or past `count` (out of bounds before).
+
 - **2026-12-03** — Internal: the deadline on a blocking call now comes from the new `deadline` module (`deadline.run`) instead of this module's own copy of the helper; same outcomes, plus: when the caller's own task is canceled and the call still succeeds in the cancelation window, the success is returned and the cancel is re-armed for the caller's next cancelation point (before, it was lost).
 - **2026-11-21** — **Behaviour change:** `LookupOptions.idna` now defaults to `.{}` (was `null`): `lookup` converts a Unicode domain query to its A-label form by default, as the reference `whois` client does, and a query with ill-formed UTF-8 now fails with `InvalidQuery` instead of being sent. `idna = null` keeps the old verbatim behaviour.
 - **2026-11-21** — ADDED opt-in IDN: `idnQuery` and `LookupOptions.idna` (UTS #46 `toAscii` over a one-token Unicode query; default `null` leaves queries as given). New dependency on `unitext`. ADDED `denicDomainQuery` (`-T dn,ace <name>`) and `jpnicEnglishQuery` (`<ip>/e`), used by `serverQuery` for `whois.denic.de` and `whois.nic.ad.jp`: **Behaviour change:** a `lookup` that reaches those two hosts now sends the flagged query. Netaddr conversion of a resolved address uses `Ip.fromStd`.
