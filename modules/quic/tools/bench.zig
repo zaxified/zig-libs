@@ -22,6 +22,36 @@ const bench = @import("benchkit");
 const quic = @import("quic");
 
 const bench_name = "bench-quic";
+
+/// The dearest packet the receive buffer can be sent: 200 one-octet frames, each opening a range in
+/// front of a table that is nearly full for a 6 MiB window. One measurement per prepared buffer.
+fn gapFlood(io: std.Io, gpa: std.mem.Allocator) !u64 {
+    const buffers = 200;
+    const frames = 200;
+    const window = 6 << 20;
+    const held = quic.recv_buffer.maxGaps(window) - frames;
+    var pool: quic.pool.Pool = .init(gpa, .{});
+    defer pool.deinit();
+    var list: [buffers]quic.recv_buffer.RecvBuffer = @splat(.empty);
+    defer for (&list) |*b| b.deinit(&pool);
+    const front = 2 * frames + 2;
+    for (&list) |*b| {
+        for (0..held) |i| _ = try b.insert(&pool, front + 2 * i, "x", false, window);
+    }
+    // Each buffer's packet is timed on its own and the median taken: a preemption then spoils one
+    // sample, not the figure.
+    var times: [buffers]u64 = undefined;
+    for (&list, &times) |*b, *t| {
+        const start = std.Io.Clock.awake.now(io);
+        for (0..frames) |j| _ = try b.insert(&pool, front - 2 - 2 * j, "x", false, window);
+        t.* = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+    }
+    for (&list) |*b| {
+        if (b.ranges.count() != held + frames) return error.Gate;
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    return times[buffers / 2];
+}
 const cid: [8]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
 const options: quic.packet.Options = .{ .short_dcid_len = 8 };
 const tag_len = 16;
@@ -173,7 +203,7 @@ fn Rig(comptime n: usize, comptime side: quic.Side) type {
             const i = next();
             const id: quic.StreamId = @fromBackingInt(@intCast(i * 4));
             const f: quic.frame.Frame = .{ .stream = .{ .id = id, .offset = offsets[i], .data = &stream_data } };
-            if ((streams.onFrame(f) catch unreachable) != null) @panic("fault");
+            if ((streams.onFrame(f, 8) catch unreachable) != null) @panic("fault");
             offsets[i] += stream_data.len;
             var sum: u64 = 0;
             while (true) {
@@ -264,6 +294,8 @@ pub fn main(init: std.process.Init) !u8 {
             try w.flush();
         }
     }
+    if (bench.selected("gap_flood", filters))
+        try w.print("gap_flood        {d} ns per packet of 200 frames\n", .{try gapFlood(io, std.heap.smp_allocator)});
     try w.flush();
     return 0;
 }

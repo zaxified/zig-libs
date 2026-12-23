@@ -23,6 +23,8 @@ const Piece = struct {
     ptr: [*]const u8,
     /// A pool chunk holding a copy.
     owned: bool,
+    /// Owned: where in its chunk the piece starts.
+    off: u32 = 0,
     release: Release = .{},
 };
 
@@ -39,6 +41,10 @@ pub const Next = struct { offset: u64, len: u64, fin: bool };
 pub const SendBuffer = struct {
     /// Everything below was acknowledged and is gone.
     base: u64 = 0,
+    /// The chunk copies go into while it has room, and how much of it is taken. Later copies use
+    /// its tail even with borrowed pieces in between.
+    open: ?[*]u8 = null,
+    open_used: u32 = 0,
     /// Where new data starts: everything below was sent at least once.
     sent: u64 = 0,
     /// What was written.
@@ -72,25 +78,34 @@ pub const SendBuffer = struct {
         const want = @min(data.len, room);
         var done: usize = 0;
         while (done < want) {
-            if (b.pieces.len != 0) {
-                const last = b.pieces.at(b.pieces.len - 1);
-                if (last.owned and last.len < pool.chunk_size) {
-                    const used: usize = @intCast(last.len);
-                    const n = @min(want - done, pool.chunk_size - used);
-                    const chunk: [*]u8 = @constCast(last.ptr);
-                    @memcpy(chunk[used..][0..n], data[done..][0..n]);
-                    last.len += n;
-                    b.end += n;
-                    b.held += @intCast(n);
-                    done += n;
-                    continue;
-                }
+            const fresh = b.open == null;
+            if (fresh) {
+                const chunk = pool.get() catch |err| return if (done != 0) done else err;
+                b.open = chunk;
+                b.open_used = 0;
             }
-            const chunk = pool.get() catch |err| return if (done != 0) done else err;
-            b.pieces.insert(pool, b.pieces.len, .{ .offset = b.end, .len = 0, .ptr = chunk, .owned = true }) catch |err| {
-                pool.put(chunk, 0);
-                return if (done != 0) done else err;
-            };
+            const chunk = b.open.?;
+            const used = b.open_used;
+            const n: u32 = @intCast(@min(want - done, pool.chunk_size - used));
+            const last: ?*Piece = if (b.pieces.len != 0) b.pieces.at(b.pieces.len - 1) else null;
+            if (last != null and last.?.owned and last.?.ptr + @as(usize, @intCast(last.?.len)) == chunk + used) {
+                last.?.len += n;
+            } else {
+                b.pieces.insert(pool, b.pieces.len, .{ .offset = b.end, .len = n, .ptr = chunk + used, .owned = true, .off = used }) catch |err| {
+                    if (fresh) {
+                        pool.put(chunk, 0);
+                        b.open = null;
+                    }
+                    return if (done != 0) done else err;
+                };
+            }
+            @memcpy(chunk[used..][0..n], data[done..][0..n]);
+            b.open_used = used + n;
+            b.end += n;
+            b.held += n;
+            done += n;
+            // Full: the piece that ends at its end gives it back.
+            if (b.open_used == pool.chunk_size) b.open = null;
         }
         return done;
     }
@@ -112,7 +127,16 @@ pub const SendBuffer = struct {
             b.pieces.popFront(pool);
             if (p.owned) {
                 freed += @intCast(p.len);
-                pool.put(@constCast(p.ptr), p.len);
+                // A chunk goes with the piece at its end, or, while it is being filled, with the
+                // last one that was put into it.
+                const chunk: [*]u8 = @constCast(p.ptr - p.off);
+                const to: u32 = p.off + @as(u32, @intCast(p.len));
+                if (to == pool.chunk_size) {
+                    pool.put(chunk, to);
+                } else if (b.open == chunk and to == b.open_used) {
+                    pool.put(chunk, to);
+                    b.open = null;
+                }
             } else if (p.release.func) |f| f(p.release.ctx, p.ptr[0..@intCast(p.len)]);
         }
         b.held -= freed;
@@ -226,7 +250,7 @@ pub const SendBuffer = struct {
         var at = @max(offset, b.base);
         if (at >= end) return;
         const h = try b.holesPtr(gpa);
-        for (h.acked.items()) |r| {
+        for (h.acked.items()[h.acked.lowerBound(at)..]) |r| {
             if (r.end <= at) continue;
             if (r.start >= end) break;
             if (r.start > at) try h.lost.add(gpa, at, r.start);

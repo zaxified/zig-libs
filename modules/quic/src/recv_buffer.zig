@@ -9,15 +9,28 @@
 //!
 //! Memory follows what arrived, never an offset: chunks are aligned to the pool's chunk size and
 //! exist only where data was written, so a buffer whose caller bounds the offsets to a window holds
-//! at most the window plus two chunks. Ranges beyond the contiguous part are at most `max_gaps`.
+//! at most the window plus two chunks. Ranges beyond the contiguous part are at most `maxGaps` of the
+//! window.
 
 const std = @import("std");
 const pool_mod = @import("pool.zig");
-const RangeSet = @import("range_set.zig").RangeSet;
+const BlockSet = @import("range_set.zig").BlockSet;
 const Pool = pool_mod.Pool;
 
-/// Holes in front of received data, at most.
-pub const max_gaps = 256;
+/// Holes in front of received data a window of up to 1 MiB may have; a larger one may have one for
+/// each KiB (`maxGaps`). An honest peer on a lossy path stays far below.
+pub const min_gaps = 1000;
+
+pub fn maxGaps(window: u64) u64 {
+    return @max(min_gaps, window / 1024);
+}
+
+/// A fragment shorter than this that opens a new range is marked: an honest sender fills its
+/// packets, so many of them are a sign of a peer making work.
+pub const tiny_fragment = 128;
+
+/// What `insert` noticed.
+pub const Mark = enum { none, tiny_range };
 
 const unknown = std.math.maxInt(u64);
 
@@ -40,7 +53,7 @@ pub const RecvBuffer = struct {
     final: u64 = unknown,
     chunks: pool_mod.Deque(Chunk) = .empty,
     /// What arrived beyond `ready_end`.
-    ranges: RangeSet = .empty,
+    ranges: BlockSet = .empty,
 
     pub const empty: RecvBuffer = .{};
 
@@ -56,8 +69,7 @@ pub const RecvBuffer = struct {
     /// The highest offset the peer has used up: the final size once known.
     pub fn high(b: *const RecvBuffer) u64 {
         if (b.final != unknown) return b.final;
-        const r = b.ranges.items();
-        return if (r.len == 0) b.ready_end else r[r.len - 1].end;
+        return if (b.ranges.last()) |r| r.end else b.ready_end;
     }
 
     /// Would these octets change or contradict the final size?
@@ -70,43 +82,55 @@ pub const RecvBuffer = struct {
     /// `offset` and `data.len` come from a parsed frame and are inside 2^62. The caller enforces its
     /// flow control first. An empty fragment without `fin` changes nothing. On `OutOfMemory` the
     /// buffer is as good as before.
-    pub fn insert(b: *RecvBuffer, pool: *Pool, offset: u64, data: []const u8, fin: bool) Error!void {
+    /// `window` is how far past the read offset the peer may send; it bounds the number of gaps.
+    pub fn insert(b: *RecvBuffer, pool: *Pool, offset: u64, data: []const u8, fin: bool, window: u64) Error!Mark {
         const end = offset + data.len;
         try b.checkFinal(end, fin);
         const start = @max(offset, b.ready_end);
+        var mark: Mark = .none;
         if (start < end) {
-            if (start == b.ready_end and b.ranges.len == 0) {
+            if (start == b.ready_end and b.ranges.count() == 0) {
                 // In order with nothing waiting: no range bookkeeping.
-                try b.copy(pool, start, data[@intCast(start - offset)..]);
+                try b.ensure(pool, start, end);
+                b.copy(pool, start, data[@intCast(start - offset)..]);
                 b.ready_end = end;
             } else {
-                if (start > b.ready_end and b.ranges.len >= max_gaps and b.ranges.isSeparate(start, end))
-                    return error.TooManyGaps;
-                try b.ranges.reserve(pool.gpa);
+                // Looked up once: nothing below changes the ranges before `add`.
+                const at = b.ranges.locate(start);
+                if (start > b.ready_end and b.ranges.isSeparate(at, end)) {
+                    if (b.ranges.count() >= maxGaps(window)) return error.TooManyGaps;
+                    if (data.len < tiny_fragment) mark = .tiny_range;
+                }
+                try b.ranges.reserve(pool.gpa, at);
+                // Every chunk first: an insert that fails has then written no octet, so none is
+                // left that no range names and that would escape the wiping.
+                try b.ensure(pool, start, end);
                 var cursor = start;
-                for (b.ranges.items()) |r| {
+                var it = b.ranges.iterate(at);
+                while (it.next()) |r| {
                     if (r.end <= cursor) continue;
                     if (r.start >= end) break;
-                    if (r.start > cursor) try b.copy(pool, cursor, data[@intCast(cursor - offset)..@intCast(r.start - offset)]);
+                    if (r.start > cursor) b.copy(pool, cursor, data[@intCast(cursor - offset)..@intCast(r.start - offset)]);
                     cursor = r.end;
                 }
-                if (cursor < end) try b.copy(pool, cursor, data[@intCast(cursor - offset)..]);
-                try b.ranges.add(pool.gpa, start, end);
-                const first = b.ranges.items()[0];
+                if (cursor < end) b.copy(pool, cursor, data[@intCast(cursor - offset)..]);
+                b.ranges.add(pool.gpa, at, start, end);
+                const first = b.ranges.first().?;
                 if (first.start <= b.ready_end) {
                     b.ready_end = first.end;
-                    b.ranges.popFront();
+                    b.ranges.popFront(pool.gpa);
                 }
             }
         }
         if (fin) b.final = end;
+        return mark;
     }
 
     /// `insert` for a stream without a FIN and with its own bound past the read offset (CRYPTO,
     /// RFC 9000 §7.5).
-    pub fn insertBounded(b: *RecvBuffer, pool: *Pool, offset: u64, data: []const u8, bound: u64) (Error || error{BoundExceeded})!void {
+    pub fn insertBounded(b: *RecvBuffer, pool: *Pool, offset: u64, data: []const u8, bound: u64) (Error || error{BoundExceeded})!Mark {
         if (offset +| data.len > b.read_off +| bound) return error.BoundExceeded;
-        return b.insert(pool, offset, data, false);
+        return b.insert(pool, offset, data, false, bound);
     }
 
     /// The position of chunk `index` in the deque, or where it would go.
@@ -123,20 +147,28 @@ pub const RecvBuffer = struct {
         return lo;
     }
 
-    fn copy(b: *RecvBuffer, pool: *Pool, offset: u64, data: []const u8) error{OutOfMemory}!void {
+    /// The chunks under `[start, end)`, which is not empty.
+    fn ensure(b: *RecvBuffer, pool: *Pool, start: u64, end: u64) error{OutOfMemory}!void {
+        var index = start / pool.chunk_size;
+        const last = (end - 1) / pool.chunk_size;
+        while (index <= last) : (index += 1) {
+            const i = b.find(index);
+            if (i != b.chunks.len and b.chunks.at(i).index == index) continue;
+            const ptr = try pool.get();
+            b.chunks.insert(pool, i, .{ .index = index, .ptr = ptr }) catch |err| {
+                pool.put(ptr, 0);
+                return err;
+            };
+        }
+    }
+
+    /// Writes into chunks `ensure` made.
+    fn copy(b: *RecvBuffer, pool: *const Pool, offset: u64, data: []const u8) void {
         const size = pool.chunk_size;
         var at = offset;
         var rest = data;
         while (rest.len != 0) {
-            const index = at / size;
-            const i = b.find(index);
-            if (i == b.chunks.len or b.chunks.at(i).index != index) {
-                const ptr = try pool.get();
-                b.chunks.insert(pool, i, .{ .index = index, .ptr = ptr }) catch |err| {
-                    pool.put(ptr, 0);
-                    return err;
-                };
-            }
+            const i = b.find(at / size);
             const in: usize = @intCast(at % size);
             const n = @min(rest.len, @as(usize, size - in));
             @memcpy(b.chunks.at(i).ptr[in..][0..n], rest[0..n]);
@@ -159,7 +191,7 @@ pub const RecvBuffer = struct {
     pub fn consume(b: *RecvBuffer, pool: *Pool, n: u64) u64 {
         const taken = @min(n, b.ready_end - b.read_off);
         b.read_off += taken;
-        if (b.read_off == b.ready_end and b.ranges.len == 0) {
+        if (b.read_off == b.ready_end and b.ranges.count() == 0) {
             b.dropData(pool);
         } else {
             const index = b.read_off / pool.chunk_size;

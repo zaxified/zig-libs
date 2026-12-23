@@ -118,7 +118,8 @@ const Desc = struct {
     value: u64,
 };
 
-const Where = enum(u2) { none, ready, parked };
+/// `resend`: lost octets or a lone FIN, which need no connection credit. `ready`: new data.
+const Where = enum(u2) { none, resend, ready };
 
 const Flags = packed struct(u32) {
     recv_done: bool = false,
@@ -144,7 +145,11 @@ const Flags = packed struct(u32) {
     where: Where = .none,
     urgency: u3 = 3,
     incremental: bool = false,
-    _pad: u7 = 0,
+    /// In the list of writers waiting for the connection's send cap.
+    in_wait: bool = false,
+    /// Our STOP_SENDING was acknowledged.
+    stop_acked: bool = false,
+    _pad: u5 = 0,
 
     fn hasEvent(f: Flags) bool {
         return f.ev_reset or f.ev_stop or f.ev_readable or f.ev_writable or f.ev_done;
@@ -168,7 +173,7 @@ pub const Stream = struct {
     reset_code: u64 = 0,
     /// The code of our STOP_SENDING, or of the peer's RESET_STREAM.
     recv_code: u64 = 0,
-    /// In a ready list of the scheduler or in the parked list.
+    /// In a list of the scheduler.
     sched: Link = .{},
     ctl: Link = .{},
     ev_next: ?*Stream = null,
@@ -205,6 +210,8 @@ fn List(comptime field: []const u8) type {
 
 /// One urgency of the scheduler.
 const Level = struct {
+    /// Served first and in turn, whatever the connection's credit.
+    resend: List("sched") = .{},
     incremental: List("sched") = .{},
     /// Lowest id first.
     sequential: List("sched") = .{},
@@ -257,13 +264,16 @@ pub const Streams = struct {
     data_blocked_owed: bool = false,
     /// Copied octets held by all streams.
     held: u64 = 0,
-    /// Some stream waits for room under `send_conn_cap`.
-    conn_writers: bool = false,
 
     levels: [8]Level = @splat(.{}),
+    /// Urgencies with new data, and with octets to send again. New data stays in its place while
+    /// the connection's credit is used up, so raising MAX_DATA costs nothing per stream.
     ready: u8 = 0,
-    /// Streams that have new data and wait for MAX_DATA.
-    parked: List("sched") = .{},
+    resend: u8 = 0,
+    /// Writers waiting for room under `send_conn_cap`, the longest waiting first.
+    /// Ids, each once (`in_wait`).
+    waiters: std.ArrayList(u64) = .empty,
+    tiny_fragments: u32 = 0,
     ctl: List("ctl") = .{},
     ev_head: ?*Stream = null,
     ev_tail: ?*Stream = null,
@@ -295,6 +305,7 @@ pub const Streams = struct {
             k.list.deinit(gpa);
         }
         s.descs.deinit(gpa);
+        s.waiters.deinit(gpa);
         s.* = undefined;
     }
 
@@ -430,6 +441,7 @@ pub const Streams = struct {
         if (!local and st.id >> 2 >= k.accept) return;
         const dir: Dir = if (st.id & 2 == 0) .bidi else .uni;
         s.unschedule(st);
+        s.unwait(st);
         if (f.in_ctl) s.ctl.remove(st);
         st.recv.deinit(s.pool);
         st.send.deinit(s.pool);
@@ -507,17 +519,20 @@ pub const Streams = struct {
     // ── the scheduler ──────────────────────────────────────────────────────
 
     fn unschedule(s: *Streams, st: *Stream) void {
+        const l = &s.levels[st.flags.urgency];
+        const bit = @as(u8, 1) << st.flags.urgency;
         switch (st.flags.where) {
             .none => {},
-            .parked => s.parked.remove(st),
+            .resend => {
+                l.resend.remove(st);
+                if (l.resend.head == null) s.resend &= ~bit;
+            },
             .ready => {
-                const l = &s.levels[st.flags.urgency];
                 if (st.flags.incremental) {
                     l.incremental.remove(st);
                     l.incremental_len -= 1;
                 } else l.sequential.remove(st);
-                if (l.incremental.head == null and l.sequential.head == null)
-                    s.ready &= ~(@as(u8, 1) << st.flags.urgency);
+                if (l.incremental.head == null and l.sequential.head == null) s.ready &= ~bit;
             },
         }
         st.flags.where = .none;
@@ -527,11 +542,16 @@ pub const Streams = struct {
         return s.send_max - s.send_sent;
     }
 
+    /// DATA_BLOCKED is owed once for a limit while new data waits for it.
+    fn noteBlocked(s: *Streams) void {
+        if (s.ready != 0 and s.connCredit() == 0 and !s.data_blocked_sent) s.data_blocked_owed = true;
+    }
+
     /// Puts the stream where its state says. One already there keeps its place.
     fn updateSched(s: *Streams, st: *Stream) void {
         const where: Where = blk: {
             if (st.flags.send_done or st.flags.send_reset) break :blk .none;
-            if (st.send.hasLost() or st.send.finAlone()) break :blk .ready;
+            if (st.send.hasLost() or st.send.finAlone()) break :blk .resend;
             if (st.send.sent == st.send.end) break :blk .none;
             if (st.send.sent >= st.send_max) {
                 if (!st.flags.blocked_sent) {
@@ -540,37 +560,44 @@ pub const Streams = struct {
                 }
                 break :blk .none;
             }
-            if (s.connCredit() != 0) break :blk .ready;
-            if (!s.data_blocked_sent) s.data_blocked_owed = true;
-            break :blk .parked;
+            break :blk .ready;
         };
-        if (where == st.flags.where) return;
-        s.unschedule(st);
-        st.flags.where = where;
-        switch (where) {
-            .none => {},
-            .parked => s.parked.append(st),
-            .ready => {
-                const l = &s.levels[st.flags.urgency];
-                if (st.flags.incremental) {
-                    l.incremental.append(st);
-                    l.incremental_len += 1;
-                } else {
-                    // New streams have the highest ids: search from the back.
-                    var at = l.sequential.tail;
-                    while (at) |a| : (at = a.sched.prev) if (a.id < st.id) break;
-                    l.sequential.insertAfter(at, st);
-                }
-                s.ready |= @as(u8, 1) << st.flags.urgency;
-            },
+        if (where != st.flags.where) {
+            s.unschedule(st);
+            st.flags.where = where;
+            const l = &s.levels[st.flags.urgency];
+            const bit = @as(u8, 1) << st.flags.urgency;
+            switch (where) {
+                .none => {},
+                .resend => {
+                    l.resend.append(st);
+                    s.resend |= bit;
+                },
+                .ready => {
+                    if (st.flags.incremental) {
+                        l.incremental.append(st);
+                        l.incremental_len += 1;
+                    } else {
+                        // New streams have the highest ids: search from the back.
+                        var at = l.sequential.tail;
+                        while (at) |a| : (at = a.sched.prev) if (a.id < st.id) break;
+                        l.sequential.insertAfter(at, st);
+                    }
+                    s.ready |= bit;
+                },
+            }
         }
+        s.noteBlocked();
     }
 
-    /// The stream the next STREAM frame is taken from: the most urgent level; in it the incremental
-    /// streams and the lowest sequential one take turns, the sequential group counting as one.
+    /// The stream the next STREAM frame is taken from: the most urgent level with something that may
+    /// be sent. In it what goes again comes first; then the incremental streams and the lowest
+    /// sequential one take turns, the sequential group counting as one.
     fn pick(s: *Streams) ?*Stream {
-        if (s.ready == 0) return null;
-        const l = &s.levels[@ctz(s.ready)];
+        const due = s.resend | if (s.connCredit() != 0) s.ready else 0;
+        if (due == 0) return null;
+        const l = &s.levels[@ctz(due)];
+        if (l.resend.head) |st| return st;
         const sequential = l.sequential.head orelse return l.incremental.head;
         if (l.incremental.head == null or l.since_sequential >= l.incremental_len) return sequential;
         return l.incremental.head;
@@ -578,7 +605,10 @@ pub const Streams = struct {
 
     fn served(s: *Streams, st: *Stream) void {
         const l = &s.levels[st.flags.urgency];
-        if (st.flags.incremental) {
+        if (st.flags.where == .resend) {
+            l.resend.remove(st);
+            l.resend.append(st);
+        } else if (st.flags.incremental) {
             l.since_sequential +|= 1;
             l.incremental.remove(st);
             l.incremental.append(st);
@@ -671,9 +701,12 @@ pub const Streams = struct {
         const fits = s.room(st);
         const n = try st.send.write(s.pool, bytes, @intCast(@min(fits, bytes.len)));
         s.held += n;
-        if (n < bytes.len and n == fits) {
+        // It had its turn.
+        if (n != 0) s.unwait(st);
+        // Short: at a cap, or out of memory part of the way. Either way `writable` follows.
+        if (n < bytes.len) {
             st.flags.want_write = true;
-            if (s.config.send_conn_cap <= s.held) s.conn_writers = true;
+            if (s.config.send_conn_cap <= s.held) s.wait(st);
         }
         s.updateSched(st);
         return n;
@@ -702,6 +735,7 @@ pub const Streams = struct {
     fn doReset(s: *Streams, st: *Stream, code: u62) void {
         st.flags.send_reset = true;
         st.flags.want_write = false;
+        s.unwait(st);
         st.flags.ev_writable = false;
         st.flags.ctl_blocked = false;
         st.reset_code = code;
@@ -733,9 +767,11 @@ pub const Streams = struct {
         st.flags.ctl_window = false;
         st.recv_code = code;
         const high = st.recv.high();
+        // Every octet is here: the peer has nothing left to stop (RFC 9000 §3.5).
+        const complete = st.recv.finalSize() == st.recv.ready_end;
         s.connConsumed(high - st.recv.read_off);
         st.recv.discard(s.pool, high, false);
-        if (st.recv.finalSize() != null) {
+        if (complete) {
             s.recvDone(st);
             return s.maybeReap(st);
         }
@@ -757,7 +793,8 @@ pub const Streams = struct {
 
     /// One stream-related frame from an authenticated packet; other frames are ignored. A `Fault`
     /// closes the connection.
-    pub fn onFrame(s: *Streams, f: frame.Frame) error{OutOfMemory}!?Fault {
+    /// `frame_type` is the type as received (`frame.Iterator.frameType`), for the fault.
+    pub fn onFrame(s: *Streams, f: frame.Frame, frame_type: u62) error{OutOfMemory}!?Fault {
         const code: ?TransportError = switch (f) {
             .stream => |x| try s.onStream(x),
             .reset_stream => |x| try s.onReset(x),
@@ -778,7 +815,7 @@ pub const Streams = struct {
             else => null,
         };
         const c = code orelse return null;
-        return .{ .code = c, .frame_type = @as(frame.Kind, f).wireType() };
+        return .{ .code = c, .frame_type = frame_type };
     }
 
     /// Octets up to `end` against the stream's and the connection's limit; returns how much of the
@@ -806,7 +843,8 @@ pub const Streams = struct {
             st.recv.discard(s.pool, end, x.fin);
             s.recv_high += more;
             s.connConsumed(more);
-            if (!st.flags.recv_done and st.recv.finalSize() != null and st.flags.stopped) {
+            // Stopped: the side ends once the size is known and the peer has our STOP_SENDING.
+            if (!st.flags.recv_done and st.recv.finalSize() != null and st.flags.stop_acked) {
                 s.recvDone(st);
                 s.maybeReap(st);
             }
@@ -814,11 +852,12 @@ pub const Streams = struct {
         }
         const ready = st.recv.ready_end;
         const ended = st.recv.finalSize() == ready;
-        st.recv.insert(s.pool, x.offset, x.data, x.fin) catch |err| switch (err) {
+        const mark = st.recv.insert(s.pool, x.offset, x.data, x.fin, st.window.size) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooManyGaps => return .internal_error,
             error.FinalSize => return .final_size_error,
         };
+        if (mark == .tiny_range) s.tiny_fragments +|= 1;
         s.recv_high += more;
         if (st.recv.ready_end != ready or (!ended and st.recv.finalSize() == st.recv.ready_end))
             s.raise(st, .readable);
@@ -889,7 +928,6 @@ pub const Streams = struct {
         s.send_max = max;
         s.data_blocked_sent = false;
         s.data_blocked_owed = false;
-        while (s.parked.head) |st| s.updateSched(st);
     }
 
     fn raiseMaxStreams(s: *Streams, dir: Dir, max: u64) void {
@@ -901,6 +939,41 @@ pub const Streams = struct {
             k.blocked = false;
             k.event = true;
         }
+    }
+
+    /// How many tiny fragments opened a new range since the last call: the connection charges them
+    /// to its bucket of glitches.
+    pub fn takeTinyFragments(s: *Streams) u32 {
+        defer s.tiny_fragments = 0;
+        return s.tiny_fragments;
+    }
+
+    // ── 0-RTT ──────────────────────────────────────────────────────────────
+
+    /// The server rejected 0-RTT (RFC 9001 §4.6.2): every stream and every frame in flight is gone,
+    /// borrowed pieces are released, and the limits are those of the handshake alone. Records from
+    /// before are still reported, or not, at will: they match nothing.
+    pub fn rejectEarlyData(s: *Streams, p: *const transport_params.Parameters) void {
+        const pool = s.pool;
+        const side = s.side;
+        const config = s.config;
+        const seq = s.seq;
+        s.deinit();
+        s.* = init(pool, side, config);
+        s.seq = seq;
+        s.setPeerLimits(p);
+    }
+
+    /// The server accepted 0-RTT: no limit may be below the one remembered (RFC 9000 §7.4.1), else
+    /// the connection closes with PROTOCOL_VIOLATION.
+    pub fn acceptEarlyData(s: *Streams, remembered: *const transport_params.Parameters, p: *const transport_params.Parameters) error{LimitReduced}!void {
+        if (p.initial_max_data < remembered.initial_max_data or
+            p.initial_max_stream_data_bidi_local < remembered.initial_max_stream_data_bidi_local or
+            p.initial_max_stream_data_bidi_remote < remembered.initial_max_stream_data_bidi_remote or
+            p.initial_max_stream_data_uni < remembered.initial_max_stream_data_uni or
+            p.initial_max_streams_bidi < remembered.initial_max_streams_bidi or
+            p.initial_max_streams_uni < remembered.initial_max_streams_uni) return error.LimitReduced;
+        s.setPeerLimits(p);
     }
 
     // ── frames out ─────────────────────────────────────────────────────────
@@ -971,7 +1044,7 @@ pub const Streams = struct {
                 ours.owed = false;
         }
         if (s.data_blocked_owed) {
-            if (s.connCredit() != 0 or s.parked.head == null) {
+            if (s.connCredit() != 0 or s.ready == 0) {
                 s.data_blocked_owed = false;
             } else if (s.control(p, .{ .data_blocked = @intCast(s.send_max) }, .data_blocked, 0, s.send_max)) {
                 s.data_blocked_owed = false;
@@ -1027,14 +1100,8 @@ pub const Streams = struct {
             const offset: u62 = @intCast(st.send.nextOffset());
             const space = p.buf.len - p.pos;
             const most = frame.maxStreamData(space, id, offset, true) orelse return;
-            const next = st.send.next(most, @min(st.send_max, st.send.sent +| s.connCredit())) orelse {
-                // No room left, or the connection's credit went to others while this stream
-                // waited: then it is set aside and the next one is asked.
-                const before = st.flags.where;
-                s.updateSched(st);
-                if (st.flags.where == before) return;
-                continue;
-            };
+            // Null: no room for an octet of it.
+            const next = st.send.next(most, @min(st.send_max, st.send.sent +| s.connCredit())) orelse return;
             const fresh = !st.send.hasLost();
             // `most` allowed for this header and these octets.
             const head = frame.writeStreamHeader(p.buf[p.pos..], id, offset, @intCast(next.len), next.fin) catch unreachable;
@@ -1071,23 +1138,47 @@ pub const Streams = struct {
 
     /// Is there anything `writeFrames` would write, given room?
     pub fn wantsWrite(s: *const Streams) bool {
-        if (s.max_data_owed or s.data_blocked_owed or s.ctl.head != null or s.ready != 0) return true;
+        if (s.max_data_owed or s.data_blocked_owed or s.ctl.head != null or s.resend != 0) return true;
+        if (s.ready != 0 and s.connCredit() != 0) return true;
         for (s.kinds) |k| if (k.owed) return true;
         return false;
     }
 
     // ── what became of a packet ────────────────────────────────────────────
 
+    /// Puts the stream at the end of the writers waiting for the connection's cap, unless it waits.
+    fn wait(s: *Streams, st: *Stream) void {
+        if (st.flags.in_wait) return;
+        // Without memory it is not listed: its own next acknowledgement still wakes it.
+        s.waiters.append(s.pool.gpa, st.id) catch return;
+        st.flags.in_wait = true;
+    }
+
+    fn unwait(s: *Streams, st: *Stream) void {
+        if (!st.flags.in_wait) return;
+        st.flags.in_wait = false;
+        const i = std.mem.findScalar(u64, s.waiters.items, st.id).?;
+        _ = s.waiters.orderedRemove(i);
+    }
+
+    /// Tells the writers waiting for the connection's cap, in the order they began to wait. They
+    /// keep their places until they write something: then the one that took the room is last.
     fn wakeConnWriters(s: *Streams) void {
-        if (!s.conn_writers or s.held >= s.config.send_conn_cap) return;
-        s.conn_writers = false;
-        for (&s.kinds) |*k| for (k.list.items) |st| s.wake(st);
+        if (s.held >= s.config.send_conn_cap) return;
+        for (s.waiters.items) |id| {
+            const st = s.find(id).?;
+            if (st.flags.want_write and s.room(st) != 0) {
+                st.flags.want_write = false;
+                s.raise(st, .writable);
+            }
+        }
     }
 
     fn wake(s: *Streams, st: *Stream) void {
-        if (!st.flags.want_write) return;
+        // A waiter has its turn in `wakeConnWriters`.
+        if (!st.flags.want_write or st.flags.in_wait) return;
         if (s.room(st) == 0) {
-            if (s.held >= s.config.send_conn_cap) s.conn_writers = true;
+            if (s.held >= s.config.send_conn_cap) s.wait(st);
             return;
         }
         st.flags.want_write = false;
@@ -1104,6 +1195,7 @@ pub const Streams = struct {
                 if (st.send.allAcked()) {
                     st.flags.send_done = true;
                     st.flags.want_write = false;
+                    s.unwait(st);
                     st.flags.ev_writable = false;
                     s.unschedule(st);
                     s.raise(st, .done);
@@ -1112,6 +1204,13 @@ pub const Streams = struct {
                     s.wake(st);
                 }
                 if (freed != 0) s.wakeConnWriters();
+            },
+            .stop_sending => {
+                const st = s.find(d.id) orelse return;
+                st.flags.stop_acked = true;
+                if (st.flags.recv_done or st.recv.finalSize() == null) return;
+                s.recvDone(st);
+                s.maybeReap(st);
             },
             .reset_stream => {
                 const st = s.find(d.id) orelse return;
@@ -1139,7 +1238,7 @@ pub const Streams = struct {
             },
             .stop_sending => {
                 const st = s.find(d.id) orelse return;
-                if (st.flags.recv_done or st.recv.finalSize() != null) return;
+                if (st.flags.recv_done or st.flags.stop_acked) return;
                 st.flags.ctl_stop = true;
                 s.queueCtl(st);
             },

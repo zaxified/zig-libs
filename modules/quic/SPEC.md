@@ -80,7 +80,7 @@ are public on their own: `recv_buffer` (also for CRYPTO data, `insertBounded`), 
 | Data Read | receive side done | — |
 | Reset Recvd | data dropped, connection credit returned, `stream_reset` queued; `peek` says `Reset` | the event is taken |
 | Reset Read | receive side done | — |
-| (`stopSending`) | STOP_SENDING sent; later octets are counted against flow control and dropped | the final size is known |
+| (`stopSending`) | STOP_SENDING sent until acknowledged, unless every octet had arrived; later octets are counted against flow control and dropped | the final size is known and STOP_SENDING acknowledged |
 
 A RESET_STREAM for a stream already read to its end is ignored. `stopSending` after the peer's reset only ends the
 side.
@@ -115,11 +115,18 @@ with `acceptStream`.
   table and at or above the accept cursor" means untouched, and below it closed: closed ids are not listed.
   `acceptStream` may therefore fail with `OutOfMemory`.
 - **Priorities** (RFC 9218): lower urgency first. Inside one urgency the incremental streams and the non-incremental
-  one with the lowest id take turns, the whole non-incremental group counting as one. A stream left without
-  connection credit is set aside and does not hold up retransmissions.
+  one with the lowest id take turns, the whole non-incremental group counting as one. Lost octets and a lone FIN
+  go first at their urgency. Without connection credit a stream with only new data keeps its place in the ring and
+  is passed over: a MAX_DATA frame costs no operation per stream, and credit that comes in drops is shared.
+- **Writers waiting for room:** a write cut short (a cap, or no memory) is followed by `writable`; streams held
+  back by `send_conn_cap` are woken in the order they came, each keeping its place until it wrote something.
 - **Borrowed pieces** hold none of our memory and do not count against the send caps; copied octets do
   (`send_stream_cap`, `send_conn_cap`). `release` is called once per accepted piece: acknowledged, reset, or
   `deinit`. It must not call into the library.
+- **0-RTT:** `rejectEarlyData` drops every stream, event and frame in flight, releases borrowed pieces once and
+  takes the handshake's limits; records from before then match nothing. `acceptEarlyData` refuses a limit below
+  the remembered one (§7.4.1: PROTOCOL_VIOLATION).
+- **Fault's frame type:** `onFrame` takes the type as received (`frame.Iterator.frameType`).
 - **Probe** (RFC 9002 §6.2.4): `retransmit` sends a record's contents again and keeps the record.
 
 ### Faults
@@ -130,7 +137,7 @@ with `acceptStream`.
 | peer's stream number at or above the advertised limit, by any frame | STREAM_LIMIT_ERROR | §4.6 |
 | one octet over the stream's or the connection's limit | FLOW_CONTROL_ERROR | §4.1 |
 | data past the final size, or a second, different final size | FINAL_SIZE_ERROR | §4.5 |
-| more than 256 gaps in one stream (our bound) | INTERNAL_ERROR | — |
+| more separate ranges in one stream than max(1000, window / 1024) (our bound) | INTERNAL_ERROR | — |
 
 A STREAM frame without octets and without FIN changes nothing and uses no connection credit; past the stream's
 limit it is still FLOW_CONTROL_ERROR. Lack of memory is `error.OutOfMemory`, not a fault: the state stays good for
@@ -142,11 +149,17 @@ What the peer can make us hold, for a connection window W (`max_data`, at most `
 with state (at most `max_streams_bidi` + `max_streams_uni` of the peer's, and those we opened):
 
 - **Received data:** chunks of the pool's size (2 048) exist only where octets arrived, never because of an offset:
-  at most W plus two chunks per stream. At most 256 gaps per stream, 16 octets each, and 16 octets per chunk for
-  the list of chunks.
+  at most W plus two chunks per stream, and 16 octets per chunk for the list of chunks. The separate ranges behind
+  a gap: at most max(1000, window / 1024) per stream (1 000 is quic-go's number; an honest sender of full packets
+  with every second one lost stays below), so 6 144 for a window of 6 MiB. They are kept in blocks of 64, of which
+  two neighbours hold more than 48 together: at most about 43 octets a range (264 KiB for 6 144) and one block of
+  1 KiB. An insert moves at most one block. A frame of under 128 octets that opens a range is marked, counted by
+  `takeTinyFragments` for the connection to charge as a glitch. One packet of 200 one-octet frames each opening
+  the front range of a full table takes 36 µs (median; `bench-quic -- gap_flood`).
 - **Stream state:** at most 256 octets per stream (tested), and none for a stream opened only implicitly.
-- **Sent data:** copied octets at most `send_conn_cap`; the ranges of acknowledged and lost octets grow with the
-  frames in flight.
+- **Sent data:** copied octets at most `send_conn_cap`, in chunks filled one after the other also when borrowed
+  pieces come between, so at most that plus two chunks per stream; the ranges of acknowledged and lost octets grow
+  with the frames in flight.
 - **Frames in flight:** 32 octets each and at most 64 per packet (`max_frames_per_packet`), so at most 2 KiB per
   record not yet reported. A packet with more to say ends there, without an error. The table is freed when nothing
   is in flight. How many records are in flight is the caller's congestion window.
@@ -278,6 +291,9 @@ callable without a whole connection.
 
 ## Backlog / deferred
 
+- **Sequential ready streams are a sorted list:** making a stream ready walks from the tail, so a peer that
+  opens stream credit in descending id order costs n²/2 steps (10 000 waiting streams: 5e7 a round). Nothing to
+  see at 100 streams; a heap or a bitmap when a connection is configured for thousands.
 - **Recovery** (RFC 9002: sent packets, RTT, loss, PTO, NewReno, CUBIC, pacing, ECN) — on top of `frame.Range`.
 - **Spurious loss: take the data out of the retransmission queue.** An acknowledgement for a record already
   reported lost is ignored: correct, and the octets go out again for nothing if they have not yet. Building it

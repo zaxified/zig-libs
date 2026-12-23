@@ -94,6 +94,7 @@ const Model = struct {
         gone: bool = false,
         peer_reset: bool = false,
         stopped: bool = false,
+        stop_acked: bool = false,
         recv_done: bool = false,
         send_done: bool = false,
     };
@@ -191,7 +192,7 @@ const Model = struct {
         if (x.stopped or x.peer_reset or x.recv_done) {
             x.read = x.high;
             if (fin) x.final = end;
-            if (x.stopped and x.final != null) x.recv_done = true;
+            if (x.stop_acked and x.final != null) x.recv_done = true;
         } else {
             @memset(x.have[@intCast(off)..@intCast(end)], true);
             if (fin) x.final = end;
@@ -262,8 +263,12 @@ fn flush(s: *Streams, m: *Model) !void {
         };
         try s.onAcked(w.record);
     }
-    // A FIN of ours that was written is acknowledged now.
+    // A STOP_SENDING and a FIN of ours that were written are acknowledged now.
     for (&m.s, 0..) |*kind, t| for (kind, 0..) |*x, n| {
+        if (x.stopped and !x.stop_acked) {
+            x.stop_acked = true;
+            if (x.final != null) x.recv_done = true;
+        }
         if (x.state and !x.gone) m.settle(t, n);
     };
 }
@@ -351,26 +356,26 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
                 const fin = src.index(8) == 0 and (wild or off + len >= x.high);
                 fill(id, off, data[0..len]);
                 want = m.onStream(id, off, len, fin);
-                got = try s.onFrame(.{ .stream = .{ .id = @fromBackingInt(id), .offset = @intCast(off), .data = data[0..len], .fin = fin } });
+                got = try s.onFrame(.{ .stream = .{ .id = @fromBackingInt(id), .offset = @intCast(off), .data = data[0..len], .fin = fin } }, 8);
             },
             5 => {
                 const final = if (src.index(8) != 0) x.final orelse @min(x.high + src.index(60), x.limit) else src.index(offsets);
                 want = m.onReset(id, final);
-                got = try s.onFrame(.{ .reset_stream = .{ .id = @fromBackingInt(id), .code = 3, .final_size = @intCast(final) } });
+                got = try s.onFrame(.{ .reset_stream = .{ .id = @fromBackingInt(id), .code = 3, .final_size = @intCast(final) } }, 8);
             },
             6 => {
                 want = m.onOther(id, true, true);
-                got = try s.onFrame(.{ .stop_sending = .{ .id = @fromBackingInt(id), .code = 4 } });
+                got = try s.onFrame(.{ .stop_sending = .{ .id = @fromBackingInt(id), .code = 4 } }, 8);
                 // The reset it asks for is written and acknowledged.
                 if (want == null and got == null) try flush(&s, &m);
             },
             7 => {
                 if (src.value(bool)) {
                     want = m.onOther(id, true, false);
-                    got = try s.onFrame(.{ .max_stream_data = .{ .id = @fromBackingInt(id), .max = src.value(u16) } });
+                    got = try s.onFrame(.{ .max_stream_data = .{ .id = @fromBackingInt(id), .max = src.value(u16) } }, 8);
                 } else {
                     want = m.onOther(id, false, false);
-                    got = try s.onFrame(.{ .stream_data_blocked = .{ .id = @fromBackingInt(id), .limit = src.value(u16) } });
+                    got = try s.onFrame(.{ .stream_data_blocked = .{ .id = @fromBackingInt(id), .limit = src.value(u16) } }, 8);
                 }
             },
             8 => {
@@ -416,9 +421,15 @@ pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
                     s.stopSending(@fromBackingInt(id), 5);
                     Fr.mark(.stopped);
                     if (x.peer_reset) x.recv_done = true else {
-                        x.stopped = true;
+                        // Everything here: nothing to stop.
+                        var ready = x.read;
+                        while (ready < offsets and x.have[@intCast(ready)]) ready += 1;
                         x.read = x.high;
-                        if (x.final != null) x.recv_done = true;
+                        x.stopped = true;
+                        if (x.final != null and ready == x.final.?) {
+                            x.stop_acked = true;
+                            x.recv_done = true;
+                        }
                     }
                     m.settle(t, n);
                 }
@@ -640,7 +651,7 @@ fn deliver(p: *Pair, i: usize) !void {
     const to: u1 = 1 - pkt.from;
     var it = frame.Iterator.init(pkt.buf[0..pkt.len]);
     while (try it.next()) |f| {
-        if (try p.ends[to].s.onFrame(f)) |fault| {
+        if (try p.ends[to].s.onFrame(f, 8)) |fault| {
             std.debug.print("fault {t} on {t}\n", .{ fault.code, @as(frame.Kind, f) });
             return error.HonestPeerFaulted;
         }
@@ -816,6 +827,100 @@ pub fn fuzzPair(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
             if (h.written != 0 or h.finished) Pa.mark(.complete);
         }
     }
+}
+
+/// A profile of the pair the random harness cannot afford: a window of megabytes, thousands of
+/// packets in flight and 5 to 10 % of them lost, so that the receiver holds hundreds of ranges.
+fn lossyPair(gpa: std.mem.Allocator, seed: u64) !void {
+    const Flight = struct { buf: [1200]u8, len: usize, record: Record, arrives: bool };
+    const total = 8 << 20;
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    const percent = 5 + random.uintLessThan(u32, 6);
+    const config: streams_mod.Config = .{
+        .max_data = 6 << 20,
+        .stream_data_uni = 6 << 20,
+        .send_stream_cap = total,
+        .send_conn_cap = total,
+    };
+    var pools: [2]Pool = .{ Pool.init(gpa, .{}), Pool.init(gpa, .{}) };
+    defer for (&pools) |*p| p.deinit();
+    var sender = Streams.init(&pools[0], .client, config);
+    defer sender.deinit();
+    var receiver = Streams.init(&pools[1], .server, config);
+    defer receiver.deinit();
+    var params: transport_params.Parameters = .{};
+    receiver.transportParameters(&params);
+    sender.setPeerLimits(&params);
+
+    const id = try sender.openStream(.uni);
+    const body = try gpa.alloc(u8, total);
+    defer gpa.free(body);
+    pairFill(2, 0, body);
+    try std.testing.expectEqual(@as(usize, total), try sender.write(id, body));
+    try sender.finish(id);
+
+    const flight = try gpa.alloc(Flight, 4000);
+    defer gpa.free(flight);
+    var head: usize = 0;
+    var count: usize = 0;
+    var read: u64 = 0;
+    var most: u32 = 0;
+    var back: [1200]u8 = undefined;
+    var rounds: usize = 0;
+    while (read < total) : (rounds += 1) {
+        if (rounds > 100_000) return error.DoesNotComplete;
+        while (count < flight.len) {
+            const p = &flight[(head + count) % flight.len];
+            const w = try sender.writeFrames(&p.buf, 0, 0);
+            if (w.len == 0) break;
+            p.len = w.len;
+            p.record = w.record;
+            p.arrives = random.uintLessThan(u32, 100) >= percent;
+            count += 1;
+        }
+        // The oldest packet: it arrives, or is declared lost.
+        if (count != 0) {
+            const p = &flight[head];
+            head = (head + 1) % flight.len;
+            count -= 1;
+            if (p.arrives) {
+                var it = frame.Iterator.init(p.buf[0..p.len]);
+                while (try it.next()) |f| if (try receiver.onFrame(f, 8) != null) return error.HonestPeerFaulted;
+                try sender.onAcked(p.record);
+            } else try sender.onLost(p.record);
+        }
+        for (receiver.kinds) |k| for (k.list.items) |st| {
+            most = @max(most, st.recv.ranges.count());
+        };
+        while (receiver.event()) |e| if (e == .stream_opened) {
+            _ = try receiver.acceptStream(.uni);
+        };
+        while (sender.event()) |_| {}
+        while (true) {
+            const r = receiver.peek(id) catch break;
+            for (r.bytes, 0..) |b, i| if (b != pairOctet(2, read + i)) return error.WrongData;
+            if (r.bytes.len == 0) break;
+            read += r.bytes.len;
+            receiver.consume(id, r.bytes.len);
+        }
+        // The receiver's credit goes back, and is lost as often.
+        const w = try receiver.writeFrames(&back, 0, 0);
+        if (w.len != 0) {
+            if (random.uintLessThan(u32, 100) >= percent) {
+                var it = frame.Iterator.init(back[0..w.len]);
+                while (try it.next()) |f| if (try sender.onFrame(f, 8) != null) return error.HonestPeerFaulted;
+                try receiver.onAcked(w.record);
+            } else try receiver.onLost(w.record);
+        }
+    }
+    // Loss did leave gaps by the hundred.
+    try std.testing.expect(most > 100);
+}
+
+test "stream pair profile: a window of megabytes and 5 to 10 % loss" {
+    try lossyPair(std.testing.allocator, 1);
+    try lossyPair(std.testing.allocator, 2);
 }
 
 test "fuzz driver: QUIC_FUZZ (stream frames)" {

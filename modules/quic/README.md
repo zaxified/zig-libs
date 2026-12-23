@@ -61,33 +61,55 @@ the data; `frame.maxStreamData(space, id, offset, explicit)` says how much data 
 
 ## Streams
 
+From [`example/main.zig`](example/main.zig), which builds and runs it:
+
 ```zig
-var pool: quic.pool.Pool = .init(gpa, .{});
+var pool: quic.pool.Pool = .init(std.heap.page_allocator, .{});
 defer pool.deinit();
-var streams: quic.streams.Streams = .init(&pool, .client, .{});
-defer streams.deinit();
-streams.setPeerLimits(&peer_parameters);
+var client: quic.streams.Streams = .init(&pool, .client, .{});
+defer client.deinit();
+var server: quic.streams.Streams = .init(&pool, .server, .{});
+defer server.deinit();
+// What each end's transport parameters say.
+var from_client: quic.transport_params.Parameters = .{};
+var from_server: quic.transport_params.Parameters = .{};
+client.transportParameters(&from_client);
+server.transportParameters(&from_server);
+client.setPeerLimits(&from_server);
+server.setPeerLimits(&from_client);
 
-const id = try streams.openStream(.bidi);
-_ = try streams.write(id, "GET /"); // copied; `writeBorrowed` does not copy
-try streams.finish(id);
+const id = try client.openStream(.bidi);
+_ = try client.write(id, "GET /"); // copied; `writeBorrowed` does not copy
+try client.finish(id);
 
-// Into a packet of the connection; keep `w.record` with it.
-const w = try streams.writeFrames(payload, now_us, rtt_us);
-// Later, once per record: onAcked(w.record) or onLost(w.record).
+// Times are nanoseconds on the connection's clock, `rtt` 0 while not measured.
+const now: quic.Instant = 0;
+const rtt: u64 = 0;
+var payload: [1200]u8 = undefined;
+const w = try client.writeFrames(&payload, now, rtt);
+// The connection keeps `w.record` with the packet.
 
-// Frames that arrived. A fault closes the connection.
-if (try streams.onFrame(frame)) |fault| return close(fault.code, fault.frame_type);
-while (streams.event()) |event| switch (event) {
+var frames = quic.frame.Iterator.init(payload[0..w.len]);
+while (try frames.next()) |frame| {
+    // A fault closes the connection.
+    if (try server.onFrame(frame, frames.frameType())) |_| return error.Fault;
+}
+// Events have to be drained: a stream is freed, and the peer gets new ones, only then.
+while (server.event()) |event| switch (event) {
+    .stream_opened => |dir| while (try server.acceptStream(dir)) |_| {},
     .readable => |s| while (true) {
-        const r = try streams.peek(s); // no copy
+        const r = try server.peek(s); // no copy
         if (r.bytes.len == 0 and !r.fin) break;
-        try take(r.bytes);
-        streams.consume(s, r.bytes.len); // gives flow control back
+        std.debug.print("stream {d}: {s}\n", .{ @backingInt(s), r.bytes });
+        server.consume(s, r.bytes.len); // gives flow control back
         if (r.fin) break;
     },
     else => {},
 };
+
+// Once per record, when the packet is acknowledged; `onLost` when it is declared lost.
+try client.onAcked(w.record);
+while (client.event()) |_| {}
 ```
 
 States, rules, faults and memory bounds: [`SPEC.md`](SPEC.md) § Streams.

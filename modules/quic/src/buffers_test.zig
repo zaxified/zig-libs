@@ -34,7 +34,7 @@ test "receive buffer against an octet array: any order, overlaps, the first octe
             const n = @min(r.uintAtMost(usize, data.len), total - off);
             r.bytes(data[0..n]);
             const fin = off + n == total and r.boolean();
-            try b.insert(&pool, off, data[0..n], fin);
+            _ = try b.insert(&pool, off, data[0..n], fin, 1 << 20);
             if (fin) final = total;
             for (data[0..n], off..) |x, i| if (!have[i]) {
                 have[i] = true;
@@ -53,7 +53,7 @@ test "receive buffer against an octet array: any order, overlaps, the first octe
             for (have[ready..total], ready..) |h, i| {
                 if (h and (i == 0 or !have[i - 1])) runs += 1;
             }
-            try testing.expectEqual(runs, b.ranges.len);
+            try testing.expectEqual(runs, b.ranges.count());
             if (step % 3 == 0) {
                 var want = r.uintAtMost(usize, 2000);
                 while (true) {
@@ -91,42 +91,69 @@ test "receive buffer: final size rules of RFC 9000 §4.5" {
     defer pool.deinit();
     var b: RecvBuffer = .empty;
     defer b.deinit(&pool);
-    try b.insert(&pool, 10, "abc", false);
+    _ = try b.insert(&pool, 10, "abc", false, 1 << 20);
     // A final size under data already received.
-    try testing.expectError(error.FinalSize, b.insert(&pool, 0, "0123456789ab", true));
-    try testing.expectError(error.FinalSize, b.insert(&pool, 12, "", true));
+    try testing.expectError(error.FinalSize, b.insert(&pool, 0, "0123456789ab", true, 1 << 20));
+    try testing.expectError(error.FinalSize, b.insert(&pool, 12, "", true, 1 << 20));
     try testing.expectEqual(@as(?u64, null), b.finalSize());
-    try b.insert(&pool, 13, "", true);
+    _ = try b.insert(&pool, 13, "", true, 1 << 20);
     try testing.expectEqual(@as(?u64, 13), b.finalSize());
     // Beyond it, or another one.
-    try testing.expectError(error.FinalSize, b.insert(&pool, 13, "x", false));
-    try testing.expectError(error.FinalSize, b.insert(&pool, 0, "0123456789abcd", false));
-    try testing.expectError(error.FinalSize, b.insert(&pool, 14, "", true));
-    try testing.expectError(error.FinalSize, b.insert(&pool, 0, "0", true));
+    try testing.expectError(error.FinalSize, b.insert(&pool, 13, "x", false, 1 << 20));
+    try testing.expectError(error.FinalSize, b.insert(&pool, 0, "0123456789abcd", false, 1 << 20));
+    try testing.expectError(error.FinalSize, b.insert(&pool, 14, "", true, 1 << 20));
+    try testing.expectError(error.FinalSize, b.insert(&pool, 0, "0", true, 1 << 20));
     // The same one again, and data inside it.
-    try b.insert(&pool, 13, "", true);
-    try b.insert(&pool, 0, "0123456789", false);
+    _ = try b.insert(&pool, 13, "", true, 1 << 20);
+    _ = try b.insert(&pool, 0, "0123456789", false, 1 << 20);
     const got = b.readable(&pool);
     try testing.expectEqualStrings("0123456789abc", got.bytes);
     try testing.expect(got.fin);
 }
 
-test "receive buffer: at most 256 gaps, and filling one makes room" {
+test "receive buffer: at most 1000 gaps, and filling one makes room" {
     var pool = Pool.init(testing.allocator, .{});
     defer pool.deinit();
     var b: RecvBuffer = .empty;
     defer b.deinit(&pool);
-    for (0..recv_buffer.max_gaps) |i| try b.insert(&pool, 2 * i + 1, "x", false);
-    try testing.expectEqual(@as(usize, 256), b.ranges.len);
-    try testing.expectError(error.TooManyGaps, b.insert(&pool, 600, "x", false));
-    try testing.expectEqual(@as(usize, 256), b.ranges.len);
+    const window = 1 << 19;
+    for (0..1000) |i| _ = try b.insert(&pool, 2 * i + 1, "x", false, window);
+    try testing.expectEqual(@as(u32, 1000), b.ranges.count());
+    try testing.expectError(error.TooManyGaps, b.insert(&pool, 2500, "x", false, window));
+    try testing.expectEqual(@as(u32, 1000), b.ranges.count());
     // Growing a range, and data at the read offset, are not a new gap.
-    try b.insert(&pool, 512, "yy", false);
-    try b.insert(&pool, 0, "a", false);
-    try testing.expectEqual(@as(usize, 255), b.ranges.len);
+    _ = try b.insert(&pool, 2000, "yy", false, window);
+    _ = try b.insert(&pool, 0, "a", false, window);
+    try testing.expectEqual(@as(u32, 999), b.ranges.count());
     try testing.expectEqual(@as(u64, 2), b.ready_end);
-    try b.insert(&pool, 600, "x", false);
-    try testing.expectEqual(@as(usize, 256), b.ranges.len);
+    _ = try b.insert(&pool, 2500, "x", false, window);
+    try testing.expectEqual(@as(u32, 1000), b.ranges.count());
+}
+
+test "receive buffer: the number of gaps follows the window" {
+    try testing.expectEqual(@as(u64, 1000), recv_buffer.maxGaps(0));
+    try testing.expectEqual(@as(u64, 1000), recv_buffer.maxGaps(1000 * 1024 + 1023));
+    try testing.expectEqual(@as(u64, 6144), recv_buffer.maxGaps(6 << 20));
+    var pool = Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var b: RecvBuffer = .empty;
+    defer b.deinit(&pool);
+    for (0..2048) |i| _ = try b.insert(&pool, 2 * i + 1, "x", false, 2 << 20);
+    try testing.expectError(error.TooManyGaps, b.insert(&pool, 5000, "x", false, 2 << 20));
+}
+
+test "receive buffer: a tiny fragment that opens a range is marked" {
+    var pool = Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var b: RecvBuffer = .empty;
+    defer b.deinit(&pool);
+    const x: [128]u8 = @splat('x');
+    const window = 1 << 20;
+    try testing.expectEqual(.tiny_range, try b.insert(&pool, 1000, x[0..127], false, window));
+    try testing.expectEqual(.none, try b.insert(&pool, 2000, &x, false, window));
+    // Growing a range and data in order open none.
+    try testing.expectEqual(.none, try b.insert(&pool, 1127, "x", false, window));
+    try testing.expectEqual(.none, try b.insert(&pool, 0, "x", false, window));
 }
 
 test "receive buffer: the CRYPTO bound counts from the read offset" {
@@ -136,10 +163,10 @@ test "receive buffer: the CRYPTO bound counts from the read offset" {
     defer b.deinit(&pool);
     try testing.expectError(error.BoundExceeded, b.insertBounded(&pool, 4093, "abcd", 4096));
     try testing.expectEqual(@as(usize, 0), b.chunks.len);
-    try b.insertBounded(&pool, 4092, "abcd", 4096);
-    try b.insertBounded(&pool, 0, "0123", 4096);
+    _ = try b.insertBounded(&pool, 4092, "abcd", 4096);
+    _ = try b.insertBounded(&pool, 0, "0123", 4096);
     _ = b.consume(&pool, 4);
-    try b.insertBounded(&pool, 4096, "abcd", 4096);
+    _ = try b.insertBounded(&pool, 4096, "abcd", 4096);
     try testing.expectError(error.BoundExceeded, b.insertBounded(&pool, 4100, "a", 4096));
 }
 

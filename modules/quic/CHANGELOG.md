@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Streams, before the first release, after review. API: `onFrame` takes the frame
+  type as received, `RecvBuffer.insert` takes the window and returns a `Mark`, `max_gaps` is gone;
+  new `takeTinyFragments`, `rejectEarlyData`, `acceptEarlyData`. Fixed: an honest peer on a lossy
+  path with a large window was closed after 256 gaps (the bound now follows the window); a stream
+  could starve its neighbours when connection credit or send room came in small steps; a small
+  header before each borrowed piece held a chunk each; no STOP_SENDING when only the size was
+  known; a chunk written before a failed allocation was not wiped; no `writable` after a write cut
+  short by lack of memory.
 - **2026-12-23** — Performance: the pool keeps freed stream state and short lists for reuse, so a
   warm connection does not call the allocator per packet or per stream.
 - **2026-12-23** — ADDITIVE: `streams`, the streams of one connection: state machines of RFC 9000
