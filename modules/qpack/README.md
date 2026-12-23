@@ -54,10 +54,10 @@ i7-7920HQ):
 
 | | requests | responses |
 |---|--:|--:|
-| encode, static table only | 1.16× | 1.20× |
-| encode, 4 KiB table | 0.68× | 0.67× |
-| decode, static table only | 1.34× | 1.18× |
-| decode, 4 KiB table | 1.32× | 1.06× |
+| encode, static table only | 1.17× | 1.31× |
+| encode, 4 KiB table | 0.69× | 0.69× |
+| decode, static table only | 1.34× | 1.19× |
+| decode, 4 KiB table | 1.34× | 1.08× |
 
 Octets sent over names plus values, ours / ls-qpack: static 0.647 / 0.646 and
 0.616 / 0.616; with a 4 KiB table 0.231 / 0.232 and 0.162 / 0.152.

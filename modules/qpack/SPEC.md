@@ -6,11 +6,11 @@
 
 **Scope:** core — litespeedtech/ls-qpack 2.7.1 (surveyed 2026-12-23; all of RFC 9204 on both sides; gaps: incremental decoding of one section, a per-field no-index mark, flow-control aware instruction output — Backlog)
 
-**Audit:** review none · mutation 2026-12-23 (216/231, 15 eq) · src 14b9d5eed7e8edc0
+**Audit:** review none · mutation 2026-12-23 (261/277, 16 eq) · src 6c53719d9156b6ef
 
 **Hardening:** fuzz 2026-12-23 (encoder stream, sections, decoder stream 1,200,000 seeds each and the two-end model 300,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors)
 
-**Performance:** ref 0.66–1.35× litespeedtech/ls-qpack 2.7.1 · fastest ? (measured 2026-12-23)
+**Performance:** ref 0.69–1.34× litespeedtech/ls-qpack 2.7.1 · fastest ? (measured 2026-12-23)
 
 **Known defects:** none recorded
 
@@ -32,7 +32,7 @@ Surveyed 2026-12-23 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [ericsssan/zhttp3](https://github.com/ericsssan/zhttp3) | Zig | MIT | 1 | pushed 2026-12-23 | HTTP/3 and QPACK, pre-release; static-only QPACK in the connection (README). |
 | [c4milo/colibri](https://github.com/c4milo/colibri) | Zig | Apache-2.0 | 9 | pushed 2026-12-23 | HTTP/1.1–3 with QPACK and no allocator (README; its dynamic table support not checked). |
 
-**Where we are ahead:** the dynamic table on both sides, which the Go and the two Rust libraries above do not give a user; encoding with a 4 KiB table at 0.66–0.69× ls-qpack's cycles; decoded values are wiped and sensitive fields stay out of the table by default. **Where we are behind:** decoding 1.06–1.35× and static-only encoding 1.16–1.20× ls-qpack's cycles; on response headers with a 4 KiB table 6 % more octets (0.162 against 0.152 of the raw size); no incremental section decoding.
+**Where we are ahead:** the dynamic table on both sides, which the Go and the two Rust libraries above do not give a user; encoding with a 4 KiB table at 0.69× ls-qpack's cycles; decoded values are wiped and sensitive fields stay out of the table by default. **Where we are behind:** decoding 1.08–1.34× and static-only encoding 1.17–1.31× ls-qpack's cycles; on response headers with a 4 KiB table 6 % more octets (0.162 against 0.152 of the raw size); no incremental section decoding.
 
 ## What this module is, and what it is not
 
@@ -127,6 +127,12 @@ stream and a model of both ends with delayed, reordered and cut streams, in
 which equal fields must come out and nothing may stay blocked. No ctgrind rows.
 The card's `**Audit:**` line is the current mutation score.
 
+2026-12-23, the changes after the first review: 46 mutants of the changed
+lines, 45 killed (three of them only by the tests added for them, one only in
+ReleaseFast: freeing sets the block to undefined in safe builds, which hides a
+missing wipe), 1 equivalent (a wider scratch space decodes a string that
+`insert` then refuses).
+
 ## What is deliberately not done
 
 - **Sharing code with `http`'s HPACK now.** `qpack` does not depend on `http`,
@@ -158,4 +164,4 @@ No security review by a second reader yet. nghttp3 is not timed.
 - **A peer that never acknowledges** makes every `encodeSection` walk the
   tracked sections (at most 4096) to count the streams at risk. A counter
   would remove the walk.
-- **Decode and static encode speed**: 1.06–1.35× and 1.16–1.20×.
+- **Decode and static encode speed**: 1.08–1.34× and 1.17–1.31×.
