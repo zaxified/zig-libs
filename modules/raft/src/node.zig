@@ -315,7 +315,12 @@ pub const ConfChangeError = error{ NotLeader, ProposalDropped, ConfChangePending
 /// `Compacted`: the log is already compacted to `index` or past it (etcd/raft
 /// `ErrSnapOutOfDate`). `NotApplied`: `index` is above what the caller has
 /// applied — a snapshot must be of the state machine as it is.
-pub const CompactError = error{ Compacted, NotApplied } || Allocator.Error;
+/// `SnapshotTooLarge`: the image is longer than `max_snapshot_len`.
+pub const CompactError = error{ Compacted, NotApplied, SnapshotTooLarge } || Allocator.Error;
+
+/// Longest snapshot image: InstallSnapshot carries its length as a `u32`.
+/// `compact` refuses a longer one, `Node.init` a restored one.
+pub const max_snapshot_len: usize = std.math.maxInt(u32);
 
 /// Upper bound on any `propose` payload: the wire carries an entry's length
 /// as a `u32`. The effective bound is lower — `Config.max_append_bytes` minus
@@ -574,6 +579,7 @@ pub const Node = struct {
         if (r.snapshot) |sn| {
             if (sn.index == 0 or sn.index > types.max_log_index or sn.term == 0 or sn.term > hs.term) return error.InvalidRestore;
             if (!self.confValid(sn.conf)) return error.InvalidRestore;
+            if (sn.data.len > max_snapshot_len) return error.InvalidRestore;
             first = sn.index + 1;
             last_term = sn.term;
         }
@@ -851,6 +857,7 @@ pub const Node = struct {
         self.checkNotInReady();
         if (index <= self.log.snap_index) return error.Compacted;
         if (index > self.applied) return error.NotApplied;
+        if (data.len > max_snapshot_len) return error.SnapshotTooLarge;
         const gpa = self.gpa;
         const conf = try gpa.dupe(u8, self.confAt(index));
         errdefer gpa.free(conf);
@@ -1388,6 +1395,9 @@ pub const Node = struct {
     /// (this node included) echoed. A quorum for a later probe covers the
     /// earlier ones: it was sent after them.
     fn settleReads(self: *Node) Allocator.Error!void {
+        // All the room first: a failure part way would leave reads in both
+        // lists, and they would be reported a second time.
+        try self.read_out.ensureUnusedCapacity(self.gpa, self.reads.items.len);
         var done: usize = 0;
         for (self.reads.items) |r| {
             if (r.index == 0) break;
@@ -1395,7 +1405,7 @@ pub const Node = struct {
                 for (self.scratch, self.read_ack, 0..) |*x, a, p| x.* = p == self.cfg.id or a >= r.seq;
                 if (!self.hasQuorum(self.scratch)) break;
             }
-            try self.read_out.append(self.gpa, .{ .ctx = r.ctx, .index = r.index });
+            self.read_out.appendAssumeCapacity(.{ .ctx = r.ctx, .index = r.index });
             done += 1;
         }
         if (done > 0) std.mem.copyForwards(PendingRead, self.reads.items, self.reads.items[done..]);
@@ -4692,4 +4702,49 @@ test "a node that cannot append its no-op does not become leader" {
     try node.step(vote);
     try testing.expectEqual(Role.leader, node.role);
     try testing.expectEqual(@as(LogIndex, 1), node.lastIndex());
+}
+
+test "a snapshot image past the wire's u32 length is refused by compact and by init" {
+    if (@bitSizeOf(usize) > 32) {
+        const gpa = testing.allocator;
+        var byte: u8 = 0;
+        // Never read: both checks look at the length alone.
+        const huge: []const u8 = @as([*]const u8, @ptrCast(&byte))[0 .. max_snapshot_len + 1];
+
+        var c = try Cluster(3).init(gpa);
+        defer c.deinit();
+        try settle(&c, 20);
+        _ = try c.nodes[0].?.propose("a");
+        try settle(&c, 4);
+        const n = &c.nodes[0].?;
+        try testing.expectError(error.SnapshotTooLarge, n.compact(n.applied, huge));
+        try testing.expectEqual(@as(?Snapshot, null), n.snapshot());
+
+        try n.compact(n.applied, "img");
+        var sn = n.snapshot().?;
+        sn.data = @constCast(huge);
+        try testing.expectError(error.InvalidRestore, Node.init(gpa, .{ .id = 0, .cluster_size = 3, .seed = 1 }, .{
+            .hard_state = .{ .term = n.term, .voted_for = 0 },
+            .snapshot = sn,
+            .applied = sn.index,
+        }));
+    }
+}
+
+test "reads that cannot all be settled are not reported twice" {
+    const gpa = testing.allocator;
+    var node = try Node.init(gpa, .{ .id = 0, .cluster_size = 1, .election_ticks = 3, .election_jitter_ticks = 0, .seed = 1 }, .{});
+    defer node.deinit();
+    const count = 1000;
+    for (0..count) |i| try node.reads.append(gpa, .{ .ctx = i, .index = 1, .seq = 0 });
+
+    // One allocation succeeds, the next fails.
+    var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1, .resize_fail_index = 0 });
+    node.gpa = fa.allocator();
+    const first = node.settleReads();
+    node.gpa = gpa;
+    try first;
+    try testing.expectEqual(@as(usize, count), node.read_out.items.len + node.reads.items.len);
+    try testing.expectEqual(@as(usize, count), node.read_out.items.len);
+    node.reads.clearRetainingCapacity();
 }

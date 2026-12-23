@@ -549,12 +549,11 @@ Not measured; the card's `**Performance:**` line says so.
 
 **Delta mutation 2026-12-22.** 11 mutants over the log-index ceiling, the election no-op order, `Log.compactTo`'s range and the commit scan below a snapshot, all killed, 0 open. The new checked panics were not mutated (a test cannot observe them in-process).
 
+**Snapshot length and read settling (2026-12-23).** A snapshot image is bounded by `max_snapshot_len` (the wire's `u32`): `compact` returns `SnapshotTooLarge`, `init` `InvalidRestore`. `settleReads` reserves the whole output before it moves a read, so an `OutOfMemory` leaves every read in exactly one list.
+
 ## Backlog / deferred
 
-No-panic sweep 2026-12-22 (LOW, not fixed):
-
-- `Node.compact` accepts an image of 4 GiB or more, which `Message.encode` cannot put into its `u32` length (safe builds panic, ReleaseFast truncates).
-- `settleReads`: if appending to the read list runs out of memory part way, the reads already appended are reported a second time.
+Nothing open.
 
 ## Anchoring
 
