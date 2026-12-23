@@ -45,6 +45,7 @@ pub const FileList = struct {
 pub const DeletedFile = struct { id: []const u8 };
 
 fn rootObject(arena: std.mem.Allocator, body: []const u8) ParseError!std.json.ObjectMap {
+    try response.checkMembers(body);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
@@ -148,4 +149,15 @@ test "parseFile / parseFileList: every field from its own key, malformed and fai
     try testing.expectError(error.MalformedResponse, parseDeletedFile(a, "[]"));
     var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(error.OutOfMemory, parseFile(fa.allocator(), "{\"id\":\"x\"}"));
+}
+
+test "an object over response.max_object_members is refused before the parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "{\"id\":\"x\"");
+    for (1..response.max_object_members + 1) |i| try body.print(a, ",\"k{d}\":0", .{i});
+    try body.append(a, '}');
+    try std.testing.expectError(error.MalformedResponse, parseDeletedFile(a, body.items));
 }

@@ -20,9 +20,21 @@
 //! `Client.EventIterator.next` manage this for you).
 
 const std = @import("std");
+const jsontext = @import("jsontext");
 const types = @import("types.zig");
 
 pub const Role = types.Role;
+
+/// Most members of one object in an answer, checked before it is parsed: above
+/// any tool input a model writes, and `jsontext`'s budget on the sum of members²
+/// still bounds what colliding keys can cost (`std.json`'s maps have a fixed
+/// hash seed).
+pub const max_object_members: usize = 10_000;
+
+/// `error.MalformedResponse` when `body` is over `max_object_members` or the budget.
+pub fn checkMembers(body: []const u8) error{MalformedResponse}!void {
+    jsontext.checkLimits(body, .{ .max_members = max_object_members }) catch return error.MalformedResponse;
+}
 
 pub const ParseError = error{
     OutOfMemory,
@@ -333,6 +345,7 @@ pub fn messageFromObject(arena: std.mem.Allocator, obj: std.json.ObjectMap) Pars
 /// every string/slice in the result (they borrow from the parsed
 /// `std.json.Value` tree).
 pub fn parseMessage(arena: std.mem.Allocator, body: []const u8) ParseError!Message {
+    try checkMembers(body);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
@@ -345,6 +358,7 @@ pub fn parseMessage(arena: std.mem.Allocator, body: []const u8) ParseError!Messa
 /// into the matching `StreamEvent` variant, dispatching on its `"type"`
 /// field.
 pub fn parseStreamEvent(arena: std.mem.Allocator, data: []const u8) ParseError!StreamEvent {
+    try checkMembers(data);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
@@ -405,6 +419,7 @@ pub const TokenCount = struct {
 /// is `MalformedResponse`. Other fields are ignored (forward
 /// compatibility). Nothing in the result borrows from `arena`.
 pub fn parseTokenCount(arena: std.mem.Allocator, body: []const u8) ParseError!TokenCount {
+    try checkMembers(body);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
@@ -1267,4 +1282,19 @@ test "a block type that only looks like <tool>_tool_result stays .other (the suf
     try testing.expect(s0.content_block_start.content_block == .other);
     const s1 = try parseStreamEvent(a, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"x_tool_result_y\"}}");
     try testing.expect(s1.content_block_start.content_block == .other);
+}
+
+test "an object over max_object_members is MalformedResponse before the parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "{\"input_tokens\":1");
+    for (1..max_object_members) |i| try body.print(a, ",\"k{d}\":0", .{i});
+    const at_cap = try a.print("{s}}}", .{body.items});
+    _ = try parseTokenCount(a, at_cap);
+    const over = try a.print("{s},\"over\":0}}", .{body.items});
+    try std.testing.expectError(error.MalformedResponse, parseTokenCount(a, over));
+    try std.testing.expectError(error.MalformedResponse, parseMessage(a, over));
+    try std.testing.expectError(error.MalformedResponse, parseStreamEvent(a, over));
 }

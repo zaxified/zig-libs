@@ -387,7 +387,7 @@ pub const module_list = [_]Module{
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock" } },
     .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{"resilience"} },
-    .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "rawsock", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "encoding", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "base32", .libs = &.{"format"}, .test_deps = &.{"testkit"} },

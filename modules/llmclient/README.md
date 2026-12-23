@@ -18,7 +18,7 @@ Events line-accumulator (`sse_parse`).
   no new transport code.
 - **Platform:** any. **Role:** client. **Concurrency:** single-owner
   (like `http.Client` itself — one task drives a `Client` and its
-  in-flight `EventIterator`s). **Deps:** `http`.
+  in-flight `EventIterator`s). **Deps:** `jsontext` (the object-member bound before a parse), `http`.
 
 Provenance: clean-room implementation from the public Anthropic Messages
 API documentation (request/response JSON shapes, streaming event sequence,

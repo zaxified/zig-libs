@@ -82,6 +82,7 @@ fn parseStatus(s: []const u8) ProcessingStatus {
 }
 
 fn rootObject(arena: std.mem.Allocator, body: []const u8) ParseError!std.json.ObjectMap {
+    try response.checkMembers(body);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
@@ -362,4 +363,15 @@ test "parseResultLine: an errored result without an error object is Malformed; a
     const r = try parseResultLine(a, "{\"custom_id\":\"a\",\"result\":{\"type\":\"errored\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}}");
     try testing.expectEqualStrings("overloaded_error", r.result.errored.type);
     try testing.expectEqualStrings("busy", r.result.errored.message);
+}
+
+test "an object over response.max_object_members is refused before the parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "{\"id\":\"x\"");
+    for (1..response.max_object_members + 1) |i| try body.print(a, ",\"k{d}\":0", .{i});
+    try body.append(a, '}');
+    try std.testing.expectError(error.MalformedResponse, parseDeletedBatch(a, body.items));
 }
