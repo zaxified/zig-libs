@@ -281,14 +281,11 @@ deadline.
 
 **Source re-pin 2026-12-22 (no run, `be120ebaf4d9de69` → `465d6e07f5ff4e55`):** one test comment moved to its function.
 
+**Upload boundary and file name (2026-12-23).** The multipart boundary is picked in one pass over the parts, the smallest number no occurrence of the stem takes. A file name with a control byte other than CR and LF (those are percent-encoded) is refused, as `Error.InvalidArgument` says. `read_timeout_ms = 0`, or an `std.Io` with no concurrent task, leaves `ResultIterator.next` unbounded, as in `http.Client`; its doc comment says so.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `uploadFile` searches for its boundary in quadratic time** — `data`
-  holding the candidates `----llmclient-boundary-0..k` costs `k` passes over it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a file name with control bytes other than CR and LF goes on the wire
-  as it is** — `Error.InvalidArgument`'s comment says it is refused.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `read_timeout_ms = 0` or an `std.Io` without a
-  concurrent task leaves `next()` unbounded** — documented, as in `http.Client`; blank lines then loop without end.
+Nothing open.
 
 ## Anchoring
 
