@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL (fix):** `verifyRound` refuses a hand-built `Round` whose `sig_bytes` do not encode
+  its `sig_g1` / `sig_g2` (`error.InvalidSignature`). It verified the point and compared `randomness` with the hash of the
+  bytes, so foreign bytes gave a "verified" randomness. `parseRound` sets both from one string and is not affected.
 - **2026-12-22** — Fix, no-panic sweep: `ChainInfo.beaconId` / `publicKeyBytes`, `Round.signatureBytes` / `previousSignatureBytes` cut a hand-built length to the buffer instead of indexing past it. A parsed value never has one. README: the caller compares the parsed chain hash with the one it knows.
 - **2026-11-16** — **BEHAVIOURAL, API ADDED:** the deprecated `bls-unchained-on-g1` scheme now verifies. `Scheme.isVerifiable` is true for it, `parseInfo` decodes and `KeyValidate`s its 96-byte `G2` key into `pubkey_g2` (a 48-byte key under that label is now `InvalidLength`; before, any key parsed), and `verifyRound` returns the usual typed errors instead of `UnsupportedScheme`. New `verify.deprecated_unchained_dst` (the `G2` `_NUL_` tag hashed to `G1`, drand's known non-conformance) and `verify.verifyDeprecatedUnchainedPoints(pk_g2, round, sig_g1)`. Tests are self-consistency only (no external vector for this scheme is in the repo); they pin that the two DSTs are not interchangeable.
 - **2026-10-24** — **NO CONSUMER-VISIBLE CHANGE:** the `strRepeat` helper (the Zig 0.17 stand-in for `**`) builds its string with one `@splat` + `@bitCast` instead of a comptime loop, which Sema evaluated in O(n²) (http's test binary: 323 s → 13 s). Same bytes, faster compile.

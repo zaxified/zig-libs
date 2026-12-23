@@ -323,6 +323,7 @@ Run with `scripts/modtest drand` (`zig build test-drand`).
   the last whole-module mutation run and the delta runs after it. That run
   covers `json_uint.zig`, `round.zig`, `chaininfo.zig` and `verify.zig`; the
   pairing equation itself lives in `bls12_381.scheme` and is not mutated here.
+- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants (the clamp of each accessor), 4 killed, 0 open.
 - **Source re-pin (2026-12-15, no run):** `e6e91d16f` (comments) and `3ccbcde03` (a genuine fastnet beacon test and its fixtures inside `verify.zig`'s test blocks; `verifyRoundPoints` and the scheme code are untouched). No production line changed since the 2026-11-18 run, so no mutants were run; the counts and the date stay, only `src` moved.
 
 ## Provenance
@@ -361,11 +362,7 @@ agrees with itself: a forged one with its own hash parses, so the caller compare
 
 ## Backlog / deferred
 
-- **Delta mutation 2026-12-22 (the no-panic sweep's changes):** 4 mutants (the clamp of each accessor), 4 killed, 0 open.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `verifyRound` checks the point, not the bytes** — a hand-built `Round` whose
-  `sig_g1` / `sig_g2` is a genuine signature and whose `sig_bytes` are something else verifies, and `randomness` is
-  compared with the hash of those bytes. `parseRound` sets both from one string, so no document reaches it. Fix:
-  re-encode the point and compare, one encoding per call.
+Nothing open.
 
 ## Anchoring
 

@@ -84,7 +84,8 @@ pub const VerifyError = error{
     /// signature group — a hand-built `Round`.
     MissingSignature,
     /// The pairing equation did not hold — the signature is not a valid
-    /// threshold signature for this round under this chain key.
+    /// threshold signature for this round under this chain key — or a
+    /// hand-built `Round` whose `sig_bytes` do not encode its point.
     InvalidSignature,
     /// `randomness != SHA-256(signature)` in the round document.
     RandomnessMismatch,
@@ -203,6 +204,11 @@ pub fn verifyChainedRoundPoints(pubkey: g1.Affine, round: u64, previous_signatur
 /// `SHA-256(signature)`. Any failure is a typed `VerifyError` — never a
 /// panic or a silent false-accept.
 ///
+/// `Round` holds the signature twice, as a point and as its bytes, and
+/// `parseRound` sets both from one string. A hand-built one whose bytes are not
+/// the encoding of the point is `error.InvalidSignature`: the pairing checks the
+/// point, `randomness` hashes the bytes.
+///
 /// For `pedersen-bls-chained` this verifies the round's own signature
 /// over the `previous_signature` the document CLAIMS; it does not check
 /// that the claim is the real previous round's signature. That is still
@@ -216,6 +222,7 @@ pub fn verifyRound(info: *const ChainInfo, round: *const Round) VerifyError!void
             // A quicknet round's signature must be the 48-byte G1 element.
             if (round.sig_len != g1.compressed_bytes) return error.SchemeGroupMismatch;
             const sig = round.sig_g1 orelse return error.MissingSignature;
+            if (!std.mem.eql(u8, &g1.toBytesCompressed(sig), round.signatureBytes())) return error.InvalidSignature;
             if (!verifyRoundPoints(pubkey, round.round, sig)) return error.InvalidSignature;
         },
         .pedersen_bls_chained => {
@@ -223,6 +230,7 @@ pub fn verifyRound(info: *const ChainInfo, round: *const Round) VerifyError!void
             // A chained round's signature must be the 96-byte G2 element.
             if (round.sig_len != g2.compressed_bytes) return error.SchemeGroupMismatch;
             const sig = round.sig_g2 orelse return error.MissingSignature;
+            if (!std.mem.eql(u8, &g2.toBytesCompressed(sig), round.signatureBytes())) return error.InvalidSignature;
             if (!verifyChainedRoundPoints(pubkey, round.round, round.previousSignatureBytes(), sig))
                 return error.InvalidSignature;
         },
@@ -230,6 +238,7 @@ pub fn verifyRound(info: *const ChainInfo, round: *const Round) VerifyError!void
             const pubkey = info.pubkey_g2 orelse return error.MissingPublicKey;
             if (round.sig_len != g1.compressed_bytes) return error.SchemeGroupMismatch;
             const sig = round.sig_g1 orelse return error.MissingSignature;
+            if (!std.mem.eql(u8, &g1.toBytesCompressed(sig), round.signatureBytes())) return error.InvalidSignature;
             if (!verifyDeprecatedUnchainedPoints(pubkey, round.round, sig)) return error.InvalidSignature;
         },
         .other => return error.UnsupportedScheme,
@@ -933,6 +942,29 @@ test "chained: sig + G2 cofactor torsion is refused at parse and by both verify 
     handmade.sig_g2 = mal;
     handmade.randomness = digest;
     try testing.expectError(error.InvalidSignature, verifyRound(&info, &handmade));
+}
+
+test "verifyRound: signature bytes that do not encode the verified point are refused" {
+    // 2026-12-23: the point was verified and `randomness` compared with the
+    // hash of whatever bytes stood beside it.
+    const qi = try chaininfo.parseInfo(testing.allocator, quicknet_info_json);
+    const q = try round_mod.parseRound(testing.allocator, round_1000_json);
+    const ci = try chaininfo.parseInfo(testing.allocator, chained_info_json);
+    const c = try round_mod.parseRound(testing.allocator, chained_round_1000000_json);
+    const fi = try chaininfo.parseInfo(testing.allocator, fastnet_info_json);
+    const f = try round_mod.parseRound(testing.allocator, fastnet_round_2_json);
+    for ([_]struct { *const ChainInfo, Round }{ .{ &qi, q }, .{ &ci, c }, .{ &fi, f } }) |case| {
+        const info, const good = case;
+        try verifyRound(info, &good);
+        var bad = good;
+        bad.sig_bytes[5] ^= 1;
+        var digest: [32]u8 = undefined;
+        Sha256.hash(bad.signatureBytes(), &digest, .{});
+        bad.randomness = digest;
+        try testing.expectError(error.InvalidSignature, verifyRound(info, &bad));
+        bad.randomness = null;
+        try testing.expectError(error.InvalidSignature, verifyRound(info, &bad));
+    }
 }
 
 test "verifyChainedRoundPoints rejects identity operands" {
