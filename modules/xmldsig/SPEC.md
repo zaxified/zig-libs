@@ -208,6 +208,10 @@ done*); extracting a public key from it, with DER-defensive parsing, is left to 
   included (the signer's whitespace is part of the signed octets); only document-level inter-element whitespace is
   ignored.
 
+**Prefixes chosen to collide.** The rendered-namespace index and the
+`PrefixList` set are `keyedhash` tables (key drawn from addresses,
+`Key.fromAddress`), since `std`'s maps hash with a fixed seed.
+
 ## Verification
 
 Run `scripts/modtest xmldsig` (Debug, ReleaseFast with UB checks). Test classes: the W3C C14N worked examples

@@ -64,7 +64,7 @@ pub const meta = .{
     .role = .util, // pure verification logic over a parsed tree — no I/O, no wire framing
     .concurrency = .reentrant,
     .model_after = "W3C XML Signature Syntax and Processing (xmldsig-core 1.1) + Exclusive/Canonical XML 1.0",
-    .deps = .{ "xml", "rsa", "p256", "p384", "p521", "wipealloc" },
+    .deps = .{ "xml", "rsa", "p256", "p384", "p521", "wipealloc", "keyedhash" },
 };
 
 // ── namespace + algorithm identifiers ───────────────────────────────────────
