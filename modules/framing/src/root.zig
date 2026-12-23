@@ -463,6 +463,12 @@ pub const default_max_json_depth: u16 = 64;
 /// `Limits` (which is about frame bytes) because this one only bites when `T`
 /// embeds a dynamic `std.json.Value`.
 pub const JsonLimits = struct {
+    /// Most members of any one object, with a budget on the sum of members²
+    /// over the text (`jsontext.default_max_probe_work`), checked before the
+    /// parse (`error.JsonTooManyMembers`). A `std.json.Value` or
+    /// `std.json.ArrayHashMap` inside `T` has a fixed hash seed, so keys chosen
+    /// to collide cost the square of the count.
+    max_object_members: usize = jsontext.default_max_members,
     max_depth: u16 = default_max_json_depth,
 };
 
@@ -541,6 +547,7 @@ pub fn EnvelopeCodec(comptime T: type) type {
             limits: JsonLimits,
         ) !std.json.Parsed(T) {
             if (!jsonDepthWithin(bytes, limits.max_depth)) return error.JsonNestingTooDeep;
+            jsontext.checkLimits(bytes, .{ .max_members = limits.max_object_members }) catch return error.JsonTooManyMembers;
             // `.alloc_always`: the result never aliases `bytes`, so the frame buffer can be
             // reused or freed while the parsed value lives.
             return std.json.parseFromSlice(T, gpa, bytes, .{ .allocate = .alloc_always });
@@ -1580,4 +1587,17 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "EnvelopeCodec: an object over max_object_members is refused before the parse" {
+    const gpa = std.testing.allocator;
+    const Codec = EnvelopeCodec(union(enum) { m: std.json.Value });
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "{\"m\":{\"k0\":0");
+    for (1..1001) |i| try text.print(gpa, ",\"k{d}\":0", .{i});
+    try text.appendSlice(gpa, "}}");
+    try std.testing.expectError(error.JsonTooManyMembers, Codec.parse(gpa, text.items));
+    const ok = try Codec.parseLimited(gpa, text.items, .{ .max_object_members = 1001 });
+    ok.deinit();
 }
