@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation 2026-12-23 (210/210) · src cbccad6c25402caa
 
-**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests over both test transports; 10,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (the public part is types, a comptime check and `fitCode`, which is total; the test transports are not public)
+**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (the public part is types, a comptime check and `fitCode`, which is total; the test transports are not public)
 
 **Performance:** not measured
 
@@ -149,9 +149,11 @@ and `live()` counts the control streams only.
 stream (the contract asks for `stream_done`), and flow-control windows for each stream inside it. The first adapter
 over real sockets has to answer these.
 
-- **Mutation 2026-12-23** (`transport` and both test transports, the model being the judge of what comes next): 210
-  mutants, 210 killed (23 of them by a test that never ends), 0 open. 24 are wrong transports or a weakened
-  `contractError`, judged at compile time; 186 are schemata in `fitCode`, the socket model and the streams transport.
+- **Mutation 2026-12-23** (`transport`, both test transports and the toy session, the judges of what comes next): 267
+  mutants, 266 killed (28 of them by a test that never ends), 1 unobservable (the toy's patience one turn shorter), 0
+  open. 24 are wrong transports or a weakened `contractError`, judged at compile time; 243 are schemata, among them the
+  code before the review's fixes. One statement of the toy came after the run (a refused write waits for an event);
+  without it the fuzz driver does not end at seed 1184.
 
 **Anchor grade:** class C · oracle n/a
 
