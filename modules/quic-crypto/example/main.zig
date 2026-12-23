@@ -174,6 +174,32 @@ pub fn main() !void {
     must(!@hasField(@TypeOf(ku), "hp"), @src());
     must(!std.mem.eql(u8, &ku.key, &client_keys.key), @src()); // key DID change
     std.debug.print("key update: new key/iv derived; hp field absent by type (unchanged per RFC 9001 §6.1)\n", .{});
+
+    // ── the same with the suite known only at run time ─────────────────────
+    //
+    // After the handshake a transport has a TLS code point and a traffic
+    // secret, not a type. `Keys` holds the expanded packet key and header key
+    // of one direction; sender and receiver of that direction hold the same.
+    const suite = qc.Suite.fromTls(0x1302) orelse unreachable; // TLS_AES_256_GCM_SHA384
+    var secret: [48]u8 = @splat(0x42); // stand-in for a TLS traffic secret
+    var keys: qc.Keys = undefined;
+    try keys.initInto(suite, .v1, &secret);
+    defer keys.wipe();
+    const short_header = [_]u8{ 0x41, 0xaa, 0xbb, 0x01, 0x02 }; // 2-octet connection ID, 2-octet packet number
+    var short_packet: [short_header.len + payload.len + qc.Suite.tag_length]u8 = undefined;
+    short_packet[0..short_header.len].* = short_header;
+    const sealed = try keys.packet.seal(0x0102, &short_header, payload, short_packet[short_header.len..]);
+    must(short_header.len + sealed == short_packet.len, @src());
+    try qc.headerprot.apply(&short_packet, .short, 3, 2, keys.header.mask(short_packet[3 + 4 ..][0..16]));
+
+    const r = try qc.headerprot.remove(&short_packet, .short, 3, keys.header.mask(short_packet[3 + 4 ..][0..16]));
+    const m = try keys.packet.open(0x0102, short_packet[0 .. 3 + r.pn_len], short_packet[3 + r.pn_len ..], &opened);
+    must(std.mem.eql(u8, opened[0..m], payload), @src());
+
+    // The key update keeps `keys.header`; the old packet key opens nothing new.
+    try keys.packet.initNext(suite, .v1, &secret);
+    must(keys.packet.open(0x0102, &short_header, short_packet[short_header.len..], &opened) == error.DecryptionFailed, @src());
+    std.debug.print("run-time suite {t}: packet opened; at most {?d} packets per key, {d} forgeries per connection\n", .{ suite, suite.confidentialityLimit(), suite.integrityLimit() });
 }
 
 fn hexN(comptime n: usize, comptime s: []const u8) [n]u8 {

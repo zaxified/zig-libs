@@ -1,0 +1,7 @@
+udpio — provenance note
+
+quinn-udp (https://github.com/quinn-rs/quinn, MIT OR Apache-2.0) was studied for
+behavior: which socket options a QUIC transport sets, how GSO refusal is
+handled, and what a receive reports. No source was copied or translated. The
+benchmark in tools/ builds a small program of ours against the published crate.
+This file carries no condition.

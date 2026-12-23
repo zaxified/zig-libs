@@ -686,7 +686,10 @@ pub const Quic = struct {
     /// This server's transport parameters (RFC 9000 §18, encoded by the
     /// QUIC stack), sent as `quic_transport_parameters` in its
     /// EncryptedExtensions. The client must send its own, and an ALPN
-    /// protocol must be agreed (RFC 9001 §8.1-8.2).
+    /// protocol must be agreed (RFC 9001 §8.1-8.2). The same for every
+    /// connection; a connection with its own (a QUIC server's carry the
+    /// connection IDs of that connection, RFC 9000 §7.3) gives them with
+    /// `Server.setQuicTransportParameters`, and these are then not read.
     transport_parameters: []const u8,
     /// 0-RTT on a resumption only if this accepts the resumption data the
     /// ticket carries (`Server.setQuicResumptionData` at issue; RFC 9001
@@ -1358,6 +1361,7 @@ pub fn minOutputLen(cfg: *const Config, ck: *const CertifiedKey) usize {
         request = 4 + 1 + 2 + 6 + 2 * ca.schemes.len + 6;
         for (ca.authorities) |dn| request += 2 + dn.len;
     }
+    if (cfg.quic) |q| request += 4 + q.transport_parameters.len; // in the EncryptedExtensions
     // A client's `record_size_limit` may bring records down to 63 octets.
     const frag: usize = @min(fragmentLen(cfg), min_record_size_limit - 1);
     var tickets: usize = 0;
@@ -1556,6 +1560,11 @@ pub const Server = struct {
     /// QUIC: the alert a failure calls for, for the QUIC stack to send as
     /// CRYPTO_ERROR 0x100 + the description (RFC 9001 §4.8).
     quic_alert: ?alert.Description = null,
+    /// QUIC: this connection's own transport parameters
+    /// (`setQuicTransportParameters`; null: the configured ones), and
+    /// whether `quicFeed` was called (they are then settled).
+    quic_params: ?[]const u8 = null,
+    quic_fed: bool = false,
     /// QUIC: the last ClientHello's transport parameters (in the joiner).
     quic_peer_params: ?[]const u8 = null,
     /// QUIC: what the tickets issued carry (`setQuicResumptionData`), and
@@ -2263,9 +2272,16 @@ pub const Server = struct {
     /// is `unexpected_message`. After each call: send `quicOutput`, and
     /// install every `quicSecret` that became available. On an error the
     /// handshake is dead: close with CRYPTO_ERROR for `quicAlert`.
+    ///
+    /// `handshake_done` is the last event. The server may be released
+    /// (`deinit`, then its buffers) once the output of that call is taken
+    /// (the tickets are in it) and the application secrets with it; the
+    /// list of what else to copy first is in `SPEC.md`, "Releasing a QUIC
+    /// server".
     pub fn quicFeed(self: *Server, level: QuicLevel, data: []const u8) Error!QuicResult {
         if (self.config.quic == null) return error.WrongTransport;
         if (self.state == .failed) return error.Closed;
+        self.quic_fed = true;
         var res: QuicResult = .{};
         var at: usize = 0;
         while (at < data.len) {
@@ -2334,6 +2350,34 @@ pub const Server = struct {
                 .initial => null,
             },
         };
+    }
+
+    pub const QuicParametersError = error{
+        /// The server is not a QUIC one (`Config.quic` is null).
+        WrongTransport,
+        /// Over 65535 octets, the length field of the extension.
+        TransportParametersTooLong,
+        /// `quicFeed` was called before, or the connection is over.
+        TransportParametersTooLate,
+    };
+
+    /// QUIC: this connection's transport parameters (RFC 9000 §18, encoded
+    /// by the QUIC stack), sent instead of `Quic.transport_parameters`. Set
+    /// before the first `quicFeed`; a second call before it replaces the
+    /// first. On an error the ones set before stay.
+    ///
+    /// `bytes` is borrowed, not copied: it must stay unchanged until the
+    /// `quicFeed` that answers the ClientHello has returned, which is when
+    /// `quicSecret(.write, .handshake)` is there (a HelloRetryRequest does
+    /// not send them yet), or until a `quicFeed` failed or `deinit`. They go
+    /// out in the server's first flight: when they are longer than the
+    /// configured ones, the output buffer must be longer than `minOutputLen`
+    /// by the difference.
+    pub fn setQuicTransportParameters(self: *Server, bytes: []const u8) QuicParametersError!void {
+        if (self.config.quic == null) return error.WrongTransport;
+        if (self.quic_fed or self.state == .failed) return error.TransportParametersTooLate;
+        if (bytes.len > std.math.maxInt(u16)) return error.TransportParametersTooLong;
+        self.quic_params = bytes;
     }
 
     /// QUIC: the data each NewSessionTicket carries for the QUIC stack (at
@@ -3501,7 +3545,7 @@ pub const Server = struct {
             n_exts += 1;
         }
         if (cfg.quic) |q| {
-            exts[n_exts] = .{ .type = @backingInt(hello.ExtensionType.quic_transport_parameters), .data = q.transport_parameters };
+            exts[n_exts] = .{ .type = @backingInt(hello.ExtensionType.quic_transport_parameters), .data = self.quic_params orelse q.transport_parameters };
             n_exts += 1;
         }
         // RFC 7250 §4.2: each type only with the message it governs — the
@@ -6433,6 +6477,127 @@ test "QUIC: what RFC 9001 requires of a ClientHello, levels, and the record-laye
     const tls_cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
     s = .init(&tls_cfg, &joiner, &out);
     try testing.expectError(error.WrongTransport, s.quicFeed(.initial, "x"));
+}
+
+/// The `quic_transport_parameters` in the flight `s` has ready (`want`: the
+/// ServerHello at Initial, then the EncryptedExtensions at Handshake).
+fn expectQuicParameters(s: *Server, want: []const u8) !void {
+    try testing.expectEqual(QuicLevel.initial, s.quicOutput().?.level);
+    s.discardOutput(s.quicOutput().?.data.len);
+    const o = s.quicOutput().?;
+    try testing.expectEqual(QuicLevel.handshake, o.level);
+    try testing.expectEqual(@as(u8, 8), o.data[0]); // encrypted_extensions
+    const ee = o.data[4..][0..std.mem.readInt(u24, o.data[1..4], .big)];
+    var exts = ee[2..];
+    while (exts.len != 0) {
+        const n = std.mem.readInt(u16, exts[2..4], .big);
+        if (std.mem.readInt(u16, exts[0..2], .big) == 57) return testing.expectEqualSlices(u8, want, exts[4..][0..n]);
+        exts = exts[4 + n ..];
+    }
+    return error.NoTransportParameters;
+}
+
+test "QUIC: connections over one Config send their own transport parameters" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const quic: Quic = .{ .transport_parameters = "configured" };
+    const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .alpn_protocols = &.{"h3"}, .quic = &quic };
+    const rec = try buildRecord(testing.allocator, .{ .alpn = &.{"h3"}, .quic_tp = "client" });
+    defer testing.allocator.free(rec);
+    var joiners: [3][inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var outs: [3][8192]u8 = undefined;
+    var servers: [3]Server = undefined;
+    for (&servers, &joiners, &outs) |*s, *j, *o| s.* = .init(&cfg, j, o);
+    // The first two get their own, the third keeps the configured ones; a
+    // second call replaces the first.
+    var own = "first connection".*;
+    try servers[0].setQuicTransportParameters("replaced");
+    try servers[0].setQuicTransportParameters(&own);
+    try servers[1].setQuicTransportParameters("2nd");
+    for (&servers) |*s| {
+        const r = try s.quicFeed(.initial, rec[5..]);
+        try testing.expectEqualStrings("client", r.transport_parameters.?);
+        try testing.expect(s.quicSecret(.write, .handshake) != null);
+    }
+    // They are borrowed no longer than that `quicFeed`.
+    @memset(&own, 0xaa);
+    try expectQuicParameters(&servers[0], "first connection");
+    try expectQuicParameters(&servers[1], "2nd");
+    try expectQuicParameters(&servers[2], "configured");
+}
+
+test "QUIC: transport parameters too late, too long, or on a TLS server are errors" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const quic: Quic = .{ .transport_parameters = "configured" };
+    const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .alpn_protocols = &.{"h3"}, .quic = &quic };
+    const rec = try buildRecord(testing.allocator, .{ .alpn = &.{"h3"}, .quic_tp = "client" });
+    defer testing.allocator.free(rec);
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    const out = try testing.allocator.alloc(u8, 80 * 1024);
+    defer testing.allocator.free(out);
+    const long = try testing.allocator.alloc(u8, 65536);
+    defer testing.allocator.free(long);
+    @memset(long, 0x5a);
+
+    // Too long: the ones set before stay.
+    var s: Server = .init(&cfg, &joiner, out);
+    try s.setQuicTransportParameters("own");
+    try testing.expectError(error.TransportParametersTooLong, s.setQuicTransportParameters(long));
+    // Half a ClientHello: nothing is sent yet, and yet it is too late (the
+    // rule does not depend on how the client cut its hello).
+    _ = try s.quicFeed(.initial, rec[5..50]);
+    try testing.expectError(error.TransportParametersTooLate, s.setQuicTransportParameters("late"));
+    _ = try s.quicFeed(.initial, rec[50..]);
+    try testing.expectError(error.TransportParametersTooLate, s.setQuicTransportParameters("late"));
+    try expectQuicParameters(&s, "own");
+    s.deinit();
+    try testing.expectError(error.TransportParametersTooLate, s.setQuicTransportParameters("late"));
+
+    // Over before it began.
+    s = .init(&cfg, &joiner, out);
+    s.deinit();
+    try testing.expectError(error.TransportParametersTooLate, s.setQuicTransportParameters("late"));
+
+    // None at all is a value too.
+    s = .init(&cfg, &joiner, out);
+    try s.setQuicTransportParameters("");
+    _ = try s.quicFeed(.initial, rec[5..]);
+    try expectQuicParameters(&s, "");
+
+    // As long as one extension can be: taken, but with the ALPN beside it
+    // the extensions are over their own 2^16-1 octets, which fails the
+    // handshake. A flight over the output buffer does too.
+    s = .init(&cfg, &joiner, out);
+    try s.setQuicTransportParameters(long[0..65535]);
+    try testing.expectError(error.InternalError, s.quicFeed(.initial, rec[5..]));
+    try testing.expectEqual(alert.Description.internal_error, s.quicAlert().?);
+    s = .init(&cfg, &joiner, out);
+    try s.setQuicTransportParameters(long[0..60000]);
+    _ = try s.quicFeed(.initial, rec[5..]);
+    try expectQuicParameters(&s, long[0..60000]);
+    s = .init(&cfg, &joiner, out[0..8192]);
+    try s.setQuicTransportParameters(long[0..60000]);
+    try testing.expectError(error.OutputFull, s.quicFeed(.initial, rec[5..]));
+
+    const tls_cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
+    s = .init(&tls_cfg, &joiner, out);
+    try testing.expectError(error.WrongTransport, s.setQuicTransportParameters("x"));
+    try testing.expectEqual(null, s.quic_params);
+}
+
+test "minOutputLen counts the configured QUIC transport parameters" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const long: [9000]u8 = @splat(0x5a);
+    const quic: Quic = .{ .transport_parameters = &long };
+    const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .alpn_protocols = &.{"h3"}, .quic = &quic };
+    const rec = try buildRecord(testing.allocator, .{ .alpn = &.{"h3"}, .quic_tp = "client" });
+    defer testing.allocator.free(rec);
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    const out = try testing.allocator.alloc(u8, minOutputLen(&cfg, testKey()));
+    defer testing.allocator.free(out);
+    var s: Server = .init(&cfg, &joiner, out);
+    _ = try s.quicFeed(.initial, rec[5..]);
+    s.discardOutput(s.quicOutput().?.data.len);
+    try testing.expect(std.mem.indexOf(u8, s.quicOutput().?.data, &([_]u8{ 0, 57, 9000 >> 8, 9000 & 0xff } ++ long)) != null);
 }
 
 test "RFC 7250: certificate types as rustls negotiates them; refusals are handshake_failure" {

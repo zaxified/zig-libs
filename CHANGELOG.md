@@ -14,6 +14,9 @@ semantic version.
 
 ## Unreleased
 
+- **2026-12-23** — New module `quic` (the wire codecs of QUIC); "HTTP/3 transport" is no longer a
+  non-goal: the transport is built here.
+
 The collection grew 77 → 249 modules since v0.1.0, spanning pairing/EC
 crypto, Bitcoin/Lightning, post-quantum, FHE/ZK/MPC, protocol security,
 distributed fabric and kernel/networking. Every module now carries a
