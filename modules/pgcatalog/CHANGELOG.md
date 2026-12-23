@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — No behaviour change: the linear column search in `readEnums` is recorded as a design decision.
 - **2026-12-22** — **Fix:** `typmodOf` takes a type name with any number of leading `_` without recursion (a long one
   overflowed the stack); `referencedBy` no longer crashes (undefined behaviour in `ReleaseFast`) on a reply whose
   constraint oid column is NULL or empty.
