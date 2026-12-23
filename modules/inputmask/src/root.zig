@@ -266,6 +266,10 @@ pub const Field = struct {
     chars: [max_items]?u21 = @splat(null),
     /// The item the next character goes to: a position, or `mask.len`
     /// (past the end).
+    /// The methods keep it at most `mask.len`. A larger value set by hand
+    /// indexes past the items: a panic in a safe build, undefined behaviour in
+    /// ReleaseFast. The same holds for a `Mask` filled by hand instead of by
+    /// `Mask.parse` (`len` over 64, unset items).
     caret: u8 = 0,
 
     pub fn init(mask: *const Mask) Field {

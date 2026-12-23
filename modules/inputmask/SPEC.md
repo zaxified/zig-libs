@@ -159,14 +159,11 @@ the item limit, the shift by `positions - n = 0`, and `!right_to_left` where pos
 
 None.
 
+**Public fields (2026-12-23).** `Field.caret` and `Mask` are plain fields so a UI can read them; keeping them in the
+range `Mask.parse` and the `Field` methods produce is the caller's part, stated at `caret`.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Field.caret` is a `pub` field; a caller that sets it above `mask.len`
-  (a value `Field` never produces itself) reaches `items[caret - 1]` out of range in `typeCp`, and a hand-built `Mask`
-  with `len > 64` or undefined items breaks the same way. Both are caller contracts of public fields; `Mask.parse` and
-  the `Field` methods always keep them in range.
-- `!` affects only reading a value back; whether Access also right-aligns what is shown while a
-  field is being typed is not documented — check in Access.
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `parity` against Access). No gap the reference has;
   what the others have and we do not:
   - **Deliberately not: `$` currency symbol and `|` cancelling a case shift** (.NET only; the Access page names neither;
@@ -178,6 +175,12 @@ None.
   - **Deliberately not: why a character was refused** (.NET result hints): `typeCp` answers whether it was taken; a UI that
     wants a reason can ask `Slot.accepts` of the position. Reopen on a consumer's request.
   - **Nobody does this:** no Rust, Go or Zig implementation of this mask language turned up (not exhaustive).
+
+## Roadmap
+
+- **`!` while a field is being typed.** `!` affects only reading a value back. Microsoft's page says the mask then
+  displays from right to left and that typed characters always fill it from left to right; what Access shows in a
+  half-typed field is not described. Waits for Access on Windows to look at. Size: S.
 
 ## No-panic sweep 2026-12-22
 
