@@ -2114,6 +2114,8 @@ pub fn buildStructOpsValue(
         if (m.local_off > initial.len or m.size > initial.len - m.local_off) return error.StructOpsMemberMismatch;
         if (m.kern_off > out.len or m.size > out.len - m.kern_off) return error.StructOpsMemberMismatch;
         if (m.is_func) {
+            // the fd is written as 8 bytes, whatever the member's size says
+            if (out.len - m.kern_off < 8) return error.StructOpsMemberMismatch;
             for (progs) |p| {
                 if (p.member_off != m.local_off) continue;
                 if (p.program >= prog_fds.len or prog_fds[p.program] < 0) return error.MapNotCreated;
@@ -2685,6 +2687,19 @@ pub const LoadOptions = struct {
     pin_root: []const u8 = "/sys/fs/bpf",
 };
 
+fn holdsDescriptors(obj: *const Object) bool {
+    if (obj.btf_fd >= 0 or obj.module_btf_fds.len != 0) return true;
+    for (obj.maps) |m| {
+        if (m.fd >= 0) return true;
+    }
+    for (obj.programs) |p| {
+        if (p.fd >= 0) return true;
+    }
+    return false;
+}
+
+/// An object that already holds descriptors (from an earlier `load`, also one
+/// that failed part way) is `InvalidArgument`: `close` it first.
 /// Create every map, relocate every program, and load them all.
 ///
 /// On failure the object is left with whatever it managed to create (call
@@ -2694,6 +2709,8 @@ pub fn load(obj: *Object, opts: LoadOptions) LoadError!void {
     if (comptime builtin.os.tag != .linux)
         @compileError("ebpf.object.load is Linux-only (bpf() raw syscall)");
 
+    // A second load would overwrite, and so lose, every descriptor of the first.
+    if (holdsDescriptors(obj)) return error.InvalidArgument;
     if (!opts.ignore_unknown_sections and obj.unknown_sections.len != 0)
         return error.UnknownProgramSection;
 
@@ -2885,9 +2902,15 @@ fn prepareExterns(obj: *Object, opts: LoadOptions, kernel_owned: *?Btf) LoadErro
     defer if (cfg) |*c| c.deinit();
     if (needs_cfg) {
         cfg = if (opts.kconfig) |text|
-            kconfig_mod.parse(obj.gpa, text) catch return error.ExternTypeMismatch
+            kconfig_mod.parse(obj.gpa, text) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.ExternTypeMismatch,
+            }
         else
-            kconfig_mod.readKernelConfig(obj.gpa) catch null;
+            kconfig_mod.readKernelConfig(obj.gpa) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
     }
     try fillKconfig(obj, if (cfg) |*c| c else null, opts.kernel_version orelse kconfig_mod.runningKernelVersion());
     if (has_ksym) {
@@ -2988,7 +3011,10 @@ const ModuleBtfs = struct {
     fn load(obj: *Object, base: *const Btf) ?ModuleBtfs {
         var self: ModuleBtfs = .{};
         var id: u32 = 0;
-        while (bpfsys.btfNextId(id) catch return null) |next| {
+        while (bpfsys.btfNextId(id) catch {
+            self.deinit(obj);
+            return null;
+        }) |next| {
             id = next;
             const fd = bpfsys.btfFdById(next) catch continue;
             var name_buf: [64]u8 = undefined;
@@ -3040,22 +3066,25 @@ const ModuleBtfs = struct {
     /// Keep the fds the externs refer to (as `fd_array[index]`); close the rest.
     fn commit(self: *ModuleBtfs, obj: *Object) LoadError!void {
         const a = obj.arena.allocator();
+        var used: usize = 0;
+        for (self.entries.items) |e| used += @intFromBool(e.used);
+        if (used == 0) return;
+        // Everything that can fail comes before a descriptor changes owner:
+        // until then `deinit` closes them all.
         const arr = a.alloc(i32, self.entries.items.len + 1) catch return error.OutOfMemory;
         @memset(arr, 0);
-        var used_any = false;
-        var kept: std.ArrayList(linux.fd_t) = .empty;
+        const kept = a.alloc(linux.fd_t, used) catch return error.OutOfMemory;
+        var n: usize = 0;
         for (self.entries.items, 0..) |*e, i| {
             if (e.used) {
                 arr[i + 1] = e.fd;
-                kept.append(a, e.fd) catch return error.OutOfMemory;
+                kept[n] = e.fd;
+                n += 1;
                 e.fd = -1;
-                used_any = true;
             }
         }
-        if (used_any) {
-            obj.fd_array = arr;
-            obj.module_btf_fds = kept.toOwnedSlice(a) catch return error.OutOfMemory;
-        }
+        obj.fd_array = arr;
+        obj.module_btf_fds = kept;
     }
 
     fn deinit(self: *ModuleBtfs, obj: *Object) void {
@@ -6332,6 +6361,11 @@ test "struct_ops: members are matched by name and size against the kernel's, and
     try testing.expectEqual(@as(u64, 31), std.mem.readInt(u64, v[16..24], .little)); // ssthresh
     try testing.expectEqual(@as(u64, 32), std.mem.readInt(u64, v[24..32], .little)); // undo_cwnd
     try testing.expectEqualStrings("zl_test", std.mem.sliceTo(v[32..48], 0));
+    // a fd takes 8 bytes: a function member with less room than that is refused
+    var tight = plan;
+    tight.value_size = 20;
+    tight.members = &.{.{ .kern_index = 1, .kern_off = 16, .local_off = 16, .size = 4, .is_func = true }};
+    try testing.expectError(error.StructOpsMemberMismatch, buildStructOpsValue(a, tight, cc.initial_data, cc.struct_ops_progs, &fds));
     // a program that was not loaded cannot be a function pointer
     fds[0] = -1;
     try testing.expect(blk: {
@@ -6343,6 +6377,24 @@ test "struct_ops: members are matched by name and size against the kernel's, and
     const lv = try buildStructOpsValue(a, plan, lk.initial_data, lk.struct_ops_progs, &[_]linux.fd_t{ 31, 32, 33 });
     try testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, lv[8..16], .little));
     try testing.expectEqual(@as(u64, 31), std.mem.readInt(u64, lv[16..24], .little));
+}
+
+test "load: an object that already holds descriptors is refused" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var o = try open(testing.allocator, fx_struct_ops, .{});
+    defer o.deinit();
+    // stand-ins for what a `load` leaves behind; taken back before `deinit`
+    o.btf_fd = 0;
+    defer o.btf_fd = -1;
+    try testing.expectError(error.InvalidArgument, load(&o, .{}));
+    o.btf_fd = -1;
+    o.maps[0].fd = 0;
+    defer o.maps[0].fd = -1;
+    try testing.expectError(error.InvalidArgument, load(&o, .{}));
+    o.maps[0].fd = -1;
+    o.programs[0].fd = 0;
+    defer o.programs[0].fd = -1;
+    try testing.expectError(error.InvalidArgument, load(&o, .{}));
 }
 
 test "struct_ops: every way the object and the kernel can disagree is typed" {
@@ -7051,6 +7103,8 @@ const MtOps = struct {
     v2_size: u64 = 16,
     /// symbol 6: an object symbol at the start of p1
     obj_alias: bool = false,
+    /// legacy maps `x0`, `x1`, … beside the two struct_ops variables
+    n_legacy: usize = 0,
 };
 const MtOpsRel = struct { off: u64, sym: u32, typ: u32 };
 
@@ -7103,6 +7157,17 @@ fn mtOpsObject(gpa: std.mem.Allocator, rels: []const MtOpsRel, o: MtOps) ![]u8 {
     _ = try b.sym(.{ .name = "p2", .info = FUNC_SYM, .shndx = 2, .value = 0, .size = 16 });
     if (o.obj_alias) _ = try b.sym(.{ .name = "p1o", .info = OBJ_SYM, .shndx = 1, .value = 0 });
     if (o.legacy_map) |nm| _ = try b.sym(.{ .name = nm, .info = OBJ_SYM, .shndx = mapsec });
+    const many = try gpa.alloc(u8, 20 * o.n_legacy);
+    defer gpa.free(many);
+    @memset(many, 0);
+    const names = try gpa.alloc([8]u8, o.n_legacy);
+    defer gpa.free(names);
+    if (o.n_legacy != 0) {
+        const xs = try b.sec(.{ .name = "maps", .ty = 1, .flags = 3, .data = many });
+        for (names, 0..) |*n, i| {
+            _ = try b.sym(.{ .name = try std.fmt.bufPrint(n, "x{d}", .{i}), .info = OBJ_SYM, .shndx = xs, .value = i * 20, .size = 20 });
+        }
+    }
     return b.build();
 }
 
@@ -7183,6 +7248,22 @@ test "mutation 2026-11-27: struct_ops relocations and variables: every refusal, 
     var o = try open(gpa, bytes, .{});
     defer o.deinit();
     try testing.expectEqual(@as(usize, 0), o.maps.len);
+}
+
+test "no-panic: struct_ops variables count against the number of maps an object may have" {
+    const gpa = testing.allocator;
+    // the legacy maps alone are within the cap; the two variables come on top
+    for ([_]usize{ max_maps - 2, max_maps - 1 }, [_]bool{ true, false }) |n, fits| {
+        const bytes = try mtOpsObject(gpa, &.{}, .{ .n_legacy = n });
+        defer gpa.free(bytes);
+        if (fits) {
+            var o = try open(gpa, bytes, .{});
+            defer o.deinit();
+            try testing.expectEqual(max_maps, o.maps.len);
+        } else {
+            try testing.expectError(error.MalformedMapDefinition, open(gpa, bytes, .{}));
+        }
+    }
 }
 
 /// A BTF with `struct <name> { members }` (id 6) and, as the kernel's, `struct bpf_struct_ops_<name> { data }` (id 7, `data` at byte 8).
@@ -8183,6 +8264,15 @@ test "no-panic: more programs, maps or externs than an object may have" {
             const name = try std.fmt.bufPrint(&names[i], "f{d}", .{i});
             _ = try b.sym(.{ .name = name, .info = FUNC_SYM, .shndx = px, .value = i * 8, .size = 8 });
         }
+        try testing.expectError(error.ProgramTooLarge, openObj(&b, .{}));
+    }
+    // program sections and `.text`, each list within the cap and together past it
+    {
+        var b = ObjB.init(gpa);
+        defer b.deinit();
+        const one: [8]u8 = @splat(0);
+        for (0..max_programs) |_| _ = try b.sec(.{ .name = "xdp", .ty = 1, .flags = ObjB.EXEC, .data = &one });
+        _ = try b.sec(.{ .name = ".text", .ty = 1, .flags = ObjB.EXEC, .data = &one });
         try testing.expectError(error.ProgramTooLarge, openObj(&b, .{}));
     }
     // legacy maps

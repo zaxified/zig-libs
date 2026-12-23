@@ -1139,6 +1139,25 @@ guards, and bitfield-of-array members clang never emits. The privileged lane (th
   tc/classifier programs remain additive rather than a redesign. The live perf-buffer test's `bpf_perf_event_output`
   producer is test-local for the same reason: a public builder would need its own clang-derived golden vector.
 
+## Caller values, failure paths and the skeleton's size (2026-12-23)
+
+- A path with a NUL is refused (`FileOpenFailed`), a licence is copied and terminated (`InvalidProgram` for one of over
+  127 bytes or with a NUL inside). A length that does not fit the kernel's field is refused or clamped, never wrapped:
+  a BTF blob or instruction count over `u32`, a `FUNC_PROTO` of over 65535 parameters, a member offset of 2^24 or more
+  beside a bitfield (`BitOffsetTooLarge`: it was silently cut), a CPU past `i32`, a CPU list that counts past `u32`, a
+  hand-built `FieldSpec` or struct_ops plan.
+- A second `load` is `InvalidArgument` while the object holds descriptors (`close` it first). The module-BTF
+  descriptors stay owned by one side until every allocation has been made. Out of memory in `readKernelConfig` is
+  `OutOfMemory`. A sysfs file longer than the buffer reads as unreadable rather than cut.
+- `poll` resumes after a signal with what is left of its timeout.
+- The skeleton writes composites inline, so types sharing their members' types multiply at each level; one `generate`
+  call spends at most 1 MiB on field names, past which a composite is `[size]u8`. A section without bytes (`.bss`)
+  gets `map<Section>` and no `seed<Section>`.
+- **Not changed, by design:** the ring and perf readers believe the kernel's producer position (a kernel that lies
+  about it can do anything anyway); `detach` returns nothing, closing the descriptor is what detaches and there is
+  nothing a caller could do about a failed `close`; relocation candidates are found by a scan per relocation (the
+  doc comment of `computeRelo` states the cost).
+
 ## Backlog / deferred
 
 Nothing is deferred: every item the module's backlog held (the rest of CO-RE, sub-program linking, externs, map-in-map,
@@ -1147,10 +1166,6 @@ pinning, mmap'd global data and the skeleton, `struct_ops`, BTF sanitization, BT
 above. What is left out on purpose is under "What is deliberately not done"; what has no live-kernel verification is
 listed per feature in the sections above.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): paths with a NUL** are cut at it by `elfsym.resolve` and the `btf` file loader; `load` passes a licence string on without checking its termination.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): narrowing casts on caller values** — the BTF/program load attr builders and `btfNameInfo` with slices over 4 GiB, `Builder.addFuncProto` over 65535 parameters (`addComposite` truncates a bit offset of 2^24 or more with bitfields), a perf-buffer CPU number past `i32`, `parseCpuList` / `countCpuList` with a bound of `maxInt(u32)`, `matchFieldSpec`/`matchFieldSpecAt` with a hand-built `FieldSpec` of length 0 or over 64, `buildStructOpsValue` with a hand-built plan.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): errors and descriptors lost on failure paths** — `ModuleBtfs` drops the descriptors collected so far when `btfNextId` fails or `commit` runs out of memory, a second `load` leaks the first one's, `detach` returns nothing, `readKernelConfig` reports out of memory as `BadConfig` or falls back silently, `readSmallFile` truncates at 512 bytes.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): unbounded or odd behaviour** — ring and perf readers trust the kernel's producer position, `poll` restarts its full timeout after `EINTR`, `candidates` scans every kernel type per relocation, `skeleton` output grows quadratically with nested types and its `seed<.bss>()` panics for a section without bytes.
 
 **No-panic sweep 2026-12-22.** Every non-test source file (`attach`, `bpflink`, `bpfsys`, `btf`, `btfext`,
 `btfsanitize`, `elfsym`, `iter`, `kconfig`, `load`, `map`, `object`, `perfbuf`, `programs`, `ringbuf`, `root`,
@@ -1159,8 +1174,8 @@ casts and length arithmetic, unbounded work on crafted input, leaked descriptors
 use-after-free in `bpflink.selectSymbols`, a double free of a fetched BTF blob that does not parse, pin and unpin
 paths built from object-controlled names that could leave the pin directory, per-CPU transfers that let the kernel
 write past the caller's buffer, unescaped object strings in the generated skeleton, and the panics, cycles and
-quadratic or unbounded work that a crafted ELF or BTF could cause (the limits are in the CHANGELOG). The LOW rest is
-in the backlog. Not proven here: the privileged `LIVE:` tests skip without the capability, so no load, attach or
+quadratic or unbounded work that a crafted ELF or BTF could cause (the limits are in the CHANGELOG). The LOW rest was
+closed on 2026-12-23 (below). Not proven here: the privileged `LIVE:` tests skip without the capability, so no load, attach or
 pin ran against a kernel.
 
 **Run live 2026-12-23** (`scripts/vm/run.sh ebpf debian`, as root in the Debian 13 VM): 389 passed, 9 skipped, 0 failed.

@@ -248,16 +248,22 @@ pub fn readKernelConfig(gpa: std.mem.Allocator) ReadError!Config {
         var in: std.Io.Reader = .fixed(gz);
         var window: [std.compress.flate.max_window_len]u8 = undefined;
         var d: std.compress.flate.Decompress = .init(&in, .gzip, &window);
-        const text = d.reader.allocRemaining(gpa, .limited(32 << 20)) catch return error.BadConfig;
+        const text = d.reader.allocRemaining(gpa, .limited(32 << 20)) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed, error.StreamTooLong => error.BadConfig,
+        };
         defer gpa.free(text);
         return parse(gpa, text);
-    } else |_| {}
+    } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
     var uts: linux.utsname = undefined;
     if (linux.errno(linux.uname(&uts)) != .SUCCESS) return error.NoKernelConfig;
     const release = std.mem.sliceTo(&uts.release, 0);
     var path_buf: [128]u8 = undefined;
     const path = std.mem.print(&path_buf, "/boot/config-{s}", .{release}) catch return error.NoKernelConfig;
-    const text = elfsym.readFileAlloc(gpa, path, 32 << 20) catch return error.NoKernelConfig;
+    const text = elfsym.readFileAlloc(gpa, path, 32 << 20) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.NoKernelConfig,
+    };
     defer gpa.free(text);
     return parse(gpa, text);
 }
@@ -485,4 +491,24 @@ test "mutation 2026-11-27: kallsyms skips a line it cannot read and keeps lookin
     try testing.expectEqual(@as(?u64, 0xffffffff81002000), kallsymsAddress("garbage\nzz T foo\nffffffff81002000 T foo [mod]\n", "foo"));
     try testing.expectEqual(@as(?u64, 0xffffffff81003000), kallsymsAddress("ffffffff81000000\nffffffff81003000 T bar\n", "bar"));
     try testing.expectEqual(@as(?u64, 0xffffffff81004000), kallsymsAddress("ffffffff81000000 T\nffffffff81004000 T baz\n", "baz"));
+}
+
+test "readKernelConfig: out of memory is out of memory, at every allocation" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var fail: usize = 0;
+    while (fail < 64) : (fail += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail });
+        var cfg = readKernelConfig(failing.allocator()) catch |e| switch (e) {
+            error.OutOfMemory => continue,
+            // no configuration on this machine
+            error.NoKernelConfig => {
+                try testing.expect(!failing.has_induced_failure);
+                return;
+            },
+            else => return e,
+        };
+        // a success means no allocation failed on the way, none swallowed
+        defer cfg.deinit();
+        try testing.expect(!failing.has_induced_failure);
+    }
 }

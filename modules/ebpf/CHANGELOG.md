@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `btf.Builder.addComposite` returns `error.BitOffsetTooLarge` for a member
+  offset of 2^24 or more beside a bitfield (the high bits were dropped silently).
+- **2026-12-23** — **BEHAVIOURAL:** `Object.load` on an object that already holds descriptors is
+  `error.InvalidArgument` (it lost them; `close` first). Paths with a NUL are `error.FileOpenFailed`, a licence
+  over 127 bytes or with a NUL inside is `error.InvalidProgram`, a sysfs file longer than its buffer reads as
+  unreadable, `skeleton.generate` writes types past 1 MiB of field names as byte arrays and no `seed<Section>`
+  for a section without bytes.
+- **2026-12-23** — **Fix:** `poll` of the ring and perf readers no longer restarts its whole timeout after a
+  signal; out of memory while reading the kernel config is reported as such; module-BTF descriptors are no longer
+  lost on a failed load; caller values too large for the kernel's fields are refused instead of wrapping or
+  panicking.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests for the remaining limits of the no-panic sweep (field offsets past `u64`, map definition members, externs and kconfig area, subprogram copies); test code only. Follow-up tests from the mutation run (pin paths, batch and kconfig wraps, record bounds, relocation cycles, skeleton names).
 
 - **2026-12-22** — **BREAKING:** `btfext.SectionInfo.raw`/`funcInfo`/`lineInfo`/`coreRelo` return `error{IndexOutOfRange}!T` (was an `assert`); `btfext.CoreError` gains `TypeSearchTooWide`.

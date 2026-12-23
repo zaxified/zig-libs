@@ -1017,7 +1017,8 @@ pub fn loadFile(gpa: std.mem.Allocator, path: []const u8, base: ?*const Btf) Loa
         @compileError("ebpf.btf file loading is Linux-only (raw open/read syscalls)");
 
     var path_buf: [4096]u8 = undefined;
-    if (path.len >= path_buf.len) return error.FileOpenFailed;
+    // a NUL would cut the path short: another file
+    if (path.len >= path_buf.len or std.mem.findScalar(u8, path, 0) != null) return error.FileOpenFailed;
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
 
@@ -1082,8 +1083,9 @@ pub fn buildBtfLoadAttr(blob: []const u8, log: ?[]u8, log_level: u32) BtfLoadAtt
     return .{
         .btf = @intFromPtr(blob.ptr),
         .btf_log_buf = if (log) |l| @intFromPtr(l.ptr) else 0,
-        .btf_size = @intCast(blob.len),
-        .btf_log_size = if (log) |l| @intCast(l.len) else 0,
+        // `loadIntoKernel` refuses a blob this clamp would cut
+        .btf_size = std.math.lossyCast(u32, blob.len),
+        .btf_log_size = if (log) |l| std.math.lossyCast(u32, l.len) else 0,
         .btf_log_level = log_level,
     };
 }
@@ -1100,6 +1102,7 @@ pub fn buildBtfLoadAttr(blob: []const u8, log: ?[]u8, log_level: u32) BtfLoadAtt
 pub fn loadIntoKernel(blob: []const u8, log: ?[]u8) KernelLoadError!linux.fd_t {
     if (comptime builtin.os.tag != .linux)
         @compileError("ebpf.btf.loadIntoKernel is Linux-only (bpf() raw syscall)");
+    if (blob.len > std.math.maxInt(u32)) return error.InvalidBtf;
 
     var buf: AttrBuf = .{ .btf_load = buildBtfLoadAttr(blob, log, if (log != null) 1 else 0) };
     const rc = linux.bpf(.btf_load, @ptrCast(&buf), @sizeOf(BtfLoadAttr));
@@ -1217,6 +1220,10 @@ pub const Builder = struct {
         }
         var name_offs: [64]u32 = undefined;
         if (members.len > name_offs.len) return error.TooManyMembers;
+        // beside a bitfield, an offset has 24 bits
+        for (members) |m| {
+            if (kflag and m.bit_offset > 0x00ff_ffff) return error.BitOffsetTooLarge;
+        }
         for (members, 0..) |m, i| name_offs[i] = try self.addString(m.name);
         const n = try self.addString(name);
         const id = try self.emit(n, kind, @intCast(members.len), kflag, byte_size);
@@ -1224,7 +1231,7 @@ pub const Builder = struct {
             try self.emitU32(name_offs[i]);
             try self.emitU32(m.type_id);
             const off: u32 = if (kflag)
-                (@as(u32, m.bitfield_size) << 24) | (m.bit_offset & 0x00ff_ffff)
+                (@as(u32, m.bitfield_size) << 24) | m.bit_offset
             else
                 m.bit_offset;
             try self.emitU32(off);
@@ -1234,6 +1241,7 @@ pub const Builder = struct {
 
     /// `BTF_KIND_FUNC_PROTO`. `ret` may be 0 (void).
     pub fn addFuncProto(self: *Builder, ret: u32, params: []const Param) !u32 {
+        if (params.len > std.math.maxInt(u16)) return error.TooManyMembers;
         const id = try self.emit(0, .func_proto, @intCast(params.len), false, ret);
         for (params) |p| {
             try self.emitU32(p.name_off);
@@ -3203,20 +3211,21 @@ test "loadModule / loadFile / Builder: input limits" {
     var ep = try parse(gpa, eb, .{});
     ep.deinit();
     try testing.expectEqual(@as(usize, header_size + 1), eb.len);
-    // > 64 members is refused; bit offsets above 24 bits are masked into the kflag layout
+    // > 64 members is refused; a bit offset above 24 bits is refused beside a bitfield
     var mem: [65]Builder.MemberSpec = undefined;
     for (&mem) |*m| m.* = .{ .name = "f", .type_id = 1, .bit_offset = 0 };
     try testing.expectError(error.TooManyMembers, bld.addComposite(.@"struct", "big", 8, &mem));
     var one = Builder.init(gpa);
     defer one.deinit();
     const int_id = try one.addInt("int", 4, 32, 1);
-    const sid = try one.addComposite(.@"struct", "s", 8, &.{.{ .name = "f", .type_id = int_id, .bit_offset = 0x4000000, .bitfield_size = 3 }});
+    try testing.expectError(error.BitOffsetTooLarge, one.addComposite(.@"struct", "r", 8, &.{.{ .name = "f", .type_id = int_id, .bit_offset = 0x4000000, .bitfield_size = 3 }}));
+    const sid = try one.addComposite(.@"struct", "s", 8, &.{.{ .name = "f", .type_id = int_id, .bit_offset = 5, .bitfield_size = 3 }});
     const ob = try one.finish();
     defer gpa.free(ob);
     var op = try parse(gpa, ob, .{});
     defer op.deinit();
     const m = try op.member(try op.byId(sid), 0);
-    try testing.expectEqual(@as(u32, 0), m.bit_offset);
+    try testing.expectEqual(@as(u32, 5), m.bit_offset);
     try testing.expectEqual(@as(u8, 3), m.bitfield_size);
 }
 
@@ -3298,4 +3307,25 @@ test "no-panic: a string longer than any name or source line is refused" {
             ok.deinit();
         }
     }
+}
+
+test "Builder refuses what the wire format cannot say" {
+    const gpa = std.testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const int = try b.addInt("int", 4, 32, 1);
+    const bit = [_]Builder.MemberSpec{
+        .{ .name = "a", .type_id = int, .bit_offset = 0, .bitfield_size = 1 },
+        .{ .name = "b", .type_id = int, .bit_offset = 1 << 24 },
+    };
+    try std.testing.expectError(error.BitOffsetTooLarge, b.addComposite(.@"struct", "s", 4 << 20, &bit));
+    // the last offset that fits, and a large one with no bitfield beside it
+    _ = try b.addComposite(.@"struct", "t", 4 << 20, &.{ bit[0], .{ .name = "b", .type_id = int, .bit_offset = 0xff_ffff } });
+    _ = try b.addComposite(.@"struct", "u", 4 << 20, &.{bit[1]});
+
+    const params = try gpa.alloc(Param, 65536);
+    defer gpa.free(params);
+    @memset(params, .{ .name_off = 0, .type_id = int });
+    try std.testing.expectError(error.TooManyMembers, b.addFuncProto(int, params));
+    _ = try b.addFuncProto(int, params[0..65535]);
 }

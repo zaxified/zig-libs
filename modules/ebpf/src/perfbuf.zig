@@ -74,6 +74,7 @@ const verboseSkip = testkit.verboseSkip;
 const linux = std.os.linux;
 const BPF = linux.BPF;
 const attach = @import("attach.zig");
+const ringbuf = @import("ringbuf.zig");
 
 const native_endian = builtin.cpu.arch.endian();
 
@@ -410,6 +411,10 @@ pub const PerfBuffer = struct {
             break :blk list;
         };
         if (cpus.len == 0) return error.CpuEnumerationFailed;
+        // `perf_event_open` takes the CPU as an `int`
+        for (cpus) |cpu| {
+            if (cpu > std.math.maxInt(i32)) return error.PerfEventOpenFailed;
+        }
 
         const readers = gpa.alloc(Reader, cpus.len) catch return error.OutOfMemory;
         errdefer gpa.free(readers);
@@ -523,14 +528,10 @@ pub const PerfBuffer = struct {
         if (self.epoll_fd < 0) return error.NotPollable;
 
         var events: [16]linux.epoll_event = undefined;
-        while (true) {
-            const rc = linux.epoll_wait(self.epoll_fd, &events, events.len, timeout_ms);
-            switch (linux.errno(rc)) {
-                .SUCCESS => break,
-                .INTR => continue,
-                .BADF, .INVAL => return error.EpollFailed,
-                else => return error.Unexpected,
-            }
+        switch (ringbuf.epollWait(self.epoll_fd, &events, timeout_ms)) {
+            .SUCCESS => {},
+            .BADF, .INVAL => return error.EpollFailed,
+            else => return error.Unexpected,
         }
         return self.available();
     }
@@ -642,7 +643,7 @@ pub fn countCpuList(text: []const u8) OpenError!u32 {
             const lo = std.fmt.parseInt(u32, part[0..dash], 10) catch return error.CpuEnumerationFailed;
             const hi = std.fmt.parseInt(u32, part[dash + 1 ..], 10) catch return error.CpuEnumerationFailed;
             if (hi < lo or hi - lo > 4095) return error.CpuEnumerationFailed;
-            n += hi - lo + 1;
+            n = std.math.add(u32, n, hi - lo + 1) catch return error.CpuEnumerationFailed;
         } else {
             _ = std.fmt.parseInt(u32, part, 10) catch return error.CpuEnumerationFailed;
             n += 1;
@@ -664,8 +665,9 @@ pub fn parseCpuList(gpa: std.mem.Allocator, text: []const u8) OpenError![]u32 {
             const lo = std.fmt.parseInt(u32, part[0..dash], 10) catch return error.CpuEnumerationFailed;
             const hi = std.fmt.parseInt(u32, part[dash + 1 ..], 10) catch return error.CpuEnumerationFailed;
             if (hi < lo or hi - lo > 4095) return error.CpuEnumerationFailed;
-            var c = lo;
-            while (c <= hi) : (c += 1) out.append(gpa, c) catch return error.OutOfMemory;
+            // counted from 0: `c <= hi` would step past the last `u32`
+            var k: u32 = 0;
+            while (k <= hi - lo) : (k += 1) out.append(gpa, lo + k) catch return error.OutOfMemory;
         } else {
             const c = std.fmt.parseInt(u32, part, 10) catch return error.CpuEnumerationFailed;
             out.append(gpa, c) catch return error.OutOfMemory;
@@ -674,7 +676,8 @@ pub fn parseCpuList(gpa: std.mem.Allocator, text: []const u8) OpenError![]u32 {
     return out.toOwnedSlice(gpa) catch error.OutOfMemory;
 }
 
-/// Read at most `buf.len` bytes of a small sysfs file; `null` on any failure.
+/// A small sysfs file, whole; `null` on any failure, a file longer than `buf`
+/// included (a cut CPU list would name fewer CPUs).
 fn readSmallFile(path: [*:0]const u8, buf: []u8) ?[]u8 {
     const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     switch (linux.errno(rc)) {
@@ -691,10 +694,18 @@ fn readSmallFile(path: [*:0]const u8, buf: []u8) ?[]u8 {
             .INTR => continue,
             else => return null,
         }
-        if (r == 0) break;
+        if (r == 0) return buf[0..n];
         n += r;
     }
-    return buf[0..n];
+    var more: [1]u8 = undefined;
+    while (true) {
+        const r = linux.read(fd, &more, 1);
+        switch (linux.errno(r)) {
+            .SUCCESS => return if (r == 0) buf[0..n] else null,
+            .INTR => continue,
+            else => return null,
+        }
+    }
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
@@ -1589,5 +1600,13 @@ test "PerfBuffer.open and the CPU lists: argument validation and range limits" {
     const got = readSmallFile("/proc/sys/kernel/ostype", &buf).?;
     try testing.expectEqualStrings("Linux\n", got);
     var small: [5]u8 = undefined;
-    try testing.expectEqualStrings("Linux", readSmallFile("/proc/sys/kernel/ostype", &small).?);
+    try testing.expectEqual(null, readSmallFile("/proc/sys/kernel/ostype", &small));
+}
+
+test "a CPU list up to the last u32, and a ring for a CPU past what the call takes" {
+    const gpa = testing.allocator;
+    const top = try parseCpuList(gpa, "4294967294-4294967295");
+    defer gpa.free(top);
+    try testing.expectEqualSlices(u32, &.{ 4294967294, 4294967295 }, top);
+    try testing.expectEqual(@as(u32, 2), try countCpuList("4294967294-4294967295"));
 }

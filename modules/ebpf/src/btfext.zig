@@ -614,6 +614,8 @@ pub fn matchFieldSpecAt(
     };
 
     var cur = try target.skipModifiers(root_target);
+    // a spec built by hand
+    if (spec.len == 0 or spec.len > spec.steps.len) return error.BadAccessSpec;
     const steps = spec.slice();
     if (steps[0].index != 0) {
         const sz = try target.sizeOf(cur);
@@ -855,6 +857,11 @@ pub fn computeFieldRelo(local: *const Btf, target: *const Btf, relo: CoreRelo) C
 /// must agree (`error.AmbiguousRelocation`), and none matching is
 /// `exists = false` / value 0 — which is the answer for the `*_EXISTS` and
 /// `TYPE_MATCHES` kinds and "cannot be relocated" for the others.
+///
+/// Each call walks the target's types once (libbpf caches the candidates): a
+/// load costs the object's relocations times the types of the kernel's BTF,
+/// both bounded by their inputs. A caller that relocates a large object many
+/// times pays that each time.
 pub fn computeRelo(local: *const Btf, target: *const Btf, relo: CoreRelo) CoreError!ReloResult {
     const kind = relo.reloKind();
     if (kind.isField()) return computeFieldRelo(local, target, relo);

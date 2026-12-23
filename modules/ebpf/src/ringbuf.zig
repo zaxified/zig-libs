@@ -285,14 +285,10 @@ pub const Reader = struct {
         if (self.epoll_fd < 0) return error.NotPollable;
 
         var events: [1]linux.epoll_event = undefined;
-        while (true) {
-            const rc = linux.epoll_wait(self.epoll_fd, &events, events.len, timeout_ms);
-            switch (linux.errno(rc)) {
-                .SUCCESS => break,
-                .INTR => continue,
-                .BADF, .INVAL => return error.EpollFailed,
-                else => return error.Unexpected,
-            }
+        switch (epollWait(self.epoll_fd, &events, timeout_ms)) {
+            .SUCCESS => {},
+            .BADF, .INVAL => return error.EpollFailed,
+            else => return error.Unexpected,
         }
         return self.available();
     }
@@ -1579,4 +1575,33 @@ test "Reader.openWithRingSize: geometry is validated before any syscall" {
     try testing.expectError(error.NotARingbufMap, Reader.openWithRingSize(-1, page * 3));
     // a legal size reaches the mmap, which refuses fd -1
     try testing.expectError(error.Unexpected, Reader.openWithRingSize(-1, page));
+}
+
+/// `epoll_wait` that resumes after a signal with what is left of the timeout,
+/// so a process that is signalled more often than the timeout still returns.
+pub fn epollWait(epoll_fd: linux.fd_t, events: []linux.epoll_event, timeout_ms: i32) linux.E {
+    const start = if (timeout_ms > 0) monotonicMs() else 0;
+    var wait = timeout_ms;
+    while (true) {
+        const e = linux.errno(linux.epoll_wait(epoll_fd, events.ptr, @intCast(events.len), wait));
+        if (e != .INTR) return e;
+        if (timeout_ms > 0) wait = remainingMs(timeout_ms, monotonicMs() - start);
+    }
+}
+
+fn monotonicMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), std.time.ns_per_ms);
+}
+
+fn remainingMs(timeout_ms: i32, elapsed_ms: i64) i32 {
+    return @intCast(std.math.clamp(timeout_ms - elapsed_ms, 0, timeout_ms));
+}
+
+test "what is left of a poll timeout after an interruption" {
+    try std.testing.expectEqual(@as(i32, 200), remainingMs(200, 0));
+    try std.testing.expectEqual(@as(i32, 1), remainingMs(200, 199));
+    try std.testing.expectEqual(@as(i32, 0), remainingMs(200, 200));
+    try std.testing.expectEqual(@as(i32, 0), remainingMs(200, 1 << 40));
 }

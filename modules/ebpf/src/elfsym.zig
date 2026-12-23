@@ -247,6 +247,8 @@ pub fn resolveOpts(
     if (comptime builtin.os.tag != .linux)
         @compileError("ebpf.elfsym is Linux-only (raw open/pread syscalls)");
     if (name.len == 0) return error.SymbolNotFound;
+    // `open` would read the path up to the NUL: another file.
+    if (std.mem.findScalar(u8, path, 0) != null) return error.FileOpenFailed;
 
     const path_z = gpa.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     defer gpa.free(path_z);
@@ -791,6 +793,7 @@ pub fn openImage(gpa: std.mem.Allocator, bytes: []const u8, own_bytes: bool) Ima
 pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8, max_bytes: usize) ImageOpenError![]u8 {
     if (comptime builtin.os.tag != .linux)
         @compileError("ebpf.elfsym is Linux-only (raw open/pread syscalls)");
+    if (std.mem.findScalar(u8, path, 0) != null) return error.FileOpenFailed;
 
     const path_z = gpa.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     defer gpa.free(path_z);
@@ -2450,4 +2453,12 @@ test "no-panic: matching and reading a name does not depend on the string table'
     long[long.len - 1] = 0;
     try testing.expectEqualStrings("", cstr(long, 0));
     try testing.expectEqual(max_name_bytes, cstr(long, 1).len);
+}
+
+test "a path with a NUL is refused, not cut at it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // cut at the NUL both would open a file that exists
+    const path = "/proc/self/exe\x00.so";
+    try std.testing.expectError(error.FileOpenFailed, resolve(std.testing.allocator, path, "main"));
+    try std.testing.expectError(error.FileOpenFailed, readFileAlloc(std.testing.allocator, path, 64 << 20));
 }
