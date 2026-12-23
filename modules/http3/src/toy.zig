@@ -162,7 +162,7 @@ pub fn Session(comptime T: type) type {
             sent: u64 = 0,
             finished: bool = false,
             out_over: bool = false,
-            /// After a short write: `writable` has to come.
+            /// After a short write `writable` has to come, after a refused one the event that says why.
             waiting: bool = false,
             in: Message,
             got: u64 = 0,
@@ -609,7 +609,10 @@ pub fn Session(comptime T: type) type {
             const n = s.pass(t, id, bytes, st.sent) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ShortBorrow => return error.ShortBorrow,
-                error.Stopped, error.UnknownStream, error.Finished => return null,
+                error.Stopped, error.UnknownStream, error.Finished => {
+                    st.waiting = true;
+                    return null;
+                },
             };
             st.sent += n;
             if (n < bytes.len) {

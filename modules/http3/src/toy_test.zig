@@ -254,6 +254,17 @@ test "an echo is given up when its output waits and its room is full, not before
     try testing.expectEqual(toy.Outcome.complete, report.outcomes[0]);
 }
 
+test "an echo whose output was refused waits for an event, which its own unread input may hold up" {
+    const dropped: toy.Request = .{ .size = 9000, .reply = 0, .action = .echo, .drop_at = 700 };
+    const plan: toy.Plan = .{ .requests = &.{ dropped, dropped, dropped }, .hold = 600, .stream_buffer = 1024, .patience = null };
+    for (0..200) |seed| {
+        inline for (both) |T| {
+            const report = try toy.run(T, testing.allocator, seed, plan);
+            try checkReport(plan, &report);
+        }
+    }
+}
+
 test "what is lent is bounded by the session, no transport does it" {
     const large: toy.Request = .{ .size = 10, .reply = 20_000 };
     const plan: toy.Plan = .{ .requests = &.{ large, large, large, large }, .connection_buffer = 16_384 };

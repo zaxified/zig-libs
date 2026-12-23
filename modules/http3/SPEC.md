@@ -101,7 +101,7 @@ runs over both.
 10. **Any order between streams**: data of a request before the control stream's SETTINGS, the second request before the
     first. Only `stream_opened` comes before the stream's own events.
 11. **That an event comes before its effect.** `write` may say `Stopped`, `peek` `Reset`, `openStream` `Closed` first.
-    Take it as "stop, the event follows".
+    Take it as "stop, the event follows", and mind item 1: the event may be behind octets you left unread.
 12. **That `stream_reset` ends the stream.** It ends reading; our direction stays open until we finish or reset it.
     `stop_sending` in turn has already reset ours.
 13. **That `stream_done` means read.** It means the peer's transport has it. It is also the only sign that a `close` will
