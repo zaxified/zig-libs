@@ -115,6 +115,34 @@ test "ticks at the limits of a Decimal" {
     try testing.expectEqual(many.at(many.count - 1).raw, many.at(std.math.maxInt(u32)).raw);
 }
 
+test "the widest ranges with few ticks: a step beyond a Decimal is no panic" {
+    const max = std.math.maxInt(i128);
+    const min = std.math.minInt(i128);
+    for ([_][2]i128{ .{ min, max }, .{ 0, max }, .{ min, 0 }, .{ max / 2, max } }) |r| {
+        const lo: Decimal = .{ .raw = r[0] };
+        const hi: Decimal = .{ .raw = r[1] };
+        for ([_]u32{ 1, 2, 3 }) |want| {
+            const s = cs.ticks(lo, hi, want, .{});
+            try testing.expect(s.count >= 1 and s.count <= 2 * want + 1);
+            for (0..s.count) |i| {
+                const v = s.at(@intCast(i)).raw;
+                try testing.expect(v >= r[0] and v <= r[1]);
+            }
+            const n = cs.nice(lo, hi, want, .{}) catch |err| {
+                try testing.expectEqual(error.Overflow, err);
+                continue;
+            };
+            try testing.expect(n.lo.raw <= r[0] and n.hi.raw >= r[1]);
+        }
+    }
+    // The step is 5 * 10^38 raw units: only zero is a tick, and no end is round.
+    const all = cs.ticks(.{ .raw = min }, .{ .raw = max }, 1, .{});
+    try testing.expectEqual(@as(u32, 1), all.count);
+    try testing.expectEqual(@as(i128, 0), all.at(0).raw);
+    try testing.expectError(error.Overflow, cs.nice(.{ .raw = min }, .{ .raw = max }, 1, .{}));
+    try testing.expectError(error.Overflow, cs.nice(.zero, .{ .raw = max }, 1, .{}));
+}
+
 fn expectNice(lo: []const u8, hi: []const u8, want: u32, a: []const u8, b: []const u8) !void {
     const n = try cs.nice(dec(lo), dec(hi), want, .{});
     try testing.expectEqual(dec(a).raw, n.lo.raw);

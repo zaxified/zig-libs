@@ -59,8 +59,10 @@ pub const Step = struct {
         if (s.count == 0) return .zero;
         const j = @min(i, s.count - 1);
         const n = s.first + @as(i128, if (s.reversed) s.count - 1 - j else j);
-        // Inside the ends the ticks were made from, so it fits.
-        return .{ .raw = n * s.factor * pow10(@intCast(s.power + places_of_raw)) };
+        const inc: Inc = .{ .factor = s.factor, .exp = @intCast(s.power + places_of_raw) };
+        // The step itself may not fit a `Decimal`, but then zero is the only
+        // tick. A tick is inside the ends it was made from, so it fits.
+        return .{ .raw = @intCast(n * inc.raw()) };
     }
 
     /// Decimal places needed to write every tick.
@@ -81,8 +83,9 @@ const Inc = struct {
     /// Power of ten in raw units (0 is 10^-12).
     exp: u8,
 
-    fn raw(inc: Inc) i128 {
-        return inc.factor * pow10(inc.exp);
+    /// The widest ranges have steps up to 5 * 10^38, beyond an `i128`.
+    fn raw(inc: Inc) i256 {
+        return @as(i256, inc.factor) * pow10(inc.exp);
     }
 };
 
@@ -151,7 +154,7 @@ pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!
     var b = @max(lo.raw, hi.raw);
     const reversed = hi.raw < lo.raw;
     if (a != b and want != 0) {
-        var before: ?i128 = null;
+        var before: ?i256 = null;
         // Wider ends may ask for a longer step; it settles in two or three turns.
         for (0..10) |_| {
             const s = spec(a, b, @min(want, max_want), opts.whole).inc.raw();
