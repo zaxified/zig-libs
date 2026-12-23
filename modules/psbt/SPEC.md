@@ -339,7 +339,8 @@ PSBT dominated by one dense map; size for the dense figure if map size isn't bou
 
 **No-panic sweep 2026-12-22.** Fixed (MED, `src/panic_test.zig` crashes 3 of 4 tests before the fix): `combine` `orelse unreachable` on `UNSIGNED_TX`, fixed-width accessors reading `value[0..4]` without a length check, `extract` indexing `vin[i]` by the input-map count.
 
+**Borrowed views and unchecked values (2026-12-23).** The indices of `Bip32Path.at`, `leafHash` and `Participants.get` are the caller's part, stated at each. `TapTree.next` treats an `offset` past the end as the end. `finalizeTaprootScriptPath` looks each key's signature up per leaf, which is quadratic in a PSBT the size of which the caller bounds; no index structure is kept for one pass. A version 2 output amount is returned as stored, stated at `v2.outputAmount`; the finalizer checks the amounts it spends.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Bip32Path.at(i)`, `TapBip32Derivation.leafHash(i)` and `Participants.get(i)` take a caller index on a borrowed view without a range check.
-- No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `TapTree` with `offset > bytes.len`; `finalizeTaprootScriptPath` scans `inputTapScriptSig` per leaf (quadratic only on a very large PSBT); v2 output amounts are not range-checked.
+Nothing open.
