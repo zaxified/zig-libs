@@ -6,9 +6,15 @@
 //!
 //! The protocol: every stream carries one message, a length of 4 octets and that many octets whose
 //! values follow from the stream, so the reader checks each one. Each side opens one control stream
-//! that never ends. The client opens a stream for each request of the `Plan`, the server answers on
-//! it. A request may be cancelled by the client, refused by the server, or answered before it was
-//! read. What becomes of a request follows from the plan alone, whatever the transport does.
+//! that never ends. For each request of the `Plan` one side opens a stream and asks, the other
+//! answers on it. A request may be cancelled while it is sent or while the answer comes, refused,
+//! answered before it was read, or echoed as it comes. What becomes of a request follows from the
+//! plan alone, whatever the transport does.
+//!
+//! What a real session has to do too, and where it is here: octets are taken out of the transport
+//! while anything is awaited that comes through it, room to write included (`takeAside`); how long
+//! octets may stay unread is bounded by a clock of the session's own (`receive`); what is lent is
+//! bounded (`pass`).
 
 const std = @import("std");
 const transport = @import("transport.zig");
@@ -28,14 +34,25 @@ pub const code = struct {
 };
 
 pub const Request = struct {
+    /// Who opens the stream and asks.
+    from: Side = .client,
     size: u32,
+    /// Of the answer; an echo is as long as the request.
     reply: u32,
-    action: enum { answer, cancel, refuse, answer_early } = .answer,
+    action: enum { answer, echo, cancel, refuse, answer_early } = .answer,
     /// The action happens once this many octets of the request were sent or read.
     at: u32 = 0,
-    /// How the server's application reads the request: at once, a little in each turn, or only when
-    /// every other request has been read (it waits for something that comes through the connection).
-    reader: enum { prompt, slow, waits } = .prompt,
+    /// The asking side wants no more once it has this many octets of the answer, less than all.
+    drop_at: ?u32 = null,
+    /// How the answering application reads the request: at once, a little in each turn, only when
+    /// every request that does not wait has been read (it waits for something that comes through the
+    /// connection), or never. An echo is `prompt` or `stuck`.
+    reader: enum { prompt, slow, waits, stuck } = .prompt,
+
+    /// The answer as octets, its length in front included.
+    pub fn answerTotal(r: Request) u32 {
+        return 4 + if (r.action == .echo) r.size else r.reply;
+    }
 };
 
 pub const Plan = struct {
@@ -43,10 +60,14 @@ pub const Plan = struct {
     /// This side closes the connection after so many events.
     close: ?struct { side: Side, after: u32 } = null,
     early_data: EarlyData = .none,
-    /// Turns before the handshake completes.
+    /// The peer's limits are not known before the handshake completes. Without early data only.
+    limits_at_handshake: bool = false,
+    /// Turns before the handshake completes, if anything is to happen before.
     handshake: u32 = 2,
-    /// False: octets the application waits with stay in the transport, whatever its caps say.
+    /// False: octets stay in the transport while their stream waits for something else from there.
     follow_rule: bool = true,
+    /// Turns octets may stay unread before the stream is given up. Null: for ever.
+    patience: ?u32 = 20,
     /// Most octets the session keeps itself for one stream.
     hold: u32 = 4096,
     /// Octets a slow reader takes in one turn.
@@ -80,9 +101,13 @@ pub const Report = struct {
     early: u32 = 0,
     writes_short: u32 = 0,
     opens_refused: u32 = 0,
+    /// By the side that heard it and by request: the code of `stop_sending`.
+    stops: [2][max_requests]?u62 = @splat(@splat(null)),
+    /// Requests whose answer was `stream_done`.
+    delivered: [max_requests]bool = @splat(false),
     /// Streams that gave octets after the close.
     read_after_close: u32 = 0,
-    /// How often the server took octets aside instead of leaving them in the transport.
+    /// How often octets were taken aside instead of leaving them in the transport.
     held: u32 = 0,
     turns: u32 = 0,
 };
@@ -108,6 +133,19 @@ const Message = struct {
     }
 };
 
+/// The request of the stream `from` opened as its `n`th, from 0.
+fn nth(plan: *const Plan, from: Side, n: u64) ?u32 {
+    var left = n;
+    for (plan.requests, 0..) |r, i| if (r.from == from) {
+        if (left == 0) return @intCast(i);
+        left -= 1;
+    };
+    return null;
+}
+
+/// Pieces lent to the transport at a time: it takes them all, whether the peer reads or not.
+const most_lent = 8;
+
 const Error = error{ OutOfMemory, WrongOctet, MessageCutShort, EventForNoStream, UnexpectedEvent, ShortBorrow, UsableAfterClose };
 
 pub fn Session(comptime T: type) type {
@@ -116,6 +154,8 @@ pub fn Session(comptime T: type) type {
         const Self = @This();
         const Stream = struct {
             request: ?u32,
+            /// We opened it and wait for the answer.
+            asked: bool = false,
             out: ?Message = null,
             sent: u64 = 0,
             finished: bool = false,
@@ -126,6 +166,8 @@ pub fn Session(comptime T: type) type {
             got: u64 = 0,
             in_over: bool = false,
             readable: bool = false,
+            /// The last turn in which nothing was left unread, or something was taken.
+            since: u32 = 0,
             hold: std.ArrayList(u8) = .empty,
             hold_fin: bool = false,
         };
@@ -139,8 +181,9 @@ pub fn Session(comptime T: type) type {
         control_sent: bool = false,
         greeted: bool = false,
         next_request: u32 = 0,
-        /// Server: requests that need no more reading.
+        /// Requests of the peer that need no more reading, without those that wait.
         read: u32 = 0,
+        turn: u32 = 0,
         events: u32 = 0,
         closing: bool = false,
         closed: bool = false,
@@ -177,14 +220,15 @@ pub fn Session(comptime T: type) type {
         fn done(s: *const Self) bool {
             if (!s.greeted) return false;
             for (s.table.values()) |st| if (st.request != null) return false;
-            if (s.side == .server) return true;
-            for (s.report.outcomes[0..s.plan.requests.len]) |o| if (o == .pending) return false;
+            for (s.plan.requests, s.report.outcomes[0..s.plan.requests.len]) |r, o| {
+                if (r.from == s.side and o == .pending) return false;
+            }
             return true;
         }
 
         fn decide(s: *Self, st: *const Stream, outcome: Outcome) void {
-            if (s.side == .server) return;
-            const o = &s.report.outcomes[st.request orelse return];
+            if (!st.asked) return;
+            const o = &s.report.outcomes[st.request.?];
             if (o.* == .pending) o.* = outcome;
         }
 
@@ -195,9 +239,9 @@ pub fn Session(comptime T: type) type {
                     if (dir == .uni) {
                         try s.add(id, .{ .request = null, .out_over = true, .in = control(s.side.peer()) });
                     } else {
-                        const i: u32 = @intCast(id.index());
+                        const i = nth(s.plan, s.side.peer(), id.index()) orelse return error.UnexpectedEvent;
                         try s.add(id, .{ .request = i, .in = .{ .kind = .request, .index = i, .size = s.plan.requests[i].size } });
-                        s.report.early += @intFromBool(t.earlyData());
+                        if (s.side == .server) s.report.early += @intFromBool(t.earlyData());
                     }
                 },
                 .streams_available => |dir| s.may_open[@backingInt(dir)] = true,
@@ -207,10 +251,19 @@ pub fn Session(comptime T: type) type {
                 .stream_done => |id| if (s.table.get(id)) |st| {
                     if (!st.finished) return error.UnexpectedEvent;
                     st.out_over = true;
+                    if (!st.asked) s.report.delivered[st.request.?] = true;
                     s.settle(id);
                 },
-                .stop_sending => |x| if (s.table.get(x.id)) |st| {
+                .stop_sending => |x| {
+                    const i = nth(s.plan, x.id.initiator(), x.id.index());
+                    if (x.id.dir() == .bidi) s.report.stops[@backingInt(s.side)][i orelse return error.UnexpectedEvent] = x.code;
+                    const st = s.table.get(x.id) orelse return;
                     st.out_over = true;
+                    // An echo nobody wants needs no more to echo.
+                    if (st.request != null and !st.asked and !st.in_over and s.plan.requests[i.?].action == .echo) {
+                        t.stopSending(x.id, code.no_error);
+                        s.endReading(st);
+                    }
                     s.settle(x.id);
                 },
                 .stream_reset => |x| {
@@ -229,7 +282,9 @@ pub fn Session(comptime T: type) type {
                     s.control_sent = false;
                     s.greeted = false;
                     s.next_request = 0;
-                    s.report.outcomes = @splat(.pending);
+                    for (s.plan.requests, s.report.outcomes[0..s.plan.requests.len]) |r, *o| {
+                        if (r.from == s.side) o.* = .pending;
+                    }
                 },
                 .closed => |c| {
                     s.report.closed[@backingInt(s.side)] = c;
@@ -258,20 +313,25 @@ pub fn Session(comptime T: type) type {
         /// One turn after the events. True when anything was done.
         fn work(s: *Self, t: *T) Error!bool {
             if (s.closed or s.closing) return false;
+            s.turn += 1;
             if (s.plan.close) |c| if (c.side == s.side and s.events >= c.after) {
                 t.close(code.no_error, "done");
                 s.closing = true;
                 return true;
             };
             var progress = try s.open(t);
-            var i = s.table.count();
-            while (i != 0) {
-                i -= 1;
-                const id = s.table.keys()[i];
-                const st = s.table.values()[i];
-                if (try s.receive(t, id, st)) progress = true;
-                if (try s.send(t, id, st)) progress = true;
-                s.settle(id);
+            // Those we asked and those we answer come first in turns: room to write goes to the first.
+            for ([_]bool{ s.turn % 2 == 0, s.turn % 2 != 0 }) |asked| {
+                var i = s.table.count();
+                while (i != 0) {
+                    i -= 1;
+                    const id = s.table.keys()[i];
+                    const st = s.table.values()[i];
+                    if (st.asked != asked) continue;
+                    if (try s.receive(t, id, st)) progress = true;
+                    if (try s.send(t, id, st)) progress = true;
+                    s.settle(id);
+                }
             }
             return progress;
         }
@@ -283,15 +343,15 @@ pub fn Session(comptime T: type) type {
                 s.control_sent = true;
                 progress = true;
             };
-            if (s.side == .server) return progress;
-            while (s.next_request < s.plan.requests.len and s.may_open[0]) {
+            while (s.may_open[0]) {
+                const i = nth(s.plan, s.side, s.next_request) orelse break;
                 const id = try s.tryOpen(t, .bidi) orelse break;
-                const i = s.next_request;
                 const r = s.plan.requests[i];
                 try s.add(id, .{
                     .request = i,
+                    .asked = true,
                     .out = .{ .kind = .request, .index = i, .size = r.size },
-                    .in = .{ .kind = .reply, .index = i, .size = r.reply },
+                    .in = .{ .kind = if (r.action == .echo) .request else .reply, .index = i, .size = r.answerTotal() - 4 },
                 });
                 t.setPriority(id, .{ .urgency = @intCast(i % 8), .incremental = i % 3 == 0 });
                 s.next_request += 1;
@@ -313,24 +373,41 @@ pub fn Session(comptime T: type) type {
             };
         }
 
+        /// Reads as the application would. Nobody can tell a reader that is stuck from a slow one, and
+        /// what it leaves in the transport may hold up everything, the peer's cancel included, so
+        /// our own clock ends it. True also while that clock runs.
         fn receive(s: *Self, t: *T, id: StreamId, st: *Stream) Error!bool {
             if (st.in_over) return false;
-            const i = st.request orelse {
-                return st.readable and try s.take(t, id, st, std.math.maxInt(usize));
-            };
-            const r = s.plan.requests[i];
-            if (s.side == .client) return st.readable and try s.take(t, id, st, std.math.maxInt(usize));
-            switch (r.reader) {
-                .prompt => return st.readable and try s.take(t, id, st, std.math.maxInt(usize)),
+            const progress = try s.readAs(t, id, st);
+            if (progress or !st.readable) {
+                st.since = s.turn;
+                return progress;
+            }
+            const patience = s.plan.patience orelse return false;
+            if (s.turn - st.since >= patience) s.giveUp(t, id, st);
+            return true;
+        }
+
+        fn readAs(s: *Self, t: *T, id: StreamId, st: *Stream) Error!bool {
+            const all = std.math.maxInt(usize);
+            const r = if (st.request) |i| s.plan.requests[i] else null;
+            if (r == null or st.asked) return st.readable and try s.take(t, id, st, all);
+            if (r.?.reader == .stuck) return false;
+            if (r.?.action == .echo) {
+                // Waiting for `writable` is waiting for this connection.
+                if (!st.readable or (st.hold.items.len != 0 and !s.plan.follow_rule)) return false;
+                return s.takeAside(t, id, st, st.waiting);
+            }
+            switch (r.?.reader) {
+                .prompt => return st.readable and try s.take(t, id, st, all),
                 // Its octets stay in the transport, whatever that holds up: it needs nothing from
                 // there to go on.
                 .slow => return st.readable and try s.take(t, id, st, s.plan.slice),
                 .waits => {
-                    if (s.read + 1 < s.plan.requests.len) {
-                        // The rule for a transport without back-pressure per stream: what we wait
-                        // for has to pass, so these octets may not stay there.
-                        if (T.caps.per_stream_backpressure or !s.plan.follow_rule or !st.readable) return false;
-                        return s.takeAside(t, id, st);
+                    if (s.read < s.toRead()) {
+                        // What we wait for has to pass, so these octets may not stay there.
+                        if (!s.plan.follow_rule or !st.readable) return false;
+                        return s.takeAside(t, id, st, true);
                     }
                     if (st.hold.items.len != 0 or st.hold_fin) {
                         try s.check(st, st.hold.items);
@@ -338,9 +415,17 @@ pub fn Session(comptime T: type) type {
                         if (st.hold_fin) try s.whole(t, id, st);
                         return true;
                     }
-                    return st.readable and try s.take(t, id, st, std.math.maxInt(usize));
+                    return st.readable and try s.take(t, id, st, all);
                 },
+                .stuck => unreachable,
             }
+        }
+
+        /// The peer's requests that do not wait for others.
+        fn toRead(s: *const Self) u32 {
+            var n: u32 = 0;
+            for (s.plan.requests) |r| n += @intFromBool(r.from != s.side and r.reader != .waits);
+            return n;
         }
 
         /// Reads up to `most` octets. `readable` stays set when there may be more.
@@ -348,7 +433,7 @@ pub fn Session(comptime T: type) type {
             var left = most;
             var progress = false;
             while (left != 0) {
-                if (s.side == .server and st.request != null and !s.closed) {
+                if (st.request != null and !st.asked and !s.closed) {
                     const r = s.plan.requests[st.request.?];
                     if (st.got >= r.at) switch (r.action) {
                         .refuse, .answer_early => {
@@ -357,7 +442,7 @@ pub fn Session(comptime T: type) type {
                             s.answer(t, id, st);
                             return true;
                         },
-                        .answer, .cancel => {},
+                        .answer, .echo, .cancel => {},
                     };
                 }
                 const got = t.peek(id) catch {
@@ -369,7 +454,15 @@ pub fn Session(comptime T: type) type {
                     st.readable = false;
                     return progress;
                 }
-                const n = @min(got.bytes.len, left);
+                var want = left;
+                if (st.request) |i| if (st.asked) if (s.plan.requests[i].drop_at) |at| {
+                    if (st.got >= at) {
+                        s.cancel(t, id, st);
+                        return true;
+                    }
+                    want = @min(want, @as(usize, @intCast(at - st.got)));
+                };
+                const n = @min(got.bytes.len, want);
                 try s.check(st, got.bytes[0..n]);
                 left -= n;
                 t.consume(id, n);
@@ -382,30 +475,49 @@ pub fn Session(comptime T: type) type {
             return progress;
         }
 
-        /// Moves what arrived into our own memory, or gives the stream up when that is full.
-        fn takeAside(s: *Self, t: *T, id: StreamId, st: *Stream) Error!bool {
+        /// Moves what arrived into our own memory. When that is full the stream is given up, if the
+        /// octets `must` not stay in the transport.
+        fn takeAside(s: *Self, t: *T, id: StreamId, st: *Stream, must: bool) Error!bool {
+            var progress = false;
             while (true) {
-                const got = t.peek(id) catch return false;
+                const got = t.peek(id) catch transport.Readable{ .bytes = "", .fin = false };
                 if (got.bytes.len == 0 and !got.fin) {
                     st.readable = false;
+                    return progress;
+                }
+                const n = @min(got.bytes.len, s.plan.hold - st.hold.items.len);
+                if (n < got.bytes.len and must) {
+                    s.giveUp(t, id, st);
                     return true;
                 }
-                if (st.hold.items.len + got.bytes.len > s.plan.hold) {
-                    t.stopSending(id, code.excessive_load);
-                    s.endReading(st);
-                    t.reset(id, code.excessive_load);
-                    st.out_over = true;
-                    return true;
-                }
-                try st.hold.appendSlice(s.gpa, got.bytes);
-                s.report.held += 1;
-                t.consume(id, got.bytes.len);
-                if (got.fin) {
+                if (n == 0 and got.bytes.len != 0) return progress;
+                try st.hold.appendSlice(s.gpa, got.bytes[0..n]);
+                if (must) s.report.held += 1;
+                progress = true;
+                const last = got.fin and n == got.bytes.len;
+                if (n != 0 or last) t.consume(id, n);
+                if (last) {
                     st.hold_fin = true;
                     st.readable = false;
                     return true;
                 }
+                if (n < got.bytes.len) return true;
             }
+        }
+
+        fn giveUp(s: *Self, t: *T, id: StreamId, st: *Stream) void {
+            t.stopSending(id, code.excessive_load);
+            s.endReading(st);
+            if (!st.out_over) t.reset(id, code.excessive_load);
+            st.out_over = true;
+        }
+
+        fn cancel(s: *Self, t: *T, id: StreamId, st: *Stream) void {
+            if (!st.out_over) t.reset(id, code.cancelled);
+            t.stopSending(id, code.cancelled);
+            s.decide(st, .cancelled);
+            st.out_over = true;
+            s.endReading(st);
         }
 
         fn check(s: *Self, st: *Stream, bytes: []const u8) Error!void {
@@ -419,20 +531,21 @@ pub fn Session(comptime T: type) type {
         fn endReading(s: *Self, st: *Stream) void {
             st.in_over = true;
             st.readable = false;
-            s.read += 1;
+            const i = st.request orelse return;
+            if (!st.asked and s.plan.requests[i].reader != .waits) s.read += 1;
         }
 
         fn whole(s: *Self, t: *T, id: StreamId, st: *Stream) Error!void {
             if (st.got != st.in.total()) return error.MessageCutShort;
             s.endReading(st);
             s.decide(st, .complete);
-            if (s.side == .server and !s.closed) s.answer(t, id, st);
+            if (!st.asked and !s.closed) s.answer(t, id, st);
         }
 
         fn answer(s: *Self, t: *T, id: StreamId, st: *Stream) void {
-            const i = st.request.?;
+            const i = st.request orelse return;
             const r = s.plan.requests[i];
-            if (st.out_over) return;
+            if (st.out_over or r.action == .echo) return;
             if (r.action == .refuse) {
                 t.reset(id, code.rejected);
                 st.out_over = true;
@@ -440,21 +553,17 @@ pub fn Session(comptime T: type) type {
         }
 
         fn send(s: *Self, t: *T, id: StreamId, st: *Stream) Error!bool {
-            const m = st.out orelse return false;
+            const m = st.out orelse return st.request != null and try s.echo(t, id, st);
             if (st.out_over or st.waiting or st.finished) return false;
             var progress = false;
             while (true) {
-                if (s.side == .client) if (st.request) |i| {
-                    const r = s.plan.requests[i];
+                if (st.asked) {
+                    const r = s.plan.requests[st.request.?];
                     if (r.action == .cancel and st.sent >= r.at) {
-                        t.reset(id, code.cancelled);
-                        t.stopSending(id, code.cancelled);
-                        s.decide(st, .cancelled);
-                        st.out_over = true;
-                        st.in_over = true;
+                        s.cancel(t, id, st);
                         return true;
                     }
-                };
+                }
                 if (st.sent == m.total()) {
                     if (st.request == null) {
                         st.out = null; // a control stream does not end
@@ -466,25 +575,51 @@ pub fn Session(comptime T: type) type {
                 }
                 var chunk: [300]u8 = undefined;
                 const bytes = m.fill(st.sent, &chunk);
-                const n = s.pass(t, id, bytes, st.sent) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ShortBorrow => return error.ShortBorrow,
-                    // The event says why.
-                    error.Stopped, error.UnknownStream, error.Finished => return progress,
-                };
-                st.sent += n;
+                const n = try s.put(t, id, st, bytes) orelse return progress;
                 if (n != 0) progress = true;
-                if (n < bytes.len) {
-                    st.waiting = true;
-                    s.report.writes_short += 1;
-                    return progress;
-                }
+                if (n < bytes.len) return progress;
             }
+        }
+
+        /// Sends what an echo has, and ends it behind the last.
+        fn echo(s: *Self, t: *T, id: StreamId, st: *Stream) Error!bool {
+            if (s.plan.requests[st.request.?].action != .echo or st.asked) return false;
+            if (st.out_over or st.waiting or st.finished) return false;
+            var progress = false;
+            while (st.hold.items.len != 0) {
+                const bytes = st.hold.items[0..@min(st.hold.items.len, 300)];
+                const n = try s.put(t, id, st, bytes) orelse return progress;
+                try s.check(st, bytes[0..n]);
+                const short = n < bytes.len;
+                st.hold.replaceRangeAssumeCapacity(0, n, &.{});
+                if (n != 0) progress = true;
+                if (short) return progress;
+            }
+            if (!st.hold_fin) return progress;
+            t.finish(id) catch return progress;
+            st.finished = true;
+            try s.whole(t, id, st);
+            return true;
+        }
+
+        /// One write. Null: the stream takes nothing more, an event says why.
+        fn put(s: *Self, t: *T, id: StreamId, st: *Stream, bytes: []const u8) Error!?usize {
+            const n = s.pass(t, id, bytes, st.sent) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ShortBorrow => return error.ShortBorrow,
+                error.Stopped, error.UnknownStream, error.Finished => return null,
+            };
+            st.sent += n;
+            if (n < bytes.len) {
+                st.waiting = true;
+                s.report.writes_short += 1;
+            }
+            return n;
         }
 
         /// Every other piece without a copy, where the transport can.
         fn pass(s: *Self, t: *T, id: StreamId, bytes: []const u8, at: u64) (transport.WriteError || error{ShortBorrow})!usize {
-            if (T.caps.borrowed_write) if (at / 300 % 2 == 1) {
+            if (T.caps.borrowed_write) if (at / 300 % 2 == 1 and s.lent < most_lent) {
                 const copy = try s.gpa.dupe(u8, bytes);
                 errdefer s.gpa.free(copy);
                 const n = try t.writeBorrowed(id, copy, .{ .ctx = s, .func = giveBack });
@@ -514,6 +649,7 @@ pub fn run(comptime T: type, gpa: std.mem.Allocator, seed: u64, plan: Plan) !Rep
         .connection_buffer = plan.connection_buffer,
         .max_streams_bidi = plan.max_streams_bidi,
         .early_data = plan.early_data,
+        .limits_at_handshake = plan.limits_at_handshake,
     };
     if (@hasField(T.Config, "luck")) config.luck = plan.luck;
     try pair.init(gpa, seed, config);
@@ -526,7 +662,7 @@ pub fn run(comptime T: type, gpa: std.mem.Allocator, seed: u64, plan: Plan) !Rep
             server.deinit();
         }
         defer pair.deinit();
-        var handshake = plan.early_data != .none;
+        var handshake = plan.early_data != .none or plan.limits_at_handshake;
         while (true) {
             report.turns += 1;
             var progress = false;

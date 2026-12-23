@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 //! Fuzz harness of the contract, run by testkit's driver under `HTTP3_FUZZ`: `http3-toy` draws a plan
-//! (requests, cancels, refusals, early answers, slow and waiting readers, a close, early data, buffer
-//! sizes) and runs the toy session over both transports. What becomes of every request must follow
+//! (requests of both sides, echoes, cancels, refusals, early answers, slow, waiting and stuck readers, a
+//! close, early data, limits known late, buffer sizes) and runs the toy session over both transports. What becomes of every request must follow
 //! from the plan, over both; nothing stands still, leaks or breaks the contract.
 
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
 const toy = @import("toy.zig");
-const expected = @import("toy_test.zig").expected;
+const checkReport = @import("toy_test.zig").checkReport;
 const StreamsTransport = @import("streams_transport.zig").StreamsTransport;
 const SocketModel = @import("socket_model.zig").SocketModel;
 const driver = testkit.fuzz.driver;
@@ -26,15 +26,25 @@ const Label = enum {
     write_short,
     open_refused,
     held,
+    several_wait,
+    echoed,
+    echo_dropped,
+    answer_dropped,
+    stuck,
+    asked_by_server,
+    limits_late,
+    delivered_then_closed,
+    asker_stopped,
+    answerer_stopped,
     early_accepted,
     early_rejected,
     no_request,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
-/// The connection's window in stream windows, at least. What a waiting stream leaves unread counts
-/// against the connection's, so with 1 a standstill over our streams would be the plan's fault.
-const least_windows = 3;
+/// The connection's window in stream windows, at least: one stream that is left unread must not use
+/// up what the others need.
+const least_windows = 2;
 
 fn mark(comptime l: Label) void {
     counts[@backingInt(l)] += 1;
@@ -54,39 +64,47 @@ fn oneOf(comptime E: type, src: anytype) E {
 pub fn fuzzToy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var requests: [8]toy.Request = undefined;
     const n = upTo(src, requests.len);
-    // One that waits needs every other to end, so all have to be open together.
-    var waiting: ?usize = null;
-    for (requests[0..n], 0..) |*r, i| {
+    var waiting: u32 = 0;
+    for (requests[0..n]) |*r| {
         const most: u32 = if (upTo(src, 1) == 1) 9000 else 40;
         r.* = .{
+            .from = if (upTo(src, 3) == 0) .server else .client,
             .size = upTo(src, most),
             .reply = upTo(src, most),
             .action = oneOf(@FieldType(toy.Request, "action"), src),
         };
         r.at = upTo(src, r.size + 4);
-        switch (upTo(src, 5)) {
-            0 => r.reader = .slow,
-            1 => if (waiting == null and r.action == .answer) {
+        switch (r.action) {
+            .answer, .echo, .answer_early => if (upTo(src, 3) == 0) {
+                r.drop_at = upTo(src, r.answerTotal() - 1);
+            },
+            .cancel, .refuse => {},
+        }
+        switch (upTo(src, 7)) {
+            0 => r.reader = .stuck,
+            1 => if (r.action != .echo) {
+                r.reader = .slow;
+            },
+            2, 3 => if (r.action == .answer) {
                 r.reader = .waits;
-                waiting = i;
+                waiting += 1;
             },
             else => {},
         }
     }
-    // The server never hears of a request cancelled before its first octet.
-    if (waiting != null) for (requests[0..n]) |*r| if (r.action == .cancel) {
-        r.action = .answer;
-    };
     var plan: toy.Plan = .{
         .requests = requests[0..n],
         .early_data = oneOf(@FieldType(toy.Plan, "early_data"), src),
         .handshake = 1 + upTo(src, 19),
-        .hold = upTo(src, 10_000),
+        .hold = 1 + upTo(src, 10_000),
         .slice = 50 + upTo(src, 950),
         .stream_buffer = 256 + upTo(src, 3840),
-        .max_streams_bidi = if (waiting != null) requests.len else @intCast(1 + upTo(src, requests.len - 1)),
+        .patience = 5 + upTo(src, 30),
+        // Those that wait need every other to end, so all have to be open together.
+        .max_streams_bidi = if (waiting != 0) requests.len else @intCast(1 + upTo(src, requests.len - 1)),
         .luck = upTo(src, 7) != 0,
     };
+    plan.limits_at_handshake = plan.early_data == .none and upTo(src, 3) == 0;
     plan.connection_buffer = plan.stream_buffer * (least_windows + upTo(src, 2));
     if (upTo(src, 3) == 0) plan.close = .{
         .side = if (upTo(src, 1) == 1) .client else .server,
@@ -96,37 +114,32 @@ pub fn fuzzToy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void 
 
     inline for (.{ StreamsTransport, SocketModel }) |T| {
         const report = try toy.run(T, gpa, seed, plan);
-        if (report.standstill) {
-            std.debug.print("{s} seed {d}: {any}\n", .{ @typeName(T), seed, plan });
-            return error.Standstill;
-        }
+        checkReport(plan, &report) catch |err| {
+            std.debug.print("{s} seed {d}\n", .{ @typeName(T), seed });
+            return err;
+        };
         const closed = report.closed[0] != null;
-        if (closed and plan.close == null) return error.ClosedForNoReason;
-        for (plan.requests, report.outcomes[0..n]) |r, got| {
-            const right = switch (got) {
-                .aborted => blk: {
-                    mark(.aborted);
-                    break :blk closed;
+        for (plan.requests, 0..) |r, i| {
+            switch (report.outcomes[i]) {
+                .complete => {
+                    mark(.complete);
+                    if (r.action == .echo) mark(.echoed);
                 },
-                .pending => closed,
-                // Only what would not fit into the session's own memory, and only where it had to.
-                .reset => |c| if (c == toy.code.excessive_load) blk: {
-                    mark(.given_up);
-                    break :blk r.reader == .waits and r.size + 4 > plan.hold and T == SocketModel;
-                } else std.meta.eql(expected(r), got),
-                else => std.meta.eql(expected(r), got),
-            };
-            if (!right) {
-                std.debug.print("{s}: {any} ended {any}\n", .{ @typeName(T), r, got });
-                return error.WrongOutcome;
+                .cancelled => {
+                    mark(.cancelled);
+                    if (r.drop_at != null) if (r.action == .echo) mark(.echo_dropped) else mark(.answer_dropped);
+                },
+                .reset => |c| if (c == toy.code.rejected) mark(.refused) else if (r.reader == .stuck) mark(.stuck) else mark(.given_up),
+                .aborted => mark(.aborted),
+                .pending => {},
             }
-            switch (got) {
-                .complete => mark(.complete),
-                .cancelled => mark(.cancelled),
-                .reset => |c| if (c == toy.code.rejected) mark(.refused),
-                else => {},
-            }
+            if (closed and report.delivered[i] and plan.close.?.side != r.from) mark(.delivered_then_closed);
+            if (report.stops[@backingInt(r.from)][i] != null) mark(.asker_stopped);
+            if (report.stops[1 - @as(usize, @backingInt(r.from))][i] != null) mark(.answerer_stopped);
+            if (r.from == .server and report.outcomes[i] != .pending) mark(.asked_by_server);
         }
+        if (waiting > 1 and report.held != 0) mark(.several_wait);
+        if (plan.limits_at_handshake) mark(.limits_late);
         if (n == 0) mark(.no_request);
         if (closed) if (plan.close.?.side == .client) mark(.closed_by_client) else mark(.closed_by_server);
         if (report.read_after_close != 0) mark(.read_after_close);
