@@ -465,6 +465,14 @@ pub fn jsonDepthOk(text: []const u8) bool {
     return jsonDepthWithin(text, max_json_depth);
 }
 
+/// True when no object in `text` has more than `max_members` members and the
+/// sum of members² over all objects is within `jsontext.default_max_probe_work`:
+/// what `Server.handleMessageFrom` checks before it parses a peer's message.
+pub fn jsonMembersOk(text: []const u8, max_members: usize) bool {
+    jsontext.checkLimits(text, .{ .max_members = max_members }) catch return false;
+    return true;
+}
+
 fn literalDepthOk(text: []const u8) bool {
     return jsonDepthWithin(text, max_literal_depth);
 }
@@ -4185,6 +4193,13 @@ pub const Server = struct {
     /// session cannot exhaust the budget of every other session sharing this
     /// `Server`.
     max_pending: usize = 256,
+    /// Most members of any one object in an inbound message; a message over
+    /// it (or over `jsontext.default_max_probe_work`, the sum of members²
+    /// across its objects) is refused as a parse error before it is parsed.
+    /// `std.json`'s maps cannot be seeded, so keys chosen to collide cost the
+    /// square of this number: raising it raises what one message can cost, up
+    /// to that budget. See `jsontext.checkLimits`.
+    max_object_members: usize = jsontext.default_max_members,
 
     pub fn init(gpa: std.mem.Allocator, info: Info) Server {
         return .{ .gpa = gpa, .info = info };
@@ -4942,7 +4957,9 @@ pub const Server = struct {
 
         // Before the parse: a 16 MiB line of `[` would otherwise build ~1 GB of
         // Values, and a deep echo overflows the serializer (M-3).
-        if (!jsonDepthOk(input)) return sendError(arena, out, null, error_code.parse_error, "Parse error");
+        // Nor may it hash more colliding keys than a bounded amount of work.
+        if (!jsonDepthOk(input) or !jsonMembersOk(input, self.max_object_members))
+            return sendError(arena, out, null, error_code.parse_error, "Parse error");
         const root = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return sendError(arena, out, null, error_code.parse_error, "Parse error"),
@@ -13163,6 +13180,46 @@ test "sweep 2026-10-28 M-3: message nesting over max_json_depth is a parse error
         \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
         \\
     );
+}
+
+test "object members over max_object_members, or over the work budget, are a parse error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = testServer(null);
+    defer s.deinit();
+    const ok =
+        \\{"jsonrpc":"2.0","id":1,"result":{}}
+        \\
+    ;
+    const refused =
+        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
+        \\
+    ;
+    try expectResponse(&s, try wideMessage(a, 1, jsontext.default_max_members), ok);
+    try expectResponse(&s, try wideMessage(a, 1, jsontext.default_max_members + 1), refused);
+    // Every object within the cap, the document over the budget.
+    try expectResponse(&s, try wideMessage(a, 401, jsontext.default_max_members), refused);
+    // A caller that needs wider objects raises the cap.
+    s.max_object_members = jsontext.default_max_members + 1;
+    try expectResponse(&s, try wideMessage(a, 1, jsontext.default_max_members + 1), ok);
+}
+
+/// A `ping` whose `params.a` holds `objects` objects of `members` members each.
+fn wideMessage(a: std.mem.Allocator, objects: usize, members: usize) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"a\":[");
+    for (0..objects) |o| {
+        if (o != 0) try b.append(a, ',');
+        try b.append(a, '{');
+        for (0..members) |i| {
+            if (i != 0) try b.append(a, ',');
+            try b.print(a, "\"k{d}\":0", .{i});
+        }
+        try b.append(a, '}');
+    }
+    try b.appendSlice(a, "]}}");
+    return b.toOwnedSlice(a);
 }
 
 test "sweep 2026-10-28 M-2: a custom method whose own output nests too deep is -32603" {
