@@ -255,12 +255,11 @@ network's length; `decodeBlock` leaked a decoded transaction when the list could
 **Source re-pin 2026-12-22 (no run, `ce9b11e4a3350834` → `133fc9cf71d66153`):** only `src/panic_test.zig` changed (its
 block of two transactions now carries an output and a witness, since `bitcointx` no longer leaks on them).
 
+**Caller contracts (2026-12-23).** `Reader.pos` is public so a caller can see and rewind it; keeping it within `bytes` is the caller's part, stated at the field. Serializers write what they are given, and `serializeInventoryList` and `serializeAddr` say that a peer refuses a list over the cap: a second check would add an error to every serializer for a list the caller built itself.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `message.Reader.pos` is a public field; a value past `bytes.len`
-  underflows `remaining`.
-- No-panic sweep 2026-12-22 (LOW, not fixed): the serializers of `inv` and `addr` do not apply the decoder's entry
-  caps (the peer refuses the message).
+Nothing open.
 
 ## Roadmap
 

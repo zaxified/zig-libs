@@ -118,6 +118,8 @@ pub fn decodeInventoryList(allocator: Allocator, bytes: []const u8) (DecodeError
     return .{ .items = try items.toOwnedSlice(allocator) };
 }
 
+/// Writes every item given. A list over `MAX_INV_ENTRIES` serializes, and a peer refuses the message,
+/// as this module's `decodeInventoryList` does; split a longer list before sending.
 pub fn serializeInventoryList(allocator: Allocator, list: InventoryList) Allocator.Error![]u8 {
     var w: Writer = .{};
     defer w.deinit(allocator);
