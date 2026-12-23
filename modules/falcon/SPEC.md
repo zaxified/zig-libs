@@ -208,7 +208,7 @@ is executed).
 
 **No-panic sweep 2026-12-22.** Every pub entry point, at both degrees, was read for `assert` / `unreachable` on peer
 or caller values, unchecked casts, length arithmetic, loops without an end and secrets left by an error path:
-`PublicKey.fromBytes` / `toBytes` / `verify` / `verifyPadded`, `SecretKey.fromBytes` / `publicKey`,
+`PublicKey.fromBytes` / `toBytes` / `verify` / `verifyPadded`, `SecretKey.fromBytes` / `publicKey` / `signingKey`,
 `openNistSignedMessage`, `generateKeyPair`, `signRandomized`, `signPadded`, `SigningKey.toSecretKeyBytes` / `secureZero`,
 `ExpandedSigningKey.fromSigningKey` / `signRandomized` / `signPadded` / `secureZero`; and what the public sub-modules
 export: `poly.Ring` (`ntt`, `intt`, `pointwiseMul`, `pointwiseDiv`, `fromSmall`, `computePublic`), `codec.Codec`
@@ -231,7 +231,8 @@ export: `poly.Ring` (`ntt`, `intt`, `pointwiseMul`, `pointwiseDiv`, `fromSmall`,
 - *Stays, documented at the type:* a key basis written into `SigningKey`, `ffsampling.Tree` or `Expanded` by hand is
   not checked. Only key generation fills them, and no decoder does. With a basis that does not solve the NTRU
   equation the sampler's conversions are illegal behaviour or its rejection loop does not end; the check that would
-  exclude it costs FFTs in every signature (see *Backlog*). `Poly` values outside `[0, q)`, `logn` outside `1..10` and
+  exclude it costs FFTs in every signature. A key that went through its encoding does not need filling by hand:
+  `SecretKey.signingKey` recovers `G` and makes that check once. `Poly` values outside `[0, q)`, `logn` outside `1..10` and
   buffers shorter than the degree are preconditions of the arithmetic layer; no value this module returns violates them.
 
 ## Keygen + sign
@@ -352,10 +353,6 @@ publishes only hashes of its padded KAT responses.
   this module goes stale: expect a header-byte / domain-separation / pre-hash
   revision, not an NTT/math revision. Moderate, pure Zig. No
   Initial Public Draft as of 2026-11-21.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): no way from a decoded `SecretKey` back to a `SigningKey`** — the encoding omits `G`, so a caller that restarts must compute `G` and fill the fields by hand, and nothing checks the result. A `SigningKey.fromSecretKey` (recover `G = g F / f` mod q as the reference's `complete_private`, then check the equation and the Gram-Schmidt norm once) would remove the reason to write a basis by hand.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `trimI8Encode` wraps a coefficient outside its width** — `toSecretKeyBytes` of a hand-written key then encodes another key without an error; stated in the doc comment.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a `sig_out` that is too short is reported after 64 complete signatures** — `error.NoSpaceLeft` is right but slow (about 0.25 s at Falcon-512, 0.5 s at Falcon-1024); a lower bound on the compressed length would refuse at once.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): signing cannot notice a stuck random source** — constant bytes give the same nonce and sampling tape for every message, which breaks the scheme's security argument. `rng` must be a CSPRNG.
 
 ## Anchoring
 

@@ -79,6 +79,9 @@ const msg = try falcon.openNistSignedMessage(&pk, sm);
 var sk: falcon.SecretKey = undefined; // secrets go through out-params, never by value
 try falcon.SecretKey.fromBytes(&sk, sk_bytes[0..1281]);
 const pk2 = try sk.publicKey(); // h = g * f^-1 mod q
+var restored: falcon.SigningKey = undefined; // to sign with it: recovers G and checks the basis
+try sk.signingKey(&restored);
+defer restored.secureZero();
 
 // Falcon-1024: identical shape, `_1024`-suffixed types/entry points.
 const pk10 = try falcon.PublicKey1024.fromBytes(pk_bytes[0..1793]); // 0x0a header

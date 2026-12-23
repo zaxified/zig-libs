@@ -177,7 +177,17 @@ test "TEETH: an undersized sig_out is REFUSED, not spun on forever" {
     var nonce: [falcon.nonce_length]u8 = undefined;
     var buf: [falcon.max_sig_field_length]u8 = undefined;
 
-    for ([_]usize{ 1, 64, 600 }) |n| {
+    // Below the shortest possible signature nothing is drawn at all: the
+    // nonce buffer stays as it was.
+    const min = falcon.sign.Signer(poly.Ring512).min_sig_len;
+    try std.testing.expectEqual(@as(usize, 577), min);
+    nonce = @splat(0xa5);
+    for ([_]usize{ 1, 64, min - 1 }) |n| {
+        try std.testing.expectError(error.NoSpaceLeft, falcon.signRandomized(&sk, message, rng, &nonce, buf[0..n]));
+        try std.testing.expect(std.mem.allEqual(u8, &nonce, 0xa5));
+    }
+
+    for ([_]usize{ min, 600 }) |n| {
         try std.testing.expectError(
             error.NoSpaceLeft,
             falcon.signRandomized(&sk, message, rng, &nonce, buf[0..n]),
@@ -290,4 +300,54 @@ test "ExpandedSigningKey (Falcon-512): same nonce and bytes as the SigningKey fo
 
 test "ExpandedSigningKey (Falcon-1024): same nonce and bytes as the SigningKey for the same rng, compressed and padded; wiped key refused" {
     try expandedMatches(falcon.SigningKey1024, falcon.ExpandedSigningKey1024, falcon.PublicKey1024, falcon.generateKeyPair1024, falcon.signRandomized1024, falcon.signPadded1024, falcon.max_sig_field_length_1024, falcon.padded_sig_length_1024, 0xe4a9_1024);
+}
+
+fn signingKeyRoundTrip(comptime SK: type, comptime Signing: type, comptime PK: type, comptime generate: anytype, comptime sign: anytype, sk_len: comptime_int, cap: comptime_int) !void {
+    var prng: falcon.sign.ShakePrng = undefined;
+    prng.init("a signing key that went through its encoding");
+    defer prng.deinit();
+    var sk: Signing = undefined;
+    var pk: PK = undefined;
+    try generate(prng.random(), &sk, &pk);
+    var bytes: [sk_len]u8 = undefined;
+    sk.toSecretKeyBytes(&bytes);
+    var dec: SK = undefined;
+    try SK.fromBytes(&dec, &bytes);
+
+    // The key is the one that was encoded: G, the tree and the signatures.
+    var back: Signing = undefined;
+    try dec.signingKey(&back);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&sk), std.mem.asBytes(&back));
+    var nonce: [falcon.nonce_length]u8 = undefined;
+    var sig: [cap]u8 = undefined;
+    const len = try sign(&back, "message", prng.random(), &nonce, &sig);
+    try pk.verify("message", &nonce, sig[0..len]);
+
+    // What key generation would not have made is refused, and wiped.
+    for (0..5) |k| {
+        var bad = dec;
+        switch (k) {
+            0 => bad.big_f[3] ^= 1,
+            1 => bad.g[0] ^= 1,
+            2 => bad.big_f = bad.f, // G comes out as g, small: only f*G - g*F = 0 tells
+            3 => bad.f = @splat(0), // not invertible
+            4 => for (&bad.f, &bad.g) |*x, *y| { // f = 1, g = 0: G = 0, equation and norms fail
+                x.* = 0;
+                y.* = 0;
+            },
+            else => unreachable,
+        }
+        if (k == 4) bad.f[0] = 1;
+        @memset(std.mem.asBytes(&back), 0xa5);
+        try std.testing.expectError(error.InvalidSecretKey, bad.signingKey(&back));
+        try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&back), 0));
+    }
+}
+
+test "SecretKey.signingKey (Falcon-512): the decoded key signs as the generated one; a basis keygen would not make is refused" {
+    try signingKeyRoundTrip(falcon.SecretKey, falcon.SigningKey, falcon.PublicKey, falcon.generateKeyPair, falcon.signRandomized, 1281, falcon.max_sig_field_length);
+}
+
+test "SecretKey.signingKey (Falcon-1024): the decoded key signs as the generated one; a basis keygen would not make is refused" {
+    try signingKeyRoundTrip(falcon.SecretKey1024, falcon.SigningKey1024, falcon.PublicKey1024, falcon.generateKeyPair1024, falcon.signRandomized1024, 2305, falcon.max_sig_field_length_1024);
 }
