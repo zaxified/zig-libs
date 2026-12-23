@@ -5,7 +5,9 @@
 //! AEAD packet protection (§5.3), header protection (§5.4), and key update
 //! (§6), the Retry Integrity Tag (§5.8), and the QUIC v2 (RFC 9369) variants
 //! of all of it, selected by a `Version` (`.v1` is the default of the
-//! unsuffixed functions). **Engine-agnostic and standalone** — it owns NO QUIC transport state
+//! unsuffixed functions), and the same with the cipher suite as a run-time value
+//! and keys expanded once per epoch (`suite`: `Suite`, `PacketKey`, `Keys`).
+//! **Engine-agnostic and standalone** — it owns NO QUIC transport state
 //! machine: no streams, no loss detection, no ACK logic, no handshake flight,
 //! no packet-number reconstruction. It transforms caller-supplied bytes
 //! (connection IDs, traffic secrets, packet headers, payloads, packet
@@ -74,6 +76,7 @@ pub const protection = @import("protection.zig");
 pub const headerprot = @import("headerprot.zig");
 pub const version = @import("version.zig");
 pub const retry = @import("retry.zig");
+pub const suite = @import("suite.zig");
 
 // Convenience re-exports of the most-used public symbols.
 pub const initial_salt_v1 = initial.initial_salt_v1;
@@ -93,6 +96,10 @@ pub const computeRetryTag = retry.computeRetryTag;
 pub const verifyRetryTag = retry.verifyRetryTag;
 pub const Protection = protection.Protection;
 pub const HeaderForm = headerprot.HeaderForm;
+pub const HeaderKey = headerprot.HeaderKey;
+pub const Suite = suite.Suite;
+pub const PacketKey = suite.PacketKey;
+pub const Keys = suite.Keys;
 
 /// The RFC 9001 §5.3 ChaCha20-Poly1305 AEAD to instantiate `Protection` with
 /// — the SIMD `chachapoly` sibling, byte-exact to `std.crypto.aead.
@@ -147,6 +154,7 @@ test {
     _ = headerprot;
     _ = version;
     _ = retry;
+    _ = suite;
     _ = @import("rfc9369_vectors.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");

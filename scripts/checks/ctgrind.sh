@@ -291,7 +291,7 @@ declare -A TARGETS=(
     # ── 2026-10-21: TLS 1.3 server first flight, record keys, ticket key ──
     [tlsserver]="hs app ticket ech load"
     # ── 2026-10-10: ct-wave: QUIC 1-RTT traffic secret, packet + header protection ──
-    [quic-crypto]="aes chacha"
+    [quic-crypto]="aes chacha suite"
     # ── 2026-10-10: ct-wave: Megolm ratchet + signing key, session export, sealed pickle ──
     [megolm]="msg skey pickle"
     [olm]="session account codec import"
@@ -885,6 +885,7 @@ declare -A PATTERN=(
     [dtls/app12]='Connection[.]zig|Connection12[.]zig|record12[.]zig|prf12[.]zig|sig12[.]zig|messages12[.]zig|suite12[.]zig|messages[.]zig|record[.]zig|handshake[.]zig|suitehash[.]zig|burn[.]zig|root[.]zig'
     [quic-crypto/aes]='keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
     [quic-crypto/chacha]='keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
+    [quic-crypto/suite]='suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
     [megolm/msg]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
     [megolm/skey]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
     [megolm/pickle]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
@@ -1371,6 +1372,7 @@ declare -A LABEL=(
     [tlsserver/load]='tlsserver CertKeyPair.fromPem P-256/P-384 (scalar base64 tainted)'
     [quic-crypto/aes]='quic-crypto keys+seal/open+HP AES (traffic secret tainted)'
     [quic-crypto/chacha]='quic-crypto keys+seal/open+HP ChaCha (traffic secret tainted)'
+    [quic-crypto/suite]='quic-crypto run-time suite: keys, seal/open, masks, next key (traffic secret tainted)'
     [megolm/msg]='megolm encrypt/decrypt (ratchet+signing key tainted)'
     [megolm/skey]='megolm SessionKey/Exported base64 round trip (ratchet tainted)'
     [megolm/pickle]='megolm sealed pickle round trip (session+pickle key tainted)'

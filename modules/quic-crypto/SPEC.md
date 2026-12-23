@@ -6,9 +6,9 @@
 
 **Scope:** core — rustls `quic` API and ngtcp2_crypto (surveyed 2026-09-30); raised from mvp 2026-09-30 with Retry integrity + QUIC v2
 
-**Audit:** review 2026-07-18 · mutation 2026-12-22 (136/141, 5 eq) · src 4e62364e40dcf55a
+**Audit:** review 2026-07-18 · mutation 2026-12-23 (188/199, 11 eq) · src de1ad2074156f27b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -56,7 +56,9 @@ ON this seam, not the reverse.
 | §5.3 AEAD Usage | `protection.zig` | Seal/open with `nonce = iv XOR left-pad(packet_number, 12)`, AAD = unprotected header. `open` = typed `DecryptionFailed`, never panic. |
 | §5.4 Header Protection | `headerprot.zig` | Sample 16 ciphertext bytes at `pn_offset+4`; `mask = AES-ECB(hp, sample)` (AES suites) or `ChaCha20(hp, sample[0..4] LE counter, sample[4..16] nonce, 5 zero bytes)` (ChaCha); XOR `mask[0]`'s low 4 (long) / 5 (short) bits into byte 0, `mask[1..1+pn_len]` into the PN. |
 | §5.8 Retry Packet Integrity | `retry.zig` | AEAD_AES_128_GCM over an empty plaintext, fixed per-version key/nonce, AAD = Retry Pseudo-Packet. See "Versions and Retry" below. |
+| §5.4 Header Protection, key kept per level | `headerprot.zig` `HeaderKey` | The same masks from a key schedule expanded once; see "Run-time suite" below. |
 | §6 Key Update | `keyschedule.zig` | `next_secret = HKDF-Expand-Label(secret, "quic ku", "", Hash.length)`; new key+iv from it; **hp unchanged** (§6.1) so header protection keeps covering the Key Phase bit. |
+| §5.3, §6.1, §6.6, suite as a value | `suite.zig` | `Suite`, `PacketKey`, `Keys` and the AEAD limits; see "Run-time suite" below. |
 
 ## Recon vs. `std.crypto` (single source of truth = root.zig)
 
@@ -169,6 +171,28 @@ CONSTRUCTIONS, re-expressed QUIC-shaped:
   and vice versa, v1 labels or v1 salt cannot open the v2 client Initial. The
   two Retry tags were also cross-checked with python `cryptography`.
 
+## Run-time suite (design & invariants)
+
+A connection learns its cipher suite from the TLS handshake, so a transport cannot be generic over the AEAD.
+`suite.zig` is the run-time form; it holds no construction of its own, everything goes through `Protection(A).Keyed`,
+`keyschedule` and `headerprot.HeaderKey`.
+
+- **`Suite` = `enum(u16)`** with the TLS code points 0x1301-0x1303: `fromTls`, `secretLength` (32, 48, 32),
+  `tag_length` (16), `confidentialityLimit`, `integrityLimit`. TLS_AES_128_CCM_SHA256 is allowed by RFC 9001 §5.3 and
+  not implemented; `fromTls` returns null for it, so a caller never offers it by accident.
+- **Two keys, not one.** `Keys` is `{ packet: PacketKey, header: HeaderKey }`: a key update replaces the packet key and
+  leaves the header key (§6.1), and a receiver keeps up to three packet keys beside one header key (§6.3, §6.5). The
+  same split as the reference's (`rustls` `quic`: a header-protection key and a packet key per direction).
+- **`PacketKey.initNext`** ratchets the traffic secret in place, so the secret of the finished epoch does not stay
+  behind. It writes a `PacketKey` the caller names; which epochs live, and for how long, is the transport's.
+- **Limits are data (§6.6).** Confidentiality: AES-GCM 2^23 packets per key (the value for packets up to 2^16 octets,
+  Appendix B.1.1), ChaCha20-Poly1305 null (above the 2^62 packets that can exist). Integrity: AES-GCM 2^52,
+  ChaCha20-Poly1305 2^36 failed packets per connection, all keys together. The module counts nothing: a counter here
+  would be wrong as soon as a caller holds two epochs or two directions.
+- **Read only after init**, so threads may share a key; init in place, never copied, `wipe` by the caller.
+- **Errors:** `error.InvalidSecretLength` (a secret that is not as long as the suite's hash; nothing is written);
+  `seal` and `open` have the errors of `Protection`.
+
 ## Implementation notes per function
 
 Every function below is implemented and checked byte-exact against RFC 9001 Appendix A (`KAT`). In dependency order:
@@ -218,10 +242,12 @@ Secrets go in by `*const` and secret results come out through an `out` pointer (
 `derivePacketKeys`, `advanceKeys` and their `*For` forms write an `InitialSecrets` / `PacketKeys` /
 `KeyUpdate`; `KeyUpdate.next_secret` may alias the input secret, so a ratchet can run in place; `Protection.seal` /
 `open` take the key as `*const [key_length]u8`). Every secret-touching entry point (the key derivations and key
-update, the header-protection masks, `seal`/`open`) runs its body one frame down and then zeroes the stack that
-body dirtied (`src/burn.zig`: `burn.run`, with `kdf_burn` for derivations and `packet_burn` per packet);
+update, the header-protection masks, `seal`/`open`, `Keys.initInto`, `PacketKey.initNext`, `HeaderKey.init*` / `mask`) runs its body one frame down and then zeroes the stack that
+body dirtied (`src/burn.zig`: `burn.run`, with `kdf_burn` for derivations, `packet_burn` per packet, and
+`mask_burn` / `mask_chacha_burn` for a mask from an expanded key: 256 B on AES hardware, 8 KiB on the software backend,
+512 B for ChaCha20);
 `src/stackprobe_test.zig` goes red when a body outgrows its burn. The caller's own copies (the traffic secret it
-holds, the `PacketKeys` it receives) are the caller's to wipe.
+holds, the `PacketKeys`, `Keyed`, `PacketKey`, `HeaderKey` or `Keys` it receives) are the caller's to wipe.
 
 ## Verification
 
@@ -232,6 +258,9 @@ never `zig build --fuzz`); constant time: `scripts/checks/ctgrind.sh quic-crypto
   A.4 Retry, A.5 ChaCha20-Poly1305 short packet and key update) and RFC 9369 Appendix A.1-A.5, byte-exact, in
   `initial.zig`, `keyschedule.zig`, `headerprot.zig`, `protection.zig`, `retry.zig` and `rfc9369_vectors.zig`; every
   expected value is the RFC's own (see Anchoring).
+- **The same vectors through `suite.Keys`** (secret or connection ID in, wire octets out, and back): RFC 9001 A.2 (all
+  1200 octets), A.3, A.5 with its key update, and RFC 9369 A.2, A.3, A.5. AES-256-GCM / SHA-384 has no RFC vector: two
+  key epochs in both versions against Python's `hmac` and `cryptography` (OpenSSL).
 - **`sanity` tests.** Each submodule proves the published vectors chain through `std.crypto` directly (an oracle
   independent of this module's code), and the per-function tests route the public API through the same expected
   values.
@@ -241,8 +270,15 @@ never `zig build --fuzz`); constant time: `scripts/checks/ctgrind.sh quic-crypto
   one octet past the end).
 - **Fuzz harnesses** (`src/fuzz_test.zig`): `quic-hp-remove`, `quic-hp-roundtrip`, `quic-protection` (three AEADs:
   a sealed packet opens, any flipped bit, other packet number, key, iv, truncation or random bytes is refused),
-  `quic-initial-retry` (both versions' Initial secrets and packet keys, the key-update chain, the Retry tag).
-- **Constant time:** `src/ctgrind_harness.zig` (targets `aes`, `chacha`); verdicts on the card's Hardening line.
+  `quic-initial-retry` (both versions' Initial secrets and packet keys, the key-update chain, the Retry tag),
+  `quic-suite` (every suite and version: `Keys` / `PacketKey` / `HeaderKey` give the octets, masks and errors of the
+  generic functions over up to three key epochs, and a wrong secret length or a damaged packet is refused).
+- **Constant time:** `src/ctgrind_harness.zig` (targets `aes`, `chacha`, `suite`), natively and with
+  `CTGRIND_CPU=x86_64` (std's software AES); verdicts on the card's Hardening line. `suite` has 14 in-file contexts, the
+  same 14 on both, and none is a branch on a key: 9 are `headerprot.remove`'s three (the bounds check and the two exits
+  of the unmask loop, both on the packet-number length just unmasked, which RFC 9001 §5.4.1 makes the receiver read)
+  once per suite; 5 are the accept/refuse verdict of the tag compare in `Keyed.open`, which `open` returns as its
+  error: `aesgcm` once for the genuine and once for the forged packet with each key size, `chachapoly` once.
   The header-protection AES key schedule is `aesct`'s (table-free on std's software AES backend).
   Initial secrets and the Retry key are public by construction and not measured.
 - **Dead stack:** `src/stackprobe_test.zig` over every entry point.
@@ -277,7 +313,31 @@ No foreign reference is benchmarked (the card line stays "not measured"); `tools
 | open AES-128-GCM 1400 | 497.2 | 367.1 | 0.738 | 0.4% |
 | seal/open ChaCha20-Poly1305 64 / 1200 / 1400 | 213-911 | same | 0.997-1.001 | <= 1.3% |
 
-An AES-GCM consumer binds `Keyed`. ChaCha20-Poly1305 has no per-key state to cache, so `Keyed` only holds its key there (ratio 1.00, as expected). Header protection (`computeMaskAes`) still expands its AES key per packet; not measured here.
+An AES-GCM consumer binds `Keyed`. ChaCha20-Poly1305 has no per-key state to cache, so `Keyed` only holds its key there (ratio 1.00, as expected).
+
+**Run-time suite and header key, 2026-12-23** (same harness and shield, 5 rounds). `PacketKey` against the `Keyed` it wraps, the
+cost of choosing the suite at run time:
+
+| row (payload bytes) | `Keyed` ns | `PacketKey` ns | ratio | spread |
+|---|--:|--:|--:|--:|
+| seal AES-128-GCM 64 / 1200 / 1400 | 114.9 / 327.9 / 379.8 | 115.9 / 326.5 / 378.7 | 0.996 / 1.001 / 0.998 | <= 0.6% |
+| open AES-128-GCM 64 / 1200 / 1400 | 119.1 / 324.9 / 382.1 | 118.3 / 325.4 / 380.7 | 1.003 / 1.000 / 1.001 | <= 0.6% |
+| seal AES-256-GCM 64 / 1200 / 1400 | 133.6 / 411.3 / 478.1 | 123.3 / 397.7 / 467.1 | 0.941 / 0.983 / 0.987 | <= 0.6% |
+| open AES-256-GCM 64 / 1200 / 1400 | 132.8 / 403.4 / 475.5 | 126.7 / 400.0 / 466.5 | 0.957 / 0.987 / 0.982 | <= 0.6% |
+| seal/open ChaCha20-Poly1305 | | | 0.998-1.001 | <= 0.6% |
+
+The switch is not visible; the AES-256 rows below 1 are code placement, not a gain. One header-protection mask, one-shot function
+(`computeMask*`) against `HeaderKey.mask`:
+
+| row | one-shot ns | `HeaderKey` ns | ratio | spread |
+|---|--:|--:|--:|--:|
+| AES-128 | 144.9 | 23.7 | 0.168 | 0.3% |
+| AES-256 | 147.4 | 26.9 | 0.183 | 0.3% |
+| ChaCha20 | 155.9 | 96.8 | 0.617 | 0.2% |
+
+Where the one-shot AES-128 mask spends its time (a separate probe of the parts): the 4 KiB stack burn 70 ns, the key expansion 47 ns with
+the 1 KiB burn of its own, the block and the call 18 ns, the wipe of the schedule 2 ns. `HeaderKey` keeps the block and a 256 B burn (5 ns).
+ChaCha20 has no schedule; what it saves is the burn (512 B instead of 4 KiB).
 
 ## What is deliberately not done
 
@@ -285,6 +345,8 @@ An AES-GCM consumer binds `Keyed`. ChaCha20-Poly1305 has no per-key state to cac
   negotiation (RFC 9368) or connection type; see *What this module is*. A future `quic` transport module would
   depend on this seam. The server half of the handshake bridge lives in `tlsserver` (QUIC mode); the client half is
   not built anywhere yet.
+- **TLS_AES_128_CCM_SHA256** — optional in RFC 9001 §5.3 and in TLS 1.3 (RFC 8446 §9.1 requires only the GCM suite), so a
+  peer that offers nothing else is not expected. `Suite.fromTls` returns null for it.
 
 **No-panic sweep 2026-12-22.** Read: `Protection` (nonce, seal, open, `Keyed`), `headerprot` (computeMaskAes,
 computeMaskChaCha20, apply, remove), `deriveInitialSecrets*`, `derivePacketKeys*`, `advanceKeys*`,
@@ -297,6 +359,16 @@ of the wrong length was `unreachable` (AES) or an assert before a read past the 
 killed, 0 open.
 
 **Source re-pin 2026-12-23 (no run, `f12b2f316fdfca74` → `4e62364e40dcf55a`):** comments only; no mutated line changed behaviour.
+
+**Delta mutation 2026-12-23 (`suite.zig`, `HeaderKey`).** 58 mutants, one ReleaseFast schemata build: every arm of `fromTls`,
+`secretLength` and the four limits, the secret-length and key-length checks (dropped, `<`, `>`), the version argument, the ratchet
+of the secret, the union tags, the IV, the packet number and header handed to `seal` / `open`, the header key swapped for the packet
+key, the schedules, the block and the sample of the mask, every `wipe` (skipped, and short by 16 octets) and the eight stack burns,
+switched inside the burn function. 52 killed, 6 equivalent, 0 open. Equivalent: the wipe of the derived keys inside
+`Keys.initInto` and `PacketKey.initNext`, and the burn after each of the two: either alone clears the frame, and with both dropped
+the stack probe is red; the burns of `initAes` (both key sizes): `aesct.initEncInto` burns its own frames and the wrapper's frame
+holds pointers only. The same list run on a `-Dcpu=x86_64` build (std's software AES) gives the same verdicts, and `mask_burn` halved
+to 4 KiB is killed there.
 
 ## Backlog / deferred
 

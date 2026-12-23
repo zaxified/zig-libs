@@ -119,6 +119,79 @@ fn computeMaskChaCha20Body(hp_key: *const [32]u8, sample: [16]u8) Mask {
     return keystream;
 }
 
+/// A header-protection key with its AES key schedule kept between packets.
+/// `computeMaskAes` expands (and wipes) the schedule for every packet; here
+/// `init*` does it once and `mask` costs one AES block (or one ChaCha20
+/// block, which has no schedule). Same masks as the two functions above.
+///
+/// One per direction and per encryption level that has traffic secrets. A key
+/// update does NOT change it (RFC 9001 §6.1), so it lives apart from the
+/// packet-protection key (`suite.PacketKey`), which does change.
+///
+/// It holds the expanded key, a secret: init it in place, never copy it, and
+/// `wipe` it where the keys of its level are discarded. After `init*` it is
+/// read only, so threads may share it.
+pub const HeaderKey = union(enum) {
+    aes128: aesct.Aes128.EncryptCtx,
+    aes256: aesct.Aes256.EncryptCtx,
+    chacha20: [32]u8,
+
+    /// `out` ← the AES mask key (RFC 9001 §5.4.3): 16 octets are AES-128, 32
+    /// are AES-256, any other length is `error.InvalidKeyLength` and leaves
+    /// `out` as it was.
+    pub fn initAes(out: *HeaderKey, hp_key: []const u8) HeaderProtectionError!void {
+        switch (hp_key.len) {
+            16 => burn.run(burn.packet_burn, void, initAes128Body, .{ out, hp_key[0..16] }),
+            32 => burn.run(burn.packet_burn, void, initAes256Body, .{ out, hp_key[0..32] }),
+            else => return error.InvalidKeyLength,
+        }
+    }
+
+    fn initAes128Body(out: *HeaderKey, key: *const [16]u8) void {
+        out.* = .{ .aes128 = undefined };
+        aesct.Aes128.initEncInto(&out.aes128, key);
+    }
+
+    fn initAes256Body(out: *HeaderKey, key: *const [32]u8) void {
+        out.* = .{ .aes256 = undefined };
+        aesct.Aes256.initEncInto(&out.aes256, key);
+    }
+
+    /// `out` ← the ChaCha20 mask key (RFC 9001 §5.4.4): 32 octets, any other
+    /// length is `error.InvalidKeyLength` and leaves `out` as it was.
+    pub fn initChaCha20(out: *HeaderKey, hp_key: []const u8) HeaderProtectionError!void {
+        if (hp_key.len != 32) return error.InvalidKeyLength;
+        burn.run(burn.mask_burn, void, initChaCha20Body, .{ out, hp_key[0..32] });
+    }
+
+    fn initChaCha20Body(out: *HeaderKey, key: *const [32]u8) void {
+        out.* = .{ .chacha20 = undefined };
+        @memcpy(&out.chacha20, key);
+    }
+
+    /// The mask for the 16 octets of ciphertext at `pn_offset + 4` (§5.4.2),
+    /// to hand to `apply` or `remove`.
+    pub fn mask(self: *const HeaderKey, sample: *const [16]u8) Mask {
+        return switch (self.*) {
+            .aes128 => |*c| burn.run(burn.mask_burn, Mask, blockBody, .{ aesct.Aes128.EncryptCtx, c, sample }),
+            .aes256 => |*c| burn.run(burn.mask_burn, Mask, blockBody, .{ aesct.Aes256.EncryptCtx, c, sample }),
+            .chacha20 => |*k| burn.run(burn.mask_chacha_burn, Mask, computeMaskChaCha20Body, .{ k, sample.* }),
+        };
+    }
+
+    fn blockBody(comptime Ctx: type, ctx: *const Ctx, sample: *const [16]u8) Mask {
+        var block: [16]u8 = undefined;
+        ctx.encrypt(&block, sample);
+        return block[0..5].*;
+    }
+
+    /// Zero every octet, unused ones of the union included. Not usable
+    /// afterwards.
+    pub fn wipe(self: *HeaderKey) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
+};
+
 /// RFC 9001 §5.4.1, SEND side (PN length known): apply `mask` to `packet` in
 /// place. `pn_offset` is the byte index where the Packet Number field starts;
 /// `pn_len` is its on-wire length (1..4, else `error.InvalidPacketNumberLength`
@@ -523,4 +596,31 @@ test "sweep: a packet-number length outside 1..4 leaves the packet unchanged" {
     }
     try apply(&pkt, .short, 1, 1, mask);
     try apply(&pkt, .short, 1, 4, mask);
+}
+
+test "HeaderKey: the RFC masks, AES-256 from OpenSSL, equal to the one-shot functions" {
+    var k: HeaderKey = undefined;
+    try k.initAes(&rfc_client_hp);
+    try testing.expectEqualSlices(u8, &rfc_client_mask, &k.mask(&rfc_client_sample));
+    // The key is not used up, and a second key replaces it in place.
+    try testing.expectEqualSlices(u8, &rfc_client_mask, &k.mask(&rfc_client_sample));
+    try k.initAes(&rfc_server_hp);
+    try testing.expectEqualSlices(u8, &rfc_server_mask, &k.mask(&rfc_server_sample));
+    try k.initAes(&rfc_a5_hp);
+    try testing.expectEqualSlices(u8, &hexTo(5, "e58ceeaf9d"), &k.mask(&rfc_a5_sample));
+    try k.initChaCha20(&rfc_a5_hp);
+    try testing.expectEqualSlices(u8, &rfc_a5_mask, &k.mask(&rfc_a5_sample));
+}
+
+test "HeaderKey: a key of the wrong length is an error and leaves the old key" {
+    const key: [33]u8 = @splat(7);
+    var k: HeaderKey = undefined;
+    try k.initAes(&rfc_client_hp);
+    for ([_]usize{ 0, 15, 17, 24, 31, 33 }) |n|
+        try testing.expectError(error.InvalidKeyLength, k.initAes(key[0..n]));
+    for ([_]usize{ 0, 16, 31, 33 }) |n|
+        try testing.expectError(error.InvalidKeyLength, k.initChaCha20(key[0..n]));
+    try testing.expectEqualSlices(u8, &rfc_client_mask, &k.mask(&rfc_client_sample));
+    k.wipe();
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&k), 0));
 }
