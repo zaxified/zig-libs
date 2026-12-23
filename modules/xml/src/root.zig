@@ -27,7 +27,7 @@ const std = @import("std");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Namespace-aware, security-hardened XML 1.0 parser → C14N-ready infoset tree; DOCTYPE-reject default blocks XXE/billion-laughs/depth-bomb. Foundation for `xmldsig`/`saml`",
+    .doc = "Namespace-aware, security-hardened XML 1.0 parser → C14N-ready infoset tree, and a pull reader for documents too large for one; DOCTYPE-reject default blocks XXE/billion-laughs/depth-bomb. Foundation for `xmldsig`/`saml`",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -453,7 +453,9 @@ pub const Options = struct {
     /// Maximum element nesting depth (root = depth 1). Guards against stack /
     /// resource exhaustion from adversarial nesting.
     max_depth: usize = 256,
-    /// Maximum number of ELEMENTS in the document.
+    /// Maximum number of elements, comments, processing instructions and CDATA
+    /// sections in the document, together. Text is not counted and need not be:
+    /// `n` of those have at most `2n + 1` runs of text between them.
     ///
     /// ⚠ `max_depth` bounds nesting and bounds nothing about breadth. A flat
     /// document is the cheap shape: `<a/>` repeated is 4 source bytes per
@@ -472,13 +474,11 @@ pub const Options = struct {
     ///
     /// 1,048,576 is generous for every document this repo parses (a SAML
     /// response is hundreds of elements) while keeping the worst case
-    /// **bounded rather than unbounded**. ⚠ That worst case is higher than
-    /// the three-row table above might suggest by extrapolation: it is NOT
-    /// ~160 MB. Measured directly at the cap (peak LIVE bytes, `page_allocator`,
-    /// ReleaseFast, one well-formed `<r>`-wrapped document of exactly
-    /// 1,048,576 elements, 4,194,307 B source): **367,223,862 B (~350 MiB)**.
+    /// **bounded rather than unbounded**. Measured the same way at the cap: up to 1.2 KB per
+    /// counted node (`<a/>x` and `x<!---->`, repeated), so 1.24 GB for the
+    /// default, from 5 MB of source, and 9.5 MB for 8192. Attributes add to it.
     /// A caller facing untrusted input should set it far lower — `saml` sets
-    /// 8192.
+    /// 8192. For a document too large for a tree there is `Reader`.
     max_elements: usize = 1 << 20,
     /// Maximum number of attributes on a single element.
     max_attributes: usize = 4096,
@@ -521,7 +521,7 @@ pub const ParseError = error{
     UnsupportedEncoding,
     UnsupportedVersion,
     MaxDepthExceeded,
-    /// More elements than `Options.max_elements`.
+    /// More nodes than `Options.max_elements`.
     TooManyElements,
     MalformedComment,
     MalformedPI,
@@ -541,9 +541,10 @@ pub const ParseError = error{
 
 // ── entry point ─────────────────────────────────────────────────────────────
 
-/// Parse a UTF-8 XML document. On success the returned Document owns all
-/// memory (backed by an arena whose child allocator is `gpa`); call
-/// `Document.deinit`. On error nothing is leaked.
+/// Parse a UTF-8 XML document. On success the returned Document owns all the
+/// memory allocated for it (an arena whose child allocator is `gpa`); call
+/// `Document.deinit`. Names, PI targets and `Document.source` are slices of
+/// `source`, which must outlive the Document. On error nothing is leaked.
 pub fn parse(gpa: std.mem.Allocator, source: []const u8, options: Options) ParseError!Document {
     return parseCounted(gpa, source, options, null);
 }
@@ -754,8 +755,13 @@ const Parser = struct {
     /// A DOCTYPE declaration has been read (a document has at most one).
     doctype_seen: bool = false,
     /// Elements seen so far — the breadth counterpart to `stack.items.len`.
-    n_elements: usize = 0,
+    /// Nodes counted against `Options.max_elements`.
+    n_nodes: usize = 0,
     source_encoding: SourceEncoding = .utf8,
+    /// An attribute value with nothing to expand or normalize is returned as
+    /// a slice of `src` instead of a copy. For `reader.zig`; the attribute
+    /// values of a tree never alias the caller's input.
+    borrow_values: bool = false,
     /// `.internal_entities`: name → replacement text (character references
     /// already expanded, per XML §4.5), or null for a declared external
     /// entity. First declaration wins (XML §4.2).
@@ -802,7 +808,7 @@ const Parser = struct {
         return std.mem.startsWith(u8, self.src[self.i..], s);
     }
 
-    fn skipWs(self: *Parser) void {
+    pub fn skipWs(self: *Parser) void {
         while (self.i < self.src.len) : (self.i += 1) {
             switch (self.src[self.i]) {
                 ' ', '\t', '\r', '\n' => {},
@@ -819,7 +825,7 @@ const Parser = struct {
 
     // ── XML declaration ─────────────────────────────────────────────────────
     // Only valid at byte 0 (after BOM): `<?xml version="1.0" ...?>`.
-    fn parseXmlDecl(self: *Parser, version: *[]const u8, encoding: *[]const u8, standalone: *?bool) ParseError!void {
+    pub fn parseXmlDecl(self: *Parser, version: *[]const u8, encoding: *[]const u8, standalone: *?bool) ParseError!void {
         if (!self.starts("<?xml")) return;
         // Must be followed by whitespace to be the DECLARATION. If it isn't,
         // "<?xml" is just the start of some OTHER PI target -- "xmlfoo" or
@@ -993,72 +999,13 @@ const Parser = struct {
         // [28] 'DOCTYPE' S Name: the root's name is required.
         try self.requireWs();
         _ = try self.parseNameRaw();
-        // Quote state is tracked for the ENTIRE declaration, not just inside
-        // `[ ... ]` -- a `>` inside a quoted SYSTEM/PUBLIC literal in the
-        // EXTERNAL part (e.g. `SYSTEM "a>b"`) used to end the skip early,
-        // same class of bug as the internal-subset one below (audit
-        // A1 audit F10). Once `quote` is set here we can only be looking at
-        // that literal's own bytes, so `[`/`>`/comments inside it are never
-        // misread as document structure.
-        var quote: ?u8 = null;
+        var skip: DoctypeSkip = .{};
         while (!self.eof()) {
             const c = self.src[self.i];
-            if (quote) |q| {
-                if (c == q) quote = null;
-                self.i += 1;
-            } else if (c == '"' or c == '\'') {
-                quote = c;
-                self.i += 1;
-            } else if (c == '<' and self.starts("<!--")) {
-                self.i += "<!--".len;
-                while (!self.eof() and !self.starts("-->")) self.i += 1;
-                if (self.eof()) return error.UnexpectedEof;
-                self.i += "-->".len;
-            } else if (c == '[' and self.opts.doctype == .internal_entities) {
-                self.i += 1;
+            self.i += 1;
+            if (c == '[' and self.opts.doctype == .internal_entities and skip.outside()) {
                 try self.parseInternalSubset();
-            } else if (c == '[') {
-                self.i += 1;
-                // A `]` inside a quoted literal (EntityValue/AttValue/
-                // ExternalID literal, e.g. `<!ENTITY rsqb "]">`) or inside a
-                // `<!-- comment -->` is NOT the internal subset's closing
-                // bracket -- naively stopping at the first raw `]` byte
-                // truncates the subset early and misparses everything after
-                // it as document content (xmlconf valid-sa-114/117/118: an
-                // entity value literally containing "]" or "]]"). Track
-                // quote state and skip comments wholesale so only an
-                // unquoted, uncommented `]` ends the subset.
-                var isubset_quote: ?u8 = null;
-                while (!self.eof()) {
-                    const cc = self.src[self.i];
-                    if (isubset_quote) |q| {
-                        if (cc == q) isubset_quote = null;
-                        self.i += 1;
-                    } else if (cc == '"' or cc == '\'') {
-                        isubset_quote = cc;
-                        self.i += 1;
-                    } else if (cc == '<' and self.starts("<!--")) {
-                        self.i += "<!--".len;
-                        while (!self.eof() and !self.starts("-->")) self.i += 1;
-                        if (self.eof()) return error.UnexpectedEof;
-                        self.i += "-->".len;
-                    } else if (cc == ']') {
-                        break;
-                    } else {
-                        self.i += 1;
-                    }
-                }
-                if (self.eof()) return error.UnexpectedEof;
-                self.i += 1; // ']'
-            } else if (c == '>') {
-                self.i += 1;
-                return;
-            } else if (c == ']') {
-                // A `]` with no open `[` (the subset's own `]` is consumed above).
-                return error.UnexpectedChar;
-            } else {
-                self.i += 1;
-            }
+            } else if (try skip.push(c)) return;
         }
         return error.UnexpectedEof;
     }
@@ -1235,6 +1182,7 @@ const Parser = struct {
 
     // ── comment / PI / CDATA ────────────────────────────────────────────────
     fn parseComment(self: *Parser) ParseError!Child {
+        try self.countNode();
         const start = self.i;
         self.i += "<!--".len;
         const body_start = self.i;
@@ -1253,21 +1201,11 @@ const Parser = struct {
     }
 
     fn parsePi(self: *Parser) ParseError!Child {
+        try self.countNode();
         const start = self.i;
         self.i += 1; // '?'  (we entered at '<', so consume '<?')
         self.i += 1;
-        const target = try self.parseNameRaw();
-        if (asciiEqualIgnoreCase(target, "xml")) return error.MalformedPI; // reserved
-        // Namespaces in XML 1.0 §7 "Conformance of Documents", verbatim:
-        // "It follows that in a namespace-well-formed document: ... No entity
-        // names, processing instruction targets, or notation names contain any
-        // colons." (Audit BD-26: cited as "Section 8 (Namespace Constraints)"
-        // before — §8 is "Conformance of Processors", and the rule is a
-        // consequence stated in §7, not a named Namespace Constraint.)
-        // This module always applies namespace
-        // processing, so this NSC is enforced unconditionally (xmlconf
-        // rmt-ns10-042, errata NE08).
-        if (std.mem.findScalar(u8, target, ':') != null) return error.NamespaceError;
+        const target = try self.parsePiTarget();
         var data: []const u8 = "";
         if (!self.starts("?>")) {
             try self.requireWs();
@@ -1283,7 +1221,25 @@ const Parser = struct {
         return .{ .content = .{ .pi = .{ .target = target, .data = data } }, .span = .{ .start = start, .end = self.i } };
     }
 
+    /// A PI's target: a Name with no colon that is not `xml`.
+    pub fn parsePiTarget(self: *Parser) ParseError![]const u8 {
+        const target = try self.parseNameRaw();
+        if (asciiEqualIgnoreCase(target, "xml")) return error.MalformedPI; // reserved
+        // Namespaces in XML 1.0 §7 "Conformance of Documents", verbatim:
+        // "It follows that in a namespace-well-formed document: ... No entity
+        // names, processing instruction targets, or notation names contain any
+        // colons." (Audit BD-26: cited as "Section 8 (Namespace Constraints)"
+        // before — §8 is "Conformance of Processors", and the rule is a
+        // consequence stated in §7, not a named Namespace Constraint.)
+        // This module always applies namespace
+        // processing, so this NSC is enforced unconditionally (xmlconf
+        // rmt-ns10-042, errata NE08).
+        if (std.mem.findScalar(u8, target, ':') != null) return error.NamespaceError;
+        return target;
+    }
+
     fn parseCData(self: *Parser) ParseError!void {
+        try self.countNode();
         const start = self.i;
         self.i += "<![CDATA[".len;
         const body_start = self.i;
@@ -1373,45 +1329,18 @@ const Parser = struct {
             return;
         }
         if (name[0] == '#') {
-            var cp: u32 = 0;
-            // CharRef ::= '&#' [0-9]+ ';' | '&#x' [0-9a-fA-F]+ ';' -- the 'x'
-            // introducing a hex reference is fixed lowercase in the grammar
-            // (hex digits themselves may be upper/lower); '&#X41;' is not-wf
-            // (xmlconf not-wf-sa-093).
-            if (name.len >= 2 and name[1] == 'x') {
-                if (name.len == 2) return error.InvalidCharRef;
-                for (name[2..]) |d| {
-                    const v = hexVal(d) orelse return error.InvalidCharRef;
-                    cp = std.math.mul(u32, cp, 16) catch return error.InvalidCharRef;
-                    cp = std.math.add(u32, cp, v) catch return error.InvalidCharRef;
-                    if (cp > 0x10FFFF) return error.InvalidCharRef;
-                }
-            } else {
-                for (name[1..]) |d| {
-                    if (d < '0' or d > '9') return error.InvalidCharRef;
-                    cp = std.math.mul(u32, cp, 10) catch return error.InvalidCharRef;
-                    cp = std.math.add(u32, cp, @as(u32, d - '0')) catch return error.InvalidCharRef;
-                    if (cp > 0x10FFFF) return error.InvalidCharRef;
-                }
-            }
-            if (!isXmlChar(cp)) return error.InvalidCharRef;
-            var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(@intCast(cp), &buf) catch return error.InvalidCharRef;
-            try out.appendSlice(self.a, buf[0..n]);
-        } else if (std.mem.eql(u8, name, "lt")) {
-            try out.append(self.a, '<');
-        } else if (std.mem.eql(u8, name, "gt")) {
-            try out.append(self.a, '>');
-        } else if (std.mem.eql(u8, name, "amp")) {
-            try out.append(self.a, '&');
-        } else if (std.mem.eql(u8, name, "apos")) {
-            try out.append(self.a, '\'');
-        } else if (std.mem.eql(u8, name, "quot")) {
-            try out.append(self.a, '"');
+            try appendCodepoint(self.a, out, try charRefValue(name));
         } else {
-            return error.UndefinedEntity;
+            try out.append(self.a, predefinedEntity(name) orelse return error.UndefinedEntity);
         }
         self.i = semi + 1;
+    }
+
+    /// The breadth guard, for every node that is not text: see
+    /// `Options.max_elements`.
+    fn countNode(self: *Parser) ParseError!void {
+        self.n_nodes += 1;
+        if (self.n_nodes > self.opts.max_elements) return error.TooManyElements;
     }
 
     // ── start tag ───────────────────────────────────────────────────────────
@@ -1422,81 +1351,18 @@ const Parser = struct {
 
         // depth guard (root = depth 1)
         if (self.stack.items.len + 1 > self.opts.max_depth) return error.MaxDepthExceeded;
-        // breadth guard — see `Options.max_elements`. `max_depth` bounds one
-        // and says nothing about the other.
-        self.n_elements += 1;
-        if (self.n_elements > self.opts.max_elements) return error.TooManyElements;
+        // `max_depth` says nothing about breadth.
+        try self.countNode();
 
-        // Parse raw attributes (including xmlns:* declarations).
         var raw: std.ArrayList(RawAttr) = .empty;
         defer raw.deinit(self.a);
-        while (true) {
-            const before_ws = self.i;
-            self.skipWs();
-            const c = self.peek() orelse return error.UnexpectedEof;
-            if (c == '>' or c == '/') break;
-            // XML 1.0 §3.1: `STag ::= '<' Name (S Attribute)* S? '>'` -- each
-            // Attribute (including the first) is preceded by *required*
-            // whitespace S, not the optional S? that only precedes the closing
-            // '>'. `skipWs` above is a no-op on zero bytes of whitespace, so
-            // without this check `<a b="1"c="2"/>` silently accepted "c" as a
-            // second attribute with none consumed between it and the previous
-            // value -- this is the check that actually enforces it, not just
-            // the presence of a `skipWs` call.
-            if (self.i == before_ws) return error.UnexpectedChar;
-            if (raw.items.len >= self.opts.max_attributes) return error.TooManyAttributes;
-            const attr_start = self.i;
-            const an = try self.parseName();
-            self.skipWs();
-            if (self.peek() != '=') return error.UnexpectedChar;
-            self.i += 1;
-            self.skipWs();
-            const value = try self.parseAttrValue();
-            try raw.append(self.a, .{ .name = an, .value = value, .span = .{ .start = attr_start, .end = self.i } });
-        }
+        try self.parseRawAttrs(self.a, &raw);
 
         const el = try self.a.create(Element);
 
-        // Split raw attributes into namespace declarations and real attributes.
         var ns_decls: std.ArrayList(NsDecl) = .empty;
         var attrs: std.ArrayList(Attribute) = .empty;
-        var seen_ns: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen_ns.deinit(self.a);
-        const hash_ns = raw.items.len > dup_scan_threshold;
-        for (raw.items) |ra| {
-            if (ra.name.prefix.len == 0 and std.mem.eql(u8, ra.name.local, "xmlns")) {
-                // default namespace declaration
-                if (try self.nsAlreadyDeclared(&seen_ns, hash_ns, ns_decls.items, "")) return error.NamespaceError;
-                // xmlns="..." — value may be "" (undeclare). May not be the
-                // reserved xmlns URI.
-                if (std.mem.eql(u8, ra.value, xmlns_ns)) return error.NamespaceError;
-                // NSC "Reserved Prefixes and Namespace Names": the XML namespace is
-                // bound to `xml` only, never as the default.
-                if (std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError;
-                try ns_decls.append(self.a, .{ .prefix = "", .uri = ra.value });
-            } else if (std.mem.eql(u8, ra.name.prefix, "xmlns")) {
-                // prefixed namespace declaration
-                const pfx = ra.name.local;
-                if (std.mem.eql(u8, pfx, "xmlns")) return error.NamespaceError;
-                if (ra.value.len == 0) return error.NamespaceError; // cannot undeclare a prefix in 1.0
-                if (std.mem.eql(u8, pfx, "xml")) {
-                    if (!std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError;
-                } else {
-                    if (std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError; // xml URI reserved
-                    if (std.mem.eql(u8, ra.value, xmlns_ns)) return error.NamespaceError;
-                }
-                if (try self.nsAlreadyDeclared(&seen_ns, hash_ns, ns_decls.items, pfx)) return error.NamespaceError;
-                try ns_decls.append(self.a, .{ .prefix = pfx, .uri = ra.value });
-            } else {
-                try attrs.append(self.a, .{
-                    .prefix = ra.name.prefix,
-                    .local = ra.name.local,
-                    .uri = "", // resolved below
-                    .value = ra.value,
-                    .span = ra.span,
-                });
-            }
-        }
+        try self.splitAttrs(self.a, raw.items, &ns_decls, &attrs);
 
         el.* = .{
             .prefix = name.prefix,
@@ -1542,44 +1408,126 @@ const Parser = struct {
                 self.countCompares(probes);
             }
         }
-        // Duplicate check by expanded name (uri, local). O(k) above
-        // `dup_scan_threshold`, direct scan below it — see that constant.
-        if (attrs.items.len > dup_scan_threshold) {
-            var seen: ExpandedName.Set = .empty;
-            defer seen.deinit(self.a);
-            try seen.ensureTotalCapacity(self.a, @intCast(attrs.items.len));
-            for (attrs.items) |at| {
-                self.countCompare();
-                const gop = seen.getOrPutAssumeCapacity(.{ .uri = at.uri, .local = at.local });
-                if (gop.found_existing) return error.DuplicateAttribute;
-            }
-        } else {
-            for (attrs.items, 0..) |a1, idx| {
-                for (attrs.items[idx + 1 ..]) |a2| {
-                    self.countCompare();
-                    if (std.mem.eql(u8, a1.uri, a2.uri) and std.mem.eql(u8, a1.local, a2.local)) {
-                        return error.DuplicateAttribute;
-                    }
-                }
-            }
-        }
+        try self.checkDuplicateAttrs(attrs.items);
         el.attributes = try attrs.toOwnedSlice(self.a);
 
         // Register ID-typed attributes for getElementById.
         try self.registerIds(el);
 
         // Self-closing or open?
-        const c = self.peek() orelse return error.UnexpectedEof;
-        if (c == '/') {
-            self.i += 1;
-            if (self.peek() != '>') return error.UnexpectedChar;
-            self.i += 1;
+        if (try self.parseTagEnd()) {
             el.span.end = self.i;
             try self.attachFinished(el, root);
         } else {
-            std.debug.assert(c == '>');
-            self.i += 1;
             try self.stack.append(self.a, .{ .el = el, .children = .empty });
+        }
+    }
+
+    /// The `>` or `/>` that `parseRawAttrs` stopped at. True: an empty element.
+    pub fn parseTagEnd(self: *Parser) ParseError!bool {
+        const c = self.peek() orelse return error.UnexpectedEof;
+        const empty = c == '/';
+        if (empty) {
+            self.i += 1;
+            if (self.peek() != '>') return error.UnexpectedChar;
+        }
+        self.i += 1;
+        return empty;
+    }
+
+    /// The attributes of a start tag (`xmlns` declarations included), up to
+    /// its `>` or `/`, which is not consumed.
+    pub fn parseRawAttrs(self: *Parser, list_gpa: std.mem.Allocator, raw: *std.ArrayList(RawAttr)) ParseError!void {
+        while (true) {
+            const before_ws = self.i;
+            self.skipWs();
+            const c = self.peek() orelse return error.UnexpectedEof;
+            if (c == '>' or c == '/') return;
+            // XML 1.0 §3.1: `STag ::= '<' Name (S Attribute)* S? '>'` -- each
+            // Attribute (including the first) is preceded by *required*
+            // whitespace S, not the optional S? that only precedes the closing
+            // '>'. `skipWs` above is a no-op on zero bytes of whitespace, so
+            // without this check `<a b="1"c="2"/>` silently accepted "c" as a
+            // second attribute with none consumed between it and the previous
+            // value -- this is the check that actually enforces it, not just
+            // the presence of a `skipWs` call.
+            if (self.i == before_ws) return error.UnexpectedChar;
+            if (raw.items.len >= self.opts.max_attributes) return error.TooManyAttributes;
+            const attr_start = self.i;
+            const an = try self.parseName();
+            self.skipWs();
+            if (self.peek() != '=') return error.UnexpectedChar;
+            self.i += 1;
+            self.skipWs();
+            const value = try self.parseAttrValue();
+            try raw.append(list_gpa, .{ .name = an, .value = value, .span = .{ .start = attr_start, .end = self.i } });
+        }
+    }
+
+    /// Split raw attributes into namespace declarations (checked against the
+    /// constraints of Namespaces in XML 1.0) and real attributes, whose `uri`
+    /// is left "" for the caller to resolve.
+    pub fn splitAttrs(self: *Parser, list_gpa: std.mem.Allocator, raw: []const RawAttr, ns_decls: *std.ArrayList(NsDecl), attrs: *std.ArrayList(Attribute)) ParseError!void {
+        var seen_ns: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen_ns.deinit(self.a);
+        const hash_ns = raw.len > dup_scan_threshold;
+        for (raw) |ra| {
+            if (ra.name.prefix.len == 0 and std.mem.eql(u8, ra.name.local, "xmlns")) {
+                // default namespace declaration
+                if (try self.nsAlreadyDeclared(&seen_ns, hash_ns, ns_decls.items, "")) return error.NamespaceError;
+                // xmlns="..." — value may be "" (undeclare). May not be the
+                // reserved xmlns URI.
+                if (std.mem.eql(u8, ra.value, xmlns_ns)) return error.NamespaceError;
+                // NSC "Reserved Prefixes and Namespace Names": the XML namespace is
+                // bound to `xml` only, never as the default.
+                if (std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError;
+                try ns_decls.append(list_gpa, .{ .prefix = "", .uri = ra.value });
+            } else if (std.mem.eql(u8, ra.name.prefix, "xmlns")) {
+                // prefixed namespace declaration
+                const pfx = ra.name.local;
+                if (std.mem.eql(u8, pfx, "xmlns")) return error.NamespaceError;
+                if (ra.value.len == 0) return error.NamespaceError; // cannot undeclare a prefix in 1.0
+                if (std.mem.eql(u8, pfx, "xml")) {
+                    if (!std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError;
+                } else {
+                    if (std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError; // xml URI reserved
+                    if (std.mem.eql(u8, ra.value, xmlns_ns)) return error.NamespaceError;
+                }
+                if (try self.nsAlreadyDeclared(&seen_ns, hash_ns, ns_decls.items, pfx)) return error.NamespaceError;
+                try ns_decls.append(list_gpa, .{ .prefix = pfx, .uri = ra.value });
+            } else {
+                try attrs.append(list_gpa, .{
+                    .prefix = ra.name.prefix,
+                    .local = ra.name.local,
+                    .uri = "",
+                    .value = ra.value,
+                    .span = ra.span,
+                });
+            }
+        }
+    }
+
+    /// No two attributes share an expanded name (uri, local). O(k) above
+    /// `dup_scan_threshold`, direct scan below it — see that constant.
+    pub fn checkDuplicateAttrs(self: *Parser, attrs: []const Attribute) ParseError!void {
+        if (attrs.len > dup_scan_threshold) {
+            var seen: ExpandedName.Set = .empty;
+            defer seen.deinit(self.a);
+            try seen.ensureTotalCapacity(self.a, @intCast(attrs.len));
+            for (attrs) |at| {
+                self.countCompare();
+                const gop = seen.getOrPutAssumeCapacity(.{ .uri = at.uri, .local = at.local });
+                if (gop.found_existing) return error.DuplicateAttribute;
+            }
+        } else {
+            for (attrs, 0..) |a1, idx| {
+                for (attrs[idx + 1 ..]) |a2| {
+                    self.countCompare();
+                    if (std.mem.eql(u8, a1.uri, a2.uri) and std.mem.eql(u8, a1.local, a2.local)) {
+                        return error.DuplicateAttribute;
+                    }
+                }
+            }
         }
     }
 
@@ -1628,11 +1576,7 @@ const Parser = struct {
 
     // ── end tag ─────────────────────────────────────────────────────────────
     fn parseEndTag(self: *Parser, root: *?*Element) ParseError!void {
-        self.i += 2; // '</'
-        const name = try self.parseName();
-        self.skipWs();
-        if (self.peek() != '>') return error.UnexpectedChar;
-        self.i += 1;
+        const name = try self.parseEndTagName();
         if (self.stack.items.len == 0) return error.MismatchedTag;
         var top = self.stack.items[self.stack.items.len - 1];
         if (!std.mem.eql(u8, top.el.prefix, name.prefix) or !std.mem.eql(u8, top.el.local, name.local)) {
@@ -1642,6 +1586,16 @@ const Parser = struct {
         top.el.children = try top.children.toOwnedSlice(self.a);
         top.el.span.end = self.i;
         try self.attachFinished(top.el, root);
+    }
+
+    /// `</name S? >`, the whole tag.
+    pub fn parseEndTagName(self: *Parser) ParseError!Name {
+        self.i += 2; // '</'
+        const name = try self.parseName();
+        self.skipWs();
+        if (self.peek() != '>') return error.UnexpectedChar;
+        self.i += 1;
+        return name;
     }
 
     // Attach a finished element to its parent (or record it as the root).
@@ -1656,23 +1610,28 @@ const Parser = struct {
     }
 
     // ── names & attribute values ────────────────────────────────────────────
-    const RawAttr = struct { name: Name, value: []const u8, span: Span };
+    pub const RawAttr = struct { name: Name, value: []const u8, span: Span };
 
-    fn parseName(self: *Parser) ParseError!Name {
+    pub fn parseName(self: *Parser) ParseError!Name {
         const raw = try self.parseNameRaw();
-        // Split on a single colon (QName). Zero or one colon allowed; both
-        // parts must be non-empty when a colon is present.
+        // Split on a single colon (QName, Namespaces in XML 1.0 [7]). Zero or
+        // one colon allowed; both parts must be an NCName when it is present.
         if (std.mem.findScalar(u8, raw, ':')) |ci| {
             const prefix = raw[0..ci];
             const local = raw[ci + 1 ..];
             if (prefix.len == 0 or local.len == 0) return error.InvalidName;
             if (std.mem.findScalar(u8, local, ':') != null) return error.InvalidName;
+            // [4] NCName: the local part starts like a Name of its own, so
+            // `a:1b` is no QName. `parseNameRaw` has decoded these bytes.
+            const len = std.unicode.utf8ByteSequenceLength(local[0]) catch return error.InvalidName;
+            const first = std.unicode.utf8Decode(local[0..len]) catch return error.InvalidName;
+            if (!isNameStartChar(first)) return error.InvalidName;
             return .{ .prefix = prefix, .local = local };
         }
         return .{ .prefix = "", .local = raw };
     }
 
-    fn parseNameRaw(self: *Parser) ParseError![]const u8 {
+    pub fn parseNameRaw(self: *Parser) ParseError![]const u8 {
         const start = self.i;
         {
             const c0 = self.peek() orelse return error.UnexpectedEof;
@@ -1718,6 +1677,14 @@ const Parser = struct {
         const q = self.peek() orelse return error.UnexpectedEof;
         if (q != '"' and q != '\'') return error.UnexpectedChar;
         self.i += 1;
+        if (self.borrow_values) {
+            var end = self.i;
+            while (end < self.src.len and plain_value[self.src[end]]) end += 1;
+            if (end < self.src.len and self.src[end] == q) {
+                defer self.i = end + 1;
+                return self.src[self.i..end];
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.a);
         while (self.i < self.src.len and self.src[self.i] != q) {
@@ -1808,6 +1775,13 @@ const Parser = struct {
     }
 };
 
+/// The bytes that stand for themselves in an attribute value (either quote).
+const plain_value: [256]bool = blk: {
+    var t: [256]bool = @splat(false);
+    for (0x20..0x80) |c| t[c] = c != '<' and c != '&' and c != '"' and c != '\'';
+    break :blk t;
+};
+
 // ── byte helpers ────────────────────────────────────────────────────────────
 
 fn isWs(c: u8) bool {
@@ -1840,6 +1814,66 @@ pub fn isNameChar(cp: u32) bool {
     };
 }
 
+/// Finds the end of a DOCTYPE declaration, one byte at a time, starting after
+/// the root's name; nothing in it is interpreted.
+///
+/// Quotes and comments are tracked for the ENTIRE declaration: a `>` in a
+/// SYSTEM/PUBLIC literal (`SYSTEM "a>b"`, audit A1 audit F10) does not end it, and a
+/// `]` in a literal or comment (`<!ENTITY rsqb "]">`, xmlconf
+/// valid-sa-114/117/118) does not end the internal subset.
+const DoctypeSkip = struct {
+    in_subset: bool = false,
+    /// The delimiter of the literal we are in, else 0.
+    quote: u8 = 0,
+    in_comment: bool = false,
+    /// How much of `<!--` (outside a comment) or `--` (inside) was just seen.
+    seen: u8 = 0,
+
+    /// Not in a literal or a comment.
+    fn outside(self: DoctypeSkip) bool {
+        return self.quote == 0 and !self.in_comment;
+    }
+
+    /// True when `c` is the `>` that ends the declaration.
+    pub fn push(self: *DoctypeSkip, c: u8) ParseError!bool {
+        if (self.quote != 0) {
+            if (c == self.quote) self.quote = 0;
+            return false;
+        }
+        if (self.in_comment) {
+            if (c == '-') {
+                self.seen = @min(self.seen + 1, 2);
+            } else {
+                if (c == '>' and self.seen == 2) self.in_comment = false;
+                self.seen = 0;
+            }
+            return false;
+        }
+        const open = "<!--";
+        if (c == open[self.seen]) {
+            self.seen += 1;
+            if (self.seen == open.len) {
+                self.in_comment = true;
+                self.seen = 0;
+            }
+            return false;
+        }
+        self.seen = @intFromBool(c == '<');
+        switch (c) {
+            '"', '\'' => self.quote = c,
+            '[' => self.in_subset = true,
+            ']' => {
+                // A `]` with no open `[`.
+                if (!self.in_subset) return error.UnexpectedChar;
+                self.in_subset = false;
+            },
+            '>' => return !self.in_subset,
+            else => {},
+        }
+        return false;
+    }
+};
+
 fn predefinedEntity(name: []const u8) ?u8 {
     if (std.mem.eql(u8, name, "lt")) return '<';
     if (std.mem.eql(u8, name, "gt")) return '>';
@@ -1849,28 +1883,42 @@ fn predefinedEntity(name: []const u8) ?u8 {
     return null;
 }
 
+/// The value of a character reference, one character of its body at a time.
+/// CharRef ::= '&#' [0-9]+ ';' | '&#x' [0-9a-fA-F]+ ';' -- the 'x' is
+/// lowercase only; '&#X41;' is not-wf (xmlconf not-wf-sa-093).
+const CharRef = struct {
+    cp: u32 = 0,
+    hex: bool = false,
+    digits: bool = false,
+
+    /// The next character after `&#`, the `;` excluded.
+    pub fn push(self: *CharRef, c: u8) ParseError!void {
+        if (c == 'x' and !self.hex and !self.digits) {
+            self.hex = true;
+            return;
+        }
+        const base: u32 = if (self.hex) 16 else 10;
+        const v = hexVal(c) orelse return error.InvalidCharRef;
+        if (v >= base) return error.InvalidCharRef;
+        // `cp` is at most 0x10FFFF here, so this cannot overflow.
+        self.cp = self.cp * base + v;
+        if (self.cp > 0x10FFFF) return error.InvalidCharRef;
+        self.digits = true;
+    }
+
+    /// The code point, once the `;` is reached.
+    pub fn finish(self: CharRef) ParseError!u21 {
+        // No digits at all leave U+0000, which is no `Char`.
+        if (!isXmlChar(self.cp)) return error.InvalidCharRef;
+        return @intCast(self.cp);
+    }
+};
+
 /// The code point of a character reference body (`#65`, `#x41`).
 fn charRefValue(ref: []const u8) ParseError!u21 {
-    var cp: u32 = 0;
-    if (ref.len >= 2 and ref[1] == 'x') {
-        if (ref.len == 2) return error.InvalidCharRef;
-        for (ref[2..]) |d| {
-            const v = hexVal(d) orelse return error.InvalidCharRef;
-            cp = std.math.mul(u32, cp, 16) catch return error.InvalidCharRef;
-            cp = std.math.add(u32, cp, v) catch return error.InvalidCharRef;
-            if (cp > 0x10FFFF) return error.InvalidCharRef;
-        }
-    } else {
-        if (ref.len == 1) return error.InvalidCharRef;
-        for (ref[1..]) |d| {
-            if (d < '0' or d > '9') return error.InvalidCharRef;
-            cp = std.math.mul(u32, cp, 10) catch return error.InvalidCharRef;
-            cp = std.math.add(u32, cp, @as(u32, d - '0')) catch return error.InvalidCharRef;
-            if (cp > 0x10FFFF) return error.InvalidCharRef;
-        }
-    }
-    if (!isXmlChar(cp)) return error.InvalidCharRef;
-    return @intCast(cp);
+    var r: CharRef = .{};
+    for (ref[1..]) |c| try r.push(c);
+    return r.finish();
 }
 
 fn appendCodepoint(a: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21) ParseError!void {
@@ -1913,6 +1961,23 @@ pub const WriteError = writer.Error;
 pub const writeDocument = writer.writeDocument;
 pub const writeElement = writer.writeElement;
 
+// ── pull reader ─────────────────────────────────────────────────────────────
+
+/// A pull reader over a `std.Io.Reader`, for documents too large for a tree
+/// (`reader.zig`).
+pub const reader = @import("reader.zig");
+pub const Reader = reader.Reader;
+
+/// The grammar `reader.zig` shares with the tree parser. Not part of the API.
+pub const internal = struct {
+    pub const TagParser = Parser;
+    pub const Reference = CharRef;
+    pub const DoctypeEnd = DoctypeSkip;
+    pub const entity = predefinedEntity;
+    pub const whitespace = isWs;
+    pub const encodingOf = detectEncoding;
+};
+
 // ── tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -1920,6 +1985,7 @@ const testing = std.testing;
 test {
     _ = writer;
     _ = @import("core_test.zig");
+    _ = @import("reader_test.zig");
     _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
 }
@@ -3198,4 +3264,22 @@ test "TEETH: max_elements bounds BREADTH, which max_depth does not" {
     try testing.expectError(error.TooManyElements, parse(gpa, buf.items, .{ .max_depth = 2, .max_elements = 64 }));
     var deep_ok = try parse(gpa, buf.items, .{ .max_depth = 2, .max_elements = 65 });
     defer deep_ok.deinit();
+}
+
+test "max_elements counts comments, processing instructions and CDATA sections too" {
+    // They were free: 4 MiB of `x<!---->` passed the default cap as one element
+    // and built a 550 MB tree.
+    const gpa = testing.allocator;
+    for ([_][]const u8{
+        "<r>x<!---->y<!---->z</r>",
+        "<r>x<?p?>y<?p d?>z</r>",
+        "<r>x<![CDATA[]]>y<![CDATA[]]>z</r>",
+        "<!----><r/><!---->",
+        "<?p?><r/><?p?>",
+        "<r><!----><a/></r>",
+    }) |s| {
+        try testing.expectError(error.TooManyElements, parse(gpa, s, .{ .max_elements = 2 }));
+        var doc = try parse(gpa, s, .{ .max_elements = 3 });
+        doc.deinit();
+    }
 }

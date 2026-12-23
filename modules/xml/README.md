@@ -59,8 +59,8 @@ const bytes = target.?.span.slice(source);
 - **Billion-laughs-proof**: by default no user-defined general entities; only
   the 5 predefined entities + numeric character references expand (the opt-in
   `.internal_entities` below is bounded by a depth cap and one expansion budget).
-- **Bounded**: `max_depth` (256), `max_elements` (1 Mi — generous; set it far
-  lower for untrusted input), `max_attributes` (4096), `max_name_len` (1 MiB),
+- **Bounded**: `max_depth` (256), `max_elements` (1 Mi elements, comments,
+  PIs and CDATA sections — generous; set it far lower for untrusted input), `max_attributes` (4096), `max_name_len` (1 MiB),
   numeric refs bounded to valid Unicode; input checked as valid UTF-8 up front
   (after transcoding, for the other encodings).
 - **Signature-wrapping guard**: duplicate ID values ⇒ `error.DuplicateId`.
@@ -105,15 +105,63 @@ it is downloaded on demand (`tools/xmlconf_fetch.sh`). See [`NOTICE`](NOTICE).
   `xml.writeDocument` / `xml.writeElement` serialize a parsed tree
   (iteratively — no recursion). After a write error the output is not usable.
 
+## Large documents: the pull reader
+
+`xml.Reader` takes one event after another from any `*std.Io.Reader` and builds
+no tree, so a document of any size is read in constant memory (a worksheet needs
+no further allocation after its first rows; see `SPEC.md`):
+
+```zig
+/// Sum the numbers in the `<v>` cells of a worksheet.
+fn sumCells(gpa: std.mem.Allocator, input: *std.Io.Reader) !f64 {
+    const ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    var reader: xml.Reader = .init(gpa, input, .{});
+    defer reader.deinit();
+    var sum: f64 = 0;
+    var value: std.ArrayList(u8) = .empty;
+    defer value.deinit(gpa);
+    while (true) switch (try reader.next()) {
+        .element_start => |e| if (e.name.is(ns, "v")) {
+            value.clearRetainingCapacity();
+        } else if (e.name.is(ns, "is")) {
+            try reader.skipElement(); // an inline string: skip it whole
+        },
+        // Long text comes in pieces, `last` on the final one.
+        .text => |t| try value.appendSlice(gpa, t.bytes),
+        .element_end => |name| if (name.is(ns, "v")) {
+            sum += try std.fmt.parseFloat(f64, value.items);
+        },
+        .end_of_document => return sum, // only now is the document known to be well-formed
+        else => {},
+    };
+}
+```
+
+- **Events:** `declaration`, `element_start` (name, attributes, namespace
+  declarations, all resolved), `element_end` (for `<a/>` too), `text`, `cdata`,
+  `comment`, `pi`, `end_of_document`. Slices are valid until the next call.
+- **Events come before the document is known to be well-formed.** Act on them
+  provisionally until `.end_of_document`: an error can follow any of them.
+- **Not for signature verification:** duplicate IDs are not reported (that needs
+  memory for every ID of the document). Use `parse` there.
+- Otherwise it accepts and refuses what `parse` does with `utf8_only = true`.
+  UTF-8 only; DOCTYPE refused, or skipped with `.doctype = .ignore`; no
+  declared entities.
+- **Limits**, each an error: `max_depth`, `max_attributes`, `max_name_len` (as
+  for `parse`), `max_attribute_value` (1 MiB), `max_tag_len` (8 MiB),
+  `max_open_bytes` (names and namespaces of all open elements, 16 MiB). Text,
+  CDATA, comments and PI data have none: they come in pieces of up to
+  `max_piece` (256 KiB). The number of elements has none either.
+
 ## Not provided
 
 Not a validating parser (no DTD content-model validation / DTD-declared
 defaults or ID typing), no XPath, no external resource access, no
 canonicalization or signature verification (the `xmldsig` layer builds on the
-infoset this module guarantees); and, for now, no XML 1.1, no streaming/pull
-reader, no entities whose replacement text holds markup, and no encodings
+infoset this module guarantees); and, for now, no XML 1.1, no entities whose
+replacement text holds markup, and no encodings
 beyond UTF-8/16, ISO-8859-1 and US-ASCII. See `SPEC.md` (*What is deliberately
-not done*, *Backlog / deferred*) for the reasons, the parse model, the
+not done*) for the reasons, the parse model, the
 C14N-fidelity guarantees and the threat model.
 
 ## Verification
@@ -127,6 +175,8 @@ control. `core_test.zig` replays libxml2's (lxml's) reading of the encoding and
 entity cases (`core_vectors.zig`, recipe `tools/gen_core_vectors.py`) and
 round-trips every accepted own well-formedness vector (`wf_vectors.zig`, with
 libxml2's verdicts) through the writer; `fuzz_test.zig` is a deterministic fuzz
-driver (`XML_FUZZ=<runs>[,<seed>]`); `tools/writer_oracle.*` hands the writer's
+driver (`XML_FUZZ=<runs>[,<seed>]`); `reader_test.zig` holds the pull reader
+against `parse` on every vector in chunks of several sizes, and against
+libexpat's events (`reader_vectors.zig`, recipe `tools/gen_reader_vectors.py`); `tools/writer_oracle.*` hands the writer's
 output to libxml2 and compares canonical forms. `zig fmt --check modules/xml`
 clean.

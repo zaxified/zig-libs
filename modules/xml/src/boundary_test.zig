@@ -286,3 +286,93 @@ test "writeElement / writeDocument: an empty root is <a/>; prolog and epilog com
         try testing.expectEqualStrings("<?xml version=\"1.0\" encoding=\"UTF-8\"?><!--p--><?t d?><a/><!--e--><?u?>", aw.written());
     }
 }
+
+test "writer: a hand-built tree cannot put markup into a name" {
+    const a = testing.allocator;
+    const good: xml.Element = .{
+        .prefix = "p",
+        .local = "e",
+        .uri = "u",
+        .ns_decls = &.{ .{ .prefix = "", .uri = "d" }, .{ .prefix = "p", .uri = "u" } },
+        .attributes = &.{.{ .prefix = "p", .local = "x", .uri = "u", .value = "1", .span = .{ .start = 0, .end = 0 } }},
+        .children = &.{},
+        .parent = null,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    try xml.writeElement(a, &aw.writer, &good);
+    try testing.expectEqualStrings("<p:e xmlns=\"d\" xmlns:p=\"u\" p:x=\"1\"/>", aw.written());
+
+    for ([_][]const u8{ "e><script", "a:b", "x y", "1", "\xff" }) |bad| {
+        for (0..5) |place| {
+            var el = good;
+            var decls = [1]xml.NsDecl{good.ns_decls[1]};
+            var attrs = [1]xml.Attribute{good.attributes[0]};
+            switch (place) {
+                0 => el.prefix = bad,
+                1 => el.local = bad,
+                2 => decls[0].prefix = bad,
+                3 => attrs[0].prefix = bad,
+                else => attrs[0].local = bad,
+            }
+            el.ns_decls = &decls;
+            el.attributes = &attrs;
+            // As the root and as a child.
+            try testing.expectError(error.InvalidName, xml.writeElement(a, &aw.writer, &el));
+            var outer = good;
+            outer.children = &.{.{ .content = .{ .element = &el }, .span = good.span }};
+            try testing.expectError(error.InvalidName, xml.writeElement(a, &aw.writer, &outer));
+        }
+    }
+    var nameless = good;
+    nameless.local = "";
+    try testing.expectError(error.InvalidName, xml.writeElement(a, &aw.writer, &nameless));
+}
+
+test "doctype=.ignore: what a comment in a DOCTYPE hides, and where it ends" {
+    const a = testing.allocator;
+    // The quote after each comment (or what looks like one) opens a literal if
+    // the comment ended too early, and hides the rest of the document.
+    for ([_][]const u8{
+        "<!DOCTYPE a [<!-- ]> ' -->]><a/>",
+        "<!DOCTYPE a [<!-- ' --->]><a/>",
+        "<!DOCTYPE a [<!-- -- ' -->]><a/>",
+        "<!DOCTYPE a [<!-- -> ' -->]><a/>",
+        "<!DOCTYPE a [<!-- - - > ' -->]><a/>",
+        "<!DOCTYPE a [<!---> ' -->]><a/>",
+        "<!DOCTYPE a [<<!-- ' -->]><a/>",
+        "<!DOCTYPE a [<!-]><a/>",
+        "<!DOCTYPE a [<!ENTITY e '<!--'>]><a/>",
+    }) |s| {
+        var doc = xml.parse(a, s, .{ .doctype = .ignore }) catch |e| {
+            std.debug.print("{s}\n", .{s});
+            return e;
+        };
+        doc.deinit();
+    }
+    // A '[' in a literal or a comment starts no internal subset.
+    for ([_][]const u8{ "<!DOCTYPE a SYSTEM 'x[y'><a/>", "<!DOCTYPE a <!-- [ --> ><a/>" }) |s| {
+        var doc = try xml.parse(a, s, .{ .doctype = .internal_entities });
+        doc.deinit();
+    }
+}
+
+test "character references: one 'x', and only before the digits" {
+    const a = testing.allocator;
+    for ([_][]const u8{ "<a>&#xx41;</a>", "<a>&#65x1;</a>", "<a>&#;</a>", "<a>&#x;</a>" }) |s|
+        try testing.expectError(error.InvalidCharRef, xml.parse(a, s, .{}));
+}
+
+test "attributes: the span is the attribute, the value is no slice of the input" {
+    const a = testing.allocator;
+    const s = "<a \n b = 'x'\tp:c=\"y\" xmlns:p='u'/>";
+    var doc = try xml.parse(a, s, .{});
+    defer doc.deinit();
+    try testing.expectEqualStrings("b = 'x'", doc.root.attributes[0].span.slice(doc.source));
+    try testing.expectEqualStrings("p:c=\"y\"", doc.root.attributes[1].span.slice(doc.source));
+    for (doc.root.attributes) |at| {
+        const p = @intFromPtr(at.value.ptr);
+        try testing.expect(p < @intFromPtr(s.ptr) or p >= @intFromPtr(s.ptr) + s.len);
+    }
+}

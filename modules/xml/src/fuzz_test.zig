@@ -16,6 +16,11 @@
 //!   - every accepted input survives the writer: write it, parse that, and
 //!     the infoset is unchanged.
 //!
+//! A second harness (`xml-reader`) gives the same kind of document, damaged
+//! the same way and with pieces of markup inserted, to `parse` and, in
+//! chunks of random sizes, to the pull reader: one tree or two refusals, and
+//! the same events however the input was cut.
+//!
 //! Driver: `XML_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver).
 //! 300 seeds also run in every ordinary test run.
 
@@ -23,6 +28,7 @@ const std = @import("std");
 const testing = std.testing;
 const xml = @import("root.zig");
 const core = @import("core_test.zig");
+const reader_test = @import("reader_test.zig");
 const fuzz_driver = @import("testkit").fuzz.driver;
 const hit = fuzz_driver.hit;
 
@@ -229,8 +235,69 @@ fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     }
 }
 
+const inserts = [_][]const u8{
+    "\r\n",       "\r",    "]]>",          "]]",             "--",             "-->",    "?>",
+    "&#x41;",     "&amp;", "<!--x\r-y-->", "<![CDATA[y]]]>", "<?p q??>",       "\u{e9}", "\u{10151}",
+    "\x01",       "\xC3",  "&#000000065;", "<e a='1'/>",     "<e a='&lt;\r'>", "</e>",   "</a>",
+    "xmlns='u' ", " ",
+};
+
+fn readerHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    if (src.valueRangeAtMost(u8, 0, 7) == 0) try aw.writer.writeAll("\xEF\xBB\xBF");
+    if (src.value(bool)) try aw.writer.writeAll(utf8_decl);
+    const with_subset = src.value(bool);
+    if (with_subset) try aw.writer.writeAll(subset);
+    {
+        var w: xml.Writer = .init(gpa, &aw.writer);
+        defer w.deinit();
+        try genElement(S, src, &w, 0, false);
+        try w.end();
+    }
+    var buf: [8192]u8 = undefined;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    try doc.appendSlice(gpa, damage(S, src, aw.written(), &buf));
+    for (0..src.valueRangeAtMost(u8, 0, 3)) |_| {
+        // Behind a '>' most of them leave the document well-formed.
+        var at = src.index(doc.items.len + 1);
+        if (src.value(bool)) at = if (std.mem.findScalarPos(u8, doc.items, at, '>')) |p| p + 1 else at;
+        try doc.insertSlice(gpa, at, pick(S, src, &inserts));
+    }
+    const options: xml.reader.Options = .{
+        .doctype = if (with_subset and src.valueRangeAtMost(u8, 0, 7) != 0) .ignore else .reject,
+        .max_depth = ([_]usize{ 3, 256 })[src.index(2)],
+        .max_piece = ([_]usize{ 4, 5, 11, 1 << 18 })[src.index(4)],
+        .buffer_size = ([_]usize{ 16, 21, 100, 1 << 16 })[src.index(4)],
+    };
+    var prng = std.Random.DefaultPrng.init(src.value(u64));
+    var chunks: reader_test.Chunks = .{
+        .data = doc.items,
+        .size = ([_]usize{ 1, 3, 40, 1 << 16 })[src.index(4)],
+        .random = prng.random(),
+    };
+    const v = try reader_test.compare(gpa, doc.items, &chunks.interface, options);
+    if (v.reader == null) hit("reader-accepted") else hit("reader-refused");
+
+    // The same events, up to the same error at the same place, in one chunk.
+    var again: reader_test.Chunks = .{ .data = doc.items, .size = 1 << 16, .random = prng.random() };
+    chunks.data = doc.items;
+    var a = try reader_test.see(gpa, &chunks.interface, options);
+    defer a.deinit();
+    var whole = options;
+    whole.buffer_size = 1 << 16;
+    var b = try reader_test.see(gpa, &again.interface, whole);
+    defer b.deinit();
+    if (!std.mem.eql(u8, a.events.items, b.events.items)) return error.ChunksChangedEvents;
+}
+
 test "fuzz driver: XML_FUZZ" {
     try fuzz_driver.run(harness, .{ .prefix = "XML_FUZZ", .name = "xml" });
+}
+
+test "fuzz driver: XML_FUZZ, the reader" {
+    try fuzz_driver.run(readerHarness, .{ .prefix = "XML_FUZZ", .name = "xml-reader" });
 }
 
 test "fuzz harness: 300 seeds in every test run" {
@@ -239,6 +306,10 @@ test "fuzz harness: 300 seeds in every test run" {
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         harness(fuzz_driver.Rng, &rng, testing.allocator) catch |e| {
             std.debug.print("seed {d}: {t}\n", .{ seed, e });
+            return e;
+        };
+        readerHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |e| {
+            std.debug.print("reader, seed {d}: {t}\n", .{ seed, e });
             return e;
         };
     }
