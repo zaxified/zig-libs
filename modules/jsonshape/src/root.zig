@@ -156,7 +156,7 @@ pub const ShapeSpec = struct {
     max_nodes: u64 = 0,
     /// Most members of any one object, checked before the parse
     /// (`error.NodeLimit`), together with a budget on the sum of members² over
-    /// the document (`jsontext.default_max_probe_work`, about 1.4 s of a full
+    /// the document (`jsontext.default_max_probe_work`, about 0.9 s of a full
     /// hash collision). `std.json`'s object map has a fixed hash seed, so keys
     /// chosen to collide cost the square of this number. 0 removes both bounds:
     /// only for a feed the caller trusts.

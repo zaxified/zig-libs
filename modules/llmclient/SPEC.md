@@ -112,7 +112,7 @@ batch, and a MIME type or file name that cannot go into a header are `error.Inva
 sent. The request and response shapes are those of Anthropic's published Batches and Files documentation as
 recalled (self-derived goldens and docs-shaped bodies; no live call: the one live test stays skipped).
 
-**Object members (2026-12-23).** Every response parser runs `jsontext.checkLimits` first: `response.max_object_members` (10 000) per object and a sum of members² of at most 4e8 (about 1.4 s of a full hash collision). `std.json`'s object map has a fixed hash seed.
+**Object members (2026-12-23).** Every response parser runs `jsontext.checkLimits` first: `response.max_object_members` (10 000) per object and a sum of members² of at most 4e8 (about 0.9 s of a full hash collision). `std.json`'s object map has a fixed hash seed.
 
 ## Threat model / out of scope
 

@@ -191,7 +191,7 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   never `Scanner.skipValue`'s `unreachable`.
 - **Object members.** `classify` and `mcp` scan the body before parsing it: at most
   `Server.max_object_members` (1000) per object and `jsontext.default_max_probe_work` on the sum
-  of members² (about 1.4 s of a full hash collision, whatever `max_body` is). 2026-12-23.
+  of members² (about 0.9 s of a full hash collision, whatever `max_body` is). 2026-12-23.
 - **Not a security promise:** the stateless-endpoint 400 for correlatable responses is the
   documented cost of the default, not a filter; `stateless_responses = .single_client` on a
   multi-client endpoint leaks answers between clients and the transport cannot detect the
