@@ -112,11 +112,13 @@ const canonical: Canonical = blk: {
     break :blk c;
 };
 
-/// Encoded length of `s` in octets, padding included.
+/// Encoded length of `s` in octets, padding included; `maxInt(usize)` when it
+/// does not fit one (a string near the address space of a 32-bit target).
 pub fn encodedLen(s: []const u8) usize {
-    var bits: usize = 0;
+    // Counted in 64 bits: 30 bits a symbol overflow a 32-bit count at 143 MiB.
+    var bits: u64 = 0;
     for (s) |b| bits += codes[b].len;
-    return (bits + 7) / 8;
+    return std.math.cast(usize, (bits + 7) / 8) orelse std.math.maxInt(usize);
 }
 
 /// Encode `s` into `out[0..encodedLen(s)]`, padding the last octet with the

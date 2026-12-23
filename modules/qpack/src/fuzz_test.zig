@@ -478,7 +478,7 @@ fn modelSmith(_: void, smith: *std.testing.Smith) anyerror!void {
     try modelHarness(ScriptSource, &src, testing.allocator);
 }
 
-fn seeded(comptime harness: anytype, seeds: u64) !void {
+fn seeded(comptime harness: anytype, seeds: usize) !void {
     for (0..seeds) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         var rng: driver.Rng = .{ .r = prng.random() };

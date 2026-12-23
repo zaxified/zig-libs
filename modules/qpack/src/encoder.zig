@@ -322,7 +322,7 @@ pub const Encoder = struct {
 
     /// Insert `f` if it fits; returns its absolute index.
     fn tryInsert(e: *Encoder, f: Field, limit: u64, instructions: *std.ArrayList(u8)) Allocator.Error!?u64 {
-        const size = f.name.len + f.value.len + entry_overhead;
+        const size = f.name.len +| f.value.len +| entry_overhead;
         if (!e.fits(size, limit)) return null;
         try e.reserveIndex();
         const p = try e.table.prepare(e.gpa, f.name, f.value);
@@ -490,7 +490,7 @@ pub const Encoder = struct {
             }
             return if (t.get(abs) != null and ctx.usable(e, abs)) abs else null;
         }
-        const size = f.name.len + f.value.len + entry_overhead;
+        const size = f.name.len +| f.value.len +| entry_overhead;
         if (size > t.capacity - t.capacity / 4) return null;
         // While there is room, insert on first sight; once entries would have
         // to go, only a field seen before.

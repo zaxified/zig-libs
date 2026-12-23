@@ -12,3 +12,5 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-23** — Decoding is faster: Huffman strings are looked up 11 bits at a
   time instead of 4, and a decoder keeps its working buffers (up to 4 KiB)
   between field sections. Benchmark `zig build bench-qpack` against ls-qpack.
+- **2026-12-23** — Fix: on a 32-bit target, measuring the Huffman length of a
+  string above 143 MiB overflowed; it is counted in 64 bits.
