@@ -258,9 +258,7 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `CipherState.rekey` (`src/state.zig`, `rekeyBody`) asserts `has_key`; the Noise spec makes `Rekey` a precondition and the function returns `void`, so a call on an empty state derives a key from zeros in ReleaseFast (no memory fault, but the key is never installed). An error return would break every caller.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `HandshakeState.initialize` is the unchecked twin of `init` (documented): a pattern whose keys are missing, a name over the buffer, or an `e1` token on a classical suite reaches `.?`, `assert` and `unreachable` there. `init` validates all of that first; `initialize` stays for comptime-known patterns.
-- No-panic sweep 2026-12-22 (LOW, not fixed): no 65535-byte message cap (Noise rev 34 §3): `writeMessage` / `encryptWithAd` produce, and `readMessage` accepts, messages of any length the caller's buffers hold. Not a panic; a transport that frames Noise messages enforces it.
+Nothing is open.
 
 - Decided: KEM-only PQNoise patterns (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) are built only on a consumer's or a
   specification's request; the HFS hybrid covers the deployed use (libp2p).

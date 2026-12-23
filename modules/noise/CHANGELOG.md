@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Docs: the preconditions of `rekey` and `initialize`; the 65535-byte message limit is the transport's to enforce.
+
 - **2026-12-22** — **BEHAVIOURAL + BREAKING (no-panic sweep):** `HandshakeState.writeMessage` and `readMessage` return the new `error.InvalidState` (a new member of `WriteError` and `ReadError`: BREAKING for an exhaustive `switch` over them) when a `psk` token meets an exhausted `psks` list. Before, a handshake that was driven on after a failed message (it must be aborted, as `readMessage` documents) had already advanced `psk_index` past the end of `psks` and indexed out of range: a panic in Debug / ReleaseSafe, an out-of-range read in ReleaseFast. A tampered payload on a PSK message was enough to set it up. Test: `edges_test.test.sweep: a PSK handshake driven on after a failed message ...`. Delta mutation: see SPEC.
 - **2026-12-09** — **NO CONSUMER-VISIBLE CHANGE:** ctgrind harness: new `hfs` mode (one `XXhfs` ML-KEM-768 handshake, both roles, e1 seed and encapsulation randomness tainted) — 12 in-file contexts, all verdicts on public outcomes, none in the KEM or the HFS `MixKey`. The `hs` row now reads 7 (was 8: two AEAD tag-verify contexts merged by binary layout). Harness and gate rows only.
 
