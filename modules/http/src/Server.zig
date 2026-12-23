@@ -12270,7 +12270,7 @@ fn fuzzGzipBody(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         },
     }
     const compressed = try gzipAlloc(plain[0..plen]);
-    defer gpa.free(compressed);
+    defer testing.allocator.free(compressed); // `gzipAlloc`'s allocator, not the harness's
     var damaged = false;
     var n = compressed.len;
     for (0..src.valueRangeAtMost(u8, 0, 3)) |_| {
