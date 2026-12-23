@@ -845,10 +845,13 @@ test "a certificate that carries an extension twice is refused" {
     const der = try makeCert(gpa, .rsa2048, nb, na, false);
     defer gpa.free(der);
     _ = try inspectCertificate(der, .client_auth);
-    // Rename basicConstraints (2.5.29.19) to keyUsage (2.5.29.15): two keyUsage
-    // entries, the signature left as it was (this policy does not verify it).
-    const at = std.mem.find(u8, der, &.{ 0x06, 0x03, 0x55, 0x1d, 0x13 }).?;
-    der[at + 4] = 0x0f;
+    // Rename basicConstraints (2.5.29.19) and keyUsage (2.5.29.15) to one
+    // unknown OID, whose values nothing else reads. The signature stays as it
+    // was (this policy does not verify it).
+    for ([_]u8{ 0x13, 0x0f }) |arc| {
+        const at = std.mem.find(u8, der, &.{ 0x06, 0x03, 0x55, 0x1d, arc }).?;
+        der[at + 4] = 0x77;
+    }
     try testing.expectError(error.MalformedExtensions, inspectCertificate(der, .client_auth));
 }
 
