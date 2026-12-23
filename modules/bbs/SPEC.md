@@ -227,14 +227,7 @@ G1, zero scalars and any other length. The remaining asserts compare lengths the
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `proofGen` accepts unordered `disclosed_indexes`** — the challenge
-  hashes them in the given order (§3.5.3 asks for ascending order), so the proof
-  verifies here with the same order and nowhere with another one. Sorting or refusing changes accepted input.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `proofVerify` has no cap on the proof length** — the work is linear
-  in it (one generator and one multiplication per 32 octets); a server that accepts proofs from the network bounds
-  the input length itself.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.fromBytes` accepts zero** — `skToPk` then gives the
-  identity, which every decoder and both verifiers refuse.
+Nothing open.
 
 ## Roadmap
 

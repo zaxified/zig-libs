@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `proofGen` refuses `disclosed_indexes` that are not strictly ascending with the new
+  `error.DisclosedIndexesNotAscending`. Before, an unordered list gave a proof that only this module verified, and only
+  with the same order (draft §3.5.3 asks for ascending order); a duplicate index was `error.RandomScalarCountMismatch`.
+  `proofVerify` is unchanged. Sort the indexes before the call.
 - **2026-12-22** — **BREAKING, no-panic sweep:** `proofGen` takes `random_scalars: []Fr` (was `[]const Fr`) and consumes it: the slice is zeroed once the arguments are accepted, on error paths too, and a zero at any position is `error.RandomScalarCountMismatch` (before: only `r1` and `r2`). A second proof from the same draw, which would reveal the signature and the undisclosed messages, is therefore refused. Callers pass a `var` array; output for given scalars is unchanged (draft-12 vectors).
 - **2026-12-22** — **BEHAVIOURAL, no-panic sweep:** `verify` and `proofVerify` return false for the identity as a public key. `PublicKey.fromBytes` always refused it; a `PublicKey` built from a point or from a zero secret key could still carry it, and any message set has a passing signature under it. `Proof.encodedLen` and `randomScalarCount` saturate instead of overflowing.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** two tests only (a `keyGenWith` suite whose hash gives 0, a `Scheme` suite whose `B` is the identity), killing the last two mutants of the audit; nothing in the published API changed.
