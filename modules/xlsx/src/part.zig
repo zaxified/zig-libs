@@ -23,9 +23,14 @@ pub const Error = error{
     /// A zip archive with no workbook in it: a document, an `.ods`, any other.
     NotAWorkbook,
     MissingPart,
-    /// Not well-formed XML, or values that name no place or no string.
+    /// The archive has a part twice, and it depends on the program which of the
+    /// two it reads.
+    DuplicatePart,
+    /// Not well-formed XML, or values that name no place or no string, or two
+    /// different ones. Most often also what a damaged part gives: its XML is
+    /// found broken before its checksum is known to be wrong.
     MalformedPart,
-    /// A part's bytes are not those that were written.
+    /// A part's bytes are well-formed, but not those that were written.
     ChecksumMismatch,
     /// A part in UTF-16 or another encoding than UTF-8.
     UnsupportedEncoding,
@@ -34,9 +39,10 @@ pub const Error = error{
     /// `Diagnostics.limit` says which.
     LimitExceeded,
     NoSuchSheet,
-    /// A sheet without cells: a chart, a dialog, a macro sheet.
+    /// No worksheet: a chart, a dialog, or a macro sheet, whose cells are the
+    /// steps of a program.
     NotAWorksheet,
-    /// The source failed.
+    /// The source failed, or its read was canceled.
     ReadFailed,
 } || Allocator.Error;
 
@@ -68,8 +74,10 @@ pub const Diagnostics = struct {
     name_len: usize = 0,
     /// Bytes of the part's XML before the place.
     offset: u64 = 0,
-    /// The row being read, counted from 0.
+    /// The row being read and the column of the cell, counted from 0. Null when
+    /// it is none, or one a sheet does not have: `cellName` takes what is here.
     row: ?u32 = null,
+    column: ?u32 = null,
     limit: ?Limit = null,
     /// What the XML parser objected to.
     xml: ?xml.reader.Error = null,
@@ -99,15 +107,16 @@ pub const Options = struct {
     /// What times are rounded to.
     time_unit: cell.TimeUnit = .millisecond,
 
-    /// Files in the archive.
+    /// Files in the archive. Its directory is read into memory whole, with the
+    /// folders and the comments it lists; only the size of the file bounds it.
     max_parts: u32 = 65_536,
-    /// XML of one part, uncompressed. A sheet is streamed: this bounds time.
-    max_part_bytes: u64 = 8 << 30,
+    /// XML of one part, uncompressed. A sheet is streamed: this bounds time, some
+    /// 5 to 20 seconds for each GiB. A million rows of 20 columns have 1 GiB.
+    max_part_bytes: u64 = 2 << 30,
     /// How many times larger than its compressed bytes a part may be, once it
-    /// is over 64 MiB. Deflate cannot reach 1100: a sheet costs time, not
-    /// memory, and `max_part_bytes` bounds that. Sheets of equal rows were
-    /// measured at 12 to 22, of equal long texts at up to 140.
-    max_ratio: u32 = 1100,
+    /// is over 64 MiB. Sheets of equal rows were measured at 12 to 22, of equal
+    /// long texts at up to 140; Deflate can reach 1032.
+    max_ratio: u32 = 250,
     /// The same for a part that is kept in memory, such as the shared strings.
     max_held_ratio: u32 = 250,
     max_sheets: u32 = 10_000,
@@ -119,9 +128,10 @@ pub const Options = struct {
     /// Shared strings, and their bytes together, 8 more for each.
     max_strings: usize = 1 << 25,
     max_string_bytes: usize = 512 << 20,
-    /// A row's number.
+    /// A row's number, at most `max_rows` of the module. No bound for how many
+    /// rows come: a file may repeat one, up to `max_part_bytes`.
     max_rows: u32 = cell.max_rows,
-    /// A column's number, and the cells of a row.
+    /// A column's number, and the cells of a row; at most `max_columns` of the module.
     max_columns: u32 = cell.max_columns,
     /// Bytes of one cell's text or formula.
     max_text: usize = 1 << 20,
@@ -131,21 +141,39 @@ pub const Options = struct {
     max_links: usize = 1 << 17,
     /// The addresses of a sheet's links together, 64 bytes more for each.
     max_link_bytes: usize = 64 << 20,
+
+    /// For files that strangers send to a server: a sheet of a few hundred
+    /// thousand rows, not the largest there are. The other limits stay.
+    pub const upload: Options = .{
+        .max_parts = 10_000,
+        .max_part_bytes = 512 << 20,
+        .max_sheets = 1000,
+        .max_workbook_bytes = 4 << 20,
+        .max_string_bytes = 64 << 20,
+        .max_row_bytes = 16 << 20,
+        .max_link_bytes = 16 << 20,
+    };
 };
 
 /// Parts no larger than this are never refused for their ratio.
 const ratio_from = 64 << 20;
 
-/// The entry of a part: its name exactly, else without case (ECMA-376 part 2
-/// compares names so), else null.
-pub fn find(archive: *const zipstream.Archive, name: []const u8) ?*const zipstream.Entry {
-    var loose: ?*const zipstream.Entry = null;
+/// The name of an entry as a part's.
+pub fn storedName(e: *const zipstream.Entry) []const u8 {
+    return std.mem.cutPrefix(u8, e.name, "/") orelse e.name;
+}
+
+/// The entry of a part, its name compared without case (ECMA-376 part 2). Of
+/// two that are the same so far, one program reads the first, another the last,
+/// and a third the one whose case is right.
+fn find(archive: *const zipstream.Archive, name: []const u8) error{ MissingPart, DuplicatePart }!*const zipstream.Entry {
+    var found: ?*const zipstream.Entry = null;
     for (archive.entries.items) |*e| {
-        const stored = std.mem.cutPrefix(u8, e.name, "/") orelse e.name;
-        if (std.mem.eql(u8, stored, name)) return e;
-        if (loose == null and std.ascii.eqlIgnoreCase(stored, name)) loose = e;
+        if (!std.ascii.eqlIgnoreCase(storedName(e), name)) continue;
+        if (found != null) return error.DuplicatePart;
+        found = e;
     }
-    return loose;
+    return found orelse error.MissingPart;
 }
 
 /// A part's name from a relationship's target: from the package's root when it
@@ -201,7 +229,7 @@ pub const Part = struct {
     /// `held`: what is read stays in memory.
     pub fn open(p: *Part, gpa: Allocator, archive: *zipstream.Archive, name: []const u8, diag: *Diagnostics, options: *const Options, held: bool) Error!void {
         diag.start(name);
-        const entry = find(archive, name) orelse return error.MissingPart;
+        const entry = try find(archive, name);
         if (entry.encrypted) return error.Encrypted;
         p.deflated = switch (entry.method()) {
             0 => false,
@@ -309,12 +337,15 @@ pub const Part = struct {
     }
 
     /// After the root's end: nothing but the end of the document may follow,
-    /// and the checksum of the whole must be right.
+    /// and the length and the checksum of the whole must be right.
     pub fn finish(p: *Part) Error!void {
         while (true) switch (try p.next()) {
-            .end_of_document => return,
+            .end_of_document => break,
             else => {},
         };
+        if (p.xml.offset() == p.size) return;
+        p.diag.offset = p.xml.offset();
+        return error.DamagedZip;
     }
 };
 

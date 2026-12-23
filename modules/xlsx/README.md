@@ -44,12 +44,18 @@ for (book.sheets) |s| std.log.info("{s} {t} {t}", .{ s.name, s.visibility, s.kin
 const sheet = try book.openSheet(book.findSheet("Invoices") orelse return error.NoInvoices);
 defer sheet.close();
 while (try sheet.next()) |row| { // valid until the next `next`; copy what you keep
-    for (row.cells) |c| switch (c.value) { // only the cells that are there: look at `c.col`
-        .text => |t| try name(row.index, c.col, t),
-        .float => |n| try number(row.index, c.col, n), // `c.raw` has the digits as the file has them
-        .date => |d| try day(row.index, c.col, d),
-        else => if (c.misfit) try complain(row.index, c.col, c.raw),
-    };
+    for (row.cells) |c| { // only the cells that are there: look at `c.col`
+        if (c.misfit) { // first: its value is a `.text` or a `.float` like others
+            try complain(row.index, c.col, c.raw);
+            continue;
+        }
+        switch (c.value) {
+            .text => |t| try name(row.index, c.col, t),
+            .float => |n| try number(row.index, c.col, n), // `c.raw` has the digits as the file has them
+            .date => |d| try day(row.index, c.col, d),
+            else => {},
+        }
+    }
 }
 for (sheet.extras.merged) |range| try merge(range); // merged cells, links and the filter follow the rows
 ```
@@ -59,21 +65,36 @@ An import and an export together: [example/main.zig](example/main.zig).
 - **Memory** is the shared strings, the styles, the names and the largest row; a sheet is never held whole. A thousand
   rows or a million take the same, some 250 KiB when the texts are not shared.
 - **`next` gives null only at a sound end.** Until then a cut or changed file may still turn out to be one (the
-  checksum comes last), so do not commit an import before it.
+  checksum comes last), so do not commit an import before it. **Merged cells, links and the filter are complete only
+  then:** the file has them behind the rows. A preview of the first rows does not know them.
+- **`openSheet` is where the time goes before the first row:** the first call reads all shared strings of the workbook.
+- **Which sheet:** `active_sheet` is the one in front when the workbook was saved. One whose part is not in the file says
+  `missing`.
+- **To cancel**, stop calling `next` and `close` the sheet, at any row. Inside a call only the source can stop: make its
+  read fail. A cancelation of the `Io` task (`error.Canceled`) that meets a read arrives as `error.ReadFailed`, and
+  std delivers it once: check for it yourself before you call it a broken disk.
 - **A day is a number with a format that shows one.** `ReadCell.number` always has the number. What a format cannot
-  show as a day (0 and 60 of the 1900 system, a negative one, one past 9999) is `.float` with `misfit`; so is a day and
-  a half under a duration format, without `misfit`: read `number`. Times are rounded (`time_unit`, a millisecond).
-- **`misfit`** marks what is not what the cell says it is: a text where a number, a boolean or a day is declared.
+  show as a day (0 and 60 of the 1900 system, a negative one, one past 9999) is `.float` with `misfit`; a day and
+  a half under a duration format is `.float` too, without `misfit`: read `number`. **A time without a day** (0 up to 1 in
+  the 1900 system) under a format of a day and a time is `.time`, not marked: a column of timestamps with a 0 in it has a
+  `.time` at 00:00 there, while `shows` still says `.datetime`.
+- **`.date` has no time.** Under a format that shows only a day a time in the number is left out, unmarked; it is in
+  `number`. The day is the one it is in, also a second before midnight. Other times are rounded (`time_unit`, a
+  millisecond) and carried into the day.
+- **`misfit`** marks what is not what the cell says it is: a text where a number, a boolean or a day is declared. A
+  style the file does not have is not marked: the cell is read without one, so a day under it is a plain number.
 - **Formulas** are not computed: `value` is what the program that saved the file saw. A shared formula is a number and
   the text in its first cell. A cell with a formula and no value is `.empty`: the file was never recalculated.
 - **Rows and cells without a place** follow the one before. Cells come by column, rows as the file has them.
 - **Hidden** sheets and rows are read like others, and say so.
 - **Errors tell a file that is something else** (`NotZip`, `XlsFile`, `XlsbFile`, `Encrypted`, `NotAWorkbook`) from a
   damaged one (`DamagedZip`, `ChecksumMismatch`, `MalformedPart`) and from one over a limit (`LimitExceeded`).
-  `Diagnostics` has the part, the byte, the row and the limit.
-- **Limits** are fields of `ReadOptions`, all with a default. For uploads lower `max_part_bytes` (8 GiB of XML in a
-  sheet), `max_string_bytes` (512 MiB) and `max_parts`: they are what an honest large book needs, not what a server can
-  spare.
+  `Diagnostics` has the part, the byte, the row and the column (`cellName` takes them) and the limit.
+- **A file that two programs would read differently is refused:** a part that is in the archive twice (`DuplicatePart`),
+  a cell whose own reference names another row than its row does, rows in two places (`MalformedPart`).
+- **Limits** are fields of `ReadOptions`, all with a default. The defaults are what an honest large book needs: 2 GiB of
+  XML in a sheet, up to some 40 s of work, and 512 MiB of shared strings. **For uploads start from `ReadOptions.upload`**
+  (512 MiB and 64 MiB; `var o: xlsx.ReadOptions = .upload; o.diagnostics = &diag;`).
 - **Threads:** each open sheet may be read by its own thread, when the allocator and the source allow it. The rest is
   for one thread at a time.
 - **Links and texts are the file's.** Check an address before opening it, and a text before it goes into a CSV or a page.

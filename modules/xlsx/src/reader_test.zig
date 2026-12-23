@@ -167,6 +167,9 @@ fn expectFail(err: anyerror, files: []const File, options: xlsx.ReadOptions) !xl
         std.debug.print("read:\n{s}", .{got});
         return error.TestExpectedError;
     } else |e| try testing.expectEqual(err, e);
+    // The place of every error has a name.
+    var name: [xlsx.cell_name_len]u8 = undefined;
+    _ = xlsx.cellName(&name, diag.row orelse 0, diag.column orelse 0);
     return diag;
 }
 
@@ -188,7 +191,7 @@ test "strings: shared, inline, of formulas; runs, reading aids, escapes, white s
         \\1: A="one" B="" C="two" D="rich text" E="漢字"
         \\2: A="a\nb" B="_x000D_" C="kept" D="  kept  " E="<&>" F="plain, then a run"
         \\3: A="in line" B="" C="x
-        \\ y" D="str " E="" F=-
+        \\ y" D="str " E="" F="5"?
         \\
     ,
         \\<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v> 2 </v></c><c r="D1" t="s"><v>3</v></c><c r="E1" t="s"><v>4</v></c></row>
@@ -229,14 +232,134 @@ test "places: rows and cells without a reference, out of order, twice" {
         \\5: hidden >3 A=1
         \\6: A=11 B=2 C=3
         \\7: >7
+        \\8: A=2 B=3
         \\
     ,
         \\<row><c><v>1</v></c><c><v>2</v></c><c r="D1"><v>4</v></c><c r=""><v>5</v></c></row>
-        \\<row><c><v>1</v></c></row><row r=" 7"><c r="B9"><v>7</v></c></row><row/>
+        \\<row><c><v>1</v></c></row><row r=" 7"><c r="B7"><v>7</v></c></row><row/>
         \\<row><c r="c20"><v>3</v></c><c><v>4</v></c></row>
         \\<row r="5" hidden="1" outlineLevel="3" spans="1:3"><c r="A5"><v>1</v></c></row>
-        \\<row><c r="C6"><v>3</v></c><c r="A6"><v>1</v></c><c r="B6"><v>2</v></c><c r="A6"><v>11</v></c></row><other/><row hidden="maybe" outlineLevel="9"/>
+        \\<row><c r="C6"><v>3</v></c><c r="A6"><v>1</v></c><c r="B6"><v>2</v></c><c r="A6"><v>11</v></c></row><other/><row hidden="maybe" outlineLevel="9"/><row><c r="A8"><v>1</v></c><c r="A8"><v>2</v></c><c><v>3</v></c></row>
     , &.{workbook});
+}
+
+test "a cell that is in another row than its row" {
+    const cases = [_]struct { []const u8, u32, u32 }{
+        .{ "<row r=\"7\"><c r=\"A7\"/><c r=\"C9\"/></row>", 6, 2 },
+        .{ "<row r=\"7\"><c r=\"B2000000\"/></row>", 6, 1 },
+        .{ "<row><c r=\"A5\"/><c r=\"B6\"/></row>", 4, 1 },
+    };
+    inline for (cases) |c| {
+        const d = try expectFail(error.MalformedPart, &.{ package_rels, workbook_rels, workbook, sheet(c[0]) }, .{});
+        try testing.expectEqual(c[1], d.row.?);
+        try testing.expectEqual(c[2], d.column.?);
+    }
+}
+
+test "the place of an error is one a sheet has, or none" {
+    const all: u32 = std.math.maxInt(u32);
+    const cases = [_]struct { []const u8, xlsx.Limit, ?u32, ?u32 }{
+        .{ "<row r=\"2000000\"/>", .max_rows, null, null },
+        .{ "<row r=\"99999999999\"><c r=\"A1\"/></row>", .max_rows, null, null },
+        .{ "<row><c/><c r=\"C2000000\"/></row>", .max_rows, null, 2 },
+        .{ "<row r=\"1048576\"/><row/>", .max_rows, null, null },
+        .{ "<row r=\"1048576\"/><row><c r=\"A1048577\"/></row>", .max_rows, null, 0 },
+        .{ "<row r=\"4\"><c r=\"XFE4\"/></row>", .max_columns, 3, null },
+        .{ "<row r=\"4\"><c r=\"ZZZZZZZZ4\"/></row>", .max_columns, 3, null },
+        .{ "<row r=\"4\"><c r=\"XFD4\"/><c/></row>", .max_columns, 3, null },
+        .{ "<row r=\"4\"><c r=\"B4\"><v>" ++ @as([]const u8, &@as([70]u8, @splat('1'))) ++ "</v></c></row>", .max_text, 3, 1 },
+        .{ "<row r=\"4\"><c r=\"B4\"/>" ++ comptime nested(300) ++ "</row>", .xml, 3, 1 },
+    };
+    // Limits past those of the format are the format's.
+    inline for (cases) |c| for ([_]xlsx.ReadOptions{ .{ .max_text = 64 }, .{ .max_text = 64, .max_rows = all, .max_columns = all } }) |o| {
+        errdefer std.debug.print("{s}\n", .{c[0][0..@min(80, c[0].len)]});
+        const d = try expectFail(error.LimitExceeded, &.{ package_rels, workbook_rels, workbook, sheet(c[0]) }, o);
+        try testing.expectEqual(c[1], d.limit.?);
+        try testing.expectEqual(c[2], d.row);
+        try testing.expectEqual(c[3], d.column);
+    };
+    // After a row out of the way the next may be on the sheet again.
+    try expectCells("1048576:\n1: A=-\n", "<row r=\"1048576\"/><row><c r=\"A1\"/></row>", &.{workbook});
+}
+
+test "a part that is in the archive twice" {
+    const gpa = testing.allocator;
+    const files = [_]File{
+        package_rels,                                workbook_rels,                                             workbook,                                  sheet("<row><c><v>1</v></c></row>"),
+        .{ "xl/calcChain.xml", "<a/>" },             .{ "xl/calcChain.xmk", "<b/>" },                           .{ "xl/worksheets/sheet2.xml", "<old/>" }, strings(""),
+        .{ "xl/sharedStringz.xml", "not even XML" }, .{ "XL/worksheets/sheet3.xml", "<another in its case/>" },
+    };
+    const file = try pack(gpa, &files);
+    defer gpa.free(file);
+    const rename = struct {
+        /// As if it had been written so: the archives' writer refuses it.
+        fn rename(bytes: []u8, from: []const u8, to: []const u8) void {
+            while (std.mem.find(u8, bytes, from)) |i| @memcpy(bytes[i..][0..to.len], to);
+        }
+    }.rename;
+    // One nobody opens is nobody's trouble.
+    rename(file, "calcChain.xmk", "calcChain.xml");
+    gpa.free(try dump(gpa, file, .{}));
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "xl/sharedStringz.xml", "xl/sharedStrings.xml", "xl/sharedStrings.xml" },
+        .{ "xl/worksheets/sheet2.xml", "xl/worksheets/sheet1.xml", "xl/worksheets/sheet1.xml" },
+        .{ "XL/worksheets/sheet3.xml", "XL/worksheets/sheet1.xml", "xl/worksheets/sheet1.xml" },
+    };
+    for (cases) |c| {
+        const twice = try gpa.dupe(u8, file);
+        defer gpa.free(twice);
+        rename(twice, c[0], c[1]);
+        var diag: xlsx.Diagnostics = .{};
+        try testing.expectError(error.DuplicatePart, dump(gpa, twice, .{ .diagnostics = &diag }));
+        try testing.expectEqualStrings(c[2], diag.part());
+        // Its sheet is not missing.
+        const source: xlsx.MemorySource = .{ .bytes = twice };
+        var book = try xlsx.Reader.init(gpa, source.source(), .{});
+        defer book.deinit();
+        try testing.expect(!book.sheets[0].missing);
+    }
+}
+
+test "of several relationships of a kind or an id" {
+    const rels = "<Relationships><Relationship Id=\"a\" Type=\"x/worksheet\" Target=\"no.xml\"/>";
+    const two = "<Relationship Id=\"z\" Type=\"x/sharedStrings\" Target=\"out.xml\" TargetMode=\"External\"/>" ++
+        "<Relationship Id=\"y\" Type=\"x/sharedStrings\" Target=\"sharedStrings.xml\"/><Relationship Id=\"b\" Type=\"x/sharedStrings\" Target=\"no.xml\"/>" ++
+        "<Relationship Id=\"x\" Type=\"x/styles\" Target=\"styles.xml\"/><Relationship Id=\"c\" Type=\"x/styles\" Target=\"no.xml\"/>";
+    try expectDump("1: A=\"right\" B=1900-01-07\n", &.{
+        .{ "_rels/.rels", "<Relationships><Relationship Id=\"r\" Type=\"x/officeDocument\" Target=\"xl/workbook.xml\"/><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"no.xml\"/></Relationships>" },
+        .{ "xl/_rels/workbook.xml.rels", rels ++ two ++ "<Relationship Id=\"a\" Type=\"x/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>" },
+        .{ "xl/workbook.xml", "<workbook xmlns:r=\"" ++ r_ns ++ "\"><sheets><sheet name=\"S\" r:id=\"a\"/></sheets></workbook>" },
+        sheet("<row><c t=\"s\"><v>0</v></c><c s=\"1\"><v>7</v></c></row>"),
+        strings("<si><t>right</t></si>"),
+        .{ "xl/no.xml", "<nothing/>" },
+        .{ "no.xml", "<nothing/>" },
+        // The same number twice as well.
+        .{ "xl/styles.xml", "<styleSheet><numFmts><numFmt numFmtId=\"164\" formatCode=\"0.0\"/><numFmt numFmtId=\"164\" formatCode=\"yyyy\"/></numFmts><cellXfs><xf/><xf numFmtId=\"164\"/></cellXfs></styleSheet>" },
+    });
+}
+
+test "the sheet in front" {
+    const gpa = testing.allocator;
+    const two = "<sheets><sheet name=\"A\" r:id=\"rId1\"/><sheet name=\"B\" r:id=\"rId1\"/></sheets>";
+    inline for (.{
+        .{ "", 0 },
+        .{ "<bookViews><other activeTab=\"0\"/><workbookView activeTab=\"1\"/><workbookView activeTab=\"0\"/></bookViews>", 1 },
+        .{ "<bookViews><workbookView/><workbookView activeTab=\"1\"/></bookViews>", 0 },
+        .{ "<bookViews><workbookView activeTab=\"2\"/></bookViews>", 0 },
+        .{ "<bookViews><workbookView activeTab=\"-1\"/></bookViews>", 0 },
+    }) |c| for ([_]File{
+        .{ "xl/workbook.xml", "<workbook xmlns:r=\"" ++ r_ns ++ "\">" ++ c[0] ++ two ++ "</workbook>" },
+        .{ "xl/workbook.xml", "<workbook xmlns:r=\"" ++ r_ns ++ "\">" ++ two ++ c[0] ++ "</workbook>" },
+    }) |book_part| {
+        const file = try pack(gpa, &.{ package_rels, workbook_rels, book_part, sheet("") });
+        defer gpa.free(file);
+        const source: xlsx.MemorySource = .{ .bytes = file };
+        var book = try xlsx.Reader.init(gpa, source.source(), .{});
+        defer book.deinit();
+        try testing.expectEqual(@as(usize, c[1]), book.active_sheet);
+        // Two sheets of one part.
+        for (book.sheets) |s| try testing.expect(!s.missing);
+    };
 }
 
 test "values: numbers, booleans, errors, days in ISO 8601, and what fits no type" {
@@ -327,14 +450,14 @@ test "the sheets of a book: names, visibility, kinds; Strict names and prefixes;
     defer book.deinit();
     const V = xlsx.Visibility;
     const K = xlsx.SheetKind;
-    const want = [_]struct { []const u8, V, K, []const u8 }{
-        .{ "A & B", .visible, .worksheet, "sheets/One.xml" },
-        .{ "two", .hidden, .worksheet, "book/two.xml" },
-        .{ "TWO", .very_hidden, .chart, "book/c.xml" },
-        .{ "macro", .visible, .macro, "book/m.xml" },
-        .{ "out", .visible, .worksheet, "" },
-        .{ "lost", .visible, .other, "" },
-        .{ "gone", .visible, .worksheet, "book/missing.xml" },
+    const want = [_]struct { []const u8, V, K, []const u8, bool }{
+        .{ "A & B", .visible, .worksheet, "sheets/One.xml", false },
+        .{ "two", .hidden, .worksheet, "book/two.xml", false },
+        .{ "TWO", .very_hidden, .chart, "book/c.xml", true },
+        .{ "macro", .visible, .macro, "book/m.xml", true },
+        .{ "out", .visible, .worksheet, "", true },
+        .{ "lost", .visible, .other, "", true },
+        .{ "gone", .visible, .worksheet, "book/missing.xml", true },
     };
     try testing.expectEqual(want.len, book.sheets.len);
     for (want, book.sheets) |w, s| {
@@ -342,6 +465,7 @@ test "the sheets of a book: names, visibility, kinds; Strict names and prefixes;
         try testing.expectEqual(w[1], s.visibility);
         try testing.expectEqual(w[2], s.kind);
         try testing.expectEqualStrings(w[3], s.part);
+        try testing.expectEqual(w[4], s.missing);
     }
     try testing.expectEqual(@as(?usize, 1), book.findSheet("two"));
     try testing.expectEqual(@as(?usize, null), book.findSheet("tw"));
@@ -476,6 +600,9 @@ test "malformed parts: which one, where, and what for" {
     // The rows are good, but not what follows them.
     d = try expectFail(error.MalformedPart, &(good ++ [_]File{sheetWith("<row/>", "<a></b>")}), .{});
     try testing.expectEqual(@as(?u32, null), d.row);
+    // Rows a second time, which other programs may take instead.
+    d = try expectFail(error.MalformedPart, &(good ++ [_]File{sheetWith("<row/>", "<sheetData/>")}), .{});
+    try testing.expectEqual(@as(?u32, null), d.row);
     // A namespace no program has.
     const uri: [300]u8 = @splat('u');
     d = try expectFail(error.MalformedPart, &(good ++ [_]File{.{ "xl/worksheets/sheet1.xml", "<worksheet xmlns=\"" ++ uri ++ "\"/>" }}), .{});
@@ -521,6 +648,7 @@ test "limits" {
         .max_link_bytes = 0,
     };
     gpa.free(try dump(gpa, file, enough));
+    gpa.free(try dump(gpa, file, .upload));
     const L = xlsx.Limit;
     inline for (.{ L.max_parts, L.max_styles, L.max_strings, L.max_string_bytes, L.max_rows, L.max_columns, L.max_text, L.max_row_bytes }) |limit| {
         errdefer std.debug.print("{t}\n", .{limit});
@@ -619,6 +747,18 @@ test "a part that is not what was written" {
         try testing.expectEqual(c[1], diag.limit.?);
         try testing.expectEqualStrings(c[0], diag.part());
     }
+
+    // A part that says it is a byte longer than it is, the checksum right.
+    const short = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet(rows) });
+    defer gpa.free(short);
+    from = 0;
+    while (std.mem.findPos(u8, short, from, "PK\x01\x02")) |i| : (from = i + 4) {
+        if (std.mem.startsWith(u8, short[i + 46 ..], "xl/worksheets/sheet1.xml"))
+            std.mem.writeInt(u32, short[i + 24 ..][0..4], @intCast(sheet(rows)[1].len + 1), .little);
+    }
+    try testing.expectError(error.DamagedZip, dump(gpa, short, .{ .diagnostics = &diag }));
+    try testing.expectEqualStrings("xl/worksheets/sheet1.xml", diag.part());
+    try testing.expectEqual(sheet(rows)[1].len, diag.offset);
 
     // Deflate data that is none.
     const file = try pack(gpa, &.{ package_rels, workbook_rels, workbook, sheet(rows) });
@@ -722,7 +862,7 @@ test "what is not known, or not of the part's namespace, is passed over" {
     _ = try expectFail(error.MalformedPart, &.{ package_rels, .{ "xl/_rels/workbook.xml.rels", rels ++ good_sheet ++ "<Relationship Id=\"rId2\" Type=\"x/sharedStrings\" Target=\"sharedStrings.xml\" TargetMode=\"External\"/></Relationships>" }, workbook, sheet("<row><c t=\"s\"><v>0</v></c></row>"), strings("<si/>") }, .{});
 }
 
-test "a part's name: exactly, else the first without case; a sheet without a part has none" {
+test "a part's name: in any case; a sheet without a part has none" {
     const gpa = testing.allocator;
     const named = struct {
         fn named(comptime part: []const u8, comptime sheet_name: []const u8) File {
@@ -733,8 +873,8 @@ test "a part's name: exactly, else the first without case; a sheet without a par
     const outside: File = .{ "xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"a\" Type=\"x/worksheet\" Target=\"x.xml\" TargetMode=\"External\"/></Relationships>" };
     const nothing: File = .{ "$", "<worksheet/>" };
     const cases = [_][5]File{
-        .{ package_rels, outside, nothing, named("XL/workbook.xml", "loose"), named("xl/workbook.xml", "right") },
-        .{ package_rels, outside, nothing, named("XL/workbook.xml", "right"), named("XL/WORKBOOK.xml", "loose") },
+        .{ package_rels, outside, nothing, named("xl/workbook.xml", "right"), .{ "xl/other.xml", "" } },
+        .{ package_rels, outside, nothing, named("XL/WORKBOOK.xml", "right"), .{ "xl/other.xml", "" } },
     };
     for (&cases) |*files| {
         const file = try pack(gpa, files);

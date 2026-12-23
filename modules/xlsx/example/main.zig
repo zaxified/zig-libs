@@ -74,12 +74,20 @@ fn readBack(gpa: std.mem.Allocator, file: []const u8, out: *std.Io.Writer) !void
         var issued: ?xlsx.Date = null;
         var amount: f64 = 0;
         // Only the cells that are there, each with its column.
-        for (row.cells) |c| switch (c.col) {
-            0 => number = if (c.value == .text) c.value.text else "?",
-            1 => issued = if (c.value == .date) c.value.date else null,
-            2 => amount = c.number orelse 0,
-            else => {},
-        };
+        for (row.cells) |c| {
+            // First, for such a cell has a value like any other.
+            if (c.misfit) {
+                var name: [xlsx.cell_name_len]u8 = undefined;
+                try out.print("{s}: not what it says it is: {s}\n", .{ xlsx.cellName(&name, row.index, c.col), c.raw });
+                continue;
+            }
+            switch (c.col) {
+                0 => number = if (c.value == .text) c.value.text else "?",
+                1 => issued = if (c.value == .date) c.value.date else null,
+                2 => amount = c.number orelse 0,
+                else => {},
+            }
+        }
         const day = issued orelse {
             try out.print("row {d}: no date\n", .{row.index + 1});
             continue;

@@ -493,6 +493,9 @@ fn readAll(gpa: Allocator, src: anytype, file: []const u8) !void {
 }
 
 fn refused(e: anyerror, diag: *const xlsx.Diagnostics, comptime label: []const u8) !void {
+    // The place has a name, whatever the file says.
+    var name: [xlsx.cell_name_len]u8 = undefined;
+    _ = xlsx.cellName(&name, diag.row orelse 0, diag.column orelse 0);
     switch (e) {
         error.LimitExceeded => {
             try testing.expect(diag.limit != null);

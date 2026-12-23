@@ -188,9 +188,39 @@ pub fn dateTimeFromSerial(serial: f64, system: DateSystem, unit: TimeUnit) DateE
     return .{ .date = try dateFromSerial(day), .time = timeFromMicroseconds(us) };
 }
 
+/// The day of a stored number under a format that shows no time: whatever the
+/// time is, it stays on its day. Only the noise of a double is taken for the
+/// midnight it stands for: 1e-14 of the number, a unit in the last of the 15
+/// digits Excel keeps, some 40 microseconds in this century.
+pub fn dayOfSerial(serial: f64, system: DateSystem) DateError!Date {
+    const shift: u32 = if (system == .excel_1904) DateSystem.shift else 0;
+    const last: f64 = @floatFromInt(last_serial - shift);
+    if (!(serial >= 0 and serial < last + 1)) return error.DateOutOfRange;
+    const day = @min(@floor(serial * (1 + 1e-14)), last);
+    return dateFromSerial(@as(u32, @intFromFloat(day)) + shift);
+}
+
+/// The day after, null after 9999-12-31.
+fn nextDay(d: Date) ?Date {
+    if (d.day < datefmt.daysInMonth(d.year, d.month)) return .{ .year = d.year, .month = d.month, .day = d.day + 1 };
+    if (d.month < 12) return .{ .year = d.year, .month = d.month + 1, .day = 1 };
+    return if (d.year < 9999) .{ .year = d.year + 1, .month = 1, .day = 1 } else null;
+}
+
+pub const Iso = union(enum) {
+    date: Date,
+    time: Time,
+    both: struct {
+        /// The day it is in.
+        day: Date,
+        /// The same with the time rounded and carried into the day.
+        moment: DateTime,
+    },
+};
+
 /// A day, a time or both, as ISO 8601 writes them (`t="d"` cells): `2026-01-31`,
 /// `08:30:00.25`, `2026-01-31T08:30`, a `Z` at the end or not. Null for anything else.
-pub fn parseIso(s: []const u8, unit: TimeUnit) ?struct { ?Date, ?Time } {
+pub fn parseIso(s: []const u8, unit: TimeUnit) ?Iso {
     const has_day = s.len >= 5 and s[4] == '-';
     var date: ?Date = null;
     var rest = s;
@@ -203,7 +233,7 @@ pub fn parseIso(s: []const u8, unit: TimeUnit) ?struct { ?Date, ?Time } {
         };
         if (d.day < 1 or d.day > datefmt.daysInMonth(d.year, d.month)) return null;
         date = d;
-        if (s.len == 10) return .{ date, null };
+        if (s.len == 10) return .{ .date = d };
         if (s[10] != 'T' and s[10] != ' ') return null;
         rest = s[11..];
     }
@@ -227,7 +257,19 @@ pub fn parseIso(s: []const u8, unit: TimeUnit) ?struct { ?Date, ?Time } {
     const total = @as(u64, hour) * 3_600_000_000 + @as(u64, minute) * 60_000_000 + @as(u64, second) * 1_000_000 + us;
     if (total > day_us) return null;
     const step = unit.microseconds();
-    return .{ date, timeFromMicroseconds((total + step / 2) / step * step) };
+    const rounded = (total + step / 2) / step * step;
+    const day = date orelse return .{ .time = timeFromMicroseconds(rounded) };
+    if (rounded < day_us) return .{ .both = .{ .day = day, .moment = .{ .date = day, .time = timeFromMicroseconds(rounded) } } };
+    if (nextDay(day)) |after| return .{
+        .both = .{
+            // `24:00` is the first moment of the next day.
+            .day = if (hour == 24) after else day,
+            .moment = .{ .date = after, .time = .{ .hour = 0 } },
+        },
+    };
+    // The last moment there is; what follows it is no day.
+    if (hour == 24) return null;
+    return .{ .both = .{ .day = day, .moment = .{ .date = day, .time = timeFromMicroseconds(day_us - step) } } };
 }
 
 /// Up to four digits and nothing else.
@@ -560,20 +602,50 @@ test "a stored number as a day: both systems and the days that are none" {
     try expect(midnight, (try dateTimeFromSerial(46023, .excel_1900, .second)).time);
 }
 
+test "a day without its time: the last seconds of it do not make it the next" {
+    const expect = std.testing.expectEqual;
+    const eve: Date = .{ .year = 2025, .month = 12, .day = 23 };
+    const next: Date = .{ .year = 2025, .month = 12, .day = 24 };
+    // 23:59:59.6, and a tenth of a millisecond before midnight.
+    for ([_]f64{ 46_014, 46_014.5, 46_014 + 86_399.6 / 86_400.0, 46_014 + 86_399.9999 / 86_400.0 }) |n| {
+        try expect(eve, try dayOfSerial(n, .excel_1900));
+        try expect(eve, try dayOfSerial(n - 1462, .excel_1904));
+    }
+    // What is left of midnight after sums of doubles, or 15 digits of it.
+    const midnight: f64 = 46_015;
+    for ([_]f64{ midnight, std.math.nextAfter(f64, midnight, 0), midnight - 1e-10, midnight - 4e-10 }) |n| try expect(next, try dayOfSerial(n, .excel_1900));
+    try expect(eve, try dayOfSerial(midnight - 5e-10, .excel_1900));
+    for ([_]f64{ 0, 0.5, 60, 60.5 }) |n| try std.testing.expectError(error.InvalidDate, dayOfSerial(n, .excel_1900));
+    try expect(Date{ .year = 1900, .month = 1, .day = 1 }, try dayOfSerial(1, .excel_1900));
+    try expect(Date{ .year = 1904, .month = 1, .day = 1 }, try dayOfSerial(0, .excel_1904));
+    const last: Date = .{ .year = 9999, .month = 12, .day = 31 };
+    try expect(last, try dayOfSerial(std.math.nextAfter(f64, 2_958_466, 0), .excel_1900));
+    try expect(last, try dayOfSerial(std.math.nextAfter(f64, 2_957_004, 0), .excel_1904));
+    try std.testing.expectError(error.DateOutOfRange, dayOfSerial(2_957_004, .excel_1904));
+    for ([_]f64{ -1e-9, 2_958_466, std.math.nan(f64), std.math.inf(f64) }) |n| try std.testing.expectError(error.DateOutOfRange, dayOfSerial(n, .excel_1900));
+}
+
 test "days and times as ISO 8601 has them" {
     const expect = std.testing.expectEqual;
     const day: Date = .{ .year = 2026, .month = 1, .day = 31 };
-    try expect(day, parseIso("2026-01-31", .second).?[0].?);
-    try expect(@as(?Time, null), parseIso("2026-01-31", .second).?[1]);
-    for ([_][]const u8{ "2026-01-31T08:30:00", "2026-01-31 08:30", "2026-01-31T08:30:00.0004Z" }) |s| {
-        const got = parseIso(s, .millisecond).?;
-        try expect(day, got[0].?);
-        try expect(Time{ .hour = 8, .minute = 30 }, got[1].?);
-    }
-    try expect(Time{ .hour = 8, .minute = 30, .second = 1, .microsecond = 250_000 }, parseIso("08:30:01.25", .microsecond).?[1].?);
-    try expect(Time{ .hour = 24 }, parseIso("23:59:59.9999999", .microsecond).?[1].?);
-    try expect(Time{ .hour = 24 }, parseIso("24:00:00", .second).?[1].?);
-    try expect(Time{ .hour = 1, .minute = 0, .second = 1 }, parseIso("01:00:00.5", .second).?[1].?);
+    try expect(Iso{ .date = day }, parseIso("2026-01-31", .second).?);
+    for ([_][]const u8{ "2026-01-31T08:30:00", "2026-01-31 08:30", "2026-01-31T08:30:00.0004Z" }) |s|
+        try expect(Iso{ .both = .{ .day = day, .moment = .{ .date = day, .time = .{ .hour = 8, .minute = 30 } } } }, parseIso(s, .millisecond).?);
+    try expect(Iso{ .time = .{ .hour = 8, .minute = 30, .second = 1, .microsecond = 250_000 } }, parseIso("08:30:01.25", .microsecond).?);
+    try expect(Iso{ .time = .{ .hour = 24 } }, parseIso("23:59:59.9999999", .microsecond).?);
+    try expect(Iso{ .time = .{ .hour = 24 } }, parseIso("24:00:00", .second).?);
+    try expect(Iso{ .time = .{ .hour = 1, .minute = 0, .second = 1 } }, parseIso("01:00:00.5", .second).?);
+    // Rounded up to midnight the moment is on the next day; a day alone is not.
+    const cases = [_]struct { []const u8, Date, Date }{
+        .{ "2026-01-31T23:59:59.9999999", day, .{ .year = 2026, .month = 2, .day = 1 } },
+        .{ "2026-12-31T23:59:59.6", .{ .year = 2026, .month = 12, .day = 31 }, .{ .year = 2027, .month = 1, .day = 1 } },
+        .{ "2026-01-30T24:00", day, day },
+        .{ "2024-02-28T24:00:00", .{ .year = 2024, .month = 2, .day = 29 }, .{ .year = 2024, .month = 2, .day = 29 } },
+    };
+    for (cases) |c| try expect(Iso{ .both = .{ .day = c[1], .moment = .{ .date = c[2], .time = .{ .hour = 0 } } } }, parseIso(c[0], .second).?);
+    const last: Date = .{ .year = 9999, .month = 12, .day = 31 };
+    try expect(Iso{ .both = .{ .day = last, .moment = .{ .date = last, .time = .{ .hour = 23, .minute = 59, .second = 59 } } } }, parseIso("9999-12-31T23:59:59.9999999", .second).?);
+    try expect(@as(?Iso, null), parseIso("9999-12-31T24:00:00", .second));
     for ([_][]const u8{
         "",             "2026",         "2026-1-31",  "2026-02-30",  "2026-13-01", "2026-01-31T",    "2026-01-31X08:30",
         "20x6-01-31",   "2026-01-3",    "8:30",       "08:30:",      "08:30:0",    "08:30:00.",      "08:30:00.x",

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-23 · mutation 2026-12-23 (402/410, 8 eq) · src e7e11cdd539d622f
 
-**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, `xlsx-row` 100,000, `xlsx-round` 40,000 with 80,000 sheets written and read back equal, `xlsx-parts` 200,000 with 80,000 of made-up XML read to the end, `xlsx-zip` 200,000 with 50,000 changed files read to the end; what each does: Verification) · ct n/a — no secrets
+**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, `xlsx-row` 100,000, `xlsx-round` 40,000 with 80,000 sheets written and read back equal, `xlsx-parts` 200,000 with 80,000 of made-up XML read to the end, `xlsx-zip` 200,000 with 50,000 changed files read to the end; what each does: Verification) · ct n/a — no secrets · panic 2026-12-23 (every pub entry point and every cast, index and `unreachable` a file reaches, read by the author and by an independent reviewer; found and fixed: an error's row past what `cellName` takes; see *No-panic sweep*)
 
 **Performance:** ref 0.93–1.07× calamine 0.40.0 (its cell-by-cell reader; `zig build bench-xlsx`: 50 000 × 20 numbers 0.93–0.98×, 20 000 × 20 mixed cells 0.99–1.03×, 50 000 × 10 shared strings 1.04–1.07×; three runs of three rounds on pinned cores, our side's largest spread 8.9 %; against `worksheet_range` 0.85–1.00×; ReleaseFast) · fastest ? · writer not compared (measured 2026-12-23)
 
@@ -72,24 +72,35 @@ allocations at peak, a file of 7.8 MiB; read back in 1.0 s with 251 KiB at peak.
 `Reader.init` reads the relationships and the workbook part; the shared strings and the styles are read by the first
 `openSheet`; a sheet is inflated and parsed as its rows are asked for (`zipstream.EntryReader` under `xml.Reader`).
 Nothing in a file sizes anything before it is checked, nothing recurses, and every step is linear in the bytes read,
-but for sorting a row whose cells are out of order.
+but for sorting: a row whose cells are out of order, the relationships by their ids and the number formats by their
+numbers. These two are no hash maps on purpose: std's hash of a text has a seed everyone knows, and a file of 790 KB with
+200 000 ids that collide took 87 s to open (measured 2026-12-23; now 0.2 s, like any other ids).
 
 - **Finding parts.** By relationships from the package's root, never by fixed names; targets relative, absolute or with
-  `\`; names without case when no name matches exactly. Elements are told by the namespace of their part's root, so
-  Strict, Transitional and prefixed files read alike. Elements of other namespaces are passed
-  over with all they hold.
-- **Rows and cells.** `r` is optional on both. Rows come as they stand, cells sorted by column, the later of two in one
-  place. Cells that are not there are not made up.
+  `\`; names without case. Of several relationships of one kind the first counts, of several of one id the last.
+  Elements are told by the namespace of their part's root, so Strict, Transitional and prefixed files read alike.
+  Elements of other namespaces are passed over with all they hold.
+- **Rows and cells.** `r` is optional on both. Rows come as they stand, also one that is there twice; cells sorted by
+  column, the later of two in one place. Cells that are not there are not made up. A style number the file does not have
+  is style 0, unmarked.
+- **What programs read differently is refused.** A part that is twice in the archive when it is opened (duplicates of
+  others are harmless), a cell whose reference names another row than its row or the cells before it, a second
+  `<sheetData>`. None of the 107 books below does any of it.
 - **Values.** `t=` decides: `s`, `inlineStr`, `str` are text; `b`; `e`; `d` (ISO 8601); a number otherwise. An empty
   `<v>` is no value. What does not fit its type is `.text` with `misfit`.
 - **Days.** The format code is classified (quoted text, escapes, `[…]` and the sections taken into account; `m` is a
   minute beside `h` or `s`); built-in formats by number, those of East Asian locales included; a code the file gives for
   a built-in number wins. Kinds: a date, a time, both, an elapsed time (`[h]`). The fraction is rounded to `time_unit`
-  and carried into the day.
+  and carried into the day; under a format of a date alone the day is that of the number as it is, but for 1e-14 of the
+  number (some 40 µs in this century), a unit in the last of the 15 digits Excel keeps, which is noise. LibreOffice 26.2
+  shows the same days: 46014.99999999 (0.9 ms before midnight) is the 23rd, 46014.9999999999 the 24th. The built-in
+  numbers 71 to 81 (Thai) are not known and read as plain numbers, as calamine does. In ISO 8601 (`t="d"`) the years
+  0000 to 1899 are read too, which `Writer` refuses.
 - **Text.** Runs joined, reading aids (`<rPh>`) left out, `_xHHHH_` undone in shared, inline and `str` text; two halves
   of a surrogate pair are one character, a lone one is U+FFFD. The ends of a `<t>` are trimmed without
   `xml:space="preserve"`, as calamine does since 0.36.0.
 - **End.** The part's length and checksum, the end of its XML, and for links its relationships, before `next` is null.
+- **Not checked:** whether entries of the archive overlap (`zipstream` has `verify` for it): each part is bounded alone.
 
 ### What differs from calamine
 
@@ -99,7 +110,13 @@ double but for this.
 - Rows are given one at a time; `worksheet_range` builds a dense table and refuses a sparse one of over 100 million cells.
 - A day has the type its format shows, `Date`, `Time` or `DateTime`; calamine gives the number and says "date" or
   "duration". Days that are none are `misfit`, where calamine's conversion gives 1900-02-29, 1899-12-31 or 9999-12-31.
-- A boolean that is neither is marked in its cell; calamine refuses the sheet.
+- A boolean that is neither, a text in a cell of numbers and a `t=` that is unknown are marked in their cell; calamine
+  refuses the sheet. An `inlineStr` with only a `<v>` is its text, marked; calamine has no value there.
+- An index of a shared string that is no number is an error; calamine takes string 0.
+- A cell that names another row than its row is an error; calamine, openpyxl and LibreOffice go by the cell.
+- A second `<sheetData>` is an error; calamine stops reading cells at the end of the first.
+- A part that is there twice is an error when it is opened. calamine refuses an archive with any name twice, LibreOffice
+  did not open one with two sheets of one name, openpyxl takes the last.
 - Error values are the file's text; calamine has a list (`#GETTING_DATA` is its `#DATA!`).
 - A shared formula is not shifted to each of its cells, and an array's is in its first cell only, with the range.
 - A zip entry whose local header has another name than the directory is read; calamine's zip crate refuses it.
@@ -114,9 +131,16 @@ never moved. Not options: 256 levels of elements, 2 MiB of one tag (`Limit.xml`)
 
 How far an honest sheet shrinks, measured 2026-12-23: a million rows of ten equal numbers 15 times (this writer and
 XlsxWriter), 22 times by LibreOffice; the same with one number that differs 14 and 20 times; a string table of one
-text of 1 KiB with a number at its end 139 times. So `max_held_ratio` is 250, and a sheet has no ratio of its own
-(`max_ratio` is past what Deflate can do): 8 MB of Deflate can be made to hold 8 GiB of sheet, which costs the reader
-time but no memory. A server that takes uploads lowers `max_part_bytes`.
+text of 1 KiB with a number at its end 139 times. So both ratios are 250. Without that, 9 MB of Deflate can hold 8 GiB of
+sheet, which costs the reader time but no memory. How much time depends on what the sheet is made of: 8 s for the 8 GiB
+in comments of 60 KB, but 7 s for each GiB of empty comments and 19 s for each GiB of rows of three cells that all say
+they are row 1. So `max_part_bytes` is 2 GiB (some 40 s at worst, for a file of 8 MB or more), and 512 MiB in
+`ReadOptions.upload` (some 10 s).
+
+No option bounds the archive's directory: what it says of folders, comments and extra fields is read whole, so it can
+take as much memory as the file has bytes (measured: 148 MiB for one of 115 MiB with 2 000 comments of 60 KB). A
+relationship is charged 64 bytes and its texts, which is about what it takes: 220 000 of them, all that `max_workbook_bytes`
+allows, had a peak of 15 MiB.
 
 ## Anchoring
 
@@ -140,7 +164,9 @@ autofilter and its name, element order, outline, formulas, links, limits, refuse
 failures, peak memory for 1 000 against 100 000 rows, reproducible bytes), and unit tests of escaping, dates, numbers,
 format codes and names. Of the reader: packages made in the tests, good and malformed, each limit with one less than
 enough, a source that fails at every read, an allocation that fails at every place, peak memory for 1 000 against
-200 000 rows, and the books above.
+200 000 rows, the number of comparisons for keys that collide, and the books above. The two comparisons with calamine
+have a list of the cells that may be marked as misfits; they were seen to fail with a reader that turns every day into
+one, that moves the days of ISO 8601, and that loses the formulas.
 
 Fuzz harnesses (`XLSX_FUZZ`): any text written and decoded back (`xlsx-text`), any cells taken or refused and every
 part read by the `xml` module (`xlsx-row`); a book of any cells, styles, links and sheets written, read and compared
@@ -159,16 +185,21 @@ where `xml` has already refused a document without a root.
 ## No-panic sweep 2026-12-23
 
 Every public entry point and every `@intCast`, `@intFromFloat`, `unreachable`, index and sum a caller or a file
-reaches, read by the author of the reader; an independent reading is owed, so the card does not record it.
+reaches, read by the author of the reader and, the same day, by a reviewer who had not written it.
 
 - **From a file, fixed.** Relationships and shared strings that hold nothing cost nothing of a limit and could grow
   memory with the part alone: each now costs 64 and 8 bytes of it. A resolved part name was charged without its folder.
   A number format's code was classified for every cell format that has it, 65 536 times 1 MiB at worst: once now.
+- **From a file, found by the reviewer, fixed.** `Diagnostics.row` could be a row past the sheet's last, and naming the
+  place of an error with `cellName` panicked then; so did a row or a column let through by `max_rows` and `max_columns`
+  set above those of the format. Both options are clamped, and the place of an error has a name or is null.
 - **From the caller, fixed.** `cellName` and `columnName` had no defined result outside the sheet in the optimized
   modes; they panic with a message in all of them, and say so.
 - **Kept.** The `unreachable` of the writer (names, numbers, dates and times it checked before its first byte), of
   `text` (UTF-8 checked at the entry, by the `xml` module when reading) and of the reader (the text types, handled
-  before). Floats become integers only after a check of their range.
+  before). Floats become integers only after a check of their range. The reviewer went through the same sites one by
+  one (slices of the string table and of a row's texts, indexes of styles, columns and rows plus one, the powers of ten,
+  offsets of the compound file, digits of dates) and found the check that each rests on.
 
 ## What is deliberately not done
 

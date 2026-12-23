@@ -7,6 +7,7 @@
 //! memory but the row at hand.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zipstream = @import("zipstream");
 const xml = @import("xml");
@@ -43,6 +44,8 @@ pub const SheetInfo = struct {
     kind: SheetKind,
     /// The part's name in the archive; "" when the workbook does not say it.
     part: []const u8,
+    /// The part is not in the archive: `openSheet` gives `MissingPart`.
+    missing: bool,
 };
 
 /// A formula, without the leading `=`, as the file has it.
@@ -290,14 +293,62 @@ const Relationship = struct {
     external: bool,
 };
 
-const Relationships = std.StringHashMapUnmanaged(Relationship);
+/// Values under keys that the file chose. Not a hash map: whoever chooses the
+/// keys can make all of them collide there, and each look-up a search through
+/// all. Here the worst case is n log n.
+fn Table(comptime Key: type, comptime V: type) type {
+    return struct {
+        entries: std.ArrayList(Entry) = .empty,
+
+        const Self = @This();
+        const Entry = struct { key: Key, value: V };
+
+        fn order(a: Key, b: Key) std.math.Order {
+            if (builtin.is_test) comparisons += 1;
+            return if (Key == []const u8) std.mem.order(u8, a, b) else std.math.order(a, b);
+        }
+
+        /// To be called once, between the last entry and the first `get`.
+        fn sort(t: *Self) void {
+            std.mem.sort(Entry, t.entries.items, {}, struct {
+                fn less(_: void, a: Entry, b: Entry) bool {
+                    return order(a.key, b.key) == .lt;
+                }
+            }.less);
+        }
+
+        /// Of several with this key the one added last.
+        fn get(t: *const Self, key: Key) ?*const V {
+            const items = t.entries.items;
+            const after = std.sort.upperBound(Entry, items, key, struct {
+                fn compare(k: Key, e: Entry) std.math.Order {
+                    return order(k, e.key);
+                }
+            }.compare);
+            return if (after != 0 and order(items[after - 1].key, key) == .eq) &items[after - 1].value else null;
+        }
+    };
+}
+
+/// How often the tables compared two keys, for the tests.
+threadlocal var comparisons: usize = 0;
+
+const Relationships = Table([]const u8, Relationship);
+
+/// The first part of this kind inside the package, before `sort`.
+fn firstOfKind(rels: *const Relationships, kind: []const u8) ?[]const u8 {
+    for (rels.entries.items) |*e| if (!e.value.external and std.mem.eql(u8, e.value.kind, kind)) return e.value.target;
+    return null;
+}
 
 /// What an entry of it costs besides its texts, about.
 const relationship_cost = 64;
 
-/// The relationships an open part lists, their texts in `keep`.
-fn readRelationships(p: *Part, keep: *Keep) Error!Relationships {
-    var list: Relationships = .empty;
+/// The relationships an open part lists in their order, the texts in `keep`;
+/// `entries` is the caller's to free.
+fn readRelationships(gpa: Allocator, p: *Part, keep: *Keep) Error!Relationships {
+    var list: Relationships = .{};
+    errdefer list.entries.deinit(gpa);
     _ = try p.root();
     while (try p.child()) |e| : (try p.skip()) {
         if (!p.is(e.name, "Relationship")) continue;
@@ -306,12 +357,11 @@ fn readRelationships(p: *Part, keep: *Keep) Error!Relationships {
         const kind = e.attr("", "Type") orelse continue;
         const mode = e.attr("", "TargetMode") orelse "";
         try keep.take(p, relationship_cost);
-        const own_id = try keep.dupe(p, id);
-        try list.put(keep.arena.allocator(), own_id, .{
+        try list.entries.append(gpa, .{ .key = try keep.dupe(p, id), .value = .{
             .kind = try keep.dupe(p, kind[if (std.mem.findScalarLast(u8, kind, '/')) |i| i + 1 else 0..]),
             .target = try keep.dupe(p, target),
             .external = std.ascii.eqlIgnoreCase(mode, "External"),
-        });
+        } });
     }
     try p.finish();
     return list;
@@ -335,6 +385,8 @@ const Format = struct { style: styles.Style, shows: Shows };
 /// several threads. All other calls, `openSheet` and `SheetReader.close`
 /// included, are for one thread at a time; `sheets`, `style` and `formatCode`
 /// may be used from any thread while no other call runs.
+///
+/// While a sheet is open the reader must stay where it is: the sheet points to it.
 pub const Reader = struct {
     gpa: Allocator,
     options: Options,
@@ -342,6 +394,9 @@ pub const Reader = struct {
     keep: Keep,
     /// In the order of the tabs.
     sheets: []const SheetInfo = &.{},
+    /// The sheet in front when the workbook was saved, an index into `sheets`;
+    /// 0 when the file does not say, or names one it does not have.
+    active_sheet: usize = 0,
     date_system: cell.DateSystem = .excel_1900,
 
     strings_part: []const u8 = "",
@@ -354,7 +409,9 @@ pub const Reader = struct {
 
     /// Finds the workbook and lists its sheets; the shared strings and the
     /// styles are read by the first `openSheet`. `source` (`FileSource`,
-    /// `MemorySource` or your own) must outlive the reader.
+    /// `MemorySource` or your own) and `options.diagnostics` must outlive the
+    /// reader. A cancelation (`error.Canceled`) that meets a read of the source
+    /// arrives here, in `openSheet` and in `SheetReader.next` as `ReadFailed`.
     pub fn init(gpa: Allocator, source: zipstream.Source, options: Options) Error!Reader {
         var unused: Diagnostics = .{};
         const diag = options.diagnostics orelse &unused;
@@ -372,6 +429,9 @@ pub const Reader = struct {
             .keep = .init(gpa, options.max_workbook_bytes, .max_workbook_bytes),
             .style_keep = .init(gpa, options.max_workbook_bytes, .max_workbook_bytes),
         };
+        // So `cellName` has a name for every cell and every place of an error.
+        r.options.max_rows = @min(options.max_rows, cell.max_rows);
+        r.options.max_columns = @min(options.max_columns, cell.max_columns);
         // 0 is no limit there.
         const max_parts = @max(options.max_parts, 1);
         r.archive.initSource(gpa, source, .{ .max_entries = max_parts }) catch |e| return switch (e) {
@@ -431,39 +491,42 @@ pub const Reader = struct {
         const book_part = part: {
             r.open(p, "_rels/.rels", diag) catch |e| return if (e == error.MissingPart) error.NotAWorkbook else e;
             defer p.close();
-            var list = try readRelationships(p, &r.keep);
-            var it = list.valueIterator();
-            while (it.next()) |rel| {
-                if (std.mem.eql(u8, rel.kind, "officeDocument") and !rel.external)
-                    break :part try r.keep.resolve(p, "", rel.target);
-            }
-            return error.NotAWorkbook;
+            var list = try readRelationships(r.gpa, p, &r.keep);
+            defer list.entries.deinit(r.gpa);
+            const target = firstOfKind(&list, "officeDocument") orelse return error.NotAWorkbook;
+            break :part try r.keep.resolve(p, "", target);
         };
         if (std.ascii.endsWithIgnoreCase(book_part, ".bin")) return error.XlsbFile;
         const folder = parts.folderOf(book_part);
 
-        var rels: Relationships = .empty;
+        var rels: Relationships = .{};
+        defer rels.entries.deinit(r.gpa);
         if (r.open(p, try relationshipsPart(arena, book_part), diag)) {
             defer p.close();
-            rels = try readRelationships(p, &r.keep);
+            rels = try readRelationships(r.gpa, p, &r.keep);
+            if (firstOfKind(&rels, "sharedStrings")) |target| r.strings_part = try r.keep.resolve(p, folder, target);
+            if (firstOfKind(&rels, "styles")) |target| r.styles_part = try r.keep.resolve(p, folder, target);
+            rels.sort();
         } else |e| if (e != error.MissingPart) return e;
-        var it = rels.valueIterator();
-        while (it.next()) |rel| {
-            if (rel.external) continue;
-            if (std.mem.eql(u8, rel.kind, "sharedStrings")) r.strings_part = try r.keep.resolve(p, folder, rel.target);
-            if (std.mem.eql(u8, rel.kind, "styles")) r.styles_part = try r.keep.resolve(p, folder, rel.target);
-        }
 
         try r.open(p, book_part, diag);
         defer p.close();
         var sheets: std.ArrayList(SheetInfo) = .empty;
+        var active: ?usize = null;
         if (!p.is((try p.root()).name, "workbook")) return error.NotAWorkbook;
         while (try p.child()) |e| {
             if (p.is(e.name, "sheets")) {
                 while (try p.child()) |s| : (try p.skip()) {
                     if (!p.is(s.name, "sheet")) continue;
                     if (sheets.items.len >= r.options.max_sheets) return p.over(.max_sheets);
-                    try sheets.append(arena, try r.sheetInfo(p, s, rels, folder));
+                    try sheets.append(arena, try r.sheetInfo(p, s, &rels, folder));
+                }
+                continue;
+            }
+            if (p.is(e.name, "bookViews")) {
+                // One for each window; the first is the one that counts.
+                while (try p.child()) |v| : (try p.skip()) {
+                    if (active == null and p.is(v.name, "workbookView")) active = parts.parseUnsigned(usize, v.attr("", "activeTab") orelse "0") orelse 0;
                 }
                 continue;
             }
@@ -474,11 +537,42 @@ pub const Reader = struct {
             try p.skip();
         }
         try p.finish();
+        try r.findMissing(sheets.items);
         r.sheets = sheets.items;
+        if (active) |i| if (i < r.sheets.len) {
+            r.active_sheet = i;
+        };
     }
 
-    fn sheetInfo(r: *Reader, p: *Part, e: xml.reader.ElementStart, rels: Relationships, folder: []const u8) Error!SheetInfo {
-        var info: SheetInfo = .{ .name = "", .visibility = .visible, .kind = .other, .part = "" };
+    /// Clears `missing` where the archive has the part. The sheets are sorted
+    /// for it: a search of the archive for each would be 10 000 times 65 536.
+    fn findMissing(r: *Reader, sheets: []SheetInfo) Allocator.Error!void {
+        const by_part = try r.gpa.alloc(*SheetInfo, sheets.len);
+        defer r.gpa.free(by_part);
+        for (by_part, sheets) |*b, *s| b.* = s;
+        std.mem.sort(*SheetInfo, by_part, {}, struct {
+            fn less(_: void, a: *SheetInfo, b: *SheetInfo) bool {
+                return std.ascii.orderIgnoreCase(a.part, b.part) == .lt;
+            }
+        }.less);
+        for (r.archive.entries.items) |*e| {
+            const name = parts.storedName(e);
+            if (name.len == 0) continue;
+            const from = std.sort.lowerBound(*SheetInfo, by_part, name, struct {
+                fn compare(n: []const u8, s: *SheetInfo) std.math.Order {
+                    return std.ascii.orderIgnoreCase(n, s.part);
+                }
+            }.compare);
+            for (by_part[from..]) |s| {
+                // All of one part are cleared together, once.
+                if (!s.missing or !std.ascii.eqlIgnoreCase(s.part, name)) break;
+                s.missing = false;
+            }
+        }
+    }
+
+    fn sheetInfo(r: *Reader, p: *Part, e: xml.reader.ElementStart, rels: *const Relationships, folder: []const u8) Error!SheetInfo {
+        var info: SheetInfo = .{ .name = "", .visibility = .visible, .kind = .other, .part = "", .missing = true };
         for (e.attributes) |a| {
             if (a.uri.len != 0) {
                 // `r:id`: the namespace has a Strict and a Transitional name.
@@ -557,7 +651,7 @@ pub const Reader = struct {
         const Font = struct { bold: bool = false, strike: bool = false };
         // What a code shows is found once: many formats may use one long code.
         const Code = struct { text: []const u8, shows: Shows };
-        var codes: std.AutoHashMapUnmanaged(u32, Code) = .empty;
+        var codes: Table(u32, Code) = .{};
         var fonts: std.ArrayList(Font) = .empty;
         var xfs: std.ArrayList(Xf) = .empty;
         _ = try p.root();
@@ -567,8 +661,8 @@ pub const Reader = struct {
                     if (!p.is(e.name, "numFmt")) continue;
                     const id = parts.parseUnsigned(u32, e.attr("", "numFmtId") orelse continue) orelse continue;
                     const code = e.attr("", "formatCode") orelse continue;
-                    if (codes.count() >= max) return p.over(.max_styles);
-                    try codes.put(arena, id, .{ .text = try r.style_keep.dupe(p, code), .shows = numfmt.classify(code) });
+                    if (codes.entries.items.len >= max) return p.over(.max_styles);
+                    try codes.entries.append(arena, .{ .key = id, .value = .{ .text = try r.style_keep.dupe(p, code), .shows = numfmt.classify(code) } });
                 }
             } else if (p.is(group.name, "fonts")) {
                 while (try p.child()) |e| {
@@ -608,6 +702,7 @@ pub const Reader = struct {
         }
         try p.finish();
 
+        codes.sort();
         const formats = try arena.alloc(Format, xfs.items.len);
         for (formats, xfs.items) |*f, xf| {
             const font: Font = if (xf.font < fonts.items.len) fonts.items[xf.font] else .{};
@@ -635,7 +730,8 @@ pub const Reader = struct {
     }
 
     /// Open a sheet of `sheets` for reading from its first row; `SheetReader.close`
-    /// ends it. Several may be open, also the same one more than once.
+    /// ends it. Several may be open, also the same one more than once. The first
+    /// call reads the shared strings and the styles of the whole workbook.
     pub fn openSheet(r: *Reader, index: usize) Error!*SheetReader {
         var unused: Diagnostics = .{};
         const diag = r.options.diagnostics orelse &unused;
@@ -729,7 +825,8 @@ pub const SheetReader = struct {
     /// The next row the file has, valid until the next call. Null after the
     /// last one: the sheet was then read to its end and its checksum was right.
     /// Until then a damaged or cut file may still turn out to be one. An error
-    /// is final and comes again.
+    /// is final and comes again; one read from the source that was canceled
+    /// (`error.Canceled`) arrives as `ReadFailed`.
     pub fn next(s: *SheetReader) Error!?Row {
         return s.advance(false);
     }
@@ -763,7 +860,11 @@ pub const SheetReader = struct {
             try p.skip();
         }
         s.diagnostics.row = null;
-        while (try p.child()) |e| try s.readOther(e);
+        while (try p.child()) |e| {
+            // More rows, which programs that take the last ones would see.
+            if (p.is(e.name, "sheetData")) return p.malformed();
+            try s.readOther(e);
+        }
         try s.end();
         return null;
     }
@@ -783,7 +884,7 @@ pub const SheetReader = struct {
         const o = &s.book.options;
         s.text.reset();
         s.cells.clearRetainingCapacity();
-        s.diagnostics.row = s.next_row;
+        s.at(if (s.next_row < o.max_rows) s.next_row else null, null);
         var index: ?u32 = null;
         var row: Row = .{ .index = undefined, .cells = undefined, .hidden = false, .outline = 0 };
         for (e.attributes) |a| {
@@ -792,7 +893,9 @@ pub const SheetReader = struct {
                 const n = parts.parseUnsigned(u32, a.value) orelse return p.malformed();
                 if (n == 0) return p.malformed();
                 index = n - 1;
-                s.diagnostics.row = index;
+                s.at(null, null);
+                if (n > o.max_rows) return p.over(.max_rows);
+                s.at(index, null);
             } else if (std.mem.eql(u8, a.local, "hidden")) {
                 row.hidden = parts.parseBool(a.value) orelse false;
             } else if (std.mem.eql(u8, a.local, "outlineLevel")) {
@@ -811,12 +914,19 @@ pub const SheetReader = struct {
             if (col < next_col) sorted = false;
             next_col = col + 1;
         }
+        s.diagnostics.column = null;
         row.index = index orelse s.next_row;
         if (row.index >= o.max_rows) return p.over(.max_rows);
         s.next_row = row.index + 1;
         if (!sorted) s.sortCells();
         row.cells = s.cells.items;
         return row;
+    }
+
+    /// Where an error found from now on is.
+    fn at(s: *SheetReader, row: ?u32, column: ?u32) void {
+        s.diagnostics.row = row;
+        s.diagnostics.column = column;
     }
 
     /// By column; of two cells in one place the later one stays.
@@ -849,11 +959,13 @@ pub const SheetReader = struct {
     };
 
     /// Appends the cell and gives its column. `row` is the row's number, which
-    /// a cell may bring when the row did not.
+    /// a cell may bring when the row did not, but not contradict.
     fn readCell(s: *SheetReader, start_tag: xml.reader.ElementStart, row: *?u32, next_col: u32) Error!u32 {
         const p = &s.part;
         const max_columns = s.book.options.max_columns;
+        const max_rows = s.book.options.max_rows;
         var c: ReadCell = .{ .col = next_col };
+        s.diagnostics.column = if (next_col < max_columns) next_col else null;
         var kind: Kind = .n;
         var style: u32 = 0;
         for (start_tag.attributes) |a| {
@@ -863,7 +975,15 @@ pub const SheetReader = struct {
                     if (a.value.len == 0) continue;
                     const ref = cell.parseRef(a.value) orelse return p.malformed();
                     c.col = ref.col orelse return p.malformed();
-                    if (row.* == null) row.* = ref.row;
+                    s.diagnostics.column = if (c.col < max_columns) c.col else null;
+                    if (ref.row) |n| if (row.*) |known| {
+                        // Some programs go by the row, others by the cell.
+                        if (n != known) return p.malformed();
+                    } else {
+                        row.* = n;
+                        s.diagnostics.row = if (n < max_rows) n else null;
+                        if (n >= max_rows) return p.over(.max_rows);
+                    };
                 },
                 's' => style = parts.parseUnsigned(u32, a.value) orelse 0,
                 't' => kind = std.meta.stringToEnum(Kind, a.value) orelse .unknown,
@@ -895,7 +1015,7 @@ pub const SheetReader = struct {
         }
         if (inline_text) |t| {
             c.value = .{ .text = t };
-        } else if (kind != .inlineStr) if (raw) |v| try s.setValue(&c, kind, v);
+        } else if (raw) |v| try s.setValue(&c, kind, v);
         try s.cells.append(s.book.gpa, c);
         return c.col;
     }
@@ -923,7 +1043,7 @@ pub const SheetReader = struct {
         if (t.len == 0) return;
         c.raw = v;
         switch (kind) {
-            .str, .inlineStr => unreachable,
+            .str => unreachable,
             .s => {
                 const i = parts.parseUnsigned(usize, t) orelse return s.part.malformed();
                 c.value = .{ .text = s.book.strings.get(i) orelse return s.part.malformed() };
@@ -947,16 +1067,19 @@ pub const SheetReader = struct {
                 return;
             },
             .d => if (cell.parseIso(t, s.book.options.time_unit)) |iso| {
-                const day, const time = iso;
-                c.value = if (day == null or (time != null and (c.shows == .time or c.shows == .elapsed)))
-                    .{ .time = time.? }
-                else if (time == null or c.shows == .date)
-                    .{ .date = day.? }
-                else
-                    .{ .datetime = .{ .date = day.?, .time = time.? } };
+                c.value = switch (iso) {
+                    .date => |d| .{ .date = d },
+                    .time => |clock| .{ .time = clock },
+                    .both => |b| switch (c.shows) {
+                        .date => .{ .date = b.day },
+                        .time, .elapsed => .{ .time = b.moment.time },
+                        .number, .datetime => .{ .datetime = b.moment },
+                    },
+                };
                 return;
             },
-            .unknown => {},
+            // The text of an `inlineStr` is in an `<is>`, not in a `<v>`.
+            .inlineStr, .unknown => {},
         }
         c.value = .{ .text = v };
         c.misfit = true;
@@ -1011,12 +1134,14 @@ pub const SheetReader = struct {
         const any = for (s.links.items) |l| {
             if (l.url.len != 0) break true;
         } else false;
-        var rels: Relationships = .empty;
+        var rels: Relationships = .{};
+        defer rels.entries.deinit(gpa);
         if (any) {
             const name = try relationshipsPart(s.keep.arena.allocator(), s.info.part);
             if (p.open(gpa, &s.book.archive, name, &s.diagnostics, &s.book.options, true)) {
                 defer p.close();
-                rels = try readRelationships(p, &s.keep);
+                rels = try readRelationships(gpa, p, &s.keep);
+                rels.sort();
             } else |e| if (e != error.MissingPart) return e;
         }
         var n: usize = 0;
@@ -1041,7 +1166,7 @@ fn valueOf(n: f64, shows: Shows, system: cell.DateSystem, unit: cell.TimeUnit) ?
         .number => return .{ .float = n },
         .elapsed => return if (n <= 1) .{ .time = cell.timeFromSerial(n, unit) catch return null } else null,
         .time => return .{ .time = cell.timeFromSerial(n, unit) catch return null },
-        .date => return .{ .date = (cell.dateTimeFromSerial(n, system, unit) catch return null).date },
+        .date => return .{ .date = cell.dayOfSerial(n, system) catch return null },
         .datetime => {
             if (cell.dateTimeFromSerial(n, system, unit)) |d| return .{ .datetime = d } else |_| {}
             // Before the first day there is still a time.
@@ -1104,6 +1229,56 @@ test "numbers" {
         errdefer std.debug.print("{s}\n", .{s});
         try expect(@as(?f64, null), parseNumber(s));
     }
+}
+
+test "keys that collide in a hash map cost no more here" {
+    const gpa = std.testing.allocator;
+    const n = 1 << 12;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var names: Table([]const u8, usize) = .{};
+    var numbers: Table(u32, usize) = .{};
+    // Where a map of twice the size would put each: all in one 64th of it.
+    var i: usize = 0;
+    while (names.entries.items.len < n) : (i += 1) {
+        const id = try arena.print("rId{d}", .{i});
+        if (std.hash.Wyhash.hash(0, id) & (2 * n - 1) < 2 * n / 64) try names.entries.append(arena, .{ .key = id, .value = names.entries.items.len });
+    }
+    for (0..n) |k| try numbers.entries.append(arena, .{ .key = @intCast((k * 7) % n), .value = k });
+    comparisons = 0;
+    names.sort();
+    for (names.entries.items) |*e| try std.testing.expectEqual(&e.value, names.get(e.key).?);
+    try std.testing.expect(comparisons > n);
+    // 4096 has 12 bits: some 25 for each to sort, 14 to find. All against all is 8 million.
+    try std.testing.expect(comparisons < n * 64);
+    comparisons = 0;
+    numbers.sort();
+    for (0..n) |k| try std.testing.expectEqual(k, numbers.get(@intCast((k * 7) % n)).?.*);
+    try std.testing.expect(comparisons < n * 64);
+    try std.testing.expectEqual(@as(?*const usize, null), numbers.get(n));
+    try std.testing.expectEqual(@as(?*const usize, null), names.get("rId"));
+}
+
+test "of equal keys the last one counts" {
+    const gpa = std.testing.allocator;
+    var t: Table(u32, usize) = .{};
+    defer t.entries.deinit(gpa);
+    try std.testing.expectEqual(@as(?*const usize, null), t.get(0));
+    for ([_]u32{ 5, 1, 5, 3, 1, 5, 9 }, 0..) |k, v| try t.entries.append(gpa, .{ .key = k, .value = v });
+    t.sort();
+    for ([_]u32{ 1, 3, 5, 9 }, [_]usize{ 4, 3, 5, 6 }) |k, v| try std.testing.expectEqual(v, t.get(k).?.*);
+    for ([_]u32{ 0, 2, 4, 10 }) |k| try std.testing.expectEqual(@as(?*const usize, null), t.get(k));
+}
+
+test "a day stays a day, whatever the time is rounded to" {
+    const eve = 46_014 + 86_399.6 / 86_400.0;
+    const day: cell.Date = .{ .year = 2025, .month = 12, .day = 23 };
+    const next: cell.Date = .{ .year = 2025, .month = 12, .day = 24 };
+    for ([_]cell.TimeUnit{ .second, .millisecond, .microsecond }) |unit|
+        try std.testing.expectEqual(Value{ .date = day }, valueOf(eve, .date, .excel_1900, unit).?);
+    try std.testing.expectEqual(Value{ .datetime = .{ .date = next, .time = .{ .hour = 0 } } }, valueOf(eve, .datetime, .excel_1900, .second).?);
+    try std.testing.expectEqual(day, valueOf(eve, .datetime, .excel_1900, .millisecond).?.datetime.date);
 }
 
 test "what a number is under each format" {
