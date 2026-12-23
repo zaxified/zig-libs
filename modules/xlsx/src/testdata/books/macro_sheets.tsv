@@ -1,0 +1,11 @@
+sheet	0	Data	visible	worksheet
+cell	0	A1	s	Name
+cell	0	B1	s	Amount
+cell	0	A2	s	apples
+cell	0	B2	n	4008000000000000
+cell	0	A3	s	pears
+cell	0	B3	n	4014000000000000
+cell	0	B4	n	4020000000000000
+formula	0	B4	SUM(B2:B3)
+sheet	1	Macro1	visible	macro
+sheet	2	Intl1	visible	macro

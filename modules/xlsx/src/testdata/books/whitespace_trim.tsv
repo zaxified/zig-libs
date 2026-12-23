@@ -1,0 +1,16 @@
+sheet	0	inlineStr	visible	worksheet
+cell	0	A1	s	trimmed value
+cell	0	B1	s	value with tabs
+cell	0	C1	s	 \t\n
+cell	0	D1	s	clean text
+cell	0	A2	s	line1\nline2
+cell	0	B2	s	  line1\nline2  
+cell	0	A3	s	日期 时间
+sheet	1	SharedStrings	visible	worksheet
+cell	1	A1	s	trimmed value
+cell	1	B1	s	  preserved value  
+cell	1	C1	s	
+cell	1	D1	s	clean text
+cell	1	A2	s	line1\nline2
+cell	1	B2	s	  line1\nline2  
+cell	1	A3	s	日期 时间

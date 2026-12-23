@@ -79,6 +79,7 @@ pub const RowError = error{
     DateOutOfRange,
     BadFormula,
     BadUrl,
+    BadErrorValue,
     BadStyle,
 };
 
@@ -417,6 +418,7 @@ pub const Sheet = struct {
                 if (!std.unicode.utf8ValidateSlice(l.text)) return error.InvalidUtf8;
                 if (!text.isPlain(l.url)) return error.BadUrl;
             },
+            .err => |e| if (e.len < 2 or e[0] != '#' or e[e.len - 1] == ' ' or e.len > 255 or !text.isPlain(e)) return error.BadErrorValue,
         }
     }
 
@@ -496,13 +498,14 @@ pub const Sheet = struct {
             switch (v) {
                 .digits => |d| try w.writeAll(d),
                 .float => |f| try writeFloat(w, f),
+                .text => |t| try text.writeXml(w, t),
             }
             try w.writeAll("</v>");
         }
         try w.writeAll("</c>");
     }
 
-    const Stored = union(enum) { digits: []const u8, float: f64 };
+    const Stored = union(enum) { digits: []const u8, float: f64, text: []const u8 };
 
     fn writeCell(s: *Sheet, c: Cell, r: u32, col: u32) !void {
         var buf: [cell.cell_name_len]u8 = undefined;
@@ -535,6 +538,7 @@ pub const Sheet = struct {
                 try s.writeStored(c, ref, .none, "", .{ .float = v });
             },
             .boolean => |v| try s.writeStored(c, ref, .none, "b", .{ .digits = if (v) "1" else "0" }),
+            .err => |e| try s.writeStored(c, ref, .none, "e", .{ .text = e }),
             .date => |d| {
                 const n = cell.serialFromDate(d) catch unreachable;
                 try s.writeStored(c, ref, .date, "", .{ .float = @floatFromInt(n) });

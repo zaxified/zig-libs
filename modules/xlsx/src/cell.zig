@@ -58,6 +58,8 @@ pub const Value = union(enum) {
     /// `24:00` is midnight of the next day.
     datetime: DateTime,
     link: Link,
+    /// An error as the file names it: `#N/A`, `#DIV/0!`, `#REF!`.
+    err: []const u8,
 };
 
 pub const DateError = error{ InvalidDate, DateOutOfRange };
@@ -109,6 +111,175 @@ pub fn serialFromDateTime(d: DateTime) DateError!f64 {
     const sum = @as(f64, @floatFromInt(day)) + fraction;
     // A double far from zero has no room for the last microseconds of a day.
     return if (sum < midnight) sum else std.math.nextAfter(f64, midnight, 0);
+}
+
+/// Where the days of a workbook start.
+pub const DateSystem = enum {
+    /// Day 1 is 1900-01-01; day 60 is a 29 February 1900 that never was.
+    excel_1900,
+    /// Day 0 is 1904-01-01: workbooks from old Macs, and by choice.
+    excel_1904,
+
+    /// Days between a number of the 1904 system and that of the 1900 one.
+    pub const shift = 1462;
+};
+
+/// What a time read from a number is rounded to.
+pub const TimeUnit = enum {
+    second,
+    millisecond,
+    /// More than the double of a day of this century holds without an error
+    /// in the last place.
+    microsecond,
+
+    fn microseconds(u: TimeUnit) u64 {
+        return switch (u) {
+            .second => 1_000_000,
+            .millisecond => 1000,
+            .microsecond => 1,
+        };
+    }
+};
+
+const day_us = 86_400_000_000;
+
+/// A fraction of a day, 0 to 1, rounded; 1 is `24:00`.
+fn roundFraction(f: f64, unit: TimeUnit) u64 {
+    const step = unit.microseconds();
+    const n: f64 = @floatFromInt(day_us / step);
+    return @as(u64, @intFromFloat(@round(f * n))) * step;
+}
+
+fn timeFromMicroseconds(us: u64) Time {
+    const s = us / 1_000_000;
+    return .{
+        .hour = @intCast(s / 3600),
+        .minute = @intCast(s / 60 % 60),
+        .second = @intCast(s % 60),
+        .microsecond = @intCast(us % 1_000_000),
+    };
+}
+
+/// The time of day of a stored number: its fraction, rounded. A number from 0
+/// to 1 can give `24:00`; after that a time that rounds up to midnight is `00:00`.
+pub fn timeFromSerial(serial: f64, unit: TimeUnit) DateError!Time {
+    if (!(serial >= 0 and serial < last_serial + 1)) return error.DateOutOfRange;
+    if (serial <= 1) return timeFromMicroseconds(roundFraction(serial, unit));
+    return timeFromMicroseconds(roundFraction(serial - @floor(serial), unit) % day_us);
+}
+
+/// The day and the time of a stored number. The time is rounded and carried
+/// into the day, but for the last moment of 9999. Days 0 and 60 of the 1900
+/// system name no day (`error.InvalidDate`).
+pub fn dateTimeFromSerial(serial: f64, system: DateSystem, unit: TimeUnit) DateError!DateTime {
+    const shift: u32 = if (system == .excel_1904) DateSystem.shift else 0;
+    if (!(serial >= 0 and serial < last_serial + 1 - @as(f64, @floatFromInt(shift)))) return error.DateOutOfRange;
+    const whole = @floor(serial);
+    var day = @as(u32, @intFromFloat(whole)) + shift;
+    var us = roundFraction(serial - whole, unit);
+    if (us == day_us) {
+        if (day == last_serial) {
+            us -= unit.microseconds();
+        } else {
+            day += 1;
+            us = 0;
+        }
+    }
+    return .{ .date = try dateFromSerial(day), .time = timeFromMicroseconds(us) };
+}
+
+/// The day of a stored number under a format that shows no time: whatever the
+/// time is, it stays on its day. Only the noise of a double is taken for the
+/// midnight it stands for: 1e-14 of the number, a unit in the last of the 15
+/// digits Excel keeps, some 40 microseconds in this century.
+pub fn dayOfSerial(serial: f64, system: DateSystem) DateError!Date {
+    const shift: u32 = if (system == .excel_1904) DateSystem.shift else 0;
+    const last: f64 = @floatFromInt(last_serial - shift);
+    if (!(serial >= 0 and serial < last + 1)) return error.DateOutOfRange;
+    const day = @min(@floor(serial * (1 + 1e-14)), last);
+    return dateFromSerial(@as(u32, @intFromFloat(day)) + shift);
+}
+
+/// The day after, null after 9999-12-31.
+fn nextDay(d: Date) ?Date {
+    if (d.day < datefmt.daysInMonth(d.year, d.month)) return .{ .year = d.year, .month = d.month, .day = d.day + 1 };
+    if (d.month < 12) return .{ .year = d.year, .month = d.month + 1, .day = 1 };
+    return if (d.year < 9999) .{ .year = d.year + 1, .month = 1, .day = 1 } else null;
+}
+
+pub const Iso = union(enum) {
+    date: Date,
+    time: Time,
+    both: struct {
+        /// The day it is in.
+        day: Date,
+        /// The same with the time rounded and carried into the day.
+        moment: DateTime,
+    },
+};
+
+/// A day, a time or both, as ISO 8601 writes them (`t="d"` cells): `2026-01-31`,
+/// `08:30:00.25`, `2026-01-31T08:30`, a `Z` at the end or not. Null for anything else.
+pub fn parseIso(s: []const u8, unit: TimeUnit) ?Iso {
+    const has_day = s.len >= 5 and s[4] == '-';
+    var date: ?Date = null;
+    var rest = s;
+    if (has_day) {
+        if (s.len < 10 or s[7] != '-') return null;
+        const d: Date = .{
+            .year = smallInt(s[0..4]) orelse return null,
+            .month = @intCast(smallInt(s[5..7]) orelse return null),
+            .day = @intCast(smallInt(s[8..10]) orelse return null),
+        };
+        if (d.day < 1 or d.day > datefmt.daysInMonth(d.year, d.month)) return null;
+        date = d;
+        if (s.len == 10) return .{ .date = d };
+        if (s[10] != 'T' and s[10] != ' ') return null;
+        rest = s[11..];
+    }
+    if (std.mem.cutSuffix(u8, rest, "Z")) |r| rest = r;
+    if (rest.len < 5 or rest[2] != ':') return null;
+    const hour = smallInt(rest[0..2]) orelse return null;
+    const minute = smallInt(rest[3..5]) orelse return null;
+    var second: u16 = 0;
+    var us: u64 = 0;
+    if (rest.len > 5) {
+        if (rest.len < 8 or rest[5] != ':') return null;
+        second = smallInt(rest[6..8]) orelse return null;
+        if (rest.len > 8) {
+            if (rest[8] != '.' or rest.len == 9) return null;
+            for (rest[9..]) |c| if (!std.ascii.isDigit(c)) return null;
+            const f = std.fmt.parseFloat(f64, rest[8..]) catch return null;
+            us = @intFromFloat(@round(f * 1_000_000));
+        }
+    }
+    if (minute > 59 or second > 59) return null;
+    const total = @as(u64, hour) * 3_600_000_000 + @as(u64, minute) * 60_000_000 + @as(u64, second) * 1_000_000 + us;
+    if (total > day_us) return null;
+    const step = unit.microseconds();
+    const rounded = (total + step / 2) / step * step;
+    const day = date orelse return .{ .time = timeFromMicroseconds(rounded) };
+    if (rounded < day_us) return .{ .both = .{ .day = day, .moment = .{ .date = day, .time = timeFromMicroseconds(rounded) } } };
+    if (nextDay(day)) |after| return .{
+        .both = .{
+            // `24:00` is the first moment of the next day.
+            .day = if (hour == 24) after else day,
+            .moment = .{ .date = after, .time = .{ .hour = 0 } },
+        },
+    };
+    // The last moment there is; what follows it is no day.
+    if (hour == 24) return null;
+    return .{ .both = .{ .day = day, .moment = .{ .date = day, .time = timeFromMicroseconds(day_us - step) } } };
+}
+
+/// Up to four digits and nothing else.
+fn smallInt(s: []const u8) ?u16 {
+    var n: u16 = 0;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        n = n * 10 + (c - '0');
+    }
+    return n;
 }
 
 /// Whether a workbook can hold the finite `v` as a number: Excel's largest and
@@ -177,15 +348,17 @@ pub fn classifyNumber(s: []const u8) error{InvalidNumber}!Number {
 /// Bytes `cellName` needs at most ("XFD1048576").
 pub const cell_name_len = 10;
 
-/// "A1" for row 0, column 0. `row < max_rows`, `col < max_columns`.
+/// "A1" for row 0, column 0. Panics unless `row < max_rows` and `col < max_columns`.
 pub fn cellName(buf: *[cell_name_len]u8, row: u32, col: u32) []const u8 {
+    if (row >= max_rows) @panic("xlsx.cellName: no such row");
     var letters: [3]u8 = undefined;
     const col_name = columnName(&letters, col);
     return std.mem.print(buf, "{s}{d}", .{ col_name, row + 1 }) catch unreachable;
 }
 
-/// "A" for column 0, "XFD" for the last one.
+/// "A" for column 0, "XFD" for the last one. Panics unless `col < max_columns`.
 pub fn columnName(buf: *[3]u8, col: u32) []const u8 {
+    if (col >= max_columns) @panic("xlsx.columnName: no such column");
     var n = col + 1;
     var i: usize = buf.len;
     while (n != 0) {
@@ -195,6 +368,41 @@ pub fn columnName(buf: *[3]u8, col: u32) []const u8 {
         n /= 26;
     }
     return buf[i..];
+}
+
+/// Where a reference points, counted from 0. A part that is not there is null.
+pub const Ref = struct { row: ?u32, col: ?u32 };
+
+/// `B7`, `$B$7`, `B` or `7`, in either case. Null when it is none of them; a row
+/// or a column too large for its type is `maxInt - 1`, past every limit.
+pub fn parseRef(s: []const u8) ?Ref {
+    var i: usize = 0;
+    if (i < s.len and s[i] == '$') i += 1;
+    var col: u32 = 0;
+    while (i < s.len and std.ascii.isAlphabetic(s[i])) : (i += 1)
+        col = col *| 26 +| (std.ascii.toUpper(s[i]) - 'A' + 1);
+    if (col != 0 and i < s.len and s[i] == '$') i += 1;
+    var row: u32 = 0;
+    const row_from = i;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) row = row *| 10 +| (s[i] - '0');
+    if (i != s.len or (col == 0 and row == 0) or (i > row_from and row == 0)) return null;
+    if (s[i - 1] == '$') return null;
+    return .{ .row = if (row == 0) null else row - 1, .col = if (col == 0) null else col - 1 };
+}
+
+/// `A1:C5`, corners in any order, or one cell. Null unless both corners are
+/// cells of a sheet.
+pub fn parseRange(s: []const u8) ?Range {
+    const a, const b = std.mem.cutScalar(u8, s, ':') orelse .{ s, s };
+    const p = parseRef(a) orelse return null;
+    const q = parseRef(b) orelse return null;
+    const r: Range = .{
+        .first_row = @min(p.row orelse return null, q.row orelse return null),
+        .last_row = @max(p.row.?, q.row.?),
+        .first_col = @min(p.col orelse return null, q.col orelse return null),
+        .last_col = @max(p.col.?, q.col.?),
+    };
+    return if (r.last_row < max_rows and r.last_col < max_columns) r else null;
 }
 
 /// A rectangle of cells, both ends included, counted from 0.
@@ -261,13 +469,21 @@ test "serial numbers of dates" {
     for ([_]u32{ 1, 59, 61, 46023, 2958465 }) |n| try expect(n, try serialFromDate(try dateFromSerial(n)));
     try std.testing.expectError(error.InvalidDate, dateFromSerial(60));
     try std.testing.expectError(error.InvalidDate, dateFromSerial(0));
+    try std.testing.expectError(error.DateOutOfRange, dateFromSerial(2958466));
+    // Not a date in any year.
+    for ([_]Date{ .{ .year = 1899, .month = 13, .day = 1 }, .{ .year = 1899, .month = 0, .day = 1 }, .{ .year = 1899, .month = 1, .day = 0 } }) |d|
+        try std.testing.expectError(error.InvalidDate, serialFromDate(d));
 }
 
 test "fraction of a day" {
     try std.testing.expectEqual(@as(f64, 0.5), try fractionFromTime(.{ .hour = 12 }));
     try std.testing.expectEqual(@as(f64, 1.0), try fractionFromTime(.{ .hour = 24 }));
     try std.testing.expectError(error.InvalidDate, fractionFromTime(.{ .hour = 24, .second = 1 }));
-    try std.testing.expectError(error.InvalidDate, fractionFromTime(.{ .hour = 0, .minute = 60 }));
+    for ([_]Time{
+        .{ .hour = 0, .minute = 60 },             .{ .hour = 0, .second = 60 },
+        .{ .hour = 0, .microsecond = 1_000_000 }, .{ .hour = 24, .microsecond = 1 },
+        .{ .hour = 24, .minute = 1 },             .{ .hour = 25 },
+    }) |t| try std.testing.expectError(error.InvalidDate, fractionFromTime(t));
 }
 
 test "numbers that would lose digits become text" {
@@ -331,7 +547,141 @@ test "sheet names are checked and made" {
     const wide: [40][3]u8 = @splat("€".*);
     try std.testing.expectEqual(@as(usize, 93), sheetName(&buf, @ptrCast(&wide)).len);
     try std.testing.expectEqualStrings("a x0041 x0042_", sheetName(&buf, "a_x0041_x0042_"));
-    for ([_][]const u8{ "", "a:b", "'a", "a'", "History", "a\nb", "a_x0041_", "abcdefghijklmnopqrstuvwxyz123456" }) |bad|
+    for ([_][]const u8{ "", "a:b", "'a", "a'", "History", "a\nb", "a_x0041_", "abcdefghijklmnopqrstuvwxyz123456", "a\xff", "a\u{FFFF}" }) |bad|
         try std.testing.expect(!validSheetName(bad));
     try std.testing.expect(validSheetName("It's"));
+}
+
+test "a stored number as a time: rounded, never cut" {
+    const expect = std.testing.expectEqual;
+    // Cut instead of rounded, half of these seconds come out one too early.
+    for (0..86_400) |n| {
+        const serial = 46_014 + @as(f64, @floatFromInt(n)) / 86_400;
+        const got = (try dateTimeFromSerial(serial, .excel_1900, .second)).time;
+        try expect(n, @as(usize, got.hour) * 3600 + @as(usize, got.minute) * 60 + got.second);
+        try expect(got, (try dateTimeFromSerial(serial, .excel_1900, .microsecond)).time);
+        try expect(got, try timeFromSerial(serial, .millisecond));
+    }
+    // Rounded up to midnight, the day follows.
+    const eve = 46_014.999_999;
+    try expect(DateTime{ .date = .{ .year = 2025, .month = 12, .day = 24 }, .time = .{ .hour = 0 } }, try dateTimeFromSerial(eve, .excel_1900, .second));
+    try expect(Time{ .hour = 0 }, try timeFromSerial(eve, .second));
+    try expect(Time{ .hour = 23, .minute = 59, .second = 59, .microsecond = 914_000 }, try timeFromSerial(eve, .millisecond));
+    try expect(Time{ .hour = 24 }, try timeFromSerial(0.999_999, .second));
+    try expect(Time{ .hour = 24 }, try timeFromSerial(1, .millisecond));
+    try expect(Time{ .hour = 12 }, try timeFromSerial(1.5, .millisecond));
+}
+
+test "a stored number as a day: both systems and the days that are none" {
+    const expect = std.testing.expectEqual;
+    const midnight: Time = .{ .hour = 0 };
+    const at = struct {
+        fn at(serial: f64, system: DateSystem) DateError!Date {
+            return (try dateTimeFromSerial(serial, system, .millisecond)).date;
+        }
+    }.at;
+    try expect(Date{ .year = 1900, .month = 1, .day = 1 }, try at(1, .excel_1900));
+    try expect(Date{ .year = 1900, .month = 2, .day = 28 }, try at(59.5, .excel_1900));
+    try expect(Date{ .year = 1900, .month = 3, .day = 1 }, try at(61, .excel_1900));
+    try expect(Date{ .year = 1904, .month = 1, .day = 1 }, try at(0, .excel_1904));
+    try expect(Date{ .year = 1904, .month = 2, .day = 29 }, try at(59, .excel_1904));
+    try expect(Date{ .year = 2026, .month = 1, .day = 1 }, try at(46023 - 1462, .excel_1904));
+    try expect(Date{ .year = 9999, .month = 12, .day = 31 }, try at(2_958_465, .excel_1900));
+    try expect(Date{ .year = 9999, .month = 12, .day = 31 }, try at(2_957_003, .excel_1904));
+    for ([_]f64{ 0, 0.5, 60, 60.5 }) |n| try std.testing.expectError(error.InvalidDate, at(n, .excel_1900));
+    for ([_]f64{ -1, 2_958_466, 1e300, std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |n| {
+        try std.testing.expectError(error.DateOutOfRange, at(n, .excel_1900));
+        try std.testing.expectError(error.DateOutOfRange, timeFromSerial(n, .second));
+    }
+    try std.testing.expectError(error.DateOutOfRange, at(2_957_004, .excel_1904));
+    // Carried over day 59 there is no day 60 to land on.
+    try std.testing.expectError(error.InvalidDate, at(59.999_999_999_99, .excel_1900));
+    // The last moment there is does not become the year 10000.
+    const last = try dateTimeFromSerial(std.math.nextAfter(f64, 2_958_466, 0), .excel_1900, .second);
+    try expect(DateTime{ .date = .{ .year = 9999, .month = 12, .day = 31 }, .time = .{ .hour = 23, .minute = 59, .second = 59 } }, last);
+    try expect(midnight, (try dateTimeFromSerial(46023, .excel_1900, .second)).time);
+}
+
+test "a day without its time: the last seconds of it do not make it the next" {
+    const expect = std.testing.expectEqual;
+    const eve: Date = .{ .year = 2025, .month = 12, .day = 23 };
+    const next: Date = .{ .year = 2025, .month = 12, .day = 24 };
+    // 23:59:59.6, and a tenth of a millisecond before midnight.
+    for ([_]f64{ 46_014, 46_014.5, 46_014 + 86_399.6 / 86_400.0, 46_014 + 86_399.9999 / 86_400.0 }) |n| {
+        try expect(eve, try dayOfSerial(n, .excel_1900));
+        try expect(eve, try dayOfSerial(n - 1462, .excel_1904));
+    }
+    // What is left of midnight after sums of doubles, or 15 digits of it.
+    const midnight: f64 = 46_015;
+    for ([_]f64{ midnight, std.math.nextAfter(f64, midnight, 0), midnight - 1e-10, midnight - 4e-10 }) |n| try expect(next, try dayOfSerial(n, .excel_1900));
+    try expect(eve, try dayOfSerial(midnight - 5e-10, .excel_1900));
+    for ([_]f64{ 0, 0.5, 60, 60.5 }) |n| try std.testing.expectError(error.InvalidDate, dayOfSerial(n, .excel_1900));
+    try expect(Date{ .year = 1900, .month = 1, .day = 1 }, try dayOfSerial(1, .excel_1900));
+    try expect(Date{ .year = 1904, .month = 1, .day = 1 }, try dayOfSerial(0, .excel_1904));
+    const last: Date = .{ .year = 9999, .month = 12, .day = 31 };
+    try expect(last, try dayOfSerial(std.math.nextAfter(f64, 2_958_466, 0), .excel_1900));
+    try expect(last, try dayOfSerial(std.math.nextAfter(f64, 2_957_004, 0), .excel_1904));
+    try std.testing.expectError(error.DateOutOfRange, dayOfSerial(2_957_004, .excel_1904));
+    for ([_]f64{ -1e-9, 2_958_466, std.math.nan(f64), std.math.inf(f64) }) |n| try std.testing.expectError(error.DateOutOfRange, dayOfSerial(n, .excel_1900));
+}
+
+test "days and times as ISO 8601 has them" {
+    const expect = std.testing.expectEqual;
+    const day: Date = .{ .year = 2026, .month = 1, .day = 31 };
+    try expect(Iso{ .date = day }, parseIso("2026-01-31", .second).?);
+    for ([_][]const u8{ "2026-01-31T08:30:00", "2026-01-31 08:30", "2026-01-31T08:30:00.0004Z" }) |s|
+        try expect(Iso{ .both = .{ .day = day, .moment = .{ .date = day, .time = .{ .hour = 8, .minute = 30 } } } }, parseIso(s, .millisecond).?);
+    try expect(Iso{ .time = .{ .hour = 8, .minute = 30, .second = 1, .microsecond = 250_000 } }, parseIso("08:30:01.25", .microsecond).?);
+    try expect(Iso{ .time = .{ .hour = 24 } }, parseIso("23:59:59.9999999", .microsecond).?);
+    try expect(Iso{ .time = .{ .hour = 24 } }, parseIso("24:00:00", .second).?);
+    try expect(Iso{ .time = .{ .hour = 1, .minute = 0, .second = 1 } }, parseIso("01:00:00.5", .second).?);
+    // Rounded up to midnight the moment is on the next day; a day alone is not.
+    const cases = [_]struct { []const u8, Date, Date }{
+        .{ "2026-01-31T23:59:59.9999999", day, .{ .year = 2026, .month = 2, .day = 1 } },
+        .{ "2026-12-31T23:59:59.6", .{ .year = 2026, .month = 12, .day = 31 }, .{ .year = 2027, .month = 1, .day = 1 } },
+        .{ "2026-01-30T24:00", day, day },
+        .{ "2024-02-28T24:00:00", .{ .year = 2024, .month = 2, .day = 29 }, .{ .year = 2024, .month = 2, .day = 29 } },
+    };
+    for (cases) |c| try expect(Iso{ .both = .{ .day = c[1], .moment = .{ .date = c[2], .time = .{ .hour = 0 } } } }, parseIso(c[0], .second).?);
+    const last: Date = .{ .year = 9999, .month = 12, .day = 31 };
+    try expect(Iso{ .both = .{ .day = last, .moment = .{ .date = last, .time = .{ .hour = 23, .minute = 59, .second = 59 } } } }, parseIso("9999-12-31T23:59:59.9999999", .second).?);
+    try expect(@as(?Iso, null), parseIso("9999-12-31T24:00:00", .second));
+    for ([_][]const u8{
+        "",             "2026",         "2026-1-31",  "2026-02-30",  "2026-13-01", "2026-01-31T",    "2026-01-31X08:30",
+        "20x6-01-31",   "2026-01-3",    "8:30",       "08:30:",      "08:30:0",    "08:30:00.",      "08:30:00.x",
+        "24:00:01",     "25:00",        "08:60",      "08:30:60",    "08-30",      "08:30:00+01:00", "2026-01-31T08:30:00+01:00",
+        "2026-01-00",   "2026/01/31",   "Z",          "2026-01-31Z", "2026-01/31", "08:30-00",       "08:30:00,5",
+        "08:30:00.1e1", "08:30:00.1_1", "08:30:0015",
+    }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try std.testing.expect(parseIso(bad, .second) == null);
+    }
+}
+
+test "references" {
+    const expect = std.testing.expectEqual;
+    try expect(Ref{ .row = 6, .col = 1 }, parseRef("B7").?);
+    try expect(Ref{ .row = 6, .col = 1 }, parseRef("$b$7").?);
+    try expect(Ref{ .row = null, .col = 26 }, parseRef("AA").?);
+    try expect(Ref{ .row = 11, .col = null }, parseRef("12").?);
+    try expect(Ref{ .row = max_rows - 1, .col = max_columns - 1 }, parseRef("XFD1048576").?);
+    // Too large, but told from too small: it cannot wrap around to a valid one.
+    const huge = parseRef("ZZZZZZZZZZZZZZ99999999999999").?;
+    try expect(@as(u32, std.math.maxInt(u32) - 1), huge.row.?);
+    try expect(@as(u32, std.math.maxInt(u32) - 1), huge.col.?);
+    for ([_][]const u8{ "", "$", "B0", "0", "7B", "B7 ", "B-7", "B$", "$$7", "é1", "A1:B2" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try std.testing.expect(parseRef(bad) == null);
+    }
+    var buf: [cell_name_len]u8 = undefined;
+    for ([_]u32{ 0, 25, 26, 701, 702, max_columns - 1 }) |col|
+        try expect(Ref{ .row = 41, .col = col }, parseRef(cellName(&buf, 41, col)).?);
+
+    const r: Range = .{ .first_row = 0, .last_row = 4, .first_col = 0, .last_col = 2 };
+    for ([_][]const u8{ "A1:C5", "C5:A1", "A5:C1", "$A$1:$C$5" }) |s| try expect(r, parseRange(s).?);
+    try expect(Range{ .first_row = 1, .last_row = 1, .first_col = 1, .last_col = 1 }, parseRange("B2").?);
+    for ([_][]const u8{ "", ":", "A1:", ":A1", "A:C", "1:5", "A1:B", "A1:B2:C3", "A1:XFE1", "A1:A1048577", "#REF!" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try std.testing.expect(parseRange(bad) == null);
+    }
 }

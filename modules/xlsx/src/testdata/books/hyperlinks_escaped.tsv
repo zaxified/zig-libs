@@ -1,0 +1,22 @@
+sheet	0	Links	visible	worksheet
+cell	0	A1	s	calamine repo
+cell	0	B1	s	mail link
+cell	0	A2	s	Rust Programming Language
+cell	0	A3	s	go to other sheet
+cell	0	A4	s	book2
+cell	0	A5	s	sales book2
+cell	0	A6	s	temp book1
+cell	0	A7	s	book2 sheet1 a1
+cell	0	A8	s	sales data range
+merged	0	B1:C2
+link	0	A1:A1	https://example.com/search?q=a&page=2	
+link	0	B1:C2	mailto:foo@example.com	
+link	0	A2:A2	https://www.rust-lang.org/	
+link	0	A3:A3		'R&D'!B5
+link	0	A4:A4	file:///Book2.xlsx	
+link	0	A5:A5	file:///..\\Sales\\Book2.xlsx	
+link	0	A6:A6	file:///C:\\Temp\\Book1.xlsx	
+link	0	A7:A7	file:///Book2.xlsx	Sheet1!A1
+link	0	A8:A8	file:///Book2.xlsx	'Sales Data'!A1:G5
+sheet	1	Sheet2	visible	worksheet
+cell	1	B5	s	target cell

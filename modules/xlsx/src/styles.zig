@@ -37,7 +37,7 @@ pub const StyleId = enum(u16) { default = 0, _ };
 
 /// Cell formats Excel takes.
 pub const max_styles = 65_490;
-const first_custom_format = 164;
+pub const first_custom_format = 164;
 
 pub const Error = Allocator.Error || error{ TooManyStyles, BadStyle };
 
@@ -247,8 +247,40 @@ test "content adds to a style only where the style leaves it open" {
     try std.testing.expect(try s.resolve(gpa, .default, .{ .temporal = .date }) !=
         try s.resolve(gpa, .default, .{ .temporal = .datetime }));
     try std.testing.expectError(error.BadStyle, s.resolve(gpa, @fromBackingInt(99), .{}));
-    try std.testing.expectError(error.BadStyle, s.add(gpa, .{ .format = .{ .code = "a\nb" } }));
+    const long: [256]u8 = @splat('0');
+    for ([_][]const u8{ "a\nb", "", &long }) |code| try std.testing.expectError(error.BadStyle, s.add(gpa, .{ .format = .{ .code = code } }));
+    _ = try s.add(gpa, .{ .format = .{ .code = long[1..] } });
+    _ = try s.add(gpa, .{ .indent = 250 });
+    try std.testing.expectError(error.BadStyle, s.add(gpa, .{ .indent = 251 }));
     try std.testing.expectError(error.BadStyle, s.add(gpa, .{ .format = .{ .builtin = 164 } }));
+}
+
+test "as many styles as Excel takes, and no more" {
+    const gpa = std.testing.allocator;
+    var s = try Styles.init(gpa);
+    defer s.deinit(gpa);
+    const nth = struct {
+        fn nth(i: usize) Style {
+            return .{ .format = .{ .builtin = @intCast(i % 164) }, .indent = @intCast(i / 164 % 250), .bold = i >= 164 * 250 };
+        }
+    }.nth;
+    // Two cell formats for each style, until there are too many of them.
+    var i: usize = 1;
+    while (true) : (i += 1) {
+        const id = try s.add(gpa, nth(i));
+        _ = s.resolve(gpa, id, .{}) catch |e| break try std.testing.expectEqual(error.TooManyStyles, e);
+        _ = s.resolve(gpa, id, .{ .link = true }) catch |e| break try std.testing.expectEqual(error.TooManyStyles, e);
+    }
+    try std.testing.expectEqual(@as(usize, max_styles), s.xfs.count());
+    while (true) : (i += 1) _ = s.add(gpa, nth(i)) catch |e| break try std.testing.expectEqual(error.TooManyStyles, e);
+    try std.testing.expectEqual(@as(usize, max_styles), s.asked.count());
+
+    var codes = try Styles.init(gpa);
+    defer codes.deinit(gpa);
+    var buf: [16]u8 = undefined;
+    for (0..max_styles - first_custom_format) |n| _ = try codes.formatId(gpa, .{ .code = try std.mem.print(&buf, "0.{d}", .{n}) });
+    try std.testing.expectError(error.TooManyStyles, codes.formatId(gpa, .{ .code = "0" }));
+    try std.testing.expectEqual(max_styles - 1, try codes.formatId(gpa, .{ .code = buf[0..7] }));
 }
 
 test "a font's number names what it has, struck through included" {
