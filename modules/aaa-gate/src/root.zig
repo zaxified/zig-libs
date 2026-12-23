@@ -116,6 +116,7 @@
 //! stable address (the middleware's `state` points at it).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const clock_lib = @import("clock");
 const testkit = @import("testkit");
 const builtin = @import("builtin");
@@ -141,7 +142,7 @@ pub const meta = .{
     // throttle store); safe from all connection threads at once.
     .concurrency = .threadsafe,
     .model_after = "envoy ext_authz / oauth2-proxy (bearer behavior only); RFC 6750",
-    .deps = .{ "router", "http", "b64ct", "cookies", "clock" },
+    .deps = .{ "router", "http", "b64ct", "cookies", "clock", "keyedhash" },
 };
 
 const Allocator = std.mem.Allocator;
@@ -655,27 +656,28 @@ pub const Gate = struct {
             .basics = basics,
             .tokens = tokens,
             .api_keys = api_keys,
-            .throttle = .{ .seed = options.throttle_seed orelse drawSeed(options.io, options.clock) },
+            .throttle = .{ .key = if (options.throttle_seed) |s| seedKey(s) else drawKey(options.io, options.clock) },
         };
     }
 
-    /// The throttle map's hash seed (Go maps / Rust `RandomState`: keys are
-    /// peer-influenced, so the hash must not be predictable). With an `io`
-    /// one `io.random` draw (a seed needs no `randomSecure` syscall cost or
-    /// failure channel); without, address + counter + clock folded through
-    /// Wyhash.
-    fn drawSeed(io: ?std.Io, clk: Clock) u64 {
-        var b: [8]u8 = undefined;
-        if (io) |i| {
-            i.random(&b);
-            return std.mem.readInt(u64, &b, .little);
-        }
+    /// The throttle map's hash key: keys are peer-influenced, so the hash must
+    /// be one a peer cannot compute. With an `io` a random key, without one
+    /// from addresses, a counter and the clock (`keyedhash.Key.fromAddress`).
+    fn drawKey(io: ?std.Io, clk: Clock) keyedhash.Key {
+        if (io) |i| return .random(i);
         const mix = [3]u64{
             @intFromPtr(&seed_counter),
             seed_counter.fetchAdd(1, .monotonic),
             clk.now(),
         };
-        return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, std.mem.asBytes(&mix));
+        return .fromAddress(@truncate(std.hash.Wyhash.hash(0x9e3779b97f4a7c15, std.mem.asBytes(&mix))));
+    }
+
+    /// The key `Options.throttle_seed` pins: the same for the same seed.
+    fn seedKey(s: u64) keyedhash.Key {
+        var k: keyedhash.Key = .{ .bytes = @splat(0) };
+        std.mem.writeInt(u64, k.bytes[0..8], s, .little);
+        return k;
     }
 
     pub fn deinit(g: *Gate) void {
@@ -1082,26 +1084,15 @@ fn lockSpin(m: *std.atomic.Mutex) void {
 /// Per-key coalescing state (keyed + bounded).
 /// Guarded by the Gate's lock — no locking of its own.
 const Throttle = struct {
-    /// Keyed by `Entry.key` (gpa-owned copies), hashed with `seed`.
-    map: std.HashMapUnmanaged([]const u8, *Entry, SeededContext, std.hash_map.default_max_load_percentage) = .empty,
-    /// Per-instance hash seed (see `Gate.drawSeed`); 0 only in direct tests.
-    seed: u64 = 0,
+    /// Keyed by `Entry.key` (gpa-owned copies), hashed under `key`.
+    map: keyedhash.StringHashMap(*Entry) = .empty,
+    /// Per-instance hash key (see `Gate.drawKey`); zero only in direct tests.
+    key: keyedhash.Key = .{ .bytes = @splat(0) },
     /// Front = most recently seen; evictions pop the back.
     lru: std.DoublyLinkedList = .{},
 
-    /// `std.hash_map.StringContext` with a seed: Wyhash keyed per instance.
-    const SeededContext = struct {
-        seed: u64,
-        pub fn hash(c: @This(), k: []const u8) u64 {
-            return std.hash.Wyhash.hash(c.seed, k);
-        }
-        pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-            return std.mem.eql(u8, a, b);
-        }
-    };
-
-    fn ctx(t: *const Throttle) SeededContext {
-        return .{ .seed = t.seed };
+    fn ctx(t: *const Throttle) keyedhash.StringContext {
+        return .{ .key = t.key };
     }
 
     const Entry = struct {
@@ -2012,16 +2003,16 @@ test "throttle: the map hash is seeded per instance (fixed seed, io draw, and th
     var th: std.Io.Threaded = .init_single_threaded;
     var d = try Gate.init(testing.allocator, .{ .token = "t", .throttle_seed = 1, .io = th.io(), .clock = tc.clock() });
     defer d.deinit();
-    try testing.expectEqual(@as(u64, 1), d.throttle.seed);
+    try testing.expectEqual(a.throttle.key.bytes, d.throttle.key.bytes);
     // Unseeded instances differ from one another, with and without an `io`
-    // (a 64-bit collision here is 2^-64 per pair).
-    var seeds: [4]u64 = undefined;
+    // (two equal keys are not to be expected).
+    var seeds: [4][16]u8 = undefined;
     for (&seeds, 0..) |*sd, i| {
         var g = try Gate.init(testing.allocator, .{ .token = "t", .io = if (i < 2) th.io() else null, .clock = tc.clock() });
         defer g.deinit();
-        sd.* = g.throttle.seed;
+        sd.* = g.throttle.key.bytes;
     }
-    for (seeds, 0..) |x, i| for (seeds[i + 1 ..]) |y| try testing.expect(x != y);
+    for (seeds, 0..) |x, i| for (seeds[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, &x, &y));
 }
 
 test "throttle: an io draw seeds without touching the clock; the io-less fallback reads it" {
@@ -5098,4 +5089,30 @@ test "throttle: tracking a new key unwinds each of its allocation failures and s
         try testing.expectEqual(@as(usize, 0), t.map.count());
         try testing.expect(t.lru.first == null);
     }
+}
+
+// 16 octets that `std.hash.Wyhash` sends to one value under every seed.
+fn collidingName(buf: *[16]u8, i: usize) []const u8 {
+    buf.* = "____0000____abcd".*;
+    buf[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
+    buf[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
+    var v = i;
+    var at: usize = 8;
+    while (at > 4) : (v /= 10) {
+        at -= 1;
+        buf[at] = '0' + @as(u8, @intCast(v % 10));
+    }
+    return buf;
+}
+
+test "hash flooding: throttle keys that collide under any Wyhash seed stay cheap" {
+    const n = 2000;
+    var tc: TestClock = .{};
+    var g = try Gate.init(testing.allocator, .{ .token = "t", .throttle_seed = 1, .throttle_max_keys = n, .clock = tc.clock() });
+    defer g.deinit();
+    var buf: [16]u8 = undefined;
+    keyedhash.test_compares = 0;
+    for (0..n) |i| _ = g.deniedDecision(collidingName(&buf, i));
+    try testing.expectEqual(@as(usize, n), g.throttle.map.count());
+    try testing.expect(keyedhash.test_compares < 4 * n);
 }
