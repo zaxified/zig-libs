@@ -335,6 +335,8 @@ pub fn VerifiedWith(
         // ── server: answer computation ────────────────────────────────────
 
         /// Tag words per answer: one per value word, plus the presence word.
+        /// `record_len` is the length of a record that exists (`Database.init`):
+        /// the sum overflows only for one of `maxInt(usize)` bytes.
         pub fn tagWords(record_len: usize) usize {
             return Value.answerWords(record_len) + 1;
         }

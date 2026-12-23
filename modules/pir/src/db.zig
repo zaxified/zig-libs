@@ -74,6 +74,11 @@ pub const Error = error{
 /// reconstruction cancels the two servers' off-target shares term by term, so
 /// a record that differs between them — or a record only one of them has —
 /// leaves an uncancelled term and corrupts the answer. See `SPEC.md`.
+///
+/// Build it with `init`. The fields are readable, but a literal with
+/// `record_len = 0` divides by zero in `count` (undefined behaviour in
+/// ReleaseFast), and one whose length is no multiple of `record_len` silently
+/// loses its last, partial record.
 pub const Database = struct {
     bytes: []const u8,
     record_len: usize,

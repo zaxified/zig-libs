@@ -778,7 +778,9 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
         /// `pub` because the `Verified` layer's tag channel must decompose
         /// records into EXACTLY these words (zero-extended) — a re-derived
         /// decomposition that drifted from this one would break the honest
-        /// `t_j == m·w_j` relation.
+        /// `t_j == m·w_j` relation. `j` is below `answerWords(record.len)`:
+        /// the offset `j * word_bytes` is not checked for overflow, which takes
+        /// a `j` near `maxInt(usize)`.
         pub fn wordAt(record: []const u8, j: usize) Word {
             var buf: [word_bytes]u8 = @splat(0);
             const start = j * word_bytes;

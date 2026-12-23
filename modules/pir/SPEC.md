@@ -773,6 +773,8 @@ function.
 
 ## Backlog / deferred
 
+Nothing open.
+
 ### Performance note: wide word loads/stores (2026-12-05, shield, ReleaseFast)
 
 `wordAt`, `writeWord`, `answerToBytes`/`answerFromBytes`, `reconstruct*` and the `Verified` layer's word/tag loops go
@@ -783,8 +785,6 @@ ABAB, 6 rounds, pinned core, ns/record (median [min-max]), old / `fss` change on
 79.7 [78.1-81.1] / 49.1 [48.6-50.0]; `word_bytes=4` 80.2 [78.6-80.9] / 77.3 [76.4-79.4] / 77.4 [75.3-77.6] (u32 never
 had the problem).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Database` is an open struct: one built as a literal with `record_len = 0` divides by zero in `count()` (`init` refuses it).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Pir.wordAt(record, j)` computes `j * word_bytes` unchecked, and `Verified.tagWords` adds one to `answerWords` unchecked; both overflow only near `maxInt(usize)`.
 
 ## Anchoring — no external vector exists, and why
 
