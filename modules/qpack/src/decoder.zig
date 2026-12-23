@@ -161,7 +161,10 @@ pub const Decoder = struct {
             try d.apply(d.partial.items);
             wipe.zero(d.partial.items);
             d.partial.clearRetainingCapacity();
+            // One long instruction does not stay with the connection.
+            if (d.partial.capacity > retained_bytes) wipe.release(d.gpa, &d.partial);
         }
+        defer if (d.scratch.capacity > retained_bytes) wipe.release(d.gpa, &d.scratch);
         while (input.len != 0) {
             const want = d.instructionLen(input) catch return error.EncoderStreamError;
             if (want > input.len) {
@@ -217,18 +220,18 @@ pub const Decoder = struct {
         const first = ins[0];
         if (first & 0x80 != 0) {
             const idx = wire.decodeInt(ins, 6) catch return error.EncoderStreamError;
-            const name = if (first & 0x40 != 0) blk: {
+            const name: table_mod.Str = if (first & 0x40 != 0) blk: {
                 if (idx.value >= static_table.len) return error.EncoderStreamError;
-                break :blk static_table[@intCast(idx.value)].name;
-            } else (d.relative(idx.value) orelse return error.EncoderStreamError).name();
+                break :blk .{ .bytes = static_table[@intCast(idx.value)].name };
+            } else (d.relative(idx.value) orelse return error.EncoderStreamError).name_str;
             var pos = idx.len;
             const value = try d.string(ins, &pos, 7, 0);
-            try d.insert(name, value);
+            try d.insert(.{ .share = name }, .{ .copy = value });
         } else if (first & 0x40 != 0) {
             var pos: usize = 0;
             const name = try d.string(ins, &pos, 5, 0);
             const value = try d.string(ins, &pos, 7, name.len);
-            try d.insert(name, value);
+            try d.insert(.{ .copy = name }, .{ .copy = value });
         } else if (first & 0x20 != 0) {
             const int = wire.decodeInt(ins, 5) catch return error.EncoderStreamError;
             if (int.value > d.options.max_table_capacity) return error.EncoderStreamError;
@@ -236,7 +239,7 @@ pub const Decoder = struct {
         } else {
             const int = wire.decodeInt(ins, 5) catch return error.EncoderStreamError;
             const e = d.relative(int.value) orelse return error.EncoderStreamError;
-            try d.insert(e.name(), e.value());
+            try d.insert(.{ .share = e.name_str }, .{ .share = e.value_str });
         }
     }
 
@@ -256,17 +259,20 @@ pub const Decoder = struct {
         const raw = ins[start..][0..@intCast(head.len)];
         pos.* = start + raw.len;
         if (!head.huffman) return raw;
-        if (d.scratch.capacity < d.table.capacity) {
+        // Sized by what arrived, not by the capacity: name and value of this
+        // instruction together decode to no more.
+        const need = @min(d.table.capacity, huffman.maxDecodedLen(ins.len));
+        if (d.scratch.capacity < need) {
             wipe.release(d.gpa, &d.scratch);
-            try d.scratch.ensureTotalCapacityPrecise(d.gpa, d.table.capacity);
+            try d.scratch.ensureTotalCapacityPrecise(d.gpa, need);
         }
-        const space = d.scratch.allocatedSlice()[at..d.table.capacity];
+        const space = d.scratch.allocatedSlice()[at..@min(d.scratch.capacity, d.table.capacity)];
         const n = huffman.decode(space, raw) catch return error.EncoderStreamError;
         return space[0..n];
     }
 
-    fn insert(d: *Decoder, name: []const u8, value: []const u8) EncoderStreamError!void {
-        if (name.len + value.len + entry_overhead > d.table.capacity) return error.EncoderStreamError;
+    fn insert(d: *Decoder, name: table_mod.Source, value: table_mod.Source) EncoderStreamError!void {
+        if (name.bytes().len + value.bytes().len + entry_overhead > d.table.capacity) return error.EncoderStreamError;
         const p = try d.table.prepare(d.gpa, name, value);
         d.table.commit(d.gpa, p);
     }

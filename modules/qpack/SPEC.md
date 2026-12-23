@@ -73,6 +73,15 @@ Compression that reuses earlier fields leaks by length whether a guess matched
 literals with the never-indexed bit, are never inserted and their values are
 not Huffman coded. Everything else is compared and hashed in variable time.
 
+**Cost per peer octet.** Names and values of the table are reference counted:
+a Duplicate (1 octet) allocates nothing, an insert with a name reference
+allocates its value only, and an instruction with literal strings allocates
+their decoded octets (at most 8/5 of those received) and a 16-octet head each.
+A working buffer is sized by the instruction, not by the capacity. An entry is
+wiped once, when its last user goes. The one place where an octet buys more is
+a field section: a reference copies a whole entry into the decoded list, up to
+`max_field_section_size` per section.
+
 ## Limits and refusals
 
 | Bound | Default | Source |

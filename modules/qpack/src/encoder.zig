@@ -293,12 +293,11 @@ pub const Encoder = struct {
 
     /// Commit a prepared entry, keeping the maps in step with the eviction.
     fn add(e: *Encoder, p: Table.Pending) void {
-        const size = p.buf.len + entry_overhead;
+        const size = p.name.bytes.len + p.value.bytes.len + entry_overhead;
         while (e.table.size + size > e.table.capacity) e.evictOldest();
         const abs = e.table.insertCount();
-        const name = p.buf[0..p.name_len];
-        const nh = hashName(name);
-        const ph = hashPair(nh, p.buf[p.name_len..]);
+        const nh = hashName(p.name.bytes);
+        const ph = hashPair(nh, p.value.bytes);
         e.table.commit(e.gpa, p);
         e.name_index.putAssumeCapacity(nh, abs);
         e.pair_index.putAssumeCapacity(ph, abs);
@@ -335,13 +334,21 @@ pub const Encoder = struct {
         const size = f.name.len +| f.value.len +| entry_overhead;
         if (!e.fits(size, limit)) return null;
         try e.reserveIndex();
-        const p = try e.table.prepare(e.gpa, f.name, f.value);
-        errdefer wipe.free(e.gpa, p.buf);
         // A name reference: static, else the newest entry of the name. A
         // decoder resolves it before it evicts, so the entry need not survive.
-        if (static_names.get(f.name)) |run| {
-            try wire.appendInt(e.gpa, instructions, 0xc0, 6, run[0]);
-        } else if (e.findName(f.name)) |abs| {
+        const run = static_names.get(f.name);
+        const named: ?u64 = if (run == null) e.findName(f.name) else null;
+        const name: table_mod.Source = if (run) |r|
+            .{ .share = .{ .bytes = static_table[r[0]].name } }
+        else if (named) |abs|
+            .{ .share = e.table.get(abs).?.name_str }
+        else
+            .{ .copy = f.name };
+        const p = try e.table.prepare(e.gpa, name, .{ .copy = f.value });
+        errdefer p.release(e.gpa);
+        if (run) |r| {
+            try wire.appendInt(e.gpa, instructions, 0xc0, 6, r[0]);
+        } else if (named) |abs| {
             try wire.appendInt(e.gpa, instructions, 0x80, 6, e.table.insertCount() - 1 - abs);
         } else {
             try wire.appendString(e.gpa, instructions, 0x40, 5, f.name, e.options.huffman);
@@ -356,8 +363,8 @@ pub const Encoder = struct {
         const old = e.table.get(abs) orelse return null;
         if (!e.fits(old.size(), limit)) return null;
         try e.reserveIndex();
-        const p = try e.table.prepare(e.gpa, old.name(), old.value());
-        errdefer wipe.free(e.gpa, p.buf);
+        const p = try e.table.prepare(e.gpa, .{ .share = old.name_str }, .{ .share = old.value_str });
+        errdefer p.release(e.gpa);
         try wire.appendInt(e.gpa, instructions, 0x00, 5, e.table.insertCount() - 1 - abs);
         const new = e.table.insertCount();
         e.add(p);

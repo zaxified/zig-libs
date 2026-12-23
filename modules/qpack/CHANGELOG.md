@@ -17,6 +17,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-23** — `nextUnblocked` returns `error{DecoderStreamBacklog,
   OutOfMemory}!?Unblocked` and keeps the section on those two (it was lost).
   `cancelStream` drops the blocked section before it queues the instruction.
+- **2026-12-23** — A Duplicate or a name reference no longer copies what it
+  refers to (table names and values are reference counted), and the decoder's
+  working buffers follow the instruction's length.
 - **2026-12-23** — `Decoder.settings` returns what to put into SETTINGS.
 - **2026-12-23** — `setPeerSettings` may be called again (0-RTT): capacity 0 may
   become non-zero and blocked streams may rise; another change is

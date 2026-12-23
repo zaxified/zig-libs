@@ -917,6 +917,84 @@ test "settings() is what both ends may rely on" {
     try testing.expectEqual(@as(u64, 4096), s.max_blocked_streams);
 }
 
+/// Sums the octets asked for.
+const Meter = struct {
+    child: std.mem.Allocator,
+    total: usize = 0,
+
+    fn allocator(m: *Meter) std.mem.Allocator {
+        return .{ .ptr = m, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        m.total += len;
+        return m.child.rawAlloc(len, al, ra);
+    }
+    fn resize(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        m.total += len -| buf.len;
+        return m.child.rawResize(buf, al, len, ra);
+    }
+    fn remap(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        m.total += len -| buf.len;
+        return m.child.rawRemap(buf, al, len, ra);
+    }
+    fn free(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, ra: usize) void {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        m.child.rawFree(buf, al, ra);
+    }
+};
+
+test "an encoder stream octet costs a bounded number of allocated octets, whatever it refers to" {
+    var meter: Meter = .{ .child = gpa };
+    var d: Decoder = .init(meter.allocator(), .{ .max_table_capacity = 4096 });
+    defer d.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    const big: [3000]u8 = @splat('b');
+    // A long name with a short value, then a long value: either is what a
+    // short instruction refers to.
+    for ([_][2][]const u8{ .{ &big, "v" }, .{ "n", &big } }) |entry| {
+        ins.clearRetainingCapacity();
+        try wire.appendInt(gpa, &ins, 0x20, 5, 4096);
+        try wire.appendString(gpa, &ins, 0x40, 5, entry[0], .never);
+        try wire.appendString(gpa, &ins, 0x00, 7, entry[1], .never);
+        try d.feedEncoderStream(ins.items);
+
+        // 1200 Duplicates of the newest entry.
+        const duplicates: [1200]u8 = @splat(0x00);
+        var before = meter.total;
+        try d.feedEncoderStream(&duplicates);
+        try testing.expect(meter.total - before <= duplicates.len);
+
+        // Inserts that take its name, each with a value of one octet: the
+        // value and its 16-octet head, not the name. The first 400 also grow
+        // the table's list, which the capacity bounds.
+        for (0..400) |_| try d.feedEncoderStream(&.{ 0x80, 0x01, 'w' });
+        before = meter.total;
+        for (0..400) |_| try d.feedEncoderStream(&.{ 0x80, 0x01, 'w' });
+        try testing.expect(meter.total - before <= 400 * 24);
+    }
+    try testing.expectEqualStrings("n", d.table.get(d.insertCount() - 1).?.name());
+}
+
+test "a long instruction does not leave its buffers behind" {
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 1 << 16 });
+    defer d.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    const long: [20_000]u8 = @splat('a');
+    try wire.appendInt(gpa, &ins, 0x20, 5, 1 << 16);
+    try wire.appendString(gpa, &ins, 0x40, 5, "n", .never);
+    try wire.appendString(gpa, &ins, 0x00, 7, &long, .auto);
+    try d.feedEncoderStream(ins.items[0 .. ins.items.len - 1]);
+    try d.feedEncoderStream(ins.items[ins.items.len - 1 ..]);
+    try testing.expectEqualStrings(&long, d.table.get(0).?.value());
+    try testing.expectEqual(@as(usize, 0), d.partial.capacity);
+    try testing.expectEqual(@as(usize, 0), d.scratch.capacity);
+}
+
 test "settings remembered for 0-RTT, then the real ones" {
     var e: Encoder = .init(gpa, .{});
     defer e.deinit();

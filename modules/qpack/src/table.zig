@@ -13,21 +13,85 @@ pub const entry_overhead: usize = 32;
 /// Hard ceiling of any table capacity, whatever a setting says.
 pub const max_capacity_limit: usize = 1 << 20;
 
+/// A name or a value of the table. Its octets are shared by every entry made
+/// from it (Duplicate, insert with a name reference), so that such an
+/// instruction costs what arrived and not what it refers to.
+pub const Str = struct {
+    bytes: []const u8 = "",
+    /// Null: static data or empty, nothing to free.
+    block: ?*Block = null,
+
+    /// The head of an allocation; the octets follow it.
+    const Block = struct { refs: usize, len: usize };
+    const block_align: std.mem.Alignment = .of(Block);
+
+    pub fn copy(gpa: Allocator, data: []const u8) Allocator.Error!Str {
+        if (data.len == 0) return .{};
+        const mem = try gpa.alignedAlloc(u8, block_align, @sizeOf(Block) + data.len);
+        const block: *Block = @ptrCast(mem.ptr);
+        block.* = .{ .refs = 1, .len = data.len };
+        @memcpy(mem[@sizeOf(Block)..], data);
+        return .{ .bytes = mem[@sizeOf(Block)..], .block = block };
+    }
+
+    pub fn retain(s: Str) Str {
+        if (s.block) |b| b.refs += 1;
+        return s;
+    }
+
+    /// The last user wipes and frees.
+    pub fn release(s: Str, gpa: Allocator) void {
+        const b = s.block orelse return;
+        b.refs -= 1;
+        if (b.refs != 0) return;
+        const mem: [*]align(block_align.toByteUnits()) u8 = @ptrCast(b);
+        const all = mem[0 .. @sizeOf(Block) + b.len];
+        wipe.zero(all);
+        gpa.free(all);
+    }
+};
+
+/// Where a new entry takes a name or a value from.
+pub const Source = union(enum) {
+    /// Copy these octets.
+    copy: []const u8,
+    /// Take one more reference (an entry of this table, or static data).
+    share: Str,
+
+    pub fn bytes(s: Source) []const u8 {
+        return switch (s) {
+            .copy => |b| b,
+            .share => |v| v.bytes,
+        };
+    }
+
+    fn take(s: Source, gpa: Allocator) Allocator.Error!Str {
+        return switch (s) {
+            .copy => |b| Str.copy(gpa, b),
+            .share => |v| v.retain(),
+        };
+    }
+};
+
 pub const Entry = struct {
-    /// Name followed by value, one allocation.
-    buf: []u8,
-    name_len: usize,
-    /// Cumulative size of every entry up to and including this one.
+    name_str: Str,
+    value_str: Str,
+    /// Cumulative entry sizes up to and including this one, since the start.
     end: u64,
 
     pub fn name(e: Entry) []const u8 {
-        return e.buf[0..e.name_len];
+        return e.name_str.bytes;
     }
     pub fn value(e: Entry) []const u8 {
-        return e.buf[e.name_len..];
+        return e.value_str.bytes;
     }
     pub fn size(e: Entry) usize {
-        return e.buf.len + entry_overhead;
+        return e.name_str.bytes.len + e.value_str.bytes.len + entry_overhead;
+    }
+
+    fn release(e: Entry, gpa: Allocator) void {
+        e.name_str.release(gpa);
+        e.value_str.release(gpa);
     }
 };
 
@@ -42,7 +106,7 @@ pub const Table = struct {
     capacity: usize = 0,
 
     pub fn deinit(t: *Table, gpa: Allocator) void {
-        while (t.entries.popFront()) |e| wipe.free(gpa, e.buf);
+        while (t.entries.popFront()) |e| e.release(gpa);
         t.entries.deinit(gpa);
         t.* = undefined;
     }
@@ -69,7 +133,7 @@ pub const Table = struct {
         t.dropped += 1;
         t.dropped_bytes += e.size();
         t.size -= e.size();
-        wipe.free(gpa, e.buf);
+        e.release(gpa);
     }
 
     /// Lower or raise the capacity, evicting until the table fits (3.2.2).
@@ -78,27 +142,33 @@ pub const Table = struct {
         while (t.size > capacity) t.evictOldest(gpa);
     }
 
-    /// An entry built but not yet inserted, so that a caller can do the
-    /// fallible work before it changes anything.
-    pub const Pending = struct { buf: []u8, name_len: usize };
+    /// An entry built and not yet in the table.
+    pub const Pending = struct {
+        name: Str,
+        value: Str,
 
-    /// Copy `name` and `value` (which may point into this table) and reserve
-    /// the slot.
-    pub fn prepare(t: *Table, gpa: Allocator, name: []const u8, value: []const u8) Allocator.Error!Pending {
+        pub fn release(p: Pending, gpa: Allocator) void {
+            p.name.release(gpa);
+            p.value.release(gpa);
+        }
+    };
+
+    /// Everything that can fail, before anything is evicted: the name and the
+    /// value may belong to an entry `commit` will evict.
+    pub fn prepare(t: *Table, gpa: Allocator, name: Source, value: Source) Allocator.Error!Pending {
         try t.entries.ensureUnusedCapacity(gpa, 1);
-        const buf = try gpa.alloc(u8, name.len + value.len);
-        @memcpy(buf[0..name.len], name);
-        @memcpy(buf[name.len..], value);
-        return .{ .buf = buf, .name_len = name.len };
+        const n = try name.take(gpa);
+        errdefer n.release(gpa);
+        return .{ .name = n, .value = try value.take(gpa) };
     }
 
-    /// Insert a prepared entry, evicting from the old end. The caller has
-    /// checked that it fits the capacity.
+    /// Evict until the entry fits, then add it. The caller has checked that it
+    /// fits an empty table.
     pub fn commit(t: *Table, gpa: Allocator, p: Pending) void {
-        const size = p.buf.len + entry_overhead;
+        const size = p.name.bytes.len + p.value.bytes.len + entry_overhead;
         while (t.size + size > t.capacity) t.evictOldest(gpa);
         const end = t.dropped_bytes + t.size + size;
-        t.entries.pushBackAssumeCapacity(.{ .buf = p.buf, .name_len = p.name_len, .end = end });
+        t.entries.pushBackAssumeCapacity(.{ .name_str = p.name, .value_str = p.value, .end = end });
         t.size += size;
     }
 };
@@ -108,8 +178,8 @@ test "lookups outside the table, and eviction down to any capacity" {
     var t: Table = .{};
     defer t.deinit(gpa);
     t.setCapacity(gpa, 100);
-    t.commit(gpa, try t.prepare(gpa, "name", "value"));
-    t.commit(gpa, try t.prepare(gpa, "name", "other"));
+    t.commit(gpa, try t.prepare(gpa, .{ .copy = "name" }, .{ .copy = "value" }));
+    t.commit(gpa, try t.prepare(gpa, .{ .copy = "name" }, .{ .copy = "other" }));
     try std.testing.expectEqual(@as(usize, 41), t.bytesBelow(1));
     try std.testing.expectEqual(@as(usize, 82), t.bytesBelow(std.math.maxInt(u64)));
     try std.testing.expect(t.get(2) == null);
