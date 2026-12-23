@@ -351,10 +351,8 @@ The `unreachable`s left are on lengths and ranges the function produced itself. 
 
 The class-group variant and Pietrzak's proof are the two biggest gaps against the
 competition; both are refused above under *What is deliberately not done* with a
-reason, so they are not repeated here as backlog. What is open:
+reason, so they are not repeated here as backlog. Nothing else is open.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `eval` takes a field element on trust: one built for a larger modulus, or left in Montgomery form, reaches a `catch unreachable` in `group_n.toMont`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Vdf(bits).streamingQuotientPow` with `l = 0` overflows its remainder accumulator (`prove` always passes a 256-bit prime).
 
 ## Roadmap
 
