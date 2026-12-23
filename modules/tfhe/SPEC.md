@@ -257,9 +257,6 @@ Against the tfhe-rs `boolean` yardstick, missing and it matters:
 3. **Seeded (compressed) keys**: tfhe-rs ships keys whose masks are a CSPRNG seed, ~`(k+1)×` smaller (this module's `tfhers_default` server key is ~78 MB). Needs tfhe-rs's CSPRNG reproduced. Medium.
 4. **tfhe-rs interop vectors for the public key and KS-PBS**: `tools/tfhers` does not yet emit `PublicKey` encryptions or `DEFAULT_PARAMETERS_KS_PBS` keys/gates; both are checked here only for self-consistency. Small.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** indices are trusted: `PreparedBootstrapKey.setGgsw`/`getGgsw`/`externalProduct`/`cmux`, `KeySwitchKey.row`, `torus.gadgetWeight` and `torus.decode` (`delta_log = 0`, `p_log > 32`) do not check their arguments.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a `BootstrapKey` or `KeySwitchKey` built by hand with a slice of the wrong length is indexed past its end by `fromKeys`/`bootstrap`; `alloc`, the generators and the readers make the right length.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Params.validate` multiplies and adds its fields unchecked, so absurd values (`k`, `ell`, `n` near `maxInt`) overflow before being refused; the scheme validates at comptime, where this is a compile error.
 
 ## Roadmap
 

@@ -128,8 +128,11 @@ pub const Params = struct {
         if (self.N < 2 or (self.N & (self.N - 1)) != 0) return error.RingDegreeNotPowerOfTwo;
         if (self.N > ntt.max_degree) return error.RingDegreeTooLarge;
         // A digit is an i32 in [−B/2, B/2]: B = 2^32 would not fit.
-        if (self.bg_bits == 0 or self.bg_bits > 31 or @as(u32, self.bg_bits) * self.ell > 32 or self.ell == 0) return error.BadGgswGadget;
-        if (self.bks_bits == 0 or self.bks_bits > 31 or @as(u32, self.bks_bits) * self.ell_ks > 32 or self.ell_ks == 0) return error.BadKeySwitchGadget;
+        if (self.bg_bits == 0 or self.bg_bits > 31 or self.ell == 0 or self.ell > 32 or @as(u32, self.bg_bits) * self.ell > 32) return error.BadGgswGadget;
+        if (self.bks_bits == 0 or self.bks_bits > 31 or self.ell_ks == 0 or self.ell_ks > 32 or @as(u32, self.bks_bits) * self.ell_ks > 32) return error.BadKeySwitchGadget;
+        // `k·N·ℓ > 2^29` puts `preparedBoundLog2` at 62 or more: refused here, so
+        // that no product below can overflow.
+        if (self.k > (1 << 29) / (self.N * self.ell)) return error.PreparedProductNotExact;
         // The error distribution of an LWE encryption is chosen by its key's
         // dimension (`n`: small key, `k·N`: big key); equal ones are ambiguous.
         if (self.n == self.k * self.N) return error.AmbiguousLweDimension;
@@ -311,6 +314,25 @@ test "validate rejects malformed sets" {
     p.bg_bits = 16;
     p.ell = 2;
     try testing.expectError(error.PreparedProductNotExact, p.validate());
+}
+
+test "validate refuses absurd fields without computing with them" {
+    const ok = Params{ .n = 7, .N = 8, .bg_bits = 4, .ell = 2, .bks_bits = 4, .ell_ks = 2, .lwe_noise = .{ .uniform = 1 }, .glwe_noise = .{ .uniform = 1 } };
+    const max = std.math.maxInt(usize);
+    var p = ok;
+    p.ell = max;
+    try testing.expectError(error.BadGgswGadget, p.validate());
+    p = ok;
+    p.ell_ks = max;
+    try testing.expectError(error.BadKeySwitchGadget, p.validate());
+    for ([_]usize{ max, max / 8, (1 << 25) + 1 }) |k| {
+        p = ok;
+        p.k = k;
+        try testing.expectError(error.PreparedProductNotExact, p.validate());
+    }
+    p = ok;
+    p.n = max;
+    try p.validate(); // only compared: no product is formed with it
 }
 
 test "mutation: validate's gadget-width and ring-degree edges; per-sample draw sizes" {
