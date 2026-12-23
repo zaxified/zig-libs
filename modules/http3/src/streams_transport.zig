@@ -25,6 +25,9 @@ pub const Options = struct {
     max_streams_bidi: u32 = 100,
     max_streams_uni: u32 = 3,
     early_data: EarlyData = .none,
+    /// The peer's limits are unknown, so 0, until `completeHandshake`. Not together with early data,
+    /// which is sent under the limits of the last connection.
+    limits_at_handshake: bool = false,
 };
 
 pub const StreamsTransport = struct {
@@ -151,6 +154,7 @@ const PairOf = struct {
     prng: std.Random.DefaultPrng,
     now: u64 = 0,
     early: EarlyData,
+    limits_at_handshake: bool,
     params: quic.transport_params.Parameters = .{},
 
     pub fn init(p: *PairOf, gpa: std.mem.Allocator, seed: u64, options: Options) error{OutOfMemory}!void {
@@ -172,11 +176,16 @@ const PairOf = struct {
             .server = undefined,
             .prng = .init(seed),
             .early = options.early_data,
+            .limits_at_handshake = options.limits_at_handshake,
         };
         p.client = .{ .streams = .init(&p.pool, .client, config), .early = options.early_data != .none };
         p.server = .{ .streams = .init(&p.pool, .server, config), .early = options.early_data == .accepted };
         // Both ends allow the same.
         p.client.streams.transportParameters(&p.params);
+        if (!options.limits_at_handshake) p.setLimits();
+    }
+
+    fn setLimits(p: *PairOf) void {
         p.client.streams.setPeerLimits(&p.params);
         p.server.streams.setPeerLimits(&p.params);
     }
@@ -187,12 +196,13 @@ const PairOf = struct {
         p.pool.deinit();
     }
 
-    /// Ends the handshake of a pair with early data.
+    /// Ends the handshake of a pair that was made before it: with early data, or without limits.
     pub fn completeHandshake(p: *PairOf) void {
         if (p.early == .rejected and p.client.closed == null) {
             p.client.streams.rejectEarlyData(&p.params);
             p.client.rejected = true;
         }
+        if (p.limits_at_handshake) p.setLimits();
         p.early = .none;
         p.client.early = false;
         p.server.early = false;

@@ -33,6 +33,9 @@ pub const Options = struct {
     max_streams_bidi: u16 = 100,
     max_streams_uni: u16 = 3,
     early_data: EarlyData = .none,
+    /// The peer's stream limits are 0 until `completeHandshake`. Not together with early data, which
+    /// is sent under the limits of the last connection.
+    limits_at_handshake: bool = false,
     /// False: nothing is refused or cut without a reason. Which stream is next stays random.
     luck: bool = true,
 };
@@ -292,7 +295,7 @@ pub const SocketModel = struct {
             if (!out.sendOver()) {
                 if (out.stop != null) {
                     choice.offer(.{ .stop = s });
-                } else if (out.fin) choice.offer(.{ .done = s });
+                } else if (out.fin and (out.fin_given or out.read_over)) choice.offer(.{ .done = s });
             }
         }
         for ([_]Dir{ .bidi, .uni }) |d| if (m.credit[@backingInt(d)]) choice.offer(.{ .credit = d });
@@ -375,7 +378,8 @@ pub const SocketModel = struct {
         const h = s.half(m.side.peer());
         if (h.readOver()) return;
         if (n > h.shown) m.blame("consumed more than peek gave");
-        if (n != 0 and h.shown_at != m.clock) m.blame("consumed after an event what was peeked before it");
+        if (n == 0 and !h.shown_fin) m.blame("consumed an end that peek did not show");
+        if (h.shown_at != m.clock) m.blame("consumed after an event what was peeked before it");
         const taken = @min(n, h.shown);
         h.buffer.replaceRangeAssumeCapacity(0, taken, &.{});
         h.shown -= taken;
@@ -525,7 +529,7 @@ const PairOf = struct {
     early: EarlyData,
 
     pub fn init(p: *PairOf, gpa: std.mem.Allocator, seed: u64, options: Options) error{OutOfMemory}!void {
-        const limit: [2]u64 = .{ options.max_streams_bidi, options.max_streams_uni };
+        const limit: [2]u64 = if (options.limits_at_handshake) @splat(0) else limits(options);
         p.* = .{
             .gpa = gpa,
             .client = .{ .pair = p, .side = .client, .limit = limit },
@@ -538,12 +542,16 @@ const PairOf = struct {
         p.options.message = @min(options.message, options.stream_buffer);
     }
 
+    fn limits(options: Options) [2]u64 {
+        return .{ options.max_streams_bidi, options.max_streams_uni };
+    }
+
     pub fn deinit(p: *PairOf) void {
         while (p.streams.count() != 0) p.forget(p.streams.values()[p.streams.count() - 1]);
         p.streams.deinit(p.gpa);
     }
 
-    /// Ends the handshake of a pair with early data.
+    /// Ends the handshake of a pair that was made before it: with early data, or without limits.
     pub fn completeHandshake(p: *PairOf) void {
         if (p.early == .rejected) {
             var i = p.streams.count();
@@ -559,6 +567,10 @@ const PairOf = struct {
             c.rejected = true;
         }
         p.early = .none;
+        if (p.options.limits_at_handshake) for ([_]*SocketModel{ &p.client, &p.server }) |m| {
+            m.limit = limits(p.options);
+            m.credit = m.refused;
+        };
     }
 
     /// Lets the kernel go on where it had refused by chance. False: it had not.

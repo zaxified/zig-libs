@@ -308,6 +308,98 @@ test "what came whole before the close can still be read; what the kernel lost c
     }
 }
 
+test "what is stream_done survives a close" {
+    inline for (both) |T| {
+        for (0..60) |seed| {
+            var pair: T.Pair = undefined;
+            try pair.init(testing.allocator, seed, .{});
+            defer pair.deinit();
+            const id = try pair.client.openStream(.bidi);
+            while (try pair.client.write(id, "?") == 0) {}
+            _ = try settle(&pair);
+            var at: usize = 0;
+            while (at < 6) at += try pair.server.write(id, "answer"[at..]);
+            try pair.server.finish(id);
+            // The client takes its events, as it has to, and reads nothing yet.
+            var done = false;
+            while (!done) {
+                while (pair.server.event()) |e| {
+                    if (e == .stream_done) {
+                        done = true;
+                        break;
+                    }
+                }
+                if (done) break;
+                while (pair.client.event()) |_| {}
+                _ = pair.step();
+            }
+            pair.server.close(0x100, "");
+            try testing.expect((try settle(&pair))[0].closed != null);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(testing.allocator);
+            try testing.expect(try drain(&pair.client, id, &got));
+            try testing.expectEqualStrings("answer", got.items);
+        }
+    }
+}
+
+test "a reader that is stuck hides the peer's cancel, giving its stream up shows what is behind" {
+    inline for (both) |T| {
+        for (0..20) |seed| {
+            var pair: T.Pair = undefined;
+            try pair.init(testing.allocator, seed, .{ .stream_buffer = 1024, .connection_buffer = 8192 });
+            defer pair.deinit();
+            const stuck = try pair.client.openStream(.bidi);
+            const bytes = repeated(1024, 's');
+            var at: usize = 0;
+            while (at < bytes.len) {
+                at += try pair.client.write(stuck, bytes[at..]);
+                _ = try settle(&pair);
+            }
+            pair.client.reset(stuck, 7);
+            pair.client.stopSending(stuck, 7);
+            const other = try pair.client.openStream(.bidi);
+            while (try pair.client.write(other, "x") == 0) {}
+            const seen = (try settle(&pair))[1];
+            try testing.expectEqual(T.caps.per_stream_backpressure, seen.reset != null);
+            try testing.expectEqual(T.caps.per_stream_backpressure, seen.stop != null);
+            try testing.expectEqual(T.caps.per_stream_backpressure, seen.readable != 0);
+            if (T.caps.per_stream_backpressure) continue;
+            pair.server.stopSending(stuck, 1);
+            pair.server.reset(stuck, 1);
+            const after = (try settle(&pair))[1];
+            try testing.expectEqual(other, after.first_readable.?);
+            try testing.expectEqual(@as(?transport.StreamCode, null), after.reset);
+        }
+    }
+}
+
+test "the peer's limits come with the end of the handshake" {
+    inline for (both) |T| {
+        for ([_]bool{ false, true }) |asked| {
+            var pair: T.Pair = undefined;
+            try pair.init(testing.allocator, 3, .{ .limits_at_handshake = true, .max_streams_uni = 1 });
+            defer pair.deinit();
+            inline for (.{ &pair.client, &pair.server }) |t| {
+                if (asked) {
+                    try testing.expectError(error.StreamLimit, t.openStream(.bidi));
+                    try testing.expectError(error.StreamLimit, t.openStream(.uni));
+                }
+            }
+            try testing.expectEqual([2]Seen{ .{}, .{} }, try settle(&pair));
+            pair.completeHandshake();
+            const seen = try settle(&pair);
+            inline for (.{ &pair.client, &pair.server }, seen) |t, x| {
+                try testing.expectEqual(@as(u32, if (asked) 2 else 0), x.available);
+                _ = try t.openStream(.uni);
+                try testing.expectError(error.StreamLimit, t.openStream(.uni));
+                for (0..100) |_| _ = try t.openStream(.bidi);
+                try testing.expectError(error.StreamLimit, t.openStream(.bidi));
+            }
+        }
+    }
+}
+
 test "readable is an edge, and its FIN has to be consumed" {
     inline for (both) |T| {
         var pair: T.Pair = undefined;
@@ -478,6 +570,7 @@ test "the model: octets of a peek are gone at the next call" {
     defer pair.deinit();
     const id = try pair.client.openStream(.bidi);
     _ = try pair.client.write(id, "hello");
+    try pair.client.finish(id);
     _ = try settle(&pair);
     const calls = 9;
     for (0..calls) |i| {
@@ -490,7 +583,7 @@ test "the model: octets of a peek are gone at the next call" {
             2 => _ = try pair.server.acceptStream(.bidi),
             3 => _ = try pair.server.openStream(.bidi),
             4 => pair.server.setPriority(id, .{}),
-            5 => pair.server.consume(id, 0),
+            5 => pair.server.consume(id, 0), // the end was shown: allowed, and too little to take it
             6 => try pair.server.finish(id),
             7 => pair.server.reset(id, 1),
             else => pair.server.close(1, ""),
@@ -501,7 +594,7 @@ test "the model: octets of a peek are gone at the next call" {
 }
 
 test "the model names a session's mistakes" {
-    const Case = enum { too_much, twice, after_event, no_such_stream, not_accepted };
+    const Case = enum { too_much, twice, after_event, end_after_event, unseen_end, no_such_stream, not_accepted };
     for (std.enums.values(Case)) |case| {
         var pair: SocketModel.Pair = undefined;
         try pair.init(testing.allocator, 0, .{ .luck = false });
@@ -530,16 +623,33 @@ test "the model names a session's mistakes" {
             },
             .after_event => {
                 _ = s.event();
-                s.consume(id, 0);
-                try testing.expectEqual(@as(?[]const u8, null), s.misused());
                 s.consume(id, 1);
+            },
+            .end_after_event => {
+                try pair.client.finish(id);
+                while (s.event()) |_| {}
+                s.consume(id, (try s.peek(id)).bytes.len - 1);
+                try testing.expect((try s.peek(id)).fin);
+                try testing.expectEqual(@as(?[]const u8, null), s.misused());
+                _ = s.event();
+                s.consume(id, 0);
+            },
+            // The end comes between a look that did not show it and the taking of nothing.
+            .unseen_end => {
+                s.consume(id, 5);
+                try testing.expect(!(try s.peek(id)).fin);
+                try testing.expectEqual(@as(?[]const u8, null), s.misused());
+                try pair.client.finish(id);
+                while (s.event()) |_| {}
+                s.consume(id, 0);
             },
             .no_such_stream => s.reset(StreamId.init(.client, .bidi, 1), 0),
             .not_accepted => {},
         }
         const want = switch (case) {
             .too_much, .twice => "consumed more than peek gave",
-            .after_event => "consumed after an event what was peeked before it",
+            .unseen_end => "consumed an end that peek did not show",
+            .after_event, .end_after_event => "consumed after an event what was peeked before it",
             .no_such_stream, .not_accepted => "a stream id the transport never gave",
         };
         try testing.expectEqualStrings(want, s.misused() orelse return error.NotNoticed);
