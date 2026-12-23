@@ -340,7 +340,7 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     bounds and validations, so whatever `read` accepts `codec.encode` can encode; radix
     other than 16, `"-0"` (the binary codec refuses −0; the crate's serde, GMP's radix
     printing, never writes it), another curve, `vss_setup.I` other than 1..n, duplicate keys
-    and more than `max_json_len` (1 MiB), or nesting deeper than `max_json_depth` (64), are refused. `parse` copies every string into its
+    and more than `max_json_len` (1 MiB), or nesting deeper than `max_json_depth` (64), or an object of more than 1000 members (`jsontext.checkLimits`, before the parse, since `std.json`'s map has a fixed hash seed), are refused. `parse` copies every string into its
     arena, which `deinit` frees without wiping: after reading key material, free the tree
     with `deinitSecret`, which wipes every string first (the input text is the caller's). Tests (`interop_test.zig`, the crate's transcripts
     in `testdata/serde.json` written by `tools/cggmp24/emit_serde_fixture.py` from the

@@ -426,3 +426,16 @@ test "cggmp24 interop: malformed JSON is refused, serde's leniencies are kept" {
         try testing.expectError(error.InvalidValue, interop.write(&aw.writer, &m, .{}));
     }
 }
+
+test "interop.parse refuses an object of more than 1000 members before the parse" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "{\"k0\":0");
+    for (1..1000) |i| try text.print(testing.allocator, ",\"k{d}\":0", .{i});
+    try text.append(testing.allocator, '}');
+    var ok = try interop.parse(testing.allocator, text.items);
+    ok.deinit();
+    text.items[text.items.len - 1] = ',';
+    try text.appendSlice(testing.allocator, "\"over\":0}");
+    try testing.expectError(error.InvalidJson, interop.parse(testing.allocator, text.items));
+}

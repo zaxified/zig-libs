@@ -41,6 +41,7 @@ const keygen = @import("keygen.zig");
 const signing = @import("signing.zig");
 const schema = @import("schema.zig");
 const codec = @import("codec.zig");
+const jsontext = @import("jsontext");
 const burn = @import("burn.zig");
 const Int = num.Int;
 const Value = std.json.Value;
@@ -77,7 +78,7 @@ pub const WriteError = Writer.Error || error{
 };
 
 pub const ReadError = error{
-    /// Not JSON, longer than `max_json_len`, nested deeper than `max_json_depth`, or not the crate's shape of the requested
+    /// Not JSON, longer than `max_json_len`, nested deeper than `max_json_depth`, an object with too many members, or not the crate's shape of the requested
     /// type (a missing field, a wrong type, a value out of range — see the file comment).
     InvalidJson,
     /// A value that parses but fails validation: a secret type (`readSecret`), or the
@@ -86,12 +87,16 @@ pub const ReadError = error{
     OutOfMemory,
 };
 
-/// Parses `json` (at most `max_json_len` bytes, `max_json_depth` levels) into a `std.json.Value` tree owned by the
+/// Parses `json` (at most `max_json_len` bytes, `max_json_depth` levels, `jsontext.default_max_members` members in
+/// one object) into a `std.json.Value` tree owned by the
 /// result. Duplicate object keys are refused. Every string of the tree is a copy in the
 /// result's arena (std's `Value` parser always copies), which `deinit` frees WITHOUT
 /// wiping: after reading key material (`readSecret`), free it with `deinitSecret`.
 pub fn parse(allocator: Allocator, json: []const u8) ReadError!std.json.Parsed(Value) {
     if (json.len > max_json_len or tooDeep(json)) return error.InvalidJson;
+    // The text is a co-signer's and std's object map has a fixed hash seed:
+    // bound the members before it hashes them.
+    jsontext.checkLimits(json, .{}) catch return error.InvalidJson;
     return std.json.parseFromSlice(Value, allocator, json, .{ .duplicate_field_behavior = .@"error" }) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidJson,

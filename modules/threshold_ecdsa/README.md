@@ -32,7 +32,7 @@ aborts: correct the call and repeat it.)
   (1997) / Wong–Wang–Wing (2002), structured like bnb-chain/tss-lib's resharing.
 - **Platform:** any. **Role:** util. **Concurrency:** single owner (one party object per caller).
 - **Deps:** `montint` (constant-time Montgomery arithmetic under the 3072-bit Paillier and
-  ring-Pedersen moduli).
+  ring-Pedersen moduli), `jsontext` (the member bound on a peer's JSON).
 
 ## API
 
