@@ -136,6 +136,12 @@ not free: v6 rotation inside a /64 is one bucket, while an attacker with a /48 c
 connections each) — configured users are unreachable that way by construction. No cross-instance
 coordination here either: N instances behind a load balancer admit N× the configured rate.
 
+**Keys chosen to collide.** The store is hashed with SipHash-1-3 under
+`Options.hash_key`; a `Limiter` has no `Io`, so a caller that has one passes
+`keyedhash.Key.random(io)`, otherwise the key comes from addresses
+(`Key.fromAddress`, its limits there). `std.hash.Wyhash`, seeded or not, does
+not do: some keys collide under every seed.
+
 ## Verification
 
 Run: `scripts/modtest ratelimit` (`zig build test-ratelimit`). conn.zig's tests are pulled in by an
