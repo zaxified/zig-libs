@@ -180,3 +180,32 @@ test "grease: identifier 31 * n + 27, ignored by the reader" {
     const top: tp.Grease = .{ .n = std.math.maxInt(u32) };
     _ = try tp.write(&out, &p, .client, top);
 }
+
+test "preferred_address from a server whose own connection ID is empty is refused" {
+    var p: Parameters = .{
+        .initial_source_connection_id = .{},
+        .preferred_address = .{ .cid = try types.Cid.init("x"), .reset_token = @splat(2) },
+    };
+    var buf: [128]u8 = undefined;
+    try testing.expectError(error.Unencodable, tp.write(&buf, &p, .server, null));
+    p.initial_source_connection_id = try types.Cid.init("y");
+    const n = try tp.write(&buf, &p, .server, null);
+    // The same octets with that identifier emptied: parameter 0x0f, its length, its one octet.
+    const at = std.mem.find(u8, buf[0..n], &.{ 0x0f, 1, 'y' }).?;
+    buf[at + 1] = 0;
+    std.mem.copyForwards(u8, buf[at + 2 .. n - 1], buf[at + 3 .. n]);
+    try testing.expectError(error.BadValue, tp.parse(buf[0 .. n - 1], .server));
+    // Without the address it may be empty.
+    p.preferred_address = null;
+    p.initial_source_connection_id = .{};
+    _ = try tp.parse(buf[0..try tp.write(&buf, &p, .server, null)], .server);
+}
+
+test "version_information: the list is walked" {
+    var list: [8]u8 = undefined;
+    const v: tp.VersionInformation = .{ .chosen = 1, .available = try tp.encodeVersions(&list, &.{ 0x6b3343cf, 1 }) };
+    var it = v.iterator();
+    try testing.expectEqual(@as(?u32, 0x6b3343cf), it.next());
+    try testing.expectEqual(@as(?u32, 1), it.next());
+    try testing.expectEqual(@as(?u32, null), it.next());
+}

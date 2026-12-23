@@ -47,6 +47,34 @@ pub const Kind = enum {
     /// CONNECTION_CLOSE of type 0x1d.
     application_close,
     handshake_done,
+
+    /// The lowest frame type of the kind, for the Frame Type field of CONNECTION_CLOSE (§19.19)
+    /// when the frame was not received. A received one has its exact type in `Iterator.frame_type`.
+    pub fn wireType(k: Kind) u62 {
+        return switch (k) {
+            .padding => 0x00,
+            .ping => 0x01,
+            .ack => 0x02,
+            .reset_stream => 0x04,
+            .stop_sending => 0x05,
+            .crypto => 0x06,
+            .new_token => 0x07,
+            .stream => 0x08,
+            .max_data => 0x10,
+            .max_stream_data => 0x11,
+            .max_streams => 0x12,
+            .data_blocked => 0x14,
+            .stream_data_blocked => 0x15,
+            .streams_blocked => 0x16,
+            .new_connection_id => 0x18,
+            .retire_connection_id => 0x19,
+            .path_challenge => 0x1a,
+            .path_response => 0x1b,
+            .connection_close => 0x1c,
+            .application_close => 0x1d,
+            .handshake_done => 0x1e,
+        };
+    }
 };
 
 /// Packet numbers `smallest` to `largest`, both included.
@@ -598,6 +626,9 @@ pub const Iterator = struct {
     payload: []const u8,
     pos: usize = 0,
     done: bool = false,
+    /// The frame type, as received, of the frame `next` returned or refused last: what
+    /// CONNECTION_CLOSE names when `rules.allowed` says no, or after an error.
+    frame_type: u62 = 0,
 
     pub fn init(payload: []const u8) Iterator {
         return .{ .payload = payload };
@@ -606,7 +637,16 @@ pub const Iterator = struct {
     /// The next frame, null after the last. An error ends the walk: the connection closes.
     pub fn next(it: *Iterator) Error!?Frame {
         if (it.done or (it.pos != 0 and it.pos >= it.payload.len)) return null;
-        const p = parse(it.payload[it.pos..]) catch |err| {
+        const rest = it.payload[it.pos..];
+        it.frame_type = if (rest.len == 0)
+            0
+        else if (rest[0] < 0x40)
+            rest[0]
+        else if (varint.read(rest)) |r|
+            r.value
+        else |_|
+            0;
+        const p = parse(rest) catch |err| {
             it.done = true;
             return err;
         };

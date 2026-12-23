@@ -90,7 +90,7 @@ fn initialPayload() u64 {
 }
 
 /// Header, then every frame, ACK ranges included. `pn_len` is taken as 2, as written.
-fn read(datagram: []const u8) u64 {
+fn read(datagram: []u8) u64 {
     var sum: u64 = 0;
     var walker = quic.packet.Walker.init(datagram, options);
     while (walker.next()) |packet| {

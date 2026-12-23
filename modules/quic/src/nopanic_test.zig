@@ -21,8 +21,10 @@ const opts = [_]packet.Options{
 
 /// Runs every parser; the values are used so that nothing is optimised away.
 fn all(bytes: []const u8) void {
+    var copy: [4096]u8 = undefined;
+    @memcpy(copy[0..bytes.len], bytes);
     for (opts) |o| {
-        var w = packet.Walker.init(bytes, o);
+        var w = packet.Walker.init(copy[0..bytes.len], o);
         while (w.next()) |p| std.mem.doNotOptimizeAway(p.bytes().len);
     }
     var it = frame.Iterator.init(bytes);

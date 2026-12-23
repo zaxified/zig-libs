@@ -52,7 +52,8 @@ A complete program that also builds the packet: [`example/main.zig`](example/mai
 
 ## Writing a packet in place
 
-`packet.writeLong` leaves the Length field two octets wide and `packet.setLength` patches it, so the
+`Walker` and `parse` take the receive buffer itself, mutable: header protection and the payload come
+off in place. `packet.writeLong` leaves the Length field two octets wide and `packet.setLength` patches it, so the
 header's size does not depend on the payload's. `frame.writeStreamHeader` writes everything before
 the data; `frame.maxStreamData(space, id, offset, explicit)` says how much data fits.
 

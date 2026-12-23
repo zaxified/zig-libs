@@ -54,6 +54,13 @@ caller's to apply between `packet` and `frame`.
   two `max…Data` functions let a sender put stream data straight behind the header.
 - **Header protection stays on.** A parser gives `pn_offset`; `pnLen`, `keyPhase` and `rules.checkReservedBits`
   are asked once the caller removed it.
+- **Packets are views of the caller's mutable buffer.** `parse` and `Walker.init` take `[]u8` and a packet's
+  `bytes` is mutable, so header protection and the AEAD work in place; a receiver owns its buffer, so there is no
+  const variant. Removing header protection changes the first octet and the packet number only; connection IDs,
+  token and `Walker.first_dcid` stay as read.
+- **What the next layer asks for**: `packet_number.read`/`decodeBytes` over the unmasked octets,
+  `rules.PacketType.of`/`ofLong`, `Iterator.frame_type` (the type as received, for CONNECTION_CLOSE) and
+  `Kind.wireType`, `packet.minPayload` for padding.
 
 ## Refusals and the codes they map to
 
@@ -78,14 +85,20 @@ Packet headers are not authenticated: no `packet.Error` closes a connection, the
   and is dropped (RFC 9001 §5.4.2), for short headers too.
 - `transport_params.max_unknown` = 64 unknown parameters in one extension; more is refused. Our choice: each is
   remembered to find a duplicate without allocating.
-- A walk over a datagram passes over a packet with another Destination Connection ID than the first (§12.2) and
-  ends at a packet it cannot read, recording why.
+- A walk over a datagram passes over a packet with another Destination Connection ID than the first (§12.2). A
+  packet that cannot be used but whose Length was read (under 20 octets, fixed bit clear, connection ID over 20) is
+  counted and passed too, and is the first one for that comparison if it comes first. The walk ends, recording
+  why, only where the end of a packet cannot be found.
+- `version_information.available` borrows from the extension `parse` was given; nothing else of the result does.
+  No fixed-capacity copy: a cap would drop versions.
 
 ## Choices where the RFC leaves one
 
 - RETIRE_CONNECTION_ID is refused in 0-RTT: table 3 lists it there, §12.5 says it cannot be sent there.
 - A Version Negotiation packet or an unknown version is read by the invariants alone: the fixed bit is not asked.
 - A Retry without a token is refused (§17.2.5.2).
+- A Version Negotiation packet is written with the bit 0x40 set (§17.2.1).
+- `preferred_address` from a server whose `initial_source_connection_id` is there and empty is refused (§18.2).
 - A zero fixed bit is accepted only with `Options.grease_bit` (RFC 9287).
 - Not checked here, the connection's task: that `initial_source_connection_id` and
   `original_destination_connection_id` are present and match the headers (§7.3), that an Initial from a server
@@ -97,8 +110,10 @@ Packet headers are not authenticated: no `packet.Error` closes a connection, the
   (headers and Retry; the payload of the Initials is filler, only the header is compared); frames and transport
   parameters serialized by quic-go v0.60.0, frozen in `src/quicgo_vectors.zig` and made by `tools/quicgo-vectors`.
   Each frame parses to the value and the value writes the same octets; for the parameters the sets of (identifier,
-  value) agree, quic-go writing one greased parameter more.
-- **Self:** the refusals and limits, from our reading of the RFCs.
+  value) agree, quic-go writing one greased parameter more. `version_information` and `grease_quic_bit` are not
+  in those vectors.
+- **Self:** the refusals and limits, from our reading of the RFCs, and the layout of `version_information` and
+  `grease_quic_bit`.
 
 **Anchor grade:** class A · oracle EXTERNAL
 

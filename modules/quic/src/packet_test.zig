@@ -7,6 +7,7 @@ const std = @import("std");
 const testing = std.testing;
 const quic_crypto = @import("quic-crypto");
 const packet = @import("packet.zig");
+const packet_number = @import("packet_number.zig");
 const Version = packet.Version;
 
 fn hex(comptime s: []const u8) [s.len / 2]u8 {
@@ -107,7 +108,7 @@ test "RFC 9001 and 9369 appendix A: Initial headers, protected and not, and writ
 }
 
 test "RFC 9001 A.5: a short header with an empty connection ID" {
-    const bytes = hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb");
+    var bytes = hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb");
     const p = try packet.parse(&bytes, opts);
     try testing.expectEqual(@as(usize, 1), p.short.pn_offset);
     try testing.expectEqual(bytes.len, p.short.bytes.len);
@@ -127,7 +128,9 @@ test "RFC 9001 and 9369 appendix A.4: Retry, whose tag quic-crypto verifies" {
         .{ .v = .v2, .bytes = &hex("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6"), .unused = 0xf },
     };
     for (retries) |r| {
-        const p = (try packet.parse(r.bytes, opts)).retry;
+        var wire: [64]u8 = undefined;
+        @memcpy(wire[0..r.bytes.len], r.bytes);
+        const p = (try packet.parse(wire[0..r.bytes.len], opts)).retry;
         try testing.expectEqual(r.v, p.version);
         try testing.expectEqual(@as(usize, 0), p.dcid.len);
         try testing.expectEqualSlices(u8, &scid8, p.scid);
@@ -290,8 +293,10 @@ test "unknown versions are read by the invariants alone, connection IDs up to 25
 test "Version Negotiation written and read" {
     var out: [600]u8 = undefined;
     const cid: [255]u8 = @splat(3);
-    const n = try packet.writeVersionNegotiation(&out, &cid, "xy", &.{ 1, 0x6b3343cf, 0x1a2a3a4a }, 0x7f);
+    const n = try packet.writeVersionNegotiation(&out, &cid, "xy", &.{ 1, 0x6b3343cf, 0x1a2a3a4a }, 0x3f);
     try testing.expectEqual(@as(u8, 0xff), out[0]);
+    _ = try packet.writeVersionNegotiation(out[n..], "", "", &.{1}, 0);
+    try testing.expectEqual(@as(u8, 0xc0), out[n]);
     var vn = (try packet.parse(out[0..n], opts)).version_negotiation;
     try testing.expectEqualSlices(u8, &cid, vn.dcid);
     try testing.expectEqualStrings("xy", vn.scid);
@@ -346,6 +351,87 @@ test "walk: coalesced packets, another connection ID passed over, a damaged pack
     try testing.expectEqual(@as(?packet.Packet, null), it.next());
     try testing.expectEqual(@as(?packet.Error, error.FixedBitClear), it.damaged);
 
-    it = packet.Walker.init("", o);
+    it = packet.Walker.init(&.{}, o);
     try testing.expectEqual(@as(?packet.Packet, null), it.next());
+}
+
+test "walk: a packet that cannot be used but has a Length is skipped, and its connection ID counts" {
+    var buf: [512]u8 = @splat(0);
+    const o: packet.Options = .{ .short_dcid_len = 4 };
+    // Three Handshake packets of 24 octets of payload each; the first is then spoiled.
+    const Spoil = enum { runt, fixed_bit, long_cid };
+    for ([_]Spoil{ .runt, .fixed_bit, .long_cid }) |spoil| {
+        var n: usize = 0;
+        if (spoil == .long_cid) {
+            // 21 octets of connection ID, which `writeLong` refuses: built by hand.
+            const head = [_]u8{ 0xe0, 0, 0, 0, 1, 21 } ++ @as([21]u8, @splat('c')) ++ [_]u8{ 0, 0x40, 24 } ++ @as([24]u8, @splat(0));
+            @memcpy(buf[0..head.len], &head);
+            n = head.len;
+        } else {
+            n = try coalesce(&buf, &.{.handshake}, &.{"aaaa"});
+            if (spoil == .fixed_bit) buf[0] &= 0xbf else {
+                // Length 19: one octet short of the sample.
+                buf[n - 25 - 1] = 19;
+                n -= 24 + 1 - 19;
+            }
+        }
+        const same = if (spoil == .long_cid) "ccccccccccccccccccccc" else "aaaa";
+        const bad = n;
+        n += try coalesce(buf[n..], &.{.handshake}, &.{"aaaa"});
+        var it = packet.Walker.init(buf[0..n], o);
+        const got = it.next();
+        try testing.expectEqual(@as(usize, 1), it.skipped);
+        try testing.expectEqualStrings(same, it.first_dcid.?);
+        if (spoil == .long_cid) {
+            // What follows has another connection ID than the first packet.
+            try testing.expectEqual(@as(?packet.Packet, null), got);
+            try testing.expectEqual(@as(usize, 1), it.ignored);
+        } else {
+            try testing.expectEqual(@as(usize, n - bad), got.?.bytes().len);
+            try testing.expectEqual(@as(?packet.Packet, null), it.next());
+        }
+        try testing.expectEqual(@as(?packet.Error, null), it.damaged);
+    }
+
+    // A datagram of nothing but runts: each moves the walk, and the walk ends.
+    var runts: [8 * 8]u8 = @splat(0);
+    for (0..8) |i| @memcpy(runts[i * 8 ..][0..8], &[_]u8{ 0xe0, 0, 0, 0, 1, 0, 0, 0 });
+    var it = packet.Walker.init(&runts, o);
+    try testing.expectEqual(@as(?packet.Packet, null), it.next());
+    try testing.expectEqual(@as(usize, 8), it.skipped);
+    try testing.expectEqual(runts.len, it.pos);
+    try testing.expectEqual(@as(?packet.Error, null), it.damaged);
+    try testing.expectError(error.Malformed, packet.parse(&runts, o));
+}
+
+test "minPayload is what the parser asks for" {
+    var buf: [64]u8 = @splat(0);
+    for ([_]u3{ 1, 2, 3, 4 }) |pn_len| {
+        const w = try packet.writeShort(&buf, .{ .dcid = "", .pn = 0, .pn_len = pn_len });
+        const need = packet.minPayload(pn_len);
+        _ = try packet.parse(buf[0 .. w.len + need], opts);
+        try testing.expectError(error.Malformed, packet.parse(buf[0 .. w.len + need - 1], opts));
+    }
+}
+
+test "RFC 9001 A.3 twice in one datagram: header protection comes off in place, the walk goes on" {
+    const protected = hex("cf000000010008f067a5502a4262b5004075c0d9" ++ "5a48" ++ "2cd0991cd25b0aac406a5816b6394100");
+    const hp = hex("c206b8d9b9f0f37644430b490eeaa314");
+    var buf: [2 * 135]u8 = undefined;
+    for (0..2) |i| {
+        const one = padded(135, &protected);
+        @memcpy(buf[i * 135 ..][0..135], &one);
+    }
+    var it = packet.Walker.init(&buf, opts);
+    var count: usize = 0;
+    while (it.next()) |p| : (count += 1) {
+        const l = p.initial;
+        const mask = try quic_crypto.headerprot.computeMaskAes(&hp, l.bytes[l.pn_offset + 4 ..][0..16].*);
+        const removed = try quic_crypto.headerprot.remove(l.bytes, .long, l.pn_offset, mask);
+        try testing.expectEqualSlices(u8, &hex("c1000000010008f067a5502a4262b50040750001"), l.bytes[0 .. l.pn_offset + removed.pn_len]);
+        try testing.expectEqual(@as(u62, 1), try packet_number.decodeBytes(null, l.bytes[l.pn_offset..][0..removed.pn_len]));
+        try testing.expectEqualSlices(u8, &scid8, l.scid);
+        try testing.expectEqualStrings("", it.first_dcid.?);
+    }
+    try testing.expectEqual(@as(usize, 2), count);
 }

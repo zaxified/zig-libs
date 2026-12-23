@@ -15,6 +15,7 @@ const In = cursor.In;
 const Out = cursor.Out;
 const Side = types.Side;
 const Cid = types.Cid;
+const VersionIterator = @import("packet.zig").VersionIterator;
 
 /// Parameters with an identifier this list does not hold that are accepted in one extension. Each is
 /// remembered to find a duplicate, so their number needs a limit; this one is ours.
@@ -65,6 +66,10 @@ pub const VersionInformation = struct {
     /// Four octets per version, in the sender's order of preference. Borrowed from the input of
     /// `parse`; to write one, fill it with `encodeVersions`.
     available: []const u8,
+
+    pub fn iterator(v: *const VersionInformation) VersionIterator {
+        return .{ .rest = v.available };
+    }
 };
 
 /// Writes `versions` as `VersionInformation.available` holds them.
@@ -120,6 +125,9 @@ pub fn code(_: Error) TransportError {
 }
 
 /// Reads the extension `sender` sent. Unknown parameters are skipped.
+///
+/// `version_information.available` points into `bytes`, the only part of the result that does:
+/// before the TLS handshake buffer goes, copy it (or walk `iterator` and keep what is wanted).
 pub fn parse(bytes: []const u8, sender: Side) Error!Parameters {
     var p: Parameters = .{};
     var in: In = .{ .buf = bytes };
@@ -237,6 +245,8 @@ fn check(p: *const Parameters, sender: Side) Error!void {
     if (p.active_connection_id_limit < min_active_connection_id_limit) return error.BadValue;
     // §18.2: a preferred address needs a connection ID of at least one octet.
     if (p.preferred_address) |a| if (a.cid.len == 0 or a.cid.len > types.max_cid_len) return error.BadValue;
+    // §18.2: and a server that itself uses an empty connection ID must not send one.
+    if (p.preferred_address != null) if (p.initial_source_connection_id) |c| if (c.len == 0) return error.BadValue;
     if (p.version_information) |v| {
         if (v.chosen == 0 or v.available.len % 4 != 0) return error.BadValue;
         var found = false;

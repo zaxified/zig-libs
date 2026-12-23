@@ -42,6 +42,21 @@ pub fn write(out: []u8, full: u62, n: u3) Error!void {
     }
 }
 
+/// The value of the 1 to 4 octets of a packet number, header protection removed.
+pub fn read(octets: []const u8) Error!u32 {
+    if (octets.len < 1 or octets.len > 4) return error.PacketNumberOutOfRange;
+    var v: u32 = 0;
+    for (octets) |b| v = v << 8 | b;
+    return v;
+}
+
+/// `decode` from the octets themselves: after `headerprot.remove` they are
+/// `bytes[pn_offset..][0..removed.pn_len]`.
+pub fn decodeBytes(largest: ?u62, octets: []const u8) Error!u62 {
+    const truncated = try read(octets);
+    return decode(largest, truncated, @intCast(octets.len));
+}
+
 /// Recovers the full number from the `n` octets `truncated` (RFC 9000 appendix A.3). `largest` is the
 /// highest number processed in the same space, null if none. An `n` outside 1..4 is taken as 4.
 pub fn decode(largest: ?u62, truncated: u32, n: u3) u62 {
@@ -108,6 +123,15 @@ test "decode: the window is centred on the expected number, and stays inside 0..
     // The number after the last one does not exist: the last is given.
     try testing.expectEqual(@as(u62, max), decode(max, 0x00, 1));
     try testing.expectEqual(@as(u62, 0x12345678), decode(null, 0x12345678, 0));
+}
+
+test "read and decodeBytes take one to four octets" {
+    try testing.expectEqual(@as(u32, 0x9b), try read(&.{0x9b}));
+    try testing.expectEqual(@as(u32, 0x01020304), try read(&.{ 1, 2, 3, 4 }));
+    try testing.expectError(error.PacketNumberOutOfRange, read(""));
+    try testing.expectError(error.PacketNumberOutOfRange, read(&.{ 1, 2, 3, 4, 5 }));
+    try testing.expectEqual(@as(u62, 0xa82f9b32), try decodeBytes(0xa82f30ea, &.{ 0x9b, 0x32 }));
+    try testing.expectError(error.PacketNumberOutOfRange, decodeBytes(null, ""));
 }
 
 test "what encodedLen chooses, decode recovers, for reordered receivers" {

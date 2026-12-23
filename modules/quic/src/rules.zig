@@ -11,7 +11,33 @@ const TransportError = @import("error_code.zig").TransportError;
 const Kind = frame.Kind;
 
 /// The packet types that carry frames.
-pub const PacketType = enum { initial, zero_rtt, handshake, one_rtt };
+pub const PacketType = enum {
+    initial,
+    zero_rtt,
+    handshake,
+    one_rtt,
+
+    /// The type of a parsed packet, null for those that carry no frames.
+    pub fn of(tag: std.meta.Tag(packet_header.Packet)) ?PacketType {
+        return switch (tag) {
+            .initial => .initial,
+            .zero_rtt => .zero_rtt,
+            .handshake => .handshake,
+            .short => .one_rtt,
+            .retry, .version_negotiation, .unknown_version => null,
+        };
+    }
+
+    /// The same for the type a long header is written with.
+    pub fn ofLong(t: packet_header.LongType) ?PacketType {
+        return switch (t) {
+            .initial => .initial,
+            .zero_rtt => .zero_rtt,
+            .handshake => .handshake,
+            .retry => null,
+        };
+    }
+};
 
 const Set = struct { initial: bool = false, zero_rtt: bool = false, handshake: bool = false, one_rtt: bool = false };
 
@@ -91,7 +117,7 @@ pub const violation: TransportError = .protocol_violation;
 
 const testing = std.testing;
 
-test "table 3 of RFC 9000, row by row (I, 0, H, 1 as printed there)" {
+test "table 3 of RFC 9000, row by row (I, 0, H, 1; RETIRE_CONNECTION_ID without 0-RTT, as §12.5 has it)" {
     const rows = [_]struct { k: Kind, pkts: *const [4]u8 }{
         .{ .k = .padding, .pkts = "I0H1" },             .{ .k = .ping, .pkts = "I0H1" },
         .{ .k = .ack, .pkts = "I_H1" },                 .{ .k = .reset_stream, .pkts = "_0_1" },
@@ -114,6 +140,19 @@ test "table 3 of RFC 9000, row by row (I, 0, H, 1 as printed there)" {
             try testing.expectEqual(want and p != .zero_rtt, allowed(row.k, p, .server));
         }
     }
+}
+
+test "packet types of parsed packets and of long headers" {
+    try testing.expectEqual(@as(?PacketType, .initial), PacketType.of(.initial));
+    try testing.expectEqual(@as(?PacketType, .zero_rtt), PacketType.of(.zero_rtt));
+    try testing.expectEqual(@as(?PacketType, .handshake), PacketType.of(.handshake));
+    try testing.expectEqual(@as(?PacketType, .one_rtt), PacketType.of(.short));
+    for ([_]std.meta.Tag(packet_header.Packet){ .retry, .version_negotiation, .unknown_version }) |t|
+        try testing.expectEqual(@as(?PacketType, null), PacketType.of(t));
+    try testing.expectEqual(@as(?PacketType, .initial), PacketType.ofLong(.initial));
+    try testing.expectEqual(@as(?PacketType, .zero_rtt), PacketType.ofLong(.zero_rtt));
+    try testing.expectEqual(@as(?PacketType, .handshake), PacketType.ofLong(.handshake));
+    try testing.expectEqual(@as(?PacketType, null), PacketType.ofLong(.retry));
 }
 
 test "ack-eliciting, probing, in flight" {

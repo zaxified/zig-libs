@@ -67,14 +67,14 @@ pub const Long = struct {
     /// Where the protected packet number starts in `bytes`.
     pn_offset: usize,
     /// The whole packet, from the first octet to the end its Length gives.
-    bytes: []const u8,
+    bytes: []u8,
 };
 
 pub const Short = struct {
     dcid: []const u8,
     pn_offset: usize,
     /// The whole rest of the datagram.
-    bytes: []const u8,
+    bytes: []u8,
 };
 
 pub const Retry = struct {
@@ -84,7 +84,7 @@ pub const Retry = struct {
     token: []const u8,
     /// To be checked with `quic_crypto.verifyRetryTag` over `bytes`.
     tag: *const [retry_tag_len]u8,
-    bytes: []const u8,
+    bytes: []u8,
 };
 
 /// RFC 8999 §6: connection IDs up to 255 octets.
@@ -93,7 +93,7 @@ pub const VersionNegotiation = struct {
     scid: []const u8,
     /// Four octets per version, at least one.
     versions: []const u8,
-    bytes: []const u8,
+    bytes: []u8,
 
     pub fn iterator(v: *const VersionNegotiation) VersionIterator {
         return .{ .rest = v.versions };
@@ -116,7 +116,7 @@ pub const Unknown = struct {
     /// Up to 255 octets.
     dcid: []const u8,
     scid: []const u8,
-    bytes: []const u8,
+    bytes: []u8,
 };
 
 pub const Packet = union(enum) {
@@ -129,7 +129,7 @@ pub const Packet = union(enum) {
     unknown_version: Unknown,
 
     /// The octets of this packet within its datagram.
-    pub fn bytes(p: *const Packet) []const u8 {
+    pub fn bytes(p: *const Packet) []u8 {
         return switch (p.*) {
             inline else => |*v| v.bytes,
         };
@@ -144,7 +144,20 @@ pub const Packet = union(enum) {
 
 /// Reads the packet at the start of `datagram`. Its `bytes` say how far it reaches: less than the
 /// datagram only for Initial, 0-RTT and Handshake packets, which carry a Length.
-pub fn parse(datagram: []const u8, options: Options) Error!Packet {
+///
+/// `bytes` is the caller's own buffer, mutable so that protection comes off in place.
+/// `quic_crypto.headerprot.remove` changes the first octet and the packet number at `pn_offset` and
+/// nothing else, so the connection IDs, the token and `Walker.first_dcid` stay valid over it.
+pub fn parse(datagram: []u8, options: Options) Error!Packet {
+    var skip: ?Skip = null;
+    return read(datagram, options, &skip);
+}
+
+/// A packet that cannot be used but whose end is known.
+const Skip = struct { len: usize, dcid: []const u8 };
+
+/// `parse`, which also says in `skip` where a refused packet ends, when its Length tells.
+fn read(datagram: []u8, options: Options, skip: *?Skip) Error!Packet {
     var in: In = .{ .buf = datagram };
     const first = try in.byte();
     if (first & long_form == 0) {
@@ -168,11 +181,17 @@ pub fn parse(datagram: []const u8, options: Options) Error!Packet {
     const version = Version.fromWire(wire) orelse
         return .{ .unknown_version = .{ .version = wire, .dcid = dcid, .scid = scid, .bytes = datagram } };
 
-    if (first & fixed == 0 and !options.grease_bit) return error.FixedBitClear;
-    if (dcid.len > types.max_cid_len or scid.len > types.max_cid_len) return error.CidTooLong;
+    // What makes a packet of a known version unusable. With a Length the next one is still found.
+    const unusable: ?Error = if (first & fixed == 0 and !options.grease_bit)
+        error.FixedBitClear
+    else if (dcid.len > types.max_cid_len or scid.len > types.max_cid_len)
+        error.CidTooLong
+    else
+        null;
 
     const kind = version.longPacketTypeFromBits(@truncate(first >> 4));
     if (kind == .retry) {
+        if (unusable) |err| return err;
         const tail = in.rest();
         // At least one octet of token (§17.2.5.2: a client discards an empty one) and the tag.
         if (tail.len <= retry_tag_len) return error.Malformed;
@@ -186,10 +205,19 @@ pub fn parse(datagram: []const u8, options: Options) Error!Packet {
         } };
     }
 
-    const token: []const u8 = if (kind == .initial) try in.bytes(try in.int()) else &.{};
-    const length = try in.int();
-    if (length > in.left()) return error.Truncated;
-    if (length < min_protected_len) return error.Malformed;
+    const token: []const u8 = if (kind == .initial) blk: {
+        const n = in.int() catch |err| return unusable orelse err;
+        break :blk in.bytes(n) catch |err| return unusable orelse err;
+    } else &.{};
+    const length = in.int() catch |err| return unusable orelse err;
+    if (length > in.left()) return unusable orelse error.Truncated;
+    const end = in.pos + @as(usize, @intCast(length));
+    var refused = unusable;
+    if (refused == null and length < min_protected_len) refused = error.Malformed;
+    if (refused) |err| {
+        skip.* = .{ .len = end, .dcid = dcid };
+        return err;
+    }
     const pn_offset = in.pos;
     const header: Long = .{
         .version = version,
@@ -197,7 +225,7 @@ pub fn parse(datagram: []const u8, options: Options) Error!Packet {
         .scid = scid,
         .token = token,
         .pn_offset = pn_offset,
-        .bytes = datagram[0 .. pn_offset + @as(usize, @intCast(length))],
+        .bytes = datagram[0..end],
     };
     return switch (kind) {
         .initial => .{ .initial = header },
@@ -208,27 +236,39 @@ pub fn parse(datagram: []const u8, options: Options) Error!Packet {
 }
 
 /// The packets coalesced in one datagram (§12.2). A packet whose Destination Connection ID differs
-/// from that of the first is passed over. A packet that cannot be read ends the walk: without its
-/// Length nothing after it can be found. Neither is an error of the connection.
+/// from that of the first is passed over. So is one that cannot be used (too short, fixed bit clear,
+/// connection ID too long) but whose Length says where the next begins; its Destination Connection ID
+/// counts if it is the first. Where the end of a packet cannot be found, the walk ends. None of this
+/// is an error of the connection.
 pub const Walker = struct {
-    datagram: []const u8,
+    datagram: []u8,
     options: Options,
     pos: usize = 0,
     first_dcid: ?[]const u8 = null,
     /// Why the walk ended early, for statistics. Null after a datagram read to its end.
     damaged: ?Error = null,
+    /// Unusable packets the walk went past.
+    skipped: usize = 0,
     /// Packets passed over for another Destination Connection ID.
     ignored: usize = 0,
 
-    pub fn init(datagram: []const u8, options: Options) Walker {
+    pub fn init(datagram: []u8, options: Options) Walker {
         return .{ .datagram = datagram, .options = options };
     }
 
     pub fn next(w: *Walker) ?Packet {
         while (w.damaged == null and w.pos < w.datagram.len) {
-            const p = parse(w.datagram[w.pos..], w.options) catch |err| {
-                w.damaged = err;
-                return null;
+            var skip: ?Skip = null;
+            const p = read(w.datagram[w.pos..], w.options, &skip) catch |err| {
+                const s = skip orelse {
+                    w.damaged = err;
+                    return null;
+                };
+                // A skipped packet holds at least its header, so the walk moves.
+                w.pos += s.len;
+                if (w.first_dcid == null) w.first_dcid = s.dcid;
+                w.skipped += 1;
+                continue;
             };
             // Every parsed packet holds at least its first octet, so the walk moves.
             w.pos += p.bytes().len;
@@ -332,6 +372,13 @@ pub fn setLength(buf: []u8, w: Written, payload_len: usize) WriteError!void {
     std.mem.writeInt(u16, buf[w.pn_offset - length_width ..][0..length_width], 0x4000 | length, .big);
 }
 
+/// The fewest payload octets, AEAD tag included, a packet with a packet number of `pn_len` octets
+/// needs so that a receiver can sample its header protection (RFC 9001 §5.4.2). The writers below do
+/// not see the payload: a sender pads to this.
+pub fn minPayload(pn_len: u3) usize {
+    return min_protected_len - @as(usize, pn_len);
+}
+
 pub const ShortHeader = struct {
     dcid: []const u8,
     pn: u62,
@@ -379,11 +426,13 @@ pub fn writeRetry(buf: []u8, version: Version, dcid: []const u8, scid: []const u
     return out.pos;
 }
 
-/// A Version Negotiation packet (RFC 8999 §6). `unused` are the seven low bits of the first octet.
-pub fn writeVersionNegotiation(buf: []u8, dcid: []const u8, scid: []const u8, versions: []const u32, unused: u7) WriteError!usize {
+/// A Version Negotiation packet (RFC 8999 §6). The bit 0x40 is set, as a server should where QUIC
+/// shares a port with other protocols (RFC 9000 §17.2.1); `unused`, the six bits under it, should be
+/// random.
+pub fn writeVersionNegotiation(buf: []u8, dcid: []const u8, scid: []const u8, versions: []const u32, unused: u6) WriteError!usize {
     if (dcid.len > 255 or scid.len > 255 or versions.len == 0) return error.Unencodable;
     var out: Out = .{ .buf = buf };
-    try out.byte(long_form | @as(u8, unused));
+    try out.byte(long_form | fixed | @as(u8, unused));
     try out.bytes(&.{ 0, 0, 0, 0 });
     try out.byte(@intCast(dcid.len));
     try out.bytes(dcid);

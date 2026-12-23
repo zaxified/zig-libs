@@ -9,3 +9,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   packet numbers, headers with coalescing, every frame, the frame-by-packet-type table, transport
   parameters. No connection yet. Verified against the RFC 9000, 9001 and 9369 appendices and against
   octets written by quic-go.
+- **2026-12-23** — Before the first release, after review: parsed packets are views of a mutable
+  buffer; a coalesced walk goes past an unusable packet that has a Length; `packet_number.read` and
+  `decodeBytes`, `rules.PacketType.of`, `Iterator.frame_type`, `Kind.wireType`, `packet.minPayload`
+  and an iterator over `version_information`; Version Negotiation sets 0x40; a `preferred_address`
+  from a server with an empty connection ID is refused.

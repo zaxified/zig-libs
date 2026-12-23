@@ -5,10 +5,11 @@
 //! `QUIC_FUZZ=<runs>[,<first seed>]` runs the harnesses (testkit's fuzz driver; `_ONLY` selects one
 //! by name). Under the driver each builds structured input and damages it; under `zig build --fuzz`
 //! the input goes to the parsers as it is.
-//! - `quic-datagram`: coalesced datagrams of every header form, then damaged: the walk ends, every
-//!   slice lies inside its packet, an undamaged datagram gives the packets it was made of.
-//! - `quic-frames`: frames of every kind with arbitrary field values: `write` succeeds exactly when
-//!   the result parses, to the same value; damaged payloads parse or fail, and what parses is written
+//! - `quic-datagram`: coalesced datagrams of every header form, then damaged: the walk ends, having
+//!   used up the datagram unless it says why not, every slice lies inside its packet, an undamaged
+//!   datagram gives the packets it was made of.
+//! - `quic-frames`: frames of every kind with arbitrary field values: what `write` accepts parses
+//!   back to the same value (what it refuses is not asked of the parser); damaged payloads parse or fail, and what parses is written
 //!   back no longer and reads the same.
 //! - `quic-params`: transport parameters, the same two ways.
 //! - `quic-pn`: packet numbers through `encodedLen`, `write` and `decode`.
@@ -83,14 +84,17 @@ fn inside(whole: []const u8, part: []const u8) bool {
 
 // ── quic-datagram ───────────────────────────────────────────────────────────
 
-const DgLabel = enum { initial, zero_rtt, handshake, short, retry, version_negotiation, unknown_version, intact, damaged, ignored_dcid, walk_refused };
+const DgLabel = enum { initial, zero_rtt, handshake, short, retry, version_negotiation, unknown_version, intact, damaged, ignored_dcid, walk_refused, skipped };
 const Dg = Marker(DgLabel);
 
-fn checkWalk(datagram: []const u8, options: packet.Options) !usize {
+fn checkWalk(datagram: []u8, options: packet.Options) !usize {
     var w = packet.Walker.init(datagram, options);
     var count: usize = 0;
     var end: usize = 0;
+    var moved: usize = 0;
     while (w.next()) |p| {
+        if (w.pos <= moved) return error.WalkDoesNotMove;
+        moved = w.pos;
         count += 1;
         if (count > datagram.len) return error.WalkDoesNotEnd;
         const b = p.bytes();
@@ -128,6 +132,10 @@ fn checkWalk(datagram: []const u8, options: packet.Options) !usize {
     }
     if (w.ignored > 0) Dg.mark(.ignored_dcid);
     if (w.damaged != null) Dg.mark(.walk_refused);
+    if (w.skipped > 0) Dg.mark(.skipped);
+    // Every turn of the walk moves: it stops short of the end only where it says why.
+    if (w.damaged == null and w.pos != datagram.len) return error.WalkStopsShort;
+    if (w.skipped + w.ignored + count > datagram.len) return error.WalkDoesNotEnd;
     return count;
 }
 
@@ -161,9 +169,17 @@ pub fn fuzzDatagram(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                 };
                 const token: []const u8 = if (t == .initial) other[0..src.index(9)] else "";
                 const w = try packet.writeLong(out, .{ .version = version, .type = t, .dcid = d, .scid = other[0..src.index(9)], .token = token, .pn = number(src), .pn_len = src.valueRangeAtMost(u3, 1, 4) });
-                try packet.setLength(out, w, payload);
-                src.bytes(out[w.len..][0..payload]);
-                pos += w.len + payload;
+                // Now and then a runt: too short to sample, and the walk goes past it.
+                const runt = src.index(8) == 0;
+                const size = if (runt) src.index(packet.minPayload(@intCast(w.len - w.pn_offset))) else payload;
+                try packet.setLength(out, w, size);
+                src.bytes(out[w.len..][0..size]);
+                pos += w.len + size;
+                if (runt) {
+                    if (first_dcid == null) first_dcid = d;
+                    if (pos > 700) break;
+                    continue;
+                }
             },
             3 => {
                 const w = try packet.writeShort(out, .{ .dcid = d, .pn = number(src), .pn_len = src.valueRangeAtMost(u3, 1, 4), .spin = src.value(bool), .key_phase = src.value(bool) });
@@ -178,7 +194,7 @@ pub fn fuzzDatagram(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!
                 ends = true;
             },
             5 => {
-                pos += try packet.writeVersionNegotiation(out, d, other[0..4], &.{ src.value(u32), 1 }, src.value(u7));
+                pos += try packet.writeVersionNegotiation(out, d, other[0..4], &.{ src.value(u32), 1 }, src.value(u6));
                 ends = true;
             },
             6 => {

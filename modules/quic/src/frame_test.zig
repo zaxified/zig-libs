@@ -237,3 +237,27 @@ test "a run of padding ends at the first other octet, wherever it stands" {
         }
     }
 }
+
+test "the iterator says which frame type it met, and each kind has its lowest" {
+    // STREAM with all three bits, ACK with ECN, an unknown type, a type written too long.
+    var it = frame.Iterator.init(&.{ 0x01, 0x13, 0x00, 0x0f, 4, 0, 0 });
+    _ = try it.next();
+    try testing.expectEqual(@as(u62, 0x01), it.frame_type);
+    _ = try it.next();
+    try testing.expectEqual(@as(u62, 0x13), it.frame_type);
+    _ = try it.next();
+    try testing.expectEqual(@as(u62, 0x0f), it.frame_type);
+    for ([_]struct { b: []const u8, t: u62, err: frame.Error }{
+        .{ .b = &.{ 0x40, 0x41 }, .t = 0x41, .err = error.UnknownFrame },
+        .{ .b = &.{ 0x40, 0x01 }, .t = 0x01, .err = error.NonMinimalType },
+        .{ .b = &.{0x21}, .t = 0x21, .err = error.UnknownFrame },
+        .{ .b = &.{0x40}, .t = 0, .err = error.Truncated },
+        .{ .b = "", .t = 0, .err = error.NoFrames },
+    }) |c| {
+        var bad = frame.Iterator.init(c.b);
+        try testing.expectError(c.err, bad.next());
+        try testing.expectEqual(c.t, bad.frame_type);
+    }
+    const lowest = [_]u62{ 0, 1, 2, 4, 5, 6, 7, 8, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e };
+    for (std.enums.values(frame.Kind), lowest) |k, want| try testing.expectEqual(want, k.wireType());
+}
