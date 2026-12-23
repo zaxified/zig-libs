@@ -143,8 +143,8 @@ pub const Place = struct {
 // ── common sheets ───────────────────────────────────────────────────────────
 
 pub const Mark = enum {
-    /// The measures agree with a published template of others (not read from
-    /// the maker of the paper).
+    /// The measures are those of a published template of others (not read
+    /// from the maker of the paper); see SPEC and NOTICE.
     published,
     /// Margins computed as if the block of labels were centred on the paper.
     computed,
@@ -165,22 +165,32 @@ fn a4(left: f64, top: f64, width: f64, height: f64, pitch_x: f64, pitch_y: f64, 
 /// Common A4 sheets. None was measured on paper: print a test page and set
 /// the offset before printing on stock.
 pub const sheets = [_]Named{
-    .{ .name = "70x36", .codes = "Zweckform 3490", .mark = .published, .sheet = a4(0, 4.5, 70, 36, 70, 36, 3, 8) },
+    .{ .name = "70x36", .codes = "Zweckform 3490, Herma 4360", .mark = .published, .sheet = a4(0, 4.5, 70, 36, 70, 36, 3, 8) },
     .{ .name = "70x37", .codes = "Zweckform 3474", .mark = .published, .sheet = a4(0, 0, 70, 37.125, 70, 37.125, 3, 8) },
+    .{ .name = "70x41", .codes = "Zweckform 3481", .mark = .published, .sheet = a4(0, 5, 70, 41, 70, 41, 3, 7) },
     .{ .name = "70x42.3", .mark = .computed, .sheet = a4(0, 0.45, 70, 42.3, 70, 42.3, 3, 7) },
-    .{ .name = "105x37", .mark = .computed, .sheet = a4(0, 0.5, 105, 37, 105, 37, 2, 8) },
-    .{ .name = "105x42.3", .mark = .computed, .sheet = a4(0, 0.45, 105, 42.3, 105, 42.3, 2, 7) },
-    .{ .name = "105x48", .mark = .computed, .sheet = a4(0, 4.5, 105, 48, 105, 48, 2, 6) },
+    .{ .name = "105x37", .codes = "Herma 4620", .mark = .published, .sheet = a4(0, 0, 105, 37.04, 105, 37.04, 2, 8) },
+    .{ .name = "105x42.3", .codes = "Herma 4625", .mark = .published, .sheet = a4(0, 0, 105, 42.3, 105, 42.3, 2, 7) },
+    .{ .name = "105x48", .codes = "Herma 4457", .mark = .published, .sheet = a4(0, 5.5, 105, 48, 105, 48, 2, 6) },
     .{ .name = "105x74", .mark = .computed, .sheet = a4(0, 0.5, 105, 74, 105, 74, 2, 4) },
     .{ .name = "105x148.5", .mark = .computed, .sheet = a4(0, 0, 105, 148.5, 105, 148.5, 2, 2) },
     .{ .name = "210x297", .mark = .computed, .sheet = a4(0, 0, 210, 297, 210, 297, 1, 1) },
     .{ .name = "52.5x29.7", .mark = .computed, .sheet = a4(0, 0, 52.5, 29.7, 52.5, 29.7, 4, 10) },
-    .{ .name = "48.5x25.4", .mark = .computed, .sheet = a4(8, 21.5, 48.5, 25.4, 48.5, 25.4, 4, 10) },
-    .{ .name = "L7160", .codes = "Avery L7160, J8160", .mark = .published, .sheet = a4(7.25, 15.15, 63.5, 38.1, 66, 38.1, 3, 7) },
-    .{ .name = "L7163", .codes = "Avery L7163", .mark = .published, .sheet = a4(4.65, 15.15, 99.1, 38.1, 101.6, 38.1, 2, 7) },
-    .{ .name = "L7165", .codes = "Avery L7165, J8165", .mark = .published, .sheet = a4(4.67, 13.05, 99.1, 67.7, 101.6, 67.73, 2, 4) },
-    .{ .name = "L7651", .codes = "Avery L7651", .mark = .published, .sheet = a4(4.7, 10.9, 38.1, 21.2, 40.6, 21.2, 5, 13) },
+    .{ .name = "48.3x25.4", .codes = "Herma 4102", .mark = .published, .sheet = a4(8.5, 8.5, 48.3, 25.4, 48.3, 25.4, 4, 11) },
+    .{ .name = "48.5x25.4", .codes = "Zweckform 4780", .mark = .published, .sheet = a4(8.11, 19.01, 48.5, 25.4, 48.5, 25.4, 4, 10) },
+    .{ .name = "63.5x29.6", .codes = "Herma 4098", .mark = .published, .sheet = a4(7.8, 15.5, 63.5, 29.6, 66.5, 29.6, 3, 9) },
+    .{ .name = "63.5x38.1", .codes = "Herma 4103", .mark = .published, .sheet = a4(6.75, 15.5, 63.5, 38.1, 66.5, 38.1, 3, 7) },
+    .{ .name = "96x50.8", .codes = "Herma 4099", .mark = .published, .sheet = a4(8, 21.5, 96, 50.8, 99, 50.8, 2, 5) },
+    .{ .name = "L4770", .codes = "Avery L4770, J8654, L7654", .mark = .published, .sheet = a4(10, 22, 45.7, 25.4, 48.5, 25.4, 4, 10) },
     .{ .name = "L7159", .codes = "Avery L7159", .mark = .computed, .sheet = a4(7.25, 12.9, 63.5, 33.9, 66, 33.9, 3, 8) },
+    .{ .name = "L7160", .codes = "Avery L7160, J8160", .mark = .published, .sheet = a4(7.25, 15.15, 63.5, 38.1, 66, 38.1, 3, 7) },
+    .{ .name = "L7161", .codes = "Avery L7161, J8161", .mark = .published, .sheet = a4(7.41, 8.11, 63.57, 46.74, 65.93, 46.74, 3, 6) },
+    .{ .name = "L7162", .codes = "Avery L7162", .mark = .published, .sheet = a4(3.99, 12.98, 99.1, 33.9, 102.48, 33.9, 2, 8) },
+    .{ .name = "L7163", .codes = "Avery L7163", .mark = .published, .sheet = a4(4.65, 15.15, 99.1, 38.1, 101.6, 38.1, 2, 7) },
+    .{ .name = "L7164", .codes = "Avery L7164, J8164", .mark = .published, .sheet = a4(7.35, 3.53, 63.5, 71.98, 66, 71.98, 3, 4) },
+    .{ .name = "L7165", .codes = "Avery L7165, J8165", .mark = .published, .sheet = a4(4.67, 13.05, 99.1, 67.7, 101.6, 67.73, 2, 4) },
+    .{ .name = "L7169", .codes = "Avery L7169", .mark = .published, .sheet = a4(5.01, 7.06, 99.1, 138.99, 101.49, 138.99, 2, 2) },
+    .{ .name = "L7651", .codes = "Avery L7651, L8651, J8651", .mark = .published, .sheet = a4(4.7, 10.9, 38.1, 21.2, 40.6, 21.2, 5, 13) },
 };
 
 /// The sheet of this `name` in `sheets`.
@@ -213,6 +223,22 @@ test "a computed margin is the centred one" {
         const bottom = sh.paper_height - (origin(sh.top, sh.pitch_y, sh.rows - 1) + sh.height);
         try testing.expectApproxEqAbs(sh.left, right, 0.11);
         try testing.expectApproxEqAbs(sh.top, bottom, 0.11);
+    }
+}
+
+test "the last label of sheets with their own margins and gaps" {
+    // Catches a pitch or margin put in the wrong column of the table.
+    for ([_]struct { []const u8, f64, f64 }{
+        .{ "48.3x25.4", 153.4, 262.5 },
+        .{ "63.5x29.6", 140.8, 252.3 },
+        .{ "96x50.8", 107, 224.7 },
+        .{ "L7162", 106.47, 250.28 },
+        .{ "L7169", 106.5, 146.05 },
+    }) |want| {
+        const s = find(want[0]).?.sheet;
+        const p = try s.place(s.perSheet() - 1, .{});
+        try testing.expectApproxEqAbs(want[1], p.x, 1e-9);
+        try testing.expectApproxEqAbs(want[2], p.y, 1e-9);
     }
 }
 
@@ -254,8 +280,8 @@ test "pages: none for no labels, a full sheet is one, one more is two" {
 test "offsets move every label; more than the limit or not a number is refused" {
     const s = find("48.5x25.4").?.sheet;
     const p = try s.place(0, .{ .offset_x = -1.5, .offset_y = 2 });
-    try testing.expectEqual(@as(f64, 6.5), p.x);
-    try testing.expectEqual(@as(f64, 23.5), p.y);
+    try testing.expectApproxEqAbs(@as(f64, 6.61), p.x, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 21.01), p.y, 1e-9);
     _ = try s.place(0, .{ .offset_x = -10, .offset_y = 10 });
     try testing.expectError(error.BadOffset, s.place(0, .{ .offset_x = 10.5 }));
     try testing.expectError(error.BadOffset, s.place(0, .{ .offset_y = std.math.nan(f64) }));

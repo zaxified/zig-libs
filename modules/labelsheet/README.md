@@ -27,7 +27,7 @@ for (0..count) |n| {
 - `start` is counted in the printing order and applies to the first sheet only.
 - An offset (the printer pulling the paper a millimetre off) is at most 10 mm and may move a label past the paper.
 
-⚠ **The built-in measures were not checked on paper.** Each is marked `published` (agrees with a template published by
+⚠ **The built-in measures were not checked on paper.** Each is marked `published` (taken from a template published by
 others, not read from the maker) or `computed` (margins as if the block of labels were centred). Print a test page.
 Labels that reach the edge of the paper lose what falls in the strip a printer cannot print: keep the text inside.
 
@@ -37,4 +37,5 @@ Labels that reach the edge of the paper lose what falls in the strip a printer c
 scripts/modtest labelsheet
 ```
 
-Provenance: original work of the zig-libs authors (MIT). No code was ported; the sheet measures are facts, see SPEC.
+Provenance: the code is original work of the zig-libs authors (MIT), nothing was ported. Most built-in sheet measures are
+from the gLabels template database; its terms are in [`NOTICE`](NOTICE), the details in SPEC.

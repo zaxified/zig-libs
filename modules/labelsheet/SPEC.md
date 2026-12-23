@@ -30,20 +30,31 @@ negative; labels may not overlap or end beyond the paper (0.001 mm of slack for 
 
 ## Where the built-in measures come from
 
-Looked up 2026-12-23; **none from a maker's own dimension sheet and none measured on paper**.
+The template database of gLabels, repository <https://github.com/jimevins/glabels-qt>, commit
+`0f8bad33b5a96bb10c72b52dd465812b24a57b85`, files `templates/{avery,zweckform,herma}-iso-templates.xml`, under the
+permissive licence of that directory (`templates/LICENSE`, reproduced in [`NOTICE`](NOTICE); the programs beside it are
+under another licence and were not opened). Points are converted to mm and rounded to 0.01. **No measure comes from a
+maker's own dimension sheet and none was measured on paper.**
 
-| Sheet | Mark | Source |
+| Sheet | Mark | Source and doubts |
 |---|---|---|
-| 70x36, 70x37 | published | the Zweckform 3490 / 3474 templates of gLabels (`templates/zweckform-iso-templates.xml`): equal, within 0.1 mm for 3490 |
-| L7160 | published | third-party template pages: top 15.15, side about 7.2, pitch 66; gLabels has 0.3 mm more on each margin |
-| L7163 | published | third-party template pages: side 4.65..4.7, pitch 101.6; gLabels' 3.35 / 103 is off centre and was not taken |
-| L7165, L7651 | published | gLabels (`avery-iso-templates.xml`), which agrees with the size and the centred margins |
-| L7159 | computed | size from shops; margins computed |
-| the others | computed | sizes from shops; margins computed |
+| 70x36 | published | Herma 4360 (4.5 top); Zweckform 3490 has 4.43 |
+| 70x37 | published | Zweckform 3474 |
+| 70x41, 48.3x25.4, 63.5x29.6, 96x50.8 | published | Zweckform 3481; Herma 4102, 4098, 4099 |
+| 63.5x38.1 | published | Herma 4103: size of L7160, other margins |
+| 105x37 | published | Herma 4620, which says 105.13 wide: that ends beyond A4, so 105 is used |
+| 105x42.3 | published | Herma 4625: top 0, so 0.9 mm are left at the foot |
+| 105x48 | published | Herma 4457: top 5.5, off centre by 1 mm |
+| 48.5x25.4 | published | Zweckform 4780: top 19.01, **off centre** by 2.5 mm (centred would be 21.5) |
+| L4770, L7162, L7164, L7169 | published | Avery templates; L7162 is off centre by 0.2 mm, **L7164 by 1 mm** (top 3.53), **L7169 by 2.4 mm** (top 7.06) |
+| L7161 | published | Avery template; its height 46.78 exceeds its own pitch 46.74, so 46.74 is used |
+| L7160 | published | other third-party template pages: top 15.15, side about 7.2, pitch 66; gLabels has 0.3 mm more on each margin |
+| L7163 | published | other third-party template pages: side 4.65..4.7, pitch 101.6; gLabels' 3.35 / 103.01 is **off centre** and was not taken |
+| L7165, L7651 | published | the Avery templates 7165 and 8651 |
+| L7159, 70x42.3, 105x74, 105x148.5, 210x297, 52.5x29.7 | computed | sizes from shops, margins computed as centred |
 
-gLabels gives for the Zweckform code 3651 a 52 × 29.5 mm label with 1 mm margins, which is not the 52.5 × 29.7 sheet
-listed here; that entry therefore names no code, as do the sizes whose codes were not confirmed. Only the measures
-(facts) were used, no file was copied.
+Near but not the same, so not taken: Zweckform 3651 is 52 × 29.5 with 1 mm margins (not the 52.5 × 29.7 sheet, which
+names no code); Herma 10809 is 105 × 148 (not 148.5).
 
 **Anchor grade:** class D · oracle n/a
 
