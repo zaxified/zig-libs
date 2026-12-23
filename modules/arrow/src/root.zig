@@ -19,7 +19,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "Apache Arrow columnar format 1.x (arrow-rs arrow-ipc, pyarrow.ipc)",
-    .deps = .{ "dataframe", "zstd", "lz4" },
+    .deps = .{ "dataframe", "zstd", "lz4", "keyedhash" },
 };
 
 /// The FlatBuffers subset Arrow's metadata uses (bounds-checked reader, back-to-front builder).

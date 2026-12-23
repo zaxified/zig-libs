@@ -385,6 +385,12 @@ and values); its LZ4 buffer frames were also decoded by the lz4 CLI and python-l
 
 **Anchor grade:** class A · oracle EXTERNAL
 
+**Keys a file chooses.** Ordered dictionaries are deduplicated by a stable sort
+of their entries (O(n log n) comparisons), dictionary ids and the writer's
+text-to-code lookup use `keyedhash` maps under a key drawn from addresses
+(`Key.fromAddress`, its limits there). `std`'s maps hash with a fixed seed, and
+colliding strings made them quadratic.
+
 ## Verification
 
 Run: `scripts/modtest arrow`. The example (`example/main.zig`) writes a zstd-compressed file to disk, reads it back and
