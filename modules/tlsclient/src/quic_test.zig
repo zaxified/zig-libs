@@ -2583,6 +2583,114 @@ test "quic: CertificateRequest, Certificate, CertificateVerify and Finished that
     try expectFailure(&c, .handshake, cv, error.TlsDecryptError, 0x133);
 }
 
+test "quic: a known extension in a message it does not belong to -- CertificateRequest, a certificate's entry, a ticket; unknown ones ignored" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var g: Genuine = undefined;
+    try g.make(w, .{ .tickets = true }, 209);
+    const sigs = comptime ext(13, "\x00\x02\x04\x03");
+    const chain = w.chain.certifiedKey().chain;
+    const Where = enum { request, leaf, issuer, ticket };
+    var c: QuicClient = undefined;
+    // `belongs`: the messages RFC 8446 §4.2 lists it for. Outside them, null
+    // is an extension this client has no use for: ignored.
+    for ([_]struct { e: []const u8, belongs: []const Where = &.{}, known: bool = true }{
+        .{ .e = comptime ext(57, server_tp) },
+        .{ .e = comptime ext(0, "") },
+        .{ .e = comptime ext(5, "\x01\x00\x00\x01\x30"), .belongs = &.{ .request, .leaf, .issuer } },
+        .{ .e = comptime ext(10, "\x00\x02\x00\x1d") },
+        .{ .e = comptime ext(13, "\x00\x02\x04\x03"), .belongs = &.{.request} },
+        .{ .e = comptime ext(16, "\x00\x03\x02h3") },
+        .{ .e = comptime ext(18, "\x00\x03\x00\x01s"), .belongs = &.{ .request, .leaf, .issuer } },
+        .{ .e = comptime ext(41, "\x00\x00") },
+        .{ .e = comptime ext(42, "\xff\xff\xff\xff"), .belongs = &.{.ticket} },
+        .{ .e = comptime ext(43, "\x03\x04") },
+        .{ .e = comptime ext(44, "\x00\x01c") },
+        .{ .e = comptime ext(45, "\x01\x01") },
+        .{ .e = comptime ext(51, "\x00\x1d") },
+        .{ .e = comptime ext(0xfe0d, "\x00\x00") },
+        .{ .e = comptime ext(47, "\x00\x04\x00\x02\x30\x00"), .belongs = &.{.request} },
+        .{ .e = comptime ext(48, "\x00\x00"), .known = false },
+        .{ .e = comptime ext(0x7a7a, "abc"), .known = false },
+    }) |x| for (std.enums.values(Where)) |where| {
+        errdefer std.debug.print("extension {x} in {t}\n", .{ x.e[0..2], where });
+        var level: quic.Level = .handshake;
+        const m = switch (where) {
+            .request => if (mem.eql(u8, x.e[0..2], "\x00\x0d")) msgOf(13, &.{ "\x00", &len16(sigs.len), sigs }) else msgOf(13, &.{ "\x00", &len16(sigs.len + x.e.len), sigs, x.e }),
+            .leaf, .issuer => blk: {
+                const e0 = if (where == .leaf) x.e else "";
+                const e1 = if (where == .leaf) "" else x.e;
+                break :blk msgOf(11, &.{
+                    "\x00\x00",
+                    &len16(2 * (3 + 2) + chain[0].len + chain[1].len + x.e.len),
+                    "\x00",
+                    &len16(chain[0].len),
+                    chain[0],
+                    &len16(e0.len),
+                    e0,
+                    "\x00",
+                    &len16(chain[1].len),
+                    chain[1],
+                    &len16(e1.len),
+                    e1,
+                });
+            },
+            .ticket => msgOf(4, &.{ "\x00\x00\x0e\x10\x01\x02\x03\x04\x02no\x00\x06ticket", &len16(x.e.len), x.e }),
+        };
+        if (where == .ticket) {
+            level = .application;
+            try g.connected(&c);
+        } else {
+            try g.client(&c);
+            _ = try c.feed(.initial, g.sh);
+            _ = try c.feed(.handshake, g.message(0));
+        }
+        if (!x.known or mem.findScalar(Where, x.belongs, where) != null) {
+            try testing.expectEqual(quic.Result{}, try c.feed(level, m));
+        } else try expectFailure(&c, level, m, error.TlsIllegalParameter, 0x12f);
+    };
+    // Extensions of an entry that end in the middle of one.
+    try g.client(&c);
+    _ = try c.feed(.initial, g.sh);
+    _ = try c.feed(.handshake, g.message(0));
+    try expectFailure(&c, .handshake, msgOf(11, &.{ "\x00\x00", &len16(3 + chain[0].len + 2 + 3), "\x00", &len16(chain[0].len), chain[0], "\x00\x03\x7a\x7a\x00" }), error.TlsDecodeError, 0x132);
+}
+
+test "quic: a damaged self-signed certificate of every key type is the server's fault, never internal_error" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var der: [4096]u8 = undefined;
+    inline for (.{ .p256, .p384, .ed25519, .rsa2048 }, 0..) |cert, i| {
+        var g: Genuine = undefined;
+        g.w = w;
+        g.entropy = entropyOf(210 + i);
+        g.opts = w.options(&g.entropy);
+        g.opts.host = .no_verification;
+        g.opts.server_name = "localhost";
+        g.opts.ca = .self_signed;
+        try g.record(.{ .cert = cert });
+        const m = g.message(1);
+        const n: usize = mem.readInt(u24, m[4 + 1 + 3 ..][0..3], .big);
+        @memcpy(der[0..m.len], m);
+        const leaf = der[4 + 1 + 3 + 3 ..][0..n];
+        var at_octet: usize = 0;
+        while (at_octet < n) : (at_octet += if (at_octet + 12 >= n) 1 else 7) {
+            errdefer std.debug.print("{t}, octet {d}\n", .{ @as(@FieldType(ServerSetup, "cert"), cert), at_octet });
+            leaf[at_octet] ^= 0x41;
+            defer leaf[at_octet] ^= 0x41;
+            var c: QuicClient = undefined;
+            try g.client(&c);
+            _ = try c.feed(.initial, g.sh);
+            _ = try c.feed(.handshake, g.message(0));
+            // Some octets between the signed part and the signature (the
+            // algorithm's parameters) are read by nobody; the last ones are the
+            // signature's.
+            if (c.feed(.handshake, der[0..m.len])) |_| {} else |_| try testing.expect(c.errorCode().? != 0x150);
+            if (at_octet + 12 >= n) try testing.expectEqual(@as(?u64, 0x12a), c.errorCode());
+        }
+    }
+}
+
 test "quic: a HelloRetryRequest's cookie -- an empty one refused beside a group too, the longest taken" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
