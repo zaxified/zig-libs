@@ -6,7 +6,7 @@
 
 **Scope:** core — protocolbuffers/protobuf 36 wire format (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (262/275, 13 eq) · src 677cb86fbd477b22
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (262/276, 13 eq) · src 95a0fa79c2639a03
 
 **Hardening:** fuzz 2026-10-04 (600,000 runs clean (PROTOBUF_FUZZ)) · ct n/a — data codec only (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `wkt.Timestamp.fromUnixNanos` / `Duration.fromNanos` trapped on a count beyond the i64 seconds field and now saturate; 2 LOW noted)
 
@@ -376,6 +376,8 @@ Four layers, in increasing order of what they can prove.
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `decode` / `Decoded`, `encodedSize` / `encodeInto` / `encodeAlloc`, `sortMap`, `MapEntry`, `infos`, `wire.Cursor` (`take`, `varint`, `tag`, `skipValue`, `fixed32`, `fixed64`), `wire.Emitter` and the `wkt` types. The decoder bounds every length against the bytes present before slicing, rejects a non-minimal tag and a 10th varint byte above 1, caps nesting (`Options.max_depth`, a `u8`), caps arena growth (`Options.max_arena_bytes`, so peer-driven allocation, `MergeBuf` amplification included, is bounded) and sorts map entries in O(n log n); the encoder's `@panic(size_mismatch_message)` guards an internal sizing/emit disagreement, not caller data. One MED: `wkt.Timestamp.fromUnixNanos` and `Duration.fromNanos` (`src/wkt.zig:44-45`, `80-81`) did `@intCast(@divFloor(ns, std.time.ns_per_s))` of a caller `i128` into the `i64` seconds field; a count beyond about 9.2e27 ns trapped in Debug / ReleaseSafe and was undefined in ReleaseFast. They now saturate `seconds` at the `i64` range (the result then fails `isValid`). Test `wkt.test.sweep: a nanosecond count beyond the i64 seconds field saturates instead of trapping`: pre-fix `integer does not fit in destination type` (crash), post-fix green.
 
 **Delta mutation 2026-12-22 (3 mutants):** the saturating clamp in `src/wkt.zig` (`clampSeconds`): dropped, lower bound replaced by 0, upper bound replaced by 0; 3/3 killed, 0 open, by the new sweep test. Instruments deleted.
+
+**Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 0 killed, 1 open. Open: the entry-count limit of a map, which needs more than 2^32 decoded entries. Source `677cb86fbd477b22` → `95a0fa79c2639a03`.
 
 **Sizes (2026-12-23).** More than `maxInt(u32)` entries of one map field are `OutOfMemory`. `encode.zig` adds sizes in `usize` without checks: the module declares 64-bit targets only, where the sum cannot wrap for data that exists in memory.
 

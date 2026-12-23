@@ -6,7 +6,7 @@
 
 **Scope:** core — Sidekiq (Ruby; lease/retry/dead-queue model) with Asynq as the closest embeddable peer (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (258/271, 13 eq) · src 20ddc71f4bbe697a
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (261/274, 13 eq) · src b7f21781a8bb2772
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — job persistence (keyword review, 2026-10-07) · panic 2026-12-22 (corrupt store state refused or bounded; `max_attempts` and `backoff_factor` clamped, not asserted)
 
@@ -245,6 +245,8 @@ jobs) and a huge one made `open` walk it id by id, so recovery now reads the `j/
 ends of `i64`.
 
 **Delta mutation 2026-12-22** (no-panic sweep): 16 mutants over the changed lines, ReleaseSafe, full module suite: 16 killed, 0 open. Three (field-length cap off by one, canonical key spelling, numeric id order) survived the first run and are killed by tests added for them.
+
+**Delta mutation 2026-12-23** (backlog fixes): 3 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 0 open. Source `20ddc71f4bbe697a` → `b7f21781a8bb2772`.
 
 **The two limits of a record (2026-12-23).** The payload length is a `u32` on disk, so `enqueue` refuses a longer payload (`PayloadTooLarge`) whatever `max_payload` says. An enqueue writes the record before the counter, so at most one record, the one AT the counter, can be an unfinished enqueue; a record past the counter means the counter is damaged, and `open` returns `CorruptRecord` instead of skipping the job and overwriting it later.
 

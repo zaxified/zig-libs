@@ -6,7 +6,7 @@
 
 **Scope:** core — libuv 1.53.0 (event loop + process spawn + work queue): async wake-up, timers, child environment; remaining gaps: no io_uring, no queueing beyond the slot count (surveyed 2026-09-30; raised from mvp)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-22 (245/268, 23 eq) · src b4c90f686589db63
+**Audit:** review 2026-07-19 · mutation 2026-12-23 (248/271, 23 eq) · src 47be395b235ef3b8
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — poll loop worker (keyword review, 2026-10-07) · panic 2026-12-22 (`Loop.tick` allows a task to add tasks)
 
@@ -169,6 +169,8 @@ the task slice while a callback could `addTask` and move it (use after free); a 
 from the next one.
 
 **Delta mutation 2026-12-22** (no-panic sweep): 2 mutants over the changed lines, ReleaseSafe, full module suite: 2 killed, 0 open.
+
+**Delta mutation 2026-12-23** (backlog fixes): 3 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 0 open. Source `b4c90f686589db63` → `47be395b235ef3b8`.
 
 **NUL, reentry and `SIGCHLD` (2026-12-23).** An argument with a NUL byte is `InvalidArgv`. `drain` holds a slot in a private fourth state while its callback runs and frees it only if the callback did not give it away. A process that ignores `SIGCHLD` cannot be told apart from a failed wait without asking the kernel for the disposition on every spawn: stated at `ProcResult.spawn_failed`, which never promised that the child did not run.
 

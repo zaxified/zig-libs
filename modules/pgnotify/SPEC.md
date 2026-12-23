@@ -6,7 +6,7 @@
 
 **Scope:** core — jackc/pgxlisten (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-18 · mutation 2026-12-22 (120/128, 8 eq) · src 2e085d2cd38644db
+**Audit:** review 2026-12-18 · mutation 2026-12-23 (122/131, 8 eq) · src db2ef5db92cae449
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s) · panic 2026-12-22 (every pub entry point read; a cancellation swallowed by an ignored event's handler fixed; LOW noted)
 
@@ -140,6 +140,8 @@ channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only thr
 **No-panic sweep 2026-12-22.** Every pub entry point (`init`, `deinit`, `listen`, `unlisten`, `run`, `stop`, `connected`, `notificationsDropped`, `epoch`, `nextDelay`) was read. One defect fixed: the handler of an ignored event (`.disconnected`, `.handler_error`) could receive `error.Canceled`, which was dropped, and `Io` delivers it once, so the session did not end. The `unreachable` in `deliver` is an internal invariant.
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 4 mutants on the changed lines, 4 killed, 0 open.
+
+**Delta mutation 2026-12-23** (backlog fixes): 3 mutants over the changed logic, ReleaseSafe, full module suite: 2 killed, 1 open. Open: the clamp of a poll duration outside 0..maxInt(i64), which needs a connected session. Source `2e085d2cd38644db` → `db2ef5db92cae449`.
 
 **Channel names and durations (2026-12-23).** `listen` does not judge a name: the server does, and its refusal is reported by each session as `.disconnected` until `unlisten` (pgxlisten reconnects the same way); the contract is stated at `listen` and `Options.channels`. Durations are brought into 0 to 292 years before any clock arithmetic.
 

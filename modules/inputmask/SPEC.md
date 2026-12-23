@@ -6,7 +6,9 @@
 
 **Scope:** parity — Microsoft Access `TextBox.InputMask` (documentation page; the mask language is shared by .NET `MaskedTextBox` and Delphi `TMaskEdit`) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-18 · mutation 2026-12-18 (207/214, 7 eq) · src 5b38b622afb09076
+**Audit:** review 2026-12-18 · mutation 2026-12-18 (207/214, 7 eq) · src 90ddda941bd0327f
+
+**Source re-pin 2026-12-23 (no run, `5b38b622afb09076` → `90ddda941bd0327f`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
 
 **Hardening:** fuzz 2026-12-18 (200,000-run driver verdict clean, INPUTMASK_FUZZ `inputmask-field`: any mask, typing and stored bytes) · ct n/a — a mask edits what a user types; nothing secret · panic 2026-12-22 (every index is bounded by the 64-position cap; no assert on caller or stored-value data; one LOW caller-contract note)
 

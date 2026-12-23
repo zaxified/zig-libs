@@ -6,7 +6,7 @@
 
 **Scope:** core — DevExpress TreeList bound mode (documentation only) for the model, bigtree and ego-tree/indextree for the tree libraries (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (104/106, 2 eq) · src b02ea8665b41da17
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (105/107, 2 eq) · src 947f13f9bf910140
 
 **Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, HIERTREE_FUZZ `hiertree-build`) · ct n/a — no secrets · panic 2026-12-22 (every pub entry point read; `ancestor` asserted a depth that is a caller's value, fixed; LOW noted)
 
@@ -113,6 +113,8 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
 **No-panic sweep 2026-12-22.** `build` is iterative and linear; loops, missing parents and deep chains are reported or placed as documented, and its last assert is an internal invariant. One defect fixed: `Forest.ancestor` asserted `depth <= depths[row]`, unchecked in ReleaseFast; a greater depth now answers the row itself.
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 2 mutants on the changed lines, 2 killed, 0 open.
+
+**Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `b02ea8665b41da17` → `947f13f9bf910140`.
 
 **Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` seeds its key map from an address, so colliding keys cannot be prepared in advance. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
 

@@ -6,7 +6,7 @@
 
 **Scope:** core — Sparkle (feed and signing model), Velopack and go-selfupdate (same platforms) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (248/260, 12 eq) · src ecf349ab495d40c7
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (251/266, 12 eq) · src ff049fdf236731a7
 
 **Hardening:** fuzz 2026-12-22 (~80,000-run driver verdict clean, `SELFUPDATE_FUZZ`: `selfupdate-verify` 40,000 runs, a manifest signed inside the harness, then damaged; `selfupdate-download` 40,000 runs, a stored or zstd-compressed file, undamaged, cut, damaged, extended, or with the signed size, hash or `stored_size` wrong, and in a third of the runs a delta patch from the installed file (undamaged, cut, damaged, extended, a wrong base, a bomb); ReleaseSafe, 8 jobs of 5,000 runs of each, 43 s; ~146 download runs/s per job, each makes a directory and an `Updater`) · ct n/a — verification of public data; the signing key is only passed to `minisign` · panic 2026-12-22 (every pub entry point read; a pre-release number past `usize` in a version, rollback for a program name with a space, and releases `publish` wrote that no program takes fixed; LOW noted)
 
@@ -268,6 +268,8 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 **No-panic sweep 2026-12-22.** Every pub entry point (`publish`, `signManifest`, `goodName`, `verify`, `Updater` `init`/`deinit`/`begin`/`confirm`/`restart`/`check`/`download`/`downloadVia`/`install`, the manifest's `jsonStringify`) was read for input that reaches `unreachable` or unbounded work. Three defects fixed: a version whose pre-release number does not fit `usize` reached `unreachable` in the standard library's comparison; `begin` did not bring back a program whose file name the manifest rules would refuse (a space); `publish` wrote releases every program refuses (a file name over 200 bytes, a manifest of `max_manifest` bytes or more). The module unpacks no archive; a compressed file is bounded by the signed size; a downgrade is refused.
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 13 mutants on the changed lines, 13 killed, 0 open.
+
+**Delta mutation 2026-12-23** (backlog fixes): 6 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 3 open. One killed by the watchdog. Open: cancel protection between the state store and the swap (no hook reaches that point) and the two directory syncs (durability only). Source `ecf349ab495d40c7` → `ff049fdf236731a7`.
 
 **The swap and what is around it (2026-12-23).** The state directory and the program's directory are synced after their renames (best effort; not on Windows). The part is renamed while its lock is held. A swap whose record was lost is recognised from the files (the download gone, the old file kept). Source files must be regular files. On Windows the swap is two renames with no one-step form; the gap is stated at `swap.forward`.
 

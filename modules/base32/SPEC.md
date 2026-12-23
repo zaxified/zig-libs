@@ -6,7 +6,9 @@
 
 **Scope:** core — Go `encoding/base32`, Python `base64` (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-11-25 (103/115, 12 eq) · src 48a4a5528cb1a5da
+**Audit:** review 2026-10-03 · mutation 2026-12-23 (105/117, 12 eq) · src 8ba828da676f1312
+
+**Delta mutation 2026-12-23** (backlog fixes): 2 mutants over the changed logic, ReleaseSafe, full module suite: 2 killed, 0 open. Source `48a4a5528cb1a5da` → `8ba828da676f1312`.
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BASE32_FUZZ) · ct 2026-10-10 (ctgrind: secret through encode, both alphabets/pad/case, 0 in-file; encoded secret through decode 5 = the per-char `=` test, whose outcome the public length fixes, + the final validity verdict; 8 on Zig 0.17.0, 2026-10-18: LLVM 22 emits the decode loop twice, so the same `=` test has a second instruction address per call) · panic 2026-12-22 (sweep of every pub entry point: no data-reachable panic on the declared 64-bit target; two length-arithmetic wraps that only a 32-bit target reaches are in the backlog)
 **Performance:** not measured

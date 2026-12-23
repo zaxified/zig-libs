@@ -6,7 +6,9 @@
 
 **Scope:** core — zalando/go-keyring v0.2.9 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (235/239, 4 eq) · src 5d05b36e4e188b9d
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (238/243, 4 eq) · src c5dff4cb694c9c9c
+
+**Delta mutation 2026-12-23** (backlog fixes): 4 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 1 open. Open: the wipe of the duplicated secret on a failed insert (`Allocator.free` overwrites the block before a test allocator sees it). Source `5d05b36e4e188b9d` → `c5dff4cb694c9c9c`.
 
 **Hardening:** fuzz 2026-12-21 (1,600,000-run driver verdict clean, `SECRETSTORE_FUZZ` `secretstore-receive`: one D-Bus conversation cut, damaged or extended, read through `service.getFrom`; ReleaseSafe, 8 jobs, 4 s each) · ct n/a — a secret is copied, never compared or computed with · panic 2026-12-22 (every pub entry point read, no fix needed; LOW noted)
 

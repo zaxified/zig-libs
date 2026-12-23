@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Bitcoin Core v31 `protocol.h` message set; btcd `wire` / rust-bitcoin `p2p` (surveyed 2026-10-05)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (311/311) · src 133fc9cf71d66153
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (311/311) · src 297da6af251b2cd0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BTCP2P_FUZZ) · ct n/a — public wire messages (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built addrv2 entries of the wrong length are refused and decodeBlock frees on allocation failure)
 
@@ -254,6 +254,8 @@ network's length; `decodeBlock` leaked a decoded transaction when the list could
 
 **Source re-pin 2026-12-22 (no run, `ce9b11e4a3350834` → `133fc9cf71d66153`):** only `src/panic_test.zig` changed (its
 block of two transactions now carries an output and a witness, since `bitcointx` no longer leaks on them).
+
+**Source re-pin 2026-12-23 (no run, `133fc9cf71d66153` → `297da6af251b2cd0`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
 
 **Caller contracts (2026-12-23).** `Reader.pos` is public so a caller can see and rewind it; keeping it within `bytes` is the caller's part, stated at the field. Serializers write what they are given, and `serializeInventoryList` and `serializeAddr` say that a peer refuses a list over the cap: a second check would add an error to every serializer for a list the caller built itself.
 

@@ -6,7 +6,7 @@
 
 **Scope:** core — Bitcoin Core `psbt.h`/`rpc_psbt` (BIP174/370/371) + rust-bitcoin `psbt` (surveyed 2026-09-30, S3 2026-11-13); gaps: no Signer, script-path finalize only for `<key> CHECKSIG` / `multi_a` leaves
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (228/240, 12 eq) · src f0dc2d499ef4f356
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (229/241, 12 eq) · src 5162f3bd33b451e4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PSBT_FUZZ) · ct n/a — public partial transactions (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built Psbt/Map records of the wrong shape give errors or absent values, never an unreachable or an out-of-range read)
 
@@ -238,6 +238,7 @@ Run with `scripts/modtest psbt` (`zig build test-psbt`).
 - **Delta mutation 2026-12-22 (no-panic sweep: record-length checks of the fixed-width accessors, `extract`'s input
   count):** 11 mutants, 11 killed, 0 open. New assertions: over-long version, sighash-type records read as absent;
   `extract` refuses fewer input maps than inputs, not only more.
+- **Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `f0dc2d499ef4f356` → `5162f3bd33b451e4`.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Threat model / out of scope

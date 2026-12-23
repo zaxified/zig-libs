@@ -6,7 +6,9 @@
 
 **Scope:** mvp — NNG 1.12.3 (req/rep over `ipc://`) and D-Bus as the same-host control-plane yardsticks (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-22 (142/161, 19 eq) · src deca946939aaab09
+**Audit:** review 2026-07-19 · mutation 2026-12-23 (150/169, 19 eq) · src 8b950b44334855a1
+
+**Delta mutation 2026-12-23** (backlog fixes): 8 mutants over the changed logic, ReleaseSafe, full module suite: 8 killed, 0 open. One killed by the watchdog. Source `deca946939aaab09` → `8b950b44334855a1`.
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — local IPC framing (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; silently truncated or abstract socket paths refused, `Bus.set` use-after-free on a borrowed value fixed; 4 LOW noted)
 
