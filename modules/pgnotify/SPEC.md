@@ -114,7 +114,6 @@ a server that cannot be reached.
 
 **Mutation 2026-12-16 (whole module, 54/60, 6 equivalent).** One mutant per condition and operator class over `Listener.run`, `pause`, `session`, `listenSql`, `nextDelay` and `copy`. The run found two defects, both fixed in the same change (CHANGELOG): the first reconnect pause was twice `reconnect_min` (the doubling ran before the first pause), and after an idle tick the wait was a full `poll`, so ticks came every `poll` when `idle_interval` was shorter. The tests that kill the mutants of the pause and idle logic measure time (lower bounds from the SPEC, a few generous upper bounds). The 6 equivalents are one-nanosecond or one-millisecond-floor differences and a skipped early return that the loop condition repeats. The cancellation arm of `pause` (`catch return` on `error.Canceled`) has no mutant: the in-memory dialer cannot cancel a sleep.
 
-
 **Mutation 2026-12-17 (delta: the review fixes, 17/18, 1 equivalent).** One mutant per condition and operator class over `copy`'s UTF-8 back-off (`n < s.len`, the continuation test and its mask, `n > 0`, the step, `@min`), the allocating `LISTEN` writer (the writer call, its release, the old 320-byte cut, the escape), the `dropped` accounting (`dropped_before`, the sign of the difference, the swap for the add, no add) and `notificationsDropped`. All ran in the in-memory test binary. Survivors got tests: the counter is checked through a scripted session with `max_pending_notifications = 2` whose LISTEN reply carries three notifications (one dropped before the session is up, not counted) and whose first handler command is answered with four more (four drops); a second session with an empty queue drops one of three: the total is 4 + 1, by the queue rule of `pg`'s Config documentation (a notification arriving at a full queue drops the oldest). A string of continuation bytes only (not UTF-8, RFC 3629) must be cut without a crash and as a prefix (kills the dropped `n > 0` guard, which underflows). The equivalent: `n > 1` for `n > 0`, which differs only for input that starts with a continuation byte, where there is no sequence to cut: one garbage byte instead of none.
 
 **Mutation 2026-12-18 (delta: losses counted on a live session, 11/12, 1 equivalent).** One mutant per condition and operator class over `epoch`, `countDropped` (the early return, the difference, the add, the remembered value), the start value in `session` and its three call sites (the session's end, before each wait, before a notification). The equivalent: the early return skipped adds zero (cost-only).
@@ -141,6 +140,8 @@ channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only thr
 **No-panic sweep 2026-12-22.** Every pub entry point (`init`, `deinit`, `listen`, `unlisten`, `run`, `stop`, `connected`, `notificationsDropped`, `epoch`, `nextDelay`) was read. One defect fixed: the handler of an ignored event (`.disconnected`, `.handler_error`) could receive `error.Canceled`, which was dropped, and `Io` delivers it once, so the session did not end. The `unreachable` in `deliver` is an internal invariant.
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 4 mutants on the changed lines, 4 killed, 0 open.
+
+**Channel names and durations (2026-12-23).** `listen` does not judge a name: the server does, and its refusal is reported by each session as `.disconnected` until `unlisten` (pgxlisten reconnects the same way); the contract is stated at `listen` and `Options.channels`. Durations are brought into 0 to 292 years before any clock arithmetic.
 
 ## Backlog / deferred
 
@@ -176,5 +177,3 @@ channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only thr
   signals `.connected` afterwards, so a notification may arrive both in the catch-up read and as
   an event; said in the README, in `Event.connected`'s doc comment and in the module doc.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** an empty channel, or one the server refuses, fails every session until `unlisten` (reported as `.disconnected`).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Duration` options near their maximum or below zero can overflow the delay arithmetic.

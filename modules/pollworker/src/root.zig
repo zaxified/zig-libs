@@ -149,6 +149,10 @@ pub const ProcResult = struct {
     /// Terminating signal number iff the child was killed by a signal, else null.
     term_signal: ?u8,
     /// The fork/exec/wait plumbing itself failed; the child's fate is unknown.
+    /// It does NOT mean the program did not run: in a process that ignores
+    /// `SIGCHLD` (or sets `SA_NOCLDWAIT`) the kernel reaps the child itself,
+    /// `waitpid` fails and every run is reported this way. Leave `SIGCHLD` at
+    /// its default or handled where a repeated run would do harm.
     spawn_failed: bool,
 };
 
@@ -181,6 +185,9 @@ pub fn JobTable(comptime N: usize, comptime Job: type) type {
         /// Loop-side callback: runs on the loop thread from `drain`, once per
         /// DONE slot, before the slot is recycled to FREE.
         pub const OnDone = *const fn (job: *Job) void;
+
+        /// A slot inside `drain`'s callback: taken, not yet free.
+        const draining: u8 = 3;
 
         const Slot = struct {
             state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.free)),
@@ -255,12 +262,15 @@ pub fn JobTable(comptime N: usize, comptime Job: type) type {
         }
 
         /// Reap every DONE slot: call `on_done(&job)` then recycle it to FREE.
-        /// Loop-thread only.
+        /// `on_done` may `release` its own slot and `claim` (or spawn) again;
+        /// `job` is then the new use's. Loop-thread only.
         pub fn drain(self: *Self, on_done: OnDone) void {
             for (&self.slots) |*s| {
                 if (s.state.load(.acquire) != @backingInt(State.done)) continue;
+                s.state.store(draining, .release);
                 on_done(&s.job);
-                s.state.store(@backingInt(State.free), .release);
+                // Freed only if `on_done` did not give the slot away itself.
+                _ = s.state.cmpxchgStrong(draining, @backingInt(State.free), .release, .monotonic);
             }
         }
 
@@ -276,6 +286,8 @@ pub fn JobTable(comptime N: usize, comptime Job: type) type {
         pub const SpawnError = error{
             TableFull,
             EmptyArgv,
+            /// An argv element holds a NUL byte, which C strings end at.
+            InvalidArgv,
             ThreadSpawnFailed,
         } || EnvError;
 
@@ -309,6 +321,7 @@ pub fn JobTable(comptime N: usize, comptime Job: type) type {
             report: Report,
         ) SpawnError!void {
             if (argv.len == 0) return error.EmptyArgv;
+            for (argv) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgv;
             const job = self.claim() orelse return error.TableFull;
             errdefer self.release(job);
 
@@ -2943,4 +2956,43 @@ test "sweep-panic: a task may add tasks while tick runs; they run from the next 
     try std.testing.expectEqual(@as(usize, 1), c.added_runs);
     c.loop.tick();
     try std.testing.expectEqual(@as(usize, 66), c.added_runs);
+}
+
+test "spawnDetached: an argv element with a NUL byte is refused, not truncated" {
+    const Job = struct { res: ProcResult = undefined };
+    const H = struct {
+        fn report(job: *Job, res: ProcResult) void {
+            job.res = res;
+        }
+    };
+    var table: JobTable(1, Job) = .{};
+    for ([_][]const []const u8{ &.{"/bin/true\x00x"}, &.{ "/bin/true", "a\x00b" } }) |argv| {
+        try std.testing.expectError(error.InvalidArgv, table.spawnDetached(std.testing.allocator, argv, H.report));
+        try std.testing.expectEqual(@as(usize, 0), table.busy());
+    }
+}
+
+test "JobTable.drain: a callback that releases its slot and claims it again keeps it" {
+    const Job = struct { table: *anyopaque = undefined, again: bool = false };
+    const Table = JobTable(1, Job);
+    const H = struct {
+        fn onDone(job: *Job) void {
+            if (!job.again) return;
+            const table: *Table = @ptrCast(@alignCast(job.table));
+            table.release(job);
+            const next = table.claim().?;
+            next.again = false;
+        }
+    };
+    var table: Table = .{};
+    const job = table.claim().?;
+    job.* = .{ .table = &table, .again = true };
+    table.finish(job);
+    table.drain(H.onDone);
+    // The second use is still running: the slot is not to be had.
+    try std.testing.expectEqual(@as(usize, 1), table.busy());
+    try std.testing.expect(table.claim() == null);
+    table.finish(job);
+    table.drain(H.onDone);
+    try std.testing.expectEqual(@as(usize, 0), table.busy());
 }

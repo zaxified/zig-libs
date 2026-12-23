@@ -66,7 +66,8 @@ pub const meta = .{
 
 pub const Options = struct {
     /// Channel names as SQL identifiers name them, unquoted ("orders",
-    /// "Mixed Case"); each is quoted for `LISTEN`.
+    /// "Mixed Case"); each is quoted for `LISTEN`. An empty name, or one the
+    /// server refuses, fails every session (`.disconnected`).
     channels: []const []const u8,
     /// The pause after the first failure; doubled after each failure in a
     /// row up to `reconnect_max`, back to this once a session connected.
@@ -191,6 +192,10 @@ pub const Listener = struct {
     /// `Options.poll` (or at once when the session is not up yet), and every later session listens on it
     /// too. A channel already in the set is left alone. Delivery of what was sent before the `LISTEN` ran
     /// is not promised: the `.connected` rule of catching up applies here too.
+    ///
+    /// The name is not checked here: an empty one, or one the server refuses,
+    /// fails the live session and every later one (`.disconnected`) until
+    /// `unlisten` removes it.
     pub fn listen(l: *Listener, channel: []const u8) std.mem.Allocator.Error!void {
         return l.change(true, channel);
     }
@@ -329,7 +334,7 @@ pub const Listener = struct {
     }
 
     fn pause(l: *Listener, d: Duration) std.Io.Cancelable!void {
-        const deadline = std.Io.Clock.Timestamp.fromNow(l.io, .{ .raw = d, .clock = .awake });
+        const deadline = std.Io.Clock.Timestamp.fromNow(l.io, .{ .raw = bounded(d), .clock = .awake });
         while (!l.stopping.load(.acquire)) {
             const left = deadline.durationFromNow(l.io).raw;
             if (left.nanoseconds <= 0) return;
@@ -389,7 +394,7 @@ pub const Listener = struct {
             try l.applyPending(c);
             // a handler's own command may have dropped some
             l.countDropped(c, &dropped_seen);
-            var wait = l.opts.poll;
+            var wait = bounded(l.opts.poll);
             if (l.opts.idle_interval) |every| {
                 var since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 if (since.nanoseconds >= every.nanoseconds) {
@@ -399,7 +404,7 @@ pub const Listener = struct {
                 }
                 // the wait ends when the next tick is due (after a tick too), but lasts at least a
                 // millisecond, so that an interval of zero still reads the connection
-                const left = every.nanoseconds - since.nanoseconds;
+                const left = every.nanoseconds -| since.nanoseconds;
                 if (left < wait.nanoseconds) wait = .{ .nanoseconds = @max(left, std.time.ns_per_ms) };
             }
             var n = (try c.waitNotification(wait)) orelse continue;
@@ -436,7 +441,13 @@ fn commandSql(c: *const Conn, w: *std.Io.Writer, verb: []const u8, channel: []co
 /// The pause after one more failure in a row: double, at most `max`.
 pub fn nextDelay(d: Duration, max: Duration) Duration {
     if (d.nanoseconds >= @divTrunc(max.nanoseconds, 2)) return max;
-    return .{ .nanoseconds = @max(d.nanoseconds * 2, 1) };
+    return .{ .nanoseconds = @max(d.nanoseconds *| 2, 1) };
+}
+
+/// A configured duration as clock arithmetic can take it: not negative, and
+/// short enough (292 years) to add to any timestamp.
+fn bounded(d: Duration) Duration {
+    return .{ .nanoseconds = std.math.clamp(d.nanoseconds, 0, std.math.maxInt(i64)) };
 }
 
 /// `s` cut to `buf`, never inside a UTF-8 sequence.
@@ -585,4 +596,23 @@ test "stop before run: run returns at once" {
     l.stop();
     l.run();
     try testing.expectEqual(@as(usize, 0), rec.events.items.len);
+}
+
+test "durations at the ends of their type do not overflow the delay arithmetic" {
+    const low: Duration = .{ .nanoseconds = std.math.minInt(i96) };
+    const high: Duration = .{ .nanoseconds = std.math.maxInt(i96) };
+    try testing.expectEqual(@as(i96, 1), nextDelay(low, .fromSeconds(30)).nanoseconds);
+    try testing.expectEqual(high, nextDelay(high, high));
+    try testing.expectEqual(@as(i96, 0), bounded(low).nanoseconds);
+    try testing.expectEqual(@as(i96, std.math.maxInt(i64)), bounded(high).nanoseconds);
+
+    var l: Listener = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .cfg = undefined,
+        .opts = .{ .channels = &.{} },
+        .handler = undefined,
+    };
+    l.stop();
+    try l.pause(high);
 }

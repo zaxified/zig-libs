@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `SpawnError` gains `InvalidArgv`: an argument with a NUL byte was silently cut there and the shorter command run. **Fix:** an `on_done` that released its slot and claimed again had the new use marked free while running. Documented: with `SIGCHLD` ignored every run is `spawn_failed`.
 - **2026-12-22** — **Fix, SECURITY:** A task that called `addTask` made `Loop.tick` read freed memory.
   Affected: tags v0.1.0 to 2026-12-19.
   `Loop.tick` no longer reads freed memory when a task calls `addTask`; the added task runs from the next

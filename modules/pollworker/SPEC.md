@@ -170,11 +170,11 @@ from the next one.
 
 **Delta mutation 2026-12-22** (no-panic sweep): 2 mutants over the changed lines, ReleaseSafe, full module suite: 2 killed, 0 open.
 
+**NUL, reentry and `SIGCHLD` (2026-12-23).** An argument with a NUL byte is `InvalidArgv`. `drain` holds a slot in a private fourth state while its callback runs and frees it only if the callback did not give it away. A process that ignores `SIGCHLD` cannot be told apart from a failed wait without asking the kernel for the disposition on every spawn: stated at `ProcResult.spawn_failed`, which never promised that the child did not run.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): an argv element with a NUL byte is truncated at it** — `spawnDetached*` passes C strings and does not refuse it (`Env.list` entries are checked).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `drain`'s `on_done` releasing the slot and claiming again** — the same slot is handed out and then marked free while running.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): with `SIGCHLD` ignored by the process** — `waitpid` fails and a child that ran is reported `spawn_failed`, so a caller may run it twice.
+Nothing open.
 
 ## Anchoring
 
