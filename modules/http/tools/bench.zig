@@ -37,6 +37,15 @@
 //! count; it writes `Date` and `Content-Length` itself, so it is the heavier
 //! side there. The `/fast` column is ours / min(Go, hyper). `BENCH_FAST=0`
 //! skips it.
+//!
+//! **HTTP/2** (since 2026-12-23): `zig build bench-http -- h2` times our own
+//! server alone, without a reference, for a comparison of two revisions: build
+//! both, run them in turn. One op is one connection served from memory by
+//! `h2_server.serve` without a dispatcher; the numbers are per request:
+//!   h2-get    64 GETs in 8 rounds of 8 streams, handler and head as `get`
+//!   h2-post   64 POSTs with a 1 KiB body in one DATA frame, 8 rounds of 8
+//!   h2-large  16 GETs answered with 64 KiB each, one after another
+//!   h2-push   `Detached.push` of 64 octets on 8 open streams (per push)
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -198,6 +207,7 @@ pub fn main(init: std.process.Init) !u8 {
     const abs = try cwd.realPathFileAlloc(io, work_dir, arena);
     const args = try init.minimal.args.toSlice(arena);
     const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
+    if (filters.len == 1 and std.mem.eql(u8, filters[0], "h2")) return h2Rows(init);
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
 
     var d: Data = try setup(arena, io, dir);
@@ -283,6 +293,106 @@ pub fn main(init: std.process.Init) !u8 {
             try w.print("card: **Performance:** ref {d:.2}–{d:.2}× {s} · fastest ? (measured <today>)\n", .{ best, worst, ref_card });
     }
     try w.flush();
+    return 0;
+}
+
+const H2Row = struct { name: []const u8, handler: http.Server.Handler, streams: usize, together: usize, body: usize = 0, ops: usize };
+const h2_rows = [_]H2Row{
+    .{ .name = "h2-get", .handler = hGet, .streams = 64, .together = 8, .ops = 64 },
+    .{ .name = "h2-post", .handler = hPost, .streams = 64, .together = 8, .body = 1024, .ops = 64 },
+    .{ .name = "h2-large", .handler = hLarge, .streams = 16, .together = 1, .ops = 16 },
+    .{ .name = "h2-push", .handler = hDetach, .streams = 8, .together = 8, .ops = 8 * h2_pushes },
+};
+const h2_pushes = 1000;
+
+/// Client octets, handed out up to the next cut: what one read gives.
+const Rounds = struct {
+    octets: []const u8,
+    cuts: []const usize,
+    at: usize = 0,
+    round: usize = 0,
+    reader: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const x: *Rounds = @alignCast(@fieldParentPtr("reader", r));
+        if (x.at == x.octets.len) return error.EndOfStream;
+        const n = try w.write(limit.sliceConst(x.octets[x.at..x.cuts[x.round]]));
+        x.at += n;
+        if (x.at == x.cuts[x.round]) x.round += 1;
+        return n;
+    }
+};
+
+const H2Data = struct { gpa: std.mem.Allocator, octets: [h2_rows.len][]const u8, cuts: [h2_rows.len][]const usize, out: []u8, in: []u8 };
+
+fn hDetach(_: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    try rw.writeAll("ok");
+    try rw.flush();
+    rw.detach();
+    total += 200 + 2;
+}
+
+fn h2Push(_: ?*anyopaque, d: http.h2_server.Detached) http.h2_server.IdleVerdict {
+    for (0..h2_pushes) |_| for (0..8) |i| {
+        d.push(@intCast(2 * i + 1), block[0..64]) catch return .close;
+        total += 64;
+    };
+    d.flush() catch {};
+    return .close;
+}
+
+fn h2Once(d: *const H2Data, i: usize) u64 {
+    total = 0;
+    var x: Rounds = .{
+        .octets = d.octets[i],
+        .cuts = d.cuts[i],
+        .reader = .{ .vtable = &.{ .stream = Rounds.stream }, .buffer = d.in, .seek = 0, .end = 0 },
+    };
+    var out: std.Io.Writer = .fixed(d.out);
+    http.h2_server.serve(d.gpa, .{ .handler = h2_rows[i].handler, .on_detached_idle = h2Push }, &x.reader, &out);
+    return total + out.end;
+}
+
+fn h2Rows(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const h2 = http.h2;
+    var d: H2Data = .{ .gpa = std.heap.smp_allocator, .octets = undefined, .cuts = undefined, .out = try arena.alloc(u8, 4 << 20), .in = try arena.alloc(u8, 64 << 10) };
+    for (h2_rows, 0..) |row, i| {
+        var octets: std.ArrayList(u8) = .empty;
+        var cuts: std.ArrayList(usize) = .empty;
+        var enc: http.hpack.Encoder = .init(arena, .{});
+        try octets.appendSlice(arena, h2.preface);
+        try h2.encodeSettings(arena, &octets, .{ .initial_window_size = 1 << 24 });
+        try h2.encodeWindowUpdate(arena, &octets, 0, 1 << 24);
+        for (0..row.streams) |n| {
+            const id: u31 = @intCast(2 * n + 1);
+            var head: std.ArrayList(u8) = .empty;
+            try enc.encodeBlock(&.{
+                .{ .name = ":method", .value = if (row.body == 0) "GET" else "POST" },
+                .{ .name = ":scheme", .value = "https" },
+                .{ .name = ":authority", .value = "api.example.com" },
+                .{ .name = ":path", .value = try arena.print("/api/items/{d}?expand=owner&fields=id,name", .{n}) },
+                .{ .name = "user-agent", .value = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36" },
+                .{ .name = "accept", .value = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" },
+                .{ .name = "accept-language", .value = "cs,en-US;q=0.9,en;q=0.8" },
+                .{ .name = "cookie", .value = "sid=3f9a8c1d2b7e4a6f90c1d2e3f4a5b6c7; theme=dark; lang=cs; consent=yes" },
+                .{ .name = "cache-control", .value = "max-age=0" },
+            }, &head);
+            try h2.encodeHeaders(arena, &octets, id, head.items, .{ .end_stream = row.body == 0 });
+            if (row.body != 0) try h2.encodeData(arena, &octets, id, block[0..row.body], .{ .end_stream = true });
+            if ((n + 1) % row.together == 0) try cuts.append(arena, octets.items.len);
+        }
+        d.octets[i] = octets.items;
+        d.cuts[i] = cuts.items;
+    }
+    var buf: [1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buf);
+    for (h2_rows, 0..) |row, i| {
+        var side: bench.Side = .{};
+        for (0..3) |_| side.add(bench.timeIt(init.io, .{ .fd = null }, h2Once, .{ &d, i }, true));
+        try stdout.interface.print("{s:<10} {d:>9.1} ns  spread {d:.1}%  count {d}\n", .{ row.name, side.best_ns / @as(f64, @floatFromInt(row.ops)), 100 * side.spread(false), side.count });
+        try stdout.interface.flush();
+    }
     return 0;
 }
 
