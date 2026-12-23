@@ -171,9 +171,19 @@ pub fn StringHashMap(comptime V: type) type {
 /// only. The key is drawn from addresses (`Key.fromAddress`) at the first
 /// insertion, or given with `initKey`; it moves with the map.
 pub fn StringMap(comptime V: type) type {
+    return KeyedMap([]const u8, V, StringContext);
+}
+
+/// `StringMap` for integers and padding-free structs and arrays, with the
+/// method names of `std.AutoHashMapUnmanaged`.
+pub fn AutoMap(comptime K: type, comptime V: type) type {
+    return KeyedMap(K, V, AutoContext(K));
+}
+
+fn KeyedMap(comptime K: type, comptime V: type, comptime Context: type) type {
     return struct {
         const Self = @This();
-        pub const Map = StringHashMap(V);
+        pub const Map = std.HashMapUnmanaged(K, V, Context, std.hash_map.default_max_load_percentage);
 
         map: Map = .empty,
         key: Key = .{ .bytes = @splat(0) },
@@ -187,12 +197,12 @@ pub fn StringMap(comptime V: type) type {
             return .{ .key = key, .keyed = true };
         }
 
-        fn ctx(self: Self) StringContext {
+        fn ctx(self: Self) Context {
             return .{ .key = self.key };
         }
 
         /// `ctx` for an insertion: draws the key first.
-        fn draw(self: *Self) StringContext {
+        fn draw(self: *Self) Context {
             if (!self.keyed) {
                 self.key = .fromAddress(@intFromPtr(self));
                 self.keyed = true;
@@ -212,33 +222,33 @@ pub fn StringMap(comptime V: type) type {
             return self.map.capacity();
         }
 
-        pub fn get(self: Self, text: []const u8) ?V {
+        pub fn get(self: Self, text: K) ?V {
             return self.map.getContext(text, self.ctx());
         }
 
-        pub fn getPtr(self: Self, text: []const u8) ?*V {
+        pub fn getPtr(self: Self, text: K) ?*V {
             return self.map.getPtrContext(text, self.ctx());
         }
 
-        pub fn getEntry(self: Self, text: []const u8) ?Map.Entry {
+        pub fn getEntry(self: Self, text: K) ?Map.Entry {
             return self.map.getEntryContext(text, self.ctx());
         }
 
-        pub fn contains(self: Self, text: []const u8) bool {
+        pub fn contains(self: Self, text: K) bool {
             return self.map.containsContext(text, self.ctx());
         }
 
-        pub fn put(self: *Self, gpa: std.mem.Allocator, text: []const u8, v: V) std.mem.Allocator.Error!void {
+        pub fn put(self: *Self, gpa: std.mem.Allocator, text: K, v: V) std.mem.Allocator.Error!void {
             const c = self.draw();
             return self.map.putContext(gpa, text, v, c);
         }
 
-        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
+        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, text: K) std.mem.Allocator.Error!Map.GetOrPutResult {
             const c = self.draw();
             return self.map.getOrPutContext(gpa, text, c);
         }
 
-        pub fn getOrPutValue(self: *Self, gpa: std.mem.Allocator, text: []const u8, v: V) std.mem.Allocator.Error!Map.Entry {
+        pub fn getOrPutValue(self: *Self, gpa: std.mem.Allocator, text: K, v: V) std.mem.Allocator.Error!Map.Entry {
             // std's `getOrPutValueContext` does not compile for a context that
             // holds data.
             const gop = try self.getOrPut(gpa, text);
@@ -246,12 +256,12 @@ pub fn StringMap(comptime V: type) type {
             return .{ .key_ptr = gop.key_ptr, .value_ptr = gop.value_ptr };
         }
 
-        pub fn getOrPutAssumeCapacity(self: *Self, text: []const u8) Map.GetOrPutResult {
+        pub fn getOrPutAssumeCapacity(self: *Self, text: K) Map.GetOrPutResult {
             const c = self.draw();
             return self.map.getOrPutAssumeCapacityContext(text, c);
         }
 
-        pub fn putAssumeCapacity(self: *Self, text: []const u8, v: V) void {
+        pub fn putAssumeCapacity(self: *Self, text: K, v: V) void {
             const c = self.draw();
             self.map.putAssumeCapacityContext(text, v, c);
         }
@@ -266,11 +276,11 @@ pub fn StringMap(comptime V: type) type {
             return self.map.ensureUnusedCapacityContext(gpa, n, c);
         }
 
-        pub fn remove(self: *Self, text: []const u8) bool {
+        pub fn remove(self: *Self, text: K) bool {
             return self.map.removeContext(text, self.ctx());
         }
 
-        pub fn fetchRemove(self: *Self, text: []const u8) ?Map.KV {
+        pub fn fetchRemove(self: *Self, text: K) ?Map.KV {
             return self.map.fetchRemoveContext(text, self.ctx());
         }
 
@@ -676,4 +686,17 @@ test "fuzz: StringMap agrees with std's map" {
     try testing.fuzz({}, fuzzStringMap, .{ .corpus = &.{
         @import("testkit").fuzz.seed("\x02ab\x02ab\x82ab\x01c\x00\x80"),
     } });
+}
+
+test "AutoMap draws a key and answers like a map" {
+    const gpa = testing.allocator;
+    var m: AutoMap([4]u8, u32) = .empty;
+    defer m.deinit(gpa);
+    try testing.expectEqual(@as(?u32, null), m.get("abcd".*));
+    try m.put(gpa, "abcd".*, 1);
+    try testing.expect(m.keyed and m.contains("abcd".*));
+    try testing.expect((try m.getOrPut(gpa, "abcd".*)).found_existing);
+    try testing.expectEqual(@as(?u32, 1), m.get("abcd".*));
+    try testing.expect(m.remove("abcd".*));
+    try testing.expectEqual(@as(u32, 0), m.count());
 }
