@@ -31,6 +31,7 @@
 //! by-value union that any consumer can walk without a visited-set.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const parser = @import("parser.zig");
 const Diagnostic = @import("diagnostic.zig").Diagnostic;
 
@@ -116,8 +117,10 @@ const ScalarKey = union(enum) {
 };
 
 const ScalarKeyContext = struct {
-    pub fn hash(_: @This(), key: ScalarKey) u64 {
-        var h = std.hash.Wyhash.init(0);
+    hash_key: keyedhash.Key,
+
+    pub fn hash(self: @This(), key: ScalarKey) u64 {
+        var h = self.hash_key.hasher();
         h.update(&[_]u8{@backingInt(key)});
         switch (key) {
             .null_v => {},
@@ -126,9 +129,10 @@ const ScalarKeyContext = struct {
             .float_bits => |x| h.update(std.mem.asBytes(&x)),
             .string_v => |x| h.update(x),
         }
-        return h.final();
+        return h.finalInt();
     }
     pub fn eql(_: @This(), a: ScalarKey, b: ScalarKey) bool {
+        keyedhash.countCompare();
         if (@backingInt(a) != @backingInt(b)) return false;
         return switch (a) {
             .null_v => true,
@@ -227,10 +231,10 @@ const HashMemo = std.AutoHashMapUnmanaged(usize, u64);
 /// hash will do). Collections are memoized by slice address, so a node shared
 /// by aliases is hashed once however often it is reached, and the recursion is
 /// depth-bounded like `dupEql`'s (`error.TooDeep`).
-fn valueHash(v: Value, memo: *HashMemo, alloc: std.mem.Allocator, depth: usize, max_depth: usize, steps: *usize) Error!u64 {
+fn valueHash(v: Value, key: *const keyedhash.Key, memo: *HashMemo, alloc: std.mem.Allocator, depth: usize, max_depth: usize, steps: *usize) Error!u64 {
     if (depth > max_depth) return error.TooDeep;
     steps.* += 1;
-    var h = std.hash.Wyhash.init(0);
+    var h = key.hasher();
     switch (v) {
         .null => h.update("n"),
         .bool => |x| h.update(&[_]u8{ 'b', @intFromBool(x) }),
@@ -252,10 +256,10 @@ fn valueHash(v: Value, memo: *HashMemo, alloc: std.mem.Allocator, depth: usize, 
             if (s.len != 0) {
                 if (memo.get(@intFromPtr(s.ptr))) |c| return c;
                 for (s) |x| {
-                    const c = try valueHash(x, memo, alloc, depth + 1, max_depth, steps);
+                    const c = try valueHash(x, key, memo, alloc, depth + 1, max_depth, steps);
                     h.update(std.mem.asBytes(&c));
                 }
-                const r = h.final();
+                const r = h.finalInt();
                 try memo.put(alloc, @intFromPtr(s.ptr), r);
                 return r;
             }
@@ -265,18 +269,18 @@ fn valueHash(v: Value, memo: *HashMemo, alloc: std.mem.Allocator, depth: usize, 
             if (m.len != 0) {
                 if (memo.get(@intFromPtr(m.ptr))) |c| return c;
                 for (m) |p| {
-                    const ck = try valueHash(p.key, memo, alloc, depth + 1, max_depth, steps);
-                    const cv = try valueHash(p.value, memo, alloc, depth + 1, max_depth, steps);
+                    const ck = try valueHash(p.key, key, memo, alloc, depth + 1, max_depth, steps);
+                    const cv = try valueHash(p.value, key, memo, alloc, depth + 1, max_depth, steps);
                     h.update(std.mem.asBytes(&ck));
                     h.update(std.mem.asBytes(&cv));
                 }
-                const r = h.final();
+                const r = h.finalInt();
                 try memo.put(alloc, @intFromPtr(m.ptr), r);
                 return r;
             }
         },
     }
-    return h.final();
+    return h.finalInt();
 }
 
 /// Per-mapping duplicate-key tracker. Scalar keys (the overwhelming majority
@@ -297,6 +301,8 @@ const DupTracker = struct {
     /// The composer's hash memo (pointer of a collection's slice -> its hash),
     /// shared by every tracker of the document.
     hashes: *HashMemo,
+    /// SipHash key of `scalars` and of `valueHash`: the document chooses the keys.
+    hash_key: keyedhash.Key,
 
     fn deinit(self: *DupTracker, alloc: std.mem.Allocator) void {
         self.scalars.deinit(alloc);
@@ -315,12 +321,12 @@ const DupTracker = struct {
         switch (k) {
             .null, .bool, .int, .float, .string => {
                 steps.* += 1;
-                const gop = try self.scalars.getOrPut(alloc, ScalarKey.from(k));
+                const gop = try self.scalars.getOrPutContext(alloc, ScalarKey.from(k), .{ .hash_key = self.hash_key });
                 return gop.found_existing;
             },
             .sequence, .mapping => {
                 var hash_steps: usize = 0; // memoized, so linear; not part of the `dupEql` bound
-                const h = try valueHash(k, self.hashes, alloc, 0, max_depth, &hash_steps);
+                const h = try valueHash(k, &self.hash_key, self.hashes, alloc, 0, max_depth, &hash_steps);
                 const gop = try self.collections.getOrPut(alloc, h);
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
                 for (gop.value_ptr.items) |prev| {
@@ -648,7 +654,9 @@ const Composer = struct {
     /// it: 1.26 / 2.47 / 5.28 ms = 2.0×, i.e. 1.2× the anchor-free control
     /// instead of 30×. The array stays as the storage so slot indices (and
     /// `finishAnchor`) are unaffected.
-    anchor_index: std.StringHashMapUnmanaged(usize) = .empty,
+    anchor_index: keyedhash.StringHashMap(usize) = .empty,
+    /// SipHash key of the tables the document fills; drawn by `run`.
+    hash_key: keyedhash.Key = .{ .bytes = @splat(0) },
     /// Anchor-table entries examined: one per lookup for the hash index, one
     /// per entry walked for a linear scan. Lets a regression test pin the
     /// complexity class with a deterministic number rather than a stopwatch.
@@ -679,6 +687,7 @@ const Composer = struct {
     }
 
     fn run(self: *Composer) Error![]const Value {
+        self.hash_key = keyedhash.Key.fromAddress(@intFromPtr(self.p.src.ptr));
         var docs: std.ArrayList(Value) = .empty;
 
         const first = try self.next();
@@ -732,7 +741,7 @@ const Composer = struct {
         // therefore occupies exactly one slot, which is what lets the index be
         // a plain name → slot map with no chaining.
         self.anchor_probes += 1;
-        const gop = try self.anchor_index.getOrPut(self.alloc, n);
+        const gop = try self.anchor_index.getOrPutContext(self.alloc, n, .{ .key = self.hash_key });
         if (gop.found_existing) {
             const i = gop.value_ptr.*;
             self.anchors.items[i] = .{ .name = self.anchors.items[i].name, .value = .null, .in_progress = true };
@@ -755,7 +764,7 @@ const Composer = struct {
         switch (ev) {
             .alias => |a| {
                 self.anchor_probes += 1;
-                const slot = self.anchor_index.get(a.anchor) orelse return error.UnknownAlias;
+                const slot = self.anchor_index.getContext(a.anchor, .{ .key = self.hash_key }) orelse return error.UnknownAlias;
                 const anc = self.anchors.items[slot];
                 if (anc.in_progress) return error.AliasCycle;
                 return anc.value;
@@ -788,7 +797,7 @@ const Composer = struct {
             .mapping_start => |c| {
                 const slot = try self.beginAnchor(c.anchor);
                 var pairs: std.ArrayList(Pair) = .empty;
-                var dup: DupTracker = .{ .hashes = &self.hash_memo };
+                var dup: DupTracker = .{ .hashes = &self.hash_memo, .hash_key = self.hash_key };
                 defer dup.deinit(self.alloc);
                 // Index in `pairs` of each `<<` pair (merge_keys only).
                 var merges: std.ArrayList(usize) = .empty;
@@ -825,7 +834,7 @@ const Composer = struct {
     /// shared anchor into many mappings costs time linear in what is added
     /// (and what is added is charged to `max_heap_bytes`).
     fn applyMerges(self: *Composer, pairs: []const Pair, merges: []const usize) Error![]const Pair {
-        var seen: DupTracker = .{ .hashes = &self.hash_memo };
+        var seen: DupTracker = .{ .hashes = &self.hash_memo, .hash_key = self.hash_key };
         defer seen.deinit(self.alloc);
         var m: usize = 0;
         for (pairs, 0..) |p, i| {
@@ -865,7 +874,7 @@ const Composer = struct {
     /// `!!omap` (YAML 1.1 type spec): a sequence of single-pair mappings with
     /// no repeated key across the whole sequence. The value stays a sequence.
     fn checkOmap(self: *Composer, items: []const Value) Error!void {
-        var seen: DupTracker = .{ .hashes = &self.hash_memo };
+        var seen: DupTracker = .{ .hashes = &self.hash_memo, .hash_key = self.hash_key };
         defer seen.deinit(self.alloc);
         for (items) |it| {
             const pairs = switch (it) {
@@ -2313,4 +2322,87 @@ test "mutation 2026-11-27: Budget gives back what an in-place shrink (resize and
     try std.testing.expect(!budget.exceeded);
     a.free(shrunk);
     a.free(buf[0..40]);
+}
+
+/// `count` distinct names that all fall into one probe chain of a table of up
+/// to 4096 slots hashed with `std.hash.Wyhash` and seed 0 (low 12 bits equal),
+/// which is what these tables did. `prefix` is what that hash saw before the
+/// name.
+fn collidingNames(gpa: std.mem.Allocator, prefix: []const u8, count: usize) ![][8]u8 {
+    const names = try gpa.alloc([8]u8, count);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < count) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        var h = std.hash.Wyhash.init(0);
+        h.update(prefix);
+        h.update(&name);
+        if (h.final() & 0xfff != 0) continue;
+        names[have] = name;
+        have += 1;
+    }
+    return names;
+}
+
+fn floodCompares(source: []const u8) !usize {
+    keyedhash.test_compares = 0;
+    var d = try composeAll(testing.allocator, source, .{});
+    d.deinit();
+    return keyedhash.test_compares;
+}
+
+test "hash flooding: mapping keys, anchors and %TAG handles chosen to collide stay cheap" {
+    const gpa = testing.allocator;
+    const n = 2000;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+
+    // Mapping keys: the old hash saw the variant tag byte first.
+    const keys = try collidingNames(gpa, &.{@backingInt(@as(std.meta.Tag(ScalarKey), .string_v))}, n);
+    defer gpa.free(keys);
+    for (keys) |k| try src.print(gpa, "{s}: 1\n", .{k});
+    try testing.expect(try floodCompares(src.items) < n / 4);
+
+    const names = try collidingNames(gpa, "", n);
+    defer gpa.free(names);
+    src.clearRetainingCapacity();
+    for (names) |k| try src.print(gpa, "- &{s} 1\n", .{k});
+    try testing.expect(try floodCompares(src.items) < n / 4);
+
+    // A handle is `!name!`, so the old hash saw the marks too.
+    src.clearRetainingCapacity();
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n) : (i += 1) {
+        var handle: [10]u8 = "!aaaaaaaa!".*;
+        var x = i;
+        for (handle[1..9]) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &handle) & 0xfff != 0) continue;
+        try src.print(gpa, "%TAG {s} tag:x,2000:\n", .{handle});
+        have += 1;
+    }
+    try src.appendSlice(gpa, "--- 1\n");
+    try testing.expect(try floodCompares(src.items) < n / 4);
+}
+
+test "hash flooding: collection keys are hashed under the composer's key" {
+    const gpa = testing.allocator;
+    var steps: usize = 0;
+    var seen: [2]u64 = undefined;
+    for (&seen, 0..) |*h, i| {
+        var memo: HashMemo = .empty;
+        defer memo.deinit(gpa);
+        const key: keyedhash.Key = .{ .bytes = @splat(@intCast(i)) };
+        const items = [_]Value{.{ .string = "a" }};
+        h.* = try valueHash(.{ .sequence = &items }, &key, &memo, gpa, 0, 8, &steps);
+    }
+    try testing.expect(seen[0] != seen[1]);
 }

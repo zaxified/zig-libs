@@ -14,6 +14,7 @@
 //! handle with no directive is an error rather than a silent pass-through.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const scanner = @import("scanner.zig");
 const encoding = @import("encoding.zig");
 
@@ -111,7 +112,9 @@ pub const Parser = struct {
     /// number of distinct `%TAG` handles is bounded only by the input, and a
     /// list made both the duplicate check and every tag lookup O(directives)
     /// (sweep YS-1).
-    tag_directives: std.StringHashMapUnmanaged([]const u8) = .empty,
+    tag_directives: keyedhash.StringHashMap([]const u8) = .empty,
+    /// SipHash key of `tag_directives`, whose handles the document chooses.
+    hash_key: keyedhash.Key,
     /// Set once the stream has ended or errored; `next` then keeps returning
     /// null / the same error rather than walking off the end.
     done: bool = false,
@@ -140,7 +143,7 @@ pub const Parser = struct {
 
     /// `src` is borrowed, not copied — it must outlive the parser.
     pub fn init(gpa: std.mem.Allocator, src: []const u8) Self {
-        return .{ .arena_state = std.heap.ArenaAllocator.init(gpa), .src = src };
+        return .{ .arena_state = std.heap.ArenaAllocator.init(gpa), .src = src, .hash_key = keyedhash.Key.fromAddress(@intFromPtr(src.ptr)) };
     }
 
     pub fn deinit(self: *Self) void {
@@ -656,7 +659,7 @@ pub const Parser = struct {
     }
 
     fn addDefault(self: *Self, handle: []const u8, prefix: []const u8) Error!void {
-        const gop = try self.tag_directives.getOrPut(self.arena, handle);
+        const gop = try self.tag_directives.getOrPutContext(self.arena, handle, .{ .key = self.hash_key });
         if (!gop.found_existing) gop.value_ptr.* = prefix;
     }
 
@@ -685,7 +688,7 @@ pub const Parser = struct {
                     const handle = tok.handle;
                     const prefix = tok.suffix;
                     const start = tok.start;
-                    const gop = try self.tag_directives.getOrPut(self.arena, handle);
+                    const gop = try self.tag_directives.getOrPutContext(self.arena, handle, .{ .key = self.hash_key });
                     if (gop.found_existing) return self.fail("found duplicate %TAG directive", start);
                     gop.value_ptr.* = prefix;
                     try self.skip();
@@ -704,7 +707,7 @@ pub const Parser = struct {
 
     fn resolveTag(self: *Self, handle: []const u8, suffix: []const u8, m: Mark) Error![]const u8 {
         if (handle.len == 0) return suffix; // verbatim `!<…>`
-        if (self.tag_directives.get(handle)) |prefix| {
+        if (self.tag_directives.getContext(handle, .{ .key = self.hash_key })) |prefix| {
             if (suffix.len == 0) return prefix;
             // A long `%TAG` prefix is re-copied into every node that uses it, so the
             // total, not the prefix, is what is bounded.

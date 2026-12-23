@@ -412,6 +412,13 @@ the stack). Regression tests pin the complexity on `Composer.dup_probes` — a
 deterministic step count, the same style `anchor_probes` above uses — rather
 than a wall clock.
 
+**Colliding keys.** The scalar set, the `%TAG` handle map, the anchor index and
+the structural hash that buckets collection keys are SipHash-1-3 (`keyedhash`)
+under a key drawn per composition from addresses (`Key.fromAddress`, its limits
+there). `std.hash.Wyhash`, seeded or not, has collisions that hold for every
+seed, and these tables used it unseeded: a document whose keys or anchor names
+collide cost the square of their number. Test: `hash flooding: …`.
+
 ## 9. Integer range — the one place resolution is lossy
 
 `Value.int` is an `i64`. An int-shaped scalar that does not fit stays a

@@ -357,7 +357,7 @@ pub const module_list = [_]Module{
     .{ .name = "diagnostics", .libs = &.{"os"} },
     .{ .name = "json5", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "ini", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
-    .{ .name = "yaml", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
+    .{ .name = "yaml", .libs = &.{"format"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "jinja", .libs = &.{"format"}, .deps = &.{ "unitext", "jsontext" }, .test_deps = &.{"testkit"} },
     .{ .name = "cbor", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "protobuf", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },

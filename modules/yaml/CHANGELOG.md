@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, fix:** mapping keys, anchor names and `%TAG` handles chosen to collide in `std`'s fixed hash made composing cost the square of their number (about 25 s for 1 MiB of such keys, estimated). The tables now use keyed SipHash (`keyedhash`, new dependency); output and errors are unchanged.
 - **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** the scanner's per-token simple-key checks look at the first live key ("may the head token go") and the stale prefix (1024-character cap) instead of every live key; 1000 nested `[` on one line take 5 599 key probes instead of 1 502 111. Same tokens and errors (YAML test suite, fuzz 200k).
 
 - **2026-11-27** — **FIX (stricter, matches YAML 1.2 §7.4):** a multi-line plain scalar inside a flow collection whose continuation line is not indented past the parent block node (`k:\n  [a\nb]`) is `InvalidYaml`, as `[a,\nb]` already was (suite `9C9N`); it was read as `"a b"`. libyaml accepts both. Found by the whole-module mutation run (965/1046, 81 eq); 41 tests in `src/mutation_test.zig` and `compose.zig`.
