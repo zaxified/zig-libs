@@ -2000,11 +2000,47 @@ test "one stream: a reader that waits for more than half of its window gets it" 
     try flushOne(s, &p, 1000);
     try p.expectKinds(&.{.max_stream_data});
     try testing.expectEqual(@as(u62, 1350), p.frames[0].max_stream_data.max);
+    // Its word counts once.
+    s.consume(sid(2), 1);
+    try testing.expect(!s.wantsWrite());
     // Given up: no more credit, whatever the peer says.
     s.stopSending(sid(2), 7);
     try flushOne(s, &p, 1000);
     try p.expectKinds(&.{.stop_sending});
     try ok(s, .{ .stream_data_blocked = .{ .id = sid(2), .limit = 1350 } });
+    try testing.expect(!s.wantsWrite());
+}
+
+test "a blocked peer: the word counts once, for the current limit, also after the reader has stopped" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 1000, .max_data_window = 1000, .stream_data_uni = 1 << 20 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [1000]u8 = @splat('x');
+    var p: Sent = .{};
+    try ok(s, data(2, 0, &x, false));
+    s.consume(sid(2), 50);
+    try testing.expect(!s.wantsWrite());
+    try ok(s, .{ .data_blocked = 999 });
+    try testing.expect(!s.wantsWrite());
+    try ok(s, .{ .data_blocked = 1000 });
+    try flushOne(s, &p, 1000);
+    try p.expectKinds(&.{.max_data});
+    try testing.expectEqual(@as(u62, 1050), p.frames[0].max_data);
+    s.consume(sid(2), 50);
+    try testing.expect(!s.wantsWrite());
+}
+
+test "no window update for a stream whose size is known, with a gap in it" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .stream_data_uni = 1000, .max_stream_window = 1000 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [1000]u8 = @splat('x');
+    try ok(s, data(2, 900, x[0..100], true));
+    try ok(s, data(2, 0, x[0..600], false));
+    s.consume(sid(2), 600);
+    try ok(s, .{ .stream_data_blocked = .{ .id = sid(2), .limit = 1000 } });
     try testing.expect(!s.wantsWrite());
 }
 

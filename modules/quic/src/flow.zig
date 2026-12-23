@@ -3,12 +3,13 @@
 //! One direction of flow control as the receiver keeps it (RFC 9000 §4): the limit advertised to the
 //! peer and when to raise it. The sender's side is one number that only grows.
 //!
-//! The rule: an update is due when half a window was consumed since the last one, or when the peer
-//! has no more left than what was consumed, and that is an eighth of a window, or when the peer says
-//! it is blocked at this limit and anything was consumed. Without the last two, octets nobody reads
-//! (one stream waiting for another) would stop the connection once they are half a window. The new
-//! limit is what was consumed plus the window. The window doubles, up to its maximum, when it was
-//! consumed faster than half a window in two round trips. Nothing grows without consumption.
+//! The rule: an update is due when the peer has less left than what was consumed since the last one,
+//! and that is an eighth of a window (a reader that keeps up: half a window), or when the peer says
+//! it is blocked at this limit and anything was consumed. A rule that looks at the consumed octets
+//! alone stops the connection once half a window is held by octets nobody reads (one stream waiting
+//! for another). The new limit is what was consumed plus the window. The window doubles, up to its
+//! maximum, when it was consumed faster than half a window in two round trips. Nothing grows
+//! without consumption.
 
 const std = @import("std");
 
@@ -34,15 +35,13 @@ pub const Window = struct {
     pub fn due(w: *const Window, consumed: u64, high: u64, blocked: bool) bool {
         const g = w.gain(consumed);
         if (g == 0) return false;
-        return w.limit -| consumed < w.size / 2 or blocked or
-            (g >= w.size / 8 and w.limit -| high < g);
+        return blocked or (g >= w.size / 8 and w.limit -| high < g);
     }
 
     /// Raises the limit and returns it. `rtt` 0 means not measured: the window does not grow.
     pub fn advance(w: *Window, consumed: u64, now: u64, rtt: u64, max_size: u64) u64 {
-        const half = w.size / 2;
-        const g = @min(w.gain(consumed), half);
-        if (w.updated != never and g >= w.size / 8 and (now -| w.updated) *| half < rtt *| 2 *| g)
+        const g = w.gain(consumed);
+        if (w.updated != never and g >= w.size / 8 and (now -| w.updated) *| (w.size / 2) < rtt *| 2 *| g)
             w.size = @min(w.size *| 2, @max(max_size, w.size));
         w.updated = now;
         w.limit = @max(w.limit, @min(consumed +| w.size, std.math.maxInt(u62)));
@@ -95,6 +94,15 @@ test "window: growth follows the rate of consumption, not the number of updates"
     _ = w.advance(250, 10_100, 100, 4000);
     try testing.expectEqual(@as(u64, 1000), w.size);
     _ = w.advance(500, 10_199, 100, 4000);
+    try testing.expectEqual(@as(u64, 2000), w.size);
+    // Three quarters in three round trips are the same rate.
+    w = Window.init(1000);
+    _ = w.advance(0, 10_000, 100, 4000);
+    _ = w.advance(750, 10_300, 100, 4000);
+    try testing.expectEqual(@as(u64, 1000), w.size);
+    w = Window.init(1000);
+    _ = w.advance(0, 10_000, 100, 4000);
+    _ = w.advance(750, 10_299, 100, 4000);
     try testing.expectEqual(@as(u64, 2000), w.size);
     // A gain under an eighth says nothing about the rate.
     w = Window.init(1000);

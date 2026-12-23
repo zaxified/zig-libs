@@ -102,12 +102,13 @@ with `acceptStream`.
 
 - **Conflicting octets:** the first octets received at an offset win; later different ones are ignored (§2.2
   allows closing instead; comparing would cost every retransmission).
-- **Window updates:** MAX_DATA or MAX_STREAM_DATA when less than half a window is left of the advertised limit; when
-  the peer has less left than what was consumed since the last update, and that is an eighth of a window; and when
-  the peer says it is blocked at the current limit and anything was consumed. The last two keep the other streams
-  going while octets that nobody reads (a stream that waits for another) hold most of the connection window. The
-  new limit is what was consumed plus the window. The window doubles, up to its maximum, when it was consumed
-  faster than half a window in two round trips, and never without consumption. The connection window is kept at least half as
+- **Window updates:** MAX_DATA or MAX_STREAM_DATA when the peer has less left than what was consumed since the last
+  update, and that is an eighth of a window (for a reader that keeps up this is half a window); or when the peer
+  says it is blocked at the current limit and anything was consumed. So the other streams go on while octets that
+  nobody reads (a stream that waits for another) hold most of the connection window; a peer that does not say it
+  is blocked can still stop when more than seven eighths are held. The new limit is what was consumed plus the
+  window. The window doubles, up to its maximum, when it was consumed faster than half a window in two round
+  trips, and never without consumption. The connection window is kept at least half as
   large again as the largest stream window, within its maximum. A limit from the peer lower than the current one is
   ignored.
 - **MAX_STREAMS:** the number of the peer's streams fully closed plus the configured concurrent number. Sent when

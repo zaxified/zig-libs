@@ -259,7 +259,7 @@ pub const Streams = struct {
     recv_high: u64 = 0,
     consumed: u64 = 0,
     max_data_owed: bool = false,
-    /// The peer said it is blocked at the current limit.
+    /// The peer said it is blocked, and no update followed yet.
     peer_blocked: bool = false,
 
     send_max: u64 = 0,
@@ -1107,7 +1107,6 @@ pub const Streams = struct {
                     if (least > s.window.size) {
                         s.window.size = least;
                         s.window.limit = @max(s.window.limit, s.consumed + least);
-                        s.peer_blocked = false;
                         s.max_data_owed = true;
                     }
                 }
