@@ -1769,8 +1769,8 @@ mls	ReleaseFast	mldsa	1	<=57	1fc3e02a07bc2456	504d4cc942d46149
 # the base32 module; its encoder indexed its alphabet by the secret 5-bit
 # group (8 = base32 root.zig `encode`) until base32 went constant-time the same
 # day: uri 8 -> 0.
-otp	ReleaseFast	code	1	0	d2ba3175df30a6bb	df6ca288cedbb864
-otp	ReleaseFast	uri	1	0	397e3e1d6fcd8fe4	36cedfe2472c9cba
+otp	ReleaseFast	code	1	0	9c0c7df5a86a5712	df6ca288cedbb864
+otp	ReleaseFast	uri	1	0	929fafeb8b338558	36cedfe2472c9cba
 # aeskw (2026-10-10) — wrap: KEK + wrapped key tainted, AES-128/192/256 KEKs
 # (192 via the aes192 module since 2026-10-10), wrap, unwrap, tampered unwrap.
 # 6 = the integrity verdict after the constant-time IV compare, twice per KEK
@@ -1832,14 +1832,14 @@ ctap2	ReleaseFast	token	1	0	1ee2871e4fbe242d	e927dca40cedb432
 # test (root.zig `decode`, x3; for canonical text the '=' positions are fixed by
 # the public length, so the outcome carries nothing) + the validity verdict
 # taken once at the end (root.zig `decode`, x2).
-base32	ReleaseFast	encode	1	0	f38db83bcf0db9e3	123eeef97ba0d81b
+base32	ReleaseFast	encode	1	0	7afa2361f983f652	123eeef97ba0d81b
 # Zig 0.17.0 (2026-10-18): decode 5 -> 8 in-file, no new line and no new class. The three new
 # contexts are the same `c == '='` test in root.zig `decode` (once per decode call, x3), now at a SECOND
 # address: LLVM 22 emits the loop twice (a copy with the skip_whitespace `bt` test and one without),
 # each with its own `cmp $0x3d,%edi` / `je` (objdump 0x1076333 and 0x10764d3). Same per-character
 # padding test the 5 already counted, whose outcome the public length fixes for canonical text;
 # the validity verdict (root.zig `decode`, x2) unchanged.
-base32	ReleaseFast	decode	1	8	f38db83bcf0db9e3	4b6a48f852c57125
+base32	ReleaseFast	decode	1	8	7afa2361f983f652	4b6a48f852c57125
 # voprf (2026-10-10, ristretto255-SHA512) — server: skS + proof nonce through
 # blindEvaluate/Verifiable/Poprf, evaluate, evaluatePoprf; client: the
 # private input + blinds through blind/finalize/finalizeVerifiable/
