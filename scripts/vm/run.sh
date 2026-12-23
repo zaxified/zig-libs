@@ -691,7 +691,9 @@ done
 
 BIN="$WORK_DIR/${MODULE}-${PLATFORM}-test"
 rm -f "$BIN"
-ZIG_CMD=(zig test "${ZIG_ARGS[@]}" -target "$TARGET_TRIPLE" --test-no-exec -femit-bin="$BIN")
+# self-hosted backend: `-fllvm`, because Debug on x86_64 otherwise takes it, and it
+# miscompiles; ethtool's SOPASS wipe test failed here only for that (2026-12-23).
+ZIG_CMD=(zig test "${ZIG_ARGS[@]}" -fllvm -target "$TARGET_TRIPLE" --test-no-exec -femit-bin="$BIN")
 # Guarded: `"${arr[@]}"` on an empty array trips `set -u` on bash before 4.4,
 # and this script is expected to run on whatever bash the host ships.
 if [[ ${#TEST_FILTERS[@]} -gt 0 ]]; then
