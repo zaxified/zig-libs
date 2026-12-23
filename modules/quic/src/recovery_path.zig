@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT
+
+//! What belongs to one network path: round trip time (RFC 9002 §5), window, pacer, ECN validation
+//! (RFC 9000 §13.4.2). A second path has all of it anew.
+
+const std = @import("std");
+const types = @import("types.zig");
+const congestion = @import("congestion.zig");
+const Pacer = @import("pacer.zig").Pacer;
+const Instant = types.Instant;
+
+/// RFC 9002 §6.1.2, kGranularity.
+pub const granularity: u64 = std.time.ns_per_ms;
+
+pub const Rtt = struct {
+    latest: u64 = 0,
+    min: u64 = 0,
+    smoothed: u64,
+    variance: u64,
+    /// When the first sample came. Null: `smoothed` is a guess.
+    first_sample: ?Instant = null,
+
+    pub fn init(initial: u64) Rtt {
+        return .{ .smoothed = initial, .variance = initial / 2 };
+    }
+
+    /// RFC 9002 §5.3. `ack_delay` is what the peer reported, capped by the caller once the
+    /// handshake is confirmed.
+    pub fn update(r: *Rtt, now: Instant, sample: u64, ack_delay: u64) void {
+        r.latest = @max(1, sample);
+        if (r.first_sample == null) {
+            r.first_sample = now;
+            r.min = r.latest;
+            r.smoothed = r.latest;
+            r.variance = r.latest / 2;
+            return;
+        }
+        r.min = @min(r.min, r.latest);
+        const adjusted = if (r.latest >= r.min +| ack_delay) r.latest - ack_delay else r.latest;
+        const off = if (adjusted > r.smoothed) adjusted - r.smoothed else r.smoothed - adjusted;
+        r.variance = weigh(r.variance, off, 4);
+        r.smoothed = @max(1, weigh(r.smoothed, adjusted, 8));
+    }
+
+    /// (n - 1)/n of `old` plus 1/n of `new`, without overflow for any value.
+    fn weigh(old: u64, new: u64, comptime n: u64) u64 {
+        const rest = old % n * (n - 1) + new % n;
+        return old / n * (n - 1) + new / n + rest / n;
+    }
+
+    /// The probe timeout without the peer's delay and without back-off (§6.2.1).
+    pub fn probeTimeout(r: *const Rtt) u64 {
+        return r.smoothed +| @max(r.variance *| 4, granularity);
+    }
+
+    /// How long a packet may be overtaken before it counts as lost (§6.1.2): 9/8 of the RTT.
+    pub fn lossDelay(r: *const Rtt) u64 {
+        const base = @max(r.latest, r.smoothed);
+        return @max(base +| base / 8, granularity);
+    }
+};
+
+/// ECN validation (RFC 9000 §13.4.2 and appendix A.4).
+pub const EcnState = struct {
+    state: State = .testing,
+    sent: u32 = 0,
+    lost: u32 = 0,
+    first_sent: Instant = 0,
+
+    pub const State = enum {
+        /// The first packets carry ECT(0).
+        testing,
+        /// They are on their way; nothing is marked until one of them is acknowledged properly.
+        unknown,
+        capable,
+        /// The path or the peer spoils the marks. No more of them, and no word of the peer's counts.
+        failed,
+    };
+
+    /// §A.4: ten packets, or three probe timeouts.
+    pub const test_packets = 10;
+
+    pub fn mark(e: *const EcnState) types.Ecn {
+        return switch (e.state) {
+            .testing, .capable => .ect0,
+            .unknown, .failed => .not_ect,
+        };
+    }
+
+    pub fn onSent(e: *EcnState, now: Instant, probe_timeout: u64) void {
+        if (e.state != .testing) return;
+        if (e.sent == 0) e.first_sent = now;
+        e.sent += 1;
+        if (e.sent >= test_packets or now -| e.first_sent > probe_timeout *| 3) e.state = .unknown;
+    }
+
+    /// A marked packet was lost. If none of the test packets gets through, the marks are to blame.
+    pub fn onLost(e: *EcnState) void {
+        if (e.state != .testing and e.state != .unknown) return;
+        e.lost +|= 1;
+        if (e.state == .unknown and e.lost >= e.sent) e.state = .failed;
+    }
+};
+
+pub const Path = struct {
+    rtt: Rtt,
+    congestion: congestion.Controller,
+    pacer: Pacer,
+    ecn: EcnState = .{},
+    in_flight: u64 = 0,
+    /// Packets sent up to here belong to the recovery period (RFC 9002 §7.3.2).
+    recovery_start: ?Instant = null,
+    /// When the window or the pacer last held a packet back: then the window was in full use.
+    held_back: ?Instant = null,
+    last_sent: Instant = 0,
+    max_datagram: u16,
+
+    pub fn init(algorithm: congestion.Algorithm, max_datagram: u16, initial_rtt: u64) Path {
+        var p: Path = .{
+            .rtt = .init(initial_rtt),
+            .congestion = .init(algorithm, max_datagram),
+            .pacer = .init(max_datagram),
+            .max_datagram = max_datagram,
+        };
+        p.repace(0);
+        return p;
+    }
+
+    pub fn repace(p: *Path, now: Instant) void {
+        p.pacer.update(now, p.congestion.window(), p.rtt.smoothed, p.congestion.inSlowStart(), p.max_datagram);
+    }
+
+    pub fn windowFull(p: *const Path) bool {
+        return p.in_flight +| p.max_datagram > p.congestion.window();
+    }
+
+    pub fn inRecovery(p: *const Path, sent: Instant) bool {
+        const start = p.recovery_start orelse return false;
+        return sent <= start;
+    }
+
+    /// Has the window been in full use since a packet was sent at `sent`? Only then does its
+    /// acknowledgment say that the path carries a full window (RFC 9002 §7.8).
+    pub fn inFullUse(p: *const Path, sent: Instant) bool {
+        const held = p.held_back orelse return false;
+        return held >= sent;
+    }
+
+    /// RFC 9002 §7.3.2: at most one reduction per round trip. Returns whether this was one.
+    pub fn congestionEvent(p: *Path, now: Instant, sent: Instant) bool {
+        if (p.inRecovery(sent)) return false;
+        p.recovery_start = now;
+        p.congestion.onCongestion(p.max_datagram);
+        return true;
+    }
+
+    pub fn persistentCongestion(p: *Path) void {
+        p.congestion.onPersistentCongestion(p.max_datagram);
+        p.recovery_start = null;
+        // §5.2: the path is another one now.
+        p.rtt.min = p.rtt.latest;
+    }
+};

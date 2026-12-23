@@ -22,6 +22,8 @@ pub const packet = @import("packet.zig");
 pub const frame = @import("frame.zig");
 pub const rules = @import("rules.zig");
 pub const transport_params = @import("transport_params.zig");
+pub const congestion = @import("congestion.zig");
+pub const ack_tracker = @import("ack_tracker.zig");
 
 const types = @import("types.zig");
 pub const Instant = types.Instant;
@@ -59,6 +61,14 @@ test {
     _ = rules;
     _ = transport_params;
     _ = @import("cursor.zig");
+    _ = congestion;
+    _ = ack_tracker;
+    _ = @import("recovery_path.zig");
+    _ = @import("sent_packets.zig");
+    _ = @import("congestion_cubic.zig");
+    _ = @import("pacer.zig");
+    _ = @import("recovery_parts_test.zig");
+    _ = @import("congestion_vectors_test.zig");
     _ = @import("packet_test.zig");
     _ = @import("frame_test.zig");
     _ = @import("params_test.zig");

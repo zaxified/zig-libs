@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+
+//! Spreads a congestion window over the round trip (RFC 9002 §7.7): a token bucket whose tokens are
+//! octets. It fills at a multiple of window / smoothed RTT and holds what one batch may take.
+//!
+//! The bucket holds one millisecond's worth, at least 10 datagrams (the initial window of §7.2) and
+//! at most 64 KiB (one GSO send). A sender that found it empty is told to come back when a
+//! millisecond's worth is there, at least one datagram: at speed it sends in batches, not packet by
+//! packet.
+
+const std = @import("std");
+const types = @import("types.zig");
+const Instant = types.Instant;
+
+pub const burst_datagrams = 10;
+pub const max_burst = 64 * 1024;
+/// How much is sent in one go when there is enough speed for it.
+const batch_ns = std.time.ns_per_ms;
+
+/// Rates are octets per 2^30 ns, tokens 1/2^16 octets.
+const rate_bits = 30;
+const token_bits = 16;
+
+pub const Pacer = struct {
+    rate: u64 = 1,
+    tokens: u64,
+    capacity: u64,
+    /// Up to when the bucket is filled.
+    filled_at: Instant = 0,
+
+    /// A full bucket.
+    pub fn init(max_datagram: u16) Pacer {
+        const full = @as(u64, burst_datagrams) * max_datagram << token_bits;
+        return .{ .tokens = full, .capacity = full };
+    }
+
+    /// The window or the round trip changed. The gain leaves room to use a growing window: 2 in
+    /// slow start, 1.25 after it (§7.7 asks for a small factor; both as ngtcp2 and Linux).
+    pub fn update(p: *Pacer, now: Instant, window: u64, smoothed_rtt: u64, slow_start: bool, max_datagram: u16) void {
+        p.fill(now);
+        // window <= 4 GiB (congestion.max_window), so this stays under 2^63.
+        const gained = if (slow_start) window * 2 else window + window / 4;
+        p.rate = @max(1, (gained << rate_bits) / @max(1, smoothed_rtt));
+        const least = @as(u64, burst_datagrams) * max_datagram;
+        p.capacity = @max(least, @min(p.batch(), @max(least, max_burst))) << token_bits;
+        p.tokens = @min(p.tokens, p.capacity);
+    }
+
+    /// Octets that a millisecond brings.
+    fn batch(p: *const Pacer) u64 {
+        return p.rate *| batch_ns >> rate_bits;
+    }
+
+    fn fill(p: *Pacer, now: Instant) void {
+        const passed = now -| p.filled_at;
+        p.filled_at = @max(now, p.filled_at);
+        p.tokens = @min(p.capacity, p.tokens +| (p.rate *| passed >> (rate_bits - token_bits)));
+    }
+
+    pub const Verdict = union(enum) { octets: u64, wait_until: Instant };
+
+    /// May a datagram leave now, and how much at once? Otherwise when to ask again.
+    pub fn check(p: *Pacer, now: Instant, max_datagram: u16) Verdict {
+        p.fill(now);
+        const one = @as(u64, max_datagram) << token_bits;
+        if (p.tokens >= one) return .{ .octets = p.tokens >> token_bits };
+        const want = @min(p.capacity, @max(one, p.batch() *| (1 << token_bits)));
+        const missing = want - p.tokens;
+        // tokens stay below 2^36: the shift is safe.
+        const wait = std.math.divCeil(u64, missing << (rate_bits - token_bits), p.rate) catch unreachable;
+        return .{ .wait_until = now +| @max(1, wait) };
+    }
+
+    /// `octets` left. What may leave regardless of the pacer (a probe) empties the bucket at most.
+    pub fn spend(p: *Pacer, now: Instant, octets: u64) void {
+        p.fill(now);
+        p.tokens -|= octets << token_bits;
+    }
+};

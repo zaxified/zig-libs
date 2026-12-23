@@ -8,3 +8,5 @@ No third-party source is ported or copied, and this file carries no condition.
 - quic-go (MIT, https://github.com/quic-go/quic-go) was run, through tools/quicgo-vectors, to
   serialize the frames and transport parameters in src/quicgo_vectors.zig. The octets are its
   output for values chosen here.
+- ngtcp2 was also run, through tools/ngtcp2-cubic, for the window curves in src/cubic_vectors.zig.
+  The numbers are its output for the links scripted here.
