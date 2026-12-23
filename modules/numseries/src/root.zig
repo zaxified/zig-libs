@@ -79,6 +79,11 @@ pub const max_len = 40;
 /// u64 holds every 18-digit counter.
 pub const max_counter_digits = 18;
 
+/// Made by `parse`. The fields are not re-checked: a value filled by hand
+/// (`len` that does not match the tokens, `counter_digits` over
+/// `max_counter_digits`, `tokens_len` over `max_tokens`) makes `match`,
+/// `maxCounter` and `mayCollide` panic in a safe build and is undefined
+/// behaviour in ReleaseFast.
 pub const Pattern = struct {
     tokens_buf: [max_tokens]Token = undefined,
     tokens_len: u8 = 0,

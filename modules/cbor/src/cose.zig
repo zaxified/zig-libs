@@ -395,6 +395,7 @@ pub fn akpPublicKeyLen(alg: i64) ?usize {
 /// `cbor.encode` to get wire bytes.
 pub fn encodeEc2Key(a: Allocator, k: Ec2Key) Allocator.Error!Value {
     var list: std.ArrayList(MapEntry) = .empty;
+    errdefer list.deinit(a);
     try list.append(a, .{ .key = labelValue(label_kty), .value = .{ .uint = @intCast(kty_ec2) } });
     if (k.alg) |alg| try list.append(a, .{ .key = labelValue(label_alg), .value = labelValue(alg) });
     try list.append(a, .{ .key = labelValue(label_crv), .value = labelValue(k.crv) });
@@ -407,6 +408,7 @@ pub fn encodeEc2Key(a: Allocator, k: Ec2Key) Allocator.Error!Value {
 /// order: kty, [alg], crv, x (kty=1/OKP fixed).
 pub fn encodeOkpKey(a: Allocator, k: OkpKey) Allocator.Error!Value {
     var list: std.ArrayList(MapEntry) = .empty;
+    errdefer list.deinit(a);
     try list.append(a, .{ .key = labelValue(label_kty), .value = .{ .uint = @intCast(kty_okp) } });
     if (k.alg) |alg| try list.append(a, .{ .key = labelValue(label_alg), .value = labelValue(alg) });
     try list.append(a, .{ .key = labelValue(label_crv), .value = labelValue(k.crv) });
@@ -1246,4 +1248,16 @@ fn arrRepeat(comptime T: type, comptime unit: []const T, comptime n: usize) [uni
     var buf: [unit.len * n]T = undefined;
     for (0..n) |i| @memcpy(buf[i * unit.len ..][0..unit.len], unit);
     return buf;
+}
+
+test "encodeEc2Key and encodeOkpKey leak nothing when an allocation fails" {
+    const run = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const ec = try encodeEc2Key(a, .{ .alg = -7, .crv = 1, .x = "x", .y = "y" });
+            a.free(ec.map);
+            const okp = try encodeOkpKey(a, .{ .alg = -8, .crv = 6, .x = "x" });
+            a.free(okp.map);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
 }

@@ -1450,6 +1450,8 @@ fn fMax(ctx: *Ctx, input: Value, args: Args) Error!Value {
     return extremum(ctx, input, args, true);
 }
 
+// Lists, tuples and maps share one hash bucket (equality is structural), so many
+// of them make this quadratic; numbers and strings are linear.
 fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
     const items = try seq(ctx, input);
     const case_sensitive = boolArg(args, 0, "case_sensitive", false);

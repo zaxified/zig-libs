@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — BEHAVIOURAL: `Server.listen` refuses (`BindFailed`) a path holding a file that is not a socket, or the socket of a server that still accepts, instead of unlinking it; `deinit` leaves a path another server has taken over. Fix: `Mux.step` no longer spins on a failed accept, and closes the connection it was reading when it returns `OutOfMemory`.
 - **2026-12-22** — **BEHAVIOURAL:** a socket path that is empty, holds a NUL or is longer than 107 bytes (new
   `max_path_len`) is now refused (`ConnectFailed` / `BindFailed`). Before, it was cut to fit, so `connectUnix` could
   reach another socket and `listenUnix` bind another file; an empty or NUL-led path made an abstract socket, which no

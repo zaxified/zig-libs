@@ -119,10 +119,14 @@ pub const DecodeError = error{
     BufferTooSmall,
 };
 
-/// Length of the encoding of `n` bytes.
+/// Length of the encoding of `n` bytes. A length past `maxInt(usize)` (only
+/// reachable on a 32-bit target) is returned as `maxInt(usize)`, which no
+/// buffer or allocation satisfies.
 pub fn encodedLen(n: usize, pad: bool) usize {
-    if (pad) return (n + 4) / 5 * 8;
-    return (n * 8 + 4) / 5;
+    const groups = n / 5;
+    const rem = n % 5;
+    if (pad) return (groups + @intFromBool(rem != 0)) *| 8;
+    return (groups *| 8) +| (rem * 8 + 4) / 5;
 }
 
 /// An upper bound on the decoded size of a text of `text_len` bytes (padding
@@ -1004,4 +1008,12 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "encodedLen saturates instead of wrapping" {
+    const max = std.math.maxInt(usize);
+    try std.testing.expectEqual(max, encodedLen(max, true));
+    try std.testing.expectEqual(max, encodedLen(max, false));
+    try std.testing.expectEqual(@as(usize, 16), encodedLen(6, true));
+    try std.testing.expectEqual(@as(usize, 10), encodedLen(6, false));
 }

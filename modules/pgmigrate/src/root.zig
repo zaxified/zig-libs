@@ -646,6 +646,10 @@ pub const Error = pg.conn.CallError || pg.conn.RowsError || std.Io.Cancelable ||
     /// The file ended the transaction it ran in (COMMIT, ROLLBACK): what it
     /// did may stay, and the history does not say so.
     TransactionEnded,
+    /// A `no-transaction` file said `CREATE INDEX CONCURRENTLY IF NOT EXISTS`
+    /// and the index is invalid: a build that failed earlier left it, and the
+    /// server skipped the statement. Drop the index and run again.
+    InvalidIndex,
     /// The history table holds something this module did not write.
     BadHistory,
     /// `Options.placeholders` has values and a file to apply (or to write into
@@ -906,7 +910,11 @@ const Session = struct {
         defer s.free();
         // an error between BEGIN and COMMIT may leave the transaction open (or
         // failed): neither the unlock nor the settings would run in it
-        if (s.c.transactionStatus() != .idle) _ = s.c.exec("ROLLBACK", .{}) catch {};
+        if (s.c.transactionStatus() != .idle) rollback(s.c);
+        // The rest of the clean-up runs through: a cancellation requested
+        // meanwhile stays pending for the caller's next cancellation point.
+        const protection = s.c.io.swapCancelProtection(.blocked);
+        defer _ = s.c.io.swapCancelProtection(protection);
         if (s.locked) {
             var buf: [24]u8 = undefined;
             _ = s.c.exec("SELECT pg_advisory_unlock($1::bigint)", .{ .values = &.{s.key(&buf)} }) catch {};
@@ -1125,6 +1133,96 @@ fn writeHistory(w: *std.Io.Writer, table: []const u8) std.Io.Writer.Error!void {
     , .{ table, table });
 }
 
+/// `ROLLBACK` on the way out of a failure, which keeps its own error. Under
+/// cancel protection: a cancellation is not swallowed here but delivered at
+/// the next cancellation point.
+fn rollback(c: *Conn) void {
+    const protection = c.io.swapCancelProtection(.blocked);
+    defer _ = c.io.swapCancelProtection(protection);
+    _ = c.exec("ROLLBACK", .{}) catch {};
+}
+
+/// Marks the transaction a file runs in. `SET LOCAL` lasts exactly as long as
+/// the transaction, so the mark is gone after a `COMMIT` or `ROLLBACK` in the
+/// file, also when a `BEGIN` follows it.
+fn mark(c: *Conn) Error!void {
+    _ = try c.exec("SET LOCAL pgmigrate.in_file = 'on'", .{});
+}
+
+fn stillMarked(c: *Conn) Error!void {
+    if (c.transactionStatus() != .in_transaction) return error.TransactionEnded;
+    if (!try scalar(c, "SELECT coalesce(current_setting('pgmigrate.in_file', true) = 'on', false)", &.{})) return error.TransactionEnded;
+}
+
+/// The name in `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS name …`, as
+/// the catalog spells it; null for any other statement.
+fn concurrentIndexName(sql: []const u8, buf: *[max_name]u8) ?[]const u8 {
+    var rest = sql;
+    if (!std.ascii.eqlIgnoreCase(nextWord(&rest), "create")) return null;
+    var w = nextWord(&rest);
+    if (std.ascii.eqlIgnoreCase(w, "unique")) w = nextWord(&rest);
+    if (!std.ascii.eqlIgnoreCase(w, "index")) return null;
+    for ([_][]const u8{ "concurrently", "if", "not", "exists" }) |want| {
+        if (!std.ascii.eqlIgnoreCase(nextWord(&rest), want)) return null;
+    }
+    skipBlank(&rest);
+    var n: usize = 0;
+    if (rest.len > 0 and rest[0] == '"') {
+        var i: usize = 1;
+        while (i < rest.len) : (i += 1) {
+            if (rest[i] == '"') {
+                i += 1;
+                if (i >= rest.len or rest[i] != '"') break;
+            }
+            // PostgreSQL cuts a longer name; so does this.
+            if (n < buf.len) {
+                buf[n] = rest[i];
+                n += 1;
+            }
+        }
+    } else {
+        const name = nextWord(&rest);
+        n = @min(name.len, buf.len);
+        _ = std.ascii.lowerString(buf[0..n], name[0..n]);
+    }
+    return if (n == 0) null else buf[0..n];
+}
+
+/// Blanks and both kinds of comment (`/* */` nests, as in PostgreSQL).
+fn skipBlank(rest: *[]const u8) void {
+    var s = rest.*;
+    while (true) {
+        s = std.mem.trimStart(u8, s, " \t\r\n\x0c");
+        if (std.mem.startsWith(u8, s, "--")) {
+            s = s[std.mem.findScalar(u8, s, '\n') orelse s.len ..];
+        } else if (std.mem.startsWith(u8, s, "/*")) {
+            var depth: usize = 0;
+            var i: usize = 0;
+            while (i < s.len) {
+                if (std.mem.startsWith(u8, s[i..], "/*")) {
+                    depth += 1;
+                    i += 2;
+                } else if (std.mem.startsWith(u8, s[i..], "*/")) {
+                    depth -= 1;
+                    i += 2;
+                    if (depth == 0) break;
+                } else i += 1;
+            }
+            s = s[i..];
+        } else break;
+    }
+    rest.* = s;
+}
+
+fn nextWord(rest: *[]const u8) []const u8 {
+    skipBlank(rest);
+    const s = rest.*;
+    var i: usize = 0;
+    while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_' or s[i] == '$' or s[i] >= 0x80)) i += 1;
+    rest.* = s[i..];
+    return s[0..i];
+}
+
 /// Several statements in one message: one transaction when none is open.
 fn script(c: *Conn, sql: []const u8) Error!void {
     var results = try c.simpleQuery(sql, .{});
@@ -1150,7 +1248,7 @@ fn run(s: *Session, p: *const Place, m: *const Migration, fault: ?*Fault) Error!
                 f.migration = m;
             }
             if (fault) |x| x.* = f;
-            if (c.transactionStatus() != .idle) _ = c.exec("ROLLBACK", .{}) catch {};
+            if (c.transactionStatus() != .idle) rollback(c);
             const in_use = std.mem.eql(u8, &f.sqlstate, "55P03") or std.mem.eql(u8, &f.sqlstate, "40P01");
             if (e != error.ServerError or !in_use or left == 0) return e;
             try tell(s.o, .{ .retrying = m });
@@ -1169,6 +1267,7 @@ fn once(s: *Session, p: *const Place, m: *const Migration, t0: std.Io.Timestamp)
     const text = try textOf(c.gpa, m, &s.o.placeholders, &owned);
     if (m.code) |code| {
         _ = try c.exec("BEGIN", .{});
+        try mark(c);
         code.func(code.ctx, c) catch |e| switch (e) {
             error.ServerError => return error.ServerError,
             error.Canceled => return error.Canceled,
@@ -1177,15 +1276,22 @@ fn once(s: *Session, p: *const Place, m: *const Migration, t0: std.Io.Timestamp)
                 return error.CodeFailed;
             },
         };
-        if (c.transactionStatus() != .in_transaction) return error.TransactionEnded;
+        try stillMarked(c);
     } else if (m.transaction) {
         _ = try c.exec("BEGIN", .{});
+        try mark(c);
         try script(c, text);
-        if (c.transactionStatus() != .in_transaction) return error.TransactionEnded;
+        try stillMarked(c);
     } else {
         // the extended protocol takes one statement only, and that is what
         // runs outside a transaction
         _ = try c.exec(text, .{});
+        // A transaction the file opened would take the record with it.
+        if (c.transactionStatus() != .idle) return error.TransactionEnded;
+        var name_buf: [max_name]u8 = undefined;
+        if (concurrentIndexName(text, &name_buf)) |name| {
+            if (try scalar(c, "SELECT EXISTS (SELECT FROM pg_index i JOIN pg_class r ON r.oid = i.indexrelid WHERE r.relname = $1 AND NOT i.indisvalid)", &.{name})) return error.InvalidIndex;
+        }
     }
     const millis: u32 = @intCast(std.math.clamp(t0.durationTo(std.Io.Clock.awake.now(c.io)).toMilliseconds(), 0, std.math.maxInt(i32)));
     if (m.kind == .repeatable) {
@@ -1235,7 +1341,7 @@ pub fn baseline(c: *Conn, migrations: []const Migration, version: u32, o: Option
     const p = try locate(c, &o);
     if ((try compare(c, migrations, &o, &p, false)).applied != 0) return error.Managed;
     _ = try c.exec("BEGIN", .{});
-    errdefer _ = c.exec("ROLLBACK", .{}) catch {};
+    errdefer rollback(c);
     try createHistory(c, &p);
     for (migrations[0..version]) |*m| try record(c, &p, &o, m, null);
     _ = try c.exec("COMMIT", .{});
@@ -1263,6 +1369,10 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
     if (applied > migrations.len) return error.NotConsecutive;
     for (migrations[applied..]) |*m| if (m.code != null) return error.CodeMigration;
     if (o.app_version) |v| if (std.mem.findScalar(u8, v, 0) != null) return error.BadOption;
+    // Both names stand inside a block quoted with this tag.
+    for ([_][]const u8{ o.table, o.component }) |name| {
+        if (std.mem.find(u8, name, "$pgmigrate$") != null) return error.BadOption;
+    }
     var tbuf: [2 * max_name + 2]u8 = undefined;
     var tw: std.Io.Writer = .fixed(&tbuf);
     writeIdent(&tw, o.table) catch return error.BadOption;
@@ -1385,4 +1495,20 @@ test "Summer: several slices and a splat sum as the plain text" {
     var plain: Summer = .init();
     try plain.w.writeAll("abccc\nd");
     try std.testing.expectEqualStrings(&plain.finish(), &s.finish());
+}
+
+test "concurrentIndexName reads the name of a repeatable concurrent index, and nothing else" {
+    var buf: [max_name]u8 = undefined;
+    const eq = std.testing.expectEqualStrings;
+    try eq("a_t", concurrentIndexName("CREATE INDEX CONCURRENTLY IF NOT EXISTS a_t ON a (t);", &buf).?);
+    try eq("a_t", concurrentIndexName("-- x\n/* /* y */ z */ create unique index concurrently if not exists A_T on a (t)", &buf).?);
+    try eq("A \"b", concurrentIndexName("CREATE INDEX CONCURRENTLY IF NOT EXISTS \"A \"\"b\" ON a (t)", &buf).?);
+    const long = "CREATE INDEX CONCURRENTLY IF NOT EXISTS " ++ @as([70]u8, @splat('n')) ++ " ON a (t)";
+    try std.testing.expectEqual(@as(usize, max_name), concurrentIndexName(long, &buf).?.len);
+    for ([_][]const u8{
+        "",                                                "VACUUM a",
+        "CREATE INDEX CONCURRENTLY a_t ON a (t)",          "CREATE INDEX IF NOT EXISTS a_t ON a (t)",
+        "CREATE TABLE concurrently_if_not_exists (i int)", "/* never closed CREATE INDEX CONCURRENTLY IF NOT EXISTS a",
+        "DROP INDEX CONCURRENTLY IF EXISTS a_t",           "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"\" ON a (t)",
+    }) |sql| try std.testing.expectEqual(@as(?[]const u8, null), concurrentIndexName(sql, &buf));
 }

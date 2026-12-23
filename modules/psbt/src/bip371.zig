@@ -152,6 +152,7 @@ pub const Participants = struct {
         return self.bytes.len / 33;
     }
 
+    /// `i < count()`, the caller's part: unchecked beyond the slice bounds check, which ReleaseFast omits.
     pub fn get(self: Participants, i: usize) [33]u8 {
         return self.bytes[i * 33 ..][0..33].*;
     }
@@ -239,6 +240,7 @@ pub const TapBip32Derivation = struct {
         return self.leaf_hashes.len / 32;
     }
 
+    /// `i < leafHashCount()`, the caller's part: unchecked beyond the slice bounds check, which ReleaseFast omits.
     pub fn leafHash(self: TapBip32Derivation, i: usize) [32]u8 {
         return self.leaf_hashes[i * 32 ..][0..32].*;
     }
@@ -355,7 +357,8 @@ pub const TapTree = struct {
     pub fn next(self: *TapTree) ?TapTreeLeaf {
         const b = self.bytes;
         var o = self.offset;
-        if (b.len - o < 3) return null;
+        // `offset` is a public field: past the end reads as the end.
+        if (o > b.len or b.len - o < 3) return null;
         const depth = b[o];
         const version = b[o + 1];
         const c = bitcointx.decodeCompactSize(b[o + 2 ..]) catch return null;
@@ -539,4 +542,9 @@ test "treeValueOk: boundaries of the leaf encoding and of the depth cap" {
     var buf: [3 * 140]u8 = undefined;
     try testing.expect(treeValueOk(caterpillar(&buf, 128)));
     try testing.expect(!treeValueOk(caterpillar(&buf, 129)));
+}
+
+test "a TapTree whose offset was set past the end has no more leaves" {
+    var t: TapTree = .{ .bytes = &.{ 0, 0xc0, 0 }, .offset = 4 };
+    try std.testing.expect(t.next() == null);
 }

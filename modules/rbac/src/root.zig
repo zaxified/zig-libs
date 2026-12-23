@@ -287,6 +287,7 @@ pub const rbac = struct {
                 if (std.mem.eql(u8, j, junior)) return;
             }
             if (try self.reachable(junior, senior)) return error.CyclicHierarchy;
+            if (self.conflicts(junior, junior)) return error.ConflictingRole;
             for (rd.juniors.items) |j| {
                 if (self.conflicts(j, junior)) return error.ConflictingRole;
             }
@@ -347,6 +348,10 @@ pub const rbac = struct {
         /// Dynamic (session-based) SoD is out of scope for this module.
         /// Idempotent (either order). Declaring a pair does not inspect
         /// existing assignments or edges.
+        ///
+        /// A pair of one role with itself (`role_a` equal to `role_b`) closes
+        /// that role: no new assignment of it and no new edge to it as a
+        /// junior is accepted, as Casbin does with such a set.
         pub fn addStaticSoD(self: *Engine, role_a: []const u8, role_b: []const u8) Error!void {
             if (!self.roles.contains(role_a)) return error.UnknownRole;
             if (!self.roles.contains(role_b)) return error.UnknownRole;
@@ -394,6 +399,7 @@ pub const rbac = struct {
         /// an existing assignment.
         pub fn assignRole(self: *Engine, user: []const u8, role: []const u8) Error!void {
             if (!self.roles.contains(role)) return error.UnknownRole;
+            if (self.conflicts(role, role)) return error.ConflictingRole;
             if (self.assignments.getPtr(user)) |existing| {
                 var it = existing.keyIterator();
                 while (it.next()) |held| {
@@ -1554,7 +1560,7 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
                     } else {
                         // A new edge is refused when a direct junior of the
                         // senior is exclusive with the new one.
-                        var clash = false;
+                        var clash = m.sod[r2][r2]; // a pair of one role closes it
                         for (0..R) |j| {
                             if (m.edge[r][j] and m.sod[j][r2]) clash = true;
                         }
@@ -1578,7 +1584,7 @@ test "rbac: random add/remove sequences agree with a naive recomputation" {
                     if (!m.exists[r]) {
                         try testing.expectError(error.UnknownRole, res);
                     } else {
-                        var clash = false;
+                        var clash = m.sod[r][r];
                         for (0..R) |h| {
                             if (m.assign[u][h] and m.sod[h][r]) clash = true;
                         }
@@ -2271,4 +2277,17 @@ test "sweep: `in` over a list with no comparable element is a TypeMismatch, so `
     try testing.expectEqual(Result.deny, abac.evaluate(.{ .rules = &rules }, &attrs).result);
     // An empty list holds nothing: a plain false.
     try testing.expect(!try abac.evalCondition(abac.inList(id, abac.lit(abac.list(&.{}))), &attrs, abac.default_max_depth));
+}
+
+test "rbac: a static SoD pair of one role with itself refuses the first assignment and the first edge" {
+    var e = rbac.Engine.init(testing.allocator);
+    defer e.deinit();
+    try e.addRole("a");
+    try e.addRole("b");
+    try e.addStaticSoD("a", "a");
+    try testing.expectError(error.ConflictingRole, e.assignRole("u", "a"));
+    try testing.expectError(error.ConflictingRole, e.addHierarchy("b", "a"));
+    try e.addHierarchy("a", "b");
+    try e.assignRole("u", "b");
+    try testing.expectError(error.ConflictingRole, e.assignRole("u", "a"));
 }

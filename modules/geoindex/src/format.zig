@@ -113,12 +113,15 @@ pub fn writeF64(buf: []u8, off: usize, v: f64) void {
 pub const Header = struct {
     flags: u32,
     node_count: u32,
+    /// Informational: `load` returns what the file says, unchecked.
     fanout: u16,
     item_count: u64,
     root_index: u32,
 
     /// Encode a header into the first `header_size` bytes of `buf` and compute
     /// both CRCs. `body` is the already-laid node region that follows the header.
+    /// `buf.len >= header_size` is the caller's part: asserted, so a shorter
+    /// buffer is undefined behaviour in ReleaseFast.
     pub fn encode(self: Header, buf: []u8, body: []const u8) void {
         std.debug.assert(buf.len >= header_size);
         @memcpy(buf[0..4], magic);

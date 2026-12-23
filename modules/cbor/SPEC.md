@@ -6,7 +6,7 @@
 
 **Scope:** core — libcbor 0.14 / fxamacker/cbor 2.9 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (415/428, 13 eq) · src 2f82dca02f6cc3e7
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (417/430, 13 eq) · src fa787a71a558ff68
 
 **Hardening:** fuzz 2026-10-04 (900,000 runs clean, reach per oracle) · ct n/a — data codec only (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: decode, the streaming reader and push decoder, COSE and diagnostic notation hold up on hostile bytes; one fix, typed.encode of an enum with a tag wider than 64 bits panicked and now writes a bignum)
 
@@ -243,6 +243,7 @@ Run: `scripts/modtest cbor` (`zig build test-cbor`; add `-Doptimize=ReleaseFast`
   guard is newer than the run and killed by the new test).
 - **No-panic sweep 2026-12-22.** Every pub entry point of `root.zig`, `stream.zig`, `typed.zig`, `cose.zig` and `diag.zig` read against the sweep's list (`decode`, `decodePrefix`, `Sequence`, `freeValue`, `encode`, `head`, `shortestFloat`, `floatBytes`, `Value.toI64`/`fromI64`; `Reader`, `PushDecoder`, `Writer`; `typed.decode`/`decodeLeaky`/`fromValue`/`toValue`/`encode`; every `cose` parser and builder; `diag.write`/`alloc`). On hostile bytes: a declared length is compared with the remaining input before any allocation (`readBytes`), an array or map count is never pre-allocated and every element consumes at least one input byte, recursion is capped by `max_depth` (decode, `skipAt`, `PushDecoder`'s frame stack, which is sized `max_depth + 1` and refused before the push that would not fit), the quadratic duplicate-label scan of COSE is capped at `max_map_entries`, `checkDuplicateKeys` is O(n log n) in the encoded size, and `PushDecoder.itemDone`'s `unreachable` is shut out by `startHead` (a chunk of an indefinite string must have the string's major type). One defect, MEDIUM: `typed.encode` of an enum whose tag type is wider than 64 bits went through `intValue`, whose `@intCast` to `u64` is a safety panic (undefined behaviour in ReleaseFast) for any value above `maxInt(u64)`, although integers of that width are bignums and the decoder reads them. `valueFromRaw` now sends such an enum through `bigIntValue`, and `valueIntoRaw` accepts the bignum (`.tag`) for an enum (`intInto` refuses any tag but 2/3). Test: `core_test.zig` "typed: an enum with a tag wider than 64 bits encodes as a bignum and round-trips" (panics without the fix, passes with it).
 - **Delta mutation 2026-12-22:** 5 mutants over the sweep diff (`typed.zig`: the bignum guard dropped, forced and moved to `>= 64`; the `intValue` arm skipped; the `.tag` arm of the enum decode refused): 3 killed, 2 equivalent (`bigIntValue` returns the same `Value` as `intValue` whenever the magnitude fits 64 bits, so taking it for narrower enums changes cost only). The card carries the cumulative score.
+- **Delta mutation 2026-12-23** (backlog fixes): 2 mutants over the changed logic, ReleaseSafe, full module suite: 2 killed, 0 open. Source `2f82dca02f6cc3e7` → `fa787a71a558ff68`.
 
 ## What is deliberately not done
 
@@ -266,11 +267,11 @@ Run: `scripts/modtest cbor` (`zig build test-cbor`; add `-Doptimize=ReleaseFast`
   `COSE_Mac0` and `COSE_Encrypt0` are provided (`cose.zig`); a recipient is a nested `[protected, unprotected,
   ciphertext, [recipients]]` the caller can build from the same header helpers.
 
+**Tree cost (2026-12-23).** `decode` bounds memory by the input length alone, several tens of bytes per input byte at worst; a caller that needs a tighter bound limits the input, and a consumer that needs a budget inside the decoder would ask for a `DecodeOptions` field.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `encodeEc2Key` and `encodeOkpKey` build their entries in a local `ArrayList` with no `errdefer` (`cose.zig:397-414`), so an allocation failure after the first append leaks the list; harmless with the arena the doc comment of `parseKey` assumes, a leak under a plain allocator. Fix: `errdefer list.deinit(a)`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Reader.skipValue(max_depth)` / `rawValue` recurse once per nesting level (`stream.zig:175`) and take the cap from the caller, but their doc comments lack the warning `DecodeOptions.max_depth` carries (a cap past a few thousand turns the typed refusal into a stack overflow). Copy the warning.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `decode` has no cap on what the tree costs: a one-byte item can become a 24 to 48 byte `Value` or `MapEntry` (`typed` has `max_alloc_bytes` for its own allocations, `decode` bounds only by the input). Documented as "bounded by the input" and measured, not a defect; a `max_alloc_bytes`-like option on `DecodeOptions` would be a feature.
+Nothing open.
 
 ## Anchoring
 

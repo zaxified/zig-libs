@@ -142,7 +142,6 @@ once and frozen offline (`pin_protocol_oracle_vectors.zig` /
 
 ## What is deliberately not done
 
-
 - CBOR / COSE_Key codecs and the `clientPin` command framing (the sibling
   `ctap2` module's job since 2026-09-30; this module is the pure crypto layer
   beneath it).
@@ -161,8 +160,8 @@ once and frozen offline (`pin_protocol_oracle_vectors.zig` /
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`Protocol.fromWire`, `One` and `Two` `encrypt` / `decrypt` / `authenticate` / `verify` / `encryptedLength`, `Aes256Cbc`, `ecdhZ`, `publicKeyFromScalar`, the key-derivation helpers) was read for `assert` / `unreachable` on peer or caller data, unchecked casts, allocation, recursion, quadratic work, length arithmetic and swallowed errors. No finding to fix: `fromWire` maps every byte to a protocol or an error; the CBC and MAC paths check input lengths (a block multiple, the IV and tag sizes, the expected MAC length) before slicing and return errors; the cipher and MAC keys are fixed-size arrays; a point that is not on the curve or lands on the identity is an error from `ecdhZ`. No source changed, so the `src` hash of the card is unchanged and no mutant was run.
 
-## Backlog / deferred
+**`Two.encryptedLength` (2026-12-23).** The addition is unchecked on purpose: the argument is the length of a plaintext slice, which cannot reach `maxInt(usize) - 16`, and no other length has a meaning.
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Two.encryptedLength` computes `iv_length + plaintext_len` with a plain `+` on a caller-supplied `usize`; a length taken from a real slice cannot overflow it, a hand-passed value near `maxInt(usize)` would. Make it a checked add if a caller ever passes a length it did not take from a slice.
+## Backlog / deferred
 
 None otherwise open.

@@ -316,6 +316,7 @@ pub const Bip32Path = struct {
         return self.path_bytes.len / 4;
     }
 
+    /// `i < len()`, the caller's part: unchecked beyond the slice bounds check, which ReleaseFast omits.
     pub fn at(self: Bip32Path, i: usize) u32 {
         return std.mem.readInt(u32, self.path_bytes[i * 4 ..][0..4], .little);
     }

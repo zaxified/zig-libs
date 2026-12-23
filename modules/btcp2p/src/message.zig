@@ -33,6 +33,8 @@ pub const CompactSizeError = bitcointx.tx.CompactSizeError;
 
 pub const Reader = struct {
     bytes: []const u8,
+    /// Kept at most `bytes.len` by the methods. A caller that sets it past the end breaks every one of
+    /// them: a panic in a safe build, undefined behaviour in ReleaseFast.
     pos: usize = 0,
 
     pub fn remaining(self: Reader) usize {

@@ -624,6 +624,19 @@ test "get: the bodies of the calls" {
     try testing.expect(k.done());
 }
 
+test "put: a label longer than a message is refused before the bus is asked" {
+    const label = try gpa.alloc(u8, dbus.max_message + 1);
+    defer gpa.free(label);
+    @memset(label, 'l');
+    var p = try Peer.init();
+    defer p.deinit();
+    var c: Client = undefined;
+    try c.init(&p);
+    defer c.deinit();
+    // The peer has no answer to give: asking it would be `BusFailed`.
+    try testing.expectError(error.MessageTooLarge, service.putInto(&c.bus, false, id, label, "s3cret"));
+}
+
 test "put: the body, for every length of the label" {
     // the dict entries are 8-aligned wherever the label ends
     const label = "abcdefghijklmnop";
@@ -1082,4 +1095,21 @@ test "Memory: what is replaced, deleted or dropped is wiped" {
     try store.put(id, "l", "x" ++ secret_text ++ "y");
     mem.deinit();
     try testing.expectEqual(0, spy.leaked);
+}
+
+test "a cursor built past its end is a bad message" {
+    var c: dbus.Cursor = .{ .data = "ab", .at = 3 };
+    try testing.expectError(error.BadMessage, c.take(0));
+    try testing.expectError(error.BadMessage, c.take(1));
+    try testing.expectError(error.BadMessage, c.int());
+}
+
+test "the serial number wraps to 1, not to 0" {
+    var w_buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&w_buf);
+    var bus: dbus.Bus = undefined;
+    bus.gpa = gpa;
+    bus.w = &w;
+    bus.serial = std.math.maxInt(u32);
+    try testing.expectEqual(@as(u32, 1), try bus.ask(.{ .destination = "d", .path = "/p", .interface = "i", .member = "m" }));
 }

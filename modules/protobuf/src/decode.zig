@@ -480,6 +480,8 @@ fn readField(
 /// collision target — and allocation only for the index array.
 fn dedupeMap(comptime E: type, arena: std.mem.Allocator, items: []E) error{OutOfMemory}![]E {
     if (items.len < 2) return items;
+    // More entries than the index type counts: a resource limit like the arena's.
+    if (items.len > std.math.maxInt(u32)) return error.OutOfMemory;
     const idx = try arena.alloc(u32, items.len);
     for (idx, 0..) |*x, i| x.* = @intCast(i);
     const Ctx = struct {
@@ -967,4 +969,12 @@ test "CappedAllocator: grants exactly its budget, charges growth by the delta, r
     try std.testing.expect(b.remap(second, 7) == null);
     try std.testing.expect(b.remap(second, 6) != null);
     try std.testing.expectEqual(@as(usize, 0), capped2.remaining);
+}
+
+test "a map with more entries than a u32 counts is OutOfMemory, not a trap" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const E = struct { key: u32, value: u32 };
+    // Never read: the count is refused first.
+    const items = @as([*]E, @ptrFromInt(0x1000))[0 .. std.math.maxInt(u32) + 1];
+    try std.testing.expectError(error.OutOfMemory, dedupeMap(E, std.testing.allocator, items));
 }

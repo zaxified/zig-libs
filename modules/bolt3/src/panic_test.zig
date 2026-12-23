@@ -80,6 +80,18 @@ test "panic sweep: zero-fee HTLC amounts summing past i64 leave a shared anchor 
     try testing.expectEqual(@as(usize, 1), anchors);
 }
 
+test "buildHtlcTx refuses a feerate the HTLC output cannot pay" {
+    const one = [_]c.Htlc{htlc(100_000_000)};
+    var p = params(&one, .{});
+    var com = try c.buildCommitment(testing.allocator, p);
+    defer com.deinit();
+    const at = for (com.kinds, 0..) |kind, i| {
+        if (kind == .htlc) break i;
+    } else return error.TestUnexpectedResult;
+    p.feerate_per_kw = 1_000_000;
+    try testing.expectError(error.AmountOutOfRange, c.buildHtlcTx(testing.allocator, p, com, at));
+}
+
 test "panic sweep: buildHtlcTx refuses params and a commitment that do not go together" {
     const one = [_]c.Htlc{htlc(100_000_000)};
     const p = params(&one, .{});

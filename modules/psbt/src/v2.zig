@@ -147,7 +147,9 @@ pub fn inputRequiredHeightLocktime(m: Map) ?u32 {
     return u32Field(m, input_key.REQUIRED_HEIGHT_LOCKTIME);
 }
 
-/// `PSBT_OUT_AMOUNT` in satoshis, or `null` when absent.
+/// `PSBT_OUT_AMOUNT` in satoshis, or `null` when absent. Not range checked: a negative value or one past
+/// `MAX_MONEY` is returned, and `Psbt.unsignedTx` carries it into the transaction, as a version 0 unsigned
+/// transaction carries whatever it holds. No node accepts such a transaction; check before showing a total.
 pub fn outputAmount(m: Map) ?i64 {
     const v = fixedValue(m, output_key.AMOUNT, 8) orelse return null;
     return std.mem.readInt(i64, v, .little);

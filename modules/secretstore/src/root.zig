@@ -39,7 +39,8 @@ pub const meta = .{
 pub const Id = struct {
     /// The program, or the part of it.
     service: []const u8,
-    /// Whose secret it is, and where.
+    /// Whose secret it is, and where. Windows ignores case in the names it
+    /// keeps them under: there, ids that differ only in case may be one.
     account: []const u8,
 };
 
@@ -176,7 +177,8 @@ pub const Memory = struct {
         return .{ .gpa = m.gpa, .io = io, .memory = m };
     }
 
-    /// How many secrets are kept.
+    /// How many secrets are kept. Takes no lock (there is no `io` to take it
+    /// with): call it when no other thread is inside a call of the store.
     pub fn count(m: *Memory) usize {
         return m.map.count();
     }
@@ -206,7 +208,10 @@ pub const Memory = struct {
         const key = try keyOf(m.gpa, id);
         errdefer m.gpa.free(key);
         const copy = try m.gpa.dupe(u8, secret);
-        errdefer m.gpa.free(copy);
+        errdefer {
+            std.crypto.secureZero(u8, copy);
+            m.gpa.free(copy);
+        }
         const slot = try m.map.getOrPut(m.gpa, key);
         if (slot.found_existing) {
             std.crypto.secureZero(u8, slot.value_ptr.*);
@@ -364,6 +369,8 @@ pub const service = struct {
     // secret-api-ok: the secret goes only into the message body on the heap (wiped by `Body.deinit` on every path) and
     // the bus's write buffer (wiped by `Link.close`); no local holds it (review 2026-12-21).
     pub fn putInto(bus: *dbus.Bus, prompt: bool, id: Id, label: []const u8, secret: []const u8) Failure!void {
+        // More than a message holds, and past 4 GiB more than its length field.
+        if (label.len > dbus.max_message) return error.MessageTooLarge;
         var session = try openSession(bus);
         defer session.deinit(bus.gpa);
         try unlock(bus, prompt, default_collection);

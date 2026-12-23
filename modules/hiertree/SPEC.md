@@ -6,7 +6,7 @@
 
 **Scope:** core — DevExpress TreeList bound mode (documentation only) for the model, bigtree and ego-tree/indextree for the tree libraries (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (104/106, 2 eq) · src b02ea8665b41da17
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (105/107, 2 eq) · src 947f13f9bf910140
 
 **Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, HIERTREE_FUZZ `hiertree-build`) · ct n/a — no secrets · panic 2026-12-22 (every pub entry point read; `ancestor` asserted a depth that is a caller's value, fixed; LOW noted)
 
@@ -78,6 +78,11 @@ selection (`tops`) and the neighbours indent/outdent need, which the libraries l
 2^32 - 3 rows (`error.TooManyRows`); a link to a place that is not a row is `error.BadLink` (`build` checks every link before
 it allocates, as links may come from anywhere). Memory: 25 bytes for a row, nothing else while building; `link` needs a hash map of the keys meanwhile.
 
+## Roadmap
+
+- **A move inside a built forest** — today the forest is built anew after a parent changes. Waits for a consumer whose
+  trees are large enough for that to show. Size: S to M.
+
 ## Anchoring
 
 The naive reading in `src/fuzz_test.zig` follows the definition (a row's ancestors are found by walking up) and shares no code.
@@ -109,9 +114,12 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 2 mutants on the changed lines, 2 killed, 0 open.
 
+**Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `b02ea8665b41da17` → `947f13f9bf910140`.
+
+**Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` seeds its key map from an address, so colliding keys cannot be prepared in advance. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
+
 ## Backlog / deferred
 
-- A move inside a built forest, when a consumer has trees so large that building anew shows.
 - ~~**Common ancestor of two rows and the path between them**~~ — done 2026-12-22 (`commonAncestor`, `path`, `distance`; model-fuzz against a naive common ancestor).
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The rest:
   - **Deliberately not: other traversal orders** (bigtree's post-order, level-order, zigzag): a grid wants depth first with
@@ -124,6 +132,3 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
   - **Deliberately not: storing paths or numbers** (`ltree`, treebeard): the numbers are made when needed and never stored.
   - **Deliberately not: a `RootValue`** (DevExpress): "a parent that means root" is the caller's mapping to a null parent in `link`.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Link.to` casts a `usize` index to `u32` unchecked; the row arguments of `Forest`'s methods are unchecked indices.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** the map of keys is not seeded, so chosen keys can make `link` quadratic.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** above about 1.7e9 rows a capacity computation overflows, and depths above 2^31 overflow the `u32` sums of `distance` and `path`.

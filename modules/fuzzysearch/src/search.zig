@@ -78,6 +78,11 @@ pub const SearchOptions = struct {
     /// Row-minimum pruning means a well-formed query usually finishes far under
     /// budget. 0 means "unbounded" — do NOT use on attacker-influenced queries
     /// or untrusted buffers.
+    ///
+    /// The budget counts nodes, not the work per node: each byte of a node's
+    /// label costs one row of up to 256 cells. A buffer someone else wrote can
+    /// put a long label under every node, so verify such a buffer
+    /// (`loadVerified`) and keep the budget low.
     max_visited: usize = 50_000,
 };
 
@@ -151,7 +156,10 @@ pub const Frozen = struct {
     /// `results.len × longest-matched-key` bytes; an undersized share yields
     /// `error.KeyBufTooSmall`.
     ///
-    /// Zero heap allocation: the DP rows and DFS stack are fixed inline arrays.
+    /// Zero heap allocation: the DP rows and DFS stack are fixed inline arrays,
+    /// about 350 KB of stack. Call it (and `searchPrefix`) on a thread whose
+    /// stack has that much to spare; a small default (some C libraries'
+    /// threads, wasm) does not.
     pub fn search(
         self: Frozen,
         query: []const u8,

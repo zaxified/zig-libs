@@ -6,7 +6,7 @@
 
 **Scope:** core — pyotp and pquerna/otp (surveyed 2026-09-30); raised from mvp 2026-09-30 with base32 secrets + `otpauth://` parse/format
 
-**Audit:** review 2026-07-18 · mutation 2026-12-22 (177/181, 4 eq) · src 6b45ed9a225e784d
+**Audit:** review 2026-07-18 · mutation 2026-12-22 (177/181, 4 eq) · src 063d8b2da715b635
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OTP_FUZZ) · ct 2026-10-10 (ctgrind: secret through hotp/totp/fmt/verify, SHA-1/256/512, `code` 0 in-file after the truncation fix (was 18); `uri` 0 after base32 went constant-time (was 8)) · panic 2026-12-22 (every pub entry point read; `fmtCode` / `totpFmt` / `KeyUri.totpCode` / `totpVerify` now report a bad digits, period, clock or oversized code instead of asserting, and `totpVerify` no longer overflows near the top of the step range; 2 LOW noted)
 **Performance:** not measured
@@ -170,10 +170,13 @@ Format: Google Authenticator "Key Uri Format"
 
 **Delta mutation 2026-12-22 (sweep diff, 21 mutants):** the digits / code-range / period / clock checks of `fmtCode`, `hotpFmt`, `totpFmt`, `totpVerify`, `KeyUri.totpCode` / `hotpCode` (each dropped, and the boundary comparisons flipped), and the candidate-step arithmetic of `totpVerify` (both guards and the checked add); 20 killed, 1 equivalent (`step > skew` for `step >= skew`: at equality both arms give the same candidate), 0 open. Instruments deleted.
 
+**Source re-pin 2026-12-23 (no run, `6b45ed9a225e784d` → `063d8b2da715b635`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
+
+**Unchecked arguments (2026-12-23).** `hotp`, `timeStep` and `totp` return a plain number, so their bounds are caller contracts, stated in the doc comments; every checked entry point in front of them validates first. `totpVerify` takes any `skew_steps` because it is configuration, never peer data, and the function returns only `bool`; the doc comment states the cost.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `hotp`, `timeStep` and `totp` (`src/root.zig`, the `std.debug.assert` calls on `digits`, `period != 0` and `unix_time >= t0`) return a plain number, so a bad argument is UB in ReleaseFast. They are documented caller contracts and every checked entry point in front of them (`*Fmt`, `totpVerify`, `KeyUri`) now validates first; an error-union return would break every caller, so this waits for an API revision.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `totpVerify` has no cap on `skew_steps` (a `u32`): `maxInt(u32)` is 2^33 HMACs. `hotpVerify` caps its window (`max_hotp_window`, `error.WindowTooLarge`). The value is caller configuration, never peer data; a cap needs a new failure channel (the function returns `bool`) and so a signature change.
+Nothing open.
 
 ## Anchoring
 

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `CompactError` gains `SnapshotTooLarge`: an image of 4 GiB or more was accepted and could not be sent (a panic in safe builds, a truncated length in ReleaseFast); `Node.init` refuses a restored one with `InvalidRestore`. New: `max_snapshot_len`. **Fix:** a `readIndex` answer is no longer reported twice after an allocation failure.
 - **2026-12-22** — **BEHAVIOURAL, SECURITY:** One frame from a peer could crash a Raft node, and crash it
   again on every restart once saved. Affected: tags 2026-11-25 to 2026-12-19.
   A log index past the new `types.max_log_index` (2^63-1) is refused: `Message.decode` returns

@@ -6,7 +6,7 @@
 
 **Scope:** core — Flyway (community edition, repository head) and refinery for the embedded form (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-22 (311/322, 11 eq) · src a63e7998ecf6b788
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (321/332, 11 eq) · src ea5a0177dc14a921
 
 **Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret · panic 2026-12-22 (every pub entry point read, no fix needed; LOW noted)
 
@@ -194,8 +194,14 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
 
 - Component, table and migration names are at most 63 bytes (PostgreSQL cuts longer identifiers
   without a word); versions fit the history's `integer`.
-- `COMMIT` or `ROLLBACK` in a file is found after it ran: `TransactionEnded`, and what it committed
-  stays. `COPY … FROM STDIN` and psql's `\` commands are not SQL the server can run from a file.
+- `COMMIT` or `ROLLBACK` in a file is found after it ran, also when a `BEGIN` follows it (the file's
+  transaction carries a `SET LOCAL pgmigrate.in_file`; a file that runs `RESET ALL` removes the mark
+  and is refused the same way): `TransactionEnded`, and what it committed stays. A `no-transaction`
+  file that leaves a transaction open is refused with the same error.
+- A failed `CREATE INDEX CONCURRENTLY` leaves an invalid index, and `IF NOT EXISTS` then skips the
+  next build without an error. So after a file that starts with that statement, the catalog is asked
+  for an invalid index of its name (in any schema): `InvalidIndex`, nothing recorded; a person drops
+  the index. Only the file's first statement is read for this. `COPY … FROM STDIN` and psql's `\` commands are not SQL the server can run from a file.
 - A setting a file changes other than the four above stays in the session.
 - The connection has to be the caller's alone for the run, outside a transaction.
 
@@ -246,6 +252,8 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 
 **Source re-pin 2026-12-22 (no run, `e1b8eadb4a286944` → `a63e7998ecf6b788`):** tests only. The fuzz harness `fuzzParse` and `fuzzPlaceholders` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
+**Delta mutation 2026-12-23** (backlog fixes): 10 mutants over the changed logic, ReleaseSafe, full module suite: 10 killed, 0 open. Source `a63e7998ecf6b788` → `ea5a0177dc14a921`.
+
 **No-panic sweep 2026-12-22.** Every pub entry point (`Migration.parse`/`checksum`, `list`, `listRepeatable`, the checks, `replacePlaceholders`, `Holder`, `Fault.message`, `inspect`, the lock keys, `apply`, `baseline`, `writeScript`) was read; the fixed SQL buffers hold the longest statement. No source changed.
 
 ## Backlog / deferred
@@ -277,7 +285,3 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   - **Nobody does this:** a lock holder as data; a history shared by components with a lock of
     its own for making the table (*inferred* from the READMEs: none mentions either).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a `no-transaction` file that opens a transaction is reported applied although its record is rolled back; a transactional file that does `COMMIT; BEGIN` or `ROLLBACK; BEGIN` is not noticed.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `CREATE INDEX CONCURRENTLY IF NOT EXISTS` retried after a lock timeout can record success with an invalid index.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a component or table name containing `$pgmigrate$` breaks the block `writeScript` writes.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Session.end` swallows a cancellation.

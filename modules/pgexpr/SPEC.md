@@ -707,6 +707,10 @@ implicit one already makes `isColumn` false; a test with `(w)::timestamp with ti
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 14 mutants on the changed lines, 14 killed, 0 open.
 
+**Memory of one computation (2026-12-23).** Each text an expression names is read into at most about 1 MiB, so the
+bound is the number of texts named, which is the author of the expression's choice. `datetime.intervalScale` asserts a
+non-zero divisor; it is internal and its caller refuses zero.
+
 ## Backlog / deferred
 
 Gaps of the survey of 2026-12-22 (`## Compared with`), most useful first; effort S (a day), M (a few days), L (a week
@@ -718,11 +722,6 @@ or more), each with the server's vectors like everything here.
   `initcap` M (its word boundary is the collation's `isalnum`: ASCII-only like the classes of the regular expressions).
   Why: a form's rules are mostly on texts (`length(trim(name)) > 0`, `split_part(code, '-', 1)`).~~ — done 2026-12-22
   (Design decisions, "String, count and exact-number functions").
-- **G2 — exact `numeric` and integer math** (DataFusion's Math section; PostgreSQL "Mathematical Functions"): ~~`sign`,
-  `div`, `gcd`, `lcm`, `scale`, `min_scale`, `trim_scale`, `factorial`, `width_bucket`: S–M.~~ — done 2026-12-22
-  (`sign` of a `numeric` only, `width_bucket` without its array form). Open: `power`
-  / `^`, `sqrt`, `exp`, `ln`, `log` of `numeric`: L (the result scale and the rounding of `numeric.c`'s `power_var`,
-  `sqrt_var`, `exp_var`, `ln_var`, which the vectors must show digit for digit).
 - ~~**G3 — formatting** (DataFusion `to_char`, `to_date`, `to_timestamp`; PostgreSQL "Data Type Formatting
   Functions"): `to_char` of numbers and of the temporal types, `to_date`, `to_timestamp(text, text)`, `to_number`,
   with the template patterns of `formatting.c` that do not read the locale. L.~~ — done 2026-12-22. Left out on purpose:
@@ -741,6 +740,19 @@ or more), each with the server's vectors like everything here.
   that the collation decides, the concatenation and deletion operators (`||`, `-`, `#-`), casts of `jsonb` to scalars,
   `jsonpath` (`@?`, `@@`, `jsonb_path_*`), the constructors (`JSON()`, `JSON_OBJECT`, `to_jsonb`, `jsonb_build_*`) and
   the other `json[b]_*` functions; each a Backlog item when a consumer asks.
+- ~~A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
+  of thousands of digits.~~ Done 2026-12-22: the scale comes from the bit length and one division by a power of ten
+  (845 ms to 6 ms at 100 000 digits); see the numeric scale rule above.
+
+## Roadmap
+
+Open remainders of the surveys, each refused today.
+
+- **G2 — exact `numeric` and integer math** (DataFusion's Math section; PostgreSQL "Mathematical Functions"): ~~`sign`,
+  `div`, `gcd`, `lcm`, `scale`, `min_scale`, `trim_scale`, `factorial`, `width_bucket`: S–M.~~ — done 2026-12-22
+  (`sign` of a `numeric` only, `width_bucket` without its array form). Open: `power`
+  / `^`, `sqrt`, `exp`, `ln`, `log` of `numeric`: L (the result scale and the rounding of `numeric.c`'s `power_var`,
+  `sqrt_var`, `exp_var`, `ln_var`, which the vectors must show digit for digit).
 - **G7 — array columns in a rule** (CockroachDB's Array functions; PostgreSQL "Array Functions"): ~~`cardinality`,
   `array_length`, `= ANY (column)`, `@>`, `&&`, which need array values. L.~~ — done 2026-12-22 (Design decisions,
   "Arrays"), with subscripts, `ARRAY[…]`, the comparisons, `array_position` and `array_to_string`. Open, each refused:
@@ -755,7 +767,6 @@ or more), each with the server's vectors like everything here.
   - two array types in one `CASE`, `COALESCE` (`integer[]` with `bigint[]`): the server widens one of them: S.
   - `json[]` (no equality, so hardly an operator), arrays of the types the module has no values of, `VARIADIC array`,
     `width_bucket(x, thresholds)`, `unnest` (a set), `array_position` of a multidimensional array (the server's own error).
-
 - Temporal, still left to the server (2026-12-22): abbreviations of a time zone (`CET`, `EST`: the server reads them
   as a fixed offset, and `AT TIME ZONE 'CET'` differs from `'Europe/Prague'`), the links of the IANA database
   (`US/Eastern`), other spellings of the case, POSIX strings and numeric offsets as a zone name; `AT LOCAL`;
@@ -763,14 +774,9 @@ or more), each with the server's vectors like everything here.
   places of a second, or a number with no designator (`P1`); a fraction of a year of the postgres form; the units
   `decade`, `century`, `millennium` of an interval *written* (`1 decade`); the server's `extract(epoch …)` of an
   infinite value; zone names in the other order (`'Europe/Prague 2026-07-15 12:00'`).
-- ~~A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
-  of thousands of digits.~~ Done 2026-12-22: the scale comes from the bit length and one division by a power of ten
-  (845 ms to 6 ms at 100 000 digits); see the numeric scale rule above.
 - Regular expressions, the rest (2026-12-22; `~`, SIMILAR, `substring` and `regexp_*` are done): what Spencer's
   engine decides by its own rules and the `regex` module has no equivalent for (back references, lookahead and
   lookbehind, the text of a group: `subexpr` above 0, parentheses in `substring(t FROM p)`, a lazy root where the
   match is returned), the newline and blank options (`n`, `p`, `w`, `x`, `b`, `e`), collating elements, and
   classes over characters past ASCII (needs the collation's `isw*`).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** the memory of one computation is bounded only by the number of texts an expression names, up to about 1 MiB each.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `datetime.intervalScale` asserts a non-zero divisor; it is internal and its caller refuses zero.

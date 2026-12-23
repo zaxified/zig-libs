@@ -6,7 +6,7 @@
 
 **Scope:** mvp — etcd-io/raft v3.7.0 (surveyed 2026-09-30; poc -> mvp 2026-10-04 after `Node` landed)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (753/795, 42 eq) · src e0cce4b517cf573b
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (756/798, 42 eq) · src 9cfa1e797f257900
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RAFT_FUZZ) · ct n/a — consensus, no crypto (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; log indexes from outside are bounded, a failed election append leaves no leader, caller-contract asserts are checked in every mode)
 
@@ -549,12 +549,13 @@ Not measured; the card's `**Performance:**` line says so.
 
 **Delta mutation 2026-12-22.** 11 mutants over the log-index ceiling, the election no-op order, `Log.compactTo`'s range and the commit scan below a snapshot, all killed, 0 open. The new checked panics were not mutated (a test cannot observe them in-process).
 
+**Delta mutation 2026-12-23** (backlog fixes): 3 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 0 open. Source `e0cce4b517cf573b` → `9cfa1e797f257900`.
+
+**Snapshot length and read settling (2026-12-23).** A snapshot image is bounded by `max_snapshot_len` (the wire's `u32`): `compact` returns `SnapshotTooLarge`, `init` `InvalidRestore`. `settleReads` reserves the whole output before it moves a read, so an `OutOfMemory` leaves every read in exactly one list.
+
 ## Backlog / deferred
 
-No-panic sweep 2026-12-22 (LOW, not fixed):
-
-- `Node.compact` accepts an image of 4 GiB or more, which `Message.encode` cannot put into its `u32` length (safe builds panic, ReleaseFast truncates).
-- `settleReads`: if appending to the read list runs out of memory part way, the reads already appended are reported a second time.
+Nothing open.
 
 ## Anchoring
 

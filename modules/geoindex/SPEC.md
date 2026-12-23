@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Flatbush 4.6.2 + geoflatbush 2.2.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (343/375, 32 eq) · src 6aa966e40f3b1028
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (343/375, 32 eq) · src 9e06009ad2d5a5fb
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GEOINDEX_FUZZ) · ct n/a — geo index (keyword review, 2026-10-07) · panic 2026-12-22 (two reachable defects fixed: a header fanout of 0 trapped `knnScratchLen`, shared child blocks made a query decode quadratically; every other index and length is checked)
 
@@ -338,6 +338,7 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
   `knnScratchLen` was not always enough was confirmed by a probe; its doc now calls it a working size, and a test pins
   a grid query that needs more and the `item_count` bound that always answers (a search bounded by `k` was considered; owner 2026-12-16: keep the estimate, as Flatbush and rstar, which grow
   their queue, give no bound either).
+- **Source re-pin 2026-12-23 (no run, `6aa966e40f3b1028` → `9e06009ad2d5a5fb`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
 - **Delta 2026-12-16 (mutBM, 3 open re-run):** 99 and 100 (`gridCoord` guard on a zero-width axis weakened): killed by values off a zero-width frame (`gridCoord(4, 3, 3)` must be cell 0; the weakened guard divides by zero to +inf, the last cell) and by an inverted frame (`gridCoord(5, 10, 0)`). 290 (the haversine clamp `@min(h, 1.0)`): UNOBSERVABLE, it needs a term that rounds above 1 on the target's sin/cos; 300 000 random antipodes on x86_64 never reached one. Card 329/359, 30 eq, 0 open.
   mutation run and the delta runs after it.
@@ -366,13 +367,11 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
 - **Payloads wider than `u32`:** Flatbush's payload is the item's position; callers store a `u32` record id and
   indirect through their own table (as the sibling `trie` does).
 
+**`format.Header` contracts (2026-12-23).** `encode` asserts the buffer length (the builder is its only caller and passes a whole header); `fanout` is informational and returned as stored, both stated in the doc comments.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `format.Header.encode` asserts
-  `buf.len >= header_size` (a caller contract of a pub function reached through
-  `geoindex.format`; the builder always passes a full buffer). `Header.load` does
-  not validate the informational `fanout` field (now harmless: `knnScratchLen`
-  saturates).
+Nothing open.
 
 ## No-panic sweep 2026-12-22
 

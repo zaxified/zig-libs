@@ -672,7 +672,9 @@ pub const ResultIterator = struct {
     /// next `next()` or `deinit()`. Each call is bounded by `read_timeout_ms`
     /// (`error.Timeout`), a line by `max_response_bytes` and its parse by
     /// `max_parsed_bytes` (`error.ResponseTooLarge`); after an error the
-    /// connection is no longer usable.
+    /// connection is no longer usable. With `read_timeout_ms = 0`, or an `io`
+    /// that has no concurrent task to give, there is no bound at all: a peer
+    /// that keeps sending blank lines keeps this call running.
     pub fn next(it: *ResultIterator) Error!?BatchResultItem {
         _ = it.arena.reset(.retain_capacity);
         // One deadline for the whole call: a peer sending blank lines or
@@ -731,18 +733,37 @@ pub const UploadFile = struct {
 /// the `Content-Type` header value that names its boundary. The boundary
 /// is one that occurs in neither the data, the name nor the type. A
 /// file name has `"`, CR and LF percent-encoded (`%22`, `%0D`, `%0A`) as a
-/// browser form does; a MIME type with a byte outside printable ASCII is
-/// `error.InvalidArgument` (it goes into a header line).
+/// browser form does, and any other control byte is `error.InvalidArgument`;
+/// so is a MIME type with a byte outside printable ASCII (it goes into a
+/// header line).
 fn multipartBody(a: std.mem.Allocator, f: UploadFile) Error!struct { body: []u8, content_type: []u8 } {
     if (f.filename.len == 0 or f.filename.len > 255) return error.InvalidArgument;
     if (std.mem.findScalar(u8, f.mime_type, '/') == null) return error.InvalidArgument;
     for (f.mime_type) |ch| if (ch < 0x20 or ch > 0x7e) return error.InvalidArgument;
-    var n: usize = 0;
+    for (f.filename) |ch| if ((ch < 0x20 and ch != '\r' and ch != '\n') or ch == 0x7f) return error.InvalidArgument;
+    // The smallest number no occurrence of the prefix takes, found in one pass:
+    // trying one candidate after another is quadratic in data that holds them all.
+    const stem = "----llmclient-boundary-";
+    var taken: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer taken.deinit(a);
+    for ([_][]const u8{ f.data, f.filename, f.mime_type }) |part| {
+        var at: usize = 0;
+        while (std.mem.findPos(u8, part, at, stem)) |hit| {
+            at = hit + stem.len;
+            // `…-12` contains `…-1` and `…-12`.
+            var value: u64 = 0;
+            for (part[at..][0..@min(part.len - at, 18)]) |ch| {
+                if (ch < '0' or ch > '9') break;
+                value = value * 10 + (ch - '0');
+                try taken.put(a, value, {});
+                if (value == 0) break;
+            }
+        }
+    }
+    var n: u64 = 0;
+    while (taken.contains(n)) n += 1;
     var boundary_buf: [48]u8 = undefined;
-    const boundary = while (true) : (n += 1) {
-        const b = std.mem.print(&boundary_buf, "----llmclient-boundary-{d}", .{n}) catch unreachable;
-        if (std.mem.find(u8, f.data, b) == null and std.mem.find(u8, f.filename, b) == null and std.mem.find(u8, f.mime_type, b) == null) break b;
-    };
+    const boundary = std.mem.print(&boundary_buf, stem ++ "{d}", .{n}) catch unreachable;
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     w.print("--{s}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"", .{boundary}) catch return error.OutOfMemory;
@@ -2320,6 +2341,14 @@ test "multipartBody: the edges of the name length, of the MIME bytes, and a boun
     try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-1", in_type.content_type);
 }
 
+test "multipartBody: a zero after the boundary stem takes only boundary 0" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // "...-01" contains boundary 0 and not boundary 1
+    const mp = try multipartBody(arena.allocator(), .{ .filename = "f", .mime_type = "text/plain", .data = "----llmclient-boundary-01" });
+    try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-1", mp.content_type);
+}
+
 test "multipartBody: the closing delimiter, the blank line before the data and the leading dashes are the RFC 2046 ones" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2761,4 +2790,18 @@ test "a request nested past what the JSON writer can take is InvalidArgument, up
         try testing.expectError(error.InvalidArgument, c.createBatch(testing.allocator, &.{.{ .custom_id = "r", .params = req }}));
         try testing.expectError(error.InvalidArgument, c.stream(testing.allocator, req));
     }
+}
+
+test "multipartBody: a control byte in the file name is refused, and the boundary steps over every taken number" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "a\x00b", "a\tb", "a\x1fb", "a\x7fb" }) |name|
+        try testing.expectError(error.InvalidArgument, multipartBody(a, .{ .filename = name, .mime_type = "text/plain", .data = "x" }));
+    const mp = try multipartBody(a, .{
+        .filename = "n",
+        .mime_type = "text/plain",
+        .data = "----llmclient-boundary-0 ----llmclient-boundary-12 ----llmclient-boundary-05 ----llmclient-boundary-",
+    });
+    try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-2", mp.content_type);
 }

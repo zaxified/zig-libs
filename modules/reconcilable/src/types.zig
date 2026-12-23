@@ -74,7 +74,10 @@ pub const Options = struct {
     /// Per-item failure backoff. Only `base_delay_ms`, `factor`, `max_delay_ms`
     /// and `jitter` are consulted; `max_attempts`/`retryable` belong to
     /// `resilience.run` and are ignored here (see `max_failures` below for the
-    /// give-up knob).
+    /// give-up knob). `factor` must be finite and >= 1, and `jitter_factor`
+    /// (used by `.proportional` with a `random`) in [0, 1]: `init` does not
+    /// check them, and `resilience.Retry` panics on the first failed pass
+    /// that needs the delay.
     backoff: resilience.Retry = .{
         .base_delay_ms = 5,
         .factor = 2.0,

@@ -6,7 +6,7 @@
 
 **Scope:** core — Bitcoin Core `psbt.h`/`rpc_psbt` (BIP174/370/371) + rust-bitcoin `psbt` (surveyed 2026-09-30, S3 2026-11-13); gaps: no Signer, script-path finalize only for `<key> CHECKSIG` / `multi_a` leaves
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (228/240, 12 eq) · src f0dc2d499ef4f356
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (229/241, 12 eq) · src 5162f3bd33b451e4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PSBT_FUZZ) · ct n/a — public partial transactions (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built Psbt/Map records of the wrong shape give errors or absent values, never an unreachable or an out-of-range read)
 
@@ -238,6 +238,7 @@ Run with `scripts/modtest psbt` (`zig build test-psbt`).
 - **Delta mutation 2026-12-22 (no-panic sweep: record-length checks of the fixed-width accessors, `extract`'s input
   count):** 11 mutants, 11 killed, 0 open. New assertions: over-long version, sighash-type records read as absent;
   `extract` refuses fewer input maps than inputs, not only more.
+- **Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `f0dc2d499ef4f356` → `5162f3bd33b451e4`.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Threat model / out of scope
@@ -339,7 +340,8 @@ PSBT dominated by one dense map; size for the dense figure if map size isn't bou
 
 **No-panic sweep 2026-12-22.** Fixed (MED, `src/panic_test.zig` crashes 3 of 4 tests before the fix): `combine` `orelse unreachable` on `UNSIGNED_TX`, fixed-width accessors reading `value[0..4]` without a length check, `extract` indexing `vin[i]` by the input-map count.
 
+**Borrowed views and unchecked values (2026-12-23).** The indices of `Bip32Path.at`, `leafHash` and `Participants.get` are the caller's part, stated at each. `TapTree.next` treats an `offset` past the end as the end. `finalizeTaprootScriptPath` looks each key's signature up per leaf, which is quadratic in a PSBT the size of which the caller bounds; no index structure is kept for one pass. A version 2 output amount is returned as stored, stated at `v2.outputAmount`; the finalizer checks the amounts it spends.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Bip32Path.at(i)`, `TapBip32Derivation.leafHash(i)` and `Participants.get(i)` take a caller index on a borrowed view without a range check.
-- No-panic sweep 2026-12-22 (LOW, not fixed): a hand-built `TapTree` with `offset > bytes.len`; `finalizeTaprootScriptPath` scans `inputTapScriptSig` per leaf (quadratic only on a very large PSBT); v2 output amounts are not range-checked.
+Nothing open.

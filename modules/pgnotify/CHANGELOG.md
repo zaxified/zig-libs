@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **Fix:** a `reconnect_min`, `reconnect_max`, `idle_interval` or `poll` near the ends of `Duration` (or below zero) no longer overflows the delay arithmetic. Documented: an empty or refused channel name fails every session until `unlisten`.
 - **2026-12-22** — **Fix:** `error.Canceled` returned by the handler from `.disconnected` or `.handler_error` ends `run`, as
   from every other event: it was swallowed, and a cancellation is delivered once, so `cancel` waited for ever.
 - **2026-12-22** — **BREAKING (`Event`), NEW:** `Options.config_for_attempt` (`ConfigSource`: a function that yields the `pg.Config` of each attempt, pgxlisten's `Connect`; the config given to `init` is used when it is null) and `Options.on_handler_error` (`HandlerErrorPolicy`: `.reconnect`, the default and unchanged, or `.@"continue"`, which keeps the session and reports the error as the new `Event.handler_error`). **BREAKING (minor, for exhaustive switches):** `Event` has a fifth arm, `.handler_error`, which is delivered only under `.@"continue"`; a `switch` over `Event` without an `else` needs the arm. Docs: a notification may arrive both in the catch-up read after `.connected` and as an event.

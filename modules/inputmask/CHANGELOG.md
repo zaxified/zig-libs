@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — No behaviour change: the doc comment of `Field.caret` states the range the caller must keep.
 - **2026-12-18** — Review before the first release: a placeholder section of `""` is
   `BadPlaceholder` (it read past an empty slice and crashed); every literal the caret has just
   passed is taken (`)` after `(206` was refused); `&` and `C` refuse code points UTF-8 cannot

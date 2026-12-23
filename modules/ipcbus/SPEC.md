@@ -6,7 +6,9 @@
 
 **Scope:** mvp — NNG 1.12.3 (req/rep over `ipc://`) and D-Bus as the same-host control-plane yardsticks (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-22 (142/161, 19 eq) · src deca946939aaab09
+**Audit:** review 2026-07-19 · mutation 2026-12-23 (150/169, 19 eq) · src 8b950b44334855a1
+
+**Delta mutation 2026-12-23** (backlog fixes): 8 mutants over the changed logic, ReleaseSafe, full module suite: 8 killed, 0 open. One killed by the watchdog. Source `deca946939aaab09` → `8b950b44334855a1`.
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — local IPC framing (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; silently truncated or abstract socket paths refused, `Bus.set` use-after-free on a borrowed value fixed; 4 LOW noted)
 
@@ -147,12 +149,11 @@ dropped an entry). Delta mutation of the changed lines: 9 of 9 killed.
 - **Abstract-namespace sockets, non-Linux targets** — pathname sockets over raw Linux syscalls
   only (a conscious ceiling).
 
+**Socket path ownership and resource failures (2026-12-23).** `listen` unlinks only a socket nothing accepts on (a connect probe answers); any other file, a symlink and a live server are `BindFailed`. `deinit` removes the path only while it is still the file that was bound (device and inode). Two servers starting on one path at the same moment are not serialised: the probe and the bind are not one step. A failed `accept4` (descriptor exhaustion) keeps the listen socket out of the next poll, which waits at most 100 ms. An `error.OutOfMemory` from `step` closes the connection it was reading: its bytes have left the socket. A write with a deadline needs a socket, as `FdWriter` says; `Client` and `Server`, the only users of deadlines, have one.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Server.listen` unlinks whatever is at `path`** — a regular file, or the socket of a server still running, is removed without a check; `deinit` likewise removes the path even if another server has taken it over since. An `lstat` / connect probe first would tell a stale socket from the rest.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Mux.step` spins when `accept4` fails for lack of descriptors** — the listen socket stays readable and the failed accept is ignored, so each `step` returns at once until a descriptor is free.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): an `error.OutOfMemory` from `Mux.step` after a frame was taken off the decoder** leaves that connection in its slot, waiting for more bytes until its deadline (forever with `timeout_ms = null`), and the request may already have been dispatched.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `writeAllFd` / `FdWriter` with a deadline need a socket** — the branch without a deadline falls back to `write(2)` on `ENOTSOCK`, the deadline branch returns `WriteFailed`.
+Nothing open.
 
 ## Roadmap
 

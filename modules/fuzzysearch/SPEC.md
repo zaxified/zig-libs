@@ -6,7 +6,9 @@
 
 **Scope:** core — SymSpell 6.7.3 (with Lucene FuzzyQuery / BurntSushi `fst` as the automaton-over-index lineage) (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-11-25 (113/123, 10 eq) · src b3d444e7a3a5cff4
+**Audit:** review 2026-08-06 · mutation 2026-11-25 (113/123, 10 eq) · src 5d352288895887f2
+
+**Source re-pin 2026-12-23 (no run, `b3d444e7a3a5cff4` → `5d352288895887f2`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FUZZYSEARCH_FUZZ) · ct n/a — search index (keyword review, 2026-10-07) · panic 2026-12-22 (every index, cast and distance bound is checked; no assert on caller or file data; two LOW notes in the backlog)
 
@@ -253,14 +255,11 @@ Run with `scripts/modtest fuzzysearch` (or `zig build test-fuzzysearch`
 
 **What the tests actually contain.** in-process trie+DP fuzzy match; brute-force self oracle only (`Oracle` in `src/root.zig`)
 
+**Search cost (2026-12-23).** `max_visited` counts trie nodes because that is what a well-formed set costs; the work per node grows with its label, and only a buffer written to do so makes that large. `search` allocates nothing, so its row table and stack are on the caller's stack (about 350 KB). Both are stated in the doc comments.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed, estimated and not measured): `max_visited` counts trie nodes, not the
-  per-node dynamic-programming row (up to 256 symbols wide). A crafted v2 trie file whose nodes share 255-byte tails
-  can make one query cost up to ~50 000 visits x 256 x 256 cells (~3e9). A caller that loads a file it did not write
-  should verify it (`loadVerified`) and keep `max_visited` low.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `search` keeps its row table on the stack (`row_store`, 1025 x 257 bytes,
-  ~350 KB with its frames); not documented. A caller on a small thread stack (or wasm) needs to know.
+Nothing open.
 
 ## Roadmap
 

@@ -2213,3 +2213,57 @@ test "no-panic 2026-12-22: publish refuses a manifest of max_manifest bytes or m
     defer u.deinit();
     try testing.expectEqualStrings("1.2.0", (try u.check(t.a())).?.version);
 }
+
+test "a swap the state did not record is found in the files" {
+    const Saved = struct { bad: []const []const u8 = &.{} };
+    for ([_]bool{ true, false }) |happened| {
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try installed(&t);
+        // the store after the swap was lost
+        const s = try stateText(&t);
+        const lost = try std.mem.replaceOwned(u8, t.a(), s, "\"swapped\": true", "\"swapped\": false");
+        try testing.expect(!std.mem.eql(u8, s, lost));
+        try t.write("state/update.json", lost);
+        // a crash before the swap leaves the download beside the old version
+        if (!happened) try t.write("app/shop.new", "version 1.1.0");
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        try testing.expectEqual(.run, try u.begin());
+        const after = try std.json.parseFromSliceLeaky(Saved, t.a(), try stateText(&t), .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(@as(usize, @intFromBool(happened)), after.bad.len);
+    }
+}
+
+test "confirm: a cancellation requested before it stays pending, and the work is done" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try installed(&t);
+    var u = try t.updater("1.1.0");
+    defer u.deinit();
+    const Task = struct {
+        fn run(up: *Updater) bool {
+            up.io.sleep(.fromSeconds(30), .awake) catch up.io.recancel();
+            up.confirm();
+            up.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    var future = try io.concurrent(Task.run, .{&u});
+    try testing.expect(future.cancel(io)); // confirm did not swallow it
+    try testing.expect(!t.exists("app/shop.1.0.0.old"));
+}
+
+test "a FIFO among the source files is not opened" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    const path = try t.a().printSentinel("{s}/manifest.json", .{t.source}, 0);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mknod(path, std.os.linux.S.IFIFO | 0o600, 0)));
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try testing.expectError(error.Unreachable, u.check(t.a()));
+}

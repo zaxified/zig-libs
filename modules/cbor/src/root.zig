@@ -290,6 +290,10 @@ pub fn freeValue(allocator: Allocator, v: Value) void {
 /// value)`, or — if `allocator` is an arena — by freeing the arena. On an
 /// error return there is nothing to release: the partial tree is unwound
 /// before the error leaves this function.
+///
+/// Memory is bounded by the input only, at many bytes of tree per byte of it (a
+/// one-byte item becomes a whole `Value`, or half a `MapEntry`): limit the
+/// length of what a peer sends before decoding it.
 pub fn decode(allocator: Allocator, bytes: []const u8, options: DecodeOptions) DecodeError!Value {
     var d: Decoder = .init(allocator, bytes, options);
     const v = try d.decodeValue(0);

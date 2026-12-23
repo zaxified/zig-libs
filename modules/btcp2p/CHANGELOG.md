@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: the doc comments of `message.Reader.pos`, `serializeInventoryList` and `serializeAddr` state the caller contracts.
 - **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** `addrv2.Entry.usable` is `false` and `toTimedNetAddr` is `null` for a hand-built entry whose `addr` has the wrong length for its network (`cjdns`, `ipv6`, `ipv4` read past it, undefined behaviour in ReleaseFast; a short `torv3`/`i2p`/`ipv4` address counted as usable). Decoded entries are unaffected. **Fix:** `decodeBlock` no longer leaks the transaction just decoded when growing its list fails.
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run, 306 of 306 killed; 18 tests added at the edges of the count, length and index bounds (remaining-bytes divisors, caps, BIP152 indexes, addrv2 `usable()` prefixes, trailing-octet refusals); no source line outside tests changed.
 

@@ -112,7 +112,9 @@ pub fn splitResponse(raw: []const u8) (status.StatusError || ParseError)![]const
 }
 
 /// Send `command || CBOR(params)` and return the successful response body.
-/// `max_response` bounds the receive buffer.
+/// `max_response` bounds the receive buffer. That buffer is allocated whole
+/// before the exchange, so pass the transport's limit, not a number a peer
+/// chose.
 pub fn call(
     allocator: Allocator,
     transport: Transport,

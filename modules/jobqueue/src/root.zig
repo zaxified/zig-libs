@@ -278,7 +278,8 @@ pub const ReleaseOptions = struct {
 pub const Options = struct {
     wall_clock: WallClock = .system,
     mono_clock: MonoClock = .monotonic,
-    /// App-level cap on `payload` size. `kv` itself has no meaningful cap
+    /// App-level cap on `payload` size; above `maxInt(u32)` it has no further
+    /// effect (the record's length field). `kv` itself has no meaningful cap
     /// (a value is one whole record) — keep jobs small and reference large
     /// blobs out of band.
     max_payload: usize = 1 << 20, // 1 MiB
@@ -535,10 +536,13 @@ pub const Queue = struct {
     /// Append a new job and return its durable id. Durable when this returns:
     /// the job record and the bumped counter are both fsync'd.
     pub fn enqueue(self: *Queue, job_type: []const u8, payload: []const u8, opts: EnqueueOptions) !JobId {
-        if (payload.len > self.opts.max_payload) return Error.PayloadTooLarge;
+        // The record stores the length in a `u32`, whatever `max_payload` says.
+        if (payload.len > @min(self.opts.max_payload, std.math.maxInt(u32))) return Error.PayloadTooLarge;
         if (job_type.len > max_field_len or opts.partition.len > max_field_len or opts.unique_key.len > max_field_len)
             return Error.FieldTooLarge;
         const id = self.next_id;
+        // Only a damaged counter gets here: there is no id to store after it.
+        if (id == std.math.maxInt(u64)) return Error.CorruptRecord;
         const wall = self.wall.now();
         if (opts.unique_key.len != 0 and self.keyHeld(opts.unique_key, wall)) return UniqueError.DuplicateJob;
         const run_at = opts.run_at orelse addNs(wall, opts.delay_ns);
@@ -1197,9 +1201,13 @@ pub const Queue = struct {
         for (listed.keys) |k| {
             const n = std.fmt.parseInt(u64, k[2..], 10) catch continue;
             var kb: [24]u8 = undefined;
-            // Only the spelling `jobKey` writes; an id at or past the counter is
-            // an enqueue that never completed.
-            if (n == 0 or n >= self.next_id or !std.mem.eql(u8, k, jobKey(&kb, n))) continue;
+            // Only the spelling `jobKey` writes.
+            if (n == 0 or !std.mem.eql(u8, k, jobKey(&kb, n))) continue;
+            // The record at the counter is an enqueue that never completed
+            // (the next one overwrites it). One past it cannot be: the counter
+            // is behind its jobs, and they would be overwritten one by one.
+            if (n > self.next_id) return Error.CorruptRecord;
+            if (n == self.next_id) continue;
             try ids.append(self.gpa, n);
         }
         std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
@@ -3148,4 +3156,46 @@ test "sweep: recovery goes in id order, not in the order of the key bytes" {
     var q = try h.openQueue();
     defer q.close();
     try testing.expectEqual(@as(?JobId, @fromBackingInt(10)), q.findUnique("u"));
+}
+
+test "a payload past the record's u32 length is refused whatever max_payload says" {
+    if (@bitSizeOf(usize) > 32) {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        q.opts.max_payload = std.math.maxInt(usize);
+        var byte: u8 = 0;
+        // Never read: the check looks at the length alone.
+        const huge: []const u8 = @as([*]const u8, @ptrCast(&byte))[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+        try testing.expectError(Error.PayloadTooLarge, q.enqueue("t", huge, .{}));
+        try testing.expectEqual(@as(usize, 0), q.totalCount());
+    }
+}
+
+test "an id counter behind a live job is refused at open, not overwritten" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{});
+        _ = try q.enqueue("t", "b", .{});
+        var nb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &nb, 1, .little);
+        try q.db.put(meta_key, &nb);
+    }
+    try testing.expectError(Error.CorruptRecord, h.openQueue());
+}
+
+test "the last id is never handed out: a counter at maxInt refuses the enqueue" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    q.next_id = std.math.maxInt(u64);
+    try testing.expectError(Error.CorruptRecord, q.enqueue("t", "a", .{}));
 }

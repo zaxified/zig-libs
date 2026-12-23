@@ -6,7 +6,7 @@
 
 **Scope:** core — Frappe naming series, Odoo `ir.sequence` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-17 · mutation 2026-12-22 (296/300, 4 eq) · src be4db80170b82565
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (296/300, 4 eq) · src 00fbd1ff51fee600
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret · panic 2026-12-22 (every pub entry point read; no defect a caller value or a user's text reaches; 1 LOW noted)
 
@@ -155,6 +155,8 @@ state.
 
 **Delta mutation 2026-12-21 (`mayCollide`, `firstCollision`, `Store.setCounter`, `Store.adopt`, `requireState`; 56 mutants, 56 killed, 0 open).** One mutant schemata copy: the 28 pure ones (every byte class of a cell, the cell walk, the length rule, the collision loop, the pair loop) by the unit tests, the 28 `Store` ones (each guard and error of the three functions, each clause of the `INSERT … ON CONFLICT` statement: `<` against `<=`/`>`/dropped, the `SET` value, `DO NOTHING`, the bound value, the row loop, `requireState`'s four arms) by the live oracle in one process and one container (the counter table emptied per mutant, baseline first). Three survived at first and tests followed: a letter against a digit field (302), only the last byte differing (325), and an invalid date with a number that does not read back (371, a unit test with a connection that is never used). Verdicts: the campaign's `survey-gaps-mut/numseries-delta.tsv`.
 
+**Source re-pin 2026-12-23 (no run, `be4db80170b82565` → `00fbd1ff51fee600`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
+
 **Mutation 2026-12-17 (delta: the review fixes, 8/9, 1 equivalent).** One mutant per condition and operator class over `periodKey`'s `date.valid()` guard, `Store.next`'s `out.len < series.pattern.len` guard (dropped, `<=`, `>`) and its `try` on `periodKey`, `Store.last`'s `try` on `periodKey` and the `NoRow` mapping of a NULL and of a non-number counter. The two `periodKey` mutants were killed by the unit tests; the other six by the live oracle `tools/interop.zig` (one build with a runtime switch, one container per mutant). Two survived at first and `tools/interop.zig` gained, with expected values from the DDL and the documented contract: `next` with a buffer of exactly the pattern's length (`2612160001` for `{YY}{MM}{DD}{####}`; kills `<=`), and `last` on a table whose counter is NULL or the text `abc` (`NoRow`; the table's declared column is `bigint NOT NULL`) and on one holding `7` (reads 7). The equivalent: `next`'s `try` on `periodKey` (`next` returns `InvalidDate` on the same `Date.valid` predicate before it, so the error cannot reach it).
 
 ## What is deliberately not done
@@ -165,19 +167,11 @@ state.
 ## Open
 
 
+**A `Pattern` comes from `parse` (2026-12-23).** Its fields are public for reading; a hand-filled value is the
+caller's fault, stated at the type.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a `Pattern` is what `parse` returns. One built by hand whose `len` does not match its tokens indexes
-past a text in `match` and reaches the `unreachable` of the private `cellAt` through `mayCollide`; one with
-`counter_digits` of 20 or more overflows `maxCounter`, and `tokens_len` above 16 slices past the array.
-No text a user types produces such a value.
-
-- **Detect a changed fiscal start month** (review 2026-12-22): a series whose `fiscal_start_month` changes while it has
-  numbers starts fresh counters (`FY2026-04` beside `FY2026-01`), so the same number can be issued twice under
-  one year label unless the consumer carries the counter over (`setCounter`/`adopt`). Uniqueness is what the
-  module promises, so `next` could refuse (or report) a take whose period overlaps a counter of the same series
-  under another start month, found by a key query without a stored marker. Owner decision: refuse, or keep the
-  documented carry-over.
 - ~~**Survey**~~ — done 2026-12-21 (`## Compared with`, Scope `core`). Adopted gaps follow; the
   rest of the verdicts:
   - **Deliberately not: reuse of the freed number when the last document is deleted** (POHODA).
@@ -210,6 +204,16 @@ No text a user types produces such a value.
   `Series.numberYear`/`periodKey`/`format`.
 - ~~**A reason table for explained gaps**~~ (Flexi, Money) — done 2026-12-22: `Store.explainGap`,
   `Store.gaps`, the table `numseries_gap` (`Store.gap_table`).
+
+## Roadmap
+
+- **Detect a changed fiscal start month** (review 2026-12-22): a series whose `fiscal_start_month` changes while it has
+  numbers starts fresh counters (`FY2026-04` beside `FY2026-01`), so the same number can be issued twice under
+  one year label unless the consumer carries the counter over (`setCounter`/`adopt`). Uniqueness is what the
+  module promises, so `next` could refuse (or report) a take whose period overlaps a counter of the same series
+  under another start month, found by a key query without a stored marker. Owner decision: refuse, or keep the
+  documented carry-over.
+  Waits for the owner's decision. Size: S.
 
 ## No-panic sweep 2026-12-22
 

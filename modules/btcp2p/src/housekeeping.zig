@@ -102,6 +102,8 @@ pub fn decodeAddr(allocator: Allocator, bytes: []const u8) (DecodeError || Alloc
     return .{ .entries = try entries.toOwnedSlice(allocator) };
 }
 
+/// Writes every entry given. A list over `MAX_ADDR_ENTRIES` serializes, and a peer refuses the message,
+/// as this module's `decodeAddr` does; split a longer list before sending.
 pub fn serializeAddr(allocator: Allocator, a: Addr) Allocator.Error![]u8 {
     var w: Writer = .{};
     defer w.deinit(allocator);

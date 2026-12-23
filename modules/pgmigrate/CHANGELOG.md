@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `Error` gains `InvalidIndex`: a `CREATE INDEX CONCURRENTLY IF NOT EXISTS` file run again after a failed build was recorded as applied with the index invalid. **BEHAVIOURAL:** `TransactionEnded` also for a file that ends its transaction and begins another, and for a `no-transaction` file that opens one (both were recorded, the latter's record rolled back); `writeScript` refuses (`BadOption`) a component or table name holding `$pgmigrate$`. **Fix:** the rollback and unlock on the way out no longer swallow a cancellation.
 - **2026-12-22** — **ADDITIVE:** added repeatable migrations (Flyway `R__`): `Options.repeatable`, `pgmigrate.listRepeatable` (files `R__<name>.sql`, sorted by name),
   `pgmigrate.checkRepeatable`, `Migration.kind` (`.versioned` by default; a repeatable one has `version` 0), `Report.repeatable_pending` and `Fault.migration`. After the versions,
   each repeatable file runs (in a transaction of its own) when its checksum, taken after the placeholders are replaced, is not that of its latest run; not held back

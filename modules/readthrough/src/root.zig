@@ -346,6 +346,8 @@ pub const Cache = struct {
     /// concurrent misses into one call), store the result, and return it. The
     /// returned `.value` is owned — free it with `free`. A loader "not found"
     /// yields `.missing`; a transient loader error propagates as a Zig error.
+    /// A caller that waits for another's load and is canceled gets
+    /// `error.Canceled` at once; the load goes on.
     pub fn get(self: *Cache, key: []const u8) anyerror!Loaded {
         self.lock.lock();
 
@@ -884,13 +886,19 @@ pub const Cache = struct {
     }
 
     /// Wait for `call` to be published, then materialize this participant's
-    /// result and drop its reference.
+    /// result and drop its reference. A canceled wait drops the reference and
+    /// returns `error.Canceled`: the load is the leader's to finish.
     fn awaitCall(self: *Cache, call: *Call) anyerror!Loaded {
         while (call.done.load(.acquire) == 0) {
             self.io.futexWaitTimeout(u32, &call.done.raw, 0, .{ .duration = .{
                 .raw = .fromMilliseconds(100),
                 .clock = .awake,
-            } }) catch {};
+            } }) catch |e| {
+                self.lock.lock();
+                self.releaseLocked(call);
+                self.lock.unlock();
+                return e;
+            };
         }
         return self.finish(call);
     }

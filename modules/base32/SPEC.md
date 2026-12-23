@@ -6,7 +6,9 @@
 
 **Scope:** core — Go `encoding/base32`, Python `base64` (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-11-25 (103/115, 12 eq) · src 48a4a5528cb1a5da
+**Audit:** review 2026-10-03 · mutation 2026-12-23 (105/117, 12 eq) · src 8ba828da676f1312
+
+**Delta mutation 2026-12-23** (backlog fixes): 2 mutants over the changed logic, ReleaseSafe, full module suite: 2 killed, 0 open. Source `48a4a5528cb1a5da` → `8ba828da676f1312`.
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BASE32_FUZZ) · ct 2026-10-10 (ctgrind: secret through encode, both alphabets/pad/case, 0 in-file; encoded secret through decode 5 = the per-char `=` test, whose outcome the public length fixes, + the final validity verdict; 8 on Zig 0.17.0, 2026-10-18: LLVM 22 emits the decode loop twice, so the same `=` test has a second instruction address per call) · panic 2026-12-22 (sweep of every pub entry point: no data-reachable panic on the declared 64-bit target; two length-arithmetic wraps that only a 32-bit target reaches are in the backlog)
 **Performance:** not measured
@@ -124,10 +126,14 @@ Run: `scripts/modtest base32`; the deterministic fuzz driver: `BASE32_FUZZ=<runs
 Custom or Crockford / z-base-32 / Geohash alphabets and `map01` (Python's hand-typed 0/1 mapping) are not provided: the
 module is the two RFC 4648 alphabets (see *What this module is, and what it is not*).
 
+**Length arithmetic (2026-12-23).** `encodedLen` saturates at `maxInt(usize)`, so a 32-bit target refuses a length it
+cannot represent. A `Decoder` counts its position, symbols and padding with plain `usize` additions: only a stream of
+more than 4 GiB on a 32-bit target overflows them, and the module declares 64-bit targets only. Saturating them
+changed the code the constant-time check measures, for an input no declared target can reach.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `encodedLen` computes `(n + 4) / 5 * 8` and `(n * 8 + 4) / 5` in `usize` (`root.zig:124-125`); `n * 8` wraps above 2^61 bytes on a 64-bit target (no slice that long exists) and above 512 MiB for unpadded output on a 32-bit one, where `encode`/`encodeAlloc` would then size the buffer by the wrapped length (the padded form cannot wrap within a 32-bit slice). The module's only target is `linux64`; a saturating form (`std.math.mul` falling back to `maxInt(usize)`, so the buffer check or the allocator refuses) is the fix when a 32-bit target is declared.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Decoder` counts `pos`, `nsym` and `npad` in `usize` with `+=` (`root.zig:355, 365, 379`); a stream of more than 4 GiB would overflow them on a 32-bit target (64-bit: never). Same trigger and same answer as above (`nsym` only matters modulo 8, so `+%=` is exact for it; `npad` wants `+|=`).
+Nothing open.
 
 ## Anchoring
 

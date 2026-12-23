@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the file operations inside the swap are private to their file.
+- **2026-12-23** — **Fix:** a FIFO among the source files is `Unreachable` instead of blocking; a version whose manifest lied is marked bad even when the store after the swap failed; the downloaded part is renamed under its lock; state and swap renames are synced to the directory; a cancellation during `install` or `confirm` stays pending instead of being swallowed.
 - **2026-12-22** — **BEHAVIOURAL (fix):** a version whose pre-release identifier begins with more digits than a `usize`
   holds and goes on with letters (`2.0.0-99999999999999999999a`) is refused (`BadOptions`, `BadManifest`, `BadRelease`):
   `std.SemanticVersion.order` runs into `unreachable` on it, so a signed manifest naming one crashed every program.

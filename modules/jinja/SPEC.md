@@ -6,7 +6,7 @@
 
 **Scope:** core — Jinja2 3.1.6 (surveyed 2026-09-30, S3 pass 2026-11-13): faithful core and oracle-checked, now with `format`, `groupby`, `wordwrap`, `filesizeformat`, Unicode case mapping and the `sameas`/`callable` tests; remaining gaps listed in §6 and the builtin table in §6.1 (`urlize`, `pprint`, `random`, `attr`, the `lipsum` global, `{% trans %}`)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (590/635, 45 eq) · src 4bc554658759ea20
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (590/635, 45 eq) · src f7a3156ea8bc1dfd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JINJA_FUZZ) · ct n/a — template engine (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable on template or context data; five inputs that cost time quadratic in their size or ran an empty loop 10**18 times are now linear)
 
@@ -454,6 +454,7 @@ is not, so the two are not the same file.
   strings at U+0085/U+2028/U+2029; fixing the third showed a fourth, `repr` printing non-printable
   code points verbatim (now `\x85`, `\u2028`, `\xa0`… as CPython). Two of the run's mutants sat on
   code the fixes replaced and were dropped; 14 mutants over the fixes are all killed.
+- **Source re-pin 2026-12-23 (no run, `4bc554658759ea20` → `f7a3156ea8bc1dfd`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
 
 **Taking the anchor** (`tools/interop.zig` + `tools/reference.py`, a program, never
 built by `test-jinja`). It renders the corpus with the reference and captures
@@ -773,16 +774,12 @@ makes these bound tests rather than "it errored eventually" tests.
   gap, and a cache would make `Environment` mutable or add a lock paid by every
   consumer. Revisit only if a real profile shows recompilation.
 
+**Cost of `unique` (2026-12-23).** Lists, tuples and maps are equal by structure and the hash does not look inside them,
+so `unique` over many such items is quadratic. Keys that are numbers or strings, the usual case, are linear.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): a template has no CPU or iteration budget. Allocation is
-  bounded (`max_alloc`, `max_items`, the render budget), time is not: nested `for` loops over two
-  `range(4000000)` lists run ~1e13 iterations while allocating one frame per inner loop. Closing it needs
-  a step counter in `render.zig` and a new `Options` field and error; a decision for the embedder-facing API.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `unique` over a list of lists, tuples or maps puts every
-  such item in one hash bucket (their equality is structural and the hash does not look inside), so it is
-  quadratic in the number of container items. Numbers and strings, the usual keys, are linear.
-
+Nothing open.
 
 ## Roadmap
 
@@ -790,6 +787,12 @@ makes these bound tests rather than "it errored eventually" tests.
   arithmetic in templates. Large: a bignum `Value` kind and every integer filter. No general bignum module exists in the
   collection (`montint` is modular arithmetic), so it needs a decision on where one would live; waits for it.
   Project size: a bignum `Value` kind and every integer filter, plus a general bignum module that does not exist yet (weeks); needs a decision where the bignum lives.
+
+- **A step budget for rendering** (as minijinja's fuel). Allocation is bounded (`max_alloc`, `max_items`, the render
+  budget), time is not: nested `for` loops over two `range(4000000)` lists run about 1e13 iterations. Needs a step
+  counter in `render.zig`, an `Options` field and an error, so it is an API addition that waits for a consumer
+  rendering templates it did not write; until then such a template must be run under the caller's own time limit.
+  Size: S to M.
 
 ## No-panic sweep 2026-12-22
 

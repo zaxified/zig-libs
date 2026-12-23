@@ -6,7 +6,7 @@
 
 **Scope:** core — go-webauthn/webauthn (verification half) (surveyed 2026-09-30; raised from mvp 2026-09-30 when authenticatorData extensions became accepted)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-05 (277/286, 9 eq) · src 7d265bb3b0e19822
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (278/287, 9 eq) · src 8c0287a2c9c3821e
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, WEBAUTHN_FUZZ: `webauthn-assertion` and `webauthn-registration` over the six W3C §16 ceremonies — genuine accepted, a damaged authData / clientDataJSON / signature / COSE key refused; the script-driven parser harnesses are unchanged) · ct n/a — relying-party verifier: every input (signatures, credential public keys, challenges, client data) is public or sent in clear; holds no key, MAC key or secret (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read, no panic path; 1 LOW noted)
 **Performance:** not measured
@@ -264,6 +264,7 @@ is no external vector for them.
   signature length guards, RSA/Ed25519 certificate floors, the packed `x5c` chain, `fido-u2f` coordinate lengths and AAGUID
   extension, result fields, `dupe`/`deinit`), closed by 12 tests and 5 fixtures (`tools/gen_attestation_fixtures.py`); no code defect.
 - **Delta mutation 2026-11-25:** 141 mutants over the code added since 2026-11-20 (the tpm, apple and android-key attestation statements, the DER helpers, the typed extension decoders and the chain hook, plus the existing functions whose bodies dispatch to them; additive, ~35 % of production lines, the existing verification only extended, so a delta rather than a whole-module run); 134 killed, 7 equivalent; new tests inline in `src/root.zig` and in `src/attestation_test.zig`.
+- **Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `7d265bb3b0e19822` → `8c0287a2c9c3821e`.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done
@@ -280,9 +281,9 @@ is no external vector for them.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`parseClientData`, `parseClientExtensionResults`, `parseAuthenticatorData`, `parseCredentialKey`, `verifySignature`, the attestation verifiers with their `Tlv` / `derInteger` / `readAuthList` / `TpmReader` / `checkTpmPubArea` / `checkTpmCertInfo` / `firstX5cDer` helpers, `parseExtensionOutputs`, `verifyAttestationChain`) was read for `assert` / `unreachable` on peer or caller data, unchecked casts, allocation, recursion, quadratic work, length arithmetic and swallowed errors. No finding to fix. Authenticator data is read with explicit length checks and a credential id cap of 1023 bytes, the CBOR parts go through `cbor` (default depth limit, `decodePrefix` for the trailing extensions), COSE key label checking is capped at `max_map_entries` (256) so its quadratic duplicate check is bounded, `Tlv.read` refuses a tag past 1<<24 and a length field over four bytes and checks every read against the buffer, `verifySignature` checks signature and key lengths before slicing and delegates RSA to `rsa` with its fixed modulus limit, an empty `x5c` array is an error, and the one `@intCast` (extension output count) follows an `n > 255` check. No source changed, so the `src` hash of the card is unchanged and no mutant was run.
 
-## Backlog / deferred
+**Client extension results (2026-12-23).** `parseClientExtensionResults` reads a `std.json.Value` tree, so its memory is proportional to the input; the client data it is part of is bounded by the caller (the transport's request limit), and the doc comment says so.
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `parseClientExtensionResults` builds a `std.json.Value` tree, so its memory is proportional to the input (the std parser is iterative, no recursion limit is needed); the caller bounds the client data it passes in. A budgeted parse would cap it independently of the caller.
+## Backlog / deferred
 
 None otherwise open.
 

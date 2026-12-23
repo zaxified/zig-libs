@@ -53,6 +53,9 @@ pub const HidError = enum(u8) {
 pub const EncodeError = error{PayloadTooLong};
 
 /// Iterates the reports of one message. Unused bytes are zero.
+/// Build it with `init`, which refuses a payload over `max_payload`. A value
+/// filled by hand skips that check, and `next` then narrows the length to the
+/// report's `u16` unchecked.
 pub const Encoder = struct {
     cid: u32,
     cmd: u8,
