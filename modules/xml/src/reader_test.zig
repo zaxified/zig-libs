@@ -627,19 +627,21 @@ test "memory: a name past its limit, values that need rewriting, wide characters
         try testing.expectEqual(warm, counting.allocated_bytes);
     }
 
-    // The window never grows for character data.
-    for (0..4) |shift| {
+    // The window never grows for character data, wherever in it the run starts:
+    // behind the second tag it starts at the front.
+    for ([_][]const u8{ "<a>", "<abcdefghijklmn>" }) |tag| for (0..4) |shift| {
         doc.clearRetainingCapacity();
-        try doc.appendSlice(gpa, "<a>");
+        try doc.appendSlice(gpa, tag);
         try doc.appendNTimes(gpa, 'x', shift);
         for (0..200) |_| try doc.appendSlice(gpa, "\u{10151}");
-        try doc.appendSlice(gpa, "</a>");
+        try doc.append(gpa, '<');
         var input: std.Io.Reader = .fixed(doc.items);
         var r: Reader = .init(gpa, &input, .{ .buffer_size = 16 });
         defer r.deinit();
-        while (try r.next() != .end_of_document) {}
+        _ = try r.next();
+        try testing.expectEqual(shift + 800, (try r.next()).text.bytes.len);
         try testing.expectEqual(@as(usize, 16), r.buf.len);
-    }
+    };
 }
 
 test "no limit on text, comments, CDATA, PI data, white space or a reference" {
@@ -788,7 +790,7 @@ test "namespaces: hundreds of bindings, shadowed and given back" {
     for (0..4) |level| {
         try doc.print(gpa, "<p{d}:e", .{level * 50 + 7});
         for (0..100) |i| try doc.print(gpa, " xmlns:p{d}='u{d}-{d}'", .{ level * 50 + i, level, i });
-        try doc.print(gpa, " p{d}:x='1'><p{d}:f/>", .{ level * 50 + 60, level * 50 });
+        try doc.print(gpa, " p{d}:x='1'><p{d}:f/><q/>", .{ level * 50 + 60, level * 50 });
     }
     for (0..4) |i| {
         const level = 3 - i;
@@ -798,7 +800,8 @@ test "namespaces: hundreds of bindings, shadowed and given back" {
     try compareAll(doc.items, &tally);
     try testing.expectEqual(@as(usize, 2), tally.accepted);
 
-    // Nothing relies on fresh memory being zero.
+    // Nothing relies on fresh memory being zero: looking for the default
+    // namespace, which `<q/>` does in vain, walks a chain to its end.
     const dirty = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(dirty);
     @memset(dirty, 0xFF);
