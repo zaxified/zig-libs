@@ -377,6 +377,12 @@ pub const ConnectionInfo = struct {
     ocsp_response: []const u8 = "",
     scts_buf: [max_scts][]const u8 = undefined,
     scts_len: usize = 0,
+    /// The certificates of the session on offer (`hold`), one after the other
+    /// at the end of `storage`; null when they do not fit there. For the
+    /// handshake only.
+    held_chain: ?[]const u8 = null,
+    held_lens: [session.max_chain_len]u16 = undefined,
+    held_count: usize = 0,
 
     pub const max_scts = 16;
 
@@ -418,11 +424,50 @@ pub const ConnectionInfo = struct {
     }
 
     fn keep(ci: *ConnectionInfo, bytes: []const u8) error{ConnectionInfoTooSmall}![]const u8 {
-        if (ci.storage.len - ci.used < bytes.len) return error.ConnectionInfoTooSmall;
+        const room = ci.storage.len - ci.used;
+        if (room < bytes.len) return error.ConnectionInfoTooSmall;
+        // What is held gives way: whether it is needed is not known yet.
+        if (ci.held_chain) |h| if (room - bytes.len < h.len) {
+            ci.held_chain = null;
+        };
         const out = ci.storage[ci.used..][0..bytes.len];
         @memcpy(out, bytes);
         ci.used += bytes.len;
         return out;
+    }
+
+    /// The chain kept with `e`, the session about to be offered, copied while
+    /// the caller holds the cache lock: by the time the server accepts,
+    /// another connection may have the entry.
+    fn hold(ci: *ConnectionInfo, e: *const ClientSession) void {
+        var buf: [session.max_chain_len][]const u8 = undefined;
+        const chain = e.chain(&buf);
+        var n: usize = 0;
+        for (chain, ci.held_lens[0..chain.len]) |der, *len| {
+            len.* = @intCast(der.len);
+            n += der.len;
+        }
+        ci.held_count = chain.len;
+        ci.held_chain = null;
+        if (n > ci.storage.len - ci.used) return;
+        const at = ci.storage[ci.storage.len - n ..];
+        @memcpy(at, e.chain_buf[0..n]);
+        ci.held_chain = at;
+    }
+
+    /// The server accepted the session on offer: what was held becomes
+    /// `peerCertificates`.
+    fn takeHeld(ci: *ConnectionInfo) error{ConnectionInfoTooSmall}!void {
+        const held = ci.held_chain orelse return error.ConnectionInfoTooSmall;
+        ci.held_chain = null;
+        var rest = ci.storage[ci.used..][0..held.len];
+        @memmove(rest, held);
+        ci.used += held.len;
+        for (ci.held_lens[0..ci.held_count], ci.peer_certificates_buf[0..ci.held_count]) |n, *der| {
+            der.* = rest[0..n];
+            rest = rest[n..];
+        }
+        ci.peer_certificates_len = ci.held_count;
     }
 
     fn reset(ci: *ConnectionInfo) void {
@@ -720,8 +765,9 @@ pub const InitError = error{
     /// The ClientHello (shares, host, ALPN, a cookie, tickets) would exceed
     /// `hello.max_len`.
     ClientHelloTooLarge,
-    /// The cache entry this connection resumed was replaced by another
-    /// connection before the handshake ended; connect again.
+    /// Not returned since 2026-12-23 (before: another connection had taken
+    /// the cache entry this one resumed): the session view's certificates are
+    /// copied with the ticket.
     SessionReplaced,
     /// `host` over 255 bytes (RFC 6066 §3: a HostName is at most 2^8 - 1
     /// in practice, DNS names 253): it would not fit the ClientHello.
@@ -1064,6 +1110,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
             } else {
                 offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(@intCast(now_ms - e.received_ms), e.ticket_age_add) };
                 @memcpy(offer.?.ticket_buf[0..e.ticket_len], e.ticket());
+                if (info) |ci| ci.hold(e);
             }
         };
     };
@@ -1094,6 +1141,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                     offer12 = .{ .entry = e, .generation = e.generation, .ticket_len = e.ticket_len, .suite = e.suite12, .ems = e.ems12, .group = e.group12 };
                     @memcpy(offer12.?.master[0..], e.resumption_secret[0..48]);
                     @memcpy(offer12.?.ticket_buf[0..e.ticket_len], e.ticket());
+                    if (info) |ci| ci.hold(e);
                     track.* = e.generation;
                 }
             }
@@ -1878,7 +1926,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         if (psk_accepted) {
                             handshake_state = .finished;
                             if (info) |ci| {
-                                try copyKeptChainVerified(ci, options.session_cache.?, offer.?.entry, offer.?.generation, &options, now_sec);
+                                try takeKeptChainVerified(ci, &options, now_sec);
                                 fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, false);
                                 ci.did_resume = true;
                                 if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2320,7 +2368,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         // connection's secret replaces the entry's, so tickets an
                                         // older connection on the same entry receives later would
                                         // be derived from the wrong secret (review F3, 2026-10-26).
-                                        if (cache.reserve(host)) |e| {
+                                        // zig-libs tlsclient: none when the entry this connection
+                                        // resumed is another's since: that session is the newer
+                                        // one, and there is no chain here to keep with this one's.
+                                        const slot = if (psk_accepted and !reuse) null else cache.reserve(host);
+                                        if (slot) |e| {
                                             // zig-libs tlsclient: a TLS 1.2 session of this host
                                             // (its master secret) is replaced by this one.
                                             if (!reuse) e.wipe();
@@ -2332,7 +2384,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                                 e.ticket_len = 0;
                                                 e.leaf_not_after_s = server_cert.not_after;
                                                 e.verification = verificationOf(options.ca);
-                                                if (!psk_accepted) _ = e.setChain(server_cert.certificates());
+                                                _ = e.setChain(server_cert.certificates());
                                             }
                                             session_entry = e;
                                             session_generation = e.generation;
@@ -2375,7 +2427,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         // transcript through the server's.
                                         p.transcript_hash.update(wrapped_handshake);
                                         if (info) |ci| {
-                                            try copyKeptChainVerified(ci, options.session_cache.?, offer12.?.entry, offer12.?.generation, &options, now_sec);
+                                            try takeKeptChainVerified(ci, &options, now_sec);
                                             fillInfo(ci, tls_version, negotiated_suite, negotiated_group, alpn_selected, hrr_seen, ems_negotiated);
                                             ci.did_resume = true;
                                             if (options.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;
@@ -2663,6 +2715,7 @@ pub const internal = struct {
     pub const clientAuthMessages = Client.clientAuthMessages;
     pub const resetInfo = ConnectionInfo.reset;
     pub const keepInInfo = ConnectionInfo.keep;
+    pub const holdInInfo = ConnectionInfo.hold;
     pub const fillInfo = Client.fillInfo;
     pub const alpnExtension = Client.alpnExtension;
     pub const alpnSelected = Client.alpnSelected;
@@ -2675,7 +2728,7 @@ pub const internal = struct {
     pub const storedChainValid = Client.storedChainValid;
     pub const resumableUnder = Client.resumableUnder;
     pub const verificationOf = Client.verificationOf;
-    pub const copyKeptChainVerified = Client.copyKeptChainVerified;
+    pub const takeKeptChainVerified = Client.takeKeptChainVerified;
     pub const keepTicket = Client.keepTicket;
     pub const echOuter = Client.echOuter;
     pub const echShConfirmed = Client.echShConfirmed;
@@ -2800,10 +2853,11 @@ fn fillBinder(comptime H: type, msg: []u8, psk: *const [64]u8, prefix: *const H)
     tlsresume.psk.computeBinder(Hkdf, Hmac, msg[msg.len - n ..][0..n], &bk, &th);
 }
 
-/// A resumed session's view: the certificates kept with the ticket and,
-/// under `.bundle`, the path they verify along now (`verifiedChain`).
-fn copyKeptChainVerified(ci: *ConnectionInfo, cache: *SessionCache, entry: *ClientSession, generation: u64, options: *const Options, now_s: i64) (error{ ConnectionInfoTooSmall, SessionReplaced } || verify.Error || std.Io.Cancelable)!void {
-    try copyKeptChain(ci, cache, entry, generation);
+/// A resumed session's view: the certificates kept with the ticket (held
+/// since the offer) and, under `.bundle`, the path they verify along now
+/// (`verifiedChain`).
+fn takeKeptChainVerified(ci: *ConnectionInfo, options: *const Options, now_s: i64) (error{ConnectionInfoTooSmall} || verify.Error || std.Io.Cancelable)!void {
+    try ci.takeHeld();
     switch (options.ca) {
         .bundle => |ca| {
             try ca.lock.lockShared(ca.io);
@@ -2812,21 +2866,6 @@ fn copyKeptChainVerified(ci: *ConnectionInfo, cache: *SessionCache, entry: *Clie
             try ci.keepPath(try verify.verifyPathWith(ci.peerCertificates(), ca.bundle, options.anchors, now_s, &path), ci.peerCertificates());
         },
         else => {},
-    }
-}
-
-/// A resumed session's view: the certificates kept with the ticket.
-fn copyKeptChain(ci: *ConnectionInfo, cache: *SessionCache, entry: *ClientSession, generation: u64) error{ ConnectionInfoTooSmall, SessionReplaced }!void {
-    cache.acquire();
-    defer cache.release();
-    // Taken by another connection meanwhile: the view would have no chain,
-    // and the hook must not judge a resumption on that.
-    if (entry.generation != generation) return error.SessionReplaced;
-    var buf: [session.max_chain_len][]const u8 = undefined;
-    for (entry.chain(&buf)) |der| {
-        if (ci.peer_certificates_len == verify.max_chain_len) break;
-        ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
-        ci.peer_certificates_len += 1;
     }
 }
 
@@ -4911,17 +4950,38 @@ test "CertRequest.choose: a credential with no certificate answers with an empty
     try std.testing.expect(req2.scheme_ok);
 }
 
-test "copyKeptChain: an entry replaced since the offer is SessionReplaced, never an empty view (review 2026-11-13)" {
-    var entries: [1]ClientSession = undefined;
-    var cache: SessionCache = .init(&entries, null);
-    const entry = cache.reserve("a.test").?;
-    try std.testing.expect(entry.setChain(&.{"leaf"}));
-    var storage: [64]u8 = undefined;
+test "ConnectionInfo.hold: the chain of the session on offer waits at the end of the storage, gives way to what is kept, and becomes the view" {
+    var e: ClientSession = .{};
+    try std.testing.expect(e.setChain(&.{ "leaf", "issuer" }));
+    var storage: [16]u8 = undefined;
     var ci: ConnectionInfo = .init(&storage);
-    try copyKeptChain(&ci, &cache, entry, entry.generation);
-    try std.testing.expectEqual(@as(usize, 1), ci.peerCertificates().len);
+    // Fits exactly beside six octets kept meanwhile; the entry is not read
+    // again.
+    ci.hold(&e);
+    e.wipe();
+    try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
+    try std.testing.expectEqualStrings("staple", try ci.keep("staple"));
+    try ci.takeHeld();
+    try std.testing.expectEqual(@as(usize, 2), ci.peerCertificates().len);
+    try std.testing.expectEqualStrings("leaf", ci.peerCertificates()[0]);
+    try std.testing.expectEqualStrings("issuer", ci.peerCertificates()[1]);
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.keep("x"));
+    // One more octet kept takes its room: too small only if it is needed.
     ci.reset();
-    try std.testing.expectError(error.SessionReplaced, copyKeptChain(&ci, &cache, entry, entry.generation - 1));
+    try std.testing.expect(e.setChain(&.{ "leaf", "issuer" }));
+    ci.hold(&e);
+    try std.testing.expectEqualStrings("staples", try ci.keep("staples"));
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    try std.testing.expectEqualStrings("the rest.", try ci.keep("the rest."));
+    // A storage it does not fit into at all.
+    ci = .init(storage[0..9]);
+    ci.hold(&e);
+    try std.testing.expectError(error.ConnectionInfoTooSmall, ci.takeHeld());
+    // A session made without verification may have no chain.
+    e.chain_count = 0;
+    ci.hold(&e);
+    try ci.takeHeld();
+    try std.testing.expectEqual(@as(usize, 0), ci.peerCertificates().len);
 }
 
 test "storeTicket: a NewSessionTicket for an entry another connection has taken is ignored (audit 2026-10-26, mutant 56)" {

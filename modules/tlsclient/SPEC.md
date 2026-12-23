@@ -259,8 +259,8 @@ marked `zig-libs tlsclient` in `Client.zig`:
 - *Where this module differs from Go:* it sends no alerts in a handshake (module-wide), so Go's
   `handshake_failure`/`illegal_parameter` are `TlsIllegalParameter`; a zero-length ticket removes the entry
   (Go keeps an empty, never-accepted ticket: the same effect); a ticket over `max_ticket_len` (2048) is not
-  cached and a Finished with trailing octets ends the session (`TlsDecodeError`); an entry replaced between
-  offer and Finished is `SessionReplaced`, not an empty view; a ClientHello over `hello.max_len` is
+  cached and a Finished with trailing octets ends the session (`TlsDecodeError`); the view's certificates are
+  copied when the session is offered, so another connection may take the entry meanwhile; a ClientHello over `hello.max_len` is
   `ClientHelloTooLarge`; OCSP response and SCTs are not kept with the session. Code: `Client.zig` (offer,
   abbreviated handshake, ticket handler), `session.zig` (`version12` entries, `fresh12`, `wipe`, `drop`),
   `hello.zig` (`session_ticket`); the ticket codec is `tlsresume.ticket12`.

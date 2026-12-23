@@ -1655,6 +1655,258 @@ test "quic: a certificate for another name, an unknown issuer, an expired chain"
     }
 }
 
+// ── shared caches (review 2026-12-23) ───────────────────────────────────────
+
+test "quic: connections resuming one ticket at once, with a session view -- none fails when another takes the cache entry" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const setup: ServerSetup = .{ .suites = &.{.aes_128_gcm_sha256}, .tickets = true };
+    var storage: [2]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const Racer = struct {
+        entropy: [Client.Options.entropy_len]u8,
+        info_buf: [16 * 1024]u8,
+        info: Client.ConnectionInfo,
+        in: [quic.default_input_len]u8,
+        out: [64 * 1024]u8,
+        o: quic.Options,
+        c: QuicClient,
+        p: *Peer,
+
+        fn start(x: *@This(), world: *World, s: ServerSetup, ca: *session.SessionCache, seed: u64, view: usize) !void {
+            x.entropy = entropyOf(seed);
+            x.info = .init(x.info_buf[0..view]);
+            x.o = world.options(&x.entropy);
+            x.o.session_cache = ca;
+            x.o.connection_info = &x.info;
+            x.p = try .create(world, s);
+            errdefer x.p.destroy();
+            try x.c.initInto(&x.o, .{ .in = &x.in, .out = &x.out });
+        }
+
+        fn finish(x: *@This()) !Seen {
+            defer x.p.destroy();
+            var seen: Seen = .{};
+            try drive(&x.c, &x.p.server, .whole, &seen);
+            try testing.expectEqual(@as(usize, 1), seen.handshake_done);
+            const chain = x.p.w.chain.certifiedKey().chain;
+            try testing.expectEqual(chain.len, x.info.peerCertificates().len);
+            for (chain, x.info.peerCertificates()) |want, got| try testing.expectEqualSlices(u8, want, got);
+            try testing.expectEqual(@as(usize, 3), x.info.verifiedChain().len);
+            try testing.expectEqualStrings("h3", x.info.alpn_protocol.?);
+            return seen;
+        }
+    };
+    const conns = try testing.allocator.alloc(Racer, 3);
+    defer testing.allocator.free(conns);
+    try conns[0].start(w, setup, &cache, 310, 16 * 1024);
+    try testing.expect((try conns[0].finish()).tickets != 0);
+    // What the view of a full handshake takes.
+    const need = conns[0].info.used;
+    const primed = storage;
+    // How the entry changes hands between the offer and the server's answer.
+    for ([_]enum { resumed, replaced, dropped, evicted }{ .resumed, .replaced, .dropped, .evicted }, 0..) |how, i| {
+        errdefer std.debug.print("{t}\n", .{how});
+        storage = primed;
+        for (conns, 0..) |*x, k| try x.start(w, setup, &cache, 311 + 10 * i + k, if (k == 1) need else 16 * 1024);
+        switch (how) {
+            .resumed => {
+                try testing.expect((try conns[0].finish()).tickets != 0);
+                try testing.expect(conns[0].c.didResume());
+            },
+            .replaced => cache.reserveKind(.quic, host).?.wipe(),
+            .dropped => try testing.expect(cache.dropKind(.quic, host)),
+            .evicted => for ([_][]const u8{ "a", "b" }) |k| {
+                _ = cache.reserveKind(.quic, k).?;
+            },
+        }
+        for (conns[@intFromBool(how == .resumed)..]) |*x| {
+            const seen = try x.finish();
+            try testing.expect(x.c.didResume() and x.info.did_resume);
+            try testing.expectEqual(@as(usize, 0), seen.tickets);
+        }
+        try testing.expectEqual(how == .resumed or how == .replaced, cache.findKind(.quic, host) != null);
+        if (how != .resumed) continue;
+        // The first one's tickets are good still.
+        try conns[0].start(w, setup, &cache, 319, 16 * 1024);
+        _ = try conns[0].finish();
+        try testing.expect(conns[0].c.didResume());
+    }
+    // A view too small for the kept chain is refused only when it is needed.
+    storage = primed;
+    const entry = cache.findKind(.quic, host).?.*;
+    try conns[0].start(w, setup, &cache, 350, need - 1);
+    try testing.expectError(error.ConnectionInfoTooSmall, conns[0].finish());
+    storage[0] = entry;
+    storage[1] = .{};
+    try conns[0].start(w, .{ .suites = &.{.aes_128_gcm_sha256} }, &cache, 351, need); // no tickets: declined
+    _ = try conns[0].finish();
+    try testing.expect(!conns[0].c.didResume());
+}
+
+/// A TCP `Client` and `p`'s server, in one thread: what the client reads is
+/// made when it asks.
+const TcpPair = struct {
+    p: *Peer,
+    reader: std.Io.Reader,
+    writer: std.Io.Writer,
+    in_buf: [Client.min_buffer_len]u8,
+    out_buf: [Client.min_buffer_len]u8,
+    rb: [Client.min_buffer_len]u8,
+    wb: [Client.min_buffer_len]u8,
+    wire: [64 * 1024]u8,
+    wire_start: usize,
+    wire_end: usize,
+    entropy: [Client.Options.entropy_len]u8,
+    info_buf: [16 * 1024]u8,
+    info: Client.ConnectionInfo,
+    client: Client,
+    /// Runs when the hello is out and nothing of the server's is there.
+    before_answer: ?*const fn (*TcpPair) anyerror!void,
+    other: ?*TcpPair,
+
+    fn create(w: *World, setup: ServerSetup, seed: u64) !*TcpPair {
+        const t = try w.gpa.create(TcpPair);
+        errdefer w.gpa.destroy(t);
+        t.p = try .create(w, setup);
+        t.p.server.deinit();
+        t.p.cfg.quic = null;
+        t.p.server = .init(&t.p.cfg, &t.p.joiner, &t.p.out);
+        t.reader = .{ .vtable = &.{ .stream = stream }, .buffer = &t.in_buf, .seek = 0, .end = 0 };
+        t.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &t.out_buf };
+        t.wire_start = 0;
+        t.wire_end = 0;
+        t.entropy = entropyOf(seed);
+        t.info = .init(&t.info_buf);
+        t.before_answer = null;
+        t.other = null;
+        return t;
+    }
+
+    fn destroy(t: *TcpPair) void {
+        const gpa = t.p.w.gpa;
+        t.p.destroy();
+        gpa.destroy(t);
+    }
+
+    fn connect(t: *TcpPair, cache: *session.SessionCache) !void {
+        const w = t.p.w;
+        try Client.initInto(&t.client, &t.reader, &t.writer, .{
+            .host = .{ .explicit = host },
+            .ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &w.bundle } },
+            .read_buffer = &t.rb,
+            .write_buffer = &t.wb,
+            .entropy = &t.entropy,
+            .realtime_now = at(0),
+            .session_cache = cache,
+            .connection_info = &t.info,
+        });
+        const chain = w.chain.certifiedKey().chain;
+        try testing.expectEqual(chain.len, t.info.peerCertificates().len);
+        for (chain, t.info.peerCertificates()) |want, got| try testing.expectEqualSlices(u8, want, got);
+        try testing.expectEqual(@as(usize, 3), t.info.verifiedChain().len);
+        // One octet of data brings the tickets before it.
+        try t.client.writer.flush();
+        try t.pump();
+        try testing.expectEqual(@as(usize, 1), try t.p.server.write("x"));
+        try testing.expectEqualStrings("x", try t.client.reader.take(1));
+    }
+
+    fn pump(t: *TcpPair) !void {
+        while (true) {
+            const r = try t.p.server.feed(t.wire[t.wire_start..t.wire_end]);
+            t.wire_start += r.consumed;
+            if (r.event == .need_more) return;
+        }
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const t: *TcpPair = @fieldParentPtr("reader", r);
+        if (t.before_answer) |f| {
+            t.before_answer = null;
+            f(t) catch |e| {
+                std.debug.print("the other connection: {t}\n", .{e});
+                return error.ReadFailed;
+            };
+        }
+        if (t.p.server.pendingOutput().len == 0) t.pump() catch return error.ReadFailed;
+        const out = limit.sliceConst(t.p.server.pendingOutput());
+        if (out.len == 0) return error.EndOfStream;
+        const n = try w.write(out);
+        t.p.server.discardOutput(n);
+        return n;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const t: *TcpPair = @fieldParentPtr("writer", w);
+        t.append(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            t.append(d);
+            n += d.len;
+        }
+        for (0..splat) |_| t.append(data[data.len - 1]);
+        return n + splat * data[data.len - 1].len;
+    }
+
+    fn append(t: *TcpPair, bytes: []const u8) void {
+        @memcpy(t.wire[t.wire_end..][0..bytes.len], bytes);
+        t.wire_end += bytes.len;
+    }
+};
+
+test "TLS 1.3 over TCP: connections resuming one ticket at once, with a session view -- none fails, and the winner's session stays" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const setup: ServerSetup = .{ .suites = &.{.aes_128_gcm_sha256}, .tickets = true };
+    var storage: [2]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const S = struct {
+        var shared_cache: *session.SessionCache = undefined;
+        fn otherConnects(t: *TcpPair) anyerror!void {
+            try t.other.?.connect(shared_cache);
+        }
+        fn otherEmpties(_: *TcpPair) anyerror!void {
+            shared_cache.reserve(host).?.wipe();
+        }
+        fn dropped(_: *TcpPair) anyerror!void {
+            _ = shared_cache.drop(host);
+        }
+    };
+    S.shared_cache = &cache;
+    {
+        const t: *TcpPair = try .create(w, setup, 330);
+        defer t.destroy();
+        try t.connect(&cache);
+        try testing.expect(!t.info.did_resume);
+        try testing.expect(cache.find(host).?.usable);
+    }
+    const primed = storage;
+    for ([_]*const fn (*TcpPair) anyerror!void{ S.otherConnects, S.otherEmpties, S.dropped }, 0..) |f, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        storage = primed;
+        const a: *TcpPair = try .create(w, setup, 331 + 2 * i);
+        defer a.destroy();
+        const b: *TcpPair = try .create(w, setup, 332 + 2 * i);
+        defer b.destroy();
+        a.other = b;
+        a.before_answer = f;
+        try a.connect(&cache);
+        try testing.expect(a.info.did_resume);
+        if (i != 0) continue;
+        try testing.expect(b.info.did_resume);
+        // The entry is the other connection's, with its chain and tickets:
+        // a third connection resumes.
+        const c: *TcpPair = try .create(w, setup, 339);
+        defer c.destroy();
+        try c.connect(&cache);
+        try testing.expect(c.info.did_resume);
+    }
+}
+
 // ── a server that gets it wrong ─────────────────────────────────────────────
 
 /// A genuine server flight for a client with fixed entropy, as messages to

@@ -490,6 +490,7 @@ pub const QuicClient = struct {
         if (e.generation != generation) return;
         c.offer = .{ .entry = e, .generation = e.generation, .hash = e.hash, .psk = e.psk, .ticket_len = e.ticket_len, .age = tlsresume.replay.obfuscateAge(@intCast(c.now_ms - e.received_ms), e.ticket_age_add) };
         @memcpy(c.offer.?.ticket_buf[0..e.ticket_len], e.ticket());
+        if (c.opts.connection_info) |ci| shared.holdInInfo(ci, e);
 
         // 0-RTT needs the protocol the ticket was issued under on offer again
         // (RFC 9001 §4.6.3) and its transport parameters (RFC 9000 §7.4.1).
@@ -982,8 +983,7 @@ pub const QuicClient = struct {
         if (c.psk_accepted) {
             c.state = .finished;
             if (info) |ci| {
-                const offer = &c.offer.?;
-                try shared.copyKeptChainVerified(ci, o.session_cache.?, offer.entry, offer.generation, o, o.realtime_now.toSeconds());
+                try shared.takeKeptChainVerified(ci, o, o.realtime_now.toSeconds());
                 shared.fillInfo(ci, .tls_1_3, c.suite.?, c.group, c.alpn, c.retried, false);
                 ci.did_resume = true;
                 if (o.verify_connection) |vc| vc.verify(vc.context, ci) catch return error.TlsConnectionRejected;

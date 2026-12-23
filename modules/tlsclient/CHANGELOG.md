@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **FIXED: connections that resume one cached session at the same time no longer fail each other.** With `Options.connection_info` set (every user of `verify_connection` has it), a TLS 1.3 or TLS 1.2 resumption ended in `error.SessionReplaced` when another connection had stored its own session, or dropped the entry, between this one's ClientHello and the server's answer: what a pool that opens connections in parallel does. The kept certificates are now copied into `ConnectionInfo.storage` together with the ticket. A connection resumed from an entry that is another's since no longer replaces that session with one without certificates (which a verifying client could not offer again, so the next connection made a full handshake). Same octets on the wire. `error.SessionReplaced` stays in `InitError` and is not returned any more.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `QuicClient` measured by ctgrind (target `quic`): no branch on a
   secret but the key generation's known verdicts and whether the server's Finished is right.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `QuicClient` loses conditions another line already decides (found by its mutation run) and wipes its key shares whole; the README has a compiled example and `SPEC.md` a *QUIC* section with the refusals and the release table.

@@ -161,6 +161,8 @@ const BufSink = struct {
     w: Writer,
     got: [8192]u8 = undefined,
     n: usize = 0,
+    /// Another connection takes the entry of `host` once the hello is out.
+    taken_over: ?*Client.SessionCache = null,
 
     fn append(s: *BufSink, b: []const u8) void {
         @memcpy(s.got[s.n..][0..b.len], b);
@@ -169,6 +171,10 @@ const BufSink = struct {
 
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const s: *BufSink = @fieldParentPtr("w", w);
+        if (s.taken_over) |cache| {
+            cache.reserve(host).?.wipe();
+            s.taken_over = null;
+        }
         s.append(w.buffer[0..w.end]);
         w.end = 0;
         var n: usize = 0;
@@ -200,6 +206,7 @@ const Cfg = struct {
     /// `output` buffers until flushed (the default is a fixed writer, where
     /// buffered and sent are the same).
     buffered: bool = false,
+    taken_over: bool = false,
 };
 
 const Result = struct {
@@ -213,7 +220,7 @@ fn run(server: []const u8, cfg: Cfg) Result {
     var reader = Reader.fixed(&in_buf);
     reader.end = server.len;
     var fw = Writer.fixed(&out_buf);
-    bsink = .{ .w = .{ .buffer = &out_buf, .vtable = &.{ .drain = BufSink.drain } } };
+    bsink = .{ .w = .{ .buffer = &out_buf, .vtable = &.{ .drain = BufSink.drain } }, .taken_over = if (cfg.taken_over) cfg.cache else null };
     const output: *Writer = if (cfg.buffered) &bsink.w else &fw;
     info = .init(&info_storage);
     const e = entropy();
@@ -810,6 +817,27 @@ test "resume: an entry another connection replaced meanwhile is neither overwrit
         try testing.expect(e.usable);
         try testing.expectEqual(refuse, r.err != null);
     }
+}
+
+test "resume: another connection has the entry before the server answers -- the resumption goes on, with the chain in its view (review 2026-12-23)" {
+    var buf: [2048]u8 = undefined;
+    const ch = try clientHello(&buf, .{}, .{ .cache = null });
+    var storage: [2]Client.ClientSession = undefined;
+    var cache = newCache(&storage);
+    defer cache.deinit();
+    const e = prime(&cache, .{});
+    const gen = e.generation;
+    var th: Sha256 = undefined;
+    const server = buildServer(&srv_buf, ch, .{}, &th);
+    const r = run(server, .{ .cache = &cache, .buffered = true, .taken_over = true });
+    try testing.expectEqual(@as(?anyerror, null), r.err);
+    try expectClientFinished(r.out, ch.len, &th);
+    try testing.expect(info.did_resume);
+    try testing.expectEqual(@as(usize, 2), info.peerCertificates().len);
+    try testing.expectEqualStrings("leaf-der", info.peerCertificates()[0]);
+    try testing.expectEqualStrings("inter-der", info.peerCertificates()[1]);
+    // The entry is the other connection's, empty as it left it.
+    try testing.expect(e.generation != gen and !e.usable);
 }
 
 test "resume: a NewSessionTicket of exactly max_ticket_len is kept" {
