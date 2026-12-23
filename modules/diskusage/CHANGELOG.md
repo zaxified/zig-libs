@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `Options.threads` above 1024 starts 1024 workers instead of one `Group.async` call per unit; `scan.classify` saturates.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests for a cancelation at a directory open and for the descriptor count after a failed scan (test code only).
 - **2026-12-22** — **BEHAVIOURAL:** a cancelation that reaches the walk in a directory read or open now ends the scan with `error.Canceled` (already in `ScanError`); it was counted in `Report.errors` and lost, and the walk ran on. **Fix:** a scan that failed inside the tree (a sink, out of memory) left every entered directory open; with a sink set, the walk held a path copy per open directory, O(depth^2) bytes (both walks, now one path buffer / names only). No API change.
 - **2026-12-13** — **ADDITIVE:** `Options.on_file` (`FileSink`, `FileKind`): `du -a`, a call per counted non-directory entry with its own `Totals`, path, depth and kind (regular, symlink, other), sequential and parallel, before its directory is reported; uncounted entries (hard-link duplicates, other filesystems, pruned directories) are not reported; a scan root that is a file goes to `on_directory` only. The example gained `-a`; its output matches `du -aB1` (sorted) in four modes on a tree with hard links, a sparse file, a FIFO, symlinks and an unreadable directory. `Options` gains a field with a default: existing struct literals compile unchanged.

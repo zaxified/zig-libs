@@ -563,17 +563,14 @@ Fixed: a scan that failed with directories entered closed none of them
 (`SelectiveWalker.deinit` closes nothing); the sinks' paths cost O(depth^2) memory in both
 walks; `error.Canceled` from a directory read or open was counted as an unreadable directory.
 
-## Backlog / deferred
+## Limits (2026-12-23)
 
-No-panic sweep 2026-12-22 (LOW, not fixed):
-
-- `Options.threads` is not clamped: `walk` calls `Group.async` that many times, so `maxInt(u32)`
-  takes minutes before it returns.
-- The sequential walk holds one descriptor per level: below the process's descriptor limit a
-  directory is counted in `errors` and its content left out of the total (GNU `du` reopens).
-- `scan.classify` adds with plain `+=`: a hand-built `Report` with a counter at `maxInt` overflows.
-- The parallel walk rebuilds a directory's path from its ancestors, O(depth) per directory when a
-  callback is set: quadratic time over one very deep chain (as the output itself is).
+`Options.threads` above 1024 starts 1024 workers: each is one `Group.async` call whether or not
+the `Io` has a thread for it. The sequential walk holds one descriptor per level and reports a
+directory it cannot open in `errors`; reopening the parents as GNU `du` does is not built (said
+at `Options.threads`). The parallel walk rebuilds a directory's path from its ancestors, O(depth)
+per directory when a callback is set. That is not a defect to remove: the callback is handed the
+whole path, so what it receives over a chain of depth `d` is itself of the order of `d` squared.
 
 ## Provenance
 
