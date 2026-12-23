@@ -166,6 +166,132 @@ pub fn StringHashMap(comptime V: type) type {
     return std.HashMapUnmanaged([]const u8, V, StringContext, std.hash_map.default_max_load_percentage);
 }
 
+/// An unmanaged string map that carries its own key, with the method names of
+/// `std.StringHashMapUnmanaged`, so that replacing one changes its declaration
+/// only. The key is drawn from addresses (`Key.fromAddress`) at the first
+/// insertion, or given with `initKey`; it moves with the map.
+pub fn StringMap(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        pub const Map = StringHashMap(V);
+
+        map: Map = .empty,
+        key: Key = .{ .bytes = @splat(0) },
+        /// Whether `key` is drawn; until then the map is empty.
+        keyed: bool = false,
+
+        pub const empty: Self = .{};
+
+        /// An empty map under `key`.
+        pub fn initKey(key: Key) Self {
+            return .{ .key = key, .keyed = true };
+        }
+
+        fn ctx(self: Self) StringContext {
+            return .{ .key = self.key };
+        }
+
+        /// `ctx` for an insertion: draws the key first.
+        fn draw(self: *Self) StringContext {
+            if (!self.keyed) {
+                self.key = .fromAddress(@intFromPtr(self));
+                self.keyed = true;
+            }
+            return self.ctx();
+        }
+
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            self.map.deinit(gpa);
+        }
+
+        pub fn count(self: Self) Map.Size {
+            return self.map.count();
+        }
+
+        pub fn capacity(self: Self) Map.Size {
+            return self.map.capacity();
+        }
+
+        pub fn get(self: Self, k: []const u8) ?V {
+            return self.map.getContext(k, self.ctx());
+        }
+
+        pub fn getPtr(self: Self, k: []const u8) ?*V {
+            return self.map.getPtrContext(k, self.ctx());
+        }
+
+        pub fn getEntry(self: Self, k: []const u8) ?Map.Entry {
+            return self.map.getEntryContext(k, self.ctx());
+        }
+
+        pub fn contains(self: Self, k: []const u8) bool {
+            return self.map.containsContext(k, self.ctx());
+        }
+
+        pub fn put(self: *Self, gpa: std.mem.Allocator, k: []const u8, v: V) std.mem.Allocator.Error!void {
+            const c = self.draw();
+            return self.map.putContext(gpa, k, v, c);
+        }
+
+        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, k: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
+            const c = self.draw();
+            return self.map.getOrPutContext(gpa, k, c);
+        }
+
+        pub fn getOrPutValue(self: *Self, gpa: std.mem.Allocator, k: []const u8, v: V) std.mem.Allocator.Error!Map.Entry {
+            // std's `getOrPutValueContext` does not compile for a context that
+            // holds data.
+            const gop = try self.getOrPut(gpa, k);
+            if (!gop.found_existing) gop.value_ptr.* = v;
+            return .{ .key_ptr = gop.key_ptr, .value_ptr = gop.value_ptr };
+        }
+
+        pub fn getOrPutAssumeCapacity(self: *Self, k: []const u8) Map.GetOrPutResult {
+            const c = self.draw();
+            return self.map.getOrPutAssumeCapacityContext(k, c);
+        }
+
+        pub fn putAssumeCapacity(self: *Self, k: []const u8, v: V) void {
+            const c = self.draw();
+            self.map.putAssumeCapacityContext(k, v, c);
+        }
+
+        pub fn ensureTotalCapacity(self: *Self, gpa: std.mem.Allocator, n: Map.Size) std.mem.Allocator.Error!void {
+            const c = self.draw();
+            return self.map.ensureTotalCapacityContext(gpa, n, c);
+        }
+
+        pub fn ensureUnusedCapacity(self: *Self, gpa: std.mem.Allocator, n: Map.Size) std.mem.Allocator.Error!void {
+            const c = self.draw();
+            return self.map.ensureUnusedCapacityContext(gpa, n, c);
+        }
+
+        pub fn remove(self: *Self, k: []const u8) bool {
+            return self.map.removeContext(k, self.ctx());
+        }
+
+        pub fn fetchRemove(self: *Self, k: []const u8) ?Map.KV {
+            return self.map.fetchRemoveContext(k, self.ctx());
+        }
+
+        pub fn clearRetainingCapacity(self: *Self) void {
+            self.map.clearRetainingCapacity();
+        }
+
+        pub fn iterator(self: *const Self) Map.Iterator {
+            return self.map.iterator();
+        }
+
+        pub fn keyIterator(self: Self) Map.KeyIterator {
+            return self.map.keyIterator();
+        }
+
+        pub fn valueIterator(self: Self) Map.ValueIterator {
+            return self.map.valueIterator();
+        }
+    };
+}
+
 /// Unmanaged map over integer-like keys.
 pub fn AutoHashMap(comptime K: type, comptime V: type) type {
     return std.HashMapUnmanaged(K, V, AutoContext(K), std.hash_map.default_max_load_percentage);
@@ -307,4 +433,33 @@ test "Key.random and Key.fromAddress draw from their source" {
     const d: Key = .fromAddress(2);
     try testing.expectEqualSlices(u8, c.bytes[0..8], d.bytes[0..8]);
     try testing.expect(std.mem.readInt(u64, d.bytes[8..16], .little) == 2);
+}
+
+test "StringMap draws a key at the first insertion and keeps it when moved" {
+    const gpa = testing.allocator;
+    var m: StringMap(u32) = .empty;
+    try testing.expectEqual(@as(?u32, null), m.get("a"));
+    try testing.expect(!m.contains("a") and m.count() == 0);
+    try m.put(gpa, "a", 1);
+    try testing.expect(m.keyed);
+    var moved = m;
+    defer moved.deinit(gpa);
+    const gop = try moved.getOrPut(gpa, "a");
+    try testing.expect(gop.found_existing and gop.value_ptr.* == 1);
+    try testing.expectEqualSlices(u8, &m.key.bytes, &moved.key.bytes);
+    try moved.ensureTotalCapacity(gpa, 64);
+    moved.putAssumeCapacity("b", 2);
+    try testing.expect(moved.getOrPutAssumeCapacity("b").found_existing);
+    moved.getPtr("b").?.* = 3;
+    try testing.expectEqual(@as(?u32, 3), moved.get("b"));
+    try testing.expect(moved.remove("a") and !moved.remove("a"));
+    try testing.expectEqual(@as(u32, 3), moved.fetchRemove("b").?.value);
+    try testing.expectEqual(@as(u32, 0), moved.count());
+    try testing.expectEqual(@as(u32, 4), (try moved.getOrPutValue(gpa, "c", 4)).value_ptr.*);
+    try testing.expectEqual(@as(u32, 4), (try moved.getOrPutValue(gpa, "c", 5)).value_ptr.*);
+
+    var given: StringMap(void) = .initKey(.{ .bytes = @splat(7) });
+    defer given.deinit(gpa);
+    try given.put(gpa, "a", {});
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(7)), &given.key.bytes);
 }
