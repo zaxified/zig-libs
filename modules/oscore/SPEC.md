@@ -428,8 +428,6 @@ buffer. Each has a `sweep:` test that fails without the fix. Delta mutation of t
 ## Backlog / deferred
 
 - *BOUNCED (waits-external):* **Group OSCORE** (draft-ietf-core-oscore-groupcomm): multicast use; needs signature countersignatures. Large; fits §2. Moving draft, not an RFC yet as far as checked *(inferred)*; defer.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `protect` does not check `kid_context.len`** — a context over 255 bytes spends a sequence number and then fails in `OscoreOption.encode`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `OscoreOption.decode` accepts trailing bytes when the `k` flag is clear** — they are ignored rather than refused.
 
 ## Roadmap
 

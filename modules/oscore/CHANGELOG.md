@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `protect` refuses a `kid_context` over 255 bytes with `error.IdTooLong`, before it spends a sequence number; before, it returned an option that `encode` then refused. Doc: `OscoreOption.decode` ignores trailing bytes.
+
 - **2026-12-22** — **BREAKING:** `OscoreOption.encodePartialIv` returns `error{PartialIvTooLarge}![]const u8`
   (a value above `max_partial_iv` indexed past its 5-byte buffer), and `DeriveKeyError` gains `OutputTooLong`
   (`deriveKey` with more than `max_derived_len` = 8160 bytes of output hit a std assert).

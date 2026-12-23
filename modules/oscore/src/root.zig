@@ -830,6 +830,10 @@ pub const OscoreOption = struct {
     /// `.{}` (every field absent) — Appendix C.7's response, which omits
     /// the OSCORE option value entirely (nonce/kid both implied by the
     /// request). Returned `kid`/`kid_context` slices BORROW `bytes`.
+    ///
+    /// With the `k` flag clear nothing should follow the last field; bytes
+    /// that do are ignored, not refused. The option is not covered by the
+    /// AAD, so nothing may be concluded from the option value as a whole.
     pub fn decode(bytes: []const u8) DecodeError!OscoreOption {
         if (bytes.len == 0) return .{};
         const flag = bytes[0];
@@ -1187,7 +1191,8 @@ pub const Protected = struct {
 ///
 /// `kid_context`: this message's own `kid context`, if the deployment
 /// wants it carried (§5.1) — a policy decision, not derived from any
-/// other parameter here.
+/// other parameter here. At most 255 bytes, what the option can carry;
+/// a longer one is `error.IdTooLong` and consumes no sequence number.
 ///
 /// Construction (RFC 8613 §8.1/§8.3, "Protecting the Request"/
 /// "Protecting the Response"):
@@ -1232,6 +1237,8 @@ fn protectBody(
     kid_context: ?[]const u8,
 ) ProtectError!Protected {
     if (plaintext.len > max_plaintext_len) return error.MessageTooLong;
+    // The option has one octet for the context's length (§6.1).
+    if (kid_context) |kc| if (kc.len > 255) return error.IdTooLong;
 
     const piv = ctx.sender.sequence_number;
     if (piv > max_partial_iv) return error.SequenceNumberExhausted;
@@ -2101,4 +2108,18 @@ test "sweep: encodePartialIv refuses a Partial IV wider than 5 bytes" {
     try std.testing.expectError(error.PartialIvTooLarge, OscoreOption.encodePartialIv(max_partial_iv + 1, &buf));
     try std.testing.expectError(error.PartialIvTooLarge, OscoreOption.encodePartialIv(std.math.maxInt(u64), &buf));
     try std.testing.expectEqualSlices(u8, &@as([5]u8, @splat(0xff)), try OscoreOption.encodePartialIv(max_partial_iv, &buf));
+}
+
+test "protect refuses a kid context over 255 bytes before spending a sequence number" {
+    const gpa = std.testing.allocator;
+    var ctx = try deriveContext(gpa, &@as([16]u8, @splat(1)), "salt", null, "a", "b", .aes_ccm_16_64_128);
+    const before = ctx.sender.sequence_number;
+    const long: [256]u8 = @splat(7);
+    const aad: AadParams = .{ .request_kid = "a", .request_piv = &.{0} };
+    try std.testing.expectError(error.IdTooLong, protect(gpa, &ctx, "x", aad, true, &long));
+    try std.testing.expectEqual(before, ctx.sender.sequence_number);
+    const ok = try protect(gpa, &ctx, "x", aad, true, long[0..255]);
+    defer gpa.free(ok.ciphertext);
+    const wire = try ok.option.encode(gpa);
+    gpa.free(wire);
 }
