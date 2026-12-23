@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-04 · mutation 2026-12-15 (364/387, 23 eq) · src 09bbec28cac3a588
 
-**Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted; two LOW notes in the backlog)
+**Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted; one LOW note in the backlog)
 
 **Performance:** not measured
 
@@ -352,9 +352,6 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
   processing instructions and text nodes are not counted, so one source byte can cost up to ~6 bytes of tree and the
   peak for a default-limit document is ~350 MiB (documented at `Options`). A caller that parses untrusted input should
   also bound the input length and lower `max_elements`.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `writer.writeElement` and `writeStartTag` write the names, prefixes and
-  namespace prefixes of a hand-built `Node` tree as given (markup injection through a hostile name, not a panic or a
-  bound problem); a tree produced by `parse` is always well-formed.
 
 ## Roadmap
 
@@ -367,4 +364,4 @@ iterator, `isNameStartChar`/`isNameChar`/`isXmlChar`, the streaming `Writer` and
 invariants the caller code establishes a few lines above (not data); `decodeReference` and the character-reference value
 use `std.math.mul`/`add`; entity expansion is charged per byte (`chargeEntity`), nested to depth 8 with a 16-entry chain;
 UTF-16 and Latin-1 transcoding, DOCTYPE skipping and the tree walks are linear and iterative. No MED finding; two LOW
-notes are in the backlog. No source change, so no mutation run: the source hash is unchanged.
+notes: the writer's is fixed since 2026-12-23 (it checks the names of a hand-built tree), the other is in the backlog. No source change, so no mutation run: the source hash is unchanged.

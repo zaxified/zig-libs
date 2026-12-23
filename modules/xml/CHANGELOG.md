@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL, not breaking:** `writeElement` and `writeDocument` refuse a hand-built tree whose element, attribute or namespace prefix name is not an NCName (`InvalidName`). They wrote it as it was, so a name such as `e><script` became markup. A tree from `parse` is written as before.
 - **2026-12-23** — **ADDITIVE:** `xml.Reader` (`xml.reader`), a pull reader over a `std.Io.Reader`: one event at a time, no tree, memory bounded by its options, so a document larger than memory can be read. Same verdicts as `parse` with `utf8_only`, except that duplicate IDs are not reported and elements are not counted. Its events come before the document is known to be well-formed.
 - **2026-12-23** — **BEHAVIOURAL, not breaking:** the part of a name after the colon must start like a name (Namespaces in XML 1.0 [4] NCName): `<a:1b xmlns:a="u"/>`, an attribute `a:-c` and a declaration `xmlns:1a` are `InvalidName` now. They were accepted, while libxml2 and expat refuse all three.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** parts of the tree parser became functions of their own, so that a second reader of the same grammar can use them: the attributes of a start tag, the namespace declaration rules, the duplicate attribute check, the end tag, the PI target. One `CharRef` replaces two copies of the character reference loop, one `DoctypeSkip` the two nested loops that skipped a DOCTYPE. Same verdicts, same errors, same trees.

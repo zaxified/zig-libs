@@ -169,6 +169,11 @@ fn checkQName(s: []const u8) Error!void {
     } else try checkNcName(s);
 }
 
+fn checkParts(prefix: []const u8, local: []const u8) Error!void {
+    if (prefix.len != 0) try checkNcName(prefix);
+    try checkNcName(local);
+}
+
 /// Every code point of `s` is an XML `Char`.
 fn checkChars(s: []const u8) Error!void {
     var view = std.unicode.Utf8View.init(s) catch return error.InvalidCharacter;
@@ -260,10 +265,14 @@ fn writeMisc(w: *Io.Writer, c: root.Child) Error!void {
     }
 }
 
+/// Checks every name it writes: a tree built by hand may hold any bytes. The
+/// end tag repeats a name checked here.
 fn writeStartTag(w: *Io.Writer, el: *const root.Element) Error!void {
+    try checkParts(el.prefix, el.local);
     try w.writeByte('<');
     try writeQName(w, el.prefix, el.local);
     for (el.ns_decls) |d| {
+        if (d.prefix.len != 0) try checkNcName(d.prefix);
         try w.writeAll(if (d.prefix.len == 0) " xmlns" else " xmlns:");
         try w.writeAll(d.prefix);
         try w.writeAll("=\"");
@@ -271,6 +280,7 @@ fn writeStartTag(w: *Io.Writer, el: *const root.Element) Error!void {
         try w.writeByte('"');
     }
     for (el.attributes) |at| {
+        try checkParts(at.prefix, at.local);
         try w.writeByte(' ');
         try writeQName(w, at.prefix, at.local);
         try w.writeAll("=\"");
@@ -289,7 +299,8 @@ fn writeQName(w: *Io.Writer, prefix: []const u8, local: []const u8) Error!void {
 
 /// Serialize `el` and its subtree. Iterative (an explicit stack from `gpa`),
 /// so a tree as deep as `Options.max_depth` allows does not recurse on the
-/// machine stack.
+/// machine stack. A name in a hand-built tree that is not an NCName is
+/// `InvalidName`; duplicate attributes and undeclared prefixes are not looked for.
 pub fn writeElement(gpa: std.mem.Allocator, w: *Io.Writer, el: *const root.Element) Error!void {
     const Frame = struct { el: *const root.Element, next: usize };
     var stack: std.ArrayList(Frame) = .empty;

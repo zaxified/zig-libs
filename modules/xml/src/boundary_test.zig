@@ -286,3 +286,46 @@ test "writeElement / writeDocument: an empty root is <a/>; prolog and epilog com
         try testing.expectEqualStrings("<?xml version=\"1.0\" encoding=\"UTF-8\"?><!--p--><?t d?><a/><!--e--><?u?>", aw.written());
     }
 }
+
+test "writer: a hand-built tree cannot put markup into a name" {
+    const a = testing.allocator;
+    const good: xml.Element = .{
+        .prefix = "p",
+        .local = "e",
+        .uri = "u",
+        .ns_decls = &.{ .{ .prefix = "", .uri = "d" }, .{ .prefix = "p", .uri = "u" } },
+        .attributes = &.{.{ .prefix = "p", .local = "x", .uri = "u", .value = "1", .span = .{ .start = 0, .end = 0 } }},
+        .children = &.{},
+        .parent = null,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    try xml.writeElement(a, &aw.writer, &good);
+    try testing.expectEqualStrings("<p:e xmlns=\"d\" xmlns:p=\"u\" p:x=\"1\"/>", aw.written());
+
+    for ([_][]const u8{ "e><script", "a:b", "x y", "1", "\xff" }) |bad| {
+        for (0..5) |place| {
+            var el = good;
+            var decls = [1]xml.NsDecl{good.ns_decls[1]};
+            var attrs = [1]xml.Attribute{good.attributes[0]};
+            switch (place) {
+                0 => el.prefix = bad,
+                1 => el.local = bad,
+                2 => decls[0].prefix = bad,
+                3 => attrs[0].prefix = bad,
+                else => attrs[0].local = bad,
+            }
+            el.ns_decls = &decls;
+            el.attributes = &attrs;
+            // As the root and as a child.
+            try testing.expectError(error.InvalidName, xml.writeElement(a, &aw.writer, &el));
+            var outer = good;
+            outer.children = &.{.{ .content = .{ .element = &el }, .span = good.span }};
+            try testing.expectError(error.InvalidName, xml.writeElement(a, &aw.writer, &outer));
+        }
+    }
+    var nameless = good;
+    nameless.local = "";
+    try testing.expectError(error.InvalidName, xml.writeElement(a, &aw.writer, &nameless));
+}
