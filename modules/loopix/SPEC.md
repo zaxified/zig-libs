@@ -338,8 +338,7 @@ killed, 0 open (two of them, in `nextHop` and `atLastMix`, only by the whole sui
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): the `LoopixConfig` topology accessors (`mixNode`, `providerOf`, `clientIndex`, ...) and `pickRoute` / `pickMixLoopRoute` / `pickDestClient` expect a config that passes `validate()` and ids it produced** — an unvalidated config (width 0, over 6 layers) or a non-client `dest` with providers divides by zero or indexes past the route.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `measureEndToEnd` / `measureReceiver` allocate `transits.len * clients` rows and are quadratic in the busiest group.**
+Nothing is open.
 
 ## Roadmap
 
