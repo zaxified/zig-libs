@@ -969,10 +969,13 @@ test "settings() is what both ends may rely on" {
     try testing.expectEqual(@as(u64, 4096), s.max_blocked_streams);
 }
 
-/// Sums the octets asked for.
+/// Sums the octets asked for, and looks into what is given back.
 const Meter = struct {
     child: std.mem.Allocator,
     total: usize = 0,
+    /// Set when a block is freed that still holds these octets.
+    secret: []const u8 = "",
+    seen: bool = false,
 
     fn allocator(m: *Meter) std.mem.Allocator {
         return .{ .ptr = m, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -994,6 +997,7 @@ const Meter = struct {
     }
     fn free(ctx: *anyopaque, buf: []u8, al: std.mem.Alignment, ra: usize) void {
         const m: *Meter = @ptrCast(@alignCast(ctx));
+        if (m.secret.len != 0 and std.mem.find(u8, buf, m.secret) != null) m.seen = true;
         m.child.rawFree(buf, al, ra);
     }
 };
@@ -1021,12 +1025,23 @@ test "an encoder stream octet costs a bounded number of allocated octets, whatev
         try testing.expect(meter.total - before <= duplicates.len);
 
         // Inserts that take its name, each with a value of one octet: the
-        // value and its 16-octet head, not the name. The first 400 also grow
-        // the table's list, which the capacity bounds.
-        for (0..400) |_| try d.feedEncoderStream(&.{ 0x80, 0x01, 'w' });
+        // value and its 16-octet head, not the name, and no buffer again for
+        // an instruction cut in two. The first 400 also grow the table's
+        // list, which the capacity bounds.
+        for (0..400) |_| {
+            try d.feedEncoderStream(&.{ 0x80, 0x01 });
+            try d.feedEncoderStream("w");
+        }
         before = meter.total;
-        for (0..400) |_| try d.feedEncoderStream(&.{ 0x80, 0x01, 'w' });
-        try testing.expect(meter.total - before <= 400 * 24);
+        for (0..400) |_| {
+            try d.feedEncoderStream(&.{ 0x80, 0x01 });
+            try d.feedEncoderStream("w");
+        }
+        try testing.expect(meter.total - before <= 400 * 17);
+        // An empty value takes no block at all.
+        before = meter.total;
+        try d.feedEncoderStream(&.{ 0x80, 0x00 });
+        try testing.expectEqual(before, meter.total);
     }
     try testing.expectEqualStrings("n", d.table.get(d.insertCount() - 1).?.name());
 }
@@ -1098,7 +1113,64 @@ test "a short instruction under a big capacity allocates for itself only" {
     defer ins.deinit(gpa);
     try wire.appendInt(gpa, &ins, 0x20, 5, 1 << 20);
     try d.feedEncoderStream(ins.items);
+    // Huffman coded, so that the working buffer is used.
+    ins.clearRetainingCapacity();
+    try wire.appendString(gpa, &ins, 0x40, 5, "aaaaaaaa", .auto);
+    try wire.appendString(gpa, &ins, 0x00, 7, "aaaaaaaa", .auto);
     const before = meter.total;
-    try d.feedEncoderStream(&.{ 0x41, 'n', 0x01, 'v' });
+    try d.feedEncoderStream(ins.items);
     try testing.expect(meter.total - before < 1024);
+}
+
+test "a name and a value are wiped when the last entry goes" {
+    var meter: Meter = .{ .child = gpa, .secret = "secretsecret" };
+    {
+        var d: Decoder = .init(meter.allocator(), .{ .max_table_capacity = 220 });
+        defer d.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(gpa);
+        try wire.appendInt(gpa, &ins, 0x20, 5, 220);
+        try wire.appendString(gpa, &ins, 0x40, 5, "secretsecret-name", .never);
+        try wire.appendString(gpa, &ins, 0x00, 7, "secretsecret-value", .never);
+        try ins.append(gpa, 0x00);
+        try d.feedEncoderStream(ins.items);
+    }
+    try testing.expect(!meter.seen);
+}
+
+test "a duplicate that cannot be written takes no reference" {
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{});
+        const a = failing.allocator();
+        var e: Encoder = .init(a, .{});
+        defer e.deinit();
+        var ins: std.ArrayList(u8) = .empty;
+        defer ins.deinit(a);
+        try e.setPeerSettings(.{ .max_table_capacity = 4096 }, &ins);
+        try testing.expect(try e.insert(.{ .name = "name", .value = "value" }, &ins));
+        ins.clearAndFree(a);
+        failing.fail_index = failing.alloc_index + k;
+        failing.resize_fail_index = failing.resize_index;
+        const done = if (e.duplicate(0, &ins)) |_| true else |_| false;
+        if (done) break;
+        try testing.expectEqual(@as(usize, 0), ins.items.len);
+    }
+    try testing.expect(k > 0);
+}
+
+test "the index forgets every entry an insert evicts" {
+    var e: Encoder = .init(gpa, .{});
+    defer e.deinit();
+    var ins: std.ArrayList(u8) = .empty;
+    defer ins.deinit(gpa);
+    try e.setPeerSettings(.{ .max_table_capacity = 400 }, &ins);
+    var name: [100]u8 = @splat('n');
+    for (0..50) |i| {
+        name[0] = @intCast('0' + i);
+        try testing.expect(try e.insert(.{ .name = &name, .value = "v" }, &ins));
+        try e.feedDecoderStream(&.{0x01});
+    }
+    try testing.expect(e.name_index.count() <= e.table.entries.len);
+    try testing.expect(e.pair_index.count() <= e.table.entries.len);
 }
