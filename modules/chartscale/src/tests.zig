@@ -191,6 +191,22 @@ test "linear.ticks(X) spans linear.nice(X).domain()" {
     }
 }
 
+test "nice: where the step never stays, the ends of the first widening" {
+    // Each widening of -1..1 asks for a longer step: 2, 5, 10, 20, ... Ten turns
+    // of that must not come out as an axis a thousand times too wide.
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        .{ "-1", "1", "-2", "2", "-2 0 2" },
+        .{ "1", "-1", "2", "-2", "2 0 -2" },
+        .{ "-10", "10", "-20", "20", "-20 0 20" },
+        .{ "-0.3", "0.4", "-0.5", "0.5", "-0.5 0 0.5" },
+    }) |c| {
+        const n = try cs.nice(dec(c[0]), dec(c[1]), 1, .{});
+        try testing.expectEqual(dec(c[2]).raw, n.lo.raw);
+        try testing.expectEqual(dec(c[3]).raw, n.hi.raw);
+        try expectTicks(c[4], n.step);
+    }
+}
+
 test "nice: a round end outside a Decimal is an error" {
     const top: Decimal = .{ .raw = std.math.maxInt(i128) };
     try testing.expectError(error.Overflow, cs.nice(.zero, top, 5, .{}));

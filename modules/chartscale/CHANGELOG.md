@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `nice` with `want` 1 around zero widened the ends ten times over (-1..1 came out thousands
+  wide, the ends not ticks); where no step stays it now gives the ends of the first widening (-2, 0, 2).
 - **2026-12-23** — Fix: a `Step` or a `Dates` filled in by hand no longer panics (`at` cuts to the ends of a
   `Decimal`, a `power` outside -12..26 is read as the nearer end); what `ticks`, `nice` and `dates` make is unchanged.
 - **2026-12-23** — NO CONSUMER-VISIBLE CHANGE: what weeks do with `every`, what `stack` leaves behind on `Overflow` and

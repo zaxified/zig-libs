@@ -159,23 +159,48 @@ pub const Nice = struct { lo: Decimal, hi: Decimal, step: Step };
 /// that the first and last tick are the ends (d3 `linear.nice`). Equal ends and
 /// `want` 0 leave the ends as they are. `error.Overflow` when a round end does
 /// not fit a `Decimal`.
+///
+/// Where D3 finds no step that stays after widening (mostly `want` 1 around
+/// zero, each widening asking for a longer step), it leaves the ends as they
+/// were; here they are the ends of the first widening, on its step.
 pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!Nice {
     var a = @min(lo.raw, hi.raw);
     var b = @max(lo.raw, hi.raw);
     const reversed = hi.raw < lo.raw;
     if (a != b and want != 0) {
+        var first: ?struct { a: i128, b: i128, inc: Inc } = null;
         var before: ?i256 = null;
         // Wider ends may ask for a longer step; it settles in two or three turns.
         for (0..10) |_| {
-            const s = spec(a, b, @min(want, max_want), opts.whole).inc.raw();
+            const inc = spec(a, b, @min(want, max_want), opts.whole).inc;
+            const s = inc.raw();
             if (before == s) break;
             const down = @divFloor(@as(i256, a), s) * s;
             const up = -@divFloor(-@as(i256, b), s) * s;
-            if (down < std.math.minInt(i128) or up > std.math.maxInt(i128)) return error.Overflow;
+            if (down < std.math.minInt(i128) or up > std.math.maxInt(i128)) {
+                if (first == null) return error.Overflow;
+                break;
+            }
             a = @intCast(down);
             b = @intCast(up);
             before = s;
+            if (first == null) first = .{ .a = a, .b = b, .inc = inc };
         }
+        const stood = before == spec(a, b, @min(want, max_want), opts.whole).inc.raw();
+        if (!stood) if (first) |f| {
+            const s = f.inc.raw();
+            return .{
+                .lo = .{ .raw = if (reversed) f.b else f.a },
+                .hi = .{ .raw = if (reversed) f.a else f.b },
+                .step = .{
+                    .first = @intCast(@divExact(@as(i256, f.a), s)),
+                    .count = @intCast(@divExact(@as(i256, f.b) - f.a, s) + 1),
+                    .factor = f.inc.factor,
+                    .power = @intCast(f.inc.exp - places_of_raw),
+                    .reversed = reversed,
+                },
+            };
+        };
     }
     const from: Decimal = .{ .raw = if (reversed) b else a };
     const to: Decimal = .{ .raw = if (reversed) a else b };
