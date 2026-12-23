@@ -61,18 +61,20 @@ pub const Step = struct {
     pub fn at(s: Step, i: u32) Decimal {
         if (s.count == 0) return .zero;
         const j = @min(i, s.count - 1);
-        const n = @as(i256, s.first) + (if (s.reversed) s.count - 1 - j else j);
+        const k: u32 = if (s.reversed) s.count - 1 - j else j;
         const exp = std.math.clamp(@as(i16, s.power) + places_of_raw, 0, 38);
-        const inc: Inc = .{ .factor = s.factor, .exp = @intCast(exp) };
         // The step itself may not fit a `Decimal`, but then zero is the only
         // tick. A tick of `ticks` is inside its ends, so only a `Step` made by
-        // hand is cut here.
-        const unit = inc.raw();
-        if (unit == 0 or n == 0) return .zero;
-        const most: i256 = std.math.maxInt(i128);
-        const least: i256 = std.math.minInt(i128);
-        if (@abs(n) > @divTrunc(-least, unit)) return .{ .raw = if (n < 0) std.math.minInt(i128) else std.math.maxInt(i128) };
-        return .{ .raw = @intCast(std.math.clamp(n * unit, least, most)) };
+        // hand is cut here (saturating: the sum can only pass the upper end,
+        // and a product that does not fit is past the end of its sign).
+        const n = s.first +| k;
+        if (n == 0 or s.factor == 0) return .zero;
+        const unit = @mulWithOverflow(@as(i128, s.factor), pow10(@intCast(exp)));
+        if (unit[1] == 0) {
+            const v = @mulWithOverflow(n, unit[0]);
+            if (v[1] == 0) return .{ .raw = v[0] };
+        }
+        return .{ .raw = if (n < 0) std.math.minInt(i128) else std.math.maxInt(i128) };
     }
 
     /// Decimal places needed to write every tick.
@@ -83,10 +85,18 @@ pub const Step = struct {
 
 /// `10^e` for the exponents a raw `Decimal` can hold (0..38).
 fn pow10(e: u8) i128 {
-    var r: i128 = 1;
-    for (0..e) |_| r *= 10;
-    return r;
+    return pows[e];
 }
+
+const pows: [39]i128 = blk: {
+    var t: [39]i128 = undefined;
+    var r: i128 = 1;
+    for (&t, 0..) |*v, i| {
+        v.* = r;
+        if (i != 38) r *= 10;
+    }
+    break :blk t;
+};
 
 const Inc = struct {
     factor: u8,
@@ -101,12 +111,27 @@ const Inc = struct {
 
 const Spec = struct { inc: Inc, first: i128, count: u32 };
 
+/// Ends below this are counted in machine words (fast), others in wide ones.
+/// 2^59 raw units is 576,460 as a value.
+const small: u128 = 1 << 59;
+
+fn isSmall(lo: i128, hi: i128) bool {
+    return @abs(lo) < small and @abs(hi) < small;
+}
+
 /// `lo < hi`, `1 <= want <= max_want`.
 fn spec(lo: i128, hi: i128, want: u32, whole: bool) Spec {
-    const range: u512 = @intCast(@as(i256, hi) - lo);
+    // Small ends give a range below 2^60 and a step below 2^61, so the squares
+    // below fit 128 bits and the quotients 64.
+    return if (isSmall(lo, hi)) specIn(i64, u128, lo, hi, want, whole) else specIn(i256, u512, lo, hi, want, whole);
+}
+
+/// `S` holds the ends and the step, `W` the squares of the range.
+fn specIn(comptime S: type, comptime W: type, lo: i128, hi: i128, want: u32, whole: bool) Spec {
+    const range: W = @intCast(@as(i256, hi) - lo);
     // The largest power of ten not over range / want; never below the last place.
     var exp: u8 = 0;
-    var unit: u512 = want;
+    var unit: W = want;
     while (unit * 10 <= range) : (unit *= 10) exp += 1;
     // D3's thresholds are the geometric middles √50, √10, √2 of 1, 2, 5, 10.
     const e2 = range * range;
@@ -121,9 +146,9 @@ fn spec(lo: i128, hi: i128, want: u32, whole: bool) Spec {
         .{ .factor = 1, .exp = exp };
     if (whole and inc.exp < places_of_raw) inc = .{ .factor = 1, .exp = places_of_raw };
 
-    const s: i256 = inc.raw();
-    const first = -@divFloor(-@as(i256, lo), s);
-    const last = @divFloor(@as(i256, hi), s);
+    const s: S = @intCast(inc.raw());
+    const first = -@divFloor(-@as(S, @intCast(lo)), s);
+    const last = @divFloor(@as(S, @intCast(hi)), s);
     // No tick between the ends although one was wanted: look closer.
     if (last < first and want == 1) return spec(lo, hi, 2, whole);
     return .{ .inc = inc, .first = @intCast(first), .count = @intCast(@max(0, last - first + 1)) };
@@ -155,6 +180,17 @@ pub fn ticks(lo: Decimal, hi: Decimal, want: u32, opts: Options) Step {
 
 pub const Nice = struct { lo: Decimal, hi: Decimal, step: Step };
 
+/// `a` down and `b` up to multiples of the step `s`.
+fn outwards(a: i128, b: i128, s: i256) struct { i256, i256 } {
+    if (isSmall(a, b) and s < small) {
+        const x: i64 = @intCast(a);
+        const y: i64 = @intCast(b);
+        const d: i64 = @intCast(s);
+        return .{ @divFloor(x, d) * @as(i256, d), -@divFloor(-y, d) * @as(i256, d) };
+    }
+    return .{ @divFloor(@as(i256, a), s) * s, -@divFloor(-@as(i256, b), s) * s };
+}
+
 /// The ends moved outwards to round values, with the ticks between them, so
 /// that the first and last tick are the ends (d3 `linear.nice`). Equal ends and
 /// `want` 0 leave the ends as they are. `error.Overflow` when a round end does
@@ -175,8 +211,7 @@ pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!
             const inc = spec(a, b, @min(want, max_want), opts.whole).inc;
             const s = inc.raw();
             if (before == s) break;
-            const down = @divFloor(@as(i256, a), s) * s;
-            const up = -@divFloor(-@as(i256, b), s) * s;
+            const down, const up = outwards(a, b, s);
             if (down < std.math.minInt(i128) or up > std.math.maxInt(i128)) {
                 if (first == null) return error.Overflow;
                 break;
@@ -209,6 +244,12 @@ pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!
 
 // ── positions ───────────────────────────────────────────────────────────────
 
+/// `a - b` as a float; in 128 bits where it fits, which it nearly always does.
+fn difference(a: i128, b: i128) f64 {
+    const d = @subWithOverflow(a, b);
+    return if (d[1] == 0) @floatFromInt(d[0]) else @floatFromInt(@as(i256, a) - b);
+}
+
 /// Values `lo`..`hi` on the length `from`..`to`; either pair may run downwards.
 pub const Linear = struct {
     lo: Decimal,
@@ -218,11 +259,8 @@ pub const Linear = struct {
 
     /// Where `v` is, also outside the ends. Equal ends put everything in the middle.
     pub fn pos(l: Linear, v: Decimal) f64 {
-        const range = @as(i256, l.hi.raw) - l.lo.raw;
-        const t: f64 = if (range == 0)
-            0.5
-        else
-            @as(f64, @floatFromInt(@as(i256, v.raw) - l.lo.raw)) / @as(f64, @floatFromInt(range));
+        if (l.hi.raw == l.lo.raw) return l.from + 0.5 * (l.to - l.from);
+        const t: f64 = difference(v.raw, l.lo.raw) / difference(l.hi.raw, l.lo.raw);
         return l.from + t * (l.to - l.from);
     }
 };
