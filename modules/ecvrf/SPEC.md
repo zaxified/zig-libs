@@ -315,8 +315,7 @@ fields with `SK` of 0 or `>= q`, or one already wiped, was undefined behaviour i
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): try-and-increment hashes `alpha` again for every counter** — the work of `encodeToCurve` (TAI suites) is `alpha.len` times the number of counters tried, typically 1-2 and at most 256; a sender who searches 2^n inputs gets about n. Limit the length of a peer's `alpha`, or use ELL2 / SSWU, which hash it once.
-
+Nothing open.
 
 ## Anchoring
 
