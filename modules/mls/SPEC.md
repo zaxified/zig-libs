@@ -1816,11 +1816,4 @@ Gaps that are unverified rather than unbuilt:
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a decoded `ratchet_tree` takes much more memory than its bytes** — one presence octet of a blank node becomes a node slot of a few hundred bytes. It is linear in the message, but the module has no message size limit of its own; the application bounds what it hands in.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): trailing bytes are ignored in two places** — after the `SenderData` fields inside `decryptSenderData` (authenticated by the AEAD) and after the `PublicMessage` in `unprotectPublic`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): an application message is lost when memory runs out late** — `unprotectApplication` has consumed the generation's key when the copy of the plaintext fails, so a retry gives `error.GenerationConsumed`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `RatchetTree.addLeaf` keeps the caller's leaf when it fails with `error.OutOfMemory` in the unmerged-leaves update** — `Group` runs it over an arena, a direct caller cannot tell who owns the leaf.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `keypackage.create` frees nothing on an error path** — documented: it wants an arena.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): the resumption PSK history grows by one entry per epoch** and has no limit; a long-lived group of many Commits keeps them all.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `joinSuccessor` compares the credentials of the old and the new group pairwise**, and each Add searches a blank leaf from the left, so both are quadratic in the group size (the member's own group, already admitted).
 - *BOUNCED (waits-external):* Waits for an interoperable PQ implementation. **Post-quantum cipher suites, open remainder** (PQ audit 2026-12-03; the eleven suites themselves exist since 2026-12-09, § Post-quantum cipher suites, § Post-quantum signature suites): (a) interop against an implementation once one ships these code points (OpenMLS #2348); (b) moving them into `suite.supported` once IANA assigns the values; (c) hedged signing through `SignWithLabel` (needs an `Io` on the signing path; deterministic today, as for every suite).

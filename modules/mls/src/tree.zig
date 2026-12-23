@@ -606,6 +606,11 @@ pub const RatchetTree = struct {
     /// must be positioned right before it), then pads the result back out
     /// to `paddedWidth` with blanks (the sender trims trailing blanks; the
     /// receiver MUST re-extend).
+    ///
+    /// The result takes much more memory than its bytes: the one octet of a
+    /// blank node becomes a slot of `@sizeOf(?Node)`, a few hundred bytes. It is
+    /// linear in the input, and this module sets no limit on a message; bound
+    /// the size of what is handed in.
     pub fn decode(allocator: std.mem.Allocator, r: *codec.Reader) !RatchetTree {
         const bytes = try r.readVector();
         var sub = codec.Reader.init(bytes);
@@ -804,8 +809,11 @@ pub const RatchetTree = struct {
     /// ALGORITHM itself). Finds the leftmost blank leaf (extending the
     /// tree by one level if none exists), places `leaf` there, and adds
     /// the new leaf's index to `unmerged_leaves` on every non-blank
-    /// ancestor. Takes ownership of `leaf`'s allocator-owned sub-slices.
-    /// Returns the new member's leaf index.
+    /// ancestor. Takes ownership of `leaf`'s allocator-owned sub-slices on
+    /// success; on an error the leaf is still the caller's and no node has
+    /// changed. Returns the new member's leaf index. The search for a blank
+    /// leaf starts at the left every time, so `k` Adds to a group of `n` cost
+    /// O(k·n).
     pub fn addLeaf(self: *RatchetTree, leaf: LeafNode) !usize {
         var n_leaves = self.nLeaves();
         var leaf_index: ?usize = null;
@@ -826,20 +834,24 @@ pub const RatchetTree = struct {
             n_leaves = self.nLeaves();
         }
         const li = leaf_index.?;
-        self.nodes[li * 2] = .{ .leaf = leaf };
 
         var path_buf: [treemath.max_path_len]usize = undefined;
         const path = try directPath(li * 2, n_leaves, &path_buf);
-        for (path) |idx| {
-            if (self.nodes[idx]) |node| switch (node) {
-                .parent => |p| {
-                    const updated = try p.withAppendedUnmerged(self.allocator, @intCast(li));
-                    self.allocator.free(p.unmerged_leaves);
-                    self.nodes[idx] = .{ .parent = updated };
-                },
-                .leaf => {}, // an internal direct-path node is always a parent slot; defensive no-op otherwise
+        // Every new list first, then the nodes: running out of memory half
+        // way must leave the tree as it was.
+        var updated: [treemath.max_path_len]?ParentNode = @splat(null);
+        errdefer for (updated) |u| if (u) |p| self.allocator.free(p.unmerged_leaves);
+        for (path, updated[0..path.len]) |idx, *u| {
+            // An internal direct-path node is always a parent slot.
+            if (self.nodes[idx]) |node| if (node == .parent) {
+                u.* = try node.parent.withAppendedUnmerged(self.allocator, @intCast(li));
             };
         }
+        for (path, updated[0..path.len]) |idx, u| if (u) |p| {
+            self.allocator.free(self.nodes[idx].?.parent.unmerged_leaves);
+            self.nodes[idx] = .{ .parent = p };
+        };
+        self.nodes[li * 2] = .{ .leaf = leaf };
         return li;
     }
 
@@ -1393,6 +1405,42 @@ fn expectTreeDecode(nodes: []const ?Node, ok: bool) !void {
     } else |e| {
         try testing.expectEqual(error.Malformed, e);
         try testing.expect(!ok);
+    }
+}
+
+test "addLeaf out of memory leaves the tree and the leaf alone" {
+    const gpa = testing.allocator;
+    // Four leaves, the first blank: leaf 0's direct path is nodes 1 and 3.
+    const l: Node = .{ .leaf = fuzzLeaf(.key_package, "l") };
+    const bytes = try testTreeVector(gpa, &.{ null, testParent(&.{1}), l, testParent(&.{ 1, 2 }), l, testParent(&.{2}), l });
+    defer gpa.free(bytes);
+    for (0..3) |fail_at| {
+        var failing = testing.FailingAllocator.init(gpa, .{});
+        const a = failing.allocator();
+        var r = codec.Reader.init(bytes);
+        var t = try RatchetTree.decode(a, &r);
+        defer t.deinit();
+        var lr = codec.Reader.init(bytes);
+        var other = try RatchetTree.decode(gpa, &lr);
+        defer other.deinit();
+        var leaf = other.nodes[2].?.leaf;
+        other.nodes[2] = null; // the caller's now
+        leaf.credential = .{ .basic = "new" };
+
+        failing.fail_index = failing.alloc_index + fail_at;
+        if (t.addLeaf(leaf)) |li| {
+            try testing.expectEqual(@as(usize, 2), fail_at);
+            try testing.expectEqual(@as(usize, 0), li);
+            try testing.expectEqualSlices(u32, &.{ 0, 1 }, t.nodes[1].?.parent.unmerged_leaves);
+            try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, t.nodes[3].?.parent.unmerged_leaves);
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            try testing.expect(fail_at < 2);
+            try testing.expectEqual(@as(?Node, null), t.nodes[0]);
+            try testing.expectEqualSlices(u32, &.{1}, t.nodes[1].?.parent.unmerged_leaves);
+            try testing.expectEqualSlices(u32, &.{ 1, 2 }, t.nodes[3].?.parent.unmerged_leaves);
+            leaf.deinit(gpa);
+        }
     }
 }
 
