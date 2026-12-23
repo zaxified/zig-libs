@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+
+//! No-panic sweep: every parser over every input of one and two octets and over every prefix of
+//! valid inputs; every writer into every buffer length up to what it needs.
+
+const std = @import("std");
+const testing = std.testing;
+const packet = @import("packet.zig");
+const frame = @import("frame.zig");
+const tp = @import("transport_params.zig");
+const varint = @import("varint.zig");
+const types = @import("types.zig");
+const v = @import("quicgo_vectors.zig");
+const Frame = frame.Frame;
+
+const opts = [_]packet.Options{
+    .{ .short_dcid_len = 0 },
+    .{ .short_dcid_len = 20, .grease_bit = true },
+    .{ .short_dcid_len = 255 },
+};
+
+/// Runs every parser; the values are used so that nothing is optimised away.
+fn all(bytes: []const u8) void {
+    for (opts) |o| {
+        var w = packet.Walker.init(bytes, o);
+        while (w.next()) |p| std.mem.doNotOptimizeAway(p.bytes().len);
+    }
+    var it = frame.Iterator.init(bytes);
+    while (true) {
+        const f = (it.next() catch break) orelse break;
+        if (f == .ack) {
+            var r = f.ack.ranges();
+            while (r.next()) |x| std.mem.doNotOptimizeAway(x);
+        }
+        std.mem.doNotOptimizeAway(f.encodedLen());
+    }
+    for ([_]types.Side{ .client, .server }) |s| {
+        if (tp.parse(bytes, s)) |p| std.mem.doNotOptimizeAway(p.initial_max_data) else |_| {}
+    }
+    if (varint.read(bytes)) |r| std.mem.doNotOptimizeAway(r.value) else |_| {}
+}
+
+test "every input of zero, one and two octets" {
+    all("");
+    for (0..256) |a| all(&.{@intCast(a)});
+    for (0..65536) |x| all(&.{ @intCast(x >> 8), @truncate(x) });
+}
+
+test "every first octet of a long header of every version, cut at every length" {
+    var buf: [48]u8 = undefined;
+    for ([_]u32{ 0, 1, 0x6b3343cf, 0xff000000 }) |version| {
+        for (0..128) |low| {
+            @memset(&buf, 1);
+            buf[0] = @intCast(0x80 | low);
+            std.mem.writeInt(u32, buf[1..5], version, .big);
+            for (0..buf.len + 1) |n| all(buf[0..n]);
+        }
+    }
+}
+
+test "length fields of the largest value are refused, not used" {
+    const big = [_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    // CRYPTO, NEW_TOKEN, STREAM, CONNECTION_CLOSE, ACK range count.
+    for ([_][]const u8{ &.{ 0x06, 0 }, &.{0x07}, &.{ 0x0a, 0 }, &.{ 0x1c, 0, 0 }, &.{ 0x1d, 0 }, &.{ 0x02, 5, 0 } }) |head| {
+        var buf: [16]u8 = @splat(0);
+        @memcpy(buf[0..head.len], head);
+        @memcpy(buf[head.len..][0..8], &big);
+        try testing.expectError(error.Truncated, frame.parse(&buf));
+    }
+    // A packet Length and a token length.
+    var pkt: [64]u8 = @splat(0);
+    pkt[0] = 0xc0;
+    pkt[4] = 1;
+    @memcpy(pkt[7..15], &big);
+    try testing.expectError(error.Truncated, packet.parse(&pkt, opts[0]));
+    pkt[7] = 0; // no token
+    @memcpy(pkt[8..16], &big);
+    try testing.expectError(error.Truncated, packet.parse(&pkt, opts[0]));
+    try testing.expectError(error.Truncated, tp.parse(&(.{0} ++ big), .server));
+}
+
+test "a prefix of a valid frame is Truncated, but for the two forms that have no length" {
+    const frames = [_][]const u8{
+        v.ack_one,             v.ack_ranges_ecn,    v.reset_stream,         v.stop_sending,
+        v.crypto,              v.new_token,         v.stream_plain,         v.stream_offset_fin,
+        v.stream_empty_fin,    v.max_data,          v.max_stream_data,      v.max_streams_bidi,
+        v.max_streams_uni,     v.data_blocked,      v.stream_data_blocked,  v.streams_blocked_bidi,
+        v.streams_blocked_uni, v.new_connection_id, v.retire_connection_id, v.path_challenge,
+        v.path_response,       v.connection_close,  v.application_close,
+    };
+    for (frames) |whole| {
+        try testing.expectEqual(whole.len, (try frame.parse(whole)).len);
+        for (1..whole.len) |n| try testing.expectError(error.Truncated, frame.parse(whole[0..n]));
+    }
+    // STREAM to the end of the packet: cut inside the header it is Truncated, behind it shorter data.
+    for (1..v.stream_to_end.len) |n| {
+        if (frame.parse(v.stream_to_end[0..n])) |p| {
+            try testing.expect(n >= 4);
+            try testing.expectEqual(n - 4, p.frame.stream.data.len);
+        } else |err| {
+            try testing.expect(n < 4);
+            try testing.expectEqual(error.Truncated, err);
+        }
+    }
+}
+
+test "a prefix of a valid transport parameter block parses only at a parameter boundary" {
+    for ([_]struct { b: []const u8, s: types.Side }{ .{ .b = v.params_client, .s = .client }, .{ .b = v.params_server, .s = .server } }) |c| {
+        var boundary: [1024]bool = @splat(false);
+        var pos: usize = 0;
+        while (pos < c.b.len) {
+            boundary[pos] = true;
+            pos += (try varint.read(c.b[pos..])).len;
+            const l = try varint.read(c.b[pos..]);
+            pos += l.len + @as(usize, @intCast(l.value));
+        }
+        for (0..c.b.len) |n| {
+            if (tp.parse(c.b[0..n], c.s)) |_| {
+                try testing.expect(boundary[n]);
+            } else |err| {
+                try testing.expect(!boundary[n]);
+                try testing.expectEqual(error.Truncated, err);
+            }
+        }
+    }
+}
+
+test "a prefix of a packet: long headers are refused, the forms without a length end at the AEAD" {
+    var buf: [128]u8 = @splat(7);
+    const w = try packet.writeLong(&buf, .{ .version = .v1, .type = .initial, .dcid = "12345678", .scid = "abcd", .token = "tk", .pn = 9, .pn_len = 2 });
+    try packet.setLength(&buf, w, 40);
+    for (0..w.len + 40) |n| {
+        if (packet.parse(buf[0..n], opts[0])) |_| return error.PrefixAccepted else |err| try testing.expectEqual(error.Truncated, err);
+    }
+    // A short header carries no length: a prefix that still holds the sample parses, and its tag fails.
+    const s = try packet.writeShort(&buf, .{ .dcid = "12345678", .pn = 9, .pn_len = 2 });
+    const o: packet.Options = .{ .short_dcid_len = 8 };
+    for (0..s.len + 40) |n| {
+        const ok = if (packet.parse(buf[0..n], o)) |_| true else |_| false;
+        try testing.expectEqual(n >= 1 + 8 + packet.min_protected_len, ok);
+    }
+}
+
+test "every writer, into every shorter buffer, says so" {
+    var out: [256]u8 = undefined;
+    var full: [256]u8 = undefined;
+    var it = frame.Iterator.init(v.ack_ranges_ecn ++ v.new_connection_id ++ v.connection_close ++ v.stream_offset_fin);
+    while (try it.next()) |f| {
+        const need = try f.write(&full);
+        for (0..need) |n| try testing.expectError(error.BufferTooShort, f.write(out[0..n]));
+    }
+    const p = try tp.parse(v.params_server, .server);
+    const need = try tp.write(&full, &p, .server, .{ .n = 1, .value = "x" });
+    for (0..need) |n| try testing.expectError(error.BufferTooShort, tp.write(out[0..n], &p, .server, .{ .n = 1, .value = "x" }));
+
+    const header: packet.LongHeader = .{ .version = .v2, .type = .initial, .dcid = "abc", .scid = "de", .token = "f", .pn = 1, .pn_len = 4 };
+    const l = (try packet.writeLong(&full, header)).len;
+    for (0..l) |n| try testing.expectError(error.BufferTooShort, packet.writeLong(out[0..n], header));
+    const sh: packet.ShortHeader = .{ .dcid = "abc", .pn = 1, .pn_len = 4 };
+    const sl = (try packet.writeShort(&full, sh)).len;
+    for (0..sl) |n| try testing.expectError(error.BufferTooShort, packet.writeShort(out[0..n], sh));
+    const rl = try packet.writeRetry(&full, .v1, "ab", "cd", "tok", 0);
+    for (0..rl) |n| try testing.expectError(error.BufferTooShort, packet.writeRetry(out[0..n], .v1, "ab", "cd", "tok", 0));
+    const vl = try packet.writeVersionNegotiation(&full, "ab", "cd", &.{ 1, 2 }, 0);
+    for (0..vl) |n| try testing.expectError(error.BufferTooShort, packet.writeVersionNegotiation(out[0..n], "ab", "cd", &.{ 1, 2 }, 0));
+}
