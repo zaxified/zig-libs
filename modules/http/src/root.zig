@@ -471,6 +471,11 @@ pub const alpn_h2 = "h2";
 /// ALPN protocol id selecting HTTP/1.1 (RFC 7301 §6 IANA registry).
 pub const alpn_http11 = "http/1.1";
 
+/// ALPN protocol id of HTTP/3 (RFC 9114 section 3.1). This module speaks no
+/// HTTP/3: it is offered over QUIC only, so it is not in `alpn_offer` and
+/// `protocolFromAlpn` answers `.unknown` for it.
+pub const alpn_h3 = "h3";
+
 /// The protocol list to offer in a TLS handshake, most-preferred first
 /// (RFC 7301 §3.1): clients send it in the ClientHello, servers use it as
 /// their preference order when picking against the client's list.
@@ -496,6 +501,10 @@ pub const AlpnServe = struct {
 /// the TLS connection's plaintext reader/writer; `peer` reaches every request
 /// on either protocol. Returns when the connection is done; closing the
 /// transport stays the caller's.
+///
+/// Keep TLS 0-RTT off in the TLS layer you bring, or, on HTTP/1.1 only, set
+/// `h1.early_data` (`Request.early_data`): this module cannot see how the
+/// octets of `in` arrived, and HTTP/2 has no mark for it.
 pub fn serveByAlpn(
     negotiated: []const u8,
     in: *std.Io.Reader,

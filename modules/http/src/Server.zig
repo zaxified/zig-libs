@@ -2521,6 +2521,12 @@ pub const StreamOptions = struct {
     /// Surfaced as `Request.is_tls` on every request of this stream: set it
     /// when `in`/`out` are the plaintext side of a TLS connection.
     is_tls: bool = false,
+    /// Surfaced as `Request.early_data`: set it when `in` carries TLS 0-RTT
+    /// data (RFC 8470) -- with a TLS stack of your own, for as long as its
+    /// handshake is not complete. It marks every request this stream or
+    /// `serveStep` call reads. `h2_server.Options` has no such mark: take no
+    /// early data on an HTTP/2 connection.
+    early_data: bool = false,
     /// Request line longer than this → 414 (see `Options`). null = no
     /// extra bound (the head buffer still applies).
     max_request_line_bytes: ?usize = null,
@@ -3020,6 +3026,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .context = opts.context,
         .peer = opts.peer,
         .is_tls = opts.is_tls,
+        .early_data = opts.early_data,
         .conn_request_index = req_index,
         .control = opts.control,
     };
@@ -3309,13 +3316,41 @@ pub const Request = struct {
     /// The connection's control (over a socket); null otherwise. See
     /// `setReadDeadline`.
     control: ?*ConnControl = null,
-    /// HTTP/2 only: the request's stream id, so a handler that detaches its
-    /// response (`ResponseWriter.detach`) can name the stream to
-    /// `h2_server.Detached.push` later. Null on HTTP/1.1.
-    stream_id: ?u32 = null,
+    /// The request's stream id, so a handler that detaches its response
+    /// (`ResponseWriter.detach`) can name the stream to
+    /// `h2_server.Detached.push` later. Null on HTTP/1.1. 64 bits wide because
+    /// an HTTP/3 (QUIC) stream id has up to 62; an HTTP/2 one fits in 31.
+    stream_id: ?u64 = null,
+    /// The HTTP version the request came over; `.h1` covers 1.0 and 1.1
+    /// (`head.http1_0` tells them apart). Set by whoever makes the Request.
+    protocol: Protocol = .h1,
+    /// True when the transport this server ended delivered the request as
+    /// TLS / QUIC early data (0-RTT), which an attacker can replay (RFC 8470).
+    /// It is about that transport only: an `Early-Data` header, set by a
+    /// gateway in front, is not folded in here -- `requireNoEarlyData` reads
+    /// both. The socket server never sets it: `bind` refuses a TLS listener
+    /// that would take 0-RTT (`Options.tls`). Over your own TLS stream, set
+    /// `StreamOptions.early_data` (HTTP/1.1) or keep 0-RTT off.
+    early_data: bool = false,
     /// HTTP/2 under `Options.h2_dispatcher`: how `PeerWatch` and `Hold` learn
     /// that the stream was reset or the connection ended. Null elsewhere.
     h2_live: ?*const held_mod.StreamLiveness = null,
+
+    pub const Protocol = enum { h1, h2, h3 };
+
+    /// For a route a replayed request must not reach. True: go on. False: the
+    /// request may be a replay and has been answered `425 Too Early` (RFC 8470
+    /// section 5.2), so return from the handler. It may be one when
+    /// `early_data` is set or the request carries `Early-Data`, the mark a
+    /// gateway that forwarded early data must add (section 5.1); the server
+    /// there treats several or invalid instances as one `1`, so any counts.
+    /// A client that sends the header itself only gets itself a 425. Fails
+    /// like `ResponseWriter.writeError` (`HeadersSent` after the head).
+    pub fn requireNoEarlyData(req: *const Request, rw: *ResponseWriter) (ResponseWriter.SetHeaderError || Writer.Error)!bool {
+        if (!req.early_data and req.header("early-data") == null) return true;
+        try rw.writeError(425, "Too Early");
+        return false;
+    }
 
     /// The socket peer address (the direct client — meaningful as a client
     /// identity only when no trusted proxy sits in front; `ratelimit` /

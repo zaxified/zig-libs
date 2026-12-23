@@ -218,6 +218,8 @@ pub const Options = struct {
     peer: ?std.Io.net.IpAddress = null,
     /// Surfaced as `Request.is_tls` on every request: set when `in`/`out`
     /// are the plaintext side of a TLS connection (h2 over TLS, ALPN `h2`).
+    /// Take no TLS early data (0-RTT) on such a connection: its requests would
+    /// not be marked (`Request.early_data` stays false).
     is_tls: bool = false,
     /// Bounds one decoded request header list — advertised as
     /// SETTINGS_MAX_HEADER_LIST_SIZE and enforced by the HPACK decoder
@@ -382,15 +384,17 @@ pub const Detached = struct {
     /// One stream the peer reset since the last call, or null. Drain this
     /// each hook invocation: a reset detached stream is already gone from
     /// `count` and can take no more pushes.
-    pub fn takeClosed(d: Detached) ?u31 {
-        return d.s.detached_closed.pop();
+    pub fn takeClosed(d: Detached) ?u62 {
+        return d.s.detached_closed.pop() orelse return null;
     }
 
     /// How many DATA octets `push` could send on `id` right now: the
     /// smaller of the connection and stream send windows, zero when the
     /// stream is gone.
-    pub fn writable(d: Detached, id: u31) usize {
-        const st = d.s.conn.stream(id) orelse return 0;
+    pub fn writable(d: Detached, id: u62) usize {
+        // HTTP/2 stream ids have 31 bits: a wider one names no stream here.
+        const sid = std.math.cast(u31, id) orelse return 0;
+        const st = d.s.conn.stream(sid) orelse return 0;
         switch (st.state) {
             .open, .half_closed_remote => {},
             else => return 0,
@@ -403,19 +407,20 @@ pub const Detached = struct {
     /// it (`error.WouldBlock`). Staged, not flushed: call `flush` once the
     /// round of pushes is done. `error.StreamGone` means the stream is dead;
     /// call `close(id)` to retire it.
-    pub fn push(d: Detached, id: u31, bytes: []const u8) PushError!void {
+    pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
         const s = d.s;
-        if (d.writable(id) < bytes.len) {
+        const sid = std.math.cast(u31, id) orelse return error.StreamGone;
+        if (d.writable(sid) < bytes.len) {
             // A retired id (closed by `close(id)` or reset by the peer) comes
             // back from `stream` as a synthetic `.closed` entry, not null: it
             // can never take another octet, so waiting for credit is wrong.
-            const st = s.conn.stream(id) orelse return error.StreamGone;
+            const st = s.conn.stream(sid) orelse return error.StreamGone;
             return switch (st.state) {
                 .open, .half_closed_remote => error.WouldBlock,
                 else => error.StreamGone,
             };
         }
-        s.sendDataFrames(id, bytes, false) catch |err| switch (err) {
+        s.sendDataFrames(sid, bytes, false) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.Overloaded,
             error.WindowExhausted => return error.WouldBlock,
             else => return error.StreamGone,
@@ -427,19 +432,20 @@ pub const Detached = struct {
     /// END_STREAM) and forget it. Safe on a stream that is already dead —
     /// the frame is simply not sent — so this is also the cleanup call
     /// after `error.StreamGone`.
-    pub fn close(d: Detached, id: u31) void {
+    pub fn close(d: Detached, id: u62) void {
         const s = d.s;
+        const sid = std.math.cast(u31, id) orelse return;
         blk: {
-            const st = s.conn.stream(id) orelse break :blk;
+            const st = s.conn.stream(sid) orelse break :blk;
             switch (st.state) {
                 .open, .half_closed_remote => {},
                 else => break :blk,
             }
-            s.conn.sendData(&s.wire, id, "", true) catch break :blk;
+            s.conn.sendData(&s.wire, sid, "", true) catch break :blk;
             s.stageWire() catch {};
         }
-        for (s.detached.items, 0..) |sid, i| {
-            if (sid == id) {
+        for (s.detached.items, 0..) |open_id, i| {
+            if (open_id == sid) {
                 _ = s.detached.swapRemove(i);
                 break;
             }
@@ -1793,22 +1799,26 @@ const Session = struct {
     }
 
     /// `held.StreamLiveness` over this session (dispatcher only).
-    fn attachWatcher(ctx: *anyopaque, id: u31, w: *held.Watcher) bool {
+    fn attachWatcher(ctx: *anyopaque, id: u62, w: *held.Watcher) bool {
         const s: *Session = @ptrCast(@alignCast(ctx));
+        // `id` is the one `serveJob` put in this session's `StreamLiveness`,
+        // an HTTP/2 stream id; a wider one names no stream.
+        const sid = std.math.cast(u31, id) orelse return false;
         s.lock();
         defer s.unlock();
         if (s.gone.load(.acquire)) return false;
-        const job = s.jobs.getPtr(id) orelse return false;
+        const job = s.jobs.getPtr(sid) orelse return false;
         if (job.rst) return false;
         job.watcher = w;
         return true;
     }
 
-    fn detachWatcher(ctx: *anyopaque, id: u31) void {
+    fn detachWatcher(ctx: *anyopaque, id: u62) void {
         const s: *Session = @ptrCast(@alignCast(ctx));
+        const sid = std.math.cast(u31, id) orelse return;
         s.lock();
         defer s.unlock();
-        if (s.jobs.getPtr(id)) |job| job.watcher = null;
+        if (s.jobs.getPtr(sid)) |job| job.watcher = null;
     }
 
     fn dropJob(s: *Session, id: u31) void {
@@ -2299,6 +2309,7 @@ const Session = struct {
             .is_tls = s.opts.is_tls,
             .conn_request_index = req_index,
             .stream_id = id,
+            .protocol = .h2,
         };
         // Dispatched handlers run beside the connection task, which sees a
         // reset or the end of the connection: `PeerWatch` / `Hold` attach
@@ -5614,7 +5625,7 @@ fn bindOrSkip(server: *Server) !void {
 test "detach: the handler returns, the hook pushes and ends the stream cleanly" {
     const gpa = testing.allocator;
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var hook_calls: u32 = 0;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -5653,7 +5664,7 @@ test "detach: the handler returns, the hook pushes and ends the stream cleanly" 
     // The handler's flush reached the wire before it returned; the hook's
     // pushes followed on the SAME stream, and `close` ended it with a clean
     // END_STREAM rather than a reset.
-    try testing.expectEqual(@as(?u32, sid), T.sid_g);
+    try testing.expectEqual(@as(?u64, sid), T.sid_g);
     try testing.expectEqual(@as(u32, 1), T.hook_calls);
     const r = peer.resp(sid);
     try testing.expectEqual(@as(u16, 200), r.status);
@@ -5668,7 +5679,7 @@ test "detach: the handler returns, the hook pushes and ends the stream cleanly" 
 test "detach: an exhausted stream window answers WouldBlock, never queues" {
     const gpa = testing.allocator;
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var would_block: bool = false;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -5723,8 +5734,8 @@ test "detach integration: a peer reset is reported through takeClosed" {
     const io = threaded.io();
 
     const T = struct {
-        var sid_g: ?u32 = null;
-        var closed_seen: ?u31 = null;
+        var sid_g: ?u64 = null;
+        var closed_seen: ?u62 = null;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
             sid_g = req.stream_id;
@@ -5797,7 +5808,7 @@ test "detach integration: a peer reset is reported through takeClosed" {
         peer.pumpSocket(&sr.interface) catch break; // EOF after GOAWAY is fine
     }
     try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
-    try testing.expectEqual(@as(?u31, @intCast(sid)), T.closed_seen);
+    try testing.expectEqual(@as(?u62, sid), T.closed_seen);
 }
 
 test "h2c integration: the same handler serves HTTP/1.1 and HTTP/2 over loopback" {
@@ -7885,12 +7896,14 @@ test "mutation run 2: connection-specific response fields a handler sets never r
 test "mutation run 2: detach — a push of exactly the writable credit goes out, close forgets the stream, an unknown id is StreamGone" {
     const gpa = testing.allocator;
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var writable_before: usize = 0;
         var writable_after: usize = 99;
         var exact_ok = false;
         var unknown_gone = false;
         var unknown_writable: usize = 99;
+        var wide_ok: bool = false;
+        var count_after_wide_close: usize = 0;
         var count_after_close: usize = 99;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -7911,6 +7924,13 @@ test "mutation run 2: detach — a push of exactly the writable credit goes out,
             d.push(99, "y") catch |err| {
                 unknown_gone = err == error.StreamGone;
             };
+            // An id no HTTP/2 stream can have, one whose low 31 bits are
+            // the open stream's: it must not reach that stream.
+            const wide: u62 = @as(u62, id) + (1 << 31);
+            wide_ok = d.writable(wide) == 0 and
+                if (d.push(wide, "z")) |_| false else |err| err == error.StreamGone;
+            d.close(wide);
+            count_after_wide_close = d.count();
             d.close(id);
             count_after_close = d.count();
             d.flush() catch {};
@@ -7920,6 +7940,8 @@ test "mutation run 2: detach — a push of exactly the writable credit goes out,
     T.sid_g = null;
     T.exact_ok = false;
     T.unknown_gone = false;
+    T.wide_ok = false;
+    T.count_after_wide_close = 0;
 
     var peer: TestPeer = .init(gpa, .{ .initial_window_size = 22 });
     defer peer.deinit();
@@ -7933,6 +7955,8 @@ test "mutation run 2: detach — a push of exactly the writable credit goes out,
     try testing.expectEqual(@as(usize, 0), T.writable_after);
     try testing.expectEqual(@as(usize, 0), T.unknown_writable);
     try testing.expect(T.unknown_gone);
+    try testing.expect(T.wide_ok);
+    try testing.expectEqual(@as(usize, 1), T.count_after_wide_close);
     try testing.expectEqual(@as(usize, 0), T.count_after_close);
     const r = peer.resp(sid);
     try testing.expectEqualStrings("retry: 1000\n\ndata: x\n\n", r.body.items);
@@ -7943,7 +7967,7 @@ test "mutation run 2: detach — a push of exactly the writable credit goes out,
 test "mutation run 2: detach — writable is bounded by the CONNECTION window when the stream window is larger" {
     const gpa = testing.allocator;
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var writable: usize = 0;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -8068,10 +8092,10 @@ test "mutation run 2: a reset of ANOTHER stream leaves a detached stream alone" 
     defer threaded.deinit();
     const io = threaded.io();
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var calls: u32 = 0;
         var count_after_reset: usize = 99;
-        var closed_after_reset: ?u31 = null;
+        var closed_after_reset: ?u62 = null;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
             if (!std.mem.eql(u8, req.path, "/sse")) return rw.writeAll("other");
@@ -8115,7 +8139,7 @@ test "mutation run 2: a reset of ANOTHER stream leaves a detached stream alone" 
 
     try testing.expectEqual(@as(u32, 2), T.calls);
     try testing.expectEqual(@as(usize, 1), T.count_after_reset);
-    try testing.expectEqual(@as(?u31, null), T.closed_after_reset);
+    try testing.expectEqual(@as(?u62, null), T.closed_after_reset);
     try testing.expect(peer.resp(sid_sse).data_end_stream);
 }
 
@@ -8563,7 +8587,7 @@ test "draining: a detached stream is an open one; closed by the hook, the connec
     defer threaded.deinit();
     const T = struct {
         var sr: *StopReader = undefined;
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var calls: u32 = 0;
         var idle_in_hook: ?bool = null;
 
@@ -8983,7 +9007,7 @@ test "mutation run 2: a live detached stream keeps the connection open through t
     defer threaded.deinit();
     const io = threaded.io();
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var server: ?*Server = null;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -9167,7 +9191,7 @@ test "Detached.push on a stream already closed is StreamGone, not WouldBlock (20
     // ("wait for credit" for a stream that can never take another octet).
     const gpa = testing.allocator;
     const T = struct {
-        var sid_g: ?u32 = null;
+        var sid_g: ?u64 = null;
         var after_close: ?anyerror = null;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
