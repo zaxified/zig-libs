@@ -773,16 +773,12 @@ makes these bound tests rather than "it errored eventually" tests.
   gap, and a cache would make `Environment` mutable or add a lock paid by every
   consumer. Revisit only if a real profile shows recompilation.
 
+**Cost of `unique` (2026-12-23).** Lists, tuples and maps are equal by structure and the hash does not look inside them,
+so `unique` over many such items is quadratic. Keys that are numbers or strings, the usual case, are linear.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): a template has no CPU or iteration budget. Allocation is
-  bounded (`max_alloc`, `max_items`, the render budget), time is not: nested `for` loops over two
-  `range(4000000)` lists run ~1e13 iterations while allocating one frame per inner loop. Closing it needs
-  a step counter in `render.zig` and a new `Options` field and error; a decision for the embedder-facing API.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `unique` over a list of lists, tuples or maps puts every
-  such item in one hash bucket (their equality is structural and the hash does not look inside), so it is
-  quadratic in the number of container items. Numbers and strings, the usual keys, are linear.
-
+Nothing open.
 
 ## Roadmap
 
@@ -790,6 +786,12 @@ makes these bound tests rather than "it errored eventually" tests.
   arithmetic in templates. Large: a bignum `Value` kind and every integer filter. No general bignum module exists in the
   collection (`montint` is modular arithmetic), so it needs a decision on where one would live; waits for it.
   Project size: a bignum `Value` kind and every integer filter, plus a general bignum module that does not exist yet (weeks); needs a decision where the bignum lives.
+
+- **A step budget for rendering** (as minijinja's fuel). Allocation is bounded (`max_alloc`, `max_items`, the render
+  budget), time is not: nested `for` loops over two `range(4000000)` lists run about 1e13 iterations. Needs a step
+  counter in `render.zig`, an `Options` field and an error, so it is an API addition that waits for a consumer
+  rendering templates it did not write; until then such a template must be run under the caller's own time limit.
+  Size: S to M.
 
 ## No-panic sweep 2026-12-22
 
