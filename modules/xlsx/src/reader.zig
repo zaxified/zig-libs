@@ -884,7 +884,7 @@ pub const SheetReader = struct {
         const o = &s.book.options;
         s.text.reset();
         s.cells.clearRetainingCapacity();
-        s.at(if (s.next_row < o.max_rows) s.next_row else null, null);
+        s.diagnostics.row = if (s.next_row < o.max_rows) s.next_row else null;
         var index: ?u32 = null;
         var row: Row = .{ .index = undefined, .cells = undefined, .hidden = false, .outline = 0 };
         for (e.attributes) |a| {
@@ -893,9 +893,9 @@ pub const SheetReader = struct {
                 const n = parts.parseUnsigned(u32, a.value) orelse return p.malformed();
                 if (n == 0) return p.malformed();
                 index = n - 1;
-                s.at(null, null);
+                s.diagnostics.row = null;
                 if (n > o.max_rows) return p.over(.max_rows);
-                s.at(index, null);
+                s.diagnostics.row = index;
             } else if (std.mem.eql(u8, a.local, "hidden")) {
                 row.hidden = parts.parseBool(a.value) orelse false;
             } else if (std.mem.eql(u8, a.local, "outlineLevel")) {
@@ -921,12 +921,6 @@ pub const SheetReader = struct {
         if (!sorted) s.sortCells();
         row.cells = s.cells.items;
         return row;
-    }
-
-    /// Where an error found from now on is.
-    fn at(s: *SheetReader, row: ?u32, column: ?u32) void {
-        s.diagnostics.row = row;
-        s.diagnostics.column = column;
     }
 
     /// By column; of two cells in one place the later one stays.

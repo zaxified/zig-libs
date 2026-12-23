@@ -6,14 +6,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-23** — FIXED, from the independent review of the reader. A small file whose relationship ids collide in a hash
-  map took minutes to open (790 KB: 87 s, now 0.2 s). The place of an error could be a row `cellName` panics on;
-  `Diagnostics` has the column too, and both are null when a sheet has no such place. Under a format of a day alone,
-  rounding the time moved the day.
+  map took minutes to open (790 KB: 87 s, now 0.2 s: the worst case is n log n for any ids). The place of an error could
+  be a row `cellName` panics on; `Diagnostics` has the column too, and both are null when a sheet has no such place.
+  Under a format of a day alone, rounding the time moved the day.
 - **2026-12-23** — BEHAVIOURAL: the reader refuses what programs read differently: a part that is in the archive twice
   when it is opened (`error.DuplicatePart`, new), a cell that names another row than its row, a second `<sheetData>`,
   a part shorter than it says. An `inlineStr` with only a `<v>` is its text with `misfit`; it was `.empty`. ISO 8601 times
   that are rounded up to midnight are carried into the next day. `max_rows` and `max_columns` above the format's are the
-  format's. Defaults: `max_part_bytes` 2 GiB (was 8), `max_ratio` 250 (was 1100).
+  format's. Defaults: `max_part_bytes` 2 GiB (was 8), `max_ratio` 250 (was 1100): the worst file costs some 40 s, not
+  minutes; raise them for an honest sheet that is larger.
 - **2026-12-23** — ADDITIVE: `ReadOptions.upload`, limits for files from strangers; `Reader.active_sheet`;
   `SheetInfo.missing`, the sheet's part is not in the file.
 - **2026-12-23** — BEHAVIOURAL: `max_ratio` and `max_held_ratio` are compared to the byte; a part up to one ratio step

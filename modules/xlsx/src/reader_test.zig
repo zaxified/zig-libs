@@ -263,6 +263,7 @@ test "the place of an error is one a sheet has, or none" {
         .{ "<row r=\"99999999999\"><c r=\"A1\"/></row>", .max_rows, null, null },
         .{ "<row><c/><c r=\"C2000000\"/></row>", .max_rows, null, 2 },
         .{ "<row r=\"1048576\"/><row/>", .max_rows, null, null },
+        .{ "<row r=\"1048576\"/><row><c/></row>", .max_rows, null, null },
         .{ "<row r=\"1048576\"/><row><c r=\"A1048577\"/></row>", .max_rows, null, 0 },
         .{ "<row r=\"4\"><c r=\"XFE4\"/></row>", .max_columns, 3, null },
         .{ "<row r=\"4\"><c r=\"ZZZZZZZZ4\"/></row>", .max_columns, 3, null },
@@ -368,7 +369,7 @@ test "values: numbers, booleans, errors, days in ISO 8601, and what fits no type
         \\2: A=true B=false C=true D="2"? E=- F=#N/A G=#WHAT?
         \\3: A=2026-01-31 B=2026-01-31T10:20:30.500000 C=10:20:30 D="2026-02-31"? E=2026-01-31 F=10:20:30
         \\4: A="7"? B=5{1+B1<2} C=-{SUM(A1:A2)#0@C6} D=-{#0} E=3{TRANSPOSE(A1)@F4} F=- G=-{A1}
-        \\5: A=10:20:30
+        \\5: A=10:20:30 B=2026-01-31 C=2026-02-01T00:00:00
         \\
     ,
         \\<row><c><v>0.1</v></c><c t="n"><v>-3.0E3</v></c><c><v/></c><c/><c><v>abc</v></c><c t="n"><v>1e999</v></c><c><v>
@@ -376,7 +377,7 @@ test "values: numbers, booleans, errors, days in ISO 8601, and what fits no type
         \\<row><c t="b"><v>1</v></c><c t="b"><v>false</v></c><c t="b"><v>TRUE</v></c><c t="b"><v>2</v></c><c t="b"><v/></c><c t="e"><v>#N/A</v></c><c t="e"><v>#WHAT?</v></c></row>
         \\<row><c t="d"><v>2026-01-31</v></c><c t="d"><v>2026-01-31T10:20:30.5</v></c><c t="d"><v>10:20:30</v></c><c t="d"><v>2026-02-31</v></c><c t="d" s="1"><v>2026-01-31T00:00:00</v></c><c t="d" s="2"><v>1899-12-30T10:20:30</v></c></row>
         \\<row><c t="zz"><v>7</v></c><c><f>1+B1&lt;2</f><v>5</v></c><c><f t="shared" ref="C4:C6" si="0">SUM(A1:A2)</f></c><c><f t="shared" si="0"/></c><c><f t="array" ref="E4:F4">TRANSPOSE(A1)</f><v>3</v></c><c/><c><f t="normal" si="3">A1</f></c></row>
-        \\<row><c t="d" s="3"><v>1899-12-30T10:20:30</v></c></row>
+        \\<row><c t="d" s="3"><v>1899-12-30T10:20:30</v></c><c t="d" s="1"><v>2026-01-31T23:59:59.9999</v></c><c t="d"><v>2026-01-31T23:59:59.9999</v></c></row>
     , &.{ workbook, formats(&.{ 14, 21, 46 }, &.{}) });
 }
 
@@ -497,7 +498,8 @@ test "merged cells, links and the filter stand behind the rows" {
         workbook_rels,
         workbook,
         sheetWith("<row><c><v>1</v></c></row><row/><row/>", tail),
-        .{ "xl/worksheets/_rels/sheet1.xml.rels", "<Relationships xmlns=\"" ++ rels_ns ++ "\"><Relationship Id=\"l1\" Type=\"" ++ r_ns ++ "/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/></Relationships>" },
+        .{ "xl/worksheets/_rels/sheet1.xml.rels", "<Relationships xmlns=\"" ++ rels_ns ++ "\"><Relationship Id=\"z\" Type=\"x/drawing\" Target=\"z.xml\"/><Relationship Id=\"l1\" Type=\"" ++ r_ns ++
+            "/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/><Relationship Id=\"a\" Type=\"x/drawing\" Target=\"a.xml\"/></Relationships>" },
     };
     const file = try pack(gpa, &files);
     defer gpa.free(file);
@@ -890,6 +892,7 @@ test "a part's name: in any case; a sheet without a part has none" {
         var book = try xlsx.Reader.init(gpa, source.source(), .{});
         defer book.deinit();
         try testing.expectEqualStrings("right", book.sheets[0].name);
+        try testing.expect(book.sheets[0].missing);
         try testing.expectError(error.MissingPart, book.openSheet(0));
     }
 }

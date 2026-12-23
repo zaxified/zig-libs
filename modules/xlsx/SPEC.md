@@ -130,17 +130,18 @@ All in `ReadOptions`; `Diagnostics.limit` says which was exceeded. A row or colu
 never moved. Not options: 256 levels of elements, 2 MiB of one tag (`Limit.xml`).
 
 How far an honest sheet shrinks, measured 2026-12-23: a million rows of ten equal numbers 15 times (this writer and
-XlsxWriter), 22 times by LibreOffice; the same with one number that differs 14 and 20 times; a string table of one
-text of 1 KiB with a number at its end 139 times. So both ratios are 250. Without that, 9 MB of Deflate can hold 8 GiB of
+XlsxWriter), 22 times by LibreOffice; the same with one number that differs 14 and 20 times; a string table of one text
+of 1 KiB with a number at its end 139 times. So both ratios are 250. Without that, 9 MB of Deflate can hold 8 GiB of
 sheet, which costs the reader time but no memory. How much time depends on what the sheet is made of: 8 s for the 8 GiB
 in comments of 60 KB, but 7 s for each GiB of empty comments and 19 s for each GiB of rows of three cells that all say
-they are row 1. So `max_part_bytes` is 2 GiB (some 40 s at worst, for a file of 8 MB or more), and 512 MiB in
-`ReadOptions.upload` (some 10 s).
+they are row 1. The 107 books of the comparison and the three of the benchmark stay far below both: the largest part has
+32 MiB (the largest of the books 1.5 MiB), the highest ratio is 19.4, of a part of 42 KB. So `max_part_bytes` is 2 GiB
+(some 40 s at worst, for a file of 8 MB or more), and 512 MiB in `ReadOptions.upload` (some 10 s).
 
 No option bounds the archive's directory: what it says of folders, comments and extra fields is read whole, so it can
 take as much memory as the file has bytes (measured: 148 MiB for one of 115 MiB with 2 000 comments of 60 KB). A
-relationship is charged 64 bytes and its texts, which is about what it takes: 220 000 of them, all that `max_workbook_bytes`
-allows, had a peak of 15 MiB.
+relationship is charged 64 bytes and its texts, which is about what it takes: 220 000 of them, all that
+`max_workbook_bytes` allows, had a peak of 15 MiB.
 
 ## Anchoring
 

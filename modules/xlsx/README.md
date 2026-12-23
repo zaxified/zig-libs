@@ -92,9 +92,12 @@ An import and an export together: [example/main.zig](example/main.zig).
   `Diagnostics` has the part, the byte, the row and the column (`cellName` takes them) and the limit.
 - **A file that two programs would read differently is refused:** a part that is in the archive twice (`DuplicatePart`),
   a cell whose own reference names another row than its row does, rows in two places (`MalformedPart`).
-- **Limits** are fields of `ReadOptions`, all with a default. The defaults are what an honest large book needs: 2 GiB of
-  XML in a sheet, up to some 40 s of work, and 512 MiB of shared strings. **For uploads start from `ReadOptions.upload`**
-  (512 MiB and 64 MiB; `var o: xlsx.ReadOptions = .upload; o.diagnostics = &diag;`).
+- **Limits** are fields of `ReadOptions`, all with a default; `Diagnostics.limit` names the one that was exceeded. The
+  defaults are what an honest large book needs: 2 GiB of XML in a sheet and 512 MiB of shared strings. **What a hostile
+  file can still cost** is time: up to 19 s for each GiB (one row repeated), so some 40 s for a sheet, in a file of 8 MB or
+  more. **For uploads start from `ReadOptions.upload`** (512 MiB, some 10 s, and 64 MiB of strings; `var o: xlsx.ReadOptions =
+  .upload; o.diagnostics = &diag;`). **For an honest sheet over 2 GiB** raise `max_part_bytes`, and `max_ratio` when it says
+  so: a part over 64 MiB may be 250 times as large as in the file.
 - **Threads:** each open sheet may be read by its own thread, when the allocator and the source allow it. The rest is
   for one thread at a time.
 - **Links and texts are the file's.** Check an address before opening it, and a text before it goes into a CSV or a page.
