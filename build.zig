@@ -535,6 +535,9 @@ pub fn build(b: *std.Build) void {
         "Use Zig's self-hosted backend in Debug (edit loop only; no gate uses it)",
     ) orelse false;
     const use_llvm: ?bool = if (selfhosted) null else true;
+    // fingerprint-exempt: begin
+    gate_tool_selfhosted = selfhosted;
+    // fingerprint-exempt: end
 
     // `-Djcc-safe` — the bench programs assembled with the Intel JCC-erratum
     // padding (`-mbranches-within-32B-boundaries`), in two stages: the Zig
@@ -2023,6 +2026,15 @@ pub fn build(b: *std.Build) void {
 
 var gate_tool: ?*std.Build.Step.Compile = null;
 
+// fingerprint-exempt: begin
+/// `-Dselfhosted`: the gate tool as a Debug build without LLVM, 1 s to compile
+/// instead of 35 s. `scripts/lib/test-lib.sh` asks for it when `modtest` needs
+/// `module-graph`, which every new worktree used to pay for (2026-12-23). The
+/// gates that scan the sources run about 5x slower in it, so they keep the
+/// default.
+var gate_tool_selfhosted = false;
+// fingerprint-exempt: end
+
 fn gateTool(b: *std.Build) *std.Build.Step.Compile {
     if (gate_tool) |t| return t;
     const defs = b.createModule(.{
@@ -2037,6 +2049,13 @@ fn gateTool(b: *std.Build) *std.Build.Step.Compile {
     });
     root.addImport("build_zig", defs);
     const exe = b.addExecutable(.{ .name = "zl-gates", .root_module = root, .use_llvm = true });
+    // fingerprint-exempt: begin
+    if (gate_tool_selfhosted) {
+        defs.optimize = .debug;
+        root.optimize = .debug;
+        exe.use_llvm = null;
+    }
+    // fingerprint-exempt: end
     gate_tool = exe;
     return exe;
 }

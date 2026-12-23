@@ -27,7 +27,15 @@
 # `zig build module-graph` builds the APP (audit 2026-09-18). And the graph's
 # own error is shown, not swallowed -- a build.zig compile error used to
 # surface only as "no netns modules".
-_zl_graph_out="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && zig build module-graph 2>&1)" || {
+#
+# The tool behind it takes LLVM 35 s to compile, once per checkout, so once per
+# new worktree. `modtest` sets _ZL_GRAPH_ZIG=zig-fast where that compiler is
+# installed (1 s, the same output); any failure there falls back to `zig`.
+_zl_graph_out=""
+if [[ "${_ZL_GRAPH_ZIG:-}" == zig-fast ]]; then
+    _zl_graph_out="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && zig-fast build module-graph -Dselfhosted=true --cache-dir .zig-cache/fast 2>/dev/null)" || _zl_graph_out=""
+fi
+[[ -n "$_zl_graph_out" ]] || _zl_graph_out="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && zig build module-graph 2>&1)" || {
     echo "test-lib.sh: 'zig build module-graph' failed -- cannot tell which modules need a network namespace:" >&2
     printf '%s\n' "$_zl_graph_out" >&2
     exit 1

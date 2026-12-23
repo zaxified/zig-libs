@@ -20,8 +20,9 @@
 # `scripts/lib/dev-zig` finds it fit for the module; the `── modtest` line says
 # which compiler ran. Official Zig with LLVM runs everything else: `--llvm`, an
 # optimize mode or a target on the command line, a *_FUZZ* variable, --fuzz,
-# --file. A RED TEST under zig-fast is repeated with --llvm before anybody hunts
-# a bug: a difference between the two is a compiler defect, not the module's.
+# --file. A red test under zig-fast is repeated with --llvm only when the failure
+# makes no sense for the code: a difference between the two is a compiler defect,
+# not the module's (118 red tests in the first ten days, no such defect found).
 #
 # ⛔ A cached run step ran nothing. Its key holds neither inherited environment
 # variables nor the namespace, so a driver variable alone never reached the test
@@ -249,6 +250,13 @@ fi
 : "${JOBS:=2}"
 : "${LINES:=40}"
 export ZIGLIBS_MEM_MAX
+
+# Which compiler builds the `module-graph` tool for test-lib.sh (sourced by
+# `capped` and dark-tests.sh), in every mode: it says nothing about the module.
+if [[ -z "${_ZL_GRAPH_ZIG:-}" && "${ZIGLIBS_DEV_ZIG:-}" != zig ]] && command -v zig-fast >/dev/null 2>&1; then
+    fast_version="$(zig-fast version 2>/dev/null)"
+    [[ "${fast_version%%+*}" == "$(zig version 2>/dev/null)" ]] && export _ZL_GRAPH_ZIG=zig-fast
+fi
 
 # Everything inside ONE scope: the build, the byte-budget filter, the redirect.
 # The script re-execs ITSELF inside the scope rather than handing systemd a
@@ -626,7 +634,7 @@ else
     # The last line, where it is read: green from cache and green from a run look
     # alike otherwise. Only a lane: a --file probe has no run step.
     if [[ "$compiler" == zig-fast ]] && grep -aqE '^FAIL: .*; tests: ' "$log" 2>/dev/null; then
-        echo "note: confirm with \`scripts/modtest $module --llvm\` before hunting a bug in the module." >&2
+        echo "note: if the failure makes no sense for the code, repeat it with \`scripts/modtest $module --llvm\`." >&2
     fi
     if grep -aq '^NO TEST RAN: ' "$log" 2>/dev/null; then
         echo "⚠ modtest $module: the filter matched no test." >&2
