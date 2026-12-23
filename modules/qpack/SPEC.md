@@ -6,7 +6,7 @@
 
 **Scope:** core — litespeedtech/ls-qpack 2.7.1 (surveyed 2026-12-23; all of RFC 9204 on both sides; gaps: incremental decoding of one section, a per-field no-index mark, flow-control aware instruction output — Backlog)
 
-**Audit:** review none · mutation 2026-12-23 (214/229, 15 eq) · src 53820052e417fdd9
+**Audit:** review none · mutation 2026-12-23 (216/231, 15 eq) · src 14b9d5eed7e8edc0
 
 **Hardening:** fuzz 2026-12-23 (encoder stream, sections, decoder stream 200,000 seeds each and the two-end model 50,000, ReleaseSafe, clean; every listed outcome reached) · ct n/a — no key material and no constant-time claim (header values steer table lookups by design, see Security) · panic 2026-12-23 (every public entry point; caller data and peer data are errors)
 
