@@ -262,6 +262,11 @@ pub const ClientData = struct {
     cross_origin: ?bool,
 };
 
+/// A failed allocation is not a fault of the client's JSON.
+fn jsonError(e: anyerror) ClientDataError {
+    return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidJson;
+}
+
 /// Parse `client_data_json` (WebAuthn §5.8.1). Allocates via `allocator`
 /// (an arena is the natural fit — nothing here needs individual freeing).
 pub fn parseClientData(allocator: Allocator, client_data_json: []const u8) ClientDataError!ClientData {
@@ -273,7 +278,7 @@ pub fn parseClientData(allocator: Allocator, client_data_json: []const u8) Clien
     };
     const raw = std.json.parseFromSliceLeaky(Raw, allocator, client_data_json, .{
         .ignore_unknown_fields = true,
-    }) catch return error.InvalidJson;
+    }) catch |e| return jsonError(e);
 
     const decoder = std.base64.url_safe_no_pad.Decoder;
     const chal_len = decoder.calcSizeForSlice(raw.challenge) catch return error.Base64DecodeError;
@@ -1539,9 +1544,10 @@ pub const ClientExtensionResults = struct {
 };
 
 /// Parse the JSON of `getClientExtensionResults()`. Unknown members are ignored; a `credProps.rk` that is not a
-/// boolean is `error.InvalidJson`.
+/// boolean is `error.InvalidJson`. The JSON is held whole as a tree while it is read, so memory grows with
+/// its length (several times it): bound the length before passing in what a client sent.
 pub fn parseClientExtensionResults(allocator: Allocator, json: []const u8) ClientDataError!ClientExtensionResults {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return error.InvalidJson;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |e| return jsonError(e);
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |o| o,
@@ -2428,4 +2434,13 @@ test "mutation 2026-11-25: parseExtensionOutputs refuses a credProtect above 255
     // {"credProtect": 256}
     const raw = try cbor.encode(a, .{ .map = &.{.{ .key = .{ .text = "credProtect" }, .value = .{ .uint = 256 } }} }, .{});
     try std.testing.expectError(error.WrongType, parseExtensionOutputs(a, raw));
+}
+
+test "a failed allocation in the JSON readers is OutOfMemory, not InvalidJson" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseClientExtensionResults(failing.allocator(), "{\"credProps\":{\"rk\":true}}"));
+    failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var arena = std.heap.ArenaAllocator.init(failing.allocator());
+    defer arena.deinit();
+    try std.testing.expectError(error.OutOfMemory, parseClientData(arena.allocator(), "{\"type\":\"t\",\"challenge\":\"YQ\",\"origin\":\"o\"}"));
 }

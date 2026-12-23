@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `parseClientData` and `parseClientExtensionResults` report a failed allocation as `OutOfMemory`, not `InvalidJson`.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** test-only vector helpers replaced by `testkit.hex` (a test dependency); same bytes, no change outside tests.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for the tpm, apple and android-key attestation statements, the extension decoders and the chain hook (2026-11-25 delta mutation run).
 - **2026-11-21** — ADDED the `tpm` attestation format (WebAuthn §8.3): `verifyAttestation` / `verifyRegistration` verify `pubArea` / `certInfo`, the AIK signature (RS1, RS256, ES256) and the AIK certificate profile; `AttestationType.attestation_ca` is new (source-breaking for an exhaustive `switch` over it). Before, `fmt == "tpm"` was `UnsupportedFormat`.

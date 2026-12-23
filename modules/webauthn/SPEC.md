@@ -280,9 +280,9 @@ is no external vector for them.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`parseClientData`, `parseClientExtensionResults`, `parseAuthenticatorData`, `parseCredentialKey`, `verifySignature`, the attestation verifiers with their `Tlv` / `derInteger` / `readAuthList` / `TpmReader` / `checkTpmPubArea` / `checkTpmCertInfo` / `firstX5cDer` helpers, `parseExtensionOutputs`, `verifyAttestationChain`) was read for `assert` / `unreachable` on peer or caller data, unchecked casts, allocation, recursion, quadratic work, length arithmetic and swallowed errors. No finding to fix. Authenticator data is read with explicit length checks and a credential id cap of 1023 bytes, the CBOR parts go through `cbor` (default depth limit, `decodePrefix` for the trailing extensions), COSE key label checking is capped at `max_map_entries` (256) so its quadratic duplicate check is bounded, `Tlv.read` refuses a tag past 1<<24 and a length field over four bytes and checks every read against the buffer, `verifySignature` checks signature and key lengths before slicing and delegates RSA to `rsa` with its fixed modulus limit, an empty `x5c` array is an error, and the one `@intCast` (extension output count) follows an `n > 255` check. No source changed, so the `src` hash of the card is unchanged and no mutant was run.
 
-## Backlog / deferred
+**Client extension results (2026-12-23).** `parseClientExtensionResults` reads a `std.json.Value` tree, so its memory is proportional to the input; the client data it is part of is bounded by the caller (the transport's request limit), and the doc comment says so.
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `parseClientExtensionResults` builds a `std.json.Value` tree, so its memory is proportional to the input (the std parser is iterative, no recursion limit is needed); the caller bounds the client data it passes in. A budgeted parse would cap it independently of the caller.
+## Backlog / deferred
 
 None otherwise open.
 
