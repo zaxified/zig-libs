@@ -374,6 +374,7 @@ pub const module_list = [_]Module{
     .{ .name = "pdfwrite", .libs = &.{"format"}, .deps = &.{"fontsubset"}, .test_deps = &.{"testkit"} }, // PDF 1.7 writer: text in embedded fonts, lines, images, links, bookmarks
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
+    .{ .name = "labelsheet", .libs = &.{"format"} }, // where each label goes on a sheet of labels; common A4 sheets
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
     .{ .name = "localeid", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // locale names: canonical BCP 47/POSIX tag and the CLDR parentLocales fallback chain
     .{ .name = "plural", .libs = &.{"format"}, .deps = &.{"localeid"}, .test_deps = &.{"testkit"} }, // CLDR plural rules: the cardinal and ordinal category of a number in a language
