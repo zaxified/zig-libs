@@ -40,7 +40,7 @@ switch (r.state) {
 
 | A file's first comment lines | Meaning |
 |---|---|
-| `-- pgmigrate: no-transaction` | one statement that PostgreSQL does not run in a transaction (`CREATE INDEX CONCURRENTLY IF NOT EXISTS …`, `VACUUM`). A crash right after it runs it again: write it so that this does no harm |
+| `-- pgmigrate: no-transaction` | one statement that PostgreSQL does not run in a transaction (`CREATE INDEX CONCURRENTLY IF NOT EXISTS …`, `VACUUM`). A crash right after it runs it again: write it so that this does no harm. An invalid index left by a failed concurrent build is `InvalidIndex`: drop it and run again |
 | `-- pgmigrate: compatible` | programs that do not know the version may go on working (a new table, a new column that may be empty) |
 
 - Files are `<version>_<name>.sql`, versions 1, 2, 3 … without a gap; the name is of `a-z`, `0-9`, `_`.

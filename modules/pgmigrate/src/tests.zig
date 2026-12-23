@@ -293,3 +293,12 @@ test "placeholders: with an empty prefix or suffix the text is left as it is (th
     try expandIs("${schema}", "${schema}", .{ .values = vals.values, .prefix = "" });
     try expandIs("${schema}", "${schema}", .{ .values = vals.values, .suffix = "" });
 }
+
+test "writeScript refuses a name that would close the block's quoting" {
+    const one = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "SELECT 1" }});
+    var buf: [4096]u8 = undefined;
+    for ([_]pgmigrate.Options{ .{ .component = "a$pgmigrate$" }, .{ .table = "t$pgmigrate$" } }) |o| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try testing.expectError(error.BadOption, pgmigrate.writeScript(&w, &one, 0, o));
+    }
+}

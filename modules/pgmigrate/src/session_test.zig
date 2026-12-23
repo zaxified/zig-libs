@@ -66,6 +66,12 @@ pub const Fake = struct {
     work_committed: usize = 0,
     next_run: u32 = 0,
     c: *pg.conn.Conn = undefined,
+    /// The transaction under way has `SET LOCAL pgmigrate.in_file`.
+    marked: bool = false,
+    /// An index of the name asked for is invalid.
+    invalid_index: bool = false,
+    /// Clean-up statements that ran where a cancellation could reach them.
+    unprotected_cleanup: usize = 0,
 
     fn stream(r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
         const s: *Fake = @fieldParentPtr("r", r);
@@ -302,7 +308,13 @@ pub const Fake = struct {
         const entry = try s.gpa.print("{c} {s}", .{ s.status, sql });
         try s.log.append(s.gpa, entry);
         const eql = std.mem.eql;
+        if (eql(u8, sql, "ROLLBACK") or std.mem.find(u8, sql, "pg_advisory_unlock") != null) {
+            const old = testing.io.swapCancelProtection(.blocked);
+            _ = testing.io.swapCancelProtection(old);
+            if (old == .unblocked) s.unprotected_cleanup += 1;
+        }
         if (eql(u8, sql, "ROLLBACK")) {
+            s.marked = false;
             s.rollback();
             s.status = 'I';
             return s.complete("ROLLBACK");
@@ -313,7 +325,24 @@ pub const Fake = struct {
             s.status = 'T';
             return s.complete("BEGIN");
         }
+        if (eql(u8, sql, "SET LOCAL pgmigrate.in_file = 'on'")) {
+            s.marked = true;
+            return s.complete("SET");
+        }
+        if (std.mem.find(u8, sql, "current_setting('pgmigrate.in_file'") != null) return s.rows(1, &.{&.{flag(s.marked)}});
+        // A file that ends its transaction and begins another.
+        if (std.mem.find(u8, sql, "COMMIT; BEGIN") != null) {
+            s.marked = false;
+            return s.complete("BEGIN");
+        }
+        // A file that opens a transaction.
+        if (std.mem.find(u8, sql, "BEGIN ISOLATION") != null) {
+            s.status = 'T';
+            return s.complete("BEGIN");
+        }
+        if (std.mem.find(u8, sql, "NOT i.indisvalid") != null) return s.rows(1, &.{&.{flag(s.invalid_index)}});
         if (eql(u8, sql, "COMMIT")) {
+            s.marked = false;
             try s.commit();
             s.status = 'I';
             return s.complete("COMMIT");
@@ -1219,4 +1248,54 @@ test "code: a version that is the last one is committed" {
     try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, mixed[0..2], .{}, null));
     try testing.expectEqualSlices(u32, &.{ 1, 2 }, rig.f.versions(&buf));
     try testing.expectEqual(@as(u8, 'I'), rig.f.status);
+}
+
+// ---- what a file does to its transaction -------------------------------------
+
+test "a file that commits and begins again is TransactionEnded, not recorded" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    const one = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int); COMMIT; BEGIN" }});
+    try testing.expectError(error.TransactionEnded, pgmigrate.apply(rig.c, &one, .{}, null));
+    try testing.expectEqual(@as(usize, 0), rig.f.history.items.len);
+    try testing.expectEqual(@as(usize, 0), rig.f.pending.items.len);
+}
+
+test "a file outside a transaction that opens one is TransactionEnded, not recorded" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    const one = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "-- pgmigrate: no-transaction\nBEGIN ISOLATION LEVEL SERIALIZABLE" }});
+    try testing.expectError(error.TransactionEnded, pgmigrate.apply(rig.c, &one, .{}, null));
+    try testing.expectEqual(@as(usize, 0), rig.f.history.items.len);
+    try testing.expectEqual(@as(usize, 0), rig.f.pending.items.len);
+}
+
+test "an index left invalid by an earlier build is InvalidIndex, not applied" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    const one = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "-- pgmigrate: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON a (id)" }});
+    rig.f.invalid_index = true;
+    try testing.expectError(error.InvalidIndex, pgmigrate.apply(rig.c, &one, .{}, null));
+    try testing.expectEqual(@as(usize, 0), rig.f.history.items.len);
+    rig.f.invalid_index = false;
+    try testing.expectEqual(@as(u32, 1), try pgmigrate.apply(rig.c, &one, .{}, null));
+}
+
+test "the rollback and the unlock cannot swallow a cancellation" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    rig.f.fail_on = "CREATE TABLE b";
+    const Task = struct {
+        fn run(c: *pg.conn.Conn) void {
+            _ = pgmigrate.apply(c, &three, .{}, null) catch {};
+        }
+    };
+    var future = try testing.io.concurrent(Task.run, .{rig.c});
+    future.await(testing.io);
+    try testing.expect(rig.f.ran("ROLLBACK") > 0 and rig.f.ran("pg_advisory_unlock") > 0);
+    try testing.expectEqual(@as(usize, 0), rig.f.unprotected_cleanup);
 }
