@@ -188,10 +188,13 @@ test "TEETH: an undersized sig_out is REFUSED, not spun on forever" {
     }
 
     for ([_]usize{ min, 600 }) |n| {
+        nonce = @splat(0xa5);
         try std.testing.expectError(
             error.NoSpaceLeft,
             falcon.signRandomized(&sk, message, rng, &nonce, buf[0..n]),
         );
+        // Long enough in principle, so it was tried.
+        try std.testing.expect(!std.mem.allEqual(u8, &nonce, 0xa5));
     }
     // And the full-size buffer still signs, so the ceiling did not simply
     // break signing for everyone.

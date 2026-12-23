@@ -2508,3 +2508,62 @@ test "complete refuses a basis that solves the NTRU equation but breaks one norm
     }
     try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &seen);
 }
+
+test "the short-vector bound: 16822 passes, 16823 does not" {
+    const Ring = @import("poly.zig").Ring512;
+    const N = Ntru(Ring);
+    var f: [Ring.n]i8 = @splat(0);
+    var g: [Ring.n]i8 = @splat(0);
+    f[0] = 127; // 16129
+    g[7] = -26; // + 676
+    f[9] = 4; // + 16
+    g[511] = 1; // = 16822
+    try std.testing.expect(N.shortEnough(&f, &g));
+    f[511] = -1;
+    try std.testing.expect(!N.shortEnough(&f, &g));
+}
+
+test "complete refuses G = -128, which an i8 holds and the NTRU equation accepts" {
+    // Adding k * x^i * (f, g) to (F, G) keeps f*G - g*F = q, so one key gives
+    // bases with any largest coefficient. Key generation's limit is 127.
+    const Ring = @import("poly.zig").Ring512;
+    const N = Ntru(Ring);
+    const S = struct {
+        var out: N.Basis = undefined;
+        var b: N.Basis = undefined;
+        fn shifted(d: *[Ring.n]i32, base: *const [Ring.n]i8, p: *const [Ring.n]i8, k: i32, i: usize) void {
+            for (d, base) |*x, y| x.* = y;
+            for (p, 0..) |y, j| {
+                if (i + j < Ring.n) d[i + j] += k * y else d[i + j - Ring.n] -= k * y;
+            }
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0xc0b2);
+    try N.generate(prng.random(), &S.b);
+    var refused = false;
+    var accepted = false;
+    var k: i32 = 1;
+    while (k <= 24 and !(refused and accepted)) : (k += 1) {
+        for (0..Ring.n) |i| {
+            var bf: [Ring.n]i32 = undefined;
+            var bg: [Ring.n]i32 = undefined;
+            S.shifted(&bf, &S.b.big_f, &S.b.f, k, i);
+            S.shifted(&bg, &S.b.big_g, &S.b.g, k, i);
+            if (std.mem.min(i32, &bf) < -127 or std.mem.max(i32, &bf) > 127) continue;
+            const low = std.mem.min(i32, &bg);
+            if (low < -128 or std.mem.max(i32, &bg) > 127) continue;
+            if (if (low == -128) refused else accepted) continue;
+            var big_f: [Ring.n]i8 = undefined;
+            for (&big_f, bf) |*x, y| x.* = @intCast(y);
+            if (low == -128) {
+                refused = true;
+                try std.testing.expectError(error.InvalidBasis, N.complete(&S.b.f, &S.b.g, &big_f, &S.out));
+            } else {
+                accepted = true;
+                try N.complete(&S.b.f, &S.b.g, &big_f, &S.out);
+                for (S.out.big_g, bg) |x, y| try std.testing.expectEqual(y, @as(i32, x));
+            }
+        }
+    }
+    try std.testing.expect(refused and accepted);
+}
