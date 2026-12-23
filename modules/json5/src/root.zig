@@ -171,7 +171,9 @@ pub const ParseOptions = struct {
     /// for a `std.json.Value` target, which has no limit.
     max_depth: ?usize = 128,
     /// Most members of any one object, and with it a budget on the sum of
-    /// members² over the document (`jsontext.default_max_probe_work`); over
+    /// members² over the document (`jsontext.probeWorkBudget` of the input's
+    /// length: it grows with the input and is never below the cap squared, so
+    /// raising the cap lets one object of that size through); over
     /// either it is `error.TooManyMembers`. `std.json`'s object map has a fixed
     /// hash seed, so keys chosen to collide cost the square of the count. `null`
     /// removes both bounds: only for a document the caller trusts.
@@ -211,7 +213,9 @@ pub fn parseFromSlice(comptime T: type, alloc: std.mem.Allocator, input: []const
     defer alloc.free(text);
 
     if (opts.max_object_members) |m| {
-        if (jsontext.findViolation(text, .{ .max_members = m })) |v| {
+        // Budgeted by the input's length, not the preprocessed text's, as in
+        // the single-pass reader: the two must agree.
+        if (jsontext.findViolation(text, .{ .max_members = m, .max_probe_work = jsontext.probeWorkBudget(input.len, m) })) |v| {
             if (diagnostic) |d| {
                 const off = @min(map.sourceOffset(@intCast(v.offset)), input.len);
                 const lc = lineCol(input, off);
@@ -249,7 +253,7 @@ fn parseValueDirect(alloc: std.mem.Allocator, input: []const u8, opts: ParseOpti
     var o5 = opts.json5;
     o5.diagnostic = null;
     o5.source_map = null;
-    var r: ValueReader = .{ .in = input, .arena = arena.allocator(), .o5 = o5, .jo = opts.json, .max_members = opts.max_object_members };
+    var r: ValueReader = .{ .in = input, .arena = arena.allocator(), .o5 = o5, .jo = opts.json, .max_members = opts.max_object_members, .max_work = jsontext.probeWorkBudget(input.len, opts.max_object_members orelse 0) };
     if (try r.document()) |v| {
         if (@import("builtin").is_test) _ = direct_taken.fetchAdd(1, .monotonic);
         return .{ .arena = arena, .value = v };
@@ -290,6 +294,8 @@ const ValueReader = struct {
     /// `ParseOptions.max_object_members`; over it (or over the work budget) the
     /// two-stage path takes over and refuses.
     max_members: ?usize,
+    /// Meaningful only with `max_members`.
+    max_work: u64,
     /// Members read so far in each open object, duplicates included (the count
     /// `jsontext` makes), and the sum of their squares.
     members: std.ArrayList(usize) = .empty,
@@ -364,7 +370,7 @@ const ValueReader = struct {
                             const n = &r.members.items[r.members.items.len - 1];
                             if (n.* >= m) return error.Fallback;
                             r.work +|= 2 * @as(u64, n.*) + 1;
-                            if (r.work > jsontext.default_max_probe_work) return error.Fallback;
+                            if (r.work > r.max_work) return error.Fallback;
                             n.* += 1;
                         }
                         const gop = try obj.getOrPut(r.arena, k);
@@ -4753,6 +4759,16 @@ test "parseFromSlice: an object over max_object_members, or a document over the 
     many.shrinkRetainingCapacity(many.items.len - (many.items.len - 1) / 401 - 1);
     try many.appendSlice(gpa, "{a:0}]");
     try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, many.items, .{}));
+    // Over the floor of the budget: raising the cap alone lets one object in,
+    // on both paths.
+    var huge: std.ArrayList(u8) = .empty;
+    defer huge.deinit(gpa);
+    try huge.append(gpa, '{');
+    for (0..20_001) |i| try huge.print(gpa, "k{d}:0,", .{i});
+    try huge.append(gpa, '}');
+    var hd: Diagnostic = .{};
+    (try parseFromSlice(std.json.Value, gpa, huge.items, .{ .max_object_members = 20_001 })).deinit();
+    (try parseFromSlice(std.json.Value, gpa, huge.items, .{ .max_object_members = 20_001, .diagnostic = &hd })).deinit();
     // After a nested object closes, the outer one goes on from its own count.
     try std.testing.expectError(error.TooManyMembers, parseFromSlice(std.json.Value, gpa, "{a:1,b:2,c:{z:1},d:4}", .{ .max_object_members = 3 }));
 }

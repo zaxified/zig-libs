@@ -201,7 +201,7 @@ Residual risks a caller bounds itself:
 - **Depth.** The typed parse stops at `ParseOptions.max_depth`; a `std.json.Value` target is unlimited
   (heap, not stack); `preprocessAnnotated` has no limit.
 
-**Object members (2026-12-23).** `parseFromSlice` refuses (`error.TooManyMembers`) an object of more than `ParseOptions.max_object_members` (1000) members, or a sum of members² over 4e8: `std.json`'s object map has a fixed hash seed, so keys chosen to collide cost the square of their number. `preprocess` alone checks nothing; its output is plain JSON for `jsontext.checkLimits`.
+**Object members (2026-12-23).** `parseFromSlice` refuses (`error.TooManyMembers`) an object of more than `ParseOptions.max_object_members` (1000) members, or a sum of members² over the work budget (`jsontext.probeWorkBudget` of the input length and the cap: at least 4e8, growing with the input, never below the cap squared): `std.json`'s object map has a fixed hash seed, so keys chosen to collide cost the square of their number. `preprocess` alone checks nothing; its output is plain JSON for `jsontext.checkLimits`.
 
 **Mutation delta (2026-12-23):** 9 mutants over the member bound on both parse paths (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (2 only by a test added after the first run).
 

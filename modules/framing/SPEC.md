@@ -63,7 +63,7 @@ Design + threat notes for auditors. Usage: see ./README.md. Attribution/provenan
   string-aware pass (brackets inside a JSON string are text, not structure) and is a no-op for the
   fixed-shape case.
 - Object members: `parse` refuses with `error.JsonTooManyMembers`, before `std.json` sees the bytes, an object of more than
-  `JsonLimits.max_object_members` (1000) members or a sum of members² over 4e8 (`jsontext.checkLimits`, 2026-12-23).
+  `JsonLimits.max_object_members` (1000) members or a sum of members² over the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap) (`jsontext.checkLimits`, 2026-12-23).
 - **`max_frame` is a runtime parameter** (`Limits{ .max_frame = ... }`, default 1 MiB), not a
   compile-time constant, enforced on both `writeFrame` (before touching the writer) and
   `readFrame` (checked against both the announced length and the caller's buffer capacity).

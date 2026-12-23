@@ -156,8 +156,9 @@ pub const ShapeSpec = struct {
     max_nodes: u64 = 0,
     /// Most members of any one object, checked before the parse
     /// (`error.NodeLimit`), together with a budget on the sum of members² over
-    /// the document (`jsontext.default_max_probe_work`, about 0.9 s of a full
-    /// hash collision). `std.json`'s object map has a fixed hash seed, so keys
+    /// the document (`jsontext.probeWorkBudget`: at least 4e8, about 0.9 s of a
+    /// full hash collision, growing with the document and never below this cap
+    /// squared, so raising the cap lets one object of that size through). `std.json`'s object map has a fixed hash seed, so keys
     /// chosen to collide cost the square of this number. 0 removes both bounds:
     /// only for a feed the caller trusts.
     max_object_members: usize = jsontext.default_max_members,
@@ -625,12 +626,29 @@ pub fn sortLocated(list: []Located) void {
 /// are what produce duplicates.
 pub fn deduplicateLocated(a: std.mem.Allocator, list: []Located) error{OutOfMemory}![]Located {
     if (list.len <= 1) return list;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(a);
-    try seen.ensureTotalCapacity(a, @intCast(list.len));
+    // Sorted, not hashed: a path holds member names from the data, and std's
+    // string map has a fixed hash seed.
+    const order = try a.alloc(usize, list.len);
+    defer a.free(order);
+    for (order, 0..) |*o, i| o.* = i;
+    std.sort.pdq(usize, order, list, struct {
+        fn lessThan(l: []Located, x: usize, y: usize) bool {
+            return switch (std.mem.order(u8, l[x].path, l[y].path)) {
+                .lt => true,
+                .gt => false,
+                .eq => x < y,
+            };
+        }
+    }.lessThan);
+    const repeated = try a.alloc(bool, list.len);
+    defer a.free(repeated);
+    @memset(repeated, false);
+    for (order[1..], order[0 .. order.len - 1]) |this, before| {
+        if (std.mem.eql(u8, list[this].path, list[before].path)) repeated[this] = true;
+    }
     var n: usize = 0;
-    for (list) |l| {
-        if ((seen.getOrPutAssumeCapacity(l.path)).found_existing) continue;
+    for (list, repeated) |l, drop| {
+        if (drop) continue;
         list[n] = l;
         n += 1;
     }
@@ -3554,6 +3572,13 @@ test "an object over max_object_members, or a document over the work budget, is 
     }
     try many.append(a, ']');
     try std.testing.expectError(error.NodeLimit, parseDocument(a, many.items, .{}));
+    // Over the floor of the budget: raising the cap alone lets it in.
+    var huge: std.ArrayList(u8) = .empty;
+    try huge.appendSlice(a, "[{\"x\":1");
+    for (0..20_000) |i| try huge.print(a, ",\"k{d}\":0", .{i});
+    try huge.appendSlice(a, "}]");
+    _ = try parseDocument(a, huge.items, .{ .max_object_members = 20_001 });
+    try std.testing.expectError(error.NodeLimit, parseDocument(a, huge.items, .{ .max_object_members = 20_000 }));
 }
 
 test "mutation 2026-11-25: checkNodes counts past a string end and past an escape" {

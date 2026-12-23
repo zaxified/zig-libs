@@ -203,7 +203,7 @@ Residual risks a caller owns (not fixable here, or bounded by the caller's limit
   cap is the caller's, or `ShapeSpec.max_nodes` / `DocumentOptions.max_nodes` (default 0 = none, as in Go's `encoding/json`, serde_json and ajv, which bound no count): an opt-in ceiling on the values, counted in `checkDepth`'s pre-scan (containers opened + commas + 1) and refused as `error.NodeLimit` before the parse.
 - **Hash collisions.** `std.json` hashes object keys with a fixed-seed Wyhash, so colliding keys make the parse
   quadratic. Since 2026-12-23 the pre-scan refuses (`NodeLimit`) an object of more than `max_object_members` (1000)
-  members and a document whose sum of members² exceeds 4e8 (`jsontext.checkLimits`); `max_object_members = 0`
+  members and a document whose sum of members² exceeds the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap) (`jsontext.checkLimits`); `max_object_members = 0`
   removes both bounds.
 - **Non-finite floats.** They can enter a `.float` column from a JSON string (`"nan"`, `"inf"`) or an
   overflowing literal (`1e999`); `dataframe` orders and serializes them (null in JSON).

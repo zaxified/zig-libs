@@ -464,8 +464,9 @@ pub const default_max_json_depth: u16 = 64;
 /// embeds a dynamic `std.json.Value`.
 pub const JsonLimits = struct {
     /// Most members of any one object, with a budget on the sum of members²
-    /// over the text (`jsontext.default_max_probe_work`), checked before the
-    /// parse (`error.JsonTooManyMembers`). A `std.json.Value` or
+    /// over the text (`jsontext.probeWorkBudget`: it grows with the text and is
+    /// never below this cap squared), checked before the parse
+    /// (`error.JsonTooManyMembers`). A `std.json.Value` or
     /// `std.json.ArrayHashMap` inside `T` has a fixed hash seed, so keys chosen
     /// to collide cost the square of the count.
     max_object_members: usize = jsontext.default_max_members,
@@ -1600,4 +1601,12 @@ test "EnvelopeCodec: an object over max_object_members is refused before the par
     try std.testing.expectError(error.JsonTooManyMembers, Codec.parse(gpa, text.items));
     const ok = try Codec.parseLimited(gpa, text.items, .{ .max_object_members = 1001 });
     ok.deinit();
+
+    // Over the floor of the work budget: raising the cap alone lets it in.
+    text.shrinkRetainingCapacity(text.items.len - 2);
+    for (1001..20_001) |i| try text.print(gpa, ",\"k{d}\":0", .{i});
+    try text.appendSlice(gpa, "}}");
+    try std.testing.expectError(error.JsonTooManyMembers, Codec.parseLimited(gpa, text.items, .{ .max_object_members = 20_000 }));
+    const huge = try Codec.parseLimited(gpa, text.items, .{ .max_object_members = 20_001 });
+    huge.deinit();
 }
