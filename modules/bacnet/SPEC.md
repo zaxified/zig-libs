@@ -188,6 +188,16 @@ Zig's bitfield-packing rules.
   a 300-second heartbeat timeout and a 300-second reconnect ceiling testable in microseconds, and
   a 10 000-iteration reconnect storm a unit test.
 
+  - **Caller's clock.** Deadlines are `now_ms` plus a `u32` timeout in `u64`. `now_ms` is a monotonic millisecond
+    clock, which comes within 2^32 ms of `maxInt(u64)` after 584 million years: not guarded.
+  - **COV bit strings.** The 16-byte `EventData.cov_bits` cannot be overrun: the only source of a
+    `change_of_value_bits` context is the CHANGE_OF_VALUE bitmask arm, after it has refused a longer bit string
+    as a configuration error.
+  - **A message with no destination, other than a solicitation.** YY.2.9 reads an absent 'Destination Virtual
+    Address' as "for connection peer node", but YY.5.4 has every hub connector send the destination, so a
+    conforming node never produces one. `ScHub` stays lenient with a peer that does: an NPDU and a proprietary
+    message are relayed to every other node, an Address-Resolution is answered by the hub. Refusing would only cut
+    off such a peer.
   - **Advertisement-Solicitation at the hub (2026-12-22, ASHRAE 135-2016 Addendum bj, public review draft
     2019-11-18, `135_2016_bj_20191118.pdf` on ashrae.org; the text is Annex YY there, Annex AB in the later editions).**
     A solicitation with no destination is for the connection peer (YY.2.9: "If absent, message is for connection
@@ -614,15 +624,7 @@ its clause citations live in this file and in the module's doc comments.
 
 ## Backlog / deferred
 
-- **A message with no destination on message types other than Advertisement-Solicitation** (2026-12-22): YY.2.9 reads an absent
-  'Destination Virtual Address' as "for connection peer node" (here the hub function), while `Message.isBroadcast` and
-  `ScHub`'s relay treat it as a broadcast (relayed to every other node; for Address-Resolution and a proprietary message
-  addressed to nobody in particular, the hub does not answer). YY.5.4 has every hub connector send its messages with the
-  destination present, so a conforming node never produces one; what the hub should do with a peer that does is to be settled
-  (relay as now, or answer or refuse as for the solicitation). The evidence is the YY.2.9 and YY.5.3.3 text cited under *Design*.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `transport.LoopNetwork.attach` (`transport.zig:215`) `std.debug.assert`s `count < endpoints.len`; it is the in-memory test network, a caller-contract check that is undefined behaviour in ReleaseFast when more endpoints than the fixed array are attached.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** timer arithmetic is a plain `+` on the caller's u64 clock with a u32 timeout (`bbmd.zig:173,343`, `client.zig:733,765,783,834,858,1154,1204`, `device.zig:1906,2134`, `sc_node.zig:308,361,391,437,502,529`); it overflows only for a clock within 2^32 ms of `maxInt(u64)` (a monotonic millisecond clock reaches that in 584 million years), so it is a theoretical issue; `+|` would remove it.
-- **No-panic sweep 2026-12-22 (LOW, not verified):** `device.zig:290` copies a COV bit-string property value into the 16-byte `cov_bits` with `@memcpy(self.cov_bits[0..bs.bytes.len], bs.bytes)`; whether a bit string longer than 16 bytes can reach it was not traced to the end.
+Nothing is open.
 
 ## Roadmap
 

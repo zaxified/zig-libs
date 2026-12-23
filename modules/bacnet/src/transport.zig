@@ -211,8 +211,9 @@ pub const LoopNetwork = struct {
     endpoints: [8]?*LoopTransport = @splat(null),
     count: usize = 0,
 
+    /// Attaching more endpoints than `endpoints` holds is a `@panic`.
     pub fn attach(self: *LoopNetwork, ep: *LoopTransport) void {
-        std.debug.assert(self.count < self.endpoints.len);
+        if (self.count >= self.endpoints.len) @panic("bacnet: LoopNetwork is full");
         self.endpoints[self.count] = ep;
         self.count += 1;
         ep.net = self;
