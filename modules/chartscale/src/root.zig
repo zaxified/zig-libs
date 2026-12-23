@@ -244,10 +244,24 @@ pub fn nice(lo: Decimal, hi: Decimal, want: u32, opts: Options) error{Overflow}!
 
 // ── positions ───────────────────────────────────────────────────────────────
 
-/// `a - b` as a float; in 128 bits where it fits, which it nearly always does.
+/// `a - b` as a float. The distance of two `i128` always fits a `u128`; a wider
+/// integer must not be converted here, LLVM cannot do it on arm64 and riscv64.
 fn difference(a: i128, b: i128) f64 {
-    const d = @subWithOverflow(a, b);
-    return if (d[1] == 0) @floatFromInt(d[0]) else @floatFromInt(@as(i256, a) - b);
+    const down = a < b;
+    const distance: u128 = @bitCast(if (down) b -% a else a -% b);
+    const f: f64 = @floatFromInt(distance);
+    return if (down) -f else f;
+}
+
+test "difference: signs, zero and the widest distance" {
+    const lo = std.math.minInt(i128);
+    const hi = std.math.maxInt(i128);
+    try std.testing.expectEqual(@as(f64, 0), difference(5, 5));
+    try std.testing.expectEqual(@as(f64, 7), difference(4, -3));
+    try std.testing.expectEqual(@as(f64, -7), difference(-3, 4));
+    try std.testing.expectEqual(@as(f64, 0x1p128), difference(hi, lo));
+    try std.testing.expectEqual(@as(f64, -0x1p128), difference(lo, hi));
+    try std.testing.expectEqual(@as(f64, 0x1p127), difference(0, lo));
 }
 
 /// Values `lo`..`hi` on the length `from`..`to`; either pair may run downwards.

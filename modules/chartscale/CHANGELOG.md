@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: the module did not compile for arm64 (nor riscv64): LLVM cannot convert a 256-bit integer to a
+  float there. `Linear.pos` takes the distance of two values in 128 bits; same answers.
 - **2026-12-23** — Performance: `ticks`, `nice`, `Step.at` and `Linear.pos` work in machine words where the ends are
   small (under 576,460), about 30× faster for `ticks` there; same answers.
 - **2026-12-23** — Fix: `nice` with `want` 1 around zero widened the ends ten times over (-1..1 came out thousands

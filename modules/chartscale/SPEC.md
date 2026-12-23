@@ -6,7 +6,7 @@
 
 **Scope:** core — D3 (d3-scale 4.0.2, d3-array 3.2.5, d3-time) (surveyed 2026-12-23)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (98/113, 15 eq) · src 736b004f7ff31434
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (101/117, 16 eq) · src 62bace4073b337d5
 
 **Hardening:** fuzz 2026-12-23 (200,000 seeds per harness clean, `CHARTSCALE_FUZZ`, every reach label hit) · ct n/a — no secrets · panic 2026-12-23 (sweep of every public function with the ends of each integer, reversed and equal ends, hand-made structs, years 1 and 9999: a `Step` or `Dates` filled in by hand could panic, now cut or saturated; `nice` with `want` 1 around zero came out thousands wide)
 
@@ -88,6 +88,9 @@ axis, shares, stack, dates, places, hand-made structs) that also run over 300 fi
 
 **Mutation 2026-12-23:** whole module, 113 mutants in `src/root.zig`, 98 killed, 15 equivalent (the same step for
 both comparisons at an impossible or harmless equality, cost-only paths, checks another check covers), 0 open.
+
+**Delta 2026-12-23 (`difference`, the arm64 fix):** 4 mutants, 3 killed, 1 equivalent (`<=` gives -0.0 for equal values),
+0 open. The tests also ran for arm64 under qemu (ReleaseSafe).
 
 ## Backlog / deferred
 

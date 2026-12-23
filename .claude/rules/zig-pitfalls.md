@@ -45,3 +45,11 @@ still compiles the asm.
 arithmetic on `n` is done in that type: `5 + 3 * n` overflowed (a panic in safe builds, a wrong
 length in ReleaseFast) from n = 6 (enip Ethernet Link attribute 11, found by mutation
 2026-12-15). Give the result a type when it feeds arithmetic: `const n: usize = @min(…)`.
+
+## `@floatFromInt` of an integer wider than 128 bits crashes LLVM off x86-64
+
+`@as(f64, @floatFromInt(x))` with `x: i256` ends in "LLVM ERROR: unsupported library call operation" for aarch64 (Linux and
+macOS) and riscv64; x86-64 expands it (chartscale, full CI 2026-12-23: one such line failed the whole arm64 lane, and no amd64
+lane or `check-<m>` can see it). `@divFloor`, `*` and `/` on `i256`/`u512` are fine. Reduce to 128 bits first. A NEW module with
+wide integers or inline asm: before it is merged, run its tests for arm64 once:
+`zig build test-<m> -Doptimize=ReleaseSafe -Dtarget=aarch64-linux -fqemu` (needs `qemu-aarch64`).
