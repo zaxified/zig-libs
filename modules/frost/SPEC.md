@@ -378,12 +378,7 @@ before. The remaining `unreachable` follow a check in the same function or a val
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `aggregate` accepts another number of shares than commitments** — the signature then fails `verify`; `aggregateVerified` refuses it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `round2Sign` and `aggregate` do not know the threshold** — fewer than `min_participants` signers produce a signature that fails `verify`. frost-core checks `min_signers` from its key package.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): the commitment list is not checked to be sorted** — RFC 9591 makes it a precondition; signers that got different orders produce shares that do not verify.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): quadratic work in the number of participants** — `deriveInterpolatingValue`, `dkg.checkSenders` and the failure path of `aggregateVerified` compare every pair, `secretShareCombine` too; a caller bounds the list it accepts from a Coordinator.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part2` does not consume the round-1 secret package** — calls with different sender lists evaluate the polynomial at more points; `min_signers` of them are the secret. frost-core takes the package by value. The doc comment asks for `deinit` after `part2`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `dkg.part1` does not consume its proof nonce** — the same nonce and constant coefficient under two identifiers give away the coefficient.
+Nothing open.
 
 ## Roadmap
 

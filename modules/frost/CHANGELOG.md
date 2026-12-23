@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `round2Sign`, `aggregate` and `verifySignatureShare` refuse a `commitment_list` that is
+  not strictly ascending by identifier (`error.InvalidCommitmentList`), as RFC 9591 §4.3 requires. Before, any order was
+  hashed as given, and signers with different orders made shares that did not verify together. Call
+  `sortCommitmentsByIdentifier` first. `aggregate` refuses another number of shares than commitments with the same error;
+  it returned a signature that did not verify. A signer's work is now linear in the list, not quadratic.
 - **2026-12-22** — **BREAKING:** `round2Sign` takes `nonces: *SigningNonces` and consumes the pair: zeroed on every
   call, refused ones included, so a second call is `error.InvalidNonce` (new in `Round2SignError`; a zero nonce was
   `IncorrectCommitment`). Three shares under one pair give away the signing share. Migration: pass the mutable pair

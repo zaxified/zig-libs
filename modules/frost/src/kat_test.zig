@@ -1344,3 +1344,34 @@ test "sweep: generateNonces consumes its randomness, and a buffer that was not r
         try std.testing.expect(!n.hiding.isZero() and !n.binding.isZero());
     }
 }
+
+test "a commitment list that is not strictly ascending, or with another number of shares, is refused" {
+    // 2026-12-23. RFC 9591 section 4.3: "This list MUST be sorted in ascending order by identifier."
+    const a = std.testing.allocator;
+    const list = vectorCommitmentList();
+    const shares = [_]frost.SignatureShare{ .{ .bytes = @splat(1) }, .{ .bytes = @splat(2) } };
+    const key: frost.GroupPublicKey = list[0].hiding; // any point: refused before it matters
+    _ = try frost.aggregate(a, &list, "m", key, &shares);
+    try std.testing.expectError(error.InvalidCommitmentList, frost.aggregate(a, &list, "m", key, shares[0..1]));
+    try std.testing.expectError(error.InvalidCommitmentList, frost.aggregate(a, list[0..1], "m", key, &shares));
+
+    const swapped = [_]frost.SigningCommitments{ list[1], list[0] };
+    const twice = [_]frost.SigningCommitments{ list[0], list[0] };
+    for ([_][]const frost.SigningCommitments{ &swapped, &twice }) |bad| {
+        try std.testing.expectError(error.InvalidCommitmentList, frost.aggregate(a, bad, "m", key, &shares));
+        const pair: frost.NonceCommitmentPair = .{ .hiding = list[0].hiding, .binding = list[0].binding };
+        try std.testing.expectError(error.InvalidCommitmentList, frost.verifySignatureShare(a, list[0].identifier, list[0].hiding, pair, shares[0], bad, key, "m"));
+        var nonces: frost.SigningNonces = undefined;
+        var h: [32]u8 = @splat(3);
+        var b: [32]u8 = @splat(4);
+        var share_bytes: [32]u8 = @splat(0);
+        share_bytes[31] = 5;
+        const share = frost.SigningShare.fromScalar(frost.Scalar.fromBytes(share_bytes, .big) catch unreachable);
+        try frost.generateNonces(&nonces, &share, &h, &b);
+        const mine = try frost.round1Commit(&nonces);
+        var own = [_]frost.SigningCommitments{ bad[0], bad[1] };
+        own[0].hiding = mine.hiding;
+        own[0].binding = mine.binding;
+        try std.testing.expectError(error.InvalidCommitmentList, frost.round2Sign(a, own[0].identifier, &share, key, &nonces, "m", &own));
+    }
+}
