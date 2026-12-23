@@ -6,7 +6,7 @@
 
 **Scope:** core — golang.org/x/crypto/ocsp and OpenSSL `ocsp` (surveyed 2026-09-30; raised from mvp 2026-09-30 with ECDSA P-384 responders)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (502/529, 27 eq) · src 3134a747a21b4835
+**Audit:** review 2026-09-03 · mutation 2026-12-22 (502/529, 27 eq) · src 3078e2b19a070c44
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSP_FUZZ) · ct 2026-12-13 (ctgrind: ECDSA P-384 signing and key pair, `sign` 0 / `pair` 0 in-file; the codec is public data) · panic 2026-12-22 (every pub entry point read; the freshness bound `thisUpdate + max_age_seconds` now saturates where a caller bound of `maxInt(i64)` used to overflow; 1 LOW noted)
 
@@ -352,6 +352,8 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 **No-panic sweep 2026-12-22.** Every pub entry point (`buildRequest`, `buildRequests`, `parseRequest` with its `CertIdIterator` / `CertIterator`, `verifyRequestSignature`, `p384PairFromScalar`, `errorResponse`, `createResponse`, `parseResponse`, `verify`, `verifyMany`, `CertId.namesIssuer`) was read for `assert` / `unreachable` on peer or caller data, unchecked casts, allocation, recursion, quadratic work, length arithmetic and swallowed errors. The decoders are linear and bounded: every element goes through the one `el` reader (`x509`'s `parseElement` plus the minimal-length check), every child is read at an index strictly past the previous one, the `unreachable` arms in the signature switch follow a narrowed `scheme`, `formatGeneralizedTime` range-checks the year before its `@intCast`, the digit parser reads at most four digits, and an unknown `ResponseStatus` is a non-exhaustive enum value. Allocation is the encoder's own arena sized by the caller's input. One MED: `finishVerdict` computed `single.this_update_unix + opts.max_age_seconds` with a plain `+`, so a caller bound of `maxInt(i64)` ("never stale") panicked in Debug / ReleaseSafe and wrapped to a negative horizon in ReleaseFast, where a fresh response without `nextUpdate` was refused as `ResponseStale`. It is now a saturating add. Test `goldens.test.sweep: a max_age_seconds near maxInt(i64) is never-stale, not an overflow` crashes without the fix (`integer overflow` at `root.zig:1568`).
 
 **Delta mutation 2026-12-22 (sweep diff, 2 mutants):** the saturating add in `finishVerdict` as a plain `+` (panics in ReleaseSafe) and as a wrapping `+%` (stale instead of fresh); 2/2 killed by the sweep test, 0 open. Instruments deleted.
+
+**Source re-pin 2026-12-23 (no run, `3134a747a21b4835` → `3078e2b19a070c44`):** tests and comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

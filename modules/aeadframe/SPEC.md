@@ -6,7 +6,7 @@
 
 **Scope:** core — IPsec ESP (RFC 4303) / DTLS 1.3 record layer (RFC 9147 §5); no single reference implementation (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-08 (86/92, 6 eq) · src 428dadc1a2c1e717
+**Audit:** review 2026-08-06 · mutation 2026-12-08 (86/92, 6 eq) · src 50f69b63d5fca918
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, AEADFRAME_FUZZ) · ct 2026-10-10 (ctgrind: channel keys + plaintext through seal/rekey/open, ChaCha20-Poly1305 and AES-256-GCM; 5 in-file each = AEAD verdicts + the rekey same-key verdict) · panic 2026-12-22 (sweep of every pub entry point: no data-reachable panic; parse is total, the replay window cannot shift out of range, AAD and buffers are checked before any write; two caller-contract corners (plaintext beyond the AEAD message limit, overlapping buffers) are in the backlog)
 **Performance:** not measured
@@ -374,6 +374,8 @@ Run with `scripts/modtest aeadframe`.
 - **Concurrency.** `single_owner`: a `Sealer`/`Opener` is owned by one
   thread/loop and holds no lock. Sharing one across threads is the caller's to
   synchronise.
+
+**Source re-pin 2026-12-23 (no run, `428dadc1a2c1e717` → `50f69b63d5fca918`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

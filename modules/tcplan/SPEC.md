@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS v2.2 shaping-tree generation (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after several classifiers per subscriber + HTB burst/cburst/prio/quantum knobs)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (198/210, 12 eq) · src 30326f658e90c893
+**Audit:** review 2026-08-06 · mutation 2026-12-23 (200/212, 12 eq) · src 41dae016ca0a1bbf
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07) · panic 2026-12-22 (deep topologies, prefix and CPU bounds)
 
@@ -256,6 +256,8 @@ caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
 indexed past their tables for a CPU outside the space. Delta mutation of the changed lines: 7 of 7 killed.
 
 **Source re-pin 2026-12-22 (no run, `423f4eac04e4480e` → `30326f658e90c893`):** only a doc comment in `compile.zig` moved to `assignOne`.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
 
 ## Backlog / deferred
 

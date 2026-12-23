@@ -6,7 +6,7 @@
 
 **Scope:** mvp — grpc-go / gRPC C-core (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-22 (393/423, 30 eq) · src b7fcf9dbc57193f9
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (393/423, 30 eq) · src d60a7f08bb4febfe
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GRPC_FUZZ) · ct n/a — RPC framing (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; 5 MED fixed: `Timeout.fromNanos` overflow, `statusToError(.ok)` / `ServerCall.fail(.ok)`, identity in `compression.*`, `frame.encodeInto` / `encodeAlloc`, short buffers in `statusDecodeMessage` / `statusEncodeMessage`; 2 LOW noted)
 
@@ -466,6 +466,8 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 **Web trailer block length (2026-12-23).** The block's length goes into a `u32` unchecked: it would take more than
 4 GiB of trailing metadata from the application's own handler, held in memory.
+
+**Source re-pin 2026-12-23 (no run, `b7fcf9dbc57193f9` → `d60a7f08bb4febfe`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

@@ -6,7 +6,7 @@
 
 **Scope:** core — openrdap/rdap v0.10.2 (Go) and icann-rdap v1.0.0 (Rust) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (456/466, 10 eq) · src 07bce1e3d68b50c8
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (456/466, 10 eq) · src fcc8689c9d869bca
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RDAP_FUZZ) · ct n/a — public registry queries (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `Client.query` with `follow_related` swallowed a cancel or an allocation failure of the related hop and now returns it; 1 LOW noted)
 
@@ -152,6 +152,8 @@ names a loopback/RFC 1918 host — never dialed).
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `buildPath` / `buildUrl`, `parseResponse` and the `Object` accessors, `parseBootstrap`, `Bootstrap.lookup*`, `BootstrapCache` (`load`, `get`, `lookup*`), `Client.query`, `checkDestination` and `HttpFetcher`. The JSON is parsed by `std.json` into a `Value` tree with an explicit heap stack (no recursion), entity nesting is capped at `max_entity_depth`, secureDNS records at `max_secure_dns_records`, the response body by the caller's `body_buf`, and the cache age uses a saturating subtraction. One MED: `Client.query` with `QueryOptions.follow_related` ended the related hop with `catch return parsed` (`src/root.zig:1225` before the fix), which also swallowed `error.Canceled` (the cancel is delivered once, so the caller's next blocking call would never be cancelled) and `error.OutOfMemory`, and answered with the less specific registry document as if the hop had merely failed. Both are now returned (the already parsed first document is freed); an ordinary failure of the hop (`FetchFailed`, a refused destination, bad JSON) still falls back as before. Test `sweep: a cancel or an allocation failure on the related hop is returned, not swallowed` plus `sweep: an allocation failure on the related hop is never reported as a degraded success` (every allocation index in turn): pre-fix 93 pass, 1 fail, 4 leaks, post-fix green.
 
 **Delta mutation 2026-12-22 (4 mutants):** the new arm in `Client.query`: the whole arm made to swallow, only `OutOfMemory` swallowed, only `Canceled` swallowed, the `parsed.deinit()` skipped (a leak); 4/4 killed, 0 open (the last by the leak report). Instruments deleted.
+
+**Source re-pin 2026-12-23 (no run, `07bce1e3d68b50c8` → `fcc8689c9d869bca`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

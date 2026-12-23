@@ -6,7 +6,7 @@
 
 **Scope:** core — lettre 0.11 (Rust) as reference client; Go `net/smtp` / go-smtp as baseline (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-22 (940/968, 28 eq) · src ddf9fbaa448fce50
+**Audit:** review 2026-09-17 · mutation 2026-12-23 (942/970, 28 eq) · src 4dfad7c39f0c0261
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean, SMTP_FUZZ `smtp-client`: a whole conversation — plain, STARTTLS + AUTH with TLS required, STARTTLS stripped, opportunistic without TLS — with one server reply damaged / dropped / re-coded / garbage / doubled; the per-parser harnesses are unchanged) · ct 2026-10-10 (ctgrind: AUTH PLAIN/LOGIN password; 312 -> 6 in-file after the b64ct + masked credential-check fix, the 6 = one validity verdict per call; 2026-12-03 3 with the PLAIN message from `sasl`: SMTP's NUL/CR/LF verdict, `sasl`'s NUL verdict, LOGIN's) · panic 2026-12-22 (every pub entry point read; `reply.Parser` overflowed on `max_line = maxInt(usize)`, `writeEncodedWords` was quadratic and is linear; 3 further caller-limit overflows made saturating; 1 LOW noted)
 **Performance:** not measured
@@ -464,6 +464,8 @@ CONVENTIONS.md §5 also puts outside NOTICE's scope.
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `command.*` (address validation and the command builders), `reply.Parser` / `Reply`, `data` (`Stuffer`, `writeData`, `stuffAlloc`, `messageSize`), `mime` (`Folder`, `writeEncodedWords`, `writeAddressList`, dates, quoted-printable, base64 wrapping), `message` (render, multipart), `auth` (PLAIN, LOGIN, XOAUTH2, OAUTHBEARER, SCRAM with its iteration ceiling and salt cap), `capabilities.parse`, `Session` and `Client`. Peer replies are bounded by `Limits` (`max_line`, `max_lines`, `max_text`, `max_pending`) and the EHLO list by `max_lines`; recursion is capped (`RenderOptions.max_depth` and the hard `max_safe_depth`). Two MED: (1) `reply.Parser.next` compared a peer line against `limits.max_line + 1` (`src/reply.zig:252,255`); `max_line = maxInt(usize)` ("no limit") panicked on overflow in Debug / ReleaseSafe and wrapped to 0 in ReleaseFast (every line "too long"); now `+| 1`. Test `reply.test.sweep: a max_line of maxInt(usize) (no limit) does not overflow the line check`: pre-fix crash, post-fix green. (2) `mime.writeEncodedWords` called `preferQ(rest)` for every encoded word, a scan of the whole remaining text each time: a 512 KiB header text took tens of seconds (quadratic); the Q cost is additive per byte, so the remaining cost is now carried and reduced per word (identical output, linear). Test `mime.test.sweep: encoding a large header text takes linear time …`: pre-fix fails the 3 s bound, post-fix milliseconds; `sweep: the Q-or-B choice follows the text that is left` pins the decisions. Fixed on the same pattern, shown post-fix only (no pre-fix run in the budget; caller limits of `maxInt(usize)`): `client.Client.init` (`body_chunk * 4`, now `*| 4`, so a huge chunk is `OutOfMemory`) and `message.drawBoundary` (`boundary_prefix.len + boundary_entropy`, now `+|`, then `NoSpaceLeft`).
 
 **Delta mutation 2026-12-22 (7 mutants):** the saturating limit checks of `reply.zig` (two) and `message.zig` / `client.zig`, the carried Q cost of `writeEncodedWords` (initial value, per-word reduction, the Q-or-B comparison); 7/7 killed, 0 open (three by an overflow trap, four by a failing assertion). Instruments deleted.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
 
 ## Backlog / deferred
 

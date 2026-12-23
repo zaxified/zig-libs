@@ -6,7 +6,7 @@
 
 **Scope:** core — lib60870 v2.4.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (830/851, 21 eq) · src ba03ecedae4bd80b
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (831/852, 21 eq) · src 3e3a7ba1c447a0f8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC104_FUZZ) · ct n/a — no authentication (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: u64 timers saturate, a file of 4 GiB - 1 is FileLengthOutOfRange instead of a section-count overflow)
 
@@ -384,6 +384,8 @@ What a full IEC 60870-5-104 implementation has and this one does not (planned it
   (the layout and checksum rule) and the lib60870 user guide's description.
 - The `104apci`/`104asdu` `tshark` dissector cross-check has not been run (no `tshark` was available). `c104.explain_bytes`, a
   lib60870 decoder, served the same purpose for the goldens, which come from a real capture rather than being hand-derived.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 1 mutant, 1 killed.
 
 ## Backlog / deferred
 

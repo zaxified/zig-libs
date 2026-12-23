@@ -6,7 +6,7 @@
 
 **Scope:** core — as a mixnet simulator/analysis library, against A. Piotrowska's discrete-event mix network simulator (arXiv 2107.12172, the Loopix/Nym evaluation tool) (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (584/600, 16 eq) · src 2eab1776333313b4
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (584/600, 16 eq) · src 82e1fe584b12624f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LOOPIX_FUZZ) · ct n/a — mixnet simulation over sphinx (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; unbounded periods, an infinite delay draw, out-of-range client ids and NaN mean delay fixed; 2 LOW noted)
 
@@ -335,6 +335,8 @@ assert is an internal invariant.
 
 **Delta mutation 2026-12-22 (no-panic sweep).** 16 mutants over the new bounds, clamps and client-id guards: 16
 killed, 0 open (two of them, in `nextHop` and `atLastMix`, only by the whole suite).
+
+**Source re-pin 2026-12-23 (no run, `2eab1776333313b4` → `82e1fe584b12624f`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

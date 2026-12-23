@@ -6,7 +6,7 @@
 
 **Scope:** core — libcoap; resource registry, `.well-known/core` discovery (RFC 6690 link-format + §4.1 filter), RFC 8132/7967/9175/8974 named codes, options and extended tokens (2026-11-13); RFC 8323 TCP/TLS framing and signaling, RFC 9175 Echo/Request-Tag state, combined Block1+Block2, RFC 7252 §8 multicast rules; remaining gaps: no WebSockets (RFC 8323 §4), no RFC 7390 group-management resources (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-22 (733/749, 16 eq) · src 3d13ae7af028754c
+**Audit:** review 2026-10-06 · mutation 2026-12-23 (735/751, 16 eq) · src dfa22e8c5508865b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, COAP_FUZZ) · ct n/a — plain CoAP codec (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; caller clocks and lifetimes now saturate where reliability deadlines and the dedup expiry used to overflow; 2 LOW noted)
 
@@ -203,6 +203,8 @@ Known limit: `Registry.register`/`tryRegister` truncate a token longer than 8 oc
 **No-panic sweep 2026-12-22.** Every pub entry point of the codec, the option and block-wise helpers, the TCP framing and signaling, Echo / Request-Tag, Observe, resources, reliability, link-format and multicast was read for `unreachable` / `assert` on peer or caller data, unchecked casts, peer-driven allocation, recursion, quadratic work and length arithmetic. The wire decoders (`parse`, `parseExtended`, `parseBody`, `tcp.frameLen` / `decode`, `block.Block.decode`, `options.*`, `linkformat.Parser`) bound every length against the bytes present and allocate nothing; storage is caller-owned throughout. One MED: `reliability.Retransmit.init` / `poll` and `Dedup.check` added a caller clock and a caller lifetime with a plain `+`, so a "remember forever" `lifetime_ms = maxInt(u64)` (or a clock near the top of the range) panicked in Debug / ReleaseSafe and wrapped in ReleaseFast, where every entry was then already expired and duplicates were no longer recognised. Fixed with saturating adds; the test fails without the fix (`integer overflow`). Two LOW items were closed 2026-12-23: `tcp.frameLen` computes in `u64`; the `u32` casts of `block.Sender.current`, `Assembler.nextNum` and the `size2` options stay (rejected: they need a payload of 4 GiB or more held in RAM, far past anything a CoAP transfer carries).
 
 **Delta mutation 2026-12-22 (sweep diff, 6 mutants):** the three saturating adds in `reliability.zig` (`Retransmit.init`, `Retransmit.poll`, `Dedup.check`), each as plain `+` (panics on overflow in ReleaseSafe) and as wrapping `+%` (wrong value); 6/6 killed, 0 open, all by the new sweep test. Instruments deleted.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 2 mutants, 2 killed.
 
 ## Backlog / deferred
 

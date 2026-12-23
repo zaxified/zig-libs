@@ -6,7 +6,7 @@
 
 **Scope:** core — ncclient 0.7.1 (client) and libnetconf2 4.4 (C, client+server) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-25 (113/116, 3 eq) · src 3886a5f5b302e786
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (117/120, 3 eq) · src ea89395bae49615b
 
 **Hardening:** fuzz 2026-10-10 (`netconf-wire` 200,000-run budget clean; `netconf-client` at `.scale` 2 = 100,000 runs — a whole session whose peer bytes are tampered at one read; NETCONF_FUZZ; the hello and framer harnesses are unchanged) · ct n/a — the SSH password is handed straight to `ssh.userauth`; framing/RPC carry no key, MAC or compare (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; nothing to fix, 2 LOW noted)
 
@@ -391,6 +391,8 @@ What this module does **not** do, with the reason:
 **What the tests actually contain.** framing.zig RFC 6242 literal examples EXTERNAL; rpc.zig own golden SELF; py oracle skips
 
 **No-panic sweep 2026-12-22.** Every pub entry point was read: `framing` (`Framer.feed` / `next` / `setDialect`, `writeMessage`, `writeChunked`, `frameAlloc`), `capabilities` (`parseHello`, `writeHello`, `negotiate`, `Capabilities`), `rpc` (`buildRpc`, `writeRpc`, the escapers), `reply` (`parseReply`, `parseSchemaList`, `parseSchemaText`, `parseNotification`, `classify`) and `client` (`Client`, the correlation queues, `SshTransport`). The framer bounds a message (`max_message`), a chunk (`max_chunk`, ten digits at most) and the pending bytes (`max_pending`) before any append and compacts in amortised linear time; XML is parsed with `doctype = .reject` and `max_elements`, schema lists are capped (`max_schemas`, `max_locations`), notification and reply queues are capped, and `classify` reads only the root element's local name. The `unreachable` in `Client.receiveAnyReply` is the invariant that a buffered reply was matched to an outstanding id (its id parses by construction). No finding; no source change.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 4 mutants, 4 killed.
 
 ## Backlog / deferred
 

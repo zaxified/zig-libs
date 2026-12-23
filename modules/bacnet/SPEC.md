@@ -6,7 +6,7 @@
 
 **Scope:** mvp — bacnet-stack (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-11 · mutation 2026-12-22 (1737/1787, 50 eq) · src 5df8e382d38212d0
+**Audit:** review 2026-08-11 · mutation 2026-12-23 (1738/1788, 50 eq) · src bcefaaf3b55de9fd
 
 **Hardening:** fuzz 2026-11-21 (2,000,000-run budget per harness clean, BACNET_FUZZ) · ct n/a — building automation, no auth (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point (APDU, NPDU, BVLL, BACnet/SC, BBMD, client and device engines): nothing to fix, 5 LOW in the backlog)
 
@@ -621,6 +621,8 @@ its clause citations live in this file and in the module's doc comments.
 - **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
 **What the tests actually contain.** bacpypes3/bacnet-stack black-box oracles + bacpypes3 live peer (README)
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 1 mutant, 1 killed.
 
 ## Backlog / deferred
 

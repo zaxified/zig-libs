@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Snap7 1.4.2; no cyclic services (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-22 (1537/1597, 60 eq) · src e0a0c79c77af8556
+**Audit:** review 2026-09-17 · mutation 2026-12-22 (1537/1597, 60 eq) · src a3bc1ffe467ad213
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, S7COMM_FUZZ) · ct n/a — PLC protocol, no auth in scope (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; traps on caller values and one silent cut of caller values fixed; 3 LOW noted)
 
@@ -649,6 +649,8 @@ robustness and containment, not confidentiality or integrity against an active a
   goldens (no `tshark` was available where they were captured). The goldens come from a real
   capture between two independent stacks rather than being hand-derived, and the coverage
   assertion pins what they contain, so this is an extra check, not a missing one.
+
+**Source re-pin 2026-12-23 (no run, `e0a0c79c77af8556` → `a3bc1ffe467ad213`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

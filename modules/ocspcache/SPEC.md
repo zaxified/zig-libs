@@ -6,7 +6,7 @@
 
 **Scope:** core — CertMagic OCSP stapling and nginx `ssl_stapling` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (109/110, 1 eq) · src 5058140f1db7d018
+**Audit:** review 2026-09-03 · mutation 2026-12-23 (113/114, 1 eq) · src d0463f366bc7d565
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSPCACHE_FUZZ) · ct n/a — public response cache (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `needsRefresh` and the cached `nextUpdate` fallback now saturate where a caller margin or max age near the i64 limits used to overflow; 1 LOW noted)
 
@@ -299,6 +299,8 @@ Attribution: none required (same reasoning as `ocsp`'s `NOTICE` — a black-box 
 **No-panic sweep 2026-12-22.** Every pub entry point (`discoverResponderUrl`, `httpTransport` / `Transport.fetch`, `buildGetUrl`, `Cache.init` / `deinit` / `getStapled` / `evictExpired` / `invalidate` / `needsRefresh` / `subjectKey` / `exportEntries` / `freeExported` / `importStaple` / `refresh`) was read for `assert` / `unreachable` on peer or caller data, casts, allocation sized by peer lengths, recursion, quadratic work and arithmetic. The peer-facing paths are bounded: the response body is capped by `max_response_bytes` (checked again after a third-party transport), the AIA scan is the linear `x509` extension walker, the cache holds at most `max_entries` staples, and `buildGetUrl` allocates from the caller's request. Two MED, both caller bounds in plain `i64` arithmetic: `needsRefresh` computed `next_update_unix - refresh_margin_seconds`, and `nextUpdateFor` computed `this_update_unix + max_age_seconds` (the fallback used when a response carries no `nextUpdate`). A margin of `minInt(i64)` / `maxInt(i64)` or a max age of `maxInt(i64)` ("never stale", which `ocsp.verify` accepts since its own sweep fix) panicked in Debug / ReleaseSafe and wrapped in ReleaseFast, so the stored `nextUpdate` came out negative and the staple was dropped at once. Both are now saturating operations. Test `root.test.sweep: caller bounds near the i64 limits saturate instead of overflowing` crashes without the fix (`integer overflow` at `root.zig:589`).
 
 **Delta mutation 2026-12-22 (sweep diff, 4 mutants):** the two saturating operations, each as the plain operator (panics in ReleaseSafe) and as the wrapping operator (wrong value); 4/4 killed by the sweep test, 0 open. Instruments deleted.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 4 mutants, 4 killed.
 
 ## Backlog / deferred
 

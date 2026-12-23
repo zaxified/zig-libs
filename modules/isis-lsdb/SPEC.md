@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd update process (10.7, `isis_lsp.c` behaviour) and holo-isis `lsdb.rs` (v0.9.0), ISO 10589 §7.3; the update process is complete, including the RFC 5304/5310 authentication check (2026-11-18), LSP generation/fragmentation/refresh (`generate.zig`), LSPDBOverload, RFC 6232/7987 options and up to 255 circuits are built (2026-11-21) (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-11 · mutation 2026-12-22 (268/289, 21 eq) · src 59a83330f6046c88
+**Audit:** review 2026-08-11 · mutation 2026-12-23 (271/292, 21 eq) · src 5b33afb7a987c9dd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_LSDB_FUZZ) · ct n/a — LSP database (keyword review, 2026-10-07) · panic 2026-12-22 (an allocation failure in insert no longer corrupts the database; clock-derived deadlines saturate)
 
@@ -537,6 +537,8 @@ the one in `stampPurgeHeader` is internal (callers check the header length).
 **Delta mutation run 2026-12-22** (no-panic sweep): 7 mutants over `insert`'s ordering and `errdefer` and the saturating deadlines;
 6 killed, 1 equivalent (the purge arm in `newEntry`: it is reached only with a non-zero Remaining Lifetime, since
 `insert` ignores a purge of an unknown LSP-ID and returns early for a peer copy of our own).
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 3 mutants, 3 killed.
 
 ## Backlog / deferred
 

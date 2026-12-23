@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Linux bridge FDB / EVPN PE behaviour; no FDB events (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-25 (134/138, 4 eq) · src 2bbd97e37780241a
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (140/144, 4 eq) · src 467c041e12f1758d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, L2FORWARD_FUZZ) · ct n/a — L2 forwarding (keyword review, 2026-10-07) · panic 2026-12-22 (nothing to fix)
 
@@ -396,6 +396,8 @@ Offline only — pure logic, no live-interop surface. `scripts/modtest l2forward
 `replicationSet`, `forget`, `tick`, `fdbIterator`, the counters and the address predicates) was read for
 `assert` / `unreachable` on caller values, unchecked casts and indexes, overflowing arithmetic and unbounded
 loops. Unknown I-SIDs, full tables and short input come back as errors or refusals. No source change.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 6 mutants, 6 killed.
 
 ## Backlog / deferred
 

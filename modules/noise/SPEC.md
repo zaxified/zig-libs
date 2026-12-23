@@ -6,7 +6,7 @@
 
 **Scope:** core — snow v0.10.0, Noise rev 34 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-22 (275/286, 11 eq) · src 41327752d9222486
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (275/286, 11 eq) · src 0f4d3c1c5a39ac9d
 
 **Hardening:** fuzz 2026-10-10 (`noise-transport` 200,000-run budget clean; `noise-handshake` at `.scale` 3 = 66,666 runs over every catalog pattern + XXpsk3 + IKpsk2 with one message damaged; NOISE_FUZZ) · ct 2026-10-10 (ctgrind: XXpsk3 statics/ephemerals/PSK + transport keys tainted, `hs` 8 / `transport` 6 in-file, all std verdicts — X25519 identity check, AEAD tag outcome — none a noise branch) · ct 2026-12-09 (`hfs`: XXhfs ML-KEM-768, e1 seed + encaps randomness tainted, 12 in-file, all public-outcome verdicts) · panic 2026-12-22 (every pub entry point read; a handshake driven on after a failed message no longer indexes past its PSKs; 3 LOW noted)
 **Performance:** not measured
@@ -255,6 +255,8 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 **No-panic sweep 2026-12-22.** Every pub entry point (`CipherState` incl. `rekey` / `setNonce`, `SymmetricState`, `HandshakeState.init` / `initialize` / `writeMessage` / `readMessage` / `abort`, `Storage.parse` / `applyPsk` / `applyHfs`, `parseProtocolName`, `withPsk` / `withHfs`, `byName`, `Suite.matches`) was read for `assert` / `unreachable` on peer or caller data, casts, offsets, allocation (none: every buffer is the caller's), recursion (none) and quadratic work (none). The peer-facing read path bounds every offset against `message.len` before slicing, treats a ciphertext shorter than the tag as a failure, and turns an identity DH output or a bad KEM key into `DhFailed`; the pattern parser holds a fixed `Storage` and refuses over-long names, more than four messages or eight tokens, and repeated modifiers. One MED: after a failed `readMessage` (a tampered payload is enough) the `psk` token had already advanced `psk_index`, so a caller that kept feeding messages instead of calling `abort` (which `readMessage` documents) indexed `psks` past its end: `index out of bounds` in Debug / ReleaseSafe, an out-of-range read of the key slice in ReleaseFast. `writeMessage` / `readMessage` now return `error.InvalidState` (new member of both error sets) when the counter has reached the end of `psks`. Test `edges_test.test.sweep: a PSK handshake driven on after a failed message ...` crashes without the fix. The `ekem1` token has the same shape (`e1` is wiped once decapsulated) but a retry fails the AEAD of the replayed ciphertext first (the transcript has moved on), so the null unwrap is not reachable; checked with a probe, not changed.
 
 **Delta mutation 2026-12-22 (sweep diff, 4 mutants):** the `psk_index >= psks.len` guard in `writeMessage` and `readMessage`, each dropped and flipped to `>`; 4/4 killed by the sweep test, 0 open. Instruments deleted.
+
+**Source re-pin 2026-12-23 (no run, `41327752d9222486` → `0f4d3c1c5a39ac9d`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 

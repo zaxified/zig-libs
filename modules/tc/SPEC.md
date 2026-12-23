@@ -6,7 +6,7 @@
 
 **Scope:** mvp — iproute2 tc 6.19 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-22 (1148/1194, 46 eq) · src ccceee2e6158be67
+**Audit:** review 2026-09-15 · mutation 2026-12-23 (1151/1197, 46 eq) · src 10fa4cd159d73945
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, TC_FUZZ) · ct n/a — traffic control netlink (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; panics on caller values in `peditMunge`, the RED helpers, `calcRateTable`, `calcXmitTime` and the HTB default burst fixed; LOW noted)
 
@@ -536,6 +536,8 @@ Unverified gaps (the code exists, nothing observes it against the real thing):
 - **CAKE emission positions.** `TCA_CAKE_RAW` (only ever seen in isolation, where it follows `OVERHEAD`)
   is placed right after `OVERHEAD`/before `MPU`, and `INGRESS` vs `ACK_FILTER` has no pinning capture; the
   kernel is order-agnostic within `TCA_OPTIONS`, so this has no behavioural effect.
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 3 mutants, 3 killed.
 
 ## Backlog / deferred
 

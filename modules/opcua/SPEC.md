@@ -6,7 +6,7 @@
 
 **Scope:** mvp — open62541 v1.5.8 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-22 (1052/1133, 81 eq) · src 8f00835ff53f3054
+**Audit:** review 2026-10-06 · mutation 2026-12-23 (1058/1140, 82 eq) · src 91a359937396f3cc
 
 **Hardening:** fuzz 2026-10-10 (OPCUA_FUZZ: `opcua-session` / `opcua-secure` — a recorded client conversation, SecurityPolicy None resp. Basic256Sha256 SignAndEncrypt, replayed with one chunk damaged / dropped / duplicated / swapped / replaced — clean at `.scale` 16 = 12,500 runs each, a rig per run; the DER harness and `fuzzConnection` are unchanged) · ct 2026-10-10 (ctgrind: channel nonces through deriveKeys 0; keys + body through sign/encrypt and decrypt/verify 14 in-file = the HMAC verdict and post-MAC padding/length handling) · panic 2026-12-22 (all eight source files, both roles: use after free in CreateSession / CreateSubscription and two double frees fixed, caller-contract asserts and unreachables are errors, clock and configuration arithmetic cannot trap)
 **Performance:** not measured
@@ -521,6 +521,8 @@ Server side, deliberately out of scope for this part — each is a Bad status, n
 - **Oracle MIXED** — anchored for some paths, self for others — the evidence below names which.
 
 **What the tests actually contain.** P-SHA256/AES KAT EXTERNAL; binary framing self round-trip; open62541 interop skips if unreachable
+
+**Mutation delta 2026-12-23** (the lines the no-panic follow-up changed): 7 mutants, 6 killed, 1 equivalent. The equivalent one differs only where the original panics.
 
 ## Backlog / deferred
 

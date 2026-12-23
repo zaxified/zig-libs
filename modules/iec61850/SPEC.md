@@ -6,7 +6,7 @@
 
 **Scope:** core — libiec61850 v1.6.2.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (2371/2470, 99 eq) · src 572fa5ab9e0e5f6d
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (2371/2470, 99 eq) · src 451e76ad7fba288e
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC61850_FUZZ) · ct n/a — no authentication in scope (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: scl.resolve work and memory are bounded (a ~1 KiB SCL document with a fanned-out DAG type graph used 3 GB and minutes), TooLarge is returned beyond max_nodes)
 
@@ -521,6 +521,8 @@ are checked against this module's own client decoders, not against a third-party
 
 **Caller's clock (2026-12-23).** Timers add a `u32` timeout to the caller's `u64` millisecond clock with a plain
 `+`. A monotonic clock comes within 2^32 ms of `maxInt(u64)` after 584 million years: not guarded.
+
+**Source re-pin 2026-12-23 (no run, `572fa5ab9e0e5f6d` → `451e76ad7fba288e`):** comments only; no mutated line changed behaviour.
 
 ## Backlog / deferred
 
