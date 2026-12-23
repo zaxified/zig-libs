@@ -1125,7 +1125,11 @@ pub const Blinding = struct {
         out.* = .{ .neg_b = scalarmod.field_order - b, .b_g = bg.affineCoordinates(), .f = f, .f2 = f2, .f3 = f2.mul(f) };
     }
 
-    /// A fresh state from 32 bytes of `io`'s randomness.
+    /// A fresh state from 32 bytes of `io.random`. That call has no error, and
+    /// without entropy it may return a guessable seed: then the results are
+    /// still right and no key or nonce is touched, but the blinding hides
+    /// nothing. A caller that must know fills the seed with `io.randomSecure`
+    /// and calls `fromSeedInto`.
     pub fn random(out: *Blinding, io: std.Io) void {
         var seed: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);

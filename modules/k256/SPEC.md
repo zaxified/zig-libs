@@ -512,7 +512,6 @@ undefined behaviour.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Blinding.random` draws from `io.random`** — it has no error channel for missing entropy. The value only blinds a side channel; no key or nonce comes from it.
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `secp256k1_jdouble`/`secp256k1_jadd`, `bignum_mul_p256k1`/`bignum_sqr_p256k1`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - *BOUNCED (hardware):* **aarch64 field asm**: arm64 (Lightning nodes on ARM boards, phones) runs the portable limb-level
   path only; decred's package ships amd64 assembly, libsecp256k1 has 32/64-bit generic and ARM asm.
