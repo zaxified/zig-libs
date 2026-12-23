@@ -1963,7 +1963,7 @@ test "quic: a HelloRetryRequest that asks for nothing new, for something never o
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
     var g: Genuine = undefined;
-    try g.make(w, .{}, 203);
+    try g.make(w, .{ .suites = &.{.aes_128_gcm_sha256} }, 203); // the suite of `head`, whatever the client prefers here
     const illegal = error.TlsIllegalParameter;
     const head = "\x03\x03" ++ tls.hello_retry_request_sequence ++ "\x00\x13\x01\x00";
     const vers = comptime ext(43, "\x03\x04");
@@ -2319,14 +2319,14 @@ test "quic: a server that answers an offer wrongly -- its PSK under another hash
     o.early_data = true;
     o.alpn_protocols = &.{ "h3", "other" };
     {
-        const p: *Peer = try .create(w, .{ .tickets = true, .early = true });
+        const p: *Peer = try .create(w, .{ .tickets = true, .early = true, .suites = &.{.aes_128_gcm_sha256} });
         defer p.destroy();
         _ = try connect(&c, p, &o, .whole);
         c.deinit();
     }
     const kept = storage;
     // The server's flight for the resumption.
-    const p: *Peer = try .create(w, .{ .tickets = true, .early = true });
+    const p: *Peer = try .create(w, .{ .tickets = true, .early = true, .suites = &.{.aes_128_gcm_sha256} });
     defer p.destroy();
     try c.initInto(&o, buffers(&o));
     _ = try p.server.quicFeed(.initial, c.output().?.data);
@@ -2579,7 +2579,7 @@ test "quic: README.md's example -- a handshake to the end, and one that is refus
     defer w.destroy();
     const entropy = entropyOf(400);
     for (0..2) |round| {
-        const p: *Peer = try .create(w, .{});
+        const p: *Peer = try .create(w, .{ .suites = &.{.aes_128_gcm_sha256} });
         defer p.destroy();
         var o = w.options(&entropy);
         if (round == 1) o.host = .{ .explicit = "other.example" };
