@@ -369,7 +369,7 @@ pub const module_list = [_]Module{
     .{ .name = "tz", .libs = &.{"format"}, .deps = &.{"datefmt"}, .test_deps = &.{"testkit"} },
     .{ .name = "pollworker", .libs = &.{"os"}, .deps = &.{"stopsignal"} },
     .{ .name = "ipcbus", .libs = &.{"os"}, .deps = &.{"framing"} },
-    .{ .name = "csvstream", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
+    .{ .name = "csvstream", .libs = &.{"format"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "csvsafe", .libs = &.{"format"}, .deps = &.{"csvstream"} },
     .{ .name = "numparse", .libs = &.{"format"}, .deps = &.{ "decimal", "localeid" } },
     .{ .name = "fontsubset", .libs = &.{"format"}, .deps = &.{"brotli"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents

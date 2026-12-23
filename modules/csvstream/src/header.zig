@@ -8,6 +8,7 @@
 //! Provenance: original work of the zig-libs authors (MIT).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 
 /// Captured header: owned copies of the column names plus a name→index map.
 /// `init`'s `fields` (e.g. the output of `splitFields`) are copied, so the
@@ -15,20 +16,32 @@ const std = @import("std");
 /// after `init` returns.
 pub const Header = struct {
     names: [][]u8,
-    index: std.StringHashMap(usize),
+    /// Name -> column. Hashed under a key drawn per header: the file chooses
+    /// the names.
+    index: Index,
     alloc: std.mem.Allocator,
+
+    pub const Index = std.HashMap([]const u8, usize, keyedhash.StringContext, std.hash_map.default_max_load_percentage);
 
     /// Copies `fields` (column names, in order) and builds the name→index
     /// map. On a duplicate name, the LAST occurrence's index wins (matches
     /// typical hash-map upsert semantics; callers with strict-uniqueness
     /// requirements should check `names.len == index.count()` themselves).
+    ///
+    /// The index's key comes from addresses (`keyedhash.Key.fromAddress`, read
+    /// its limits there); `initKeyed` takes one from an `Io`.
     pub fn init(alloc: std.mem.Allocator, fields: []const []const u8) !Header {
+        return initKeyed(alloc, fields, .fromAddress(@intFromPtr(fields.ptr)));
+    }
+
+    /// `init` with the index hashed under `key`.
+    pub fn initKeyed(alloc: std.mem.Allocator, fields: []const []const u8, key: keyedhash.Key) !Header {
         const names = try alloc.alloc([]u8, fields.len);
         errdefer alloc.free(names);
         var copied: usize = 0;
         errdefer for (names[0..copied]) |n| alloc.free(n);
 
-        var index = std.StringHashMap(usize).init(alloc);
+        var index = Index.initContext(alloc, .{ .key = key });
         errdefer index.deinit();
         // `@intCast` is not a guard: `Header.init` is public and takes an
         // arbitrary slice, so in ReleaseFast a length past 2^32 truncated
@@ -170,4 +183,32 @@ test "validateArity: a LONG row is a mismatch too" {
     var h = try Header.init(t.allocator, &.{ "a", "b" });
     defer h.deinit();
     try t.expectError(error.FieldCountMismatch, h.validateArity(&.{ "1", "2", "3" }));
+}
+
+test "hash flooding: column names chosen to collide stay cheap" {
+    const n = 2000;
+    const names = try t.allocator.alloc([8]u8, n);
+    defer t.allocator.free(names);
+    const fields = try t.allocator.alloc([]const u8, n);
+    defer t.allocator.free(fields);
+    // Names that share the low 12 bits of the unseeded Wyhash this index used.
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &name) & 0xfff != 0) continue;
+        names[have] = name;
+        fields[have] = &names[have];
+        have += 1;
+    }
+    keyedhash.test_compares = 0;
+    var h = try Header.init(t.allocator, fields);
+    defer h.deinit();
+    for (fields, 0..) |f, col| try t.expectEqual(@as(?usize, col), h.indexOf(f));
+    try t.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 2 * n);
 }

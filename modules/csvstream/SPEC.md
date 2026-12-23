@@ -205,6 +205,12 @@ Known limits a caller relies on:
 - **The writer can emit what the default reader cannot read back as one record**: a field with an embedded `\n`/`\r`
   is valid RFC 4180, but only `.span` mode reads it as one record (a permanent, documented asymmetry of the default mode).
 
+**Colliding column names.** `Header.index` is a `std.HashMap` under SipHash-1-3
+(`keyedhash`), since the file chooses the names: `StreamReader.readHeader` draws
+the key from its `Io`, `Header.init` from addresses (`initKeyed` takes one).
+Under std's fixed Wyhash, names chosen to collide cost the square of their
+number.
+
 ## Verification
 
 Run `scripts/modtest csvstream` (headless). `root.zig` carries aggregators (`test { _ = line; … }`) so every
