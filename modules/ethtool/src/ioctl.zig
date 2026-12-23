@@ -168,11 +168,15 @@ pub const DriverStats = struct {
         return s.values.len;
     }
 
+    /// `index` below `count()`; a larger one panics, in every build mode.
     pub fn name(s: DriverStats, index: usize) []const u8 {
+        if (index >= s.count() or index >= s.name_bytes.len / gstring_len) @panic("DriverStats.name: index out of range");
         return trim(s.name_bytes[index * gstring_len ..][0..gstring_len]);
     }
 
+    /// `index` below `count()`; a larger one panics, in every build mode.
     pub fn value(s: DriverStats, index: usize) u64 {
+        if (index >= s.count()) @panic("DriverStats.value: index out of range");
         return s.values[index];
     }
 

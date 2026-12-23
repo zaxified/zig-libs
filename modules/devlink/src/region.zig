@@ -85,11 +85,11 @@ pub const Region = struct {
     snapshot_count: u8 = 0,
 
     pub fn name(r: *const Region) []const u8 {
-        return r.name_buf[0..r.name_len];
+        return r.name_buf[0..@min(r.name_len, r.name_buf.len)];
     }
 
     pub fn snapshots(r: *const Region) []const u32 {
-        return r.snapshot_ids[0..r.snapshot_count];
+        return r.snapshot_ids[0..@min(r.snapshot_count, r.snapshot_ids.len)];
     }
 
     pub fn hasSnapshot(r: *const Region, id: u32) bool {

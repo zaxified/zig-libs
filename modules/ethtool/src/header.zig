@@ -180,7 +180,7 @@ pub const Device = struct {
     name_len: u8 = 0,
 
     pub fn name(d: *const Device) []const u8 {
-        return d.name_buf[0..d.name_len];
+        return d.name_buf[0..@min(d.name_len, d.name_buf.len)];
     }
 };
 

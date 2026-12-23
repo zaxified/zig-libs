@@ -387,6 +387,8 @@ pub fn appendNameList(
     try appendFlag(gpa, list, uapi.BITSET.NOMASK);
     const bits = try codec.nestBegin(gpa, list, uapi.BITSET.BITS | codec.NLA_F_NESTED);
     for (names) |n| {
+        // The kernel reads the string up to the NUL, so it would name another bit.
+        if (std.mem.findScalar(u8, n, 0) != null) return error.InvalidRequest;
         const bit = try codec.nestBegin(gpa, list, uapi.BITSET_BITS.BIT | codec.NLA_F_NESTED);
         codec.appendAttrString(gpa, list, uapi.BITSET_BIT.NAME, n) catch |e| switch (e) {
             error.AttrTooLong => return error.InvalidRequest,
@@ -415,6 +417,7 @@ pub fn appendNamedValues(
     const nest = try codec.nestBegin(gpa, list, attr_type | codec.NLA_F_NESTED);
     const bits = try codec.nestBegin(gpa, list, uapi.BITSET.BITS | codec.NLA_F_NESTED);
     for (entries) |e| {
+        if (std.mem.findScalar(u8, e.name, 0) != null) return error.InvalidRequest;
         const bit = try codec.nestBegin(gpa, list, uapi.BITSET_BITS.BIT | codec.NLA_F_NESTED);
         codec.appendAttrString(gpa, list, uapi.BITSET_BIT.NAME, e.name) catch |err| switch (err) {
             error.AttrTooLong => return error.InvalidRequest,
@@ -1021,4 +1024,12 @@ test "the compact bitset ceiling is pinned at the value, not near it" {
         error.InvalidRequest,
         appendCompact(gpa, &list, uapi.FEATURES.WANTED, max_bits + 1, words_over, null),
     );
+}
+
+test "a bit name with a NUL is refused instead of naming the bit before the NUL" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try testing.expectError(error.InvalidRequest, appendNameList(gpa, &list, 3, &.{ "rmon", "eth-mac\x00x" }));
+    try testing.expectError(error.InvalidRequest, appendNamedValues(gpa, &list, 3, &.{.{ .name = "tso\x00", .on = false }}));
 }

@@ -486,19 +486,16 @@ Checked, by group:
 - The `unreachable`s are internal: the hard-coded family name, a flag attribute, the six-byte
   SecureOn password. No source change.
 
+## Dumps and the command socket (2026-12-23)
+
+As in `netlink`: a dump marked `NLM_F_DUMP_INTR` is read to its `NLMSG_DONE` and reported as
+`InconsistentDump` (no restart here: neither family's dump handlers set a consistency sequence
+on the development kernel, so the caller asks again), and an `NLMSG_DONE` carrying an errno is
+that error. A walk given up part way leaves the kernel's dump running, which answers the next
+dump with `EBUSY`; every send first reads off what is queued, without blocking (the kernel
+queues the next part inside each receive). One place, whatever ended the walk.
+
 ## Backlog / deferred
-
-No-panic sweep 2026-12-22 (LOW, not fixed):
-
-- `DriverStats.name(i)`/`value(i)` index without a check: `i >= count()` is the caller's error and
-  unchecked in ReleaseFast.
-- A bit name with an embedded NUL (`appendNamedValues`, `appendNameList`) reaches the kernel cut at
-  the NUL, naming another bit.
-- A dump the kernel marks `NLM_F_DUMP_INTR` is returned as complete.
-- A walk given up part way (a malformed message) leaves the kernel's dump open on the socket.
-- A struct built by hand with a length above its buffer (`header.Device.name_len`, the PHY name
-  lengths) makes its accessor slice past it.
-- `Ethtool.raw` with 4 GiB of attributes overflows the netlink length field.
 
 Reachable through `Ethtool.raw`, not modelled; all fit CONVENTIONS §2 (netlink over raw syscalls, no libc).
 

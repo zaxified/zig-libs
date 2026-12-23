@@ -476,17 +476,16 @@ Checked, by group:
 - The `unreachable`s are internal: the hard-coded family name in `mapResolve`, the empty payload
   of a flag attribute. No source change.
 
+## Dumps and the command socket (2026-12-23)
+
+As in `netlink`: a dump marked `NLM_F_DUMP_INTR` is read to its `NLMSG_DONE` and reported as
+`InconsistentDump` (no restart here: neither family's dump handlers set a consistency sequence
+on the development kernel, so the caller asks again), and an `NLMSG_DONE` carrying an errno is
+that error. A walk given up part way leaves the kernel's dump running, which answers the next
+dump with `EBUSY`; every send first reads off what is queued, without blocking (the kernel
+queues the next part inside each receive). One place, whatever ended the walk.
+
 ## Backlog / deferred
-
-No-panic sweep 2026-12-22 (LOW, not fixed):
-
-- A dump the kernel marks `NLM_F_DUMP_INTR` is returned as complete (`netlink` restarts such a
-  dump; devlink's own dump handlers set no consistency sequence).
-- A walk given up part way (a malformed message) leaves the kernel's dump open on the socket: the
-  next dump on it can answer `Busy`.
-- A struct built by hand with a length above its buffer (`param.Bytes.len`, `name_len`,
-  `snapshot_count`) makes its accessor slice past it; `Bytes.from` is the checked constructor.
-- `Devlink.raw` with 4 GiB of attributes overflows the netlink length field.
 
 Everything below is reachable through `Devlink.raw`; none of it is blocked by a design decision here. Ranked by the
 survey's value to an operator or fleet agent; all fit CONVENTIONS §2 (pure Zig, no libc).

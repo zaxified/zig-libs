@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING:** `RequestError` gains `InconsistentDump`: a dump the kernel marks `NLM_F_DUMP_INTR` was returned as complete. Ask again.
+- **2026-12-23** — Fix: an `NLMSG_DONE` that carries an errno (the dump died part way) is that error; the partial list was returned as complete.
+- **2026-12-23** — Fix: a dump given up part way no longer makes the next one `Busy`: what is queued on the command socket is read off before a request is sent. Accessors of a hand-built struct stop at their buffer.
+- **2026-12-23** — **BEHAVIOURAL:** `raw` refuses attributes the netlink length field cannot count with `InvalidRequest`.
+- **2026-12-23** — **BEHAVIOURAL:** a bit name with a NUL (`appendNameList`, `appendNamedValues`) is `InvalidRequest`; it named the bit before the NUL. `DriverStats.name`/`value` panic on an index past `count()` in every build mode.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** first whole-module mutation run (737/781, 44 eq); 48 tests in `src/mutation_test.zig`, `client.zig` and `ioctl.zig`. Test only.
 - **2026-11-21** — **NEW: PHY list and tunnel offload info.** `Ethtool.phy` (`Phy`) and `tunnelInfo` (`TunnelInfo`, `buildPhy`, `buildTunnelInfo`).
 - **2026-11-21** — **NEW: timestamping configuration and TSINFO statistics.** `Ethtool.tsConfig` / `setTsConfig` (`TsConfig`, `TsConfigSet`), `tsInfoStats`; `TsInfo` gains the fields `stats`, `provider`, `source` and `phy_index` (`TsStats`, `TsProvider`).

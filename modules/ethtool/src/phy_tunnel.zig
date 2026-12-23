@@ -35,16 +35,16 @@ pub const Phy = struct {
     downstream_sfp_len: u8 = 0,
 
     pub fn driverName(p: *const Phy) []const u8 {
-        return p.drvname_buf[0..p.drvname_len];
+        return p.drvname_buf[0..@min(p.drvname_len, p.drvname_buf.len)];
     }
     pub fn name(p: *const Phy) []const u8 {
-        return p.name_buf[0..p.name_len];
+        return p.name_buf[0..@min(p.name_len, p.name_buf.len)];
     }
     pub fn upstreamSfpName(p: *const Phy) []const u8 {
-        return p.upstream_sfp_buf[0..p.upstream_sfp_len];
+        return p.upstream_sfp_buf[0..@min(p.upstream_sfp_len, p.upstream_sfp_buf.len)];
     }
     pub fn downstreamSfpName(p: *const Phy) []const u8 {
-        return p.downstream_sfp_buf[0..p.downstream_sfp_len];
+        return p.downstream_sfp_buf[0..@min(p.downstream_sfp_len, p.downstream_sfp_buf.len)];
     }
 };
 
