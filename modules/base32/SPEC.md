@@ -124,7 +124,10 @@ Run: `scripts/modtest base32`; the deterministic fuzz driver: `BASE32_FUZZ=<runs
 Custom or Crockford / z-base-32 / Geohash alphabets and `map01` (Python's hand-typed 0/1 mapping) are not provided: the
 module is the two RFC 4648 alphabets (see *What this module is, and what it is not*).
 
-**Length arithmetic (2026-12-23).** `encodedLen` saturates at `maxInt(usize)`, so a 32-bit target refuses a length it cannot represent; a `Decoder` saturates its position and padding count and wraps its symbol count, which is only read modulo 8.
+**Length arithmetic (2026-12-23).** `encodedLen` saturates at `maxInt(usize)`, so a 32-bit target refuses a length it
+cannot represent. A `Decoder` counts its position, symbols and padding with plain `usize` additions: only a stream of
+more than 4 GiB on a 32-bit target overflows them, and the module declares 64-bit targets only. Saturating them
+changed the code the constant-time check measures, for an input no declared target can reach.
 
 ## Backlog / deferred
 
