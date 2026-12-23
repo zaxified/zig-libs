@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! What the stream buffers allocate from: chunks of one size with a capped free list, and a small
-//! ring deque. A chunk that held user data is wiped before it is reused or freed.
+//! What the streams allocate from: chunks of one size and a few sizes of small blocks (stream state,
+//! short lists), each with a capped free list so that a warm connection does not call the allocator
+//! per packet, and a small ring deque. A chunk that held user data is wiped before it is reused or
+//! freed.
 
 const std = @import("std");
 
@@ -15,6 +17,14 @@ pub const Pool = struct {
     free_count: u32 = 0,
     /// Chunks handed out and not yet given back.
     used: usize = 0,
+    /// Small blocks kept for reuse, one list per size; a list takes the size of the first block
+    /// given to it.
+    small: [small_classes]Small = @splat(.{}),
+
+    /// Blocks up to this size are kept.
+    pub const small_max = 256;
+    const small_classes = 6;
+    const Small = struct { size: usize = 0, count: u32 = 0, free: ?*Node = null };
 
     const Node = struct { next: ?*Node };
     const alignment: std.mem.Alignment = .of(Node);
@@ -39,6 +49,46 @@ pub const Pool = struct {
             p.gpa.free(raw[0..p.chunk_size]);
         }
         p.free_count = 0;
+        for (&p.small) |*l| {
+            while (l.free) |n| {
+                l.free = n.next;
+                const raw: [*]align(alignment.toByteUnits()) u8 = @ptrCast(n);
+                p.gpa.free(raw[0..l.size]);
+            }
+            l.count = 0;
+        }
+    }
+
+    /// `n` items of `T`, from the free list of that size if it has one.
+    pub fn alloc(p: *Pool, comptime T: type, n: usize) error{OutOfMemory}![]T {
+        comptime std.debug.assert(@alignOf(T) <= alignment.toByteUnits() and @sizeOf(T) >= @sizeOf(Node));
+        const size = n * @sizeOf(T);
+        for (&p.small) |*l| if (l.size == size) if (l.free) |node| {
+            l.free = node.next;
+            l.count -= 1;
+            const items: [*]T = @ptrCast(@alignCast(node));
+            return items[0..n];
+        };
+        const raw = try p.gpa.alignedAlloc(u8, alignment, size);
+        const items: [*]T = @ptrCast(@alignCast(raw.ptr));
+        return items[0..n];
+    }
+
+    /// What `alloc` gave. It held no user data: only pointers, offsets and lengths.
+    pub fn release(p: *Pool, comptime T: type, items: []T) void {
+        const size = items.len * @sizeOf(T);
+        const raw: [*]align(alignment.toByteUnits()) u8 = @ptrCast(@alignCast(items.ptr));
+        if (size <= small_max) for (&p.small) |*l| {
+            if (l.size == 0) l.size = size;
+            if (l.size != size) continue;
+            if (l.count == p.max_free) break;
+            const node: *Node = @ptrCast(raw);
+            node.next = l.free;
+            l.free = node;
+            l.count += 1;
+            return;
+        };
+        p.gpa.free(raw[0..size]);
     }
 
     pub fn get(p: *Pool) error{OutOfMemory}![*]u8 {
@@ -69,7 +119,7 @@ pub const Pool = struct {
     }
 };
 
-/// A ring of `T`. Its storage is freed when it runs empty, so an idle stream holds none.
+/// A ring of `T`. Its storage goes back to the pool when it runs empty, so an idle stream holds none.
 pub fn Deque(comptime T: type) type {
     return struct {
         ptr: [*]T = undefined,
@@ -81,8 +131,8 @@ pub fn Deque(comptime T: type) type {
         pub const empty: Self = .{};
 
         /// The caller has taken care of what the items own.
-        pub fn deinit(d: *Self, gpa: std.mem.Allocator) void {
-            if (d.cap != 0) gpa.free(d.ptr[0..d.cap]);
+        pub fn deinit(d: *Self, pool: *Pool) void {
+            if (d.cap != 0) pool.release(T, d.ptr[0..d.cap]);
             d.* = .empty;
         }
 
@@ -91,31 +141,31 @@ pub fn Deque(comptime T: type) type {
             return &d.ptr[(d.head + i) & (d.cap - 1)];
         }
 
-        fn reserve(d: *Self, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        fn reserve(d: *Self, pool: *Pool) error{OutOfMemory}!void {
             if (d.len < d.cap) return;
             const cap: u32 = if (d.cap == 0) 2 else d.cap * 2;
-            const new = try gpa.alloc(T, cap);
+            const new = try pool.alloc(T, cap);
             for (0..d.len) |i| new[i] = d.at(@intCast(i)).*;
-            if (d.cap != 0) gpa.free(d.ptr[0..d.cap]);
+            if (d.cap != 0) pool.release(T, d.ptr[0..d.cap]);
             d.ptr = new.ptr;
             d.cap = cap;
             d.head = 0;
         }
 
         /// Puts `v` before the item at `i`; `i == len` appends.
-        pub fn insert(d: *Self, gpa: std.mem.Allocator, i: u32, v: T) error{OutOfMemory}!void {
-            try d.reserve(gpa);
+        pub fn insert(d: *Self, pool: *Pool, i: u32, v: T) error{OutOfMemory}!void {
+            try d.reserve(pool);
             d.len += 1;
             var j = d.len - 1;
             while (j > i) : (j -= 1) d.at(j).* = d.at(j - 1).*;
             d.at(i).* = v;
         }
 
-        pub fn popFront(d: *Self, gpa: std.mem.Allocator) void {
+        pub fn popFront(d: *Self, pool: *Pool) void {
             std.debug.assert(d.len != 0);
             d.head = (d.head + 1) & (d.cap - 1);
             d.len -= 1;
-            if (d.len == 0) d.deinit(gpa);
+            if (d.len == 0) d.deinit(pool);
         }
     };
 }
@@ -151,17 +201,42 @@ test "pool: chunks come back wiped, the free list is capped" {
 }
 
 test "deque: insert anywhere, pop the front, give the storage back" {
-    var d: Deque(u32) = .empty;
-    defer d.deinit(testing.allocator);
-    for (0..9) |i| try d.insert(testing.allocator, d.len, @intCast(i));
-    d.popFront(testing.allocator);
-    d.popFront(testing.allocator);
-    try d.insert(testing.allocator, d.len, 9);
-    try d.insert(testing.allocator, 0, 100);
-    try d.insert(testing.allocator, 3, 101);
-    const want = [_]u32{ 100, 2, 3, 101, 4, 5, 6, 7, 8, 9 };
+    var p = Pool.init(testing.allocator, .{});
+    defer p.deinit();
+    var d: Deque(u64) = .empty;
+    defer d.deinit(&p);
+    for (0..9) |i| try d.insert(&p, d.len, i);
+    d.popFront(&p);
+    d.popFront(&p);
+    try d.insert(&p, d.len, 9);
+    try d.insert(&p, 0, 100);
+    try d.insert(&p, 3, 101);
+    const want = [_]u64{ 100, 2, 3, 101, 4, 5, 6, 7, 8, 9 };
     try testing.expectEqual(@as(u32, want.len), d.len);
     for (want, 0..) |w, i| try testing.expectEqual(w, d.at(@intCast(i)).*);
-    while (d.len != 0) d.popFront(testing.allocator);
+    while (d.len != 0) d.popFront(&p);
     try testing.expectEqual(@as(u32, 0), d.cap);
+}
+
+test "pool: small blocks are reused by size, up to the cap" {
+    var p = Pool.init(testing.allocator, .{ .max_free = 2 });
+    defer p.deinit();
+    const a = try p.alloc(u64, 4);
+    const b = try p.alloc(u64, 4);
+    const c = try p.alloc(u64, 4);
+    const other = try p.alloc(u64, 8);
+    const big = try p.alloc(u64, 33);
+    p.release(u64, a);
+    p.release(u64, b);
+    p.release(u64, c);
+    p.release(u64, big);
+    p.release(u64, other);
+    try testing.expectEqual(@as(u32, 2), p.small[0].count);
+    try testing.expectEqual(@as(usize, 64), p.small[1].size);
+    try testing.expectEqual(@as(u32, 1), p.small[1].count);
+    try testing.expectEqual(b.ptr, (try p.alloc(u64, 4)).ptr);
+    try testing.expectEqual(a.ptr, (try p.alloc(u64, 4)).ptr);
+    try testing.expectEqual(@as(u32, 0), p.small[0].count);
+    p.release(u64, a);
+    p.release(u64, b);
 }

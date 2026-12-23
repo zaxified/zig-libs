@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Performance: the pool keeps freed stream state and short lists for reuse, so a
+  warm connection does not call the allocator per packet or per stream.
 - **2026-12-23** — ADDITIVE: `streams`, the streams of one connection: state machines of RFC 9000
   §3, flow control in both directions, stream limits, RFC 9218 scheduling, events, and the frames of
   a packet as an 8-octet record. No connection yet.

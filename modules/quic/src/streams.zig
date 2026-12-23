@@ -290,7 +290,7 @@ pub const Streams = struct {
             for (k.list.items) |st| {
                 st.recv.deinit(s.pool);
                 st.send.deinit(s.pool);
-                gpa.destroy(st);
+                s.pool.release(Stream, @as(*[1]Stream, st));
             }
             k.list.deinit(gpa);
         }
@@ -371,7 +371,7 @@ pub const Streams = struct {
         const gpa = s.pool.gpa;
         const list = &s.kinds[@intCast(id & 3)].list;
         try list.ensureUnusedCapacity(gpa, 1);
-        const st = try gpa.create(Stream);
+        const st = &(try s.pool.alloc(Stream, 1))[0];
         const size: u32 = if (s.isLocal(id))
             s.config.stream_data_bidi_local
         else if (id & 2 == 0)
@@ -435,7 +435,7 @@ pub const Streams = struct {
         st.recv.deinit(s.pool);
         st.send.deinit(s.pool);
         _ = k.list.orderedRemove(position(k.list.items, st.id));
-        s.pool.gpa.destroy(st);
+        s.pool.release(Stream, @as(*[1]Stream, st));
         if (!local) {
             k.closed += 1;
             s.checkStreamCredit(dir);

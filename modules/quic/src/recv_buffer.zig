@@ -132,7 +132,7 @@ pub const RecvBuffer = struct {
             const i = b.find(index);
             if (i == b.chunks.len or b.chunks.at(i).index != index) {
                 const ptr = try pool.get();
-                b.chunks.insert(pool.gpa, i, .{ .index = index, .ptr = ptr }) catch |err| {
+                b.chunks.insert(pool, i, .{ .index = index, .ptr = ptr }) catch |err| {
                     pool.put(ptr, 0);
                     return err;
                 };
@@ -172,7 +172,7 @@ pub const RecvBuffer = struct {
         const c = b.chunks.at(0).*;
         // Nothing was written at or beyond `high`.
         pool.put(c.ptr, b.high() -| c.index * pool.chunk_size);
-        b.chunks.popFront(pool.gpa);
+        b.chunks.popFront(pool);
     }
 
     fn dropData(b: *RecvBuffer, pool: *Pool) void {

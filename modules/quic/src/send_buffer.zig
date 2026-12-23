@@ -87,7 +87,7 @@ pub const SendBuffer = struct {
                 }
             }
             const chunk = pool.get() catch |err| return if (done != 0) done else err;
-            b.pieces.insert(pool.gpa, b.pieces.len, .{ .offset = b.end, .len = 0, .ptr = chunk, .owned = true }) catch |err| {
+            b.pieces.insert(pool, b.pieces.len, .{ .offset = b.end, .len = 0, .ptr = chunk, .owned = true }) catch |err| {
                 pool.put(chunk, 0);
                 return if (done != 0) done else err;
             };
@@ -99,7 +99,7 @@ pub const SendBuffer = struct {
     /// is called.
     pub fn writeBorrowed(b: *SendBuffer, pool: *Pool, data: []const u8, release: Release) error{OutOfMemory}!void {
         std.debug.assert(data.len != 0);
-        try b.pieces.insert(pool.gpa, b.pieces.len, .{ .offset = b.end, .len = data.len, .ptr = data.ptr, .owned = false, .release = release });
+        try b.pieces.insert(pool, b.pieces.len, .{ .offset = b.end, .len = data.len, .ptr = data.ptr, .owned = false, .release = release });
         b.end += data.len;
     }
 
@@ -109,7 +109,7 @@ pub const SendBuffer = struct {
         while (b.pieces.len != 0) {
             const p = b.pieces.at(0).*;
             if (p.offset + p.len > below) break;
-            b.pieces.popFront(pool.gpa);
+            b.pieces.popFront(pool);
             if (p.owned) {
                 freed += @intCast(p.len);
                 pool.put(@constCast(p.ptr), p.len);

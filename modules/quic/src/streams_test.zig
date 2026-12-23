@@ -923,7 +923,9 @@ test "memory of the whole connection: one octet at every chunk boundary of the w
     // The connection closes: everything goes back, the pool keeps its cap of chunks.
     o.s.deinit();
     try testing.expectEqual(@as(usize, 0), o.pool.used);
-    try testing.expectEqual(@as(usize, 64 * 2048), live(&count));
+    // The free chunks, and a few small blocks: at most `max_free` of each size.
+    try testing.expect(live(&count) >= 64 * 2048);
+    try testing.expect(live(&count) <= 64 * 2048 + 6 * 64 * Pool.small_max);
     o.pool.deinit();
     try testing.expectEqual(@as(usize, 0), live(&count));
 }
@@ -970,6 +972,32 @@ test "buffers are wiped before they are reused" {
         chunks += 1;
     }
     try testing.expectEqual(@as(usize, 2), chunks);
+}
+
+test "a warm connection does not call the allocator per packet" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var o: One = undefined;
+    o.init(count.allocator(), .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const x: [1150]u8 = @splat('x');
+    var p: Sent = .{};
+    var offset: u62 = 0;
+    var warm: usize = 0;
+    for (0..200) |i| {
+        // A request and its answer, each on a stream that ends.
+        const id = try s.openStream(.bidi);
+        _ = try s.write(id, &x);
+        try s.finish(id);
+        try flushOne(s, &p, 1200);
+        try ok(s, data(@backingInt(id), 0, &x, true));
+        s.consume(id, x.len);
+        drainEvents(s);
+        offset += x.len;
+        if (i == 50) warm = count.allocations;
+    }
+    try testing.expectEqual(warm, count.allocations);
+    try testing.expectEqual(@as(usize, 0), s.kinds[0].list.items.len);
 }
 
 // ── allocation failure ──────────────────────────────────────────────────
