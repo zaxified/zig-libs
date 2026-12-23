@@ -824,7 +824,9 @@ pub const Options = struct {
     /// on 1xx, nor on 421: a client must ignore it there (RFC 7838 section 6).
     /// `bind` refuses an empty value, or one that cannot be a field value
     /// (CR, LF, NUL, another control octet), with `error.InvalidOptions`.
-    /// The value's syntax is not checked. Null (default) = not sent.
+    /// The value's syntax is not checked. Null (default) = not sent. A handler
+    /// leaves it off one response with `rw.alt_svc = null`. `ProxyHandler`
+    /// does not relay a backend's `Alt-Svc`.
     alt_svc: ?[]const u8 = null,
     kernel_backlog: u31 = 128,
     /// SO_REUSEADDR, as Go sets on every listener: a restart can bind while
@@ -2547,6 +2549,11 @@ pub const StreamOptions = struct {
     /// handshake is not complete. It marks every request this stream or
     /// `serveStep` call reads. `h2_server.Options` has no such mark: take no
     /// early data on an HTTP/2 connection.
+    ///
+    /// With `serveStream` or `serveByAlpn` that includes the requests sent
+    /// after the handshake, so a route guarded by `requireNoEarlyData` answers
+    /// 425 to the client's retry on the same connection too. Only a `serveStep`
+    /// caller can drop the mark, once the early octets it buffered are read.
     early_data: bool = false,
     /// Request line longer than this → 414 (see `Options`). null = no
     /// extra bound (the head buffer still applies).
@@ -3367,6 +3374,7 @@ pub const Request = struct {
     /// both. The socket server never sets it: `bind` refuses a TLS listener
     /// that would take 0-RTT (`Options.tls`). Over your own TLS stream, set
     /// `StreamOptions.early_data` (HTTP/1.1) or keep 0-RTT off.
+    /// `ProxyHandler` forwards such a request with `Early-Data: 1`.
     early_data: bool = false,
     /// HTTP/2 under `Options.h2_dispatcher`: how `PeerWatch` and `Hold` learn
     /// that the stream was reset or the connection ended. Null elsewhere.

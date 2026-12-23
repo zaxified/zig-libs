@@ -847,6 +847,10 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
 - **A streamed synthetic body cannot say it was canceled** (2026-12-23): `SyntheticBody.reader` reports
   `error.ReadFailed` only, so a `RoundTripper` over its own transport cannot surface `error.Canceled` from a body read.
 - **`Client.Proto` has no HTTP/3 member** (2026-12-23): a synthetic response says `.http1_1`.
+- **Public types HTTP/3 will still have to change** (2026-12-23): `Detached` is `h2_server.Detached` and holds an HTTP/2
+  `Session`, so a detached stream over HTTP/3 needs either an interface there or a second type; `RoundTripRequest.body`
+  is a slice and `round_tripper` does not carry `requestStreaming*` / `putFile*`, so a client over HTTP/3 has no
+  streamed upload and `ProxyHandler` cannot use it.
 
 ## Anchoring
 

@@ -22,6 +22,7 @@ fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
     if (req.stream_id) |id| try rw.setHeader("X-Stream", try std.mem.print(&buf, "{d}", .{id}));
     if (std.mem.eql(u8, req.path, "/own")) try rw.setHeader("Alt-Svc", "clear");
     if (std.mem.eql(u8, req.path, "/421")) rw.setStatus(421);
+    if (std.mem.eql(u8, req.path, "/none")) rw.alt_svc = null;
     if (std.mem.eql(u8, req.path, "/guard")) {
         if (!try req.requireNoEarlyData(rw)) return;
     }
@@ -46,6 +47,14 @@ test "alt_svc: h1 sends it on every final response, a handler's own wins, 421 ca
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-Protocol: h1\r\nAlt-Svc: clear\r\n" ++
         "Content-Length: 3\r\n\r\nran", rec.responses[1].raw);
     try testing.expectEqual(null, rec.responses[2].header("alt-svc"));
+}
+
+test "alt_svc: a handler leaves it off one response, the next one carries it again" {
+    var rec = try record(.{ .handler = handler, .server_name = null, .alt_svc = alt }, "GET /none HTTP/1.1\r\nHost: t\r\n\r\n" ++
+        "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    defer rec.deinit();
+    try testing.expectEqual(null, rec.responses[0].header("alt-svc"));
+    try testing.expectEqualStrings(alt, rec.responses[1].header("alt-svc").?);
 }
 
 test "alt_svc: absent by default, never on 100 Continue, and a value bind would refuse is not sent" {
