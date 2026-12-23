@@ -366,13 +366,11 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
 - **Payloads wider than `u32`:** Flatbush's payload is the item's position; callers store a `u32` record id and
   indirect through their own table (as the sibling `trie` does).
 
+**`format.Header` contracts (2026-12-23).** `encode` asserts the buffer length (the builder is its only caller and passes a whole header); `fanout` is informational and returned as stored, both stated in the doc comments.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `format.Header.encode` asserts
-  `buf.len >= header_size` (a caller contract of a pub function reached through
-  `geoindex.format`; the builder always passes a full buffer). `Header.load` does
-  not validate the informational `fanout` field (now harmless: `knnScratchLen`
-  saturates).
+Nothing open.
 
 ## No-panic sweep 2026-12-22
 

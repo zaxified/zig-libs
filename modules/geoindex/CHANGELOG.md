@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — No behaviour change: the doc comments of `format.Header.encode` and `fanout` state the contracts.
 - **2026-12-22** — **Behaviour change (no-panic sweep):** `Frozen.bbox`, `within` and `knn` return `error.Corrupt` for a buffer whose internal nodes do not tile the region above the leaves (two nodes naming the same children), which used to cost quadratic work per query and return duplicates; builder output is unaffected. `knnScratchLen` no longer traps on a header `fanout` of 0 (or on a huge `k` / `item_count`): it saturates. Delta mutation 14/16 killed, 2 equivalent.
 - **2026-12-16** — **Doc fix:** `knnScratchLen` is a working size, not the safe upper bound its doc and the README promised: a query inside a dense regular grid can need more and gets `error.ScratchTooSmall` (as before, never an over-read). `item_count` entries always suffice; a test pins a counterexample. Formula and behaviour unchanged.
 - **2026-12-16** — Whole-module mutation run (327/359, 29 equivalent or unobservable, 3 open) with 20 new tests; no behaviour change.
