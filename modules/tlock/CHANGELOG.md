@@ -5,7 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-23** — **BREAKING:** encrypting to a public key at infinity is `error.InvalidPublicKey`, a new member of
+- **2026-12-23** — **BREAKING, SECURITY (readable ciphertext):** Whoever could hand the sender the point at infinity as the
+  chain's public key made the message readable by anyone before its round. Affected: tags 2026-08-15 to 2026-12-19.
+  Encrypting to a public key at infinity is `error.InvalidPublicKey`, a new member of
   `EncryptError` (`encrypt`, `encryptSigG2` and every `age` encryption). Such a ciphertext opened with any signature. No
   chain publishes that key and `drand.parseInfo` refuses it; a caller that decoded a key itself got no refusal. The
   randomness is left untouched.

@@ -5,7 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-23** — **BREAKING:** `psSignWithSecret(sk, parameters, attributes)` computes the signing base itself; it was
+- **2026-12-23** — **BREAKING, SECURITY (forged credentials by misuse):** A requester could forge a credential when a signer
+  took the base `h` of `psSignWithSecret` from them. Affected: tags 2026-08-15 to 2026-12-19. `psSignWithSecret(sk, parameters, attributes)` computes the signing base itself; it was
   `psSignWithSecret(sk, h, attributes)`, and a caller that used one `h` for two attribute vectors gave out what forges a
   third (the hazard `signPartial` lost the same day; this is the single-key reference path). The credential is byte for
   byte the same for `h = parameters.commonBase(attributes)`. The form with a caller-chosen base is

@@ -5,7 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-23** — **BREAKING:** `encrypt` under a master public key at infinity is `error.InvalidPublicKey`, a new
+- **2026-12-23** — **BREAKING, SECURITY (readable ciphertext):** Whoever could hand the sender the point at infinity as the
+  master public key made the message readable by anyone. Affected: tags 2026-08-15 to 2026-12-19. `encrypt` under a master public key at infinity is `error.InvalidPublicKey`, a new
   member of `EncryptError`; anyone could read such a message. `setup` never makes that key, but
   `g2.fromBytesCompressed` decodes it as a valid point. `sigma` is left untouched.
 - **2026-12-22** — **BREAKING, no-panic sweep:** `encrypt` takes `sigma: *[32]u8`, zeroes it and returns `EncryptError!Ciphertext`; an all-zero sigma, which is what a used one is, is `error.UsedRandomness`. Two messages under one sigma gave away their XOR (`W = M XOR H4(sigma)`). Callers: pass a `var`, add `try`, draw a new sigma per message. Ciphertexts are unchanged.

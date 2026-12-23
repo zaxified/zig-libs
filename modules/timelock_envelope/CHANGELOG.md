@@ -5,7 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-23** — **BREAKING:** sealing to a beacon public key at infinity is `error.InvalidPublicKey`, a new member of
+- **2026-12-23** — **BREAKING, SECURITY (time lock bypass):** Whoever could hand the sender the point at infinity as the beacon
+  public key took the time lock off the envelope. Affected: tags 2026-08-15 to 2026-12-19. Sealing to a beacon public key at infinity is `error.InvalidPublicKey`, a new member of
   `SealError`, `StreamSealError` and `MultiSealError`; the time lock of such an envelope opened with any signature. The
   randomness is left untouched.
 - **2026-12-22** — **BREAKING, no-panic sweep:** one draw of randomness serves one seal. `seal` and `sealStream` take
