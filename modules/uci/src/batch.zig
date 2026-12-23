@@ -15,6 +15,7 @@
 //! directly), `revert pkg.sec[.opt]` (`UnsupportedCommand`), `delete pkg`.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const root = @import("root.zig");
 const edit = @import("edit.zig");
 const store_mod = @import("store.zig");
@@ -361,7 +362,7 @@ pub fn merge(ed: *Editor, pkg: *const Package) edit.EditError!void {
     // (a repeated name of another type is its `DuplicateSection`), a hand-built
     // Package can. The map lives on the editor's backing allocator and is gone
     // before the first change.
-    var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var seen: keyedhash.StringMap([]const u8) = .empty;
     defer seen.deinit(ed.arena.child_allocator);
     for (pkg.sections) |*s| {
         if (s.type.len == 0 or !root.validTypeChars(s.type)) return error.InvalidName;

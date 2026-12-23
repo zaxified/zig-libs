@@ -17,6 +17,7 @@
 //! the tests' expected values.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const root = @import("root.zig");
 const Allocator = std.mem.Allocator;
 const Package = root.Package;
@@ -87,7 +88,7 @@ pub const Editor = struct {
     /// Elements scanned or moved so far; `applyDelta` bounds it.
     work: u64 = 0,
     /// id -> first index with that id; valid only while `id_ok`.
-    id_map: std.StringHashMapUnmanaged(usize) = .empty,
+    id_map: keyedhash.StringMap(usize) = .empty,
     id_ok: bool = false,
     /// A rename put two sections of one name, or two options of one key, into the model (as `uci` allows): the
     /// lookups answer the first, `toPackage` merges them as a reload of the written file would.
@@ -101,7 +102,7 @@ pub const Editor = struct {
         id: []const u8,
         options: std.ArrayList(Opt),
         /// key -> first index; valid only while `omap_ok`.
-        omap: std.StringHashMapUnmanaged(usize) = .empty,
+        omap: keyedhash.StringMap(usize) = .empty,
         omap_ok: bool = false,
     };
 
@@ -622,10 +623,10 @@ pub const Editor = struct {
             type: []const u8,
             name: ?[]const u8,
             opts: std.ArrayList(Option) = .empty,
-            omap: std.StringHashMapUnmanaged(usize) = .empty,
+            omap: keyedhash.StringMap(usize) = .empty,
         };
         var outs: std.ArrayList(Out) = .empty;
-        var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+        var by_name: keyedhash.StringMap(usize) = .empty;
         for (self.sections.items) |s| {
             var at: usize = outs.items.len;
             if (s.name) |n| {
@@ -678,7 +679,7 @@ pub const Editor = struct {
         // `@type[N]`: N counts the sections of that type before this one. One
         // running count per type (sweep UC-3); rescanning the earlier sections
         // for each anonymous one was O(n^2).
-        var seen: std.StringHashMapUnmanaged(usize) = .empty;
+        var seen: keyedhash.StringMap(usize) = .empty;
         defer seen.deinit(gpa);
         for (self.sections.items) |s| {
             var ext_index: ?usize = null;

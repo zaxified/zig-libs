@@ -256,6 +256,10 @@ droppable cache and drives it only through its command line; nothing of libuci's
 - **Bounds:** a delta is held to `max_input_len`; the result to `max_total_items`
   (`toPackage`). Malformed records are `error.BadDelta` with the line they start on.
 
+**Names chosen to collide.** A config file or a delta chooses section names and
+option keys (up to `max_total_items`); every index over them is a `keyedhash`
+table (key drawn from addresses).
+
 ## Verification
 
 - Run: `scripts/modtest uci` (`zig build test-uci`); it needs no foreign tool. The tests are in `src/root.zig` (codec),

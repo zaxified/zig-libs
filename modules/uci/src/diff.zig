@@ -7,6 +7,7 @@
 //! `diffRecords(from, to)` on `from` gives `to` (up to options with no value).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const edit = @import("edit.zig");
 const Allocator = std.mem.Allocator;
 const Editor = edit.Editor;
@@ -79,9 +80,9 @@ pub fn diffRecords(gpa: Allocator, from: *const Editor, to: *const Editor, pkg_n
     if (!deltaNameOk(pkg_name)) return error.InvalidName;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    var from_ix: std.StringHashMapUnmanaged(usize) = .empty;
+    var from_ix: keyedhash.StringMap(usize) = .empty;
     defer from_ix.deinit(gpa);
-    var to_ix: std.StringHashMapUnmanaged(usize) = .empty;
+    var to_ix: keyedhash.StringMap(usize) = .empty;
     defer to_ix.deinit(gpa);
     for (from.sections.items, 0..) |s, i| {
         const g = try from_ix.getOrPut(gpa, s.id);
@@ -117,9 +118,9 @@ pub fn diffRecords(gpa: Allocator, from: *const Editor, to: *const Editor, pkg_n
         } else if (!key_only and !std.mem.eql(u8, from.sections.items[fi.?].type, ts.type)) {
             try putRec(gpa, &out, "", pkg_name, ts.id, null, ts.type);
         }
-        var fmap: std.StringHashMapUnmanaged(usize) = .empty;
+        var fmap: keyedhash.StringMap(usize) = .empty;
         defer fmap.deinit(gpa);
-        var tmap: std.StringHashMapUnmanaged(void) = .empty;
+        var tmap: keyedhash.StringMap(void) = .empty;
         defer tmap.deinit(gpa);
         if (fi) |i| for (from.sections.items[i].options.items, 0..) |o, oi| {
             const g = try fmap.getOrPut(gpa, o.key);
@@ -155,7 +156,7 @@ pub fn diffRecords(gpa: Allocator, from: *const Editor, to: *const Editor, pkg_n
 /// sections of `from` in their order, then the created ones in `to` order) into
 /// `to`'s. Sections of the longest increasing run stay; every other one is
 /// moved, in `to` order, to just after its predecessor in `to`.
-fn putMoves(gpa: Allocator, out: *std.ArrayList(u8), from: *const Editor, to: *const Editor, to_ix: *const std.StringHashMapUnmanaged(usize), pkg_name: []const u8) DiffError!void {
+fn putMoves(gpa: Allocator, out: *std.ArrayList(u8), from: *const Editor, to: *const Editor, to_ix: *const keyedhash.StringMap(usize), pkg_name: []const u8) DiffError!void {
     const n = to.sections.items.len;
     if (n < 2) return;
     const cur = try gpa.alloc(usize, n); // target index of the section at each replayed position
