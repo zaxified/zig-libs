@@ -2630,6 +2630,8 @@ const QuicMark = Marker(enum {
     extra_refused,
     resumed_case,
     early_case,
+    /// The transport parameters came by `setQuicTransportParameters`.
+    own_params,
 });
 
 fn fuzzQuic(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
@@ -2651,7 +2653,11 @@ fn fuzzQuic(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     it.init(gpa, v.client_auth);
     defer it.deinit();
     var veto = v.quic_veto;
-    const quic: server_mod.Quic = .{ .transport_parameters = &interop.quic_server_tp, .accept_early = .{ .ctx = &veto, .accept = quicAcceptEarly } };
+    // The recorded parameters are the configured ones, or this connection's
+    // own over others, valid only until they are sent.
+    const own_params = src.index(2) == 1;
+    var params = interop.quic_server_tp;
+    const quic: server_mod.Quic = .{ .transport_parameters = if (own_params) "not these" else &interop.quic_server_tp, .accept_early = .{ .ctx = &veto, .accept = quicAcceptEarly } };
     const cfg: server_mod.Config = .{
         .certificate = .{ .fixed = ck },
         .cipher_suites = suites[0..v.suites.len],
@@ -2671,6 +2677,10 @@ fn fuzzQuic(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var server: server_mod.Server = .init(&cfg, joiner, outb);
     server.setPeerBuffer(&peer);
     try server.setQuicResumptionData(&interop.quic_server_tp);
+    if (own_params) {
+        try server.setQuicTransportParameters(&params);
+        QuicMark.mark(.own_params);
+    }
     defer server.deinit();
 
     // The recording's frames, a copy to damage.
@@ -2718,6 +2728,8 @@ fn fuzzQuic(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
                 break :feed;
             };
             rest = rest[take..];
+            if (server.setQuicTransportParameters("late")) |_| return error.LateParametersTaken else |_| {}
+            if (server.quicSecret(.write, .handshake) != null) @memset(&params, 0xaa);
             if (server.quicSecret(.write, .handshake)) |hs| hs_secret_ok = std.mem.eql(u8, hs, v.quic_server_hs.?);
             while (server.quicOutput()) |o| {
                 var hdr: [5]u8 = undefined;

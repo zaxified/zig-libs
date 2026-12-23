@@ -480,6 +480,47 @@ stack's resumption data and resumes over QUIC only (ticket formats `format_quic`
 `src/server.zig`); `pendingOutput` gives one level at a time. Offloaded signing works the same way (`quicFeed`
 reports `signature_needed`).
 
+*Transport parameters per connection.* `Quic.transport_parameters` is one value for the whole `Config`, but a QUIC server's
+parameters carry connection IDs of the connection (RFC 9000 §7.3: `original_destination_connection_id`,
+`initial_source_connection_id`, after a Retry `retry_source_connection_id`) and perhaps a `stateless_reset_token`.
+`Server.setQuicTransportParameters(bytes)` replaces them for one connection; the module does not parse them. It must come
+before the first `quicFeed`, even one that brings only a part of the ClientHello (`TransportParametersTooLate`): the rule then
+does not depend on how the client cut its hello. Over 65535 octets is `TransportParametersTooLong`, on a TLS server
+`WrongTransport`; after an error the earlier value stays. The bytes are borrowed until the `quicFeed` that answers the
+ClientHello returns, recognised by `quicSecret(.write, .handshake)` (after a HelloRetryRequest that is the second
+ClientHello's). Parameters that fit their own extension but not the EncryptedExtensions' 2^16-1 octets, or not the output buffer,
+fail the handshake (`InternalError`, `OutputFull`; both `internal_error`). `minOutputLen` counts the configured ones.
+
+*Releasing a QUIC server.* Over TCP a `Server` lives as long as its connection. Over QUIC it has nothing to do after the
+client's Finished: packets are the QUIC stack's, a TLS KeyUpdate is forbidden (RFC 9001 §6), and every handshake message a
+client could still send is `unexpected_message`. So it, its joiner, its output and its peer buffers can be released once
+
+1. `quicFeed` reported `handshake_done`,
+2. `quicOutput` is null, everything it gave having been copied out by the stack for retransmission: the NewSessionTickets
+   are made in the same call that reports `handshake_done`, all of them, and none later; and
+3. the stack holds its own copy of what it needs, from the table.
+
+| What | Available | Lives in | Before the release |
+|---|---|---|---|
+| Handshake secrets, early read secret (`quicSecret`) | after the `quicFeed` that answered the ClientHello | the `Server`; wiped at `handshake_done` | take after that `quicFeed`; at `handshake_done` they are already gone |
+| Application write secret | after the server's Finished is queued (with an offloaded key: after `provideSignature`) | the `Server`, wiped by `deinit` | copy, or derive the packet keys from it |
+| Application read secret | from `handshake_done` | the `Server`, wiped by `deinit` | copy, or derive the packet keys from it; both are also the start of the key updates (`"quic ku"`) |
+| Suite, group, resumed or not, early data verdict | after the ClientHello | plain values | read |
+| ALPN protocol (`alpnProtocol`) | after the ClientHello | the `Config` (`alpn_protocols`) | keep the slice while the `Config` lives |
+| SNI (`serverName`), JA4 (`ja4`) | after the ClientHello | the `Server` | copy |
+| Client's transport parameters (`QuicResult.transport_parameters`) | from the `quicFeed` that took the ClientHello | the joiner, until the next `quicFeed` | parse or copy at once |
+| Resumption data received (`quicResumptionData`) | after the ClientHello | the `Server` | copy |
+| Client certificate (`peerCertificate`, `peerCertificates`, `peerSignatureScheme`, `peerRawPublicKey`) | once the client's CertificateVerify verified, at the latest `handshake_done`; on a resumption from the ClientHello, and only the ticket's claim until `handshake_done` | the caller's peer and chain buffers | copy, or keep the buffers; the accessors need the `Server` |
+| Exporter (`exportKeyingMaterial`) | from `handshake_done` (half-RTT: `canWrite`) | needs a secret that `deinit` wipes | derive every value the application will want |
+
+What the caller lent must stay until: the transport parameters as above, the resumption data (`setQuicResumptionData`) until
+`handshake_done`, the `Config` and what it points to until the release. CRYPTO data that arrives at the application level after
+the release has no `Server` to judge it: the stack closes with CRYPTO_ERROR 0x10a (`unexpected_message`), as the server would.
+Handshake-level data needs no answer: the handshake is confirmed at `handshake_done` (RFC 9001 §4.1.2) and that level's keys are
+discarded. After a failure: `quicAlert`, then release. Proof: the test "QUIC: a Server is released at handshake_done" over the
+recorded Go sessions, and the live cases `quic-own-params` and `quic-own-params-resume` (`tools/interop.zig`), where Go's client
+saves the ticket of a server that is released and resumes with it.
+
 **HelloRetryRequest** (RFC 8446 §4.1.4, rustls 0.23 rules): when the client sent no share for
 the chosen group, the server fixes the suite, answers with a HelloRetryRequest naming the group
 (no cookie) and a compatibility CCS, and restarts the transcript as
@@ -939,7 +980,8 @@ Harness `tlsserver-ech`: the inner ClientHello rebuilt from a model (the outer e
 replaced in one pass); every fault is refused with its error.
 
 Harness `tlsserver-quic`: recorded Go `tls.QUICClient` sessions fed to the QUIC entry points whole, in pieces, with bits
-flipped, at a wrong encryption level and cut short.
+flipped, at a wrong encryption level and cut short; the server's transport parameters come from the `Config` or, over other
+configured ones, from `setQuicTransportParameters`.
 
 The driver prefix of every harness is `TLSSERVER_FUZZ=<runs>[,<first seed>]`.
 
