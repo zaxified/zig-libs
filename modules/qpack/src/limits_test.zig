@@ -1120,6 +1120,10 @@ test "a short instruction under a big capacity allocates for itself only" {
     const before = meter.total;
     try d.feedEncoderStream(ins.items);
     try testing.expect(meter.total - before < 1024);
+    // Once more: two blocks of 16 + 8 octets, and no working buffer again.
+    const again = meter.total;
+    try d.feedEncoderStream(ins.items);
+    try testing.expectEqual(again + 48, meter.total);
 }
 
 test "a name and a value are wiped when the last entry goes" {
@@ -1164,7 +1168,7 @@ test "the index forgets every entry an insert evicts" {
     defer e.deinit();
     var ins: std.ArrayList(u8) = .empty;
     defer ins.deinit(gpa);
-    try e.setPeerSettings(.{ .max_table_capacity = 400 }, &ins);
+    try e.setPeerSettings(.{ .max_table_capacity = 300 }, &ins);
     var name: [100]u8 = @splat('n');
     for (0..50) |i| {
         name[0] = @intCast('0' + i);
