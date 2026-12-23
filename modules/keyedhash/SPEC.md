@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation 2026-12-23 (21/21) · src 88447dd53590b153
+**Audit:** review none · mutation 2026-12-23 (21/21) · src 5c78a49fff5607ce
 
 **Hardening:** fuzz none · ct n/a — the key guards processing time only, and SipHash has no secret-dependent branch · panic 2026-12-23 (no `assert`, `unreachable` or `@panic` outside a `@compileError` for a key type with padding)
 
@@ -64,3 +64,4 @@ the forwarding methods have no mutant.
 
 **Source re-pin 2026-12-23 (no run, `9d632d0a47cdbce2` → `88447dd53590b153`):** one fuzz test added.
 
+**Source re-pin 2026-12-23 (no run, `88447dd53590b153` → `5c78a49fff5607ce`):** parameter names only (`k` → `text`).
