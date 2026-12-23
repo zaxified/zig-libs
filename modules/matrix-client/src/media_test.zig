@@ -321,6 +321,19 @@ test "what the server says to an upload" {
     try testing.expectError(error.MalformedAnswer, r.c.upload(a, null, "text/plain", &src, 3, &r.refusal));
 }
 
+test "an upload's answer is held to max_object_members" {
+    const reply = answer("200 OK", "{\"content_uri\":\"mxc://example.org/a\",\"k\":0,\"l\":0}");
+    var r: Rig = undefined;
+    try r.start(&.{ reply, reply });
+    defer r.stop();
+    const a = r.arena.allocator();
+    var src: std.Io.Reader = .fixed("abcabc");
+    r.c.options.max_object_members = 2;
+    try testing.expectError(error.MalformedAnswer, r.c.upload(a, null, "text/plain", &src, 3, &r.refusal));
+    r.c.options.max_object_members = 3;
+    try testing.expectEqualStrings("mxc://example.org/a", try r.c.upload(a, null, "text/plain", &src, 3, &r.refusal));
+}
+
 test "an upload with an expired token renews it and asks to be repeated" {
     var r: Rig = undefined;
     try r.start(&.{
