@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs only, no connection
 
-**Audit:** review none · mutation 2026-12-23 (260/266, 6 eq) · src 82506440714ce067
+**Audit:** review none · mutation 2026-12-23 (260/266, 6 eq) · src 5db40cee7518b286
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
