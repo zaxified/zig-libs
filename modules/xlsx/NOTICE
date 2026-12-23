@@ -1,0 +1,42 @@
+xlsx — third-party attribution
+
+XlsxWriter (https://github.com/jmcnamara/XlsxWriter), commit
+6cb4444f8b38c2fe0a8b7668bb7e94d8f57113b3, BSD-2-Clause. Taken from it: the
+rules for `_xHHHH_` escapes, the serial numbers of dates, the parts of a
+package and the order of a sheet's elements, and in the tests XML fragments as
+its comparison files have them. The code is written anew in Zig.
+
+Read for the design only, nothing copied: excelize (commit
+30314067d6e36ecda003ab992557e300bc5d0f91, BSD-3-Clause; the stream writer,
+limits) and rust_xlsxwriter (commit 57d33da3c8a215a08f68e876441549e63235c869,
+MIT OR Apache-2.0; sheet name rules, number format notes). LibreOffice is run
+by `tools/check.py` as a foreign program and nothing of it is part of this
+repository.
+
+XlsxWriter's license:
+
+BSD 2-Clause License
+
+Copyright (c) 2013-2026, John McNamara <jmcnamara@cpan.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
