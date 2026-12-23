@@ -506,7 +506,7 @@ test "windows: MAX_STREAM_DATA and MAX_DATA when half is used, growth when it ha
     defer o.deinit();
     const s = &o.s;
     var x: [3000]u8 = @splat('x');
-    try ok(s, data(2, 0, x[0..1000], false));
+    try ok(s, data(2, 0, x[0..500], false));
     var p: Sent = .{};
     try p.write(s, 100);
     // Nothing was consumed: no new limit.
@@ -514,6 +514,7 @@ test "windows: MAX_STREAM_DATA and MAX_DATA when half is used, growth when it ha
     s.consume(sid(2), 500);
     try p.write(s, 100);
     try testing.expectEqual(@as(usize, 0), p.n);
+    try ok(s, data(2, 500, x[0..1], false));
     s.consume(sid(2), 1);
     try p.write(s, 100);
     try p.expectKinds(&.{.max_stream_data});
@@ -523,6 +524,7 @@ test "windows: MAX_STREAM_DATA and MAX_DATA when half is used, growth when it ha
     try p.write(s, 100);
     try testing.expectEqual(@as(u62, 1501), p.frames[0].max_stream_data.max);
     lost = p.record;
+    try ok(s, data(2, 501, x[0..499], false));
     try ok(s, data(2, 1000, x[0..501], false));
     // The connection has room for one window of 1600 so far.
     try expectFault(.flow_control_error, s, data(6, 0, x[0..100], false));
@@ -1932,4 +1934,95 @@ test "small writes one after another make one piece, not one each" {
     for (0..8192) |_| try testing.expectEqual(@as(usize, 1), try o.s.write(id, "x"));
     // Four chunks of octets; a note for each write would be hundreds of kilobytes.
     try testing.expect(counting.allocated_bytes - counting.freed_bytes <= 32 << 10);
+}
+
+test "octets nobody reads take credit, but the other streams go on" {
+    // The client writes on two streams; the server holds the first unread, and reads the second.
+    for ([_]usize{ 0, 499, 501, 700, 999 }) |held| {
+        for ([_]bool{ true, false }) |says_blocked| {
+            // A peer that says nothing when it is blocked may stop when over 7/8 are held.
+            if (!says_blocked and held > 875) continue;
+            var o: One = undefined;
+            o.init(testing.allocator, .server, .{ .max_data = 1000, .max_data_window = 1000, .stream_data_uni = 1 << 20 });
+            defer o.deinit();
+            const s = &o.s;
+            const x: [1000]u8 = @splat('x');
+            try ok(s, data(2, 0, x[0..held], false));
+            var limit: usize = 1000;
+            var sent: usize = 0;
+            var rounds: usize = 0;
+            while (sent < 20_000) : (rounds += 1) {
+                try testing.expect(rounds < 20_000);
+                const n = @min(limit - held - sent, 1000);
+                if (n != 0) try ok(s, data(6, @intCast(sent), x[0..n], false));
+                sent += n;
+                if (says_blocked) try ok(s, .{ .data_blocked = @intCast(limit) });
+                // Read in small steps: the last one alone would not raise the limit.
+                while (true) {
+                    const got = (try s.peek(sid(6))).bytes.len;
+                    if (got == 0) break;
+                    s.consume(sid(6), @min(got, 100));
+                }
+                var p: Sent = .{};
+                try flushOne(s, &p, 1000);
+                const before = limit;
+                for (p.frames[0..p.n]) |f| switch (f) {
+                    .max_data => |v| limit = v,
+                    else => {},
+                };
+                if (limit == before) return error.Standstill;
+                try testing.expect(limit <= sent + 1000);
+            }
+        }
+    }
+}
+
+test "one stream: a reader that waits for more than half of its window gets it" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .stream_data_uni = 1000, .max_stream_window = 1000 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [1000]u8 = @splat('x');
+    var p: Sent = .{};
+    // 300 read, 700 held because the reader needs 750 in one piece.
+    try ok(s, data(2, 0, &x, false));
+    s.consume(sid(2), 300);
+    try flushOne(s, &p, 1000);
+    try p.expectKinds(&.{.max_stream_data});
+    try testing.expectEqual(@as(u62, 1300), p.frames[0].max_stream_data.max);
+    // A gain under an eighth waits for the peer's word, and an old limit is no word.
+    s.consume(sid(2), 50);
+    try ok(s, data(2, 1000, x[0..300], false));
+    try testing.expect(!s.wantsWrite());
+    try ok(s, .{ .stream_data_blocked = .{ .id = sid(2), .limit = 1000 } });
+    try testing.expect(!s.wantsWrite());
+    try ok(s, .{ .stream_data_blocked = .{ .id = sid(2), .limit = 1300 } });
+    try flushOne(s, &p, 1000);
+    try p.expectKinds(&.{.max_stream_data});
+    try testing.expectEqual(@as(u62, 1350), p.frames[0].max_stream_data.max);
+    // Given up: no more credit, whatever the peer says.
+    s.stopSending(sid(2), 7);
+    try flushOne(s, &p, 1000);
+    try p.expectKinds(&.{.stop_sending});
+    try ok(s, .{ .stream_data_blocked = .{ .id = sid(2), .limit = 1350 } });
+    try testing.expect(!s.wantsWrite());
+}
+
+test "the limit is due on arrival too, when the reader has already stopped" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 1000, .max_data_window = 1000, .stream_data_uni = 1000, .max_stream_window = 1000 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [1000]u8 = @splat('x');
+    try ok(s, data(2, 0, x[0..500], false));
+    s.consume(sid(2), 200);
+    try testing.expect(!s.wantsWrite());
+    try ok(s, data(2, 500, x[0..300], false));
+    try testing.expect(!s.wantsWrite());
+    try ok(s, data(2, 800, x[0..1], false));
+    var p: Sent = .{};
+    try flushOne(s, &p, 1000);
+    try p.expectKinds(&.{ .max_data, .max_stream_data });
+    try testing.expectEqual(@as(u62, 1200), p.frames[0].max_data);
+    try testing.expectEqual(@as(u62, 1200), p.frames[1].max_stream_data.max);
 }

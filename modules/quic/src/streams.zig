@@ -149,7 +149,9 @@ const Flags = packed struct(u32) {
     in_wait: bool = false,
     /// Our STOP_SENDING was acknowledged.
     stop_acked: bool = false,
-    _pad: u5 = 0,
+    /// The peer said it is blocked at the current limit.
+    peer_blocked: bool = false,
+    _pad: u4 = 0,
 
     fn hasEvent(f: Flags) bool {
         return f.ev_reset or f.ev_stop or f.ev_readable or f.ev_writable or f.ev_done;
@@ -257,6 +259,8 @@ pub const Streams = struct {
     recv_high: u64 = 0,
     consumed: u64 = 0,
     max_data_owed: bool = false,
+    /// The peer said it is blocked at the current limit.
+    peer_blocked: bool = false,
 
     send_max: u64 = 0,
     send_sent: u64 = 0,
@@ -655,7 +659,19 @@ pub const Streams = struct {
 
     fn connConsumed(s: *Streams, n: u64) void {
         s.consumed += n;
-        if (s.window.due(s.consumed)) s.max_data_owed = true;
+        s.checkWindow();
+    }
+
+    /// After anything `Window.due` looks at has changed.
+    fn checkWindow(s: *Streams) void {
+        if (s.window.due(s.consumed, s.recv_high, s.peer_blocked)) s.max_data_owed = true;
+    }
+
+    fn checkStreamWindow(s: *Streams, st: *Stream) void {
+        if (st.flags.recv_done or st.flags.peer_reset or st.flags.stopped) return;
+        if (st.recv.finalSize() != null or !st.window.due(st.recv.read_off, st.recv.high(), st.flags.peer_blocked)) return;
+        st.flags.ctl_window = true;
+        s.queueCtl(st);
     }
 
     fn recvDone(s: *Streams, st: *Stream) void {
@@ -676,10 +692,7 @@ pub const Streams = struct {
                 s.recvDone(st);
                 s.maybeReap(st);
             }
-        } else if (st.window.due(st.recv.read_off)) {
-            st.flags.ctl_window = true;
-            s.queueCtl(st);
-        }
+        } else s.checkStreamWindow(st);
     }
 
     fn writeTarget(s: *Streams, id: StreamId) WriteError!*Stream {
@@ -802,7 +815,21 @@ pub const Streams = struct {
             .max_stream_data => |x| try s.onMaxStreamData(x),
             .stream_data_blocked => |x| switch (try s.forFrame(@backingInt(x.id), .recv)) {
                 .fault => |c| c,
-                else => null,
+                .closed => null,
+                .stream => |st| blk: {
+                    if (x.limit == st.window.limit) {
+                        st.flags.peer_blocked = true;
+                        s.checkStreamWindow(st);
+                    }
+                    break :blk null;
+                },
+            },
+            .data_blocked => |v| blk: {
+                if (v == s.window.limit) {
+                    s.peer_blocked = true;
+                    s.checkWindow();
+                }
+                break :blk null;
             },
             .max_data => |v| blk: {
                 s.raiseMaxData(v);
@@ -859,6 +886,8 @@ pub const Streams = struct {
         };
         if (mark == .tiny_range) s.tiny_fragments +|= 1;
         s.recv_high += more;
+        s.checkWindow();
+        s.checkStreamWindow(st);
         if (st.recv.ready_end != ready or (!ended and st.recv.finalSize() == st.recv.ready_end))
             s.raise(st, .readable);
         return null;
@@ -1024,7 +1053,10 @@ pub const Streams = struct {
 
     fn writeConnection(s: *Streams, p: *Packet, now: u64, rtt: u64) void {
         if (s.max_data_owed) {
-            if (s.window.due(s.consumed)) _ = s.window.advance(s.consumed, now, rtt, s.config.max_data_window);
+            if (s.window.due(s.consumed, s.recv_high, s.peer_blocked)) {
+                _ = s.window.advance(s.consumed, now, rtt, s.config.max_data_window);
+                s.peer_blocked = false;
+            }
             if (s.control(p, .{ .max_data = @intCast(s.window.limit) }, .max_data, 0, s.window.limit))
                 s.max_data_owed = false;
         }
@@ -1067,13 +1099,15 @@ pub const Streams = struct {
         }
         if (st.flags.ctl_window) {
             if (st.recv.finalSize() == null) {
-                if (st.window.due(st.recv.read_off)) {
+                if (st.window.due(st.recv.read_off, st.recv.high(), st.flags.peer_blocked)) {
+                    st.flags.peer_blocked = false;
                     _ = st.window.advance(st.recv.read_off, now, rtt, s.config.max_stream_window);
                     // The connection window keeps half as much again as the largest stream window.
                     const least = @min(st.window.size + st.window.size / 2, s.config.max_data_window);
                     if (least > s.window.size) {
                         s.window.size = least;
                         s.window.limit = @max(s.window.limit, s.consumed + least);
+                        s.peer_blocked = false;
                         s.max_data_owed = true;
                     }
                 }

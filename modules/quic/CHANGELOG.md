@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — `flow`, `streams`, before the first release: octets that nobody reads no longer stop the
+  connection once they are half of its window (or half of the stream's). An update is also sent when the
+  peer has less credit left than it would get, and on DATA_BLOCKED and STREAM_DATA_BLOCKED at the current limit.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** test-only simulation rig in `src/sim/` (a
   network over `netsim` with queue, ECN, damage and rebinding, invariants checked after every event,
   a toy subject, an adversary with one script per transport attack, boundary tests for every invariant, reached from the test root only; described in the SPEC.
