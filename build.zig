@@ -247,7 +247,7 @@ pub const module_list = [_]Module{
     .{ .name = "isis-dis", .libs = &.{"net"}, .deps = &.{"isis"} },
     .{ .name = "isis-lsdb", .libs = &.{"net"}, .deps = &.{"isis"}, .test_deps = &.{"testkit"} },
     .{ .name = "isis-flood", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb" } },
-    .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect" }, .test_deps = &.{"testkit"} },
+    .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "isis-sim", .libs = &.{"net"}, .deps = &.{ "netsim", "isis", "isis-lsdb", "isis-flood", "isis-spf", "isis-dis", "isis-adj" } },
     .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm" }, .test_deps = &.{"testkit"} }, // aesgcm: AesGcmChannel's AES-256-GCM (its key schedule is table-free on std's software AES backend)
     .{ .name = "tenantkex", .libs = &.{"crypto"}, .deps = &.{"noise"}, .test_deps = &.{"testkit"} },

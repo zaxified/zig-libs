@@ -291,6 +291,11 @@ node↔id tables, graph, tree) is freed before returning; the leak check runs un
 `deinit`. Given the same database and `now`, the table is byte-for-byte identical
 across runs (a permanent test pins this).
 
+**System ids chosen to collide.** Every map over ids from the LSDB is keyed
+(`keyedhash.AutoMap`, key drawn from addresses). Routes do not depend on the
+maps' order: node ids follow sorted system ids, `spf-ect` sorts adjacency and
+the candidates are totally ordered.
+
 ## Verification
 
 Run `scripts/modtest isis-spf`; the module's `example/main.zig` builds against the published module only.

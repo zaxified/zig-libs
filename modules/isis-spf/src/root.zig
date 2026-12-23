@@ -41,6 +41,7 @@
 //! planning. Incremental SPF is not done — see `SPEC.md`.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const isis = @import("isis");
 const lsdb = @import("isis-lsdb");
 const spf = @import("spf-ect");
@@ -60,7 +61,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .single_owner,
     .model_after = "ISO/IEC 10589 §7.2 decision process (SPF) + IEEE 802.1aq ECT",
-    .deps = .{ "isis", "isis-lsdb", "spf-ect" },
+    .deps = .{ "isis", "isis-lsdb", "spf-ect", "keyedhash" },
 };
 
 /// A 6-octet IS-IS system-id — the node identity in the topology (the LSP-ID's
@@ -459,7 +460,7 @@ const InternalOptions = struct {
 /// SPB-LINK-METRIC; no sub-TLV 29, or 2^24-1, means no SPB traffic on this adjacency. Point-to-point only.
 fn addSpbAdjacency(
     gpa: Allocator,
-    directed: *std.AutoHashMapUnmanaged([12]u8, spf.Weight),
+    directed: *keyedhash.AutoMap([12]u8, spf.Weight),
     from: SystemId,
     e: isis.tlvs.ExtIsReachEntry,
 ) Allocator.Error!void {
@@ -485,32 +486,32 @@ fn computeInternal(
         if (opts.max_paths > 1) return error.EctWithEcmp;
     }
     // ECT mode: each SPB bridge's Bridge Priority (its BridgeID's upper 16 bits).
-    var bridge_prio: std.AutoHashMapUnmanaged(SystemId, BridgePrio) = .empty;
+    var bridge_prio: keyedhash.AutoMap(SystemId, BridgePrio) = .empty;
     defer bridge_prio.deinit(gpa);
 
     // ── 1. extract directed advertisements + the set of LSP origins ──────────
     // directed: (from ++ to) → best (minimum) advertised metric, from ⟶ to.
-    var directed: std.AutoHashMapUnmanaged([12]u8, spf.Weight) = .empty;
+    var directed: keyedhash.AutoMap([12]u8, spf.Weight) = .empty;
     defer directed.deinit(gpa);
     // origins: every system-id that originated at least one (non-pseudonode) LSP.
-    var origins: std.AutoHashMapUnmanaged(SystemId, void) = .empty;
+    var origins: keyedhash.AutoMap(SystemId, void) = .empty;
     defer origins.deinit(gpa);
     // LAN transit (ISO 10589 §7.2 / Annex C, RFC 1195): a pseudonode is named
     // by 7 octets (the DIS system-id + circuit id). `pn_lists` holds
     // (pseudonode ++ member) for every IS a pseudonode LSP lists; `to_pn`
     // holds (member ++ pseudonode) → the member's own advertised metric
     // toward the pseudonode.
-    var pn_lists: std.AutoHashMapUnmanaged([13]u8, void) = .empty;
+    var pn_lists: keyedhash.AutoMap([13]u8, void) = .empty;
     defer pn_lists.deinit(gpa);
-    var to_pn: std.AutoHashMapUnmanaged([13]u8, spf.Weight) = .empty;
+    var to_pn: keyedhash.AutoMap([13]u8, spf.Weight) = .empty;
     defer to_pn.deinit(gpa);
     // Per-system facts of fragment 0 (the only fragment whose flags count,
     // ISO 10589 §9.8) and the prefixes advertised in any fragment.
-    var overloaded: std.AutoHashMapUnmanaged(SystemId, void) = .empty;
+    var overloaded: keyedhash.AutoMap(SystemId, void) = .empty;
     defer overloaded.deinit(gpa);
-    var attached: std.AutoHashMapUnmanaged(SystemId, void) = .empty;
+    var attached: keyedhash.AutoMap(SystemId, void) = .empty;
     defer attached.deinit(gpa);
-    var families: std.AutoHashMapUnmanaged(SystemId, u2) = .empty; // bit 0 IPv4, bit 1 IPv6 (#129)
+    var families: keyedhash.AutoMap(SystemId, u2) = .empty; // bit 0 IPv4, bit 1 IPv6 (#129)
     defer families.deinit(gpa);
     var local_is_l1l2 = false;
     var cands: std.ArrayList(Candidate) = .empty;
@@ -666,7 +667,7 @@ fn computeInternal(
     // in as many words), which is why nothing here merges them into a single
     // per-link number: no such number exists, because which direction of a
     // link a path uses is decided by the tree being computed.
-    var arcs: std.AutoHashMapUnmanaged([12]u8, spf.Weight) = .empty;
+    var arcs: keyedhash.AutoMap([12]u8, spf.Weight) = .empty;
     defer arcs.deinit(gpa);
 
     // Links whose two endpoints advertised different metrics. Counted per
@@ -734,31 +735,41 @@ fn computeInternal(
     // Node set = every arc endpoint, plus `local` if it originated an LSP (so
     // an isolated local system still yields a self route). Sorting the ids and
     // assigning NodeIds in ascending order makes the mapping independent of
-    // hash-map iteration order AND aligns the ECT "low path id" tie-break with
+    // hash-map iteration order (the maps are keyed) AND aligns the ECT "low path id" tie-break with
     // the canonical lowest-system-id rule.
-    var id_set: std.AutoArrayHashMapUnmanaged(SystemId, void) = .empty;
-    defer id_set.deinit(gpa);
+    // Sorted and de-duplicated in place: a set of peer-chosen ids needs no
+    // hash table here.
+    var ids: std.ArrayList(SystemId) = .empty;
+    defer ids.deinit(gpa);
     {
         var ait = arcs.iterator();
         while (ait.next()) |kv| {
-            try id_set.put(gpa, kv.key_ptr[0..6].*, {});
-            try id_set.put(gpa, kv.key_ptr[6..12].*, {});
+            try ids.append(gpa, kv.key_ptr[0..6].*);
+            try ids.append(gpa, kv.key_ptr[6..12].*);
         }
-        if (origins.contains(local) and (!ect_mode or bridge_prio.contains(local))) try id_set.put(gpa, local, {});
+        if (origins.contains(local) and (!ect_mode or bridge_prio.contains(local))) try ids.append(gpa, local);
+    }
+    std.mem.sort(SystemId, ids.items, {}, lessSystemId);
+    var unique: usize = 0;
+    var local_in_graph = false;
+    for (ids.items) |id| {
+        if (unique != 0 and std.mem.eql(u8, &ids.items[unique - 1], &id)) continue;
+        ids.items[unique] = id;
+        unique += 1;
+        if (std.mem.eql(u8, &id, &local)) local_in_graph = true;
     }
 
     // Local not in the graph → degenerate empty table (documented).
-    if (!id_set.contains(local)) {
+    if (!local_in_graph) {
         return .{ .gpa = gpa, .routes = try gpa.alloc(Route, 0), .asymmetric_links = asymmetric_links };
     }
 
-    const node_count: u32 = @intCast(id_set.count());
+    const node_count: u32 = @intCast(unique);
     const node_to_id = try gpa.alloc(SystemId, node_count);
     defer gpa.free(node_to_id);
-    for (id_set.keys(), 0..) |k, i| node_to_id[i] = k;
-    std.mem.sort(SystemId, node_to_id, {}, lessSystemId);
+    @memcpy(node_to_id, ids.items[0..unique]);
 
-    var id_to_node: std.AutoHashMapUnmanaged(SystemId, spf.NodeId) = .empty;
+    var id_to_node: keyedhash.AutoMap(SystemId, spf.NodeId) = .empty;
     defer id_to_node.deinit(gpa);
     for (node_to_id, 0..) |id, i| try id_to_node.put(gpa, id, @intCast(i));
 
@@ -891,8 +902,8 @@ const Candidate = struct {
 fn addAttachedDefaults(
     gpa: Allocator,
     cands: *std.ArrayList(Candidate),
-    attached: *const std.AutoHashMapUnmanaged(SystemId, void),
-    families: *const std.AutoHashMapUnmanaged(SystemId, u2),
+    attached: *const keyedhash.AutoMap(SystemId, void),
+    families: *const keyedhash.AutoMap(SystemId, u2),
     local: SystemId,
 ) Allocator.Error!void {
     var it = attached.iterator();
@@ -912,8 +923,8 @@ fn addAttachedDefaults(
 /// first.
 fn ecmpHops(
     gpa: Allocator,
-    arcs: *const std.AutoHashMapUnmanaged([12]u8, spf.Weight),
-    id_to_node: *const std.AutoHashMapUnmanaged(SystemId, spf.NodeId),
+    arcs: *const keyedhash.AutoMap([12]u8, spf.Weight),
+    id_to_node: *const keyedhash.AutoMap(SystemId, spf.NodeId),
     tree: *const spf.Tree,
     root: spf.NodeId,
     node_count: u32,
@@ -1006,7 +1017,7 @@ fn ecmpHops(
 fn selectPrefixes(
     gpa: Allocator,
     cands: []const Candidate,
-    id_to_node: *const std.AutoHashMapUnmanaged(SystemId, spf.NodeId),
+    id_to_node: *const keyedhash.AutoMap(SystemId, spf.NodeId),
     tree: *const spf.Tree,
     local_node: spf.NodeId,
     spans: []const HopSpan,
@@ -1104,7 +1115,7 @@ fn selectPrefixes(
 /// (clamped to ≥ 1 like every arc weight; the minimum wins).
 fn addToPseudonode(
     gpa: Allocator,
-    to_pn: *std.AutoHashMapUnmanaged([13]u8, spf.Weight),
+    to_pn: *keyedhash.AutoMap([13]u8, spf.Weight),
     from: SystemId,
     pn: [7]u8,
     raw_metric: anytype,
@@ -1122,7 +1133,7 @@ fn addToPseudonode(
 /// set. Metrics from a pseudonode are 0 by definition and are not read.
 fn collectPseudonodeMembers(
     gpa: Allocator,
-    pn_lists: *std.AutoHashMapUnmanaged([13]u8, void),
+    pn_lists: *keyedhash.AutoMap([13]u8, void),
     lsp: isis.Lsp,
 ) Allocator.Error!void {
     const pn: [7]u8 = lsp.lsp_id[0..7].*;
@@ -1166,9 +1177,9 @@ fn pnKey(pn: [7]u8, member: SystemId) [13]u8 {
 /// that lists P is admitted without P's confirmation.
 fn addLanArcs(
     gpa: Allocator,
-    arcs: *std.AutoHashMapUnmanaged([12]u8, spf.Weight),
-    pn_lists: *const std.AutoHashMapUnmanaged([13]u8, void),
-    to_pn: *const std.AutoHashMapUnmanaged([13]u8, spf.Weight),
+    arcs: *keyedhash.AutoMap([12]u8, spf.Weight),
+    pn_lists: *const keyedhash.AutoMap([13]u8, void),
+    to_pn: *const keyedhash.AutoMap([13]u8, spf.Weight),
     require_two_way: bool,
 ) Allocator.Error!void {
     const Admitted = struct { member: SystemId, pn: [7]u8, metric: spf.Weight };
@@ -1207,7 +1218,7 @@ fn addLanArcs(
 
 fn addDirected(
     gpa: Allocator,
-    directed: *std.AutoHashMapUnmanaged([12]u8, spf.Weight),
+    directed: *keyedhash.AutoMap([12]u8, spf.Weight),
     from: SystemId,
     to: SystemId,
     raw_metric: anytype,
@@ -3900,11 +3911,11 @@ test "ECT mode: BridgeID = Bridge Priority ‖ SYSID, the priority outranks any 
 
 test "panic sweep: LAN expansion joins the members of one pseudonode only, over many pseudonodes" {
     const gpa = testing.allocator;
-    var pn_lists: std.AutoHashMapUnmanaged([13]u8, void) = .empty;
+    var pn_lists: keyedhash.AutoMap([13]u8, void) = .empty;
     defer pn_lists.deinit(gpa);
-    var to_pn: std.AutoHashMapUnmanaged([13]u8, spf.Weight) = .empty;
+    var to_pn: keyedhash.AutoMap([13]u8, spf.Weight) = .empty;
     defer to_pn.deinit(gpa);
-    var arcs: std.AutoHashMapUnmanaged([12]u8, spf.Weight) = .empty;
+    var arcs: keyedhash.AutoMap([12]u8, spf.Weight) = .empty;
     defer arcs.deinit(gpa);
     // 10 000 two-member LANs. The expansion must cost each LAN's size, not the
     // square of all memberships in the database (4e8 comparisons here).
@@ -3928,4 +3939,28 @@ test "panic sweep: LAN expansion joins the members of one pseudonode only, over 
     try testing.expectEqual(@as(?spf.Weight, 7), arcs.get(key));
     std.mem.writeInt(u32, key[8..12], 8, .big);
     try testing.expectEqual(@as(?spf.Weight, null), arcs.get(key));
+}
+
+test "hash flooding: system ids chosen to collide stay cheap" {
+    const gpa = testing.allocator;
+    for ([_]usize{ 500, 1000 }) |n| {
+        var cfg = cfgFor(sysId(1));
+        cfg.capacity = @intCast(n + 1);
+        var db = lsdb.Lsdb.init(gpa, cfg);
+        defer db.deinit();
+        var have: usize = 0;
+        var i: u64 = 0;
+        while (have < n) : (i += 1) {
+            var id: SystemId = undefined;
+            std.mem.writeInt(u48, &id, @intCast(i + 2), .big);
+            // One probe chain under the unseeded Wyhash the maps used.
+            if (std.hash.Wyhash.hash(0, &id) & 0x7ff != 0) continue;
+            try insertReachLsp(&db, id, 1, &.{.{ .nbr = sysId(1), .metric = 10 }});
+            have += 1;
+        }
+        keyedhash.test_compares = 0;
+        var table = try compute(gpa, &db, sysId(1), 0);
+        defer table.deinit();
+        try testing.expect(keyedhash.test_compares < n);
+    }
 }
