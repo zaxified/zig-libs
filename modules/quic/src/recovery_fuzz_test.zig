@@ -3,7 +3,8 @@
 //! Fuzz harness for `recovery` (`QUIC_FUZZ=<runs>[,<first seed>]`, see `fuzz_test.zig`):
 //! - `quic-recovery`: every call in arbitrary order with a peer that acknowledges what it likes and a
 //!   clock that jumps. After each step the sums agree with the tables, each packet has one verdict,
-//!   nothing in flight is without a timer, and exactly the ACKs of packets never sent are refused.
+//!   nothing in flight is without a timer, with nothing in flight the window holds nothing back, and
+//!   exactly the ACKs of packets never sent are refused.
 
 const std = @import("std");
 const testing = std.testing;

@@ -80,6 +80,18 @@ pub const Controller = union(Algorithm) {
         }
     }
 
+    /// The datagram size grew: window and threshold are at least the minimum window for the new
+    /// size (RFC 9002 §7.2), or the window could be too small for one datagram with nothing left in
+    /// flight that would ever open it.
+    pub fn raiseToMinimum(c: *Controller, max_datagram: u16) void {
+        switch (c.*) {
+            inline else => |*x| {
+                x.window = @max(x.window, minimumWindow(max_datagram));
+                x.threshold = @max(x.threshold, minimumWindow(max_datagram));
+            },
+        }
+    }
+
     /// Loss or an ECN mark on a packet sent outside the recovery period; a new period begins.
     pub fn onCongestion(c: *Controller, max_datagram: u16) void {
         switch (c.*) {

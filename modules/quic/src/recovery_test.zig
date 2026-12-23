@@ -1136,3 +1136,30 @@ test "a sender of bursts keeps a window near what it uses (RFC 9002 7.8)" {
         try testing.expect(s.r.path().congestion.window() <= 4 * peak);
     }
 }
+
+test "a larger datagram than the window holds does not stop the sender" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    // Two datagrams of the old size: what persistent congestion leaves.
+    s.r.path().congestion.new_reno.window = 2400;
+    s.r.path().congestion.new_reno.threshold = 2400;
+    s.r.setMaxDatagram(s.now, 4096);
+    try testing.expectEqual(@as(u64, 8192), s.r.path().congestion.window());
+    try testing.expectEqual(@as(u64, 8192), s.r.path().congestion.threshold());
+    try testing.expect(s.r.mayTransmit(s.now) == .octets);
+    // Without any loss: a raise past the initial window.
+    s.r.path().congestion = .init(.new_reno, 1200);
+    s.r.setMaxDatagram(s.now, 16_000);
+    try testing.expect(s.r.mayTransmit(s.now) == .octets);
+    try testing.expectEqual(@as(u64, 32_000), s.r.path().congestion.window());
+    // A smaller size grows nothing.
+    s.r.setMaxDatagram(s.now, 1200);
+    try testing.expectEqual(@as(u64, 32_000), s.r.path().congestion.window());
+}
+
+test "nothing in flight is always a permit, whatever the window" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    s.r.path().congestion.new_reno.window = 1000;
+    try testing.expect(s.r.mayTransmit(s.now) != .congested);
+}

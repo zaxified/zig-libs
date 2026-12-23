@@ -789,7 +789,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// The path takes datagrams of this size now (RFC 9000 §14.3).
         pub fn setMaxDatagram(r: *Self, now: Instant, max_datagram: u16) void {
             const p = r.path();
-            p.max_datagram = @max(1200, max_datagram);
+            const size = @max(1200, max_datagram);
+            if (size > p.max_datagram) p.congestion.raiseToMinimum(size);
+            p.max_datagram = size;
             p.repace(now);
         }
 

@@ -94,10 +94,16 @@ pub fn invariants(r: *Recovery, ledger: *const Ledger) !void {
     if (flying != ledger.fates.items.len - ledger.count(.acked) - ledger.count(.lost) - ledger.count(.dropped)) return error.PacketMissing;
     for (&r.paths, in_flight) |*p, n| {
         if (p.in_flight != n) return error.BytesInFlight;
-        // The datagram size may have grown since the window was last cut.
         const window = p.congestion.window();
-        if (window < 2 * 1200 or window > @import("congestion.zig").max_window) return error.WindowOutOfRange;
+        if (window < 2 * @as(u64, p.max_datagram) or window > @import("congestion.zig").max_window) return error.WindowOutOfRange;
         if (p.pacer.tokens > p.pacer.capacity) return error.PacerOverfull;
+    }
+    // Nothing in flight: no acknowledgment will come, so the sender must not wait for one.
+    for (0..2) |i| {
+        if (r.paths[i].in_flight != 0) continue;
+        var copy = r.*;
+        copy.active = @intCast(i);
+        if (copy.mayTransmit(r.paths[i].last_sent) == .congested) return error.CongestedWithNothingInFlight;
     }
     if (r.timer) |t| {
         const nothing = switch (t.kind) {

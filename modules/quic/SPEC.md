@@ -201,6 +201,9 @@ The cube root in CUBIC's K is exact to one unit of 1/1024 s, rounded down.
 - A lost packet with only PADDING in flight counts for the window, not for persistent congestion.
 - The peer's `max_ack_delay` caps the reported delay once the handshake is confirmed (§5.3); in Initial and
   Handshake it is ignored.
+- A larger datagram size lifts window and threshold to the minimum window of the new size, and with nothing in
+  flight the window never holds a datagram back: only an ACK could open it, and none would come. A smaller size
+  grows nothing.
 - After persistent congestion the minimum RTT starts again with the latest sample (§5.2 permits it).
 - A Retry starts window and round trip afresh and voids everything sent; packet numbers go on.
 - There is no "send one packet at once after a loss" (§7.3.2 permits it, nothing needs it here).

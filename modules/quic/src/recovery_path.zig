@@ -129,8 +129,10 @@ pub const Path = struct {
         p.pacer.update(now, p.congestion.window(), p.rtt.smoothed, p.congestion.inSlowStart(), p.max_datagram);
     }
 
+    /// No room for one more datagram. With nothing in flight there is always room: only an
+    /// acknowledgment grows the window, and none would come.
     pub fn windowFull(p: *const Path) bool {
-        return p.in_flight +| p.max_datagram > p.congestion.window();
+        return p.in_flight > 0 and p.in_flight +| p.max_datagram > p.congestion.window();
     }
 
     /// The pacer held a packet back. A paced sender is not application limited if it would have

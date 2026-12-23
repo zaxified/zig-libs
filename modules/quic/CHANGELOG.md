@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `quic.recovery.setMaxDatagram` with a larger size lifts the window
+  to the minimum window of that size. Fix: a raise above the window stopped the connection for good.
+
 - **2026-12-23** — **BEHAVIOURAL:** `quic.recovery`: a refusal of the pacer marks the window as in full
   use only when the window is nearly used. Fix: a sender of bursts grew its window without bound.
 
