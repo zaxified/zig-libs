@@ -1366,3 +1366,62 @@ test "a discarded space: an ACK changes nothing, whatever it names, and no memor
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     try s.r.reserve(failing.allocator(), .initial, 10);
 }
+
+test "discarding a space a second time does nothing" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.initial, .{});
+    s.r.handshakeKeysInstalled(s.now);
+    try s.r.discardSpace(s.gpa, s.now, .initial, &s.l);
+    // The back-off of another space's probes.
+    s.r.probe_count = 3;
+    try s.r.discardSpace(s.gpa, s.now, .initial, &s.l);
+    try testing.expectEqual(@as(u6, 3), s.r.probe_count);
+}
+
+test "ECN: test packets lost while the test still runs fail it when it ends" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .new_reno });
+    defer s.deinit();
+    s.r.spaces[2].skips = null;
+    s.r.handshakeConfirmed(s.now);
+    const ack_only: Subject.Kind = .{ .eliciting = false, .in_flight = false, .size = 40 };
+    _ = try s.send(.application, .{});
+    for (0..3) |_| _ = try s.send(.application, ack_only);
+    s.now += 50 * ms;
+    // Three numbers overtake the only packet that can be judged.
+    _ = try s.ackOne(.application, 3, 3);
+    try testing.expectEqual(@as(usize, 1), s.l.count(.lost));
+    try testing.expectEqual(.testing, s.r.path().ecn.state);
+    for (0..6) |_| _ = try s.send(.application, ack_only);
+    try testing.expectEqual(.failed, s.r.path().ecn.state);
+}
+
+test "ECN: with nothing that can be judged the test does not fail" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = .new_reno });
+    defer s.deinit();
+    s.r.handshakeConfirmed(s.now);
+    for (0..10) |_| _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40 });
+    try testing.expectEqual(.unknown, s.r.path().ecn.state);
+}
+
+test "a refusal of the pacer: half the window in slow start, one burst short of it after" {
+    const recovery_path = @import("recovery_path.zig");
+    var p: recovery_path.Path = .init(.new_reno, 1200, 100 * ms);
+    const window = p.congestion.window();
+    p.in_flight = window / 2 - 1;
+    p.pacerHeldBack(1);
+    try testing.expectEqual(null, p.held_back);
+    p.in_flight = window / 2;
+    p.pacerHeldBack(2);
+    try testing.expectEqual(@as(?u64, 2), p.held_back);
+
+    // Congestion avoidance.
+    p.congestion.new_reno = .{ .window = 100_000, .threshold = 100_000 };
+    p.repace(2);
+    p.in_flight = 100_000 - p.pacer.burst() - 1;
+    p.pacerHeldBack(3);
+    try testing.expectEqual(@as(?u64, 2), p.held_back);
+    p.in_flight += 1;
+    p.pacerHeldBack(4);
+    try testing.expectEqual(@as(?u64, 4), p.held_back);
+}

@@ -804,3 +804,12 @@ test "stragglers: one that has fallen out of the bitmap makes way, and holds not
     t.onAckAcked(400);
     try testing.expectEqual(@as(?u62, 299), t.known);
 }
+
+test "sent-packet table: room that is there is not asked for again" {
+    var t: Table = .empty;
+    defer t.deinit(testing.allocator);
+    try t.reserve(testing.allocator, 32);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try t.reserve(failing.allocator(), 32);
+    try testing.expectError(error.OutOfMemory, t.reserve(failing.allocator(), 33));
+}
