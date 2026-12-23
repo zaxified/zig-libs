@@ -674,16 +674,19 @@ test "the first reset and the first stop count, later ones are ignored" {
         var pair: T.Pair = undefined;
         try pair.init(testing.allocator, 1, .{});
         defer pair.deinit();
-        const id = try pair.client.openStream(.bidi);
-        while (try pair.client.write(id, "x") == 0) {}
+        // Two streams: one that is reset and stopped is over, and a later call finds nothing.
+        const a = try pair.client.openStream(.bidi);
+        const b = try pair.client.openStream(.bidi);
+        while (try pair.client.write(a, "x") == 0) {}
+        while (try pair.client.write(b, "x") == 0) {}
         _ = try settle(&pair);
         for ([_]u62{ 7, 8 }) |code| {
-            pair.client.reset(id, code);
-            pair.client.stopSending(id, code);
+            pair.client.reset(a, code);
+            pair.client.stopSending(b, code);
         }
         const seen = try settle(&pair);
-        try testing.expectEqual(@as(u62, 7), seen[1].reset.?.code);
-        try testing.expectEqual(@as(u62, 7), seen[1].stop.?.code);
+        try testing.expectEqual(transport.StreamCode{ .id = a, .code = 7 }, seen[1].reset.?);
+        try testing.expectEqual(transport.StreamCode{ .id = b, .code = 7 }, seen[1].stop.?);
     }
 }
 
@@ -716,7 +719,9 @@ test "writable comes after a short write, and not once the stream takes nothing 
                 const id = try pair.client.openStream(.bidi);
                 while (try pair.client.write(id, "w") == 0) {}
                 _ = try settle(&pair);
-                if (how != .all_taken) try testing.expect(try pair.client.write(id, &bytes) < bytes.len);
+                if (how == .all_taken) {
+                    while (try pair.client.write(id, "w") == 0) {}
+                } else try testing.expect(try pair.client.write(id, &bytes) < bytes.len);
                 switch (how) {
                     .short, .all_taken => {},
                     .finished => try pair.client.finish(id),
@@ -819,6 +824,7 @@ test "after its own close nothing a session does reaches the peer, and it hears 
             const late = try pair.client.openStream(.bidi);
             while (try pair.client.write(late, "l") == 0) {}
             while (try pair.client.write(bidi, "b") == 0) {}
+            _ = pair.step();
             while (pair.server.event()) |e| if (e == .stream_opened) break;
 
             pair.server.close(0x100, "");
@@ -983,18 +989,20 @@ test "the model: room to send is told before or after what there is to read" {
 }
 
 test "the model: the kernel knows of the close before its event is taken" {
-    var pair: SocketModel.Pair = undefined;
-    try pair.init(testing.allocator, 0, .{ .connection_buffer = 10, .luck = false });
-    defer pair.deinit();
-    const id = try pair.client.openStream(.bidi);
-    try testing.expectEqual(@as(usize, 10), try pair.client.write(id, "0123456789+"));
-    var seen: Seen = .{};
-    _ = try seen.take(&pair.server);
-    pair.server.close(0x100, "");
-    try testing.expectError(error.Closed, pair.client.openStream(.bidi));
-    try testing.expectError(error.UnknownStream, pair.client.write(id, "+"));
-    // There is room now, for nothing.
-    try testing.expectEqual(@as(u32, 0), (try settle(&pair))[0].writable);
+    for (0..20) |seed| {
+        var pair: SocketModel.Pair = undefined;
+        try pair.init(testing.allocator, seed, .{ .connection_buffer = 10, .luck = false });
+        defer pair.deinit();
+        const id = try pair.client.openStream(.bidi);
+        try testing.expectEqual(@as(usize, 10), try pair.client.write(id, "0123456789+"));
+        var seen: Seen = .{};
+        _ = try seen.take(&pair.server);
+        pair.server.close(0x100, "");
+        try testing.expectError(error.Closed, pair.client.openStream(.bidi));
+        try testing.expectError(error.UnknownStream, pair.client.write(id, "+"));
+        // There is room now, for nothing.
+        try testing.expectEqual(@as(u32, 0), (try settle(&pair))[0].writable);
+    }
 }
 
 test "the model: what the kernel throws away at a close it throws away altogether" {

@@ -32,6 +32,10 @@ const Label = enum {
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
+/// The connection's window in stream windows, at least. What a waiting stream leaves unread counts
+/// against the connection's, so with 1 a standstill over our streams would be the plan's fault.
+const least_windows = 3;
+
 fn mark(comptime l: Label) void {
     counts[@backingInt(l)] += 1;
     driver.hit(@tagName(l));
@@ -83,9 +87,7 @@ pub fn fuzzToy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void 
         .max_streams_bidi = if (waiting != null) requests.len else @intCast(1 + upTo(src, requests.len - 1)),
         .luck = upTo(src, 7) != 0,
     };
-    // Our engine raises the connection's limit when less than half of it is left unread, so what a
-    // waiting stream leaves there has to stay below half.
-    plan.connection_buffer = plan.stream_buffer * (3 + upTo(src, 2));
+    plan.connection_buffer = plan.stream_buffer * (least_windows + upTo(src, 2));
     if (upTo(src, 3) == 0) plan.close = .{
         .side = if (upTo(src, 1) == 1) .client else .server,
         .after = upTo(src, 60),

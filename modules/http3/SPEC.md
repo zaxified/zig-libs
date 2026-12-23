@@ -79,8 +79,9 @@ runs over both.
    every event but `writable`, the close included. Before waiting for anything that comes through this connection (an
    encoder stream, a control stream, another request) take what blocks it into memory of your own; over a bound,
    `stopSending`. A handler that is only slow is no such case: leave its octets, let the connection wait, abort nothing.
-2. **That the cap makes this free.** Over `quic` unread octets count against the connection's window, and today
-   the peer gets no more credit once they reach half of it.
+2. **That the cap makes this free.** Over `quic` unread octets count against the window of the whole connection. A
+   peer that says when it is blocked can use the rest of it; one that does not may stop once more than 7/8 of the
+   window is unread. So here too: leave no octets unread while waiting for something of the same connection.
 3. **That a write takes a whole frame.** It may take 1 octet of a frame header, or none. Keep the position, go on at
    `writable`, and do not try before. After `OutOfMemory` no `writable` comes.
 4. **That a frame arrives whole**, or that `peek` shows all there is. Read until it is empty without `fin`: `readable`
@@ -119,7 +120,8 @@ runs over both.
 - `socket_model` (test only): a connection as the kernel's sockets give it, no capability. Chance comes from a seed:
   which stream is next, how short a send or a receive is, when either is refused, whether a close loses what was
   queued. It overwrites peeked octets at the next call and names a session's breach of the contract (`misused`).
-- `socket_model_test`: one test for each row above that shows, over both transports.
+- `socket_model_test`: one test for each row above that shows, and for each rule a session leans on (what is owed once,
+  what a call after a close or on half a stream does), over both transports; what only the model does, over it alone.
 - `toy` and `toy_test`: a small session over both, `inline for (.{ StreamsTransport, SocketModel })`: the same plan
   ends the same. A session that ignores rule 1 stands still over the model (the test asks for that) and not over
   `Streams`; a slow reader of a body larger than every buffer gets all of it; closes at any moment; early data;
@@ -133,6 +135,10 @@ and `live()` counts the control streams only.
 **What the model does not see:** a kernel's real order of a close and queued octets, whether it reports delivery of a
 stream (the contract asks for `stream_done`), and flow-control windows for each stream inside it. The first adapter
 over real sockets has to answer these.
+
+- **Mutation 2026-12-23** (`transport` and both test transports, the model being the judge of what comes next): 210
+  mutants, 210 killed (23 of them by a test that never ends), 0 open. 24 are wrong transports or a weakened
+  `contractError`, judged at compile time; 186 are schemata in `fitCode`, the socket model and the streams transport.
 
 **Anchor grade:** class C · oracle n/a
 
