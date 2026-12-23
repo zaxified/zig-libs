@@ -442,6 +442,16 @@ pub const SocketModel = struct {
         defer m.spoil();
         if (m.own_close) return;
         const s = m.find(id) orelse return;
+        // Called between `stream_opened` and the event that came with it: the session wants none.
+        if (m.pending) |e| switch (e) {
+            .readable => |x| if (x == id) {
+                m.pending = null;
+            },
+            .stream_reset => |x| if (x.id == id) {
+                m.pending = null;
+            },
+            else => {},
+        };
         const h = s.half(m.side.peer());
         if (h.readOver()) return;
         h.read_over = true;

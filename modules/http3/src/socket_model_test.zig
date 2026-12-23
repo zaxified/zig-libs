@@ -345,6 +345,41 @@ test "the peer learns of a stream with its first octet, FIN or reset, and of all
     }
 }
 
+test "a stream stopped as soon as it is taken gives no reading event any more" {
+    inline for (both) |T| {
+        for (0..2) |how| {
+            var pair: T.Pair = undefined;
+            try pair.init(testing.allocator, 1, .{});
+            defer pair.deinit();
+            const id = try pair.client.openStream(.bidi);
+            const next = try pair.client.openStream(.bidi);
+            while (try pair.client.write(id, "x") == 0) {}
+            if (how == 1) pair.client.reset(id, 7);
+            while (try pair.client.write(next, "y") == 0) {}
+            var stopped = false;
+            var other = false;
+            while (true) {
+                const e = pair.server.event() orelse {
+                    if (!pair.step()) break;
+                    continue;
+                };
+                switch (e) {
+                    .stream_opened => |d| while (try pair.server.acceptStream(d)) |got| if (got == id) {
+                        pair.server.stopSending(id, 1);
+                        stopped = true;
+                    },
+                    .readable => |got| {
+                        try testing.expectEqual(next, got);
+                        other = true;
+                    },
+                    else => return error.UnexpectedEvent,
+                }
+            }
+            try testing.expect(stopped and other);
+        }
+    }
+}
+
 test "early data rejected: every stream is gone and ids start again" {
     inline for (both) |T| {
         var pair: T.Pair = undefined;
