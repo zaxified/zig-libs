@@ -292,8 +292,7 @@ no error union at all.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `scalar.add` / `sub` / `negate` do not check that their inputs are canonical** — a value of `l` or above gives a wrong or non-canonical result without an error (`mul`, `invert`, `reduce` and `Element.scalarMul` accept any 56 bytes). Decode peer scalars with `rejectNonCanonical` first; stated in the doc comments of `sub` and `negate`, not at `add`.
-
+Nothing open.
 
 ## Anchoring
 
