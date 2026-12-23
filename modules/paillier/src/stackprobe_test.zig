@@ -305,18 +305,18 @@ noinline fn callDecryptNoCrt() void {
 }
 noinline fn callPack() void {
     caller_frame = stackHere();
-    io.packed_m = paillier.pack(io.kp.public, &pack_vals, pack_bits) catch @panic("pack");
+    paillier.pack(io.kp.public, &pack_vals, pack_bits, &io.packed_m) catch @panic("pack");
 }
 noinline fn callUnpack() void {
     paillier.unpack(io.kp.public, &io.packed_m, pack_bits, &unpack_out) catch @panic("unpack");
 }
 noinline fn callFromSigned() void {
     caller_frame = stackHere();
-    io.residue = paillier.fromSigned(io.kp.public, true, &io.m) catch @panic("fromSigned");
+    paillier.fromSigned(io.kp.public, true, &io.m, &io.residue) catch @panic("fromSigned");
 }
 noinline fn callToSigned() void {
     caller_frame = stackHere();
-    io.signed = paillier.toSigned(io.kp.public, &io.residue) catch @panic("toSigned");
+    paillier.toSigned(io.kp.public, &io.residue, &io.signed) catch @panic("toSigned");
 }
 noinline fn callFromPrimes() void {
     paillier.fromPrimes(&fp_p, &fp_q, &io.fp) catch @panic("fromPrimes");
@@ -370,9 +370,9 @@ test "STACKPROBE: no Paillier secret on the dead stack after any entry point" {
     io.k = try Fe.fromBytes(io.kp.public.n_sq, &buf, .big);
     try io.kp.public.nToBytes(&io.n_be);
     for (&pack_vals) |*v| v.* = prng.random().int(u64) & ((@as(u64, 1) << pack_bits) - 1);
-    io.packed_m = try paillier.pack(io.kp.public, &pack_vals, pack_bits);
+    try paillier.pack(io.kp.public, &pack_vals, pack_bits, &io.packed_m);
     try io.packed_m.toBytes(&io.packed_be, .big);
-    io.residue = try paillier.fromSigned(io.kp.public, true, &io.m);
+    try paillier.fromSigned(io.kp.public, true, &io.m, &io.residue);
     try io.residue.toBytes(&io.residue_be, .big);
     try io.m.toBytes(&io.m_be, .big);
     _ = try std.fmt.hexToBytes(&fp_p, fp_p_hex);

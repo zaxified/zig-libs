@@ -6,6 +6,12 @@ const std = @import("std");
 const testing = std.testing;
 const paillier = @import("root.zig");
 
+fn pack(pk: paillier.PublicKey, values: []const u64, component_bits: u8) paillier.PackError!paillier.Fe {
+    var m: paillier.Fe = undefined;
+    try paillier.pack(pk, values, component_bits, &m);
+    return m;
+}
+
 test "mutation 2026-11-25: pack/unpack at every component width, full capacity, all-ones and random components" {
     var prng = std.Random.DefaultPrng.init(0x6d75);
     const rnd = prng.random();
@@ -25,16 +31,16 @@ test "mutation 2026-11-25: pack/unpack at every component width, full capacity, 
         const mask: u64 = if (c == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(c)) - 1;
         for (0..3) |round| {
             for (vals[0..cap]) |*v| v.* = if (round == 0) mask else rnd.int(u64) & mask;
-            const m = try paillier.pack(pk, vals[0..cap], c);
+            const m = try pack(pk, vals[0..cap], c);
             try paillier.unpack(pk, &m, c, back[0..cap]);
             try testing.expectEqualSlices(u64, vals[0..cap], back[0..cap]);
         }
-        try testing.expectError(error.TooManyComponents, paillier.pack(pk, vals[0 .. cap + 1], c));
-        const m0 = try paillier.pack(pk, vals[0..1], c);
+        try testing.expectError(error.TooManyComponents, pack(pk, vals[0 .. cap + 1], c));
+        const m0 = try pack(pk, vals[0..1], c);
         try testing.expectError(error.TooManyComponents, paillier.unpack(pk, &m0, c, back[0 .. cap + 1]));
     }
     // unpack refuses a width of 0 or > 64 itself, whatever the output length.
-    const m1 = try paillier.pack(pk, &.{5}, 8);
+    const m1 = try pack(pk, &.{5}, 8);
     try testing.expectError(error.InvalidComponentBits, paillier.unpack(pk, &m1, 0, back[0..0]));
     try testing.expectError(error.InvalidComponentBits, paillier.unpack(pk, &m1, 0, back[0..1]));
     try testing.expectError(error.InvalidComponentBits, paillier.unpack(pk, &m1, 65, back[0..1]));

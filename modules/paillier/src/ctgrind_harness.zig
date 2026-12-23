@@ -301,7 +301,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // MtA context (module doc comment on `mulPlaintext`). The
             // ciphertext operand `c0` is the fixed public one, untainted.
             var k = try Fe.fromPrimitive(u64, pk.n_sq, 0x9e37_79b9_7f4a_7c15);
-            taintBytes(taint, std.mem.asBytes(&k));
+            taintBytes(taint, std.mem.asBytes(&k.v)); // the value; `montgomery` is a public flag
 
             const c = try paillier.mulPlaintext(pk, c0, &k);
             printCiphertext("c", c);
@@ -311,7 +311,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // binomial-shortcut path for the standard generator, which
             // SPEC.md claims never branches on `m` at all.
             var m = try Fe.fromPrimitive(u64, pk.n_sq, 0x4242_4242_4242_4242);
-            taintBytes(taint, std.mem.asBytes(&m));
+            taintBytes(taint, std.mem.asBytes(&m.v)); // as `k` above
 
             const c = try paillier.addPlaintext(pk, c0, &m);
             printCiphertext("c", c);

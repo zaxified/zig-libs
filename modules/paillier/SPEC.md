@@ -160,11 +160,11 @@ silently assumed.
 
 ## Signed plaintexts
 
-Reference `phe` (python-paillier) 1.5.1, checked against its documented behaviour (the source was not read, per the survey note above): a negative `-x` is carried as `n - x`; `max_int = n // 3 - 1`; decoding a residue `r` gives `+r` for `r <= max_int`, `r - n` for `r >= n - max_int`, and raises `OverflowError` in between (and for `r >= n`); encoding a magnitude above `max_int` is an error; `-c` is `c * -1`, `a - b` is `a + (b * -1)`, the scalar `-1` carried as `n - 1`. This module follows it exactly: `maxSigned(pk)` is `n / 3 - 1` (integer division), `fromSigned(pk, negative, &magnitude)` is `n - magnitude` or `magnitude` (a negative zero stays `0`) and refuses `magnitude > maxSigned` with `error.Overflow`, `toSigned(pk, &m)` returns `Signed{negative, magnitude}` and refuses the gap and `m >= n` with `error.Overflow`. `negate(pk, c)` is `mulPlaintext(c, n - 1)` (a valid encryption of `-m`, numerically what `phe` computes; not the modular inverse of `c`) and `subCiphertexts` is `addCiphertexts(c1, negate(c2))`. `fromSigned`/`toSigned` are variable-time in the value (they handle a number the caller is about to read or has decrypted; `decrypt` itself is unchanged); `negate`/`subCiphertexts` keep `mulPlaintext`'s posture (the exponent is public). Not done, as in `phe`'s own scope: fixed-point/float encoding.
+Reference `phe` (python-paillier) 1.5.1, checked against its documented behaviour (the source was not read, per the survey note above): a negative `-x` is carried as `n - x`; `max_int = n // 3 - 1`; decoding a residue `r` gives `+r` for `r <= max_int`, `r - n` for `r >= n - max_int`, and raises `OverflowError` in between (and for `r >= n`); encoding a magnitude above `max_int` is an error; `-c` is `c * -1`, `a - b` is `a + (b * -1)`, the scalar `-1` carried as `n - 1`. This module follows it exactly: `maxSigned(pk)` is `n / 3 - 1` (integer division), `fromSigned(pk, negative, &magnitude, &out)` writes `n - magnitude` or `magnitude` (a negative zero stays `0`) and refuses `magnitude > maxSigned` with `error.Overflow`, `toSigned(pk, &m, &out)` writes `Signed{negative, magnitude}` and refuses the gap and `m >= n` with `error.Overflow`. `negate(pk, c)` is `mulPlaintext(c, n - 1)` (a valid encryption of `-m`, numerically what `phe` computes; not the modular inverse of `c`) and `subCiphertexts` is `addCiphertexts(c1, negate(c2))`. `fromSigned`/`toSigned` are variable-time in the value (they handle a number the caller is about to read or has decrypted; `decrypt` itself is unchanged); `negate`/`subCiphertexts` keep `mulPlaintext`'s posture (the exponent is public). Not done, as in `phe`'s own scope: fixed-point/float encoding.
 
 ## Packed plaintexts
 
-rust-paillier's packed encoding: `pack(pk, values, component_bits)` puts value `i` in bits
+rust-paillier's packed encoding: `pack(pk, values, component_bits, &out)` puts value `i` in bits
 `[i·component_bits, (i+1)·component_bits)` of one plaintext, `unpack` reads them back, and
 `packCapacity(pk, component_bits) = (bitLen(n) − 1) / component_bits` components fit (the packed value
 stays `< 2^(bitLen(n)−1) < n`, so it is always canonical). `addCiphertexts` then adds component-wise and
@@ -323,13 +323,7 @@ already checked to be odd, and fixed-capacity scratch. Tests: `sweep:` in `src/r
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `encrypt`, `addPlaintext` and `mulPlaintext` take an `Fe` left in Montgomery form** — the result encrypts another number; the infallible two have no error to return.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a ciphertext or scalar built for a key of another size is cut to the low limbs** — `Ciphertext.fromBytes` checks the range against the key it is given; a mix-up afterwards gives a wrong plaintext, not an error.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a constant `std.Random` makes `encryptRandom`, `rerandomize` and `generate` loop forever** — rejection sampling without a bound on the draws.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `pack`, `fromSigned` and `toSigned` return the plaintext by value** — the compiler keeps a copy in the caller's frame, which the module cannot wipe (its own frames are burned). `unpack` writes through the caller's slice. Out-parameter variants of the three would close it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `SecretKey.fromBytes` accepts `mu = 0`** — such a key decrypts everything to 0.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a secret key used after `deinit`** reaches an `unreachable` in `montint`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): an explicit `g` of a peer's key is not checked to be a unit modulo `n²`** — encryptions under it do not decrypt.
+Nothing open.
 
 ## Anchoring
 

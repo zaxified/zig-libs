@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING, SECURITY (secret residue):** `pack`, `fromSigned` and `toSigned` write their result
+  through an `out` pointer (last parameter) and return only the error. Returned by value, the plaintext left a copy in
+  the caller's frame that the caller could not reach to wipe. `out` is untouched on an error. Migration:
+  `const m = try pack(pk, v, 40);` becomes `var m: Fe = undefined; try pack(pk, v, 40, &m);`.
+- **2026-12-23** — **BEHAVIOURAL:** `SecretKey.fromBytes` refuses `mu = 0`
+  (`error.InvalidPrivateKey`); such a key decrypted every ciphertext to 0. `encrypt`, `addPlaintext` and
+  `mulPlaintext` refuse an operand left in Montgomery form (`error.UnexpectedRepresentation`, already in their error
+  sets); they computed with another number.
 - **2026-12-22** — **FIX, SECURITY (secret residue):** Plaintext stayed in used stack memory, where whoever
   reads that memory later could find it. Affected: tags 2026-11-25 to 2026-12-19.
   `pack`, `unpack`, `fromSigned` and `toSigned` left the plaintext in the stack frames they had used (one copy
