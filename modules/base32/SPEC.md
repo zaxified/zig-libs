@@ -124,10 +124,11 @@ Run: `scripts/modtest base32`; the deterministic fuzz driver: `BASE32_FUZZ=<runs
 Custom or Crockford / z-base-32 / Geohash alphabets and `map01` (Python's hand-typed 0/1 mapping) are not provided: the
 module is the two RFC 4648 alphabets (see *What this module is, and what it is not*).
 
+**Length arithmetic (2026-12-23).** `encodedLen` saturates at `maxInt(usize)`, so a 32-bit target refuses a length it cannot represent; a `Decoder` saturates its position and padding count and wraps its symbol count, which is only read modulo 8.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `encodedLen` computes `(n + 4) / 5 * 8` and `(n * 8 + 4) / 5` in `usize` (`root.zig:124-125`); `n * 8` wraps above 2^61 bytes on a 64-bit target (no slice that long exists) and above 512 MiB for unpadded output on a 32-bit one, where `encode`/`encodeAlloc` would then size the buffer by the wrapped length (the padded form cannot wrap within a 32-bit slice). The module's only target is `linux64`; a saturating form (`std.math.mul` falling back to `maxInt(usize)`, so the buffer check or the allocator refuses) is the fix when a 32-bit target is declared.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Decoder` counts `pos`, `nsym` and `npad` in `usize` with `+=` (`root.zig:355, 365, 379`); a stream of more than 4 GiB would overflow them on a 32-bit target (64-bit: never). Same trigger and same answer as above (`nsym` only matters modulo 8, so `+%=` is exact for it; `npad` wants `+|=`).
+Nothing open.
 
 ## Anchoring
 

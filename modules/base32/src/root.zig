@@ -119,10 +119,14 @@ pub const DecodeError = error{
     BufferTooSmall,
 };
 
-/// Length of the encoding of `n` bytes.
+/// Length of the encoding of `n` bytes. A length past `maxInt(usize)` (only
+/// reachable on a 32-bit target) is returned as `maxInt(usize)`, which no
+/// buffer or allocation satisfies.
 pub fn encodedLen(n: usize, pad: bool) usize {
-    if (pad) return (n + 4) / 5 * 8;
-    return (n * 8 + 4) / 5;
+    const groups = n / 5;
+    const rem = n % 5;
+    if (pad) return (groups + @intFromBool(rem != 0)) *| 8;
+    return (groups *| 8) +| (rem * 8 + 4) / 5;
 }
 
 /// An upper bound on the decoded size of a text of `text_len` bytes (padding
@@ -345,14 +349,14 @@ pub const Decoder = struct {
         var early: ?struct { pos: usize, err: DecodeError } = null;
         var out: usize = 0;
         for (text, 0..) |c, k| {
-            const i = d.pos + k;
+            const i = d.pos +| k;
             if (opts.skip_whitespace and isSkippable(c)) continue;
             if (c == '=') {
                 if (opts.padding == .forbidden) {
                     early = .{ .pos = i, .err = error.InvalidPadding };
                     break;
                 }
-                d.npad += 1;
+                d.npad +|= 1;
                 continue;
             }
             const sv = symbolValue(opts.alphabet, opts.case, c);
@@ -362,7 +366,7 @@ pub const Decoder = struct {
                 early = .{ .pos = i, .err = error.InvalidPadding };
                 break;
             }
-            d.nsym += 1;
+            d.nsym +%= 1; // only its value modulo 8 is read
             d.acc = (d.acc << 5) | sv[0];
             d.nbits += 5;
             if (d.nbits >= 8) {
@@ -376,7 +380,7 @@ pub const Decoder = struct {
                 d.acc &= (@as(u32, 1) << d.nbits) - 1;
             }
         }
-        d.pos += text.len;
+        d.pos +|= text.len;
         if (d.bad != 0) {
             if (early) |e| if (e.pos < d.bad_pos) {
                 d.failed = e.err;
@@ -1004,4 +1008,20 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "encodedLen saturates instead of wrapping" {
+    const max = std.math.maxInt(usize);
+    try std.testing.expectEqual(max, encodedLen(max, true));
+    try std.testing.expectEqual(max, encodedLen(max, false));
+    try std.testing.expectEqual(@as(usize, 16), encodedLen(6, true));
+    try std.testing.expectEqual(@as(usize, 10), encodedLen(6, false));
+}
+
+test "a decoder whose position is at the top of usize does not overflow it" {
+    var d: Decoder = .init(.{});
+    d.pos = std.math.maxInt(usize) - 1;
+    var out: [8]u8 = undefined;
+    _ = try d.write(&out, "MZXW6===");
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), d.pos);
 }
