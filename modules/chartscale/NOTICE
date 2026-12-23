@@ -1,5 +1,5 @@
-chartscale — third-party notice
-===============================
+chartscale — third-party attribution
+====================================
 
 Parts of `src/root.zig` are ported, and test cases in `src/tests.zig` are
 translated, from D3 (ISC). No D3 code is linked; the files below were rewritten
