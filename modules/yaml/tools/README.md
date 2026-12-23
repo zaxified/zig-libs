@@ -26,7 +26,7 @@ Figures below were measured on 2026-09-17 against the tree as it stands.
 scripts/lib/capped zig build-exe --cache-dir <scratch>/zc -OReleaseFast \
   -femit-bin=<scratch>/ydump \
   --dep yaml -Mmain=modules/yaml/tools/ydump.zig \
-  -Myaml=modules/yaml/src/root.zig
+  --dep keyedhash -Myaml=modules/yaml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig
 
 modules/yaml/tools/compare.py <scratch>/ydump ~/.cache/zig-libs-yaml/yaml-test-suite-data
 modules/yaml/tools/volume.py  <scratch>/ydump ~/.cache/zig-libs-yaml/yaml-test-suite-data 200000
