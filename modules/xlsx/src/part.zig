@@ -74,8 +74,9 @@ pub const Diagnostics = struct {
     name_len: usize = 0,
     /// Bytes of the part's XML before the place.
     offset: u64 = 0,
-    /// The row being read and the column of the cell, counted from 0. Null when
-    /// it is none, or one a sheet does not have: `cellName` takes what is here.
+    /// The row and the column of the cell being read, counted from 0. Null when
+    /// it is none, as between two cells, or one a sheet does not have:
+    /// `cellName` takes what is here.
     row: ?u32 = null,
     column: ?u32 = null,
     limit: ?Limit = null,

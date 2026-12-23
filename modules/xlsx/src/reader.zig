@@ -914,7 +914,6 @@ pub const SheetReader = struct {
             if (col < next_col) sorted = false;
             next_col = col + 1;
         }
-        s.diagnostics.column = null;
         row.index = index orelse s.next_row;
         if (row.index >= o.max_rows) return p.over(.max_rows);
         s.next_row = row.index + 1;
@@ -959,7 +958,7 @@ pub const SheetReader = struct {
         const max_columns = s.book.options.max_columns;
         const max_rows = s.book.options.max_rows;
         var c: ReadCell = .{ .col = next_col };
-        s.diagnostics.column = if (next_col < max_columns) next_col else null;
+        errdefer s.diagnostics.column = if (c.col < max_columns) c.col else null;
         var kind: Kind = .n;
         var style: u32 = 0;
         for (start_tag.attributes) |a| {
@@ -969,7 +968,6 @@ pub const SheetReader = struct {
                     if (a.value.len == 0) continue;
                     const ref = cell.parseRef(a.value) orelse return p.malformed();
                     c.col = ref.col orelse return p.malformed();
-                    s.diagnostics.column = if (c.col < max_columns) c.col else null;
                     if (ref.row) |n| if (row.*) |known| {
                         // Some programs go by the row, others by the cell.
                         if (n != known) return p.malformed();

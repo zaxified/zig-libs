@@ -269,7 +269,9 @@ test "the place of an error is one a sheet has, or none" {
         .{ "<row r=\"4\"><c r=\"ZZZZZZZZ4\"/></row>", .max_columns, 3, null },
         .{ "<row r=\"4\"><c r=\"XFD4\"/><c/></row>", .max_columns, 3, null },
         .{ "<row r=\"4\"><c r=\"B4\"><v>" ++ @as([]const u8, &@as([70]u8, @splat('1'))) ++ "</v></c></row>", .max_text, 3, 1 },
-        .{ "<row r=\"4\"><c r=\"B4\"/>" ++ comptime nested(300) ++ "</row>", .xml, 3, 1 },
+        .{ "<row r=\"4\"><c r=\"B4\">" ++ comptime nested(300) ++ "</c></row>", .xml, 3, 1 },
+        // Between two cells it is neither's.
+        .{ "<row r=\"4\"><c r=\"B4\"/>" ++ comptime nested(300) ++ "</row>", .xml, 3, null },
     };
     // Limits past those of the format are the format's.
     inline for (cases) |c| for ([_]xlsx.ReadOptions{ .{ .max_text = 64 }, .{ .max_text = 64, .max_rows = all, .max_columns = all } }) |o| {
