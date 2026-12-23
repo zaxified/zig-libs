@@ -173,6 +173,14 @@ pub const Rpo256 = struct {
     /// Hash a sequence of field elements. Empty input hashes to the all-zero
     /// digest without touching the permutation — miden-crypto's documented
     /// choice, not an accident of this port.
+    ///
+    /// Every element must be reduced (below the Goldilocks prime `goldilocks.P`), as
+    /// the functions of `goldilocks` return it; check a word from outside before
+    /// the call. This is not done here: `x` and `x + p` are the same field element,
+    /// so an unreduced word gives a second input for a digest that already
+    /// exists, or a digest no other implementation computes. `hash` (bytes)
+    /// always builds reduced elements. The same holds for
+    /// `hashElementsInDomain` and its `domain`.
     pub fn hashElements(elements: []const gl.Fe) Digest {
         var state: State = @splat(0);
         return absorbElements(&state, elements);

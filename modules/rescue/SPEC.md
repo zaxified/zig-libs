@@ -368,8 +368,6 @@ killed.
   repository: the argument tuple (or script) the Winterfell authors ran; every combination the
   reference's seed format allows has been tried.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `applyRound`, `ark1` and `ark2` index past the round constants for a round of 7 or more; a round index is a program constant, not data.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `hashElements` accepts words that are not reduced field elements.
 
 ## Roadmap
 

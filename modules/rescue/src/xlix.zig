@@ -59,7 +59,9 @@ fn addConstants(state: *State, ark: *const [width]gl.Fe) void {
     for (state, ark) |*s, k| s.* = gl.add(s.*, k);
 }
 
-/// One Rescue-XLIX round.
+/// One Rescue-XLIX round. `r` is below `rounds`: an index is a
+/// constant of the program, and a larger one reads past the round constants
+/// (undefined behaviour in ReleaseFast).
 pub fn applyRound(state: *State, r: usize) void {
     gl.sboxLayer(width, state);
     applyMds(state);
