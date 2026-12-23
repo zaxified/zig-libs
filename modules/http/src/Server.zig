@@ -612,6 +612,11 @@ pub const Options = struct {
     /// buffers; the TLS record buffers are separate (about 16 KiB in, the
     /// handshake flight out). See `tls_listener.Options`. `?void` in a build
     /// with `-Dhttp-tls=false` (`tls_enabled`).
+    ///
+    /// No 0-RTT: `bind` refuses a config with `early_data` set, with
+    /// `error.InvalidOptions`. This listener cannot tell a handler which
+    /// requests arrived as early data, so a replayed one would pass as an
+    /// ordinary one (RFC 8470 sections 3 and 5).
     tls: ?TlsOptions = null,
     /// Lend a connection its working memory one request at a time instead of
     /// taking the caller's for the whole connection. Null keeps the buffers
@@ -1135,6 +1140,7 @@ pub fn bind(s: *Server) BindError!void {
     if (s.listener != null) return error.AlreadyBound;
     if (s.options.read_buffer_size == 0 or slabSize(&s.options) == null) return error.InvalidOptions;
     if (!tls_enabled and s.options.tls != null) return error.InvalidOptions;
+    if (tls_enabled) if (s.options.tls) |t| if (t.config.early_data != null) return error.InvalidOptions;
     s.last_bind_error = null;
     const n = @max(1, s.options.accept_threads);
     // The multicore engine needs SO_REUSEPORT on every listener; the kernel
