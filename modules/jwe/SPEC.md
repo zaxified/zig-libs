@@ -6,7 +6,7 @@
 
 **Scope:** core — go-jose v4.1.5 / panva jose (JWE compact) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-16 (326/361, 35 eq) · src 09d6d492a5234ad8
+**Audit:** review 2026-09-03 · mutation 2026-12-23 (329/364, 35 eq) · src 9e8e1383a27c4237
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JWE_FUZZ) · ct 2026-11-13 (ctgrind, decrypt side, tainted key per kind: dir CEK 16 (18 before the 2026-11-26 burn of `cbc_hmac`: the same verdicts on fewer stacks), AxxxKW/GCMKW KEK 5, ECDH-ES static key 8, PBES2 password 3, RSA-OAEP key 4 in-file (20 before the 2026-12-16 implicit rejection), unattributed 0; every context is a designed public verdict, itemised under Constant-time; the encrypt side draws its secrets internally and emits only public ciphertext, so it takes no tainted input) · panic 2026-11-13 (sweep of every pub entry point: an `apu`/`apv`/`iv`/`tag`/`p2s`/`epk` member over 128 bytes overran the header encoder's base64 scratch, now `HeaderTooLarge`/`BufferTooSmall`; the Concat KDF accepts an empty output and panics with a checked message beyond its 32-bit fields; a GCM plaintext past 2^36 - 32 bytes is `BufferTooSmall`)
 
@@ -276,6 +276,8 @@ Run: `scripts/modtest jwe`. Tests sit beside the code (`src/root.zig`, `enc.zig`
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 
+**Mutation delta (2026-12-23):** 3 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (1 only by a test added after the first run).
+
 ## What is deliberately not done
 
 - **RSA1_5 encryption** (RSAES-PKCS1-v1_5) — never produced. A JWE producer can always choose RSA-OAEP and RFC 8725 §3.2
@@ -330,4 +332,3 @@ rate; where the rest goes (base64url, copies) was not profiled.
 ## Backlog / deferred
 
 - *BOUNCED (waits-external):* Waits for registered ML-KEM `alg` names. **ML-KEM key management** (PQ audit 2026-12-03): no post-quantum `alg`; draft-ietf-jose-pqc-kem defines ML-KEM (and hybrid) key agreement for JWE, and `hpke`/`mlkem` have the parts. Waits for registered `alg` names (and a go-jose or panva/jose release to interoperate with). *Re-checked 2026-12-09:* draft-ietf-jose-pqc-kem-06 now covers COSE only; post-quantum JOSE key management moved to the HPKE-based drafts (draft-ietf-jose-hpke-encrypt-22 defines no PQ `alg`; the PQ/T hybrid HPKE `alg` names are still in flux), so there is still nothing stable to implement. Re-check when hpke-encrypt is published with PQ KEMs or a JOSE library ships one.
-

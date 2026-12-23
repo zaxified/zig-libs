@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-rust-sdk `matrix-sdk` (login with a password or OAuth 2.0, sync, sending) and `matrix-sdk-base` (room state), with authenticated media, without encryption and stores (surveyed 2026-12-12 from the specification and the crates' documentation)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-22 (681/699, 18 eq) · src acabcf44e1241bb0
+**Audit:** review 2026-12-12 · mutation 2026-12-23 (683/701, 18 eq) · src 41041ba83ffe03ea
 
 **Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_CLIENT_FUZZ; every reach label hit); the three harnesses of the OAuth 2.0 login 2026-12-14 (500,000 seeds each, same conditions, clean) · ct n/a — the client holds access and refresh tokens but computes nothing on them: it copies them into a header or a form and wipes them; the `state` of an OAuth 2.0 redirect is compared with `timing_safe.eql` (pinned in `ct-compare-expected.tsv`), and the code, the verifier and the tokens of a login are wiped (a test looks at every freed block); the one comparison of tokens (a token against the header made from it, to see whether another task already renewed) is between two local copies that no outsider chooses or times · panic 2026-12-13 (every pub entry point and every unreachable, `.?`, `@intCast` and assert read against hostile answers, hostile snapshots and wrong calls; out of memory at every allocation of a whole session, discovery, every request builder and every reader; found and fixed: a 64 MiB answer cost ~6 GB (`max_answer_memory`), a logout ending a newer login, a request body with text that is not UTF-8 or a non-finite float written as wrong JSON, `Event.text` on a hand-built event)
 
@@ -100,6 +100,8 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 - `discover` takes a server's word for where the homeserver is; `api.versions` should be asked before a password is sent.
 
 **Object members (2026-12-23).** An answer is parsed with `Options.max_object_members` (default 10 000) and `jsontext`'s budget of 4e8 on the sum of members²; over either it is `error.MalformedAnswer`.
+
+**Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (1 only by a test added after the first run).
 
 ## Anchoring
 

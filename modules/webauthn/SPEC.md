@@ -6,7 +6,7 @@
 
 **Scope:** core — go-webauthn/webauthn (verification half) (surveyed 2026-09-30; raised from mvp 2026-09-30 when authenticatorData extensions became accepted)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-23 (278/287, 9 eq) · src 8c0287a2c9c3821e
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (279/288, 9 eq) · src d4eadff16f07bbf7
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, WEBAUTHN_FUZZ: `webauthn-assertion` and `webauthn-registration` over the six W3C §16 ceremonies — genuine accepted, a damaged authData / clientDataJSON / signature / COSE key refused; the script-driven parser harnesses are unchanged) · ct n/a — relying-party verifier: every input (signatures, credential public keys, challenges, client data) is public or sent in clear; holds no key, MAC key or secret (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read, no panic path; 1 LOW noted)
 **Performance:** not measured
@@ -114,6 +114,8 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   layout is exact, and go-webauthn and python-fido2 both refuse it too.
 
 **Object members (2026-12-23).** `parseClientExtensionResults` runs `jsontext.checkLimits` (1000 members per object, sum of members² at most 4e8) before the parse: `std.json`'s object map has a fixed hash seed.
+
+**Mutation delta (2026-12-23):** 1 mutant over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
 ## Threat model / Limits
 

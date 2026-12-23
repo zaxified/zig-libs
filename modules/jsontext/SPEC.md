@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go 1.26 `encoding/json`, Rust `serde_json`, CPython `json` string encoding (surveyed 2026-11-08 from their documented behaviour, not by reading their source; the Go and CPython rows re-checked the same day against what Go 1.26.8 and CPython 3.14.4 actually output, see Anchoring and Compared with)
 
-**Audit:** review 2026-11-08 · mutation 2026-11-25 (171/182, 11 eq) · src 1247f1ef7bb65bb4
+**Audit:** review 2026-11-08 · mutation 2026-12-23 (186/197, 11 eq) · src 96621f44e11f9540
 
 **Hardening:** fuzz 2026-11-08 (4,000,000 runs clean, JSONTEXT_FUZZ, ReleaseSafe, 4 jobs x 1,000,000 seeds in 42 s; reach 5/5 labels — valid 9.6 %, ill-formed 90.4 %, reject-error, short-writer (every writer capacity from 0 to the output size), deep; oracle: a WHATWG-style decoder state machine written for the harness, `std.json`, an independent depth scan; the harness also kills 77 of the 146 audit mutants) · ct n/a — no secret: the module only formats caller-supplied text · panic 2026-11-08 (sweep of every pub entry point by the auditing agent, not an independent reviewer: `writeString`, `writeStringContents` — no allocation, so no OOM; every loop advances by `len >= 1`, so it terminates in O(n); `utf8Step` indexes `s[1..3]` only after its length checks, `s[i+1]`/`s[i+2]` in the U+2028 test only after a well-formed 3-byte step, `decodeScalar` only on a well-formed sequence; every `@intCast` is of a value bounded by construction (a scalar below 0x10000, `0xD800 + (v >> 10)` with `v <= 0xFFFFF`); the 256-byte block is checked before every append; a failing writer returns `error.WriteFailed` at every capacity, exercised by the fuzz; `.reject` returns `error.InvalidUtf8` — and `depthWithin`: constant space, `depth` cannot overflow before it exceeds `max_depth`, a closer saturates at 0, any `max_depth` including `maxInt(usize)` is accepted; no caller-contract precondition remains, there is no `unreachable` or `assert` on a caller value)
 
@@ -60,6 +60,8 @@ The scan is table-driven: one lookup per byte for the verbatim set; a well-forme
 - `.reject` returns `error.InvalidUtf8` after writing the opening quote and everything before the bad sequence; the writer is then left with a partial literal. A caller that cannot tolerate that checks first with `std.unicode.utf8ValidateSlice`.
 - No consumer-reachable panic: every public function is total on any bytes; the only `unreachable` is in `accesslog`'s wrapper, on an error the chosen options cannot return.
 - `checkLimits` / `findViolation` (2026-12-23): `max_members` per object (default 1000) and `max_probe_work` on the sum of members² over all objects (default 4e8; about 2.2 ns per unit of a full collision, so about 0.9 s), both inclusive; `max_depth` off unless set. A member is a `:` outside a string, on the innermost open bracket: exact for well-formed JSON, never below what a parser inserts before it stops on damaged text (fuzzed against `std.json.Scanner`). Counters are a fixed 1024-level stack; deeper levels share one counter that is never reset (over-counts only). Cost O(n), no allocation, about 4 KiB of stack; against `std.json.Value` parsing 7.0 % of a 1 MB document and about 10 % of a 1 KB one (a byte-at-a-time loop against a parser that does more per byte; measured 2026-12-23, ReleaseSafe, shielded).
+
+**Mutation delta (2026-12-23):** 15 mutants over the limit scan (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (1 only by a test added after the first run).
 
 ## What is deliberately not done
 

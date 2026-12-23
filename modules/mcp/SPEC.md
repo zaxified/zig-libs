@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — the Go SDK v1.8.0 (the speed reference) answers `prompts/get` for a prompt whose argument is declared required, with that argument left out, by calling the handler anyway and returning what it renders (`"Hello, !"`); prompts.mdx "Error Handling" says servers SHOULD answer missing required arguments with -32602, which this module does without calling the handler (test "lead: prompts/get without a required argument is -32602", probe `tools/go_lead`) (measured 2026-10-24)
 
-**Audit:** review 2026-11-25 · mutation 2026-12-22 (442/464, 22 eq) · src 84a77fad3d895132
+**Audit:** review 2026-11-25 · mutation 2026-12-23 (444/466, 22 eq) · src 95e40f88267322c1
 
 **Hardening:** fuzz 2026-11-25 (200,000-run budget per harness clean, MCP_FUZZ, ReleaseSafe; 5 harnesses incl. schema_check and uri_template 2026-10-24, `mcp-skills` 2026-11-25) · ct 2026-11-21 (ctgrind, the `StateSeal` HMAC-SHA-256 key tainted: seal 16 in-file = the public MAC through std base64url, open 4 = the `timing_safe.eql` accept/reject verdict that `open` returns by contract, unattributed 0, positive control flags; itemised in `scripts/checks/ctgrind-expected.tsv`); the secret-field check is on schema names (code review, 2026-10-09) · panic 2026-11-25 (independent review of the Skills, Apps and authorization-context code for the no-panic classes, RV-1..RV-16: alias expansion of frontmatter bounded, all-or-nothing `attach`, UTF-8 paths, a schema step per 256 bytes; earlier, 2026-10-28, an independent sweep of every pub entry point: JSON nesting capped at `max_json_depth` before every parse, discarded schema branches build no strings, `page_size` / `StateSeal` / id / priority overflow and non-finite cases closed)
 
@@ -468,6 +468,8 @@ that the user who opens it is the user it was minted for) is the application's, 
 - **Constant time (ctgrind):** `src/ctgrind_harness.zig`, run by `scripts/checks/ctgrind.sh mcp`; the pinned counts are
   the `mcp` rows of `scripts/checks/ctgrind-expected.tsv`. The only secret is the `StateSeal` key; it is tainted, the
   message, binding and token stay public.
+
+**Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
   | target | drives | in-file contexts |
   |---|---|---|

@@ -6,7 +6,7 @@
 
 **Scope:** parity — tokio-util `LengthDelimitedCodec` 0.7.19 (surveyed 2026-11-02; every builder option closed or rejected, see Compared with)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-15 (104/112, 8 eq) · src 02b7eefc6d3a65eb
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (105/113, 8 eq) · src 11ead27a973dae37
 
 **Hardening:** fuzz 2026-11-03 (driver `FRAMING_FUZZ`: a PRNG-drawn config (width, endian, offset 0-20, adjustment incl. the i32 extremes, max_frame 0-400, skip) and stream (written frames, truncated, bit-flipped or random); `Decoder` fed in pieces, `readFrame` and `readFrameAlloc` compared with a literal in-tree model of the format, and what the writer emits read back by the model as the payloads written; 400 000 seeds green in ReleaseFast, 300 000 in Debug; the model is written by the same author as `decodeHead`, so it shares misreadings of the format, which the tokio differential below is there to catch; the whole-module mutation run of 2026-12-15 covers this code) + 2026-10-04 (2000-stream deterministic driver) · ct n/a — length-prefix framing (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: readFrameAlloc no longer allocates the announced length up front, EnvelopeCodec strings no longer alias the frame buffer (alloc_always); delta audit 9/10 + 1 eq)
 
@@ -136,6 +136,8 @@ codec's concern.
 - **Bench:** `zig build bench-framing` (after the Rust build) against tokio-util and asynchronous-codec; the
   figures are the card's Performance line. Only the u64 big-endian path is measured, the one wire all
   three libraries speak.
+
+**Mutation delta (2026-12-23):** 1 mutant over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
 ## What is deliberately not done
 
