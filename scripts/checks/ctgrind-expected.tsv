@@ -2370,11 +2370,11 @@ keycodec	ReleaseFast	pemder	1	0	6259a52e95274aac	3727ff639b8dfcc7
 #   A valid-length message vs the decoy differ by a 32-byte copy vs one SHA-256, but
 #   a ciphertext that decodes validly is one the sender knew the CEK of (the public
 #   key makes any such ciphertext), so no oracle is opened.
-jwe	ReleaseFast	content	1	16	6eb89fbd47161957	5b95af95390d7044
-jwe	ReleaseFast	kw	1	5	5325f7a26c446eaa	29bdefbeeb697801
-jwe	ReleaseFast	ecdh	1	8	923a1d1f89a7137f	0e8a78e319485b8a
-jwe	ReleaseFast	pbes2	1	3	5325f7a26c446eaa	45882587fad30673
-jwe	ReleaseFast	rsa	1	4	5325f7a26c446eaa	043474d84426957a
+jwe	ReleaseFast	content	1	16	62f422407c87070f	5b95af95390d7044
+jwe	ReleaseFast	kw	1	5	81c3f272aa1b1249	29bdefbeeb697801
+jwe	ReleaseFast	ecdh	1	8	a9c0babc5f4f3e89	0e8a78e319485b8a
+jwe	ReleaseFast	pbes2	1	3	81c3f272aa1b1249	45882587fad30673
+jwe	ReleaseFast	rsa	1	4	81c3f272aa1b1249	043474d84426957a
 # webhooksig (2026-11-13) — the HMAC secrets, the signature comparison, the
 # `whsec_` / `whsk_` key text. Four targets; the harness taints only the secret
 # (the key text's prefix stays public) and prints hex of every witness.
@@ -2593,10 +2593,10 @@ aesct	ReleaseFast	dec	1	0	069fdedbd6db8470	adecbfd3117d1289	cpu=x86_64 control=6
 #       identity-result verdict x1, std curve25519.zig `ladder` identity verdict x1 (ecdhes.zig:324) -- see the SPEC list.
 #   W   the harness's std.debug.print printHex (Writer.zig:1944/1945), witness.
 # Not one is a jwe branch on a key.
-jwe	ReleaseFast	content	1	95	6eb89fbd47161957	5b95af95390d7044	cpu=x86_64 control=100 trap=100
-jwe	ReleaseFast	kw	1	53	5325f7a26c446eaa	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
-jwe	ReleaseFast	ecdh	1	52	923a1d1f89a7137f	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
-jwe	ReleaseFast	pbes2	1	27	5325f7a26c446eaa	45882587fad30673	cpu=x86_64 control=29 trap=29
+jwe	ReleaseFast	content	1	95	62f422407c87070f	5b95af95390d7044	cpu=x86_64 control=100 trap=100
+jwe	ReleaseFast	kw	1	53	81c3f272aa1b1249	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
+jwe	ReleaseFast	ecdh	1	52	a9c0babc5f4f3e89	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
+jwe	ReleaseFast	pbes2	1	27	81c3f272aa1b1249	45882587fad30673	cpu=x86_64 control=29 trap=29
 # 2026-12-06 portable (cpu=x86_64), strict Ed25519: skey 33 -> 42 = the same +6 as native (edverify
 # isSmallOrder + verdict) and +3 std mulDoubleBasePublic/add contexts (cofactorless verifyStrict inlines
 # differently from the cofactored verify) over the same public points. msg trap 105 -> 111 = the same
