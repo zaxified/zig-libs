@@ -15,6 +15,7 @@ const initial = @import("initial.zig");
 const keyschedule = @import("keyschedule.zig");
 const headerprot = @import("headerprot.zig");
 const protection = @import("protection.zig");
+const suite = @import("suite.zig");
 
 const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
 const Gcm = protection.Protection(aesgcm.Aes128Gcm);
@@ -169,4 +170,86 @@ test "STACKPROBE: Keyed.initInto leaves no key or key-schedule bytes on the dead
     defer kd_chacha.wipe();
     _ = try P.run("Keyed(Aes128Gcm).initInto", kdGcmInit, .{&key16}, &.{ &key16, &gcm_state }, .{ .burn = false });
     _ = try P.run("Keyed(ChaCha20Poly1305).initInto", kdChachaInit, .{&key32}, &.{&key32}, .{ .burn = false });
+}
+
+// ── the run-time suite and the keyed header-protection key ─────────────────
+
+/// `HeaderKey.mask` for AES burns 256 octets, less than the default probe
+/// takes for a burn.
+const Pmask = sp.Probe(.{ .window = 64 * 1024, .min_burn = 256 });
+
+var secret48: [48]u8 = undefined;
+var ratchet: [48]u8 = undefined;
+var rt_keys: suite.Keys = undefined;
+var rt_next: suite.PacketKey = undefined;
+var hk: headerprot.HeaderKey = undefined;
+
+fn rtInit(s: suite.Suite, sec: []const u8) void {
+    rt_keys.initInto(s, .v1, sec) catch unreachable; // the probe passes the suite's length
+}
+fn rtNext(s: suite.Suite, sec: []u8) void {
+    rt_next.initNext(s, .v1, sec) catch unreachable; // the probe passes the suite's length
+}
+fn rtSeal(p: []const u8, o: []u8) !usize {
+    return rt_keys.packet.seal(7, &hdr, p, o);
+}
+fn rtOpen(c: []const u8, o: []u8) !usize {
+    return rt_keys.packet.open(7, &hdr, c, o);
+}
+fn rtMask(s: *const [16]u8) void {
+    mask_out = rt_keys.header.mask(s);
+}
+fn hkAes(k: []const u8) void {
+    hk.initAes(k) catch unreachable; // the probe passes 16 or 32 octets
+}
+fn hkChacha(k: []const u8) void {
+    hk.initChaCha20(k) catch unreachable; // the probe passes 32 octets
+}
+
+test "STACKPROBE: HeaderKey init leaves no key or schedule on the dead stack" {
+    try sp.skipUnlessOptimized();
+    fill();
+    defer hk.wipe();
+    hkAes(&key16);
+    const image16 = std.mem.toBytes(hk);
+    _ = try P.run("HeaderKey.initAes 128", hkAes, .{@as([]const u8, &key16)}, &.{ &key16, &image16 }, .{});
+    hkAes(&key32);
+    const image32 = std.mem.toBytes(hk);
+    _ = try P.run("HeaderKey.initAes 256", hkAes, .{@as([]const u8, &key32)}, &.{ &key32, &image32 }, .{});
+    _ = try Pmask.run("HeaderKey.initChaCha20", hkChacha, .{@as([]const u8, &key32)}, &.{&key32}, .{});
+}
+
+test "STACKPROBE: Keys, PacketKey and HeaderKey.mask leave no secret on the dead stack, every suite" {
+    try sp.skipUnlessOptimized();
+    fill();
+    std.crypto.hash.sha2.Sha384.hash("quic-crypto probe secret, SHA-384", &secret48, .{});
+    defer rt_keys.wipe();
+    defer rt_next.wipe();
+    inline for (comptime std.enums.values(suite.Suite)) |s| {
+        const sec = secret48[0..comptime s.secretLength()];
+        const name = @tagName(s);
+        // Everything derived from the secret is a needle: key, hp, the
+        // expanded schedules, the next secret and its key.
+        rtInit(s, sec);
+        const image = std.mem.toBytes(rt_keys);
+        const key_length = if (s == .aes_128_gcm_sha256) 16 else 32;
+        const H = if (s == .aes_256_gcm_sha384) std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384) else Hkdf;
+        const key = std.crypto.tls.hkdfExpandLabel(H, sec.*, "quic key", "", key_length);
+        const hp = std.crypto.tls.hkdfExpandLabel(H, sec.*, "quic hp", "", key_length);
+        _ = try P.run("Keys.initInto " ++ name, rtInit, .{ s, @as([]const u8, sec) }, &.{ sec, &image, &key, &hp }, .{});
+
+        ratchet = secret48;
+        rtNext(s, ratchet[0..sec.len]);
+        const next_secret = ratchet;
+        const next_image = std.mem.toBytes(rt_next);
+        // The probe calls more than once and each call steps the ratchet; the
+        // needles are those of the first step.
+        ratchet = secret48;
+        _ = try P.run("PacketKey.initNext " ++ name, rtNext, .{ s, @as([]u8, ratchet[0..sec.len]) }, &.{ sec, next_secret[0..sec.len], &next_image }, .{});
+
+        _ = try P.run("PacketKey.seal " ++ name, rtSeal, .{ &pt, &ct }, &.{ &key, &image }, .{});
+        const n = try rtSeal(&pt, &ct);
+        _ = try P.run("PacketKey.open " ++ name, rtOpen, .{ ct[0..n], &back }, &.{ &key, &image }, .{});
+        _ = try Pmask.run("HeaderKey.mask " ++ name, rtMask, .{&sample}, &.{ &hp, &image }, .{});
+    }
 }

@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** the cipher suite as a run-time value and a keyed header-protection key.
+  `Suite` (`fromTls`, `secretLength`, `tag_length`, and the AEAD limits of RFC 9001 §6.6 as `confidentialityLimit` /
+  `integrityLimit`; the caller counts), `PacketKey` (`seal`, `open`, `initNext`, `wipe`: a union over
+  `Protection(Aead).Keyed`), `HeaderKey` (`initAes`, `initChaCha20`, `mask`, `wipe`) and `Keys` (both keys of one traffic
+  secret). Same bytes and errors as the generic functions, which are unchanged. TLS_AES_128_CCM_SHA256 is not implemented.
+  **Performance:** a mask from `HeaderKey` costs 0.17 of `computeMaskAes` for AES-128, 0.18 for AES-256 and 0.62 of
+  `computeMaskChaCha20`; `PacketKey` against `Keyed` 0.94-1.00. New fuzz harness `quic-suite` and ctgrind target `suite`.
 - **2026-12-23** — Docs: `seal` says that packet-number uniqueness and range are the caller's.
 
 - **2026-12-22** — **BREAKING:** `headerprot.computeMaskAes` / `computeMaskChaCha20` return `HeaderProtectionError!Mask` and `HeaderProtectionError` gains `InvalidKeyLength` and `InvalidPacketNumberLength` (returned by `apply`): add `try` at the mask call and, in an exhaustive `switch`, the two branches. A wrong key length or a `pn_len` outside 1..4 was an `unreachable` / assert (undefined behaviour in ReleaseFast: a key read past the slice, a mask read past its end); the packet is left unchanged.

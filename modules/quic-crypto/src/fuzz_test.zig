@@ -2,7 +2,7 @@
 
 //! Deterministic fuzz driver for quic-crypto (added 2026-10-10).
 //!
-//! Four harnesses, each generic over its source of choices;
+//! Five harnesses, each generic over its source of choices;
 //! `QUIC_CRYPTO_FUZZ=<runs>[,<first seed>]` runs them (testkit's fuzz driver;
 //! `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as
 //! documented there):
@@ -21,6 +21,9 @@
 //! - `quic-initial-retry`: Initial secrets and packet keys per version and
 //!   DCID, the key-update chain, and the Retry Integrity Tag (a genuine Retry
 //!   verifies; a flipped bit, a different ODCID or version is refused).
+//! - `quic-suite`: the run-time suite (`Keys`, `PacketKey`, `HeaderKey`)
+//!   against the generic functions on the same random secret, over up to three
+//!   key epochs: every octet, count and error must be the same.
 
 const std = @import("std");
 const testing = std.testing;
@@ -428,4 +431,136 @@ test "fuzz driver: QUIC_CRYPTO_FUZZ (initial + retry)" {
 
 test "fuzz harness: initial + retry, 300 seeds, reaches every outcome" {
     try InitMark.reach(fuzzInitialRetry, "quic-initial-retry", 300);
+}
+
+// ── quic-suite ──────────────────────────────────────────────────────────────
+
+const SuiteMark = Marker(enum {
+    aes128,
+    aes256,
+    chacha,
+    v2,
+    equal,
+    flip_refused,
+    old_epoch_refused,
+    short_buffer,
+    short_packet,
+    wrong_secret_length,
+});
+
+fn suiteCase(comptime st: root.Suite, comptime Aead: type, comptime Hkdf: type, comptime S: type, src: *S) anyerror!void {
+    const P = Protection(Aead);
+    const ver: root.Version = if (src.value(bool)) .v1 else .v2;
+    if (ver == .v2) SuiteMark.mark(.v2);
+    var secret: [Hkdf.prk_length]u8 = undefined;
+    src.bytes(&secret);
+    var old: root.PacketKeys(P.key_length) = undefined;
+    root.derivePacketKeysFor(ver, Hkdf, P.key_length, &old, &secret);
+
+    var keys: root.Keys = undefined;
+    try keys.initInto(st, ver, &secret);
+    defer keys.wipe();
+    var ratchet = secret;
+    var prev_ct: [120 + 16]u8 = undefined;
+    var prev_len: usize = 0;
+    for (0..1 + src.index(3)) |epoch| {
+        var out: [120]u8 = undefined;
+        if (epoch > 0) {
+            var ku: root.KeyUpdate(Hkdf, P.key_length) = undefined;
+            root.advanceKeysFor(ver, Hkdf, P.key_length, &ku, &ratchet);
+            try keys.packet.initNext(st, ver, &ratchet);
+            if (!std.mem.eql(u8, &ratchet, &ku.next_secret)) return error.NextSecretDiffers;
+            old.key = ku.key;
+            old.iv = ku.iv;
+            // The previous epoch's packet does not open under this one.
+            if (keys.packet.open(7, "", prev_ct[0..prev_len], &out)) |_| return error.OldEpochAccepted else |e| if (e != error.DecryptionFailed) return e;
+            SuiteMark.mark(.old_epoch_refused);
+        }
+        var header: [40]u8 = undefined;
+        var payload: [120]u8 = undefined;
+        const hl = src.index(header.len + 1);
+        const pl = src.index(payload.len + 1);
+        src.bytes(header[0..hl]);
+        src.bytes(payload[0..pl]);
+        prev_len = try keys.packet.seal(7, "", payload[0..pl], &prev_ct);
+        // The header key is the first epoch's in every epoch.
+        var sample: [16]u8 = undefined;
+        src.bytes(&sample);
+        const want: headerprot.Mask = if (st == .chacha20_poly1305_sha256) try headerprot.computeMaskChaCha20(&old.hp, sample) else try headerprot.computeMaskAes(&old.hp, sample);
+        if (!std.mem.eql(u8, &want, &keys.header.mask(&sample))) return error.MaskDiffers;
+
+        const pn = src.value(u64) >> 2;
+        var a: [120 + 16]u8 = @splat(0);
+        var b: [120 + 16]u8 = @splat(0);
+        const room = if (src.index(4) == 0) src.index(a.len + 1) else a.len;
+        const ra = P.seal(&old.key, old.iv, pn, header[0..hl], payload[0..pl], a[0..room]);
+        const rb = keys.packet.seal(pn, header[0..hl], payload[0..pl], b[0..room]);
+        if (!std.meta.eql(ra, rb) or !std.mem.eql(u8, &a, &b)) return error.SealDiffers;
+        const n = ra catch {
+            SuiteMark.mark(.short_buffer);
+            continue;
+        };
+        // Whole, damaged or cut short: the same answer from both.
+        var oa: [120]u8 = @splat(0);
+        var ob: [120]u8 = @splat(0);
+        const kind = src.index(3);
+        const cut = if (kind == 2) src.index(n + 1) else 0;
+        if (kind == 1) flipBit(src, a[0..n]);
+        const xa = P.open(&old.key, old.iv, pn, header[0..hl], a[0 .. n - cut], &oa);
+        const xb = keys.packet.open(pn, header[0..hl], a[0 .. n - cut], &ob);
+        if (!std.meta.eql(xa, xb) or !std.mem.eql(u8, &oa, &ob)) return error.OpenDiffers;
+        if (xb) |m| {
+            if (kind == 1 or cut != 0) return error.DamagedAccepted;
+            if (!std.mem.eql(u8, ob[0..m], payload[0..pl])) return error.OpenedWrongPlaintext;
+            SuiteMark.mark(.equal);
+        } else |e| switch (e) {
+            error.PacketTooShort => SuiteMark.mark(.short_packet),
+            error.DecryptionFailed => SuiteMark.mark(.flip_refused),
+            error.BufferTooShort => return e,
+        }
+    }
+    var long: [70]u8 = @splat(1);
+    const wrong = src.index(long.len + 1);
+    if (wrong != secret.len) {
+        if (keys.initInto(st, ver, long[0..wrong])) |_| return error.WrongSecretLengthAccepted else |_| {}
+        if (keys.packet.initNext(st, ver, long[0..wrong])) |_| return error.WrongSecretLengthAccepted else |_| {}
+        SuiteMark.mark(.wrong_secret_length);
+    }
+}
+
+pub fn fuzzSuite(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    const hkdf = std.crypto.kdf.hkdf;
+    switch (src.index(3)) {
+        0 => {
+            SuiteMark.mark(.aes128);
+            try suiteCase(.aes_128_gcm_sha256, aesgcm.Aes128Gcm, hkdf.HkdfSha256, S, src);
+        },
+        1 => {
+            SuiteMark.mark(.aes256);
+            try suiteCase(.aes_256_gcm_sha384, aesgcm.Aes256Gcm, hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384), S, src);
+        },
+        else => {
+            SuiteMark.mark(.chacha);
+            try suiteCase(.chacha20_poly1305_sha256, root.ChaCha20Poly1305, hkdf.HkdfSha256, S, src);
+        },
+    }
+}
+
+fn fuzzSuiteSmith(_: void, smith: *std.testing.Smith) !void {
+    var script: [1024]u8 = undefined;
+    var src: testkit.fuzz.ScriptSource = .init(script[0..smith.slice(&script)]);
+    try fuzzSuite(testkit.fuzz.ScriptSource, &src, testing.allocator);
+}
+
+test "fuzz: the run-time suite gives the octets and errors of the generic functions" {
+    try testing.fuzz({}, fuzzSuiteSmith, .{});
+}
+
+test "fuzz driver: QUIC_CRYPTO_FUZZ (suite)" {
+    try fuzz_driver.run(fuzzSuite, .{ .prefix = "QUIC_CRYPTO_FUZZ", .name = "quic-suite" });
+}
+
+test "fuzz harness: suite, 300 seeds, reaches every outcome" {
+    try SuiteMark.reach(fuzzSuite, "quic-suite", 300);
 }

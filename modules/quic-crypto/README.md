@@ -40,8 +40,14 @@ notes and the threat model.
   `computeMaskChaCha20` (16-byte sample → 5-byte mask) + `apply` (send) and
   `remove` (receive). `remove` models the §5.4.1 ordering hazard: unmask the
   first byte, read the PN length from its low 2 bits, THEN unmask that many
-  packet-number bytes.
-
+  packet-number bytes. `HeaderKey` is the same mask from a key expanded once
+  (`initAes` / `initChaCha20`, `mask(&sample)`, `wipe`): a sixth of the cost
+  per packet for AES.
+- **`src/suite.zig` — the cipher suite as a run-time value.** `Suite` (TLS code
+  points 0x1301-0x1303, secret length, the AEAD limits of §6.6), `PacketKey`
+  (seal/open of one direction in one key epoch, `initNext` for the epoch after)
+  and `Keys` (a `PacketKey` and the `HeaderKey` of one traffic secret). What a
+  transport binds; no measurable cost against `Protection(Aead).Keyed`.
 - **`src/retry.zig` — §5.8 Retry integrity tag.** `computeRetryTag(ver, odcid,
   retry_no_tag)` (server) and `verifyRetryTag(ver, odcid, retry_packet)`
   (client; typed `error.IntegrityFailed`, no allocator).
@@ -78,6 +84,25 @@ const n = try P.seal(&k.key, k.iv, packet_number, header_bytes, payload, &out);
 const mask = try quic.headerprot.computeMaskAes(&k.hp, sample);
 try quic.headerprot.apply(packet, .long, pn_offset, pn_len, mask);          // send
 const r = try quic.headerprot.remove(packet, .long, pn_offset, mask);        // receive => r.pn_len
+```
+
+```zig
+// The suite known only at run time: keys of one direction from its traffic secret.
+const suite = quic.Suite.fromTls(0x1302) orelse return error.UnsupportedSuite;
+var keys: quic.Keys = undefined; // holds secrets: init in place, never copy
+try keys.initInto(suite, .v1, traffic_secret); // suite.secretLength() octets
+defer keys.wipe();
+
+// send: seal, then mask the header (header = first byte .. packet number)
+@memcpy(packet[0..header.len], header);
+const len = header.len + try keys.packet.seal(pn, header, payload, packet[header.len..]);
+const m = keys.header.mask(packet[pn_offset + 4 ..][0..16]);
+try quic.headerprot.apply(packet[0..len], .short, pn_offset, pn_len, m);
+
+// key update (§6): the secret ratchets in place, the header key stays
+try keys.packet.initNext(suite, .v1, traffic_secret);
+// The caller counts: suite.confidentialityLimit() packets sent per key,
+// suite.integrityLimit() failed opens per connection.
 ```
 
 ```zig
