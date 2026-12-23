@@ -224,6 +224,22 @@ Deliberate exceptions, which stay as they are:
 
 A new module that draws a secret and does neither of the above is a finding.
 
+### 2.3 Hash tables over keys somebody else chooses
+
+`std`'s hash maps use a fixed seed, so keys chosen to collide turn every operation into a walk
+over all of them. A **seeded** `std.hash.Wyhash` does not help: some keys collide under every
+seed. A table whose keys come from a peer or a file MUST be one of:
+
+- a `keyedhash` table (SipHash-1-3 under a secret key: `Key.random(io)` where there is an `Io`,
+  `Key.fromAddress` otherwise);
+- a sort with an `n log n` worst case (`std.mem.sort`, heap sort) instead of a table;
+- capped at a count small enough that the quadratic cost does not matter, the cap stated in the
+  SPEC.
+
+What the module writes or returns must not follow the order of a keyed table. A test shows it
+by counting work, not time. `scripts/checks/check-hash-maps.py` lists the string maps left with
+the fixed hash and fails when a file gains one.
+
 ## 3. Naming & structure
 
 - **`snake_case`, capability-based, no `zig-` prefix, no platform/role in the name** —

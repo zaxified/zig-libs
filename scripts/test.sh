@@ -2101,6 +2101,8 @@ phase_checks_fast_slow() {
     # It still FAILS on a malformed or stale exemption.
     step "check-fuzz-reach" ./scripts/checks/check-fuzz-reach.py --ratchet
 
+    step "check-hash-maps" ./scripts/checks/check-hash-maps.py
+
     step "auto-release self-test" ./scripts/lib/with-decoy-gitdir.sh ./scripts/lib/test-tag.sh
 
     # ⭐ NOT sub-second (16-20 s), and here anyway (CI audit D3, 2026-11-14): a
