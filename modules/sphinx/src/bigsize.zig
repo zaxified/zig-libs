@@ -37,7 +37,9 @@ pub fn encodedLength(value: u64) usize {
 }
 
 /// Write `value`'s canonical bigsize encoding into `out` (which must be at
-/// least `encodedLength(value)` bytes) and return the written subslice.
+/// least `encodedLength(value)` bytes) and return the written subslice. A
+/// shorter `out` is indexed past its end: a panic in safe builds, undefined
+/// behaviour in ReleaseFast.
 pub fn write(value: u64, out: []u8) []u8 {
     const n = encodedLength(value);
     switch (n) {

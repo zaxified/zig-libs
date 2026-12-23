@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — Fix: `failure.packetLen` saturates instead of overflowing. Docs: the short-buffer contract of `bigsize.write`; the cost of `unwrap` on an over-long packet.
+
 - **2026-12-22** — **BREAKING:** `deriveHopSecrets` returns `error.HopCountMismatch` when `out.len != hop_pubkeys.len` (its error set gains that member: an exhaustive `switch` over the returned error must add the branch). It was an assert, so ReleaseFast wrote past `out`. **FIX:** `hopframe.rightShift` / `leftShift` with a shift over the buffer length move nothing (was an assert).
 - **2026-12-05** — **NEW (BOLT#4 `option_attribution_data`):** `sphinx.attribution` (`Data`, `update`, `initialize`, `Verifier`, `Report`) and `sphinx.fulfillment` (`create`, `relay`, `finalAttribution`, `open`, `records`, `validTlvs`); `failure.createAttributed` / `createPaddedAttributed` / `forwardAttributed` / `unwrapAttributed` (`Attributed`). Per-hop hold times and truncated HMACs for failures and for successes, and the final node's `fulfillment_payload`; byte-exact against the spec's vectors at every hop (nodes 4..0, failure, success, success with payload; `src/attribution_vectors.zig`). `KeyType` gains `.ammagext` and `.fulfillment` (an exhaustive `switch` over `KeyType` must add branches). Additive otherwise; the classic functions are unchanged.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `failure.createPadded` (`src/stackprobe4_test.zig`). Clean. Test only.

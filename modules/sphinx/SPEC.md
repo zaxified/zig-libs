@@ -416,9 +416,7 @@ killed, 0 open.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `bigsize.write` indexes past a short `out`** — bounds-checked, not an error; `writeHopFrame` checks first.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `failure.packetLen` overflows for a `failure_len` near `maxInt(usize)`.**
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `failure.unwrap` / `unwrapAttributed` take a packet of any length** — work is 27 times its size; a genuine one is at most `max_packet_len`, so a caller can refuse longer.
+Nothing is open.
 
 ## Anchoring
 

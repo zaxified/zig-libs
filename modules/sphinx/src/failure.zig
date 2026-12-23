@@ -75,9 +75,10 @@ pub const CreateError = error{
     OutputTooSmall,
 };
 
-/// Total length of the packet `create` builds for a `failure_len`-byte message.
+/// Total length of the packet `create` builds for a `failure_len`-byte message;
+/// saturates at `maxInt(usize)`, which no buffer reaches.
 pub fn packetLen(failure_len: usize) usize {
-    return hmac_len + 2 + failure_len + 2 + (min_padded_len -| failure_len);
+    return (hmac_len + 2 + 2 + (min_padded_len -| failure_len)) +| failure_len;
 }
 
 /// The erring node's packet for `failuremsg`, padded so that message plus pad is
@@ -178,7 +179,9 @@ pub const Source = struct {
 /// (best effort: the dummy rounds generate and discard the stream but do not
 /// touch the packet). A packet of any length of at least `min_packet_len` is
 /// processed; one over `max_packet_len` cannot have been produced by a conforming
-/// erring node, and verifies only if an old node did.
+/// erring node, and verifies only if an old node did. The work is proportional to
+/// `packet.len` times the rounds (27): a caller that reads the packet from a peer
+/// should refuse one over `max_packet_len` before this call.
 pub fn unwrap(packet: []u8, shared_secrets: []const [32]u8) UnwrapError!Source {
     if (packet.len < min_packet_len) return error.PacketTooShort;
     const hop = burn.run(burn_len, ?usize, unwrapBody, .{ packet, shared_secrets }) orelse return error.SourceUnidentified;
@@ -500,4 +503,10 @@ test "unwrap: an authenticated packet with a bad failure_len is attributed, pars
     const src = try unwrap(p, &ss);
     try testing.expectEqual(@as(usize, 1), src.hop);
     try testing.expectError(error.MalformedFailure, parseFailure(src.data));
+}
+
+test "packetLen saturates instead of overflowing" {
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), packetLen(std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), packetLen(std.math.maxInt(usize) - 10));
+    try std.testing.expectEqual(@as(usize, hmac_len + 4 + 256), packetLen(10));
 }
