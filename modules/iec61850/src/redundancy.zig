@@ -113,6 +113,9 @@ pub fn parseRct(frame: []const u8) ?Rct {
 /// Appends a PRP trailer to the `len` octets of frame already in `out`, and
 /// returns the new length. The caller pads a short frame to the Ethernet minimum
 /// *before* this if it wants the trailer after the padding, as the standard has it.
+///
+/// `len` must not exceed `out.len`: a larger one is a bounds panic in safe
+/// builds, undefined behaviour in ReleaseFast.
 pub fn appendRct(out: []u8, len: usize, seq: u16, lan: Lan) Error!usize {
     const hdr = headerLen(out[0..len]) orelse return error.ShortFrame;
     if (out.len < len + 6) return error.BufferTooSmall;
