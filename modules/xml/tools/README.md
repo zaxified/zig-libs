@@ -91,7 +91,19 @@ zig build-exe -O ReleaseSafe --dep xml -Mmain=modules/xml/tools/xmlconf_run.zig 
 <scratch>/xmlconf_run            # from the repo root; exit 1 on an unexpected verdict
 ```
 
-`tests=2164 pass=884 known=0 FAIL=0` expected (measured 2026-10-24 as 883 pass + 1 known: `x-rmt-008b`, version `1.7`, now accepted; not re-run); out of scope 67 valid
+`tests=2164 pass=884 known=0 FAIL=0` expected (run 2026-12-23); out of scope 67 valid
 cases that declare entities under `.ignore`; skipped 126 by TYPE (invalid/error),
 309 for earlier editions, 770 not-wf cases that carry a DOCTYPE, 7 namespace-
 ignorant, 1 for XML 1.1.
+
+## 2026-12-23: the pull reader
+
+- `gen_reader_vectors.py` — recipe for `../src/reader_vectors.zig`: libexpat's events (Python's `xml.parsers.expat`, a
+  black box) for the inputs of `gen_wf_vectors.py` that declare no entity.
+- `bench_reader.zig` — throughput of `xml.Reader` against the installed libexpat, and of `xml.parse`.
+- The W3C suite and the hostile set through the comparison with `parse` that `reader_test.zig` defines:
+
+```bash
+XML_DIFF_DIR=$PWD/.zig-cache/xml-corpus/hostile scripts/modtest xml --llvm --fresh
+XML_DIFF_DIR=$PWD/modules/xml/tools/xmlconf-suite/xmlconf scripts/modtest xml --llvm --fresh
+```

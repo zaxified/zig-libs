@@ -28,7 +28,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [GNOME/libxml2](https://github.com/GNOME/libxml2) — **reference** | C | MIT (`Copyright` file: MIT text; API `NOASSERTION`) | 762 | tag v2.15.4 (no GitHub releases; push 2026-09-24) | The yardstick and the C14N oracle (`xmllint --c14n`, used by this module's audit). Full DTD (entities, defaults, validation), XPath, XSD, HTML, encodings, tree modification, serializer, SAX and push parser — none of that is here. Security model is opt-in flags; ours is closed by construction. |
 | [libexpat/libexpat](https://github.com/libexpat/libexpat) | C | MIT | 1.4k | R_2_8_5 (2026-09-22) | Stream/handler parser, XML 1.0 4th ed., DTD entity handling with amplification limits, several encodings *(inferred, README states only "stream-oriented")*. Its README today carries a caution about unfixed security issues (issue #1160). No tree, no byte spans in the tree sense. |
 | [RazrFalcon/roxmltree](https://github.com/RazrFalcon/roxmltree) | Rust | MIT OR Apache-2.0 (README "MIT / Apache-2.0"; API says Apache-2.0) | 537 | no releases (push 2026-09-22) | Closest peer: read-only tree, namespaces, node positions, no non-UTF-8, no writing, no full DTD. Its README table shows the same gaps as ours except that it resolves internal entity references, which we refuse. |
-| [tafia/quick-xml](https://github.com/tafia/quick-xml) | Rust | MIT | 1.6k | v0.42.0 (2026-08-22) | Pull reader **and writer**, serde, optional encoding support, XML 1.1 normalisation switch. Streaming, zero-copy — the API we lack. No tree, no built-in hardening story. |
+| [tafia/quick-xml](https://github.com/tafia/quick-xml) | Rust | MIT | 1.6k | v0.42.0 (2026-08-22) | Pull reader **and writer**, serde, optional encoding support, XML 1.1 normalisation switch. Streaming, zero-copy; `xml.Reader` has the same shape. No tree, no built-in hardening story. |
 | [ianprime0509/zig-xml](https://github.com/ianprime0509/zig-xml) | Zig | 0BSD | 62 | 0.2.0 (2025-11-11; push 2026-07-22) | Zig 0.15 (this repo is 0.16). Streaming reader plus UTF-16, namespaces, W3C xmlconf runner; **no DTD** (its README). No tree, no ID index, no spans, no C14N-oriented infoset. |
 | [nektro/zig-xml](https://github.com/nektro/zig-xml) | Zig | MPL-2.0 (weak copyleft; source not read) | 106 | no releases (push 2026-06-08) | Pure Zig, Zig 0.16, "passes all standalone tests from xmlconf-20020606" (its README), UTF-8 only. Copyleft file-level licence is a problem for our policy. |
 | Go `encoding/xml` ([docs](https://pkg.go.dev/encoding/xml)) | Go | BSD-3-Clause | — | Go stdlib | Token stream + struct marshalling and a writer; known for lax namespace handling and no hardening switches *(inferred)*. |
@@ -40,7 +40,7 @@ prefixes, `ns_decls` per element, comments/PIs/CDATA kept, byte spans, ID index 
 caps, linear duplicate detection) with a test and a positive control each; its C14N fidelity is checked against
 `xmllint --c14n`. Since 2026-10-04 also: UTF-16/ISO-8859-1/US-ASCII input, opt-in internal DTD entities with
 expat-style amplification bounds, and a writer whose output libxml2 reads back to the same canonical form (119/119).
-**Where we are behind** (re-checked 2026-10-04): no streaming/SAX/pull reader, no entities with markup in their
+**Where we are behind** (re-checked 2026-10-04; the pull reader was built 2026-12-23): no entities with markup in their
 replacement text, no DTD validation or attribute defaults, no XML 1.1, no XPath, no tree mutation, encodings beyond the
 four above.
 
@@ -250,6 +250,36 @@ agree).
   PI targets and `?>` in PI data are refused, never repaired; `]]>` in CDATA splits the section.
   Tree serialization is iterative. The writer differential (`tools/writer_oracle.*`) compares
   libxml2's C14N of each original with libxml2's C14N of our output.
+
+## The pull reader (`reader.zig`)
+
+For a document too large for a tree. One call, one event; the state between two calls is a window over
+the input, the open elements and, inside long character data, which kind it is.
+
+- **One grammar.** `readStartTag` and `readEndTag` run the tree parser's own `Parser` over one whole tag in the window
+  (`loadTag` finds its end, the first `>` outside quotes): names, attribute values, references,
+  namespace declaration rules, the duplicate check. The XML declaration, encoding detection, PI targets, character
+  classes, `CharRef` and `DoctypeSkip` are shared too, through `xml.internal`, which exists only because Zig
+  has no visibility between "this file" and "everybody"; it is not API. The reader's own: the window, character
+  data, the open elements.
+- **Same verdict as `parse` with `utf8_only`**, except `DuplicateId` (memory for every ID) and `TooManyElements` (nothing
+  is kept per element). With several defects in one document the two can name different ones: `parse` looks at the
+  UTF-8 of the whole input first, the reader reports the first defect it comes to.
+- **Nothing depends on the chunks.** `loadTag` ends a tag at a byte of the document, never at the end of what has
+  arrived, and pieces of character data are cut where the next character would exceed `max_piece`. Bytes are
+  validated when they are consumed, so an event before a broken byte is always delivered.
+- **Limits.** A tag is held whole, hence `max_tag_len`; `max_name_len`, `max_attributes` and `max_attribute_value` alone
+  would allow 4096 values of 1 MiB. `max_open_bytes` does the same for the stack: names plus namespace bindings of
+  all open elements. Character data, white space, a DOCTYPE and a character reference are consumed as they
+  come and need no limit.
+- **Linear time.** A start tag is parsed where it stands in the window; only when that fails (mostly: it is not all
+  there yet) is its end looked for, once however the bytes arrive, and the tag alone parsed again. An end tag equal to
+  the open name needs no parser; the window is moved at
+  most once per token and grows by doubling. Namespace lookup is a chained hash over the stack of bindings: the
+  newest binding is always the first removed, so removal restores one link and there are no tombstones to
+  accumulate. No recursion.
+- **Provisional.** An event says nothing about what follows; only `.end_of_document` means well-formed.
+
 ## Verification
 
 Run with `scripts/modtest xml` (`zig build test-xml`).
@@ -285,8 +315,17 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
   sha256-pinned, into a gitignored directory and `tools/xmlconf_run.zig` runs
   it; see `tools/README.md` for the result and the one known disagreement.
 - **Fuzz:** the deterministic driver, `XML_FUZZ=<runs>[,<first seed>]`
-  (`src/fuzz_test.zig`, harness `xml`).
+  (`src/fuzz_test.zig`, harnesses `xml` and `xml-reader`; the second compares the
+  reader, over random chunks, with `parse`).
 - **Constant time:** n/a — XML parsing of data that is not secret.
+- **Pull reader** (`src/reader_test.zig`): the view of each document rebuilt from the events (names, namespaces,
+  values, order, byte offsets) equals the tree of `parse`, or both refuse, for every own vector, the encoding and entity
+  vectors and a list aimed at chunk seams; each with both DOCTYPE policies, three piece sizes and five combinations of
+  chunk and window size (1-byte chunks and a 16-byte window among them), which must give identical events. The W3C suite and
+  the hostile set go through the same comparison with `XML_DIFF_DIR=<dir>` (by hand). libexpat's events for the own
+  vectors (`src/reader_vectors.zig`, recipe `tools/gen_reader_vectors.py`) agree but for 7 recorded deviations; on
+  six of them libxml2 agrees with this module, the seventh is an encoding the reader does not read. After 100 rows of a
+  generated worksheet of 10 000 (20 cells each) the reader makes no further allocation.
 - **Boundaries and refusals** (`src/boundary_test.zig`): entity depth/loop/expansion
   budget to the byte, character-reference range ends, declaration and encoding edges
   (VersionNum, BOM conflicts, the 512-byte declaration window, Latin-1 0x80-0xFF),
@@ -305,7 +344,7 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
 - **Oracle MIXED** — anchored for some paths, self for others — the evidence below names which.
 
-**What the tests actually contain.** `src/wf_test.zig` runs 498 OWN inputs (`src/wf_vectors.zig`, 250 not-well-formed + 248 well-formed, written for the XML 1.0 productions and the Namespaces 1.0 constraints; recipe `tools/gen_wf_vectors.py`) through `parse`; the verdict for each, and the infoset of each accepted one, is libxml2's (through lxml, as a black box). No deliberate deviation from libxml2 is recorded (the recipe's `ours` table is empty). `core_test.zig` replays the accepted ones through `.internal_entities` and the writer. The W3C suite is not in the repository (its files grant no right to redistribute): `tools/xmlconf_fetch.sh` downloads it, sha256-pinned, into a gitignored directory and `tools/xmlconf_run.zig` runs it by hand (883 pass, 0 known disagreements, 0 unexpected, as last run; see `tools/README.md`).
+**What the tests actually contain.** `src/wf_test.zig` runs 498 OWN inputs (`src/wf_vectors.zig`, 250 not-well-formed + 248 well-formed, written for the XML 1.0 productions and the Namespaces 1.0 constraints; recipe `tools/gen_wf_vectors.py`) through `parse`; the verdict for each, and the infoset of each accepted one, is libxml2's (through lxml, as a black box). No deliberate deviation from libxml2 is recorded (the recipe's `ours` table is empty). `core_test.zig` replays the accepted ones through `.internal_entities` and the writer. The W3C suite is not in the repository (its files grant no right to redistribute): `tools/xmlconf_fetch.sh` downloads it, sha256-pinned, into a gitignored directory and `tools/xmlconf_run.zig` runs it by hand (884 pass, 0 known disagreements, 0 unexpected, run 2026-12-23; see `tools/README.md`).
 
 ## Backlog / deferred
 
@@ -319,16 +358,7 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
 
 ## Roadmap
 
-- **Streaming (pull/SAX) reader** — expat, quick-xml and zig-xml are
-  stream-first; a user with a large document, or one arriving in chunks, cannot
-  use a whole-document tree. A resumable tokenizer is a second parser with its
-  own conformance surface (the xmlconf suite again, the entity and namespace
-  rules, UTF-16 across chunk boundaries); the tree parser is the one the
-  libxml2-anchored vectors cover, and every consumer in the collection
-  (`xmldsig`, `saml`, `xmlenc`, `netconf`, `iec61850`) needs the tree. Size:
-  weeks (a second parser of the same grammar, resumable, with its own fuzz and
-  conformance runs); fits CONVENTIONS §2; needs a consumer that cannot hold the
-  document.
+None at present.
 
 ## No-panic sweep 2026-12-22
 

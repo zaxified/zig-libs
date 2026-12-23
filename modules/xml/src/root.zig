@@ -27,7 +27,7 @@ const std = @import("std");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Namespace-aware, security-hardened XML 1.0 parser → C14N-ready infoset tree; DOCTYPE-reject default blocks XXE/billion-laughs/depth-bomb. Foundation for `xmldsig`/`saml`",
+    .doc = "Namespace-aware, security-hardened XML 1.0 parser → C14N-ready infoset tree, and a pull reader for documents too large for one; DOCTYPE-reject default blocks XXE/billion-laughs/depth-bomb. Foundation for `xmldsig`/`saml`",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -756,6 +756,10 @@ const Parser = struct {
     /// Elements seen so far — the breadth counterpart to `stack.items.len`.
     n_elements: usize = 0,
     source_encoding: SourceEncoding = .utf8,
+    /// An attribute value with nothing to expand or normalize is returned as
+    /// a slice of `src` instead of a copy. For `reader.zig`; the attribute
+    /// values of a tree never alias the caller's input.
+    borrow_values: bool = false,
     /// `.internal_entities`: name → replacement text (character references
     /// already expanded, per XML §4.5), or null for a declared external
     /// entity. First declaration wins (XML §4.2).
@@ -1343,13 +1347,13 @@ const Parser = struct {
 
         var raw: std.ArrayList(RawAttr) = .empty;
         defer raw.deinit(self.a);
-        try self.parseRawAttrs(&raw);
+        try self.parseRawAttrs(self.a, &raw);
 
         const el = try self.a.create(Element);
 
         var ns_decls: std.ArrayList(NsDecl) = .empty;
         var attrs: std.ArrayList(Attribute) = .empty;
-        try self.splitAttrs(raw.items, &ns_decls, &attrs);
+        try self.splitAttrs(self.a, raw.items, &ns_decls, &attrs);
 
         el.* = .{
             .prefix = name.prefix,
@@ -1424,7 +1428,7 @@ const Parser = struct {
 
     /// The attributes of a start tag (`xmlns` declarations included), up to
     /// its `>` or `/`, which is not consumed.
-    pub fn parseRawAttrs(self: *Parser, raw: *std.ArrayList(RawAttr)) ParseError!void {
+    pub fn parseRawAttrs(self: *Parser, list_gpa: std.mem.Allocator, raw: *std.ArrayList(RawAttr)) ParseError!void {
         while (true) {
             const before_ws = self.i;
             self.skipWs();
@@ -1447,14 +1451,14 @@ const Parser = struct {
             self.i += 1;
             self.skipWs();
             const value = try self.parseAttrValue();
-            try raw.append(self.a, .{ .name = an, .value = value, .span = .{ .start = attr_start, .end = self.i } });
+            try raw.append(list_gpa, .{ .name = an, .value = value, .span = .{ .start = attr_start, .end = self.i } });
         }
     }
 
     /// Split raw attributes into namespace declarations (checked against the
     /// constraints of Namespaces in XML 1.0) and real attributes, whose `uri`
     /// is left "" for the caller to resolve.
-    pub fn splitAttrs(self: *Parser, raw: []const RawAttr, ns_decls: *std.ArrayList(NsDecl), attrs: *std.ArrayList(Attribute)) ParseError!void {
+    pub fn splitAttrs(self: *Parser, list_gpa: std.mem.Allocator, raw: []const RawAttr, ns_decls: *std.ArrayList(NsDecl), attrs: *std.ArrayList(Attribute)) ParseError!void {
         var seen_ns: std.StringHashMapUnmanaged(void) = .empty;
         defer seen_ns.deinit(self.a);
         const hash_ns = raw.len > dup_scan_threshold;
@@ -1468,7 +1472,7 @@ const Parser = struct {
                 // NSC "Reserved Prefixes and Namespace Names": the XML namespace is
                 // bound to `xml` only, never as the default.
                 if (std.mem.eql(u8, ra.value, xml_ns)) return error.NamespaceError;
-                try ns_decls.append(self.a, .{ .prefix = "", .uri = ra.value });
+                try ns_decls.append(list_gpa, .{ .prefix = "", .uri = ra.value });
             } else if (std.mem.eql(u8, ra.name.prefix, "xmlns")) {
                 // prefixed namespace declaration
                 const pfx = ra.name.local;
@@ -1481,9 +1485,9 @@ const Parser = struct {
                     if (std.mem.eql(u8, ra.value, xmlns_ns)) return error.NamespaceError;
                 }
                 if (try self.nsAlreadyDeclared(&seen_ns, hash_ns, ns_decls.items, pfx)) return error.NamespaceError;
-                try ns_decls.append(self.a, .{ .prefix = pfx, .uri = ra.value });
+                try ns_decls.append(list_gpa, .{ .prefix = pfx, .uri = ra.value });
             } else {
-                try attrs.append(self.a, .{
+                try attrs.append(list_gpa, .{
                     .prefix = ra.name.prefix,
                     .local = ra.name.local,
                     .uri = "",
@@ -1664,6 +1668,14 @@ const Parser = struct {
         const q = self.peek() orelse return error.UnexpectedEof;
         if (q != '"' and q != '\'') return error.UnexpectedChar;
         self.i += 1;
+        if (self.borrow_values) {
+            var end = self.i;
+            while (end < self.src.len and plain_value[self.src[end]]) end += 1;
+            if (end < self.src.len and self.src[end] == q) {
+                defer self.i = end + 1;
+                return self.src[self.i..end];
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.a);
         while (self.i < self.src.len and self.src[self.i] != q) {
@@ -1752,6 +1764,13 @@ const Parser = struct {
             }
         }
     }
+};
+
+/// The bytes that stand for themselves in an attribute value (either quote).
+const plain_value: [256]bool = blk: {
+    var t: [256]bool = @splat(false);
+    for (0x20..0x80) |c| t[c] = c != '<' and c != '&' and c != '"' and c != '\'';
+    break :blk t;
 };
 
 // ── byte helpers ────────────────────────────────────────────────────────────
@@ -1932,6 +1951,23 @@ pub const WriteError = writer.Error;
 pub const writeDocument = writer.writeDocument;
 pub const writeElement = writer.writeElement;
 
+// ── pull reader ─────────────────────────────────────────────────────────────
+
+/// A pull reader over a `std.Io.Reader`, for documents too large for a tree
+/// (`reader.zig`).
+pub const reader = @import("reader.zig");
+pub const Reader = reader.Reader;
+
+/// The grammar `reader.zig` shares with the tree parser. Not part of the API.
+pub const internal = struct {
+    pub const TagParser = Parser;
+    pub const Reference = CharRef;
+    pub const DoctypeEnd = DoctypeSkip;
+    pub const entity = predefinedEntity;
+    pub const whitespace = isWs;
+    pub const encodingOf = detectEncoding;
+};
+
 // ── tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -1939,6 +1975,7 @@ const testing = std.testing;
 test {
     _ = writer;
     _ = @import("core_test.zig");
+    _ = @import("reader_test.zig");
     _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
 }

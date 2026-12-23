@@ -2,8 +2,8 @@
 
 //! What a document-processing consumer does with `xml`: parse a namespaced
 //! document, resolve elements by (namespace URI, local name) rather than by
-//! raw prefix, read entity-decoded text content, and see a malformed
-//! document rejected by name.
+//! raw prefix, read entity-decoded text content, see a malformed document
+//! rejected by name, and add up a worksheet with the pull reader (README.md).
 //!
 //! External judge: `xmllint` (libxml2), checked once while writing this
 //! fixture, never at run time:
@@ -34,6 +34,39 @@ const catalog_doc =
     \\</catalog>
     \\
 ;
+
+const sheet_doc =
+    \\<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    \\<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+    \\<row r="1"><c r="A1"><v>1.5</v></c><c r="B1" t="inlineStr"><is><t>a &lt; b</t></is></c></row>
+    \\<row r="2"><c r="A2"><v>40.5</v></c></row>
+    \\</sheetData></worksheet>
+    \\
+;
+
+/// Sum the numbers in the `<v>` cells of a worksheet.
+fn sumCells(gpa: std.mem.Allocator, input: *std.Io.Reader) !f64 {
+    const ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    var reader: xml.Reader = .init(gpa, input, .{});
+    defer reader.deinit();
+    var sum: f64 = 0;
+    var value: std.ArrayList(u8) = .empty;
+    defer value.deinit(gpa);
+    while (true) switch (try reader.next()) {
+        .element_start => |e| if (e.name.is(ns, "v")) {
+            value.clearRetainingCapacity();
+        } else if (e.name.is(ns, "is")) {
+            try reader.skipElement(); // an inline string: skip it whole
+        },
+        // Long text comes in pieces, `last` on the final one.
+        .text => |t| try value.appendSlice(gpa, t.bytes),
+        .element_end => |name| if (name.is(ns, "v")) {
+            sum += try std.fmt.parseFloat(f64, value.items);
+        },
+        .end_of_document => return sum, // only now is the document known to be well-formed
+        else => {},
+    };
+}
 
 pub fn main() !void {
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
@@ -73,6 +106,13 @@ pub fn main() !void {
     const second = it.next().?;
     std.debug.print("item children in order: {s} then {s}\n", .{ first.local, second.local });
     if (!std.mem.eql(u8, second.uri, "urn:example:catalog")) return error.UnexpectedNamespace;
+
+    // The pull reader: the same grammar without a tree, from any `Io.Reader`
+    // (here a slice; for a large file, the file's reader).
+    var sheet: std.Io.Reader = .fixed(sheet_doc);
+    const sum = try sumCells(gpa, &sheet);
+    std.debug.print("sum of the <v> cells={d}\n", .{sum});
+    if (sum != 42) return error.UnexpectedSum;
 
     // Negative case: a mismatched end tag. xmllint rejects the identical
     // shape with exit code 4 ("Opening and ending tag mismatch"); this
