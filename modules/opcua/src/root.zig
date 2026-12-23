@@ -50,6 +50,7 @@ pub const meta = .{
 /// `std.Io.Writer`/`std.Io.Reader`, plus the `NodeId`/`Variant`/`DataValue`/…
 /// types every OPC UA message body is built from.
 pub const encoding = @import("encoding.zig");
+const DecodeTracker = @import("decode_tracker.zig").DecodeTracker;
 
 /// The opc.tcp transport (OPC 10000-6 §7): the Hello/Acknowledge handshake,
 /// the 8-byte message-chunk header, and the `Connection` wired over a
@@ -1025,29 +1026,31 @@ fn dupNodeId(a: std.mem.Allocator, v: encoding.NodeId) std.mem.Allocator.Error!e
 /// it here).
 fn decodeNotifications(allocator: std.mem.Allocator, notification_data: ?[]const encoding.ExtensionObject) services.ServiceError![]const Notification {
     const data = notification_data orelse &.{};
-    var list = try std.ArrayList(Notification).initCapacity(allocator, data.len);
-    errdefer {
-        for (list.items) |n| freeNotification(allocator, n);
-        list.deinit(allocator);
-    }
+    // The composite decoders do not free a half-built value, so the whole
+    // decode goes through a tracker and a failure frees every block.
+    var tracker: DecodeTracker = .{ .backing = allocator };
+    defer tracker.deinit();
+    errdefer tracker.freeAll();
+    const ta = tracker.allocator();
+    var list = try std.ArrayList(Notification).initCapacity(ta, data.len);
     for (data) |eo| {
         if (services.nodeIdEql(eo.type_id, services.type_id.data_change_notification)) {
             var r: std.Io.Reader = .fixed(eo.body);
-            var d = encoding.Decoder.init(&r, allocator);
+            var d = encoding.Decoder.init(&r, ta);
             list.appendAssumeCapacity(.{ .data_change = try services.decodeDataChangeNotification(&d) });
         } else if (services.nodeIdEql(eo.type_id, services.type_id.status_change_notification)) {
             var r: std.Io.Reader = .fixed(eo.body);
-            var d = encoding.Decoder.init(&r, allocator);
+            var d = encoding.Decoder.init(&r, ta);
             list.appendAssumeCapacity(.{ .status_change = try services.decodeStatusChangeNotification(&d) });
         } else if (services.nodeIdEql(eo.type_id, services.type_id.event_notification_list)) {
             var r: std.Io.Reader = .fixed(eo.body);
-            var d = encoding.Decoder.init(&r, allocator);
+            var d = encoding.Decoder.init(&r, ta);
             list.appendAssumeCapacity(.{ .event = try services.decodeEventNotificationList(&d) });
         } else {
-            list.appendAssumeCapacity(.{ .unrecognized = try dupNodeId(allocator, eo.type_id) });
+            list.appendAssumeCapacity(.{ .unrecognized = try dupNodeId(ta, eo.type_id) });
         }
     }
-    return try list.toOwnedSlice(allocator);
+    return try list.toOwnedSlice(ta);
 }
 
 /// One `Publish`/`Republish` round trip's decoded payload (OPC 10000-4
@@ -3780,4 +3783,25 @@ test "sweep: republish frees nothing twice whichever allocation fails" {
         .notification_message = .{ .sequence_number = 9, .publish_time = 0, .notification_data = &data },
     }, services.encodeRepublishResponse, services.type_id.republish_response);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepRepublish, .{server_w.buffered()});
+}
+
+test "decodeNotifications frees what it had decoded when a later notification is truncated" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var e = encoding.Encoder.init(&w);
+    try services.encodeEventNotificationList(&e, .{ .events = &.{.{
+        .client_handle = 1,
+        .event_fields = &.{.{ .scalar = .{ .string = "kept until the failure" } }},
+    }} });
+    const good = w.buffered();
+    const whole: encoding.ExtensionObject = .{ .type_id = services.type_id.event_notification_list, .encoding = .byte_string, .body = good };
+    var cut = whole;
+    cut.body = good[0 .. good.len - 3];
+
+    // A whole one then a truncated one, and a truncated one alone: the testing
+    // allocator reports anything left behind.
+    try std.testing.expectError(error.EndOfStream, decodeNotifications(std.testing.allocator, &.{ whole, cut }));
+    try std.testing.expectError(error.EndOfStream, decodeNotifications(std.testing.allocator, &.{cut}));
+    const ok = try decodeNotifications(std.testing.allocator, &.{whole});
+    freeNotificationSlice(std.testing.allocator, ok);
 }

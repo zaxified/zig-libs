@@ -589,13 +589,16 @@ pub const NodeStore = struct {
     }
 
     /// Append a namespace URI to the NamespaceArray and return its index.
-    /// Re-adding an existing URI returns the existing index.
+    /// Re-adding an existing URI returns the existing index. A NamespaceIndex is
+    /// a `u16` on the wire: adding a 65537th namespace is a `@panic`.
     pub fn addNamespace(s: *NodeStore, uri: []const u8) StoreError!u16 {
         if (s.namespaceIndex(uri)) |existing| return existing;
+        const index = std.math.cast(u16, s.namespaces.items.len) orelse
+            @panic("opcua: the NamespaceArray is full (NamespaceIndex is a u16)");
         const owned = try s.allocator.dupe(u8, uri);
         errdefer s.allocator.free(owned);
         try s.namespaces.append(s.allocator, owned);
-        return @intCast(s.namespaces.items.len - 1);
+        return index;
     }
 
     pub fn namespaceIndex(s: *const NodeStore, uri: []const u8) ?u16 {
@@ -610,37 +613,49 @@ pub const NodeStore = struct {
     pub fn addNode(s: *NodeStore, spec: NodeSpec) StoreError!void {
         const a = s.allocator;
         if (s.nodes.getPtr(spec.node_id)) |existing| {
-            const replacement: Node = .{
-                .node_id = existing.node_id,
-                .browse_name = try dupQualifiedName(a, spec.browse_name),
-                .display_name = try dupLocalizedText(a, spec.display_name),
-                .description = try dupLocalizedText(a, spec.description),
-                .write_mask = spec.write_mask,
-                .user_write_mask = spec.user_write_mask,
-                .attributes = try dupAttributes(a, spec.attributes),
-                .references = existing.references,
-            };
-            // Free only what the replacement supersedes (not the node id, not
-            // the references — both carried over above).
-            encoding.freeQualifiedName(a, existing.browse_name);
-            encoding.freeLocalizedText(a, existing.display_name);
-            encoding.freeLocalizedText(a, existing.description);
-            freeAttributes(a, existing.attributes);
+            // The node id and the references are carried over; the rest is
+            // copied first, so a failed copy leaves the node as it was.
+            var replacement = try dupNodeBody(a, spec);
+            replacement.node_id = existing.node_id;
+            replacement.references = existing.references;
+            freeNodeBody(a, existing.*);
             existing.* = replacement;
             return;
         }
 
-        var node: Node = .{
-            .node_id = try dupNodeId(a, spec.node_id),
-            .browse_name = try dupQualifiedName(a, spec.browse_name),
-            .display_name = try dupLocalizedText(a, spec.display_name),
-            .description = try dupLocalizedText(a, spec.description),
+        const node_id = try dupNodeId(a, spec.node_id);
+        errdefer encoding.freeNodeId(a, node_id);
+        var node = try dupNodeBody(a, spec);
+        node.node_id = node_id;
+        errdefer freeNodeBody(a, node);
+        try s.nodes.put(a, node.node_id, node);
+    }
+
+    /// Everything a `Node` owns besides its id and its references; the caller
+    /// sets `node_id`.
+    fn dupNodeBody(a: std.mem.Allocator, spec: NodeSpec) StoreError!Node {
+        const browse_name = try dupQualifiedName(a, spec.browse_name);
+        errdefer encoding.freeQualifiedName(a, browse_name);
+        const display_name = try dupLocalizedText(a, spec.display_name);
+        errdefer encoding.freeLocalizedText(a, display_name);
+        const description = try dupLocalizedText(a, spec.description);
+        errdefer encoding.freeLocalizedText(a, description);
+        return .{
+            .node_id = spec.node_id,
+            .browse_name = browse_name,
+            .display_name = display_name,
+            .description = description,
             .write_mask = spec.write_mask,
             .user_write_mask = spec.user_write_mask,
             .attributes = try dupAttributes(a, spec.attributes),
         };
-        errdefer freeNode(a, &node);
-        try s.nodes.put(a, node.node_id, node);
+    }
+
+    fn freeNodeBody(a: std.mem.Allocator, n: Node) void {
+        encoding.freeQualifiedName(a, n.browse_name);
+        encoding.freeLocalizedText(a, n.display_name);
+        encoding.freeLocalizedText(a, n.description);
+        freeAttributes(a, n.attributes);
     }
 
     fn dupAttributes(a: std.mem.Allocator, attrs: Attributes) StoreError!Attributes {
@@ -722,20 +737,38 @@ pub const NodeStore = struct {
     ) StoreError!void {
         const a = s.allocator;
         const source = s.nodes.getPtr(source_id) orelse return;
-        const forward: Reference = .{
-            .reference_type_id = try dupNodeId(a, reference_type_id),
-            .is_forward = true,
-            .target_id = .{ .node_id = try dupNodeId(a, target_id) },
-        };
-        try source.references.append(a, forward);
+        const target = s.nodes.getPtr(target_id);
 
-        const target = s.nodes.getPtr(target_id) orelse return;
-        const inverse: Reference = .{
-            .reference_type_id = try dupNodeId(a, reference_type_id),
-            .is_forward = false,
-            .target_id = .{ .node_id = try dupNodeId(a, source_id) },
+        // Both halves are built and both slots reserved before either is
+        // added: a failed allocation leaves no one-sided reference behind.
+        try source.references.ensureUnusedCapacity(a, if (target == source) 2 else 1);
+        if (target) |t| if (t != source) try t.references.ensureUnusedCapacity(a, 1);
+        const forward = try dupReference(a, reference_type_id, target_id, true);
+        errdefer {
+            encoding.freeNodeId(a, forward.reference_type_id);
+            encoding.freeExpandedNodeId(a, forward.target_id);
+        }
+        const inverse: ?Reference = if (target != null)
+            try dupReference(a, reference_type_id, source_id, false)
+        else
+            null;
+        source.references.appendAssumeCapacity(forward);
+        if (target) |t| t.references.appendAssumeCapacity(inverse.?);
+    }
+
+    fn dupReference(
+        a: std.mem.Allocator,
+        reference_type_id: encoding.NodeId,
+        other_end: encoding.NodeId,
+        is_forward: bool,
+    ) StoreError!Reference {
+        const type_id = try dupNodeId(a, reference_type_id);
+        errdefer encoding.freeNodeId(a, type_id);
+        return .{
+            .reference_type_id = type_id,
+            .is_forward = is_forward,
+            .target_id = .{ .node_id = try dupNodeId(a, other_end) },
         };
-        try target.references.append(a, inverse);
     }
 
     /// `true` if `candidate` is `base` or a transitive `HasSubtype` descendant
@@ -1962,6 +1995,41 @@ test "refreshServerStatus re-encodes i=2256 as a ServerStatusDataType ExtensionO
     try testing.expectEqual(@as(i32, 0), try d.decodeInt32()); // ServerState.Running
     // CurrentTime (i=2258) tracks the same clock value.
     try testing.expectEqual(@as(encoding.DateTime, 500), s.readAttribute(n0(id.server_status_current_time), services.attribute_id.value).value.?.scalar.date_time);
+}
+
+fn addNodesAndReferences(a: std.mem.Allocator) !void {
+    var store = NodeStore.init(a);
+    defer store.deinit();
+    const first: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "first" } };
+    const second: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "second" } };
+    const kind: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "kind" } };
+    var spec: NodeSpec = .{
+        .node_id = first,
+        .browse_name = .{ .namespace_index = 1, .name = "name" },
+        .display_name = .{ .locale = "en", .text = "shown" },
+        .description = .{ .locale = "en", .text = "described" },
+        .attributes = .{ .reference_type = .{ .inverse_name = .{ .locale = "en", .text = "inverse" } } },
+    };
+    try store.addNode(spec);
+    try store.addNode(spec); // the replacement path
+    spec.node_id = second;
+    try store.addNode(spec);
+    const before = .{ store.getNode(first).?.references.items.len, store.getNode(second).?.references.items.len };
+    store.addReference(first, kind, second) catch |err| {
+        // Neither half, or the failure would leave a one-sided reference.
+        try testing.expectEqual(before[0], store.getNode(first).?.references.items.len);
+        try testing.expectEqual(before[1], store.getNode(second).?.references.items.len);
+        return err;
+    };
+    try testing.expectEqual(before[0] + 1, store.getNode(first).?.references.items.len);
+    try testing.expectEqual(before[1] + 1, store.getNode(second).?.references.items.len);
+    try store.addReference(first, kind, first);
+    try store.addReference(first, kind, .{ .numeric = .{ .namespace = 1, .id = 999 } });
+    try testing.expectEqual(before[0] + 4, store.getNode(first).?.references.items.len);
+}
+
+test "addNode and addReference leak nothing and add both halves or neither on OutOfMemory" {
+    try testing.checkAllAllocationFailures(testing.allocator, addNodesAndReferences, .{});
 }
 
 test "addNode twice replaces attributes but keeps references" {

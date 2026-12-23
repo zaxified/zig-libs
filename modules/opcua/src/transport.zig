@@ -213,6 +213,9 @@ pub const Connection = struct {
     /// `?Error` with `Error` including `Io.Cancelable`); a caller that needs
     /// to tell a cancel from a dead connection inspects that field on the
     /// reader it supplied, not anything returned from here.
+    ///
+    /// `reader` needs a buffer of at least 4 bytes (`std.Io.Reader.takeArray`'s
+    /// contract); a smaller one trips its assert on the first message.
     pub fn init(reader: *std.Io.Reader, writer: *std.Io.Writer) Connection {
         return .{ .reader = reader, .writer = writer };
     }

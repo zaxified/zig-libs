@@ -634,6 +634,10 @@ pub fn sequenceFollows(prev: u32, next: u32) bool {
 /// existing F2 behavior. Also doubles as `SecureChannel.OpenOptions.
 /// security`'s type (`keys` is unset/`null` at open time; `SecureChannel.
 /// open` populates it from the OPN nonce exchange via `deriveKeys`).
+///
+/// With a mode other than None, `credentials`, the pinned
+/// `server_certificate`, `random` and (once the channel is open) `keys` must be
+/// set: the channel that finds one missing stops with a `@panic`.
 pub const SecurityContext = struct {
     policy: SecurityPolicy,
     mode: SecurityMode,

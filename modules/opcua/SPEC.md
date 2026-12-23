@@ -524,18 +524,7 @@ Server side, deliberately out of scope for this part — each is a Bad status, n
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** (1) `Channel` / `SecureChannel` use `@panic` (defined behaviour, not
-  illegal behaviour) when a secured mode lacks credentials, the pinned server certificate, the random source or the
-  channel keys. (2) The public `decode*` functions of `services` and the composite decoders of `encoding`
-  (`ExpandedNodeId`, `LocalizedText`, `ExtensionObject`, `DataValue`, `DiagnosticInfo`, the notification structs, and
-  `decodeNotifications` in `root.zig`) leak what they had built when a later field fails, unless the caller decodes into an
-  arena (`Channel.recvService` does the equivalent with its tracker). (3) `ReadAtTimeDetails.reqTime(i)` does not check
-  `i`. (4) `encodeDiagnosticInfo` recurses as deep as the caller's chain. (5) A server response is bounded only by the
-  product of the configured limits (operations × references or value size) before it is `ResponseTooLarge`.
-  (6) `NodeStore.addNamespace` traps on the 65536th namespace (`@intCast` to `u16`), and `addNode` / `addReference` /
-  `collectNotifications` leak on `OutOfMemory`. (7) `transport.Connection` needs a reader buffer of at least 4 bytes
-  (the `std.Io.Reader.takeArray` contract).
-
+Nothing is open.
 
 ## Roadmap
 
