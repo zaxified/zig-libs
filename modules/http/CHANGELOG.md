@@ -6,6 +6,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-23** — **SECURITY, BEHAVIOURAL (server, TLS listener): a replayed request could reach a handler as an ordinary one.** `Server.Options.tls` with a `tlsserver` config that had `early_data` set served 0-RTT requests with nothing marking them, so a recorded ClientHello sent again ran the same request again. `bind` now refuses such a config with `error.InvalidOptions` (RFC 8470 sections 3 and 5: a server that cannot tell them apart must not take them). A caller that needs no 0-RTT leaves `early_data` null. A caller serving over its own TLS stream keeps 0-RTT off or, on HTTP/1.1, sets `StreamOptions.early_data`.
+- **2026-12-23** — **BEHAVIOURAL (client): a synthetic `101` hands no connection over.** `Response.upgraded()` on a `101` built by `Client.synthetic` returned an `Upgraded` whose reader, writer and `shutdown` used a socket that was never set; it is null now. `Response.readFailure` of a synthetic response no longer depends on that unset state either.
   Affected: tags 2026-11-30 to 2026-12-19.
 - **2026-12-23** — **BREAKING:** `Server.Request.stream_id` is `?u64` (was `?u32`), room for an HTTP/3 stream id: a caller that stores it in a `u32` widens its variable or `@intCast`s.
 - **2026-12-23** — **BREAKING:** `held.StreamLiveness.id` and the `id` parameter of its `attachFn` / `detachFn` are `u62` (was `u31`): a caller that builds a `StreamLiveness` declares both callbacks with `id: u62`.

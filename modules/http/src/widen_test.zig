@@ -322,6 +322,15 @@ test "synthetic stream: length bounds the read, a short source and a failing one
     try testing.expectEqual(1, abandoned.closes);
 }
 
+test "synthetic: a 101 hands no connection over, a socket being what it does not have" {
+    var client = testClient(.{});
+    defer client.deinit();
+    var res = try client.synthetic(.{ .status = 101 });
+    defer res.deinit();
+    try testing.expectEqual(101, res.status);
+    try testing.expectEqual(null, res.upgraded());
+}
+
 test "synthetic stream: no body for 204, and close still runs once" {
     var client = testClient(.{});
     defer client.deinit();

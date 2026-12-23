@@ -866,6 +866,8 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         .origin = undefined,
         .synthetic = true,
     };
+    // No socket behind `sr`, but `Conn.readFailure` asks it for the reason.
+    conn.sr.err = null;
     if (o.stream) |s| {
         conn.synthetic_body = s;
         if (!no_body) conn.body = .{ .streamed = .{
@@ -1462,9 +1464,11 @@ pub const Response = struct {
     /// connection itself, to speak the new protocol on — Go's 101 response
     /// body as an `io.ReadWriteCloser`. Its reader may already hold bytes
     /// the server sent behind the 101. Valid until `deinit`, which closes the
-    /// connection (a 101 is never pooled). Null for any other status.
+    /// connection (a 101 is never pooled). Null for any other status, and for
+    /// a response `Client.synthetic` built: it has no connection.
     pub fn upgraded(res: *Response) ?Upgraded {
-        if (res.status != 101) return null;
+        // A synthetic 101 has no connection to hand over.
+        if (res.status != 101 or res.conn.synthetic) return null;
         return .{ .conn = res.conn };
     }
 
@@ -2398,7 +2402,6 @@ const Conn = struct {
     /// both.
     fn readFailure(conn: *Conn) Error {
         if (conn.parent) |p| return p.readFailure();
-        if (conn.synthetic) return error.ReadFailed; // no socket to ask
         if (conn.read_timed_out) return error.Timeout;
         if (conn.sr.err) |err| if (err == error.Canceled) return error.Canceled;
         return error.ReadFailed;
