@@ -389,7 +389,7 @@ that the user who opens it is the user it was minted for) is the application's, 
   trip over a pipe via `serve`; `clientInfo` capture, replacement, truncation at a UTF-8 boundary, and no leak on
   `forgetPeer` or re-`initialize`.
 - **Object members (2026-12-23).** `handleMessageFrom` refuses, before the parse, a message with an object of more than
-  `max_object_members` (default 1000) members or a sum of members² over `jsontext.default_max_probe_work` (4e8):
+  `max_object_members` (default 1000) members or a sum of members² over `jsontext.probeWorkBudget` (at least 4e8, more for a longer message or a higher cap):
   `std.json.ObjectMap` has a fixed hash seed. A caller that registers its own parse of peer text owes the same check
   (`jsonMembersOk`).
 - **Limit values are pinned by absolute numbers**, not by the constant they check (`max_line_len` exactly 16 MiB with

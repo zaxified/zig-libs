@@ -466,7 +466,7 @@ pub fn jsonDepthOk(text: []const u8) bool {
 }
 
 /// True when no object in `text` has more than `max_members` members and the
-/// sum of members² over all objects is within `jsontext.default_max_probe_work`:
+/// sum of members² over all objects is within `jsontext.probeWorkBudget`:
 /// what `Server.handleMessageFrom` checks before it parses a peer's message.
 pub fn jsonMembersOk(text: []const u8, max_members: usize) bool {
     jsontext.checkLimits(text, .{ .max_members = max_members }) catch return false;
@@ -2917,8 +2917,10 @@ const ToolCheck = struct {
 /// content (tools.mdx "Output Schema"), so output that is not JSON at all is a
 /// failure too, not a quiet text-only result. On the session path
 /// `structuredContent` is an object; a 2026-07-28 call takes any JSON value.
-fn outputFailure(arena: std.mem.Allocator, schema: *const schema_check.Schema, text: []const u8, modern: bool) error{OutOfMemory}!?[]const u8 {
+fn outputFailure(arena: std.mem.Allocator, schema: *const schema_check.Schema, text: []const u8, modern: bool, max_members: usize) error{OutOfMemory}!?[]const u8 {
     if (!jsonDepthOk(text)) return "Output validation error: the tool declares an outputSchema but its output is not JSON";
+    // A tool may return text it fetched; std's object map has a fixed seed.
+    if (!jsonMembersOk(text, max_members)) return "Output validation error: the tool's output has too many members in one object";
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return "Output validation error: the tool declares an outputSchema but its output is not JSON",
@@ -4194,11 +4196,11 @@ pub const Server = struct {
     /// `Server`.
     max_pending: usize = 256,
     /// Most members of any one object in an inbound message; a message over
-    /// it (or over `jsontext.default_max_probe_work`, the sum of members²
-    /// across its objects) is refused as a parse error before it is parsed.
+    /// it is refused as a parse error before it is parsed. So is one whose
+    /// sum of members² across its objects is over `jsontext.probeWorkBudget`,
+    /// which is never below this number squared and grows with the message.
     /// `std.json`'s maps cannot be seeded, so keys chosen to collide cost the
-    /// square of this number: raising it raises what one message can cost, up
-    /// to that budget. See `jsontext.checkLimits`.
+    /// square of the count: raising this raises what one message can cost.
     max_object_members: usize = jsontext.default_max_members,
 
     pub fn init(gpa: std.mem.Allocator, info: Info) Server {
@@ -5785,7 +5787,7 @@ pub const Server = struct {
         // unchecked.
         const out_check: ?*const schema_check.Schema = if (self.findTool(tool_name)) |i| (if (self.tool_checks.items[i].output) |*sc| sc else null) else null;
         if (!is_error and self.validate_tool_io and allow_structured) if (out_check) |schema| {
-            if (try outputFailure(arena, schema, tool_buf.items, modern != null)) |msg| {
+            if (try outputFailure(arena, schema, tool_buf.items, modern != null, self.max_object_members)) |msg| {
                 return sendToolResult(arena, out, id, msg, .{
                     .allow_structured = false,
                     .is_error = true,
@@ -12229,6 +12231,26 @@ test "2026-07-28: non-object structuredContent only for a modern call to a tool 
         defer testing.allocator.free(line);
         try testing.expectEqual(c.structured, std.mem.find(u8, line, "\"structuredContent\":[1,2]") != null);
         try testing.expect(c.structured or std.mem.find(u8, line, "structuredContent") == null);
+    }
+}
+
+fn nineMemberHandler(ctx: ?*anyopaque, call: *ToolCall) bool {
+    _ = ctx;
+    call.write("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9}");
+    return false;
+}
+
+test "a tool output over max_object_members is not parsed against its outputSchema" {
+    var s = Server.init(testing.allocator, .{ .name = "srv", .version = "1" });
+    defer s.deinit();
+    try s.addTool(.{ .name = "wide", .description = "d", .input_schema = "{\"type\":\"object\"}", .output_schema = "{\"type\":\"object\"}", .handler = &nineMemberHandler });
+    const msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wide\"}}";
+    for ([_]usize{ 9, 8 }) |cap| {
+        s.max_object_members = cap;
+        const line = try replyTo(&s, msg);
+        defer testing.allocator.free(line);
+        try testing.expectEqual(cap == 8, std.mem.find(u8, line, "too many members") != null);
+        try testing.expectEqual(cap == 9, std.mem.find(u8, line, "structuredContent") != null);
     }
 }
 
