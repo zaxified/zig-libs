@@ -39,6 +39,56 @@ pub const meta = .{
 /// The hash itself.
 pub const Sip = std.crypto.auth.siphash.SipHash64(1, 3);
 
+inline fn sipRound(v: *[4]u64) void {
+    v[0] +%= v[1];
+    v[1] = std.math.rotl(u64, v[1], @as(u64, 13)) ^ v[0];
+    v[0] = std.math.rotl(u64, v[0], @as(u64, 32));
+    v[2] +%= v[3];
+    v[3] = std.math.rotl(u64, v[3], @as(u64, 16)) ^ v[2];
+    v[0] +%= v[3];
+    v[3] = std.math.rotl(u64, v[3], @as(u64, 21)) ^ v[0];
+    v[2] +%= v[1];
+    v[1] = std.math.rotl(u64, v[1], @as(u64, 17)) ^ v[2];
+    v[2] = std.math.rotl(u64, v[2], @as(u64, 32));
+}
+
+/// SipHash-1-3 of a whole message: `Sip.toInt`'s value without the streaming
+/// state, which costs a short key (an address, a name) a third of its time.
+fn sipOneShot(key: *const [16]u8, msg: []const u8) u64 {
+    const k0 = std.mem.readInt(u64, key[0..8], .little);
+    const k1 = std.mem.readInt(u64, key[8..16], .little);
+    var v: [4]u64 = .{ k0 ^ 0x736f6d6570736575, k1 ^ 0x646f72616e646f6d, k0 ^ 0x6c7967656e657261, k1 ^ 0x7465646279746573 };
+    var rest = msg;
+    while (rest.len >= 8) : (rest = rest[8..]) {
+        const m = std.mem.readInt(u64, rest[0..8], .little);
+        v[3] ^= m;
+        sipRound(&v);
+        v[0] ^= m;
+    }
+    var last: u64 = @as(u64, @truncate(msg.len)) << 56;
+    if (rest.len != 0) {
+        const n = rest.len;
+        if (msg.len >= 8) {
+            // The last 8 octets of the message, the ones already taken shifted out.
+            last |= std.mem.readInt(u64, msg[msg.len - 8 ..][0..8], .little) >> @intCast(8 * (8 - n));
+        } else if (n >= 4) {
+            const lo: u64 = std.mem.readInt(u32, rest[0..4], .little);
+            const hi: u64 = std.mem.readInt(u32, rest[n - 4 ..][0..4], .little);
+            last |= lo | hi << @intCast(8 * (n - 4));
+        } else {
+            last |= @as(u64, rest[0]) | @as(u64, rest[n / 2]) << @intCast(8 * (n / 2)) | @as(u64, rest[n - 1]) << @intCast(8 * (n - 1));
+        }
+    }
+    v[3] ^= last;
+    sipRound(&v);
+    v[0] ^= last;
+    v[2] ^= 0xff;
+    sipRound(&v);
+    sipRound(&v);
+    sipRound(&v);
+    return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+
 /// The secret a table is hashed under. One key per table, or per object that
 /// owns tables; it need not outlive them and is never written anywhere.
 pub const Key = struct {
@@ -70,7 +120,7 @@ pub const Key = struct {
 
     /// The hash of `bytes` under this key.
     pub fn hash(key: *const Key, bytes: []const u8) u64 {
-        return Sip.toInt(bytes, &key.bytes);
+        return sipOneShot(&key.bytes, bytes);
     }
 
     /// A streaming state under this key, for a context over a key of several
@@ -699,4 +749,18 @@ test "AutoMap draws a key and answers like a map" {
     try testing.expectEqual(@as(?u32, 1), m.get("abcd".*));
     try testing.expect(m.remove("abcd".*));
     try testing.expectEqual(@as(u32, 0), m.count());
+}
+
+test "the one-shot agrees with std's SipHash-1-3 at every length" {
+    var prng = std.Random.DefaultPrng.init(0x51b);
+    const r = prng.random();
+    var buf: [300]u8 = undefined;
+    var key: Key = undefined;
+    for (0..6000) |i| {
+        r.bytes(&key.bytes);
+        r.bytes(&buf);
+        // Every length up to 299 first, then the short ones over and over.
+        const len = if (i < 3000) i % buf.len else r.uintLessThan(usize, 40);
+        try std.testing.expectEqual(Sip.toInt(buf[0..len], &key.bytes), key.hash(buf[0..len]));
+    }
 }
