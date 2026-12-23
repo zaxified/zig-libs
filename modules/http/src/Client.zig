@@ -252,7 +252,8 @@ pub const Options = struct {
     /// a test or an in-process backend serves requests with no socket. Build
     /// the `Response` with `synthetic`. Interceptors still wrap the whole call;
     /// the pool, proxies, TLS, `http2` and `decompress` are not involved (the
-    /// response is returned as the round tripper made it). Not applied to
+    /// response is returned as the round tripper made it; it may ask for
+    /// decoding with `SyntheticOptions.decompress`). Not applied to
     /// `requestStreaming*` and `putFile*`. Null (default) = the real exchange.
     round_tripper: ?RoundTripper = null,
     /// A CA bundle shared by several clients, loaded once (`CaBundle.load`)
@@ -751,13 +752,94 @@ pub const SyntheticOptions = struct {
     reason: []const u8 = "",
     headers: []const http.Header = &.{},
     body: []const u8 = "",
+    /// A body read as the caller reads the `Response`, not copied up front;
+    /// `body` is then ignored.
+    stream: ?SyntheticBody = null,
+    /// Decode as a real response does: with `Options.decompress` set, a
+    /// `Content-Encoding: gzip` body comes out of `Response.reader` decoded,
+    /// under `max_bytes`, and `uncompressed` is set. For a transport that
+    /// asked for gzip itself (the client adds no `Accept-Encoding` to what a
+    /// `RoundTripper` sees). False: the body passes as given.
+    decompress: bool = false,
 };
+
+/// `SyntheticOptions.stream`. Everything here belongs to the `Response` from
+/// the call to `synthetic` on, whether that call succeeds or not: `close` runs
+/// exactly once -- in `Response.deinit` (body read to its end or not, a
+/// redirect that was followed, after a read error), or before `synthetic`
+/// returns its error.
+pub const SyntheticBody = struct {
+    /// The body's octets, read on demand. Borrowed until `close`. Its
+    /// `error.ReadFailed` reaches the caller as a broken connection does
+    /// (`error.ReadFailed` from `Response.readFailure` and `readAllAlloc`).
+    /// `body_read_timeout_ms` does not apply: the reader bounds its own waits.
+    reader: *std.Io.Reader,
+    /// The body's length: exactly this many octets are read, and the reader
+    /// ending sooner is a truncated body (`error.ReadFailed`). Also sent as
+    /// `Content-Length` when `headers` has none. Null: the length is that of a
+    /// `Content-Length` in `headers`, and without one the body ends when the
+    /// reader ends. The two disagreeing is `error.InvalidHeader`. The octets
+    /// counted are the encoded ones (`SyntheticOptions.decompress`). For the
+    /// answer to a HEAD leave it null; over a `RoundTripper` the client gives
+    /// such a response no body.
+    length: ?u64 = null,
+    ctx: ?*anyopaque = null,
+    close: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// `Response.trailer`, asked only once the body has been read to its end.
+    trailer: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
+};
+
+/// The framing over a `SyntheticBody`, with the client's buffer in front.
+const StreamedBody = struct {
+    source: *std.Io.Reader,
+    left: ?u64,
+    ended: bool,
+    /// The source failed or ended short: every later read fails too.
+    failed: bool = false,
+    reader: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const b: *StreamedBody = @alignCast(@fieldParentPtr("reader", r));
+        if (b.failed) return error.ReadFailed;
+        if (b.drained()) return error.EndOfStream;
+        const bounded = if (b.left) |n| limit.min(.limited64(n)) else limit;
+        const n = b.source.stream(w, bounded) catch |err| switch (err) {
+            error.EndOfStream => {
+                if (b.left != null) { // short of `length`
+                    b.failed = true;
+                    return error.ReadFailed;
+                }
+                b.ended = true;
+                return error.EndOfStream;
+            },
+            error.ReadFailed => {
+                b.failed = true;
+                return error.ReadFailed;
+            },
+            error.WriteFailed => return error.WriteFailed,
+        };
+        if (b.left) |*left| left.* -= n;
+        return n;
+    }
+
+    fn drained(b: *const StreamedBody) bool {
+        return b.ended or (b.left != null and b.left.? == 0);
+    }
+};
+
+/// Buffer in front of a `SyntheticBody.reader`.
+/// The size a response framed by `Content-Length` or chunks has too, so `peek`
+/// and `take` reach as far on either.
+const synthetic_stream_buffer = body_scratch_len;
 
 /// A `Response` that owns no connection: status, headers and body as given
 /// (copied), `Content-Length` added unless `headers` carries it or a
 /// `Transfer-Encoding`, no body for 204/304. For a `RoundTripper`, or an
 /// interceptor that answers by itself. `deinit` it like any other.
 pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
+    // The one place that closes a stream on failure: the `errdefer`s below
+    // only free memory.
+    errdefer if (o.stream) |s| if (s.close) |close| close(s.ctx);
     const gpa = c.mem();
     const reason = if (o.reason.len != 0) o.reason else Server.reasonPhrase(o.status);
     var has_len = false;
@@ -765,11 +847,13 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         if (std.ascii.eqlIgnoreCase(h.name, "content-length") or std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) has_len = true;
     }
     const no_body = o.status == 204 or o.status == 304 or (o.status >= 100 and o.status < 200);
-    const body: []const u8 = if (no_body) "" else o.body;
+    const body: []const u8 = if (no_body or o.stream != null) "" else o.body;
+    const length: ?u64 = if (o.stream) |s| s.length else body.len;
     var head_len: usize = "HTTP/1.1 ".len + 3 + 1 + reason.len + 2 + 2;
     for (o.headers) |h| head_len += h.name.len + 2 + h.value.len + 2;
     if (!has_len and !no_body) head_len += "Content-Length: ".len + 20 + 2;
-    const slab = try gpa.alloc(u8, head_len + body.len);
+    const tail_len = if (o.stream != null) synthetic_stream_buffer else body.len;
+    const slab = try gpa.alloc(u8, head_len + tail_len);
     errdefer gpa.free(slab);
     var w: std.Io.Writer = .fixed(slab[0..head_len]);
     w.print("HTTP/1.1 {d} {s}\r\n", .{ o.status, reason }) catch return error.InvalidHeader;
@@ -777,11 +861,24 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         if (h.name.len == 0 or std.mem.findAny(u8, h.name, ":\r\n ") != null or std.mem.findAny(u8, h.value, "\r\n") != null) return error.InvalidHeader;
         w.print("{s}: {s}\r\n", .{ h.name, h.value }) catch return error.InvalidHeader;
     }
-    if (!has_len and !no_body) w.print("Content-Length: {d}\r\n", .{body.len}) catch return error.InvalidHeader;
+    if (!has_len and !no_body) if (length) |n| w.print("Content-Length: {d}\r\n", .{n}) catch return error.InvalidHeader;
     w.writeAll("\r\n") catch return error.InvalidHeader;
     const head_text = w.buffered();
     @memcpy(slab[head_text.len..][0..body.len], body);
+    // Also refuses two different `Content-Length` fields and one that is not
+    // a number.
     const head = h1.ResponseHead.parse(head_text) catch return error.InvalidHeader;
+    // A stream is held to the length the head announces, as a socket is. A 204
+    // or 304 header describes no body, nor does one beside `Transfer-Encoding`
+    // (the parser drops it for `chunked`).
+    var stream_length: ?u64 = null;
+    if (o.stream) |s| {
+        stream_length = s.length;
+        if (!no_body) if (head.content_length) |n| {
+            if (s.length) |l| if (l != n) return error.InvalidHeader;
+            stream_length = n;
+        };
+    }
     const conn = try gpa.create(Conn);
     errdefer gpa.destroy(conn);
     conn.* = .{
@@ -798,7 +895,34 @@ pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
         .origin = undefined,
         .synthetic = true,
     };
-    return .{ .status = head.status, .reason = head.reason, .head = head, .conn = conn };
+    // No socket behind `sr`, but `Conn.readFailure` asks it for the reason.
+    conn.sr.err = null;
+    if (o.stream) |s| {
+        conn.synthetic_body = s;
+        if (!no_body) conn.body = .{ .streamed = .{
+            .source = s.reader,
+            .left = stream_length,
+            .ended = false,
+            .reader = .{
+                .vtable = &.{ .stream = StreamedBody.stream },
+                .buffer = slab[head_text.len..][0..synthetic_stream_buffer],
+                .seek = 0,
+                .end = 0,
+            },
+        } };
+    }
+    var res: Response = .{ .status = head.status, .reason = head.reason, .head = head, .conn = conn };
+    const body_length = if (o.stream != null) stream_length else length;
+    const has_body = !no_body and (body_length == null or body_length.? != 0);
+    if (o.decompress and has_body) if (c.options.decompress) |d| if (head.header("content-encoding")) |ce| {
+        if (std.ascii.eqlIgnoreCase(ce, "gzip")) {
+            const g = try gpa.create(Gunzip);
+            d.start(g, res.rawReader(), d.max_bytes);
+            res.gunzip = g;
+            res.uncompressed = true;
+        }
+    };
+    return res;
 }
 
 /// `request` / `requestPlain` over `Options.round_tripper`: the redirect chain
@@ -825,6 +949,17 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             .body = current_body,
         });
         errdefer res.deinit();
+        // A HEAD answer has no body whatever its head announces, and a stream
+        // given for it is only closed.
+        if (current_method == .head and res.conn.synthetic) {
+            res.conn.body = .{ .none = .fixed("") };
+            // A decoder set up over the stream has nothing to decode.
+            if (res.gunzip) |g| {
+                c.mem().destroy(g);
+                res.gunzip = null;
+                res.uncompressed = false;
+            }
+        }
         const status = res.status;
         if (!options.follow_redirects) return res;
         const next_method = http.redirectMethodFor(res.status, current_method) orelse return res;
@@ -1269,6 +1404,7 @@ pub const Response = struct {
             .limited => |*lr| &lr.reader,
             .until_close => res.conn.plainReader(),
             .h2 => |r| r,
+            .streamed => |*b| &b.reader,
             .unset => unreachable,
         };
     }
@@ -1288,6 +1424,10 @@ pub const Response = struct {
     /// Valid until `deinit`.
     pub fn trailer(res: *const Response, name: []const u8) ?[]const u8 {
         if (res.conn.h2 != null) return res.conn.client.options.http2.?.vt.trailer(res.conn, name);
+        if (res.conn.synthetic_body) |s| return switch (res.conn.body) {
+            .streamed => |*b| if (b.drained()) if (s.trailer) |t| t(s.ctx, name) else null else null,
+            else => null,
+        };
         return switch (res.conn.body) {
             .chunked => |*cr| if (cr.state == .done) cr.trailer(name) else null,
             else => null,
@@ -1365,9 +1505,11 @@ pub const Response = struct {
     /// connection itself, to speak the new protocol on — Go's 101 response
     /// body as an `io.ReadWriteCloser`. Its reader may already hold bytes
     /// the server sent behind the 101. Valid until `deinit`, which closes the
-    /// connection (a 101 is never pooled). Null for any other status.
+    /// connection (a 101 is never pooled). Null for any other status, and for
+    /// a response `Client.synthetic` built: it has no connection.
     pub fn upgraded(res: *Response) ?Upgraded {
-        if (res.status != 101) return null;
+        // A synthetic 101 has no connection to hand over.
+        if (res.status != 101 or res.conn.synthetic) return null;
         return .{ .conn = res.conn };
     }
 
@@ -2250,6 +2392,8 @@ const Conn = struct {
     /// Built by `Client.synthetic`: no socket, no pool slot, `slab` holds the
     /// head text and the body.
     synthetic: bool = false,
+    /// `SyntheticOptions.stream`, to be closed with this `Conn`.
+    synthetic_body: ?SyntheticBody = null,
 
     const BodyState = union(enum) {
         unset,
@@ -2259,6 +2403,8 @@ const Conn = struct {
         until_close,
         /// The h2 stream's DATA (`H2Conn.body`).
         h2: *std.Io.Reader,
+        /// A `SyntheticBody` (no socket).
+        streamed: StreamedBody,
     };
 
     /// Decrypted (or plain) byte stream from the server.
@@ -2449,6 +2595,9 @@ const Conn = struct {
     fn destroy(conn: *Conn) void {
         const gpa = conn.client.mem();
         if (conn.synthetic) {
+            if (conn.synthetic_body) |s| {
+                if (s.close) |close| close(s.ctx);
+            }
             gpa.free(conn.slab);
             gpa.destroy(conn);
             return;
@@ -4183,7 +4332,7 @@ fn isBodyDrained(conn: *const Conn) bool {
         .limited => |r| r.remaining == 0 and !r.truncated,
         .chunked => |r| r.state == .done and r.fail_reason == null,
         .h2 => conn.client.options.http2.?.vt.drained(conn),
-        .until_close, .unset => false,
+        .until_close, .unset, .streamed => false,
     };
 }
 

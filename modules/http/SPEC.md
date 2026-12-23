@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-18 (818/938, 120 eq) · src 28963bd61ef528a9
+**Audit:** review 2026-11-13 · mutation 2026-12-23 (898/1021, 123 eq) · src 5b3e5c6b3428b992
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -659,6 +659,12 @@ under *Anchoring*.
 - **Source re-pin 2026-12-16 (`433ac8ad507254e4` → `ff2eefe9cd8c6000`):** type annotation only, `const …: usize = @min(…)` on `subtagCount` `dashes` in `conneg.zig` (one-time `@min/@max` narrowing audit, owner 2026-12-16: the result was a narrow integer, the arithmetic after it stayed in range; no behaviour change, no new mutant).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it; the grade line names what still caps it.
+- **Delta mutation 2026-12-23 of the HTTP/3 preparation** (`Request.stream_id`/`protocol`/`early_data`/`requireNoEarlyData`, `alt_svc` on both protocols and its refusal in `bind`, the 0-RTT refusal, the 62-bit ids of `Detached` and `StreamLiveness`, the streamed body of `Client.synthetic`): 57 mutants, 55 killed (one by hang: `takeClosed` answering null for ever, in the test "detach integration: a peer reset is reported through takeClosed"), 2 equivalent, 0 open. The first run left eleven survivors: eight test gaps (one hidden by a check made after the send window was used up), closed with new or corrected tests; one read of a never-set socket field, removed by giving it a value (with it `Response.upgraded()` of a synthetic 101, which handed out that socket); and `status != 421` on the two error answers of the server itself, equivalent because no path there produces 421 (every status is a literal or comes from parsing and path checks).
+- **Delta mutation 2026-12-23 of the review fixes** (early data and `Alt-Svc` across the proxy, the TLS listener's
+  0-RTT switch, the framing, sticky failure and HEAD answer of a streamed synthetic response): 26 mutants, 25 killed,
+  1 equivalent, 0 open. The first run left two further survivors, closed with tests (a `chunked` head over a bounded
+  stream; a gzip-labelled stream announced as empty). Equivalent: dropping the `synthetic` condition on the HEAD
+  answer, because a network answer to HEAD already has an empty body and no decoder.
 - **Delta mutation 2026-11-28** (the 18 commits since the 2026-11-19 card: `held.zig` and `tls_listener.zig` whole, PROXY
   protocol on accept, the h2 client's shared sessions, h2 CONNECT, h2 upstream trailers and retirement, the Client round
   tripper, the h1 framing fixes, `Request.is_tls`, the on_head hook; the two pure refactors got no mutants): 423 mutants
@@ -839,7 +845,17 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
 
 ## Backlog / deferred
 
-None open.
+- **0-RTT on the TLS listener** (2026-12-23): `bind` refuses `tlsserver` `early_data`. To take it, the listener must mark
+  the requests that were acted on before the client's Finished (`Request.early_data`), on HTTP/1.1 and HTTP/2; the HTTP/2
+  side needs the mark taken when the request's frames arrive, not when a dispatched handler runs, so it goes with the
+  work that takes the h2 core apart for HTTP/3.
+- **A streamed synthetic body cannot say it was canceled** (2026-12-23): `SyntheticBody.reader` reports
+  `error.ReadFailed` only, so a `RoundTripper` over its own transport cannot surface `error.Canceled` from a body read.
+- **`Client.Proto` has no HTTP/3 member** (2026-12-23): a synthetic response says `.http1_1`.
+- **Public types HTTP/3 will still have to change** (2026-12-23): `Detached` is `h2_server.Detached` and holds an HTTP/2
+  `Session`, so a detached stream over HTTP/3 needs either an interface there or a second type; `RoundTripRequest.body`
+  is a slice and `round_tripper` does not carry `requestStreaming*` / `putFile*`, so a client over HTTP/3 has no
+  streamed upload and `ProxyHandler` cannot use it.
 
 ## Anchoring
 

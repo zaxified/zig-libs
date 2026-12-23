@@ -77,15 +77,16 @@ pub const Watcher = struct {
 /// (`Request.h2_live`). Set by `h2_server` only; null on every other path.
 pub const StreamLiveness = struct {
     ctx: *anyopaque,
-    id: u31,
+    /// The stream; 62 bits hold an HTTP/3 (QUIC) id too.
+    id: u62,
     server: ?*Server,
     /// False when the handler runs on a fiber (`Dispatcher.io`): a `Hold`
     /// would block the thread its connection task needs.
     can_block: bool,
     /// Registers `w` for the stream; false when the stream is already gone.
-    attachFn: *const fn (ctx: *anyopaque, id: u31, w: *Watcher) bool,
+    attachFn: *const fn (ctx: *anyopaque, id: u62, w: *Watcher) bool,
     /// Unregisters; after it returns the connection task no longer fires.
-    detachFn: *const fn (ctx: *anyopaque, id: u31) void,
+    detachFn: *const fn (ctx: *anyopaque, id: u62) void,
 };
 
 pub const StartError = error{
@@ -1124,7 +1125,7 @@ const FakeLive = struct {
     detached: u32 = 0,
     watcher: ?*Watcher = null,
 
-    fn attach(ctx: *anyopaque, id: u31, w: *Watcher) bool {
+    fn attach(ctx: *anyopaque, id: u62, w: *Watcher) bool {
         _ = id;
         const f: *FakeLive = @ptrCast(@alignCast(ctx));
         f.attached += 1;
@@ -1132,7 +1133,7 @@ const FakeLive = struct {
         return f.attach_ok;
     }
 
-    fn detach(ctx: *anyopaque, id: u31) void {
+    fn detach(ctx: *anyopaque, id: u62) void {
         _ = id;
         const f: *FakeLive = @ptrCast(@alignCast(ctx));
         f.detached += 1;

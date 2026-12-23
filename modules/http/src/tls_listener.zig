@@ -129,6 +129,9 @@ pub const Session = struct {
             .joiner = joiner,
         };
         s.cfg.random = s.csprng.random();
+        // No 0-RTT on this listener (`Server.Options.tls`). `bind` refuses such
+        // a config; this holds against one set or swapped in afterwards.
+        s.cfg.early_data = null;
         return s;
     }
 
