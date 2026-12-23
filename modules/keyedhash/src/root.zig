@@ -212,48 +212,48 @@ pub fn StringMap(comptime V: type) type {
             return self.map.capacity();
         }
 
-        pub fn get(self: Self, k: []const u8) ?V {
-            return self.map.getContext(k, self.ctx());
+        pub fn get(self: Self, text: []const u8) ?V {
+            return self.map.getContext(text, self.ctx());
         }
 
-        pub fn getPtr(self: Self, k: []const u8) ?*V {
-            return self.map.getPtrContext(k, self.ctx());
+        pub fn getPtr(self: Self, text: []const u8) ?*V {
+            return self.map.getPtrContext(text, self.ctx());
         }
 
-        pub fn getEntry(self: Self, k: []const u8) ?Map.Entry {
-            return self.map.getEntryContext(k, self.ctx());
+        pub fn getEntry(self: Self, text: []const u8) ?Map.Entry {
+            return self.map.getEntryContext(text, self.ctx());
         }
 
-        pub fn contains(self: Self, k: []const u8) bool {
-            return self.map.containsContext(k, self.ctx());
+        pub fn contains(self: Self, text: []const u8) bool {
+            return self.map.containsContext(text, self.ctx());
         }
 
-        pub fn put(self: *Self, gpa: std.mem.Allocator, k: []const u8, v: V) std.mem.Allocator.Error!void {
+        pub fn put(self: *Self, gpa: std.mem.Allocator, text: []const u8, v: V) std.mem.Allocator.Error!void {
             const c = self.draw();
-            return self.map.putContext(gpa, k, v, c);
+            return self.map.putContext(gpa, text, v, c);
         }
 
-        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, k: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
+        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
             const c = self.draw();
-            return self.map.getOrPutContext(gpa, k, c);
+            return self.map.getOrPutContext(gpa, text, c);
         }
 
-        pub fn getOrPutValue(self: *Self, gpa: std.mem.Allocator, k: []const u8, v: V) std.mem.Allocator.Error!Map.Entry {
+        pub fn getOrPutValue(self: *Self, gpa: std.mem.Allocator, text: []const u8, v: V) std.mem.Allocator.Error!Map.Entry {
             // std's `getOrPutValueContext` does not compile for a context that
             // holds data.
-            const gop = try self.getOrPut(gpa, k);
+            const gop = try self.getOrPut(gpa, text);
             if (!gop.found_existing) gop.value_ptr.* = v;
             return .{ .key_ptr = gop.key_ptr, .value_ptr = gop.value_ptr };
         }
 
-        pub fn getOrPutAssumeCapacity(self: *Self, k: []const u8) Map.GetOrPutResult {
+        pub fn getOrPutAssumeCapacity(self: *Self, text: []const u8) Map.GetOrPutResult {
             const c = self.draw();
-            return self.map.getOrPutAssumeCapacityContext(k, c);
+            return self.map.getOrPutAssumeCapacityContext(text, c);
         }
 
-        pub fn putAssumeCapacity(self: *Self, k: []const u8, v: V) void {
+        pub fn putAssumeCapacity(self: *Self, text: []const u8, v: V) void {
             const c = self.draw();
-            self.map.putAssumeCapacityContext(k, v, c);
+            self.map.putAssumeCapacityContext(text, v, c);
         }
 
         pub fn ensureTotalCapacity(self: *Self, gpa: std.mem.Allocator, n: Map.Size) std.mem.Allocator.Error!void {
@@ -266,12 +266,12 @@ pub fn StringMap(comptime V: type) type {
             return self.map.ensureUnusedCapacityContext(gpa, n, c);
         }
 
-        pub fn remove(self: *Self, k: []const u8) bool {
-            return self.map.removeContext(k, self.ctx());
+        pub fn remove(self: *Self, text: []const u8) bool {
+            return self.map.removeContext(text, self.ctx());
         }
 
-        pub fn fetchRemove(self: *Self, k: []const u8) ?Map.KV {
-            return self.map.fetchRemoveContext(k, self.ctx());
+        pub fn fetchRemove(self: *Self, text: []const u8) ?Map.KV {
+            return self.map.fetchRemoveContext(text, self.ctx());
         }
 
         pub fn clearRetainingCapacity(self: *Self) void {
@@ -339,40 +339,40 @@ pub fn StringArrayMap(comptime V: type) type {
             return self.map.values();
         }
 
-        pub fn get(self: Self, k: []const u8) ?V {
-            return self.map.getContext(k, self.ctx());
+        pub fn get(self: Self, text: []const u8) ?V {
+            return self.map.getContext(text, self.ctx());
         }
 
-        pub fn getPtr(self: Self, k: []const u8) ?*V {
-            return self.map.getPtrContext(k, self.ctx());
+        pub fn getPtr(self: Self, text: []const u8) ?*V {
+            return self.map.getPtrContext(text, self.ctx());
         }
 
-        pub fn getIndex(self: Self, k: []const u8) ?usize {
-            return self.map.getIndexContext(k, self.ctx());
+        pub fn getIndex(self: Self, text: []const u8) ?usize {
+            return self.map.getIndexContext(text, self.ctx());
         }
 
-        pub fn contains(self: Self, k: []const u8) bool {
-            return self.map.containsContext(k, self.ctx());
+        pub fn contains(self: Self, text: []const u8) bool {
+            return self.map.containsContext(text, self.ctx());
         }
 
-        pub fn put(self: *Self, gpa: std.mem.Allocator, k: []const u8, v: V) std.mem.Allocator.Error!void {
+        pub fn put(self: *Self, gpa: std.mem.Allocator, text: []const u8, v: V) std.mem.Allocator.Error!void {
             const c = self.draw();
-            return self.map.putContext(gpa, k, v, c);
+            return self.map.putContext(gpa, text, v, c);
         }
 
-        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, k: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
+        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
             const c = self.draw();
-            return self.map.getOrPutContext(gpa, k, c);
+            return self.map.getOrPutContext(gpa, text, c);
         }
 
-        pub fn getOrPutAssumeCapacity(self: *Self, k: []const u8) Map.GetOrPutResult {
+        pub fn getOrPutAssumeCapacity(self: *Self, text: []const u8) Map.GetOrPutResult {
             const c = self.draw();
-            return self.map.getOrPutAssumeCapacityContext(k, c);
+            return self.map.getOrPutAssumeCapacityContext(text, c);
         }
 
-        pub fn putAssumeCapacityNoClobber(self: *Self, k: []const u8, v: V) void {
+        pub fn putAssumeCapacityNoClobber(self: *Self, text: []const u8, v: V) void {
             const c = self.draw();
-            self.map.putAssumeCapacityNoClobberContext(k, v, c);
+            self.map.putAssumeCapacityNoClobberContext(text, v, c);
         }
 
         pub fn ensureUnusedCapacity(self: *Self, gpa: std.mem.Allocator, n: usize) std.mem.Allocator.Error!void {
@@ -384,8 +384,8 @@ pub fn StringArrayMap(comptime V: type) type {
             self.map.swapRemoveAtContext(index, self.ctx());
         }
 
-        pub fn fetchOrderedRemove(self: *Self, k: []const u8) ?Map.KV {
-            return self.map.fetchOrderedRemoveContext(k, self.ctx());
+        pub fn fetchOrderedRemove(self: *Self, text: []const u8) ?Map.KV {
+            return self.map.fetchOrderedRemoveContext(text, self.ctx());
         }
 
         pub fn clearRetainingCapacity(self: *Self) void {
