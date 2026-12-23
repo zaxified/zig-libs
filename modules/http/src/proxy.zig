@@ -460,6 +460,12 @@ pub const ProxyHandler = struct {
             hook.func(hook.ctx, &pr) catch |e| return self.fail(rw, req, e, 502);
             if (!originForm(pr.path, pr.query)) return self.fail(rw, req, error.BadOutboundRequest, 502);
         }
+        // A request that may be a replay says so to the backend, which can
+        // then refuse it with 425 (RFC 8470 section 5.1: an intermediary that
+        // forwards early data MUST add the field). After the hook, so that it
+        // cannot be lost there.
+        if (req.early_data and !hasField(pr.headers.slice(), "early-data"))
+            pr.headers.add("Early-Data", "1") catch return self.fail(rw, req, error.BadOutboundRequest, 502);
         // Via (request side): append to the client's own, if any. A chain
         // too long for `via_buf` omits it rather than failing the forward —
         // the *response* side is where a header the peer never sees changes
@@ -665,7 +671,8 @@ pub const ProxyHandler = struct {
             if (f.name.len != 0 and f.name[0] == ':') continue; // pseudo-headers (:status)
             if (isHopByHop(f.name, null) or connectionLists(FieldIter{ .fields = fields }, f.name)) continue;
             if (std.ascii.eqlIgnoreCase(f.name, "connection") or
-                std.ascii.eqlIgnoreCase(f.name, "via")) continue;
+                std.ascii.eqlIgnoreCase(f.name, "via") or
+                std.ascii.eqlIgnoreCase(f.name, "alt-svc")) continue;
             relayField(rw, FieldIter{ .fields = fields }, at, f.name, f.value) catch return self.relayFailed(rw, req);
         }
         // Response trailers (RFC 9113 §8.1), as Go's `ReverseProxy`: the
@@ -819,7 +826,10 @@ pub const ProxyHandler = struct {
             // `X-Forwarded-Proto: https` from a plain-HTTP client.
             if (std.ascii.eqlIgnoreCase(name, "x-forwarded-host") or
                 std.ascii.eqlIgnoreCase(name, "x-forwarded-proto")) continue;
-            if (isHopByHop(name, null) or connectionLists(req.head.iterate(), name)) continue;
+            // `Early-Data` is end to end whatever `Connection` says of it
+            // (RFC 8470 section 5.1 forbids listing it there).
+            if (isHopByHop(name, null) or (connectionLists(req.head.iterate(), name) and
+                !std.ascii.eqlIgnoreCase(name, "early-data"))) continue;
             // Go's `Rewrite`: the client's `Forwarded` does not pass either.
             if (rewriting and std.ascii.eqlIgnoreCase(name, "forwarded")) continue;
             try h.add(entry.name, entry.value);
@@ -988,6 +998,11 @@ fn buildTarget(buf: []u8, path: []const u8, query: []const u8) error{Overflow}![
     return w.buffered();
 }
 
+fn hasField(fields: []const http.Header, name: []const u8) bool {
+    for (fields) |f| if (std.ascii.eqlIgnoreCase(f.name, name)) return true;
+    return false;
+}
+
 /// Whether any `Connection` field line in `fields` (an iterator yielding
 /// `.name`/`.value`) lists `name` (RFC 9110 §7.6.1). Every line counts:
 /// `Connection: a` + `Connection: b` is the one list `a, b` (§5.3).
@@ -1011,6 +1026,8 @@ fn relayHead(rw: *Server.ResponseWriter, head: h1.ResponseHead) !void {
     while (it.next()) |entry| : (at += 1) {
         if (isHopByHop(entry.name, null) or connectionLists(head.iterate(), entry.name)) continue;
         if (std.ascii.eqlIgnoreCase(entry.name, "via")) continue;
+        // The backend's alternative service is its own, not this proxy's.
+        if (std.ascii.eqlIgnoreCase(entry.name, "alt-svc")) continue;
         try relayField(rw, head.iterate(), at, entry.name, entry.value);
     }
 }
@@ -1220,6 +1237,8 @@ fn originHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void
         try rw.setHeader("X-Saw-Proto", req.header("x-forwarded-proto") orelse "none");
         try rw.setHeader("X-Saw-Host", req.header("x-forwarded-host") orelse "none");
         try rw.setHeader("X-Saw-Via", req.header("via") orelse "none");
+        try rw.setHeader("X-Saw-Early", req.header("early-data") orelse "none");
+        try rw.setHeader("Alt-Svc", "h3=\":8443\"");
         try rw.setHeader("X-Saw-Upgrade", req.header("upgrade") orelse "none");
         try rw.setHeader("X-Saw-ProxyAuth", req.header("proxy-authorization") orelse "none");
         try rw.setHeader("X-Saw-Keep", req.header("x-keep") orelse "none");
@@ -2563,6 +2582,8 @@ const FreeHop = struct {
     on_error_ctx: ?*anyopaque = null,
     peer: ?net.IpAddress = null,
     client_gpa: ?std.mem.Allocator = null,
+    early_data: bool = false,
+    alt_svc: ?[]const u8 = null,
 };
 
 /// `h.wire` through a socket-free proxy in front of a `ScriptBackend`.
@@ -2592,6 +2613,8 @@ fn freeHop(out: *HopOut, h: FreeHop) !void {
         .peer = h.peer,
         .on_error = h.on_error,
         .on_error_ctx = h.on_error_ctx,
+        .early_data = h.early_data,
+        .alt_svc = h.alt_svc,
     }, h.wire, .{});
     backend.release();
     bt.join();
@@ -2644,6 +2667,83 @@ fn socketHop(out: *HopOut, wire: []const u8) !void {
 
 fn lowerSeen(buf: []u8, seen: []const u8) []const u8 {
     return std.ascii.lowerString(buf[0..seen.len], seen);
+}
+
+fn dropEarlyData(_: ?*anyopaque, pr: *ProxyRequest) anyerror!void {
+    pr.headers.del("Early-Data");
+}
+
+test "proxy: a request taken as early data is forwarded with Early-Data: 1" {
+    var low: [16384]u8 = undefined;
+    const plain = "POST /pay HTTP/1.1\r\nHost: t\r\n\r\n";
+    const marked = "POST /pay HTTP/1.1\r\nHost: t\r\nEarly-Data: 1\r\n\r\n";
+    const listed = "POST /pay HTTP/1.1\r\nHost: t\r\nConnection: early-data\r\nEarly-Data: 1\r\n\r\n";
+    for ([_]struct { wire: []const u8, early: bool, lines: usize, rewrite: ?Rewrite = null }{
+        .{ .wire = plain, .early = false, .lines = 0 },
+        .{ .wire = plain, .early = true, .lines = 1 },
+        .{ .wire = marked, .early = true, .lines = 1 },
+        .{ .wire = marked, .early = false, .lines = 1 },
+        // `Connection` cannot strip it (RFC 8470 section 5.1).
+        .{ .wire = listed, .early = false, .lines = 1 },
+        // A hook cannot lose the mark of this hop.
+        .{ .wire = plain, .early = true, .lines = 1, .rewrite = .{ .func = dropEarlyData } },
+    }) |case| {
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = case.wire, .early_data = case.early, .rewrite = case.rewrite });
+        defer out.rec.deinit();
+        try testing.expectEqual(@as(u16, 200), (try out.rec.only()).status);
+        const seen = lowerSeen(&low, out.seenBytes());
+        try testing.expectEqual(case.lines, std.mem.count(u8, seen, "early-data:"));
+        try testing.expectEqual(case.lines, std.mem.count(u8, seen, "\r\nearly-data: 1\r\n"));
+    }
+}
+
+test "proxy: a backend's Alt-Svc is not relayed, the proxy's own goes out" {
+    const reply = "HTTP/1.1 200 OK\r\nAlt-Svc: h3=\":8443\"\r\nContent-Length: 2\r\n\r\nok";
+    for ([_]?[]const u8{ null, "h3=\":443\"" }) |own| {
+        var out: HopOut = .{};
+        try freeHop(&out, .{ .wire = "GET /x HTTP/1.1\r\nHost: t\r\n\r\n", .reply = reply, .alt_svc = own });
+        defer out.rec.deinit();
+        const res = try out.rec.only();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        if (own) |v| try testing.expectEqualStrings(v, res.header("alt-svc").?) else try testing.expectEqual(null, res.header("alt-svc"));
+    }
+}
+
+test "proxy over h2c: early data is forwarded with Early-Data: 1, the backend's Alt-Svc is not relayed" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var backend = Server.init(io, gpa, .{ .handler = originHandler, .enable_h2c = true });
+    defer backend.deinit();
+    backend.bind() catch |err| return testkit.loopbackSkip("h2 backend bind failed ({t})", .{err});
+    const bt = try std.Thread.spawn(.{}, serveWrap, .{&backend});
+    defer bt.join();
+    defer backend.shutdown();
+
+    var proxy_client = Client.init(io, gpa, .{});
+    defer proxy_client.deinit();
+    var up = http.h2_upstream.Pool.init(gpa, .{ .client = &proxy_client });
+    defer up.deinit();
+    var ph = try ProxyHandler.init(.{
+        .client = &proxy_client,
+        .h2_upstream = &up,
+        .backend = .{ .host = "127.0.0.1", .port = backend.boundAddress().getPort(), .protocol = .h2c },
+    });
+    for ([_]bool{ false, true }) |early| {
+        var rec = try httptest.record(gpa, .{
+            .handler = ProxyHandler.handler,
+            .context = &ph,
+            .server_name = null,
+            .early_data = early,
+        }, "GET /reflect HTTP/1.1\r\nHost: t\r\n\r\n", .{});
+        defer rec.deinit();
+        const res = try rec.only();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        try testing.expectEqualStrings(if (early) "1" else "none", res.header("x-saw-early").?);
+        try testing.expectEqual(null, res.header("alt-svc"));
+    }
 }
 
 // ── setXForwarded, read straight off a hook's ProxyRequest ──────────────────
