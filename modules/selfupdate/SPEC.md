@@ -269,17 +269,15 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
 
 **Delta mutation 2026-12-22 (no-panic fixes):** 13 mutants on the changed lines, 13 killed, 0 open.
 
+**The swap and what is around it (2026-12-23).** The state directory and the program's directory are synced after their renames (best effort; not on Windows). The part is renamed while its lock is held. A swap whose record was lost is recognised from the files (the download gone, the old file kept). Source files must be regular files. On Windows the swap is two renames with no one-step form; the gap is stated at `swap.forward`.
+
 ## Backlog / deferred
 
-- Run the swap and the restart on Windows (NTFS, Defender, a program on a share).
 - ~~Compressed files (`zstd`)~~ — done 2026-12-22, see "The hash covers the installed bytes". One format by choice
   (go-selfupdate and self_update take zip, gz, tar.gz, xz).
 - ~~**Delta updates**~~ — done 2026-12-22, see "Delta updates: the patch is the installed file as a zstd prefix".
   One format by choice (`zstd --patch-from`; no diff format of our own). Left: patches above 64 MiB (needs a larger
   window and a file-backed prefix), a patch chain by the updater, a measured size comparison with Sparkle's and Velopack's formats.
-- **macOS** (every competitor reads has it; the single-file POSIX swap is probably enough): run the
-  swap and restart there, decide what a quarantined or unsigned download needs (Gatekeeper,
-  code signing, notarisation); bundles stay "Not now". Effort M.
 - ~~**Document hosting on a release page or object storage**~~ — done 2026-12-22: `http` follows the redirect
   (test), README has the publish steps; see "Hosting on a release page or storage". Still open from it: one run against
   a real release page.
@@ -300,7 +298,8 @@ The manifest is built from drawn parts and signed inside the harness (a signatur
     start counter, as the way to catch a program that cannot start; the libraries read roll back
     only when the update step itself fails (*inferred* from their READMEs).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** Windows: a crash between the two renames of the swap leaves no file under the program's name.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** the state file and its directory are not synced as a directory, and the `.new.part` file is renamed after the lock is released, so two processes can meet on it.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a failed store of `swapped` leaves a version with a lying manifest unmarked; a `catch {}` on a store in `installReady` swallows a cancellation.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** a source directory that is a FIFO can block.
+
+## Roadmap
+
+- **Windows** (waits for a Windows machine): run the swap and the restart there (NTFS, Defender, a program on a share), the rename of the downloaded part under its lock included.
+- **macOS** (waits for a Mac; every competitor read has it, the single-file POSIX swap is probably enough): run the swap and restart there, decide what a quarantined or unsigned download needs (Gatekeeper, code signing, notarisation); bundles stay "Not now". Effort M.

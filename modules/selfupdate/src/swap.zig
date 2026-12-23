@@ -5,6 +5,7 @@
 //! and in the tests one that refuses what Windows refuses).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 pub const Files = struct {
@@ -30,7 +31,9 @@ pub const Files = struct {
 /// POSIX: the program's name never points to nothing (a second name for the
 /// old file, then one atomic rename over it). Windows lets nobody delete or
 /// replace a running program, but rename it: two renames, and the first is
-/// taken back when the second fails.
+/// taken back when the second fails. There is no one-step form on Windows: a
+/// crash or power loss between the two leaves no file under the program's
+/// name, and `previous` has to be renamed back by hand or by a launcher.
 pub fn forward(files: anytype, windows: bool, program: []const u8, new: []const u8, previous: []const u8) !void {
     files.delete(previous) catch {};
     if (windows) {
@@ -66,6 +69,18 @@ pub fn writeWhole(io: Io, dir: Io.Dir, name: []const u8, text: []const u8) !void
     try f.file.writeStreamingAll(io, text);
     try f.file.sync(io);
     try f.replace(io);
+    try syncDir(io, dir);
+}
+
+/// Makes renames in `dir` durable. Best effort: not every file system can sync
+/// a directory, and Windows offers no handle for it.
+pub fn syncDir(io: Io, dir: Io.Dir) Io.Cancelable!void {
+    if (builtin.os.tag == .windows) return;
+    // `dir` may be a path-only handle, which cannot be synced.
+    const d = dir.openDir(io, ".", .{ .iterate = true }) catch |e| return if (e == error.Canceled) error.Canceled;
+    defer d.close(io);
+    const file: Io.File = .{ .handle = d.handle, .flags = .{ .nonblocking = false } };
+    file.sync(io) catch |e| if (e == error.Canceled) return error.Canceled;
 }
 
 // ---- tests -----------------------------------------------------------------

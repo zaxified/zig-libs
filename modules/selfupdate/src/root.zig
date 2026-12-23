@@ -337,7 +337,11 @@ pub const Updater = struct {
             if (!std.mem.eql(u8, p.version, u.options.version)) {
                 // swapped, and yet this is not it: the file said another
                 // version than its manifest, or was put back by hand
-                if (p.swapped) try addBad(a, &s, p.version);
+                // `swapped` is stored after the swap and that store can fail:
+                // the download gone and the old file kept say it happened
+                const swapped = p.swapped or (u.isOld(p.previous) and
+                    !try u.exists(try u.beside(a, "new")) and try u.exists(p.previous));
+                if (swapped) try addBad(a, &s, p.version);
                 s.pending = null;
                 u.store(a, &s) catch |e| if (e != error.StateNotKept) return @errorCast(e);
             } else if (p.starts < u.options.max_starts) {
@@ -381,6 +385,9 @@ pub const Updater = struct {
     /// The running version works (it drew its window, it answered): what was
     /// kept for a return is deleted.
     pub fn confirm(u: *Updater) void {
+        // There is no error to return a cancellation in: it stays pending.
+        const protection = u.io.swapCancelProtection(.blocked);
+        defer _ = u.io.swapCancelProtection(protection);
         var arena: std.heap.ArenaAllocator = .init(u.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -499,11 +506,24 @@ pub const Updater = struct {
         }
         var dir = Io.Dir.cwd().openDir(u.io, u.options.source, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer dir.close(u.io);
+        try u.onlyFile(dir, name);
         return dir.readFileAlloc(u.io, name, arena, .limited(max_manifest)) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             else => error.Unreachable,
         };
+    }
+
+    /// A source file has to be a regular one: opening a FIFO for reading
+    /// waits for a writer that need not come.
+    fn onlyFile(u: *const Updater, dir: Io.Dir, name: []const u8) (Io.Cancelable || error{Unreachable})!void {
+        const st = dir.statFile(u.io, name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
+        if (st.kind != .file) return error.Unreachable;
+    }
+
+    fn exists(u: *const Updater, name: []const u8) Io.Cancelable!bool {
+        _ = u.place.statFile(u.io, name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else false;
+        return true;
     }
 
     // ---- the new file ----------------------------------------------------
@@ -544,9 +564,10 @@ pub const Updater = struct {
             f.setLength(u.io, 0) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
             via = try u.fill(a, f, &offer.file, done);
             f.sync(u.io) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
+            // Renamed while the lock is held: after it another process could
+            // empty the part and have it renamed in its place.
+            u.place.rename(part, u.place, new, u.io) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
         }
-        errdefer u.place.deleteFile(u.io, part) catch {};
-        u.place.rename(part, u.place, new, u.io) catch |e| return if (e == error.Canceled) error.Canceled else error.NotWritable;
         try u.keepReady(a, ready);
         return via;
     }
@@ -625,6 +646,7 @@ pub const Updater = struct {
         }
         var dir = Io.Dir.cwd().openDir(u.io, u.options.source, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer dir.close(u.io);
+        try u.onlyFile(dir, form.name);
         const from = dir.openFile(u.io, form.name, .{}) catch |e| return if (e == error.Canceled) error.Canceled else error.Unreachable;
         defer from.close(u.io);
         var buf: [4096]u8 = undefined;
@@ -724,13 +746,19 @@ pub const Updater = struct {
         s.ready = null;
         // before the file: a version that does not start must be found here
         try u.store(a, s);
+        // From here to the record of the swap nothing is left half done; a
+        // cancellation requested meanwhile stays pending for the caller.
+        const protection = u.io.swapCancelProtection(.blocked);
+        defer _ = u.io.swapCancelProtection(protection);
         swapping.forward(u.files(), builtin.os.tag == .windows, u.name, new, previous) catch {
             s.pending = null;
             s.ready = r;
             u.store(a, s) catch {};
             return error.NotWritable;
         };
+        try swapping.syncDir(u.io, u.place);
         s.pending.?.swapped = true;
+        // Not an error: the program is swapped. `begin` reads the files too.
         u.store(a, s) catch {};
     }
 
