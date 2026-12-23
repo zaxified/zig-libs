@@ -31,6 +31,9 @@ pub const Client = @import("Client.zig");
 pub const ClientKeyPair = @import("keypair.zig").ClientKeyPair;
 pub const keypair = @import("keypair.zig");
 pub const verify = @import("verify.zig");
+/// The handshake over QUIC (RFC 9001): `QuicClient`, no records, no I/O.
+pub const quic = @import("quic.zig");
+pub const QuicClient = quic.QuicClient;
 
 comptime {
     // The copy is std 0.16.0's file; another Zig means re-copying it and
@@ -67,7 +70,11 @@ test {
     _ = @import("cipher.zig");
     _ = @import("ech.zig");
     _ = @import("keypair.zig");
+    _ = quic;
+    _ = @import("quic_test.zig");
     // The handshake path: analysed in full, so a patch that does not
     // compile cannot hide behind laziness.
     std.testing.refAllDecls(Client);
+    std.testing.refAllDecls(quic);
+    std.testing.refAllDecls(QuicClient);
 }

@@ -49,3 +49,11 @@ pub const sign_burn = 16 * 1024;
 /// leaves no residue below it either;
 /// ~4 µs of vector stores next to a handshake.
 pub const init_burn = 384 * 1024;
+
+/// `QuicClient.initInto` and its `feed` of a ServerHello (`quic.zig`): the key
+/// shares, the key exchange and the key schedule.
+pub const quic_hello_burn = 160 * 1024;
+
+/// `QuicClient`'s `feed` of the server's Finished: the key schedule and the
+/// client's CertificateVerify (which burns its own signers' frames too).
+pub const quic_finished_burn = 32 * 1024;
