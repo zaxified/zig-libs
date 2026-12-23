@@ -29,7 +29,7 @@ The caller owns the QUIC streams. Each side of a connection has one `Encoder`
 |---|---|---|
 | the peer's SETTINGS | `Encoder.setPeerSettings` | the instructions, on your encoder stream |
 | header fields | `Encoder.encodeSection` | instructions on the encoder stream, the section in a HEADERS frame |
-| octets of the peer's encoder stream | `Decoder.feedEncoderStream`, then `nextUnblocked` until null | — |
+| octets of the peer's encoder stream | `Decoder.feedEncoderStream`, then `try nextUnblocked` until null | — |
 | a HEADERS frame payload | `Decoder.decodeSection` (`.fields` or `.blocked`) | — |
 | after either of the two | `Decoder.writeDecoderStream` | its output, on your decoder stream |
 | octets of the peer's decoder stream | `Encoder.feedDecoderStream` | — |

@@ -73,7 +73,9 @@ pub const Decoder = struct {
         /// More streams blocked than `max_blocked_streams`: RFC 9204 2.1.2
         /// makes this QPACK_DECOMPRESSION_FAILED.
         TooManyBlockedStreams,
-        /// `max_blocked_bytes` would be exceeded.
+        /// `max_blocked_bytes` would be exceeded. The section is not held:
+        /// cancel the stream (`cancelStream`), or the entries it refers to
+        /// stay pinned at the peer. Not a QPACK connection error.
         BlockedBytesExceeded,
         /// The stream already has a blocked section: the caller must not read
         /// the stream further until it unblocks.
@@ -291,12 +293,26 @@ pub const Decoder = struct {
 
     /// The next blocked section whose entries have arrived, or null. Call
     /// after `feedEncoderStream`, until it returns null.
-    pub fn nextUnblocked(d: *Decoder) ?Unblocked {
+    ///
+    /// On `DecoderStreamBacklog` or `OutOfMemory` the section is kept: take
+    /// the decoder stream (or free memory) and call again. Any error in
+    /// `result` drops it: `FieldSectionTooLarge` means cancel the stream
+    /// (`cancelStream`), `DecompressionFailed` closes the connection.
+    pub fn nextUnblocked(d: *Decoder) error{ DecoderStreamBacklog, OutOfMemory }!?Unblocked {
         if (d.blocked.items.len == 0 or d.blocked.items[0].required > d.table.insertCount()) return null;
-        const b = d.blocked.orderedRemove(0);
+        const b = d.blocked.items[0];
+        const result = d.decodeBody(b.stream_id, b.required, b.base, b.body);
+        // An error of the function, not of the section: a loop that skips a
+        // failed section cannot spin on one that stays.
+        if (result) |_| {} else |err| switch (err) {
+            error.DecoderStreamBacklog => return error.DecoderStreamBacklog,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+        _ = d.blocked.orderedRemove(0);
         d.blocked_bytes -= b.body.len;
-        defer wipe.free(d.gpa, b.body);
-        return .{ .stream_id = b.stream_id, .result = d.decodeBody(b.stream_id, b.required, b.base, b.body) };
+        wipe.free(d.gpa, b.body);
+        return .{ .stream_id = b.stream_id, .result = result };
     }
 
     /// Streams currently blocked.
@@ -305,16 +321,17 @@ pub const Decoder = struct {
     }
 
     /// The stream was reset or is no longer read (2.2.2.2): drops its blocked
-    /// section and queues a Stream Cancellation.
+    /// section and queues a Stream Cancellation. On an error the section is
+    /// gone and the instruction is not queued: call again once there is room.
     pub fn cancelStream(d: *Decoder, stream_id: u62) error{ DecoderStreamBacklog, OutOfMemory }!void {
-        // With a zero capacity the encoder holds no references (4.4.2).
-        if (d.options.max_table_capacity != 0) try d.queue(0x40, 6, stream_id);
         for (d.blocked.items, 0..) |b, i| if (b.stream_id == stream_id) {
             d.blocked_bytes -= b.body.len;
             wipe.free(d.gpa, b.body);
             _ = d.blocked.orderedRemove(i);
             break;
         };
+        // With a zero capacity the encoder holds no references (4.4.2).
+        if (d.options.max_table_capacity != 0) try d.queue(0x40, 6, stream_id);
     }
 
     /// Append the pending decoder stream instructions to `out` (grown with the

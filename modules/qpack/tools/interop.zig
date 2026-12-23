@@ -134,7 +134,7 @@ fn decodeFile(arena: Allocator, gpa: Allocator, data: []const u8, capacity: u64,
         at += len;
         if (stream == 0) {
             try d.feedEncoderStream(block);
-            while (d.nextUnblocked()) |u| {
+            while (try d.nextUnblocked()) |u| {
                 var list = try u.result;
                 defer list.deinit(gpa);
                 try store(arena, sections, u.stream_id, list);

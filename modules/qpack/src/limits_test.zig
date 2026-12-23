@@ -180,14 +180,14 @@ test "blocked streams: the limit, a second section, order and bytes" {
     try testing.expectEqual(@as(usize, 2), d.blockedCount());
     // One insert unblocks only the lower one.
     try d.feedEncoderStream(&.{ 0x3f, 0xbd, 0x01, 0x41, 'a', 0x01, 'b' });
-    const u = d.nextUnblocked().?;
+    const u = (try d.nextUnblocked()).?;
     try testing.expectEqual(@as(u62, 8), u.stream_id);
     var l = try u.result;
     defer l.deinit(gpa);
     try expectFields(&.{.{ "a", "b" }}, l);
-    try testing.expectEqual(@as(?Decoder.Unblocked, null), d.nextUnblocked());
+    try testing.expectEqual(@as(?Decoder.Unblocked, null), try d.nextUnblocked());
     try d.feedEncoderStream(&.{ 0x41, 'c', 0x01, 'd' });
-    const v = d.nextUnblocked().?;
+    const v = (try d.nextUnblocked()).?;
     try testing.expectEqual(@as(u62, 7), v.stream_id);
     var m = try v.result;
     defer m.deinit(gpa);
@@ -529,7 +529,7 @@ fn exchangeUnderAllocationFailure(a: std.mem.Allocator) !void {
     // Cut inside an instruction, so that the decoder has to keep a part.
     try d.feedEncoderStream(instructions.items[0 .. cut - 3]);
     try d.feedEncoderStream(instructions.items[cut - 3 ..]);
-    while (d.nextUnblocked()) |u| {
+    while (try d.nextUnblocked()) |u| {
         var list = try u.result;
         list.deinit(a);
     }
@@ -880,4 +880,40 @@ test "fields that are sensitive without being told" {
     try testing.expect(qpack.isDefaultSensitive(.{ .name = "cookie", .value = "0123456789012345678" }));
     try testing.expect(!qpack.isDefaultSensitive(.{ .name = "cookie", .value = "01234567890123456789" }));
     try testing.expect(!qpack.isDefaultSensitive(.{ .name = "set-cookie", .value = "a" }));
+}
+test "a backlog or an allocation failure keeps the unblocked section" {
+    var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    const a = failing.allocator();
+    var d: Decoder = .init(a, .{ .max_table_capacity = 220, .max_blocked_streams = 4, .max_decoder_stream_bytes = 10 });
+    defer d.deinit();
+    const blocked = [_]u8{ 0x02, 0x00, 0x80 };
+    try testing.expect((try d.decodeSection(1, &blocked)) == .blocked);
+    try testing.expect((try d.decodeSection(5, &blocked)) == .blocked);
+    try d.feedEncoderStream(&.{ 0x3f, 0xbd, 0x01, 0x41, 'a', 0x01, 'b' });
+    var first = try (try d.nextUnblocked()).?.result;
+    first.deinit(a);
+    // No room for the second acknowledgment.
+    try testing.expectError(error.DecoderStreamBacklog, d.nextUnblocked());
+    try testing.expectEqual(@as(usize, 1), d.blockedCount());
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try d.writeDecoderStream(&out);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.OutOfMemory, d.nextUnblocked());
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    var second = try (try d.nextUnblocked()).?.result;
+    defer second.deinit(a);
+    try testing.expectEqualStrings("b", second.fields[0].value);
+    try testing.expectEqual(@as(usize, 0), d.blockedCount());
+}
+
+test "cancellation drops the blocked section even when it cannot be queued" {
+    var d: Decoder = .init(gpa, .{ .max_table_capacity = 220, .max_blocked_streams = 4, .max_decoder_stream_bytes = 1 });
+    defer d.deinit();
+    try testing.expect((try d.decodeSection(1, &.{ 0x02, 0x00, 0x80 })) == .blocked);
+    try d.cancelStream(9);
+    try testing.expectError(error.DecoderStreamBacklog, d.cancelStream(1));
+    try testing.expectEqual(@as(usize, 0), d.blockedCount());
 }

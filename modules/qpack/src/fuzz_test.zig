@@ -203,7 +203,8 @@ fn sectionHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
         if (src.valueRangeAtMost(u8, 0, 4) == 0) d.cancelStream(@intCast(src.index(8))) catch {};
     }
     d.feedEncoderStream(r.instructions.items[have..]) catch {};
-    while (d.nextUnblocked()) |u| {
+    // A backlog keeps the section: drain below and leave it there.
+    while (d.nextUnblocked() catch null) |u| {
         var l = u.result catch continue;
         l.deinit(gpa);
         driver.hit("section-unblocked");
@@ -367,7 +368,7 @@ const Model = struct {
         const n = @min(m.enc_wire.items.len, src.valueRangeAtMost(u8, 1, 30));
         try m.d.feedEncoderStream(m.enc_wire.items[0..n]);
         m.enc_wire.replaceRangeAssumeCapacity(0, n, &.{});
-        while (m.d.nextUnblocked()) |u| {
+        while (try m.d.nextUnblocked()) |u| {
             const i = std.mem.findScalar(u62, &m.ids, u.stream_id).?;
             try m.check(i, try u.result);
             driver.hit("model-unblocked");

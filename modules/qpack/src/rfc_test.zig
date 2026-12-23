@@ -66,9 +66,9 @@ test "B.2 to B.5: the decoder follows the whole exchange" {
     const first = try d.decodeSection(4, &b2_section);
     try testing.expectEqual(@as(u64, 2), first.blocked);
     try testing.expectEqual(@as(usize, 1), d.blockedCount());
-    try testing.expectEqual(@as(?Decoder.Unblocked, null), d.nextUnblocked());
+    try testing.expectEqual(@as(?Decoder.Unblocked, null), try d.nextUnblocked());
     try d.feedEncoderStream(&b2_insert);
-    const u = d.nextUnblocked().?;
+    const u = (try d.nextUnblocked()).?;
     try testing.expectEqual(@as(u62, 4), u.stream_id);
     var list = try u.result;
     defer list.deinit(gpa);

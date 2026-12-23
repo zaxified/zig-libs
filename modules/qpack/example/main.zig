@@ -48,7 +48,7 @@ pub fn main() !void {
     var result = try server.decodeSection(0, headers_frame.items);
     if (result == .blocked) {
         try server.feedEncoderStream(encoder_stream.items);
-        const unblocked = server.nextUnblocked() orelse return error.StillBlocked;
+        const unblocked = (try server.nextUnblocked()) orelse return error.StillBlocked;
         result = .{ .fields = try unblocked.result };
     }
     var list = result.fields;
