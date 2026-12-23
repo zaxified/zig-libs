@@ -120,6 +120,32 @@ pub fn listenUnix(path: [:0]const u8) TransportError!Fd {
     return fd;
 }
 
+const FileId = struct { dev_major: u32, dev_minor: u32, ino: u64, mode: u16 };
+
+/// What is at `path` (a symlink is itself), or `null` when nothing can be read there.
+fn fileId(path: [:0]const u8) ?FileId {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, path.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .INO = true }, &st);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return .{ .dev_major = st.dev_major, .dev_minor = st.dev_minor, .ino = st.ino, .mode = st.mode & linux.S.IFMT };
+}
+
+/// Unlink `path` when it is a socket nothing accepts on; `BindFailed` for anything else that is there.
+fn removeStaleSocket(path: [:0]const u8) TransportError!void {
+    const id = fileId(path) orelse return; // nothing there, or `bind` will say why not
+    if (id.mode != linux.S.IFSOCK) return error.BindFailed;
+    const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    if (linux.errno(s) != .SUCCESS) return error.SocketFailed;
+    const fd: Fd = @intCast(s);
+    defer closeFd(fd);
+    var addr = unixAddr(path);
+    switch (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
+        .CONNREFUSED, .NOENT => _ = linux.unlink(path.ptr),
+        // Accepted, or a full backlog (AGAIN), or not ours to tell: leave it.
+        else => return error.BindFailed,
+    }
+}
+
 /// Per-call options for `Client.requestWithOptions` / `Server.handleOneWithOptions`.
 pub const Options = struct {
     /// Total budget in milliseconds for the whole call after the connection
@@ -296,6 +322,7 @@ pub const FdReader = struct {
 
 /// A `std.Io.Writer` whose backing sink is a blocking socket fd.
 pub const FdWriter = struct {
+    // A write with a deadline needs a socket (`send` with DONTWAIT): on a pipe or a file it is `WriteFailed`.
     fd: Fd,
     interface: std.Io.Writer,
     /// Optional deadline; see `FdReader.deadline`.
@@ -383,10 +410,16 @@ pub const Server = struct {
     policy: PeerPolicy = .same_uid,
     /// The server's effective uid, taken at `listen` (what `.same_uid` compares to).
     own_uid: u32 = 0,
+    /// The socket file `listen` created; `deinit` removes no other.
+    bound: ?FileId = null,
     /// Number of connections `acceptOne` has refused (and closed) so far.
     refused: u64 = 0,
 
-    /// Bind + listen at `path`, unlinking any stale socket left by a prior run.
+    /// Bind + listen at `path`, unlinking a stale socket left by a prior run.
+    /// Anything else at `path` is `BindFailed` and stays: a file or symlink that
+    /// is not a socket, and the socket of a server that still accepts (probed by
+    /// connecting; that server sees one connection closed at once). Two servers
+    /// starting on one path at the same moment are not serialised.
     /// Peers are admitted by `PeerPolicy.same_uid`; see `listenWithPolicy`.
     pub fn listen(path: [:0]const u8) TransportError!Server {
         return listenWithPolicy(path, .same_uid);
@@ -396,15 +429,18 @@ pub const Server = struct {
     pub fn listenWithPolicy(path: [:0]const u8, policy: PeerPolicy) TransportError!Server {
         // Before the unlink: it would remove the file named by the part before a NUL.
         if (!usablePath(path)) return error.BindFailed;
-        _ = linux.unlink(path.ptr);
+        try removeStaleSocket(path);
         const fd = try listenUnix(path);
-        return .{ .listen_fd = fd, .path = path, .policy = policy, .own_uid = linux.geteuid() };
+        return .{ .listen_fd = fd, .path = path, .policy = policy, .own_uid = linux.geteuid(), .bound = fileId(path) };
     }
 
-    /// Close the listen socket and remove its path.
+    /// Close the listen socket and remove its path, unless the file there is no
+    /// longer the one this server bound.
     pub fn deinit(self: *Server) void {
         closeFd(self.listen_fd);
-        _ = linux.unlink(self.path.ptr);
+        const now = fileId(self.path);
+        if (self.bound != null and now != null and std.meta.eql(self.bound.?, now.?))
+            _ = linux.unlink(self.path.ptr);
     }
 
     /// Accept one connection with no credential check (internal building block).
@@ -553,6 +589,8 @@ pub const Mux = struct {
     timed_out: u64 = 0,
     /// Connections closed for a bad frame, an early EOF, an I/O error or a failing `dispatch`.
     failed: u64 = 0,
+    /// Set by a failed accept; the next `step` leaves the listen socket alone.
+    accept_starved: bool = false,
 
     const Conn = struct {
         fd: Fd = -1,
@@ -562,6 +600,8 @@ pub const Mux = struct {
         out_off: usize = 0,
         writing: bool = false,
     };
+
+    const accept_retry_ms = 100;
 
     pub const StepError = error{ OutOfMemory, PollFailed };
 
@@ -607,8 +647,11 @@ pub const Mux = struct {
         poll_ms: i32,
     ) StepError!usize {
         // 1. the poll set: slot 0 is the listen socket, switched off while every slot is taken.
-        self.pfds[0] = .{ .fd = if (self.open < self.conns.len) self.server.listen_fd else -1, .events = linux.POLL.IN, .revents = 0 };
-        var wait_ms = poll_ms;
+        const starved = self.accept_starved;
+        self.accept_starved = false;
+        self.pfds[0] = .{ .fd = if (self.open < self.conns.len and !starved) self.server.listen_fd else -1, .events = linux.POLL.IN, .revents = 0 };
+        // A failed accept left the listen socket readable: wait instead of spinning, then try again.
+        var wait_ms = if (starved and (poll_ms < 0 or poll_ms > accept_retry_ms)) accept_retry_ms else poll_ms;
         for (self.conns, 0..) |*c, i| {
             self.pfds[i + 1] = .{ .fd = c.fd, .events = if (c.writing) linux.POLL.OUT else linux.POLL.IN, .revents = 0 };
             if (c.fd >= 0 and c.deadline.end_ns != null) {
@@ -654,7 +697,10 @@ pub const Mux = struct {
             .SUCCESS => {},
             .INTR, .AGAIN, .CONNABORTED => return,
             // EMFILE/ENFILE/ENOBUFS/ENOMEM: no descriptor to give; the client waits in the backlog.
-            else => return,
+            else => {
+                self.accept_starved = true;
+                return;
+            },
         }
         const fd: Fd = @intCast(rc);
         if (!self.server.admit(fd)) return;
@@ -676,6 +722,11 @@ pub const Mux = struct {
         comptime dispatch: fn (@TypeOf(ctx), []const u8, std.mem.Allocator) anyerror![]const u8,
         arena: *std.heap.ArenaAllocator,
     ) StepError!bool {
+        // The only error is OutOfMemory, after bytes have left the socket: the request is lost, so is the connection.
+        errdefer {
+            self.failed +|= 1;
+            self.drop(c);
+        }
         var buf: [io_buf_size]u8 = undefined;
         while (true) {
             const rc = linux.read(c.fd, &buf, buf.len);
@@ -2062,4 +2113,67 @@ test "sweep: a Bus.set that fails leaves the full bus as it was" {
             try testing.expectEqual(version, bus.version);
         }
     }
+}
+
+test "listen leaves a file and a live server alone, takes over a stale socket; deinit removes only its own" {
+    var pbuf: [64]u8 = undefined;
+    const path = testSocketPath(&pbuf);
+    defer _ = linux.unlink(path.ptr);
+
+    const f = linux.open(path.ptr, .{ .CREAT = true, .ACCMODE = .WRONLY }, 0o600);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(f));
+    closeFd(@intCast(f));
+    try testing.expectError(error.BindFailed, Server.listen(path));
+    try testing.expect(fileId(path) != null);
+    _ = linux.unlink(path.ptr);
+
+    // A socket file nothing accepts on is replaced.
+    closeFd(try listenUnix(path));
+    var first = try Server.listen(path);
+    try testing.expectError(error.BindFailed, Server.listen(path));
+
+    // Another server took the path over: `first` must not remove its socket.
+    _ = linux.unlink(path.ptr);
+    var second = try Server.listen(path);
+    first.deinit();
+    try testing.expect(fileId(path) != null);
+    second.deinit();
+    try testing.expect(fileId(path) == null);
+}
+
+test "Mux step: out of memory drops the connection it was reading; a failed accept does not spin" {
+    var pbuf: [64]u8 = undefined;
+    const path = testSocketPath(&pbuf);
+    var srv = try Server.listen(path);
+    defer srv.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var mux = try Mux.init(failing.allocator(), &srv, .{ .timeout_ms = null });
+    defer mux.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const c = try connectUnix(path);
+    defer closeFd(c);
+    try writeAllFd(c, &.{ 4, 0, 0, 0, 'p', 'i', 'n', 'g' });
+    _ = try mux.step({}, hugeReplyDispatch, &arena, 1000); // accept
+    try testing.expectEqual(@as(usize, 1), mux.open);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, mux.step({}, hugeReplyDispatch, &arena, 1000));
+    try testing.expectEqual(@as(usize, 0), mux.open);
+    try testing.expectEqual(@as(u64, 1), mux.failed);
+
+    // A readable descriptor `accept4` refuses stands in for a process out of descriptors.
+    var pipe: [2]Fd = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })));
+    defer closeFd(pipe[0]);
+    defer closeFd(pipe[1]);
+    try testing.expectEqual(@as(usize, 1), linux.write(pipe[1], "x", 1));
+    const listen_fd = srv.listen_fd;
+    srv.listen_fd = pipe[0];
+    defer srv.listen_fd = listen_fd;
+    _ = try mux.step({}, hugeReplyDispatch, &arena, 1000);
+    try testing.expect(mux.accept_starved);
+    _ = try mux.step({}, hugeReplyDispatch, &arena, -1); // would block for ever without the cap
+    try testing.expectEqual(@as(Fd, -1), mux.pfds[0].fd);
+    try testing.expect(!mux.accept_starved);
 }
