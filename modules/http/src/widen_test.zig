@@ -146,6 +146,21 @@ test "bind: a TLS config that takes 0-RTT is InvalidOptions" {
     server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
 }
 
+test "TLS listener: a connection's config takes no 0-RTT, whatever it is given" {
+    if (!Server.tls_enabled) return error.SkipZigTest;
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(testing.allocator);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(3);
+    const early: tlsserver.server.EarlyData = .{ .replay = .{ .admit = noTicket } };
+    // What a config set or swapped in after `bind` looks like to `accept`.
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .early_data = &early };
+    const session = try @import("tls_listener.zig").Session.create(testing.allocator, testing.io, .{ .config = &cfg });
+    defer session.destroy();
+    try testing.expectEqual(null, session.cfg.early_data);
+}
+
 fn roundTrips(h2: bool) !void {
     if (!Server.tls_enabled) return error.SkipZigTest;
     const gpa = testing.allocator;
