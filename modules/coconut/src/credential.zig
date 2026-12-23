@@ -1213,6 +1213,10 @@ test "aggregateCredential refuses partials whose bases differ only in x or only 
     const a = try signPartial(&f.kk.sk_shares[0], f.p, &f.attrs);
     const b = try signPartial(&f.kk.sk_shares[1], f.p, &f.attrs);
     _ = try aggregateCredential(allocator, &.{ a, b }, 2);
+    try std.testing.expectError(error.DuplicateIndex, aggregateCredential(allocator, &.{ a, a }, 2));
+    var zero = b;
+    zero.index = 0;
+    try std.testing.expectError(error.InvalidIndex, aggregateCredential(allocator, &.{ a, zero }, 2));
     var bx = b;
     bx.h.x = bx.h.x.add(bls.Fp.one);
     try std.testing.expectError(error.InconsistentBase, aggregateCredential(allocator, &.{ a, bx }, 2));
@@ -1818,6 +1822,10 @@ test "sweep: a wrong attribute count or an unusable base is an error in every si
     // `[e] T` for a small-order `T` would give `e` modulo that order.
     try std.testing.expectError(error.InvalidEncoding, psSignWithBaseForTest(&kk.master_sk, cofactorTorsionPoint(), attrs[0..2]));
     try std.testing.expectError(error.InvalidEncoding, psSignWithBaseForTest(&kk.master_sk, g1.Affine.identity, attrs[0..2]));
+    // Parameters for more attributes than the key has.
+    const three = try params_mod.Parameters.generate(allocator, 3);
+    defer three.deinit(allocator);
+    try std.testing.expectError(error.MismatchedAttributes, psSignWithSecret(&kk.master_sk, three, attrs[0..3]));
     // Parameters whose `hs` is not `q` long.
     var odd = p;
     odd.hs = p.hs[0..1];

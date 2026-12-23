@@ -445,6 +445,12 @@ test "aggregateVerificationKeys: Lagrange-in-exponent recovers the master vk" {
     const agg2 = try aggregateVerificationKeys(allocator, &subset2);
     defer agg2.deinit(allocator);
     try std.testing.expect(g2Eql(agg2.alpha, keys.master_vk.alpha));
+
+    const twice = [_]VerificationKeyShare{ keys.vk_shares[1], keys.vk_shares[2], keys.vk_shares[1] };
+    try std.testing.expectError(error.DuplicateIndex, aggregateVerificationKeys(allocator, &twice));
+    var zero = subset;
+    zero[2].index = 0;
+    try std.testing.expectError(error.InvalidIndex, aggregateVerificationKeys(allocator, &zero));
 }
 
 test "SecretKey/SecretKeyShare.deinit zeroes the secret Fr material" {
