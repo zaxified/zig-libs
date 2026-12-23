@@ -157,6 +157,8 @@ pub fn Vector(comptime L: usize, comptime k: usize) type {
         pub fn fromPrg(p: anytype, seed: [16]u8) Elem {
             return prgWide(Elem, byte_len, p, seed);
         }
+        /// Component `i`. `i < components` is the caller's: a larger one shifts
+        /// past the element (a panic in a safe build, undefined in ReleaseFast).
         pub fn get(a: Elem, i: usize) Comp {
             return @truncate(a >> @intCast(8 * L * i));
         }

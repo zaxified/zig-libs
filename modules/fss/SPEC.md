@@ -594,9 +594,6 @@ and the key codecs. Interleaved ABAB, 6 rounds, pinned core, `Dpf` over fixed-ke
 round: `evalFull` L=8 35.8 -> 24.5 ns/pt, L=16 45.9 -> 24.9 ns/pt, L=32 60.2 -> 28.8 ns/pt (round spread <= 1.5 ns);
 single-point `eval` L=8 455 -> 369 ns, L=16/L=32 unchanged within spread (357-366 vs 369; 376-380 vs 353-356).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `group.Vector.get` / `Tuple` component helpers take an index without a check (a component index `>= k` is an out-of-range shift).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Mpf`'s own distinctness check compares seeds with `std.mem.eql`, which stops at the first difference; `dpf.requireDistinctSeeds` does not.
-
 ## Anchoring
 
 **Anchor grade:** class B · oracle REDERIVED
