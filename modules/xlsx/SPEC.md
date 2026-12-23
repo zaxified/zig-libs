@@ -6,11 +6,11 @@
 
 **Scope:** core — XlsxWriter for the writer's behaviour, calamine for the reader's, rust_xlsxwriter and excelize for the field (surveyed 2026-12-23)
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (402/410, 8 eq) · src e7e11cdd539d622f
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (473/482, 9 eq) · src 0b009c8929347ed8
 
-**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, `xlsx-row` 100,000, `xlsx-round` 40,000 with 80,000 sheets written and read back equal, `xlsx-parts` 200,000 with 80,000 of made-up XML read to the end, `xlsx-zip` 200,000 with 50,000 changed files read to the end; what each does: Verification) · ct n/a — no secrets · panic 2026-12-23 (every pub entry point and every cast, index and `unreachable` a file reaches, read by the author and by an independent reviewer; found and fixed: an error's row past what `cellName` takes; see *No-panic sweep*)
+**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, `xlsx-row` 100,000, `xlsx-round` 40,000 with 80,000 sheets written and read back equal, `xlsx-parts` 200,000 with 54,000 of made-up XML read to the end, `xlsx-zip` 200,000 with 50,000 changed files read to the end; what each does: Verification) · ct n/a — no secrets · panic 2026-12-23 (every pub entry point and every cast, index and `unreachable` a file reaches, read by the author and by an independent reviewer; found and fixed: an error's row past what `cellName` takes; see *No-panic sweep*)
 
-**Performance:** ref 0.93–1.07× calamine 0.40.0 (its cell-by-cell reader; `zig build bench-xlsx`: 50 000 × 20 numbers 0.93–0.98×, 20 000 × 20 mixed cells 0.99–1.03×, 50 000 × 10 shared strings 1.04–1.07×; three runs of three rounds on pinned cores, our side's largest spread 8.9 %; against `worksheet_range` 0.85–1.00×; ReleaseFast) · fastest ? · writer not compared (measured 2026-12-23)
+**Performance:** ref 0.97–1.07× calamine 0.40.0 (its cell-by-cell reader; `zig build bench-xlsx`: 50 000 × 20 numbers 0.97–1.00×, 20 000 × 20 mixed cells 1.02–1.04×, 50 000 × 10 shared strings 1.05–1.07×; three runs of three rounds on pinned cores, our side's largest spread 2.4 %; against `worksheet_range` 0.93–1.02×; ReleaseFast) · fastest ? · writer not compared (measured 2026-12-23)
 
 **Downstream consumer:** no
 
@@ -65,7 +65,7 @@ As in the README. Memory of the writer: the styles, the names of the sheets, one
 what `zipstream` keeps for one deflate stream.
 
 Measured 2026-12-23 (`zig build bench-xlsx`, x86-64): 100 000 rows of 20 columns written in 1.3 s with 304 KiB of
-allocations at peak, a file of 7.8 MiB; read back in 1.0 s with 251 KiB at peak.
+allocations at peak, a file of 7.8 MiB; read back in 1.1 s with 249 KiB at peak.
 
 ## Reader
 
@@ -183,6 +183,11 @@ written for those kill all but eight, which no test can tell from the original: 
 `cellName` and `columnName`; three only cost time (how the row's buffer grows, the short way through `parseNumber`, the
 remembered cell format); two are guards in front of `parseFloat`, which refuses the same text; and one is in `Part.root`,
 where `xml` has already refused a document without a root.
+
+After the review, the same day: 72 mutants of the functions it changed (the sorted tables, the relationships, a sheet
+that is missing, the place of a cell and of an error, the opening of a part, the times of ISO 8601, the day of a
+number). 67 are killed by the tests that came with the changes, four by tests written for those that were left, and one
+only costs time: a sheet already found is looked at again.
 
 ## No-panic sweep 2026-12-23
 
