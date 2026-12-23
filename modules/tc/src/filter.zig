@@ -1164,7 +1164,7 @@ pub const BpfWire = struct {
 
     /// `TCA_BPF_NAME`, or an empty slice.
     pub fn name(w: *const BpfWire) []const u8 {
-        return w.name_buf[0..w.name_len];
+        return w.name_buf[0..@min(w.name_len, w.name_buf.len)];
     }
 };
 
@@ -1741,7 +1741,7 @@ pub const Filter = struct {
     chain: ?u32 = null,
 
     pub fn kind(f: *const Filter) []const u8 {
-        return f.kind_buf[0..f.kind_len];
+        return f.kind_buf[0..@min(f.kind_len, f.kind_buf.len)];
     }
 
     /// The actions attached to this filter, in list order.

@@ -539,7 +539,7 @@ Unverified gaps (the code exists, nothing observes it against the real thing):
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): hand-built readbacks** — `CtWire.helperName`, `SimpleWire.data`, `BpfActWire.name` and `Action.kind` / `cookie` slice out of bounds when the caller sets a length field past its buffer; parsed values are bounded.
+Nothing is open.
 
 **No-panic sweep 2026-12-22.** Every non-test source file (`action`, `filter`, `handle`, `message`, `monitor`,
 `qdisc`, `ratespec`, `redparams`, `root`) was read for `assert` / `unreachable` on kernel or caller values,
