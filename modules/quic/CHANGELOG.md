@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — ADDITIVE: the buffers of the streams: `recv_buffer` (out-of-order reassembly with
+  at most 256 gaps, also for CRYPTO data), `send_buffer` (copied and borrowed pieces, loss and
+  acknowledgement in any order), `flow` (window updates) and the chunk `pool`.
 - **2026-12-23** — `frame.Iterator.frameType` reads the type of the last frame when asked, instead
   of the iterator keeping it in a field.
 - **2026-12-23** — New module: the wire codecs of QUIC (RFC 9000, version 2 of RFC 9369): varints,
