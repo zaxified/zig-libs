@@ -242,6 +242,9 @@ pub const Options = struct {
     /// remote party chooses should be given a random per-process seed here, or
     /// that party can precompute keys that share a map slot (up to `max_entries`
     /// of them, so lookups degrade to a linear probe). `Sharded` does this itself.
+    /// ⚠ Neither helps against every input: some keys collide under **every**
+    /// Wyhash seed, so with keys a peer chooses the probe can still grow to the
+    /// entry count, on each operation.
     hash_seed: u64 = 0x2545F4914F6CDD1D,
 };
 

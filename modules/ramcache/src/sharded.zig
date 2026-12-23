@@ -106,8 +106,10 @@
 //!
 //! ## Adversarial key distribution — a liveness problem, not a hashing one
 //!
-//! `Cache`'s threat model says attacker-chosen keys are out of scope: unkeyed
-//! Wyhash degrades to collisions, which costs lookup time and nothing else.
+//! `Cache`'s threat model says attacker-chosen keys are out of scope. Its hash
+//! is Wyhash, and a seed does not keep a peer out: some keys collide under
+//! every seed, so every lookup, insert and eviction among them walks all of
+//! them (up to `max_entries`), and a loader behind the cache waits on that.
 //! That reasoning does **not** carry over to this type, and it must not be
 //! read as if it did. Here the same input picks a *lock*. Keys ground to land
 //! on one shard cost:

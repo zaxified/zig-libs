@@ -204,7 +204,7 @@ the design commitments an auditor needs:
   pre-write bytes to be served forever (an update-only workload otherwise never reaches eviction at
   all, and `max_bytes` stops being a bound; see the threat-model section).
 - **Adversarial key distribution is a liveness problem here, not a hashing one.** `Cache`'s threat
-  model — unkeyed Wyhash, collisions cost lookup time and nothing else — does **not** carry over,
+  model — Wyhash, colliding keys not defended against (see below) — does **not** carry over,
   because on this type the key picks a *lock*. Keys ground onto one shard cost `(N−1)/N` of the
   usable capacity and queue every writer on one lock. Two answers, of which the second is the
   load-bearing one: (1) the shard seed is derived per instance (`deriveSeed`: base constant mixed
@@ -240,8 +240,9 @@ thread/loop owns the instance; a caller sharing it either supplies its own lock 
 `RamcacheStore` and `readthrough` are the reference for that pattern — or uses `Sharded`). The
 `meta.concurrency` tag names the primary type; `Sharded` is internally synchronized. Key hashing is a seeded Wyhash whose default seed (`Options.hash_seed`) is a public constant, so a
 standalone `Cache` is not hardened against adversarial hash-collision flooding: it is intended for
-trusted internal keys (query strings, URLs). A caller with attacker-chosen keys passes a random
-per-process `hash_seed` (`Sharded` derives its own). Keys are not part of `max_bytes`;
+trusted internal keys (query strings, URLs). A random per-process `hash_seed` stops keys ground
+against the public constant, not all: some keys collide under **every** Wyhash seed, and then each
+operation among them walks all of them (up to `max_entries`). `Sharded` hashes the same way. Keys are not part of `max_bytes`;
 `Options.max_key_len` (4096) bounds the footprint at `max_entries * max_key_len + max_bytes` plus
 the per-entry node overhead, and `Options.max_pinned_bytes` (default `max_bytes`) bounds the value
 bytes held by borrows (past it `pin` and `reserve` return null). The frequency sketch is allocated
