@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const value = @import("value.zig");
+const keyedhash = @import("keyedhash");
 const ut = @import("unitext");
 const jsontext = @import("jsontext");
 const pytext = @import("pytext.zig");
@@ -1450,22 +1451,23 @@ fn fMax(ctx: *Ctx, input: Value, args: Args) Error!Value {
     return extremum(ctx, input, args, true);
 }
 
-// Lists, tuples and maps share one hash bucket (equality is structural), so many
-// of them make this quadratic; numbers and strings are linear.
 fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
     const items = try seq(ctx, input);
     const case_sensitive = boolArg(args, 0, "case_sensitive", false);
     const attribute = args.get(1, "attribute");
     var out: std.ArrayList(Value) = .empty;
-    // Hash set, so a long list is linear: the hash only has to agree with `valueEql` (numbers
-    // through f64 with -0.0 normalised, strings by bytes, every other kind in one bucket).
+    // Hash set, so a long list is linear: the hash only has to agree with `valueEql`. It is
+    // structural and keyed, because the items are context data: with `std`'s fixed hash they
+    // can be chosen to collide, and every list and map used to hash alike.
+    var memo: UniqueCtx.Memo = .empty;
+    const hasher: UniqueCtx = .{ .key = .fromAddress(@intFromPtr(items.ptr)), .arena = ctx.arena, .memo = &memo };
     var seen: std.HashMapUnmanaged(Value, void, UniqueCtx, 80) = .empty;
     for (items) |it| {
         var key = if (attribute != null and attribute.? != .none) try attrOf(ctx, it, attribute.?) else it;
         if (!case_sensitive and key == .string) {
             key = Value.str(try lowerStr(ctx, key.string.bytes));
         }
-        const gop = try seen.getOrPut(ctx.arena, key);
+        const gop = try seen.getOrPutContext(ctx.arena, key, hasher);
         if (gop.found_existing) continue;
         try out.append(ctx.arena, it);
     }
@@ -1473,18 +1475,73 @@ fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
 }
 
 const UniqueCtx = struct {
-    pub fn hash(_: UniqueCtx, v: Value) u64 {
+    key: keyedhash.Key,
+    arena: std.mem.Allocator,
+    /// Hash of each list, tuple or map slice seen, so that one shared many times
+    /// (a template can build `[x, x]` over and over) is walked once.
+    memo: *Memo,
+
+    const Memo = std.AutoHashMapUnmanaged([2]usize, u64);
+
+    pub fn hash(self: UniqueCtx, v: Value) u64 {
         if (value.isNumeric(v)) {
+            // Through f64, as `valueEql` compares an int with a float.
             var x = value.asFloat(v).?;
             if (x == 0) x = 0; // -0.0 == 0.0 and must hash alike
-            return std.hash.Wyhash.hash(0, std.mem.asBytes(&x));
+            return self.tagged('n', std.mem.asBytes(&x));
         }
         return switch (v) {
-            .string => |s| std.hash.Wyhash.hash(1, s.bytes),
-            else => 2,
+            .string => |s| self.tagged('s', s.bytes),
+            .list => |l| self.sequence('l', l),
+            .tuple => |l| self.sequence('t', l),
+            .map => |m| self.mapping(m.pairs),
+            .namespace => |p| self.tagged('p', std.mem.asBytes(&@intFromPtr(p))),
+            .loop => |p| self.tagged('o', std.mem.asBytes(&@intFromPtr(p))),
+            .gadget => |p| self.tagged('g', std.mem.asBytes(&@intFromPtr(p))),
+            .macro => |m| self.tagged('m', std.mem.asBytes(&@intFromPtr(m.impl))),
+            .function => |f| self.tagged('f', std.mem.asBytes(&@intFromPtr(f.impl))),
+            .none => self.tagged('z', ""),
+            else => self.tagged('u', ""),
         };
     }
+
+    fn tagged(self: UniqueCtx, tag: u8, bytes: []const u8) u64 {
+        var h = self.key.hasher();
+        h.update(&.{tag});
+        h.update(bytes);
+        return h.finalInt();
+    }
+
+    fn sequence(self: UniqueCtx, tag: u8, items: []const Value) u64 {
+        const id: [2]usize = .{ @intFromPtr(items.ptr), items.len *% 2 };
+        if (self.memo.get(id)) |h| if (items.len != 0) return h +% tag;
+        var h = self.key.hasher();
+        for (items) |x| {
+            const c = self.hash(x);
+            h.update(std.mem.asBytes(&c));
+        }
+        const r = h.finalInt();
+        // Out of memory only loses the shortcut.
+        if (items.len != 0) self.memo.put(self.arena, id, r) catch {};
+        return r +% tag;
+    }
+
+    /// `valueEql` ignores the order of a map's pairs: the pair hashes are summed.
+    fn mapping(self: UniqueCtx, pairs: []const value.Pair) u64 {
+        const id: [2]usize = .{ @intFromPtr(pairs.ptr), pairs.len *% 2 +% 1 };
+        if (self.memo.get(id)) |h| if (pairs.len != 0) return h;
+        var sum: u64 = 0;
+        for (pairs) |p| {
+            const both: [2]u64 = .{ self.hash(p.key), self.hash(p.value) };
+            sum +%= self.tagged('e', std.mem.asBytes(&both));
+        }
+        const r = self.tagged('d', std.mem.asBytes(&sum));
+        if (pairs.len != 0) self.memo.put(self.arena, id, r) catch {};
+        return r;
+    }
+
     pub fn eql(_: UniqueCtx, a: Value, b: Value) bool {
+        keyedhash.countCompare();
         return value.valueEql(a, b);
     }
 };
@@ -2256,4 +2313,57 @@ fn stringMethod(ctx: *Ctx, s: value.Str, name: []const u8, args: Args) Error!Val
         return input;
     }
     return error.Unsupported;
+}
+
+test "hash flooding: unique keeps lists, maps and colliding strings apart cheaply" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 2000;
+    const items = try a.alloc(Value, 4 * n);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        // One probe chain under the Wyhash seed strings used to be hashed with.
+        if (std.hash.Wyhash.hash(1, &name) & 0xfff != 0) continue;
+        items[have] = Value.str(try a.dupe(u8, &name));
+        have += 1;
+    }
+    for (0..n) |k| {
+        const one = try a.alloc(Value, 1);
+        one[0] = .{ .integer = @intCast(k) };
+        items[n + k] = .{ .list = one };
+        items[2 * n + k] = .{ .tuple = one };
+        const pairs = try a.alloc(value.Pair, 1);
+        pairs[0] = .{ .key = Value.str("k"), .value = one[0] };
+        items[3 * n + k] = .{ .map = .{ .pairs = pairs } };
+    }
+    var memo: UniqueCtx.Memo = .empty;
+    const hasher: UniqueCtx = .{ .key = .{ .bytes = @splat(3) }, .arena = a, .memo = &memo };
+    var seen: std.HashMapUnmanaged(Value, void, UniqueCtx, 80) = .empty;
+    keyedhash.test_compares = 0;
+    for (items) |it| _ = try seen.getOrPutContext(a, it, hasher);
+    try std.testing.expectEqual(@as(u32, 4 * n), seen.count());
+    try std.testing.expect(keyedhash.test_compares < n);
+
+    // Equal values hash alike: 1, 1.0 and true; a map in either pair order.
+    try std.testing.expectEqual(hasher.hash(.{ .integer = 1 }), hasher.hash(.{ .float = 1.0 }));
+    try std.testing.expectEqual(hasher.hash(.{ .integer = 1 }), hasher.hash(.{ .boolean = true }));
+    const p: [2]value.Pair = .{ .{ .key = Value.str("a"), .value = .none }, .{ .key = Value.str("b"), .value = .{ .integer = 2 } } };
+    const q: [2]value.Pair = .{ p[1], p[0] };
+    try std.testing.expectEqual(hasher.hash(.{ .map = .{ .pairs = &p } }), hasher.hash(.{ .map = .{ .pairs = &q } }));
+    // A value shared over and over is walked once.
+    var v: Value = .{ .integer = 7 };
+    for (0..64) |_| {
+        const two = try a.alloc(Value, 2);
+        @memcpy(two, &[_]Value{ v, v });
+        v = .{ .list = two };
+    }
+    _ = hasher.hash(v);
 }

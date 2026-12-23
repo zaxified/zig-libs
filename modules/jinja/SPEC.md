@@ -410,6 +410,12 @@ the oracle (`host_*`, `shadow_*` corpus cases, Jinja2 3.1.6 with the same functi
 - **Differences:** D15 (no signature wrapping), D26 (bare built-ins are not first-class), D27 (printed form, Python function
   attributes), exceptions mapped to a fixed error set.
 
+**Colliding context data.** `unique` hashes values structurally under a key
+drawn per call (`keyedhash`), lists and maps included (a map's pair order does
+not count, as in `valueEql`; a shared slice is walked once). Integers beyond
+2^53 still share the hash of their `f64`, at most 1024 per value, because
+`valueEql` compares an int with a float through `f64`.
+
 ## Verification
 
 The anchor is **Python Jinja2 3.1.6**, the reference implementation, and the
