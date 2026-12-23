@@ -1297,4 +1297,10 @@ test "an object over max_object_members is MalformedResponse before the parse" {
     try std.testing.expectError(error.MalformedResponse, parseTokenCount(a, over));
     try std.testing.expectError(error.MalformedResponse, parseMessage(a, over));
     try std.testing.expectError(error.MalformedResponse, parseStreamEvent(a, over));
+    // An event that parses but for its width.
+    var event: std.ArrayList(u8) = .empty;
+    try event.appendSlice(a, "{\"type\":\"ping\"");
+    for (1..max_object_members) |i| try event.print(a, ",\"k{d}\":0", .{i});
+    _ = try parseStreamEvent(a, try a.print("{s}}}", .{event.items}));
+    try std.testing.expectError(error.MalformedResponse, parseStreamEvent(a, try a.print("{s},\"over\":0}}", .{event.items})));
 }
