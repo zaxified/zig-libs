@@ -139,7 +139,6 @@ caching** entirely (every miss re-hits the loader).
   `get` reloads. This is uniform for single-key and all-key invalidation and is
   tested under real threads.
 
-
 ## 5. Ownership / return contract
 
 `get` returns an **owned** value (freed via `Cache.free`), not a borrowed slice
@@ -265,4 +264,4 @@ load, allocation failure between registering and publishing a load, and expiry a
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `error.Canceled` is swallowed by a follower's wait** — `awaitCall` keeps waiting for the leader.
+Nothing open.

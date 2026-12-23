@@ -642,3 +642,60 @@ test "mutation 2026-11-25: a value stored with refresh_after_ns still expires at
     try testing.expectEqual(@as(u64, 2), c.getStats().misses);
     try testing.expectEqual(@as(u64, 2), calls.load(.monotonic));
 }
+
+test "a canceled follower leaves with error.Canceled; the leader's load goes on" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dummy = std.atomic.Value(u32).init(0);
+
+    var gl = GatedLoader{ .io = io, .value = "v" };
+    var c = rt.Cache.init(testing.allocator, .{
+        .io = io,
+        .loader = gl.loader(),
+        .max_bytes = 1 << 20,
+        .max_entries = 4,
+    });
+    defer c.deinit();
+
+    var leader: GetWorker = .{ .cache = &c, .key = "k", .want = "v" };
+    const thread = try std.Thread.spawn(.{}, GetWorker.run, .{&leader});
+    const Loading = struct {
+        gl: *GatedLoader,
+        fn check(self: @This()) bool {
+            return self.gl.calls.load(.monotonic) >= 1;
+        }
+    };
+    waitUntil(io, &dummy, Loading{ .gl = &gl });
+
+    // Opens the gate after a while even if the cancellation is lost, so that
+    // the failure is an assertion and not a hang.
+    const Opener = struct {
+        fn run(g: *GatedLoader) void {
+            g.io.sleep(.fromSeconds(5), .awake) catch return;
+            g.open();
+        }
+    };
+    var opener = try io.concurrent(Opener.run, .{&gl});
+    defer opener.cancel(io);
+
+    const Follower = struct {
+        fn run(cache: *rt.Cache) anyerror!rt.Loaded {
+            return cache.get("k");
+        }
+    };
+    var follower = try io.concurrent(Follower.run, .{&c});
+    const Joined = struct {
+        c: *rt.Cache,
+        fn check(self: @This()) bool {
+            return self.c.getStats().coalesced >= 1;
+        }
+    };
+    waitUntil(io, &dummy, Joined{ .c = &c });
+    try testing.expectError(error.Canceled, follower.cancel(io));
+    try testing.expectEqual(@as(u32, 0), gl.gate.load(.acquire));
+
+    gl.open();
+    thread.join();
+    try testing.expect(leader.ok);
+}
