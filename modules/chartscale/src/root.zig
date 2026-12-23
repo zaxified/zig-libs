@@ -504,4 +504,5 @@ fn above(values: []const ?Decimal, whole: i256, total: i256, cut: i256) i256 {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
 }

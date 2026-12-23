@@ -208,6 +208,10 @@ pub fn find(name: []const u8) ?Named {
 
 const testing = std.testing;
 
+test {
+    _ = @import("fuzz_test.zig");
+}
+
 test "every built-in sheet is valid, fits A4 and has its own name" {
     for (sheets, 0..) |s, i| {
         try s.sheet.valid();
