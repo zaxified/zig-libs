@@ -185,7 +185,9 @@ pub const InspectError = error{
 
 /// Extract `CertificateFacts` from DER. Uses `std.crypto.Certificate` for the
 /// base fields and the sibling `x509` module for the extensions std does not
-/// expose (keyUsage, extKeyUsage, basicConstraints).
+/// expose (keyUsage, extKeyUsage, basicConstraints). An extension that
+/// appears twice is `MalformedExtensions` (RFC 5280 §4.2): taking the last
+/// one would let it override the first.
 pub fn inspectCertificate(der_bytes: []const u8, want: x509.extensions.Purpose) InspectError!CertificateFacts {
     // Guard `std.crypto.Certificate.parse` against its unchecked DER reader via
     // the shared `x509.safe` helper: validate well-formedness and parse a
@@ -229,6 +231,11 @@ pub fn inspectCertificate(der_bytes: []const u8, want: x509.extensions.Purpose) 
     if (slice) |s| {
         var it = x509.extensions.iterate(s, cert);
         while (it.next() catch return error.MalformedExtensions) |entry| {
+            // Quadratic in the extension count, which the certificate size bounds.
+            var later = it;
+            while (later.next() catch return error.MalformedExtensions) |other| {
+                if (std.mem.eql(u8, entry.oid, other.oid)) return error.MalformedExtensions;
+            }
             switch (entry.id orelse continue) {
                 .key_usage => {
                     facts.key_usage = x509.extensions.parseKeyUsage(entry.value) catch
@@ -831,6 +838,18 @@ test "wrong key usage: a real certificate patched to drop digitalSignature fails
 
     const r = try p.checkCertificate(der, inside_s);
     try testing.expect(r.has(.certificate_key_usage_not_digital_signature));
+}
+
+test "a certificate that carries an extension twice is refused" {
+    const gpa = testing.allocator;
+    const der = try makeCert(gpa, .rsa2048, nb, na, false);
+    defer gpa.free(der);
+    _ = try inspectCertificate(der, .client_auth);
+    // Rename basicConstraints (2.5.29.19) to keyUsage (2.5.29.15): two keyUsage
+    // entries, the signature left as it was (this policy does not verify it).
+    const at = std.mem.find(u8, der, &.{ 0x06, 0x03, 0x55, 0x1d, 0x13 }).?;
+    der[at + 4] = 0x0f;
+    try testing.expectError(error.MalformedExtensions, inspectCertificate(der, .client_auth));
 }
 
 test "a malformed certificate is a typed error, not a crash" {

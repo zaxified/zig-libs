@@ -554,12 +554,6 @@ reference, and the next in-range frame more than `smp_rate` below it overflowed 
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `inspectCertificate` does not refuse a duplicate extension** — the
-  last `basicConstraints` / `keyUsage` / `extKeyUsage` wins (`x509`'s hygiene check is not called).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `goose.Frame.macDomain` slices by `apdu.len`** — right for every
-  `Frame` `parse` returns, out of bounds for one built by hand with a longer `apdu`.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a `HeaderProfile` with `flag_bit` below 8 and the length in the low
-  octet of `Reserved 1`** overlays the two; `build` writes a frame `parse` refuses.
 
 ## Roadmap
 
