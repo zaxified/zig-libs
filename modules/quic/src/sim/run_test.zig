@@ -108,6 +108,13 @@ test "sim: the toy passes every workload over clean, lossy and everything" {
     try testing.expectEqual(@as(usize, 0), skipped);
 }
 
+test "sim: a pause is taken also when one read would bring everything" {
+    // In this run a lost first packet holds the whole upload back, and it arrives in one piece.
+    var res = try Rig.expectClean(testing.allocator, .{ .seed = 195, .profile = profiles.byName("lossy").?, .workload = .{ .up = 30_000, .down = 100, .pause = .{ .side = .server, .after = 2000, .for_us = 2_000_000 } } });
+    defer res.deinit(testing.allocator);
+    try testing.expect(res.time_us >= 2_000_000);
+}
+
 /// A toy that cannot do what most workloads want.
 const Narrow = struct {
     pub const caps: api.Caps = .{};
