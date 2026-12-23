@@ -1601,13 +1601,18 @@ const Parser = struct {
 
     pub fn parseName(self: *Parser) ParseError!Name {
         const raw = try self.parseNameRaw();
-        // Split on a single colon (QName). Zero or one colon allowed; both
-        // parts must be non-empty when a colon is present.
+        // Split on a single colon (QName, Namespaces in XML 1.0 [7]). Zero or
+        // one colon allowed; both parts must be an NCName when it is present.
         if (std.mem.findScalar(u8, raw, ':')) |ci| {
             const prefix = raw[0..ci];
             const local = raw[ci + 1 ..];
             if (prefix.len == 0 or local.len == 0) return error.InvalidName;
             if (std.mem.findScalar(u8, local, ':') != null) return error.InvalidName;
+            // [4] NCName: the local part starts like a Name of its own, so
+            // `a:1b` is no QName. `parseNameRaw` has decoded these bytes.
+            const len = std.unicode.utf8ByteSequenceLength(local[0]) catch return error.InvalidName;
+            const first = std.unicode.utf8Decode(local[0..len]) catch return error.InvalidName;
+            if (!isNameStartChar(first)) return error.InvalidName;
             return .{ .prefix = prefix, .local = local };
         }
         return .{ .prefix = "", .local = raw };

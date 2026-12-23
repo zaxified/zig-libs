@@ -44,8 +44,8 @@ test "wf corpus: canary (counts)" {
         if (c.lxml == null) rejected += 1 else accepted += 1;
     }
     try testing.expectEqual(@as(usize, 0), deviations);
-    try testing.expectEqual(@as(usize, 245), rejected);
-    try testing.expectEqual(@as(usize, 247), accepted);
+    try testing.expectEqual(@as(usize, 250), rejected);
+    try testing.expectEqual(@as(usize, 248), accepted);
     try testing.expectEqual(wf.cases.len, rejected + accepted);
 }
 

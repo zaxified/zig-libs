@@ -69,8 +69,8 @@ the oracle returned an empty string. `--c14n` already includes comments here.
 The W3C XML Conformance Test Suite is no longer vendored (its files carry no
 redistribution licence; see `../NOTICE`). Two instruments replace it:
 
-- `gen_wf_vectors.py` — recipe for `../src/wf_vectors.zig`: 491 inputs of our own
-  (245 not well-formed, 246 well-formed; DOCTYPE-free, or with a no-op internal
+- `gen_wf_vectors.py` — recipe for `../src/wf_vectors.zig`: 498 inputs of our own
+  (250 not well-formed, 248 well-formed; DOCTYPE-free, or with a no-op internal
   subset for `doctype = .ignore`, or with general entities for
   `.internal_entities`), each with libxml2's verdict and infoset DUMP from lxml
   as a black box. A deliberate deviation of this module is recorded in the
