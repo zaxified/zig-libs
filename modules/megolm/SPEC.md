@@ -403,10 +403,6 @@ IV: README *Persistence*.
 
 - *BOUNCED (other):* **libolm / vodozemac pickle import**: a client migrating from libolm or vodozemac storage would need to read their pickle formats. Not readable here; migration means re-sharing or exporting sessions. Needs a published layout description or MIT source to implement from — not the Apache-2.0 code. Effort: medium.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): the message index wraps to 0 after 2^32 messages** (`Ratchet.advanceStep`, as libolm) — no key repeats, but a receiver refuses the rewound index; rotate sessions long before.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `decrypt` fast-forwards `latest_ratchet` before the MAC check** — a validly signed message with a bad MAC moves the cache (`initial_ratchet` stays, so nothing is lost).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a decoded varint drops bits above 64** — a non-canonical 10-octet encoding is accepted.
-
 ## Anchoring
 
 **Anchor grade:** class B · oracle MIXED
