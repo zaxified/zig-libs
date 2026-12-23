@@ -272,7 +272,6 @@ pub const QuicClient = struct {
 
     // HelloRetryRequest.
     retried: bool,
-    retry_group: ?tls.NamedGroup,
 
     // Resumption.
     now_ms: i64,
@@ -400,7 +399,6 @@ pub const QuicClient = struct {
         @memcpy(c.shares[0..share_groups.len], share_groups);
         c.shares_len = share_groups.len;
         c.retried = false;
-        c.retry_group = null;
         c.now_ms = now_ms;
         c.offer = null;
         c.psk_accepted = false;
@@ -563,7 +561,6 @@ pub const QuicClient = struct {
             c.outer_msg = try shared.echOuter(out[0..hello.max_len], msg, &params, pk, &c.ech_sealer, &c.ech_outer_random, !c.retried);
             wire = c.outer_msg;
         }
-        c.out_level = .initial;
         c.out_start = 0;
         c.out_end = wire.len;
     }
@@ -581,7 +578,7 @@ pub const QuicClient = struct {
     /// when there are none (and after an error). Tell `discardOutput` what
     /// was taken; the octets are valid until the next `feed`.
     pub fn output(c: *const QuicClient) ?Output {
-        if (c.failed != null or c.out_start == c.out_end) return null;
+        if (c.out_start == c.out_end) return null; // `fail` empties it
         return .{ .level = c.out_level, .data = c.buffers.out[c.out_start..c.out_end] };
     }
 
@@ -672,7 +669,7 @@ pub const QuicClient = struct {
         switch (c.state) {
             .server_hello => {
                 try burn.run(burn.quic_hello_burn, Error!void, onServerHello, .{ c, msg });
-                if (c.early) |*e| if (e.accepted == false and r.early_data == null and c.have_early) {
+                if (c.early) |*e| if (e.accepted == false and c.have_early) {
                     c.endEarly();
                     r.early_data = false;
                 };
@@ -694,15 +691,15 @@ pub const QuicClient = struct {
     /// The handshake is over because of `e`: nothing to send, no secret left,
     /// and a ticket that led here is not offered again (as Go does).
     fn fail(c: *QuicClient, e: Error) void {
-        if (c.offer) |*o| if (c.state != .connected) {
+        if (c.offer) |*o| {
             const cache = c.opts.session_cache.?;
             const host = c.explicitHost();
             cache.acquire();
             defer cache.release();
-            if (cache.findKind(.quic, host)) |en| if (en == o.entry and en.generation == o.generation) {
+            if (cache.findKind(.quic, host)) |en| if (en.generation == o.generation) {
                 _ = cache.dropKind(.quic, host);
             };
-        };
+        }
         c.failed = e;
         c.out_start = c.out_end;
         c.wipeHandshake();
@@ -826,10 +823,9 @@ pub const QuicClient = struct {
         const kind = shared.hashKindOf(sh.suite);
         if (sh.psk and kind != c.offer.?.hash) return error.TlsIllegalParameter;
         const group = sh.group orelse return error.TlsMissingExtension;
-        // The group asked for in a HelloRetryRequest, else one with a share.
-        if (c.retry_group) |g| {
-            if (g != group) return error.TlsIllegalParameter;
-        } else if (mem.findScalar(tls.NamedGroup, c.shares[0..c.shares_len], group) == null) return error.TlsIllegalParameter;
+        // One with a share in the hello last sent: after a HelloRetryRequest for
+        // a group, only that one.
+        if (mem.findScalar(tls.NamedGroup, c.shares[0..c.shares_len], group) == null) return error.TlsIllegalParameter;
         c.group = group;
 
         switch (kind) {
@@ -914,7 +910,6 @@ pub const QuicClient = struct {
             c.key_share.ensure(g) catch return error.InsufficientEntropy;
             c.shares[0] = g;
             c.shares_len = 1;
-            c.retry_group = g;
         }
         // A PSK of another hash cannot be bound to this transcript.
         if (c.offer) |*o| if (o.hash != kind) {
@@ -1103,8 +1098,6 @@ pub const QuicClient = struct {
         }
         // The chain is in the cache by now, or nowhere.
         c.kept = c.params_len.?;
-        c.server_cert = .{};
-        c.cert_request = null;
         c.wipeHandshake();
         c.state = .connected;
         c.read_level = .application;
@@ -1170,8 +1163,7 @@ pub const QuicClient = struct {
     ///
     /// Copy it before the next call. After an error: null.
     pub fn secret(c: *const QuicClient, direction: Direction, level: Level) ?[]const u8 {
-        if (c.failed != null) return null;
-        switch (level) {
+        switch (level) { // `fail` clears every `have_`
             .initial => return null,
             .early => {
                 if (direction == .read or !c.have_early) return null;

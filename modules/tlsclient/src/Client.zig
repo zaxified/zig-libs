@@ -2970,7 +2970,6 @@ fn echOuter(out: []u8, inner_msg: []const u8, inner: *const hello.Params, p: *co
     params.random = outer_random;
     params.host = p.public_name;
     params.psk = null;
-    params.early_data = false; // never without the PSK
     params.ech_ext = ext;
     const msg = hello.write(out, params) catch return error.ClientHelloTooLarge;
     const data = ech.findExt(msg, ech.ext_encrypted_client_hello) orelse return error.ClientHelloTooLarge;
@@ -4207,11 +4206,10 @@ const KeyShare = struct {
         }
     }
 
-    /// Every private key and the shared secret zeroed; no pair exists after.
+    /// Every private key and the shared secret zeroed; no pair exists after,
+    /// and no `seed` to make one from until the caller sets it.
     pub fn wipe(ks: *KeyShare) void {
-        const seed = ks.seed;
         crypto.secureZero(u8, mem.asBytes(ks));
-        ks.seed = seed;
     }
 
     pub fn getSharedSecret(ks: *const KeyShare) ?[]const u8 {

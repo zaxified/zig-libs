@@ -586,6 +586,99 @@ RFC 9849, shaped as Go 1.26's client (`handshake_client.go`, `handshake_client_t
   ECH server (accepted per AEAD and after an HRR, declined with retry configs, after an HRR, without keys:
   Go's client and this one agree, the retry configs are the server's).
 
+## QUIC
+
+`QuicClient` (`src/quic.zig`) is the TLS 1.3 client handshake over QUIC (RFC 9001), the mirror of `tlsserver`'s QUIC mode;
+models: Go `tls.QUICClient`, rustls `quic::ClientConnection`. No records, no I/O, no allocation: the caller lends two
+buffers. Both clients of this module run the same functions for everything that is not transport (`Client.internal`):
+the server's Certificate and its verification, key shares, ALPN, client authentication, the PSK binder, tickets, ECH.
+`quic.zig` has the framing, the rules for ServerHello and EncryptedExtensions, and the secrets.
+
+**ClientHello.** TLS 1.3 only, the three suites with QUIC packet protection, an empty `legacy_session_id` (RFC 9001 §8.4),
+`quic_transport_parameters` (57) with the caller's octets, unparsed; groups, key shares, SNI, OCSP and SCT requests as
+over TCP. ALPN is mandatory (§8.1): an empty list is `AlpnRequired`, a server that agrees on none `no_application_protocol`.
+After a HelloRetryRequest the second hello has one share and no `early_data`.
+
+**Input.** `feed(level, octets)`: one level, in order, each octet once, cut anywhere. One message at a time is put together in
+`Buffers.in`; its type is checked at its first octet, its length at the fourth. The bound on what a server can make the
+client hold is `Buffers.in` (at least 8 KiB, 24 KiB recommended): the message being read, behind the transport parameters
+and, with a session cache, the certificate chain until Finished (a chain that leaves no room for a CertificateVerify is not
+kept, and the connection makes no session). The output has to be drained before the first `feed`: no server can have
+answered a hello that was not sent.
+
+**Refusals.** The error stays: every later call gives it, all secrets are wiped, no output, and a ticket that was offered
+leaves the cache (as Go). `alert` is the TLS alert, `errorCode` the number for CONNECTION_CLOSE:
+
+| What | Error | `errorCode` |
+|---|---|---|
+| Wrong level, wrong message, KeyUpdate (RFC 9001 §6), EndOfEarlyData | `TlsUnexpectedMessage` | 0x10a |
+| Octets of a level left at a key change, or more of an old level (§4.1.3) | `QuicDataAfterKeyChange` | 0x0a |
+| CertificateRequest after the handshake (§4.4) | `QuicPostHandshakeAuth` | 0x0a |
+| A ticket with `max_early_data_size` other than 0xffffffff (§4.6.1) | `QuicTicketEarlyData` | 0x0a |
+| No transport parameters | `TlsMissingExtension` | 0x16d |
+| An extension twice, or in the wrong message; a field out of its range | `TlsIllegalParameter` | 0x12f |
+| An extension that answers nothing sent | `TlsUnsupportedExtension` | 0x16e |
+| No ALPN protocol | `TlsNoApplicationProtocol` | 0x178 |
+| A ServerHello below TLS 1.3 | `TlsProtocolVersion` | 0x146 |
+| A message over `Buffers.in`, or malformed | `TlsDecodeError` | 0x132 |
+| Signature or Finished | `TlsDecryptError` | 0x133 |
+| Certificate | the TCP client's errors | 0x12a, 0x12d (validity period, `.self_signed` only) |
+| ECH declined | `EchRejected` | 0x179 |
+| The client's own trouble (a callback, a buffer) | as over TCP | 0x150 |
+
+ChangeCipherSpec is a record, so over QUIC it cannot be told from any other wrong octet: its 1 is no message type.
+
+**0-RTT** (`Options.early_data`) is offered when the cached session is a QUIC one with 0xffffffff, its protocol is on offer again
+and its server's transport parameters were kept. `earlyOffer` gives suite, protocol and parameters; whether the
+server's new parameters lower a remembered limit (RFC 9000 §7.4.1) is the QUIC stack's check, it has both. Accepted only
+under the ticket's suite and protocol. Refused in EncryptedExtensions, by a full handshake or by a HelloRetryRequest:
+`Result.early_data` is false and the early secret is wiped. Not together with ECH (*Backlog*).
+
+**Sessions.** `ClientSession.kind` says which transport a session was made over; neither client offers the other's
+(`SessionCache.findKind` / `reserveKind` / `dropKind`; the names without a kind mean TCP). One cache may hold both: a server
+reached both ways takes two entries, and the entry stored longest ago makes room whatever its kind. Transport parameters
+over 512 octets are not kept; such a session resumes without 0-RTT. Entries are plain memory: there is no serialized
+form, so no older one to read; an entry filled by hand without a kind is a TCP one. The tickets' age counts from
+`setTime`, or from `Options.realtime_now` when the caller never sets it.
+
+**Releasing a `QuicClient`.** It has nothing to do after the server's Finished but to take tickets. It and its buffers can be
+released once `feed` reported `handshake_done`, `output` is null with the octets copied for retransmission, the caller has what
+it needs from the table, and no ticket is wanted any more. Without it, CRYPTO data at the application level can be ignored
+only if it is a NewSessionTicket; the stack that cannot tell keeps the object for the connection's life.
+
+| What | Available | Lives in | Before the release |
+|---|---|---|---|
+| Early write secret (`secret(.write, .early)`) | after `initInto`, if `earlyOffer` is not null | the object; wiped at a refusal and at `handshake_done` | take after `initInto` |
+| Handshake secrets | after the `feed` of the ServerHello | the object; wiped at `handshake_done` | take after that `feed` |
+| Application secrets | from `handshake_done` | the object, wiped by `deinit` | copy, or derive the packet keys; both start the key updates (`"quic ku"`) |
+| Suite, resumed or not, 0-RTT verdict | from the ServerHello / EncryptedExtensions | plain values | read |
+| ALPN protocol | after EncryptedExtensions | the caller's `alpn_protocols` | keep the slice while the list lives |
+| Server's transport parameters (`peerTransportParameters`) | after EncryptedExtensions; authenticated at `handshake_done` | `Buffers.in`, until `deinit` | parse or copy |
+| 0-RTT offer (`earlyOffer`) | after `initInto` | the object | copy the parameters if they are compared later |
+| Certificates, chain, OCSP, SCTs, retry configs | as `ConnectionInfo` says | the caller's `ConnectionInfo` storage | nothing |
+| Exporter (`exportKeyingMaterial`) | from `handshake_done` | needs a secret that `deinit` wipes | derive every value the application will want |
+| Client random (`clientRandom`) | after `initInto`; final from the ServerHello | the object | copy for `SSLKEYLOGFILE` |
+
+What the caller lent stays until `handshake_done`: the options and what they point to; `alpn_protocols`, `session_cache` and
+the buffers until `deinit`; `entropy` only during `initInto`.
+
+**Stack.** 160 KiB in `initInto` and in the `feed` of the ServerHello, 32 KiB in that of the Finished, each zeroed below the caller
+afterwards; some 400 KiB for a certificate chain (public octets, not zeroed), ML-DSA as over TCP.
+
+**Tested:**
+- `src/quic_test.zig` against `tlsserver`: every feature above, both sides' secrets equal per level, the flights cut at every octet,
+  in ones, sevens and at random; each refusal of the table with its number; the README's function.
+- Recorded connections with Go 1.26.12's `tls.QUICServer` (`src/quic_vectors.zig`) replayed octet for octet: hello, client flight and
+  secrets from the same entropy. Written by `zig build interop-tlsclient -- --quic-capture`, which also runs them live
+  (`tools/quic_interop.zig`, `tools/go_quic_server`): full, HelloRetryRequest, client certificate, resumption, 0-RTT accepted,
+  refused and after a HelloRetryRequest, ECH.
+- Fuzz harness `tlsclient-quic`: genuine flights of five kinds, one message dropped, doubled, moved to another level, cut,
+  replaced or damaged, in pieces; a connection must end only on the genuine octets, no server message may end in
+  `internal_error`, and after an error no secret is left. Random octets and random calls in every state.
+- Constant time: ctgrind row `quic`, a resumed 0-RTT handshake with the key-share secrets and the PSK tainted.
+- Stack residue (ReleaseFast): `initInto`, the ServerHello, the Finished, the exporter and a ticket, per group and suite, plain,
+  resumed with 0-RTT and with ECH.
+
 ## Performance
 
 The bench is `zig build bench-tlsclient` (`tools/bench.zig`; sides `tools/go_bench`, `tools/rust_fast_bench`).
@@ -614,7 +707,7 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 - **Client renegotiation** (Go's default is never).
 - **Ed25519 client keys in TLS 1.2:** PureEdDSA cannot sign the TLS 1.2 messages' hash, so an empty
   Certificate is sent (Ed25519 client keys work in TLS 1.3).
-- **0-RTT** (Go's client has none).
+- **0-RTT over TCP** (Go's client has none; over QUIC it is there, see *QUIC*).
 - **Resumption by server-assigned session IDs** (Go does not either).
 - **`eof` by pointer:** `eof(c: Client)` takes the client by value, as `std.crypto.tls.Client.eof` does
   in Zig 0.17.1 (checked in its `lib/std/crypto/tls/Client.zig`); a `*const Client` would break
@@ -642,3 +735,8 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 - *BOUNCED (waits-external):* **Stack requirement checked at run time**: `init` documents about 400 KiB; a caller on a small fibre stack
   overflows. A check needs the thread's stack bounds (no std API).
+- **ECH together with 0-RTT over QUIC:** `QuicClient` offers no `early_data` with `ech_config_list`. RFC 9849 §6.1 wants the
+  outer hello to carry the extension too (with a GREASE PSK, §6.1.2), and data sent before the server's answer is lost when ECH is
+  declined. No consumer asked.
+- **A CertificateVerify after a TLS 1.3 client key held elsewhere** (offloaded signing): neither client has it; `client_auth`
+  takes the key itself. `tlsserver` has the shape to follow (`signature_needed`).

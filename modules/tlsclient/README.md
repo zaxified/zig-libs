@@ -64,7 +64,7 @@ std's ClientHello stays reachable: `.groups = &tls.Client.std_groups,
 ecdsa_secp521r1_sha512).
 
 The behaviour is checked live against Go's: `zig build interop-tlsclient`
-runs 104 cases against Go's crypto/tls server and compares with Go's client.
+runs 112 cases against Go's crypto/tls server and compares with Go's client.
 
 ```zig
 var storage: [16 * 1024]u8 = undefined;
@@ -124,10 +124,64 @@ try client.exportKeyingMaterial("EXPERIMENTAL-my-proto", null, &km); // RFC 8446
   them; Go `ECHRejectionError`). `verify_connection` does not run on a
   declined offer.
 
+## Over QUIC
+
+`QuicClient` is the TLS 1.3 handshake as RFC 9001 has it: handshake octets in and out per encryption level, traffic
+secrets per direction and level, transport parameters both ways. It does no I/O and allocates nothing; packets, streams and
+timers are the QUIC stack's (`Conn` below). The peer is `tlsserver`'s QUIC mode or any other server (tested live
+against Go's `tls.QUICServer`).
+
+```zig
+const tls = @import("tlsclient");
+const quic = tls.quic;
+const QuicClient = tls.QuicClient;
+
+const options: quic.Options = .{
+    .host = .{ .explicit = "example.com" },
+    .ca = .{ .bundle = .{ .gpa = gpa, .io = io, .lock = &lock, .bundle = &bundle } },
+    .alpn_protocols = &.{"h3"}, // mandatory
+    .transport_parameters = my_parameters, // encoded by the QUIC stack
+    .session_cache = &cache, // resumption, kept apart from TCP's sessions
+    .early_data = true, // 0-RTT when the cached session allows it: c.earlyOffer()
+    .entropy = &entropy,
+    .realtime_now = std.Io.Clock.real.now(io),
+};
+var in: [quic.default_input_len]u8 = undefined;
+const out = try gpa.alloc(u8, QuicClient.outputLen(&options));
+
+fn handshake(c: *QuicClient, conn: *Conn, options: *const quic.Options, in: []u8, out: []u8) !void {
+    try c.initInto(options, .{ .in = in, .out = out }); // makes the ClientHello
+    errdefer c.deinit();
+    while (true) {
+        while (c.output()) |o| { // for CRYPTO frames in packets of o.level
+            try conn.sendCrypto(o.level, o.data);
+            c.discardOutput(o.data.len);
+        }
+        if (c.secret(.read, .application) != null) return; // done, the Finished is sent
+        const got = try conn.recvCrypto(); // in order, each octet once
+        const r = c.feed(got.level, got.data) catch |err| {
+            conn.close(c.errorCode().?);
+            return err;
+        };
+        // Packet keys come from the secrets: take each as soon as it is there.
+        const level: quic.Level = if (r.handshake_done) .application else .handshake;
+        if (c.secret(.read, level)) |read| try conn.installKeys(level, c.cipherSuite().?, read, c.secret(.write, level).?);
+        if (r.transport_parameters) |tp| try conn.applyPeerParameters(tp);
+    }
+}
+```
+
+- **Errors:** `feed`'s error stays, every secret is wiped, and `errorCode()` is the number for the CONNECTION_CLOSE frame.
+- **0-RTT:** `earlyOffer()` after `initInto` says under which suite, protocol and server limits; `secret(.write, .early)`
+  protects it; `Result.early_data` is the server's answer. Data sent in 0-RTT can be replayed.
+- **Tickets** arrive at the application level after the handshake: go on feeding it if a session cache is set. `SPEC.md`,
+  *QUIC*, has the table of what to copy before the object is released.
+- The stack needs some 400 KiB while a certificate chain is verified (`initInto`).
+
 ## Not provided
 
 Revocation checking (OCSP/CRL) and certificate-transparency verification, TLS 1.2 CBC suites, client
-renegotiation, 0-RTT, and Ed25519 client keys in TLS 1.2. SPEC.md has the reasons (*What is deliberately
+renegotiation, 0-RTT over TCP, and Ed25519 client keys in TLS 1.2. SPEC.md has the reasons (*What is deliberately
 not done*) and the open items (*Backlog / deferred*).
 
 Provenance: Zig 0.16.0 `lib/std/crypto/tls/Client.zig` copied under the MIT

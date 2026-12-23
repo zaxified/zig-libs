@@ -363,6 +363,8 @@ fn drive(c: *QuicClient, s: *Server, cut: Cut, seen: *Seen) !void {
                 .random => r.intRangeAtMost(usize, 1, o.data.len),
             };
             try result(seen, try c.feed(@fromBackingInt(@backingInt(o.level)), o.data[0..n]));
+            // Refused: its secret goes at once.
+            if (seen.early_data == false) try testing.expect(c.secret(.write, .early) == null);
             s.discardOutput(n);
             try seen.look(c, s);
         }
@@ -397,6 +399,7 @@ fn connect(c: *QuicClient, p: *Peer, o: *const quic.Options, cut: Cut) !Seen {
     try testing.expectEqual(seen.early_data, c.earlyDataAccepted());
     try testing.expectEqual(p.server.earlyDataAccepted(), seen.early_data orelse false);
     try seen.expectEqualSecrets(seen.early_data orelse false);
+    try expectKeySharesWiped(c);
     // Only the application level is left.
     try testing.expect(c.secret(.read, .handshake) == null and c.secret(.write, .handshake) == null and c.secret(.write, .early) == null);
     try testing.expect(c.output() == null);
@@ -414,7 +417,15 @@ fn expectWiped(c: *const QuicClient) !void {
     inline for (.{ "seed", "master", "hs_read", "hs_write", "early_write", "app_read", "app_write", "exporter" }) |f| {
         try testing.expect(mem.allEqual(u8, &@field(c, f), 0));
     }
+    try expectKeySharesWiped(c);
+    try testing.expect(mem.allEqual(u8, mem.asBytes(&c.ech_sealer), 0));
     inline for (.{ .read, .write }) |dir| for (0..4) |l| try testing.expect(c.secret(dir, @fromBackingInt(@intCast(l))) == null);
+}
+
+/// The key shares' private keys, the shared secret and the PSK are zero.
+fn expectKeySharesWiped(c: *const QuicClient) !void {
+    try testing.expect(mem.allEqual(u8, mem.asBytes(&c.key_share), 0));
+    if (c.offer) |*o| try testing.expect(mem.allEqual(u8, &o.psk, 0));
 }
 
 // ── whole handshakes ────────────────────────────────────────────────────────
@@ -445,6 +456,7 @@ test "quic: a full handshake with every suite -- secrets, exporter, ALPN and tra
         c.deinit();
         try expectWiped(&c);
         try testing.expectError(error.TlsUnexpectedMessage, c.feed(.application, "x"));
+        try testing.expectError(error.TlsUnexpectedMessage, c.feed(.initial, "\x02"));
     }
 }
 
@@ -1007,6 +1019,192 @@ test "quic: no session from an unverified name, from a chain that did not fit, o
     }
 }
 
+test "quic: the chain kept with a session is verified again before the offer; its age is what the server is told" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const e = entropyOf(134);
+    var o = w.options(&e);
+    o.session_cache = &cache;
+    var c: QuicClient = undefined;
+    {
+        const p: *Peer = try .create(w, .{ .tickets = true });
+        defer p.destroy();
+        _ = try connect(&c, p, &o, .whole);
+        c.deinit();
+    }
+    const entry = cache.findKind(.quic, host).?;
+    const leaf = try std.crypto.Certificate.parse(.{ .buffer = w.chain.certifiedKey().chain[0], .index = 0 });
+    try testing.expectEqual(@as(i64, @intCast(leaf.validity.not_after)), entry.leaf_not_after_s);
+    const kept = storage;
+    const pskOf = struct {
+        fn f(cl: *QuicClient, opts: *const quic.Options) !?u32 {
+            try cl.initInto(opts, buffers(opts));
+            defer cl.deinit();
+            const x = ech.findExt(cl.output().?.data, 41) orelse return null;
+            return mem.readInt(u32, x[4 + @as(usize, mem.readInt(u16, x[2..4], .big)) ..][0..4], .big);
+        }
+    }.f;
+    // Five seconds later.
+    o.realtime_now = at(5);
+    try testing.expectEqual(@as(?u32, entry.ticket_age_add +% 5000), try pskOf(&c, &o));
+    // Made when nothing was verified: not for a client that verifies.
+    entry.verification = .no_verification;
+    try testing.expectEqual(@as(?u32, null), try pskOf(&c, &o));
+    try testing.expect(cache.findKind(.quic, host) != null); // another client may still use it
+    storage = kept;
+    // A hash no QUIC suite has: an entry filled by hand.
+    entry.hash = .sha512;
+    try testing.expectEqual(@as(?u32, null), try pskOf(&c, &o));
+    storage = kept;
+    // The root is not trusted any more: out of the cache.
+    var none: std.crypto.Certificate.Bundle = .empty;
+    o.ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &none } };
+    try testing.expectEqual(@as(?u32, null), try pskOf(&c, &o));
+    try testing.expect(cache.findKind(.quic, host) == null);
+}
+
+test "quic: the cache entry -- another connection takes it during a resumption, a full handshake empties it" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const e = entropyOf(135);
+    var o = w.options(&e);
+    o.session_cache = &cache;
+    var c: QuicClient = undefined;
+    {
+        const p: *Peer = try .create(w, .{ .tickets = true });
+        defer p.destroy();
+        _ = try connect(&c, p, &o, .whole);
+        c.deinit();
+    }
+    const kept = storage;
+    {
+        const p: *Peer = try .create(w, .{ .tickets = true });
+        defer p.destroy();
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        const generation = cache.reserveKind(.quic, host).?.generation;
+        var seen: Seen = .{};
+        try drive(&c, &p.server, .whole, &seen);
+        try testing.expect(c.didResume());
+        try testing.expectEqual(@as(usize, 0), seen.tickets);
+        try testing.expectEqual(generation, cache.findKind(.quic, host).?.generation);
+    }
+    storage = kept;
+    {
+        // The server has forgotten the ticket and gives no new one.
+        const p: *Peer = try .create(w, .{});
+        defer p.destroy();
+        _ = try connect(&c, p, &o, .whole);
+        c.deinit();
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        try testing.expect(ech.findExt(c.output().?.data, 41) == null);
+    }
+}
+
+test "quic: a chain is kept for the cache when exactly a CertificateVerify fits behind it, and gives its room back" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    var g: Genuine = undefined;
+    try g.make(w, .{}, 136);
+    const chain_len = g.message(1).len;
+    const spare = quic.min_input_len - chain_len - (4 + 2 + 2 + Client.max_signature_len);
+    const tp: [4096]u8 = @splat(1);
+    const e = entropyOf(137);
+    var o = w.options(&e);
+    o.session_cache = &cache;
+    for ([_]usize{ server_tp.len, spare, spare + 1 }) |tp_len| {
+        _ = cache.dropKind(.quic, host);
+        const p: *Peer = try .create(w, .{ .tickets = true, .transport_parameters = tp[0..tp_len] });
+        defer p.destroy();
+        var b = buffers(&o);
+        b.in = b.in[0..quic.min_input_len];
+        var c: QuicClient = undefined;
+        try c.initInto(&o, b);
+        defer c.deinit();
+        var seen: Seen = .{ .want_params = tp[0..tp_len] };
+        try drive(&c, &p.server, .whole, &seen);
+        try testing.expectEqual(@as(usize, 1), seen.handshake_done);
+        try testing.expectEqual(tp_len <= spare, seen.tickets != 0);
+        // A ticket that fills everything behind the parameters is taken in
+        // (and too long to be kept).
+        const n = quic.min_input_len - tp_len - (4 + 11 + 2 + 2);
+        try testing.expect(!(try c.feed(.application, msgOf(4, &.{ "\x00\x00\x0e\x10\x01\x02\x03\x04\x02no", &len16(n), S136.zeros[0..n], "\x00\x00" }))).ticket_stored);
+    }
+}
+const S136 = struct {
+    const zeros: [quic.min_input_len]u8 = @splat(1);
+};
+
+test "quic: tickets may come before the client's last flight is drained" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    var g: Genuine = undefined;
+    try g.make(w, .{ .tickets = true }, 138);
+    g.opts.session_cache = &cache;
+    var c: QuicClient = undefined;
+    try g.client(&c);
+    defer c.deinit();
+    _ = try c.feed(.initial, g.sh);
+    _ = try c.feed(.handshake, g.hs);
+    try testing.expect((try c.feed(.application, g.nst)).ticket_stored);
+    try testing.expectEqual(quic.Level.handshake, c.output().?.level);
+}
+
+test "quic: a HelloRetryRequest for another hash takes the PSK out of the object; 0-RTT is not accepted after one" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const e = entropyOf(139);
+    var o = w.options(&e);
+    o.session_cache = &cache;
+    o.early_data = true;
+    var c: QuicClient = undefined;
+    {
+        const p: *Peer = try .create(w, .{ .tickets = true, .early = true, .suites = &.{.aes_128_gcm_sha256} });
+        defer p.destroy();
+        _ = try connect(&c, p, &o, .whole);
+        c.deinit();
+    }
+    const kept = storage;
+    const psk = kept[0].psk[0..32];
+    var buf: [2048]u8 = undefined;
+    for ([_]Suite{ .aes_256_gcm_sha384, .aes_128_gcm_sha256 }) |suite| {
+        storage = kept;
+        const p: *Peer = try .create(w, .{ .tickets = true, .early = true, .groups = &.{0x0017}, .suites = &.{suite} });
+        defer p.destroy();
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        try testing.expect(mem.find(u8, mem.asBytes(&c), psk) != null);
+        try give(&c, p);
+        try testing.expectEqual(@as(?bool, false), (try c.feed(.initial, take(p, &buf))).early_data);
+        if (suite == .aes_256_gcm_sha384) {
+            try testing.expect(mem.find(u8, mem.asBytes(&c), psk) == null);
+            continue;
+        }
+        try give(&c, p);
+        _ = try c.feed(.initial, take(p, &buf));
+        try testing.expect(c.didResume());
+        // The second hello offered none.
+        const x = comptime ext(16, "\x00\x03\x02h3") ++ ext(57, "p") ++ ext(42, "");
+        try expectFailure(&c, .handshake, msgOf(8, &.{ &len16(x.len), x }), error.TlsUnsupportedExtension, 0x16e);
+    }
+}
+
 test "quic: setTime dates the tickets that follow" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
@@ -1093,11 +1291,18 @@ test "quic: ECH declined -- the public name is verified, then ech_required with 
         o.host = .{ .explicit = "secret.example.test" };
         o.ech_config_list = try w.echList(host);
         o.connection_info = &info;
+        // Neither the certificate callback nor the verdict: this is not the
+        // server they are for.
+        var sel: Selected = .{ .auth = undefined };
+        o.client_auth_select = .{ .context = &sel, .select = Selected.select };
+        o.verify_connection = .{ .verify = Verdict.accept };
+        Verdict.calls = 0;
         var c: QuicClient = undefined;
         try c.initInto(&o, buffers(&o));
         defer c.deinit();
         var seen: Seen = .{};
         try testing.expectError(error.EchRejected, drive(&c, &p.server, .whole, &seen));
+        try testing.expect(sel.calls == 0 and Verdict.calls == 0);
         try testing.expectEqual(@as(?u64, 0x100 + 121), c.errorCode());
         try testing.expect(c.output() == null);
         try testing.expect(!info.ech_accepted);
@@ -1105,18 +1310,107 @@ test "quic: ECH declined -- the public name is verified, then ech_required with 
         try expectWiped(&c);
         try testing.expect(!mem.eql(u8, c.clientRandom(), e[0..32]));
     }
-    // The public name's certificate is another's.
-    const p: *Peer = try .create(w, .{ .ech = .wrong_key });
-    defer p.destroy();
-    const e = entropyOf(148);
+    // The public name's certificate is another's: refused also when the real
+    // name is not verified.
+    for (0..2) |round| {
+        const p: *Peer = try .create(w, .{ .ech = .wrong_key });
+        defer p.destroy();
+        const e = entropyOf(148);
+        var o = w.options(&e);
+        if (round == 1) o.host = .no_verification;
+        o.ech_config_list = try w.echList("public.example");
+        var c: QuicClient = undefined;
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        var seen: Seen = .{};
+        try testing.expectError(error.CertificateHostMismatch, drive(&c, &p.server, .whole, &seen));
+        try testing.expectEqual(@as(?tls.Alert.Description, .bad_certificate), c.alert());
+    }
+}
+
+/// The server's next output, copied to `buf` and taken.
+fn take(p: *Peer, buf: []u8) []u8 {
+    const o = p.server.quicOutput().?;
+    @memcpy(buf[0..o.data.len], o.data);
+    p.server.discardOutput(o.data.len);
+    return buf[0..o.data.len];
+}
+
+/// The client's output to the server.
+fn give(c: *QuicClient, p: *Peer) !void {
+    while (c.output()) |o| {
+        _ = try p.server.quicFeed(@fromBackingInt(@backingInt(o.level)), o.data);
+        c.discardOutput(o.data.len);
+    }
+}
+
+test "quic: ECH confirmations that are wrong -- in a HelloRetryRequest, after it, and an answer to an accepted hello" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const e = entropyOf(149);
     var o = w.options(&e);
     o.ech_config_list = try w.echList("public.example");
+    for (0..3) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        const p: *Peer = try .create(w, .{ .ech = .right_key, .groups = &.{0x0017} });
+        defer p.destroy();
+        var c: QuicClient = undefined;
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        try give(&c, p);
+        var buf: [2048]u8 = undefined;
+        const hrr = take(p, &buf);
+        const conf = mem.find(u8, hrr, "\xfe\x0d\x00\x08").? + 4;
+        if (round == 0) hrr[conf + 7] ^= 1;
+        _ = try c.feed(.initial, hrr);
+        // The random of the hello that counts: the inner one, or the outer.
+        try testing.expectEqual(round != 0, mem.eql(u8, c.clientRandom(), e[0..32]));
+        if (round == 0) continue;
+        try give(&c, p);
+        const sh = take(p, &buf);
+        if (round == 1) {
+            // Accepted at the HelloRetryRequest, so it must be here too.
+            sh[4 + 2 + 31] ^= 1;
+            try expectFailure(&c, .initial, sh, error.TlsIllegalParameter, 0x12f);
+            continue;
+        }
+        _ = try c.feed(.initial, sh);
+        const x = comptime ext(16, "\x00\x03\x02h3") ++ ext(57, "p") ++ ext(0xfe0d, "retry");
+        try expectFailure(&c, .handshake, msgOf(8, &.{ &len16(x.len), x }), error.TlsIllegalParameter, 0x12f);
+    }
+}
+
+test "quic: a ServerHello to an ECH offer -- the extension belongs into a HelloRetryRequest, the outer hello had no PSK" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var storage: [1]session.ClientSession = undefined;
+    var cache: session.SessionCache = .init(&storage, null);
+    defer cache.deinit();
+    const e = entropyOf(154);
+    var o = w.options(&e);
+    o.session_cache = &cache;
     var c: QuicClient = undefined;
-    try c.initInto(&o, buffers(&o));
-    defer c.deinit();
-    var seen: Seen = .{};
-    try testing.expectError(error.CertificateHostMismatch, drive(&c, &p.server, .whole, &seen));
-    try testing.expectEqual(@as(?tls.Alert.Description, .bad_certificate), c.alert());
+    {
+        const p: *Peer = try .create(w, .{ .tickets = true });
+        defer p.destroy();
+        _ = try connect(&c, p, &o, .whole);
+        c.deinit();
+    }
+    const kept = storage;
+    o.ech_config_list = try w.echList("public.example");
+    o.key_share_groups = &.{.x25519};
+    const public = std.crypto.dh.X25519.recoverPublicKey(@splat(5));
+    const head = "\x03\x03" ++ comptime &@as([32]u8, @splat('r')) ++ "\x00\x13\x01\x00";
+    const vers = comptime ext(43, "\x03\x04");
+    for ([_][]const u8{ comptime ext(0xfe0d, "12345678"), comptime ext(41, "\x00\x00") }) |last| {
+        storage = kept;
+        try c.initInto(&o, buffers(&o));
+        defer c.deinit();
+        try testing.expect(ech.findExt(c.hello_msg, 41) != null and ech.findExt(c.output().?.data, 41) == null);
+        c.discardOutput(9999);
+        const list = len16(vers.len + 4 + 4 + 32 + last.len);
+        try expectFailure(&c, .initial, msgOf(2, &.{ head, &list, vers, "\x00\x33\x00\x24\x00\x1d\x00\x20", &public, last }), error.TlsIllegalParameter, 0x12f);
+    }
 }
 
 // ── options ─────────────────────────────────────────────────────────────────
@@ -1153,6 +1447,9 @@ test "quic: initInto refuses what the TCP client refuses, and an empty ALPN list
             o.host = .no_verification;
             o.server_name = l;
         }
+        fn manyAnchors(o: *quic.Options, _: *quic.Buffers) void {
+            o.anchors = &(@as([@import("verify.zig").max_extra_anchors + 1][]const u8, @splat("")));
+        }
         fn noInfo(o: *quic.Options, _: *quic.Buffers) void {
             o.verify_connection = .{ .verify = Verdict.refuse };
         }
@@ -1181,6 +1478,7 @@ test "quic: initInto refuses what the TCP client refuses, and an empty ALPN list
         .{ .err = error.HostNameInvalid, .change = S.longHost },
         .{ .err = error.HostNameInvalid, .change = S.twoNames },
         .{ .err = error.HostNameInvalid, .change = S.longName },
+        .{ .err = error.AnchorsInvalid, .change = S.manyAnchors },
         .{ .err = error.ConnectionInfoRequired, .change = S.noInfo },
         .{ .err = error.SignatureSchemesInvalid, .change = S.schemes },
         .{ .err = error.GroupsInvalid, .change = S.groups },
@@ -1204,6 +1502,82 @@ test "quic: initInto refuses what the TCP client refuses, and an empty ALPN list
     try c.initInto(&o, buffers(&o));
     defer c.deinit();
     try testing.expect(ech.findExt(c.output().?.data, 0) == null);
+}
+
+test "quic: the options that shape the hello -- the name of an unverified host, groups, schemes, no OCSP and no SCTs" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const e = entropyOf(151);
+    var o = w.options(&e);
+    var c: QuicClient = undefined;
+    try c.initInto(&o, buffers(&o));
+    try testing.expect(ech.findExt(c.output().?.data, 5) != null and ech.findExt(c.output().?.data, 18) != null);
+    c.deinit();
+    o.host = .no_verification;
+    o.server_name = "sni.example";
+    o.groups = &.{ .x25519, .secp256r1 };
+    o.key_share_groups = &.{.x25519};
+    o.signature_algorithms = &.{ .ed25519, .ecdsa_secp256r1_sha256 };
+    o.request_ocsp = false;
+    o.request_scts = false;
+    try c.initInto(&o, buffers(&o));
+    defer c.deinit();
+    const h = c.output().?.data;
+    try testing.expectEqualStrings("\x00\x0e\x00\x00\x0bsni.example", ech.findExt(h, 0).?);
+    try testing.expectEqualStrings("\x00\x04\x00\x1d\x00\x17", ech.findExt(h, 10).?);
+    try testing.expectEqualStrings("\x00\x04\x08\x07\x04\x03", ech.findExt(h, 13).?);
+    try testing.expect(ech.findExt(h, 5) == null and ech.findExt(h, 18) == null);
+}
+
+test "quic: Options.anchors alone verify a chain; an information object is reset for the next connection" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const p: *Peer = try .create(w, .{});
+    defer p.destroy();
+    const e = entropyOf(152);
+    var o = w.options(&e);
+    var none: std.crypto.Certificate.Bundle = .empty;
+    o.ca = .{ .bundle = .{ .gpa = w.gpa, .io = testing.io, .lock = &w.lock, .bundle = &none } };
+    o.anchors = &.{derFromPem(@embedFile("testdata/root.pem"))};
+    var info_buf: [16 * 1024]u8 = undefined;
+    var info: Client.ConnectionInfo = .init(&info_buf);
+    o.connection_info = &info;
+    // What an earlier connection may have left.
+    info.did_resume = true;
+    info.ech_accepted = true;
+    info.ech_retry_configs = "old";
+    var c: QuicClient = undefined;
+    _ = try connect(&c, p, &o, .whole);
+    defer c.deinit();
+    try testing.expect(!info.did_resume and !info.ech_accepted and info.ech_retry_configs.len == 0);
+}
+
+test "quic: outputLen has room for whatever a certificate callback may return; more is refused, as internal_error" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const key: Client.ClientAuth.PrivateKey = .{ .ecdsa_secp256r1_sha256 = client_p256_der[7..39].* };
+    const leaf = derFromPem(@embedFile("testdata/client-p256.pem"));
+    const filler: [64 * 1024]u8 = @splat(0x30);
+    const e = entropyOf(153);
+    var o = w.options(&e);
+    var chain: [2][]const u8 = .{ leaf, "" };
+    var sel: Selected = .{ .auth = .{ .certificate_chain = &chain, .key = &key } };
+    o.client_auth_select = .{ .context = &sel, .select = Selected.select };
+    const b = buffers(&o);
+    try testing.expect(b.out.len >= Client.max_client_auth_len + 4 + 48);
+    // Certificate and CertificateVerify fit, but not with the Finished: the
+    // signature takes 70 to 72 octets, the Finished 36.
+    const cert_len = b.out.len - 36 + 10 - (4 + 2 + 2 + 70);
+    chain[1] = filler[0 .. cert_len - (4 + 1 + 3 + 3 + leaf.len + 2 + 3 + 2)];
+    const p: *Peer = try .create(w, .{ .client_auth = .mandatory, .suites = &.{.aes_128_gcm_sha256} });
+    defer p.destroy();
+    var c: QuicClient = undefined;
+    try c.initInto(&o, b);
+    defer c.deinit();
+    var seen: Seen = .{};
+    try testing.expectError(error.ClientCertificateTooLarge, drive(&c, &p.server, .whole, &seen));
+    try testing.expectEqual(@as(?u64, 0x150), c.errorCode());
+    try expectWiped(&c);
 }
 
 const Verdict = struct {
@@ -1797,6 +2171,40 @@ test "quic: CertificateRequest, Certificate, CertificateVerify and Finished that
     try expectFailure(&c, .handshake, cv, error.TlsDecryptError, 0x133);
 }
 
+test "quic: a HelloRetryRequest's cookie -- an empty one refused beside a group too, the longest taken" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var g: Genuine = undefined;
+    try g.make(w, .{}, 204);
+    const head = "\x03\x03" ++ tls.hello_retry_request_sequence ++ "\x00\x13\x01\x00";
+    const both = comptime ext(43, "\x03\x04") ++ ext(51, "\x00\x1d");
+    const longest = comptime ext(44, &len16(hello.max_cookie_len) ++ &@as([hello.max_cookie_len]u8, @splat(1)));
+    var c: QuicClient = undefined;
+    for ([_][]const u8{ comptime ext(44, "\x00\x00"), longest }) |cookie| {
+        try g.client(&c);
+        const m = msgOf(2, &.{ head, &len16(both.len + cookie.len), both, cookie });
+        if (cookie.len < 8) {
+            try expectFailure(&c, .initial, m, error.TlsIllegalParameter, 0x12f);
+            continue;
+        }
+        _ = try c.feed(.initial, m);
+        try testing.expectEqualSlices(u8, longest[4..], ech.findExt(c.output().?.data, 44).?);
+    }
+}
+
+test "quic: a CertificateVerify under a scheme that was not offered" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    var g: Genuine = undefined;
+    try g.make(w, .{}, 205);
+    var c: QuicClient = undefined;
+    try g.client(&c);
+    _ = try c.feed(.initial, g.sh);
+    // As if the hello had said so: the server's scheme is not Ed25519.
+    c.opts.signature_algorithms = &.{.ed25519};
+    try expectFailure(&c, .handshake, g.hs, error.TlsBadSignatureScheme, 0x12f);
+}
+
 test "quic: the input bound -- a message that does not fit is refused at its header" {
     const w: *World = try .create(testing.allocator);
     defer w.destroy();
@@ -1933,6 +2341,7 @@ test "quic: a server that answers an offer wrongly -- its PSK under another hash
     // As it is: resumed, 0-RTT accepted.
     var r = try c.feed(.initial, sh[0..sh_len]);
     try testing.expect(r.early_data == null and c.didResume());
+    try expectKeySharesWiped(&c); // at once, not only at the end
     r = try c.feed(.handshake, ee[0..ee_len]);
     try testing.expectEqual(@as(?bool, true), r.early_data);
     // The PSK is SHA-256's.
@@ -2109,6 +2518,86 @@ test "quic: the recorded connections with Go's tls.QUICServer, octet for octet" 
 fn expectHex(want: []const u8, got: []const u8) !void {
     var buf: [128]u8 = undefined;
     try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, want), got);
+}
+
+// ── the README's example ────────────────────────────────────────────────────
+
+/// What the README leaves to the QUIC stack, played by `tlsserver`.
+const Conn = struct {
+    server: *tlsserver.Server,
+    sent: struct { level: quic.Level, len: usize } = .{ .level = .initial, .len = 0 },
+    keys: [2]usize = @splat(0),
+    params: bool = false,
+    closed: ?u64 = null,
+
+    fn sendCrypto(x: *Conn, level: quic.Level, data: []const u8) !void {
+        _ = try x.server.quicFeed(@fromBackingInt(@backingInt(level)), data);
+    }
+    fn recvCrypto(x: *Conn) !struct { level: quic.Level, data: []const u8 } {
+        x.server.discardOutput(x.sent.len);
+        const o = x.server.quicOutput() orelse return error.EndOfStream;
+        x.sent = .{ .level = @fromBackingInt(@backingInt(o.level)), .len = o.data.len };
+        return .{ .level = x.sent.level, .data = o.data };
+    }
+    fn installKeys(x: *Conn, level: quic.Level, suite: tls.CipherSuite, read: []const u8, write: []const u8) !void {
+        try testing.expect(suite == .AES_128_GCM_SHA256 and read.len == 32 and write.len == 32);
+        x.keys[@intFromBool(level == .application)] += 1;
+    }
+    fn applyPeerParameters(x: *Conn, tp: []const u8) !void {
+        try testing.expectEqualStrings(server_tp, tp);
+        x.params = true;
+    }
+    fn close(x: *Conn, code: u64) void {
+        x.closed = code;
+    }
+};
+
+// The function in README.md, *Over QUIC*, letter for letter.
+fn handshake(c: *QuicClient, conn: *Conn, options: *const quic.Options, in: []u8, out: []u8) !void {
+    try c.initInto(options, .{ .in = in, .out = out }); // makes the ClientHello
+    errdefer c.deinit();
+    while (true) {
+        while (c.output()) |o| { // for CRYPTO frames in packets of o.level
+            try conn.sendCrypto(o.level, o.data);
+            c.discardOutput(o.data.len);
+        }
+        if (c.secret(.read, .application) != null) return; // done, the Finished is sent
+        const got = try conn.recvCrypto(); // in order, each octet once
+        const r = c.feed(got.level, got.data) catch |err| {
+            conn.close(c.errorCode().?);
+            return err;
+        };
+        // Packet keys come from the secrets: take each as soon as it is there.
+        const level: quic.Level = if (r.handshake_done) .application else .handshake;
+        if (c.secret(.read, level)) |read| try conn.installKeys(level, c.cipherSuite().?, read, c.secret(.write, level).?);
+        if (r.transport_parameters) |tp| try conn.applyPeerParameters(tp);
+    }
+}
+
+test "quic: README.md's example -- a handshake to the end, and one that is refused" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const entropy = entropyOf(400);
+    for (0..2) |round| {
+        const p: *Peer = try .create(w, .{});
+        defer p.destroy();
+        var o = w.options(&entropy);
+        if (round == 1) o.host = .{ .explicit = "other.example" };
+        const b = buffers(&o);
+        var conn: Conn = .{ .server = &p.server };
+        var c: QuicClient = undefined;
+        if (round == 1) {
+            try testing.expectError(error.CertificateHostMismatch, handshake(&c, &conn, &o, b.in, b.out));
+            try testing.expectEqual(@as(?u64, 0x12a), conn.closed);
+            continue;
+        }
+        try handshake(&c, &conn, &o, b.in, b.out);
+        defer c.deinit();
+        try testing.expect(p.server.isConnected() and conn.params and conn.closed == null);
+        try testing.expect(conn.keys[0] >= 1);
+        try testing.expectEqual(@as(usize, 1), conn.keys[1]);
+        try testing.expectEqualSlices(u8, p.server.quicSecret(.read, .application).?, c.secret(.write, .application).?);
+    }
 }
 
 // ── fuzz: a server's messages, damaged ──────────────────────────────────────

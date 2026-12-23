@@ -512,3 +512,16 @@ test "ClientSession.setQuic: parameters at the cap are kept, over it 0-RTT is of
     try testing.expectEqual(@as(usize, 0), s.transportParameters().?.len); // kept, and empty
     try testing.expect(!s.setQuic(1, 1, &name, ""));
 }
+
+test "SessionCache: a one-entry cache gives the same name's entry to the other kind, emptied" {
+    var storage: [1]ClientSession = undefined;
+    var c: SessionCache = .init(&storage, null);
+    defer c.deinit();
+    const t = c.reserve("a.test").?;
+    t.usable = true;
+    @memset(&t.psk, 0xaa);
+    const q = c.reserveKind(.quic, "a.test").?;
+    try testing.expectEqual(t, q);
+    try testing.expectEqual(Kind.quic, q.kind);
+    try testing.expect(!q.usable and c.find("a.test") == null);
+}

@@ -508,3 +508,11 @@ test "hello: a session id over 32 octets is refused, exactly 32 is written" {
     p.session_id = r[0..32];
     try testing.expectEqual(@as(u8, 32), (try write(&buf, p))[4 + 2 + 32]);
 }
+
+test "hello: transport parameters over the extension's 16-bit length are refused in any buffer" {
+    var buf: [100_000]u8 = undefined;
+    const r: [32]u8 = @splat(1);
+    const tp: [65536]u8 = @splat(2);
+    const p: Params = .{ .random = &r, .session_id = "", .cipher_suites = &.{ 0, 2, 0x13, 0x01 }, .host = "", .versions = &.{.tls_1_3}, .groups = &.{.x25519}, .shares = &.{}, .quic_transport_parameters = &tp };
+    try testing.expectError(error.NoSpaceLeft, write(&buf, p));
+}
