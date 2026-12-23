@@ -1193,6 +1193,12 @@ README), `BENCH_ROUNDS`, `BENCH_PY`, `BENCH_ALT` and `BENCH_HUGE` are the other 
 `never`, because under `always` and `madvise` the advice stalled the arena on a fragmented host; `huge_page_allocator` advises every
 block of 2 MiB or more (`src/frame.zig`).
 
+**Keys the data chooses.** Every map over column names, JSON keys and category
+values is a `keyedhash.StringMap` (SipHash-1-3, key from addresses). Group-by,
+join, unique and `encodeCategorical` use the table of `keys.zig` instead: seeded,
+but with a hash of the Wyhash family that has collisions under every seed, so
+there the defence is its work cap (`error.TooLarge`), not the seed.
+
 ## Verification
 
 - **Run:** `scripts/modtest dataframe` (the module's `test-dataframe` step; `bench-dataframe` is the timing run).

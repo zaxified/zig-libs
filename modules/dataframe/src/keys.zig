@@ -520,6 +520,10 @@ fn factorizeIntsImpl(a: std.mem.Allocator, ints: []const i64, seed: u64, presize
 
 const prefetch_ahead = 12;
 
+/// Collision steps of the text factorizations on this thread, counted in test
+/// builds only: a test reads it to see that a caller takes this table.
+pub threadlocal var test_text_factorized: usize = 0;
+
 /// Dense ids over an extracted text column; `texts` must outlive the table.
 pub fn factorizeTexts(a: std.mem.Allocator, texts: []const []const u8) Error!Factors {
     try checkRows(texts.len);
@@ -564,6 +568,7 @@ pub fn factorizeTexts(a: std.mem.Allocator, texts: []const []const u8) Error!Fac
             try work.step();
         }
     }
+    if (@import("builtin").is_test) test_text_factorized += texts.len;
     const fs = try firsts.toOwnedSlice(a);
     return .{ .ids = ids, .firsts = fs, .table = .{ .byte_slots = slots, .text_mode = true, .texts = texts, .text_firsts = fs, .count = count, .seed = seed, .work = work } };
 }

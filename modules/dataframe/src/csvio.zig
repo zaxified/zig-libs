@@ -14,6 +14,7 @@
 //! Use an arena: the frame's arrays may sit behind slice capacity (see `FrameBuilder`).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const dtype = @import("dtype.zig");
 const csvstream = @import("csvstream");
 const value = @import("value.zig");
@@ -424,10 +425,10 @@ const Scanner = struct {
 /// polars writes `a_duplicated_0`.
 fn mangleNames(a: std.mem.Allocator, raw: []const []const u8) CsvReadError![]const []const u8 {
     const out = try a.alloc([]const u8, raw.len);
-    var in_header: std.StringHashMapUnmanaged(void) = .empty;
+    var in_header: keyedhash.StringMap(void) = .empty;
     for (raw) |r| try in_header.put(a, r, {});
-    var used: std.StringHashMapUnmanaged(void) = .empty;
-    var next_n: std.StringHashMapUnmanaged(usize) = .empty;
+    var used: keyedhash.StringMap(void) = .empty;
+    var next_n: keyedhash.StringMap(usize) = .empty;
     for (raw, out, 0..) |r, *o, i| {
         var name: []const u8 = if (r.len == 0) try std.fmt.allocPrint(a, "Unnamed: {d}", .{i}) else r;
         if (used.contains(name)) {
@@ -961,7 +962,7 @@ fn readCsvImpl(a: std.mem.Allocator, bytes: []const u8, opts: CsvReadOptions, ty
     };
     // pandas mangles a header's blanks and repeats; given names must be good already.
     const names = if (opts.names != null) names_checked: {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: keyedhash.StringMap(void) = .empty;
         for (file_names) |n| {
             if ((try seen.getOrPut(a, n)).found_existing) return error.BadNames;
         }
@@ -972,7 +973,7 @@ fn readCsvImpl(a: std.mem.Allocator, bytes: []const u8, opts: CsvReadOptions, ty
     const sel = try a.alloc(usize, width);
     var nsel: usize = 0;
     if (opts.columns) |want| {
-        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        var index: keyedhash.StringMap(usize) = .empty;
         for (names, 0..) |n, i| try index.put(a, n, i);
         const take = try a.alloc(bool, width);
         @memset(take, false);

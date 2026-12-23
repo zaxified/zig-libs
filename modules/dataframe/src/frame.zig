@@ -10,6 +10,8 @@
 //! text and `.timestamp` stays int.
 
 const std = @import("std");
+const keys = @import("keys.zig");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const Value = vm.Value;
 const Column = vm.Column;
@@ -458,30 +460,41 @@ pub fn copyValue(a: std.mem.Allocator, v: Value, depth: u8) std.mem.Allocator.Er
 pub fn encodeCategorical(a: std.mem.Allocator, col: ColumnData, len: usize) error{ OutOfMemory, TooLarge }!ColumnData {
     if (col == .categorical or col == .nulls) return col; // no cell: no storage, as everywhere
     if (len > std.math.maxInt(u32)) return error.TooLarge;
-    var map: std.StringHashMapUnmanaged(u32) = .empty;
-    defer map.deinit(a);
-    var distinct: std.ArrayList([]const u8) = .empty;
-    defer distinct.deinit(a);
+    // The texts of the text cells, and each one's row. They go through the
+    // module's factorizer (seeded per call, its collision work capped), not a
+    // `std` hash table: the values are data, and std's hash can be made to
+    // collide, which cost the square of their number.
+    var texts: std.ArrayList([]const u8) = .empty;
+    defer texts.deinit(a);
+    try texts.ensureTotalCapacity(a, len);
     const codes = try a.alloc(u32, len);
     var valid: ?[]u64 = null;
     for (codes, 0..) |*code, ri| {
         const v = col.get(ri);
-        if (v != .text) {
-            code.* = 0;
-            if (valid == null) {
-                const bits = try a.alloc(u64, (len + 63) / 64);
-                @memset(bits, ~@as(u64, 0));
-                valid = bits;
-            }
-            valid.?[ri / 64] &= ~(@as(u64, 1) << @intCast(ri % 64));
+        code.* = 0;
+        if (v == .text) {
+            texts.appendAssumeCapacity(v.text);
             continue;
         }
-        const gop = try map.getOrPut(a, v.text);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(distinct.items.len);
-            try distinct.append(a, v.text);
+        if (valid == null) {
+            const bits = try a.alloc(u64, (len + 63) / 64);
+            @memset(bits, ~@as(u64, 0));
+            valid = bits;
         }
-        code.* = gop.value_ptr.*;
+        valid.?[ri / 64] &= ~(@as(u64, 1) << @intCast(ri % 64));
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const fac = try keys.factorizeTexts(arena.allocator(), texts.items);
+    var distinct: std.ArrayList([]const u8) = .empty;
+    defer distinct.deinit(a);
+    try distinct.ensureTotalCapacity(a, fac.firsts.len);
+    for (fac.firsts) |f| distinct.appendAssumeCapacity(texts.items[f]);
+    var at_text: usize = 0;
+    for (codes, 0..) |*code, ri| {
+        if (valid) |bits| if ((bits[ri / 64] >> @intCast(ri % 64)) & 1 == 0) continue;
+        code.* = fac.ids[at_text];
+        at_text += 1;
     }
     // Codes by first appearance → codes by lexical rank.
     const n = distinct.items.len;
@@ -658,7 +671,7 @@ fn bigBlockFree(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret: usi
 /// `Frame.columnIndex` per name is quadratic in the width, and a `pivot` or a `transpose`
 /// makes frames of millions of columns. Of equal names the first wins, as `columnIndex`.
 pub const NameIndex = struct {
-    map: std.StringHashMapUnmanaged(usize) = .empty,
+    map: keyedhash.StringMap(usize) = .empty,
     columns: []const Column = &.{},
 
     pub fn init(a: std.mem.Allocator, columns: []const Column) std.mem.Allocator.Error!NameIndex {
@@ -1100,3 +1113,40 @@ pub const Series = struct {
         return n;
     }
 };
+
+test "hash flooding: names and categories from data do not go into std's fixed hash" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 2000;
+    // Texts that share the low 12 bits of the unseeded Wyhash these maps used.
+    const columns = try a.alloc(Column, n);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &name) & 0xfff != 0) continue;
+        columns[have] = .{ .name = try a.dupe(u8, &name), .type = .int };
+        have += 1;
+    }
+
+    keyedhash.test_compares = 0;
+    var index = try NameIndex.init(a, columns);
+    defer index.deinit(a);
+    for (columns, 0..) |c, at| try std.testing.expectEqual(@as(?usize, at), index.get(c.name));
+    try std.testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 2 * n);
+
+    const cells = try a.alloc(Value, n);
+    for (cells, columns) |*v, c| v.* = .{ .text = c.name };
+    const col = try columnFromCells(a, cells);
+    keys.test_text_factorized = 0;
+    const cat = try encodeCategorical(a, col, n);
+    try std.testing.expectEqual(@as(usize, n), keys.test_text_factorized);
+    for (cells, 0..) |v, ri| try std.testing.expectEqualStrings(v.text, cat.get(ri).text);
+}

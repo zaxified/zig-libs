@@ -10,6 +10,7 @@
 //! the output column. Original work of the zig-libs authors (MIT).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const keys = @import("keys.zig");
@@ -736,13 +737,13 @@ pub fn setCell(a: std.mem.Allocator, x: Value, y: Value, op: SetOp) Error!Value 
         }
     };
     // Membership of each side, then the output in two passes (x's elements, y's).
-    var in_x: std.StringHashMapUnmanaged(void) = .empty;
+    var in_x: keyedhash.StringMap(void) = .empty;
     defer in_x.deinit(a);
-    var in_y: std.StringHashMapUnmanaged(void) = .empty;
+    var in_y: keyedhash.StringMap(void) = .empty;
     defer in_y.deinit(a);
     for (0..nx) |i| try in_x.put(a, key.of(buf.items, offs, i), {});
     for (0..ny) |i| try in_y.put(a, key.of(buf.items, offs, nx + i), {});
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     var out: std.ArrayList(Value) = .empty;
     defer out.deinit(a);
@@ -931,7 +932,7 @@ fn hasDuplicate(a: std.mem.Allocator, names: []const []const u8) Error!bool {
         for (names, 0..) |nm, i| for (names[0..i]) |prev| if (std.mem.eql(u8, nm, prev)) return true;
         return false;
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (names) |nm| if ((try seen.getOrPut(a, nm)).found_existing) return true;
     return false;
