@@ -164,6 +164,7 @@ const World = struct {
             },
             .duplicate => e.duplicates += 1,
             .too_old => e.too_old += 1,
+            .discarded => unreachable,
         }
         try w.pump(sim, h.flow, @intCast(node));
     }

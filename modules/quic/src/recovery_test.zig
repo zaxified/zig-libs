@@ -1248,3 +1248,22 @@ test "reserve makes room for a whole batch" {
     try check.invariants(&s.r, &s.l);
     try testing.expectError(error.OutOfMemory, s.r.reserve(s.gpa, .application, std.math.maxInt(usize)));
 }
+
+test "a discarded space takes nothing any more" {
+    var s: Subject = .init(testing.allocator, .{ .side = .client, .seed = @splat(1) });
+    defer s.deinit();
+    _ = try s.send(.initial, .{});
+    _ = s.r.packetReceived(s.now, .initial, 0, true, .not_ect);
+    s.r.handshakeKeysInstalled(s.now);
+    try s.r.discardSpace(s.gpa, s.now, .initial, &s.l);
+    const timer = s.r.nextTimeout();
+    // Old numbers are not new again.
+    try testing.expectEqual(.discarded, s.r.packetReceived(s.now, .initial, 0, true, .not_ect));
+    try testing.expect(!s.r.ackPending(.initial) and !s.r.ackDue(.initial));
+    try testing.expectError(error.SpaceDiscarded, s.send(.initial, .{}));
+    _ = s.l.fates.pop();
+    const out = try s.ackOne(.initial, 0, 0);
+    try testing.expectEqual(@as(usize, 0), out.acked);
+    try testing.expectEqual(timer, s.r.nextTimeout());
+    try check.invariants(&s.r, &s.l);
+}

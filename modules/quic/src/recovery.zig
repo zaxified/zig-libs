@@ -154,6 +154,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         const PacketSpace = struct {
             sent: Table = .empty,
+            /// The keys are gone: nothing happens in this space any more.
+            discarded: bool = false,
             next: u64 = 0,
             skips: ?Skips = null,
             largest_acked: ?u62 = null,
@@ -256,6 +258,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// of memory. It holds until the next call that settles packets (`ackReceived`,
         /// `handleTimeout`, the events of the connection), which may give memory back.
         pub fn reserve(r: *Self, gpa: Allocator, space: Space, count: usize) error{OutOfMemory}!void {
+            if (r.at(space).discarded) return;
             return r.at(space).sent.reserve(gpa, count);
         }
 
@@ -283,8 +286,9 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// Report every packet, those with nothing but an ACK too, before it leaves. On an error
         /// nothing has changed and the packet must not leave. `WrongPacketNumber`: `p.number` is not
         /// the next one of this space, a mistake of the caller: close the connection.
-        pub fn packetSent(r: *Self, gpa: Allocator, now: Instant, space: Space, p: Sent) error{ OutOfMemory, PacketNumbersExhausted, WrongPacketNumber }!void {
+        pub fn packetSent(r: *Self, gpa: Allocator, now: Instant, space: Space, p: Sent) error{ OutOfMemory, PacketNumbersExhausted, WrongPacketNumber, SpaceDiscarded }!void {
             const s = r.at(space);
+            if (s.discarded) return error.SpaceDiscarded;
             const pn = try r.nextPacketNumber(space);
             if (p.number != pn) return error.WrongPacketNumber;
             const tracked = p.ack_eliciting or p.in_flight;
@@ -330,6 +334,7 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
 
         /// A packet was authenticated. Process its frames only if this says `.new`.
         pub fn packetReceived(r: *Self, now: Instant, space: Space, pn: u62, ack_eliciting: bool, ecn: Ecn) ack_tracker.Reception {
+            if (r.at(space).discarded) return .discarded;
             return switch (space) {
                 .application => r.received.received(now, pn, ack_eliciting, ecn),
                 else => r.received_early[@backingInt(space)].received(now, pn, ack_eliciting, ecn),
@@ -389,6 +394,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         /// settled at once and gone, so no frame walks over them again.
         pub fn ackReceived(r: *Self, gpa: Allocator, now: Instant, space: Space, ack: *const frame.Ack, handler: anytype) error{ ProtocolViolation, OutOfMemory }!Outcome {
             const s = r.at(space);
+            // Late, and about packets nobody follows any more.
+            if (s.discarded) return .{};
             if (bounds.never_sent and ack.largest >= s.next) return error.ProtocolViolation;
             if (bounds.skipped) if (s.skips) |*k| {
                 var it = ack.ranges();
@@ -746,10 +753,13 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         }
 
         /// The keys of Initial or Handshake are gone (RFC 9002 §6.4). The space is empty after it,
-        /// also after `OutOfMemory`.
+        /// also after `OutOfMemory`, and every later call on it does nothing: a packet for it is
+        /// `.discarded`, an ACK is ignored, `packetSent` says `SpaceDiscarded`.
         pub fn discardSpace(r: *Self, gpa: Allocator, now: Instant, space: Space, handler: anytype) error{OutOfMemory}!void {
             const s = r.at(space);
+            if (s.discarded) return;
             defer {
+                s.discarded = true;
                 s.sent.deinit(gpa);
                 switch (space) {
                     .application => r.received = .init(r.received.max_delay),

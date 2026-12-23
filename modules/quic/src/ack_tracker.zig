@@ -29,6 +29,8 @@ pub const Reception = enum {
     duplicate,
     /// Below the numbers that are remembered: discard it too, nobody knows whether it is new.
     too_old,
+    /// The space is gone with its keys (`recovery` says this, never the tracker): discard it.
+    discarded,
 };
 
 pub const Written = struct { len: usize, largest: u62 };

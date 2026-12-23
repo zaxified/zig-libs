@@ -43,6 +43,7 @@ const Label = enum {
     path_given_up,
     end_of_time,
     end_of_numbers,
+    discarded,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -115,9 +116,10 @@ const World = struct {
             .mtu_probe = src.index(8) == 0,
             .record = record,
         }) catch |err| switch (err) {
-            error.OutOfMemory => {
-                mark(.no_memory);
-                _ = w.l.fates.pop();
+            error.OutOfMemory, error.SpaceDiscarded => {
+                if (err == error.OutOfMemory) mark(.no_memory) else mark(.discarded);
+                if ((err == error.SpaceDiscarded) != w.r.spaces[@backingInt(s)].discarded) return error.WrongRefusal;
+                if (in_flight) _ = w.l.fates.pop();
                 if (w.r.spaces[@backingInt(s)].next != before) return error.FailureChangedSomething;
                 return;
             },
@@ -202,7 +204,10 @@ const World = struct {
                 return;
             },
         };
-        if (expected == false) return error.LiePassed;
+        // Of a discarded space nothing is looked at, true or not.
+        if (sp.discarded) {
+            if (out.acked != 0 or out.lost != 0) return error.DiscardedSpaceUsed;
+        } else if (expected == false) return error.LiePassed;
         if (out.acked > 0) mark(.acked);
         if (out.lost > 0) mark(.lost);
         if (out.lost != w.l.count(.lost) - lost) return error.LossesMiscounted;
@@ -251,9 +256,10 @@ const World = struct {
                 .new => if (!w.r.ackPending(s)) return error.NothingPending,
                 .duplicate => mark(.duplicate),
                 .too_old => mark(.too_old),
+                .discarded => mark(.discarded),
             }
         }
-        if (src.index(3) == 0) return;
+        if (src.index(3) == 0 or w.r.spaces[@backingInt(s)].discarded) return;
         var buf: [300]u8 = undefined;
         const room = if (src.index(2) == 0) buf.len else src.index(80);
         const w2 = w.r.writeAck(w.now, s, buf[0..room]) orelse {
