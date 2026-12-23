@@ -339,6 +339,7 @@ Every one of the 305 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `json5` | — | compiles | — |
 | `jsontext` | compiles | compiles | — |
 | `l2disco` | compiles | — | — |
+| `labelsheet` | — | compiles | — |
 | `localeid` | compiles | compiles | compiles |
 | `mcp` | — | compiles | — |
 | `minisign` | — | compiles | — |
@@ -728,6 +729,7 @@ Every one of the 305 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`jinja`](modules/jinja/README.md) | 3 (S,P) | Jinja2-compatible template engine — expressions, control flow, template inheritance/macros/imports, over a symlink-contained loader. | any | unitext, jsontext |
 | [`json5`](modules/json5/README.md) | 1 | Single-pass JSON5→JSON preprocessor (comments, unquoted keys, trailing commas, single-quoted strings, JSON5 numbers, line continuations). | any | jsontext |
 | [`jsontext`](modules/jsontext/README.md) | 2 (S,E,P) | JSON text helpers: string-literal writer (RFC 8259 §7; U+FFFD / byte-escape / reject for ill-formed UTF-8, ASCII-only and HTML-safe options) and a string-aware nesting-depth prescan | any | — |
+| [`labelsheet`](modules/labelsheet/README.md) | 5 (H) | Label sheets: the measures of a sheet with a validity check, the page and position of the n-th label from any start position, across or down, with a printer offset, and a list of common A4 sheets. | any | — |
 | [`linkheader`](modules/linkheader/README.md) | 3 (S,E,P) | Web Linking (RFC 8288) `Link` header build + parse: every param (anchor/media/title*/extensions), RFC 8187 ext-values, unquote, RFC 3986 target resolution, `pagination` + `find(rel)`; zero-alloc, injection-safe builder. | any | — |
 | [`localeid`](modules/localeid/README.md) | 3 (S,P) | Locale names: BCP 47 and POSIX (`cs_CZ.UTF-8@euro`) to one canonical tag, and the CLDR 46 fallback chain (shorter names, parentLocales main and collations) a module walks against its own table; no allocation. | any | — |
 | [`lz4`](modules/lz4/README.md) | 3 (S) | LZ4 block and frame (.lz4) codec: fast greedy compressor with acceleration, bounded decompressor for frames (checksums, linked blocks, skippable, legacy) and raw blocks | any | — |
