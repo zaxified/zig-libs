@@ -186,7 +186,7 @@ test "sweep: the dealer refuses rounds out of order, and audits nothing before t
 }
 
 test "generators for no bits are empty however many parties are asked for" {
-    const parties = 1 << 40; // one walk over the chains per party would not end
+    const parties: usize = 1 << (@bitSizeOf(usize) - 24); // on 64 bits one walk over the chains per party would not end
     const gens = try Generators.initParties(talloc, 0, parties);
     defer gens.deinit(talloc);
     try testing.expectEqual(0, gens.g_vec.len);
