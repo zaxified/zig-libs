@@ -161,7 +161,8 @@ pub fn Reconciler(comptime Key: type, comptime Ctx: type) type {
 
         fn backoff(self: *Self, idx: u32, now: Instant) void {
             self.counters.retried += 1;
-            const failures = self.q.slotFailures(idx) + 1;
+            // Saturating: with `max_failures = 0` the streak has no end.
+            const failures = self.q.slotFailures(idx) +| 1;
             self.q.setSlotFailures(idx, failures);
 
             if (self.opts.max_failures != 0 and failures >= self.opts.max_failures) {
@@ -847,4 +848,17 @@ test "sweep: a reconciler with capacity 0 counts every key as rejected" {
     try std.testing.expectError(error.AtCapacity, r.enqueue(1));
     try std.testing.expectEqual(@as(u32, 0), r.tick(0).reconciled);
     try std.testing.expectEqual(@as(u64, 1), r.stats().rejected);
+}
+
+test "the failure streak saturates instead of overflowing with max_failures = 0" {
+    var rec = newRecorder();
+    defer rec.deinit();
+    var r = try R.init(testing.allocator, &rec, recorderFn, .{ .capacity = 2 });
+    defer r.deinit();
+    _ = try r.enqueue(1);
+    const idx = r.q.takeReady().?;
+    r.q.setSlotFailures(idx, std.math.maxInt(u32));
+    r.apply(idx, 0, .requeue);
+    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), r.failuresOf(1));
+    try testing.expectEqual(@as(u64, 1), r.stats().retried);
 }

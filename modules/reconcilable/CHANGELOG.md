@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **Fix:** the reconciler's failure count saturates; it overflowed after 2^32 failures of one key with `max_failures = 0`. Documented at `slotKey` and `Options.backoff`: the index and factor contracts.
 - **2026-12-22** — **Fix (BEHAVIOURAL):** capacity 0 is accepted by the three queue and
   reconciler `init`s (every insert then reports a full queue) instead of asserting;
   `finish` with a wrong or idle slot does nothing; the slot accessors return 0 / do nothing

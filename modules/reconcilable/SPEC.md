@@ -361,10 +361,9 @@ indexes, overflowing arithmetic and unbounded loops. Fixed: (1, MED) capacity 0 
 `setSlotFailures` indexed past the table. The module holds no sketches. Delta mutation of the changed lines: 6
 of 6 killed.
 
+**Slot indices and the retry policy (2026-12-23).** `slotKey` returns a key, so it has no value for a foreign index: the index must be one `takeReady` handed out, stated at the function. A `factor` or `jitter_factor` that `resilience.Retry` refuses is a configuration error that panics there; checking it in `init` would add an error member for a value written in source. The failure streak saturates.
+
 ## Backlog / deferred
 
 None open.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `slotKey` with an index past the table is still out of bounds (it has no value to return).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** The failure count overflows after 2^32 failures when `max_failures` is 0.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** The retry policy panics on a factor or jitter factor its own configuration refuses.

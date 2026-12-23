@@ -329,6 +329,10 @@ pub fn WorkQueue(comptime Key: type) type {
             return self.slots[self.heap[0]].due_at;
         }
 
+        /// The key of slot `idx`. `idx` must be one `takeReady` handed out:
+        /// there is no value to return for another, so an index outside the
+        /// table is a panic in safe builds and undefined behaviour otherwise,
+        /// and an idle slot inside it yields a stale key.
         pub fn slotKey(self: *const Self, idx: u32) Key {
             return self.slots[idx].key;
         }
