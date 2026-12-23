@@ -542,20 +542,27 @@ pub const Cache = struct {
     /// Called by `refresh` before it refuses with `CacheFull`; public so an
     /// operator with its own maintenance tick can reclaim earlier.
     pub fn evictExpired(self: *Cache, now_unix: i64) usize {
-        var victims: std.ArrayList(CacheKey) = .empty;
-        defer victims.deinit(self.gpa);
-        var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            if (now_unix > kv.value_ptr.next_update_unix) {
-                // On allocation failure, evict what was collected so far: a
-                // partial reclaim is correct, just less of it.
-                victims.append(self.gpa, kv.key_ptr.*) catch break;
+        // Allocates nothing, so the reclaim is complete also when memory has
+        // run out: the map may not be modified under its iterator, so victims
+        // are gathered a batch at a time and the walk starts over while a
+        // batch comes back full.
+        var batch: [32]CacheKey = undefined;
+        var evicted: usize = 0;
+        while (true) {
+            var n: usize = 0;
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                if (now_unix <= kv.value_ptr.next_update_unix) continue;
+                batch[n] = kv.key_ptr.*;
+                n += 1;
+                if (n == batch.len) break;
             }
+            for (batch[0..n]) |k| {
+                if (self.entries.fetchRemove(k)) |old_entry| self.gpa.free(old_entry.value.response_der);
+            }
+            evicted += n;
+            if (n < batch.len) return evicted;
         }
-        for (victims.items) |k| {
-            if (self.entries.fetchRemove(k)) |old_entry| self.gpa.free(old_entry.value.response_der);
-        }
-        return victims.items.len;
     }
 
     /// Drop any cached response for `subject_cert_der`, returning whether
@@ -2066,4 +2073,23 @@ test "httpFetch: a canceled body wait under body_timeout_ms is error.Canceled, n
     const result = fut.cancel(io);
     try testing.expect(reached);
     try testing.expectError(error.Canceled, result);
+}
+
+test "evictExpired reclaims every expired entry, over several batches, without allocating" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const gpa = failing.allocator();
+    var cache = Cache.init(gpa, undefined, .{ .max_entries = 200 });
+    defer cache.deinit();
+    var i: u8 = 0;
+    while (i < 100) : (i += 1) {
+        try cache.entries.put(gpa, @splat(i), .{
+            .response_der = try gpa.dupe(u8, "r"),
+            .this_update_unix = 0,
+            .next_update_unix = if (i < 90) 10 else 1000,
+        });
+    }
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectEqual(@as(usize, 90), cache.evictExpired(11));
+    try std.testing.expectEqual(@as(usize, 10), cache.entries.count());
 }

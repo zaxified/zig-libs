@@ -302,7 +302,7 @@ Attribution: none required (same reasoning as `ocsp`'s `NOTICE` — a black-box 
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Cache.evictExpired` (`src/root.zig`, the `victims.append(...) catch break`) swallows an allocation failure and reclaims only what it had collected; the next `refresh` may then answer `CacheFull` although expired entries remain. No panic or leak, documented in the code; a retry reclaims the rest.
+Nothing is open.
 
 ## Anchoring
 
