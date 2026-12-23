@@ -429,3 +429,13 @@ test "loop transport: a broadcast counts as a datagram sent" {
     try testing.expectEqual(@as(usize, 1), b.pending());
     try testing.expectEqual(@as(usize, 0), a.pending());
 }
+
+test "a LoopNetwork takes as many endpoints as it holds" {
+    var net: LoopNetwork = .{};
+    var eps: [8]LoopTransport = undefined;
+    for (&eps) |*ep| {
+        ep.* = .init(.{ .ip = @splat(0) });
+        net.attach(ep);
+    }
+    try std.testing.expectEqual(eps.len, net.count);
+}
