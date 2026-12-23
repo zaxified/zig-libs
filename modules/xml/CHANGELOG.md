@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL, not breaking:** `Options.max_elements` counts comments, processing instructions and CDATA sections as well as elements. They were free, so 4 MiB of `x<!---->` in one element passed any limit and built a 550 MB tree; a caller that lowered the limit against such input was not protected. A document with more of them than the limit is `TooManyElements` now. The memory per counted node (up to 1.2 KB) is documented at the option.
 - **2026-12-23** — **BEHAVIOURAL, not breaking:** `writeElement` and `writeDocument` refuse a hand-built tree whose element, attribute or namespace prefix name is not an NCName (`InvalidName`). They wrote it as it was, so a name such as `e><script` became markup. A tree from `parse` is written as before.
 - **2026-12-23** — **ADDITIVE:** `xml.Reader` (`xml.reader`), a pull reader over a `std.Io.Reader`: one event at a time, no tree, memory bounded by its options, so a document larger than memory can be read. Same verdicts as `parse` with `utf8_only`, except that duplicate IDs are not reported and elements are not counted. Its events come before the document is known to be well-formed.
 - **2026-12-23** — **BEHAVIOURAL, not breaking:** the part of a name after the colon must start like a name (Namespaces in XML 1.0 [4] NCName): `<a:1b xmlns:a="u"/>`, an attribute `a:-c` and a declaration `xmlns:1a` are `InvalidName` now. They were accepted, while libxml2 and expat refuse all three.

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-04 · mutation 2026-12-15 (364/387, 23 eq) · src 09bbec28cac3a588
 
-**Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted; one LOW note in the backlog)
+**Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted)
 
 **Performance:** not measured
 
@@ -161,7 +161,7 @@ these are canonicalization policy, not infoset data.
 | **Entity-expansion DoS** (billion laughs / quadratic blowup) | Under the default `.reject` and under `.ignore`, user-defined general entities are **never expanded**: only the 5 predefined + numeric refs; a custom `&lol3;` is undefined ⇒ `UndefinedEntity` (or `DoctypeForbidden`). Under the opt-in `.internal_entities` they expand, within one budget charged per byte AND per reference (`max_entity_expansion`, 1 MiB) and a depth cap (`max_entity_depth`, 8) ⇒ `EntityLimit`; loops ⇒ `EntityLoop`; external/parameter entities never read. | `security billion-laughs: *`, `entities: limits are exact`, `entities: references to EMPTY text still spend the budget`, core vector "billion laughs" |
 | **Adversarial nesting / stack exhaustion** | Element depth capped at `Options.max_depth` (default 256); the parser uses an explicit heap stack (no native recursion on nesting). | `security depth: *` (reject + positive control) |
 | **Pathological attribute counts** | Two separate bounds, because a count cap alone is **not** a CPU bound. (a) `Options.max_attributes` (default 4096) ⇒ `TooManyAttributes`. (b) Per-element duplicate detection — duplicate attributes, duplicate namespace declarations, and prefix resolution — is O(k), not O(k²): above `dup_scan_threshold` entries each runs through a hash set instead of rescanning the list. (c) `Element.resolveNs` — the same resolution reached as a *public* call rather than through the parser — is bounded by the same index plus a scope chain that skips non-declaring ancestors, so a consumer resolving one prefix per attribute does not reintroduce the quadratic. | `security bounds: too many attributes`, `security bounds: per-element duplicate detection is linear in k`, `complexity: Element.resolveNs is O(1) in depth and in declaration count` |
-| **Breadth / tree size** | `Options.max_depth` bounds nesting and nothing about breadth: a flat document of tiny elements is the cheap shape, and a caller who bounds the SOURCE has not bounded the TREE. `Options.max_elements` (default 1,048,576) caps the number of elements ⇒ `TooManyElements`. The default is generous, not tight: a caller facing untrusted input should set it far lower. | `TEETH: max_elements bounds BREADTH, which max_depth does not` |
+| **Breadth / tree size** | `Options.max_depth` bounds nesting and nothing about breadth: a flat document of tiny elements is the cheap shape, and a caller who bounds the SOURCE has not bounded the TREE. `Options.max_elements` (default 1,048,576) caps the number of elements, comments, processing instructions and CDATA sections together (text runs are then at most twice that plus one) ⇒ `TooManyElements`. The default is generous, not tight: a caller facing untrusted input should set it far lower. | `TEETH: max_elements bounds BREADTH, which max_depth does not`, `max_elements counts comments, processing instructions and CDATA sections too` |
 | **Oversized names** | `Options.max_name_len` (default 1 MiB) ⇒ `NameTooLong`. | (bound enforced in `parseNameRaw`) |
 | **Signature-wrapping via duplicate IDs** | Duplicate ID values ⇒ `DuplicateId`. | `security: duplicate ID rejected` |
 | **Invalid input** | Whole input must be valid UTF-8; numeric char refs bounded to valid XML scalar values; malformed markup ⇒ typed errors, **never a panic**. | `security: invalid UTF-8`, `char ref out of range`, the not-wf suite |
@@ -348,10 +348,7 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
 
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `Options.max_elements` (default 1<<20) counts elements only; comments,
-  processing instructions and text nodes are not counted, so one source byte can cost up to ~6 bytes of tree and the
-  peak for a default-limit document is ~350 MiB (documented at `Options`). A caller that parses untrusted input should
-  also bound the input length and lower `max_elements`.
+None at present.
 
 ## Roadmap
 
@@ -364,4 +361,5 @@ iterator, `isNameStartChar`/`isNameChar`/`isXmlChar`, the streaming `Writer` and
 invariants the caller code establishes a few lines above (not data); `decodeReference` and the character-reference value
 use `std.math.mul`/`add`; entity expansion is charged per byte (`chargeEntity`), nested to depth 8 with a 16-entry chain;
 UTF-16 and Latin-1 transcoding, DOCTYPE skipping and the tree walks are linear and iterative. No MED finding; two LOW
-notes: the writer's is fixed since 2026-12-23 (it checks the names of a hand-built tree), the other is in the backlog. No source change, so no mutation run: the source hash is unchanged.
+notes were settled on 2026-12-23 (both fixed: `max_elements` counts comments, processing instructions and CDATA sections too,
+the writer checks the names of a hand-built tree). No source change, so no mutation run: the source hash is unchanged.

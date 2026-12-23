@@ -59,8 +59,8 @@ const bytes = target.?.span.slice(source);
 - **Billion-laughs-proof**: by default no user-defined general entities; only
   the 5 predefined entities + numeric character references expand (the opt-in
   `.internal_entities` below is bounded by a depth cap and one expansion budget).
-- **Bounded**: `max_depth` (256), `max_elements` (1 Mi — generous; set it far
-  lower for untrusted input), `max_attributes` (4096), `max_name_len` (1 MiB),
+- **Bounded**: `max_depth` (256), `max_elements` (1 Mi elements, comments,
+  PIs and CDATA sections — generous; set it far lower for untrusted input), `max_attributes` (4096), `max_name_len` (1 MiB),
   numeric refs bounded to valid Unicode; input checked as valid UTF-8 up front
   (after transcoding, for the other encodings).
 - **Signature-wrapping guard**: duplicate ID values ⇒ `error.DuplicateId`.

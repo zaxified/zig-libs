@@ -453,7 +453,9 @@ pub const Options = struct {
     /// Maximum element nesting depth (root = depth 1). Guards against stack /
     /// resource exhaustion from adversarial nesting.
     max_depth: usize = 256,
-    /// Maximum number of ELEMENTS in the document.
+    /// Maximum number of elements, comments, processing instructions and CDATA
+    /// sections in the document, together. Text is not counted and need not be:
+    /// `n` of those have at most `2n + 1` runs of text between them.
     ///
     /// ⚠ `max_depth` bounds nesting and bounds nothing about breadth. A flat
     /// document is the cheap shape: `<a/>` repeated is 4 source bytes per
@@ -472,13 +474,11 @@ pub const Options = struct {
     ///
     /// 1,048,576 is generous for every document this repo parses (a SAML
     /// response is hundreds of elements) while keeping the worst case
-    /// **bounded rather than unbounded**. ⚠ That worst case is higher than
-    /// the three-row table above might suggest by extrapolation: it is NOT
-    /// ~160 MB. Measured directly at the cap (peak LIVE bytes, `page_allocator`,
-    /// ReleaseFast, one well-formed `<r>`-wrapped document of exactly
-    /// 1,048,576 elements, 4,194,307 B source): **367,223,862 B (~350 MiB)**.
+    /// **bounded rather than unbounded**. Measured the same way at the cap: up to 1.2 KB per
+    /// counted node (`<a/>x` and `x<!---->`, repeated), so 1.24 GB for the
+    /// default, from 5 MB of source, and 9.5 MB for 8192. Attributes add to it.
     /// A caller facing untrusted input should set it far lower — `saml` sets
-    /// 8192.
+    /// 8192. For a document too large for a tree there is `Reader`.
     max_elements: usize = 1 << 20,
     /// Maximum number of attributes on a single element.
     max_attributes: usize = 4096,
@@ -521,7 +521,7 @@ pub const ParseError = error{
     UnsupportedEncoding,
     UnsupportedVersion,
     MaxDepthExceeded,
-    /// More elements than `Options.max_elements`.
+    /// More nodes than `Options.max_elements`.
     TooManyElements,
     MalformedComment,
     MalformedPI,
@@ -754,7 +754,8 @@ const Parser = struct {
     /// A DOCTYPE declaration has been read (a document has at most one).
     doctype_seen: bool = false,
     /// Elements seen so far — the breadth counterpart to `stack.items.len`.
-    n_elements: usize = 0,
+    /// Nodes counted against `Options.max_elements`.
+    n_nodes: usize = 0,
     source_encoding: SourceEncoding = .utf8,
     /// An attribute value with nothing to expand or normalize is returned as
     /// a slice of `src` instead of a copy. For `reader.zig`; the attribute
@@ -1181,6 +1182,7 @@ const Parser = struct {
 
     // ── comment / PI / CDATA ────────────────────────────────────────────────
     fn parseComment(self: *Parser) ParseError!Child {
+        try self.countNode();
         const start = self.i;
         self.i += "<!--".len;
         const body_start = self.i;
@@ -1199,6 +1201,7 @@ const Parser = struct {
     }
 
     fn parsePi(self: *Parser) ParseError!Child {
+        try self.countNode();
         const start = self.i;
         self.i += 1; // '?'  (we entered at '<', so consume '<?')
         self.i += 1;
@@ -1236,6 +1239,7 @@ const Parser = struct {
     }
 
     fn parseCData(self: *Parser) ParseError!void {
+        try self.countNode();
         const start = self.i;
         self.i += "<![CDATA[".len;
         const body_start = self.i;
@@ -1332,6 +1336,13 @@ const Parser = struct {
         self.i = semi + 1;
     }
 
+    /// The breadth guard, for every node that is not text: see
+    /// `Options.max_elements`.
+    fn countNode(self: *Parser) ParseError!void {
+        self.n_nodes += 1;
+        if (self.n_nodes > self.opts.max_elements) return error.TooManyElements;
+    }
+
     // ── start tag ───────────────────────────────────────────────────────────
     fn parseStartTag(self: *Parser, root: *?*Element) ParseError!void {
         const start = self.i;
@@ -1340,10 +1351,8 @@ const Parser = struct {
 
         // depth guard (root = depth 1)
         if (self.stack.items.len + 1 > self.opts.max_depth) return error.MaxDepthExceeded;
-        // breadth guard — see `Options.max_elements`. `max_depth` bounds one
-        // and says nothing about the other.
-        self.n_elements += 1;
-        if (self.n_elements > self.opts.max_elements) return error.TooManyElements;
+        // `max_depth` says nothing about breadth.
+        try self.countNode();
 
         var raw: std.ArrayList(RawAttr) = .empty;
         defer raw.deinit(self.a);
@@ -3254,4 +3263,22 @@ test "TEETH: max_elements bounds BREADTH, which max_depth does not" {
     try testing.expectError(error.TooManyElements, parse(gpa, buf.items, .{ .max_depth = 2, .max_elements = 64 }));
     var deep_ok = try parse(gpa, buf.items, .{ .max_depth = 2, .max_elements = 65 });
     defer deep_ok.deinit();
+}
+
+test "max_elements counts comments, processing instructions and CDATA sections too" {
+    // They were free: 4 MiB of `x<!---->` passed the default cap as one element
+    // and built a 550 MB tree.
+    const gpa = testing.allocator;
+    for ([_][]const u8{
+        "<r>x<!---->y<!---->z</r>",
+        "<r>x<?p?>y<?p d?>z</r>",
+        "<r>x<![CDATA[]]>y<![CDATA[]]>z</r>",
+        "<!----><r/><!---->",
+        "<?p?><r/><?p?>",
+        "<r><!----><a/></r>",
+    }) |s| {
+        try testing.expectError(error.TooManyElements, parse(gpa, s, .{ .max_elements = 2 }));
+        var doc = try parse(gpa, s, .{ .max_elements = 3 });
+        doc.deinit();
+    }
 }
