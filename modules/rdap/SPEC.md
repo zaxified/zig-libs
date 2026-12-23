@@ -86,7 +86,7 @@ Re-run 2026-09-30 per `SURVEY-PLAYBOOK.md` (first pass: the 2026-08-22 pilot, wh
   (default `https://data.iana.org/rdap/`, caller configuration, not registry content), so `DestinationPolicy` does
   not gate it; the URLs it returns are still untrusted input for `Client`'s policy.
 
-**Object members (2026-12-23).** `parseResponse` and `parseBootstrap` run `jsontext.checkLimits` (1000 members per object, sum of members² at most 4e8) before the parse: `std.json`'s object map has a fixed hash seed. The module bounds no length; the caller does.
+**Object members (2026-12-23).** `parseResponse` and `parseBootstrap` run `jsontext.checkLimits` (1000 members per object, sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap)) before the parse: `std.json`'s object map has a fixed hash seed. The module bounds no length; the caller does.
 
 **Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 

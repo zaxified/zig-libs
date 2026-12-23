@@ -145,7 +145,7 @@ placement).
   on fully attacker-controlled input (the header segment) before any crypto
   or authentication has run.
 - Object members: `header.parse` and `decryptJson` refuse, before `std.json` parses, an object of more than 1000 members
-  or a sum of members² over 4e8 (`jsontext.checkLimits`, 2026-12-23): the parser's map has a fixed hash seed.
+  or a sum of members² over the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap) (`jsontext.checkLimits`, 2026-12-23): the parser's map has a fixed hash seed.
 - **Fail-closed authentication:** GCM tag mismatches return
   `error.AuthenticationFailed` and never write partial/garbage plaintext to
   the caller-visible result (std's `aead.decrypt` itself does not write on

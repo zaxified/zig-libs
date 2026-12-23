@@ -108,7 +108,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Verified-token cache:** `VerifiedCache(Value)` in `cache.zig`, opt-in. See § "Verified-token cache"
   below for the argument that a hit answers exactly what verifying again would.
 
-**Object members (2026-12-23).** Every JSON parse of outside text is preceded by `jsontext.checkLimits` (1000 members per object, sum of members² at most 4e8): `std.json`'s object map has a fixed hash seed.
+**Object members (2026-12-23).** Every JSON parse of outside text is preceded by `jsontext.checkLimits` (1000 members per object, sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap)): `std.json`'s object map has a fixed hash seed.
 
 **Mutation delta (2026-12-23):** 5 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 

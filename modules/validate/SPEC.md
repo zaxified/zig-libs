@@ -50,7 +50,7 @@ yields a clean `too_deep`/`array_too_large`/`too_many_fields`/`too_many_nodes` e
 an OOM. Hash flooding (colliding keys in `std.json`'s fixed-seed map): the member and node caps together bound the
 sum of members² at 1,000 × 1,000,000 = 1e9 (about 2 s of one core at the defaults, on a body of about 11 MB; under the
 1 MiB `max_body_bytes` of the middleware about 0.2 s), so the module keeps its own scan and not `jsontext.checkLimits`
-(whose budget is 4e8); raising `max_object_members` or `max_total_nodes` raises that bound.
+(whose budget starts at 4e8); raising `max_object_members` or `max_total_nodes` raises that bound.
 Allocation: one arena per validation run, owned by the returned `Report` (`deinit` frees
 everything); codes are static strings, composed paths/messages live in the arena, simple paths borrow
 `Rule.field` — the schema must outlive the Report. Middleware state is immutable after init, shared

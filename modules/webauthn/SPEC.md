@@ -113,7 +113,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   after the key with ED clear, after signCount with AT and ED clear — is `error.TrailingData`: §6.1's
   layout is exact, and go-webauthn and python-fido2 both refuse it too.
 
-**Object members (2026-12-23).** `parseClientExtensionResults` runs `jsontext.checkLimits` (1000 members per object, sum of members² at most 4e8) before the parse: `std.json`'s object map has a fixed hash seed.
+**Object members (2026-12-23).** `parseClientExtensionResults` runs `jsontext.checkLimits` (1000 members per object, sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap)) before the parse: `std.json`'s object map has a fixed hash seed.
 
 **Mutation delta (2026-12-23):** 1 mutant over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
