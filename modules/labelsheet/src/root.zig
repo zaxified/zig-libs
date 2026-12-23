@@ -391,3 +391,45 @@ test "valid: each fault has its error" {
     s.pitch_x = 0;
     try s.valid();
 }
+
+test "valid: every size, margin and count is checked; a thousandth of a mm is forgiven" {
+    const good: Sheet = .{ .left = 5, .top = 5, .width = 50, .height = 20, .pitch_x = 50, .pitch_y = 22, .cols = 4, .rows = 10 };
+    const Case = struct { []const u8, f64, Error };
+    for ([_]Case{
+        .{ "height", 0, error.BadSize },
+        .{ "paper_width", 0, error.BadSize },
+        .{ "paper_height", 0, error.BadSize },
+        .{ "top", -1, error.BadSize },
+    }) |c| {
+        var s = good;
+        inline for (.{ "height", "paper_width", "paper_height", "top" }) |name| {
+            if (std.mem.eql(u8, c[0], name)) @field(s, name) = c[1];
+        }
+        try testing.expectError(c[2], s.valid());
+    }
+    var s = good;
+    s.rows = 0;
+    try testing.expectError(error.BadCount, s.valid());
+    s = good;
+    s.width = 1;
+    s.pitch_x = 1;
+    s.cols = max_across + 1;
+    try testing.expectError(error.BadCount, s.valid());
+    // Just under the size of a label is still no overlap.
+    s = good;
+    s.pitch_x = 49.9995;
+    s.pitch_y = 19.9995;
+    try s.valid();
+    // One row: its pitch is not read.
+    s = good;
+    s.rows = 1;
+    s.pitch_y = 0;
+    try s.valid();
+    // Just past the paper is still on it.
+    s = good;
+    s.paper_width = 5 + 3 * 50 + 50 - 0.0005;
+    s.paper_height = 5 + 9 * 22 + 20 - 0.0005;
+    try s.valid();
+    s.paper_width -= 0.001;
+    try testing.expectError(error.OffPaper, s.valid());
+}

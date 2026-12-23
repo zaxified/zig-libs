@@ -575,3 +575,44 @@ test "ticks and nice ends are those of D3 itself (frozen vectors, tools/d3_vecto
     try testing.expectEqual(@as(usize, 15), unstable);
     try testing.expectEqual(@as(usize, 2), rounded);
 }
+
+// ── edges that decide an answer ──
+
+test "a Step without ticks gives zero; a single zero needs no decimals" {
+    try testing.expectEqual(@as(i128, 0), t("0", "1", 0).at(0).raw);
+    try testing.expectEqual(@as(u8, 0), t("0", "0", 3).places());
+}
+
+test "band: a negative outer padding counts as none, no padding leaves no infinite step" {
+    try testing.expectEqual(@as(f64, 100), cs.Band.init(3, 0, 300, 0, -1).step);
+    const b = cs.Band.init(1, 0, 100, 1, 0);
+    try testing.expectEqual(@as(f64, 100), b.step);
+    try testing.expectEqual(@as(f64, 50), b.pos(0));
+}
+
+test "band hit: nothing at the far end, nothing for a step made by hand that goes back" {
+    try testing.expectEqual(@as(?usize, null), cs.Band.init(3, 0, 300, 0, 0).hit(300));
+    const back: cs.Band = .{ .step = -10, .width = 5, .start = 100, .n = 3, .reversed = false };
+    try testing.expectEqual(@as(?usize, null), back.hit(95));
+}
+
+test "dates: day 0 is no day, 10,000 periods are the most" {
+    try testing.expectError(error.InvalidDate, cs.dates(date(2026, 1, 0), date(2026, 1, 2), .day));
+    var it = try cs.dates(date(2000, 1, 1), date(2027, 5, 18), .day);
+    try testing.expectEqual(cs.max_periods, it.count());
+    _ = it.next();
+    try testing.expectError(error.TooMany, cs.dates(date(2000, 1, 1), date(2027, 5, 19), .day));
+}
+
+test "labelled: months in steps of two" {
+    const two: cs.DateStep = .{ .span = .month, .every = 2 };
+    try testing.expect(try cs.labelled(date(2026, 3, 1), .month, two));
+    try testing.expect(!try cs.labelled(date(2026, 2, 1), .month, two));
+}
+
+test "date step: half steps are for month and quarter data only, want is capped" {
+    try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 1 }, try cs.dateStep(date(2026, 1, 1), date(2026, 12, 31), 6, .day));
+    try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 1 }, try cs.dateStep(date(2026, 1, 1), date(2027, 3, 1), 3, .day));
+    try testing.expectEqual(cs.DateStep{ .span = .quarter, .every = 2 }, try cs.dateStep(date(2026, 1, 1), date(2027, 12, 31), 4, .quarter));
+    try testing.expectEqual(cs.DateStep{ .span = .year, .every = 10 }, try cs.dateStep(date(1, 1, 1), date(9999, 12, 31), std.math.maxInt(u32), .day));
+}
