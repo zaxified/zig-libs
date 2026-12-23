@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** test-only simulation rig in `src/sim/` (a
+  network over `netsim` with queue, ECN, damage and rebinding, invariants checked after every event,
+  a toy subject, an adversary with one script per transport attack, boundary tests for every invariant, reached from the test root only; described in the SPEC.
 - **2026-12-23** — `frame.Iterator.frameType` reads the type of the last frame when asked, instead
   of the iterator keeping it in a field.
 - **2026-12-23** — New module: the wire codecs of QUIC (RFC 9000, version 2 of RFC 9369): varints,

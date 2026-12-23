@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs only, no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (260/266, 6 eq) · src 5db40cee7518b286
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (260/266, 6 eq) · src a634e2ffac90ed57
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
@@ -131,6 +131,59 @@ empty-list guard of `rangesValid` (the writer refuses an empty list itself); `ma
 first pass got tests.
 **Mutation 2026-12-23, delta after review (40 mutants of the changed code):** 40 killed, 0 open; five survivors
 of the first pass (which error names an unusable packet cut short, and a Retry with a clear fixed bit) got tests.
+
+## Simulation rig (test only)
+
+`src/sim/` runs two ends of one connection, sans-I/O, over a simulated network and judges the run. Nothing in it
+is public; it is reached from the test root. There is no connection yet, so it is exercised by a toy subject
+(`toy.zig`: 1-RTT only, real packet codec and keys, reliable streams, ten and more planted defects behind a
+switch) and by an adversary (`adversary.zig`) that runs one script per transport attack (`scripts.zig`).
+
+**How to use it.**
+
+1. The subject has the shape written at the top of `sim/api.zig` and declares `caps` (uni streams, server
+   streams, borrowed writes, reset, stop sending). The rig builds its arguments as anonymous literals and reads
+   fields by name, so the real types fit if their names do; an endpoint that routes by connection ID needs a
+   wrapper that presents one connection. `init` gets an `api.Setup`: side, addresses, seed, time and the
+   `client_ctx` / `server_ctx` pointer of the options (certificates, configuration).
+2. `const Rig = @import("sim/rig.zig").Rig(Client, Server);` then
+   `var res = try Rig.expectClean(gpa, .{ .seed = seed, .profile = p, .workload = w });`. `run` instead of
+   `expectClean` returns the violation as a value. Profiles: `profiles.all` (clean, lossy, reorder, duplicate,
+   long_thin, short_fast, bufferbloat, blackout, rebind, marked, everything), or a `net.Profile` of your own.
+3. A workload that needs a capability a subject does not declare must be skipped by the test with a counted
+   message (`Rig.supports`); `run` asserts it.
+4. Invariants after every event: in flight equals the sum over sent packets (with `inspect`); at most three
+   times the received octets to an unvalidated client address; every octet read is the octet written; allocations
+   under `alloc_bound` (the peak, not what is held now); `event` and `transmit` end within `calls_max`;
+   `nextTimeout` is in the future or is handled; no stall longer than `stall_us` while data is expected. At the end:
+   all data arrived or a close was reported, both ends say `closed` within `close_within_us` of the close, no
+   timer is left, and nothing is leaked after `deinit`.
+5. A failure prints the seed, the profile, the invariant, the smallest list of impairments that still gives it
+   and the last events. `traceKeys` on the client type makes 1-RTT packets readable in that list.
+6. Environment: `QUIC_SIM_SEEDS=N` (seeds per profile; 3 by default), `QUIC_SIM_SEED=N`, `QUIC_SIM_PROFILE=name`,
+   `QUIC_SIM_STATS=1`, `QUIC_SIM_BENCH=N`. `run_test.zig` pins one fingerprint over the wire octets of many runs,
+   the same on every target and optimize mode: a change of the toy, the rig or the codecs that changes the wire
+   re-pins it.
+7. The adversary needs keys: it derives 1-RTT keys itself for the toy; for a connection with a handshake, give
+   it the handshake and 0-RTT keys through `adversary.Script.session`. Scripts marked `.connection` wait for a subject
+   that has the bound they test; run them by changing the mark.
+
+**Source re-pin 2026-12-23 (no run, `6ff5bb93aa085916` → `a634e2ffac90ed57`):** test files of the rig only: a reset is
+taken from its event too, `stays_open` no longer passes a server that closed without a word, the fragment script
+sends more ranges than any window allows.
+
+**Mutation 2026-12-23** of the network layer, the invariant checks and `scripts.verify` (151 mutants, the pinned
+fingerprint switched off): 149 killed, 2 equivalent (both cost-only, extra timer events), 0 open.
+
+**What it does not see.**
+
+- Amplification is judged from the wire, loosely: a datagram of the client that left after it had heard the
+  server from that address validates the address when it arrives. A subject that validates an address too early
+  inside that grey zone of RFC 9000 §8.1 passes; the connection needs a unit test for that.
+- After a change of the client's port or address a server cannot reach a client that has nothing to send. The toy
+  client keeps sending pings for this; a connection that relies on the peer to speak first stalls under `rebind`.
+- Only 1-RTT packets are decoded in the failure output.
+- The rig checks the reliability, bounds and termination of a subject, not the congestion behaviour.
 
 ## Performance
 
