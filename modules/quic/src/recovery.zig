@@ -72,7 +72,7 @@ const Skips = struct {
     const last_period = 128 * 1024;
     const never = std.math.maxInt(u64);
 
-    pub fn init(key: [16]u8) Skips {
+    fn init(key: [16]u8) Skips {
         var s: Skips = .{ .key = key, .next = 0 };
         s.advance(0);
         return s;

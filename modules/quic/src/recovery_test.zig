@@ -125,8 +125,7 @@ test "loss: the packet threshold is 3, and a skipped number does not count into 
 
     var k: Subject = .plain(testing.allocator);
     defer k.deinit();
-    k.r.spaces[2].skips = .init(@splat(9));
-    k.r.spaces[2].skips.?.next = 2;
+    k.r.spaces[2].skips = .{ .key = @splat(9), .next = 2 };
     try k.sendMany(.application, 4);
     try testing.expectEqual(@as(u62, 5), try k.r.nextPacketNumber(.application));
     k.now += 1 * ms;
@@ -172,8 +171,7 @@ test "an ACK of a packet never sent, or of the number left out, is a violation" 
     // The numbers of one space are not those of another.
     try testing.expectError(error.ProtocolViolation, s.ackOne(.initial, 0, 0));
 
-    s.r.spaces[2].skips = .init(@splat(9));
-    s.r.spaces[2].skips.?.next = 3;
+    s.r.spaces[2].skips = .{ .key = @splat(9), .next = 3 };
     try testing.expectEqual(@as(u62, 4), try s.r.nextPacketNumber(.application));
     try testing.expectError(error.ProtocolViolation, s.ackOne(.application, 3, 3));
     try testing.expectEqual(@as(u62, 4), try s.send(.application, .{}));
