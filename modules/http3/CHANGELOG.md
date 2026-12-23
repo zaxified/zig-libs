@@ -1,0 +1,17 @@
+# `http3` — changelog
+
+Newest first. See the root [`CHANGELOG.md`](../../CHANGELOG.md) for which
+release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
+
+## Unreleased
+
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** less code in the test session, more
+  tests of it.
+- **2026-12-23** — **BEHAVIOURAL, not breaking:** the contract's rules say more of a
+  session: take octets aside also while waiting for `writable` and whatever the
+  caps say, bound by its own clock how long octets stay unread, bound what is
+  lent, open the first streams when the limits are known.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the test session asks and answers
+  at both ends, echoes, and gives up what nobody reads.
+- **2026-12-23** — New module (ADDITIVE): `transport`, the contract a QUIC
+  transport has to meet to carry HTTP/3, with a compile-time check; no HTTP yet.
