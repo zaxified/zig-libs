@@ -6,7 +6,7 @@
 
 **Scope:** core — ncclient 0.7.1 (client) and libnetconf2 4.4 (C, client+server) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-23 (117/120, 3 eq) · src ea89395bae49615b
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (117/120, 3 eq) · src a5cbd53976b926b3
 
 **Hardening:** fuzz 2026-10-10 (`netconf-wire` 200,000-run budget clean; `netconf-client` at `.scale` 2 = 100,000 runs — a whole session whose peer bytes are tampered at one read; NETCONF_FUZZ; the hello and framer harnesses are unchanged) · ct n/a — the SSH password is handed straight to `ssh.userauth`; framing/RPC carry no key, MAC or compare (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; nothing to fix, 2 LOW noted)
 
