@@ -103,6 +103,10 @@ test "decode: the window is centred on the expected number, and stays inside 0..
     // Near the top the upward step is not taken.
     try testing.expectEqual(@as(u62, max - 0xff), decode(max - 1, 0x00, 1));
     try testing.expectEqual(@as(u62, max), decode(max, 0xff, 1));
+    // Exactly half a window below the expected number steps up.
+    try testing.expectEqual(@as(u62, 0x1100), decode(0x107f, 0x00, 1));
+    // The number after the last one does not exist: the last is given.
+    try testing.expectEqual(@as(u62, max), decode(max, 0x00, 1));
     try testing.expectEqual(@as(u62, 0x12345678), decode(null, 0x12345678, 0));
 }
 

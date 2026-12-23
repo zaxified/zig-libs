@@ -123,6 +123,7 @@ test "write refuses what parse refuses" {
     const bad = [_]Frame{
         .{ .ack = .{ .largest = 1, .delay = 0, .first_range = 2 } },
         .{ .ack = .{ .largest = 9, .delay = 0, .first_range = 0, .tail = &.{8} } },
+        .{ .ack = .{ .largest = 9, .delay = 0, .first_range = 0, .tail = &.{0x40} } },
         .{ .ack = .{ .largest = 9, .delay = 0, .first_range = 0, .tail = &.{ 8, 0 } } },
         .{ .crypto = .{ .offset = varint.max, .data = "x" } },
         .{ .stream = .{ .id = @fromBackingInt(0), .offset = varint.max, .data = "x" } },

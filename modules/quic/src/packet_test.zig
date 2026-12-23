@@ -140,6 +140,18 @@ test "RFC 9001 and 9369 appendix A.4: Retry, whose tag quic-crypto verifies" {
     }
 }
 
+test "a Retry without a token is refused" {
+    // First octet, version 1, two empty connection IDs, then the tag alone.
+    var buf: [7 + 16]u8 = @splat(0);
+    buf[0] = 0xf0;
+    buf[4] = 1;
+    try testing.expectError(error.Malformed, packet.parse(&buf, opts));
+    var with: [7 + 17]u8 = @splat(0);
+    with[0] = 0xf0;
+    with[4] = 1;
+    try testing.expectEqual(@as(usize, 1), (try packet.parse(&with, opts)).retry.token.len);
+}
+
 test "every long type of both versions is written and read back, with a token on Initial only" {
     for ([_]Version{ .v1, .v2 }) |version| {
         for ([_]packet.LongType{ .initial, .zero_rtt, .handshake }) |t| {
@@ -203,6 +215,9 @@ test "writers refuse what a reader would refuse" {
     try testing.expectError(error.BufferTooShort, packet.setLength(out[0 .. w.pn_offset - 1], w, 20));
     try testing.expectError(error.Unencodable, packet.setLength(&out, .{ .len = 10, .pn_offset = 1 }, 20));
     try testing.expectError(error.Unencodable, packet.setLength(&out, .{ .len = 3, .pn_offset = 4 }, 20));
+    // No room for the Length field before the packet number; a packet number of five octets.
+    try testing.expectError(error.Unencodable, packet.setLength(&out, .{ .len = 2, .pn_offset = 1 }, 20));
+    try testing.expectError(error.Unencodable, packet.setLength(&out, .{ .len = w.pn_offset + 5, .pn_offset = w.pn_offset }, 20));
 
     try testing.expectError(error.Unencodable, packet.writeShort(&out, .{ .dcid = &long, .pn = 0, .pn_len = 1 }));
     try testing.expectError(error.Unencodable, packet.writeShort(&out, .{ .dcid = "", .pn = 0, .pn_len = 0 }));
@@ -220,6 +235,8 @@ test "short header bits: spin, key phase, fixed bit" {
     _ = try packet.writeShort(&out, .{ .dcid = "ab", .pn = 0, .pn_len = 1, .spin = true, .key_phase = true });
     try testing.expectEqual(@as(u8, 0x64), out[0]);
     try testing.expect(packet.keyPhase(out[0]));
+    try testing.expect(packet.keyPhase(0x44));
+    try testing.expect(!packet.keyPhase(0x60));
     _ = try packet.writeShort(&out, .{ .dcid = "ab", .pn = 0, .pn_len = 4, .fixed_bit = false });
     try testing.expectEqual(@as(u8, 0x03), out[0]);
     const o: packet.Options = .{ .short_dcid_len = 2 };

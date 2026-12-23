@@ -88,6 +88,18 @@ test "server-only parameters are refused from a client, written or read" {
     }
 }
 
+test "a server-only parameter from a client is named as such, whatever its value holds" {
+    // Each of the four with a value a server could not send either.
+    var cid: [23]u8 = @splat(0);
+    cid[1] = 21;
+    for ([_]u8{ 0x00, 0x10 }) |id| {
+        cid[0] = id;
+        try refuses(error.ForbiddenFromClient, &cid, .client);
+    }
+    try refuses(error.ForbiddenFromClient, &.{ 0x02, 1, 0 }, .client);
+    try refuses(error.ForbiddenFromClient, &.{ 0x0d, 0 }, .client);
+}
+
 test "preferred_address: a zero-length or 21-octet connection ID, or a spare octet, is refused" {
     var buf: [128]u8 = @splat(0);
     buf[0] = 0x0d;
