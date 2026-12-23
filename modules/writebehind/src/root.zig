@@ -468,7 +468,15 @@ pub const PutError = error{
 
 pub const GetError = error{SinkReadFailed} || Allocator.Error;
 
-pub const RecoverError = error{SinkWriteFailed};
+pub const RecoverError = error{
+    /// The sink rejected a record. Earlier ones are applied; it and every
+    /// later one stay in the WAL.
+    SinkWriteFailed,
+    /// The WAL could not hand out its next record (out of memory or a storage
+    /// failure), so the replay stopped with records possibly still pending.
+    /// Call `recover` again.
+    WalReadFailed,
+};
 
 pub const FlushError = error{
     /// `Options.flush_timeout_ns` passed with writes still pending
@@ -754,6 +762,11 @@ pub const Coordinator = struct {
     pub fn put(self: *Coordinator, key: []const u8, value: []const u8) PutError!void {
         if (key.len > jobqueue.max_field_len) return error.KeyTooLarge; // before any wait
         try self.awaitCapacity();
+        // Register the key as an orphan BEFORE the append: an allocation
+        // failure then refuses the write while nothing is written yet, and
+        // nothing after the append can fail.
+        const added = try self.reserveKey(&self.orphans, key);
+        errdefer if (added) self.removeKeySet(&self.orphans, key);
         // Durable WAL append FIRST — after this the write survives a crash.
         const id = self.wal.enqueue("put", value, .{
             .partition = key,
@@ -770,12 +783,10 @@ pub const Coordinator = struct {
         // orphan — and `kick()`'s only two sources are `drainDirty` and
         // `orphans`. The acked, durable record would then never be selected by
         // the documented periodic `drain()` tick, leaving it pending forever
-        // while the WAL grows. Registering the key as an orphan puts it back
-        // under the flush loop's ownership; `startKey` reads the value from the
-        // WAL lease, not from the cache, so an over-budget value still flushes.
-        // (Cheap: `isDirty` is one hash lookup, and the branch is taken only in
-        // the non-admission / immediately-evicted cases.)
-        if (!self.cache.isDirty(key)) try self.addKeySet(&self.orphans, key);
+        // while the WAL grows. Such a key keeps the orphan registration made
+        // above; `startKey` reads the value from the WAL lease, not from the
+        // cache, so an over-budget value still flushes.
+        if (added and self.cache.isDirty(key)) self.removeKeySet(&self.orphans, key);
         // A prior tombstone (delete) for this key is now superseded.
         self.dropTombstone(key);
     }
@@ -786,21 +797,20 @@ pub const Coordinator = struct {
     pub fn del(self: *Coordinator, key: []const u8) PutError!void {
         if (key.len > jobqueue.max_field_len) return error.KeyTooLarge; // before any wait
         try self.awaitCapacity();
+        // Both registrations happen BEFORE the append, so that nothing after
+        // it can fail: without the tombstone `get` would serve the deleted
+        // key's stale cached value, and without the orphan entry no `drain`
+        // would pick the delete record up (it is tied to no dirty entry).
+        const shadowed = try self.reserveKey(&self.tombstones, key);
+        errdefer if (shadowed) self.removeKeySet(&self.tombstones, key);
+        const added = try self.reserveKey(&self.orphans, key);
+        errdefer if (added) self.removeKeySet(&self.orphans, key);
         const id = self.wal.enqueue("del", "", .{
             .partition = key,
             .max_attempts = self.wal_max_attempts,
         }) catch |e| return mapWalErr(e);
         self.unflushed += 1;
         self.supersede(key, id);
-        // The durable WAL delete record is already written; an OOM below
-        // must not be swallowed (F3) — a dropped tombstone would silently
-        // un-shadow the deleted key's stale cached value on `get`, the same
-        // class of consequence `put`'s own orphan registration below already
-        // propagates rather than swallows.
-        try self.addTombstone(key);
-        // The key's WAL delete record is not tied to a cached dirty entry, so
-        // register it as an orphan for the flusher to pick up.
-        try self.addKeySet(&self.orphans, key);
     }
 
     /// Back-pressure: at `max_unflushed` pending writes, drive the flush on this
@@ -823,7 +833,12 @@ pub const Coordinator = struct {
             self.io.futexWaitTimeout(u32, &self.completion_gen.raw, gen, .{ .duration = .{
                 .raw = .fromMilliseconds(wait_ms),
                 .clock = .awake,
-            } }) catch {};
+            } }) catch {
+                // A cancellation is delivered once: re-arm it for the caller
+                // and stop waiting, nothing having been written.
+                self.io.recancel();
+                return error.Backpressure;
+            };
         }
     }
 
@@ -876,6 +891,10 @@ pub const Coordinator = struct {
     /// the WAL gives up on (a finite `max_flush_attempts`) are done, not
     /// pending: they are counted by `poisonedCount` (Kafka's `flush()` likewise
     /// waits until each record is delivered or has definitively failed).
+    ///
+    /// A cancellation of the calling task also ends the wait with
+    /// `error.FlushIncomplete`, and stays pending for the caller's next
+    /// cancellation point (`Io.recancel`).
     pub fn flushAll(self: *Coordinator) FlushError!void {
         const start = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         const deadline = start +| @as(i96, self.flush_timeout_ns);
@@ -911,7 +930,12 @@ pub const Coordinator = struct {
             self.io.futexWaitTimeout(u32, &self.completion_gen.raw, gen, .{ .duration = .{
                 .raw = .fromMilliseconds(wait_ms),
                 .clock = .awake,
-            } }) catch {};
+            } }) catch {
+                // A cancellation is delivered once: re-arm it for the caller
+                // and stop waiting; the records stay in the WAL.
+                self.io.recancel();
+                return error.FlushIncomplete;
+            };
             self.drain();
             self.dispatchStaged(true);
         }
@@ -931,7 +955,7 @@ pub const Coordinator = struct {
         // Called while serving: replaying here would write a key's newer record
         // past the older one a worker still holds. Flush in order instead.
         if (self.in_flight.count() > 0) return self.flushAll() catch error.SinkWriteFailed;
-        while (self.wal.dequeue(.{ .visibility_timeout_ns = vis_timeout_ns }) catch null) |lease| {
+        while (self.wal.dequeue(.{ .visibility_timeout_ns = vis_timeout_ns }) catch return error.WalReadFailed) |lease| {
             const op: Op = if (std.mem.eql(u8, lease.job_type, "del")) .del else .put;
             const res = switch (op) {
                 .put => self.sink.write(lease.partition, lease.payload),
@@ -942,7 +966,8 @@ pub const Coordinator = struct {
             @memcpy(key, lease.partition);
             if (res) |_| {
                 _ = self.ackLanded(key, lease);
-            } else |_| {
+            } else |e| {
+                if (e == error.Canceled) self.io.recancel();
                 // Back to the WAL as any failed write is (a dead-lettered one
                 // is counted, a retried one waits `retry_backoff_ns`).
                 self.flushFailed(key, lease);
@@ -1066,7 +1091,12 @@ pub const Coordinator = struct {
             self.clearRetry(t.key);
             // Advance this key: flush its next queued record, if any (keeps
             // per-key ordering). Otherwise the key is fully persisted.
-            if (self.dequeueFor(t.key)) |lease2| {
+            const next = self.dequeueFor(t.key) catch {
+                self.keepRegistered(t.key);
+                self.freeTask(t);
+                return;
+            };
+            if (next) |lease2| {
                 self.startFlush(t.key, lease2);
             } else {
                 _ = self.cache.markClean(t.key);
@@ -1138,7 +1168,8 @@ pub const Coordinator = struct {
         // A failed record of this key is held: it must go back before any
         // newer one of the key can be dequeued.
         if (self.heldFor(key)) return;
-        const lease = self.dequeueFor(key) orelse {
+        const next = self.dequeueFor(key) catch return self.keepRegistered(key);
+        const lease = next orelse {
             // No WAL record for this key: reconcile stale bookkeeping.
             _ = self.cache.markClean(key);
             self.removeKeySet(&self.orphans, key);
@@ -1197,7 +1228,11 @@ pub const Coordinator = struct {
             // Same key-advance as the success path: a later record for this
             // key is still good and must not be stranded behind the dropped
             // one (it is also newer, so LWW is unaffected).
-            if (self.dequeueFor(key)) |lease2| {
+            const next = self.dequeueFor(key) catch {
+                self.keepRegistered(key);
+                return null;
+            };
+            if (next) |lease2| {
                 return lease2;
             } else {
                 _ = self.cache.markClean(key);
@@ -1430,7 +1465,11 @@ pub const Coordinator = struct {
             // Advance the key as `finishTask` does: its next record goes to the
             // pool. (Leasing it and dropping the lease hid it for the whole
             // visibility timeout, and `flushAll` stopped with it pending.)
-            if (self.dequeueFor(key)) |lease2| {
+            const next = self.dequeueFor(key) catch {
+                self.keepRegistered(key);
+                return .landed;
+            };
+            if (next) |lease2| {
                 self.startFlush(key, lease2);
             } else {
                 _ = self.cache.markClean(key);
@@ -1438,7 +1477,9 @@ pub const Coordinator = struct {
                 self.forgetLatest(key);
             }
             return .landed;
-        } else |_| {
+        } else |e| {
+            // A sink called on this thread may have taken the cancellation.
+            if (e == error.Canceled) self.io.recancel();
             if (hold) {
                 if (self.held.append(self.gpa, .{ .lease = lease, .kind = .rejected })) |_| return .held else |_| {}
             }
@@ -1602,11 +1643,21 @@ pub const Coordinator = struct {
         self.retry_at.deinit(self.gpa);
     }
 
-    fn dequeueFor(self: *Coordinator, key: []const u8) ?jobqueue.Lease {
+    /// The oldest visible record of `key`; `null` only when there is none. A
+    /// WAL that cannot say (`error.WalReadFailed`) must not be read as empty:
+    /// the caller would drop the key's bookkeeping with its record pending.
+    fn dequeueFor(self: *Coordinator, key: []const u8) error{WalReadFailed}!?jobqueue.Lease {
         return self.wal.dequeue(.{
             .partition = key,
             .visibility_timeout_ns = vis_timeout_ns,
-        }) catch null;
+        }) catch error.WalReadFailed;
+    }
+
+    /// Keep `key` where a later `drain` selects it again.
+    fn keepRegistered(self: *Coordinator, key: []const u8) void {
+        self.addKeySet(&self.orphans, key) catch {
+            self.n_dropped_orphans += 1;
+        };
     }
 
     /// The `ramcache` eviction hook: a dirty entry leaving the cache still has a
@@ -1690,6 +1741,12 @@ pub const Coordinator = struct {
         var it = m.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         m.deinit(self.gpa);
+    }
+    /// Put `key` into `m`, reporting whether this call added it.
+    fn reserveKey(self: *Coordinator, m: *std.StringHashMapUnmanaged(void), key: []const u8) !bool {
+        if (m.contains(key)) return false;
+        try self.addKeySet(m, key);
+        return true;
     }
     fn addTombstone(self: *Coordinator, key: []const u8) !void {
         return self.addKeySet(&self.tombstones, key);
@@ -1979,6 +2036,104 @@ test "F3: del() propagates OOM in tombstone/orphan registration instead of swall
     c.gpa = testing.allocator; // restore before anything else touches gpa
 
     try testing.expectError(error.OutOfMemory, result);
+    // The refusal comes before the append: nothing was written.
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+    try testing.expectEqualStrings("v", (try c.get("k")).?);
+}
+
+test "a put or del refused for memory has written nothing" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var c = try rig.open(4);
+    defer c.deinit();
+
+    var fail_index: usize = 0;
+    while (fail_index < 2) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        c.gpa = fa.allocator();
+        const deleted = c.del("fresh");
+        c.gpa = testing.allocator;
+        try testing.expectError(error.OutOfMemory, deleted);
+        try testing.expectEqual(@as(usize, 0), c.pendingCount());
+        try testing.expect(!c.tombstones.contains("fresh"));
+        try testing.expect(!c.orphans.contains("fresh"));
+    }
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    c.gpa = fa.allocator();
+    const written = c.put("fresh", "v");
+    c.gpa = testing.allocator;
+    try testing.expectError(error.OutOfMemory, written);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+    try testing.expect(!c.orphans.contains("fresh"));
+}
+
+test "a WAL that cannot hand out a record keeps the key registered for the next drain" {
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var c = try rig.open(4);
+    defer c.deinit();
+    try c.put("k", "v");
+
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const wal_gpa = c.wal.gpa;
+    c.wal.gpa = fa.allocator();
+    c.drain();
+    c.wal.gpa = wal_gpa;
+
+    try testing.expect(fa.has_induced_failure);
+    try testing.expect(c.orphans.contains("k"));
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+    try c.flushAll();
+    try testing.expectEqualStrings("v", rig.sink.peek("k").?);
+}
+
+test "recover reports a WAL it cannot read instead of success" {
+    var rig: FailRig = undefined;
+    rig.init(.{ .gpa = testing.allocator });
+    defer rig.deinit();
+    {
+        const c = try rig.open(0);
+        try c.put("k", "v");
+        c.deinitNoFlush();
+    }
+    const c = try rig.open(0);
+    defer c.deinit();
+
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const wal_gpa = c.wal.gpa;
+    c.wal.gpa = fa.allocator();
+    const replayed = c.recover();
+    c.wal.gpa = wal_gpa;
+
+    try testing.expectError(error.WalReadFailed, replayed);
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+    try c.recover();
+    try testing.expectEqualStrings("v", rig.sink.get("k").?);
+}
+
+test "a cancellation ends the flushAll wait and stays pending for the caller" {
+    var rig: FailRig = undefined;
+    rig.init(.{ .gpa = testing.allocator, .reject_key = "k" });
+    defer rig.deinit();
+    const io = rig.threaded.io();
+    const c = try rig.open(0);
+    defer c.deinitNoFlush();
+    c.flush_timeout_ns = 5 * std.time.ns_per_s; // ends the test where cancel is lost
+    try c.put("k", "v");
+
+    const Task = struct {
+        fn run(coord: *Coordinator, task_io: std.Io) bool {
+            coord.flushAll() catch {};
+            task_io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    var future = try io.concurrent(Task.run, .{ c, io });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expect(future.cancel(io)); // the request survived flushAll
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
 }
 
 test "F2: a durably-flushed delete's tombstone is reclaimed, and the stale cache entry with it" {
@@ -2059,7 +2214,8 @@ test "F3: onEvict's dropped orphan registration is counted, not silently lost" {
     try c.put("b", "2");
     try testing.expectEqual(@as(usize, 0), c.droppedOrphanCount());
 
-    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    // Allocation 0 is `put`'s own registration of "cc"; 1 is `onEvict`'s.
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
     c.gpa = fa.allocator();
     try c.put("cc", "3"); // over capacity → on_evict fires, its addKeySet OOMs
     c.gpa = testing.allocator; // restore before anything else touches gpa
@@ -5429,7 +5585,7 @@ test "a held lease of one key does not hold back another key's flush" {
     defer c.deinit();
     try c.put("a", "1");
     try c.put("b", "2");
-    const lease = c.dequeueFor("a").?; // as a synchronous rejection of "a" would hold it
+    const lease = (try c.dequeueFor("a")).?; // as a synchronous rejection of "a" would hold it
     try c.held.append(testing.allocator, .{ .lease = lease, .kind = .rejected });
     try settle(c);
     try testing.expectEqualStrings("2", rig.sink.get("b").?); // b is not held back by a's held lease

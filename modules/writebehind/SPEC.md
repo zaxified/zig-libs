@@ -35,7 +35,6 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 **Where we are ahead:** the only one of these with a crash-safe contract: `put` returns only after its WAL record is fsync'd and `recover()` re-applies it *(Ehcache's durability: undocumented on the page read)*; per-key flush ordering, tombstone-based read-shadowing of deletes, bounded retries with dead-lettering (`max_flush_attempts`), and a pluggable `Sink` vtable. **Where we are behind:** batching (`batch_size`, `batch_max_delay_ns`) and coalescing (`coalesce_writes`) are opt-in, back-pressure only on request (`Options.max_unflushed`, default 0 = `put` never blocks and the WAL is unbounded), the write side is single-owner, sink adapters `KvtreeSink`, `SqlSink` (over a caller's driver) and the in-memory `MapSink`.
 
-
 ## What it is
 
 A crash-safe **write-behind (write-back) cache coordinator** — the P2 data-layer feature (DL5).
@@ -431,11 +430,11 @@ an over-long key, which overran `recover`'s key buffer, is refused by `jobqueue`
 
 **Delta mutation 2026-12-22** (no-panic sweep): 8 mutants over the changed lines, ReleaseSafe, full module suite: 8 killed, 0 open. The in-flight guard and the cache-served read-through copy survived the first run and are killed by tests added for them.
 
+**Refusals, lost reads and cancellation (2026-12-23).** `put` and `del` register the key (orphan set, tombstone) BEFORE the WAL append, so an `OutOfMemory` from them means nothing was written. A WAL that cannot hand out a record is never read as an empty one: `recover` returns `error.WalReadFailed`, and the flush paths keep the key registered for the next `drain`. A cancellation that reaches a wait in `put`/`del` back-pressure or in `flushAll` ends it (`error.Backpressure`, `error.FlushIncomplete`) and is re-armed with `Io.recancel`; it has no error member of its own.
+
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `recover` reports success when the WAL cannot be read** — a `dequeue` failure (out of memory) ends its loop as an empty queue does.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `put` / `del` can fail after the record is durable** — an allocation failure in the orphan or tombstone registration returns an error for a write that will still be flushed.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `error.Canceled` is swallowed by the waits of `awaitCapacity` and `flushAll`** — they end by their deadline instead.
+Nothing open.
 
 ## Anchoring
 
