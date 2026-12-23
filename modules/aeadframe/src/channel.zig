@@ -153,6 +153,10 @@ pub fn Channel(comptime Aead: type) type {
             /// record length written (`sealedLen(plaintext.len)`). `aad` is the
             /// caller's context binding (tenant / I-SID / channel id): a record
             /// opens only against the identical `aad`. Zero allocation.
+            ///
+            /// `out` must not overlap `plaintext` or `aad`. A plaintext over the AEAD's own
+            /// limit (`aesgcm` 2^36 - 32 bytes, `chachapoly` about 2^38 - 64 bytes) is a
+            /// `@panic` in every build mode; it takes an `out` of that size to get there.
             pub fn seal(self: *Sealer, out: []u8, plaintext: []const u8, aad: []const u8) SealError!usize {
                 return burn.run(burn.frame_burn, SealError!usize, sealBody, .{ self, out, plaintext, aad });
             }
@@ -172,6 +176,10 @@ pub fn Channel(comptime Aead: type) type {
             /// sequence rules as `seal`. A peer opens it only with
             /// `Opener.allow_padding = true`; `seal` itself is unchanged and still
             /// emits version 1 with no trailer.
+            ///
+            /// `out` must not overlap `plaintext` or `aad`: the plaintext is copied into
+            /// it, which panics on overlap in safe builds (undefined behaviour in
+            /// ReleaseFast). The AEAD length limit of `seal` applies.
             pub fn sealPadded(self: *Sealer, out: []u8, plaintext: []const u8, aad: []const u8, pad: u16) SealError!usize {
                 return burn.run(burn.frame_burn, SealError!usize, sealPaddedBody, .{ self, out, plaintext, aad, pad });
             }

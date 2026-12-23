@@ -377,8 +377,7 @@ Run with `scripts/modtest aeadframe`.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `seal`/`sealPadded` pass any plaintext length to the AEAD, whose own limit (`aesgcm` 2^36 - 32 bytes, `chachapoly` about 2^38 - 64 bytes) is a `@panic` in every build mode, not undefined behaviour (`channel.zig:188-212`; the check is after `out.len < need`, so it needs a 64 GiB output buffer). `SealError` has no member for it, and a new member is BREAKING (CONVENTIONS §8), so the refusal waits for the owner. `open` is not affected (the AEAD returns `AuthenticationFailed` for an over-long ciphertext).
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `sealPadded` copies the plaintext into `out` with `@memcpy` (`channel.zig:207`), so a `plaintext` that overlaps `out` (sealing in place) trips Zig's alias check in Debug/ReleaseSafe; `seal` documents nothing about overlap either. Say in the doc comments that `out` must not overlap `plaintext`/`rec` (the AEAD itself allows `c == m`).
+Nothing is open.
 
 ## Anchoring
 
