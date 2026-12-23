@@ -498,6 +498,8 @@ verifier.
 
 **No-panic sweep 2026-12-22.** Fixed (MED, `src/panic_test.zig` crashes 6 of 7 before the fix): `eval`/`checkEcdsaSig` with `.tapscript`, CLTV/CSV and witness-v0 CHECKSIG with an out-of-range `input_index`, `number.decode` with 9 bytes, `verifyCommitment` and `checkSchnorrSig` argument asserts. Legacy sighash is quadratic per input by consensus (as in Bitcoin Core) and is not changed.
 
+**Legacy sighash cost (2026-12-23).** One digest per `CHECKSIG` over the whole transaction is what consensus defines; an implementation that computes less computes a different digest. The script limits bound the number of signature operations.
+
 ## Backlog / deferred
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): the legacy sighash stays quadratic in the number of CHECKSIGs by consensus.
+Nothing open.
