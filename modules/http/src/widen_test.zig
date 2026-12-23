@@ -361,6 +361,12 @@ test "synthetic decompress: a response with no body gets no decoder" {
         try testing.expect(!res.uncompressed);
         try expectBody(&res, "");
     }
+    // A 204 has no body whatever the stream it was given says.
+    var source: Source = .{ .data = "abc" };
+    var res = try client.synthetic(.{ .status = 204, .headers = headers, .stream = source.body(3), .decompress = true });
+    defer res.deinit();
+    try testing.expect(!res.uncompressed);
+    try expectBody(&res, "");
 }
 
 test "synthetic: a 101 hands no connection over, a socket being what it does not have" {
