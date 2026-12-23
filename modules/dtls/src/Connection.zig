@@ -577,6 +577,8 @@ pub const SessionTicket = struct {
     alpn: [255]u8 = @splat(0),
     alpn_len: u8 = 0,
 
+    /// The ticket octets. `ticket_len` of a value built by hand, not checked by
+    /// `Config.validate`, must not pass the array.
     pub fn identity(self: *const SessionTicket) []const u8 {
         return self.ticket[0..self.ticket_len];
     }
@@ -608,6 +610,8 @@ pub const SessionTicket12 = struct {
     /// `Config.now_sec` when it arrived.
     received_at_s: i64,
 
+    /// The ticket octets. `ticket_len` of a value built by hand, not checked by
+    /// `Config.validate`, must not pass the array.
     pub fn identity(self: *const SessionTicket12) []const u8 {
         return self.ticket[0..self.ticket_len];
     }

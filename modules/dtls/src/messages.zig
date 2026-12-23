@@ -814,6 +814,8 @@ pub const UseSrtp = struct {
         return self.profiles.len / 2;
     }
 
+    /// The `i`-th offered profile. `i` must be below `count()`: a larger one is a
+    /// bounds panic in safe builds, undefined behaviour in ReleaseFast.
     pub fn profile(self: UseSrtp, i: usize) u16 {
         return std.mem.readInt(u16, self.profiles[2 * i ..][0..2], .big);
     }

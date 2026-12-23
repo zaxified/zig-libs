@@ -996,9 +996,7 @@ into a duplicate of the no-retry test if the exchange stops taking effect.
 
 ## Backlog / deferred
 
-Only the two no-panic-sweep LOW items below are open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
+Nothing is open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
 without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES
 instructions"; the soft-AES burn sizing of 2026-12-08 stays.)
 
-- No-panic sweep 2026-12-22 (LOW, not fixed): `messages.UseSrtp.profile(i)` indexes `profiles[2 * i ..]` without a bound; `count()` and `offers()` stay inside it, so only a caller passing an out-of-range `i` (or hand-building a `UseSrtp` with an odd `profiles` length) reaches it. It returns a plain `u16`; an error return would break every caller.
-- No-panic sweep 2026-12-22 (LOW, not fixed): `SessionTicket.identity()` and `SessionTicket12.identity()` still slice `ticket[0..ticket_len]` for a hand-built value that never went through `Config.validate` (the engines only read the tickets they were configured with).
