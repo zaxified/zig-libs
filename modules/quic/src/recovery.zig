@@ -295,6 +295,10 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             if (tracked) try s.sent.reserve(gpa, 1);
             if (pn != s.next) s.skips.?.commit();
             s.next = @as(u64, pn) + 1;
+            if (p.acked != null) switch (space) {
+                .application => r.received.sent(),
+                else => r.received_early[@backingInt(space)].sent(),
+            };
 
             const index = p.path orelse r.active;
             const where = &r.paths[index];
@@ -358,7 +362,8 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
         }
 
         /// Writes the ACK frame of this space; null if there is nothing to acknowledge or no room.
-        /// Give `largest` to `packetSent` as `acked`.
+        /// Give `largest` to `packetSent` as `acked`: only that ends the ACK's being owed, so a frame
+        /// that never left (amplification limit, a failed build) is asked for again.
         pub fn writeAck(r: *Self, now: Instant, space: Space, buf: []u8) ?ack_tracker.Written {
             return switch (space) {
                 .application => r.received.write(now, r.ack_delay_exponent, buf),

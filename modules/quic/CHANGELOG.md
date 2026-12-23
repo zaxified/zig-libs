@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `quic.recovery`: an ACK stays owed until `packetSent` has the
+  packet that carries it (`acked`), not until `writeAck`. Fix: a frame that never left lost the schedule.
 - **2026-12-23** — **BREAKING** (before the first release): `quic.recovery`: a discarded space stays
   discarded. `Reception.discarded`, `error.SpaceDiscarded` from `packetSent`, ACKs ignored. Fix: the
   space could be used again, and old packet numbers were new again.

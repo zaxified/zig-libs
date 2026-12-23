@@ -195,7 +195,10 @@ fn Receiver(comptime lossy: bool) type {
             var n: u64 = @backingInt(r.packetReceived(@as(u64, pn) * gap_ns, .application, pn, true, .not_ect));
             if (r.ackDue(.application)) {
                 var buf: [200]u8 = undefined;
-                n += r.writeAck(@as(u64, pn) * gap_ns, .application, &buf).?.len;
+                const w = r.writeAck(@as(u64, pn) * gap_ns, .application, &buf).?;
+                n += w.len;
+                const number = r.nextPacketNumber(.application) catch unreachable;
+                r.packetSent(std.testing.failing_allocator, @as(u64, pn) * gap_ns, .application, .{ .number = number, .size = 40, .ack_eliciting = false, .acked = w.largest, .record = 0 }) catch unreachable;
             }
             return n;
         }

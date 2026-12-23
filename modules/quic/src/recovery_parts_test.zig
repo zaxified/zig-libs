@@ -229,6 +229,7 @@ test "when an ACK is due" {
             if (s.due) {
                 try testing.expectEqual(null, t.timeout());
                 _ = t.write(7, 3, &buf).?;
+                t.sent();
             }
         }
     }
@@ -240,6 +241,7 @@ test "an ACK that leaves early takes the delay with it" {
     try testing.expectEqual(@as(?u64, 25 * ms), t.timeout());
     var buf: [64]u8 = undefined;
     _ = t.write(1 * ms, 3, &buf).?;
+    t.sent();
     try testing.expectEqual(null, t.timeout());
     try testing.expect(!t.isDue());
 }
@@ -288,6 +290,7 @@ test "a delayed ACK keeps the time of the first packet, and is reported with its
     _ = t.received(130 * ms, 3, true, .not_ect);
     _ = t.received(131 * ms, 2, true, .not_ect);
     const w = t.write(138 * ms, 3, &buf).?;
+    t.sent();
     try testing.expectEqual(@as(u62, 3), w.largest);
     const p = try frame.parse(buf[0..w.len]);
     try testing.expectEqual(@as(u62, 1000), p.frame.ack.delay);
@@ -330,6 +333,7 @@ test "what the peer knows is not reported again, unless something new turns up t
     const count = struct {
         fn ranges(tr: *AckTracker, b: []u8) !usize {
             const w = tr.write(0, 3, b).?;
+            tr.sent();
             const p = try frame.parse(b[0..w.len]);
             var it = p.frame.ack.ranges();
             var n: usize = 0;
@@ -379,6 +383,7 @@ test "more ranges than are reported: the highest, and the one a straggler joined
         }
     };
     var w = t.write(0, 3, &buf).?;
+    t.sent();
     var got: Report = try .of(buf[0..w.len]);
     try testing.expectEqual(@as(usize, 32), got.n);
     try testing.expectEqual(Range{ .smallest = 680, .largest = 680 }, got.last);
@@ -386,22 +391,26 @@ test "more ranges than are reported: the highest, and the one a straggler joined
     try testing.expectEqual(.new, t.received(0, 301, true, .not_ect));
     try testing.expectEqual(.duplicate, t.received(0, 301, true, .not_ect));
     w = t.write(0, 3, &buf).?;
+    t.sent();
     got = try .of(buf[0..w.len]);
     try testing.expectEqual(@as(usize, 32), got.n);
     try testing.expectEqual(Range{ .smallest = 300, .largest = 301 }, got.last);
     // The rest of the range had its report: 299 stands for itself.
     _ = t.received(0, 299, true, .not_ect);
     w = t.write(0, 3, &buf).?;
+    t.sent();
     got = try .of(buf[0..w.len]);
     try testing.expectEqual(Range{ .smallest = 299, .largest = 299 }, got.last);
     // Once.
     w = t.write(0, 3, &buf).?;
+    t.sent();
     got = try .of(buf[0..w.len]);
     try testing.expectEqual(@as(u62, 680), got.last.largest);
     // Most of it known to the peer: the straggler brings back what lies above it.
     t.onAckAcked(990);
     _ = t.received(0, 955, true, .not_ect);
     w = t.write(0, 3, &buf).?;
+    t.sent();
     got = try .of(buf[0..w.len]);
     try testing.expectEqual(Range{ .smallest = 955, .largest = 955 }, got.last);
     try testing.expectEqual(@as(usize, 5), got.n);

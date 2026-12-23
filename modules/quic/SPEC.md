@@ -216,6 +216,8 @@ ahead, the number that is left out, one of another space) and changes nothing.
   at an endpoint that mostly receives, RTT and probe timeout follow a change of the path late; the probe it then
   sends is ack-eliciting and its ACK gives a sample (→ Backlog).
 - After persistent congestion the minimum RTT starts again with the latest sample (§5.2 permits it).
+- The ACK schedule ends with `packetSent` of the packet that carries the frame, not with `writeAck`; what arrived in
+  between stays owed.
 - A discarded space stays discarded: a late packet is `.discarded`, a late ACK is ignored, sending is an error.
 - A Retry starts window and round trip afresh and voids everything sent; packet numbers go on.
 - There is no "send one packet at once after a loss" (§7.3.2 permits it, nothing needs it here).

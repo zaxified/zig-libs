@@ -697,8 +697,8 @@ test "an ACK of ours that arrived shortens the next ones" {
     try testing.expect(s.r.ackDue(.application) and s.r.ackPending(.application));
     const w = s.r.writeAck(s.now, .application, &buf).?;
     try testing.expectEqual(@as(u62, 6), w.largest);
-    try testing.expect(!s.r.ackDue(.application) and !s.r.ackPending(.application));
     _ = try s.send(.application, .{ .acked = w.largest });
+    try testing.expect(!s.r.ackDue(.application) and !s.r.ackPending(.application));
     s.now += 1 * ms;
     _ = try s.ackOne(.application, 0, 0);
     try testing.expectEqual(.new, s.r.packetReceived(s.now, .application, 7, true, .not_ect));
@@ -1266,4 +1266,25 @@ test "a discarded space takes nothing any more" {
     try testing.expectEqual(@as(usize, 0), out.acked);
     try testing.expectEqual(timer, s.r.nextTimeout());
     try check.invariants(&s.r, &s.l);
+}
+
+test "an ACK is owed until a packet has carried it" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = s.r.packetReceived(s.now, .application, 0, true, .not_ect);
+    _ = s.r.packetReceived(s.now, .application, 1, true, .not_ect);
+    var buf: [100]u8 = undefined;
+    const w = s.r.writeAck(s.now, .application, &buf).?;
+    // Never sent: the amplification limit, a failed build.
+    try testing.expect(s.r.ackDue(.application) and s.r.ackPending(.application));
+    _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40, .acked = w.largest });
+    try testing.expect(!s.r.ackDue(.application) and !s.r.ackPending(.application));
+
+    // What arrives between the frame and the packet is still owed.
+    _ = s.r.packetReceived(s.now, .application, 2, true, .not_ect);
+    _ = s.r.packetReceived(s.now, .application, 3, true, .not_ect);
+    const v = s.r.writeAck(s.now, .application, &buf).?;
+    _ = s.r.packetReceived(s.now, .application, 4, true, .not_ect);
+    _ = try s.send(.application, .{ .eliciting = false, .in_flight = false, .size = 40, .acked = v.largest });
+    try testing.expect(s.r.ackPending(.application));
 }

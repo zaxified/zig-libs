@@ -63,6 +63,8 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
         at_once: bool = false,
         /// Something arrived that no ACK frame has reported.
         pending: bool = false,
+        /// Something arrived since the last frame was written.
+        unwritten: bool = false,
         due: ?Instant = null,
 
         pub fn init(max_delay: u64) Self {
@@ -150,6 +152,7 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
                 if (pn <= k) t.known = if (pn == 0) null else pn - 1;
             }
             t.pending = true;
+            t.unwritten = true;
             if (!ack_eliciting) return .new;
 
             t.eliciting +|= 1;
@@ -182,8 +185,19 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
             return true;
         }
 
+        /// The last frame written has left. What arrived after it was written is still owed.
+        pub fn sent(t: *Self) void {
+            if (t.unwritten) return;
+            t.straggler = null;
+            t.eliciting = 0;
+            t.at_once = false;
+            t.pending = false;
+            t.due = null;
+        }
+
         /// Writes the ACK frame; null when nothing was received or not even one range fits into `buf`.
         /// Ranges the peer knows to be acknowledged are left out, and the oldest if there is no room.
+        /// The ACK stays owed until `sent`.
         pub fn write(t: *Self, now: Instant, exponent: u6, buf: []u8) ?Written {
             const largest = t.largest orelse return null;
             const micros = (now -| t.largest_time) / 1000;
@@ -207,11 +221,7 @@ pub fn AckTrackerOf(comptime span: usize, comptime reported: usize) type {
                 // The list is valid by construction; what can fail is the room.
                 break frame.writeAck(buf, delay, list[0..n], ecn) catch continue;
             } else return null;
-            t.straggler = null;
-            t.eliciting = 0;
-            t.at_once = false;
-            t.pending = false;
-            t.due = null;
+            t.unwritten = false;
             return .{ .len = len, .largest = largest };
         }
 

@@ -127,13 +127,17 @@ const World = struct {
         };
         if (pn != before) {
             if (s != .application or pn != before + 1) return error.StrangeNumber;
-            if (w.skips == w.skipped.len) {
-                @memmove(w.skipped[0 .. w.skipped.len - 1], w.skipped[1..]);
-                w.skips -= 1;
-            }
-            w.skipped[w.skips] = before;
-            w.skips += 1;
+            w.leftOut(before);
         }
+    }
+
+    fn leftOut(w: *World, number_left_out: u64) void {
+        if (w.skips == w.skipped.len) {
+            @memmove(w.skipped[0 .. w.skipped.len - 1], w.skipped[1..]);
+            w.skips -= 1;
+        }
+        w.skipped[w.skips] = number_left_out;
+        w.skips += 1;
     }
 
     fn acknowledge(w: *World, src: anytype) !void {
@@ -262,12 +266,19 @@ const World = struct {
         if (src.index(3) == 0 or w.r.spaces[@backingInt(s)].discarded) return;
         var buf: [300]u8 = undefined;
         const room = if (src.index(2) == 0) buf.len else src.index(80);
+        const owed = w.r.ackPending(s);
         const w2 = w.r.writeAck(w.now, s, buf[0..room]) orelse {
             if (room > 40) return error.NothingFits;
             return mark(.ack_no_room);
         };
         mark(.ack_written);
+        // Owed until a packet carries it.
+        if (w.r.ackPending(s) != owed) return error.ForgottenBeforeSent;
+        const before = w.r.spaces[@backingInt(s)].next;
+        const pn = w.r.nextPacketNumber(s) catch return;
+        try w.r.packetSent(w.failing.allocator(), w.now, s, .{ .number = pn, .size = 40, .ack_eliciting = false, .acked = w2.largest, .record = .{ .id = std.math.maxInt(u64) } });
         if (w.r.ackPending(s)) return error.StillPending;
+        if (pn != before) w.leftOut(before);
         const p = try frame.parse(buf[0..w2.len]);
         if (p.len != w2.len or p.frame.ack.largest != w2.largest) return error.AckMiswritten;
     }
