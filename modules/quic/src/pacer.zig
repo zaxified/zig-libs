@@ -42,7 +42,8 @@ pub const Pacer = struct {
         const gained = if (slow_start) window * 2 else window + window / 4;
         p.rate = @max(1, (gained << rate_bits) / @max(1, smoothed_rtt));
         const least = @as(u64, burst_datagrams) * max_datagram;
-        p.capacity = @max(least, @min(p.batch(), @max(least, max_burst))) << token_bits;
+        const octets: u64 = @max(least, @min(p.batch(), max_burst));
+        p.capacity = octets << token_bits;
         p.tokens = @min(p.tokens, p.capacity);
     }
 

@@ -10,7 +10,10 @@
 //!
 //! Workloads: `data` is a 1-RTT packet with one STREAM frame of 1150 octets, `ack` a 1-RTT packet
 //! with an ACK of 8 ranges and ECN counts, `initial` a 1200-octet Initial with a CRYPTO frame and
-//! padding, `params` a client's transport parameters.
+//! padding, `params` a client's transport parameters. `sender` is what loss detection does for one
+//! packet with 1000 in flight: permit, number, `packetSent`, and half of an ACK for two packets;
+//! `sender_loss` the same with every 20th packet lost; `receiver` is `packetReceived` and half of an
+//! ACK frame written, `receiver_loss` with every 20th number missing.
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -118,6 +121,87 @@ fn read(datagram: []u8) u64 {
     return sum;
 }
 
+// ── Recovery ────────────────────────────────────────────────────────────────
+
+const Recovery = quic.recovery.Recovery(u64);
+const in_flight = 1000;
+/// Between two packets: 960 Mbit/s.
+const gap_ns = 10_000;
+
+const Verdicts = struct {
+    acked: u64 = 0,
+    lost: u64 = 0,
+    pub fn onAcked(v: *Verdicts, _: quic.recovery.Space, _: quic.recovery.Packet, record: u64) error{OutOfMemory}!void {
+        v.acked +%= record;
+    }
+    pub fn onLost(v: *Verdicts, _: quic.recovery.Space, _: quic.recovery.Packet, record: u64) error{OutOfMemory}!void {
+        v.lost +%= record;
+    }
+    pub fn onDropped(_: *Verdicts, _: quic.recovery.Space, _: quic.recovery.Packet, _: u64) error{OutOfMemory}!void {}
+};
+
+fn Sender(comptime lossy: bool) type {
+    return struct {
+        var r: Recovery = undefined;
+        var peer: Recovery = undefined;
+        var v: Verdicts = .{};
+        var now: u64 = 1 << 30;
+        /// Numbers under way, oldest first.
+        var way: [in_flight]u62 = undefined;
+        var at: usize = 0;
+        var gpa: std.mem.Allocator = undefined;
+
+        fn start(allocator: std.mem.Allocator) void {
+            gpa = allocator;
+            r = .init(.{ .side = .server, .seed = @splat(7) });
+            peer = .init(.{ .side = .client, .seed = @splat(8) });
+            r.handshakeConfirmed(now);
+            for (&way) |*pn| pn.* = send();
+        }
+
+        fn send() u62 {
+            now += gap_ns;
+            _ = r.mayTransmit(now);
+            const pn = r.nextPacketNumber(.application) catch unreachable;
+            r.packetSent(gpa, now, .application, .{ .size = 1200, .ack_eliciting = true, .ecn = r.ecnToSend(), .record = 1 }) catch unreachable;
+            return pn;
+        }
+
+        fn packet() u64 {
+            const old = way[at];
+            way[at] = send();
+            at = (at + 1) % in_flight;
+            if (!lossy or old % 20 != 0) _ = peer.packetReceived(now, .application, old, true, .ect0);
+            if (at % 2 == 0) {
+                var buf: [200]u8 = undefined;
+                const w = peer.writeAck(now, .application, &buf).?;
+                const parsed = quic.frame.parse(buf[0..w.len]) catch unreachable;
+                const out = r.ackReceived(gpa, now, .application, &parsed.frame.ack, &v) catch unreachable;
+                return out.acked;
+            }
+            return 0;
+        }
+    };
+}
+
+fn Receiver(comptime lossy: bool) type {
+    return struct {
+        var r: Recovery = .init(.{ .side = .client, .seed = @splat(8) });
+        var pn: u62 = 0;
+
+        fn packet() u64 {
+            pn += 1;
+            if (lossy and pn % 20 == 0) pn += 1;
+            var n: u64 = @backingInt(r.packetReceived(@as(u64, pn) * gap_ns, .application, pn, true, .not_ect));
+            if (r.ackDue(.application)) {
+                var buf: [200]u8 = undefined;
+                n += r.writeAck(@as(u64, pn) * gap_ns, .application, &buf).?.len;
+            }
+            return n;
+        }
+    };
+}
+
 fn readData() u64 {
     return read(data_packet[0..data_len]);
 }
@@ -157,6 +241,19 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
+    inline for (.{ false, true }) |lossy| {
+        const S = Sender(lossy);
+        S.start(std.heap.smp_allocator);
+        for (0..200_000) |_| _ = S.packet();
+        // Gate: about 1000 under way, 5 % lost or none, nobody refused the marks.
+        const want: u64 = if (lossy) 190_000 else 200_000;
+        const lost: u64 = if (lossy) 10_000 else 0;
+        if (@max(S.v.acked, want) - @min(S.v.acked, want) > 100 or S.v.lost + 100 < lost or S.v.lost > lost + 100) {
+            std.debug.print("{s}: gate FAILED: acked {d} lost {d}\n", .{ bench_name, S.v.acked, S.v.lost });
+            return 1;
+        }
+    }
+
     var obuf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &fw.interface;
@@ -164,10 +261,12 @@ pub fn main(init: std.process.Init) !u8 {
     defer cyc.close();
     try w.print("{s:<16} {s:>8} {s:>10} {s:>7}\n", .{ "workload", "ns", "cycles", "spread" });
     inline for (.{
-        .{ "write_data", writeData },       .{ "read_data", readData },
-        .{ "write_ack", writeAckPacket },   .{ "read_ack", readAckPacket },
-        .{ "write_initial", writeInitial }, .{ "read_initial", readInitial },
-        .{ "write_params", writeParams },   .{ "read_params", readParams },
+        .{ "write_data", writeData },            .{ "read_data", readData },
+        .{ "write_ack", writeAckPacket },        .{ "read_ack", readAckPacket },
+        .{ "write_initial", writeInitial },      .{ "read_initial", readInitial },
+        .{ "write_params", writeParams },        .{ "read_params", readParams },
+        .{ "sender", Sender(false).packet },     .{ "sender_loss", Sender(true).packet },
+        .{ "receiver", Receiver(false).packet }, .{ "receiver_loss", Receiver(true).packet },
     }) |work| {
         if (bench.selected(work[0], filters)) {
             var side: bench.Side = .{};
