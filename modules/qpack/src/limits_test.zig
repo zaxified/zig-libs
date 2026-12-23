@@ -463,3 +463,39 @@ test "a draining entry is duplicated" {
     try testing.expectEqual(@as(u64, 5), p.e.table.insertCount());
     try testing.expectEqual(@as(u64, 1), p.e.table.dropped);
 }
+
+test "the working buffers of a big section are not kept, a small one's are reused" {
+    var d: Decoder = .init(gpa, .{});
+    defer d.deinit();
+    var e: Encoder = .init(gpa, .{ .policy = .static_only });
+    defer e.deinit();
+    var section: std.ArrayList(u8) = .empty;
+    defer section.deinit(gpa);
+    var instructions: std.ArrayList(u8) = .empty;
+    defer instructions.deinit(gpa);
+
+    var long: [6000]u8 = @splat('q');
+    var many: [200]qpack.Field = undefined;
+    for (&many) |*f| f.* = .{ .name = "x-a", .value = "b" };
+    const big = [_]qpack.Field{.{ .name = "x-long", .value = &long }};
+    const small = [_]qpack.Field{.{ .name = "x-small", .value = "v" }};
+
+    for ([_][]const qpack.Field{ &big, &many, &small, &small }, 0..) |fields, i| {
+        section.clearRetainingCapacity();
+        try e.encodeSection(1, fields, &section, &instructions);
+        var list = (try d.decodeSection(1, section.items)).fields;
+        defer list.deinit(gpa);
+        try testing.expectEqual(fields.len, list.fields.len);
+        for (fields, list.fields) |want, got| {
+            try testing.expectEqualStrings(want.name, got.name);
+            try testing.expectEqualStrings(want.value, got.value);
+        }
+        try testing.expect(d.field_storage.capacity <= 4096);
+        try testing.expect(d.spans.capacity <= 128);
+        try testing.expectEqual(@as(usize, 0), d.field_storage.items.len);
+        try testing.expectEqual(@as(usize, 0), d.spans.items.len);
+        // What stays is wiped.
+        for (d.field_storage.allocatedSlice()) |byte| try testing.expect(byte != 'q' and byte != 'v');
+        if (i == 3) try testing.expect(d.field_storage.capacity != 0);
+    }
+}

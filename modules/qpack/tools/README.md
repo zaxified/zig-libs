@@ -19,7 +19,9 @@ Nothing here is compiled into the module or its tests.
       zig build interop-qpack -- --qifs qifs --decoder lsbuild/bin/interop-decode
 
   Run on 2026-12-23 (ls-qpack and qifs at their heads of that day): 528 files of
-  seven other encoders (f5, ls-qpack, nghttp3, proxygen, qthingey, quinn) at
+  six other encoders (f5, ls-qpack, nghttp3, proxygen, qthingey, quinn) at
   every table size, blocked limit and acknowledgment mode decode to the source
   fields, and ls-qpack decodes 112 files of ours; no mismatch.
-- `bench.zig` — `zig build bench-qpack` (see its header).
+- `bench.zig`, `c_bench/` — `zig build bench-qpack`, the two checkouts above named
+  by environment: `LSQPACK_DIR=ls-qpack QIFS_DIR=qifs zig build bench-qpack`.
+  ls-qpack is compiled from its sources.

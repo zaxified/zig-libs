@@ -9,3 +9,6 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   encoder and decoder, sans-I/O: static and dynamic table, both instruction
   streams in any chunking, blocked streams, limits and exact error codes.
   Verified against the RFC 9204 Appendix B exchange octet for octet.
+- **2026-12-23** — Decoding is faster: Huffman strings are looked up 11 bits at a
+  time instead of 4, and a decoder keeps its working buffers (up to 4 KiB)
+  between field sections. Benchmark `zig build bench-qpack` against ls-qpack.

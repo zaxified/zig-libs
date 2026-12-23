@@ -30,6 +30,9 @@ pub const Decoder = struct {
     need: usize = 0,
     /// Huffman output of an encoder instruction.
     scratch: std.ArrayList(u8) = .empty,
+    /// Buffers of `decodeBody`, empty between sections.
+    field_storage: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(Span) = .empty,
     /// Blocked sections, ordered by Required Insert Count (one per stream).
     blocked: std.ArrayList(Blocked) = .empty,
     blocked_bytes: usize = 0,
@@ -109,6 +112,8 @@ pub const Decoder = struct {
 
     pub fn deinit(d: *Decoder) void {
         d.table.deinit(d.gpa);
+        wipe.release(d.gpa, &d.field_storage);
+        d.spans.deinit(d.gpa);
         wipe.release(d.gpa, &d.partial);
         wipe.release(d.gpa, &d.scratch);
         for (d.blocked.items) |b| wipe.free(d.gpa, b.body);
@@ -496,19 +501,34 @@ pub const Decoder = struct {
         }
     };
 
+    /// Working buffers kept between sections are at most this large, so that
+    /// one big section does not stay with an idle connection.
+    const retained_bytes = 4096;
+    const retained_spans = 128;
+
+    /// Wipe what a section decoded and keep its buffers for the next one.
+    fn giveBack(d: *Decoder, s: *Section) void {
+        wipe.zero(s.storage.items);
+        if (s.storage.capacity > retained_bytes) wipe.release(d.gpa, &s.storage) else s.storage.clearRetainingCapacity();
+        if (s.spans.capacity > retained_spans) s.spans.clearAndFree(d.gpa) else s.spans.clearRetainingCapacity();
+        std.mem.swap(std.ArrayList(u8), &s.storage, &d.field_storage);
+        std.mem.swap(std.ArrayList(Span), &s.spans, &d.spans);
+    }
+
     fn decodeBody(d: *Decoder, stream_id: u62, required: u64, base: u64, body: []const u8) Error!HeaderList {
         // Refuse before the work: the acknowledgment must have room.
         if (required != 0 and d.out.items.len + wire.max_int_len > d.options.max_decoder_stream_bytes)
             return error.DecoderStreamBacklog;
         var s: Section = .{ .d = d, .body = body, .required = required, .base = base };
-        defer s.spans.deinit(d.gpa);
-        errdefer wipe.release(d.gpa, &s.storage);
+        // The working buffers are the decoder's, lent to this section.
+        std.mem.swap(std.ArrayList(u8), &s.storage, &d.field_storage);
+        std.mem.swap(std.ArrayList(Span), &s.spans, &d.spans);
+        defer d.giveBack(&s);
         try s.run();
 
         const fields = try d.gpa.alloc(Field, s.spans.items.len);
         errdefer d.gpa.free(fields);
-        // Shrink to the exact length; a moving shrink would leave a copy behind.
-        const buf = try exact(d.gpa, &s.storage);
+        const buf = try d.gpa.dupe(u8, s.storage.items);
         errdefer wipe.free(d.gpa, buf);
         for (s.spans.items, fields) |sp, *f| f.* = .{
             .name = buf[sp.name_off..][0..sp.name_len],
@@ -520,19 +540,5 @@ pub const Decoder = struct {
             d.known_received = @max(d.known_received, required);
         }
         return .{ .fields = fields, .storage = buf };
-    }
-
-    fn exact(gpa: Allocator, list: *std.ArrayList(u8)) Allocator.Error![]u8 {
-        const whole = list.allocatedSlice();
-        const len = list.items.len;
-        // The unused tail is zeroed before a shrink gives it back.
-        wipe.zero(whole[len..]);
-        if (len == whole.len or (len != 0 and gpa.resize(whole, len))) {
-            list.* = .empty;
-            return whole.ptr[0..len];
-        }
-        const out: []u8 = if (len == 0) &.{} else try gpa.dupe(u8, list.items);
-        wipe.release(gpa, list);
-        return out;
     }
 };
