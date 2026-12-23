@@ -161,6 +161,8 @@ test "a free text that cannot be made is refused; the file is the one made witho
             try testing.expectError(error.BadNumber, p.freeText(.{ .x = 1e9, .y = 1, .w = 5, .h = 5 }, "xA", s, .{}));
             try testing.expectError(error.BadNumber, p.freeText(.{ .x = 1, .y = 1e9, .w = 5, .h = 200 }, "xA", s, .{}));
             try testing.expectError(error.BadNumber, p.freeText(.{ .x = 1, .y = -1e9, .w = 5, .h = 5 }, "xA", s, .{}));
+            // the lower corner is within bounds, the upper one is not
+            try testing.expectError(error.BadNumber, p.freeText(.{ .x = 1, .y = -1e9, .w = 5, .h = 1000 }, "xA", s, .{}));
             // the frame: above 0, under half the shorter side
             try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = font, .size = 10, .border = .black, .border_width = 0 }, .{}));
             try testing.expectError(error.BadAnnotation, p.freeText(r, "x", .{ .font = font, .size = 10, .border = .black, .border_width = 10 }, .{}));

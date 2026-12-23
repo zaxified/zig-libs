@@ -695,9 +695,9 @@ test "the hmtx transform leaves out each array of side bearings on its own" {
         try testing.expectEqualSlices(u8, &hmtx, whole.items);
     }
     // metrics past the glyphs, none at all, and an `hmtx` of another length
-    for ([_]struct { u16, usize }{ .{ 4, 10 }, .{ 0, 6 }, .{ 2, 9 } }) |c| {
+    for ([_]struct { u16, usize }{ .{ 4, 10 }, .{ 0, 6 }, .{ 2, 9 }, .{ 2, 12 } }) |c| {
         put(u16, &hhea, 34, c[0]);
-        const hmtx: [10]u8 = @splat(0);
+        const hmtx: [12]u8 = @splat(0);
         const tables = [_]Table{
             .{ .tag = "glyf", .checksum = 0, .data = &glyf },
             .{ .tag = "hhea", .checksum = 0, .data = &hhea },
@@ -707,6 +707,29 @@ test "the hmtx transform leaves out each array of side bearings on its own" {
         };
         try testing.expectError(error.Malformed, transformHmtx(gpa, &tables, false));
     }
+}
+
+test "the hmtx transform takes a glyph without contours to have an xMin of 0" {
+    const gpa = testing.allocator;
+    // one glyph of ten bytes with no contours and a box from x = 9
+    var glyf: [10]u8 = @splat(0);
+    put(i16, &glyf, 2, 9);
+    const loca = [_]u8{ 0, 0, 0, 5 };
+    var maxp: [6]u8 = @splat(0);
+    put(u16, &maxp, 4, 1);
+    var hhea: [36]u8 = @splat(0);
+    put(u16, &hhea, 34, 1);
+    const hmtx = [_]u8{ 2, 88, 0, 0 };
+    const tables = [_]Table{
+        .{ .tag = "glyf", .checksum = 0, .data = &glyf },
+        .{ .tag = "hhea", .checksum = 0, .data = &hhea },
+        .{ .tag = "hmtx", .checksum = 0, .data = &hmtx },
+        .{ .tag = "loca", .checksum = 0, .data = &loca },
+        .{ .tag = "maxp", .checksum = 0, .data = &maxp },
+    };
+    const got = (try transformHmtx(gpa, &tables, false)).?;
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u8, &.{ 3, 2, 88 }, got);
 }
 
 test "the transformed glyf is fontTools' byte for byte" {

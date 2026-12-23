@@ -3234,3 +3234,17 @@ test "no-panic: record access is bounded by the count and by the bytes" {
     try testing.expectError(error.IndexOutOfRange, long.raw(2));
     try testing.expectEqual(@as(usize, 8), (try long.raw(1)).len);
 }
+
+test "matchFieldSpecAt refuses a hand-built spec of no steps or of more than fit" {
+    var b = btf.Builder.init(std.testing.allocator);
+    defer b.deinit();
+    const int = try b.addInt("int", 4, 32, 1);
+    const blob = try b.finish();
+    defer std.testing.allocator.free(blob);
+    var target = try btf.parse(std.testing.allocator, blob, .{});
+    defer target.deinit();
+    var spec = std.mem.zeroes(FieldSpec);
+    try std.testing.expectError(error.BadAccessSpec, matchFieldSpecAt(spec, &target, int));
+    spec.len = spec.steps.len + 1;
+    try std.testing.expectError(error.BadAccessSpec, matchFieldSpecAt(spec, &target, int));
+}

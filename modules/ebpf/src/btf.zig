@@ -3329,3 +3329,9 @@ test "Builder refuses what the wire format cannot say" {
     try std.testing.expectError(error.TooManyMembers, b.addFuncProto(int, params));
     _ = try b.addFuncProto(int, params[0..65535]);
 }
+
+test "loadFile: a path with a NUL is refused, not cut at it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // cut at the NUL it would open a file that exists and is no BTF
+    try std.testing.expectError(error.FileOpenFailed, loadFile(std.testing.allocator, "/proc/self/exe\x00.btf", null));
+}
