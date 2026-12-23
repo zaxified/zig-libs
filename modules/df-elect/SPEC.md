@@ -447,10 +447,8 @@ killed.
 
 ## Backlog / deferred
 
-- (none open for df-elect; the directed fabric graph was built 2026-12-16, see *Directed fabric graph*.)
+Nothing is open (the directed fabric graph was built 2026-12-16, see *Directed fabric graph*).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** A `hello_period` of 0 ends only at the event cap.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `BrokenAlwaysDf.init` with a huge `node_count` overflows the table size.
 
 ## Anchoring
 

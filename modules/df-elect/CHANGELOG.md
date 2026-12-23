@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `DfElect` refuses a `hello_period` of 0 (`InvalidConfig`; the run ended only at the event cap). Fix: a `BrokenAlwaysDf` node count whose table size overflows is `OutOfMemory`.
+
 - **2026-12-22** — **Fix (BEHAVIOURAL):** `init` returns `error.InvalidConfig` for a
   `node_count` below the protocol's nodes and for an AC event with a tag index past the table;
   a scenario with more nodes than `node_count` is a violation with the same error instead of an
