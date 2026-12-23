@@ -3083,6 +3083,7 @@ const CertRequest = struct {
 
     /// Pick the credential (the callback's, else `client_auth`) and the
     /// first of the server's schemes it fits; no fit: an empty Certificate.
+    /// secret-api-ok: picks by the key's type and the server's schemes; the key's octets are not read.
     pub fn choose(req: *CertRequest, options: *const Options, version: tls.ProtocolVersion, cas: []const []const u8) void {
         req.auth = if (options.client_auth_select) |sel| blk: {
             const info: CertificateRequestInfo = .{ .version = version, .signature_schemes = req.offered(), .certificate_authorities = cas };
@@ -4008,6 +4009,7 @@ const KeyShare = struct {
     /// (ML-KEM 0..64, P-256 64..96, P-384 96..144, X25519 144..176), so a
     /// std-shaped hello carries std's keys; P-521, which std lacks, takes an
     /// HKDF expansion of the whole seed.
+    // burn-arms-ok: not for callers of the module (`internal`): `init` and `QuicClient` run it under their burn.
     pub fn ensure(ks: *KeyShare, group: tls.NamedGroup) error{ IdentityElement, TlsIllegalParameter }!void {
         switch (group) {
             .x25519_ml_kem768 => {
@@ -4105,6 +4107,7 @@ const KeyShare = struct {
     }
 
     /// The key_share / ClientKeyExchange bytes of a generated group.
+    /// secret-api-ok: a borrowed view of a public key.
     pub fn publicKey(ks: *const KeyShare, group: tls.NamedGroup) []const u8 {
         assert(ks.has(group));
         return switch (group) {
@@ -4120,6 +4123,7 @@ const KeyShare = struct {
         };
     }
 
+    // burn-arms-ok: as `ensure`.
     pub fn exchange(
         ks: *KeyShare,
         named_group: tls.NamedGroup,
