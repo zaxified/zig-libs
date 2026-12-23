@@ -175,11 +175,11 @@ tree queries (`isMember`, `deliversLocally`, `replicateTo`, `rpfCheck`, `rpfIngr
 arithmetic and unbounded loops. Node ids outside the tables and graphs without edges or with cycles come back
 as errors or empty answers. No source change.
 
+`buildAll` stores one tree per source, memory quadratic in the node count by design: the caller bounds the graph.
+
 ## Backlog / deferred
 
 None open.
-
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `buildAll` allocates memory proportional to the square of the node count (documented); a caller bounds the graph.
 
 ## Anchoring
 
