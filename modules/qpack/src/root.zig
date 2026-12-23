@@ -49,4 +49,5 @@ test {
     _ = @import("rfc_test.zig");
     _ = @import("limits_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("vectors_test.zig");
 }
