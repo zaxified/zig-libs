@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: MIT
+
+//! The stream table: rules of RFC 9000 §2 to §4, the bounds of the design (rows 6 to 9 and 21),
+//! memory, allocation failure and the scheduler.
+
+const std = @import("std");
+const testing = std.testing;
+const frame = @import("frame.zig");
+const streams_mod = @import("streams.zig");
+const transport_params = @import("transport_params.zig");
+const Pool = @import("pool.zig").Pool;
+const Streams = streams_mod.Streams;
+const Config = streams_mod.Config;
+const Record = streams_mod.Record;
+const Event = streams_mod.Event;
+const StreamId = streams_mod.StreamId;
+const TransportError = @import("error_code.zig").TransportError;
+
+fn sid(v: u62) StreamId {
+    return @fromBackingInt(v);
+}
+
+fn data(v: u62, offset: u62, bytes: []const u8, fin: bool) frame.Frame {
+    return .{ .stream = .{ .id = sid(v), .offset = offset, .data = bytes, .fin = fin } };
+}
+
+fn ok(s: *Streams, f: frame.Frame) !void {
+    try testing.expectEqual(null, try s.onFrame(f));
+}
+
+fn expectFault(code: TransportError, s: *Streams, f: frame.Frame) !void {
+    const got = (try s.onFrame(f)) orelse return error.NoFault;
+    try testing.expectEqual(code, got.code);
+    try testing.expectEqual(@as(frame.Kind, f).wireType(), got.frame_type);
+}
+
+const big_peer: transport_params.Parameters = .{
+    .initial_max_data = 1 << 30,
+    .initial_max_stream_data_bidi_local = 1 << 20,
+    .initial_max_stream_data_bidi_remote = 1 << 20,
+    .initial_max_stream_data_uni = 1 << 20,
+    .initial_max_streams_bidi = 1000,
+    .initial_max_streams_uni = 1000,
+};
+
+/// One end with a peer that allows a lot.
+const One = struct {
+    pool: Pool,
+    s: Streams,
+
+    fn init(o: *One, gpa: std.mem.Allocator, side: streams_mod.Side, config: Config) void {
+        o.pool = Pool.init(gpa, .{});
+        o.s = Streams.init(&o.pool, side, config);
+        o.s.setPeerLimits(&big_peer);
+    }
+
+    fn deinit(o: *One) void {
+        o.s.deinit();
+        o.pool.deinit();
+    }
+};
+
+const Sent = struct {
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+    record: Record = .empty,
+    frames: [streams_mod.max_frames_per_packet]frame.Frame = undefined,
+    n: usize = 0,
+
+    fn write(p: *Sent, s: *Streams, max: usize) !void {
+        const w = try s.writeFrames(p.buf[0..max], 0, 0);
+        p.len = w.len;
+        p.record = w.record;
+        p.n = 0;
+        try testing.expectEqual(w.len == 0, w.record.isEmpty());
+        if (w.len == 0) return;
+        var it = frame.Iterator.init(p.buf[0..w.len]);
+        while (try it.next()) |f| {
+            p.frames[p.n] = f;
+            p.n += 1;
+        }
+    }
+
+    fn expectKinds(p: *const Sent, want: []const frame.Kind) !void {
+        try testing.expectEqual(want.len, p.n);
+        for (want, p.frames[0..p.n]) |w, f| try testing.expectEqual(w, @as(frame.Kind, f));
+    }
+};
+
+/// Writes one packet of at most `max` octets and reports it acknowledged.
+fn flushOne(s: *Streams, p: *Sent, max: usize) !void {
+    try p.write(s, max);
+    try s.onAcked(p.record);
+}
+
+fn drainEvents(s: *Streams) void {
+    while (s.event()) |_| {}
+}
+
+fn expectEvents(s: *Streams, want: []const Event) !void {
+    for (want) |w| try testing.expectEqual(w, s.event() orelse return error.MissingEvent);
+    try testing.expectEqual(null, s.event());
+}
+
+// Stream ids: 0 client bidi, 1 server bidi, 2 client uni, 3 server uni.
+
+test "direction and existence of a stream (§19)" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    // Our unidirectional stream only sends, theirs only receives.
+    _ = try s.openStream(.uni); // 3
+    _ = try s.openStream(.bidi); // 1
+    try expectFault(.stream_state_error, s, data(3, 0, "x", false));
+    try expectFault(.stream_state_error, s, .{ .reset_stream = .{ .id = sid(3), .code = 1, .final_size = 0 } });
+    try expectFault(.stream_state_error, s, .{ .stream_data_blocked = .{ .id = sid(3), .limit = 0 } });
+    try expectFault(.stream_state_error, s, .{ .stop_sending = .{ .id = sid(2), .code = 1 } });
+    try expectFault(.stream_state_error, s, .{ .max_stream_data = .{ .id = sid(2), .max = 1 } });
+    // A stream of ours that was not opened.
+    for ([_]u62{ 5, 7 }) |id| {
+        try expectFault(.stream_state_error, s, .{ .max_stream_data = .{ .id = sid(id), .max = 1 } });
+        try expectFault(.stream_state_error, s, .{ .stop_sending = .{ .id = sid(id), .code = 1 } });
+    }
+    try expectFault(.stream_state_error, s, data(5, 0, "x", false));
+    try ok(s, data(1, 0, "x", false));
+    try ok(s, .{ .stop_sending = .{ .id = sid(3), .code = 1 } });
+    // Frames this module has nothing to do with.
+    try ok(s, .ping);
+    try ok(s, .{ .data_blocked = 5 });
+    try ok(s, .{ .streams_blocked = .{ .dir = .bidi, .limit = 5 } });
+}
+
+test "row 6: the peer's stream count is limited, the limit counts streams not ids" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_streams_bidi = 3, .max_streams_uni = 2 });
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(8, 0, "x", false));
+    try expectFault(.stream_limit_error, s, data(12, 0, "x", false));
+    try ok(s, data(6, 0, "x", false));
+    try expectFault(.stream_limit_error, s, data(10, 0, "x", false));
+    try expectFault(.stream_limit_error, s, data(std.math.maxInt(u62) - 3, 0, "", false));
+    // Opening 8 opened 0 and 4 too, without state for them.
+    try testing.expectEqual(@as(usize, 1), s.kinds[0].list.items.len);
+    try expectEvents(s, &.{ .{ .stream_opened = .bidi }, .{ .stream_opened = .uni }, .{ .readable = sid(8) }, .{ .readable = sid(6) } });
+    for ([_]u62{ 0, 4, 8 }) |want| try testing.expectEqual(sid(want), (try s.acceptStream(.bidi)).?);
+    try testing.expectEqual(null, try s.acceptStream(.bidi));
+    try testing.expectEqual(@as(usize, 3), s.kinds[0].list.items.len);
+}
+
+test "row 7: every frame that opens a stream meets the same limit" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_streams_bidi = 1 });
+    defer o.deinit();
+    const s = &o.s;
+    const beyond = [_]frame.Frame{
+        data(4, 0, "x", false),
+        .{ .reset_stream = .{ .id = sid(4), .code = 1, .final_size = 0 } },
+        .{ .stop_sending = .{ .id = sid(4), .code = 1 } },
+        .{ .max_stream_data = .{ .id = sid(4), .max = 1 } },
+        .{ .stream_data_blocked = .{ .id = sid(4), .limit = 1 } },
+    };
+    for (beyond) |f| try expectFault(.stream_limit_error, s, f);
+    try testing.expectEqual(@as(u64, 0), s.kinds[0].next);
+    // And at the limit each of them opens.
+    for (beyond) |f| {
+        var p: One = undefined;
+        p.init(testing.allocator, .server, .{ .max_streams_bidi = 2 });
+        defer p.deinit();
+        try ok(&p.s, f);
+        try testing.expectEqual(@as(u64, 2), p.s.kinds[0].next);
+        try testing.expectEqual(Event{ .stream_opened = .bidi }, p.s.event().?);
+    }
+}
+
+test "row 8: the 257th gap closes with INTERNAL_ERROR" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    for (0..256) |i| try ok(&o.s, data(0, @intCast(2 * i + 1), "x", false));
+    try expectFault(.internal_error, &o.s, data(0, 1000, "x", false));
+}
+
+test "row 9: one octet over the stream's or the connection's limit" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 150, .stream_data_bidi_remote = 100, .stream_data_uni = 60 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [101]u8 = @splat('x');
+    try expectFault(.flow_control_error, s, data(0, 0, x[0..101], false));
+    try expectFault(.flow_control_error, s, data(0, 101, "", false));
+    try ok(s, data(0, 99, "x", false));
+    try expectFault(.flow_control_error, s, data(2, 0, x[0..61], false));
+    // 100 used by stream 0: 50 are left for stream 4.
+    try expectFault(.flow_control_error, s, data(4, 50, "x", false));
+    try ok(s, data(4, 49, "x", false));
+    // Data below what was counted costs nothing.
+    try ok(s, data(0, 0, x[0..100], false));
+    try expectFault(.flow_control_error, s, data(2, 0, "x", false));
+    try expectFault(.flow_control_error, s, .{ .reset_stream = .{ .id = sid(2), .code = 0, .final_size = 1 } });
+    try expectFault(.flow_control_error, s, .{ .reset_stream = .{ .id = sid(0), .code = 0, .final_size = 101 } });
+}
+
+test "an empty frame without FIN uses no credit, however often it comes" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 150, .stream_data_bidi_remote = 100 });
+    defer o.deinit();
+    const s = &o.s;
+    for (0..3) |_| try ok(s, data(0, 100, "", false));
+    try testing.expectEqual(@as(u64, 0), s.recv_high);
+    try expectEvents(s, &.{.{ .stream_opened = .bidi }});
+}
+
+test "final size: a FIN, a RESET_STREAM and data have to agree (§4.5)" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(0, 0, "abcd", false));
+    try expectFault(.final_size_error, s, .{ .reset_stream = .{ .id = sid(0), .code = 0, .final_size = 3 } });
+    try expectFault(.final_size_error, s, data(0, 0, "abc", true));
+    try ok(s, data(0, 6, "", true));
+    try expectFault(.final_size_error, s, data(0, 6, "x", false));
+    try expectFault(.final_size_error, s, .{ .reset_stream = .{ .id = sid(0), .code = 0, .final_size = 7 } });
+    try ok(s, .{ .reset_stream = .{ .id = sid(0), .code = 9, .final_size = 6 } });
+    // After the reset the size still holds.
+    try expectFault(.final_size_error, s, data(0, 4, "abc", false));
+    try ok(s, data(0, 4, "ef", false));
+    try expectFault(.final_size_error, s, .{ .reset_stream = .{ .id = sid(0), .code = 0, .final_size = 5 } });
+}
+
+test "receive: readable, peek, consume, and the end of the stream" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(2, 3, "def", false));
+    try expectEvents(s, &.{.{ .stream_opened = .uni }});
+    try ok(s, data(2, 0, "abc", false));
+    try ok(s, data(2, 6, "g", false));
+    // Once, until handled.
+    try expectEvents(s, &.{.{ .readable = sid(2) }});
+    try testing.expectEqualStrings("abcdefg", (try s.peek(sid(2))).bytes);
+    s.consume(sid(2), 7);
+    try testing.expectEqual(null, s.event());
+    // A FIN after everything was read is news.
+    try ok(s, data(2, 7, "", true));
+    try expectEvents(s, &.{.{ .readable = sid(2) }});
+    const got = try s.peek(sid(2));
+    try testing.expect(got.fin and got.bytes.len == 0);
+    // The same FIN again is not.
+    try ok(s, data(2, 7, "", true));
+    try testing.expectEqual(null, s.event());
+    _ = try s.acceptStream(.uni);
+    s.consume(sid(2), 0);
+    try testing.expectError(error.UnknownStream, s.peek(sid(2)));
+    // A closed stream takes late frames without a word.
+    try ok(s, data(2, 0, "abc", false));
+    try ok(s, data(2, 100, "abc", true));
+    try testing.expectEqual(null, s.event());
+    try testing.expectError(error.UnknownStream, s.peek(sid(6)));
+    try testing.expectError(error.UnknownStream, s.peek(try s.openStream(.uni)));
+}
+
+test "RESET_STREAM received: event once, data dropped, credit back" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 1000, .stream_data_bidi_remote = 800 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [300]u8 = @splat('x');
+    try ok(s, data(0, 0, &x, false));
+    s.consume(sid(0), 100);
+    try ok(s, .{ .reset_stream = .{ .id = sid(0), .code = 7, .final_size = 700 } });
+    try testing.expectEqual(@as(usize, 0), o.pool.used);
+    try testing.expectError(error.Reset, s.peek(sid(0)));
+    s.consume(sid(0), 5);
+    try testing.expectEqual(@as(u64, 700), s.consumed);
+    var p: Sent = .{};
+    try flushOne(s, &p, 100);
+    try p.expectKinds(&.{.max_data});
+    try testing.expectEqual(@as(u62, 1700), p.frames[0].max_data);
+    try expectEvents(s, &.{ .{ .stream_opened = .bidi }, .{ .stream_reset = .{ .id = sid(0), .code = 7 } } });
+    // A second copy changes nothing.
+    try ok(s, .{ .reset_stream = .{ .id = sid(0), .code = 8, .final_size = 700 } });
+    try testing.expectEqual(null, s.event());
+    try testing.expectEqual(@as(u64, 700), s.consumed);
+}
+
+test "RESET_STREAM after everything was read is ignored" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(0, 0, "abc", false));
+    s.consume(sid(0), 3);
+    try ok(s, data(0, 3, "", true));
+    try ok(s, .{ .reset_stream = .{ .id = sid(0), .code = 7, .final_size = 3 } });
+    try expectEvents(s, &.{ .{ .stream_opened = .bidi }, .{ .readable = sid(0) } });
+    try testing.expect((try s.peek(sid(0))).fin);
+}
+
+test "stopSending: STOP_SENDING out, later data counted and dropped" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 1000 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [300]u8 = @splat('x');
+    try ok(s, data(0, 0, &x, false));
+    s.stopSending(sid(0), 42);
+    s.stopSending(sid(0), 43);
+    try testing.expectEqual(@as(usize, 0), o.pool.used);
+    try testing.expectError(error.UnknownStream, s.peek(sid(0)));
+    s.consume(sid(0), 10);
+    try testing.expectEqual(@as(u64, 300), s.consumed);
+    try ok(s, data(0, 300, &x, false));
+    try testing.expectEqual(@as(u64, 600), s.consumed);
+    try testing.expectEqual(@as(usize, 0), o.pool.used);
+    var p: Sent = .{};
+    try p.write(s, 100);
+    try p.expectKinds(&.{ .max_data, .stop_sending });
+    try testing.expectEqual(@as(u62, 42), p.frames[1].stop_sending.code);
+    // Lost: sent again.
+    try s.onLost(p.record);
+    try p.write(s, 100);
+    try p.expectKinds(&.{ .max_data, .stop_sending });
+    // Once the size is known there is nothing left to stop.
+    try ok(s, data(0, 600, "", true));
+    try s.onLost(p.record);
+    try p.write(s, 100);
+    try p.expectKinds(&.{.max_data});
+    try testing.expect(s.kinds[0].list.items[0].flags.recv_done);
+}
+
+test "stopSending with the size already known, and after a reset from the peer" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{});
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(2, 0, "abc", true));
+    _ = try s.acceptStream(.uni);
+    drainEvents(s);
+    s.stopSending(sid(2), 1);
+    var p: Sent = .{};
+    try p.write(s, 100);
+    // Nothing to stop; only the credit for the closed stream.
+    try p.expectKinds(&.{.max_streams});
+    try testing.expectEqual(@as(usize, 0), s.kinds[2].list.items.len);
+    try ok(s, .{ .reset_stream = .{ .id = sid(6), .code = 1, .final_size = 4 } });
+    _ = try s.acceptStream(.uni);
+    s.stopSending(sid(6), 1);
+    try testing.expectEqual(Event{ .stream_opened = .uni }, s.event().?);
+    try testing.expectEqual(null, s.event());
+    try testing.expectEqual(@as(usize, 0), s.kinds[2].list.items.len);
+}
+
+test "STOP_SENDING received: reset with the same code, writes refused" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const id = try s.openStream(.bidi);
+    try testing.expectEqual(@as(usize, 5), try s.write(id, "hello"));
+    var p: Sent = .{};
+    try p.write(s, 100);
+    try ok(s, .{ .stop_sending = .{ .id = id, .code = 11 } });
+    try testing.expectError(error.Stopped, s.write(id, "more"));
+    try testing.expectError(error.Stopped, s.writeBorrowed(id, "more", .{}));
+    try testing.expectError(error.Stopped, s.finish(id));
+    s.reset(id, 99);
+    try expectEvents(s, &.{.{ .stop_sending = .{ .id = id, .code = 11 } }});
+    var q: Sent = .{};
+    try q.write(s, 100);
+    try q.expectKinds(&.{.reset_stream});
+    try testing.expectEqual(@as(u62, 11), q.frames[0].reset_stream.code);
+    try testing.expectEqual(@as(u62, 5), q.frames[0].reset_stream.final_size);
+    // Reports about the data of a reset stream change nothing; the reset is sent until it arrives.
+    try s.onLost(p.record);
+    try s.onLost(q.record);
+    try q.write(s, 100);
+    try q.expectKinds(&.{.reset_stream});
+    try s.onAcked(q.record);
+    try testing.expect(s.kinds[0].list.items[0].flags.send_done);
+    try q.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), q.n);
+    // STOP_SENDING again changes nothing.
+    try ok(s, .{ .stop_sending = .{ .id = id, .code = 12 } });
+    try testing.expectEqual(null, s.event());
+}
+
+test "send: done once everything and the FIN were acknowledged, then STOP_SENDING and reset are ignored" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const id = try s.openStream(.uni);
+    _ = try s.write(id, "hello");
+    var a: Sent = .{};
+    try a.write(s, 100);
+    try s.finish(id);
+    try s.finish(id);
+    try testing.expectError(error.Finished, s.write(id, "x"));
+    var b: Sent = .{};
+    try b.write(s, 100);
+    try testing.expectEqual(@as(usize, 1), b.n);
+    try testing.expect(b.frames[0].stream.fin and b.frames[0].stream.data.len == 0);
+    try s.onAcked(b.record);
+    try testing.expectEqual(null, s.event());
+    try s.onAcked(a.record);
+    try ok(s, .{ .stop_sending = .{ .id = id, .code = 1 } });
+    s.reset(id, 1);
+    try expectEvents(s, &.{.{ .stream_done = id }});
+    try testing.expectError(error.UnknownStream, s.write(id, "x"));
+    try testing.expectError(error.UnknownStream, s.finish(id));
+    try testing.expectEqual(@as(usize, 0), o.pool.used);
+    try a.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), a.n);
+    const theirs: StreamId = sid(3);
+    try ok(s, data(3, 0, "x", false));
+    try testing.expectError(error.UnknownStream, s.write(theirs, "x"));
+    try testing.expectError(error.UnknownStream, s.finish(theirs));
+}
+
+test "a lost FIN and lost data go out again; a late report of a lost packet is ignored" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const id = try s.openStream(.uni);
+    _ = try s.write(id, "abcdefgh");
+    try s.finish(id);
+    var a: Sent = .{};
+    try a.write(s, 100);
+    try s.onLost(a.record);
+    // Spurious loss: the record is spent.
+    try s.onAcked(a.record);
+    try testing.expectEqual(null, s.event());
+    var b: Sent = .{};
+    try b.write(s, 100);
+    try testing.expectEqualStrings("abcdefgh", b.frames[0].stream.data);
+    try testing.expect(b.frames[0].stream.fin);
+    // A probe: the same again, and the record stays good.
+    try s.retransmit(b.record);
+    var c: Sent = .{};
+    try c.write(s, 100);
+    try testing.expectEqualStrings("abcdefgh", c.frames[0].stream.data);
+    try s.onAcked(b.record);
+    try expectEvents(s, &.{.{ .stream_done = id }});
+    try s.onLost(c.record);
+    try s.onAcked(c.record);
+    try testing.expectEqual(@as(u32, 0), s.desc_live);
+}
+
+test "flow control towards the peer: blocked frames once per limit, a lower limit ignored" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    // Small limits instead of the generous ones.
+    s.send_max = 0;
+    s.send_max = 6;
+    s.peer_uni = 4;
+    const a = try s.openStream(.uni);
+    const b = try s.openStream(.uni);
+    _ = try s.write(a, "0123456789");
+    _ = try s.write(b, "0123456789");
+    var p: Sent = .{};
+    try p.write(s, 100);
+    try p.expectKinds(&.{ .stream, .stream });
+    try testing.expectEqualStrings("0123", p.frames[0].stream.data);
+    try testing.expectEqualStrings("01", p.frames[1].stream.data);
+    var q: Sent = .{};
+    try q.write(s, 100);
+    // a is blocked by its stream limit, b by the connection's.
+    try q.expectKinds(&.{ .data_blocked, .stream_data_blocked });
+    try testing.expectEqual(@as(u62, 6), q.frames[0].data_blocked);
+    try testing.expectEqual(@as(u62, 4), q.frames[1].stream_data_blocked.limit);
+    var r: Sent = .{};
+    try r.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), r.n);
+    try s.onLost(q.record);
+    try r.write(s, 100);
+    try r.expectKinds(&.{ .data_blocked, .stream_data_blocked });
+    // Limits that do not rise change nothing.
+    try ok(s, .{ .max_data = 5 });
+    try ok(s, .{ .max_stream_data = .{ .id = a, .max = 3 } });
+    try r.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), r.n);
+    try ok(s, .{ .max_data = 100 });
+    try ok(s, .{ .max_stream_data = .{ .id = a, .max = 8 } });
+    try r.write(s, 100);
+    // b stopped at 2 octets under its own limit of 4; a has room again up to 8.
+    try r.expectKinds(&.{ .stream, .stream });
+    try testing.expectEqualStrings("4567", r.frames[0].stream.data);
+    try testing.expectEqualStrings("23", r.frames[1].stream.data);
+}
+
+test "windows: MAX_STREAM_DATA and MAX_DATA when half is used, growth when it happens fast" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_data = 1600, .max_data_window = 10_000, .stream_data_uni = 1000, .max_stream_window = 3000 });
+    defer o.deinit();
+    const s = &o.s;
+    var x: [3000]u8 = @splat('x');
+    try ok(s, data(2, 0, x[0..1000], false));
+    var p: Sent = .{};
+    try p.write(s, 100);
+    // Nothing was consumed: no new limit.
+    try testing.expectEqual(@as(usize, 0), p.n);
+    s.consume(sid(2), 500);
+    try p.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), p.n);
+    s.consume(sid(2), 1);
+    try p.write(s, 100);
+    try p.expectKinds(&.{.max_stream_data});
+    try testing.expectEqual(@as(u62, 1501), p.frames[0].max_stream_data.max);
+    var lost = p.record;
+    try s.onLost(lost);
+    try p.write(s, 100);
+    try testing.expectEqual(@as(u62, 1501), p.frames[0].max_stream_data.max);
+    lost = p.record;
+    try ok(s, data(2, 1000, x[0..501], false));
+    // The connection has room for one window of 1600 so far.
+    try expectFault(.flow_control_error, s, data(6, 0, x[0..100], false));
+    s.consume(sid(2), 2000);
+    // The update before was at time 0 and this one is inside two round trips: the stream's
+    // window doubles, and the connection's follows.
+    const w = try s.writeFrames(&p.buf, 100, 1000);
+    var it = frame.Iterator.init(p.buf[0..w.len]);
+    try testing.expectEqual(@as(u62, 3101), (try it.next()).?.max_data);
+    try testing.expectEqual(@as(u62, 3501), (try it.next()).?.max_stream_data.max);
+    try testing.expectEqual(null, try it.next());
+    try p.write(s, 100);
+    try p.expectKinds(&.{.max_data});
+    try testing.expectEqual(@as(u62, 4501), p.frames[0].max_data);
+    // A lost update that a later one replaced is not sent again.
+    try s.onLost(lost);
+    try p.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), p.n);
+}
+
+test "MAX_STREAMS: credit returns only for a stream that is fully finished" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_streams_bidi = 2 });
+    defer o.deinit();
+    const s = &o.s;
+    try ok(s, data(4, 0, "x", true));
+    drainEvents(s);
+    const a = (try s.acceptStream(.bidi)).?;
+    var p: Sent = .{};
+    // Read, but our side is open: no credit.
+    s.consume(sid(4), 1);
+    try ok(s, data(0, 0, "", true));
+    drainEvents(s);
+    s.consume(a, 0);
+    try s.finish(a);
+    try p.write(s, 100);
+    try testing.expectEqual(@as(usize, 1), p.n);
+    try testing.expectEqual(frame.Kind.stream, @as(frame.Kind, p.frames[0]));
+    try s.onAcked(p.record);
+    drainEvents(s);
+    try testing.expectEqual(@as(usize, 1), s.kinds[0].list.items.len);
+    try p.write(s, 100);
+    try p.expectKinds(&.{.max_streams});
+    try testing.expectEqual(@as(u62, 3), p.frames[0].max_streams.max);
+    try s.onLost(p.record);
+    try p.write(s, 100);
+    try testing.expectEqual(@as(u62, 3), p.frames[0].max_streams.max);
+    try ok(s, data(8, 0, "x", false));
+    try expectFault(.stream_limit_error, s, data(12, 0, "x", false));
+}
+
+test "MAX_STREAMS waits for a quarter of the number while the peer has credit" {
+    var o: One = undefined;
+    o.init(testing.allocator, .server, .{ .max_streams_uni = 8 });
+    defer o.deinit();
+    const s = &o.s;
+    var p: Sent = .{};
+    for (0..2) |i| {
+        try ok(s, data(@intCast(2 + 4 * i), 0, "x", true));
+        const id = (try s.acceptStream(.uni)).?;
+        drainEvents(s);
+        s.consume(id, 1);
+        try p.write(s, 100);
+        try testing.expectEqual(i, p.n);
+    }
+    try testing.expectEqual(@as(u62, 10), p.frames[0].max_streams.max);
+}
+
+test "openStream: the peer's limit, STREAMS_BLOCKED once, streams_available" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    s.kinds[0].max = 1;
+    try testing.expectEqual(sid(0), try s.openStream(.bidi));
+    try testing.expectError(error.StreamLimit, s.openStream(.bidi));
+    var p: Sent = .{};
+    try p.write(s, 100);
+    try p.expectKinds(&.{.streams_blocked});
+    try testing.expectEqual(@as(u62, 1), p.frames[0].streams_blocked.limit);
+    try testing.expectError(error.StreamLimit, s.openStream(.bidi));
+    var q: Sent = .{};
+    try q.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), q.n);
+    try s.onLost(p.record);
+    try q.write(s, 100);
+    try q.expectKinds(&.{.streams_blocked});
+    try ok(s, .{ .max_streams = .{ .dir = .bidi, .max = 1 } });
+    try testing.expectEqual(null, s.event());
+    try ok(s, .{ .max_streams = .{ .dir = .bidi, .max = 2 } });
+    try s.onLost(q.record);
+    try q.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), q.n);
+    try expectEvents(s, &.{.{ .streams_available = .bidi }});
+    try testing.expectEqual(sid(4), try s.openStream(.bidi));
+}
+
+test "row 21: the send caps, writable once, borrowed pieces not counted" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 3000, .send_conn_cap = 5000 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [6000]u8 = @splat('x');
+    const a = try s.openStream(.uni);
+    const b = try s.openStream(.uni);
+    try testing.expectEqual(@as(usize, 3000), try s.write(a, &x));
+    try testing.expectEqual(@as(usize, 2000), try s.write(b, &x));
+    try testing.expectEqual(@as(usize, 0), try s.write(b, &x));
+    try testing.expectEqual(@as(usize, 6000), try s.writeBorrowed(b, &x, .{}));
+    try testing.expectEqual(@as(u64, 5000), s.held);
+    var p: Sent = .{};
+    try p.write(s, 4096);
+    var q: Sent = .{};
+    try q.write(s, 4096);
+    try testing.expectEqual(null, s.event());
+    try s.onAcked(p.record);
+    // 3000 octets of a are free: both short writers may go on, b against the connection's cap.
+    try expectEvents(s, &.{ .{ .writable = a }, .{ .writable = b } });
+    try s.onAcked(q.record);
+    try testing.expectEqual(null, s.event());
+}
+
+fn ids(p: *const Sent, out: []u62) []const u62 {
+    var n: usize = 0;
+    for (p.frames[0..p.n]) |f| {
+        out[n] = @backingInt(f.stream.id);
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// The stream of each of the next `want.len` packets of one frame each.
+fn expectOrder(s: *Streams, want: []const u62) !void {
+    var p: Sent = .{};
+    for (want) |w| {
+        try flushOne(s, &p, 40);
+        try testing.expectEqual(@as(usize, 1), p.n);
+        try testing.expectEqual(w, @backingInt(p.frames[0].stream.id));
+    }
+}
+
+test "priorities: urgency first, sequential by id, incremental in turns" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const x: [108]u8 = @splat('x');
+    var id: [7]StreamId = undefined;
+    for (&id) |*i| i.* = try s.openStream(.bidi); // 0 4 8 12 16 20 24
+    for (id) |i| _ = try s.write(i, &x);
+    s.setPriority(id[6], .{ .urgency = 0 });
+    s.setPriority(id[2], .{ .urgency = 5, .incremental = true });
+    s.setPriority(id[3], .{ .urgency = 5, .incremental = true });
+    s.setPriority(id[5], .{ .urgency = 5 });
+    s.setPriority(id[4], .{ .urgency = 5 });
+    // 108 octets in packets of 40: 37, 36 and 35, three packets for one stream.
+    try expectOrder(s, &.{ 24, 24, 24, 0, 0, 0, 4, 4, 4 });
+    // Urgency 5: the two incremental ones and the sequential group take turns; in the group the
+    // lower id goes first.
+    // (The third frame of 8 counts towards the group's next turn although 8 is done by then.)
+    try expectOrder(s, &.{ 8, 12, 16, 8, 12, 16, 8, 16, 12, 20, 20, 20 });
+    var p: Sent = .{};
+    try p.write(s, 100);
+    try testing.expectEqual(@as(usize, 0), p.n);
+}
+
+test "priorities: a change moves a waiting stream, a sequential stream that gets data goes by id" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const a = try s.openStream(.bidi);
+    const b = try s.openStream(.bidi);
+    const c = try s.openStream(.bidi);
+    _ = try s.write(c, "cc");
+    _ = try s.write(a, "aa");
+    _ = try s.write(b, "bb");
+    var p: Sent = .{};
+    try p.write(s, 200);
+    var got: [8]u62 = undefined;
+    try testing.expectEqualSlices(u62, &.{ 0, 4, 8 }, ids(&p, &got));
+    try s.onAcked(p.record);
+    _ = try s.write(a, "aa");
+    _ = try s.write(b, "bb");
+    s.setPriority(b, .{ .urgency = 1 });
+    s.setPriority(b, .{ .urgency = 1 });
+    try p.write(s, 200);
+    try testing.expectEqualSlices(u62, &.{ 4, 0 }, ids(&p, &got));
+    try testing.expectEqual(@as(u8, 0), s.ready);
+}
+
+test "tiny frames: a packet ends at 64 frames, not for lack of memory" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    for (0..150) |_| {
+        const id = try s.openStream(.uni);
+        _ = try s.write(id, "x");
+        try s.finish(id);
+    }
+    var records: [3]Record = undefined;
+    var p: Sent = .{};
+    for (&records, [_]usize{ 64, 64, 22 }) |*r, want| {
+        try p.write(s, 4096);
+        try testing.expectEqual(want, p.n);
+        r.* = p.record;
+    }
+    try testing.expectEqual(@as(u32, 150), s.desc_live);
+    try testing.expect(s.wantsWrite() == false);
+    for (records) |r| try s.onAcked(r);
+    // The table is given back.
+    try testing.expectEqual(@as(u32, 0), s.desc_live);
+    try testing.expectEqual(@as(usize, 0), s.descs.capacity);
+}
+
+test "a packet too small for anything writes nothing and loses nothing" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    const id = try s.openStream(.bidi);
+    _ = try s.write(id, "abc");
+    s.stopSending(id, 1);
+    for (0..3) |n| {
+        const w = try s.writeFrames(@as([4096]u8, @splat(0))[0..n].ptr[0..0], 0, 0);
+        try testing.expectEqual(@as(usize, 0), w.len);
+    }
+    var p: Sent = .{};
+    try p.write(s, 3);
+    try p.expectKinds(&.{.stop_sending});
+    try p.write(s, 3);
+    try testing.expectEqual(@as(usize, 0), p.n);
+    try testing.expect(s.wantsWrite());
+    try p.write(s, 100);
+    try testing.expectEqualStrings("abc", p.frames[0].stream.data);
+}
+
+test "transport parameters in and out" {
+    var pool = Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    var s = Streams.init(&pool, .client, .{ .max_data = 1, .stream_data_bidi_local = 2, .stream_data_bidi_remote = 3, .stream_data_uni = 4, .max_streams_bidi = 5, .max_streams_uni = 6 });
+    defer s.deinit();
+    var p: transport_params.Parameters = .{};
+    s.transportParameters(&p);
+    try testing.expectEqual(@as(u62, 1), p.initial_max_data);
+    try testing.expectEqual(@as(u62, 2), p.initial_max_stream_data_bidi_local);
+    try testing.expectEqual(@as(u62, 3), p.initial_max_stream_data_bidi_remote);
+    try testing.expectEqual(@as(u62, 4), p.initial_max_stream_data_uni);
+    try testing.expectEqual(@as(u62, 5), p.initial_max_streams_bidi);
+    try testing.expectEqual(@as(u62, 6), p.initial_max_streams_uni);
+    // Streams opened before the parameters came (0-RTT) get the raised limits.
+    s.setPeerLimits(&.{ .initial_max_streams_bidi = 1, .initial_max_streams_uni = 1 });
+    const bidi = try s.openStream(.bidi);
+    const uni = try s.openStream(.uni);
+    _ = try s.write(bidi, "abcdefgh");
+    _ = try s.write(uni, "abcdefgh");
+    var out: Sent = .{};
+    try out.write(&s, 100);
+    try out.expectKinds(&.{ .stream_data_blocked, .stream_data_blocked });
+    // "Remote" is the limit for streams we open, "uni" for our unidirectional ones.
+    s.setPeerLimits(&.{ .initial_max_data = 100, .initial_max_stream_data_bidi_local = 7, .initial_max_stream_data_bidi_remote = 3, .initial_max_stream_data_uni = 5 });
+    try out.write(&s, 100);
+    var lens: [2]usize = @splat(0);
+    for (out.frames[0..out.n]) |f| if (f == .stream) {
+        lens[@backingInt(f.stream.id) >> 1] = f.stream.data.len;
+    };
+    try testing.expectEqualSlices(usize, &.{ 3, 5 }, &lens);
+    // And for a stream the peer opens it is "local".
+    var server = Streams.init(&pool, .server, .{});
+    defer server.deinit();
+    server.setPeerLimits(&.{ .initial_max_data = 100, .initial_max_stream_data_bidi_local = 7, .initial_max_stream_data_bidi_remote = 3 });
+    try ok(&server, data(0, 0, "x", false));
+    _ = try server.write(sid(0), "abcdefghij");
+    try out.write(&server, 100);
+    try testing.expectEqual(@as(usize, 7), out.frames[0].stream.data.len);
+}
+
+test "a stream left without connection credit does not hold back a retransmission" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    s.send_max = 8;
+    const a = try s.openStream(.uni);
+    const b = try s.openStream(.uni);
+    const c = try s.openStream(.uni);
+    _ = try s.write(a, "aaa");
+    var first: Sent = .{};
+    try first.write(s, 100);
+    s.setPriority(a, .{ .urgency = 7 });
+    s.setPriority(b, .{ .urgency = 0 });
+    s.setPriority(c, .{ .urgency = 1 });
+    // b takes the five octets of credit that are left; c waits in front of a.
+    _ = try s.write(b, "bbbbb");
+    _ = try s.write(c, "ccccc");
+    try s.onLost(first.record);
+    var p: Sent = .{};
+    try p.write(s, 100);
+    var got: [4]u62 = undefined;
+    var n: usize = 0;
+    for (p.frames[0..p.n]) |f| if (f == .stream) {
+        got[n] = @backingInt(f.stream.id);
+        n += 1;
+    };
+    try testing.expectEqualSlices(u62, &.{ 6, 2 }, got[0..n]);
+    try ok(s, .{ .max_data = 100 });
+    try p.write(s, 100);
+    try testing.expectEqualStrings("ccccc", p.frames[0].stream.data);
+}
+
+test "no panic: values at the ends of their ranges, ids nobody knows, records nobody gave" {
+    var pool = Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    const max = std.math.maxInt(u62);
+    for ([_]streams_mod.Side{ .client, .server }) |side| {
+        var s = Streams.init(&pool, side, .{ .max_data = std.math.maxInt(u64), .max_data_window = std.math.maxInt(u64) });
+        defer s.deinit();
+        s.setPeerLimits(&.{
+            .initial_max_data = max,
+            .initial_max_stream_data_bidi_local = max,
+            .initial_max_stream_data_bidi_remote = max,
+            .initial_max_stream_data_uni = max,
+            .initial_max_streams_bidi = max,
+            .initial_max_streams_uni = max,
+        });
+        _ = try s.openStream(.bidi);
+        _ = try s.openStream(.uni);
+        var buf: [1200]u8 = undefined;
+        const ids_tried = [_]u62{ 0, 1, 2, 3, 4, 5, 6, 7, 400, 401, 402, 403, max - 3, max - 2, max - 1, max };
+        for (ids_tried) |id| {
+            for ([_]u62{ 0, 1, max }) |v| {
+                _ = try s.onFrame(data(id, v, "", false));
+                _ = try s.onFrame(data(id, v -| 3, "abc", v == max));
+                _ = try s.onFrame(.{ .reset_stream = .{ .id = sid(id), .code = v, .final_size = v } });
+                _ = try s.onFrame(.{ .stop_sending = .{ .id = sid(id), .code = v } });
+                _ = try s.onFrame(.{ .max_stream_data = .{ .id = sid(id), .max = v } });
+                _ = try s.onFrame(.{ .stream_data_blocked = .{ .id = sid(id), .limit = v } });
+                _ = try s.onFrame(.{ .max_data = v });
+                _ = try s.onFrame(.{ .max_streams = .{ .dir = .bidi, .max = v } });
+                _ = try s.onFrame(.{ .max_streams = .{ .dir = .uni, .max = v } });
+            }
+            _ = s.peek(sid(id)) catch {};
+            _ = s.write(sid(id), "abc") catch {};
+            _ = s.writeBorrowed(sid(id), "", .{}) catch {};
+            s.consume(sid(id), std.math.maxInt(usize));
+            s.setPriority(sid(id), .{ .urgency = 7, .incremental = true });
+            s.finish(sid(id)) catch {};
+            _ = try s.writeFrames(&buf, std.math.maxInt(u64), std.math.maxInt(u64));
+            _ = try s.writeFrames(buf[0..0], 0, 0);
+            s.stopSending(sid(id), max);
+            s.reset(sid(id), max);
+        }
+        while (true) {
+            const w = try s.writeFrames(&buf, 0, 1);
+            if (w.len == 0) break;
+            // Records that were never given out, then the real one twice.
+            for ([_]Record{ .empty, .{ .head = 0, .seq = 0 }, .{ .head = 0, .seq = 99 }, .{ .head = 1 << 30, .seq = 1 } }) |r| {
+                try s.onAcked(r);
+                try s.onLost(r);
+                try s.retransmit(r);
+            }
+            try s.onAcked(w.record);
+            try s.onAcked(w.record);
+        }
+        drainEvents(&s);
+    }
+}
+
+// ── memory ──────────────────────────────────────────────────────────────
+
+fn live(a: *const std.testing.FailingAllocator) usize {
+    return a.allocated_bytes - a.freed_bytes;
+}
+
+test "memory: a stream is at most 256 octets of state" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var o: One = undefined;
+    o.init(count.allocator(), .client, .{});
+    defer o.deinit();
+    const n = 1000;
+    for (0..n) |_| _ = try o.s.openStream(.bidi);
+    try testing.expect(live(&count) <= n * 256);
+    try testing.expectEqual(@as(usize, 0), o.pool.used);
+    // A peer's stream costs nothing until it is touched.
+    const before = live(&count);
+    try ok(&o.s, data(99 * 4 + 1, 0, "", false));
+    try testing.expect(live(&count) - before <= 512);
+}
+
+test "memory of the whole connection: one octet at every chunk boundary of the window" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var o: One = undefined;
+    o.init(count.allocator(), .server, .{});
+    const window = 1 << 20;
+    // Four streams of 256 KiB use the connection window up: 128 chunks of 2 KiB each.
+    for (0..4) |k| {
+        for (0..128) |i| try ok(&o.s, data(@intCast(4 * k), @intCast(i * 2048), "x", false));
+    }
+    try testing.expectEqual(@as(usize, 512), o.pool.used);
+    // Per stream: chunk list and ranges, 16 octets per entry each, and the state.
+    try testing.expect(live(&count) <= window + 4 * (128 * 16 + 128 * 16 + 256) + 1024);
+    // The connection closes: everything goes back, the pool keeps its cap of chunks.
+    o.s.deinit();
+    try testing.expectEqual(@as(usize, 0), o.pool.used);
+    try testing.expectEqual(@as(usize, 64 * 2048), live(&count));
+    o.pool.deinit();
+    try testing.expectEqual(@as(usize, 0), live(&count));
+}
+
+test "memory of the whole connection: an octet on each of the 100 streams, far inside the windows" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var o: One = undefined;
+    o.init(count.allocator(), .server, .{});
+    defer o.deinit();
+    for (0..100) |k| try ok(&o.s, data(@intCast(4 * k), 10_000, "x", false));
+    try testing.expectEqual(@as(usize, 100), o.pool.used);
+    // One chunk, one chunk entry, one range and the state for each.
+    try testing.expect(live(&count) <= 100 * (2048 + 2 * 16 + 4 * 16 + 256) + 1024);
+}
+
+test "memory of the whole connection: 256 gaps on each of the 100 streams" {
+    var count = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var o: One = undefined;
+    o.init(count.allocator(), .server, .{});
+    defer o.deinit();
+    for (0..100) |k| {
+        for (0..256) |i| try ok(&o.s, data(@intCast(4 * k), @intCast(2 * i + 1), "x", false));
+    }
+    // 25 600 octets of data cost one chunk and 4 KiB of ranges per stream.
+    try testing.expectEqual(@as(usize, 100), o.pool.used);
+    try testing.expect(live(&count) <= 100 * (2048 + 256 * 16 + 2 * 16 + 256) + 1024);
+}
+
+test "buffers are wiped before they are reused" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const id = try o.s.openStream(.uni);
+    const secret: [1000]u8 = @splat('s');
+    _ = try o.s.write(id, &secret);
+    try ok(&o.s, data(1, 500, &secret, false));
+    o.s.reset(id, 0);
+    o.s.stopSending(sid(1), 0);
+    var n = o.pool.free;
+    var chunks: usize = 0;
+    while (n) |node| : (n = node.next) {
+        const c: [*]const u8 = @ptrCast(node);
+        try testing.expectEqual(null, std.mem.findScalar(u8, c[@sizeOf(usize)..o.pool.chunk_size], 's'));
+        chunks += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), chunks);
+}
+
+// ── allocation failure ──────────────────────────────────────────────────
+
+/// A bit of everything. After `OutOfMemory` the caller only closes.
+fn script(gpa: std.mem.Allocator) !void {
+    var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 1 });
+    defer pool.deinit();
+    var s = Streams.init(&pool, .server, .{});
+    defer s.deinit();
+    s.setPeerLimits(&big_peer);
+    errdefer {
+        // What a connection does on the way out: write, take reports, free.
+        var buf: [256]u8 = undefined;
+        if (s.writeFrames(&buf, 0, 0)) |w| s.onAcked(w.record) catch {} else |_| {}
+        drainEvents(&s);
+    }
+    const x: [2500]u8 = @splat('x');
+    for (0..3) |i| _ = try s.onFrame(data(@intCast(4 * i), 3000, "later", false));
+    _ = try s.onFrame(data(0, 10, "mid", false));
+    _ = try s.onFrame(data(0, 0, &x, false));
+    _ = try s.onFrame(.{ .reset_stream = .{ .id = sid(4), .code = 1, .final_size = 4000 } });
+    _ = try s.acceptStream(.bidi);
+    _ = try s.acceptStream(.bidi);
+    _ = try s.acceptStream(.bidi);
+    const u = try s.openStream(.uni);
+    var done: usize = 0;
+    while (done < x.len) done += try s.write(u, x[done..]);
+    _ = try s.writeBorrowed(u, &x, .{});
+    done = 0;
+    while (done < x.len) done += try s.write(sid(0), x[done..]);
+    try s.finish(u);
+    var buf: [1200]u8 = undefined;
+    var records: [8]Record = undefined;
+    for (&records) |*r| r.* = (try s.writeFrames(&buf, 0, 0)).record;
+    try s.onAcked(records[1]);
+    try s.retransmit(records[4]);
+    try s.onLost(records[0]);
+    try s.onAcked(records[3]);
+    try s.onLost(records[2]);
+    for (records[4..]) |r| try s.onAcked(r);
+    while (true) {
+        const w = try s.writeFrames(&buf, 0, 0);
+        if (w.len == 0) break;
+        try s.onAcked(w.record);
+    }
+    drainEvents(&s);
+}
+
+test "allocation failure at every step leaves the streams good for closing" {
+    try testing.checkAllAllocationFailures(testing.allocator, script, .{});
+}

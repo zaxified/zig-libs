@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — ADDITIVE: `streams`, the streams of one connection: state machines of RFC 9000
+  §3, flow control in both directions, stream limits, RFC 9218 scheduling, events, and the frames of
+  a packet as an 8-octet record. No connection yet.
 - **2026-12-23** — ADDITIVE: the buffers of the streams: `recv_buffer` (out-of-order reassembly with
   at most 256 gaps, also for CRYPTO data), `send_buffer` (copied and borrowed pieces, loss and
   acknowledgement in any order), `flow` (window updates) and the chunk `pool`.
