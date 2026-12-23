@@ -25,6 +25,7 @@ const n = map.getContext(name, .{ .key = key });
 | `StringContext`, `StringArrayContext` | `[]const u8` keys |
 | `AutoContext(K)`, `AutoArrayContext(K)` | integers, arrays, structs without padding |
 | `StringMap` | a string map that draws and carries its own key, with `StringHashMapUnmanaged`'s method names |
+| `StringArrayMap` | the same for `StringArrayHashMapUnmanaged` |
 | `StringHashMap`, `AutoHashMap`, `StringArrayHashMap`, `AutoArrayHashMap` | unmanaged map types |
 
 `Key.random` needs a `std.Io` and is what to use when there is one.

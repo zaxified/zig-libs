@@ -292,6 +292,108 @@ pub fn StringMap(comptime V: type) type {
     };
 }
 
+/// `StringMap` for an insertion-ordered map, with the method names of
+/// `std.StringArrayHashMapUnmanaged`.
+pub fn StringArrayMap(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        pub const Map = StringArrayHashMap(V);
+
+        map: Map = .empty,
+        key: Key = .{ .bytes = @splat(0) },
+        /// Whether `key` is drawn; until then the map is empty.
+        keyed: bool = false,
+
+        pub const empty: Self = .{};
+
+        pub fn initKey(key: Key) Self {
+            return .{ .key = key, .keyed = true };
+        }
+
+        fn ctx(self: Self) StringArrayContext {
+            return .{ .key = self.key };
+        }
+
+        fn draw(self: *Self) StringArrayContext {
+            if (!self.keyed) {
+                self.key = .fromAddress(@intFromPtr(self));
+                self.keyed = true;
+            }
+            return self.ctx();
+        }
+
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            self.map.deinit(gpa);
+        }
+
+        pub fn count(self: Self) usize {
+            return self.map.count();
+        }
+
+        /// The keys in insertion order (a removal moves entries as std's does).
+        pub fn keys(self: Self) [][]const u8 {
+            return self.map.keys();
+        }
+
+        pub fn values(self: Self) []V {
+            return self.map.values();
+        }
+
+        pub fn get(self: Self, k: []const u8) ?V {
+            return self.map.getContext(k, self.ctx());
+        }
+
+        pub fn getPtr(self: Self, k: []const u8) ?*V {
+            return self.map.getPtrContext(k, self.ctx());
+        }
+
+        pub fn getIndex(self: Self, k: []const u8) ?usize {
+            return self.map.getIndexContext(k, self.ctx());
+        }
+
+        pub fn contains(self: Self, k: []const u8) bool {
+            return self.map.containsContext(k, self.ctx());
+        }
+
+        pub fn put(self: *Self, gpa: std.mem.Allocator, k: []const u8, v: V) std.mem.Allocator.Error!void {
+            const c = self.draw();
+            return self.map.putContext(gpa, k, v, c);
+        }
+
+        pub fn getOrPut(self: *Self, gpa: std.mem.Allocator, k: []const u8) std.mem.Allocator.Error!Map.GetOrPutResult {
+            const c = self.draw();
+            return self.map.getOrPutContext(gpa, k, c);
+        }
+
+        pub fn getOrPutAssumeCapacity(self: *Self, k: []const u8) Map.GetOrPutResult {
+            const c = self.draw();
+            return self.map.getOrPutAssumeCapacityContext(k, c);
+        }
+
+        pub fn putAssumeCapacityNoClobber(self: *Self, k: []const u8, v: V) void {
+            const c = self.draw();
+            self.map.putAssumeCapacityNoClobberContext(k, v, c);
+        }
+
+        pub fn ensureUnusedCapacity(self: *Self, gpa: std.mem.Allocator, n: usize) std.mem.Allocator.Error!void {
+            const c = self.draw();
+            return self.map.ensureUnusedCapacityContext(gpa, n, c);
+        }
+
+        pub fn swapRemoveAt(self: *Self, index: usize) void {
+            self.map.swapRemoveAtContext(index, self.ctx());
+        }
+
+        pub fn fetchOrderedRemove(self: *Self, k: []const u8) ?Map.KV {
+            return self.map.fetchOrderedRemoveContext(k, self.ctx());
+        }
+
+        pub fn clearRetainingCapacity(self: *Self) void {
+            self.map.clearRetainingCapacity();
+        }
+    };
+}
+
 /// Unmanaged map over integer-like keys.
 pub fn AutoHashMap(comptime K: type, comptime V: type) type {
     return std.HashMapUnmanaged(K, V, AutoContext(K), std.hash_map.default_max_load_percentage);
@@ -459,6 +561,35 @@ test "StringMap draws a key at the first insertion and keeps it when moved" {
     try testing.expectEqual(@as(u32, 4), (try moved.getOrPutValue(gpa, "c", 5)).value_ptr.*);
 
     var given: StringMap(void) = .initKey(.{ .bytes = @splat(7) });
+    defer given.deinit(gpa);
+    try given.put(gpa, "a", {});
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(7)), &given.key.bytes);
+}
+
+test "StringArrayMap keeps insertion order under a key of its own" {
+    const gpa = testing.allocator;
+    var m: StringArrayMap(u32) = .empty;
+    defer m.deinit(gpa);
+    try testing.expectEqual(@as(?u32, null), m.get("a"));
+    try m.put(gpa, "c", 1);
+    try testing.expect(m.keyed and m.contains("c"));
+    try m.ensureUnusedCapacity(gpa, 3);
+    m.putAssumeCapacityNoClobber("a", 2);
+    try testing.expect(!m.getOrPutAssumeCapacity("b").found_existing);
+    m.values()[2] = 3;
+    try testing.expect((try m.getOrPut(gpa, "b")).found_existing);
+    try testing.expectEqualStrings("a", m.keys()[1]);
+    try testing.expectEqual(@as(?usize, 2), m.getIndex("b"));
+    try testing.expectEqual(@as(u32, 1), m.fetchOrderedRemove("c").?.value);
+    try testing.expectEqualStrings("a", m.keys()[0]);
+    m.swapRemoveAt(0);
+    m.getPtr("b").?.* = 4;
+    try testing.expectEqual(@as(?u32, 4), m.get("b"));
+    try testing.expectEqual(@as(usize, 1), m.count());
+    m.clearRetainingCapacity();
+    try testing.expectEqual(@as(usize, 0), m.count());
+
+    var given: StringArrayMap(void) = .initKey(.{ .bytes = @splat(7) });
     defer given.deinit(gpa);
     try given.put(gpa, "a", {});
     try testing.expectEqualSlices(u8, &@as([16]u8, @splat(7)), &given.key.bytes);
