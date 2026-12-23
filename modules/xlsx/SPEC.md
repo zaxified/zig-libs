@@ -6,11 +6,11 @@
 
 **Scope:** core — XlsxWriter for the writer's behaviour, calamine for the reader's, rust_xlsxwriter and excelize for the field (surveyed 2026-12-23)
 
-**Audit:** review 2026-12-23 · mutation none · src ?
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (402/410, 8 eq) · src e7e11cdd539d622f
 
-**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, a cell's text read back by a decoder of our own; `xlsx-row` 100,000 runs, about 9,700 of them rows the writer took: every part parsed by `xml`, a taken row has its cells and links, a refused one left nothing) · ct n/a — no secrets
+**Hardening:** fuzz 2026-12-23 (ReleaseSafe driver verdict clean, XLSX_FUZZ: `xlsx-text` 2,000,000 runs, `xlsx-row` 100,000, `xlsx-round` 40,000 with 80,000 sheets written and read back equal, `xlsx-parts` 200,000 with 80,000 of made-up XML read to the end, `xlsx-zip` 200,000 with 50,000 changed files read to the end; what each does: Verification) · ct n/a — no secrets
 
-**Performance:** not measured
+**Performance:** ref 0.93–1.07× calamine 0.40.0 (its cell-by-cell reader; `zig build bench-xlsx`: 50 000 × 20 numbers 0.93–0.98×, 20 000 × 20 mixed cells 0.99–1.03×, 50 000 × 10 shared strings 1.04–1.07×; three runs of three rounds on pinned cores, our side's largest spread 8.9 %; against `worksheet_range` 0.85–1.00×; ReleaseFast) · fastest ? · writer not compared (measured 2026-12-23)
 
 **Downstream consumer:** no
 
@@ -64,8 +64,8 @@ skipped. The last microseconds of a day that a double cannot tell from midnight 
 As in the README. Memory of the writer: the styles, the names of the sheets, one row, the open sheet's links (at most 65 530), and
 what `zipstream` keeps for one deflate stream.
 
-Measured 2026-12-23 (`zig build bench-xlsx`, x86-64): 100 000 rows of 20 columns in 1.8 s, 304 KiB of allocations at
-peak, a file of 7.8 MiB.
+Measured 2026-12-23 (`zig build bench-xlsx`, x86-64): 100 000 rows of 20 columns written in 1.3 s with 304 KiB of
+allocations at peak, a file of 7.8 MiB; read back in 1.0 s with 251 KiB at peak.
 
 ## Reader
 
@@ -147,6 +147,28 @@ part read by the `xml` module (`xlsx-row`); a book of any cells, styles, links a
 (`xlsx-round`); parts of made-up XML in a sound archive (`xlsx-parts`); a sound workbook with bytes changed
 (`xlsx-zip`). `python3 modules/xlsx/tools/check.py` and `compare.py` as above. The card's `**Audit:**` line is the
 current review and mutation score.
+
+## Mutation 2026-12-23 (whole module)
+
+410 mutants in all eight source files, one guard and operator at a time. The first run left 28 % of them alive; the tests
+written for those kill all but eight, which no test can tell from the original: two are the checked panics of
+`cellName` and `columnName`; three only cost time (how the row's buffer grows, the short way through `parseNumber`, the
+remembered cell format); two are guards in front of `parseFloat`, which refuses the same text; and one is in `Part.root`,
+where `xml` has already refused a document without a root.
+
+## No-panic sweep 2026-12-23
+
+Every public entry point and every `@intCast`, `@intFromFloat`, `unreachable`, index and sum a caller or a file
+reaches, read by the author of the reader; an independent reading is owed, so the card does not record it.
+
+- **From a file, fixed.** Relationships and shared strings that hold nothing cost nothing of a limit and could grow
+  memory with the part alone: each now costs 64 and 8 bytes of it. A resolved part name was charged without its folder.
+  A number format's code was classified for every cell format that has it, 65 536 times 1 MiB at worst: once now.
+- **From the caller, fixed.** `cellName` and `columnName` had no defined result outside the sheet in the optimized
+  modes; they panic with a message in all of them, and say so.
+- **Kept.** The `unreachable` of the writer (names, numbers, dates and times it checked before its first byte), of
+  `text` (UTF-8 checked at the entry, by the `xml` module when reading) and of the reader (the text types, handled
+  before). Floats become integers only after a check of their range.
 
 ## What is deliberately not done
 
