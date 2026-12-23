@@ -778,7 +778,7 @@ const Job = struct {
     /// (the buffered one hands the whole slice to the handler at once).
     read_pos: usize = 0,
     /// Received DATA octets whose §6.9 window credit has NOT been returned
-    /// yet. Exactly one place decrements it (`grantJob`), so credit can be
+    /// yet. Exactly one place decrements it (`credit`), so credit can be
     /// returned neither twice nor never, whichever policy applies.
     owed: usize = 0,
     /// Stream-level credit already taken off `owed` but not yet sent
@@ -862,7 +862,37 @@ const Job = struct {
     const reclaim_min_bytes = 16 * 1024;
 };
 
+/// What a served stream leaves behind: the connection goes on, or ends.
 const Disposition = enum { keep, close };
+
+/// What became of fields or of an end handed to the framing.
+const Sent = enum {
+    ok,
+    /// The stream can take nothing more (reset, or unknown).
+    gone,
+    /// The connection can take nothing more.
+    closed,
+};
+
+/// What became of body octets handed to the framing.
+const Taken = union(enum) {
+    /// So many of them, at least one. Fewer than offered is no error.
+    some: usize,
+    /// None now: wait until the connection moves, then offer them again.
+    none,
+    gone,
+    closed,
+};
+
+/// Why a stream is given up.
+const Abort = enum {
+    /// The request breaks the protocol's rules (RFC 9113 §8.1.1).
+    malformed,
+    /// The response broke off after its head went out.
+    internal,
+    /// The handler was canceled, or its peer moved nothing for too long.
+    canceled,
+};
 
 const Session = struct {
     gpa: Allocator,
@@ -1290,6 +1320,7 @@ const Session = struct {
             const h = s.gpa.create(Handoff) catch {
                 // Cannot even describe the work: shed the stream, keep the
                 // connection (same policy as `onHeaders`' allocation failure).
+                job.dispatched = false; // never handed to a thread
                 s.refuse(id);
                 continue;
             };
@@ -1300,6 +1331,9 @@ const Session = struct {
             // Ruling #4: the pool is full ⇒ refuse, never queue.
             s.inflight -= 1;
             s.gpa.destroy(h);
+            // Never handed to a thread, so nothing holds it (see `removeJob`'s
+            // assertion). `job` may have moved: `spawn` can run other tasks.
+            if (s.jobs.getPtr(id)) |j| j.dispatched = false;
             s.refuse(id);
         }
     }
@@ -1318,9 +1352,6 @@ const Session = struct {
 
     /// RST_STREAM(REFUSED_STREAM) + drop the state. **Caller holds `mu`.**
     fn refuse(s: *Session, id: u31) void {
-        // Marked dispatched by `dispatchReady` a moment ago and never handed
-        // to a thread, so nothing holds it (see `removeJob`'s assertion).
-        if (s.jobs.getPtr(id)) |job| job.dispatched = false;
         s.conn.sendRstStream(&s.wire, id, .refused_stream) catch {};
         s.removeJob(id);
         s.flushWire() catch {};
@@ -1349,13 +1380,9 @@ const Session = struct {
             s.finishJob(id, disp);
             if (disp == .close) {
                 s.closing = true;
-                // The connection task may sit in a blocking read the peer
-                // will not end (Go closes the connection after GOAWAY instead
-                // of waiting on the peer). Before `inflight` drops, so the
-                // control, owned by that task, is still alive. A connection
-                // served over a BYO transport has no control: there the task
-                // leaves at the next frame, or when its read times out.
-                if (s.opts.control) |c| c.wakeRead();
+                // Before `inflight` drops: until then the connection task
+                // cannot leave, and what it owns is alive.
+                s.wakeOwner();
             }
             s.inflight -= 1;
             s.announce(); // the drain in `run` waits for `inflight == 0`
@@ -1534,22 +1561,7 @@ const Session = struct {
         if (s.jobs.getPtr(hd.stream_id)) |job| {
             // A second HEADERS on a live stream is the request trailer
             // section (§8.1); END_STREAM completes the request either way.
-            //
-            // A trailer block carrying pseudo-header fields is malformed by
-            // that same section — and `:method`/`:path`/`:authority`
-            // arriving *after* the handler-visible request was built is a
-            // routing-override primitive — so it is dropped rather than
-            // surfaced. (Dropping, not resetting: it stays byte-compatible
-            // with the previous behavior and cannot be used to kill a
-            // stream the handler is already working on.)
-            //
-            // The same drop covers a trailer field that fails §8.2.1: the
-            // block is re-serialized into `Request.trailer`'s CRLF form
-            // exactly as the request headers are, so a CR/LF in a trailer
-            // value is the same injection primitive one stage later.
-            if (job.trailers == null and trailerBlockIsValid(hd.headers)) {
-                job.trailers = hd.headers; // ownership moves into the job
-            } else hd.headers.deinit(s.gpa);
+            s.takeTrailers(job, &hd.headers);
             if (hd.end_stream) job.complete = true;
             return;
         }
@@ -1575,24 +1587,49 @@ const Session = struct {
                 return;
             }
         }
-        // The incremental-request opt-in is decided HERE and only here —
-        // the one moment at which "buffer the body first" and "run the
-        // handler now" are still both possible.
-        const streaming = (if (s.opts.stream_request) |pred|
-            pred(s.opts.context, .{ .fields = hd.headers.fields })
-        else
-            false) or (s.opts.allow_connect and isConnectFields(hd.headers.fields));
-        s.jobs.put(s.gpa, hd.stream_id, .{
-            .id = hd.stream_id,
-            .headers = hd.headers, // ownership moves into the job
-            .complete = hd.end_stream,
-            .streaming = streaming,
-        }) catch {
+        s.admit(hd.stream_id, hd.headers, hd.end_stream) catch {
             // Overloaded: shed the stream, keep the connection (same
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
             s.conn.sendRstStream(&s.wire, hd.stream_id, .refused_stream) catch {};
         };
+    }
+
+    /// Take a request in, once its head is decoded. On success the record owns
+    /// `headers`.
+    fn admit(s: *Session, id: u31, headers: hpack.HeaderList, complete: bool) error{OutOfMemory}!void {
+        // The incremental-request opt-in is decided HERE and only here —
+        // the one moment at which "buffer the body first" and "run the
+        // handler now" are still both possible.
+        const streaming = (if (s.opts.stream_request) |pred|
+            pred(s.opts.context, .{ .fields = headers.fields })
+        else
+            false) or (s.opts.allow_connect and isConnectFields(headers.fields));
+        try s.jobs.put(s.gpa, id, .{
+            .id = id,
+            .headers = headers,
+            .complete = complete,
+            .streaming = streaming,
+        });
+    }
+
+    /// The request's trailer section arrived. Takes `list` over.
+    fn takeTrailers(s: *Session, job: *Job, list: *hpack.HeaderList) void {
+        // A trailer block carrying pseudo-header fields is malformed by
+        // that same section — and `:method`/`:path`/`:authority`
+        // arriving *after* the handler-visible request was built is a
+        // routing-override primitive — so it is dropped rather than
+        // surfaced. (Dropping, not resetting: it stays byte-compatible
+        // with the previous behavior and cannot be used to kill a
+        // stream the handler is already working on.)
+        //
+        // The same drop covers a trailer field that fails §8.2.1: the
+        // block is re-serialized into `Request.trailer`'s CRLF form
+        // exactly as the request headers are, so a CR/LF in a trailer
+        // value is the same injection primitive one stage later.
+        if (job.trailers == null and trailerBlockIsValid(list.*)) {
+            job.trailers = list.*; // ownership moves into the job
+        } else list.deinit(s.gpa);
     }
 
     /// ## Where the receive window is replenished, and why it is two answers
@@ -1638,10 +1675,18 @@ const Session = struct {
         };
         job.owed += d.data.len;
         if (d.end_stream) job.complete = true;
+        // Streaming is consumption-driven: `StreamBody` returns this credit when
+        // the handler actually takes the octets. Buffered is arrival-driven
+        // (see above). Padding octets are charged by the layer but not visible
+        // here; padded uploads shrink the window slightly.
+        if (!job.streaming) s.credit(d.stream_id, d.data.len);
+        s.takeBody(job, d.data);
+    }
+
+    /// Body octets of a request arrived.
+    fn takeBody(s: *Session, job: *Job, bytes: []const u8) void {
         if (job.streaming) {
-            // Consumption-driven: `grantConsumed` returns this credit when
-            // the handler actually takes the octets.
-            zeroize.appendSliceWiped(s.gpa, &job.body, d.data) catch {
+            zeroize.appendSliceWiped(s.gpa, &job.body, bytes) catch {
                 // Overloaded. The window has not been re-advertised, so
                 // dropping is safe accounting-wise; fail the read instead of
                 // silently truncating the body.
@@ -1649,10 +1694,6 @@ const Session = struct {
             };
             return;
         }
-        // Arrival-driven (see above). Padding octets are charged by the
-        // layer but not visible here; padded uploads shrink the window
-        // slightly.
-        s.grantJob(d.stream_id, d.data.len);
         if (job.over_cap or job.dispatched) return; // shedding / already handed over
         if (s.opts.max_body_bytes) |max| {
             // A1 http F2: this used to compare only `job`'s OWN bytes to
@@ -1667,12 +1708,12 @@ const Session = struct {
             // way on both protocols. Subsumes the old per-job comparison
             // (the total can only be >= any one job's own bytes), so that
             // check is gone rather than kept alongside a stricter one.
-            if (s.totalBufferedBodyBytes() + d.data.len > max) {
+            if (s.totalBufferedBodyBytes() + bytes.len > max) {
                 job.over_cap = true;
                 return;
             }
         }
-        zeroize.appendSliceWiped(s.gpa, &job.body, d.data) catch {
+        zeroize.appendSliceWiped(s.gpa, &job.body, bytes) catch {
             job.over_cap = true; // overloaded: shed like an over-limit body
         };
     }
@@ -1699,7 +1740,7 @@ const Session = struct {
     /// receive. The single place `Job.owed` shrinks. Both are coalesced
     /// (`creditConn`, `shouldSendCredit`): returned credit is not sent until
     /// it is worth a frame.
-    fn grantJob(s: *Session, id: u31, n: usize) void {
+    fn credit(s: *Session, id: u31, n: usize) void {
         if (n == 0) return;
         const job = s.jobs.getPtr(id) orelse {
             if (s.creditConn(n)) s.flushWire() catch {};
@@ -1871,7 +1912,7 @@ const Session = struct {
         // A response that never produced a byte never produced a head
         // either; there is nothing on the wire to keep open.
         if (!f.headers_sent) return false;
-        s.detached.append(s.gpa, id) catch return false;
+        if (!s.detach(id)) return false;
         if (s.jobs.getPtr(id)) |job| job.dispatched = false;
         s.removeJob(id);
         return true;
@@ -1889,23 +1930,28 @@ const Session = struct {
         if (s.jobs.fetchOrderedRemove(id)) |kv| {
             var job = kv.value;
             std.debug.assert(!job.dispatched);
-            // Everything received and never credited back is being thrown
-            // away now; the connection window is owed it (§6.9.1). The
-            // stream window is moot — the stream is gone.
-            //
-            // The guard is load-bearing, not tidiness. This flushed
-            // unconditionally, and retiring a job is the last thing that
-            // happens to every response — so a GET, which owes nothing and
-            // stages nothing here, still had its response written out on its
-            // own. It was 400 of the 416 socket writes on a 400-request run,
-            // i.e. the entire reason responses never coalesced with each
-            // other. With nothing owed there is nothing to say, and what IS
-            // owed can travel with the rest: `pump` flushes before it blocks.
-            // (Since 2026-11-18 the credit is coalesced too, `creditConn`:
-            // a small owed amount usually stages nothing.)
-            if (s.creditConn(job.owed)) s.stageWire() catch {};
+            s.released(job.owed);
             job.deinit(s.gpa);
         }
+    }
+
+    /// The record of a request is thrown away with `owed` octets nobody read.
+    fn released(s: *Session, owed: usize) void {
+        // Everything received and never credited back is being thrown
+        // away now; the connection window is owed it (§6.9.1). The
+        // stream window is moot — the stream is gone.
+        //
+        // The guard is load-bearing, not tidiness. This flushed
+        // unconditionally, and retiring a job is the last thing that
+        // happens to every response — so a GET, which owes nothing and
+        // stages nothing here, still had its response written out on its
+        // own. It was 400 of the 416 socket writes on a 400-request run,
+        // i.e. the entire reason responses never coalesced with each
+        // other. With nothing owed there is nothing to say, and what IS
+        // owed can travel with the rest: `pump` flushes before it blocks.
+        // (Since 2026-11-18 the credit is coalesced too, `creditConn`:
+        // a small owed amount usually stages nothing.)
+        if (s.creditConn(owed)) s.stageWire() catch {};
     }
 
     /// F11 (the 2026-09-01 A1 audit, opt-in via
@@ -1937,8 +1983,7 @@ const Session = struct {
     fn finishJob(s: *Session, id: u31, disp: Disposition) void {
         if (s.jobs.getPtr(id)) |job| {
             if (disp != .close and !job.complete and !job.rst and !job.over_cap) {
-                s.conn.sendRstStream(&s.wire, id, .no_error) catch {};
-                s.flushWire() catch {};
+                s.stopReading(id);
             }
             // The handler has returned: nothing points into the job any more.
             job.dispatched = false;
@@ -1960,8 +2005,8 @@ const Session = struct {
     }
 
     fn serveJob(s: *Session, id: u31, req_index: u32) Disposition {
-        if (s.opts.control) |c| _ = c.requests.fetchAdd(1, .monotonic);
         s.lock();
+        s.countRequest();
         const job = s.jobs.getPtr(id).?;
         job.dispatched = true;
         const streaming = job.streaming;
@@ -1979,14 +2024,12 @@ const Session = struct {
         s.unlock();
 
         if (over_cap) {
-            // h1 parity: over-limit body → 413, connection closes (the
-            // rest of the body is unbounded — never drain it).
+            // h1 parity: over-limit body → 413 (the rest of the body is
+            // unbounded — never drain it).
             _ = s.respondError(id, 413);
             s.lock();
             defer s.unlock();
-            s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
-            s.flushWire() catch {};
-            return .close;
+            return s.overCap(id);
         }
 
         var arena_state = std.heap.ArenaAllocator.init(s.gpa);
@@ -2315,7 +2358,7 @@ const Session = struct {
             .is_tls = s.opts.is_tls,
             .conn_request_index = req_index,
             .stream_id = id,
-            .protocol = .h2,
+            .protocol = protocol,
         };
         // Dispatched handlers run beside the connection task, which sees a
         // reset or the end of the connection: `PeerWatch` / `Hold` attach
@@ -2323,7 +2366,7 @@ const Session = struct {
         const live: held.StreamLiveness = .{
             .ctx = s,
             .id = id,
-            .server = if (s.opts.control) |c| c.server else null,
+            .server = s.server(),
             .can_block = s.io == null,
             .attachFn = attachWatcher,
             .detachFn = detachWatcher,
@@ -2412,11 +2455,10 @@ const Session = struct {
             handler_err = err;
         };
         // A detach intercepts BEFORE `rw.end`, which would terminate the
-        // response the handler is asking to keep open. Single-task mode
-        // only: on the dispatcher path the connection task cannot push for
-        // a worker's stream, so the flag is ignored and the response ends
+        // response the handler is asking to keep open. Where the framing
+        // cannot keep one, the flag is ignored and the response ends
         // normally — as `ResponseWriter.detach` documents.
-        if (!failed and rw.detached and !s.threaded) {
+        if (!failed and rw.detached and s.canDetach()) {
             if (s.detachJob(&framer, rw, id)) return .keep;
         }
         if (!failed) rw.end() catch {
@@ -2449,9 +2491,7 @@ const Session = struct {
             // of a truncated body silently passed off as complete.
             s.lock();
             defer s.unlock();
-            s.conn.sendRstStream(&s.wire, id, .internal_error) catch {};
-            s.flushWire() catch return .close;
-            return .keep;
+            return s.abort(id, .internal);
         }
         if (framer.finish() == .close) return .close;
         if (rw.connectionMustClose()) {
@@ -2459,8 +2499,7 @@ const Session = struct {
             // header, the equivalent is a graceful GOAWAY (§6.8).
             s.lock();
             defer s.unlock();
-            s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
-            s.flushWire() catch {};
+            s.goAway();
             return .close;
         }
         return .keep;
@@ -2481,9 +2520,7 @@ const Session = struct {
     fn protocolError(s: *Session, id: u31) Disposition {
         s.lock();
         defer s.unlock();
-        s.conn.sendRstStream(&s.wire, id, .protocol_error) catch return .keep;
-        s.flushWire() catch return .close;
-        return .keep;
+        return s.abort(id, .malformed);
     }
 
     fn respondError(s: *Session, id: u31, status: u16) Disposition {
@@ -2535,13 +2572,144 @@ const Session = struct {
             n += 1;
             used += 1;
         }
-        s.conn.sendHeaders(&s.wire, id, fields[0..n], false) catch return .keep; // stream gone (reset) or overloaded
-        s.conn.sendData(&s.wire, id, body_text, true) catch {
+        return s.sendAnswer(id, fields[0..n], body_text);
+    }
+
+    // ── the seam: what HTTP/2 does for the code above ────────────────────
+    //
+    // Everything the request and response code asks of the framing. Each is
+    // called with the lock held; none waits for the peer.
+
+    const protocol: Server.Request.Protocol = .h2;
+
+    /// A head or a trailer section.
+    fn sendFields(s: *Session, id: u31, fields: []const hpack.Field, end_stream: bool) Sent {
+        s.conn.sendHeaders(&s.wire, id, fields, end_stream) catch |err| switch (err) {
+            error.OutOfMemory => return .closed,
+            else => return .gone, // stream reset by the peer meanwhile
+        };
+        s.stageWire() catch return .closed;
+        return .ok;
+    }
+
+    /// Body octets, as many as both windows allow (the layer splits frames per
+    /// the peer's SETTINGS_MAX_FRAME_SIZE). `end_stream` counts once all of
+    /// `bytes` went.
+    ///
+    /// ⚠ `conn_send_window` — the term two workers actually share, since a
+    /// stream window belongs to one handler — must stay in the minimum below.
+    /// Dropping it does not corrupt anything, because `h2.sendData` re-checks
+    /// `len > conn_send_window` itself; it turns a correct chop into a
+    /// **livelock**, where `emit` keeps asking for a chunk the connection
+    /// window cannot fund and waits for credit that only arrives if it makes
+    /// progress. That failure is invisible until one `emit` call carries more
+    /// than the connection window, which needs `response_buffer_size` above
+    /// the body size — see the test "the connection window bounds two
+    /// concurrent senders", which is built specifically to reach it.
+    fn sendData(s: *Session, id: u31, bytes: []const u8, end_stream: bool) Taken {
+        if (s.jobs.getPtr(id)) |job| {
+            if (job.rst) return .gone;
+        }
+        const st = s.conn.stream(id) orelse return .gone;
+        switch (st.state) {
+            .open, .half_closed_remote => {},
+            else => return .gone, // peer reset the stream: abandon
+        }
+        const win = @min(s.conn.conn_send_window, st.send_window);
+        if (win <= 0) return .none;
+        const n = @min(bytes.len, @as(usize, @intCast(win)));
+        s.sendDataFrames(id, bytes[0..n], end_stream and n == bytes.len) catch |err|
+            switch (err) {
+                error.OutOfMemory, error.WriteFailed => return .closed,
+                // Raced a SETTINGS window shrink applied meanwhile.
+                error.WindowExhausted => return .none,
+                else => return .gone, // stream reset: abandon
+            };
+        s.stageWire() catch return .closed;
+        return .{ .some = n };
+    }
+
+    /// The end of a response whose last octets are gone already.
+    fn sendEnd(s: *Session, id: u31) Sent {
+        s.conn.sendData(&s.wire, id, "", true) catch return .gone;
+        s.stageWire() catch return .closed;
+        return .ok;
+    }
+
+    /// A short answer of the server's own, whole.
+    fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
+        s.conn.sendHeaders(&s.wire, id, fields, false) catch return .keep; // stream gone (reset) or overloaded
+        s.conn.sendData(&s.wire, id, body, true) catch {
             // No window even for the reason text: abort the stream instead.
             s.conn.sendRstStream(&s.wire, id, .internal_error) catch {};
         };
         s.flushWire() catch return .close;
         return .keep;
+    }
+
+    fn abort(s: *Session, id: u31, why: Abort) Disposition {
+        switch (why) {
+            .malformed => {
+                s.conn.sendRstStream(&s.wire, id, .protocol_error) catch return .keep;
+                s.flushWire() catch return .close;
+            },
+            .internal => {
+                s.conn.sendRstStream(&s.wire, id, .internal_error) catch {};
+                s.flushWire() catch return .close;
+            },
+            .canceled => {
+                s.conn.sendRstStream(&s.wire, id, .cancel) catch {};
+                s.stageWire() catch return .close;
+            },
+        }
+        return .keep;
+    }
+
+    /// The connection ends after what it has: a response asked for it.
+    fn goAway(s: *Session) void {
+        s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
+        s.flushWire() catch {};
+    }
+
+    /// The 413 for a body over the cap is out. The rest of that body still
+    /// holds the connection's window, so the connection goes, as on h1.
+    fn overCap(s: *Session, _: u31) Disposition {
+        s.goAway();
+        return .close;
+    }
+
+    /// The handler is done with a request that is still arriving (§8.1).
+    fn stopReading(s: *Session, id: u31) void {
+        s.conn.sendRstStream(&s.wire, id, .no_error) catch {};
+        s.flushWire() catch {};
+    }
+
+    /// The connection task may sit in a blocking read the peer will not end
+    /// (Go closes the connection after GOAWAY instead of waiting on the peer).
+    /// A connection served over a BYO transport has no control: there the task
+    /// leaves at the next frame, or when its read times out.
+    fn wakeOwner(s: *Session) void {
+        if (s.opts.control) |c| c.wakeRead();
+    }
+
+    fn countRequest(s: *Session) void {
+        if (s.opts.control) |c| _ = c.requests.fetchAdd(1, .monotonic);
+    }
+
+    fn server(s: *Session) ?*Server {
+        return if (s.opts.control) |c| c.server else null;
+    }
+
+    /// Only the single-task engine: with a dispatcher the connection task
+    /// cannot push for a worker's stream.
+    fn canDetach(s: *const Session) bool {
+        return !s.threaded;
+    }
+
+    /// The response of `id` stays open for `Detached`.
+    fn detach(s: *Session, id: u31) bool {
+        s.detached.append(s.gpa, id) catch return false;
+        return true;
     }
 };
 
@@ -2890,19 +3058,16 @@ const Framer = struct {
     fn sendHead(f: *Framer, end_stream: bool) Writer.Error!void {
         f.s.lock();
         defer f.s.unlock();
-        f.s.conn.sendHeaders(&f.s.wire, f.id, f.fields.items, end_stream) catch |err|
-            switch (err) {
-                error.OutOfMemory => return f.die(.close),
-                else => return f.die(.keep), // stream reset by the peer meanwhile
-            };
-        f.headers_sent = true;
-        f.s.stageWire() catch return f.die(.close);
+        switch (f.s.sendFields(f.id, f.fields.items, end_stream)) {
+            .ok => f.headers_sent = true,
+            .gone => return f.die(.keep),
+            .closed => return f.die(.close),
+        }
     }
 
     /// Put `body` on the wire as DATA under §5.2 flow control: send what the
-    /// connection + stream windows allow (the layer splits frames per the
-    /// peer's SETTINGS_MAX_FRAME_SIZE), and when both are shut keep reading
-    /// the connection until a WINDOW_UPDATE opens room.
+    /// connection + stream windows allow (`Session.sendData`), and when both
+    /// are shut keep reading the connection until a WINDOW_UPDATE opens room.
     ///
     /// The pump is what makes bidirectional streaming work: a handler
     /// blocked writing its response keeps the receive side live, so the
@@ -2914,59 +3079,25 @@ const Framer = struct {
     /// room and both spend it. What is deliberately outside the section is
     /// the *wait*: yielding while holding `mu` would keep the connection task
     /// from ever delivering the WINDOW_UPDATE being waited for.
-    ///
-    /// ⚠ `conn_send_window` — the term two workers actually share, since a
-    /// stream window belongs to one handler — must stay in the minimum below.
-    /// Dropping it does not corrupt anything, because `h2.sendData` re-checks
-    /// `len > conn_send_window` itself; it turns a correct chop into a
-    /// **livelock**, where `emit` keeps asking for a chunk the connection
-    /// window cannot fund and waits for credit that only arrives if it makes
-    /// progress. That failure is invisible until one `emit` call carries more
-    /// than the connection window, which needs `response_buffer_size` above
-    /// the body size — see the test "the connection window bounds two
-    /// concurrent senders", which is built specifically to reach it.
-    const Step = enum { sent, wait, dead_keep, dead_close };
-
     fn emit(f: *Framer, body: []const u8, end_stream: bool) Writer.Error!void {
         const s = f.s;
         var off: usize = 0;
         var stall: Session.Stall = .{};
         while (off < body.len) {
-            var n: usize = 0;
             var seen: u32 = undefined;
-            const step: Step = blk: {
+            const taken: Taken = blk: {
                 s.lock();
                 defer s.unlock();
                 seen = s.progress.load(.monotonic);
-                if (s.jobs.getPtr(f.id)) |job| {
-                    if (job.rst) break :blk .dead_keep;
-                }
-                const st = s.conn.stream(f.id) orelse break :blk .dead_keep;
-                switch (st.state) {
-                    .open, .half_closed_remote => {},
-                    else => break :blk .dead_keep, // peer reset the stream: abandon
-                }
-                const win = @min(s.conn.conn_send_window, st.send_window);
-                if (win <= 0) break :blk .wait;
-                n = @min(body.len - off, @as(usize, @intCast(win)));
-                const last = end_stream and off + n == body.len;
-                s.sendDataFrames(f.id, body[off..][0..n], last) catch |err|
-                    switch (err) {
-                        error.OutOfMemory, error.WriteFailed => break :blk .dead_close,
-                        // Raced a SETTINGS window shrink applied meanwhile.
-                        error.WindowExhausted => break :blk .wait,
-                        else => break :blk .dead_keep, // stream reset: abandon
-                    };
-                s.stageWire() catch break :blk .dead_close;
-                break :blk .sent;
+                break :blk s.sendData(f.id, body[off..], end_stream);
             };
-            switch (step) {
-                .sent => {
+            switch (taken) {
+                .some => |n| {
                     off += n;
                     f.data_sent = true;
                     stall = .{}; // the stream moved: a new wait, a new clock
                 },
-                .wait => s.waitForPeer(seen, &stall) catch |err| switch (err) {
+                .none => s.waitForPeer(seen, &stall) catch |err| switch (err) {
                     error.Closed => return f.die(.close),
                     // The handler was canceled waiting for credit, or the
                     // peer granted none for `stall_timeout_ms`. Part of the
@@ -2975,13 +3106,11 @@ const Framer = struct {
                     error.Canceled, error.Stalled => {
                         s.lock();
                         defer s.unlock();
-                        s.conn.sendRstStream(&s.wire, f.id, .cancel) catch {};
-                        s.stageWire() catch return f.die(.close);
-                        return f.die(.keep);
+                        return f.die(s.abort(f.id, .canceled));
                     },
                 },
-                .dead_keep => return f.die(.keep),
-                .dead_close => return f.die(.close),
+                .gone => return f.die(.keep),
+                .closed => return f.die(.close),
             }
         }
         if (end_stream and body.len == 0) {
@@ -2989,8 +3118,11 @@ const Framer = struct {
             // END_STREAM needs a frame of its own.
             s.lock();
             defer s.unlock();
-            s.conn.sendData(&s.wire, f.id, "", true) catch return f.die(.keep);
-            s.stageWire() catch return f.die(.close);
+            switch (s.sendEnd(f.id)) {
+                .ok => {},
+                .gone => return f.die(.keep),
+                .closed => return f.die(.close),
+            }
         }
     }
 
@@ -3015,9 +3147,7 @@ const Framer = struct {
             if (f.headers_sent) {
                 f.s.lock();
                 defer f.s.unlock();
-                f.s.conn.sendRstStream(&f.s.wire, f.id, .internal_error) catch {};
-                f.s.flushWire() catch return .close;
-                return .keep;
+                return f.s.abort(f.id, .internal);
             }
             return f.s.respondError(f.id, 500);
         }
@@ -3036,12 +3166,11 @@ const Framer = struct {
             // the same dynamic table.
             f.s.lock();
             defer f.s.unlock();
-            f.s.conn.sendHeaders(&f.s.wire, f.id, f.trailers.items, true) catch |err|
-                switch (err) {
-                    error.OutOfMemory => return .close,
-                    else => return .keep, // stream reset by the peer meanwhile
-                };
-            f.s.stageWire() catch return .close;
+            switch (f.s.sendFields(f.id, f.trailers.items, true)) {
+                .ok => {},
+                .gone => return .keep,
+                .closed => return .close,
+            }
         }
         return .keep;
     }
@@ -3055,7 +3184,7 @@ const Framer = struct {
 /// Reads block only while nothing has arrived — pumping the connection,
 /// which advances every other stream and keeps the response side live —
 /// and end at END_STREAM, never at a lull in the DATA frames. Taking octets
-/// is what returns their §6.9 window credit (`Session.grantJob`), so unread
+/// is what returns their §6.9 window credit (`Session.credit`), so unread
 /// octets cannot outgrow the advertised receive window however slowly the
 /// handler reads. `Options.max_body_bytes` still bounds the whole body, the
 /// way `RequestBody.Capped` does it on the h1 chunked path: the read fails
@@ -3178,7 +3307,7 @@ const StreamBody = struct {
                     // Reclaims the consumed prefix so a long upload does not
                     // accumulate behind the cursor (`Job.consume`).
                     jp.consume(n);
-                    b.s.grantJob(b.id, n);
+                    b.s.credit(b.id, n);
                     return n;
                 },
             }
@@ -10207,7 +10336,7 @@ test "dispatcher (OS threads): credit a handler frees while it reads reaches the
     // for what the handler consumed -- a peer whose window is spent does
     // exactly that. The connection task is blocked reading meanwhile, so
     // the worker that staged the WINDOW_UPDATE has to put it on the wire
-    // itself (`grantJob` -> `stageWire`).
+    // itself (`credit` -> `stageWire`).
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
