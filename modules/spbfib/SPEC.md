@@ -249,8 +249,6 @@ addresses come back as errors or null. No source change.
 
 None.
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `lookupNode` is linear for each egress and `buildSet` quadratic in the number of members.
-
 ## Open
 
 None.
