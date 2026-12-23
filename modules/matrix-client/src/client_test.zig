@@ -1374,16 +1374,17 @@ test "an answer with an object over max_object_members is refused before the par
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(testing.allocator);
     try wide.appendSlice(testing.allocator, "{\"event_id\":\"$a\"");
-    for (0..10_000) |i| try wide.print(testing.allocator, ",\"k{d}\":0", .{i});
+    // One past the floor of the work budget: only raising the cap lets it in.
+    for (0..20_000) |i| try wide.print(testing.allocator, ",\"k{d}\":0", .{i});
     try wide.append(testing.allocator, '}');
     const step: Script.Step = .{ .method = .put, .path = base ++ "rooms/%21r%3Aexample.org/send/m.x/t", .token = "A1", .answer = wide.items };
-    for ([_]usize{ 10_000, 10_001 }) |cap| {
+    for ([_]usize{ 20_000, 20_001 }) |cap| {
         var r: Rig = undefined;
         try r.init(&.{step}, session);
         defer r.deinit();
         r.c.options.max_object_members = cap;
         const got = r.c.sendEvent(r.arena.allocator(), room_id, "m.x", "t", .{ .object = .empty }, &r.refusal);
-        if (cap == 10_000) try testing.expectError(error.MalformedAnswer, got) else try testing.expectEqualStrings("$a", try got);
+        if (cap == 20_000) try testing.expectError(error.TooManyMembers, got) else try testing.expectEqualStrings("$a", try got);
         try r.script.done();
     }
 }

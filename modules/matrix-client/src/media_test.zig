@@ -329,7 +329,7 @@ test "an upload's answer is held to max_object_members" {
     const a = r.arena.allocator();
     var src: std.Io.Reader = .fixed("abcabc");
     r.c.options.max_object_members = 2;
-    try testing.expectError(error.MalformedAnswer, r.c.upload(a, null, "text/plain", &src, 3, &r.refusal));
+    try testing.expectError(error.TooManyMembers, r.c.upload(a, null, "text/plain", &src, 3, &r.refusal));
     r.c.options.max_object_members = 3;
     try testing.expectEqualStrings("mxc://example.org/a", try r.c.upload(a, null, "text/plain", &src, 3, &r.refusal));
 }

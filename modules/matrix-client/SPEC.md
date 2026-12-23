@@ -99,7 +99,7 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 - Server-chosen keys (user IDs, display names, state keys, room IDs) go into hash maps with std's fixed, unseeded hash: a server that grinds colliding keys can make lookups linear (not shown, not guarded; neither CONVENTIONS.md nor a sibling module has a rule or a seeded map for it; `jwt` keys its own cache with SipHash). Memory for rooms grows with their state; members who left are kept, so that their old messages keep a name, and so are rooms that were left, until `Rooms.forget`.
 - `discover` takes a server's word for where the homeserver is; `api.versions` should be asked before a password is sent.
 
-**Object members (2026-12-23).** An answer is parsed with `Options.max_object_members` (default 10 000) and `jsontext`'s budget of 4e8 on the sum of members²; over either it is `error.MalformedAnswer`.
+**Object members (2026-12-23).** An answer is parsed with `Options.max_object_members` (default 10 000) and `jsontext`'s budget on the sum of members² (`probeWorkBudget`: at least 4e8, more for a longer answer or a higher cap); over either it is `error.TooManyMembers`, an error of its own so that a caller raises the limit and does not repeat the same request.
 
 **Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (1 only by a test added after the first run).
 
