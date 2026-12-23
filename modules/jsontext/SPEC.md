@@ -30,7 +30,7 @@ Surveyed 2026-11-08 per `SURVEY-PLAYBOOK.md` from documented behaviour; the Go a
 
 ## What this module is, and what it is not
 
-Two pieces of JSON *text* handling that a dozen modules each wrote again: `writeString` / `writeStringContents` (a JSON string literal from arbitrary bytes) and `depthWithin` (bracket depth of a buffer, string-aware, before a parser allocates). It parses nothing, builds no documents, validates no JSON, and does not write numbers, keys or separators (`std.json.Stringify` does). The caller picks the options at compile time (`StringOptions` is a `comptime` parameter), so the default loop that `accesslog` benchmarked is the one `.{}` compiles to.
+Three pieces of JSON *text* handling that a dozen modules each wrote again: `writeString` / `writeStringContents` (a JSON string literal from arbitrary bytes) `depthWithin` (bracket depth of a buffer, string-aware, before a parser allocates) and `checkLimits` (object members, the same way). It parses nothing, builds no documents, validates no JSON, and does not write numbers, keys or separators (`std.json.Stringify` does). The caller picks the options at compile time (`StringOptions` is a `comptime` parameter), so the default loop that `accesslog` benchmarked is the one `.{}` compiles to.
 
 What it deliberately does not do: see *What is deliberately not done*.
 
@@ -59,6 +59,7 @@ The scan is table-driven: one lookup per byte for the verbatim set; a well-forme
 - `depthWithin` cap is the caller's `max_depth` (a `usize`); the scan is O(n) and uses constant space, so it can be run on a hostile buffer before a parser.
 - `.reject` returns `error.InvalidUtf8` after writing the opening quote and everything before the bad sequence; the writer is then left with a partial literal. A caller that cannot tolerate that checks first with `std.unicode.utf8ValidateSlice`.
 - No consumer-reachable panic: every public function is total on any bytes; the only `unreachable` is in `accesslog`'s wrapper, on an error the chosen options cannot return.
+- `checkLimits` / `findViolation` (2026-12-23): `max_members` per object (default 1000) and `max_probe_work` on the sum of members² over all objects (default 4e8; about 3.5 ns per unit of a full collision, so about 1.4 s), both inclusive; `max_depth` off unless set. A member is a `:` outside a string, on the innermost open bracket: exact for well-formed JSON, never below what a parser inserts before it stops on damaged text (fuzzed against `std.json.Scanner`). Counters are a fixed 1024-level stack; deeper levels share one counter that is never reset (over-counts only). Cost O(n), no allocation, about 4 KiB of stack.
 
 ## What is deliberately not done
 

@@ -282,6 +282,126 @@ fn refMaxDepth(bytes: []const u8) usize {
     return max;
 }
 
+// ── member limits against std.json ──────────────────────────────────────────
+
+/// A JSON document built from `program` (each byte picks the next step), with
+/// structural characters inside strings and keys.
+fn drawDocument(program: []const u8, out: []u8) []const u8 {
+    const strings = [_][]const u8{ "\"a\"", "\"b:{\"", "\"\\\":\"", "\"\\\\\"", "\"[,]}\"", "\"\\u003a\"" };
+    var w: std.Io.Writer = .fixed(out);
+    var open: [32]bool = undefined; // true: object
+    var depth: usize = 0;
+    var comma = false;
+    for (program) |b| {
+        if (w.end + 2 * open.len + 32 > out.len) break;
+        const close = depth > 0 and b % 8 == 7;
+        if (close) {
+            depth -= 1;
+            w.writeByte(if (open[depth]) '}' else ']') catch unreachable;
+            comma = true;
+            if (depth == 0) break;
+            continue;
+        }
+        if (comma) w.writeByte(',') catch unreachable;
+        if (depth > 0 and open[depth - 1]) {
+            w.writeAll(strings[(b >> 4) % strings.len]) catch unreachable;
+            w.writeByte(':') catch unreachable;
+        }
+        if (b % 8 < 3 and depth < open.len) {
+            open[depth] = b % 8 < 2;
+            w.writeByte(if (open[depth]) '{' else '[') catch unreachable;
+            depth += 1;
+            comma = false;
+        } else {
+            w.writeAll(if (b % 8 == 3) strings[(b >> 3) % strings.len] else "1") catch unreachable;
+            comma = true;
+            if (depth == 0) break;
+        }
+    }
+    while (depth > 0) {
+        depth -= 1;
+        w.writeByte(if (open[depth]) '}' else ']') catch unreachable;
+    }
+    return w.buffered();
+}
+
+const Members = struct { max: usize = 0, work: u64 = 0, valid: bool = false };
+
+/// What `std.json`'s tokens say: the members whose value begins, per object,
+/// up to the first error. Every one of them is one insert into an `ObjectMap`.
+fn refMembers(gpa: std.mem.Allocator, text: []const u8) !Members {
+    const Frame = struct { object: bool, expect_key: bool = true, count: usize = 0 };
+    var frames: std.ArrayList(Frame) = .empty;
+    defer frames.deinit(gpa);
+    var scanner = std.json.Scanner.initCompleteInput(gpa, text);
+    defer scanner.deinit();
+    var r: Members = .{};
+    while (true) {
+        const token = scanner.nextAllocMax(gpa, .alloc_always, text.len + 1) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return r,
+        };
+        switch (token) {
+            .allocated_string, .allocated_number => |str| gpa.free(str),
+            else => {},
+        }
+        const top: ?*Frame = if (frames.items.len > 0) &frames.items[frames.items.len - 1] else null;
+        switch (token) {
+            .end_of_document => break,
+            .object_end, .array_end => {
+                _ = frames.pop();
+                continue;
+            },
+            else => {},
+        }
+        if (top) |f| if (f.object) {
+            if (f.expect_key) {
+                f.expect_key = false;
+                continue;
+            }
+            f.expect_key = true;
+            r.work += 2 * f.count + 1;
+            f.count += 1;
+            r.max = @max(r.max, f.count);
+        };
+        if (token == .object_begin or token == .array_begin)
+            try frames.append(gpa, .{ .object = token == .object_begin });
+    }
+    r.valid = true;
+    return r;
+}
+
+fn checkMembers(gpa: std.mem.Allocator, program: []const u8) !void {
+    var out: [1024]u8 = undefined;
+    const doc = drawDocument(program, &out);
+    var damaged: [1024]u8 = undefined;
+    @memcpy(damaged[0..doc.len], doc);
+    if (doc.len > 0 and program.len > 2) damaged[@as(usize, program[0]) * 7 % doc.len] = "[]{}\"\\:,1 "[program[1] % 10];
+    const none: jsontext.Limits = .{ .max_members = std.math.maxInt(usize), .max_probe_work = std.math.maxInt(u64) };
+    for ([_][]const u8{ doc, damaged[0..doc.len], program }) |text| {
+        const ref = try refMembers(gpa, text);
+        if (ref.max >= 3) fuzz_driver.hit("members");
+        var l = none;
+        try jsontext.checkLimits(text, l);
+        if (ref.max > 0) {
+            // Whatever std inserts before it stops, the scan has counted.
+            l.max_members = ref.max - 1;
+            if (jsontext.checkLimits(text, l)) |_| return error.MembersUndercounted else |_| {}
+            l = none;
+            l.max_probe_work = ref.work - 1;
+            if (jsontext.checkLimits(text, l)) |_| return error.WorkUndercounted else |_| {}
+        }
+        if (ref.valid) {
+            // On well-formed text the count is exact.
+            fuzz_driver.hit("valid-json");
+            l = none;
+            l.max_members = ref.max;
+            l.max_probe_work = ref.work;
+            jsontext.checkLimits(text, l) catch return error.MembersOvercounted;
+        }
+    }
+}
+
 // ── the harness ─────────────────────────────────────────────────────────────
 
 fn fuzzOne(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
@@ -363,6 +483,8 @@ fn fuzzOne(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
         }
         if (!jsontext.depthWithin(text, std.math.maxInt(usize))) return error.DepthRefusesAtMax;
     }
+
+    try checkMembers(gpa, in);
 }
 
 /// `out` is a JSON string literal, ASCII / HTML-safe when asked, whose decoded

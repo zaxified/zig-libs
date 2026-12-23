@@ -21,7 +21,19 @@ jsontext.writeString(w, name, .{ .invalid_utf8 = .reject }) catch |e| switch (e)
 
 // cap nesting before std.json sees a hostile document (does not validate)
 if (!jsontext.depthWithin(body, 64)) return error.TooDeep;
+
+// bound object members before std.json hashes them (see below)
+try jsontext.checkLimits(body, .{});
+var doc = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
 ```
+
+`std.json` keeps the members of an object in a map with a fixed hash seed, so keys
+chosen to collide make its parse cost grow with the square of the member count
+(100 000 members in 1.1 MB: tens of seconds). `checkLimits` refuses a text with
+an object of more than `max_members` (1000) members, or whose sum of members²
+exceeds `max_probe_work` (4e8, about 1.4 s of a full collision), before the parse.
+`findViolation` also says where. Raising `max_members` alone does not raise the
+total: that is the budget's job.
 
 `StringOptions` are `comptime`: `.invalid_utf8` (`replace` | `escape_bytes` |
 `reject` | `replace_per_byte` | `escape_all_high_if_invalid` | `verbatim`), `.ascii_only`, `.html_safe`,
