@@ -2236,6 +2236,26 @@ test "a swap the state did not record is found in the files" {
     }
 }
 
+test "confirm: a cancellation requested before it stays pending, and the work is done" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try installed(&t);
+    var u = try t.updater("1.1.0");
+    defer u.deinit();
+    const Task = struct {
+        fn run(up: *Updater) bool {
+            up.io.sleep(.fromSeconds(30), .awake) catch up.io.recancel();
+            up.confirm();
+            up.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    var future = try io.concurrent(Task.run, .{&u});
+    try testing.expect(future.cancel(io)); // confirm did not swallow it
+    try testing.expect(!t.exists("app/shop.1.0.0.old"));
+}
+
 test "a FIFO among the source files is not opened" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var t: Trial = undefined;
