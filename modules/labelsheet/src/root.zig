@@ -59,8 +59,10 @@ pub const Sheet = struct {
         if (!(s.width > 0 and s.height > 0 and s.paper_width > 0 and s.paper_height > 0)) return error.BadSize;
         if (s.left < 0 or s.top < 0) return error.BadSize;
         if (s.cols == 0 or s.rows == 0 or s.cols > max_across or s.rows > max_across) return error.BadCount;
-        if (s.cols > 1 and s.pitch_x < s.width - slack) return error.Overlap;
-        if (s.rows > 1 and s.pitch_y < s.height - slack) return error.Overlap;
+        // `> 0` as well: a label narrower than the slack would otherwise let the
+        // pitch be negative and the neighbours run off the left or top edge.
+        if (s.cols > 1 and !(s.pitch_x > 0 and s.pitch_x >= s.width - slack)) return error.Overlap;
+        if (s.rows > 1 and !(s.pitch_y > 0 and s.pitch_y >= s.height - slack)) return error.Overlap;
         if (origin(s.left, s.pitch_x, s.cols - 1) + s.width > s.paper_width + slack) return error.OffPaper;
         if (origin(s.top, s.pitch_y, s.rows - 1) + s.height > s.paper_height + slack) return error.OffPaper;
     }
@@ -205,6 +207,10 @@ pub fn find(name: []const u8) ?Named {
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test {
+    _ = @import("fuzz_test.zig");
+}
 
 test "every built-in sheet is valid, fits A4 and has its own name" {
     for (sheets, 0..) |s, i| {
@@ -361,6 +367,19 @@ test "valid: each fault has its error" {
     s = good;
     s.pitch_x = 49;
     try testing.expectError(error.Overlap, s.valid());
+    // Labels thinner than the slack: the pitch still has to go forwards.
+    s = good;
+    s.width = 0.0005;
+    s.pitch_x = -0.0004;
+    try testing.expectError(error.Overlap, s.valid());
+    s.pitch_x = 0;
+    try testing.expectError(error.Overlap, s.valid());
+    s = good;
+    s.height = 0.0005;
+    s.pitch_y = -0.0004;
+    try testing.expectError(error.Overlap, s.valid());
+    s.pitch_y = 0;
+    try testing.expectError(error.Overlap, s.valid());
     s = good;
     s.cols = 5;
     try testing.expectError(error.OffPaper, s.valid());
@@ -371,4 +390,46 @@ test "valid: each fault has its error" {
     s.cols = 1;
     s.pitch_x = 0;
     try s.valid();
+}
+
+test "valid: every size, margin and count is checked; a thousandth of a mm is forgiven" {
+    const good: Sheet = .{ .left = 5, .top = 5, .width = 50, .height = 20, .pitch_x = 50, .pitch_y = 22, .cols = 4, .rows = 10 };
+    const Case = struct { []const u8, f64, Error };
+    for ([_]Case{
+        .{ "height", 0, error.BadSize },
+        .{ "paper_width", 0, error.BadSize },
+        .{ "paper_height", 0, error.BadSize },
+        .{ "top", -1, error.BadSize },
+    }) |c| {
+        var s = good;
+        inline for (.{ "height", "paper_width", "paper_height", "top" }) |name| {
+            if (std.mem.eql(u8, c[0], name)) @field(s, name) = c[1];
+        }
+        try testing.expectError(c[2], s.valid());
+    }
+    var s = good;
+    s.rows = 0;
+    try testing.expectError(error.BadCount, s.valid());
+    s = good;
+    s.width = 1;
+    s.pitch_x = 1;
+    s.cols = max_across + 1;
+    try testing.expectError(error.BadCount, s.valid());
+    // Just under the size of a label is still no overlap.
+    s = good;
+    s.pitch_x = 49.9995;
+    s.pitch_y = 19.9995;
+    try s.valid();
+    // One row: its pitch is not read.
+    s = good;
+    s.rows = 1;
+    s.pitch_y = 0;
+    try s.valid();
+    // Just past the paper is still on it.
+    s = good;
+    s.paper_width = 5 + 3 * 50 + 50 - 0.0005;
+    s.paper_height = 5 + 9 * 22 + 20 - 0.0005;
+    try s.valid();
+    s.paper_width -= 0.001;
+    try testing.expectError(error.OffPaper, s.valid());
 }
