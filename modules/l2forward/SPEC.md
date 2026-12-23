@@ -401,7 +401,6 @@ loops. Unknown I-SIDs, full tables and short input come back as errors or refusa
 
 None open.
 
-
 ## Roadmap
 
 - **IGMP/MLD snooping** — multicast currently floods like broadcast (`isBumAddress`); snooping limits it to interested

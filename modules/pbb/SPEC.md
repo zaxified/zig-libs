@@ -252,7 +252,6 @@ the length is that of a slice in memory, so no caller can bring the sum near the
 
 None open.
 
-
 ## Anchoring
 
 **Anchor grade:** class A · oracle MIXED

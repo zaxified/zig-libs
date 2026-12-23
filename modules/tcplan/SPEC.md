@@ -208,7 +208,6 @@ goes RED, so a regression that breaks handle uniqueness cannot pass silently.
 - **None of LibreQoS's XDP steering, billing/CRM integrations or telemetry:** the steering half is the sibling
   `xdp-classifier`'s job, the rest is platform, not a tree compiler.
 
-
 ## Verification
 
 Run: `scripts/modtest tcplan`. Everything is pure logic, so the tests need no privilege and no network.
@@ -261,7 +260,6 @@ indexed past their tables for a CPU outside the space. Delta mutation of the cha
 ## Backlog / deferred
 
 None open.
-
 
 ## Roadmap
 

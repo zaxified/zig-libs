@@ -554,6 +554,7 @@ reference, and the next in-range frame more than `smp_rate` below it overflowed 
 
 ## Backlog / deferred
 
+Nothing is open.
 
 ## Roadmap
 
