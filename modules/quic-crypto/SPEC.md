@@ -6,7 +6,7 @@
 
 **Scope:** core — rustls `quic` API and ngtcp2_crypto (surveyed 2026-09-30); raised from mvp 2026-09-30 with Retry integrity + QUIC v2
 
-**Audit:** review 2026-07-18 · mutation 2026-12-22 (136/141, 5 eq) · src 4e62364e40dcf55a
+**Audit:** review 2026-07-18 · mutation 2026-12-23 (188/199, 11 eq) · src de1ad2074156f27b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
 **Performance:** not measured
@@ -359,6 +359,16 @@ of the wrong length was `unreachable` (AES) or an assert before a read past the 
 killed, 0 open.
 
 **Source re-pin 2026-12-23 (no run, `f12b2f316fdfca74` → `4e62364e40dcf55a`):** comments only; no mutated line changed behaviour.
+
+**Delta mutation 2026-12-23 (`suite.zig`, `HeaderKey`).** 58 mutants, one ReleaseFast schemata build: every arm of `fromTls`,
+`secretLength` and the four limits, the secret-length and key-length checks (dropped, `<`, `>`), the version argument, the ratchet
+of the secret, the union tags, the IV, the packet number and header handed to `seal` / `open`, the header key swapped for the packet
+key, the schedules, the block and the sample of the mask, every `wipe` (skipped, and short by 16 octets) and the eight stack burns,
+switched inside the burn function. 52 killed, 6 equivalent, 0 open. Equivalent: the wipe of the derived keys inside
+`Keys.initInto` and `PacketKey.initNext`, and the burn after each of the two: either alone clears the frame, and with both dropped
+the stack probe is red; the burns of `initAes` (both key sizes): `aesct.initEncInto` burns its own frames and the wrapper's frame
+holds pointers only. The same list run on a `-Dcpu=x86_64` build (std's software AES) gives the same verdicts, and `mask_burn` halved
+to 4 KiB is killed there.
 
 ## Backlog / deferred
 
