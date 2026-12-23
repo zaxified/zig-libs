@@ -763,12 +763,6 @@ The probe runs those three calls, so a deeper `validate` fails it as bytes below
 - *BOUNCED (waits-external):* Waits for the upstream release of `cggmp24-key-refresh`. **`refresh.shares` upstream pin:** `cggmp24-key-refresh` is upstream WIP. When upstream releases it or changes `threshold.rs`, move the pin (oracle `Cargo.toml` `rev`, `refresh.shares.upstream_rev`), regenerate `src/testdata/share_refresh.json` and rerun `refresh-reverse`.
 - **Reused single primes:** a pairwise gcd of new and old moduli would also catch a peer that reuses one old prime in `refresh.Party` / `reshare.Party`; not done (equality only, as decided).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a copied, restored or repeated secret state is not detected** — a struct copy of a `Signer` or `Presignature`, `dangerousFromBytes` twice on one record, a presignature store restored from a backup and a random generator in a repeated state all give a second use. The README lists the caller's steps.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Int.pow2(k)` asserts `k < 8192`** — a constant at every call site of the module; `Int` is exported from the root.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): the public hash helpers (`echoHash`, `hashCommitment`, …) panic for a `sid` of 4 GiB or more** — every party's `init` refuses a `sid` too long to encode.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a constant `std.Random` loops forever or panics** — the rejection samplers have no bound on the draws, `hashrng.scalar` panics after 100 zero draws.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a decommitment is hashed before its list of points is checked for length** — linear in the message; `codec` bounds each kind, a caller with a transport of its own bounds the message.
-- **No-panic sweep 2026-12-22 (LOW, not fixed): a derivation path has no length limit** — linear work per element in `hd`, documented there.
 
 ## Roadmap
 

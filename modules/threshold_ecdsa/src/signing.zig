@@ -258,6 +258,12 @@ pub const PresignaturePublicData = struct {
 /// `Presignature` — secret, single use: signing two messages with it leaks the key.
 /// `issuePartialSignature` consumes it (the crate takes `self`, `signing.rs:1527`): it is
 /// wiped and marked used on every return, and a second call is refused.
+///
+/// The mark lives in this object, so a second use through another object is NOT
+/// noticed: a struct copy, `dangerousFromBytes` twice on one record, a store
+/// restored from a backup. Each of them signs again with the same nonce, and two
+/// different messages then give away the key share. README § "Never use a nonce or
+/// a presignature twice" lists what the caller has to do.
 pub const Presignature = struct {
     gamma: [33]u8,
     tilde_k: [32]u8,
@@ -412,6 +418,10 @@ const PublicRound3 = struct {
 /// Stack burn of the secret entry points (one Πaff-g prove frame plus the signer's locals).
 const stack_burn = common.prove_stack_burn;
 
+/// One party's run of the signing protocol. Pass it by pointer and never copy it: a
+/// copy keeps the secrets and the stage it was made at, so running both, or running a
+/// `random` that repeats its output, uses one nonce twice and gives away the key share.
+/// Neither is noticed (README § "Never use a nonce or a presignature twice").
 pub const Signer = struct {
     allocator: Allocator,
     /// Index among the signers.

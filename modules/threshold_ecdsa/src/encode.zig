@@ -17,6 +17,11 @@
 //! carries `#[udigest(tag)]`; integers are big-endian with leading zeros stripped (0 is
 //! the empty leaf); a `paillier_zk` Integer is the leaf `[sign] ‖ magnitude` (sign `01`
 //! for x ≥ 0, `00` for x < 0; zero is `01 00`). See `tools/cggmp24/README.md` §1.
+//!
+//! A length is a `u32`, so nothing of 4 GiB or more has an encoding: the hash helpers
+//! built on this (`echoHash`, `hashCommitment` and the like) panic for such a `sid`, in
+//! every build mode. The protocols never get there, their `init` refuses a long `sid`
+//! with `error.InvalidInput`; a caller of the helpers bounds it itself.
 
 const std = @import("std");
 const num = @import("num.zig");
