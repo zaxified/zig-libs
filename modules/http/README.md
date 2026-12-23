@@ -113,6 +113,19 @@ examples in `src/interceptor_test.zig`, not as module API.
 the `Response` for it, or for an interceptor that answers by itself. Tests and
 in-process backends need no socket (`src/roundtrip_test.zig`).
 
+A download need not sit in memory: give `synthetic` a `stream` instead of
+`body`. The body is read as the caller reads the `Response`; `length` (null =
+until the reader ends), `trailer` and `close` are optional, and `close` runs
+exactly once, also when the body is abandoned or `synthetic` fails.
+
+```zig
+return client.synthetic(.{
+    .headers = fields,                 // e.g. Content-Encoding: gzip
+    .stream = .{ .reader = &dl.reader, .length = dl.len, .ctx = dl, .close = Download.close },
+    .decompress = true,                // if this transport asked for gzip
+});
+```
+
 ### Plaintext-only client
 
 `Client.requestPlain` / `Client.requestStreamingPlain` / `Client.putFilePlain`
@@ -244,6 +257,7 @@ var server = http.Server.init(threaded.io(), gpa, .{
     // .on_conn_state = myMetrics,                      // Go ConnState-style
     // .on_conn_closed = mySummary,                     // one ConnSummary per connection
     // .compression = .{},   // negotiated gzip; off when omitted (see below)
+    // .alt_svc = "h3=\":443\"; ma=86400", // Alt-Svc (RFC 7838) on h1 and h2 responses
 });
 defer server.deinit();
 server.bind() catch |err| {           // boundAddress() valid from here
@@ -289,6 +303,19 @@ puts `Connection: close` on the next response head and ends after it. A connecti
 does not see the flag, hence the second half. h1 has no `idle`: wait for the first byte of each
 request yourself and call `serveStep`, then you know when the receive side may go. With
 `serveByAlpn`, set the flag in both `h1` and `h2`.
+
+### Which protocol, early data, `Alt-Svc`
+
+`req.protocol` is `.h1`, `.h2` or `.h3` (this module serves the first two);
+`req.stream_id` (`?u64`) is null on HTTP/1.1. A route that a replayed request
+must not reach starts with
+`if (!try req.requireNoEarlyData(rw)) return;`, which answers 425 Too Early
+(RFC 8470) to early data and to a request a gateway marked `Early-Data: 1`.
+The TLS listener takes no 0-RTT: `bind` refuses a config with `early_data`.
+
+`Options.alt_svc` puts `Alt-Svc` on final responses over HTTP/1.1 and HTTP/2,
+not on 421 (RFC 7838 section 6); a handler that sets the header itself wins.
+Null, the default, sends nothing.
 
 ### Held-open responses and a gone peer (SSE push, long poll, cancellation)
 

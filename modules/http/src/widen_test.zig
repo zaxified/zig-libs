@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: MIT
+
+//! What a request of another HTTP version needs from this module, tested from
+//! the caller's side: `Request.protocol` / `stream_id` / `early_data`,
+//! `requireNoEarlyData`, `Options.alt_svc` and the streaming
+//! `Client.synthetic`.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const tlsserver = @import("tlsserver");
+const flate = std.compress.flate;
+const http = @import("root.zig");
+const Client = http.Client;
+const Server = http.Server;
+
+const alt = "h3=\":443\"; ma=86400";
+
+fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    var buf: [64]u8 = undefined;
+    try rw.setHeader("X-Protocol", @tagName(req.protocol));
+    if (req.stream_id) |id| try rw.setHeader("X-Stream", try std.mem.print(&buf, "{d}", .{id}));
+    if (std.mem.eql(u8, req.path, "/own")) try rw.setHeader("Alt-Svc", "clear");
+    if (std.mem.eql(u8, req.path, "/421")) rw.setStatus(421);
+    if (std.mem.eql(u8, req.path, "/guard")) {
+        if (!try req.requireNoEarlyData(rw)) return;
+    }
+    try rw.writeAll("ran");
+}
+
+// ── socket-free, octet for octet ────────────────────────────────────────────
+
+fn record(opts: Server.StreamOptions, wire: []const u8) !http.httptest.Recording {
+    return http.httptest.record(testing.allocator, opts, wire, .{});
+}
+
+test "alt_svc: h1 sends it on every final response, a handler's own wins, 421 carries none" {
+    const opts: Server.StreamOptions = .{ .handler = handler, .server_name = null, .alt_svc = alt };
+    var rec = try record(opts, "GET / HTTP/1.1\r\nHost: t\r\n\r\n" ++
+        "GET /own HTTP/1.1\r\nHost: t\r\n\r\n" ++
+        "GET /421 HTTP/1.1\r\nHost: t\r\n\r\n");
+    defer rec.deinit();
+    try testing.expectEqual(3, rec.responses.len);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-Protocol: h1\r\nAlt-Svc: " ++ alt ++
+        "\r\nContent-Length: 3\r\n\r\nran", rec.responses[0].raw);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-Protocol: h1\r\nAlt-Svc: clear\r\n" ++
+        "Content-Length: 3\r\n\r\nran", rec.responses[1].raw);
+    try testing.expectEqual(null, rec.responses[2].header("alt-svc"));
+}
+
+test "alt_svc: absent by default, never on 100 Continue, and a value bind would refuse is not sent" {
+    for ([_]?[]const u8{ null, "", "a\r\nX-Injected: 1", "a\x00" }) |value| {
+        var rec = try record(.{ .handler = handler, .server_name = null, .alt_svc = value }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        defer rec.deinit();
+        try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nX-Protocol: h1\r\nContent-Length: 3\r\n\r\nran", rec.raw);
+    }
+    var rec = try record(.{ .handler = bodyReader, .server_name = null, .alt_svc = alt }, "POST / HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi");
+    defer rec.deinit();
+    try testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", rec.responses[0].raw);
+    try testing.expectEqualStrings(alt, rec.responses[1].header("alt-svc").?);
+}
+
+fn bodyReader(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    _ = try req.reader().discardRemaining();
+    try rw.writeAll("ok");
+}
+
+test "alt_svc: the server's own error answers carry it, unless error_headers already names it" {
+    const wire = "BROKEN\r\n\r\n";
+    var rec = try record(.{ .handler = handler, .server_name = null, .alt_svc = alt }, wire);
+    defer rec.deinit();
+    try testing.expectEqual(400, rec.responses[0].status);
+    try testing.expectEqualStrings(alt, rec.responses[0].header("alt-svc").?);
+
+    var own = try record(.{ .handler = handler, .server_name = null, .alt_svc = alt, .error_headers = &.{.{ .name = "alt-svc", .value = "clear" }} }, wire);
+    defer own.deinit();
+    try testing.expectEqualStrings("clear", own.responses[0].header("alt-svc").?);
+    try testing.expectEqual(1, std.mem.count(u8, own.raw, "lt-svc") + std.mem.count(u8, own.raw, "lt-Svc"));
+
+    var none = try record(.{ .handler = handler, .server_name = null }, wire);
+    defer none.deinit();
+    try testing.expectEqual(null, none.responses[0].header("alt-svc"));
+}
+
+test "requireNoEarlyData: 425 for early data and for any Early-Data header, otherwise the handler goes on" {
+    const Case = struct { early: bool, field: []const u8, status: u16 };
+    for ([_]Case{
+        .{ .early = false, .field = "", .status = 200 },
+        .{ .early = true, .field = "", .status = 425 },
+        .{ .early = false, .field = "Early-Data: 1\r\n", .status = 425 },
+        // RFC 8470 section 5.1: invalid and repeated instances count as one "1".
+        .{ .early = false, .field = "early-data: 0\r\n", .status = 425 },
+        .{ .early = false, .field = "Early-Data:\r\n", .status = 425 },
+        .{ .early = false, .field = "Early-Data: 1\r\nEarly-Data: 1\r\n", .status = 425 },
+    }) |case| {
+        var wire: [128]u8 = undefined;
+        var rec = try record(.{ .handler = handler, .server_name = null, .early_data = case.early }, try std.mem.print(&wire, "GET /guard HTTP/1.1\r\nHost: t\r\n{s}\r\n", .{case.field}));
+        defer rec.deinit();
+        const res = try rec.only();
+        try testing.expectEqual(case.status, res.status);
+        try testing.expectEqualStrings(if (case.status == 200) "ran" else "Too Early\n", res.body);
+    }
+}
+
+// ── the socket server: bind, and real h1 and h2 round trips ─────────────────
+
+test "bind: an alt_svc that cannot be a field value is InvalidOptions" {
+    for ([_][]const u8{ "", "h3=\":443\"\r\n", "a\rb", "a\nb", "a\x00b", "a\x01b" }) |value| {
+        var server = Server.init(testing.io, testing.allocator, .{ .handler = handler, .alt_svc = value });
+        defer server.deinit();
+        try testing.expectError(error.InvalidOptions, server.bind());
+    }
+}
+
+const kv = tlsserver.testKeyVector("p256-pkcs8");
+
+fn noTicket(_: ?*anyopaque, _: []const u8, _: i64) bool {
+    return false;
+}
+
+test "bind: a TLS config that takes 0-RTT is InvalidOptions" {
+    if (!Server.tls_enabled) return error.SkipZigTest;
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, testing.allocator, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(testing.allocator);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(1);
+    const early: tlsserver.server.EarlyData = .{ .replay = .{ .admit = noTicket } };
+    var cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .early_data = &early };
+    var server = Server.init(testing.io, testing.allocator, .{ .handler = handler, .tls = .{ .config = &cfg } });
+    defer server.deinit();
+    try testing.expectError(error.InvalidOptions, server.bind());
+    cfg.early_data = null;
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+}
+
+fn roundTrips(h2: bool) !void {
+    if (!Server.tls_enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, gpa, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(gpa);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(2);
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .alpn_protocols = &.{ "h2", "http/1.1" } };
+    var server = Server.init(io, gpa, .{ .handler = handler, .alt_svc = alt, .tls = .{ .config = &cfg } });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.serve() catch {};
+        }
+    }.run, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    var client = Client.init(io, gpa, .{
+        .tls = .{ .verify = .insecure_no_verify },
+        .http2 = if (h2) .alpn() else null,
+        .connect_timeout_ms = 3000,
+        .total_timeout_ms = 10000,
+    });
+    defer client.deinit();
+
+    const Case = struct { path: []const u8, early: bool = false, status: u16 = 200, alt_svc: ?[]const u8 = alt, body: []const u8 = "ran" };
+    for ([_]Case{
+        .{ .path = "/" },
+        .{ .path = "/own", .alt_svc = "clear" },
+        .{ .path = "/421", .status = 421, .alt_svc = null },
+        .{ .path = "/guard" },
+        .{ .path = "/guard", .early = true, .status = 425, .body = "Too Early\n" },
+    }, 0..) |case, i| {
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}{s}", .{ server.boundAddress().getPort(), case.path });
+        var res = try client.request(.get, url, .{ .headers = if (case.early) &.{.{ .name = "Early-Data", .value = "1" }} else &.{} });
+        defer res.deinit();
+        try testing.expectEqual(if (h2) Client.Proto.http2 else Client.Proto.http1_1, res.proto());
+        try testing.expectEqual(case.status, res.status);
+        try testing.expectEqualStrings(if (h2) "h2" else "h1", res.header("x-protocol").?);
+        if (h2) {
+            // Client streams 1, 3, 5 ... on the one connection.
+            try testing.expectEqual(@as(u64, 2 * i + 1), try std.fmt.parseInt(u64, res.header("x-stream").?, 10));
+        } else try testing.expectEqual(null, res.header("x-stream"));
+        if (case.alt_svc) |want| {
+            try testing.expectEqualStrings(want, res.header("alt-svc").?);
+        } else try testing.expectEqual(null, res.header("alt-svc"));
+        const body = try res.readAllAlloc(gpa, 64);
+        defer gpa.free(body);
+        try testing.expectEqualStrings(case.body, body);
+    }
+}
+
+test "round trip over HTTP/1.1: protocol, no stream id, alt_svc, 425" {
+    try roundTrips(false);
+}
+
+test "round trip over HTTP/2: protocol, stream ids, alt_svc, 425" {
+    try roundTrips(true);
+}
+
+// ── Client.synthetic with a streamed body ───────────────────────────────────
+
+/// Hands out `data` one octet per call, then ends -- or fails at `fail_at`.
+const Source = struct {
+    data: []const u8,
+    at: usize = 0,
+    fail_at: ?usize = null,
+    closes: u32 = 0,
+    reader: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const s: *Source = @alignCast(@fieldParentPtr("reader", r));
+        if (s.fail_at) |n| if (s.at == n) return error.ReadFailed;
+        if (s.at == s.data.len) return error.EndOfStream;
+        if (limit.toInt()) |n| if (n == 0) return 0;
+        try w.writeByte(s.data[s.at]);
+        s.at += 1;
+        return 1;
+    }
+
+    fn close(ctx: ?*anyopaque) void {
+        const s: *Source = @ptrCast(@alignCast(ctx.?));
+        s.closes += 1;
+    }
+
+    fn trailer(_: ?*anyopaque, name: []const u8) ?[]const u8 {
+        return if (std.ascii.eqlIgnoreCase(name, "x-sum")) "7" else null;
+    }
+
+    fn body(s: *Source, length: ?u64) Client.SyntheticBody {
+        return .{ .reader = &s.reader, .length = length, .ctx = s, .close = close, .trailer = trailer };
+    }
+};
+
+fn testClient(options: Client.Options) Client {
+    return .init(testing.io, testing.allocator, options);
+}
+
+fn expectBody(res: *Client.Response, want: []const u8) !void {
+    const got = try res.readAllAlloc(testing.allocator, 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "synthetic stream: one octet at a time, known and unknown length, trailers after the end, one close" {
+    var client = testClient(.{});
+    defer client.deinit();
+    const text = "streamed body over several reads";
+    for ([_]?u64{ text.len, null }) |length| {
+        var source: Source = .{ .data = text };
+        {
+            var res = try client.synthetic(.{ .stream = source.body(length), .body = "ignored" });
+            defer res.deinit();
+            try testing.expectEqual(length, res.head.content_length);
+            try testing.expectEqual(null, res.trailer("x-sum"));
+            try testing.expectEqual(0, source.at); // nothing read up front
+            try expectBody(&res, text);
+            try testing.expectEqualStrings("7", res.trailer("x-sum").?);
+            try testing.expectEqual(0, source.closes);
+        }
+        try testing.expectEqual(1, source.closes);
+    }
+}
+
+test "synthetic stream: length bounds the read, a short source and a failing one are ReadFailed, abandoned closes once" {
+    var client = testClient(.{});
+    defer client.deinit();
+
+    var long: Source = .{ .data = "abcdef" };
+    {
+        var res = try client.synthetic(.{ .stream = long.body(3) });
+        defer res.deinit();
+        try expectBody(&res, "abc");
+        try testing.expectEqual(3, long.at);
+        try testing.expectEqualStrings("7", res.trailer("x-sum").?);
+    }
+    try testing.expectEqual(1, long.closes);
+
+    var zero: Source = .{ .data = "abc" };
+    {
+        var res = try client.synthetic(.{ .stream = zero.body(0) });
+        defer res.deinit();
+        try expectBody(&res, "");
+        try testing.expectEqual(0, zero.at);
+    }
+
+    for ([_]Source{ .{ .data = "abc" }, .{ .data = "abcdef", .fail_at = 3 } }) |start| {
+        var source = start;
+        {
+            var res = try client.synthetic(.{ .stream = source.body(5) });
+            defer res.deinit();
+            try testing.expectError(error.ReadFailed, res.readAllAlloc(testing.allocator, 100));
+            try testing.expectEqual(error.ReadFailed, res.readFailure());
+            try testing.expectEqual(null, res.trailer("x-sum"));
+        }
+        try testing.expectEqual(1, source.closes);
+    }
+
+    var failing: Source = .{ .data = "abcdef", .fail_at = 3 };
+    {
+        var res = try client.synthetic(.{ .stream = failing.body(null) });
+        defer res.deinit();
+        try testing.expectError(error.ReadFailed, res.readAllAlloc(testing.allocator, 100));
+    }
+    try testing.expectEqual(1, failing.closes);
+
+    var big: Source = .{ .data = "0123456789" };
+    {
+        var res = try client.synthetic(.{ .stream = big.body(null) });
+        defer res.deinit();
+        try testing.expectError(error.BodyTooLarge, res.readAllAlloc(testing.allocator, 4));
+    }
+    try testing.expectEqual(1, big.closes);
+
+    var abandoned: Source = .{ .data = "abcdef" };
+    {
+        var res = try client.synthetic(.{ .stream = abandoned.body(null) });
+        res.deinit();
+    }
+    try testing.expectEqual(1, abandoned.closes);
+}
+
+test "synthetic stream: no body for 204, and close still runs once" {
+    var client = testClient(.{});
+    defer client.deinit();
+    var source: Source = .{ .data = "abc" };
+    {
+        var res = try client.synthetic(.{ .status = 204, .stream = source.body(3) });
+        defer res.deinit();
+        try expectBody(&res, "");
+        try testing.expectEqual(null, res.head.content_length);
+        try testing.expectEqual(null, res.trailer("x-sum"));
+    }
+    try testing.expectEqual(0, source.at);
+    try testing.expectEqual(1, source.closes);
+}
+
+test "synthetic stream: close runs once when synthetic itself fails" {
+    var client = testClient(.{});
+    defer client.deinit();
+    var source: Source = .{ .data = "abc" };
+    try testing.expectError(error.InvalidHeader, client.synthetic(.{ .headers = &.{.{ .name = "a b", .value = "1" }}, .stream = source.body(3) }));
+    try testing.expectEqual(1, source.closes);
+}
+
+fn allocationRun(gpa: std.mem.Allocator, gz: []const u8) !void {
+    var client: Client = .init(testing.io, gpa, .{ .decompress = .gzip(1 << 20) });
+    defer client.deinit();
+    var source: Source = .{ .data = gz };
+    errdefer std.debug.assert(source.closes == 1);
+    {
+        var res = try client.synthetic(.{ .headers = &.{.{ .name = "Content-Encoding", .value = "gzip" }}, .stream = source.body(gz.len), .decompress = true });
+        defer res.deinit();
+        const got = try res.readAllAlloc(gpa, 100);
+        defer gpa.free(got);
+        try testing.expectEqualStrings("zip me", got);
+    }
+    try testing.expectEqual(1, source.closes);
+}
+
+fn gzipOf(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = try .initCapacity(gpa, 64);
+    errdefer out.deinit();
+    const window = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window);
+    const c = try gpa.create(flate.Compress);
+    defer gpa.destroy(c);
+    c.* = try flate.Compress.init(&out.writer, window, .gzip, .default);
+    try c.writer.writeAll(text);
+    try c.finish();
+    return out.toOwnedSlice();
+}
+
+test "synthetic stream: every allocation may fail, and close still runs once" {
+    const gz = try gzipOf(testing.allocator, "zip me");
+    defer testing.allocator.free(gz);
+    try testing.checkAllAllocationFailures(testing.allocator, allocationRun, .{gz});
+}
+
+test "synthetic decompress: decodes as a real response does, only when asked, under the client's cap" {
+    const text = "abcdefgh";
+    const gz = try gzipOf(testing.allocator, text);
+    defer testing.allocator.free(gz);
+    const headers: []const http.Header = &.{.{ .name = "Content-Encoding", .value = "gzip" }};
+
+    var client = testClient(.{ .decompress = .gzip(1 << 20) });
+    defer client.deinit();
+    for ([_]bool{ false, true }) |streamed| {
+        var source: Source = .{ .data = gz };
+        var res = try client.synthetic(.{ .headers = headers, .body = if (streamed) "" else gz, .stream = if (streamed) source.body(null) else null, .decompress = true });
+        defer res.deinit();
+        try testing.expect(res.uncompressed);
+        try testing.expectEqual(null, res.header("content-encoding"));
+        try expectBody(&res, text);
+        if (streamed) try testing.expectEqualStrings("7", res.trailer("x-sum").?);
+    }
+    {
+        var res = try client.synthetic(.{ .headers = headers, .body = gz }); // not asked
+        defer res.deinit();
+        try testing.expect(!res.uncompressed);
+        try expectBody(&res, gz);
+    }
+    var off = testClient(.{});
+    defer off.deinit();
+    {
+        var res = try off.synthetic(.{ .headers = headers, .body = gz, .decompress = true });
+        defer res.deinit();
+        try testing.expect(!res.uncompressed);
+    }
+    var capped = testClient(.{ .decompress = .gzip(4) });
+    defer capped.deinit();
+    {
+        var source: Source = .{ .data = gz };
+        var res = try capped.synthetic(.{ .headers = headers, .stream = source.body(null), .decompress = true });
+        defer res.deinit();
+        try testing.expectError(error.BodyTooLarge, res.readAllAlloc(testing.allocator, 100));
+    }
+}
+
+const Redirecting = struct {
+    first: Source = .{ .data = "moved" },
+    second: Source = .{ .data = "here" },
+
+    fn roundTrip(ctx: ?*anyopaque, c: *Client, req: Client.RoundTripRequest) Client.Error!Client.Response {
+        const r: *Redirecting = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, req.url.path, "/a"))
+            return c.synthetic(.{ .status = 302, .headers = &.{.{ .name = "Location", .value = "/b" }}, .stream = r.first.body(5) });
+        return c.synthetic(.{ .stream = r.second.body(4) });
+    }
+};
+
+test "synthetic stream: a followed redirect closes the body it leaves behind, once" {
+    var r: Redirecting = .{};
+    var client = testClient(.{ .round_tripper = .{ .ctx = &r, .round_trip = Redirecting.roundTrip } });
+    defer client.deinit();
+    {
+        var res = try client.request(.get, "http://origin.test/a", .{});
+        defer res.deinit();
+        try testing.expectEqual(1, r.first.closes);
+        try testing.expectEqual(0, r.first.at);
+        try expectBody(&res, "here");
+    }
+    try testing.expectEqual(1, r.second.closes);
+}
+
+test "synthetic stream: with wipe_buffers every block, the body's buffers included, is zero when freed" {
+    const gz = try gzipOf(testing.allocator, "secret-token");
+    defer testing.allocator.free(gz);
+    for ([_]bool{ true, false }) |wipe| {
+        var spy: testkit.WipeSpy = .{ .child = testing.allocator };
+        {
+            var client: Client = .init(testing.io, spy.allocator(), .{ .wipe_buffers = wipe, .decompress = .gzip(100) });
+            defer client.deinit();
+            for ([_]bool{ false, true }) |decode| {
+                var source: Source = .{ .data = if (decode) gz else "secret-token" };
+                var res = try client.synthetic(.{ .headers = if (decode) &.{.{ .name = "Content-Encoding", .value = "gzip" }} else &.{}, .stream = source.body(null), .decompress = decode });
+                defer res.deinit();
+                try expectBody(&res, "secret-token");
+            }
+        }
+        if (wipe) try testing.expectEqual(0, spy.dirty_frees) else try testing.expect(spy.dirty_frees > 0);
+    }
+}
