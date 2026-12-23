@@ -3,8 +3,8 @@
 QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)) on the wire: everything that turns octets
 into values and back. Version 1 and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)).
 
-**Status: codecs only.** No connection, no state machine, no I/O. Loss recovery, streams, the
-connection and an endpoint are to be built on top; packet protection is the sibling `quic-crypto`.
+**Status: codecs and streams.** No connection and no I/O. Loss recovery, the connection and an
+endpoint are to be built on top; packet protection is the sibling `quic-crypto`.
 
 | Part | What it gives |
 |---|---|
@@ -13,9 +13,11 @@ connection and an endpoint are to be built on top; packet protection is the sibl
 | `quic.rules` | which frame may stand in which packet type and from which side; ack-eliciting, probing, in flight |
 | `quic.transport_params` | the TLS extension of §18, with `version_information` and `grease_quic_bit` |
 | `quic.varint`, `quic.packet_number` | §16, §17.1 and appendix A |
+| `quic.streams` | the streams of one connection: states, reassembly, send buffer, flow control, limits, priorities (RFC 9218), events |
+| `quic.recv_buffer`, `quic.send_buffer`, `quic.flow`, `quic.pool` | the parts of the stream layer; `recv_buffer` also serves CRYPTO data |
 | `StreamId`, `Side`, `Dir`, `Ecn`, `Cid`, `TransportError`, `Instant`, `Address` | the shared types |
 
-Nothing allocates and nothing panics on input: any octets give a value or an error. Parsed values
+The codecs allocate nothing; the streams allocate through the pool and return `OutOfMemory`. Nothing panics on input: any octets give a value or an error. Parsed values
 borrow from the input.
 
 ## Errors, and what closes a connection
@@ -56,6 +58,61 @@ A complete program that also builds the packet: [`example/main.zig`](example/mai
 off in place. `packet.writeLong` leaves the Length field two octets wide and `packet.setLength` patches it, so the
 header's size does not depend on the payload's. `frame.writeStreamHeader` writes everything before
 the data; `frame.maxStreamData(space, id, offset, explicit)` says how much data fits.
+
+## Streams
+
+From [`example/main.zig`](example/main.zig), which builds and runs it:
+
+```zig
+var pool: quic.pool.Pool = .init(std.heap.page_allocator, .{});
+defer pool.deinit();
+var client: quic.streams.Streams = .init(&pool, .client, .{});
+defer client.deinit();
+var server: quic.streams.Streams = .init(&pool, .server, .{});
+defer server.deinit();
+// What each end's transport parameters say.
+var from_client: quic.transport_params.Parameters = .{};
+var from_server: quic.transport_params.Parameters = .{};
+client.transportParameters(&from_client);
+server.transportParameters(&from_server);
+client.setPeerLimits(&from_server);
+server.setPeerLimits(&from_client);
+
+const id = try client.openStream(.bidi);
+_ = try client.write(id, "GET /"); // copied; `writeBorrowed` does not copy
+try client.finish(id);
+
+// Times are nanoseconds on the connection's clock, `rtt` 0 while not measured.
+const now: quic.Instant = 0;
+const rtt: u64 = 0;
+var payload: [1200]u8 = undefined;
+const w = try client.writeFrames(&payload, now, rtt);
+// The connection keeps `w.record` with the packet.
+
+var frames = quic.frame.Iterator.init(payload[0..w.len]);
+while (try frames.next()) |frame| {
+    // A fault closes the connection.
+    if (try server.onFrame(frame, frames.frameType())) |_| return error.Fault;
+}
+// Events have to be drained: a stream is freed, and the peer gets new ones, only then.
+while (server.event()) |event| switch (event) {
+    .stream_opened => |dir| while (try server.acceptStream(dir)) |_| {},
+    .readable => |s| while (true) {
+        const r = try server.peek(s); // no copy
+        if (r.bytes.len == 0 and !r.fin) break;
+        std.debug.print("stream {d}: {s}\n", .{ @backingInt(s), r.bytes });
+        server.consume(s, r.bytes.len); // gives flow control back
+        if (r.fin) break;
+    },
+    else => {},
+};
+
+// Once per record, when the packet is acknowledged; `onLost` when it is declared lost.
+try client.onAcked(w.record);
+while (client.event()) |_| {}
+```
+
+States, rules, faults and memory bounds: [`SPEC.md`](SPEC.md) § Streams.
 
 ## Tests and tools
 
