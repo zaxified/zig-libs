@@ -59,8 +59,10 @@ pub const Sheet = struct {
         if (!(s.width > 0 and s.height > 0 and s.paper_width > 0 and s.paper_height > 0)) return error.BadSize;
         if (s.left < 0 or s.top < 0) return error.BadSize;
         if (s.cols == 0 or s.rows == 0 or s.cols > max_across or s.rows > max_across) return error.BadCount;
-        if (s.cols > 1 and s.pitch_x < s.width - slack) return error.Overlap;
-        if (s.rows > 1 and s.pitch_y < s.height - slack) return error.Overlap;
+        // `> 0` as well: a label narrower than the slack would otherwise let the
+        // pitch be negative and the neighbours run off the left or top edge.
+        if (s.cols > 1 and !(s.pitch_x > 0 and s.pitch_x >= s.width - slack)) return error.Overlap;
+        if (s.rows > 1 and !(s.pitch_y > 0 and s.pitch_y >= s.height - slack)) return error.Overlap;
         if (origin(s.left, s.pitch_x, s.cols - 1) + s.width > s.paper_width + slack) return error.OffPaper;
         if (origin(s.top, s.pitch_y, s.rows - 1) + s.height > s.paper_height + slack) return error.OffPaper;
     }
@@ -360,6 +362,19 @@ test "valid: each fault has its error" {
     try testing.expectError(error.BadCount, s.valid());
     s = good;
     s.pitch_x = 49;
+    try testing.expectError(error.Overlap, s.valid());
+    // Labels thinner than the slack: the pitch still has to go forwards.
+    s = good;
+    s.width = 0.0005;
+    s.pitch_x = -0.0004;
+    try testing.expectError(error.Overlap, s.valid());
+    s.pitch_x = 0;
+    try testing.expectError(error.Overlap, s.valid());
+    s = good;
+    s.height = 0.0005;
+    s.pitch_y = -0.0004;
+    try testing.expectError(error.Overlap, s.valid());
+    s.pitch_y = 0;
     try testing.expectError(error.Overlap, s.valid());
     s = good;
     s.cols = 5;
