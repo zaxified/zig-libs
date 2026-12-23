@@ -99,6 +99,8 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 - Server-chosen keys (user IDs, display names, state keys, room IDs) go into hash maps with std's fixed, unseeded hash: a server that grinds colliding keys can make lookups linear (not shown, not guarded; neither CONVENTIONS.md nor a sibling module has a rule or a seeded map for it; `jwt` keys its own cache with SipHash). Memory for rooms grows with their state; members who left are kept, so that their old messages keep a name, and so are rooms that were left, until `Rooms.forget`.
 - `discover` takes a server's word for where the homeserver is; `api.versions` should be asked before a password is sent.
 
+**Object members (2026-12-23).** An answer is parsed with `Options.max_object_members` (default 10 000) and `jsontext`'s budget of 4e8 on the sum of members²; over either it is `error.MalformedAnswer`.
+
 ## Anchoring
 
 - **External anchor:** tuwunel 2.1.0, a homeserver in Rust, answers the scenario of `src/homeserver_interop.zig` (run 2026-12-12 by `tools/tuwunel.sh`); its recorded answers are in `src/client_test.zig`.

@@ -1370,6 +1370,24 @@ test "an answer that repeats a key is read with the last value" {
     try r.script.done();
 }
 
+test "an answer with an object over max_object_members is refused before the parse" {
+    var wide: std.ArrayList(u8) = .empty;
+    defer wide.deinit(testing.allocator);
+    try wide.appendSlice(testing.allocator, "{\"event_id\":\"$a\"");
+    for (0..10_000) |i| try wide.print(testing.allocator, ",\"k{d}\":0", .{i});
+    try wide.append(testing.allocator, '}');
+    const step: Script.Step = .{ .method = .put, .path = base ++ "rooms/%21r%3Aexample.org/send/m.x/t", .token = "A1", .answer = wide.items };
+    for ([_]usize{ 10_000, 10_001 }) |cap| {
+        var r: Rig = undefined;
+        try r.init(&.{step}, session);
+        defer r.deinit();
+        r.c.options.max_object_members = cap;
+        const got = r.c.sendEvent(r.arena.allocator(), room_id, "m.x", "t", .{ .object = .empty }, &r.refusal);
+        if (cap == 10_000) try testing.expectError(error.MalformedAnswer, got) else try testing.expectEqualStrings("$a", try got);
+        try r.script.done();
+    }
+}
+
 test "who invited the user is known until they join or are gone" {
     var known: rooms.Rooms = try .init(testing.allocator, "@me:e");
     defer known.deinit();

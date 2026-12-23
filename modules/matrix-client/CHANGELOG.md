@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, BEHAVIOURAL:** an answer with an object of more than `Options.max_object_members` (new, default 10 000) members, or a sum of members² over `jsontext`'s budget, is `error.MalformedAnswer`: keys chosen to collide (by the server or through it) cost the square of their number in `std.json`'s maps.
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** the OAuth 2.0 logins against a real server moved from the test suite to
   `tools/interop.zig` (`zig build interop-matrix-client`), because they run a foreign program, the browser of the test.
 - **2026-12-14** — **New:** `rooms.Room.inviter`, who invited the user, also after a restart. An application needs it to
