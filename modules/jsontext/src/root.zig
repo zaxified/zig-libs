@@ -422,9 +422,9 @@ pub fn depthWithin(bytes: []const u8, max_depth: usize) bool {
 pub const default_max_members: usize = 1000;
 
 /// `Limits.max_probe_work` when not set: the sum, over all objects of the
-/// document, of the square of their member counts. A full hash collision costs
-/// about 3.5 ns per unit (ReleaseSafe, x86-64, 2026-12-23), so this is about
-/// 1.4 s of one core. Ordinary documents stay far below it: 64 MiB of 20-member
+/// document, of the square of their member counts. A full hash collision in
+/// `std.json.Value` costs about 2.2 ns per unit (ReleaseSafe, x86-64,
+/// 2026-12-23), so this is about 0.9 s of one core. Ordinary documents stay far below it: 64 MiB of 20-member
 /// objects is about 6e7, one object of 10 000 members is 1e8.
 pub const default_max_probe_work: u64 = 400_000_000;
 
@@ -462,7 +462,7 @@ pub fn checkLimits(bytes: []const u8, limits: Limits) LimitError!void {
 /// parse, and the parser stays responsible for the verdict on everything else.
 /// Damaged text may also be refused here first.
 pub fn findViolation(bytes: []const u8, limits: Limits) ?Violation {
-    var counts: [counted_levels + 1]usize = undefined;
+    var counts: [counted_levels + 1]u32 = undefined;
     counts[0] = 0;
     counts[counted_levels] = 0;
     var depth: usize = 0;
@@ -487,7 +487,7 @@ pub fn findViolation(bytes: []const u8, limits: Limits) ?Violation {
                 if (c.* >= limits.max_members) return .{ .err = error.TooManyMembers, .offset = i };
                 // (n+1)² - n²
                 work +|= 2 * @as(u64, c.*) + 1;
-                c.* += 1;
+                c.* +|= 1;
                 if (work > limits.max_probe_work) return .{ .err = error.TooMuchProbeWork, .offset = i };
             },
             else => {},
