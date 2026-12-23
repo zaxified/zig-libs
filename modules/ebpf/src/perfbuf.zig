@@ -1354,7 +1354,9 @@ test "LIVE: a real PERF_EVENT_ARRAY consumed end-to-end through a tracepoint" {
         BPF.Insn.mov(.r0, 0),
         BPF.Insn.exit(),
     };
-    const prog_fd = load(.{ .prog_type = .tracepoint, .insns = &insns }, "MIT") catch |e| {
+    // The kernel allows `bpf_perf_event_output` only to a program that declares a GPL-compatible
+    // licence (`gpl_only`); with "MIT" the load was refused and this test skipped even as root.
+    const prog_fd = load(.{ .prog_type = .tracepoint, .insns = &insns }, "GPL") catch |e| {
         if (verboseSkip()) std.debug.print("\nLIVE ebpf perfbuf test SKIPPED: BPF_PROG_LOAD refused ({s}).\n", .{@errorName(e)});
         return error.SkipZigTest;
     };

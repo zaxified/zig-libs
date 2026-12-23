@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libbpf 1.7.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (2007/2268, 259 eq) · src 221f10028d49f4a9
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (2007/2268, 259 eq) · src 95f99bbc1068bcd3
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, EBPF_FUZZ) · ct n/a — bpf program loader (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; a use-after-free, a double free, pin paths leaving the pin directory and a per-CPU write past the caller's buffer fixed, and crafted objects bounded; LOW noted)
 
@@ -1162,6 +1162,15 @@ write past the caller's buffer, unescaped object strings in the generated skelet
 quadratic or unbounded work that a crafted ELF or BTF could cause (the limits are in the CHANGELOG). The LOW rest is
 in the backlog. Not proven here: the privileged `LIVE:` tests skip without the capability, so no load, attach or
 pin ran against a kernel.
+
+**Run live 2026-12-23** (`scripts/vm/run.sh ebpf debian`, as root in the Debian 13 VM): 389 passed, 9 skipped, 0 failed.
+Two `LIVE:` tests skipped there even as root and run now. The perf buffer one loaded its program as "MIT", and the kernel gives
+`bpf_perf_event_output` only to a GPL-compatible program; so `PerfBuffer` had never consumed a real record before. The
+tracepoint one attached the same program a second time while the first attachment held (EEXIST), so the legacy path was never
+reached. CI does not run this lane: its hosted runners skip 32 tests of this module.
+
+**Source re-pin 2026-12-23 (no run, `221f10028d49f4a9` → `95f99bbc1068bcd3`):** those two tests are the only change under
+`src/`.
 
 **Mutation delta 2026-12-22** (the lines the no-panic sweep changed): 59 mutants, 52 killed (2 of them by
 timeout), 5 equivalent (a `u32` by `u32` product cannot overflow `usize`, twice; the two `TypedMap` guards answer

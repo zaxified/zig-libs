@@ -2307,30 +2307,25 @@ test "LIVE: tracepoint attach + detach against a real kernel" {
     defer tp.detach();
     try testing.expect(tp.perf_fd >= 0);
     try testing.expectEqual(PerfEventHandle.Kind.tracepoint, tp.kind);
-    std.debug.print("\nLIVE ebpf tracepoint attached via the {s} path.\n", .{@tagName(tp.path)});
+    // Detached before the legacy branch: the kernel refuses one program twice on
+    // one tracepoint (EEXIST), which had this test skipping even as root.
+    tp.detach();
+    try testing.expectEqual(@as(linux.fd_t, -1), tp.perf_fd);
+    tp.detach(); // idempotent
 
     // Force the legacy branch too, so BOTH paths are exercised wherever this
-    // test actually runs.
-    var legacy = attachTracepointOpts(
+    // test actually runs. What the first attach needed is there, so a refusal
+    // here is a failure, not a skip.
+    var legacy = try attachTracepointOpts(
         testing.allocator,
         "syscalls",
         "sys_enter_write",
         prog_fd,
         .{ .link_preference = .legacy_only },
-    ) catch |e| {
-        // ⚠ Was a bare `return` after an UNGATED print: the assertions below
-        // never ran and the test reported PASS, while the print itself broke
-        // the "a passing test stays silent" rule the driver enforces. Fifteen
-        // lines above, the same test already does this correctly.
-        return testkit.skip("LIVE ebpf tracepoint legacy-path attach failed ({s}).", .{@errorName(e)});
-    };
+    );
     defer legacy.detach();
     try testing.expectEqual(AttachPath.legacy, legacy.path);
     try testing.expectEqual(@as(linux.fd_t, -1), legacy.link_fd);
-
-    tp.detach();
-    try testing.expectEqual(@as(linux.fd_t, -1), tp.perf_fd);
-    tp.detach(); // idempotent
 }
 
 test "LIVE: raw tracepoint attach + detach" {
