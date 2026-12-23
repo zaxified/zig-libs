@@ -292,6 +292,8 @@ pub const Session = struct {
     tx_index: usize = 0,
     /// How many of those commands have been written.
     tx_sent: usize = 0,
+    /// The wire size `beginTransaction` computed, announced as `SIZE=`.
+    tx_size: usize = 0,
     /// A failure recorded mid-group; reported once the group's replies have all
     /// been consumed (never leave a pipelined reply unread).
     tx_error: ?SessionError = null,
@@ -921,6 +923,7 @@ pub const Session = struct {
         }
 
         self.env = env;
+        self.tx_size = size;
         self.tx_index = 0;
         self.tx_sent = 0;
         self.tx_error = null;
@@ -979,10 +982,8 @@ pub const Session = struct {
     fn mailParams(self: *const Session, env: Envelope) command.MailParams {
         if (!self.esmtp) return .{};
         return .{
-            // `beginTransaction` already ran `messageSize` on this body with
-            // these options, so it cannot fail here.
             .size = if (self.opts.announce_size and self.caps.size_advertised)
-                data_mod.messageSize(env.body, self.opts.data) catch unreachable
+                self.tx_size
             else
                 null,
             .body = if (env.eight_bit and self.caps.eightbitmime) .eight_bit_mime else null,
@@ -2583,6 +2584,25 @@ test "an odd reply to MAIL FROM or DATA is an UnexpectedReply, and a policy comp
         try testing.expect(std.mem.find(u8, sc.sent.items, "BDAT 3 LAST\r\nx\r\n") != null);
         try expectIdle(&s);
     }
+}
+
+test "a body changed between beginTransaction and MAIL FROM does not reach unreachable" {
+    const gpa = testing.allocator;
+    var s: Session = .init(gpa, .{ .tls = .disabled, .data = .{ .newline = .strict } });
+    defer s.deinit();
+    var sc: Script = .{ .gpa = gpa, .replies = &.{ "220 ready\r\n", ehlo_full } };
+    defer sc.deinit();
+    try sc.run(&s);
+    var body = "x\r\n".*;
+    try s.beginTransaction(.{ .from = "a@example.com", .to = &.{"b@example.net"}, .body = &body });
+    body[1] = 'y'; // a bare LF, which `.strict` refuses: the caller's error
+    sc.sent.clearRetainingCapacity();
+    sc.idx = 0;
+    sc.replies = &.{ "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n" };
+    // The size computed at `beginTransaction` is announced; the body is not
+    // walked a second time.
+    try sc.run(&s);
+    try testing.expect(std.mem.find(u8, sc.sent.items, " SIZE=3") != null);
 }
 
 test "envelope limits: max_recipients is inclusive and a bad sender is refused up front" {
