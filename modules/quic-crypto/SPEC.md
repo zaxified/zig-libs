@@ -298,8 +298,7 @@ killed, 0 open.
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed): `Protection.seal` does not track packet numbers** — a repeated number under one key repeats the nonce; uniqueness is the caller's (RFC 9000 §12.3).
-- **No-panic sweep 2026-12-22 (LOW, not fixed): no check that `packet_number` is at most 2^62 - 1.**
+Nothing is open.
 
 ## Anchoring
 
