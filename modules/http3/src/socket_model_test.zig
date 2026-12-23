@@ -993,6 +993,36 @@ test "a close of its own before the rejection was heard: only the close is heard
     }
 }
 
+test "our streams: a step moves what is due or a part, and a close overtakes what was written before it or not" {
+    const bytes = repeated(2000, 's');
+    var parts: u32 = 0;
+    var whole: u32 = 0;
+    var came: u32 = 0;
+    for (0..60) |seed| {
+        var pair: StreamsTransport.Pair = undefined;
+        try pair.init(testing.allocator, seed, .{});
+        defer pair.deinit();
+        const id = try pair.client.openStream(.uni);
+        try testing.expectEqual(bytes.len, try pair.client.write(id, &bytes));
+        try testing.expect(pair.step());
+        var seen: Seen = .{};
+        _ = try seen.take(&pair.server);
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        _ = try drain(&pair.server, id, &got);
+        if (got.items.len == bytes.len) whole += 1 else parts += 1;
+        _ = try settle(&pair);
+        _ = try drain(&pair.server, id, &got);
+        try testing.expectEqual(bytes.len, got.items.len);
+
+        try pair.client.finish(id);
+        pair.client.close(0x100, "");
+        _ = try settle(&pair);
+        came += @intFromBool(try drain(&pair.server, id, &got));
+    }
+    try testing.expect(parts != 0 and whole != 0 and came != 0 and came != 60);
+}
+
 test "our streams: nothing is taken of a side that closed, and nothing borrowed" {
     var pair: StreamsTransport.Pair = undefined;
     for (0..20) |seed| {
@@ -1051,9 +1081,9 @@ test "the model: a stream stopped after its FIN was taken by the kernel is deliv
     try testing.expectEqual(@as(?transport.StreamCode, null), seen[0].stop);
 }
 
-test "the model: a reset gives the space of the stream back" {
+test "the model: a reset or a stop gives the space of the stream back" {
     var pair: SocketModel.Pair = undefined;
-    try pair.init(testing.allocator, 0, .{ .connection_buffer = 100, .luck = false });
+    try pair.init(testing.allocator, 0, .{ .connection_buffer = 100, .message = 32, .luck = false });
     defer pair.deinit();
     const a = try pair.client.openStream(.bidi);
     const b = try pair.client.openStream(.bidi);
@@ -1061,7 +1091,17 @@ test "the model: a reset gives the space of the stream back" {
     try testing.expectEqual(@as(usize, 100), try pair.client.write(a, &bytes));
     try testing.expectEqual(@as(usize, 0), try pair.client.write(b, "b"));
     pair.client.reset(a, 1);
-    try testing.expectEqual(@as(usize, 1), try pair.client.write(b, "b"));
+    try testing.expectEqual(@as(usize, 100), try pair.client.write(b, &bytes));
+    // Until the server has b, of which one message came with it.
+    var last: ?StreamId = null;
+    while (last != b) {
+        _ = pair.server.event() orelse return error.NothingCame;
+        while (try pair.server.acceptStream(.bidi)) |id| last = id;
+    }
+    try testing.expect(pair.client.in_kernel != 0);
+    pair.server.stopSending(b, 1);
+    const c = try pair.client.openStream(.bidi);
+    try testing.expectEqual(@as(usize, 100), try pair.client.write(c, &bytes));
 }
 
 test "the model: a receive that gives nothing gives nothing until the next step" {

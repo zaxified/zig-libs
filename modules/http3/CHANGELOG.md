@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** less code in the test session, more
+  tests of it.
 - **2026-12-23** — **BEHAVIOURAL, not breaking:** the contract's rules say more of a
   session: take octets aside also while waiting for `writable` and whatever the
   caps say, bound by its own clock how long octets stay unread, bound what is

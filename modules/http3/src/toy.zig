@@ -44,7 +44,7 @@ pub const Request = struct {
     at: u32 = 0,
     /// The asking side wants no more once it has this many octets of the answer, less than all.
     drop_at: ?u32 = null,
-    /// How the answering application reads the request: at once, a little in each turn, only when
+    /// How the answering application reads the request: at once, a little in every other turn, only when
     /// every request that does not wait has been read (it waits for something that comes through the
     /// connection), or never. An echo is `prompt` or `stuck`.
     reader: enum { prompt, slow, waits, stuck } = .prompt,
@@ -109,6 +109,8 @@ pub const Report = struct {
     read_after_close: u32 = 0,
     /// How often octets were taken aside instead of leaving them in the transport.
     held: u32 = 0,
+    /// Most pieces lent to the transport at a time by one side.
+    lent: usize = 0,
     turns: u32 = 0,
 };
 
@@ -144,7 +146,7 @@ fn nth(plan: *const Plan, from: Side, n: u64) ?u32 {
 }
 
 /// Pieces lent to the transport at a time: it takes them all, whether the peer reads or not.
-const most_lent = 8;
+pub const most_lent = 8;
 
 const Error = error{ OutOfMemory, WrongOctet, MessageCutShort, EventForNoStream, UnexpectedEvent, ShortBorrow, UsableAfterClose };
 
@@ -166,8 +168,8 @@ pub fn Session(comptime T: type) type {
             got: u64 = 0,
             in_over: bool = false,
             readable: bool = false,
-            /// The last turn in which nothing was left unread, or something was taken.
-            since: u32 = 0,
+            /// Turns in a row in which something was left unread and nothing taken.
+            idle: u32 = 0,
             hold: std.ArrayList(u8) = .empty,
             hold_fin: bool = false,
         };
@@ -219,7 +221,6 @@ pub fn Session(comptime T: type) type {
 
         fn done(s: *const Self) bool {
             if (!s.greeted) return false;
-            for (s.table.values()) |st| if (st.request != null) return false;
             for (s.plan.requests, s.report.outcomes[0..s.plan.requests.len]) |r, o| {
                 if (r.from == s.side and o == .pending) return false;
             }
@@ -229,7 +230,8 @@ pub fn Session(comptime T: type) type {
         fn decide(s: *Self, st: *const Stream, outcome: Outcome) void {
             if (!st.asked) return;
             const o = &s.report.outcomes[st.request.?];
-            if (o.* == .pending) o.* = outcome;
+            std.debug.assert(o.* == .pending); // once, when the reading ends
+            o.* = outcome;
         }
 
         fn handle(s: *Self, t: *T, e: transport.Event) Error!void {
@@ -296,7 +298,7 @@ pub fn Session(comptime T: type) type {
                             if (st.hold.items.len == 0) _ = try s.take(t, id, st, std.math.maxInt(usize));
                             if (st.got != before) s.report.read_after_close += 1;
                         }
-                        s.decide(st, .aborted);
+                        if (!st.in_over) s.decide(st, .aborted);
                     }
                     if (t.write(StreamId.init(s.side, .uni, 0), "x")) |_| return error.UsableAfterClose else |_| {}
                     if (t.openStream(.bidi)) |_| return error.UsableAfterClose else |_| {}
@@ -380,11 +382,12 @@ pub fn Session(comptime T: type) type {
             if (st.in_over) return false;
             const progress = try s.readAs(t, id, st);
             if (progress or !st.readable) {
-                st.since = s.turn;
+                st.idle = 0;
                 return progress;
             }
             const patience = s.plan.patience orelse return false;
-            if (s.turn - st.since >= patience) s.giveUp(t, id, st);
+            st.idle += 1;
+            if (st.idle >= patience) s.giveUp(t, id, st);
             return true;
         }
 
@@ -402,7 +405,7 @@ pub fn Session(comptime T: type) type {
                 .prompt => return st.readable and try s.take(t, id, st, all),
                 // Its octets stay in the transport, whatever that holds up: it needs nothing from
                 // there to go on.
-                .slow => return st.readable and try s.take(t, id, st, s.plan.slice),
+                .slow => return st.readable and s.turn % 2 == 0 and try s.take(t, id, st, s.plan.slice),
                 .waits => {
                     if (s.read < s.toRead()) {
                         // What we wait for has to pass, so these octets may not stay there.
@@ -490,7 +493,6 @@ pub fn Session(comptime T: type) type {
                     s.giveUp(t, id, st);
                     return true;
                 }
-                if (n == 0 and got.bytes.len != 0) return progress;
                 try st.hold.appendSlice(s.gpa, got.bytes[0..n]);
                 if (must) s.report.held += 1;
                 progress = true;
@@ -625,6 +627,7 @@ pub fn Session(comptime T: type) type {
                 const n = try t.writeBorrowed(id, copy, .{ .ctx = s, .func = giveBack });
                 if (n != copy.len) return error.ShortBorrow;
                 s.lent += 1;
+                s.report.lent = @max(s.report.lent, s.lent);
                 return n;
             };
             return t.write(id, bytes);
@@ -636,6 +639,11 @@ pub fn Session(comptime T: type) type {
             s.gpa.free(bytes);
         }
     };
+}
+
+/// Fails if the transport noticed a breach of the contract.
+pub fn blameless(t: anytype) error{Misuse}!void {
+    if (t.misused() != null) return error.Misuse;
 }
 
 /// Runs the plan to its end. An error is a defect of the session or of the transport, or lack of
@@ -693,10 +701,8 @@ pub fn run(comptime T: type, gpa: std.mem.Allocator, seed: u64, plan: Plan) !Rep
         if (over and !(client.closed and server.closed)) return error.CloseNotSeen;
         report.standstill = !over and !(client.done() and server.done());
         inline for (.{ &pair.client, &pair.server }) |t| {
-            if (t.misused()) |what| {
-                std.debug.print("misuse: {s}\n", .{what});
-                return error.Misuse;
-            }
+            errdefer std.debug.print("misuse: {?s}\n", .{t.misused()});
+            try blameless(t);
             // The two control streams are all that is left.
             if (!over and !report.standstill and t.live() != 2) return error.StreamsLeft;
         }
@@ -704,4 +710,22 @@ pub fn run(comptime T: type, gpa: std.mem.Allocator, seed: u64, plan: Plan) !Rep
     if (client.lent != 0 or server.lent != 0) return error.NotGivenBack;
     report.trace = hash.final();
     return report;
+}
+
+test "an octet that is not the message's, or one too many, is seen" {
+    const SocketModel = @import("socket_model.zig").SocketModel;
+    const S = Session(SocketModel);
+    const plan: Plan = .{ .requests = &.{} };
+    var report: Report = .{};
+    var s: S = .{ .gpa = std.testing.allocator, .side = .server, .plan = &plan, .report = &report };
+    const m: Message = .{ .kind = .request, .index = 3, .size = 3 };
+    var octets: [8]u8 = undefined;
+    const all = m.fill(0, &octets);
+    var st: S.Stream = .{ .request = 3, .in = m };
+    try s.check(&st, all[0..5]);
+    try s.check(&st, all[5..]);
+    try std.testing.expectError(error.WrongOctet, s.check(&st, "x"));
+    st.got = 0;
+    all[6] ^= 1;
+    try std.testing.expectError(error.WrongOctet, s.check(&st, all));
 }

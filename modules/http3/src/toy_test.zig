@@ -215,6 +215,7 @@ test "a stream that waits and brings more than the session keeps is given up, th
     const plan: toy.Plan = .{
         .requests = &.{ .{ .size = 30_000, .reply = 10, .reader = .waits }, .{ .size = 30_000, .reply = 10 }, .{ .size = 30_000, .reply = 10 } },
         .hold = 4096,
+        .patience = null,
     };
     inline for (both) |T| {
         for (0..20) |seed| {
@@ -223,6 +224,51 @@ test "a stream that waits and brings more than the session keeps is given up, th
             try testing.expectEqual(toy.Outcome{ .reset = toy.code.excessive_load }, report.outcomes[0]);
         }
     }
+}
+
+test "an echo is given up when its output waits and its room is full, not before" {
+    var plan: toy.Plan = .{
+        .requests = &.{
+            .{ .size = 40_000, .reply = 0, .action = .echo },
+            .{ .size = 40_000, .reply = 0, .action = .echo },
+            .{ .from = .server, .size = 40_000, .reply = 0, .action = .echo },
+            .{ .from = .server, .size = 40_000, .reply = 0, .action = .echo },
+        },
+        .hold = 1000,
+        .patience = null,
+    };
+    var given_up: u32 = 0;
+    for (0..30) |seed| {
+        inline for (both) |T| {
+            const report = try toy.run(T, testing.allocator, seed, plan);
+            try checkReport(plan, &report);
+            for (report.outcomes[0..4]) |o| given_up += @intFromBool(o != .complete);
+        }
+    }
+    try testing.expect(given_up != 0);
+    // Always room to write: more comes in a turn than it keeps, and it goes on.
+    plan.requests = plan.requests[0..1];
+    plan.connection_buffer = 100_000;
+    plan.luck = false;
+    const report = try toy.run(SocketModel, testing.allocator, 1, plan);
+    try testing.expectEqual(toy.Outcome.complete, report.outcomes[0]);
+}
+
+test "what is lent is bounded by the session, no transport does it" {
+    const large: toy.Request = .{ .size = 10, .reply = 20_000 };
+    const plan: toy.Plan = .{ .requests = &.{ large, large, large, large }, .connection_buffer = 16_384 };
+    const report = try toy.run(StreamsTransport, testing.allocator, 1, plan);
+    try checkReport(plan, &report);
+    try testing.expectEqual(toy.most_lent, report.lent);
+}
+
+test "a breach the model notices fails the run" {
+    var pair: SocketModel.Pair = undefined;
+    try pair.init(testing.allocator, 1, .{});
+    defer pair.deinit();
+    try toy.blameless(&pair.client);
+    pair.client.consume(.init(.client, .bidi, 0), 0);
+    try testing.expectError(error.Misuse, toy.blameless(&pair.client));
 }
 
 test "a reader that is only slow gets every octet of a body larger than all buffers" {
@@ -282,14 +328,14 @@ test "a close at any moment: an answer is whole or not there, and both sides hea
 }
 
 test "early data: accepted requests are marked, rejected ones are sent again" {
-    var plan: toy.Plan = .{ .requests = &.{ .{ .size = 2000, .reply = 2000 }, .{ .size = 10, .reply = 4000 } } };
+    var plan: toy.Plan = .{ .requests = &.{ .{ .size = 2000, .reply = 2000 }, .{ .size = 10, .reply = 4000 }, .{ .size = 900, .reply = 0, .action = .cancel, .at = 0 } } };
     inline for (both) |T| {
         for ([_]@FieldType(toy.Plan, "early_data"){ .none, .accepted, .rejected }) |early| {
             plan.early_data = early;
             plan.handshake = 50;
             const report = try toy.run(T, testing.allocator, 3, plan);
             try checkReport(plan, &report);
-            try testing.expectEqual(@as(u32, if (early == .accepted) 2 else 0), report.early);
+            try testing.expectEqual(@as(u32, if (early == .accepted) 3 else 0), report.early);
         }
     }
 }
