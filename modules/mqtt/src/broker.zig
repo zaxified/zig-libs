@@ -83,6 +83,7 @@
 //! mosquitto/Paho referenced for behavior only, no source consulted or copied.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const testkit = @import("testkit");
 const packet = @import("packet.zig");
 const topic = @import("topic.zig");
@@ -929,7 +930,7 @@ const DelayedWill = struct {
 };
 
 const Node = struct {
-    children: std.StringHashMapUnmanaged(*Node) = .empty,
+    children: keyedhash.StringHashMap(*Node) = .empty,
     plus: ?*Node = null,
     /// Filters that terminate exactly here (no trailing '#').
     subs: std.ArrayListUnmanaged(SubRef) = .empty,
@@ -944,6 +945,9 @@ const Node = struct {
 
 const Index = struct {
     root: Node = .{},
+    /// Key of every node's `children`: clients choose the level names. The
+    /// owner sets it before the first `add`.
+    ctx: keyedhash.StringContext = .{ .key = .{ .bytes = @splat(0) } },
     /// Live non-root trie nodes (`Config.max_subscription_nodes`).
     nodes: usize = 0,
 
@@ -957,7 +961,7 @@ const Index = struct {
         while (it.next()) |level| {
             if (std.mem.eql(u8, level, "#")) break;
             if (node) |n| {
-                node = if (std.mem.eql(u8, level, "+")) n.plus else n.children.get(level);
+                node = if (std.mem.eql(u8, level, "+")) n.plus else n.children.getContext(level, idx.ctx);
                 if (node == null) missing += 1;
             } else missing += 1;
         }
@@ -998,7 +1002,7 @@ const Index = struct {
                     idx.nodes += 1;
                 }
                 node = node.plus.?;
-            } else if (node.children.get(level)) |child| {
+            } else if (node.children.getContext(level, idx.ctx)) |child| {
                 node = child;
             } else {
                 const key = try alloc.dupe(u8, level);
@@ -1006,7 +1010,7 @@ const Index = struct {
                 const child = try alloc.create(Node);
                 errdefer alloc.destroy(child);
                 child.* = .{};
-                try node.children.put(alloc, key, child);
+                try node.children.putContext(alloc, key, child, idx.ctx);
                 idx.nodes += 1;
                 node = child;
             }
@@ -1024,7 +1028,7 @@ const Index = struct {
             if (std.mem.eql(u8, level, "+")) {
                 node = node.plus orelse return;
             } else {
-                node = node.children.get(level) orelse return;
+                node = node.children.getContext(level, idx.ctx) orelse return;
             }
         }
         setRefIn(&node.subs, ref);
@@ -1039,7 +1043,7 @@ const Index = struct {
             if (std.mem.eql(u8, level, "+")) {
                 node = node.plus orelse return null;
             } else {
-                node = node.children.get(level) orelse return null;
+                node = node.children.getContext(level, idx.ctx) orelse return null;
             }
         } else &node.subs;
         for (list.items) |r| if (r.owner.eql(owner)) return r;
@@ -1074,11 +1078,11 @@ const Index = struct {
             levels[n] = level;
             n += 1;
         }
-        _ = removeRec(alloc, &idx.nodes, &idx.root, levels[0..n], owner);
+        _ = removeRec(alloc, idx.ctx, &idx.nodes, &idx.root, levels[0..n], owner);
     }
 
     /// Returns whether `node` became empty (and was pruned by the caller).
-    fn removeRec(alloc: std.mem.Allocator, nodes: *usize, node: *Node, levels: [][]const u8, owner: Owner) bool {
+    fn removeRec(alloc: std.mem.Allocator, ctx: keyedhash.StringContext, nodes: *usize, node: *Node, levels: [][]const u8, owner: Owner) bool {
         if (levels.len == 0) {
             removeRefFrom(&node.subs, owner);
             return node.isEmpty();
@@ -1090,7 +1094,7 @@ const Index = struct {
         }
         if (std.mem.eql(u8, head, "+")) {
             if (node.plus) |p| {
-                if (removeRec(alloc, nodes, p, levels[1..], owner)) {
+                if (removeRec(alloc, ctx, nodes, p, levels[1..], owner)) {
                     nodes.* -= 1; // pruned only when empty: exactly this node
                     freeNode(alloc, p, false);
                     node.plus = null;
@@ -1098,12 +1102,12 @@ const Index = struct {
             }
             return node.isEmpty();
         }
-        if (node.children.getEntry(head)) |e| {
+        if (node.children.getEntryContext(head, ctx)) |e| {
             const child = e.value_ptr.*;
             const key = e.key_ptr.*;
-            if (removeRec(alloc, nodes, child, levels[1..], owner)) {
+            if (removeRec(alloc, ctx, nodes, child, levels[1..], owner)) {
                 nodes.* -= 1; // pruned only when empty: exactly this node
-                _ = node.children.remove(head);
+                _ = node.children.removeContext(head, ctx);
                 alloc.free(key);
                 freeNode(alloc, child, false);
             }
@@ -1120,12 +1124,13 @@ const Index = struct {
     fn collect(idx: *Index, alloc: std.mem.Allocator, topic_name: []const u8, out: *std.ArrayListUnmanaged(SubRef), max: usize) Error!bool {
         const dollar = topic_name.len > 0 and topic_name[0] == '$';
         var capped = false;
-        try collectRec(alloc, &idx.root, topic_name, true, dollar, out, max, &capped);
+        try collectRec(alloc, idx.ctx, &idx.root, topic_name, true, dollar, out, max, &capped);
         return capped;
     }
 
     fn collectRec(
         alloc: std.mem.Allocator,
+        ctx: keyedhash.StringContext,
         node: *Node,
         rest: ?[]const u8,
         is_root: bool,
@@ -1153,10 +1158,10 @@ const Index = struct {
         const head = cur[0 .. slash orelse cur.len];
         const tail: ?[]const u8 = if (slash) |s| cur[s + 1 ..] else null;
 
-        if (node.children.get(head)) |child|
-            try collectRec(alloc, child, tail, false, dollar, out, max, capped);
+        if (node.children.getContext(head, ctx)) |child|
+            try collectRec(alloc, ctx, child, tail, false, dollar, out, max, capped);
         if (!(is_root and dollar)) {
-            if (node.plus) |p| try collectRec(alloc, p, tail, false, dollar, out, max, capped);
+            if (node.plus) |p| try collectRec(alloc, ctx, p, tail, false, dollar, out, max, capped);
         }
     }
 
@@ -1178,7 +1183,7 @@ const Index = struct {
 /// and no leading wildcard against a `$` topic. Caller holds `mutex`.
 const GroupIndex = struct {
     const GNode = struct {
-        children: std.StringHashMapUnmanaged(*GNode) = .empty,
+        children: keyedhash.StringHashMap(*GNode) = .empty,
         plus: ?*GNode = null,
         groups: std.ArrayListUnmanaged(*Shared) = .empty,
         hash_groups: std.ArrayListUnmanaged(*Shared) = .empty,
@@ -1189,6 +1194,9 @@ const GroupIndex = struct {
     };
 
     root: GNode = .{},
+    /// Key of every node's `children`: clients choose the level names. The
+    /// owner sets it before the first `add`.
+    ctx: keyedhash.StringContext = .{ .key = .{ .bytes = @splat(0) } },
 
     fn deinit(idx: *GroupIndex, alloc: std.mem.Allocator) void {
         freeNode(alloc, &idx.root, true);
@@ -1219,7 +1227,7 @@ const GroupIndex = struct {
                     node.plus = child;
                 }
                 node = node.plus.?;
-            } else if (node.children.get(level)) |child| {
+            } else if (node.children.getContext(level, idx.ctx)) |child| {
                 node = child;
             } else {
                 const key = try alloc.dupe(u8, level);
@@ -1227,7 +1235,7 @@ const GroupIndex = struct {
                 const child = try alloc.create(GNode);
                 errdefer alloc.destroy(child);
                 child.* = .{};
-                try node.children.put(alloc, key, child);
+                try node.children.putContext(alloc, key, child, idx.ctx);
                 node = child;
             }
         }
@@ -1243,7 +1251,7 @@ const GroupIndex = struct {
             levels[n] = level;
             n += 1;
         }
-        _ = removeRec(alloc, &idx.root, levels[0..n], g);
+        _ = removeRec(alloc, idx.ctx, &idx.root, levels[0..n], g);
     }
 
     fn removeFrom(list: *std.ArrayListUnmanaged(*Shared), g: *Shared) void {
@@ -1251,7 +1259,7 @@ const GroupIndex = struct {
     }
 
     /// Whether `node` became empty (the caller prunes it).
-    fn removeRec(alloc: std.mem.Allocator, node: *GNode, levels: [][]const u8, g: *Shared) bool {
+    fn removeRec(alloc: std.mem.Allocator, ctx: keyedhash.StringContext, node: *GNode, levels: [][]const u8, g: *Shared) bool {
         if (levels.len == 0) {
             removeFrom(&node.groups, g);
             return node.isEmpty();
@@ -1263,18 +1271,18 @@ const GroupIndex = struct {
         }
         if (std.mem.eql(u8, head, "+")) {
             if (node.plus) |p| {
-                if (removeRec(alloc, p, levels[1..], g)) {
+                if (removeRec(alloc, ctx, p, levels[1..], g)) {
                     freeNode(alloc, p, false);
                     node.plus = null;
                 }
             }
             return node.isEmpty();
         }
-        if (node.children.getEntry(head)) |e| {
+        if (node.children.getEntryContext(head, ctx)) |e| {
             const child = e.value_ptr.*;
             const key = e.key_ptr.*;
-            if (removeRec(alloc, child, levels[1..], g)) {
-                _ = node.children.remove(head);
+            if (removeRec(alloc, ctx, child, levels[1..], g)) {
+                _ = node.children.removeContext(head, ctx);
                 alloc.free(key);
                 freeNode(alloc, child, false);
             }
@@ -1286,7 +1294,7 @@ const GroupIndex = struct {
     fn collect(idx: *GroupIndex, alloc: std.mem.Allocator, topic_name: []const u8, out: *std.ArrayListUnmanaged(*Shared), max: usize) Error!bool {
         const dollar = topic_name.len > 0 and topic_name[0] == '$';
         var capped = false;
-        try collectRec(alloc, &idx.root, topic_name, true, dollar, out, max, &capped);
+        try collectRec(alloc, idx.ctx, &idx.root, topic_name, true, dollar, out, max, &capped);
         return capped;
     }
 
@@ -1300,7 +1308,7 @@ const GroupIndex = struct {
         }
     }
 
-    fn collectRec(alloc: std.mem.Allocator, node: *GNode, rest: ?[]const u8, is_root: bool, dollar: bool, out: *std.ArrayListUnmanaged(*Shared), max: usize, capped: *bool) Error!void {
+    fn collectRec(alloc: std.mem.Allocator, ctx: keyedhash.StringContext, node: *GNode, rest: ?[]const u8, is_root: bool, dollar: bool, out: *std.ArrayListUnmanaged(*Shared), max: usize, capped: *bool) Error!void {
         if (out.items.len >= max) {
             capped.* = true;
             return;
@@ -1313,9 +1321,9 @@ const GroupIndex = struct {
         const slash = std.mem.findScalar(u8, cur, '/');
         const head = cur[0 .. slash orelse cur.len];
         const tail: ?[]const u8 = if (slash) |sl| cur[sl + 1 ..] else null;
-        if (node.children.get(head)) |child| try collectRec(alloc, child, tail, false, dollar, out, max, capped);
+        if (node.children.getContext(head, ctx)) |child| try collectRec(alloc, ctx, child, tail, false, dollar, out, max, capped);
         if (!(is_root and dollar)) {
-            if (node.plus) |p| try collectRec(alloc, p, tail, false, dollar, out, max, capped);
+            if (node.plus) |p| try collectRec(alloc, ctx, p, tail, false, dollar, out, max, capped);
         }
     }
 };
@@ -1915,7 +1923,7 @@ pub const Broker = struct {
     /// for 3.1.1 clients too). Guarded by `mutex`.
     shared: std.ArrayList(*Shared) = .empty,
     /// The groups by `Shared.full`, and by `{filter}` in a trie (R-MQ-7).
-    shared_by_full: std.StringHashMapUnmanaged(*Shared) = .empty,
+    shared_by_full: keyedhash.StringHashMap(*Shared) = .empty,
     shared_index: GroupIndex = .{},
     /// 5.0 Wills waiting out their Will Delay Interval. Guarded by `mutex`.
     delayed_wills: std.ArrayList(DelayedWill) = .empty,
@@ -1948,7 +1956,16 @@ pub const Broker = struct {
     heap_peak: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) Broker {
-        return .{ .allocator = allocator, .config = config };
+        var b: Broker = .{ .allocator = allocator, .config = config };
+        // No `Io` here; `TcpServer.init` replaces this with a random key.
+        b.setHashKey(.fromAddress(@intFromPtr(allocator.ptr)));
+        return b;
+    }
+
+    /// The key of the tables whose keys clients choose. Only while they are empty.
+    fn setHashKey(b: *Broker, key: keyedhash.Key) void {
+        b.index.ctx = .{ .key = key };
+        b.shared_index.ctx = .{ .key = key };
     }
 
     /// Free every connection, subscription and retained message.
@@ -2560,7 +2577,7 @@ pub const Broker = struct {
     // Caller holds `mutex`.
 
     fn findShared(b: *Broker, full: []const u8) ?usize {
-        const g = b.shared_by_full.get(full) orelse return null;
+        const g = b.shared_by_full.getContext(full, b.shared_index.ctx) orelse return null;
         return g.pos;
     }
 
@@ -2574,8 +2591,8 @@ pub const Broker = struct {
             g.* = .{ .full = full, .filter = full[full.len - inner.len ..], .pos = b.shared.items.len };
             try b.shared.append(b.allocator, g);
             errdefer _ = b.shared.pop();
-            try b.shared_by_full.put(b.allocator, g.full, g);
-            errdefer _ = b.shared_by_full.remove(g.full);
+            try b.shared_by_full.putContext(b.allocator, g.full, g, b.shared_index.ctx);
+            errdefer _ = b.shared_by_full.removeContext(g.full, b.shared_index.ctx);
             try b.shared_index.add(b.allocator, g.filter, g);
             break :blk g;
         };
@@ -2612,7 +2629,7 @@ pub const Broker = struct {
 
     fn dropShared(b: *Broker, g: *Shared) void {
         b.shared_index.remove(b.allocator, g.filter, g);
-        _ = b.shared_by_full.remove(g.full);
+        _ = b.shared_by_full.removeContext(g.full, b.shared_index.ctx);
         _ = b.shared.swapRemove(g.pos);
         if (g.pos < b.shared.items.len) b.shared.items[g.pos].pos = g.pos;
         g.members.deinit(b.allocator);
@@ -4953,14 +4970,16 @@ pub const Broker = struct {
                 if (head[slot] == no_owner) head[slot] = k else next[tail[slot]] = k;
                 tail[slot] = k;
             }
-            var seen: std.AutoHashMapUnmanaged(struct { slot: usize, id: u32 }, void) = .empty;
+            // Subscription Identifiers are the client's choice: keyed.
+            var seen: keyedhash.AutoHashMap([2]u64, void) = .empty;
+            const seen_ctx: keyedhash.AutoContext([2]u64) = .{ .key = b.index.ctx.key };
             defer seen.deinit(b.allocator);
             for (spans, head, 0..) |*span, h, slot| {
                 span[0] = ids.items.len;
                 var k = h;
                 while (k != no_owner) : (k = next[k]) {
                     const id = matches.items[k].sub_id;
-                    if ((try seen.getOrPut(b.allocator, .{ .slot = slot, .id = id })).found_existing) continue;
+                    if ((try seen.getOrPutContext(b.allocator, .{ slot, id }, seen_ctx)).found_existing) continue;
                     try ids.append(b.allocator, id);
                 }
                 span[1] = ids.items.len;
@@ -5529,6 +5548,9 @@ pub const TcpServer = struct {
     pub const default_port = 1883;
 
     pub fn init(io: std.Io, broker: *Broker) TcpServer {
+        // A broker that holds no subscription yet gets a key nobody can
+        // derive from its addresses.
+        if (broker.index.nodes == 0 and broker.shared_by_full.count() == 0) broker.setHashKey(.random(io));
         return .{ .io = io, .broker = broker };
     }
 
@@ -12129,4 +12151,49 @@ test "Outbox, directly: the cap is exact, the flags refuse writes, the writer dr
         SocketTransport.closeFn(&st);
         try testing.expect(o.drain_close);
     }
+}
+
+test "hash flooding: topic levels and group names chosen to collide stay cheap" {
+    const gpa = testing.allocator;
+    const n = 2000;
+    // Levels that share the low 12 bits of the unseeded Wyhash the tries used.
+    const names = try gpa.alloc([8]u8, n);
+    defer gpa.free(names);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &name) & 0xfff != 0) continue;
+        names[have] = name;
+        have += 1;
+    }
+
+    var b = Broker.init(gpa, .{});
+    defer b.deinit();
+    var idx: Index = .{ .ctx = b.index.ctx };
+    defer idx.deinit(gpa);
+    var groups: GroupIndex = .{ .ctx = b.shared_index.ctx };
+    defer groups.deinit(gpa);
+    var conn: Connection = undefined;
+    var group: Shared = undefined;
+    keyedhash.test_compares = 0;
+    for (names) |*name| {
+        try idx.add(gpa, name, .{ .owner = .{ .conn = &conn }, .qos = .at_most_once });
+        try groups.add(gpa, name, &group);
+    }
+    for (names) |*name| {
+        var out: std.ArrayListUnmanaged(SubRef) = .empty;
+        defer out.deinit(gpa);
+        _ = try idx.collect(gpa, name, &out, 8);
+        try testing.expectEqual(@as(usize, 1), out.items.len);
+        idx.removeFilter(gpa, name, .{ .conn = &conn });
+        groups.remove(gpa, name, &group);
+    }
+    try testing.expectEqual(@as(usize, 0), idx.nodes);
+    try testing.expect(keyedhash.test_compares >= 2 * n and keyedhash.test_compares < 8 * n);
 }

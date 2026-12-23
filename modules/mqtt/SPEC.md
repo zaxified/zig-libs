@@ -458,6 +458,15 @@ with or without an `authenticateFn`; without one, the username is only what clie
   default does; with it, anonymous `clean_session=0` CONNECTs under unique ids fill `max_sessions` (1024). A deployment that accepts
   anonymous clients sets `session_expiry_ms` and calls `expireSessions(now)`, or `max_sessions` to what it can hold.
 
+**Names a client chooses.** The level names in both subscription tries, the
+Shared Subscription group names and the Subscription Identifiers gathered per
+publish go into tables hashed with SipHash-1-3 (`keyedhash`). `Broker.init` draws
+the key from addresses (`Key.fromAddress`, its limits there); `TcpServer.init`
+replaces it with one from its `Io` while the broker holds no subscription. Under
+std's fixed Wyhash a client could subscribe to colliding levels and make each
+SUBSCRIBE and PUBLISH walk them one by one under the broker lock. Iteration order
+of a node's children is not observable.
+
 ## Anchoring
 
 **Anchor grade:** class A · oracle EXTERNAL
