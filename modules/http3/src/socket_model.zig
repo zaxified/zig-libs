@@ -26,7 +26,7 @@ const Bytes = std.ArrayList(u8);
 
 pub const Options = struct {
     /// What the adapter keeps for one stream; the largest message a receive gives; what the kernel
-    /// takes from one side before the other has received it.
+    /// takes from one side before the other has received it. None of them may be 0.
     stream_buffer: u32 = 2048,
     message: u32 = 512,
     connection_buffer: u32 = 16 << 10,
@@ -164,7 +164,7 @@ pub const SocketModel = struct {
         const own = s.id.initiator() == m.side;
         if (!own and !s.accepted) return;
         const mine = @backingInt(m.side);
-        if (s.dead[mine] or !s.half(m.side).sendOver() or !s.half(m.side.peer()).readOver()) return;
+        if (!s.half(m.side).sendOver() or !s.half(m.side.peer()).readOver()) return;
         s.dead[mine] = true;
         const theirs = m.other();
         if (!own) {
@@ -236,7 +236,6 @@ pub const SocketModel = struct {
             .reset => |s| blk: {
                 const h = s.half(m.side.peer());
                 h.read_over = true;
-                h.buffer.clearRetainingCapacity();
                 break :blk .{ s, .{ .stream_reset = .{ .id = s.id, .code = h.reset.? } } };
             },
             .stop => |s| blk: {
@@ -415,7 +414,6 @@ pub const SocketModel = struct {
     pub fn finish(m: *SocketModel, id: StreamId) transport.FinishError!void {
         defer m.spoil();
         const h = try m.target(id);
-        if (h.finished) return;
         h.finished = true;
         h.fin = true;
         h.short = false;
@@ -432,7 +430,6 @@ pub const SocketModel = struct {
         // Too late for a receiver that has everything.
         if (!h.fin_given) {
             h.reset = @intCast(transport.fitCode(caps, code));
-            h.fin = false;
             m.dropData(h);
         }
         m.settle(s);
@@ -457,7 +454,7 @@ pub const SocketModel = struct {
         h.read_over = true;
         h.buffer.clearRetainingCapacity();
         m.other().dropData(h);
-        if (!h.sendOver() and !h.fin) h.stop = @intCast(transport.fitCode(caps, code));
+        if (!h.fin) h.stop = @intCast(transport.fitCode(caps, code));
         m.settle(s);
     }
 
@@ -537,10 +534,8 @@ const PairOf = struct {
             .prng = .init(seed),
             .early = options.early_data,
         };
-        // A message has to fit into a buffer, and a write into the kernel.
-        p.options.stream_buffer = @max(options.stream_buffer, 1);
-        p.options.message = std.math.clamp(options.message, 1, p.options.stream_buffer);
-        p.options.connection_buffer = @max(options.connection_buffer, 1);
+        // A message has to fit into a buffer.
+        p.options.message = @min(options.message, options.stream_buffer);
     }
 
     pub fn deinit(p: *PairOf) void {

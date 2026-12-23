@@ -37,20 +37,30 @@ fn mark(comptime l: Label) void {
     driver.hit(@tagName(l));
 }
 
+/// 0 to `most`, from one whole word: a ranged draw of `Smith` gives its minimum for nearly every input.
+fn upTo(src: anytype, most: u32) u32 {
+    return @intCast(src.value(u64) % (@as(u64, most) + 1));
+}
+
+fn oneOf(comptime E: type, src: anytype) E {
+    const all = std.enums.values(E);
+    return all[upTo(src, all.len - 1)];
+}
+
 pub fn fuzzToy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var requests: [8]toy.Request = undefined;
-    const n = src.valueRangeAtMost(u8, 0, requests.len);
+    const n = upTo(src, requests.len);
     // One that waits needs every other to end, so all have to be open together.
     var waiting: ?usize = null;
     for (requests[0..n], 0..) |*r, i| {
-        const most: u32 = if (src.value(bool)) 9000 else 40;
+        const most: u32 = if (upTo(src, 1) == 1) 9000 else 40;
         r.* = .{
-            .size = src.valueRangeAtMost(u32, 0, most),
-            .reply = src.valueRangeAtMost(u32, 0, most),
-            .action = src.value(@FieldType(toy.Request, "action")),
+            .size = upTo(src, most),
+            .reply = upTo(src, most),
+            .action = oneOf(@FieldType(toy.Request, "action"), src),
         };
-        r.at = src.valueRangeAtMost(u32, 0, r.size + 4);
-        switch (src.valueRangeAtMost(u8, 0, 5)) {
+        r.at = upTo(src, r.size + 4);
+        switch (upTo(src, 5)) {
             0 => r.reader = .slow,
             1 => if (waiting == null and r.action == .answer) {
                 r.reader = .waits;
@@ -65,20 +75,20 @@ pub fn fuzzToy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void 
     };
     var plan: toy.Plan = .{
         .requests = requests[0..n],
-        .early_data = src.value(@FieldType(toy.Plan, "early_data")),
-        .handshake = src.valueRangeAtMost(u8, 1, 20),
-        .hold = src.valueRangeAtMost(u32, 0, 10_000),
-        .slice = src.valueRangeAtMost(u32, 50, 1000),
-        .stream_buffer = src.valueRangeAtMost(u32, 256, 4096),
-        .max_streams_bidi = if (waiting != null) requests.len else src.valueRangeAtMost(u8, 1, requests.len),
-        .luck = src.valueRangeAtMost(u8, 0, 7) != 0,
+        .early_data = oneOf(@FieldType(toy.Plan, "early_data"), src),
+        .handshake = 1 + upTo(src, 19),
+        .hold = upTo(src, 10_000),
+        .slice = 50 + upTo(src, 950),
+        .stream_buffer = 256 + upTo(src, 3840),
+        .max_streams_bidi = if (waiting != null) requests.len else @intCast(1 + upTo(src, requests.len - 1)),
+        .luck = upTo(src, 7) != 0,
     };
     // Our engine raises the connection's limit when less than half of it is left unread, so what a
     // waiting stream leaves there has to stay below half.
-    plan.connection_buffer = plan.stream_buffer * src.valueRangeAtMost(u32, 3, 5);
-    if (src.valueRangeAtMost(u8, 0, 3) == 0) plan.close = .{
-        .side = if (src.value(bool)) .client else .server,
-        .after = src.valueRangeAtMost(u32, 0, 60),
+    plan.connection_buffer = plan.stream_buffer * (3 + upTo(src, 2));
+    if (upTo(src, 3) == 0) plan.close = .{
+        .side = if (upTo(src, 1) == 1) .client else .server,
+        .after = upTo(src, 60),
     };
     const seed = src.value(u64);
 
