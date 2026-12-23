@@ -257,9 +257,9 @@ chachapoly	ReleaseSafe	xaead	1	>=1	268f4911e96c8907	b8e31007e13e23b8
 # `crypto.timing_safe.eql` two lines above it. Branching on the answer is the
 # API; the comparison that produced it is the constant-time one. It is here and
 # not in the other two because only `unprotect` verifies a tag.
-oscore	ReleaseFast	derive	1	0	323f842a3761b2a8	2f7c17dad79da56d
-oscore	ReleaseFast	protect	1	0	323f842a3761b2a8	6eac6a90e3479ab8
-oscore	ReleaseFast	unprotect	1	1	323f842a3761b2a8	ed85db89e3d7e9fd
+oscore	ReleaseFast	derive	1	0	2e26bd366b4eea62	2f7c17dad79da56d
+oscore	ReleaseFast	protect	1	0	2e26bd366b4eea62	6eac6a90e3479ab8
+oscore	ReleaseFast	unprotect	1	1	2e26bd366b4eea62	ed85db89e3d7e9fd
 # ssh dh / ffpow (2026-10-02). `dh`: the MODP DH secret x through
 # dhPowModPrime (montint powMont) in group14 and group16 — 0 contexts in
 # montint; the 4 in-file are stripLeadingZeros on e (public) and on K, twice:
@@ -1061,8 +1061,8 @@ doubleratchet	ReleaseFast	ratchet	1	2	cf7d013655d83a9e	92ab00fad0ce5c41
 # gives), chunked differently now that the result is built in processBody.
 # Zig 0.17.0 (2026-10-18): construct 11/7, process 50/45, as on 0.16; the only shape change is
 # compiler_rt's memset frame (`memsetSmallPowerOf2 <- memset`, was `memset`). Digest re-pinned.
-sphinx	ReleaseFast	construct	1	5	eec70dcd300db041	cb364f94f78ea089
-sphinx	ReleaseFast	process	1	<=47	eec70dcd300db041	e7c50d755f64b027
+sphinx	ReleaseFast	construct	1	5	997287fb117f0783	cb364f94f78ea089
+sphinx	ReleaseFast	process	1	<=47	997287fb117f0783	e7c50d755f64b027
 # sphinx construct 7 -> 5 (2026-11-23): the two std `cmovznzU64` contexts (scalar.mul and toBytes, a
 # branch LLVM emitted for a bitmask select) are gone once the route-blinding targets share the
 # binary: std's scalar.mul is then out of line and compiles branch-free. Same 5 other contexts,
@@ -1807,14 +1807,14 @@ aeadframe	ReleaseFast	aes	1	5	42d3020e96994955	9e2cdfce46f95d92
 # AEAD tag-verify outcome (via noise -> chachapoly) + 1 = the verdict on
 # the constant-time compare of the decrypted initiator static against the
 # provisioned one (root.zig `writeMessage1Body`).
-tenantkex	ReleaseFast	ik	1	9	7a4de1113a002fd8	85fb9350a2be9ee1
+tenantkex	ReleaseFast	ik	1	9	b2b4a676c223354a	85fb9350a2be9ee1
 # xx (2026-11-17): the XX mode (`XxInitiator`/`XxResponder`), same taint. 9,
 # the same classes as ik, read from --stacks: 6 x std X25519 identity-point
 # check (2 ephemeral keygens, 4 DH contexts) + 2 x the AEAD tag-verify outcome
 # (XxInitiator.readMessage2: encrypted `s` and payload, via noise ->
 # chachapoly) + 1 = the verdict on the constant-time compare of the decrypted
 # initiator static against the provisioned one (root.zig, readMessage3).
-tenantkex	ReleaseFast	xx	1	9	7a4de1113a002fd8	e3759d838e3b1880
+tenantkex	ReleaseFast	xx	1	9	b2b4a676c223354a	e3759d838e3b1880
 # ctap2 (2026-10-10) — pin: an 8-byte PIN + the ECDH shared secret tainted
 # through validateNewPin, padPin, pinHash, SharedSecret.encrypt/authenticate
 # (protocols One and Two); token: the shared secret through decryptToken +
