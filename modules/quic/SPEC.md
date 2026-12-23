@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); wire codecs and the stream layer, no connection
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (260/266, 6 eq) · src 5db40cee7518b286
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (532/557, 25 eq) · src 7aaad42760fa28ba
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`) · ct n/a — holds no key or secret; stateless reset tokens are copied, never compared here · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read)
 
@@ -230,6 +230,13 @@ first pass got tests.
 **Mutation 2026-12-23, delta after review (40 mutants of the changed code):** 40 killed, 0 open; five survivors
 of the first pass (which error names an unusable packet cut short, and a Retry with a clear fixed bit) got tests.
 
+**Mutation 2026-12-23, delta: the stream layer (291 mutants of `range_set`, `pool`, `recv_buffer`, `send_buffer`,
+`flow`, `streams`):** 272 killed (one of them a hang), 19 equivalent, 0 open. The first pass left 70 of 283
+alive: rules without a test (late or repeated reports, once-per-limit frames, events after the fact, what the pool
+keeps), now tested, and one defect (a limit raised by the peer's transport parameters did not report being blocked
+again). Equivalent: guards and flag clearings that a later check repeats (most of them in the handling of a stream
+whose final size is known), costs only (chunk search, waking waiters), and clamps that cannot be reached.
+
 ## Performance
 
 `zig build bench-quic` measures the codecs alone (header and frames read or written, no AEAD). ReleaseFast,
@@ -247,6 +254,17 @@ build happens to place it: 83 ns in an earlier build of the same scan, with thre
 the decoded cache against one fifth in this one.
 
 No foreign codec was measured, so the card says "not measured".
+
+The stream layer, same machine and date (the benchmark's cores confined to it), per packet of 1 150 octets of
+stream data, without an AEAD:
+
+| workload | ns, 1 stream | ns, 100 streams in turn |
+|---|--:|--:|
+| receive: the frame in, read, window updates written and acknowledged | 130 | 238 |
+| send: 1 150 octets written, one packet filled, one acknowledged | 171 | 198 |
+
+No other stack was measured: their stream layers are internal types, not
+callable without a whole connection.
 
 ## What is deliberately not done
 
