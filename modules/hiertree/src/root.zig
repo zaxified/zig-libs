@@ -45,6 +45,8 @@ pub const Link = enum(u32) {
     /// The place of the parent among the rows.
     _,
 
+    /// `at` must be a row number (at most `max_rows`); a larger `usize` is cut
+    /// to `u32` unchecked (a panic in a safe build).
     pub fn to(at: usize) Link {
         return @fromBackingInt(@as(u32, @intCast(at)));
     }
@@ -57,8 +59,9 @@ pub const Link = enum(u32) {
     }
 };
 
-/// The most rows `build` and `link` take.
-pub const max_rows = std.math.maxInt(u32) - 2;
+/// The most rows `build` and `link` take: 2^30, so that a depth, a sum of two
+/// depths and the key map's capacity all stay inside `u32`.
+pub const max_rows = 1 << 30;
 
 pub const Error = Allocator.Error || error{
     /// More than `max_rows` rows.
@@ -79,6 +82,18 @@ pub const Kind = enum(u8) {
     looped,
 };
 
+const SeededKeys = struct {
+    seed: u64,
+
+    pub fn hash(c: SeededKeys, k: []const u8) u64 {
+        return std.hash.Wyhash.hash(c.seed, k);
+    }
+
+    pub fn eql(_: SeededKeys, a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+};
+
 /// Links of rows whose parents are known by key. A parent equal to no key is
 /// `.missing`, a null one `.none`; of equal keys the first row counts. Free it
 /// with `gpa`.
@@ -87,14 +102,18 @@ pub fn link(gpa: Allocator, keys: []const []const u8, parents: []const ?[]const 
     if (keys.len > max_rows) return error.TooManyRows;
     const out = try gpa.alloc(Link, keys.len);
     errdefer gpa.free(out);
-    var at: std.StringHashMapUnmanaged(u32) = .empty;
+    // The keys may be chosen by whoever enters the rows. Seeded with an address
+    // (randomised by ASLR), so keys that collide cannot be prepared beforehand
+    // and turn this into quadratic work.
+    var at: std.HashMapUnmanaged([]const u8, u32, SeededKeys, std.hash_map.default_max_load_percentage) = .empty;
     defer at.deinit(gpa);
-    try at.ensureTotalCapacity(gpa, @intCast(keys.len));
+    const context: SeededKeys = .{ .seed = @intFromPtr(out.ptr) };
+    try at.ensureTotalCapacityContext(gpa, @intCast(keys.len), context);
     for (keys, 0..) |k, i| {
-        const e = at.getOrPutAssumeCapacity(k);
+        const e = at.getOrPutAssumeCapacityContext(k, context);
         if (!e.found_existing) e.value_ptr.* = @intCast(i);
     }
-    for (parents, out) |p, *l| l.* = if (p) |k| (if (at.get(k)) |i| .to(i) else .missing) else .none;
+    for (parents, out) |p, *l| l.* = if (p) |k| (if (at.getContext(k, context)) |i| .to(i) else .missing) else .none;
     return out;
 }
 
@@ -192,7 +211,8 @@ pub fn build(gpa: Allocator, links: []const Link) Error!Forest {
 }
 
 /// Rows are numbers of the rows given to `build`; places are numbers in
-/// `order`.
+/// `order`. The methods do not check a row number: one not under the number of
+/// rows is a panic in a safe build and undefined behaviour in ReleaseFast.
 pub const Forest = struct {
     /// Null: a root (`kinds` says of what sort).
     parents: []?u32,
