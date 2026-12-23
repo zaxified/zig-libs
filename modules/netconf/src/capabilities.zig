@@ -58,7 +58,8 @@ pub const default_client_capabilities = [_][]const u8{
     cap_notification,
 };
 
-/// Cap on the number of XML elements `parseHello` (and, via this constant,
+/// Cap on the number of XML elements (comments, processing instructions and
+/// CDATA sections count as well) `parseHello` (and, via this constant,
 /// `reply.parseReply`/`reply.parseNotification`) will parse before refusing
 /// with `xml.ParseError.TooManyElements`.
 ///
@@ -72,8 +73,8 @@ pub const default_client_capabilities = [_][]const u8{
 /// three `xml.parse` call sites in this module set `max_elements`, so they all
 /// inherited the 1<<20 default.
 ///
-/// 65536 keeps the worst case (one attribute per element, the audit's costliest
-/// shape) at roughly 56 MiB live — the same order of magnitude as
+/// 65536 keeps the worst case (`xml` keeps up to 1.2 KB per counted node,
+/// measured 2026-12-23) below 80 MB live — the same order of magnitude as
 /// `framing.Limits.max_message`'s 16 MiB default, not two orders above it —
 /// while still comfortably holding a large device configuration's worth of
 /// elements. There is no per-session way to raise it: the module has no

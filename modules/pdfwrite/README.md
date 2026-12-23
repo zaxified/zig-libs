@@ -30,7 +30,7 @@ try doc.finish(); // fonts, page tree, table of objects; flushes the writer
 ```
 
 Also: `fillRect`, `fillRects` (one shape, for bar codes), `strokeRect`, dashes with caps, joins and a miter limit (`Stroke`), `pushClip`/`popClip`,
-`addImage` (grey, RGB, RGB with alpha), `addPng` (any colour type and depth, decoded to 8 bits, alpha and `tRNS` as a soft mask; not interlaced or animated) and `addJpeg` (passed through), `link`, `linkToPage`, `destination` / `linkToName` (named destinations), `bookmark` (a tree), `setPageLabel` (roman front matter, "A-1"),
+`addImage` (grey, RGB, RGB with alpha), `addPng` (any colour type and depth, decoded to 8 bits, alpha and `tRNS` as a soft mask; interlaced files too, of an animated one the default image) and `addJpeg` (passed through), `link`, `linkToPage`, `destination` / `linkToName` (named destinations), `bookmark` (a tree), `setPageLabel` (roman front matter, "A-1"),
 `pushGraphicsState` / `popGraphicsState` (opacity and blend modes),
 `textRotated` (any angle), curves (`path` with `m l c v y h`, `ellipse`, `arc`, `roundedRect`, `pushClipPath`)
 and gradients (`addAxialShading` / `addRadialShading` / `addSweepShading`, painted by `shade` / `fillShading`), page sizes and `landscape`, `compress = false` to read the contents.

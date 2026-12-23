@@ -144,8 +144,8 @@ pub const Options = struct {
     /// `decryptDataToDocument` only: most elements the recovered plaintext may
     /// parse into. The plaintext is attacker-chosen (whoever can encrypt to the
     /// relying party's public key chooses it) and up to `max_ciphertext_len`
-    /// bytes; `xml`'s own default (1,048,576 elements) is ~350 MiB of tree at
-    /// the cap. 65,536 is far past any assertion (`saml` itself allows 8,192).
+    /// bytes; `xml`'s own default (1,048,576 elements) is up to 1.24 GB of
+    /// tree at the cap. 65,536 is far past any assertion (`saml` itself allows 8,192).
     max_elements: usize = 65536,
 };
 

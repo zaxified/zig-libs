@@ -212,7 +212,9 @@ pub const max_redirect_inflated = 64 << 10;
 /// is the cheap shape — see `max_redirect_inflated` for the measurement. A real
 /// SAML `Response` with a handful of attributes is on the order of a hundred
 /// elements; 8192 leaves an order of magnitude of headroom and caps the parse
-/// at roughly a megabyte instead of at whatever the source allows.
+/// at 9.5 MB (up to 1.2 KB of tree per counted node, measured 2026-12-23)
+/// instead of at whatever the source allows. Comments, processing instructions
+/// and CDATA sections count too.
 pub const max_untrusted_elements = 8192;
 
 /// `xml.Options` for a SAML protocol document from an untrusted peer: this

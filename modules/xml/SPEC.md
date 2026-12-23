@@ -6,7 +6,7 @@
 
 **Scope:** core — libxml2 2.15 / libexpat 2.8 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-23 (651/689, 37 eq) · src 061d89f1875b458a
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (652/689, 37 eq) · src 061d89f1875b458a
 
 **Hardening:** fuzz 2026-12-23 (XML_FUZZ, 200,000 runs per harness clean, `xml-reader` added: random chunk sizes against `parse`) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted)
 
@@ -162,6 +162,7 @@ these are canonicalization policy, not infoset data.
 | **Adversarial nesting / stack exhaustion** | Element depth capped at `Options.max_depth` (default 256); the parser uses an explicit heap stack (no native recursion on nesting). | `security depth: *` (reject + positive control) |
 | **Pathological attribute counts** | Two separate bounds, because a count cap alone is **not** a CPU bound. (a) `Options.max_attributes` (default 4096) ⇒ `TooManyAttributes`. (b) Per-element duplicate detection — duplicate attributes, duplicate namespace declarations, and prefix resolution — is O(k), not O(k²): above `dup_scan_threshold` entries each runs through a hash set instead of rescanning the list. (c) `Element.resolveNs` — the same resolution reached as a *public* call rather than through the parser — is bounded by the same index plus a scope chain that skips non-declaring ancestors, so a consumer resolving one prefix per attribute does not reintroduce the quadratic. | `security bounds: too many attributes`, `security bounds: per-element duplicate detection is linear in k`, `complexity: Element.resolveNs is O(1) in depth and in declaration count` |
 | **Breadth / tree size** | `Options.max_depth` bounds nesting and nothing about breadth: a flat document of tiny elements is the cheap shape, and a caller who bounds the SOURCE has not bounded the TREE. `Options.max_elements` (default 1,048,576) caps the number of elements, comments, processing instructions and CDATA sections together (text runs are then at most twice that plus one) ⇒ `TooManyElements`. The default is generous, not tight: a caller facing untrusted input should set it far lower. | `TEETH: max_elements bounds BREADTH, which max_depth does not`, `max_elements counts comments, processing instructions and CDATA sections too` |
+| **Colliding names (hash flooding)** — not guarded | Both parsers find prefixes, IDs and repeated names through std's fixed, unseeded hash. A document written to make its names collide turns each of those lookups into a walk over the names of one element or scope; `max_attributes`, `max_attribute_value` and the reader's `max_open_bytes` bound how long that walk gets, nothing makes it unlikely. A caller with untrusted input and a tight time budget lowers `max_attributes`. | (not shown by a test) |
 | **Oversized names** | `Options.max_name_len` (default 1 MiB) ⇒ `NameTooLong`. | (bound enforced in `parseNameRaw`) |
 | **Signature-wrapping via duplicate IDs** | Duplicate ID values ⇒ `DuplicateId`. | `security: duplicate ID rejected` |
 | **Invalid input** | Whole input must be valid UTF-8; numeric char refs bounded to valid XML scalar values; malformed markup ⇒ typed errors, **never a panic**. | `security: invalid UTF-8`, `char ref out of range`, the not-wf suite |
@@ -340,13 +341,14 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 - **Delta audit 2026-12-23 (the pull reader and the grammar it shares with `parse`):** all of `reader.zig`, the functions of
-  `root.zig` the work made or touched and the writer's name checks, 302 mutants: 287 killed (5 of them hangs), 14
-  equivalent, 1 open. A first run (305) left 56; it led to tests with verdicts by hand for code both parsers share
+  `root.zig` the work made or touched and the writer's name checks, 302 mutants: 288 killed (6 of them hangs), 14
+  equivalent. A first run (305) left 56; it led to tests with verdicts by hand for code both parsers share
   (comparing them cannot see a defect they have in common), to the removal of six statements nothing depended on, and
   to one fix (the window grew for character data). Of the equivalent ones 12 only do linear work twice, with the
   same events and errors; one swaps in a branch that gives the same answer because no entity is declared, one widens a bound that
-  the `Char` check repeats. Open: dropping the `@memset` of the namespace buckets. No test had walked a chain
-  to its end; one does now (`namespaces: hundreds of bindings`, on memory full of 0xFF), but its kill was not run.
+  the `Char` check repeats. Dropping the `@memset` of the namespace buckets
+  is killed by `namespaces: hundreds of bindings` in ReleaseFast only: with safety on, the allocator's 0xAA fill
+  happens to read as `null` in a `?usize`.
 
 ## Anchoring
 
