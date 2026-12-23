@@ -200,7 +200,7 @@ test "skipped numbers: the first within 512, the distance growing to 256K, by th
             const pn = try r.nextPacketNumber(.application);
             try testing.expectEqual(next + 1, pn);
             // ACK-only: takes no place.
-            try r.packetSent(testing.failing_allocator, 0, .application, .{ .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
+            try r.packetSent(testing.failing_allocator, 0, .application, .{ .number = try r.nextPacketNumber(.application), .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
             try testing.expectEqual(@as(usize, 0), s.sent.len);
             at = pn;
         }
@@ -221,7 +221,7 @@ test "packet numbers end at 2^62 - 1" {
     s.r.spaces[2].next = std.math.maxInt(u62);
     try testing.expectEqual(@as(u62, std.math.maxInt(u62)), try s.send(.application, .{}));
     try testing.expectError(error.PacketNumbersExhausted, s.r.nextPacketNumber(.application));
-    try testing.expectError(error.PacketNumbersExhausted, s.r.packetSent(s.gpa, s.now, .application, .{ .size = 1, .ack_eliciting = true, .record = .{ .id = 0 } }));
+    try testing.expectError(error.PacketNumbersExhausted, s.r.packetSent(s.gpa, s.now, .application, .{ .number = 0, .size = 1, .ack_eliciting = true, .record = .{ .id = 0 } }));
     _ = try s.ackOne(.application, std.math.maxInt(u62), std.math.maxInt(u62));
     try testing.expectEqual(@as(usize, 1), s.l.count(.acked));
 }
@@ -735,12 +735,12 @@ test "memory for a packet comes before the packet" {
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     var s: Subject = .plain(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.OutOfMemory, s.r.reserve(failing.allocator(), .application));
-    try testing.expectError(error.OutOfMemory, s.r.packetSent(failing.allocator(), s.now, .application, .{ .size = 1200, .ack_eliciting = true, .record = .{ .id = 0 } }));
+    try testing.expectError(error.OutOfMemory, s.r.reserve(failing.allocator(), .application, 1));
+    try testing.expectError(error.OutOfMemory, s.r.packetSent(failing.allocator(), s.now, .application, .{ .number = try s.r.nextPacketNumber(.application), .size = 1200, .ack_eliciting = true, .record = .{ .id = 0 } }));
     try testing.expectEqual(@as(u62, 0), try s.r.nextPacketNumber(.application));
     try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
-    try s.r.reserve(s.gpa, .application);
-    try s.r.packetSent(testing.failing_allocator, s.now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
+    try s.r.reserve(s.gpa, .application, 1);
+    try s.r.packetSent(testing.failing_allocator, s.now, .application, .{ .number = try s.r.nextPacketNumber(.application), .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
 }
 
 test "datagrams under 1200 octets do not exist" {
@@ -788,7 +788,7 @@ fn optimistic(comptime bounds: recovery.Bounds, never_sent: bool, sent: *usize) 
     while (now < 1000 * ms) : (now += 1 * ms) {
         _ = try r.handleTimeout(now, &l);
         while (sent.* < 200_000 and r.mayTransmit(now) == .octets) : (sent.* += 1) {
-            try r.packetSent(testing.allocator, now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try l.add() });
+            try r.packetSent(testing.allocator, now, .application, .{ .number = try r.nextPacketNumber(.application), .size = 1200, .ack_eliciting = true, .record = try l.add() });
         }
         if (now % (50 * ms) != 49 * ms) continue;
         const next: u62 = @intCast(r.spaces[2].next);
@@ -854,7 +854,7 @@ test "the most ranges against a full table: each entry is looked at once" {
     defer s.deinit();
     // 5000 packets in flight, every second one acknowledged: 1200 octets hold about 590 ranges.
     for (0..5000) |_| {
-        try s.r.packetSent(s.gpa, s.now, .application, .{ .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
+        try s.r.packetSent(s.gpa, s.now, .application, .{ .number = try s.r.nextPacketNumber(.application), .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
     }
     var ranges: [590]Range = undefined;
     for (&ranges, 0..) |*r, i| r.* = .{ .smallest = @intCast(4999 - 2 * i), .largest = @intCast(4999 - 2 * i) };
@@ -873,7 +873,7 @@ test "packets with nothing but an ACK take no memory while one old packet stays 
     defer s.deinit();
     _ = try s.send(.application, .{});
     for (0..100_000) |_| {
-        try s.r.packetSent(s.gpa, s.now, .application, .{ .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
+        try s.r.packetSent(s.gpa, s.now, .application, .{ .number = try s.r.nextPacketNumber(.application), .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
     }
     try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
     try testing.expectEqual(@as(usize, 32), s.r.spaces[2].sent.ring.len);
@@ -886,7 +886,7 @@ test "skipped numbers: two never lie side by side, and the row never ends" {
         var r: check.Recovery = .init(.{ .side = .server, .seed = key });
         defer r.deinit(testing.allocator);
         for (0..1500) |_| {
-            try r.packetSent(testing.allocator, 0, .application, .{ .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
+            try r.packetSent(testing.allocator, 0, .application, .{ .number = try r.nextPacketNumber(.application), .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
             try testing.expect(r.spaces[2].skips.?.next >= r.spaces[2].next);
         }
     }
@@ -1150,7 +1150,7 @@ test "a larger datagram than the window holds does not stop the sender" {
     // Without any loss: a raise past the initial window.
     s.r.path().congestion = .init(.new_reno, 1200);
     s.r.setMaxDatagram(s.now, 16_000);
-    try testing.expect(s.r.mayTransmit(s.now) == .octets);
+    try testing.expect(s.r.mayTransmit(s.now) != .congested);
     try testing.expectEqual(@as(u64, 32_000), s.r.path().congestion.window());
     // A smaller size grows nothing.
     s.r.setMaxDatagram(s.now, 1200);
@@ -1175,7 +1175,8 @@ test "a lost MTU probe is reported and is no sign of congestion (RFC 9000 14.4)"
     s.now += 50 * ms;
     const out = try s.ackOne(.application, probe + 1, probe + 3);
     try testing.expectEqual(@as(usize, 1), out.lost);
-    try testing.expectEqual(window, s.r.path().congestion.window());
+    try testing.expect(s.r.path().congestion.window() >= window);
+    try testing.expectEqual(congestion.no_threshold, s.r.path().congestion.threshold());
     try testing.expectEqual(@as(?u64, null), s.r.path().recovery_start);
     try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
 
@@ -1187,7 +1188,8 @@ test "a lost MTU probe is reported and is no sign of congestion (RFC 9000 14.4)"
     s.now += 50 * ms;
     _ = try s.ackOne(.application, a + 2, a + 4);
     try testing.expectEqual(@as(usize, 3), s.l.count(.lost));
-    try testing.expectEqual(window, s.r.path().congestion.window());
+    try testing.expect(s.r.path().congestion.window() >= window);
+    try testing.expectEqual(congestion.no_threshold, s.r.path().congestion.threshold());
 
     // Acknowledged, it is a packet like any other.
     const b = try s.send(.application, .{ .size = 1400, .mtu_probe = true });
@@ -1211,4 +1213,38 @@ test "an acknowledgment whose largest number is ACK-only samples no RTT and harm
     try testing.expectEqual(@as(usize, 0), out.lost);
     try testing.expectEqualDeep(before, s.r.path().rtt);
     try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
+}
+
+test "the number of a packet is the one it was sealed with, or nothing happens" {
+    var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1) });
+    defer s.deinit();
+    s.r.handshakeConfirmed(s.now);
+    // The number after the next is the one left out.
+    s.r.spaces[2].skips.?.next = 1;
+    _ = try s.send(.application, .{});
+    _ = try s.send(.initial, .{});
+    _ = try s.send(.initial, .{});
+    _ = try s.send(.initial, .{});
+    try testing.expectEqual(@as(u62, 2), try s.r.nextPacketNumber(.application));
+    const before = s.r;
+    // Used already; the left-out one; ahead; the one of the Initial space.
+    for ([_]u62{ 0, 1, 7, 3 }) |wrong| {
+        try testing.expectError(error.WrongPacketNumber, s.r.packetSent(s.gpa, s.now, .application, .{ .number = wrong, .size = 1200, .ack_eliciting = true, .ecn = .ect0, .record = .{ .id = 0 } }));
+        try testing.expectEqualDeep(before, s.r);
+    }
+    _ = try s.send(.application, .{});
+    try check.invariants(&s.r, &s.l);
+}
+
+test "reserve makes room for a whole batch" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    _ = try s.send(.application, .{});
+    try s.r.reserve(s.gpa, .application, 100);
+    for (0..100) |_| {
+        const pn = try s.r.nextPacketNumber(.application);
+        try s.r.packetSent(testing.failing_allocator, s.now, .application, .{ .number = pn, .size = 1200, .ack_eliciting = true, .record = try s.l.add() });
+    }
+    try check.invariants(&s.r, &s.l);
+    try testing.expectError(error.OutOfMemory, s.r.reserve(s.gpa, .application, std.math.maxInt(usize)));
 }

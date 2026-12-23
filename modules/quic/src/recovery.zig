@@ -4,8 +4,12 @@
 //! acknowledgments it owes the peer (RFC 9000 §13). Times and packet facts go in, decisions come
 //! out: no packet, key, socket or clock is touched here.
 //!
-//! The sender asks `mayTransmit` while it has something to send, takes `nextPacketNumber`, builds
-//! the packet, and reports it with `packetSent`. Each received packet goes to `packetReceived`, each
+//! The sender asks `mayTransmit` while it has something to send and then, for every packet: `reserve`,
+//! `nextPacketNumber`, seal it under that number, `packetSent`, and only then put it on the way out
+//! (the socket, a batch). A packet number used twice is a nonce used twice with the same key, which
+//! gives up the AEAD: `reserve` leaves `packetSent` no way to fail for lack of memory, and
+//! `packetSent` takes the number the packet was sealed with and refuses any other than the next one.
+//! A packet it refuses must not leave. Each received packet goes to `packetReceived`, each
 //! ACK frame to `ackReceived`. `nextTimeout` is the one time to wait for, `handleTimeout` the one
 //! call to make then.
 //!
@@ -248,12 +252,16 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             return r.path().ecn.mark();
         }
 
-        /// After this `packetSent` does not fail for lack of memory.
-        pub fn reserve(r: *Self, gpa: Allocator, space: Space) error{OutOfMemory}!void {
-            return r.at(space).sent.reserve(gpa);
+        /// Room for `count` packets: that many `packetSent` of this space then do not fail for lack
+        /// of memory. It holds until the next call that settles packets (`ackReceived`,
+        /// `handleTimeout`, the events of the connection), which may give memory back.
+        pub fn reserve(r: *Self, gpa: Allocator, space: Space, count: usize) error{OutOfMemory}!void {
+            return r.at(space).sent.reserve(gpa, count);
         }
 
         pub const Sent = struct {
+            /// The number the packet was sealed with: what `nextPacketNumber` said.
+            number: u62,
             /// UDP payload octets of this packet, AEAD tag included.
             size: u16,
             ack_eliciting: bool,
@@ -272,13 +280,15 @@ pub fn RecoveryWith(comptime Record: type, comptime bounds: Bounds) type {
             path: ?u1 = null,
         };
 
-        /// Report every packet, those with nothing but an ACK too: the packet had the number
-        /// `nextPacketNumber` gave. On an error nothing has changed and the packet must not leave.
-        pub fn packetSent(r: *Self, gpa: Allocator, now: Instant, space: Space, p: Sent) error{ OutOfMemory, PacketNumbersExhausted }!void {
+        /// Report every packet, those with nothing but an ACK too, before it leaves. On an error
+        /// nothing has changed and the packet must not leave. `WrongPacketNumber`: `p.number` is not
+        /// the next one of this space, a mistake of the caller: close the connection.
+        pub fn packetSent(r: *Self, gpa: Allocator, now: Instant, space: Space, p: Sent) error{ OutOfMemory, PacketNumbersExhausted, WrongPacketNumber }!void {
             const s = r.at(space);
             const pn = try r.nextPacketNumber(space);
+            if (p.number != pn) return error.WrongPacketNumber;
             const tracked = p.ack_eliciting or p.in_flight;
-            if (tracked) try s.sent.reserve(gpa);
+            if (tracked) try s.sent.reserve(gpa, 1);
             if (pn != s.next) s.skips.?.commit();
             s.next = @as(u64, pn) + 1;
 

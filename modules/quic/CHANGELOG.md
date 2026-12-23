@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING** (before the first release): `quic.recovery`: `Sent.number` is required
+  and checked (`error.WrongPacketNumber`), and `reserve` takes a count. A packet number could be used
+  twice without notice, which is AEAD nonce reuse.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** documented and pinned by a test: an ACK whose largest
   number is a packet with nothing but an ACK gives `quic.recovery` no RTT sample.
 

@@ -70,10 +70,11 @@ pub fn SentPackets(comptime Record: type) type {
             return &s.ring[(s.head +% i) & (s.ring.len - 1)];
         }
 
-        /// Makes room for one more.
-        pub fn reserve(s: *Self, gpa: Allocator) error{OutOfMemory}!void {
-            if (s.len < s.ring.len) return;
-            try s.resize(gpa, @max(min_capacity, s.ring.len *| 2));
+        /// Makes room for `count` more.
+        pub fn reserve(s: *Self, gpa: Allocator, count: usize) error{OutOfMemory}!void {
+            const want = s.len +| count;
+            if (want <= s.ring.len) return;
+            try s.resize(gpa, std.math.ceilPowerOfTwo(usize, @max(min_capacity, want)) catch return error.OutOfMemory);
         }
 
         /// Appends an entry whose number is higher than all others. `reserve` came first.

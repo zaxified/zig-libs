@@ -219,7 +219,7 @@ const World = struct {
         while (e.ids.items.len <= pn) try e.ids.append(w.gpa, std.math.maxInt(u64));
         const record: check.Record = if (eliciting) try e.l.add() else .{ .id = std.math.maxInt(u64) };
         e.ids.items[@intCast(pn)] = record.id;
-        try e.r.packetSent(w.gpa, now, .application, .{ .size = size, .ack_eliciting = eliciting, .ecn = ecn, .acked = acked, .record = record });
+        try e.r.packetSent(w.gpa, now, .application, .{ .number = pn, .size = size, .ack_eliciting = eliciting, .ecn = ecn, .acked = acked, .record = record });
         const local = if (side == 0) net.client_local[0] else net.server_addr;
         const remote = if (side == 0) net.server_addr else w.n.public[0];
         try w.n.send(sim, side, local, remote, ecn, buf[0..len]);

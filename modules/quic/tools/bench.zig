@@ -163,7 +163,7 @@ fn Sender(comptime lossy: bool) type {
             now += gap_ns;
             _ = r.mayTransmit(now);
             const pn = r.nextPacketNumber(.application) catch unreachable;
-            r.packetSent(gpa, now, .application, .{ .size = 1200, .ack_eliciting = true, .ecn = r.ecnToSend(), .record = 1 }) catch unreachable;
+            r.packetSent(gpa, now, .application, .{ .number = pn, .size = 1200, .ack_eliciting = true, .ecn = r.ecnToSend(), .record = 1 }) catch unreachable;
             return pn;
         }
 

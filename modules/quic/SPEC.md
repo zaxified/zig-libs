@@ -184,6 +184,11 @@ flight, 1 KiB at least.
 
 The cube root in CUBIC's K is exact to one unit of 1/1024 s, rounded down.
 
+**Packet numbers and nonces.** A number is the AEAD nonce of its packet, so it must never seal two. The order is
+`reserve(count)`, `nextPacketNumber`, seal, `packetSent` with that number, then queue: after `reserve` there is no
+allocation left to fail, and `packetSent` refuses any number but the next one (`WrongPacketNumber`: an old one, one
+ahead, the number that is left out, one of another space) and changes nothing.
+
 **Rules chosen where the RFCs leave one, or where the pseudo-code of RFC 9002 is not followed.**
 
 - The window grows only for packets that were under way while it was in full use (§7.8). The caller says so by asking

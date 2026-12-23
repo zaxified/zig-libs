@@ -36,7 +36,7 @@ fn tableTrace(gpa: std.mem.Allocator, seed: u64, steps: usize) !void {
         // Long phases of growth and of decline, so that the ring wraps, grows and shrinks.
         const growing = (step / 300) % 2 == 0;
         if (rand.uintLessThan(u8, 10) < @as(u8, if (growing) 8 else 2)) {
-            try t.reserve(gpa);
+            try t.reserve(gpa, 1);
             t.push(entry(next));
             try model.append(testing.allocator, entry(next));
             next += 1 + if (rand.uintLessThan(u8, 8) == 0) rand.uintLessThan(u62, 1 << 20) else 0;
@@ -81,7 +81,7 @@ test "sent-packet table: every allocation failing in turn" {
             var t: Table = .empty;
             defer t.deinit(gpa);
             for (0..200) |i| {
-                try t.reserve(gpa);
+                try t.reserve(gpa, 1);
                 t.push(entry(@intCast(i)));
             }
             for (0..190) |i| t.at(i).flags.settled = true;
@@ -101,7 +101,7 @@ test "sent-packet table: it shrinks at an eighth and not before" {
     var t: Table = .empty;
     defer t.deinit(gpa);
     for (0..256) |i| {
-        try t.reserve(gpa);
+        try t.reserve(gpa, 1);
         t.push(entry(@intCast(i)));
     }
     try testing.expectEqual(@as(usize, 256), t.ring.len);

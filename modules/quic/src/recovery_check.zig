@@ -155,6 +155,7 @@ pub const Subject = struct {
         const pn = try s.r.nextPacketNumber(space);
         const tracked = k.eliciting or k.in_flight;
         try s.r.packetSent(s.gpa, s.now, space, .{
+            .number = pn,
             .size = k.size,
             .ack_eliciting = k.eliciting,
             .in_flight = k.in_flight,

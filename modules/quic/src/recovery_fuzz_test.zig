@@ -105,6 +105,7 @@ const World = struct {
         defer w.failing.fail_index = std.math.maxInt(usize);
         const record: check.Record = if (in_flight) try w.l.add() else .{ .id = std.math.maxInt(u64) };
         w.r.packetSent(w.failing.allocator(), w.now, s, .{
+            .number = pn,
             .size = if (src.index(4) == 0) src.value(u16) else 1200,
             .ack_eliciting = eliciting,
             .in_flight = in_flight,

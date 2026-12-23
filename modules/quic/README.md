@@ -69,11 +69,12 @@ defer r.deinit(gpa);
 // Something to send:
 switch (r.mayTransmit(now)) {
     .octets => |n| {
-        try r.reserve(gpa, .application);
+        try r.reserve(gpa, .application, 1);
         const pn = try r.nextPacketNumber(.application);
         const ecn = r.ecnToSend();
-        // ... build, protect and send at most n octets with number pn ...
-        try r.packetSent(gpa, now, .application, .{ .size = size, .ack_eliciting = true, .ecn = ecn, .record = id });
+        // ... build and seal at most n octets with number pn ...
+        try r.packetSent(gpa, now, .application, .{ .number = pn, .size = size, .ack_eliciting = true, .ecn = ecn, .record = id });
+        // ... only now hand it to the socket.
     },
     .congested, .paced => {},
 }
@@ -86,7 +87,9 @@ if (r.nextTimeout()) |t| if (t <= now) {
 };
 ```
 
-Report every packet, also one with nothing but an ACK. Ask `mayTransmit` only with something to send: a
+Report every packet, also one with nothing but an ACK, and in this order: reserve, number, seal, `packetSent`,
+send. A number used for two packets is a nonce used twice with one key. `reserve` takes a count (a GSO batch), and
+`packetSent` refuses any number but the next one (`WrongPacketNumber`). Ask `mayTransmit` only with something to send: a
 refusal is how the controller learns that the window is in full use. `ProtocolViolation` from `ackReceived` closes
 the connection. `seed` has to be secret and random, or a peer can acknowledge packets it has not seen.
 
