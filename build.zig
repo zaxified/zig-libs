@@ -324,7 +324,7 @@ pub const module_list = [_]Module{
     .{ .name = "upstream", .libs = &.{"web"}, .deps = &.{ "resilience", "probe" } },
     .{ .name = "jwt", .libs = &.{"web"}, .deps = &.{ "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"}, .loopback = true },
     .{ .name = "rbac", .libs = &.{"web"} },
-    .{ .name = "xml", .libs = &.{ "web", "net" }, .test_deps = &.{"testkit"} },
+    .{ .name = "xml", .libs = &.{ "web", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "xmldsig", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "p256", "p384", "p521", "wipealloc" }, .test_deps = &.{"testkit"} },
     .{ .name = "saml", .libs = &.{"web"}, .deps = &.{ "xmldsig", "xml", "xmlenc", "rsa", "p256", "x509", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "xmlenc", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "aescbc", "aeskw", "aes192", "aesgcm", "wipealloc", "jwe" }, .heavy = true, .test_deps = &.{"testkit"} },

@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const root = @import("root.zig");
+const keyedhash = @import("keyedhash");
 const internal = root.internal;
 const TagParser = internal.TagParser;
 const isWs = internal.whitespace;
@@ -237,6 +238,8 @@ pub const Reader = struct {
                 .i = 0,
                 .a = undefined, // set for each tag: the arena moves with `self`
                 .opts = .{ .max_attributes = options.max_attributes, .max_name_len = options.max_name_len },
+                // The prefixes of the stream are the sender's choice.
+                .key = .fromAddress(@intFromPtr(input)),
                 .ids = .empty,
                 .borrow_values = true,
             },
@@ -750,14 +753,20 @@ pub const Reader = struct {
     fn findUri(self: *const Reader, prefix: []const u8) ?Range {
         // Not `bindings`: growing the buckets for one can fail.
         if (self.buckets.len == 0) return null;
-        const hash = hashPrefix(prefix);
+        const hash = self.hashPrefix(prefix);
         var at = self.buckets[hash & (self.buckets.len - 1)];
         while (at) |i| {
             const b = self.bindings.items[i];
+            if (b.hash == hash) keyedhash.countCompare();
             if (b.hash == hash and std.mem.eql(u8, self.opened(b.prefix), prefix)) return b.uri;
             at = b.next;
         }
         return null;
+    }
+
+    /// Bucket hash of a namespace prefix.
+    fn hashPrefix(self: *const Reader, prefix: []const u8) u32 {
+        return @truncate(self.tag_parser.key.hash(prefix));
     }
 
     fn opened(self: *const Reader, r: Range) []const u8 {
@@ -783,7 +792,7 @@ pub const Reader = struct {
         for (decls) |d| {
             const prefix = try self.keep(d.prefix);
             const uri = try self.keep(d.uri);
-            try self.bindings.append(self.gpa, .{ .prefix = prefix, .uri = uri, .hash = hashPrefix(d.prefix), .next = null });
+            try self.bindings.append(self.gpa, .{ .prefix = prefix, .uri = uri, .hash = self.hashPrefix(d.prefix), .next = null });
         }
         const n = self.bindings.items.len;
         if (n > self.buckets.len) {
@@ -838,10 +847,6 @@ fn nameOf(raw: []const u8, prefix_len: usize, uri: []const u8) Name {
         .local = raw[if (prefix_len == 0) 0 else prefix_len + 1..],
         .uri = uri,
     };
-}
-
-fn hashPrefix(prefix: []const u8) u32 {
-    return @truncate(std.hash.Wyhash.hash(0, prefix));
 }
 
 /// Per `Run`: the bytes that stand for themselves and cannot start anything
