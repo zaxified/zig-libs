@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+
+//! The contract between HTTP/3 and "a QUIC connection". What runs HTTP/3 is generic over a type `T`
+//! that `assertTransport` accepts; whose code moves the octets, where and when is none of its
+//! business. A transport declares `pub const caps: Caps` and these functions, with exactly these types
+//! (`self` is `*T` or `*const T`):
+//!
+//! ```
+//! event(*T) ?Event
+//! acceptStream(*T, Dir) AcceptError!?StreamId
+//! openStream(*T, Dir) OpenError!StreamId
+//! peek(*T, StreamId) ReadError!Readable
+//! consume(*T, StreamId, usize) void
+//! write(*T, StreamId, []const u8) WriteError!usize
+//! writeBorrowed(*T, StreamId, []const u8, Release) WriteError!usize   // only with caps.borrowed_write
+//! finish(*T, StreamId) FinishError!void
+//! reset(*T, StreamId, u62) void
+//! stopSending(*T, StreamId, u62) void
+//! setPriority(*T, StreamId, Priority) void
+//! close(*T, u62, []const u8) void
+//! alpn(*const T) []const u8
+//! peer(*const T) ?Address
+//! earlyData(*const T) bool
+//! ```
+//!
+//! **Who calls.** One owner; no second thread, and not from inside a `Release`. Nothing blocks. After
+//! any other call, and before it waits for anything, the owner calls `event` until it gives null:
+//! that is also what makes a transport that had stopped reading go on. Where the transport is given
+//! input from outside, `event` is the first thing called after it.
+//!
+//! **Events.**
+//! - `stream_opened` comes before any other event of the stream. Take the streams with `acceptStream`
+//!   until null: ids of one direction come in increasing order without gaps. On `OutOfMemory` the
+//!   stream stays and no event repeats it.
+//! - `readable` is an edge: octets or the FIN arrived since. One event may stand for many arrivals,
+//!   and there may be nothing left to read. It does not come again for octets left unread.
+//! - `writable` follows a short `write`, `streams_available` an `error.StreamLimit`. Both may be
+//!   spurious.
+//! - `stream_reset` ends reading; octets not yet consumed are gone.
+//! - `stop_sending`: the peer wants no more. The transport has already reset the sending side.
+//! - The sending side of a finished stream ends with exactly one of `stream_done`, `stop_sending` or
+//!   our own `reset`. `stream_done` says the peer's transport has everything, not that the peer's
+//!   application read it.
+//! - Events of different streams come in any order. A call may notice a reset, a stop or a close
+//!   before its event was taken.
+//! - `early_data_rejected`: every stream so far is gone and stream ids count from the start again.
+//! - `closed` comes once and is the last event. `readable` for octets the transport has comes before
+//!   it; other events may be lost. Lack of memory inside `event` is `closed` too.
+//!
+//! **After `closed`** reading goes on, everything else answers as for a gone stream: `peek` and
+//! `consume` give what had arrived, so that an answer that came whole together with the close is not
+//! lost. An empty `peek` without `fin` then means that the rest never comes. After the session's own
+//! `close` this does not hold: the streams are gone at once, and the next and last event is
+//! `closed.local`.
+//!
+//! **Each function**, and what it does on a stream that is gone or was never there:
+//! - `openStream`: `Closed` after a close. The peer learns of the stream with the first octet, the FIN
+//!   or a reset, not before.
+//! - `peek`: `UnknownStream`. Contiguous octets, any number from 1 up when there are some; `fin` only
+//!   with the last of them. They are valid until the next call, and may be an argument of that call.
+//!   After a reset `Reset` or `UnknownStream`; after the FIN was consumed empty with `fin`, or
+//!   `UnknownStream`.
+//! - `consume`: ignored. At most what the last `peek` of this stream gave, and with no `event` or
+//!   arrival in between: a FIN that came meanwhile could be consumed unseen. The FIN is consumed too,
+//!   if need be with 0 octets: until then the stream lives and holds a place under the peer's limit.
+//! - `write`: `UnknownStream`. Copies and says how much, 0 to all of it; a short write is followed by
+//!   `writable`. `OutOfMemory`: nothing was taken and no event follows.
+//! - `writeBorrowed`: the same, but the octets stay with the caller unchanged until `Release` is
+//!   called, once for what was taken, at the latest when the transport is destroyed.
+//! - `finish`: `UnknownStream`. Never short. A second one does nothing; after `reset` it is `Finished`.
+//! - `reset`, `stopSending`: ignored. That direction is over for the caller at once. A `stream_done` or
+//!   `stop_sending` that was on its way may still come after `reset`; no `readable` or `stream_reset`
+//!   comes after `stopSending`.
+//! - `setPriority`: ignored; does nothing at all without `caps.priorities`.
+//! - `close`: a second one is ignored. What was written and is not `stream_done` may be lost.
+//! - `alpn`: empty until known, then the same for good. `peer`: null until known; it may change.
+//! - `earlyData`: "the peer's handshake is unfinished NOW and early data is in use". Ask it when a
+//!   request head is taken (RFC 8470 section 3). It goes from true to false once and never back.
+//!
+//! **A stream id is dead** once reading ended (FIN consumed, `stream_reset` taken, `stopSending`) and
+//! writing ended (`stream_done` or `stop_sending` taken, `reset`). Calls on it are harmless.
+//!
+//! From `quic` this file takes plain values only (ids, side, direction, address), so an adapter to
+//! another implementation compiles none of that module's engine.
+
+const quic = @import("quic");
+
+pub const StreamId = quic.StreamId;
+pub const Side = quic.Side;
+pub const Dir = quic.Dir;
+pub const Address = quic.Address;
+
+/// What a transport can do beyond the least, and what a session does where it cannot.
+pub const Caps = struct {
+    /// `writeBorrowed` exists. False: `write`, which copies.
+    borrowed_write: bool,
+    /// `setPriority` has an effect. False: the session orders its own writes; it can order nothing
+    /// that the transport already took.
+    priorities: bool,
+    /// Unread octets of one stream do not hold up the others, up to the transport's window for the
+    /// whole connection. False: a stream nobody reads stops reading for all of them, events included.
+    /// Then a session never leaves octets of one stream here while it waits for something that has to
+    /// come through this same connection (a control stream, another stream): it takes them into
+    /// bounded memory of its own and, over the bound, calls `stopSending`. A reader that is only slow
+    /// is not such a case: its octets stay here, everything waits for it, nothing is aborted.
+    per_stream_backpressure: bool,
+    /// Error codes of 62 bits pass both ways. False: 32 bits. The transport maps what the session
+    /// gives it with `fitCode`; a received code that did not fit may read as any other, so a session
+    /// uses codes for its choice of answer and never relies on them.
+    wide_error_codes: bool,
+};
+
+/// RFC 9218. A hint.
+pub const Priority = struct { urgency: u3 = 3, incremental: bool = false };
+
+pub const Readable = struct {
+    bytes: []const u8,
+    /// The stream ends behind them.
+    fin: bool,
+};
+
+/// Called when the transport no longer needs the octets of one `writeBorrowed`. It must not call the
+/// transport.
+pub const Release = struct {
+    ctx: ?*anyopaque = null,
+    func: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
+};
+
+pub const StreamCode = struct { id: StreamId, code: u62 };
+
+pub const Event = union(enum) {
+    stream_opened: Dir,
+    streams_available: Dir,
+    readable: StreamId,
+    writable: StreamId,
+    stream_done: StreamId,
+    stream_reset: StreamCode,
+    stop_sending: StreamCode,
+    early_data_rejected,
+    closed: Closed,
+};
+
+/// Only `local` and `application` are an orderly end. After any other one a session does not know
+/// what became of the requests that had no answer.
+pub const Closed = union(enum) {
+    /// Our `close`.
+    local,
+    /// The peer's application closed with this code.
+    application: u62,
+    /// A transport error, found by either side (RFC 9000 section 20.1).
+    transport: u62,
+    /// Nothing was heard of the peer any more, or it no longer knows the connection.
+    lost,
+    /// The transport does not say.
+    unknown,
+};
+
+pub const AcceptError = error{OutOfMemory};
+pub const OpenError = error{ StreamLimit, OutOfMemory, Closed };
+pub const ReadError = error{ UnknownStream, Reset };
+/// `Finished`: after our `finish` or `reset`. `Stopped`: the peer asked for it.
+pub const WriteError = error{ UnknownStream, Finished, Stopped, OutOfMemory };
+pub const FinishError = error{ UnknownStream, Finished, Stopped };
+
+/// H3_NO_ERROR.
+const no_error: u62 = 0x100;
+
+/// The code a transport sends for `code`. HTTP/3's own codes fit in 32 bits; only a reserved one
+/// ("greased") can be larger, and a receiver takes an unknown code for H3_NO_ERROR (RFC 9114
+/// section 8.1), so that is what it becomes.
+pub fn fitCode(caps: Caps, code: u62) u62 {
+    return if (caps.wide_error_codes or code <= 0xffff_ffff) code else no_error;
+}
+
+const Need = struct { name: [:0]const u8, args: []const type = &.{}, result: type };
+
+const required = [_]Need{
+    .{ .name = "event", .result = ?Event },
+    .{ .name = "acceptStream", .args = &.{Dir}, .result = AcceptError!?StreamId },
+    .{ .name = "openStream", .args = &.{Dir}, .result = OpenError!StreamId },
+    .{ .name = "peek", .args = &.{StreamId}, .result = ReadError!Readable },
+    .{ .name = "consume", .args = &.{ StreamId, usize }, .result = void },
+    .{ .name = "write", .args = &.{ StreamId, []const u8 }, .result = WriteError!usize },
+    .{ .name = "finish", .args = &.{StreamId}, .result = FinishError!void },
+    .{ .name = "reset", .args = &.{ StreamId, u62 }, .result = void },
+    .{ .name = "stopSending", .args = &.{ StreamId, u62 }, .result = void },
+    .{ .name = "setPriority", .args = &.{ StreamId, Priority }, .result = void },
+    .{ .name = "close", .args = &.{ u62, []const u8 }, .result = void },
+    .{ .name = "alpn", .result = []const u8 },
+    .{ .name = "peer", .result = ?Address },
+    .{ .name = "earlyData", .result = bool },
+};
+const borrowed: Need = .{ .name = "writeBorrowed", .args = &.{ StreamId, []const u8, Release }, .result = WriteError!usize };
+
+/// A compile error that names what is missing or wrong, unless `T` meets the contract.
+pub fn assertTransport(comptime T: type) void {
+    comptime if (contractError(T)) |message| @compileError(message);
+}
+
+/// What `assertTransport` would say about `T`, or null.
+pub fn contractError(comptime T: type) ?[]const u8 {
+    comptime {
+        const name = @typeName(T);
+        if (@typeInfo(T) != .@"struct") return name ++ " is not a struct";
+        if (!@hasDecl(T, "caps")) return name ++ " has no `pub const caps: Caps`";
+        if (@TypeOf(T.caps) != Caps) return name ++ ".caps is not a `Caps`";
+        for (required) |need| if (functionError(T, need)) |message| return message;
+        if (T.caps.borrowed_write) if (functionError(T, borrowed)) |message| return message;
+        return null;
+    }
+}
+
+fn functionError(comptime T: type, comptime need: Need) ?[]const u8 {
+    comptime {
+        const name = @typeName(T) ++ "." ++ need.name;
+        if (!@hasDecl(T, need.name)) return "no `pub fn` " ++ name;
+        const info = switch (@typeInfo(@TypeOf(@field(T, need.name)))) {
+            .@"fn" => |f| f,
+            else => return name ++ " is not a function",
+        };
+        if (info.param_types.len != need.args.len + 1)
+            return name ++ " does not take self and " ++ digit(need.args.len) ++ " arguments";
+        const self = info.param_types[0];
+        if (self != *T and self != *const T) return name ++ " does not take a pointer to its own type first";
+        for (need.args, info.param_types[1..], 1..) |want, have, i| {
+            if (have != want) return name ++ ": argument " ++ digit(i) ++ " is not `" ++ @typeName(want) ++ "`";
+        }
+        if (info.return_type != need.result) return name ++ " does not return `" ++ @typeName(need.result) ++ "`";
+        return null;
+    }
+}
+
+fn digit(comptime n: usize) []const u8 {
+    return &.{'0' + n};
+}

@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+
+//! Test only: a transport over our own stream layer without a connection. Two `quic.streams.Streams`
+//! hand each other their frames; there are no packets, keys, losses or timers. It has every
+//! capability, and its answers are those of the engine.
+//!
+//! `Pair` is the same as `socket_model.Pair`: `init`, `client`, `server`, `step` until it says
+//! false, `deinit`.
+
+const std = @import("std");
+const quic = @import("quic");
+const transport = @import("transport.zig");
+const streams = quic.streams;
+const StreamId = transport.StreamId;
+const Side = transport.Side;
+const Dir = transport.Dir;
+const Closed = transport.Closed;
+
+pub const EarlyData = enum { none, accepted, rejected };
+
+pub const Options = struct {
+    /// Receive window of one stream, and of the connection.
+    stream_buffer: u32 = 2048,
+    connection_buffer: u32 = 16 << 10,
+    max_streams_bidi: u32 = 100,
+    max_streams_uni: u32 = 3,
+    early_data: EarlyData = .none,
+};
+
+pub const StreamsTransport = struct {
+    streams: streams.Streams,
+    /// What `event` says or said last.
+    closed: ?Closed = null,
+    told: bool = false,
+    early: bool = false,
+    rejected: bool = false,
+    close_code: ?u62 = null,
+
+    pub const Pair = PairOf;
+    pub const Config = Options;
+    pub const caps: transport.Caps = .{
+        .borrowed_write = true,
+        .priorities = true,
+        .per_stream_backpressure = true,
+        .wide_error_codes = true,
+    };
+
+    pub fn event(t: *StreamsTransport) ?transport.Event {
+        if (t.told) return null;
+        if (t.rejected and t.close_code == null) {
+            t.rejected = false;
+            return .early_data_rejected;
+        }
+        if (t.close_code == null) if (t.streams.event()) |e| return switch (e) {
+            .stream_opened => |d| .{ .stream_opened = d },
+            .streams_available => |d| .{ .streams_available = d },
+            .readable => |id| .{ .readable = id },
+            .writable => |id| .{ .writable = id },
+            .stream_done => |id| .{ .stream_done = id },
+            .stream_reset => |r| .{ .stream_reset = .{ .id = r.id, .code = r.code } },
+            .stop_sending => |r| .{ .stop_sending = .{ .id = r.id, .code = r.code } },
+        };
+        const c = t.closed orelse return null;
+        t.told = true;
+        return .{ .closed = c };
+    }
+
+    pub fn acceptStream(t: *StreamsTransport, dir: Dir) transport.AcceptError!?StreamId {
+        if (t.told or t.close_code != null) return null;
+        return t.streams.acceptStream(dir);
+    }
+
+    pub fn openStream(t: *StreamsTransport, dir: Dir) transport.OpenError!StreamId {
+        if (t.closed != null) return error.Closed;
+        return t.streams.openStream(dir);
+    }
+
+    pub fn peek(t: *StreamsTransport, id: StreamId) transport.ReadError!transport.Readable {
+        if (t.close_code != null) return error.UnknownStream;
+        const r = try t.streams.peek(id);
+        return .{ .bytes = r.bytes, .fin = r.fin };
+    }
+
+    pub fn consume(t: *StreamsTransport, id: StreamId, n: usize) void {
+        if (t.close_code == null) t.streams.consume(id, n);
+    }
+
+    pub fn write(t: *StreamsTransport, id: StreamId, bytes: []const u8) transport.WriteError!usize {
+        if (t.closed != null) return error.UnknownStream;
+        return t.streams.write(id, bytes);
+    }
+
+    pub fn writeBorrowed(t: *StreamsTransport, id: StreamId, bytes: []const u8, release: transport.Release) transport.WriteError!usize {
+        if (t.closed != null) return error.UnknownStream;
+        return t.streams.writeBorrowed(id, bytes, .{ .ctx = release.ctx, .func = release.func });
+    }
+
+    pub fn finish(t: *StreamsTransport, id: StreamId) transport.FinishError!void {
+        if (t.closed != null) return error.UnknownStream;
+        return t.streams.finish(id);
+    }
+
+    pub fn reset(t: *StreamsTransport, id: StreamId, code: u62) void {
+        if (t.close_code == null) t.streams.reset(id, transport.fitCode(caps, code));
+    }
+
+    pub fn stopSending(t: *StreamsTransport, id: StreamId, code: u62) void {
+        if (t.close_code == null) t.streams.stopSending(id, transport.fitCode(caps, code));
+    }
+
+    pub fn setPriority(t: *StreamsTransport, id: StreamId, p: transport.Priority) void {
+        if (t.closed == null) t.streams.setPriority(id, .{ .urgency = p.urgency, .incremental = p.incremental });
+    }
+
+    pub fn close(t: *StreamsTransport, code: u62, reason: []const u8) void {
+        _ = reason;
+        if (t.told or t.close_code != null) return;
+        t.close_code = transport.fitCode(caps, code);
+        t.closed = .local;
+    }
+
+    pub fn alpn(_: *const StreamsTransport) []const u8 {
+        return "h3";
+    }
+
+    pub fn peer(t: *const StreamsTransport) ?transport.Address {
+        return .{ .ip4 = .loopback(if (t.streams.side == .server) 50_000 else 443) };
+    }
+
+    pub fn earlyData(t: *const StreamsTransport) bool {
+        return t.early;
+    }
+
+    /// For tests: streams that hold state.
+    pub fn live(t: *const StreamsTransport) usize {
+        var n: usize = 0;
+        for (&t.streams.kinds) |*k| n += k.list.items.len;
+        return n;
+    }
+
+    /// For tests: a breach of the contract by the session. This transport looks for none.
+    pub fn misused(_: *const StreamsTransport) ?[]const u8 {
+        return null;
+    }
+};
+
+const PairOf = struct {
+    pool: quic.pool.Pool,
+    client: StreamsTransport,
+    server: StreamsTransport,
+    prng: std.Random.DefaultPrng,
+    now: u64 = 0,
+    early: EarlyData,
+    params: quic.transport_params.Parameters = .{},
+
+    pub fn init(p: *PairOf, gpa: std.mem.Allocator, seed: u64, options: Options) error{OutOfMemory}!void {
+        const config: streams.Config = .{
+            .max_data = options.connection_buffer,
+            .max_data_window = options.connection_buffer,
+            .stream_data_bidi_local = options.stream_buffer,
+            .stream_data_bidi_remote = options.stream_buffer,
+            .stream_data_uni = options.stream_buffer,
+            .max_stream_window = options.stream_buffer,
+            .max_streams_bidi = options.max_streams_bidi,
+            .max_streams_uni = options.max_streams_uni,
+            .send_stream_cap = options.stream_buffer,
+            .send_conn_cap = options.connection_buffer,
+        };
+        p.* = .{
+            .pool = .init(gpa, .{}),
+            .client = undefined,
+            .server = undefined,
+            .prng = .init(seed),
+            .early = options.early_data,
+        };
+        p.client = .{ .streams = .init(&p.pool, .client, config), .early = options.early_data != .none };
+        p.server = .{ .streams = .init(&p.pool, .server, config), .early = options.early_data == .accepted };
+        // Both ends allow the same.
+        p.client.streams.transportParameters(&p.params);
+        p.client.streams.setPeerLimits(&p.params);
+        p.server.streams.setPeerLimits(&p.params);
+    }
+
+    pub fn deinit(p: *PairOf) void {
+        p.client.streams.deinit();
+        p.server.streams.deinit();
+        p.pool.deinit();
+    }
+
+    /// Ends the handshake of a pair with early data.
+    pub fn completeHandshake(p: *PairOf) void {
+        if (p.early == .rejected and p.client.closed == null) {
+            p.client.streams.rejectEarlyData(&p.params);
+            p.client.rejected = true;
+        }
+        p.early = .none;
+        p.client.early = false;
+        p.server.early = false;
+    }
+
+    /// Moves what is due. False: nothing was.
+    pub fn step(p: *PairOf) bool {
+        // The server takes nothing of rejected early data, the client nothing before the handshake.
+        if (p.early == .rejected) return false;
+        var moved = false;
+        for ([2][2]*StreamsTransport{ .{ &p.client, &p.server }, .{ &p.server, &p.client } }) |way| {
+            const from, const to = way;
+            // What was written just before a close has left already, or has not.
+            const sends = from.closed == null or (from.close_code != null and p.prng.random().boolean());
+            if (sends and to.closed == null) {
+                moved = p.transfer(from, to) catch |err| blk: {
+                    // Out of memory, or a violation: `Streams` found one in what `Streams` wrote.
+                    const code: quic.TransportError = if (err == error.OutOfMemory) .internal_error else .protocol_violation;
+                    to.closed = .{ .transport = @backingInt(code) };
+                    if (from.closed == null) from.closed = to.closed;
+                    break :blk true;
+                } or moved;
+            }
+            if (from.close_code) |code| if (to.closed == null) {
+                to.closed = .{ .application = code };
+                moved = true;
+            };
+        }
+        return moved;
+    }
+
+    fn transfer(p: *PairOf, from: *StreamsTransport, to: *StreamsTransport) !bool {
+        var moved = false;
+        while (true) {
+            var buf: [1200]u8 = undefined;
+            const size = p.prng.random().intRangeAtMost(usize, 64, buf.len);
+            p.now += 1;
+            const w = try from.streams.writeFrames(buf[0..size], p.now, 0);
+            if (w.len == 0) return moved;
+            moved = true;
+            var frames = quic.frame.Iterator.init(buf[0..w.len]);
+            while (try frames.next()) |f| {
+                if (try to.streams.onFrame(f, frames.frameType())) |_| return error.Fault;
+            }
+            try from.streams.onAcked(w.record);
+            // The rest is still on its way, a close may come before it.
+            if (p.prng.random().uintLessThan(u8, 8) == 0) return true;
+        }
+    }
+};
