@@ -160,13 +160,12 @@ The harness writes the conversation with its own encoder and draws only where an
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`free`, `Store.get`/`put`/`delete`, `Memory`, `service.getFrom`/`putInto`/`deleteFrom`, `dbus.socketPath`, `Body`, `Cursor`, `Message.deinit`, `Bus` `open`/`refusal`/`call`/`ask`/`signal`) was read. What a peer or a file sends surfaces as an error, a failed write is reported, and the error paths wipe the message and the buffers. No source changed.
 
+**Limits of the D-Bus client (2026-12-23).** A label over `dbus.max_message` is refused before it is written (`StoreFailed`); the writers' other lengths come from bounded values, and what they take from a direct caller of `dbus.Body` is stated at `Body.pad`. A cursor past its end is `BadMessage`; the serial number skips 0 when it wraps. `Memory.count` takes no lock because it takes no `io`.
+
 ## Backlog / deferred
 
 - ~~Search only the default collection~~ — done 2026-12-22 (see *Limits and refusals*); the interop program puts an item
   of the same id into the `session` collection through libsecret.
-- Run the Windows half on Windows.
-- KWallet (`ksecretd`) and KeePassXC in the interop program: both want a display for their first window.
-- macOS Keychain; the portal `org.freedesktop.portal.Secret` for sandboxed programs.
 - ~~**A store for tests**~~ — done 2026-12-22, see "A store for tests" below.
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The macOS Keychain item above now has
   evidence: go-keyring, python-keyring and keyring-rs all have it, and the Windows and
@@ -187,6 +186,9 @@ The harness writes the conversation with its own encoder and draws only where an
   - **Nobody does this:** the same size limit on every system checked before the store is asked
     (go-keyring and python-keyring pass the limit through from the system; *inferred*, not tested).
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** the D-Bus writers cast a caller's length to the wire's `u32`/`u8` unchecked (`Body.string`/`bytes`/`signature`; `Store.put` does not bound a label), `pad(0)` divides by zero, a hand-built `Cursor` past its end underflows, and `Bus.serial` overflows after 2^32 calls.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Memory.put` frees its copy of the secret without wiping it when the map cannot grow; `Memory.count` reads without the mutex.
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** Windows credential names ignore case, so ids that differ only in case may meet (not run on Windows).
+
+## Roadmap
+
+- **Windows** (waits for a Windows machine): run the Windows half there; Credential Manager ignores case in target names, so ids that differ only in case may meet (stated at `Id`), and escaping it changes where existing credentials are found.
+- **KWallet (`ksecretd`) and KeePassXC in the interop program** (waits for a display: both want one for their first window).
+- **macOS Keychain; the portal `org.freedesktop.portal.Secret`** for sandboxed programs (the Keychain waits for a Mac).

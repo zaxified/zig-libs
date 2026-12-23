@@ -1083,3 +1083,20 @@ test "Memory: what is replaced, deleted or dropped is wiped" {
     mem.deinit();
     try testing.expectEqual(0, spy.leaked);
 }
+
+test "a cursor built past its end is a bad message" {
+    var c: dbus.Cursor = .{ .data = "ab", .at = 3 };
+    try testing.expectError(error.BadMessage, c.take(0));
+    try testing.expectError(error.BadMessage, c.take(1));
+    try testing.expectError(error.BadMessage, c.int());
+}
+
+test "the serial number wraps to 1, not to 0" {
+    var w_buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&w_buf);
+    var bus: dbus.Bus = undefined;
+    bus.gpa = gpa;
+    bus.w = &w;
+    bus.serial = std.math.maxInt(u32);
+    try testing.expectEqual(@as(u32, 1), try bus.ask(.{ .destination = "d", .path = "/p", .interface = "i", .member = "m" }));
+}

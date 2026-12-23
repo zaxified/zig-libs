@@ -72,6 +72,9 @@ pub const Body = struct {
         try b.out.ensureTotalCapacityPrecise(b.gpa, n);
     }
 
+    /// `to`: 1, 2, 4 or 8, the protocol's alignments (0 divides by zero).
+    /// The writers below take what the wire can carry: a string or `ay` under
+    /// 4 GiB, a signature of at most 255 bytes.
     pub fn pad(b: *Body, to: usize) Allocator.Error!void {
         while (b.out.items.len % to != 0) try b.out.append(b.gpa, 0);
     }
@@ -140,7 +143,8 @@ pub const Cursor = struct {
     }
 
     pub fn take(c: *Cursor, n: usize) Bad![]const u8 {
-        if (n > c.data.len - c.at) return error.BadMessage;
+        // (`at` past the end: a cursor somebody built that way)
+        if (c.at > c.data.len or n > c.data.len - c.at) return error.BadMessage;
         defer c.at += n;
         return c.data[c.at..][0..n];
     }
@@ -279,7 +283,9 @@ pub const Bus = struct {
 
     /// Sends the call; its number, by which the answer is known.
     pub fn ask(b: *Bus, c: Call) Error!u32 {
-        b.serial += 1;
+        // 0 is not a serial number: after the last comes 1 again.
+        b.serial +%= 1;
+        if (b.serial == 0) b.serial = 1;
         try b.send(c, b.serial);
         return b.serial;
     }
