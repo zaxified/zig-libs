@@ -460,6 +460,24 @@ test "synthetic stream: the head's Content-Length frames the stream" {
     var res = try client.synthetic(.{ .headers = &.{ .{ .name = "Transfer-Encoding", .value = "chunked" }, ten[0] }, .stream = chunked.body(null) });
     defer res.deinit();
     try expectBody(&res, "abc");
+    // There `length` alone frames the stream.
+    var framed: Source = .{ .data = "abcdef" };
+    var cut = try client.synthetic(.{ .headers = &.{ .{ .name = "Transfer-Encoding", .value = "chunked" }, ten[0] }, .stream = framed.body(3) });
+    defer cut.deinit();
+    try expectBody(&cut, "abc");
+}
+
+test "synthetic decompress: a Content-Length of 0 leaves nothing to decode" {
+    var client = testClient(.{ .decompress = .gzip(1 << 20) });
+    defer client.deinit();
+    var source: Source = .{ .data = "" };
+    var res = try client.synthetic(.{ .headers = &.{
+        .{ .name = "Content-Encoding", .value = "gzip" },
+        .{ .name = "Content-Length", .value = "0" },
+    }, .stream = source.body(null), .decompress = true });
+    defer res.deinit();
+    try testing.expect(!res.uncompressed);
+    try expectBody(&res, "");
 }
 
 test "synthetic decompress: a Content-Length counts the encoded octets" {
