@@ -98,6 +98,45 @@ pub fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
     try w.writeAll(s[from..]);
 }
 
+/// The UTF-16 unit of the `_xHHHH_` that starts `s`.
+fn escapeUnit(s: []const u8) ?u16 {
+    if (s.len < escape_len or s[0] != '_' or s[1] != 'x' or s[6] != '_') return null;
+    var n: u16 = 0;
+    for (s[2..6]) |c| n = n << 4 | (std.fmt.charToDigit(c, 16) catch return null);
+    return n;
+}
+
+const escape_len = "_x0000_".len;
+
+/// `s` with every `_xHHHH_` as the character it stands for, in the same memory,
+/// left to right. Two halves of a surrogate pair are one character, a lone half
+/// is U+FFFD.
+pub fn decode(s: []u8) []u8 {
+    var from = std.mem.find(u8, s, "_x") orelse return s;
+    var to = from;
+    while (from < s.len) {
+        const unit = escapeUnit(s[from..]) orelse {
+            const next = std.mem.findPos(u8, s, from + 1, "_x") orelse s.len;
+            @memmove(s[to..][0 .. next - from], s[from..next]);
+            to += next - from;
+            from = next;
+            continue;
+        };
+        from += escape_len;
+        var cp: u21 = unit;
+        if (std.unicode.utf16IsHighSurrogate(unit)) {
+            cp = std.unicode.replacement_character;
+            if (escapeUnit(s[from..])) |low| if (std.unicode.utf16IsLowSurrogate(low)) {
+                cp = 0x10000 + (@as(u21, unit & 0x3FF) << 10 | (low & 0x3FF));
+                from += escape_len;
+            };
+        } else if (std.unicode.utf16IsLowSurrogate(unit)) cp = std.unicode.replacement_character;
+        // At most 4 bytes for 14, or 3 for 7: `to` stays behind `from`.
+        to += std.unicode.utf8Encode(cp, s[to..]) catch unreachable;
+    }
+    return s[0..to];
+}
+
 /// Whether the text needs `xml:space="preserve"` not to lose its ends.
 pub fn needsPreserve(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -187,4 +226,24 @@ test "isPlain refuses what XML cannot hold" {
     try std.testing.expect(!isPlain("a\nb"));
     try std.testing.expect(!isPlain("\u{FFFF}"));
     try std.testing.expect(!isPlain("\xff"));
+}
+
+fn expectDecoded(expected: []const u8, s: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    @memcpy(buf[0..s.len], s);
+    try std.testing.expectEqualStrings(expected, decode(buf[0..s.len]));
+}
+
+// The pairs are calamine's (tests of `unescape_xml`).
+test "escapes are decoded once, left to right" {
+    try expectDecoded("", "");
+    try expectDecoded("plain _ x_", "plain _ x_");
+    try expectDecoded("a\rb\n", "a_x000D_b_x000a_");
+    try expectDecoded("_x000D_", "_x005F_x000D_");
+    try expectDecoded("_xAx0041_", "_x_x0041_x0041_");
+    try expectDecoded("_x004_ _X0041_ _x00G1_ _x0041", "_x004_ _X0041_ _x00G1_ _x0041");
+    try expectDecoded("__A_", "___x0041__");
+    try expectDecoded("\x00\u{FFFE}é", "_x0000__xFFFE__x00E9_");
+    try expectDecoded("\u{1F4F7}!", "_xD83D__xDCF7_!");
+    try expectDecoded("\u{FFFD}x\u{FFFD}\u{FFFD}A", "_xD83D_x_xDCF7__xD83D__x0041_");
 }

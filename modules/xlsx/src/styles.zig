@@ -37,7 +37,7 @@ pub const StyleId = enum(u16) { default = 0, _ };
 
 /// Cell formats Excel takes.
 pub const max_styles = 65_490;
-const first_custom_format = 164;
+pub const first_custom_format = 164;
 
 pub const Error = Allocator.Error || error{ TooManyStyles, BadStyle };
 

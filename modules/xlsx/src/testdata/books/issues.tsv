@@ -1,0 +1,37 @@
+sheet	0	datatypes	visible	worksheet
+cell	0	A1	n	3ff0000000000000
+cell	0	A2	n	3ff8000000000000
+cell	0	A3	s	ab
+cell	0	A4	b	false
+cell	0	A5	s	test
+cell	0	A6	d	40e4d4e000000000	2016-10-20T00:00:00.000
+formula	0	A3	CONCATENATE("a","b")
+formula	0	A4	A1>A2
+sheet	1	Sheet1	visible	worksheet
+cell	1	A2	n	0000000000000000
+formula	1	A2	B1+OneRange
+sheet	2	issue2	visible	worksheet
+cell	2	A1	n	3ff0000000000000
+cell	2	B1	s	a
+cell	2	A2	n	4000000000000000
+cell	2	B2	s	b
+cell	2	A3	n	4008000000000000
+cell	2	B3	s	c
+sheet	3	issue5	visible	worksheet
+cell	3	A1	n	3fe0000000000000
+sheet	4	issue6	visible	worksheet
+cell	4	A1	n	3ff0000000000000
+cell	4	A2	n	4000000000000000
+cell	4	A3	s	ab
+cell	4	A4	b	false
+formula	4	A3	CONCATENATE("a","b")
+formula	4	A4	A1>A2
+sheet	5	spc_chrs	visible	worksheet
+cell	5	A1	s	&
+cell	5	A2	s	<
+cell	5	A3	s	>
+cell	5	A4	s	aaa ' aaa
+cell	5	A5	s	"
+cell	5	A6	s	☺
+cell	5	A7	s	֍
+cell	5	A8	s	àâéêèçöïî«»

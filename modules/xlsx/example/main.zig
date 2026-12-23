@@ -2,7 +2,7 @@
 
 //! A workbook as a business application exports it: a list of invoices grouped
 //! by customer, with sums that Excel keeps counting, and a second sheet with
-//! one cell of every kind.
+//! one cell of every kind. Then an import reads the list back.
 //!
 //!     example [out.xlsx]
 //!
@@ -39,6 +39,11 @@ pub fn main(init: std.process.Init) !void {
     defer file.deinit();
     try build(gpa, &file.writer);
     if (path) |p| try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = p, .data = file.written() });
+
+    var buf: [1024]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(init.io, &buf);
+    try readBack(gpa, file.written(), &out.interface);
+    try out.interface.flush();
 }
 
 fn build(gpa: std.mem.Allocator, out: *std.Io.Writer) !void {
@@ -47,6 +52,44 @@ fn build(gpa: std.mem.Allocator, out: *std.Io.Writer) !void {
     try invoices(&wb);
     try kinds(&wb);
     try wb.finish();
+}
+
+/// What an import does: find the sheet, take the rows it knows, and say which
+/// cells are not what they should be. A file on disk is an `xlsx.FileSource`.
+fn readBack(gpa: std.mem.Allocator, file: []const u8, out: *std.Io.Writer) !void {
+    const source: xlsx.MemorySource = .{ .bytes = file };
+    var diag: xlsx.Diagnostics = .{};
+    errdefer std.debug.print("in {s} at byte {d}\n", .{ diag.part(), diag.offset });
+    var book = try xlsx.Reader.init(gpa, source.source(), .{ .diagnostics = &diag });
+    defer book.deinit();
+
+    const sheet = try book.openSheet(book.findSheet("Faktury 2026") orelse return error.NoInvoices);
+    defer sheet.close();
+    errdefer diag = sheet.diagnostics;
+    var sum: f64 = 0;
+    while (try sheet.next()) |row| {
+        // The invoices are a level below their customer.
+        if (row.outline != 1) continue;
+        var number: []const u8 = "";
+        var issued: ?xlsx.Date = null;
+        var amount: f64 = 0;
+        // Only the cells that are there, each with its column.
+        for (row.cells) |c| switch (c.col) {
+            0 => number = if (c.value == .text) c.value.text else "?",
+            1 => issued = if (c.value == .date) c.value.date else null,
+            2 => amount = c.number orelse 0,
+            else => {},
+        };
+        const day = issued orelse {
+            try out.print("row {d}: no date\n", .{row.index + 1});
+            continue;
+        };
+        try out.print("{s}  {d}-{d:0>2}-{d:0>2}  {d:.2}\n", .{ number, @as(u32, @intCast(day.year)), day.month, day.day, amount });
+        sum += amount;
+    }
+    // The links stand behind the rows in the file.
+    for (sheet.extras.links) |l| try out.print("link in row {d}: {s}\n", .{ l.range.first_row + 1, l.url });
+    try out.print("sum {d:.2}\n", .{sum});
 }
 
 fn text(t: []const u8, style: xlsx.StyleId) xlsx.Cell {

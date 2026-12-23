@@ -122,6 +122,21 @@ test "a sheet: every kind of cell" {
     try b.expectNotIn("xl/workbook.xml", "calcPr");
 }
 
+test "error values" {
+    var b: Book = undefined;
+    try b.init();
+    defer b.deinit();
+    const s = try b.wb.addSheet("S", .{});
+    try s.row(&.{ .{ .value = .{ .err = "#N/A" } }, .{ .value = .{ .err = "#<" }, .formula = "1/0" } }, .{});
+    const long: [256]u8 = @splat('#');
+    for ([_][]const u8{ "", "#", "N/A", "#N/A ", "#\n", "#\xff", &long }) |bad|
+        try testing.expectError(error.BadErrorValue, s.row(&.{.{ .value = .{ .err = bad } }}, .{}));
+    try s.row(&.{.{ .value = .{ .err = long[1..] } }}, .{});
+    _ = try s.finish();
+    try b.wb.finish();
+    try b.expectIn(sheet1, "<row r=\"1\"><c r=\"A1\" t=\"e\"><v>#N/A</v></c><c r=\"B1\" t=\"e\"><f>1/0</f><v>#&lt;</v></c></row><row r=\"2\">");
+}
+
 test "frozen panes, widths, autofilter and its name" {
     var b: Book = undefined;
     try b.init();

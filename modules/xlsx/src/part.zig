@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MIT
+
+//! One XML part of a workbook on its way from the archive: inflated, parsed and
+//! checked as it is read, and what can go wrong with it.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const zipstream = @import("zipstream");
+const xml = @import("xml");
+const cell = @import("cell.zig");
+
+pub const Error = error{
+    /// Not a zip archive at all: a CSV or a web page under a workbook's name.
+    NotZip,
+    /// A zip archive that ends too soon or is damaged.
+    DamagedZip,
+    /// The workbook needs a password.
+    Encrypted,
+    /// An `.xls` workbook of Excel 97-2003 or older.
+    XlsFile,
+    /// An `.xlsb` workbook: the same package with binary parts.
+    XlsbFile,
+    /// A zip archive with no workbook in it: a document, an `.ods`, any other.
+    NotAWorkbook,
+    MissingPart,
+    /// Not well-formed XML, or values that name no place or no string.
+    MalformedPart,
+    /// A part's bytes are not those that were written.
+    ChecksumMismatch,
+    /// A part in UTF-16 or another encoding than UTF-8.
+    UnsupportedEncoding,
+    /// A part compressed otherwise than Deflate, the one method the standard allows.
+    UnsupportedCompression,
+    /// `Diagnostics.limit` says which.
+    LimitExceeded,
+    NoSuchSheet,
+    /// A sheet without cells: a chart, a dialog, a macro sheet.
+    NotAWorksheet,
+    /// The source failed.
+    ReadFailed,
+} || Allocator.Error;
+
+/// The member of `ReadOptions` that was exceeded.
+pub const Limit = enum {
+    max_parts,
+    max_part_bytes,
+    max_ratio,
+    max_held_ratio,
+    max_sheets,
+    max_workbook_bytes,
+    max_styles,
+    max_strings,
+    max_string_bytes,
+    max_rows,
+    max_columns,
+    max_text,
+    max_row_bytes,
+    max_merged,
+    max_links,
+    max_link_bytes,
+    /// No option: a tag, an attribute or a nesting no workbook has.
+    xml,
+};
+
+/// Where and why reading failed. Plain data: it may be copied.
+pub const Diagnostics = struct {
+    name_buf: [128]u8 = undefined,
+    name_len: usize = 0,
+    /// Bytes of the part's XML before the place.
+    offset: u64 = 0,
+    /// The row being read, counted from 0.
+    row: ?u32 = null,
+    limit: ?Limit = null,
+    /// What the XML parser objected to.
+    xml: ?xml.reader.Error = null,
+
+    /// The part's name in the archive, at most its first 128 bytes; "" when the
+    /// failure is not in a part.
+    pub fn part(d: *const Diagnostics) []const u8 {
+        return d.name_buf[0..d.name_len];
+    }
+
+    pub fn start(d: *Diagnostics, name: []const u8) void {
+        d.* = .{};
+        d.name_len = @min(name.len, d.name_buf.len);
+        @memcpy(d.name_buf[0..d.name_len], name[0..d.name_len]);
+    }
+
+    pub fn over(d: *Diagnostics, limit: Limit) error{LimitExceeded} {
+        d.limit = limit;
+        return error.LimitExceeded;
+    }
+};
+
+pub const Options = struct {
+    /// Filled in when `Reader.init` or `Reader.openSheet` fails. An open sheet
+    /// has its own (`SheetReader.diagnostics`).
+    diagnostics: ?*Diagnostics = null,
+    /// What times are rounded to.
+    time_unit: cell.TimeUnit = .millisecond,
+
+    /// Files in the archive.
+    max_parts: u32 = 65_536,
+    /// XML of one part, uncompressed. A sheet is streamed: this bounds time.
+    max_part_bytes: u64 = 8 << 30,
+    /// How many times larger than its compressed bytes a part may be, once it
+    /// is over 64 MiB. Deflate cannot reach 1100: a sheet costs time, not
+    /// memory, and `max_part_bytes` bounds that. Sheets of equal rows were
+    /// measured at 12 to 22, of equal long texts at up to 140.
+    max_ratio: u32 = 1100,
+    /// The same for a part that is kept in memory, such as the shared strings.
+    max_held_ratio: u32 = 250,
+    max_sheets: u32 = 10_000,
+    /// The names of sheets, number formats and relationships together.
+    max_workbook_bytes: usize = 16 << 20,
+    /// Cell formats, fonts and number formats, each; at most 65 536.
+    max_styles: u32 = 65_536,
+    /// Shared strings, and their bytes together.
+    max_strings: usize = 1 << 25,
+    max_string_bytes: usize = 512 << 20,
+    /// A row's number.
+    max_rows: u32 = cell.max_rows,
+    /// A column's number, and the cells of a row.
+    max_columns: u32 = cell.max_columns,
+    /// Bytes of one cell's text or formula.
+    max_text: usize = 1 << 20,
+    /// Bytes of all texts of one row, shared strings not counted.
+    max_row_bytes: usize = 64 << 20,
+    max_merged: usize = 1 << 20,
+    max_links: usize = 1 << 17,
+    max_link_bytes: usize = 16 << 20,
+};
+
+/// Parts no larger than this are never refused for their ratio.
+const ratio_from = 64 << 20;
+
+/// The entry of a part: its name exactly, else without case (ECMA-376 part 2
+/// compares names so), else null.
+pub fn find(archive: *const zipstream.Archive, name: []const u8) ?*const zipstream.Entry {
+    var loose: ?*const zipstream.Entry = null;
+    for (archive.entries.items) |*e| {
+        const stored = std.mem.cutPrefix(u8, e.name, "/") orelse e.name;
+        if (std.mem.eql(u8, stored, name)) return e;
+        if (loose == null and std.ascii.eqlIgnoreCase(stored, name)) loose = e;
+    }
+    return loose;
+}
+
+/// A part's name from a relationship's target: from the package's root when it
+/// starts with `/`, else from the folder of the part that has the relationship.
+pub fn resolve(arena: Allocator, folder: []const u8, target: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, folder.len + target.len + 2);
+    const absolute = target.len != 0 and (target[0] == '/' or target[0] == '\\');
+    for ([_][]const u8{ if (absolute) "" else folder, target }) |path| {
+        var it = std.mem.tokenizeAny(u8, path, "/\\");
+        while (it.next()) |segment| {
+            if (std.mem.eql(u8, segment, ".")) continue;
+            if (std.mem.eql(u8, segment, "..")) {
+                out.items.len = std.mem.findScalarLast(u8, out.items, '/') orelse 0;
+                continue;
+            }
+            if (out.items.len != 0) out.appendAssumeCapacity('/');
+            out.appendSliceAssumeCapacity(segment);
+        }
+    }
+    return out.items;
+}
+
+/// The folder of a part, "" at the root.
+pub fn folderOf(name: []const u8) []const u8 {
+    return name[0 .. std.mem.findScalarLast(u8, name, '/') orelse 0];
+}
+
+/// An open part. Large, and it points into itself: it stays where it is.
+pub const Part = struct {
+    /// False: only `open` and `close` may be called, all else is undefined.
+    is_open: bool = false,
+    diag: *Diagnostics = undefined,
+    /// Bytes of its XML.
+    size: u64 = undefined,
+    entry: zipstream.EntryReader = undefined,
+    deflated: bool = undefined,
+    xml: xml.Reader = undefined,
+    /// The namespace of the root element. The elements of a part are told by
+    /// it, so that Strict and Transitional workbooks read alike.
+    ns: [256]u8 = undefined,
+    ns_len: usize = undefined,
+    window: [std.compress.flate.max_window_len]u8 = undefined,
+
+    /// `held`: what is read stays in memory.
+    pub fn open(p: *Part, gpa: Allocator, archive: *zipstream.Archive, name: []const u8, diag: *Diagnostics, options: *const Options, held: bool) Error!void {
+        diag.start(name);
+        const entry = find(archive, name) orelse return error.MissingPart;
+        if (entry.encrypted) return error.Encrypted;
+        p.deflated = switch (entry.method()) {
+            0 => false,
+            8 => true,
+            else => return error.UnsupportedCompression,
+        };
+        // The declared sizes suffice: no more is ever read or given out.
+        const size = entry.uncompressed_size;
+        if (size > options.max_part_bytes) return diag.over(.max_part_bytes);
+        if (size > ratio_from) {
+            const ratio = if (held) options.max_held_ratio else options.max_ratio;
+            if (size / @max(entry.compressed_size, 1) > ratio) return diag.over(if (held) .max_held_ratio else .max_ratio);
+        }
+        p.diag = diag;
+        p.size = size;
+        p.ns_len = 0;
+        p.entry.open(archive, entry, &p.window, .{ .max_output = size }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => error.ReadFailed,
+            else => error.DamagedZip,
+        };
+        p.xml = .init(gpa, p.entry.reader(), .{
+            .max_depth = 256,
+            .max_attribute_value = 1 << 20,
+            .max_tag_len = 2 << 20,
+            .max_open_bytes = 1 << 20,
+        });
+        p.is_open = true;
+    }
+
+    pub fn close(p: *Part) void {
+        if (!p.is_open) return;
+        p.is_open = false;
+        p.xml.deinit();
+        p.entry.deinit();
+    }
+
+    pub fn over(p: *Part, limit: Limit) error{LimitExceeded} {
+        p.diag.offset = p.xml.offset();
+        return p.diag.over(limit);
+    }
+
+    /// A value that cannot be.
+    pub fn malformed(p: *Part) error{MalformedPart} {
+        p.diag.offset = p.xml.offset();
+        return error.MalformedPart;
+    }
+
+    fn fail(p: *Part, e: xml.reader.Error) Error {
+        p.diag.offset = p.xml.offset();
+        switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedEncoding => return error.UnsupportedEncoding,
+            error.ReadFailed => {
+                if (p.entry.crcMismatch()) return error.ChecksumMismatch;
+                if (p.deflated) if (p.entry.decompress.err) |inner| if (inner != error.ReadFailed) return error.DamagedZip;
+                return error.ReadFailed;
+            },
+            error.MaxDepthExceeded,
+            error.TooManyAttributes,
+            error.NameTooLong,
+            error.AttributeValueTooLong,
+            error.TagTooLong,
+            error.OpenElementsTooLarge,
+            => {
+                p.diag.xml = e;
+                return p.diag.over(.xml);
+            },
+            else => {
+                p.diag.xml = e;
+                return error.MalformedPart;
+            },
+        }
+    }
+
+    pub fn next(p: *Part) Error!xml.reader.Event {
+        return p.xml.next() catch |e| p.fail(e);
+    }
+
+    /// Read to the end of the innermost open element.
+    pub fn skip(p: *Part) Error!void {
+        p.xml.skipElement() catch |e| return p.fail(e);
+    }
+
+    /// The next child of the innermost open element, or null once that has
+    /// ended. The child is to be read to its end (`skip`) before the next call.
+    /// Text between the children is passed over.
+    pub fn child(p: *Part) Error!?xml.reader.ElementStart {
+        while (true) switch (try p.next()) {
+            .element_start => |e| return e,
+            .element_end => return null,
+            .end_of_document => return null,
+            else => {},
+        };
+    }
+
+    /// The root element, whose namespace becomes that of the part.
+    pub fn root(p: *Part) Error!xml.reader.ElementStart {
+        const e = (try p.child()) orelse return p.malformed();
+        if (e.name.uri.len > p.ns.len) return p.malformed();
+        @memcpy(p.ns[0..e.name.uri.len], e.name.uri);
+        p.ns_len = e.name.uri.len;
+        return e;
+    }
+
+    /// Is this an element of the part's own namespace called `local`?
+    pub fn is(p: *const Part, name: xml.reader.Name, local: []const u8) bool {
+        return name.is(p.ns[0..p.ns_len], local);
+    }
+
+    /// After the root's end: nothing but the end of the document may follow,
+    /// and the checksum of the whole must be right.
+    pub fn finish(p: *Part) Error!void {
+        while (true) switch (try p.next()) {
+            .end_of_document => return,
+            else => {},
+        };
+    }
+};
+
+/// `xsd:boolean`; null for anything else.
+pub fn parseBool(s: []const u8) ?bool {
+    for ([_][]const u8{ "1", "true" }) |t| if (std.ascii.eqlIgnoreCase(s, t)) return true;
+    for ([_][]const u8{ "0", "false" }) |f| if (std.ascii.eqlIgnoreCase(s, f)) return false;
+    return null;
+}
+
+/// White space as XML has it.
+pub fn trim(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
+/// Digits only, white space around them allowed. A number too large for the
+/// type is `maxInt`.
+pub fn parseUnsigned(comptime T: type, s: []const u8) ?T {
+    const t = trim(s);
+    if (t.len == 0) return null;
+    var n: T = 0;
+    for (t) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        n = n *| 10 +| (c - '0');
+    }
+    return n;
+}
+
+test "targets of relationships" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_][3][]const u8{
+        .{ "xl", "worksheets/sheet1.xml", "xl/worksheets/sheet1.xml" },
+        .{ "xl", "/xl/worksheets/sheet1.xml", "xl/worksheets/sheet1.xml" },
+        .{ "xl/worksheets", "../tables/t.xml", "xl/tables/t.xml" },
+        .{ "xl/a", ".././../x.xml", "x.xml" },
+        .{ "", "xl/workbook.xml", "xl/workbook.xml" },
+        .{ "xl", "../../../x", "x" },
+        .{ "xl", "worksheets\\sheet1.xml", "xl/worksheets/sheet1.xml" },
+        .{ "xl", "", "xl" },
+        .{ "", "", "" },
+    };
+    for (cases) |c| try std.testing.expectEqualStrings(c[2], try resolve(arena.allocator(), c[0], c[1]));
+    try std.testing.expectEqualStrings("xl/worksheets", folderOf("xl/worksheets/sheet1.xml"));
+    try std.testing.expectEqualStrings("", folderOf("workbook.xml"));
+}
+
+test "values of attributes" {
+    try std.testing.expectEqual(@as(?bool, true), parseBool("TRUE"));
+    try std.testing.expectEqual(@as(?bool, false), parseBool("0"));
+    try std.testing.expectEqual(@as(?bool, null), parseBool("2"));
+    try std.testing.expectEqual(@as(?u32, 17), parseUnsigned(u32, " 17\n"));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseUnsigned(u32, "4294967296000"));
+    for ([_][]const u8{ "", " ", "-1", "+1", "1.0", "1 1", "x" }) |s|
+        try std.testing.expectEqual(@as(?u32, null), parseUnsigned(u32, s));
+}

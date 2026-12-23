@@ -6,6 +6,20 @@ rules for `_xHHHH_` escapes, the serial numbers of dates, the parts of a
 package and the order of a sheet's elements, and in the tests XML fragments as
 its comparison files have them. The code is written anew in Zig.
 
+calamine (https://github.com/tafia/calamine), version 0.40.0, commit
+b42945c9723513867e1242ab371db36a312ea0cf, MIT. Taken from it: what the reader
+does with each kind of cell, relationship and malformed value (SPEC.md says
+where it differs); in `src/reader_test.zig` parts shortened from its test
+files; in `src/testdata/books` twenty of its test workbooks, unchanged, and
+beside each what it reads from it (`.tsv`). The code is written anew in Zig.
+`tools/calamine` links the crate for comparison; nothing links it into the
+module.
+
+`src/testdata/books/openpyxl.xlsx` and `xlsxwriter.xlsx` were made by
+`tools/compare.py` with openpyxl 3.1.5 (MIT) and XlsxWriter 3.3.7
+(BSD-2-Clause), and the two `-libreoffice.xlsx` by LibreOffice from them; their
+content is this repository's.
+
 Read for the design only, nothing copied: excelize (commit
 30314067d6e36ecda003ab992557e300bc5d0f91, BSD-3-Clause; the stream writer,
 limits) and rust_xlsxwriter (commit 57d33da3c8a215a08f68e876441549e63235c869,
@@ -40,3 +54,29 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+calamine's license:
+
+The MIT License (MIT)
+
+Copyright (c) 2016 Johann Tuffe
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

@@ -5,7 +5,8 @@
 //! `xlsx-text`: any valid UTF-8 written as a cell's text and read back by a
 //! decoder of our own that works left to right. `xlsx-row`: any cells, hostile
 //! strings among them; the writer takes or refuses them, an XML parser reads every
-//! part, a taken row has its cells and a refused one left nothing.
+//! part, a taken row has its cells and a refused one left nothing. Those of the
+//! reader are in `fuzz_read_test.zig`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -15,6 +16,7 @@ const readPart = @import("writer_test.zig").readPart;
 const text = @import("text.zig");
 const cell = @import("cell.zig");
 const writer = @import("writer.zig");
+const read = @import("fuzz_read_test.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
 /// Pieces the escaping is about, so that they meet often.
@@ -27,7 +29,7 @@ const pieces = [_][]const u8{
     "%",    "#",    "%4", "https://", "=",  "-", "\u{FFFE}", "\u{FFFF}", "\u{1F600}", "]]>",
 };
 
-fn draw(comptime S: type, src: *S, buf: []u8) []u8 {
+pub fn draw(comptime S: type, src: *S, buf: []u8) []u8 {
     var n: usize = 0;
     for (0..src.index(24)) |_| {
         const p = pieces[src.index(pieces.len)];
@@ -213,6 +215,9 @@ test "fuzz driver: XLSX_FUZZ" {
     try fuzz_driver.runAll(.{
         .{ textTarget, .{ .prefix = "XLSX_FUZZ", .name = "xlsx-text" } },
         .{ rowTarget, .{ .prefix = "XLSX_FUZZ", .name = "xlsx-row" } },
+        .{ read.roundTarget, .{ .prefix = "XLSX_FUZZ", .name = "xlsx-round" } },
+        .{ read.partsTarget, .{ .prefix = "XLSX_FUZZ", .name = "xlsx-parts" } },
+        .{ read.zipTarget, .{ .prefix = "XLSX_FUZZ", .name = "xlsx-zip" } },
     });
 }
 

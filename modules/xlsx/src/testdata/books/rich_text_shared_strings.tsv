@@ -1,0 +1,7 @@
+sheet	0	Feuil1	visible	worksheet
+cell	0	A1	s	test1
+cell	0	A2	s	test2 other
+cell	0	A3	s	test3 aaa
+cell	0	A4	s	test4
+sheet	1	Feuil2	visible	worksheet
+sheet	2	Feuil3	visible	worksheet

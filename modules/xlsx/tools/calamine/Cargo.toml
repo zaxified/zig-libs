@@ -1,0 +1,17 @@
+[package]
+name = "calamine-side"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+calamine = { git = "https://github.com/tafia/calamine", rev = "b42945c9723513867e1242ab371db36a312ea0cf" }
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# Keep this out of any enclosing workspace.
+[workspace]

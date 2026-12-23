@@ -1,0 +1,1113 @@
+// SPDX-License-Identifier: MIT
+// The behaviour follows calamine (MIT, commit
+// b42945c9723513867e1242ab371db36a312ea0cf); see ../NOTICE. Where it does not:
+// ../SPEC.md, "What differs from calamine".
+
+//! The reader: a workbook's sheets row by row. Nothing of a sheet stays in
+//! memory but the row at hand.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const zipstream = @import("zipstream");
+const xml = @import("xml");
+const cell = @import("cell.zig");
+const container = @import("container.zig");
+const numfmt = @import("numfmt.zig");
+const parts = @import("part.zig");
+const styles = @import("styles.zig");
+const text = @import("text.zig");
+
+const Part = parts.Part;
+const Error = parts.Error;
+const Diagnostics = parts.Diagnostics;
+const Options = parts.Options;
+const Shows = numfmt.Shows;
+const Value = cell.Value;
+const StyleId = styles.StyleId;
+const trim = parts.trim;
+
+pub const Visibility = enum {
+    visible,
+    /// Shown again from the menu.
+    hidden,
+    /// Shown again only by a program.
+    very_hidden,
+};
+
+pub const SheetKind = enum { worksheet, chart, dialog, macro, other };
+
+pub const SheetInfo = struct {
+    name: []const u8,
+    visibility: Visibility,
+    /// Only a worksheet has rows to read.
+    kind: SheetKind,
+    /// The part's name in the archive; "" when the workbook does not say it.
+    part: []const u8,
+};
+
+/// A formula, without the leading `=`, as the file has it.
+pub const Formula = struct {
+    /// "" for a cell that shares the formula of another one: see `shared`.
+    text: []const u8,
+    /// The number of a formula that several cells share. The first of them has
+    /// the text; in the others its relative references are to be shifted.
+    shared: ?u32 = null,
+    /// The cells it is for, with an array formula and the first of a shared one.
+    range: ?cell.Range = null,
+};
+
+/// A cell of a row. Its slices are valid until the next call of
+/// `SheetReader.next` or `SheetReader.finish`.
+pub const ReadCell = struct {
+    /// Counted from 0.
+    col: u32,
+    /// `.empty` for a cell that has only a style, or a formula without a value.
+    /// Numbers are `.float`, or a day or a time where the format shows one.
+    /// Never `.number` or `.link`.
+    value: Value = .empty,
+    /// What is stored, when it is a number: for a date the day's number and the
+    /// time as its fraction, whatever part of it the format shows.
+    number: ?f64 = null,
+    /// What the file has between `<v>` and `</v>`, for a cell that is not a text.
+    raw: []const u8 = "",
+    style: StyleId = .default,
+    /// What the cell's number format shows, whatever the value is.
+    shows: Shows = .number,
+    /// The value is not what the cell says it is, and an import should mark it:
+    /// a `.text` where a number, a boolean or a day is declared, or a `.float`
+    /// under a format of days where the number names no day.
+    misfit: bool = false,
+    formula: ?Formula = null,
+};
+
+/// `cells` and all it holds is valid until the next call of `SheetReader.next`
+/// or `SheetReader.finish`.
+pub const Row = struct {
+    /// Counted from 0. Rows without cells may be missing. A file made by a
+    /// spreadsheet has its rows in order; nothing here makes sure of it.
+    index: u32,
+    /// Only the cells the file has, by ascending column, no column twice.
+    cells: []const ReadCell,
+    /// Hidden by hand or by a filter.
+    hidden: bool,
+    /// Depth in the outline.
+    outline: u3,
+};
+
+pub const ReadLink = struct {
+    range: cell.Range,
+    /// The address as the file has it, percent-encoded; "" for a place in the
+    /// workbook. Whether it is safe to open is the caller's question.
+    url: []const u8,
+    /// A place in the workbook (`Sheet2!A1`), or the part after `#`.
+    location: []const u8,
+};
+
+/// What stands in the file behind the rows. Valid until `SheetReader.close`.
+pub const Extras = struct {
+    /// Merged cells; the value is in the first one.
+    merged: []const cell.Range = &.{},
+    links: []const ReadLink = &.{},
+    /// The autofilter's range, header included.
+    filter: ?cell.Range = null,
+    /// Merged cells, links and filters left out because they name no cells.
+    skipped: u32 = 0,
+};
+
+/// Text that lives as long as the book or the sheet, within a limit.
+const Keep = struct {
+    arena: std.heap.ArenaAllocator,
+    left: usize,
+    limit: parts.Limit,
+
+    fn init(gpa: Allocator, max: usize, limit: parts.Limit) Keep {
+        return .{ .arena = .init(gpa), .left = max, .limit = limit };
+    }
+
+    fn dupe(k: *Keep, p: *Part, s: []const u8) Error![]const u8 {
+        if (s.len > k.left) return p.over(k.limit);
+        k.left -= s.len;
+        return k.arena.allocator().dupe(u8, s);
+    }
+};
+
+/// The shared strings: one buffer, and where each string ends.
+const Strings = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    ends: std.ArrayList(usize) = .empty,
+
+    fn deinit(s: *Strings, gpa: Allocator) void {
+        s.bytes.deinit(gpa);
+        s.ends.deinit(gpa);
+        s.* = .{};
+    }
+
+    fn get(s: *const Strings, i: usize) ?[]const u8 {
+        if (i >= s.ends.items.len) return null;
+        return s.bytes.items[if (i == 0) 0 else s.ends.items[i - 1]..s.ends.items[i]];
+    }
+};
+
+/// The shared string being read, as `RowText` is the cell's text being read.
+const StringSink = struct {
+    gpa: Allocator,
+    out: *Strings,
+    from: usize,
+    max_text: usize,
+    max_bytes: usize,
+
+    fn append(s: *StringSink, p: *Part, bytes: []const u8) Error!void {
+        if (bytes.len > s.max_text -| s.value().len) return p.over(.max_text);
+        if (bytes.len > s.max_bytes -| s.out.bytes.items.len) return p.over(.max_string_bytes);
+        try s.out.bytes.appendSlice(s.gpa, bytes);
+    }
+
+    fn value(s: *StringSink) []u8 {
+        return s.out.bytes.items[s.from..];
+    }
+
+    fn shrink(s: *StringSink, len: usize) void {
+        s.out.bytes.items.len = s.from + len;
+    }
+};
+
+/// The texts of one row. A buffer that has become too small is kept until the
+/// row's end, so that what was given out of it stays where it is.
+const RowText = struct {
+    gpa: Allocator,
+    max_text: usize,
+    max_bytes: usize,
+    buf: []u8 = &.{},
+    /// The value being read is `buf[from..end]`.
+    from: usize = 0,
+    end: usize = 0,
+    /// Bytes in `retired`.
+    before: usize = 0,
+    retired: std.ArrayList([]u8) = .empty,
+
+    fn deinit(t: *RowText) void {
+        t.reset();
+        t.retired.deinit(t.gpa);
+        t.gpa.free(t.buf);
+    }
+
+    fn reset(t: *RowText) void {
+        for (t.retired.items) |b| t.gpa.free(b);
+        t.retired.clearRetainingCapacity();
+        t.from = 0;
+        t.end = 0;
+        t.before = 0;
+    }
+
+    fn begin(t: *RowText) void {
+        t.from = t.end;
+    }
+
+    fn append(t: *RowText, p: *Part, bytes: []const u8) Error!void {
+        if (bytes.len > t.max_text -| (t.end - t.from)) return p.over(.max_text);
+        if (bytes.len > t.max_bytes -| (t.before + t.end)) return p.over(.max_row_bytes);
+        if (bytes.len > t.buf.len - t.end) try t.grow(bytes.len);
+        @memcpy(t.buf[t.end..][0..bytes.len], bytes);
+        t.end += bytes.len;
+    }
+
+    fn grow(t: *RowText, more: usize) Allocator.Error!void {
+        const kept = t.end - t.from;
+        const size = @max(4096, t.buf.len *| 2, (kept + more) *| 2);
+        try t.retired.ensureUnusedCapacity(t.gpa, 1);
+        const buf = try t.gpa.alloc(u8, size);
+        @memcpy(buf[0..kept], t.buf[t.from..t.end]);
+        t.retired.appendAssumeCapacity(t.buf);
+        t.before += t.from;
+        t.buf = buf;
+        t.from = 0;
+        t.end = kept;
+    }
+
+    fn value(t: *RowText) []u8 {
+        return t.buf[t.from..t.end];
+    }
+
+    fn shrink(t: *RowText, len: usize) void {
+        t.end = t.from + len;
+    }
+};
+
+/// The text of the element just started, up to its end; elements in it are
+/// passed over.
+fn readContent(p: *Part, sink: anytype) Error!void {
+    while (true) switch (try p.next()) {
+        .text, .cdata => |t| try sink.append(p, t.bytes),
+        .element_start => try p.skip(),
+        .element_end, .end_of_document => return,
+        else => {},
+    };
+}
+
+/// A `<t>`: its ends are trimmed unless it says otherwise, as calamine does.
+fn readT(p: *Part, sink: anytype, start: xml.reader.ElementStart) Error!void {
+    var preserve = false;
+    for (start.attributes) |a| {
+        if (std.mem.eql(u8, a.local, "space") and std.mem.eql(u8, a.uri, xml.xml_ns)) preserve = std.mem.eql(u8, a.value, "preserve");
+    }
+    const from = sink.value().len;
+    try readContent(p, sink);
+    const got = sink.value()[from..];
+    if (got.len == 0) return;
+    const kept: []const u8 = if (preserve) got else trim(got);
+    @memmove(got[0..kept.len], kept);
+    sink.shrink(from + text.decode(got[0..kept.len]).len);
+}
+
+/// An `<si>` or an `<is>`: one text, or runs of text that make up one. Their
+/// looks and the reading aids of East Asian text (`<rPh>`) are left out.
+fn readString(p: *Part, sink: anytype) Error!void {
+    while (try p.child()) |e| {
+        if (p.is(e.name, "t")) {
+            try readT(p, sink, e);
+        } else if (p.is(e.name, "r")) {
+            while (try p.child()) |inner| {
+                if (p.is(inner.name, "t")) try readT(p, sink, inner) else try p.skip();
+            }
+        } else try p.skip();
+    }
+}
+
+const Relationship = struct {
+    /// The last segment of its type: `worksheet`.
+    kind: []const u8,
+    target: []const u8,
+    external: bool,
+};
+
+const Relationships = std.StringHashMapUnmanaged(Relationship);
+
+/// The relationships an open part lists, their texts in `keep`.
+fn readRelationships(p: *Part, keep: *Keep) Error!Relationships {
+    var list: Relationships = .empty;
+    _ = try p.root();
+    while (try p.child()) |e| : (try p.skip()) {
+        if (!p.is(e.name, "Relationship")) continue;
+        const id = e.attr("", "Id") orelse continue;
+        const target = e.attr("", "Target") orelse continue;
+        const kind = e.attr("", "Type") orelse continue;
+        const mode = e.attr("", "TargetMode") orelse "";
+        const own_id = try keep.dupe(p, id);
+        try list.put(keep.arena.allocator(), own_id, .{
+            .kind = try keep.dupe(p, kind[if (std.mem.findScalarLast(u8, kind, '/')) |i| i + 1 else 0..]),
+            .target = try keep.dupe(p, target),
+            .external = std.ascii.eqlIgnoreCase(mode, "External"),
+        });
+    }
+    try p.finish();
+    return list;
+}
+
+/// The part with the relationships of `name`.
+fn relationshipsPart(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    const folder = parts.folderOf(name);
+    const base = if (folder.len == 0) name else name[folder.len + 1 ..];
+    return arena.print("{s}{s}_rels/{s}.rels", .{ folder, if (folder.len == 0) "" else "/", base });
+}
+
+/// A cell format: the style, and what its number format shows.
+const Format = struct { style: styles.Style, shows: Shows };
+
+/// A workbook opened for reading. Memory: the archive's directory, the names,
+/// the shared strings and the styles; each open sheet has its own besides.
+///
+/// Sheets open at the same time do not disturb one another, and each may be read
+/// by a thread of its own when the allocator and the source may be used from
+/// several threads. All other calls, `openSheet` and `SheetReader.close`
+/// included, are for one thread at a time; `sheets`, `style` and `formatCode`
+/// may be used from any thread while no other call runs.
+pub const Reader = struct {
+    gpa: Allocator,
+    options: Options,
+    archive: zipstream.Archive,
+    keep: Keep,
+    /// In the order of the tabs.
+    sheets: []const SheetInfo = &.{},
+    date_system: cell.DateSystem = .excel_1900,
+
+    strings_part: []const u8 = "",
+    styles_part: []const u8 = "",
+    /// The two below are filled in.
+    loaded: bool = false,
+    strings: Strings = .{},
+    style_keep: Keep,
+    formats: []const Format = &.{},
+
+    /// Finds the workbook and lists its sheets; the shared strings and the
+    /// styles are read by the first `openSheet`. `source` (`FileSource`,
+    /// `MemorySource` or your own) must outlive the reader.
+    pub fn init(gpa: Allocator, source: zipstream.Source, options: Options) Error!Reader {
+        var unused: Diagnostics = .{};
+        const diag = options.diagnostics orelse &unused;
+        diag.start("");
+        const kind = try container.identify(source);
+        switch (kind) {
+            .encrypted => return error.Encrypted,
+            .xls => return error.XlsFile,
+            .zip, .other => {},
+        }
+        var r: Reader = .{
+            .gpa = gpa,
+            .options = options,
+            .archive = undefined,
+            .keep = .init(gpa, options.max_workbook_bytes, .max_workbook_bytes),
+            .style_keep = .init(gpa, options.max_workbook_bytes, .max_workbook_bytes),
+        };
+        // 0 is no limit there.
+        const max_parts = @max(options.max_parts, 1);
+        r.archive.initSource(gpa, source, .{ .max_entries = max_parts }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => error.ReadFailed,
+            error.ZipTooManyEntries => diag.over(.max_parts),
+            error.ZipNoEndRecord => if (kind == .zip) error.DamagedZip else error.NotZip,
+            else => error.DamagedZip,
+        };
+        errdefer r.archive.deinit();
+        errdefer r.keep.arena.deinit();
+        const p = try gpa.create(Part);
+        defer gpa.destroy(p);
+        p.is_open = false;
+        try r.readBook(p, diag);
+        return r;
+    }
+
+    /// Every sheet must have been closed.
+    pub fn deinit(r: *Reader) void {
+        r.strings.deinit(r.gpa);
+        r.style_keep.arena.deinit();
+        r.keep.arena.deinit();
+        r.archive.deinit();
+        r.* = undefined;
+    }
+
+    /// The sheet with exactly this name, for `openSheet`.
+    pub fn findSheet(r: *const Reader, name: []const u8) ?usize {
+        for (r.sheets, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
+        return null;
+    }
+
+    /// The style of a cell, as far as this module knows styles. Its format code
+    /// is valid until `deinit`.
+    pub fn style(r: *const Reader, id: StyleId) styles.Style {
+        const i = @backingInt(id);
+        return if (i < r.formats.len) r.formats[i].style else .{};
+    }
+
+    /// The number format's code, valid until `deinit`; null for one of the
+    /// built-in formats that differ from language to language.
+    pub fn formatCode(r: *const Reader, id: StyleId) ?[]const u8 {
+        return switch (r.style(id).format) {
+            .general => "General",
+            .builtin => |n| numfmt.builtinCode(n),
+            .code => |c| c,
+        };
+    }
+
+    fn open(r: *Reader, p: *Part, name: []const u8, diag: *Diagnostics) Error!void {
+        return p.open(r.gpa, &r.archive, name, diag, &r.options, true);
+    }
+
+    fn readBook(r: *Reader, p: *Part, diag: *Diagnostics) Error!void {
+        const arena = r.keep.arena.allocator();
+        const book_part = part: {
+            r.open(p, "_rels/.rels", diag) catch |e| return if (e == error.MissingPart) error.NotAWorkbook else e;
+            defer p.close();
+            var list = try readRelationships(p, &r.keep);
+            var it = list.valueIterator();
+            while (it.next()) |rel| {
+                if (std.mem.eql(u8, rel.kind, "officeDocument") and !rel.external)
+                    break :part try parts.resolve(arena, "", rel.target);
+            }
+            return error.NotAWorkbook;
+        };
+        if (std.ascii.endsWithIgnoreCase(book_part, ".bin")) return error.XlsbFile;
+        const folder = parts.folderOf(book_part);
+
+        var rels: Relationships = .empty;
+        if (r.open(p, try relationshipsPart(arena, book_part), diag)) {
+            defer p.close();
+            rels = try readRelationships(p, &r.keep);
+        } else |e| if (e != error.MissingPart) return e;
+        var it = rels.valueIterator();
+        while (it.next()) |rel| {
+            if (rel.external) continue;
+            if (std.mem.eql(u8, rel.kind, "sharedStrings")) r.strings_part = try parts.resolve(arena, folder, rel.target);
+            if (std.mem.eql(u8, rel.kind, "styles")) r.styles_part = try parts.resolve(arena, folder, rel.target);
+        }
+
+        try r.open(p, book_part, diag);
+        defer p.close();
+        var sheets: std.ArrayList(SheetInfo) = .empty;
+        if (!p.is((try p.root()).name, "workbook")) return error.NotAWorkbook;
+        while (try p.child()) |e| {
+            if (p.is(e.name, "sheets")) {
+                while (try p.child()) |s| : (try p.skip()) {
+                    if (!p.is(s.name, "sheet")) continue;
+                    if (sheets.items.len >= r.options.max_sheets) return p.over(.max_sheets);
+                    try sheets.append(arena, try r.sheetInfo(p, s, rels, folder));
+                }
+                continue;
+            }
+            if (p.is(e.name, "workbookPr")) {
+                const flag = parts.parseBool(e.attr("", "date1904") orelse "0") orelse false;
+                r.date_system = if (flag) .excel_1904 else .excel_1900;
+            }
+            try p.skip();
+        }
+        try p.finish();
+        r.sheets = sheets.items;
+    }
+
+    fn sheetInfo(r: *Reader, p: *Part, e: xml.reader.ElementStart, rels: Relationships, folder: []const u8) Error!SheetInfo {
+        var info: SheetInfo = .{ .name = "", .visibility = .visible, .kind = .other, .part = "" };
+        for (e.attributes) |a| {
+            if (a.uri.len != 0) {
+                // `r:id`: the namespace has a Strict and a Transitional name.
+                if (!std.mem.eql(u8, a.local, "id")) continue;
+                const rel = rels.get(a.value) orelse continue;
+                const kinds = [_]struct { []const u8, SheetKind }{
+                    .{ "worksheet", .worksheet }, .{ "chartsheet", .chart },       .{ "dialogsheet", .dialog },
+                    .{ "xlMacrosheet", .macro },  .{ "xlIntlMacrosheet", .macro },
+                };
+                for (kinds) |k| {
+                    if (std.mem.eql(u8, rel.kind, k[0])) info.kind = k[1];
+                }
+                if (!rel.external) info.part = try parts.resolve(r.keep.arena.allocator(), folder, rel.target);
+            } else if (std.mem.eql(u8, a.local, "name")) {
+                info.name = try r.keep.dupe(p, a.value);
+            } else if (std.mem.eql(u8, a.local, "state")) {
+                if (std.mem.eql(u8, a.value, "hidden")) info.visibility = .hidden;
+                if (std.mem.eql(u8, a.value, "veryHidden")) info.visibility = .very_hidden;
+            }
+        }
+        return info;
+    }
+
+    /// What all sheets need, once.
+    fn load(r: *Reader, p: *Part, diag: *Diagnostics) Error!void {
+        if (r.loaded) return;
+        errdefer {
+            r.strings.deinit(r.gpa);
+            r.formats = &.{};
+            r.style_keep.arena.deinit();
+            r.style_keep = .init(r.gpa, r.options.max_workbook_bytes, .max_workbook_bytes);
+        }
+        // Either may be missing: a cell that needs a string that is not there says so.
+        if (r.strings_part.len != 0) if (r.open(p, r.strings_part, diag)) {
+            defer p.close();
+            try r.readStrings(p);
+        } else |e| if (e != error.MissingPart) return e;
+        if (r.styles_part.len != 0) if (r.open(p, r.styles_part, diag)) {
+            defer p.close();
+            try r.readStyles(p);
+        } else |e| if (e != error.MissingPart) return e;
+        r.loaded = true;
+    }
+
+    fn readStrings(r: *Reader, p: *Part) Error!void {
+        const s = &r.strings;
+        _ = try p.root();
+        while (try p.child()) |e| {
+            if (!p.is(e.name, "si")) {
+                try p.skip();
+                continue;
+            }
+            // An empty one counts too: the cells go by the number.
+            if (s.ends.items.len >= r.options.max_strings) return p.over(.max_strings);
+            var sink: StringSink = .{
+                .gpa = r.gpa,
+                .out = s,
+                .from = s.bytes.items.len,
+                .max_text = r.options.max_text,
+                .max_bytes = r.options.max_string_bytes,
+            };
+            try readString(p, &sink);
+            try s.ends.append(r.gpa, s.bytes.items.len);
+        }
+        try p.finish();
+    }
+
+    fn readStyles(r: *Reader, p: *Part) Error!void {
+        const arena = r.style_keep.arena.allocator();
+        const max = @min(r.options.max_styles, 65_536);
+        const Xf = struct { format: u32, font: u32, quote: bool, wrap: bool = false, indent: u8 = 0 };
+        const Font = struct { bold: bool = false, strike: bool = false };
+        var codes: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        var fonts: std.ArrayList(Font) = .empty;
+        var xfs: std.ArrayList(Xf) = .empty;
+        _ = try p.root();
+        while (try p.child()) |group| {
+            if (p.is(group.name, "numFmts")) {
+                while (try p.child()) |e| : (try p.skip()) {
+                    if (!p.is(e.name, "numFmt")) continue;
+                    const id = parts.parseUnsigned(u32, e.attr("", "numFmtId") orelse continue) orelse continue;
+                    const code = e.attr("", "formatCode") orelse continue;
+                    if (codes.count() >= max) return p.over(.max_styles);
+                    try codes.put(arena, id, try r.style_keep.dupe(p, code));
+                }
+            } else if (p.is(group.name, "fonts")) {
+                while (try p.child()) |e| {
+                    if (!p.is(e.name, "font")) {
+                        try p.skip();
+                        continue;
+                    }
+                    if (fonts.items.len >= max) return p.over(.max_styles);
+                    var font: Font = .{};
+                    while (try p.child()) |f| : (try p.skip()) {
+                        const on = parts.parseBool(f.attr("", "val") orelse "1") orelse true;
+                        if (p.is(f.name, "b")) font.bold = on;
+                        if (p.is(f.name, "strike")) font.strike = on;
+                    }
+                    try fonts.append(arena, font);
+                }
+            } else if (p.is(group.name, "cellXfs")) {
+                while (try p.child()) |e| {
+                    if (!p.is(e.name, "xf")) {
+                        try p.skip();
+                        continue;
+                    }
+                    if (xfs.items.len >= max) return p.over(.max_styles);
+                    var xf: Xf = .{
+                        .format = parts.parseUnsigned(u32, e.attr("", "numFmtId") orelse "0") orelse 0,
+                        .font = parts.parseUnsigned(u32, e.attr("", "fontId") orelse "0") orelse 0,
+                        .quote = parts.parseBool(e.attr("", "quotePrefix") orelse "0") orelse false,
+                    };
+                    while (try p.child()) |a| : (try p.skip()) {
+                        if (!p.is(a.name, "alignment")) continue;
+                        xf.wrap = parts.parseBool(a.attr("", "wrapText") orelse "0") orelse false;
+                        xf.indent = parts.parseUnsigned(u8, a.attr("", "indent") orelse "0") orelse 0;
+                    }
+                    try xfs.append(arena, xf);
+                }
+            } else try p.skip();
+        }
+        try p.finish();
+
+        const formats = try arena.alloc(Format, xfs.items.len);
+        for (formats, xfs.items) |*f, xf| {
+            const font: Font = if (xf.font < fonts.items.len) fonts.items[xf.font] else .{};
+            f.* = .{
+                .style = .{
+                    .bold = font.bold,
+                    .strike = font.strike,
+                    .wrap = xf.wrap,
+                    .indent = xf.indent,
+                    .quote_prefix = xf.quote,
+                },
+                .shows = .number,
+            };
+            // A code of the file's own wins over a format known by number.
+            if (codes.get(xf.format)) |code| {
+                if (std.ascii.eqlIgnoreCase(code, "General")) continue;
+                f.style.format = .{ .code = code };
+                f.shows = numfmt.classify(code);
+            } else if (xf.format != 0 and xf.format < styles.first_custom_format) {
+                f.style.format = .{ .builtin = @intCast(xf.format) };
+                f.shows = numfmt.classifyBuiltin(xf.format);
+            }
+        }
+        r.formats = formats;
+    }
+
+    /// Open a sheet of `sheets` for reading from its first row; `SheetReader.close`
+    /// ends it. Several may be open, also the same one more than once.
+    pub fn openSheet(r: *Reader, index: usize) Error!*SheetReader {
+        var unused: Diagnostics = .{};
+        const diag = r.options.diagnostics orelse &unused;
+        diag.start("");
+        if (index >= r.sheets.len) return error.NoSuchSheet;
+        const info = &r.sheets[index];
+        const s = try r.gpa.create(SheetReader);
+        errdefer r.gpa.destroy(s);
+        s.part.is_open = false;
+        try r.load(&s.part, diag);
+        diag.start("");
+        switch (info.kind) {
+            .worksheet => if (info.part.len == 0) return error.MissingPart,
+            .other => return if (info.part.len == 0) error.MissingPart else error.NotAWorksheet,
+            .chart, .dialog, .macro => return error.NotAWorksheet,
+        }
+        errdefer diag.* = s.diagnostics;
+        s.diagnostics = .{};
+        try s.start(r, info);
+        return s;
+    }
+};
+
+/// The rows of one sheet, from the first to the last.
+pub const SheetReader = struct {
+    book: *Reader,
+    info: *const SheetInfo,
+    /// Where and why `next` or `finish` failed.
+    diagnostics: Diagnostics,
+    part: Part,
+    /// The cells in use as the file declares them, which may be wrong or missing.
+    dimension: ?cell.Range,
+    /// Bytes of XML the sheet has, for a progress bar with `position`.
+    size: u64,
+    /// Filled in once `next` has given null, or by `finish`.
+    extras: Extras,
+
+    state: enum { rows, done, failed },
+    failure: Error,
+    /// The row after the last one.
+    next_row: u32,
+    cells: std.ArrayList(ReadCell),
+    text: RowText,
+    keep: Keep,
+    merged: std.ArrayList(cell.Range),
+    links: std.ArrayList(ReadLink),
+
+    fn start(s: *SheetReader, r: *Reader, info: *const SheetInfo) Error!void {
+        const o = &r.options;
+        try s.part.open(r.gpa, &r.archive, info.part, &s.diagnostics, o, false);
+        s.book = r;
+        s.info = info;
+        s.dimension = null;
+        s.size = s.part.size;
+        s.extras = .{};
+        s.state = .rows;
+        s.failure = undefined;
+        s.next_row = 0;
+        s.cells = .empty;
+        s.text = .{ .gpa = r.gpa, .max_text = o.max_text, .max_bytes = o.max_row_bytes };
+        s.keep = .init(r.gpa, o.max_link_bytes, .max_link_bytes);
+        s.merged = .empty;
+        s.links = .empty;
+        errdefer s.release();
+        if (!s.part.is((try s.part.root()).name, "worksheet")) return error.NotAWorksheet;
+        while (try s.part.child()) |e| {
+            if (s.part.is(e.name, "sheetData")) return;
+            try s.readOther(e);
+        }
+        try s.end();
+    }
+
+    fn release(s: *SheetReader) void {
+        s.part.close();
+        s.cells.deinit(s.book.gpa);
+        s.text.deinit();
+        s.keep.arena.deinit();
+    }
+
+    pub fn close(s: *SheetReader) void {
+        s.release();
+        s.book.gpa.destroy(s);
+    }
+
+    /// Bytes of the sheet's XML read so far, of `size`.
+    pub fn position(s: *const SheetReader) u64 {
+        return if (s.part.is_open and s.state == .rows) s.part.xml.offset() else s.size;
+    }
+
+    /// The next row the file has, valid until the next call. Null after the
+    /// last one: the sheet was then read to its end and its checksum was right.
+    /// Until then a damaged or cut file may still turn out to be one. An error
+    /// is final and comes again.
+    pub fn next(s: *SheetReader) Error!?Row {
+        return s.advance(false);
+    }
+
+    /// Pass over the rows that are left, for `extras`. What `next` gave is no
+    /// longer valid.
+    pub fn finish(s: *SheetReader) Error!void {
+        _ = try s.advance(true);
+    }
+
+    fn advance(s: *SheetReader, to_end: bool) Error!?Row {
+        switch (s.state) {
+            .rows => {},
+            .done => return null,
+            .failed => return s.failure,
+        }
+        return s.read(to_end) catch |e| {
+            s.state = .failed;
+            s.failure = e;
+            return e;
+        };
+    }
+
+    fn read(s: *SheetReader, to_end: bool) Error!?Row {
+        const p = &s.part;
+        if (to_end) {
+            // The rows' element is the innermost open one.
+            try p.skip();
+        } else while (try p.child()) |e| {
+            if (p.is(e.name, "row")) return try s.readRow(e);
+            try p.skip();
+        }
+        s.diagnostics.row = null;
+        while (try p.child()) |e| try s.readOther(e);
+        try s.end();
+        return null;
+    }
+
+    /// The root has ended.
+    fn end(s: *SheetReader) Error!void {
+        try s.part.finish();
+        s.part.close();
+        try s.resolveLinks();
+        s.extras.merged = s.merged.items;
+        s.extras.links = s.links.items;
+        s.state = .done;
+    }
+
+    fn readRow(s: *SheetReader, e: xml.reader.ElementStart) Error!Row {
+        const p = &s.part;
+        const o = &s.book.options;
+        s.text.reset();
+        s.cells.clearRetainingCapacity();
+        s.diagnostics.row = s.next_row;
+        var index: ?u32 = null;
+        var row: Row = .{ .index = undefined, .cells = undefined, .hidden = false, .outline = 0 };
+        for (e.attributes) |a| {
+            if (a.uri.len != 0) continue;
+            if (std.mem.eql(u8, a.local, "r")) {
+                const n = parts.parseUnsigned(u32, a.value) orelse return p.malformed();
+                if (n == 0) return p.malformed();
+                index = n - 1;
+                s.diagnostics.row = index;
+            } else if (std.mem.eql(u8, a.local, "hidden")) {
+                row.hidden = parts.parseBool(a.value) orelse false;
+            } else if (std.mem.eql(u8, a.local, "outlineLevel")) {
+                row.outline = @intCast(@min(parts.parseUnsigned(u8, a.value) orelse 0, 7));
+            }
+        }
+
+        var next_col: u32 = 0;
+        var sorted = true;
+        while (try p.child()) |c| {
+            if (!p.is(c.name, "c")) {
+                try p.skip();
+                continue;
+            }
+            const col = try s.readCell(c, &index, next_col);
+            if (col < next_col) sorted = false;
+            next_col = col + 1;
+        }
+        row.index = index orelse s.next_row;
+        if (row.index >= o.max_rows) return p.over(.max_rows);
+        s.next_row = row.index + 1;
+        if (!sorted) s.sortCells();
+        row.cells = s.cells.items;
+        return row;
+    }
+
+    /// By column; of two cells in one place the later one stays.
+    fn sortCells(s: *SheetReader) void {
+        const items = s.cells.items;
+        std.mem.sort(ReadCell, items, {}, struct {
+            fn less(_: void, a: ReadCell, b: ReadCell) bool {
+                return a.col < b.col;
+            }
+        }.less);
+        var n: usize = 0;
+        for (items, 0..) |c, i| {
+            if (i + 1 < items.len and items[i + 1].col == c.col) continue;
+            items[n] = c;
+            n += 1;
+        }
+        s.cells.items.len = n;
+    }
+
+    /// The `t=` of a cell.
+    const Kind = enum {
+        n,
+        s,
+        str,
+        inlineStr,
+        b,
+        e,
+        d,
+        unknown,
+    };
+
+    /// Appends the cell and gives its column. `row` is the row's number, which
+    /// a cell may bring when the row did not.
+    fn readCell(s: *SheetReader, start_tag: xml.reader.ElementStart, row: *?u32, next_col: u32) Error!u32 {
+        const p = &s.part;
+        const max_columns = s.book.options.max_columns;
+        var c: ReadCell = .{ .col = next_col };
+        var kind: Kind = .n;
+        var style: u32 = 0;
+        for (start_tag.attributes) |a| {
+            if (a.uri.len != 0 or a.local.len != 1) continue;
+            switch (a.local[0]) {
+                'r' => {
+                    if (a.value.len == 0) continue;
+                    const ref = cell.parseRef(a.value) orelse return p.malformed();
+                    c.col = ref.col orelse return p.malformed();
+                    if (row.* == null) row.* = ref.row;
+                },
+                's' => style = parts.parseUnsigned(u32, a.value) orelse 0,
+                't' => kind = std.meta.stringToEnum(Kind, a.value) orelse .unknown,
+                else => {},
+            }
+        }
+        if (c.col >= max_columns or s.cells.items.len >= max_columns) return p.over(.max_columns);
+        const formats = s.book.formats;
+        if (style >= formats.len) style = 0;
+        if (formats.len != 0) {
+            c.style = @fromBackingInt(@as(u16, @intCast(style)));
+            c.shows = formats[style].shows;
+        }
+
+        var raw: ?[]u8 = null;
+        var inline_text: ?[]const u8 = null;
+        while (try p.child()) |e| {
+            if (p.is(e.name, "v")) {
+                s.text.begin();
+                try readContent(p, &s.text);
+                raw = s.text.value();
+            } else if (p.is(e.name, "is")) {
+                s.text.begin();
+                try readString(p, &s.text);
+                inline_text = s.text.value();
+            } else if (p.is(e.name, "f")) {
+                c.formula = try s.readFormula(e);
+            } else try p.skip();
+        }
+        if (inline_text) |t| {
+            c.value = .{ .text = t };
+        } else if (kind != .inlineStr) if (raw) |v| try s.setValue(&c, kind, v);
+        try s.cells.append(s.book.gpa, c);
+        return c.col;
+    }
+
+    fn readFormula(s: *SheetReader, e: xml.reader.ElementStart) Error!Formula {
+        var f: Formula = .{ .text = "" };
+        if (e.attributes.len != 0) {
+            const kind = e.attr("", "t") orelse "";
+            if (std.mem.eql(u8, kind, "shared")) f.shared = parts.parseUnsigned(u32, e.attr("", "si") orelse "");
+            if (e.attr("", "ref")) |ref| f.range = cell.parseRange(ref);
+        }
+        s.text.begin();
+        try readContent(&s.part, &s.text);
+        f.text = s.text.value();
+        return f;
+    }
+
+    fn setValue(s: *SheetReader, c: *ReadCell, kind: Kind, v: []u8) Error!void {
+        if (kind == .str) {
+            c.value = .{ .text = text.decode(v) };
+            return;
+        }
+        const t = trim(v);
+        // An empty `<v>` is no value, whatever the type; so in calamine.
+        if (t.len == 0) return;
+        c.raw = v;
+        switch (kind) {
+            .str, .inlineStr => unreachable,
+            .s => {
+                const i = parts.parseUnsigned(usize, t) orelse return s.part.malformed();
+                c.value = .{ .text = s.book.strings.get(i) orelse return s.part.malformed() };
+                c.raw = "";
+                return;
+            },
+            .n => if (parseNumber(t)) |n| {
+                c.number = n;
+                c.value = valueOf(n, c.shows, s.book.date_system, s.book.options.time_unit) orelse float: {
+                    c.misfit = c.shows != .elapsed;
+                    break :float .{ .float = n };
+                };
+                return;
+            },
+            .b => if (parts.parseBool(t)) |on| {
+                c.value = .{ .boolean = on };
+                return;
+            },
+            .e => {
+                c.value = .{ .err = t };
+                return;
+            },
+            .d => if (cell.parseIso(t, s.book.options.time_unit)) |iso| {
+                const day, const time = iso;
+                c.value = if (day == null or (time != null and (c.shows == .time or c.shows == .elapsed)))
+                    .{ .time = time.? }
+                else if (time == null or c.shows == .date)
+                    .{ .date = day.? }
+                else
+                    .{ .datetime = .{ .date = day.?, .time = time.? } };
+                return;
+            },
+            .unknown => {},
+        }
+        c.value = .{ .text = v };
+        c.misfit = true;
+    }
+
+    /// A child of the sheet's root that is not its rows.
+    fn readOther(s: *SheetReader, e: xml.reader.ElementStart) Error!void {
+        const p = &s.part;
+        const gpa = s.keep.arena.allocator();
+        if (p.is(e.name, "dimension")) {
+            if (e.attr("", "ref")) |ref| s.dimension = cell.parseRange(ref);
+        } else if (p.is(e.name, "autoFilter")) {
+            s.extras.filter = cell.parseRange(e.attr("", "ref") orelse "");
+            if (s.extras.filter == null) s.extras.skipped +|= 1;
+        } else if (p.is(e.name, "mergeCells")) {
+            while (try p.child()) |m| : (try p.skip()) {
+                if (!p.is(m.name, "mergeCell")) continue;
+                const range = cell.parseRange(m.attr("", "ref") orelse "") orelse {
+                    s.extras.skipped +|= 1;
+                    continue;
+                };
+                if (s.merged.items.len >= s.book.options.max_merged) return p.over(.max_merged);
+                try s.merged.append(gpa, range);
+            }
+            return;
+        } else if (p.is(e.name, "hyperlinks")) {
+            while (try p.child()) |h| : (try p.skip()) {
+                if (!p.is(h.name, "hyperlink")) continue;
+                const range = cell.parseRange(h.attr("", "ref") orelse "") orelse {
+                    s.extras.skipped +|= 1;
+                    continue;
+                };
+                if (s.links.items.len >= s.book.options.max_links) return p.over(.max_links);
+                var link: ReadLink = .{ .range = range, .url = "", .location = "" };
+                for (h.attributes) |a| {
+                    // The relationship's id, until `resolveLinks`.
+                    if (a.uri.len != 0 and std.mem.eql(u8, a.local, "id")) link.url = try s.keep.dupe(p, a.value);
+                    if (a.uri.len == 0 and std.mem.eql(u8, a.local, "location")) link.location = try s.keep.dupe(p, a.value);
+                }
+                try s.links.append(gpa, link);
+            }
+            return;
+        }
+        try p.skip();
+    }
+
+    /// The addresses of the links are in a part of their own, read in the place
+    /// of the sheet's, which is closed.
+    fn resolveLinks(s: *SheetReader) Error!void {
+        const p = &s.part;
+        const gpa = s.book.gpa;
+        const any = for (s.links.items) |l| {
+            if (l.url.len != 0) break true;
+        } else false;
+        var rels: Relationships = .empty;
+        if (any) {
+            const name = try relationshipsPart(s.keep.arena.allocator(), s.info.part);
+            if (p.open(gpa, &s.book.archive, name, &s.diagnostics, &s.book.options, true)) {
+                defer p.close();
+                rels = try readRelationships(p, &s.keep);
+            } else |e| if (e != error.MissingPart) return e;
+        }
+        var n: usize = 0;
+        for (s.links.items) |l| {
+            var link = l;
+            if (l.url.len != 0) link.url = if (rels.get(l.url)) |rel| rel.target else "";
+            if (link.url.len == 0 and link.location.len == 0) {
+                s.extras.skipped +|= 1;
+                continue;
+            }
+            s.links.items[n] = link;
+            n += 1;
+        }
+        s.links.items.len = n;
+    }
+};
+
+/// A stored number as its format shows it; null when it names no day or no
+/// time of one.
+fn valueOf(n: f64, shows: Shows, system: cell.DateSystem, unit: cell.TimeUnit) ?Value {
+    switch (shows) {
+        .number => return .{ .float = n },
+        .elapsed => return if (n <= 1) .{ .time = cell.timeFromSerial(n, unit) catch return null } else null,
+        .time => return .{ .time = cell.timeFromSerial(n, unit) catch return null },
+        .date => return .{ .date = (cell.dateTimeFromSerial(n, system, unit) catch return null).date },
+        .datetime => {
+            if (cell.dateTimeFromSerial(n, system, unit)) |d| return .{ .datetime = d } else |_| {}
+            // Before the first day there is still a time.
+            if (system == .excel_1900 and n < 1) return .{ .time = cell.timeFromSerial(n, unit) catch return null };
+            return null;
+        },
+    }
+}
+
+/// A decimal number as XML Schema writes a double, without its `INF` and `NaN`.
+/// Null for anything else, and for one too large for a double.
+fn parseNumber(s: []const u8) ?f64 {
+    var i: usize = 0;
+    const negative = s[0] == '-';
+    if (negative or s[0] == '+') i += 1;
+    var mantissa: u64 = 0;
+    var digits: usize = 0;
+    var fraction: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+        mantissa = mantissa *% 10 +% (s[i] - '0');
+        digits += 1;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+            mantissa = mantissa *% 10 +% (s[i] - '0');
+            digits += 1;
+            fraction += 1;
+        }
+    }
+    if (digits == 0) return null;
+    // Up to 15 digits and a power of ten that a double holds exactly: one
+    // division gives the nearest double.
+    if (i == s.len and digits <= 15) {
+        const v = @as(f64, @floatFromInt(mantissa)) / powers_of_ten[fraction];
+        return if (negative) -v else v;
+    }
+    if (i < s.len) {
+        if (s[i] != 'e' and s[i] != 'E') return null;
+        i += 1;
+        if (i < s.len and (s[i] == '-' or s[i] == '+')) i += 1;
+        if (i == s.len) return null;
+        for (s[i..]) |c| if (!std.ascii.isDigit(c)) return null;
+    }
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
+const powers_of_ten: [16]f64 = .{ 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15 };
+
+test "numbers" {
+    const expect = std.testing.expectEqual;
+    for ([_][]const u8{
+        "0",               "1",                  "12.5",               "0.1",   "-7.25",           "+3",                     ".5",       "5.",
+        "1E-3",            "1.1000000000000001", "46023.520833333336", "1e300", "123456789012345", "1234567890123456789012", "4.9e-324", "0.30000000000000004",
+        "999999999999999", "0.000000000000001",  "-0.99999999999999",  "1e+5",
+    }) |s| try expect(try std.fmt.parseFloat(f64, s), parseNumber(s).?);
+    try std.testing.expect(std.math.signbit(parseNumber("-0").?));
+    for ([_][]const u8{ "-", "+", ".", "e5", "1e", "1e+", "1,5", "0x10", "1_000", "inf", "NaN", "INF", "1 2", "1e999", "--1", "1.2.3", "1e5.5", "1f", "1e5x" }) |s| {
+        errdefer std.debug.print("{s}\n", .{s});
+        try expect(@as(?f64, null), parseNumber(s));
+    }
+}
+
+test "what a number is under each format" {
+    const expect = std.testing.expectEqual;
+    const day: cell.Date = .{ .year = 2026, .month = 1, .day = 1 };
+    const noon: cell.Time = .{ .hour = 12 };
+    const n = 46023.5;
+    const of = struct {
+        fn of(v: f64, shows: Shows) ?Value {
+            return valueOf(v, shows, .excel_1900, .millisecond);
+        }
+    }.of;
+    try expect(Value{ .float = n }, of(n, .number).?);
+    try expect(Value{ .date = day }, of(n, .date).?);
+    try expect(Value{ .time = noon }, of(n, .time).?);
+    try expect(Value{ .datetime = .{ .date = day, .time = noon } }, of(n, .datetime).?);
+    try expect(@as(?Value, null), of(n, .elapsed));
+    try expect(Value{ .time = noon }, of(0.5, .elapsed).?);
+    try expect(Value{ .time = .{ .hour = 24 } }, of(1, .elapsed).?);
+    try expect(Value{ .time = .{ .hour = 24 } }, of(1, .time).?);
+    try expect(Value{ .time = noon }, of(0.5, .datetime).?);
+    try expect(@as(?Value, null), of(0.5, .date));
+    for ([_]Shows{ .date, .datetime }) |shows| for ([_]f64{ 60, -1, 3_000_000 }) |v| try expect(@as(?Value, null), of(v, shows));
+    try expect(@as(?Value, null), of(-0.5, .time));
+    try expect(@as(?Value, null), of(-0.5, .elapsed));
+    // Day 0 is one in the other system.
+    try expect(Value{ .datetime = .{ .date = .{ .year = 1904, .month = 1, .day = 1 }, .time = noon } }, valueOf(0.5, .datetime, .excel_1904, .second).?);
+}

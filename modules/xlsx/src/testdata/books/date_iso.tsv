@@ -1,0 +1,7 @@
+sheet	0	Sheet	visible	worksheet
+cell	0	A1	i	2021-01-01
+cell	0	A2	i	2021-01-01T10:10:10
+cell	0	A3	i	10:10:10
+cell	0	A4	s	This workbook contains datetime in ISO 8601
+cell	0	A5	s	Please, check source code of the file, if you resave it
+cell	0	A6	s	Created with openpyxl, see https://openpyxl.readthedocs.io/en/latest/datetime.html#using-the-iso-8601-format
