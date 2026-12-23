@@ -387,7 +387,7 @@ What a full IEC 60870-5-104 implementation has and this one does not (planned it
 
 ## Backlog / deferred
 
-- **No-panic sweep 2026-12-22 (LOW, not fixed):** `ft12.Framer.init` (`ft12.zig:277`) `std.debug.assert`s `buf.len >= max_frame_len`; a smaller buffer in ReleaseFast does not corrupt memory (the framer bounds-checks), but a frame larger than the buffer is never delivered.
+Nothing is open.
 
 ## Anchoring
 
