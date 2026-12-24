@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-23 (1020/1150, 130 eq) · src c6f2f6f605b712ed
+**Audit:** review 2026-11-13 · mutation 2026-12-23 (1071/1203, 132 eq) · src df2ca5e1d00089ed
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -666,6 +666,13 @@ under *Anchoring*.
   1 equivalent, 0 open. The first run left two further survivors, closed with tests (a `chunked` head over a bounded
   stream; a gzip-labelled stream announced as empty). Equivalent: dropping the `synthetic` condition on the HEAD
   answer, because a network answer to HEAD already has an empty body and no decoder.
+- **Source re-pin 2026-12-23 (no run, 6b455c0b173c8f2c → df2ca5e1d00089ed):** the merge of the fix for wiping an empty block (`zeroize.zig`, `hpack.zig` and their tests) into the branch of the four server defects. No mutant was run on those lines here.
+- **Delta mutation 2026-12-23 of the four server defects** (the server's own answer to `HEAD` on both protocols, a 1xx
+  status set by a handler, no `RST_STREAM` on a closed stream, a body there is no memory for): 53 mutants, 51 killed,
+  2 equivalent, 0 open. The first run left five survivors of the chosen test files: one was killed by the full suite, two
+  by new assertions (the answers sent before the request is read keep their text: the 503 for no buffers, the 500 for
+  unusable ones). Equivalent: `head_only` on the refusal of the asterisk-form under `CONNECT` (never a `HEAD`), and on the
+  414 of a path that does not fit the buffer for dot segments (`checkOriginPath` bounds it first).
 - **Delta mutation 2026-12-23 of the split into `mux.zig` and `h2_server.zig`** (the lines that were written or changed:
   `Gate`, `drain`, `checkHead`'s new option, admission, dispatch, detach, the once-per-connection checks, the end of a
   connection, the results of the seam functions on both sides): 129 mutants, 122 killed, 7 equivalent, 0 open. The first
@@ -886,21 +893,12 @@ HTTP/2 and over a connection with these semantics, made for the test.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
 `push` (`h2-push` of `bench-http`, 31.6 to 37.9 ns, 2026-12-23); the other HTTP/2 rows stayed within 1 % of the code before
-the move, and a server that only speaks HTTP/2 did not grow.
+the move, and a server that only speaks HTTP/2 did not grow. The server's own answers (2026-12-24) moved the same
+row by another 4.9 % (36.6 to 38.4 ns, 7 pairs, ranges apart) and no other: no line on its path changed and its functions
+kept their size, so the place of the code in the binary is the likely cause; that is not proven.
 
 ## Backlog / deferred
 
-- **Three defects of the HTTP/2 server, found by the octet corpus** (2026-12-23), to be fixed once for HTTP/2 and
-  HTTP/3 (`mux.zig`); each is recorded as it is in `src/h2_corpus_test.zig`, so the fix changes hashes there:
-  - an error the server answers by itself (400, 413, 415, 500, 501 ...) to a HEAD request carries its text as DATA
-    (RFC 9110 section 9.3.2: no content);
-  - a handler that sets a 1xx status gets it sent as the final head, with END_STREAM (RFC 9113 section 8.1: an interim
-    response never ends the stream);
-  - a response that fails after its head went out, while the request is still arriving, resets the stream twice, with
-    INTERNAL_ERROR and then with NO_ERROR (RFC 9113 section 5.1).
-- **A streamed body HTTP/2 has no memory for** (2026-12-23, by reading, beside those three): the handler's read fails, but
-  if the handler ignores that and answers, the head goes out and the stream gets neither an end nor a reset. Over a
-  session without `pump` the core resets it (`finishJob`); HTTP/2 kept its octets.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a

@@ -70,11 +70,10 @@ test "alt_svc: absent by default, never on 100 Continue, and a value bind would 
 }
 
 fn switching(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-    rw.setStatus(101);
-    try rw.writeAll("");
+    try rw.upgrade("x-proto");
 }
 
-test "alt_svc: none on a 1xx status a handler sets itself" {
+test "alt_svc: none on a 101" {
     var rec = try record(.{ .handler = switching, .server_name = null, .alt_svc = alt }, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
     defer rec.deinit();
     try testing.expect(std.mem.startsWith(u8, rec.raw, "HTTP/1.1 101 "));
