@@ -131,9 +131,10 @@ pub fn zeroize(buf: []u8) void {
 
     // Bytes needed to bring `buf.ptr + i` up to a 32-byte-aligned address,
     // clamped to `buf.len` -- a short buffer never reaches alignment and
-    // is handled entirely by the tail loop below.
-    const addr = @intFromPtr(buf.ptr);
-    const head_len = @min(buf.len, std.mem.alignForward(usize, addr, 32) - addr);
+    // is handled entirely by the tail loop below. Negated, not rounded up:
+    // an allocator's empty block sits at the last address, which has no
+    // next multiple of 32.
+    const head_len = @min(buf.len, (0 -% @intFromPtr(buf.ptr)) & 31);
 
     var i: usize = 0;
     while (i < head_len) : (i += 1) {
@@ -201,6 +202,14 @@ test "zeroize: len 0 is a no-op, not a crash" {
     var buf: [1]u8 = .{0x42};
     zeroize(buf[0..0]);
     try testing.expectEqual(@as(u8, 0x42), buf[0]);
+}
+
+test "zeroize: the empty block of an allocator, at the end of the address space" {
+    // What `Allocator.alloc(u8, 0)` gives: rounding its address up overflows.
+    const none = try testing.allocator.alloc(u8, 0);
+    defer testing.allocator.free(none);
+    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(none.ptr));
+    zeroize(none);
 }
 
 test "zeroize: single byte and sub-vector lengths at various misalignments" {
