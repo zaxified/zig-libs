@@ -456,6 +456,8 @@ pub const Job = struct {
     /// `Options.stream_request` said yes: dispatch at HEADERS, hand the
     /// handler an incremental body reader, replenish on consumption.
     streaming: bool = false,
+    /// `Admission.early_data`.
+    early_data: bool = false,
     /// The handler is running against this job right now.
     dispatched: bool = false,
     /// The stream died under us while it was being served (peer RST_STREAM,
@@ -582,6 +584,9 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     decode_gzip: bool,
     /// Octets of the whole body; null while it is still arriving.
     body_len: ?usize,
+    /// RFC 9114 §4.3.1: an http(s) request names its authority, and it is not
+    /// empty. HTTP/2 serves one without.
+    needs_authority: bool,
 }) error{OutOfMemory}!union(enum) { ok: CheckedHead, malformed, status: u16 } {
     // ── §8.3 pseudo-headers + §8.2 header validity ──────────────────
     //
@@ -706,6 +711,10 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     // §8.3.1: GET-family requests need :scheme and a non-empty :path.
     if (scheme == null or path_full == null or path_full.?.len == 0)
         return .malformed;
+    if (opts.needs_authority and (if (authority) |a| a.len == 0 else true)) {
+        for ([_][]const u8{ "http", "https" }) |sc|
+            if (std.ascii.eqlIgnoreCase(scheme.?, sc)) return .malformed;
+    }
     // §8.1.1: a content-length must match the actual DATA total. On the
     // streaming surface the total is not known yet — nothing has been
     // received — so `StreamBody` enforces the same rule as it reads,
@@ -827,9 +836,201 @@ pub fn refillReadVec(r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize 
     return std.Io.Reader.defaultReadVec(r, data);
 }
 
-/// The core over one protocol's session. Its functions take the session and
-/// call it back for the framing.
+/// The requests of a connection by stream, in the order they arrived.
+pub fn Jobs(comptime StreamId: type) type {
+    return std.AutoArrayHashMapUnmanaged(StreamId, Job);
+}
+
+/// What the framing knows of a request besides its fields.
+pub const Admission = struct {
+    /// The request ended with its head: neither body nor trailers follow.
+    complete: bool,
+    /// `Server.Request.early_data`.
+    early_data: bool = false,
+};
+
+/// The options that mean the same over every protocol. The options of a
+/// protocol have each of these fields, of the same type; what they do is
+/// written at `h2_server.Options`.
+pub const Options = struct {
+    handler: Server.Handler,
+    context: ?*anyopaque = null,
+    server_name: ?[]const u8 = null,
+    alt_svc: ?[]const u8 = null,
+    error_headers: []const http.Header = &.{},
+    now: ?Server.StreamOptions.Now = null,
+    peer: ?std.Io.net.IpAddress = null,
+    is_tls: bool = false,
+    max_body_bytes: ?u64 = 1 << 20,
+    response_buffer_size: usize = 4 * 1024,
+    compression: ?gzip.Compression = null,
+    gzip_scratch: ?*gzip.Scratch = null,
+    encoder_provider: ?Server.EncoderProvider = null,
+    max_decompressed_request_bytes: u64 = 0,
+    verify_inbound_trailer: bool = false,
+    on_conn_state: ?Server.ConnStateFn = null,
+    on_conn_state_ctx: ?*anyopaque = null,
+    on_error: ?Server.ErrorFn = null,
+    on_error_ctx: ?*anyopaque = null,
+    stream_request: ?StreamRequestFn = null,
+    allow_connect: bool = false,
+    dispatcher: ?Dispatcher = null,
+};
+
+/// Says what a session lacks, or has in another shape, by name, instead of
+/// leaving it to the line in the core that trips over it.
+fn checkTransport(comptime S: type) void {
+    const who = "mux: " ++ @typeName(S);
+    for (.{ "StreamId", "protocol", "inline_handlers" }) |n|
+        if (!@hasDecl(S, n)) @compileError(who ++ " has no `pub const " ++ n ++ "`");
+    const id = @typeInfo(S.StreamId);
+    if (id != .int or id.int.signedness != .unsigned or id.int.bits > 62)
+        @compileError(who ++ ".StreamId is " ++ @typeName(S.StreamId) ++ ", not an unsigned integer of at most 62 bits");
+    for (.{
+        .{ "gpa", Allocator },
+        .{ "gate", Gate },
+        .{ "jobs", Jobs(S.StreamId) },
+        .{ "req_index", u32 },
+    }) |f| checkField(who, S, f[0], f[1]);
+    if (!@hasField(S, "opts")) @compileError(who ++ " has no field `opts`");
+    for (@typeInfo(Options).@"struct".field_names) |n|
+        checkField(who ++ ".opts", @FieldType(S, "opts"), n, @FieldType(Options, n));
+    const Id = S.StreamId;
+    for (.{
+        .{ "sendFields", fn (*S, Id, []const hpack.Field, bool) Sent },
+        .{ "sendData", fn (*S, Id, []const u8, bool) Taken },
+        .{ "sendEnd", fn (*S, Id) Sent },
+        .{ "sendAnswer", fn (*S, Id, []const hpack.Field, []const u8) Disposition },
+        .{ "abort", fn (*S, Id, Abort) Disposition },
+        .{ "stopReading", fn (*S, Id) void },
+        .{ "overCap", fn (*S, Id) Disposition },
+        .{ "credit", fn (*S, Id, usize) void },
+        .{ "released", fn (*S, usize) void },
+        .{ "refuse", fn (*S, Id) void },
+        .{ "goAway", fn (*S) void },
+        .{ "wakeOwner", fn (*S) void },
+        .{ "countRequest", fn (*S) void },
+        .{ "publishIdle", fn (*S) void },
+        .{ "server", fn (*S) ?*Server },
+        .{ "canDetach", fn (*const S) bool },
+        .{ "detach", fn (*S, Id) bool },
+    }) |f| checkFn(who, S, f[0], f[1]);
+    if (S.inline_handlers) checkFn(who, S, "pump", fn (*S) error{Closed}!void);
+}
+
+fn checkField(comptime who: []const u8, comptime S: type, comptime name: []const u8, comptime T: type) void {
+    if (!@hasField(S, name)) @compileError(who ++ " has no field `" ++ name ++ ": " ++ @typeName(T) ++ "`");
+    if (@FieldType(S, name) != T)
+        @compileError(who ++ "." ++ name ++ " is " ++ @typeName(@FieldType(S, name)) ++ ", not " ++ @typeName(T));
+}
+
+fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8, comptime T: type) void {
+    if (!@hasDecl(S, name)) @compileError(who ++ " has no `pub fn " ++ name ++ "`: " ++ @typeName(T));
+    if (@TypeOf(@field(S, name)) != T)
+        @compileError(who ++ "." ++ name ++ " is " ++ @typeName(@TypeOf(@field(S, name))) ++ ", not " ++ @typeName(T));
+}
+
+/// Everything between "a field section arrived" and "octets of the response go
+/// out" that does not depend on the protocol: the pseudo-header rules, the
+/// limits, the handler, the response as fields and body octets, and the
+/// handlers running beside the connection. `Session` is one connection of a
+/// protocol, HTTP/2 or HTTP/3, and does the framing.
+///
+/// This is a seam for protocol modules. An application uses `Server`.
+///
+/// ## Who runs what
+///
+/// The **owner** is the task that reads the connection. It calls `admit`,
+/// `takeTrailers`, `takeBody`, `dropJob`, `dispatchReady` and, when it leaves,
+/// `drain`. Without a dispatcher it also runs the handlers (`takeReady`,
+/// `serveJob`, `finishJob`), and only then may `Session.pump` be called.
+/// With one, handlers run on other tasks. **A call may block the task of a
+/// handler, never the owner's**: every wait for the peer is in `Gate.wait`,
+/// and only a handler gets there.
+///
+/// What the owner does, with the gate held, when something arrives:
+///   * a head: `admit`. On an error it still owns the fields, and turns the
+///     request away;
+///   * body octets: add them to `Job.owed`; for a job that is not `streaming`
+///     call `credit` at once (nobody else will); then `takeBody`;
+///   * trailers: `takeTrailers`; the end of the request: `Job.complete`;
+///   * a stream given up by the peer or by the owner: `dropJob`;
+///   * then `gate.announce`, and `dispatchReady`.
+/// What `credit` returns it takes off `Job.owed`, so that every received octet
+/// is given back exactly once, by `credit` or by `released`.
+///
+/// ## The lock
+///
+/// `Session.gate` guards `jobs` and everything the functions below touch. The
+/// code here takes it, calls the function, and lets it go. A function of
+/// `Session` therefore
+///   * is called **with the gate held**, except `pump`;
+///   * may copy a bounded number of octets and write what it has. It must not
+///     wait for the peer's credit, wait on the gate, or call a handler or a
+///     hook. (HTTP/2 writes its socket with the gate held, because the order of
+///     HPACK blocks must be the order on the wire. A protocol with no such
+///     order needs no write here.);
+///   * must not call back into this code, except `removeJob` from `refuse`.
+///
+/// `Options.on_error`, `on_conn_state` and the handler run without the gate.
+/// Two hooks run with it and must be quick: `stream_request`, which is a
+/// decision on the fields, and `Watcher.fire` of a `PeerWatch` or `Hold`, which
+/// sets a flag and wakes.
+///
+/// ## Who wakes a waiting handler
+///
+/// A handler in `Gate.wait` looks again at its stream after every
+/// `gate.announce`. The owner calls it, with the gate held, after
+///   * body octets, trailers or the end of a request (`takeBody`, …);
+///   * new credit for sending;
+///   * a stream ended by the peer: `dropJob(id)` first, then `announce`;
+///   * the end of the connection: `drain`, which announces by itself, makes
+///     every wait return `error.Closed`, and returns once no handler runs.
+/// Nothing else ends a wait but the handler's own cancelation and
+/// `Dispatcher.stall_timeout_ms`.
+///
+/// ## What `Session` has to have
+///
+/// Fields: `gpa: Allocator`, `gate: Gate`, `jobs: Jobs(StreamId)`,
+/// `req_index: u32`, and `opts` with the fields of the shared options
+/// (`h2_server.Options`).
+///
+/// Constants: `StreamId`, an unsigned integer of at most 62 bits, and
+/// `protocol: Server.Request.Protocol`.
+///
+/// Functions. After the end of a stream or an `abort`, a call for it is
+/// allowed and does nothing (`.gone`, `.keep`); the same for the connection.
+///
+/// | function | what it does |
+/// |---|---|
+/// | `sendFields` | a head or trailer section, whole or not at all. Copies `fields`. `.gone`: the stream takes nothing more, `.closed`: the connection |
+/// | `sendData` | takes a part of the octets, or answers `.none`; then the handler waits and offers the rest again. `end` counts once the last octet is taken. A short count is no error |
+/// | `sendEnd` | the end of a response whose octets are all taken |
+/// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end |
+/// | `abort` | gives the stream up, with the code the protocol has for the reason. Octets taken before it and not sent yet may be lost |
+/// | `stopReading` | the handler is done, the request still arrives: tell the peer to stop, without an error |
+/// | `overCap` | the 413 for a body over the cap is out: end what must end, the connection or only the reading |
+/// | `credit` | the handler took so many octets of a stream; may be called for one that is gone |
+/// | `released` | octets nobody will read are thrown away; what is left to credit is the connection's |
+/// | `refuse` | no handler for this request: turn it away as one that was not processed (the peer may repeat it), and `removeJob` it |
+/// | `goAway` | the response asked for the end of the connection: take no new streams |
+/// | `wakeOwner` | a handler ended the connection: the owner may sit in a read |
+/// | `countRequest` | a request gets its handler |
+/// | `publishIdle` | tell whoever drains the server whether anything is open |
+/// | `server` | the `Server` this connection belongs to, or null |
+/// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
+/// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
+///
+/// ## Received octets that nobody reads
+///
+/// `credit` is called when a handler took octets, so a handler that never
+/// reads holds at most the stream's receive window. How long it may hold it has
+/// no bound here. One belongs to the owner: it knows when octets arrived, sees
+/// `Job.owed` with the gate held, and can end the stream (`dropJob`, then
+/// `announce`) whatever the handler does. It needs no wait of its own, so
+/// nothing in `Gate` stands in its way.
 pub fn Mux(comptime Session: type) type {
+    checkTransport(Session);
     return struct {
         const StreamId = Session.StreamId;
 
@@ -837,7 +1038,7 @@ pub fn Mux(comptime Session: type) type {
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
         fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall) error{ Closed, Canceled, Stalled }!void {
-            if (!s.gate.threaded) return s.pump();
+            if (!s.gate.threaded) return if (Session.inline_handlers) s.pump() else unreachable;
             return s.gate.wait(seen, stall);
         }
 
@@ -872,7 +1073,7 @@ pub fn Mux(comptime Session: type) type {
 
         /// Take a request in, once its head is decoded. On success the record owns
         /// `headers`.
-        pub fn admit(s: *Session, id: StreamId, headers: hpack.HeaderList, complete: bool) error{OutOfMemory}!void {
+        pub fn admit(s: *Session, id: StreamId, headers: hpack.HeaderList, how: Admission) error{OutOfMemory}!void {
             // The incremental-request opt-in is decided HERE and only here —
             // the one moment at which "buffer the body first" and "run the
             // handler now" are still both possible.
@@ -883,8 +1084,9 @@ pub fn Mux(comptime Session: type) type {
             try s.jobs.put(s.gpa, id, .{
                 .id = id,
                 .headers = headers,
-                .complete = complete,
+                .complete = how.complete,
                 .streaming = streaming,
+                .early_data = how.early_data,
             });
         }
 
@@ -1134,6 +1336,8 @@ pub fn Mux(comptime Session: type) type {
             // half-close of the peer's sending direction short of RST_STREAM,
             // which would kill the response with it.
             {
+                s.gate.lock();
+                defer s.gate.unlock();
                 const job = s.jobs.getPtr(id) orelse return false;
                 if (!job.complete or job.rst) return false;
             }
@@ -1145,6 +1349,10 @@ pub fn Mux(comptime Session: type) type {
             // A response that never produced a byte never produced a head
             // either; there is nothing on the wire to keep open.
             if (!f.headers_sent) return false;
+            s.gate.lock();
+            defer s.gate.unlock();
+            // The owner may have ended the stream since the flush.
+            if (s.gate.threaded) if (s.jobs.getPtr(id)) |job| if (job.rst) return false;
             if (!s.detach(id)) return false;
             if (s.jobs.getPtr(id)) |job| job.dispatched = false;
             removeJob(s, id);
@@ -1191,6 +1399,7 @@ pub fn Mux(comptime Session: type) type {
             const job = s.jobs.getPtr(id).?;
             job.dispatched = true;
             const streaming = job.streaming;
+            const early_data = job.early_data;
             // The decoded header list is a heap slice: rehashing moves the `Job`
             // struct and never these bytes, and the job outlives this call
             // (`dropJob` may only flag a dispatched job, never free it) — so it
@@ -1221,6 +1430,7 @@ pub fn Mux(comptime Session: type) type {
                 .allow_connect = s.opts.allow_connect,
                 .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
                 .body_len = if (streaming) null else buffered_body.len,
+                .needs_authority = Session.protocol == .h3,
             }) catch return .close) {
                 .ok => |ok| ok,
                 // §8.1.1: a malformed request is a STREAM ERROR of type
@@ -1376,6 +1586,7 @@ pub fn Mux(comptime Session: type) type {
                 .conn_request_index = req_index,
                 .stream_id = id,
                 .protocol = Session.protocol,
+                .early_data = early_data,
             };
             // Dispatched handlers run beside the connection task, which sees a
             // reset or the end of the connection: `PeerWatch` / `Hold` attach

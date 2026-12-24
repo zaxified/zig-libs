@@ -97,6 +97,10 @@ pub const h2_client = @import("h2_client.zig");
 /// BYO-TLS entry point that serves HTTP/2 on one already-established
 /// (e.g. TLS) connection when ALPN selected `alpn_h2`.
 pub const h2_server = @import("h2_server.zig");
+/// Requests, responses and handlers of a multiplexed protocol without its
+/// framing: the seam a protocol module (HTTP/3) serves through. Not for
+/// applications.
+pub const mux = @import("mux.zig");
 
 /// HTTP/2 **upstream** connection pool (`h2_upstream.Pool`): keeps one
 /// multiplexed h2 connection per backend origin and runs each proxied
@@ -592,6 +596,7 @@ test {
     _ = h2;
     _ = h2_client;
     _ = h2_server;
+    _ = mux;
     _ = h2_upstream;
     _ = bufpool;
     _ = Client;
@@ -633,6 +638,7 @@ test {
     _ = @import("wipe_buffers_test.zig");
     _ = @import("widen_test.zig");
     _ = @import("h2_corpus_test.zig");
+    _ = @import("mux_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

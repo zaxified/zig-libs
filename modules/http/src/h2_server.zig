@@ -643,6 +643,7 @@ const Session = struct {
     const core = mux.Mux(Session);
     pub const StreamId = u31;
     pub const protocol: Server.Request.Protocol = .h2;
+    pub const inline_handlers = true;
 
     gpa: Allocator,
     opts: Options,
@@ -662,7 +663,7 @@ const Session = struct {
     /// re-entrantly from inside the handler. Nothing may therefore hold a
     /// `*Job` across a pump: the map rehashes when a new stream is admitted.
     /// Look up by id, every time.
-    jobs: std.AutoArrayHashMapUnmanaged(u31, Job) = .empty,
+    jobs: mux.Jobs(StreamId) = .empty,
     req_index: u32 = 0,
     peer_goaway: bool = false,
     /// We sent GOAWAY because the server drains (`Options.control`,
@@ -1034,7 +1035,7 @@ const Session = struct {
                 return;
             }
         }
-        core.admit(s, hd.stream_id, hd.headers, hd.end_stream) catch {
+        core.admit(s, hd.stream_id, hd.headers, .{ .complete = hd.end_stream }) catch {
             // Overloaded: shed the stream, keep the connection (same
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
