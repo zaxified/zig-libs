@@ -1572,12 +1572,39 @@ test "a frame cut short is noticed when the application has read what there was"
     }
 }
 
+/// Fails one allocation, the `left`th from now, and no other; nothing grows in place.
+const FailOnce = struct {
+    inner: std.mem.Allocator,
+    left: ?usize = null,
+    failed: bool = false,
+
+    fn allocator(f: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+    fn alloc(p: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(p));
+        if (f.left) |left| {
+            if (left == 0) {
+                f.left = null;
+                f.failed = true;
+                return null;
+            }
+            f.left = left - 1;
+        }
+        return f.inner.rawAlloc(n, a, ra);
+    }
+    fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const f: *FailOnce = @ptrCast(@alignCast(p));
+        f.inner.rawFree(m, a, ra);
+    }
+};
+
 test "no memory while a section is read" {
     inline for (both) |T| {
         for ([_]Limits{ .{}, table_limits }) |limits| {
             var index: usize = 0;
             while (true) : (index += 1) {
-                var failing: testing.FailingAllocator = .init(gpa, .{});
+                var failing: FailOnce = .{ .inner = gpa };
                 var h: Harness(T) = undefined;
                 try h.init(gpa, .{ .client = null, .server = limits, .session_gpa = failing.allocator(), .config = quiet(T) });
                 defer h.deinit();
@@ -1591,10 +1618,9 @@ test "no memory while a section is read" {
                 const request = if (limits.qpack_max_table_capacity == 0) try message(&bytes, &get, null) else blocked_head;
                 try h.write(.client, id, request);
                 try h.write(.client, encoder, if (limits.qpack_max_table_capacity == 0) "" else instructions);
-                failing.fail_index = failing.alloc_index + index;
-                failing.resize_fail_index = failing.resize_index;
+                failing.left = index;
                 try h.run();
-                if (!failing.has_induced_failure) break;
+                if (!failing.failed) break;
                 // Either the request is there, or the session said why not.
                 // The request is there, or was rejected for want of a record of it, or the session
                 // said why not.
@@ -1604,4 +1630,42 @@ test "no memory while a section is read" {
             }
         }
     }
+}
+
+test "stopBody after the whole request was read cancels nothing on the decoder stream" {
+    inline for (both) |T| {
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, table_limits, quiet(T));
+        defer h.deinit();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try rawRequest(T, &h, try message(&bytes, &get, null), true);
+        h.ses(.server).stopBody(h.t(.server), id, code.no_error);
+        try h.run();
+        for (h.end(.client).raw.values()) |r| {
+            if (r.octets.items.len != 0 and r.octets.items[0] == 0x03) try testing.expectEqual(@as(usize, 1), r.octets.items.len);
+        }
+    }
+}
+
+test "a close heard before the rest was looked at cuts a waiting section" {
+    var h: Harness(SocketModel) = undefined;
+    var limits = table_limits;
+    limits.max_held_stream = 64;
+    try serverAlone(SocketModel, &h, limits, quiet(SocketModel));
+    defer h.deinit();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    _ = try message(&bytes, &post, null);
+    try harness.frameOf(&bytes, gpa, 0x01, "\x02\x00\x80");
+    const id = try rawRequest(SocketModel, &h, bytes.items, false);
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    const more: [500]u8 = @splat('m');
+    try testing.expectEqual(more.len, try h.t(.client).write(id, &more));
+    for (0..50) |_| _ = h.pair.step();
+    while (q.event()) |e| s.handle(q, e, h.now);
+    s.handle(q, .{ .closed = .{ .transport = 1 } }, h.now);
+    const event = s.next(q, h.now).?;
+    try testing.expectEqual(@as(u62, code.request_cancelled), event.failed.code);
 }
