@@ -1774,3 +1774,23 @@ test "a connection error met after the close ends the stream it is in" {
         try testing.expectEqualStrings("head end closed", log.items);
     }
 }
+
+test "a trailer section that waits for the table is under the body timeout" {
+    inline for (both) |T| {
+        for ([_]bool{ false, true }) |fin| {
+            var h: Harness(T) = undefined;
+            try serverAlone(T, &h, table_limits, quiet(T));
+            defer h.deinit();
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            _ = try message(&bytes, &post, null);
+            try harness.frameOf(&bytes, gpa, 0x01, "\x02\x00\x80");
+            const id = try rawRequest(T, &h, bytes.items, fin);
+            try h.wait(59 * second);
+            try testing.expectEqual(null, h.seen(.server, id).failed);
+            try h.wait(2 * second);
+            try testing.expectEqual(@as(?u62, code.request_cancelled), h.seen(.server, id).failed);
+            try testing.expectEqual(@as(usize, 0), h.ses(.server).live());
+        }
+    }
+}

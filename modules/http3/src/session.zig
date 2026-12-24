@@ -86,7 +86,7 @@ pub const Limits = struct {
     stuck_reader: u64 = 60 * second,
     /// Server: from the stream's appearance to its complete head, blocked sections included. 0: none.
     head_timeout: u64 = 10 * second,
-    /// Server: how long an unfinished request may bring nothing. 0: none.
+    /// Server: how long an unfinished request may bring nothing, waiting trailers included. 0: none.
     body_timeout: u64 = 60 * second,
     /// Server: requests the peer cancels before they are answered.
     resets: Rate = .{ .burst = 100, .per_second = 10 },
@@ -1085,7 +1085,8 @@ pub fn Session(comptime T: type) type {
             if (s.side != .server) return best;
             if (st.phase == .head) {
                 if (l.head_timeout != 0) return .{ .at = st.created +| l.head_timeout, .what = .head };
-            } else if (l.body_timeout != 0 and best == null and st.unread_since == null and !st.fin_seen and !st.blocked) {
+            } else if (l.body_timeout != 0 and best == null and st.unread_since == null and (st.blocked or !st.fin_seen)) {
+                // A section that waits for the table brings nothing, whether or not the FIN is here.
                 return .{ .at = st.last_in +| l.body_timeout, .what = .body };
             }
             return best;

@@ -672,14 +672,16 @@ test "a section unblocked late leaves its request under the body timeout" {
         // Trailers that wait for the first entry of the table.
         try harness.frameOf(&bytes, gpa, 0x01, "\x02\x00\x80");
         const id = try rawRequest(T, &h, bytes.items, false);
-        try h.wait(61 * second);
+        try h.wait(50 * second);
         try h.write(.client, encoder, instructions);
         try h.run();
-        // The table entry is progress: the request is not timed out by the wait for it.
+        // The table entry is progress: the time starts anew with it.
         try testing.expect(h.seen(.server, id).trailers);
         try testing.expectEqual(null, h.seen(.server, id).failed);
         // The FIN never comes.
-        try h.wait(61 * second);
+        try h.wait(50 * second);
+        try testing.expectEqual(null, h.seen(.server, id).failed);
+        try h.wait(11 * second);
         try testing.expectEqual(@as(?u62, code.request_cancelled), h.seen(.server, id).failed);
         try testing.expectEqual(@as(?u62, code.request_cancelled), h.raw(.client, id).reset);
         try testing.expectEqual(@as(usize, 0), h.ses(.server).live());
