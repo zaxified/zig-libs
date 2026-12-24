@@ -35,7 +35,7 @@ modules/pg/src/conn.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/pg/src/startup.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/pgcatalog/src/order.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/pgcatalog/src/root.zig	3	baseline 2026-12-23, this file not judged one by one
-modules/ramcache/src/sharded.zig	1	baseline 2026-12-23, this file not judged one by one
+modules/ramcache/src/sharded.zig	1	inflight: one entry per load in progress, so at most one per calling thread
 modules/rbac/src/policy.zig	1	baseline 2026-12-23, this file not judged one by one
 modules/rbac/src/root.zig	10	baseline 2026-12-23, this file not judged one by one
 modules/readthrough/src/root.zig	2	baseline 2026-12-23, this file not judged one by one

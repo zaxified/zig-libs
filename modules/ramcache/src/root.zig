@@ -83,6 +83,7 @@
 //!     one extra `bool` per entry and changes nothing else.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const builtin = @import("builtin");
 
 /// The internally-synchronized wrapper: N independent `Cache` instances, one
@@ -108,7 +109,7 @@ pub const meta = .{
     // one tag per module, so it names the default type.
     .concurrency = .single_owner,
     .model_after = "W-TinyLFU (TinyLFU paper, Einziger & Friedman; Caffeine/ristretto design, clean-room); generation-tie novel",
-    .deps = .{}, // std only
+    .deps = .{"keyedhash"},
 };
 
 /// Cumulative counters + current occupancy. `hits`/`misses`/`evictions`/
@@ -233,19 +234,15 @@ pub const Options = struct {
     /// `Cache.climbIfDue`. The step is `int(0.0625 x max_entries)` entries
     /// first, so a cache under ~16 entries never moves its window.
     adaptive_window: bool = false,
-    /// Seed of the one key hash (`Cache.keyFor`) the map, the frequency sketch
-    /// and `Sharded`'s shard choice share. `Sharded` sets it to its own
-    /// per-instance seed (see `Sharded.seed`); a standalone `Cache` keeps this
-    /// fixed default, so its behaviour is reproducible run to run. Until
-    /// 2026-10-25 the map hashed with std's unseeded `hashString`.
-    /// ⚠ The default is a public constant: a standalone `Cache` whose keys a
-    /// remote party chooses should be given a random per-process seed here, or
-    /// that party can precompute keys that share a map slot (up to `max_entries`
-    /// of them, so lookups degrade to a linear probe). `Sharded` does this itself.
-    /// ⚠ Neither helps against every input: some keys collide under **every**
-    /// Wyhash seed, so with keys a peer chooses the probe can still grow to the
-    /// entry count, on each operation.
-    hash_seed: u64 = 0x2545F4914F6CDD1D,
+    /// Secret of the one key hash (`Cache.keyFor`, SipHash-1-3) that the map,
+    /// the frequency sketch and `Sharded`'s shard choice share. `null` (the
+    /// default) takes one from addresses (`keyedhash.Key.fromAddress`): good
+    /// against input prepared in advance, no protection against a party who can
+    /// read this process's addresses, and none without ASLR. Where an `Io` is
+    /// at hand, pass `.random(io)`. A fixed key makes placement and admission
+    /// reproducible (tests), and whoever knows it can search for keys that
+    /// share one map slot.
+    hash_key: ?keyedhash.Key = null,
 };
 
 /// Why `getOrLoad` produced no value. `OutOfMemory` is the allocator failing
@@ -433,7 +430,7 @@ pub const Cache = struct {
         /// Length of the trailing key bytes, for `destroyNode` (`key` is
         /// emptied when the node is doomed, the allocation is not).
         key_len: usize,
-        /// The key's hash under `Options.hash_seed` (`Cache.keyFor`), computed
+        /// The key's hash under `Cache.hash_key` (`Cache.keyFor`), computed
         /// once when the key arrives: the map, the sketch and (in `Sharded`)
         /// the shard choice all read it, and a rehash or an admission contest
         /// never passes over the key bytes again.
@@ -539,7 +536,7 @@ pub const Cache = struct {
         node: *Node,
     };
 
-    /// Key bytes and their hash under this cache's `Options.hash_seed` —
+    /// Key bytes and their hash under this cache's `hash_key` —
     /// `Cache.keyFor` makes one. The `*Key` methods take it so a caller that
     /// already hashed the key (`Sharded`, which picks the shard from the same
     /// hash) does not pay a second pass over the bytes. A `Key` whose `hash`
@@ -550,10 +547,10 @@ pub const Cache = struct {
         hash: u64,
     };
 
-    /// The `Key` of `bytes` for this cache: one Wyhash pass under
-    /// `Options.hash_seed`.
+    /// The `Key` of `bytes` for this cache: one SipHash-1-3 pass under
+    /// `hash_key`.
     pub fn keyFor(self: *const Cache, bytes: []const u8) Key {
-        return .{ .bytes = bytes, .hash = std.hash.Wyhash.hash(self.options.hash_seed, bytes) };
+        return .{ .bytes = bytes, .hash = self.hash_key.hash(bytes) };
     }
 
     fn keyOf(n: *const Node) Key {
@@ -566,6 +563,7 @@ pub const Cache = struct {
             return n.hash;
         }
         pub fn eql(_: NodeContext, a: *Node, b: *Node) bool {
+            keyedhash.countCompare();
             return std.mem.eql(u8, a.key, b.key);
         }
     };
@@ -576,6 +574,7 @@ pub const Cache = struct {
             return k.hash;
         }
         pub fn eql(_: KeyAdapter, k: Key, n: *Node) bool {
+            keyedhash.countCompare();
             return std.mem.eql(u8, k.bytes, n.key);
         }
     };
@@ -592,6 +591,8 @@ pub const Cache = struct {
     map_epoch: u32 = 0,
     bytes: usize = 0,
     options: Options,
+    /// `Options.hash_key`, or the one `init` took from addresses.
+    hash_key: keyedhash.Key,
     stats: Stats = .{},
     tick: u64 = 0, // logical clock, bumped on every region-queue append
     window_count: usize = 0,
@@ -685,6 +686,7 @@ pub const Cache = struct {
         return .{
             .alloc = alloc,
             .options = options,
+            .hash_key = options.hash_key orelse .fromAddress(@intFromPtr(alloc.vtable)),
             .window_adapt = baseWindow(options.max_entries),
             .hc_step = -hill_step_percent * @as(f64, @floatFromInt(options.max_entries)),
         };
@@ -2130,7 +2132,90 @@ test {
 const testing = std.testing;
 
 fn testCache(max_bytes: usize, max_entries: usize) Cache {
-    return Cache.init(testing.allocator, .{ .max_bytes = max_bytes, .max_entries = max_entries });
+    return Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = max_bytes, .max_entries = max_entries });
+}
+
+/// A fixed hash key for the tests: placement and admission the same in every run.
+const test_key: keyedhash.Key = .{ .bytes = "ramcache-testkey".* };
+
+// 16 octets that `std.hash.Wyhash` sends to one value under every seed.
+fn collidingKey(buf: *[16]u8, i: usize) []const u8 {
+    buf.* = "____0000____abcd".*;
+    buf[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
+    buf[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
+    var v = i;
+    var at: usize = 8;
+    while (at > 4) : (v /= 10) {
+        at -= 1;
+        buf[at] = '0' + @as(u8, @intCast(v % 10));
+    }
+    return buf;
+}
+
+// Keys that share a map slot (9 low bits) and the slot's fingerprint (7 top
+// bits) under Wyhash with the fixed seed that was the default: what anybody can
+// search for offline when the key of the hash is public.
+fn sameSlotKeys(out: [][16]u8) void {
+    var i: u64 = 0;
+    var found: usize = 0;
+    while (found < out.len) : (i += 1) {
+        var k: [16]u8 = @splat('k');
+        std.mem.writeInt(u64, k[0..8], i, .little);
+        const h = std.hash.Wyhash.hash(0x2545F4914F6CDD1D, &k);
+        if (h & 0x1ff == 0 and h >> 57 == 0) {
+            out[found] = k;
+            found += 1;
+        }
+    }
+}
+
+test "hash flooding: keys that collide under Wyhash stay cheap in a default Cache" {
+    const n = 128;
+    var same_slot: [n][16]u8 = undefined;
+    sameSlotKeys(&same_slot);
+    var colliding: [n][16]u8 = undefined;
+    for (&colliding, 0..) |*k, i| _ = collidingKey(k, i);
+    for ([_]*const [n][16]u8{ &colliding, &same_slot }) |keys| {
+        var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = n });
+        defer c.deinit();
+        keyedhash.test_compares = 0;
+        for (keys) |*k| c.put(k, "v", 0, 0, 0);
+        for (keys) |*k| try testing.expect(c.get(k, 0, 0) != null);
+        try testing.expect(c.map.capacity() <= 512); // the slot bits searched for cover the map
+        try testing.expect(keyedhash.test_compares >= n); // the counter is wired
+        try testing.expect(keyedhash.test_compares < 4 * n);
+    }
+}
+
+test "hash flooding: keys that collide under any Wyhash seed stay cheap in a Sharded" {
+    const n = 256;
+    var sc = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 4 });
+    defer sc.deinit();
+    var k: [16]u8 = undefined;
+    var buf: [8]u8 = undefined;
+    keyedhash.test_compares = 0;
+    for (0..n) |i| sc.put(collidingKey(&k, i), "v", 0, 0, 0);
+    for (0..n) |i| try testing.expect(sc.getBuf(collidingKey(&k, i), 0, 0, &buf) == .ok);
+    try testing.expect(keyedhash.test_compares >= n);
+    try testing.expect(keyedhash.test_compares < 4 * n);
+    for (0..sc.shardCount()) |i| try testing.expect(sc.shardStats(i).entries > 0);
+}
+
+test "Cache and Sharded hash under Options.hash_key when one is given" {
+    const key: keyedhash.Key = .{ .bytes = @splat(0x5a) };
+    var c = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1, .hash_key = key });
+    defer c.deinit();
+    try testing.expectEqual(key.hash("k"), c.keyFor("k").hash);
+    var sc = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 10, .max_entries = 16, .shards = 2, .hash_key = key });
+    defer sc.deinit();
+    try testing.expectEqual(key.hash("k"), sc.shards[1].cache.keyFor("k").hash);
+
+    // Without one the key comes from addresses, not from a constant.
+    var d1 = Cache.init(testing.allocator, .{ .max_bytes = 16, .max_entries = 1 });
+    defer d1.deinit();
+    var d2 = Cache.init(std.heap.page_allocator, .{ .max_bytes = 16, .max_entries = 1 });
+    defer d2.deinit();
+    try testing.expect(!std.mem.eql(u8, &d1.hash_key.bytes, &d2.hash_key.bytes));
 }
 
 test "hit then miss" {
@@ -2682,7 +2767,7 @@ const SeamHarness = struct {
     /// seam and the eviction machinery actually meet.
     fn init(alloc: std.mem.Allocator, idle_ns: i64) SeamHarness {
         return .{
-            .c = Cache.init(alloc, .{ .max_bytes = 24, .max_entries = 3, .idle_ttl_ns = idle_ns }),
+            .c = Cache.init(alloc, .{ .hash_key = test_key, .max_bytes = 24, .max_entries = 3, .idle_ttl_ns = idle_ns }),
             .idle_ns = idle_ns,
         };
     }
@@ -3056,7 +3141,7 @@ test "a replace whose value dupe fails drops the key rather than serving pre-wri
     var failures: usize = 0;
     for (0..4) |n| {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
-        var c = Cache.init(fa.allocator(), .{ .max_bytes = 1 << 20, .max_entries = 16 });
+        var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
         defer c.deinit();
         c.put("page", "OLDOLDOLD", 0, 0, 0);
         c.put("bystander", "B", 0, 0, 0);
@@ -3079,7 +3164,7 @@ test "a replace whose value dupe fails drops the key rather than serving pre-wri
 }
 
 test "removeMatching removes exactly the prefix, and nothing else" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 64 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 64 });
     defer c.deinit();
     // Two "handles" sharing the cache, plus a key that merely shares a byte.
     c.put("\x01\x00page0", "a", 0, 0, 0);
@@ -3102,7 +3187,7 @@ test "removeMatching removes exactly the prefix, and nothing else" {
 test "removeMatching: match counts on and past the batch size are all removed, the rest kept" {
     const rb = Cache.remove_batch;
     for ([_]usize{ rb - 1, rb, rb + 1, 2 * rb + 7 }) |m| {
-        var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 22, .max_entries = 4096 });
+        var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 22, .max_entries = 4096 });
         defer c.deinit();
         var key: [5]u8 = undefined;
         for (0..m + 100) |i| {
@@ -3127,7 +3212,7 @@ test "borrow: a reserve that fails leaves the caller's existing entry alone" {
     var failures: usize = 0;
     for (0..6) |n| {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
-        var c = Cache.init(fa.allocator(), .{ .max_bytes = 1 << 20, .max_entries = 16 });
+        var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
         defer c.deinit();
         c.put("k", "value", 0, 0, 0);
         c.put("bystander", "B", 0, 0, 0);
@@ -3157,6 +3242,7 @@ test "borrow: a reserve that fails leaves the caller's existing entry alone" {
 test "on-evict: reserve over an existing key replaces it, and says so" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .on_evict = EvictSink.hook,
@@ -3180,6 +3266,7 @@ test "on-evict: reserve over an existing key replaces it, and says so" {
 test "on-evict: an uncommitted reservation's uninitialized bytes never reach the hook" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .on_evict = EvictSink.hook,
@@ -3550,6 +3637,7 @@ test "stats counters (hits/misses/expired/evictions/entries/bytes)" {
 
 test "putDefault applies the configured default TTL" {
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .default_ttl_ns = 100,
@@ -3606,6 +3694,7 @@ const EvictSink = struct {
 test "on-evict fires on W-TinyLFU eviction with correct key/value/dirty, and NOT on a plain hit/miss" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 2,
         .on_evict = EvictSink.hook,
@@ -3629,6 +3718,7 @@ test "on-evict fires on W-TinyLFU eviction with correct key/value/dirty, and NOT
 test "on-evict fires on replacement with the outgoing (old) key/value/dirty" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .on_evict = EvictSink.hook,
@@ -3650,6 +3740,7 @@ test "on-evict fires on replacement with the outgoing (old) key/value/dirty" {
 test "on-evict fires once per entry on clear, and not at all when unset" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .on_evict = EvictSink.hook,
@@ -3701,6 +3792,7 @@ test "remove: drops exactly the named key, leaves siblings untouched, no-ops on 
 test "remove: fires on_evict with reason .evicted and frees the entry's memory (no leak)" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 16,
         .on_evict = EvictSink.hook,
@@ -4148,6 +4240,7 @@ test "drainDirty visits exactly the dirty entries, skipping clean ones" {
 test "an evicted dirty entry is reported dirty to on_evict — the write-behind safety net" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 2,
         .on_evict = EvictSink.hook,
@@ -4166,6 +4259,7 @@ test "an evicted dirty entry is reported dirty to on_evict — the write-behind 
 test "a clean (already-persisted) entry is reported non-dirty to on_evict on the same eviction path" {
     var sink: EvictSink = .{};
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 20,
         .max_entries = 2,
         .on_evict = EvictSink.hook,
@@ -4198,7 +4292,7 @@ test "with on_evict unset, eviction/replace/clear behave exactly as before (no c
 
 /// A key's sketch input as a standalone `Cache` hashes it (`Cache.keyFor`).
 fn sketchHash(bytes: []const u8) u64 {
-    return std.hash.Wyhash.hash((Options{ .max_bytes = 0, .max_entries = 0 }).hash_seed, bytes);
+    return test_key.hash(bytes);
 }
 
 test "one hash: a shard's keys still spread over its map slots and its doorkeeper" {
@@ -4207,7 +4301,7 @@ test "one hash: a shard's keys still spread over its map slots and its doorkeepe
     // sketch (re-mixed). Picking the shard from the low bits, or feeding the
     // sketch the hash without the re-mix, would leave every key of shard 0
     // with the same low 4 bits of map slot / doorkeeper index.
-    var sc = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 16 });
+    var sc = try Sharded.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 4096, .shards = 16, .hash_key = test_key });
     defer sc.deinit();
     var slot_seen: [16]bool = @splat(false);
     var dk_seen: [16]bool = @splat(false);
@@ -4714,7 +4808,7 @@ test "random put/get/remove/replace sequences keep every region queue and the ex
 // replacement of the value, or the last read.
 
 fn idleCache(idle_ns: i64, max_entries: usize) Cache {
-    return Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = max_entries, .idle_ttl_ns = idle_ns });
+    return Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = max_entries, .idle_ttl_ns = idle_ns });
 }
 
 test "idle ttl: a hit refreshes the deadline, silence expires the entry, and it counts as expired" {
@@ -4940,7 +5034,7 @@ test "Cache.getOrLoad: the stored entry carries the given ttl and generation" {
 // `Cache.climbIfDue` for what was kept and changed.
 
 test "adaptive_window off (the default): the window stays ~1 % and the climber never runs" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 200 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 200 });
     defer c.deinit();
     var kbuf: [16]u8 = undefined;
     for (0..20_000) |i| {
@@ -4968,6 +5062,7 @@ fn expectAdaptiveInvariants(c: *Cache) !void {
 
 test "adaptive window: random get/put/remove keep every structural invariant while the window moves" {
     var c = Cache.init(testing.allocator, .{
+        .hash_key = test_key,
         .max_bytes = 1 << 30,
         .max_entries = 100,
         .adaptive_window = true,
@@ -5009,7 +5104,7 @@ const TraceResult = struct { overall: f64, late: f64, window: usize };
 fn replayTrace(kind: TraceKind, adaptive: bool) !TraceResult {
     const cap = 200;
     const ops: usize = 80_000;
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = cap, .adaptive_window = adaptive });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = cap, .adaptive_window = adaptive });
     defer c.deinit();
 
     const universe = 5000;

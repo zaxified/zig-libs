@@ -129,7 +129,7 @@ fn newCache() !Sharded {
     return Sharded.init(std.heap.smp_allocator, .{
         .max_bytes = 1 << 30,
         .max_entries = capacity,
-        .shard_seed = 0x5EED_5EED_5EED_5EED, // reproducible placement
+        .hash_key = .{ .bytes = "ramcache--bench!".* }, // reproducible placement
     });
 }
 
