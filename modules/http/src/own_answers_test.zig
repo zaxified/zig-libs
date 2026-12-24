@@ -37,13 +37,56 @@ const Probe = struct {
         const p: *Probe = @ptrCast(@alignCast(req.context.?));
         defer p.done.store(1, .release);
         const what = req.path;
-        if (std.mem.eql(u8, what, "/fail")) {
+        const long: [9000]u8 = @splat('x');
+        if (std.mem.eql(u8, what, "/write")) {
+            rw.setStatus(101);
+            try rw.writeAll("x");
+        } else if (std.mem.eql(u8, what, "/bare")) {
+            rw.setStatus(103);
+        } else if (std.mem.eql(u8, what, "/propagate")) {
+            rw.setStatus(100);
+            try rw.writeAll(&long);
+        } else if (std.mem.eql(u8, what, "/swallow")) {
+            rw.setStatus(100);
+            rw.writeAll(&long) catch {};
+            rw.setStatus(200);
+            rw.writeAll(&long) catch {};
+        } else if (std.mem.eql(u8, what, "/flush")) {
+            rw.setStatus(102);
+            try rw.writeAll("x");
+            rw.flush() catch {};
+            rw.setStatus(200);
+        } else if (std.mem.eql(u8, what, "/commit")) {
+            rw.setStatus(199);
+            rw.commitHead() catch {};
+            rw.setStatus(200);
+        } else if (std.mem.eql(u8, what, "/end")) {
+            rw.setStatus(101);
+            rw.end() catch {};
+            rw.setStatus(200);
+            rw.writeAll("x") catch {};
+        } else if (std.mem.eql(u8, what, "/detach")) {
+            rw.setStatus(101);
+            rw.detach();
+        } else if (std.mem.eql(u8, what, "/detach-body")) {
+            rw.setStatus(101);
+            try rw.writeAll("abc");
+            rw.detach();
+        } else if (std.mem.eql(u8, what, "/trailers")) {
+            try rw.declareTrailers(&.{"x-sum"});
+            rw.setStatus(101);
+            rw.writeAll(&long) catch {};
+            rw.setTrailer("x-sum", "1") catch {};
+        } else if (std.mem.eql(u8, what, "/fail")) {
             return error.Boom;
         } else {
             try rw.writeAll("ok");
         }
     }
 };
+
+/// The paths whose handler sets a 1xx status by hand.
+const interim = [_][]const u8{ "/write", "/bare", "/propagate", "/swallow", "/flush", "/commit", "/end", "/detach", "/detach-body", "/trailers" };
 
 // ── HTTP/1.1 ────────────────────────────────────────────────────────────────
 
@@ -76,6 +119,7 @@ test "h1: the server's own answer to HEAD has the head of the answer and no cont
         .{ .wire = "HEAD * HTTP/1.1\r\nHost: t\r\n\r\n", .status = "400", .reason = "Bad Request" },
         .{ .wire = "HEAD / HTTP/1.1\r\nHost: t\r\nContent-Encoding: br\r\nContent-Length: 1\r\n\r\nx", .status = "415", .reason = "Unsupported Media Type" },
         .{ .wire = "HEAD / HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\n123456789", .status = "413", .reason = "Content Too Large", .max_body = 8 },
+        .{ .wire = "HEAD /write HTTP/1.1\r\nHost: t\r\n\r\n", .status = "500", .reason = "Internal Server Error" },
         // Before the request line is read, nobody knows it was a HEAD.
         .{ .wire = "HEAD / HTTP/9.9\r\n\r\n", .status = "505", .reason = "HTTP Version Not Supported", .text = true },
     }) |c| {
@@ -91,6 +135,28 @@ test "h1: the server's own answer to HEAD has the head of the answer and no cont
         try testing.expectEqualStrings(c.status, out.written()[9..12]);
         try testing.expect(std.mem.endsWith(u8, out.written(), end));
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "HTTP/1.1 "));
+    }
+}
+
+test "h1: a 1xx a handler sets is never the final head" {
+    for (interim) |path| {
+        errdefer std.debug.print("path: {s}\n", .{path});
+        var wire: [256]u8 = undefined;
+        var p: Probe = .{};
+        var out: Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        overH1(&p, null, try std.mem.print(&wire, "GET {s} HTTP/1.1\r\nHost: t\r\n\r\nGET /next HTTP/1.1\r\nHost: t\r\n\r\n", .{path}), &out.writer);
+        const got = out.written();
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500 "));
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u8, got, "HTTP/1.1 1"));
+        try testing.expectEqual(@as(u32, 1), p.errors.load(.monotonic));
+        try testing.expectEqual(@as(u16, 500), p.status.load(.monotonic));
+        // A handler error keeps the connection, and then the next request is
+        // answered; a connection that does not keep says so.
+        if (std.mem.count(u8, got, "HTTP/1.1 ") == 1)
+            try testing.expect(std.mem.find(u8, got, "Connection: close\r\n") != null)
+        else
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
     }
 }
 
@@ -263,6 +329,8 @@ test "h2: the server's own answer to HEAD ends with its head, content-length inc
         .{ .send = .{ .method = "HEAD", .path = "/%00" }, .status = "400", .reason = "Bad Request" },
         .{ .send = .{ .method = "HEAD", .path = "/x", .complete = false, .body = "123456789", .max_body = 8 }, .status = "413", .reason = "Content Too Large" },
         .{ .send = .{ .method = "HEAD", .path = "/fail" }, .status = "500", .reason = "Internal Server Error" },
+        .{ .send = .{ .method = "HEAD", .path = "/write" }, .status = "500", .reason = "Internal Server Error" },
+        .{ .send = .{ .method = "HEAD", .path = "/propagate" }, .status = "500", .reason = "Internal Server Error" },
     }) |c| {
         errdefer std.debug.print("path {s}, threaded {}\n", .{ c.send.path, threaded });
         var p: Probe = .{};
@@ -272,5 +340,20 @@ test "h2: the server's own answer to HEAD ends with its head, content-length inc
         try testing.expectEqual(@as(u32, 0), seen.data_frames);
         try testing.expect(seen.end);
         try seen.expectResets(&.{});
+    };
+}
+
+test "h2: a 1xx a handler sets is never the final head" {
+    for ([_]bool{ false, true }) |threaded| for (interim) |path| {
+        errdefer std.debug.print("path {s}, threaded {}\n", .{ path, threaded });
+        var p: Probe = .{};
+        const seen = try overH2(&p, .{ .path = path }, threaded);
+        try testing.expectEqualStrings("500", &seen.status);
+        try testing.expectEqual(@as(u32, 1), seen.heads);
+        try testing.expectEqual(@as(usize, "Internal Server Error\n".len), seen.data);
+        try testing.expect(seen.end);
+        try seen.expectResets(&.{});
+        try testing.expectEqual(@as(u32, 1), p.errors.load(.monotonic));
+        try testing.expectEqual(@as(u16, 500), p.status.load(.monotonic));
     };
 }

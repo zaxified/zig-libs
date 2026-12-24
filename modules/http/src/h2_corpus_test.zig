@@ -17,10 +17,8 @@
 //! meant to alter the wire,** do that before and after, read the diff, then
 //! copy what the failure texts of both kinds of run say into `expected`.
 //!
-//! **Recorded as it is, not as it should be.** Two things in the record are
-//! defects of the server (`SPEC.md`, backlog); fixing one changes the hashes:
-//!   * a handler that sets a 1xx status gets it sent as the final head, with
-//!     END_STREAM (RFC 9113 §8.1);
+//! **Recorded as it is, not as it should be.** One thing in the record is a
+//! defect of the server (`SPEC.md`, backlog); fixing it changes the hashes:
 //!   * a response that fails after its head went out, while the request is
 //!     still arriving, resets the stream twice (§5.1: nothing may follow).
 //!
@@ -50,9 +48,9 @@ const F = hpack.Field;
 
 /// Recorded on the server as it was before its protocol-neutral part moved to
 /// `mux.zig` (2026-12-23). Changed since on purpose, the same day: the server's
-/// own answer to HEAD ends with its head.
+/// own answer to HEAD ends with its head, and a 1xx a handler sets is a 500.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
-    .{ .group = "status", .sessions = 348, .all = 0xb668afc8d3cd45c0, .part = 0xf9e690e1da205b6f },
+    .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
     .{ .group = "malformed", .sessions = 756, .all = 0x36279386844d03cd, .part = 0xdc2ccc7fb136b56b },
     .{ .group = "length", .sessions = 1275, .all = 0xff42a7a2b9834ca8, .part = 0xb4457e633c80273d },
     .{ .group = "bodies", .sessions = 4230, .all = 0xe5d6855f929d2963, .part = 0x0cdf387ce5e56a0e },

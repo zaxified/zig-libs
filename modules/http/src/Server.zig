@@ -3165,7 +3165,9 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // about the detach keeps writing the body (an SSE pump, say) before it
     // closes the socket. An embedder that does not know simply closes, which
     // is the h1 behavior `ResponseWriter.detach` documents.
-    if (rw.detached) {
+    // A response whose status cannot go out has nothing to stay open: `end`
+    // below answers for it.
+    if (rw.detached and !rw.statusRefused()) {
         rw.flush() catch return .close;
         return .close;
     }
@@ -4132,6 +4134,9 @@ pub const ResponseWriter = struct {
 
     ended: bool = false,
     failed: bool = false,
+    /// A head with a 1xx status was asked for (`refuseStatus`): this response
+    /// stays failed, whatever status the handler sets afterwards.
+    refused_status: bool = false,
     /// See `detach`. Only the single-task h2 serve loop reads it.
     detached: bool = false,
     /// See `upgrade`: only the h1 serving loop sets it, and only for a
@@ -4295,7 +4300,10 @@ pub const ResponseWriter = struct {
     }
 
     /// Set the response status (default 200). Ignored once the head is on
-    /// the wire (mirrors Go's "superfluous WriteHeader").
+    /// the wire (mirrors Go's "superfluous WriteHeader"). A 1xx status is
+    /// interim (RFC 9110 §15.2) and never goes out as the head of a response:
+    /// the write, flush or `end` that would send it fails with
+    /// `error.WriteFailed`, and the server answers 500. `upgrade` sends 101.
     pub fn setStatus(rw: *ResponseWriter, status: u16) void {
         if (!rw.sent_head) rw.status = status;
     }
@@ -4997,13 +5005,14 @@ pub const ResponseWriter = struct {
         if (slash) |i| if (!h1.isToken(protocol[i + 1 ..])) return error.InvalidHeader;
         try rw.putHeader("Connection", "Upgrade");
         try rw.putHeader("Upgrade", protocol);
+        if (rw.refused_status) return error.WriteFailed;
         rw.status = 101;
         // A 101 ends the HTTP exchange; `Connection: close` would contradict
         // the `Connection: Upgrade` above, and the loop stops either way.
         rw.close_connection = false;
         rw.serving = null;
         rw.body = .discard;
-        try rw.writeHead(.none);
+        try rw.emitHead(.none);
         rw.ended = true;
         rw.detached = true;
         rw.handed_over = true;
@@ -5053,6 +5062,9 @@ pub const ResponseWriter = struct {
     /// calls it after the handler, so handlers may omit it. Does not flush
     /// `out`.
     pub fn end(rw: *ResponseWriter) Writer.Error!void {
+        // Before `ended`: a handler that swallows this error and returns must
+        // not leave the serving loop with a response that looks finished.
+        if (rw.statusRefused()) return rw.refuseStatus();
         if (rw.ended) return;
         rw.ended = true;
         // Trailers with no trailer section to put them in. `declareTrailer`
@@ -5193,6 +5205,7 @@ pub const ResponseWriter = struct {
         rw.trailers_len = 0;
         rw.ended = false;
         rw.failed = false;
+        rw.refused_status = false;
         rw.content_encoding = null;
         rw.body = .buffering;
         rw.interface.end = 0;
@@ -5384,10 +5397,28 @@ pub const ResponseWriter = struct {
 
     const Framing = union(enum) { none, content_length: u64, chunked };
 
+    /// Whether the response can no longer go out: nothing is on the wire and
+    /// its status is, or was, one that no final head may carry.
+    fn statusRefused(rw: *const ResponseWriter) bool {
+        return !rw.sent_head and (rw.refused_status or (rw.status >= 100 and rw.status < 200));
+    }
+
+    fn refuseStatus(rw: *ResponseWriter) Writer.Error {
+        rw.refused_status = true;
+        rw.failed = true;
+        return error.WriteFailed;
+    }
+
+    /// The head of a response: every path but `upgrade`, on every protocol.
+    fn writeHead(rw: *ResponseWriter, framing: Framing) Writer.Error!void {
+        if (rw.statusRefused()) return rw.refuseStatus();
+        return rw.emitHead(framing);
+    }
+
     /// Emit the status line + headers. Header order: user headers (set
     /// order), then auto Date/Server, Vary/Content-Encoding (compression),
     /// Connection, framing.
-    fn writeHead(rw: *ResponseWriter, framing: Framing) Writer.Error!void {
+    fn emitHead(rw: *ResponseWriter, framing: Framing) Writer.Error!void {
         if (rw.field_sink) |sink| return rw.writeHeadToSink(sink, framing);
         const out = rw.out;
         try out.print("HTTP/1.1 {d} {s}\r\n", .{ rw.status, reasonPhrase(rw.status) });
