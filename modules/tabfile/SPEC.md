@@ -28,15 +28,39 @@ a window. **Not now:** `.ods`, fixed-width text.
 - **Encoding:** byte-order mark (UTF-8, UTF-16, UTF-32); NULs in every other byte of the first 4 KiB: UTF-16 (anywhere
   else: not a text); UTF-8 valid over the whole file; a byte 0x80-0x9F: windows-1250 (ISO 8859-2 has only controls
   there); any of A9 AB AE B9 BB BE: ISO 8859-2; else the caller's page. Other pages (cp852, windows-1252, ...) are given.
-- **Sample:** the first 64 KiB and 200 records; rows of a sheet, 200 filled ones.
-- **Delimiter:** a candidate fits when nine of ten records from its first match on have the same number of fields, over
-  one, and the matches are not a few lines at the end. Ties: larger share, earlier start of the table, the caller's order.
+- **The governing rule:** a guess may be wrong, but says `.guess`, and no data row is lost, joined or marked away
+  without a trace.
+- **Sample:** the first 64 KiB and 200 records; rows of a sheet, 200 filled ones. A header that does not end inside the
+  sample is `LimitExceeded` (`record_size`), never a cut name.
+- **Line ends:** decided from the decoded text, whatever gave the encoding. A text becomes one of line feeds when it has
+  a carriage return and no line feed outside its quoted fields (a quote opens one at the start of a field and closes it
+  before `;` `,` tab `|` or a line end). The line ends of a file of line feeds are outside, so it is left alone.
+- **Delimiter:** a candidate that splits some record into two of the caller's names wins (`certain` when only one does).
+  Otherwise it fits when nine of ten records from its first match on have the same number of fields, over one, and the
+  matches are not a few lines at the end. Up to three records after the last match, fewer than the matches, are a
+  trailer and do not count, unless more lines without the character stand above the table than it has matches. `,` does
+  not fit when the first record has none and every `,` of the matching ones is between two digits; when the first has
+  one too, the answer is `guess`. Ties: larger share, earlier start of the table, the caller's order. `certain` needs one
+  fit and every record matching; a table with more records above it than in it is a `guess`.
+- **Width of a text:** the count with the most `matching²` per record from its first match on, so a long preamble does
+  not decide it.
 - **Header:** the first row with two of the caller's names (one for one column); else the first row of the table if it
-  has no value in it (digits with separators); else none.
+  has no value in it (digits with separators); else none. A sheet also takes a row of texts with one cell less than
+  the table (at least two) when it lies over the rows below and the first full row below it is not texts over values.
+- **Table start without a header**, found or given: for a text the first record with two fields (one in a table of one
+  column), for a sheet the first row with two filled cells. A preamble of two cells comes back as data: visible is
+  better than lost. The formats differ on purpose: a text writes every field of a record, so `Novak;;` is a row of
+  three and may well be the first of the data, while a title (`Report`) has one field. A sheet writes only the cells it
+  has, so only their number tells a title from a row.
 - **First column of a sheet:** the header's first, or further left where most data rows start; without a header the
   leftmost filled one. Cells left of it are counted in `Row.outside`.
-- **Totals:** a `SUM(`/`SUBTOTAL(` formula that names another row, or a first text among `total_captions` in a row that
-  is not full. Only a data row is marked.
+- **Totals:** a `SUM(`/`SUBTOTAL(` formula that refers to cells of other rows of this sheet and none of its own (own row
+  inside a range, or a range of whole columns, is own row; a single cell with a fixed row is a constant; other sheets
+  and texts are skipped), or a first text among `total_captions` in a row that is not full. Only a data row is marked.
+- **Quoted line breaks:** read as recognition reads them, whatever the field count. A record over several lines that is
+  short of the table, with a field holding a line break and the delimiter, has that field `bad` (`unclosed_quote`).
+- **Why not `csvstream.sniff`:** it reads a file that is a table from its first line; an export has preambles, footers
+  and decimal commas, and the header may be named by the caller.
 
 ## Limits and refusals
 
@@ -62,7 +86,7 @@ against the same sentence, workbooks by the `xlsx` writer or packed from XML.
 ## Verification
 
 `scripts/modtest tabfile`. `src/tests.zig`: every encoding of one sentence, a character cut at a piece border, text and
-workbook recognition, marks, limits and refusals. `src/detect.zig`: delimiter cases. `src/fuzz_test.zig`: valid files of
+workbook recognition, marks, limits and refusals. `src/detect.zig`: delimiter cases; `src/source.zig`: which formulas are totals. `src/fuzz_test.zig`: valid files of
 both formats with bytes damaged, opened and read twice (`TABFILE_FUZZ`, harness `tabfile-read`); 3000 seeds in the
 ordinary run.
 
@@ -72,6 +96,10 @@ ordinary run.
 - Windows: opening a file another program holds was not tried.
 
 ## Backlog / deferred
+
+- **A stray quote that leaves a record as wide as the table or wider** joins its lines without a mark; only a short
+  record is told apart from a real quoted line break.
+- **A header without a caption in a text file** that also has one field less is not looked for (a sheet's is).
 
 - **Hidden columns** of a workbook are read like others: the `xlsx` reader does not report them. Needs that first.
 - **A header row beyond the sample** of a text file: read on to it.

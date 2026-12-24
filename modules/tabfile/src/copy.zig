@@ -40,12 +40,15 @@ pub const Copy = struct {
 const piece = 16 * 1024;
 
 /// Copy `input` into `output`, which is cut to the copy's length. A text file
-/// keeps its lines: line n of the copy is line n of the original (a file with
-/// carriage returns only, as old Macs wrote them, gets line feeds).
+/// keeps its lines: line n of the copy is line n of the original (a file whose
+/// lines end in carriage returns, as old Macs wrote them, gets line feeds, also
+/// inside its quoted fields). On an error `output` is emptied, if it can be.
 pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Options) Error!Copy {
     var unused: root.Diagnostics = .{};
     const diag = options.diagnostics orelse &unused;
     diag.* = .{};
+    // Half a copy would be read as a whole table.
+    errdefer output.setLength(io, 0) catch {};
     const size = (input.stat(io) catch return error.ReadFailed).size;
     if (size > options.max_bytes) {
         diag.limit = .file_size;
@@ -75,7 +78,6 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
     }
 
     const bom = encoding.sniffBom32(head);
-    var mac_lines = false;
     if (options.encoding) |e| {
         result.encoding = e;
     } else if (bom) |b| {
@@ -91,7 +93,6 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
         result.encoding_sure = .likely;
     } else {
         const seen = try scan(io, input, options.max_bytes);
-        mac_lines = seen.cr and !seen.lf;
         if (seen.utf8) {
             result.encoding = .{ .encoding = .utf8 };
             result.encoding_sure = .certain;
@@ -108,54 +109,132 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
         }
     }
 
-    var decoder: encoding.Decoder = .init(result.encoding.?, .{});
-    var at: u64 = 0;
+    var start: u64 = 0;
     if (bom) |b| {
         const fits = switch (result.encoding.?) {
             .encoding => |e| e == .utf8 and b == .utf8,
             .utf16 => |e| (e == .le and b == .utf16le) or (e == .be and b == .utf16be),
             .utf32 => |e| (e == .le and b == .utf32le) or (e == .be and b == .utf32be),
         };
-        if (fits) at = b.len();
+        if (fits) start = b.len();
     }
+    // Whether the lines end in carriage returns shows in the decoded text only:
+    // such a file is decoded a second time.
+    var mac_lines = false;
     var out: [piece * 3 + 8]u8 = undefined;
-    var line: u32 = 1;
     while (true) {
-        const n = try read(io, input, &in, at);
-        at += n;
-        if (at > options.max_bytes) {
-            diag.limit = .file_size;
-            return error.LimitExceeded;
-        }
-        const last = n == 0;
-        var done: usize = 0;
+        var decoder: encoding.Decoder = .init(result.encoding.?, .{});
+        var ends: LineEnds = .{};
+        var at = start;
+        var line: u32 = 1;
+        result.size = 0;
+        result.undecodable = 0;
+        result.undecodable_line = null;
         while (true) {
-            const p = decoder.decodeInto(in[done..n], &out, last);
-            done += p.read;
-            const text = out[0..p.written];
-            if (mac_lines) std.mem.replaceScalar(u8, text, '\r', '\n');
-            var from: usize = 0;
-            // A NUL is in no text: this is some other kind of file.
-            if (std.mem.findScalar(u8, text, 0)) |nul| {
-                diag.row = line +| @as(u32, @intCast(std.mem.countScalar(u8, text[0..nul], '\n')));
-                return error.NotATable;
+            const n = try read(io, input, &in, at);
+            at += n;
+            if (at > options.max_bytes) {
+                diag.limit = .file_size;
+                return error.LimitExceeded;
             }
-            while (std.mem.findPos(u8, text, from, encoding.replacement_char)) |i| {
-                line +|= @intCast(std.mem.countScalar(u8, text[from..i], '\n'));
-                result.undecodable += 1;
-                if (result.undecodable_line == null) result.undecodable_line = line;
-                from = i + encoding.replacement_char.len;
+            const last = n == 0;
+            var done: usize = 0;
+            while (true) {
+                const p = decoder.decodeInto(in[done..n], &out, last);
+                done += p.read;
+                const text = out[0..p.written];
+                // A NUL is in no text: this is some other kind of file.
+                if (std.mem.findScalar(u8, text, 0)) |nul| {
+                    ends.feed(text[0..nul]);
+                    diag.row = if (!mac_lines and ends.carriageOnly())
+                        1 +| ends.carriage
+                    else
+                        line +| @as(u32, @intCast(std.mem.countScalar(u8, text[0..nul], if (mac_lines) '\r' else '\n')));
+                    return error.NotATable;
+                }
+                if (mac_lines) std.mem.replaceScalar(u8, text, '\r', '\n') else ends.feed(text);
+                var from: usize = 0;
+                while (std.mem.findPos(u8, text, from, encoding.replacement_char)) |i| {
+                    line +|= @intCast(std.mem.countScalar(u8, text[from..i], '\n'));
+                    result.undecodable += 1;
+                    if (result.undecodable_line == null) result.undecodable_line = line;
+                    from = i + encoding.replacement_char.len;
+                }
+                line +|= @intCast(std.mem.countScalar(u8, text[from..], '\n'));
+                output.writePositionalAll(io, text, result.size) catch return error.WriteFailed;
+                result.size += text.len;
+                if (p.status != .output_full) break;
             }
-            line +|= @intCast(std.mem.countScalar(u8, text[from..], '\n'));
-            output.writePositionalAll(io, text, result.size) catch return error.WriteFailed;
-            result.size += text.len;
-            if (p.status != .output_full) break;
+            if (last) break;
         }
-        if (last) break;
+        if (mac_lines or !ends.carriageOnly()) break;
+        mac_lines = true;
     }
     output.setLength(io, result.size) catch return error.WriteFailed;
     return result;
 }
+
+/// What ends the lines of a text, outside its quoted fields. A quote opens one
+/// only at the start of a field (after a line end or `;`, `,`, tab, `|`) and
+/// closes it only before one of these, as the reader has it. The line ends of a
+/// file written with line feeds are outside quoted fields, so it is never taken
+/// for one with carriage returns.
+const LineEnds = struct {
+    state: enum { field_start, plain, quoted, quote_seen } = .field_start,
+    feed_seen: bool = false,
+    carriage: u32 = 0,
+    /// Inside the quoted field that is open now; they count if it never closes.
+    quoted_feed: bool = false,
+    quoted_carriage: u32 = 0,
+
+    fn feed(e: *LineEnds, text: []const u8) void {
+        for (text) |c| {
+            switch (e.state) {
+                .quoted => {
+                    if (c == '"') e.state = .quote_seen else e.inside(c);
+                    continue;
+                },
+                .quote_seen => switch (c) {
+                    '"' => {
+                        e.state = .quoted;
+                        continue;
+                    },
+                    ';', ',', '\t', '|', '\r', '\n' => {},
+                    // A quote inside the field: it goes on.
+                    else => {
+                        e.state = .quoted;
+                        continue;
+                    },
+                },
+                .field_start => if (c == '"') {
+                    e.state = .quoted;
+                    e.quoted_feed = false;
+                    e.quoted_carriage = 0;
+                    continue;
+                },
+                .plain => {},
+            }
+            e.state = .field_start;
+            switch (c) {
+                '\r' => e.carriage +|= 1,
+                '\n' => e.feed_seen = true,
+                ';', ',', '\t', '|' => {},
+                else => e.state = .plain,
+            }
+        }
+    }
+
+    fn inside(e: *LineEnds, c: u8) void {
+        if (c == '\n') e.quoted_feed = true;
+        if (c == '\r') e.quoted_carriage +|= 1;
+    }
+
+    fn carriageOnly(e: *const LineEnds) bool {
+        const open = e.state == .quoted;
+        if (e.feed_seen or (open and e.quoted_feed)) return false;
+        return e.carriage != 0 or (open and e.quoted_carriage != 0);
+    }
+};
 
 fn read(io: std.Io, file: std.Io.File, buf: []u8, at: u64) Error!usize {
     return file.readPositionalAll(io, buf, at) catch error.ReadFailed;
@@ -190,8 +269,6 @@ const Seen = struct {
     utf8: bool = true,
     high_controls: bool = false,
     latin2: bool = false,
-    cr: bool = false,
-    lf: bool = false,
 };
 
 /// One pass over the whole file for what decides the encoding of a text
@@ -206,8 +283,6 @@ fn scan(io: std.Io, input: std.Io.File, max_bytes: u64) Error!Seen {
         const n = try read(io, input, &in, at);
         at += n;
         for (in[0..n]) |b| switch (b) {
-            '\r' => seen.cr = true,
-            '\n' => seen.lf = true,
             0x80...0x9f => seen.high_controls = true,
             0xa9, 0xab, 0xae, 0xb9, 0xbb, 0xbe => seen.latin2 = true,
             else => {},

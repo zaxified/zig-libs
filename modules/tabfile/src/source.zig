@@ -114,8 +114,12 @@ pub const Source = struct {
         s.diagnostics = .{};
         s.blank_rows = 0;
         s.merged_ranges = 0;
-        if (s.book != null) return s.restartSheet();
-        return s.restartText();
+        const restarted = if (s.book != null) s.restartSheet() else s.restartText();
+        // Nothing is open after a failed restart: `next` gives the same error.
+        restarted catch |e| {
+            s.failure = e;
+            return e;
+        };
     }
 
     fn over(s: *Source, limit: root.Limit) error{LimitExceeded} {
@@ -150,15 +154,16 @@ pub const Source = struct {
         const chosen: detect.Delimiter = if (given) |d|
             .{ .byte = d, .sure = .given }
         else
-            try detect.delimiter(scratch, sample, cut, o.delimiters, o.quote, o.max_quoted_lines);
+            try detect.delimiter(scratch, sample, cut, o.delimiters, o.quote, o.max_quoted_lines, o.known_names);
         const d = chosen.byte;
         if (d == '\n' or d == '\r' or (o.quote != 0 and d == o.quote)) return error.InvalidDialect;
         s.layout.delimiter = if (d == 0) null else d;
         s.layout.delimiter_sure = chosen.sure;
 
         const list = try detect.records(scratch, sample, cut, d, o.quote, o.max_quoted_lines);
-        const u = try detect.usual(scratch, list, if (d == 0) 1 else 2);
+        const u = detect.usual(list, if (d == 0) 1 else 2);
         const columns: u32 = if (u.count == 0) @intFromBool(list.len != 0) else u.count;
+        // Where a header is looked for.
         var start: usize = if (u.count == 0) 0 else u.start;
         var header: ?usize = null;
         switch (o.header) {
@@ -172,7 +177,7 @@ pub const Source = struct {
             .auto => {
                 const need = @min(2, columns);
                 header = for (list, 0..) |r, i| {
-                    if (need != 0 and try s.matches(scratch, r, d) >= need) break i;
+                    if (need != 0 and try detect.known(scratch, r, d, o.quote, o.known_names) >= need) break i;
                 } else null;
                 if (header != null) {
                     s.layout.header_sure = .certain;
@@ -197,7 +202,20 @@ pub const Source = struct {
                 }
             },
         }
-        if (header) |h| start = h;
+        if (header) |h| {
+            if (list[h].cut) {
+                s.diagnostics.row = list[h].at + lines_before;
+                return s.over(.record_size);
+            }
+            start = h;
+        } else {
+            // Without a header only a line of one field is above a table of more:
+            // what may be data is not marked away. Fields, not filled ones:
+            // `Novak;;` may well be the first row of the data.
+            start = for (list, 0..) |r, i| {
+                if (r.count >= @min(2, columns)) break i;
+            } else 0;
+        }
         s.layout.columns = columns;
         if (start < list.len) s.layout.table_row = list[start].at + lines_before;
         if (header) |h| {
@@ -223,20 +241,9 @@ pub const Source = struct {
         };
     }
 
-    /// Cells of a record that are one of the caller's names.
-    fn matches(s: *Source, arena: Allocator, r: detect.Record, d: u8) Error!u32 {
-        if (s.options.known_names.len == 0) return 0;
-        var n: u32 = 0;
-        for (try s.split(arena, r.bytes, d)) |f| {
-            if (detect.isOneOf(f, s.options.known_names)) n += 1;
-        }
-        return n;
-    }
-
     fn restartText(s: *Source) Error!void {
         if (s.csv) |*r| r.deinit();
         s.csv = null;
-        const columns = s.layout.columns;
         s.csv = csvstream.StreamReader.init(s.io, s.gpa, s.file, .{
             .delimiter = s.layout.delimiter orelse 0,
             .quote = s.options.quote,
@@ -244,7 +251,9 @@ pub const Source = struct {
             .max_record_len = s.options.max_record_bytes,
             .quoted_newlines = .span,
             .max_quoted_lines = s.options.max_quoted_lines,
-            .field_check = if (columns > 1) .{ .count = columns } else .none,
+            // A record may have fewer or more fields than the table and still
+            // hold a quoted line break.
+            .field_check = .none,
         }) catch |e| return switch (e) {
             error.InvalidDialect => error.InvalidDialect,
             else => error.ReadFailed,
@@ -286,6 +295,13 @@ pub const Source = struct {
             if (rec.unbalanced_quote and fields.len != 0) {
                 s.cells.items[fields.len - 1] = .{ .bad = .{ .why = .unclosed_quote, .raw = fields[fields.len - 1] } };
             }
+            // One that closed lines further down has swallowed rows: the record
+            // is short and a field holds what separates fields and records.
+            if (rec.spanned and fields.len < s.layout.columns) for (fields, 0..) |f, i| {
+                if (std.mem.findScalar(u8, f, '\n') != null and std.mem.findScalar(u8, f, d) != null) {
+                    s.cells.items[i] = .{ .bad = .{ .why = .unclosed_quote, .raw = f } };
+                }
+            };
             var row: Row = .{ .at = at, .place = s.place(at), .cells = s.cells.items };
             if (row.place == .data) row.total = s.captionTotal(row.cells);
             return row;
@@ -431,13 +447,10 @@ pub const Source = struct {
             if (list.items.len >= detect.max_records and (wanted == null or found_wanted or at > wanted.?)) break;
         }
 
-        const u = try detect.usual(scratch, list.items, 1);
-        var start: usize = 0;
-        for (list.items, 0..) |r, i| if (r.count >= u.count) {
-            start = i;
-            break;
-        };
+        const u = detect.usual(list.items, 1);
         var header: ?usize = null;
+        // A header with a caption less than the columns under it.
+        var short = false;
         switch (o.header) {
             .none => s.layout.header_sure = .given,
             .row => |at| {
@@ -456,6 +469,10 @@ pub const Source = struct {
                 } else {
                     header = for (rows.items, list.items, 0..) |r, l, i| {
                         if (r.texts and l.count >= u.count) break i;
+                        if (r.texts and l.count >= 2 and l.count + 1 == u.count and shortHeader(rows.items, list.items, i, u.count)) {
+                            short = true;
+                            break i;
+                        }
                         // Values in a full row: the data has begun.
                         if (l.count >= u.count) break null;
                     } else null;
@@ -469,7 +486,11 @@ pub const Source = struct {
                 }
             },
         }
-        if (header) |h| start = h;
+        // Without a header the table starts at the first row of two cells, of
+        // one in a table of one column: a preamble of two comes back as data.
+        const start = header orelse for (list.items, 0..) |r, i| {
+            if (r.count >= @min(2, u.count)) break i;
+        } else 0;
         if (start >= list.items.len) return;
 
         // With a header, a stray note left of it does not widen the table, but
@@ -481,8 +502,11 @@ pub const Source = struct {
             last = rows.items[h].last;
             const starts = try scratch.alloc(detect.Record, rows.items.len - h - 1);
             for (rows.items[h + 1 ..], starts) |r, *to| to.* = .{ .at = 0, .count = r.first + 1 };
-            const common = try detect.usual(scratch, starts, 1);
-            if (common.count != 0) first = @min(first, common.count - 1);
+            if (detect.mostFrequent(starts)) |common| first = @min(first, common - 1);
+            if (short) {
+                for (rows.items[h + 1 ..], starts) |r, *to| to.* = .{ .at = 0, .count = r.last + 1 };
+                if (detect.mostFrequent(starts)) |common| last = @max(last, common - 1);
+            }
         } else {
             for (rows.items[start..]) |r| {
                 first = @min(first, r.first);
@@ -507,15 +531,42 @@ pub const Source = struct {
             if (row.index +| 1 != s.layout.header_row.?) continue;
             for (row.cells) |c| {
                 if (c.col < first or c.col - first >= columns) continue;
-                const text = switch (c.value) {
-                    .text => |t| t,
-                    else => c.raw,
+                const own = s.arena.allocator();
+                names[c.col - first] = switch (s.value(c)) {
+                    .date => |d| try own.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(d.year)), d.month, d.day }),
+                    .datetime => |d| try own.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(d.date.year)), d.date.month, d.date.day, d.time.hour, d.time.minute, d.time.second }),
+                    else => try own.dupe(u8, switch (c.value) {
+                        .text => |t| t,
+                        else => c.raw,
+                    }),
                 };
-                names[c.col - first] = try s.arena.allocator().dupe(u8, text);
             }
             break;
         }
         s.layout.names = names;
+    }
+
+    /// Is row `i`, texts with a cell less than the table, its header? It must
+    /// lie over the rows below it, and the next full one must be no better: texts
+    /// only with values under it.
+    fn shortHeader(rows: []const Sampled, list: []const detect.Record, i: usize, width: u32) bool {
+        if (i + 1 >= rows.len) return false;
+        var first: u32 = std.math.maxInt(u32);
+        var last: u32 = 0;
+        for (rows[i + 1 ..]) |r| {
+            first = @min(first, r.first);
+            last = @max(last, r.last);
+        }
+        if (rows[i].first < first or rows[i].last > last) return false;
+        for (list[i + 1 ..], i + 1..) |l, j| {
+            if (l.count < width) continue;
+            if (!rows[j].texts) return true;
+            for (rows[j + 1 ..]) |r| {
+                if (!r.texts) return false;
+            }
+            return true;
+        }
+        return true;
     }
 
     fn value(s: *const Source, c: xlsx.ReadCell) Value {
@@ -546,29 +597,103 @@ pub const Source = struct {
         return .{ .datetime = both };
     }
 
-    /// Does the formula sum cells of other rows? `SUM(B2:D2)` in row 2 is a
-    /// column of every row, `SUM(B2:B9)` below them is a total.
+    /// A reference of an A1 formula: `B2`, `$B$2`, or a part of a range of
+    /// whole columns (`B`) or whole rows (`2`).
+    const Ref = struct {
+        column: bool,
+        row: ?u64,
+        anchored: bool,
+
+        fn parse(token: []const u8) ?Ref {
+            var i: usize = 0;
+            if (i < token.len and token[i] == '$') i += 1;
+            const letters = i;
+            while (i < token.len and std.ascii.isAlphabetic(token[i])) i += 1;
+            const column = i != letters;
+            if (i - letters > 3) return null;
+            var anchored = !column and letters != 0;
+            if (column and i < token.len and token[i] == '$') {
+                anchored = true;
+                i += 1;
+            }
+            const digits = i;
+            var n: u64 = 0;
+            while (i < token.len and std.ascii.isDigit(token[i])) : (i += 1) n = n *| 10 +| (token[i] - '0');
+            if (i != token.len or (!column and i == digits)) return null;
+            return .{ .column = column, .row = if (i == digits) null else n, .anchored = anchored };
+        }
+    };
+
+    fn tokenEnd(f: []const u8, from: usize) usize {
+        var i = from;
+        while (i < f.len and (std.ascii.isAlphanumeric(f[i]) or f[i] == '$' or f[i] == '_' or f[i] == '.')) i += 1;
+        return i;
+    }
+
+    /// Past a reference behind `!`: a cell, a range or a name of another sheet.
+    fn skipRef(f: []const u8, from: usize) usize {
+        const end = tokenEnd(f, from);
+        return if (end < f.len and f[end] == ':') tokenEnd(f, end + 1) else end;
+    }
+
+    /// Does the formula sum cells of other rows and none of its own?
+    /// `SUM(B2:D2)` in row 2 is a column of every row, `SUM($B$2:B3)` in row 3
+    /// a running balance, `SUM(B2:B9)` below them a total.
     fn sumsOtherRows(formula: []const u8, at: u32) bool {
         const f = std.mem.trimStart(u8, formula, " +");
         if (!std.ascii.startsWithIgnoreCase(f, "SUM(") and !std.ascii.startsWithIgnoreCase(f, "SUBTOTAL(")) return false;
+        var other = false;
         var i: usize = std.mem.findScalar(u8, f, '(').? + 1;
         while (i < f.len) {
             const c = f[i];
-            // A range of whole columns, `B:B`.
-            if (c == ':' and i > 0 and i + 1 < f.len and std.ascii.isAlphabetic(f[i - 1]) and std.ascii.isAlphabetic(f[i + 1])) return true;
-            if (!std.ascii.isAlphabetic(c)) {
+            // A text, a sheet's quoted name, or `[…]` of a table or a file.
+            if (c == '"' or c == '\'' or c == '[') {
+                const close: u8 = if (c == '[') ']' else c;
+                i = (std.mem.findScalarPos(u8, f, i + 1, close) orelse return false) + 1;
+                if (c == '\'' and i < f.len and f[i] == '!') i = skipRef(f, i + 1);
+                continue;
+            }
+            const end = tokenEnd(f, i);
+            if (end == i) {
                 i += 1;
                 continue;
             }
-            while (i < f.len and std.ascii.isAlphabetic(f[i])) i += 1;
-            if (i < f.len and f[i] == '$') i += 1;
-            var n: u64 = 0;
-            const digits = i;
-            while (i < f.len and std.ascii.isDigit(f[i])) : (i += 1) n = n *| 10 +| (f[i] - '0');
+            const token = f[i..end];
+            i = end;
+            const next_byte: u8 = if (i < f.len) f[i] else 0;
+            if (next_byte == '!') {
+                i = skipRef(f, i + 1);
+                continue;
+            }
             // Letters before `(` name a function (`LOG10(`), not a cell.
-            if (i != digits and n != at and !(i < f.len and f[i] == '(')) return true;
+            if (next_byte == '(') continue;
+            const a = Ref.parse(token) orelse continue;
+            if (next_byte == ':') {
+                const last = tokenEnd(f, i + 1);
+                // `Sheet1:Sheet3!A1`.
+                if (last < f.len and f[last] == '!') {
+                    i = skipRef(f, last + 1);
+                    continue;
+                }
+                if (Ref.parse(f[i + 1 .. last])) |b| if (last >= f.len or f[last] != '(') {
+                    i = last;
+                    if (a.row != null and b.row != null) {
+                        if (at >= @min(a.row.?, b.row.?) and at <= @max(a.row.?, b.row.?)) return false;
+                        other = true;
+                    } else if (a.column and b.column and a.row == null and b.row == null) {
+                        // Whole columns hold every row, this one too.
+                        return false;
+                    }
+                    continue;
+                };
+            }
+            // One cell: with its row fixed it is a constant, a rate or a price.
+            if (!a.column or a.anchored) continue;
+            const row = a.row orelse continue;
+            if (row == at) return false;
+            other = true;
         }
-        return false;
+        return other;
     }
 
     fn nextSheetRow(s: *Source) Error!?Row {
@@ -581,6 +706,7 @@ pub const Source = struct {
             const at = row.index +| 1;
             s.diagnostics.row = at;
             const first = s.layout.first_column;
+            const place_of = s.place(at);
             var width: usize = s.layout.columns;
             var filled = false;
             for (row.cells) |c| {
@@ -588,6 +714,8 @@ pub const Source = struct {
                 filled = true;
                 if (c.col < first) continue;
                 if (c.col - first >= s.options.max_columns) {
+                    // A note beside the titles is no column of the table.
+                    if (place_of == .above) continue;
                     s.diagnostics.column = c.col;
                     return s.over(.columns);
                 }
@@ -599,12 +727,11 @@ pub const Source = struct {
             }
             try s.cells.resize(s.gpa, width);
             @memset(s.cells.items, .empty);
-            const place_of = s.place(at);
             var outside: u32 = 0;
             var total: ?Row.Total = null;
             for (row.cells) |c| {
                 if (!isFilled(c)) continue;
-                if (c.col < first) {
+                if (c.col < first or c.col - first >= width) {
                     outside += 1;
                     continue;
                 }
@@ -620,10 +747,43 @@ pub const Source = struct {
 };
 
 test "a formula that sums other rows" {
-    try std.testing.expect(Source.sumsOtherRows("SUM(B2:B9)", 10));
-    try std.testing.expect(Source.sumsOtherRows("subtotal(9,$C$2:$C$4)", 5));
-    try std.testing.expect(Source.sumsOtherRows("SUM(B:B)", 3));
-    try std.testing.expect(!Source.sumsOtherRows("SUM(B2:D2)", 2));
-    try std.testing.expect(!Source.sumsOtherRows("SUM(LOG10(B2),C2)", 2));
-    try std.testing.expect(!Source.sumsOtherRows("B2*C2", 9));
+    const yes = [_]struct { []const u8, u32 }{
+        .{ "SUM(B2:B9)", 10 },
+        .{ "subtotal(9,$C$2:$C$4)", 5 },
+        .{ "SUM(B2,B3)", 4 },
+        .{ "SUM(B$2:B3)", 4 }, // a balance that leaves out its own row
+        .{ "SUM(2:5)", 9 },
+        .{ "SUM(B2:B3)*1E3", 4 },
+        .{ "SUM('My 2024'!B4,B2:B3)", 4 },
+    };
+    const no = [_]struct { []const u8, u32 }{
+        .{ "SUM(B2:D2)", 2 },
+        .{ "SUM(LOG10(B2),C2)", 2 },
+        .{ "B2*C2", 9 },
+        .{ "SUM($B$2:B3)", 3 }, // a running balance
+        .{ "SUM(B5)*$H$1", 5 }, // a constant
+        .{ "SUM(B5,$H1)", 5 },
+        .{ "SUM(B2,H$1)", 2 },
+        .{ "SUM(Sheet1!B4)", 4 },
+        .{ "SUM(Sheet1!B9:B12)", 4 },
+        .{ "SUM(Sheet2!B3:D3)", 3 },
+        .{ "SUM('My 2024'!B3)", 4 },
+        .{ "SUM('It''s 2'!B3)", 4 },
+        .{ "SUM(Sheet1:Sheet3!A1)", 4 },
+        .{ "SUM(B2*1E3)", 2 },
+        .{ "SUM(B4*1E3)", 4 },
+        .{ "SUM(B:B)", 3 }, // whole columns hold its own row
+        .{ "SUM(B4,B2:B3)", 4 },
+        .{ "SUM(IF(A4=\"B9\",1,0))", 4 },
+        .{ "SUM(Table1[Q1],B4)", 4 },
+        .{ "SUM(1,2)", 3 },
+    };
+    for (yes) |c| {
+        errdefer std.debug.print("{s} in {d}\n", .{ c[0], c[1] });
+        try std.testing.expect(Source.sumsOtherRows(c[0], c[1]));
+    }
+    for (no) |c| {
+        errdefer std.debug.print("{s} in {d}\n", .{ c[0], c[1] });
+        try std.testing.expect(!Source.sumsOtherRows(c[0], c[1]));
+    }
 }

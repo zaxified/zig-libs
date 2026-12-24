@@ -398,3 +398,316 @@ test "workbook: what is refused is told apart" {
     try testing.expectError(error.NotATable, f.open(out.written(), .{}));
     try testing.expectError(error.OldWorkbook, f.open("\x09\x04\x06\x00\x00\x00\x10\x00rest", .{}));
 }
+
+// ── what the reviews of the first version found ─────────────────────────────
+
+fn expectFile(f: *Files, bytes: []const u8, options: tabfile.Options, want: []const u8) !void {
+    const s = try f.open(bytes, options);
+    defer s.deinit();
+    try expectRows(s, want);
+}
+
+test "text: a column of decimal commas is one column" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open("Cena\r\n1,50\r\n0,80\r\n2,30\r\n", .{});
+    defer s.deinit();
+    try testing.expectEqual(@as(?u8, null), s.layout.delimiter);
+    try testing.expectEqual(@as(?u32, 1), s.layout.header_row);
+    try testing.expectEqual(@as(u32, 1), s.layout.columns);
+    try expectRows(s, "1 header:Cena\n2:1,50\n3:0,80\n4:2,30\n");
+}
+
+const statement = "Account;123\nOwner;X\nFrom;1.1.2026\nTo;31.1.2026\nDate;Amount;Note\n2.1.2026;5,00;a\n3.1.2026;6,00;b\n";
+const statement_rows = "1 above:Account|123|\n2 above:Owner|X|\n3 above:From|1.1.2026|\n4 above:To|31.1.2026|\n" ++
+    "5 header:Date|Amount|Note\n6:2.1.2026|5,00|a\n7:3.1.2026|6,00|b\n";
+
+test "text: a preamble longer than the data" {
+    var f: Files = try .init();
+    defer f.deinit();
+    for ([_]tabfile.Options{ .{}, .{ .delimiter = ';' }, .{ .known_names = &.{ "Date", "Amount" } } }) |options| {
+        const s = try f.open(statement, options);
+        defer s.deinit();
+        try testing.expectEqual(@as(?u8, ';'), s.layout.delimiter);
+        try testing.expectEqual(@as(?u32, 5), s.layout.header_row);
+        try testing.expectEqual(@as(u32, 3), s.layout.columns);
+        try expectRows(s, statement_rows);
+    }
+}
+
+test "text: without a header no line with the table's fields is above it" {
+    var f: Files = try .init();
+    defer f.deinit();
+    try expectFile(&f, "1;a\n2;b;x\n3;c;y\n", .{ .header = .none, .delimiter = ';' }, "1:1|a|\n2:2|b|x\n3:3|c|y\n");
+    // one filled field of three is still the first row of the data
+    try expectFile(&f, "Novak;;\nDvorak;Jan;123\nSvoboda;Eva;456\n", .{ .header = .none }, "1:Novak||\n2:Dvorak|Jan|123\n3:Svoboda|Eva|456\n");
+    try expectFile(&f, "0042;;\nDvorak;Jan;123\nSvoboda;Eva;456\n", .{}, "1:0042||\n2:Dvorak|Jan|123\n3:Svoboda|Eva|456\n");
+    // a line of one field is
+    try expectFile(&f, "Report\n1;2;3\n4;5;6\n", .{}, "1 above:Report||\n2:1|2|3\n3:4|5|6\n");
+    // two cells of a preamble come back as data
+    try expectFile(&f, "Id;7\n1;2;3\n4;5;6\n", .{ .header = .none }, "1:Id|7|\n2:1|2|3\n3:4|5|6\n");
+}
+
+test "text: a quoted line break in a record that is not as wide as the table" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const o: tabfile.Options = .{ .delimiter = ';' };
+    try expectFile(&f, "a;b;c\n1;\"x\ny\"\n2;p;q\n", o, "1 header:a|b|c\n2:1|x\ny|\n4:2|p|q\n");
+    // a trailing delimiter in the data row only
+    try expectFile(&f, "a;b;c\n1;\"x\ny\";2;\n3;4;5\n", o, "1 header:a|b|c\n2:1|x\ny|2|\n4:3|4|5\n");
+    // a stray quote that closed two lines down took rows with it
+    try expectFile(&f, "a;b;c\n1;\"2\n3;4;5\n6\"\n8;9;10\n", o, "1 header:a|b|c\n2:1|!unclosed_quote 2\n3;4;5\n6|\n5:8|9|10\n");
+}
+
+test "text: a header longer than the sample is refused, never cut" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const bytes = try gpa.alloc(u8, 70_000);
+    defer gpa.free(bytes);
+    var diag: tabfile.Diagnostics = .{};
+    for ([_][]const u8{ "a;", "\"a\nb\";\"" }) |head| {
+        @memset(bytes, 'x');
+        @memcpy(bytes[0..head.len], head);
+        @memcpy(bytes[bytes.len - 6 ..], "\"\n1;2\n");
+        try testing.expectError(error.LimitExceeded, f.open(bytes, .{ .delimiter = ';', .diagnostics = &diag }));
+        try testing.expectEqual(tabfile.Limit.record_size, diag.limit.?);
+        try testing.expectEqual(@as(?u32, 1), diag.row);
+    }
+    // the sample ends in the data: the header is whole
+    @memset(bytes, 'x');
+    @memcpy(bytes[0..6], "a;b\n1;");
+    const s = try f.open(bytes, .{ .delimiter = ';' });
+    defer s.deinit();
+    try testing.expectEqualStrings("b", s.layout.names[1]);
+}
+
+test "copy: carriage returns as line ends, whatever decides the encoding" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const want = "a;b\n1;2\n3;4\n";
+    const mac = "a;b\r1;2\r3;4\r";
+    _ = try expectCopy(&f, "\xef\xbb\xbf" ++ mac, want);
+    for ([_]tabfile.Encoding{ .{ .encoding = .windows_1250 }, .{ .encoding = .utf8 } }) |given| {
+        const r = try f.copy(mac, .{ .encoding = given });
+        try testing.expectEqual(@as(u64, want.len), r.size);
+        var buf: [32]u8 = undefined;
+        try testing.expectEqualStrings(want, buf[0..try f.private.readPositionalAll(io, &buf, 0)]);
+    }
+    for ([_]bool{ true, false }) |bom| {
+        const bytes = try encoding.encodeUtf16(gpa, mac, .le, bom);
+        defer gpa.free(bytes);
+        _ = try expectCopy(&f, bytes, want);
+    }
+    // a line feed inside a quoted field
+    _ = try expectCopy(&f, "a;b\r1;\"x\ny\"\r2;3\r", "a;b\n1;\"x\ny\"\n2;3\n");
+    _ = try expectCopy(&f, "\"say \"\"a\ny\"\"\";b\r", "\"say \"\"a\ny\"\"\";b\n");
+    // a quote that never closes hides nothing
+    _ = try expectCopy(&f, "a;\"b\r1;2\r", "a;\"b\n1;2\n");
+    // a file of line feeds keeps its carriage returns
+    for ([_][]const u8{ "a;\"x\ry\"", "a;b\n1;\"x\ry\"\n", "a;\"x\ry\";b\n", "a\rb\nc\n", "\"a\rq\nb\";c\n", "5\" x;\"\r\"\ny\n" }) |lf| {
+        _ = try expectCopy(&f, lf, lf);
+    }
+    // the line of a NUL in such a file
+    var diag: tabfile.Diagnostics = .{};
+    try testing.expectError(error.NotATable, f.copy("\xef\xbb\xbfa\rb\rc\x00", .{ .diagnostics = &diag }));
+    try testing.expectEqual(@as(?u32, 3), diag.row);
+}
+
+test "copy: an error leaves the output empty" {
+    var f: Files = try .init();
+    defer f.deinit();
+    _ = try f.copy("a;b\n", .{});
+    const late = try gpa.alloc(u8, 100_000);
+    defer gpa.free(late);
+    for (late, 0..) |*b, i| b.* = if (i % 10 == 9) '\n' else 'a';
+    late[90_000] = 0;
+    try testing.expectError(error.NotATable, f.copy(late, .{}));
+    try testing.expectEqual(@as(u64, 0), (try f.private.stat(io)).size);
+    _ = try f.copy("a;b\n", .{});
+    try testing.expectError(error.LimitExceeded, f.copy("a;b\n", .{ .max_bytes = 3 }));
+    try testing.expectEqual(@as(u64, 0), (try f.private.stat(io)).size);
+}
+
+fn statFails(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+    return error.AccessDenied;
+}
+
+test "rewind: a failed restart is the answer of next, text and workbook" {
+    var f: Files = try .init();
+    defer f.deinit();
+    {
+        const s = try f.open("a;b\n1;2\n", .{});
+        defer s.deinit();
+        var vtable = io.vtable.*;
+        vtable.fileStat = statFails;
+        s.io = .{ .userdata = io.userdata, .vtable = &vtable };
+        try testing.expectError(error.ReadFailed, s.rewind());
+        try testing.expectError(error.ReadFailed, s.next());
+        s.io = io;
+        try s.rewind();
+        try expectRows(s, "1 header:a|b\n2:1|2\n");
+    }
+    const bytes = try workbook("", "<row r=\"1\">" ++ str("A1", "x") ++ "</row>");
+    defer gpa.free(bytes);
+    _ = try f.copy(bytes, .{});
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    const s = try tabfile.Source.open(failing.allocator(), io, f.private, .{});
+    defer s.deinit();
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.rewind());
+    try testing.expectError(error.OutOfMemory, s.next());
+    failing.fail_index = std.math.maxInt(usize);
+    try s.rewind();
+    try expectRows(s, "1 header:x\n");
+}
+
+inline fn num(comptime at: []const u8, comptime v: []const u8) []const u8 {
+    return "<c r=\"" ++ at ++ "\"><v>" ++ v ++ "</v></c>";
+}
+
+inline fn xrow(comptime at: []const u8, comptime cells: []const u8) []const u8 {
+    return "<row r=\"" ++ at ++ "\">" ++ cells ++ "</row>";
+}
+
+fn expectBook(f: *Files, comptime rows: []const u8, options: tabfile.Options, header: ?u32, sure: tabfile.Confidence, want: []const u8) !void {
+    const bytes = try workbook("", rows);
+    defer gpa.free(bytes);
+    const s = try f.open(bytes, options);
+    defer s.deinit();
+    try testing.expectEqual(header, s.layout.header_row);
+    try testing.expectEqual(sure, s.layout.header_sure);
+    try expectRows(s, want);
+}
+
+test "workbook: a header with a caption less than its columns" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // the first column has none
+    try expectBook(&f, xrow("1", str("B1", "Qty") ++ str("C1", "Price")) ++
+        xrow("2", str("A2", "bolt") ++ num("B2", "1") ++ num("C2", "2")) ++
+        xrow("3", str("A3", "nut") ++ num("B3", "3") ++ num("C3", "4")), .{}, 1, .likely, "1 header:|Qty|Price\n2:bolt|n 1 [General]|n 2 [General]\n3:nut|n 3 [General]|n 4 [General]\n");
+    // the last one: the table is as wide as its rows
+    try expectBook(&f, xrow("1", str("A1", "Name") ++ str("B1", "Qty")) ++
+        xrow("2", str("A2", "bolt") ++ num("B2", "1") ++ num("C2", "2")) ++
+        xrow("3", str("A3", "nut") ++ num("B3", "3") ++ num("C3", "4")), .{}, 1, .likely, "1 header:Name|Qty|\n2:bolt|n 1 [General]|n 2 [General]\n3:nut|n 3 [General]|n 4 [General]\n");
+    // texts only: a guess, and the first such row
+    try expectBook(&f, xrow("1", str("A1", "Name") ++ str("C1", "City")) ++
+        xrow("2", str("A2", "Ann") ++ str("B2", "x") ++ str("C2", "Brno")) ++
+        xrow("3", str("A3", "Bob") ++ str("B3", "y") ++ str("C3", "Praha")), .{}, 1, .guess, "1 header:Name||City\n2:Ann|x|Brno\n3:Bob|y|Praha\n");
+    // two cells of texts over the real header are not it
+    try expectBook(&f, xrow("1", str("A1", "Owner") ++ str("B1", "Jana")) ++
+        xrow("2", str("A2", "Period") ++ str("B2", "January")) ++
+        xrow("4", str("A4", "Date") ++ str("B4", "Amount") ++ str("C4", "Note")) ++
+        xrow("5", num("A5", "1") ++ num("B5", "2") ++ str("C5", "a")) ++
+        xrow("6", num("A6", "3") ++ num("B6", "4") ++ str("C6", "b")), .{}, 4, .likely, "1 above:Owner|Jana|\n2 above:Period|January|\n4 header:Date|Amount|Note\n" ++
+        "5:n 1 [General]|n 2 [General]|a\n6:n 3 [General]|n 4 [General]|b\n");
+    // a note beside the table does not lie over it
+    try expectBook(&f, xrow("1", str("D1", "draft") ++ str("E1", "one")) ++
+        xrow("2", str("A2", "a") ++ str("B2", "b") ++ str("C2", "c")) ++
+        xrow("3", num("A3", "1") ++ num("B3", "2") ++ num("C3", "3")), .{}, 2, .likely, "1 above:|||draft|one\n2 header:a|b|c\n3:n 1 [General]|n 2 [General]|n 3 [General]\n");
+}
+
+test "workbook: without a header a row of two cells is data" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const rows = xrow("1", num("A1", "1") ++ num("B1", "2")) ++
+        xrow("2", num("A2", "3") ++ num("B2", "4") ++ num("C2", "5")) ++
+        xrow("3", num("A3", "6") ++ num("B3", "7") ++ num("C3", "8"));
+    const want = "1:n 1 [General]|n 2 [General]|\n2:n 3 [General]|n 4 [General]|n 5 [General]\n3:n 6 [General]|n 7 [General]|n 8 [General]\n";
+    try expectBook(&f, rows, .{ .header = .none }, null, .given, want);
+    try expectBook(&f, rows, .{}, null, .likely, want);
+    // a title of one cell stays above
+    try expectBook(&f, xrow("1", str("A1", "Report")) ++
+        xrow("2", num("A2", "1") ++ num("C2", "1")) ++
+        xrow("3", num("A3", "1") ++ num("B3", "1") ++ num("C3", "1")), .{}, null, .likely, "1 above:Report||\n2:n 1 [General]||n 1 [General]\n3:n 1 [General]|n 1 [General]|n 1 [General]\n");
+}
+
+test "workbook: a cell far right of the titles does not fail the file" {
+    var f: Files = try .init();
+    defer f.deinit();
+    try expectBook(&f, xrow("1", str("Z1", "note")) ++
+        xrow("2", str("A2", "a") ++ str("B2", "b")) ++
+        xrow("3", num("A3", "1") ++ num("B3", "2")), .{ .max_columns = 4 }, 2, .likely, "1 above outside(1):|\n2 header:a|b\n3:n 1 [General]|n 2 [General]\n");
+}
+
+test "workbook: a header that is a day gives the day as the name" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const bytes = try workbook("", xrow("1", str("A1", "Code") ++ str("B1", "Name") ++ "<c r=\"C1\" s=\"1\"><v>46023</v></c><c r=\"D1\" s=\"1\"><v>46023.5</v></c>") ++
+        xrow("2", str("A2", "x") ++ str("B2", "y") ++ num("C2", "4") ++ num("D2", "5")));
+    defer gpa.free(bytes);
+    const s = try f.open(bytes, .{ .known_names = &.{ "code", "name" } });
+    defer s.deinit();
+    try testing.expectEqualStrings("2026-01-01", s.layout.names[2]);
+    try testing.expectEqualStrings("2026-01-01 12:00:00", s.layout.names[3]);
+}
+
+// ── exports as programs write them ──────────────────────────────────────────
+
+const Export = struct {
+    name: []const u8,
+    bytes: []const u8,
+    delimiter: ?u8,
+    sure: tabfile.Confidence,
+    header: ?u32,
+    columns: u32,
+    /// One letter a row: above, header, data, total.
+    places: []const u8,
+};
+
+fn expectExport(f: *Files, e: Export) !void {
+    errdefer std.debug.print("{s}\n", .{e.name});
+    const s = try f.open(e.bytes, .{});
+    defer s.deinit();
+    try testing.expectEqual(e.delimiter, s.layout.delimiter);
+    if (s.layout.format == .text) try testing.expectEqual(e.sure, s.layout.delimiter_sure);
+    try testing.expectEqual(e.header, s.layout.header_row);
+    try testing.expectEqual(e.columns, s.layout.columns);
+    var places: [32]u8 = undefined;
+    var n: usize = 0;
+    while (try s.next()) |row| : (n += 1) places[n] = if (row.total != null) 't' else switch (row.place) {
+        .above => 'a',
+        .header => 'h',
+        .data => 'd',
+    };
+    try testing.expectEqualStrings(e.places, places[0..n]);
+}
+
+test "exports: Czech, German and US files, a bank statement, a price list, contacts" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const texts = [_]Export{
+        .{ .name = "Czech", .bytes = "K\xf3d;N\xe1zev;Cena\r\n001;\x8aroub M6;1,50\r\n002;Matice;0,80\r\n", .delimiter = ';', .sure = .certain, .header = 1, .columns = 3, .places = "hdd" },
+        .{ .name = "German", .bytes = "Artikel;Menge;Preis\r\nSchraube;10;0,05\r\nMutter;20;0,02\r\nScheibe;5;1.234,50\r\n", .delimiter = ';', .sure = .certain, .header = 1, .columns = 3, .places = "hddd" },
+        .{ .name = "US", .bytes = "Name,Qty,Price\n\"Bolt, M6\",10,\"1,200.50\"\nNut,20,0.02\n", .delimiter = ',', .sure = .certain, .header = 1, .columns = 3, .places = "hdd" },
+        .{ .name = "bank", .bytes = "Account;123456789/0100\nOwner;Jana\nPeriod;1.1.2026 - 31.1.2026\n\nDate;Amount;Currency;Note\n2.1.2026;-500,00;CZK;rent\n3.1.2026;1200,00;CZK;pay\n5.1.2026;-20,50;CZK;fee\nClosing balance;679,50\n", .delimiter = ';', .sure = .likely, .header = 5, .columns = 4, .places = "aaahdddd" },
+        .{ .name = "price list", .bytes = "Price list 2026\n\nCode\tName\tPrice\nA1\tBolt\t1.50\nA2\tNut\t0.80\nTotal\t\t2.30\n", .delimiter = '\t', .sure = .likely, .header = 3, .columns = 3, .places = "ahddt" },
+        .{ .name = "contacts", .bytes = "Name,Email,Phone\n\"Nov\xc3\xa1k, Jan\",jan@example.com,+420 111 222 333\nEva,eva@example.com,\n", .delimiter = ',', .sure = .certain, .header = 1, .columns = 3, .places = "hdd" },
+    };
+    for (texts) |e| try expectExport(&f, e);
+
+    const bank = try workbook("", xrow("1", str("A1", "Account") ++ str("B1", "123456789/0100")) ++
+        xrow("2", str("A2", "Owner") ++ str("B2", "Jana")) ++
+        xrow("3", str("A3", "Period") ++ str("B3", "1.1.2026 - 31.1.2026")) ++
+        xrow("5", str("A5", "Date") ++ str("B5", "Amount") ++ str("C5", "Currency") ++ str("D5", "Note")) ++
+        xrow("6", str("A6", "2.1.2026") ++ num("B6", "-500") ++ str("C6", "CZK") ++ str("D6", "rent")) ++
+        xrow("7", str("A7", "3.1.2026") ++ num("B7", "1200") ++ str("C7", "CZK") ++ str("D7", "pay")) ++
+        xrow("8", str("A8", "5.1.2026") ++ num("B8", "-20.5") ++ str("C8", "CZK") ++ str("D8", "fee")) ++
+        xrow("9", str("A9", "Closing balance") ++ num("B9", "679.5")));
+    defer gpa.free(bank);
+    try expectExport(&f, .{ .name = "bank.xlsx", .bytes = bank, .delimiter = null, .sure = .certain, .header = 5, .columns = 4, .places = "aaahdddd" });
+
+    const prices = try workbook("", xrow("1", str("A1", "Price list 2026")) ++
+        xrow("3", str("A3", "Code") ++ str("B3", "Name") ++ str("C3", "Price") ++ str("D3", "Running")) ++
+        xrow("4", str("A4", "A1") ++ str("B4", "Bolt") ++ num("C4", "1.5") ++ "<c r=\"D4\"><f>SUM($C$4:C4)</f><v>1.5</v></c>") ++
+        xrow("5", str("A5", "A2") ++ str("B5", "Nut") ++ num("C5", "0.8") ++ "<c r=\"D5\"><f>SUM($C$4:C5)</f><v>2.3</v></c>") ++
+        xrow("6", "<c r=\"C6\"><f>SUM(C4:C5)</f><v>2.3</v></c>"));
+    defer gpa.free(prices);
+    try expectExport(&f, .{ .name = "prices.xlsx", .bytes = prices, .delimiter = null, .sure = .certain, .header = 3, .columns = 4, .places = "ahddt" });
+
+    const contacts = try workbook("", xrow("1", str("A1", "Name") ++ str("B1", "Email") ++ str("C1", "Phone")) ++
+        xrow("2", str("A2", "Jan") ++ str("B2", "jan@example.com") ++ str("C2", "+420 111 222 333")) ++
+        xrow("3", str("A3", "Eva") ++ str("B3", "eva@example.com")));
+    defer gpa.free(contacts);
+    try expectExport(&f, .{ .name = "contacts.xlsx", .bytes = contacts, .delimiter = null, .sure = .certain, .header = 1, .columns = 3, .places = "hdd" });
+}

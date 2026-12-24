@@ -19,6 +19,8 @@ pub const Record = struct {
     /// Fields of a record; filled cells of a sheet's row.
     count: u32,
     bytes: []const u8 = "",
+    /// The end of the sample, not of the record, ends `bytes`.
+    cut: bool = false,
 };
 
 /// The records of a sample that have something in them, at most `max_records`.
@@ -31,7 +33,12 @@ pub fn records(arena: Allocator, sample: []const u8, cut: bool, sep: u8, quote: 
         if (cut and out.items.len != 0 and r.byte_offset + r.bytes.len >= sample.len) break;
         if (isBlank(r.bytes, sep)) continue;
         const n = csvstream.countFields(r.bytes, sep, quote);
-        try out.append(arena, .{ .at = @intCast(r.line_number), .count = @intCast(@min(n, std.math.maxInt(u32))), .bytes = r.bytes });
+        // A quoted field the sample ends in falls back to its first line: fewer
+        // line feeds are left than would have made the quote stray anyway.
+        const rest = sample[@intCast(r.byte_offset)..];
+        const torn = cut and (r.byte_offset + r.bytes.len >= sample.len or
+            (r.unbalanced_quote and std.mem.countScalar(u8, rest, '\n') <= max_quoted_lines));
+        try out.append(arena, .{ .at = @intCast(r.line_number), .count = @intCast(@min(n, std.math.maxInt(u32))), .bytes = r.bytes, .cut = torn });
         if (out.items.len == max_records) break;
     }
     return out.items;
@@ -44,74 +51,169 @@ pub fn isBlank(bytes: []const u8, sep: u8) bool {
 }
 
 pub const Usual = struct {
-    /// The most frequent count of at least `least`, the larger of two equals;
-    /// 0 when there is none.
+    /// The count of at least `least` with the most `matching`² per record from
+    /// its first match on, the larger of two equals; 0 when there is none. So a
+    /// long preamble of one shape does not outweigh the table under it.
     count: u32 = 0,
-    /// Records that have it, and the first of them.
+    /// Records that have it, the first of them and the last.
     matching: usize = 0,
     start: usize = 0,
+    last: usize = 0,
 };
 
-pub fn usual(arena: Allocator, list: []const Record, least: u32) Allocator.Error!Usual {
-    const counts = try arena.alloc(u32, list.len);
-    for (list, counts) |r, *c| c.* = r.count;
-    std.mem.sort(u32, counts, {}, std.sort.asc(u32));
+pub fn usual(list: []const Record, least: u32) Usual {
     var u: Usual = .{};
-    var i: usize = 0;
-    while (i < counts.len) {
-        var j = i + 1;
-        while (j < counts.len and counts[j] == counts[i]) j += 1;
-        if (counts[i] >= least and j - i >= u.matching) {
-            u.matching = j - i;
-            u.count = counts[i];
+    for (list, 0..) |first, at| {
+        if (first.count < least) continue;
+        // Counted at its first record only.
+        const seen = for (list[0..at]) |r| {
+            if (r.count == first.count) break true;
+        } else false;
+        if (seen) continue;
+        var matching: usize = 0;
+        var last = at;
+        for (list[at..], at..) |r, i| if (r.count == first.count) {
+            matching += 1;
+            last = i;
+        };
+        if (u.matching != 0) {
+            const mine = matching * matching * (list.len - u.start);
+            const theirs = u.matching * u.matching * (list.len - at);
+            if (mine < theirs or (mine == theirs and first.count < u.count)) continue;
         }
-        i = j;
+        u = .{ .count = first.count, .matching = matching, .start = at, .last = last };
     }
-    for (list, 0..) |r, at| if (r.count == u.count) {
-        u.start = at;
-        break;
-    };
     return u;
+}
+
+/// The most frequent count, the larger of two equals.
+pub fn mostFrequent(list: []const Record) ?u32 {
+    var best: ?u32 = null;
+    var best_n: usize = 0;
+    for (list) |r| {
+        var n: usize = 0;
+        for (list) |other| n += @intFromBool(other.count == r.count);
+        if (n > best_n or (n == best_n and r.count > best.?)) {
+            best = r.count;
+            best_n = n;
+        }
+    }
+    return best;
+}
+
+/// Cells of a record that are one of `names`.
+pub fn known(arena: Allocator, r: Record, sep: u8, quote: u8, names: []const []const u8) Allocator.Error!u32 {
+    if (names.len == 0) return 0;
+    const buf = try arena.alloc([]const u8, csvstream.countFields(r.bytes, sep, quote));
+    const fields = csvstream.splitFields(r.bytes, buf, sep, quote, arena) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The buffer holds them all and the split is not strict.
+        else => unreachable,
+    };
+    var n: u32 = 0;
+    for (fields) |f| n += @intFromBool(isOneOf(f, names));
+    return n;
+}
+
+/// Does every `,` of the matching records stand between two digits?
+fn decimalCommas(list: []const Record, count: u32) bool {
+    for (list) |r| {
+        if (r.count != count) continue;
+        for (r.bytes, 0..) |b, i| {
+            if (b != ',') continue;
+            if (i == 0 or i + 1 == r.bytes.len) return false;
+            if (!std.ascii.isDigit(r.bytes[i - 1]) or !std.ascii.isDigit(r.bytes[i + 1])) return false;
+        }
+    }
+    return true;
 }
 
 pub const Delimiter = struct { byte: u8, sure: root.Confidence };
 
-/// The delimiter of a sample. A candidate fits when nine of ten records from
-/// its first match on have the same number of fields, more than one. Of those
-/// that fit: the larger share, then the table that starts earlier (a header
-/// without the character speaks against it), then the caller's order.
-pub fn delimiter(arena: Allocator, sample: []const u8, cut: bool, candidates: []const u8, quote: u8, max_quoted_lines: usize) Allocator.Error!Delimiter {
-    var best: ?struct { byte: u8, matching: usize, total: usize, start: u32 } = null;
+/// The delimiter of a sample. A candidate that splits a record into two of
+/// `names` wins. Else it fits when nine of ten records from its first match on
+/// have the same number of fields, more than one; a few other lines after the
+/// last match are a trailer and do not count. Of those that fit: the larger
+/// share, then the table that starts earlier (a header without the character
+/// speaks against it), then the caller's order.
+pub fn delimiter(arena: Allocator, sample: []const u8, cut: bool, candidates: []const u8, quote: u8, max_quoted_lines: usize, names: []const []const u8) Allocator.Error!Delimiter {
+    const Fit = struct {
+        byte: u8,
+        named: bool,
+        matching: usize,
+        total: usize,
+        /// Records above the first match, and the line it is on.
+        above: usize,
+        line: u32,
+        all: bool,
+        /// Its commas may as well be decimal marks.
+        decimal: bool,
+    };
+    var best: ?Fit = null;
     var fits: usize = 0;
+    var named_fits: usize = 0;
     var tie = false;
     for (candidates) |d| {
         if (d == quote or d == '\n' or d == '\r' or d == 0) continue;
         const list = try records(arena, sample, cut, d, quote, max_quoted_lines);
-        const u = try usual(arena, list, 2);
+        const u = usual(list, 2);
         if (u.matching == 0) continue;
-        const total = list.len - u.start;
-        if (u.matching * 10 < total * 9) continue;
-        // One line with a comma at the end of a list is no table.
-        if (u.matching != list.len and (u.matching < 2 or u.matching * 4 < list.len)) continue;
+        const named = for (list) |r| {
+            if (try known(arena, r, d, quote, names) >= 2) break true;
+        } else false;
+        const trailing = list.len - 1 - u.last;
+        // Not under more lines without the character than the table has: that
+        // is a list with a comma here and there.
+        var bare_above: usize = 0;
+        for (list[0..u.start]) |r| bare_above += @intFromBool(r.count < 2);
+        const short_tail = trailing <= 3 and trailing < u.matching and bare_above <= u.matching;
+        const total = if (short_tail) u.last + 1 - u.start else list.len - u.start;
+        const decimal = d == ',' and decimalCommas(list, u.count);
+        if (!named) {
+            if (u.matching * 10 < total * 9) continue;
+            // One line with a comma at the end of a list is no table.
+            if (u.matching != list.len and (u.matching < 2 or u.matching * 4 < list.len)) continue;
+            // `Price`, `1,50`, `0,80`: one column of numbers.
+            if (decimal and std.mem.findScalar(u8, list[0].bytes, ',') == null) continue;
+        }
+        const fit: Fit = .{
+            .byte = d,
+            .named = named,
+            .matching = u.matching,
+            .total = total,
+            .above = u.start,
+            .line = list[u.start].at,
+            .all = u.matching == list.len,
+            .decimal = decimal,
+        };
         fits += 1;
-        const start = list[u.start].at;
+        named_fits += @intFromBool(named);
         if (best) |b| {
-            const mine = u.matching * b.total;
-            const theirs = b.matching * total;
-            if (mine < theirs or (mine == theirs and start > b.start)) continue;
-            if (mine == theirs and start == b.start) {
-                tie = true;
-                continue;
+            if (b.named and !named) continue;
+            if (b.named == named) {
+                const mine = fit.matching * b.total;
+                const theirs = b.matching * fit.total;
+                if (mine < theirs or (mine == theirs and fit.line > b.line)) continue;
+                if (mine == theirs and fit.line == b.line) {
+                    tie = true;
+                    continue;
+                }
             }
         }
         tie = false;
-        best = .{ .byte = d, .matching = u.matching, .total = total, .start = start };
+        best = fit;
     }
     const b = best orelse return .{ .byte = 0, .sure = .guess };
-    return .{
-        .byte = b.byte,
-        .sure = if (tie) .guess else if (fits == 1 and b.matching == b.total) .certain else .likely,
-    };
+    const sure: root.Confidence = if (b.named)
+        (if (named_fits == 1) .certain else if (tie) .guess else .likely)
+        // A table that is the smaller part of its own file is a guess.
+    else if (tie or b.decimal or b.above > b.matching)
+        .guess
+    else if (fits == 1 and b.all)
+        .certain
+    else
+        .likely;
+    return .{ .byte = b.byte, .sure = sure };
 }
 
 /// `sep=X` as Excel reads it in the first line: X, and the bytes of the line.
@@ -194,7 +296,7 @@ const testing = std.testing;
 fn expectDelimiter(want: u8, sample: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const got = try delimiter(arena.allocator(), sample, false, ";\t,|", '"', 64);
+    const got = try delimiter(arena.allocator(), sample, false, ";\t,|", '"', 64, &.{});
     try testing.expectEqual(want, got.byte);
 }
 
@@ -210,12 +312,57 @@ test "delimiter: decimal commas, titles, quotes, one column" {
     try expectDelimiter(',', "name,note\nx,\"a;b;c\"\ny,\"d\ne;f\"\n");
     try expectDelimiter(0, "name\nbolt\nnut\n");
     try expectDelimiter(0, "name\nbolt\nnut\nwasher\npin\nrod\ncap, round\n");
+    try expectDelimiter(0, "name\nbolt\nnut\nwasher, big\npin, small\nrod\n");
+}
+
+test "delimiter: names, decimal marks, a trailer and how sure it is" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const statement = "Account;123\nOwner;X\nFrom;1.1.2026\nTo;31.1.2026\nDate;Amount;Note\n2.1.2026;5,00;a\n3.1.2026;6,00;b\n";
+    const cases = [_]struct { []const u8, []const []const u8, u8, root.Confidence }{
+        .{ statement, &.{ "date", "amount" }, ';', .certain },
+        // the table is three lines of seven
+        .{ statement, &.{}, ';', .guess },
+        // names split by nothing else win over the caller's order and the share
+        .{ "x;y\n1;2\n3;4\n5;6\nDate|Amount\n", &.{ "date", "amount" }, '|', .certain },
+        .{ "1,5\n2,5\n", &.{}, ',', .guess },
+        .{ "a,b\n1,2\n3,4\n", &.{}, ',', .certain },
+        .{ "Cena\n1,50\n0,80\n2,30\n", &.{}, 0, .guess },
+        // one bare integer among them changes nothing
+        .{ "Cena\n1,50\n2\n0,80\n", &.{}, 0, .guess },
+        .{ "Name;Qty\nbolt;2\nnut;3\nwasher;4\nExported 2026-12-01\n", &.{}, ';', .likely },
+        // four lines after the last match are no trailer
+        .{ "Name;Qty\nbolt;2\nnut;3\nwasher;4\npin;5\nw\nx\ny\nz\n", &.{}, 0, .guess },
+        // two matches: two lines after them are no trailer
+        .{ "Name;Qty\nbolt;2\nx\ny\n", &.{}, 0, .guess },
+        .{ "Report\n\nName;Qty\nbolt;2\n", &.{}, ';', .likely },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const got = try delimiter(arena.allocator(), c[0], false, ";\t,|", '"', 64, c[1]);
+        try testing.expectEqual(c[2], got.byte);
+        try testing.expectEqual(c[3], got.sure);
+    }
+}
+
+test "usual: the table under a long preamble, ties to the larger count" {
+    const counts = struct {
+        fn of(comptime list: []const u32) u32 {
+            var records_: [list.len]Record = undefined;
+            for (list, &records_) |n, *r| r.* = .{ .at = 0, .count = n };
+            return usual(&records_, 2).count;
+        }
+    }.of;
+    try testing.expectEqual(@as(u32, 3), counts(&.{ 2, 2, 2, 2, 3, 3, 3 }));
+    try testing.expectEqual(@as(u32, 3), counts(&.{ 3, 3, 3, 2, 3 }));
+    try testing.expectEqual(@as(u32, 3), counts(&.{ 2, 3 }));
+    try testing.expectEqual(@as(u32, 0), counts(&.{ 1, 1 }));
 }
 
 test "delimiter: the caller's order wins a tie and says so" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const got = try delimiter(arena.allocator(), "1,5;2,5\n3,5;4,5\n", false, ",;", '"', 64);
+    const got = try delimiter(arena.allocator(), "1,5;2,5\n3,5;4,5\n", false, ",;", '"', 64, &.{});
     try testing.expectEqual(@as(u8, ','), got.byte);
     try testing.expectEqual(root.Confidence.guess, got.sure);
 }

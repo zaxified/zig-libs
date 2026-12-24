@@ -26,7 +26,7 @@ const copy_mod = @import("copy.zig");
 const source_mod = @import("source.zig");
 
 pub const meta = .{
-    .doc = "A CSV or XLSX file read as rows of typed cells: a private UTF-8 copy of a text in any code page, delimiter and header recognised, hidden and totals rows marked, bounded memory",
+    .doc = "A CSV or XLSX file read as rows of typed cells: a private UTF-8 copy of a text in UTF-8, UTF-16, UTF-32 or a listed code page, delimiter and header recognised, hidden and totals rows marked, bounded memory",
     .platform_note = "any",
     .targets = .{ .linux64, .windows },
     .platform = .any,
@@ -62,7 +62,8 @@ pub const Error = error{
 pub const Limit = enum {
     /// `CopyOptions.max_bytes`.
     file_size,
-    /// `Options.max_record_bytes`: one record of a text file.
+    /// `Options.max_record_bytes`: one record of a text file. Also a header
+    /// that does not end in the first 64 KiB of one.
     record_size,
     /// `Options.max_columns`.
     columns,
@@ -127,7 +128,10 @@ pub const Value = union(enum) {
             misfit,
             /// A formula the file holds no value for.
             not_calculated,
-            /// A quote of a text file that was never closed.
+            /// A quote of a text file that was never closed, or that closed
+            /// only lines further down. After one that never closed, the later
+            /// lines of the field it began come back as rows of their own, and
+            /// nothing marks them.
             unclosed_quote,
         };
     };
@@ -144,12 +148,15 @@ pub const Row = struct {
     hidden: bool = false,
     /// A row of sums, which an import most likely leaves out.
     total: ?Total = null,
-    /// Filled cells left of the table's first column, not in `cells`.
+    /// Filled cells left of the table's first column, not in `cells`; in a row
+    /// above the table also cells `max_columns` or more right of it.
     outside: u32 = 0,
 
     pub const Place = enum { above, header, data };
     pub const Total = enum {
-        /// A `SUM` or `SUBTOTAL` formula over other rows.
+        /// A `SUM` or `SUBTOTAL` formula over cells of other rows and none of
+        /// its own. A balance that leaves out its own row (`SUM(B$2:B3)` in row
+        /// 4) looks like one too.
         formula,
         /// It starts with one of `Options.total_captions` and is not full.
         caption,
@@ -173,7 +180,8 @@ pub const Layout = struct {
     /// 0-based column of the sheet that is column 0; 0 for a text file.
     first_column: u32 = 0,
     columns: u32 = 0,
-    /// The header's texts, `columns` of them, "" where a column has none.
+    /// The header's texts, `columns` of them, "" where a column has none; a
+    /// day of a workbook as `YYYY-MM-DD`, with a time `YYYY-MM-DD hh:mm:ss`.
     /// Empty without a header. Valid until `deinit`.
     names: []const []const u8 = &.{},
 
@@ -191,7 +199,8 @@ pub const Options = struct {
     /// Text files: null to recognise, 0 for one column.
     delimiter: ?u8 = null,
     /// The candidates, the preferred first: it wins a tie. Where the decimal
-    /// mark is a comma, `;` belongs before `,`.
+    /// mark is a comma, `;` belongs before `,`. One that splits a record into
+    /// two of `known_names` wins over the others.
     delimiters: []const u8 = ";\t,|",
     quote: u8 = '"',
     header: Header = .auto,
