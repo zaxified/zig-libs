@@ -10,11 +10,19 @@ const recv_buffer = @import("recv_buffer.zig");
 const send_buffer = @import("send_buffer.zig");
 const RecvBuffer = recv_buffer.RecvBuffer;
 const SendBuffer = send_buffer.SendBuffer;
+const Neighbours = @import("sim/neighbours.zig").Neighbours;
 
 const space = 9000;
 
 test "receive buffer against an octet array: any order, overlaps, the first octet wins" {
-    var pool = Pool.init(testing.allocator, .{ .chunk_size = 1024, .max_free = 4 });
+    try receiveModel(testing.allocator);
+    var near: Neighbours = .init(testing.allocator);
+    defer near.deinit();
+    try receiveModel(near.allocator());
+}
+
+fn receiveModel(gpa: std.mem.Allocator) !void {
+    var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 4 });
     defer pool.deinit();
     for (0..600) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
@@ -183,8 +191,51 @@ const Released = struct {
 
 const Frag = struct { offset: u64, len: u64, fin: bool };
 
+test "send buffer: chunks that lie directly behind one another are still two" {
+    var near: Neighbours = .init(testing.allocator);
+    defer near.deinit();
+    for ([_]usize{ 1500, 2048, 1024 }, [_]usize{ 1, 1000, 1024 }) |first, second| {
+        var pool = Pool.init(near.allocator(), .{ .chunk_size = 1024 });
+        defer pool.deinit();
+        const a = try pool.get();
+        const c = try pool.get();
+        try testing.expectEqual(a + 1024, c);
+        @memset(a[0..2048], 0);
+        pool.put(c, 0);
+        pool.put(a, 0); // the next one out
+        var data: [3072]u8 = undefined;
+        for (&data, 0..) |*x, i| x.* = @truncate(i * 31 + 7);
+        const all = first + second;
+        var b: SendBuffer = .empty;
+        defer b.deinit(&pool);
+        try testing.expectEqual(first, try b.write(&pool, data[0..first], first));
+        try testing.expectEqual(second, try b.write(&pool, data[first..all], second));
+        try testing.expectEqual(std.math.divCeil(usize, all, 1024), b.pieces.len);
+        var out: [3072]u8 = undefined;
+        b.copyOut(0, out[0..all]);
+        try testing.expectEqualSlices(u8, data[0..all], out[0..all]);
+        b.markSent(testing.allocator, b.next(all, all).?);
+        try testing.expectEqual(@as(u32, 0), try b.onAcked(&pool, 0, 1000, false));
+        try testing.expectEqual(@as(u32, 1024), try b.onAcked(&pool, 1000, 30, false));
+        _ = try b.onAcked(&pool, 1030, all - 1030, false);
+        try testing.expectEqual(@as(usize, 0), pool.used);
+        // Wiped: only the link of the free list is left.
+        for ([_][*]u8{ a, c }) |x| try testing.expect(std.mem.allEqual(u8, x[@sizeOf(usize)..1024], 0));
+    }
+}
+
 test "send buffer against an octet list with random loss and acknowledgement" {
-    var pool = Pool.init(testing.allocator, .{ .chunk_size = 1024, .max_free = 4 });
+    try sendModel(testing.allocator);
+}
+
+test "send buffer against an octet list, its chunks directly behind one another" {
+    var near: Neighbours = .init(testing.allocator);
+    defer near.deinit();
+    try sendModel(near.allocator());
+}
+
+fn sendModel(gpa: std.mem.Allocator) !void {
+    var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 4 });
     defer pool.deinit();
     var source: [space]u8 = undefined;
     for (0..600) |seed| {

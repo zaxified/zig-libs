@@ -15,6 +15,7 @@ const frame = @import("frame.zig");
 const streams_mod = @import("streams.zig");
 const transport_params = @import("transport_params.zig");
 const Pool = @import("pool.zig").Pool;
+const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const TransportError = @import("error_code.zig").TransportError;
 const Streams = streams_mod.Streams;
 const Record = streams_mod.Record;
@@ -319,7 +320,9 @@ fn anyId(src: anytype, m: *const Model) u62 {
 }
 
 pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
-    var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 2 });
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
+    var pool = Pool.init(near.allocator(), .{ .chunk_size = 1024, .max_free = 2 });
     defer pool.deinit();
     var s = Streams.init(&pool, .server, .{
         .max_data = 350,
@@ -697,8 +700,11 @@ pub fn fuzzPair(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         .send_stream_cap = @intCast(700 + src.index(3000)),
         .send_conn_cap = 1500 + src.index(6000),
     };
+    // The chunks of one end lie directly behind one another, those of the other never.
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
     for (&p.ends, 0..) |*e, i| {
-        e.pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 3 });
+        e.pool = Pool.init(if (i == 0) near.allocator() else gpa, .{ .chunk_size = 1024, .max_free = 3 });
         e.s = Streams.init(&e.pool, @fromBackingInt(@intCast(i)), config);
         e.lent = 0;
         e.returned = 0;
@@ -843,7 +849,9 @@ fn lossyPair(gpa: std.mem.Allocator, seed: u64) !void {
         .send_stream_cap = total,
         .send_conn_cap = total,
     };
-    var pools: [2]Pool = .{ Pool.init(gpa, .{}), Pool.init(gpa, .{}) };
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
+    var pools: [2]Pool = .{ Pool.init(near.allocator(), .{}), Pool.init(gpa, .{}) };
     defer for (&pools) |*p| p.deinit();
     var sender = Streams.init(&pools[0], .client, config);
     defer sender.deinit();

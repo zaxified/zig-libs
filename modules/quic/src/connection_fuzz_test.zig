@@ -14,6 +14,7 @@ const testing = std.testing;
 const testkit = @import("testkit");
 const fuzz_driver = testkit.fuzz.driver;
 const quic = @import("root.zig");
+const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const real = @import("sim/real.zig");
 const duo = @import("sim/duo.zig");
 const Counting = @import("sim/rig.zig").Counting;
@@ -504,7 +505,8 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     defer w.destroy();
     const d = try gpa.create(duo.Duo);
     defer gpa.destroy(d);
-    const window: u32 = @as(u32, 1024) << src.valueRangeAtMost(u5, 0, 5);
+    // The whole range first: a ranged draw gives its minimum for nearly every input of `--fuzz`.
+    const window: u32 = @as(u32, 1024) << @intCast(src.value(u64) % 6);
     var client: real.Setup = .{
         .world = w,
         .version = if (src.index(4) == 0) .v2 else .v1,
@@ -550,9 +552,13 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     if (client.early and src.index(3) == 0) server.early = false;
 
     const kind = src.index(8);
+    // The chunks of one end lie directly behind one another, those of the other never.
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
+    const under: [2]std.mem.Allocator = if (seed % 2 == 0) .{ near.allocator(), gpa } else .{ gpa, near.allocator() };
     var r: Run = .{
         .d = d,
-        .failing = .{ .init(gpa, .{}), .init(gpa, .{}) },
+        .failing = .{ .init(under[0], .{}), .init(under[1], .{}) },
         .count = undefined,
         .hostile = kind < 4,
         .starving = kind == 4,

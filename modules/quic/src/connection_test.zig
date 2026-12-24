@@ -9,6 +9,7 @@ const quic = @import("root.zig");
 const real = @import("sim/real.zig");
 const rigmod = @import("sim/rig.zig");
 const profiles = @import("sim/profiles.zig");
+const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const Rig = rigmod.Rig(real.Subject, real.Subject);
 const Setup = real.Setup;
 const World = real.World;
@@ -150,7 +151,11 @@ test "connection: every profile, every workload, every handshake" {
             const setups = setupOf(w, seed);
             const named = &workloads[@intCast(seed / 6 % workloads.len)];
             w.now_ms += 1000;
-            var res = Rig.expectClean(testing.allocator, .{
+            // Every other run of each kind has its chunks directly behind one another.
+            var near: Neighbours = .init(testing.allocator);
+            defer near.deinit();
+            const gpa = if ((seed + seed / 6) % 2 == 0) near.allocator() else testing.allocator;
+            var res = Rig.expectClean(gpa, .{
                 .seed = seed,
                 .profile = &p,
                 .workload = named.w,
@@ -161,7 +166,7 @@ test "connection: every profile, every workload, every handshake" {
                 std.debug.print("workload: {s}, seed {d}\n", .{ named.name, seed });
                 return e;
             };
-            defer res.deinit(testing.allocator);
+            defer res.deinit(gpa);
             try testing.expectEqual(named.complete, res.complete[0] and res.complete[1]);
             datagrams += res.net.sent[0] + res.net.sent[1];
             accepted += @intFromBool(w.last_early == .accepted);
