@@ -639,6 +639,7 @@ test {
     _ = @import("widen_test.zig");
     _ = @import("h2_corpus_test.zig");
     _ = @import("mux_test.zig");
+    _ = @import("own_answers_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

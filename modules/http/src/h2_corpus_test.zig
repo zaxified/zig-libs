@@ -17,10 +17,8 @@
 //! meant to alter the wire,** do that before and after, read the diff, then
 //! copy what the failure texts of both kinds of run say into `expected`.
 //!
-//! **Recorded as it is, not as it should be.** Three things in the record are
+//! **Recorded as it is, not as it should be.** Two things in the record are
 //! defects of the server (`SPEC.md`, backlog); fixing one changes the hashes:
-//!   * an error the server itself answers to a HEAD request carries its text
-//!     as DATA (RFC 9110 §9.3.2);
 //!   * a handler that sets a 1xx status gets it sent as the final head, with
 //!     END_STREAM (RFC 9113 §8.1);
 //!   * a response that fails after its head went out, while the request is
@@ -51,20 +49,21 @@ const testing = std.testing;
 const F = hpack.Field;
 
 /// Recorded on the server as it was before its protocol-neutral part moved to
-/// `mux.zig` (2026-12-23).
+/// `mux.zig` (2026-12-23). Changed since on purpose, the same day: the server's
+/// own answer to HEAD ends with its head.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
-    .{ .group = "status", .sessions = 348, .all = 0xfe14923332e185bb, .part = 0x2edab262db838d7a },
+    .{ .group = "status", .sessions = 348, .all = 0xb668afc8d3cd45c0, .part = 0xf9e690e1da205b6f },
     .{ .group = "malformed", .sessions = 756, .all = 0x36279386844d03cd, .part = 0xdc2ccc7fb136b56b },
     .{ .group = "length", .sessions = 1275, .all = 0xff42a7a2b9834ca8, .part = 0xb4457e633c80273d },
     .{ .group = "bodies", .sessions = 4230, .all = 0xe5d6855f929d2963, .part = 0x0cdf387ce5e56a0e },
-    .{ .group = "trailers", .sessions = 972, .all = 0x82f2cc62d28b7c7b, .part = 0xaa1b20474be7c395 },
+    .{ .group = "trailers", .sessions = 972, .all = 0x096d2c1143f0cdc8, .part = 0x28348523595f2cc2 },
     .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
     .{ .group = "resets", .sessions = 2304, .all = 0x6bc4f5f1eda5c3ae, .part = 0x95d9ec0a5a1b5e7c },
     .{ .group = "ends", .sessions = 444, .all = 0xfb2ae58d8a28669c, .part = 0x0976e956fcaf7925 },
     .{ .group = "limits", .sessions = 852, .all = 0x91fea9ab9234a149, .part = 0xb18a5f5e2ead2adf },
     .{ .group = "detached", .sessions = 2112, .all = 0x838a2991ed17c042, .part = 0xc0b0d23777bec220 },
-    .{ .group = "random", .sessions = 3000, .all = 0xafe7fe34ccd11af7, .part = 0xba826fc2acd48c81 },
-    .{ .group = "threads", .sessions = 400, .all = 0x6ec068a2719230e7, .part = 0xade6cd0c09532735 },
+    .{ .group = "random", .sessions = 3000, .all = 0x7a3f14bc0b68a5f8, .part = 0x33ceb8b68f4ed66d },
+    .{ .group = "threads", .sessions = 400, .all = 0xa9e5ef2a74bf8249, .part = 0x6e8bdebf6dc2bb48 },
 };
 
 // ── the client's side ───────────────────────────────────────────────────────

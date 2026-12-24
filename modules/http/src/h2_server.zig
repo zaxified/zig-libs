@@ -1256,8 +1256,9 @@ const Session = struct {
 
     /// A short answer of the server's own, whole.
     pub fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
-        s.conn.sendHeaders(&s.wire, id, fields, false) catch return .keep; // stream gone (reset) or overloaded
-        s.conn.sendData(&s.wire, id, body, true) catch {
+        // Stream gone (reset) or overloaded: nothing to do.
+        s.conn.sendHeaders(&s.wire, id, fields, body.len == 0) catch return .keep;
+        if (body.len != 0) s.conn.sendData(&s.wire, id, body, true) catch {
             // No window even for the reason text: abort the stream instead.
             s.conn.sendRstStream(&s.wire, id, .internal_error) catch {};
         };

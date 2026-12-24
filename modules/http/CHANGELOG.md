@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL (server, HTTP/1.1 and HTTP/2): an error the server answers by itself to a HEAD request has no content** (RFC 9110 section 9.3.2). Status and fields, `content-length` included, are those of the answer to GET; the text is not sent, and over HTTP/2 the HEADERS frame carries END_STREAM. A request whose request line could not be read (HTTP/1.1) is answered with the text, as before. `mux.Mux`: `sendAnswer` may get an empty text, and then the head carries the end.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A test pins that HTTP/2 sends nothing when there is no memory for a streamed body: the handler's failed read is the only sign.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** The contract at `mux.Mux` says more: what runs without the gate, the three hooks that run with it, who wakes the owner, the bound on open requests, `Detached` beside handlers on other tasks.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A streamed request body there is no memory for: over a session other than HTTP/2 the peer is told to stop, and a response left without an end is reset.

@@ -2755,7 +2755,7 @@ pub fn serveStep(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuf
             // Nothing to lend: this is backpressure, and it is answered
             // rather than dropped. A connection closed without a word
             // looks like a crash from the other end.
-            _ = respondError(opts, out, null, 503);
+            _ = respondError(opts, out, null, 503, false);
             return .close;
         };
     } else bufs;
@@ -2854,7 +2854,7 @@ fn streamReaderOk(in: *const Reader) bool {
 
 fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers, req_index: u32, force_close: bool, used: *RequestUsed) ConnDisposition {
     if (!streamArgsOk(opts, in, bufs)) {
-        _ = respondError(opts, out, null, 500);
+        _ = respondError(opts, out, null, 500, false);
         return .close;
     }
     // The wait for this request already happened in `serveLoop`, above the
@@ -2864,8 +2864,8 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     const date: ?[]const u8 = if (opts.now) |n| httpDateInto(n, &date_buf) else null;
 
     const block = h1.readHead(in, bufs.head) catch |err| switch (err) {
-        error.HeadTooLarge => return respondError(opts, out, date, 431),
-        error.MalformedHead => return respondError(opts, out, date, 400),
+        error.HeadTooLarge => return respondError(opts, out, date, 431, false),
+        error.MalformedHead => return respondError(opts, out, date, 400, false),
         error.ReadFailed, error.ConnectionClosed => return .close,
     };
     used.head = block.len;
@@ -2877,34 +2877,37 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     if (opts.max_request_line_bytes) |max| {
         const eol = std.mem.findScalar(u8, block, '\n') orelse block.len;
         if (std.mem.trimEnd(u8, block[0..eol], "\r").len > max)
-            return respondError(opts, out, date, 414);
+            return respondError(opts, out, date, 414, false);
     }
 
     var head = h1.RequestHead.parse(block) catch |err| return respondError(opts, out, date, switch (err) {
         error.UnsupportedVersion => 505,
         error.MalformedHead => 400,
-    });
+    }, false);
+
+    // From here the method is known, and the server's own answers follow it.
+    const is_head = std.mem.eql(u8, head.method, "HEAD");
 
     // Semantic rejections (mirrors Go net/http): HTTP/1.1 requires Host; a
     // Transfer-Encoding without chunked leaves the body unframeable; only
     // methods in the shared vocabulary are dispatched.
     // CONNECT names its authority in the target and needs no Host (Go).
     if (!head.http1_0 and head.host == null and !std.mem.eql(u8, head.method, "CONNECT"))
-        return respondError(opts, out, date, 400);
-    if (head.has_transfer_encoding and !head.chunked) return respondError(opts, out, date, 400);
+        return respondError(opts, out, date, 400, is_head);
+    if (head.has_transfer_encoding and !head.chunked) return respondError(opts, out, date, 400, is_head);
     // Request smuggling (RFC 9112 §6.1): a message carrying BOTH a
     // Content-Length and a Transfer-Encoding is ambiguous. The parser lets
     // TE override CL (smuggling-safe for us), but a fronting proxy that
     // instead trusts CL yields a classic CL.TE desync — so reject outright
     // and close, before the handler ever runs.
     if (head.has_transfer_encoding and head.has_content_length)
-        return respondError(opts, out, date, 400);
+        return respondError(opts, out, date, 400, is_head);
     // RFC 9112 §6.1: an HTTP/1.0 message with Transfer-Encoding MUST be
     // treated as having faulty framing (§6.3: 400, then close) -- a 1.0
     // intermediary does not know the coding and frames it some other way.
     // This used to decode it as chunked (Go oracle, 2026-10-05).
     if (head.http1_0 and head.has_transfer_encoding)
-        return respondError(opts, out, date, 400);
+        return respondError(opts, out, date, 400, is_head);
     // Every method token reaches the handler (Go; RFC 9110 §9.1 leaves an
     // unrecognized method to the origin): the parser checked it is a token,
     // `.other` + `Request.method_token` carry the ones outside `Method`.
@@ -2927,18 +2930,18 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // OPTIONS' asterisk-form, refused below for every other method.
     const authority_form = method == .connect and target[0] != '/' and !std.mem.eql(u8, target, "*");
     if (authority_form) {
-        if (!h1.isValidHost(target)) return respondError(opts, out, date, 400);
+        if (!h1.isValidHost(target)) return respondError(opts, out, date, 400, is_head);
         target = "";
     } else if (target[0] != '/' and !std.mem.eql(u8, target, "*")) {
-        const scheme_end = std.mem.find(u8, target, "://") orelse return respondError(opts, out, date, 400);
+        const scheme_end = std.mem.find(u8, target, "://") orelse return respondError(opts, out, date, 400, is_head);
         const scheme = target[0..scheme_end];
         if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https"))
-            return respondError(opts, out, date, 400);
+            return respondError(opts, out, date, 400, is_head);
         const rest = target[scheme_end + 3 ..];
         // The authority ends at the first '/' or '?'; a target with neither
         // ("http://host") names an empty path, which is "/" (§3.2.2).
         const end = std.mem.findAny(u8, rest, "/?") orelse rest.len;
-        if (end == 0 or !h1.isValidHost(rest[0..end])) return respondError(opts, out, date, 400);
+        if (end == 0 or !h1.isValidHost(rest[0..end])) return respondError(opts, out, date, 400, is_head);
         // §3.3: the target's authority is authoritative and Host is ignored.
         // Ignoring alone would still leave `Request.header("host")` reading
         // the raw (overridden) Host value — a host-confusion seam when a
@@ -2948,7 +2951,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         const authority = rest[0..end];
         if (head.host) |sent| {
             if (!std.ascii.eqlIgnoreCase(sent, authority))
-                return respondError(opts, out, date, 400);
+                return respondError(opts, out, date, 400, is_head);
         }
         head.host = authority;
         target = if (end == rest.len) "/" else if (rest[end] == '?') "/" else rest[end..];
@@ -2957,7 +2960,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
             query_of_empty_path = rest[end + 1 ..];
         }
     }
-    if (std.mem.eql(u8, target, "*") and method != .options) return respondError(opts, out, date, 400);
+    if (std.mem.eql(u8, target, "*") and method != .options) return respondError(opts, out, date, 400, is_head);
     var path: []const u8 = target;
     var query: []const u8 = query_of_empty_path;
     if (std.mem.findScalar(u8, target, '?')) |i| {
@@ -2981,7 +2984,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         checkOriginPath(path) catch |err| return respondError(opts, out, date, switch (err) {
             error.PathTooLong => 414,
             error.PathForbidden => 400,
-        });
+        }, is_head);
         // ⭐⭐ The copy exists so that normalization -- which rewrites in
         // place -- cannot touch the raw target. Where there is nothing to
         // normalize there is nothing to protect (`pathHasDotSegments`), so
@@ -2997,7 +3000,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         // the copy, which is the only case that ever needed it.
         // `checkOriginPath` already capped the length at `norm_buf.len`.
         if (pathHasDotSegments(path)) path = normalizePathInto(&norm_buf, path) catch
-            return respondError(opts, out, date, 414);
+            return respondError(opts, out, date, 414, is_head);
     }
 
     // Persistence: HTTP/1.1 defaults to keep-alive unless the client asked
@@ -3014,7 +3017,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // capped while streaming, below.
     if (opts.max_body_bytes) |max| {
         if ((head.content_length orelse 0) > max)
-            return respondError(opts, out, date, 413);
+            return respondError(opts, out, date, 413, is_head);
     }
 
     // Inbound Content-Encoding (Task 1): a body we cannot decode must never
@@ -3026,7 +3029,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     const decode_gzip = req_encoding == .gzip and
         opts.max_decompressed_request_bytes != 0 and bufs.gunzip != null;
     if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
-        return respondError(opts, out, date, 415);
+        return respondError(opts, out, date, 415, is_head);
 
     const has_body = head.chunked or (head.content_length orelse 0) != 0;
     // The body scratch is touched only when there is a body, and a
@@ -3137,16 +3140,16 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         // close (the remaining body is unbounded, never drain it). Same for
         // a gzip body that inflated past the decompressed cap (zip bomb).
         if (body == .capped and body.capped.exceeded)
-            return respondError(opts, out, date, 413);
+            return respondError(opts, out, date, 413, is_head);
         if (decode_gzip and gunzip_body.exceeded)
-            return respondError(opts, out, date, 413);
+            return respondError(opts, out, date, 413, is_head);
         // A body whose FRAMING failed (a refused chunk line, a trailer
         // section past its cap, a body cut short of its Content-Length or
         // chunk) is the client's fault too: 400, as nginx answers a
         // malformed chunked body. The decoder's failure is final and the
         // connection closes either way.
         if (bodyFramingFailed(&body))
-            return respondError(opts, out, date, 400);
+            return respondError(opts, out, date, 400, is_head);
         // `sent_head` was checked above, so this cannot fail; handled rather
         // than asserted so the guard survives ReleaseFast.
         fireError(opts.on_error, opts.on_error_ctx, .handler_failed, err, 500, opts.peer);
@@ -3170,7 +3173,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         // Framing failed. When nothing hit the wire yet (e.g. the body did
         // not match a declared Content-Length), a 500 still fits; either
         // way the connection is done.
-        if (!rw.sent_head) _ = respondError(opts, out, date, 500);
+        if (!rw.sent_head) _ = respondError(opts, out, date, 500, is_head);
         return .close;
     };
     out.flush() catch return .close;
@@ -3222,12 +3225,13 @@ noinline fn bodyFramingFailed(body: *const RequestBody) bool {
     };
 }
 
-fn respondError(opts: StreamOptions, out: *Writer, date: ?[]const u8, status: u16) ConnDisposition {
+/// `head_only`: the request is known to be a HEAD.
+fn respondError(opts: StreamOptions, out: *Writer, date: ?[]const u8, status: u16, head_only: bool) ConnDisposition {
     // 500 here is broken framing after the handler, 503 no working memory:
     // the server's failure. Everything else is the request's.
     const kind: ErrorKind = if (status == 500 or status == 503) .server_failed else .request_refused;
     fireError(opts.on_error, opts.on_error_ctx, kind, null, status, opts.peer);
-    writeErrorResponse(opts, out, date, status) catch {};
+    writeErrorResponse(opts, out, date, status, head_only) catch {};
     out.flush() catch {};
     return .close;
 }
@@ -3269,7 +3273,7 @@ pub fn errorHeaderUsable(h: http.Header) bool {
     return true;
 }
 
-fn writeErrorResponse(opts: StreamOptions, out: *Writer, date: ?[]const u8, status: u16) Writer.Error!void {
+fn writeErrorResponse(opts: StreamOptions, out: *Writer, date: ?[]const u8, status: u16, head_only: bool) Writer.Error!void {
     const reason = reasonPhrase(status);
     try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
     if (date) |d| try out.print("Date: {s}\r\n", .{d});
@@ -3279,7 +3283,8 @@ fn writeErrorResponse(opts: StreamOptions, out: *Writer, date: ?[]const u8, stat
     var it = usableErrorHeaders(opts.error_headers);
     while (it.next()) |h| try out.print("{s}: {s}\r\n", .{ h.name, h.value });
     try out.print("Content-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{reason.len + 1});
-    try out.print("{s}\n", .{reason});
+    // RFC 9110 §9.3.2: the head of the answer, and no content.
+    if (!head_only) try out.print("{s}\n", .{reason});
 }
 
 fn usableAltSvc(value: ?[]const u8) ?[]const u8 {

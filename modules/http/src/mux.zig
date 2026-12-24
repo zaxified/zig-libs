@@ -1050,7 +1050,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `sendFields` | a head or trailer section, whole or not at all. Copies `fields`. `.gone`: the stream takes nothing more, `.closed`: the connection |
 /// | `sendData` | takes a part of the octets, or answers `.none`; then the handler waits and offers the rest again. `end` counts once the last octet is taken. A short count is no error |
 /// | `sendEnd` | the end of a response whose octets are all taken |
-/// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end. With no room for all of it: `abort` |
+/// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end. With an empty text (the answer to HEAD) the head carries the end itself (HTTP/2: END_STREAM on HEADERS, no DATA frame). With no room for all of it: `abort` |
 /// | `abort` | gives the stream up, with the code the protocol has for the reason. Octets taken before it and not sent yet may be lost |
 /// | `stopReading` | the handler is done, the request still arrives: tell the peer to stop, without an error |
 /// | `overCap` | the 413 for a body over the cap is out: end what must end, the connection or only the reading |
@@ -1872,7 +1872,9 @@ pub fn Mux(comptime Session: type) type {
 
         /// Minimal error response on one stream (h1 `respondError` parity:
         /// status + text/plain reason body, END_STREAM), leaving the connection
-        /// alive. Always returns `.keep` so callers can `return respondError(s, ...)`.
+        /// alive. To a HEAD request the head alone goes out, the same one,
+        /// `content-length` included (RFC 9110 §9.3.2). Always returns `.keep`
+        /// so callers can `return respondError(s, ...)`.
         ///
         /// **Invariant 1** (the other HPACK encode site besides `Framer
         /// .sendHead`): the whole response — encode, stage, flush — is one
@@ -1926,7 +1928,10 @@ pub fn Mux(comptime Session: type) type {
                 n += 1;
                 used += 1;
             }
-            return s.sendAnswer(id, fields[0..n], body_text);
+            // The job of the request is there until the answer is out.
+            const preview: RequestPreview = .{ .fields = s.jobs.getPtr(id).?.headers.fields };
+            const head_only = preview.method() == .head;
+            return s.sendAnswer(id, fields[0..n], if (head_only) "" else body_text);
         }
 
         /// Cap on one line of the staged chunked framing (a chunk-size line or a

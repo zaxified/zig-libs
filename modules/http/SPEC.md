@@ -889,10 +889,8 @@ the move, and a server that only speaks HTTP/2 did not grow.
 
 ## Backlog / deferred
 
-- **Three defects of the HTTP/2 server, found by the octet corpus** (2026-12-23), to be fixed once for HTTP/2 and
+- **Two defects of the HTTP/2 server, found by the octet corpus** (2026-12-23), to be fixed once for HTTP/2 and
   HTTP/3 (`mux.zig`); each is recorded as it is in `src/h2_corpus_test.zig`, so the fix changes hashes there:
-  - an error the server answers by itself (400, 413, 415, 500, 501 ...) to a HEAD request carries its text as DATA
-    (RFC 9110 section 9.3.2: no content);
   - a handler that sets a 1xx status gets it sent as the final head, with END_STREAM (RFC 9113 section 8.1: an interim
     response never ends the stream);
   - a response that fails after its head went out, while the request is still arriving, resets the stream twice, with
