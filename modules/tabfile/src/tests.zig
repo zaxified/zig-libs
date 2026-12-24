@@ -772,7 +772,8 @@ test "workbook: which short row is a header" {
     // a second line of captions under the short header is passed over
     try expectBook(&f, xrow("1", str("A1", "Name") ++ str("C1", "City")) ++
         xrow("2", str("A2", "given") ++ str("C2", "town")) ++
-        xrow("3", str("A3", "Ann") ++ num("B3", "1") ++ str("C3", "Brno")), .{}, 1, .likely, "1 header:Name||City\n2:given||town\n3:Ann|n 1 [General]|Brno\n");
+        xrow("3", str("A3", "Ann") ++ num("B3", "1") ++ str("C3", "Brno")) ++
+        xrow("4", str("A4", "Bob") ++ num("B4", "2") ++ str("C4", "Praha")), .{}, 1, .likely, "1 header:Name||City\n2:given||town\n3:Ann|n 1 [General]|Brno\n4:Bob|n 2 [General]|Praha\n");
 }
 
 test "workbook: a header as wide as it is, whatever the rows below" {
