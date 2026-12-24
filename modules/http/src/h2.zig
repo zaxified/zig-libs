@@ -3658,6 +3658,41 @@ test "connection: padding on a window its user filled to the brim does not overf
     }
 }
 
+test "connection: the last DATA of a stream gives padding back to the connection only" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    // The last of them makes it half a window.
+    try encodeHeaders(gpa, &wire, 1, &.{0x83}, .{});
+    for (0..128) |i| try encodeData(gpa, &wire, 1, "", .{ .pad = 255, .end_stream = i == 127 });
+    try conn.recv(wire.items, &out, &events);
+    try testing.expectEqual([2]u32{ 1, 0 }, windowUpdates(out.items));
+}
+
+test "connection: padding on a stream the peer has ended is given back once" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try encodeHeaders(gpa, &wire, 1, &.{0x83}, .{ .end_stream = true });
+    try conn.recv(wire.items, &out, &events);
+    wire.clearRetainingCapacity();
+    try encodeData(gpa, &wire, 1, "", .{ .pad = 255 });
+    try testing.expectError(error.StreamClosed, conn.recv(wire.items, &out, &events));
+    try testing.expectEqual(@as(u32, 0), conn.conn_pad_owed);
+}
+
 test "connection: DATA of padding only is no progress" {
     const gpa = testing.allocator;
     var conn = try testServerWith(.{ .max_unproductive_frames = 4 });

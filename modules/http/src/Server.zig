@@ -7073,6 +7073,11 @@ test "ResponseWriter: SP and HTAB around a value are taken off, whichever call b
     // What `getHeader` gives may be set again, in place too.
     try rw.setHeader("X-B", " x ");
     try rw.setHeader("X-B", rw.getHeader("X-B").?);
+    // One side is enough.
+    for ([_][]const u8{ " x", "x\t" }) |v| {
+        try rw.setHeader("X-B", v);
+        try testing.expectEqualStrings("x", rw.getHeader("X-B").?);
+    }
     try rw.setHeader("Content-Length", " 2 ");
     try testing.expectError(error.InvalidHeader, rw.setHeader("X-E", " \r\n"));
     try rw.writeAll("ok");

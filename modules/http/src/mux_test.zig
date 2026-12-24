@@ -991,6 +991,100 @@ test "mux: a response left open over HTTP/2, and what still comes of the request
     }
 }
 
+test "mux: over HTTP/2 the window of a request behind a response left open: what came and no more, and nothing once it ended" {
+    const T = struct {
+        var last: bool = false;
+        /// The second part comes while the handler waits for its first octets.
+        var early: bool = false;
+
+        fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            if (std.mem.eql(u8, req.path, "/last")) {
+                last = true;
+                return rw.writeAll("ok");
+            }
+            if (early) _ = Probe.of(req).entered.fetchAdd(1, .release);
+            var four: [4]u8 = undefined;
+            try req.reader().readSliceAll(&four);
+            try rw.writeAll("open ");
+            rw.detach();
+            if (!early) _ = Probe.of(req).entered.fetchAdd(1, .release);
+        }
+
+        fn idle(_: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+            if (last and d.count() != 0) {
+                d.push(1, "bye") catch return .close;
+                d.close(1);
+            }
+            return .proceed;
+        }
+
+        fn posts(_: ?*anyopaque, p: mux.RequestPreview) bool {
+            return std.mem.eql(u8, p.path(), "/");
+        }
+    };
+    const Body = struct { sizes: []const u16 = &.{}, end: bool = false };
+    const Case = struct { declared: bool = false, early: bool = false, before: Body = .{}, after: Body = .{}, stream: usize };
+    const k16 = 16 * 1024;
+    // It is given back from half a window on (32 767 octets), or when the peer has less left than that would
+    // be. What is left counts every frame that came in the same read.
+    const cases = [_]Case{
+        // The end brings it to a half, and an ended stream needs no window.
+        .{ .before = .{ .sizes = &.{8} }, .after = .{ .sizes = &.{ k16, 16_208, 200 }, .end = true }, .stream = 0 },
+        // Given back once, not again with the next octets.
+        .{ .before = .{ .sizes = &.{8} }, .after = .{ .sizes = &.{ k16, k16, k16 } }, .stream = 8 + 3 * k16 },
+        // What the handler read counts, and what it left.
+        .{ .before = .{ .sizes = &.{8} }, .after = .{ .sizes = &.{ k16, k16 - 8 } }, .stream = 2 * k16 },
+        // A half was there when the response was left open.
+        .{ .before = .{ .sizes = &.{ k16, k16, 8 } }, .stream = 2 * k16 + 8 },
+        // The same, and the request had ended.
+        .{ .early = true, .after = .{ .sizes = &.{ k16, k16, 8 }, .end = true }, .stream = 0 },
+        // Of the 32 778 declared all but two were there, read or not.
+        .{ .declared = true, .before = .{ .sizes = &.{ k16, k16, 8 } }, .after = .{ .sizes = &.{2}, .end = true }, .stream = 2 * k16 + 8 },
+    };
+    const octets: [k16]u8 = @splat('b');
+    for (cases, 0..) |x, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        T.last = false;
+        T.early = x.early;
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var probe: Probe = .{};
+        var opts = h2Options(options(waiting, &probe));
+        opts.handler = T.site;
+        opts.on_detached_idle = T.idle;
+        opts.max_body_bytes = null;
+        opts.stream_request = T.posts;
+        var peer: Peer = .init(.{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const id = if (x.declared)
+            try peer.conn.startStream(&peer.wire, head("POST", "/", &.{.{ .name = "content-length", .value = "32778" }}), false)
+        else
+            try peer.conn.startStream(&peer.wire, head("POST", "/", &.{}), false);
+        var cut: usize = 0;
+        for ([_]Body{ x.before, x.after }) |b| {
+            for (b.sizes, 1..) |size, i| try peer.conn.sendData(&peer.wire, id, octets[0..size], b.end and i == b.sizes.len);
+            if (cut == 0) cut = peer.wire.items.len;
+        }
+        _ = try peer.conn.startStream(&peer.wire, get("/last", &.{}), true);
+        const sent = try arena.dupe(u8, peer.wire.items);
+        // Room for all of the first part in one read.
+        var buffer: [64 * 1024]u8 = undefined;
+        var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+        const ended = x.before.end or x.after.end;
+        const a = try peer.answer(arena, id, out.written());
+        try testing.expectEqualStrings(if (ended) ":status=200 | open bye | end" else ":status=200 | open bye | end | stop", try a.text(arena));
+        var given: usize = 0;
+        for (peer.events.items) |ev| if (ev == .window_update and ev.window_update.stream_id == id) {
+            given += ev.window_update.increment;
+        };
+        try testing.expectEqual(x.stream, given);
+    }
+}
+
 /// One POST over HTTP/2 whose response stays open, then `late`, then a GET.
 const LeftOpen = struct {
     /// What `on_detached_idle` saw.
