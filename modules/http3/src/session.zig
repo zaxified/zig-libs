@@ -1469,6 +1469,9 @@ pub fn Session(comptime T: type) type {
                 if (s.find(@fromBackingInt(u.stream_id))) |st| {
                     st.blocked = false;
                     st.unblocked = u.result;
+                    // The wait was for the table, not for the peer's next octet of this stream.
+                    st.last_in = s.now;
+                    s.arm(s.now, s.limits.body_timeout);
                     s.queue(st);
                 } else if (u.result) |fields| {
                     var f = fields;

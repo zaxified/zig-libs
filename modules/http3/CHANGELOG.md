@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session` enforces `body_timeout` on a request whose
+  trailers waited for the QPACK table for longer than the timeout; before, such a
+  stream was never timed out and `nextDeadline` kept returning a time already past.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the session is tested against
   frames written by another implementation, quic-go.
 - **2026-12-23** — **ADDITIVE:** `Limits.max_decoder_backlog`, the QPACK

@@ -660,6 +660,33 @@ test "a blocked stream is under the head timeout" {
     }
 }
 
+test "a section unblocked late leaves its request under the body timeout" {
+    inline for (both) |T| {
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, table_limits, .{});
+        defer h.deinit();
+        const encoder = try h.uni(.client, "\x02");
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        try harness.headersFrame(&bytes, gpa, &post);
+        try harness.frameOf(&bytes, gpa, 0x00, "up");
+        // Trailers that wait for the first entry of the table.
+        try harness.frameOf(&bytes, gpa, 0x01, "\x02\x00\x80");
+        const id = try rawRequest(T, &h, bytes.items, false);
+        try h.wait(61 * second);
+        try h.write(.client, encoder, instructions);
+        try h.run();
+        // The table entry is progress: the request is not timed out by the wait for it.
+        try testing.expect(h.seen(.server, id).trailers);
+        try testing.expectEqual(null, h.seen(.server, id).failed);
+        // The FIN never comes.
+        try h.wait(61 * second);
+        try testing.expectEqual(@as(?u62, code.request_cancelled), h.seen(.server, id).failed);
+        try testing.expectEqual(@as(?u62, code.request_cancelled), h.raw(.client, id).reset);
+        try testing.expectEqual(@as(usize, 0), h.ses(.server).live());
+    }
+}
+
 test "row 24: more streams or octets blocked than allowed" {
     inline for (both) |T| {
         for ([_]u16{ 1, 2 }) |allowed| {
