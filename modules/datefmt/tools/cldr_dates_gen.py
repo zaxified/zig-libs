@@ -54,13 +54,26 @@ STYLES = ("short", "medium", "long", "full")
 # Exactly the fields `writeField` in src/locale.zig implements: `formatLocale` turns an
 # UnsupportedField into `unreachable`, so a table pattern outside this set must stop the
 # generator. Not `c` (numeric local weekday: needs the first day of the week) nor `ccc`
-# (the formatter has no stand-alone abbreviated weekday width; the table keeps those names for reading).
+# (no CLDR date pattern has it; `dayName` gives those names).
 FIELDS = {"G", "GG", "GGG", "y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "L", "LL", "LLL",
           "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "cccc"}
 # Time pattern fields (`writeField` too): hour 0-23 and 1-12, minute, second,
 # AM/PM, flexible day period (only with the locale's rules, see `flex_data`).
 TIME_FIELDS = {"H", "HH", "h", "hh", "m", "mm", "s", "ss", "a", "B"}
 FIELD_RE = re.compile(r"'(?:[^']|'')*'|''|([A-Za-z])\1*")
+
+
+def fresh_locale(name):
+    """`Locale.parse(name)` over data no other locale has touched. Babel resolves
+    an alias (CLDR: stand-alone names are the format ones, abbreviated names the
+    wide ones, unless the locale has its own) on first use and writes the
+    result into its dict, and that dict is shared with every locale that
+    inherits it: after `root` or any other locale was read, `ar` answers `M01`
+    and `Mon`. So the cache is emptied before each locale."""
+    localedata._cache.clear()
+    loc = Locale.parse(name)
+    loc._data  # loaded now, from the files
+    return loc
 
 
 def zig_str(s):
@@ -90,7 +103,7 @@ def flex_data(name):
     `dayPeriodRules` with the abbreviated format names `B` writes. An `at` rule
     (midnight) is the one second Babel gives it and comes before the span it
     lies in: the first span that holds a time names it."""
-    loc = Locale.parse(name)
+    loc = fresh_locale(name)
     if not any("B" in time_pattern_fields(loc.time_formats[s].pattern) for s in ("short", "medium")):
         return None
     names = loc.day_periods["format"]["abbreviated"]
@@ -117,7 +130,7 @@ def flex_data(name):
 def time_data(name):
     """Short and medium time patterns, the glue of date and time (short,
     medium), and the abbreviated AM and PM names."""
-    loc = Locale.parse(name)
+    loc = fresh_locale(name)
     times = [loc.time_formats[s].pattern for s in ("short", "medium")]
     for p in times:
         check_pattern(name, p, TIME_FIELDS)
@@ -134,7 +147,7 @@ def time_data(name):
 
 
 def locale_data(name):
-    loc = Locale.parse(name)
+    loc = fresh_locale(name)
     pats = [loc.date_formats[s].pattern for s in STYLES]
     for p in pats:
         check_pattern(name, p)
@@ -239,8 +252,7 @@ def gen_table_text():
     o.append("    patterns: [4]u16,")
     o.append("    /// format wide, format abbreviated, stand-alone wide, stand-alone abbreviated")
     o.append("    months: [4]u16,")
-    o.append("    /// format wide, format abbreviated, stand-alone wide, stand-alone abbreviated (Monday first);")
-    o.append("    /// the last is read by `parseLocale` only (`dayName` has no stand-alone abbreviated width)")
+    o.append("    /// format wide, format abbreviated, stand-alone wide, stand-alone abbreviated (Monday first)")
     o.append("    days: [4]u16,")
     o.append("    /// abbreviated era names: AD (CE), BC (BCE)")
     o.append("    era_ad: []const u8,")
@@ -329,21 +341,23 @@ def golden():
               datetime.date(1, 1, 1), datetime.date(9999, 12, 31)]
     for n in names:
         dates = fixed if n in SAMPLE else [rng.choice(fixed)]
+        loc = fresh_locale(n)
         for d in dates:
             for s in STYLES:
-                out.append(f"F\t{n}\t{s}\t{d.isoformat()}\t{format_date(d, s, locale=n)}")
+                out.append(f"F\t{n}\t{s}\t{d.isoformat()}\t{format_date(d, s, locale=loc)}")
     for n in SAMPLE:
+        loc = fresh_locale(n)
         for d in fixed[:12] + [datetime.date(2024, 2, 29)]:
             for s in ("short", "medium"):
-                text = format_date(d, s, locale=n)
+                text = format_date(d, s, locale=loc)
                 if len(re.findall(r"\d+", text)) != 3:  # a month name: Babel reads numbers only
                     continue
                 try:
-                    got = parse_date(text, locale=n, format=s).isoformat()
+                    got = parse_date(text, locale=loc, format=s).isoformat()
                 except Exception:
                     got = "-"
                 out.append(f"P\t{n}\t{s}\t{text}\t{got}")
-        out.append(f"P\t{n}\tshort\t2026-03-09\t{parse_date('2026-03-09', locale=n, format='short').isoformat()}")
+        out.append(f"P\t{n}\tshort\t2026-03-09\t{parse_date('2026-03-09', locale=loc, format='short').isoformat()}")
     # `W<TAB>locale<TAB>yyyy-mm-dd<TAB>w<TAB>Y`: week of year and week year,
     # Babel format_date "w" / "Y", around every new year 2019..2028. One
     # locale per kind of week data (first day, min days), only locales with a
@@ -352,7 +366,7 @@ def golden():
     regions = week_by_region()
     seen = set()
     for n in names:
-        loc = Locale.parse(n)
+        loc = fresh_locale(n)
         if not loc.territory:
             continue
         w = (loc.first_week_day + 1, loc.min_week_days)
@@ -362,7 +376,7 @@ def golden():
         for y in range(2019, 2029):
             for k in range(-9, 9):
                 d = datetime.date(y, 1, 1) + datetime.timedelta(days=k)
-                out.append(f"W\t{n}\t{d.isoformat()}\t{format_date(d, 'w', locale=n)}\t{format_date(d, 'Y', locale=n)}")
+                out.append(f"W\t{n}\t{d.isoformat()}\t{format_date(d, 'w', locale=loc)}\t{format_date(d, 'Y', locale=loc)}")
     # `T<TAB>locale<TAB>style<TAB>hh:mm:ss<TAB>text` and
     # `D<TAB>locale<TAB>style<TAB>yyyy-mm-ddThh:mm:ss<TAB>text`: one locale per
     # kind of time data (patterns, AM/PM, glue), SAMPLE always; a locale whose
@@ -375,14 +389,15 @@ def golden():
         if key in seen and n not in SAMPLE:
             continue
         seen.add(key)
+        loc = fresh_locale(n)
         hours = [datetime.time(h, m, x) for h in range(24) for m, x in ((0, 0), (0, 1), (59, 59))] if flex_data(n) else []
         for t in times + hours:
             for s in ("short", "medium"):
-                out.append(f"T\t{n}\t{s}\t{t.isoformat()}\t{format_time(t, s, locale=n)}")
+                out.append(f"T\t{n}\t{s}\t{t.isoformat()}\t{format_time(t, s, locale=loc)}")
         for d, t in ((datetime.date(2026, 12, 17), times[6]), (datetime.date(2024, 2, 29), times[1])):
             dt = datetime.datetime.combine(d, t)
             for s in ("short", "medium"):
-                out.append(f"D\t{n}\t{s}\t{dt.isoformat()}\t{format_datetime(dt, s, locale=n)}")
+                out.append(f"D\t{n}\t{s}\t{dt.isoformat()}\t{format_datetime(dt, s, locale=loc)}")
     return "\n".join(out) + "\n"
 
 

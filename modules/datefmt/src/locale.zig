@@ -58,10 +58,13 @@ pub const LocaleDates = struct {
     }
 
     /// ISO weekday `weekday` (1 = Monday .. 7 = Sunday), as `isoWeekday`
-    /// returns it; null outside that range. Stand-alone names are wide only.
+    /// returns it; null outside that range.
     pub fn dayName(self: LocaleDates, weekday: u32, width: NameWidth, context: NameContext) ?[]const u8 {
         if (weekday < 1 or weekday > 7) return null;
-        const set: usize = if (context == .standalone) 2 else if (width == .wide) 0 else 1;
+        const set: usize = switch (context) {
+            .format => if (width == .wide) 0 else 1,
+            .standalone => if (width == .wide) 2 else 3,
+        };
         return cldr.day_sets[self.row.days[set]][weekday - 1];
     }
 
@@ -1864,7 +1867,10 @@ test "localeDates: names, parents and POSIX suffixes" {
     const cs = localeDates("cs").?;
     try testing.expectEqualStrings("prosince", cs.monthName(12, .wide, .format).?);
     try testing.expectEqualStrings("prosinec", cs.monthName(12, .wide, .standalone).?);
+    try testing.expectEqualStrings("pro", cs.monthName(12, .abbreviated, .standalone).?);
     try testing.expectEqualStrings("sobota", cs.dayName(6, .wide, .format).?);
+    try testing.expectEqualStrings("sobota", cs.dayName(6, .wide, .standalone).?);
+    try testing.expectEqualStrings("so", cs.dayName(6, .abbreviated, .standalone).?);
     try testing.expect(cs.monthName(13, .wide, .format) == null);
     try testing.expect(cs.dayName(0, .wide, .format) == null);
     var buf: [64]u8 = undefined;
@@ -1879,6 +1885,29 @@ test "every table pattern names year, month and day; names are valid UTF-8" {
     for (cldr.rows[1..], cldr.rows[0 .. cldr.rows.len - 1]) |r, prev| {
         try testing.expect(std.ascii.lessThanIgnoreCase(prev.name, r.name));
     }
+}
+
+test "root's month and weekday names stand only in locales that have no names of their own" {
+    // CLDR's stand-alone and abbreviated names fall back to the same locale's
+    // format and wide ones, never to root's `M01` / `Mon` beside own names.
+    // Over every row, the ones no ICU has included (the ICU names: names_oracle_test.zig).
+    var month_rows: usize = 0;
+    var bad: usize = 0;
+    for (cldr.rows) |r| {
+        var m01: usize = 0;
+        for (r.months) |set| m01 += @intFromBool(std.mem.eql(u8, cldr.month_sets[set][0], "M01"));
+        if (m01 != 0) month_rows += 1;
+        var mon: [4]bool = undefined;
+        for (&mon, r.days) |*b, set| b.* = std.mem.eql(u8, cldr.day_sets[set][0], "Mon");
+        const monday = std.mem.startsWith(u8, cldr.day_sets[r.days[0]][0], "Mon"); // en: `Monday`, `Mon`
+        const days_ok = (monday or !mon[1]) and (mon[1] or !mon[3]) and (mon[0] or !mon[2]);
+        if ((m01 != 0 and m01 != 4) or !days_ok) {
+            std.debug.print("{s}: months {any}, days {any}\n", .{ r.name, r.months, r.days });
+            bad += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+    try testing.expectEqual(@as(usize, 87), month_rows); // CLDR 46 has no month names for these
 }
 
 test "parseLocale is total on hostile input" {

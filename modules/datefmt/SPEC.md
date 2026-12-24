@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — on 15 inputs whose validity the RFC 3339 §5.6 / RFC 5322 §3.3 grammar decides, ours answers as the grammar on every one, while humantime 2.4.0 departs on 2 (accepts an empty fraction `37.Z`, refuses the lower-case `t`/`z` the RFC allows), jiff 0.2.38 on 4 (accepts a `+24:00` offset, a time without seconds, zone `UTC`; refuses a 10-digit fraction) and chrono 0.4.45 on 1 (refuses the trailing CFWS RFC 5322 allows); outside the count, the leap second `:60` the crates take as `:59` is refused by design (test `lead: RFC 3339 / RFC 5322 grammar …`; `tools/rust_fast_bench --probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-23 (1664/1785, 121 eq) · src 4e38fffb9adf7272
+**Audit:** review 2026-11-07 · mutation 2026-12-23 (1664/1785, 121 eq) · src 6441ef11edba4a8f
 
 **Hardening:** fuzz 2026-10-25 (400,000 runs clean, DATEFMT_FUZZ; reach on every label) · ct n/a — date formatting (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; `isoWeek`, `isoWeekday` and `diffInYears` total at the i32/i64 edges)
 
@@ -253,6 +253,15 @@ Known limits a consumer relies on:
   the file differs.
 - **Name oracle:** `tools/icu_names_oracle.sh` (container, ICU through PyICU) writes `src/testdata/icu_names_golden.txt`; the
   replay is `src/names_oracle_test.zig` (all 7435 rows agree; the four gaps it found are closed, § Backlog).
+  With `--sets` it writes `src/testdata/icu_name_sets_golden.txt`: the names themselves (`DateFormatSymbols`, months and
+  weekdays, both contexts, both widths, 82 languages, 656 sets), which `monthName` and `dayName` must equal. Neither the texts
+  above nor the Babel golden can show a wrong set: a text is read by any of the locale's names, and the golden has the
+  table's own source. That is how the names of 2026-12-16 stayed wrong until 2026-12-23: Babel resolves an alias on first
+  use and writes the result into a dict that all inheriting locales share, so one process that reads many locales gets
+  root's `M01` in most of them. The generator now empties the cache before each locale (`fresh_locale`). Measured once over all 869
+  locales ICU 76.1 has (CLDR 46, as Babel 2.17): 4043 of 6952 sets equal before, 6882 after; the other 70 are in gaa, kab, lij,
+  nds, oc, prg and szl, where Babel has names and ICU another form (probably CLDR's draft entries, which ICU leaves out; not checked in the XML).
+- **Source re-pin 2026-12-23 (no run, `4e38fffb9adf7272` → `6441ef11edba4a8f`):** the change under `src/` is the regenerated table and the choice of the name set in `dayName`; each of its four outcomes is compared with ICU, so no mutant was run. The counts and their date are unchanged.
 - **Bench:** `zig build bench-datefmt` (`tools/bench.zig`, `BENCH_ROUNDS=5`; reference side `tools/go_bench`, fastest-in-field side
   `tools/rust_fast_bench`).
 - **Delta audit 2026-12-04 (the 2026-11-21 additions: strftime syntax `tokenizeStrftime`, `ParseOptions` flexible width and strict in `parseTokens`/`fieldLen`/`startsWithDigit`, lenient HTTP date `checkHttp`/`checkDayName`, `Weekday`/`Month`/`WeekdaySet`/`Week`, `addTimeOfDay`; more than 20 % of the production lines changed since the 2026-11-17 run, so a whole-module run is owed at the next full audit):** own review: no consumer-reachable panic found (the new parsers check lengths before slicing; `addTimeOfDay` computes in `i128`), no production change. 149 mutants, 148 killed, 1 equivalent, 0 open. 18 survived the first run and needed 8 new tests in `flex_test.zig` (expected values from chrono's and RFC 9110's reading rules: `%G` on 2021-01-01 is 2020, the 12-hour range 1..12 for both hour tokens, `%.3` needs its `f`, the exact 64-token limit for `%T`, the error kind of a field that is followed by a number, `+hh` followed by a single digit, `WeekdaySet` union/with overlap and the seventh-day wrap of `firstFrom`, `:60` in the RFC 850 and asctime forms, a foreign day name). Equivalent: `checkHttp`'s `q.second = 59` (a 58 validates the rest of the date just as well; `q` is read by nothing else). The audit's own specs had one defect, corrected before the run: mutant 124 (`addTimeOfDay`'s `total`) was not the identity when inactive, which made the baseline fail.

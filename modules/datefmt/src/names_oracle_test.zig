@@ -48,3 +48,32 @@ test "parseLocale reads month and weekday names the way ICU does (frozen oracle 
     try testing.expect(rows >= 7_435);
     try testing.expectEqual(@as(usize, 0), bad);
 }
+
+test "month and weekday names are ICU's, every context and width (frozen oracle table)" {
+    const golden = @embedFile("testdata/icu_name_sets_golden.txt");
+    var lines = std.mem.splitScalar(u8, golden, '\n');
+    var rows: usize = 0;
+    var bad: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const loc = dt.localeDates(cols.next().?) orelse return error.UnknownLocaleInGolden;
+        const month = std.mem.eql(u8, cols.next().?, "month");
+        const context = std.meta.stringToEnum(dt.NameContext, cols.next().?).?;
+        const width = std.meta.stringToEnum(dt.NameWidth, cols.next().?).?;
+        var names = std.mem.splitScalar(u8, cols.next().?, '|');
+        var n: u32 = 0;
+        while (names.next()) |want| {
+            n += 1;
+            const got = (if (month) loc.monthName(n, width, context) else loc.dayName(n, width, context)).?;
+            if (!std.mem.eql(u8, got, want)) {
+                std.debug.print("{s} {t} {t} {d}: '{s}', ICU '{s}'\n", .{ loc.name(), context, width, n, got, want });
+                bad += 1;
+            }
+        }
+        try testing.expectEqual(@as(u32, if (month) 12 else 7), n);
+        rows += 1;
+    }
+    try testing.expectEqual(@as(usize, 656), rows);
+    try testing.expectEqual(@as(usize, 0), bad);
+}
