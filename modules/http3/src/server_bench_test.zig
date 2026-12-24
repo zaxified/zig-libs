@@ -67,8 +67,8 @@ const Cost = struct { ns: f64, allocs: f64, octets: usize };
 
 fn overH3(comptime kind: Kind, total: usize) !Cost {
     // The transport's work counts, but not the checks of `testing.allocator`.
-    const rest = std.heap.smp_allocator;
-    var counted: Allocs = .{ .inner = std.heap.smp_allocator };
+    const rest = std.heap.smp_allocator; // global-alloc-ok: test only, the bench measures over it
+    var counted: Allocs = .{ .inner = std.heap.smp_allocator }; // global-alloc-ok: test only, the bench measures over it
     var streams: Pushed = .{};
     var r: Rig(T) = undefined;
     try r.init(.{
@@ -205,7 +205,7 @@ const Idle = struct {
 };
 
 fn overH2(comptime kind: Kind, total: usize) !Cost {
-    const gpa = std.heap.smp_allocator;
+    const gpa = std.heap.smp_allocator; // global-alloc-ok: test only, the bench measures over it
     var peer: h2.Connection = .init(gpa, .client, .{ .settings = .{ .initial_window_size = 1 << 30 } });
     defer peer.deinit();
     var wire: std.ArrayList(u8) = .empty;
