@@ -1675,37 +1675,82 @@ test "a close heard before the rest was looked at cuts a waiting section" {
 
 test "an error of sendData means that nothing was taken" {
     inline for (both) |T| {
-        var failing: FailOnce = .{ .inner = gpa };
-        var h: Harness(T) = undefined;
-        // Room for more than one DATA frame at a time.
-        var config = quiet(T);
-        config.stream_buffer = 64 * 1024;
-        config.connection_buffer = 256 * 1024;
-        try h.init(gpa, .{ .session_gpa = failing.allocator(), .config = config });
-        defer h.deinit();
-        const c = h.ses(.client);
-        const q = h.t(.client);
-        const id = try c.request(q, &post, false, h.now);
-        try h.run();
         var data: [40_000]u8 = undefined;
         for (&data, 0..) |*o, i| o.* = @truncate(i *% 31 +% i / 251);
-        // The second DATA frame finds no memory, with the first one taken.
-        failing.left = 1;
-        const took = try c.sendData(q, id, &data, true, h.now);
-        try testing.expect(failing.failed);
-        try testing.expect(took != 0 and took < data.len);
-        const before = h.seen(.client, id).writable;
-        try h.run();
-        try testing.expectEqual(before + 1, h.seen(.client, id).writable);
-        try h.sendAll(.client, id, data[took..], true);
-        try h.run();
-        try testing.expectEqualSlices(u8, &data, h.seen(.server, id).body.items);
-        try testing.expect(h.seen(.server, id).ended);
+        // Every allocation of the call, the session's and the transport's, one at a time.
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            try testing.expect(index < 100);
+            var failing: FailOnce = .{ .inner = gpa };
+            // Room for more than one DATA frame at a time.
+            var config = quiet(T);
+            config.stream_buffer = 64 * 1024;
+            config.connection_buffer = 256 * 1024;
+            var h: Harness(T) = undefined;
+            try h.init(failing.allocator(), .{ .config = config });
+            defer h.deinit();
+            const c = h.ses(.client);
+            const q = h.t(.client);
+            const id = try c.request(q, &post, false, h.now);
+            try h.run();
+            failing.left = index;
+            const result = c.sendData(q, id, &data, true, h.now);
+            failing.left = null;
+            const took = result catch |err| took: {
+                try testing.expectEqual(error.OutOfMemory, err);
+                break :took 0;
+            };
+            if (!failing.failed) break;
+            const before = h.seen(.client, id).writable;
+            try h.run();
+            // The session gave the connection up.
+            if (h.end(.client).code != null) continue;
+            if (took != 0 and took < data.len) try testing.expectEqual(before + 1, h.seen(.client, id).writable);
+            if (took < data.len) try h.sendAll(.client, id, data[took..], true);
+            try h.run();
+            try testing.expectEqualSlices(u8, &data, h.seen(.server, id).body.items);
+            try testing.expect(h.seen(.server, id).ended);
+        }
+        try testing.expect(index >= 2);
+    }
+}
+
+test "a head that found no memory can be sent again" {
+    inline for (both) |T| {
+        const long: [300]u8 = @splat('v');
+        const head = ok ++ [_]Field{ field("x-one", &long), field("x-two", &long) };
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            try testing.expect(index < 100);
+            var failing: FailOnce = .{ .inner = gpa };
+            var h: Harness(T) = undefined;
+            try h.init(gpa, .{ .session_gpa = failing.allocator(), .config = quiet(T) });
+            defer h.deinit();
+            const id = try h.ses(.client).request(h.t(.client), &get, true, h.now);
+            try h.run();
+            const s = h.ses(.server);
+            const q = h.t(.server);
+            failing.left = index;
+            const result = s.sendHead(q, id, &head, true, h.now);
+            failing.left = null;
+            if (!failing.failed) break;
+            var refused = false;
+            result catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                refused = true;
+            };
+            try h.run();
+            if (h.end(.server).code != null) continue;
+            if (refused) try s.sendHead(q, id, &head, true, h.now);
+            try h.run();
+            try testing.expectEqual(@as(u32, 1), h.seen(.client, id).heads);
+            try testing.expect(h.seen(.client, id).ended);
+        }
     }
 }
 
 /// The server hears of the close with `stream` unread; what it then tells, one word an event.
-fn closeUnread(comptime T: type, limits: Limits, stream: []const u8, control: []const u8, log: *Bytes) !void {
+fn closeUnread(comptime T: type, limits: Limits, stream: []const u8, control: []const u8, push: bool, log: *Bytes) !void {
     var h: Harness(T) = undefined;
     try serverAlone(T, &h, limits, quiet(T));
     defer h.deinit();
@@ -1719,6 +1764,8 @@ fn closeUnread(comptime T: type, limits: Limits, stream: []const u8, control: []
         const first = it.next().?.key_ptr.*;
         try testing.expectEqual(control.len, try h.t(.client).write(first, control));
     }
+    // A push stream, which a client may not open.
+    if (push) _ = try h.t(.client).write(try h.open(.client, .uni), "\x01");
     for (0..50) |_| _ = h.pair.step();
     while (q.event()) |e| s.handle(q, e, h.now);
     s.handle(q, .{ .closed = .{ .transport = 1 } }, h.now);
@@ -1770,12 +1817,15 @@ test "a connection error met after the close ends the stream it is in" {
             var bytes: Bytes = .empty;
             defer bytes.deinit(gpa);
             for (case.stream) |part| try bytes.appendSlice(gpa, part);
-            try closeUnread(T, .{ .glitches = case.glitches }, bytes.items, "", &log);
+            try closeUnread(T, .{ .glitches = case.glitches }, bytes.items, "", false, &log);
             try testing.expectEqualStrings(case.told, log.items);
         }
         // The control stream: a second SETTINGS, with a GOAWAY for a payload.
-        try closeUnread(T, .{}, get_head.items, "\x04\x03\x07\x01\x00", &log);
+        try closeUnread(T, .{}, get_head.items, "\x04\x03\x07\x01\x00", false, &log);
         try testing.expectEqualStrings("head end closed", log.items);
+        // An error in one stream does not keep another from being read: the GOAWAY is heard.
+        try closeUnread(T, .{}, get_head.items, "\x07\x01\x00", true, &log);
+        try testing.expectEqualStrings("goaway head end closed", log.items);
     }
 }
 
