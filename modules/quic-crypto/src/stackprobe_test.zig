@@ -11,6 +11,7 @@
 const std = @import("std");
 const sp = @import("testkit").stackprobe;
 const aesgcm = @import("aesgcm");
+const burn = @import("burn.zig");
 const initial = @import("initial.zig");
 const keyschedule = @import("keyschedule.zig");
 const headerprot = @import("headerprot.zig");
@@ -252,4 +253,43 @@ test "STACKPROBE: Keys, PacketKey and HeaderKey.mask leave no secret on the dead
         _ = try P.run("PacketKey.open " ++ name, rtOpen, .{ ct[0..n], &back }, &.{ &key, &image }, .{});
         _ = try Pmask.run("HeaderKey.mask " ++ name, rtMask, .{&sample}, &.{ &hp, &image }, .{});
     }
+}
+
+/// An AEAD that leaves its key in a frame between `burn.keyed_burn` and `burn.packet_burn` deep, and
+/// does nothing else.
+const Deep = struct {
+    pub const key_length = 32;
+    pub const nonce_length = 12;
+    pub const tag_length = 16;
+    const depth = burn.keyed_burn + (burn.packet_burn -| burn.keyed_burn) / 3;
+
+    noinline fn leave(key: *const [32]u8) void {
+        var frame: [depth / 32][32]u8 = undefined;
+        for (&frame) |*x| x.* = key.*;
+        std.mem.doNotOptimizeAway(&frame);
+    }
+    pub fn encrypt(_: []u8, tag: *[16]u8, _: []const u8, _: []const u8, _: [12]u8, key: [32]u8) void {
+        tag.* = @splat(0);
+        leave(&key);
+    }
+    pub fn decrypt(_: []u8, _: []const u8, _: [16]u8, _: []const u8, _: [12]u8, key: [32]u8) error{AuthenticationFailed}!void {
+        leave(&key);
+    }
+};
+var kd_deep: protection.Protection(Deep).Keyed = undefined;
+fn deepSeal(p: []const u8, o: []u8) !usize {
+    return kd_deep.seal(7, &hdr, p, o);
+}
+fn deepOpen(c: []const u8, o: []u8) !usize {
+    return kd_deep.open(7, &hdr, c, o);
+}
+
+test "STACKPROBE: Keyed over an AEAD that was not measured clears packet_burn" {
+    try sp.skipUnlessOptimized();
+    if (burn.packet_burn <= burn.keyed_burn) return error.SkipZigTest;
+    fill();
+    protection.Protection(Deep).Keyed.initInto(&kd_deep, &key32, iv);
+    defer kd_deep.wipe();
+    _ = try P.run("Keyed(Deep).seal", deepSeal, .{ &pt, &ct }, &.{&key32}, .{});
+    _ = try P.run("Keyed(Deep).open", deepOpen, .{ &ct, &back }, &.{&key32}, .{});
 }

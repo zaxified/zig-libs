@@ -10,6 +10,9 @@
 //! `stackprobe_test.zig` goes red when a body outgrows its burn. Copied from
 //! `hpke/src/burn.zig` (`stack` and `run` identical in every module).
 
+const std = @import("std");
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -49,6 +52,26 @@ pub const kdf_burn = 8 * 1024;
 /// 28 KiB there.
 pub const packet_burn = if (soft_aes) 28 * 1024 else 4 * 1024;
 
+/// `Protection.Keyed.seal` / `open` with this collection's AEADs, whose key is expanded already.
+/// Measured (Zig 0.17.1, 2026-12-23): the deepest octet left by a seal, an open and a refused open,
+/// payloads of 0 to 65519 octets, headers of 1 to 64, by the test at the end of `protection.zig`:
+///
+/// | AES in hardware | ReleaseFast | ReleaseSafe | ReleaseSmall |
+/// |---|--:|--:|--:|
+/// | x86_64, with AVX2 and with AVX alone | 1247 | 1199 | 815 |
+/// | arm64, Cortex-A72 and Apple M1 | 1788 | 1572 | 4484 |
+///
+/// The burn is 1.6 times the deepest on x86_64, 1.7 times on arm64 and 1.8 times where arm64 is built
+/// for size; that test fails below 1.4 times. Everything else keeps `packet_burn`: AVX-512, for which `chachapoly` has code of
+/// its own and which was not measured, other architectures, and software AES, which left 9.1 KiB on
+/// x86_64 and 19.5 KiB on arm64. A Debug build is not measured: its frames cannot be read
+/// (`testkit.stackprobe`), and no burn here is claimed to cover them.
+pub const keyed_burn = if (soft_aes) packet_burn else switch (builtin.cpu.arch) {
+    .x86_64 => if (builtin.cpu.has(.x86, .avx512f)) packet_burn else 2 * 1024,
+    .aarch64 => if (builtin.mode == .small) 8 * 1024 else 3 * 1024,
+    else => packet_burn,
+};
+
 /// One mask from an already expanded AES key (`headerprot.HeaderKey.mask`):
 /// on AES hardware the round keys only pass through registers and the body
 /// dirties 16 B, the block; on std's software backend the bitsliced rounds
@@ -62,4 +85,4 @@ pub const mask_chacha_burn = 512;
 
 /// std compiled its software AES backend (bitsliced rounds, packed keys in the
 /// context; the same test as `aesct.soft_backend`).
-const soft_aes = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
+const soft_aes = @hasField(std.crypto.core.aes.AesEncryptCtx(std.crypto.core.aes.Aes128), "packed_keys");
