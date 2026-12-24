@@ -291,16 +291,18 @@ five rounds. Measured 2026-12-23 **on a busy machine**; what one event costs is 
 
 | | HTTP/3 | HTTP/2 | ratio | allocations, HTTP/3 and HTTP/2 |
 |---|---|---|---|---|
-| GET, 13 octets back | 7.6 us | 1.9 us | 3.9 | 15.1 and 5.0 |
-| POST, 1 KiB | 9.8 us | 2.9 us | 3.4 | 16.2 and 6.0 |
-| 64 KiB response | 185 us | 5.2 us | 35 | 20.3 and 5.2 |
-| push of 100 octets to an open response | 1.06 us | 0.11 us | 10 | 2.2 and 0.1 |
+| GET, 13 octets back | 5.1 us | 1.5 us | 3.5 | 15.1 and 5.0 |
+| POST, 1 KiB | 6.4 us | 1.6 us | 4.1 | 16.2 and 6.0 |
+| 64 KiB response | 191 us | 5.4 us | 36 | 20.3 and 5.2 |
+| push of 100 octets to an open response | 0.99 us | 0.12 us | 8.4 | 2.2 and 0.1 |
 
 **The ratios are not like for like.** The HTTP/2 side writes its octets into a sink and copies no body; the HTTP/3 side
 copies into the transport's send buffer and pays for the stream state and frames of `quic.streams`, which over TCP are the
-kernel's work and are not in the HTTP/2 number. What the profile says: the 64 KiB row is mostly page faults (backlog); of a
-push 60 % was `drive` itself, before a push took a smaller block, which is not measured yet; GET and POST have no single
-place that stands out (decoding and checking the head about a fifth, sending the head 11 to 15 %).
+kernel's work and are not in the HTTP/2 number. An earlier run on the same machine, in
+which three of the HTTP/2 rows were slower too, gave 7.6, 9.8, 185 and 1.06 us: read no more than the order of size from
+one row. What the profile of that run says: the 64 KiB row is mostly page faults (backlog); of a push 60 % was `drive`
+itself; GET and POST have no single place that stands out (decoding and checking the head about a fifth, sending the
+head 11 to 15 %).
 
 ### What a driver has to do
 
