@@ -743,6 +743,8 @@ pub const Stream = struct {
     send_window: i64,
     /// What they may still send us (we control via WINDOW_UPDATE).
     recv_window: i64,
+    /// Padding received and not given back yet (`Connection.creditPadding`).
+    pad_owed: u32 = 0,
     /// The peer has sent a HEADERS on this stream. For a server that means
     /// the request head is in, and the only HEADERS still legal from the
     /// client is the trailer section, which carries END_STREAM (§8.1).
@@ -786,6 +788,24 @@ pub const Event = union(enum) {
     }
 };
 
+/// Whether returned credit is worth a WINDOW_UPDATE yet (§6.9 leaves the
+/// timing to the receiver):
+/// send the `unsent` credit once it is at least half the `window` the
+/// receiver keeps (nghttp2 `nghttp2_should_send_window_update`, both
+/// windows; h2o's connection window), or at least what the peer may
+/// still send, `avail` -- i.e. the update would at least double the
+/// peer's room (Go x/net/http2 `inflow.add`; h2o's stream window). Go
+/// also sends from 4 KiB up; nghttp2 and h2o do not, and neither do we.
+/// Below both the peer still has more than half a window to send into,
+/// so holding the credit back can never stall it. Before 2026-11-18 every
+/// DATA frame was answered at once by a WINDOW_UPDATE on each window: a
+/// peer sending 1-octet frames got ~2.6x its bytes back as updates.
+pub fn shouldSendCredit(unsent: usize, window: u32, avail: i64) bool {
+    if (unsent == 0) return false;
+    if (unsent >= window / 2) return true;
+    return avail <= 0 or unsent >= @as(u64, @intCast(avail));
+}
+
 /// The RFC 9113 connection + stream state machine, transport-free.
 ///
 /// Receiving: feed raw bytes (any chunking) to `recv`; it buffers partial
@@ -814,6 +834,8 @@ pub const Connection = struct {
     streams: std.AutoHashMapUnmanaged(u32, Stream) = .empty,
     conn_send_window: i64 = default_initial_window_size,
     conn_recv_window: i64,
+    /// `Stream.pad_owed` for the connection's window.
+    conn_pad_owed: u32 = 0,
     next_local_stream_id: u31,
     highest_remote_stream_id: u31 = 0,
     recv_buf: std.ArrayList(u8) = .empty,
@@ -1025,6 +1047,30 @@ pub const Connection = struct {
         if (len == 0) return;
         c.conn_recv_window += len;
         try appendWindowUpdate(c.gpa, out, 0, @intCast(len));
+    }
+
+    /// Give back the padding of DATA (Pad Length octet included): it is
+    /// charged to both windows (§6.1), but the `data` event does not show it,
+    /// so whoever gives back what it consumed cannot. Asked on every DATA frame
+    /// while some is owed; `shouldSendCredit` keeps padded frames from being
+    /// answered one by one. Kept apart from the credit of the data: either waits
+    /// only while it is smaller than what the peer may still send, so together
+    /// they leave the peer a third of the window.
+    fn creditPadding(c: *Connection, out: *std.ArrayList(u8), id: u31, st: *Stream, last: bool) Allocator.Error!void {
+        if (c.conn_pad_owed != 0)
+            try c.returnPadding(out, 0, default_initial_window_size, &c.conn_recv_window, &c.conn_pad_owed);
+        if (st.pad_owed != 0 and !last)
+            try c.returnPadding(out, id, c.local_settings.initial_window_size, &st.recv_window, &st.pad_owed);
+    }
+
+    fn returnPadding(c: *Connection, out: *std.ArrayList(u8), id: u31, full: u32, window: *i64, owed: *u32) Allocator.Error!void {
+        if (!shouldSendCredit(owed.*, full, window.*)) return;
+        // A window its user has filled up since has the padding in it.
+        const n: u32 = @intCast(@min(owed.*, max_window_size - window.*));
+        owed.* = 0;
+        if (n == 0) return;
+        try appendWindowUpdate(c.gpa, out, id, @intCast(n));
+        window.* += n;
     }
 
     // ── send side ───────────────────────────────────────────────────────────
@@ -1469,9 +1515,13 @@ pub const Connection = struct {
                     return c.fail(.stream, d.stream_id, error.FlowControlError);
                 c.conn_recv_window -= h.length;
                 st.recv_window -= h.length;
+                const padding = h.length - @as(u32, @intCast(d.data.len));
+                c.conn_pad_owed += padding;
+                st.pad_owed += padding;
                 switch (st.state) {
                     .open, .half_closed_local => {},
                     else => {
+                        c.conn_pad_owed -= padding; // all of it goes back here
                         try c.creditDiscarded(out, h.length); // discarded (§6.9)
                         return c.fail(.stream, d.stream_id, error.StreamClosed);
                     },
@@ -1482,6 +1532,7 @@ pub const Connection = struct {
                     try c.noteUnproductive()
                 else
                     c.unproductive_frames = 0;
+                try c.creditPadding(out, d.stream_id, st, d.end_stream);
                 if (d.end_stream) recvEndStream(st);
                 try events.append(c.gpa, .{ .data = .{
                     .stream_id = d.stream_id,
@@ -3517,6 +3568,105 @@ test "connection: a real download's WINDOW_UPDATE stream is NOT a flood — repl
     // The second grant of each pair had no freshly-spent credit behind it,
     // so the budget sits at 1, not 0 — and never accumulates.
     try testing.expectEqual(@as(u32, 1), conn.unproductive_frames);
+}
+
+/// WINDOW_UPDATE frames in `octets`, for the connection and for a stream.
+fn windowUpdates(octets: []const u8) [2]u32 {
+    var n: [2]u32 = @splat(0);
+    var at: usize = 0;
+    while (at < octets.len) {
+        const h = FrameHeader.decode(octets[at..][0..frame_header_len]);
+        if (h.frame_type == .window_update) n[@intFromBool(h.stream_id != 0)] += 1;
+        at += frame_header_len + h.length;
+    }
+    return n;
+}
+
+test "connection: padding of DATA comes back to both windows, in either role" {
+    const gpa = testing.allocator;
+    for ([_]Role{ .server, .client }) |role| {
+        errdefer std.debug.print("role {t}\n", .{role});
+        var conn = if (role == .server) try testServer() else Connection.init(gpa, .client, .{});
+        defer conn.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var events: std.ArrayList(Event) = .empty;
+        defer freeEvents(&events);
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        if (role == .server) {
+            try encodeHeaders(gpa, &wire, 1, &.{0x83}, .{});
+        } else {
+            _ = try conn.startStream(&out, &.{.{ .name = ":method", .value = "GET" }}, true);
+            try encodeSettings(gpa, &wire, .{});
+            try encodeHeaders(gpa, &wire, 1, &.{0x88}, .{});
+        }
+        try conn.recv(wire.items, &out, &events);
+        out.clearRetainingCapacity();
+        // Whoever uses the connection gives back the octets it sees, no others.
+        const frames = 1000;
+        for (0..frames) |i| {
+            wire.clearRetainingCapacity();
+            try encodeData(gpa, &wire, 1, "x", .{ .pad = 255 });
+            try conn.recv(wire.items, &out, &events);
+            clearEvents(&events);
+            try conn.sendWindowUpdate(&out, 0, 1);
+            try conn.sendWindowUpdate(&out, 1, 1);
+            // The peer always has room for more than it would fill at once.
+            errdefer std.debug.print("frame {d}\n", .{i});
+            try testing.expect(conn.conn_recv_window >= default_initial_window_size / 2);
+            try testing.expect(conn.stream(1).?.recv_window >= default_initial_window_size / 2);
+            try testing.expect(conn.conn_recv_window <= default_initial_window_size);
+            try testing.expect(conn.stream(1).?.recv_window <= default_initial_window_size);
+        }
+        // Not a frame for a frame: one for each half window of padding.
+        const most = frames * 256 / (default_initial_window_size / 2) + 1;
+        for (windowUpdates(out.items)) |n| try testing.expect(n > frames and n <= frames + most);
+
+        // The end of a stream takes its window along; the connection's stays owed.
+        out.clearRetainingCapacity();
+        wire.clearRetainingCapacity();
+        for (0..200) |i| try encodeData(gpa, &wire, 1, "", .{ .pad = 255, .end_stream = i == 199 });
+        try conn.recv(wire.items, &out, &events);
+        try testing.expect(conn.conn_recv_window >= default_initial_window_size / 2);
+        try testing.expect(windowUpdates(out.items)[1] <= 2);
+    }
+}
+
+test "connection: padding on a window its user filled to the brim does not overflow it" {
+    const gpa = testing.allocator;
+    var conn = try testServer();
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try encodeHeaders(gpa, &wire, 1, &.{0x83}, .{});
+    try conn.recv(wire.items, &out, &events);
+    for (0..300) |_| {
+        for ([_]u31{ 0, 1 }) |id| {
+            const now = if (id == 0) conn.conn_recv_window else conn.stream(1).?.recv_window;
+            if (now < max_window_size) try conn.sendWindowUpdate(&out, id, @intCast(max_window_size - now));
+        }
+        wire.clearRetainingCapacity();
+        try encodeData(gpa, &wire, 1, "", .{ .pad = 255 });
+        try conn.recv(wire.items, &out, &events);
+        try testing.expect(conn.conn_recv_window <= max_window_size);
+        try testing.expect(conn.stream(1).?.recv_window <= max_window_size);
+    }
+}
+
+test "connection: DATA of padding only is no progress" {
+    const gpa = testing.allocator;
+    var conn = try testServerWith(.{ .max_unproductive_frames = 4 });
+    defer conn.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try encodeHeaders(gpa, &wire, 1, &.{0x83}, .{});
+    for (0..8) |_| try encodeData(gpa, &wire, 1, "", .{ .pad = 255 });
+    try expectViolation(&conn, wire.items, error.EnhanceYourCalm, .connection);
 }
 
 test "connection: GOAWAY flood → ENHANCE_YOUR_CALM (A1 http F16)" {

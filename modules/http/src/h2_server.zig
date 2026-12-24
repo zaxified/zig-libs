@@ -1086,8 +1086,7 @@ const Session = struct {
         if (d.end_stream) job.complete = true;
         // Streaming is consumption-driven: `StreamBody` returns this credit when
         // the handler actually takes the octets. Buffered is arrival-driven
-        // (see above). Padding octets are charged by the layer but not visible
-        // here; padded uploads shrink the window slightly.
+        // (see above). Padding octets are the layer's own business.
         if (!job.streaming) s.credit(d.stream_id, d.data.len);
         core.takeBody(s, job, d.data);
     }
@@ -1161,22 +1160,7 @@ const Session = struct {
         return true;
     }
 
-    /// WINDOW_UPDATE coalescing (§6.9 leaves the timing to the receiver):
-    /// send the `unsent` credit once it is at least half the `window` the
-    /// receiver keeps (nghttp2 `nghttp2_should_send_window_update`, both
-    /// windows; h2o's connection window), or at least what the peer may
-    /// still send, `avail` -- i.e. the update would at least double the
-    /// peer's room (Go x/net/http2 `inflow.add`; h2o's stream window). Go
-    /// also sends from 4 KiB up; nghttp2 and h2o do not, and neither do we.
-    /// Below both the peer still has more than half a window to send into,
-    /// so holding the credit back can never stall it. Before 2026-11-18 every
-    /// DATA frame was answered at once by a WINDOW_UPDATE on each window: a
-    /// peer sending 1-octet frames got ~2.6x its bytes back as updates.
-    fn shouldSendCredit(unsent: usize, window: u32, avail: i64) bool {
-        if (unsent == 0) return false;
-        if (unsent >= window / 2) return true;
-        return avail <= 0 or unsent >= @as(u64, @intCast(avail));
-    }
+    const shouldSendCredit = h2.shouldSendCredit;
 
     /// Stage WINDOW_UPDATE(s) worth `n` octets for `id` (0 = connection).
     /// Split so a single grant larger than 2^31-1 cannot be mis-encoded.
@@ -6226,6 +6210,32 @@ test "mutation run 2: evict_idle_streams_on_capacity never evicts a COMPLETE str
     try testing.expectEqual(@as(u16, 200), peer.resp(sid1).status);
     try testing.expectEqual(@as(?h2.ErrorCode, h2.ErrorCode.refused_stream), peer.resp(sid2).rst);
     try testing.expectEqual(@as(u16, 200), peer.resp(sid3).status);
+}
+
+test "an upload with more padding than a window holds ends (§6.9.1)" {
+    // Padding is charged to the windows, and the handler never sees it.
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "/drain", "/stream-drain" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        var peer: TestPeer = .init(gpa, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try peer.conn.startStream(&peer.wire, &[_]hpack.Field{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":authority", .value = "t" },
+            .{ .name = ":path", .value = path },
+        }, false);
+        for (0..1000) |i| try h2.encodeData(gpa, &peer.wire, sid, "xyz", .{ .pad = 255, .end_stream = i == 999 });
+        var out_buf: [8192]u8 = undefined;
+        try runOffline(&peer, .{ .handler = paddedHandler, .stream_request = streamRoutes }, &out_buf);
+        try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
+        try testing.expectEqualStrings("3000", peer.resp(sid).body.items);
+    }
+}
+
+fn paddedHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    try rw.writer().print("{d}", .{try req.reader().discardRemaining()});
 }
 
 test "mutation run 2: detach works for an unfinished request and is refused for a response that sent no head" {
