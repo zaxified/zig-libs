@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: MIT
+
+//! One worker: a socket, an endpoint, the App of the caller, and the thread all of them belong to.
+//! SPEC.md has the order of a turn and what the worker sleeps on.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const quic = @import("quic");
+const udpio = @import("udpio");
+const tlsclient = @import("tlsclient");
+const signal_mod = @import("signal.zig");
+const Handover = @import("handover.zig").Handover;
+const Address = quic.Address;
+const Instant = quic.Instant;
+const Batch = quic.endpoint.Batch;
+const Transmit = quic.connection.Transmit;
+const Signal = signal_mod.Signal;
+const Marks = signal_mod.Marks;
+const secureZero = std.crypto.secureZero;
+
+/// Octets of a receive slot and of the send buffer: a GRO run, a GSO send.
+pub const batch_size = 1 << 16;
+/// Datagrams, handed ones, and connections that have a turn before the others are looked at again.
+const share = 64;
+const share_ns = std.time.ns_per_ms;
+/// Failed receives in a row with an error nobody knows, some 10 ms apart, before the socket counts as
+/// broken.
+const max_strange = 100;
+
+pub const StartError = signal_mod.Signal.Error || udpio.BindError || udpio.SteerError || error{ OutOfMemory, InvalidConfig };
+
+/// What ends a worker, and with it the group.
+pub const RunError = error{
+    /// The kernel does not let the worker wait.
+    WaitRefused,
+    /// Its descriptor is no socket any more, or every receive fails.
+    SocketFailed,
+};
+
+/// What `App.incoming` says to a new client.
+pub const Decision = union(enum) {
+    accept: quic.endpoint.Accept,
+    /// CONNECTION_REFUSED.
+    refuse,
+    /// It has to prove its address first. One that has done so and is sent back again is forgotten.
+    retry,
+    /// Forgotten without a word.
+    ignore,
+};
+
+/// What `App.drive` says at the end of a turn.
+pub const Turn = enum {
+    /// There is more to do: another turn, after the others.
+    again,
+    /// Nothing until something happens at the connection, or `Link.wake`.
+    wait,
+    /// The App has finished with the connection. `gone` follows at once. A connection that is not over is
+    /// closed with code 0.
+    done,
+};
+
+/// How any thread gives a connection a turn. It may be copied; `wake` is allowed until `Group.deinit`,
+/// also when the connection is no more: then it does nothing, or costs another one an idle turn.
+pub const Link = struct {
+    signal: *Signal,
+    marks: *Marks,
+    slot: u32,
+
+    /// No lock and no allocation; a system call only if the worker sleeps. What was written before is
+    /// seen by the turn that follows.
+    pub fn wake(l: *const Link) void {
+        if (l.marks.mark(l.slot)) l.signal.ring();
+    }
+
+    /// `wake` with the type of a callback. `link` is a `*Link`.
+    pub fn wakeOpaque(link: ?*anyopaque) void {
+        wake(@ptrCast(@alignCast(link.?)));
+    }
+};
+
+/// Counts of one worker since the start, beside those of its endpoint. Any thread may read them.
+pub const Stats = struct {
+    turns: u64 = 0,
+    sleeps: u64 = 0,
+    /// System calls that brought something, and what they brought: a GRO run is one message.
+    receives: u64 = 0,
+    messages: u64 = 0,
+    /// Sends that took everything, those that found the socket full, and batches lost to an error.
+    sends: u64 = 0,
+    full: u64 = 0,
+    lost: u64 = 0,
+    /// Among the lost: larger than the way carries.
+    oversize: u64 = 0,
+    /// Answers without a connection that the socket did not take.
+    replies_lost: u64 = 0,
+    /// Messages cut short by the kernel: dropped.
+    truncated: u64 = 0,
+    receive_errors: u64 = 0,
+    /// Datagrams the kernel dropped because the socket's buffer was full.
+    kernel_drops: u64 = 0,
+    /// Datagrams for another worker, and those it had no room for.
+    handed_out: u64 = 0,
+    handed_lost: u64 = 0,
+    handed_in: u64 = 0,
+    /// Clients the App took, that got no connection: no memory; the endpoint is full; what the App gave
+    /// is no valid configuration; nothing they sent could be read, or they were gone.
+    no_memory: u64 = 0,
+    too_many: u64 = 0,
+    invalid_config: u64 = 0,
+    junk: u64 = 0,
+    /// `App.open` failed.
+    open_failed: u64 = 0,
+};
+
+/// What the workers of a group have in common.
+pub const Shared = struct {
+    io: Io,
+    /// Instant 0.
+    origin: Io.Timestamp,
+    close_ns: u64,
+    close_code: u62,
+    close_reason: []const u8,
+    /// When draining ends; `never` while nobody wants to stop.
+    stop_at: std.atomic.Value(u64) = .init(never),
+    /// Workers that run or ran, and those of them that wait for the others to leave.
+    entered: std.atomic.Value(u32) = .init(0),
+    arrived: std.atomic.Value(u32) = .init(0),
+    /// The first error that ended one, as an integer; 0: none.
+    failure: std.atomic.Value(u16) = .init(0),
+
+    pub const never = std.math.maxInt(u64);
+
+    /// 0 is not used: for the endpoint it is "at once".
+    pub fn now(s: *const Shared) Instant {
+        const t = Io.Clock.awake.now(s.io);
+        return @intCast(@max(1, t.nanoseconds - s.origin.nanoseconds));
+    }
+};
+
+pub const Setup = struct {
+    index: u8,
+    address: Address,
+    socket: udpio.Options,
+    /// Octet the group steers by, for the first worker of a group that is steered.
+    steer: ?u8,
+    endpoint: quic.endpoint.Config,
+    receive_slots: u16,
+    /// 0: datagrams are not handed over.
+    handed: u32,
+};
+
+pub fn Worker(comptime App: type) type {
+    return struct {
+        gpa: Allocator,
+        shared: *Shared,
+        peers: []Self,
+        app: *App,
+        index: u8,
+        /// The App's to read in every call: the time of this turn.
+        now: Instant = 1,
+
+        socket: udpio.Socket,
+        /// The socket's address is a wildcard: each send names the address it leaves from.
+        wildcard: bool,
+        /// The kernel takes the filter: asked of the first worker for the group.
+        steered: bool,
+        signal: Signal,
+        marks: Marks,
+        tasks: signal_mod.Tasks(Task) = .{},
+        handover: ?Handover,
+
+        cfg: quic.endpoint.Config,
+        e: quic.Endpoint,
+        entries: []?*Entry,
+        live: u32 = 0,
+
+        slots: []udpio.Datagram,
+        controls: []udpio.Batch.Control,
+        in: []u8,
+        /// Received, and not looked at.
+        got: []udpio.Datagram = &.{},
+        /// The socket may have something.
+        look: bool = true,
+        /// After a failed receive the socket is not listened to before.
+        deaf_until: Instant = 0,
+        strange: u32 = 0,
+
+        out: []u8,
+        /// The one batch the socket did not take, or not all of it.
+        kept: ?struct { t: Transmit, at: usize } = null,
+
+        phase: enum { open, draining, closing, leaving, left } = .open,
+        entered: std.atomic.Value(bool) = .init(false),
+        counts: Stats = .{},
+
+        const Self = @This();
+
+        pub const Task = struct {
+            /// Runs on the worker's thread, between turns. The task is the caller's again from here on.
+            func: *const fn (*Task, *Self) void,
+            next: ?*Task = null,
+        };
+
+        const Entry = struct {
+            h: quic.endpoint.Handle,
+            link: Link,
+            /// `App.gone` was called, or there was never an `open`.
+            done: bool = false,
+            conn: App.Conn,
+        };
+
+        /// Test seam: which step of `init` fails.
+        pub var fail_step: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {};
+
+        fn step() error{SystemResources}!void {
+            if (!builtin.is_test or fail_step == 0) return;
+            fail_step -= 1;
+            if (fail_step == 0) return error.SystemResources;
+        }
+
+        // ── start and end ───────────────────────────────────────────────────
+
+        /// In place: the endpoint and every `Link` point into it.
+        pub fn init(w: *Self, gpa: Allocator, shared: *Shared, peers: []Self, app: *App, s: *const Setup) StartError!void {
+            try step();
+            var socket = try udpio.Socket.bind(shared.io, s.address, s.socket);
+            errdefer socket.close(shared.io);
+            // Refused: the hand-over does it alone.
+            const steered = if (s.steer) |mask| if (socket.attachCidSteering(.{ .xor = mask })) |_| true else |_| false else false;
+            try step();
+            var signal: Signal = try .init();
+            errdefer signal.deinit();
+            const n = s.endpoint.max_connections;
+            var marks: Marks = try .init(gpa, n);
+            errdefer marks.deinit(gpa);
+            const entries = try gpa.alloc(?*Entry, n);
+            errdefer gpa.free(entries);
+            @memset(entries, null);
+            const slots = try gpa.alloc(udpio.Datagram, s.receive_slots);
+            errdefer gpa.free(slots);
+            const controls = try gpa.alloc(udpio.Batch.Control, s.receive_slots);
+            errdefer gpa.free(controls);
+            const in = try gpa.alloc(u8, @as(usize, s.receive_slots) * batch_size);
+            errdefer gpa.free(in);
+            const out = try gpa.alloc(u8, batch_size);
+            errdefer gpa.free(out);
+            // A datagram a peer may send is as large as ours at least.
+            var handover: ?Handover = if (s.handed == 0) null else try .init(gpa, s.handed, @max(2048, s.endpoint.connection.max_datagram));
+            errdefer if (handover) |*h| h.deinit(gpa);
+            w.* = .{
+                .gpa = gpa,
+                .shared = shared,
+                .peers = peers,
+                .app = app,
+                .index = s.index,
+                .socket = socket,
+                .wildcard = isWildcard(&s.address),
+                .steered = steered,
+                .signal = signal,
+                .marks = marks,
+                .handover = handover,
+                .cfg = s.endpoint,
+                .e = undefined,
+                .entries = entries,
+                .slots = slots,
+                .controls = controls,
+                .in = in,
+                .out = out,
+            };
+            var seed: [32]u8 = undefined;
+            defer secureZero(u8, &seed);
+            shared.io.randomSecure(&seed) catch return error.SystemResources;
+            try w.e.init(gpa, &w.cfg, &seed);
+        }
+
+        /// Its thread has ended, or there was none.
+        pub fn deinit(w: *Self) void {
+            // The one that never ran does here what is owed: tasks are run, connections are gone.
+            if (w.phase != .left) w.leave();
+            const gpa = w.gpa;
+            if (w.handover) |*h| h.deinit(gpa);
+            gpa.free(w.out);
+            gpa.free(w.in);
+            gpa.free(w.controls);
+            gpa.free(w.slots);
+            gpa.free(w.entries);
+            w.marks.deinit(gpa);
+            w.signal.deinit();
+            w.socket.close(w.shared.io);
+            w.* = undefined;
+        }
+
+        /// The thread of this worker, until the group stops.
+        pub fn run(w: *Self) RunError!void {
+            _ = w.shared.entered.fetchAdd(1, .acq_rel);
+            defer w.leave();
+            w.loop() catch |err| {
+                _ = w.shared.failure.cmpxchgStrong(0, @intFromError(err), .acq_rel, .monotonic);
+                w.stop(0);
+                w.farewell();
+                w.arrive();
+                return err;
+            };
+        }
+
+        /// For the whole group; any thread.
+        pub fn stop(w: *Self, grace_ns: u64) void {
+            const at = @min(w.shared.now() +| grace_ns, Shared.never - 1);
+            _ = w.shared.stop_at.fetchMin(at, .acq_rel);
+            w.ringAll();
+        }
+
+        fn ringAll(w: *Self) void {
+            for (w.peers) |*p| p.signal.ring();
+        }
+
+        /// What is left goes: tasks, connections, the endpoint, and what users sent.
+        fn leave(w: *Self) void {
+            w.phase = .leaving;
+            w.runTasks(w.tasks.close());
+            for (w.entries) |*slot| if (slot.*) |entry| {
+                if (!entry.done) w.app.gone(&entry.conn);
+                w.gpa.destroy(entry);
+                slot.* = null;
+            };
+            w.e.deinit();
+            secureZero(u8, w.in);
+            w.phase = .left;
+        }
+
+        fn arrive(w: *Self) void {
+            _ = w.shared.arrived.fetchAdd(1, .acq_rel);
+            w.ringAll();
+        }
+
+        /// This worker cannot go on: a CONNECTION_CLOSE to each peer, if the socket still takes it.
+        fn farewell(w: *Self) void {
+            w.kept = null;
+            w.e.writable();
+            w.e.close(w.now, 0, w.shared.close_code, w.shared.close_reason);
+            while (w.e.next(w.now)) |h| {
+                const c = w.e.get(h) orelse continue;
+                const t = c.transmit(w.now, w.out, 1) orelse continue;
+                if (w.send(&t, w.out[0..t.len])) |_| {} else |_| return;
+            }
+        }
+
+        // ── the loop ────────────────────────────────────────────────────────
+
+        fn loop(w: *Self) RunError!void {
+            while (true) {
+                w.signal.take();
+                w.now = w.shared.now();
+                w.count("turns", 1);
+                w.flush();
+                var busy = try w.arrivals();
+                var marked = w.marks.takeAll();
+                while (marked.next()) |slot| if (w.entries[slot]) |entry| w.e.wake(entry.h);
+                w.runTasks(w.tasks.takeAll());
+                if (w.phases()) return;
+                if (w.turns()) busy = true;
+                if (busy) w.look = true else try w.sleep();
+            }
+        }
+
+        /// True: all workers have come this far, and this one leaves.
+        fn phases(w: *Self) bool {
+            const s = w.shared;
+            const stop_at = s.stop_at.load(.acquire);
+            if (stop_at == Shared.never) return false;
+            if (w.phase == .open) {
+                w.phase = .draining;
+                // Each has a turn to see it.
+                for (w.entries) |slot| if (slot) |entry| w.e.wake(entry.h);
+            }
+            if (w.phase == .draining and (w.live == 0 or stop_at <= w.now)) {
+                w.phase = .closing;
+                w.e.close(w.now, s.close_ns, s.close_code, s.close_reason);
+            }
+            if (w.phase == .closing and w.e.closed(w.now)) {
+                w.phase = .leaving;
+                w.arrive();
+            }
+            // Until then what arrives here for the others goes on to them.
+            return w.phase == .leaving and s.arrived.load(.acquire) >= s.entered.load(.acquire);
+        }
+
+        fn sleep(w: *Self) RunError!void {
+            var until = w.e.nextTimeout();
+            if (w.phase == .draining) until = @min(until orelse Shared.never, w.shared.stop_at.load(.acquire));
+            const now = w.shared.now();
+            // The last connection went in this turn: nobody will wake it for the next phase.
+            switch (w.phase) {
+                .draining => if (w.live == 0) return,
+                .closing => if (w.e.closed(now)) return,
+                .open, .leaving, .left => {},
+            }
+            const deaf = now < w.deaf_until;
+            if (deaf) until = @min(until orelse Shared.never, w.deaf_until);
+            const left: ?u64 = if (until) |t| t -| now else null;
+            w.look = true;
+            if (left == 0 or !w.signal.fallAsleep()) return;
+            w.count("sleeps", 1);
+            const in: i16 = if (deaf) 0 else linux.POLL.IN;
+            const room: i16 = if (w.e.blocked) linux.POLL.OUT else 0;
+            var fds = [2]linux.pollfd{
+                .{ .fd = w.socket.net.handle, .events = in | room, .revents = 0 },
+                .{ .fd = w.signal.fd, .events = linux.POLL.IN, .revents = 0 },
+            };
+            var ts: linux.timespec = undefined;
+            if (left) |ns| ts = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+            switch (linux.errno(linux.ppoll(&fds, fds.len, if (left != null) &ts else null, null))) {
+                .SUCCESS => {},
+                .INTR => return,
+                // Not for want of anything the caller gives; the next turn tries again.
+                .NOMEM => return w.shared.io.sleep(.fromMilliseconds(1), .awake) catch {},
+                else => return error.WaitRefused,
+            }
+            if (fds[0].revents & linux.POLL.NVAL != 0) return error.SocketFailed;
+            if (fds[1].revents != 0) w.signal.drain();
+            w.look = deaf or fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0;
+        }
+
+        fn runTasks(w: *Self, first: ?*Task) void {
+            var next = first;
+            while (next) |t| {
+                next = t.next;
+                t.next = null;
+                t.func(t, w);
+            }
+        }
+
+        // ── what arrives ────────────────────────────────────────────────────
+
+        /// True: there is more.
+        fn arrivals(w: *Self) RunError!bool {
+            var n: usize = 0;
+            if (w.handover) |*h| while (h.front()) |x| {
+                if (n >= share) break;
+                var batch = x;
+                w.count("handed_in", 1);
+                w.take(&batch);
+                h.done();
+                n += 1;
+            };
+            const more_handed = n >= share;
+            n = 0;
+            while (true) {
+                if (w.got.len == 0) {
+                    if (!w.look or w.now < w.deaf_until) return more_handed;
+                    w.got = w.socket.tryReceive(.init(w.slots, w.controls, w.in)) catch |err| {
+                        try w.receiveFailed(err);
+                        return more_handed;
+                    };
+                    w.strange = 0;
+                    // The rest of the slots is empty: for more there is `sleep`.
+                    w.look = w.got.len == w.slots.len;
+                    if (w.got.len == 0) return more_handed;
+                    w.count("receives", 1);
+                    w.count("messages", w.got.len);
+                }
+                const d = &w.got[0];
+                w.got = w.got[1..];
+                n += if (d.meta.segment_size == 0) 1 else std.math.divCeil(usize, @max(1, d.data.len), d.meta.segment_size) catch 1;
+                w.message(d);
+                if (n >= share or w.shared.now() -| w.now >= share_ns) return more_handed or w.got.len != 0 or w.look;
+            }
+        }
+
+        fn receiveFailed(w: *Self, err: udpio.TryReceiveError) RunError!void {
+            w.count("receive_errors", 1);
+            w.look = false;
+            switch (err) {
+                // An ICMP message about something sent; the socket is well.
+                error.ConnectionRefused => return,
+                error.OptionUnsupported => return error.SocketFailed,
+                error.SystemResources, error.NetworkDown => w.strange = 0,
+                error.Unexpected => {
+                    w.strange += 1;
+                    if (w.strange >= max_strange) return error.SocketFailed;
+                },
+            }
+            w.deaf_until = w.now + 10 * std.time.ns_per_ms;
+        }
+
+        fn message(w: *Self, d: *const udpio.Datagram) void {
+            if (d.meta.drops) |x| store(&w.counts.kernel_drops, x);
+            if (d.truncated) return w.count("truncated", 1);
+            var local = d.meta.local orelse w.socket.address();
+            local.setPort(w.socket.address().getPort());
+            var batch: Batch = .{
+                .local = local,
+                .remote = d.from,
+                .ecn = @fromBackingInt(@backingInt(d.meta.ecn orelse .not_ect)),
+                .bytes = d.data,
+                .segment_size = d.meta.segment_size,
+            };
+            w.take(&batch);
+        }
+
+        fn take(w: *Self, batch: *Batch) void {
+            var reply: [quic.endpoint.max_reply]u8 = undefined;
+            while (w.e.receive(w.now, batch, &reply)) |outcome| switch (outcome) {
+                .reply => |t| w.answer(&t, &reply),
+                .incoming => |id| w.decide(id, &reply),
+                .other_worker => |x| w.handTo(x.worker, &x.batch),
+            };
+        }
+
+        fn handTo(w: *Self, worker: u8, batch: *const Batch) void {
+            w.count("handed_out", 1);
+            const p = &w.peers[worker];
+            if (p.handover) |*h| if (h.push(batch)) return p.signal.ring();
+            w.count("handed_lost", 1);
+        }
+
+        fn decide(w: *Self, id: quic.endpoint.WaitingId, reply: *[quic.endpoint.max_reply]u8) void {
+            const in = w.e.incoming(id) orelse return;
+            const decision: Decision = if (w.phase == .open) w.app.incoming(in) else .refuse;
+            switch (decision) {
+                .accept => |how| return w.accept(id, how),
+                .refuse => if (w.e.refuse(w.now, id, reply)) |t| w.answer(&t, reply),
+                .retry => if (w.e.retry(w.now, id, reply)) |t| w.answer(&t, reply),
+                .ignore => {},
+            }
+            // If it is still there.
+            w.e.ignore(id);
+        }
+
+        fn accept(w: *Self, id: quic.endpoint.WaitingId, how: quic.endpoint.Accept) void {
+            defer w.e.ignore(id);
+            // First: once the client has a connection, there must be a place for it here.
+            const entry = w.gpa.create(Entry) catch return w.count("no_memory", 1);
+            const h = w.e.accept(w.now, id, how) catch |err| {
+                w.gpa.destroy(entry);
+                return switch (err) {
+                    error.OutOfMemory => w.count("no_memory", 1),
+                    error.TooMany => w.count("too_many", 1),
+                    error.InvalidConfig => w.count("invalid_config", 1),
+                    error.Junk, error.Gone => w.count("junk", 1),
+                };
+            };
+            w.admit(entry, h, null);
+        }
+
+        // ── connections ─────────────────────────────────────────────────────
+
+        pub const Connect = struct {
+            remote: Address,
+            /// `entropy` and `realtime_now` are filled in here, afresh for each connection.
+            tls: *const tlsclient.quic.Options,
+            config: ?*const quic.connection.Config = null,
+            version: quic.Version = .v1,
+            given_up: ?quic.Version = null,
+            token: []const u8 = "",
+        };
+
+        /// On this worker's thread: from a `Task` or a call of the App. `App.open` gets `arg`, inside
+        /// this call.
+        pub fn connect(w: *Self, o: Connect, arg: ?*anyopaque) (quic.endpoint.ConnectError || error{EntropyUnavailable})!void {
+            if (w.phase != .open or w.shared.stop_at.load(.acquire) != Shared.never) return error.Closing;
+            const entry = try w.gpa.create(Entry);
+            errdefer w.gpa.destroy(entry);
+            var tls = o.tls.*;
+            var entropy: [tlsclient.Client.Options.entropy_len]u8 = undefined;
+            defer secureZero(u8, &entropy);
+            w.shared.io.randomSecure(&entropy) catch return error.EntropyUnavailable;
+            tls.entropy = &entropy;
+            tls.realtime_now = Io.Clock.real.now(w.shared.io);
+            const h = try w.e.connect(w.now, .{
+                .local = w.socket.address(),
+                .remote = o.remote,
+                .tls = &tls,
+                .config = o.config,
+                .version = o.version,
+                .given_up = o.given_up,
+                .token = o.token,
+            });
+            w.admit(entry, h, arg);
+        }
+
+        fn admit(w: *Self, entry: *Entry, h: quic.endpoint.Handle, arg: ?*anyopaque) void {
+            entry.* = .{ .h = h, .link = .{ .signal = &w.signal, .marks = &w.marks, .slot = h.index }, .conn = undefined };
+            std.debug.assert(w.entries[h.index] == null);
+            w.entries[h.index] = entry;
+            w.live += 1;
+            const c = w.e.get(h).?;
+            const opened = w.app.open(&entry.conn, c, &entry.link, arg);
+            if (@typeInfo(@TypeOf(opened)) == .error_union) opened catch {
+                w.count("open_failed", 1);
+                entry.done = true;
+                c.fail(.internal_error, null);
+            };
+        }
+
+        /// Those whose turn it is, a share of them. True: others wait.
+        fn turns(w: *Self) bool {
+            var n: usize = 0;
+            while (n < share) : (n += 1) {
+                w.turn(w.e.next(w.now) orelse return false);
+                if (w.shared.now() -| w.now >= share_ns) break;
+            }
+            return true;
+        }
+
+        fn turn(w: *Self, h: quic.endpoint.Handle) void {
+            const c = w.e.get(h) orelse return;
+            const entry = w.entries[h.index].?;
+            var again = false;
+            if (!entry.done) {
+                while (c.notice()) |x| if (@hasDecl(App, "notice")) w.app.notice(&entry.conn, c, x);
+                switch (@as(Turn, w.app.drive(&entry.conn, c, w.now))) {
+                    .again => again = true,
+                    .wait => {},
+                    .done => {
+                        entry.done = true;
+                        w.app.gone(&entry.conn);
+                    },
+                }
+            }
+            if (entry.done) {
+                if (!c.isOver()) c.close(0, "");
+                while (c.event()) |_| {}
+                if (c.finished()) return w.release(entry);
+            }
+            if (w.e.blocked) {
+                w.e.hold(h);
+            } else if (c.transmit(w.now, w.out, udpio.segments_max)) |t| {
+                if (w.sendBatch(&t)) w.e.wake(h) else w.e.hold(h);
+            } else if (again) w.e.wake(h);
+            w.e.rearm(h);
+        }
+
+        fn release(w: *Self, entry: *Entry) void {
+            w.entries[entry.h.index] = null;
+            w.live -= 1;
+            w.e.release(entry.h);
+            w.gpa.destroy(entry);
+        }
+
+        // ── what leaves ─────────────────────────────────────────────────────
+
+        /// False: the socket is full, and the rest is kept.
+        fn sendBatch(w: *Self, t: *const Transmit) bool {
+            const n = w.send(t, w.out[0..t.len]) catch |err| switch (err) {
+                error.WouldBlock => 0,
+                else => {
+                    w.lost(err);
+                    return true;
+                },
+            };
+            if (n == t.len) {
+                w.count("sends", 1);
+                return true;
+            }
+            w.count("full", 1);
+            w.kept = .{ .t = t.*, .at = n };
+            return false;
+        }
+
+        /// The rest of the batch the socket did not take, before anything else of a connection.
+        fn flush(w: *Self) void {
+            const k = if (w.kept) |*x| x else return;
+            k.at += w.send(&k.t, w.out[k.at..k.t.len]) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => blk: {
+                    w.lost(err);
+                    break :blk k.t.len - k.at;
+                },
+            };
+            if (k.at < k.t.len) return;
+            w.count("sends", 1);
+            w.kept = null;
+            w.e.writable();
+        }
+
+        /// As on a network that loses datagrams: recovery finds out.
+        fn lost(w: *Self, err: udpio.TrySendError) void {
+            w.count("lost", 1);
+            if (err == error.MessageOversize) w.count("oversize", 1);
+        }
+
+        fn answer(w: *Self, t: *const Transmit, reply: *const [quic.endpoint.max_reply]u8) void {
+            _ = w.send(t, reply[0..t.len]) catch w.count("replies_lost", 1);
+        }
+
+        fn send(w: *Self, t: *const Transmit, bytes: []const u8) udpio.TrySendError!usize {
+            return w.socket.trySend(.{
+                .to = &t.remote,
+                .data = bytes,
+                .segment_size = t.segment_size,
+                .source = if (w.wildcard and !isWildcard(&t.local)) t.local else null,
+                .ecn = @fromBackingInt(@backingInt(t.ecn)),
+            });
+        }
+
+        // ── counts ──────────────────────────────────────────────────────────
+
+        fn count(w: *Self, comptime name: []const u8, n: u64) void {
+            const p = &@field(w.counts, name);
+            // Only this thread writes.
+            store(p, p.* + n);
+        }
+
+        fn store(p: *u64, x: u64) void {
+            @atomicStore(u64, p, x, .monotonic);
+        }
+
+        /// Any thread, until `Group.deinit`.
+        pub fn stats(w: *const Self) Stats {
+            var s: Stats = undefined;
+            inline for (@typeInfo(Stats).@"struct".field_names) |name| @field(s, name) = @atomicLoad(u64, &@field(w.counts, name), .monotonic);
+            return s;
+        }
+
+        /// The endpoint's counts; on this worker's thread only.
+        pub fn endpointStats(w: *Self) quic.endpoint.Stats {
+            return w.e.stats();
+        }
+
+        /// What this worker is bound to; its own port only without `Options.shared_port`.
+        pub fn address(w: *const Self) Address {
+            return w.socket.address();
+        }
+    };
+}
+
+fn isWildcard(a: *const Address) bool {
+    return switch (a.*) {
+        inline else => |x| std.mem.allEqual(u8, &x.bytes, 0),
+    };
+}

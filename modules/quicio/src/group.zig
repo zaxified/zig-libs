@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT
+
+//! Workers that share a port: their start, their stop, and what they have in common.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const quic = @import("quic");
+const udpio = @import("udpio");
+const worker_mod = @import("worker.zig");
+const Shared = worker_mod.Shared;
+const Address = quic.Address;
+
+pub const Options = struct {
+    /// Port 0: the kernel chooses, and `Group.address` tells.
+    address: Address,
+    /// What each worker's endpoint gets; `max_connections` and the loads are for each of them. `worker`,
+    /// `workers`, `cid_mask` and `unix_at_zero` are filled in here, and `keys` that are missing drawn.
+    /// Borrowed is what it points to, until `Group.deinit`.
+    endpoint: quic.endpoint.Config,
+    /// False: each worker has a port of its own, which the kernel chooses, so `address` has to name
+    /// port 0. For groups that only connect: nothing arrives at the wrong worker.
+    shared_port: bool = true,
+    /// `.off`: the kernel spreads datagrams by addresses, and the workers hand over what is not theirs.
+    /// So it is also where the kernel refuses the filter.
+    steering: enum { auto, off } = .auto,
+    /// `SO_RCVBUF` and `SO_SNDBUF` of each socket. The kernel limits what it gives.
+    recv_buffer: ?u31 = null,
+    send_buffer: ?u31 = null,
+    /// `IPV6_V6ONLY`; null keeps the system's default.
+    ip6_only: ?bool = null,
+    /// Batches of datagrams for one system call.
+    gro: bool = true,
+    gso: bool = true,
+    /// 64 KiB each, for each worker; 1 to 64.
+    receive_slots: u16 = 8,
+    /// Datagrams from other workers that wait for one; the next ones are dropped.
+    handed: u16 = 256,
+    /// How long peers have after `stop` and its grace to hear that it is over.
+    close_ns: u64 = std.time.ns_per_s,
+    /// What they hear.
+    close_code: u62 = 0,
+    close_reason: []const u8 = "",
+};
+
+pub const InitError = worker_mod.StartError || error{EntropyUnavailable};
+
+pub const StopOptions = struct {
+    /// Connections may go on for so long, to end what they have begun.
+    grace_ns: u64 = 0,
+};
+
+/// Up to 256 workers for one UDP port, each with a thread, a socket, a `quic.Endpoint` and an `App`.
+///
+/// What an App declares, all of it called on its worker's thread only, and never blocking:
+///
+/// - `Conn`: what it keeps for each connection. It is made before `open` and stays where it is.
+/// - `fn incoming(*App, *const quic.endpoint.Incoming) Decision`: a new client.
+/// - `fn open(*App, *Conn, *quic.Connection, *Link, arg: ?*anyopaque) void` or an error: fill in `Conn`,
+///   which is undefined. `arg` is that of `connect`, null for a client that came. After an error the
+///   connection is closed, and nothing else of the App is called for it.
+/// - `fn drive(*App, *Conn, *quic.Connection, now: Instant) Turn`: something has happened. Take the
+///   events until null. Do not `transmit`.
+/// - `fn gone(*App, *Conn) void`: the last call. When it has returned nobody calls through the `Link` it
+///   was given.
+/// - `fn notice(*App, *Conn, *quic.Connection, quic.connection.Notice) void`, if there is one: before
+///   `drive`.
+pub fn Group(comptime App: type) type {
+    return struct {
+        gpa: Allocator,
+        shared: Shared,
+        workers: []Worker,
+        threads: []?std.Thread,
+        started: bool = false,
+        keys: Keys,
+
+        const Self = @This();
+        pub const Worker = worker_mod.Worker(App);
+        pub const Task = Worker.Task;
+
+        const Key = @typeInfo(@typeInfo(@FieldType(quic.endpoint.Config.Keys, "token")).optional.child).pointer.child;
+        const Keys = struct { token: Key, reset: Key };
+
+        /// In place, and never moved. Binds the sockets, so that clients which come before `start` wait
+        /// in the kernel. `apps`: one for each worker. After an error nothing is left.
+        pub fn init(g: *Self, gpa: Allocator, io: Io, apps: []App, o: Options) InitError!void {
+            const n = apps.len;
+            if (n == 0 or n > 256 or o.receive_slots == 0 or o.receive_slots > udpio.batch_max or
+                (n > 1 and !o.shared_port and o.address.getPort() != 0) or
+                (n > 1 and o.shared_port and o.handed == 0)) return error.InvalidConfig;
+            g.* = .{
+                .gpa = gpa,
+                .shared = .{
+                    .io = io,
+                    .origin = Io.Clock.awake.now(io),
+                    .close_ns = o.close_ns,
+                    .close_code = o.close_code,
+                    .close_reason = o.close_reason,
+                },
+                .workers = &.{},
+                .threads = &.{},
+                .keys = undefined,
+            };
+            errdefer std.crypto.secureZero(u8, std.mem.asBytes(&g.keys));
+            io.randomSecure(std.mem.asBytes(&g.keys)) catch return error.EntropyUnavailable;
+            var mask: [1]u8 = undefined;
+            io.randomSecure(&mask) catch return error.EntropyUnavailable;
+            g.threads = try gpa.alloc(?std.Thread, n);
+            errdefer gpa.free(g.threads);
+            @memset(g.threads, null);
+            g.workers = try gpa.alloc(Worker, n);
+            errdefer gpa.free(g.workers);
+
+            const together = n > 1 and o.shared_port;
+            var setup: worker_mod.Setup = .{
+                .index = 0,
+                .address = o.address,
+                .socket = .{
+                    .reuse_port = together,
+                    .ip6_only = o.ip6_only,
+                    .gro = o.gro,
+                    .gso = o.gso,
+                    // Not a choice: the search for the path's MTU would find nothing else out.
+                    .dont_fragment = .probe,
+                    .recv_buffer = o.recv_buffer,
+                    .send_buffer = o.send_buffer,
+                },
+                .steer = if (together and o.steering == .auto) mask[0] else null,
+                .endpoint = o.endpoint,
+                .receive_slots = o.receive_slots,
+                .handed = if (together) o.handed else 0,
+            };
+            const e = &setup.endpoint;
+            e.unix_at_zero = Io.Clock.real.now(io).toSeconds();
+            if (e.keys.token == null) e.keys.token = &g.keys.token;
+            if (e.keys.reset == null) e.keys.reset = &g.keys.reset;
+            e.worker = 0;
+            e.workers = if (together) @intCast(n) else 1;
+            e.cid_mask = mask[0];
+
+            var made: usize = 0;
+            errdefer for (g.workers[0..made]) |*w| w.deinit();
+            for (g.workers, apps, 0..) |*w, *app, i| {
+                setup.index = @intCast(i);
+                if (together) e.worker = @intCast(i);
+                try w.init(gpa, &g.shared, g.workers, app, &setup);
+                made += 1;
+                if (!together) continue;
+                // The others take the port the first one got; the filter is there once for all.
+                setup.address = w.socket.address();
+                setup.steer = null;
+            }
+        }
+
+        /// Stops at once what still runs, and closes the sockets. Connections that are open hear of it, as
+        /// after `stop(.{})`. Those who called `run` themselves call this when each `run` has returned.
+        pub fn deinit(g: *Self) void {
+            g.stop(.{});
+            g.join();
+            for (g.workers) |*w| w.deinit();
+            g.gpa.free(g.workers);
+            g.gpa.free(g.threads);
+            std.crypto.secureZero(u8, std.mem.asBytes(&g.keys));
+            g.* = undefined;
+        }
+
+        pub const StartError = std.Thread.SpawnError || error{AlreadyStarted};
+
+        /// A thread for each worker. Once. After an error all is stopped, and `deinit` is next.
+        pub fn start(g: *Self) StartError!void {
+            if (g.started) return error.AlreadyStarted;
+            g.started = true;
+            for (g.threads, g.workers) |*t, *w| t.* = std.Thread.spawn(.{}, thread, .{w}) catch |err| {
+                g.stop(.{});
+                g.join();
+                return err;
+            };
+        }
+
+        fn thread(w: *Worker) void {
+            // `wait` reports it.
+            w.run() catch {};
+        }
+
+        /// In place of `start`, for each worker once and all at the same time, on threads of the caller:
+        /// returns when the group has stopped.
+        pub fn run(g: *Self, worker: usize) worker_mod.RunError!void {
+            return g.workers[worker].run();
+        }
+
+        /// Any thread, also a signal handler, and as often as you like: the earliest end holds. Before
+        /// `start`: then the workers end as soon as they begin. Returns at once; `wait` waits.
+        pub fn stop(g: *Self, o: StopOptions) void {
+            if (g.workers.len != 0) g.workers[0].stop(o.grace_ns);
+        }
+
+        /// Until every thread of `start` has ended, because of `stop` or of the error returned. It
+        /// does not stop anything itself. One thread; again is allowed.
+        pub fn wait(g: *Self) worker_mod.RunError!void {
+            g.join();
+            const code = g.shared.failure.load(.acquire);
+            if (code != 0) return @errorCast(@errorFromInt(code));
+        }
+
+        fn join(g: *Self) void {
+            for (g.threads) |*t| if (t.*) |x| {
+                x.join();
+                t.* = null;
+            };
+        }
+
+        /// Any thread: `task.func` runs on that worker's thread, in the order of the calls of one thread.
+        /// False: the worker has left, and `task` was not taken. One that was taken is run, whatever
+        /// happens; when its worker never ran, by `deinit`.
+        pub fn post(g: *Self, worker: usize, task: *Task) bool {
+            const w = &g.workers[worker];
+            if (!w.tasks.push(task)) return false;
+            w.signal.ring();
+            return true;
+        }
+
+        /// Any thread: the group stops, and connections do well to begin nothing new.
+        pub fn draining(g: *const Self) bool {
+            return g.shared.stop_at.load(.acquire) != Shared.never;
+        }
+
+        /// What the first worker is bound to; with `shared_port` all of them.
+        pub fn address(g: *const Self) Address {
+            return g.workers[0].address();
+        }
+
+        /// Any thread: the clock `App.drive` is given.
+        pub fn now(g: *const Self) quic.Instant {
+            return g.shared.now();
+        }
+
+        /// Any thread: whether the kernel spreads datagrams by connection.
+        pub fn steered(g: *const Self) bool {
+            return g.workers[0].steered;
+        }
+
+        /// Any thread.
+        pub fn stats(g: *const Self, worker: usize) worker_mod.Stats {
+            return g.workers[worker].stats();
+        }
+    };
+}
