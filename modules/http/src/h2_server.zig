@@ -375,35 +375,39 @@ pub const IdleVerdict = enum { proceed, close };
 /// arrives as WINDOW_UPDATE frames — which is bytes on the socket, which is
 /// exactly the "return `.proceed` and let the loop read" case.
 pub const Detached = struct {
-    s: *Session,
+    /// The connection, which outlives every call of the hook. A stream is
+    /// named by its id alone, so one that ended is an id nobody knows.
+    ptr: *anyopaque,
+    vtable: *const VTable,
 
     pub const PushError = error{ WouldBlock, StreamGone, Overloaded };
 
+    /// What the methods below do for one protocol; for protocol modules.
+    pub const VTable = struct {
+        count: *const fn (*anyopaque) usize,
+        takeClosed: *const fn (*anyopaque) ?u62,
+        writable: *const fn (*anyopaque, u62) usize,
+        push: *const fn (*anyopaque, u62, []const u8) PushError!void,
+        close: *const fn (*anyopaque, u62) void,
+        flush: *const fn (*anyopaque) error{Closed}!void,
+    };
+
     /// Live detached stream count.
     pub fn count(d: Detached) usize {
-        return d.s.detached.items.len;
+        return d.vtable.count(d.ptr);
     }
 
     /// One stream the peer reset since the last call, or null. Drain this
     /// each hook invocation: a reset detached stream is already gone from
     /// `count` and can take no more pushes.
     pub fn takeClosed(d: Detached) ?u62 {
-        return d.s.detached_closed.pop() orelse return null;
+        return d.vtable.takeClosed(d.ptr);
     }
 
-    /// How many DATA octets `push` could send on `id` right now: the
-    /// smaller of the connection and stream send windows, zero when the
-    /// stream is gone.
+    /// How many body octets `push` could send on `id` right now, zero when
+    /// the stream is gone.
     pub fn writable(d: Detached, id: u62) usize {
-        // HTTP/2 stream ids have 31 bits: a wider one names no stream here.
-        const sid = std.math.cast(u31, id) orelse return 0;
-        const st = d.s.conn.stream(sid) orelse return 0;
-        switch (st.state) {
-            .open, .half_closed_remote => {},
-            else => return 0,
-        }
-        const win = @min(d.s.conn.conn_send_window, st.send_window);
-        return if (win > 0) @intCast(win) else 0;
+        return d.vtable.writable(d.ptr, id);
     }
 
     /// Stage `bytes` as DATA on detached stream `id` — all of it or none of
@@ -411,55 +415,21 @@ pub const Detached = struct {
     /// round of pushes is done. `error.StreamGone` means the stream is dead;
     /// call `close(id)` to retire it.
     pub fn push(d: Detached, id: u62, bytes: []const u8) PushError!void {
-        const s = d.s;
-        const sid = std.math.cast(u31, id) orelse return error.StreamGone;
-        if (d.writable(sid) < bytes.len) {
-            // A retired id (closed by `close(id)` or reset by the peer) comes
-            // back from `stream` as a synthetic `.closed` entry, not null: it
-            // can never take another octet, so waiting for credit is wrong.
-            const st = s.conn.stream(sid) orelse return error.StreamGone;
-            return switch (st.state) {
-                .open, .half_closed_remote => error.WouldBlock,
-                else => error.StreamGone,
-            };
-        }
-        s.sendDataFrames(sid, bytes, false) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.Overloaded,
-            error.WindowExhausted => return error.WouldBlock,
-            else => return error.StreamGone,
-        };
-        s.stageWire() catch return error.Overloaded;
+        return d.vtable.push(d.ptr, id, bytes);
     }
 
-    /// End detached stream `id` gracefully (an empty DATA frame carrying
-    /// END_STREAM) and forget it. Safe on a stream that is already dead —
-    /// the frame is simply not sent — so this is also the cleanup call
-    /// after `error.StreamGone`.
+    /// End detached stream `id` gracefully and forget it. Safe on a stream
+    /// that is already dead, so this is also the cleanup call after
+    /// `error.StreamGone`.
     pub fn close(d: Detached, id: u62) void {
-        const s = d.s;
-        const sid = std.math.cast(u31, id) orelse return;
-        blk: {
-            const st = s.conn.stream(sid) orelse break :blk;
-            switch (st.state) {
-                .open, .half_closed_remote => {},
-                else => break :blk,
-            }
-            s.conn.sendData(&s.wire, sid, "", true) catch break :blk;
-            s.stageWire() catch {};
-        }
-        for (s.detached.items, 0..) |open_id, i| {
-            if (open_id == sid) {
-                _ = s.detached.swapRemove(i);
-                break;
-            }
-        }
+        d.vtable.close(d.ptr, id);
     }
 
     /// Put everything staged on the wire. Call before parking on the
     /// socket: the peer never learns of bytes sitting in the staging
     /// buffer.
     pub fn flush(d: Detached) error{Closed}!void {
-        d.s.flushWire() catch return error.Closed;
+        return d.vtable.flush(d.ptr);
     }
 };
 
@@ -756,6 +726,106 @@ pub fn serveStream(
     opts.peer = peer;
     serve(gpa, opts, in, out);
 }
+
+/// `Detached` over HTTP/2.
+const h2_detached = struct {
+    const vtable: Detached.VTable = .{
+        .count = count,
+        .takeClosed = takeClosed,
+        .writable = writable,
+        .push = push,
+        .close = close,
+        .flush = flush,
+    };
+
+    fn of(ptr: *anyopaque) *Session {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    /// Live detached stream count.
+    fn count(ptr: *anyopaque) usize {
+        return of(ptr).detached.items.len;
+    }
+
+    /// One stream the peer reset since the last call, or null. Drain this
+    /// each hook invocation: a reset detached stream is already gone from
+    /// `count` and can take no more pushes.
+    fn takeClosed(ptr: *anyopaque) ?u62 {
+        return of(ptr).detached_closed.pop() orelse return null;
+    }
+
+    /// How many DATA octets `push` could send on `id` right now: the
+    /// smaller of the connection and stream send windows, zero when the
+    /// stream is gone.
+    fn writable(ptr: *anyopaque, id: u62) usize {
+        // HTTP/2 stream ids have 31 bits: a wider one names no stream here.
+        const sid = std.math.cast(u31, id) orelse return 0;
+        const s = of(ptr);
+        const st = s.conn.stream(sid) orelse return 0;
+        switch (st.state) {
+            .open, .half_closed_remote => {},
+            else => return 0,
+        }
+        const win = @min(s.conn.conn_send_window, st.send_window);
+        return if (win > 0) @intCast(win) else 0;
+    }
+
+    /// Stage `bytes` as DATA on detached stream `id` — all of it or none of
+    /// it (`error.WouldBlock`). Staged, not flushed: call `flush` once the
+    /// round of pushes is done. `error.StreamGone` means the stream is dead;
+    /// call `close(id)` to retire it.
+    fn push(ptr: *anyopaque, id: u62, bytes: []const u8) Detached.PushError!void {
+        const s = of(ptr);
+        const sid = std.math.cast(u31, id) orelse return error.StreamGone;
+        if (writable(ptr, sid) < bytes.len) {
+            // A retired id (closed by `close(id)` or reset by the peer) comes
+            // back from `stream` as a synthetic `.closed` entry, not null: it
+            // can never take another octet, so waiting for credit is wrong.
+            const st = s.conn.stream(sid) orelse return error.StreamGone;
+            return switch (st.state) {
+                .open, .half_closed_remote => error.WouldBlock,
+                else => error.StreamGone,
+            };
+        }
+        s.sendDataFrames(sid, bytes, false) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.Overloaded,
+            error.WindowExhausted => return error.WouldBlock,
+            else => return error.StreamGone,
+        };
+        s.stageWire() catch return error.Overloaded;
+    }
+
+    /// End detached stream `id` gracefully (an empty DATA frame carrying
+    /// END_STREAM) and forget it. Safe on a stream that is already dead —
+    /// the frame is simply not sent — so this is also the cleanup call
+    /// after `error.StreamGone`.
+    fn close(ptr: *anyopaque, id: u62) void {
+        const s = of(ptr);
+        const sid = std.math.cast(u31, id) orelse return;
+        blk: {
+            const st = s.conn.stream(sid) orelse break :blk;
+            switch (st.state) {
+                .open, .half_closed_remote => {},
+                else => break :blk,
+            }
+            s.conn.sendData(&s.wire, sid, "", true) catch break :blk;
+            s.stageWire() catch {};
+        }
+        for (s.detached.items, 0..) |open_id, i| {
+            if (open_id == sid) {
+                _ = s.detached.swapRemove(i);
+                break;
+            }
+        }
+    }
+
+    /// Put everything staged on the wire. Call before parking on the
+    /// socket: the peer never learns of bytes sitting in the staging
+    /// buffer.
+    fn flush(ptr: *anyopaque) error{Closed}!void {
+        of(ptr).flushWire() catch return error.Closed;
+    }
+};
 
 /// One request stream being assembled: HEADERS (+ CONTINUATION) decoded,
 /// DATA possibly still streaming in. Owns its header list and body copy.
@@ -1258,7 +1328,7 @@ const Session = struct {
                 s.detached.items.len + s.detached_closed.items.len != 0)
             {
                 if (s.opts.on_detached_idle) |hook| {
-                    switch (hook(s.opts.on_detached_idle_ctx, .{ .s = s })) {
+                    switch (hook(s.opts.on_detached_idle_ctx, .{ .ptr = s, .vtable = &h2_detached.vtable })) {
                         .proceed => {},
                         .close => {
                             s.conn.sendGoaway(&s.wire, .no_error, "") catch {};

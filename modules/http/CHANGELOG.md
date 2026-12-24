@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `h2_server.Detached` reaches the connection through a function table (its fields were and are not for callers). Its methods, their errors and the octets they send did not change.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, the rules a decoded request head is held to are one function (`checkHead`), apart from serving the request. The same heads are refused, in the same way.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, the lock of a connection, the wait of a handler for its peer and the count of running handlers are one type (`Gate`). When they lock, wait and wake did not change.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, serving a request asks the framing for what it needs through a small set of functions (`Session.sendFields`, `sendData`, `abort`, …) instead of writing frames itself. The octets on the wire did not change (`src/h2_corpus_test.zig`).
