@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `quic.Connection`: one QUIC connection, client or server, without I/O.
+  `receive`, `transmit`, `handleTimeout`, `nextTimeout`; `notice` and `event`; streams that can be read,
+  written, lent, reset, stopped and given a priority. TLS 1.3 through `tlsserver` and `tlsclient`
+  (`quic.handshake`, usable on its own), packet protection keys with key update (`quic.keys`), 0-RTT,
+  session tickets, client certificates, versions 1 and 2, Retry and Version Negotiation at a client.
+  The module depends on `tlsserver` and `tlsclient` now.
 - **2026-12-23** — **ADDITIVE:** `quic.recovery.Recovery.wouldReceive` says what `packetReceived` would
   say without changing anything, and `largestReceived` gives the number to decode the next one against:
   a connection can process the frames of a packet before it records the packet.

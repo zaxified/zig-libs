@@ -1,0 +1,1028 @@
+// SPDX-License-Identifier: MIT
+
+//! One QUIC connection (RFC 9000, 9001, 9002), either side, without any I/O: datagrams, time and
+//! calls go in; datagrams, one deadline and events come out. It reads no clock, draws no random
+//! number and owns no socket.
+//!
+//! After any call: `transmit` until null, then `nextTimeout`, then `notice` until null, then `event`
+//! until null. One owner; no call may come from inside a `Release`.
+//!
+//! A violation by the peer, or a lack of memory in `receive`, `transmit` or `handleTimeout`, is no
+//! error of the call: it closes the connection, `transmit` gives the CONNECTION_CLOSE and `event`
+//! reports it.
+//!
+//! What it does not do, because it needs more than one connection or more than one path: routing by
+//! connection ID, Retry and tokens at a server, sending stateless resets and Version Negotiation
+//! (an endpoint does that), path validation, migration and path MTU search.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const quic_crypto = @import("quic-crypto");
+const tlsserver = @import("tlsserver");
+const types = @import("types.zig");
+const packet = @import("packet.zig");
+const congestion = @import("congestion.zig");
+const transport_params = @import("transport_params.zig");
+const recovery_mod = @import("recovery.zig");
+const streams_mod = @import("streams.zig");
+const keys_mod = @import("keys.zig");
+const handshake = @import("handshake.zig");
+const ids = @import("connection_ids.zig");
+const inbound = @import("connection_receive.zig");
+const outbound = @import("connection_send.zig");
+const Pool = @import("pool.zig").Pool;
+const SendBuffer = @import("send_buffer.zig").SendBuffer;
+const RecvBuffer = @import("recv_buffer.zig").RecvBuffer;
+const TransportError = @import("error_code.zig").TransportError;
+
+pub const Instant = types.Instant;
+pub const Address = types.Address;
+pub const Side = types.Side;
+pub const Dir = types.Dir;
+pub const Ecn = types.Ecn;
+pub const Cid = types.Cid;
+pub const StreamId = types.StreamId;
+pub const Version = quic_crypto.Version;
+pub const Tls = handshake.Tls;
+pub const Streams = streams_mod.Streams;
+pub const Readable = streams_mod.Readable;
+pub const Release = streams_mod.Release;
+pub const Priority = streams_mod.Priority;
+pub const Level = keys_mod.Level;
+pub const Recovery = recovery_mod.Recovery(streams_mod.Record);
+
+const ms = std.time.ns_per_ms;
+
+/// The longest reason phrase kept of a close, ours or the peer's.
+pub const max_reason = 128;
+/// The longest token of a NEW_TOKEN or Retry packet that is kept; a longer one is ignored.
+pub const max_token = 512;
+/// Packets kept because their keys are not there yet (during the handshake only).
+pub const max_kept = 4;
+/// CRYPTO octets a peer may send past what was read (RFC 9000 §7.5 wants 4096 at least).
+pub const crypto_window = 16 * 1024;
+pub const crypto_window_after = 4 * 1024;
+/// Session tickets a client takes without a word; more cost a glitch each.
+pub const free_tickets = 8;
+/// Connection IDs the peer may retire in one round trip without a word.
+pub const free_retirements = 16;
+
+/// The same for many connections, borrowed by each until its `deinit`.
+pub const Config = struct {
+    streams: streams_mod.Config = .{},
+    /// Milliseconds, 0 is none. The smaller of the two ends' counts (RFC 9000 §10.1).
+    idle_timeout_ms: u32 = 30_000,
+    /// From `init` until the peer is authenticated; 0 is no limit.
+    handshake_timeout_ms: u32 = 10_000,
+    /// A PING after so much silence of the peer, for a connection that has to stay; 0: none.
+    keep_alive_ms: u32 = 0,
+    /// UDP payload, 1200 to 65527. More than 1200 only where the path is known to carry it.
+    max_datagram: u16 = 1200,
+    algorithm: congestion.Algorithm = .cubic,
+    max_ack_delay_ms: u14 = 25,
+    /// Packets protected with one 1-RTT key before we change it; the limit of the AEAD holds anyway.
+    key_update_after: u64 = 1 << 20,
+    /// Useless but legal frames: how many at once, and how many per second. More close the connection.
+    glitch_burst: u32 = 10_000,
+    glitch_rate: u32 = 330,
+    /// A reserved transport parameter, the fixed bit at random where the peer allows it
+    /// (RFC 9000 §18.1, RFC 9287), so that nothing on the way learns to rely on their absence.
+    grease: bool = true,
+    handshake: handshake.Limits = .{},
+
+    /// For `tlsserver.server.Quic.accept_early`: a ticket's 0-RTT is taken only if none of the limits
+    /// it was issued under has become smaller since (RFC 9000 §7.4.1). `c` has to live as long as the
+    /// TLS configuration.
+    pub fn acceptEarly(c: *const Config) tlsserver.server.Quic.EarlyCheck {
+        return .{ .ctx = @constCast(c), .accept = earlyAllowed };
+    }
+
+    fn earlyAllowed(ctx: ?*anyopaque, data: []const u8) bool {
+        const c: *const Config = @ptrCast(@alignCast(ctx.?));
+        var now: [resumption_len]u8 = undefined;
+        c.resumption(&now);
+        if (data.len != resumption_len or data[0] != now[0]) return false;
+        var i: usize = 1;
+        while (i < resumption_len) : (i += 8) {
+            if (std.mem.readInt(u64, now[i..][0..8], .big) < std.mem.readInt(u64, data[i..][0..8], .big)) return false;
+        }
+        return true;
+    }
+
+    /// The limits as a ticket carries them: a format octet and six numbers.
+    fn resumption(c: *const Config, out: *[resumption_len]u8) void {
+        const s = &c.streams;
+        out[0] = 1;
+        const limits = [6]u64{ s.max_data, s.stream_data_bidi_local, s.stream_data_bidi_remote, s.stream_data_uni, s.max_streams_bidi, s.max_streams_uni };
+        for (limits, 0..) |v, i| std.mem.writeInt(u64, out[1 + 8 * i ..][0..8], v, .big);
+    }
+};
+
+const resumption_len = 1 + 6 * 8;
+
+pub const Options = struct {
+    now: Instant,
+    config: *const Config,
+    tls: Tls,
+    /// What streams, CRYPTO data and everything else of the connection is allocated from.
+    pool: *Pool,
+    /// From a CSPRNG (`io.randomSecure`), fresh for every connection, not used for anything else.
+    seed: *const [32]u8,
+    version: Version = .v1,
+    /// The version a Version Negotiation packet made a client give up before this attempt. Then the
+    /// server has to prove that it did not offer it after all (RFC 9368 §4).
+    given_up: ?Version = null,
+    local: Address,
+    remote: Address,
+    /// Ours: the Source Connection ID of our long headers.
+    local_cid: Cid,
+    /// Server: the client's Source Connection ID. A client does not know the server's: ignored.
+    remote_cid: Cid = .{},
+    /// The Destination Connection ID of the client's very first Initial. A client chooses it: at
+    /// least 8 octets, random (RFC 9000 §7.2).
+    original_dcid: Cid,
+    /// Server, after its Retry: the Source Connection ID of that.
+    retry_scid: ?Cid = null,
+    /// Client: from an earlier `Notice.new_token` of this server.
+    token: []const u8 = "",
+    /// Server: a token has proved the client's address (RFC 9000 §8.1).
+    address_validated: bool = false,
+    /// Server: the reset token of `local_cid` (RFC 9000 §10.3).
+    reset_token: ?*const [16]u8 = null,
+};
+
+/// One UDP payload. `bytes` is decrypted in place, and used during the call only.
+pub const Datagram = struct { local: Address, remote: Address, ecn: Ecn = .not_ect, bytes: []u8 };
+
+/// `len` octets of the caller's buffer, as datagrams of `segment_size` (the last may be shorter).
+pub const Transmit = struct { local: Address, remote: Address, ecn: Ecn, len: usize, segment_size: u16 };
+
+pub const Close = struct {
+    space: enum { transport, application },
+    code: u62,
+    /// Transport: the type of the frame that caused it, if one did.
+    frame_type: ?u62 = null,
+    /// Valid until `deinit`.
+    reason: []const u8 = "",
+};
+
+pub const Closed = union(enum) {
+    /// Nothing heard for the idle timeout.
+    idle_timeout,
+    handshake_timeout,
+    /// The peer does not know this connection any more.
+    stateless_reset,
+    /// Client: the server does not speak our version. It listed this one, which we could try.
+    version_mismatch: ?Version,
+    /// Our `close`, or a fault of the peer that we found (space `transport`).
+    local: Close,
+    peer: Close,
+};
+
+pub const Event = union(enum) {
+    /// The server refused 0-RTT: every stream so far is gone, start again.
+    early_data_rejected,
+    stream_opened: Dir,
+    streams_available: Dir,
+    readable: StreamId,
+    writable: StreamId,
+    stream_done: StreamId,
+    stream_reset: @FieldType(streams_mod.Event, "stream_reset"),
+    stop_sending: @FieldType(streams_mod.Event, "stop_sending"),
+    /// Once, and the last.
+    closed: Closed,
+};
+
+/// What whoever drives the connection wants to know, beside what the streams' user does. One slot
+/// each: a newer one replaces one not yet taken.
+pub const Notice = union(enum) {
+    /// The peer is authenticated. `early`: 0-RTT was accepted.
+    connected: struct { alpn: []const u8, early: bool },
+    handshake_confirmed,
+    /// Server: the certificate key is elsewhere; see `signatureRequest`.
+    signature_needed,
+    /// Client: for `Options.token` of a later connection to this server. Valid until the next
+    /// `receive`.
+    new_token: []const u8,
+};
+
+pub const Stats = struct {
+    datagrams_received: u64 = 0,
+    datagrams_sent: u64 = 0,
+    octets_received: u64 = 0,
+    octets_sent: u64 = 0,
+    packets_received: u64 = 0,
+    packets_sent: u64 = 0,
+    /// Packets that were lost, by the verdict of recovery.
+    packets_lost: u64 = 0,
+    /// Datagrams from an address that is not the peer's.
+    dropped_address: u64 = 0,
+    /// Datagrams under 1200 octets with an Initial, at a server.
+    dropped_small: u64 = 0,
+    /// Packets of a connection ID or version that is not ours, or of a type that has no place.
+    dropped_foreign: u64 = 0,
+    dropped_no_keys: u64 = 0,
+    /// Packets that did not authenticate.
+    dropped_refused: u64 = 0,
+    dropped_duplicate: u64 = 0,
+    glitches: u64 = 0,
+    key_updates: u64 = 0,
+};
+
+pub const State = enum { handshaking, connected, confirmed, closing, draining, finished };
+
+/// The one path. Path validation, a second path and the size of its datagrams come to this.
+pub const Path = struct {
+    local: Address,
+    remote: Address,
+    /// The peer has shown that it receives at `remote` (RFC 9000 §8.1). Until then a server sends at
+    /// most three times what it received.
+    validated: bool,
+    received: u64 = 0,
+    sent: u64 = 0,
+
+    /// Octets that may leave now.
+    pub fn budget(p: *const Path) u64 {
+        if (p.validated) return std.math.maxInt(u64);
+        return p.received *| 3 -| p.sent;
+    }
+};
+
+/// The CRYPTO data of one packet number space.
+pub const CryptoStream = struct {
+    out: SendBuffer = .empty,
+    in: RecvBuffer = .empty,
+
+    pub fn wants(s: *const CryptoStream) bool {
+        return s.out.hasLost() or s.out.sent < s.out.end;
+    }
+
+    fn deinit(s: *CryptoStream, pool: *Pool) void {
+        s.out.deinit(pool);
+        s.in.deinit(pool);
+        // The offsets stay: a late retransmission is told from new octets by them.
+        s.out = .empty;
+    }
+};
+
+/// Frames of our own in one packet, beside those of the streams. `streams.Record` has no room for
+/// them, so its record of such a packet is an index into a table of these: `seq` 0, which `Streams`
+/// never gives out.
+const Own = struct {
+    stream: streams_mod.Record = .empty,
+    /// The next free row.
+    next: u32 = 0,
+    crypto_offset: u64 = 0,
+    crypto_len: u32 = 0,
+    handshake_done: bool = false,
+    new_token: bool = false,
+    cid_count: u8 = 0,
+    retire_count: u8 = 0,
+    /// Sequence numbers of NEW_CONNECTION_ID, then of RETIRE_CONNECTION_ID.
+    cids: [ids.max_local]u62 = undefined,
+    retired: [ids.max_retiring]u62 = undefined,
+
+    pub fn isEmpty(o: *const Own) bool {
+        return o.crypto_len == 0 and !o.handshake_done and !o.new_token and o.cid_count == 0 and o.retire_count == 0;
+    }
+};
+
+const no_row = std.math.maxInt(u32);
+
+/// A packet whose keys are not there yet, in a chunk of the pool.
+const Kept = struct { chunk: [*]u8, len: u32, level: Level, ecn: Ecn };
+
+/// What outlives the TLS object.
+const Facts = struct {
+    text: []u8 = &.{},
+    alpn: []const u8 = "",
+    server_name: []const u8 = "",
+    certificate: []const u8 = "",
+};
+
+const Bucket = struct {
+    level: u32 = 0,
+    at: Instant = 0,
+
+    /// Spends `n`; false when there were not so many.
+    fn take(b: *Bucket, c: *const Config, now: Instant, n: u32) bool {
+        const back = (now -| b.at) / (std.time.ns_per_s / @max(1, c.glitch_rate));
+        if (back != 0) {
+            b.level -|= std.math.lossyCast(u32, back);
+            b.at = now;
+        }
+        b.level +|= n;
+        return b.level <= c.glitch_burst;
+    }
+};
+
+pub const Connection = struct {
+    gpa: Allocator,
+    pool: *Pool,
+    config: *const Config,
+    side: Side,
+    version: Version,
+    given_up: ?Version,
+    state: State = .handshaking,
+    /// The latest time any call gave.
+    now: Instant,
+    created: Instant,
+
+    recovery: Recovery,
+    streams: Streams,
+    keys: keys_mod.KeyRing,
+    tls: ?*handshake.Handshake = null,
+    crypto: [3]CryptoStream = @splat(.{}),
+    after_tls: handshake.AfterHandshake = .{},
+    tickets: u32 = 0,
+
+    path: Path,
+    max_datagram: u16,
+    /// The Source Connection ID of our long headers.
+    local_cid: Cid,
+    local_ids: ids.Local,
+    remote_ids: ids.Remote,
+    original_dcid: Cid,
+    retry_scid: ?Cid,
+    /// Client: the server's Source Connection ID is known.
+    remote_known: bool,
+    /// A packet of the peer was processed: too late for Version Negotiation and Retry.
+    heard: bool = false,
+
+    /// The peer's transport parameters, from TLS until the handshake completes.
+    peer_params: ?*transport_params.Parameters = null,
+    peer_active_cids: u62 = 2,
+    peer_grease_bit: bool = false,
+    idle_timeout: u64,
+
+    own_rows: std.ArrayList(Own) = .empty,
+    own_free: u32 = no_row,
+    own_live: u32 = 0,
+    handshake_done_owed: bool = false,
+    ping_owed: bool = false,
+    path_response: ?[8]u8 = null,
+    /// Client: for our Initials. Server: for a NEW_TOKEN frame.
+    token: []u8 = &.{},
+    new_token_owed: bool = false,
+    /// Ack-eliciting datagrams recovery wants whatever window and pacer say, by space.
+    probes: [3]u8 = @splat(0),
+    /// Packets with nothing but an ACK since the last one that asks for an answer.
+    silent: u8 = 0,
+
+    kept: [max_kept]Kept = undefined,
+    kept_count: u8 = 0,
+
+    /// When the idle timer started: the last packet received, or the first one sent after it.
+    idle_from: Instant,
+    /// Something ack-eliciting was sent since the last packet received.
+    asked: bool = false,
+    /// When the peer was last heard or pinged.
+    alive_at: Instant,
+    /// Server: when the 0-RTT read keys go.
+    early_until: ?Instant = null,
+    confirm_due: bool = false,
+    update_wanted: bool = false,
+
+    early: enum { none, offered, accepted, rejected } = .none,
+    facts: Facts = .{},
+    received_token: []u8 = &.{},
+    notices: packed struct(u8) { connected: bool = false, confirmed: bool = false, signature: bool = false, new_token: bool = false, _: u4 = 0 } = .{},
+    events: packed struct(u8) { early_rejected: bool = false, bidi_available: bool = false, uni_available: bool = false, closed: bool = false, closed_taken: bool = false, _: u3 = 0 } = .{},
+
+    glitch: Bucket,
+    retirements: u32 = 0,
+    retirements_from: Instant = 0,
+
+    closed: Closed = .idle_timeout,
+    reason: [max_reason]u8 = undefined,
+    /// A CONNECTION_CLOSE is to be sent.
+    close_owed: bool = false,
+    /// Packets that came while closing.
+    close_heard: u32 = 0,
+    /// When closing or draining ends; null while it has not begun to count.
+    over_at: ?Instant = null,
+
+    spin: bool,
+    random_state: u64,
+    stats: Stats = .{},
+
+    pub const InitError = error{ OutOfMemory, InvalidConfig };
+
+    /// Makes the connection in place: it holds keys and is never moved. A client's first `transmit`
+    /// then gives its Initial; a server is given the client's by `receive`. After an error nothing is
+    /// held.
+    pub fn init(c: *Connection, o: Options) InitError!void {
+        const side: Side = o.tls;
+        const cfg = o.config;
+        if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
+        if (o.token.len > max_token or cfg.max_datagram < 1200) return error.InvalidConfig;
+        const max_ack_delay = @as(u64, cfg.max_ack_delay_ms) * ms;
+        c.* = .{
+            .gpa = o.pool.gpa,
+            .pool = o.pool,
+            .config = cfg,
+            .side = side,
+            .version = o.version,
+            .given_up = o.given_up,
+            .now = o.now,
+            .created = o.now,
+            .recovery = .init(.{
+                .side = side,
+                .seed = o.seed[0..16].*,
+                .algorithm = cfg.algorithm,
+                .max_datagram = cfg.max_datagram,
+                .max_ack_delay = max_ack_delay,
+            }),
+            .streams = .init(o.pool, side, cfg.streams),
+            .keys = .init(o.pool.gpa, o.version),
+            .path = .{ .local = o.local, .remote = o.remote, .validated = side == .client or o.address_validated },
+            .max_datagram = cfg.max_datagram,
+            .local_cid = o.local_cid,
+            .local_ids = .init(&o.local_cid),
+            .remote_ids = .init(if (side == .client) &o.original_dcid else &o.remote_cid),
+            .original_dcid = o.original_dcid,
+            .retry_scid = o.retry_scid,
+            .remote_known = side == .server,
+            .idle_timeout = @as(u64, cfg.idle_timeout_ms) * ms,
+            .idle_from = o.now,
+            .alive_at = o.now,
+            .glitch = .{ .at = o.now },
+            .retirements_from = o.now,
+            .spin = o.seed[16] & 1 != 0,
+            .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
+        };
+        errdefer c.release();
+        if (side == .client and o.token.len != 0) c.token = try c.gpa.dupe(u8, o.token);
+
+        var buf: [handshake.Handshake.max_parameters]u8 = undefined;
+        const n = try c.encodeParameters(&buf, &o);
+        var ticket: [resumption_len]u8 = undefined;
+        cfg.resumption(&ticket);
+        c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
+        try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
+        const sink: inbound.Sink = .{ .c = c };
+        try c.tls.?.start(&sink);
+        if (c.tls.?.rememberedParameters()) |bytes| c.offerEarly(bytes);
+    }
+
+    fn encodeParameters(c: *Connection, buf: []u8, o: *const Options) error{InvalidConfig}!usize {
+        const cfg = c.config;
+        var p: transport_params.Parameters = .{
+            .max_idle_timeout_ms = cfg.idle_timeout_ms,
+            .max_ack_delay_ms = cfg.max_ack_delay_ms,
+            .active_connection_id_limit = ids.max_remote,
+            .initial_source_connection_id = o.local_cid,
+            .grease_quic_bit = cfg.grease,
+            // No path other than the first is used yet.
+            .disable_active_migration = true,
+        };
+        c.streams.transportParameters(&p);
+        // A client that could not follow a change of version offers no other (RFC 9368 §2.3).
+        const all = [_]u32{ c.version.wire(), if (c.version == .v1) Version.v2.wire() else Version.v1.wire() };
+        var list: [8]u8 = undefined;
+        p.version_information = .{
+            .chosen = c.version.wire(),
+            .available = transport_params.encodeVersions(&list, all[0..if (c.side == .client) 1 else 2]) catch unreachable, // 8 octets hold two
+        };
+        if (c.side == .server) {
+            p.original_destination_connection_id = o.original_dcid;
+            p.retry_source_connection_id = o.retry_scid;
+            if (o.reset_token) |t| p.stateless_reset_token = t.*;
+        }
+        const r = c.random();
+        const grease: ?transport_params.Grease = if (cfg.grease) .{ .n = @truncate(r), .value = std.mem.asBytes(&r)[4..][0..@as(usize, @intCast(r >> 61 & 3))] } else null;
+        return transport_params.write(buf, &p, c.side, grease) catch error.InvalidConfig;
+    }
+
+    /// Client: 0-RTT may go out under the limits remembered with the session.
+    fn offerEarly(c: *Connection, bytes: []const u8) void {
+        // From our own cache, which took what a server's `parse` had accepted.
+        const p = transport_params.parse(bytes, .server) catch return;
+        if (!c.keys.has(.write, .early)) return;
+        c.early = .offered;
+        c.applyLimits(&p);
+    }
+
+    /// The peer's limits for streams are known: every wait for `streams_available` ends, whoever
+    /// asked before or not.
+    pub fn applyLimits(c: *Connection, p: *const transport_params.Parameters) void {
+        c.streams.setPeerLimits(p);
+        c.events.bidi_available = c.events.bidi_available or p.initial_max_streams_bidi != 0;
+        c.events.uni_available = c.events.uni_available or p.initial_max_streams_uni != 0;
+    }
+
+    /// Wipes every key and gives everything back; borrowed pieces are released.
+    pub fn deinit(c: *Connection) void {
+        c.release();
+        c.* = undefined;
+    }
+
+    fn release(c: *Connection) void {
+        c.streams.deinit();
+        c.releaseTls();
+        for (&c.crypto) |*s| s.deinit(c.pool);
+        c.dropKept();
+        c.keys.deinit();
+        c.recovery.deinit(c.gpa);
+        c.own_rows.deinit(c.gpa);
+        c.gpa.free(c.token);
+        c.gpa.free(c.received_token);
+        c.gpa.free(c.facts.text);
+    }
+
+    pub fn releaseTls(c: *Connection) void {
+        if (c.tls) |t| t.destroy();
+        c.tls = null;
+        if (c.peer_params) |p| c.gpa.destroy(p);
+        c.peer_params = null;
+    }
+
+    /// Copies what is asked for after the TLS object has gone.
+    pub fn takeFacts(c: *Connection, t: *const handshake.Handshake) error{OutOfMemory}!void {
+        const parts = [3][]const u8{ t.alpn() orelse "", t.serverName() orelse "", t.peerCertificate() orelse "" };
+        const text = try std.mem.concat(c.gpa, u8, &parts);
+        const name = parts[0].len + parts[1].len;
+        c.facts = .{ .text = text, .alpn = text[0..parts[0].len], .server_name = text[parts[0].len..name], .certificate = text[name..] };
+    }
+
+    pub fn dropKept(c: *Connection) void {
+        for (c.kept[0..c.kept_count]) |k| c.pool.put(k.chunk, k.len);
+        c.kept_count = 0;
+    }
+
+    /// Not for secrets: which way the wire looks (SplitMix64).
+    pub fn random(c: *Connection) u64 {
+        c.random_state +%= 0x9e3779b97f4a7c15;
+        var z = c.random_state;
+        z = (z ^ z >> 30) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ z >> 27) *% 0x94d049bb133111eb;
+        return z ^ z >> 31;
+    }
+
+    // ── datagrams and time ──────────────────────────────────────────────────
+
+    pub fn receive(c: *Connection, now: Instant, dgram: Datagram) void {
+        c.advance(now);
+        inbound.receive(c, &dgram);
+    }
+
+    /// The next datagrams for the peer, all of one size but the last, at most `max_datagrams`. Give
+    /// `out` room for one datagram of `Config.max_datagram` at least, for many to send them at once.
+    /// Null: nothing to send now.
+    pub fn transmit(c: *Connection, now: Instant, out: []u8, max_datagrams: u16) ?Transmit {
+        c.advance(now);
+        return outbound.transmit(c, out, max_datagrams);
+    }
+
+    /// Whatever is due by `now`.
+    pub fn handleTimeout(c: *Connection, now: Instant) void {
+        c.advance(now);
+        switch (c.state) {
+            .finished => return,
+            .closing, .draining => {
+                c.closingClock();
+                if (c.over_at.? <= c.now) c.state = .finished;
+                return;
+            },
+            .handshaking, .connected, .confirmed => {},
+        }
+        if (c.handshakeDeadline()) |t| if (t <= c.now) return c.finish(.handshake_timeout);
+        if (c.idleDeadline()) |t| if (t <= c.now) return c.finish(.idle_timeout);
+        c.keys.tick(c.now);
+        if (c.early_until) |t| if (t <= c.now) {
+            c.early_until = null;
+            c.keys.discard(.early);
+        };
+        if (c.aliveDeadline()) |t| if (t <= c.now) {
+            c.ping_owed = true;
+            c.alive_at = c.now;
+        };
+        const due = c.recovery.handleTimeout(c.now, &Settled{ .c = c }) catch return c.fail(.internal_error, null);
+        for (&c.probes, due.probes) |*have, more| have.* = @max(have.*, more);
+    }
+
+    /// The one time to wait for: call `handleTimeout` then. Null: nothing to wait for. At or before
+    /// now directly after `close`: `transmit` or `handleTimeout` is due.
+    pub fn nextTimeout(c: *const Connection) ?Instant {
+        switch (c.state) {
+            .finished => return null,
+            .closing, .draining => return c.over_at orelse c.now,
+            .handshaking, .connected, .confirmed => {},
+        }
+        var t = c.recovery.nextTimeout();
+        for ([_]?Instant{ c.handshakeDeadline(), c.idleDeadline(), c.aliveDeadline(), c.keys.deadline(), c.early_until }) |x| {
+            if (x) |at| t = @min(at, t orelse at);
+        }
+        return t;
+    }
+
+    fn advance(c: *Connection, now: Instant) void {
+        c.now = @max(c.now, now);
+    }
+
+    fn handshakeDeadline(c: *const Connection) ?Instant {
+        if (c.state != .handshaking or c.config.handshake_timeout_ms == 0) return null;
+        return c.created +| @as(u64, c.config.handshake_timeout_ms) * ms;
+    }
+
+    fn idleDeadline(c: *const Connection) ?Instant {
+        if (c.idle_timeout == 0) return null;
+        // §10.1: never less than three probe timeouts, or one lost packet could end it.
+        return c.idle_from +| @max(c.idle_timeout, 3 * c.recovery.probeTimeout());
+    }
+
+    fn aliveDeadline(c: *const Connection) ?Instant {
+        if (c.config.keep_alive_ms == 0 or c.state != .confirmed or c.ping_owed) return null;
+        return c.alive_at +| @as(u64, c.config.keep_alive_ms) * ms;
+    }
+
+    // ── closing ─────────────────────────────────────────────────────────────
+
+    pub fn isOver(c: *const Connection) bool {
+        return switch (c.state) {
+            .handshaking, .connected, .confirmed => false,
+            .closing, .draining, .finished => true,
+        };
+    }
+
+    /// True once nothing more will be sent and nothing has to be waited for: the connection IDs may be
+    /// forgotten and `deinit` called.
+    pub fn finished(c: *const Connection) bool {
+        return c.state == .finished;
+    }
+
+    /// Ends the connection with a code of the application. Every stream is gone at once, with what it
+    /// had not yet delivered, and borrowed pieces are released (a `Release` runs inside this call and
+    /// must not call back). The next event is `closed`, the last one. A second close is ignored.
+    pub fn close(c: *Connection, code: u62, reason: []const u8) void {
+        if (c.isOver()) return;
+        c.streams.rejectEarlyData(&.{});
+        c.events = .{};
+        c.beginClosing(.{ .space = .application, .code = code, .reason = c.keepReason(reason) });
+    }
+
+    /// Closes because of the peer, or for lack of memory.
+    pub fn fail(c: *Connection, code: TransportError, frame_type: ?u62) void {
+        if (c.isOver()) return;
+        c.beginClosing(.{ .space = .transport, .code = @backingInt(code), .frame_type = frame_type });
+    }
+
+    pub fn keepReason(c: *Connection, reason: []const u8) []const u8 {
+        const n = @min(reason.len, max_reason);
+        @memcpy(c.reason[0..n], reason[0..n]);
+        return c.reason[0..n];
+    }
+
+    fn beginClosing(c: *Connection, why: Close) void {
+        c.state = .closing;
+        c.closed = .{ .local = why };
+        c.events.closed = true;
+        c.close_owed = true;
+        c.over_at = null;
+        c.dropKept();
+    }
+
+    /// The closing or draining period: three PTO (RFC 9000 §10.2) from the first call that has a
+    /// time, whether a close could be sent then or not.
+    pub fn closingClock(c: *Connection) void {
+        if (c.over_at == null) c.over_at = c.now +| 3 * c.recovery.probeTimeout();
+    }
+
+    /// The peer has closed, or lost its state: nothing is sent any more. `why` is null when we had
+    /// closed ourselves before.
+    pub fn drain(c: *Connection, why: ?Closed) void {
+        if (why) |w| {
+            c.closed = w;
+            c.events.closed = true;
+            c.dropKept();
+        }
+        c.state = .draining;
+        c.close_owed = false;
+        c.closingClock();
+    }
+
+    /// Nobody is there to be told anything.
+    pub fn finish(c: *Connection, why: Closed) void {
+        c.closed = why;
+        c.events.closed = true;
+        c.state = .finished;
+        c.dropKept();
+    }
+
+    /// `n` useless frames.
+    pub fn glitches(c: *Connection, n: u32) void {
+        if (n == 0) return;
+        c.stats.glitches += n;
+        if (!c.glitch.take(c.config, c.now, n)) c.fail(.protocol_violation, null);
+    }
+
+    // ── what the peer's transport must know ─────────────────────────────────
+
+    /// The handshake is confirmed (RFC 9001 §4.1.2).
+    pub fn confirm(c: *Connection) void {
+        if (c.state != .connected) return;
+        c.state = .confirmed;
+        c.notices.confirmed = true;
+        c.recovery.handshakeConfirmed(c.now);
+        c.discard(.initial);
+        c.discard(.handshake);
+        if (c.tls) |t| if (!t.wantsTickets()) c.releaseTls();
+    }
+
+    /// Initial or Handshake keys are no longer needed (RFC 9001 §4.9).
+    pub fn discard(c: *Connection, comptime level: Level) void {
+        const space = comptime level.space();
+        c.keys.discard(level);
+        c.probes[@backingInt(space)] = 0;
+        c.recovery.discardSpace(c.gpa, c.now, space, &Settled{ .c = c, .discarding = true }) catch c.fail(.internal_error, null);
+        c.crypto[@backingInt(space)].deinit(c.pool);
+    }
+
+    // ── notices and events ──────────────────────────────────────────────────
+
+    /// What happened to the connection as a whole; null when nothing did. Take them before `event`:
+    /// `connected` belongs before the first stream event and before `early_data_rejected`.
+    pub fn notice(c: *Connection) ?Notice {
+        if (c.notices.signature) {
+            c.notices.signature = false;
+            return .signature_needed;
+        }
+        if (c.notices.connected) {
+            c.notices.connected = false;
+            return .{ .connected = .{ .alpn = c.alpn(), .early = c.early == .accepted } };
+        }
+        if (c.notices.confirmed) {
+            c.notices.confirmed = false;
+            return .handshake_confirmed;
+        }
+        if (c.notices.new_token) {
+            c.notices.new_token = false;
+            return .{ .new_token = c.received_token };
+        }
+        return null;
+    }
+
+    /// What happened to the streams, then `closed`; null when nothing did. Take events until null,
+    /// and every stream of a `stream_opened` until `acceptStream` gives null, or streams that ended
+    /// are never given back.
+    pub fn event(c: *Connection) ?Event {
+        if (c.events.closed_taken) return null;
+        if (c.events.early_rejected) {
+            c.events.early_rejected = false;
+            return .early_data_rejected;
+        }
+        if (c.events.bidi_available) {
+            c.events.bidi_available = false;
+            return .{ .streams_available = .bidi };
+        }
+        if (c.events.uni_available) {
+            c.events.uni_available = false;
+            return .{ .streams_available = .uni };
+        }
+        if (c.streams.event()) |e| return switch (e) {
+            inline else => |v, tag| @unionInit(Event, @tagName(tag), v),
+        };
+        if (!c.events.closed) return null;
+        c.events.closed_taken = true;
+        return .{ .closed = c.closed };
+    }
+
+    // ── streams ─────────────────────────────────────────────────────────────
+
+    pub const OpenError = error{ StreamLimit, OutOfMemory, Closed };
+    pub const ReadError = streams_mod.ReadError;
+    pub const WriteError = streams_mod.WriteError;
+    pub const FinishError = streams_mod.FinishError;
+
+    /// `StreamLimit` also until the peer's limits are known, which without 0-RTT is when the
+    /// handshake completes. `Event.streams_available` follows.
+    pub fn openStream(c: *Connection, dir: Dir) OpenError!StreamId {
+        if (c.isOver()) return error.Closed;
+        return c.streams.openStream(dir);
+    }
+
+    pub fn acceptStream(c: *Connection, dir: Dir) error{OutOfMemory}!?StreamId {
+        if (c.events.closed_taken) return null;
+        return c.streams.acceptStream(dir);
+    }
+
+    /// Contiguous octets without a copy, valid until the next call. After the peer's close too: what
+    /// had arrived can still be read.
+    pub fn peek(c: *Connection, id: StreamId) ReadError!Readable {
+        return c.streams.peek(id);
+    }
+
+    /// Gives `n` octets of the last `peek` back; after `fin` also 0.
+    pub fn consume(c: *Connection, id: StreamId, n: usize) void {
+        c.streams.consume(id, n);
+    }
+
+    /// Copies what the send buffer takes and says how much; `writable` follows a short write.
+    pub fn write(c: *Connection, id: StreamId, bytes: []const u8) WriteError!usize {
+        if (c.isOver()) return error.UnknownStream;
+        return c.streams.write(id, bytes);
+    }
+
+    /// Not copied: `bytes` have to stay unchanged until `release` is called, once, at the latest in
+    /// `close` or `deinit`. Like every `Release` it must not call the connection, there neither.
+    pub fn writeBorrowed(c: *Connection, id: StreamId, bytes: []const u8, on_release: Release) WriteError!usize {
+        if (c.isOver()) return error.UnknownStream;
+        return c.streams.writeBorrowed(id, bytes, on_release);
+    }
+
+    pub fn finishStream(c: *Connection, id: StreamId) FinishError!void {
+        if (c.isOver()) return error.UnknownStream;
+        return c.streams.finish(id);
+    }
+
+    pub fn reset(c: *Connection, id: StreamId, code: u62) void {
+        if (!c.isOver()) c.streams.reset(id, code);
+    }
+
+    pub fn stopSending(c: *Connection, id: StreamId, code: u62) void {
+        if (!c.isOver()) c.streams.stopSending(id, code);
+    }
+
+    pub fn setPriority(c: *Connection, id: StreamId, p: Priority) void {
+        if (!c.isOver()) c.streams.setPriority(id, p);
+    }
+
+    // ── facts ───────────────────────────────────────────────────────────────
+
+    /// The application protocol; empty until known.
+    pub fn alpn(c: *const Connection) []const u8 {
+        if (c.facts.text.len != 0) return c.facts.alpn;
+        const t = c.tls orelse return "";
+        return t.alpn() orelse "";
+    }
+
+    pub fn peer(c: *const Connection) ?Address {
+        return c.path.remote;
+    }
+
+    /// 0-RTT data is in use and the peer's handshake is not finished yet: what arrives now may be
+    /// a replay (RFC 8470).
+    pub fn earlyData(c: *const Connection) bool {
+        return c.state == .handshaking and (c.early == .accepted or c.early == .offered);
+    }
+
+    /// Server: the name the client asked for, from the end of the handshake on.
+    pub fn serverName(c: *const Connection) []const u8 {
+        return c.facts.server_name;
+    }
+
+    /// Server: the client's certificate (DER), if it gave one, from the end of the handshake on.
+    pub fn peerCertificate(c: *const Connection) ?[]const u8 {
+        return if (c.facts.certificate.len == 0) null else c.facts.certificate;
+    }
+
+    /// What to sign after `Notice.signature_needed`; valid until `provideSignature`.
+    pub fn signatureRequest(c: *const Connection) ?tlsserver.SignatureRequest {
+        return if (c.tls) |t| t.signatureRequest() else null;
+    }
+
+    pub fn provideSignature(c: *Connection, signature: []const u8) void {
+        if (c.isOver()) return;
+        const t = c.tls orelse return;
+        const sink: inbound.Sink = .{ .c = c };
+        const p = t.provideSignature(signature, &sink) catch return c.fail(.internal_error, null);
+        inbound.progress(c, p);
+    }
+
+    // ── for the endpoint ────────────────────────────────────────────────────
+
+    /// Connection IDs to make or to forget (RFC 9000 §5.1.1). Ask until null after every `receive`.
+    pub fn cidRequest(c: *Connection) ?ids.Local.Request {
+        return switch (c.state) {
+            .connected, .confirmed => c.local_ids.request(c.peer_active_cids),
+            .handshaking, .closing, .draining, .finished => null,
+        };
+    }
+
+    /// The answer to `wanted`: a new connection ID of the same length as the first, and its stateless
+    /// reset token.
+    pub fn addLocalCid(c: *Connection, cid: *const Cid, reset_token: *const [16]u8) error{Full}!void {
+        return c.local_ids.add(cid, reset_token, c.peer_active_cids);
+    }
+
+    /// Server: a token for the client's next connection, sent once in a NEW_TOKEN frame. Copied; a
+    /// later one replaces it.
+    pub fn sendNewToken(c: *Connection, token: []const u8) error{ OutOfMemory, InvalidToken }!void {
+        if (c.side != .server or token.len == 0 or token.len > max_token) return error.InvalidToken;
+        const copy = try c.gpa.dupe(u8, token);
+        c.gpa.free(c.token);
+        c.token = copy;
+        c.new_token_owed = true;
+    }
+
+    /// Changes our 1-RTT key as soon as RFC 9001 §6.1 allows it.
+    pub fn updateKeys(c: *Connection) void {
+        c.update_wanted = true;
+    }
+
+    // ── what became of a packet ─────────────────────────────────────────────
+
+    /// A row for the frames of ours in one packet; `record` names it.
+    pub fn addOwn(c: *Connection, own: Own) error{OutOfMemory}!streams_mod.Record {
+        if (c.own_free == no_row) {
+            const i: u32 = @intCast(c.own_rows.items.len);
+            try c.own_rows.append(c.gpa, .{ .next = no_row });
+            c.own_free = i;
+        }
+        const i = c.own_free;
+        c.own_free = c.own_rows.items[i].next;
+        c.own_rows.items[i] = own;
+        c.own_live += 1;
+        return .{ .head = i, .seq = 0 };
+    }
+
+    pub const OwnFrames = Own;
+
+    fn takeOwn(c: *Connection, i: u32) Own {
+        const own = c.own_rows.items[i];
+        c.own_live -= 1;
+        if (c.own_live == 0) {
+            c.own_rows.clearAndFree(c.gpa);
+            c.own_free = no_row;
+        } else {
+            c.own_rows.items[i] = .{ .next = c.own_free };
+            c.own_free = i;
+        }
+        return own;
+    }
+
+    /// The contents of a packet are due again.
+    fn requeueOwn(c: *Connection, space: recovery_mod.Space, own: *const Own) error{OutOfMemory}!void {
+        if (own.crypto_len != 0) try c.crypto[@backingInt(space)].out.onLost(c.gpa, own.crypto_offset, own.crypto_len, false);
+        c.handshake_done_owed = c.handshake_done_owed or own.handshake_done;
+        c.new_token_owed = c.new_token_owed or own.new_token;
+        for (own.cids[0..own.cid_count]) |seq| c.local_ids.lost(seq);
+        for (own.retired[0..own.retire_count]) |seq| c.remote_ids.lost(seq);
+    }
+
+    /// For a probe: the contents of the oldest packets nobody has acknowledged are due again.
+    pub fn repeatOldest(c: *Connection, space: recovery_mod.Space) error{OutOfMemory}!void {
+        var it = c.recovery.outstanding(space);
+        for (0..recovery_mod.probes) |_| {
+            const item = it.next() orelse return;
+            const r = item.record;
+            if (r.isEmpty()) continue;
+            if (r.seq != 0) {
+                try c.streams.retransmit(r);
+                continue;
+            }
+            const own = c.own_rows.items[r.head];
+            try c.requeueOwn(space, &own);
+            if (!own.stream.isEmpty()) try c.streams.retransmit(own.stream);
+        }
+    }
+
+    /// What `recovery` tells about packets.
+    pub const Settled = struct {
+        c: *Connection,
+        /// The space goes with its CRYPTO data.
+        discarding: bool = false,
+
+        pub fn onAcked(h: *const Settled, space: recovery_mod.Space, _: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
+            const c = h.c;
+            if (record.isEmpty()) return;
+            if (record.seq != 0) return c.streams.onAcked(record);
+            const own = c.takeOwn(record.head);
+            if (own.crypto_len != 0) _ = try c.crypto[@backingInt(space)].out.onAcked(c.pool, own.crypto_offset, own.crypto_len, false);
+            for (own.retired[0..own.retire_count]) |seq| c.remote_ids.acked(seq);
+            if (!own.stream.isEmpty()) try c.streams.onAcked(own.stream);
+        }
+
+        pub fn onLost(h: *const Settled, space: recovery_mod.Space, _: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
+            const c = h.c;
+            c.stats.packets_lost += 1;
+            return h.again(space, record);
+        }
+
+        pub fn onDropped(h: *const Settled, space: recovery_mod.Space, _: recovery_mod.Packet, record: streams_mod.Record) error{OutOfMemory}!void {
+            return h.again(space, record);
+        }
+
+        fn again(h: *const Settled, space: recovery_mod.Space, record: streams_mod.Record) error{OutOfMemory}!void {
+            const c = h.c;
+            if (record.isEmpty()) return;
+            if (record.seq != 0) return c.streams.onLost(record);
+            const own = c.takeOwn(record.head);
+            if (h.discarding) return;
+            try c.requeueOwn(space, &own);
+            if (!own.stream.isEmpty()) try c.streams.onLost(own.stream);
+        }
+    };
+
+    /// Totals a test compares.
+    pub fn inspect(c: *const Connection) struct { bytes_in_flight: u64, sent_sum: u64 } {
+        var sum: u64 = 0;
+        for (&c.recovery.spaces) |*s| {
+            for (0..s.sent.len) |i| {
+                const e = s.sent.at(i);
+                if (!e.flags.settled and e.flags.in_flight and e.flags.path == c.recovery.active) sum += e.size;
+            }
+        }
+        return .{ .bytes_in_flight = c.recovery.paths[c.recovery.active].in_flight, .sent_sum = sum };
+    }
+};

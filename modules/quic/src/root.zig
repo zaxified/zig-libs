@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! quic — QUIC (RFC 9000): everything that turns octets into values and back, the streams of a
-//! connection, and its loss recovery. There is no connection yet; it is built on these.
+//! quic — QUIC (RFC 9000, 9001, 9002, 9369): one connection, client or server, and the parts it is
+//! built of.
 //!
+//! - `Connection`: datagrams, time and calls in; datagrams, one deadline and events out. Routing many
+//!   connections, Retry, Version Negotiation and stateless resets at a server, and path validation are
+//!   for an endpoint around it.
+//! - `handshake`: TLS 1.3 (`tlsserver`, `tlsclient`) as octets per encryption level; `keys`: packet
+//!   protection keys of a connection.
 //! - `packet`: long, short, Retry and Version Negotiation headers of version 1 and 2, coalesced
 //!   datagrams, unknown versions by the invariants of RFC 8999. Header protection stays on.
 //! - `frame`: every frame of RFC 9000 §19; `rules` says which may stand where.
@@ -14,8 +19,8 @@
 //!   connection, over `recv_buffer`, `send_buffer`, `flow` and the chunk `pool`.
 //!
 //! Nothing does I/O or reads a clock, and no input makes a function panic: any octets give a value
-//! or an error. The codecs allocate nothing and their values borrow from the input; the streams take
-//! one allocator, `recovery` takes one per call. Packet protection is `quic-crypto`.
+//! or an error. The codecs allocate nothing and their values borrow from the input; streams and
+//! connection take one allocator, `recovery` takes one per call. The AEADs are in `quic-crypto`.
 
 const std = @import("std");
 const quic_crypto = @import("quic-crypto");
@@ -34,6 +39,10 @@ pub const streams = @import("streams.zig");
 pub const recovery = @import("recovery.zig");
 pub const congestion = @import("congestion.zig");
 pub const ack_tracker = @import("ack_tracker.zig");
+pub const keys = @import("keys.zig");
+pub const handshake = @import("handshake.zig");
+pub const connection = @import("connection.zig");
+pub const Connection = connection.Connection;
 
 const types = @import("types.zig");
 pub const Instant = types.Instant;
@@ -50,15 +59,15 @@ pub const Version = quic_crypto.Version;
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "QUIC (RFC 9000) wire codecs — varints, packet numbers, version 1 and 2 headers with coalescing, every frame, the frame-by-packet-type table, transport parameters; total parsers without allocation; streams with flow control and RFC 9218 scheduling; loss recovery, NewReno and CUBIC, pacing and ECN (RFC 9002); no I/O, no connection yet.",
+    .doc = "QUIC connection (RFC 9000, 9001, 9002, 9369), client and server, without I/O — TLS 1.3 handshake, 0-RTT, key update, streams with flow control and RFC 9218 scheduling, loss recovery with NewReno and CUBIC, pacing and ECN; the wire codecs on their own; no endpoint for many connections, Retry or path migration yet.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
-    .role = .codec,
+    .role = .both,
     // Caller-owned octets and values; no shared or global state.
     .concurrency = .reentrant,
     .model_after = "ngtcp2 (behaviour), quinn-proto (API shape)",
-    .deps = .{"quic-crypto"},
+    .deps = .{ "quic-crypto", "tlsserver", "tlsclient" },
 };
 
 test {
@@ -99,6 +108,12 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("streams_fuzz_test.zig");
     _ = @import("nopanic_test.zig");
+    _ = keys;
+    _ = handshake;
+    _ = connection;
+    _ = @import("connection_ids.zig");
+    _ = @import("handshake_test.zig");
+    _ = @import("connection_test.zig");
     _ = @import("sim/toy.zig");
     _ = @import("sim/run_test.zig");
     _ = @import("sim/net_test.zig");

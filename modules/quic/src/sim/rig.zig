@@ -546,6 +546,12 @@ pub fn Rig(comptime C: type, comptime S: type) type {
                         @memset(st.borrowed, junk);
                     }
                 },
+                // Every stream so far is gone: the application begins again.
+                .early_data_rejected => {
+                    for (app.streams.items) |st| r.gpa.free(st.borrowed);
+                    app.streams.clearRetainingCapacity();
+                    app.opened = .{ 0, 0 };
+                },
                 .closed => |c| {
                     r.result.closed[node] = @tagName(c);
                     r.result.closed_at[node] = sim.timeNow();
