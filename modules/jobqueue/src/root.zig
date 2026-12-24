@@ -47,6 +47,7 @@
 //! full set of non-goals.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const clock_lib = @import("clock");
 const Allocator = std.mem.Allocator;
 const kv = @import("kv");
@@ -73,7 +74,7 @@ pub const meta = .{
     // (`reapExpiredLeases`); the in-memory index is not internally locked.
     .concurrency = .single_owner,
     .model_after = "Faktory / Sidekiq (lease + retry + DLQ) over a Bitcask log; injected-Clock pattern from resilience/jwt",
-    .deps = .{ "kv", "clock" },
+    .deps = .{ "kv", "clock", "keyedhash" },
 };
 
 // ── clocks ───────────────────────────────────────────────────────────────────
@@ -482,7 +483,7 @@ pub const Queue = struct {
     /// Ready and visible now, one max-heap per partition on (priority, id).
     /// Keys are owned dupes; an entry is dropped once its heap empties, so a
     /// workload with unbounded distinct partitions does not accumulate them.
-    parts: std.StringHashMapUnmanaged(PartitionHeap),
+    parts: keyedhash.StringMap(PartitionHeap),
     /// Ready-set size = `pending` + every partition heap. Kept incrementally so
     /// `readyCount` stays O(1) (it used to be one hash map's `count`).
     ready_n: usize,
@@ -492,7 +493,7 @@ pub const Queue = struct {
     dlq: std.AutoHashMapUnmanaged(u64, void),
     /// `unique_key` → id of the live job holding it (keys borrowed from the
     /// job).
-    unique: std.StringHashMapUnmanaged(u64) = .empty,
+    unique: keyedhash.StringMap(u64) = .empty,
 
     /// Next id to hand out; mirrors the durable `m/next_id` counter.
     next_id: u64,
@@ -3198,4 +3199,27 @@ test "the last id is never handed out: a counter at maxInt refuses the enqueue" 
     defer q.close();
     q.next_id = std.math.maxInt(u64);
     try testing.expectError(Error.CorruptRecord, q.enqueue("t", "a", .{}));
+}
+
+test "hash flooding: partitions and unique keys that collide do not make enqueue quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    keyedhash.test_compares = 0;
+    for (keys) |*k| _ = try q.enqueue("t", "p", .{ .partition = k, .unique_key = k });
+    try std.testing.expectEqual(@as(usize, n), q.readyCount());
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

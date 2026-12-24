@@ -6,7 +6,7 @@
 
 **Scope:** core — zalando/go-keyring v0.2.9 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-23 (238/243, 4 eq) · src c5dff4cb694c9c9c
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (238/243, 4 eq) · src d5adc63df0821d35
 
 **Delta mutation 2026-12-23** (backlog fixes): 4 mutants over the changed logic, ReleaseSafe, full module suite: 3 killed, 1 open. Open: the wipe of the duplicated secret on a failed insert (`Allocator.free` overwrites the block before a test allocator sees it). Source `5d05b36e4e188b9d` → `c5dff4cb694c9c9c`.
 
@@ -159,6 +159,7 @@ The harness writes the conversation with its own encoder and draws only where an
   `store-update-mut/secretstore-verdicts.tsv`.
 
 - **Mutation 2026-12-22 (delta: the default-collection lookup, `aliasCollection` and `findItem`; 14 mutants, 14 killed, 0 open):** schemata build, ReleaseSafe, baseline first. The alias order and each alias name, the `/` test, the signature, member, path and interface of `ReadAlias` and `Collection.SearchItems`, the no-collection and empty-answer exits, both frees (killed by the leak check) and the unlock after the search. Table: the campaign's `small-items3-mut/secretstore-verdicts.tsv`. The live oracle is not mutated: the second-collection step is the proof against a real service.
+- **Source re-pin 2026-12-23 (no run, `c5dff4cb694c9c9c` → `d5adc63df0821d35`):** its string tables changed their type to `keyedhash` maps, the dependency list names it and a test was added; a type declaration has no mutant.
 
 **No-panic sweep 2026-12-22.** Every pub entry point (`free`, `Store.get`/`put`/`delete`, `Memory`, `service.getFrom`/`putInto`/`deleteFrom`, `dbus.socketPath`, `Body`, `Cursor`, `Message.deinit`, `Bus` `open`/`refusal`/`call`/`ask`/`signal`) was read. What a peer or a file sends surfaces as an error, a failed write is reported, and the error paths wipe the message and the buffers. No source changed.
 
@@ -166,7 +167,6 @@ The harness writes the conversation with its own encoder and draws only where an
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** The in-memory backend keys its map by service and account names; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 - ~~Search only the default collection~~ — done 2026-12-22 (see *Limits and refusals*); the interop program puts an item
   of the same id into the `session` collection through libsecret.
 - ~~**A store for tests**~~ — done 2026-12-22, see "A store for tests" below.

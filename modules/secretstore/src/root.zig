@@ -20,6 +20,7 @@
 //! `prompt = false` (`error.Locked` then).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const builtin = @import("builtin");
 pub const dbus = @import("dbus.zig");
 const Allocator = std.mem.Allocator;
@@ -32,7 +33,7 @@ pub const meta = .{
     .role = .client,
     .concurrency = .reentrant,
     .model_after = "go-keyring (put, get, delete by service and user over the Secret Service and the Credential Manager), python-keyring",
-    .deps = .{},
+    .deps = .{"keyedhash"},
 };
 
 /// What a secret is kept under.
@@ -151,7 +152,7 @@ pub const Memory = struct {
     gpa: Allocator,
     mutex: std.Io.Mutex = .init,
     /// Key: service, a NUL, account (neither holds a NUL: `checkId`). Value: the secret, owned.
-    map: std.StringHashMapUnmanaged([]u8) = .empty,
+    map: keyedhash.StringMap([]u8) = .empty,
     /// When set, `get`, `put` and `delete` return it, after the checks of the id and the secret.
     fail: ?Error = null,
 
@@ -706,4 +707,28 @@ test "Link.abstract: a name as long as the address holds, and one byte more" {
     try std.testing.expectError(error.Unavailable, service.Link.abstract(&long));
     // nobody listens under this name
     try std.testing.expectError(error.Unavailable, service.Link.abstract("\x00secretstore-nobody-listens"));
+}
+
+test "hash flooding: account names that collide do not make the memory store quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        var whole: [14]u8 = undefined;
+        @memcpy(whole[0..2], "s\x00");
+        @memcpy(whole[2..], k);
+        if (std.hash.Wyhash.hash(0, &whole) & 0xfff == 0) break;
+    };
+    var mem: Memory = .init(gpa);
+    defer mem.deinit();
+    const s = mem.store(std.testing.io);
+    keyedhash.test_compares = 0;
+    for (keys) |*k| try s.put(.{ .service = "s", .account = k }, "label", "secret");
+    try std.testing.expectEqual(@as(usize, n), mem.count());
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

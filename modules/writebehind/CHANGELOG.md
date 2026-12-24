@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** the tables keyed by cache keys (`MapSink`, latest, in-flight, orphans, tombstones, retry) used std's unseeded Wyhash. A client that chooses cache keys could make writes quadratic; they use `keyedhash` now. The order in which keys without an order guarantee are flushed now differs between processes.
 - **2026-12-23** — **BREAKING:** `RecoverError` gains `WalReadFailed`: `recover` reported success when the WAL could not be read, with records still pending. **Fix:** the same failure in a flush no longer drops the key's bookkeeping; `put`/`del` can no longer fail after their record is durable (an `OutOfMemory` now means nothing was written); a cancellation ends the waits of `put`/`del` back-pressure and of `flushAll` and stays pending instead of being swallowed.
 - **2026-12-22** — **Fix:** `SqlSink.writeBatch` rolls back after a failed COMMIT (later writes could be acked inside a transaction that was never committed); `get` no longer caches the sink's old value while a newer write of the key waits outside the cache. **BEHAVIOURAL:** a sink value the cache does not admit is returned by `get` instead of `null`; `recover` called while flushes are in flight flushes everything in order.
 - **2026-12-15** — Not visible from outside the module: a whole-module mutation run added tests only (batching, back-pressure, coalescing, failure paths); `src` behaviour is unchanged.

@@ -39,6 +39,7 @@
 //! delay ends.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const types = @import("types.zig");
 
 const Instant = types.Instant;
@@ -93,7 +94,8 @@ pub fn RateLimitingQueue(comptime Key: type) type {
         opts: Options,
         slots: []Slot,
         heap: []u32,
-        index: std.AutoHashMapUnmanaged(Key, u32),
+        index: types.KeyIndex(Key),
+        index_ctx: types.KeyContext(Key),
         free_head: u32,
         queue_head: u32,
         queue_tail: u32,
@@ -108,9 +110,10 @@ pub fn RateLimitingQueue(comptime Key: type) type {
             errdefer gpa.free(slots);
             const heap = try gpa.alloc(u32, opts.capacity);
             errdefer gpa.free(heap);
-            var index: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+            var index: types.KeyIndex(Key) = .empty;
             errdefer index.deinit(gpa);
-            try index.ensureTotalCapacity(gpa, opts.capacity);
+            const index_ctx: types.KeyContext(Key) = .{ .key = .local() };
+            try index.ensureTotalCapacityContext(gpa, opts.capacity, index_ctx);
             for (slots, 0..) |*s, i| {
                 s.* = .{
                     .key = undefined,
@@ -133,6 +136,7 @@ pub fn RateLimitingQueue(comptime Key: type) type {
                 .slots = slots,
                 .heap = heap,
                 .index = index,
+                .index_ctx = index_ctx,
                 // With no capacity there is no free slot: every add is
                 // `AtCapacity`.
                 .free_head = if (opts.capacity == 0) nil else 0,
@@ -183,7 +187,7 @@ pub fn RateLimitingQueue(comptime Key: type) type {
         /// second copy of a key that is merely queued; that is a misuse here,
         /// not a way to break the no-duplicates rule).
         pub fn done(self: *Self, key: Key) void {
-            const idx = self.index.get(key) orelse return;
+            const idx = self.index.getContext(key, self.index_ctx) orelse return;
             const s = &self.slots[idx];
             if (!s.processing) return;
             s.processing = false;
@@ -230,13 +234,13 @@ pub fn RateLimitingQueue(comptime Key: type) type {
         /// place in the queue is untouched. Call it when processing succeeded,
         /// so that a key holding only a failure count frees its slot.
         pub fn forget(self: *Self, key: Key) void {
-            const idx = self.index.get(key) orelse return;
+            const idx = self.index.getContext(key, self.index_ctx) orelse return;
             self.slots[idx].failures = 0;
             self.release(idx);
         }
 
         pub fn numRequeues(self: *const Self, key: Key) u32 {
-            const idx = self.index.get(key) orelse return 0;
+            const idx = self.index.getContext(key, self.index_ctx) orelse return 0;
             return self.slots[idx].failures;
         }
 
@@ -299,7 +303,7 @@ pub fn RateLimitingQueue(comptime Key: type) type {
         }
 
         fn slotFor(self: *Self, key: Key) types.Error!u32 {
-            if (self.index.get(key)) |idx| return idx;
+            if (self.index.getContext(key, self.index_ctx)) |idx| return idx;
             if (self.free_head == nil) return types.Error.AtCapacity;
             const idx = self.free_head;
             const s = &self.slots[idx];
@@ -318,7 +322,7 @@ pub fn RateLimitingQueue(comptime Key: type) type {
                 .failures = 0,
                 .used = true,
             };
-            self.index.putAssumeCapacityNoClobber(key, idx);
+            self.index.putAssumeCapacityNoClobberContext(key, idx, self.index_ctx);
             self.tracked += 1;
             return idx;
         }
@@ -327,7 +331,7 @@ pub fn RateLimitingQueue(comptime Key: type) type {
         fn release(self: *Self, idx: u32) void {
             const s = &self.slots[idx];
             if (s.dirty or s.processing or s.queued or s.waiting or s.failures != 0) return;
-            _ = self.index.remove(s.key);
+            _ = self.index.removeContext(s.key, self.index_ctx);
             s.used = false;
             s.next = self.free_head;
             self.free_head = idx;
@@ -460,7 +464,7 @@ pub fn RateLimitingQueue(comptime Key: type) type {
                 }
                 if (s.waiting) {
                     w += 1;
-                    std.debug.assert(self.heap[s.heap_pos] == self.index.get(s.key).?);
+                    std.debug.assert(self.heap[s.heap_pos] == self.index.getContext(s.key, self.index_ctx).?);
                 }
                 std.debug.assert(s.dirty or s.processing or s.queued or s.waiting or s.failures != 0);
             }
@@ -1151,4 +1155,23 @@ test "sweep: capacity 0 refuses every add" {
     try std.testing.expectError(error.AtCapacity, q.addRateLimited(1, 0));
     try std.testing.expect(q.get(0) == .empty);
     q.assertInvariants();
+}
+
+test "hash flooding: object keys that collide do not make the queue quadratic" {
+    const gpa = std.testing.allocator;
+    // Integers std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    var keys: [n]u64 = undefined;
+    var i: u64 = 0;
+    for (&keys) |*k| while (true) {
+        k.* = i;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, std.mem.asBytes(k)) & 0xfff == 0) break;
+    };
+    var q = try RateLimitingQueue(u64).init(gpa, .{ .capacity = n });
+    defer q.deinit();
+    keyedhash.test_compares = 0;
+    for (keys) |k| try q.add(k);
+    for (keys) |k| try q.add(k);
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

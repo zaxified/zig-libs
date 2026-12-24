@@ -34,6 +34,7 @@
 //! (`Options.shrink_min_pages`). What is still open is in SPEC.md's backlog.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 const kv = @import("kv");
 
@@ -52,7 +53,7 @@ pub const meta = .{
     // design). Reader/writer coordination safety = the gated reclaim invariant.
     .concurrency = .single_owner,
     .model_after = "LMDB / BoltDB (COW B-tree, meta double-buffer); VOPR = TigerBeetle",
-    .deps = .{ "kv", "crc32" },
+    .deps = .{ "kv", "crc32", "keyedhash" },
 };
 
 const format = @import("format.zig");
@@ -559,7 +560,7 @@ pub const LockPolicy = enum {
 const ChangeLog = struct {
     list: std.ArrayList(core.Change) = .empty,
     /// key -> position in `list` of its LATEST change, for `list[0..indexed]`.
-    index: std.StringHashMapUnmanaged(usize) = .empty,
+    index: keyedhash.StringMap(usize) = .empty,
     indexed: usize = 0,
 
     const linear_max = 16;
@@ -5621,4 +5622,24 @@ test "a commit that would merge a node with a sibling of another kind finds the 
         defer db.close();
         try testing.expectError(error.Corrupt, db.del("a"));
     }
+}
+
+test "hash flooding: changed keys that collide do not make the change index quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    var log: ChangeLog = .{};
+    defer log.deinit(gpa);
+    for (keys) |*k| try log.append(gpa, .{ .del = k });
+    keyedhash.test_compares = 0;
+    for (keys) |*k| try std.testing.expect(log.latest(gpa, k) != null);
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

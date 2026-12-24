@@ -64,6 +64,7 @@
 //! deliberately-deferred list.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 
 const ramcache = @import("ramcache");
@@ -81,7 +82,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .threadsafe, // internally synchronized (SpinLock + std.Io futex)
     .model_after = "Go singleflight + Caffeine LoadingCache over a W-TinyLFU store",
-    .deps = .{"ramcache"},
+    .deps = .{ "ramcache", "keyedhash" },
 };
 
 // ── loader abstraction ──────────────────────────────────────────────────────
@@ -280,7 +281,7 @@ pub const Cache = struct {
 
     lock: SpinLock = .{},
     store: ramcache.Cache,
-    in_flight: std.StringHashMapUnmanaged(*Call) = .empty,
+    in_flight: keyedhash.StringMap(*Call) = .empty,
     /// Live generation for `ramcache`'s generation axis. Starts at 1 (nonzero,
     /// so entries are generation-tied and `invalidateAll` can shadow them);
     /// bumped by `invalidateAll`.
@@ -565,7 +566,7 @@ pub const Cache = struct {
         };
         defer self.gpa.free(ttls);
         @memset(slots, .resolved);
-        var first: std.StringHashMapUnmanaged(usize) = .empty;
+        var first: keyedhash.StringMap(usize) = .empty;
         defer first.deinit(self.gpa);
 
         // Phase 1 (locked): serve hits, join in-flight loads, register leads.
@@ -1728,7 +1729,7 @@ test "max_entries bounds the store" {
 test "meta is well-formed" {
     try testing.expect(meta.platform == .any);
     try testing.expect(meta.concurrency == .threadsafe);
-    try testing.expect(meta.deps.len == 1);
+    try testing.expect(meta.deps.len == 2);
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
@@ -1996,4 +1997,41 @@ test "getAll: a key already in flight is awaited via its Call, not loaded again"
     c.lock.lock();
     c.releaseLocked(call);
     c.lock.unlock();
+}
+
+test "hash flooding: batch keys that collide do not make getAll quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    const Bulk = struct {
+        fn load(_: ?*anyopaque, _: []const []const u8, out: []LoadOutcome) anyerror!void {
+            @memset(out, .missing);
+        }
+    };
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var c = Cache.init(gpa, .{
+        .io = rig.threaded.io(),
+        .loader = rig.ldr.loader(),
+        .bulk_loader = .{ .load = Bulk.load },
+        .clock = rig.clock.clock(),
+        .max_bytes = 1 << 20,
+        .max_entries = 64,
+    });
+    defer c.deinit();
+    var batch: [n][]const u8 = undefined;
+    for (&batch, keys) |*b, *k| b.* = k;
+    keyedhash.test_compares = 0;
+    const got = try c.getAll(&batch);
+    c.freeAll(got);
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

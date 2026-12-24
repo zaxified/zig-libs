@@ -14,6 +14,10 @@ neither comes from keyedhash nor names it in its own declaration. Local aliases
 
 A text match, not a type check: a table reached through another module's alias,
 `std.process.Environ.Map` and a table of one's own are not seen.
+
+A keyed map whose ids are validated UTF-8 before they reach it has no counting
+test (no seed-independent Wyhash collision is valid UTF-8): this check is the
+only thing that keeps such a map from going back to std's.
 """
 
 import pathlib

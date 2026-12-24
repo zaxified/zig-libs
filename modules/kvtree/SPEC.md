@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — a damaged file (1 to 8 bytes flipped in one random non-meta page, or anywhere in the file; 3 000 trials each, one process per trial): kvtree panicked, crashed or hung in 0 of 6 000, read through plain `FsStorage` and again through `FsStorage.initMmap`; bbolt v1.5.0 panicked in 234 (slice bounds, SIGSEGV in its mmap), LMDB 0.9.31 crashed in 292 (238 SIGSEGV, 54 SIGBUS). None of the three detects most such damage — node pages carry no checksum on any side — so the lead is "a damaged file never takes the process down", not detection (`tools/corrupt_probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (565/616, 51 eq) · src 587dc9f21565147d
+**Audit:** review 2026-11-12 · mutation 2026-11-25 (565/616, 51 eq) · src 22b0f888ee311339
 
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, KVTREE_FUZZ) · ct n/a — B-tree store (keyword review, 2026-10-07) · panic 2026-10-29 (every page offset/length/count/child id checked at its point of use → `Corrupt`, descent depth-capped, forged metas refused at open, cursor left unpositioned after an error)
@@ -391,6 +391,7 @@ test runs for real, no skips). Test classes:
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 18 mutants, 16 killed, 2 equivalent (cost-only: the index and the linear scan return
   the same change), 0 open. New tests: a bucket deleted and created again, OOM while building the index.
+- **Source re-pin 2026-12-23 (no run, `587dc9f21565147d` → `22b0f888ee311339`):** its string tables changed their type to `keyedhash` maps, the dependency list names it and a test was added; a type declaration has no mutant.
 
 ## Open
 
@@ -426,7 +427,6 @@ library). Cross-process: one writer per store (an exclusive `flock` on `<path>.l
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** The change index is keyed by the stored keys; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 None open.
 
 ## Anchoring

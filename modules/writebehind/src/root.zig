@@ -94,6 +94,7 @@
 //! path is used, never a `Submitter` handle.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 
 const ramcache = @import("ramcache");
@@ -118,7 +119,7 @@ pub const meta = .{
     // flush concurrency is an internal detail provided by the worker pool.
     .concurrency = .single_owner,
     .model_after = "write-back cache (Caffeine writeBehind / a DB buffer pool) over a durable WAL",
-    .deps = .{ "ramcache", "workerpool", "jobqueue", "kvtree" },
+    .deps = .{ "ramcache", "workerpool", "jobqueue", "kvtree", "keyedhash" },
 };
 
 // ── re-exported storage seam ────────────────────────────────────────────────
@@ -269,7 +270,7 @@ pub const KvtreeSink = struct {
 /// a legitimate volatile lower tier. Owns copies of every key/value.
 pub const MapSink = struct {
     gpa: Allocator,
-    map: std.StringHashMapUnmanaged([]u8) = .empty,
+    map: keyedhash.StringMap([]u8) = .empty,
     lock: SpinLock = .{},
 
     pub fn init(gpa: Allocator) MapSink {
@@ -551,7 +552,7 @@ pub const Coordinator = struct {
     /// `Options.coalesce_writes`: per key, the WAL id of its newest record
     /// (owns keys). Dropped when the key is fully flushed.
     coalesce: bool,
-    latest: std.StringHashMapUnmanaged(jobqueue.JobId) = .empty,
+    latest: keyedhash.StringMap(jobqueue.JobId) = .empty,
 
     /// Records the WAL gave up on (dead-lettered) because the sink kept
     /// rejecting them. Only ever non-zero when a finite `max_flush_attempts`
@@ -576,20 +577,20 @@ pub const Coordinator = struct {
     /// Keys with a flush currently in flight (single-flight per key → per-key
     /// ordering → LWW), each with the task submitted for it (so a teardown
     /// that drops queued jobs can free their tasks). Owns its key strings.
-    in_flight: std.StringHashMapUnmanaged(*FlushTask) = .empty,
+    in_flight: keyedhash.StringMap(*FlushTask) = .empty,
     /// Dirty keys evicted from the cache before being flushed (the `on_evict`
     /// safety net): their WAL records are still durable, so the flusher must
     /// revisit them even though the cache no longer lists them dirty. Owns keys.
-    orphans: std.StringHashMapUnmanaged(void) = .empty,
+    orphans: keyedhash.StringMap(void) = .empty,
     /// Keys deleted but possibly still cached — `get` returns `null` for these
     /// so a `del` is visible immediately. Cleared by a later `put`. Owns keys.
-    tombstones: std.StringHashMapUnmanaged(void) = .empty,
+    tombstones: keyedhash.StringMap(void) = .empty,
     /// Keys whose last flush failed, each with the `mono` time before which it
     /// is not retried (`retry_backoff_ns`). Their record is back in the WAL and
     /// visible; this is what holds them (and every later record of the key)
     /// back. An entry past its time is dropped when the key is next selected.
     /// Owns keys.
-    retry_at: std.StringHashMapUnmanaged(u64) = .empty,
+    retry_at: keyedhash.StringMap(u64) = .empty,
     /// Leases this coordinator still holds (the records are leased, so
     /// invisible to every dequeue): synchronous rejections kept for the rest
     /// of a `flushAll` pass, records whose `nack` failed, and records whose
@@ -1725,22 +1726,22 @@ pub const Coordinator = struct {
     }
 
     // owned-key-set helpers
-    fn addKeySet(self: *Coordinator, m: *std.StringHashMapUnmanaged(void), key: []const u8) !void {
+    fn addKeySet(self: *Coordinator, m: *keyedhash.StringMap(void), key: []const u8) !void {
         if (m.contains(key)) return;
         const dup = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(dup);
         try m.put(self.gpa, dup, {});
     }
-    fn removeKeySet(self: *Coordinator, m: *std.StringHashMapUnmanaged(void), key: []const u8) void {
+    fn removeKeySet(self: *Coordinator, m: *keyedhash.StringMap(void), key: []const u8) void {
         if (m.fetchRemove(key)) |kv| self.gpa.free(kv.key);
     }
-    fn freeKeySet(self: *Coordinator, m: *std.StringHashMapUnmanaged(void)) void {
+    fn freeKeySet(self: *Coordinator, m: *keyedhash.StringMap(void)) void {
         var it = m.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         m.deinit(self.gpa);
     }
     /// Put `key` into `m`, reporting whether this call added it.
-    fn reserveKey(self: *Coordinator, m: *std.StringHashMapUnmanaged(void), key: []const u8) !bool {
+    fn reserveKey(self: *Coordinator, m: *keyedhash.StringMap(void), key: []const u8) !bool {
         if (m.contains(key)) return false;
         try self.addKeySet(m, key);
         return true;
@@ -2910,7 +2911,7 @@ test "flushOneSync: a key's next record is flushed, not leased and dropped" {
 test "meta is well-formed" {
     try testing.expect(meta.platform == .posix);
     try testing.expect(meta.concurrency == .single_owner);
-    try testing.expectEqual(@as(usize, 4), meta.deps.len);
+    try testing.expectEqual(@as(usize, 5), meta.deps.len);
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
@@ -6002,4 +6003,28 @@ test "sweep: a read while the only trace of a write is its flight does not cache
     hs.open.store(true, .release);
     try c.flushAll();
     try testing.expectEqualStrings("new", (try c.get("k")).?);
+}
+
+test "hash flooding: cache keys that collide do not make writes quadratic" {
+    const gpa = std.testing.allocator;
+    // Strings std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 1000;
+    const keys = try gpa.create([n][12]u8);
+    defer gpa.destroy(keys);
+    var i: u64 = 0;
+    for (keys) |*k| while (true) {
+        _ = std.mem.print(k, "{x:0>12}", .{i}) catch unreachable;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, k) & 0xfff == 0) break;
+    };
+    var rig: Rig = undefined;
+    rig.init();
+    defer rig.deinit();
+    var c = try rig.open(0);
+    defer c.deinit();
+    keyedhash.test_compares = 0;
+    for (keys) |*k| try c.put(k, "v");
+    try c.flushAll();
+    try std.testing.expectEqual(@as(usize, n), rig.sink.count());
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }
