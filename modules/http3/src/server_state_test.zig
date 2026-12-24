@@ -166,16 +166,6 @@ fn lost(s: *harness.Seen) ?u62 {
 /// A client without clocks of its own.
 const patient: session.Limits = .{ .stuck_reader = 0, .body_timeout = 0 };
 
-/// The bound of a loop that waits for something.
-const Patience = struct {
-    left: u32 = 2_000_000,
-
-    fn spend(p: *Patience) !void {
-        if (p.left == 0) return error.NeverHappens;
-        p.left -= 1;
-    }
-};
-
 fn tight(comptime T: type) T.Config {
     return .{ .stream_buffer = 2048, .connection_buffer = 16 * 1024 };
 }
@@ -390,9 +380,9 @@ test "a client that takes nothing is given up after a minute, one that takes a l
         const id = try r.request(&to("/endless"), true);
         try r.until(&p.entered, 1);
         const c = &r.conn;
-        var patience: Patience = .{};
+        const patience: harness.Watchdog = .start();
         while (c.outs.items.len == 0 or c.outs.items[0].stuck_since == null or c.outs.items[0].held <= 10_000 - server.min_share) {
-            try patience.spend();
+            try r.within(&patience);
             _ = try r.turn();
         }
         try r.sound();
@@ -405,14 +395,14 @@ test "a client that takes nothing is given up after a minute, one that takes a l
             var buf: [4000]u8 = undefined;
             const before = c.outs.items[0].stuck_since;
             while (c.outs.items[0].stuck_since == before) {
-                try patience.spend();
+                try r.within(&patience);
                 _ = r.h.ses(.client).readBody(r.h.t(.client), id, &buf, r.h.now) catch 0;
                 _ = try r.turn();
             }
         }
         // After `.again` the deadline is now.
         while (c.outs.items[0].stuck_since == null or r.turn_was == .again) {
-            try patience.spend();
+            try r.within(&patience);
             _ = try r.turn();
         }
         try testing.expectEqual(c.outs.items[0].stuck_since.? + 60 * second, c.nextDeadline().?);
@@ -421,7 +411,7 @@ test "a client that takes nothing is given up after a minute, one that takes a l
         try testing.expectEqual(@as(u32, 0), p.left.load(.acquire));
         // A refused write may still have taken a few in between, and the minute begins anew.
         while (p.left.load(.acquire) == 0) {
-            try patience.spend();
+            try r.within(&patience);
             if (c.nextDeadline()) |at| r.h.now = @max(r.h.now, at);
             _ = try r.turn();
         }
@@ -554,9 +544,9 @@ test "requests without a handler do not keep the window from the one that runs" 
         var sent: [4]usize = @splat(0);
         for (&waiting) |*id| id.* = try r.request(&postTo("/up"), false);
         // All heads first: one cut short by a window the others filled would run out of its own time.
-        var patience: Patience = .{};
+        const patience: harness.Watchdog = .start();
         for (waiting) |id| while (r.conn.find(@backingInt(id)) == null) {
-            try patience.spend();
+            try r.within(&patience);
             _ = try r.turn();
         };
         for (0..200) |_| {
@@ -780,9 +770,9 @@ test "octets for others that come in, and a handler with nothing more to read, l
     try testing.expectEqual(@as(?u62, null), lost(r.seen(waits)));
     // From here `slow` has read all there is and wants more.
     p.go.store(true, .release);
-    var patience: Patience = .{};
+    const patience: harness.Watchdog = .start();
     while (true) {
-        try patience.spend();
+        try r.within(&patience);
         r.conn.gate.lock();
         defer r.conn.gate.unlock();
         if (r.conn.jobs.getPtr(@backingInt(slow)).?.owed == 0) break;
@@ -933,38 +923,48 @@ test "a transport that stopped receiving is asked again once its octets are take
     // One message fills the buffer: a frame whose body is all the handler may have at once, and the
     // header of the next. That header alone keeps the transport from receiving, and taking it is no
     // event.
+    //
+    // `sleepy`: the owner is driven only when it has a reason, so a wake that is lost ends the test.
     const T = SocketModel;
-    var p: Probe = .{};
-    defer p.deinit();
-    var r: Rig(T) = undefined;
-    var o = p.options();
-    o.stream_request = always;
-    o.max_unread_stream = 394;
-    try r.init(.{
-        .options = o,
-        .client = patient,
-        .config = .{ .stream_buffer = 400, .message = 400, .connection_buffer = 4096, .luck = false },
-        .threads = true,
-    });
-    defer r.deinit();
-    const id = try r.request(&postTo("/up"), false);
-    try r.until(&p.entered, 1);
-    const q = r.h.t(.client);
-    var one: [400]u8 = @splat('f');
-    one[0..3].* = "\x00\x41\x8a".*;
-    one[397..].* = "\x00\x41\x2c".*;
-    const rest: [300]u8 = @splat('r');
-    try testing.expectEqual(@as(usize, 400), try q.write(id, &one));
-    try testing.expectEqual(@as(usize, 300), try q.write(id, &rest));
-    try q.finish(id);
-    for (0..100_000) |_| {
-        if (r.seen(id).ended) break;
-        if (!try r.turn()) std.Thread.yield() catch {};
+    for ([_]bool{ false, true }) |sleepy| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.stream_request = always;
+        o.max_unread_stream = 394;
+        try r.init(.{
+            .options = o,
+            .client = patient,
+            .config = .{ .stream_buffer = 400, .message = 400, .connection_buffer = 4096, .luck = false },
+            .threads = true,
+        });
+        defer r.deinit();
+        const id = try r.request(&postTo("/up"), false);
+        try r.until(&p.entered, 1);
+        const q = r.h.t(.client);
+        var one: [400]u8 = @splat('f');
+        one[0..3].* = "\x00\x41\x8a".*;
+        one[397..].* = "\x00\x41\x2c".*;
+        const rest: [300]u8 = @splat('r');
+        try testing.expectEqual(@as(usize, 400), try q.write(id, &one));
+        try testing.expectEqual(@as(usize, 300), try q.write(id, &rest));
+        try q.finish(id);
+        errdefer std.debug.print("sleepy {}: entered {d}, left {d}, {d} of 694 octets back at the client, awake {}, wakes {d}\n", .{ sleepy, p.entered.load(.acquire), p.left.load(.acquire), r.seen(id).body.items.len, r.awake, r.wakes.load(.acquire) });
+        const patience: harness.Watchdog = .start();
+        while (p.left.load(.acquire) == 0 or !r.seen(id).ended) {
+            try r.within(&patience);
+            const any = if (sleepy) try r.sleepyTurn() else try r.turn();
+            if (!any) std.Thread.yield() catch {};
+            if (lost(r.seen(id))) |c| {
+                std.debug.print("the client was told {d}\n", .{c});
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expectEqual(@as(usize, 694), r.seen(id).body.items.len);
+        try r.run();
+        try testing.expectEqual(@as(u32, 1), p.left.load(.monotonic));
     }
-    try testing.expect(r.seen(id).ended);
-    try testing.expectEqual(@as(usize, 694), r.seen(id).body.items.len);
-    try r.run();
-    try testing.expectEqual(@as(u32, 1), p.left.load(.monotonic));
 }
 
 test "a body the server collects has a minute between its octets" {
@@ -1436,9 +1436,9 @@ test "the connection ends under handlers that wait" {
         const events = try r.request(&to("/events"), true);
         _ = events;
         try r.until(&p.entered, 3);
-        var patience: Patience = .{};
+        const patience: harness.Watchdog = .start();
         while (p.opened.items.len == 0) {
-            try patience.spend();
+            try r.within(&patience);
             _ = try r.turn();
         }
         switch (by) {
@@ -1449,7 +1449,7 @@ test "the connection ends under handlers that wait" {
         }
         try r.until(&p.left, 3);
         while (r.drive() != .done) {
-            try patience.spend();
+            try r.within(&patience);
             std.Thread.yield() catch {};
         }
         try testing.expectEqual(@as(u32, 2), p.failed.load(.monotonic));

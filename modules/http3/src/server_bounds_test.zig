@@ -94,7 +94,9 @@ test "answers nobody takes: a share for every stream, and no more than that abov
         for (&ids) |*id| id.* = try r.request(&get, true);
         try r.until(&s.entered, many);
         // Until each has its share: whoever came first does not starve the last.
-        for (0..200_000) |_| {
+        const patience: harness.Watchdog = .start();
+        while (true) {
+            try r.within(&patience);
             if (!try r.turn()) std.Thread.yield() catch {};
             r.conn.gate.lock();
             defer r.conn.gate.unlock();
@@ -104,7 +106,7 @@ test "answers nobody takes: a share for every stream, and no more than that abov
                 // Nobody is told of less room than a share.
                 if (o.held == 0) break;
             } else break;
-        } else return error.Starved;
+        }
         try testing.expectEqual(@as(u32, 0), s.left.load(.acquire));
         try r.sound();
         // The client begins to read; the rest of each comes.
@@ -215,9 +217,9 @@ test "streams that begin anew after refused early data end the handlers of the o
     try testing.expectEqual(@as(usize, 1), r.conn.jobs.count());
     s.go.store(true, .release);
     try r.until(&s.left, 1);
-    var turns: u32 = 0;
-    while (r.conn.outs.items.len != 0) : (turns += 1) {
-        if (turns == 1_000_000) return error.NeverHappens;
+    const patience: harness.Watchdog = .start();
+    while (r.conn.outs.items.len != 0) {
+        try r.within(&patience);
         _ = r.drive();
         std.Thread.yield() catch {};
     }

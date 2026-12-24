@@ -90,6 +90,20 @@ pub fn late() void {
     for (0..n) |_| std.Thread.yield() catch {};
 }
 
+/// For a loop that waits for a thread: it ends by the wall clock. A number of turns says nothing on a
+/// machine that has other work for its cores. See `Rig.within`.
+pub const Watchdog = struct {
+    started: std.Io.Timestamp,
+
+    pub fn start() Watchdog {
+        return .{ .started = std.Io.Clock.awake.now(std.testing.io) };
+    }
+
+    fn over(w: *const Watchdog) bool {
+        return w.started.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() >= 20_000;
+    }
+};
+
 pub fn Rig(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -105,6 +119,10 @@ pub fn Rig(comptime T: type) type {
         auto: bool = true,
         /// The connection is left alone.
         asleep: bool = false,
+        /// Of `sleepyTurn`: there is a reason to drive, and what was seen when it was last looked for.
+        awake: bool = true,
+        wakes_seen: u32 = 0,
+        kernel_seen: u64 = 0,
 
         pub const Setup = struct {
             options: server.Options,
@@ -126,6 +144,9 @@ pub fn Rig(comptime T: type) type {
             r.wakes = .init(0);
             r.auto = true;
             r.asleep = false;
+            r.awake = true;
+            r.wakes_seen = 0;
+            r.kernel_seen = 0;
             r.turn_was = .wait;
             r.tasks = .{ .gpa = gpa, .threads = setup.threads, .io = setup.io };
             try r.h.init(gpa, .{ .client = setup.client, .server = null, .seed = setup.seed, .config = setup.config });
@@ -145,7 +166,7 @@ pub fn Rig(comptime T: type) type {
 
         fn woken(ctx: ?*anyopaque) void {
             const r: *Self = @ptrCast(@alignCast(ctx));
-            _ = r.wakes.fetchAdd(1, .monotonic);
+            _ = r.wakes.fetchAdd(1, .release);
         }
 
         pub fn deinit(r: *Self) void {
@@ -175,37 +196,71 @@ pub fn Rig(comptime T: type) type {
             return progress;
         }
 
+        /// `turn` drives the server whether it has a reason or not, so nothing it does can show that a
+        /// wake was lost. Here the owner sleeps: it drives when octets of the client came, when
+        /// `Options.wake` was called, after `.again`, and at the deadline. It does not learn that a
+        /// client made room for octets: an answer has to fit into the transport.
+        pub fn sleepyTurn(r: *Self) !bool {
+            var progress = try r.h.serve(.client);
+            if (r.h.pair.step()) r.awake = true;
+            if (T == @import("socket_model.zig").SocketModel) {
+                if (r.h.pair.client.in_kernel != r.kernel_seen) r.awake = true;
+            }
+            const wakes = r.wakes.load(.acquire);
+            if (wakes != r.wakes_seen) r.awake = true;
+            r.wakes_seen = wakes;
+            if (r.conn.nextDeadline()) |at| if (at <= r.h.now) {
+                r.awake = true;
+            };
+            if (!r.awake) return progress;
+            progress = true;
+            // As the loop in `server.zig` has it: a look at `wanted` before the owner sleeps.
+            r.awake = r.drive() == .again or r.conn.wanted();
+            if (T == @import("socket_model.zig").SocketModel) r.kernel_seen = r.h.pair.client.in_kernel;
+            return progress;
+        }
+
+        /// In a loop that waits for a thread, each time around. After 20 s: how things stand, and an
+        /// error.
+        pub fn within(r: *Self, w: *const Watchdog) !void {
+            if (!w.over()) return;
+            r.dump();
+            return error.NeverHappens;
+        }
+
         /// Until nothing moves and no handler runs.
         pub fn run(r: *Self) !void {
             var quiet: u32 = 0;
-            for (0..2_000_000) |_| {
+            var busy: u32 = 0;
+            var waits: ?Watchdog = null;
+            while (quiet < 4) {
                 if (try r.turn()) {
                     quiet = 0;
-                    continue;
-                }
-                if (r.tasks.running.load(.acquire) != 0) {
+                    waits = null;
+                    busy += 1;
+                    if (busy == 2_000_000) return error.NeverEnds;
+                } else if (r.tasks.running.load(.acquire) != 0) {
                     quiet = 0;
+                    if (waits) |*w| try r.within(w) else waits = .start();
                     std.Thread.yield() catch {};
-                    continue;
-                }
-                quiet += 1;
-                if (quiet == 4) return;
+                } else quiet += 1;
             }
-            return error.NeverEnds;
         }
 
         /// Turns until `flag` is at least `n`: a handler on a thread got that far.
         pub fn until(r: *Self, flag: *const std.atomic.Value(u32), n: u32) !void {
-            for (0..5_000_000) |_| {
-                if (flag.load(.acquire) >= n) return;
+            const w: Watchdog = .start();
+            while (flag.load(.acquire) < n) {
+                try r.within(&w);
                 if (!try r.turn()) std.Thread.yield() catch {};
             }
-            return error.NeverHappens;
         }
 
         /// Turns until the handler of `id` has read octets, and all there are: now it waits for more.
         pub fn hungry(r: *Self, id: StreamId) !void {
-            for (0..5_000_000) |_| {
+            const w: Watchdog = .start();
+            while (true) {
+                try r.within(&w);
                 _ = try r.turn();
                 {
                     r.conn.gate.lock();
@@ -216,7 +271,6 @@ pub fn Rig(comptime T: type) type {
                 }
                 std.Thread.yield() catch {};
             }
-            return error.NeverHappens;
         }
 
         /// Lets `ns` pass, then runs.
@@ -234,14 +288,17 @@ pub fn Rig(comptime T: type) type {
         pub fn send(r: *Self, id: StreamId, bytes: []const u8, end: bool) !void {
             var at: usize = 0;
             var stuck: u32 = 0;
+            var waits: ?Watchdog = null;
             while (true) {
                 const n = try r.h.ses(.client).sendData(r.h.t(.client), id, bytes[at..], end, r.h.now);
                 at += n;
                 if (at == bytes.len) return;
                 stuck = if (n == 0) stuck + 1 else 0;
-                if (stuck == @as(u32, if (r.tasks.threads) 5_000_000 else 1000)) return error.PeerTakesNothing;
-                // A handler on a thread makes room when it gets to run.
-                if (r.tasks.threads) std.Thread.yield() catch {};
+                if (r.tasks.threads) {
+                    // A handler on a thread makes room when it gets to run.
+                    if (n != 0) waits = null else if (waits) |*w| try r.within(w) else waits = .start();
+                    std.Thread.yield() catch {};
+                } else if (stuck == 1000) return error.PeerTakesNothing;
                 _ = try r.turn();
             }
         }
@@ -283,7 +340,7 @@ pub fn Rig(comptime T: type) type {
             const c = &r.conn;
             const p = std.debug.print;
             p("  server: phase {t}, left {}, want {}, look {}, attended {}, attentive {}, inflight {}, staged {}, unread {}, reads_wait {}, deadline {?d}, now {d}\n", .{ c.phase, c.left, c.wanted(), c.look, c.attended, c.attentive, c.gate.inflight, c.staged_total, c.unread_total, c.reads_wait, c.nextDeadline(), r.h.now });
-            for (c.outs.items) |o| p("  out {d}: over {}, read_over {}, ended {}, fin {}, fin_given {}, dirty {}, blocked {}, waits {}, held {d}, staged {d}, room_wanted {}, more_body {}, held_back {}, detached {}, job {}\n", .{ o.id, o.over, o.read_over, o.ended, o.fin, o.fin_given, o.dirty, o.blocked, o.sent < o.sending.items.len, o.held, o.staged.items.len, o.room_wanted, o.more_body, o.held_back, o.detached, c.jobs.contains(o.id) });
+            for (c.outs.items) |o| p("  out {d}: over {}, read_over {}, ended {}, fin {}, fin_given {}, dirty {}, blocked {}, waits {}, held {d}, staged {d}, room_wanted {}, more_body {}, held_back {}, detached {}, reads {d}, job {}\n", .{ o.id, o.over, o.read_over, o.ended, o.fin, o.fin_given, o.dirty, o.blocked, o.sent < o.sending.items.len, o.held, o.staged.items.len, o.room_wanted, o.more_body, o.held_back, o.detached, o.reads, c.jobs.contains(o.id) });
             for (c.jobs.keys(), c.jobs.values()) |id, *j| p("  job {d}: complete {}, dispatched {}, streaming {}, rst {}, owed {d}, over_cap {}\n", .{ id, j.complete, j.dispatched, j.streaming, j.rst, j.owed, j.over_cap });
             if (T != @import("socket_model.zig").SocketModel) return;
             const pair = &r.h.pair;

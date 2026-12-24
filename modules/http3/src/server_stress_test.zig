@@ -264,24 +264,28 @@ fn rejections(comptime T: type, rounds: u32) !void {
         id.* = try r.request(&harness.post, false);
         asked[1] = id.*;
         try r.send(id.*, &body, false);
-        for (0..100_000) |_| {
+        var patience: harness.Watchdog = .start();
+        while (true) {
             if (r.conn.find(@backingInt(id.*))) |o| if (o.held_back) break;
-            _ = try r.turn();
-        } else return error.NeverHeldBack;
+            try r.within(&patience);
+            if (!try r.turn()) std.Thread.yield() catch {};
+        }
         const at = prng.random().uintLessThan(u32, 6);
         var turns: u32 = 0;
         const x = r.seen(id.*);
+        patience = .start();
         while (!x.ended and x.reset == null and x.failed == null) : (turns += 1) {
             if (turns == at) try r.send(runs, "g", true);
             r.h.now += 400;
             _ = try r.turn();
-            if (turns > 5_000_000) return error.NeverHappens;
+            try r.within(&patience);
         }
         if (turns <= at) try r.send(runs, "g", true);
-        for (0..5_000_000) |_| {
-            if (r.seen(runs).ended) break;
-            _ = try r.turn();
-        } else return error.NeverHappens;
+        patience = .start();
+        while (!r.seen(runs).ended) {
+            try r.within(&patience);
+            if (!try r.turn()) std.Thread.yield() catch {};
+        }
     }
     try r.run();
     for (waits) |id| {

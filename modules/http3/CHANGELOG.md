@@ -7,6 +7,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 - **2026-12-23** — **BUG FIX:** a client was told the end of a request twice, as `reset` or `end` and then as
   `failed`, when a GOAWAY that did not take the request came behind that end while the request was still being sent.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests of the server that wait for a thread give up after
+  20 s and say how things stand, not after a number of turns; one runs an owner that sleeps until it is woken.
 - **2026-12-23** — **BUG FIX:** `ServerConnection` cancelled a request after 10 s whose head was cut in two by
   a window the server itself kept shut (octets of other requests that wait for a handler). `head_timeout` stands still
   now while octets are left in the transport, for `unread_timeout` at most. **ADDED:** `Session.holdHeads`, for a
