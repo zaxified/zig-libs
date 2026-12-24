@@ -6,7 +6,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-24** — **Fix:** a title alone in its line (`Price list;;;`, a merged cell as LibreOffice exports it) is no
-  longer taken for the header of a text.
+  longer taken for the header of a text. A header found under such lines is a `guess`.
 - **2026-12-24** — **Fix:** `max_columns = maxInt(u32)` panicked, and a large one allocated that many field slices. A
   text wider than `max_columns` is now `LimitExceeded` at `open` also when it has no header.
 - **2026-12-23** — **NEW:** a CSV or XLSX file read as rows of typed cells: a private UTF-8 copy of a text, delimiter,

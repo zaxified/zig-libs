@@ -45,7 +45,8 @@ a window. **Not now:** `.ods`, fixed-width text.
 - **Width of a text:** the count with the most `matching²` per record from its first match on, so a long preamble does
   not decide it.
 - **Header:** the first row with two of the caller's names (one for one column); else, in a text, past the lines with
-  one text at their start when a line with a caption in every column follows them (a merged title, `Price list;;;`);
+  one text at their start when a line with a caption in every column follows them (a merged title, `Price list;;;`;
+  the header is then a `guess`, because a data row with a first cell only looks the same);
   else the first row of the table if it
   has no value in it (digits with separators); else none. A sheet also takes a row of texts with one cell less than
   the table (at least two) when it lies over the rows below and the first full row below it is not texts over values.
@@ -127,6 +128,11 @@ a workbook and two texts written by LibreOffice (`tools/lo_fixtures.py`).
 
 - Not tried against files written by Excel itself. LibreOffice's are (`src/testdata/`); the `xlsx` reader's own corpus
   covers the format.
+- The title rule can be wrong: in a text without a header whose first rows fill the first column only, or under a
+  header that captions the first column only, rows of text are marked `above` and a row of data is taken for the
+  header. It is then a `guess`; the caller's names or `Options.header` decide it.
+- A merged title stays the header when the header under it has an empty caption or one that looks like a value
+  (`;Jan;Feb`, `Item;2024;2025`), with whatever confidence the title line gets.
 - A title of two cells over a text table (`Owner;Jana;;;`) is still taken for the header when it holds no value.
 - Windows: opening a file another program holds was not tried.
 

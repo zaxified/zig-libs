@@ -900,6 +900,62 @@ test "options: a record wider than the first buffer of fields" {
     try testing.expectError(error.LimitExceeded, late.next());
 }
 
+test "text: rows marked away as titles make the header a guess" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // contacts without a header, the first of them with a surname only
+    const contacts = "Novak;;\nDvorak;;\nSvoboda;Jan;Praha\nKral;Petr;777 123 456\n";
+    // a header that captions its first column only
+    const bare_header = "Name;;\nbolt;steel;new\nnut;brass;5\n";
+    const titled = "Price list;;\nName;Qty;Note\nbolt;2;a\n";
+    for ([_][]const u8{ contacts, bare_header, titled }) |bytes| {
+        const s = try f.open(bytes, .{});
+        defer s.deinit();
+        try testing.expect(s.layout.header_row.? > 1);
+        try testing.expectEqual(tabfile.Confidence.guess, s.layout.header_sure);
+    }
+    // nothing marked away: as sure as before
+    const s = try f.open("Name;Qty\nbolt;2\n", .{});
+    defer s.deinit();
+    try testing.expectEqual(tabfile.Confidence.likely, s.layout.header_sure);
+}
+
+fn drain(s: *tabfile.Source) !void {
+    while (try s.next()) |_| {}
+}
+
+fn openAndRead(failing: std.mem.Allocator, f: *Files, options: tabfile.Options) !void {
+    const s = try tabfile.Source.open(failing, io, f.private, options);
+    defer s.deinit();
+    drain(s) catch |e| {
+        // the error is final, and `rewind` leaves a source that can be used
+        try testing.expectError(e, s.next());
+        s.rewind() catch {};
+        drain(s) catch {};
+        return e;
+    };
+    try s.rewind();
+    try drain(s);
+}
+
+test "options: an allocation that fails at any point" {
+    var f: Files = try .init();
+    defer f.deinit();
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("sep=;\nList;;\nName;\"Q\"\"ty\";Note\nbolt;2;\"a\"\"b\"\n");
+    // wider than the first buffer of fields
+    for (0..100) |_| try text.writer.writeAll("\"x\"\"\";");
+    try text.writer.writeAll("x\n");
+    const book = try workbook("", xrow("1", str("A1", "a") ++ str("B1", "b")) ++ xrow("2", num("A2", "1") ++ num("B2", "2")));
+    defer gpa.free(book);
+    for ([_][]const u8{ text.written(), book }) |bytes| {
+        _ = try f.copy(bytes, .{});
+        for ([_]tabfile.Options{ .{}, .{ .known_names = &.{ "name", "note", "a", "b" } }, .{ .header = .none } }) |options|
+            try testing.checkAllAllocationFailures(gpa, openAndRead, .{ &f, options });
+    }
+}
+
 // ── files LibreOffice wrote (`tools/lo_fixtures.py`) ────────────────────────
 
 test "text: a title alone in its line is above the header" {

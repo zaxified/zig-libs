@@ -182,7 +182,8 @@ pub const Source = struct {
                 if (header != null) {
                     s.layout.header_sure = .certain;
                 } else if (start < list.len) {
-                    start = try s.pastTitles(scratch, list, start, columns, d);
+                    const table = start;
+                    start = try s.pastTitles(scratch, list, table, columns, d);
                     var filled = false;
                     var values = false;
                     for (try s.split(scratch, list[start].bytes, d)) |f| {
@@ -198,7 +199,9 @@ pub const Source = struct {
                             } else false;
                             if (found) break true;
                         } else false;
-                        if (!below) s.layout.header_sure = .guess;
+                        // What looks like a title may be a row of data with
+                        // a first cell only: the lines marked away say so.
+                        if (!below or start != table) s.layout.header_sure = .guess;
                     }
                 }
             },
