@@ -281,7 +281,7 @@ simulation rig were joined; neither changes a file of the other, only `root.zig`
 
 ## Loss recovery, congestion control, pacing
 
-`recovery.Recovery(Record)` holds the three packet number spaces and two paths of one connection. It takes "this
+`recovery.Recovery(Record)` holds the three packet number spaces of one connection and its path, two of them during a change of address. It takes "this
 packet left", "this arrived", "this ACK came", "it is now" and answers "so much may leave", "these records are
 acknowledged or lost", "ask me again at". No packet, key or stream is known to it. `Record` (up to 8 octets) is
 whatever the caller needs to find a packet's contents again; the handler gets it back exactly once.
@@ -300,12 +300,13 @@ whatever the caller needs to find a packet's contents again; the handler gets it
   bitmap none, and it is the smallest of the three.
 - **One timer** (`nextTimeout`, `handleTimeout`): loss, probe, the client's unblocking, a delayed ACK, the pacer.
 - **Integers only.** Times saturate at the end of the type and "never" is the end of time.
-- **A path is one struct** (`recovery_path.Path`: round trip, window, pacer, ECN). A second slot is there for path
-  validation; which one is active is an index.
+- **A path is one struct** (`recovery_path.Path`: round trip, window, pacer, ECN). `leavePath` moves it into memory of the caller and begins
+  anew, `returnToPath` brings it back, `replacePath` and `forgetPath` give one up; the packets of a path given up count for no window
+  and no round trip (RFC 9000 §9.4). A connection with one path holds one.
 - **An ACK is refused before it is used.** All ranges are checked first, so a `ProtocolViolation` changed nothing.
   An `OutOfMemory` of the handler is reported after everything was done and told.
 
-`@sizeOf(Recovery(u64))` is about 2.8 KiB, 1 KiB of it the bitmap. The ring comes on top, 32 octets per packet in
+`@sizeOf(Recovery(u64))` is about 2.4 KiB, 1 KiB of it the bitmap. The ring comes on top, 32 octets per packet in
 flight, 256 octets at least.
 
 **Constants.**
@@ -583,10 +584,10 @@ connections of an endpoint and are not in the numbers.
 
 | | Octets | Of these |
 |---|--:|---|
-| idle, client | 7,899 | the object 7,344; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
-| idle, server | 7,748 | the same without a certificate |
+| idle, client | 7,659 | the object 7,104; 8 places of sent packets 256; list of streams 128; name, ALPN and the server's certificate 171 |
+| idle, server | 7,508 | the same without a certificate |
 | **bound held by a test** | **8,192** | a peer's certificate of over 400 octets comes on top; a client's session cache → *Backlog* |
-| server, half open | 33,618 | TLS: joiner 9,220, flight 3,846, object 3,312; the object 7,344; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 680; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
+| server, half open | 33,130 | TLS: joiner 9,220, flight 3,846, object 3,312; the object 7,104; two chunks for CRYPTO 4,096; keys before 1-RTT 3,360; `Handshake` 688; sent packets 512; two CRYPTO streams 272; the peer's parameters 272 |
 | **bound held by a test** | **36,864** | 1,000 half-open handshakes, where an endpoint starts to ask for a token, are 35 MB |
 | server, before the first octet | 28 KB | |
 | client, waiting for the server | 100 KB | the engine of `tlsclient` alone 52,448 |

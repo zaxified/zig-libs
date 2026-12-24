@@ -8,6 +8,7 @@ const testing = std.testing;
 const recovery = @import("recovery.zig");
 const check = @import("recovery_check.zig");
 const congestion = @import("congestion.zig");
+const recovery_path = @import("recovery_path.zig");
 const frame = @import("frame.zig");
 const Subject = check.Subject;
 const ms = check.ms;
@@ -35,7 +36,7 @@ test "an acknowledged packet leaves once, a second ACK changes nothing" {
     // An older ACK that arrives late.
     const old = try s.ackOne(.application, 1, 1);
     try testing.expectEqual(@as(usize, 0), old.acked);
-    try testing.expectEqualDeep(before.paths, s.r.paths);
+    try testing.expectEqualDeep(before.current, s.r.current);
     try testing.expectEqual(before.timer, s.r.timer);
     try testing.expectEqual(@as(?u62, 2), s.r.largestAcked(.application));
 }
@@ -517,7 +518,7 @@ fn marked(ect0: u62, ect1: u62, ce: u62) Subject.AckOptions {
 
 fn ecnSubject() Subject {
     var s: Subject = .plain(testing.allocator);
-    s.r.paths[0].ecn = .{};
+    s.r.current.ecn = .{};
     return s;
 }
 
@@ -650,43 +651,67 @@ test "ECN: packets with nothing but an ACK are counted, and a peer that acknowle
     try testing.expectEqual(.failed, s.r.path().ecn.state);
 }
 
-test "a second path has its own round trip, window and marks; the first one's packets count for it no more" {
+test "a path left keeps its round trip, window and packets; the new one has its own" {
     var s: Subject = .plain(testing.allocator);
     defer s.deinit();
+    var kept: recovery_path.Path = undefined;
     s.r.path().rtt.update(s.now, 100 * ms, 0);
     s.r.path().congestion.onCongestion(1200);
+    s.r.setMaxDatagram(s.now, 1400);
     try s.sendMany(.application, 3);
-    const index = s.r.openPath();
-    try testing.expectEqual(@as(u1, 1), index);
-    // A probe of the new path while the old one is in use.
-    _ = try s.send(.application, .{ .path = index });
-    try testing.expectEqual(@as(u64, 1200), s.r.paths[1].in_flight);
-    try testing.expectEqual(@as(u64, 3600), s.r.paths[0].in_flight);
-    s.r.usePath(s.now, index);
+    s.r.leavePath(s.now, &kept);
+    try testing.expect(s.r.path().max_datagram == 1200 and kept.max_datagram == 1400);
+    _ = try s.send(.application, .{});
+    try testing.expectEqual(@as(u64, 1200), s.r.path().in_flight);
+    try testing.expectEqual(@as(u64, 3600), kept.in_flight);
     try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
     try testing.expectEqual(null, s.r.path().rtt.first_sample);
     s.now += 30 * ms;
     _ = try s.ackOne(.application, 0, 3);
-    try testing.expectEqual(@as(u64, 30 * ms), s.r.paths[1].rtt.smoothed);
-    try testing.expectEqual(@as(u64, 100 * ms), s.r.paths[0].rtt.smoothed);
-    try testing.expectEqual(@as(u64, 6000), s.r.paths[0].congestion.window());
+    try testing.expectEqual(@as(u64, 30 * ms), s.r.path().rtt.smoothed);
+    try testing.expectEqual(@as(u64, 100 * ms), kept.rtt.smoothed);
+    try testing.expect(kept.congestion.window() == 6000 and kept.in_flight == 0);
 
-    // The slot is taken again while packets of the old path are open: they are found lost, and
-    // neither the new window nor the new round trip hears of it.
+    // Back: the packets of the path given up are found lost, and neither window nor round trip hears of it.
     try s.sendMany(.application, 4);
-    _ = s.r.openPath();
-    s.r.usePath(s.now, 0);
+    s.r.returnToPath(s.now);
+    try testing.expect(s.r.other == null and s.r.path().max_datagram == 1400);
+    try testing.expectEqual(@as(u64, 100 * ms), s.r.path().rtt.smoothed);
+    try testing.expect(s.r.path().in_flight == 0 and s.r.spaces[2].eliciting == 4);
     try s.sendMany(.application, 1);
-    const again = s.r.openPath();
-    s.r.usePath(s.now, again);
-    try testing.expectEqual(@as(u64, 0), s.r.path().in_flight);
-    try testing.expectEqual(@as(usize, 5), s.r.spaces[2].eliciting);
     s.now += 500 * ms;
     const out = try s.ackOne(.application, 7, 7);
-    try testing.expectEqual(@as(usize, 1), out.acked);
-    try testing.expectEqual(@as(usize, 3), out.lost);
-    try testing.expectEqual(null, s.r.path().rtt.first_sample);
-    try testing.expectEqual(@as(u64, 12000), s.r.path().congestion.window());
+    try testing.expect(out.acked == 1 and out.lost == 3);
+    try testing.expectEqual(@as(u64, 100 * ms), s.r.path().rtt.smoothed);
+    try testing.expectEqual(@as(u64, 6000), s.r.path().congestion.window());
+}
+
+test "a path given up: replaced by the next, or forgotten, its packets count nowhere and none is missing" {
+    var s: Subject = .plain(testing.allocator);
+    defer s.deinit();
+    var kept: recovery_path.Path = undefined;
+    try s.sendMany(.application, 2);
+    s.r.leavePath(s.now, &kept);
+    try s.sendMany(.application, 2);
+    s.r.replacePath(s.now);
+    try check.invariants(&s.r, &s.l);
+    try testing.expect(s.r.path().in_flight == 0 and kept.in_flight == 2400 and s.r.spaces[2].eliciting == 4);
+    // The one kept is not touched by that.
+    try s.sendMany(.application, 1);
+    s.r.forgetPath();
+    try check.invariants(&s.r, &s.l);
+    try testing.expect(s.r.other == null and s.r.path().in_flight == 1200);
+    s.r.forgetPath();
+    s.now += 50 * ms;
+    // All of them are acknowledged, but only the last one tells a round trip.
+    const out = try s.ackOne(.application, 0, 3);
+    try testing.expect(out.acked == 4 and s.r.path().rtt.first_sample == null and s.r.path().in_flight == 1200);
+    _ = try s.ackOne(.application, 0, 4);
+    try testing.expectEqual(@as(u64, 50 * ms), s.r.path().rtt.smoothed);
+    // The index comes round, and a path can be kept again.
+    s.r.leavePath(s.now, &kept);
+    s.r.returnToPath(s.now);
+    try testing.expectEqual(@as(u64, 50 * ms), s.r.path().rtt.smoothed);
 }
 
 test "an ACK of ours that arrived shortens the next ones" {
@@ -927,7 +952,7 @@ test "the pacer's time goes away with the question, a Retry and a change of path
         switch (how) {
             0 => _ = s.r.mayTransmit(wake),
             1 => try s.r.retryReceived(s.now, &s.l),
-            2 => s.r.usePath(s.now, s.r.openPath()),
+            2 => s.r.replacePath(s.now),
             else => {
                 s.now = wake;
                 try testing.expect((try s.r.handleTimeout(wake, &s.l)).send);
@@ -945,7 +970,7 @@ test "a change of path moves the timer to its round trip" {
     _ = try s.ackOne(.application, 0, 0);
     try s.sendMany(.application, 1);
     const short = s.r.nextTimeout().?;
-    s.r.usePath(s.now, s.r.openPath());
+    s.r.replacePath(s.now);
     // 3 * 333 ms + 25 ms on a path without a sample.
     try testing.expectEqual(s.now + 3 * 333 * ms + 25 * ms, s.r.nextTimeout().?);
     try testing.expect(short < s.now + 200 * ms);
@@ -1037,9 +1062,9 @@ test "outstanding: what has no verdict and elicits an ACK, oldest first" {
 test "CUBIC gets the times it needs: rounds, samples, rests" {
     var s: Subject = .plain(testing.allocator);
     defer s.deinit();
-    s.r.paths[0] = .init(.cubic, 1200, 333 * ms);
-    s.r.paths[0].ecn.state = .failed;
-    const c = &s.r.paths[0].congestion.cubic;
+    s.r.current = .init(.cubic, 1200, 333 * ms);
+    s.r.current.ecn.state = .failed;
+    const c = &s.r.current.congestion.cubic;
     try s.sendMany(.application, 5);
     const first = s.now;
     s.now += 10 * ms;
@@ -1113,7 +1138,7 @@ test "a sender of bursts keeps a window near what it uses (RFC 9002 7.8)" {
         var s: Subject = .init(testing.allocator, .{ .side = .server, .seed = @splat(1), .algorithm = algorithm });
         defer s.deinit();
         s.r.spaces[2].skips = null;
-        s.r.paths[0].ecn.state = .failed;
+        s.r.current.ecn.state = .failed;
         s.r.handshakeConfirmed(s.now);
         // 150 datagrams every 100 ms and then nothing, 300 times.
         var peak: u64 = 0;
@@ -1333,8 +1358,8 @@ test "the probe timeout with the peer's delay, of the active path" {
     s.r.path().rtt.update(s.now, 100 * ms, 0);
     s.r.setPeerParameters(40 * ms, 3);
     try testing.expectEqual(@as(u64, (100 + 200 + 40) * ms), s.r.probeTimeout());
-    const index = s.r.openPath();
-    s.r.usePath(s.now, index);
+    var kept: recovery_path.Path = undefined;
+    s.r.leavePath(s.now, &kept);
     try testing.expectEqual(@as(u64, (333 + 666 + 40) * ms), s.r.probeTimeout());
     s.r.setPeerParameters(std.math.maxInt(u64), 3);
     try testing.expectEqual(@as(u64, std.math.maxInt(u64)), s.r.probeTimeout());
@@ -1405,7 +1430,6 @@ test "ECN: with nothing that can be judged the test does not fail" {
 }
 
 test "a refusal of the pacer: half the window in slow start, one burst short of it after" {
-    const recovery_path = @import("recovery_path.zig");
     var p: recovery_path.Path = .init(.new_reno, 1200, 100 * ms);
     const window = p.congestion.window();
     p.in_flight = window / 2 - 1;

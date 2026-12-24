@@ -24,6 +24,7 @@ pub const Flags = packed struct(u16) {
     zero_rtt: bool = false,
     /// The packet carried an ACK frame; `ack_low` is set.
     has_ack: bool = false,
+    /// Which of the two paths of `recovery`.
     path: u1 = 0,
     /// A path MTU probe: its loss says nothing about congestion.
     mtu_probe: bool = false,

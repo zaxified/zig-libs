@@ -1079,6 +1079,6 @@ pub const Connection = struct {
                 if (!e.flags.settled) sum += e.size;
             }
         }
-        return .{ .bytes_in_flight = c.recovery.paths[c.recovery.active].in_flight, .sent_sum = sum };
+        return .{ .bytes_in_flight = c.recovery.current.in_flight, .sent_sum = sum };
     }
 };
