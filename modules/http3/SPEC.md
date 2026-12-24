@@ -6,7 +6,7 @@
 
 **Scope:** poc — nghttp3 1.20.0 (surveyed 2026-12-23); the contract with the transport and a session for both sides; no server, client or adapter for a real connection
 
-**Audit:** review none · mutation 2026-12-23 (898/928, 30 eq) · src 2138c3705df8aff4
+**Audit:** review none · mutation 2026-12-23 (945/976, 31 eq) · src a0159164255ae01c
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
@@ -184,7 +184,8 @@ peer can put there are those of requests we accepted, and at most 1024 sections 
 11. **That an event comes before its effect.** `write` may say `Stopped`, `peek` `Reset`, `openStream` `Closed` first.
     Take it as "stop, the event follows", and mind item 1: the event may be behind octets you left unread.
 12. **That `stream_reset` ends the stream.** It ends reading; our direction stays open until we finish or reset it.
-    `stop_sending` in turn has already reset ours.
+    `stop_sending` in turn has already reset ours. The session above it keeps an answer it has
+    finished (`end` given and written) and gives up an unfinished one with the request, as over HTTP/2.
 13. **That `stream_done` means read.** It means the peer's transport has it. It is also the only sign that a `close` will
     not throw an answer away. GOAWAY on the control stream and a reset with H3_REQUEST_REJECTED have no such sign:
     between them and `close` wait by a timer of your own.
@@ -310,6 +311,8 @@ over real sockets has to answer these.
   - DEL refused in a path and an authority (2): the field value check has refused it before.
 - **Mutation 2026-12-23, after the review** (delta: what the fixes of the review changed in `session`): 57 generated
   mutants, 56 of 56 killed, 1 equivalent (`now` stored in `sendData`), 0 open.
+- **Mutation 2026-12-23, after the independent review** (delta: what its fixes changed in `session`): 48 generated
+  mutants, 47 of 47 killed (2 of them by the time limit alone), 1 equivalent (`now` stored in `readBody`), 0 open.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
