@@ -970,6 +970,58 @@ test "mux: a handler that ends the connection wakes its owner, and nothing new s
     try testing.expectEqualStrings("bye", c.out.getPtr(0).?.body.items);
 }
 
+test "mux: every admitted request of a connection that ends is answered, refused or reset" {
+    const T = struct {
+        fn last(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const p = Probe.of(req);
+            const first = std.mem.eql(u8, req.path, "/last");
+            if (first) try rw.setHeader("Connection", "close");
+            try rw.writeAll("bye");
+            _ = p.entered.fetchAdd(1, .release);
+            until(&p.go, if (first) 1 else 2);
+        }
+    };
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var opts = options(waiting, &probe);
+    opts.handler = T.last;
+    opts.stream_request = null;
+    opts.dispatcher = threads.dispatcher();
+    opts.dispatcher.?.max_concurrent_handlers = 2;
+    var c: Conn = .init(testing.allocator, opts);
+    defer c.deinit();
+    defer Conn.core.drain(&c);
+    try c.request(0, get("/last", &.{}), .{ .complete = true });
+    try c.request(4, get("/runs", &.{}), .{ .complete = true });
+    try c.request(8, get("/waits", &.{}), .{ .complete = true });
+    // Still arriving, so no handler could have it yet.
+    try c.request(12, head("POST", "/arrives", &.{}), .{ .complete = false });
+    _ = try c.step();
+    errdefer _ = probe.go.fetchAdd(2, .release); // `drain` waits for them
+    until(&probe.entered, 2);
+    _ = probe.go.fetchAdd(1, .release);
+    while (true) {
+        c.gate.lock();
+        defer c.gate.unlock();
+        if (c.gate.closing) break;
+    }
+    // The one that runs is let be; the others are not kept waiting for it.
+    try testing.expectEqual(@as(usize, 1), c.jobs.count());
+    // The owner had one more in hand.
+    try c.request(16, get("/late", &.{}), .{ .complete = true });
+    _ = try c.step();
+    _ = probe.go.fetchAdd(1, .release);
+    try c.settle();
+    for (c.out.keys(), c.out.values()) |id, o| {
+        const refused = o.reset != null and o.reset.? == .request_rejected;
+        try testing.expect(o.end != refused);
+        try testing.expectEqual(id > 4, refused);
+    }
+    try testing.expectEqual(@as(usize, 0), c.jobs.count());
+    try testing.expectEqual(@as(u32, 2), c.requests);
+}
+
 test "mux: stream ids over 32 bits and early data reach the handler" {
     var probe: Probe = .{};
     var threads: Threads = .{};

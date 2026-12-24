@@ -984,6 +984,16 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// decision on the fields, and `Watcher.fire` of a `PeerWatch` or `Hold`, which
 /// sets a flag and wakes.
 ///
+/// ## The end of a connection
+///
+/// A response can end it: a handler that asks for `Connection: close`, an
+/// `overCap` or a send that says so. `gate.closing` is then set, `wakeOwner`
+/// called, and every request that has no handler goes through `refuse` (not
+/// over HTTP/2, whose owner drops the connection). Handlers that run go on. An
+/// owner that sees `gate.closing` admits nothing more (`dispatchReady` refuses
+/// what it still does) and ends the connection once `gate.inflight` is 0, with
+/// `drain` as always.
+///
 /// ## Who wakes a waiting handler
 ///
 /// A handler in `Gate.wait` looks again at its stream after every
@@ -1230,6 +1240,15 @@ pub fn Mux(comptime Session: type) type {
         /// on an idle connection never comes.
         pub fn dispatchReady(s: *Session) void {
             const d = s.opts.dispatcher orelse return;
+            if (s.gate.closing) {
+                // A response ended the connection: what was admitted and has no
+                // handler gets none. The peer may repeat it. HTTP/2 does not need
+                // this and keeps its octets: its owner drops the connection as
+                // soon as no handler runs, and the GOAWAY before it says which
+                // streams were taken.
+                if (!Session.inline_handlers) refuseWaiting(s);
+                return;
+            }
             // ⚠ Why the per-connection cap DEFERS while a full pool REFUSES, and
             // why that is not an inconsistency to "fix".
             //
@@ -1247,7 +1266,7 @@ pub fn Mux(comptime Session: type) type {
             // parallelism on one connection from the 100 we advertise in our own
             // SETTINGS to 8, i.e. it would answer a DoS question by breaking
             // ordinary multiplexed traffic. So: bounded wait here, refusal there.
-            while (!s.gate.closing and s.gate.inflight < d.max_concurrent_handlers) {
+            while (s.gate.inflight < d.max_concurrent_handlers) {
                 // Ruling #1: only a stream whose HEADERS block is complete and
                 // admitted is here at all — nothing half-decoded reaches a thread.
                 const id = takeReadyUndispatched(s) orelse return;
@@ -1271,6 +1290,21 @@ pub fn Mux(comptime Session: type) type {
                 // assertion). `job` may have moved: `spawn` can run other tasks.
                 if (s.jobs.getPtr(id)) |j| j.dispatched = false;
                 s.refuse(id);
+            }
+        }
+
+        /// Turn away every request no handler was started for. **Caller holds the
+        /// gate.**
+        fn refuseWaiting(s: *Session) void {
+            var i: usize = 0;
+            while (i < s.jobs.count()) {
+                const id = s.jobs.keys()[i];
+                if (s.jobs.values()[i].dispatched) {
+                    i += 1;
+                    continue;
+                }
+                s.refuse(id);
+                std.debug.assert(!s.jobs.contains(id)); // `refuse` removes it
             }
         }
 
