@@ -36,7 +36,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "typst/subsetter (Rust); pyftsubset (fontTools)",
-    .deps = .{"brotli"},
+    .deps = .{ "brotli", "keyedhash" },
 };
 
 pub const Error = error{
@@ -1665,6 +1665,7 @@ test {
     _ = @import("cff.zig");
     _ = @import("dehint.zig");
     _ = @import("woff_test.zig");
+    _ = @import("layout.zig");
     _ = @import("layout_test.zig");
     _ = @import("var.zig");
 }

@@ -22,7 +22,7 @@ pub const meta = .{
     // key files; olm: sessions between devices; megolm: the keys of rooms;
     // aesct, aes192 (AES-256-CTR), sha2: attachments; chachapoly: `SealedStore`;
     // b64ct: secrets as text; wipealloc: the memory of a step.
-    .deps = .{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc" },
+    .deps = .{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc", "keyedhash" },
 };
 
 pub const attachment = @import("attachment.zig");

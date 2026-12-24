@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** every table of the machine keyed by user, device, room or
+  session ids is hashed under a secret key (`keyedhash`). Before, the fixed hash of `std` let a
+  homeserver, or members of a room, choose ids that share one probe chain (ids computed in
+  advance, valid user ids among them): 10 000 such ids cost about 0.6 s in one table where
+  random ones cost 2 ms, and a step holds several. New dependency `keyedhash`; no API change.
 - **2026-12-14** — From a review of the room keys for who is invited. **Breaking:**
   `importKeyBundle` takes `now_ms`, and an invitation accepted more than a day ago lets no
   bundle in. **Behaviour:** when too many bundles wait, those of strangers go first; an

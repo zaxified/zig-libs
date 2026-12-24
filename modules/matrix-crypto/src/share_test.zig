@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const matrix_json = @import("matrix-json");
+const keyedhash = @import("keyedhash");
 const json = @import("json.zig");
 const harness = @import("harness.zig");
 const identity = @import("identity.zig");
@@ -1108,4 +1109,33 @@ test "running out of memory while preparing or encrypting leaves everything as i
         }
         try testing.expect(fail_index > 2);
     }
+}
+
+// A step keeps what it writes under keys made of ids a server or a member chose.
+// The keys below share one `std.hash.Wyhash` value under every seed. They are no
+// valid UTF-8, so no server can send them; against the fixed seed std's maps use
+// it takes valid ids of one probe chain, which cost the same and are not
+// countable (std compares stored hashes first).
+test "hash flooding: written keys that collide do not make a step quadratic" {
+    const n = 2000;
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var t: txn.Txn = undefined;
+    t.begin(&w.m);
+    defer t.end();
+    const a = w.a();
+    const names = try a.alloc([]const u8, n);
+    for (names, 0..) |*name, i| {
+        // Behind the table's octet and a length, the eight octets of the
+        // algorithm's constant start at a 16-octet boundary of the key, which
+        // makes it forget everything before them.
+        const constant = std.mem.toBytes(std.mem.nativeToLittle(u64, 0xe7037ed1a0b428db));
+        name.* = try t.key(&.{ try a.print("@{d:0>10}{s}:x.org", .{ i, constant }), "D" });
+    }
+    keyedhash.test_compares = 0;
+    for (names) |name| try t.putBytes(.devices, name, "");
+    for (names) |name| try testing.expect(try t.getBytes(.devices, name) != null);
+    // About n with a keyed table; n^2 / 2 = 2 000 000 in one chain.
+    try testing.expect(keyedhash.test_compares < 20 * n);
 }

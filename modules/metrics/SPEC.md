@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — six scrape-decided rows (label value with `"`, with a newline, with `\`; HELP with a newline; a negative histogram observation; a counter at 2^53 + 1), judged by the Prometheus server's own parser (model/textparse v0.315.0): this module 0 off, prometheus/client_golang v1.24.1 1 (the counter is exposed as a float, `9.007199254740992e+15`), VictoriaMetrics/metrics v1.44.1 1 (the negative observation is dropped), prometheus-client 0.25.1 3 (label value and HELP written unescaped: two scrapes fail, one HELP line is read as a sample) (test `lead: six scrape-decided rows, none off, where client_golang, VictoriaMetrics and client_rust are each off on at least one`; `tools/go_field_probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-04 (1376/1535, 159 eq) · src c29e9380dc831814
+**Audit:** review 2026-11-12 · mutation 2026-12-04 (1376/1535, 159 eq) · src 1b33a9017addff24
 
 **Hardening:** fuzz 2026-11-21 (METRICS_FUZZ, 8 jobs × 250,000 runs per harness unit, 6 harnesses clean, every reach label hit; 21 of 22 planted defects found, 1 equivalent) · ct n/a — metric counters (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: peer `Content-Length` saturates in request size; bucket/snapshot accessors total; long-name collision scanned; exemplar label count refused before the duplicate scan)
 
@@ -141,6 +141,14 @@ sorted; `error.InvalidBuckets` instead of silent strip/panic.
 - **Cardinality limits.** `Registry.max_label_value_len` (default 4096 B) and `Registry.max_series_per_family` (default
   10 000) refuse a new series with `error.LabelValueTooLong` / `error.TooManySeries` (checked on a lookup miss only, so
   existing series keep working; `delete` frees a slot).
+- **Keeping cardinality low is the application's duty, and a label value from a client is not to be taken unchecked.**
+  A family's index hashes label values with `std`'s fixed hash, so a client whose input becomes a label value can
+  compute values that share one probe chain. `max_series_per_family` (10 000) bounds that: the worst case is a lookup
+  of about 17 µs under the registry lock instead of tens of ns, not growth without end. Map the value to a known set
+  before `with`, or lower the cap. (17 µs: the mean of inserting and looking up 10 000 strings that share their low
+  bits in `std.StringHashMapUnmanaged`, ReleaseSafe, Intel i7-7920HQ, machine not quiet; not measured on the family
+  index itself.) client_golang hashes label values without a key as well; keying the index was measured and left out
+  (Backlog). A collector's duplicate check is keyed.
 
 ## Threat model / out of scope
 Not a security primitive — does not authenticate scrapers; front `Endpoint` with your own
@@ -229,6 +237,7 @@ network policy) rather than gating the whole router with `.all`.
   delta runs after it.
 - **Delta audit 2026-12-04 (`RequestMetrics` route label, `_created` samples and time-to-write-header histogram, `Summary` `max_buf_cap`, dropped-insert accounting):** own review of the production diff: no consumer-reachable panic (the `created` rollback list is sized for every family `init` can register, the head-hook probe lives on the handler's stack and is taken off the response before `requestRun` returns, a failed `Stream.flush` is discarded by `observe` after `lost` is updated), no behaviour change visible to existing consumers beyond the documented ones. 54 mutants (ids 1-55 with a gap): the `_created`/`_total` naming and the `created` rollback on a later collision (`init` keeps every compatible family), `route_label` (one series per route, the unmatched route, the route-less cache guards of `counterFor`/`histogramFor`), the time-to-write-header probe (the observe-once guard, the chain to an outer head hook and its restore, a mid-handler flush), the `Summary` `buf_cap`/`max_buf_cap` bounds, and `Stream.flush`'s lost-value accounting. 45 killed, 9 equivalent, 0 open. New tests: a histogram named `*_total`, `buf_cap == max_buf_cap`, a failed middleware init keeping compatible families, `.route_label` keeping one series per route, the probe chaining to a previous head hook through a flushing handler, and `Stream.flush` failing after an earlier batch (`lost + merged == batch`, the error returned). Equivalent: the `new`/`n_created` bookkeeping of the time-to-write-header family (it is the last registration of `init`, so `created` is never read for it); the six `route == null` cache guards (each is one half of a load/store pair, the cache slot only ever holds route-less series, so forcing one guard changes nothing while the other holds); the observe-once guard in the head hook (the hook fires once per response, `fired` is already set after the first call).
 - **Source re-pin 2026-12-06 (no run):** since the 2026-12-04 mutation run the only changes under `src/` are the new test file `karlseguin_oracle_test.zig` (a differential oracle against karlseguin/metrics.zig's exposition, with its `testdata/karlseguin_exposition.txt`) and the one `_ = @import("karlseguin_oracle_test.zig");` line in `root.zig`'s trailing `test {}` block. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
+- **Source re-pin 2026-12-23 (no run, `c29e9380dc831814` → `1b33a9017addff24`):** `Sink.seen` changed its type to `keyedhash.StringMap` and a test was added; a type declaration has no mutant.
 
 ## Performance
 
@@ -260,7 +269,12 @@ network policy) rather than gating the whole router with `.all`.
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** The set of label values already emitted holds what the samples carry; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
+- **A keyed family index: measured 2026-12-23, left out.** `Family.index` with a context that holds a per-family
+  `keyedhash.Key` and hashes each label value with SipHash-1-3, folded in order. `Vec.with` with two labels went from
+  about 30 to about 45 ns: bench row `counter_vec` 122.1 -> 182.4 µs for 4096 calls (+49 %, 4 rounds of each build in
+  turns, shielded cores, spread about 1 %), 0.95 -> 1.42x of VictoriaMetrics/metrics, which is over what the speed
+  grade allows. Worth another look with a keyed hash that costs a few ns, or if the series cap has to be raised far.
+
 None open.
 
 ## Fuzzing

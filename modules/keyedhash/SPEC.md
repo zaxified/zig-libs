@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation 2026-12-23 (42/43, 1 eq) · src d8a3d8aa7d8e43af
+**Audit:** review none · mutation 2026-12-23 (42/43, 1 eq) · src 20ae76514312d75b
 
 **Hardening:** fuzz none · ct n/a — the key guards processing time only, and SipHash has no secret-dependent branch · panic 2026-12-23 (no `assert`, `unreachable` or `@panic` outside a `@compileError` for a key type with padding)
 
@@ -87,3 +87,5 @@ the forwarding methods have no mutant.
 **Delta mutation 2026-12-23** (the whole module again, with `Key.local` in place of `fromAddress`), ReleaseSafe: 37 mutants, 36 killed, 1 equivalent, 0 open. Equivalent: the tail load of the one-pass hash (cost only). Source `519ab419b104cba0` → `dfa3831e4283a610`.
 
 **Delta mutation 2026-12-23** (the whole module again, with `Key.local` on two words per process), ReleaseSafe: 43 mutants, 42 killed, 1 equivalent, 0 open. Equivalent: the tail load of the one-pass hash (cost only). Source `dfa3831e4283a610` → `d8a3d8aa7d8e43af`.
+
+**Source re-pin 2026-12-23 (no run, `d8a3d8aa7d8e43af` → `20ae76514312d75b`):** the changed lines are the two forwarding methods `StringArrayMap.swapRemove` and `fetchSwapRemove` and their test; forwarding methods have no mutant.

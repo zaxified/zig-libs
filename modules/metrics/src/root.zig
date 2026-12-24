@@ -47,6 +47,9 @@
 //! data (path, user id, query string), or the registry becomes an unbounded
 //! memory leak and the scrape melts Prometheus. This is why the middleware
 //! defaults to status *classes* and does not label by raw path.
+//! A value that a client chose is also not to be taken unchecked: the series
+//! index hashes with `std`'s fixed hash, so chosen values can share one probe
+//! chain, up to `max_series_per_family` entries long (see SPEC).
 //!
 //! Thread-safety: counters and gauges are single atomics (`.monotonic` —
 //! independent counts need no cross-metric ordering; a scrape is never a
@@ -63,6 +66,7 @@
 //! lock-free caches and never register.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const clock_lib = @import("clock");
 const builtin = @import("builtin");
 const testkit = @import("testkit");
@@ -90,7 +94,7 @@ pub const meta = .{
     // spinlocks for registration and histogram observe (see module doc).
     .concurrency = .threadsafe,
     .model_after = "Prometheus client_golang (registry/instrument semantics) + Prometheus text exposition format 0.0.4",
-    .deps = .{ "router", "http", "procnet", "clock" },
+    .deps = .{ "router", "http", "procnet", "clock", "keyedhash" },
 };
 
 const Allocator = std.mem.Allocator;
@@ -1591,7 +1595,7 @@ pub const Sink = struct {
     current: ?usize = null,
     /// Label-value tuples (length-prefixed) already emitted for `current`;
     /// samples arrive in desc order, so one desc's set is all that is kept.
-    seen: std.StringHashMapUnmanaged(void) = .empty,
+    seen: keyedhash.StringMap(void) = .empty,
     arena: std.heap.ArenaAllocator,
 
     fn init(gpa: Allocator, w: *std.Io.Writer, entry: *CollectorEntry, format: Format) Sink {
@@ -5735,4 +5739,43 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+// What a collector emits is kept until the next family, to refuse a sample twice.
+test "hash flooding: a collector's label values that collide do not make a scrape quadratic" {
+    const Flood = struct {
+        const n = 2000;
+        values: [n][12]u8 = undefined,
+
+        fn collect(ctx: ?*anyopaque, sink: *Sink) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            for (&self.values) |*v| try sink.gauge(0, &.{v}, 1);
+        }
+    };
+    const gpa = testing.allocator;
+    const flood = try gpa.create(Flood);
+    defer gpa.destroy(flood);
+    flood.* = .{};
+    // The set's entry is the value's length, then its octets.
+    var i: u64 = 0;
+    for (&flood.values) |*v| {
+        while (true) : (i += 1) {
+            var entry: [16]u8 = undefined;
+            std.mem.writeInt(u32, entry[0..4], 12, .native);
+            _ = std.mem.print(entry[4..], "{x:0>12}", .{i}) catch unreachable;
+            if (std.hash.Wyhash.hash(0, &entry) & 0xfff != 0) continue;
+            v.* = entry[4..].*;
+            i += 1;
+            break;
+        }
+    }
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    try reg.registerCollector(&.{.{ .name = "g", .help = "h", .kind = .gauge, .label_names = &.{"k"} }}, .{ .ctx = flood, .collect = Flood.collect });
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    keyedhash.test_compares = 0;
+    try reg.writeText(&out.writer);
+    try testing.expectEqual(@as(usize, Flood.n), std.mem.count(u8, out.written(), "\ng{k="));
+    try testing.expect(keyedhash.test_compares < Flood.n);
 }

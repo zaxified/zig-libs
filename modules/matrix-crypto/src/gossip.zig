@@ -5,6 +5,7 @@
 //! nothing is taken that we did not ask for or that comes from another device.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const b64 = @import("b64ct").standard_no_pad;
 const matrix_json = @import("matrix-json");
 const megolm = @import("megolm");
@@ -330,7 +331,7 @@ pub fn setSecret(t: *Txn, io: std.Io, name: []const u8, value: ?[]const u8) SetS
 /// How many requests wait, counted once in a step.
 pub const Waiting = struct {
     all: usize = 0,
-    by_device: std.array_hash_map.String(usize) = .empty,
+    by_device: keyedhash.StringArrayMap(usize) = .empty,
 
     fn of(t: *Txn) txn.Error!*Waiting {
         if (t.waiting_requests) |*w| return w;

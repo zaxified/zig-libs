@@ -4,6 +4,7 @@
 //! when it is replaced, and what may be encrypted with it.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const matrix_json = @import("matrix-json");
 const megolm = @import("megolm");
 const account = @import("account.zig");
@@ -260,7 +261,7 @@ pub fn prepare(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const
     _ = matrix_json.RoomId.parse(room) catch return error.InvalidRoomId;
     const current = try t.get(Outbound, .outbound, room);
 
-    var room_users: std.array_hash_map.String(void) = .empty;
+    var room_users: keyedhash.StringArrayMap(void) = .empty;
     try room_users.put(a, t.m.user_id, {});
     for (members) |u| if (matrix_json.UserId.parse(u)) |_| try room_users.put(a, u, {}) else |_| {};
     try users.track(t, room_users.keys());
@@ -268,7 +269,7 @@ pub fn prepare(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const
         return .{ .state = .send_outgoing };
 
     // Who is to have it.
-    var give: std.array_hash_map.String(Device) = .empty;
+    var give: keyedhash.StringArrayMap(Device) = .empty;
     var notices: std.ArrayList(Notice) = .empty;
     var blocked: std.ArrayList(Blocked) = .empty;
     var left_out: std.ArrayList(LeftOut) = .empty;
@@ -303,8 +304,8 @@ pub fn prepare(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const
     if (blocked.items.len != 0) return .{ .state = .blocked, .blocked = try arena.dupe(Blocked, blocked.items) };
 
     // Who has it.
-    var shares: std.array_hash_map.String(Share) = .empty;
-    var seen: std.array_hash_map.String(void) = .empty;
+    var shares: keyedhash.StringArrayMap(Share) = .empty;
+    var seen: keyedhash.StringArrayMap(void) = .empty;
     var rotate = true;
     if (current) |o| {
         // The room's settings may be others than when it was made.
@@ -435,7 +436,7 @@ fn keyContent(t: *Txn, room: []const u8, o: *const Outbound) txn.Error!Value {
     });
 }
 
-fn sendKey(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, o: *const Outbound, content: Value, devices: []const Device, shares: *std.array_hash_map.String(Share)) txn.Error!void {
+fn sendKey(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, o: *const Outbound, content: Value, devices: []const Device, shares: *keyedhash.StringArrayMap(Share)) txn.Error!void {
     const a = t.arena();
     var messages: std.json.ObjectMap = .empty;
     for (devices) |d| {
@@ -461,14 +462,14 @@ fn sendKey(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, o: *const Outboun
     });
 }
 
-fn note(t: *Txn, shares: *std.array_hash_map.String(Share), room: []const u8, session_id: []const u8, d: Device, s: Share) Allocator.Error!void {
+fn note(t: *Txn, shares: *keyedhash.StringArrayMap(Share), room: []const u8, session_id: []const u8, d: Device, s: Share) Allocator.Error!void {
     try shares.put(t.arena(), d.key, s);
     try t.put(.shares, try t.key(&.{ room, session_id, d.user, d.id }), s);
 }
 
 /// Tell each device once why it gets no key: for this session, and `m.no_olm`
 /// until a key could be sent to it.
-fn sendNotices(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, session_id: []const u8, notices: []const Notice, shares: *std.array_hash_map.String(Share)) txn.Error!void {
+fn sendNotices(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, session_id: []const u8, notices: []const Notice, shares: *keyedhash.StringArrayMap(Share)) txn.Error!void {
     const a = t.arena();
     for ([_]bool{ false, true }) |no_olm| {
         var todo_list: std.ArrayList(Notice) = .empty;

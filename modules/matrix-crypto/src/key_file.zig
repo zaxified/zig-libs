@@ -4,6 +4,7 @@
 //! specification, "Key exports").
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const matrix_backup = @import("matrix-backup");
 const matrix_json = @import("matrix-json");
 const backup = @import("backup.zig");
@@ -26,7 +27,7 @@ pub const ExportOptions = struct {
 
 pub fn write(t: *Txn, arena: Allocator, io: std.Io, passphrase: []const u8, options: ExportOptions) txn.Error![]const u8 {
     const kept = t.kept.allocator();
-    var sessions: std.array_hash_map.String(void) = .empty;
+    var sessions: keyedhash.StringArrayMap(void) = .empty;
     for (try t.scan(.inbound, if (options.room) |r| try t.key(&.{r}) else "")) |e| {
         const name = try t.key(&.{ try store.part(e.key, 0), try store.part(e.key, 1) });
         const entry = try sessions.getOrPut(kept, name);

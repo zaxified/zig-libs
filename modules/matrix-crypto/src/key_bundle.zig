@@ -9,6 +9,7 @@
 //! with it before our user has accepted an invitation of its sender.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const matrix_json = @import("matrix-json");
 const attachment = @import("attachment.zig");
 const backup = @import("backup.zig");
@@ -61,7 +62,7 @@ pub const MakeError = txn.Error || std.Io.RandomSecureError || error{ InvalidRoo
 pub fn make(t: *Txn, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, file: *attachment.File) MakeError!?Made {
     try checkNames(t, room, user);
     const kept = t.kept.allocator();
-    var sessions: std.array_hash_map.String(void) = .empty;
+    var sessions: keyedhash.StringArrayMap(void) = .empty;
     for ([_]store.Table{ .inbound, .withheld }) |table| for (try t.scan(table, try t.key(&.{room}))) |e| {
         const entry = try sessions.getOrPut(kept, try store.part(e.key, 1));
         if (!entry.found_existing) entry.key_ptr.* = try kept.dupe(u8, entry.key_ptr.*);
