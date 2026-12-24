@@ -2914,32 +2914,32 @@ matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5	cpu=x86_6
 #   findViolation and +1 mem.eqlBytes <- canonical.contains (the omitted-member name compare of signedBytes, a second
 #   branch of the same compare). receive is at memcheck's cap of 1000 contexts, like room and bundle; run with
 #   --error-limit=no it also has 1000. That std's software AES is what leaves these bytes undefined is inferred, not shown.
-matrix-crypto	ReleaseFast	upload	1	1	a5066067eb9bd87c	0ef1a428f2313267
-matrix-crypto	ReleaseFast	share	1	12	a5066067eb9bd87c	7bdbbe16b2f366d9
-matrix-crypto	ReleaseFast	receive	1	17	a5066067eb9bd87c	08df7fa7ede98eb4
-matrix-crypto	ReleaseFast	room	1	25	a5066067eb9bd87c	124a775c5b19c24d
+matrix-crypto	ReleaseFast	upload	1	1	8b5848ada4ff8293	0ef1a428f2313267
+matrix-crypto	ReleaseFast	share	1	12	8b5848ada4ff8293	7bdbbe16b2f366d9
+matrix-crypto	ReleaseFast	receive	1	17	8b5848ada4ff8293	08df7fa7ede98eb4
+matrix-crypto	ReleaseFast	room	1	25	8b5848ada4ff8293	124a775c5b19c24d
 # 2026-12-13 -- signing 66 = std Ed25519 on public points only, at each call site: `rejectIdentity` and the encoding check when a public
 #   key is derived from a seed (ed25519.zig:324, :330), the same and the public-key comparison (:376) when something is signed.
 # 2026-12-14 -- signing 64: one call site of `publicOf` less after a change of inlining.
-matrix-crypto	ReleaseFast	signing	1	64	a5066067eb9bd87c	19aab06911148179
+matrix-crypto	ReleaseFast	signing	1	64	8b5848ada4ff8293	19aab06911148179
 # 2026-12-13 -- sas 2 = the ladder's identity check in the key exchange, once on each side. public.zig declares the seven emoji and three
 #   numbers public: both users read them out. The same in the portable build.
-matrix-crypto	ReleaseFast	sas	1	2	a5066067eb9bd87c	1f25bbe477f35e55
+matrix-crypto	ReleaseFast	sas	1	2	8b5848ada4ff8293	1f25bbe477f35e55
 # 2026-12-13 -- code 32 = std Ed25519 on public points as in `signing` 10 (the keys of the code derived from the stored seeds, the signature on
 #   the other user's key), and 22 reads of std's base64 table by the stored secret of the code, when the one that came back is compared
 #   (matrix-sas qr.zig `secretMatches`): that secret stands on the screen and no key depends on it.
-matrix-crypto	ReleaseFast	code	1	32	a5066067eb9bd87c	e186803ee52b1dbf
+matrix-crypto	ReleaseFast	code	1	32	8b5848ada4ff8293	e186803ee52b1dbf
 # 2026-12-13 -- gossip 63 = sas 2; the ladder's identity check in a new Olm session on both sides 4; std Ed25519 on public points 23, as in
 #   `signing` (the stored seeds derive their public keys whenever they are read, and sign the new device); a received Olm message 28 (MAC and
 #   padding verdict, the length of the opened text, as in `receive`); std's JSON writer over the base64 of a seed 6. The received seeds are
 #   compared through their public keys. portable +1 = `std.mem.eql` of a derived public key, as below.
-matrix-crypto	ReleaseFast	gossip	1	63	a5066067eb9bd87c	bfd01876441658d1
+matrix-crypto	ReleaseFast	gossip	1	63	8b5848ada4ff8293	bfd01876441658d1
 # 2026-12-13 -- backup 17 = the ladder's identity check, 4 for the public key of the private one and 1 for the key agreement, and the same in a
 #   signature 1; std's UTF-8 check of the private key's base64 when it is stored 4 and std's JSON writer over the room key's base64 4 (every
 #   base64 character takes the same way); the stored room key read back 2 (pickle.zig:263); the padding verdict 1.
-matrix-crypto	ReleaseFast	backup	1	17	a5066067eb9bd87c	480444871e959b27
+matrix-crypto	ReleaseFast	backup	1	17	8b5848ada4ff8293	480444871e959b27
 # 2026-12-13 -- file 6 = the stored room key read back 2 and std's JSON writer over its base64 4, as above.
-matrix-crypto	ReleaseFast	file	1	6	a5066067eb9bd87c	60f7860233f79684
+matrix-crypto	ReleaseFast	file	1	6	8b5848ada4ff8293	60f7860233f79684
 # 2026-12-24 -- gossip, portable build: trap 941 -> 942 after `jsontext.checkLimits` got a budget derived from the length of the text. The trap runs
 #   without the declassification marks, so it also counts the member scan over the opened secret. The counted 64 and their lines did not change.
 #   Same number in three runs; which branch the one more context is was not isolated.
@@ -2947,20 +2947,20 @@ matrix-crypto	ReleaseFast	file	1	6	a5066067eb9bd87c	60f7860233f79684
 #   UTF-8 check over the base64 of the room key and of the key of the file 10 (every base64 character takes the same way); the stored room key
 #   read back 2 (pickle.zig:263); a received Olm message 14 (MAC and padding verdict, the length of the opened text, as in `receive`).
 #   The same in the portable build.
-matrix-crypto	ReleaseFast	bundle	1	32	a5066067eb9bd87c	c572f6b9a88bfdbc
+matrix-crypto	ReleaseFast	bundle	1	32	8b5848ada4ff8293	c572f6b9a88bfdbc
 # 2026-12-13 -- attachment 0; sealed 1 = the tag verdict of XChaCha20-Poly1305 (chachapoly root.zig:1209).
-matrix-crypto	ReleaseFast	attachment	1	0	a5066067eb9bd87c	1a2d9bf7d0723b2e
-matrix-crypto	ReleaseFast	sealed	1	1	a5066067eb9bd87c	932d648a99ef499f
+matrix-crypto	ReleaseFast	attachment	1	0	8b5848ada4ff8293	1a2d9bf7d0723b2e
+matrix-crypto	ReleaseFast	sealed	1	1	8b5848ada4ff8293	932d648a99ef499f
 # portable: share +2, room +2, signing +2 and code +1 = `std.mem.eql` of a derived public key, one context natively and two in SSE2 code (loop and caller);
 # room +1 = one more step of memcpy over the opened text. std's software AES is the untainted control and the no-valgrind trap, as in
 # the rows of megolm and olm; valgrind stops counting at 1000.
-matrix-crypto	ReleaseFast	share	1	14	a5066067eb9bd87c	7bdbbe16b2f366d9	cpu=x86_64 trap=43
-matrix-crypto	ReleaseFast	receive	1	17	a5066067eb9bd87c	08df7fa7ede98eb4	cpu=x86_64 trap=1000
-matrix-crypto	ReleaseFast	room	1	28	a5066067eb9bd87c	124a775c5b19c24d	cpu=x86_64 control=20 trap=1000
-matrix-crypto	ReleaseFast	signing	1	66	a5066067eb9bd87c	19aab06911148179	cpu=x86_64
-matrix-crypto	ReleaseFast	sas	1	2	a5066067eb9bd87c	1f25bbe477f35e55	cpu=x86_64
-matrix-crypto	ReleaseFast	code	1	33	a5066067eb9bd87c	e186803ee52b1dbf	cpu=x86_64
-matrix-crypto	ReleaseFast	gossip	1	64	a5066067eb9bd87c	bfd01876441658d1	cpu=x86_64 trap=942
-matrix-crypto	ReleaseFast	backup	1	17	a5066067eb9bd87c	480444871e959b27	cpu=x86_64 trap=73
-matrix-crypto	ReleaseFast	file	1	6	a5066067eb9bd87c	60f7860233f79684	cpu=x86_64 trap=27
-matrix-crypto	ReleaseFast	bundle	1	32	a5066067eb9bd87c	c572f6b9a88bfdbc	cpu=x86_64 trap=1000
+matrix-crypto	ReleaseFast	share	1	14	8b5848ada4ff8293	7bdbbe16b2f366d9	cpu=x86_64 trap=43
+matrix-crypto	ReleaseFast	receive	1	17	8b5848ada4ff8293	08df7fa7ede98eb4	cpu=x86_64 trap=1000
+matrix-crypto	ReleaseFast	room	1	28	8b5848ada4ff8293	124a775c5b19c24d	cpu=x86_64 control=20 trap=1000
+matrix-crypto	ReleaseFast	signing	1	66	8b5848ada4ff8293	19aab06911148179	cpu=x86_64
+matrix-crypto	ReleaseFast	sas	1	2	8b5848ada4ff8293	1f25bbe477f35e55	cpu=x86_64
+matrix-crypto	ReleaseFast	code	1	33	8b5848ada4ff8293	e186803ee52b1dbf	cpu=x86_64
+matrix-crypto	ReleaseFast	gossip	1	64	8b5848ada4ff8293	bfd01876441658d1	cpu=x86_64 trap=941
+matrix-crypto	ReleaseFast	backup	1	17	8b5848ada4ff8293	480444871e959b27	cpu=x86_64 trap=73
+matrix-crypto	ReleaseFast	file	1	6	8b5848ada4ff8293	60f7860233f79684	cpu=x86_64 trap=27
+matrix-crypto	ReleaseFast	bundle	1	32	8b5848ada4ff8293	c572f6b9a88bfdbc	cpu=x86_64 trap=1000
