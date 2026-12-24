@@ -570,7 +570,6 @@ test "writable is told in the order of the priorities" {
     for (s.streams.items) |st| {
         st.want_writable = true;
         st.queued = true;
-        s.queued += 1;
     }
     var order: [wanted.len]StreamId = undefined;
     for (&order) |*o| o.* = s.next(h.t(.server), h.now).?.writable;

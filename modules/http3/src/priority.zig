@@ -31,7 +31,6 @@ pub fn parse(value: []const u8) ?Priority {
         if (c.done()) return p;
         if (!c.take(',')) return null;
         c.spaces();
-        if (c.done()) return null;
     }
 }
 

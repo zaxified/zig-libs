@@ -265,10 +265,8 @@ pub fn Session(comptime T: type) type {
 
         /// The request streams, by id.
         streams: std.ArrayList(*Stream) = .empty,
-        queued: usize = 0,
         turns: u64 = 0,
         held: usize = 0,
-        timer: u64 = std.math.maxInt(u64),
 
         own: [3]Out = @splat(.{}),
         peer_control: In = .{},
@@ -357,7 +355,6 @@ pub fn Session(comptime T: type) type {
         fn dropAll(s: *Self) void {
             for (s.streams.items) |st| s.destroy(st);
             s.streams.clearRetainingCapacity();
-            s.queued = 0;
         }
 
         fn destroy(s: *Self, st: *Stream) void {
@@ -397,8 +394,7 @@ pub fn Session(comptime T: type) type {
                     st.readable = true;
                     st.announced = false;
                     st.last_in = now;
-                    s.arm(now, s.limits.body_timeout);
-                    s.queue(st);
+                    queue(st);
                 } else {
                     for ([_]*In{ &s.peer_control, &s.peer_encoder, &s.peer_decoder }) |in| {
                         if (in.id == id) in.readable = true;
@@ -409,14 +405,14 @@ pub fn Session(comptime T: type) type {
                 },
                 .writable => |id| if (s.find(id)) |st| {
                     st.waiting = false;
-                    s.queue(st);
+                    queue(st);
                 } else for (&s.own) |*o| {
                     if (o.id == id) o.waiting = false;
                 },
                 .stream_done => |id| if (s.find(id)) |st| {
                     st.write_over = true;
                     if (st.told and st.fin_sent) st.delivered = true;
-                    s.queue(st);
+                    queue(st);
                 },
                 .stream_reset => |x| if (s.find(x.id)) |st| {
                     s.peerReset(q, st, x.code);
@@ -459,8 +455,6 @@ pub fn Session(comptime T: type) type {
             s.dropDecoder();
             s.dropEncoder();
             s.peer = null;
-            s.updates.clearRetainingCapacity();
-            s.accepted = 0;
             s.goaway_sent = null;
             s.goaway_received = null;
             s.settings_due = false;
@@ -476,14 +470,9 @@ pub fn Session(comptime T: type) type {
             for (s.unknown.items) |*u| u.readable = true;
             s.readPeer(q);
             for (s.streams.items) |st| {
-                st.readable = true;
                 st.announced = false;
-                st.write_over = true;
-                st.waiting = false;
-                st.want_writable = false;
-                st.out.clearAndFree(s.gpa);
-                st.out_at = 0;
-                s.queue(st);
+                s.endWriting(st);
+                queue(st);
             }
         }
 
@@ -496,7 +485,7 @@ pub fn Session(comptime T: type) type {
                 s.endWriting(st);
             }
             if (st.told) st.reset_code = c;
-            s.queue(st);
+            queue(st);
         }
 
         fn peerStop(s: *Self, q: *T, st: *Stream, c: u62) void {
@@ -504,7 +493,7 @@ pub fn Session(comptime T: type) type {
             if (!st.fin_sent and !s.charge(q, st)) return;
             s.endWriting(st);
             if (st.told) st.stop_code = c;
-            s.queue(st);
+            queue(st);
         }
 
         /// A request cancelled before it was answered. False: the peer did that too often.
@@ -558,16 +547,14 @@ pub fn Session(comptime T: type) type {
             return st;
         }
 
-        fn queue(s: *Self, st: *Stream) void {
-            if (st.queued) return;
+        /// `next` looks at it in its turn.
+        fn queue(st: *Stream) void {
             st.queued = true;
-            s.queued += 1;
         }
 
         /// The queued stream to serve: by urgency, then those that are not incremental by id, then the
         /// incremental ones in turn (RFC 9218 section 10).
         fn pick(s: *const Self) ?usize {
-            if (s.queued == 0) return null;
             var best: ?usize = null;
             var key: [3]u64 = undefined;
             for (s.streams.items, 0..) |st, i| {
@@ -612,8 +599,7 @@ pub fn Session(comptime T: type) type {
                 return;
             };
             new.readable = true;
-            s.arm(s.now, s.limits.head_timeout);
-            s.queue(new);
+            queue(new);
         }
 
         // ── next ────────────────────────────────────────────────────────────
@@ -625,7 +611,6 @@ pub fn Session(comptime T: type) type {
                 s.accept(q);
                 s.openOwn(q);
                 s.readPeer(q);
-                s.flushOwn(q);
                 s.expire(q);
             }
             if (s.dead()) return s.closedEvent();
@@ -648,9 +633,7 @@ pub fn Session(comptime T: type) type {
             while (s.pick()) |i| {
                 const st = s.streams.items[i];
                 if (s.advance(q, st)) |event| return event;
-                if (s.dead()) return s.closedEvent();
                 st.queued = false;
-                s.queued -= 1;
                 if (st.read_over and st.write_over) {
                     _ = s.streams.orderedRemove(i);
                     s.destroy(st);
@@ -752,7 +735,7 @@ pub fn Session(comptime T: type) type {
         /// transport holds up only this stream by it, and the clock of a stuck reader decides;
         /// elsewhere the reading side is given up.
         fn takeAside(s: *Self, q: *T, st: *Stream) void {
-            if (st.read_over or s.closed != null) return;
+            if (s.closed != null) return;
             if (!st.waiting and st.out.items.len == 0 and !st.blocked) return;
             while (st.readable and !st.fin_seen) {
                 const got = q.peek(st.id) catch {
@@ -774,11 +757,8 @@ pub fn Session(comptime T: type) type {
                 }
                 st.taken.appendSlice(s.gpa, got.bytes[0..n]) catch return s.outOfMemory(q);
                 s.held += n;
-                const last = got.fin and n == got.bytes.len;
-                const short = n < got.bytes.len;
+                if (got.fin and n == got.bytes.len) st.fin_seen = true;
                 q.consume(st.id, n);
-                if (last) st.fin_seen = true;
-                if (short or last) return;
             }
         }
 
@@ -814,7 +794,6 @@ pub fn Session(comptime T: type) type {
                     .data => {
                         if (st.unread_since == null) {
                             st.unread_since = s.now;
-                            s.arm(s.now, s.limits.stuck_reader);
                         }
                         if (st.announced) return null;
                         st.announced = true;
@@ -960,7 +939,6 @@ pub fn Session(comptime T: type) type {
                 },
             }
             st.told = true;
-            s.arm(s.now, s.limits.body_timeout);
             const early = q.earlyData();
             const from = s.source(q, st);
             return .{ .head = .{ .id = st.id, .fields = fields, .early = early, .end = from.fin and from.bytes.len == 0 } };
@@ -1005,9 +983,6 @@ pub fn Session(comptime T: type) type {
         /// Reading is over. `clean`: nothing is left to tell the peer's encoder.
         fn endReading(s: *Self, q: *T, st: *Stream, clean: bool) void {
             st.read_over = true;
-            st.state = .header;
-            st.blocked = false;
-            st.unread_since = null;
             st.payload.clearAndFree(s.gpa);
             s.held -= st.held();
             st.taken.clearAndFree(s.gpa);
@@ -1025,10 +1000,7 @@ pub fn Session(comptime T: type) type {
         fn endWriting(s: *Self, st: *Stream) void {
             st.write_over = true;
             st.waiting = false;
-            st.want_writable = false;
-            st.data_left = 0;
             st.out.clearAndFree(s.gpa);
-            st.out_at = 0;
         }
 
         /// A stream error: both directions are given up.
@@ -1042,7 +1014,7 @@ pub fn Session(comptime T: type) type {
                 s.endReading(q, st, false);
             }
             if (st.told) st.fail_code = c;
-            s.queue(st);
+            queue(st);
         }
 
         fn abandonReading(s: *Self, q: *T, st: *Stream, c: u62) void {
@@ -1051,7 +1023,7 @@ pub fn Session(comptime T: type) type {
             if (s.closed == null) q.stopSending(st.id, c);
             s.endReading(q, st, false);
             st.abandon_code = c;
-            s.queue(st);
+            queue(st);
         }
 
         /// Copies body octets of `id` into `out` and says how many; 0 when there are none now.
@@ -1070,23 +1042,17 @@ pub fn Session(comptime T: type) type {
                 filled += n;
                 if (st.left == 0) {
                     st.state = .header;
-                    st.announced = false;
                 }
             }
             if (filled != 0) {
                 st.last_in = now;
                 st.unread_since = null;
-                s.arm(now, s.limits.body_timeout);
             }
-            s.queue(st);
+            queue(st);
             return filled;
         }
 
         // ── time ────────────────────────────────────────────────────────────
-
-        fn arm(s: *Self, from: u64, span: u64) void {
-            if (span != 0) s.timer = @min(s.timer, from +| span);
-        }
 
         const Clock = struct { at: u64, what: enum { stuck, head, body } };
 
@@ -1107,14 +1073,9 @@ pub fn Session(comptime T: type) type {
         }
 
         fn expire(s: *Self, q: *T) void {
-            if (s.now < s.timer) return;
-            s.timer = std.math.maxInt(u64);
             for (s.streams.items) |st| {
                 const d = s.deadline(st) orelse continue;
-                if (s.now < d.at) {
-                    s.timer = @min(s.timer, d.at);
-                    continue;
-                }
+                if (s.now < d.at) continue;
                 switch (d.what) {
                     .stuck => s.abandonReading(q, st, code.request_cancelled),
                     .head, .body => s.fail(q, st, code.request_cancelled),
@@ -1189,8 +1150,7 @@ pub fn Session(comptime T: type) type {
                 if (o.at < o.buf.items.len) {
                     o.waiting = true;
                 } else {
-                    // Kept for the next acknowledgment; without a dynamic table nothing follows soon.
-                    if (s.limits.qpack_max_table_capacity == 0 or o.buf.capacity > 256) o.buf.clearAndFree(s.gpa) else o.buf.clearRetainingCapacity();
+                    o.buf.clearAndFree(s.gpa);
                     o.at = 0;
                 }
             }
@@ -1203,7 +1163,6 @@ pub fn Session(comptime T: type) type {
 
         /// The decoder's acknowledgments go to their stream.
         fn collectInstructions(s: *Self, q: *T) void {
-            if (s.limits.qpack_max_table_capacity == 0 or s.closed != null) return;
             const o = &s.own[decoder_stream];
             const decoder = s.decoder orelse return;
             decoder.writeDecoderStream(&o.buf) catch return s.outOfMemory(q);
@@ -1471,8 +1430,7 @@ pub fn Session(comptime T: type) type {
                     st.unblocked = u.result;
                     // The wait was for the table, not for the peer's next octet of this stream.
                     st.last_in = s.now;
-                    s.arm(s.now, s.limits.body_timeout);
-                    s.queue(st);
+                    queue(st);
                 } else if (u.result) |fields| {
                     var f = fields;
                     f.deinit(s.gpa);
@@ -1511,22 +1469,22 @@ pub fn Session(comptime T: type) type {
             if (st.out.items.len != 0) {
                 const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| switch (err) {
                     error.OutOfMemory => return s.outOfMemory(q),
-                    else => return s.wait(st),
+                    else => return wait(st),
                 };
                 st.out_at += n;
-                if (st.out_at < st.out.items.len) return s.wait(st);
+                if (st.out_at < st.out.items.len) return wait(st);
                 st.out.clearAndFree(s.gpa);
                 st.out_at = 0;
             }
             if (st.fin_wanted and !st.fin_sent and st.data_left == 0) {
-                q.finish(st.id) catch return s.wait(st);
+                q.finish(st.id) catch return wait(st);
                 st.fin_sent = true;
             }
         }
 
-        fn wait(s: *Self, st: *Stream) void {
+        fn wait(st: *Stream) void {
             st.waiting = true;
-            s.queue(st);
+            queue(st);
         }
 
         fn writing(s: *Self, id: StreamId) SendError!*Stream {
@@ -1569,7 +1527,6 @@ pub fn Session(comptime T: type) type {
             s.setPriority(q, st, m.priority orelse .{});
             s.flushOwn(q);
             s.flush(q, st);
-            s.queue(st);
             return id;
         }
 
@@ -1585,7 +1542,6 @@ pub fn Session(comptime T: type) type {
             st.fin_wanted = end;
             s.flushOwn(q);
             s.flush(q, st);
-            s.queue(st);
         }
 
         pub fn sendTrailers(s: *Self, q: *T, id: StreamId, fields: []const Field, now: u64) SendError!void {
@@ -1598,7 +1554,6 @@ pub fn Session(comptime T: type) type {
             st.fin_wanted = true;
             s.flushOwn(q);
             s.flush(q, st);
-            s.queue(st);
         }
 
         /// The most one DATA frame of ours carries.
@@ -1619,35 +1574,27 @@ pub fn Session(comptime T: type) type {
                     var header: [frame.max_header_len]u8 = undefined;
                     try st.out.appendSlice(s.gpa, frame.writeHeader(&header, frame.data, n));
                     st.data_left = n;
-                    // The header goes even when the last write was short: nothing is queued before it.
-                    st.waiting = false;
                     s.flush(q, st);
                     continue;
                 }
                 const want: usize = @intCast(@min(bytes.len - done, st.data_left));
                 const n = q.write(id, bytes[done..][0..want]) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        s.wait(st);
-                        return error.Stopped;
-                    },
+                    else => return error.Stopped,
                 };
                 done += n;
                 st.data_left -= n;
                 st.waiting = false;
                 if (n < want) {
-                    s.wait(st);
+                    wait(st);
                     break;
                 }
             }
             if (done < bytes.len) {
                 st.want_writable = true;
-                s.queue(st);
             } else if (end) {
                 st.fin_wanted = true;
-                st.waiting = false;
                 s.flush(q, st);
-                s.queue(st);
             }
             return done;
         }
@@ -1671,7 +1618,7 @@ pub fn Session(comptime T: type) type {
             if (st.read_over or s.closed != null) return;
             q.stopSending(id, c);
             s.endReading(q, st, false);
-            s.queue(st);
+            queue(st);
         }
 
         /// Changes the priority of a request. A client tells the server.
