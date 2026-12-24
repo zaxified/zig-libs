@@ -182,6 +182,7 @@ pub const Source = struct {
                 if (header != null) {
                     s.layout.header_sure = .certain;
                 } else if (start < list.len) {
+                    start = try s.pastTitles(scratch, list, start, columns, d);
                     var filled = false;
                     var values = false;
                     for (try s.split(scratch, list[start].bytes, d)) |f| {
@@ -216,6 +217,11 @@ pub const Source = struct {
                 if (r.count >= @min(2, columns)) break i;
             } else 0;
         }
+        // A header's own width is checked by `split` below.
+        if (header == null and columns > o.max_columns) {
+            s.diagnostics.row = list[start].at + lines_before;
+            return s.over(.columns);
+        }
         s.layout.columns = columns;
         if (start < list.len) s.layout.table_row = list[start].at + lines_before;
         if (header) |h| {
@@ -226,12 +232,31 @@ pub const Source = struct {
             s.layout.columns = @intCast(names.len);
             s.layout.header_row = s.layout.table_row;
         }
-        s.fields = try s.gpa.alloc([]const u8, o.max_columns);
+        // The limit may be far more than any record has: `splitRecord` grows it.
+        s.fields = try s.gpa.alloc([]const u8, @min(o.max_columns, 64));
         try s.restartText();
     }
 
+    /// The header's place under titles: lines with one text at their start, as
+    /// merged cells are exported (`Price list;;;`), over a line with a caption
+    /// in every column. `start` when there is no such line under them.
+    fn pastTitles(s: *Source, arena: Allocator, list: []const detect.Record, start: usize, columns: u32, d: u8) Error!usize {
+        if (columns < 2) return start;
+        var i = start;
+        titles: while (i < list.len and list[i].count == columns) : (i += 1) {
+            for (try s.split(arena, list[i].bytes, d), 0..) |f, at| {
+                if ((f.len != 0) != (at == 0)) break :titles;
+            }
+        }
+        if (i == start or i == list.len or list[i].count != columns) return start;
+        for (try s.split(arena, list[i].bytes, d)) |f| {
+            if (f.len == 0 or detect.looksLikeValue(f)) return start;
+        }
+        return i;
+    }
+
     fn split(s: *Source, arena: Allocator, bytes: []const u8, d: u8) Error![]const []const u8 {
-        const buf = try arena.alloc([]const u8, @min(csvstream.countFields(bytes, d, s.options.quote), s.options.max_columns + 1));
+        const buf = try arena.alloc([]const u8, @min(csvstream.countFields(bytes, d, s.options.quote), s.options.max_columns +| 1));
         if (buf.len > s.options.max_columns) return s.over(.columns);
         return csvstream.splitFields(bytes, buf, d, s.options.quote, arena) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -282,11 +307,7 @@ pub const Source = struct {
             s.diagnostics.row = at;
             if (rec.bytes.len > s.options.max_record_bytes) return s.over(.record_size);
             const arena = s.row_arena.allocator();
-            const fields = csvstream.splitFields(rec.bytes, s.fields, d, s.options.quote, arena) catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.FieldBufferTooSmall => s.over(.columns),
-                else => error.InvalidDialect,
-            };
+            const fields = try s.splitRecord(arena, rec.bytes, d);
             s.cells.clearRetainingCapacity();
             try s.cells.ensureTotalCapacity(s.gpa, @max(fields.len, s.layout.columns));
             for (fields) |f| s.cells.appendAssumeCapacity(if (f.len == 0) .empty else .{ .text = f });
@@ -305,6 +326,23 @@ pub const Source = struct {
             var row: Row = .{ .at = at, .place = s.place(at), .cells = s.cells.items };
             if (row.place == .data) row.total = s.captionTotal(row.cells);
             return row;
+        }
+    }
+
+    /// The fields of a record, at most `max_columns`, in `fields`.
+    fn splitRecord(s: *Source, arena: Allocator, bytes: []const u8, d: u8) Error![]const []const u8 {
+        while (true) {
+            return csvstream.splitFields(bytes, s.fields, d, s.options.quote, arena) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.FieldBufferTooSmall => {
+                    const max = s.options.max_columns;
+                    if (s.fields.len >= max) return s.over(.columns);
+                    s.fields = try s.gpa.realloc(s.fields, @min(max, s.fields.len *| 2));
+                    continue;
+                },
+                // Only a strict split gives the others.
+                else => error.InvalidDialect,
+            };
         }
     }
 
