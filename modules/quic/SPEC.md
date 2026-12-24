@@ -6,7 +6,7 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); an endpoint with its connections, each over one path, client and server, with its wire codecs, streams, loss recovery and congestion control; no migration, no path MTU search
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (1990/2059, 69 eq) · src 9bf0a8f9a5a71e97
+**Audit:** review 2026-12-23 · mutation 2026-12-24 (2487/2578, 91 eq) · src 33aa9cbe6500049c
 
 **Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 9,000 seeds, each label reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
 
@@ -872,6 +872,17 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
 - **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
   neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
 - **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).
+
+**Mutation 2026-12-24, delta of the endpoint (519 mutants of `endpoint*`, `token`, `timer_heap` and `KeyRing.opensAlone`):** 497 killed (13 of them
+hangs), 22 equivalent, 0 open. A first pass over 511 left 96. Its tests make two names with one hash by hand and ask for each seed, nonce and key whether it differs; the wiping
+of keys is judged in ReleaseFast, by the probes and by a search of the memory an endpoint had. Equivalent, by kind:
+
+- *Cost only (4):* a search for the empty name or in a table without such rows (2), and the row of the peer's reset token made again each time (2).
+- *Said twice (6):* `settle` in `wake`, `hold` and `rearm`, which allocate nothing, so the next call that does would settle as well (3); a row that `removeRow` looks for again; the ends
+  of two free lists, which `used` and the role keep anybody from reading (2).
+- *What does not happen (3):* a timeout of a handshake that allocates (2), and a server that is `connected` and not yet `confirmed` when a call returns.
+- *Order among equals (4)* in the heap.
+- *Seen by another instrument only (5):* what tells memcheck that the verdict over a token is no secret (3, `ctgrind_harness`); two copies in the HMAC of a reset token, below a burn that covers them.
 
 ### What paths and sockets will add, and where
 
