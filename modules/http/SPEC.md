@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-23 (1071/1203, 132 eq) · src 6b455c0b173c8f2c
+**Audit:** review 2026-11-13 · mutation 2026-12-23 (1071/1203, 132 eq) · src df2ca5e1d00089ed
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -666,6 +666,7 @@ under *Anchoring*.
   1 equivalent, 0 open. The first run left two further survivors, closed with tests (a `chunked` head over a bounded
   stream; a gzip-labelled stream announced as empty). Equivalent: dropping the `synthetic` condition on the HEAD
   answer, because a network answer to HEAD already has an empty body and no decoder.
+- **Source re-pin 2026-12-23 (no run, 6b455c0b173c8f2c → df2ca5e1d00089ed):** the merge of the fix for wiping an empty block (`zeroize.zig`, `hpack.zig` and their tests) into the branch of the four server defects. No mutant was run on those lines here.
 - **Delta mutation 2026-12-23 of the four server defects** (the server's own answer to `HEAD` on both protocols, a 1xx
   status set by a handler, no `RST_STREAM` on a closed stream, a body there is no memory for): 53 mutants, 51 killed,
   2 equivalent, 0 open. The first run left five survivors of the chosen test files: one was killed by the full suite, two
