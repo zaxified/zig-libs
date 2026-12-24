@@ -1555,6 +1555,7 @@ pub fn Session(comptime T: type) type {
             if (st.out.items.len != 0) {
                 const n = q.write(st.id, st.out.items[st.out_at..]) catch |err| switch (err) {
                     error.OutOfMemory => return s.outOfMemory(q),
+                    error.Stopped => return s.stoppedByWrite(q, st),
                     else => return wait(st),
                 };
                 st.out_at += n;
@@ -1563,9 +1564,19 @@ pub fn Session(comptime T: type) type {
                 st.out_at = 0;
             }
             if (st.fin_wanted and !st.fin_sent and st.data_left == 0) {
-                q.finish(st.id) catch return wait(st);
+                q.finish(st.id) catch |err| switch (err) {
+                    error.Stopped => return s.stoppedByWrite(q, st),
+                    else => return wait(st),
+                };
                 st.fin_sent = true;
             }
+        }
+
+        /// The transport refused our octets: the peer stopped them. Its event may have gone by
+        /// already (the stream was accepted late), so this is where it is told, with a code of our
+        /// own; the event, if it still comes, finds the writing over.
+        fn stoppedByWrite(s: *Self, q: *T, st: *Stream) void {
+            s.peerStop(q, st, code.request_cancelled);
         }
 
         fn wait(st: *Stream) void {
@@ -1658,7 +1669,7 @@ pub fn Session(comptime T: type) type {
             if (end and bytes.len < st.data_left) return error.FrameOwed;
             s.flush(q, st);
             var done: usize = 0;
-            while (done < bytes.len and st.out.items.len == 0) {
+            while (done < bytes.len and st.out.items.len == 0 and !st.write_over) {
                 if (st.data_left == 0) {
                     const n = @min(bytes.len - done, data_frame);
                     var header: [frame.max_header_len]u8 = undefined;
@@ -1673,6 +1684,7 @@ pub fn Session(comptime T: type) type {
                 }
                 const want: usize = @intCast(@min(bytes.len - done, st.data_left));
                 const n = q.write(id, bytes[done..][0..want]) catch |err| {
+                    if (err == error.Stopped) s.stoppedByWrite(q, st);
                     if (done != 0) {
                         queue(st);
                         break;
@@ -1690,11 +1702,14 @@ pub fn Session(comptime T: type) type {
                     break;
                 }
             }
+            // Found stopped on the way, before anything of ours was taken.
+            if (st.write_over and done == 0) return error.Stopped;
             if (done < bytes.len) {
                 st.want_writable = true;
             } else if (end) {
                 st.fin_wanted = true;
                 s.flush(q, st);
+                if (st.write_over and done == 0) return error.Stopped;
             }
             return done;
         }

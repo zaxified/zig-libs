@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session`: a write the transport refuses as stopped ends the
+  writing there and tells `.stopped`. Before, the session waited for a `stop_sending` that
+  could have gone by already (a stream accepted late), and the stream stayed for ever.
 - **2026-12-23** — **BEHAVIOURAL:** `Session.readBody` goes on over the DATA frames that
   follow while `out` has room, so a body cut into tiny frames no longer costs a turn of
   `next` per frame.
