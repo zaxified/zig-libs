@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A streamed request body there is no memory for: over a session other than HTTP/2 the peer is told to stop, and a response left without an end is reset.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** When a response ends the connection, the multiplexing core refuses the requests that have no handler yet, so that the peer can repeat them. HTTP/2 does as before: its owner drops the connection.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** The check that drops a `server_name` or `alt_svc` with CR, LF or NUL moved from `h2_server` into the multiplexing core, where the first request of any session passes it.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A handler that waits for room to send ends as soon as its job is given up: the multiplexing core asks before it offers octets, where only the HTTP/2 session did. HTTP/2 sends the same octets.

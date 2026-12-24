@@ -70,6 +70,8 @@ const Conn = struct {
     lost: enum { nothing, fields, data, end } = .nothing,
     /// The peer resets a stream as soon as it has all it was offered.
     reset_on_data: bool = false,
+    /// No memory for the next body octets, for nothing else.
+    starved: ?*testing.FailingAllocator = null,
     /// No stream may stay open.
     no_detach: bool = false,
 
@@ -125,7 +127,9 @@ const Conn = struct {
         };
         job.owed += bytes.len;
         if (!job.streaming) s.credit(id, bytes.len);
+        if (s.starved) |f| f.fail_index = f.alloc_index;
         core.takeBody(s, job, bytes);
+        if (s.starved) |f| f.fail_index = std.math.maxInt(usize);
         s.gate.announce();
     }
 
@@ -899,8 +903,8 @@ fn waitersOverModel(end: End, io: ?std.Io) !void {
     if (end != .connection) {
         try c.settle();
         try testing.expectEqual(@as(usize, 0), c.jobs.count());
-        // Released by that, not by the stall limit, which would abort it.
-        if (end == .given_up) try testing.expectEqual(@as(?Code, null), c.out.getPtr(0).?.reset);
+        // Released by that, not by the stall limit, which cancels it.
+        if (end == .given_up) try testing.expectEqual(@as(?Code, .internal_error), c.out.getPtr(0).?.reset);
     }
     Conn.core.drain(&c);
     try testing.expectEqual(@as(u32, 0), c.gate.inflight);
@@ -1327,5 +1331,42 @@ test "mux: a server_name or alt_svc that cannot go on the wire is dropped" {
         for (o.head.?) |f| {
             try testing.expect(!std.mem.eql(u8, f.name, "server") and !std.mem.eql(u8, f.name, "alt-svc"));
         }
+    }
+}
+
+test "mux: a body there is no memory for ends for the peer too, whatever the handler does" {
+    const T = struct {
+        fn swallows(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            _ = Probe.of(req).entered.fetchAdd(1, .release);
+            _ = req.reader().discardRemaining() catch {};
+            try rw.writeAll("fine");
+        }
+    };
+    for ([_]Server.Handler{ waits, T.swallows }) |handler| {
+        var probe: Probe = .{};
+        var threads: Threads = .{};
+        defer threads.join();
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var opts = options(waiting, &probe);
+        opts.handler = handler;
+        opts.dispatcher = threads.dispatcher();
+        var c: Conn = .init(failing.allocator(), opts);
+        defer c.deinit();
+        defer Conn.core.drain(&c);
+        c.room = 100;
+        try c.request(0, head("POST", "/r", &.{}), .{ .complete = false });
+        _ = try c.step();
+        until(&probe.entered, 1);
+        c.starved = &failing;
+        c.data(0, "body");
+        try testing.expectEqual(@as(u32, 1), c.stops);
+        try c.settle();
+        const o = c.out.getPtr(0).?;
+        // The failed read is answered; the answer that ignored it is not sent.
+        const answered = handler == @as(Server.Handler, waits);
+        try testing.expectEqual(answered, o.end);
+        try testing.expectEqual(if (answered) null else @as(?Code, .internal_error), o.reset);
+        try testing.expectEqual(c.received, c.returned);
+        try testing.expectEqual(@as(usize, 0), c.jobs.count());
     }
 }

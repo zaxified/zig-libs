@@ -1163,6 +1163,10 @@ pub fn Mux(comptime Session: type) type {
                     // dropping is safe accounting-wise; fail the read instead of
                     // silently truncating the body.
                     job.kill();
+                    // The rest of it is of no use to anybody. The answer to the
+                    // failed read, or the lack of one, is `finishJob`'s. (HTTP/2
+                    // says nothing here: the only word it has ends the response.)
+                    if (!Session.inline_handlers) s.stopReading(@intCast(job.id));
                 };
                 return;
             }
@@ -1455,8 +1459,14 @@ pub fn Mux(comptime Session: type) type {
         pub fn finishJob(s: *Session, id: StreamId, disp: Disposition) void {
             if (s.jobs.getPtr(id)) |job| {
                 // A job given up (`rst`) is not stopped again: its peer reset
-                // the stream, or whoever called `dropJob` aborted it.
-                if (disp != .close and !job.complete and !job.rst and !job.over_cap) {
+                // the stream, or whoever called `dropJob` aborted it. `takeBody`
+                // gives one up too, and a handler that swallows the failed read
+                // leaves its response without an end: the abort is for that one,
+                // and does nothing for the others. (HTTP/2 keeps its octets; see
+                // the backlog in SPEC.)
+                if (job.rst) {
+                    if (!Session.inline_handlers) _ = s.abort(id, .internal);
+                } else if (disp != .close and !job.complete and !job.over_cap) {
                     s.stopReading(id);
                 }
                 // The handler has returned: nothing points into the job any more.
