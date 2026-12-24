@@ -33,6 +33,8 @@ pub const Seen = struct {
     head_end: bool = false,
     early: bool = false,
     trailers: bool = false,
+    /// Where the trailers begin in `fields`.
+    head_len: usize = 0,
     ended: bool = false,
     delivered: bool = false,
     writable: u32 = 0,
@@ -185,6 +187,7 @@ pub fn Harness(comptime T: type) type {
                     x.head_end = v.end;
                     x.early = v.early;
                     try h.addFields(&x.fields, list);
+                    x.head_len = x.fields.items.len;
                 },
                 .trailers => |v| {
                     var list = v.fields;

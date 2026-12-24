@@ -72,10 +72,6 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         }
         return;
     }
-    if (std.mem.eql(u8, req.path, "/bad-head")) {
-        rw.setStatus(101);
-        return;
-    }
     if (std.mem.eql(u8, req.path, "/close")) {
         try rw.setHeader("connection", "close");
         return rw.writeAll("bye");

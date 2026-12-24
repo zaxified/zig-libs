@@ -167,12 +167,17 @@ test "a head above the limit is answered 431" {
         var p: Probe = .{};
         defer p.deinit();
         var r: Rig(T) = undefined;
-        try r.init(.{ .options = p.options() });
+        var o = p.options();
+        // On the server's own answers too, and only as far as they are values.
+        o.server_name = " s\t";
+        o.alt_svc = "h3\r\n";
+        try r.init(.{ .options = o });
         defer r.deinit();
         const long: [20_000]u8 = @splat('a');
         const id = try r.request(&(get ++ .{field("x", &long)}), true);
         try r.run();
-        try testing.expect(std.mem.startsWith(u8, r.seen(id).fields.items, ":status: 431\n"));
+        try testing.expectEqualStrings(":status: 431\nserver: s\ncontent-type: text/plain\ncontent-length: 32\n", r.seen(id).fields.items);
+        try testing.expectEqualStrings("Request Header Fields Too Large\n", r.seen(id).body.items);
         try testing.expect(r.seen(id).ended);
         try testing.expectEqual(@as(u32, 0), p.entered.load(.monotonic));
         try testing.expectEqual(@as(u32, 1), p.errors);
@@ -385,7 +390,8 @@ test "a client that takes nothing is given up after a minute, one that takes a l
                 _ = try r.turn();
             }
         }
-        while (c.outs.items[0].stuck_since == null) {
+        // After `.again` the deadline is now.
+        while (c.outs.items[0].stuck_since == null or r.turn_was == .again) {
             try patience.spend();
             _ = try r.turn();
         }

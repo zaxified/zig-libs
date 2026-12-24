@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the requests that every protocol of `http.mux`
+  answers alike run over `ServerConnection` too, beside a real HTTP/2 run of each; a 431
+  carries the fields of every answer (`date`, `server`, `alt-svc`).
 - **2026-12-23** — **ADDED:** `ServerConnection(T)`, the server side of one connection:
   handlers `fn (*Request, *ResponseWriter)` of `http` run over HTTP/3 as they do over
   HTTP/1.1 and 2, on threads or fibers, with streamed bodies, trailers, responses that stay

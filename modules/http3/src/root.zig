@@ -33,6 +33,7 @@ test {
     _ = server;
     _ = @import("server_test.zig");
     _ = @import("server_state_test.zig");
+    _ = @import("server_scenarios_test.zig");
     _ = @import("server_bounds_test.zig");
     _ = @import("server_fuzz_test.zig");
     _ = @import("server_stress_test.zig");

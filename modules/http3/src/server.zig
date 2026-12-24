@@ -302,6 +302,11 @@ pub fn ServerConnection(comptime T: type) type {
                 .session = .init(gpa, .server, limits),
                 .body_timeout = options.limits.body_timeout,
             };
+            // The core looks at them when it takes the first request. A 431 may go out before that.
+            for ([_]*?[]const u8{ &c.opts.server_name, &c.opts.alt_svc }) |v| if (v.*) |x| {
+                const value = std.mem.trim(u8, x, " \t");
+                v.* = if (value.len != 0 and http.h1.isValidFieldValue(value)) value else null;
+            };
         }
 
         /// Returns when no handler runs any more; after `Turn.done` that is at once.
@@ -561,7 +566,8 @@ pub fn ServerConnection(comptime T: type) type {
             if (c.opts.on_error) |hook| hook(c.opts.on_error_ctx, .request_refused, null, 431, c.opts.peer);
             c.gate.lock();
             defer c.gate.unlock();
-            c.answer(id, 431);
+            // The method went with the head.
+            _ = Core.answer(c, id, 431, false);
         }
 
         /// A record for a new stream, or null: too many, no memory, or the id is in use (a transport
@@ -1173,12 +1179,12 @@ pub fn ServerConnection(comptime T: type) type {
             var count: usize = 0;
             for (fields) |f| {
                 if (unwelcome(f)) continue;
-                size += 8 + f.name.len + trimmed(f).len;
+                size += 8 + f.name.len + f.value.len;
                 count += 1;
             }
             if (count > max_head_fields) return error.OutOfMemory;
             try wipe.ensureUnused(c.gpa, list, size, least);
-            for (fields) |f| if (!unwelcome(f)) pack(list, f.name, trimmed(f), f.sensitive);
+            for (fields) |f| if (!unwelcome(f)) pack(list, f.name, f.value, f.sensitive);
             o.held += size;
             c.staged_total += size;
             o.dirty = true;
@@ -1240,19 +1246,6 @@ pub fn ServerConnection(comptime T: type) type {
             };
             o.fin = true;
             return .keep;
-        }
-
-        /// An answer of the server's own to a request that never became a job.
-        fn answer(c: *Self, id: StreamId, status: u16) void {
-            var number: [8]u8 = undefined;
-            var length: [8]u8 = undefined;
-            var line: [64]u8 = undefined;
-            const text = std.mem.print(&line, "{s}\n", .{http.Server.reasonPhrase(status)}) catch return;
-            _ = c.sendAnswer(id, &.{
-                .{ .name = ":status", .value = std.mem.print(&number, "{d}", .{status}) catch return },
-                .{ .name = "content-type", .value = "text/plain" },
-                .{ .name = "content-length", .value = std.mem.print(&length, "{d}", .{text.len}) catch return },
-            }, text);
         }
 
         /// The owner is to give the stream up.
@@ -1383,11 +1376,6 @@ fn unpack(bytes: []const u8, out: *[max_head_fields]qpack.Field) []const qpack.F
 /// Belongs to requests (RFC 9114 section 4.2).
 fn unwelcome(f: hpack.Field) bool {
     return std.mem.eql(u8, f.name, "te");
-}
-
-/// White space at the ends is not a part of a value (RFC 9110 section 5.5), and none may go out.
-fn trimmed(f: hpack.Field) []const u8 {
-    return std.mem.trim(u8, f.value, " \t");
 }
 
 /// The two header codecs decode into the same thing under two names.
