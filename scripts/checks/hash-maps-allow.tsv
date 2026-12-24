@@ -1,57 +1,89 @@
 # file	maps allowed	reason
+modules/abuseguard/src/root.zig	1	not looked at yet
 modules/acme/src/Client.zig	2	challenge tokens and domain names of the orders the application places (CA and configuration); a request only looks up
 modules/acme/src/Manager.zig	1	the configured domain names
 modules/acme/src/storage.zig	2	storage keys acme builds from its account and the configured domain names
 modules/blobstore/src/root.zig	2	hex SHA-256 digests of the caller's keep list
 modules/cookies/src/psl.zig	1	the public suffix list the application loads
+modules/dataframe/src/structure.zig	1	not looked at yet
+modules/df-elect/src/checks.zig	2	not looked at yet
 modules/diskfree/src/table.zig	1	mount points of the kernel's mount table: local users who may mount, bounded by fs.mount-max
-modules/diskusage/src/parallel.zig	1	test support outside a test block: the post-order check over the test tree
+modules/diskusage/src/parallel.zig	2	test support outside a test block: the post-order check over the test tree; 1 not looked at yet
+modules/diskusage/src/scan.zig	1	not looked at yet
 modules/dns/src/CachingResolver.zig	2	query names, bounded: at most Options.max_entries (4096) entries, and one in-flight entry per calling thread
+modules/doubleratchet/src/ratchet.zig	3	not looked at yet
 modules/ebpf/src/bpflink.zig	1	symbol names of the listing the program selects from (the running kernel's)
 modules/ebpf/src/kconfig.zig	1	options of the running kernel's configuration
-modules/ebpf/src/object.zig	4	symbol and section names of the program's own BPF object file
+modules/ebpf/src/object.zig	6	symbol and section names of the program's own BPF object file; 2 not looked at yet
 modules/fleetsim/src/declare.zig	1	names in the operator's fleet description
 modules/fontsubset/src/layout.zig	1	open: keys are built from the layout tables of a font file, which may come from outside
 modules/fuzzysearch/src/root.zig	1	test support outside a test block: the oracle of the differential test
 modules/grpc/src/health.zig	1	service names the application sets
+modules/http/src/mux.zig	1	not looked at yet
+modules/http3/src/socket_model.zig	1	not looked at yet
+modules/http3/src/toy.zig	1	not looked at yet
 modules/idempotency/src/kvbackend.zig	1	client-chosen keys, bounded: one per reserved request that has not finished
 modules/idempotency/src/root.zig	1	client-chosen keys, bounded: one per request being handled
 modules/imap/src/client.zig	1	capability names of the IMAP server the application logs in to, which it already trusts with the mail
 modules/ipcbus/src/root.zig	1	bounded: at most the comptime max_keys entries
+modules/isis-flood/src/scheduler.zig	1	not looked at yet
+modules/isis-lsdb/src/store.zig	2	not looked at yet
+modules/isis-sim/src/spec.zig	1	not looked at yet
+modules/jinja/src/filters.zig	1	not looked at yet
 modules/jinja/src/render.zig	2	names written in the templates and set by the application
 modules/jinja/src/root.zig	3	filter, test and function names the application registers
 modules/jobqueue/src/root.zig	2	open: partition names and unique keys are the producer's, and may carry a client's value
-modules/keyedhash/src/root.zig	1	test support outside a test block: the model of the fuzz target
+modules/keyedhash/src/root.zig	6	test support outside a test block: the model of the fuzz target; 5 not looked at yet
 modules/kv/src/sim.zig	6	test support outside a test block: the crash simulator's file names
 modules/kvtree/src/root.zig	3	open: the change index is keyed by stored keys, which the caller's data chooses; the other two are a test's model
-modules/matrix-crypto/src/txn.zig	1	open: table keys made of room and session ids of an import
+modules/l2forward/src/root.zig	1	not looked at yet
+modules/loopix/src/adversary.zig	2	not looked at yet
+modules/matrix-crypto/src/gossip.zig	1	not looked at yet
+modules/matrix-crypto/src/harness.zig	5	not looked at yet
+modules/matrix-crypto/src/key_bundle.zig	1	not looked at yet
+modules/matrix-crypto/src/key_file.zig	1	not looked at yet
+modules/matrix-crypto/src/machine.zig	1	not looked at yet
+modules/matrix-crypto/src/share.zig	7	not looked at yet
+modules/matrix-crypto/src/todo.zig	1	not looked at yet
+modules/matrix-crypto/src/txn.zig	3	open: table keys made of room and session ids of an import; 2 not looked at yet
 modules/mcp/src/skills.zig	3	paths and URIs of the server's own skill files
 modules/mcp-http/src/root.zig	1	session ids the server generates; a request only looks up
-modules/metrics/src/root.zig	2	open: family names are the program's, but the set of emitted label values holds whatever the samples carry
+modules/metrics/src/root.zig	3	open: family names are the program's, but the set of emitted label values holds whatever the samples carry; 1 not looked at yet
+modules/mqtt/src/broker.zig	1	not looked at yet
 modules/oauthdevice/src/root.zig	1	members of the authorization server's answer, at most max_response (256 KiB)
+modules/ocspcache/src/root.zig	1	not looked at yet
 modules/omemo/src/stanza.zig	2	JIDs of one message, bounded: at most max_recipients (1024)
-modules/openapi/src/root.zig	14	names from the application's routes, schemas and document
+modules/opcua/src/nodestore.zig	1	not looked at yet
+modules/openapi/src/root.zig	16	names from the application's routes, schemas and document; 2 not looked at yet
 modules/pdfwrite/src/root.zig	1	destination names the program adds to its own document
 modules/pg/src/conn.zig	1	parameter names sent by the database server, which the client already trusts with every result
 modules/pg/src/startup.zig	1	parameter names sent by the database server, which the client already trusts with every result
 modules/pgcatalog/src/order.zig	1	table names of the database schema being read
 modules/pgcatalog/src/root.zig	3	object names of the database schema being read
 modules/procrun/src/root.zig	2	test support outside a test block: environment pairs of a test
+modules/raft/src/checks.zig	3	not looked at yet
+modules/raft/src/server.zig	4	not looked at yet
 modules/ramcache/src/sharded.zig	1	inflight: one entry per load in progress, so at most one per calling thread
 modules/rbac/src/policy.zig	1	domain names the application or its policy file creates
 modules/rbac/src/root.zig	10	open: user names in `assignments` may come from registration; role and attribute names are the administrator's and the program's
 modules/readthrough/src/root.zig	3	open: the keys of one getAll batch are the caller's; in_flight holds one per load in progress, the third is a test's source
+modules/reconcilable/src/queue.zig	2	not looked at yet
+modules/reconcilable/src/workqueue.zig	2	not looked at yet
 modules/router/src/root.zig	1	path segments of the routes the program registers; a request only looks up
 modules/secretstore/src/root.zig	1	open: service and account names of the in-memory backend may be user names
 modules/seglog/src/root.zig	2	open: compaction keys come from the records' contents
 modules/sessions/src/root.zig	1	test support outside a test block: the model of a fuzz target
 modules/simio/src/fs.zig	3	test support outside a test block: the simulated file system's names
 modules/simio/src/net.zig	1	socket paths of the program under simulation
+modules/spbfib/src/root.zig	1	not looked at yet
 modules/staticfiles/src/root.zig	1	paths of the files in the served directory; a request only looks up
+modules/threshold_ecdsa/src/presig_store.zig	1	not looked at yet
 modules/tlsresume/src/replay.zig	1	tickets the server issued and verified before marking them, at most `capacity`
 modules/trie/src/root.zig	1	test support outside a test block: the oracle of the differential test
 modules/validate/src/root.zig	1	members of one object, bounded: Limits.max_object_members (1000)
 modules/writebehind/src/root.zig	11	open: cache keys are the caller's (memory tier, latest, orphans, tombstones, retry_at); in_flight is bounded by the workers, one map is a test's sink
 modules/writebehind/src/sqlsink.zig	6	test support outside a test block: the fake database
 modules/x509/src/policy.zig	2	open: policy OIDs of a peer's certificate, bounded only by the certificate's size
-modules/xlsx/src/styles.zig	1	number format codes the writing program adds
+modules/xlsx/src/styles.zig	3	number format codes the writing program adds; 2 not looked at yet
+modules/yaml/src/compose.zig	2	not looked at yet
+modules/yaml/src/emit.zig	1	not looked at yet

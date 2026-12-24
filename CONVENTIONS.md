@@ -237,8 +237,9 @@ seed. A table whose keys come from a peer or a file MUST be one of:
   SPEC.
 
 What the module writes or returns must not follow the order of a keyed table. A test shows it
-by counting work, not time. `scripts/checks/check-hash-maps.py` lists the string maps left with
-the fixed hash and fails when a file gains one.
+by counting work, not time. `scripts/checks/check-hash-maps.py` lists the tables left with the
+fixed hash (string maps and sets, `AutoHashMap` over more than one number of 64 bits, contexts that
+do not name `keyedhash`) and fails when a file gains one.
 
 ## 3. Naming & structure
 
