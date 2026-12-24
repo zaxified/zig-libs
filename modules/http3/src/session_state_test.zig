@@ -1794,3 +1794,29 @@ test "a trailer section that waits for the table is under the body timeout" {
         }
     }
 }
+
+test "PRIORITY_UPDATE between the halves of a head overrides its field" {
+    inline for (both) |T| {
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .client = null, .config = quiet(T) });
+        defer h.deinit();
+        const control = try h.control(.client);
+        try h.run();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        _ = try message(&bytes, &(get ++ [_]Field{field("priority", "u=5")}), null);
+        const id = try h.open(.client, .bidi);
+        try h.write(.client, id, bytes.items[0..3]);
+        try h.run();
+        var update: Bytes = .empty;
+        defer update.deinit(gpa);
+        try harness.frameOf(&update, gpa, 0xf0700, "\x00u=2");
+        try h.write(.client, control, update.items);
+        try h.run();
+        try h.write(.client, id, bytes.items[3..]);
+        h.finish(.client, id);
+        try h.run();
+        try testing.expectEqual(@as(u32, 1), h.seen(.server, id).heads);
+        try testing.expectEqual(2, h.ses(.server).streams.items[0].priority.urgency);
+    }
+}

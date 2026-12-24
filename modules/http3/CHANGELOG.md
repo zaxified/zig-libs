@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session`: a PRIORITY_UPDATE that arrives before the
+  request's head is read is no longer overwritten by the head's `priority` field.
 - **2026-12-23** — **BUG FIX:** `Session` applies `body_timeout` to a request whose trailers
   wait for the QPACK table; such a stream had no clock and was held for as long as the
   connection lived.

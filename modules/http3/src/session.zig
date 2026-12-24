@@ -178,6 +178,8 @@ pub fn Session(comptime T: type) type {
             last_in: u64,
             unread_since: ?u64 = null,
             priority: Priority = .{},
+            /// A PRIORITY_UPDATE named this stream: the request's field does not count any more.
+            updated: bool = false,
             turn: u64 = 0,
 
             // What is read.
@@ -949,7 +951,10 @@ pub fn Session(comptime T: type) type {
                     st.phase = .body;
                     st.connect = m.method == .connect;
                     if (!st.connect) st.content_length = m.content_length;
-                    s.setPriority(q, st, s.takeUpdate(st.id) orelse m.priority orelse .{});
+                    // The frame wins over the field, whichever was read first (RFC 9218 section 7). A
+                    // frame kept from before the stream is older than one that found it.
+                    const kept = s.takeUpdate(st.id);
+                    s.setPriority(q, st, if (st.updated) st.priority else kept orelse m.priority orelse .{});
                 },
                 .response => if (m.status >= 200) {
                     st.phase = .body;
@@ -1359,7 +1364,10 @@ pub fn Session(comptime T: type) type {
                 return;
             };
             const index: u62 = r.value / 4;
-            if (s.find(@fromBackingInt(r.value))) |st| return s.setPriority(q, st, p);
+            if (s.find(@fromBackingInt(r.value))) |st| {
+                st.updated = true;
+                return s.setPriority(q, st, p);
+            }
             if (index < s.accepted) {
                 _ = s.glitch(q);
                 return;
