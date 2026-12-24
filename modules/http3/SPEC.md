@@ -6,7 +6,7 @@
 
 **Scope:** poc — nghttp3 1.20.0 (surveyed 2026-12-23); the contract with the transport and a session for both sides; no server, client or adapter for a real connection
 
-**Audit:** review none · mutation 2026-12-23 (842/871, 29 eq) · src c19025a111a846f6
+**Audit:** review none · mutation 2026-12-23 (898/928, 30 eq) · src 2138c3705df8aff4
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
@@ -117,7 +117,7 @@ requests in a burst stay far below it (tested).
 |---|---|---|
 | requests cancelled before an answer | `resets` 100, then 10/s | connection closed, H3_EXCESSIVE_LOAD |
 | a head that never comes (blocked sections included) | `head_timeout` 10 s | stream reset, H3_REQUEST_CANCELLED |
-| a body that stops | `body_timeout` 60 s from the last octet | stream reset |
+| a body that stops | `body_timeout` 60 s from the last octet; waiting trailers included | stream reset |
 | a body nobody reads | `stuck_reader` 60 s with none taken | reading given up (`read_abandoned`) |
 | a large field section | `max_field_section_size` 64 KiB, `max_fields` 128 | `head_too_large` (answer 431); trailers: stream reset |
 | blocked sections | `qpack_max_blocked_streams` (0), 64 KiB of octets | connection closed; over the octets, stream reset |
@@ -142,7 +142,8 @@ peer can put there are those of requests we accepted, and at most 1024 sections 
 1. That `head` means the request is whole: a body, trailers, a failure may follow.
 2. That `body` comes again for octets left unread; call `readBody` until 0, or leave them on purpose and let the clock
    run.
-3. That `sendData` takes everything, or that the rest may be dropped: after a short count the frame is owed.
+3. That `sendData` takes everything, or that the rest may be dropped: after a short count the frame is owed. An error of `sendData`
+   means that nothing was taken.
 4. That `writable` comes without a write that was short.
 5. That a request checked here is safe to route: only RFC 9114 section 4 is checked, not the path, the authority
    against the connection's certificate, or sizes of an application.
@@ -302,6 +303,8 @@ over real sockets has to answer these.
   - three arms for errors that cannot happen (3): the decoder's instructions are collected after every section, and a
     blocked stream is not decoded again;
   - DEL refused in a path and an authority (2): the field value check has refused it before.
+- **Mutation 2026-12-23, after the review** (delta: what the fixes of the review changed in `session`): 57 generated
+  mutants, 56 of 56 killed, 1 equivalent (`now` stored in `sendData`), 0 open.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
