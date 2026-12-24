@@ -149,7 +149,7 @@ pub fn copy(io: std.Io, input: std.Io.File, output: std.Io.File, options: Option
                     diag.row = if (!mac_lines and ends.carriageOnly())
                         1 +| ends.carriage
                     else
-                        line +| @as(u32, @intCast(std.mem.countScalar(u8, text[0..nul], if (mac_lines) '\r' else '\n')));
+                        line +| @as(u32, @intCast(std.mem.countScalar(u8, text[0..nul], '\n')));
                     return error.NotATable;
                 }
                 if (mac_lines) std.mem.replaceScalar(u8, text, '\r', '\n') else ends.feed(text);

@@ -755,6 +755,9 @@ test "a formula that sums other rows" {
         .{ "SUM(2:5)", 9 },
         .{ "SUM(B2:B3)*1E3", 4 },
         .{ "SUM('My 2024'!B4,B2:B3)", 4 },
+        .{ "SUM(B5:B9)", 2 },
+        .{ "SUM(B2:#REF!)", 4 },
+        .{ "SUM(B2:LOG10(C3))", 4 },
     };
     const no = [_]struct { []const u8, u32 }{
         .{ "SUM(B2:D2)", 2 },
@@ -777,6 +780,16 @@ test "a formula that sums other rows" {
         .{ "SUM(IF(A4=\"B9\",1,0))", 4 },
         .{ "SUM(Table1[Q1],B4)", 4 },
         .{ "SUM(1,2)", 3 },
+        .{ "SUM($H$1)", 4 },
+        .{ "SUM(B:B,C2)", 3 },
+        .{ "SUM(IF(x=\"B9\",1,0))", 4 },
+        .{ "SUM(Table1[Q1])", 4 },
+        .{ "SUM(LOG10(2))", 4 },
+        .{ "SUM(Q1:Q4!B2)", 9 },
+        .{ "SUM(RATE2)", 4 },
+        .{ "SUM(Q1_total)", 4 },
+        .{ "SUM(tax_B2)", 4 },
+        .{ "SUM(rate.B2)", 4 },
     };
     for (yes) |c| {
         errdefer std.debug.print("{s} in {d}\n", .{ c[0], c[1] });

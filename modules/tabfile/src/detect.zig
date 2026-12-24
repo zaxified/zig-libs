@@ -377,3 +377,82 @@ test "values and captions" {
     try testing.expectEqual(@as(u8, ','), sepLine("sep=,\r\na;b").?.delimiter);
     try testing.expectEqual(@as(?@TypeOf(sepLine("").?), null), sepLine("sep=,x\n"));
 }
+
+test "records: blank ones are passed over, at most max_records are taken" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = try records(arena.allocator(), "a;b\n;;\n ; \n\n1;2\n", false, ';', '"', 64);
+    try testing.expectEqual(@as(usize, 2), list.len);
+    try testing.expectEqual(@as(u32, 5), list[1].at);
+    var many: [(max_records + 50) * 4]u8 = undefined;
+    for (&many, 0..) |*b, i| b.* = "a;b\n"[i % 4];
+    try testing.expectEqual(@as(usize, max_records), (try records(arena.allocator(), &many, false, ';', '"', 64)).len);
+    try testing.expect(isBlank(" ;\r; ", ';'));
+    try testing.expect(!isBlank(" ;x", ';'));
+}
+
+test "delimiter: the edges of each rule" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const Case = struct { sample: []const u8, names: []const []const u8 = &.{}, candidates: []const u8 = ";\t,|", byte: u8, sure: root.Confidence };
+    const names: []const []const u8 = &.{ "date", "amount" };
+    const cases = [_]Case{
+        // a quote, a line end or a NUL is no delimiter
+        .{ .sample = "a\"b\nc\"d\n", .candidates = "\"", .byte = 0, .sure = .guess },
+        .{ .sample = "a\rb\nc\rd\n", .candidates = "\r", .byte = 0, .sure = .guess },
+        // one of the names alone decides nothing
+        .{ .sample = "Report, date\nName;Qty\nbolt;2\nnut;3\n", .names = names, .byte = ';', .sure = .likely },
+        // a line that is not of the table has no say about its commas
+        .{ .sample = "Cena\n1,1\n1,2\n1,3\n1,4\n1,5\n1,6\n1,7\n1,8\n1,9\nsay, this, that\n", .byte = 0, .sure = .guess },
+        // a comma with a digit on one side only is no decimal mark
+        .{ .sample = "Name\nbolt,5\nnut,6\n", .byte = ',', .sure = .likely },
+        .{ .sample = "Name\n1,a\n2,b\n", .byte = ',', .sure = .likely },
+        // one line, or a few under many, is no table
+        .{ .sample = "name\nbolt\ncap, round\n", .byte = 0, .sure = .guess },
+        .{ .sample = "a\nb\nc\nd\ne\nf\ng\nh\ni\nx, y\nz, w\n", .byte = 0, .sure = .guess },
+        // the names win over a candidate with the larger share
+        .{ .sample = "Date;Amount\na,b\nc,d\ne,f\n", .names = names, .byte = ';', .sure = .certain },
+        // of equal shares the earlier table, and that is not certain
+        .{ .sample = "a;b\nx,y;z\nv,w;u\n", .byte = ';', .sure = .likely },
+        // a tie that a third candidate breaks is no tie
+        .{ .sample = "a|b\nc;d,e|f\ng;h,i|j\n", .byte = '|', .sure = .likely },
+        // two that the names split
+        .{ .sample = "Date;Amount\nDate,Amount\n1;2\n", .names = names, .byte = ';', .sure = .likely },
+        .{ .sample = "Date;Amount;,Date,Amount\n", .names = names, .byte = ';', .sure = .guess },
+        .{ .sample = "a,b;c\nd,e;f\n", .byte = ';', .sure = .guess },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c.sample});
+        const got = try delimiter(arena.allocator(), c.sample, false, c.candidates, '"', 64, c.names);
+        try testing.expectEqual(c.byte, got.byte);
+        try testing.expectEqual(c.sure, got.sure);
+    }
+}
+
+test "usual and mostFrequent: where a count is first met, and what wins a tie" {
+    const of = struct {
+        fn list(comptime counts: []const u32) [counts.len]Record {
+            var out: [counts.len]Record = undefined;
+            for (counts, &out) |n, *r| r.* = .{ .at = 0, .count = n };
+            return out;
+        }
+    }.list;
+    const late = of(&.{ 3, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3 });
+    try testing.expectEqual(@as(usize, 0), usual(&late, 2).start);
+    try testing.expectEqual(@as(usize, 4), usual(&late, 2).matching);
+    // 3 from the eleventh record (9 of 4) over one 2 after it
+    try testing.expectEqual(@as(u32, 3), usual(&of(&.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 2 }), 2).count);
+    // equal scores: the larger count, whichever comes first
+    try testing.expectEqual(@as(u32, 3), usual(&of(&.{ 2, 1, 2, 3 }), 2).count);
+    try testing.expectEqual(@as(u32, 3), usual(&of(&.{ 3, 1, 3, 2 }), 2).count);
+    try testing.expectEqual(@as(?u32, 3), mostFrequent(&of(&.{ 2, 3, 2, 3 })));
+    try testing.expectEqual(@as(?u32, 3), mostFrequent(&of(&.{ 3, 2, 3, 2 })));
+    try testing.expectEqual(@as(?u32, null), mostFrequent(&.{}));
+}
+
+test "names are compared whole, and the sep line takes an ASCII byte" {
+    try testing.expect(!isOneOf("Qty", &.{"Qt"}));
+    try testing.expect(!isOneOf("Qt", &.{"Qty"}));
+    try testing.expect(!isOneOf(":", &.{"*"}));
+    try testing.expectEqual(@as(?@TypeOf(sepLine("").?), null), sepLine("sep=\xc3\n"));
+}

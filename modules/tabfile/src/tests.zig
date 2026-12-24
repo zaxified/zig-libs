@@ -711,3 +711,78 @@ test "exports: Czech, German and US files, a bank statement, a price list, conta
     defer gpa.free(contacts);
     try expectExport(&f, .{ .name = "contacts.xlsx", .bytes = contacts, .delimiter = null, .sure = .certain, .header = 1, .columns = 3, .places = "hdd" });
 }
+
+test "text: what a single guard of the recognition holds" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // one name in a row does not make it the header
+    try expectFile(&f, "From;Date\nDate;Amount\n1;2\n", .{ .delimiter = ';', .known_names = &.{ "date", "amount" } }, "1 above:From|Date\n2 header:Date|Amount\n3:1|2\n");
+    // a full record keeps a field with a line break and the delimiter
+    try expectFile(&f, "a;b\n1;\"x;\ny\"\n", .{ .delimiter = ';' }, "1 header:a|b\n2:1|x;\ny\n");
+    // a short one only the field that has both
+    try expectFile(&f, "a;b;c;d\n1;\"x\ny\";\"p;q\"\n2;3;4;5\n", .{ .delimiter = ';' }, "1 header:a|b|c|d\n2:1|x\ny|p;q|\n4:2|3|4|5\n");
+}
+
+test "text: a stray quote on the first line of a long file is no cut header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const bytes = try gpa.alloc(u8, 70_000);
+    defer gpa.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = "a;b\n"[i % 4];
+    @memcpy(bytes[0..4], "\"a;\n");
+    const s = try f.open(bytes, .{ .delimiter = ';', .header = .{ .row = 1 } });
+    defer s.deinit();
+    try testing.expectEqual(@as(?u32, 1), s.layout.header_row);
+}
+
+test "copy: what a line-end decision remembers, and a second pass counts once" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // a line feed in an earlier quoted field says nothing about a later one
+    _ = try expectCopy(&f, "\"x\ny\";b\r\"c\r", "\"x\ny\";b\n\"c\n");
+    // nor does a carriage return
+    _ = try expectCopy(&f, "\"a\rb\";\"c", "\"a\rb\";\"c");
+    // a quote inside a field opens nothing
+    _ = try expectCopy(&f, "x\";y\n\"\r", "x\";y\n\"\r");
+    // a line feed behind a quote that never closes counts
+    _ = try expectCopy(&f, "b\r\"x\ny", "b\r\"x\ny");
+    const r = try f.copy("a\r\xff\rb\r", .{ .encoding = .{ .encoding = .utf8 } });
+    try testing.expectEqual(@as(u64, 1), r.undecodable);
+    try testing.expectEqual(@as(?u32, 2), r.undecodable_line);
+}
+
+test "workbook: which short row is a header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // a title over a table of two columns of values
+    try expectBook(&f, xrow("1", str("A1", "Report")) ++
+        xrow("2", num("A2", "1") ++ num("B2", "2")) ++
+        xrow("3", num("A3", "3") ++ num("B3", "4")), .{}, null, .likely, "1 above:Report|\n2:n 1 [General]|n 2 [General]\n3:n 3 [General]|n 4 [General]\n");
+    // two captions less than the columns
+    try expectBook(&f, xrow("1", str("A1", "x") ++ str("B1", "y")) ++
+        xrow("2", num("A2", "1") ++ num("B2", "2") ++ num("C2", "3") ++ num("D2", "4")) ++
+        xrow("3", num("A3", "1") ++ num("B3", "2") ++ num("C3", "3") ++ num("D3", "4")), .{}, null, .likely, "1:x|y||\n2:n 1 [General]|n 2 [General]|n 3 [General]|n 4 [General]\n3:n 1 [General]|n 2 [General]|n 3 [General]|n 4 [General]\n");
+    // a note right of the table, and one left of it
+    try expectBook(&f, xrow("1", str("C1", "draft") ++ str("D1", "one")) ++
+        xrow("2", num("A2", "1") ++ num("B2", "2") ++ num("C2", "3")) ++
+        xrow("3", num("A3", "1") ++ num("B3", "2") ++ num("C3", "3")), .{}, null, .likely, "1:||draft|one\n2:n 1 [General]|n 2 [General]|n 3 [General]|\n3:n 1 [General]|n 2 [General]|n 3 [General]|\n");
+    try expectBook(&f, xrow("1", str("A1", "draft") ++ str("B1", "one")) ++
+        xrow("2", num("B2", "1") ++ num("C2", "2") ++ num("D2", "3")) ++
+        xrow("3", num("B3", "1") ++ num("C3", "2") ++ num("D3", "3")), .{}, null, .likely, "1:draft|one||\n2:|n 1 [General]|n 2 [General]|n 3 [General]\n3:|n 1 [General]|n 2 [General]|n 3 [General]\n");
+    // a second line of captions under the short header is passed over
+    try expectBook(&f, xrow("1", str("A1", "Name") ++ str("C1", "City")) ++
+        xrow("2", str("A2", "given") ++ str("C2", "town")) ++
+        xrow("3", str("A3", "Ann") ++ num("B3", "1") ++ str("C3", "Brno")), .{}, 1, .likely, "1 header:Name||City\n2:given||town\n3:Ann|n 1 [General]|Brno\n");
+}
+
+test "workbook: a header as wide as it is, whatever the rows below" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const bytes = try workbook("", xrow("1", str("A1", "a") ++ str("B1", "b")) ++
+        xrow("2", num("A2", "1") ++ num("B2", "2") ++ num("C2", "3")) ++
+        xrow("3", num("A3", "1") ++ num("B3", "2") ++ num("C3", "3")));
+    defer gpa.free(bytes);
+    const s = try f.open(bytes, .{ .known_names = &.{ "a", "b" } });
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), s.layout.columns);
+}
