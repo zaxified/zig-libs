@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-25** — **Fix**, `quic.Connection`: a NEW_CONNECTION_ID that comes again for a connection ID retired before a lower one is
+  nothing new. It could end the connection with CONNECTION_ID_LIMIT_ERROR.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** two more stack probes of `quic.Endpoint`: the keys it draws when it is made, and
   the seed it gives a new connection.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** tests of `quic.Endpoint` for what no test noticed the absence of (mutation):

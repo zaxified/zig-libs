@@ -316,25 +316,13 @@ pub const Worker = struct {
         }
     }
 
-    /// What a change of path will do: goes over to the peer's next connection ID, if it has given one, and
-    /// retires the one before. In their order, because `Remote` knows what is retired by one number: a
-    /// NEW_CONNECTION_ID that comes again for an earlier one is then no new one.
+    /// What a client that changes paths does: goes over to a connection ID of the peer that nothing went
+    /// to yet, and retires the one before, in whatever order they came.
     fn rotate(c: *Connection) void {
         const r = &c.remote_ids;
-        const old = &r.slots[r.current];
-        var best: ?u8 = null;
-        for (&r.slots, 0..) |*s, i| {
-            if (s.used and s.seq > old.seq and (best == null or s.seq < r.slots[best.?].seq)) best = @intCast(i);
-        }
-        const next = best orelse return;
-        for (&r.retiring) |*x| if (x.state == .free) {
-            x.* = .{ .state = .owed, .seq = old.seq };
-            break;
-        } else return;
-        old.used = false;
-        r.current = next;
-        r.slots[next].addressed = true;
-        r.retired_below = r.slots[next].seq;
+        const before = r.slots[r.current].seq;
+        const next = r.spare() orelse return;
+        if (!r.use(next) or !r.giveUp(before)) unreachable;
     }
 };
 

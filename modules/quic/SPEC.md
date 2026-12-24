@@ -1026,9 +1026,6 @@ not change.
   means keeping a lost record's descriptors until recovery forgets the packet. Measure first, over a
   connection: the share of records reported lost that are acknowledged later, at which reordering depth (packets),
   and the stream octets retransmitted for them per connection; the cost is 32 octets per frame for as long.
-- **Which connection IDs of the peer were retired, for paths.** `connection_ids.Remote` knows it by one number, `retired_below`, which is enough for Retire Prior To. A client that changes paths and retires one out of that order must
-  remember it: a NEW_CONNECTION_ID that comes again for it, sent once more by a peer that took the first for lost, would count as new and may end the connection with CONNECTION_ID_LIMIT_ERROR. The simulation did exactly that, twice in 10,000 runs,
-  with a change of path of its own making.
 - **Paths**: what they add and where, → *What the paths add* and, for the endpoint, *What paths and sockets will add*.
 - **An allocator that caches, in front of the caller's:** a handshake asks it 16 times on either side once the pool is warm, a packet sent 0.17 times and one received 0.03 (→
   *Endpoint*, What it costs). Measure first with the allocator a server uses: `std.heap.smp_allocator` has such lists of its own.
