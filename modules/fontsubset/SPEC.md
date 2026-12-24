@@ -6,7 +6,7 @@
 
 **Scope:** core — fontTools 4.61.1 `subset` (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-23 (1185/1245, 60 eq) · src 0df8704810a784ea
+**Audit:** review 2026-12-19 · mutation 2026-12-23 (1185/1245, 60 eq) · src 2d5478dacdc634e9
 
 **Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public · panic 2026-12-22 (sweep of every pub entry point, `Font`, `GlyphSet`, `subset` and the readers behind them: one HIGH and six MED fixed, each shown by a test that failed before: a tangle of composites over empty glyphs walked 2^depth times from 1 KB, unused tuples of `gvar` read unbudgeted, overlapping `cmap` format 12 groups, a CFF glyph set running 65 536 tokens a glyph, 256 font dicts naming one Private DICT, a class context walking its coverage once a glyph; plus a 1 024-axis cap and 32-bit arithmetic)
 
@@ -728,6 +728,8 @@ missing fails.
 
 **Mutation 2026-12-23** (delta of the changed lines, schemata): 10 of 10 killed (the `hmtx` transform). Two survived the first run: an `hmtx` longer than its metrics, and a glyph of no contours with a box.
 
+**Source re-pin 2026-12-23 (no run, `0df8704810a784ea` → `2d5478dacdc634e9`):** `layout.zig`'s `interned` table changed its type to `keyedhash.StringMap`, a test was added and the root test block now imports `layout.zig`; a type declaration has no mutant.
+
 ## What is deliberately not done
 
 - **Type 1, bitmap fonts:** no document writer needs them from here. (WOFF and WOFF 2.0 were
@@ -742,7 +744,6 @@ None.
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** `layout.zig` interns nodes in a map keyed by bytes of the font's layout tables; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 None.
 
 ## Roadmap

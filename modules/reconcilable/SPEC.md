@@ -367,5 +367,8 @@ of 6 killed.
 
 ## Backlog / deferred
 
-None open.
+- **Open (2026-12-23): maps hashed by std's fixed hash.** The two queues index their items by the application's key in
+  `std.AutoHashMapUnmanaged`. A key that a peer chooses (a public key, a name turned into a fixed array) can be
+  computed to collide, and then every operation walks the queued items. To do: move the index to `keyedhash`, or state
+  the bound (`scripts/checks/hash-maps-allow.tsv`).
 

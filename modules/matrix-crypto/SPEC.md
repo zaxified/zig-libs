@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-sdk-crypto 0.20.0 `OlmMachine` (surveyed 2026-12-13)
 
-**Audit:** review 2026-12-13 · mutation 2026-12-17 (1855/1930, 75 eq) · src d332cce0f33bb7c7
+**Audit:** review 2026-12-13 · mutation 2026-12-17 (1855/1930, 75 eq) · src 13de002ac1e5f1a2
 
 **Hardening:** fuzz 2026-12-13 (3,000 seeds per harness, 68 s, ReleaseSafe, clean, MATRIX_CRYPTO_FUZZ; dead-stack probe of every call in ReleaseFast) · ct 2026-12-13 (ctgrind, native and x86_64 baseline: account, Olm and Megolm secrets tainted in the store and in memory) · panic 2026-12-13 (every pub function, every `unreachable`, `.?`, `@intCast` and assert read against hostile events, answers, codes and files, damaged stores and wrong calls; out of memory at every allocation of every kind of step; found and fixed: a stored verification without what its step needs, and stored messages or user lists that do not fit together, now `error.CorruptStore`; the `@panic`s for pieces of unequal length in `attachment`, for `Request.encrypted` of another kind of request and for an export of 0 rounds (`matrix-backup`) stay, as CONVENTIONS §8 allows for a violation of the caller's contract)
 
@@ -288,6 +288,8 @@ Dead stack: `src/stackprobe_test.zig` (ReleaseFast) looks for every private key 
 
 **Mutation 2026-12-17** (the 8 open ones of the run above, re-run on one schemata build, ReleaseSafe; tests only): 8 killed, 0 open. A sender whose device is signed but whom nobody follows any more counts as known in the very step his bundle came (two bundles in one step, the first older than the 15 he had: the oldest unsigned one goes, not the new one); a second bundle of the same room from a signed device of such a sender makes the head known; a key a device gave us or a file carries (imported from message 1) is chosen and tried before one out of a bundle that reaches back to message 0, whatever claim of its maker each makes; the sharing flag of an older ratchet with a false flag makes the history of the chosen key unshared; a session dropped and a session stored in one step at 1 000 strangers leave the table at 1 000 and let the oldest of the others go; two devices with the same keys that vanish in one refresh enter the table once. The expected values come from the rules above (ranks, limits, order of the tables), not from a printed value.
 
+**Source re-pin 2026-12-23 (no run, `d332cce0f33bb7c7` → `13de002ac1e5f1a2`):** string tables changed their type to `keyedhash` maps (with `putAssumeCapacityNoClobber` in place of `putAssumeCapacity`, the same call for a std map) and a test was added; no mutant applies.
+
 **Review 2026-12-13**: three rounds by a reader who had not written the code, up to verification by code and in rooms; backup, key files, attachments and `SealedStore` were then read once by a second reader, and so were the last changes (claims for a device without a key, damaged records). What they found is fixed, each with a test that failed before.
 
 Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over a store that taints the secrets in every value it returns. No context is a branch on a key:
@@ -318,5 +320,4 @@ Proposals that are not in the specification (v1.19); the SDK has them, most of t
 
 ## Backlog / deferred
 
-- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** `Txn.newest` is keyed by room and session ids of an import; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 None open.
