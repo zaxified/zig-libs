@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-rust-sdk `matrix-sdk` (login with a password or OAuth 2.0, sync, sending) and `matrix-sdk-base` (room state), with authenticated media, without encryption and stores (surveyed 2026-12-12 from the specification and the crates' documentation)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-23 (684/702, 18 eq) · src fbbe732807d7f252
+**Audit:** review 2026-12-12 · mutation 2026-12-23 (684/702, 18 eq) · src 3631fd97d87604bd
 
 **Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_CLIENT_FUZZ; every reach label hit); the three harnesses of the OAuth 2.0 login 2026-12-14 (500,000 seeds each, same conditions, clean) · ct n/a — the client holds access and refresh tokens but computes nothing on them: it copies them into a header or a form and wipes them; the `state` of an OAuth 2.0 redirect is compared with `timing_safe.eql` (pinned in `ct-compare-expected.tsv`), and the code, the verifier and the tokens of a login are wiped (a test looks at every freed block); the one comparison of tokens (a token against the header made from it, to see whether another task already renewed) is between two local copies that no outsider chooses or times · panic 2026-12-13 (every pub entry point and every unreachable, `.?`, `@intCast` and assert read against hostile answers, hostile snapshots and wrong calls; out of memory at every allocation of a whole session, discovery, every request builder and every reader; found and fixed: a 64 MiB answer cost ~6 GB (`max_answer_memory`), a logout ending a newer login, a request body with text that is not UTF-8 or a non-finite float written as wrong JSON, `Event.text` on a hand-built event)
 
@@ -130,6 +130,8 @@ seed, and seeding the same hash does not help.
   stays; the decision below ("Revoking the tokens of a login canceled before the user is known") is now pinned.
 
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `acabcf44e1241bb0` → `fbbe732807d7f252`.
+
+**Source re-pin 2026-12-23 (no run, `fbbe732807d7f252` → `3631fd97d87604bd`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.
 - **Revoking the tokens of a login canceled before the user is known** (owner 2026-12-15): `enterOAuth` returns at once on `error.Canceled`, so the tokens a canceled login already got stay valid on the server until that device is signed out or they expire. A revocation there would run after a delivered cancel, i.e. uncanceled, against what the caller asked for. The reference does less: matrix-sdk's `finish_login` stores the tokens before its whoami (`load_session`) and revokes nothing when that fails or the future is dropped (`abort_login` only forgets the local `state`), and Element Web's `completeOAuthLogin` revokes nothing either; this module revokes the tokens of every other failed login (`identify` refused, malformed, another device). Neither the Matrix specification nor RFC 7009 says what a client must do. Mutant 692 of the 2026-12-15 audit (the revocation on cancel) was open until 2026-12-22 for want of a way to inject the cancel; a scripted HTTP answer that cancels does it, and a test now pins the decision.
 
 ## Backlog / deferred

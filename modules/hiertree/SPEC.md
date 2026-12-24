@@ -6,7 +6,7 @@
 
 **Scope:** core — DevExpress TreeList bound mode (documentation only) for the model, bigtree and ego-tree/indextree for the tree libraries (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-21 · mutation 2026-12-23 (106/108, 2 eq) · src c72157400ca136b5
+**Audit:** review 2026-12-21 · mutation 2026-12-23 (106/108, 2 eq) · src 419c09783e19a137
 
 **Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, HIERTREE_FUZZ `hiertree-build`) · ct n/a — no secrets · panic 2026-12-22 (every pub entry point read; `ancestor` asserted a depth that is a caller's value, fixed; LOW noted)
 
@@ -117,6 +117,8 @@ The harness draws links between rows (parents, loops, missing parents), a shape 
 **Delta mutation 2026-12-23** (backlog fixes): 1 mutant over the changed logic, ReleaseSafe, full module suite: 1 killed, 0 open. Source `b02ea8665b41da17` → `947f13f9bf910140`.
 
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 1 mutants, 1 killed, 0 equivalent, 0 open. Source `947f13f9bf910140` → `c72157400ca136b5`.
+
+**Source re-pin 2026-12-23 (no run, `c72157400ca136b5` → `419c09783e19a137`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.
 
 **Bounds and seeding (2026-12-23).** `max_rows` is 2^30, so every sum of two depths and the key map's capacity fit `u32`. `link` keys its key map with SipHash under a key from `keyedhash.Key.local` (`keyedhash`), so colliding keys cannot be prepared in advance; the earlier seeded Wyhash did not protect, some keys collide under every seed. Row numbers given to `Link.to` and to `Forest`'s methods are the caller's part, stated at each.
 

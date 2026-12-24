@@ -126,11 +126,19 @@ pub const Key = struct {
         var here: u8 = 0;
         std.mem.doNotOptimizeAway(&here);
         const call = local_calls.fetchAdd(1, .monotonic);
-        const secret: ?*const [16]u8 = if (builtin.os.tag == .linux) secret: {
-            const at = std.os.linux.getauxval(std.elf.AT.RANDOM);
-            break :secret if (at == 0) null else @ptrFromInt(at);
-        } else null;
-        return derive(secret, call, @intFromPtr(&here), @intFromPtr(&local_calls));
+        return derive(kernelRandom(), call, @intFromPtr(&here), @intFromPtr(&local_calls));
+    }
+
+    /// The octets `AT_RANDOM` points at, null where there are none to be had.
+    fn kernelRandom() ?*const [16]u8 {
+        if (builtin.os.tag != .linux) return null;
+        // Under libc it is libc's `getauxval` that answers: std's own reads a
+        // vector that only Zig's entry point fills, and returns 0 otherwise.
+        const at: usize = if (builtin.link_libc)
+            @intCast(std.c.getauxval(std.elf.AT.RANDOM))
+        else
+            std.os.linux.getauxval(std.elf.AT.RANDOM);
+        return if (at == 0) null else @ptrFromInt(at);
     }
 
     /// `local` from its parts.
@@ -652,7 +660,8 @@ test "Key.local: the counter alone changes the key, and the kernel's octets do n
     // Another process (other octets) gets other keys from the same parts.
     const other: [16]u8 = "fedcba9876543210".*;
     try testing.expect(!std.mem.eql(u8, &k.bytes, &Key.derive(&other, 1, 0, 0).bytes));
-    if (builtin.os.tag == .linux) try testing.expect(std.os.linux.getauxval(std.elf.AT.RANDOM) != 0);
+    // On Linux the octets are found, with libc and without.
+    if (builtin.os.tag == .linux) try testing.expect(Key.kernelRandom() != null);
 }
 
 test "StringMap draws a key at the first insertion and keeps it when moved" {

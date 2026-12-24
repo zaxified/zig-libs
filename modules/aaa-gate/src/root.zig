@@ -2027,6 +2027,21 @@ test "throttle: drawing the hash key does not touch the clock, with an io or wit
     try testing.expectEqual(@as(usize, 0), cc.calls);
 }
 
+test "throttle: with an io the hash key is the octets io.random gives" {
+    const Fixed = struct {
+        fn random(_: ?*anyopaque, buffer: []u8) void {
+            @memset(buffer, 0x5a);
+        }
+    };
+    var th: std.Io.Threaded = .init_single_threaded;
+    var vtable = th.io().vtable.*;
+    vtable.random = Fixed.random;
+    const io: std.Io = .{ .userdata = th.io().userdata, .vtable = &vtable };
+    var g = try Gate.init(testing.allocator, .{ .token = "t", .io = io });
+    defer g.deinit();
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0x5a)), &g.throttle.key.bytes);
+}
+
 test "throttle: behaves the same under any seed (coalesce, fold, LRU cap)" {
     for ([_]u64{ 0, 1, 0xdeadbeefcafef00d }) |seed_v| {
         var tc: TestClock = .{};

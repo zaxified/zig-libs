@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go encoding/csv, rust-csv (csv + csv-core), Python csv: RFC 4180 reading in bounded memory with absolute byte offsets, multi-line quoted fields (`.span`), lazy or `strict` quoting, escape byte and `double_quote`, comment lines, leading/all trimming, line/record positions, field-count policy, header row, writer with necessary/always/never quoting and an escape dialect; deliberately not: custom record terminator and multi-byte delimiter (R13, the `\n` chunk-cut design), a push-parser DFA (R14), transcoding (R15, compose with `encoding`); serde mapping (R10, `record`) and dialect sniffing (R12, `sniff`) are provided; seek (R11) is `StreamReader.seekTo` (surveyed 2026-10-20; raised from core)
 
-**Audit:** review 2026-09-02 · mutation 2026-11-29 (164/179, 15 eq) · src bf641e22a40f52f5
+**Audit:** review 2026-09-02 · mutation 2026-11-29 (164/179, 15 eq) · src a8f27d53c7c03482
 
 **Hardening:** fuzz 2026-10-20 (200,000-run budget per harness clean, CSVSTREAM_FUZZ; dialect harness checks the event-jumping scanner against its bytewise reference — a planted cap mutant fails at seed 48) · ct n/a — CSV parsing (keyword review, 2026-10-07) · panic 2026-10-30 (sweep of every pub entry point + blind review: capacity sums saturate, scan start clamped, counters saturate, no-cut refills double (O(M log M)), EOF probe ≤ 64 KiB; delta audit 18/20 + 2 eq)
 
@@ -252,6 +252,8 @@ submodule's tests run under a bare re-export.
 - **Delta mutation 2026-11-29** (the `blank_lines` option: `LineIterator.initOpts`/`next`/`nextSpan`, `StreamReader.init`/`seekTo`/`next`, whole): 42 mutants, 40 killed (3 hangs), 2 equivalent: `escape == quote` left unnormalised (`quoteOpenAtEnd` then walks the doubled-quote parity, equal to the plain count) and the `.span` newline count at `>=` (differs only after the last record of the input, where nothing reads it). New test in `src/mutation_test.zig` (line numbers of blank records across chunks).
 
 **Source re-pin 2026-12-23 (no run, `a14ffb5070b2bcd2` → `bf641e22a40f52f5`):** the change since the run is the move of its map to the keyed one (declarations and `init` calls, no logic of its own; the behaviour that changed is `keyedhash`, mutated there), so no mutant was run; the counts and their date are unchanged.
+
+**Source re-pin 2026-12-23 (no run, `bf641e22a40f52f5` → `a8f27d53c7c03482`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.
 
 ## Performance
 

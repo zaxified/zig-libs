@@ -6,7 +6,7 @@
 
 **Scope:** parity — go-ini v1.67.3, CPython `configparser` 3.14, GLib `GKeyFile` 2.88, rust-ini 0.21: reading in their dialects, typed and list getters, `[DEFAULT]` and interpolation as an opt-in layer, a writer, an editor that keeps comments and layout byte for byte, pull readers; every other gap has a verdict in § Compared with (surveyed 2026-11-02)
 
-**Audit:** review 2026-10-03 · mutation 2026-12-23 (515/561, 46 eq) · src 87af90f35278c168
+**Audit:** review 2026-10-03 · mutation 2026-12-23 (515/561, 46 eq) · src 53d905db844228e4
 
 **Hardening:** fuzz 2026-11-02 (`INI_FUZZ=400000` on 4 disjoint seed ranges, 1.6M seeds per harness clean, ReleaseSafe, 10/10 reach labels, incl. the new `ini-edit`: readers agree, writers round-trip, an edit means what it says; found 3 Editor defects, fixed) · ct n/a — INI parsing (keyword review, 2026-10-07) · panic 2026-11-02 (the writer's API added to `sweep_test.zig`: every new pub input over hostile text, an edit does not scan the file (amortized, see § Limits), interpolation bounded in depth, bytes and steps, a failed edit changes nothing under any failing allocation, `edit_fail_test.zig`; before that 2026-10-31, sweep + blind review: lookups via a flat seeded hash index instead of a scan per call, peak memory 1.007×; delta audit 24/27, 1 NA, 2 accepted)
 
@@ -250,6 +250,8 @@ outliving its last entry).
 - `.targets` is `linux64` only until a `portable-ini-*` build is run.
 
 **Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 6 mutants, 6 killed, 0 equivalent, 0 open. Source `5f08ce303328b85d` → `87af90f35278c168`.
+
+**Source re-pin 2026-12-23 (no run, `87af90f35278c168` → `53d905db844228e4`):** only the call that draws the hash key changed (`Key.local`, mutated in `keyedhash`), so no mutant was run; the counts and their date are unchanged.
 
 ## Backlog / deferred
 

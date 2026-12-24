@@ -412,7 +412,7 @@ Every one of the 311 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`openapi`](modules/openapi/README.md) | 1 | OpenAPI 3.1 spec generated from the route table + `/openapi.json` | any | router, http, jsontext |
 | [`qpack`](modules/qpack/README.md) | 3 (S,P) | QPACK field compression for HTTP/3 (RFC 9204): encoder and decoder, dynamic table, blocked streams, sans-I/O | any | — |
 | [`quic`](modules/quic/README.md) | 5 (S) | QUIC (RFC 9000) wire codecs — varints, packet numbers, version 1 and 2 headers with coalescing, every frame, the frame-by-packet-type table, transport parameters; total parsers, no allocation, no connection state yet. | any | quic-crypto |
-| [`ratelimit`](modules/ratelimit/README.md) | 1 | Token-bucket per-client rate limit → 429 + Retry-After; per-user connection-rate limit for `on_connect` | any | router, http, netaddr, clock, keyedhash |
+| [`ratelimit`](modules/ratelimit/README.md) | 2 (P) | Token-bucket per-client rate limit → 429 + Retry-After; per-user connection-rate limit for `on_connect` | any | router, http, netaddr, clock, keyedhash |
 | [`rbac`](modules/rbac/README.md) | 3 (S,P) | Authorization decision engine — NIST RBAC (hierarchical + static SoD) and a depth-bounded ABAC condition-tree evaluator with structural default-deny | any | — |
 | [`requestid`](modules/requestid/README.md) | 1 | Request/correlation-ID middleware — adopts incoming `X-Request-Id` or generates one, echoes on response, exposed via `current()` | any | router, http, clock |
 | [`resilience`](modules/resilience/README.md) | 2 (S,P) | Circuit breaker (consecutive or failure-rate window) + retry/backoff + timeout + bulkhead for calling upstreams (generic, zero-alloc) | posix | clock |
@@ -550,7 +550,7 @@ Every one of the 311 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`keyedhash`](modules/keyedhash/README.md) *(storage)* | 3? (A,P) | SipHash-1-3 keyed contexts for `HashMap`/`ArrayHashMap` whose keys come from outside — no seed-independent collisions, unlike a seeded Wyhash | any | — |
 | [`kvtree`](modules/kvtree/README.md) *(storage)* | 1 | Ordered transactional KV store — copy-on-write B-tree (LMDB/BoltDB lineage), MVCC snapshots, crash-safe range scans. | any | kv, crc32 |
 | [`quic`](modules/quic/README.md) *(web)* | 5 (S) | QUIC (RFC 9000) wire codecs — varints, packet numbers, version 1 and 2 headers with coalescing, every frame, the frame-by-packet-type table, transport parameters; total parsers, no allocation, no connection state yet. | any | quic-crypto |
-| [`ramcache`](modules/ramcache/README.md) *(storage)* | 2 (S,A,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
+| [`ramcache`](modules/ramcache/README.md) *(storage)* | 3 (P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
 | [`resilience`](modules/resilience/README.md) *(web)* | 2 (S,P) | Circuit breaker (consecutive or failure-rate window) + retry/backoff + timeout + bulkhead for calling upstreams (generic, zero-alloc) | posix | clock |
 | [`rsa`](modules/rsa/README.md) *(crypto)* | 2 (S,E,P) | Pure-Zig RSA (PKCS#1 v2.2, RFC 8017) — keygen, PKCS1-v1.5/PSS sign+verify, OAEP/PKCS1 encrypt+decrypt, DER/PEM/OpenSSH key parsing. | any | asn1ber, montint, aescbc, aes192, b64ct, keycodec, aesct |
 | [`sasl`](modules/sasl/README.md) *(crypto)* | 2 (S) | SASL mechanisms, client and server, raw messages and no I/O: SCRAM-SHA-1/-256/-512 and -PLUS (RFC 5802/7677; tls-server-end-point, tls-exporter, tls-unique), RFC 5803 stored credentials, SASLprep (RFC 4013 and PostgreSQL's), PLAIN, LOGIN, EXTERNAL, ANONYMOUS, OAUTHBEARER (RFC 7628) and XOAUTH2. | any | x509, unitext, b64ct, wipealloc |
@@ -579,7 +579,7 @@ Every one of the 311 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`keyedhash`](modules/keyedhash/README.md) | 3? (A,P) | SipHash-1-3 keyed contexts for `HashMap`/`ArrayHashMap` whose keys come from outside — no seed-independent collisions, unlike a seeded Wyhash | any | — |
 | [`kv`](modules/kv/README.md) | 1 | Crash-consistent embedded KV store, Bitcask-style log, with randomized fuzz-tested crash recovery. | any | clock, keyedhash |
 | [`kvtree`](modules/kvtree/README.md) | 1 | Ordered transactional KV store — copy-on-write B-tree (LMDB/BoltDB lineage), MVCC snapshots, crash-safe range scans. | any | kv, crc32 |
-| [`ramcache`](modules/ramcache/README.md) | 2 (S,A,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
+| [`ramcache`](modules/ramcache/README.md) | 3 (P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | keyedhash |
 | [`seglog`](modules/seglog/README.md) | 2 (S,P) | Segmented crash-consistent append-only log — CRC32C records with LSNs and timestamps, sealed closed segments, whole-segment retention. | any | kv, crc32c, zstd |
 | [`sort`](modules/sort/README.md) | 2 (P) | Fast in-place sorting: Rust's ipnsort as a drop-in for std.sort.pdq. | any (pure Zig, no allocation) | — |
 | [`trie`](modules/trie/README.md) | 1 | Prefix index for instant autocomplete over a large static string set. | any | — |
