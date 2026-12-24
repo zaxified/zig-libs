@@ -2,7 +2,7 @@
 
 //! `mux.zig` over two protocols: the HTTP/2 server, and a connection made for
 //! this file with the stream semantics of HTTP/3. One list of requests runs
-//! over both (`scenarios`) and has to read the same; what only waiting shows
+//! over both (`mux_scenarios.zig`) and has to read the same; what only waiting shows
 //! has its own tests below it.
 //!
 //! The second connection exists to find out whether the seam holds for a
@@ -22,6 +22,20 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const testing = std.testing;
 const F = hpack.Field;
+const shared = @import("mux_scenarios.zig");
+const Probe = shared.Probe;
+const Scenario = shared.Scenario;
+const Answer = shared.Answer;
+const options = shared.options;
+const handlers = shared.handlers;
+const set = shared.set;
+const scenarios = shared.scenarios;
+const get = shared.get;
+const head = shared.head;
+const Threads = shared.Threads;
+const Peer = shared.Peer;
+const h2Options = shared.h2Options;
+const overH2 = shared.overH2;
 
 // ── the second protocol ─────────────────────────────────────────────────────
 
@@ -387,129 +401,7 @@ fn freeFields(gpa: Allocator, fields: []F) void {
     list.deinit(gpa);
 }
 
-/// Runs each handler on a thread of its own. `spawn` is called with the gate
-/// held, so nothing here needs a lock.
-const Threads = struct {
-    list: std.ArrayList(std.Thread) = .empty,
-    cap: u32 = std.math.maxInt(u32),
-    /// `Dispatcher.io`: the waits park as they do for fibers.
-    io: ?std.Io = null,
-
-    fn dispatcher(t: *Threads) mux.Dispatcher {
-        return .{ .ctx = t, .spawn = spawn, .max_concurrent_handlers = 64, .io = t.io };
-    }
-
-    fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
-        const t: *Threads = @ptrCast(@alignCast(ctx.?));
-        if (t.list.items.len >= t.cap) return false;
-        t.list.ensureUnusedCapacity(testing.allocator, 1) catch return false;
-        t.list.appendAssumeCapacity(std.Thread.spawn(.{}, run, .{task}) catch return false);
-        return true;
-    }
-
-    fn run(task: mux.Task) void {
-        task.func(task.ctx);
-    }
-
-    /// After the connection let its handlers go.
-    fn join(t: *Threads) void {
-        for (t.list.items) |th| th.join();
-        t.list.deinit(testing.allocator);
-    }
-};
-
 // ── one list of requests, two protocols ─────────────────────────────────────
-
-/// What a handler and the hooks of one run leave for the test.
-const Probe = struct {
-    /// A handler got where it waits for the peer.
-    entered: std.atomic.Value(u32) = .init(0),
-    /// `on_error` calls, and the last status it named.
-    errors: std.atomic.Value(u32) = .init(0),
-    status: std.atomic.Value(u16) = .init(0),
-    /// How a wait of the handler ended.
-    failed: std.atomic.Value(bool) = .init(false),
-    /// The test lets a handler go on.
-    go: std.atomic.Value(u32) = .init(0),
-    /// Set by the test of the hooks: the gate they must be able to take.
-    gate: ?*mux.Gate = null,
-
-    fn of(req: *const Server.Request) *Probe {
-        return @ptrCast(@alignCast(req.context.?));
-    }
-
-    fn onError(ctx: ?*anyopaque, _: Server.ErrorKind, _: ?anyerror, status: u16, _: ?std.Io.net.IpAddress) void {
-        const p: *Probe = @ptrCast(@alignCast(ctx.?));
-        p.takeGate();
-        _ = p.errors.fetchAdd(1, .monotonic);
-        p.status.store(status, .monotonic);
-    }
-
-    fn onConnState(ctx: ?*anyopaque, _: ?std.Io.net.IpAddress, _: Server.ConnState) void {
-        const p: *Probe = @ptrCast(@alignCast(ctx.?));
-        p.takeGate();
-    }
-
-    /// Hangs if the caller holds it already.
-    fn takeGate(p: *Probe) void {
-        const g = p.gate orelse return;
-        g.lock();
-        g.unlock();
-    }
-};
-
-const Scenario = struct {
-    name: []const u8,
-    fields: []const F,
-    body: []const []const u8 = &.{},
-    trailers: []const F = &.{},
-    /// The request never ends.
-    open: bool = false,
-    handler: Server.Handler,
-    set: *const fn (*mux.Options) void = nothing,
-    /// The answer as `Answer.text` writes it.
-    want: []const u8,
-    /// Where HTTP/3 has to differ, and the reason beside it.
-    want_h3: ?[]const u8 = null,
-
-    fn nothing(_: *mux.Options) void {}
-};
-
-/// What a peer has of the answer, without how it was framed.
-const Answer = struct {
-    head: []const F = &.{},
-    body: []const u8 = "",
-    trailers: []const F = &.{},
-    end: bool = false,
-    reset: ?[]const u8 = null,
-    stop: bool = false,
-
-    fn text(a: Answer, arena: Allocator) ![]const u8 {
-        var w: Writer.Allocating = .init(arena);
-        for (a.head, 0..) |f, i| try w.writer.print("{s}{s}={s}", .{ if (i == 0) "" else " ", f.name, f.value });
-        if (a.body.len > 40) {
-            try w.writer.print(" | {d} octets {x}", .{ a.body.len, std.hash.Crc32.hash(a.body) });
-        } else if (a.body.len != 0) try w.writer.print(" | {s}", .{a.body});
-        for (a.trailers) |f| try w.writer.print(" | {s}={s}", .{ f.name, f.value });
-        if (a.end) try w.writer.writeAll(" | end");
-        if (a.reset) |r| try w.writer.print(" | reset {s}", .{r});
-        if (a.stop) try w.writer.writeAll(" | stop");
-        return std.mem.trimStart(u8, w.written(), " |");
-    }
-};
-
-fn options(sc: Scenario, probe: *Probe) mux.Options {
-    var o: mux.Options = .{
-        .handler = sc.handler,
-        .context = probe,
-        .on_error = Probe.onError,
-        .on_error_ctx = probe,
-        .on_conn_state = Probe.onConnState,
-        .on_conn_state_ctx = probe,
-    };
-    sc.set(&o);
-    return o;
-}
 
 fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]const u8 {
     const gpa = testing.allocator;
@@ -555,231 +447,6 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
         .stop = o.stop != null,
     }).text(arena);
 }
-
-/// The client half of an HTTP/2 connection over octets in memory.
-const Peer = struct {
-    conn: h2.Connection,
-    wire: std.ArrayList(u8) = .empty,
-    events: std.ArrayList(h2.Event) = .empty,
-
-    fn init(settings: h2.Settings) Peer {
-        return .{ .conn = .init(testing.allocator, .client, .{ .settings = settings }) };
-    }
-
-    fn deinit(p: *Peer) void {
-        for (p.events.items) |*ev| switch (ev.*) {
-            .headers => |*hd| hd.headers.deinit(testing.allocator),
-            else => {},
-        };
-        p.events.deinit(testing.allocator);
-        p.wire.deinit(testing.allocator);
-        p.conn.deinit();
-    }
-
-    /// What the server sent on `id`. The slices live as long as the peer.
-    fn answer(p: *Peer, arena: Allocator, id: u31, sent: []const u8) !Answer {
-        p.wire.clearRetainingCapacity();
-        try p.conn.recv(sent, &p.wire, &p.events);
-        var a: Answer = .{};
-        var body: std.ArrayList(u8) = .empty;
-        for (p.events.items) |ev| switch (ev) {
-            .headers => |hd| if (hd.stream_id == id) {
-                (if (a.head.len == 0) &a.head else &a.trailers).* = hd.headers.fields;
-                a.end = hd.end_stream;
-            },
-            .data => |d| if (d.stream_id == id) {
-                try body.appendSlice(arena, d.data);
-                a.end = d.end_stream;
-            },
-            .stream_reset => |r| if (r.stream_id == id) switch (r.code) {
-                .no_error => a.stop = true,
-                .protocol_error => a.reset = "malformed",
-                .internal_error => a.reset = "internal",
-                .cancel => a.reset = "canceled",
-                .refused_stream => a.reset = "refused",
-                else => a.reset = "other",
-            },
-            else => {},
-        };
-        a.body = body.items;
-        return a;
-    }
-};
-
-/// The options of `h2_server` with every shared one from `o`.
-fn h2Options(o: mux.Options) h2_server.Options {
-    var out: h2_server.Options = .{ .handler = o.handler };
-    inline for (@typeInfo(mux.Options).@"struct".field_names) |n| @field(out, n) = @field(o, n);
-    return out;
-}
-
-/// `dispatched` false: the handler runs on the connection's task.
-fn overH2(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io, dispatched: bool) ![]const u8 {
-    var threads: Threads = .{ .io = io };
-    defer threads.join();
-    var opts = options(sc, probe);
-    if (dispatched) opts.dispatcher = threads.dispatcher();
-    var peer: Peer = .init(.{});
-    defer peer.deinit();
-    try peer.conn.sendPreface(&peer.wire);
-    const id = try peer.conn.startStream(&peer.wire, sc.fields, !sc.open and sc.body.len == 0 and sc.trailers.len == 0);
-    for (sc.body, 1..) |b, i|
-        try peer.conn.sendData(&peer.wire, id, b, !sc.open and i == sc.body.len and sc.trailers.len == 0);
-    if (sc.trailers.len != 0) try peer.conn.sendHeaders(&peer.wire, id, sc.trailers, true);
-    var in: Reader = .fixed(peer.wire.items);
-    var out: Writer.Allocating = .init(arena);
-    h2_server.serve(testing.allocator, h2Options(opts), &in, &out.writer);
-    return (try peer.answer(arena, id, out.written())).text(arena);
-}
-
-fn get(comptime path: []const u8, comptime more: []const F) []const F {
-    return head("GET", path, more);
-}
-
-fn head(comptime method: []const u8, comptime path: []const u8, comptime more: []const F) []const F {
-    return comptime &[_]F{
-        .{ .name = ":method", .value = method },
-        .{ .name = ":scheme", .value = "https" },
-        .{ .name = ":authority", .value = "a.example" },
-        .{ .name = ":path", .value = path },
-    } ++ more;
-}
-
-const handlers = struct {
-    fn hello(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        Probe.of(req).takeGate();
-        try rw.setHeader("X-Name", "v");
-        try rw.writeAll("hello");
-    }
-
-    /// What the handler got of the request line.
-    fn target(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writer().print("{s} {s} {s}", .{ req.path, req.query, req.header("host") orelse "-" });
-    }
-
-    /// The octets of a request, as they come.
-    fn echo(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.declareTrailers(&.{"x-end"});
-        _ = try req.reader().streamRemaining(rw.writer());
-        try rw.setTrailer("x-end", req.trailer("x-sum") orelse "none");
-    }
-
-    fn long(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        var line: [100]u8 = undefined;
-        for (0..100) |i| {
-            @memset(&line, 'a' + @as(u8, @intCast(i % 26)));
-            try rw.writeAll(&line);
-        }
-    }
-
-    fn noContent(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        rw.setStatus(204);
-    }
-
-    fn notModified(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        rw.setStatus(304);
-        try rw.setHeader("ETag", "\"1\"");
-    }
-
-    fn failsEarly(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("never seen");
-        return error.Broken;
-    }
-
-    fn failsLate(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("part");
-        try rw.flush();
-        return error.Broken;
-    }
-
-    /// Answers without reading.
-    fn ignores(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("enough");
-    }
-
-    fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.commitHead();
-        _ = try req.reader().streamRemaining(rw.writer());
-    }
-
-    /// Sets an interim status by hand and goes on as if it had worked.
-    fn interim(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        rw.setStatus(101);
-        rw.commitHead() catch {};
-        rw.setStatus(200);
-        rw.writeAll("fine") catch {};
-    }
-
-    fn unreachable_(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("no request like this may get here");
-    }
-};
-
-const set = struct {
-    fn streaming(o: *mux.Options) void {
-        o.stream_request = struct {
-            fn all(_: ?*anyopaque, _: mux.RequestPreview) bool {
-                return true;
-            }
-        }.all;
-    }
-    fn small(o: *mux.Options) void {
-        o.max_body_bytes = 8;
-    }
-    fn smallStreaming(o: *mux.Options) void {
-        streaming(o);
-        small(o);
-    }
-    fn gunzip(o: *mux.Options) void {
-        o.max_decompressed_request_bytes = 1000;
-    }
-    fn altSvc(o: *mux.Options) void {
-        o.alt_svc = "h3=\":443\"";
-        o.server_name = "s";
-    }
-    fn connect(o: *mux.Options) void {
-        o.allow_connect = true;
-    }
-};
-
-/// "hello" as a gzip member with one stored block.
-const hello_gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" ++ "\x01\x05\x00\xfa\xffhello" ++
-    "\x86\xa6\x10\x36\x05\x00\x00\x00";
-
-const scenarios = [_]Scenario{
-    .{ .name = "a small GET", .fields = get("/", &.{}), .handler = handlers.hello, .want = ":status=200 x-name=v content-length=5 | hello | end" },
-    .{ .name = "path, query and host", .fields = get("/a/../b?x=1", &.{}), .handler = handlers.target, .want = ":status=200 content-length=16 | /b x=1 a.example | end" },
-    .{ .name = "HEAD has the head only", .fields = head("HEAD", "/", &.{}), .handler = handlers.hello, .want = ":status=200 x-name=v content-length=5 | end" },
-    .{ .name = "204", .fields = get("/", &.{}), .handler = handlers.noContent, .want = ":status=204 | end" },
-    .{ .name = "304", .fields = get("/", &.{}), .handler = handlers.notModified, .want = ":status=304 etag=\"1\" | end" },
-    .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
-    .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
-    .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
-    .{ .name = "a trailer that is no trailer is dropped", .fields = head("POST", "/", &.{}), .body = &.{"b"}, .trailers = &.{ .{ .name = "x-sum", .value = "3" }, .{ .name = ":path", .value = "/x" } }, .handler = handlers.echo, .want = ":status=200 trailer=x-end | b | x-end=none | end" },
-    .{ .name = "a gzip body", .fields = head("POST", "/", &.{.{ .name = "content-encoding", .value = "gzip" }}), .body = &.{hello_gzip}, .handler = handlers.echo, .set = set.gunzip, .want = ":status=200 trailer=x-end | hello | x-end=none | end" },
-    .{ .name = "an encoding nobody decodes", .fields = head("POST", "/", &.{.{ .name = "content-encoding", .value = "br" }}), .body = &.{"x"}, .handler = handlers.unreachable_, .want = ":status=415 content-type=text/plain content-length=23 | Unsupported Media Type\n | end" },
-    .{ .name = "alt-svc and server", .fields = get("/", &.{}), .handler = handlers.noContent, .set = set.altSvc, .want = ":status=204 server=s alt-svc=h3=\":443\" | end" },
-    .{ .name = "the server's own answers carry them too", .fields = get("/%00", &.{}), .handler = handlers.unreachable_, .set = set.altSvc, .want = ":status=400 server=s alt-svc=h3=\":443\" content-type=text/plain content-length=12 | Bad Request\n | end" },
-    .{ .name = "an error before the head", .fields = get("/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
-    .{ .name = "HEAD, a request the server refuses", .fields = head("HEAD", "/%00", &.{}), .handler = handlers.unreachable_, .want = ":status=400 content-type=text/plain content-length=12 | end" },
-    .{ .name = "HEAD, an error before the head", .fields = head("HEAD", "/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | end" },
-    .{ .name = "HEAD, a body over the cap", .fields = head("HEAD", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | end | stop" },
-    .{ .name = "a 1xx status set by the handler", .fields = get("/", &.{}), .handler = handlers.interim, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
-    .{ .name = "an error after it", .fields = get("/", &.{}), .handler = handlers.failsLate, .want = ":status=200 | part | reset internal", .want_h3 = ":status=200 | reset internal" }, // a reset may overtake octets taken before it
-    .{ .name = "a body over the cap", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" }, // HTTP/2 ends the connection instead
-    .{ .name = "a body over the cap, more of it to come", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .open = true, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" },
-    .{ .name = "an answer before the request ended", .fields = head("POST", "/", &.{}), .body = &.{"some"}, .open = true, .handler = handlers.ignores, .set = set.streaming, .want = ":status=200 content-length=6 | enough | end | stop" },
-    .{ .name = "a tunnel", .fields = &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "b.example:1" } }, .body = &.{ "ping ", "pong" }, .handler = handlers.tunnel, .set = set.connect, .want = ":status=200 | ping pong | end" },
-    .{ .name = "a tunnel nobody allowed", .fields = &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "b.example:1" } }, .handler = handlers.unreachable_, .want = ":status=501 content-type=text/plain content-length=16 | Not Implemented\n | end" },
-    .{ .name = "malformed: no path", .fields = &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":authority", .value = "a" } }, .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: a pseudo-header twice", .fields = get("/", &.{.{ .name = ":path", .value = "/" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: a connection header", .fields = get("/", &.{.{ .name = "connection", .value = "close" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: upper case", .fields = get("/", &.{.{ .name = "X-Up", .value = "1" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: a line break in a value", .fields = get("/", &.{.{ .name = "x", .value = "1\r\nevil: 2" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: host is not the authority", .fields = get("/", &.{.{ .name = "host", .value = "other" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: content-length is not the body", .fields = head("POST", "/", &.{.{ .name = "content-length", .value = "3" }}), .body = &.{"four"}, .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "no authority at all", .fields = &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/" } }, .handler = handlers.target, .want = ":status=200 content-length=4 | /  - | end", .want_h3 = "reset malformed" }, // RFC 9114 §4.3.1 asks for one
-};
 
 test "mux: a request reads the same over HTTP/2 and over the second protocol" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

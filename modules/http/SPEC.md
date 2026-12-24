@@ -888,8 +888,11 @@ a handler staged something; when `gate.closing` is set, take no more requests an
 refuse options without a dispatcher where the connection is made; `abort` an answer there is no room for. A `server_name` or
 `alt_svc` that cannot go on the wire needs nothing: the first `admit` drops it.
 
-`protocol = .h3` makes the core ask for an authority (RFC 9114 section 4.3.1). `mux_test.zig` runs one list of requests over
-HTTP/2 and over a connection with these semantics, made for the test.
+`protocol = .h3` makes the core ask for an authority (RFC 9114 section 4.3.1). `mux_scenarios.zig` is one list of requests
+and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these semantics, made for the test, and
+`http3` over its own server (`http.mux_scenarios`, in test builds only).
+
+**Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
 `push` (`h2-push` of `bench-http`, 31.6 to 37.9 ns, 2026-12-23); the other HTTP/2 rows stayed within 1 % of the code before

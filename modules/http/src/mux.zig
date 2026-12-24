@@ -1881,6 +1881,17 @@ pub fn Mux(comptime Session: type) type {
         fn respondError(s: *Session, id: StreamId, status: u16) Disposition {
             s.gate.lock();
             defer s.gate.unlock();
+            // The job of the request is there until the answer is out.
+            const preview: RequestPreview = .{ .fields = s.jobs.getPtr(id).?.headers.fields };
+            return answer(s, id, status, preview.method() == .head);
+        }
+
+        /// The same for a request that never became a job: its head was too
+        /// large to read, say. The fields every answer of the server's own has
+        /// (`date`, `server`, `alt-svc`, `error_headers`) are on it too.
+        /// `head_only`: it is known to be a HEAD request. `on_error` is not
+        /// told. **Caller holds the gate.**
+        pub fn answer(s: *Session, id: StreamId, status: u16, head_only: bool) Disposition {
             const reason = Server.reasonPhrase(status);
             var status_buf: [8]u8 = undefined;
             var len_buf: [8]u8 = undefined;
@@ -1927,9 +1938,6 @@ pub fn Mux(comptime Session: type) type {
                 n += 1;
                 used += 1;
             }
-            // The job of the request is there until the answer is out.
-            const preview: RequestPreview = .{ .fields = s.jobs.getPtr(id).?.headers.fields };
-            const head_only = preview.method() == .head;
             return s.sendAnswer(id, fields[0..n], if (head_only) "" else body_text);
         }
 

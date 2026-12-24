@@ -101,6 +101,9 @@ pub const h2_server = @import("h2_server.zig");
 /// framing: the seam a protocol module (HTTP/3) serves through. Not for
 /// applications.
 pub const mux = @import("mux.zig");
+/// The requests every protocol behind `mux` has to answer alike. In test
+/// builds only.
+pub const mux_scenarios = if (@import("builtin").is_test) @import("mux_scenarios.zig") else struct {};
 
 /// HTTP/2 **upstream** connection pool (`h2_upstream.Pool`): keeps one
 /// multiplexed h2 connection per backend origin and runs each proxied
