@@ -272,6 +272,25 @@ which nobody could go on with it; otherwise the response ends. The request may
 still arrive (the end of a GET may come later than its head): the client is asked to stop with H3_NO_ERROR, and neither
 what it sends all the same nor its reset touches the response.
 
+### Cost of the server
+
+`server_bench_test` (`HTTP3_SERVER_BENCH=<requests>`, ReleaseFast): the same handlers over HTTP/3 and over
+`http.h2_server`, no network, no cryptography, handlers from a queue on the thread of the owner, `smp_allocator`, best of
+five rounds. Measured 2026-12-24 **on a busy machine**; what one event costs is per push.
+
+| | HTTP/3 | HTTP/2 | ratio | allocations, HTTP/3 and HTTP/2 |
+|---|---|---|---|---|
+| GET, 13 octets back | 7.6 us | 1.9 us | 3.9 | 15.1 and 5.0 |
+| POST, 1 KiB | 9.8 us | 2.9 us | 3.4 | 16.2 and 6.0 |
+| 64 KiB response | 185 us | 5.2 us | 35 | 20.3 and 5.2 |
+| push of 100 octets to an open response | 1.06 us | 0.11 us | 10 | 2.2 and 0.1 |
+
+**The ratios are not like for like.** The HTTP/2 side writes its octets into a sink and copies no body; the HTTP/3 side
+copies into the transport's send buffer and pays for the stream state and frames of `quic.streams`, which over TCP are the
+kernel's work and are not in the HTTP/2 number. What the profile says: the 64 KiB row is mostly page faults (backlog); of a
+push 60 % was `drive` itself, before a push took a smaller block, which is not measured yet; GET and POST have no single
+place that stands out (decoding and checking the head about a fifth, sending the head 11 to 15 %).
+
 ### What a driver has to do
 
 1. `init` in place, one owner, `drive` first when the connection exists (requests may come with the handshake).
@@ -459,6 +478,11 @@ over real sockets has to answer these.
 
 ## Backlog / deferred
 
+- **Large responses cost mostly page faults** (2026-12-24): of the time of a 64 KiB response 66 % went to the kernel
+  (28 % under the growing of the staging block, 17 % under `sendData`, 14 % under `drive`), because a stream's staging
+  block above 32 KiB is mapped and given back for each response: `std.heap.smp_allocator` passes such sizes on. Blocks
+  the connection keeps while it is busy, or a chain of small ones, would end that. Keeping blocks needs a decision
+  first: how much memory a connection may hold when it has nothing to send.
 - **A client** with `http`'s request API, over `Session`.
 - **The driver of a server**: a listener, its sleep and wake, many connections in one task ("What a driver has to do").
 - **Detached responses: a push that waits.** `Detached.push` says `WouldBlock`; there is no event for "room again".
