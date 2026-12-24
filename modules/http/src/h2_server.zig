@@ -1250,9 +1250,6 @@ const Session = struct {
     /// the body size — see the test "the connection window bounds two
     /// concurrent senders", which is built specifically to reach it.
     pub fn sendData(s: *Session, id: u31, bytes: []const u8, end_stream: bool) Taken {
-        if (s.jobs.getPtr(id)) |job| {
-            if (job.rst) return .gone;
-        }
         const st = s.conn.stream(id) orelse return .gone;
         switch (st.state) {
             .open, .half_closed_remote => {},
@@ -9106,10 +9103,6 @@ test "seam: a dead stream is gone, a lost connection is closed" {
     s.processEvents();
     try testing.expectEqual(@as(usize, 3), s.jobs.count());
 
-    // A request given up for want of memory, its stream still open.
-    s.jobs.getPtr(a).?.rst = true;
-    try testing.expectEqual(Taken.gone, s.sendData(a, "x", false));
-    s.jobs.getPtr(a).?.rst = false;
     // A stream there never was.
     try testing.expectEqual(Taken.gone, s.sendData(99, "x", false));
 

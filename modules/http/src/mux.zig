@@ -958,7 +958,8 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///   * body octets: add them to `Job.owed`; for a job that is not `streaming`
 ///     call `credit` at once (nobody else will); then `takeBody`;
 ///   * trailers: `takeTrailers`; the end of the request: `Job.complete`;
-///   * a stream given up by the peer or by the owner: `dropJob`;
+///   * a stream the peer gave up: `dropJob`. One the owner gives up: `abort`,
+///     then `dropJob`, which puts nothing on the wire;
 ///   * then `gate.announce`, and `dispatchReady`.
 /// What `credit` returns it takes off `Job.owed`, so that every received octet
 /// is given back exactly once, by `credit` or by `released`.
@@ -987,7 +988,9 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// `gate.announce`. The owner calls it, with the gate held, after
 ///   * body octets, trailers or the end of a request (`takeBody`, …);
 ///   * new credit for sending;
-///   * a stream ended by the peer: `dropJob(id)` first, then `announce`;
+///   * a stream given up: `dropJob(id)` first, then `announce`. The handler's
+///     next read fails, and no more octets of its response are offered to
+///     `sendData`;
 ///   * the end of the connection: `drain`, which announces by itself, makes
 ///     every wait return `error.Closed`, and returns once no handler runs.
 /// Nothing else ends a wait but the handler's own cancelation and
@@ -1004,6 +1007,9 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///
 /// Functions. After the end of a stream or an `abort`, a call for it is
 /// allowed and does nothing (`.gone`, `.keep`); the same for the connection.
+/// `sendFields`, `sendEnd` and `sendAnswer` do not wait, so they are called for
+/// a job that was given up too: whether its stream still takes them is for the
+/// session to say, which has aborted it or heard of its reset.
 ///
 /// | function | what it does |
 /// |---|---|
@@ -1030,7 +1036,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// `credit` is called when a handler took octets, so a handler that never
 /// reads holds at most the stream's receive window. How long it may hold it has
 /// no bound here. One belongs to the owner: it knows when octets arrived, sees
-/// `Job.owed` with the gate held, and can end the stream (`dropJob`, then
+/// `Job.owed` with the gate held, and can end the stream (`abort`, `dropJob`,
 /// `announce`) whatever the handler does. It needs no wait of its own, so
 /// nothing in `Gate` stands in its way.
 pub fn Mux(comptime Session: type) type {
@@ -1379,6 +1385,8 @@ pub fn Mux(comptime Session: type) type {
         /// handler which never reads the body from wedging the connection.
         pub fn finishJob(s: *Session, id: StreamId, disp: Disposition) void {
             if (s.jobs.getPtr(id)) |job| {
+                // A job given up (`rst`) is not stopped again: its peer reset
+                // the stream, or whoever called `dropJob` aborted it.
                 if (disp != .close and !job.complete and !job.rst and !job.over_cap) {
                     s.stopReading(id);
                 }
@@ -2181,6 +2189,9 @@ pub fn Mux(comptime Session: type) type {
                         s.gate.lock();
                         defer s.gate.unlock();
                         seen = s.gate.ticket();
+                        // A job given up ends the wait for room, whatever the
+                        // session knows of its stream (`dropJob`, `takeBody`).
+                        if (s.jobs.getPtr(f.id)) |job| if (job.rst) break :blk .gone;
                         break :blk s.sendData(f.id, body[off..], end_stream);
                     };
                     switch (taken) {

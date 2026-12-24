@@ -68,7 +68,7 @@ const Conn = struct {
     stops: u32 = 0,
     /// From here on the connection is lost.
     lost: enum { nothing, fields, data, end } = .nothing,
-    /// The peer resets a stream as soon as it gets octets of it.
+    /// The peer resets a stream as soon as it has all it was offered.
     reset_on_data: bool = false,
     /// No stream may stay open.
     no_detach: bool = false,
@@ -181,7 +181,8 @@ const Conn = struct {
 
     fn held(s: *Conn) void {
         // Nobody else may get it now, this task included.
-        if (s.gate.mu.tryLock()) @panic("the core called without the gate");
+        const free = if (s.gate.io != null) s.gate.io_mu.tryLock() else s.gate.mu.tryLock();
+        if (free) @panic("the core called without the gate");
     }
 
     fn writable(s: *Conn, id: StreamId) ?*Out {
@@ -209,7 +210,7 @@ const Conn = struct {
         const n = @min(bytes.len, @max(1, free / 2));
         o.staged.appendSlice(s.gpa, bytes[0..n]) catch return .closed;
         o.end = end and n == bytes.len;
-        if (s.reset_on_data) if (s.jobs.getPtr(id)) |job| job.kill();
+        if (s.reset_on_data and n == bytes.len) if (s.jobs.getPtr(id)) |job| job.kill();
         return .{ .some = n };
     }
 
@@ -386,9 +387,11 @@ fn freeFields(gpa: Allocator, fields: []F) void {
 const Threads = struct {
     list: std.ArrayList(std.Thread) = .empty,
     cap: u32 = std.math.maxInt(u32),
+    /// `Dispatcher.io`: the waits park as they do for fibers.
+    io: ?std.Io = null,
 
     fn dispatcher(t: *Threads) mux.Dispatcher {
-        return .{ .ctx = t, .spawn = spawn, .max_concurrent_handlers = 64 };
+        return .{ .ctx = t, .spawn = spawn, .max_concurrent_handlers = 64, .io = t.io };
     }
 
     fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
@@ -503,9 +506,9 @@ fn options(sc: Scenario, probe: *Probe) mux.Options {
     return o;
 }
 
-fn overModel(arena: Allocator, sc: Scenario, probe: *Probe) ![]const u8 {
+fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]const u8 {
     const gpa = testing.allocator;
-    var threads: Threads = .{};
+    var threads: Threads = .{ .io = io };
     defer threads.join();
     var opts = options(sc, probe);
     opts.dispatcher = threads.dispatcher();
@@ -605,8 +608,8 @@ fn h2Options(o: mux.Options) h2_server.Options {
     return out;
 }
 
-fn overH2(arena: Allocator, sc: Scenario, probe: *Probe) ![]const u8 {
-    var threads: Threads = .{};
+fn overH2(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]const u8 {
+    var threads: Threads = .{ .io = io };
     defer threads.join();
     var opts = options(sc, probe);
     opts.dispatcher = threads.dispatcher();
@@ -764,18 +767,18 @@ test "mux: a request reads the same over HTTP/2 and over the second protocol" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for (scenarios) |sc| {
-        errdefer std.debug.print("scenario: {s}\n", .{sc.name});
+    for (scenarios) |sc| for ([_]?std.Io{ null, testing.io }) |io| {
+        errdefer std.debug.print("scenario: {s}, parking {}\n", .{ sc.name, io != null });
         var p2: Probe = .{};
-        const two = try overH2(arena, sc, &p2);
+        const two = try overH2(arena, sc, &p2, io);
         try testing.expectEqualStrings(sc.want, two);
         var p3: Probe = .{};
-        const three = try overModel(arena, sc, &p3);
+        const three = try overModel(arena, sc, &p3, io);
         try testing.expectEqualStrings(sc.want_h3 orelse sc.want, three);
         // The hooks heard the same.
         try testing.expectEqual(p2.errors.load(.monotonic), p3.errors.load(.monotonic));
         try testing.expectEqual(p2.status.load(.monotonic), p3.status.load(.monotonic));
-    }
+    };
 }
 
 // ── handlers that wait ──────────────────────────────────────────────────────
@@ -838,13 +841,13 @@ const Gated = struct {
     }
 };
 
-const End = enum { stream, connection };
+const End = enum { stream, given_up, connection };
 
 /// Two handlers wait, one for room and one for a body, then the peer ends
 /// their streams or the connection.
-fn waitersOverH2(end: End) !void {
+fn waitersOverH2(end: End, io: ?std.Io) !void {
     var probe: Probe = .{};
-    var threads: Threads = .{};
+    var threads: Threads = .{ .io = io };
     defer threads.join();
     var opts = options(waiting, &probe);
     opts.dispatcher = threads.dispatcher();
@@ -863,12 +866,16 @@ fn waitersOverH2(end: End) !void {
     try testing.expect(probe.failed.load(.acquire));
 }
 
-fn waitersOverModel(end: End) !void {
+/// The same; `given_up`: only `dropJob` and `announce` end the streams, the
+/// connection itself knows nothing of it.
+fn waitersOverModel(end: End, io: ?std.Io) !void {
     var probe: Probe = .{};
-    var threads: Threads = .{};
+    var threads: Threads = .{ .io = io };
     defer threads.join();
     var opts = options(waiting, &probe);
     opts.dispatcher = threads.dispatcher();
+    // Without parking a handler that nobody wakes shows up here.
+    opts.dispatcher.?.stall_timeout_ms = 5_000;
     var c: Conn = .init(testing.allocator, opts);
     defer c.deinit();
     c.silent = true;
@@ -882,23 +889,41 @@ fn waitersOverModel(end: End) !void {
     if (end == .stream) {
         c.peerReset(0);
         c.peerReset(4);
+    } else if (end == .given_up) {
+        c.gate.lock();
+        defer c.gate.unlock();
+        Conn.core.dropJob(&c, 0);
+        Conn.core.dropJob(&c, 4);
+        c.gate.announce();
+    }
+    if (end != .connection) {
         try c.settle();
         try testing.expectEqual(@as(usize, 0), c.jobs.count());
+        // Released by that, not by the stall limit, which would abort it.
+        if (end == .given_up) try testing.expectEqual(@as(?Code, null), c.out.getPtr(0).?.reset);
     }
     Conn.core.drain(&c);
     try testing.expectEqual(@as(u32, 0), c.gate.inflight);
     try testing.expect(probe.failed.load(.acquire));
-    if (end == .stream) try testing.expectEqual(c.received, c.returned);
+    if (end != .connection) try testing.expectEqual(c.received, c.returned);
 }
 
 test "mux: every waiting handler ends when the connection ends" {
-    try waitersOverH2(.connection);
-    try waitersOverModel(.connection);
+    for ([_]?std.Io{ null, testing.io }) |io| {
+        try waitersOverH2(.connection, io);
+        try waitersOverModel(.connection, io);
+    }
 }
 
 test "mux: a waiting handler ends when the peer ends its stream" {
-    try waitersOverH2(.stream);
-    try waitersOverModel(.stream);
+    for ([_]?std.Io{ null, testing.io }) |io| {
+        try waitersOverH2(.stream, io);
+        try waitersOverModel(.stream, io);
+    }
+}
+
+test "mux: a waiting handler ends when its job is given up" {
+    for ([_]?std.Io{ null, testing.io }) |io| try waitersOverModel(.given_up, io);
 }
 
 test "mux: a request without a handler is refused and leaves nothing behind" {
