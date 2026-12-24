@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session`: a lack of memory while a head or trailer section
+  is queued no longer leaves the QPACK encoder counting that section as sent.
 - **2026-12-23** — **BUG FIX:** `Session`: a PRIORITY_UPDATE that arrives before the
   request's head is read is no longer overwritten by the head's `priority` field.
 - **2026-12-23** — **BUG FIX:** `Session` applies `body_timeout` to a request whose trailers

@@ -1477,19 +1477,24 @@ pub fn Session(comptime T: type) type {
                 for (fields) |f| size +|= f.name.len + f.value.len + 32;
                 if (size > p.max_field_section_size) return error.FieldSectionTooLarge;
             }
-            var body: std.ArrayList(u8) = .empty;
-            defer body.deinit(s.gpa);
             var fixed: qpack.Encoder = .init(s.gpa, .{ .policy = .static_only });
             defer fixed.deinit();
             const dynamic = s.encoder != null and s.limits.encoder_table_capacity != 0;
             const e = if (dynamic) s.encoder.? else &fixed;
+            // Nothing may fail behind `encodeSection`: the encoder counts a section it made as sent,
+            // and holds the table entries until the peer acknowledges it. So the section is written
+            // behind a gap for the longest frame header, and moved up to the real one.
+            const start = st.out.items.len;
+            errdefer st.out.shrinkRetainingCapacity(start);
+            try st.out.appendNTimes(s.gpa, 0, frame.max_header_len);
             // Room for the instructions' stream is made when it opens.
-            try e.encodeSection(@backingInt(st.id), fields, &body, &s.own[encoder_stream].buf);
+            try e.encodeSection(@backingInt(st.id), fields, &st.out, &s.own[encoder_stream].buf);
+            const body = st.out.items[start + frame.max_header_len ..];
             var header: [frame.max_header_len]u8 = undefined;
-            const head = frame.writeHeader(&header, frame.headers, body.items.len);
-            try st.out.ensureUnusedCapacity(s.gpa, head.len + body.items.len);
-            st.out.appendSliceAssumeCapacity(head);
-            st.out.appendSliceAssumeCapacity(body.items);
+            const head = frame.writeHeader(&header, frame.headers, body.len);
+            @memcpy(st.out.items[start..][0..head.len], head);
+            @memmove(st.out.items[start + head.len ..][0..body.len], body);
+            st.out.shrinkRetainingCapacity(start + head.len + body.len);
         }
 
         /// Writes what is queued for `st`, and the FIN behind it.
