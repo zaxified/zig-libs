@@ -11,8 +11,9 @@
 //! while (session.next(q, now)) |ev| switch (ev) { ... };   // the application acts here
 //! ```
 //!
-//! After any call of the session both loops run again, until neither has anything, before the owner
-//! waits. It waits no longer than `nextDeadline` says.
+//! After any call of the session both loops run again before the owner waits, until `event` gives null
+//! right after `next` did: `next` may consume octets and report nothing, and a transport that had
+//! stopped receiving goes on only when asked. The owner waits no longer than `nextDeadline` says.
 //!
 //! **Messages.** A client opens one with `request`, a server learns of one by `.head`. Body octets are
 //! announced by `.body` and copied out by `readBody`; call it until it returns 0. `.end` follows the
@@ -137,10 +138,9 @@ pub fn Session(comptime T: type) type {
             /// The peer's SETTINGS.
             settings: PeerSettings,
             /// A request, or a response (interim ones too). The fields are the caller's to free with
-            /// `HeaderList.deinit`. `early`: taken before the handshake completed. `end`: no body
-            /// follows.
-            /// `end`: the stream ended behind the head; a `content-length` that promises more is still
-            /// to be found out (`.failed`).
+            /// `HeaderList.deinit`. `early`: taken before the handshake completed. `end`: the stream
+            /// ended behind the head; a `content-length` that promises more is still to be found out
+            /// (`.failed`).
             head: struct { id: StreamId, fields: HeaderList, early: bool, end: bool },
             /// Server: a request head above the limit. Answer it (431); its body is not read.
             head_too_large: StreamId,
@@ -179,6 +179,8 @@ pub fn Session(comptime T: type) type {
             told: bool = false,
             charged: bool = false,
             created: u64,
+            /// Since when `head_timeout` counts: `created`, or later (`holdHeads`).
+            head_since: u64,
             last_in: u64,
             unread_since: ?u64 = null,
             priority: Priority = .{},
@@ -220,6 +222,8 @@ pub fn Session(comptime T: type) type {
             want_writable: bool = false,
 
             // What is owed to the application.
+            /// It was told, or is about to be, how the peer's message ended: whole, or by a reset.
+            ended: bool = false,
             reset_code: ?u62 = null,
             stop_code: ?u62 = null,
             abandon_code: ?u62 = null,
@@ -498,7 +502,10 @@ pub fn Session(comptime T: type) type {
                 q.reset(st.id, code.request_cancelled);
                 s.endWriting(st);
             }
-            if (st.told) st.reset_code = c;
+            if (st.told) {
+                st.reset_code = c;
+                st.ended = true;
+            }
             queue(st);
         }
 
@@ -567,7 +574,7 @@ pub fn Session(comptime T: type) type {
         fn add(s: *Self, id: StreamId) error{OutOfMemory}!*Stream {
             try s.streams.ensureUnusedCapacity(s.gpa, 1);
             const st = try s.gpa.create(Stream);
-            st.* = .{ .id = id, .created = s.now, .last_in = s.now };
+            st.* = .{ .id = id, .created = s.now, .head_since = s.now, .last_in = s.now };
             s.streams.appendAssumeCapacity(st);
             return st;
         }
@@ -1020,6 +1027,7 @@ pub fn Session(comptime T: type) type {
                 return null;
             };
             s.endReading(q, st, true);
+            st.ended = true;
             return .{ .end = st.id };
         }
 
@@ -1139,7 +1147,7 @@ pub fn Session(comptime T: type) type {
             };
             if (s.side != .server) return best;
             if (st.phase == .head) {
-                if (l.head_timeout != 0) return .{ .at = st.created +| l.head_timeout, .what = .head };
+                if (l.head_timeout != 0) return .{ .at = st.head_since +| l.head_timeout, .what = .head };
             } else if (l.body_timeout != 0 and best == null and st.unread_since == null and (st.blocked or !st.fin_seen)) {
                 // A section that waits for the table brings nothing, whether or not the FIN is here.
                 return .{ .at = st.last_in +| l.body_timeout, .what = .body };
@@ -1393,8 +1401,9 @@ pub fn Session(comptime T: type) type {
                     if (s.side == .client) for (s.streams.items) |st| {
                         if (@backingInt(st.id) < value or (st.read_over and st.write_over)) continue;
                         s.fail(q, st, code.request_cancelled);
-                        // The application learns that it was not carried out.
-                        st.fail_code = code.request_rejected;
+                        // The application learns that it was not carried out. A request that ended
+                        // before keeps that end, and only what is still sent of it is over.
+                        st.fail_code = if (st.ended) null else code.request_rejected;
                     };
                 },
                 frame.max_push_id => {
@@ -1781,6 +1790,26 @@ pub fn Session(comptime T: type) type {
         /// Closes the connection. What the peer's transport does not have yet may be lost.
         pub fn close(s: *Self, q: *T, c: u62) void {
             s.fatal(q, c);
+        }
+
+        /// What the peer asked for; the default when it said nothing. Null: no such stream.
+        pub fn priorityOf(s: *const Self, id: StreamId) ?Priority {
+            return if (s.find(id)) |st| st.priority else null;
+        }
+
+        /// Our side of the stream is not over: more may be sent, or `.delivered` is to come.
+        pub fn sending(s: *const Self, id: StreamId) bool {
+            return if (s.find(id)) |st| !st.write_over else false;
+        }
+
+        /// For a server that leaves octets of some requests in the transport, before the calls of a turn:
+        /// they may keep the window shut that the rest of a head needs, so for heads that are not whole
+        /// `head_timeout` counts from `now` again. At most `most` after the stream appeared: held for
+        /// ever none is.
+        pub fn holdHeads(s: *Self, now: u64, most: u64) void {
+            for (s.streams.items) |st| {
+                if (st.phase == .head) st.head_since = @max(st.head_since, @min(now, st.created +| most));
+            }
         }
 
         /// Request streams the session holds state for.

@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-23 (1071/1203, 132 eq) · src df2ca5e1d00089ed
+**Audit:** review 2026-11-13 · mutation 2026-12-23 (1151/1289, 138 eq) · src 7daf8b43eb00036a
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -673,6 +673,10 @@ under *Anchoring*.
   by new assertions (the answers sent before the request is read keep their text: the 503 for no buffers, the 500 for
   unusable ones). Equivalent: `head_only` on the refusal of the asterisk-form under `CONNECT` (never a `HEAD`), and on the
   414 of a path that does not fit the buffer for dot segments (`checkOriginPath` bounds it first).
+- **Delta mutation 2026-12-23 of what `ServerConnection` of `http3` asked for** (a response left open while its request
+  arrives, `mux.answer`, padding given back, trimmed values, the stream error of an open response): 86 mutants, 80
+  killed, 6 equivalent, 0 open. The first runs left 19 alive; the window behind an open response got seven cases of its
+  own. Equivalent: a flush the end of the batch repeats (2), a check repeated behind the flush, credit of 0 octets (3).
 - **Delta mutation 2026-12-23 of the split into `mux.zig` and `h2_server.zig`** (the lines that were written or changed:
   `Gate`, `drain`, `checkHead`'s new option, admission, dispatch, detach, the once-per-connection checks, the end of a
   connection, the results of the seam functions on both sides): 129 mutants, 122 killed, 7 equivalent, 0 open. The first
@@ -888,17 +892,52 @@ a handler staged something; when `gate.closing` is set, take no more requests an
 refuse options without a dispatcher where the connection is made; `abort` an answer there is no room for. A `server_name` or
 `alt_svc` that cannot go on the wire needs nothing: the first `admit` drops it.
 
-`protocol = .h3` makes the core ask for an authority (RFC 9114 section 4.3.1). `mux_test.zig` runs one list of requests over
-HTTP/2 and over a connection with these semantics, made for the test.
+`protocol = .h3` makes the core ask for an authority (RFC 9114 section 4.3.1). `mux_scenarios.zig` is one list of requests
+and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these semantics, made for the test, and
+`http3` over its own server (`http.mux_scenarios`, in test builds only).
+
+**A response left open** (`ResponseWriter.detach`) needs one that has begun, and somebody who goes on with it: without
+`h2_server.Options.on_detached_idle` it ends. The request may still arrive, because
+whether its end comes with its head is up to the network. Nobody reads the rest, but over HTTP/2 it is still held to its
+`content-length` (RFC 9113 section 8.1.1). HTTP/3 asks the peer to stop
+(H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops
+the octets and gives their window back: the connection's always, the stream's until `max_body_bytes` is used up; from
+there the peer waits, and the response goes on. When the response ends first, RST_STREAM(NO_ERROR) follows (RFC 9113
+section 8.1). There is no `body_timeout` over HTTP/2, for such a request as for any other.
+
+**Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
 `push` (`h2-push` of `bench-http`, 31.6 to 37.9 ns, 2026-12-23); the other HTTP/2 rows stayed within 1 % of the code before
-the move, and a server that only speaks HTTP/2 did not grow. The server's own answers (2026-12-24) moved the same
-row by another 4.9 % (36.6 to 38.4 ns, 7 pairs, ranges apart) and no other: no line on its path changed and its functions
-kept their size, so the place of the code in the binary is the likely cause; that is not proven.
+the move, and a server that only speaks HTTP/2 did not grow. The server's own answers and the responses that
+stay open (2026-12-24) changed what a request costs by next to nothing. Counted are user instructions, by the hardware
+counter between two calls of the same function of `bench-http` (before, after; three runs agree to the instruction):
+
+| row | before | after | |
+|---|---|---|---|
+| h1 `get` | 11 961 | 11 961 | 0 % |
+| `h2-get` | 17 785 | 17 785 | 0 % |
+| `h2-post` | 17 397 | 17 430 | +0.19 % |
+| `h2-large` | 41 652 | 41 633 | -0.05 % |
+| `h2-push`, one push | 440.7 | 439.8 | -0.20 % |
+
+In time `h2-push` moved between two builds from 36.6 to 38.4 ns and in another pair from 38.5 to 35.8 ns, with the same
+instructions: such steps are the place of the code in the binary. `ResponseWriter.setHeader` is a small inline
+wrapper that looks for blanks to trim, around the old body: as one longer function the compiler no longer folded it into a handler that
+passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %).
 
 ## Backlog / deferred
 
+- **A pseudo-header in a trailer section over HTTP/2 is dropped** (2026-12-23): RFC 9113 section 8.1 calls such a request
+  malformed, so it should be a stream error (PROTOCOL_ERROR). `http3` does that already.
+- **No clock on an HTTP/2 request body** (2026-12-23): `h2_server` has no counterpart to `body_timeout`. A request whose
+  body stands still for ever holds its stream, and its handler if one reads it, until the read timeout of the connection
+  or `Dispatcher.stall_timeout_ms` ends the wait; other traffic on the connection keeps the first from running out. The
+  same for a response left open whose request never ends.
+- **Answers are not wiped** (2026-12-24): `mux` zeroes the body and the field lists of a request before their memory goes
+  back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
+  framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
+  used again. To wipe them costs every request; measure first, and only what was written.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a

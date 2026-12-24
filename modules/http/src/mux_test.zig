@@ -2,7 +2,7 @@
 
 //! `mux.zig` over two protocols: the HTTP/2 server, and a connection made for
 //! this file with the stream semantics of HTTP/3. One list of requests runs
-//! over both (`scenarios`) and has to read the same; what only waiting shows
+//! over both (`mux_scenarios.zig`) and has to read the same; what only waiting shows
 //! has its own tests below it.
 //!
 //! The second connection exists to find out whether the seam holds for a
@@ -22,6 +22,20 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const testing = std.testing;
 const F = hpack.Field;
+const shared = @import("mux_scenarios.zig");
+const Probe = shared.Probe;
+const Scenario = shared.Scenario;
+const Answer = shared.Answer;
+const options = shared.options;
+const handlers = shared.handlers;
+const set = shared.set;
+const scenarios = shared.scenarios;
+const get = shared.get;
+const head = shared.head;
+const Threads = shared.Threads;
+const Peer = shared.Peer;
+const h2Options = shared.h2Options;
+const overH2 = shared.overH2;
 
 // ── the second protocol ─────────────────────────────────────────────────────
 
@@ -302,7 +316,7 @@ const Conn = struct {
         return true;
     }
 
-    pub fn detach(s: *Conn, id: StreamId) bool {
+    pub fn detach(s: *Conn, id: StreamId, _: mux.Rest) bool {
         s.held();
         if (s.no_detach) return false;
         s.detached.append(s.gpa, id) catch return false;
@@ -387,129 +401,7 @@ fn freeFields(gpa: Allocator, fields: []F) void {
     list.deinit(gpa);
 }
 
-/// Runs each handler on a thread of its own. `spawn` is called with the gate
-/// held, so nothing here needs a lock.
-const Threads = struct {
-    list: std.ArrayList(std.Thread) = .empty,
-    cap: u32 = std.math.maxInt(u32),
-    /// `Dispatcher.io`: the waits park as they do for fibers.
-    io: ?std.Io = null,
-
-    fn dispatcher(t: *Threads) mux.Dispatcher {
-        return .{ .ctx = t, .spawn = spawn, .max_concurrent_handlers = 64, .io = t.io };
-    }
-
-    fn spawn(ctx: ?*anyopaque, task: mux.Task) bool {
-        const t: *Threads = @ptrCast(@alignCast(ctx.?));
-        if (t.list.items.len >= t.cap) return false;
-        t.list.ensureUnusedCapacity(testing.allocator, 1) catch return false;
-        t.list.appendAssumeCapacity(std.Thread.spawn(.{}, run, .{task}) catch return false);
-        return true;
-    }
-
-    fn run(task: mux.Task) void {
-        task.func(task.ctx);
-    }
-
-    /// After the connection let its handlers go.
-    fn join(t: *Threads) void {
-        for (t.list.items) |th| th.join();
-        t.list.deinit(testing.allocator);
-    }
-};
-
 // ── one list of requests, two protocols ─────────────────────────────────────
-
-/// What a handler and the hooks of one run leave for the test.
-const Probe = struct {
-    /// A handler got where it waits for the peer.
-    entered: std.atomic.Value(u32) = .init(0),
-    /// `on_error` calls, and the last status it named.
-    errors: std.atomic.Value(u32) = .init(0),
-    status: std.atomic.Value(u16) = .init(0),
-    /// How a wait of the handler ended.
-    failed: std.atomic.Value(bool) = .init(false),
-    /// The test lets a handler go on.
-    go: std.atomic.Value(u32) = .init(0),
-    /// Set by the test of the hooks: the gate they must be able to take.
-    gate: ?*mux.Gate = null,
-
-    fn of(req: *const Server.Request) *Probe {
-        return @ptrCast(@alignCast(req.context.?));
-    }
-
-    fn onError(ctx: ?*anyopaque, _: Server.ErrorKind, _: ?anyerror, status: u16, _: ?std.Io.net.IpAddress) void {
-        const p: *Probe = @ptrCast(@alignCast(ctx.?));
-        p.takeGate();
-        _ = p.errors.fetchAdd(1, .monotonic);
-        p.status.store(status, .monotonic);
-    }
-
-    fn onConnState(ctx: ?*anyopaque, _: ?std.Io.net.IpAddress, _: Server.ConnState) void {
-        const p: *Probe = @ptrCast(@alignCast(ctx.?));
-        p.takeGate();
-    }
-
-    /// Hangs if the caller holds it already.
-    fn takeGate(p: *Probe) void {
-        const g = p.gate orelse return;
-        g.lock();
-        g.unlock();
-    }
-};
-
-const Scenario = struct {
-    name: []const u8,
-    fields: []const F,
-    body: []const []const u8 = &.{},
-    trailers: []const F = &.{},
-    /// The request never ends.
-    open: bool = false,
-    handler: Server.Handler,
-    set: *const fn (*mux.Options) void = nothing,
-    /// The answer as `Answer.text` writes it.
-    want: []const u8,
-    /// Where HTTP/3 has to differ, and the reason beside it.
-    want_h3: ?[]const u8 = null,
-
-    fn nothing(_: *mux.Options) void {}
-};
-
-/// What a peer has of the answer, without how it was framed.
-const Answer = struct {
-    head: []const F = &.{},
-    body: []const u8 = "",
-    trailers: []const F = &.{},
-    end: bool = false,
-    reset: ?[]const u8 = null,
-    stop: bool = false,
-
-    fn text(a: Answer, arena: Allocator) ![]const u8 {
-        var w: Writer.Allocating = .init(arena);
-        for (a.head, 0..) |f, i| try w.writer.print("{s}{s}={s}", .{ if (i == 0) "" else " ", f.name, f.value });
-        if (a.body.len > 40) {
-            try w.writer.print(" | {d} octets {x}", .{ a.body.len, std.hash.Crc32.hash(a.body) });
-        } else if (a.body.len != 0) try w.writer.print(" | {s}", .{a.body});
-        for (a.trailers) |f| try w.writer.print(" | {s}={s}", .{ f.name, f.value });
-        if (a.end) try w.writer.writeAll(" | end");
-        if (a.reset) |r| try w.writer.print(" | reset {s}", .{r});
-        if (a.stop) try w.writer.writeAll(" | stop");
-        return std.mem.trimStart(u8, w.written(), " |");
-    }
-};
-
-fn options(sc: Scenario, probe: *Probe) mux.Options {
-    var o: mux.Options = .{
-        .handler = sc.handler,
-        .context = probe,
-        .on_error = Probe.onError,
-        .on_error_ctx = probe,
-        .on_conn_state = Probe.onConnState,
-        .on_conn_state_ctx = probe,
-    };
-    sc.set(&o);
-    return o;
-}
 
 fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]const u8 {
     const gpa = testing.allocator;
@@ -531,6 +423,8 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
         c.data(id, b);
     }
     if (!sc.open) try c.finish(id, sc.trailers);
+    try c.settle();
+    c.detachedStreams().close(id);
     try c.settle();
     // Every received octet was credited once: read, or thrown away.
     try testing.expectEqual(c.received, c.returned);
@@ -555,231 +449,6 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
         .stop = o.stop != null,
     }).text(arena);
 }
-
-/// The client half of an HTTP/2 connection over octets in memory.
-const Peer = struct {
-    conn: h2.Connection,
-    wire: std.ArrayList(u8) = .empty,
-    events: std.ArrayList(h2.Event) = .empty,
-
-    fn init(settings: h2.Settings) Peer {
-        return .{ .conn = .init(testing.allocator, .client, .{ .settings = settings }) };
-    }
-
-    fn deinit(p: *Peer) void {
-        for (p.events.items) |*ev| switch (ev.*) {
-            .headers => |*hd| hd.headers.deinit(testing.allocator),
-            else => {},
-        };
-        p.events.deinit(testing.allocator);
-        p.wire.deinit(testing.allocator);
-        p.conn.deinit();
-    }
-
-    /// What the server sent on `id`. The slices live as long as the peer.
-    fn answer(p: *Peer, arena: Allocator, id: u31, sent: []const u8) !Answer {
-        p.wire.clearRetainingCapacity();
-        try p.conn.recv(sent, &p.wire, &p.events);
-        var a: Answer = .{};
-        var body: std.ArrayList(u8) = .empty;
-        for (p.events.items) |ev| switch (ev) {
-            .headers => |hd| if (hd.stream_id == id) {
-                (if (a.head.len == 0) &a.head else &a.trailers).* = hd.headers.fields;
-                a.end = hd.end_stream;
-            },
-            .data => |d| if (d.stream_id == id) {
-                try body.appendSlice(arena, d.data);
-                a.end = d.end_stream;
-            },
-            .stream_reset => |r| if (r.stream_id == id) switch (r.code) {
-                .no_error => a.stop = true,
-                .protocol_error => a.reset = "malformed",
-                .internal_error => a.reset = "internal",
-                .cancel => a.reset = "canceled",
-                .refused_stream => a.reset = "refused",
-                else => a.reset = "other",
-            },
-            else => {},
-        };
-        a.body = body.items;
-        return a;
-    }
-};
-
-/// The options of `h2_server` with every shared one from `o`.
-fn h2Options(o: mux.Options) h2_server.Options {
-    var out: h2_server.Options = .{ .handler = o.handler };
-    inline for (@typeInfo(mux.Options).@"struct".field_names) |n| @field(out, n) = @field(o, n);
-    return out;
-}
-
-/// `dispatched` false: the handler runs on the connection's task.
-fn overH2(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io, dispatched: bool) ![]const u8 {
-    var threads: Threads = .{ .io = io };
-    defer threads.join();
-    var opts = options(sc, probe);
-    if (dispatched) opts.dispatcher = threads.dispatcher();
-    var peer: Peer = .init(.{});
-    defer peer.deinit();
-    try peer.conn.sendPreface(&peer.wire);
-    const id = try peer.conn.startStream(&peer.wire, sc.fields, !sc.open and sc.body.len == 0 and sc.trailers.len == 0);
-    for (sc.body, 1..) |b, i|
-        try peer.conn.sendData(&peer.wire, id, b, !sc.open and i == sc.body.len and sc.trailers.len == 0);
-    if (sc.trailers.len != 0) try peer.conn.sendHeaders(&peer.wire, id, sc.trailers, true);
-    var in: Reader = .fixed(peer.wire.items);
-    var out: Writer.Allocating = .init(arena);
-    h2_server.serve(testing.allocator, h2Options(opts), &in, &out.writer);
-    return (try peer.answer(arena, id, out.written())).text(arena);
-}
-
-fn get(comptime path: []const u8, comptime more: []const F) []const F {
-    return head("GET", path, more);
-}
-
-fn head(comptime method: []const u8, comptime path: []const u8, comptime more: []const F) []const F {
-    return comptime &[_]F{
-        .{ .name = ":method", .value = method },
-        .{ .name = ":scheme", .value = "https" },
-        .{ .name = ":authority", .value = "a.example" },
-        .{ .name = ":path", .value = path },
-    } ++ more;
-}
-
-const handlers = struct {
-    fn hello(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        Probe.of(req).takeGate();
-        try rw.setHeader("X-Name", "v");
-        try rw.writeAll("hello");
-    }
-
-    /// What the handler got of the request line.
-    fn target(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writer().print("{s} {s} {s}", .{ req.path, req.query, req.header("host") orelse "-" });
-    }
-
-    /// The octets of a request, as they come.
-    fn echo(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.declareTrailers(&.{"x-end"});
-        _ = try req.reader().streamRemaining(rw.writer());
-        try rw.setTrailer("x-end", req.trailer("x-sum") orelse "none");
-    }
-
-    fn long(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        var line: [100]u8 = undefined;
-        for (0..100) |i| {
-            @memset(&line, 'a' + @as(u8, @intCast(i % 26)));
-            try rw.writeAll(&line);
-        }
-    }
-
-    fn noContent(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        rw.setStatus(204);
-    }
-
-    fn notModified(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        rw.setStatus(304);
-        try rw.setHeader("ETag", "\"1\"");
-    }
-
-    fn failsEarly(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("never seen");
-        return error.Broken;
-    }
-
-    fn failsLate(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("part");
-        try rw.flush();
-        return error.Broken;
-    }
-
-    /// Answers without reading.
-    fn ignores(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("enough");
-    }
-
-    fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.commitHead();
-        _ = try req.reader().streamRemaining(rw.writer());
-    }
-
-    /// Sets an interim status by hand and goes on as if it had worked.
-    fn interim(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        rw.setStatus(101);
-        rw.commitHead() catch {};
-        rw.setStatus(200);
-        rw.writeAll("fine") catch {};
-    }
-
-    fn unreachable_(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
-        try rw.writeAll("no request like this may get here");
-    }
-};
-
-const set = struct {
-    fn streaming(o: *mux.Options) void {
-        o.stream_request = struct {
-            fn all(_: ?*anyopaque, _: mux.RequestPreview) bool {
-                return true;
-            }
-        }.all;
-    }
-    fn small(o: *mux.Options) void {
-        o.max_body_bytes = 8;
-    }
-    fn smallStreaming(o: *mux.Options) void {
-        streaming(o);
-        small(o);
-    }
-    fn gunzip(o: *mux.Options) void {
-        o.max_decompressed_request_bytes = 1000;
-    }
-    fn altSvc(o: *mux.Options) void {
-        o.alt_svc = "h3=\":443\"";
-        o.server_name = "s";
-    }
-    fn connect(o: *mux.Options) void {
-        o.allow_connect = true;
-    }
-};
-
-/// "hello" as a gzip member with one stored block.
-const hello_gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" ++ "\x01\x05\x00\xfa\xffhello" ++
-    "\x86\xa6\x10\x36\x05\x00\x00\x00";
-
-const scenarios = [_]Scenario{
-    .{ .name = "a small GET", .fields = get("/", &.{}), .handler = handlers.hello, .want = ":status=200 x-name=v content-length=5 | hello | end" },
-    .{ .name = "path, query and host", .fields = get("/a/../b?x=1", &.{}), .handler = handlers.target, .want = ":status=200 content-length=16 | /b x=1 a.example | end" },
-    .{ .name = "HEAD has the head only", .fields = head("HEAD", "/", &.{}), .handler = handlers.hello, .want = ":status=200 x-name=v content-length=5 | end" },
-    .{ .name = "204", .fields = get("/", &.{}), .handler = handlers.noContent, .want = ":status=204 | end" },
-    .{ .name = "304", .fields = get("/", &.{}), .handler = handlers.notModified, .want = ":status=304 etag=\"1\" | end" },
-    .{ .name = "a response in many pieces", .fields = get("/", &.{}), .handler = handlers.long, .want = ":status=200 | 10000 octets 1634b90d | end" },
-    .{ .name = "a body, its trailers, and trailers back", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
-    .{ .name = "the same while it arrives", .fields = head("POST", "/", &.{}), .body = &.{ "one ", "two ", "three" }, .trailers = &.{.{ .name = "x-sum", .value = "3" }}, .handler = handlers.echo, .set = set.streaming, .want = ":status=200 trailer=x-end | one two three | x-end=3 | end" },
-    .{ .name = "a trailer that is no trailer is dropped", .fields = head("POST", "/", &.{}), .body = &.{"b"}, .trailers = &.{ .{ .name = "x-sum", .value = "3" }, .{ .name = ":path", .value = "/x" } }, .handler = handlers.echo, .want = ":status=200 trailer=x-end | b | x-end=none | end" },
-    .{ .name = "a gzip body", .fields = head("POST", "/", &.{.{ .name = "content-encoding", .value = "gzip" }}), .body = &.{hello_gzip}, .handler = handlers.echo, .set = set.gunzip, .want = ":status=200 trailer=x-end | hello | x-end=none | end" },
-    .{ .name = "an encoding nobody decodes", .fields = head("POST", "/", &.{.{ .name = "content-encoding", .value = "br" }}), .body = &.{"x"}, .handler = handlers.unreachable_, .want = ":status=415 content-type=text/plain content-length=23 | Unsupported Media Type\n | end" },
-    .{ .name = "alt-svc and server", .fields = get("/", &.{}), .handler = handlers.noContent, .set = set.altSvc, .want = ":status=204 server=s alt-svc=h3=\":443\" | end" },
-    .{ .name = "the server's own answers carry them too", .fields = get("/%00", &.{}), .handler = handlers.unreachable_, .set = set.altSvc, .want = ":status=400 server=s alt-svc=h3=\":443\" content-type=text/plain content-length=12 | Bad Request\n | end" },
-    .{ .name = "an error before the head", .fields = get("/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
-    .{ .name = "HEAD, a request the server refuses", .fields = head("HEAD", "/%00", &.{}), .handler = handlers.unreachable_, .want = ":status=400 content-type=text/plain content-length=12 | end" },
-    .{ .name = "HEAD, an error before the head", .fields = head("HEAD", "/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | end" },
-    .{ .name = "HEAD, a body over the cap", .fields = head("HEAD", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | end | stop" },
-    .{ .name = "a 1xx status set by the handler", .fields = get("/", &.{}), .handler = handlers.interim, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
-    .{ .name = "an error after it", .fields = get("/", &.{}), .handler = handlers.failsLate, .want = ":status=200 | part | reset internal", .want_h3 = ":status=200 | reset internal" }, // a reset may overtake octets taken before it
-    .{ .name = "a body over the cap", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" }, // HTTP/2 ends the connection instead
-    .{ .name = "a body over the cap, more of it to come", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .open = true, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" },
-    .{ .name = "an answer before the request ended", .fields = head("POST", "/", &.{}), .body = &.{"some"}, .open = true, .handler = handlers.ignores, .set = set.streaming, .want = ":status=200 content-length=6 | enough | end | stop" },
-    .{ .name = "a tunnel", .fields = &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "b.example:1" } }, .body = &.{ "ping ", "pong" }, .handler = handlers.tunnel, .set = set.connect, .want = ":status=200 | ping pong | end" },
-    .{ .name = "a tunnel nobody allowed", .fields = &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "b.example:1" } }, .handler = handlers.unreachable_, .want = ":status=501 content-type=text/plain content-length=16 | Not Implemented\n | end" },
-    .{ .name = "malformed: no path", .fields = &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":authority", .value = "a" } }, .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: a pseudo-header twice", .fields = get("/", &.{.{ .name = ":path", .value = "/" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: a connection header", .fields = get("/", &.{.{ .name = "connection", .value = "close" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: upper case", .fields = get("/", &.{.{ .name = "X-Up", .value = "1" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: a line break in a value", .fields = get("/", &.{.{ .name = "x", .value = "1\r\nevil: 2" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: host is not the authority", .fields = get("/", &.{.{ .name = "host", .value = "other" }}), .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "malformed: content-length is not the body", .fields = head("POST", "/", &.{.{ .name = "content-length", .value = "3" }}), .body = &.{"four"}, .handler = handlers.unreachable_, .want = "reset malformed" },
-    .{ .name = "no authority at all", .fields = &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/" } }, .handler = handlers.target, .want = ":status=200 content-length=4 | /  - | end", .want_h3 = "reset malformed" }, // RFC 9114 §4.3.1 asks for one
-};
 
 test "mux: a request reads the same over HTTP/2 and over the second protocol" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1221,6 +890,344 @@ test "mux: a request reset in the same octets that end it does not stay open" {
     h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
     try testing.expectEqual(@as(u32, 1), probe.entered.load(.acquire));
     try testing.expectEqual(@as(u32, 0), T.hooks);
+}
+
+/// The second part of a connection's octets, written once the response is open.
+const Late = enum { nothing, end, trailers, body, over_cap };
+
+test "mux: a response left open over HTTP/2, and what still comes of the request" {
+    const T = struct {
+        var hooks: u32 = 0;
+        var last: bool = false;
+        var id: u62 = 0;
+
+        fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            if (std.mem.eql(u8, req.path, "/last")) {
+                last = true;
+                return rw.writeAll("ok");
+            }
+            var four: [4]u8 = undefined;
+            try req.reader().readSliceAll(&four);
+            try rw.writeAll("open ");
+            rw.detach();
+            _ = Probe.of(req).entered.fetchAdd(1, .release);
+        }
+
+        fn idle(ctx: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+            const late: *const Late = @ptrCast(@alignCast(ctx.?));
+            hooks += 1;
+            if (d.count() == 0) return .proceed;
+            if (hooks == 1) d.push(id, "event ") catch @panic("open");
+            if (last or late.* == .nothing) {
+                d.push(id, "bye") catch @panic("still open");
+                d.close(id);
+            }
+            return .proceed;
+        }
+    };
+    const chunk: [16 * 1024]u8 = @splat('b');
+    for (std.enums.values(Late)) |late| {
+        errdefer std.debug.print("late: {t}\n", .{late});
+        T.hooks = 0;
+        T.last = false;
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var probe: Probe = .{};
+        var opts = h2Options(options(waiting, &probe));
+        opts.handler = T.site;
+        opts.on_detached_idle = T.idle;
+        opts.on_detached_idle_ctx = @constCast(&late);
+        opts.max_body_bytes = if (late == .over_cap) 20_000 else null;
+        opts.stream_request = struct {
+            fn posts(_: ?*anyopaque, p: mux.RequestPreview) bool {
+                return std.mem.eql(u8, p.path(), "/");
+            }
+        }.posts;
+        var peer: Peer = .init(.{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const id = try peer.conn.startStream(&peer.wire, head("POST", "/", &.{}), false);
+        T.id = id;
+        try peer.conn.sendData(&peer.wire, id, "somemore", false);
+        const cut = peer.wire.items.len;
+        switch (late) {
+            .nothing => {},
+            .end => try peer.conn.sendData(&peer.wire, id, "", true),
+            .trailers => try peer.conn.sendHeaders(&peer.wire, id, &.{.{ .name = "x-sum", .value = "3" }}, true),
+            .body, .over_cap => for (1..4) |i| try peer.conn.sendData(&peer.wire, id, &chunk, i == 3 and late == .body),
+        }
+        var second: ?u31 = null;
+        if (late != .nothing) second = try peer.conn.startStream(&peer.wire, get("/last", &.{}), true);
+        const sent = try arena.dupe(u8, peer.wire.items);
+        var buffer: [4096]u8 = undefined;
+        var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+
+        const a = try peer.answer(arena, id, out.written());
+        // The end of the request is not asked for once it is there.
+        const stopped = late == .nothing or late == .over_cap;
+        try testing.expectEqualStrings(if (stopped) ":status=200 | open event bye | end | stop" else ":status=200 | open event bye | end", try a.text(arena));
+        var given: [2]usize = .{ 0, 0 };
+        var others: usize = 0;
+        for (peer.events.items) |ev| switch (ev) {
+            .window_update => |w| {
+                given[if (w.stream_id == 0) 0 else 1] += w.increment;
+                try testing.expect(w.stream_id == 0 or w.stream_id == id);
+            },
+            .headers => |h| others += @intFromBool(second != null and h.stream_id == second.?),
+            .goaway => |g| try testing.expectEqual(h2.ErrorCode.no_error, g.code),
+            else => {},
+        };
+        try testing.expectEqual(@intFromBool(second != null), others);
+        switch (late) {
+            // Three chunks do not fit into what the peer has left without some of it back.
+            .body => try testing.expect(given[0] >= chunk.len and given[1] >= chunk.len),
+            // The connection's window comes back all the same, the stream's up to the cap.
+            .over_cap => try testing.expect(given[0] >= chunk.len and given[1] <= 20_000),
+            else => try testing.expectEqual(@as(usize, 0), given[0] + given[1]),
+        }
+    }
+}
+
+test "mux: over HTTP/2 the window of a request behind a response left open: what came and no more, and nothing once it ended" {
+    const T = struct {
+        var last: bool = false;
+        /// The second part comes while the handler waits for its first octets.
+        var early: bool = false;
+        /// What the handler reads. More than four: then the second part comes, and it reads one of that.
+        var takes: usize = 4;
+
+        fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            if (std.mem.eql(u8, req.path, "/last")) {
+                last = true;
+                return rw.writeAll("ok");
+            }
+            if (early) _ = Probe.of(req).entered.fetchAdd(1, .release);
+            var some: [32 * 1024]u8 = undefined;
+            try req.reader().readSliceAll(some[0..takes]);
+            if (takes != 4) {
+                _ = Probe.of(req).entered.fetchAdd(1, .release);
+                try req.reader().readSliceAll(some[0..1]);
+            }
+            try rw.writeAll("open ");
+            rw.detach();
+            if (!early and takes == 4) _ = Probe.of(req).entered.fetchAdd(1, .release);
+        }
+
+        fn idle(_: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+            if (last and d.count() != 0) {
+                d.push(1, "bye") catch return .close;
+                d.close(1);
+            }
+            return .proceed;
+        }
+
+        fn posts(_: ?*anyopaque, p: mux.RequestPreview) bool {
+            return std.mem.eql(u8, p.path(), "/");
+        }
+    };
+    const Body = struct { sizes: []const u16 = &.{}, end: bool = false };
+    const Case = struct { declared: bool = false, early: bool = false, takes: usize = 4, before: Body = .{}, after: Body = .{}, stream: usize };
+    const k16 = 16 * 1024;
+    // It is given back from half a window on (32 767 octets), or when the peer has less left than that would
+    // be. What is left counts every frame that came in the same read.
+    const cases = [_]Case{
+        // The end brings it to a half, and an ended stream needs no window.
+        .{ .before = .{ .sizes = &.{8} }, .after = .{ .sizes = &.{ k16, 16_208, 200 }, .end = true }, .stream = 0 },
+        // Given back once, not again with the next octets.
+        .{ .before = .{ .sizes = &.{8} }, .after = .{ .sizes = &.{ k16, k16, k16 } }, .stream = 8 + 3 * k16 },
+        // What the handler read counts, and what it left.
+        .{ .before = .{ .sizes = &.{8} }, .after = .{ .sizes = &.{ k16, k16 - 8 } }, .stream = 2 * k16 },
+        // A half was there when the response was left open.
+        .{ .before = .{ .sizes = &.{ k16, k16, 8 } }, .stream = 2 * k16 + 8 },
+        // The same, and the request had ended.
+        .{ .early = true, .after = .{ .sizes = &.{ k16, k16, 8 }, .end = true }, .stream = 0 },
+        // It ended while the handler ran, and what was not given back until then never is.
+        .{ .takes = k16 + 16_376, .before = .{ .sizes = &.{ k16, 16_376 } }, .after = .{ .sizes = &.{k16}, .end = true }, .stream = 0 },
+        // Of the 32 778 declared all but two were there, read or not.
+        .{ .declared = true, .before = .{ .sizes = &.{ k16, k16, 8 } }, .after = .{ .sizes = &.{2}, .end = true }, .stream = 2 * k16 + 8 },
+    };
+    const octets: [k16]u8 = @splat('b');
+    for (cases, 0..) |x, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        T.last = false;
+        T.early = x.early;
+        T.takes = x.takes;
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var probe: Probe = .{};
+        var opts = h2Options(options(waiting, &probe));
+        opts.handler = T.site;
+        opts.on_detached_idle = T.idle;
+        opts.max_body_bytes = null;
+        opts.stream_request = T.posts;
+        var peer: Peer = .init(.{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const id = if (x.declared)
+            try peer.conn.startStream(&peer.wire, head("POST", "/", &.{.{ .name = "content-length", .value = "32778" }}), false)
+        else
+            try peer.conn.startStream(&peer.wire, head("POST", "/", &.{}), false);
+        var cut: usize = 0;
+        for ([_]Body{ x.before, x.after }) |b| {
+            for (b.sizes, 1..) |size, i| try peer.conn.sendData(&peer.wire, id, octets[0..size], b.end and i == b.sizes.len);
+            if (cut == 0) cut = peer.wire.items.len;
+        }
+        _ = try peer.conn.startStream(&peer.wire, get("/last", &.{}), true);
+        const sent = try arena.dupe(u8, peer.wire.items);
+        // Room for all of the first part in one read.
+        var buffer: [64 * 1024]u8 = undefined;
+        var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+        const ended = x.before.end or x.after.end;
+        const a = try peer.answer(arena, id, out.written());
+        try testing.expectEqualStrings(if (ended) ":status=200 | open bye | end" else ":status=200 | open bye | end | stop", try a.text(arena));
+        var given: usize = 0;
+        for (peer.events.items) |ev| if (ev == .window_update and ev.window_update.stream_id == id) {
+            given += ev.window_update.increment;
+        };
+        try testing.expectEqual(x.stream, given);
+    }
+}
+
+/// One POST over HTTP/2 whose response stays open, then `late`, then a GET.
+const LeftOpen = struct {
+    /// What `on_detached_idle` saw.
+    var closed: ?u62 = null;
+    var open: usize = 0;
+    var calls: u32 = 0;
+    var last: bool = false;
+
+    fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        if (std.mem.eql(u8, req.path, "/last")) {
+            last = true;
+            return rw.writeAll("ok");
+        }
+        _ = Probe.of(req).entered.fetchAdd(1, .release);
+        try rw.writeAll("open, fifteen o");
+        try rw.flush();
+        rw.detach();
+    }
+
+    fn idle(_: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+        calls += 1;
+        while (d.takeClosed()) |id| closed = id;
+        open = d.count();
+        return .proceed;
+    }
+
+    const Setup = struct {
+        fields: []const F = head("POST", "/", &.{}),
+        window: u32 = 65_535,
+        hook: bool = true,
+        /// The request ends with its head.
+        whole: bool = false,
+        late: *const fn (Allocator, *std.ArrayList(u8), u31) anyerror!void,
+    };
+
+    /// The answer to the POST. The GET has to have its own.
+    fn run(arena: Allocator, x: Setup) ![]const u8 {
+        closed = null;
+        open = 0;
+        calls = 0;
+        last = false;
+        var probe: Probe = .{};
+        var opts = h2Options(options(waiting, &probe));
+        opts.handler = site;
+        if (x.hook) opts.on_detached_idle = idle;
+        var peer: Peer = .init(.{ .initial_window_size = x.window });
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const id = try peer.conn.startStream(&peer.wire, x.fields, x.whole);
+        const cut = peer.wire.items.len;
+        try x.late(testing.allocator, &peer.wire, id);
+        const second = try peer.conn.startStream(&peer.wire, get("/last", &.{}), true);
+        const sent = try arena.dupe(u8, peer.wire.items);
+        var buffer: [4096]u8 = undefined;
+        var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+        const text = try (try peer.answer(arena, id, out.written())).text(arena);
+        try testing.expect(last);
+        for (peer.events.items) |ev| {
+            if (ev == .headers and ev.headers.stream_id == second) return text;
+        }
+        return error.NoAnswerToTheLast;
+    }
+
+    const with = struct {
+        fn nothing(_: Allocator, _: *std.ArrayList(u8), _: u31) anyerror!void {}
+        fn tooMuch(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "1234", .{});
+        }
+        fn exactly(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "12", .{});
+            try h2.encodeData(gpa, w, id, "3", .{ .end_stream = true });
+        }
+        fn tooLittle(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "12", .{ .end_stream = true });
+        }
+        fn tooLittleAndTrailers(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "12", .{});
+            // A literal field without indexing: "a: b".
+            try h2.encodeHeaders(gpa, w, id, "\x00\x01a\x01b", .{ .end_stream = true });
+        }
+        fn noIncrement(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeWindowUpdate(gpa, w, id, 1);
+            @memset(w.items[w.items.len - 4 ..], 0);
+        }
+        fn creditThenReset(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeWindowUpdate(gpa, w, id, 5);
+            try h2.encodeRstStream(gpa, w, id, .cancel);
+        }
+    };
+};
+
+test "mux: over HTTP/2 a stream error ends a response left open, and its owner hears of it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const three = head("POST", "/", &.{.{ .name = "content-length", .value = "3" }});
+    const with = LeftOpen.with;
+    for ([_]LeftOpen.Setup{
+        // The declared length holds for a body nobody reads too (RFC 9113 §8.1.1).
+        .{ .fields = three, .late = with.tooMuch },
+        .{ .fields = three, .late = with.tooLittle },
+        .{ .fields = three, .late = with.tooLittleAndTrailers },
+        // One the frame layer finds.
+        .{ .late = with.noIncrement },
+        .{ .late = with.noIncrement, .whole = true },
+    }, 0..) |x, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqualStrings(":status=200 | open, fifteen o | reset malformed", try LeftOpen.run(arena, x));
+        try testing.expectEqual(@as(?u62, 1), LeftOpen.closed);
+        try testing.expectEqual(@as(usize, 0), LeftOpen.open);
+    }
+    try testing.expectEqualStrings(":status=200 | open, fifteen o", try LeftOpen.run(arena, .{ .fields = three, .late = with.exactly }));
+    try testing.expectEqual(@as(usize, 1), LeftOpen.open);
+}
+
+test "mux: over HTTP/2 a stream reset while the last octets before a detach wait for room is not kept" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]bool{ false, true }) |whole| {
+        _ = try LeftOpen.run(arena_state.allocator(), .{ .window = 10, .whole = whole, .late = LeftOpen.with.creditThenReset });
+        try testing.expectEqual(@as(usize, 0), LeftOpen.open);
+    }
+}
+
+test "mux: over HTTP/2 without a hook a response nobody could go on with is ended" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]bool{ false, true }) |whole| {
+        errdefer std.debug.print("whole {}\n", .{whole});
+        const text = try LeftOpen.run(arena_state.allocator(), .{ .hook = false, .whole = whole, .late = LeftOpen.with.nothing });
+        try testing.expectEqualStrings(if (whole) ":status=200 | open, fifteen o | end" else ":status=200 | open, fifteen o | end | stop", text);
+    }
 }
 
 test "mux: what a request no longer takes is dropped" {

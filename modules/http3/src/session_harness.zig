@@ -33,6 +33,8 @@ pub const Seen = struct {
     head_end: bool = false,
     early: bool = false,
     trailers: bool = false,
+    /// Where the trailers begin in `fields`.
+    head_len: usize = 0,
     ended: bool = false,
     delivered: bool = false,
     writable: u32 = 0,
@@ -73,7 +75,8 @@ pub fn Harness(comptime T: type) type {
             slow: usize = 0,
             /// A raw end leaves what arrives.
             deaf: bool = false,
-            /// Events of the transport are not taken.
+            /// Somebody else drives this end.
+            outside: bool = false,
             settings: ?session.PeerSettings = null,
             goaway: ?u62 = null,
             can_request: u32 = 0,
@@ -87,6 +90,8 @@ pub fn Harness(comptime T: type) type {
         pair: T.Pair,
         ends: [2]End,
         now: u64 = 0,
+        /// How far one round takes the clock.
+        tick: u64 = std.time.ns_per_ms,
 
         pub const Setup = struct {
             client: ?session.Limits = .{},
@@ -100,6 +105,7 @@ pub fn Harness(comptime T: type) type {
         pub fn init(h: *Self, gpa: std.mem.Allocator, setup: Setup) !void {
             h.gpa = gpa;
             h.now = 0;
+            h.tick = std.time.ns_per_ms;
             h.ends = .{ .{}, .{} };
             try h.pair.init(gpa, setup.seed, setup.config);
             const inner = setup.session_gpa orelse gpa;
@@ -181,6 +187,7 @@ pub fn Harness(comptime T: type) type {
                     x.head_end = v.end;
                     x.early = v.early;
                     try h.addFields(&x.fields, list);
+                    x.head_len = x.fields.items.len;
                 },
                 .trailers => |v| {
                     var list = v.fields;
@@ -245,50 +252,61 @@ pub fn Harness(comptime T: type) type {
             return progress;
         }
 
+        /// One end takes what its transport has. False: nothing.
+        pub fn serve(h: *Self, side: Side) !bool {
+            const e = h.end(side);
+            const q = h.t(side);
+            if (e.outside) return false;
+            var progress = false;
+            if (e.session) |*own| {
+                // Both loops until neither has anything: what the session consumed may let the
+                // transport say more.
+                var rounds: u32 = 0;
+                var portion = false;
+                while (rounds < 1000) : (rounds += 1) {
+                    var more = false;
+                    while (q.event()) |ev| {
+                        more = true;
+                        progress = true;
+                        own.handle(q, ev, h.now);
+                    }
+                    if (!more and !portion and rounds != 0) break;
+                    portion = false;
+                    var told: u32 = 0;
+                    while (own.next(q, h.now)) |ev| {
+                        progress = true;
+                        try h.take(side, ev);
+                        // A session that tells the same again and again must not hang a test.
+                        told += 1;
+                        if (told > 10_000) return error.EventsNeverEnd;
+                    }
+                    if (e.read and e.slow != 0) {
+                        // One portion a turn, after the events.
+                        // By index: `seen` may move the map, also for an id it has.
+                        if (rounds == 0) for (0..e.streams.count()) |i| {
+                            if (try h.read(side, e.streams.keys()[i])) {
+                                progress = true;
+                                portion = true;
+                            }
+                        };
+                    }
+                }
+            } else {
+                while (q.event()) |ev| {
+                    progress = true;
+                    try h.rawEvent(side, ev);
+                }
+                if (try h.drain(side)) progress = true;
+            }
+            return progress;
+        }
+
         /// One round of both ends. False: nothing moved.
         pub fn turn(h: *Self) !bool {
             var progress = false;
-            h.now += std.time.ns_per_ms;
+            h.now += h.tick;
             for ([_]Side{ .client, .server }) |side| {
-                const e = h.end(side);
-                const q = h.t(side);
-                if (e.session) |*own| {
-                    // Both loops until neither has anything: what the session consumed may let the
-                    // transport say more.
-                    var rounds: u32 = 0;
-                    while (rounds < 1000) : (rounds += 1) {
-                        var more = false;
-                        while (q.event()) |ev| {
-                            more = true;
-                            progress = true;
-                            own.handle(q, ev, h.now);
-                        }
-                        var told: u32 = 0;
-                        while (own.next(q, h.now)) |ev| {
-                            progress = true;
-                            try h.take(side, ev);
-                            // A session that tells the same again and again must not hang a test.
-                            told += 1;
-                            if (told > 10_000) return error.EventsNeverEnd;
-                        }
-                        if (e.read and e.slow != 0) {
-                            // One portion a turn, after the events.
-                            if (rounds == 0) for (e.streams.keys()) |id| {
-                                if (try h.read(side, id)) {
-                                    progress = true;
-                                    more = true;
-                                }
-                            };
-                        }
-                        if (!more) break;
-                    }
-                } else {
-                    while (q.event()) |ev| {
-                        progress = true;
-                        try h.rawEvent(side, ev);
-                    }
-                    if (try h.drain(side)) progress = true;
-                }
+                if (try h.serve(side)) progress = true;
             }
             if (h.pair.step()) progress = true;
             return progress;

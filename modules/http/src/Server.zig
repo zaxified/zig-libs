@@ -3254,7 +3254,7 @@ pub const ErrorHeaderIterator = struct {
             it.i += 1;
             if (errorHeaderUsable(h)) {
                 it.used += 1;
-                return h;
+                return .{ .name = h.name, .value = trimValue(h.value) };
             }
         }
         return null;
@@ -4322,7 +4322,23 @@ pub const ResponseWriter = struct {
     /// control byte (CR/LF/NUL would inject a header or split the response when
     /// a handler reflects user input into a Location/Set-Cookie/filename header;
     /// any control byte is invalid on h2). Both fail with `InvalidHeader`.
-    pub fn setHeader(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
+    ///
+    /// SP and HTAB around the value are not part of it (RFC 9110 §5.5) and are
+    /// taken off, here and in every other call that takes a value: HTTP/1.1
+    /// would send them for the peer to drop, over HTTP/2 and HTTP/3 a value
+    /// must not have them.
+    pub inline fn setHeader(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
+        // Small on purpose: a caller with literals keeps the call the compiler can fold.
+        if (value.len != 0 and (value[0] <= ' ' or value[value.len - 1] <= ' ')) return rw.setPadded(name, value);
+        return rw.setTrimmed(name, value);
+    }
+
+    noinline fn setPadded(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
+        @branchHint(.cold);
+        return rw.setTrimmed(name, trimValue(value));
+    }
+
+    fn setTrimmed(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
         if (rw.sent_head) return error.HeadersSent;
         if (!validHeaderName(name) or !validHeaderValue(value)) return error.InvalidHeader;
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
@@ -4406,7 +4422,7 @@ pub const ResponseWriter = struct {
                     @compileError("setHeaderStatic: \"" ++ name ++ "\" is a managed header — use setHeader");
             }
         }
-        return rw.storeHeader(name, value);
+        return rw.storeHeader(name, comptime trimValue(value));
     }
 
     /// A header value checked once (no CR, LF, NUL or control byte,
@@ -4416,7 +4432,7 @@ pub const ResponseWriter = struct {
 
         pub fn init(value: []const u8) error{InvalidHeader}!HeaderValue {
             if (!validHeaderValue(value)) return error.InvalidHeader;
-            return .{ .bytes = value };
+            return .{ .bytes = trimValue(value) };
         }
     };
 
@@ -4574,7 +4590,7 @@ pub const ResponseWriter = struct {
         // `writeHead` like any other header.
         // The name is a literal and needs no copy; the value is the caller's
         // and gets the same stable storage every other header value gets.
-        rw.headers[rw.headers_len] = .{ .name = "Set-Cookie", .value = try rw.dupe(value) };
+        rw.headers[rw.headers_len] = .{ .name = "Set-Cookie", .value = try rw.dupe(trimValue(value)) };
         rw.headers_len += 1;
     }
 
@@ -4591,7 +4607,7 @@ pub const ResponseWriter = struct {
         const mark = rw.header_buf_len;
         errdefer rw.header_buf_len = mark;
         const n = try rw.dupe(name);
-        const v = try rw.dupe(value);
+        const v = try rw.dupe(trimValue(value));
         rw.headers[rw.headers_len] = .{ .name = n, .value = v };
         rw.headers_len += 1;
     }
@@ -4892,7 +4908,7 @@ pub const ResponseWriter = struct {
         const mark = rw.header_buf_len;
         errdefer rw.header_buf_len = mark;
         const n = try rw.dupe(name);
-        const v = try rw.dupe(value);
+        const v = try rw.dupe(trimValue(value));
         if (replacing) |t| {
             t.* = .{ .name = n, .value = v };
             return;
@@ -4969,6 +4985,9 @@ pub const ResponseWriter = struct {
     /// so a stray detach degrades to a truncated-looking close rather than
     /// a corrupted next response. The h2 dispatcher path ignores the flag
     /// and finishes normally.
+    ///
+    /// Over HTTP/2 and HTTP/3 the response has to have begun, or it ends. The
+    /// request may still be arriving: what is left of it is thrown away.
     pub fn detach(rw: *ResponseWriter) void {
         rw.detached = true;
     }
@@ -5720,6 +5739,14 @@ fn validHeaderName(name: []const u8) bool {
 /// ReleaseSafe, an RFC 9113 §8.2.1-invalid field in ReleaseFast).
 fn validHeaderValue(value: []const u8) bool {
     return h1.isValidFieldValue(value);
+}
+
+/// The value without the SP and HTAB around it, which are not part of it
+/// (RFC 9110 §5.5).
+inline fn trimValue(value: []const u8) []const u8 {
+    // Almost no value has any, and every response sets some.
+    if (value.len == 0 or (value[0] > ' ' and value[value.len - 1] > ' ')) return value;
+    return std.mem.trim(u8, value, " \t");
 }
 
 /// Fields that must never appear in a **trailer section** (RFC 9110 §6.5.1,
@@ -7027,6 +7054,54 @@ test "ResponseWriter: setHeaderBorrowed — HeaderValue checked once, lent not c
         "Content-Length: 0\r\n" ++
         "\r\n", out.buffered());
     try testing.expectError(error.HeadersSent, rw.setHeaderBorrowed("X-Late", v));
+}
+
+test "ResponseWriter: SP and HTAB around a value are taken off, whichever call brought it" {
+    var out_buf: [512]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var body_buf: [64]u8 = undefined;
+    var chunk_buf: [32]u8 = undefined;
+    var rw: ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{});
+    try rw.setHeader("X-A", " \t a\tb \t");
+    try rw.setHeader("X-B", "\t ");
+    try rw.addHeader("X-A", "c ");
+    try rw.addSetCookie("\tn=1");
+    try rw.setHeaderStatic("X-C", " s\t");
+    try rw.setHeaderBorrowed("X-D", try .init(" l"));
+    // The store holds what goes out, not what was given.
+    try testing.expectEqual(@as(usize, "X-Aa\tbX-BX-Acn=1".len), rw.header_buf_len);
+    // What `getHeader` gives may be set again, in place too.
+    try rw.setHeader("X-B", " x ");
+    try rw.setHeader("X-B", rw.getHeader("X-B").?);
+    // One side is enough.
+    for ([_][]const u8{ " x", "x\t" }) |v| {
+        try rw.setHeader("X-B", v);
+        try testing.expectEqualStrings("x", rw.getHeader("X-B").?);
+    }
+    try rw.setHeader("Content-Length", " 2 ");
+    try testing.expectError(error.InvalidHeader, rw.setHeader("X-E", " \r\n"));
+    try rw.writeAll("ok");
+    try rw.end();
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\n" ++
+        "X-A: a\tb\r\n" ++
+        "X-B: x\r\n" ++
+        "X-A: c\r\n" ++
+        "Set-Cookie: n=1\r\n" ++
+        "X-C: s\r\n" ++
+        "X-D: l\r\n" ++
+        "Content-Length: 2\r\n" ++
+        "\r\nok", out.buffered());
+
+    out = .fixed(&out_buf);
+    rw = .init(&out, &body_buf, &chunk_buf, .{});
+    try rw.declareTrailers(&.{"X-Sum"});
+    try rw.writeAll("ok");
+    try rw.setTrailer("X-Sum", "\t3 ");
+    try rw.end();
+    try testing.expect(std.mem.endsWith(u8, out.buffered(), "\r\n0\r\nX-Sum: 3\r\n\r\n"));
+
+    var it = usableErrorHeaders(&.{.{ .name = "X-F", .value = " v " }});
+    try testing.expectEqualStrings("v", it.next().?.value);
 }
 
 test "validHeaderValue / HeaderValue.init: CR, LF, NUL and control bytes refused at every position and length 0..40" {
