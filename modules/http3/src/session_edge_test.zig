@@ -396,6 +396,7 @@ test "a stop met by the payload of a frame whose header is out is told without i
     inline for (both) |T| {
         var config = quiet(T);
         config.stream_buffer = 2048;
+        config.connection_buffer = 4096;
         var h: Harness(T) = undefined;
         try serverAlone(T, &h, .{}, config);
         defer h.deinit();
