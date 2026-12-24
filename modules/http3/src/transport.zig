@@ -112,8 +112,10 @@ pub const Caps = struct {
     ///
     /// The cap makes a standstill rarer, not impossible. Whatever it says:
     /// - While a session waits for something that comes through this connection (a control stream,
-    ///   another stream, and also `writable`), it leaves no octets here: it takes them into bounded
-    ///   memory of its own and, over the bound, gives the stream up (`stopSending`).
+    ///   another stream, and also `writable`), it takes what is here into bounded memory of its own.
+    ///   At the bound the cap decides. True: it stops taking and leaves the rest, the peer is slowed
+    ///   down for that stream, and the clock below decides. False: the rest would stop everything, so
+    ///   the session gives the stream up (`stopSending`).
     /// - A reader that is only slow may leave its octets here, everything waits for it. But slow and
     ///   stuck look the same, and nothing reports it: the session bounds, by a clock of its own, how
     ///   long octets stay unread without any being taken, and then calls `stopSending`.
