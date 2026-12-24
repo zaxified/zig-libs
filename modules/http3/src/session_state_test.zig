@@ -1623,7 +1623,6 @@ test "no memory while a section is read" {
                 try h.write(.client, encoder, if (limits.qpack_max_table_capacity == 0) "" else instructions);
                 try h.run();
                 if (!failing.failed) break;
-                // Either the request is there, or the session said why not.
                 // The request is there, or was rejected for want of a record of it, or the session
                 // said why not.
                 const rejected = h.raw(.client, id).reset == code.request_rejected;
