@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! http3 — HTTP/3 (RFC 9114). So far one part of it: `transport`, the contract between HTTP/3 and
-//! whatever carries a QUIC connection, with the check that a type meets it.
+//! http3 — HTTP/3 (RFC 9114). `transport` is the contract between HTTP/3 and whatever carries a QUIC
+//! connection, with the check that a type meets it; `Session(T)` is HTTP/3 over it, for a server or
+//! a client, without I/O and without a clock of its own.
 
 pub const transport = @import("transport.zig");
 /// HTTP/3 over a transport: `Session(T)`, its events, limits and errors.
@@ -11,7 +12,7 @@ pub const Limits = session.Limits;
 pub const error_code = @import("error_code.zig");
 
 pub const meta = .{
-    .doc = "HTTP/3 (RFC 9114), in development: the contract a QUIC transport has to meet, checked at compile time; no HTTP yet.",
+    .doc = "HTTP/3 (RFC 9114): a session for server or client over any QUIC transport that meets a compile-time contract; no I/O.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -36,4 +37,7 @@ test {
     _ = @import("toy_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("session_test.zig");
+    _ = @import("session_bound_test.zig");
+    _ = @import("session_fuzz_test.zig");
+    _ = @import("session_bench_test.zig");
 }

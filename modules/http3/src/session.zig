@@ -29,6 +29,10 @@
 //! again after it. After a close of our own (`close`, or the session's answer to a broken peer)
 //! nothing is delivered but `.closed`.
 //!
+//! **Sending a request again.** A request the server did not take ends with H3_REQUEST_REJECTED, as
+//! `.failed` when its GOAWAY said so and as `.reset` when the stream's reset came first. Nothing of it
+//! was processed (RFC 9114 section 4.1.1).
+//!
 //! **Errors of the peer** end a stream (`.failed`, the peer sees the reset) or the connection
 //! (`.closed` with `code` set), as RFC 9114 says which.
 
@@ -66,6 +70,8 @@ pub const Limits = struct {
     /// The dynamic table we use towards a peer that offers one. 0: the static table only.
     encoder_table_capacity: u32 = 0,
     max_control_frame: u32 = 4 * 1024,
+    /// Acknowledgments and cancellations of QPACK the peer has not taken.
+    max_decoder_backlog: u32 = 4 * 1024,
     /// PRIORITY_UPDATEs kept for request streams not there yet.
     max_priority_updates: u16 = 100,
     /// The request streams the transport lets the peer have open. A PRIORITY_UPDATE further ahead is
@@ -275,7 +281,10 @@ pub fn Session(comptime T: type) type {
         control_left: u64 = 0,
         control_payload: std.ArrayList(u8) = .empty,
 
-        decoder: qpack.Decoder,
+        /// Made when the peer first needs one that remembers: with a dynamic table, or instructions.
+        /// A section of the static table alone is decoded by one on the stack, so an idle session
+        /// keeps none.
+        decoder: ?*qpack.Decoder = null,
         encoder: ?*qpack.Encoder = null,
         peer: ?PeerSettings = null,
         updates: std.ArrayList(Update) = .empty,
@@ -297,7 +306,7 @@ pub fn Session(comptime T: type) type {
         rejected_due: bool = false,
 
         pub fn init(gpa: std.mem.Allocator, side: Side, limits: Limits) Self {
-            return .{ .gpa = gpa, .side = side, .limits = limits, .decoder = newDecoder(gpa, limits) };
+            return .{ .gpa = gpa, .side = side, .limits = limits };
         }
 
         fn newDecoder(gpa: std.mem.Allocator, limits: Limits) qpack.Decoder {
@@ -316,9 +325,25 @@ pub fn Session(comptime T: type) type {
             s.unknown.deinit(s.gpa);
             s.control_payload.deinit(s.gpa);
             s.updates.deinit(s.gpa);
-            s.decoder.deinit();
+            s.dropDecoder();
             s.dropEncoder();
             s.* = undefined;
+        }
+
+        fn ensureDecoder(s: *Self) error{OutOfMemory}!*qpack.Decoder {
+            if (s.decoder) |d| return d;
+            const d = try s.gpa.create(qpack.Decoder);
+            d.* = newDecoder(s.gpa, s.limits);
+            s.decoder = d;
+            return d;
+        }
+
+        fn dropDecoder(s: *Self) void {
+            if (s.decoder) |d| {
+                d.deinit();
+                s.gpa.destroy(d);
+                s.decoder = null;
+            }
         }
 
         fn dropEncoder(s: *Self) void {
@@ -431,8 +456,7 @@ pub fn Session(comptime T: type) type {
             s.control_reader = .{};
             s.control_state = .header;
             s.control_payload.clearRetainingCapacity();
-            s.decoder.deinit();
-            s.decoder = newDecoder(s.gpa, s.limits);
+            s.dropDecoder();
             s.dropEncoder();
             s.peer = null;
             s.updates.clearRetainingCapacity();
@@ -855,7 +879,13 @@ pub fn Session(comptime T: type) type {
         /// The whole payload of a HEADERS frame is in `st.payload`.
         fn decode(s: *Self, q: *T, st: *Stream) ?Event {
             defer st.payload.clearAndFree(s.gpa);
-            const result = s.decoder.decodeSection(@backingInt(st.id), st.payload.items) catch |err| switch (err) {
+            var local = newDecoder(s.gpa, s.limits);
+            defer local.deinit();
+            const decoder = if (s.decoder == null and s.limits.qpack_max_table_capacity == 0) &local else s.ensureDecoder() catch {
+                s.outOfMemory(q);
+                return null;
+            };
+            const result = decoder.decodeSection(@backingInt(st.id), st.payload.items) catch |err| switch (err) {
                 error.FieldSectionTooLarge => return s.tooLarge(q, st),
                 error.DecompressionFailed, error.TooManyBlockedStreams => {
                     s.qpackFatal(q, .decompression_failed);
@@ -983,7 +1013,8 @@ pub fn Session(comptime T: type) type {
             st.taken.clearAndFree(s.gpa);
             st.taken_at = 0;
             if (!clean and s.closed == null and s.limits.qpack_max_table_capacity != 0) {
-                s.decoder.cancelStream(@backingInt(st.id)) catch |err| switch (err) {
+                const decoder = s.ensureDecoder() catch return s.outOfMemory(q);
+                decoder.cancelStream(@backingInt(st.id)) catch |err| switch (err) {
                     error.DecoderStreamBacklog => s.fatal(q, code.excessive_load),
                     error.OutOfMemory => s.outOfMemory(q),
                 };
@@ -1121,7 +1152,9 @@ pub fn Session(comptime T: type) type {
                 };
                 if (i == control) {
                     var payload: [settings.max_written_len]u8 = undefined;
-                    const ours = s.decoder.settings();
+                    var local = newDecoder(s.gpa, s.limits);
+                    defer local.deinit();
+                    const ours = local.settings();
                     const written = settings.write(&payload, .{
                         .max_field_section_size = s.limits.max_field_section_size,
                         .qpack_max_table_capacity = ours.max_table_capacity,
@@ -1156,7 +1189,8 @@ pub fn Session(comptime T: type) type {
                 if (o.at < o.buf.items.len) {
                     o.waiting = true;
                 } else {
-                    if (o.buf.capacity > 256) o.buf.clearAndFree(s.gpa) else o.buf.clearRetainingCapacity();
+                    // Kept for the next acknowledgment; without a dynamic table nothing follows soon.
+                    if (s.limits.qpack_max_table_capacity == 0 or o.buf.capacity > 256) o.buf.clearAndFree(s.gpa) else o.buf.clearRetainingCapacity();
                     o.at = 0;
                 }
             }
@@ -1171,9 +1205,10 @@ pub fn Session(comptime T: type) type {
         fn collectInstructions(s: *Self, q: *T) void {
             if (s.limits.qpack_max_table_capacity == 0 or s.closed != null) return;
             const o = &s.own[decoder_stream];
-            s.decoder.writeDecoderStream(&o.buf) catch return s.outOfMemory(q);
+            const decoder = s.decoder orelse return;
+            decoder.writeDecoderStream(&o.buf) catch return s.outOfMemory(q);
             // The peer reads them too slowly, or not at all.
-            if (o.buf.items.len - o.at > 4096) s.fatal(q, code.excessive_load);
+            if (o.buf.items.len - o.at > s.limits.max_decoder_backlog) s.fatal(q, code.excessive_load);
         }
 
         fn readPeer(s: *Self, q: *T) void {
@@ -1183,6 +1218,7 @@ pub fn Session(comptime T: type) type {
                     _ = s.unknown.swapRemove(i);
                 } else i += 1;
             }
+            if (s.unknown.items.len == 0) s.unknown.clearAndFree(s.gpa);
             s.readControl(q);
             s.readInstructions(q, &s.peer_encoder, true);
             s.readInstructions(q, &s.peer_decoder, false);
@@ -1412,7 +1448,8 @@ pub fn Session(comptime T: type) type {
                 const len = got.bytes.len;
                 const fin = got.fin;
                 if (from_encoder) {
-                    s.decoder.feedEncoderStream(got.bytes) catch |err| switch (err) {
+                    const decoder = s.ensureDecoder() catch return s.outOfMemory(q);
+                    decoder.feedEncoderStream(got.bytes) catch |err| switch (err) {
                         error.EncoderStreamError => return s.qpackFatal(q, .encoder_stream_error),
                         error.OutOfMemory => return s.outOfMemory(q),
                     };
@@ -1425,7 +1462,7 @@ pub fn Session(comptime T: type) type {
                 if (fin) s.fatal(q, code.closed_critical_stream);
             }
             if (!fed or !from_encoder or s.dead()) return;
-            while (s.decoder.nextUnblocked() catch |err| return switch (err) {
+            while (s.decoder.?.nextUnblocked() catch |err| return switch (err) {
                 error.DecoderStreamBacklog => s.fatal(q, code.excessive_load),
                 error.OutOfMemory => s.outOfMemory(q),
             }) |u| {

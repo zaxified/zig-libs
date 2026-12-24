@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `Limits.max_decoder_backlog`, the QPACK
+  acknowledgments a peer may leave untaken. An idle session takes under 1 KiB: the
+  QPACK decoder is made only with a dynamic table or instructions from the peer.
 - **2026-12-23** — **ADDITIVE:** `Session(T)`, HTTP/3 over a transport for both sides:
   control and QPACK streams, frames, field sections, SETTINGS, GOAWAY, priorities,
   bounds on what a peer can cost. New dependency: `qpack`.

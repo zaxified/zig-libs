@@ -253,17 +253,31 @@ pub fn Harness(comptime T: type) type {
                 const e = h.end(side);
                 const q = h.t(side);
                 if (e.session) |*own| {
-                    while (q.event()) |ev| {
-                        progress = true;
-                        own.handle(q, ev, h.now);
+                    // Both loops until neither has anything: what the session consumed may let the
+                    // transport say more.
+                    var rounds: u32 = 0;
+                    while (rounds < 1000) : (rounds += 1) {
+                        var more = false;
+                        while (q.event()) |ev| {
+                            more = true;
+                            progress = true;
+                            own.handle(q, ev, h.now);
+                        }
+                        while (own.next(q, h.now)) |ev| {
+                            progress = true;
+                            try h.take(side, ev);
+                        }
+                        if (e.read and e.slow != 0) {
+                            // One portion a turn, after the events.
+                            if (rounds == 0) for (e.streams.keys()) |id| {
+                                if (try h.read(side, id)) {
+                                    progress = true;
+                                    more = true;
+                                }
+                            };
+                        }
+                        if (!more) break;
                     }
-                    while (own.next(q, h.now)) |ev| {
-                        progress = true;
-                        try h.take(side, ev);
-                    }
-                    if (e.read and e.slow != 0) for (e.streams.keys()) |id| {
-                        if (try h.read(side, id)) progress = true;
-                    };
                 } else {
                     while (q.event()) |ev| {
                         progress = true;
@@ -277,8 +291,11 @@ pub fn Harness(comptime T: type) type {
         }
 
         pub fn run(h: *Self) !void {
+            // Several idle turns: what one end did last reaches the other in the next.
+            var idle: u32 = 0;
             for (0..200_000) |_| {
-                if (!try h.turn()) return;
+                idle = if (try h.turn()) 0 else idle + 1;
+                if (idle == 3) return;
             }
             return error.NeverEnds;
         }

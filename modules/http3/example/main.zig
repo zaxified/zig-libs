@@ -1,127 +1,181 @@
 // SPDX-License-Identifier: MIT
 
-//! A function generic over the transport, and the smallest type that meets the contract: a connection
-//! to itself, where what is written to a stream can be read back from it. A real adapter keeps the
-//! octets of a QUIC connection in the same places.
+//! A request and its answer between two sessions, over a transport written here: two ends that see
+//! the same buffers. It is the smallest thing that meets the contract, without flow control; a real
+//! adapter keeps the octets of a QUIC connection in the same places.
 
 const std = @import("std");
-const transport = @import("http3").transport;
+const http3 = @import("http3");
+const transport = http3.transport;
 const StreamId = transport.StreamId;
+const Side = transport.Side;
 
-const Loop = struct {
-    octets: [16]u8 = undefined,
+/// One direction of one stream.
+const Half = struct {
+    octets: [2048]u8 = undefined,
     len: usize = 0,
     fin: bool = false,
-    is_open: bool = false,
-    is_closed: bool = false,
-    /// Told since octets, room or the end came.
-    told: struct { readable: bool = true, writable: bool = true, closed: bool = true } = .{},
+    /// The reader has been told of what is here.
+    told: bool = true,
+};
+
+/// What both ends share. Eight streams are enough for one request.
+const Wire = struct {
+    /// Indexed by the sender, then by the stream's id.
+    halves: [2][16]Half = @splat(@splat(.{})),
+    opened: [16]bool = @splat(false),
+    accepted: [16]bool = @splat(false),
+};
+
+const End = struct {
+    wire: *Wire,
+    side: Side,
 
     pub const caps: transport.Caps = .{
         .borrowed_write = false,
         .priorities = false,
-        .per_stream_backpressure = false,
+        .per_stream_backpressure = true,
         .wide_error_codes = true,
     };
-    const only = StreamId.init(.client, .bidi, 0);
 
-    pub fn event(l: *Loop) ?transport.Event {
-        if (!l.told.readable) {
-            l.told.readable = true;
-            return .{ .readable = only };
-        }
-        if (!l.told.writable and l.len < l.octets.len) {
-            l.told.writable = true;
-            return .{ .writable = only };
-        }
-        if (l.told.closed) return null;
-        l.told.closed = true;
-        return .{ .closed = .local };
+    fn in(e: *End, id: StreamId) *Half {
+        return &e.wire.halves[@backingInt(e.side.peer())][@intCast(@backingInt(id))];
     }
-    pub fn acceptStream(_: *Loop, _: transport.Dir) transport.AcceptError!?StreamId {
+    fn out(e: *End, id: StreamId) transport.FinishError!*Half {
+        const i = @backingInt(id);
+        if (i >= 16 or !e.wire.opened[@intCast(i)]) return error.UnknownStream;
+        const half = &e.wire.halves[@backingInt(e.side)][@intCast(i)];
+        if (half.fin) return error.Finished;
+        return half;
+    }
+
+    pub fn event(e: *End) ?transport.Event {
+        for (e.wire.opened, 0..) |is_open, i| {
+            const id: StreamId = @fromBackingInt(@intCast(i));
+            if (!is_open) continue;
+            if (id.initiator() != e.side and !e.wire.accepted[i]) return .{ .stream_opened = id.dir() };
+            const half = e.in(id);
+            if (!half.told) {
+                half.told = true;
+                return .{ .readable = id };
+            }
+        }
         return null;
     }
-    pub fn openStream(l: *Loop, dir: transport.Dir) transport.OpenError!StreamId {
-        if (l.is_closed) return error.Closed;
-        if (l.is_open or dir == .uni) return error.StreamLimit;
-        l.is_open = true;
-        return only;
+    pub fn acceptStream(e: *End, dir: transport.Dir) transport.AcceptError!?StreamId {
+        for (e.wire.opened, &e.wire.accepted, 0..) |is_open, *accepted, i| {
+            const id: StreamId = @fromBackingInt(@intCast(i));
+            if (!is_open or accepted.* or id.dir() != dir or id.initiator() == e.side) continue;
+            accepted.* = true;
+            return id;
+        }
+        return null;
     }
-    pub fn peek(l: *Loop, id: StreamId) transport.ReadError!transport.Readable {
-        if (!l.is_open or id != only) return error.UnknownStream;
-        return .{ .bytes = l.octets[0..l.len], .fin = l.fin };
+    pub fn openStream(e: *End, dir: transport.Dir) transport.OpenError!StreamId {
+        var n: u60 = 0;
+        while (true) : (n += 1) {
+            const id = StreamId.init(e.side, dir, n);
+            if (@backingInt(id) >= 16) return error.StreamLimit;
+            const is_open = &e.wire.opened[@intCast(@backingInt(id))];
+            if (is_open.*) continue;
+            is_open.* = true;
+            return id;
+        }
     }
-    pub fn consume(l: *Loop, _: StreamId, n: usize) void {
-        const taken = @min(n, l.len);
-        std.mem.copyForwards(u8, l.octets[0 .. l.len - taken], l.octets[taken..l.len]);
-        l.len -= taken;
-        if (l.fin and l.len == 0) l.is_open = false;
+    pub fn peek(e: *End, id: StreamId) transport.ReadError!transport.Readable {
+        const half = e.in(id);
+        return .{ .bytes = half.octets[0..half.len], .fin = half.fin };
     }
-    pub fn write(l: *Loop, id: StreamId, bytes: []const u8) transport.WriteError!usize {
-        if (!l.is_open or id != only) return error.UnknownStream;
-        if (l.fin) return error.Finished;
-        const n = @min(bytes.len, l.octets.len - l.len);
-        @memcpy(l.octets[l.len..][0..n], bytes[0..n]);
-        l.len += n;
-        if (n != 0) l.told.readable = false;
-        if (n < bytes.len) l.told.writable = false;
+    pub fn consume(e: *End, id: StreamId, n: usize) void {
+        const half = e.in(id);
+        std.mem.copyForwards(u8, half.octets[0 .. half.len - n], half.octets[n..half.len]);
+        half.len -= n;
+    }
+    pub fn write(e: *End, id: StreamId, bytes: []const u8) transport.WriteError!usize {
+        const half = try e.out(id);
+        // The example never fills a buffer, so it never has to report `writable`.
+        const n = @min(bytes.len, half.octets.len - half.len);
+        @memcpy(half.octets[half.len..][0..n], bytes[0..n]);
+        half.len += n;
+        half.told = n == 0;
         return n;
     }
-    pub fn finish(l: *Loop, id: StreamId) transport.FinishError!void {
-        if (!l.is_open or id != only) return error.UnknownStream;
-        l.fin = true;
-        l.told.readable = false;
+    pub fn finish(e: *End, id: StreamId) transport.FinishError!void {
+        const half = try e.out(id);
+        half.fin = true;
+        half.told = false;
     }
-    pub fn reset(l: *Loop, _: StreamId, _: u62) void {
-        l.is_open = false;
-    }
-    pub fn stopSending(l: *Loop, _: StreamId, _: u62) void {
-        l.is_open = false;
-    }
-    pub fn setPriority(_: *Loop, _: StreamId, _: transport.Priority) void {}
-    pub fn close(l: *Loop, _: u62, _: []const u8) void {
-        if (l.is_closed) return;
-        l.* = .{ .is_closed = true, .told = .{ .closed = false } };
-    }
-    pub fn alpn(_: *const Loop) []const u8 {
+    pub fn reset(_: *End, _: StreamId, _: u62) void {}
+    pub fn stopSending(_: *End, _: StreamId, _: u62) void {}
+    pub fn setPriority(_: *End, _: StreamId, _: transport.Priority) void {}
+    pub fn close(_: *End, _: u62, _: []const u8) void {}
+    pub fn alpn(_: *const End) []const u8 {
         return "h3";
     }
-    pub fn peer(_: *const Loop) ?transport.Address {
+    pub fn peer(_: *const End) ?transport.Address {
         return null;
     }
-    pub fn earlyData(_: *const Loop) bool {
+    pub fn earlyData(_: *const End) bool {
         return false;
     }
 };
 
-/// Sends `text` on a stream of any transport and prints what comes back.
-fn echo(comptime T: type, t: *T, text: []const u8) !void {
-    comptime transport.assertTransport(T);
-    const id = try t.openStream(.bidi);
-    // A write may be short: the rest waits for `writable`.
-    var sent = try t.write(id, text);
-    while (t.event()) |e| switch (e) {
-        .writable => {
-            sent += try t.write(id, text[sent..]);
-            if (sent == text.len) try t.finish(id);
-        },
-        .readable => while (true) {
-            const got = try t.peek(id);
-            if (got.bytes.len == 0 and !got.fin) break;
-            std.debug.print("{s}|", .{got.bytes});
-            t.consume(id, got.bytes.len);
-            if (got.fin) {
-                std.debug.print(" the end\n", .{});
-                t.close(0x100, "done");
-                break;
-            }
-        },
-        .closed => |why| std.debug.print("closed: {t}\n", .{why}),
-        else => return error.Unexpected,
-    };
-}
+const Session = http3.Session(End);
 
-pub fn main() !void {
-    var loop: Loop = .{};
-    try echo(Loop, &loop, "what is written to a stream is read from it");
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    var wire: Wire = .{};
+    var client_end: End = .{ .wire = &wire, .side = .client };
+    var server_end: End = .{ .wire = &wire, .side = .server };
+    var client: Session = .init(gpa, .client, .{});
+    defer client.deinit();
+    var server: Session = .init(gpa, .server, .{});
+    defer server.deinit();
+
+    // Nanoseconds of a monotonic clock, from the caller; this example stands still.
+    const now: u64 = 0;
+    _ = try client.request(&client_end, &.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "example.org" },
+        .{ .name = ":path", .value = "/" },
+    }, true, now);
+
+    // A turn: give the session the transport's events, then take its own until null.
+    var done = false;
+    for (0..16) |_| {
+        while (server_end.event()) |e| server.handle(&server_end, e, now);
+        while (server.next(&server_end, now)) |e| switch (e) {
+            .head => |request| {
+                var fields = request.fields;
+                defer fields.deinit(gpa);
+                for (fields.fields) |f| std.debug.print("server got {s}: {s}\n", .{ f.name, f.value });
+                try server.sendHead(&server_end, request.id, &.{.{ .name = ":status", .value = "200" }}, false, now);
+                _ = try server.sendData(&server_end, request.id, "hello\n", true, now);
+            },
+            .failed, .closed => return error.Unexpected,
+            else => {},
+        };
+        while (client_end.event()) |e| client.handle(&client_end, e, now);
+        while (client.next(&client_end, now)) |e| switch (e) {
+            .head => |answer| {
+                var fields = answer.fields;
+                defer fields.deinit(gpa);
+                for (fields.fields) |f| std.debug.print("client got {s}: {s}\n", .{ f.name, f.value });
+            },
+            .body => |id| {
+                var buf: [64]u8 = undefined;
+                while (true) {
+                    const n = try client.readBody(&client_end, id, &buf, now);
+                    if (n == 0) break;
+                    std.debug.print("client got {d} octets: {s}", .{ n, buf[0..n] });
+                }
+            },
+            .end => done = true,
+            .failed, .closed => return error.Unexpected,
+            else => {},
+        };
+        if (done) return;
+    }
+    return error.NoAnswer;
 }
