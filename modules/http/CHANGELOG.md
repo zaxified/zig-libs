@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** The contract at `mux.Mux` says more: what runs without the gate, the three hooks that run with it, who wakes the owner, the bound on open requests, `Detached` beside handlers on other tasks.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A streamed request body there is no memory for: over a session other than HTTP/2 the peer is told to stop, and a response left without an end is reset.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** When a response ends the connection, the multiplexing core refuses the requests that have no handler yet, so that the peer can repeat them. HTTP/2 does as before: its owner drops the connection.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** The check that drops a `server_name` or `alt_svc` with CR, LF or NUL moved from `h2_server` into the multiplexing core, where the first request of any session passes it.

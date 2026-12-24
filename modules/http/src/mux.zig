@@ -20,9 +20,10 @@ const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
-/// The embedder's handle over one connection's detached streams, valid only
-/// inside `Options.on_detached_idle` (single-task mode: nothing else runs on
-/// the connection while the hook does).
+/// The embedder's handle over one connection's detached streams. Over HTTP/2 it
+/// is valid only inside `Options.on_detached_idle` (single-task mode: nothing
+/// else runs on the connection while the hook does). What a protocol with
+/// handlers on other tasks owes is at `Mux`.
 ///
 /// The push model is deliberately all-or-nothing and never queues: an event
 /// that does not fit the stream's send window right now answers
@@ -963,6 +964,11 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///   * a stream the peer gave up: `dropJob`. One the owner gives up: `abort`,
 ///     then `dropJob`, which puts nothing on the wire;
 ///   * then `gate.announce`, and `dispatchReady`.
+///
+/// The owner also bounds how many requests are open at once (HTTP/2:
+/// `Limits.max_concurrent_streams`). Nothing here does, and `takeBody` walks
+/// all of `jobs` to hold the buffered bodies to `Options.max_body_bytes`.
+///
 /// What `credit` returns it takes off `Job.owed`, so that every received octet
 /// is given back exactly once, by `credit` or by `released`.
 ///
@@ -971,7 +977,9 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// `Session.gate` guards `jobs` and everything the functions below touch. The
 /// code here takes it, calls the function, and lets it go. A function of
 /// `Session` therefore
-///   * is called **with the gate held**, except `pump`;
+///   * is called **with the gate held**, except `pump`, `canDetach` and
+///     `server`. The last two answer from what does not change while handlers
+///     run, or from what may be read without the gate;
 ///   * may copy a bounded number of octets and write what it has. It must not
 ///     wait for the peer's credit, wait on the gate, or call a handler or a
 ///     hook. (HTTP/2 writes its socket with the gate held, because the order of
@@ -980,9 +988,19 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///   * must not call back into this code, except `removeJob` from `refuse`.
 ///
 /// `Options.on_error`, `on_conn_state` and the handler run without the gate.
-/// Two hooks run with it and must be quick: `stream_request`, which is a
-/// decision on the fields, and `Watcher.fire` of a `PeerWatch` or `Hold`, which
-/// sets a flag and wakes.
+/// Three hooks run with it, so they must be quick and never take it:
+/// `stream_request`, which is a decision on the fields; `Watcher.fire` of a
+/// `PeerWatch` or `Hold`, which sets a flag and wakes; and `Options.now`, when
+/// the server answers by itself (for a handler's response it runs without).
+///
+/// ## Who wakes the owner
+///
+/// `wakeOwner` says one thing, that a handler ended the connection. An owner
+/// that sleeps while handlers stage octets, credit, resets or refusals for it
+/// has to be woken by the session itself, in the functions that stage them:
+/// `sendFields`, `sendData`, `sendEnd`, `sendAnswer`, `abort`, `stopReading`,
+/// `credit`, `released` and `refuse` are all called on the task of a handler.
+/// HTTP/2 writes its socket there and needs no wake.
 ///
 /// ## The end of a connection
 ///
@@ -1032,7 +1050,7 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `sendFields` | a head or trailer section, whole or not at all. Copies `fields`. `.gone`: the stream takes nothing more, `.closed`: the connection |
 /// | `sendData` | takes a part of the octets, or answers `.none`; then the handler waits and offers the rest again. `end` counts once the last octet is taken. A short count is no error |
 /// | `sendEnd` | the end of a response whose octets are all taken |
-/// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end |
+/// | `sendAnswer` | a short answer of the server's own, whole: the head, the text, the end. With no room for all of it: `abort` |
 /// | `abort` | gives the stream up, with the code the protocol has for the reason. Octets taken before it and not sent yet may be lost |
 /// | `stopReading` | the handler is done, the request still arrives: tell the peer to stop, without an error |
 /// | `overCap` | the 413 for a body over the cap is out: end what must end, the connection or only the reading |
@@ -1046,6 +1064,23 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 /// | `server` | the `Server` this connection belongs to, or null |
 /// | `canDetach`, `detach` | whether a response may stay open for `Detached`, and take over one that does |
 /// | `pump` | only with `inline_handlers = true`: read the connection until something happened. Called without the gate, by the owner |
+///
+/// ## `Detached` over a session with a dispatcher
+///
+/// `Detached.VTable` belongs to the session, and its functions are called by
+/// whoever holds the `Detached`, never by the code here. HTTP/2 keeps a response
+/// open only without a dispatcher, where nothing else runs, so its functions
+/// take no gate. A session whose `canDetach` is true while handlers run on
+/// other tasks owes more:
+///   * each function of the table takes the gate itself. The caller has not,
+///     and handlers run beside it;
+///   * `detach` is called with the gate held, on the task of the handler, after
+///     everything the handler wrote was taken. The job is removed next. From
+///     then on the stream is the session's own: it hears of a reset without
+///     `dropJob` and reports it in `takeClosed`;
+///   * nothing here wakes the owner for it. If the owner may be waiting, and has
+///     to push to the stream or to count it as open, `detach` wakes it, and so
+///     does `push` or `flush` when called from another task.
 ///
 /// ## Received octets that nobody reads
 ///

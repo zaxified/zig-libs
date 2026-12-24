@@ -666,6 +666,15 @@ under *Anchoring*.
   1 equivalent, 0 open. The first run left two further survivors, closed with tests (a `chunked` head over a bounded
   stream; a gzip-labelled stream announced as empty). Equivalent: dropping the `synthetic` condition on the HEAD
   answer, because a network answer to HEAD already has an empty body and no decoder.
+- **Delta mutation 2026-12-23 of the split into `mux.zig` and `h2_server.zig`** (the lines that were written or changed:
+  `Gate`, `drain`, `checkHead`'s new option, admission, dispatch, detach, the results of the seam functions on both
+  sides): 113 mutants, 107 killed, 6 equivalent, 0 open. The first run left 34 of them alive; ten new tests and two more
+  cases closed all but the six: two guards on refusals that the same critical section excludes, a guard behind
+  `ResponseWriter.end`, a check `h2` repeats, the reset check of a detach without threads, a count read by nobody any
+  more. One surviving condition was dead code and is gone. Of the mutants earlier runs had made in the moved code, the
+  64 whose text is there exactly once ran again at their new place: 50 killed, 14 equivalent as before, each reason
+  checked against the code of today. The other 39 stand by the move itself: their lines moved without a change, no
+  existing test was edited, and the corpus sends the same octets.
 - **Delta mutation 2026-11-28** (the 18 commits since the 2026-11-19 card: `held.zig` and `tls_listener.zig` whole, PROXY
   protocol on accept, the h2 client's shared sessions, h2 CONNECT, h2 upstream trailers and retirement, the Client round
   tripper, the h1 framing fixes, `Request.is_tls`, the on_head hook; the two pure refactors got no mutants): 423 mutants
@@ -865,8 +874,17 @@ What an HTTP/3 session has to give:
 - `credit` / `released` as MAX_STREAM_DATA / MAX_DATA;
 - `Admission.early_data` for a request whose octets came in 0-RTT packets.
 
+What HTTP/2 does for itself, and an HTTP/3 session has to do too: bound the requests open at once; wake its own owner when
+a handler staged something; when `gate.closing` is set, take no more requests and end the connection once no handler runs;
+refuse options without a dispatcher where the connection is made; `abort` an answer there is no room for. A `server_name` or
+`alt_svc` that cannot go on the wire needs nothing: the first `admit` drops it.
+
 `protocol = .h3` makes the core ask for an authority (RFC 9114 section 4.3.1). `mux_test.zig` runs one list of requests over
 HTTP/2 and over a connection with these semantics, made for the test.
+
+`Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
+`push` (`h2-push` of `bench-http`, 31.6 to 37.9 ns, 2026-12-23); the other HTTP/2 rows stayed within 1 % of the code before
+the move, and a server that only speaks HTTP/2 did not grow.
 
 ## Backlog / deferred
 
@@ -878,6 +896,9 @@ HTTP/2 and over a connection with these semantics, made for the test.
     response never ends the stream);
   - a response that fails after its head went out, while the request is still arriving, resets the stream twice, with
     INTERNAL_ERROR and then with NO_ERROR (RFC 9113 section 5.1).
+- **A streamed body HTTP/2 has no memory for** (2026-12-23, by reading, beside those three): the handler's read fails, but
+  if the handler ignores that and answers, the head goes out and the stream gets neither an end nor a reset. Over a
+  session without `pump` the core resets it (`finishJob`); HTTP/2 kept its octets.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a
