@@ -125,7 +125,7 @@ test "endpoint: a full socket: those held come first and in order, and nobody sp
     // Neither a wake, nor a rearm, nor a datagram, nor its own time gives one that is held a turn.
     e.wake(h[0]);
     e.rearm(h[0]);
-    try testing.expectEqual(@as(?u64, @min(e.get(h[2]).?.nextTimeout().?, e.get(h[3]).?.nextTimeout().?)), e.nextTimeout());
+    try testing.expectEqual(@as(usize, 2), e.timers.len);
     e.hold(h[0]);
     var chaff: [60]u8 = @splat(0x41);
     @memcpy(chaff[1..9], e.get(h[0]).?.local_cid.slice());
@@ -299,11 +299,13 @@ test "endpoint: what a handshake holds is known through all its timeouts" {
     const x: Half = try .begin(&r, e, 0);
     // Or it would have nothing more to say to this address.
     e.get(x.h).?.path.validated = true;
+    const other: Half = try .begin(&r, e, 1);
     try x.flight(&r, e);
-    // The client is never heard again.
+    // The client is never heard again. The owner looks at the other one before each turn.
     var turns: usize = 0;
     while (!e.get(x.h).?.isOver()) : (turns += 1) {
         r.t.now = e.nextTimeout().?;
+        _ = e.get(other.h).?;
         const h = e.next(r.t.now).?;
         try exact(e);
         var out: [1500]u8 = undefined;
@@ -320,7 +322,9 @@ test "endpoint: a client that waits comes in below the second limit, not at it" 
     const e = r.server();
     const x: Half = try .begin(&r, e, 0);
     const n = try r.t.connect(0, .{});
-    const id = r.hit(e, at(1), (try r.transmit(n)).?).?.incoming;
+    var first: [1200]u8 = undefined;
+    @memcpy(&first, (try r.transmit(n)).?[0..1200]);
+    const id = r.hit(e, at(1), r.copy(&first)).?.incoming;
     const cfg = &r.t.server().cfg;
     cfg.drop_from.octets = e.stats().half_open.octets;
     try testing.expectError(error.TooMany, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
@@ -328,6 +332,13 @@ test "endpoint: a client that waits comes in below the second limit, not at it" 
     const m = try r.t.connect(0, .{});
     try testing.expect(r.hit(e, at(2), (try r.transmit(m)).?) == null);
     try testing.expectEqual([2]u64{ 1, 1 }, [2]u64{ e.stats().dropped_full, e.stats().waiting });
+    // Nor when there is no place for another connection.
+    cfg.max_connections = 2;
+    cfg.drop_from.octets += 1;
+    try testing.expect(r.hit(e, at(3), r.copy(&first)) == null);
+    try testing.expectEqual(@as(u64, 2), e.stats().dropped_full);
+    cfg.max_connections = base.max_connections;
+    cfg.drop_from.octets -= 1;
     cfg.drop_from.octets += 1;
     const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
     try testing.expect(h.index != x.h.index);

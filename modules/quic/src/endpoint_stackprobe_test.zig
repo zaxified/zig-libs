@@ -102,6 +102,61 @@ test "STACKPROBE: an endpoint leaves nothing of its keys, and of its generator" 
     }
 }
 
+var made: endpoint.Endpoint = undefined;
+var made_ok = false;
+
+fn callInit(c: *const endpoint.Config, seed: *const [32]u8) void {
+    made_ok = if (made.init(testing.allocator, c, seed)) true else |_| false;
+}
+
+test "STACKPROBE: making an endpoint leaves nothing of the keys it draws" {
+    try sp.skipUnlessOptimized();
+    const cfg: connection.Config = .{};
+    const c: endpoint.Config = .{ .connection = &cfg, .server = true, .max_connections = 4, .unix_at_zero = 0 };
+    var seed: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("quic endpoint probe seed", &seed, .{});
+    // What it will draw: the key of the names, and its own two.
+    var same: std.Random.DefaultCsprng = .init(seed);
+    var drawn: [80]u8 = undefined;
+    for ([_][]u8{ drawn[0..16], drawn[16..48], drawn[48..] }) |x| same.fill(x);
+    _ = try Pcall.run("Endpoint.init", callInit, .{ &c, &seed }, &.{ drawn[0..16], drawn[16..48], drawn[48..], &seed }, .{ .burn = false, .residue = false });
+    try testing.expect(made_ok);
+    defer made.deinit();
+    try testing.expectEqualSlices(u8, drawn[0..16], &made.routes.key.bytes);
+    try testing.expectEqualSlices(u8, drawn[16..48], &made.own_token);
+    try testing.expectEqualSlices(u8, drawn[48..], &made.own_reset);
+}
+
+var accepted: endpoint.AcceptError!endpoint.Handle = undefined;
+
+fn callAccept(id: endpoint.WaitingId, how: endpoint.Accept) void {
+    accepted = e.accept(now, id, how);
+}
+
+test "STACKPROBE: a new connection leaves nothing of its seed" {
+    try sp.skipUnlessOptimized();
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    e = r.server();
+    now = r.t.now;
+    const id = r.hit(e, from, try r.initial(.{})).?.incoming;
+    // What the endpoint is going to draw: a connection ID, and then the seed.
+    var same = e.csprng;
+    var drawn: [8]u8 = undefined;
+    var seed: [32]u8 = undefined;
+    same.fill(&drawn);
+    same.fill(&seed);
+    _ = try Pcall.run("Endpoint.accept", callAccept, .{ id, endpoint.Accept{ .tls = &r.t.tls } }, &.{&seed}, .{ .burn = false, .residue = false });
+    const c = e.get(try accepted).?;
+    try testing.expectEqualSlices(u8, &drawn, c.local_cid.slice());
+    // It was the seed: what the connection draws from walks on in steps from its last octets.
+    var state = std.mem.readInt(u64, seed[24..32], .little);
+    for (0..100) |_| {
+        if (state == c.random_state) break;
+        state +%= 0x9e3779b97f4a7c15;
+    } else return error.AnotherSeed;
+}
+
 test "endpoint: its own keys are drawn from the seed, each for itself" {
     const cfg: connection.Config = .{};
     const c: endpoint.Config = .{ .connection = &cfg, .server = true, .max_connections = 1, .unix_at_zero = 0 };

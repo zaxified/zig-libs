@@ -312,7 +312,7 @@ test "token: the layout, sealed with a second implementation of the AEAD" {
     std.crypto.aead.chacha_poly.XChaCha20Poly1305.encrypt(want[25..54], &tag, &body, &ad, @splat(3), key_a);
     want[54..70].* = tag;
     const v = token.verify(&want, .{ .now = &key_a, .before = null }, &client, &scid, noon);
-    try testing.expectEqual(@as(usize, 20), v.retry.slice().len);
+    try testing.expectEqual(@as(u8, 20), v.retry.len);
     // The other kind, for the network of an IPv6 address.
     const six: [16]u8 = "a network, else.".*;
     var ad6: [18]u8 = @splat(0);

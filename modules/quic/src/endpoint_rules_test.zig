@@ -1110,7 +1110,9 @@ test "endpoint: a client without connection IDs has one connection to an address
     var r: Rig = try .init(.{ .client = .{ .connection = undefined, .server = false, .max_connections = 4, .cid_len = 0, .unix_at_zero = 0 } });
     defer r.deinit();
     const a = try r.t.connect(0, .{ .octets = 40_000, .rounds = 2 });
+    keyedhash.test_compares = 0;
     try testing.expectError(error.AddressInUse, r.t.connect(0, .{}));
+    try testing.expectEqual(@as(usize, 1), keyedhash.test_compares);
     try r.t.finish(60 * second);
     try testing.expectEqual(End.done, r.t.ends.items[a]);
     const e = r.t.hosts[1].workers[0].e;
