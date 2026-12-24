@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **ADDITIVE:** `connection.Options.versions`: what a server offers, version 1 and 2 as before.
+  An endpoint that speaks only one of them and says so in a Version Negotiation packet needs it: a client that came
+  back after one found the other version in the transport parameters and closed with VERSION_NEGOTIATION_ERROR.
+  `connection.Config.check` is what `init` refuses, for a caller that wants to know before its first connection.
 - **2026-12-23** — **BREAKING** (before the first release): `Connection.finishStream` is `finish`. `init` refuses
   (`InvalidConfig`) numbers of `Config` that no connection can work with; before, `glitch_rate` above 10^9 divided by
   zero at the first useless frame, others were changed silently.

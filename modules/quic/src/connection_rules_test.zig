@@ -90,7 +90,7 @@ test "conn: what init takes and what it refuses" {
     defer testing.allocator.destroy(c);
     const token: [connection.max_token + 1]u8 = @splat('t');
     const reset: [16]u8 = @splat(1);
-    for (0..7) |i| {
+    for (0..8) |i| {
         var o = good;
         switch (i) {
             0 => o.original_dcid = try .init("7octets"),
@@ -99,6 +99,7 @@ test "conn: what init takes and what it refuses" {
             3 => o.reset_token = &reset,
             4 => o.token = &token,
             5 => o.given_up = .v1,
+            6 => o.versions = &.{ .v1, .v2, .v1, .v2, .v1 },
             else => cfg.max_datagram = 1199,
         }
         try testing.expectError(error.InvalidConfig, c.init(o));

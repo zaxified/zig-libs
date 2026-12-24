@@ -51,7 +51,7 @@ pub const Limits = struct {
     /// 16 MiB.
     server_message: u32 = tlsclient.quic.default_input_len,
 
-    fn valid(l: *const Limits) bool {
+    pub fn valid(l: *const Limits) bool {
         // No handshake message can be longer (RFC 8446 §4).
         const most = 1 << 24;
         return (l.client_message orelse 1024) >= 1024 and (l.client_message orelse 0) <= most and
