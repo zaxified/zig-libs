@@ -1715,6 +1715,19 @@ test "an error of sendData means that nothing was taken" {
     }
 }
 
+test "sendData says that it found no memory when it took nothing" {
+    inline for (both) |T| {
+        var failing: FailOnce = .{ .inner = gpa };
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .session_gpa = failing.allocator(), .config = quiet(T) });
+        defer h.deinit();
+        const id = try h.ses(.client).request(h.t(.client), &post, false, h.now);
+        try h.run();
+        failing.left = 0;
+        try testing.expectError(error.OutOfMemory, h.ses(.client).sendData(h.t(.client), id, "body", true, h.now));
+    }
+}
+
 test "a head that found no memory can be sent again" {
     inline for (both) |T| {
         const long: [300]u8 = @splat('v');
