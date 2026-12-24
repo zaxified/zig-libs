@@ -618,6 +618,13 @@ test "conn: CRYPTO past the window during the handshake" {
     try testing.expect(!s.isOver());
     try d.attack(0, &.{.{ .crypto = .{ .offset = last + 1, .data = "x" } }}, .{ .level = .initial, .pad_to = 1200 });
     try testing.expectEqual(@as(?quic.TransportError, .crypto_buffer_exceeded), d.fault(1));
+    // A server that asks for certificates takes a longer message, and as much ahead.
+    var auth = plain;
+    auth.client_auth = true;
+    var x: Bench = try .init(plain, auth);
+    defer x.deinit();
+    try x.d.attack(0, &.{.{ .crypto = .{ .offset = 20 * 1024 - 1, .data = "x" } }}, .{ .level = .initial, .pad_to = 1200 });
+    try testing.expect(!x.d.server().isOver());
     // A client takes as much as the longest message of its TLS: a long certificate chain whose first
     // packet is late may come to more than the least.
     const longest = 24 * 1024;

@@ -6,9 +6,9 @@
 
 **Scope:** poc — ngtcp2 1.27.0 (surveyed 2026-12-23); one connection over one path, client and server, with its wire codecs, streams, loss recovery and congestion control; no endpoint, no migration
 
-**Audit:** review 2026-12-23 · mutation 2026-12-23 (1123/1160, 37 eq) · src 481296a9a3981d2f
+**Audit:** review 2026-12-23 · mutation 2026-12-23 (1990/2059, 69 eq) · src 0a0d5afe6ad7abc3
 
-**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver)
+**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver)
 
 **Performance:** not measured
 
@@ -592,8 +592,10 @@ connections of an endpoint and are not in the numbers.
 | server, before the first octet | 28 KB | |
 | client, waiting for the server | 100 KB | the engine of `tlsclient` alone 52,448 |
 
-Where the CPU has no AES instructions std keeps the key schedules bitsliced, and the tests hold other bounds: 17 KiB idle,
-68 KiB half open (65,762 measured on 32-bit x86, 22,000 of it keys before 1-RTT).
+Where the CPU has no AES instructions std keeps the key schedules bitsliced, and the tests hold other bounds: on 32-bit 17 KiB idle,
+68 KiB half open (16,384 and 65,762 measured on x86); on 64-bit 28 KiB idle, 102 KiB half open (26,763 and 101,258
+measured for arm64 built without AES, 41,200 of the latter keys before 1-RTT). A build for arm64 needs `+aes` in its CPU features
+to have the numbers of the table.
 
 After an answer of 100 000 octets the pool of each end kept 49 free chunks of 2 KiB. In the runs over the simulated
 network (small windows) no end ever held more than 330 KB, pool included. A chunk that held CRYPTO is wiped when it goes
@@ -661,6 +663,24 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   function of `KeyRing`.
 - **No panic:** any datagram of up to two octets, every header with little behind it, every frame type with little or
   nonsense behind it, at every level (`nopanic_test.zig`). RFC 9001 appendix A goes through `receive`.
+
+**Mutation 2026-12-23, delta of the connection (899 mutants of `connection*`, `handshake`, `keys`, and of the lines it
+changed in `recovery`, `send_buffer` and `streams`):** 867 killed (four of them hangs), 32 equivalent, 0 open. A first pass over
+957 left 324: `connection_rules_test.zig` and `connection_parts_test.zig` come from it, and what no test could tell from its
+absence was taken out of the code. With its bound out, the test of each of these rows is red: 1 (four times instead of three, an
+address that counts as proved, a close outside the credit), 10 (both windows; CRYPTO left behind a gap), 11 (a server that
+reads on, tickets that cost nothing), 16, 17 (one packet fewer, or no limit). So is a short packet that is not padded before the next one gets its place.
+Equivalent, by kind:
+
+- *Seen by another instrument only (12):* what tells memcheck that a header or a plaintext is no secret (4, `ctgrind_harness`); wiping a header
+  mask of 5 octets (2) or a copy of a secret on the stack (1), and the deep clearing around the four places that make or use keys (4), where
+  the callee clears behind itself and the probe finds nothing without them; `authentic`, which without it needs a tag equal to a reset token (1).
+- *Cost only (4):* no useless frames counted, a padding of nothing, a connection ID given up twice, contents of a level put back just before the level goes.
+- *A state that does not exist (9):* a third version; a server with 1-RTT read keys or remembered parameters while handshaking; exactly 64 octets left;
+  0-RTT keys and 1-RTT ACKs at once (2); a packet number equal to that of an old key, which is a duplicate; a second key update before the peer answered the first;
+  a version other than 1 with the one given up unequal to 1.
+- *Said twice (7):* a boundary on which nothing depends (2); two looks at a closed connection, each covering the other; a loop
+  condition; two early ends in a close that the next step refuses as well.
 
 ## Simulation rig (test only)
 

@@ -9,6 +9,7 @@ const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 const handshake = @import("handshake.zig");
 const types = @import("types.zig");
+const Watching = @import("connection_memory_test.zig").Watching;
 const real = @import("sim/real.zig");
 const TransportError = @import("error_code.zig").TransportError;
 const Handshake = handshake.Handshake;
@@ -68,6 +69,10 @@ const Pair = struct {
     taken: [2][4]usize = @splat(@splat(0)),
 
     fn init(p: *Pair, world: *real.World, alpn: []const []const u8) !void {
+        return p.initWith(world, alpn, testing.allocator);
+    }
+
+    fn initWith(p: *Pair, world: *real.World, alpn: []const []const u8, gpa: std.mem.Allocator) !void {
         p.* = .{ .world = world };
         p.cfg = .{
             .certificate = .{ .fixed = &world.ck },
@@ -84,9 +89,9 @@ const Pair = struct {
             .realtime_now = .{ .nanoseconds = @as(i96, world.now_ms) * std.time.ns_per_ms },
             .entropy = &p.entropy,
         };
-        p.ends[0] = try .create(testing.allocator, .{ .client = &p.options }, .{}, "from the client", "");
+        p.ends[0] = try .create(gpa, .{ .client = &p.options }, .{}, "from the client", "");
         errdefer p.ends[0].destroy();
-        p.ends[1] = try .create(testing.allocator, .{ .server = &p.cfg }, .{}, "from the server", "resumed");
+        p.ends[1] = try .create(gpa, .{ .server = &p.cfg }, .{}, "from the server", "resumed");
     }
 
     fn deinit(p: *Pair) void {
@@ -181,6 +186,28 @@ test "handshake: a client that does not know the server says so once, and no mor
     const said = c.out[2].items.len;
     const r = try p.ends[0].feed(.handshake, "more", c);
     try testing.expect(!r.done and c.alerts == 1 and c.out[2].items.len == said);
+}
+
+// In safe modes the standard library overwrites what is freed before the allocator sees it: there the
+// second half cannot fail.
+test "handshake: no traffic secret is in what it frees" {
+    const w: *real.World = try .create(testing.allocator);
+    defer w.destroy();
+    var watch: Watching = .{ .child = testing.allocator };
+    defer watch.needles.deinit(testing.allocator);
+    var p: Pair = undefined;
+    try p.initWith(w, &.{"sim"}, watch.allocator());
+    var live = true;
+    defer if (live) p.deinit();
+    try p.run(1000);
+    for (&p.sinks) |*s| for (&s.given) |*dir| for (dir) |x| if (x) |secret| try watch.watch(secret[0..32]);
+    try testing.expect(watch.needles.items.len == 8);
+    // TLS still has them.
+    try testing.expect(watch.look(std.mem.asBytes(&p.ends[0].engine.client.tls)) != 0);
+    try testing.expect(watch.look(std.mem.asBytes(&p.ends[1].engine.server.tls)) != 0);
+    live = false;
+    p.deinit();
+    try testing.expect(watch.found == 0 and watch.freed >= 8);
 }
 
 test "handshake: what follows without TLS: tickets are passed over, anything else is refused" {

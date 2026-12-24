@@ -771,12 +771,15 @@ test "conn: no packet is begun where little is left" {
     while (size < 1452) : (size += 1) {
         var x = plain;
         x.config.max_datagram = size;
+        x.long_chain = true;
         var b: Bench = try .init(x, null);
         defer b.deinit();
         const d = b.d;
         _ = try d.send(0);
         try d.deliver(1);
         const s = d.server();
+        // The whole flight at once.
+        s.path.validated = true;
         try s.sendNewToken("t");
         _ = try d.send(1);
         for (d.queue[0].items) |y| {
@@ -790,11 +793,11 @@ test "conn: no packet is begun where little is left" {
                     else => return error.Unexpected,
                 };
             }
-            small += @intFromBool(size - at < 128 and size != at);
+            small += @intFromBool(size - at < 128 and size - at >= 64);
         }
         try testing.expect(!s.isOver());
     }
-    try testing.expect(small != 0);
+    try testing.expect(small > 5);
 }
 
 test "conn: a probe goes past PINGs to the data behind them" {
@@ -813,6 +816,22 @@ test "conn: a probe goes past PINGs to the data behind them" {
     try untilProbe(d, 0, 2);
     try one(d, 0);
     try testing.expectEqual(@as(usize, 100), (try d.server().peek(id)).bytes.len);
+}
+
+test "conn: a probe repeats two packets, not everything there is" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    try d.wait(1000 * ms);
+    for (0..5) |_| {
+        _ = try request(d, 1000);
+        try testing.expectEqual(@as(usize, 1), try d.send(0));
+    }
+    d.lose(1);
+    try untilProbe(d, 0, 2);
+    // The window has room for all of it.
+    try testing.expect(d.client().recovery.mayTransmit(d.now) == .octets);
+    try testing.expectEqual(@as(usize, 2), try d.send(0));
 }
 
 test "conn: a server that may send nothing has no probe timer" {
@@ -1138,10 +1157,11 @@ test "conn: a NEW_TOKEN that does not fit waits, and is no token of an Initial" 
 }
 
 test "conn: a close goes out under every key there is, in one datagram" {
-    // The very first datagram.
+    // The very first datagram. It has to be 1200, so nothing goes into less.
     var b: Bench = try .init(plain, null);
     defer b.deinit();
     b.d.client().close(1, "");
+    try testing.expect(b.d.client().transmit(b.d.now, b.d.out[0..1000], 1) == null);
     try testing.expectEqual(@as(usize, 1200), b.d.client().transmit(b.d.now, b.d.out[0..1200], 1).?.len);
 
     var x = try heard(plain, null);
@@ -1236,10 +1256,12 @@ test "conn: a key update waits for the confirmation, and each is counted once at
     try d.wait(100 * ms);
     try testing.expect(c.stats.key_updates == 2 and s.stats.key_updates == 2);
     try testing.expect(!c.update_wanted and !s.update_wanted);
-    // By itself, when the AEAD takes no more, whatever the configuration says.
+    // By itself, when the AEAD takes no more, whatever the configuration says. Without AES in hardware
+    // the client asked for ChaCha20-Poly1305, which has no such limit.
+    const limit = c.keys.suite.confidentialityLimit() orelse return;
     d.ends[0].held.setup.config.key_update_after = std.math.maxInt(u64);
     try d.wait(3000 * ms);
-    c.keys.sealed[3] = 1 << 24;
+    c.keys.sealed[3] = limit;
     c.ping_owed = true;
     try d.wait(1000 * ms);
     try testing.expect(!c.isOver() and c.stats.key_updates == 3);

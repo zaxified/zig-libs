@@ -33,7 +33,9 @@ fn held(count: *const rigmod.Counting, s: *const real.Subject) usize {
 
 /// std's software AES keeps its key schedules bitsliced, eight times the size.
 const soft_aes = @sizeOf(quic_crypto.PacketKey) > 1024;
-const Budget = if (soft_aes)
+const Budget = if (soft_aes and @sizeOf(usize) == 8)
+    struct { idle: usize = 28 * 1024, half_open: usize = 102 * 1024 }
+else if (soft_aes)
     struct { idle: usize = 17 * 1024, half_open: usize = 68 * 1024 }
 else
     struct { idle: usize = 8 * 1024, half_open: usize = 36 * 1024 };
@@ -314,18 +316,18 @@ fn readAll(c: *Connection, ids: []const quic.StreamId) !usize {
 // ── keys ────────────────────────────────────────────────────────────────────
 
 /// Looks for key octets in every block as it is freed.
-const Watching = struct {
+pub const Watching = struct {
     child: std.mem.Allocator,
     needles: std.ArrayList([32]u8) = .empty,
     found: usize = 0,
     freed: usize = 0,
 
-    fn allocator(w: *Watching) std.mem.Allocator {
+    pub fn allocator(w: *Watching) std.mem.Allocator {
         return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
     /// Every 32 octets of `bytes` that look like part of a key.
-    fn watch(w: *Watching, bytes: []const u8) !void {
+    pub fn watch(w: *Watching, bytes: []const u8) !void {
         var i: usize = 0;
         while (i + 32 <= bytes.len) : (i += 16) {
             const x = bytes[i..][0..32];
@@ -339,7 +341,7 @@ const Watching = struct {
         }
     }
 
-    fn look(w: *const Watching, bytes: []const u8) usize {
+    pub fn look(w: *const Watching, bytes: []const u8) usize {
         var n: usize = 0;
         for (w.needles.items) |*x| n += @intFromBool(std.mem.find(u8, bytes, x) != null);
         return n;

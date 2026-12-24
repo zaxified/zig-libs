@@ -154,6 +154,14 @@ test "remote connection IDs: retire_prior_to, once for each, and on to the lowes
     try testing.expect(q.isResetToken(&token(1)));
     try testing.expectEqual(@as(?TransportError, null), new(&q, 2, 2, 2, 2));
     try testing.expect(!q.isResetToken(&token(1)) and q.isResetToken(&token(2)));
+    // Two at once, one place for the new one: what lies in the other place is forgotten all the same.
+    var p: ids.Remote = .init(&cid8(0));
+    for ([_][2]u62{ .{ 1, 0 }, .{ 2, 0 }, .{ 3, 1 }, .{ 4, 2 } }) |x| {
+        try testing.expectEqual(@as(?TransportError, null), new(&p, x[0], x[1], @intCast(x[0]), @intCast(x[0])));
+    }
+    try testing.expect(p.isResetToken(&token(2)));
+    try testing.expectEqual(@as(?TransportError, null), new(&p, 5, 4, 5, 5));
+    try testing.expect(!p.isResetToken(&token(2)) and p.isResetToken(&token(4)));
     // Everything goes and nothing comes.
     try testing.expectEqual(@as(?TransportError, .protocol_violation), new(&r, 1, 100, 1, 1));
 }
