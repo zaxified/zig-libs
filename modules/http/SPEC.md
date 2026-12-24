@@ -889,11 +889,7 @@ the move, and a server that only speaks HTTP/2 did not grow.
 
 ## Backlog / deferred
 
-- **A defect of the HTTP/2 server, found by the octet corpus** (2026-12-23), to be fixed once for HTTP/2 and
-  HTTP/3 (`mux.zig`); each is recorded as it is in `src/h2_corpus_test.zig`, so the fix changes hashes there:
-  - a response that fails after its head went out, while the request is still arriving, resets the stream twice, with
-    INTERNAL_ERROR and then with NO_ERROR (RFC 9113 section 5.1).
-- **A streamed body HTTP/2 has no memory for** (2026-12-23, by reading, beside those three): the handler's read fails, but
+- **A streamed body HTTP/2 has no memory for** (2026-12-23, by reading): the handler's read fails, but
   if the handler ignores that and answers, the head goes out and the stream gets neither an end nor a reset. Over a
   session without `pump` the core resets it (`finishJob`); HTTP/2 kept its octets.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a

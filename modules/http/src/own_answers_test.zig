@@ -23,7 +23,7 @@ const F = hpack.Field;
 const Probe = struct {
     errors: std.atomic.Value(u32) = .init(0),
     status: std.atomic.Value(u16) = .init(0),
-    /// The client's second part waits for it.
+    /// The handler is about to read; the client's octets wait for it.
     reading: std.atomic.Value(u32) = .init(0),
     done: std.atomic.Value(u32) = .init(0),
 
@@ -79,6 +79,12 @@ const Probe = struct {
             rw.setTrailer("x-sum", "1") catch {};
         } else if (std.mem.eql(u8, what, "/fail")) {
             return error.Boom;
+        } else if (std.mem.eql(u8, what, "/late")) {
+            try rw.writeAll("part");
+            try rw.flush();
+            return error.Boom;
+        } else if (std.mem.eql(u8, what, "/unread")) {
+            try rw.writeAll("enough");
         } else {
             try rw.writeAll("ok");
         }
@@ -305,6 +311,11 @@ fn overH2(p: *Probe, send: Send, threaded: bool) !Seen {
         .on_error = Probe.onError,
         .on_error_ctx = p,
         .max_body_bytes = send.max_body orelse 1 << 20,
+        .stream_request = struct {
+            fn open(_: ?*anyopaque, preview: h2_server.RequestPreview) bool {
+                return std.mem.eql(u8, preview.path(), "/late") or std.mem.eql(u8, preview.path(), "/unread");
+            }
+        }.open,
     };
     if (threaded) opts.dispatcher = .{ .ctx = &threads, .spawn = Threads.spawn, .max_concurrent_handlers = 4 };
     // The second part waits for the handler, the last for its end: a request
@@ -356,4 +367,18 @@ test "h2: a 1xx a handler sets is never the final head" {
         try testing.expectEqual(@as(u32, 1), p.errors.load(.monotonic));
         try testing.expectEqual(@as(u16, 500), p.status.load(.monotonic));
     };
+}
+
+test "h2: a response that fails while the request still arrives resets the stream once" {
+    for ([_]bool{ false, true }) |threaded| {
+        errdefer std.debug.print("threaded {}\n", .{threaded});
+        var p: Probe = .{};
+        const failed = try overH2(&p, .{ .method = "POST", .path = "/late", .complete = false }, threaded);
+        try failed.expectResets(&.{.internal_error});
+        // Without a failure the peer is still told to stop, once.
+        var q: Probe = .{};
+        const unread = try overH2(&q, .{ .method = "POST", .path = "/unread", .complete = false }, threaded);
+        try testing.expect(unread.end);
+        try unread.expectResets(&.{.no_error});
+    }
 }

@@ -17,10 +17,8 @@
 //! meant to alter the wire,** do that before and after, read the diff, then
 //! copy what the failure texts of both kinds of run say into `expected`.
 //!
-//! **Recorded as it is, not as it should be.** One thing in the record is a
-//! defect of the server (`SPEC.md`, backlog); fixing it changes the hashes:
-//!   * a response that fails after its head went out, while the request is
-//!     still arriving, resets the stream twice (§5.1: nothing may follow).
+//! **The record says what the server does, not what it should.** A defect it
+//! shows stays in it until the fix, which changes the hashes on purpose.
 //!
 //! **Order.** Without a dispatcher the engine is one task and the order is
 //! fixed. With one, two harnesses fix it: `Coroutines` runs the connection and
@@ -48,19 +46,20 @@ const F = hpack.Field;
 
 /// Recorded on the server as it was before its protocol-neutral part moved to
 /// `mux.zig` (2026-12-23). Changed since on purpose, the same day: the server's
-/// own answer to HEAD ends with its head, and a 1xx a handler sets is a 500.
+/// own answer to HEAD ends with its head, a 1xx a handler sets is a 500, and a
+/// closed stream gets no second RST_STREAM.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
-    .{ .group = "malformed", .sessions = 756, .all = 0x36279386844d03cd, .part = 0xdc2ccc7fb136b56b },
-    .{ .group = "length", .sessions = 1275, .all = 0xff42a7a2b9834ca8, .part = 0xb4457e633c80273d },
-    .{ .group = "bodies", .sessions = 4230, .all = 0xe5d6855f929d2963, .part = 0x0cdf387ce5e56a0e },
+    .{ .group = "malformed", .sessions = 756, .all = 0x8e63c169120f90d6, .part = 0x896143dc8af557f5 },
+    .{ .group = "length", .sessions = 1275, .all = 0xe601db45b2b080ee, .part = 0x0c92ab6324a0e090 },
+    .{ .group = "bodies", .sessions = 4230, .all = 0xbd9a2c70dba08e69, .part = 0x4e2e80fef8ef3759 },
     .{ .group = "trailers", .sessions = 972, .all = 0x096d2c1143f0cdc8, .part = 0x28348523595f2cc2 },
     .{ .group = "coding", .sessions = 3696, .all = 0x86d1bb370e66925c, .part = 0xa0d796b3598f7c56 },
-    .{ .group = "resets", .sessions = 2304, .all = 0x6bc4f5f1eda5c3ae, .part = 0x95d9ec0a5a1b5e7c },
-    .{ .group = "ends", .sessions = 444, .all = 0xfb2ae58d8a28669c, .part = 0x0976e956fcaf7925 },
+    .{ .group = "resets", .sessions = 2304, .all = 0xbeaf5678c3c6ea75, .part = 0x603f284048438d3d },
+    .{ .group = "ends", .sessions = 444, .all = 0xc2c5a973926f5e23, .part = 0xcdecbaa21cbcd679 },
     .{ .group = "limits", .sessions = 852, .all = 0x91fea9ab9234a149, .part = 0xb18a5f5e2ead2adf },
     .{ .group = "detached", .sessions = 2112, .all = 0x838a2991ed17c042, .part = 0xc0b0d23777bec220 },
-    .{ .group = "random", .sessions = 3000, .all = 0x7a3f14bc0b68a5f8, .part = 0x33ceb8b68f4ed66d },
+    .{ .group = "random", .sessions = 3000, .all = 0xed42530235537905, .part = 0x8863463b4b894107 },
     .{ .group = "threads", .sessions = 400, .all = 0xa9e5ef2a74bf8249, .part = 0x6e8bdebf6dc2bb48 },
 };
 
