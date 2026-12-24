@@ -45,7 +45,7 @@ a window. **Not now:** `.ods`, fixed-width text.
 - **Width of a text:** the count with the most `matching²` per record from its first match on, so a long preamble does
   not decide it.
 - **Header:** the first row with two of the caller's names (one for one column); else, in a text, past the lines with
-  one text at their start when a line with a caption in every column follows them (a merged title, `Price list;;;`;
+  no text after their first field (as wide as the table) when a line with a caption in every column follows them (a merged title, `Price list;;;`;
   the header is then a `guess`, because a data row with a first cell only looks the same);
   else the first row of the table if it
   has no value in it (digits with separators); else none. A sheet also takes a row of texts with one cell less than

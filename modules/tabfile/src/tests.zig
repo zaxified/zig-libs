@@ -888,6 +888,11 @@ test "options: a record wider than the first buffer of fields" {
         try s.rewind();
     }
     try testing.expectError(error.LimitExceeded, f.open(wide, .{ .max_columns = 299 }));
+    // a buffer of the limit's size would not fit in memory
+    const unlimited = try f.open(wide, .{ .max_columns = std.math.maxInt(u32) });
+    defer unlimited.deinit();
+    _ = (try unlimited.next()).?;
+    try testing.expectEqual(@as(usize, 300), (try unlimited.next()).?.cells.len);
     // wider than the header and than the limit, met in the rows
     text.clearRetainingCapacity();
     try text.writer.writeAll("a;b\n1;2\n");
@@ -918,6 +923,39 @@ test "text: rows marked away as titles make the header a guess" {
     const s = try f.open("Name;Qty\nbolt;2\n", .{});
     defer s.deinit();
     try testing.expectEqual(tabfile.Confidence.likely, s.layout.header_sure);
+}
+
+test "text: a spacer of empty quoted texts under a title" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // every field quoted, so the empty row is not a blank one
+    try expectFile(&f, "\"List\";\"\";\"\"\n\"\";\"\";\"\"\n\"Name\";\"Qty\";\"Note\"\n\"bolt\";\"2\";\"a\"\n", .{}, "1 above:List||\n2 above:||\n3 header:Name|Qty|Note\n4:bolt|2|a\n");
+}
+
+test "text: what ends the titles, and how sure a header is" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // only a line as wide as the table is a title or the header under one
+    try expectFile(&f, "List;;\nMade today\nName;Qty;Note\nbolt;2;a\n", .{ .delimiter = ';' }, "1 header:List||\n2:Made today||\n3:Name|Qty|Note\n4:bolt|2|a\n");
+    try expectFile(&f, "List;;\nName;Qty\nbolt;2;a\nnut;3;b\n", .{ .delimiter = ';' }, "1 header:List||\n2:Name|Qty|\n3:bolt|2|a\n4:nut|3|b\n");
+    // texts only under the header
+    const s = try f.open("a;b\nc;d\n", .{});
+    defer s.deinit();
+    try testing.expectEqual(tabfile.Confidence.guess, s.layout.header_sure);
+}
+
+test "options: max_columns and the width of a table with and without a header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    var diag: tabfile.Diagnostics = .{};
+    // the line of the file, `sep=` counted
+    try testing.expectError(error.LimitExceeded, f.open("sep=;\n1;2;3\n", .{ .header = .none, .max_columns = 2, .diagnostics = &diag }));
+    try testing.expectEqual(@as(?u32, 2), diag.row);
+    // a given header within the limit opens; the wider rows fail where they are
+    const s = try f.open("a;b\n1;2;3\n4;5;6\n", .{ .header = .{ .row = 1 }, .max_columns = 2 });
+    defer s.deinit();
+    _ = (try s.next()).?;
+    try testing.expectError(error.LimitExceeded, s.next());
 }
 
 fn drain(s: *tabfile.Source) !void {

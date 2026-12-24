@@ -240,15 +240,15 @@ pub const Source = struct {
         try s.restartText();
     }
 
-    /// The header's place under titles: lines with one text at their start, as
-    /// merged cells are exported (`Price list;;;`), over a line with a caption
-    /// in every column. `start` when there is no such line under them.
+    /// The header's place under titles: lines with no text past their first
+    /// field, as merged cells (`Price list;;;`) and empty quoted rows are
+    /// exported, over a line with a caption in every column. `start` when there is no such line under them.
     fn pastTitles(s: *Source, arena: Allocator, list: []const detect.Record, start: usize, columns: u32, d: u8) Error!usize {
         if (columns < 2) return start;
         var i = start;
         titles: while (i < list.len and list[i].count == columns) : (i += 1) {
             for (try s.split(arena, list[i].bytes, d), 0..) |f, at| {
-                if ((f.len != 0) != (at == 0)) break :titles;
+                if (f.len != 0 and at != 0) break :titles;
             }
         }
         if (i == start or i == list.len or list[i].count != columns) return start;
