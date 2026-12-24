@@ -3,6 +3,10 @@
 //! What a server does with a request and its response between the framing of a
 //! multiplexed protocol and the handler: the same for every such protocol.
 //! `h2_server` is the first user.
+//!
+//! Most of this was written for HTTP/2 and moved here with its comments: section
+//! numbers without a document are those of RFC 9113, and "frame", "window" and
+//! "HPACK" there speak of what HTTP/2 does with a call.
 
 const std = @import("std");
 const http = @import("root.zig");
@@ -1058,15 +1062,6 @@ pub fn Mux(comptime Session: type) type {
             if (s.opts.on_conn_state) |hook| hook(s.opts.on_conn_state_ctx, s.opts.peer, state);
         }
 
-        /// Map one request stream onto the shared handler types, run the
-        /// handler, and re-frame its HTTP/1.1 response as h2 frames.
-        ///
-        /// `id` rather than a `*Job`: the job stays in `s.jobs` for the whole
-        /// call (see the field's doc) and every pump can rehash the map, so the
-        /// pointer is re-derived at each use and never held.
-        /// Threaded: this whole function runs on a **worker** thread. It holds
-        /// `mu` only in the short sections that touch the session; the handler
-        /// call itself is the point of the exercise and runs without it.
         fn reportError(s: *Session, kind: Server.ErrorKind, err: ?anyerror, status: u16) void {
             if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, kind, err, status, s.opts.peer);
         }
@@ -1276,17 +1271,6 @@ pub fn Mux(comptime Session: type) type {
             }
         };
 
-        /// The stream is gone (peer RST_STREAM, or our own stream-scoped
-        /// recovery). Frees the job — unless its handler is running, in which
-        /// case `serveJob` holds slices into it and only a flag may be set.
-        ///
-        /// **Invariant 4.** This used to hang on a single `serving` slot, which
-        /// is the shape of "one handler at a time" written into the data model:
-        /// with N handlers in flight there is no single current stream, so the
-        /// question "may I free this job?" is answered by the job itself.
-        /// `dispatched` is set under `mu` before the worker is spawned, so there
-        /// is no window in which a job is on its way to a thread and still
-        /// looks free.
         /// The connection ends: every watched handler hears its peer is gone.
         /// **Caller holds the session lock.**
         fn killWatched(s: *Session) void {
@@ -1316,6 +1300,17 @@ pub fn Mux(comptime Session: type) type {
             if (s.jobs.getPtr(sid)) |job| job.watcher = null;
         }
 
+        /// The stream is gone (peer RST_STREAM, or our own stream-scoped
+        /// recovery). Frees the job — unless its handler is running, in which
+        /// case `serveJob` holds slices into it and only a flag may be set.
+        ///
+        /// **Invariant 4.** This used to hang on a single `serving` slot, which
+        /// is the shape of "one handler at a time" written into the data model:
+        /// with N handlers in flight there is no single current stream, so the
+        /// question "may I free this job?" is answered by the job itself.
+        /// `dispatched` is set under `mu` before the worker is spawned, so there
+        /// is no window in which a job is on its way to a thread and still
+        /// looks free.
         pub fn dropJob(s: *Session, id: StreamId) void {
             if (s.jobs.getPtr(id)) |job| {
                 if (job.dispatched) {
@@ -1393,6 +1388,15 @@ pub fn Mux(comptime Session: type) type {
             removeJob(s, id);
         }
 
+        /// Map one request stream onto the shared handler types, run the
+        /// handler, and re-frame its HTTP/1.1 response as h2 frames.
+        ///
+        /// `id` rather than a `*Job`: the job stays in `s.jobs` for the whole
+        /// call (see the field's doc) and every pump can rehash the map, so the
+        /// pointer is re-derived at each use and never held.
+        /// Threaded: this whole function runs on a **worker** thread. It holds
+        /// `mu` only in the short sections that touch the session; the handler
+        /// call itself is the point of the exercise and runs without it.
         pub fn serveJob(s: *Session, id: StreamId, req_index: u32) Disposition {
             s.gate.lock();
             s.countRequest();
@@ -1733,13 +1737,6 @@ pub fn Mux(comptime Session: type) type {
             return .keep;
         }
 
-        /// Minimal error response on one stream (h1 `respondError` parity:
-        /// status + text/plain reason body, END_STREAM), leaving the connection
-        /// alive. Always returns `.keep` so callers can `return respondError(s, ...)`.
-        ///
-        /// **Invariant 1** (the other HPACK encode site besides `Framer
-        /// .sendHead`): the whole response — encode, stage, flush — is one
-        /// critical section. Callers must NOT hold `mu`.
         /// RST_STREAM(PROTOCOL_ERROR): the answer to a malformed request
         /// (§8.1.1). No response head goes out first -- the RFC permits one, but
         /// a peer that sees HEADERS on a stream it is about to have reset has to
@@ -1751,6 +1748,13 @@ pub fn Mux(comptime Session: type) type {
             return s.abort(id, .malformed);
         }
 
+        /// Minimal error response on one stream (h1 `respondError` parity:
+        /// status + text/plain reason body, END_STREAM), leaving the connection
+        /// alive. Always returns `.keep` so callers can `return respondError(s, ...)`.
+        ///
+        /// **Invariant 1** (the other HPACK encode site besides `Framer
+        /// .sendHead`): the whole response — encode, stage, flush — is one
+        /// critical section. Callers must NOT hold `mu`.
         fn respondError(s: *Session, id: StreamId, status: u16) Disposition {
             s.gate.lock();
             defer s.gate.unlock();

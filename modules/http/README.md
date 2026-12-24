@@ -948,6 +948,9 @@ fully offline-testable and shared by both sides; `http.Url` / `http.Method`
 functions; `http.Server.serveStream` / `http.Server.ResponseWriter` /
 `http.Server.RequestBody` — the server codec, socket-free; `http.hpack` /
 `http.h2` / `http.h2_client` / `http.h2_server` — the HTTP/2 stack;
+`http.mux` — what `h2_server` does that is not HTTP/2, as a seam for a module
+that adds another multiplexed protocol (its contract is at `mux.Mux`; an
+application has no use for it);
 `http.proxy` — the reverse-proxy handler (offline-testable pure helpers
 `isHopByHop` / `statusForBackendError` / URL + `Via` builders, plus a
 loopback origin↔proxy↔client integration test); `http.problem` — RFC 9457
