@@ -6,7 +6,7 @@
 
 **Scope:** poc — nghttp3 1.20.0 (surveyed 2026-12-23); the contract with the transport, a session for both sides and the server side of a connection for the handlers of `http`; no listener, client or adapter for a real connection
 
-**Audit:** review none · mutation 2026-12-23 (1291/1348, 56 eq) · src 818580294e1c975c
+**Audit:** review none · mutation 2026-12-23 (1295/1352, 56 eq) · src ce663b47c29b4769
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
@@ -492,6 +492,8 @@ over real sockets has to answer these.
   stream that has none (2); an arm behind clocks the server turns off (1); sizes of blocks and reads (3); a release of
   lists that are empty (1); a phase entered in the turn that leaves (1); `head_since` of a stream whose head is whole,
   and set back by a clock that never goes back (2); one dispatch with nobody waiting (1).
+
+- **Mutation 2026-12-23, one end of a request** (delta: `Stream.ended` in `session`): 4 mutants, all killed.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
