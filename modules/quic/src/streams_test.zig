@@ -626,7 +626,7 @@ test "openStream: the peer's limit, STREAMS_BLOCKED once, streams_available" {
 
 test "row 21: the send caps, writable once, borrowed pieces not counted" {
     var o: One = undefined;
-    o.init(testing.allocator, .client, .{ .send_stream_cap = 3000, .send_conn_cap = 5000 });
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 3000, .send_conn_cap = 5000, .send_stream_share = 0 });
     defer o.deinit();
     const s = &o.s;
     const x: [6000]u8 = @splat('x');
@@ -1408,7 +1408,7 @@ test "writable: once, and only when there is room" {
 
 test "writers waiting for the connection's cap are told when another stream frees it" {
     var o: One = undefined;
-    o.init(testing.allocator, .client, .{ .send_conn_cap = 3000 });
+    o.init(testing.allocator, .client, .{ .send_conn_cap = 3000, .send_stream_share = 0 });
     defer o.deinit();
     const s = &o.s;
     const x: [3000]u8 = @splat('x');
@@ -1425,9 +1425,66 @@ test "writers waiting for the connection's cap are told when another stream free
     try expectEvents(s, &.{.{ .writable = a }});
 }
 
+/// Fills the connection's cap with streams whose peer takes nothing.
+fn fillCap(s: *Streams, hogs: []StreamId) !void {
+    const x: [64 << 10]u8 = @splat('h');
+    for (hogs) |*h| {
+        h.* = try s.openStream(.uni);
+        while (try s.write(h.*, &x) == x.len) {}
+    }
+    try testing.expect(s.held >= s.config.send_conn_cap);
+}
+
+test "a small answer goes out beside streams that filled the connection's cap" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{});
+    defer o.deinit();
+    const s = &o.s;
+    var hogs: [16]StreamId = undefined;
+    try fillCap(s, &hogs);
+    const small: [1000]u8 = @splat('s');
+    try testing.expectEqual(small.len, try s.write(try s.openStream(.uni), &small));
+}
+
+test "the share of a stream: how much, who is told when room comes back, and the most all hold" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 4000, .send_conn_cap = 8000, .send_stream_share = 1000 });
+    defer o.deinit();
+    const s = &o.s;
+    var hogs: [2]StreamId = undefined;
+    try fillCap(s, &hogs);
+    const x: [3000]u8 = @splat('x');
+    const a = try s.openStream(.uni);
+    const b = try s.openStream(.uni);
+    s.setPriority(a, .{ .urgency = 0 });
+    s.setPriority(b, .{ .urgency = 1 });
+    try testing.expectEqual(@as(usize, 1000), try s.write(a, &x));
+    try testing.expectEqual(@as(usize, 1000), try s.write(b, &x));
+    try testing.expectEqual(@as(usize, 0), try s.write(a, x[0..1]));
+    try testing.expectEqual(@as(u64, 10_000), s.held);
+
+    // The peer takes a's octets and a few of b's: only a is told, and has its share again.
+    var p: Sent = .{};
+    try flushOne(s, &p, 1030);
+    try testing.expectEqual(a, p.frames[0].stream.id);
+    try testing.expectEqual(@as(usize, 1000), p.frames[0].stream.data.len);
+    try expectEvents(s, &.{.{ .writable = a }});
+    try testing.expectEqual(@as(usize, 1000), try s.write(a, &x));
+    try testing.expectEqual(@as(u64, 10_000), s.held);
+    // Room above its share is nobody's while the others hold more than the cap.
+    s.reset(b, 0);
+    try expectEvents(s, &.{});
+    // The cap has room again: for a. The other hog is at its own cap.
+    s.reset(hogs[0], 0);
+    try expectEvents(s, &.{.{ .writable = a }});
+    // Never above the stream's own cap.
+    try testing.expectEqual(@as(usize, 3000), try s.write(a, &x));
+    try testing.expectEqual(@as(usize, 0), try s.write(a, &x));
+}
+
 test "a reset stream is never writable" {
     var o: One = undefined;
-    o.init(testing.allocator, .client, .{ .send_stream_cap = 3000, .send_conn_cap = 100 });
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 3000, .send_conn_cap = 100, .send_stream_share = 0 });
     defer o.deinit();
     const s = &o.s;
     const x: [200]u8 = @splat('x');
@@ -1521,7 +1578,7 @@ test "the table of frames in flight does not grow while packets keep being ackno
 
 test "a finished stream is not writable, and leaves no turn behind" {
     var o: One = undefined;
-    o.init(testing.allocator, .client, .{ .send_conn_cap = 100 });
+    o.init(testing.allocator, .client, .{ .send_conn_cap = 100, .send_stream_share = 0 });
     defer o.deinit();
     const s = &o.s;
     const x: [200]u8 = @splat('x');
@@ -1626,7 +1683,7 @@ test "streams share a connection credit that comes in drops" {
 
 test "writers waiting for the connection cap get their turn" {
     var o: One = undefined;
-    o.init(testing.allocator, .client, .{ .send_stream_cap = 4096, .send_conn_cap = 8192 });
+    o.init(testing.allocator, .client, .{ .send_stream_cap = 4096, .send_conn_cap = 8192, .send_stream_share = 0 });
     defer o.deinit();
     const s = &o.s;
     // Twice the stream cap: every write is short, so every stream asks again.

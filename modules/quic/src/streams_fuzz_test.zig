@@ -581,6 +581,14 @@ fn writeSome(comptime S: type, src: *S, p: *Pair, side: u1, id: u64) !void {
     };
     h.written += took;
     if (took < n) Pa.mark(.short_write);
+    // All together keep to the cap and a share each, and nobody is refused its share.
+    const c = &e.s.config;
+    var streams: u64 = 0;
+    for (e.s.kinds) |k| for (k.list.items) |st| {
+        streams += 1;
+        if (st.id == id and took == 0 and st.send.held < @min(c.send_stream_share, c.send_stream_cap)) return error.ShareRefused;
+    };
+    if (e.s.held > c.send_conn_cap + streams * c.send_stream_share) return error.OverTheCap;
 }
 
 /// Octets the writer may lend: `pairOctet` repeats every 251, so one table per stream id serves.
@@ -699,6 +707,7 @@ pub fn fuzzPair(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         .max_streams_uni = @intCast(1 + src.index(4)),
         .send_stream_cap = @intCast(700 + src.index(3000)),
         .send_conn_cap = 1500 + src.index(6000),
+        .send_stream_share = @intCast(src.index(900)),
     };
     // The chunks of one end lie directly behind one another, those of the other never.
     var near: Neighbours = .init(gpa);

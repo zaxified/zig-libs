@@ -126,6 +126,9 @@ with `acceptStream`.
   is passed over: a MAX_DATA frame costs no operation per stream, and credit that comes in drops is shared.
 - **Writers waiting for room:** a write cut short (a cap, or no memory) is followed by `writable`; streams held
   back by `send_conn_cap` are woken in the order they came, each keeping its place until it wrote something.
+- **A share for each stream:** `send_stream_share` (16 KiB) may be held by any stream even when the others have filled
+  `send_conn_cap`. Without it 16 streams that the peer does not read, paused downloads say, stop every other answer of the
+  connection. While the cap is full, `writable` comes for a stream's own share as its own octets are acknowledged.
 - **Borrowed pieces** hold none of our memory and do not count against the send caps; copied octets do
   (`send_stream_cap`, `send_conn_cap`). `release` is called once per accepted piece: acknowledged, reset, or
   `deinit`. It must not call into the library.
@@ -163,7 +166,8 @@ with state (at most `max_streams_bidi` + `max_streams_uni` of the peer's, and th
   `takeTinyFragments` for the connection to charge as a glitch. One packet of 200 one-octet frames each opening
   the front range of a full table takes about 21 µs (median; `bench-quic -- gap_flood`).
 - **Stream state:** at most 256 octets per stream (tested), and none for a stream opened only implicitly.
-- **Sent data:** copied octets at most `send_conn_cap`, in chunks filled one after the other also when borrowed
+- **Sent data:** copied octets at most `send_conn_cap` and `send_stream_share` for each open stream (4 MiB and
+  100 x 16 KiB = 5.6 MiB for the streams a peer may open by default; those we open are ours to count), in chunks filled one after the other also when borrowed
   pieces come between, so at most that plus two chunks per stream; the ranges of acknowledged and lost octets grow
   with the frames in flight.
 - **Frames in flight:** 32 octets each and at most 64 per packet (`max_frames_per_packet`), so at most 2 KiB per
@@ -539,6 +543,7 @@ The numbers are those of the list of attacks the transport is designed against (
 | 14 | PATH_CHALLENGE | one answer owed, the newest | the older are not answered |
 | 16 | PATH_RESPONSE nobody asked for | — | a glitch each |
 | 17 | packets without keys | 4 kept, during the handshake | dropped, counted |
+| 21 | leave our answers unread | 256 KiB a stream, 4 MiB together and 16 KiB more for each open stream | short writes, `writable` later |
 | 22 | silence | handshake 10 s, idle 30 s | `closed` |
 
 Useless but legal frames, those above and those the streams report, share one bucket per connection: 10 000 at once,

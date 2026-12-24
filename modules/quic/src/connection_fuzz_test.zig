@@ -525,6 +525,7 @@ pub fn fuzzConnection(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
                 .max_streams_uni = src.valueRangeAtMost(u32, 0, 3),
                 .send_stream_cap = window,
                 .send_conn_cap = 2 * window,
+                .send_stream_share = window / 8,
             },
             .idle_timeout_ms = 20_000,
             .handshake_timeout_ms = 10_000,

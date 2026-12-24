@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **ADDITIVE:** `Config.send_stream_share` (16 KiB): what each stream may hold even when others have filled
+  `send_conn_cap`. **Fix:** 16 streams whose data the peer did not take kept every other stream of the connection at 0 octets.
 - **2026-12-23** — **BUG FIX:** `SendBuffer.write` joined copied data across two chunks of the pool when the
   allocator had put the second directly behind the first (`std.heap.smp_allocator` does, the testing
   allocator never). Neither chunk was wiped or given back, and `Pool.deinit` failed its assertion.

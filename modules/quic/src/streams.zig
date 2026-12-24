@@ -52,6 +52,10 @@ pub const Config = struct {
     /// Copied octets one stream holds at most, and all streams together.
     send_stream_cap: u32 = 256 << 10,
     send_conn_cap: u64 = 4 << 20,
+    /// What each stream may hold even when the others have filled `send_conn_cap`, so that streams the
+    /// peer does not read cannot stop the rest: all together hold at most `send_conn_cap` and this for
+    /// each open stream.
+    send_stream_share: u32 = 16 << 10,
 };
 
 /// What closes the connection: a transport error and the type of the frame that caused it.
@@ -707,7 +711,8 @@ pub const Streams = struct {
     }
 
     fn room(s: *const Streams, st: *const Stream) u64 {
-        return @min(s.config.send_stream_cap -| st.send.held, s.config.send_conn_cap -| s.held);
+        const shared = s.config.send_conn_cap -| s.held;
+        return @min(s.config.send_stream_cap -| st.send.held, @max(shared, s.config.send_stream_share -| st.send.held));
     }
 
     /// Copies what fits under the send caps and returns how much, possibly 0; after a short write
@@ -1213,8 +1218,9 @@ pub const Streams = struct {
     }
 
     fn wake(s: *Streams, st: *Stream) void {
-        // A waiter has its turn in `wakeConnWriters`.
-        if (!st.flags.want_write or st.flags.in_wait) return;
+        if (!st.flags.want_write) return;
+        // A waiter has its turn in `wakeConnWriters`, except for its own share.
+        if (st.flags.in_wait and s.held < s.config.send_conn_cap) return;
         if (s.room(st) == 0) {
             if (s.held >= s.config.send_conn_cap) s.wait(st);
             return;
