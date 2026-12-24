@@ -9111,6 +9111,36 @@ test "seam: a dead stream is gone, a lost connection is closed" {
     try testing.expectEqual(Disposition.close, s.abort(a, .canceled));
 }
 
+test "seam: a streamed body without memory fails the read and says nothing to the peer" {
+    // The only word there is for "stop sending", RST_STREAM, ends the response as
+    // well, and the handler may still want to answer the failed read.
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const id = try stageGet(&peer, "/");
+
+    var in: Reader = .failing;
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const opts: Options = .{ .handler = undefined };
+    var s: Session = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &out.writer, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+    defer s.deinit();
+    try s.conn.recv(peer.wire.items, &s.wire, &s.events);
+    s.processEvents();
+    try s.flushWire();
+    const before = out.written().len;
+
+    const job = s.jobs.getPtr(id).?;
+    job.streaming = true;
+    s.gpa = testing.failing_allocator;
+    Session.core.takeBody(&s, job, "body");
+    s.gpa = gpa;
+    try testing.expect(job.rst);
+    try testing.expectEqual(before, out.written().len);
+    try testing.expectEqual(@as(usize, 0), s.wire.items.len);
+}
+
 test "detach: flush puts the pushed octets on the wire inside the hook" {
     const gpa = testing.allocator;
     const T = struct {
