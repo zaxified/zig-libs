@@ -272,13 +272,20 @@ inline fn rel(comptime id: []const u8, comptime kind: []const u8, comptime targe
 /// A workbook of one sheet with these rows. Styles: 1 a day, 2 `00000`,
 /// 3 a percentage.
 pub fn workbook(comptime properties: []const u8, comptime rows: []const u8) ![]u8 {
+    return workbookOf(properties, rows);
+}
+
+/// `workbook` of rows made at run time.
+pub fn workbookOf(comptime properties: []const u8, rows: []const u8) ![]u8 {
+    const sheet = try std.mem.concat(gpa, u8, &.{ "<worksheet xmlns=\"" ++ main_ns ++ "\"><sheetData>", rows, "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>" });
+    defer gpa.free(sheet);
     const files = [_][2][]const u8{
         .{ "_rels/.rels", "<Relationships xmlns=\"" ++ rels_ns ++ "\">" ++ rel("r1", "officeDocument", "xl/workbook.xml") ++ "</Relationships>" },
         .{ "xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"" ++ rels_ns ++ "\">" ++ rel("r1", "worksheet", "worksheets/sheet1.xml") ++ rel("r2", "styles", "styles.xml") ++ "</Relationships>" },
         .{ "xl/workbook.xml", "<workbook xmlns=\"" ++ main_ns ++ "\" xmlns:r=\"" ++ r_ns ++ "\">" ++ properties ++ "<sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"r1\"/></sheets></workbook>" },
         .{ "xl/styles.xml", "<styleSheet xmlns=\"" ++ main_ns ++ "\"><numFmts><numFmt numFmtId=\"164\" formatCode=\"00000\"/></numFmts>" ++
             "<cellXfs><xf/><xf numFmtId=\"14\"/><xf numFmtId=\"164\"/><xf numFmtId=\"10\"/></cellXfs></styleSheet>" },
-        .{ "xl/worksheets/sheet1.xml", "<worksheet xmlns=\"" ++ main_ns ++ "\"><sheetData>" ++ rows ++ "</sheetData><mergeCells><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>" },
+        .{ "xl/worksheets/sheet1.xml", sheet },
     };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -786,4 +793,254 @@ test "workbook: a header as wide as it is, whatever the rows below" {
     const s = try f.open(bytes, .{ .known_names = &.{ "a", "b" } });
     defer s.deinit();
     try testing.expectEqual(@as(u32, 2), s.layout.columns);
+}
+
+// ── the no-panic sweep: every option at its ends ────────────────────────────
+
+test "options: the largest column limit" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open("a;b\n1;2\n", .{ .max_columns = std.math.maxInt(u32) });
+    defer s.deinit();
+    try expectRows(s, "1 header:a|b\n2:1|2\n");
+}
+
+test "options: a table wider than max_columns is refused at open, with or without a header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    for ([_]tabfile.Header{ .none, .auto }) |header| {
+        var diag: tabfile.Diagnostics = .{};
+        try testing.expectError(error.LimitExceeded, f.open("1;2;3\n4;5;6\n", .{ .header = header, .max_columns = 2, .diagnostics = &diag }));
+        try testing.expectEqual(@as(?tabfile.Limit, .columns), diag.limit);
+    }
+    try testing.expectError(error.LimitExceeded, f.open("a\nb\n", .{ .max_columns = 0 }));
+    // nothing to be wide
+    const s = try f.open("", .{ .max_columns = 0 });
+    defer s.deinit();
+    try expectRows(s, "");
+}
+
+test "options: the ends of the other limits" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const huge = std.math.maxInt(usize);
+    const s = try f.open("a;b\n\"x\ny\";2\n", .{ .max_record_bytes = huge, .max_quoted_lines = huge });
+    defer s.deinit();
+    try expectRows(s, "1 header:a|b\n2:x\ny|2\n");
+    try s.rewind();
+    try expectRows(s, "1 header:a|b\n2:x\ny|2\n");
+
+    const none = try f.open("a;b\n\"x\ny\";2\n", .{ .max_record_bytes = 0, .max_quoted_lines = 0 });
+    defer none.deinit();
+    try testing.expectError(error.LimitExceeded, none.next());
+
+    try testing.expectError(error.NoSuchRow, f.open("a;b\n", .{ .header = .{ .row = 0 } }));
+    try testing.expectError(error.NoSuchRow, f.open("a;b\n", .{ .header = .{ .row = std.math.maxInt(u32) } }));
+    try testing.expectError(error.InvalidDialect, f.open("a;b\n", .{ .quote = '\n' }));
+    for ([_][]const u8{ "", ";\t,|" }) |candidates| {
+        const t = try f.open("a\nb\n", .{ .delimiters = candidates, .total_captions = &.{}, .quote = 0 });
+        defer t.deinit();
+        try expectRows(t, "1 header:a\n2:b\n");
+    }
+
+    try testing.expectError(error.LimitExceeded, f.copy("a\n", .{ .max_bytes = 0 }));
+    _ = try f.copy("a\n", .{ .max_bytes = std.math.maxInt(u64) });
+}
+
+test "options: the ends of the limits of a workbook" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const bytes = try workbook("", xrow("1", str("A1", "a") ++ str("B1", "b")) ++ xrow("2", num("A2", "1") ++ num("B2", "2")));
+    defer gpa.free(bytes);
+    const s = try f.open(bytes, .{ .max_columns = std.math.maxInt(u32), .max_record_bytes = 0 });
+    defer s.deinit();
+    try expectRows(s, "1 header:a|b\n2:n 1 [General]|n 2 [General]\n");
+    try testing.expectError(error.LimitExceeded, f.open(bytes, .{ .max_columns = 0 }));
+    try testing.expectError(error.NoSuchRow, f.open(bytes, .{ .header = .{ .row = std.math.maxInt(u32) } }));
+    try testing.expectError(error.NoSuchRow, f.open(bytes, .{ .header = .{ .row = 0 } }));
+    try testing.expectError(error.NoSuchSheet, f.open(bytes, .{ .sheet = std.math.maxInt(usize) }));
+}
+
+test "copy: every encoding the option names" {
+    var f: Files = try .init();
+    defer f.deinit();
+    for (std.enums.values(encoding.Encoding)) |e| {
+        _ = try f.copy("a;b\n1;2\n", .{ .encoding = .{ .encoding = e } });
+        _ = try f.copy("a;\xff\n", .{ .default_page = e });
+    }
+}
+
+test "options: a record wider than the first buffer of fields" {
+    var f: Files = try .init();
+    defer f.deinit();
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    for ([_][]const u8{ "a", "1" }) |cell| {
+        for (0..299) |_| try text.writer.print("{s};", .{cell});
+        try text.writer.print("{s}\n", .{cell});
+    }
+    const wide = text.written();
+    const s = try f.open(wide, .{ .max_columns = 300 });
+    defer s.deinit();
+    for (0..2) |_| {
+        _ = (try s.next()).?;
+        try testing.expectEqual(@as(usize, 300), (try s.next()).?.cells.len);
+        try s.rewind();
+    }
+    try testing.expectError(error.LimitExceeded, f.open(wide, .{ .max_columns = 299 }));
+    // a buffer of the limit's size would not fit in memory
+    const unlimited = try f.open(wide, .{ .max_columns = std.math.maxInt(u32) });
+    defer unlimited.deinit();
+    _ = (try unlimited.next()).?;
+    try testing.expectEqual(@as(usize, 300), (try unlimited.next()).?.cells.len);
+    // wider than the header and than the limit, met in the rows
+    text.clearRetainingCapacity();
+    try text.writer.writeAll("a;b\n1;2\n");
+    for (0..129) |_| try text.writer.writeAll("x;");
+    try text.writer.writeAll("x\n");
+    const late = try f.open(text.written(), .{ .max_columns = 129 });
+    defer late.deinit();
+    _ = (try late.next()).?;
+    _ = (try late.next()).?;
+    try testing.expectError(error.LimitExceeded, late.next());
+}
+
+test "text: rows marked away as titles make the header a guess" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // contacts without a header, the first of them with a surname only
+    const contacts = "Novak;;\nDvorak;;\nSvoboda;Jan;Praha\nKral;Petr;777 123 456\n";
+    // a header that captions its first column only
+    const bare_header = "Name;;\nbolt;steel;new\nnut;brass;5\n";
+    const titled = "Price list;;\nName;Qty;Note\nbolt;2;a\n";
+    for ([_][]const u8{ contacts, bare_header, titled }) |bytes| {
+        const s = try f.open(bytes, .{});
+        defer s.deinit();
+        try testing.expect(s.layout.header_row.? > 1);
+        try testing.expectEqual(tabfile.Confidence.guess, s.layout.header_sure);
+    }
+    // nothing marked away: as sure as before
+    const s = try f.open("Name;Qty\nbolt;2\n", .{});
+    defer s.deinit();
+    try testing.expectEqual(tabfile.Confidence.likely, s.layout.header_sure);
+}
+
+test "text: a spacer of empty quoted texts under a title" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // every field quoted, so the empty row is not a blank one
+    try expectFile(&f, "\"List\";\"\";\"\"\n\"\";\"\";\"\"\n\"Name\";\"Qty\";\"Note\"\n\"bolt\";\"2\";\"a\"\n", .{}, "1 above:List||\n2 above:||\n3 header:Name|Qty|Note\n4:bolt|2|a\n");
+}
+
+test "text: what ends the titles, and how sure a header is" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // only a line as wide as the table is a title or the header under one
+    try expectFile(&f, "List;;\nMade today\nName;Qty;Note\nbolt;2;a\n", .{ .delimiter = ';' }, "1 header:List||\n2:Made today||\n3:Name|Qty|Note\n4:bolt|2|a\n");
+    try expectFile(&f, "List;;\nName;Qty\nbolt;2;a\nnut;3;b\n", .{ .delimiter = ';' }, "1 header:List||\n2:Name|Qty|\n3:bolt|2|a\n4:nut|3|b\n");
+    // texts only under the header
+    const s = try f.open("a;b\nc;d\n", .{});
+    defer s.deinit();
+    try testing.expectEqual(tabfile.Confidence.guess, s.layout.header_sure);
+}
+
+test "options: max_columns and the width of a table with and without a header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    var diag: tabfile.Diagnostics = .{};
+    // the line of the file, `sep=` counted
+    try testing.expectError(error.LimitExceeded, f.open("sep=;\n1;2;3\n", .{ .header = .none, .max_columns = 2, .diagnostics = &diag }));
+    try testing.expectEqual(@as(?u32, 2), diag.row);
+    // a given header within the limit opens; the wider rows fail where they are
+    const s = try f.open("a;b\n1;2;3\n4;5;6\n", .{ .header = .{ .row = 1 }, .max_columns = 2 });
+    defer s.deinit();
+    _ = (try s.next()).?;
+    try testing.expectError(error.LimitExceeded, s.next());
+}
+
+fn drain(s: *tabfile.Source) !void {
+    while (try s.next()) |_| {}
+}
+
+fn openAndRead(failing: std.mem.Allocator, f: *Files, options: tabfile.Options) !void {
+    const s = try tabfile.Source.open(failing, io, f.private, options);
+    defer s.deinit();
+    drain(s) catch |e| {
+        // the error is final, and `rewind` leaves a source that can be used
+        try testing.expectError(e, s.next());
+        s.rewind() catch {};
+        drain(s) catch {};
+        return e;
+    };
+    try s.rewind();
+    try drain(s);
+}
+
+test "options: an allocation that fails at any point" {
+    var f: Files = try .init();
+    defer f.deinit();
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("sep=;\nList;;\nName;\"Q\"\"ty\";Note\nbolt;2;\"a\"\"b\"\n");
+    // wider than the first buffer of fields
+    for (0..100) |_| try text.writer.writeAll("\"x\"\"\";");
+    try text.writer.writeAll("x\n");
+    const book = try workbook("", xrow("1", str("A1", "a") ++ str("B1", "b")) ++ xrow("2", num("A2", "1") ++ num("B2", "2")));
+    defer gpa.free(book);
+    for ([_][]const u8{ text.written(), book }) |bytes| {
+        _ = try f.copy(bytes, .{});
+        for ([_]tabfile.Options{ .{}, .{ .known_names = &.{ "name", "note", "a", "b" } }, .{ .header = .none } }) |options|
+            try testing.checkAllAllocationFailures(gpa, openAndRead, .{ &f, options });
+    }
+}
+
+// ── files LibreOffice wrote (`tools/lo_fixtures.py`) ────────────────────────
+
+test "text: a title alone in its line is above the header" {
+    var f: Files = try .init();
+    defer f.deinit();
+    // one or more, as merged cells are exported
+    try expectFile(&f, "List;;\nMade today;;\n;;\nName;Qty;Note\nbolt;2;a\n", .{}, "1 above:List||\n2 above:Made today||\n4 header:Name|Qty|Note\n5:bolt|2|a\n");
+    try expectFile(&f, "List;\nName;Qty\nbolt;2\n", .{}, "1 above:List|\n2 header:Name|Qty\n3:bolt|2\n");
+    // under it no caption in every column, or values: the first line stays
+    try expectFile(&f, "Name;;\nbolt;;x\nnut;2;y\n", .{}, "1 header:Name||\n2:bolt||x\n3:nut|2|y\n");
+    try expectFile(&f, "Name;;\nbolt;2;y\n", .{}, "1 header:Name||\n2:bolt|2|y\n");
+    // a text that is not at the start is no title
+    try expectFile(&f, ";Qty;\nName;Qty;Note\nbolt;2;a\n", .{}, "1 header:|Qty|\n2:Name|Qty|Note\n3:bolt|2|a\n");
+    try expectFile(&f, "a;b;\nName;Qty;Note\nbolt;2;a\n", .{}, "1 header:a|b|\n2:Name|Qty|Note\n3:bolt|2|a\n");
+}
+
+// ── files LibreOffice wrote (`tools/lo_fixtures.py`) ────────────────────────
+
+test "LibreOffice: a workbook, every cell" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const s = try f.open(@embedFile("testdata/lo.xlsx"), .{ .total_captions = &.{"Celkem"} });
+    defer s.deinit();
+    try testing.expectEqualStrings("Ceník", s.sheets()[s.sheet()].name);
+    try testing.expectEqual(@as(u32, 5), s.layout.columns);
+    try expectRows(s, "1 above:Ceník skladu||||\n" ++
+        "3 header:Kód|Název|Dodáno|Ks|Cena\n" ++
+        "4:00123|Šroub; pozink|d 2026-1-2|n 10 [General]|n 1.5 [General]\n" ++
+        "5:A-7|Matice \"M8\"|d 2026-3-31|n 3 [General]|n 0.25 [General]\n" ++
+        "6 hidden:A-8|Skrytá položka|d 2025-12-24|n 1 [General]|n 100 [General]\n" ++
+        "7:A-9|Žluťoučký kůň|d 2026-2-28|n 20 [General]|n 1.75 [General]\n" ++
+        "8 total(formula):Celkem|||n 34 [General]|n 103.5 [General]\n");
+    try testing.expectEqual(@as(usize, 1), s.merged_ranges);
+}
+
+test "LibreOffice: texts in windows-1250 and UTF-16, every cell" {
+    var f: Files = try .init();
+    defer f.deinit();
+    for ([_][]const u8{ @embedFile("testdata/lo-cp1250.csv"), @embedFile("testdata/lo-utf16.csv") }) |bytes| {
+        const s = try f.open(bytes, .{ .total_captions = &.{"Celkem"} });
+        defer s.deinit();
+        try expectRows(s, "1 above:Ceník skladu||||\n" ++
+            "3 header:Kód|Název|Dodáno|Ks|Cena\n" ++
+            "4:00123|Šroub; pozink|2026-01-02|10|1.5\n" ++
+            "5:A-7|Matice \"M8\"|2026-03-31|3|0.25\n" ++
+            "6:A-8|Skrytá položka|2025-12-24|1|100\n" ++
+            "7:A-9|Žluťoučký kůň|2026-02-28|20|1.75\n" ++
+            "8 total(caption):Celkem|||34|103.5\n");
+    }
 }

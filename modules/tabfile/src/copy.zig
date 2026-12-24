@@ -39,7 +39,7 @@ pub const Copy = struct {
 /// Two of these with their decoded texts are on the stack.
 const piece = 16 * 1024;
 
-/// Copy `input` into `output`, which is cut to the copy's length. A text file
+/// Copy `input` into `output`, another file, which is cut to the copy's length. A text file
 /// keeps its lines: line n of the copy is line n of the original (a file whose
 /// lines end in carriage returns, as old Macs wrote them, gets line feeds, also
 /// inside its quoted fields). On an error `output` is emptied, if it can be.
