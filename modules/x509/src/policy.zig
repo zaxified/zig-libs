@@ -11,6 +11,7 @@
 //! content bytes of its OID.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Certificate = std.crypto.Certificate;
 const der = Certificate.der;
 const extensions = @import("extensions.zig");
@@ -78,7 +79,7 @@ const Node = struct {
 
 const Level = struct {
     nodes: std.ArrayList(Node) = .empty,
-    index: std.StringHashMapUnmanaged(u32) = .empty,
+    index: keyedhash.StringMap(u32) = .empty,
 
     fn find(l: *const Level, policy: []const u8) ?u32 {
         return l.index.get(policy);
@@ -313,7 +314,7 @@ fn decode(a: std.mem.Allocator, cert_der: []const u8) Error!CertPolicies {
             // Duplicate check in O(1) per policy (`a` is the caller's arena,
             // so the set needs no deinit): a linear `contains` was O(P²) in
             // one certificate's policy count.
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var seen: keyedhash.StringMap(void) = .empty;
             var pit = try seqOf(e.value);
             while (try pit.next()) |info| {
                 // PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers … OPTIONAL }

@@ -5,6 +5,7 @@
 //! before a call returns.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const matrix_json = @import("matrix-json");
 const olm = @import("olm");
 const attachment = @import("attachment.zig");
@@ -105,7 +106,7 @@ pub const Machine = struct {
     pending: todo.List = .empty,
     /// Rooms `prepareRoom` found in order. A step that changes what is known of
     /// anybody's devices empties it (`Txn.commit`).
-    ready: std.array_hash_map.String(void) = .empty,
+    ready: keyedhash.StringArrayMap(void) = .empty,
     /// Whether the devices our verified identity signed get the room keys and the
     /// secrets they ask for. Set after `open`.
     answer_key_requests: bool = true,

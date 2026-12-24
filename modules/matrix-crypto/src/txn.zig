@@ -5,6 +5,7 @@
 //! that fails anywhere is dropped whole, and the same call can be made again.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const olm = @import("olm");
 const wipealloc = @import("wipealloc");
 const record = @import("record.zig");
@@ -63,10 +64,10 @@ pub const Txn = struct {
     kept: std.heap.ArenaAllocator,
     /// table byte ‖ key → new value, null to delete. The keys are in `kept`; a value
     /// is a block of its own, so that one that is replaced does not stay.
-    writes: std.array_hash_map.String(?[]const u8) = .empty,
+    writes: keyedhash.StringArrayMap(?[]const u8) = .empty,
     /// table byte ‖ the first two parts of a key → the last of `writes` that begins with
     /// them. An import writes thousands of keys of one room and looks at each session.
-    newest: std.StringHashMapUnmanaged(u32) = .empty,
+    newest: keyedhash.StringMap(u32) = .empty,
     /// For each of `writes` the one before it with the same beginning.
     earlier: std.ArrayList(u32) = .empty,
     account: ?*olm.Account = null,
@@ -88,7 +89,7 @@ pub const Txn = struct {
     waiting_cancels: ?usize = null,
     key_bundles: ?key_bundle.Known = null,
     strangers: ?olm_channel.Strangers = null,
-    listed_devices: std.array_hash_map.String([]const users.Listed) = .empty,
+    listed_devices: keyedhash.StringArrayMap([]const users.Listed) = .empty,
 
     /// `t` must not move. `end` it in any case.
     pub fn begin(t: *Txn, m: *Machine) void {
@@ -200,7 +201,7 @@ pub const Txn = struct {
             if (last.found_existing) before = last.value_ptr.*;
             last.value_ptr.* = @intCast(t.writes.count());
         }
-        t.writes.putAssumeCapacity(own, value);
+        t.writes.putAssumeCapacityNoClobber(own, value);
         t.earlier.appendAssumeCapacity(before);
     }
 

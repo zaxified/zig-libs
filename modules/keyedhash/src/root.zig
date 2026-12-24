@@ -516,6 +516,14 @@ pub fn StringArrayMap(comptime V: type) type {
             self.map.swapRemoveAtContext(index, self.ctx());
         }
 
+        pub fn swapRemove(self: *Self, text: []const u8) bool {
+            return self.map.swapRemoveContext(text, self.ctx());
+        }
+
+        pub fn fetchSwapRemove(self: *Self, text: []const u8) ?Map.KV {
+            return self.map.fetchSwapRemoveContext(text, self.ctx());
+        }
+
         pub fn fetchOrderedRemove(self: *Self, text: []const u8) ?Map.KV {
             return self.map.fetchOrderedRemoveContext(text, self.ctx());
         }
@@ -785,6 +793,14 @@ test "StringArrayMap keeps insertion order under a key of its own" {
     m.getPtr("b").?.* = 4;
     try testing.expectEqual(@as(?u32, 4), m.get("b"));
     try testing.expectEqual(@as(usize, 1), m.count());
+    try m.put(gpa, "d", 5);
+    try m.put(gpa, "e", 6);
+    try testing.expect(!m.swapRemove("a"));
+    try testing.expect(m.swapRemove("b"));
+    try testing.expectEqualStrings("e", m.keys()[0]);
+    try testing.expectEqual(@as(?u32, null), if (m.fetchSwapRemove("b")) |kv| kv.value else null);
+    try testing.expectEqual(@as(u32, 6), m.fetchSwapRemove("e").?.value);
+    try testing.expectEqualStrings("d", m.keys()[0]);
     m.clearRetainingCapacity();
     try testing.expectEqual(@as(usize, 0), m.count());
 

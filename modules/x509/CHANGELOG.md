@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** the policy graph and the duplicate check of `policy.check` hash
+  policy OIDs under a secret key (`keyedhash`). Before, a certificate listing OIDs chosen to
+  collide under the fixed hash of `std` cost time in the square of their number. In
+  `verifyChain` the certificates are those of a path that already reached a trust anchor, so it
+  took a CA under an anchor; a direct caller of `policy.check` was open to whoever wrote the
+  certificate. New dependency `keyedhash`.
 - **2026-12-04** — **Fix:** `verifyChain` refused (`NoTrustedPath`) a certificate whose OWN key is post-quantum (ML-DSA, SLH-DSA) when its issuer signs it with a classical algorithm — the shape a CA issuing ML-DSA certificate keys from an ECDSA hierarchy produces. std's parse cannot name the subject's key OID; the link now builds the subject's view from this module's own certificate walk (`partialSubjectParsed`, the subject-side twin of the issuer fallback) for exactly that error on a key std cannot name, and still checks the issuer name, both ends of the validity window and the signature; host name and EKU walks are unchanged. Any other parse error still fails. Fixtures `src/data/mixed/` (P-256 root → P-384 intermediate → ML-DSA-65 and SLH-DSA-SHA2-128s leaves) from `tools/gen_mixed_pq_fixtures.sh`, accepted by `openssl verify` 3.5.5 first.
 - **2026-11-21** — **Behaviour change:** `safe.safeCertificate` / `validateForStdParse` (and so `verifyChain`) no longer require the CONTENT of every extension's extnValue to be DER this walk accepts — only for id-ce (2.5.29.*) and id-pe (1.3.6.1.5.5.7.1.*) extensions and for an extension whose first element is not an OID. Other extension values are opaque, as std (`Certificate.parse` skips an unknown OID) and Go's crypto/x509 (`Extension.Value`) treat them; the Extension, extnID, critical flag and extnValue header are still checked. Certificates that were refused before, such as Android Keystore attestation certificates (high-tag-number fields in KeyDescription), are now accepted.
 
