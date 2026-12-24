@@ -635,8 +635,10 @@ costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where 
   run has 12 seeds a profile.
 - **Attacks:** every script of `sim/scripts.zig` runs against a connection of either side; the bounds of the table one by
   one in `connection_unit_test.zig`. Each goes red when its bound is taken out (mutation, below).
-- **Against quic-go v0.60.0** over loopback UDP (`tools/interop.zig`, 15 cases, both roles): 3 MB each way, key updates of
-  both, HelloRetryRequest, Retry, version 2, no common version, client certificate, resumption, 0-RTT.
+- **Against quic-go v0.60.0** over loopback UDP (`tools/interop.zig`, 18 cases, both roles): 3 MB each way, key updates of
+  both, HelloRetryRequest, Retry, version 2, no common version, client certificate, resumption, 0-RTT. Three more have
+  `Endpoint` as the server and a Retry for every client: with streams both ways, with resumption and 0-RTT after the Retry, and
+  with a client that begins with a version the server does not offer.
 - **Fuzz** `quic-connection` (`connection_fuzz_test.zig`): network, time, applications, a peer that sends any frame at any
   level under the right keys, and an allocator that fails, with the state compared after each step. Three runs of 75 s
   (ReleaseSafe, 130 000 seeds) are clean and reach every label of the harness. It found
