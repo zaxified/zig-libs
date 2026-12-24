@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT
+//! Edges of the session: what a peer can provoke, what a close or a lack of memory leaves.
+const std = @import("std");
+const testing = std.testing;
+const transport = @import("transport.zig");
+const session = @import("session.zig");
+const code = @import("error_code.zig");
+const harness = @import("session_harness.zig");
+const bound = @import("session_bound_test.zig");
+const StreamsTransport = @import("streams_transport.zig").StreamsTransport;
+const Harness = harness.Harness;
+const StreamId = harness.StreamId;
+const Field = harness.Field;
+const field = harness.field;
+const both = harness.both;
+const get = harness.get;
+const post = harness.post;
+const ok = harness.ok;
+const serverAlone = bound.serverAlone;
+const rawRequest = bound.rawRequest;
+const table_limits = bound.table_limits;
+const Limits = session.Limits;
+const Bytes = std.ArrayList(u8);
+const gpa = testing.allocator;
+const second = std.time.ns_per_s;
+
+fn quiet(comptime T: type) T.Config {
+    var c: T.Config = .{};
+    if (@hasField(T.Config, "luck")) c.luck = false;
+    return c;
+}
+
+fn message(out: *Bytes, fields: []const Field, body: ?[]const u8) ![]const u8 {
+    out.clearRetainingCapacity();
+    try harness.headersFrame(out, gpa, fields);
+    if (body) |b| try harness.frameOf(out, gpa, 0x00, b);
+    return out.items;
+}
+
+// ── requests the server gives up because of what the peer sent ──────────────
+
+const Bad = enum { short, long, head, incomplete, trailers, big_trailers };
+
+test "a request the server gives up counts as a cancellation, once" {
+    inline for (both) |T| {
+        const limits: Limits = .{ .resets = .{ .burst = 2, .per_second = 0 }, .max_field_section_size = 512 };
+        for (std.enums.values(Bad)) |bad| {
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            const length = field("content-length", if (bad == .short) "5" else "1");
+            switch (bad) {
+                .short => _ = try message(&bytes, &(post ++ [_]Field{length}), null),
+                .long => _ = try message(&bytes, &(post ++ [_]Field{length}), "ab"),
+                .head => _ = try message(&bytes, &.{field(":method", "GET")}, null),
+                .incomplete => {},
+                .trailers => {
+                    _ = try message(&bytes, &post, null);
+                    try harness.headersFrame(&bytes, gpa, &.{field("connection", "close")});
+                },
+                .big_trailers => {
+                    _ = try message(&bytes, &post, null);
+                    const long: [600]u8 = @splat('v');
+                    try harness.headersFrame(&bytes, gpa, &.{field("x-t", &long)});
+                },
+            }
+            // The peer's own reset and stop of a stream given up are not a second cancellation.
+            for ([_]usize{ 2, 3 }) |requests| {
+                var h: Harness(T) = undefined;
+                try serverAlone(T, &h, limits, quiet(T));
+                defer h.deinit();
+                for (0..requests) |_| {
+                    const id = try rawRequest(T, &h, bytes.items, bad == .short or bad == .incomplete);
+                    if (requests == 2) {
+                        h.t(.client).reset(id, code.request_cancelled);
+                        h.t(.client).stopSending(id, code.request_cancelled);
+                        try h.run();
+                    }
+                    if (h.end(.server).code != null) break;
+                }
+                testing.expectEqual(if (requests == 2) null else @as(?u62, code.excessive_load), h.end(.server).code) catch |err| {
+                    std.debug.print("{s} {t} {d}\n", .{ @typeName(T), bad, requests });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "sections over the blocked octets count as cancellations" {
+    inline for (both) |T| {
+        var limits = table_limits;
+        limits.resets = .{ .burst = 2, .per_second = 0 };
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, limits, .{ .stream_buffer = 64 * 1024, .connection_buffer = 1024 * 1024, .max_streams_bidi = 100 });
+        defer h.deinit();
+        var section: Bytes = .empty;
+        defer section.deinit(gpa);
+        // Required Insert Count 1, then a literal of 40000 octets.
+        try section.appendSlice(gpa, "\x02\x00\x21x\x7f\xc1\xb7\x02");
+        try section.appendNTimes(gpa, 'v', 40000);
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        try harness.frameOf(&bytes, gpa, 0x01, section.items);
+        _ = try rawRequest(T, &h, bytes.items, false);
+        for (0..3) |i| {
+            _ = try rawRequest(T, &h, bytes.items, false);
+            try testing.expectEqual(if (i < 2) null else @as(?u62, code.excessive_load), h.end(.server).code);
+        }
+    }
+}
+
+test "a CONNECT that was refused has an answer with trailers" {
+    var bad: usize = 0;
+    inline for (both) |T| {
+        const connect = [_]Field{ field(":method", "CONNECT"), field(":authority", "a.example:443") };
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .config = quiet(T) });
+        defer h.deinit();
+        const id = try h.ses(.client).request(h.t(.client), &connect, true, h.now);
+        try h.run();
+        const s = h.ses(.server);
+        try s.sendHead(h.t(.server), id, &.{field(":status", "502")}, false, h.now);
+        _ = try s.sendData(h.t(.server), id, "no", false, h.now);
+        try s.sendTrailers(h.t(.server), id, &.{field("x-t", "1")}, h.now);
+        try h.run();
+        if (h.end(.client).code != null or !h.seen(.client, id).ended) bad += 1;
+    }
+    try testing.expectEqual(0, bad);
+}
+
+test "heads decoded after the peer closed are told, whatever its acknowledgments wait" {
+    inline for (both) |T| {
+        var limits = table_limits;
+        limits.max_decoder_backlog = 64;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, limits, .{ .stream_buffer = 64, .connection_buffer = if (T.caps.per_stream_backpressure) 8192 else 400, .max_streams_bidi = 1000 });
+        defer h.deinit();
+        _ = try h.uni(.client, "\x02" ++ bound.instructions);
+        try h.run();
+        h.end(.client).deaf = true;
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        for (0..400) |_| {
+            if (s.own[2].buf.items.len - s.own[2].at >= 62) break;
+            _ = try rawRequest(T, &h, bound.blocked_head, true);
+        }
+        try testing.expectEqual(null, h.end(.server).code);
+        // Several requests, then the peer's close, all heard in one turn.
+        for (0..4) |_| {
+            const id = try h.open(.client, .bidi);
+            _ = try h.t(.client).write(id, bound.blocked_head);
+            h.finish(.client, id);
+        }
+        for (0..50) |_| _ = h.pair.step();
+        while (q.event()) |e| s.handle(q, e, h.now);
+        s.handle(q, .{ .closed = .{ .application = 0x100 } }, h.now);
+        var heads: usize = 0;
+        while (s.next(q, h.now)) |ev| switch (ev) {
+            .head => |v| {
+                var f = v.fields;
+                f.deinit(gpa);
+                heads += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, 4), heads);
+    }
+}
+
+test "after the session's own close nothing but closed is told" {
+    inline for (both) |T| {
+        var limits = table_limits;
+        limits.max_decoder_backlog = 0;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, limits, quiet(T));
+        defer h.deinit();
+        const encoder = try h.uni(.client, "\x02");
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const s = h.ses(.server);
+        // Inserted without a turn between: the increment would be over the backlog on its own.
+        s.limits.max_decoder_backlog = 4096;
+        try h.write(.client, encoder, bound.instructions);
+        try h.run();
+        s.limits.max_decoder_backlog = 0;
+        h.end(.server).log.clearRetainingCapacity();
+        _ = try rawRequest(T, &h, bound.blocked_head, true);
+        try testing.expectEqualStrings("closed ", h.end(.server).log.items);
+    }
+}
+
+test "an answer already finished is not taken back by the reset of the request body" {
+    inline for (both) |T| {
+        var config = quiet(T);
+        config.stream_buffer = 8192;
+        config.connection_buffer = 32 * 1024;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, .{}, config);
+        defer h.deinit();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try rawRequest(T, &h, try message(&bytes, &post, "part"), false);
+        h.end(.client).deaf = true;
+        const s = h.ses(.server);
+        try s.sendHead(h.t(.server), id, &ok, false, h.now);
+        const body: [3000]u8 = @splat('r');
+        try testing.expectEqual(body.len, try s.sendData(h.t(.server), id, &body, true, h.now));
+        for (0..5) |_| _ = h.pair.step();
+        // The client saw the final status and stops its upload; it still wants the answer.
+        h.t(.client).reset(id, code.no_error);
+        try h.only(.server);
+        h.end(.client).deaf = false;
+        try h.run();
+        const r = h.raw(.client, id);
+        try testing.expectEqual(null, r.reset);
+        try testing.expect(r.fin and r.octets.items.len > body.len);
+        try testing.expectEqual(@as(?u62, code.no_error), h.seen(.server, id).reset);
+        try testing.expectEqual(@as(usize, 0), s.live());
+    }
+}
+
+test "one readBody takes the DATA frames that are there" {
+    inline for (both) |T| {
+        var config = quiet(T);
+        config.stream_buffer = 4096;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, .{}, config);
+        defer h.deinit();
+        h.end(.server).read = false;
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        _ = try message(&bytes, &post, null);
+        for (0..100) |i| try harness.frameOf(&bytes, gpa, 0x00, &.{@intCast(i)});
+        try harness.headersFrame(&bytes, gpa, &.{field("x-t", "1")});
+        const id = try rawRequest(T, &h, bytes.items, true);
+        var out: [200]u8 = undefined;
+        try testing.expectEqual(100, try h.ses(.server).readBody(h.t(.server), id, &out, h.now));
+        for (out[0..100], 0..) |o, i| try testing.expectEqual(@as(u8, @intCast(i)), o);
+        try h.run();
+        try testing.expect(h.seen(.server, id).trailers and h.seen(.server, id).ended);
+    }
+}
+
+const Write = enum { head, data, finish };
+
+test "a write that says the stream is stopped ends the writing and tells it once" {
+    inline for (both) |T| {
+        for (std.enums.values(Write)) |how| {
+            var h: Harness(T) = undefined;
+            try serverAlone(T, &h, .{ .resets = .{ .burst = 2, .per_second = 0 } }, quiet(T));
+            defer h.deinit();
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            _ = try message(&bytes, &get, null);
+            const s = h.ses(.server);
+            const q = h.t(.server);
+            for (0..3) |i| {
+                const id = try rawRequest(T, &h, bytes.items, true);
+                if (how != .head) try s.sendHead(q, id, &ok, false, h.now);
+                try h.run();
+                h.t(.client).stopSending(id, code.request_cancelled);
+                // The octets arrive; the event is not taken before the application writes.
+                for (0..20) |_| _ = h.pair.step();
+                const before = h.end(.server).log.items.len;
+                switch (how) {
+                    .head => s.sendHead(q, id, &ok, false, h.now) catch |err| try testing.expectEqual(error.Stopped, err),
+                    .data => try testing.expectError(error.Stopped, s.sendData(q, id, "x", false, h.now)),
+                    .finish => try testing.expectError(error.Stopped, s.sendData(q, id, "", true, h.now)),
+                }
+                // Two of them are allowed, the third is one too many.
+                if (i == 2) {
+                    try h.run();
+                    try testing.expectEqual(@as(?u62, code.excessive_load), h.end(.server).code);
+                    break;
+                }
+                try testing.expectError(error.Stopped, s.sendData(q, id, "x", false, h.now));
+                try h.run();
+                try testing.expectEqual(1, std.mem.count(u8, h.end(.server).log.items[before..], "stopped "));
+                try testing.expect(h.seen(.server, id).stopped != null);
+                try testing.expectEqual(@as(usize, 0), s.live());
+            }
+        }
+    }
+}
+
+test "a request stopped before it could be accepted leaves the session" {
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var h: Harness(StreamsTransport) = undefined;
+    try h.init(failing.allocator(), .{ .client = null, .session_gpa = gpa });
+    defer h.deinit();
+    _ = try h.control(.client);
+    try h.run();
+    var bytes: Bytes = .empty;
+    defer bytes.deinit(gpa);
+    const first = try h.open(.client, .bidi);
+    const id = try h.open(.client, .bidi);
+    try h.write(.client, id, try message(&bytes, &get, null));
+    h.finish(.client, id);
+    h.t(.client).stopSending(id, code.request_cancelled);
+    for (0..50) |_| _ = h.pair.step();
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    failing.fail_index = failing.alloc_index;
+    while (q.event()) |e| s.handle(q, e, h.now);
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(failing.has_induced_failure);
+    try h.run();
+    try testing.expectEqual(@as(u32, 1), h.seen(.server, id).heads);
+    s.sendHead(q, id, &ok, false, h.now) catch {};
+    try testing.expectError(error.Stopped, s.sendData(q, id, "hello", true, h.now));
+    try h.run();
+    try h.wait(3600 * second);
+    _ = first;
+    try testing.expect(h.seen(.server, id).stopped != null);
+    try testing.expectEqual(@as(usize, 1), s.live());
+}
+
+test "what was sent of our decoder stream is not kept" {
+    const T = StreamsTransport;
+    var h: Harness(T) = undefined;
+    try serverAlone(T, &h, table_limits, .{ .stream_buffer = 64, .connection_buffer = 8192, .max_streams_bidi = 100_000 });
+    defer h.deinit();
+    _ = try h.uni(.client, "\x02" ++ bound.instructions);
+    try h.run();
+    h.end(.client).deaf = true;
+    const s = h.ses(.server);
+    // The client takes the decoder stream so that some octets always wait.
+    var most: usize = 0;
+    var waiting: usize = 0;
+    for (0..3000) |_| {
+        const id = try h.open(.client, .bidi);
+        _ = try h.t(.client).write(id, bound.blocked_head);
+        h.finish(.client, id);
+        for (0..2) |_| _ = try h.turn();
+        h.t(.server).reset(id, 0x100);
+        s.abort(h.t(.server), id, 0x100);
+        const o = &s.own[2];
+        if (o.buf.items.len - o.at > 100) {
+            var it = h.end(.client).raw.iterator();
+            while (it.next()) |e| if (e.key_ptr.dir() == .uni and e.key_ptr.initiator() == .server) {
+                const got = h.t(.client).peek(e.key_ptr.*) catch continue;
+                h.t(.client).consume(e.key_ptr.*, @min(got.bytes.len, 60));
+            };
+        }
+        if (s.sent_code != null) {
+            break;
+        }
+        most = @max(most, o.buf.items.len);
+        waiting = @max(waiting, o.buf.items.len - o.at);
+    }
+    try testing.expect(most <= 2 * waiting + 64);
+}
+
+test "a PRIORITY_UPDATE of a request that never had a head is forgotten" {
+    inline for (both) |T| {
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .client = null, .server = .{ .max_priority_updates = 3 }, .config = quiet(T) });
+        defer h.deinit();
+        const control = try h.control(.client);
+        try h.run();
+        var frame: Bytes = .empty;
+        defer frame.deinit(gpa);
+        for (0..3) |i| {
+            frame.clearRetainingCapacity();
+            try harness.frameOf(&frame, gpa, 0xf0700, &.{ @intCast(i * 4), 'u', '=', '1' });
+            try h.write(.client, control, frame.items);
+            try h.run();
+            const id = try h.open(.client, .bidi);
+            h.t(.client).reset(id, code.request_cancelled);
+            try h.run();
+        }
+        try testing.expectEqual(@as(usize, 0), h.ses(.server).updates.items.len);
+    }
+}
