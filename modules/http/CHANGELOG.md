@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY (denial of service):** one header field with an empty name and an empty value, sent as "literal with incremental indexing" (`40 00 00`), ended the whole process in a build with safety checks (Debug, ReleaseSafe): its HPACK entry owns a block of no octets, and the wipe before the free (`zeroize`) rounded that block's address up past the end of the address space. Reachable by any peer without a login: a client against the HTTP/2 server, a server against the HTTP/2 client and the upstream proxy; the panic came when the entry was evicted or the connection ended. Such a request now gets its `PROTOCOL_ERROR` on its own stream. ReleaseFast and ReleaseSmall were not affected (the sum wraps and no octet is written). In every release since the wipe was added (2026-10-07).
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A test pins that HTTP/2 sends nothing when there is no memory for a streamed body: the handler's failed read is the only sign.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** The contract at `mux.Mux` says more: what runs without the gate, the three hooks that run with it, who wakes the owner, the bound on open requests, `Detached` beside handlers on other tasks.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A streamed request body there is no memory for: over a session other than HTTP/2 the peer is told to stop, and a response left without an end is reset.

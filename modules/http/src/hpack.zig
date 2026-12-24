@@ -2841,6 +2841,25 @@ test "wipe: decoder storage growth frees clean blocks (many long fields from one
     try testing.expectEqual(@as(usize, 0), w.dirty_frees);
 }
 
+test "an indexed field with an empty name and value: evicted, and freed with the table" {
+    // `40 00 00`: legal to HPACK (RFC 7541 §6.2.1); its entry owns a block of
+    // no octets. The wipe rounded that block's address up past the last one.
+    for ([_][]const u8{ "\x40\x00\x00", "\x40\x00\x00\x40\x00\x00" }) |block| {
+        for ([_]bool{ false, true }) |evict| {
+            var dec: Decoder = .init(testing.allocator, .{});
+            defer dec.deinit();
+            var fields = try dec.decodeBlock(block);
+            defer fields.deinit(testing.allocator);
+            try testing.expectEqual(block.len / 3, fields.fields.len);
+            try testing.expectEqual(block.len / 3, dec.table.count());
+            if (!evict) continue;
+            var none = try dec.decodeBlock("\x20"); // table size 0
+            defer none.deinit(testing.allocator);
+            try testing.expectEqual(@as(usize, 0), dec.table.count());
+        }
+    }
+}
+
 test "wipe: dynamic-table eviction by a size update zeroes the entry" {
     var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     var dec: Decoder = .init(w.allocator(), .{});
