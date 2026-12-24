@@ -996,6 +996,8 @@ test "mux: over HTTP/2 the window of a request behind a response left open: what
         var last: bool = false;
         /// The second part comes while the handler waits for its first octets.
         var early: bool = false;
+        /// What the handler reads. More than four: then the second part comes, and it reads one of that.
+        var takes: usize = 4;
 
         fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
             if (std.mem.eql(u8, req.path, "/last")) {
@@ -1003,11 +1005,15 @@ test "mux: over HTTP/2 the window of a request behind a response left open: what
                 return rw.writeAll("ok");
             }
             if (early) _ = Probe.of(req).entered.fetchAdd(1, .release);
-            var four: [4]u8 = undefined;
-            try req.reader().readSliceAll(&four);
+            var some: [32 * 1024]u8 = undefined;
+            try req.reader().readSliceAll(some[0..takes]);
+            if (takes != 4) {
+                _ = Probe.of(req).entered.fetchAdd(1, .release);
+                try req.reader().readSliceAll(some[0..1]);
+            }
             try rw.writeAll("open ");
             rw.detach();
-            if (!early) _ = Probe.of(req).entered.fetchAdd(1, .release);
+            if (!early and takes == 4) _ = Probe.of(req).entered.fetchAdd(1, .release);
         }
 
         fn idle(_: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
@@ -1023,7 +1029,7 @@ test "mux: over HTTP/2 the window of a request behind a response left open: what
         }
     };
     const Body = struct { sizes: []const u16 = &.{}, end: bool = false };
-    const Case = struct { declared: bool = false, early: bool = false, before: Body = .{}, after: Body = .{}, stream: usize };
+    const Case = struct { declared: bool = false, early: bool = false, takes: usize = 4, before: Body = .{}, after: Body = .{}, stream: usize };
     const k16 = 16 * 1024;
     // It is given back from half a window on (32 767 octets), or when the peer has less left than that would
     // be. What is left counts every frame that came in the same read.
@@ -1038,6 +1044,8 @@ test "mux: over HTTP/2 the window of a request behind a response left open: what
         .{ .before = .{ .sizes = &.{ k16, k16, 8 } }, .stream = 2 * k16 + 8 },
         // The same, and the request had ended.
         .{ .early = true, .after = .{ .sizes = &.{ k16, k16, 8 }, .end = true }, .stream = 0 },
+        // It ended while the handler ran, and what was not given back until then never is.
+        .{ .takes = k16 + 16_376, .before = .{ .sizes = &.{ k16, 16_376 } }, .after = .{ .sizes = &.{k16}, .end = true }, .stream = 0 },
         // Of the 32 778 declared all but two were there, read or not.
         .{ .declared = true, .before = .{ .sizes = &.{ k16, k16, 8 } }, .after = .{ .sizes = &.{2}, .end = true }, .stream = 2 * k16 + 8 },
     };
@@ -1046,6 +1054,7 @@ test "mux: over HTTP/2 the window of a request behind a response left open: what
         errdefer std.debug.print("case {d}\n", .{n});
         T.last = false;
         T.early = x.early;
+        T.takes = x.takes;
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
