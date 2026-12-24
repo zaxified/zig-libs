@@ -6,7 +6,7 @@
 
 **Scope:** poc — nghttp3 1.20.0 (surveyed 2026-12-23); the contract with the transport and a session for both sides; no server, client or adapter for a real connection
 
-**Audit:** review none · mutation 2026-12-23 (697/927, 1 eq) · src f21c0beb027f4dc6
+**Audit:** review none · mutation 2026-12-23 (842/871, 29 eq) · src c19025a111a846f6
 
 **Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
@@ -287,13 +287,21 @@ over real sockets has to answer these.
 | content-length that does not match [4.1.2] | `conformance: malformed messages are stream errors`, row "content-length that does not match" |
 | trailers with `connection` [4.2] | `conformance: malformed messages are stream errors` |
 
-- **Mutation 2026-12-23** (delta: `session`, `frame`, `settings`, `priority`, `message`): 662 generated mutants (a
-  guard never taken, a boundary moved by one, a state change skipped), 2 do not compile, 431 of 660 killed (30 of
-  them by a test that never ends), **229 open: survivors not yet examined**, so neither an equivalence nor a missing
-  test is claimed for any of them. They gather in the reset after refused early data (the test transports refuse it
-  before anything has arrived), in state cleared when a stream ends, in `now` and queueing statements of the send
-  calls, and in bounds of the field value parsers. One gap is known: no test has a client whose answer lies unread
-  until `stuck_reader` (at the server `body_timeout` has the same default and hides the timer).
+- **Mutation 2026-12-23** (delta: `session`, `frame`, `settings`, `priority`, `message`): 606 generated mutants (a
+  guard never taken, a boundary moved by one, a state change skipped), 2 do not compile; 576 of 604 killed, 28
+  equivalent, 0 open. A first run had 229 survivors of 660: they found one defect (a section unblocked late left its
+  request without `body_timeout`), and statements that changed nothing, among them the session's own timer, which were
+  removed. Equivalent:
+  - `readable` of a stream cleared or not tested (11): it saves a `peek`, a system call in a socket adapter, and a
+    `peek` of nothing changes nothing;
+  - `waiting` of a stream of our own (3): it saves a write that would take nothing;
+  - `now` stored by a call that reads no clock (5): `next` and `handle` store theirs before any use;
+  - a call on a closed transport (3), which does nothing;
+  - `settings_due` cleared on refused early data (1): the `next` that read SETTINGS also returns them, unless the one
+    early data rejection goes first;
+  - three arms for errors that cannot happen (3): the decoder's instructions are collected after every section, and a
+    blocked stream is not decoded again;
+  - DEL refused in a path and an authority (2): the field value check has refused it before.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
