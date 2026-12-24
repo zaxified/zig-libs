@@ -1071,6 +1071,22 @@ pub fn Session(comptime T: type) type {
             queue(st);
         }
 
+        /// Takes the header of a further DATA frame off the front of `bytes` and says how long it
+        /// was. Null for anything else: `next` reads that.
+        fn nextData(s: *Self, st: *Stream, bytes: []const u8) ?usize {
+            _ = s;
+            var reader = st.reader;
+            const fed = reader.feed(bytes);
+            const h = fed.header orelse return null;
+            if (h.type != frame.data or h.len == 0 or st.no_content) return null;
+            if (st.content_length) |n| if (st.declared +| h.len > n) return null;
+            st.reader = reader;
+            st.declared +|= h.len;
+            st.left = h.len;
+            st.announced = false;
+            return fed.used;
+        }
+
         /// Copies body octets of `id` into `out` and says how many; 0 when there are none now.
         pub fn readBody(s: *Self, q: *T, id: StreamId, out: []u8, now: u64) ReadError!usize {
             s.now = now;
@@ -1079,15 +1095,23 @@ pub fn Session(comptime T: type) type {
             var filled: usize = 0;
             while (filled < out.len and !st.read_over and st.state == .data) {
                 const from = s.source(q, st);
-                if (from.bytes.len == 0) break;
-                const n: usize = @intCast(@min(from.bytes.len, st.left, out.len - filled));
-                @memcpy(out[filled..][0..n], from.bytes[0..n]);
-                s.used(q, st, from, n);
-                st.left -= n;
-                filled += n;
-                if (st.left == 0) {
-                    st.state = .header;
+                // All DATA frames that are whole in what is there, with one call of the transport:
+                // frames of a few octets would else cost a turn of `next` each.
+                var at: usize = 0;
+                while (filled < out.len and at < from.bytes.len) {
+                    if (st.left == 0) {
+                        at += s.nextData(st, from.bytes[at..]) orelse break;
+                        continue;
+                    }
+                    const n: usize = @intCast(@min(from.bytes.len - at, st.left, out.len - filled));
+                    @memcpy(out[filled..][0..n], from.bytes[at..][0..n]);
+                    at += n;
+                    st.left -= n;
+                    filled += n;
                 }
+                if (at == 0) break;
+                s.used(q, st, from, at);
+                if (st.left == 0) st.state = .header;
             }
             if (filled != 0) {
                 st.last_in = now;

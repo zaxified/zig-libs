@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** `Session.readBody` goes on over the DATA frames that
+  follow while `out` has room, so a body cut into tiny frames no longer costs a turn of
+  `next` per frame.
 - **2026-12-23** — **BUG FIX:** `Session`: a refused CONNECT may have trailers (the client
   closed the connection with H3_FRAME_UNEXPECTED); a finished answer is no longer reset when
   the client resets only its request.
