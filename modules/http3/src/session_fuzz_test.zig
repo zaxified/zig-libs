@@ -4,7 +4,10 @@
 //! both transports. One half of the seeds puts a session on each side and draws the messages, the
 //! cancels, the slow readers, a shutdown or a close: what arrives must be what was sent. The other
 //! half puts a session against bare octets, cut anywhere and in part damaged: an undamaged message
-//! must arrive whole, and a damaged one must end in something the session may say.
+//! must arrive whole, and a damaged one must end in something the session may say. A third of the
+//! runs gives a server a dynamic table and requests that wait for it, sometimes heard only after the
+//! peer closed, with a small bound on the acknowledgments: every head that arrived is told, nothing
+//! is told behind a close of the session's own, and nothing is held after `deinit`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -12,6 +15,7 @@ const testkit = @import("testkit");
 const session = @import("session.zig");
 const code = @import("error_code.zig");
 const harness = @import("session_harness.zig");
+const bound = @import("session_bound_test.zig");
 const StreamsTransport = @import("streams_transport.zig").StreamsTransport;
 const SocketModel = @import("socket_model.zig").SocketModel;
 const Side = harness.Side;
@@ -43,6 +47,9 @@ const Label = enum {
     damaged_connection_error,
     damaged_stream_error,
     damaged_harmless,
+    table_heads,
+    table_after_close,
+    table_own_close,
 };
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -512,9 +519,131 @@ fn octets(comptime T: type, src: anytype, gpa: std.mem.Allocator, trace: bool) !
     if (tested == .server and e.closed == null and finish == false and seen.heads != 0 and !seen.ended and seen.failed == null and seen.reset == null and seen.abandoned == null) return error.WaitsForever;
 }
 
+// ── against bare octets, with a dynamic table ───────────────────────────────
+
+fn Table(comptime T: type) type {
+    return struct {
+        h: harness.Harness(T),
+        heads: u32 = 0,
+
+        /// What one turn of the application does; false when an event came behind our own close.
+        fn serve(t: *@This(), gpa: std.mem.Allocator) !void {
+            const s = t.h.ses(.server);
+            const q = t.h.t(.server);
+            while (q.event()) |e| s.handle(q, e, t.h.now);
+            for (0..1000) |_| {
+                var event = s.next(q, t.h.now) orelse return;
+                const dead = s.sent_code != null;
+                switch (event) {
+                    .head => |*x| {
+                        x.fields.deinit(gpa);
+                        t.heads += 1;
+                        mark(.table_heads);
+                    },
+                    .trailers => |*x| x.fields.deinit(gpa),
+                    .body => |id| {
+                        var out: [64]u8 = undefined;
+                        while (true) {
+                            const n = s.readBody(q, id, &out, t.h.now) catch break;
+                            if (n == 0) break;
+                        }
+                    },
+                    else => {},
+                }
+                if (dead and event != .closed) return error.ToldAfterOwnClose;
+            }
+            return error.EventsNeverEnd;
+        }
+    };
+}
+
+fn tables(comptime T: type, src: anytype, gpa: std.mem.Allocator) !void {
+    var counting: bound.Counting = .{ .inner = gpa };
+    try table(T, src, gpa, &counting);
+    if (counting.held != 0) return error.HeldAfterDeinit;
+}
+
+fn table(comptime T: type, src: anytype, gpa: std.mem.Allocator, counting: *bound.Counting) !void {
+    var limits = bound.table_limits;
+    limits.max_decoder_backlog = ([_]u32{ 0, 1, 2, 4, 16, 64, 4096 })[upTo(src, 6)];
+    var config: T.Config = .{};
+    config.stream_buffer = 64 + upTo(src, 2000);
+    config.connection_buffer = config.stream_buffer * (4 + upTo(src, 4));
+
+    var t: Table(T) = .{ .h = undefined };
+    try t.h.init(gpa, .{ .client = null, .server = limits, .session_gpa = counting.allocator(), .seed = src.value(u64), .config = config });
+    defer t.h.deinit();
+    const h = &t.h;
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    const session_gpa = counting.allocator();
+
+    // The control stream, the encoder stream, and the requests.
+    var bytes: [8]Bytes = @splat(.empty);
+    defer for (&bytes) |*b| b.deinit(gpa);
+    const requests = 1 + upTo(src, 5);
+    const n = 2 + requests;
+    try bytes[0].appendSlice(gpa, "\x00\x04\x00");
+    try bytes[1].appendSlice(gpa, "\x02" ++ bound.instructions);
+    for (bytes[2..n]) |*b| {
+        try b.appendSlice(gpa, bound.blocked_head);
+        if (chance(src, 3)) try harness.frameOf(b, gpa, 0x00, "body");
+        // Trailers that refer to the table.
+        if (chance(src, 3)) try b.appendSlice(gpa, "\x01\x03\x02\x00\x80");
+    }
+    const damaged = chance(src, 4);
+    if (damaged) try damage(&bytes[1 + upTo(src, requests)], gpa, src);
+
+    var ids: [8]StreamId = undefined;
+    for (ids[0..n], 0..) |*id, i| id.* = try h.open(.client, if (i < 2) .uni else .bidi);
+    // Sometimes all is there before the server looks, sometimes it serves as the octets come.
+    const eager = chance(src, 2);
+    var at: [8]usize = @splat(0);
+    var left: usize = n;
+    var turns: u32 = 0;
+    while (left != 0 and turns < 4000) : (turns += 1) {
+        const k = upTo(src, n - 1);
+        if (at[k] < bytes[k].items.len) {
+            const piece = bytes[k].items[at[k]..][0..@min(bytes[k].items.len - at[k], 1 + upTo(src, 40))];
+            at[k] += h.t(.client).write(ids[k], piece) catch piece.len;
+            if (at[k] == bytes[k].items.len) {
+                left -= 1;
+                if (k >= 2) h.finish(.client, ids[k]);
+            }
+        }
+        _ = h.pair.step();
+        if (eager and chance(src, 4)) try t.serve(session_gpa);
+    }
+    for (0..400) |_| _ = h.pair.step();
+
+    const closes = chance(src, 2);
+    if (closes) {
+        // All that arrived is heard, and the close, before the session looks.
+        while (q.event()) |e| s.handle(q, e, h.now);
+        s.handle(q, .{ .closed = .{ .application = code.no_error } }, h.now);
+    }
+    // The model delivers further octets only when earlier ones were taken: many short rounds.
+    for (0..60) |_| {
+        try t.serve(session_gpa);
+        for (0..10) |_| _ = h.pair.step();
+    }
+    if (s.sent_code != null) {
+        mark(.table_own_close);
+    } else {
+        if (closes) mark(.table_after_close);
+        // After a close only what had arrived counts, and the model holds back what nobody took.
+        const whole = !closes or T == StreamsTransport;
+        if (!damaged and left == 0 and whole and t.heads != requests) return error.HeadLost;
+    }
+}
+
 pub fn fuzzSession(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     const two = chance(src, 2);
     const model = chance(src, 2);
+    if (chance(src, 3)) {
+        if (model) return tables(SocketModel, src, gpa);
+        return tables(StreamsTransport, src, gpa);
+    }
     if (model) return one(SocketModel, src, gpa, two);
     return one(StreamsTransport, src, gpa, two);
 }
