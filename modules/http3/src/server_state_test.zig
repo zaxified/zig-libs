@@ -601,6 +601,121 @@ test "requests without a handler do not keep the window from the one that runs" 
     }
 }
 
+/// A request that works on until `p.free`, one that waits behind it with the octets of its body, and one
+/// with a long head behind that: what comes of the head depends on `window`.
+const Cut = struct {
+    const T = StreamsTransport;
+    const long = postTo("/up") ++ [_]harness.Field{.{ .name = "x-long", .value = @as([300]u8, @splat('Q'))[0..] }};
+    const body: [8000]u8 = @splat('w');
+
+    p: Probe = .{},
+    r: Rig(T) = undefined,
+    first: harness.StreamId = undefined,
+    behind: harness.StreamId = undefined,
+    sent: usize = 0,
+
+    fn init(x: *Cut, window: u32, share: u32, unread_timeout: u64) !void {
+        x.* = .{};
+        var o = x.p.options();
+        o.stream_request = always;
+        // It takes one octet: with more the window would open again.
+        o.max_unread_stream = 1;
+        o.unread_timeout = unread_timeout;
+        try x.r.init(.{
+            .options = o,
+            .client = patient,
+            .config = .{ .stream_buffer = 2048, .connection_buffer = window, .send_share = share },
+            .threads = true,
+            .max_handlers = 1,
+        });
+        errdefer x.deinit();
+        _ = try x.r.request(&postTo("/hold"), true);
+        try x.r.until(&x.p.entered, 1);
+        x.first = try x.r.request(&postTo("/up"), false);
+        for (0..100) |_| {
+            x.sent += try x.r.h.ses(.client).sendData(x.r.h.t(.client), x.first, body[x.sent..], false, x.r.h.now);
+            _ = try x.r.turn();
+        }
+        try testing.expect(x.sent < body.len);
+        x.behind = try x.r.request(&long, false);
+        try x.turns();
+    }
+
+    fn deinit(x: *Cut) void {
+        x.p.free.store(true, .release);
+        x.r.deinit();
+        x.p.deinit();
+    }
+
+    fn turns(x: *Cut) !void {
+        for (0..100) |_| _ = try x.r.turn();
+    }
+
+    /// The server has seen the stream, and its head is not whole.
+    fn inPart(x: *Cut) bool {
+        return x.r.conn.find(@backingInt(x.behind)) == null and x.r.conn.session.live() == 3;
+    }
+};
+
+test "a head cut in two by a window the server keeps shut does not run out of time" {
+    var in_part: u32 = 0;
+    for ([_]u32{ 0, 16 << 10 }) |share| for (0..120) |more| {
+        var x: Cut = undefined;
+        try x.init(@intCast(2048 + more), share, 60 * second);
+        defer x.deinit();
+        errdefer {
+            std.debug.print("share {d}, window {d}\n", .{ share, 2048 + more });
+            x.r.dump();
+        }
+        in_part += @intFromBool(x.inPart());
+        for (0..5) |_| {
+            x.r.h.now += 11 * second;
+            try x.turns();
+        }
+        for ([_]harness.StreamId{ x.first, x.behind }) |id| try testing.expectEqual(@as(?u62, null), lost(x.r.seen(id)));
+        // With an octet at a time the rest would take long.
+        x.r.conn.gate.lock();
+        x.r.conn.opts.max_unread_stream = 1000;
+        x.r.conn.gate.unlock();
+        x.p.free.store(true, .release);
+        try x.r.send(x.first, Cut.body[x.sent..], true);
+        try x.r.send(x.behind, "end", true);
+        try x.r.run();
+        try testing.expectEqualStrings(&Cut.body, x.r.seen(x.first).body.items);
+        try testing.expectEqualStrings("end", x.r.seen(x.behind).body.items);
+        try x.r.empty();
+    };
+    try testing.expect(in_part != 0);
+}
+
+test "half a head ends though the server keeps the window shut: a minute later than else, or with unread_timeout 0 not" {
+    for ([_]u64{ 60 * second, 0 }) |limit| {
+        var x: Cut = undefined;
+        try x.init(16 * 1024, 0, limit);
+        defer x.deinit();
+        errdefer x.r.dump();
+        const q = x.r.h.t(.client);
+        const half = try q.openStream(.bidi);
+        // HEADERS of 65 octets, and three of them.
+        try testing.expectEqual(@as(usize, 6), try q.write(half, "\x01\x40\x41\x00\x00\xd1"));
+        try x.turns();
+        const streams = &x.r.conn.session;
+        try testing.expectEqual(@as(usize, 4), streams.live());
+        const start = x.r.h.now;
+        // As a driver does it: awake when the server asked for it.
+        while (x.r.conn.nextDeadline()) |at| {
+            if (at > start + 1000 * second) break;
+            try testing.expect(at > x.r.h.now);
+            x.r.h.now = at;
+            try x.turns();
+            if (streams.live() != 4) break;
+        }
+        try testing.expectEqual(start + @as(u64, if (limit == 0) 1000 else 70) * second, x.r.h.now);
+        try testing.expectEqual(@as(usize, if (limit == 0) 4 else 3), streams.live());
+        for ([_]harness.StreamId{ x.first, x.behind }) |id| try testing.expectEqual(@as(?u62, null), lost(x.r.seen(id)));
+    }
+}
+
 test "octets for others that come in, and a handler with nothing more to read, leave the waiting ones alone" {
     var p: Probe = .{};
     defer p.deinit();

@@ -632,7 +632,12 @@ fn Run(comptime T: type, comptime Src: type) type {
                     .now = null,
                 },
                 .client = .{ .stuck_reader = 0, .body_timeout = 0 },
-                .config = .{ .stream_buffer = buffer, .connection_buffer = if (narrow) 2 * buffer else buffer * (2 + upTo(src, 8)) },
+                .config = blk: {
+                    var config: T.Config = .{ .stream_buffer = buffer, .connection_buffer = if (narrow) 2 * buffer else buffer * (2 + upTo(src, 8)) };
+                    // Both kinds of writer: one that meets a shut window, one whose octets wait behind it.
+                    if (T == StreamsTransport and buffer % 2 != 0) config.send_share = 16 << 10;
+                    break :blk config;
+                },
                 .seed = src.value(u64),
                 .gpa = s.failing.allocator(),
                 .max_handlers = d.max_concurrent_handlers,

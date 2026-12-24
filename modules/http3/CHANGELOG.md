@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **BUG FIX:** `ServerConnection` cancelled a request after 10 s whose head was cut in two by
+  a window the server itself kept shut (octets of other requests that wait for a handler). `head_timeout` stands still
+  now while octets are left in the transport, for `unread_timeout` at most. **ADDED:** `Session.holdHeads`, for a
+  server that leaves octets in the transport.
 - **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** three thread tests of the server that assumed an
   order wait for what they need, and `HTTP3_LATE=<n>` makes the handlers of the tests late on purpose.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** statements of `ServerConnection` that no test could

@@ -179,6 +179,8 @@ pub fn Session(comptime T: type) type {
             told: bool = false,
             charged: bool = false,
             created: u64,
+            /// Since when `head_timeout` counts: `created`, or later (`holdHeads`).
+            head_since: u64,
             last_in: u64,
             unread_since: ?u64 = null,
             priority: Priority = .{},
@@ -567,7 +569,7 @@ pub fn Session(comptime T: type) type {
         fn add(s: *Self, id: StreamId) error{OutOfMemory}!*Stream {
             try s.streams.ensureUnusedCapacity(s.gpa, 1);
             const st = try s.gpa.create(Stream);
-            st.* = .{ .id = id, .created = s.now, .last_in = s.now };
+            st.* = .{ .id = id, .created = s.now, .head_since = s.now, .last_in = s.now };
             s.streams.appendAssumeCapacity(st);
             return st;
         }
@@ -1139,7 +1141,7 @@ pub fn Session(comptime T: type) type {
             };
             if (s.side != .server) return best;
             if (st.phase == .head) {
-                if (l.head_timeout != 0) return .{ .at = st.created +| l.head_timeout, .what = .head };
+                if (l.head_timeout != 0) return .{ .at = st.head_since +| l.head_timeout, .what = .head };
             } else if (l.body_timeout != 0 and best == null and st.unread_since == null and (st.blocked or !st.fin_seen)) {
                 // A section that waits for the table brings nothing, whether or not the FIN is here.
                 return .{ .at = st.last_in +| l.body_timeout, .what = .body };
@@ -1791,6 +1793,16 @@ pub fn Session(comptime T: type) type {
         /// Our side of the stream is not over: more may be sent, or `.delivered` is to come.
         pub fn sending(s: *const Self, id: StreamId) bool {
             return if (s.find(id)) |st| !st.write_over else false;
+        }
+
+        /// For a server that leaves octets of some requests in the transport, before the calls of a turn:
+        /// they may keep the window shut that the rest of a head needs, so for heads that are not whole
+        /// `head_timeout` counts from `now` again. At most `most` after the stream appeared: held for
+        /// ever none is.
+        pub fn holdHeads(s: *Self, now: u64, most: u64) void {
+            for (s.streams.items) |st| {
+                if (st.phase == .head) st.head_since = @max(st.head_since, @min(now, st.created +| most));
+            }
         }
 
         /// Request streams the session holds state for.

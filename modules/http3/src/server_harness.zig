@@ -239,7 +239,9 @@ pub fn Rig(comptime T: type) type {
                 at += n;
                 if (at == bytes.len) return;
                 stuck = if (n == 0) stuck + 1 else 0;
-                if (stuck == 1000) return error.PeerTakesNothing;
+                if (stuck == @as(u32, if (r.tasks.threads) 5_000_000 else 1000)) return error.PeerTakesNothing;
+                // A handler on a thread makes room when it gets to run.
+                if (r.tasks.threads) std.Thread.yield() catch {};
                 _ = try r.turn();
             }
         }

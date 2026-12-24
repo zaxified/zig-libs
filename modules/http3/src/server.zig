@@ -104,8 +104,9 @@ pub const Options = struct {
     /// is full, or the transport has no `per_stream_backpressure`. Also how long a request may wait for
     /// a handler with octets behind it, over such a transport or while a running handler waits for
     /// octets and the connection brings none: those behind may fill the window all streams share. It is
-    /// rejected then, and may be sent again. Without any of this there is no limit. 0: none ever. In
-    /// nanoseconds, as all times here.
+    /// rejected then, and may be sent again. Without any of this there is no limit. And how long
+    /// `limits.head_timeout` stands still, at most, for a head that came in part while octets of other
+    /// requests were left in the transport. 0: none ever. In nanoseconds, as all times here.
     unread_timeout: u64 = 60 * second,
     /// How long the transport may take nothing of the octets that wait for it. 0: for ever.
     write_timeout: u64 = 60 * second,
@@ -375,6 +376,8 @@ pub fn ServerConnection(comptime T: type) type {
             c.gate.lock();
             c.attended = true;
             c.gate.unlock();
+            // The octets left lying in the last turn may be what a head behind them waits for.
+            if (c.holdsBack()) c.session.holdHeads(now, if (c.opts.unread_timeout == 0) std.math.maxInt(u64) else c.opts.unread_timeout);
             var budget: usize = turn_octets;
             var rounds: u32 = 0;
             while (!c.left) {
@@ -827,6 +830,12 @@ pub fn ServerConnection(comptime T: type) type {
 
         fn bringsBody(c: *const Self) bool {
             for (c.outs.items) |o| if (o.more_body and !o.read_over) return true;
+            return false;
+        }
+
+        /// Octets of a request stay in the transport because there is no place for them here.
+        fn holdsBack(c: *const Self) bool {
+            for (c.outs.items) |o| if (o.held_back and !o.read_over and !o.over) return true;
             return false;
         }
 

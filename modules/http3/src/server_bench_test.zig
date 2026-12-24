@@ -66,10 +66,8 @@ fn clock() u64 {
 const Cost = struct { ns: f64, allocs: f64, octets: usize };
 
 fn overH3(comptime kind: Kind, total: usize) !Cost {
-    // The transport's work counts, but not the checks of `testing.allocator`. Blocks apart: a send
-    // buffer of `quic` takes two chunks that touch for one.
-    var spread: Allocs = .{ .inner = std.heap.smp_allocator, .apart = 64 };
-    const rest = spread.allocator();
+    // The transport's work counts, but not the checks of `testing.allocator`.
+    const rest = std.heap.smp_allocator;
     var counted: Allocs = .{ .inner = std.heap.smp_allocator };
     var streams: Pushed = .{};
     var r: Rig(T) = undefined;
@@ -252,8 +250,6 @@ fn overH2(comptime kind: Kind, total: usize) !Cost {
 const Allocs = struct {
     inner: std.mem.Allocator,
     count: usize = 0,
-    /// Octets left unused behind every block.
-    apart: usize = 0,
 
     fn allocator(c: *Allocs) std.mem.Allocator {
         return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -261,19 +257,19 @@ const Allocs = struct {
     fn alloc(p: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const c: *Allocs = @ptrCast(@alignCast(p));
         c.count += 1;
-        return c.inner.rawAlloc(n + c.apart, a, ra);
+        return c.inner.rawAlloc(n, a, ra);
     }
     fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
         const c: *Allocs = @ptrCast(@alignCast(p));
-        return c.inner.rawResize(m.ptr[0 .. m.len + c.apart], a, n + c.apart, ra);
+        return c.inner.rawResize(m.ptr[0..m.len], a, n, ra);
     }
     fn remap(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
         const c: *Allocs = @ptrCast(@alignCast(p));
-        return c.inner.rawRemap(m.ptr[0 .. m.len + c.apart], a, n + c.apart, ra);
+        return c.inner.rawRemap(m.ptr[0..m.len], a, n, ra);
     }
     fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
         const c: *Allocs = @ptrCast(@alignCast(p));
-        c.inner.rawFree(m.ptr[0 .. m.len + c.apart], a, ra);
+        c.inner.rawFree(m.ptr[0..m.len], a, ra);
     }
 };
 
