@@ -82,6 +82,14 @@ pub const Tasks = struct {
     }
 };
 
+/// `HTTP3_LATE=<n>`: a handler that has said that it began gives up its time n times before it goes on.
+/// Shows a test that takes "it began" for "it has read".
+pub fn late() void {
+    const text = std.testing.environ.getPosix("HTTP3_LATE") orelse return;
+    const n = std.fmt.parseInt(u32, text, 10) catch @panic("HTTP3_LATE");
+    for (0..n) |_| std.Thread.yield() catch {};
+}
+
 pub fn Rig(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -191,6 +199,22 @@ pub fn Rig(comptime T: type) type {
             for (0..5_000_000) |_| {
                 if (flag.load(.acquire) >= n) return;
                 if (!try r.turn()) std.Thread.yield() catch {};
+            }
+            return error.NeverHappens;
+        }
+
+        /// Turns until the handler of `id` has read octets, and all there are: now it waits for more.
+        pub fn hungry(r: *Self, id: StreamId) !void {
+            for (0..5_000_000) |_| {
+                _ = try r.turn();
+                {
+                    r.conn.gate.lock();
+                    defer r.conn.gate.unlock();
+                    if (r.conn.jobs.getPtr(@backingInt(id))) |job| if (r.conn.find(@backingInt(id))) |o| {
+                        if (o.reads != 0 and job.owed == 0) return;
+                    };
+                }
+                std.Thread.yield() catch {};
             }
             return error.NeverHappens;
         }

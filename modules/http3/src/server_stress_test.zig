@@ -210,15 +210,19 @@ fn run(comptime T: type, io: ?std.Io, seed: u64, total: u32) !void {
     try testing.expect(!w.mixed.load(.acquire));
 }
 
-/// Which requests a handler has seen, by the number of their stream.
+/// Which requests a handler has begun, by the number of their stream: the how manieth it was, from 1.
 const Entered = struct {
-    seen: [4096]std.atomic.Value(bool) = @splat(.init(false)),
+    seen: [4096]std.atomic.Value(u32) = @splat(.init(0)),
     count: std.atomic.Value(u32) = .init(0),
+
+    fn at(e: *const Entered, id: harness.StreamId) u32 {
+        return e.seen[@intCast(@backingInt(id) / 4)].load(.acquire);
+    }
 
     fn one(req: *Request, rw: *ResponseWriter) anyerror!void {
         const e: *Entered = @ptrCast(@alignCast(req.context.?));
-        e.seen[@intCast(req.stream_id.? / 4)].store(true, .release);
-        _ = e.count.fetchAdd(1, .release);
+        harness.late();
+        e.seen[@intCast(req.stream_id.? / 4)].store(e.count.fetchAdd(1, .acq_rel) + 1, .release);
         var octet: [1]u8 = undefined;
         try req.reader().readSliceAll(&octet);
         try rw.writeAll("ok");
@@ -243,14 +247,22 @@ fn rejections(comptime T: type, rounds: u32) !void {
     const waits = try testing.allocator.alloc(harness.StreamId, rounds);
     defer testing.allocator.free(waits);
     for (waits, 0..) |*id, round| {
+        var asked: [2]?harness.StreamId = @splat(null);
         errdefer {
             std.debug.print("round {d}\n", .{round});
+            for (asked) |one| if (one) |n| {
+                const y = r.seen(n);
+                std.debug.print("  {d}: handler {d}, the client: ended {}, reset {?d}, failed {?d}, body \"{s}\"\n", .{ @backingInt(n), e.at(n), y.ended, y.reset, y.failed, y.body.items });
+            };
             r.dump();
         }
-        const before = e.count.load(.acquire);
         const runs = try r.request(&harness.post, false);
-        try r.until(&e.count, before + 1);
+        asked = .{ runs, null };
+        // Not just any handler: that of the round before may be late, and then the transport may
+        // bring the second request of this one first.
+        try r.until(&e.seen[@intCast(@backingInt(runs) / 4)], 1);
         id.* = try r.request(&harness.post, false);
+        asked[1] = id.*;
         try r.send(id.*, &body, false);
         for (0..100_000) |_| {
             if (r.conn.find(@backingInt(id.*))) |o| if (o.held_back) break;
@@ -274,11 +286,12 @@ fn rejections(comptime T: type, rounds: u32) !void {
     try r.run();
     for (waits) |id| {
         const x = r.seen(id);
-        const had = e.seen[@intCast(@backingInt(id) / 4)].load(.acquire);
+        const had = e.at(id) != 0;
         const why = x.reset orelse x.failed;
         // One that had just begun runs out of the same time, and is told so with another code.
         try testing.expectEqual(had, x.ended or why == code.request_cancelled);
         if (!had) try testing.expectEqual(@as(?u62, code.request_rejected), why);
+        if (x.ended) try testing.expectEqualStrings("ok", x.body.items);
     }
 }
 

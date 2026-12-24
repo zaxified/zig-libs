@@ -82,6 +82,7 @@ fn always(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
 fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
     const p = Probe.of(req);
     _ = p.entered.fetchAdd(1, .release);
+    harness.late();
     defer _ = p.left.fetchAdd(1, .release);
     errdefer _ = p.failed.fetchAdd(1, .release);
     p.early = req.early_data;
@@ -543,13 +544,21 @@ test "requests without a handler do not keep the window from the one that runs" 
             .max_handlers = 1,
         });
         defer r.deinit();
+        errdefer r.dump();
         const running = try r.request(&postTo("/up"), false);
         try r.send(running, "one ", false);
-        try r.until(&p.entered, 1);
+        // A handler that has not read yet waits for nothing, and then nobody is in its way.
+        try r.hungry(running);
         const body: [8000]u8 = @splat('w');
         var waiting: [4]harness.StreamId = undefined;
         var sent: [4]usize = @splat(0);
         for (&waiting) |*id| id.* = try r.request(&postTo("/up"), false);
+        // All heads first: one cut short by a window the others filled would run out of its own time.
+        var patience: Patience = .{};
+        for (waiting) |id| while (r.conn.find(@backingInt(id)) == null) {
+            try patience.spend();
+            _ = try r.turn();
+        };
         for (0..200) |_| {
             for (waiting, &sent) |id, *n| {
                 n.* += r.h.ses(.client).sendData(r.h.t(.client), id, body[n.*..], false, r.h.now) catch 0;
@@ -842,6 +851,7 @@ test "trailers are octets too: the end may come a minute behind them" {
         defer r.deinit();
         const id = try r.request(&postTo("/up"), false);
         try r.send(id, "x", false);
+        try r.run();
         try r.wait(59 * second);
         const q = r.h.t(.client);
         // HEADERS, 6 octets: no dynamic table, one literal field "x: y".
@@ -1819,6 +1829,43 @@ test "calls of http.mux: a response given up under its handler has no clock any 
         try x.finish();
         try x.r.empty();
     }
+}
+
+test "calls of http.mux: a stream there is no memory for ends by itself" {
+    const Case = enum { head, answer, request };
+    inline for (both) |T| for (std.enums.values(Case)) |what| for (0..if (what == .request) 60 else 1) |n| {
+        errdefer std.debug.print("{t} {d}\n", .{ what, n });
+        var p: Probe = .{};
+        defer p.deinit();
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = p.options(), .client = patient, .gpa = failing.allocator() });
+        defer r.deinit();
+        r.auto = false;
+        for (0..20) |_| _ = try r.turn();
+        // The only request there is: no other one's end makes the server look again.
+        if (what == .request) failing.fail_index = failing.alloc_index + n;
+        const id = try r.request(&to("/"), true);
+        for (0..20) |_| _ = try r.turn();
+        const c = &r.conn;
+        if (what == .request) {
+            if (r.h.end(.client).closed == null) try testing.expectEqual(c.jobs.count(), c.outs.items.len);
+            continue;
+        }
+        const long: [3000]u8 = @splat('t');
+        c.gate.lock();
+        failing.fail_index = failing.alloc_index + @intFromBool(what == .answer);
+        switch (what) {
+            .head => try testing.expectEqual(.gone, c.sendFields(@backingInt(id), &Calls(T).ok, false)),
+            .answer => _ = c.sendAnswer(@backingInt(id), &Calls(T).ok, &long),
+            .request => unreachable,
+        }
+        c.gate.unlock();
+        try testing.expect(failing.has_induced_failure);
+        for (0..20) |_| _ = try r.turn();
+        // The handler has not returned yet.
+        try testing.expectEqual(@as(?u62, code.internal_error), lost(r.seen(id)));
+    };
 }
 
 test "calls of http.mux: a connection that is gone says so" {

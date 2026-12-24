@@ -48,6 +48,7 @@ fn always(_: ?*anyopaque, _: http.mux.RequestPreview) bool {
 fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
     const p = Probe.of(req);
     _ = p.entered.fetchAdd(1, .monotonic);
+    harness.late();
     defer _ = p.left.fetchAdd(1, .release);
     if (req.early_data) _ = p.early.fetchAdd(1, .monotonic);
     if (std.mem.eql(u8, req.path, "/hello")) {

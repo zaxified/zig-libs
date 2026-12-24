@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** three thread tests of the server that assumed an
+  order wait for what they need, and `HTTP3_LATE=<n>` makes the handlers of the tests late on purpose.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** statements of `ServerConnection` that no test could
   tell from their absence are gone; more tests, among them each call `http.mux` makes, one by one.
   A push to a response left open takes a block of 256 octets where it took one of 2 KiB.

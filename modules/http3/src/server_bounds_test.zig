@@ -52,6 +52,7 @@ const secret = "SECRET-MARKER-of-a-session";
 fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
     const s: *Shared = @ptrCast(@alignCast(req.context.?));
     _ = s.entered.fetchAdd(1, .release);
+    harness.late();
     defer _ = s.left.fetchAdd(1, .release);
     if (req.method == .post) {
         while (!s.go.load(.acquire)) std.Thread.yield() catch {};
