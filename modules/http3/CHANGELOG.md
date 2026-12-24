@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session.sendData` no longer returns an error after it
+  took a part of the octets (a caller offering them again sent them twice): it returns
+  how many it took.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** more tests of the session: refused
   early data, ends of streams and connections, the clocks, lack of memory, and the
   field and message parsers at their bounds.

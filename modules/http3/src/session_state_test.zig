@@ -1670,3 +1670,32 @@ test "a close heard before the rest was looked at cuts a waiting section" {
     const event = s.next(q, h.now).?;
     try testing.expectEqual(@as(u62, code.request_cancelled), event.failed.code);
 }
+
+// ── after a failed allocation, a close, a wait ──────────────────────────────
+
+test "an error of sendData means that nothing was taken" {
+    inline for (both) |T| {
+        var failing: FailOnce = .{ .inner = gpa };
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .session_gpa = failing.allocator(), .config = quiet(T) });
+        defer h.deinit();
+        const c = h.ses(.client);
+        const q = h.t(.client);
+        const id = try c.request(q, &post, false, h.now);
+        try h.run();
+        var data: [40_000]u8 = undefined;
+        for (&data, 0..) |*o, i| o.* = @truncate(i *% 31 +% i / 251);
+        // The second DATA frame finds no memory, with the first one taken.
+        failing.left = 1;
+        const took = try c.sendData(q, id, &data, true, h.now);
+        try testing.expect(failing.failed);
+        try testing.expect(took != 0 and took < data.len);
+        const before = h.seen(.client, id).writable;
+        try h.run();
+        try testing.expectEqual(before + 1, h.seen(.client, id).writable);
+        try h.sendAll(.client, id, data[took..], true);
+        try h.run();
+        try testing.expectEqualSlices(u8, &data, h.seen(.server, id).body.items);
+        try testing.expect(h.seen(.server, id).ended);
+    }
+}

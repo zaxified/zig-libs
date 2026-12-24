@@ -1561,6 +1561,10 @@ pub fn Session(comptime T: type) type {
 
         /// Takes what the transport takes of `bytes` and says how much. `end`: these are the last of
         /// the message; it is finished when all of them were taken.
+        ///
+        /// An error means that nothing of `bytes` was taken. A failure after some were taken
+        /// (memory, a stopped stream) is not an error: the call returns how many, and the rest is
+        /// for later. `.writable` follows a lack of memory; a stopped stream is told by `.stopped`.
         pub fn sendData(s: *Self, q: *T, id: StreamId, bytes: []const u8, end: bool, now: u64) SendError!usize {
             s.now = now;
             const st = try s.writing(id);
@@ -1572,15 +1576,25 @@ pub fn Session(comptime T: type) type {
                 if (st.data_left == 0) {
                     const n = @min(bytes.len - done, data_frame);
                     var header: [frame.max_header_len]u8 = undefined;
-                    try st.out.appendSlice(s.gpa, frame.writeHeader(&header, frame.data, n));
+                    st.out.appendSlice(s.gpa, frame.writeHeader(&header, frame.data, n)) catch |err| {
+                        if (done == 0) return err;
+                        queue(st);
+                        break;
+                    };
                     st.data_left = n;
                     s.flush(q, st);
                     continue;
                 }
                 const want: usize = @intCast(@min(bytes.len - done, st.data_left));
-                const n = q.write(id, bytes[done..][0..want]) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.Stopped,
+                const n = q.write(id, bytes[done..][0..want]) catch |err| {
+                    if (done != 0) {
+                        queue(st);
+                        break;
+                    }
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.Stopped,
+                    };
                 };
                 done += n;
                 st.data_left -= n;
