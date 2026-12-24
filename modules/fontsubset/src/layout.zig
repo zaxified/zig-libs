@@ -19,6 +19,7 @@
 //! small hostile table cannot make a subset cost much.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 const Bits = std.DynamicBitSetUnmanaged;
 const variation = @import("var.zig");
@@ -522,7 +523,7 @@ fn pack(arena: Allocator, w: *const W, share_top: bool) WriteError![]u8 {
     // tables get one node
     const canon = try arena.alloc(u32, n);
     var nodes: std.ArrayList(Node) = .empty;
-    var interned: std.StringHashMapUnmanaged(u32) = .empty;
+    var interned: keyedhash.StringMap(u32) = .empty;
     var key: std.ArrayList(u8) = .empty;
     var run_end = links.len;
     var i = n;
@@ -2779,4 +2780,30 @@ test "a coverage answers each glyph's index, of a list and of ranges" {
         for (want, 0..) |w, g| try std.testing.expectEqual(w, c.index(@intCast(g)));
         try std.testing.expectEqual(@as(?u16, null), c.index(0xffff));
     }
+}
+
+// `pack` writes equal tables once and finds them by their bytes, which come
+// from the font file.
+test "hash flooding: layout tables that collide do not make packing quadratic" {
+    const n = 2000;
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var w: W = .{ .gpa = arena.allocator() };
+    const root = try w.hole(4 * n);
+    for (0..n) |i| {
+        try w.link32(root + 4 * i, root);
+        // 32 octets whose `std.hash.Wyhash` is one value under every seed, as
+        // the key `pack` makes of them: eight of them equal a constant of the
+        // algorithm where a 16-octet block of the key starts.
+        var table: [32]u8 = @splat('t');
+        std.mem.writeInt(u32, table[0..4], @intCast(i), .little);
+        std.mem.writeInt(u64, table[11..19], 0xe7037ed1a0b428db, .little);
+        try w.buf.appendSlice(w.gpa, &table);
+    }
+    keyedhash.test_compares = 0;
+    const out = try pack(arena.allocator(), &w, true);
+    try std.testing.expectEqual(4 * n + 32 * n, out.len);
+    // Next to none with a keyed table; n^2 / 2 = 2 000 000 in one chain.
+    try std.testing.expect(keyedhash.test_compares < 4 * n);
 }

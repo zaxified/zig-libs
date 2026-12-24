@@ -7,6 +7,7 @@
 //! restart it is asked again.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const machine = @import("machine.zig");
 const record = @import("record.zig");
 const request = @import("request.zig");
@@ -98,7 +99,7 @@ pub fn answered(t: *Txn, now_ms: i64, table: store.Table, item: Pending.Item, ok
 /// Make requests for what is due in `table` and in no request yet.
 pub fn collect(arena: Allocator, io: std.Io, now_ms: i64, m: *Machine, table: store.Table) txn.Error!void {
     var after: ?[]const u8 = null;
-    var pending: std.array_hash_map.String(void) = .empty;
+    var pending: keyedhash.StringArrayMap(void) = .empty;
     for (m.pending.items) |p| if (p.table == table) for (p.items) |i| try pending.put(arena, i.key, {});
     while (true) {
         const page = try m.store.scan(arena, table, "", after, max_per_request);

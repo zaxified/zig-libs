@@ -196,7 +196,7 @@ pub const module_list = [_]Module{
     // strings, the hyphen is fine (cf. the community's "known-folders").
     .{ .name = "security-headers", .libs = &.{"web"}, .deps = &.{ "router", "http" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "cors", .libs = &.{"web"}, .deps = &.{ "router", "http" }, .test_deps = &.{"testkit"}, .loopback = true },
-    .{ .name = "metrics", .libs = &.{"web"}, .deps = &.{ "router", "http", "procnet", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "metrics", .libs = &.{"web"}, .deps = &.{ "router", "http", "procnet", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "validate", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "datefmt", "bech32" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "openapi", .libs = &.{"web"}, .deps = &.{ "router", "http", "jsontext" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "health", .libs = &.{"web"}, .deps = &.{ "router", "http", "jsontext" } },
@@ -372,7 +372,7 @@ pub const module_list = [_]Module{
     .{ .name = "csvstream", .libs = &.{"format"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "csvsafe", .libs = &.{"format"}, .deps = &.{"csvstream"} },
     .{ .name = "numparse", .libs = &.{"format"}, .deps = &.{ "decimal", "localeid" } },
-    .{ .name = "fontsubset", .libs = &.{"format"}, .deps = &.{"brotli"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
+    .{ .name = "fontsubset", .libs = &.{"format"}, .deps = &.{ "brotli", "keyedhash" }, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
     .{ .name = "pdfwrite", .libs = &.{"format"}, .deps = &.{"fontsubset"}, .test_deps = &.{"testkit"} }, // PDF 1.7 writer: text in embedded fonts, lines, images, links, bookmarks
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "xlsx", .libs = &.{"format"}, .deps = &.{ "zipstream", "xml", "datefmt", "csvsafe", "unitext" }, .test_deps = &.{"testkit"} }, // XLSX workbooks, streamed; zipstream: the package; xml: its parts, read; datefmt: the calendar; csvsafe: which texts Excel would take for formulas; unitext: sheet names without case
@@ -399,7 +399,7 @@ pub const module_list = [_]Module{
     .{ .name = "stun", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "opcua", .libs = &.{"net"}, .deps = &.{ "rsa", "x509" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "noise", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "mlkem" }, .test_deps = &.{"testkit"} },
-    .{ .name = "x509", .libs = &.{ "crypto", "net" }, .deps = &.{ "rsa", "slhdsa", "p521", "p256", "netaddr" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} },
+    .{ .name = "x509", .libs = &.{ "crypto", "net" }, .deps = &.{ "rsa", "slhdsa", "p521", "p256", "netaddr", "keyedhash" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} },
     .{ .name = "ocsp", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "p256", "p384", "p521", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "ocspcache", .libs = &.{"crypto"}, .deps = &.{ "ocsp", "http", "x509" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
     .{ .name = "dnssec", .libs = &.{"net"}, .deps = &.{ "dns", "rsa", "p256", "p384", "base32", "ed448" }, .test_deps = &.{"testkit"} },
@@ -469,7 +469,7 @@ pub const module_list = [_]Module{
     .{ .name = "matrix-sas", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-client", .libs = &.{"web"}, .deps = &.{ "http", "matrix-json", "oauthdevice", "wipealloc", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-backup", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "aescbc", "aesct", "bech32", "entropy" }, .test_deps = &.{"testkit"} },
-    .{ .name = "matrix-crypto", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"matrix-client"} }, // aes192: its `ctrXor` over aesct's AES-256; matrix-client (interop only): the way to a homeserver
+    .{ .name = "matrix-crypto", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc", "keyedhash" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"matrix-client"} }, // aes192: its `ctrXor` over aesct's AES-256; matrix-client (interop only): the way to a homeserver
     .{ .name = "omemo", .libs = &.{"crypto"}, .deps = &.{ "x3dh", "doubleratchet", "aescbc", "ct25519", "entropy", "xml", "b64ct" }, .test_deps = &.{"testkit"} },
     .{ .name = "ebpf", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"} },
     .{ .name = "xdp-classifier", .libs = &.{"net"}, .deps = &.{"ebpf"}, .test_deps = &.{"testkit"} },

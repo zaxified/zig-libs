@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** packing the layout tables finds equal ones in a table hashed
+  under a secret key (`keyedhash`). Before, a font file whose GSUB/GPOS/GDEF tables were chosen
+  to collide under the fixed hash of `std` made subsetting take time in the square of their
+  number. Output unchanged. New dependency `keyedhash`. The tests in `layout.zig` now run (the
+  module's test block did not import the file).
 - **2026-12-23** — **ADDITIVE:** `Options.woff2_hmtx` (default off, as fontTools): the WOFF 2.0 transform of
   `hmtx` (§5.4), which leaves out the side bearings that equal their glyph's `xMin`. TrueType only.
 - **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests of the no-panic work limits and of CFF

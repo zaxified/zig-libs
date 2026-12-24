@@ -10,6 +10,7 @@
 //! version, issuer and subject names (self-issued or not) and the extensions.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const policy = @import("policy.zig");
 const fz = @import("fuzz_test.zig");
 
@@ -463,4 +464,52 @@ fn killSubtree(t: *std.ArrayList(TNode), node: *TNode) void {
     node.alive = false;
     const k = (@intFromPtr(node) - @intFromPtr(t.items.ptr)) / @sizeOf(TNode);
     for (t.items) |*x| if (x.alive and x.parent != null and x.parent.? == k) killSubtree(t, x);
+}
+
+// A certificate may list as many policies as its size allows, and the graph
+// and the duplicate check index them by their OIDs' octets.
+test "hash flooding: policy OIDs that collide do not make a certificate quadratic" {
+    const n = 2000;
+    const gpa = std.testing.allocator;
+    const buf = try gpa.alloc(u8, 128 + n * 22);
+    defer gpa.free(buf);
+    var o: Out = .{ .buf = buf };
+    const cert = o.open(0x30);
+    const tbs = o.open(0x30);
+    o.bytes(&.{ 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x30, 0x00 });
+    name(&o, 'A');
+    o.bytes(&.{ 0x30, 0x00 });
+    name(&o, 'B');
+    o.bytes(&.{ 0x30, 0x00 });
+    const x3 = o.open(0xa3);
+    const exts = o.open(0x30);
+    const e_start = o.n;
+    const v = ext(&o, &.{ 0x55, 0x1d, 0x20 }, false);
+    const seq = o.open(0x30);
+    for (0..n) |i| {
+        // 16 octets that `std.hash.Wyhash` sends to one value under every seed:
+        // octets 0..4 and 8..12 are the halves of a constant of the algorithm.
+        const secret: u64 = 0xe7037ed1a0b428db;
+        var oid: [16]u8 = undefined;
+        std.mem.writeInt(u32, oid[0..4], @intCast(secret >> 32), .little);
+        std.mem.writeInt(u32, oid[4..8], @intCast(i), .little);
+        std.mem.writeInt(u32, oid[8..12], @truncate(secret), .little);
+        std.mem.writeInt(u32, oid[12..16], @intCast(i), .little);
+        const info = o.open(0x30);
+        o.oid(&oid);
+        o.close(info);
+    }
+    o.close(seq);
+    o.close(v);
+    o.close(e_start + 4);
+    o.close(exts);
+    o.close(x3);
+    o.close(tbs);
+    o.bytes(&.{ 0x30, 0x00, 0x03, 0x01, 0x00 });
+    o.close(cert);
+
+    keyedhash.test_compares = 0;
+    try policy.check(gpa, &.{buf[0..o.n]}, .{});
+    // About 3 n with a keyed table; n^2 / 2 = 2 000 000 in one chain.
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }
