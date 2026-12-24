@@ -5734,6 +5734,8 @@ fn validHeaderValue(value: []const u8) bool {
 /// The value without the SP and HTAB around it, which are not part of it
 /// (RFC 9110 §5.5).
 inline fn trimValue(value: []const u8) []const u8 {
+    // Almost no value has any, and every response sets some.
+    if (value.len == 0 or (value[0] > ' ' and value[value.len - 1] > ' ')) return value;
     return std.mem.trim(u8, value, " \t");
 }
 

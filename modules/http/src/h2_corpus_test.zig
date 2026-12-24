@@ -49,6 +49,8 @@ const F = hpack.Field;
 /// own answer to HEAD ends with its head, a 1xx a handler sets is a 500, and a
 /// closed stream gets no second RST_STREAM; and a response may stay open while its
 /// request arrives, which changes the sessions with such a `detach` and no other.
+/// Then of those sessions: 192 without the hook end that response, 2 report it when
+/// a stream error took it, 1 resets it for a body longer than its `content-length`.
 const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u64 }{
     .{ .group = "status", .sessions = 348, .all = 0xc9912b7000ab5674, .part = 0x1cef58426ff4b113 },
     .{ .group = "malformed", .sessions = 756, .all = 0x8e63c169120f90d6, .part = 0x896143dc8af557f5 },
@@ -59,8 +61,8 @@ const expected = [_]struct { group: []const u8, sessions: u32, all: u64, part: u
     .{ .group = "resets", .sessions = 2304, .all = 0xbeaf5678c3c6ea75, .part = 0x603f284048438d3d },
     .{ .group = "ends", .sessions = 444, .all = 0xc2c5a973926f5e23, .part = 0xcdecbaa21cbcd679 },
     .{ .group = "limits", .sessions = 852, .all = 0x91fea9ab9234a149, .part = 0xb18a5f5e2ead2adf },
-    .{ .group = "detached", .sessions = 2112, .all = 0xacb3c3575343df29, .part = 0xe092c7b8bd5602db },
-    .{ .group = "random", .sessions = 3000, .all = 0x00720960b3e2f4e9, .part = 0xd570da2fcb6cee7d },
+    .{ .group = "detached", .sessions = 2112, .all = 0x1136a3df71bf1806, .part = 0xa94d262aa9c4d70c },
+    .{ .group = "random", .sessions = 3000, .all = 0x9e434cf3174bdbc5, .part = 0x106a3e38e53d2a96 },
     .{ .group = "threads", .sessions = 400, .all = 0xa9e5ef2a74bf8249, .part = 0x6e8bdebf6dc2bb48 },
 };
 

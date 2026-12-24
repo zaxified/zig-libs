@@ -892,8 +892,10 @@ refuse options without a dispatcher where the connection is made; `abort` an ans
 and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these semantics, made for the test, and
 `http3` over its own server (`http.mux_scenarios`, in test builds only).
 
-**A response left open** (`ResponseWriter.detach`) needs one that has begun; the request may still arrive, because
-whether its end comes with its head is up to the network. Nobody reads the rest. HTTP/3 asks the peer to stop
+**A response left open** (`ResponseWriter.detach`) needs one that has begun, and somebody who goes on with it: without
+`h2_server.Options.on_detached_idle` it ends. The request may still arrive, because
+whether its end comes with its head is up to the network. Nobody reads the rest, but over HTTP/2 it is still held to its
+`content-length` (RFC 9113 section 8.1.1). HTTP/3 asks the peer to stop
 (H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops
 the octets and gives their window back: the connection's always, the stream's until `max_body_bytes` is used up; from
 there the peer waits, and the response goes on. When the response ends first, RST_STREAM(NO_ERROR) follows (RFC 9113

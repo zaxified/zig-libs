@@ -96,7 +96,17 @@ pub const Rest = struct {
     incomplete: bool,
     /// Octets its body may still have by `Options.max_body_bytes`. Null: any.
     allowed: ?u64,
+    /// Octets its declared `content-length` still has to bring. Null: none was
+    /// declared.
+    remaining: ?u64,
 };
+
+/// `Options.server_name` or `alt_svc` as it can go on the wire: without white
+/// space around it. Null when nothing is left, or it holds CR, LF or NUL.
+pub fn usableValue(given: ?[]const u8) ?[]const u8 {
+    const value = std.mem.trim(u8, given orelse return null, " \t");
+    return if (value.len != 0 and h1.isValidFieldValue(value)) value else null;
+}
 
 /// What `Options.on_detached_idle` tells the serve loop to do next.
 pub const IdleVerdict = enum { proceed, close };
@@ -1156,12 +1166,8 @@ pub fn Mux(comptime Session: type) type {
             // `Options.dispatcher`.
             std.debug.assert(Session.inline_handlers or s.gate.threaded);
             s.gate.begun = true;
-            if (s.opts.server_name) |name| {
-                if (!h1.isValidFieldValue(name)) s.opts.server_name = null;
-            }
-            if (s.opts.alt_svc) |v| {
-                if (v.len == 0 or !h1.isValidFieldValue(v)) s.opts.alt_svc = null;
-            }
+            s.opts.server_name = usableValue(s.opts.server_name);
+            s.opts.alt_svc = usableValue(s.opts.alt_svc);
         }
 
         /// Take a request in, once its head is decoded. On success the record owns
@@ -1454,8 +1460,9 @@ pub fn Mux(comptime Session: type) type {
         /// already dead), in which case the caller finishes the response
         /// normally. The request may still be arriving: whether its end came
         /// with the head is the network's doing, not the handler's. The rest of
-        /// it is thrown away. `budget`: what the handler left of the body cap.
-        fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: StreamId, budget: ?u64) bool {
+        /// it is thrown away. `body`: what the handler left of the body cap and of the
+        /// declared length.
+        fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: StreamId, body: *const StreamBody) bool {
             {
                 s.gate.lock();
                 defer s.gate.unlock();
@@ -1474,10 +1481,12 @@ pub fn Mux(comptime Session: type) type {
             defer s.gate.unlock();
             // The owner may have ended the stream since the flush.
             const job = s.jobs.getPtr(id) orelse return false;
-            if (s.gate.threaded and job.rst) return false;
+            if (job.rst) return false;
+            const unread = job.unread().len;
             const rest: Rest = .{
                 .incomplete = !job.complete,
-                .allowed = if (budget) |left| left -| job.unread().len else null,
+                .allowed = if (body.budget) |left| left -| unread else null,
+                .remaining = if (body.remaining) |left| left -| unread else null,
             };
             if (!s.detach(id, rest)) return false;
             if (rest.incomplete and !Session.inline_handlers) s.stopReading(id);
@@ -1518,7 +1527,10 @@ pub fn Mux(comptime Session: type) type {
                 // and does nothing for the others.
                 if (job.rst) {
                     _ = s.abort(id, .internal);
-                } else if (disp != .close and !job.complete and !job.over_cap) {
+                } else if ((disp != .close or !Session.inline_handlers) and !job.complete and !job.over_cap) {
+                    // (HTTP/2 drops the connection at once for `.close`; any
+                    // other owner has the open responses to finish first, and
+                    // would wait for the end of an upload nobody reads.)
                     s.stopReading(id);
                 }
                 // The handler has returned: nothing points into the job any more.
@@ -1830,7 +1842,7 @@ pub fn Mux(comptime Session: type) type {
             // cannot keep one, the flag is ignored and the response ends
             // normally — as `ResponseWriter.detach` documents.
             if (!failed and rw.detached and s.canDetach()) {
-                if (detachJob(s, &framer, rw, id, sb.budget)) return .keep;
+                if (detachJob(s, &framer, rw, id, &sb)) return .keep;
             }
             if (!failed) rw.end() catch {
                 failed = true; // e.g. body ≠ declared Content-Length

@@ -359,9 +359,8 @@ pub const Options = struct {
     /// `Detached` handle, `Detached.flush`, and return `.proceed` once the
     /// socket is (or may be) readable — the loop then does its blocking
     /// read exactly as always. Return `.close` to end the connection with a
-    /// graceful GOAWAY. Without a hook, detached streams still work but new
-    /// bytes for them can only be pushed from inside other streams'
-    /// handlers, which is almost never what a detaching embedder wants.
+    /// graceful GOAWAY. Without a hook nobody could go on with a response left
+    /// open, so `ResponseWriter.detach` has no effect: the response ends.
     on_detached_idle: ?*const fn (?*anyopaque, Detached) IdleVerdict = null,
     /// Passed to `on_detached_idle`. Separate from `context`, which belongs
     /// to the handler.
@@ -667,6 +666,8 @@ const Session = struct {
         allowed: usize,
         /// Stream credit owed and not worth a frame yet.
         unsent: usize,
+        /// Declared `content-length` still to come (§8.1.1); null: none was.
+        remaining: ?u64,
     };
 
     fn deinit(s: *Session) void {
@@ -964,6 +965,7 @@ const Session = struct {
                     h2.encodeRstStream(s.gpa, &s.wire, v.stream_id, v.code) catch
                         return error.Closed;
                     core.dropJob(s, v.stream_id);
+                    s.detachedReset(v.stream_id);
                     s.flushWire() catch return error.Closed;
                     continue; // drain frames buffered behind the bad one
                 }
@@ -1007,7 +1009,7 @@ const Session = struct {
         if (s.openResponse(hd.stream_id)) |open| {
             // Trailers nobody waits for any more.
             hd.headers.deinit(s.gpa);
-            if (hd.end_stream) open.incomplete = false;
+            if (hd.end_stream) _ = s.restCounted(open, 0, true);
             return;
         }
         // After our GOAWAY, a stream above its last-stream-id is one we said
@@ -1102,12 +1104,28 @@ const Session = struct {
     /// Returns whether a frame was staged.
     fn dropRest(s: *Session, d: @FieldType(h2.Event, "data")) bool {
         const open = s.openResponse(d.stream_id) orelse return false;
-        if (d.end_stream) open.incomplete = false;
+        if (!s.restCounted(open, d.data.len, d.end_stream)) return true;
         const n = @min(d.data.len, open.allowed);
         open.allowed -= n;
         open.unsent += n;
         if (!open.incomplete) return false;
         return s.grantRest(open);
+    }
+
+    /// Holds what still comes to the declared length, as `StreamBody` does for a
+    /// handler (§8.1.1). False: the stream was reset for it, `open` is gone.
+    fn restCounted(s: *Session, open: *OpenResponse, n: usize, end: bool) bool {
+        if (end) open.incomplete = false;
+        const left = open.remaining orelse return true;
+        if (n > left or (end and n != left)) {
+            const id = open.id;
+            s.conn.sendRstStream(&s.wire, id, .protocol_error) catch {};
+            s.stageWire() catch {};
+            s.detachedReset(id);
+            return false;
+        }
+        open.remaining = left - n;
+        return true;
     }
 
     fn grantRest(s: *Session, open: *OpenResponse) bool {
@@ -1173,7 +1191,8 @@ const Session = struct {
         }
     }
 
-    /// A peer reset landed on a detached stream: retire it and queue the id
+    /// A detached stream was reset, by the peer or for an error of the peer's:
+    /// retire it and queue the id
     /// for the embedder (`Detached.takeClosed`). No-op for everything else.
     fn detachedReset(s: *Session, id: u31) void {
         for (s.detached.items, 0..) |open, i| {
@@ -1362,9 +1381,9 @@ const Session = struct {
     }
 
     /// Only the single-task engine: with a dispatcher the connection task
-    /// cannot push for a worker's stream.
+    /// cannot push for a worker's stream. And only with somebody to push.
     pub fn canDetach(s: *const Session) bool {
-        return !s.gate.threaded;
+        return !s.gate.threaded and s.opts.on_detached_idle != null;
     }
 
     /// The response of `id` stays open for `Detached`.
@@ -1376,6 +1395,7 @@ const Session = struct {
             // What the handler left unread goes with its record; the connection
             // gets that back in `released`.
             .unsent = if (s.jobs.getPtr(id)) |job| job.unsent + job.owed else 0,
+            .remaining = rest.remaining,
         }) catch return false;
         const open = &s.detached.items[s.detached.items.len - 1];
         if (open.incomplete and s.grantRest(open)) s.stageWire() catch {};

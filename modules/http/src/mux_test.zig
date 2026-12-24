@@ -991,6 +991,142 @@ test "mux: a response left open over HTTP/2, and what still comes of the request
     }
 }
 
+/// One POST over HTTP/2 whose response stays open, then `late`, then a GET.
+const LeftOpen = struct {
+    /// What `on_detached_idle` saw.
+    var closed: ?u62 = null;
+    var open: usize = 0;
+    var calls: u32 = 0;
+    var last: bool = false;
+
+    fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        if (std.mem.eql(u8, req.path, "/last")) {
+            last = true;
+            return rw.writeAll("ok");
+        }
+        _ = Probe.of(req).entered.fetchAdd(1, .release);
+        try rw.writeAll("open, fifteen o");
+        try rw.flush();
+        rw.detach();
+    }
+
+    fn idle(_: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+        calls += 1;
+        while (d.takeClosed()) |id| closed = id;
+        open = d.count();
+        return .proceed;
+    }
+
+    const Setup = struct {
+        fields: []const F = head("POST", "/", &.{}),
+        window: u32 = 65_535,
+        hook: bool = true,
+        /// The request ends with its head.
+        whole: bool = false,
+        late: *const fn (Allocator, *std.ArrayList(u8), u31) anyerror!void,
+    };
+
+    /// The answer to the POST. The GET has to have its own.
+    fn run(arena: Allocator, x: Setup) ![]const u8 {
+        closed = null;
+        open = 0;
+        calls = 0;
+        last = false;
+        var probe: Probe = .{};
+        var opts = h2Options(options(waiting, &probe));
+        opts.handler = site;
+        if (x.hook) opts.on_detached_idle = idle;
+        var peer: Peer = .init(.{ .initial_window_size = x.window });
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const id = try peer.conn.startStream(&peer.wire, x.fields, x.whole);
+        const cut = peer.wire.items.len;
+        try x.late(testing.allocator, &peer.wire, id);
+        const second = try peer.conn.startStream(&peer.wire, get("/last", &.{}), true);
+        const sent = try arena.dupe(u8, peer.wire.items);
+        var buffer: [4096]u8 = undefined;
+        var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+        const text = try (try peer.answer(arena, id, out.written())).text(arena);
+        try testing.expect(last);
+        for (peer.events.items) |ev| {
+            if (ev == .headers and ev.headers.stream_id == second) return text;
+        }
+        return error.NoAnswerToTheLast;
+    }
+
+    const with = struct {
+        fn nothing(_: Allocator, _: *std.ArrayList(u8), _: u31) anyerror!void {}
+        fn tooMuch(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "1234", .{});
+        }
+        fn exactly(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "12", .{});
+            try h2.encodeData(gpa, w, id, "3", .{ .end_stream = true });
+        }
+        fn tooLittle(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "12", .{ .end_stream = true });
+        }
+        fn tooLittleAndTrailers(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeData(gpa, w, id, "12", .{});
+            // A literal field without indexing: "a: b".
+            try h2.encodeHeaders(gpa, w, id, "\x00\x01a\x01b", .{ .end_stream = true });
+        }
+        fn noIncrement(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeWindowUpdate(gpa, w, id, 1);
+            @memset(w.items[w.items.len - 4 ..], 0);
+        }
+        fn creditThenReset(gpa: Allocator, w: *std.ArrayList(u8), id: u31) anyerror!void {
+            try h2.encodeWindowUpdate(gpa, w, id, 5);
+            try h2.encodeRstStream(gpa, w, id, .cancel);
+        }
+    };
+};
+
+test "mux: over HTTP/2 a stream error ends a response left open, and its owner hears of it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const three = head("POST", "/", &.{.{ .name = "content-length", .value = "3" }});
+    const with = LeftOpen.with;
+    for ([_]LeftOpen.Setup{
+        // The declared length holds for a body nobody reads too (RFC 9113 §8.1.1).
+        .{ .fields = three, .late = with.tooMuch },
+        .{ .fields = three, .late = with.tooLittle },
+        .{ .fields = three, .late = with.tooLittleAndTrailers },
+        // One the frame layer finds.
+        .{ .late = with.noIncrement },
+        .{ .late = with.noIncrement, .whole = true },
+    }, 0..) |x, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqualStrings(":status=200 | open, fifteen o | reset malformed", try LeftOpen.run(arena, x));
+        try testing.expectEqual(@as(?u62, 1), LeftOpen.closed);
+        try testing.expectEqual(@as(usize, 0), LeftOpen.open);
+    }
+    try testing.expectEqualStrings(":status=200 | open, fifteen o", try LeftOpen.run(arena, .{ .fields = three, .late = with.exactly }));
+    try testing.expectEqual(@as(usize, 1), LeftOpen.open);
+}
+
+test "mux: over HTTP/2 a stream reset while the last octets before a detach wait for room is not kept" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]bool{ false, true }) |whole| {
+        _ = try LeftOpen.run(arena_state.allocator(), .{ .window = 10, .whole = whole, .late = LeftOpen.with.creditThenReset });
+        try testing.expectEqual(@as(usize, 0), LeftOpen.open);
+    }
+}
+
+test "mux: over HTTP/2 without a hook a response nobody could go on with is ended" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]bool{ false, true }) |whole| {
+        errdefer std.debug.print("whole {}\n", .{whole});
+        const text = try LeftOpen.run(arena_state.allocator(), .{ .hook = false, .whole = whole, .late = LeftOpen.with.nothing });
+        try testing.expectEqualStrings(if (whole) ":status=200 | open, fifteen o | end" else ":status=200 | open, fifteen o | end | stop", text);
+    }
+}
+
 test "mux: what a request no longer takes is dropped" {
     var probe: Probe = .{};
     var threads: Threads = .{};

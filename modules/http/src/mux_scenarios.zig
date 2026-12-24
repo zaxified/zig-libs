@@ -243,6 +243,10 @@ pub const set = struct {
         o.alt_svc = "h3=\":443\"";
         o.server_name = "s";
     }
+    pub fn padded(o: *mux.Options) void {
+        o.alt_svc = "\th3=\":443\" ";
+        o.server_name = " s\t";
+    }
     pub fn connect(o: *mux.Options) void {
         o.allow_connect = true;
     }
@@ -266,6 +270,7 @@ pub const scenarios = [_]Scenario{
     .{ .name = "an encoding nobody decodes", .fields = head("POST", "/", &.{.{ .name = "content-encoding", .value = "br" }}), .body = &.{"x"}, .handler = handlers.unreachable_, .want = ":status=415 content-type=text/plain content-length=23 | Unsupported Media Type\n | end" },
     .{ .name = "white space around values", .fields = get("/", &.{}), .handler = handlers.padded, .want = ":status=200 x-one=a b x-two= set-cookie=c=1 x-three=s x-four=l trailer=x-end | body | x-end=3 | end" },
     .{ .name = "alt-svc and server", .fields = get("/", &.{}), .handler = handlers.noContent, .set = set.altSvc, .want = ":status=204 server=s alt-svc=h3=\":443\" | end" },
+    .{ .name = "the same with white space around them", .fields = get("/", &.{}), .handler = handlers.noContent, .set = set.padded, .want = ":status=204 server=s alt-svc=h3=\":443\" | end" },
     .{ .name = "the server's own answers carry them too", .fields = get("/%00", &.{}), .handler = handlers.unreachable_, .set = set.altSvc, .want = ":status=400 server=s alt-svc=h3=\":443\" content-type=text/plain content-length=12 | Bad Request\n | end" },
     .{ .name = "an error before the head", .fields = get("/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
     .{ .name = "HEAD, a request the server refuses", .fields = head("HEAD", "/%00", &.{}), .handler = handlers.unreachable_, .want = ":status=400 content-type=text/plain content-length=12 | end" },
