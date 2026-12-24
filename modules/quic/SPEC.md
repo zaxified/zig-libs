@@ -714,7 +714,8 @@ to the next call of the endpoint. That is why `get` is asked again.
 
 **A full socket never makes the driver spin.** `hold` puts the connection at the end of a second list and takes its deadline away;
 until `writable` neither datagrams, nor its timer, nor `wake` give it a turn, and `nextTimeout` counts the others only: null when all
-are held. After `writable` those held come first, in the order in which they found the socket full. What is not sent stays in the connection: a driver that
+are held. After `next` gave null it is always in the future, also when the time to close is over and nobody asked `closed`: a driver that sleeps until it
+never comes back to find nothing done. After `writable` those held come first, in the order in which they found the socket full. What is not sent stays in the connection: a driver that
 got a batch out of `transmit` and could not send it keeps it, and sends it before it calls `writable`.
 
 **Turns are fair.** A connection stands in line once, however much came for it; `wake` puts it behind all others; and each `next` first lets
@@ -767,7 +768,7 @@ client forgotten (`Junk`): that is how junk leaves nothing behind without being 
 |---|---|---|---|
 | 2 | Initials from any number of addresses | before `accept`: `max_waiting` clients of 4 chunks, 512 KiB. Then `Config.retry_from` (1,000 handshakes or 32 MiB): only clients that come back from a Retry; `drop_from` (4,000 or 128 MiB): none | a Retry; silence |
 | 2 | 0-RTT behind each Initial, up to `max_data` for every connection | `retry_from.octets`, never passed by 0-RTT: before each datagram that has some, what handshakes hold and the most this one may make them hold (2,560 octets for four of its own: a stream with a chunk; 770,560 for 1,200) have to fit, or its 0-RTT packets are made unreadable and the rest of it counts | its client sends it again after the handshake; `Stats.dropped_early` |
-| 2 | everything else a half-open connection takes: 4 packets kept, 16 KiB of CRYPTO with a gap | 16.1 KiB after `accept` (measured), 32.6 before. These are not dropped, or nobody would come through; so both numbers of octets say when no more is taken in, and at the worst moment there are `drop_from.octets` and 16.1 KiB for each handshake: 191 MB with the defaults. `Stats.half_open` says what is held then, every octet of it | the handshake's own time, 10 s |
+| 2 | everything else a half-open connection takes: 4 packets kept, 16 KiB of CRYPTO with a gap | 16.1 KiB after `accept` (measured), 32.6 before. These are not dropped, or nobody would come through; so both numbers of octets say when no more is taken in, and at the worst moment there are `drop_from.octets` and 16.1 KiB for each handshake (→ *What it costs*). `Stats.half_open` says what is held then, every octet of it | the handshake's own time, 10 s |
 | 2 | real addresses | `max_connections` | CONNECTION_REFUSED for who has proved its address, within the rate; silence for others |
 | 12, 13 | connection IDs retired as fast as they come | one new one for each, 4 at once, no memory; the connection counts them as useless frames | PROTOCOL_VIOLATION |
 | 18 | two endpoints made to answer each other | a Version Negotiation is never answered; a reset is shorter than its cause, so at most 21 in a row; `answers_per_second` (100), counted for each kind alone | silence, `Stats.unsaid` |
@@ -823,8 +824,23 @@ it is there for.
 |---|---|
 | tables, allocated at the start | 205 octets for each of `max_connections`, 190 to 250 as the table of names is a power of two |
 | an idle connection, with everything in the numbers | 7,957 octets at the server, 7,948 at the client, and the tables |
+| **handshakes at the worst moment, all together** | **200 MB (191 MiB)**: 128 MiB of `drop_from.octets` and 4,000 times 16.1 KiB that those taken in may still grow by. Clients that wait are 0.5 MiB more |
+| **100,000 connections** | **0.8 GB idle**, their tables included; 1.1 GB in the benchmark below, probably because its clients went away before they acknowledged the last packets |
 | allocator calls of a handshake, once the pool and the spare connections are warm | 16 at the server, 16 at the client |
 | allocator calls for a packet | 0.17 sent, 0.03 received (a megabyte of 869 packets: 151 and 26, most of them for tables that grow and shrink) |
+
+Time (`zig build bench-quic`, `BENCH_ENDPOINT=100,100000`; ReleaseFast, i7-7920HQ, three cores set apart, 2026-12-24, best of 3; connections drawn at random):
+
+| | 100 connections | 100,000 |
+|---|--:|--:|
+| routing alone: the connection of a connection ID | 27 ns, 98 cycles | 138 ns, 502 cycles |
+| a datagram of 60 octets that does not authenticate, and the turn it gives: `receive`, `next`, `get`, `transmit`, `rearm` | 184 ns | 902 ns |
+| a datagram for nobody: three searches, no reset within the rate | 83 ns | 190 ns |
+| `nextTimeout` | 2.7 ns | 2.7 ns |
+| another deadline for one connection, in the heap | 18 ns | 34 ns |
+
+Nothing walks over connections: a search for a name nobody has looks at eight places on average in a table as full as it gets, with 3,000 rows and with 96,000 (a test counts them). What is left between the
+columns is supposed to be cache misses, which were not measured: the 100,000 connections of this benchmark hold 1.1 GB, and each one is drawn at random.
 
 ### What paths and sockets will add, and where
 

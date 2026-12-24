@@ -75,33 +75,36 @@ test "routes: a quarter is free, and coming and going does not wear it out" {
         defer t.deinit(testing.allocator);
         try testing.expect(t.places.len * 3 >= rows * 4 and t.places.len > rows and t.places.len <= 2 * (rows + rows / 3 + 1));
     }
-    const n = 3000;
-    var t: Routes = try .init(testing.allocator, n, .{ .bytes = @splat(3) });
-    defer t.deinit(testing.allocator);
-    var next: u64 = 0;
-    const hashOf = struct {
-        fn f(x: *const Routes, i: u64) u32 {
-            return x.ofCid(std.mem.asBytes(&i));
+    // As full as they get, one large and one small.
+    for ([_]u64{ 3000, 96_000 }) |n| {
+        var t: Routes = try .init(testing.allocator, @intCast(n), .{ .bytes = @splat(3) });
+        defer t.deinit(testing.allocator);
+        var next: u64 = 0;
+        const hashOf = struct {
+            fn f(x: *const Routes, i: u64) u32 {
+                return x.ofCid(std.mem.asBytes(&i));
+            }
+        }.f;
+        while (next < n) : (next += 1) t.insert(hashOf(&t, next), .{ .row = .own0, .slot = @intCast(next) });
+        var steps: [2]usize = undefined;
+        for (&steps) |*s| {
+            routes_mod.test_steps = 0;
+            for (0..2000) |i| {
+                var it = t.search(hashOf(&t, 1 << 40 | i));
+                while (it.next()) |_| {}
+            }
+            s.* = routes_mod.test_steps;
+            // Many more rows than there is room for, one after another.
+            for (0..@max(60_000, n)) |_| {
+                t.remove(hashOf(&t, next - n), .{ .row = .own0, .slot = @intCast(next - n) });
+                t.insert(hashOf(&t, next), .{ .row = .own0, .slot = @intCast(next) });
+                next += 1;
+            }
         }
-    }.f;
-    while (next < n) : (next += 1) t.insert(hashOf(&t, next), .{ .row = .own0, .slot = @intCast(next) });
-    var steps: [2]usize = undefined;
-    for (&steps) |*s| {
-        routes_mod.test_steps = 0;
-        for (0..2000) |i| {
-            var it = t.search(hashOf(&t, 1 << 40 | i));
-            while (it.next()) |_| {}
-        }
-        s.* = routes_mod.test_steps;
-        // Twenty times as many rows as there is room for, one after another.
-        for (0..20 * n) |_| {
-            t.remove(hashOf(&t, next - n), .{ .row = .own0, .slot = @intCast(next - n) });
-            t.insert(hashOf(&t, next), .{ .row = .own0, .slot = @intCast(next) });
-            next += 1;
-        }
+        // Load 0.73: about eight places for a name nobody has (Knuth: (1 + 1/(1-a)^2)/2),
+        // however large the table is.
+        try testing.expect(steps[0] < 2000 * 12 and steps[1] < 2000 * 12);
     }
-    // Load 0.73: about eight places for a name nobody has (Knuth: (1 + 1/(1-a)^2)/2).
-    try testing.expect(steps[0] < 2000 * 12 and steps[1] < 2000 * 12);
 }
 
 test "routes: a name's kind, length, address and port all count" {
