@@ -1617,8 +1617,10 @@ test "no memory while a section is read" {
                 // With a table: a section that waits for it.
                 const request = if (limits.qpack_max_table_capacity == 0) try message(&bytes, &get, null) else blocked_head;
                 try h.write(.client, id, request);
-                try h.write(.client, encoder, if (limits.qpack_max_table_capacity == 0) "" else instructions);
+                // The section is looked at before its table has come, and again after.
                 failing.left = index;
+                try h.run();
+                try h.write(.client, encoder, if (limits.qpack_max_table_capacity == 0) "" else instructions);
                 try h.run();
                 if (!failing.failed) break;
                 // Either the request is there, or the session said why not.
