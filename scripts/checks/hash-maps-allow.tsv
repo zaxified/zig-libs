@@ -40,7 +40,7 @@ modules/loopix/src/adversary.zig	2	node and message ids of the simulation under 
 modules/matrix-crypto/src/harness.zig	5	test support: the model of a homeserver
 modules/mcp/src/skills.zig	3	paths and URIs of the server's own skill files
 modules/mcp-http/src/root.zig	1	session ids the server generates; a request only looks up
-modules/metrics/src/root.zig	3	open: family names are the program's, but the set of emitted label values holds whatever the samples carry; 1 not looked at yet
+modules/metrics/src/root.zig	2	label values in Family.index may carry what a client sent, bounded: max_series_per_family (10 000, about 17 us a lookup then; std StringHashMap, ReleaseSafe); the reference client hashes without a key too, and a keyed index cost +49 % on Vec.with (SPEC); the other map holds family names the program registers
 modules/mqtt/src/broker.zig	1	addresses of the subscriptions' owners (program memory)
 modules/oauthdevice/src/root.zig	1	members of the authorization server's answer, at most max_response (256 KiB)
 modules/ocspcache/src/root.zig	1	SHA-256 of the certificates the application staples, bounded: max_entries (64)

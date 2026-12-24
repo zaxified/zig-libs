@@ -141,6 +141,14 @@ sorted; `error.InvalidBuckets` instead of silent strip/panic.
 - **Cardinality limits.** `Registry.max_label_value_len` (default 4096 B) and `Registry.max_series_per_family` (default
   10 000) refuse a new series with `error.LabelValueTooLong` / `error.TooManySeries` (checked on a lookup miss only, so
   existing series keep working; `delete` frees a slot).
+- **Keeping cardinality low is the application's duty, and a label value from a client is not to be taken unchecked.**
+  A family's index hashes label values with `std`'s fixed hash, so a client whose input becomes a label value can
+  compute values that share one probe chain. `max_series_per_family` (10 000) bounds that: the worst case is a lookup
+  of about 17 µs under the registry lock instead of tens of ns, not growth without end. Map the value to a known set
+  before `with`, or lower the cap. (17 µs: the mean of inserting and looking up 10 000 strings that share their low
+  bits in `std.StringHashMapUnmanaged`, ReleaseSafe, Intel i7-7920HQ, machine not quiet; not measured on the family
+  index itself.) client_golang hashes label values without a key as well; keying the index was measured and left out
+  (Backlog). A collector's duplicate check is keyed.
 
 ## Threat model / out of scope
 Not a security primitive — does not authenticate scrapers; front `Endpoint` with your own
@@ -259,6 +267,12 @@ network policy) rather than gating the whole router with `.all`.
 - **A metrics-owned auth wrapper**: `aaa-gate` is the module for that (see *Threat model*).
 
 ## Backlog / deferred
+
+- **A keyed family index: measured 2026-12-23, left out.** `Family.index` with a context that holds a per-family
+  `keyedhash.Key` and hashes each label value with SipHash-1-3, folded in order. `Vec.with` with two labels went from
+  about 30 to about 45 ns: bench row `counter_vec` 122.1 -> 182.4 µs for 4096 calls (+49 %, 4 rounds of each build in
+  turns, shielded cores, spread about 1 %), 0.95 -> 1.42x of VictoriaMetrics/metrics, which is over what the speed
+  grade allows. Worth another look with a keyed hash that costs a few ns, or if the series cap has to be raised far.
 
 - **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** The set of label values already emitted holds what the samples carry; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 None open.
