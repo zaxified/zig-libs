@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** more tests of the session: refused
+  early data, ends of streams and connections, the clocks, lack of memory, and the
+  field and message parsers at their bounds.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `Session` loses statements that
   changed nothing: its own timer and queue counter (`next` and `nextDeadline` now read
   the clocks of the streams alone), and state set again where it already stood.

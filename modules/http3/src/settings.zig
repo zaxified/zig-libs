@@ -99,3 +99,18 @@ test "what is written reads back, and what HTTP/2 had is refused" {
     try t.expectError(error.TooMany, parse(&wide));
     _ = try parse(wide[0 .. 3 * max_entries]);
 }
+
+test "a setting at its default is left out, and a greased one is sent" {
+    var out: [max_written_len]u8 = undefined;
+    // MAX_FIELD_SECTION_SIZE 100 and one reserved identifier with 0; nothing about a table.
+    const written = write(&out, .{ .max_field_section_size = 100, .qpack_max_table_capacity = 0, .qpack_blocked_streams = 0 });
+    var at: usize = 0;
+    var pairs: usize = 0;
+    while (at < written.len) : (pairs += 1) {
+        const id = try quic.varint.read(written[at..]);
+        at += id.len;
+        try std.testing.expect(id.value != id_qpack_max_table_capacity and id.value != id_qpack_blocked_streams);
+        at += (try quic.varint.read(written[at..])).len;
+    }
+    try std.testing.expectEqual(@as(usize, 2), pairs);
+}

@@ -38,6 +38,7 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("session_test.zig");
     _ = @import("session_bound_test.zig");
+    _ = @import("session_state_test.zig");
     _ = @import("session_fuzz_test.zig");
     _ = @import("session_bench_test.zig");
     _ = @import("session_vectors_test.zig");

@@ -31,14 +31,14 @@ fn pattern(out: []u8, seed: u8) []u8 {
 }
 
 /// A server session and a bare client with its control stream.
-fn serverAlone(comptime T: type, h: *Harness(T), limits: Limits, config: T.Config) !void {
+pub fn serverAlone(comptime T: type, h: *Harness(T), limits: Limits, config: T.Config) !void {
     try h.init(gpa, .{ .client = null, .server = limits, .config = config });
     _ = try h.control(.client);
     try h.run();
 }
 
 /// A bare client opens a request stream and writes `bytes` on it.
-fn rawRequest(comptime T: type, h: *Harness(T), bytes: []const u8, fin: bool) !StreamId {
+pub fn rawRequest(comptime T: type, h: *Harness(T), bytes: []const u8, fin: bool) !StreamId {
     const id = try h.open(.client, .bidi);
     try h.write(.client, id, bytes);
     if (fin) h.finish(.client, id);
@@ -161,12 +161,12 @@ test "row 23: a field section too large, by its size, its count and its declared
 }
 
 /// Counts what is held.
-const Counting = struct {
+pub const Counting = struct {
     inner: std.mem.Allocator,
     held: usize = 0,
     peak: usize = 0,
 
-    fn allocator(c: *Counting) std.mem.Allocator {
+    pub fn allocator(c: *Counting) std.mem.Allocator {
         return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
     fn moved(c: *Counting, from: usize, to: usize) void {
@@ -578,7 +578,7 @@ test "writable is told in the order of the priorities" {
 
 // ── QPACK's dynamic table and blocked streams ───────────────────────────────
 
-const table_limits: Limits = .{ .qpack_max_table_capacity = 4096, .qpack_max_blocked_streams = 16, .encoder_table_capacity = 4096 };
+pub const table_limits: Limits = .{ .qpack_max_table_capacity = 4096, .qpack_max_blocked_streams = 16, .encoder_table_capacity = 4096 };
 
 test "both sides with a dynamic table" {
     inline for (both) |T| {
@@ -612,9 +612,9 @@ test "both sides with a dynamic table" {
 }
 
 /// GET https a /, and one field from the dynamic table's first entry.
-const blocked_head = "\x01\x09\x02\x00\xd1\xd7\x50\x01a\xc1\x80";
+pub const blocked_head = "\x01\x09\x02\x00\xd1\xd7\x50\x01a\xc1\x80";
 /// Set the capacity to 4096, then insert `x: y`.
-const instructions = "\x3f\xe1\x1f\x41x\x01y";
+pub const instructions = "\x3f\xe1\x1f\x41x\x01y";
 
 test "a section that waits for its table entry, with a body and the end behind it" {
     inline for (both) |T| {
@@ -922,7 +922,9 @@ test "HEAD, 204 and 304 answers carry a length and no body; interim answers come
 /// A request with a body and its answer; every error of memory is one the session may report.
 fn exchange(comptime T: type, failing: std.mem.Allocator, limits: Limits) !void {
     var h: Harness(T) = undefined;
-    try h.init(gpa, .{ .client = limits, .server = limits, .session_gpa = failing });
+    var config: T.Config = .{};
+    if (@hasField(T.Config, "luck")) config.luck = false;
+    try h.init(gpa, .{ .client = limits, .server = limits, .session_gpa = failing, .config = config });
     defer h.deinit();
     try h.run();
     const id = h.ses(.client).request(h.t(.client), &(post ++ [_]Field{field("x-a", "a repeated value")}), false, h.now) catch |err| switch (err) {
@@ -945,6 +947,11 @@ fn exchange(comptime T: type, failing: std.mem.Allocator, limits: Limits) !void 
         else => return err,
     };
     try h.run();
+    // A memory error that was swallowed would leave the request half done with no one told.
+    if (h.end(.server).closed != null or h.end(.client).closed != null) return;
+    try testing.expectEqualStrings("up", h.seen(.server, id).body.items);
+    try testing.expectEqualStrings("down", h.seen(.client, id).body.items);
+    try testing.expect(h.seen(.client, id).ended and h.seen(.server, id).ended);
 }
 
 test "no memory, at every step" {

@@ -101,6 +101,9 @@ const Message = union(enum) {
 };
 
 pub const SocketModel = struct {
+    /// Calls of `peek` and `write` since `event`: a loop of the caller that does not end is a
+    /// failure here, not a hang.
+    calls: u32 = 0,
     pair: *Pair,
     side: Side,
     /// Streams we opened, how many we may, and what is owed about it.
@@ -183,6 +186,7 @@ pub const SocketModel = struct {
     }
 
     pub fn event(m: *SocketModel) ?transport.Event {
+        m.calls = 0;
         defer m.spoil();
         m.clock += 1;
         if (m.told) return null;
@@ -356,7 +360,13 @@ pub const SocketModel = struct {
         return id;
     }
 
+    fn called(m: *SocketModel) void {
+        m.calls += 1;
+        if (m.calls > 100_000) @panic("a loop over the transport does not end");
+    }
+
     pub fn peek(m: *SocketModel, id: StreamId) transport.ReadError!transport.Readable {
+        m.called();
         m.spoil();
         if (m.own_close) return error.UnknownStream;
         const s = m.find(id) orelse return error.UnknownStream;
@@ -402,6 +412,7 @@ pub const SocketModel = struct {
     }
 
     pub fn write(m: *SocketModel, id: StreamId, bytes: []const u8) transport.WriteError!usize {
+        m.called();
         defer m.spoil();
         const h = try m.target(id);
         if (h.finished) return error.Finished;

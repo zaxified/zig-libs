@@ -224,3 +224,24 @@ test "messages that are malformed" {
         try t.expectError(error.Malformed, check(.trailers, &.{e}));
     }
 }
+
+test "requests and responses at the edges of what is allowed" {
+    const t = std.testing;
+    const base = [_]qpack.Field{ fld(":method", "GET"), fld(":scheme", "https"), fld(":authority", "a"), fld(":path", "/!~") };
+    _ = try check(.request, &base);
+    try t.expectEqual(@as(u16, 100), (try check(.response, &.{fld(":status", "100")})).status);
+    // Nineteen digits, each of them up to 9.
+    const long = base ++ [_]qpack.Field{fld("content-length", "9999999999999999999")};
+    try t.expectEqual(@as(?u64, 9999999999999999999), (try check(.request, &long)).content_length);
+    const bad = [_][4]qpack.Field{
+        .{ fld(":method", ""), base[1], base[2], base[3] },
+        .{ fld(":method", "G T"), base[1], base[2], base[3] },
+        .{ base[0], fld(":scheme", "ht tp"), base[2], base[3] },
+        .{ base[0], base[1], base[2], fld(":path", "/a b") },
+        .{ base[0], base[1], base[2], fld(":path", "/a\x7f") },
+        .{ base[0], base[1], fld(":authority", "a\x7f"), base[3] },
+    };
+    for (bad) |fields| try t.expectError(error.Malformed, check(.request, &fields));
+    const two_hosts = base ++ [_]qpack.Field{ fld("host", "a"), fld("host", "a") };
+    try t.expectError(error.Malformed, check(.request, &two_hosts));
+}

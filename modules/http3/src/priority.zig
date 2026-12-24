@@ -171,3 +171,26 @@ test "urgency and incremental, the rest ignored, no dictionary no priority" {
         try t.expectEqual(p, parse(format(&buf, p)).?);
     };
 }
+
+test "values at the edges of what a structured field allows" {
+    const t = std.testing;
+    // Nothing but spaces is no member, which is not a fault.
+    try t.expectEqual(Priority{}, parse("  ").?);
+    try t.expectEqual(Priority{ .urgency = 1 }, parse("u=1 ").?);
+    for ([_][]const u8{
+        "a=123456789012345, u=2", // an integer of 15 digits
+        "a=1.123, u=2", // three digits behind the point
+        "a=123456789012.5, u=2", // twelve before it
+        "a=\" ~\", u=2", // the first and last character of a string
+    }) |good| try t.expectEqual(Priority{ .urgency = 2 }, parse(good).?);
+    for ([_][]const u8{
+        "a=1234567890123456",
+        "a=99999999999999999999999999",
+        "a=1.1234",
+        "a=1234567890123.5",
+        "a=\"\x1f\"",
+        "a=\"\x7f\"",
+        "a=(1\"b\")",
+        "a=:a!:",
+    }) |bad| try t.expectEqual(@as(?Priority, null), parse(bad));
+}

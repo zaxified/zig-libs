@@ -263,9 +263,13 @@ pub fn Harness(comptime T: type) type {
                             progress = true;
                             own.handle(q, ev, h.now);
                         }
+                        var told: u32 = 0;
                         while (own.next(q, h.now)) |ev| {
                             progress = true;
                             try h.take(side, ev);
+                            // A session that tells the same again and again must not hang a test.
+                            told += 1;
+                            if (told > 10_000) return error.EventsNeverEnd;
                         }
                         if (e.read and e.slow != 0) {
                             // One portion a turn, after the events.
@@ -298,6 +302,26 @@ pub fn Harness(comptime T: type) type {
                 if (idle == 3) return;
             }
             return error.NeverEnds;
+        }
+
+        /// Moves octets and serves one side only: the other side's session is not called.
+        pub fn only(h: *Self, side: Side) !void {
+            const q = h.t(side);
+            for (0..100) |_| {
+                _ = h.pair.step();
+                if (h.end(side).session == null) {
+                    while (q.event()) |ev| try h.rawEvent(side, ev);
+                    _ = try h.drain(side);
+                    continue;
+                }
+                while (q.event()) |ev| h.ses(side).handle(q, ev, h.now);
+                var told: u32 = 0;
+                while (h.ses(side).next(q, h.now)) |ev| {
+                    try h.take(side, ev);
+                    told += 1;
+                    if (told > 10_000) return error.EventsNeverEnd;
+                }
+            }
         }
 
         /// Lets `ns` pass, then runs.
