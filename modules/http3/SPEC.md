@@ -334,6 +334,16 @@ what it sends all the same nor its reset touches the response.
   allocation failure at every step; memory.
 - `session_fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-session`). A long run belongs to the built binary:
   the build runner stops reading a test's error output, and the driver's progress fills the pipe.
+- `server_test`, `server_state_test`, `server_bounds_test`: `ServerConnection` over both transports, state by state,
+  each clock and each bound, allocation failure at every step.
+- `server_scenarios_test`: the scenarios of `http.mux_scenarios`, each beside a real HTTP/2 run of the same request; what
+  the handler saw and what the client got are compared, not written down.
+- `server_fuzz_test` (driver `HTTP3_FUZZ`, harness `http3-server`): a seed draws the bounds, the requests, what their
+  handlers do and the order of every step, handlers one at a time (`baton`), an owner that sleeps until something wakes
+  it. Beside the sums and the octets it checks that no request starts twice, that none starts that was rejected, and that
+  nothing is owed when the owner is told to sleep without a limit.
+- `server_stress_test`: handlers on threads that run at once; `HTTP3_STRESS=<n>` makes it longer.
+- `server_bench_test`: see "Cost of the server".
 - `session_vectors_test`: frames of quic-go's client and server, recorded by `tools/go_vectors`.
 - `transport_test`: a type with every function passes; for each function a type in which only that one is wrong is
   refused with its name (`contractError` returns the message, so nothing has to fail to compile); names and imports of
