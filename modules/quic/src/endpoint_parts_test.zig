@@ -307,6 +307,24 @@ test "token: the layout, sealed with a second implementation of the AEAD" {
     std.crypto.aead.chacha_poly.XChaCha20Poly1305.encrypt(want[25..54], &tag, &body, &ad, @splat(3), key_a);
     want[54..70].* = tag;
     try testing.expectEqualSlices(u8, &want, &retryToken(&client, &scid, noon));
+    // Somebody with the key who says 200 octets does not get a connection ID of 200.
+    body[8] = 200;
+    std.crypto.aead.chacha_poly.XChaCha20Poly1305.encrypt(want[25..54], &tag, &body, &ad, @splat(3), key_a);
+    want[54..70].* = tag;
+    const v = token.verify(&want, .{ .now = &key_a, .before = null }, &client, &scid, noon);
+    try testing.expectEqual(@as(usize, 20), v.retry.slice().len);
+    // The other kind, for the network of an IPv6 address.
+    const six: [16]u8 = "a network, else.".*;
+    var ad6: [18]u8 = @splat(0);
+    ad6[0..2].* = .{ 2, 6 };
+    ad6[2..10].* = six[0..8].*;
+    var end: [8]u8 = undefined;
+    std.mem.writeInt(i64, &end, noon + 24 * 3600, .big);
+    var want6: [49]u8 = undefined;
+    want6[0] = 2;
+    want6[1..25].* = @splat(4);
+    std.crypto.aead.chacha_poly.XChaCha20Poly1305.encrypt(want6[25..33], want6[33..49], &end, &ad6, @splat(4), key_a);
+    try testing.expectEqualSlices(u8, &want6, &newToken(&v6(six, 5000), noon));
 }
 
 test "token: a reset token is HMAC-SHA256 of the connection ID, cut to 16 octets" {
@@ -335,7 +353,7 @@ test "answers: Version Negotiation names our versions and one that nobody speaks
             var it = p.iterator();
             const grease = it.next().?;
             try testing.expectEqual(@as(u32, 0x0a0a0a0a), grease & 0x0f0f0f0f);
-            try testing.expect(grease != theirs);
+            try testing.expect(grease == if (theirs == reserved) reserved ^ 0x10000000 else reserved);
             try testing.expectEqual(@as(?u32, 1), it.next());
             try testing.expectEqual(@as(?u32, 0x6b3343cf), it.next());
             try testing.expectEqual(@as(?u32, null), it.next());
@@ -431,4 +449,26 @@ test "endpoint: an Initial opens with the keys of the connection ID it carries, 
         buf = sent;
         try testing.expect(!KeyRing.opensAlone(version, dcid, buf[0 .. w.pn_offset + packet.min_protected_len - 1], w.pn_offset));
     };
+}
+
+test "endpoint: what is allocated is counted through every call of an allocator" {
+    var memory: [4096]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&memory);
+    var count: @FieldType(@import("endpoint.zig").Endpoint, "count") = .{ .child = fixed.allocator() };
+    const a = count.allocator();
+    var x = try a.alloc(u8, 100);
+    try testing.expectEqual(@as(usize, 100), count.live);
+    try testing.expect(a.resize(x, 300));
+    x.len = 300;
+    try testing.expectEqual(@as(usize, 300), count.live);
+    x = a.remap(x, 250).?;
+    try testing.expectEqual(@as(usize, 250), count.live);
+    // Not possible, and nothing changes.
+    try testing.expect(!a.resize(x, 5000));
+    try testing.expect(a.remap(x, 5000) == null);
+    try testing.expectError(error.OutOfMemory, a.alloc(u8, 5000));
+    try testing.expectEqual(@as(usize, 250), count.live);
+    a.free(x);
+    try testing.expectEqual(@as(usize, 0), count.live);
+    try testing.expectEqual(@as(u64, 1), count.calls);
 }

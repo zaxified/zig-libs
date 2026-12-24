@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** tests of `quic.Endpoint` for what no test noticed the absence of (mutation):
+  names and reset tokens whose hashes collide, seeds and nonces that differ, sizes at their limits, what a call
+  allocates while another handshake is measured, the counters. Two checks that said something twice are gone.
 - **2026-12-24** — **Fix**, `quic.Endpoint` (before its first release): a handshake goes on when the group of workers changes in the
   middle of it. An Initial that names another worker is tried with the keys of a new client, and handed over if they do
   not fit; before, the worker it arrived at took it for a new client, and a handshake that had lost a packet failed after

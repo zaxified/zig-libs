@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-23 · mutation 2026-12-23 (1990/2059, 69 eq) · src 9bf0a8f9a5a71e97
 
-**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver)
+**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 9,000 seeds, each label reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
 
 **Performance:** not measured
 
@@ -25,7 +25,7 @@ connection has one path.
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
 | [ngtcp2](https://github.com/ngtcp2/ngtcp2) — **reference** | C | MIT | not recorded | v1.27.0 | A whole sans-I/O transport: recovery, congestion control, streams, connection; TLS behind callbacks. Used by curl. |
-| [quinn](https://github.com/quinn-rs/quinn) (quinn-proto) | Rust | MIT OR Apache-2.0 | not recorded | — | The API model: `poll_transmit`, `poll_timeout`, `poll`. |
+| [quinn](https://github.com/quinn-rs/quinn) (quinn-proto) | Rust | MIT OR Apache-2.0 | not recorded | — | The API model: an `Endpoint` that finds the connection of a datagram, and `poll_transmit`, `poll_timeout`, `poll`. |
 | [quic-go](https://github.com/quic-go/quic-go) | Go | MIT | not recorded | v0.60.0 | A whole transport with HTTP/3; DATAGRAM. |
 | [quiche](https://github.com/cloudflare/quiche) | Rust | BSD-2 | not recorded | — | `recv`/`send` transport with HTTP/3. |
 | [s2n-quic](https://github.com/aws/s2n-quic), msquic | Rust, C | Apache-2.0, MIT | not recorded | — | Whole transports with their own threading model. |
@@ -241,7 +241,7 @@ Packet headers are not authenticated: no `packet.Error` closes a connection, the
 buffer against an octet array, send buffer against an octet list with random loss and acknowledgement),
 `streams_test` (each rule and bound, memory with a counting allocator, allocation failure at every step),
 `streams_fuzz_test` (driver `QUIC_FUZZ`: `quic-streams-frames`, random stream frames against an exact model;
-`quic-streams-pair`, two ends over a queue that loses, duplicates and reorders). Those of the recovery are listed
+`quic-streams-pair`, two ends over a queue that loses, duplicates and reorders). Those of the recovery, of the connection and of the endpoint are listed
 there. The card's `**Audit:**` line is the
 current mutation score.
 

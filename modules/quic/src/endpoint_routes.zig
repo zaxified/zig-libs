@@ -97,9 +97,9 @@ pub const Routes = struct {
         return t.of(4, "", remote);
     }
 
-    /// The kind first and the length last, so no two names give the same octets.
+    /// The kind comes first, and says whether there is an address: no two names give the same octets.
     fn of(t: *const Routes, kind: u8, name: []const u8, remote: ?*const Address) u32 {
-        var buf: [1 + types.max_cid_len + 18 + 1]u8 = undefined;
+        var buf: [1 + types.max_cid_len + 18]u8 = undefined;
         buf[0] = kind;
         const n: usize = @min(name.len, types.max_cid_len);
         @memcpy(buf[1..][0..n], name[0..n]);
@@ -108,8 +108,7 @@ pub const Routes = struct {
             addressOctets(buf[at..][0..18], r);
             at += 18;
         }
-        buf[at] = @truncate(n);
-        return @truncate(t.key.hash(buf[0 .. at + 1]));
+        return @truncate(t.key.hash(buf[0..at]));
     }
 
     // ── rows ────────────────────────────────────────────────────────────

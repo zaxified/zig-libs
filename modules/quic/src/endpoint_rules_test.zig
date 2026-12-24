@@ -11,6 +11,8 @@ const connection = @import("connection.zig");
 const endpoint = @import("endpoint.zig");
 const answers = @import("endpoint_answers.zig");
 const token = @import("token.zig");
+const keyedhash = @import("keyedhash");
+const routes_mod = @import("endpoint_routes.zig");
 const real = @import("sim/real.zig");
 const api = @import("sim/api.zig");
 const town = @import("sim/town.zig");
@@ -170,7 +172,7 @@ test "endpoint: a handle and an id name what they named, or nothing" {
     try testing.expectEqual(@as(usize, 1), e.timers.len);
     try testing.expect(e.get(g) != null);
     for ([_]endpoint.Handle{ .{ .index = 1, .generation = 0 }, .{ .index = 2, .generation = 0 }, .{ .index = 0xffffffff, .generation = 0 } }) |x| try testing.expect(e.get(x) == null);
-    try testing.expect(e.incoming(.{ .index = 64, .generation = 0 }) == null);
+    for ([_]u32{ 1, 64 }) |i| try testing.expect(e.incoming(.{ .index = i, .generation = 0 }) == null);
     try testing.expect(e.refuse(r.t.now, first, &r.reply) == null and e.retry(r.t.now, first, &r.reply) == null);
 }
 
@@ -216,6 +218,34 @@ test "endpoint: the owner refuses, sends a Retry, or says nothing" {
     try testing.expectEqual(End.running, r.t.ends.items[c]);
     try testing.expectEqual(@as(u64, 1), e.stats().refusals);
     try testing.expectEqual(@as(u64, 1), e.stats().retries);
+}
+
+test "endpoint: Retries at their own rate, each with a nonce and a connection ID of its own" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry, .retries_per_second = 80 }) });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    r.t.now += second;
+    // A tenth of a second's worth at once.
+    var tokens: [8][token.retry_len]u8 = undefined;
+    var cids: [8]Cid = undefined;
+    // The bits of the first octet that mean nothing.
+    var bits: u16 = 0;
+    for (&tokens, &cids) |*t, *cid| {
+        const o = r.hit(e, from(1), r.copy(sent)).?.reply;
+        const p = (try packet.parse(r.reply[0..o.len], .{ .short_dcid_len = 8 })).retry;
+        t.* = p.token[0..token.retry_len].*;
+        cid.* = try .init(p.scid);
+        bits |= @as(u16, 1) << @truncate(r.reply[0]);
+    }
+    try testing.expect(@popCount(bits) > 1);
+    for (0..8) |i| for (0..i) |j| {
+        try testing.expect(!std.mem.eql(u8, tokens[i][1..25], tokens[j][1..25]));
+        try testing.expect(!cids[i].eql(cids[j].slice()));
+    };
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    const s = e.stats();
+    try testing.expectEqual([3]u64{ 8, 1, 0 }, [3]u64{ s.retries, s.unsaid, s.waiting });
 }
 
 test "endpoint: a place among those that wait is good for ten seconds when others want it" {
@@ -374,6 +404,11 @@ test "endpoint: a configuration nobody can work with is refused at the start" {
     client.workers = 2;
     client.keys.token = &key;
     try testing.expectError(error.InvalidConfig, client.check());
+    client.workers = 1;
+    for ([_]u8{ 7, 21 }) |len| {
+        client.cid_len = len;
+        try testing.expectError(error.InvalidConfig, client.check());
+    }
     client.cid_len = 8;
     client.workers = 256;
     client.worker = 255;
@@ -401,6 +436,26 @@ test "endpoint: above the first limit a client comes in with a Retry only" {
     const o = r.hit(e, from(1), sent).?.reply;
     try testing.expect((try packet.parse(r.reply[0..o.len], .{ .short_dcid_len = 8 })) == .retry);
     try testing.expect(o.remote.eql(&from(1)) and o.local.eql(&server_at) and o.len < 200);
+}
+
+test "endpoint: a client is given a token that is like no other" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    var tokens: [2][token.new_token_len]u8 = undefined;
+    for (&tokens) |*t| {
+        _ = try r.t.connect(0, .{});
+        try r.t.run(second);
+        const h = &r.t.hosts[1];
+        t.* = h.token[0..h.token_len][0..token.new_token_len].*;
+        // With it an address is as good as proved.
+        const sent = try r.initial(.{ .token = true });
+        const e = r.server();
+        const id = r.hit(e, h.address, sent).?.incoming;
+        const x = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+        try testing.expect(e.get(x).?.path.validated);
+        e.release(x);
+    }
+    try testing.expect(!std.mem.eql(u8, tokens[0][1..25], tokens[1][1..25]));
 }
 
 test "endpoint: the token of a Retry that is not good ends the attempt at once" {
@@ -520,11 +575,21 @@ test "endpoint: Version Negotiation only for 1200 octets and more, and not more 
     x[5] = 100;
     x[106] = 200;
     try testing.expect(r.hit(e, from(1), x[0..1199]) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_unknown);
     const o = r.hit(e, from(1), &x).?.reply;
     const vn = (try packet.parse(r.reply[0..o.len], .{ .short_dcid_len = 8 })).version_negotiation;
     try testing.expect(vn.dcid.len == 200 and vn.scid.len == 100 and o.len < 400);
     var said: usize = 1;
-    for (0..200) |_| said += @intFromBool(r.hit(e, from(1), &x) != null);
+    // Drawn each time: the version nobody speaks, and the bits of the
+    // first octet that mean nothing.
+    var first: [endpoint.max_reply]u8 = undefined;
+    @memcpy(first[0..o.len], r.reply[0..o.len]);
+    var differs = false;
+    for (0..200) |_| if (r.hit(e, from(1), &x)) |more| {
+        said += 1;
+        differs = differs or !std.mem.eql(u8, first[0..o.len], r.reply[0..more.reply.len]);
+    };
+    try testing.expect(differs);
     try testing.expectEqual(@as(usize, 10), said);
     try testing.expectEqual(@as(u64, 191), e.stats().unsaid);
     // One that comes to us unasked is never answered.
@@ -568,11 +633,22 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     defer r.deinit();
     const e = r.server();
     var buf: [1500]u8 = undefined;
-    try testing.expect(r.hit(e, from(1), stray(buf[0..21], "somebody")) == null);
+    // Too short to hold a connection ID, and too short to be answered.
+    try testing.expect(r.hit(e, from(1), stray(&buf, "somebody")[0..8]) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_malformed);
+    for ([_]usize{ 9, 21 }, 1..) |len, n| {
+        try testing.expect(r.hit(e, from(1), stray(buf[0..len], "somebody")) == null);
+        try testing.expectEqual(@as(u64, n), e.stats().dropped_unknown);
+    }
     var o = r.hit(e, from(1), stray(buf[0..22], "somebody")).?.reply;
     try testing.expectEqual(@as(usize, 21), o.len);
     o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
     try testing.expect(o.len < 43 and o.len >= 39);
+    // What is in front of the token looks like nothing, and never twice the same.
+    const noise = r.reply[1..23].*;
+    try testing.expect(!std.mem.allEqual(u8, &noise, noise[0]));
+    o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
+    try testing.expect(!std.mem.eql(u8, &noise, r.reply[1..23]));
     var want: [16]u8 = undefined;
     token.reset(&want, &e.own_reset, "somebody");
     try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
@@ -580,6 +656,7 @@ test "endpoint: a stateless reset is shorter than its cause and never answers an
     const other = stray(buf[0..1200], "somebody");
     other[0] = 0x01;
     try testing.expect(r.hit(e, from(1), other) == null);
+    try testing.expectEqual(@as(u64, 3), e.stats().dropped_unknown);
     // Our own answer, sent back to us and so on: it comes to an end.
     r.t.now += second;
     var said: usize = 0;
@@ -882,7 +959,115 @@ test "endpoint: a server that comes back with fewer workers says so for those th
     try testing.expectEqualSlices(u8, &want, r.reply[said.len - 16 ..][0..16]);
 }
 
+test "endpoint: how long an Initial may be that is tried, and one that is kept" {
+    var r: Rig = try .init(.{ .workers = 2 });
+    defer r.deinit();
+    const w = &r.t.hosts[0].workers[0];
+    const e = w.e;
+    const chunk = e.pool.chunk_size;
+    // The octet of the other worker, the own one, and one in a connection ID of another length, where
+    // it says nothing.
+    const names = [_][]const u8{ &.{ w.cfg.cid_mask ^ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ w.cfg.cid_mask, 2, 3, 4, 5, 6, 7, 8 }, &.{ w.cfg.cid_mask ^ 1, 2, 3, 4, 5, 6, 7, 8, 9 } };
+    for (names, 0..) |name, k| for ([_]usize{ 1199, 1200, chunk, chunk + 1 }) |len| {
+        @memset(&r.a, 0);
+        const out = r.a[0..len];
+        const x = try packet.writeLong(out, .{ .version = .v1, .type = .initial, .dcid = name, .scid = "", .pn = 0, .pn_len = 1 });
+        // To the end of the datagram.
+        try packet.setLength(out, x, out.len - x.pn_offset - 1);
+        try testing.expectEqual(len, (try packet.parse(out, .{ .short_dcid_len = 8 })).initial.bytes.len);
+        const before = e.stats();
+        const o = r.hit(e, from(@intCast(len)), out);
+        const s = e.stats();
+        const good = len == 1200 or len == chunk;
+        if (!good) try testing.expect(o == null) else if (k == 0) try testing.expectEqual(@as(u8, 1), o.?.other_worker.worker) else e.ignore(o.?.incoming);
+        try testing.expectEqual(@intFromBool(good and k == 0), s.trials - before.trials);
+        try testing.expectEqual(@intFromBool(len == 1199), s.dropped_unknown - before.dropped_unknown);
+        try testing.expectEqual(@intFromBool(len > chunk), s.dropped_waiting - before.dropped_waiting);
+        r.t.now += second;
+    };
+    try testing.expectEqual(@as(u64, 0), e.stats().untried);
+    // The shortest long headers there are, of a version we speak, for nobody.
+    for ([_][]const u8{ &.{ 0xe0, 0, 0, 0, 1, 0, 0 }, &.{ 0xe0, 0, 0, 0, 0, 0, 0 }, &.{ 0xc0, 0, 0, 0, 0, 2, 1, 2, 0 }, &.{ 0xc0, 0, 0, 0, 0, 1, 1, 2, 3, 4 } }, 0..) |bytes, k| {
+        const before = e.stats();
+        try testing.expect(r.hit(e, from(1), r.copy(bytes)) == null);
+        const s = e.stats();
+        // The first is no packet: it has no Length. To the others nobody listens.
+        try testing.expectEqual([2]u64{ @intFromBool(k == 0), @intFromBool(k != 0) }, [2]u64{ s.dropped_malformed - before.dropped_malformed, s.dropped_unknown - before.dropped_unknown });
+    }
+    // A good Handshake packet for nobody.
+    @memset(&r.a, 0);
+    const x = try packet.writeLong(&r.a, .{ .version = .v1, .type = .handshake, .dcid = names[1], .scid = "", .pn = 0, .pn_len = 1 });
+    try packet.setLength(&r.a, x, 100);
+    const known = e.stats().dropped_unknown;
+    try testing.expect(r.hit(e, from(1), r.a[0 .. x.len + 100]) == null);
+    try testing.expectEqual(known + 1, e.stats().dropped_unknown);
+}
+
 // ── connection IDs ──────────────────────────────────────────────────────────
+
+test "endpoint: two names with one hash are told apart" {
+    // A collision of 32 bits, made by hand: a row under the hash of a name that is not its own.
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const x: [1200]u8 = sent[0..1200].*;
+    const id = r.hit(e, from(1), r.copy(&x)).?.incoming;
+    for ([_]routes_mod.Row{ .waiting, .first }) |row| {
+        const ref: routes_mod.Ref = .{ .row = row, .slot = 0 };
+        if (row == .first) _ = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+        // The same name from another address, another name from the same one.
+        for ([_]Address{ from(2), from(1) }, 0..) |who, i| {
+            var y = x;
+            y[13] ^= @intCast(i);
+            const hash = e.routes.ofFirst(y[6..14], &who);
+            e.routes.insert(hash, ref);
+            defer e.routes.remove(hash, ref);
+            keyedhash.test_compares = 0;
+            const other = r.hit(e, who, r.copy(&y)).?.incoming;
+            try testing.expectEqual(@as(usize, 1), keyedhash.test_compares);
+            e.ignore(other);
+        }
+    }
+    const own: routes_mod.Ref = .{ .row = .own0, .slot = 0 };
+    const hash = e.routes.ofCid("somebody");
+    e.routes.insert(hash, own);
+    keyedhash.test_compares = 0;
+    try testing.expect(e.findCid("somebody") == null);
+    try testing.expectEqual(@as(usize, 1), keyedhash.test_compares);
+    e.routes.remove(hash, own);
+}
+
+test "endpoint: a reset token under the hash of another address resets nothing" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.t.hosts[1].workers[0].e;
+    const n = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    const c = r.clientOf(n);
+    const t = c.remote_ids.slots[c.remote_ids.current].token.?;
+    const ref: routes_mod.Ref = .{ .row = .reset, .slot = 0 };
+    const hash = e.routes.ofReset(&t, &from(2));
+    e.routes.insert(hash, ref);
+    var x: [60]u8 = undefined;
+    _ = stray(&x, "nobody's");
+    x[44..60].* = t;
+    keyedhash.test_compares = 0;
+    try testing.expect(r.hit(e, from(2), &x).? == .reply);
+    try testing.expectEqual(@as(usize, 1), keyedhash.test_compares);
+    e.routes.remove(hash, ref);
+    // Nor does another token under the hash that is right for the address.
+    x[59] ^= 1;
+    const wrong = e.routes.ofReset(x[44..60], &server_at);
+    e.routes.insert(wrong, ref);
+    try testing.expect(r.hit(e, server_at, &x).? == .reply);
+    e.routes.remove(wrong, ref);
+    try testing.expect(!r.clientOf(n).isOver());
+    // The right one is seen in the shortest datagram that can be one.
+    x[59] ^= 1;
+    try testing.expect(r.hit(e, server_at, x[60 - 21 ..]) == null);
+    try testing.expect(r.clientOf(n).isOver());
+}
 
 test "endpoint: every connection ID a connection has leads to it, and none it has done with" {
     var r: Rig = try .init(.{ .workers = 2, .server = serverWith(.{ .cid_len = 12 }) });

@@ -102,6 +102,23 @@ test "STACKPROBE: an endpoint leaves nothing of its keys, and of its generator" 
     }
 }
 
+test "endpoint: its own keys are drawn from the seed, each for itself" {
+    const cfg: connection.Config = .{};
+    const c: endpoint.Config = .{ .connection = &cfg, .server = true, .max_connections = 1, .unix_at_zero = 0 };
+    var two: [2]endpoint.Endpoint = undefined;
+    var keys: [4]token.Key = undefined;
+    for (&two, 0..) |*x, i| {
+        try x.init(testing.allocator, &c, &@splat(@intCast(i)));
+        keys[2 * i ..][0..2].* = .{ x.own_token, x.own_reset };
+        x.deinit();
+    }
+    // Neither what was in the memory before, which is the same octet everywhere.
+    for (&keys, 0..) |*k, i| {
+        try testing.expect(!std.mem.allEqual(u8, k, k[0]));
+        for (keys[0..i]) |*o| try testing.expect(!std.mem.eql(u8, k, o));
+    }
+}
+
 test "endpoint: nothing of its keys in the memory it had, and the caller's are as they were" {
     var watch: Watching = .{ .child = testing.allocator };
     defer watch.needles.deinit(testing.allocator);
@@ -127,6 +144,7 @@ test "endpoint: nothing of its keys in the memory it had, and the caller's are a
         try watch.watch(&memory.own_token);
         try watch.watch(&memory.own_reset);
         try testing.expect(watch.needles.items.len >= outside + 4 and watch.look(all) >= 4);
+        const names = memory.routes.key.bytes;
         // Every kind of token once.
         var x: [1200]u8 = @splat(0x41);
         var b: endpoint.Batch = .{ .local = from, .remote = from, .bytes = &x };
@@ -134,6 +152,7 @@ test "endpoint: nothing of its keys in the memory it had, and the caller's are a
         memory.deinit();
         // In a mode with safety this has been written over anyway.
         try testing.expectEqual(@as(usize, 0), watch.look(all));
+        try testing.expect(std.mem.find(u8, all, &names) == null);
         try testing.expectEqual(@as(usize, 0), watch.found);
         try testing.expect(watch.freed >= 5);
         watch.freed = 0;

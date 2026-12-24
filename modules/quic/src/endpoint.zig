@@ -826,7 +826,7 @@ pub const Endpoint = struct {
             .scid = Cid.init(p.scid) catch unreachable,
             .original_dcid = dcid,
         };
-        switch (if (p.token.len == 0) .none else token_mod.verify(p.token, e.tokenKeys(), &d.remote, &dcid, e.unix(now))) {
+        switch (token_mod.verify(p.token, e.tokenKeys(), &d.remote, &dcid, e.unix(now))) {
             .none => {},
             .retry => |original| {
                 in.validated = .retry;

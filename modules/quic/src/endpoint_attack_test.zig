@@ -302,7 +302,7 @@ test "attack: first connection IDs chosen to collide do not" {
     try testing.expect(waiting > 1000);
     if (stats()) std.debug.print("{d} chosen names: {d} steps, {d} compares\n", .{ waiting, routes.test_steps, keyedhash.test_compares });
     // Two or three searches for each of 1500, through a table less than a tenth full.
-    try testing.expect(routes.test_steps < 10_000);
+    try testing.expect(routes.test_steps > 1500 and routes.test_steps < 10_000);
     try testing.expect(keyedhash.test_compares < 1500);
     // Another endpoint has another key: what collides here does not there.
     var q: Rig = try .init(.{ .seed = 2 });

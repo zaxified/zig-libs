@@ -89,6 +89,20 @@ test "endpoint: turns come in the order they were asked for, and the busy wait w
     try testing.expectEqual(@as(usize, 0), e.timers.len);
 }
 
+test "endpoint: of two whose time has come both have their turn, though the owner does nothing with it" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    for (0..2) |_| _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    const e = r.t.hosts[1].workers[0].e;
+    const late = r.t.now + 3600 * second;
+    const a = e.next(late).?;
+    const b = e.next(late).?;
+    try testing.expect(a.index != b.index);
+    try testing.expect(e.next(late) == null);
+    try testing.expect(e.nextTimeout() == null);
+}
+
 test "endpoint: a full socket: those held come first and in order, and nobody spins" {
     var r: Rig = try .init(.{});
     defer r.deinit();
@@ -111,6 +125,7 @@ test "endpoint: a full socket: those held come first and in order, and nobody sp
     // Neither a wake, nor a rearm, nor a datagram, nor its own time gives one that is held a turn.
     e.wake(h[0]);
     e.rearm(h[0]);
+    try testing.expectEqual(@as(?u64, @min(e.get(h[2]).?.nextTimeout().?, e.get(h[3]).?.nextTimeout().?)), e.nextTimeout());
     e.hold(h[0]);
     var chaff: [60]u8 = @splat(0x41);
     @memcpy(chaff[1..9], e.get(h[0]).?.local_cid.slice());
@@ -234,6 +249,134 @@ test "endpoint: what a handshake holds is known to the octet, whatever its clien
     try testing.expectEqual(@as(usize, 0), e.inUse());
 }
 
+test "endpoint: what other calls allocate is not put on the connection asked for last" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    const x: Half = try .begin(&r, e, 0);
+    var sent: [1200]u8 = undefined;
+    sent = (try r.initial(.{}))[0..1200].*;
+    const Call = enum { accept, connect, retry, refuse, ignore, receive, close };
+    for (std.enums.values(Call), 1..) |call, k| {
+        const id = r.hit(e, at(@intCast(k)), r.copy(&sent)).?.incoming;
+        const own = e.stats().half_open.octets;
+        _ = e.get(x.h).?;
+        switch (call) {
+            .accept => {
+                const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+                try exact(e);
+                _ = e.get(x.h).?;
+                e.release(h);
+            },
+            .connect => {
+                e.ignore(id);
+                _ = e.get(x.h).?;
+                // With what an application of the client's host has, which does nothing with it now.
+                const h = try e.connect(r.t.now, .{ .local = at(0), .remote = at(200), .tls = &r.t.hosts[1].workers[0].apps[0].held.?.options });
+                try testing.expectEqual(own, e.stats().half_open.octets);
+                e.release(h);
+            },
+            .retry => try testing.expect(e.retry(r.t.now, id, &r.reply) != null),
+            .refuse => try testing.expect(e.refuse(r.t.now, id, &r.reply) != null),
+            .ignore => e.ignore(id),
+            .receive => {
+                const other = r.hit(e, at(100), r.copy(&sent)).?.incoming;
+                try exact(e);
+                e.ignore(other);
+                e.ignore(id);
+            },
+            .close => e.close(r.t.now, second, 0, ""),
+        }
+        try exact(e);
+        if (call != .close) try testing.expectEqual(own, e.stats().half_open.octets);
+    }
+}
+
+test "endpoint: what a handshake holds is known through all its timeouts" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    const x: Half = try .begin(&r, e, 0);
+    // Or it would have nothing more to say to this address.
+    e.get(x.h).?.path.validated = true;
+    try x.flight(&r, e);
+    // The client is never heard again.
+    var turns: usize = 0;
+    while (!e.get(x.h).?.isOver()) : (turns += 1) {
+        r.t.now = e.nextTimeout().?;
+        const h = e.next(r.t.now).?;
+        try exact(e);
+        var out: [1500]u8 = undefined;
+        while (e.get(h).?.transmit(r.t.now, &out, 1)) |_| try exact(e);
+        e.rearm(h);
+        try exact(e);
+    }
+    try testing.expect(turns > 3);
+}
+
+test "endpoint: a client that waits comes in below the second limit, not at it" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    const x: Half = try .begin(&r, e, 0);
+    const n = try r.t.connect(0, .{});
+    const id = r.hit(e, at(1), (try r.transmit(n)).?).?.incoming;
+    const cfg = &r.t.server().cfg;
+    cfg.drop_from.octets = e.stats().half_open.octets;
+    try testing.expectError(error.TooMany, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+    // Nor does one that comes now wait.
+    const m = try r.t.connect(0, .{});
+    try testing.expect(r.hit(e, at(2), (try r.transmit(m)).?) == null);
+    try testing.expectEqual([2]u64{ 1, 1 }, [2]u64{ e.stats().dropped_full, e.stats().waiting });
+    cfg.drop_from.octets += 1;
+    const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expect(h.index != x.h.index);
+}
+
+test "endpoint: as many connections are kept for reuse as the owner said" {
+    var c = base;
+    c.spare_connections = 2;
+    var r: Rig = try .init(.{ .server = c });
+    defer r.deinit();
+    const e = r.server();
+    var all: [4]Half = undefined;
+    for (&all, 0..) |*x, k| x.* = try .begin(&r, e, @intCast(k));
+    for (&all, 1..) |*x, k| {
+        e.release(x.h);
+        try testing.expectEqual(@min(k, 2), e.spare_count);
+    }
+    _ = try Half.begin(&r, e, 9);
+    try testing.expectEqual(@as(u32, 1), e.spare_count);
+}
+
+test "endpoint: every connection has a seed of its own" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    var seen: [3]u64 = undefined;
+    for (&seen, 0..) |*x, k| {
+        const h: Half = try .begin(&r, e, @intCast(k));
+        const c = e.get(h.h).?;
+        x.* = c.random_state;
+        for (seen[0..k]) |y| try testing.expect(x.* != y);
+        // A client without a token has not proved its address.
+        try testing.expect(!c.path.validated);
+    }
+}
+
+test "endpoint: the tables have room for the rows a connection may have" {
+    // At a server four connection IDs, how it began and the peer's reset token; a client did not begin
+    // at anybody; and without connection IDs there is the address in their place.
+    const cfg: connection.Config = .{};
+    for ([_]struct { bool, u8, usize }{ .{ true, 8, 6 * 70 + 1 }, .{ false, 8, 5 * 70 }, .{ false, 0, 2 * 70 } }) |x| {
+        const c: endpoint.Config = .{ .connection = &cfg, .server = x[0], .cid_len = x[1], .max_connections = 70, .max_waiting = 1, .unix_at_zero = 0 };
+        var e: Endpoint = undefined;
+        try e.init(testing.allocator, &c, &@splat(1));
+        defer e.deinit();
+        try testing.expectEqual(try std.math.ceilPowerOfTwo(usize, x[2] + x[2] / 3 + 1), e.routes.places.len);
+    }
+}
+
 fn always(_: ?*anyopaque, _: []const u8, _: i64) bool {
     return true;
 }
@@ -345,8 +488,13 @@ test "endpoint: 0-RTT dropped above the bound comes again, and the connection is
         const w = r.t.server();
         const a = try r.t.connect(0, .{ .octets = 5000, .token = true });
         const id = r.hit(w.e, r.t.hosts[1].address, (try r.transmit(a)).?).?.incoming;
+        // Some 0-RTT comes while it waits.
+        var made: [2048]u8 = undefined;
+        const early = try duo.Duo.forgeOf(r.clientOf(a), r.t.now, &made, &.{.ping}, .{ .level = .early });
+        try testing.expect(r.hit(w.e, r.t.hosts[1].address, early) == null);
         w.cfg.retry_from.octets = octets;
         try w.admit(id);
+        try testing.expectEqual(octets == 0, w.e.stats().dropped_early != 0);
         try r.t.run(second);
         try testing.expectEqual(End.done, r.t.ends.items[a]);
         try testing.expectEqual(octets == 0, w.e.stats().dropped_early != 0);
@@ -523,9 +671,6 @@ test "endpoint: closing says goodbye to all, takes no new ones, and is over in t
     }
     for (n) |x| try testing.expectEqual(End.peer, r.t.ends.items[x]);
     try testing.expectEqual(End.refused, r.t.ends.items[late]);
-    // A second `close` does not put it off.
-    e.close(r.t.now, 1000 * second, 0, "");
-    try testing.expect(e.closed(r.t.now));
 }
 
 test "endpoint: the time to close is a bound, whatever peers do" {
@@ -535,6 +680,8 @@ test "endpoint: the time to close is a bound, whatever peers do" {
     _ = try r.t.connect(0, .{ .stay = true });
     try r.t.run(second);
     e.close(r.t.now, 2 * ms, 0, "");
+    // A second one does not put it off, though a connection is left.
+    e.close(r.t.now, 1000 * second, 0, "");
     const by = r.t.now + 2 * ms;
     while (e.next(r.t.now)) |h| {
         var out: [1500]u8 = undefined;
@@ -554,6 +701,22 @@ test "endpoint: the time to close is a bound, whatever peers do" {
     const h = e.next(later).?;
     e.rearm(h);
     try testing.expect(e.get(h).?.finished() and e.nextTimeout() == null);
+}
+
+test "endpoint: a connection that closes has its timer before the time to close" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    _ = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    e.close(r.t.now, 1000 * second, 0, "");
+    const h = e.next(r.t.now).?;
+    var out: [1500]u8 = undefined;
+    while (e.get(h).?.transmit(r.t.now, &out, 1)) |_| {}
+    e.rearm(h);
+    const t = e.get(h).?.nextTimeout().?;
+    try testing.expect(t < r.t.now + 1000 * second);
+    try testing.expectEqual(@as(?u64, t), e.nextTimeout());
 }
 
 test "endpoint: the sums of what ended" {
