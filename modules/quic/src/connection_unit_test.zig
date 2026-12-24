@@ -23,11 +23,11 @@ const ms = duo.ms;
 const unexpected_message: quic.TransportError = .fromAlert(10);
 
 /// A world and two ends, on the heap because of the buffers.
-const Bench = struct {
+pub const Bench = struct {
     w: *World,
     d: *Duo,
 
-    fn init(client: Setup, server: ?Setup) !Bench {
+    pub fn init(client: Setup, server: ?Setup) !Bench {
         const w: *World = try .create(testing.allocator);
         errdefer w.destroy();
         const d = try testing.allocator.create(Duo);
@@ -40,29 +40,29 @@ const Bench = struct {
         return .{ .w = w, .d = d };
     }
 
-    fn connected(client: Setup, server: ?Setup) !Bench {
+    pub fn connected(client: Setup, server: ?Setup) !Bench {
         var b: Bench = try .init(client, server);
         errdefer b.deinit();
         try b.d.connect();
         return b;
     }
 
-    fn deinit(b: *Bench) void {
+    pub fn deinit(b: *Bench) void {
         b.d.deinit();
         testing.allocator.destroy(b.d);
         b.w.destroy();
     }
 };
 
-const plain: Setup = .{ .world = undefined };
+pub const plain: Setup = .{ .world = undefined };
 
-fn drain(c: *Connection) void {
+pub fn drain(c: *Connection) void {
     while (c.notice()) |_| {}
     while (c.event()) |_| {}
 }
 
 /// Opens a stream at the client and writes `n` octets.
-fn request(d: *Duo, n: usize) !quic.StreamId {
+pub fn request(d: *Duo, n: usize) !quic.StreamId {
     const id = try d.client().openStream(.bidi);
     const chunk: [512]u8 = @splat('r');
     var left = n;
@@ -386,10 +386,10 @@ test "conn: a connection that has to stay pings" {
 // ── what does not count ─────────────────────────────────────────────────────
 
 /// The whole connection as octets, but for what may change: counters, and the credit of the path.
-const State = struct {
+pub const State = struct {
     hash: u64,
 
-    fn of(c: *const Connection) State {
+    pub fn of(c: *const Connection) State {
         var copy = c.*;
         copy.stats = .{};
         copy.keys.refused = 0;
@@ -649,6 +649,9 @@ test "conn: transport parameters that do not match the packets" {
             p.preferred_address = .{ .cid = p.initial_source_connection_id.?, .reset_token = @splat(3) };
         }
     };
+    var large = plain;
+    large.config.max_datagram = 1400;
+    large.config.idle_timeout_ms = 7000;
     for ([_]Case{
         .{ .side = .client, .change = Change.none, .code = null },
         .{ .side = .client, .change = Change.noSource, .code = .transport_parameter_error },
@@ -665,7 +668,7 @@ test "conn: transport parameters that do not match the packets" {
         .{ .side = .server, .change = Change.version, .code = .version_negotiation_error },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        var b: Bench = try .init(plain, null);
+        var b: Bench = try .init(large, plain);
         defer b.deinit();
         const side = @backingInt(case.side);
         const c = b.d.ends[side].c;
@@ -684,6 +687,7 @@ test "conn: transport parameters that do not match the packets" {
         try testing.expectEqual(case.code, b.d.fault(side));
         if (case.code != null) continue;
         try testing.expectEqual(@as(u64, 5000 * ms), c.idle_timeout);
+        try testing.expectEqual(@as(u16, if (case.side == .client) 1300 else 1200), c.max_datagram);
         try testing.expectEqual(@as(u62, 3), c.peer_active_cids);
         if (case.side == .client) try testing.expect(c.remote_ids.isResetToken(&@splat(8)));
         try testing.expectEqual(i == 7, c.remote_ids.slots[1].used);
@@ -765,9 +769,6 @@ test "conn: a token for the next connection, the newest one, not one that is too
     try testing.expect(c.notice() == null);
     try d.attack(1, &.{.{ .new_token = &@as([connection.max_token + 1]u8, @splat(1)) }}, .{});
     try testing.expect(c.notice() == null and !c.isOver());
-    // A client sends it with its next Initial.
-    const w = b.w;
-    _ = w;
 }
 
 // ── keys ────────────────────────────────────────────────────────────────────
@@ -1022,7 +1023,7 @@ test "conn: a stateless reset drains, one of nobody's does nothing" {
 // ── what a client takes on trust ────────────────────────────────────────────
 
 /// A Retry for the first Initial of `c`, with a tag.
-fn retryFor(c: *Connection, buf: []u8, scid: []const u8, token: []const u8) ![]u8 {
+pub fn retryFor(c: *Connection, buf: []u8, scid: []const u8, token: []const u8) ![]u8 {
     const n = try packet.writeRetry(buf, c.version, c.local_cid.slice(), scid, token, 5);
     const tag = try quic_crypto.computeRetryTag(c.version, c.original_dcid.slice(), buf[0..n]);
     @memcpy(buf[n..][0..16], &tag);
@@ -1043,13 +1044,20 @@ test "conn: Retry: once, with its tag, and the Initial again with token and numb
     d.hit(0, flipped);
     // The same connection ID as before, an unknown destination, a token nobody keeps.
     d.hit(0, try retryFor(c, &buf, c.original_dcid.slice(), "the token"));
+    const cid = c.local_cid;
+    c.local_cid.buf[0] ^= 1;
     const other = try retryFor(c, &buf, "retrycid", "the token");
-    other[6] ^= 1;
+    c.local_cid = cid;
     d.hit(0, other);
     d.hit(0, try retryFor(c, &buf, "retrycid", &@as([connection.max_token + 1]u8, @splat(7))));
     try testing.expectEqual(before, State.of(c));
+    try testing.expect(c.stats.dropped_refused == 1 and c.stats.dropped_foreign == 3);
+    // Of an earlier connection: given back.
+    c.token = try c.gpa.dupe(u8, "an old token");
     d.hit(0, try retryFor(c, &buf, "retrycid", "the token"));
     try testing.expectEqualStrings("retrycid", c.retry_scid.?.slice());
+    // New keys, counted from the start.
+    try testing.expectEqual(@as(u64, 0), c.keys.sealed[0]);
     try testing.expectEqualStrings("the token", c.token);
     // A second one is late.
     d.hit(0, try retryFor(c, &buf, "again---", "another"));
@@ -1152,7 +1160,7 @@ test "conn: an unknown version, another version and a stranger's packet only cou
 // ── 0-RTT ───────────────────────────────────────────────────────────────────
 
 /// Two ends, the client with a session of `first`.
-fn resumed(first: Setup, second: Setup) !Bench {
+pub fn resumed(first: Setup, second: Setup) !Bench {
     var c = first;
     c.sessions = true;
     c.early = true;

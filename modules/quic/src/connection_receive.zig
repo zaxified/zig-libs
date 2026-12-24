@@ -49,31 +49,28 @@ pub fn receive(c: *Connection, d: *const connection.Datagram) void {
     if (c.state == .draining) return;
 
     // Taking protection off changes octets, so what may be a reset token is put aside first.
-    var tail: [16]u8 = undefined;
-    const maybe_reset = d.bytes.len >= min_reset_len and d.bytes[0] & 0x80 == 0;
-    if (maybe_reset) tail = d.bytes[d.bytes.len - 16 ..][0..16].*;
+    const tail: ?[16]u8 = if (d.bytes.len >= min_reset_len and d.bytes[0] & 0x80 == 0) d.bytes[d.bytes.len - 16 ..][0..16].* else null;
 
     var authentic = false;
     var w: packet.Walker = .init(d.bytes, .{ .short_dcid_len = c.local_ids.len, .grease_bit = c.config.grease });
     while (w.next()) |p| {
-        switch (onPacket(c, &p, d.ecn, d.bytes.len, false)) {
+        switch (onPacket(c, &p, d.ecn, d.bytes.len)) {
             .authentic => authentic = true,
             .refused => {},
             .drop_rest => break,
         }
-        if (c.state == .draining or c.state == .finished) return;
+        if (c.state == .draining) return;
     }
-    if (!authentic and maybe_reset and c.remote_ids.isResetToken(&tail)) {
+    if (!authentic) if (tail) |*token| if (c.remote_ids.isResetToken(token)) {
         return c.drain(if (c.state == .closing) null else .stateless_reset);
-    }
-    if (c.state == .closing) return;
+    };
     replay(c);
     if (!c.isOver()) c.recovery.setAmplificationBlocked(c.now, false);
 }
 
 const Verdict = enum { authentic, refused, drop_rest };
 
-fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize, again: bool) Verdict {
+fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_len: usize) Verdict {
     const level: Level, const space: Space, const kind: rules.PacketType = switch (p.*) {
         .initial => .{ .initial, .initial, .initial },
         .handshake => .{ .handshake, .handshake, .handshake },
@@ -121,7 +118,7 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
 
     const o = c.keys.open(level, bytes, pn_offset, c.recovery.largestReceived(space)) catch |err| switch (err) {
         error.NoKeys => {
-            if (again or !keep(c, level, bytes, ecn)) c.stats.dropped_no_keys += 1;
+            if (!keep(c, level, bytes, ecn)) c.stats.dropped_no_keys += 1;
             return .refused;
         },
         error.Refused => {
@@ -198,10 +195,8 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
     // fail; `.discarded` when a frame ended the space.
     _ = c.recovery.packetReceived(c.now, space, o.pn, eliciting, ecn);
     c.glitches(c.streams.takeTinyFragments());
-    if (c.confirm_due) {
-        c.confirm_due = false;
-        c.confirm();
-    }
+    // RFC 9001 §4.1.2: for a server the end of the handshake is the confirmation as well.
+    if (c.side == .server and c.state == .connected) c.confirm();
     return .authentic;
 }
 
@@ -260,21 +255,20 @@ fn replay(c: *Connection) void {
         std.mem.copyForwards(@TypeOf(k), c.kept[i..c.kept_count], c.kept[i + 1 .. c.kept_count + 1]);
         // It was read the same way when it came.
         if (packet.parse(k.chunk[0..k.len], .{ .short_dcid_len = c.local_ids.len, .grease_bit = c.config.grease })) |p| {
-            _ = onPacket(c, &p, k.ecn, k.len, true);
+            _ = onPacket(c, &p, k.ecn, k.len);
         } else |_| {}
         c.pool.put(k.chunk, k.len);
-        if (c.isOver()) return;
         // It may have brought the keys of one passed over.
         i = 0;
     }
-    if (c.state != .handshaking or c.peer_params != null and c.side == .server and !c.keys.has(.read, .early)) dropLate(c);
+    if (c.peer_params != null) dropEarly(c);
 }
 
-/// Those whose keys will not come any more.
-fn dropLate(c: *Connection) void {
+/// A server with the ClientHello has decided about 0-RTT: keys that are not there now do not come.
+fn dropEarly(c: *Connection) void {
     var left: u8 = 0;
     for (c.kept[0..c.kept_count]) |k| {
-        if (c.state != .handshaking or k.level == .early) {
+        if (k.level == .early) {
             c.pool.put(k.chunk, k.len);
             c.stats.dropped_no_keys += 1;
         } else {
@@ -417,7 +411,6 @@ fn onCrypto(c: *Connection, level: Level, offset: u64, data: []const u8) void {
             const p = t.feed(level, r.bytes, &Sink{ .c = c }) catch return c.fail(.internal_error, crypto_frame);
             const n = r.bytes.len;
             progress(c, p);
-            if (c.isOver()) return;
             _ = s.in.consume(c.pool, n);
         } else _ = s.in.consume(c.pool, r.bytes.len);
     }
@@ -445,7 +438,6 @@ pub const Sink = struct {
             // TLS and the suite disagree about the hash.
             error.BadSecret => return c.fail(.internal_error, null),
         };
-        if (dir != .write) return;
         if (level == .handshake) c.recovery.handshakeKeysInstalled(c.now);
         // RFC 9001 §4.9.3.
         if (level == .application and c.side == .client) c.keys.discard(.early);
@@ -456,9 +448,8 @@ pub const Sink = struct {
         const p = transport_params.parse(bytes, c.side.peer()) catch |err| return c.fail(transport_params.code(err), crypto_frame);
         if (checkParameters(c, &p)) |code| return c.fail(code, crypto_frame);
         const own = c.gpa.create(transport_params.Parameters) catch return c.fail(.internal_error, null);
+        // Its lists are borrowed from TLS, which lives longer.
         own.* = p;
-        // Checked, and borrowed from TLS.
-        own.version_information = null;
         c.peer_params = own;
 
         c.peer_active_cids = p.active_connection_id_limit;
@@ -495,8 +486,6 @@ fn checkParameters(c: *Connection, p: *const transport_params.Parameters) ?Trans
     if (c.side == .client) {
         if (!sameCid(p.original_destination_connection_id, c.original_dcid) or
             !sameCid(p.retry_source_connection_id, c.retry_scid)) return .transport_parameter_error;
-        // §18.2: a server that is addressed without a connection ID has no other address.
-        if (p.preferred_address != null and source.cid.len == 0) return .transport_parameter_error;
     }
     if (p.version_information) |*v| {
         if (v.chosen != c.version.wire()) return .version_negotiation_error;
@@ -529,7 +518,6 @@ fn earlyAnswer(c: *Connection, accepted: bool) void {
         if (c.side == .server) if (c.peer_params) |p| c.applyLimits(p);
         return;
     }
-    if (c.side == .server or c.early != .offered) return;
     c.early = .rejected;
     c.keys.discard(.early);
     c.streams.rejectEarlyData(&.{});
@@ -556,9 +544,7 @@ fn completed(c: *Connection) void {
     c.gpa.destroy(p);
     c.peer_params = null;
     if (c.side == .server) {
-        // RFC 9001 §4.1.2: for a server that is the confirmation as well.
         c.handshake_done_owed = true;
-        c.confirm_due = true;
         c.releaseTls();
     }
 }

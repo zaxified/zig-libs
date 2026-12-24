@@ -231,7 +231,7 @@ pub const KeyRing = struct {
         // 1 to 4 octets, by `unmaskBody`.
         const pn = packet_number.decodeBytes(largest, bytes[pn_offset..header_len]) catch unreachable;
         const phase = @intFromBool(packet.keyPhase(bytes[0]));
-        const other = level == .application and phase != k.read_phase;
+        const other = phase != k.read_phase;
         const key = if (level == .application) k.readKey(phase) else &keys.packet;
         const n = key.open(pn, bytes[0..header_len], bytes[header_len..], bytes[header_len..]) catch {
             k.refused += 1;
@@ -283,17 +283,15 @@ pub const KeyRing = struct {
 
     /// When `tick` has something to do.
     pub fn deadline(k: *const KeyRing) ?Instant {
-        return if (k.has(.read, .application) and k.other == .previous) k.other_until else null;
+        return if (k.other == .previous) k.other_until else null;
     }
 
     /// Replaces the previous read key by the next one when its time has come.
     pub fn tick(k: *KeyRing, now: Instant) void {
         const at = k.deadline() orelse return;
         if (now < at) return;
-        const old = k.readKey(k.read_phase ^ 1);
-        old.wipe();
-        // As long as the suite wants it, since `install`.
-        old.initNext(k.suite, k.version, k.read_secret[0..k.suite.secretLength()]) catch unreachable;
+        // In place of the old key. As long as the suite wants it, since `install`.
+        k.readKey(k.read_phase ^ 1).initNext(k.suite, k.version, k.read_secret[0..k.suite.secretLength()]) catch unreachable;
         k.other = .next;
     }
 

@@ -260,9 +260,8 @@ pub const CryptoStream = struct {
 
     fn deinit(s: *CryptoStream, pool: *Pool) void {
         s.out.deinit(pool);
-        s.in.deinit(pool);
         // The offsets stay: a late retransmission is told from new octets by them.
-        s.out = .empty;
+        s.in.deinit(pool);
     }
 };
 
@@ -384,7 +383,6 @@ pub const Connection = struct {
     alive_at: Instant,
     /// Server: when the 0-RTT read keys go.
     early_until: ?Instant = null,
-    confirm_due: bool = false,
     update_wanted: bool = false,
 
     early: enum { none, offered, accepted, rejected } = .none,
@@ -456,7 +454,7 @@ pub const Connection = struct {
             .random_state = std.mem.readInt(u64, o.seed[24..32], .little),
         };
         errdefer c.release();
-        if (side == .client and o.token.len != 0) c.token = try c.gpa.dupe(u8, o.token);
+        c.token = try c.gpa.dupe(u8, o.token);
 
         var buf: [handshake.Handshake.max_parameters]u8 = undefined;
         const n = try c.encodeParameters(&buf, &o);
@@ -505,7 +503,6 @@ pub const Connection = struct {
     fn offerEarly(c: *Connection, bytes: []const u8) void {
         // From our own cache, which took what a server's `parse` had accepted.
         const p = transport_params.parse(bytes, .server) catch return;
-        if (!c.keys.has(.write, .early)) return;
         c.early = .offered;
         c.applyLimits(&p);
     }
@@ -527,6 +524,7 @@ pub const Connection = struct {
     fn release(c: *Connection) void {
         c.streams.deinit();
         c.releaseTls();
+        if (c.peer_params) |p| c.gpa.destroy(p);
         c.crypto.deinit(c.pool);
         c.dropFirstCrypto();
         c.dropKept();
@@ -554,8 +552,6 @@ pub const Connection = struct {
     pub fn releaseTls(c: *Connection) void {
         if (c.tls) |t| t.destroy();
         c.tls = null;
-        if (c.peer_params) |p| c.gpa.destroy(p);
-        c.peer_params = null;
     }
 
     /// Copies what is asked for after the TLS object has gone.
@@ -699,7 +695,6 @@ pub const Connection = struct {
         c.closed = .{ .local = why };
         c.events.closed = true;
         c.close_owed = true;
-        c.over_at = null;
         c.dropKept();
     }
 
@@ -718,7 +713,6 @@ pub const Connection = struct {
             c.dropKept();
         }
         c.state = .draining;
-        c.close_owed = false;
         c.closingClock();
     }
 
@@ -755,7 +749,6 @@ pub const Connection = struct {
     pub fn discard(c: *Connection, comptime level: Level) void {
         const space = comptime level.space();
         c.keys.discard(level);
-        c.probes[@backingInt(space)] = 0;
         c.recovery.discardSpace(c.gpa, c.now, space, &Settled{ .c = c, .discarding = true }) catch c.fail(.internal_error, null);
         if (c.cryptoOf(space)) |s| s.deinit(c.pool);
     }
@@ -858,15 +851,15 @@ pub const Connection = struct {
     }
 
     pub fn reset(c: *Connection, id: StreamId, code: u62) void {
-        if (!c.isOver()) c.streams.reset(id, code);
+        c.streams.reset(id, code);
     }
 
     pub fn stopSending(c: *Connection, id: StreamId, code: u62) void {
-        if (!c.isOver()) c.streams.stopSending(id, code);
+        c.streams.stopSending(id, code);
     }
 
     pub fn setPriority(c: *Connection, id: StreamId, p: Priority) void {
-        if (!c.isOver()) c.streams.setPriority(id, p);
+        c.streams.setPriority(id, p);
     }
 
     // ── facts ───────────────────────────────────────────────────────────────
@@ -907,8 +900,7 @@ pub const Connection = struct {
         if (c.isOver()) return;
         const t = c.tls orelse return;
         const sink: inbound.Sink = .{ .c = c };
-        const p = t.provideSignature(signature, &sink) catch return c.fail(.internal_error, null);
-        inbound.progress(c, p);
+        t.provideSignature(signature, &sink) catch c.fail(.internal_error, null);
     }
 
     // ── for the endpoint ────────────────────────────────────────────────────
@@ -1044,7 +1036,7 @@ pub const Connection = struct {
         for (&c.recovery.spaces) |*s| {
             for (0..s.sent.len) |i| {
                 const e = s.sent.at(i);
-                if (!e.flags.settled and e.flags.in_flight and e.flags.path == c.recovery.active) sum += e.size;
+                if (!e.flags.settled) sum += e.size;
             }
         }
         return .{ .bytes_in_flight = c.recovery.paths[c.recovery.active].in_flight, .sent_sum = sum };

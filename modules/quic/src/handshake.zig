@@ -106,11 +106,8 @@ pub const Handshake = struct {
                 e.out = try gpa.alloc(u8, QuicClient.outputLen(&e.options));
                 errdefer gpa.free(e.out);
                 e.tls.initInto(&e.options, .{ .in = e.in, .out = e.out }) catch return error.InvalidConfig;
-                // Read by `initInto` alone.
-                e.options.entropy = undefined;
             },
             .server => |cfg| {
-                if (cfg.quic == null) return error.InvalidConfig;
                 const message = limits.client_message orelse if (cfg.client_auth != null) @as(u32, 20 * 1024) else 8 * 1024;
                 const joiner = try gpa.alloc(u8, tlsserver.inbound.Joiner.bufferLenFor(message, fragment_room));
                 errdefer gpa.free(joiner);
@@ -209,17 +206,14 @@ pub const Handshake = struct {
     }
 
     /// The answer; the server's flight goes to the sink. Ignored when nothing was asked for.
-    pub fn provideSignature(h: *Handshake, signature: []const u8, sink: anytype) error{OutOfMemory}!Progress {
-        var p: Progress = .{};
-        if (h.failed or h.signatureRequest() == null) return p;
+    pub fn provideSignature(h: *Handshake, signature: []const u8, sink: anytype) error{OutOfMemory}!void {
+        if (h.signatureRequest() == null) return;
         const s = &h.engine.server.tls;
         s.provideSignature(signature) catch {
             h.serverDead(sink);
-            return p;
+            return;
         };
         try h.pump(sink);
-        h.serverEarly(&p);
-        return p;
     }
 
     /// The protocol agreed on, or offered for 0-RTT; null before.

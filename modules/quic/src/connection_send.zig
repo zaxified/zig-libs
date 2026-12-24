@@ -36,14 +36,14 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
         .handshaking, .connected, .confirmed => {},
     }
     const size = c.max_datagram;
-    if (max_datagrams == 0 or out.len < size) return null;
+    if (out.len < size) return null;
     const ecn = c.recovery.ecnToSend();
     var len: usize = 0;
     var n: u16 = 0;
     while (n < max_datagrams and out.len - len >= size and c.recovery.ecnToSend() == ecn) {
         const d = datagram(c, out[len..][0..size], ecn);
         // A fault: what is in this datagram never leaves, as if it were lost.
-        if (c.isOver() or d == 0) break;
+        if (d == 0) break;
         // At once: the next one of the batch has only the rest of what an unproved address may get.
         c.path.sent +|= d;
         len += d;
@@ -125,13 +125,13 @@ const Builder = struct {
         c.stats.packets_sent += 1;
         if (o.eliciting) {
             c.probes[@backingInt(space)] -|= 1;
-            if (space == .application) c.silent = 0;
+            c.silent = 0;
             // RFC 9000 §10.1: the idle timer starts again with the first question after an answer.
             if (!c.asked) {
                 c.asked = true;
                 c.idle_from = c.now;
             }
-        } else if (space == .application) c.silent +|= 1;
+        } else c.silent +|= 1;
     }
 };
 
@@ -162,7 +162,7 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
     }
     if (b.open == null) return 0;
     const at = b.end();
-    const least: usize = if (b.pad) min_padded else if (at < whole.len and whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
+    const least: usize = if (b.pad) min_padded else if (whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
     b.seal(least);
     if (c.isOver()) return 0;
     // RFC 9001 §4.9.1.
@@ -205,7 +205,6 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     const room = b.buf[start..];
     const pn = c.recovery.nextPacketNumber(space) catch return error.LimitReached;
     const head = writeHeader(c, room, level, pn, c.recovery.largestAcked(space)) orelse return;
-    if (room.len < head.len + tag_len + min_room / 2) return;
     const payload = room[head.len .. room.len - tag_len];
     var o: Open = .{ .level = level, .start = start, .head = head, .payload = 0, .pn = pn };
 
@@ -238,7 +237,6 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     if (o.payload < enough) {
         @memset(payload[o.payload..enough], 0);
         o.payload = enough;
-        o.padded = true;
     }
     // The number is used now, and the one of the packet before must be recorded first.
     if (b.open != null) {

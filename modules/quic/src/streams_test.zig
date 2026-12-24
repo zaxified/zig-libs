@@ -1425,6 +1425,27 @@ test "writers waiting for the connection's cap are told when another stream free
     try expectEvents(s, &.{.{ .writable = a }});
 }
 
+test "writers waiting for the connection's cap are told in the order they came" {
+    var o: One = undefined;
+    o.init(testing.allocator, .client, .{ .send_conn_cap = 3000, .send_stream_share = 0 });
+    defer o.deinit();
+    const s = &o.s;
+    const x: [2000]u8 = @splat('x');
+    const a = try s.openStream(.uni);
+    const b = try s.openStream(.uni);
+    const c = try s.openStream(.uni);
+    s.setPriority(b, .{ .urgency = 0 });
+    try testing.expectEqual(@as(usize, 1000), try s.write(b, x[0..1000]));
+    try testing.expectEqual(@as(usize, 2000), try s.write(c, &x));
+    try testing.expectEqual(@as(usize, 0), try s.write(a, &x));
+    try testing.expectEqual(@as(usize, 0), try s.write(b, &x));
+    // The octets of b make the room; a came first.
+    var p: Sent = .{};
+    try flushOne(s, &p, 1030);
+    try testing.expectEqual(@as(u64, 2000), s.held);
+    try expectEvents(s, &.{ .{ .writable = a }, .{ .writable = b } });
+}
+
 /// Fills the connection's cap with streams whose peer takes nothing.
 fn fillCap(s: *Streams, hogs: []StreamId) !void {
     const x: [64 << 10]u8 = @splat('h');

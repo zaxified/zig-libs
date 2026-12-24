@@ -20,6 +20,7 @@ const Plain = struct {
     given: [2][4]?[]u8 = @splat(@splat(null)),
     params: ?[]u8 = null,
     alerted: ?TransportError = null,
+    alerts: u8 = 0,
     /// How many secrets there were when the first octet of a level came.
     before_first: [4]?u8 = @splat(null),
     count: u8 = 0,
@@ -51,6 +52,7 @@ const Plain = struct {
 
     pub fn alert(s: *Plain, code: TransportError) void {
         s.alerted = code;
+        s.alerts += 1;
     }
 };
 
@@ -157,6 +159,27 @@ test "handshake: no common protocol is an alert at both ends, and nothing comes 
     const before = p.sinks[1].count;
     const r = try p.ends[1].feed(.initial, "more", &p.sinks[1]);
     try testing.expect(!r.done and r.early == null and p.sinks[1].count == before);
+    try testing.expectEqual(@as(u8, 1), p.sinks[1].alerts);
+}
+
+test "handshake: a client that does not know the server says so once, and no more" {
+    const w: *real.World = try .create(testing.allocator);
+    defer w.destroy();
+    var p: Pair = undefined;
+    try p.init(w, &.{"sim"});
+    defer p.deinit();
+    p.options.host = .{ .explicit = "elsewhere" };
+    const other: *Handshake = try .create(testing.allocator, .{ .client = &p.options }, .{}, "", "");
+    p.ends[0].destroy();
+    p.ends[0] = other;
+    try p.run(1000);
+    const c = &p.sinks[0];
+    try testing.expect(c.alerted != null and !p.done[0]);
+    // The parameters of a server that is nobody: not given out.
+    try testing.expect(c.params == null and c.given[1][3] == null);
+    const said = c.out[2].items.len;
+    const r = try p.ends[0].feed(.handshake, "more", c);
+    try testing.expect(!r.done and c.alerts == 1 and c.out[2].items.len == said);
 }
 
 test "handshake: what follows without TLS: tickets are passed over, anything else is refused" {

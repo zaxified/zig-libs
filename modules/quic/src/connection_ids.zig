@@ -156,24 +156,24 @@ pub const Remote = struct {
                 } else s.token = f.reset_token;
             }
         };
-        if (f.retire_prior_to > r.retired_below) {
-            r.retired_below = f.retire_prior_to;
-            for (&r.slots) |*s| if (s.used and s.seq < r.retired_below) {
-                s.used = false;
-                if (!r.retire(s.seq)) return .connection_id_limit_error;
-            };
-        }
+        r.retired_below = @max(r.retired_below, f.retire_prior_to);
+        const moves = r.slots[r.current].seq < r.retired_below;
+        for (&r.slots) |*s| if (s.used and s.seq < r.retired_below) {
+            s.used = false;
+            if (!r.retire(s.seq)) return .connection_id_limit_error;
+        };
         if (f.sequence < r.retired_below) {
             if (!r.retire(f.sequence)) return .connection_id_limit_error;
         } else known: {
-            for (&r.slots) |*s| if (s.used and s.seq == f.sequence) break :known;
+            // A slot not in use has a number below, or 0.
+            for (&r.slots) |*s| if (s.seq == f.sequence) break :known;
             for (&r.slots) |*s| if (!s.used) {
                 s.* = .{ .used = true, .seq = f.sequence, .cid = new, .token = f.reset_token };
                 break :known;
             };
             return .connection_id_limit_error;
         }
-        if (!r.slots[r.current].used) {
+        if (moves) {
             var best: ?u8 = null;
             for (&r.slots, 0..) |*s, i| {
                 if (s.used and (best == null or s.seq < r.slots[best.?].seq)) best = @intCast(i);

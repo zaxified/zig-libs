@@ -152,6 +152,12 @@ test "conn: no memory at any step: the connection ends with INTERNAL_ERROR, or n
                 break;
             }
             const c = d.ends[side].c;
+            // Every number a packet was protected with has been noted, or it might be used again under
+            // the same key. (One key all the time: nobody updates here.)
+            const sealed = c.keys.sealed;
+            for ([_]u64{ sealed[0], sealed[2], sealed[1] + sealed[3] }, &c.recovery.spaces) |n, *space| {
+                try testing.expectEqual(space.next - (if (space.skips) |k| k.count - 1 else 0), n);
+            }
             if (c.isOver()) {
                 try testing.expectEqual(@as(?quic.TransportError, .internal_error), d.fault(side));
                 failed[side] += 1;
