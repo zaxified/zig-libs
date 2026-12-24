@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** `compactByKey` collected record keys in a map with std's unseeded Wyhash. A client whose data names the key could append records with colliding keys and make compaction quadratic; the map uses `keyedhash` now.
 - **2026-12-04** — Faster `open` after a clean close (no API, format or recovery-rule change): `open` no longer fsyncs the newest segment when a valid `TAIL` mark vouches for all of it and the walk past the mark found nothing (`writeTailMark` synced those bytes before it wrote the mark; the fsync of an unchanged file was a device cache flush, about 3 ms of a 5.6 ms open of a 180 MB segment); the mark's index entries are read straight into the index array and checksummed in place instead of through a staging buffer (`IndexEntry` is now an `extern struct` for that). An unclean close, a stale mark or a cut tail still sync as before.
 
 - **2026-12-04** — New: `Log.truncateBefore(lsn)` / `Concurrent.truncateBefore` (+ `TruncateBeforeStats`) — record-granular head truncation (tidwall `TruncateFront`, raft-wal's head truncation): `dropBeforeLsn`'s whole segments, then a `compact` of the oldest remaining closed segment keeping the records at or above `lsn`. The newest segment is never rewritten (`kept_below` says its older records stay). Not atomic as a pair (each step is), idempotent. Additive.

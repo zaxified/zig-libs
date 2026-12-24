@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY:** the keys of a `getAll` batch and of the loads in flight were hashed by std's unseeded Wyhash. A client that asks for many keys chosen to share one probe chain made the batch quadratic; both tables use `keyedhash` now.
 - **2026-12-23** — **Fix:** a canceled caller that waits for another caller's load returns `error.Canceled` at once instead of swallowing the cancellation and waiting for the leader.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 whole-module mutation run (`ttl_fn`, `getAll`, refresh-after-write).
 - **2026-11-21** — **Additive:** `Options.refresh_after_ns` (Caffeine `refreshAfterWrite`): a positive entry past that age but not expired is served while one caller reloads it on its own thread; `Cache.refresh(key)` reloads a key unconditionally; `Stats.refreshes` (new field). Default off, stored layout and behaviour unchanged when off. `invalidate(key)` now uses `ramcache.Cache.remove` instead of the poison-generation shadow (same observable behaviour).

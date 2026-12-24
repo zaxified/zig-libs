@@ -27,6 +27,7 @@
 //! `assertInvariants` (debug builds and tests).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const types = @import("types.zig");
 
 const Instant = types.Instant;
@@ -85,7 +86,8 @@ pub fn WorkQueue(comptime Key: type) type {
         gpa: std.mem.Allocator,
         slots: []Slot,
         heap: []u32,
-        index: std.AutoHashMapUnmanaged(Key, u32),
+        index: types.KeyIndex(Key),
+        index_ctx: types.KeyContext(Key),
         capacity: u32,
         free_head: u32,
         ready_head: u32,
@@ -102,10 +104,11 @@ pub fn WorkQueue(comptime Key: type) type {
             const heap = try gpa.alloc(u32, capacity);
             errdefer gpa.free(heap);
 
-            var index: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+            var index: types.KeyIndex(Key) = .empty;
             errdefer index.deinit(gpa);
             // Pre-size once so no later `enqueue` can allocate or rehash.
-            try index.ensureTotalCapacity(gpa, capacity);
+            const index_ctx: types.KeyContext(Key) = .{ .key = .local() };
+            try index.ensureTotalCapacityContext(gpa, capacity, index_ctx);
 
             for (slots, 0..) |*s, i| {
                 s.* = .{
@@ -128,6 +131,7 @@ pub fn WorkQueue(comptime Key: type) type {
                 .slots = slots,
                 .heap = heap,
                 .index = index,
+                .index_ctx = index_ctx,
                 .capacity = capacity,
                 // With no capacity there is no free slot: every admission is
                 // `AtCapacity`.
@@ -156,7 +160,7 @@ pub fn WorkQueue(comptime Key: type) type {
         /// cold one by re-announcing itself), a waiting key is pulled forward,
         /// a running key is marked dirty.
         pub fn enqueue(self: *Self, key: Key) types.Error!Admission {
-            if (self.index.get(key)) |idx| {
+            if (self.index.getContext(key, self.index_ctx)) |idx| {
                 const s = &self.slots[idx];
                 switch (s.state) {
                     .ready => return .deduped,
@@ -183,7 +187,7 @@ pub fn WorkQueue(comptime Key: type) type {
         /// ready, since immediate work outranks deferred work.
         pub fn enqueueAfter(self: *Self, key: Key, now: Instant, delay_ns: u64) types.Error!Admission {
             const due = now +| delay_ns;
-            if (self.index.get(key)) |idx| {
+            if (self.index.getContext(key, self.index_ctx)) |idx| {
                 const s = &self.slots[idx];
                 switch (s.state) {
                     .ready => return .deduped,
@@ -208,7 +212,7 @@ pub fn WorkQueue(comptime Key: type) type {
         /// mid-pass — its dirty flags are cleared instead, so it is dropped
         /// when the pass returns.
         pub fn forget(self: *Self, key: Key) bool {
-            const idx = self.index.get(key) orelse return false;
+            const idx = self.index.getContext(key, self.index_ctx) orelse return false;
             const s = &self.slots[idx];
             switch (s.state) {
                 .ready => self.readyRemove(idx),
@@ -310,16 +314,16 @@ pub fn WorkQueue(comptime Key: type) type {
         // ── queries ─────────────────────────────────────────────────────────
 
         pub fn contains(self: *const Self, key: Key) bool {
-            return self.index.contains(key);
+            return self.index.containsContext(key, self.index_ctx);
         }
 
         pub fn stateOf(self: *const Self, key: Key) ?State {
-            const idx = self.index.get(key) orelse return null;
+            const idx = self.index.getContext(key, self.index_ctx) orelse return null;
             return self.slots[idx].state;
         }
 
         pub fn failuresOf(self: *const Self, key: Key) ?u32 {
-            const idx = self.index.get(key) orelse return null;
+            const idx = self.index.getContext(key, self.index_ctx) orelse return null;
             return self.slots[idx].failures;
         }
 
@@ -370,14 +374,14 @@ pub fn WorkQueue(comptime Key: type) type {
                 .force_drop = false,
             };
             // Capacity was reserved in `init`, so this cannot allocate.
-            self.index.putAssumeCapacityNoClobber(key, idx);
+            self.index.putAssumeCapacityNoClobberContext(key, idx, self.index_ctx);
             self.tracked += 1;
             return idx;
         }
 
         fn freeSlot(self: *Self, idx: u32) void {
             const s = &self.slots[idx];
-            _ = self.index.remove(s.key);
+            _ = self.index.removeContext(s.key, self.index_ctx);
             s.state = .free;
             s.prev = nil;
             s.heap_pos = nil;
@@ -1030,4 +1034,23 @@ test "sweep: finish and the slot accessors ignore an index that is not running" 
     q.setSlotFailures(1, 9);
     try std.testing.expectEqual(@as(u32, 9), q.slotFailures(1));
     q.assertInvariants();
+}
+
+test "hash flooding: object keys that collide do not make the queue quadratic" {
+    const gpa = std.testing.allocator;
+    // Integers std's unseeded Wyhash puts on one probe chain (low 12 bits alike).
+    const n = 2000;
+    var keys: [n]u64 = undefined;
+    var i: u64 = 0;
+    for (&keys) |*k| while (true) {
+        k.* = i;
+        i += 1;
+        if (std.hash.Wyhash.hash(0, std.mem.asBytes(k)) & 0xfff == 0) break;
+    };
+    var q = try WorkQueue(u64).init(gpa, n);
+    defer q.deinit();
+    keyedhash.test_compares = 0;
+    for (keys) |k| _ = try q.enqueue(k);
+    for (keys) |k| _ = try q.enqueue(k);
+    try std.testing.expect(keyedhash.test_compares < 20 * n);
 }

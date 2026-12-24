@@ -61,7 +61,7 @@ pub const meta = .{
     // reconciler, but nothing here is internally synchronized.
     .concurrency = .single_owner,
     .model_after = "Kubernetes controller-runtime (documented Reconciler/Result contract + client-go workqueue dedup & rate limiting) + Juniper `commit confirmed` / Cisco `configure replace ... commit timeout` for the rollback timer",
-    .deps = .{"resilience"},
+    .deps = .{ "resilience", "keyedhash" },
 };
 
 const types = @import("types.zig");
@@ -217,6 +217,7 @@ test "RollbackTimer drives a reconcile pass through requeue_after" {
 }
 
 test "meta declares the sibling deps the build wires" {
-    try testing.expectEqual(@as(usize, 1), meta.deps.len);
+    try testing.expectEqual(@as(usize, 2), meta.deps.len);
     try testing.expectEqualStrings("resilience", meta.deps[0]);
+    try testing.expectEqualStrings("keyedhash", meta.deps[1]);
 }
