@@ -9120,6 +9120,7 @@ test "seam: a dead stream is gone, a lost connection is closed" {
     try h2.encodeRstStream(gpa, &rst, b, .refused_stream);
     try testing.expect(std.mem.endsWith(u8, out.written(), rst.items));
     try testing.expectEqual(Sent.gone, s.sendEnd(b));
+    try testing.expectEqual(Taken.gone, s.sendData(b, "x", false));
 
     // No memory for a frame: the connection cannot go on (its HPACK state).
     s.wire.clearAndFree(gpa);
