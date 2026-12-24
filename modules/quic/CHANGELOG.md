@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **Fix:** `Connection.transmit` counts each datagram of a batch against the amplification
+  limit; before, every one of them had the whole credit. A packet too short for its header protection is
+  padded before the next one is written behind it (an assertion failed, or the two overlapped).
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** an idle connection holds under 8 KiB: the CRYPTO streams of
+  the handshake go with it. Tests of `quic.Connection`: every network profile of the rig with 10 000
+  seeds, the attack scripts, memory, dead stack, constant time, a fuzz harness; `tools/interop.zig`
+  against quic-go, `example/main.zig` with a connection.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** what is idle holds less: the smallest table of sent
   packets has 8 places (was 32), the table of stream frames in flight is given back when it had more
   than 8 (was 64).

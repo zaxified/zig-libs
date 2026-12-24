@@ -4,12 +4,15 @@
 //! place (header first, CRYPTO data behind its own header, Length patched last), then read the
 //! datagram back and walk its frames. Packet protection is left out: `quic-crypto` seals the payload
 //! and masks the header between the two halves. Then the streams of two ends joined by a buffer in
-//! place of packets.
+//! place of packets. Last a whole connection: handshake, a request and its answer, a close, both ends
+//! in one process and the datagrams passed from hand to hand.
 
 const std = @import("std");
 const quic = @import("quic");
+const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     // The extension a client puts into its ClientHello.
     var params_buf: [128]u8 = undefined;
     const params: quic.transport_params.Parameters = .{
@@ -67,6 +70,7 @@ pub fn main() !void {
     }
 
     try streams();
+    try connection(init.io, init.gpa);
 }
 
 /// A request on a stream: what each end does with `quic.streams`.
@@ -117,4 +121,142 @@ fn streams() !void {
     // Once per record, when the packet is acknowledged; `onLost` when it is declared lost.
     try client.onAcked(w.record);
     while (client.event()) |_| {}
+}
+
+/// One end of the connection below. A program has a socket where this has the other end.
+const End = struct {
+    c: quic.Connection,
+
+    /// Sends what there is to send: `transmit` until it gives null, after every other call.
+    fn flush(e: *End, now: quic.Instant, to: *End) void {
+        var buf: [16 * 1200]u8 = undefined;
+        while (e.c.transmit(now, &buf, 16)) |t| {
+            var at: usize = 0;
+            while (at < t.len) : (at += t.segment_size) {
+                const bytes = buf[at..@min(t.len, at + t.segment_size)];
+                to.c.receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = bytes });
+            }
+        }
+    }
+
+    /// `notice` for whoever drives the connection, then `event` for whoever uses its streams.
+    fn events(e: *End, name: []const u8) !void {
+        while (e.c.notice()) |n| switch (n) {
+            .connected => |x| std.debug.print("{s}: connected, protocol {s}\n", .{ name, x.alpn }),
+            else => {},
+        };
+        while (e.c.event()) |x| switch (x) {
+            .stream_opened => |dir| while (try e.c.acceptStream(dir)) |_| {},
+            .readable => |id| while (true) {
+                const r = e.c.peek(id) catch break;
+                if (r.bytes.len == 0 and !r.fin) break;
+                std.debug.print("{s}: stream {d}: {s}\n", .{ name, @backingInt(id), r.bytes });
+                const answer = r.fin and e.c.side == .server;
+                e.c.consume(id, r.bytes.len);
+                if (answer) {
+                    _ = try e.c.write(id, "hello back");
+                    try e.c.finishStream(id);
+                }
+                if (r.fin) break;
+            },
+            .closed => |why| std.debug.print("{s}: closed ({t})\n", .{ name, why }),
+            else => {},
+        };
+    }
+};
+
+fn connection(io: std.Io, gpa: std.mem.Allocator) !void {
+    // The server's certificate and key; here the test certificate of `tlsserver`.
+    const chain = [_][]const u8{&tlsserver.test_fixtures.ed25519_cert};
+    const key: std.crypto.sign.Ed25519.SecretKey = try .fromBytes(tlsserver.test_fixtures.ed25519_secret);
+    const certificate: tlsserver.CertifiedKey = .{ .chain = &chain, .key = .{ .ed25519 = &key } };
+    var secure: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+    try io.randomSecure(&secure);
+    var csprng: std.Random.DefaultCsprng = .init(secure);
+    // `Connection` puts the transport parameters in.
+    const quic_mode: tlsserver.server.Quic = .{ .transport_parameters = "" };
+    const server_tls: tlsserver.Config = .{
+        .certificate = .{ .fixed = &certificate },
+        .alpn_protocols = &.{"example"},
+        .random = csprng.random(),
+        .quic = &quic_mode,
+    };
+    var client_random: [tlsclient.Client.Options.entropy_len]u8 = undefined;
+    try io.randomSecure(&client_random);
+    const client_tls: tlsclient.quic.Options = .{
+        .host = .{ .explicit = "localhost" },
+        // A program gives its trusted certificates.
+        .ca = .self_signed,
+        .alpn_protocols = &.{"example"},
+        .transport_parameters = "",
+        .realtime_now = .{ .nanoseconds = 1_797_984_000 * std.time.ns_per_s },
+        .entropy = &client_random,
+    };
+
+    // Connection IDs, reset token and seeds are random and never used twice.
+    var random: [104]u8 = undefined;
+    try io.randomSecure(&random);
+    const client_cid = try quic.Cid.init(random[0..8]);
+    const server_cid = try quic.Cid.init(random[8..16]);
+    const first_dcid = try quic.Cid.init(random[16..24]);
+    const client_addr: quic.Address = .{ .ip4 = .loopback(50_000) };
+    const server_addr: quic.Address = .{ .ip4 = .loopback(443) };
+
+    // One pool and one configuration for all connections of a thread.
+    var pool: quic.pool.Pool = .init(gpa, .{});
+    defer pool.deinit();
+    const config: quic.connection.Config = .{};
+    var now: quic.Instant = 0;
+
+    var client: End = undefined;
+    try client.c.init(.{
+        .now = now,
+        .config = &config,
+        .tls = .{ .client = &client_tls },
+        .pool = &pool,
+        .seed = random[40..72],
+        .local = client_addr,
+        .remote = server_addr,
+        .local_cid = client_cid,
+        .original_dcid = first_dcid,
+    });
+    defer client.c.deinit();
+    // An endpoint makes this one when an Initial with an unknown connection ID arrives, from that
+    // packet's header.
+    var server: End = undefined;
+    try server.c.init(.{
+        .now = now,
+        .config = &config,
+        .tls = .{ .server = &server_tls },
+        .pool = &pool,
+        .seed = random[72..104],
+        .local = server_addr,
+        .remote = client_addr,
+        .local_cid = server_cid,
+        .remote_cid = client_cid,
+        .original_dcid = first_dcid,
+        .reset_token = random[24..40],
+    });
+    defer server.c.deinit();
+
+    var asked = false;
+    var closed = false;
+    while (!client.c.finished() or !server.c.finished()) {
+        client.flush(now, &server);
+        server.flush(now, &client);
+        try client.events("client");
+        try server.events("server");
+        if (!asked and client.c.state != .handshaking) {
+            asked = true;
+            const id = try client.c.openStream(.bidi);
+            _ = try client.c.write(id, "hello");
+            try client.c.finishStream(id);
+        } else if (asked and !closed and now > 1 * std.time.ns_per_s) {
+            closed = true;
+            client.c.close(0, "done");
+        }
+        // Nothing arrives by itself here, so wait for the next timer, at most a tenth of a second.
+        now += 100 * std.time.ns_per_ms;
+        for ([_]*End{ &client, &server }) |e| if (e.c.nextTimeout()) |t| if (t <= now) e.c.handleTimeout(now);
+    }
 }

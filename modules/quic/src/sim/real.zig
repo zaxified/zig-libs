@@ -26,6 +26,11 @@ pub const World = struct {
     chain: [1][]const u8,
     ed: std.crypto.sign.Ed25519.SecretKey,
     ck: tlsserver.CertifiedKey,
+    /// The same certificate, its key held by somebody else: `sign`.
+    ck_away: tlsserver.CertifiedKey,
+    /// The same leaf with 4.5 KB of certificates behind it, which nobody reads.
+    long_chain: [7][]const u8,
+    ck_long: tlsserver.CertifiedKey,
     csprng: std.Random.DefaultCsprng,
     ring: tlsresume.stek.DefaultRing,
     stek: tlsserver.StekTicketer(tlsresume.stek.DefaultRing),
@@ -49,11 +54,14 @@ pub const World = struct {
             .chain = .{&certs.ed25519_cert},
             .ed = try .fromBytes(certs.ed25519_secret),
             .ck = undefined,
+            .ck_away = undefined,
+            .long_chain = @splat(&certs.rsa2048_cert),
+            .ck_long = undefined,
             .csprng = .init(@splat(0x51)),
             .ring = .init(),
             .stek = undefined,
             .tickets = undefined,
-            .strikes = .init(gpa, 64, 3600 * 1000),
+            .strikes = .init(gpa, 1 << 14, 3600 * 1000),
             .early = undefined,
             .anchors = .{&client_certs.ca_cert},
             .verifier = undefined,
@@ -63,6 +71,9 @@ pub const World = struct {
             .client_key = .{ .ecdsa_secp256r1_sha256 = client_certs.p256_scalar },
         };
         w.ck = .{ .chain = &w.chain, .key = .{ .ed25519 = &w.ed } };
+        w.long_chain[0] = &certs.ed25519_cert;
+        w.ck_long = .{ .chain = &w.long_chain, .key = .{ .ed25519 = &w.ed } };
+        w.ck_away = .{ .chain = &w.chain, .key = null, .offload = .{ .schemes = &.{0x0807}, .verify = true } };
         w.ring.rotate(1, &@as([32]u8, @splat(0x33)), @divTrunc(base_ms, 1000));
         w.stek = .{ .ring = &w.ring };
         w.tickets = .{ .ticketer = w.stek.ticketer(), .clock = .{ .ctx = w, .now_ms = clock } };
@@ -76,6 +87,11 @@ pub const World = struct {
         w.strikes.deinit();
         w.cache.deinit();
         w.gpa.destroy(w);
+    }
+
+    pub fn sign(w: *const World, message: []const u8) ![64]u8 {
+        const pair: std.crypto.sign.Ed25519.KeyPair = try .fromSecretKey(w.ed);
+        return (try pair.sign(message, null)).toBytes();
     }
 
     fn clock(ctx: ?*anyopaque) i64 {
@@ -99,7 +115,15 @@ pub const Setup = struct {
     retry_hello: bool = false,
     /// Server: how many NEW_TOKEN frames, one after the handshake.
     new_token: bool = false,
+    /// Server: `World.ck_away`.
+    key_away: bool = false,
+    /// Server: `World.ck_long`: its answer is more than three times a ClientHello of one datagram.
+    long_chain: bool = false,
     client_cid_len: u8 = 8,
+    /// Server: the client comes back from our Retry.
+    retry_scid: ?Cid = null,
+    /// The Destination Connection ID of the first Initial; null: from the seed.
+    original: ?Cid = null,
 };
 
 /// Both ends compute the same connection IDs from the seed of the run, as an endpoint would tell them.
@@ -123,7 +147,7 @@ pub const Subject = struct {
     /// Client with 0-RTT: the application may begin before the handshake is over.
     begin: bool = false,
 
-    const Held = struct {
+    pub const Held = struct {
         setup: Setup,
         entropy: [tlsclient.Client.Options.entropy_len]u8,
         client_auth: tlsserver.ClientAuth,
@@ -143,7 +167,7 @@ pub const Subject = struct {
         random.bytes(&held.entropy);
         var seed: [32]u8 = undefined;
         random.bytes(&seed);
-        const original = cidOf(s.seed, 0, 8);
+        const original = setup.original orelse cidOf(s.seed, 0, 8);
         const client_cid = cidOf(s.seed, 1, setup.client_cid_len);
         const server_cid = cidOf(s.seed, 2, 8);
         const pool = try gpa.create(pool_mod.Pool);
@@ -174,7 +198,7 @@ pub const Subject = struct {
             held.quic_cfg = .{ .transport_parameters = "", .accept_early = held.setup.config.acceptEarly() };
             held.client_auth = .{ .verifier = w.verifier.verifier(), .clock = .{ .ctx = w, .now_ms = World.clock } };
             held.tls = .{
-                .certificate = .{ .fixed = &w.ck },
+                .certificate = .{ .fixed = if (setup.key_away) &w.ck_away else if (setup.long_chain) &w.ck_long else &w.ck },
                 .alpn_protocols = &.{"sim"},
                 .random = w.csprng.random(),
                 .quic = &held.quic_cfg,
@@ -197,6 +221,8 @@ pub const Subject = struct {
             .local_cid = if (s.side == .client) client_cid else server_cid,
             .remote_cid = if (s.side == .client) .{} else client_cid,
             .original_dcid = original,
+            .retry_scid = setup.retry_scid,
+            .address_validated = setup.retry_scid != null,
             .reset_token = if (s.side == .server) &token else null,
         });
         return .{ .gpa = gpa, .c = c, .pool = pool, .held = held, .seed = s.seed, .begin = c.early == .offered };

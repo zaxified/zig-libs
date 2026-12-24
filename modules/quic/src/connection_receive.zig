@@ -153,11 +153,16 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
     c.alive_at = c.now;
     switch (level) {
         .application => {
+            const phase = c.keys.write_phase;
             if (c.keys.follow(&o, c.now +| 3 * c.recovery.probeTimeout()) == .violation) {
                 c.fail(.key_update_error, null);
                 return .authentic;
             }
-            if (o.epoch == .next) c.stats.key_updates += 1;
+            if (o.epoch == .next) {
+                // Ours has changed with the peer's, unless we had begun: the wish is fulfilled.
+                if (c.keys.write_phase != phase) c.stats.key_updates += 1;
+                c.update_wanted = false;
+            }
             // RFC 9001 §4.9.3: 0-RTT packets that were overtaken are still taken for a while.
             if (c.early_until == null and c.keys.has(.read, .early)) c.early_until = c.now +| 3 * c.recovery.probeTimeout();
         },
@@ -381,7 +386,7 @@ fn countRetirement(c: *Connection) void {
 }
 
 fn onCrypto(c: *Connection, level: Level, offset: u64, data: []const u8) void {
-    const s = &c.crypto[@backingInt(level.space())];
+    const s = c.cryptoOf(level.space()) orelse return;
     if (data.len == 0) return;
     const after = level == .application;
     if (c.state != .handshaking and (!after or c.side == .server)) {
@@ -428,7 +433,8 @@ pub const Sink = struct {
 
     pub fn cryptoOut(s: *const Sink, level: handshake.Level, bytes: []const u8) error{OutOfMemory}!void {
         const c = s.c;
-        const n = try c.crypto[@backingInt(level.space())].out.write(c.pool, bytes, bytes.len);
+        const to = c.cryptoOf(level.space()) orelse return error.OutOfMemory;
+        const n = try to.out.write(c.pool, bytes, bytes.len);
         if (n != bytes.len) return error.OutOfMemory;
     }
 

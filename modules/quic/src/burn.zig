@@ -35,5 +35,5 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 pub const secret_burn = 1024;
 
 /// One header-protection mask, computed and applied: per packet, so tight.
-/// `stackprobe_test.zig` goes red when the body outgrows it.
+/// `connection_stackprobe_test.zig` goes red when the body outgrows it.
 pub const mask_burn = 256;

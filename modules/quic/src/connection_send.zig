@@ -44,6 +44,8 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
         const d = datagram(c, out[len..][0..size], ecn);
         // A fault: what is in this datagram never leaves, as if it were lost.
         if (c.isOver() or d == 0) break;
+        // At once: the next one of the batch has only the rest of what an unproved address may get.
+        c.path.sent +|= d;
         len += d;
         n += 1;
         if (d != size) break;
@@ -53,7 +55,6 @@ pub fn transmit(c: *Connection, out: []u8, max_datagrams: u16) ?connection.Trans
 }
 
 fn give(c: *Connection, ecn: types.Ecn, len: usize, segment: usize, datagrams: u16) connection.Transmit {
-    c.path.sent +|= len;
     c.stats.octets_sent += len;
     c.stats.datagrams_sent += datagrams;
     return .{ .local = c.path.local, .remote = c.path.remote, .ecn = ecn, .len = len, .segment_size = @intCast(segment) };
@@ -99,10 +100,7 @@ const Builder = struct {
         const c = b.c;
         const o = if (b.open) |*x| x else return;
         const buf = b.buf[o.start..];
-        const have = o.start + o.head.len + o.payload + tag_len;
-        // RFC 9001 §5.4.2: enough octets for the header protection's sample.
-        const short = packet.minPayload(@intCast(o.head.len - o.head.pn_offset)) -| (o.payload + tag_len);
-        const more = @max(least -| have, short);
+        const more = least -| b.end();
         if (more != 0) {
             @memset(buf[o.head.len + o.payload ..][0..more], 0);
             o.payload += more;
@@ -201,7 +199,7 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     // Everything that can fail for lack of memory, before the packet has a number. The packet before may
     // still wait for its row.
     try c.recovery.reserve(c.gpa, space, 1);
-    try c.own_rows.ensureUnusedCapacity(c.gpa, 2);
+    if (hasOwn(c, level)) try c.own_rows.ensureUnusedCapacity(c.gpa, 2);
 
     const start = b.end();
     const room = b.buf[start..];
@@ -234,6 +232,14 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         c.ping_owed = false;
     }
     if (o.payload == 0) return;
+    // RFC 9001 §5.4.2: enough octets for the header protection's sample. Here and not in `seal`: the
+    // packet behind this one is written before this one is sealed, and has to know where it ends.
+    const enough = packet.minPayload(@intCast(head.len - head.pn_offset)) - tag_len;
+    if (o.payload < enough) {
+        @memset(payload[o.payload..enough], 0);
+        o.payload = enough;
+        o.padded = true;
+    }
     // The number is used now, and the one of the packet before must be recorded first.
     if (b.open != null) {
         b.seal(0);
@@ -244,11 +250,17 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
 
 /// Is there anything for a packet of this level but an ACK?
 fn hasData(c: *Connection, level: Level) bool {
+    if (hasOwn(c, level)) return true;
+    return (level == .early or level == .application) and c.streams.wantsWrite();
+}
+
+/// The part of it that is not of the streams.
+fn hasOwn(c: *Connection, level: Level) bool {
     return switch (level) {
-        .initial, .handshake => c.crypto[@backingInt(level.space())].wants(),
-        .early => c.streams.wantsWrite(),
-        .application => c.crypto[2].wants() or c.handshake_done_owed or c.new_token_owed or c.path_response != null or
-            c.local_ids.owed() != null or c.remote_ids.owed() != null or c.streams.wantsWrite(),
+        .initial, .handshake => if (c.cryptoOf(level.space())) |s| s.wants() else false,
+        .early => false,
+        .application => c.crypto.wants() or c.handshake_done_owed or c.new_token_owed or c.path_response != null or
+            c.local_ids.owed() != null or c.remote_ids.owed() != null,
     };
 }
 
@@ -282,7 +294,7 @@ fn writeHeader(c: *Connection, buf: []u8, level: Level, pn: u62, acked: ?u62) ?p
 }
 
 fn crypto(c: *Connection, o: *Open, payload: []u8, space: recovery_mod.Space) void {
-    const s = &c.crypto[@backingInt(space)].out;
+    const s = &(c.cryptoOf(space) orelse return).out;
     const rest = payload[o.payload..];
     // 2^62 octets of handshake do not exist.
     const offset: u62 = @intCast(s.nextOffset());
@@ -400,5 +412,6 @@ fn closing(c: *Connection, out: []u8) ?connection.Transmit {
     }
     if (pos == 0) return null;
     c.close_owed = false;
+    c.path.sent +|= pos;
     return give(c, .not_ect, pos, pos, 1);
 }

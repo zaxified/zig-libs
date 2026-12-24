@@ -114,6 +114,10 @@ test {
     _ = @import("connection_ids.zig");
     _ = @import("handshake_test.zig");
     _ = @import("connection_test.zig");
+    _ = @import("connection_unit_test.zig");
+    _ = @import("connection_memory_test.zig");
+    _ = @import("connection_fuzz_test.zig");
+    _ = @import("connection_stackprobe_test.zig");
     _ = @import("sim/toy.zig");
     _ = @import("sim/run_test.zig");
     _ = @import("sim/net_test.zig");

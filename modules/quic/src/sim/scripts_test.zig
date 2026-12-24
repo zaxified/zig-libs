@@ -59,7 +59,7 @@ test "sim: the attack scripts against the toy" {
             .connection => waiting += 1,
         }
     }
-    if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print("scripts: {d} checked against the toy, {d} wait for the connection\n", .{ ran, waiting });
+    if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print("scripts: {d} checked against the toy, {d} for the connection only\n", .{ ran, waiting });
     try testing.expectEqual(@as(usize, 14), ran);
     try testing.expectEqual(@as(usize, 7), waiting);
 }
@@ -119,4 +119,40 @@ test "sim: the adversary writes long headers the codec reads back" {
     try testing.expect(api.sameAddress(third.local, net.client_local[1]));
     try testing.expect(a.transmit(1000, &out, 8) == null);
     try testing.expectEqual(@as(u62, 10), a.next_pn[0]);
+}
+
+const real = @import("real.zig");
+const turncoat = @import("turncoat.zig");
+const RealRig = rigmod.Rig(turncoat.Turncoat, real.Subject);
+
+test "sim: the attack scripts against the connection" {
+    const world: *real.World = try .create(testing.allocator);
+    defer world.destroy();
+    const honest: real.Setup = .{ .world = world };
+    var ran: usize = 0;
+    for (scripts.all) |s| {
+        // The handshake proves the address; the unit tests hold a server back before it.
+        if (s.row == 1) continue;
+        var seen: adv.Observed = .{};
+        const script: adv.Script = .{ .actions = s.actions, .session = toySession, .observed = &seen };
+        const client: turncoat.Setup = .{ .real = &honest, .script = &script };
+        var res = try RealRig.run(testing.allocator, .{
+            .profile = &open_road,
+            .workload = .{ .down = 64 << 10, .up = 0 },
+            .client_app = false,
+            .client_ctx = &client,
+            .server_ctx = &honest,
+            // The handshake is in it.
+            .alloc_bound = @max(s.expect.max_alloc, 256 << 10),
+            .client_alloc_bound = 4 << 20,
+            .expect_complete = false,
+        });
+        defer res.deinit(testing.allocator);
+        errdefer std.debug.print("row {d}, {s}: {?} close={?d} octets={d} closed={?s}\n", .{ s.row, s.name, res.violation, seen.close_code, seen.octets, res.closed[1] });
+        try testing.expectEqual(@as(?anyerror, null), res.violation);
+        try testing.expect(seen.sent > 0);
+        try scripts.verify(s.expect, &seen, res.closed[1]);
+        ran += 1;
+    }
+    try testing.expectEqual(scripts.all.len - 1, ran);
 }

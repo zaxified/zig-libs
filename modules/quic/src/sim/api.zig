@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The shape of a subject under test: one end of one connection, sans-I/O. The declarations copy
-//! the design of the connection that does not exist yet. The rig never builds these types by name:
+//! those of `quic.Connection`. The rig never builds these types by name:
 //! it passes anonymous literals and reads fields by name, so a subject may declare its own.
 //!
 //! A subject type `S` has:

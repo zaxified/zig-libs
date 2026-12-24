@@ -65,6 +65,12 @@ pub const Opened = struct {
     epoch: enum { current, next, previous } = .current,
 };
 
+/// Tells memcheck that what a key was used on is no secret of ours (`ctgrind_harness.zig`). Nothing
+/// without `-fvalgrind`.
+inline fn declassify(bytes: []const u8) void {
+    std.valgrind.memcheck.makeMemDefined(bytes);
+}
+
 pub const KeyRing = struct {
     gpa: Allocator,
     version: Version,
@@ -217,7 +223,10 @@ pub const KeyRing = struct {
         if (bytes.len < pn_offset + packet.min_protected_len) return error.Refused;
         const keys = if (level == .application) &k.read else slot(k.before.?, .read, level);
         const form: quic_crypto.HeaderForm = if (level == .application) .short else .long;
-        const pn_len = burn.run(burn.mask_burn, usize, unmaskBody, .{ &keys.header, form, bytes, pn_offset });
+        var pn_len = burn.run(burn.mask_burn, usize, unmaskBody, .{ &keys.header, form, bytes, pn_offset });
+        // Hidden from the network, not from us: the rest of `open` may depend on it.
+        declassify(std.mem.asBytes(&pn_len));
+        declassify(bytes[0 .. pn_offset + pn_len]);
         const header_len = pn_offset + pn_len;
         // 1 to 4 octets, by `unmaskBody`.
         const pn = packet_number.decodeBytes(largest, bytes[pn_offset..header_len]) catch unreachable;
@@ -228,6 +237,7 @@ pub const KeyRing = struct {
             k.refused += 1;
             return error.Refused;
         };
+        declassify(bytes[header_len..][0..n]);
         return .{
             .pn = pn,
             .first = bytes[0],

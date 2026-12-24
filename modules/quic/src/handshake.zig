@@ -41,7 +41,7 @@ pub const Tls = union(types.Side) {
 
 pub const Limits = struct {
     /// Server: the longest handshake message taken from a client: its ClientHello, or with client
-    /// authentication its certificate chain. Null: 4 KiB, 20 KiB with client authentication.
+    /// authentication its certificate chain. Null: 8 KiB, 20 KiB with client authentication.
     client_message: ?u32 = null,
     /// Server with a `CertificateSelector`: room for its longest first flight. The one of a fixed
     /// certificate is computed.
@@ -61,12 +61,16 @@ pub const Progress = struct {
 
 pub const CreateError = error{ OutOfMemory, InvalidConfig };
 
+/// The pieces a server's TLS reads its input in: room for one lies beside its longest message.
+const fragment_room = 1024;
+
+const ClientEngine = struct { tls: QuicClient, options: tlsclient.quic.Options, in: []u8, out: []u8 };
+const ServerEngine = struct { tls: Server, joiner: []u8, out: []u8, peer: []u8, ech: []u8 };
+
 pub const Handshake = struct {
     gpa: Allocator,
-    engine: union(types.Side) {
-        client: struct { tls: QuicClient, options: tlsclient.quic.Options, in: []u8, out: []u8 },
-        server: struct { tls: Server, joiner: []u8, out: []u8, peer: []u8, ech: []u8 },
-    },
+    /// Apart, because the one of a client is many times larger.
+    engine: union(types.Side) { client: *ClientEngine, server: *ServerEngine },
     /// What `installSecret` was called for, by direction and level.
     given: [2]u4 = @splat(0),
     params_given: bool = false,
@@ -92,8 +96,9 @@ pub const Handshake = struct {
         @memcpy(h.resumption[0..resumption.len], resumption);
         switch (tls) {
             .client => |o| {
-                h.engine = .{ .client = undefined };
-                const e = &h.engine.client;
+                const e = try gpa.create(ClientEngine);
+                errdefer gpa.destroy(e);
+                h.engine = .{ .client = e };
                 e.options = o.*;
                 e.options.transport_parameters = h.params[0..params.len];
                 e.in = try gpa.alloc(u8, @max(limits.server_message, tlsclient.quic.min_input_len));
@@ -106,8 +111,8 @@ pub const Handshake = struct {
             },
             .server => |cfg| {
                 if (cfg.quic == null) return error.InvalidConfig;
-                const message = limits.client_message orelse if (cfg.client_auth != null) @as(u32, 20 * 1024) else 4 * 1024;
-                const joiner = try gpa.alloc(u8, tlsserver.inbound.Joiner.bufferLen(message));
+                const message = limits.client_message orelse if (cfg.client_auth != null) @as(u32, 20 * 1024) else 8 * 1024;
+                const joiner = try gpa.alloc(u8, tlsserver.inbound.Joiner.bufferLenFor(message, fragment_room));
                 errdefer gpa.free(joiner);
                 const flight = switch (cfg.certificate) {
                     .fixed => |ck| tlsserver.server.minOutputLen(cfg, ck) + params.len,
@@ -119,8 +124,12 @@ pub const Handshake = struct {
                 errdefer gpa.free(peer);
                 const ech = try gpa.alloc(u8, if (cfg.ech) |x| tlsserver.ech.bufferLen(x.max_client_hello_len) else 0);
                 errdefer gpa.free(ech);
-                h.engine = .{ .server = .{ .tls = .init(cfg, joiner, out), .joiner = joiner, .out = out, .peer = peer, .ech = ech } };
-                const s = &h.engine.server.tls;
+                const e = try gpa.create(ServerEngine);
+                errdefer gpa.destroy(e);
+                h.engine = .{ .server = e };
+                e.* = .{ .tls = .init(cfg, joiner, out), .joiner = joiner, .out = out, .peer = peer, .ech = ech };
+                const s = &e.tls;
+                s.setQuicFragmentRoom(fragment_room) catch return error.InvalidConfig;
                 if (peer.len != 0) s.setPeerBuffer(peer);
                 if (ech.len != 0) s.setEchBuffer(ech);
                 s.setQuicTransportParameters(h.params[0..params.len]) catch return error.InvalidConfig;
@@ -134,17 +143,19 @@ pub const Handshake = struct {
     pub fn destroy(h: *Handshake) void {
         const gpa = h.gpa;
         switch (h.engine) {
-            .client => |*e| {
+            .client => |e| {
                 e.tls.deinit();
                 gpa.free(e.in);
                 gpa.free(e.out);
+                gpa.destroy(e);
             },
-            .server => |*e| {
+            .server => |e| {
                 e.tls.deinit();
                 gpa.free(e.joiner);
                 gpa.free(e.out);
                 gpa.free(e.peer);
                 gpa.free(e.ech);
+                gpa.destroy(e);
             },
         }
         gpa.destroy(h);
@@ -161,7 +172,7 @@ pub const Handshake = struct {
         var p: Progress = .{};
         if (h.failed) return p;
         switch (h.engine) {
-            .client => |*e| {
+            .client => |e| {
                 const r = e.tls.feed(@fromBackingInt(@backingInt(level)), octets) catch {
                     h.dead(sink, if (e.tls.errorCode()) |c| @fromBackingInt(@intCast(c)) else .internal_error);
                     return p;
@@ -171,7 +182,7 @@ pub const Handshake = struct {
                 try h.pump(sink);
                 if (p.done) if (e.tls.peerTransportParameters()) |b| h.parameters(sink, b);
             },
-            .server => |*e| {
+            .server => |e| {
                 const r = e.tls.quicFeed(@fromBackingInt(@backingInt(level)), octets) catch {
                     h.serverDead(sink);
                     return p;
@@ -193,7 +204,7 @@ pub const Handshake = struct {
     pub fn signatureRequest(h: *const Handshake) ?tlsserver.SignatureRequest {
         return switch (h.engine) {
             .client => null,
-            .server => |*e| e.tls.signatureRequest(),
+            .server => |e| e.tls.signatureRequest(),
         };
     }
 
@@ -214,8 +225,8 @@ pub const Handshake = struct {
     /// The protocol agreed on, or offered for 0-RTT; null before.
     pub fn alpn(h: *const Handshake) ?[]const u8 {
         return switch (h.engine) {
-            .client => |*e| e.tls.alpnProtocol() orelse if (e.tls.earlyOffer()) |o| o.alpn_protocol else null,
-            .server => |*e| e.tls.alpnProtocol(),
+            .client => |e| e.tls.alpnProtocol() orelse if (e.tls.earlyOffer()) |o| o.alpn_protocol else null,
+            .server => |e| e.tls.alpnProtocol(),
         };
     }
 
@@ -223,7 +234,7 @@ pub const Handshake = struct {
     /// without an offer.
     pub fn rememberedParameters(h: *const Handshake) ?[]const u8 {
         return switch (h.engine) {
-            .client => |*e| if (e.tls.earlyOffer()) |o| o.transport_parameters else null,
+            .client => |e| if (e.tls.earlyOffer()) |o| o.transport_parameters else null,
             .server => null,
         };
     }
@@ -232,21 +243,21 @@ pub const Handshake = struct {
     pub fn peerCertificate(h: *const Handshake) ?[]const u8 {
         return switch (h.engine) {
             .client => null,
-            .server => |*e| e.tls.peerCertificate(),
+            .server => |e| e.tls.peerCertificate(),
         };
     }
 
     pub fn serverName(h: *const Handshake) ?[]const u8 {
         return switch (h.engine) {
             .client => null,
-            .server => |*e| e.tls.serverName(),
+            .server => |e| e.tls.serverName(),
         };
     }
 
     /// Client: tickets go into a session cache as long as the handshake object lives.
     pub fn wantsTickets(h: *const Handshake) bool {
         return switch (h.engine) {
-            .client => |*e| e.options.session_cache != null,
+            .client => |e| e.options.session_cache != null,
             .server => false,
         };
     }
@@ -285,11 +296,11 @@ pub const Handshake = struct {
             }
         }
         switch (h.engine) {
-            .client => |*e| while (e.tls.output()) |o| {
+            .client => |e| while (e.tls.output()) |o| {
                 try sink.cryptoOut(@fromBackingInt(@backingInt(o.level)), o.data);
                 e.tls.discardOutput(o.data.len);
             },
-            .server => |*e| while (e.tls.quicOutput()) |o| {
+            .server => |e| while (e.tls.quicOutput()) |o| {
                 try sink.cryptoOut(@fromBackingInt(@backingInt(o.level)), o.data);
                 e.tls.discardOutput(o.data.len);
             },
@@ -298,18 +309,18 @@ pub const Handshake = struct {
 
     fn secretOf(h: *const Handshake, dir: Direction, level: Level) ?[]const u8 {
         return switch (h.engine) {
-            .client => |*e| e.tls.secret(if (dir == .read) .read else .write, @fromBackingInt(@backingInt(level))),
-            .server => |*e| e.tls.quicSecret(if (dir == .read) .read else .write, @fromBackingInt(@backingInt(level))),
+            .client => |e| e.tls.secret(if (dir == .read) .read else .write, @fromBackingInt(@backingInt(level))),
+            .server => |e| e.tls.quicSecret(if (dir == .read) .read else .write, @fromBackingInt(@backingInt(level))),
         };
     }
 
     fn suiteOf(h: *const Handshake, level: Level) ?u16 {
         return switch (h.engine) {
-            .client => |*e| if (level == .early)
+            .client => |e| if (level == .early)
                 @backingInt((e.tls.earlyOffer() orelse return null).cipher_suite)
             else
                 @backingInt(e.tls.cipherSuite() orelse return null),
-            .server => |*e| @backingInt(e.tls.cipherSuite() orelse return null),
+            .server => |e| @backingInt(e.tls.cipherSuite() orelse return null),
         };
     }
 };

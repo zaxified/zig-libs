@@ -126,7 +126,7 @@ fn setupOf(w: *World, seed: u64) [2]Setup {
             s.client_cid_len = 0;
             s.new_token = true;
         },
-        else => {},
+        else => s.long_chain = true,
     }
     return .{ c, s };
 }

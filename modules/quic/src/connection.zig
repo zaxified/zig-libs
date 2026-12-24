@@ -226,6 +226,7 @@ pub const Stats = struct {
     dropped_refused: u64 = 0,
     dropped_duplicate: u64 = 0,
     glitches: u64 = 0,
+    /// Each update once, whoever began it.
     key_updates: u64 = 0,
 };
 
@@ -332,7 +333,10 @@ pub const Connection = struct {
     streams: Streams,
     keys: keys_mod.KeyRing,
     tls: ?*handshake.Handshake = null,
-    crypto: [3]CryptoStream = @splat(.{}),
+    /// CRYPTO of 1-RTT packets.
+    crypto: CryptoStream = .{},
+    /// CRYPTO of Initial and Handshake packets, until the handshake is confirmed.
+    first_crypto: ?*[2]CryptoStream = null,
     after_tls: handshake.AfterHandshake = .{},
     tickets: u32 = 0,
 
@@ -458,6 +462,9 @@ pub const Connection = struct {
         const n = try c.encodeParameters(&buf, &o);
         var ticket: [resumption_len]u8 = undefined;
         cfg.resumption(&ticket);
+        const first = try c.gpa.create([2]CryptoStream);
+        first.* = @splat(.{});
+        c.first_crypto = first;
         c.tls = try .create(c.gpa, o.tls, cfg.handshake, buf[0..n], if (side == .server) &ticket else "");
         try c.keys.installInitial(side, if (o.retry_scid) |*r| r.slice() else o.original_dcid.slice());
         const sink: inbound.Sink = .{ .c = c };
@@ -520,7 +527,8 @@ pub const Connection = struct {
     fn release(c: *Connection) void {
         c.streams.deinit();
         c.releaseTls();
-        for (&c.crypto) |*s| s.deinit(c.pool);
+        c.crypto.deinit(c.pool);
+        c.dropFirstCrypto();
         c.dropKept();
         c.keys.deinit();
         c.recovery.deinit(c.gpa);
@@ -528,6 +536,19 @@ pub const Connection = struct {
         c.gpa.free(c.token);
         c.gpa.free(c.received_token);
         c.gpa.free(c.facts.text);
+    }
+
+    fn dropFirstCrypto(c: *Connection) void {
+        const first = c.first_crypto orelse return;
+        for (first) |*s| s.deinit(c.pool);
+        c.gpa.destroy(first);
+        c.first_crypto = null;
+    }
+
+    /// The CRYPTO stream of a space, null when the handshake is confirmed and it was one of its two.
+    pub fn cryptoOf(c: *Connection, space: recovery_mod.Space) ?*CryptoStream {
+        if (space == .application) return &c.crypto;
+        return if (c.first_crypto) |first| &first[@backingInt(space)] else null;
     }
 
     pub fn releaseTls(c: *Connection) void {
@@ -726,6 +747,7 @@ pub const Connection = struct {
         c.recovery.handshakeConfirmed(c.now);
         c.discard(.initial);
         c.discard(.handshake);
+        c.dropFirstCrypto();
         if (c.tls) |t| if (!t.wantsTickets()) c.releaseTls();
     }
 
@@ -735,7 +757,7 @@ pub const Connection = struct {
         c.keys.discard(level);
         c.probes[@backingInt(space)] = 0;
         c.recovery.discardSpace(c.gpa, c.now, space, &Settled{ .c = c, .discarding = true }) catch c.fail(.internal_error, null);
-        c.crypto[@backingInt(space)].deinit(c.pool);
+        if (c.cryptoOf(space)) |s| s.deinit(c.pool);
     }
 
     // ── notices and events ──────────────────────────────────────────────────
@@ -953,7 +975,7 @@ pub const Connection = struct {
 
     /// The contents of a packet are due again.
     fn requeueOwn(c: *Connection, space: recovery_mod.Space, own: *const Own) error{OutOfMemory}!void {
-        if (own.crypto_len != 0) try c.crypto[@backingInt(space)].out.onLost(c.gpa, own.crypto_offset, own.crypto_len, false);
+        if (own.crypto_len != 0) if (c.cryptoOf(space)) |s| try s.out.onLost(c.gpa, own.crypto_offset, own.crypto_len, false);
         c.handshake_done_owed = c.handshake_done_owed or own.handshake_done;
         c.new_token_owed = c.new_token_owed or own.new_token;
         for (own.cids[0..own.cid_count]) |seq| c.local_ids.lost(seq);
@@ -988,7 +1010,9 @@ pub const Connection = struct {
             if (record.isEmpty()) return;
             if (record.seq != 0) return c.streams.onAcked(record);
             const own = c.takeOwn(record.head);
-            if (own.crypto_len != 0) _ = try c.crypto[@backingInt(space)].out.onAcked(c.pool, own.crypto_offset, own.crypto_len, false);
+            if (own.crypto_len != 0) if (c.cryptoOf(space)) |s| {
+                _ = try s.out.onAcked(c.pool, own.crypto_offset, own.crypto_len, false);
+            };
             for (own.retired[0..own.retire_count]) |seq| c.remote_ids.acked(seq);
             if (!own.stream.isEmpty()) try c.streams.onAcked(own.stream);
         }

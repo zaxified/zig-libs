@@ -21,10 +21,17 @@
 //! in-order STREAM frame of 1150 octets to the table, reads it and writes the window updates that
 //! fall due; `send` writes 1150 octets to a stream, fills a packet and reports the packet sent 32
 //! packets ago as acknowledged.
+//!
+//! Two whole connections over a wire of memory, both ends counted, AES-128-GCM: `conn_bulk` carries
+//! 100 full packets one way, with the ACKs back, 16 datagrams a batch; `conn_requests` is 10 requests of
+//! 60 octets, each on a stream of its own, and their answers of 300; `conn_handshake` a whole handshake
+//! with an Ed25519 certificate and X25519, and both `deinit`.
 
 const std = @import("std");
 const bench = @import("benchkit");
 const quic = @import("quic");
+const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
 
 const bench_name = "bench-quic";
 
@@ -324,6 +331,148 @@ fn Rig(comptime n: usize, comptime side: quic.Side) type {
     };
 }
 
+/// Two connections joined by a buffer.
+const Wire = struct {
+    const Ends = [2]quic.Connection;
+    var ends: Ends = undefined;
+    var pools: [2]quic.pool.Pool = undefined;
+    var now: u64 = 1;
+    var chain = [_][]const u8{&tlsserver.test_fixtures.ed25519_cert};
+    var key: std.crypto.sign.Ed25519.SecretKey = undefined;
+    var certificate: tlsserver.CertifiedKey = undefined;
+    var csprng: std.Random.DefaultCsprng = .init(@splat(7));
+    const quic_mode: tlsserver.server.Quic = .{ .transport_parameters = "" };
+    var server_tls: tlsserver.Config = undefined;
+    var entropy: [tlsclient.Client.Options.entropy_len]u8 = @splat(9);
+    var client_tls: tlsclient.quic.Options = undefined;
+    const config: quic.connection.Config = .{};
+    const addresses = [2]quic.Address{ .{ .ip4 = .loopback(50_000) }, .{ .ip4 = .loopback(443) } };
+    var bulk: quic.StreamId = undefined;
+    var datagrams: u64 = 0;
+
+    fn prepare(gpa: std.mem.Allocator) !void {
+        key = try .fromBytes(tlsserver.test_fixtures.ed25519_secret);
+        certificate = .{ .chain = &chain, .key = .{ .ed25519 = &key } };
+        server_tls = .{ .certificate = .{ .fixed = &certificate }, .alpn_protocols = &.{"b"}, .random = csprng.random(), .quic = &quic_mode };
+        client_tls = .{
+            .host = .{ .explicit = "localhost" },
+            .ca = .self_signed,
+            .alpn_protocols = &.{"b"},
+            .transport_parameters = "",
+            .realtime_now = .{ .nanoseconds = 1_797_984_000 * std.time.ns_per_s },
+            .entropy = &entropy,
+        };
+        for (&pools) |*p| p.* = .init(gpa, .{});
+    }
+
+    fn connect() void {
+        const ids = [3]quic.Cid{ quic.Cid.init("client01") catch unreachable, quic.Cid.init("server01") catch unreachable, quic.Cid.init("original") catch unreachable };
+        const seed: [32]u8 = @splat(3);
+        for (&ends, 0..) |*c, i| c.init(.{
+            .now = now,
+            .config = &config,
+            .tls = if (i == 0) .{ .client = &client_tls } else .{ .server = &server_tls },
+            .pool = &pools[i],
+            .seed = &seed,
+            .local = addresses[i],
+            .remote = addresses[1 - i],
+            .local_cid = ids[i],
+            .remote_cid = if (i == 0) .{} else ids[0],
+            .original_dcid = ids[2],
+        }) catch @panic("init");
+        for (0..10) |_| {
+            turn();
+            if (ends[0].state == .confirmed and ends[1].state == .confirmed) return;
+        }
+        @panic("no handshake");
+    }
+
+    /// Everything both have to send now, and the timers a tenth of a millisecond later.
+    fn turn() void {
+        var buf: [16 * 1200]u8 = undefined;
+        for ([_]usize{ 1, 0 }) |i| {
+            while (ends[i].transmit(now, &buf, 16)) |t| {
+                var at: usize = 0;
+                while (at < t.len) : (at += t.segment_size) {
+                    ends[1 - i].receive(now, .{ .local = t.remote, .remote = t.local, .ecn = t.ecn, .bytes = buf[at..@min(t.len, at + t.segment_size)] });
+                    datagrams += 1;
+                }
+            }
+        }
+        now += 100_000;
+        for (&ends) |*c| {
+            if (c.nextTimeout()) |t| if (t <= now) c.handleTimeout(now);
+            while (c.notice()) |_| {}
+        }
+    }
+
+    fn take(i: usize, id: quic.StreamId) u64 {
+        var sum: u64 = 0;
+        while (true) {
+            const x = ends[i].peek(id) catch return sum;
+            const n = x.bytes.len;
+            const fin = x.fin;
+            if (n == 0 and !fin) return sum;
+            ends[i].consume(id, n);
+            sum += n;
+            if (fin) return sum;
+        }
+    }
+
+    const bulk_octets = 100 * 1150;
+
+    fn bulkRun() u64 {
+        var left: usize = bulk_octets;
+        var got: u64 = 0;
+        while (got < bulk_octets) {
+            while (left != 0) {
+                const n = ends[0].write(bulk, stream_data[0..@min(left, stream_data.len)]) catch @panic("write");
+                if (n == 0) break;
+                left -= n;
+            }
+            turn();
+            while (ends[1].event()) |_| {}
+            while (ends[0].event()) |_| {}
+            got += take(1, bulk);
+        }
+        return got;
+    }
+
+    fn requests() u64 {
+        var ids: [10]quic.StreamId = undefined;
+        for (&ids) |*id| {
+            id.* = ends[0].openStream(.bidi) catch @panic("open");
+            _ = ends[0].write(id.*, stream_data[0..60]) catch @panic("write");
+            ends[0].finishStream(id.*) catch @panic("finish");
+        }
+        var got: u64 = 0;
+        while (got < 300 * ids.len) {
+            turn();
+            while (ends[1].event()) |e| switch (e) {
+                .stream_opened => while (ends[1].acceptStream(.bidi) catch @panic("accept")) |_| {},
+                .readable => |id| if (id != bulk and take(1, id) == 60) {
+                    _ = ends[1].write(id, stream_data[0..300]) catch @panic("write");
+                    ends[1].finishStream(id) catch @panic("finish");
+                },
+                else => {},
+            };
+            turn();
+            while (ends[0].event()) |e| switch (e) {
+                .readable => |id| got += take(0, id),
+                else => {},
+            };
+        }
+        return got;
+    }
+
+    fn handshakes() u64 {
+        connect();
+        const n = ends[0].stats.packets_sent;
+        for (&ends) |*c| c.deinit();
+        return n;
+    }
+};
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -373,6 +522,19 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
+    try Wire.prepare(std.heap.smp_allocator);
+    _ = Wire.handshakes();
+    Wire.connect();
+    Wire.bulk = try Wire.ends[0].openStream(.uni);
+    for (0..100) |_| _ = Wire.bulkRun();
+    Wire.datagrams = 0;
+    // Gate: full packets, and an ACK for every second one at most.
+    const bulk_got = Wire.bulkRun();
+    if (bulk_got != Wire.bulk_octets or Wire.datagrams < 100 or Wire.datagrams > 160 or Wire.requests() != 3000) {
+        std.debug.print("{s}: connection gate FAILED: {d} octets, {d} datagrams\n", .{ bench_name, bulk_got, Wire.datagrams });
+        return 1;
+    }
+
     var obuf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &fw.interface;
@@ -388,6 +550,7 @@ pub fn main(init: std.process.Init) !u8 {
         .{ "send_1_stream", Send1.send },        .{ "send_100_streams", Send100.send },
         .{ "sender", Sender(false).packet },     .{ "sender_loss", Sender(true).packet },
         .{ "receiver", Receiver(false).packet }, .{ "receiver_loss", Receiver(true).packet },
+        .{ "conn_bulk", Wire.bulkRun },          .{ "conn_requests", Wire.requests },
     }) |work| {
         if (bench.selected(work[0], filters)) {
             var side: bench.Side = .{};
@@ -396,6 +559,13 @@ pub fn main(init: std.process.Init) !u8 {
             try w.print("{s:<16} {d:>8.1} {d:>10.0} {d:>6.1}%\n", .{ work[0], side.best_ns, side.best_cyc, 100 * side.spread(by) });
             try w.flush();
         }
+    }
+    // It takes the place of the two above.
+    if (bench.selected("conn_handshake", filters)) {
+        for (&Wire.ends) |*c| c.deinit();
+        var side: bench.Side = .{};
+        for (0..rounds) |_| side.add(bench.timeIt(io, cyc, Wire.handshakes, .{}, false));
+        try w.print("{s:<16} {d:>8.1} {d:>10.0} {d:>6.1}%\n", .{ "conn_handshake", side.best_ns, side.best_cyc, 100 * side.spread(side.best_cyc > 0) });
     }
     if (bench.selected("gap_flood", filters))
         try w.print("gap_flood        {d} ns per packet of 200 frames\n", .{try gapFlood(io, std.heap.smp_allocator)});
