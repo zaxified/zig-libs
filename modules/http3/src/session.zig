@@ -11,8 +11,9 @@
 //! while (session.next(q, now)) |ev| switch (ev) { ... };   // the application acts here
 //! ```
 //!
-//! After any call of the session both loops run again, until neither has anything, before the owner
-//! waits. It waits no longer than `nextDeadline` says.
+//! After any call of the session both loops run again before the owner waits, until `event` gives null
+//! right after `next` did: `next` may consume octets and report nothing, and a transport that had
+//! stopped receiving goes on only when asked. The owner waits no longer than `nextDeadline` says.
 //!
 //! **Messages.** A client opens one with `request`, a server learns of one by `.head`. Body octets are
 //! announced by `.body` and copied out by `readBody`; call it until it returns 0. `.end` follows the
@@ -137,10 +138,9 @@ pub fn Session(comptime T: type) type {
             /// The peer's SETTINGS.
             settings: PeerSettings,
             /// A request, or a response (interim ones too). The fields are the caller's to free with
-            /// `HeaderList.deinit`. `early`: taken before the handshake completed. `end`: no body
-            /// follows.
-            /// `end`: the stream ended behind the head; a `content-length` that promises more is still
-            /// to be found out (`.failed`).
+            /// `HeaderList.deinit`. `early`: taken before the handshake completed. `end`: the stream
+            /// ended behind the head; a `content-length` that promises more is still to be found out
+            /// (`.failed`).
             head: struct { id: StreamId, fields: HeaderList, early: bool, end: bool },
             /// Server: a request head above the limit. Answer it (431); its body is not read.
             head_too_large: StreamId,
@@ -1781,6 +1781,16 @@ pub fn Session(comptime T: type) type {
         /// Closes the connection. What the peer's transport does not have yet may be lost.
         pub fn close(s: *Self, q: *T, c: u62) void {
             s.fatal(q, c);
+        }
+
+        /// What the peer asked for; the default when it said nothing. Null: no such stream.
+        pub fn priorityOf(s: *const Self, id: StreamId) ?Priority {
+            return if (s.find(id)) |st| st.priority else null;
+        }
+
+        /// Our side of the stream is not over: more may be sent, or `.delivered` is to come.
+        pub fn sending(s: *const Self, id: StreamId) bool {
+            return if (s.find(id)) |st| !st.write_over else false;
         }
 
         /// Request streams the session holds state for.

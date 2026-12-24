@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the owner's loop is described as it has to
+  be: `event` has the last word, also after a `next` that gave null. A loop that stopped
+  when both had nothing could leave octets in a transport that receives for all streams at
+  once. `.head`'s `end` is described once. **ADDED:** `Session.priorityOf`, `Session.sending`.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the session's fuzz harness also puts a
   server with a QPACK dynamic table against bare octets, heard partly after a close.
 - **2026-12-23** — **BUG FIX:** `Session` forgets the PRIORITY_UPDATE of a request whose head
