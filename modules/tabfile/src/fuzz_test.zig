@@ -79,14 +79,17 @@ fn makeText(src: std.Random, m: *Made) void {
         m.put(sep);
         m.put(end);
     }
-    const width = 1 + pick(src, 5);
+    // Now and then wider than the first buffer of fields.
+    const width = if (pick(src, 16) == 0) 60 + pick(src, 80) else 1 + pick(src, 5);
     // Now and then far more lines than a sample takes.
     const lines = if (pick(src, 24) == 0) 200 + pick(src, 400) else pick(src, 12);
     for (0..lines) |_| {
-        const n = if (pick(src, 4) == 0) pick(src, 8) else width;
+        // and one wide line in a table that is not
+        const n = if (pick(src, 32) == 0) 60 + pick(src, 80) else if (pick(src, 4) == 0) pick(src, 8) else width;
         for (0..n) |i| {
             if (i != 0) m.put(sep);
-            m.put(words[pick(src, words.len)]);
+            // a wide line of short fields, so that several of them fit
+            m.put(words[pick(src, if (n > 8) 3 else words.len)]);
         }
         m.put(end);
     }
@@ -112,6 +115,22 @@ fn makeBook(src: std.Random, gpa: std.mem.Allocator) ![]u8 {
     const rows = if (long) 201 + pick(src, 40) else pick(src, 10);
     var at: usize = 0;
     const left = pick(src, 4);
+    if (pick(src, 8) == 0) {
+        const width = 3 + pick(src, 3);
+        for (0..2 + pick(src, 4)) |row| {
+            at += 1;
+            try w.print("<row r=\"{d}\">", .{at});
+            // the first row is one caption short, at either end or inside
+            const gap = if (row == 0) pick(src, width) else width;
+            for (0..width) |col| {
+                if (col == gap) continue;
+                const cell = if (row == 0 or pick(src, 4) != 0) cells[pick(src, 3)] else cells[pick(src, cells.len)];
+                try w.print("<c r=\"{c}{d}\"{s}", .{ 'A' + @as(u8, @intCast(col)), at, cell });
+            }
+            try w.writeAll("</row>");
+        }
+        return tests.workbookOf("", xml.written());
+    }
     for (0..rows) |_| {
         at += 1 + pick(src, 8) / 6;
         try w.print("<row r=\"{d}\"{s}>", .{ at, if (pick(src, 8) == 0) " hidden=\"1\"" else "" });
@@ -133,6 +152,8 @@ fn makeBook(src: std.Random, gpa: std.mem.Allocator) ![]u8 {
 
 fn options(src: std.Random) tabfile.Options {
     var o: tabfile.Options = .{ .known_names = &.{ "code", "name" }, .max_columns = 16, .max_record_bytes = 512 };
+    // the same with room for the wide texts
+    if (pick(src, 8) == 0) o = .{ .max_columns = 100 };
     if (pick(src, 2) == 0) return o;
     o.delimiter = ([_]?u8{ null, null, 0, ';', ',', '\t', '"', '\n', 'a' })[pick(src, 9)];
     o.delimiters = ([_][]const u8{ ";\t,|", ",;", "", "a \"\n" })[pick(src, 4)];
@@ -145,8 +166,8 @@ fn options(src: std.Random) tabfile.Options {
     if (pick(src, 4) == 0) o.known_names = &.{};
     if (pick(src, 4) == 0) o.total_captions = &.{ "1", "a" };
     o.sheet = if (pick(src, 16) == 0) 1 else null;
-    o.max_columns = ([_]u32{ 0, 1, 2, 3, 16, 100, std.math.maxInt(u32) })[pick(src, 7)];
-    o.max_record_bytes = ([_]usize{ 0, 4, 64, 512, std.math.maxInt(usize) })[pick(src, 5)];
+    o.max_columns = ([_]u32{ 0, 1, 2, 3, 16, 65, 100, std.math.maxInt(u32) })[pick(src, 8)];
+    o.max_record_bytes = ([_]usize{ 0, 4, 64, 512, 4096, std.math.maxInt(usize) })[pick(src, 6)];
     o.max_quoted_lines = ([_]usize{ 0, 1, 64, std.math.maxInt(usize) })[pick(src, 4)];
     return o;
 }
