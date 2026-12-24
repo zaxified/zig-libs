@@ -6,7 +6,7 @@
 
 **Scope:** core — openrdap/rdap v0.10.2 (Go) and icann-rdap v1.0.0 (Rust) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (456/466, 10 eq) · src fcc8689c9d869bca
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (458/468, 10 eq) · src 8c2d5462c5630273
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RDAP_FUZZ) · ct n/a — public registry queries (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; `Client.query` with `follow_related` swallowed a cancel or an allocation failure of the related hop and now returns it; 1 LOW noted)
 
@@ -85,6 +85,10 @@ Re-run 2026-09-30 per `SURVEY-PLAYBOOK.md` (first pass: the 2026-08-22 pilot, wh
   thread-safe; returned URL slices die with the next refresh of that registry. The cache dials only `base_url`
   (default `https://data.iana.org/rdap/`, caller configuration, not registry content), so `DestinationPolicy` does
   not gate it; the URLs it returns are still untrusted input for `Client`'s policy.
+
+**Object members (2026-12-23).** `parseResponse` and `parseBootstrap` run `jsontext.checkLimits` (1000 members per object, sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap)) before the parse: `std.json`'s object map has a fixed hash seed. The module bounds no length; the caller does.
+
+**Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
 ## Threat model / out of scope
 

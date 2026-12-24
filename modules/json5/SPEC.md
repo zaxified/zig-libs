@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — the json5 crate 1.3.1 (callum-oakley/json5-rs, the fastest JSON5 reader measured, see Performance) accepts a document whose block comment never closes (`{a: 1} /* unterminated` → `{"a":1}`): its comment skipper stops at end of input without an error, so a config cut off inside a comment reads as complete; json5/json5 2.2.3 and this module refuse it (test "lead: a truncated block comment is refused", probe `tools/rs_field/src/bin/lead.rs`) (measured 2026-10-24) · correctness — the same crate reads the string `'\9'` as `"9"` (its `'1'..'9'` escape range excludes `9`; ES5.1 §7.8.4 has no `\8`/`\9` escape); the reference and this module refuse it (test "lead: `\8` and `\9` are no escapes") (measured 2026-10-24) · feature — an integer literal past 128 bits (`123456789012345678901234567890123456789012`) is a number here (a `number_string` in a `std.json.Value`, 1.2345678901234568e41 in an `f64`, as the reference reads it); both Rust crates refuse it ("number too large" / "Invalid integer literal") (test "lead: an integer past 128 bits is a number") (measured 2026-10-24)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (77/84, 7 eq) · src 42ab9e956d7f0f62
+**Audit:** review 2026-11-12 · mutation 2026-12-23 (87/95, 8 eq) · src a5b034aed507fe0b
 
 **Hardening:** fuzz 2026-10-24 (200,000-run budget per harness clean, JSON5_FUZZ; 3 harnesses incl. the single-pass reader against the two-stage path, ReleaseSafe) · ct n/a — JSON5 parsing (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator pass + independent sweep of every pub entry point: the diagnostic prefix no longer grows with an input run of `_` (quadratic output), recovery counters widened)
 
@@ -200,6 +200,12 @@ Residual risks a caller bounds itself:
   buffers pays; the reference has no cap either, both knobs are the caller's (test "indent bound").
 - **Depth.** The typed parse stops at `ParseOptions.max_depth`; a `std.json.Value` target is unlimited
   (heap, not stack); `preprocessAnnotated` has no limit.
+
+**Object members (2026-12-23).** `parseFromSlice` refuses (`error.TooManyMembers`) an object of more than `ParseOptions.max_object_members` (1000) members, or a sum of members² over the work budget (`jsontext.probeWorkBudget` of the input length and the cap: at least 4e8, growing with the input, never below the cap squared): `std.json`'s object map has a fixed hash seed, so keys chosen to collide cost the square of their number. `preprocess` alone checks nothing; its output is plain JSON for `jsontext.checkLimits`.
+
+**Mutation delta (2026-12-23):** 9 mutants over the member bound on both parse paths (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (2 only by a test added after the first run).
+
+**Mutation delta after review (2026-12-23):** 2 mutants over the budget both parse paths use (schemata, ReleaseSafe): 1 killed, 0 open, 1 equivalent (json5: the direct reader falling back at the floor gives the same value through the two-stage path, only slower).
 
 ## Verification
 

@@ -11,7 +11,7 @@ CBOR/COSE — not a new crypto implementation.
 complete for `none`/`packed`/`fido-u2f`/`apple`/`tpm`/`android-key`.** See `SPEC.md`
 for the full threat model and *Backlog / deferred*.
 
-**Deps:** `cbor` (CBOR/COSE), `rsa`, `p256`, `p384`, `p521`, `x509` (certificate parsing through
+**Deps:** `jsontext` (the object-member bound before a parse), `cbor` (CBOR/COSE), `rsa`, `p256`, `p384`, `p521`, `x509` (certificate parsing through
 `x509.safe`, the AAGUID extension walk).
 
 | File | Contents |

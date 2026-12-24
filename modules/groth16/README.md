@@ -159,5 +159,6 @@ ported. The test data in `src/testdata/snarkjs/` is output of circom 2.2.3 and
 snarkjs@0.7.6 run as black-box oracles by `tools/snarkjs/gen.sh` (their GPL
 source was not read; the files hold points and field elements of our own
 circuit, see SPEC.md § 8). See [SPEC.md](SPEC.md) for the design, the Fable-vs-Opus tier call, and
-the anchor plan. Depends on the sibling `bn254` module for `Fr`/`G1`/`G2`/the
+the anchor plan. Depends on `jsontext` (the object-member bound before a snarkjs file is parsed).
+Depends on the sibling `bn254` module for `Fr`/`G1`/`G2`/the
 pairing/the verifier.

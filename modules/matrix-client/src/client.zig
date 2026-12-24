@@ -97,6 +97,12 @@ pub const Options = struct {
     /// The largest answer read (its text; the parse takes far more, see
     /// `max_answer_memory`). An error answer is read up to 64 KiB only.
     max_response: usize = 64 * 1024 * 1024,
+    /// Most members of one object in an answer (`matrix_json.ParseOptions.max_members`,
+    /// `error.TooManyMembers` beyond it). Raise it for an account whose maps are
+    /// larger: the budget on the sum of members² over one answer
+    /// (`jsontext.probeWorkBudget`) grows with it, so one object of that size
+    /// is always let through.
+    max_object_members: usize = matrix_json.default_max_members,
     /// What the parse of one answer may hold, in bytes (`error.AnswerTooBig`
     /// beyond it): the bytes requested for the text and the tree, none counted
     /// back, so never less than the resident memory (measured 0.5 to 0.9 of it,
@@ -163,6 +169,10 @@ pub const Error = http.Client.Error || api.Error || error{
     MalformedAnswer,
     /// Reading the answer would take more than `Options.max_answer_memory`.
     AnswerTooBig,
+    /// An object of the answer is over `Options.max_object_members`, or the
+    /// answer's objects together are over the work budget that goes with it.
+    /// The same request gets the same answer: raise the limit, do not repeat it.
+    TooManyMembers,
     /// `Request.wait_ms` over `Options.max_wait_ms`.
     WaitTooLong,
     /// A download is longer than the limit given. What came before the limit was
@@ -844,8 +854,9 @@ pub const Client = struct {
             refusal.* = try .parse(arena, res.status, res.header("retry-after"), body);
             return error.Refused;
         }
-        const value = matrix_json.parse(arena, body, .{ .duplicate_keys = .last }) catch |err| switch (err) {
+        const value = matrix_json.parse(arena, body, .{ .duplicate_keys = .last, .max_members = c.options.max_object_members }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyMembers => return error.TooManyMembers,
             else => return error.MalformedAnswer,
         };
         if (value != .object) return error.MalformedAnswer;
@@ -978,8 +989,9 @@ pub const Client = struct {
         }
         var budget: Budget = .init(scratch, c.options.max_answer_memory);
         const body = res.readAllAllocTimeout(budget.allocator(), c.options.max_response, c.options.body_timeout_ms) catch |err| return if (err == error.OutOfMemory and budget.exceeded) error.AnswerTooBig else err;
-        return matrix_json.parse(budget.allocator(), body, .{ .duplicate_keys = .last }) catch |err| switch (err) {
+        return matrix_json.parse(budget.allocator(), body, .{ .duplicate_keys = .last, .max_members = c.options.max_object_members }) catch |err| switch (err) {
             error.OutOfMemory => if (budget.exceeded) error.AnswerTooBig else error.OutOfMemory,
+            error.TooManyMembers => error.TooManyMembers,
             else => error.MalformedAnswer,
         };
     }

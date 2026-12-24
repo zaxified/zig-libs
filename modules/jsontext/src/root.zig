@@ -3,8 +3,8 @@
 //! jsontext — small, dependency-free JSON text helpers: write a byte string as a
 //! JSON string literal (RFC 8259 §7) with a chosen policy for ill-formed UTF-8,
 //! optional `\uXXXX` for all non-ASCII, optional HTML-safe escaping; and a
-//! string-aware nesting prescan (`depthWithin`) to cap depth before a parser
-//! allocates.
+//! string-aware prescan (`depthWithin`, `checkLimits`) to cap nesting and object
+//! members before a parser allocates and hashes.
 //!
 //! It is a *text* helper, not a JSON library: it neither parses nor builds
 //! documents (`std.json` does that). It exists so the string escaper, which a
@@ -13,7 +13,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "JSON text helpers: string-literal writer (RFC 8259 §7; U+FFFD / byte-escape / reject for ill-formed UTF-8, ASCII-only and HTML-safe options) and a string-aware nesting-depth prescan",
+    .doc = "JSON text helpers: string-literal writer (RFC 8259 §7; U+FFFD / byte-escape / reject for ill-formed UTF-8, ASCII-only and HTML-safe options) and a string-aware nesting-depth and object-member prescan",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows },
     .platform = .any,
@@ -410,6 +410,115 @@ pub fn depthWithin(bytes: []const u8, max_depth: usize) bool {
     return true;
 }
 
+// ── member limits ───────────────────────────────────────────────────────────
+//
+// A JSON object parsed into `std.json.Value` (or `std.json.ArrayHashMap`, or
+// any map with a fixed hash seed) costs the SQUARE of its member count when the
+// keys are chosen to collide, and such keys take seconds to find. `std.json`
+// cannot be given a seed, so the bound has to be checked on the text, before
+// the parse.
+
+/// `Limits.max_members` when not set.
+pub const default_max_members: usize = 1000;
+
+/// The smallest budget `probeWorkBudget` gives, on the sum, over all objects
+/// of the document, of the square of their member counts. A full hash
+/// collision in `std.json.Value` costs about 2.2 ns per unit (ReleaseSafe,
+/// x86-64, 2026-12-23), so this is about 0.9 s of one core.
+pub const default_max_probe_work: u64 = 400_000_000;
+
+/// The units of members² `probeWorkBudget` allows for each octet of text.
+/// An honest `std.json.Value` parse costs 12 to 15 ns per octet; 16 units of a
+/// full collision cost about 35 ns. So past the floor a hostile text costs a
+/// small multiple (about 3) of an honest one of the same size, at any size.
+pub const probe_work_per_octet: u64 = 16;
+
+/// The budget `Limits.max_probe_work = null` stands for: the larger of
+///
+/// - `default_max_probe_work` (4e8), so that small texts have room;
+/// - `probe_work_per_octet` (16) times `len`, plus `max_members` squared.
+///
+/// The first term of the sum keeps honest objects within the budget while
+/// their member count is at most 16 times the octets of an average member, at
+/// any size (100 members of 7 octets, 200 of 13); the second lets one object of
+/// the size the caller allows through, whatever surrounds it.
+///
+/// Above 4e8, a text of wide objects made of very short members is still
+/// refused (1000 members of 7 octets each are 145 units per octet).
+pub fn probeWorkBudget(len: usize, max_members: usize) u64 {
+    const m: u64 = max_members;
+    return @max(default_max_probe_work, m *| m +| probe_work_per_octet *| @as(u64, len));
+}
+
+/// Bounds `checkLimits` and `findViolation` enforce.
+pub const Limits = struct {
+    /// Members of any one object.
+    max_members: usize = default_max_members,
+    /// The sum of members² over all objects. This is what bounds the total
+    /// cost: a cap per object alone leaves it growing with the size of the
+    /// document times the cap. Null: `probeWorkBudget(text.len, max_members)`.
+    max_probe_work: ?u64 = null,
+    /// Open `[`/`{` at once, the same count as `depthWithin`; null: not checked.
+    max_depth: ?usize = null,
+};
+
+pub const LimitError = error{ TooManyMembers, TooMuchProbeWork, TooDeep };
+
+/// The first limit a text crosses, and the offset of the byte that crossed it.
+pub const Violation = struct { err: LimitError, offset: usize };
+
+/// Levels of nesting with a member counter of their own. Deeper levels share
+/// one counter that is never reset: it over-counts, it never under-counts.
+const counted_levels = 1024;
+
+/// `findViolation` without the offset.
+pub fn checkLimits(bytes: []const u8, limits: Limits) LimitError!void {
+    if (findViolation(bytes, limits)) |v| return v.err;
+}
+
+/// One pass over `bytes`, no allocation (about 4 KiB of stack); strings are
+/// skipped. A member is counted at each `:` outside a string, on the innermost
+/// open bracket. In well-formed JSON that is exactly the member count,
+/// duplicates included. It is not a validator: on damaged text the count is at
+/// least what a parser inserts before it stops, so passing text is safe to
+/// parse, and the parser stays responsible for the verdict on everything else.
+/// Damaged text may also be refused here first.
+pub fn findViolation(bytes: []const u8, limits: Limits) ?Violation {
+    var counts: [counted_levels + 1]u32 = undefined;
+    counts[0] = 0;
+    counts[counted_levels] = 0;
+    var depth: usize = 0;
+    var work: u64 = 0;
+    const budget = limits.max_probe_work orelse probeWorkBudget(bytes.len, limits.max_members);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        switch (bytes[i]) {
+            '"' => {
+                i += 1;
+                while (i < bytes.len and bytes[i] != '"') : (i += 1) {
+                    if (bytes[i] == '\\') i += 1;
+                }
+            },
+            '[', '{' => {
+                depth += 1;
+                if (limits.max_depth) |m| if (depth > m) return .{ .err = error.TooDeep, .offset = i };
+                if (depth < counted_levels) counts[depth] = 0;
+            },
+            ']', '}' => depth -|= 1,
+            ':' => {
+                const c = &counts[@min(depth, counted_levels)];
+                if (c.* >= limits.max_members) return .{ .err = error.TooManyMembers, .offset = i };
+                // (n+1)² - n²
+                work +|= 2 * @as(u64, c.*) + 1;
+                c.* +|= 1;
+                if (work > budget) return .{ .err = error.TooMuchProbeWork, .offset = i };
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 test {
@@ -782,6 +891,165 @@ test "depthWithin: braces count like brackets, a string ends after an escape, cl
     // The escape flag is cleared after one byte, and is not set outside a string.
     try testing.expect(depthWithin("\\\"[[[", 0)); // backslash outside a string is plain text; the quote opens one
     try testing.expect(!depthWithin("\\[[[", 2));
+}
+
+/// `n` objects-in-an-array, each with `members` members.
+fn objects(gpa: std.mem.Allocator, n: usize, members: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    for (0..n) |i| {
+        if (i != 0) try out.append(gpa, ',');
+        try out.append(gpa, '{');
+        for (0..members) |k| {
+            if (k != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"k{d}\":0", .{k});
+        }
+        try out.append(gpa, '}');
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
+
+test "checkLimits: members per object, the cap is inclusive, strings are text" {
+    const two: Limits = .{ .max_members = 2 };
+    try checkLimits("{\"a\":1,\"b\":2}", two);
+    try testing.expectError(error.TooManyMembers, checkLimits("{\"a\":1,\"b\":2,\"c\":3}", two));
+    try testing.expectError(error.TooManyMembers, checkLimits("{\"a\":1,\"a\":2,\"a\":3}", two));
+    // Colons and brackets inside strings, after escapes too, are not structure.
+    try checkLimits("{\"a:::\":\"{:\\\":\",\"b\\\\\":\":{\"}", two);
+    // Sibling and nested objects count on their own; the outer count survives them.
+    try checkLimits("[{\"a\":1,\"b\":2},{\"a\":1,\"b\":2}]", two);
+    try checkLimits("{\"a\":{\"x\":1,\"y\":2},\"b\":[{\"x\":1,\"y\":2}]}", two);
+    try testing.expectError(error.TooManyMembers, checkLimits("{\"a\":{\"x\":1},\"b\":{\"x\":1},\"c\":0}", two));
+    try checkLimits("", .{ .max_members = 0 });
+    try checkLimits("[1,\"a:b\"]", .{ .max_members = 0 });
+    try testing.expectError(error.TooManyMembers, checkLimits("{\"a\":1}", .{ .max_members = 0 }));
+    // Unterminated and trailing-escape strings end the scan quietly.
+    try checkLimits("{\"a:::::", two);
+    try checkLimits("\"\\", two);
+    try testing.expectEqual(@as(usize, 16), findViolation("{\"a\":1,\"b\":2,\"c\":3}", two).?.offset);
+}
+
+test "checkLimits: probe work is the sum of members squared" {
+    // 2² + 3² = 13
+    const text = "[{\"a\":1,\"b\":2},{\"a\":1,\"b\":2,\"c\":3}]";
+    try checkLimits(text, .{ .max_probe_work = 13 });
+    try testing.expectError(error.TooMuchProbeWork, checkLimits(text, .{ .max_probe_work = 12 }));
+    // An object that is never closed counts as much as a closed one.
+    try testing.expectError(error.TooMuchProbeWork, checkLimits("{\"a\":1,\"b\":2", .{ .max_probe_work = 3 }));
+    // Nested: 2² for the outer, 1 for the inner.
+    try checkLimits("{\"a\":{\"x\":1},\"b\":2}", .{ .max_probe_work = 5 });
+    try testing.expectError(error.TooMuchProbeWork, checkLimits("{\"a\":{\"x\":1},\"b\":2}", .{ .max_probe_work = 4 }));
+}
+
+test "checkLimits: many objects at the cap are refused by the work budget, one passes" {
+    const gpa = testing.allocator;
+    const one = try objects(gpa, 1, default_max_members);
+    defer gpa.free(one);
+    try checkLimits(one, .{});
+    const over = try objects(gpa, 1, default_max_members + 1);
+    defer gpa.free(over);
+    try testing.expectError(error.TooManyMembers, checkLimits(over, .{}));
+    // 400 objects of 1000 members are exactly the default budget, 401 are over.
+    const full = try objects(gpa, 400, default_max_members);
+    defer gpa.free(full);
+    try checkLimits(full, .{});
+    const past = try objects(gpa, 401, default_max_members);
+    defer gpa.free(past);
+    try testing.expectError(error.TooMuchProbeWork, checkLimits(past, .{}));
+    // The shape of a large sync answer: many small objects.
+    const sync = try objects(gpa, 20_000, 20);
+    defer gpa.free(sync);
+    try checkLimits(sync, .{});
+}
+
+test "probeWorkBudget: the floor, or the cap squared plus 16 an octet" {
+    try testing.expectEqual(400_000_000, probeWorkBudget(0, 1000));
+    try testing.expectEqual(400_000_000, probeWorkBudget(24_937_500, 1000));
+    try testing.expectEqual(400_000_016, probeWorkBudget(24_937_501, 1000));
+    try testing.expectEqual(400_040_001, probeWorkBudget(0, 20_001));
+    try testing.expectEqual(400_040_017, probeWorkBudget(1, 20_001));
+    try testing.expectEqual(1_601_000_000, probeWorkBudget(100_000_000, 1000));
+    try testing.expectEqual(std.math.maxInt(u64), probeWorkBudget(1, std.math.maxInt(usize)));
+}
+
+/// `[{…},{…},…]`: `records` copies of one object of `fields` members.
+fn records(gpa: std.mem.Allocator, count: usize, fields: usize, comptime fmt: []const u8) ![]u8 {
+    var one: std.ArrayList(u8) = .empty;
+    defer one.deinit(gpa);
+    try one.append(gpa, '{');
+    for (0..fields) |i| try one.print(gpa, fmt, .{i});
+    one.items[one.items.len - 1] = '}';
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(gpa);
+    try text.ensureTotalCapacityPrecise(gpa, count * (one.items.len + 1) + 1);
+    text.appendAssumeCapacity('[');
+    for (0..count) |_| {
+        text.appendSliceAssumeCapacity(one.items);
+        text.appendAssumeCapacity(',');
+    }
+    text.items[text.items.len - 1] = ']';
+    return text.toOwnedSlice(gpa);
+}
+
+test "checkLimits: a large honest feed passes, whatever the number of records" {
+    const gpa = testing.allocator;
+    // Work 4.0001e8 and 4.0004e8, both over the floor: allowed by the size.
+    for ([_][2]usize{ .{ 40_001, 100 }, .{ 10_001, 200 } }) |feed| {
+        const text = try records(gpa, feed[0], feed[1], "\"field{d:0>3}\":0,");
+        defer gpa.free(text);
+        try checkLimits(text, .{});
+        try testing.expectError(error.TooMuchProbeWork, checkLimits(text, .{ .max_probe_work = default_max_probe_work }));
+    }
+}
+
+test "checkLimits: full objects of the shortest members are held to the budget at any size" {
+    const gpa = testing.allocator;
+    // 1000 members of 5 to 7 octets: 145 units an octet, nine times the rate.
+    const small = try records(gpa, 200, 1000, "\"\":{d},");
+    defer gpa.free(small);
+    try testing.expect(small.len > 1 << 20);
+    try checkLimits(small, .{}); // 2e8, under the floor
+    const large = try records(gpa, 9800, 1000, "\"\":{d},");
+    defer gpa.free(large);
+    try testing.expect(large.len > 64 << 20);
+    const v = findViolation(large, .{}).?;
+    try testing.expectEqual(error.TooMuchProbeWork, v.err);
+    // Refused after budget / 1e6 objects, not at the end of the text.
+    const refused_after = probeWorkBudget(large.len, default_max_members) / 1_000_000;
+    try testing.expect(v.offset > large.len / 9800 * refused_after and v.offset < large.len / 9800 * (refused_after + 2));
+}
+
+test "checkLimits: max_depth counts like depthWithin, and is off by default" {
+    try checkLimits("[[{}]]", .{ .max_depth = 3 });
+    try testing.expectError(error.TooDeep, checkLimits("[[{}]]", .{ .max_depth = 2 }));
+    try checkLimits("[][][]{}", .{ .max_depth = 1 });
+    try checkLimits("]]]{", .{ .max_depth = 1 });
+    var deep: [4096]u8 = undefined;
+    @memset(&deep, '[');
+    try checkLimits(&deep, .{});
+}
+
+test "checkLimits: past the counted levels the counters are shared, never lost" {
+    const gpa = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..counted_levels - 1) |_| try text.append(gpa, '[');
+    // Level `counted_levels` and deeper: three objects, one member each.
+    try text.appendSlice(gpa, "[{\"a\":1},{\"a\":1},[{\"a\":1}]]");
+    try checkLimits(text.items, .{ .max_members = 3 });
+    try testing.expectError(error.TooManyMembers, checkLimits(text.items, .{ .max_members = 2 }));
+    // Siblings that open the first shared level do not reset its counter.
+    text.clearRetainingCapacity();
+    for (0..counted_levels - 1) |_| try text.append(gpa, '[');
+    try text.appendSlice(gpa, "{\"a\":1},{\"a\":1},{\"a\":1}");
+    try testing.expectError(error.TooManyMembers, checkLimits(text.items, .{ .max_members = 2 }));
+    // The level above the shared one is still counted on its own.
+    text.clearRetainingCapacity();
+    for (0..counted_levels - 3) |_| try text.append(gpa, '[');
+    try text.appendSlice(gpa, "[{\"a\":1},{\"a\":1}]");
+    try checkLimits(text.items, .{ .max_members = 1 });
 }
 
 // ── frozen foreign vectors ──────────────────────────────────────────────────

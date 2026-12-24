@@ -465,6 +465,14 @@ pub fn jsonDepthOk(text: []const u8) bool {
     return jsonDepthWithin(text, max_json_depth);
 }
 
+/// True when no object in `text` has more than `max_members` members and the
+/// sum of members² over all objects is within `jsontext.probeWorkBudget`:
+/// what `Server.handleMessageFrom` checks before it parses a peer's message.
+pub fn jsonMembersOk(text: []const u8, max_members: usize) bool {
+    jsontext.checkLimits(text, .{ .max_members = max_members }) catch return false;
+    return true;
+}
+
 fn literalDepthOk(text: []const u8) bool {
     return jsonDepthWithin(text, max_literal_depth);
 }
@@ -2909,8 +2917,10 @@ const ToolCheck = struct {
 /// content (tools.mdx "Output Schema"), so output that is not JSON at all is a
 /// failure too, not a quiet text-only result. On the session path
 /// `structuredContent` is an object; a 2026-07-28 call takes any JSON value.
-fn outputFailure(arena: std.mem.Allocator, schema: *const schema_check.Schema, text: []const u8, modern: bool) error{OutOfMemory}!?[]const u8 {
+fn outputFailure(arena: std.mem.Allocator, schema: *const schema_check.Schema, text: []const u8, modern: bool, max_members: usize) error{OutOfMemory}!?[]const u8 {
     if (!jsonDepthOk(text)) return "Output validation error: the tool declares an outputSchema but its output is not JSON";
+    // A tool may return text it fetched; std's object map has a fixed seed.
+    if (!jsonMembersOk(text, max_members)) return "Output validation error: the tool's output has too many members in one object";
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return "Output validation error: the tool declares an outputSchema but its output is not JSON",
@@ -4185,6 +4195,13 @@ pub const Server = struct {
     /// session cannot exhaust the budget of every other session sharing this
     /// `Server`.
     max_pending: usize = 256,
+    /// Most members of any one object in an inbound message; a message over
+    /// it is refused as a parse error before it is parsed. So is one whose
+    /// sum of members² across its objects is over `jsontext.probeWorkBudget`,
+    /// which is never below this number squared and grows with the message.
+    /// `std.json`'s maps cannot be seeded, so keys chosen to collide cost the
+    /// square of the count: raising this raises what one message can cost.
+    max_object_members: usize = jsontext.default_max_members,
 
     pub fn init(gpa: std.mem.Allocator, info: Info) Server {
         return .{ .gpa = gpa, .info = info };
@@ -4942,7 +4959,9 @@ pub const Server = struct {
 
         // Before the parse: a 16 MiB line of `[` would otherwise build ~1 GB of
         // Values, and a deep echo overflows the serializer (M-3).
-        if (!jsonDepthOk(input)) return sendError(arena, out, null, error_code.parse_error, "Parse error");
+        // Nor may it hash more colliding keys than a bounded amount of work.
+        if (!jsonDepthOk(input) or !jsonMembersOk(input, self.max_object_members))
+            return sendError(arena, out, null, error_code.parse_error, "Parse error");
         const root = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return sendError(arena, out, null, error_code.parse_error, "Parse error"),
@@ -5768,7 +5787,7 @@ pub const Server = struct {
         // unchecked.
         const out_check: ?*const schema_check.Schema = if (self.findTool(tool_name)) |i| (if (self.tool_checks.items[i].output) |*sc| sc else null) else null;
         if (!is_error and self.validate_tool_io and allow_structured) if (out_check) |schema| {
-            if (try outputFailure(arena, schema, tool_buf.items, modern != null)) |msg| {
+            if (try outputFailure(arena, schema, tool_buf.items, modern != null, self.max_object_members)) |msg| {
                 return sendToolResult(arena, out, id, msg, .{
                     .allow_structured = false,
                     .is_error = true,
@@ -12215,6 +12234,26 @@ test "2026-07-28: non-object structuredContent only for a modern call to a tool 
     }
 }
 
+fn nineMemberHandler(ctx: ?*anyopaque, call: *ToolCall) bool {
+    _ = ctx;
+    call.write("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9}");
+    return false;
+}
+
+test "a tool output over max_object_members is not parsed against its outputSchema" {
+    var s = Server.init(testing.allocator, .{ .name = "srv", .version = "1" });
+    defer s.deinit();
+    try s.addTool(.{ .name = "wide", .description = "d", .input_schema = "{\"type\":\"object\"}", .output_schema = "{\"type\":\"object\"}", .handler = &nineMemberHandler });
+    const msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wide\"}}";
+    for ([_]usize{ 9, 8 }) |cap| {
+        s.max_object_members = cap;
+        const line = try replyTo(&s, msg);
+        defer testing.allocator.free(line);
+        try testing.expectEqual(cap == 8, std.mem.find(u8, line, "too many members") != null);
+        try testing.expectEqual(cap == 9, std.mem.find(u8, line, "structuredContent") != null);
+    }
+}
+
 fn decliningCacheTemplate(ctx: ?*anyopaque, req: *ResourceRequest) bool {
     _ = ctx;
     req.cache = .{ .ttl_ms = 999, .scope = .public };
@@ -13163,6 +13202,46 @@ test "sweep 2026-10-28 M-3: message nesting over max_json_depth is a parse error
         \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
         \\
     );
+}
+
+test "object members over max_object_members, or over the work budget, are a parse error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = testServer(null);
+    defer s.deinit();
+    const ok =
+        \\{"jsonrpc":"2.0","id":1,"result":{}}
+        \\
+    ;
+    const refused =
+        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
+        \\
+    ;
+    try expectResponse(&s, try wideMessage(a, 1, jsontext.default_max_members), ok);
+    try expectResponse(&s, try wideMessage(a, 1, jsontext.default_max_members + 1), refused);
+    // Every object within the cap, the document over the budget.
+    try expectResponse(&s, try wideMessage(a, 401, jsontext.default_max_members), refused);
+    // A caller that needs wider objects raises the cap.
+    s.max_object_members = jsontext.default_max_members + 1;
+    try expectResponse(&s, try wideMessage(a, 1, jsontext.default_max_members + 1), ok);
+}
+
+/// A `ping` whose `params.a` holds `objects` objects of `members` members each.
+fn wideMessage(a: std.mem.Allocator, objects: usize, members: usize) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"a\":[");
+    for (0..objects) |o| {
+        if (o != 0) try b.append(a, ',');
+        try b.append(a, '{');
+        for (0..members) |i| {
+            if (i != 0) try b.append(a, ',');
+            try b.print(a, "\"k{d}\":0", .{i});
+        }
+        try b.append(a, '}');
+    }
+    try b.appendSlice(a, "]}}");
+    return b.toOwnedSlice(a);
 }
 
 test "sweep 2026-10-28 M-2: a custom method whose own output nests too deep is -32603" {

@@ -6,7 +6,7 @@
 
 **Scope:** core — snarkjs 0.7.6 + circom 2.2.3 (reference), rapidsnark v0.0.8, arkworks-rs/groth16 0.6.0 (surveyed 2026-10-05)
 
-**Audit:** review 2026-10-02 · mutation 2026-12-23 (665/719, 54 eq) · src 9d01b912cb8f0936
+**Audit:** review 2026-10-02 · mutation 2026-12-23 (667/721, 54 eq) · src 709802f4e8b6a291
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; the provers consume `r`, `s`, lengths, indexes and hand-built keys are errors; 4 LOW noted)
 
@@ -159,6 +159,10 @@ ignored. It refuses, each as its own `ImportError`: invalid JSON, a wrong shape,
 non-canonical number (empty, sign, leading zero, non-digit, too large, or `>= p` / `>= r`), a point off the curve or
 the twist, a G2 point outside the order-`r` subgroup, an `nPublic` mismatch (`snarkjs_import.zig`). The export
 tests' values round-trip, and snarkjs's own fixture proof verifies under the parsed key.
+
+A file with an object of more than 1000 members, or whose sum of members² exceeds the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap), is `InvalidJson` before it is
+parsed (`jsontext.checkLimits`, 2026-12-23): `std.json`'s map has a fixed hash seed. The files have about ten members
+per object.
 
 ## 5. The Fable-vs-Opus tier call — **this core is Opus, not Fable**
 
@@ -387,6 +391,8 @@ stderr). Test classes:
   tests: `readCut`'s refusals, `cutLen`'s section-12 rule, points at infinity written as zeros, allocation failures, and
   a ReleaseFast scanning-heap test that `contribute` wipes its rescaling scratch before freeing it.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
+
+**Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
 ## 8. Provenance
 

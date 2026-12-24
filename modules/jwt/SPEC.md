@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — six tokens golang-jwt v5.3.1 accepts and this module refuses, each on an RFC rule: a `crit` naming an extension the recipient does not process, a `crit` naming a registered parameter, an empty `crit` (RFC 7515 §4.1.11), a signature and a payload segment whose unused base64url bits are set (RFC 7515 §2 with RFC 4648 §3.5: two strings for one token), and duplicate claim names (RFC 7519 §4: reject or take the last; golang-jwt takes the last, this module rejects); out of 81 rows `zig build interop-jwt` judges against golang-jwt, the other 75 agree (test `lead: crit, non-canonical base64url and duplicate claims -- golang-jwt v5.3.1 accepts six tokens this module refuses`, `src/go_oracle_vectors.zig`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-12 · mutation 2026-12-04 (1379/1474, 95 eq) · src 1b3086a384b31dae
+**Audit:** review 2026-11-12 · mutation 2026-12-23 (1384/1479, 95 eq) · src 94fd619874915baa
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JWT_FUZZ) · ct 2026-10-13 (ctgrind: HMAC secrets HS256/384/512 sign + verify accept/reject, ES256/ES384/ES512/EdDSA signing keys, RS256/PS256 rsa secret members tainted; hmac 0 in-file, ec 9 in-file = ES256 8 delegated p256/std signer contexts (9 until 2026-10-13, when p256's `rejectIdentity` went from two jumps to one) (ES384 via p384 and ES512 via p521: 0) + 1 jwt-own `rejectIdentity` on R in the EdDSA signer, rsa 3 in-file = the rsa module's F3 fault-check verdict, one per signature, plus PS256's blinding redraw verdict (rsa, since 2026-10-14); itemised in scripts/checks/ctgrind-expected.tsv) · panic 2026-10-28 (independent sweep of every pub entry point: token length cap, `crit` list cap, failed-refresh throttle, total `Claims.claim`, `Provider.init` with no key source is `error.NoKeySource`, a `VerifiedCache` used after deinit is a miss, not a panic)
 
@@ -38,7 +38,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 ## Design & invariants
 
-- **Dependencies:** deps `http`, `router`, `p256`, `p384`, `p521`, `rsa`, `ct25519`, `b64ct`, `sha2`, `keycodec`, `clock` (wall-clock read for `Clock.system`); the canonical list is `pub const meta` in `src/root.zig`.
+- **Dependencies:** deps `http`, `router`, `p256`, `p384`, `p521`, `rsa`, `ct25519`, `b64ct`, `sha2`, `keycodec`, `clock` (wall-clock read for `Clock.system`), `jsontext` (the member bound before a parse); the canonical list is `pub const meta` in `src/root.zig`.
 - **Layered, offline core first:** parse+claims (P1) → HS/ES/EdDSA verify (P2) → RS256/384/512
   (P3) → JWKS by-`kid` (P4) → networked `Provider` = OIDC discovery + JWKS fetch + cache (P5) →
   `ResourceServer` `router` middleware **+ framework-agnostic `Guard`** (P6) → OAuth2/OIDC
@@ -107,6 +107,10 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `error.IssuerNotConfigured`.
 - **Verified-token cache:** `VerifiedCache(Value)` in `cache.zig`, opt-in. See § "Verified-token cache"
   below for the argument that a hit answers exactly what verifying again would.
+
+**Object members (2026-12-23).** Every JSON parse of outside text is preceded by `jsontext.checkLimits` (1000 members per object, sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap)): `std.json`'s object map has a fixed hash seed.
+
+**Mutation delta (2026-12-23):** 5 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
 ## Threat model / out of scope
 

@@ -56,7 +56,7 @@ pub const meta = .{
     // `k256`: the secp256k1 point type, for its constant-time `mul`. `montint`: the
     // constant-time Montgomery arithmetic under `num.Int` (Paillier, ring-Pedersen and
     // the proofs' moduli).
-    .deps = .{ "k256", "montint" },
+    .deps = .{ "jsontext", "k256", "montint" },
 };
 
 // ── protocols ──────────────────────────────────────────────────────────────────────────

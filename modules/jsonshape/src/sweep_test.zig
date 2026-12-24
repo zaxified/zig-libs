@@ -485,7 +485,7 @@ test "work budget: every iteration after the stop is cut, in every loop (sweep a
     };
     inline for (cases) |c| {
         const small = try zerosDoc(a, c.first, 3, c.obj);
-        const big = try zerosDoc(a, c.first, 1500, c.obj);
+        const big = try zerosDoc(a, c.first, 900, c.obj); // under max_object_members
         try testing.expectEqual(try minWork(small, c.path), try minWork(big, c.path));
     }
 }

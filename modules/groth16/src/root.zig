@@ -56,7 +56,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant, // value types + caller-supplied buffers, no shared state
     .model_after = "Groth16 (Groth 2016, 'On the Size of Pairing-based Non-interactive Arguments'); prover follows the paper over BN254 (arkworks-groth16 compared; snarkjs as a black-box oracle), anchored by the sibling bn254 module's verifier",
-    .deps = .{"bn254"}, // Fr / G1 / G2 / pairing / Groth16 verifier
+    .deps = .{ "bn254", "jsontext" }, // Fr / G1 / G2 / pairing / Groth16 verifier; jsontext: the member bound
 };
 
 pub const gate = @import("gate.zig");

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, BEHAVIOURAL:** every response parser refuses, as `error.MalformedResponse` and before parsing, an object of more than `response.max_object_members` (10 000) members or a sum of members² over `jsontext`'s budget: colliding keys in an answer cost the square of their number. New dependency `jsontext`.
 - **2026-12-23** — BEHAVIOURAL: `uploadFile` refuses (`InvalidArgument`) a file name holding a control byte other than CR or LF. Performance: the multipart boundary is chosen in one pass over the data.
 - **2026-12-22** — **BREAKING, SECURITY:** Deeply nested JSON that a model chose and the program echoed back
   in a request crashed the process. Affected: tags v0.1.0 to 2026-12-19.

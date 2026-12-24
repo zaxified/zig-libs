@@ -1232,6 +1232,14 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
         },
     };
     defer t.gpa.free(body);
+    // What `mcp` would refuse as too wide is answered as too large, before
+    // anything reads it as a request (or as the response to one of ours).
+    if (!mcp.jsonMembersOk(body, t.server.max_object_members)) {
+        ctx.res.setStatus(413);
+        try ctx.res.setHeader("Content-Type", "application/json");
+        try ctx.res.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request too large: an object has too many members\"}}\n");
+        return;
+    }
 
     // Per-operation scopes (`auth.Auth.scope_for`): the token was accepted
     // in `middlewareRun`; this operation may need more.
@@ -2381,6 +2389,34 @@ test "oversized POST body → 413" {
         \\{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"padding":"xxxxxxxxxxxx"}}
     ), &buf);
     try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 413"));
+}
+
+test "a body over the server's member bound → 413, as too large" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    server.max_object_members = 4;
+    var transport = Transport{ .gpa = gpa, .server = &server };
+
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+
+    // With and without the marks of a 2026-07-28 body: the same answer.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"params\":{},\"x\":0}",
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"params\":{},\"x\":\"\\n\"}",
+    }) |body| {
+        var buf: [2048]u8 = undefined;
+        var req: [512]u8 = undefined;
+        const wire = try std.mem.print(&req, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        const got = runWire(&r, wire, &buf);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 413"));
+        try testing.expect(std.mem.find(u8, got, "too many members") != null);
+    }
+    var buf: [2048]u8 = undefined;
+    const ok = runWire(&r, post("/mcp", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}"), &buf);
+    try testing.expect(std.mem.startsWith(u8, ok, "HTTP/1.1 200"));
 }
 
 test "POST body cap boundary: exactly max_body is accepted, one byte over → 413" {

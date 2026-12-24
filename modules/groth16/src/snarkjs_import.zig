@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const bn254 = @import("bn254");
+const jsontext = @import("jsontext");
 const field = @import("field.zig");
 const Fr = field.Fr;
 const Fp = bn254.Fp;
@@ -136,7 +137,15 @@ fn g2From(v: Value) ImportError!G2.Affine {
     return p;
 }
 
+/// std.json's object map cannot be seeded: a file whose keys collide would cost
+/// the square of their number, so the members are bounded first. A snarkjs file
+/// has about ten per object.
+fn checkMembers(json: []const u8) ImportError!void {
+    jsontext.checkLimits(json, .{}) catch return error.InvalidJson;
+}
+
 fn parseRoot(arena: std.mem.Allocator, json: []const u8) ImportError!std.json.ObjectMap {
+    try checkMembers(json);
     const v = std.json.parseFromSliceLeaky(Value, arena, json, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -211,6 +220,7 @@ pub fn freeVerifyingKey(allocator: std.mem.Allocator, vk: bn254.Groth16Verifying
 pub fn parsePublic(allocator: std.mem.Allocator, json: []const u8) ImportError![]Fr {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    try checkMembers(json);
     const v = std.json.parseFromSliceLeaky(Value, arena.allocator(), json, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -325,6 +335,26 @@ fn proofWith(buf: []u8, pi_a: []const u8, pi_b: []const u8, tail: []const u8) ![
 
 const good_b = "[[\"10857046999023057135944570762232829481370756359578518086990519993285655852781\",\"11559732032986387107991004021392285783925812861821192530917403151452391805634\"],[\"8495653923123431417604973247489272438418190587263600148770280649306958101930\",\"4082367875863433681332203403145435568316851327593401208105741076214120093531\"],[\"1\",\"0\"]]";
 const tags = "\"protocol\":\"groth16\",\"curve\":\"bn128\"";
+
+test "a file with an object of more than 1000 members is refused before the parse" {
+    const gpa = testing.allocator;
+    var wide: std.ArrayList(u8) = .empty;
+    defer wide.deinit(gpa);
+    try wide.appendSlice(gpa, "{\"x0\":0");
+    for (1..jsontext.default_max_members + 1) |i| try wide.print(gpa, ",\"x{d}\":0", .{i});
+    try wide.append(gpa, '}');
+
+    const js = try exp.proofJson(gpa, .{ .a = G1.Affine.generator, .b = G2.Affine.generator, .c = g1Point(7) });
+    defer gpa.free(js);
+    const open = std.mem.findScalar(u8, js, '{').?;
+    // A proof that parses, with an unrelated wide member added.
+    const padded = try std.fmt.allocPrint(gpa, "{{\"extra\":{s},{s}", .{ wide.items, js[open + 1 ..] });
+    defer gpa.free(padded);
+    try testing.expectError(error.InvalidJson, parseProof(gpa, padded));
+    const list = try std.fmt.allocPrint(gpa, "[{s}]", .{wide.items});
+    defer gpa.free(list);
+    try testing.expectError(error.InvalidJson, parsePublic(gpa, list));
+}
 
 test "parseProof refuses what it must" {
     var buf: [2048]u8 = undefined;

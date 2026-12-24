@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 9535 JSONPath complete (official compliance suite 715/715) with the query surface of theory/jsonpath v0.12.2 and serde_json_path 0.7.2: strict compile with the failure's offset, compile once and query many, Normalized Paths, `match()`/`search()` over RFC 9485 I-Regexp; jq's JSON-to-JSON language is another tool, refused below (surveyed 2026-11-02, gaps closed 2026-11-02)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-13 (442/486, 44 eq) · src fb41f1a539610820
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (448/492, 44 eq) · src 218c74f15a4232dc
 
 **Hardening:** fuzz 2026-11-02 (`JSONSHAPE_FUZZ=3000000`, 3M seeds clean after the review fixes, ReleaseSafe, every reach label hit) · ct n/a — JSON shape checks (keyword review, 2026-10-07) · panic 2026-11-02 (sweep tests over `compile`, `query`, `queryFirst`, `queryLocated`, `parseDocument`, hostile paths and patterns, OOM at every allocation; before it 2026-10-31, sweep + blind review: `max_work` budget over every step, comparison, conversion and output cell (`WorkLimit`), `max_depth` 512 pre-scan and path depth 64 → `DepthLimit`, iterative `||`/`&&`; delta audit 62/62)
 
@@ -201,8 +201,10 @@ Residual risks a caller owns (not fixable here, or bounded by the caller's limit
 - **`std.json` amplification.** `std.json.Value` costs about 28-30x the input bytes (`[{},{},...]`: 40 B per
   3-byte element, plus arena growth that is never freed); `max_depth` caps nesting only, so the feed's byte
   cap is the caller's, or `ShapeSpec.max_nodes` / `DocumentOptions.max_nodes` (default 0 = none, as in Go's `encoding/json`, serde_json and ajv, which bound no count): an opt-in ceiling on the values, counted in `checkDepth`'s pre-scan (containers opened + commas + 1) and refused as `error.NodeLimit` before the parse.
-- **Hash collisions.** `std.json` hashes object keys with a fixed-seed Wyhash, so a feed of colliding keys
-  can make the parse quadratic before any limit of ours runs.
+- **Hash collisions.** `std.json` hashes object keys with a fixed-seed Wyhash, so colliding keys make the parse
+  quadratic. Since 2026-12-23 the pre-scan refuses (`NodeLimit`) an object of more than `max_object_members` (1000)
+  members and a document whose sum of members² exceeds the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap) (`jsontext.checkLimits`); `max_object_members = 0`
+  removes both bounds.
 - **Non-finite floats.** They can enter a `.float` column from a JSON string (`"nan"`, `"inf"`) or an
   overflowing literal (`1e999`); `dataframe` orders and serializes them (null in JSON).
 - **The legacy dot-path ignores `max_matches`**; its rows and cells are bounded by the work budget instead.
@@ -251,6 +253,10 @@ Residual risks a caller owns (not fixable here, or bounded by the caller's limit
 - **Delta mutation 2026-12-13:** 101 mutants over the custom-function work (`compile`, `compileWith`, `peekUserCall`, `parseTestCall`, `parseUserCall` and its hooks in `parseBasic` and `parseComparable`, `evalCall` and its arms, `PathCur`, `compareNormalizedPaths`, `sortLocated`, `deduplicateLocated`, and `functions.zig`'s `validName`, `validate`, `find`): 93 killed, 8 equivalent, 0 open. The first pass left 32 open; new tests in `function_test.zig` cover paths that are no Normalized Path (no leading `$`, a stop at a non-`[`, the `]` of an index, every one-letter escape against its `\u` form, `\u` at the end of the text and with bad digits), names with digits and underscores and the 64-byte limit, the 256-function limit, a bare function name at the end of the text, the nodelist-result limit and a one-node test, and the work charged for nodes handed to and returned from a function (a binary search for the least budget, compared with the same walk without a function). The equivalents are cost-only (`list.len <= 1`, `p.fns.len == 0`), consequences of `validName` (a name never starts with a digit or `_`, is never empty), the order-preserving strip of an all-zero index, and the evaluation depth guard of `evalCall`, which the parse nesting cap of 32 keeps below 64.
 - **Bench:** `zig build bench-jsonshape` (`tools/bench.zig`, `tools/README.md`) against theory/jsonpath,
   serde_json_path, ojg and jsonpath-rust.
+
+**Mutation delta (2026-12-23):** 2 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
+
+**Mutation delta after review (2026-12-23):** 4 mutants over `deduplicateLocated` (schemata, ReleaseSafe): 4 killed, 0 open, 0 equivalent.
 
 ## Performance
 

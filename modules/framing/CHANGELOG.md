@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BEHAVIOURAL:** the work budget that comes with `JsonLimits.max_object_members` grows with the text and the cap (`jsontext.probeWorkBudget`).
+- **2026-12-23** — **BREAKING, SECURITY:** `EnvelopeCodec(T).parse` / `parseLimited` refuse an object of more than `JsonLimits.max_object_members` (new, default 1000) members, or a sum of members² over `jsontext`'s budget, with the new `error.JsonTooManyMembers`, before parsing: with a `std.json.Value` or `ArrayHashMap` inside `T`, a peer's colliding keys cost the square of their number (220 KB: 1.5 s).
 - **2026-11-10** — **NO CONSUMER-VISIBLE CHANGE** (Zig 0.17.1 migration): `toU64` is `std.math.cast(u64, x)` again instead of a range test plus bit reinterpretation, which avoided the Zig 0.17.0 `trunc nsw` miscompile (ziglang/zig#37131, fixed in 0.17.1; `build.zig` now refuses older compilers). The hostile-length-field test stays as its regression guard.
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** `jsonDepthWithin` is now a thin wrapper over `jsontext.depthWithin` (same results); new dependency `jsontext`.
 - **2026-11-03** — **BEHAVIOURAL, not breaking:** `writeFrame`/`writeFrameWithHeader` return the new `error.SkipNotWritable` for a `Prefix.skip` other than null or the whole head (such a frame would not read back); length arithmetic no longer casts signed to a narrower unsigned (Zig #37131 guard); the fuzz model now also checks what the writer emits.

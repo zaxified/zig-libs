@@ -61,6 +61,7 @@
 //! NOTICE for the citation entry.
 
 const std = @import("std");
+const jsontext = @import("jsontext");
 const Allocator = std.mem.Allocator;
 const cbor = @import("cbor");
 const rsa = @import("rsa");
@@ -84,7 +85,7 @@ pub const meta = .{
     .role = .util, // pure verification logic — no I/O, no wire framing of its own
     .concurrency = .reentrant, // no shared/global state; every function takes its inputs as parameters
     .model_after = "W3C WebAuthn Level 3 (https://www.w3.org/TR/webauthn-3/) — clean-room from the spec",
-    .deps = .{ "cbor", "rsa", "p256", "p384", "p521", "x509" },
+    .deps = .{ "jsontext", "cbor", "rsa", "p256", "p384", "p521", "x509" },
 };
 
 // RFC 8812 §2 COSE algorithm identifier for RS256 (RSASSA-PKCS1-v1_5 w/
@@ -1547,6 +1548,9 @@ pub const ClientExtensionResults = struct {
 /// boolean is `error.InvalidJson`. The JSON is held whole as a tree while it is read, so memory grows with
 /// its length (several times it): bound the length before passing in what a client sent.
 pub fn parseClientExtensionResults(allocator: Allocator, json: []const u8) ClientDataError!ClientExtensionResults {
+    // The client's JSON, before anything is authenticated: std.json's object
+    // map cannot be seeded, so the members are bounded first.
+    jsontext.checkLimits(json, .{}) catch return error.InvalidJson;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |e| return jsonError(e);
     defer parsed.deinit();
     const root = switch (parsed.value) {
@@ -2443,4 +2447,21 @@ test "a failed allocation in the JSON readers is OutOfMemory, not InvalidJson" {
     var arena = std.heap.ArenaAllocator.init(failing.allocator());
     defer arena.deinit();
     try std.testing.expectError(error.OutOfMemory, parseClientData(arena.allocator(), "{\"type\":\"t\",\"challenge\":\"YQ\",\"origin\":\"o\"}"));
+}
+
+test "client extension results with more than 1000 members are refused before the parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectError(error.InvalidJson, parseClientExtensionResults(a, try wideObject(a, "", jsontext.default_max_members + 1)));
+    _ = try parseClientExtensionResults(a, try wideObject(a, "", jsontext.default_max_members));
+}
+
+/// `{<prefix>"x0":0,...}` with `n` members after `prefix`.
+fn wideObject(a: std.mem.Allocator, prefix: []const u8, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{{{s}", .{prefix});
+    for (0..n) |i| try out.print(a, "{s}\"x{d}\":0", .{ if (i == 0 and prefix.len == 0) "" else ",", i });
+    try out.append(a, '}');
+    return out.items;
 }

@@ -33,6 +33,7 @@
 //! or copied.
 
 const std = @import("std");
+const jsontext = @import("jsontext");
 const testkit = @import("testkit");
 const http = @import("http");
 const netaddr = @import("netaddr");
@@ -50,7 +51,7 @@ pub const meta = .{
     .role = .client,
     .concurrency = .reentrant, // no shared state anywhere
     .model_after = "RFC 7480-7484 RDAP; ARIN/RIPE RDAP behavior",
-    .deps = .{ "http", "netaddr" },
+    .deps = .{ "jsontext", "http", "netaddr" },
 };
 
 // ── constants ───────────────────────────────────────────────────────────────
@@ -437,6 +438,9 @@ pub fn parseResponse(gpa: std.mem.Allocator, json_text: []const u8) ParseError!P
     }
     const a = arena.allocator();
 
+    // std.json's object map cannot be seeded: a server's colliding keys would
+    // cost the square of their number.
+    jsontext.checkLimits(json_text, .{}) catch return error.InvalidJson;
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, json_text, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -913,6 +917,9 @@ pub fn parseBootstrap(gpa: std.mem.Allocator, json_text: []const u8) ParseError!
     }
     const a = arena.allocator();
 
+    // std.json's object map cannot be seeded: a server's colliding keys would
+    // cost the square of their number.
+    jsontext.checkLimits(json_text, .{}) catch return error.InvalidJson;
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, json_text, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4253,4 +4260,22 @@ test "sweep: an allocation failure on the related hop is never reported as a deg
         if (!failing.has_induced_failure) break;
     }
     try testing.expect(saw_oom and saw_followed);
+}
+
+test "a response or bootstrap file with more than 1000 members in an object is refused before the parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try wideObject(a, "\"services\":[]", jsontext.default_max_members);
+    try testing.expectError(error.InvalidJson, parseResponse(testing.allocator, doc));
+    try testing.expectError(error.InvalidJson, parseBootstrap(testing.allocator, doc));
+}
+
+/// `{<prefix>"x0":0,...}` with `n` members after `prefix`.
+fn wideObject(a: std.mem.Allocator, prefix: []const u8, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{{{s}", .{prefix});
+    for (0..n) |i| try out.print(a, "{s}\"x{d}\":0", .{ if (i == 0 and prefix.len == 0) "" else ",", i });
+    try out.append(a, '}');
+    return out.items;
 }

@@ -74,7 +74,9 @@ pub fn classify(arena: std.mem.Allocator, headers: Headers, body: []const u8, se
     // this parse, which runs first (and under the caller's lock), must not
     // build a `Value` tree for what `mcp` will refuse anyway: a 4 MiB run of
     // `[` is ~4M tree levels (sweep HS-1). Treated as "not JSON", below.
-    if (!mcp.jsonDepthOk(body)) return headerOnlyVerdict(arena, headers, null);
+    // The same for members: what `mcp` refuses as too wide is not parsed here.
+    if (!mcp.jsonDepthOk(body) or !mcp.jsonMembersOk(body, server.max_object_members))
+        return headerOnlyVerdict(arena, headers, null);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Not JSON: nothing to mirror. A modern-claiming header is still a
@@ -721,6 +723,27 @@ test "a deeply nested body is not parsed into a tree: legacy, without allocating
     const claim: FakeHeaders = .{ .pairs = &.{.{ "MCP-Protocol-Version", "2026-07-28" }} };
     fba.reset();
     try expectMismatch(try classify(fba.allocator(), claim.headers(), body, &s), "does not carry");
+}
+
+test "a body with more object members than the server takes is not parsed into a tree" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    // The backslash sends the body down the full-parse path.
+    try body.appendSlice(a, "{\"x\":\"\\n\"");
+    for (0..1000) |i| try body.print(a, ",\"k{d}\":0", .{i});
+    try body.append(a, '}');
+    var s = try testServer();
+    defer s.deinit();
+    const claim: FakeHeaders = .{ .pairs = &.{.{ "MCP-Protocol-Version", "2026-07-28" }} };
+    // 1001 members: treated as not JSON, so the claim is unbacked.
+    try expectMismatch(try classify(a, claim.headers(), body.items, &s), "does not carry");
+    // Without a tree there is nothing to mirror: a small arena is enough.
+    var small: [4 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&small);
+    const fh: FakeHeaders = .{ .pairs = &.{} };
+    try testing.expectEqual(Verdict.legacy, try classify(fba.allocator(), fh.headers(), body.items, &s));
 }
 
 /// A `Headers` whose `count` and `get` disagree: counts one, finds none.

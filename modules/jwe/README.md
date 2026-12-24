@@ -22,7 +22,7 @@ below. AES-192 (every `A192*`) runs on the `aes192` block cipher and
   RFC 3394 (AES Key Wrap).
 - **Platform:** any. **Role:** codec (pure wire format + crypto dispatch, no
   I/O). **Concurrency:** reentrant — no shared/global state.
-- **Deps:** `rsa` (RSA-OAEP / RSA-OAEP-256 key wrap), `p256` / `p384` / `p521` (ECDH-ES's
+- **Deps:** `jsontext` (the object-member bound before a parse), `rsa` (RSA-OAEP / RSA-OAEP-256 key wrap), `p256` / `p384` / `p521` (ECDH-ES's
   NIST curves — X25519 stays on `std`), `aescbc` + `aeskw` (the shared
   CBC content-encryption and RFC 3394 key-wrap cores), `aes192` + `aesgcm`
   (AES-192 block cipher and `Aes192Gcm` for every `A192*`).

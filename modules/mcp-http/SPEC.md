@@ -6,7 +6,7 @@
 
 **Scope:** parity — the official MCP SDKs' Streamable HTTP servers (python-sdk v2.3.0 the reference, typescript-sdk 2.4.0, go-sdk v1.8.0): the 2026-07-28 stateless transport and the 2025-11-25/2025-06-18 session shape (held GET stream, `Last-Event-ID` replay, DELETE), JSON or SSE responses, held `subscriptions/listen`, cancellation on disconnect, the DNS-rebinding defense (Origin allowlist, `Host` guard, the Go SDK's default localhost protection), and MCP authorization on the resource-server side (RFC 9728 metadata, RFC 6750 challenges, RFC 8707 audience, required and per-operation scopes, `AuthInfo` to handlers); deliberately not: a pluggable event store / cross-node bus, the legacy HTTP+SSE transport, the RFC 8414 mirror (surveyed 2026-11-25; raised from core)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-17 (446/485, 39 eq) · src 8cce45d86aa1a5a2
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (448/487, 39 eq) · src 3db5b2f53742e681
 
 **Hardening:** fuzz 2026-11-25 (MCP_HTTP_FUZZ, ReleaseSafe, clean: `mcp-http-pre-parse` and `mcp-http-top-level-id` 200,000 runs each, `mcp-http-wire` at `.scale` 2 = 100,000 runs — raw HTTP requests against two live sessions: forged session id → 404, foreign Origin → 403, DELETE takes only its own session, damaged requests answered or dropped —, `mcp-http-auth` 200,000 runs — damaged bearer-gated requests, long keys before `method`, repeated and odd `Authorization` fields: a token without the tool scope never runs a tool, every answer one of the gate's statuses) · ct 2026-10-10 (ctgrind: Mcp-Session-Id bytes through the id encoding; 0 in-file after replacing std.fmt `{x}`) · panic 2026-11-25 (independent sweep of every pub entry point, HS-1..HS-5: depth-bounded pre-parse of unauthenticated bodies, scope checks a long key cannot evade (an unreadable body is 400 under `scope_for`), `replay_depth = 0`, header lookups without a null unwrap, indexed session tags)
 **Performance:** ref 0.021–0.061× modelcontextprotocol/python-sdk v2.3.0 (uvicorn; `zig build bench-mcp-http`: stateless JSON `tools/call` and `tools/list` over 20 tools at 1 and 4 keep-alive connections, one Go load generator for every server, bench shield) (measured 2026-11-25)
@@ -189,6 +189,12 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   accepted, one more is **413**). The pre-parse scanners (`isInitialize`, `correlatableResponse`)
   run on unauthenticated bytes and are fuzzed: a member with no value (`{"a":}`) is "not a body",
   never `Scanner.skipValue`'s `unreachable`.
+- **Object members.** `classify` and `mcp` scan the body before parsing it: at most
+  `Server.max_object_members` (1000) per object and `jsontext.probeWorkBudget` on the sum
+  of members² (about 0.9 s of a full hash collision up to a 25 MB body, then linear in its size). An
+  object over either bound is answered 413 with a JSON-RPC `invalid_request` error. A body is parsed
+  twice (`classify`, then `mcp`), so an unauthenticated request can cost two such collisions, the
+  first under the server lock; a transport without authentication keeps `max_body` small. 2026-12-23.
 - **Not a security promise:** the stateless-endpoint 400 for correlatable responses is the
   documented cost of the default, not a filter; `stateless_responses = .single_client` on a
   multi-client endpoint leaks answers between clients and the transport cannot detect the
@@ -365,6 +371,10 @@ re-takes and compares with session ids masked. `src/sdk_oracle.zig` replays ever
 `Transport` over the catalog's copy `src/sdk_oracle_catalog.zig` and requires the same status, content
 type and body byte for byte, except the exchanges that depend on the live run (the held listen, the
 tools that reach the transport or wait for a cancellation).
+
+**Mutation delta (2026-12-23):** 1 mutant over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
+
+**Mutation delta after review (2026-12-23):** 1 mutant over the 413 answer (schemata, ReleaseSafe): 1 killed, 0 open, 0 equivalent.
 
 ## Backlog / deferred
 

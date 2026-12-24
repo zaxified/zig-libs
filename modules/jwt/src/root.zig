@@ -188,6 +188,7 @@
 //! - Malformed input returns typed errors; it never panics.
 
 const std = @import("std");
+const jsontext = @import("jsontext");
 const clock_lib = @import("clock");
 const testkit = @import("testkit");
 const builtin = @import("builtin");
@@ -208,7 +209,7 @@ pub const meta = .{
     .role = .both, // P6 = a `router` middleware guarding routes (server); P7 = an OAuth2/OIDC client building auth/token requests and accepting ID Tokens (relying party).
     .concurrency = .reentrant, // except Provider — one mutable cache, external sync (inject ResourceServer.lock under a threaded server); VerifiedCache is internally synchronized
     .model_after = "RFC 7515 (JWS) + RFC 7519 (JWT) + RFC 7518 (JWA) verify incl. RS256 (RSASSA-PKCS1-v1_5, RFC 8017) + RFC 7517 (JWK/JWKS key sets), RFC 8725 hardening + OpenID Connect Discovery 1.0 / RFC 8414 (issuer metadata -> jwks_uri/authorization_endpoint/token_endpoint) with cached, rotation-aware Provider; RFC 6750 Bearer resource-server middleware; RFC 7636 PKCE + OIDC Core 1.0 §3.1 authorization code flow + §3.1.3.7 ID Token validation; OAuth2/OIDC resource server AND relying party",
-    .deps = .{ "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, // keycodec: PEM/PKCS#8/SEC1/SPKI keys (`PrivateKey.fromPem`, `Key.fromPem`); sha2: HS256/384/512 compression; p384: ES384 (std's P-384 is 2.8-4.2x golang-jwt); p521: ES512 (std has no P-521); p256 supplies the fast ES256 curve (byte-exact to std.crypto.sign.ecdsa.EcdsaP256Sha256); rsa: RS*/PS* verify and sign; ct25519: the comb behind EdDSA signing
+    .deps = .{ "jsontext", "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, // keycodec: PEM/PKCS#8/SEC1/SPKI keys (`PrivateKey.fromPem`, `Key.fromPem`); sha2: HS256/384/512 compression; p384: ES384 (std's P-384 is 2.8-4.2x golang-jwt); p521: ES512 (std has no P-521); p256 supplies the fast ES256 curve (byte-exact to std.crypto.sign.ecdsa.EcdsaP256Sha256); rsa: RS*/PS* verify and sign; ct25519: the comb behind EdDSA signing
 };
 
 // ── public API ──────────────────────────────────────────────────────────────
@@ -1350,6 +1351,7 @@ pub fn parseJwksSource(gpa: std.mem.Allocator, json: []const u8, source: JwkSour
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    jsontext.checkLimits(json, .{}) catch return error.InvalidJson;
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1841,6 +1843,7 @@ pub fn discoverWith(
 
     // std.json Value parsing copies every string into the arena
     // (.alloc_always), so nothing below borrows body_buf.
+    jsontext.checkLimits(res.body, .{}) catch return error.DiscoveryFailed;
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3375,6 +3378,7 @@ pub fn parseTokenResponse(gpa: std.mem.Allocator, json: []const u8) TokenRespons
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    jsontext.checkLimits(json, .{}) catch return error.InvalidJson;
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -3534,6 +3538,7 @@ pub fn parseOAuthError(gpa: std.mem.Allocator, json: []const u8) OAuthErrorParse
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    jsontext.checkLimits(json, .{}) catch return error.InvalidJson;
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -3767,6 +3772,7 @@ fn decodeSegment(arena: std.mem.Allocator, seg: []const u8) ParseError![]u8 {
 
 /// Parse `bytes` as JSON and require a top-level object.
 fn parseJsonObject(arena: std.mem.Allocator, bytes: []const u8) ParseError!std.json.Value {
+    jsontext.checkLimits(bytes, .{}) catch return error.InvalidJson;
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -10570,4 +10576,37 @@ test "Guard over a static JwkSet with issuer = .any accepts any issuer, and a pi
         const bearer = std.mem.print(&bearer_buf, "Bearer {s}", .{tok}) catch unreachable;
         try resExpectStatus(resRunWire(&r, resWire(&req_buf, "GET", "/data", bearer), &out_buf), "200");
     }
+}
+
+test "objects with more than 1000 members are refused before the parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gpa = testing.allocator;
+    const n = jsontext.default_max_members;
+    try testing.expectError(error.InvalidJson, parseJwksSource(gpa, try wideObject(a, "\"keys\":[]", n), .network));
+    try testing.expectError(error.InvalidJson, parseTokenResponse(gpa, try wideObject(a, "\"access_token\":\"a\",\"token_type\":\"Bearer\"", n)));
+    try testing.expectError(error.InvalidJson, parseOAuthError(gpa, try wideObject(a, "\"error\":\"invalid_grant\"", n)));
+    try testing.expectError(error.InvalidJson, parseJsonObject(a, try wideObject(a, "", n + 1)));
+    _ = try parseJsonObject(a, try wideObject(a, "", n));
+    // The header and the payload of a token go through `parseJsonObject`.
+    const header_json = try wideObject(a, "\"alg\":\"HS256\"", n);
+    const header_b64 = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(header_json.len));
+    _ = std.base64.url_safe_no_pad.Encoder.encode(header_b64, header_json);
+    try testing.expectError(error.InvalidJson, parse(gpa, try a.print("{s}.e30.", .{header_b64})));
+    // The discovery document of an issuer.
+    var stub: ScriptFetcher = .{ .script = &.{.{
+        .url = test_wellknown_url,
+        .body = try wideObject(a, "\"issuer\":\"https://issuer.example\",\"jwks_uri\":\"https://issuer.example/jwks\"", n),
+    }} };
+    try testing.expectError(error.DiscoveryFailed, discover(gpa, stub.fetcher(), "https://issuer.example"));
+}
+
+/// `{<prefix>"x0":0,...}` with `n` members after `prefix`.
+fn wideObject(a: std.mem.Allocator, prefix: []const u8, n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{{{s}", .{prefix});
+    for (0..n) |i| try out.print(a, "{s}\"x{d}\":0", .{ if (i == 0 and prefix.len == 0) "" else ",", i });
+    try out.append(a, '}');
+    return out.items;
 }

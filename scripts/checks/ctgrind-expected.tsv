@@ -1152,11 +1152,11 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	4bbde9e4ed86febe	2d7bccb3fa55f5a8
 # `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
 # `aux` leaves the peer's public work out (a whole two-party run takes ~33 min here; target
 # `auxparty`, by hand, 2026-12-12: 115 contexts, the same classes). `aux` ~10 min and `sign` ~5 min per run, three runs each.
-threshold_ecdsa	ReleaseFast	prims	1	4	4d51045743462d5f	78a8046a1e0205d7
-threshold_ecdsa	ReleaseFast	keygen	1	<=60	4d51045743462d5f	088bc4e9906e8505
-threshold_ecdsa	ReleaseFast	refresh	1	<=70	4d51045743462d5f	90c521a32c157100
-threshold_ecdsa	ReleaseFast	sign	1	<=190	4d51045743462d5f	e580dc5bbf4e20f5
-threshold_ecdsa	ReleaseFast	aux	1	<=125	4d51045743462d5f	6cf803c908ed8914
+threshold_ecdsa	ReleaseFast	prims	1	4	1eac1d29dc8eda9f	78a8046a1e0205d7
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	1eac1d29dc8eda9f	088bc4e9906e8505
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	1eac1d29dc8eda9f	90c521a32c157100
+threshold_ecdsa	ReleaseFast	sign	1	<=190	1eac1d29dc8eda9f	e580dc5bbf4e20f5
+threshold_ecdsa	ReleaseFast	aux	1	<=125	1eac1d29dc8eda9f	6cf803c908ed8914
 # 2026-12-13: `confirm` = `confirmation.make`, the proof of the new share that closes a refresh or a
 # reshare (the share, the nonce and its randomness tainted; `R` and the response are published).
 # Measured in-file: 7 native, 7 at `-Dcpu=x86_64`, all of the classes above: std
@@ -1928,7 +1928,7 @@ smtp	ReleaseFast	auth	1	3	acdb919e4eba8ba4	58737f369d111669
 # mcp-http (2026-10-10) — sid: the 16 CSPRNG bytes of an Mcp-Session-Id
 # through sidhex.encode (what Sessions.create runs). FIX: it used std.fmt
 # "{x}", a digit table indexed by the secret nibble. 0.
-mcp-http	ReleaseFast	sid	1	0	07f8ccef4c0f3d07	693d310c7437c6ed
+mcp-http	ReleaseFast	sid	1	0	007d8c7355be0102	693d310c7437c6ed
 # dnp3 (2026-10-10) — mac: SA session key through mac.compute/verify (all
 # HMAC truncations + AES-GMAC) and computeReplyMac/verifyReplyMac: 0.
 # keys: update + session keys through wrapSessionKeys/unwrapSessionKeys
@@ -2175,7 +2175,7 @@ acme	ReleaseFast	anykey	1	15	79a85bd5856675d4	7dff1d27c302259e
 # (timing_safe.eql in verifyHmac) yields a tainted verdict that reaches only the
 # harness printer (67 witness); no branch or load of root.zig / encode.zig takes
 # the secret. Needs no declassification: the verdict is public by design.
-jwt	ReleaseFast	hmac	1	0	6642787b6ed1ee23	82c3cf6208c0b9d8
+jwt	ReleaseFast	hmac	1	0	afb3dd4124627511	82c3cf6208c0b9d8
 # ec 10 = ES256 9 + EdDSA 1. Every ES context carries encode.zig `signInput`
 # (signEc) in its stack, so the pattern attributes the DELEGATED signer to jwt,
 # exactly as acme's p256 contexts; none is a branch in jwt's own code and p256 /
@@ -2192,7 +2192,7 @@ jwt	ReleaseFast	hmac	1	0	6642787b6ed1ee23	82c3cf6208c0b9d8
 #   Left as is (std's basePoint.mul has the same refusal); FINDING for the
 #   coordinator, not fixed here.
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
-jwt	ReleaseFast	ec	1	9	6642787b6ed1ee23	6c14c21a4454880c
+jwt	ReleaseFast	ec	1	9	afb3dd4124627511	6c14c21a4454880c
 # rsa 2 = RS256 1 + PS256 1: rsa/src/root.zig privateOpCrtPtr, the F3
 # Bellcore fault-check verdict `if (!eql(m^e, c)) return error.FaultDetected`
 # (the rsa module's own `crt` row, 2, documents the same verdict). Delegated to
@@ -2202,7 +2202,7 @@ jwt	ReleaseFast	ec	1	9	6642787b6ed1ee23	6c14c21a4454880c
 # blinding verdict (root.zig makeBlinding): since CRT-domain blinding the
 # r⁻¹ checks run mod the secret p, q, folded into ONE branch-once verdict that
 # is false only for r ≡ 0 mod p or q (~2^-1023) and only causes a redraw.
-jwt	ReleaseFast	rsa	1	3	6642787b6ed1ee23	f2bee89c3c58cdaf
+jwt	ReleaseFast	rsa	1	3	afb3dd4124627511	f2bee89c3c58cdaf
 # minisign (2026-10-20). Every in-file context is std's, attributed because a
 # minisign frame (root.zig edSignBody / sealSecretKeyBody / openSecretKeyBody)
 # is on its stack; read from --stacks, none is a minisign branch on a secret
@@ -2376,11 +2376,11 @@ keycodec	ReleaseFast	pemder	1	0	6259a52e95274aac	3727ff639b8dfcc7
 #   A valid-length message vs the decoy differ by a 32-byte copy vs one SHA-256, but
 #   a ciphertext that decodes validly is one the sender knew the CEK of (the public
 #   key makes any such ciphertext), so no oracle is opened.
-jwe	ReleaseFast	content	1	16	6e549aa5293406b5	5b95af95390d7044
-jwe	ReleaseFast	kw	1	5	c1bb8210d83f4c99	29bdefbeeb697801
-jwe	ReleaseFast	ecdh	1	8	3f2bfe4192d1b4d1	0e8a78e319485b8a
-jwe	ReleaseFast	pbes2	1	3	c1bb8210d83f4c99	45882587fad30673
-jwe	ReleaseFast	rsa	1	4	c1bb8210d83f4c99	043474d84426957a
+jwe	ReleaseFast	content	1	16	62f422407c87070f	5b95af95390d7044
+jwe	ReleaseFast	kw	1	5	81c3f272aa1b1249	29bdefbeeb697801
+jwe	ReleaseFast	ecdh	1	8	a9c0babc5f4f3e89	0e8a78e319485b8a
+jwe	ReleaseFast	pbes2	1	3	81c3f272aa1b1249	45882587fad30673
+jwe	ReleaseFast	rsa	1	4	81c3f272aa1b1249	043474d84426957a
 # webhooksig (2026-11-13) — the HMAC secrets, the signature comparison, the
 # `whsec_` / `whsk_` key text. Four targets; the harness taints only the secret
 # (the key text's prefix stays public) and prints hex of every witness.
@@ -2428,8 +2428,8 @@ webhooksig	ReleaseFast	ed25519	1	30	99ebf741d5c4c50b	0ddab6b90956b2fe
 # control >=1 = POSITIVE CONTROL: the same HMAC under the tainted key compared with an
 #   early-exit `std.mem.eql` in the harness; its branch on the key-derived tag must flag,
 #   or the zeros of the other rows would mean "the taint never arrived".
-mcp	ReleaseFast	seal	1	16	32141e1543cf4819	e0ed633eec25c1a0
-mcp	ReleaseFast	open	1	4	32141e1543cf4819	68a492911d53a84a
+mcp	ReleaseFast	seal	1	16	59d52d81ea51fe6a	e0ed633eec25c1a0
+mcp	ReleaseFast	open	1	4	59d52d81ea51fe6a	68a492911d53a84a
 mcp	ReleaseFast	control	1	>=1	f58c2a60efeb0f78	77618407a4b8daaf
 # xmlenc, 2026-11-13 (sweep hB): the RSA private key (OAEP, v1.5), the KEK (kw-aes) and
 # through them the CEK, driven through `decryptData` on a real EncryptedData. NO context is
@@ -2599,10 +2599,10 @@ aesct	ReleaseFast	dec	1	0	069fdedbd6db8470	adecbfd3117d1289	cpu=x86_64 control=6
 #       identity-result verdict x1, std curve25519.zig `ladder` identity verdict x1 (ecdhes.zig:324) -- see the SPEC list.
 #   W   the harness's std.debug.print printHex (Writer.zig:1944/1945), witness.
 # Not one is a jwe branch on a key.
-jwe	ReleaseFast	content	1	95	6e549aa5293406b5	5b95af95390d7044	cpu=x86_64 control=100 trap=100
-jwe	ReleaseFast	kw	1	53	c1bb8210d83f4c99	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
-jwe	ReleaseFast	ecdh	1	52	3f2bfe4192d1b4d1	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
-jwe	ReleaseFast	pbes2	1	27	c1bb8210d83f4c99	45882587fad30673	cpu=x86_64 control=29 trap=29
+jwe	ReleaseFast	content	1	95	62f422407c87070f	5b95af95390d7044	cpu=x86_64 control=100 trap=100
+jwe	ReleaseFast	kw	1	53	81c3f272aa1b1249	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
+jwe	ReleaseFast	ecdh	1	52	a9c0babc5f4f3e89	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
+jwe	ReleaseFast	pbes2	1	27	81c3f272aa1b1249	45882587fad30673	cpu=x86_64 control=29 trap=29
 # 2026-12-06 portable (cpu=x86_64), strict Ed25519: skey 33 -> 42 = the same +6 as native (edverify
 # isSmallOrder + verdict) and +3 std mulDoubleBasePublic/add contexts (cofactorless verifyStrict inlines
 # differently from the cofactored verify) over the same public points. msg trap 105 -> 111 = the same
@@ -2908,6 +2908,12 @@ matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5	cpu=x86_6
 #   padding verdicts 2, the length of the opened text 12 (megolm cipher.zig:132-138, session.zig:359).
 # 2026-12-14 -- room 25: the same length in the arena's request for a new page (ArenaAllocator, PageAllocator, mmap) +5.
 # public.zig declares public: signatures, encrypted messages, the text of an opened one (JSON, read byte by byte) and its length.
+# 2026-12-23 -- x86_64 trap rows only (no -fvalgrind; claim and control rows unchanged): matrix-json now counts the object
+#   members of a text before parsing it, so jsontext.findViolation reads the same bytes depthWithin and std's scanner read.
+#   Extra contexts, all findViolation (under matrix_json.parse): share +12, backup +4, file +4; receive and gossip +16
+#   findViolation and +1 mem.eqlBytes <- canonical.contains (the omitted-member name compare of signedBytes, a second
+#   branch of the same compare). receive is at memcheck's cap of 1000 contexts, like room and bundle; run with
+#   --error-limit=no it also has 1000. That std's software AES is what leaves these bytes undefined is inferred, not shown.
 matrix-crypto	ReleaseFast	upload	1	1	a5066067eb9bd87c	0ef1a428f2313267
 matrix-crypto	ReleaseFast	share	1	12	a5066067eb9bd87c	7bdbbe16b2f366d9
 matrix-crypto	ReleaseFast	receive	1	17	a5066067eb9bd87c	08df7fa7ede98eb4
@@ -2934,6 +2940,9 @@ matrix-crypto	ReleaseFast	gossip	1	63	a5066067eb9bd87c	bfd01876441658d1
 matrix-crypto	ReleaseFast	backup	1	17	a5066067eb9bd87c	480444871e959b27
 # 2026-12-13 -- file 6 = the stored room key read back 2 and std's JSON writer over its base64 4, as above.
 matrix-crypto	ReleaseFast	file	1	6	a5066067eb9bd87c	60f7860233f79684
+# 2026-12-24 -- gossip, portable build: trap 941 -> 942 after `jsontext.checkLimits` got a budget derived from the length of the text. The trap runs
+#   without the declassification marks, so it also counts the member scan over the opened secret. The counted 64 and their lines did not change.
+#   Same number in three runs; which branch the one more context is was not isolated.
 # 2026-12-14 -- bundle 32 = the ladder's identity check for the DHs of a new Olm session and its answer 5 and in a signature 1; std's JSON writer and
 #   UTF-8 check over the base64 of the room key and of the key of the file 10 (every base64 character takes the same way); the stored room key
 #   read back 2 (pickle.zig:263); a received Olm message 14 (MAC and padding verdict, the length of the opened text, as in `receive`).
@@ -2945,13 +2954,13 @@ matrix-crypto	ReleaseFast	sealed	1	1	a5066067eb9bd87c	932d648a99ef499f
 # portable: share +2, room +2, signing +2 and code +1 = `std.mem.eql` of a derived public key, one context natively and two in SSE2 code (loop and caller);
 # room +1 = one more step of memcpy over the opened text. std's software AES is the untainted control and the no-valgrind trap, as in
 # the rows of megolm and olm; valgrind stops counting at 1000.
-matrix-crypto	ReleaseFast	share	1	14	a5066067eb9bd87c	7bdbbe16b2f366d9	cpu=x86_64 trap=31
-matrix-crypto	ReleaseFast	receive	1	17	a5066067eb9bd87c	08df7fa7ede98eb4	cpu=x86_64 trap=983
+matrix-crypto	ReleaseFast	share	1	14	a5066067eb9bd87c	7bdbbe16b2f366d9	cpu=x86_64 trap=43
+matrix-crypto	ReleaseFast	receive	1	17	a5066067eb9bd87c	08df7fa7ede98eb4	cpu=x86_64 trap=1000
 matrix-crypto	ReleaseFast	room	1	28	a5066067eb9bd87c	124a775c5b19c24d	cpu=x86_64 control=20 trap=1000
 matrix-crypto	ReleaseFast	signing	1	66	a5066067eb9bd87c	19aab06911148179	cpu=x86_64
 matrix-crypto	ReleaseFast	sas	1	2	a5066067eb9bd87c	1f25bbe477f35e55	cpu=x86_64
 matrix-crypto	ReleaseFast	code	1	33	a5066067eb9bd87c	e186803ee52b1dbf	cpu=x86_64
-matrix-crypto	ReleaseFast	gossip	1	64	a5066067eb9bd87c	bfd01876441658d1	cpu=x86_64 trap=924
-matrix-crypto	ReleaseFast	backup	1	17	a5066067eb9bd87c	480444871e959b27	cpu=x86_64 trap=69
-matrix-crypto	ReleaseFast	file	1	6	a5066067eb9bd87c	60f7860233f79684	cpu=x86_64 trap=23
+matrix-crypto	ReleaseFast	gossip	1	64	a5066067eb9bd87c	bfd01876441658d1	cpu=x86_64 trap=942
+matrix-crypto	ReleaseFast	backup	1	17	a5066067eb9bd87c	480444871e959b27	cpu=x86_64 trap=73
+matrix-crypto	ReleaseFast	file	1	6	a5066067eb9bd87c	60f7860233f79684	cpu=x86_64 trap=27
 matrix-crypto	ReleaseFast	bundle	1	32	a5066067eb9bd87c	c572f6b9a88bfdbc	cpu=x86_64 trap=1000

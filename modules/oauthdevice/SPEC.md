@@ -6,7 +6,7 @@
 
 **Scope:** parity — libpq-oauth (PostgreSQL 18/19), the reference; core against golang.org/x/oauth2 and the Rust `oauth2` crate (surveyed 2026-12-03; field: both offer a client-authentication style option, body or Basic, and extra request parameters such as `audience`; neither documents a deadline of its own)
 
-**Audit:** review 2026-12-03 · mutation 2026-12-16 (319/334, 15 eq) · src f695fc32b9c74f01
+**Audit:** review 2026-12-03 · mutation 2026-12-23 (321/336, 15 eq) · src c48fdad74d308316
 
 **Hardening:** fuzz 2026-12-03 (deterministic driver, OD_FUZZ: `od-json` whole flows over generated JSON — known and unknown fields in any order, escapes and surrogate pairs in keys and strings, every number shape, nesting to 16 and past it, duplicates, wrong types, byte damage — against a model of this SPEC that predicts the token or the first refusal, the requests and the prompt; `od-flow` poll sequences of every status, content type, error code, size around 256 KiB and interval spelling against the predicted outcome and waits; 160,000 + 160,000 runs in 50 s, 2 jobs, clean; 11 planted defects all found, the review's skipValue defect among them) · ct n/a — the access token passes through (it is handed to the caller); nothing is computed on a secret · panic 2026-12-03 (every index, unwrap, cast and arithmetic on provider input in `root.zig`: no reachable panic)
 
@@ -124,6 +124,8 @@ deep; unknown fields are skipped.
 | wait after failed polls | interval x 2^n, at most 60 s (twice the interval if longer); ends at `expires_in` | RFC 8628 §3.5; oauth2-rs |
 | redirects | none | OIDC Discovery §4 (an issuer's documents are not redirected) |
 
+**Fields (2026-12-23).** An answer's top-level object with more than 1000 fields is `error.InvalidResponse`: their names go into a map with a fixed hash seed. Nested objects are skipped without one.
+
 ## Anchoring
 
 **External, live: `tools/interop.zig`** (`zig build interop-oauthdevice`, since 2026-12-04). It
@@ -204,6 +206,8 @@ read as a reference, remain beside it (the waits, allocation failure, the prompt
 - **Delta mutation 2026-12-15** (ae24575c5 and 07c7f2d50, base 4e51a8678: `Diagnostic.status` and `code`, `exchange`'s status bookkeeping, `tokenError`, `errorBody` with `any_error_status`, `recordError`'s code copy, the poll loop's error branch with `authorization_pending` / `slow_down` and the 5 s step): 23 mutants, 22 killed by the existing tests, 1 not killable, 0 open. UNOBSERVABLE: `errorBody` swallowing an `OutOfMemory` of reading a 4xx body other than 400/401 (it would answer `UnexpectedStatus`); it needs an allocator beneath the poll arena that fails exactly there, and the arena's retained block serves the request (a `FailingAllocator` sweep over the flow with a 60 KB and a 250 KB escaped description never reached it).
 - **Delta mutation 2026-12-16** (eb4eb71aa, the token poll's retry with backoff: the failure branch in `run`, the `slept` and `failures` bookkeeping, the deadline test against `expires_in`, `backoff`): 23 mutants, 21 killed, 2 equivalent, 0 open. One mutant, the dropped `wait < cap` bound of the doubling loop, overflows an `i64` only after 63 failures in a row and is killed by the new test over seventy failures (waits 4, 8, 16, 32, then 60 each time); two more tests count the seconds slept between polls toward `expires_in` (pending answers, then a failure at and one second below the boundary; a `slow_down`-raised interval), with the waits derived by hand from the interval. Equivalent: the 256-byte cap on the copied transport message (the only message is the fixed prefix plus an error name, about 60 bytes) and `wait <= cap` in place of `wait < cap` (a further doubling at the cap is clipped by the final `@min`).
 - **Audit:** the card's `**Audit:**` line is the current review/mutation score.
+
+**Mutation delta (2026-12-23):** 2 mutants over the field bound (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent.
 
 ## What is deliberately not done
 

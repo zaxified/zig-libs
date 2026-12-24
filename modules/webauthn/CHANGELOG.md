@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, BEHAVIOURAL:** `parseClientExtensionResults` refuses, as `InvalidJson` and before parsing, an object of more than 1000 members or a sum of members² over `jsontext`'s budget: a client's colliding keys cost the square of their number (220 KB: 1.8 s). New dependency `jsontext`.
 - **2026-12-23** — Fix: `parseClientData` and `parseClientExtensionResults` report a failed allocation as `OutOfMemory`, not `InvalidJson`.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** test-only vector helpers replaced by `testkit.hex` (a test dependency); same bytes, no change outside tests.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for the tpm, apple and android-key attestation statements, the extension decoders and the chain hook (2026-11-25 delta mutation run).

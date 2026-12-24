@@ -208,7 +208,7 @@ pub const module_list = [_]Module{
     // Importable as @import("aaa-gate") — hyphen OK, like security-headers.
     .{ .name = "aaa-gate", .libs = &.{"web"}, .deps = &.{ "router", "http", "b64ct", "cookies", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "resilience", .libs = &.{ "web", "net" }, .deps = &.{"clock"}, .test_deps = &.{"testkit"} },
-    .{ .name = "acme", .libs = &.{"web"}, .deps = &.{ "http", "router", "entropy", "p256", "p384", "p521", "rsa", "netaddr", "x509", "datefmt", "keycodec" }, .test_deps = &.{ "testkit", "ocspcache" }, .loopback = true },
+    .{ .name = "acme", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "router", "entropy", "p256", "p384", "p521", "rsa", "netaddr", "x509", "datefmt", "keycodec" }, .test_deps = &.{ "testkit", "ocspcache" }, .loopback = true },
     // DNS-01 helpers + publishers for acme; a sibling so acme's consumers do not carry dns/procrun.
     .{ .name = "acmedns", .libs = &.{"web"}, .deps = &.{ "acme", "dns", "http", "netaddr", "procrun", "b64ct" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "netlink", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .netns = true },
@@ -321,7 +321,7 @@ pub const module_list = [_]Module{
     .{ .name = "pathmtu", .libs = &.{"net"}, .deps = &.{ "icmp", "netaddr" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "l2disco", .libs = &.{"net"}, .deps = &.{ "netaddr", "icmp" }, .test_deps = &.{"testkit"} },
     .{ .name = "upstream", .libs = &.{"web"}, .deps = &.{ "resilience", "probe" } },
-    .{ .name = "jwt", .libs = &.{"web"}, .deps = &.{ "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"}, .loopback = true },
+    .{ .name = "jwt", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"}, .loopback = true },
     .{ .name = "rbac", .libs = &.{"web"} },
     .{ .name = "xml", .libs = &.{ "web", "net" }, .test_deps = &.{"testkit"} },
     .{ .name = "xmldsig", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "p256", "p384", "p521", "wipealloc" }, .test_deps = &.{"testkit"} },
@@ -334,8 +334,8 @@ pub const module_list = [_]Module{
     .{ .name = "des", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} }, // legacy DES / 3DES-EDE3 + CBC decrypt, for old OpenSSL encrypted keys
     .{ .name = "p521", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
     .{ .name = "p384", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
-    .{ .name = "jwe", .libs = &.{"web"}, .deps = &.{ "rsa", "p256", "p384", "p521", "aescbc", "aeskw", "aes192", "aesgcm" }, .test_deps = &.{"testkit"} },
-    .{ .name = "rdap", .libs = &.{"net"}, .deps = &.{ "http", "netaddr" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "jwe", .libs = &.{"web"}, .deps = &.{ "jsontext", "rsa", "p256", "p384", "p521", "aescbc", "aeskw", "aes192", "aesgcm" }, .test_deps = &.{"testkit"} },
+    .{ .name = "rdap", .libs = &.{"net"}, .deps = &.{ "jsontext", "http", "netaddr" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "blobstore", .libs = &.{"storage"}, .deps = &.{"hashdigest"} },
     .{ .name = "procnet", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"} },
     .{ .name = "diskfree", .libs = &.{"os"}, .test_deps = &.{"testkit"} },
@@ -361,7 +361,7 @@ pub const module_list = [_]Module{
     .{ .name = "cbor", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "protobuf", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "grpc", .libs = &.{"web"}, .deps = &.{ "http", "protobuf", "b64ct", "clock", "workerpool" }, .test_deps = &.{"testkit"} },
-    .{ .name = "webauthn", .libs = &.{"crypto"}, .deps = &.{ "cbor", "rsa", "p256", "p384", "p521", "x509" }, .test_deps = &.{"testkit"} },
+    .{ .name = "webauthn", .libs = &.{"crypto"}, .deps = &.{ "jsontext", "cbor", "rsa", "p256", "p384", "p521", "x509" }, .test_deps = &.{"testkit"} },
     .{ .name = "zipstream", .libs = &.{"format"}, .deps = &.{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the WinZip AES-128/256 key schedule (table-free on std's software AES backend)
     .{ .name = "qr", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "qrscan", .libs = &.{"format"}, .deps = &.{"qr"}, .test_deps = &.{"testkit"} },
@@ -387,7 +387,7 @@ pub const module_list = [_]Module{
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock" } },
     .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{"resilience"} },
-    .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "rawsock", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "encoding", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "base32", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
@@ -455,7 +455,7 @@ pub const module_list = [_]Module{
     .{ .name = "ed448", .libs = &.{"crypto"}, .deps = &.{ "entropy", "sha2" }, .test_deps = &.{"testkit"} },
     .{ .name = "decaf448", .libs = &.{"crypto"}, .deps = &.{ "ed448", "sha2" }, .test_deps = &.{"testkit"} },
     .{ .name = "paillier", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "threshold_ecdsa", .libs = &.{"crypto"}, .deps = &.{ "k256", "montint" }, .heavy = true, .test_deps = &.{"testkit"} },
+    .{ .name = "threshold_ecdsa", .libs = &.{"crypto"}, .deps = &.{ "jsontext", "k256", "montint" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "vdf", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"} },
     .{ .name = "xeddsa", .libs = &.{"crypto"}, .deps = &.{"ct25519"}, .test_deps = &.{"testkit"} },
     .{ .name = "x3dh", .libs = &.{"crypto"}, .deps = &.{ "xeddsa", "chachapoly", "entropy", "ct25519" }, .test_deps = &.{"testkit"} },
@@ -475,7 +475,7 @@ pub const module_list = [_]Module{
     .{ .name = "fss", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "pir", .libs = &.{"crypto"}, .deps = &.{"fss"}, .test_deps = &.{"testkit"} },
     .{ .name = "bfv", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
-    .{ .name = "groth16", .libs = &.{"crypto"}, .deps = &.{"bn254"}, .test_deps = &.{"testkit"} },
+    .{ .name = "groth16", .libs = &.{"crypto"}, .deps = &.{ "bn254", "jsontext" }, .test_deps = &.{"testkit"} },
     // Not heavy: the parameter derivation + all 30 tests run in 5s under
     // -Dstrict-debug, well under the >15s threshold (and a Debug compile of
     // this module is ~1s against ~27s at ReleaseSafe, so marking it heavy

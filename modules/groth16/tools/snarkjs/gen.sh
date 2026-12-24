@@ -77,7 +77,8 @@ build_g16() {
   opt=$repo/$opt
   (cd "$repo" && "$zig" build-exe -OReleaseFast -fllvm \
     --dep groth16 -Mroot=modules/groth16/tools/snarkjs/g16.zig \
-    --dep bn254 -Mgroth16=modules/groth16/src/root.zig \
+    --dep bn254 --dep jsontext -Mgroth16=modules/groth16/src/root.zig \
+    -Mjsontext=modules/jsontext/src/root.zig \
     --dep entropy --dep montint --dep sha2 -Mbn254=modules/bn254/src/root.zig \
     -Mentropy=modules/entropy/src/root.zig \
     -Msha2=modules/sha2/src/root.zig \

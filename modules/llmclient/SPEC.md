@@ -6,7 +6,7 @@
 
 **Scope:** core — official Anthropic SDKs (Python v1.9.0 / Go v1.76.0) (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after image/document blocks, the `system` block array, `anthropic-beta` and `count_tokens` landed)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-23 (468/474, 6 eq) · src c7936866458dd951
+**Audit:** review 2026-09-10 · mutation 2026-12-23 (473/479, 6 eq) · src 8ff0966cbf774c87
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LLMCLIENT_FUZZ) · ct n/a — the API key is an opaque header value copied verbatim into `x-api-key`; no key derivation, MAC or compare in the module (review, 2026-10-10) · panic 2026-12-22 (every pub entry point read; request nesting is bounded, parsed arrays keep a live allocator, one deadline per `next`)
 
@@ -111,6 +111,10 @@ cursors and `custom_id`s that could leave a URL path or query (`/ ? & .` ...), a
 batch, and a MIME type or file name that cannot go into a header are `error.InvalidArgument` before a byte is
 sent. The request and response shapes are those of Anthropic's published Batches and Files documentation as
 recalled (self-derived goldens and docs-shaped bodies; no live call: the one live test stays skipped).
+
+**Object members (2026-12-23).** Every response parser runs `jsontext.checkLimits` first: `response.max_object_members` (10 000) per object and a sum of members² within the work budget (`jsontext.probeWorkBudget`: at least 4e8, more for a larger text or a higher cap). `std.json`'s object map has a fixed hash seed.
+
+**Mutation delta (2026-12-23):** 5 mutants over the new member checks (schemata, ReleaseSafe): all killed, 0 open, 0 equivalent (1 only by a test added after the first run).
 
 ## Threat model / out of scope
 

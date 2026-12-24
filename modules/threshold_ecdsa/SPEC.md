@@ -6,7 +6,7 @@
 
 **Scope:** core — LFDT-Lockness cggmp24 0.7.0 (re-scoped 2026-12-07: the GG18/GG20 layer and its tss-lib reference were deleted, `cggmp24` became the module root and the `dkg` module's share refresh and resharing were merged in; the gaps a user can hit are under Backlog) (surveyed 2026-09-30)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-22 (816/913, 97 eq) · src 0ccf60aa92ed35f0
+**Audit:** review 2026-12-12 · mutation 2026-12-23 (817/914, 97 eq) · src bab7e320403589f6
 
 **Hardening:** fuzz 2026-12-12 (party state machines: `tecdsa-refresh-shares` 75,000, `tecdsa-refresh-party` and `tecdsa-reshare-party` 330 runs each clean; decoders 2026-12-06: 21 `tecdsa-cggmp24-<kind>` × 15,000 and `tecdsa-reshare-receive` × 50,000 clean; TECDSA_FUZZ) · ct 2026-12-12 (ctgrind prims/keygen/refresh/sign/aux/reshare, 2026-12-13 all rows again on `k256`, native and `cpu=x86_64`: verdict branches only) · panic 2026-12-22 (every pub entry point read; an abort is final in every party type, verifyRound2 and normalizeS no longer unreachable or out of bounds, an identity presignature refused; 6 LOW noted)
 
@@ -340,7 +340,7 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     bounds and validations, so whatever `read` accepts `codec.encode` can encode; radix
     other than 16, `"-0"` (the binary codec refuses −0; the crate's serde, GMP's radix
     printing, never writes it), another curve, `vss_setup.I` other than 1..n, duplicate keys
-    and more than `max_json_len` (1 MiB), or nesting deeper than `max_json_depth` (64), are refused. `parse` copies every string into its
+    and more than `max_json_len` (1 MiB), or nesting deeper than `max_json_depth` (64), or an object of more than 1000 members (`jsontext.checkLimits`, before the parse, since `std.json`'s map has a fixed hash seed), are refused. `parse` copies every string into its
     arena, which `deinit` frees without wiping: after reading key material, free the tree
     with `deinitSecret`, which wipes every string first (the input text is the caller's). Tests (`interop_test.zig`, the crate's transcripts
     in `testdata/serde.json` written by `tools/cggmp24/emit_serde_fixture.py` from the
@@ -826,3 +826,5 @@ function or restate one of `init`. Tests: `sweep:` in `src/audit_protocol_test.z
 
 - **Class B** — published cryptographic constructions (CGGMP24; Desmedt–Jajodia 1997 / Wong–Wang–Wing 2002) whose randomized interactive runs have no published answer vector.
 - **Oracle MIXED** — EXTERNAL for everything the crate has: encodings, PRG, every proof, aux info, keygen, presigning, signing, hd, the trusted dealer, the serde JSON and `refresh.shares`, each byte-exact against the crates driven as a black box by `tools/cggmp24/` in both directions (the crate accepts Zig runs, key shares and signatures). SELF for what it has not: `refresh.Party` and `reshare` (their results sign with this module and verify, and reconstruct the old secret), the binary `codec` (round trips and the reject table), `presignature_store` and `sim`.
+
+**Mutation delta after review (2026-12-23):** 1 mutant over the member check of `interop.parse` (schemata, ReleaseSafe): 1 killed, 0 open, 0 equivalent.

@@ -16,7 +16,7 @@ Pairs with the `whois` module.
 - **Platform:** any (pure logic over a fetch seam; only the optional
   `HttpFetcher` uses the `http` module). **Role:** client.
   **Concurrency:** reentrant (no shared state).
-  **Deps:** `http` (Accept header type + default fetcher), `netaddr`
+  **Deps:** `jsontext` (the object-member bound before a parse), `http` (Accept header type + default fetcher), `netaddr`
   (bootstrap CIDR matching).
 
 Provenance: clean-room from RFCs 7480/7482/7483/7484/9224 (plus their
