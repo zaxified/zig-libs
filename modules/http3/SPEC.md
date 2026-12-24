@@ -97,7 +97,8 @@ without a copy is in the backlog.
 **Errors.** A broken rule of the connection closes it with the RFC's code (`closed` with `code`); a malformed message,
 a wrong `content-length`, a request that ends early or a time that ran out reset that stream only (`failed`). Calls of
 the application return errors and change nothing: `OutOfMemory`, `StreamLimit`, `GoingAway`, `Closed`,
-`InvalidMessage`, `FieldSectionTooLarge`, `UnknownStream`, `Stopped`, `FrameOwed`.
+`InvalidMessage`, `FieldSectionTooLarge`, `UnknownStream`, `Stopped`, `FrameOwed`. One exception to "change
+nothing": `sendData` may have sent the header of a DATA frame before the error, and then the frame is owed.
 
 **Shutdown.** `shutdown(.announce)` sends a GOAWAY that rejects nothing; a round trip later `shutdown(.final)` names
 the first request that will not be processed. Between the last GOAWAY and `close` nothing reports that the peer has
@@ -110,7 +111,8 @@ the GOAWAY or as `reset` when the stream's reset came first; it may be sent agai
 ### Bounds
 
 Every figure is a field of `Limits`. A *glitch* is a token of one bucket, drawn by frames and streams that are
-allowed and of no use: empty and unknown frames, spare streams, cancelled ones. An honest peer's greased frames on 100
+allowed and of no use: empty and unknown frames, spare streams, cancelled ones. A unidirectional stream that ends or is reset before its
+type was read draws none: it costs the peer as much as it costs us. An honest peer's greased frames on 100
 requests in a burst stay far below it (tested).
 
 | What a peer does | Bound (default) | At the bound |
@@ -139,11 +141,12 @@ peer can put there are those of requests we accepted, and at most 1024 sections 
 
 ### What the parts above must not assume
 
-1. That `head` means the request is whole: a body, trailers, a failure may follow.
+1. That `head` means the request is whole: a body, trailers, a failure may follow. Not with `end = true` either,
+   when a `content-length` promises more: `failed` comes after it.
 2. That `body` comes again for octets left unread; call `readBody` until 0, or leave them on purpose and let the clock
    run.
 3. That `sendData` takes everything, or that the rest may be dropped: after a short count the frame is owed. An error of `sendData`
-   means that nothing was taken.
+   means that nothing was taken, but the frame may be owed after it too: offer at least as much again, or `abort`.
 4. That `writable` comes without a write that was short.
 5. That a request checked here is safe to route: only RFC 9114 section 4 is checked, not the path, the authority
    against the connection's certificate, or sizes of an application.
@@ -152,6 +155,8 @@ peer can put there are those of requests we accepted, and at most 1024 sections 
 8. That a session may be moved to another thread while in use: one owner.
 9. That the field sections are freed by the session: `head` and `trailers` hand over a `HeaderList` to `deinit`.
 10. That `shutdown` closes anything.
+11. That an answer has an end by a clock of the session: a peer that never takes it keeps the stream for as long as
+    the connection lives (`nextDeadline` null). Bound it above, and `abort`.
 
 ## What a session must not assume
 

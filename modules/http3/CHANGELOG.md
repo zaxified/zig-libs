@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the SPEC and the declarations say what an
+  error of `sendData` may leave owed, that an untaken answer has no clock, and what `.head`
+  with `end` does not promise.
 - **2026-12-23** — **BUG FIX:** `Session`: a write the transport refuses as stopped ends the
   writing there and tells `.stopped`. Before, the session waited for a `stop_sending` that
   could have gone by already (a stream accepted late), and the stream stayed for ever.

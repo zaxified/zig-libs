@@ -139,6 +139,8 @@ pub fn Session(comptime T: type) type {
             /// A request, or a response (interim ones too). The fields are the caller's to free with
             /// `HeaderList.deinit`. `early`: taken before the handshake completed. `end`: no body
             /// follows.
+            /// `end`: the stream ended behind the head; a `content-length` that promises more is still
+            /// to be found out (`.failed`).
             head: struct { id: StreamId, fields: HeaderList, early: bool, end: bool },
             /// Server: a request head above the limit. Answer it (431); its body is not read.
             head_too_large: StreamId,
@@ -1659,7 +1661,9 @@ pub fn Session(comptime T: type) type {
         /// Takes what the transport takes of `bytes` and says how much. `end`: these are the last of
         /// the message; it is finished when all of them were taken.
         ///
-        /// An error means that nothing of `bytes` was taken. A failure after some were taken
+        /// An error means that nothing of `bytes` was taken. It does not mean that nothing changed: the
+        /// header of a DATA frame may be out already, and then that frame is owed (`FrameOwed` for an
+        /// end or trailers without it). Offer at least as much again, or `abort`. A failure after some were taken
         /// (memory, a stopped stream) is not an error: the call returns how many, and the rest is
         /// for later. `.writable` follows a lack of memory; a stopped stream is told by `.stopped`.
         pub fn sendData(s: *Self, q: *T, id: StreamId, bytes: []const u8, end: bool, now: u64) SendError!usize {
