@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session`: an error of the peer found in what had arrived
+  before the peer closed now ends that stream (`.failed`). Before, a message cut inside a
+  frame got no event at all, and octets behind or inside a forbidden frame were read on, so
+  that `.head`, `.body` or `.goaway` could come out of them.
 - **2026-12-23** — **BUG FIX:** `Session.sendData` no longer returns an error after it
   took a part of the octets (a caller offering them again sent them twice): it returns
   how many it took.

@@ -26,7 +26,8 @@
 //! **After the connection closed.** What had arrived is still delivered: `.head`, `.body`,
 //! `.trailers`, `.end` for a whole message, `.failed` for a cut one, then `.closed`. `readBody` works
 //! before and after `.closed`; reading a body makes `next` report its end, so call `next` until null
-//! again after it. After a close of our own (`close`, or the session's answer to a broken peer)
+//! again after it. A message in which an error of the peer is met then is cut there (`.failed` with
+//! the code the connection would have been closed with). After a close of our own (`close`, or the session's answer to a broken peer)
 //! nothing is delivered but `.closed`.
 //!
 //! **Sending a request again.** A request the server did not take ends with H3_REQUEST_REJECTED, as
@@ -297,6 +298,9 @@ pub fn Session(comptime T: type) type {
 
         closed: ?transport.Closed = null,
         sent_code: ?u62 = null,
+        /// A connection error met after the connection had closed: whatever stream carried it is
+        /// read no further.
+        broke: ?u62 = null,
         close_told: bool = false,
         settings_due: bool = false,
         goaway_due: bool = false,
@@ -513,7 +517,12 @@ pub fn Session(comptime T: type) type {
         }
 
         fn fatal(s: *Self, q: *T, c: u62) void {
-            if (s.dead() or s.closed != null) return;
+            if (s.dead()) return;
+            // Nobody to tell any more; what carried the error is still not to be read on.
+            if (s.closed != null) {
+                s.broke = c;
+                return;
+            }
             s.sent_code = c;
             s.closed = .local;
             q.close(c, "");
@@ -763,7 +772,17 @@ pub fn Session(comptime T: type) type {
         }
 
         fn parse(s: *Self, q: *T, st: *Stream) ?Event {
-            while (!st.read_over and !s.dead()) {
+            s.broke = null;
+            const event = s.frames(q, st);
+            const c = s.broke orelse return event;
+            // Only after a close; the message is cut where it broke.
+            s.endReading(q, st, true);
+            if (st.told) st.fail_code = c;
+            return null;
+        }
+
+        fn frames(s: *Self, q: *T, st: *Stream) ?Event {
+            while (!st.read_over and !s.dead() and s.broke == null) {
                 if (st.unblocked) |result| {
                     st.unblocked = null;
                     if (s.section(q, st, result)) |event| return event;
@@ -1230,7 +1249,8 @@ pub fn Session(comptime T: type) type {
 
         fn readControl(s: *Self, q: *T) void {
             const id = s.peer_control.id orelse return;
-            while (s.peer_control.readable and !s.dead()) {
+            s.broke = null;
+            while (s.peer_control.readable and !s.dead() and s.broke == null) {
                 const got = q.peek(id) catch {
                     s.peer_control.readable = false;
                     return;

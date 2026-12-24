@@ -1699,3 +1699,78 @@ test "an error of sendData means that nothing was taken" {
         try testing.expect(h.seen(.server, id).ended);
     }
 }
+
+/// The server hears of the close with `stream` unread; what it then tells, one word an event.
+fn closeUnread(comptime T: type, limits: Limits, stream: []const u8, control: []const u8, log: *Bytes) !void {
+    var h: Harness(T) = undefined;
+    try serverAlone(T, &h, limits, quiet(T));
+    defer h.deinit();
+    const s = h.ses(.server);
+    const q = h.t(.server);
+    const id = try h.open(.client, .bidi);
+    try testing.expectEqual(stream.len, try h.t(.client).write(id, stream));
+    h.finish(.client, id);
+    if (control.len != 0) {
+        var it = h.end(.client).raw.iterator();
+        const first = it.next().?.key_ptr.*;
+        try testing.expectEqual(control.len, try h.t(.client).write(first, control));
+    }
+    for (0..50) |_| _ = h.pair.step();
+    while (q.event()) |e| s.handle(q, e, h.now);
+    s.handle(q, .{ .closed = .{ .transport = 1 } }, h.now);
+    log.clearRetainingCapacity();
+    for (0..20) |_| {
+        var event = s.next(q, h.now) orelse return;
+        if (log.items.len != 0) try log.append(gpa, ' ');
+        try log.appendSlice(gpa, @tagName(event));
+        switch (event) {
+            .head => |*x| x.fields.deinit(gpa),
+            .trailers => |*x| x.fields.deinit(gpa),
+            .failed => |x| try log.print(gpa, "={x}", .{x.code}),
+            else => {},
+        }
+    }
+    return error.EventsNeverEnd;
+}
+
+test "a connection error met after the close ends the stream it is in" {
+    inline for (both) |T| {
+        var post_head: Bytes = .empty;
+        defer post_head.deinit(gpa);
+        _ = try message(&post_head, &post, null);
+        var get_head: Bytes = .empty;
+        defer get_head.deinit(gpa);
+        _ = try message(&get_head, &get, null);
+        var trailers: Bytes = .empty;
+        defer trailers.deinit(gpa);
+        try harness.headersFrame(&trailers, gpa, &.{field("x-a", "b")});
+
+        const Case = struct { stream: []const []const u8, told: []const u8, glitches: session.Rate = .{ .burst = 1000, .per_second = 0 } };
+        const h2 = [_]u8{ 0x02, @intCast(get_head.items.len) };
+        const greased = [_]u8{ 0x21, @intCast(get_head.items.len) };
+        const cases = [_]Case{
+            // A FIN inside a frame, and inside a frame's header.
+            .{ .stream = &.{ post_head.items, "\x01\x05ab" }, .told = "head failed=106 closed" },
+            .{ .stream = &.{ post_head.items, "\x00" }, .told = "head failed=106 closed" },
+            // DATA behind the trailers.
+            .{ .stream = &.{ post_head.items, trailers.items, "\x00\x02hi" }, .told = "head trailers failed=105 closed" },
+            // A frame of HTTP/2, a frame too many, a section that does not decode: what is
+            // inside and behind them looks like a request.
+            .{ .stream = &.{ &h2, get_head.items }, .told = "closed" },
+            .{ .stream = &.{ &greased, get_head.items }, .told = "closed", .glitches = .{ .burst = 0, .per_second = 0 } },
+            .{ .stream = &.{ "\x01\x03\xff\xff\xff", get_head.items }, .told = "closed" },
+        };
+        var log: Bytes = .empty;
+        defer log.deinit(gpa);
+        for (cases) |case| {
+            var bytes: Bytes = .empty;
+            defer bytes.deinit(gpa);
+            for (case.stream) |part| try bytes.appendSlice(gpa, part);
+            try closeUnread(T, .{ .glitches = case.glitches }, bytes.items, "", &log);
+            try testing.expectEqualStrings(case.told, log.items);
+        }
+        // The control stream: a second SETTINGS, with a GOAWAY for a payload.
+        try closeUnread(T, .{}, get_head.items, "\x04\x03\x07\x01\x00", &log);
+        try testing.expectEqualStrings("head end closed", log.items);
+    }
+}
