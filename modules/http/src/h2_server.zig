@@ -2059,187 +2059,23 @@ const Session = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        // ── §8.3 pseudo-headers + §8.2 header validity ──────────────────
-        //
-        // Every field is held to §8.2.1 HERE, before anything below reads
-        // it, because of what happens below: the decoded fields are
-        // re-serialized into a CRLF block for `Request.header`/
-        // `iterateHeaders`, and `:path` becomes `req.path` for the handler
-        // and for whatever the handler forwards it to. A value with a CR/LF
-        // in it would come out of that block as a header the peer never
-        // legally sent; a `:path` with one would come out of a reverse
-        // proxy's request line as a SECOND request (measured end to end
-        // through `proxy.ProxyHandler`, 2026-09-04). HPACK frames each
-        // field by length, so nothing on the h2 wire stops those bytes —
-        // the check is the whole defence, and it is the same predicate set
-        // the h1 parser applies to its own wire (`h1.isToken`,
-        // `h1.isValidFieldValue`, `h1.isValidRequestTarget`, `h1.isValidHost`).
-        var method_tok: ?[]const u8 = null;
-        var path_full: ?[]const u8 = null;
-        var scheme: ?[]const u8 = null;
-        var authority: ?[]const u8 = null;
-        var content_length: ?u64 = null;
-        var content_encoding: ?[]const u8 = null;
-        var content_encodings: usize = 0;
-        var pseudo_done = false;
-        var malformed = false;
-        for (req_headers.fields) |f| {
-            if (f.name.len == 0) {
-                malformed = true;
-                break;
-            }
-            if (f.name[0] == ':') {
-                if (pseudo_done) {
-                    malformed = true; // §8.3: pseudo-header after a regular one
-                    break;
-                }
-                const put: *?[]const u8 = if (std.mem.eql(u8, f.name, ":method"))
-                    &method_tok
-                else if (std.mem.eql(u8, f.name, ":path"))
-                    &path_full
-                else if (std.mem.eql(u8, f.name, ":scheme"))
-                    &scheme
-                else if (std.mem.eql(u8, f.name, ":authority"))
-                    &authority
-                else {
-                    malformed = true; // unknown/response pseudo-header (§8.3)
-                    break;
-                };
-                if (put.* != null) { // §8.3: no duplicates
-                    malformed = true;
-                    break;
-                }
-                put.* = f.value;
-            } else {
-                pseudo_done = true;
-                // §8.2.1: a regular field name is a lowercase token, its
-                // value carries no CR/LF/NUL/control byte and does not
-                // start or end with whitespace.
-                if (!regularFieldIsValid(f)) malformed = true;
-                // §8.2.2: connection-specific headers are malformed;
-                // `te` is allowed only as exactly "trailers".
-                if (isConnectionSpecific(f.name)) malformed = true;
-                if (std.mem.eql(u8, f.name, "te") and
-                    !std.mem.eql(u8, f.value, "trailers")) malformed = true;
-                // §8.3.1: `host` beside `:authority` must name the same
-                // thing; alone, it plays `:authority`'s part (it is what an
-                // h1→h2 intermediary forwards). Either way it is checked as
-                // a Host (h1 answers a bad one 400) and written into the
-                // synthesized block exactly once, from `authority`.
-                if (std.mem.eql(u8, f.name, "host")) {
-                    if (!h1.isValidHost(f.value)) {
-                        malformed = true;
-                    } else if (authority) |a| {
-                        if (!std.ascii.eqlIgnoreCase(a, f.value)) malformed = true;
-                    } else authority = f.value;
-                }
-                if (std.mem.eql(u8, f.name, "content-length")) {
-                    // Strict 1*DIGIT, matching the h1 parser: `parseInt`
-                    // would accept `+5` and `1_0`, and §8.1.1 makes a
-                    // duplicate with a different value malformed too.
-                    if (h1.parseContentLengthStrict(f.value)) |n| {
-                        if (content_length) |prev| {
-                            if (prev != n) malformed = true;
-                        } else content_length = n;
-                    } else |_| malformed = true;
-                }
-                if (std.mem.eql(u8, f.name, "content-encoding")) {
-                    content_encoding = f.value;
-                    content_encodings += 1;
-                }
-                if (malformed) break;
-            }
-        }
-        if (method_tok == null) malformed = true;
-        // The pseudo-header VALUES, to the rule the h1 request line applies
-        // to the same things: the method is a token, the target is a URI
-        // (ASCII, no whitespace, no control byte), the authority is a Host.
-        // `:scheme` is checked as a token — a superset of RFC 3986's scheme
-        // grammar that still excludes every byte that could split a line.
-        if (method_tok) |m| if (!h1.isToken(m)) {
-            malformed = true;
+        const rh = switch (checkHead(arena, req_headers.fields, .{
+            .allow_connect = s.opts.allow_connect,
+            .decode_gzip = s.opts.max_decompressed_request_bytes != 0,
+            .body_len = if (streaming) null else buffered_body.len,
+        }) catch return .close) {
+            .ok => |ok| ok,
+            // §8.1.1: a malformed request is a STREAM ERROR of type
+            // PROTOCOL_ERROR -- RST_STREAM, not a 400. This used to answer 400
+            // with a body, which a client reads as a response to a request it
+            // never fully made; every h2 conformance suite (h2spec 8.1.2.x)
+            // expects the reset, and so does every peer.
+            .malformed => return s.protocolError(id),
+            .status => |status| return s.respondError(id, status),
         };
-        if (path_full) |p| if (!h1.isValidRequestTarget(p)) {
-            malformed = true;
-        };
-        if (scheme) |sc| if (!h1.isToken(sc)) {
-            malformed = true;
-        };
-        if (authority) |a| if (!h1.isValidHost(a)) {
-            malformed = true;
-        };
-        // §8.1.1: a malformed request is a STREAM ERROR of type
-        // PROTOCOL_ERROR -- RST_STREAM, not a 400. This used to answer 400
-        // with a body, which a client reads as a response to a request it
-        // never fully made; every h2 conformance suite (h2spec 8.1.2.x)
-        // expects the reset, and so does every peer.
-        if (malformed) return s.protocolError(id);
-        // Every token reaches the handler, as on h1 — except CONNECT, which
-        // on h2 (RFC 9113 §8.5) turns the stream into a tunnel this server
-        // does not provide.
-        const method = http.Method.fromToken(method_tok.?);
-        const is_connect = method == .connect;
-        if (is_connect) {
-            if (!s.opts.allow_connect) return s.respondError(id, 501);
-            // §8.5: :scheme and :path MUST be omitted, :authority is the target.
-            if (scheme != null or path_full != null or authority == null) return s.protocolError(id);
-        } else
-        // §8.3.1: GET-family requests need :scheme and a non-empty :path.
-        if (scheme == null or path_full == null or path_full.?.len == 0)
-            return s.protocolError(id);
-        // §8.1.1: a content-length must match the actual DATA total. On the
-        // streaming surface the total is not known yet — nothing has been
-        // received — so `StreamBody` enforces the same rule as it reads,
-        // which is also how the h1 `ContentLengthReader` does it.
-        if (content_length) |n| {
-            if (!streaming and n != buffered_body.len) return s.protocolError(id);
-        }
-
-        // `:path` is origin-form or "*" (§8.3.1); anything else is malformed.
-        // "*" belongs to OPTIONS alone (RFC 9112 §3.2.4 — h1 parity).
-        const target = if (is_connect) authority.? else path_full.?;
-        if (!is_connect and target[0] != '/' and !std.mem.eql(u8, target, "*"))
-            return s.protocolError(id);
-        if (!is_connect and std.mem.eql(u8, target, "*") and method != .options)
-            return s.respondError(id, 400);
-        var path: []const u8 = if (is_connect) "" else target;
-        var query: []const u8 = "";
-        if (!is_connect) if (std.mem.findScalar(u8, target, '?')) |i| {
-            path = target[0..i];
-            query = target[i + 1 ..];
-        };
-        // The h1 path guard and normalization, verbatim (`Server.
-        // checkOriginPath` / `normalizePathInto`): 414 over the length
-        // cap, 400 on NUL/`%00`, and `.`/`..` segments collapsed so a `..`
-        // cannot walk a route prefix. The h1 loop does this on its serving
-        // frame; here the copy is one arena allocation, taken only when a
-        // dot-segment is actually present.
-        if (path.len != 0 and path[0] == '/') {
-            Server.checkOriginPath(path) catch |err| return s.respondError(id, switch (err) {
-                error.PathTooLong => 414,
-                error.PathForbidden => 400,
-            });
-            if (Server.pathHasDotSegments(path)) {
-                const norm_buf = arena.alloc(u8, path.len) catch return .close;
-                path = Server.normalizePathInto(norm_buf, path) catch return s.respondError(id, 414);
-            }
-        }
-
-        // Inbound Content-Encoding, h1 parity (`Server.serveOne`): a body
-        // this server cannot decode never reaches the handler as opaque
-        // bytes. `gzip` is decoded when `max_decompressed_request_bytes` is
-        // set; any other non-identity coding -- and `gzip` with decoding
-        // off -- is 415. Two fields are a coding list (RFC 9110 §5.3), which
-        // h1 refuses too. Before the refusal the same gzip PUT was a 415 on
-        // h1 and a stored compressed blob on h2 (the web-server consumer research register H9,
-        // 2026-09-29).
-        const req_encoding: gzip.RequestEncoding = if (content_encodings > 1)
-            .unsupported
-        else
-            gzip.requestContentEncoding(content_encoding);
-        const decode_gzip = req_encoding == .gzip and s.opts.max_decompressed_request_bytes != 0;
-        if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
-            return s.respondError(id, 415);
+        const authority = rh.authority;
+        const content_length = rh.content_length;
+        const decode_gzip = rh.gzip;
 
         // ── synthesize the h1-shaped request the handler expects ────────
         // `Request.header`/`iterateHeaders` read a raw header block, so one
@@ -2268,8 +2104,8 @@ const Session = struct {
             block.writer.print("{s}: {s}\r\n", .{ f.name, f.value }) catch return .close;
         }
         const head: h1.RequestHead = .{
-            .method = method_tok.?,
-            .target = target,
+            .method = rh.method_token,
+            .target = rh.target,
             .http1_0 = false,
             .http2 = true,
             .header_block = block.written(),
@@ -2368,11 +2204,11 @@ const Session = struct {
             }
         }
         var req: Server.Request = .{
-            .method = method,
-            .method_token = method_tok.?,
-            .target = target,
-            .path = path,
-            .query = query,
+            .method = rh.method,
+            .method_token = rh.method_token,
+            .target = rh.target,
+            .path = rh.path,
+            .query = rh.query,
             .head = head,
             .body = &body,
             .trailer_block = trailer_block,
@@ -2453,7 +2289,7 @@ const Session = struct {
         // `initAt`, not `rw.* = .init(...)`: `init` returns by value, and the
         // value was built in a second 6 KB temporary in this frame and copied.
         Server.ResponseWriter.initAt(rw, &framer.interface, body_buf, &chunk_buf, .{
-            .head_request = method == .head,
+            .head_request = rh.method == .head,
             .date = date,
             .server_name = s.opts.server_name,
             .alt_svc = s.opts.alt_svc,
@@ -3352,6 +3188,220 @@ const StreamBody = struct {
         req.trailer_block = tb.written();
     }
 };
+
+/// A request head that passed every rule, in the terms of a handler. The
+/// slices are the decoded fields' own, `path` possibly a normalized copy.
+const CheckedHead = struct {
+    method_token: []const u8,
+    method: http.Method,
+    target: []const u8,
+    path: []const u8,
+    query: []const u8,
+    authority: ?[]const u8,
+    /// As declared by the peer.
+    content_length: ?u64,
+    /// The body is gzip, to be decoded for the handler.
+    gzip: bool,
+};
+
+/// The rules a decoded request head is held to before a handler runs, whatever
+/// framed it. `.malformed`: no request, the stream is given up; `.status`: a
+/// request that is answered without a handler.
+fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
+    allow_connect: bool,
+    /// `Content-Encoding: gzip` is decoded here; false refuses it.
+    decode_gzip: bool,
+    /// Octets of the whole body; null while it is still arriving.
+    body_len: ?usize,
+}) error{OutOfMemory}!union(enum) { ok: CheckedHead, malformed, status: u16 } {
+    // ── §8.3 pseudo-headers + §8.2 header validity ──────────────────
+    //
+    // Every field is held to §8.2.1 HERE, before anything below reads
+    // it, because of what happens below: the decoded fields are
+    // re-serialized into a CRLF block for `Request.header`/
+    // `iterateHeaders`, and `:path` becomes `req.path` for the handler
+    // and for whatever the handler forwards it to. A value with a CR/LF
+    // in it would come out of that block as a header the peer never
+    // legally sent; a `:path` with one would come out of a reverse
+    // proxy's request line as a SECOND request (measured end to end
+    // through `proxy.ProxyHandler`, 2026-09-04). HPACK frames each
+    // field by length, so nothing on the h2 wire stops those bytes —
+    // the check is the whole defence, and it is the same predicate set
+    // the h1 parser applies to its own wire (`h1.isToken`,
+    // `h1.isValidFieldValue`, `h1.isValidRequestTarget`, `h1.isValidHost`).
+    var method_tok: ?[]const u8 = null;
+    var path_full: ?[]const u8 = null;
+    var scheme: ?[]const u8 = null;
+    var authority: ?[]const u8 = null;
+    var content_length: ?u64 = null;
+    var content_encoding: ?[]const u8 = null;
+    var content_encodings: usize = 0;
+    var pseudo_done = false;
+    var malformed = false;
+    for (fields) |f| {
+        if (f.name.len == 0) {
+            malformed = true;
+            break;
+        }
+        if (f.name[0] == ':') {
+            if (pseudo_done) {
+                malformed = true; // §8.3: pseudo-header after a regular one
+                break;
+            }
+            const put: *?[]const u8 = if (std.mem.eql(u8, f.name, ":method"))
+                &method_tok
+            else if (std.mem.eql(u8, f.name, ":path"))
+                &path_full
+            else if (std.mem.eql(u8, f.name, ":scheme"))
+                &scheme
+            else if (std.mem.eql(u8, f.name, ":authority"))
+                &authority
+            else {
+                malformed = true; // unknown/response pseudo-header (§8.3)
+                break;
+            };
+            if (put.* != null) { // §8.3: no duplicates
+                malformed = true;
+                break;
+            }
+            put.* = f.value;
+        } else {
+            pseudo_done = true;
+            // §8.2.1: a regular field name is a lowercase token, its
+            // value carries no CR/LF/NUL/control byte and does not
+            // start or end with whitespace.
+            if (!regularFieldIsValid(f)) malformed = true;
+            // §8.2.2: connection-specific headers are malformed;
+            // `te` is allowed only as exactly "trailers".
+            if (isConnectionSpecific(f.name)) malformed = true;
+            if (std.mem.eql(u8, f.name, "te") and
+                !std.mem.eql(u8, f.value, "trailers")) malformed = true;
+            // §8.3.1: `host` beside `:authority` must name the same
+            // thing; alone, it plays `:authority`'s part (it is what an
+            // h1→h2 intermediary forwards). Either way it is checked as
+            // a Host (h1 answers a bad one 400) and written into the
+            // synthesized block exactly once, from `authority`.
+            if (std.mem.eql(u8, f.name, "host")) {
+                if (!h1.isValidHost(f.value)) {
+                    malformed = true;
+                } else if (authority) |a| {
+                    if (!std.ascii.eqlIgnoreCase(a, f.value)) malformed = true;
+                } else authority = f.value;
+            }
+            if (std.mem.eql(u8, f.name, "content-length")) {
+                // Strict 1*DIGIT, matching the h1 parser: `parseInt`
+                // would accept `+5` and `1_0`, and §8.1.1 makes a
+                // duplicate with a different value malformed too.
+                if (h1.parseContentLengthStrict(f.value)) |n| {
+                    if (content_length) |prev| {
+                        if (prev != n) malformed = true;
+                    } else content_length = n;
+                } else |_| malformed = true;
+            }
+            if (std.mem.eql(u8, f.name, "content-encoding")) {
+                content_encoding = f.value;
+                content_encodings += 1;
+            }
+            if (malformed) break;
+        }
+    }
+    if (method_tok == null) malformed = true;
+    // The pseudo-header VALUES, to the rule the h1 request line applies
+    // to the same things: the method is a token, the target is a URI
+    // (ASCII, no whitespace, no control byte), the authority is a Host.
+    // `:scheme` is checked as a token — a superset of RFC 3986's scheme
+    // grammar that still excludes every byte that could split a line.
+    if (method_tok) |m| if (!h1.isToken(m)) {
+        malformed = true;
+    };
+    if (path_full) |p| if (!h1.isValidRequestTarget(p)) {
+        malformed = true;
+    };
+    if (scheme) |sc| if (!h1.isToken(sc)) {
+        malformed = true;
+    };
+    if (authority) |a| if (!h1.isValidHost(a)) {
+        malformed = true;
+    };
+    if (malformed) return .malformed;
+    // Every token reaches the handler, as on h1 — except CONNECT, which
+    // on h2 (RFC 9113 §8.5) turns the stream into a tunnel this server
+    // does not provide.
+    const method = http.Method.fromToken(method_tok.?);
+    const is_connect = method == .connect;
+    if (is_connect) {
+        if (!opts.allow_connect) return .{ .status = 501 };
+        // §8.5: :scheme and :path MUST be omitted, :authority is the target.
+        if (scheme != null or path_full != null or authority == null) return .malformed;
+    } else
+    // §8.3.1: GET-family requests need :scheme and a non-empty :path.
+    if (scheme == null or path_full == null or path_full.?.len == 0)
+        return .malformed;
+    // §8.1.1: a content-length must match the actual DATA total. On the
+    // streaming surface the total is not known yet — nothing has been
+    // received — so `StreamBody` enforces the same rule as it reads,
+    // which is also how the h1 `ContentLengthReader` does it.
+    if (content_length) |n| if (opts.body_len) |len| {
+        if (n != len) return .malformed;
+    };
+
+    // `:path` is origin-form or "*" (§8.3.1); anything else is malformed.
+    // "*" belongs to OPTIONS alone (RFC 9112 §3.2.4 — h1 parity).
+    const target = if (is_connect) authority.? else path_full.?;
+    if (!is_connect and target[0] != '/' and !std.mem.eql(u8, target, "*"))
+        return .malformed;
+    if (!is_connect and std.mem.eql(u8, target, "*") and method != .options)
+        return .{ .status = 400 };
+    var path: []const u8 = if (is_connect) "" else target;
+    var query: []const u8 = "";
+    if (!is_connect) if (std.mem.findScalar(u8, target, '?')) |i| {
+        path = target[0..i];
+        query = target[i + 1 ..];
+    };
+    // The h1 path guard and normalization, verbatim (`Server.
+    // checkOriginPath` / `normalizePathInto`): 414 over the length
+    // cap, 400 on NUL/`%00`, and `.`/`..` segments collapsed so a `..`
+    // cannot walk a route prefix. The h1 loop does this on its serving
+    // frame; here the copy is one arena allocation, taken only when a
+    // dot-segment is actually present.
+    if (path.len != 0 and path[0] == '/') {
+        Server.checkOriginPath(path) catch |err| return .{ .status = switch (err) {
+            error.PathTooLong => 414,
+            error.PathForbidden => 400,
+        } };
+        if (Server.pathHasDotSegments(path)) {
+            const norm_buf = try arena.alloc(u8, path.len);
+            path = Server.normalizePathInto(norm_buf, path) catch return .{ .status = 414 };
+        }
+    }
+
+    // Inbound Content-Encoding, h1 parity (`Server.serveOne`): a body
+    // this server cannot decode never reaches the handler as opaque
+    // bytes. `gzip` is decoded when `max_decompressed_request_bytes` is
+    // set; any other non-identity coding -- and `gzip` with decoding
+    // off -- is 415. Two fields are a coding list (RFC 9110 §5.3), which
+    // h1 refuses too. Before the refusal the same gzip PUT was a 415 on
+    // h1 and a stored compressed blob on h2 (the web-server consumer research register H9,
+    // 2026-09-29).
+    const req_encoding: gzip.RequestEncoding = if (content_encodings > 1)
+        .unsupported
+    else
+        gzip.requestContentEncoding(content_encoding);
+    const decode_gzip = req_encoding == .gzip and opts.decode_gzip;
+    if (req_encoding == .unsupported or (req_encoding == .gzip and !decode_gzip))
+        return .{ .status = 415 };
+
+    return .{ .ok = .{
+        .method_token = method_tok.?,
+        .method = method,
+        .target = target,
+        .path = path,
+        .query = query,
+        .authority = authority,
+        .content_length = content_length,
+        .gzip = decode_gzip,
+    } };
+}
 
 /// RFC 9113 §8.2.1 for one regular (non-pseudo) field: the name is a
 /// lowercase token — no byte in 0x00–0x20, 0x41–0x5A or 0x7F–0xFF, and no

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, the rules a decoded request head is held to are one function (`checkHead`), apart from serving the request. The same heads are refused, in the same way.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, the lock of a connection, the wait of a handler for its peer and the count of running handlers are one type (`Gate`). When they lock, wait and wake did not change.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** inside `h2_server`, serving a request asks the framing for what it needs through a small set of functions (`Session.sendFields`, `sendData`, `abort`, …) instead of writing frames itself. The octets on the wire did not change (`src/h2_corpus_test.zig`).
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the octets of the HTTP/2 server are pinned by a corpus of 20 389 generated sessions (`src/h2_corpus_test.zig`): what goes out, when it is flushed, what handler and hooks see. An ordinary test run takes every seventh, `HTTP_H2_CORPUS=<dir>` all of them.
