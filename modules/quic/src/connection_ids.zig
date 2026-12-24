@@ -123,12 +123,14 @@ pub const Remote = struct {
         cid: Cid = .{},
         /// Null for one that came without: a client's first.
         token: ?[16]u8 = null,
+        /// Packets go or went to it. Before that its token is nobody's business (RFC 9000 §10.3.1).
+        addressed: bool = false,
     };
     const Retiring = struct { state: enum { free, owed, sent } = .free, seq: u62 = 0 };
 
     pub fn init(cid0: *const Cid) Remote {
         var r: Remote = .{};
-        r.slots[0] = .{ .used = true, .cid = cid0.* };
+        r.slots[0] = .{ .used = true, .cid = cid0.*, .addressed = true };
         return r;
     }
 
@@ -180,6 +182,7 @@ pub const Remote = struct {
             }
             // Everything was retired and nothing given for it.
             r.current = best orelse return .protocol_violation;
+            r.slots[r.current].addressed = true;
         }
         return null;
     }
@@ -216,7 +219,7 @@ pub const Remote = struct {
     pub fn isResetToken(r: *const Remote, tail: *const [16]u8) bool {
         var hit: u8 = 0;
         for (&r.slots) |*s| {
-            if (!s.used) continue;
+            if (!s.used or !s.addressed) continue;
             const token = s.token orelse continue;
             hit |= @intFromBool(std.crypto.timing_safe.eql([16]u8, token, tail.*));
         }

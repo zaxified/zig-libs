@@ -55,11 +55,15 @@ const ms = std.time.ns_per_ms;
 
 /// The longest reason phrase kept of a close, ours or the peer's.
 pub const max_reason = 128;
-/// The longest token of a NEW_TOKEN or Retry packet that is kept; a longer one is ignored.
+/// The longest token of a NEW_TOKEN frame that is kept; a longer one is ignored.
 pub const max_token = 512;
+/// The longest token of a Retry that is followed: an Initial of 1200 octets with it still has 105 for
+/// the ClientHello. After a longer one there would be no connection anyway.
+pub const max_retry_token = 1024;
 /// Packets kept because their keys are not there yet (during the handshake only).
 pub const max_kept = 4;
-/// CRYPTO octets a peer may send past what was read (RFC 9000 §7.5 wants 4096 at least).
+/// CRYPTO octets a peer may send past what was read (RFC 9000 §7.5 wants 4096 at least): during the
+/// handshake as many as TLS takes in one message, if that is more; then the second number.
 pub const crypto_window = 16 * 1024;
 pub const crypto_window_after = 4 * 1024;
 /// Session tickets a client takes without a word; more cost a glitch each.
@@ -76,13 +80,14 @@ pub const Config = struct {
     handshake_timeout_ms: u32 = 10_000,
     /// A PING after so much silence of the peer, for a connection that has to stay; 0: none.
     keep_alive_ms: u32 = 0,
-    /// UDP payload, 1200 to 65527. More than 1200 only where the path is known to carry it.
+    /// UDP payload, 1200 to 65527, or `init` refuses it. More than 1200 only where the path is known to carry it.
     max_datagram: u16 = 1200,
     algorithm: congestion.Algorithm = .cubic,
     max_ack_delay_ms: u14 = 25,
     /// Packets protected with one 1-RTT key before we change it; the limit of the AEAD holds anyway.
     key_update_after: u64 = 1 << 20,
-    /// Useless but legal frames: how many at once, and how many per second. More close the connection.
+    /// Useless but legal frames: how many at once, and how many per second (1 to 10^9). More close the
+    /// connection. Without a limit: a burst of `maxInt(u32)`.
     glitch_burst: u32 = 10_000,
     glitch_rate: u32 = 330,
     /// A reserved transport parameter, the fixed bit at random where the peer allows it
@@ -119,6 +124,17 @@ pub const Config = struct {
 };
 
 const resumption_len = 1 + 6 * 8;
+
+/// What no connection can work with, or no transport parameter can say.
+fn checkConfig(c: *const Config) error{InvalidConfig}!void {
+    const s = &c.streams;
+    const most = std.math.maxInt(u62);
+    if (c.max_datagram < 1200 or c.max_datagram > 65527 or
+        c.glitch_rate == 0 or c.glitch_rate > std.time.ns_per_s or
+        s.max_data > most or s.max_data_window > most or
+        // Nothing could ever be written.
+        s.send_stream_cap == 0 or (s.send_conn_cap == 0 and s.send_stream_share == 0)) return error.InvalidConfig;
+}
 
 pub const Options = struct {
     now: Instant,
@@ -306,11 +322,11 @@ const Bucket = struct {
 
     /// Spends `n`; false when there were not so many.
     fn take(b: *Bucket, c: *const Config, now: Instant, n: u32) bool {
-        const back = (now -| b.at) / (std.time.ns_per_s / @max(1, c.glitch_rate));
-        if (back != 0) {
-            b.level -|= std.math.lossyCast(u32, back);
-            b.at = now;
-        }
+        // 1 to 10^9, by `checkConfig`. The rest of the time counts for the next one.
+        const each = std.time.ns_per_s / c.glitch_rate;
+        const back = (now -| b.at) / each;
+        b.level -|= std.math.lossyCast(u32, back);
+        b.at += back * each;
         b.level +|= n;
         return b.level <= c.glitch_burst;
     }
@@ -417,7 +433,8 @@ pub const Connection = struct {
         const side: Side = o.tls;
         const cfg = o.config;
         if (side == .client and (o.original_dcid.len < 8 or o.address_validated or o.retry_scid != null or o.reset_token != null)) return error.InvalidConfig;
-        if (o.token.len > max_token or cfg.max_datagram < 1200) return error.InvalidConfig;
+        if (o.token.len > max_token or o.given_up == o.version) return error.InvalidConfig;
+        try checkConfig(cfg);
         const max_ack_delay = @as(u64, cfg.max_ack_delay_ms) * ms;
         c.* = .{
             .gpa = o.pool.gpa,
@@ -603,8 +620,8 @@ pub const Connection = struct {
             },
             .handshaking, .connected, .confirmed => {},
         }
-        if (c.handshakeDeadline()) |t| if (t <= c.now) return c.finish(.handshake_timeout);
-        if (c.idleDeadline()) |t| if (t <= c.now) return c.finish(.idle_timeout);
+        if (c.handshakeDeadline()) |t| if (t <= c.now) return c.over(.handshake_timeout);
+        if (c.idleDeadline()) |t| if (t <= c.now) return c.over(.idle_timeout);
         c.keys.tick(c.now);
         if (c.early_until) |t| if (t <= c.now) {
             c.early_until = null;
@@ -670,12 +687,13 @@ pub const Connection = struct {
 
     /// Ends the connection with a code of the application. Every stream is gone at once, with what it
     /// had not yet delivered, and borrowed pieces are released (a `Release` runs inside this call and
-    /// must not call back). The next event is `closed`, the last one. A second close is ignored.
+    /// must not call back). The next event is `closed`, the last one: with the peer's reason if it was
+    /// faster, though its `closed` had not been taken yet. After `closed` this does nothing.
     pub fn close(c: *Connection, code: u62, reason: []const u8) void {
-        if (c.isOver()) return;
+        if (c.events.closed_taken) return;
         c.streams.rejectEarlyData(&.{});
-        c.events = .{};
-        c.beginClosing(.{ .space = .application, .code = code, .reason = c.keepReason(reason) });
+        c.events = .{ .closed = c.events.closed };
+        if (!c.isOver()) c.beginClosing(.{ .space = .application, .code = code, .reason = c.keepReason(reason) });
     }
 
     /// Closes because of the peer, or for lack of memory.
@@ -717,7 +735,7 @@ pub const Connection = struct {
     }
 
     /// Nobody is there to be told anything.
-    pub fn finish(c: *Connection, why: Closed) void {
+    pub fn over(c: *Connection, why: Closed) void {
         c.closed = why;
         c.events.closed = true;
         c.state = .finished;
@@ -755,8 +773,10 @@ pub const Connection = struct {
 
     // ── notices and events ──────────────────────────────────────────────────
 
-    /// What happened to the connection as a whole; null when nothing did. Take them before `event`:
-    /// `connected` belongs before the first stream event and before `early_data_rejected`.
+    /// What happened to the connection as a whole; null when nothing did. Take them before `event`.
+    /// Then `connected` comes before `early_data_rejected` and before the first stream of the peer,
+    /// but for a server that takes 0-RTT: there streams are opened and read while the handshake goes
+    /// on, `earlyData` is true, `alpn` is known, and `connected` follows.
     pub fn notice(c: *Connection) ?Notice {
         if (c.notices.signature) {
             c.notices.signature = false;
@@ -845,7 +865,8 @@ pub const Connection = struct {
         return c.streams.writeBorrowed(id, bytes, on_release);
     }
 
-    pub fn finishStream(c: *Connection, id: StreamId) FinishError!void {
+    /// The stream ends behind what was written.
+    pub fn finish(c: *Connection, id: StreamId) FinishError!void {
         if (c.isOver()) return error.UnknownStream;
         return c.streams.finish(id);
     }
@@ -864,7 +885,9 @@ pub const Connection = struct {
 
     // ── facts ───────────────────────────────────────────────────────────────
 
-    /// The application protocol; empty until known.
+    /// The application protocol; empty until known. At a client with 0-RTT that of the session it
+    /// resumes, until `connected`; the server may have chosen another, and refused the 0-RTT. The slice
+    /// is valid until the next call; from `connected` on, until `deinit`.
     pub fn alpn(c: *const Connection) []const u8 {
         if (c.facts.text.len != 0) return c.facts.alpn;
         const t = c.tls orelse return "";
@@ -977,10 +1000,13 @@ pub const Connection = struct {
     /// For a probe: the contents of the oldest packets nobody has acknowledged are due again.
     pub fn repeatOldest(c: *Connection, space: recovery_mod.Space) error{OutOfMemory}!void {
         var it = c.recovery.outstanding(space);
-        for (0..recovery_mod.probes) |_| {
+        var left: usize = recovery_mod.probes;
+        while (left != 0) {
             const item = it.next() orelse return;
             const r = item.record;
+            // A PING says nothing worth repeating, and takes no place.
             if (r.isEmpty()) continue;
+            left -= 1;
             if (r.seq != 0) {
                 try c.streams.retransmit(r);
                 continue;

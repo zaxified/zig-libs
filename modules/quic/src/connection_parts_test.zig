@@ -98,7 +98,8 @@ test "remote connection IDs: the same one again, and what may not differ" {
     var r: ids.Remote = .init(&cid8(0));
     try testing.expect(!r.isResetToken(&token(1)));
     try testing.expectEqual(@as(?TransportError, null), new(&r, 1, 0, 1, 1));
-    try testing.expect(r.isResetToken(&token(1)));
+    // RFC 9000 §10.3.1: not the token of one that no packet went to.
+    try testing.expect(!r.isResetToken(&token(1)));
     // Again is nothing; with another token, number or connection ID it is a fault.
     const before = r;
     try testing.expectEqual(@as(?TransportError, null), new(&r, 1, 0, 1, 1));
@@ -126,6 +127,7 @@ test "remote connection IDs: retire_prior_to, once for each, and on to the lowes
     try testing.expectEqualSlices(u62, &.{0}, owedNow(&r, &buf));
     try testing.expectEqualStrings(cid8(2).slice(), r.cid().slice());
     try testing.expect(r.first() == null and !r.isResetToken(&token(0)));
+    try testing.expect(r.isResetToken(&token(2)) and !r.isResetToken(&token(3)));
     // Acknowledged: over with it. The next ones do not bring it back.
     r.acked(0);
     try testing.expectEqual(@as(?TransportError, null), new(&r, 5, 3, 5, 5));
@@ -146,6 +148,12 @@ test "remote connection IDs: retire_prior_to, once for each, and on to the lowes
     try testing.expectEqual(@as(usize, 1), underWay(&r));
     r.acked(2);
     try testing.expectEqual(@as(usize, 0), underWay(&r));
+    // Retired, and nothing in its place yet.
+    var q: ids.Remote = .init(&cid8(0));
+    try testing.expectEqual(@as(?TransportError, null), new(&q, 1, 1, 1, 1));
+    try testing.expect(q.isResetToken(&token(1)));
+    try testing.expectEqual(@as(?TransportError, null), new(&q, 2, 2, 2, 2));
+    try testing.expect(!q.isResetToken(&token(1)) and q.isResetToken(&token(2)));
     // Everything goes and nothing comes.
     try testing.expectEqual(@as(?TransportError, .protocol_violation), new(&r, 1, 100, 1, 1));
 }
@@ -187,6 +195,8 @@ test "key ring: what it refuses, and what it counts" {
     var buf: [100]u8 = @splat(0);
     const w = try packet.writeShort(&buf, .{ .dcid = "a cid", .pn = 9, .pn_len = 1 });
     try testing.expectError(error.NoKeys, k.seal(.application, &buf, w, 20, 9));
+    try k.install(.write, .handshake, .aes_256_gcm_sha384, &secret);
+    _ = try k.seal(.handshake, &buf, w, 20, 3);
     try k.install(.write, .application, .aes_256_gcm_sha384, &secret);
     try testing.expectEqual(quic_crypto.Suite.aes_256_gcm_sha384, k.suite);
     // Too little room, too little to protect the header with.
@@ -196,11 +206,32 @@ test "key ring: what it refuses, and what it counts" {
     try testing.expectEqual(@as(usize, w.len + 36), try k.seal(.application, buf[0 .. w.len + 36], w, 20, 10));
     // Since number 9, and an ACK of it is what an update waits for.
     try testing.expect(k.write_from.? == 9 and k.sealed[3] == 2);
+    k.updateWrite();
+    try testing.expect(k.write_from == null and k.sealed[3] == 0);
 
     // Initial packets have a suite of their own, with its limit.
     try k.install(.write, .application, .chacha20_poly1305_sha256, secret[0..32]);
     k.sealed = @splat(1 << 23);
     try testing.expect(k.writeUsedUp(.initial) and !k.writeUsedUp(.application));
+}
+
+test "key ring: an old key above a number of the new one, and what is too short to open" {
+    var k: keys.KeyRing = .init(testing.allocator, .v1);
+    defer k.deinit();
+    const secret: [32]u8 = @splat(5);
+    for ([_]keys.Direction{ .read, .write }) |dir| try k.install(dir, .application, .aes_128_gcm_sha256, &secret);
+    var short: [40]u8 = @splat(0x40);
+    try testing.expectError(error.Refused, k.open(.application, short[0 .. 9 + packet.min_protected_len - 1], 9, null));
+
+    var o: keys.Opened = .{ .pn = 10, .first = 0, .payload = &.{}, .epoch = .next };
+    try testing.expectEqual(keys.KeyRing.Follow.fine, k.follow(&o, 100));
+    // One of the new key that was overtaken: the update began at 8 at the latest.
+    o = .{ .pn = 8, .first = 0, .payload = &.{} };
+    try testing.expectEqual(keys.KeyRing.Follow.fine, k.follow(&o, 100));
+    o = .{ .pn = 7, .first = 0, .payload = &.{}, .epoch = .previous };
+    try testing.expectEqual(keys.KeyRing.Follow.fine, k.follow(&o, 100));
+    o.pn = 9;
+    try testing.expectEqual(keys.KeyRing.Follow.violation, k.follow(&o, 100));
 }
 
 test "key ring: discarded keys are zeros" {

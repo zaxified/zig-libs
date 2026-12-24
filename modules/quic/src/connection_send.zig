@@ -4,7 +4,7 @@
 //! CONNECTION_CLOSE.
 //!
 //! Every packet is sealed and then reported to recovery before it leaves; memory for that is taken
-//! before the packet is begun, so that nothing that was sealed fails to be recorded.
+//! before it is sealed, so that nothing that was sealed fails to be recorded.
 
 const std = @import("std");
 const quic_crypto = @import("quic-crypto");
@@ -95,7 +95,8 @@ const Builder = struct {
         return b.permit.?;
     }
 
-    /// Protects and records the open packet, padded so that the datagram has `least` octets.
+    /// Protects and records the open packet, padded so that the datagram has `least` octets. `open` is
+    /// then the caller's to replace.
     fn seal(b: *Builder, least: usize) void {
         const c = b.c;
         const o = if (b.open) |*x| x else return;
@@ -106,7 +107,6 @@ const Builder = struct {
             o.payload += more;
             o.padded = true;
         }
-        defer b.open = null;
         if (o.level != .application) packet.setLength(buf, o.head, o.payload + tag_len) catch return c.fail(.internal_error, null);
         const record = if (o.own.isEmpty()) o.own.stream else c.addOwn(o.own) catch return c.fail(.internal_error, null);
         const n = c.keys.seal(o.level, buf, o.head, o.payload, o.pn) catch return c.fail(.internal_error, null);
@@ -115,7 +115,7 @@ const Builder = struct {
             .number = o.pn,
             .size = @intCast(n),
             .ack_eliciting = o.eliciting,
-            .in_flight = o.eliciting or o.padded,
+            .in_flight = o.padded,
             .ecn = b.ecn,
             .acked = o.acked,
             .zero_rtt = o.level == .early,
@@ -160,7 +160,6 @@ fn datagram(c: *Connection, whole: []u8, ecn: types.Ecn) usize {
         // §14.1: a client's Initial always, a server's when it wants an ACK.
         if (o.level == .initial and (c.side == .client or o.eliciting)) b.pad = true;
     }
-    if (b.open == null) return 0;
     const at = b.end();
     const least: usize = if (b.pad) min_padded else if (whole.len - at <= small_rest and b.buf.len == whole.len and c.streams.wantsWrite()) whole.len else 0;
     b.seal(least);
@@ -185,10 +184,8 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
         try c.repeatOldest(space);
         data = hasData(c, level);
     }
-    var ping = probe and !data;
-    if (level == .application) {
-        if (c.ping_owed or (ack_due and !data and c.silent >= silent_most)) ping = true;
-    }
+    // Only if nothing else in the packet asks for an ACK.
+    var ping = probe or (level == .application and (c.ping_owed or (ack_due and c.silent >= silent_most)));
     if ((data or ping) and !probe and !b.mayData()) {
         data = false;
         ping = false;
@@ -196,10 +193,8 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     if (!data and !ping and !ack_due) return;
     if (c.keys.writeUsedUp(level)) return error.LimitReached;
 
-    // Everything that can fail for lack of memory, before the packet has a number. The packet before may
-    // still wait for its row.
+    // Before the packet is protected, or its number could be used twice.
     try c.recovery.reserve(c.gpa, space, 1);
-    if (hasOwn(c, level)) try c.own_rows.ensureUnusedCapacity(c.gpa, 2);
 
     const start = b.end();
     const room = b.buf[start..];
@@ -209,7 +204,8 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
     var o: Open = .{ .level = level, .start = start, .head = head, .payload = 0, .pn = pn };
 
     if (reads and c.recovery.ackPending(space)) {
-        if (c.recovery.writeAck(c.now, space, payload)) |w| {
+        // One octet is left for a PING.
+        if (c.recovery.writeAck(c.now, space, payload[0 .. payload.len - 1])) |w| {
             o.payload = w.len;
             o.acked = w.largest;
         }
@@ -224,12 +220,12 @@ fn build(b: *Builder, level: Level) error{ OutOfMemory, LimitReached }!void {
             if (w.len != 0) o.eliciting = true;
         }
     }
-    if ((ping or (probe and !o.eliciting)) and o.payload < payload.len) {
+    if (ping and !o.eliciting) {
         payload[o.payload] = @intCast(comptime frame.Kind.wireType(.ping));
         o.payload += 1;
         o.eliciting = true;
-        c.ping_owed = false;
     }
+    if (o.eliciting) c.ping_owed = false;
     if (o.payload == 0) return;
     // RFC 9001 §5.4.2: enough octets for the header protection's sample. Here and not in `seal`: the
     // packet behind this one is written before this one is sealed, and has to know where it ends.

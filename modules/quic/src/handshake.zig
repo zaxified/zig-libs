@@ -41,13 +41,23 @@ pub const Tls = union(types.Side) {
 
 pub const Limits = struct {
     /// Server: the longest handshake message taken from a client: its ClientHello, or with client
-    /// authentication its certificate chain. Null: 8 KiB, 20 KiB with client authentication.
+    /// authentication its certificate chain. Null: 8 KiB, 20 KiB with client authentication. These
+    /// are 1 KiB to 16 MiB, or `create` refuses them.
     client_message: ?u32 = null,
     /// Server with a `CertificateSelector`: room for its longest first flight. The one of a fixed
     /// certificate is computed.
     server_flight: u32 = 16 * 1024,
-    /// Client: the longest handshake message of a server beside its transport parameters.
+    /// Client: the longest handshake message of a server beside its transport parameters: 8 KiB to
+    /// 16 MiB.
     server_message: u32 = tlsclient.quic.default_input_len,
+
+    fn valid(l: *const Limits) bool {
+        // No handshake message can be longer (RFC 8446 §4).
+        const most = 1 << 24;
+        return (l.client_message orelse 1024) >= 1024 and (l.client_message orelse 0) <= most and
+            l.server_flight >= 1024 and l.server_flight <= most and
+            l.server_message >= tlsclient.quic.min_input_len and l.server_message <= most;
+    }
 };
 
 pub const Progress = struct {
@@ -76,6 +86,8 @@ pub const Handshake = struct {
     params_given: bool = false,
     early_reported: bool = false,
     failed: bool = false,
+    /// The longest message taken from the peer.
+    longest: u32 = 0,
     params_len: u16,
     resumption_len: u8 = 0,
     params: [max_parameters]u8 = undefined,
@@ -88,7 +100,7 @@ pub const Handshake = struct {
     /// `params` are our encoded transport parameters, `resumption` (server) what a ticket shall carry
     /// for `Quic.accept_early`; both are copied. A client's `start` is the next call.
     pub fn create(gpa: Allocator, tls: Tls, limits: Limits, params: []const u8, resumption: []const u8) CreateError!*Handshake {
-        if (params.len > max_parameters or resumption.len > max_resumption) return error.InvalidConfig;
+        if (!limits.valid() or params.len > max_parameters or resumption.len > max_resumption) return error.InvalidConfig;
         const h = try gpa.create(Handshake);
         errdefer gpa.destroy(h);
         h.* = .{ .gpa = gpa, .engine = undefined, .params_len = @intCast(params.len), .resumption_len = @intCast(resumption.len) };
@@ -101,7 +113,8 @@ pub const Handshake = struct {
                 h.engine = .{ .client = e };
                 e.options = o.*;
                 e.options.transport_parameters = h.params[0..params.len];
-                e.in = try gpa.alloc(u8, @max(limits.server_message, tlsclient.quic.min_input_len));
+                h.longest = limits.server_message;
+                e.in = try gpa.alloc(u8, h.longest);
                 errdefer gpa.free(e.in);
                 e.out = try gpa.alloc(u8, QuicClient.outputLen(&e.options));
                 errdefer gpa.free(e.out);
@@ -109,11 +122,12 @@ pub const Handshake = struct {
             },
             .server => |cfg| {
                 const message = limits.client_message orelse if (cfg.client_auth != null) @as(u32, 20 * 1024) else 8 * 1024;
+                h.longest = message;
                 const joiner = try gpa.alloc(u8, tlsserver.inbound.Joiner.bufferLenFor(message, fragment_room));
                 errdefer gpa.free(joiner);
                 const flight = switch (cfg.certificate) {
                     .fixed => |ck| tlsserver.server.minOutputLen(cfg, ck) + params.len,
-                    .select => @max(limits.server_flight, 1024),
+                    .select => limits.server_flight,
                 };
                 const out = try gpa.alloc(u8, flight);
                 errdefer gpa.free(out);

@@ -75,7 +75,7 @@ test "conn: memory of an idle connection, and of a server in the middle of a han
 
     // A request and its answer of 100 000 octets, everything read and acknowledged.
     const id = try d.client().openStream(.bidi);
-    try d.client().finishStream(id);
+    try d.client().finish(id);
     try d.settle();
     const chunk: [1000]u8 = @splat('a');
     var left: usize = 100_000;
@@ -85,7 +85,7 @@ test "conn: memory of an idle connection, and of a server in the middle of a han
             const n = try s.write(id, chunk[0..@min(chunk.len, left)]);
             if (n == 0) break;
             left -= n;
-            if (left == 0) try s.finishStream(id);
+            if (left == 0) try s.finish(id);
         }
         try d.wait(5 * ms);
         while (d.client().event()) |_| {}
@@ -138,12 +138,12 @@ test "conn: no memory at any step: the connection ends with INTERNAL_ERROR, or n
             const data: [3000]u8 = @splat('d');
             if (d.client().openStream(.bidi)) |id| {
                 _ = d.client().write(id, &data) catch 0;
-                d.client().finishStream(id) catch {};
+                d.client().finish(id) catch {};
                 try d.wait(50 * ms);
                 while (d.server().acceptStream(.bidi) catch null) |x| {
                     if (d.server().peek(x)) |r| d.server().consume(x, r.bytes.len) else |_| {}
                     _ = d.server().write(x, &data) catch 0;
-                    d.server().finishStream(x) catch {};
+                    d.server().finish(x) catch {};
                 }
             } else |_| {}
             try d.wait(100 * ms);

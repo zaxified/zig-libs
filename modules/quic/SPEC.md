@@ -461,13 +461,18 @@ One owner; no call from another thread and none from inside a `Release`, which m
 | `receive`, `transmit`, `handleTimeout`, `nextTimeout` | endpoint | any time; `now` may repeat, an earlier one counts as the latest |
 | `notice`, `signatureRequest`, `provideSignature` | endpoint | any time; before the session sees `event` |
 | `cidRequest`, `addLocalCid`, `sendNewToken`, `updateKeys`, `finished` | endpoint | any time; `cidRequest` until null after every `receive` |
-| `event`, streams, `close`, `peek`, `consume` | session | any time; after `closed` was taken every stream is unknown |
+| `event`, streams, `close`, `peek`, `consume` | session | any time; after the peer's close only `peek` and `consume` still answer, after our own nothing does |
 
 **The order of news.** `notice` gives `signature_needed`, `connected`, `handshake_confirmed`, `new_token`, one slot
 each: a newer one replaces an older one that nobody took. `event` gives `early_data_rejected`, then
 `streams_available`, then the events of the streams, then `closed`, once and last. Whoever drives the connection
 takes the notices before it runs the session: then `connected` (with the ALPN, and whether 0-RTT was accepted) comes
-before `early_data_rejected` and before the first stream of the peer; `signature_needed` before anything. `closed`
+before `early_data_rejected` and before the first stream of the peer; `signature_needed` before anything.
+**One exception: a server that accepts 0-RTT** gives `streams_available` and the streams of the peer, which can be read
+and answered, while the handshake goes on. Then `earlyData()` is true and `alpn()` is known; `connected` with `early`
+follows, or `closed` without it. So a server makes its session at `connected` or at the first event, whichever comes
+first; with 0-RTT off (`accept_early` not set) it is always `connected`. A `close` drops what was not taken yet: the next
+event is `closed`, with the peer's reason if the peer was faster. `closed`
 can come without a `connected` before it, and after an `early_data_rejected` whose streams nobody opened again. The
 octets of `new_token` are valid until the next `receive`; those of `peek` until any next call.
 
@@ -504,7 +509,7 @@ connection: `transmit` gives the CONNECTION_CLOSE, `event` says `closed`. Errors
 - **What does not authenticate changes counters only.** A test compares the whole object before and after.
   Exceptions, all of RFC 9000: a datagram pays the amplification credit, Version Negotiation and Retry (only while a
   client has heard nothing else; the Retry tag is checked, a Version Negotiation that lists our version is ignored),
-  a stateless reset (constant time over all slots), and a packet kept until its keys come.
+  a stateless reset (constant time over every connection ID that packets went to, RFC 9000 §10.3.1), and a packet kept until its keys come.
 - **Keys go** when RFC 9001 §4.9 says so: Initial at the first Handshake packet sent (client) or received (server),
   Handshake at the confirmation, 0-RTT with the 1-RTT write key (client) or three PTO after the first 1-RTT packet
   (server).
@@ -536,7 +541,7 @@ The numbers are those of the list of attacks the transport is designed against (
 | Row | What a peer can do | Bound | Beyond it |
 |---|---|---|---|
 | 1 | ask for more than it sends, from a forged address | three times what came, close and probes included, until a Handshake packet or a token | silence |
-| 10 | CRYPTO far ahead | 16 KiB past the read offset, 4 KiB after the handshake | CRYPTO_BUFFER_EXCEEDED |
+| 10 | CRYPTO far ahead | 16 KiB past the read offset, or the longest message TLS takes if that is more (a client 24 KiB, a server that asks for certificates 20); 4 KiB after the handshake. None behind what was read once the keys of the next level are there | CRYPTO_BUFFER_EXCEEDED; PROTOCOL_VIOLATION |
 | 11 | CRYPTO for ever | a server reads none after the handshake; a client 8 tickets | 0x10a; a glitch each |
 | 12 | NEW_CONNECTION_ID | 4 kept, 8 retirements not yet acknowledged | CONNECTION_ID_LIMIT_ERROR |
 | 13 | RETIRE_CONNECTION_ID | 16 in a round trip | a glitch each |
@@ -547,7 +552,12 @@ The numbers are those of the list of attacks the transport is designed against (
 | 22 | silence | handshake 10 s, idle 30 s | `closed` |
 
 Useless but legal frames, those above and those the streams report, share one bucket per connection: 10 000 at once,
-330 a second; an empty one closes with PROTOCOL_VIOLATION. The longest token kept has 512 octets, a reason 128. The
+330 a second; an empty one closes with PROTOCOL_VIOLATION. The longest token kept has 512 octets, a reason 128. A Retry
+is followed with a token up to 1024 octets, so that an Initial of 1200 with it has 105 left for the ClientHello; one with
+a longer token is dropped, and the attempt ends at the handshake timeout. `init` refuses a `Config` that no connection
+could work with (`InvalidConfig`): a rate of useless frames that is 0 or above 10^9, datagrams outside 1200 to 65527,
+windows that no transport parameter can say, a send buffer of nothing, a limit of the handshake outside 1 KiB
+(`server_message`: 8 KiB) to 16 MiB. A test tries both ends of every number. The
 peer's certificate chain and our first flight are bounded by `handshake.Limits`.
 
 ### Choices
@@ -561,7 +571,8 @@ peer's certificate chain and our first flight are bounded by `handshake.Limits`.
   dropped.
 - A version is never changed within the handshake (no compatible negotiation of RFC 9368): a client offers only the
   version it uses, a server lists both. After a Version Negotiation packet the event names a version both speak; the
-  next attempt says `given_up` and refuses a server that turns out to speak that one after all.
+  next attempt says `given_up` and refuses a server that turns out to speak that one after all. Without
+  `version_information` a server of version 1 has said "1, and only 1" (RFC 9368 §8); of any other version it is refused.
 - A reserved transport parameter and the fixed bit at random (`grease`) are on by default. The spin bit is one random
   value per connection: it says nothing.
 - `streams_available` comes for each direction whenever the peer's limits become known, also when nobody had asked.

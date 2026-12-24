@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING** (before the first release): `Connection.finishStream` is `finish`. `init` refuses
+  (`InvalidConfig`) numbers of `Config` that no connection can work with; before, `glitch_rate` above 10^9 divided by
+  zero at the first useless frame, others were changed silently.
+- **2026-12-23** — **Fix**, `quic.Connection`: a client on version 1 goes on after a Version Negotiation when the server
+  sends no `version_information` (RFC 9368 §8); drops a server's Initial with a token; takes a Retry token of up to
+  1024 octets (was 512); looks for the reset tokens only of connection IDs it has used; CRYPTO that is left over when the
+  next level's keys come is a PROTOCOL_VIOLATION (RFC 9001 §4.1.3), and as much is buffered during the handshake as one
+  message may have. A probe goes past PINGs to the data behind them. The allowance for useless frames comes back at the
+  configured rate. `close` while a `closed` of the peer waits drops the events before it.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `quic.Connection` before its first release: statements
   without effect removed after mutation testing, and a test for each rule that had none.
   `quic.handshake.Handshake.provideSignature` returns nothing: there was never anything to say.

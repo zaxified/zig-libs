@@ -341,8 +341,7 @@ pub const KeyRing = struct {
 
     /// Moves our write key to the next epoch. To start an update ask `mayUpdate` first.
     pub fn updateWrite(k: *KeyRing) void {
-        k.write.packet.wipe();
-        // As long as the suite wants it, since `install`.
+        // In place of the old key. As long as the suite wants it, since `install`.
         k.write.packet.initNext(k.suite, k.version, k.write_secret[0..k.suite.secretLength()]) catch unreachable;
         k.write_phase ^= 1;
         k.write_from = null;

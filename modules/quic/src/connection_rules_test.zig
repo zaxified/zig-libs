@@ -90,7 +90,7 @@ test "conn: what init takes and what it refuses" {
     defer testing.allocator.destroy(c);
     const token: [connection.max_token + 1]u8 = @splat('t');
     const reset: [16]u8 = @splat(1);
-    for (0..6) |i| {
+    for (0..7) |i| {
         var o = good;
         switch (i) {
             0 => o.original_dcid = try .init("7octets"),
@@ -98,6 +98,7 @@ test "conn: what init takes and what it refuses" {
             2 => o.retry_scid = o.local_cid,
             3 => o.reset_token = &reset,
             4 => o.token = &token,
+            5 => o.given_up = .v1,
             else => cfg.max_datagram = 1199,
         }
         try testing.expectError(error.InvalidConfig, c.init(o));
@@ -347,20 +348,57 @@ test "conn: 0-RTT without its keys: a client never keeps it, a server until the 
     d.hit(0, try sealedLong(&buf, .zero_rtt, c.local_cid.slice(), s.local_cid.slice()));
     try testing.expect(c.kept_count == 0 and c.stats.dropped_no_keys == 1);
 
-    // Ahead of the ClientHello: 0-RTT, Handshake, 0-RTT, Handshake. This server takes no 0-RTT.
-    for ([_]packet.LongType{ .zero_rtt, .handshake, .zero_rtt, .handshake }, [_]quic.connection.Cid{ s.original_dcid, s.local_cid, s.original_dcid, s.local_cid }, 1..) |kind, dcid, n| {
+    // Ahead of the ClientHello: 0-RTT, Handshake, 0-RTT, 1-RTT. This server takes no 0-RTT.
+    for ([_]packet.LongType{ .zero_rtt, .handshake, .zero_rtt }, [_]quic.connection.Cid{ s.original_dcid, s.local_cid, s.original_dcid }, 1..) |kind, dcid, n| {
         const x = try sealedLong(buf[0 .. 90 + n], kind, dcid.slice(), c.local_cid.slice());
         d.hit(1, x);
         try testing.expectEqual(n, s.kept_count);
     }
+    d.hit(1, junkFor(s, &buf));
+    try testing.expectEqual(@as(u8, 4), s.kept_count);
     try testing.expectEqual(@as(u64, 0), s.stats.dropped_no_keys);
     _ = try d.send(0);
     try d.deliver(1);
-    // The other two have been tried with the keys that came.
+    // The Handshake packet has been tried with the keys that came, the last one waits for its own.
     try testing.expectEqual(@as(u64, 2), s.stats.dropped_no_keys);
-    try testing.expectEqual(@as(u64, 2), s.stats.dropped_refused);
-    try testing.expectEqual(@as(u8, 0), s.kept_count);
+    try testing.expectEqual(@as(u64, 1), s.stats.dropped_refused);
+    try testing.expect(s.kept_count == 1 and s.kept[0].level == .application);
     try d.connect();
+    try testing.expect(s.kept_count == 0 and s.stats.dropped_refused == 2);
+    // Handshake keys that are gone do not come again.
+    d.hit(1, try sealedLong(&buf, .handshake, s.local_cid.slice(), c.local_cid.slice()));
+    try testing.expect(s.kept_count == 0 and s.stats.dropped_no_keys == 3);
+}
+
+test "conn: packets in the reverse order are read once the first one is there" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    _ = try d.send(0);
+    try d.deliver(1);
+    try d.server().sendNewToken("a token");
+    _ = try d.send(1);
+    var pieces: [8][]u8 = undefined;
+    var n: usize = 0;
+    for (d.queue[0].items) |x| {
+        var w: packet.Walker = .init(x.bytes, .{ .short_dcid_len = 8, .grease_bit = true });
+        while (w.next()) |p| : (n += 1) pieces[n] = switch (p) {
+            .initial, .handshake => |l| l.bytes,
+            .short => |s| s.bytes,
+            else => return error.Unexpected,
+        };
+    }
+    defer d.lose(0);
+    try testing.expect(n >= 3 and n <= 5);
+    while (n != 0) {
+        n -= 1;
+        try testing.expect(c.state == .handshaking and c.notice() == null);
+        // One datagram ahead of the keys the last one brings, in turn.
+        d.hit(0, pieces[n]);
+    }
+    try testing.expect(c.state == .connected and c.kept_count == 0);
+    try testing.expectEqualStrings("a token", c.received_token);
 }
 
 test "conn: long headers of a connection ID or version that is not this one's" {
@@ -516,7 +554,7 @@ test "conn: more behind the message that ends the handshake, in a piece of its o
         out.copyOut(0, finished[0..n]);
         finished[n] = 1;
         try d.attack(0, &.{.{ .crypto = .{ .offset = 0, .data = finished[0 .. n + 1] } }}, .{ .level = .handshake });
-        try testing.expectEqual(@as(?quic.TransportError, .fromAlert(10)), d.fault(1));
+        try testing.expectEqual(@as(?quic.TransportError, .protocol_violation), d.fault(1));
     }
 }
 
@@ -626,7 +664,7 @@ test "conn: both ends count the same datagrams, octets and packets" {
         try d.connect();
         break :blk try request(d, 5000);
     };
-    try d.client().finishStream(id);
+    try d.client().finish(id);
     try d.wait(1000 * ms);
     d.client().close(3, "done");
     _ = try d.send(0);
@@ -681,12 +719,11 @@ test "conn: an ACK goes once, and a pure receiver asks now and then whether it c
     try testing.expectEqual(@as(usize, 0), sent.len);
     var acks: usize = 0;
     c.silent = 0;
-    while (sent.len == 0) {
+    while (sent.len == 0) : (if (acks > 40) return error.NeverAsked) {
         try d.attack(1, &.{.ping}, .{ .pad_to = 60 });
         try d.attack(1, &.{.ping}, .{ .pad_to = 60 });
         acks += try d.send(0);
         d.lose(1);
-        if (acks > 40) return error.NeverAsked;
     }
     // Sixteen with nothing but an ACK, and one with a PING.
     try testing.expectEqual(@as(usize, 17), acks);
@@ -696,6 +733,341 @@ test "conn: an ACK goes once, and a pure receiver asks now and then whether it c
     _ = try d.send(0);
     try testing.expectEqual(@as(usize, 2), sent.len);
     try testing.expect(!sent.at(1).flags.has_ack);
+    // And the count began again.
+    for (0..4) |_| try d.attack(1, &.{.ping}, .{ .pad_to = 60 });
+    _ = try d.send(0);
+    try testing.expectEqual(@as(usize, 2), sent.len);
+}
+
+test "conn: what a full datagram is, and what is left small" {
+    var many = plain;
+    many.config.streams.max_streams_bidi = 1000;
+    var b: Bench = try .connected(many, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    try d.wait(1000 * ms);
+    for (1080..1190) |n| {
+        // Alone: not an octet of padding.
+        _ = try request(d, n);
+        const t = c.transmit(d.now, &d.out, 1).?;
+        try testing.expect(t.len <= n + 45);
+        d.hit(1, d.out[0..t.len]);
+        try d.wait(20 * ms);
+        // With more behind it that does not fit any more: filled up, and the batch goes on.
+        _ = try request(d, n);
+        _ = try request(d, 3000);
+        const u = c.transmit(d.now, &d.out, 64).?;
+        try testing.expect(u.segment_size == 1200 and u.len > 2 * 1200);
+        var at: usize = 0;
+        while (at < u.len) : (at += 1200) d.hit(1, d.out[at..@min(at + 1200, u.len)]);
+        try d.wait(200 * ms);
+    }
+}
+
+test "conn: no packet is begun where little is left" {
+    var small: usize = 0;
+    var size: u16 = 1200;
+    while (size < 1452) : (size += 1) {
+        var x = plain;
+        x.config.max_datagram = size;
+        var b: Bench = try .init(x, null);
+        defer b.deinit();
+        const d = b.d;
+        _ = try d.send(0);
+        try d.deliver(1);
+        const s = d.server();
+        try s.sendNewToken("t");
+        _ = try d.send(1);
+        for (d.queue[0].items) |y| {
+            var w: packet.Walker = .init(y.bytes, .{ .short_dcid_len = 8, .grease_bit = true });
+            var at: usize = 0;
+            while (w.next()) |p| {
+                try testing.expect(size - at >= 128);
+                at += switch (p) {
+                    .initial, .handshake => |l| l.bytes.len,
+                    .short => |l| l.bytes.len,
+                    else => return error.Unexpected,
+                };
+            }
+            small += @intFromBool(size - at < 128 and size != at);
+        }
+        try testing.expect(!s.isOver());
+    }
+    try testing.expect(small != 0);
+}
+
+test "conn: a probe goes past PINGs to the data behind them" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    try d.wait(1000 * ms);
+    for (0..2) |_| {
+        c.ping_owed = true;
+        try testing.expectEqual(@as(usize, 1), try d.send(0));
+    }
+    const id = try request(d, 100);
+    _ = try d.send(0);
+    d.lose(1);
+    try untilProbe(d, 0, 2);
+    try one(d, 0);
+    try testing.expectEqual(@as(usize, 100), (try d.server().peek(id)).bytes.len);
+}
+
+test "conn: a server that may send nothing has no probe timer" {
+    var long = plain;
+    long.long_chain = true;
+    var b = try answered(long, null);
+    defer b.deinit();
+    const s = b.d.server();
+    try testing.expect(s.path.budget() < 1200 and s.recovery.nextTimeout() == null);
+    b.d.lose(0);
+    try b.d.attack(0, &.{.ping}, .{ .level = .initial, .pad_to = 1200 });
+    try testing.expect(s.path.budget() >= 1200 and s.recovery.nextTimeout() != null);
+}
+
+test "conn: reset, stopSending and the priority of a stream reach the streams" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    const first = try request(d, 1000);
+    const second = try request(d, 1000);
+    const third = try request(d, 1000);
+    c.setPriority(third, .{ .urgency = 0 });
+    try one(d, 0);
+    try testing.expect((try s.peek(third)).bytes.len == 1000);
+    try testing.expectError(error.UnknownStream, s.peek(second));
+    try d.wait(100 * ms);
+    c.reset(first, 7);
+    c.stopSending(second, 8);
+    try d.wait(100 * ms);
+    while (try s.acceptStream(.bidi)) |_| {}
+    try testing.expectError(error.Reset, s.peek(first));
+    try testing.expectError(error.Stopped, s.write(second, "x"));
+}
+
+test "conn: what the peer's parameters say about ACKs, the fixed bit and the size of datagrams" {
+    var slow = plain;
+    slow.config.max_ack_delay_ms = 200;
+    slow.config.grease = false;
+    var large = plain;
+    large.config.max_datagram = 1400;
+    var b: Bench = try .connected(large, slow);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    try testing.expectEqual(@as(u64, 200 * ms), c.recovery.peer_ack_delay);
+    // It wants to see the bit, and we take it either way.
+    var clear: usize = 0;
+    for ([_]u1{ 0, 1 }) |side| for (0..40) |_| {
+        d.ends[side].c.ping_owed = true;
+        const t = d.ends[side].c.transmit(d.now, &d.out, 1).?;
+        const bit = d.out[0] & 0x40;
+        try testing.expect(side == 1 or bit != 0);
+        clear += @intFromBool(bit == 0);
+        d.hit(side ^ 1, d.out[0..t.len]);
+    };
+    try testing.expect(clear > 5 and clear < 35);
+
+    // Recovery counts in the smaller size.
+    var x: Bench = try .init(large, null);
+    defer x.deinit();
+    const e = x.d.client();
+    const p: transport_params.Parameters = .{ .initial_source_connection_id = x.d.server().local_cid, .original_destination_connection_id = e.original_dcid, .max_udp_payload_size = 1300, .version_information = .{ .chosen = 1, .available = "\x00\x00\x00\x01" } };
+    e.remote_ids.slots[0].cid = x.d.server().local_cid;
+    var buf: [512]u8 = undefined;
+    const n = try transport_params.write(&buf, &p, .server, null);
+    const sink: inbound.Sink = .{ .c = e };
+    sink.peerParameters(buf[0..n]);
+    try testing.expect(e.max_datagram == 1300 and e.recovery.path().max_datagram == 1300);
+}
+
+test "conn: a stateless reset has 21 octets at least" {
+    for ([_]usize{ 20, 21 }) |n| {
+        var b: Bench = try .connected(plain, null);
+        defer b.deinit();
+        var buf: [21]u8 = @splat(0x47);
+        buf[n - 16 ..][0..16].* = real.Subject.tokenOf(&b.d.server().local_cid);
+        b.d.hit(0, buf[0..n]);
+        try testing.expectEqual(n == 21, b.d.client().state == .draining);
+    }
+}
+
+test "conn: handshake octets that find no memory end the connection" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const c = b.d.client();
+    const pool = c.pool;
+    const gpa = pool.gpa;
+    const sink: inbound.Sink = .{ .c = c };
+    const long: [5000]u8 = @splat('x');
+    try testing.expectEqual(@as(u32, 0), pool.free_count);
+    // When the first chunk is there and the next is not, nobody must think that all was taken.
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at });
+        pool.gpa = failing.allocator();
+        const r = sink.cryptoOut(.handshake, &long);
+        pool.gpa = gpa;
+        if (!failing.has_induced_failure) break try r;
+        try testing.expectError(error.OutOfMemory, r);
+    }
+    try testing.expect(at >= 3);
+}
+
+test "conn: CRYPTO of a level that is over" {
+    // Behind a gap when the keys of the next level come (RFC 9001 §4.1.3).
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    try d.attack(0, &.{.{ .crypto = .{ .offset = 5000, .data = "x" } }}, .{ .level = .initial, .pad_to = 1200 });
+    try testing.expect(!d.server().isOver());
+    _ = try d.send(0);
+    try d.deliver(1);
+    try testing.expectEqual(@as(?quic.TransportError, .protocol_violation), d.fault(1));
+
+    // Later: again what was there is fine, a hole and one octet more is not.
+    for ([_]u62{ 0, 5000 }) |offset| {
+        var x = try answered(plain, null);
+        defer x.deinit();
+        try x.d.attack(0, &.{.{ .crypto = .{ .offset = offset, .data = "\x01" } }}, .{ .level = .initial, .pad_to = 1200 });
+        try testing.expectEqual(@as(?quic.TransportError, if (offset == 0) null else .protocol_violation), x.d.fault(1));
+    }
+    // An empty frame says nothing, wherever it is.
+    var y: Bench = try .connected(plain, null);
+    defer y.deinit();
+    try y.d.attack(1, &.{.{ .crypto = .{ .offset = 100_000, .data = "" } }}, .{ .pad_to = 60 });
+    try testing.expect(!y.d.client().isOver());
+}
+
+test "conn: a server's Initial with a token is dropped" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    _ = try d.send(0);
+    try d.deliver(1);
+    // RFC 9000 §17.2.2.
+    for ([_][]const u8{ "tok", "" }) |token| {
+        var made: [1200]u8 = @splat(0);
+        const pn = try s.recovery.nextPacketNumber(.initial);
+        const head = try packet.writeLong(&made, .{ .version = s.version, .type = .initial, .dcid = c.local_cid.slice(), .scid = s.local_cid.slice(), .token = token, .pn = pn, .pn_len = 4 });
+        made[head.len] = 1;
+        const payload = made.len - head.len - 16;
+        try packet.setLength(&made, head, payload + 16);
+        const n = try s.keys.seal(.initial, &made, head, payload, pn);
+        d.hit(0, made[0..n]);
+        try testing.expectEqual(token.len == 0, c.heard);
+        try testing.expectEqual(@as(u64, 1), c.stats.dropped_foreign);
+    }
+}
+
+test "conn: the longest token of a Retry leaves room for the ClientHello" {
+    var b: Bench = try .init(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    _ = try d.send(0);
+    d.lose(1);
+    var buf: [1200]u8 = undefined;
+    const token: [connection.max_retry_token]u8 = @splat('t');
+    // As long as a connection ID can be.
+    d.hit(0, try unit.retryFor(c, &buf, "twenty octets of cid", &token));
+    try testing.expectEqualStrings(&token, c.token);
+    const want = c.first_crypto.?[0].out.end;
+    const sent = try d.send(0);
+    try testing.expect(sent >= want / 105 and sent <= want / 80 + 1);
+    for (d.queue[1].items) |x| {
+        const p = (try packet.parse(x.bytes, .{ .short_dcid_len = 8, .grease_bit = true })).initial;
+        try testing.expect(x.bytes.len == 1200 and p.token.len == token.len);
+    }
+    try testing.expect(!c.first_crypto.?[0].wants());
+}
+
+test "conn: time that is not enough for a useless frame counts for the next one" {
+    var strict = plain;
+    strict.config.glitch_burst = 20;
+    strict.config.glitch_rate = 10;
+    var b: Bench = try .connected(plain, strict);
+    defer b.deinit();
+    const d = b.d;
+    const junk: frame.Frame = .{ .path_response = @splat(9) };
+    for (0..20) |_| try d.attack(0, &.{junk}, .{});
+    // 19 come back, 10 go.
+    for (0..10) |_| {
+        d.now += 190 * ms;
+        try d.attack(0, &.{junk}, .{});
+    }
+    for (0..9) |_| try d.attack(0, &.{junk}, .{});
+    try testing.expect(!d.server().isOver());
+    try d.attack(0, &.{junk}, .{});
+    try testing.expectEqual(@as(?quic.TransportError, .protocol_violation), d.fault(1));
+}
+
+test "conn: every number of Config at its ends is refused or works" {
+    var refused: usize = 0;
+    const Config = connection.Config;
+    const Try = struct {
+        fn one(cfg: Config, count: *usize) !void {
+            var x = plain;
+            x.config = cfg;
+            var b = Bench.init(x, null) catch |err| {
+                try testing.expectEqual(error.InvalidConfig, err);
+                count.* += 1;
+                return;
+            };
+            defer b.deinit();
+            const d = b.d;
+            try d.connect();
+            if (d.client().openStream(.bidi)) |id| {
+                _ = try d.client().write(id, "a request");
+                try d.client().finish(id);
+            } else |_| {}
+            try d.attack(0, &.{ .{ .path_response = @splat(1) }, .{ .path_response = @splat(1) } }, .{});
+            d.client().updateKeys();
+            try d.wait(3000 * ms);
+            d.client().close(1, "");
+            // Three PTO, with the longest delay of an ACK there is.
+            try d.wait(60_000 * ms);
+            try testing.expect(d.client().finished() and d.server().finished());
+        }
+    };
+    const ends = struct {
+        fn all(comptime T: type, base: Config, field: *T, cfg: *Config, count: *usize) !void {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+                const at = &@field(field, name);
+                const I = switch (@typeInfo(F)) {
+                    .int => F,
+                    .optional => |o| o.child,
+                    .@"struct" => {
+                        try all(F, base, at, cfg, count);
+                        continue;
+                    },
+                    else => continue,
+                };
+                for ([_]I{ 0, std.math.maxInt(I) }) |v| {
+                    at.* = v;
+                    errdefer std.debug.print("{s} = {d}\n", .{ name, v });
+                    try Try.one(cfg.*, count);
+                    cfg.* = base;
+                }
+            }
+        }
+    };
+    var cfg: Config = .{};
+    try ends.all(Config, .{}, &cfg, &cfg, &refused);
+    // max_datagram, glitch_rate and the three limits of the handshake at both ends; max_data and its
+    // window at the top; send_stream_cap at 0.
+    try testing.expectEqual(@as(usize, 13), refused);
+    // Two that nobody can write under.
+    cfg.streams.send_conn_cap = 0;
+    cfg.streams.send_stream_share = 0;
+    try Try.one(cfg, &refused);
+    try testing.expectEqual(@as(usize, 14), refused);
 }
 
 test "conn: a client's Initial with nothing but an ACK is padded, and in flight for it" {
@@ -796,6 +1168,29 @@ test "conn: a close goes out under every key there is, in one datagram" {
     try testing.expect(y.d.client().transmit(y.d.now, &y.d.out, 1).?.len < 100);
 }
 
+test "conn: a server's close goes into what an unproved address may still get" {
+    var none: usize = 0;
+    var least: usize = 1200;
+    var most: usize = 0;
+    for (0..300) |left| {
+        var b = try answered(plain, null);
+        defer b.deinit();
+        const s = b.d.server();
+        s.path.sent = s.path.received * 3 - left;
+        s.close(1, "");
+        const t = s.transmit(b.d.now, &b.d.out, 1) orelse {
+            none += 1;
+            continue;
+        };
+        try testing.expect(t.len <= left);
+        least = @min(least, t.len);
+        most = @max(most, t.len);
+        try testing.expectEqual(left - t.len, s.path.budget());
+    }
+    // The shortest is one of 1-RTT, the longest all three: nothing is padded to 1200 here.
+    try testing.expect(none == least and least < 40 and most > 100 and most < 200);
+}
+
 // ── keys ────────────────────────────────────────────────────────────────────
 
 test "conn: a key update waits for the confirmation, and each is counted once at each end" {
@@ -819,8 +1214,13 @@ test "conn: a key update waits for the confirmation, and each is counted once at
     try d.wait(1000 * ms);
     try testing.expect(c.keys.write_phase == 1 and s.keys.write_phase == 1);
     try testing.expect(c.stats.key_updates == 1 and s.stats.key_updates == 1);
+    // One call, one update, however long it lasts.
+    for (0..5) |_| {
+        c.ping_owed = true;
+        try d.wait(1000 * ms);
+    }
+    try testing.expect(c.stats.key_updates == 1 and s.stats.key_updates == 1);
     // Both at once is one, too.
-    try d.wait(3000 * ms);
     c.ping_owed = true;
     s.ping_owed = true;
     try d.wait(100 * ms);
@@ -836,6 +1236,13 @@ test "conn: a key update waits for the confirmation, and each is counted once at
     try d.wait(100 * ms);
     try testing.expect(c.stats.key_updates == 2 and s.stats.key_updates == 2);
     try testing.expect(!c.update_wanted and !s.update_wanted);
+    // By itself, when the AEAD takes no more, whatever the configuration says.
+    d.ends[0].held.setup.config.key_update_after = std.math.maxInt(u64);
+    try d.wait(3000 * ms);
+    c.keys.sealed[3] = 1 << 24;
+    c.ping_owed = true;
+    try d.wait(1000 * ms);
+    try testing.expect(!c.isOver() and c.stats.key_updates == 3);
 }
 
 test "conn: the key before stays its time, whatever else is due" {
@@ -869,7 +1276,7 @@ test "conn: calls after the peer's close, and a fault after our own" {
     _ = try d.send(0);
     try d.deliver(1);
     try testing.expectError(error.UnknownStream, s.writeBorrowed(id, "x", .{}));
-    try testing.expectError(error.UnknownStream, s.finishStream(id));
+    try testing.expectError(error.UnknownStream, s.finish(id));
     s.setPriority(id, .{});
     s.reset(id, 1);
     // What had arrived is still there, for a while.
@@ -880,6 +1287,29 @@ test "conn: calls after the peer's close, and a fault after our own" {
     try testing.expect(s.event() == null and try s.acceptStream(.bidi) == null);
     try testing.expectEqual(@as(usize, 20), (try s.peek(other)).bytes.len);
     try testing.expectEqual(@as(usize, 0), try d.send(1));
+}
+
+test "conn: a close behind the peer's that nobody has heard of yet" {
+    var b: Bench = try .connected(plain, null);
+    defer b.deinit();
+    const d = b.d;
+    const c = d.client();
+    const s = d.server();
+    const id = try request(d, 100);
+    try d.wait(100 * ms);
+    unit.drain(s);
+    _ = try c.write(id, "more");
+    _ = try d.send(0);
+    c.close(9, "bye");
+    _ = try d.send(0);
+    try d.deliver(1);
+    // The streams are gone all the same, and the next event is the last one. It says who was first.
+    s.close(4, "");
+    try testing.expectError(error.UnknownStream, s.peek(id));
+    try testing.expectEqual(@as(u62, 9), s.event().?.closed.peer.code);
+    try testing.expect(s.event() == null and s.state == .draining);
+    s.close(4, "");
+    try testing.expect(s.event() == null);
 }
 
 test "conn: TLS that goes on while the connection closes changes nothing" {
@@ -959,8 +1389,10 @@ test "conn: 0-RTT keys: the client's go at the end of the handshake, the server'
     try testing.expectEqual(@as(usize, 2), available);
 
     // Without 0-RTT there is nothing to wait for.
-    var x: Bench = try .connected(plain, null);
+    var x = try heard(plain, null);
     defer x.deinit();
+    _ = try x.d.send(0);
+    try x.d.deliver(1);
     try testing.expect(x.d.server().early_until == null and x.d.client().early_until == null);
 }
 
@@ -978,6 +1410,7 @@ test "conn: a HelloRetryRequest refuses 0-RTT at once" {
     _ = try d.send(1);
     try d.deliver(0);
     try testing.expect(c.state == .handshaking and c.early == .rejected and !c.keys.has(.write, .early));
+    try testing.expectEqual(@as(usize, 0), c.recovery.spaces[2].sent.len);
     try d.connect();
     try testing.expect(c.notice().? == .connected and c.event().? == .early_data_rejected);
 }

@@ -605,7 +605,7 @@ test "conn: CRYPTO repeated after the handshake is acknowledged, new octets are 
     out2.copyOut(0, finished[0..n]);
     try x.d.attack(0, &.{ f, more }, .{ .level = .handshake });
     try testing.expect(x.d.server().tls == null);
-    try testing.expectEqual(@as(?quic.TransportError, unexpected_message), x.d.fault(1));
+    try testing.expectEqual(@as(?quic.TransportError, .protocol_violation), x.d.fault(1));
 }
 
 test "conn: CRYPTO past the window during the handshake" {
@@ -618,6 +618,14 @@ test "conn: CRYPTO past the window during the handshake" {
     try testing.expect(!s.isOver());
     try d.attack(0, &.{.{ .crypto = .{ .offset = last + 1, .data = "x" } }}, .{ .level = .initial, .pad_to = 1200 });
     try testing.expectEqual(@as(?quic.TransportError, .crypto_buffer_exceeded), d.fault(1));
+    // A client takes as much as the longest message of its TLS: a long certificate chain whose first
+    // packet is late may come to more than the least.
+    const longest = 24 * 1024;
+    try testing.expectEqual(longest, d.client().tls.?.longest);
+    try d.attack(1, &.{.{ .crypto = .{ .offset = longest - 1, .data = "x" } }}, .{ .level = .initial });
+    try testing.expect(!d.client().isOver());
+    try d.attack(1, &.{.{ .crypto = .{ .offset = longest, .data = "x" } }}, .{ .level = .initial });
+    try testing.expectEqual(@as(?quic.TransportError, .crypto_buffer_exceeded), d.fault(0));
 }
 
 test "conn: transport parameters that do not match the packets" {
@@ -750,6 +758,11 @@ test "conn: each connection ID the peer retires past sixteen a round trip costs 
         try testing.expectEqual(@as(u64, seq -| 16), s.stats.glitches);
     }
     try testing.expect(!s.isOver());
+    // A round trip later the count starts again.
+    d.now += 2 * s.recovery.path().rtt.smoothed;
+    const before = s.stats.glitches;
+    while (seq < 56) : (seq += 1) try d.attack(0, &.{.{ .retire_connection_id = seq }}, .{ .raw = "\x00\x00" });
+    try testing.expectEqual(before, s.stats.glitches);
 }
 
 test "conn: a token for the next connection, the newest one, not one that is too long" {
@@ -891,7 +904,7 @@ test "conn: our own close: the streams are gone at once, one last event, three P
     try testing.expectError(error.UnknownStream, c.peek(id));
     try testing.expectError(error.UnknownStream, c.write(id, "x"));
     try testing.expectError(error.UnknownStream, c.writeBorrowed(id, "x", .{}));
-    try testing.expectError(error.UnknownStream, c.finishStream(id));
+    try testing.expectError(error.UnknownStream, c.finish(id));
     try testing.expectError(error.Closed, c.openStream(.bidi));
     while (c.notice()) |_| {}
     const e = c.event().?.closed.local;
@@ -1035,7 +1048,7 @@ test "conn: Retry: once, with its tag, and the Initial again with token and numb
     defer b.deinit();
     const d = b.d;
     const c = d.client();
-    var buf: [1000]u8 = undefined;
+    var buf: [1500]u8 = undefined;
     _ = try d.send(0);
     d.lose(1);
     const before: State = .of(c);
@@ -1049,7 +1062,7 @@ test "conn: Retry: once, with its tag, and the Initial again with token and numb
     const other = try retryFor(c, &buf, "retrycid", "the token");
     c.local_cid = cid;
     d.hit(0, other);
-    d.hit(0, try retryFor(c, &buf, "retrycid", &@as([connection.max_token + 1]u8, @splat(7))));
+    d.hit(0, try retryFor(c, &buf, "retrycid", &@as([connection.max_retry_token + 1]u8, @splat(7))));
     try testing.expectEqual(before, State.of(c));
     try testing.expect(c.stats.dropped_refused == 1 and c.stats.dropped_foreign == 3);
     // Of an earlier connection: given back.
@@ -1134,6 +1147,32 @@ test "conn: a client that gave a version up wants to hear that the server does n
     try testing.expectEqual(@as(?quic.TransportError, .version_negotiation_error), d.fault(0));
 }
 
+test "conn: after Version Negotiation a server of version 1 may say nothing about versions" {
+    const Case = struct { version: quic.Version, given_up: quic.Version, code: ?quic.TransportError };
+    for ([_]Case{
+        // RFC 9368 §8: as if it had said "version 1, and only that".
+        .{ .version = .v1, .given_up = .v2, .code = null },
+        .{ .version = .v1, .given_up = .v1, .code = .version_negotiation_error },
+        // §4.
+        .{ .version = .v2, .given_up = .v1, .code = .version_negotiation_error },
+    }) |x| {
+        var other = plain;
+        other.version = x.version;
+        var b: Bench = try .init(other, null);
+        defer b.deinit();
+        const c = b.d.client();
+        const theirs = b.d.server().local_cid;
+        c.remote_ids.slots[0].cid = theirs;
+        c.given_up = x.given_up;
+        const p: transport_params.Parameters = .{ .initial_source_connection_id = theirs, .original_destination_connection_id = c.original_dcid };
+        var buf: [512]u8 = undefined;
+        const n = try transport_params.write(&buf, &p, .server, null);
+        const sink: inbound.Sink = .{ .c = c };
+        sink.peerParameters(buf[0..n]);
+        try testing.expectEqual(x.code, b.d.fault(0));
+    }
+}
+
 test "conn: an unknown version, another version and a stranger's packet only count" {
     var b: Bench = try .connected(plain, null);
     defer b.deinit();
@@ -1192,22 +1231,29 @@ test "conn: 0-RTT data is read before the handshake is over, by a server that sa
     try testing.expectEqualStrings("sim", c.alpn());
     try testing.expect(c.event().? == .streams_available);
     const id = try request(d, 700);
-    try c.finishStream(id);
+    try c.finish(id);
     _ = try d.send(0);
     try d.deliver(1);
     try testing.expect(s.earlyData() and s.state == .handshaking);
+    // The streams come before `connected` here, and only here.
+    try testing.expect(s.notice() == null);
+    try testing.expectEqualStrings("sim", s.alpn());
+    try testing.expect(s.event().? == .streams_available and s.event().? == .streams_available);
+    try testing.expectEqual(quic.Dir.bidi, s.event().?.stream_opened);
     try testing.expectEqual(id, (try s.acceptStream(.bidi)).?);
     try testing.expectEqual(@as(usize, 700), (try s.peek(id)).bytes.len);
     // And answered at once, in 1-RTT.
     try testing.expectEqual(@as(usize, 6), try s.write(id, "answer"));
-    try s.finishStream(id);
+    try s.finish(id);
     _ = try d.send(1);
     try d.deliver(0);
     try testing.expect(c.state == .connected and !c.earlyData());
     try testing.expectEqualStrings("answer", (try c.peek(id)).bytes);
     try d.connect();
     try testing.expect(!s.earlyData() and s.early == .accepted);
-    try testing.expect(c.notice().?.connected.early);
+    try testing.expect(c.notice().?.connected.early and s.notice().?.connected.early);
+    // The limits of a client are known once.
+    while (s.event()) |e| try testing.expect(e != .streams_available);
     // Three PTO after the first 1-RTT packet the keys go.
     try d.wait(3000 * ms);
     try testing.expect(!s.keys.has(.read, .early) and s.keys.before == null);

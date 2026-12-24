@@ -443,7 +443,7 @@ const Wire = struct {
         for (&ids) |*id| {
             id.* = ends[0].openStream(.bidi) catch @panic("open");
             _ = ends[0].write(id.*, stream_data[0..60]) catch @panic("write");
-            ends[0].finishStream(id.*) catch @panic("finish");
+            ends[0].finish(id.*) catch @panic("finish");
         }
         var got: u64 = 0;
         while (got < 300 * ids.len) {
@@ -452,7 +452,7 @@ const Wire = struct {
                 .stream_opened => while (ends[1].acceptStream(.bidi) catch @panic("accept")) |_| {},
                 .readable => |id| if (id != bulk and take(1, id) == 60) {
                     _ = ends[1].write(id, stream_data[0..300]) catch @panic("write");
-                    ends[1].finishStream(id) catch @panic("finish");
+                    ends[1].finish(id) catch @panic("finish");
                 },
                 else => {},
             };

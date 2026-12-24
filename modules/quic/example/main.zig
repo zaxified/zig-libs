@@ -155,7 +155,7 @@ const End = struct {
                 e.c.consume(id, r.bytes.len);
                 if (answer) {
                     _ = try e.c.write(id, "hello back");
-                    try e.c.finishStream(id);
+                    try e.c.finish(id);
                 }
                 if (r.fin) break;
             },
@@ -250,7 +250,7 @@ fn connection(io: std.Io, gpa: std.mem.Allocator) !void {
             asked = true;
             const id = try client.c.openStream(.bidi);
             _ = try client.c.write(id, "hello");
-            try client.c.finishStream(id);
+            try client.c.finish(id);
         } else if (asked and !closed and now > 1 * std.time.ns_per_s) {
             closed = true;
             client.c.close(0, "done");

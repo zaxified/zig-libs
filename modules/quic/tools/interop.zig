@@ -109,7 +109,7 @@ const Exchange = struct {
             x.written += w;
         }
         if (x.total == 0) return;
-        try c.finishStream(x.id);
+        try c.finish(x.id);
         x.finished = true;
     }
 

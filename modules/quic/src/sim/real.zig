@@ -332,7 +332,7 @@ pub const Subject = struct {
     }
 
     pub fn finish(s: *Subject, id: api.StreamId) Connection.FinishError!void {
-        return s.c.finishStream(id);
+        return s.c.finish(id);
     }
 
     pub fn reset(s: *Subject, id: api.StreamId, code: u62) void {

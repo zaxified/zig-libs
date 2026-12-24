@@ -355,7 +355,7 @@ const Run = struct {
                 t.written += took;
             },
             7...13 => try r.read(side, t, 1 + src.index(5000)),
-            14, 15 => if (c.finishStream(t.id)) {
+            14, 15 => if (c.finish(t.id)) {
                 t.fin = true;
             } else |_| {},
             16 => {

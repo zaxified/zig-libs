@@ -174,7 +174,8 @@ test "handshake: a client that does not know the server says so once, and no mor
     p.ends[0] = other;
     try p.run(1000);
     const c = &p.sinks[0];
-    try testing.expect(c.alerted != null and !p.done[0]);
+    // The alert of TLS, not a fault of ours.
+    try testing.expect(@backingInt(c.alerted.?) >> 8 == 1 and !p.done[0]);
     // The parameters of a server that is nobody: not given out.
     try testing.expect(c.params == null and c.given[1][3] == null);
     const said = c.out[2].items.len;

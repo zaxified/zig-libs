@@ -100,7 +100,8 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
                 return .drop_rest;
             }
             used = c.local_ids.find(l.dcid);
-            if (l.version != c.version or !expectedSource(c, l.scid) or (used == null and !firstDestination(c, level, l.dcid))) {
+            // §17.2.2: a server's Initial has no token.
+            if (l.version != c.version or (c.side == .client and l.token.len != 0) or !expectedSource(c, l.scid) or (used == null and !firstDestination(c, level, l.dcid))) {
                 c.stats.dropped_foreign += 1;
                 return .refused;
             }
@@ -196,7 +197,7 @@ fn onPacket(c: *Connection, p: *const packet.Packet, ecn: types.Ecn, datagram_le
     _ = c.recovery.packetReceived(c.now, space, o.pn, eliciting, ecn);
     c.glitches(c.streams.takeTinyFragments());
     // RFC 9001 §4.1.2: for a server the end of the handshake is the confirmation as well.
-    if (c.side == .server and c.state == .connected) c.confirm();
+    if (c.side == .server) c.confirm();
     return .authentic;
 }
 
@@ -232,8 +233,8 @@ fn keep(c: *Connection, level: Level, bytes: []const u8, ecn: types.Ecn) bool {
     switch (level) {
         // Gone, not to come.
         .initial => return false,
-        // Only a server reads 0-RTT, and once it has the ClientHello it has decided.
-        .early => if (c.side != .server or c.peer_params != null) return false,
+        // Only a server reads 0-RTT. Once it has the ClientHello, `replay` drops it.
+        .early => if (c.side != .server) return false,
         .handshake, .application => {},
     }
     const chunk = c.pool.get() catch return false;
@@ -284,7 +285,7 @@ fn dropEarly(c: *Connection) void {
 fn onRetry(c: *Connection, r: *const packet.Retry) void {
     // RFC 9000 §17.2.5.2: one, before anything else, and not without a change of connection ID.
     if (c.side != .client or c.heard or c.retry_scid != null or c.isOver() or r.version != c.version or
-        c.local_ids.find(r.dcid) == null or c.original_dcid.eql(r.scid) or r.token.len > connection.max_token)
+        c.local_ids.find(r.dcid) == null or c.original_dcid.eql(r.scid) or r.token.len > connection.max_retry_token)
     {
         c.stats.dropped_foreign += 1;
         return;
@@ -323,7 +324,7 @@ fn onVersionNegotiation(c: *Connection, v: *const packet.VersionNegotiation) voi
         c.stats.dropped_foreign += 1;
         return;
     }
-    c.finish(.{ .version_mismatch = other });
+    c.over(.{ .version_mismatch = other });
 }
 
 // ── frames ──────────────────────────────────────────────────────────────────
@@ -383,13 +384,16 @@ fn onCrypto(c: *Connection, level: Level, offset: u64, data: []const u8) void {
     const s = c.cryptoOf(level.space()) orelse return;
     if (data.len == 0) return;
     const after = level == .application;
-    if (c.state != .handshaking and (!after or c.side == .server)) {
-        // The peer's side of the handshake is complete. What it sends again is only acknowledged; a
-        // client has nothing more to say, least of all a KeyUpdate (RFC 9001 §6).
+    if (after and c.side == .server and c.state != .handshaking) {
+        // What a client sends again is only acknowledged. It has nothing more to say, least of all a
+        // KeyUpdate (RFC 9001 §6).
         if (offset + data.len > s.in.read_off) c.fail(.fromAlert(unexpected_message), crypto_frame);
         return;
     }
-    const window: u64 = if (after) connection.crypto_window_after else connection.crypto_window;
+    var window: u64 = if (after) connection.crypto_window_after else connection.crypto_window;
+    if (!after) if (c.tls) |t| {
+        window = @max(window, t.longest);
+    };
     const mark = s.in.insertBounded(c.pool, offset, data, window) catch |err| return c.fail(switch (err) {
         error.BoundExceeded, error.TooManyGaps => .crypto_buffer_exceeded,
         // No CRYPTO stream has an end.
@@ -397,10 +401,15 @@ fn onCrypto(c: *Connection, level: Level, offset: u64, data: []const u8) void {
     }, crypto_frame);
     if (mark == .tiny_range) c.glitches(1);
     while (!c.isOver()) {
+        // RFC 9001 §4.1.3: once there are keys of a higher level, this one has said all it had to.
+        const higher: ?Level = switch (level) {
+            .initial => .handshake,
+            .handshake => .application,
+            .early, .application => null,
+        };
+        if (higher) |l| if (c.keys.has(.read, l) and s.in.high() > s.in.read_off) return c.fail(.protocol_violation, crypto_frame);
         const r = s.in.readable(c.pool);
         if (r.bytes.len == 0) return;
-        // More behind the message that completed the handshake.
-        if (c.state != .handshaking and !after) return c.fail(.fromAlert(unexpected_message), crypto_frame);
         if (after) {
             const tickets = c.after_tls.walk(r.bytes) catch return c.fail(.fromAlert(unexpected_message), crypto_frame);
             const before = c.tickets;
@@ -493,7 +502,10 @@ fn checkParameters(c: *Connection, p: *const transport_params.Parameters) ?Trans
             var it = v.iterator();
             while (it.next()) |wire| if (wire == g.wire()) return .version_negotiation_error;
         }
-    } else if (c.given_up != null) return .version_negotiation_error;
+    } else if (c.given_up) |g| {
+        // RFC 9368 §8: a server of version 1 that does not know the parameter has said "1, and only 1".
+        if (c.version != .v1 or g == .v1) return .version_negotiation_error;
+    }
     return null;
 }
 
@@ -529,15 +541,12 @@ fn completed(c: *Connection) void {
     // TLS refuses a peer without the extension (RFC 9001 §8.2), so this is a mistake of ours.
     const p = c.peer_params orelse return c.fail(.internal_error, null);
     const t = c.tls orelse return c.fail(.internal_error, null);
-    // No word about an offer is a no.
-    if (c.early == .offered) earlyAnswer(c, false);
-    if (c.isOver()) return;
     if (c.side == .client and c.early == .accepted) {
         const old = transport_params.parse(t.rememberedParameters() orelse "", .server) catch return c.fail(.internal_error, null);
         c.streams.acceptEarlyData(&old, p) catch return c.fail(.protocol_violation, crypto_frame);
         if (p.active_connection_id_limit < old.active_connection_id_limit) return c.fail(.protocol_violation, crypto_frame);
     }
-    if (c.side == .client or c.early != .accepted) c.applyLimits(p);
+    if (c.early != .accepted) c.applyLimits(p);
     c.takeFacts(t) catch return c.fail(.internal_error, null);
     c.state = .connected;
     c.notices.connected = true;
