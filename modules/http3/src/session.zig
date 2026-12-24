@@ -519,8 +519,8 @@ pub fn Session(comptime T: type) type {
         }
 
         fn fatal(s: *Self, q: *T, c: u62) void {
-            if (s.dead()) return;
-            // Nobody to tell any more; what carried the error is still not to be read on.
+            // Closed already, by either side: nobody to tell, and what carried the error is still
+            // not to be read on.
             if (s.closed != null) {
                 s.broke = c;
                 return;
