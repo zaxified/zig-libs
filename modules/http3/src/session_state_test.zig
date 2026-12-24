@@ -1677,7 +1677,11 @@ test "an error of sendData means that nothing was taken" {
     inline for (both) |T| {
         var failing: FailOnce = .{ .inner = gpa };
         var h: Harness(T) = undefined;
-        try h.init(gpa, .{ .session_gpa = failing.allocator(), .config = quiet(T) });
+        // Room for more than one DATA frame at a time.
+        var config = quiet(T);
+        config.stream_buffer = 64 * 1024;
+        config.connection_buffer = 256 * 1024;
+        try h.init(gpa, .{ .session_gpa = failing.allocator(), .config = config });
         defer h.deinit();
         const c = h.ses(.client);
         const q = h.t(.client);
