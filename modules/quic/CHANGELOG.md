@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **NO CONSUMER-VISIBLE CHANGE:** the constant-time harness drives an endpoint too: tokens and stateless
+  resets with both keys tainted, no branch on a key, natively and on a CPU without AES instructions.
 - **2026-12-24** — **ADDITIVE:** `quic.Endpoint`: what one UDP socket, or one worker's share of a port, needs around
   its connections, without I/O. Routing by connection ID, first Destination Connection ID, reset token or address;
   new clients to `accept`, `refuse`, `retry` or `ignore`; tokens for Retry and NEW_TOKEN, Version Negotiation,
