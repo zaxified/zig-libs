@@ -829,14 +829,8 @@ const h2_detached = struct {
 
 /// One request stream being assembled: HEADERS (+ CONTINUATION) decoded,
 /// DATA possibly still streaming in. Owns its header list and body copy.
-/// Capture budget for the staged response's trailer section on its way to
-/// an h2 trailer HEADERS frame. Generous next to `ResponseWriter`'s own
-/// limits (`max_response_trailers` fields, `trailer_decl_bytes` of names),
-/// so the writer's caps are what actually bound this, not the buffer.
-const trailer_capture_bytes = 4096;
-
 const Job = struct {
-    id: u31,
+    id: u62,
     headers: hpack.HeaderList,
     /// Request trailer section (§8.1): the fields of a second HEADERS frame
     /// on this stream, surfaced to the handler as `Request.trailer`.
@@ -1174,6 +1168,10 @@ const Gate = struct {
 };
 
 const Session = struct {
+    const core = Session;
+    pub const StreamId = u31;
+    pub const protocol: Server.Request.Protocol = .h2;
+
     gpa: Allocator,
     opts: Options,
     in: *Reader,
@@ -1222,7 +1220,7 @@ const Session = struct {
         s.gate.gone.store(true, .release);
         s.gate.lock();
         defer s.gate.unlock();
-        s.killWatched();
+        killWatched(s);
         s.gate.announce(); // wakes workers parked in `Gate.wait`
         s.gate.waitIdle();
     }
@@ -1247,7 +1245,7 @@ const Session = struct {
     /// Bring `Options.idle` up to date. **Caller holds the lock.** Called
     /// wherever the set of open streams may have changed and the connection
     /// task may be about to wait, or already waiting.
-    fn publishIdle(s: *Session) void {
+    pub fn publishIdle(s: *Session) void {
         const flag = s.opts.idle orelse return;
         flag.store(s.jobs.count() == 0 and s.detached.items.len == 0, .monotonic);
     }
@@ -1257,8 +1255,8 @@ const Session = struct {
     }
 
     fn run(s: *Session) void {
-        s.fireConnState(.new);
-        defer s.fireConnState(.closed);
+        core.fireConnState(s, .new);
+        defer core.fireConnState(s, .closed);
         // Declared before the worker-drain defer so it runs AFTER it (LIFO):
         // by then nothing can still be staging, and a response staged by the
         // last round must not die with the session.
@@ -1267,23 +1265,23 @@ const Session = struct {
             s.flushWire() catch {};
             s.gate.unlock();
         }
-        defer if (s.gate.threaded) s.drain();
+        defer if (s.gate.threaded) core.drain(s);
         // §3.4 server preface: our SETTINGS, before anything else.
         s.conn.sendPreface(&s.wire) catch return;
         s.flushWire() catch return;
         while (true) {
             if (s.gate.threaded) {
                 s.gate.lock();
-                s.dispatchReady();
+                core.dispatchReady(s);
                 const done = s.gate.closing and s.gate.inflight == 0;
                 s.gate.unlock();
                 if (done) return;
-            } else while (s.takeReady()) |id| {
-                s.fireConnState(.active);
-                const disp = s.serveJob(id, s.req_index);
-                s.finishJob(id, disp);
+            } else while (core.takeReady(s)) |id| {
+                core.fireConnState(s, .active);
+                const disp = core.serveJob(s, id, s.req_index);
+                core.finishJob(s, id, disp);
                 s.req_index += 1;
-                s.fireConnState(.idle);
+                core.fireConnState(s, .idle);
                 if (disp == .close) return;
             }
             s.gate.lock();
@@ -1407,7 +1405,7 @@ const Session = struct {
         while (!s.gate.closing and s.gate.inflight < d.max_concurrent_handlers) {
             // Ruling #1: only a stream whose HEADERS block is complete and
             // admitted is here at all — nothing half-decoded reaches a thread.
-            const id = s.takeReadyUndispatched() orelse return;
+            const id = takeReadyUndispatched(s) orelse return;
             const job = s.jobs.getPtr(id).?;
             job.dispatched = true;
             const h = s.gpa.create(Handoff) catch {
@@ -1437,16 +1435,16 @@ const Session = struct {
     /// request that is not idempotent. A stream that is ready (or with its
     /// handler already) is left to the workers. **Caller holds the lock.**
     fn refuseUnfinished(s: *Session) void {
-        for (s.jobs.values()) |*job| {
+        for (s.jobs.keys(), s.jobs.values()) |id, *job| {
             if (job.complete or job.over_cap or job.streaming) continue;
-            s.conn.sendRstStream(&s.wire, job.id, .refused_stream) catch {};
+            s.conn.sendRstStream(&s.wire, id, .refused_stream) catch {};
         }
     }
 
     /// RST_STREAM(REFUSED_STREAM) + drop the state. **Caller holds `mu`.**
-    fn refuse(s: *Session, id: u31) void {
+    pub fn refuse(s: *Session, id: u31) void {
         s.conn.sendRstStream(&s.wire, id, .refused_stream) catch {};
-        s.removeJob(id);
+        core.removeJob(s, id);
         s.flushWire() catch {};
     }
 
@@ -1454,23 +1452,23 @@ const Session = struct {
     /// `dispatchReady`'s frame; freed by the worker that runs it.
     const Handoff = struct {
         s: *Session,
-        id: u31,
+        id: StreamId,
         req_index: u32,
 
         fn entry(ctx: *anyopaque) void {
             const h: *Handoff = @ptrCast(@alignCast(ctx));
             const s = h.s;
             const id = h.id;
-            s.fireConnState(.active);
-            const disp = s.serveJob(id, h.req_index);
+            fireConnState(s, .active);
+            const disp = serveJob(s, id, h.req_index);
             // Everything that touches `s` outside the lock happens BEFORE
             // `inflight` drops: the connection task's drain in `run` treats
             // `inflight == 0` as "the Session may now be destroyed", and it
             // can only observe that after the `unlock` below.
             s.gpa.destroy(h);
-            s.fireConnState(.idle);
+            fireConnState(s, .idle);
             s.gate.lock();
-            s.finishJob(id, disp);
+            finishJob(s, id, disp);
             if (disp == .close) {
                 s.gate.closing = true;
                 // Before `inflight` drops: until then the connection task
@@ -1481,7 +1479,7 @@ const Session = struct {
             s.gate.announce(); // the drain in `run` waits for `inflight == 0`
             // A slot just freed: pull the next ready stream in now rather
             // than at the next wire event (see `dispatchReady`).
-            s.dispatchReady();
+            dispatchReady(s);
             // The connection task may be waiting for the peer already.
             s.publishIdle();
             s.gate.unlock();
@@ -1588,7 +1586,7 @@ const Session = struct {
     /// `waitForPeer` instead), and the blocking read deliberately happens
     /// with `mu` released — that is what keeps PING/SETTINGS/WINDOW_UPDATE
     /// flowing while handlers run.
-    fn pump(s: *Session) error{Closed}!void {
+    pub fn pump(s: *Session) error{Closed}!void {
         // Anything `stageWire` left staged goes out BEFORE the blocking read.
         // This is the half that makes staging safe: the peer never waits on
         // bytes that are sitting in `wire` while we wait on the peer.
@@ -1617,7 +1615,7 @@ const Session = struct {
                 if (s.conn.recoverStreamError()) |v| {
                     h2.encodeRstStream(s.gpa, &s.wire, v.stream_id, v.code) catch
                         return error.Closed;
-                    s.dropJob(v.stream_id);
+                    core.dropJob(s, v.stream_id);
                     s.flushWire() catch return error.Closed;
                     continue; // drain frames buffered behind the bad one
                 }
@@ -1635,7 +1633,7 @@ const Session = struct {
             .headers => |*hd| s.onHeaders(hd),
             .data => |d| s.onData(d),
             .stream_reset => |r| {
-                s.dropJob(r.stream_id);
+                core.dropJob(s, r.stream_id);
                 s.detachedReset(r.stream_id);
             },
             .goaway => s.peer_goaway = true,
@@ -1654,7 +1652,7 @@ const Session = struct {
         if (s.jobs.getPtr(hd.stream_id)) |job| {
             // A second HEADERS on a live stream is the request trailer
             // section (§8.1); END_STREAM completes the request either way.
-            s.takeTrailers(job, &hd.headers);
+            core.takeTrailers(s, job, &hd.headers);
             if (hd.end_stream) job.complete = true;
             return;
         }
@@ -1680,7 +1678,7 @@ const Session = struct {
                 return;
             }
         }
-        s.admit(hd.stream_id, hd.headers, hd.end_stream) catch {
+        core.admit(s, hd.stream_id, hd.headers, hd.end_stream) catch {
             // Overloaded: shed the stream, keep the connection (same
             // policy as the h1 loop's allocation failures).
             hd.headers.deinit(s.gpa);
@@ -1690,7 +1688,7 @@ const Session = struct {
 
     /// Take a request in, once its head is decoded. On success the record owns
     /// `headers`.
-    fn admit(s: *Session, id: u31, headers: hpack.HeaderList, complete: bool) error{OutOfMemory}!void {
+    fn admit(s: *Session, id: StreamId, headers: hpack.HeaderList, complete: bool) error{OutOfMemory}!void {
         // The incremental-request opt-in is decided HERE and only here —
         // the one moment at which "buffer the body first" and "run the
         // handler now" are still both possible.
@@ -1773,7 +1771,7 @@ const Session = struct {
         // (see above). Padding octets are charged by the layer but not visible
         // here; padded uploads shrink the window slightly.
         if (!job.streaming) s.credit(d.stream_id, d.data.len);
-        s.takeBody(job, d.data);
+        core.takeBody(s, job, d.data);
     }
 
     /// Body octets of a request arrived.
@@ -1801,7 +1799,7 @@ const Session = struct {
             // way on both protocols. Subsumes the old per-job comparison
             // (the total can only be >= any one job's own bytes), so that
             // check is gone rather than kept alongside a stricter one.
-            if (s.totalBufferedBodyBytes() + bytes.len > max) {
+            if (totalBufferedBodyBytes(s) + bytes.len > max) {
                 job.over_cap = true;
                 return;
             }
@@ -1833,7 +1831,7 @@ const Session = struct {
     /// receive. The single place `Job.owed` shrinks. Both are coalesced
     /// (`creditConn`, `shouldSendCredit`): returned credit is not sent until
     /// it is worth a frame.
-    fn credit(s: *Session, id: u31, n: usize) void {
+    pub fn credit(s: *Session, id: u31, n: usize) void {
         if (n == 0) return;
         const job = s.jobs.getPtr(id) orelse {
             if (s.creditConn(n)) s.flushWire() catch {};
@@ -1902,7 +1900,7 @@ const Session = struct {
     /// streams are "ready" too — they answer 413 immediately — and a
     /// streaming stream is ready the moment its headers are in, which is the
     /// whole difference between the two surfaces.
-    fn takeReady(s: *Session) ?u31 {
+    fn takeReady(s: *Session) ?StreamId {
         for (s.jobs.keys()) |id| {
             const job = s.jobs.getPtr(id).?;
             if (job.streaming or job.complete or job.over_cap) return id;
@@ -1912,7 +1910,7 @@ const Session = struct {
 
     /// `takeReady`, skipping streams already handed to a worker — the
     /// threaded path's selector. **Caller holds `mu`.**
-    fn takeReadyUndispatched(s: *Session) ?u31 {
+    fn takeReadyUndispatched(s: *Session) ?StreamId {
         for (s.jobs.keys()) |id| {
             const job = s.jobs.getPtr(id).?;
             if (job.dispatched) continue;
@@ -1943,7 +1941,7 @@ const Session = struct {
         const s: *Session = @ptrCast(@alignCast(ctx));
         // `id` is the one `serveJob` put in this session's `StreamLiveness`,
         // an HTTP/2 stream id; a wider one names no stream.
-        const sid = std.math.cast(u31, id) orelse return false;
+        const sid = std.math.cast(StreamId, id) orelse return false;
         s.gate.lock();
         defer s.gate.unlock();
         if (s.gate.gone.load(.acquire)) return false;
@@ -1955,20 +1953,20 @@ const Session = struct {
 
     fn detachWatcher(ctx: *anyopaque, id: u62) void {
         const s: *Session = @ptrCast(@alignCast(ctx));
-        const sid = std.math.cast(u31, id) orelse return;
+        const sid = std.math.cast(StreamId, id) orelse return;
         s.gate.lock();
         defer s.gate.unlock();
         if (s.jobs.getPtr(sid)) |job| job.watcher = null;
     }
 
-    fn dropJob(s: *Session, id: u31) void {
+    fn dropJob(s: *Session, id: StreamId) void {
         if (s.jobs.getPtr(id)) |job| {
             if (job.dispatched) {
                 job.kill();
                 return;
             }
         }
-        s.removeJob(id);
+        removeJob(s, id);
     }
 
     /// A peer reset landed on a detached stream: retire it and queue the id
@@ -1989,7 +1987,7 @@ const Session = struct {
     /// the stream cannot be detached (request not fully arrived, response
     /// head never flushed, stream already dead), in which case the caller
     /// finishes the response normally.
-    fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: u31) bool {
+    fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: StreamId) bool {
         // Only a fully-arrived request can leave its stream open: h2 has no
         // half-close of the peer's sending direction short of RST_STREAM,
         // which would kill the response with it.
@@ -2007,7 +2005,7 @@ const Session = struct {
         if (!f.headers_sent) return false;
         if (!s.detach(id)) return false;
         if (s.jobs.getPtr(id)) |job| job.dispatched = false;
-        s.removeJob(id);
+        removeJob(s, id);
         return true;
     }
 
@@ -2019,7 +2017,7 @@ const Session = struct {
     /// entire `http` suite still passed. The assertion is what makes that
     /// mistake loud. Callers legitimately retiring a dispatched job clear
     /// the flag first (`finishJob`, `refuse`).
-    fn removeJob(s: *Session, id: u31) void {
+    fn removeJob(s: *Session, id: StreamId) void {
         if (s.jobs.fetchOrderedRemove(id)) |kv| {
             var job = kv.value;
             std.debug.assert(!job.dispatched);
@@ -2029,7 +2027,7 @@ const Session = struct {
     }
 
     /// The record of a request is thrown away with `owed` octets nobody read.
-    fn released(s: *Session, owed: usize) void {
+    pub fn released(s: *Session, owed: usize) void {
         // Everything received and never credited back is being thrown
         // away now; the connection window is owed it (§6.9.1). The
         // stream window is moot — the stream is gone.
@@ -2061,7 +2059,7 @@ const Session = struct {
             const job = s.jobs.getPtr(id).?;
             if (job.dispatched or job.complete or job.body.items.len != 0) continue;
             s.conn.sendRstStream(&s.wire, id, .refused_stream) catch {};
-            s.removeJob(id);
+            core.removeJob(s, id);
             return true;
         }
         return false;
@@ -2073,7 +2071,7 @@ const Session = struct {
     /// leaving it uploading into a stream nobody is listening to. That, plus
     /// `removeJob` handing the unread octets' credit back, is what keeps a
     /// handler which never reads the body from wedging the connection.
-    fn finishJob(s: *Session, id: u31, disp: Disposition) void {
+    fn finishJob(s: *Session, id: StreamId, disp: Disposition) void {
         if (s.jobs.getPtr(id)) |job| {
             if (disp != .close and !job.complete and !job.rst and !job.over_cap) {
                 s.stopReading(id);
@@ -2081,7 +2079,7 @@ const Session = struct {
             // The handler has returned: nothing points into the job any more.
             job.dispatched = false;
         }
-        s.removeJob(id);
+        removeJob(s, id);
     }
 
     /// Map one request stream onto the shared handler types, run the
@@ -2097,7 +2095,7 @@ const Session = struct {
         if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, kind, err, status, s.opts.peer);
     }
 
-    fn serveJob(s: *Session, id: u31, req_index: u32) Disposition {
+    fn serveJob(s: *Session, id: StreamId, req_index: u32) Disposition {
         s.gate.lock();
         s.countRequest();
         const job = s.jobs.getPtr(id).?;
@@ -2119,7 +2117,7 @@ const Session = struct {
         if (over_cap) {
             // h1 parity: over-limit body → 413 (the rest of the body is
             // unbounded — never drain it).
-            _ = s.respondError(id, 413);
+            _ = respondError(s, id, 413);
             s.gate.lock();
             defer s.gate.unlock();
             return s.overCap(id);
@@ -2140,8 +2138,8 @@ const Session = struct {
             // with a body, which a client reads as a response to a request it
             // never fully made; every h2 conformance suite (h2spec 8.1.2.x)
             // expects the reset, and so does every peer.
-            .malformed => return s.protocolError(id),
-            .status => |status| return s.respondError(id, status),
+            .malformed => return protocolError(s, id),
+            .status => |status| return respondError(s, id, status),
         };
         const authority = rh.authority;
         const content_length = rh.content_length;
@@ -2287,7 +2285,7 @@ const Session = struct {
             .is_tls = s.opts.is_tls,
             .conn_request_index = req_index,
             .stream_id = id,
-            .protocol = protocol,
+            .protocol = Session.protocol,
         };
         // Dispatched handlers run beside the connection task, which sees a
         // reset or the end of the connection: `PeerWatch` / `Hold` attach
@@ -2388,7 +2386,7 @@ const Session = struct {
         // cannot keep one, the flag is ignored and the response ends
         // normally — as `ResponseWriter.detach` documents.
         if (!failed and rw.detached and s.canDetach()) {
-            if (s.detachJob(&framer, rw, id)) return .keep;
+            if (detachJob(s, &framer, rw, id)) return .keep;
         }
         if (!failed) rw.end() catch {
             failed = true; // e.g. body ≠ declared Content-Length
@@ -2410,10 +2408,10 @@ const Session = struct {
                 // because every response was staged whole.
                 const over = sb.exceeded or (gunzip_scratch != null and gunzip_body.exceeded);
                 // As h1 reports it: a body over a cap is the request's fault.
-                s.reportError(if (over) .request_refused else if (handler_err != null) .handler_failed else .server_failed, if (over) null else handler_err, if (over) 413 else 500);
-                return s.respondError(id, if (over) 413 else 500);
+                reportError(s, if (over) .request_refused else if (handler_err != null) .handler_failed else .server_failed, if (over) null else handler_err, if (over) 413 else 500);
+                return respondError(s, id, if (over) 413 else 500);
             }
-            s.reportError(if (handler_err != null) .handler_failed else .server_failed, handler_err, 0);
+            reportError(s, if (handler_err != null) .handler_failed else .server_failed, handler_err, 0);
             // Part of the response IS on the wire and cannot be retracted.
             // h1 closes the connection here; h2 can do better and kill just
             // this stream (§5.4.2) — the client sees a failed stream instead
@@ -2436,7 +2434,7 @@ const Session = struct {
 
     /// Minimal error response on one stream (h1 `respondError` parity:
     /// status + text/plain reason body, END_STREAM), leaving the connection
-    /// alive. Always returns `.keep` so callers can `return s.respondError(...)`.
+    /// alive. Always returns `.keep` so callers can `return respondError(s, ...)`.
     ///
     /// **Invariant 1** (the other HPACK encode site besides `Framer
     /// .sendHead`): the whole response — encode, stage, flush — is one
@@ -2446,13 +2444,13 @@ const Session = struct {
     /// a peer that sees HEADERS on a stream it is about to have reset has to
     /// guess which of the two is the answer, and the conformance suites
     /// read the first frame.
-    fn protocolError(s: *Session, id: u31) Disposition {
+    fn protocolError(s: *Session, id: StreamId) Disposition {
         s.gate.lock();
         defer s.gate.unlock();
         return s.abort(id, .malformed);
     }
 
-    fn respondError(s: *Session, id: u31, status: u16) Disposition {
+    fn respondError(s: *Session, id: StreamId, status: u16) Disposition {
         s.gate.lock();
         defer s.gate.unlock();
         const reason = Server.reasonPhrase(status);
@@ -2504,15 +2502,630 @@ const Session = struct {
         return s.sendAnswer(id, fields[0..n], body_text);
     }
 
+    /// Cap on one line of the staged chunked framing (a chunk-size line or a
+    /// trailer field): the cap is here so that a framing bug cannot become
+    /// unbounded growth. (Its companion `max_staged_head` went away with the
+    /// staged head itself -- the response head now crosses as fields, bounded by
+    /// `ResponseWriter`'s own `max_response_headers`.)
+    const max_staged_line = 4096;
+
+    // ── the response side: one engine, streaming ────────────────────────────────
+
+    /// Re-frames the HTTP/1.1 response `ResponseWriter` produces into HTTP/2
+    /// frames **while it is being produced** — a `std.Io.Writer` the response
+    /// writer drains into, instead of the `Writer.Allocating` it used to fill.
+    ///
+    /// ## Why this shape, and what the alternatives would have cost
+    ///
+    /// The old path staged the whole HTTP/1.1 response in memory, waited for the
+    /// handler to return, and re-framed it. That staging is what buys h2 every
+    /// h1 response feature for free — gzip, ranges, conditional requests,
+    /// content negotiation, the response-trailer surface are each written once,
+    /// against `ResponseWriter`, and none of them knows which protocol it is on.
+    /// What it costs is that no byte can leave before the last byte is written,
+    /// so an unbounded response has to fit in memory first.
+    ///
+    /// The transformation here is the SAME one, moved from "after" to "during":
+    /// an HTTP/1.1 response is self-describing, so re-framing it as a pipe needs
+    /// nothing that re-framing it from a buffer did not already need. That is
+    /// the entire argument for this design — there is exactly ONE response path,
+    /// not a streaming one beside a buffered one, so no `ResponseWriter` feature
+    /// can quietly work on one and not the other, and neither can rot.
+    ///
+    /// The two alternatives, and their price:
+    ///   * **A streaming-only second handler type** taking an h2-native writer.
+    ///     It never has to parse anything, which is genuinely simpler — but
+    ///     every `ResponseWriter` feature would then be either reimplemented
+    ///     against it or missing from it, and the two would drift on exactly the
+    ///     details (framing, END_STREAM placement, trailer rules) where drift is
+    ///     silent rather than loud.
+    ///   * **Teaching `ResponseWriter` an h2 framing mode**, so no HTTP/1.1
+    ///     bytes are generated at all. Less work at runtime, and no parser — but
+    ///     it puts a protocol branch through the one type every h1 handler and
+    ///     all 373 tests already run through, and it inverts the module's
+    ///     layering: `Server.zig` would have to know about HPACK.
+    ///
+    /// ## Framing: one frame of lookahead, in two places
+    ///
+    /// So that a response fitting the `ResponseWriter` buffer is framed
+    /// BYTE-IDENTICALLY to the old staging path — HEADERS, then one DATA frame
+    /// carrying END_STREAM — while a longer one streams:
+    ///   * the response HEADERS frame is withheld until either the first body
+    ///     octet (it then goes out **without** END_STREAM) or `finish` (it then
+    ///     carries END_STREAM, when there is neither body nor trailer section);
+    ///   * up to `hold_cap` body octets are withheld, so END_STREAM can ride the
+    ///     final DATA frame rather than needing an empty one behind it (§8.1).
+    ///
+    /// `interface.flush` — what a handler calls to push an SSE event out — is
+    /// the deliberate exception: it releases the held octets, and pays for it
+    /// with one empty END_STREAM DATA frame at the end of the response.
+    const Framer = struct {
+        s: *Session,
+        id: StreamId,
+        /// Request-scoped; holds the HPACK field names/values until they are
+        /// encoded, the framer's own interface buffer, and every list below --
+        /// nothing in a framer outlives its request, so nothing needs an
+        /// allocator that does.
+        arena: Allocator,
+        hold_cap: usize,
+        /// Backs the `:status` field's value until `sendHead` encodes it.
+        status_buf: [5]u8 = undefined,
+        /// Backs the `content-length` value until `sendHead` encodes it.
+        clen_buf: [20]u8 = undefined,
+
+        /// Set once the head has crossed as fields; body octets may follow.
+        head_done: bool = false,
+        /// Parsed response fields, waiting for `sendHead`.
+        fields: std.ArrayList(hpack.Field) = .empty,
+        headers_sent: bool = false,
+        /// The staged response uses chunked framing (declared trailers, gzip, or
+        /// a body that outgrew the `ResponseWriter` buffer).
+        chunked: bool = false,
+        /// Body octets withheld so END_STREAM can ride the last DATA frame.
+        held: std.ArrayList(u8) = .empty,
+        data_sent: bool = false,
+        /// The staged trailer section, as h2 fields (§8.1).
+        trailers: std.ArrayList(hpack.Field) = .empty,
+
+        // Chunked-decoder state (push mode: the pull-mode `h1.ChunkedReader`
+        // needs a reader to pull from, and the whole point here is that there is
+        // no complete buffer to give it).
+        cstate: enum { size, data, data_crlf, trailer, done } = .size,
+        cleft: usize = 0,
+        crlf_seen: u8 = 0,
+        line: std.ArrayList(u8) = .empty,
+
+        /// Sticky: nothing more may be sent on this stream. `disp` is what
+        /// `serveJob` should return.
+        dead: bool = false,
+        disp: Disposition = .keep,
+        interface: Writer,
+
+        const InitOptions = struct { hold_cap: usize, buffer: []u8 };
+
+        fn init(s: *Session, id: StreamId, arena: Allocator, opts: InitOptions) Framer {
+            return .{
+                .s = s,
+                .id = id,
+                .arena = arena,
+                .hold_cap = opts.hold_cap,
+                .interface = .{
+                    .vtable = &.{ .drain = drainFn, .flush = flushFn },
+                    .buffer = opts.buffer,
+                },
+            };
+        }
+
+        /// The response head reaches the framer as fields: the handler's writer
+        /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
+        /// text is produced or parsed anywhere on the way.
+        fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
+            return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone };
+        }
+
+        fn sinkPut(ctx: *anyopaque, name: []const u8, value: []const u8) Writer.Error!void {
+            const f: *Framer = @ptrCast(@alignCast(ctx));
+            // §8.2.2: connection-specific headers never cross into h2.
+            if (isConnectionSpecific(name)) return;
+            // §8.2.1 is settled before a field reaches here, by construction rather
+            // than by re-walking every octet of every field of every response (a
+            // check here measured 600 instructions per response -- 4% of the whole
+            // h2 path -- to re-answer a question with two known answers):
+            //
+            //   * names: `setHeader` is the only way into the header table and
+            //     rejects anything that is not a token; `ResponseWriter.lowerName`
+            //     lowercases what it hands over. The rest are literals in this file.
+            //   * values: `setHeader` rejects CR/LF/NUL/control bytes at set time, `checkedOptions`
+            //     holds `server_name` once per connection, and the others are
+            //     generated here (the date, the content-length digits).
+            //
+            // The assert is what keeps that a fact rather than a belief: it runs in
+            // Debug and ReleaseSafe, which is what the test suite and the gate build,
+            // so a new path that forwards a field from somewhere else trips it there
+            // instead of putting it on the wire.
+            // The assert is what keeps that a fact rather than a belief: it runs in
+            // Debug and ReleaseSafe, which is what the test suite and the gate build,
+            // so a new path that forwards a field from somewhere else trips it there
+            // instead of putting it on the wire. In ReleaseFast the whole block is
+            // gone -- measured at 15 instructions per response, inside the
+            // instrument's own noise.
+            if (std.debug.runtime_safety) {
+                for (name) |c| std.debug.assert(!std.ascii.isUpper(c) and h1.isTchar(c));
+                std.debug.assert(h1.isValidFieldValue(value));
+            }
+            f.fields.append(f.arena, .{ .name = name, .value = value }) catch
+                return f.die(.close);
+        }
+
+        fn sinkHeadDone(
+            ctx: *anyopaque,
+            status: u16,
+            chunked: bool,
+            content_length: ?u64,
+        ) Writer.Error!void {
+            const f: *Framer = @ptrCast(@alignCast(ctx));
+            if (f.dead) return error.WriteFailed;
+            f.chunked = chunked;
+            f.fields.items[0].value = std.mem.print(&f.status_buf, "{d}", .{status}) catch
+                return f.die(.close);
+            if (content_length) |n| {
+                const text = std.mem.print(&f.clen_buf, "{d}", .{n}) catch
+                    return f.die(.close);
+                f.fields.append(f.arena, .{ .name = "content-length", .value = text }) catch
+                    return f.die(.close);
+            }
+            f.head_done = true;
+        }
+
+        fn drainFn(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            const f: *Framer = @alignCast(@fieldParentPtr("interface", w));
+            const buffered = w.buffer[0..w.end];
+            w.end = 0;
+            try f.feed(buffered);
+            var consumed: usize = 0;
+            for (data[0 .. data.len - 1]) |d| {
+                try f.feed(d);
+                consumed += d.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| try f.feed(last);
+            consumed += last.len * splat;
+            return consumed;
+        }
+
+        /// A handler-driven flush (`ResponseWriter.flush`: SSE, long poll,
+        /// progressive output) means "these bytes must reach the client now", so
+        /// the held DATA frame goes out too — the one case where END_STREAM
+        /// cannot ride the last body frame and gets an empty one of its own.
+        fn flushFn(w: *Writer) Writer.Error!void {
+            const f: *Framer = @alignCast(@fieldParentPtr("interface", w));
+            try Writer.defaultFlush(w);
+            if (f.held.items.len != 0) {
+                try f.emit(f.held.items, false);
+                f.held.clearRetainingCapacity();
+            }
+        }
+
+        /// Mark the stream unusable and report it to `ResponseWriter` as a write
+        /// failure, which is how the handler learns to stop.
+        fn die(f: *Framer, disp: Disposition) Writer.Error {
+            if (!f.dead) {
+                f.dead = true;
+                f.disp = disp;
+            }
+            return error.WriteFailed;
+        }
+
+        /// Body octets only. The head never comes through here: the writer hands it
+        /// over as fields (`sinkPut`/`sinkHeadDone`) before any body byte drains, so
+        /// what arrives is either the body itself or, when the response is chunked,
+        /// the body inside chunked framing that this strips back off.
+        fn feed(f: *Framer, bytes: []const u8) Writer.Error!void {
+            if (f.dead) return error.WriteFailed;
+            // A body before a head would mean a `ResponseWriter` that drained
+            // without calling `writeHead`, which it does not do.
+            std.debug.assert(f.head_done);
+            var rest = bytes;
+            while (rest.len != 0) {
+                if (!f.chunked) {
+                    try f.push(rest);
+                    return;
+                }
+                rest = try f.feedChunked(rest);
+            }
+        }
+
+        /// One step of the push-mode chunked decoder; returns the unconsumed
+        /// tail. Chunk payload becomes DATA, the trailer section becomes h2
+        /// trailer fields (§8.1).
+        fn feedChunked(f: *Framer, bytes: []const u8) Writer.Error![]const u8 {
+            switch (f.cstate) {
+                .size, .trailer => {
+                    const nl = std.mem.findScalar(u8, bytes, '\n') orelse {
+                        try f.appendLine(bytes);
+                        return "";
+                    };
+                    try f.appendLine(bytes[0 .. nl + 1]);
+                    const rest = bytes[nl + 1 ..];
+                    const line = std.mem.trimEnd(u8, f.line.items, "\r\n");
+                    defer f.line.clearRetainingCapacity();
+                    if (f.cstate == .size) {
+                        if (line.len == 0) return rest; // tolerate a stray CRLF
+                        const end = std.mem.findScalar(u8, line, ';') orelse line.len;
+                        const n = std.fmt.parseInt(usize, line[0..end], 16) catch
+                            return f.die(.close);
+                        if (n == 0) {
+                            f.cstate = .trailer; // the last-chunk line
+                        } else {
+                            f.cleft = n;
+                            f.cstate = .data;
+                        }
+                    } else if (line.len == 0) {
+                        f.cstate = .done; // blank line: end of the trailer section
+                    } else {
+                        const colon = std.mem.findScalar(u8, line, ':') orelse
+                            return f.die(.close);
+                        // The names were already vetted by `ResponseWriter`'s
+                        // trailer filter (RFC 9110 §6.5.1 + the `Trailer`
+                        // advert), which is also what keeps a pseudo-header out
+                        // of this block — `:`-prefixed names never make it into
+                        // the staged response at all.
+                        const name = std.ascii.allocLowerString(
+                            f.arena,
+                            std.mem.trim(u8, line[0..colon], " \t"),
+                        ) catch return f.die(.close);
+                        const value = f.arena.dupe(
+                            u8,
+                            std.mem.trim(u8, line[colon + 1 ..], " \t"),
+                        ) catch return f.die(.close);
+                        f.trailers.append(f.arena, .{ .name = name, .value = value }) catch
+                            return f.die(.close);
+                    }
+                    return rest;
+                },
+                .data => {
+                    const n = @min(f.cleft, bytes.len);
+                    try f.push(bytes[0..n]);
+                    f.cleft -= n;
+                    if (f.cleft == 0) f.cstate = .data_crlf;
+                    return bytes[n..];
+                },
+                .data_crlf => {
+                    const n = @min(@as(usize, 2 - f.crlf_seen), bytes.len);
+                    f.crlf_seen += @intCast(n);
+                    if (f.crlf_seen == 2) {
+                        f.crlf_seen = 0;
+                        f.cstate = .size;
+                    }
+                    return bytes[n..];
+                },
+                .done => return "", // nothing follows the trailer section
+            }
+        }
+
+        fn appendLine(f: *Framer, bytes: []const u8) Writer.Error!void {
+            f.line.appendSlice(f.arena, bytes) catch return f.die(.close);
+            if (f.line.items.len > max_staged_line) return f.die(.close);
+        }
+
+        /// Body octets, framing already stripped: everything above `hold_cap`
+        /// goes to the wire now, the tail waits for END_STREAM.
+        fn push(f: *Framer, bytes: []const u8) Writer.Error!void {
+            if (bytes.len == 0) return;
+            if (!f.headers_sent) try f.sendHead(false); // a body exists: no END_STREAM
+            if (f.held.items.len + bytes.len <= f.hold_cap) {
+                f.held.appendSlice(f.arena, bytes) catch return f.die(.close);
+                return;
+            }
+            if (f.held.items.len != 0) {
+                try f.emit(f.held.items, false);
+                f.held.clearRetainingCapacity();
+            }
+            if (bytes.len > f.hold_cap) {
+                const n = bytes.len - f.hold_cap;
+                try f.emit(bytes[0..n], false);
+                f.held.appendSlice(f.arena, bytes[n..]) catch return f.die(.close);
+            } else {
+                f.held.appendSlice(f.arena, bytes) catch return f.die(.close);
+            }
+        }
+
+        /// **Invariant 1 — stateful HPACK.** The encoder's dynamic table is
+        /// connection-global and every emitted block is an *edit* to it, so the
+        /// encode, the append to `wire` and the flush are ONE critical section.
+        /// Split them across two threads and each block is still individually
+        /// well-formed while referring to a table state the peer never reached:
+        /// silent corruption of somebody else's headers, not a crash. (Splitting
+        /// only the flush out would be safe — `wire` stays FIFO — but is not
+        /// The flush belongs in the same section for a second, independent
+        /// reason (**invariant 2**): `flushWire` is itself a read-then-clear of
+        /// the shared `wire`, so two unlocked flushers can both observe the same
+        /// staged bytes and write them twice. ⚠ Measured: moving *only* the
+        /// flush out of this section did NOT fail the suite in a full run — the
+        /// window is a memcpy wide. Treat that as a known blind spot, not as
+        /// evidence the split is safe.
+        fn sendHead(f: *Framer, end_stream: bool) Writer.Error!void {
+            f.s.gate.lock();
+            defer f.s.gate.unlock();
+            switch (f.s.sendFields(f.id, f.fields.items, end_stream)) {
+                .ok => f.headers_sent = true,
+                .gone => return f.die(.keep),
+                .closed => return f.die(.close),
+            }
+        }
+
+        /// Put `body` on the wire as DATA under §5.2 flow control: send what the
+        /// connection + stream windows allow (`Session.sendData`), and when both
+        /// are shut keep reading the connection until a WINDOW_UPDATE opens room.
+        ///
+        /// The pump is what makes bidirectional streaming work: a handler
+        /// blocked writing its response keeps the receive side live, so the
+        /// request body it is also reading continues to arrive.
+        /// **Invariant 3 — flow control is check-then-act.** The two windows are
+        /// signed and §6.9.1 forbids them going negative; if they do, it is the
+        /// **peer** that GOAWAYs us. Reading the window and consuming it are one
+        /// critical section here, so two handlers cannot both observe the same
+        /// room and both spend it. What is deliberately outside the section is
+        /// the *wait*: yielding while holding `mu` would keep the connection task
+        /// from ever delivering the WINDOW_UPDATE being waited for.
+        fn emit(f: *Framer, body: []const u8, end_stream: bool) Writer.Error!void {
+            const s = f.s;
+            var off: usize = 0;
+            var stall: Gate.Stall = .{};
+            while (off < body.len) {
+                var seen: u32 = undefined;
+                const taken: Taken = blk: {
+                    s.gate.lock();
+                    defer s.gate.unlock();
+                    seen = s.gate.ticket();
+                    break :blk s.sendData(f.id, body[off..], end_stream);
+                };
+                switch (taken) {
+                    .some => |n| {
+                        off += n;
+                        f.data_sent = true;
+                        stall = .{}; // the stream moved: a new wait, a new clock
+                    },
+                    .none => waitForPeer(s, seen, &stall) catch |err| switch (err) {
+                        error.Closed => return f.die(.close),
+                        // The handler was canceled waiting for credit, or the
+                        // peer granted none for `stall_timeout_ms`. Part of the
+                        // response is on the wire: end just this stream
+                        // (§5.4.2), the connection stays.
+                        error.Canceled, error.Stalled => {
+                            s.gate.lock();
+                            defer s.gate.unlock();
+                            return f.die(s.abort(f.id, .canceled));
+                        },
+                    },
+                    .gone => return f.die(.keep),
+                    .closed => return f.die(.close),
+                }
+            }
+            if (end_stream and body.len == 0) {
+                // Post-flush: the last real DATA frame is long gone, so
+                // END_STREAM needs a frame of its own.
+                s.gate.lock();
+                defer s.gate.unlock();
+                switch (s.sendEnd(f.id)) {
+                    .ok => {},
+                    .gone => return f.die(.keep),
+                    .closed => return f.die(.close),
+                }
+            }
+        }
+
+        /// The handler is done and `ResponseWriter.end` has run: release the
+        /// held frames with END_STREAM in the one place §8.1 allows it.
+        ///
+        /// §8.1: END_STREAM belongs on the LAST thing sent. With a trailer
+        /// section that is the trailing HEADERS frame — never the response
+        /// HEADERS, and never the final DATA frame. Getting this wrong loses the
+        /// trailers *silently*: measured against curl 8.18/nghttp2 1.68, a peer
+        /// that already saw END_STREAM discards the later HEADERS frame and
+        /// still reports the transfer as successful, so nothing but an explicit
+        /// "were the trailers surfaced?" check catches it.
+        fn finish(f: *Framer) Disposition {
+            if (f.dead) return f.disp;
+            // `ResponseWriter.end` always terminates a chunked body (0-chunk +
+            // the blank line), so by now the decoder must have reached the end
+            // of the staged message. If it has not, the staged framing and this
+            // decoder disagree and the body would be silently truncated — kill
+            // the stream instead of shipping a short body as a complete one.
+            if (f.chunked and f.cstate != .done) {
+                if (f.headers_sent) {
+                    f.s.gate.lock();
+                    defer f.s.gate.unlock();
+                    return f.s.abort(f.id, .internal);
+                }
+                return respondError(f.s, f.id, 500);
+            }
+            const has_trailers = f.trailers.items.len != 0;
+            if (!f.headers_sent) {
+                f.sendHead(f.held.items.len == 0 and !has_trailers) catch return f.disp;
+            }
+            if (f.held.items.len != 0) {
+                f.emit(f.held.items, !has_trailers) catch return f.disp;
+                f.held.clearRetainingCapacity();
+            } else if (!has_trailers and f.data_sent) {
+                f.emit("", true) catch return f.disp;
+            }
+            if (has_trailers) {
+                // **Invariant 1** again: the trailer block is a second edit to
+                // the same dynamic table.
+                f.s.gate.lock();
+                defer f.s.gate.unlock();
+                switch (f.s.sendFields(f.id, f.trailers.items, true)) {
+                    .ok => {},
+                    .gone => return .keep,
+                    .closed => return .close,
+                }
+            }
+            return .keep;
+        }
+    };
+
+    // ── the request side: the incremental body ──────────────────────────────────
+
+    /// The handler-facing request body on the streaming surface (§8.1 read
+    /// side): DATA frames as they land, rather than after the last one.
+    ///
+    /// Reads block only while nothing has arrived — pumping the connection,
+    /// which advances every other stream and keeps the response side live —
+    /// and end at END_STREAM, never at a lull in the DATA frames. Taking octets
+    /// is what returns their §6.9 window credit (`Session.credit`), so unread
+    /// octets cannot outgrow the advertised receive window however slowly the
+    /// handler reads. `Options.max_body_bytes` still bounds the whole body, the
+    /// way `RequestBody.Capped` does it on the h1 chunked path: the read fails
+    /// once it is crossed, and `serveJob` turns that into a 413 when nothing has
+    /// been sent yet.
+    const StreamBody = struct {
+        s: *Session,
+        id: StreamId,
+        arena: Allocator,
+        /// Set by `serveJob` before the handler runs: where the trailer section
+        /// is deposited once the body ends, so `Request.trailer` /
+        /// `iterateTrailers` are the same surface on both protocols.
+        req: ?*Server.Request = null,
+        trailers_done: bool = false,
+        /// Declared `content-length` still owed (§8.1.1); null = none declared.
+        remaining: ?u64,
+        /// `max_body_bytes` still allowed; null = unlimited.
+        budget: ?u64,
+        /// The cap was crossed — `serveJob` answers 413 rather than 500.
+        exceeded: bool = false,
+        /// A staging copy of the octets handed over. The handler's sink can
+        /// re-enter `pump` (an echo handler writes into the response framer,
+        /// which pumps when the send window shuts), and a slice into the job's
+        /// body would not survive that: `onData` may append to — and therefore
+        /// reallocate — the very buffer we would be copying out of.
+        scratch: []u8,
+        reader: Reader,
+
+        const InitOptions = struct {
+            content_length: ?u64,
+            budget: ?u64,
+            buffer: []u8,
+            scratch: []u8,
+        };
+
+        fn init(s: *Session, id: StreamId, arena: Allocator, opts: InitOptions) StreamBody {
+            return .{
+                .s = s,
+                .id = id,
+                .arena = arena,
+                .remaining = opts.content_length,
+                .budget = opts.budget,
+                .scratch = opts.scratch,
+                .reader = .{
+                    .vtable = &.{ .stream = streamFn, .readVec = refillReadVec },
+                    .buffer = opts.buffer,
+                    .seek = 0,
+                    .end = 0,
+                },
+            };
+        }
+
+        const Step = enum { copied, wait, eof, fail, exceeded };
+
+        fn streamFn(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+            const b: *StreamBody = @alignCast(@fieldParentPtr("reader", r));
+            // Every call returns as soon as it copied something, so one call is
+            // one wait: its clock starts at the first `waitForPeer`.
+            var stall: Gate.Stall = .{};
+            while (true) {
+                var n: usize = 0;
+                var seen: u32 = undefined;
+                // **Invariants 4+5**: the `*Job` is re-derived under `mu` and
+                // never leaves this section — `onData` may append to (and so
+                // reallocate) `job.body` from the connection task at any moment,
+                // and the map rehashes when a new stream is admitted.
+                const step: Step = blk: {
+                    b.s.gate.lock();
+                    defer b.s.gate.unlock();
+                    seen = b.s.gate.ticket();
+                    const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
+                    if (job.rst) break :blk .fail;
+                    const src = limit.sliceConst(job.unread());
+                    if (src.len != 0) {
+                        n = @min(src.len, b.scratch.len);
+                        if (b.budget) |left| {
+                            if (n > left) break :blk .exceeded;
+                            b.budget = left - n;
+                        }
+                        if (b.remaining) |rem| {
+                            // §8.1.1: more DATA than the declared content-length.
+                            if (n > rem) break :blk .fail;
+                            b.remaining = rem - n;
+                        }
+                        @memcpy(b.scratch[0..n], src[0..n]);
+                        break :blk .copied;
+                    }
+                    // Only END_STREAM ends the body — a lull in the DATA frames
+                    // does not, and neither does a trailer section that has not
+                    // landed.
+                    if (job.complete) {
+                        b.materializeTrailers();
+                        if (b.remaining) |rem| {
+                            // §8.1.1: fewer DATA octets than the declared length.
+                            if (rem != 0) break :blk .fail;
+                        }
+                        break :blk .eof;
+                    }
+                    break :blk .wait;
+                };
+                switch (step) {
+                    .fail => return error.ReadFailed,
+                    .exceeded => {
+                        b.exceeded = true;
+                        return error.ReadFailed;
+                    },
+                    .eof => return error.EndOfStream,
+                    // Canceled and Stalled too: `Reader.Error` cannot carry them.
+                    // The job's body is then unread, and `finishJob` resets the
+                    // stream.
+                    .wait => waitForPeer(b.s, seen, &stall) catch return error.ReadFailed,
+                    .copied => {
+                        // Outside the lock on purpose: this write can re-enter
+                        // the connection through `Framer` (see `scratch`), which
+                        // takes `mu` for itself.
+                        try w.writeAll(b.scratch[0..n]);
+                        b.s.gate.lock();
+                        defer b.s.gate.unlock();
+                        const jp = b.s.jobs.getPtr(b.id) orelse return error.ReadFailed;
+                        // Reclaims the consumed prefix so a long upload does not
+                        // accumulate behind the cursor (`Job.consume`).
+                        jp.consume(n);
+                        b.s.credit(b.id, n);
+                        return n;
+                    },
+                }
+            }
+        }
+
+        /// Re-serialize the request's trailer HEADERS frame as the raw CRLF
+        /// block `Request.trailer` reads — the same representation the buffered
+        /// surface builds, just built at the moment the trailers are known.
+        fn materializeTrailers(b: *StreamBody) void {
+            if (b.trailers_done) return;
+            b.trailers_done = true;
+            const req = b.req orelse return;
+            const job = b.s.jobs.getPtr(b.id) orelse return;
+            const hl = job.trailers orelse return;
+            var tb: Writer.Allocating = .init(b.arena);
+            for (hl.fields) |f|
+                tb.writer.print("{s}: {s}\r\n", .{ f.name, f.value }) catch return;
+            req.trailer_block = tb.written();
+        }
+    };
+
     // ── the seam: what HTTP/2 does for the code above ────────────────────
     //
     // Everything the request and response code asks of the framing. Each is
     // called with the lock held; none waits for the peer.
 
-    const protocol: Server.Request.Protocol = .h2;
-
     /// A head or a trailer section.
-    fn sendFields(s: *Session, id: u31, fields: []const hpack.Field, end_stream: bool) Sent {
+    pub fn sendFields(s: *Session, id: u31, fields: []const hpack.Field, end_stream: bool) Sent {
         s.conn.sendHeaders(&s.wire, id, fields, end_stream) catch |err| switch (err) {
             error.OutOfMemory => return .closed,
             else => return .gone, // stream reset by the peer meanwhile
@@ -2535,7 +3148,7 @@ const Session = struct {
     /// than the connection window, which needs `response_buffer_size` above
     /// the body size — see the test "the connection window bounds two
     /// concurrent senders", which is built specifically to reach it.
-    fn sendData(s: *Session, id: u31, bytes: []const u8, end_stream: bool) Taken {
+    pub fn sendData(s: *Session, id: u31, bytes: []const u8, end_stream: bool) Taken {
         if (s.jobs.getPtr(id)) |job| {
             if (job.rst) return .gone;
         }
@@ -2559,14 +3172,14 @@ const Session = struct {
     }
 
     /// The end of a response whose last octets are gone already.
-    fn sendEnd(s: *Session, id: u31) Sent {
+    pub fn sendEnd(s: *Session, id: u31) Sent {
         s.conn.sendData(&s.wire, id, "", true) catch return .gone;
         s.stageWire() catch return .closed;
         return .ok;
     }
 
     /// A short answer of the server's own, whole.
-    fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
+    pub fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
         s.conn.sendHeaders(&s.wire, id, fields, false) catch return .keep; // stream gone (reset) or overloaded
         s.conn.sendData(&s.wire, id, body, true) catch {
             // No window even for the reason text: abort the stream instead.
@@ -2576,7 +3189,7 @@ const Session = struct {
         return .keep;
     }
 
-    fn abort(s: *Session, id: u31, why: Abort) Disposition {
+    pub fn abort(s: *Session, id: u31, why: Abort) Disposition {
         switch (why) {
             .malformed => {
                 s.conn.sendRstStream(&s.wire, id, .protocol_error) catch return .keep;
@@ -2595,20 +3208,20 @@ const Session = struct {
     }
 
     /// The connection ends after what it has: a response asked for it.
-    fn goAway(s: *Session) void {
+    pub fn goAway(s: *Session) void {
         s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
         s.flushWire() catch {};
     }
 
     /// The 413 for a body over the cap is out. The rest of that body still
     /// holds the connection's window, so the connection goes, as on h1.
-    fn overCap(s: *Session, _: u31) Disposition {
+    pub fn overCap(s: *Session, _: u31) Disposition {
         s.goAway();
         return .close;
     }
 
     /// The handler is done with a request that is still arriving (§8.1).
-    fn stopReading(s: *Session, id: u31) void {
+    pub fn stopReading(s: *Session, id: u31) void {
         s.conn.sendRstStream(&s.wire, id, .no_error) catch {};
         s.flushWire() catch {};
     }
@@ -2617,645 +3230,28 @@ const Session = struct {
     /// (Go closes the connection after GOAWAY instead of waiting on the peer).
     /// A connection served over a BYO transport has no control: there the task
     /// leaves at the next frame, or when its read times out.
-    fn wakeOwner(s: *Session) void {
+    pub fn wakeOwner(s: *Session) void {
         if (s.opts.control) |c| c.wakeRead();
     }
 
-    fn countRequest(s: *Session) void {
+    pub fn countRequest(s: *Session) void {
         if (s.opts.control) |c| _ = c.requests.fetchAdd(1, .monotonic);
     }
 
-    fn server(s: *Session) ?*Server {
+    pub fn server(s: *Session) ?*Server {
         return if (s.opts.control) |c| c.server else null;
     }
 
     /// Only the single-task engine: with a dispatcher the connection task
     /// cannot push for a worker's stream.
-    fn canDetach(s: *const Session) bool {
+    pub fn canDetach(s: *const Session) bool {
         return !s.gate.threaded;
     }
 
     /// The response of `id` stays open for `Detached`.
-    fn detach(s: *Session, id: u31) bool {
+    pub fn detach(s: *Session, id: u31) bool {
         s.detached.append(s.gpa, id) catch return false;
         return true;
-    }
-};
-
-/// Cap on one line of the staged chunked framing (a chunk-size line or a
-/// trailer field): the cap is here so that a framing bug cannot become
-/// unbounded growth. (Its companion `max_staged_head` went away with the
-/// staged head itself -- the response head now crosses as fields, bounded by
-/// `ResponseWriter`'s own `max_response_headers`.)
-const max_staged_line = 4096;
-
-// ── the response side: one engine, streaming ────────────────────────────────
-
-/// Re-frames the HTTP/1.1 response `ResponseWriter` produces into HTTP/2
-/// frames **while it is being produced** — a `std.Io.Writer` the response
-/// writer drains into, instead of the `Writer.Allocating` it used to fill.
-///
-/// ## Why this shape, and what the alternatives would have cost
-///
-/// The old path staged the whole HTTP/1.1 response in memory, waited for the
-/// handler to return, and re-framed it. That staging is what buys h2 every
-/// h1 response feature for free — gzip, ranges, conditional requests,
-/// content negotiation, the response-trailer surface are each written once,
-/// against `ResponseWriter`, and none of them knows which protocol it is on.
-/// What it costs is that no byte can leave before the last byte is written,
-/// so an unbounded response has to fit in memory first.
-///
-/// The transformation here is the SAME one, moved from "after" to "during":
-/// an HTTP/1.1 response is self-describing, so re-framing it as a pipe needs
-/// nothing that re-framing it from a buffer did not already need. That is
-/// the entire argument for this design — there is exactly ONE response path,
-/// not a streaming one beside a buffered one, so no `ResponseWriter` feature
-/// can quietly work on one and not the other, and neither can rot.
-///
-/// The two alternatives, and their price:
-///   * **A streaming-only second handler type** taking an h2-native writer.
-///     It never has to parse anything, which is genuinely simpler — but
-///     every `ResponseWriter` feature would then be either reimplemented
-///     against it or missing from it, and the two would drift on exactly the
-///     details (framing, END_STREAM placement, trailer rules) where drift is
-///     silent rather than loud.
-///   * **Teaching `ResponseWriter` an h2 framing mode**, so no HTTP/1.1
-///     bytes are generated at all. Less work at runtime, and no parser — but
-///     it puts a protocol branch through the one type every h1 handler and
-///     all 373 tests already run through, and it inverts the module's
-///     layering: `Server.zig` would have to know about HPACK.
-///
-/// ## Framing: one frame of lookahead, in two places
-///
-/// So that a response fitting the `ResponseWriter` buffer is framed
-/// BYTE-IDENTICALLY to the old staging path — HEADERS, then one DATA frame
-/// carrying END_STREAM — while a longer one streams:
-///   * the response HEADERS frame is withheld until either the first body
-///     octet (it then goes out **without** END_STREAM) or `finish` (it then
-///     carries END_STREAM, when there is neither body nor trailer section);
-///   * up to `hold_cap` body octets are withheld, so END_STREAM can ride the
-///     final DATA frame rather than needing an empty one behind it (§8.1).
-///
-/// `interface.flush` — what a handler calls to push an SSE event out — is
-/// the deliberate exception: it releases the held octets, and pays for it
-/// with one empty END_STREAM DATA frame at the end of the response.
-const Framer = struct {
-    s: *Session,
-    id: u31,
-    /// Request-scoped; holds the HPACK field names/values until they are
-    /// encoded, the framer's own interface buffer, and every list below --
-    /// nothing in a framer outlives its request, so nothing needs an
-    /// allocator that does.
-    arena: Allocator,
-    hold_cap: usize,
-    /// Backs the `:status` field's value until `sendHead` encodes it.
-    status_buf: [5]u8 = undefined,
-    /// Backs the `content-length` value until `sendHead` encodes it.
-    clen_buf: [20]u8 = undefined,
-
-    /// Set once the head has crossed as fields; body octets may follow.
-    head_done: bool = false,
-    /// Parsed response fields, waiting for `sendHead`.
-    fields: std.ArrayList(hpack.Field) = .empty,
-    headers_sent: bool = false,
-    /// The staged response uses chunked framing (declared trailers, gzip, or
-    /// a body that outgrew the `ResponseWriter` buffer).
-    chunked: bool = false,
-    /// Body octets withheld so END_STREAM can ride the last DATA frame.
-    held: std.ArrayList(u8) = .empty,
-    data_sent: bool = false,
-    /// The staged trailer section, as h2 fields (§8.1).
-    trailers: std.ArrayList(hpack.Field) = .empty,
-
-    // Chunked-decoder state (push mode: the pull-mode `h1.ChunkedReader`
-    // needs a reader to pull from, and the whole point here is that there is
-    // no complete buffer to give it).
-    cstate: enum { size, data, data_crlf, trailer, done } = .size,
-    cleft: usize = 0,
-    crlf_seen: u8 = 0,
-    line: std.ArrayList(u8) = .empty,
-
-    /// Sticky: nothing more may be sent on this stream. `disp` is what
-    /// `serveJob` should return.
-    dead: bool = false,
-    disp: Disposition = .keep,
-    interface: Writer,
-
-    const InitOptions = struct { hold_cap: usize, buffer: []u8 };
-
-    fn init(s: *Session, id: u31, arena: Allocator, opts: InitOptions) Framer {
-        return .{
-            .s = s,
-            .id = id,
-            .arena = arena,
-            .hold_cap = opts.hold_cap,
-            .interface = .{
-                .vtable = &.{ .drain = drainFn, .flush = flushFn },
-                .buffer = opts.buffer,
-            },
-        };
-    }
-
-    /// The response head reaches the framer as fields: the handler's writer
-    /// calls `sinkPut` per field and `sinkHeadDone` at the end, and no HTTP/1.1
-    /// text is produced or parsed anywhere on the way.
-    fn sink(f: *Framer) Server.ResponseWriter.FieldSink {
-        return .{ .ctx = f, .put = sinkPut, .head_done = sinkHeadDone };
-    }
-
-    fn sinkPut(ctx: *anyopaque, name: []const u8, value: []const u8) Writer.Error!void {
-        const f: *Framer = @ptrCast(@alignCast(ctx));
-        // §8.2.2: connection-specific headers never cross into h2.
-        if (isConnectionSpecific(name)) return;
-        // §8.2.1 is settled before a field reaches here, by construction rather
-        // than by re-walking every octet of every field of every response (a
-        // check here measured 600 instructions per response -- 4% of the whole
-        // h2 path -- to re-answer a question with two known answers):
-        //
-        //   * names: `setHeader` is the only way into the header table and
-        //     rejects anything that is not a token; `ResponseWriter.lowerName`
-        //     lowercases what it hands over. The rest are literals in this file.
-        //   * values: `setHeader` rejects CR/LF/NUL/control bytes at set time, `checkedOptions`
-        //     holds `server_name` once per connection, and the others are
-        //     generated here (the date, the content-length digits).
-        //
-        // The assert is what keeps that a fact rather than a belief: it runs in
-        // Debug and ReleaseSafe, which is what the test suite and the gate build,
-        // so a new path that forwards a field from somewhere else trips it there
-        // instead of putting it on the wire.
-        // The assert is what keeps that a fact rather than a belief: it runs in
-        // Debug and ReleaseSafe, which is what the test suite and the gate build,
-        // so a new path that forwards a field from somewhere else trips it there
-        // instead of putting it on the wire. In ReleaseFast the whole block is
-        // gone -- measured at 15 instructions per response, inside the
-        // instrument's own noise.
-        if (std.debug.runtime_safety) {
-            for (name) |c| std.debug.assert(!std.ascii.isUpper(c) and h1.isTchar(c));
-            std.debug.assert(h1.isValidFieldValue(value));
-        }
-        f.fields.append(f.arena, .{ .name = name, .value = value }) catch
-            return f.die(.close);
-    }
-
-    fn sinkHeadDone(
-        ctx: *anyopaque,
-        status: u16,
-        chunked: bool,
-        content_length: ?u64,
-    ) Writer.Error!void {
-        const f: *Framer = @ptrCast(@alignCast(ctx));
-        if (f.dead) return error.WriteFailed;
-        f.chunked = chunked;
-        f.fields.items[0].value = std.mem.print(&f.status_buf, "{d}", .{status}) catch
-            return f.die(.close);
-        if (content_length) |n| {
-            const text = std.mem.print(&f.clen_buf, "{d}", .{n}) catch
-                return f.die(.close);
-            f.fields.append(f.arena, .{ .name = "content-length", .value = text }) catch
-                return f.die(.close);
-        }
-        f.head_done = true;
-    }
-
-    fn drainFn(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
-        const f: *Framer = @alignCast(@fieldParentPtr("interface", w));
-        const buffered = w.buffer[0..w.end];
-        w.end = 0;
-        try f.feed(buffered);
-        var consumed: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try f.feed(d);
-            consumed += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try f.feed(last);
-        consumed += last.len * splat;
-        return consumed;
-    }
-
-    /// A handler-driven flush (`ResponseWriter.flush`: SSE, long poll,
-    /// progressive output) means "these bytes must reach the client now", so
-    /// the held DATA frame goes out too — the one case where END_STREAM
-    /// cannot ride the last body frame and gets an empty one of its own.
-    fn flushFn(w: *Writer) Writer.Error!void {
-        const f: *Framer = @alignCast(@fieldParentPtr("interface", w));
-        try Writer.defaultFlush(w);
-        if (f.held.items.len != 0) {
-            try f.emit(f.held.items, false);
-            f.held.clearRetainingCapacity();
-        }
-    }
-
-    /// Mark the stream unusable and report it to `ResponseWriter` as a write
-    /// failure, which is how the handler learns to stop.
-    fn die(f: *Framer, disp: Disposition) Writer.Error {
-        if (!f.dead) {
-            f.dead = true;
-            f.disp = disp;
-        }
-        return error.WriteFailed;
-    }
-
-    /// Body octets only. The head never comes through here: the writer hands it
-    /// over as fields (`sinkPut`/`sinkHeadDone`) before any body byte drains, so
-    /// what arrives is either the body itself or, when the response is chunked,
-    /// the body inside chunked framing that this strips back off.
-    fn feed(f: *Framer, bytes: []const u8) Writer.Error!void {
-        if (f.dead) return error.WriteFailed;
-        // A body before a head would mean a `ResponseWriter` that drained
-        // without calling `writeHead`, which it does not do.
-        std.debug.assert(f.head_done);
-        var rest = bytes;
-        while (rest.len != 0) {
-            if (!f.chunked) {
-                try f.push(rest);
-                return;
-            }
-            rest = try f.feedChunked(rest);
-        }
-    }
-
-    /// One step of the push-mode chunked decoder; returns the unconsumed
-    /// tail. Chunk payload becomes DATA, the trailer section becomes h2
-    /// trailer fields (§8.1).
-    fn feedChunked(f: *Framer, bytes: []const u8) Writer.Error![]const u8 {
-        switch (f.cstate) {
-            .size, .trailer => {
-                const nl = std.mem.findScalar(u8, bytes, '\n') orelse {
-                    try f.appendLine(bytes);
-                    return "";
-                };
-                try f.appendLine(bytes[0 .. nl + 1]);
-                const rest = bytes[nl + 1 ..];
-                const line = std.mem.trimEnd(u8, f.line.items, "\r\n");
-                defer f.line.clearRetainingCapacity();
-                if (f.cstate == .size) {
-                    if (line.len == 0) return rest; // tolerate a stray CRLF
-                    const end = std.mem.findScalar(u8, line, ';') orelse line.len;
-                    const n = std.fmt.parseInt(usize, line[0..end], 16) catch
-                        return f.die(.close);
-                    if (n == 0) {
-                        f.cstate = .trailer; // the last-chunk line
-                    } else {
-                        f.cleft = n;
-                        f.cstate = .data;
-                    }
-                } else if (line.len == 0) {
-                    f.cstate = .done; // blank line: end of the trailer section
-                } else {
-                    const colon = std.mem.findScalar(u8, line, ':') orelse
-                        return f.die(.close);
-                    // The names were already vetted by `ResponseWriter`'s
-                    // trailer filter (RFC 9110 §6.5.1 + the `Trailer`
-                    // advert), which is also what keeps a pseudo-header out
-                    // of this block — `:`-prefixed names never make it into
-                    // the staged response at all.
-                    const name = std.ascii.allocLowerString(
-                        f.arena,
-                        std.mem.trim(u8, line[0..colon], " \t"),
-                    ) catch return f.die(.close);
-                    const value = f.arena.dupe(
-                        u8,
-                        std.mem.trim(u8, line[colon + 1 ..], " \t"),
-                    ) catch return f.die(.close);
-                    f.trailers.append(f.arena, .{ .name = name, .value = value }) catch
-                        return f.die(.close);
-                }
-                return rest;
-            },
-            .data => {
-                const n = @min(f.cleft, bytes.len);
-                try f.push(bytes[0..n]);
-                f.cleft -= n;
-                if (f.cleft == 0) f.cstate = .data_crlf;
-                return bytes[n..];
-            },
-            .data_crlf => {
-                const n = @min(@as(usize, 2 - f.crlf_seen), bytes.len);
-                f.crlf_seen += @intCast(n);
-                if (f.crlf_seen == 2) {
-                    f.crlf_seen = 0;
-                    f.cstate = .size;
-                }
-                return bytes[n..];
-            },
-            .done => return "", // nothing follows the trailer section
-        }
-    }
-
-    fn appendLine(f: *Framer, bytes: []const u8) Writer.Error!void {
-        f.line.appendSlice(f.arena, bytes) catch return f.die(.close);
-        if (f.line.items.len > max_staged_line) return f.die(.close);
-    }
-
-    /// Body octets, framing already stripped: everything above `hold_cap`
-    /// goes to the wire now, the tail waits for END_STREAM.
-    fn push(f: *Framer, bytes: []const u8) Writer.Error!void {
-        if (bytes.len == 0) return;
-        if (!f.headers_sent) try f.sendHead(false); // a body exists: no END_STREAM
-        if (f.held.items.len + bytes.len <= f.hold_cap) {
-            f.held.appendSlice(f.arena, bytes) catch return f.die(.close);
-            return;
-        }
-        if (f.held.items.len != 0) {
-            try f.emit(f.held.items, false);
-            f.held.clearRetainingCapacity();
-        }
-        if (bytes.len > f.hold_cap) {
-            const n = bytes.len - f.hold_cap;
-            try f.emit(bytes[0..n], false);
-            f.held.appendSlice(f.arena, bytes[n..]) catch return f.die(.close);
-        } else {
-            f.held.appendSlice(f.arena, bytes) catch return f.die(.close);
-        }
-    }
-
-    /// **Invariant 1 — stateful HPACK.** The encoder's dynamic table is
-    /// connection-global and every emitted block is an *edit* to it, so the
-    /// encode, the append to `wire` and the flush are ONE critical section.
-    /// Split them across two threads and each block is still individually
-    /// well-formed while referring to a table state the peer never reached:
-    /// silent corruption of somebody else's headers, not a crash. (Splitting
-    /// only the flush out would be safe — `wire` stays FIFO — but is not
-    /// The flush belongs in the same section for a second, independent
-    /// reason (**invariant 2**): `flushWire` is itself a read-then-clear of
-    /// the shared `wire`, so two unlocked flushers can both observe the same
-    /// staged bytes and write them twice. ⚠ Measured: moving *only* the
-    /// flush out of this section did NOT fail the suite in a full run — the
-    /// window is a memcpy wide. Treat that as a known blind spot, not as
-    /// evidence the split is safe.
-    fn sendHead(f: *Framer, end_stream: bool) Writer.Error!void {
-        f.s.gate.lock();
-        defer f.s.gate.unlock();
-        switch (f.s.sendFields(f.id, f.fields.items, end_stream)) {
-            .ok => f.headers_sent = true,
-            .gone => return f.die(.keep),
-            .closed => return f.die(.close),
-        }
-    }
-
-    /// Put `body` on the wire as DATA under §5.2 flow control: send what the
-    /// connection + stream windows allow (`Session.sendData`), and when both
-    /// are shut keep reading the connection until a WINDOW_UPDATE opens room.
-    ///
-    /// The pump is what makes bidirectional streaming work: a handler
-    /// blocked writing its response keeps the receive side live, so the
-    /// request body it is also reading continues to arrive.
-    /// **Invariant 3 — flow control is check-then-act.** The two windows are
-    /// signed and §6.9.1 forbids them going negative; if they do, it is the
-    /// **peer** that GOAWAYs us. Reading the window and consuming it are one
-    /// critical section here, so two handlers cannot both observe the same
-    /// room and both spend it. What is deliberately outside the section is
-    /// the *wait*: yielding while holding `mu` would keep the connection task
-    /// from ever delivering the WINDOW_UPDATE being waited for.
-    fn emit(f: *Framer, body: []const u8, end_stream: bool) Writer.Error!void {
-        const s = f.s;
-        var off: usize = 0;
-        var stall: Gate.Stall = .{};
-        while (off < body.len) {
-            var seen: u32 = undefined;
-            const taken: Taken = blk: {
-                s.gate.lock();
-                defer s.gate.unlock();
-                seen = s.gate.ticket();
-                break :blk s.sendData(f.id, body[off..], end_stream);
-            };
-            switch (taken) {
-                .some => |n| {
-                    off += n;
-                    f.data_sent = true;
-                    stall = .{}; // the stream moved: a new wait, a new clock
-                },
-                .none => s.waitForPeer(seen, &stall) catch |err| switch (err) {
-                    error.Closed => return f.die(.close),
-                    // The handler was canceled waiting for credit, or the
-                    // peer granted none for `stall_timeout_ms`. Part of the
-                    // response is on the wire: end just this stream
-                    // (§5.4.2), the connection stays.
-                    error.Canceled, error.Stalled => {
-                        s.gate.lock();
-                        defer s.gate.unlock();
-                        return f.die(s.abort(f.id, .canceled));
-                    },
-                },
-                .gone => return f.die(.keep),
-                .closed => return f.die(.close),
-            }
-        }
-        if (end_stream and body.len == 0) {
-            // Post-flush: the last real DATA frame is long gone, so
-            // END_STREAM needs a frame of its own.
-            s.gate.lock();
-            defer s.gate.unlock();
-            switch (s.sendEnd(f.id)) {
-                .ok => {},
-                .gone => return f.die(.keep),
-                .closed => return f.die(.close),
-            }
-        }
-    }
-
-    /// The handler is done and `ResponseWriter.end` has run: release the
-    /// held frames with END_STREAM in the one place §8.1 allows it.
-    ///
-    /// §8.1: END_STREAM belongs on the LAST thing sent. With a trailer
-    /// section that is the trailing HEADERS frame — never the response
-    /// HEADERS, and never the final DATA frame. Getting this wrong loses the
-    /// trailers *silently*: measured against curl 8.18/nghttp2 1.68, a peer
-    /// that already saw END_STREAM discards the later HEADERS frame and
-    /// still reports the transfer as successful, so nothing but an explicit
-    /// "were the trailers surfaced?" check catches it.
-    fn finish(f: *Framer) Disposition {
-        if (f.dead) return f.disp;
-        // `ResponseWriter.end` always terminates a chunked body (0-chunk +
-        // the blank line), so by now the decoder must have reached the end
-        // of the staged message. If it has not, the staged framing and this
-        // decoder disagree and the body would be silently truncated — kill
-        // the stream instead of shipping a short body as a complete one.
-        if (f.chunked and f.cstate != .done) {
-            if (f.headers_sent) {
-                f.s.gate.lock();
-                defer f.s.gate.unlock();
-                return f.s.abort(f.id, .internal);
-            }
-            return f.s.respondError(f.id, 500);
-        }
-        const has_trailers = f.trailers.items.len != 0;
-        if (!f.headers_sent) {
-            f.sendHead(f.held.items.len == 0 and !has_trailers) catch return f.disp;
-        }
-        if (f.held.items.len != 0) {
-            f.emit(f.held.items, !has_trailers) catch return f.disp;
-            f.held.clearRetainingCapacity();
-        } else if (!has_trailers and f.data_sent) {
-            f.emit("", true) catch return f.disp;
-        }
-        if (has_trailers) {
-            // **Invariant 1** again: the trailer block is a second edit to
-            // the same dynamic table.
-            f.s.gate.lock();
-            defer f.s.gate.unlock();
-            switch (f.s.sendFields(f.id, f.trailers.items, true)) {
-                .ok => {},
-                .gone => return .keep,
-                .closed => return .close,
-            }
-        }
-        return .keep;
-    }
-};
-
-// ── the request side: the incremental body ──────────────────────────────────
-
-/// The handler-facing request body on the streaming surface (§8.1 read
-/// side): DATA frames as they land, rather than after the last one.
-///
-/// Reads block only while nothing has arrived — pumping the connection,
-/// which advances every other stream and keeps the response side live —
-/// and end at END_STREAM, never at a lull in the DATA frames. Taking octets
-/// is what returns their §6.9 window credit (`Session.credit`), so unread
-/// octets cannot outgrow the advertised receive window however slowly the
-/// handler reads. `Options.max_body_bytes` still bounds the whole body, the
-/// way `RequestBody.Capped` does it on the h1 chunked path: the read fails
-/// once it is crossed, and `serveJob` turns that into a 413 when nothing has
-/// been sent yet.
-const StreamBody = struct {
-    s: *Session,
-    id: u31,
-    arena: Allocator,
-    /// Set by `serveJob` before the handler runs: where the trailer section
-    /// is deposited once the body ends, so `Request.trailer` /
-    /// `iterateTrailers` are the same surface on both protocols.
-    req: ?*Server.Request = null,
-    trailers_done: bool = false,
-    /// Declared `content-length` still owed (§8.1.1); null = none declared.
-    remaining: ?u64,
-    /// `max_body_bytes` still allowed; null = unlimited.
-    budget: ?u64,
-    /// The cap was crossed — `serveJob` answers 413 rather than 500.
-    exceeded: bool = false,
-    /// A staging copy of the octets handed over. The handler's sink can
-    /// re-enter `pump` (an echo handler writes into the response framer,
-    /// which pumps when the send window shuts), and a slice into the job's
-    /// body would not survive that: `onData` may append to — and therefore
-    /// reallocate — the very buffer we would be copying out of.
-    scratch: []u8,
-    reader: Reader,
-
-    const InitOptions = struct {
-        content_length: ?u64,
-        budget: ?u64,
-        buffer: []u8,
-        scratch: []u8,
-    };
-
-    fn init(s: *Session, id: u31, arena: Allocator, opts: InitOptions) StreamBody {
-        return .{
-            .s = s,
-            .id = id,
-            .arena = arena,
-            .remaining = opts.content_length,
-            .budget = opts.budget,
-            .scratch = opts.scratch,
-            .reader = .{
-                .vtable = &.{ .stream = streamFn, .readVec = refillReadVec },
-                .buffer = opts.buffer,
-                .seek = 0,
-                .end = 0,
-            },
-        };
-    }
-
-    const Step = enum { copied, wait, eof, fail, exceeded };
-
-    fn streamFn(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
-        const b: *StreamBody = @alignCast(@fieldParentPtr("reader", r));
-        // Every call returns as soon as it copied something, so one call is
-        // one wait: its clock starts at the first `waitForPeer`.
-        var stall: Gate.Stall = .{};
-        while (true) {
-            var n: usize = 0;
-            var seen: u32 = undefined;
-            // **Invariants 4+5**: the `*Job` is re-derived under `mu` and
-            // never leaves this section — `onData` may append to (and so
-            // reallocate) `job.body` from the connection task at any moment,
-            // and the map rehashes when a new stream is admitted.
-            const step: Step = blk: {
-                b.s.gate.lock();
-                defer b.s.gate.unlock();
-                seen = b.s.gate.ticket();
-                const job = b.s.jobs.getPtr(b.id) orelse break :blk .fail;
-                if (job.rst) break :blk .fail;
-                const src = limit.sliceConst(job.unread());
-                if (src.len != 0) {
-                    n = @min(src.len, b.scratch.len);
-                    if (b.budget) |left| {
-                        if (n > left) break :blk .exceeded;
-                        b.budget = left - n;
-                    }
-                    if (b.remaining) |rem| {
-                        // §8.1.1: more DATA than the declared content-length.
-                        if (n > rem) break :blk .fail;
-                        b.remaining = rem - n;
-                    }
-                    @memcpy(b.scratch[0..n], src[0..n]);
-                    break :blk .copied;
-                }
-                // Only END_STREAM ends the body — a lull in the DATA frames
-                // does not, and neither does a trailer section that has not
-                // landed.
-                if (job.complete) {
-                    b.materializeTrailers();
-                    if (b.remaining) |rem| {
-                        // §8.1.1: fewer DATA octets than the declared length.
-                        if (rem != 0) break :blk .fail;
-                    }
-                    break :blk .eof;
-                }
-                break :blk .wait;
-            };
-            switch (step) {
-                .fail => return error.ReadFailed,
-                .exceeded => {
-                    b.exceeded = true;
-                    return error.ReadFailed;
-                },
-                .eof => return error.EndOfStream,
-                // Canceled and Stalled too: `Reader.Error` cannot carry them.
-                // The job's body is then unread, and `finishJob` resets the
-                // stream.
-                .wait => b.s.waitForPeer(seen, &stall) catch return error.ReadFailed,
-                .copied => {
-                    // Outside the lock on purpose: this write can re-enter
-                    // the connection through `Framer` (see `scratch`), which
-                    // takes `mu` for itself.
-                    try w.writeAll(b.scratch[0..n]);
-                    b.s.gate.lock();
-                    defer b.s.gate.unlock();
-                    const jp = b.s.jobs.getPtr(b.id) orelse return error.ReadFailed;
-                    // Reclaims the consumed prefix so a long upload does not
-                    // accumulate behind the cursor (`Job.consume`).
-                    jp.consume(n);
-                    b.s.credit(b.id, n);
-                    return n;
-                },
-            }
-        }
-    }
-
-    /// Re-serialize the request's trailer HEADERS frame as the raw CRLF
-    /// block `Request.trailer` reads — the same representation the buffered
-    /// surface builds, just built at the moment the trailers are known.
-    fn materializeTrailers(b: *StreamBody) void {
-        if (b.trailers_done) return;
-        b.trailers_done = true;
-        const req = b.req orelse return;
-        const job = b.s.jobs.getPtr(b.id) orelse return;
-        const hl = job.trailers orelse return;
-        var tb: Writer.Allocating = .init(b.arena);
-        for (hl.fields) |f|
-            tb.writer.print("{s}: {s}\r\n", .{ f.name, f.value }) catch return;
-        req.trailer_block = tb.written();
     }
 };
 
