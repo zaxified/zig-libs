@@ -6,9 +6,9 @@
 
 **Scope:** poc — nghttp3 1.20.0 (surveyed 2026-12-23); the contract with the transport, a session for both sides and the server side of a connection for the handlers of `http`; no listener, client or adapter for a real connection
 
-**Audit:** review none · mutation 2026-12-23 (945/976, 31 eq) · src a0159164255ae01c
+**Audit:** review none · mutation 2026-12-23 (1291/1348, 56 eq) · src 818580294e1c975c
 
-**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
+**Hardening:** fuzz 2026-12-23 (HTTP3_FUZZ: random plans of requests of both sides over both test transports, echoes, several waiting and stuck readers; 10,000 seeds, every label reached; `http3-session`: two sessions with drawn messages, cancels, slow readers, shutdown and close, or one session against bare octets cut anywhere and damaged, over both transports, 600,000 seeds, every label reached; `http3-server`: the server with its handlers one at a time in a drawn order, beside a client that cancels, stalls, drains and closes, over both transports, 40,000 seeds, every label reached) · ct n/a — holds no key or secret · panic 2026-12-23 (every octet and count of the peer ends in an error of the stream or connection, fuzzed; `unreachable` only where the length of our own buffer or the frame table excludes it; one assertion: `request` is a client's call)
 
 **Performance:** not measured
 
@@ -286,7 +286,7 @@ what it sends all the same nor its reset touches the response.
 
 `server_bench_test` (`HTTP3_SERVER_BENCH=<requests>`, ReleaseFast): the same handlers over HTTP/3 and over
 `http.h2_server`, no network, no cryptography, handlers from a queue on the thread of the owner, `smp_allocator`, best of
-five rounds. Measured 2026-12-24 **on a busy machine**; what one event costs is per push.
+five rounds. Measured 2026-12-23 **on a busy machine**; what one event costs is per push.
 
 | | HTTP/3 | HTTP/2 | ratio | allocations, HTTP/3 and HTTP/2 |
 |---|---|---|---|---|
@@ -481,6 +481,15 @@ over real sockets has to answer these.
 - **Mutation 2026-12-23, after the independent review** (delta: what its fixes changed in `session`): 48 generated
   mutants, 47 of 47 killed (2 of them by the time limit alone), 1 equivalent (`now` stored in `readBody`), 0 open.
 
+- **Mutation 2026-12-23, the server** (`server.zig`, `wipe.zig`, `Session.holdHeads`): 372 mutants, 346 killed, 25
+  equivalent, 1 open. The first run left 83 of 387 alive: statements that changed nothing are gone, and the calls of
+  `http.mux` have tests of their own. Open: a lock left out in `loseJob`, which only a race would show. Equivalent: calls
+  on a session that is closed (2); a net for requests `http.mux` would drop without a word, which it never does today
+  (3); a second look, wake, stop or empty hand-over (7); bounds `http` keeps before us (2); the end of reading, told to a
+  stream that has none (2); an arm behind clocks the server turns off (1); sizes of blocks and reads (3); a release of
+  lists that are empty (1); a phase entered in the turn that leaves (1); `head_since` of a stream whose head is whole,
+  and set back by a clock that never goes back (2); one dispatch with nobody waiting (1).
+
 **Anchor grade:** class B · oracle EXTERNAL
 
 ## What is deliberately not done
@@ -490,7 +499,7 @@ over real sockets has to answer these.
 
 ## Backlog / deferred
 
-- **Large responses cost mostly page faults** (2026-12-24): of the time of a 64 KiB response 66 % went to the kernel
+- **Large responses cost mostly page faults** (2026-12-23): of the time of a 64 KiB response 66 % went to the kernel
   (28 % under the growing of the staging block, 17 % under `sendData`, 14 % under `drive`), because a stream's staging
   block above 32 KiB is mapped and given back for each response: `std.heap.smp_allocator` passes such sizes on. Blocks
   the connection keeps while it is busy, or a chain of small ones, would end that. Keeping blocks needs a decision

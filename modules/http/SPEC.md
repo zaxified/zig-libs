@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-23 (1071/1203, 132 eq) · src df2ca5e1d00089ed
+**Audit:** review 2026-11-13 · mutation 2026-12-23 (1151/1289, 138 eq) · src 7daf8b43eb00036a
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -673,6 +673,10 @@ under *Anchoring*.
   by new assertions (the answers sent before the request is read keep their text: the 503 for no buffers, the 500 for
   unusable ones). Equivalent: `head_only` on the refusal of the asterisk-form under `CONNECT` (never a `HEAD`), and on the
   414 of a path that does not fit the buffer for dot segments (`checkOriginPath` bounds it first).
+- **Delta mutation 2026-12-23 of what `ServerConnection` of `http3` asked for** (a response left open while its request
+  arrives, `mux.answer`, padding given back, trimmed values, the stream error of an open response): 86 mutants, 80
+  killed, 6 equivalent, 0 open. The first runs left 19 alive; the window behind an open response got seven cases of its
+  own. Equivalent: a flush the end of the batch repeats (2), a check repeated behind the flush, credit of 0 octets (3).
 - **Delta mutation 2026-12-23 of the split into `mux.zig` and `h2_server.zig`** (the lines that were written or changed:
   `Gate`, `drain`, `checkHead`'s new option, admission, dispatch, detach, the once-per-connection checks, the end of a
   connection, the results of the seam functions on both sides): 129 mutants, 122 killed, 7 equivalent, 0 open. The first
