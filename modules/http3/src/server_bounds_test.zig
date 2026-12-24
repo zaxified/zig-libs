@@ -19,10 +19,15 @@ const post = harness.post;
 const Request = http.Server.Request;
 const ResponseWriter = http.Server.ResponseWriter;
 
+/// More than one stream can put anywhere while nobody reads: 32 KiB staged, the 16 KiB of a socket it
+/// may have alone, 2 KiB at the client, two buffers of 4 KiB in `http.mux`.
+const answer = 100_000;
+
 const Shared = struct {
     go: std.atomic.Value(bool) = .init(false),
     entered: std.atomic.Value(u32) = .init(0),
     left: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
     opened: std.ArrayList(u62) = .empty,
     gone: u32 = 0,
     streams: ?http.mux.Detached = null,
@@ -59,7 +64,8 @@ fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
         return rw.detach();
     }
     const x: [1000]u8 = @splat('x');
-    for (0..50) |_| try rw.writeAll(&x);
+    errdefer _ = s.failed.fetchAdd(1, .release);
+    for (0..answer / x.len) |_| try rw.writeAll(&x);
 }
 
 fn to(comptime p: []const u8) [4]@TypeOf(get[0]) {
@@ -105,9 +111,10 @@ test "answers nobody takes: a share for every stream, and no more than that abov
         r.h.end(.client).slow = 1 << 20;
         try r.run();
         for (ids) |id| {
-            try testing.expectEqual(@as(usize, 50_000), r.seen(id).body.items.len);
+            try testing.expectEqual(@as(usize, answer), r.seen(id).body.items.len);
             try testing.expect(r.seen(id).ended);
         }
+        try testing.expectEqual(@as(u32, 0), s.failed.load(.acquire));
         try r.empty();
     }
 }

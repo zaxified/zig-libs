@@ -310,10 +310,8 @@ pub fn ServerConnection(comptime T: type) type {
             c.leave();
             Core.drain(c);
             std.debug.assert(c.jobs.count() == 0);
-            for (c.outs.items) |o| {
-                o.deinit(c.gpa);
-                c.gpa.destroy(o);
-            }
+            // `leave` gave their blocks back, and nobody stages for a stream that ended.
+            for (c.outs.items) |o| c.gpa.destroy(o);
             c.outs.deinit(c.gpa);
             c.jobs.deinit(c.gpa);
             c.session.deinit();
@@ -537,19 +535,13 @@ pub fn ServerConnection(comptime T: type) type {
             if (!taken) {
                 list.deinit(c.gpa);
                 c.session.abort(q, sid, code.request_rejected);
-                if (c.find(id)) |o| if (!c.known(id)) c.lose(o);
+                // Also one of refused early data whose handler still runs: that is lost already.
+                if (c.find(id)) |o| c.lose(o);
                 return;
             }
             c.dispatch_due = true;
             c.admitted += 1;
             if (c.admitted >= c.opts.max_requests) c.beginDrain(q);
-        }
-
-        /// Whether `id` had a request before the one that was turned away.
-        fn known(c: *Self, id: u62) bool {
-            c.gate.lock();
-            defer c.gate.unlock();
-            return c.jobs.contains(id);
         }
 
         fn onLargeHead(c: *Self, q: *T, id: u62) void {
@@ -606,7 +598,6 @@ pub fn ServerConnection(comptime T: type) type {
             wipe.release(c.gpa, &o.sending);
             wipe.release(c.gpa, &o.send_tail);
             o.sent = 0;
-            o.send_head = 0;
             c.gate.lock();
             defer c.gate.unlock();
             c.end(o);
@@ -634,7 +625,6 @@ pub fn ServerConnection(comptime T: type) type {
             const staged = o.staged.items.len + o.tail.items.len;
             wipe.release(c.gpa, &o.staged);
             wipe.release(c.gpa, &o.tail);
-            o.head_len = 0;
             c.unhold(o, staged);
         }
 
@@ -1162,7 +1152,8 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// Behind what is staged already. Marks the record, not the owner.
         fn stage(c: *Self, o: *Out, bytes: []const u8) error{OutOfMemory}!void {
-            try wipe.ensureUnused(c.gpa, &o.staged, bytes.len, first_block);
+            // A response left open gives its block back when it is quiet, zeroed whole: a small one.
+            try wipe.ensureUnused(c.gpa, &o.staged, bytes.len, if (o.detached) 256 else first_block);
             o.staged.appendSliceAssumeCapacity(bytes);
             o.held += bytes.len;
             c.staged_total += bytes.len;

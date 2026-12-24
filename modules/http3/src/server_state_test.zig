@@ -833,6 +833,46 @@ test "a body the server collects has a minute between its octets" {
     }
 }
 
+test "trailers are octets too: the end may come a minute behind them" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = p.options(), .client = patient });
+        defer r.deinit();
+        const id = try r.request(&postTo("/up"), false);
+        try r.send(id, "x", false);
+        try r.wait(59 * second);
+        const q = r.h.t(.client);
+        // HEADERS, 6 octets: no dynamic table, one literal field "x: y".
+        try testing.expectEqual(@as(usize, 8), try q.write(id, "\x01\x06\x00\x00\x21x\x01y"));
+        try r.run();
+        try r.wait(59 * second);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        try q.finish(id);
+        try r.run();
+        try testing.expectEqualStrings("x", r.seen(id).body.items);
+        try testing.expectEqual(@as(u32, 1), p.left.load(.monotonic));
+    }
+}
+
+test "a connection that goes away under a response left open says that it is gone" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        {
+            var r: Rig(T) = undefined;
+            try r.init(.{ .options = p.options() });
+            defer r.deinit();
+            _ = try r.request(&to("/events"), true);
+            try r.run();
+            try testing.expectEqual(@as(usize, 1), p.opened.items.len);
+            try testing.expectEqual(@as(usize, 0), p.gone.items.len);
+        }
+        try testing.expectEqualSlices(u62, p.opened.items, p.gone.items);
+    }
+}
+
 test "a tunnel nobody uses for an hour stays" {
     inline for (both) |T| {
         var p: Probe = .{};
@@ -1113,6 +1153,8 @@ test "a drain from another task wakes the owner; a connection that was left is n
     r.conn.abandon();
     r.conn.close(r.h.t(.server), code.internal_error);
     try testing.expectEqual(.done, r.drive());
+    for (0..5) |_| _ = try r.h.turn();
+    try testing.expect(r.h.end(.client).closed == null);
     try testing.expectEqual(null, r.h.t(.server).close_code);
 }
 
@@ -1576,6 +1618,8 @@ test "memory runs out at every step: no leak, no hang, every handler returns" {
             const s = r.seen(id);
             if (s.ended and std.mem.startsWith(u8, s.fields.items, ":status: 200")) try testing.expectEqual(@as(usize, 60_000), s.body.items.len);
         }
+        // Nothing of any of them stays behind.
+        if (r.h.end(.client).closed == null) try testing.expectEqual(@as(usize, 0), r.conn.outs.items.len);
         if (!failing.has_induced_failure) break;
     } else return error.NeverSucceeds;
 }
@@ -1740,6 +1784,38 @@ test "calls of http.mux: the owner is woken for a stop, a kept response, and roo
         x.r.h.now += 61 * second;
         for (0..20) |_| _ = try x.r.turn();
         try testing.expectEqual(@as(?u62, code.request_cancelled), lost(x.client(full)));
+        try x.finish();
+        try x.r.empty();
+    }
+}
+
+test "calls of http.mux: a response given up under its handler has no clock any more" {
+    inline for (both) |T| {
+        var x: Calls(T) = undefined;
+        try x.init();
+        defer x.deinit();
+        const c = &x.r.conn;
+        const id = try x.open();
+        x.r.h.end(.client).read = false;
+        const body: [60_000]u8 = @splat('b');
+        for (0..20) |_| {
+            c.gate.lock();
+            const head = c.find(id).?.has_head or c.sendFields(id, &Calls(T).ok, false) == .ok;
+            const taken = c.sendData(id, &body, false);
+            c.gate.unlock();
+            try testing.expect(head);
+            for (0..20) |_| _ = try x.r.turn();
+            if (taken == .none) break;
+        } else return error.NoBound;
+        try testing.expect(c.nextDeadline() != null);
+        x.r.h.now += 61 * second;
+        try x.settle();
+        try testing.expect(c.jobs.contains(id));
+        try testing.expectEqual(@as(?u64, null), c.nextDeadline());
+        x.r.h.end(.client).read = true;
+        x.r.h.end(.client).slow = 1 << 20;
+        try x.settle();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(x.client(id)));
         try x.finish();
         try x.r.empty();
     }
