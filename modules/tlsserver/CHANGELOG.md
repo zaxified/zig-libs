@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **Fix:** `zeroize` of an allocator's empty block (`alloc(u8, 0)`) overflowed on its address in a build with safety checks. No caller in the module is known to pass one; the same code in `http` was reachable by a peer.
 - **2026-12-23** — **ADDITIVE:** `Server.setQuicTransportParameters(bytes)`: a QUIC connection's own transport parameters instead of the `Config`'s, set before the first `quicFeed`; `error.TransportParametersTooLate`, `error.TransportParametersTooLong` (over 65535 octets), `error.WrongTransport` on a TLS server. The bytes are borrowed until the ClientHello is answered. Nothing changes without the call. `SPEC.md` now says what a QUIC stack must take out of a `Server` and that it may be released at `handshake_done`; a test over the recorded Go sessions and two live Go cases hold it to that.
 - **2026-12-23** — **Fix:** `minOutputLen` did not count `Quic.transport_parameters`, so an output buffer of exactly that size could fail the handshake with `OutputFull` when they were long (short ones fit in the estimate's margin). It is larger by their length plus 4 now.
 - **2026-12-17** — NO CONSUMER-VISIBLE CHANGE: a test pins that, with `server_order` and no group in common, the server refuses with handshake_failure instead of asking for a group the client never listed.

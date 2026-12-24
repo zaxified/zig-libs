@@ -1256,8 +1256,9 @@ const Session = struct {
 
     /// A short answer of the server's own, whole.
     pub fn sendAnswer(s: *Session, id: u31, fields: []const hpack.Field, body: []const u8) Disposition {
-        s.conn.sendHeaders(&s.wire, id, fields, false) catch return .keep; // stream gone (reset) or overloaded
-        s.conn.sendData(&s.wire, id, body, true) catch {
+        // Stream gone (reset) or overloaded: nothing to do.
+        s.conn.sendHeaders(&s.wire, id, fields, body.len == 0) catch return .keep;
+        if (body.len != 0) s.conn.sendData(&s.wire, id, body, true) catch {
             // No window even for the reason text: abort the stream instead.
             s.conn.sendRstStream(&s.wire, id, .internal_error) catch {};
         };
@@ -1265,18 +1266,29 @@ const Session = struct {
         return .keep;
     }
 
+    /// What state a stream is in if it still takes a frame, or null: one that
+    /// is closed, by its two ends or by either side's RST_STREAM, takes none
+    /// (§5.1).
+    fn openStream(s: *const Session, id: u31) ?h2.StreamState {
+        const st = s.conn.stream(id) orelse return null;
+        return if (st.state == .closed) null else st.state;
+    }
+
     pub fn abort(s: *Session, id: u31, why: Abort) Disposition {
+        const state = s.openStream(id);
         switch (why) {
             .malformed => {
-                s.conn.sendRstStream(&s.wire, id, .protocol_error) catch return .keep;
+                if (state != null) s.conn.sendRstStream(&s.wire, id, .protocol_error) catch return .keep;
                 s.flushWire() catch return .close;
             },
             .internal => {
-                s.conn.sendRstStream(&s.wire, id, .internal_error) catch {};
+                // With our side ended the response is complete, and only the
+                // request still arrives: nothing failed (§8.1).
+                if (state) |st| s.conn.sendRstStream(&s.wire, id, if (st == .half_closed_local) .no_error else .internal_error) catch {};
                 s.flushWire() catch return .close;
             },
             .canceled => {
-                s.conn.sendRstStream(&s.wire, id, .cancel) catch {};
+                if (state != null) s.conn.sendRstStream(&s.wire, id, .cancel) catch {};
                 s.stageWire() catch return .close;
             },
         }
@@ -1298,7 +1310,7 @@ const Session = struct {
 
     /// The handler is done with a request that is still arriving (§8.1).
     pub fn stopReading(s: *Session, id: u31) void {
-        s.conn.sendRstStream(&s.wire, id, .no_error) catch {};
+        if (s.openStream(id) != null) s.conn.sendRstStream(&s.wire, id, .no_error) catch {};
         s.flushWire() catch {};
     }
 
@@ -9111,6 +9123,49 @@ test "seam: a dead stream is gone, a lost connection is closed" {
     try testing.expectEqual(Disposition.close, s.abort(a, .canceled));
 }
 
+test "seam: a closed stream gets no frame, and a complete response no error code" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const by_peer = try stageGet(&peer, "/");
+    const by_us = try stageGet(&peer, "/");
+    const done = try stageGet(&peer, "/");
+    const open = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/"), false);
+    try peer.conn.sendRstStream(&peer.wire, by_peer, .cancel);
+
+    var in: Reader = .failing;
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const opts: Options = .{ .handler = undefined };
+    var s: Session = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &out.writer, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+    defer s.deinit();
+    try s.conn.recv(peer.wire.items, &s.wire, &s.events);
+    s.processEvents();
+    const fields = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
+    try testing.expectEqual(Disposition.keep, s.sendAnswer(done, &fields, ""));
+    try testing.expectEqual(Disposition.keep, s.abort(by_us, .internal));
+    try s.flushWire();
+
+    // Closed, each in its own way; and one never opened.
+    var before = out.written().len;
+    for ([_]u31{ by_peer, by_us, done, 99 }) |id| {
+        for ([_]Abort{ .malformed, .internal, .canceled }) |why| try testing.expectEqual(Disposition.keep, s.abort(id, why));
+        s.stopReading(id);
+    }
+    try s.flushWire();
+    try testing.expectEqual(before, out.written().len);
+
+    // The answer is out, the request is not: RST_STREAM(NO_ERROR).
+    try testing.expectEqual(Disposition.keep, s.sendAnswer(open, &fields, "x"));
+    before = out.written().len;
+    try testing.expectEqual(Disposition.keep, s.abort(open, .internal));
+    const rst = out.written()[before..];
+    try testing.expectEqual(@as(usize, h2.frame_header_len + 4), rst.len);
+    try testing.expectEqual(@as(u8, 3), rst[3]);
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, rst[h2.frame_header_len..][0..4], .big));
+}
+
 test "seam: a streamed body without memory fails the read and says nothing to the peer" {
     // The only word there is for "stop sending", RST_STREAM, ends the response as
     // well, and the handler may still want to answer the failed read.
@@ -9173,4 +9228,32 @@ test "detach: flush puts the pushed octets on the wire inside the hook" {
     defer out.deinit();
     serve(gpa, .{ .handler = T.handler, .on_detached_idle = T.idle, .on_detached_idle_ctx = &out }, &in, &out.writer);
     try testing.expectEqual(@as(usize, 9 + "event".len), T.grown);
+}
+
+test "a request with an empty field name and value ends its stream, not the process" {
+    // The peer's `40 00 00` puts an entry of no octets into our HPACK table;
+    // wiping it at the end of the connection overflowed on its address.
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const get = [_]hpack.Field{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/hello" },
+        .{ .name = ":authority", .value = "t" },
+    };
+    const sid = try peer.conn.startStream(&peer.wire, &get, true);
+    const at = peer.wire.items.len;
+    const sid_bad = try peer.conn.startStream(&peer.wire, &get, true);
+    // By hand, behind the encoder's back: it spells an empty string differently.
+    const field = "\x40\x00\x00";
+    try peer.wire.appendSlice(gpa, field);
+    try testing.expectEqual(@as(u8, 0x01), peer.wire.items[at + 3]); // HEADERS, one frame
+    try testing.expectEqual(peer.wire.items.len - at, 9 + @as(usize, peer.wire.items[at + 2]) + field.len);
+    peer.wire.items[at + 2] += field.len;
+    var out_buf: [4096]u8 = undefined;
+    try runOffline(&peer, .{ .handler = testHandler }, &out_buf);
+    try testing.expectEqual(@as(u16, 200), peer.resp(sid).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(sid_bad).rst);
 }

@@ -703,12 +703,12 @@ test "a handler that fails, before the head and behind it; a head that is none" 
         const b = try r.request(&to("/late-error"), true);
         const c = try r.request(&to("/101"), true);
         try r.run();
-        try testing.expect(std.mem.startsWith(u8, r.seen(a).fields.items, ":status: 500\n"));
-        try testing.expect(r.seen(a).ended);
-        for ([_]harness.StreamId{ b, c }) |id| {
-            try testing.expectEqual(@as(?u62, code.internal_error), lost(r.seen(id)));
-            try testing.expect(!r.seen(id).ended);
+        for ([_]harness.StreamId{ a, c }) |id| {
+            try testing.expect(std.mem.startsWith(u8, r.seen(id).fields.items, ":status: 500\n"));
+            try testing.expect(r.seen(id).ended);
         }
+        try testing.expectEqual(@as(?u62, code.internal_error), lost(r.seen(b)));
+        try testing.expect(!r.seen(b).ended);
         try testing.expectEqual(@as(u32, 3), p.errors);
         try r.empty();
     }

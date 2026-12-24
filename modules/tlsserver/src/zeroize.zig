@@ -21,8 +21,9 @@ pub fn zeroize(buf: []u8) void {
     const zero_vec: Vec32 = @splat(0);
 
     // Bytes up to the first 32-byte-aligned address, clamped to `buf.len`.
-    const addr = @intFromPtr(buf.ptr);
-    const head_len = @min(buf.len, std.mem.alignForward(usize, addr, 32) - addr);
+    // Negated, not rounded up: an allocator's empty block sits at the last
+    // address, which has no next multiple of 32.
+    const head_len = @min(buf.len, (0 -% @intFromPtr(buf.ptr)) & 31);
 
     var i: usize = 0;
     while (i < head_len) : (i += 1) {
@@ -51,6 +52,14 @@ test "zeroize: every length 0..100 at every offset 0..33, neighbours untouched" 
             }
         }
     }
+}
+
+test "zeroize: the empty block of an allocator, at the end of the address space" {
+    // What `Allocator.alloc(u8, 0)` gives: rounding its address up overflows.
+    const none = try testing.allocator.alloc(u8, 0);
+    defer testing.allocator.free(none);
+    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), @intFromPtr(none.ptr));
+    zeroize(none);
 }
 
 test "zeroize: 48 KiB" {

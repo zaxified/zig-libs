@@ -230,7 +230,8 @@ const Conn = struct {
         s.held();
         const o = s.writable(id) orelse return .keep;
         o.head = copyFields(s.gpa, fields) catch return .close;
-        o.staged.appendSlice(s.gpa, text) catch return .close;
+        // Without a text the head is the whole answer: nothing is staged.
+        if (text.len != 0) o.staged.appendSlice(s.gpa, text) catch return .close;
         o.end = true;
         return .keep;
     }
@@ -612,11 +613,12 @@ fn h2Options(o: mux.Options) h2_server.Options {
     return out;
 }
 
-fn overH2(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]const u8 {
+/// `dispatched` false: the handler runs on the connection's task.
+fn overH2(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io, dispatched: bool) ![]const u8 {
     var threads: Threads = .{ .io = io };
     defer threads.join();
     var opts = options(sc, probe);
-    opts.dispatcher = threads.dispatcher();
+    if (dispatched) opts.dispatcher = threads.dispatcher();
     var peer: Peer = .init(.{});
     defer peer.deinit();
     try peer.conn.sendPreface(&peer.wire);
@@ -700,6 +702,14 @@ const handlers = struct {
         _ = try req.reader().streamRemaining(rw.writer());
     }
 
+    /// Sets an interim status by hand and goes on as if it had worked.
+    fn interim(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        rw.setStatus(101);
+        rw.commitHead() catch {};
+        rw.setStatus(200);
+        rw.writeAll("fine") catch {};
+    }
+
     fn unreachable_(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.writeAll("no request like this may get here");
     }
@@ -751,6 +761,10 @@ const scenarios = [_]Scenario{
     .{ .name = "alt-svc and server", .fields = get("/", &.{}), .handler = handlers.noContent, .set = set.altSvc, .want = ":status=204 server=s alt-svc=h3=\":443\" | end" },
     .{ .name = "the server's own answers carry them too", .fields = get("/%00", &.{}), .handler = handlers.unreachable_, .set = set.altSvc, .want = ":status=400 server=s alt-svc=h3=\":443\" content-type=text/plain content-length=12 | Bad Request\n | end" },
     .{ .name = "an error before the head", .fields = get("/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
+    .{ .name = "HEAD, a request the server refuses", .fields = head("HEAD", "/%00", &.{}), .handler = handlers.unreachable_, .want = ":status=400 content-type=text/plain content-length=12 | end" },
+    .{ .name = "HEAD, an error before the head", .fields = head("HEAD", "/", &.{}), .handler = handlers.failsEarly, .want = ":status=500 content-type=text/plain content-length=22 | end" },
+    .{ .name = "HEAD, a body over the cap", .fields = head("HEAD", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | end | stop" },
+    .{ .name = "a 1xx status set by the handler", .fields = get("/", &.{}), .handler = handlers.interim, .want = ":status=500 content-type=text/plain content-length=22 | Internal Server Error\n | end" },
     .{ .name = "an error after it", .fields = get("/", &.{}), .handler = handlers.failsLate, .want = ":status=200 | part | reset internal", .want_h3 = ":status=200 | reset internal" }, // a reset may overtake octets taken before it
     .{ .name = "a body over the cap", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" }, // HTTP/2 ends the connection instead
     .{ .name = "a body over the cap, more of it to come", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .open = true, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" },
@@ -774,8 +788,10 @@ test "mux: a request reads the same over HTTP/2 and over the second protocol" {
     for (scenarios) |sc| for ([_]?std.Io{ null, testing.io }) |io| {
         errdefer std.debug.print("scenario: {s}, parking {}\n", .{ sc.name, io != null });
         var p2: Probe = .{};
-        const two = try overH2(arena, sc, &p2, io);
+        const two = try overH2(arena, sc, &p2, io, true);
         try testing.expectEqualStrings(sc.want, two);
+        var p1: Probe = .{};
+        if (io == null) try testing.expectEqualStrings(sc.want, try overH2(arena, sc, &p1, null, false));
         var p3: Probe = .{};
         const three = try overModel(arena, sc, &p3, io);
         try testing.expectEqualStrings(sc.want_h3 orelse sc.want, three);

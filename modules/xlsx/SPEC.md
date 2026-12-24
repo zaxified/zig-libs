@@ -223,4 +223,6 @@ reaches, read by the author of the reader and, the same day, by a reviewer who h
 - **Check in Excel**: that the package (no `dimension`, no theme, data descriptors) opens without repair, and how it
   shows built-in date formats in other locales; how it reads `_xHHHH_` in a sheet name or formula; how many custom number
   formats it takes (its documentation says 200 to 250, the module does not count them).
+- **Hidden columns when reading:** the reader reports a hidden row (`Row.hidden`), not a hidden column (`<col hidden="1">`), so an
+  importer cannot tell the user about one. `tabfile` needs it.
 - **A sheet over 4 GiB of XML** (`zipstream`'s zip64 for a streamed entry), if anyone needs it.
