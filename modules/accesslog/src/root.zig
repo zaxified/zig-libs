@@ -825,7 +825,11 @@ pub fn entryFromRequest(
         .time_formatted = opts.time_formatted,
         .method = req.methodName(),
         .target = req.target,
-        .protocol = if (req.head.http2) "HTTP/2.0" else if (req.head.http1_0) "HTTP/1.0" else "HTTP/1.1",
+        .protocol = switch (req.protocol) {
+            .h3 => "HTTP/3.0",
+            .h2 => "HTTP/2.0",
+            .h1 => if (req.head.http1_0) "HTTP/1.0" else "HTTP/1.1",
+        },
         .status = res.status,
         .request_bytes = opts.request_bytes orelse req.head.content_length,
         .response_bytes = responseBytesOf(res),
@@ -1346,10 +1350,11 @@ fn testRequest(head_block: []const u8, target: []const u8, http1_0: bool, body: 
     };
 }
 
-test "entryFromRequest: an HTTP/2 request is logged as HTTP/2.0, as Apache logs it" {
+test "entryFromRequest: an HTTP/2 or HTTP/3 request is logged as 2.0 or 3.0, as Apache logs it" {
     var body: http.Server.RequestBody = .{ .none = .fixed("") };
     var req = testRequest("", "/", false, &body, null);
     req.head.http2 = true;
+    req.protocol = .h2;
     var out_buf: [64]u8 = undefined;
     var out: std.Io.Writer = .fixed(&out_buf);
     var chunk_buf: [16]u8 = undefined;
@@ -1357,6 +1362,9 @@ test "entryFromRequest: an HTTP/2 request is logged as HTTP/2.0, as Apache logs 
     var res: http.Server.ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{});
     var addr_buf: [64]u8 = undefined;
     try testing.expectEqualStrings("HTTP/2.0", entryFromRequest(&req, &res, &addr_buf, .{ .timestamp_ns = 0 }).protocol);
+    req.head.http2 = false;
+    req.protocol = .h3;
+    try testing.expectEqualStrings("HTTP/3.0", entryFromRequest(&req, &res, &addr_buf, .{ .timestamp_ns = 0 }).protocol);
 }
 
 test "Combined: a ] in a quoted field is kept, the unquoted %h escapes its delimiters and is - when empty" {

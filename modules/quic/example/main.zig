@@ -3,7 +3,8 @@
 //! The codecs as a connection will use them: write transport parameters, build an Initial packet in
 //! place (header first, CRYPTO data behind its own header, Length patched last), then read the
 //! datagram back and walk its frames. Packet protection is left out: `quic-crypto` seals the payload
-//! and masks the header between the two halves.
+//! and masks the header between the two halves. Then the streams of two ends joined by a buffer in
+//! place of packets.
 
 const std = @import("std");
 const quic = @import("quic");
@@ -64,4 +65,56 @@ pub fn main() !void {
             }
         }
     }
+
+    try streams();
+}
+
+/// A request on a stream: what each end does with `quic.streams`.
+fn streams() !void {
+    var pool: quic.pool.Pool = .init(std.heap.page_allocator, .{});
+    defer pool.deinit();
+    var client: quic.streams.Streams = .init(&pool, .client, .{});
+    defer client.deinit();
+    var server: quic.streams.Streams = .init(&pool, .server, .{});
+    defer server.deinit();
+    // What each end's transport parameters say.
+    var from_client: quic.transport_params.Parameters = .{};
+    var from_server: quic.transport_params.Parameters = .{};
+    client.transportParameters(&from_client);
+    server.transportParameters(&from_server);
+    client.setPeerLimits(&from_server);
+    server.setPeerLimits(&from_client);
+
+    const id = try client.openStream(.bidi);
+    _ = try client.write(id, "GET /"); // copied; `writeBorrowed` does not copy
+    try client.finish(id);
+
+    // Times are nanoseconds on the connection's clock, `rtt` 0 while not measured.
+    const now: quic.Instant = 0;
+    const rtt: u64 = 0;
+    var payload: [1200]u8 = undefined;
+    const w = try client.writeFrames(&payload, now, rtt);
+    // The connection keeps `w.record` with the packet.
+
+    var frames = quic.frame.Iterator.init(payload[0..w.len]);
+    while (try frames.next()) |frame| {
+        // A fault closes the connection.
+        if (try server.onFrame(frame, frames.frameType())) |_| return error.Fault;
+    }
+    // Events have to be drained: a stream is freed, and the peer gets new ones, only then.
+    while (server.event()) |event| switch (event) {
+        .stream_opened => |dir| while (try server.acceptStream(dir)) |_| {},
+        .readable => |s| while (true) {
+            const r = try server.peek(s); // no copy
+            if (r.bytes.len == 0 and !r.fin) break;
+            std.debug.print("stream {d}: {s}\n", .{ @backingInt(s), r.bytes });
+            server.consume(s, r.bytes.len); // gives flow control back
+            if (r.fin) break;
+        },
+        else => {},
+    };
+
+    // Once per record, when the packet is acknowledged; `onLost` when it is declared lost.
+    try client.onAcked(w.record);
+    while (client.event()) |_| {}
 }

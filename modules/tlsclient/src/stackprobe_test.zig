@@ -855,6 +855,216 @@ test "STACKPROBE: no application secret residue on the dead stack after a full C
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
+// ── QUIC (`quic.zig`) ───────────────────────────────────────────────────────
+//
+// Each entry point that handles a secret, called on a saved state of a real
+// handshake against `tlsserver`: `initInto` (plain; resumed with 0-RTT; ECH),
+// `feed` of the ServerHello, of the Finished (with a client certificate) and
+// of a ticket, `exportKeyingMaterial`. The needles are the client's own
+// secrets, taken from its fields before the state change that wipes them.
+
+const quic_test = @import("quic_test.zig");
+const quic = @import("quic.zig");
+const session = @import("session.zig");
+
+var q_client: quic.QuicClient = undefined;
+var q_saved: quic.QuicClient = undefined;
+var q_opts: quic.Options = undefined;
+var q_out_saved: [16 * 1024]u8 = undefined;
+var q_out: []u8 = &.{};
+var q_msg: [16 * 1024]u8 = undefined;
+var q_msg_len: usize = 0;
+var q_level: quic.Level = .initial;
+var q_err: ?anyerror = null;
+var q_storage: [1]session.ClientSession = undefined;
+var q_storage_saved: [1]session.ClientSession = undefined;
+var q_cache: session.SessionCache = undefined;
+var q_km: [48]u8 = undefined;
+
+noinline fn callQuicInit() void {
+    q_err = null;
+    q_client.initInto(&q_opts, quic_test.buffers(&q_opts)) catch |e| {
+        q_err = e;
+    };
+}
+
+noinline fn callQuicFeed() void {
+    @memcpy(std.mem.asBytes(&q_client), std.mem.asBytes(&q_saved));
+    @memcpy(q_out, q_out_saved[0..q_out.len]);
+    @memcpy(std.mem.asBytes(&q_storage), std.mem.asBytes(&q_storage_saved));
+    q_err = null;
+    if (q_client.feed(q_level, q_msg[0..q_msg_len])) |_| {} else |e| q_err = e;
+}
+
+noinline fn callQuicExport() void {
+    q_client.exportKeyingMaterial("EXPORTER-probe", "context", &q_km) catch |e| {
+        q_err = e;
+    };
+}
+
+/// The state `callQuicFeed` starts from.
+fn quicSave(level: quic.Level, msg: []const u8) void {
+    q_saved = q_client;
+    q_storage_saved = q_storage;
+    q_out = quic_test.buffers(&q_opts).out;
+    q_out = q_out[0..@min(q_out.len, q_out_saved.len)];
+    @memcpy(q_out_saved[0..q_out.len], q_out);
+    @memcpy(q_msg[0..msg.len], msg);
+    q_msg_len = msg.len;
+    q_level = level;
+}
+
+fn quicAddSecrets(n: *Needles, c: *const quic.QuicClient, L: usize) void {
+    inline for (.{ .{ "q hs", &c.hs_read }, .{ "q hs", &c.hs_write }, .{ "q master", &c.master }, .{ "q app", &c.app_read }, .{ "q app", &c.app_write }, .{ "q exporter", &c.exporter }, .{ "q early", &c.early_write } }) |x| {
+        if (!std.mem.allEqual(u8, x[1][0..L], 0)) n.addBoth(x[0], x[1][0..L]);
+    }
+}
+
+fn quicCase(comptime group: tls.NamedGroup, comptime suite: tls.CipherSuite, comptime mode: enum { plain, resumed, ech }, ci: u8) !usize {
+    const gpa = std.testing.allocator;
+    const L: usize = if (suite == .AES_256_GCM_SHA384) 48 else 32;
+    const w: *quic_test.World = try .create(gpa);
+    defer w.destroy();
+    const setup: quic_test.ServerSetup = .{
+        .suites = &.{@fromBackingInt(@backingInt(suite))},
+        .groups = &.{@backingInt(group)},
+        .tickets = true,
+        .early = true,
+        .client_auth = .optional,
+        .ech = if (mode == .ech) .right_key else .off,
+    };
+    kex_entropy = derive("quic-kex-entropy", ci, Client.Options.entropy_len);
+    keys = .{
+        .mlkem = MLKem768.KeyPair.generateDeterministic(kex_entropy[64..128].*),
+        .p256 = try Es256Pair.generateDeterministic(kex_entropy[128..160].*),
+        .p384 = try Es384Pair.generateDeterministic(kex_entropy[160..208].*),
+        .x25519 = X25519.KeyPair.generateDeterministic(kex_entropy[208..240].*),
+    };
+    q_opts = w.options(&kex_entropy);
+    q_opts.key_share_groups = &.{group};
+    q_opts.early_data = true;
+    q_cache = .init(&q_storage, null);
+    q_opts.session_cache = &q_cache;
+    const p256_key: PrivateKey = .{ .ecdsa_secp256r1_sha256 = server_key_der[7..39].* };
+    cur_key = p256_key;
+    q_opts.client_auth = .{ .certificate_chain = &.{server_cert_der}, .key = &cur_key };
+    if (mode == .ech) q_opts.ech_config_list = try w.echList("public.example");
+
+    var bad: usize = 0;
+    for (0..if (mode == .resumed) 2 else 1) |round| {
+        const measured = mode != .resumed or round == 1;
+        const p: *quic_test.Peer = try .create(w, setup);
+        defer p.destroy();
+        var n: Needles = .{};
+        keyNeedles(&n);
+        n.addBoth("client key", server_key_der[7..39]);
+        const what = @tagName(group) ++ " / " ++ @tagName(suite) ++ " " ++ @tagName(mode);
+        if (round == 1) {
+            n.addBoth("psk", q_storage[0].psk[0..L]);
+            n.addBoth("resumption", q_storage[0].resumption_secret[0..L]);
+        }
+        // The check of the kept chain goes some 380 KiB deep, on public octets
+        // and before any secret is read (`QuicClient.initInto`): not burned,
+        // and left out here so that the residue rule judges the rest.
+        if (round == 1) q_opts.ca = .no_verification;
+        callQuicInit();
+        try std.testing.expectEqual(@as(?anyerror, null), q_err);
+        if (mode == .resumed and round == 1) try std.testing.expect(q_client.earlyOffer() != null);
+        quicAddSecrets(&n, &q_client, L);
+        if (measured) {
+            n.sort();
+            leak_src = keys.x25519.secret_key;
+            bad += try runProbe("QuicClient.initInto " ++ what, callQuicInit, &n);
+        }
+        const h = q_client.output().?.data;
+        _ = try p.server.quicFeed(.initial, h);
+        q_client.discardOutput(h.len);
+
+        // ServerHello: the needles are the secrets it brings.
+        const sh = p.server.quicOutput().?.data;
+        quicSave(.initial, sh);
+        p.server.discardOutput(sh.len);
+        const saved_seed = q_client.seed;
+        {
+            // The shared secret, by the same functions, off the measured call.
+            var ks: Client.internal.KeyShare = .init(&saved_seed);
+            try ks.ensure(group);
+            const share = quicShare(q_msg[0..q_msg_len]);
+            try ks.exchange(group, share);
+            n.addBoth("shared", ks.getSharedSecret().?);
+        }
+        callQuicFeed();
+        try std.testing.expectEqual(@as(?anyerror, null), q_err);
+        quicAddSecrets(&n, &q_client, L);
+        if (measured) {
+            n.sort();
+            bad += try runProbe("QuicClient.feed ServerHello " ++ what, callQuicFeed, &n);
+        }
+
+        // Up to the Finished, then the Finished alone.
+        const flight = p.server.quicOutput().?.data;
+        const fin = flight.len - 4 - L;
+        try std.testing.expectEqual(@as(u8, 20), flight[fin]);
+        _ = try q_client.feed(.handshake, flight[0..fin]);
+        quicSave(.handshake, flight[fin..]);
+        p.server.discardOutput(flight.len);
+        callQuicFeed();
+        try std.testing.expectEqual(@as(?anyerror, null), q_err);
+        // A full handshake signs with the client key; a resumed one does not.
+        try std.testing.expect((q_client.output().?.data.len > 300) != q_client.didResume());
+        quicAddSecrets(&n, &q_client, L);
+        if (round == 0 or mode == .resumed) n.addBoth("resumption", q_storage[0].resumption_secret[0..L]);
+        if (measured) {
+            n.sort();
+            bad += try runProbe("QuicClient.feed Finished " ++ what, callQuicFeed, &n);
+            bad += try runProbe("QuicClient.exportKeyingMaterial " ++ what, callQuicExport, &n);
+        }
+
+        // The tickets.
+        _ = try p.server.quicFeed(.handshake, q_client.output().?.data);
+        q_client.discardOutput(9999);
+        const nst = p.server.quicOutput().?.data;
+        quicSave(.application, nst);
+        p.server.discardOutput(nst.len);
+        callQuicFeed();
+        try std.testing.expectEqual(@as(?anyerror, null), q_err);
+        n.addBoth("psk", q_storage[0].psk[0..L]);
+        if (measured) {
+            n.sort();
+            bad += try runProbe("QuicClient.feed NewSessionTicket " ++ what, callQuicFeed, &n);
+        }
+    }
+    q_client.deinit();
+    return bad;
+}
+
+/// The key_exchange octets of a ServerHello.
+fn quicShare(sh: []const u8) []const u8 {
+    var at: usize = 4 + 2 + 32 + 1 + 2 + 1 + 2; // the session id is empty
+    while (true) {
+        const t = std.mem.readInt(u16, sh[at..][0..2], .big);
+        const len = std.mem.readInt(u16, sh[at + 2 ..][0..2], .big);
+        if (t == @backingInt(tls.ExtensionType.key_share)) return sh[at + 8 ..][0 .. len - 4];
+        at += 4 + len;
+    }
+}
+
+test "STACKPROBE: no secret on the dead stack after QuicClient's calls -- hello, ServerHello, Finished, exporter, ticket" {
+    try skipUnlessOptimized();
+    var bad: usize = 0;
+    var ci: u8 = 64;
+    inline for (.{ .x25519_ml_kem768, .x25519, .secp256r1, .secp384r1 }) |g| {
+        inline for (.{ .AES_128_GCM_SHA256, .AES_256_GCM_SHA384 }) |s| {
+            bad += try quicCase(g, s, .plain, ci);
+            ci += 1;
+        }
+    }
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .resumed, ci);
+    bad += try quicCase(.secp384r1, .AES_256_GCM_SHA384, .resumed, ci + 1);
+    bad += try quicCase(.x25519_ml_kem768, .AES_128_GCM_SHA256, .ech, ci + 2);
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
 inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
     // One @splat + @bitCast, not a loop: a comptime loop writing into an

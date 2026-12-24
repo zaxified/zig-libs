@@ -2,7 +2,7 @@
 
 //! Deterministic fuzz driver for tlsclient (added 2026-10-10).
 //!
-//! Two harnesses, both generic over their source of choices (`S`):
+//! Three harnesses, all generic over their source of choices (`S`):
 //! - `tlsclient-flight` (here): `Client.initInto` reads a malicious server's
 //!   first flight. The templates are GENUINE: a complete TLS 1.3 flight
 //!   (x25519 / AES-128-GCM-SHA256: ServerHello, ChangeCipherSpec, then
@@ -19,6 +19,11 @@
 //!   (the server's Finished is never sent).
 //! - `tlsclient-chain` (verify.zig): a server's Certificate chain through the
 //!   well-formedness guard and `verifyAgainstBundle`.
+//! - `tlsclient-quic` (quic_test.zig, 2026-12-23): `QuicClient.feed` with the
+//!   recorded messages of `tlsserver`'s QUIC mode (full, retried, client
+//!   certificate, 0-RTT, ECH), one of them damaged, dropped, doubled, moved to
+//!   another level or replaced, cut into pieces. Oracle: connected only on the
+//!   genuine octets; after an error no secret, no output, the right code.
 //!
 //! Driver: `TLSCLIENT_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver;
 //! `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as

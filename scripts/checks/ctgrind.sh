@@ -281,7 +281,7 @@ declare -A TARGETS=(
     # ── 2026-10-10: ct-wave: Noise statics, ephemerals, PSK, transport keys ──
     [noise]="hs hfs transport"
     # ── 2026-10-10: ct-wave: TLS 1.3 client ephemerals/key schedule, client-auth key ──
-    [tlsclient]="kex cv load"
+    [tlsclient]="kex cv load quic"
     # ── 2026-11-30: pg (the password: SCRAM-SHA-256 keys and proof, MD5) ──
     [pg]="scram md5"
     # ── 2026-12-03: sasl (SCRAM both sides, SASLprep, the one-message mechanisms) ──
@@ -873,6 +873,7 @@ declare -A PATTERN=(
     [tlsclient/kex]='Client[.]zig|verify[.]zig|burn[.]zig|keygen[.]zig'
     [tlsclient/cv]='Client[.]zig|burn[.]zig'
     [tlsclient/load]='keypair[.]zig|burn[.]zig'
+    [tlsclient/quic]='quic[.]zig|Client[.]zig|session[.]zig|burn[.]zig|keygen[.]zig'
     [dtls/hs]='Connection[.]zig|aead[.]zig|keyschedule[.]zig|record[.]zig|engine[.]zig|suitehash[.]zig|handshake[.]zig|flight[.]zig|messages[.]zig|burn[.]zig|root[.]zig'
     [tlsserver/hs]='server[.]zig|record[.]zig|inbound[.]zig|outbound[.]zig|hello[.]zig|messages[.]zig|burn[.]zig|zeroize[.]zig|keys[.]zig|clientauth[.]zig|alert[.]zig|connection[.]zig|root[.]zig|ech[.]zig|delegated[.]zig|fingerprint[.]zig'
     [tlsserver/app]='server[.]zig|record[.]zig|inbound[.]zig|outbound[.]zig|hello[.]zig|messages[.]zig|burn[.]zig|zeroize[.]zig|keys[.]zig|clientauth[.]zig|alert[.]zig|connection[.]zig|root[.]zig|ech[.]zig|delegated[.]zig|fingerprint[.]zig'
@@ -1360,6 +1361,7 @@ declare -A LABEL=(
     [tlsclient/kex]='tlsclient ECDHE+key schedule on a ServerHello (ephemeral secrets tainted)'
     [tlsclient/cv]='tlsclient signCertificateVerify P-256/P-384/Ed25519 (key tainted)'
     [tlsclient/load]='tlsclient ClientKeyPair.fromPem P-256/P-384 (scalar tainted)'
+    [tlsclient/quic]='tlsclient QuicClient resumed handshake with 0-RTT (ephemeral secrets + PSK tainted)'
     [dtls/hs]='dtls PSK handshake (psk tainted)'
     [dtls/app]='dtls send/recv AES-GCM+ChaCha (record keys tainted)'
     [dtls/ku]='dtls KeyUpdate both ways + exporter (traffic/exporter secrets tainted)'

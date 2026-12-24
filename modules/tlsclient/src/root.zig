@@ -31,6 +31,9 @@ pub const Client = @import("Client.zig");
 pub const ClientKeyPair = @import("keypair.zig").ClientKeyPair;
 pub const keypair = @import("keypair.zig");
 pub const verify = @import("verify.zig");
+/// The handshake over QUIC (RFC 9001): `QuicClient`, no records, no I/O.
+pub const quic = @import("quic.zig");
+pub const QuicClient = quic.QuicClient;
 
 comptime {
     // The copy is std 0.16.0's file; another Zig means re-copying it and
@@ -42,7 +45,7 @@ comptime {
 pub const meta = .{
     // The module catalog's one-line entry -- README.md's table is rendered
     // from this by `zig build gen-catalog`.
-    .doc = "std's TLS 1.3/1.2 client with the server chain verified by RFC 5280 (x509.verifyChain) — closes ziglang/zig #35877 — grown to Go crypto/tls client parity: Go's defaults (2 key shares + HelloRetryRequest, OCSP/SCT, EMS), client certificates incl. RSA and TLS 1.2, session view + verification hook, exporter, TLS 1.3 and TLS 1.2 (RFC 5077) resumption; post-quantum: ML-KEM hybrid key exchange by default (+ ML-KEM-1024), ML-DSA server and client certificates, ML-DSA trust anchors.",
+    .doc = "std's TLS 1.3/1.2 client with the server chain verified by RFC 5280 (x509.verifyChain) — closes ziglang/zig #35877 — grown to Go crypto/tls client parity: Go's defaults (2 key shares + HelloRetryRequest, OCSP/SCT, EMS), client certificates incl. RSA and TLS 1.2, session view + verification hook, exporter, TLS 1.3 and TLS 1.2 (RFC 5077) resumption; post-quantum: ML-KEM hybrid key exchange by default (+ ML-KEM-1024), ML-DSA server and client certificates, ML-DSA trust anchors; `QuicClient`: the TLS 1.3 handshake for QUIC (RFC 9001), without records or I/O, with resumption, 0-RTT and ECH.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -67,7 +70,11 @@ test {
     _ = @import("cipher.zig");
     _ = @import("ech.zig");
     _ = @import("keypair.zig");
+    _ = quic;
+    _ = @import("quic_test.zig");
     // The handshake path: analysed in full, so a patch that does not
     // compile cannot hide behind laziness.
     std.testing.refAllDecls(Client);
+    std.testing.refAllDecls(quic);
+    std.testing.refAllDecls(QuicClient);
 }

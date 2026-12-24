@@ -25,6 +25,12 @@
 //!    all three key types (P-256, P-384, Ed25519).
 //!  * `load` — `ClientKeyPair.fromPem` with the private scalar of the P-256
 //!    and the P-384 key tainted (`load` below).
+//!  * `quic` — `QuicClient` (`quic.zig`) through a whole resumed handshake
+//!    with 0-RTT: the same key-share secrets and the session's PSK tainted.
+//!    QUIC's CRYPTO octets are plain messages, so unlike `kex` nothing a
+//!    parser reads is derived from a secret, and the row covers everything:
+//!    the binder, the early secret, ECDHE, the handshake and application
+//!    secrets, both Finished, the exporter, and a ticket's PSK.
 //!
 //! The in-file pattern is this module's own files; std's X25519/ML-KEM/
 //! P-256/P-384/AES-GCM/HKDF carry their own constant-time story and are
@@ -51,7 +57,7 @@ const K = std.crypto.kdf.hkdf.Hkdf(HmacT);
 const Aead = std.crypto.aead.aes_gcm.Aes128Gcm;
 const Es256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
-const Target = enum { kex, cv, load };
+const Target = enum { kex, cv, load, quic };
 const Taint = enum { yes, no };
 
 fn derive(comptime tag: []const u8, comptime len: usize) [len]u8 {
@@ -267,6 +273,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     switch (target) {
         .load => try load(taint),
+        .quic => try quicHandshake(taint),
         .kex => {
             entropy = derive("tls-kex-entropy", Client.Options.entropy_len);
             try buildFlight();
@@ -349,4 +356,112 @@ fn load(taint: Taint) !void {
             else => unreachable,
         }
     }
+}
+
+// ── QUIC (`quic`) ───────────────────────────────────────────────────────────
+
+const quic = @import("quic.zig");
+const session = @import("session.zig");
+
+var quic_client: quic.QuicClient = undefined;
+var quic_in: [quic.default_input_len]u8 = undefined;
+var quic_out: [Client.min_buffer_len]u8 = undefined;
+var quic_storage: [1]session.ClientSession = undefined;
+
+fn quicHandshake(taint: Taint) !void {
+    const name = "ctgrind.example";
+    entropy = derive("tls-quic-entropy", Client.Options.entropy_len);
+    const psk = derive("quic-psk", 32);
+    var cache: session.SessionCache = .init(&quic_storage, null);
+    const e = cache.reserveKind(.quic, name).?;
+    e.usable = true;
+    e.hash = .sha256;
+    e.psk[0..32].* = psk;
+    e.ticket_buf[0..6].* = "ticket".*;
+    e.ticket_len = 6;
+    e.ticket_lifetime_s = 3600;
+    if (!e.setQuic(0x1301, 0xffffffff, "h3", "params")) return error.NotStored;
+    const kept = quic_storage;
+
+    // The first pass is untainted: its ClientHello is the transcript the
+    // server's messages are made over; the second one is measured.
+    var flight: [3][512]u8 = undefined;
+    var lens: [3]usize = undefined;
+    for (0..2) |pass| {
+        quic_storage = kept;
+        if (pass == 1 and taint == .yes) {
+            std.valgrind.memcheck.makeMemUndefined(entropy[64..]);
+            std.valgrind.memcheck.makeMemUndefined(e.psk[0..32]);
+        }
+        entropy = reloadVolatile(entropy.len, &entropy);
+        try quic_client.initInto(&.{
+            .host = .{ .explicit = name },
+            .ca = .no_verification,
+            .alpn_protocols = &.{"h3"},
+            .transport_parameters = "client",
+            .session_cache = &cache,
+            .early_data = true,
+            .entropy = &entropy,
+            .realtime_now = .{ .nanoseconds = 0 },
+            // Every key generation, as in `kex`.
+            .key_share_groups = &Client.std_groups,
+            .groups = &Client.std_groups,
+        }, .{ .in = &quic_in, .out = &quic_out });
+        const ch = quic_client.output().?.data;
+        if (pass == 0) try quicFlight(ch, &psk, &flight, &lens);
+        // The key shares and the binder.
+        if (pass == 1) std.debug.print("ctgrind_result={x}\n", .{ch});
+        quic_client.discardOutput(ch.len);
+        if (pass == 1) std.debug.print("ctgrind_result={x}\n", .{quic_client.secret(.write, .early).?});
+        _ = try quic_client.feed(.initial, flight[0][0..lens[0]]);
+        if (pass == 1) std.debug.print("ctgrind_result={x}\n", .{quic_client.secret(.write, .handshake).?});
+        const done = try quic_client.feed(.handshake, flight[1][0..lens[1]]);
+        if (!done.handshake_done or !quic_client.didResume()) return error.NotDone;
+        const ticket = try quic_client.feed(.application, flight[2][0..lens[2]]);
+        if (!ticket.ticket_stored) return error.NoTicket;
+        if (pass == 0) continue;
+        var km: [32]u8 = undefined;
+        try quic_client.exportKeyingMaterial("EXPORTER-ctgrind", "context", &km);
+        std.debug.print("ctgrind_result={x}\n", .{quic_client.output().?.data});
+        std.debug.print("ctgrind_result={x}\n", .{quic_client.secret(.read, .application).?});
+        std.debug.print("ctgrind_result={x}\n", .{quic_client.secret(.write, .application).?});
+        std.debug.print("ctgrind_result={x}\n", .{km});
+        std.debug.print("ctgrind_result={x}\n", .{e.psk[0..32]});
+    }
+}
+
+/// ServerHello, EncryptedExtensions with the Finished, and a ticket, for the
+/// ClientHello `ch` (std's functions, none of the module's).
+fn quicFlight(ch: []const u8, psk: *const [32]u8, out: *[3][512]u8, lens: *[3]usize) !void {
+    const dl = Sha256.digest_length;
+    const srv_sk = derive("tls-server-x25519", 32);
+    const cli = X25519.KeyPair.generateDeterministic(entropy[208..240].*);
+    const shared = try X25519.scalarmult(srv_sk, cli.public_key);
+    const sh = "\x02\x00\x00\x5c" ++ "\x03\x03" ++ strRepeat("r", 32) ++ "\x00\x13\x01\x00" ++ "\x00\x34" ++
+        "\x00\x2b\x00\x02\x03\x04" ++ "\x00\x29\x00\x02\x00\x00" ++ "\x00\x33\x00\x24\x00\x1d\x00\x20" ++ X25519.recoverPublicKey(srv_sk);
+    @memcpy(out[0][0..sh.len], sh);
+    std.mem.writeInt(u24, out[0][1..4], sh.len - 4, .big);
+    lens[0] = sh.len;
+    var th = Sha256.init(.{});
+    th.update(ch);
+    th.update(out[0][0..sh.len]);
+    const zeroes = @as([dl]u8, @splat(0));
+    const empty = tls.emptyHash(Sha256);
+    const early = K.extract(&zeroes, psk);
+    const hs = K.extract(&tls.hkdfExpandLabel(K, early, "derived", &empty, dl), &shared);
+    const s_ts = tls.hkdfExpandLabel(K, hs, "s hs traffic", &th.peek(), dl);
+    // ALPN, the transport parameters, early_data.
+    const ee = "\x08\x00\x00\x17\x00\x15" ++ "\x00\x10\x00\x05\x00\x03\x02h3" ++ "\x00\x39\x00\x04serv" ++ "\x00\x2a\x00\x00";
+    comptime std.debug.assert(ee.len == 4 + 0x17);
+    out[1][0..ee.len].* = ee.*;
+    th.update(ee);
+    const fin_key = tls.hkdfExpandLabel(K, s_ts, "finished", "", HmacT.key_length);
+    const verify_data = tls.hmac(HmacT, &th.peek(), fin_key);
+    out[1][ee.len..][0..4].* = "\x14\x00\x00\x20".*;
+    out[1][ee.len + 4 ..][0..dl].* = verify_data;
+    lens[1] = ee.len + 4 + dl;
+    const nst = "\x04\x00\x00\x13" ++ "\x00\x00\x0e\x10" ++ "\x00\x00\x00\x01" ++ "\x01n" ++ "\x00\x05again" ++ "\x00\x00";
+    comptime std.debug.assert(nst.len == 4 + 0x13);
+    out[2][0..nst.len].* = nst.*;
+    lens[2] = nst.len;
 }

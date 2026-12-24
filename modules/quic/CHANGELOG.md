@@ -12,28 +12,22 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   see, so test packets with nothing but an ACK no longer keep a path that drops marks "unknown".
 - **2026-12-23** — Fix: `quic.ack_tracker` keeps the lowest unreported straggler and reports it also
   after an older ACK was acknowledged; a second straggler made the first one vanish from reports.
-
 - **2026-12-23** — **BEHAVIOURAL:** `quic.recovery`: an ACK stays owed until `packetSent` has the
   packet that carries it (`acked`), not until `writeAck`. Fix: a frame that never left lost the schedule.
 - **2026-12-23** — **BREAKING** (before the first release): `quic.recovery`: a discarded space stays
   discarded. `Reception.discarded`, `error.SpaceDiscarded` from `packetSent`, ACKs ignored. Fix: the
   space could be used again, and old packet numbers were new again.
-
 - **2026-12-23** — **BREAKING** (before the first release): `quic.recovery`: `Sent.number` is required
   and checked (`error.WrongPacketNumber`), and `reserve` takes a count. A packet number could be used
   twice without notice, which is AEAD nonce reuse.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** documented and pinned by a test: an ACK whose largest
   number is a packet with nothing but an ACK gives `quic.recovery` no RTT sample.
-
 - **2026-12-23** — **ADDITIVE:** `quic.recovery.Sent.mtu_probe`: the loss of a path MTU probe is
   reported without a congestion reaction (RFC 9000 §14.4).
-
 - **2026-12-23** — **BEHAVIOURAL:** `quic.recovery.setMaxDatagram` with a larger size lifts the window
   to the minimum window of that size. Fix: a raise above the window stopped the connection for good.
-
 - **2026-12-23** — **BEHAVIOURAL:** `quic.recovery`: a refusal of the pacer marks the window as in full
   use only when the window is nearly used. Fix: a sender of bursts grew its window without bound.
-
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the constructor of recovery's skipped numbers is no
   longer `pub`; the type around it never was, so nothing outside could name it.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `quic.recovery` before its first release: statements
@@ -45,9 +39,32 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 - **2026-12-23** — **ADDITIVE:** `quic.congestion` (NewReno and CUBIC with HyStart++ behind one
   union, integers only) and `quic.ack_tracker` (duplicates, ranges, ECN counts and due time of the
   packets received), with the table of sent packets, round trip and pacer they are used with.
+- **2026-12-23** — `flow`, `streams`, before the first release: octets that nobody reads no longer stop the
+  connection once they are half of its window (or half of the stream's). An update is also sent when the
+  peer has less credit left than it would get, and on DATA_BLOCKED and STREAM_DATA_BLOCKED at the current limit.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** test-only simulation rig in `src/sim/` (a
   network over `netsim` with queue, ECN, damage and rebinding, invariants checked after every event,
   a toy subject, an adversary with one script per transport attack, boundary tests for every invariant, reached from the test root only; described in the SPEC.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** receiving a frame divides by the chunk size once
+  again, not three times (about 40 cycles a packet).
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** tests of the block set of ranges and its split, small writes,
+  an exhausted connection credit, a repeated STOP_SENDING and rejected 0-RTT.
+- **2026-12-23** — Streams, before the first release, after review. API: `onFrame` takes the frame
+  type as received, `RecvBuffer.insert` takes the window and returns a `Mark`, `max_gaps` is gone;
+  new `takeTinyFragments`, `rejectEarlyData`, `acceptEarlyData`. Fixed: an honest peer on a lossy
+  path with a large window was closed after 256 gaps (the bound now follows the window); a stream
+  could starve its neighbours when connection credit or send room came in small steps; a small
+  header before each borrowed piece held a chunk each; no STOP_SENDING when only the size was
+  known; a chunk written before a failed allocation was not wiped; no `writable` after a write cut
+  short by lack of memory.
+- **2026-12-23** — Performance: the pool keeps freed stream state and short lists for reuse, so a
+  warm connection does not call the allocator per packet or per stream.
+- **2026-12-23** — ADDITIVE: `streams`, the streams of one connection: state machines of RFC 9000
+  §3, flow control in both directions, stream limits, RFC 9218 scheduling, events, and the frames of
+  a packet as an 8-octet record. No connection yet.
+- **2026-12-23** — ADDITIVE: the buffers of the streams: `recv_buffer` (out-of-order reassembly with
+  at most 256 gaps, also for CRYPTO data), `send_buffer` (copied and borrowed pieces, loss and
+  acknowledgement in any order), `flow` (window updates) and the chunk `pool`.
 - **2026-12-23** — `frame.Iterator.frameType` reads the type of the last frame when asked, instead
   of the iterator keeping it in a field.
 - **2026-12-23** — New module: the wire codecs of QUIC (RFC 9000, version 2 of RFC 9369): varints,

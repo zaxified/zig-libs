@@ -612,6 +612,11 @@ pub const Options = struct {
     /// buffers; the TLS record buffers are separate (about 16 KiB in, the
     /// handshake flight out). See `tls_listener.Options`. `?void` in a build
     /// with `-Dhttp-tls=false` (`tls_enabled`).
+    ///
+    /// No 0-RTT: `bind` refuses a config with `early_data` set, with
+    /// `error.InvalidOptions`. This listener cannot tell a handler which
+    /// requests arrived as early data, so a replayed one would pass as an
+    /// ordinary one (RFC 8470 sections 3 and 5).
     tls: ?TlsOptions = null,
     /// Lend a connection its working memory one request at a time instead of
     /// taking the caller's for the whole connection. Null keeps the buffers
@@ -812,6 +817,17 @@ pub const Options = struct {
     /// to turn it off — this field, and `server_name` becoming optional
     /// above, close that gap.
     emit_date: bool = true,
+    /// `Alt-Svc` (RFC 7838) on every final response over HTTP/1.1 and HTTP/2,
+    /// the server's own error answers included, e.g.
+    /// `h3=":443"; ma=86400`. A handler that sets `Alt-Svc` itself wins (so
+    /// does an `error_headers` entry, on the answers no handler makes). Never
+    /// on 1xx, nor on 421: a client must ignore it there (RFC 7838 section 6).
+    /// `bind` refuses an empty value, or one that cannot be a field value
+    /// (CR, LF, NUL, another control octet), with `error.InvalidOptions`.
+    /// The value's syntax is not checked. Null (default) = not sent. A handler
+    /// leaves it off one response with `rw.alt_svc = null`. `ProxyHandler`
+    /// does not relay a backend's `Alt-Svc`.
+    alt_svc: ?[]const u8 = null,
     kernel_backlog: u31 = 128,
     /// SO_REUSEADDR, as Go sets on every listener: a restart can bind while
     /// the previous run's closed connections sit in TIME_WAIT (otherwise
@@ -1135,6 +1151,8 @@ pub fn bind(s: *Server) BindError!void {
     if (s.listener != null) return error.AlreadyBound;
     if (s.options.read_buffer_size == 0 or slabSize(&s.options) == null) return error.InvalidOptions;
     if (!tls_enabled and s.options.tls != null) return error.InvalidOptions;
+    if (tls_enabled) if (s.options.tls) |t| if (t.config.early_data != null) return error.InvalidOptions;
+    if (s.options.alt_svc) |v| if (v.len == 0 or !h1.isValidFieldValue(v)) return error.InvalidOptions;
     s.last_bind_error = null;
     const n = @max(1, s.options.accept_threads);
     // The multicore engine needs SO_REUSEPORT on every listener; the kernel
@@ -1871,6 +1889,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
                 .handler = o.handler,
                 .context = o.context,
                 .server_name = o.server_name,
+                .alt_svc = o.alt_svc,
                 .error_headers = o.error_headers,
                 .now = if (o.emit_date) .{ .ctx = @ptrCast(&s.io), .epochSeconds = ioEpochSeconds } else null,
                 .peer = peer,
@@ -1911,6 +1930,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
         .handler = o.handler,
         .context = o.context,
         .server_name = o.server_name,
+        .alt_svc = o.alt_svc,
         .error_headers = o.error_headers,
         .now = if (o.emit_date) .{ .ctx = @ptrCast(&s.io), .epochSeconds = ioEpochSeconds } else null,
         .peer = peer,
@@ -2510,6 +2530,9 @@ pub const StreamOptions = struct {
     context: ?*anyopaque = null,
     /// Auto `Server` response header; null = omit.
     server_name: ?[]const u8 = "zig-libs-http/0.1",
+    /// See `Options.alt_svc`. There is no `bind` here: a value it would
+    /// refuse is not sent.
+    alt_svc: ?[]const u8 = null,
     /// See `Options.error_headers`.
     error_headers: []const http.Header = &.{},
     /// Wall-clock source for the auto `Date` header; null = omit Date.
@@ -2521,6 +2544,17 @@ pub const StreamOptions = struct {
     /// Surfaced as `Request.is_tls` on every request of this stream: set it
     /// when `in`/`out` are the plaintext side of a TLS connection.
     is_tls: bool = false,
+    /// Surfaced as `Request.early_data`: set it when `in` carries TLS 0-RTT
+    /// data (RFC 8470) -- with a TLS stack of your own, for as long as its
+    /// handshake is not complete. It marks every request this stream or
+    /// `serveStep` call reads. `h2_server.Options` has no such mark: take no
+    /// early data on an HTTP/2 connection.
+    ///
+    /// With `serveStream` or `serveByAlpn` that includes the requests sent
+    /// after the handshake, so a route guarded by `requireNoEarlyData` answers
+    /// 425 to the client's retry on the same connection too. Only a `serveStep`
+    /// caller can drop the mark, once the early octets it buffered are read.
+    early_data: bool = false,
     /// Request line longer than this → 414 (see `Options`). null = no
     /// extra bound (the head buffer still applies).
     max_request_line_bytes: ?usize = null,
@@ -3020,6 +3054,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .context = opts.context,
         .peer = opts.peer,
         .is_tls = opts.is_tls,
+        .early_data = opts.early_data,
         .conn_request_index = req_index,
         .control = opts.control,
     };
@@ -3054,6 +3089,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .http1_0 = head.http1_0,
         .date = date,
         .server_name = opts.server_name,
+        .alt_svc = usableAltSvc(opts.alt_svc),
         .close_connection = !keep_alive,
         .serving = &opts,
         .compression = if (compression_on) opts.compression else null,
@@ -3238,10 +3274,24 @@ fn writeErrorResponse(opts: StreamOptions, out: *Writer, date: ?[]const u8, stat
     try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
     if (date) |d| try out.print("Date: {s}\r\n", .{d});
     if (opts.server_name) |sn| try out.print("Server: {s}\r\n", .{sn});
+    if (usableAltSvc(opts.alt_svc)) |v| if (status != 421 and !hasErrorHeader(opts.error_headers, "alt-svc"))
+        try out.print("Alt-Svc: {s}\r\n", .{v});
     var it = usableErrorHeaders(opts.error_headers);
     while (it.next()) |h| try out.print("{s}: {s}\r\n", .{ h.name, h.value });
     try out.print("Content-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{reason.len + 1});
     try out.print("{s}\n", .{reason});
+}
+
+fn usableAltSvc(value: ?[]const u8) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v.len != 0 and h1.isValidFieldValue(v)) v else null;
+}
+
+/// Whether a usable `error_headers` entry already carries `name`.
+fn hasErrorHeader(hs: []const http.Header, name: []const u8) bool {
+    var it = usableErrorHeaders(hs);
+    while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return true;
+    return false;
 }
 
 /// Method-token lookup against the shared vocabulary (case-sensitive, as
@@ -3309,13 +3359,42 @@ pub const Request = struct {
     /// The connection's control (over a socket); null otherwise. See
     /// `setReadDeadline`.
     control: ?*ConnControl = null,
-    /// HTTP/2 only: the request's stream id, so a handler that detaches its
-    /// response (`ResponseWriter.detach`) can name the stream to
-    /// `h2_server.Detached.push` later. Null on HTTP/1.1.
-    stream_id: ?u32 = null,
+    /// The request's stream id, so a handler that detaches its response
+    /// (`ResponseWriter.detach`) can name the stream to
+    /// `h2_server.Detached.push` later. Null on HTTP/1.1. 64 bits wide because
+    /// an HTTP/3 (QUIC) stream id has up to 62; an HTTP/2 one fits in 31.
+    stream_id: ?u64 = null,
+    /// The HTTP version the request came over; `.h1` covers 1.0 and 1.1
+    /// (`head.http1_0` tells them apart). Set by whoever makes the Request.
+    protocol: Protocol = .h1,
+    /// True when the transport this server ended delivered the request as
+    /// TLS / QUIC early data (0-RTT), which an attacker can replay (RFC 8470).
+    /// It is about that transport only: an `Early-Data` header, set by a
+    /// gateway in front, is not folded in here -- `requireNoEarlyData` reads
+    /// both. The socket server never sets it: `bind` refuses a TLS listener
+    /// that would take 0-RTT (`Options.tls`). Over your own TLS stream, set
+    /// `StreamOptions.early_data` (HTTP/1.1) or keep 0-RTT off.
+    /// `ProxyHandler` forwards such a request with `Early-Data: 1`.
+    early_data: bool = false,
     /// HTTP/2 under `Options.h2_dispatcher`: how `PeerWatch` and `Hold` learn
     /// that the stream was reset or the connection ended. Null elsewhere.
     h2_live: ?*const held_mod.StreamLiveness = null,
+
+    pub const Protocol = enum { h1, h2, h3 };
+
+    /// For a route a replayed request must not reach. True: go on. False: the
+    /// request may be a replay and has been answered `425 Too Early` (RFC 8470
+    /// section 5.2), so return from the handler. It may be one when
+    /// `early_data` is set or the request carries `Early-Data`, the mark a
+    /// gateway that forwarded early data must add (section 5.1); the server
+    /// there treats several or invalid instances as one `1`, so any counts.
+    /// A client that sends the header itself only gets itself a 425. Fails
+    /// like `ResponseWriter.writeError` (`HeadersSent` after the head).
+    pub fn requireNoEarlyData(req: *const Request, rw: *ResponseWriter) (ResponseWriter.SetHeaderError || Writer.Error)!bool {
+        if (!req.early_data and req.header("early-data") == null) return true;
+        try rw.writeError(425, "Too Early");
+        return false;
+    }
 
     /// The socket peer address (the direct client — meaningful as a client
     /// identity only when no trusted proxy sits in front; `ratelimit` /
@@ -3948,6 +4027,7 @@ pub const ResponseWriter = struct {
     chunk_buf: []u8,
     date: ?[]const u8,
     server_name: ?[]const u8,
+    alt_svc: ?[]const u8 = null,
     head_request: bool,
     http1_0: bool,
     close_connection: bool,
@@ -4123,6 +4203,10 @@ pub const ResponseWriter = struct {
         date: ?[]const u8 = null,
         /// Auto Server header; null = omit.
         server_name: ?[]const u8 = null,
+        /// `Alt-Svc` for a final response that carries none and is not 421;
+        /// null = omit. Must be a valid field value (not checked here) and
+        /// outlive the writer.
+        alt_svc: ?[]const u8 = null,
         /// Emit `Connection: close` (the connection won't be reused).
         close_connection: bool = false,
         /// The h1 serving loop's options, asked when the head is written
@@ -4181,6 +4265,7 @@ pub const ResponseWriter = struct {
             .chunk_buf = chunk_buf,
             .date = opts.date,
             .server_name = opts.server_name,
+            .alt_svc = opts.alt_svc,
             .head_request = opts.head_request,
             .http1_0 = opts.http1_0,
             .close_connection = opts.close_connection,
@@ -5335,6 +5420,11 @@ pub const ResponseWriter = struct {
         }
         if (!saw_date) if (rw.date) |d| try out.print("Date: {s}\r\n", .{d});
         if (!saw_server) if (rw.server_name) |sn| try out.print("Server: {s}\r\n", .{sn});
+        if (rw.altSvcToAdd()) |v| {
+            try out.writeAll("Alt-Svc: ");
+            try out.writeAll(v);
+            try out.writeAll("\r\n");
+        }
         // Cache safety: while compression is enabled, every response
         // could differ by Accept-Encoding — tell caches so, whether or
         // not this particular response is compressed (Go gzip-handler
@@ -5363,6 +5453,16 @@ pub const ResponseWriter = struct {
         try out.writeAll("\r\n");
         rw.sent_head = true;
         rw.fireHeadHook();
+    }
+
+    /// The `Alt-Svc` this head still lacks (see `Options.alt_svc`).
+    fn altSvcToAdd(rw: *const ResponseWriter) ?[]const u8 {
+        const v = rw.alt_svc orelse return null;
+        if (rw.status < 200 or rw.status == 421) return null;
+        for (rw.headers[0..rw.headers_len]) |hd| {
+            if (std.ascii.eqlIgnoreCase(hd.name, "alt-svc")) return null;
+        }
+        return v;
     }
 
     fn fireHeadHook(rw: *ResponseWriter) void {
@@ -5439,6 +5539,7 @@ pub const ResponseWriter = struct {
         }
         if (!saw_date) if (rw.date) |d| try sink.put(sink.ctx, "date", d);
         if (!saw_server) if (rw.server_name) |sn| try sink.put(sink.ctx, "server", sn);
+        if (rw.altSvcToAdd()) |v| try sink.put(sink.ctx, "alt-svc", v);
         if (rw.compression != null and !vary_covered)
             try sink.put(sink.ctx, "vary", "Accept-Encoding");
         if (rw.content_encoding) |ce| try sink.put(sink.ctx, "content-encoding", ce);
@@ -9378,6 +9479,26 @@ fn waitNoConns(io: std.Io, server: *Server) !void {
     }
 }
 
+/// Counts the connections a test's server took. It only grows, so waiting on
+/// it cannot miss a connection that has already ended again, which waiting on
+/// `activeConnections() != 0` could -- and then waited for ever.
+const ConnSeen = struct {
+    n: std.atomic.Value(u32) = .init(0),
+
+    fn record(ctx: ?*anyopaque, _: ?net.IpAddress, state: ConnState) void {
+        const c: *ConnSeen = @ptrCast(@alignCast(ctx.?));
+        if (state == .new) _ = c.n.fetchAdd(1, .release);
+    }
+
+    fn wait(c: *ConnSeen, io: std.Io) !void {
+        var waited: u32 = 0;
+        while (c.n.load(.acquire) == 0) : (waited += 5) {
+            if (waited > 5000) return error.ConnectionNeverSeen;
+            try sleepMs(io, 5);
+        }
+    }
+};
+
 fn expectOneTimeout(log: *const ErrorLogForTest, want: anyerror) !void {
     var timed: usize = 0;
     for (log.events[0..log.n]) |e| if (e.kind == .timed_out) {
@@ -9540,9 +9661,12 @@ test "on_error: a client that stops reading is reported as WriteTimeout" {
     defer threaded.deinit();
     const io = threaded.io();
     var log: ErrorLogForTest = .{};
+    var seen: ConnSeen = .{};
     var server = init(io, testing.allocator, .{
         .handler = bigHandler,
         .write_timeout_ms = 150,
+        .on_conn_state = ConnSeen.record,
+        .on_conn_state_ctx = &seen,
         .on_error = ErrorLogForTest.record,
         .on_error_ctx = &log,
     });
@@ -9561,7 +9685,7 @@ test "on_error: a client that stops reading is reported as WriteTimeout" {
     var sw = stream.writer(io, &wbuf);
     try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     try sw.interface.flush();
-    while (server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     try waitNoConns(io, &server);
     try expectOneTimeout(&log, error.WriteTimeout);
 }
@@ -9657,11 +9781,14 @@ fn bigSummary(write_timeout_ms: u32, reset: bool) !SummaryRec {
     defer threaded.deinit();
     const io = threaded.io();
     var rec: SummaryRec = .{};
+    var seen: ConnSeen = .{};
     const began_ns = nowNs(io);
     {
         var server = init(io, testing.allocator, .{
             .handler = bigHandler,
             .write_timeout_ms = write_timeout_ms,
+            .on_conn_state = ConnSeen.record,
+            .on_conn_state_ctx = &seen,
             .on_conn_closed = SummaryRec.record,
             .on_conn_closed_ctx = &rec,
         });
@@ -9680,7 +9807,7 @@ fn bigSummary(write_timeout_ms: u32, reset: bool) !SummaryRec {
             var sw = stream.writer(io, &wbuf);
             try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
             try sw.interface.flush();
-            while (server.activeConnections() == 0) try sleepMs(io, 5);
+            try seen.wait(io);
             if (reset) {
                 // Let the server fill the socket buffers and block in its write.
                 try sleepMs(io, 100);
@@ -11273,7 +11400,13 @@ test "integration: a client that stops reading is dropped after the write timeou
     defer threaded.deinit();
     const io = threaded.io();
 
-    var server = init(io, testing.allocator, .{ .handler = bigHandler, .write_timeout_ms = 150 });
+    var seen: ConnSeen = .{};
+    var server = init(io, testing.allocator, .{
+        .handler = bigHandler,
+        .write_timeout_ms = 150,
+        .on_conn_state = ConnSeen.record,
+        .on_conn_state_ctx = &seen,
+    });
     defer server.deinit();
     server.bind() catch |err| {
         return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
@@ -11294,7 +11427,7 @@ test "integration: a client that stops reading is dropped after the write timeou
     try sw.interface.flush();
     // Never read: the response (far larger than both socket buffers) stalls,
     // and the server must give up on the connection.
-    while (server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     var waited: u32 = 0;
     while (server.activeConnections() != 0) : (waited += 10) {
         if (waited > 5000) return error.ConnectionNeverDropped;
@@ -12270,7 +12403,7 @@ fn fuzzGzipBody(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         },
     }
     const compressed = try gzipAlloc(plain[0..plen]);
-    defer gpa.free(compressed);
+    defer testing.allocator.free(compressed); // `gzipAlloc`'s allocator, not the harness's
     var damaged = false;
     var n = compressed.len;
     for (0..src.valueRangeAtMost(u8, 0, 3)) |_| {
@@ -13332,6 +13465,9 @@ test "wave3: response_timeout_ms bounds a write blocked under a longer write_tim
     var log: ErrorLogForTest = .{};
     o.on_error = ErrorLogForTest.record;
     o.on_error_ctx = &log;
+    var seen: ConnSeen = .{};
+    o.on_conn_state = ConnSeen.record;
+    o.on_conn_state_ctx = &seen;
     const l = try W3Live.start(o);
     defer l.stop();
     const io = l.io();
@@ -13344,7 +13480,7 @@ test "wave3: response_timeout_ms bounds a write blocked under a longer write_tim
     try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     try sw.interface.flush();
     const started = nowNs(io);
-    while (l.server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     try waitNoConns(io, &l.server);
     // Not the 4 s write stall: the response deadline cut the blocked write.
     try testing.expect((nowNs(io) - started) / std.time.ns_per_ms < 2_000);
@@ -14685,6 +14821,9 @@ fn maStalledReaderTimeout(opts: Options, want: anyerror) !void {
     o.handler = bigHandler;
     o.on_error = ErrorLogForTest.record;
     o.on_error_ctx = &log;
+    var seen: ConnSeen = .{};
+    o.on_conn_state = ConnSeen.record;
+    o.on_conn_state_ctx = &seen;
     var server = init(io, testing.allocator, o);
     defer server.deinit();
     server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
@@ -14701,7 +14840,7 @@ fn maStalledReaderTimeout(opts: Options, want: anyerror) !void {
     var sw = stream.writer(io, &wbuf);
     try sw.interface.writeAll("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     try sw.interface.flush();
-    while (server.activeConnections() == 0) try sleepMs(io, 5);
+    try seen.wait(io);
     try waitNoConns(io, &server);
     try expectOneTimeout(&log, want);
 }
