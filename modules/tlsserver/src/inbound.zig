@@ -72,12 +72,21 @@ pub const Joiner = struct {
     /// One past the last octet ever written since `init` / `reset`: what
     /// `reset` zeroes (compaction leaves old octets behind `end`).
     dirty: usize = 0,
+    /// The longest fragment `push` is given: the room kept for one beside
+    /// the longest message. A whole record, unless the caller cuts its
+    /// input smaller (`Server.setQuicFragmentRoom`).
+    fragment_room: usize = record.max_plaintext_len,
 
     /// The buffer length `init` needs for messages up to `max_message`
     /// octets: one whole message plus one more record's worth of fragment,
     /// so a push never has to be refused for room.
     pub fn bufferLen(max_message: usize) usize {
-        return 4 + max_message + record.max_plaintext_len;
+        return bufferLenFor(max_message, record.max_plaintext_len);
+    }
+
+    /// The same with another `fragment_room`.
+    pub fn bufferLenFor(max_message: usize, room: usize) usize {
+        return 4 + max_message + room;
     }
 
     /// A `buf` shorter than `bufferLen(0)` is accepted but useless: it
@@ -88,7 +97,7 @@ pub const Joiner = struct {
     }
 
     pub fn maxMessage(self: *const Joiner) usize {
-        return self.buf.len -| bufferLen(0);
+        return self.buf.len -| bufferLenFor(0, self.fragment_room);
     }
 
     /// No octet held: neither a partial message nor an undelivered one.
@@ -96,7 +105,7 @@ pub const Joiner = struct {
         return self.start == self.end;
     }
 
-    /// Append one record's handshake content (≤ 2^14 octets). Call only
+    /// Append one record's handshake content (≤ `fragment_room` octets). Call only
     /// when `next` has returned null: every complete message delivered.
     pub fn push(self: *Joiner, fragment: []const u8) JoinError!void {
         const held = self.end - self.start;
@@ -824,6 +833,31 @@ test "joiner: a message over the cap is refused from its header alone" {
     m[3] = 100;
     s.plain(.handshake, &m);
     try expectHandshake(try in2.next(s.bytes()), 1, m[4..]);
+}
+
+test "joiner: with a smaller fragment room the cap on a message stays, and the buffer shrinks" {
+    const room = 8;
+    var b: [Joiner.bufferLenFor(100, room)]u8 = undefined;
+    try testing.expectEqual(@as(usize, 112), b.len);
+    var j: Joiner = .init(&b);
+    try testing.expectEqual(4 + 100 + record.max_plaintext_len, Joiner.bufferLen(100));
+    // By default the room is a record's, and nothing is left for a message.
+    try testing.expectEqual(@as(usize, 0), j.maxMessage());
+    j.fragment_room = room;
+    try testing.expectEqual(@as(usize, 100), j.maxMessage());
+    // The worst case: all but the last octet of the longest message, then a
+    // whole piece that also has the next one's beginning.
+    var in: [120]u8 = @splat(0x61);
+    in[0..4].* = .{ 1, 0, 0, 100 };
+    in[104..108].* = .{ 1, 0, 0, 3 };
+    try j.push(in[0..103]);
+    try testing.expectEqual(null, try j.next());
+    try j.push(in[103..111]);
+    try testing.expectEqualSlices(u8, in[0..104], (try j.next()).?.raw);
+    try testing.expectEqualSlices(u8, in[104..111], (try j.next()).?.raw);
+    try testing.expectEqual(null, try j.next());
+    try j.push(&.{ 1, 0, 0, 101 });
+    try testing.expectError(error.HandshakeTooLarge, j.next());
 }
 
 test "Joiner with a too-small buffer refuses instead of writing out of bounds" {
