@@ -102,6 +102,7 @@ pub const KeyRing = struct {
     /// Packets that did not authenticate, all levels together (RFC 9001 §6.6).
     refused: u64 = 0,
 
+    // secret-api-ok: a ring without a key.
     pub fn init(gpa: Allocator, version: Version) KeyRing {
         return .{ .gpa = gpa, .version = version };
     }
@@ -287,6 +288,7 @@ pub const KeyRing = struct {
     }
 
     /// Replaces the previous read key by the next one when its time has come.
+    // secret-api-ok: the key is made in place by `PacketKey.initNext`, which clears behind itself. Probed.
     pub fn tick(k: *KeyRing, now: Instant) void {
         const at = k.deadline() orelse return;
         if (now < at) return;
@@ -340,6 +342,7 @@ pub const KeyRing = struct {
     }
 
     /// Moves our write key to the next epoch. To start an update ask `mayUpdate` first.
+    // secret-api-ok: the key is made in place by `PacketKey.initNext`, which clears behind itself. Probed.
     pub fn updateWrite(k: *KeyRing) void {
         // In place of the old key. As long as the suite wants it, since `install`.
         k.write.packet.initNext(k.suite, k.version, k.write_secret[0..k.suite.secretLength()]) catch unreachable;
