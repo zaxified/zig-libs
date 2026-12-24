@@ -41,7 +41,9 @@ when there is none (a file opening with a `//!` block must keep it first).
 
 It refuses, before writing anything: an anchor that occurs 0 or 2+ times on its
 line, a `<new>` without `mut(<id>)`, a duplicate id, id 0 (reserved for the
-original). After writing it counts the distinct `mut(N)` calls per file and
+original), and a `defer`/`errdefer` whose replacement does not begin with the
+same keyword (`if (!mut(3)) { errdefer x(); }` ends with its own block: the
+original would be gone too; write `errdefer if (!mut(3)) x();`). After writing it counts the distinct `mut(N)` calls per file and
 fails unless they equal the list -- a failed insert must never leave an
 unmutated copy whose every mutant "survives" (met twice, 2026-10-05).
 """
@@ -92,6 +94,10 @@ def main() -> None:
         seen.add(mid)
         if f"mut({mid})" not in new:
             fail(f"{spec}:{n}: replacement lacks mut({mid})")
+        scoped = re.match(r"\s*(errdefer|defer)\b", old)
+        if scoped and not re.match(rf"\s*{scoped[1]}\b", new):
+            fail(f"{spec}:{n}: a `{scoped[1]}` moved into a block or a branch of its own ends with it, "
+                 f"also with the switch off: write `{scoped[1]} if (!mut({mid})) ...`")
         by_file[path].append((line, mid, old, new))
 
     out: dict[str, str] = {}
