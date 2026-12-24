@@ -905,9 +905,22 @@ section 8.1). There is no `body_timeout` over HTTP/2, for such a request as for 
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
 `push` (`h2-push` of `bench-http`, 31.6 to 37.9 ns, 2026-12-23); the other HTTP/2 rows stayed within 1 % of the code before
-the move, and a server that only speaks HTTP/2 did not grow. The server's own answers (2026-12-24) moved the same
-row by another 4.9 % (36.6 to 38.4 ns, 7 pairs, ranges apart) and no other: no line on its path changed and its functions
-kept their size, so the place of the code in the binary is the likely cause; that is not proven.
+the move, and a server that only speaks HTTP/2 did not grow. The server's own answers and the responses that
+stay open (2026-12-24) changed what a request costs by next to nothing. Counted are user instructions, by the hardware
+counter between two calls of the same function of `bench-http` (before, after; three runs agree to the instruction):
+
+| row | before | after | |
+|---|---|---|---|
+| h1 `get` | 11 961 | 11 961 | 0 % |
+| `h2-get` | 17 785 | 17 785 | 0 % |
+| `h2-post` | 17 397 | 17 430 | +0.19 % |
+| `h2-large` | 41 652 | 41 633 | -0.05 % |
+| `h2-push`, one push | 440.7 | 439.8 | -0.20 % |
+
+In time `h2-push` moved between two builds from 36.6 to 38.4 ns and in another pair from 38.5 to 35.8 ns, with the same
+instructions: such steps are the place of the code in the binary. `ResponseWriter.setHeader` is a small inline
+wrapper that looks for blanks to trim, around the old body: as one longer function the compiler no longer folded it into a handler that
+passes literals, and both GET rows ran 368 instructions more (+2.1 % and +3.1 %).
 
 ## Backlog / deferred
 
@@ -917,6 +930,10 @@ kept their size, so the place of the code in the binary is the likely cause; tha
   body stands still for ever holds its stream, and its handler if one reads it, until the read timeout of the connection
   or `Dispatcher.stall_timeout_ms` ends the wait; other traffic on the connection keeps the first from running out. The
   same for a response left open whose request never ends.
+- **Answers are not wiped** (2026-12-24): `mux` zeroes the body and the field lists of a request before their memory goes
+  back, not what belongs to the answer: the response buffer and `header_buf` of the `ResponseWriter`, the DATA frame the
+  framer holds, the frames that wait for the socket. A `Set-Cookie` or a private body stays in freed memory until it is
+  used again. To wipe them costs every request; measure first, and only what was written.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a

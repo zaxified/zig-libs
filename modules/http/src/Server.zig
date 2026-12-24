@@ -4327,9 +4327,19 @@ pub const ResponseWriter = struct {
     /// taken off, here and in every other call that takes a value: HTTP/1.1
     /// would send them for the peer to drop, over HTTP/2 and HTTP/3 a value
     /// must not have them.
-    pub fn setHeader(rw: *ResponseWriter, name: []const u8, given: []const u8) SetHeaderError!void {
+    pub inline fn setHeader(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
+        // Small on purpose: a caller with literals keeps the call the compiler can fold.
+        if (value.len != 0 and (value[0] <= ' ' or value[value.len - 1] <= ' ')) return rw.setPadded(name, value);
+        return rw.setTrimmed(name, value);
+    }
+
+    noinline fn setPadded(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
+        @branchHint(.cold);
+        return rw.setTrimmed(name, trimValue(value));
+    }
+
+    fn setTrimmed(rw: *ResponseWriter, name: []const u8, value: []const u8) SetHeaderError!void {
         if (rw.sent_head) return error.HeadersSent;
-        const value = trimValue(given);
         if (!validHeaderName(name) or !validHeaderValue(value)) return error.InvalidHeader;
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             // Content-Length and a trailer section are mutually exclusive:

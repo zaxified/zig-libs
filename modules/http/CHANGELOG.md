@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `ResponseWriter.setHeader` is an inline wrapper that looks for SP and HTAB at the two ends of the value; what it takes, refuses and sets is as before.
 - **2026-12-23** — **BUG FIX (HTTP/2, server and client): the padding of DATA frames is given back to the flow-control windows** (RFC 9113 section 6.9.1). It was charged and never returned, so a peer that pads its DATA had no window left after 64 KiB of padding on a connection or a stream, and an upload or a download stood still. The connection layer returns it itself (`h2.Connection.recv`); a caller of that layer goes on returning only the octets it sees. **ADDED:** `h2.shouldSendCredit`, when a WINDOW_UPDATE is worth its octets.
   Affected: tags 2026-08-14 to 2026-12-19.
 - **2026-12-23** — **BUG FIX (server, HTTP/2): a stream error on a response left open is reported.** The server reset the stream and kept it among those that are open: `takeClosed` did not give its id, `push` went on taking octets, and WINDOW_UPDATEs for nobody could follow.
