@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: MIT
+
+//! One rule of `Endpoint` a test: admission, tokens, the answers without a connection, connection
+//! IDs, turns, memory. Datagrams move by hand where the order matters.
+
+const std = @import("std");
+const testing = std.testing;
+const quic = @import("root.zig");
+const packet = @import("packet.zig");
+const connection = @import("connection.zig");
+const endpoint = @import("endpoint.zig");
+const answers = @import("endpoint_answers.zig");
+const token = @import("token.zig");
+const real = @import("sim/real.zig");
+const api = @import("sim/api.zig");
+const town = @import("sim/town.zig");
+const Address = quic.Address;
+const Cid = quic.Cid;
+const Town = town.Town;
+const Worker = town.Worker;
+const End = town.End;
+const ms = town.ms;
+const second = 1000 * ms;
+
+const server_at = api.address(1, 443);
+
+pub const Rig = struct {
+    w: *real.World,
+    t: *Town,
+    /// Room for what goes around by hand.
+    a: [16 * 1500]u8 = undefined,
+    reply: [endpoint.max_reply]u8 = undefined,
+
+    pub fn init(o: town.Options) !Rig {
+        const w: *real.World = try .create(testing.allocator);
+        errdefer w.destroy();
+        const t = try testing.allocator.create(Town);
+        errdefer testing.allocator.destroy(t);
+        try t.init(testing.allocator, w, o);
+        return .{ .w = w, .t = t };
+    }
+
+    pub fn deinit(r: *Rig) void {
+        r.t.deinit();
+        testing.allocator.destroy(r.t);
+        r.w.destroy();
+    }
+
+    pub fn server(r: *Rig) *endpoint.Endpoint {
+        return r.t.server().e;
+    }
+
+    /// The first datagram of a new client, which is not sent.
+    pub fn initial(r: *Rig, job: town.Job) ![]u8 {
+        const n = try r.t.connect(0, job);
+        return (try r.transmit(n)).?;
+    }
+
+    pub fn clientOf(r: *Rig, number: u32) *quic.Connection {
+        for (r.t.hosts[1..]) |*h| for (h.workers[0].apps) |*a| if (a.used and a.number == number) return h.workers[0].e.get(a.handle).?;
+        unreachable;
+    }
+
+    /// What a client sends next.
+    pub fn transmit(r: *Rig, number: u32) !?[]u8 {
+        const x = r.clientOf(number).transmit(r.t.now, &r.a, 1) orelse return null;
+        return r.a[0..x.len];
+    }
+
+    /// `bytes` arrive at `e` from `from`.
+    pub fn hit(r: *Rig, e: *endpoint.Endpoint, who: Address, bytes: []u8) ?endpoint.Outcome {
+        var b: endpoint.Batch = .{ .local = server_at, .remote = who, .bytes = bytes };
+        const o = e.receive(r.t.now, &b, &r.reply);
+        std.debug.assert(b.at == b.bytes.len);
+        return o;
+    }
+
+    /// The same octets once more: `receive` changes them.
+    pub fn copy(r: *Rig, bytes: []const u8) []u8 {
+        @memcpy(r.a[8000..][0..bytes.len], bytes);
+        return r.a[8000..][0..bytes.len];
+    }
+};
+
+/// Keeps every client waiting for the test to decide.
+fn wait(_: ?*anyopaque, _: *Worker, _: endpoint.WaitingId) anyerror!void {}
+
+fn from(k: u16) Address {
+    return .{ .ip4 = .{ .bytes = .{ 198, 51, @truncate(k >> 8), @truncate(k) }, .port = 4433 } };
+}
+
+const base: endpoint.Config = .{ .connection = undefined, .server = true, .max_connections = 400, .unix_at_zero = 1_797_984_000 };
+
+fn serverWith(comptime fields: anytype) endpoint.Config {
+    var c = base;
+    inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |name| @field(c, name) = @field(fields, name);
+    return c;
+}
+
+const always_retry: endpoint.Load = .{ .handshakes = 0, .octets = 1 << 30 };
+
+// ── admission ───────────────────────────────────────────────────────────────
+
+test "endpoint: a client waits for a decision, and nothing is made for it before" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const again: [1200]u8 = sent[0..1200].*;
+    const calls = e.count.calls;
+    const id = r.hit(e, from(1), sent).?.incoming;
+    // One chunk for the datagram.
+    try testing.expectEqual(calls + 1, e.count.calls);
+    const in = e.incoming(id).?;
+    try testing.expect(in.remote.eql(&from(1)) and in.local.eql(&server_at) and in.validated == .no and in.version == .v1);
+    try testing.expectEqual(r.t.now, in.came);
+    try testing.expectEqualSlices(u8, in.dcid.slice(), in.original_dcid.slice());
+    try testing.expectEqualSlices(u8, again[6..][0..8], in.dcid.slice());
+    try testing.expectEqual(@as(u32, 1), e.stats().waiting);
+    // The same client again: kept with the first, four in all.
+    for (0..4) |i| {
+        try testing.expect(r.hit(e, from(1), r.copy(&again)) == null);
+        try testing.expectEqual(@as(u64, i / 3), e.stats().dropped_waiting);
+    }
+    // The same octets from another address are another client.
+    const other = r.hit(e, from(2), r.copy(&again)).?.incoming;
+    try testing.expectEqual(@as(u32, 2), e.stats().waiting);
+    try testing.expectEqual(@as(usize, 2), e.routes.len);
+    const h = try e.accept(r.t.now, id, .{ .tls = &r.t.tls });
+    try testing.expect(e.incoming(id) == null and e.incoming(other) != null);
+    try testing.expectError(error.Gone, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+    try testing.expectEqual(@as(u64, 1), e.get(h).?.stats.packets_received);
+    try testing.expectEqual(@as(u64, 3), e.get(h).?.stats.dropped_duplicate);
+    // Now it is the connection's.
+    try testing.expect(r.hit(e, from(1), r.copy(&again)) == null);
+    try testing.expectEqual(@as(u64, 4), e.get(h).?.stats.dropped_duplicate);
+    e.ignore(other);
+    e.ignore(other);
+    try testing.expect(e.incoming(other) == null);
+    try testing.expectEqual(@as(u32, 0), e.stats().waiting);
+    // Our connection ID and the client's first.
+    try testing.expectEqual(@as(usize, 2), e.routes.len);
+}
+
+test "endpoint: a handle and an id name what they named, or nothing" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .max_connections = 2 }) });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const first = r.hit(e, from(1), r.copy(sent)).?.incoming;
+    const h = try e.accept(r.t.now, first, .{ .tls = &r.t.tls });
+    e.release(h);
+    try testing.expect(e.get(h) == null);
+    try testing.expectEqual(@as(usize, 0), e.inUse());
+    const next = r.hit(e, from(1), r.copy(sent)).?.incoming;
+    try testing.expectEqual(first.index, next.index);
+    try testing.expect(e.incoming(first) == null);
+    const g = try e.accept(r.t.now, next, .{ .tls = &r.t.tls });
+    try testing.expectEqual(h.index, g.index);
+    // Every call with the old one does nothing.
+    try testing.expect(e.get(h) == null);
+    e.release(h);
+    try testing.expectEqual(g, e.next(r.t.now).?);
+    e.wake(h);
+    e.hold(h);
+    try testing.expect(e.next(r.t.now) == null and !e.blocked);
+    e.rearm(h);
+    try testing.expectEqual(@as(usize, 0), e.timers.len);
+    e.rearm(g);
+    try testing.expectEqual(@as(usize, 1), e.timers.len);
+    try testing.expect(e.get(g) != null);
+    for ([_]endpoint.Handle{ .{ .index = 1, .generation = 0 }, .{ .index = 2, .generation = 0 }, .{ .index = 0xffffffff, .generation = 0 } }) |x| try testing.expect(e.get(x) == null);
+    try testing.expect(e.incoming(.{ .index = 64, .generation = 0 }) == null);
+    try testing.expect(e.refuse(r.t.now, first, &r.reply) == null and e.retry(r.t.now, first, &r.reply) == null);
+}
+
+test "endpoint: the owner refuses, sends a Retry, or says nothing" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    r.t.policy = wait;
+    const e = r.server();
+    // Refused: the client knows at once.
+    const a = try r.t.connect(0, .{});
+    try r.t.run(12 * ms);
+    var x = e.refuse(r.t.now, .{ .index = 0, .generation = 0 }, &r.reply).?;
+    try testing.expect(x.len < 100);
+    try r.t.send(&x, r.reply[0..x.len]);
+    try r.t.run(second);
+    try testing.expectEqual(End.refused, r.t.ends.items[a]);
+    // A Retry: it comes back, with proof.
+    const b = try r.t.connect(0, .{ .version = .v2 });
+    try r.t.run(12 * ms);
+    var id: endpoint.WaitingId = .{ .index = 0, .generation = 1 };
+    const before = e.incoming(id).?.*;
+    x = e.retry(r.t.now, id, &r.reply).?;
+    try testing.expect(e.incoming(id) == null);
+    try r.t.send(&x, r.reply[0..x.len]);
+    try r.t.run(21 * ms);
+    id.generation = 2;
+    const back = e.incoming(id).?.*;
+    try testing.expect(back.validated == .retry);
+    try testing.expectEqualSlices(u8, before.dcid.slice(), back.original_dcid.slice());
+    try testing.expect(!back.dcid.eql(before.dcid.slice()));
+    // A client follows one Retry only: a second is not made, and it still waits.
+    try testing.expect(e.retry(r.t.now, id, &r.reply) == null);
+    r.t.policy = null;
+    try r.t.server().admit(id);
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[b]);
+    // Neither: it gives up by itself.
+    r.t.policy = wait;
+    const c = try r.t.connect(0, .{});
+    try r.t.run(12 * ms);
+    e.ignore(.{ .index = 0, .generation = 3 });
+    try r.t.run(400 * ms);
+    try testing.expectEqual(End.running, r.t.ends.items[c]);
+    try testing.expectEqual(@as(u64, 1), e.stats().refusals);
+    try testing.expectEqual(@as(u64, 1), e.stats().retries);
+}
+
+test "endpoint: a place among those that wait is good for ten seconds when others want it" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .max_waiting = 3 }) });
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    var ids: [3]endpoint.WaitingId = undefined;
+    for (&ids, 0..) |*id, i| {
+        id.* = r.hit(e, from(@intCast(i)), r.copy(sent)).?.incoming;
+        r.t.now += second;
+    }
+    try testing.expect(r.hit(e, from(9), r.copy(sent)) == null);
+    try testing.expectEqual(@as(u64, 1), e.stats().dropped_full);
+    // One from the middle, so that the order is not that of the places.
+    e.ignore(ids[1]);
+    ids[1] = r.hit(e, from(4), r.copy(sent)).?.incoming;
+    r.t.now += 7 * second - 1;
+    try testing.expect(r.hit(e, from(9), r.copy(sent)) == null);
+    r.t.now += 1;
+    const new = r.hit(e, from(9), r.copy(sent)).?.incoming;
+    try testing.expect(e.incoming(ids[0]) == null and e.incoming(ids[1]) != null and e.incoming(ids[2]) != null and e.incoming(new) != null);
+    r.t.now += second;
+    try testing.expect(r.hit(e, from(10), r.copy(sent)) == null);
+    r.t.now += second;
+    _ = r.hit(e, from(10), r.copy(sent)).?.incoming;
+    try testing.expect(e.incoming(ids[2]) == null and e.incoming(ids[1]) != null);
+    try testing.expectEqual(@as(u32, 3), e.stats().waiting);
+}
+
+test "endpoint: what is no Initial packet leaves nothing behind" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    const sent = try r.initial(.{});
+    const bad = r.copy(sent);
+    bad[600] ^= 1;
+    const id = r.hit(e, from(1), bad).?.incoming;
+    try testing.expectError(error.Junk, e.accept(r.t.now, id, .{ .tls = &r.t.tls }));
+    try testing.expect(e.incoming(id) == null);
+    var s = e.stats();
+    try testing.expectEqual([4]u64{ 0, 0, 1, 0 }, [4]u64{ s.connections, s.half_open.octets, s.junk, s.accepted });
+    try testing.expectEqual(@as(usize, 0), e.inUse());
+    try testing.expectEqual(@as(usize, 0), e.routes.len);
+    try testing.expect(e.next(r.t.now) == null);
+    // Nothing that is too short, has a short connection ID, or no port to answer to.
+    try testing.expect(r.hit(e, from(1), r.copy(sent)[0..1199]) == null);
+    const short = r.copy(sent);
+    short[5] = 7;
+    try testing.expect(r.hit(e, from(1), short) == null);
+    s = e.stats();
+    // The octet moved from one connection ID to the other makes the header unreadable, or unknown.
+    try testing.expectEqual(@as(u64, 2), s.dropped_unknown + s.dropped_malformed);
+    try testing.expect(r.hit(e, .{ .ip4 = .{ .bytes = .{ 1, 2, 3, 4 }, .port = 0 } }, r.copy(sent)) == null);
+    try testing.expectEqual(s.dropped_malformed + 1, e.stats().dropped_malformed);
+    var tiny = [_]u8{0xc0};
+    try testing.expect(r.hit(e, from(1), &tiny) == null);
+    try testing.expectEqual(s.dropped_malformed + 2, e.stats().dropped_malformed);
+}
+
+test "endpoint: a connection ID of eight octets begins a connection, one of seven does not" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    for ([_]u8{ 7, 8, 20 }) |len| {
+        @memset(&r.a, 0);
+        // A Length that says 1000: whatever is in it is for later.
+        const w = try packet.writeLong(&r.a, .{ .version = .v1, .type = .initial, .dcid = ("abcdefghijklmnopqrst")[0..len], .scid = "", .pn = 0, .pn_len = 1 });
+        try packet.setLength(&r.a, w, 1000);
+        const o = r.hit(r.server(), from(len), r.a[0..1200]);
+        try testing.expectEqual(len >= 8, o != null);
+    }
+}
+
+test "endpoint: full means refused for who has proved its address, and silence for others" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .max_connections = 1 }) });
+    defer r.deinit();
+    const e = r.server();
+    const stays = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[stays]);
+    try testing.expectEqual(@as(u32, 1), e.stats().connections);
+    try testing.expect(r.t.hosts[1].token_len != 0);
+    const a = try r.t.connect(0, .{});
+    const b = try r.t.connect(0, .{ .token = true });
+    try r.t.run(100 * ms);
+    try testing.expectEqual(End.running, r.t.ends.items[a]);
+    try testing.expectEqual(End.refused, r.t.ends.items[b]);
+    try testing.expectEqual(@as(u64, 1), e.stats().refusals);
+    // Within the rate: ten at once, then a hundred in a second.
+    const sent = try r.initial(.{ .token = true });
+    var said: usize = 0;
+    r.t.now += second;
+    for (0..50) |_| said += @intFromBool(r.hit(e, r.t.hosts[1].address, r.copy(sent)) != null);
+    try testing.expectEqual(@as(usize, 10), said);
+    for (0..100) |_| {
+        r.t.now += 10 * ms;
+        said += @intFromBool(r.hit(e, r.t.hosts[1].address, r.copy(sent)) != null);
+        said += @intFromBool(r.hit(e, r.t.hosts[1].address, r.copy(sent)) != null);
+    }
+    try testing.expectEqual(@as(usize, 110), said);
+    try testing.expectEqual(@as(u64, 140), e.stats().unsaid);
+}
+
+test "endpoint: without `server` nobody comes in" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.t.hosts[1].workers[0].e;
+    const sent = try r.initial(.{});
+    const known = e.stats().dropped_unknown;
+    try testing.expect(r.hit(e, from(1), r.copy(sent)) == null);
+    std.mem.writeInt(u32, sent[1..5], 0xabcd, .big);
+    try testing.expect(r.hit(e, from(1), sent) == null);
+    try testing.expectEqual(known + 2, e.stats().dropped_unknown);
+}
+
+test "endpoint: a configuration nobody can work with is refused at the start" {
+    const good: quic.connection.Config = .{};
+    const seed: [32]u8 = @splat(1);
+    var e: endpoint.Endpoint = undefined;
+    var ok = base;
+    ok.connection = &good;
+    try e.init(testing.allocator, &ok, &seed);
+    e.deinit();
+    const key: token.Key = @splat(1);
+    const Bad = struct {
+        fn of(comptime name: []const u8, value: anytype) endpoint.Config {
+            var c = base;
+            c.connection = &good;
+            @field(c, name) = value;
+            return c;
+        }
+    };
+    const none: []const quic.Version = &.{};
+    const many: []const quic.Version = &.{ .v1, .v2, .v1, .v2, .v1 };
+    var bad = [_]endpoint.Config{
+        Bad.of("max_connections", 0),                Bad.of("max_connections", (1 << 24) + 1),                              Bad.of("workers", 0),
+        Bad.of("worker", 1),                         Bad.of("cid_len", 7),                                                  Bad.of("cid_len", 21),
+        Bad.of("cid_len", 0),                        Bad.of("versions", none),                                              Bad.of("versions", many),
+        Bad.of("max_waiting", 0),                    Bad.of("workers", 2),                                                  Bad.of("answers_per_second", 1_000_000_001),
+        Bad.of("retries_per_second", 1_000_000_001), Bad.of("pool", quic.pool.Pool.Options{ .chunk_size = 1199 }),          Bad.of("keys", endpoint.Config.Keys{ .token_before = &key }),
+        Bad.of("workers", 257),                      Bad.of("connection", &quic.connection.Config{ .max_datagram = 1199 }), Bad.of("connection", &quic.connection.Config{ .handshake = .{ .client_message = 1 } }),
+    };
+    bad[15].keys.token = &key;
+    for (&bad, 0..) |*c, i| {
+        errdefer std.debug.print("number {d}\n", .{i});
+        try testing.expectError(error.InvalidConfig, e.init(testing.allocator, c, &seed));
+    }
+    // A client may do without connection IDs, but not as one of several workers.
+    var client = ok;
+    client.server = false;
+    client.cid_len = 0;
+    client.versions = none;
+    client.max_waiting = 0;
+    try client.check();
+    client.workers = 2;
+    client.keys.token = &key;
+    try testing.expectError(error.InvalidConfig, client.check());
+    client.cid_len = 8;
+    client.workers = 256;
+    client.worker = 255;
+    try client.check();
+}
+
+// ── tokens ──────────────────────────────────────────────────────────────────
+
+test "endpoint: above the first limit a client comes in with a Retry only" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    const e = r.server();
+    const a = try r.t.connect(0, .{});
+    const b = try r.t.connect(0, .{ .version = .v2 });
+    try r.t.run(second);
+    try testing.expect(r.t.ends.items[a] == .done and r.t.ends.items[b] == .done);
+    try testing.expectEqual(@as(u64, 2), e.stats().retries);
+    // With the token of an earlier connection it does not need one.
+    const c = try r.t.connect(0, .{ .token = true });
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[c]);
+    try testing.expectEqual(@as(u64, 2), e.stats().retries);
+    // From another address that token says nothing.
+    const sent = try r.initial(.{ .token = true });
+    const o = r.hit(e, from(1), sent).?.reply;
+    try testing.expect((try packet.parse(r.reply[0..o.len], .{ .short_dcid_len = 8 })) == .retry);
+    try testing.expect(o.remote.eql(&from(1)) and o.local.eql(&server_at) and o.len < 200);
+}
+
+test "endpoint: the token of a Retry that is not good ends the attempt at once" {
+    var r: Rig = try .init(.{ .server = serverWith(.{ .retry_from = always_retry }) });
+    defer r.deinit();
+    const e = r.server();
+    const n = try r.t.connect(0, .{});
+    try r.t.run(21 * ms);
+    // The Retry is there: its answer goes out by hand.
+    const first = (try r.transmit(n)) orelse blk: {
+        // The town sent it already; the client says it again.
+        r.t.now += 3 * second;
+        r.clientOf(n).handleTimeout(r.t.now);
+        break :blk (try r.transmit(n)).?;
+    };
+    // What the town has sent of it would make a connection of it.
+    while (r.t.air.pop()) |f| testing.allocator.free(f.bytes);
+    const p = (try packet.parse(first, .{ .short_dcid_len = 8 })).initial;
+    try testing.expectEqual(@as(usize, token.retry_len), p.token.len);
+    const at = @intFromPtr(p.token.ptr) - @intFromPtr(first.ptr);
+    const c = r.t.hosts[1].address;
+    // Another address or port, then a spoiled one.
+    const wrong = [_]Address{ from(1), api.address(100, 50_001), c };
+    for (wrong, 0..) |who, i| {
+        const x = r.copy(first);
+        if (i == 2) x[at + 40] ^= 1;
+        const o = r.hit(e, who, x).?.reply;
+        const answer = r.reply[0..o.len];
+        try testing.expect((try packet.parse(answer, .{ .short_dcid_len = 8 })) == .initial);
+        try testing.expectEqual(@as(u64, i + 1), e.stats().bad_tokens);
+        if (i == 2) {
+            r.clientOf(n).receive(r.t.now, .{ .local = c, .remote = server_at, .bytes = answer });
+            try r.t.settle();
+            try testing.expectEqual(End.bad_token, r.t.ends.items[n]);
+        }
+    }
+    // Good for ten seconds and five more.
+    r.t.now += 16 * second;
+    try testing.expect(r.hit(e, c, r.copy(first)).? == .reply);
+    try testing.expectEqual(@as(u64, 4), e.stats().bad_tokens);
+}
+
+test "endpoint: the key before is still good; a wrong clock costs tokens and nothing else" {
+    const old: token.Key = @splat(7);
+    var r: Rig = try .init(.{ .server = blk: {
+        var c = serverWith(.{ .retry_from = always_retry });
+        c.keys.token = &old;
+        break :blk c;
+    } });
+    defer r.deinit();
+    const w = r.t.server();
+    _ = try r.t.connect(0, .{});
+    try r.t.run(second);
+    const new: token.Key = @splat(8);
+    w.cfg.keys = .{ .token = &new, .token_before = &old };
+    var a = try r.t.connect(0, .{ .token = true });
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[a]);
+    try testing.expectEqual(@as(u64, 1), w.e.stats().retries);
+    // The new one was sealed under the new key.
+    w.cfg.keys.token_before = null;
+    a = try r.t.connect(0, .{ .token = true });
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[a]);
+    try testing.expectEqual(@as(u64, 1), w.e.stats().retries);
+    // Another clock: the token is worth nothing, a Retry of its own is, and connections go on.
+    const lives = try r.t.connect(0, .{ .rounds = 2, .pause = 500 * ms });
+    try r.t.run(200 * ms);
+    for ([_]i64{ 0, std.math.minInt(i64), std.math.maxInt(i64) }, 2..) |clock, i| {
+        w.cfg.unix_at_zero = clock;
+        a = try r.t.connect(0, .{ .token = true });
+        r.t.hosts[1].token_len = 0;
+        try r.t.run(second);
+        try testing.expectEqual(End.done, r.t.ends.items[a]);
+        try testing.expectEqual(@as(u64, i + 1), w.e.stats().retries);
+        r.t.hosts[1].token_len = 0;
+        w.cfg.unix_at_zero = base.unix_at_zero;
+        a = try r.t.connect(0, .{});
+        try r.t.run(second);
+        w.e.counters.retries -= 1;
+    }
+    try testing.expectEqual(End.done, r.t.ends.items[lives]);
+}
+
+// ── answers ─────────────────────────────────────────────────────────────────
+
+test "endpoint: Version Negotiation, and the attempt after it" {
+    for ([_][2]quic.Version{ .{ .v1, .v2 }, .{ .v2, .v1 } }) |x| {
+        const only: []const quic.Version = &.{x[0]};
+        var c = base;
+        c.versions = only;
+        var r: Rig = try .init(.{ .server = c });
+        defer r.deinit();
+        const a = try r.t.connect(0, .{ .version = x[1] });
+        try r.t.run(100 * ms);
+        try testing.expectEqual(End.version, r.t.ends.items[a]);
+        try testing.expectEqual(@as(u64, 1), r.server().stats().negotiations);
+        // The server says which versions it has: what the first attempt was told holds (RFC 9368 §4).
+        const b = try r.t.connect(0, .{ .version = x[0], .given_up = x[1] });
+        try r.t.run(second);
+        try testing.expectEqual(End.done, r.t.ends.items[b]);
+    }
+    // With both offered, a client that was told otherwise finds out.
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const n = try r.t.connect(0, .{ .version = .v1, .given_up = .v2 });
+    try testing.expectError(error.ClientFoundFault, r.t.run(second));
+    _ = n;
+}
+
+test "endpoint: Version Negotiation only for 1200 octets and more, and not more often than allowed" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    var x: [1200]u8 = @splat(0xc0);
+    std.mem.writeInt(u32, x[1..5], 0x1a2a3a4a, .big);
+    x[5] = 100;
+    x[106] = 200;
+    try testing.expect(r.hit(e, from(1), x[0..1199]) == null);
+    const o = r.hit(e, from(1), &x).?.reply;
+    const vn = (try packet.parse(r.reply[0..o.len], .{ .short_dcid_len = 8 })).version_negotiation;
+    try testing.expect(vn.dcid.len == 200 and vn.scid.len == 100 and o.len < 400);
+    var said: usize = 1;
+    for (0..200) |_| said += @intFromBool(r.hit(e, from(1), &x) != null);
+    try testing.expectEqual(@as(usize, 10), said);
+    try testing.expectEqual(@as(u64, 191), e.stats().unsaid);
+    // One that comes to us unasked is never answered.
+    @memset(x[1..5], 0);
+    try testing.expect(r.hit(e, from(1), &x) == null);
+    r.t.now += second;
+    try testing.expect(r.hit(e, from(1), &x) == null);
+    try testing.expectEqual(@as(u64, 10), e.stats().negotiations);
+}
+
+test "endpoint: a server that lost its connections says so, and its clients believe it" {
+    const key: token.Key = @splat(0x44);
+    for ([_]bool{ true, false }) |same| {
+        var c = base;
+        c.keys.reset = &key;
+        var r: Rig = try .init(.{ .server = c, .client_connection = .{ .idle_timeout_ms = 5000 } });
+        defer r.deinit();
+        const n = try r.t.connect(0, .{ .rounds = 2, .pause = second });
+        try r.t.run(500 * ms);
+        const w = r.t.server();
+        w.close();
+        if (!same) c.keys.reset = &@as(token.Key, @splat(0x45));
+        c.connection = &r.t.o.server_connection;
+        try w.open(r.t, &r.t.hosts[0], c);
+        try r.t.run(20 * second);
+        try testing.expectEqual(if (same) End.reset else End.idle, r.t.ends.items[n]);
+        try testing.expect(w.e.stats().resets >= 1);
+    }
+}
+
+/// Any packet with a short header, as nobody has a key for it.
+fn stray(out: []u8, cid: []const u8) []u8 {
+    @memset(out, 0x5a);
+    out[0] = 0x41;
+    @memcpy(out[1..][0..cid.len], cid);
+    return out;
+}
+
+test "endpoint: a stateless reset is shorter than its cause and never answers another" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const e = r.server();
+    var buf: [1500]u8 = undefined;
+    try testing.expect(r.hit(e, from(1), stray(buf[0..21], "somebody")) == null);
+    var o = r.hit(e, from(1), stray(buf[0..22], "somebody")).?.reply;
+    try testing.expectEqual(@as(usize, 21), o.len);
+    o = r.hit(e, from(1), stray(buf[0..43], "somebody")).?.reply;
+    try testing.expect(o.len < 43 and o.len >= 39);
+    var want: [16]u8 = undefined;
+    token.reset(&want, &e.own_reset, "somebody");
+    try testing.expectEqualSlices(u8, &want, r.reply[o.len - 16 ..][0..16]);
+    // Without the fixed bit it is another protocol's.
+    const other = stray(buf[0..1200], "somebody");
+    other[0] = 0x01;
+    try testing.expect(r.hit(e, from(1), other) == null);
+    // Our own answer, sent back to us and so on: it comes to an end.
+    r.t.now += second;
+    var said: usize = 0;
+    while (true) : (said += 1) {
+        var back: [endpoint.max_reply]u8 = r.reply;
+        const x = r.hit(e, from(1), back[0..o.len]) orelse break;
+        try testing.expect(x.reply.len < o.len);
+        o = x.reply;
+        r.t.now += 10 * ms;
+    }
+    try testing.expect(said >= 18 and said <= 21);
+    r.t.now += second;
+    said = 0;
+    for (0..100) |_| said += @intFromBool(r.hit(e, from(1), stray(buf[0..1200], "somebody")) != null);
+    try testing.expectEqual(@as(usize, 10), said);
+}
+
+test "endpoint: the reset of a peer finds its connection by token and address, before anything else" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const w = &r.t.hosts[1].workers[0];
+    const e = w.e;
+    const a = try r.t.connect(0, .{ .stay = true });
+    const b = try r.t.connect(0, .{ .stay = true });
+    try r.t.run(second);
+    const c = r.clientOf(a);
+    const t = c.remote_ids.slots[c.remote_ids.current].token.?;
+    // One worker of three, for which the connection ID of the reset names another.
+    w.cfg.workers = 3;
+    w.cfg.worker = 0;
+    const named = [8]u8{ w.cfg.cid_mask ^ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var x: [60]u8 = undefined;
+    const reset = stray(&x, &named);
+    x[44..60].* = t;
+    // From somebody else it is a datagram for the other worker, though the token is right.
+    var o = r.hit(e, from(1), reset).?;
+    try testing.expectEqual(@as(u8, 1), o.other_worker.worker);
+    try testing.expect(o.other_worker.datagram.bytes.ptr == &x);
+    // A token that is not one, from the right address.
+    x[59] ^= 1;
+    try testing.expect(r.hit(e, server_at, reset).? == .other_worker);
+    x[59] ^= 1;
+    try testing.expect(!r.clientOf(a).isOver());
+    try testing.expect(r.hit(e, server_at, reset) == null);
+    try testing.expectEqual(connection.State.draining, r.clientOf(a).state);
+    try testing.expect(!r.clientOf(b).isOver());
+    // At the other worker the octet names itself: nobody passes it on again.
+    w.cfg.worker = 1;
+    o = r.hit(e, from(1), reset).?;
+    try testing.expect(o == .reply);
+    try r.t.settle();
+}
+
+test "endpoint: two connections with one reset token: the first has it" {
+    var r: Rig = try .init(.{});
+    defer r.deinit();
+    const w = &r.t.hosts[1].workers[0];
+    const e = w.e;
+    var c: [3]*quic.Connection = undefined;
+    for (&c) |*x| {
+        const n = try r.t.connect(0, .{ .stay = true });
+        try r.t.run(second);
+        x.* = r.clientOf(n);
+    }
+    // What a server that gives all of them the same would have us keep.
+    const t: [16]u8 = "one for them all".*;
+    const rows = e.routes.len;
+    var chaff: [50]u8 = undefined;
+    for (&c) |x| {
+        x.remote_ids.slots[x.remote_ids.current].token = t;
+        for (e.slots) |*s| if (s.c == x) {
+            s.peer_seq = 99;
+        };
+        try testing.expect(r.hit(e, server_at, stray(&chaff, x.local_cid.slice())) == null);
+    }
+    try testing.expectEqual(rows - 2, e.routes.len);
+    // One of the others goes, and takes nothing with it that is the first one's.
+    const last = for (e.slots, 0..) |*s, i| {
+        if (s.c == c[2]) break @as(endpoint.Handle, .{ .index = @intCast(i), .generation = s.generation });
+    } else unreachable;
+    w.let(last);
+    var x: [60]u8 = undefined;
+    _ = stray(&x, "nobody's");
+    x[44..60].* = t;
+    try testing.expect(r.hit(e, server_at, &x) == null);
+    try testing.expect(c[0].isOver() and !c[1].isOver());
+    // Again, and it changes nothing for the others: their own timers find out.
+    try testing.expect(r.hit(e, server_at, &x) == null);
+    try testing.expect(!c[1].isOver());
+}
+
+test "endpoint: a client whose address changes during its handshake: what the wrong worker makes ends by its timer" {
+    var r: Rig = try .init(.{ .workers = 2 });
+    defer r.deinit();
+    const right = &r.t.hosts[0].workers[0];
+    const wrong = &r.t.hosts[0].workers[1];
+    const n = try r.t.connect(0, .{ .stay = true });
+    var again: [1500]u8 = undefined;
+    const bytes = (try r.transmit(n)).?;
+    @memcpy(again[0..bytes.len], bytes);
+    try right.admit(r.hit(right.e, r.t.hosts[1].address, bytes).?.incoming);
+    // The same Initial, from a new address and so at the other worker: nobody there knows it.
+    try wrong.admit(r.hit(wrong.e, from(7), again[0..bytes.len]).?.incoming);
+    try testing.expectEqual(@as(u64, 0), wrong.e.stats().handed_over);
+    const load = wrong.e.stats().half_open;
+    try testing.expectEqual(@as(u32, 1), load.handshakes);
+    try testing.expectEqual(wrong.e.inUse(), load.octets);
+    try r.t.run(second);
+    try testing.expectEqual(End.done, r.t.ends.items[n]);
+    try testing.expectEqual(@as(u32, 0), right.e.stats().half_open.handshakes);
+    try testing.expectEqual(@as(u32, 1), wrong.e.stats().half_open.handshakes);
+    // Its handshake timer: ten seconds.
+    try r.t.run(10 * second);
+    try testing.expectEqual(@as(u32, 0), wrong.e.stats().connections);
+    try testing.expectEqual(@as(u32, 0), wrong.e.stats().half_open.handshakes);
+    try testing.expectEqual(@as(usize, 0), wrong.e.inUse());
+    try testing.expect(!r.clientOf(n).isOver());
+}
+
+// ── connection IDs ──────────────────────────────────────────────────────────
+
+test "endpoint: every connection ID a connection has leads to it, and none it has done with" {
+    var r: Rig = try .init(.{ .workers = 2, .server = serverWith(.{ .cid_len = 12 }) });
+    defer r.deinit();
+    const n = try r.t.connect(0, .{ .rounds = 5, .pause = 50 * ms, .stay = true });
+    try r.t.run(100 * ms);
+    const w = for (r.t.hosts[0].workers) |*w| {
+        if (w.e.used != 0) break w;
+    } else unreachable;
+    const c = for (w.e.slots) |*s| {
+        if (s.c) |c| break c;
+    } else unreachable;
+    var old: [4]Cid = undefined;
+    for (&old, &c.local_ids.slots) |*o, *s| {
+        try testing.expect(s.state == .active and s.cid.len == 12);
+        o.* = s.cid;
+        try testing.expectEqual(@as(?u32, 0), w.e.findCid(s.cid.slice()));
+        try testing.expectEqual(w.cfg.worker ^ w.cfg.cid_mask, s.cid.buf[0]);
+        var t: [16]u8 = undefined;
+        token.reset(&t, w.e.resetKey(), s.cid.slice());
+        if (s.seq != 0) try testing.expectEqual(t, s.token);
+    }
+    try testing.expectEqual(@as(usize, 5), w.e.routes.len);
+    try r.t.run(500 * ms);
+    try testing.expectEqual(End.done, r.t.ends.items[n]);
+    // Four rounds, four retired.
+    try testing.expectEqual(@as(u62, 8), c.local_ids.next);
+    for (&old) |*o| {
+        const has = for (&c.local_ids.slots) |*s| {
+            if (s.state == .active and s.cid.eql(o.slice())) break true;
+        } else false;
+        try testing.expectEqual(has, w.e.findCid(o.slice()) != null);
+    }
+    for (&c.local_ids.slots) |*s| try testing.expectEqual(s.state == .active, w.e.findCid(s.cid.slice()) != null);
+    try r.t.finish(60 * second);
+    try testing.expectEqual(@as(usize, 0), w.e.routes.len);
+}
+
+test "endpoint: a client without connection IDs has one connection to an address" {
+    var r: Rig = try .init(.{ .client = .{ .connection = undefined, .server = false, .max_connections = 4, .cid_len = 0, .unix_at_zero = 0 } });
+    defer r.deinit();
+    const a = try r.t.connect(0, .{ .octets = 40_000, .rounds = 2 });
+    try testing.expectError(error.AddressInUse, r.t.connect(0, .{}));
+    try r.t.finish(60 * second);
+    try testing.expectEqual(End.done, r.t.ends.items[a]);
+    const e = r.t.hosts[1].workers[0].e;
+    try testing.expectEqual(@as(usize, 0), e.routes.len);
+    const b = try r.t.connect(0, .{});
+    try testing.expectEqual(@as(usize, 1), e.routes.len);
+    // From another server: nobody's, and there is no connection ID to answer with a reset for.
+    var x: [100]u8 = undefined;
+    try testing.expect(r.hit(e, from(1), stray(&x, "whatever")) == null);
+    try r.t.finish(60 * second);
+    try testing.expectEqual(End.done, r.t.ends.items[b]);
+}
+
+test "endpoint: connect as long as there is room, and until the end" {
+    var r: Rig = try .init(.{ .client = .{ .connection = undefined, .server = false, .max_connections = 2, .unix_at_zero = 0 } });
+    defer r.deinit();
+    _ = try r.t.connect(0, .{});
+    _ = try r.t.connect(0, .{ .stay = true });
+    try testing.expectError(error.TooMany, r.t.connect(0, .{}));
+    try r.t.run(10 * second);
+    const e = r.t.hosts[1].workers[0].e;
+    try testing.expectEqual(@as(u32, 1), e.stats().connections);
+    try testing.expectError(error.InvalidConfig, r.t.connect(0, .{ .given_up = .v1 }));
+    try testing.expectEqual(@as(u32, 1), e.stats().connections);
+    e.close(r.t.now, second, 0, "");
+    try testing.expectError(error.Closing, r.t.connect(0, .{}));
+}

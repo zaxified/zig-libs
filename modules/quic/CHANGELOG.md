@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — **ADDITIVE:** `quic.Endpoint`: what one UDP socket, or one worker's share of a port, needs around
+  its connections, without I/O. Routing by connection ID, first Destination Connection ID, reset token or address;
+  new clients to `accept`, `refuse`, `retry` or `ignore`; tokens for Retry and NEW_TOKEN, Version Negotiation,
+  stateless resets, each within a rate; connection IDs that name a worker; turns, one deadline, a full socket; bounds
+  for what handshakes hold in memory. The module depends on `keyedhash` and `chachapoly` now.
 - **2026-12-24** — **ADDITIVE:** `connection.Options.versions`: what a server offers, version 1 and 2 as before.
   An endpoint that speaks only one of them and says so in a Version Negotiation packet needs it: a client that came
   back after one found the other version in the transport parameters and closed with VERSION_NEGOTIATION_ERROR.

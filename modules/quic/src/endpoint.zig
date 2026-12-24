@@ -1,0 +1,1269 @@
+// SPDX-License-Identifier: MIT
+
+//! Everything one UDP socket, or one worker's share of a port, needs around many `Connection`s,
+//! without I/O: which connection a datagram is for, new clients, the answers nobody has a connection
+//! for, connection IDs, tokens, the timers and the memory of all of them. Server, client or both.
+//!
+//! One owner and no locks; it reads no clock and owns no socket. It is made in place and never moved:
+//! what its connections allocate goes through it. `now` never goes back.
+//!
+//! In turn: `receive` until null for each batch; then `next` until null, and for the connection it
+//! names: `get`, notices, streams, events, one batch of `transmit`, then `wake` if there is more to
+//! send or `hold` if the socket took no more, and `rearm`; `release` once it is finished. Then wait
+//! for the socket, or until `nextTimeout`. When the socket takes datagrams again: `writable`.
+//!
+//! Nothing here looks at every connection, but `init`, `close` and `deinit`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const keyedhash = @import("keyedhash");
+const tlsserver = @import("tlsserver");
+const tlsclient = @import("tlsclient");
+const types = @import("types.zig");
+const packet = @import("packet.zig");
+const connection = @import("connection.zig");
+const pool_mod = @import("pool.zig");
+const routes_mod = @import("endpoint_routes.zig");
+const answers = @import("endpoint_answers.zig");
+const token_mod = @import("token.zig");
+const burn = @import("burn.zig");
+const TimerHeap = @import("timer_heap.zig").TimerHeap;
+const TransportError = @import("error_code.zig").TransportError;
+const Connection = connection.Connection;
+const Transmit = connection.Transmit;
+const Version = connection.Version;
+const Address = types.Address;
+const Instant = types.Instant;
+const Cid = types.Cid;
+const Pool = pool_mod.Pool;
+const Row = routes_mod.Row;
+
+/// Octets `receive`, `refuse` and `retry` may put into the buffer they are given.
+pub const max_reply = answers.max_len;
+/// Datagrams kept of a client nobody has decided about, and how long it waits when others want its
+/// place.
+pub const max_waiting_datagrams = 4;
+pub const waiting_time = 10 * std.time.ns_per_s;
+/// A client's first Destination Connection ID is at least that long (RFC 9000 §7.2).
+const min_first_cid = 8;
+/// An Initial comes in a datagram of 1200 octets or more (RFC 9000 §14.1).
+const min_initial = 1200;
+/// A stateless reset is at least that long (RFC 9000 §10.3).
+const min_reset = 21;
+
+/// One connection of an endpoint. After `release` it names nothing, even if its place has another one.
+pub const Handle = packed struct(u64) { index: u32, generation: u32 };
+/// One client that waits for a decision. It is good until `accept` succeeds, `refuse`, `retry`,
+/// `ignore`, or until another one took its place.
+pub const WaitingId = packed struct(u64) { index: u32, generation: u32 };
+
+/// Handshakes that have not come to an end: how many, and what they hold in memory.
+pub const Load = struct { handshakes: u32, octets: u64 };
+
+/// Borrowed with everything in it until `deinit`.
+pub const Config = struct {
+    /// What a connection gets that is accepted or begun without its own.
+    connection: *const connection.Config,
+    /// False: an endpoint that only calls `connect`. It knows no new clients.
+    server: bool,
+    /// What a server speaks, 1 to 4 of them. Others are answered with this list.
+    versions: []const Version = &.{ .v1, .v2 },
+    /// Connections at once, clients that wait included. The tables for them, 250 octets each at
+    /// most, are allocated at the start.
+    max_connections: u32 = 10_000,
+    max_waiting: u16 = 64,
+    /// Server: from here on a client has to prove its address with a Retry. The octets are a limit for
+    /// 0-RTT data: a packet of it for a handshake not yet finished is dropped, and its client sends it
+    /// again, when handshakes could then hold more than that. It is asked for the worst a packet can do,
+    /// some 770,000 octets, so a small limit here takes no 0-RTT at all.
+    retry_from: Load = .{ .handshakes = 1000, .octets = 32 << 20 },
+    /// Server: from here on new clients are not answered at all. Those under way go on, so both limits
+    /// may be passed by what they still need: SPEC.md, "What handshakes hold".
+    drop_from: Load = .{ .handshakes = 4000, .octets = 128 << 20 },
+    /// Octets of a connection ID of ours, 8 to 20. An endpoint without `server` may take 0: then it
+    /// has one connection to each server address at most.
+    cid_len: u8 = 8,
+    /// Which of `workers` this endpoint is. With more than one, the first octet of every connection
+    /// ID is `worker ^ cid_mask`, so that the socket it arrives at can be chosen by it. The number of
+    /// workers and the mask are those of the whole group; draw the mask at random for each process.
+    worker: u8 = 0,
+    workers: u16 = 1,
+    cid_mask: u8 = 0,
+    keys: Keys = .{},
+    /// Seconds since 1970 at `Instant` 0: tokens outlive a process. When it is wrong, clients that
+    /// bring one are asked again or get a Retry, and nothing else.
+    unix_at_zero: i64,
+    /// Version Negotiation, stateless resets and refusals, so many of each in a second; the next
+    /// ones stay unsaid. 0: none.
+    answers_per_second: u32 = 100,
+    /// Retries. More, because a client that gets none has no other way in.
+    retries_per_second: u32 = 10_000,
+    /// Memory of ended connections that is kept for new ones.
+    spare_connections: u16 = 64,
+    pool: Pool.Options = .{},
+
+    pub const Keys = struct {
+        /// For the tokens of Retry and NEW_TOKEN; the same on every host of a service. Needed with more
+        /// than one worker, because a client may come back from the Retry of one to another. Without
+        /// one a key is drawn, and tokens end with the endpoint.
+        token: ?*const token_mod.Key = null,
+        /// The key `token` replaced, for as long as its tokens are to be taken: a day.
+        token_before: ?*const token_mod.Key = null,
+        /// For stateless resets. Without one a key is drawn, and after a restart peers find out by
+        /// their timers that their connections are gone. Hosts may share it only if every datagram for
+        /// a living connection reaches its host, or anybody can have it reset (RFC 9000 §21.11).
+        reset: ?*const token_mod.Key = null,
+    };
+
+    pub fn check(c: *const Config) error{InvalidConfig}!void {
+        try c.connection.check();
+        if (c.max_connections == 0 or c.max_connections > 1 << 24 or
+            c.workers == 0 or c.workers > 256 or c.worker >= c.workers or
+            (c.keys.token == null and (c.workers != 1 or c.keys.token_before != null)) or
+            c.answers_per_second > std.time.ns_per_s or c.retries_per_second > std.time.ns_per_s) return error.InvalidConfig;
+        if (c.cid_len > types.max_cid_len or c.cid_len < 8) {
+            if (c.cid_len != 0 or c.server or c.workers != 1) return error.InvalidConfig;
+        }
+        if (c.server and (c.versions.len == 0 or c.versions.len > connection.max_versions or c.max_waiting == 0 or
+            // A datagram of a client is kept in one chunk.
+            c.pool.chunk_size < c.connection.max_datagram)) return error.InvalidConfig;
+    }
+};
+
+/// What came with one system call: `bytes` from one address, datagrams of `segment_size` octets of
+/// which the last may be shorter (a GRO batch), or with 0 a single one. They are decrypted in place.
+pub const Batch = struct {
+    local: Address,
+    remote: Address,
+    ecn: types.Ecn = .not_ect,
+    bytes: []u8,
+    segment_size: usize = 0,
+    /// Octets `receive` has dealt with.
+    at: usize = 0,
+
+    fn take(b: *Batch) ?connection.Datagram {
+        if (b.at >= b.bytes.len) return null;
+        const left = b.bytes[b.at..];
+        const n = if (b.segment_size == 0) left.len else @min(left.len, b.segment_size);
+        b.at += n;
+        return .{ .local = b.local, .remote = b.remote, .ecn = b.ecn, .bytes = left[0..n] };
+    }
+};
+
+pub const Outcome = union(enum) {
+    /// A new client. Decide now or later: `accept`, `refuse`, `retry` or `ignore`.
+    incoming: WaitingId,
+    /// To be sent, from the buffer given. When the socket is full, lost like any datagram.
+    reply: Transmit,
+    /// For `receive` of the endpoint with this `Config.worker`. That one never passes it on: the octet
+    /// that named it says the same there.
+    other_worker: struct { worker: u8, datagram: connection.Datagram },
+};
+
+/// What is known of a client before anything is made for it. Its server name is not: that would take
+/// its keys and a parser for its ClientHello.
+pub const Incoming = struct {
+    local: Address,
+    remote: Address,
+    version: Version,
+    /// Has it shown that it receives at `remote`?
+    validated: enum { no, retry, new_token },
+    came: Instant,
+    /// The connection IDs of its Initial.
+    dcid: Cid,
+    scid: Cid,
+    /// What its first Initial was addressed to, before a Retry.
+    original_dcid: Cid,
+};
+
+pub const Accept = struct {
+    tls: *const tlsserver.Config,
+    /// Null: `Config.connection`.
+    config: ?*const connection.Config = null,
+};
+
+pub const AcceptError = error{
+    /// Another one has taken its place, or the endpoint closes.
+    Gone,
+    OutOfMemory,
+    InvalidConfig,
+    /// The handshakes under way hold all the memory they may: `Config.drop_from`.
+    TooMany,
+    /// Nothing that came from it was an Initial packet. It is forgotten.
+    Junk,
+};
+
+pub const Connect = struct {
+    local: Address,
+    remote: Address,
+    tls: *const tlsclient.quic.Options,
+    config: ?*const connection.Config = null,
+    version: Version = .v1,
+    /// As `connection.Options.given_up`.
+    given_up: ?Version = null,
+    /// From `Notice.new_token` of an earlier connection to this server; the owner keeps them. One
+    /// token for one connection, or somebody who watches can tell that they are the same client's.
+    token: []const u8 = "",
+};
+
+pub const ConnectError = error{
+    OutOfMemory,
+    InvalidConfig,
+    /// `Config.max_connections`.
+    TooMany,
+    /// Without connection IDs: there is a connection to this address.
+    AddressInUse,
+    Closing,
+};
+
+pub const Stats = struct {
+    /// Now.
+    connections: u32 = 0,
+    waiting: u32 = 0,
+    half_open: Load = .{ .handshakes = 0, .octets = 0 },
+    /// Since `init`.
+    datagrams: u64 = 0,
+    accepted: u64 = 0,
+    connected: u64 = 0,
+    /// `accept` found nothing in what had come.
+    junk: u64 = 0,
+    /// Datagrams for another worker.
+    handed_over: u64 = 0,
+    /// Answers sent, by kind.
+    retries: u64 = 0,
+    negotiations: u64 = 0,
+    resets: u64 = 0,
+    refusals: u64 = 0,
+    /// Among the refusals: for the token of a Retry that was not good.
+    bad_tokens: u64 = 0,
+    /// Answers the rate did not allow.
+    unsaid: u64 = 0,
+    /// Datagrams without a header that could be read, or from port 0.
+    dropped_malformed: u64 = 0,
+    /// Datagrams of no connection that are not answered.
+    dropped_unknown: u64 = 0,
+    /// New clients there was no place for.
+    dropped_full: u64 = 0,
+    /// More datagrams of a client that waits than are kept, or no memory for them.
+    dropped_waiting: u64 = 0,
+    /// 0-RTT packets for a handshake under way that `Config.retry_from` had no room for.
+    dropped_early: u64 = 0,
+    /// The sums of all connections that were released.
+    ended: connection.Stats = .{},
+};
+
+/// So many a second, a tenth of them at once.
+const Bucket = struct {
+    /// When the last one allowed is paid for.
+    paid: Instant = 0,
+
+    fn take(b: *Bucket, now: Instant, per_second: u32) bool {
+        if (per_second == 0) return false;
+        const each = std.time.ns_per_s / per_second;
+        const ahead = @max(b.paid, now);
+        if (ahead - now > @max(1, per_second / 10) * each - each) return false;
+        b.paid = ahead +| each;
+        return true;
+    }
+};
+
+/// The caller's allocator, and how much of it connections and the pool hold.
+const Counting = struct {
+    child: Allocator,
+    live: usize = 0,
+    calls: u64 = 0,
+
+    pub fn allocator(c: *Counting) Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawAlloc(len, a, ra) orelse return null;
+        c.live += len;
+        c.calls += 1;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        if (!c.child.rawResize(mem, a, len, ra)) return false;
+        c.live = c.live - mem.len + len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawRemap(mem, a, len, ra) orelse return null;
+        c.live = c.live - mem.len + len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        c.live -= mem.len;
+        c.child.rawFree(mem, a, ra);
+    }
+};
+
+const none = std.math.maxInt(u32);
+
+/// A connection's place. What it is found by lies in `Connection`, but for its connection IDs, which
+/// lie in `Endpoint.cids`.
+const Slot = struct {
+    c: ?*Connection = null,
+    generation: u32 = 0,
+    /// Neighbours in the list it is in; of a free slot `next` is the next free one.
+    next: u32 = none,
+    prev: u32 = none,
+    list: enum(u8) { none, ready, held } = .none,
+    /// Counted in `Endpoint.half_open`: a server's handshake that has not come to its end.
+    half_open: bool = false,
+    /// Which rows of the table it has, by `Row`, and their hashes.
+    rows: u8 = 0,
+    hashes: [7]u32 = undefined,
+    /// The connection ID of the peer whose reset token was looked at last.
+    peer_seq: u64 = no_seq,
+    /// While `half_open`: what it holds.
+    octets: i64 = 0,
+};
+const no_seq = std.math.maxInt(u64);
+
+const List = struct { first: u32 = none, last: u32 = none };
+
+const Waiting = struct {
+    generation: u32 = 0,
+    used: bool = false,
+    /// In the order they came; of a free one `next` is the next free one.
+    next: u32 = none,
+    prev: u32 = none,
+    hash: u32 = undefined,
+    incoming: Incoming = undefined,
+    count: u8 = 0,
+    kept: [max_waiting_datagrams]struct { chunk: [*]u8, len: u32, ecn: types.Ecn } = undefined,
+};
+
+const Spare = struct { next: ?*Spare };
+
+pub const Endpoint = struct {
+    gpa: Allocator,
+    count: Counting,
+    cfg: *const Config,
+    pool: Pool,
+    /// For connection IDs, seeds and nonces.
+    csprng: std.Random.DefaultCsprng,
+    /// Drawn, where the caller gave none.
+    own_token: token_mod.Key,
+    own_reset: token_mod.Key,
+
+    routes: routes_mod.Routes,
+    timers: TimerHeap,
+    slots: []Slot,
+    /// `max_own` of `cid_len` octets for each slot.
+    cids: []u8,
+    free: u32,
+    used: u32 = 0,
+    ready: List = .{},
+    held: List = .{},
+    /// The socket took no more; those held wait for `writable`.
+    blocked: bool = false,
+    spares: ?*Spare = null,
+    spare_count: u32 = 0,
+
+    waiting: []Waiting,
+    waiting_free: u32,
+    line: List = .{},
+    waiting_count: u32 = 0,
+
+    half_open: Load = .{ .handshakes = 0, .octets = 0 },
+    /// The half-open connection `get` gave out last, and what was in use then.
+    measured: u32 = none,
+    seen: usize = 0,
+
+    close_by: ?Instant = null,
+    negotiations: Bucket = .{},
+    resets: Bucket = .{},
+    refusals: Bucket = .{},
+    retries: Bucket = .{},
+    counters: Stats = .{},
+
+    const max_own = 4;
+
+    /// Everything the endpoint itself needs is allocated here, for `max_connections`. `seed` is 32
+    /// octets from `io.randomSecure`, used for nothing else; it is not kept.
+    pub fn init(e: *Endpoint, gpa: Allocator, cfg: *const Config, seed: *const [32]u8) error{ OutOfMemory, InvalidConfig }!void {
+        try cfg.check();
+        const n = cfg.max_connections;
+        const waiting_n: u32 = if (cfg.server) cfg.max_waiting else 0;
+        const slots = try gpa.alloc(Slot, n);
+        errdefer gpa.free(slots);
+        const cids = try gpa.alloc(u8, @as(usize, n) * max_own * cfg.cid_len);
+        errdefer gpa.free(cids);
+        const waiting = try gpa.alloc(Waiting, waiting_n);
+        errdefer gpa.free(waiting);
+        var timers: TimerHeap = try .init(gpa, n);
+        errdefer timers.deinit(gpa);
+        // Its connection IDs, one row for how the client began, and one for the peer's reset token.
+        const each: usize = if (cfg.cid_len == 0) 2 else if (cfg.server) max_own + 2 else max_own + 1;
+        e.* = .{
+            .gpa = gpa,
+            .count = .{ .child = gpa },
+            .cfg = cfg,
+            .pool = undefined,
+            .csprng = undefined,
+            .own_token = undefined,
+            .own_reset = undefined,
+            .routes = undefined,
+            .timers = timers,
+            .slots = slots,
+            .cids = cids,
+            .free = 0,
+            .waiting = waiting,
+            .waiting_free = if (waiting_n == 0) none else 0,
+        };
+        burn.run(burn.draw_burn, void, plant, .{ e, seed });
+        errdefer std.crypto.secureZero(u8, std.mem.asBytes(&e.csprng));
+        var key: keyedhash.Key = undefined;
+        defer std.crypto.secureZero(u8, &key.bytes);
+        e.draw(&key.bytes);
+        e.routes = try .init(gpa, @as(usize, n) * each + waiting_n, key);
+        e.draw(&e.own_token);
+        e.draw(&e.own_reset);
+        e.pool = .init(e.count.allocator(), cfg.pool);
+        for (slots, 1..) |*s, i| s.* = .{ .next = if (i == n) none else @intCast(i) };
+        for (waiting, 1..) |*w, i| w.* = .{ .next = if (i == waiting_n) none else @intCast(i) };
+    }
+
+    /// Whatever is left goes without a word to its peer. Every key of the endpoint is wiped.
+    pub fn deinit(e: *Endpoint) void {
+        for (e.slots, 0..) |*s, i| if (s.c != null) e.drop(@intCast(i));
+        while (e.line.first != none) e.forget(e.line.first);
+        while (e.spares) |s| {
+            e.spares = s.next;
+            e.count.allocator().destroy(@as(*Connection, @ptrCast(@alignCast(s))));
+        }
+        e.pool.deinit();
+        std.debug.assert(e.count.live == 0);
+        e.routes.deinit(e.gpa);
+        e.timers.deinit(e.gpa);
+        e.gpa.free(e.slots);
+        e.gpa.free(e.cids);
+        e.gpa.free(e.waiting);
+        std.crypto.secureZero(u8, std.mem.asBytes(&e.csprng));
+        std.crypto.secureZero(u8, &e.own_token);
+        std.crypto.secureZero(u8, &e.own_reset);
+        e.* = undefined;
+    }
+
+    // ── what comes in ───────────────────────────────────────────────────────
+
+    /// Gives each datagram of `batch` to its connection, which then has a turn (`next`). Stops where
+    /// something is to be done by the caller; ask again with the same batch until null. What is
+    /// dropped shows in `stats` only.
+    pub fn receive(e: *Endpoint, now: Instant, batch: *Batch, reply: *[max_reply]u8) ?Outcome {
+        e.settle();
+        while (batch.take()) |d| {
+            e.counters.datagrams += 1;
+            if (d.remote.getPort() == 0) {
+                e.counters.dropped_malformed += 1;
+                continue;
+            }
+            const o = if (d.bytes[0] & 0x80 == 0) e.short(now, &d, reply) else e.long(now, &d, reply);
+            if (o) |x| return x;
+        }
+        return null;
+    }
+
+    /// In this order: our connection IDs, or without any the peer's address; the reset token of a
+    /// peer, before the worker, because the octet that names one is random in a reset; another worker;
+    /// and nobody's, which is answered with a reset.
+    fn short(e: *Endpoint, now: Instant, d: *const connection.Datagram, reply: *[max_reply]u8) ?Outcome {
+        const n = e.cfg.cid_len;
+        if (d.bytes.len < 1 + @as(usize, n)) {
+            e.counters.dropped_malformed += 1;
+            return null;
+        }
+        const dcid = d.bytes[1..][0..n];
+        if (e.findOwn(dcid, &d.remote)) |i| return e.feed(now, i, d);
+        if (d.bytes.len >= min_reset) {
+            const tail = d.bytes[d.bytes.len - 16 ..][0..16];
+            if (e.findReset(e.routes.ofReset(tail, &d.remote), tail, &d.remote)) |i| return e.feed(now, i, d);
+        }
+        if (e.otherWorker(dcid)) |w| return e.handOver(w, d);
+        // Without the fixed bit it may be another protocol on this port.
+        if (n == 0 or d.bytes.len < answers.reset_cause or d.bytes[0] & 0x40 == 0) {
+            e.counters.dropped_unknown += 1;
+            return null;
+        }
+        if (!e.allowed(&e.resets, now, e.cfg.answers_per_second)) return null;
+        var token: [16]u8 = undefined;
+        token_mod.reset(&token, e.resetKey(), dcid);
+        var noise: [answers.reset_most]u8 = undefined;
+        e.draw(&noise);
+        e.counters.resets += 1;
+        return answer(d.local, d.remote, answers.reset(reply, d.bytes.len, &token, &noise));
+    }
+
+    fn long(e: *Endpoint, now: Instant, d: *const connection.Datagram, reply: *[max_reply]u8) ?Outcome {
+        const h = Invariant.read(d.bytes) orelse {
+            e.counters.dropped_malformed += 1;
+            return null;
+        };
+        if (h.dcid.len == e.cfg.cid_len) if (e.findOwn(h.dcid, &d.remote)) |i| return e.feed(now, i, d);
+        // Version Negotiation of somebody we have not asked is never answered (RFC 9000 §6.1).
+        if (!e.cfg.server or h.version == 0) {
+            e.counters.dropped_unknown += 1;
+            return null;
+        }
+        const version = Version.fromWire(h.version);
+        if (version == null or std.mem.findScalar(Version, e.cfg.versions, version.?) == null) {
+            if (d.bytes.len < min_initial) {
+                e.counters.dropped_unknown += 1;
+                return null;
+            }
+            if (!e.allowed(&e.negotiations, now, e.cfg.answers_per_second)) return null;
+            e.counters.negotiations += 1;
+            return answer(d.local, d.remote, answers.versionNegotiation(reply, h.dcid, h.scid, h.version, e.cfg.versions, e.random()));
+        }
+        const p = packet.parse(d.bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease }) catch {
+            e.counters.dropped_malformed += 1;
+            return null;
+        };
+        switch (p) {
+            .initial, .zero_rtt => {
+                const hash = e.routes.ofFirst(h.dcid, &d.remote);
+                if (e.findFirst(hash, h.dcid, &d.remote)) |ref| switch (ref.row) {
+                    .waiting => {
+                        e.keep(&e.waiting[ref.slot], d);
+                        return null;
+                    },
+                    else => return e.feed(now, ref.slot, d),
+                };
+                if (p == .initial) return e.firstContact(now, hash, d, &p.initial, reply);
+            },
+            // It is addressed to a connection ID that a server made, so the octet means something. An
+            // Initial never goes to another worker: its octet is the client's own, and a flood of them
+            // could be aimed at one worker.
+            .handshake => if (e.otherWorker(h.dcid)) |w| return e.handOver(w, d),
+            else => {},
+        }
+        e.counters.dropped_unknown += 1;
+        return null;
+    }
+
+    fn handOver(e: *Endpoint, worker: u8, d: *const connection.Datagram) Outcome {
+        e.counters.handed_over += 1;
+        return .{ .other_worker = .{ .worker = worker, .datagram = d.* } };
+    }
+
+    fn feed(e: *Endpoint, now: Instant, i: u32, d: *const connection.Datagram) ?Outcome {
+        const s = &e.slots[i];
+        const half = s.half_open;
+        if (half) e.withoutEarlyData(e.half_open.octets, d.bytes);
+        const before = if (half) e.inUse() else 0;
+        s.c.?.receive(now, d.*);
+        e.identify(i);
+        if (half) e.charge(i, before);
+        e.push(i);
+        return null;
+    }
+
+    /// Most a 0-RTT packet of `len` octets makes a connection allocate: a stream and its first chunk
+    /// for each STREAM frame of four octets.
+    pub fn earlyRoom(e: *const Endpoint, len: usize) u64 {
+        return (len / 4 + 1) * (@as(u64, e.pool.chunk_size) + 512);
+    }
+
+    /// Makes the 0-RTT packets of a datagram ones that do not open, unless there is room for all they
+    /// may need: `held` is what handshakes hold. What else is in it still counts.
+    fn withoutEarlyData(e: *Endpoint, held: u64, bytes: []u8) void {
+        if (held +| e.earlyRoom(bytes.len) <= e.cfg.retry_from.octets) return;
+        var w: packet.Walker = .init(bytes, .{ .short_dcid_len = e.cfg.cid_len, .grease_bit = e.cfg.connection.grease });
+        while (w.next()) |p| if (p == .zero_rtt) {
+            p.zero_rtt.bytes[p.zero_rtt.bytes.len - 1] ^= 1;
+            e.counters.dropped_early += 1;
+        };
+    }
+
+    /// The part of a long header that is the same in every version (RFC 8999 §5.1).
+    const Invariant = struct {
+        version: u32,
+        dcid: []const u8,
+        scid: []const u8,
+
+        fn read(bytes: []const u8) ?Invariant {
+            if (bytes.len < 7) return null;
+            const dcid_len: usize = bytes[5];
+            if (bytes.len < 7 + dcid_len) return null;
+            const scid_len: usize = bytes[6 + dcid_len];
+            if (bytes.len < 7 + dcid_len + scid_len) return null;
+            return .{
+                .version = std.mem.readInt(u32, bytes[1..5], .big),
+                .dcid = bytes[6..][0..dcid_len],
+                .scid = bytes[7 + dcid_len ..][0..scid_len],
+            };
+        }
+    };
+
+    // ── names ───────────────────────────────────────────────────────────────
+
+    fn cidAt(e: *const Endpoint, i: u32, k: usize) []u8 {
+        const n: usize = e.cfg.cid_len;
+        return e.cids[(@as(usize, i) * max_own + k) * n ..][0..n];
+    }
+
+    /// The connection a connection ID of our length names, or without connection IDs the address.
+    fn findOwn(e: *const Endpoint, dcid: []const u8, remote: *const Address) ?u32 {
+        return if (dcid.len == 0) e.findAddress(remote) else e.findCid(dcid);
+    }
+
+    pub fn findCid(e: *const Endpoint, dcid: []const u8) ?u32 {
+        var it = e.routes.search(e.routes.ofCid(dcid));
+        while (it.next()) |r| switch (r.row) {
+            .own0, .own1, .own2, .own3 => {
+                keyedhash.countCompare();
+                if (std.mem.eql(u8, e.cidAt(r.slot, @backingInt(r.row)), dcid)) return r.slot;
+            },
+            else => {},
+        };
+        return null;
+    }
+
+    fn findAddress(e: *const Endpoint, remote: *const Address) ?u32 {
+        var it = e.routes.search(e.routes.ofAddress(remote));
+        while (it.next()) |r| if (r.row == .address) {
+            keyedhash.countCompare();
+            if (e.slots[r.slot].c.?.path.remote.eql(remote)) return r.slot;
+        };
+        return null;
+    }
+
+    fn findFirst(e: *const Endpoint, hash: u32, dcid: []const u8, remote: *const Address) ?routes_mod.Ref {
+        var it = e.routes.search(hash);
+        while (it.next()) |r| {
+            const name: *const Cid, const from: *const Address = switch (r.row) {
+                .first => blk: {
+                    const c = e.slots[r.slot].c.?;
+                    break :blk .{ if (c.retry_scid) |*x| x else &c.original_dcid, &c.path.remote };
+                },
+                .waiting => .{ &e.waiting[r.slot].incoming.dcid, &e.waiting[r.slot].incoming.remote },
+                else => continue,
+            };
+            keyedhash.countCompare();
+            if (name.eql(dcid) and from.eql(remote)) return r;
+        }
+        return null;
+    }
+
+    /// Through a keyed hash and then a comparison that takes the same time whatever differs (RFC 9000
+    /// §10.3.1). Only from the address the connection talks to: a peer may name any token as its own.
+    fn findReset(e: *const Endpoint, hash: u32, token: *const [16]u8, remote: *const Address) ?u32 {
+        var it = e.routes.search(hash);
+        while (it.next()) |r| if (r.row == .reset) {
+            const c = e.slots[r.slot].c.?;
+            keyedhash.countCompare();
+            const theirs = c.remote_ids.slots[c.remote_ids.current].token orelse continue;
+            if (std.crypto.timing_safe.eql([16]u8, theirs, token.*) and c.path.remote.eql(remote)) return r.slot;
+        };
+        return null;
+    }
+
+    /// The worker a connection ID names, if that is another one of the group.
+    fn otherWorker(e: *const Endpoint, dcid: []const u8) ?u8 {
+        if (e.cfg.workers == 1 or dcid.len != e.cfg.cid_len) return null;
+        const w = dcid[0] ^ e.cfg.cid_mask;
+        return if (w == e.cfg.worker or w >= e.cfg.workers) null else w;
+    }
+
+    /// A connection ID nobody has.
+    fn drawCid(e: *Endpoint) Cid {
+        var cid: Cid = .{ .len = e.cfg.cid_len };
+        while (true) {
+            e.draw(cid.buf[0..cid.len]);
+            if (e.cfg.workers != 1) cid.buf[0] = e.cfg.worker ^ e.cfg.cid_mask;
+            if (cid.len == 0 or e.findCid(cid.slice()) == null) return cid;
+        }
+    }
+
+    fn addRow(e: *Endpoint, i: u32, row: Row, hash: u32) void {
+        const s = &e.slots[i];
+        e.routes.insert(hash, .{ .row = row, .slot = @intCast(i) });
+        s.hashes[@backingInt(row)] = hash;
+        s.rows |= bit(row);
+    }
+
+    fn removeRow(e: *Endpoint, i: u32, row: Row) void {
+        const s = &e.slots[i];
+        if (s.rows & bit(row) == 0) return;
+        e.routes.remove(s.hashes[@backingInt(row)], .{ .row = row, .slot = @intCast(i) });
+        s.rows &= ~bit(row);
+    }
+
+    fn bit(row: Row) u8 {
+        return @as(u8, 1) << @backingInt(row);
+    }
+
+    fn addOwn(e: *Endpoint, i: u32, k: u2, cid: *const Cid) void {
+        @memcpy(e.cidAt(i, k), cid.slice());
+        e.addRow(i, @fromBackingInt(@as(u3, k)), e.routes.ofCid(cid.slice()));
+    }
+
+    /// Connection IDs the connection wants or has done with, and the reset token of the peer's.
+    fn identify(e: *Endpoint, i: u32) void {
+        const s = &e.slots[i];
+        const c = s.c.?;
+        requests: while (c.cidRequest()) |r| switch (r) {
+            .retired => |cid| for (0..max_own) |k| {
+                const row: Row = @fromBackingInt(@as(u3, @intCast(k)));
+                if (s.rows & bit(row) != 0 and std.mem.eql(u8, e.cidAt(i, k), cid.slice())) e.removeRow(i, row);
+            },
+            .wanted => |n| for (0..n) |_| {
+                const k: u2 = for (0..max_own) |k| {
+                    if (s.rows & bit(@fromBackingInt(@as(u3, @intCast(k)))) == 0) break @intCast(k);
+                } else break :requests;
+                const cid = e.drawCid();
+                var token: [16]u8 = undefined;
+                token_mod.reset(&token, e.resetKey(), cid.slice());
+                c.addLocalCid(&cid, &token) catch break :requests;
+                e.addOwn(i, k, &cid);
+            },
+        };
+        const theirs = &c.remote_ids.slots[c.remote_ids.current];
+        const seq: u64 = if (theirs.token == null) no_seq else theirs.seq;
+        if (seq == s.peer_seq) return;
+        e.removeRow(i, .reset);
+        s.peer_seq = seq;
+        const token = &(theirs.token orelse return);
+        const hash = e.routes.ofReset(token, &c.path.remote);
+        // A peer that gives several connections one token has one of them found by it, the one that had
+        // it first. Rows for all would be a chain as long as the peer likes.
+        if (e.findReset(hash, token, &c.path.remote) == null) e.addRow(i, .reset, hash);
+    }
+
+    fn tokenKeys(e: *const Endpoint) token_mod.Keys {
+        return .{ .now = e.cfg.keys.token orelse &e.own_token, .before = e.cfg.keys.token_before };
+    }
+
+    pub fn resetKey(e: *const Endpoint) *const token_mod.Key {
+        return e.cfg.keys.reset orelse &e.own_reset;
+    }
+
+    fn unix(e: *const Endpoint, now: Instant) i64 {
+        return e.cfg.unix_at_zero +| @as(i64, @intCast(now / std.time.ns_per_s));
+    }
+
+    fn plant(e: *Endpoint, seed: *const [32]u8) void {
+        e.csprng = .init(seed.*);
+    }
+
+    /// From the stream the caller's seed began.
+    fn draw(e: *Endpoint, out: []u8) void {
+        burn.run(burn.draw_burn, void, std.Random.DefaultCsprng.fill, .{ &e.csprng, out });
+    }
+
+    fn random(e: *Endpoint) u64 {
+        var x: [8]u8 = undefined;
+        e.draw(&x);
+        return std.mem.readInt(u64, &x, .little);
+    }
+
+    // ── new clients ─────────────────────────────────────────────────────────
+
+    fn firstContact(e: *Endpoint, now: Instant, hash: u32, d: *const connection.Datagram, p: *const packet.Long, reply: *[max_reply]u8) ?Outcome {
+        if (d.bytes.len < min_initial or p.dcid.len < min_first_cid) {
+            e.counters.dropped_unknown += 1;
+            return null;
+        }
+        // Both were read by a parser that holds them to 20 octets.
+        const dcid = Cid.init(p.dcid) catch unreachable;
+        var in: Incoming = .{
+            .local = d.local,
+            .remote = d.remote,
+            .version = p.version,
+            .validated = .no,
+            .came = now,
+            .dcid = dcid,
+            .scid = Cid.init(p.scid) catch unreachable,
+            .original_dcid = dcid,
+        };
+        switch (if (p.token.len == 0) .none else token_mod.verify(p.token, e.tokenKeys(), &d.remote, &dcid, e.unix(now))) {
+            .none => {},
+            .retry => |original| {
+                in.validated = .retry;
+                in.original_dcid = original;
+            },
+            .new_token => in.validated = .new_token,
+            .bad_retry => {
+                const t = e.refusal(now, &in, .invalid_token, reply) orelse return null;
+                e.counters.bad_tokens += 1;
+                return .{ .reply = t };
+            },
+        }
+        // A client that is there gets to know that it cannot come in; about others we say nothing.
+        if (e.close_by != null or e.used + e.waiting_count >= e.cfg.max_connections) {
+            if (in.validated != .no) if (e.refusal(now, &in, .connection_refused, reply)) |t| return .{ .reply = t };
+            e.counters.dropped_full += 1;
+            return null;
+        }
+        if (e.reached(e.cfg.drop_from)) {
+            e.counters.dropped_full += 1;
+            return null;
+        }
+        if (in.validated == .no and e.reached(e.cfg.retry_from)) {
+            return .{ .reply = e.retryTo(now, &in, reply) orelse return null };
+        }
+        if (e.waiting_free == none) {
+            if (now -| e.waiting[e.line.first].incoming.came < waiting_time) {
+                e.counters.dropped_full += 1;
+                return null;
+            }
+            e.forget(e.line.first);
+        }
+        const k = e.waiting_free;
+        const w = &e.waiting[k];
+        e.waiting_free = w.next;
+        w.* = .{ .generation = w.generation, .used = true, .prev = e.line.last, .hash = hash, .incoming = in };
+        if (e.line.last == none) e.line.first = k else e.waiting[e.line.last].next = k;
+        e.line.last = k;
+        e.waiting_count += 1;
+        e.routes.insert(hash, .{ .row = .waiting, .slot = @intCast(k) });
+        e.keep(w, d);
+        if (w.count == 0) {
+            e.forget(k);
+            return null;
+        }
+        return .{ .incoming = .{ .index = k, .generation = w.generation } };
+    }
+
+    /// Clients that wait count as handshakes: accepted all at once, they are.
+    fn reached(e: *const Endpoint, l: Load) bool {
+        return e.half_open.handshakes + e.waiting_count >= l.handshakes or e.half_open.octets >= l.octets;
+    }
+
+    fn keep(e: *Endpoint, w: *Waiting, d: *const connection.Datagram) void {
+        const chunk = if (w.count == max_waiting_datagrams or d.bytes.len > e.pool.chunk_size) null else e.pool.get() catch null;
+        const to = chunk orelse {
+            e.counters.dropped_waiting += 1;
+            return;
+        };
+        @memcpy(to[0..d.bytes.len], d.bytes);
+        w.kept[w.count] = .{ .chunk = to, .len = @intCast(d.bytes.len), .ecn = d.ecn };
+        w.count += 1;
+    }
+
+    fn forget(e: *Endpoint, k: u32) void {
+        const w = &e.waiting[k];
+        for (w.kept[0..w.count]) |x| e.pool.put(x.chunk, x.len);
+        e.routes.remove(w.hash, .{ .row = .waiting, .slot = @intCast(k) });
+        if (w.prev == none) e.line.first = w.next else e.waiting[w.prev].next = w.next;
+        if (w.next == none) e.line.last = w.prev else e.waiting[w.next].prev = w.prev;
+        e.waiting_count -= 1;
+        w.* = .{ .generation = w.generation +% 1, .next = e.waiting_free };
+        e.waiting_free = k;
+    }
+
+    fn waitingAt(e: *const Endpoint, id: WaitingId) ?*Waiting {
+        if (id.index >= e.waiting.len) return null;
+        const w = &e.waiting[id.index];
+        return if (w.used and w.generation == id.generation) w else null;
+    }
+
+    /// What is known of a client that waits; null when it does no more. Valid until the next call.
+    pub fn incoming(e: *const Endpoint, id: WaitingId) ?*const Incoming {
+        return if (e.waitingAt(id)) |w| &w.incoming else null;
+    }
+
+    /// Makes its connection and gives it what has come. After `OutOfMemory`, `InvalidConfig` and
+    /// `TooMany` it still waits.
+    pub fn accept(e: *Endpoint, now: Instant, id: WaitingId, o: Accept) AcceptError!Handle {
+        e.settle();
+        const w = e.waitingAt(id) orelse return error.Gone;
+        if (e.half_open.octets >= e.cfg.drop_from.octets) return error.TooMany;
+        const before = e.inUse();
+        const in = &w.incoming;
+        const own = e.drawCid();
+        var token: [16]u8 = undefined;
+        token_mod.reset(&token, e.resetKey(), own.slice());
+        const c = try e.create(.{
+            .now = now,
+            .config = o.config orelse e.cfg.connection,
+            .tls = .{ .server = o.tls },
+            .pool = &e.pool,
+            .seed = undefined,
+            .version = in.version,
+            .versions = e.cfg.versions,
+            .local = in.local,
+            .remote = in.remote,
+            .local_cid = own,
+            .remote_cid = in.scid,
+            .original_dcid = in.original_dcid,
+            .retry_scid = if (in.validated == .retry) in.dcid else null,
+            .address_validated = in.validated != .no,
+            .reset_token = &token,
+        });
+        for (w.kept[0..w.count]) |x| {
+            const bytes = x.chunk[0..x.len];
+            e.withoutEarlyData(e.half_open.octets + (e.inUse() -| before), bytes);
+            c.receive(now, .{ .local = in.local, .remote = in.remote, .ecn = x.ecn, .bytes = bytes });
+        }
+        const octets = @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
+        const hash = w.hash;
+        e.forget(id.index);
+        if (c.stats.packets_received == 0) {
+            e.counters.junk += 1;
+            e.destroy(c);
+            return error.Junk;
+        }
+        const i = e.occupy(c);
+        e.addOwn(i, 0, &own);
+        e.addRow(i, .first, hash);
+        const s = &e.slots[i];
+        s.half_open = true;
+        s.octets = octets;
+        e.half_open.handshakes += 1;
+        e.half_open.octets += @intCast(@max(0, octets));
+        e.counters.accepted += 1;
+        return handleOf(e, i);
+    }
+
+    /// Says CONNECTION_REFUSED to a client that waits, and forgets it. Null: it is gone, or the rate
+    /// allows no answer now.
+    pub fn refuse(e: *Endpoint, now: Instant, id: WaitingId, reply: *[max_reply]u8) ?Transmit {
+        e.settle();
+        const w = e.waitingAt(id) orelse return null;
+        defer e.forget(id.index);
+        return e.refusal(now, &w.incoming, .connection_refused, reply);
+    }
+
+    /// Sends a client that waits a Retry, and forgets it: it comes back with proof of its address.
+    /// Null: it is gone, the rate allows no answer now, or it has come back from one already, and then
+    /// it still waits.
+    pub fn retry(e: *Endpoint, now: Instant, id: WaitingId, reply: *[max_reply]u8) ?Transmit {
+        e.settle();
+        const w = e.waitingAt(id) orelse return null;
+        if (w.incoming.validated == .retry) return null;
+        defer e.forget(id.index);
+        return e.retryTo(now, &w.incoming, reply);
+    }
+
+    /// Forgets a client that waits without a word.
+    pub fn ignore(e: *Endpoint, id: WaitingId) void {
+        e.settle();
+        if (e.waitingAt(id) != null) e.forget(id.index);
+    }
+
+    fn refusal(e: *Endpoint, now: Instant, in: *const Incoming, code: TransportError, reply: *[max_reply]u8) ?Transmit {
+        if (!e.allowed(&e.refusals, now, e.cfg.answers_per_second)) return null;
+        e.counters.refusals += 1;
+        const own = e.drawCid();
+        return answer(in.local, in.remote, answers.close(reply, in.version, &in.dcid, &in.scid, &own, code)).reply;
+    }
+
+    fn retryTo(e: *Endpoint, now: Instant, in: *const Incoming, reply: *[max_reply]u8) ?Transmit {
+        if (!e.allowed(&e.retries, now, e.cfg.retries_per_second)) return null;
+        e.counters.retries += 1;
+        const scid = e.drawCid();
+        var nonce: token_mod.Nonce = undefined;
+        e.draw(&nonce);
+        var token: [token_mod.retry_len]u8 = undefined;
+        token_mod.sealRetry(&token, e.tokenKeys().now, &nonce, &in.remote, &scid, &in.dcid, e.unix(now));
+        return answer(in.local, in.remote, answers.retry(reply, in.version, &in.dcid, &in.scid, &scid, &token, @truncate(e.random()))).reply;
+    }
+
+    fn allowed(e: *Endpoint, b: *Bucket, now: Instant, per_second: u32) bool {
+        const yes = b.take(now, per_second);
+        e.counters.unsaid += @intFromBool(!yes);
+        return yes;
+    }
+
+    fn answer(local: Address, remote: Address, bytes: []u8) Outcome {
+        return .{ .reply = .{ .local = local, .remote = remote, .ecn = .not_ect, .len = bytes.len, .segment_size = @intCast(bytes.len) } };
+    }
+
+    // ── connections ─────────────────────────────────────────────────────────
+
+    /// Begins a connection to a server. It has a turn at once, to send its Initial. What `o.tls`
+    /// points to must not be shared with another connection where that says so (its `entropy`).
+    pub fn connect(e: *Endpoint, now: Instant, o: Connect) ConnectError!Handle {
+        e.settle();
+        if (e.close_by != null) return error.Closing;
+        if (e.used + e.waiting_count >= e.cfg.max_connections) return error.TooMany;
+        if (e.cfg.cid_len == 0 and e.findAddress(&o.remote) != null) return error.AddressInUse;
+        const own = e.drawCid();
+        // The server's to hash and to route by: random all of it.
+        var first: Cid = .{ .len = min_first_cid };
+        e.draw(first.buf[0..first.len]);
+        const c = try e.create(.{
+            .now = now,
+            .config = o.config orelse e.cfg.connection,
+            .tls = .{ .client = o.tls },
+            .pool = &e.pool,
+            .seed = undefined,
+            .version = o.version,
+            .given_up = o.given_up,
+            .local = o.local,
+            .remote = o.remote,
+            .local_cid = own,
+            .original_dcid = first,
+            .token = o.token,
+        });
+        const i = e.occupy(c);
+        if (e.cfg.cid_len == 0) e.addRow(i, .address, e.routes.ofAddress(&o.remote)) else e.addOwn(i, 0, &own);
+        e.counters.connected += 1;
+        return handleOf(e, i);
+    }
+
+    /// A connection in memory of its own, that no table knows yet.
+    fn create(e: *Endpoint, options: connection.Options) Connection.InitError!*Connection {
+        const c: *Connection = if (e.spares) |s| blk: {
+            e.spares = s.next;
+            e.spare_count -= 1;
+            break :blk @ptrCast(@alignCast(s));
+        } else try e.count.allocator().create(Connection);
+        errdefer e.giveBack(c);
+        var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        e.draw(&seed);
+        var o = options;
+        o.seed = &seed;
+        try c.init(o);
+        return c;
+    }
+
+    fn destroy(e: *Endpoint, c: *Connection) void {
+        c.deinit();
+        e.giveBack(c);
+    }
+
+    fn giveBack(e: *Endpoint, c: *Connection) void {
+        if (e.spare_count == e.cfg.spare_connections) return e.count.allocator().destroy(c);
+        const s: *Spare = @ptrCast(c);
+        s.next = e.spares;
+        e.spares = s;
+        e.spare_count += 1;
+    }
+
+    /// The caller has made sure that there is a free slot. The connection has a turn.
+    fn occupy(e: *Endpoint, c: *Connection) u32 {
+        const i = e.free;
+        const s = &e.slots[i];
+        e.free = s.next;
+        s.* = .{ .c = c, .generation = s.generation };
+        e.used += 1;
+        e.push(i);
+        return i;
+    }
+
+    fn handleOf(e: *const Endpoint, i: u32) Handle {
+        return .{ .index = i, .generation = e.slots[i].generation };
+    }
+
+    fn slotOf(e: *const Endpoint, h: Handle) ?*Slot {
+        if (h.index >= e.slots.len) return null;
+        const s = &e.slots[h.index];
+        return if (s.c != null and s.generation == h.generation) s else null;
+    }
+
+    /// The connection, null after its `release`. It stays where it is until then, but ask again for
+    /// each turn: what a handshake allocates is counted for the connection asked for last.
+    pub fn get(e: *Endpoint, h: Handle) ?*Connection {
+        e.settle();
+        const s = e.slotOf(h) orelse return null;
+        if (s.half_open) {
+            e.measured = h.index;
+            e.seen = e.inUse();
+        }
+        return s.c.?;
+    }
+
+    /// Forgets the connection and everything it held. Right when it is `finished` and its `closed` was
+    /// taken; earlier, its peer hears nothing, and gets a stateless reset for what it sends.
+    pub fn release(e: *Endpoint, h: Handle) void {
+        e.settle();
+        if (e.slotOf(h) == null) return;
+        const s = &e.slots[h.index].c.?.stats;
+        inline for (@typeInfo(connection.Stats).@"struct".field_names) |name| @field(e.counters.ended, name) += @field(s, name);
+        e.drop(h.index);
+    }
+
+    fn drop(e: *Endpoint, i: u32) void {
+        const s = &e.slots[i];
+        for (0..s.hashes.len) |k| e.removeRow(i, @fromBackingInt(@as(u3, @intCast(k))));
+        e.timers.remove(i);
+        e.unlink(i);
+        if (s.half_open) e.forgetLoad(s);
+        e.destroy(s.c.?);
+        s.* = .{ .generation = s.generation +% 1, .next = e.free };
+        e.free = i;
+        e.used -= 1;
+    }
+
+    // ── turns and timers ────────────────────────────────────────────────────
+
+    /// Whose turn it is: a connection that got something, whose time has come (`handleTimeout` was
+    /// called), or that was `wake`d. The order is that in which they asked, so none waits for more than
+    /// one turn of each other one.
+    pub fn next(e: *Endpoint, now: Instant) ?Handle {
+        e.settle();
+        // One each time, so neither what comes nor what is due can hold up the other.
+        if (e.timers.first()) |t| if (t.at <= now) {
+            e.timers.remove(t.slot);
+            e.push(t.slot);
+        };
+        const list = if (!e.blocked and e.held.first != none) &e.held else &e.ready;
+        const i = list.first;
+        if (i == none) return null;
+        e.unlink(i);
+        const s = &e.slots[i];
+        const c = s.c.?;
+        if (c.nextTimeout()) |t| if (t <= now) {
+            const before = if (s.half_open) e.inUse() else 0;
+            c.handleTimeout(now);
+            if (s.half_open) e.charge(i, before);
+        };
+        return handleOf(e, i);
+    }
+
+    /// The connection has more to do: another turn, after all others that wait for one. For one that
+    /// is held nothing changes.
+    pub fn wake(e: *Endpoint, h: Handle) void {
+        e.settle();
+        if (e.slotOf(h) != null) e.push(h.index);
+    }
+
+    /// The socket took no more. The connection, and with it every one held after it, has its next turn
+    /// after `writable`, before all others and in this order; until then neither datagrams nor its
+    /// timer give it one, and `nextTimeout` does not know of it.
+    pub fn hold(e: *Endpoint, h: Handle) void {
+        e.settle();
+        const s = e.slotOf(h) orelse return;
+        e.blocked = true;
+        e.timers.remove(h.index);
+        if (s.list == .held) return;
+        e.unlink(h.index);
+        e.append(&e.held, h.index);
+        s.list = .held;
+    }
+
+    /// The socket takes datagrams again.
+    pub fn writable(e: *Endpoint) void {
+        e.blocked = false;
+    }
+
+    /// At the end of each turn, and after a call of the connection outside of one: puts its time into
+    /// the order, and looks for connection IDs it changed. One that is held has no time until its next
+    /// turn.
+    pub fn rearm(e: *Endpoint, h: Handle) void {
+        e.settle();
+        const s = e.slotOf(h) orelse return;
+        e.identify(h.index);
+        if (s.list == .held) return;
+        if (s.c.?.nextTimeout()) |t| e.timers.set(h.index, t) else e.timers.remove(h.index);
+    }
+
+    /// When to call `next` if nothing comes before; 0, which is now, while a connection waits for its
+    /// turn. Null: nothing to wait for. While the socket is full only those count that are not held:
+    /// a driver that waits for the socket is not woken for something it could not send.
+    pub fn nextTimeout(e: *const Endpoint) ?Instant {
+        if (e.ready.first != none or (!e.blocked and e.held.first != none)) return 0;
+        const t = if (e.timers.first()) |x| x.at else null;
+        const by = e.close_by orelse return t;
+        return if (e.used == 0) t else @min(by, t orelse by);
+    }
+
+    fn push(e: *Endpoint, i: u32) void {
+        if (e.slots[i].list != .none) return;
+        e.append(&e.ready, i);
+        e.slots[i].list = .ready;
+    }
+
+    fn append(e: *Endpoint, l: *List, i: u32) void {
+        const s = &e.slots[i];
+        s.prev = l.last;
+        s.next = none;
+        if (l.last == none) l.first = i else e.slots[l.last].next = i;
+        l.last = i;
+    }
+
+    fn unlink(e: *Endpoint, i: u32) void {
+        const s = &e.slots[i];
+        const l = switch (s.list) {
+            .none => return,
+            .ready => &e.ready,
+            .held => &e.held,
+        };
+        if (s.prev == none) l.first = s.next else e.slots[s.prev].next = s.next;
+        if (s.next == none) l.last = s.prev else e.slots[s.next].prev = s.prev;
+        s.list = .none;
+    }
+
+    // ── memory of handshakes ────────────────────────────────────────────────
+
+    /// Octets connections and clients that wait hold, without what is kept for reuse.
+    pub fn inUse(e: *const Endpoint) usize {
+        var idle = @as(usize, e.pool.free_count) * e.pool.chunk_size + @as(usize, e.spare_count) * @sizeOf(Connection);
+        for (&e.pool.small) |*l| idle += l.count * l.size;
+        return e.count.live - idle;
+    }
+
+    /// What was allocated since `before` is the connection's, as long as its handshake is not over.
+    fn charge(e: *Endpoint, i: u32, before: usize) void {
+        const s = &e.slots[i];
+        const old = s.octets;
+        s.octets += @as(i64, @intCast(e.inUse())) - @as(i64, @intCast(before));
+        e.half_open.octets = e.half_open.octets - @as(u64, @intCast(@max(0, old))) + @as(u64, @intCast(@max(0, s.octets)));
+        const c = s.c.?;
+        // One that failed keeps its memory until its `release`, and stays counted.
+        if (c.state != .connected and c.state != .confirmed) return;
+        e.forgetLoad(s);
+        var nonce: token_mod.Nonce = undefined;
+        e.draw(&nonce);
+        var token: [token_mod.new_token_len]u8 = undefined;
+        token_mod.sealNewToken(&token, e.tokenKeys().now, &nonce, &c.path.remote, e.unix(c.now));
+        // A client without a token is a client all the same.
+        c.sendNewToken(&token) catch {};
+    }
+
+    fn forgetLoad(e: *Endpoint, s: *Slot) void {
+        s.half_open = false;
+        e.half_open.handshakes -= 1;
+        e.half_open.octets -= @intCast(@max(0, s.octets));
+    }
+
+    /// What the owner did with the connection `get` gave out is over.
+    fn settle(e: *Endpoint) void {
+        const i = e.measured;
+        if (i == none) return;
+        e.measured = none;
+        e.charge(i, e.seen);
+    }
+
+    // ── the end ─────────────────────────────────────────────────────────────
+
+    /// Closes every connection with a code of the application and takes no new ones: clients that wait
+    /// are forgotten, and those that come refused. Go on as before until `closed`.
+    pub fn close(e: *Endpoint, now: Instant, within: u64, code: u62, reason: []const u8) void {
+        e.settle();
+        e.close_by = @min(now +| within, e.close_by orelse std.math.maxInt(Instant));
+        while (e.line.first != none) e.forget(e.line.first);
+        for (e.slots, 0..) |*s, i| if (s.c) |c| {
+            c.close(code, reason);
+            e.push(@intCast(i));
+        };
+    }
+
+    /// After `close`: every connection was released, or the time is over. `deinit` is next.
+    pub fn closed(e: *const Endpoint, now: Instant) bool {
+        const by = e.close_by orelse return false;
+        return e.used == 0 or now >= by;
+    }
+
+    pub fn stats(e: *Endpoint) Stats {
+        e.settle();
+        var s = e.counters;
+        s.connections = e.used;
+        s.waiting = e.waiting_count;
+        s.half_open = e.half_open;
+        return s;
+    }
+};
