@@ -252,6 +252,10 @@ times the requests that may be open, then no set of streams can use it up; or, w
 handler that streams a body should have a deadline of its own and not wait for a database or another service with the
 body half read. HTTP/2 has the same gap, with its connection window.
 
+Octets of a response are zeroed before the memory the server staged them in goes back or serves another stream. The
+buffer a handler writes through and its header values belong to `http.mux`, which wipes the bodies and the field lists of
+requests only, over HTTP/2 as well; the encoded head of a message in the session is not wiped either.
+
 No clock runs on a handler, on a detached response nobody pushes to, or on a tunnel nobody uses: the application's
 deadlines are its own. A client that takes one octet every 59 s keeps its response, as over HTTP/2.
 

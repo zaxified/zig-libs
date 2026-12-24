@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** statements of `ServerConnection` that no test could
+  tell from their absence are gone; more tests, among them each call `http.mux` makes, one by one.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE** (code of this section): in `ServerConnection` a
   request that waited too long for a handler can no longer get one after it was rejected as not
   processed; an answer with `connection: close` stops the upload behind it, so the drain ends;

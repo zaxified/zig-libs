@@ -274,8 +274,6 @@ pub fn ServerConnection(comptime T: type) type {
         phase: Phase = .serving,
         phase_since: u64 = 0,
         begun: bool = false,
-        /// The transport said `closed`.
-        transport_closed: bool = false,
         /// Nothing of the connection is left but handlers that have not returned.
         left: bool = false,
         /// Handlers have to be told that something moved.
@@ -360,7 +358,6 @@ pub fn ServerConnection(comptime T: type) type {
         pub fn close(c: *Self, q: *T, error_code: u62) void {
             if (c.left) return;
             c.session.close(q, error_code);
-            c.look = true;
         }
 
         /// The transport is gone without a word. It is not touched again.
@@ -441,7 +438,6 @@ pub fn ServerConnection(comptime T: type) type {
                     continue;
                 }
                 _ = c.outs.orderedRemove(i);
-                c.unhold(o, o.held);
                 o.deinit(c.gpa);
                 c.gpa.destroy(o);
             }
@@ -459,7 +455,6 @@ pub fn ServerConnection(comptime T: type) type {
                 var more = false;
                 while (q.event()) |e| {
                     more = true;
-                    if (e == .closed) c.transport_closed = true;
                     c.session.handle(q, e, c.now);
                 }
                 any = any or more;
@@ -480,7 +475,6 @@ pub fn ServerConnection(comptime T: type) type {
                 .head_too_large => |id| c.onLargeHead(q, @backingInt(id)),
                 .body => |id| if (c.find(@backingInt(id))) |o| {
                     o.more_body = true;
-                    o.last_in = c.now;
                 },
                 .trailers => |x| {
                     var list = toHpack(x.fields);
@@ -534,14 +528,10 @@ pub fn ServerConnection(comptime T: type) type {
                 return c.session.abort(q, sid, code.request_cancelled);
             }
             const taken = blk: {
-                // Nobody could get the answer.
-                if (c.transport_closed) break :blk false;
-                const o = c.add(id) orelse break :blk false;
+                _ = c.add(id) orelse break :blk false;
                 c.gate.lock();
                 defer c.gate.unlock();
-                if (c.gate.closing) break :blk false;
                 Core.admit(c, id, list, .{ .complete = false, .early_data = early }) catch break :blk false;
-                o.last_in = c.now;
                 break :blk true;
             };
             if (!taken) {
@@ -611,9 +601,7 @@ pub fn ServerConnection(comptime T: type) type {
         fn lose(c: *Self, o: *Out) void {
             o.over = true;
             o.read_over = true;
-            o.more_body = false;
             o.taken = 0;
-            o.stuck_since = null;
             o.unread_since = null;
             wipe.release(c.gpa, &o.sending);
             wipe.release(c.gpa, &o.send_tail);
@@ -685,7 +673,6 @@ pub fn ServerConnection(comptime T: type) type {
                 o.dirty = false;
                 std.mem.swap(std.ArrayList(u8), &o.staged, &o.sending);
                 std.mem.swap(std.ArrayList(u8), &o.tail, &o.send_tail);
-                o.sent = 0;
                 o.send_head = o.head_len;
                 o.head_len = 0;
                 o.send_fin = o.fin;
@@ -708,7 +695,6 @@ pub fn ServerConnection(comptime T: type) type {
                 if (o.staged.items.len == 0 and !o.waits() and (o.fin or o.detached)) {
                     wipe.release(c.gpa, &o.staged);
                     wipe.release(c.gpa, &o.sending);
-                    o.sent = 0;
                 }
             }
             if (freed) for (c.outs.items) |o| {
@@ -747,10 +733,8 @@ pub fn ServerConnection(comptime T: type) type {
                 };
                 if (!o.stop_reading) continue;
                 o.stop_reading = false;
-                if (o.read_over) continue;
                 c.session.stopBody(q, @fromBackingInt(o.id), code.no_error);
                 o.read_over = true;
-                o.more_body = false;
                 any = true;
             }
             while (budget.* != 0) {
@@ -830,7 +814,6 @@ pub fn ServerConnection(comptime T: type) type {
         fn finished(c: *Self, o: *Out) void {
             o.fin_given = true;
             o.finished_at = c.now;
-            o.stuck_since = null;
             wipe.zero(o.sending.items);
             o.sending.clearRetainingCapacity();
             o.sent = 0;
@@ -881,7 +864,6 @@ pub fn ServerConnection(comptime T: type) type {
                     c.gate.lock();
                     defer c.gate.unlock();
                     const job = c.jobs.getPtr(o.id) orelse continue;
-                    if (job.rst) continue;
                     if (job.streaming) {
                         job.owed += n;
                         c.unread_total += n;
@@ -901,7 +883,7 @@ pub fn ServerConnection(comptime T: type) type {
             const none = std.math.maxInt(usize);
             const job = c.jobs.getPtr(o.id) orelse return none;
             // Collected bodies are held to `max_body_bytes`, and what nobody takes any more is dropped.
-            if (!job.streaming or job.rst) return none;
+            if (!job.streaming) return none;
             const cap: usize = @max(1, c.opts.max_unread_stream);
             const all = @as(usize, c.opts.max_unread) -| c.unread_total;
             const n = @min(cap -| job.owed, @max(all, @min(cap, min_share) -| job.owed));
@@ -938,7 +920,7 @@ pub fn ServerConnection(comptime T: type) type {
             for (c.outs.items) |o| {
                 if (o.over or o.read_over or o.more_body) continue;
                 const job = c.jobs.getPtr(o.id) orelse continue;
-                if (job.dispatched and job.streaming and !job.rst and job.owed == 0) return true;
+                if (job.dispatched and job.streaming and job.owed == 0) return true;
             }
             return false;
         }
@@ -956,7 +938,6 @@ pub fn ServerConnection(comptime T: type) type {
             const hurts = blk: {
                 if (c.opts.unread_timeout == 0 or !o.held_back or o.over) break :blk false;
                 const job = c.jobs.getPtr(o.id) orelse break :blk false;
-                if (job.owed == 0) break :blk false;
                 // A handler that begins has its time from there.
                 steps +%= @intFromBool(job.dispatched);
                 o.unstarted = !job.dispatched;
@@ -1074,7 +1055,6 @@ pub fn ServerConnection(comptime T: type) type {
 
         /// Nobody drives the connection any more: every wait of a handler ends, every step fails.
         fn leave(c: *Self) void {
-            if (c.left) return;
             c.left = true;
             c.gate.gone.store(true, .release);
             for (c.outs.items) |o| c.lose(o);
@@ -1325,9 +1305,8 @@ pub fn ServerConnection(comptime T: type) type {
             Core.removeJob(c, id);
         }
 
-        pub fn goAway(c: *Self) void {
-            c.drain_asked = true;
-        }
+        /// The handler's `.close`, which comes behind it, sets `gate.closing`: that begins the drain.
+        pub fn goAway(_: *Self) void {}
 
         pub fn wakeOwner(c: *Self) void {
             c.mark();
@@ -1410,6 +1389,22 @@ fn sameLayout(comptime A: type, comptime B: type) void {
     var same = a.len == b.len and @sizeOf(A) == @sizeOf(B) and @alignOf(A) == @alignOf(B);
     for (a) |n| same = same and @hasField(B, n) and @offsetOf(A, n) == @offsetOf(B, n) and @sizeOf(@FieldType(A, n)) == @sizeOf(@FieldType(B, n));
     if (!same) @compileError(@typeName(A) ++ " and " ++ @typeName(B) ++ " differ in memory");
+}
+
+test "an id in use gets no second record" {
+    const T = @import("server_harness.zig").both[0];
+    const nothing = struct {
+        fn handler(_: *http.Server.Request, _: *http.Server.ResponseWriter) anyerror!void {}
+        fn spawn(_: ?*anyopaque, _: mux.Task) bool {
+            return false;
+        }
+    };
+    var c: ServerConnection(T) = undefined;
+    try c.init(std.testing.allocator, .{ .handler = nothing.handler, .dispatcher = .{ .spawn = nothing.spawn } });
+    defer c.deinit();
+    for ([_]u62{ 4, 0, 8 }) |id| try std.testing.expect(c.add(id) != null);
+    for ([_]u62{ 0, 4, 8 }) |id| try std.testing.expectEqual(null, c.add(id));
+    for ([_]u62{ 0, 4, 8 }, c.outs.items) |id, o| try std.testing.expectEqual(id, o.id);
 }
 
 test "fields survive the staging form" {

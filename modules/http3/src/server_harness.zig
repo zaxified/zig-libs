@@ -104,6 +104,8 @@ pub fn Rig(comptime T: type) type {
             config: T.Config = .{ .stream_buffer = 64 * 1024, .connection_buffer = 256 * 1024 },
             seed: u64 = 1,
             gpa: ?std.mem.Allocator = null,
+            /// Of the transport, the client and the harness.
+            rest_gpa: std.mem.Allocator = std.testing.allocator,
             threads: bool = false,
             io: ?std.Io = null,
             max_handlers: u32 = 8,
@@ -112,7 +114,7 @@ pub fn Rig(comptime T: type) type {
         };
 
         pub fn init(r: *Self, setup: Setup) !void {
-            const gpa = std.testing.allocator;
+            const gpa = setup.rest_gpa;
             r.wakes = .init(0);
             r.auto = true;
             r.asleep = false;
@@ -140,8 +142,10 @@ pub fn Rig(comptime T: type) type {
 
         pub fn deinit(r: *Self) void {
             // What was queued still has to return before the connection may go.
-            r.conn.abandon();
-            _ = r.tasks.work();
+            if (r.tasks.queue.items.len != 0) {
+                r.conn.abandon();
+                _ = r.tasks.work();
+            }
             r.conn.deinit();
             r.tasks.deinit();
             r.h.deinit();
@@ -234,6 +238,8 @@ pub fn Rig(comptime T: type) type {
             var unread: usize = 0;
             for (c.jobs.values()) |*job| unread += job.owed;
             try std.testing.expectEqual(unread, c.unread_total);
+            // One told to sleep until a time that is past would never sleep.
+            if (r.turn_was == .wait and !c.left) if (c.nextDeadline()) |at| if (at <= c.now) return error.DeadlinePassed;
             // An owner told to sleep without a limit: whatever is open waits for a handler, for the
             // application or for the peer's next octet, never for this server.
             if (r.turn_was != .wait or c.left or c.want.load(.acquire) or c.nextDeadline() != null) return;

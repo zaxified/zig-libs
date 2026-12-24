@@ -58,11 +58,6 @@ fn handler(req: *Request, rw: *ResponseWriter) anyerror!void {
         try rw.writeAll(": open\n\n"); // without an octet there is no head to stay behind
         return rw.detach();
     }
-    if (std.mem.eql(u8, req.path, "/secret")) {
-        try rw.setHeader("set-cookie", secret);
-        for (0..40) |_| try rw.writeAll(secret);
-        return;
-    }
     const x: [1000]u8 = @splat('x');
     for (0..50) |_| try rw.writeAll(&x);
 }
@@ -190,6 +185,7 @@ test "what a quiet connection and a quiet stream hold" {
         try r.run();
         try testing.expectEqual(@as(u32, 60), s.gone);
         try testing.expect(counting.held <= 24 * 1024);
+        try testing.expect(r.conn.outs.capacity <= 16);
         try r.empty();
     }
 }
@@ -223,17 +219,24 @@ test "wipe: a response leaves nothing in the memory it gives back" {
     try testkit.wipespy.optimizedOnly();
     inline for (both) |T| for ([_]bool{ true, false }) |take| {
         var s: Shared = .{};
+        defer s.opened.deinit(testing.allocator);
         var spy: testkit.WipeSpy = .{ .child = testing.allocator, .needle = secret };
         {
             var r: Rig(T) = undefined;
             try r.init(.{
-                .options = .{ .handler = handler, .context = &s },
+                .options = .{ .handler = handler, .context = &s, .on_detached = Shared.onDetached, .on_detached_ctx = &s },
                 .gpa = spy.allocator(),
                 .config = .{ .stream_buffer = 600, .connection_buffer = 4096 },
             });
             defer r.deinit();
             r.h.end(.client).read = take;
-            const id = try r.request(&to("/secret"), true);
+            // Pushed, not written by a handler: what a handler writes is also in the buffers of
+            // `http.mux`, which wipes those of requests only.
+            const id = try r.request(&to("/events"), true);
+            try r.run();
+            const block: [40][secret.len]u8 = @splat(secret.*);
+            for (0..5) |_| try s.streams.?.push(@backingInt(id), std.mem.asBytes(&block));
+            if (take) s.streams.?.close(@backingInt(id)) else try s.streams.?.flush();
             try r.run();
             if (take) try testing.expect(r.seen(id).ended);
             // Not taken: the client gives it up with octets staged.

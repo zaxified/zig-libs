@@ -29,6 +29,7 @@ const Probe = struct {
     left: std.atomic.Value(u32) = .init(0),
     failed: std.atomic.Value(u32) = .init(0),
     go: std.atomic.Value(bool) = .init(false),
+    free: std.atomic.Value(bool) = .init(false),
     errors: u32 = 0,
     status: u16 = 0,
     early: bool = false,
@@ -94,8 +95,9 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
         _ = try req.reader().streamRemaining(rw.writer());
         return;
     }
-    if (is(req, "/idle")) { // reads when told, then answers
-        while (!p.go.load(.acquire)) std.Thread.yield() catch {};
+    if (is(req, "/idle") or is(req, "/hold")) { // reads when told, then answers
+        const told = if (is(req, "/idle")) &p.go else &p.free;
+        while (!told.load(.acquire)) std.Thread.yield() catch {};
         var buf: [100_000]u8 = undefined;
         const n = try req.reader().readSliceShort(&buf);
         return rw.writer().print("{d}", .{n});
@@ -126,6 +128,16 @@ fn site(req: *Request, rw: *ResponseWriter) anyerror!void {
     if (is(req, "/events")) {
         try rw.writeAll("first");
         return rw.detach();
+    }
+    if (is(req, "/careless")) {
+        const x: [60_000]u8 = @splat('z');
+        rw.writeAll(&x) catch {};
+        return;
+    }
+    if (is(req, "/te")) {
+        try rw.setHeader("TE", "trailers");
+        try rw.setHeader("X-Other", "1");
+        return rw.writeAll("ok");
     }
     if (is(req, "/ignore")) return rw.writeAll("enough");
     unreachable;
@@ -187,6 +199,8 @@ test "a head above the limit is answered 431" {
         try testing.expectEqual(@as(u32, 0), p.entered.load(.monotonic));
         try testing.expectEqual(@as(u32, 1), p.errors);
         try testing.expectEqual(@as(u16, 431), p.status);
+        // The owner was at work all the time, and nobody else did anything.
+        try testing.expectEqual(@as(u32, 0), r.wakes.load(.monotonic));
         // The client was told before it sent anything.
         try testing.expectEqual(@as(u64, 16 * 1024), r.h.end(.client).settings.?.max_field_section_size);
         try r.empty();
@@ -578,6 +592,66 @@ test "requests without a handler do not keep the window from the one that runs" 
     }
 }
 
+test "octets for others that come in, and a handler with nothing more to read, leave the waiting ones alone" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Rig(StreamsTransport) = undefined;
+    var o = p.options();
+    o.stream_request = always;
+    o.max_unread_stream = 1000;
+    try r.init(.{ .options = o, .client = patient, .threads = true, .max_handlers = 3 });
+    defer r.deinit();
+    defer p.go.store(true, .release);
+    defer p.free.store(true, .release);
+    const busy = try r.request(&postTo("/hold"), true); // works on a request that is all there
+    const other = try r.request(&postTo("/hold"), false);
+    const slow = try r.request(&postTo("/idle"), false);
+    try r.until(&p.entered, 3);
+    try r.send(other, "y", false);
+    try r.send(slow, "x", false);
+    const waits = try r.request(&postTo("/up"), false);
+    const body: [2000]u8 = @splat('w');
+    try r.send(waits, &body, false);
+    const pass = struct {
+        fn pass(x: *Rig(StreamsTransport), ns: u64) !void {
+            x.h.now += ns;
+            for (0..20) |_| _ = try x.turn();
+            try x.sound();
+        }
+    }.pass;
+    for (0..5) |_| try pass(&r, 100 * second);
+    try testing.expectEqual(@as(?u62, null), lost(r.seen(waits)));
+    // From here `slow` has read all there is and wants more.
+    p.go.store(true, .release);
+    var patience: Patience = .{};
+    while (true) {
+        try patience.spend();
+        r.conn.gate.lock();
+        defer r.conn.gate.unlock();
+        if (r.conn.jobs.getPtr(@backingInt(slow)).?.owed == 0) break;
+        std.Thread.yield() catch {};
+    }
+    try pass(&r, 0);
+    for (0..5) |_| {
+        try pass(&r, 40 * second);
+        try r.send(other, "y", false);
+        try pass(&r, 0);
+    }
+    try testing.expectEqual(@as(?u62, null), lost(r.seen(waits)));
+    // Nothing comes in any more.
+    try pass(&r, 59 * second);
+    try testing.expectEqual(@as(?u62, null), lost(r.seen(waits)));
+    try pass(&r, 2 * second);
+    try testing.expectEqual(@as(?u62, code.request_rejected), lost(r.seen(waits)));
+    p.free.store(true, .release);
+    for ([_]harness.StreamId{ slow, other }) |id| try r.send(id, "", true);
+    try r.run();
+    try testing.expectEqualStrings("0", r.seen(busy).body.items);
+    try testing.expectEqualStrings("1", r.seen(slow).body.items);
+    try testing.expectEqualStrings("6", r.seen(other).body.items);
+    try r.empty();
+}
+
 /// The test transport, with a place to run something inside `reset`: the owner holds no lock there,
 /// so a handler's thread may do anything at that moment.
 fn Hooked(comptime T: type) type {
@@ -803,6 +877,62 @@ test "a body over the cap: 413, and the rest is not wanted" {
     }
 }
 
+test "a whole request may wait for a handler as long as it takes" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = p.options(), .max_handlers = 1 });
+        defer r.deinit();
+        r.auto = false;
+        _ = try r.request(&get, true);
+        const id = try r.request(&postTo("/up"), false);
+        try r.send(id, "all of it", true);
+        for (0..5) |_| try r.wait(100 * second);
+        try testing.expectEqual(@as(?u62, null), lost(r.seen(id)));
+        r.auto = true;
+        try r.run();
+        try testing.expectEqualStrings("all of it", r.seen(id).body.items);
+        try r.empty();
+    }
+}
+
+test "what is told of the connection: its states, once new and once closed, and its peer" {
+    const Told = struct {
+        states: [32]http.Server.ConnState = undefined,
+        n: usize = 0,
+        peer: ?std.Io.net.IpAddress = null,
+
+        fn on(ctx: ?*anyopaque, peer: ?std.Io.net.IpAddress, state: http.Server.ConnState) void {
+            const t: *@This() = @ptrCast(@alignCast(ctx));
+            t.states[t.n] = state;
+            t.n += 1;
+            t.peer = peer;
+        }
+    };
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var told: Told = .{};
+        var o = p.options();
+        o.on_conn_state = Told.on;
+        o.on_conn_state_ctx = &told;
+        {
+            var r: Rig(T) = undefined;
+            try r.init(.{ .options = o });
+            defer r.deinit();
+            for (0..2) |_| {
+                _ = try r.request(&get, true);
+                try r.run();
+            }
+            try testing.expectEqualDeep(r.h.t(.server).peer(), told.peer);
+            try testing.expect(told.peer != null);
+        }
+        const states = told.states[0..told.n];
+        try testing.expectEqualSlices(http.Server.ConnState, &.{ .new, .active, .idle, .active, .idle, .closed }, states);
+    }
+}
+
 test "early data is marked" {
     inline for (both) |T| {
         var p: Probe = .{};
@@ -841,6 +971,23 @@ test "a handler that fails, before the head and behind it; a head that is none" 
         try testing.expectEqual(@as(?u62, code.internal_error), lost(r.seen(b)));
         try testing.expect(!r.seen(b).ended);
         try testing.expectEqual(@as(u32, 3), p.errors);
+        try r.empty();
+    }
+}
+
+test "a head the peer said it does not take is told to the application" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var client = patient;
+        client.max_field_section_size = 60;
+        try r.init(.{ .options = p.options(), .client = client });
+        defer r.deinit();
+        const id = try r.request(&get, true);
+        try r.run();
+        try testing.expectEqual(@as(?u62, code.internal_error), lost(r.seen(id)));
+        try testing.expectEqual(@as(u32, 1), p.errors);
         try r.empty();
     }
 }
@@ -951,6 +1098,88 @@ test "a request that is answered and has no handler left is stopped, whatever le
     }
 }
 
+test "a drain from another task wakes the owner; a connection that was left is not touched" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Rig(StreamsTransport) = undefined;
+    try r.init(.{ .options = p.options() });
+    defer r.deinit();
+    try r.run();
+    try testing.expect(!r.conn.wanted());
+    r.conn.drain();
+    r.conn.drain();
+    try testing.expect(r.conn.wanted());
+    try testing.expectEqual(@as(u32, 1), r.wakes.load(.monotonic));
+    r.conn.abandon();
+    r.conn.close(r.h.t(.server), code.internal_error);
+    try testing.expectEqual(.done, r.drive());
+    try testing.expectEqual(null, r.h.t(.server).close_code);
+}
+
+test "a connection that was left in the middle of a drain has no clock, only its handler" {
+    var p: Probe = .{};
+    defer p.deinit();
+    var r: Rig(StreamsTransport) = undefined;
+    try r.init(.{ .options = p.options() });
+    defer r.deinit();
+    r.auto = false;
+    _ = try r.request(&get, true);
+    r.conn.drain();
+    for (0..5) |_| _ = try r.turn();
+    try testing.expect(r.conn.nextDeadline() != null);
+    r.conn.abandon();
+    r.h.now += 100 * second;
+    try testing.expectEqual(.wait, r.drive());
+    try testing.expectEqual(@as(?u64, null), r.conn.nextDeadline());
+    try testing.expect(r.tasks.work());
+    try testing.expectEqual(.done, r.drive());
+}
+
+test "requests above the bound do not put off a drain that has begun" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        var o = p.options();
+        o.max_requests = 1;
+        try r.init(.{ .options = o });
+        defer r.deinit();
+        _ = try r.request(&get, true);
+        for (0..10) |_| {
+            _ = try r.h.turn();
+            _ = r.drive();
+            if (r.conn.phase == .announced) break;
+        }
+        // On its way before the client hears of the drain.
+        const late = try r.request(&get, true);
+        const ends = r.conn.nextDeadline().?;
+        r.h.now += second / 2;
+        try r.run();
+        try testing.expectEqualStrings("ok", r.seen(late).body.items);
+        try testing.expectEqual(ends, r.conn.nextDeadline().?);
+    }
+}
+
+test "a response field HTTP/3 has no place for is left out" {
+    inline for (both) |T| {
+        var p: Probe = .{};
+        defer p.deinit();
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = p.options() });
+        defer r.deinit();
+        const id = try r.request(&to("/te"), true);
+        for (0..3) |_| _ = try r.h.turn();
+        _ = r.drive();
+        try testing.expect(r.tasks.work());
+        try r.sound();
+        try r.run();
+        const fields = r.seen(id).fields.items;
+        try testing.expect(std.mem.indexOf(u8, fields, "\nx-other: 1\n") != null);
+        try testing.expect(std.mem.indexOf(u8, fields, "\nte: ") == null);
+        try r.empty();
+    }
+}
+
 test "an idle connection is drained in two seconds" {
     inline for (both) |T| {
         var p: Probe = .{};
@@ -1056,6 +1285,8 @@ test "a detached response: pushes, its bounds, its end" {
         try d.push(n, big[0..4000]);
         try testing.expectError(error.WouldBlock, d.push(n, big[0..1001]));
         try testing.expectEqual(@as(usize, 1000), d.writable(n));
+        try d.push(n, big[0..1000]);
+        try testing.expectError(error.WouldBlock, d.push(n, "x"));
         try testing.expectError(error.StreamGone, d.push(n + 4, "x"));
         try testing.expectEqual(@as(usize, 0), d.writable(n + 4));
         // Nothing of it goes before it is flushed.
@@ -1064,8 +1295,13 @@ test "a detached response: pushes, its bounds, its end" {
         try d.flush();
         try testing.expectEqual(wakes + 1, r.wakes.load(.monotonic));
         try r.run();
-        try testing.expectEqual(@as(usize, 4005), r.seen(id).body.items.len);
+        try testing.expectEqual(@as(usize, 5005), r.seen(id).body.items.len);
         try testing.expectEqual(@as(usize, 5000), d.writable(n));
+        // All the room there is, at once.
+        try d.push(n, big[0..5000]);
+        try d.flush();
+        try r.run();
+        try testing.expectEqual(@as(usize, 10_005), r.seen(id).body.items.len);
         // A quiet stream keeps no block.
         try testing.expectEqual(@as(usize, 0), r.conn.outs.items[0].staged.capacity + r.conn.outs.items[0].sending.capacity);
         try d.push(n, "last");
@@ -1221,6 +1457,7 @@ test "a turn has a bound in octets" {
     var turns: u32 = 0;
     while (r.drive() == .again) : (turns += 1) {
         if (turns == 1000) return error.NeverEnds;
+        try testing.expectEqual(r.h.now, r.conn.nextDeadline().?);
         try testing.expect(before - r.conn.staged_total <= server.turn_octets + 200);
         before = r.conn.staged_total;
     }
@@ -1255,8 +1492,12 @@ test "a response that never runs dry leaves uploads their share of a turn" {
     try testing.expectEqual(@as(usize, 0), r.conn.unread_total);
     // More than a turn takes, and the transport has room for all of it.
     const block: [64 * 1024]u8 = @splat('e');
+    errdefer std.debug.print("staged {d}, unread {d}\n", .{ r.conn.staged_total, r.conn.unread_total });
     while (r.conn.find(events).?.held <= server.turn_octets) try p.streams.?.push(events, &block);
+    try p.streams.?.flush();
+    const staged = r.conn.staged_total;
     try testing.expectEqual(.again, r.drive());
+    try testing.expectEqual(staged - server.turn_octets + body.len, r.conn.staged_total);
     try testing.expectEqual(@as(usize, body.len), r.conn.unread_total);
     r.asleep = false;
     r.auto = true;
@@ -1317,6 +1558,7 @@ test "memory runs out at every step: no leak, no hang, every handler returns" {
             if (failing.has_induced_failure) failing.fail_index = std.math.maxInt(usize);
         };
         const c = r.request(&to("/60000"), true) catch continue;
+        const e = r.request(&to("/careless"), true) catch continue;
         try r.run();
         if (p.opened.items.len != 0) {
             p.streams.?.push(p.opened.items[0], "more") catch {};
@@ -1326,11 +1568,193 @@ test "memory runs out at every step: no leak, no hang, every handler returns" {
         try testing.expectEqualSlices(u62, p.opened.items, p.gone.items);
         try testing.expectEqual(p.entered.load(.monotonic), p.left.load(.monotonic));
         // An answer is whole or cut, never short.
-        for ([_]harness.StreamId{ a, b, c }) |id| {
+        for ([_]harness.StreamId{ a, b, c, e }) |id| {
             const s = r.seen(id);
             if (r.h.end(.client).closed == null) try testing.expect(s.ended or lost(s) != null);
         }
-        if (r.seen(c).ended and std.mem.startsWith(u8, r.seen(c).fields.items, ":status: 200")) try testing.expectEqual(@as(usize, 60_000), r.seen(c).body.items.len);
+        for ([_]harness.StreamId{ c, e }) |id| {
+            const s = r.seen(id);
+            if (s.ended and std.mem.startsWith(u8, s.fields.items, ":status: 200")) try testing.expectEqual(@as(usize, 60_000), s.body.items.len);
+        }
         if (!failing.has_induced_failure) break;
     } else return error.NeverSucceeds;
+}
+
+// ── what `http.mux` calls ───────────────────────────────────────────────────
+// Called here in the place of a handler, which is queued and does not run: also in orders `http.mux`
+// itself does not use today.
+
+fn Calls(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const ok = [_]http.hpack.Field{.{ .name = ":status", .value = "200" }};
+        r: Rig(T),
+        p: Probe = .{},
+
+        fn init(x: *Self) !void {
+            x.p = .{};
+            var o = x.p.options();
+            o.stream_request = always;
+            o.max_unread_stream = 8000;
+            o.max_unread = 8000;
+            try x.r.init(.{ .options = o, .client = patient });
+            x.r.auto = false;
+        }
+
+        fn deinit(x: *Self) void {
+            x.r.deinit();
+            x.p.deinit();
+        }
+
+        /// A request that goes on, with its handler queued and the owner asleep.
+        fn open(x: *Self) !u62 {
+            const id = try x.r.request(&postTo("/"), false);
+            try x.settle();
+            return @backingInt(id);
+        }
+
+        fn settle(x: *Self) !void {
+            for (0..20) |_| _ = try x.r.turn();
+            try x.r.sound();
+            try testing.expect(!x.r.conn.wanted());
+        }
+
+        fn client(x: *Self, id: u62) *harness.Seen {
+            return x.r.seen(@fromBackingInt(id));
+        }
+
+        fn finish(x: *Self) !void {
+            x.r.auto = true;
+            try x.r.run();
+        }
+    };
+}
+
+test "calls of http.mux: a response that was given up takes nothing more, and keeps its reason" {
+    inline for (both) |T| {
+        var x: Calls(T) = undefined;
+        try x.init();
+        defer x.deinit();
+        const c = &x.r.conn;
+        const id = try x.open();
+        c.gate.lock();
+        try testing.expectEqual(.ok, c.sendFields(id, &Calls(T).ok, false));
+        try testing.expectEqual(http.mux.Taken{ .some = 3 }, c.sendData(id, "abc", false));
+        _ = c.abort(id, .malformed);
+        try testing.expectEqual(.gone, c.sendFields(id, &Calls(T).ok, false));
+        try testing.expectEqual(http.mux.Taken.gone, c.sendData(id, "abc", true));
+        try testing.expectEqual(.gone, c.sendEnd(id));
+        try testing.expect(!c.detach(id, .{ .incomplete = true, .allowed = null, .remaining = null }));
+        _ = c.abort(id, .internal);
+        c.stopReading(id);
+        try testing.expect(!c.find(id).?.stop);
+        try testing.expectEqual(@as(usize, 0), c.staged_total);
+        c.gate.unlock();
+        try x.settle();
+        try testing.expectEqual(@as(?u62, code.message_error), lost(x.client(id)));
+        try x.finish();
+        try x.r.empty();
+    }
+}
+
+test "calls of http.mux: a whole response takes nothing more, and goes out whatever follows" {
+    inline for (both) |T| {
+        var x: Calls(T) = undefined;
+        try x.init();
+        defer x.deinit();
+        const c = &x.r.conn;
+        const id = try x.open();
+        c.gate.lock();
+        try testing.expectEqual(.ok, c.sendFields(id, &Calls(T).ok, false));
+        try testing.expectEqual(http.mux.Taken{ .some = 3 }, c.sendData(id, "abc", true));
+        try testing.expectEqual(.gone, c.sendFields(id, &Calls(T).ok, false));
+        try testing.expectEqual(http.mux.Taken.gone, c.sendData(id, "abc", true));
+        try testing.expectEqual(.gone, c.sendEnd(id));
+        try testing.expect(!c.detach(id, .{ .incomplete = true, .allowed = null, .remaining = null }));
+        _ = c.abort(id, .internal);
+        c.gate.unlock();
+        try x.settle();
+        try testing.expectEqualStrings("abc", x.client(id).body.items);
+        try testing.expect(x.client(id).ended);
+        // What is left of the request is not wanted.
+        try testing.expectEqual(@as(?u62, code.no_error), x.client(id).stopped);
+        try x.finish();
+        try x.r.empty();
+    }
+}
+
+test "calls of http.mux: the owner is woken for a stop, a kept response, and room for octets" {
+    inline for (both) |T| {
+        var x: Calls(T) = undefined;
+        try x.init();
+        defer x.deinit();
+        const c = &x.r.conn;
+        const over = try x.open();
+        c.gate.lock();
+        _ = c.overCap(over);
+        c.gate.unlock();
+        try testing.expect(c.wanted());
+        try x.settle();
+        try testing.expect(x.client(over).stopped != null);
+
+        const kept = try x.open();
+        c.gate.lock();
+        try testing.expectEqual(.ok, c.sendFields(kept, &Calls(T).ok, false));
+        c.gate.unlock();
+        try x.settle();
+        c.gate.lock();
+        try testing.expect(c.detach(kept, .{ .incomplete = true, .allowed = null, .remaining = null }));
+        c.gate.unlock();
+        try testing.expect(c.wanted());
+        try x.settle();
+        try testing.expectEqualSlices(u62, &.{kept}, x.p.opened.items);
+        x.p.streams.?.close(kept);
+
+        const full = try x.open();
+        const body: [9000]u8 = @splat('b');
+        try x.r.send(@fromBackingInt(full), &body, false);
+        try x.settle();
+        try testing.expectEqual(@as(usize, 8000), c.unread_total);
+        c.gate.lock();
+        c.released(0);
+        c.credit(full, 3999);
+        c.gate.unlock();
+        try testing.expect(!c.wanted());
+        c.gate.lock();
+        c.credit(full, 1);
+        c.gate.unlock();
+        try testing.expect(c.wanted());
+        try x.settle();
+        try testing.expectEqual(@as(usize, 5000), c.unread_total);
+        try x.r.send(@fromBackingInt(full), body[0..4000], false);
+        try x.settle();
+        // Who reads an octet now and then has its time anew each time.
+        for (0..5) |_| {
+            x.r.h.now += 40 * second;
+            c.gate.lock();
+            c.credit(full, 1);
+            c.gate.unlock();
+            for (0..20) |_| _ = try x.r.turn();
+        }
+        try testing.expectEqual(@as(?u62, null), lost(x.client(full)));
+        x.r.h.now += 61 * second;
+        for (0..20) |_| _ = try x.r.turn();
+        try testing.expectEqual(@as(?u62, code.request_cancelled), lost(x.client(full)));
+        try x.finish();
+        try x.r.empty();
+    }
+}
+
+test "calls of http.mux: a connection that is gone says so" {
+    var x: Calls(StreamsTransport) = undefined;
+    try x.init();
+    defer x.deinit();
+    const c = &x.r.conn;
+    const id = try x.open();
+    c.abandon();
+    c.gate.lock();
+    defer c.gate.unlock();
+    try testing.expectEqual(.closed, c.sendFields(id, &Calls(StreamsTransport).ok, false));
+    try testing.expectEqual(http.mux.Taken.closed, c.sendData(id, "abc", true));
+    try testing.expectEqual(.closed, c.sendEnd(id));
 }

@@ -66,6 +66,10 @@ fn clock() u64 {
 const Cost = struct { ns: f64, allocs: f64, octets: usize };
 
 fn overH3(comptime kind: Kind, total: usize) !Cost {
+    // The transport's work counts, but not the checks of `testing.allocator`. Blocks apart: a send
+    // buffer of `quic` takes two chunks that touch for one.
+    var spread: Allocs = .{ .inner = std.heap.smp_allocator, .apart = 64 };
+    const rest = spread.allocator();
     var counted: Allocs = .{ .inner = std.heap.smp_allocator };
     var streams: Pushed = .{};
     var r: Rig(T) = undefined;
@@ -73,6 +77,7 @@ fn overH3(comptime kind: Kind, total: usize) !Cost {
         // The handlers run on this thread: they must never wait.
         .options = .{ .handler = handler, .max_staged_stream = 1 << 20, .max_staged = 32 << 20, .max_requests = std.math.maxInt(u32), .on_detached = Pushed.on, .on_detached_ctx = &streams },
         .gpa = counted.allocator(),
+        .rest_gpa = rest,
         .config = .{ .stream_buffer = 256 * 1024, .connection_buffer = 8 << 20 },
         .max_handlers = batch,
     });
@@ -115,8 +120,8 @@ fn overH3(comptime kind: Kind, total: usize) !Cost {
             octets = r.seen(id).body.items.len;
             // The harness keeps what it saw; a bench of a million has no room for it.
             var x = r.h.end(.client).streams.fetchSwapRemove(id).?.value;
-            x.fields.deinit(testing.allocator);
-            x.body.deinit(testing.allocator);
+            x.fields.deinit(rest);
+            x.body.deinit(rest);
         }
         done += batch;
     }
@@ -247,6 +252,8 @@ fn overH2(comptime kind: Kind, total: usize) !Cost {
 const Allocs = struct {
     inner: std.mem.Allocator,
     count: usize = 0,
+    /// Octets left unused behind every block.
+    apart: usize = 0,
 
     fn allocator(c: *Allocs) std.mem.Allocator {
         return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -254,19 +261,19 @@ const Allocs = struct {
     fn alloc(p: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const c: *Allocs = @ptrCast(@alignCast(p));
         c.count += 1;
-        return c.inner.rawAlloc(n, a, ra);
+        return c.inner.rawAlloc(n + c.apart, a, ra);
     }
     fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
         const c: *Allocs = @ptrCast(@alignCast(p));
-        return c.inner.rawResize(m, a, n, ra);
+        return c.inner.rawResize(m.ptr[0 .. m.len + c.apart], a, n + c.apart, ra);
     }
     fn remap(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
         const c: *Allocs = @ptrCast(@alignCast(p));
-        return c.inner.rawRemap(m, a, n, ra);
+        return c.inner.rawRemap(m.ptr[0 .. m.len + c.apart], a, n + c.apart, ra);
     }
     fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
         const c: *Allocs = @ptrCast(@alignCast(p));
-        c.inner.rawFree(m, a, ra);
+        c.inner.rawFree(m.ptr[0 .. m.len + c.apart], a, ra);
     }
 };
 
