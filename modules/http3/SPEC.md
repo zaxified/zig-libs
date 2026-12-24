@@ -103,7 +103,8 @@ nothing": `sendData` may have sent the header of a DATA frame before the error, 
 **Shutdown.** `shutdown(.announce)` sends a GOAWAY that rejects nothing; a round trip later `shutdown(.final)` names
 the first request that will not be processed. Between the last GOAWAY and `close` nothing reports that the peer has
 it (rule 13): wait by a timer. A request the server did not take ends with H3_REQUEST_REJECTED, as `failed` after
-the GOAWAY or as `reset` when the stream's reset came first; it may be sent again.
+the GOAWAY or as `reset` when the stream's reset came first; it may be sent again. A client is told the end of a
+request once: `end`, `reset` or `failed`. A GOAWAY behind it only gives up what is still sent of that request.
 
 **After the transport closed** what had arrived is delivered: whole messages, `failed` for cut ones, then `closed`.
 `readBody` works after `closed` too, and `next` then reports the end of that message.

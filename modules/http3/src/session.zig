@@ -222,6 +222,8 @@ pub fn Session(comptime T: type) type {
             want_writable: bool = false,
 
             // What is owed to the application.
+            /// It was told, or is about to be, how the peer's message ended: whole, or by a reset.
+            ended: bool = false,
             reset_code: ?u62 = null,
             stop_code: ?u62 = null,
             abandon_code: ?u62 = null,
@@ -500,7 +502,10 @@ pub fn Session(comptime T: type) type {
                 q.reset(st.id, code.request_cancelled);
                 s.endWriting(st);
             }
-            if (st.told) st.reset_code = c;
+            if (st.told) {
+                st.reset_code = c;
+                st.ended = true;
+            }
             queue(st);
         }
 
@@ -1022,6 +1027,7 @@ pub fn Session(comptime T: type) type {
                 return null;
             };
             s.endReading(q, st, true);
+            st.ended = true;
             return .{ .end = st.id };
         }
 
@@ -1395,8 +1401,9 @@ pub fn Session(comptime T: type) type {
                     if (s.side == .client) for (s.streams.items) |st| {
                         if (@backingInt(st.id) < value or (st.read_over and st.write_over)) continue;
                         s.fail(q, st, code.request_cancelled);
-                        // The application learns that it was not carried out.
-                        st.fail_code = code.request_rejected;
+                        // The application learns that it was not carried out. A request that ended
+                        // before keeps that end, and only what is still sent of it is over.
+                        st.fail_code = if (st.ended) null else code.request_rejected;
                     };
                 },
                 frame.max_push_id => {

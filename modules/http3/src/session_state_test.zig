@@ -1226,6 +1226,62 @@ test "a GOAWAY fails the requests it did not take, and no others" {
     }
 }
 
+test "a request ends once: a GOAWAY behind its end only ends what the client still sends" {
+    const How = enum { reset, reset_beside_it, failed, complete };
+    inline for (both) |T| for (std.enums.values(How)) |how| for (1..9) |seed| {
+        var config = narrow(T);
+        if (@hasField(T.Config, "send_share")) config.send_share = 16 * 1024;
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .server = null, .config = config, .seed = seed });
+        defer h.deinit();
+        errdefer std.debug.print("{t}, seed {d}: {s}\n", .{ how, seed, h.end(.client).log.items });
+        const c = h.ses(.client);
+        const s = h.t(.server);
+        const control = try h.control(.server);
+        // The server does not read, and the body is more than a stream's window: the client's side of
+        // the request stays open, whole as it is.
+        h.end(.server).deaf = true;
+        const id = try c.request(h.t(.client), &post, false, h.now);
+        const body: [3000]u8 = @splat('b');
+        var sent: usize = 0;
+        for (0..4) |_| {
+            if (sent < body.len) sent += try c.sendData(h.t(.client), id, body[sent..], how != .complete, h.now);
+            try h.run();
+        }
+        try testing.expectEqual(body.len, sent);
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        switch (how) {
+            .reset, .reset_beside_it => s.reset(id, code.internal_error),
+            .failed, .complete => {
+                // It ends without the octets it promises, or it is a whole response.
+                const promised = ok ++ [_]Field{field("content-length", "5")};
+                try h.write(.server, id, try message(&bytes, if (how == .failed) &promised else &ok, null));
+                h.finish(.server, id);
+            },
+        }
+        if (how != .reset_beside_it) {
+            try h.run();
+            const x = h.seen(.client, id);
+            try testing.expectEqual(@as(?u62, if (how == .reset) code.internal_error else null), x.reset);
+            try testing.expectEqual(@as(?u62, if (how == .failed) code.message_error else null), x.failed);
+            try testing.expectEqual(how == .complete, x.ended);
+            try testing.expectEqual(@as(usize, @intFromBool(how != .failed)), c.live());
+        }
+        try h.write(.server, control, "\x07\x01\x00");
+        try h.run();
+        try testing.expectEqual(@as(?u62, 0), h.end(.client).goaway);
+        var ends: usize = 0;
+        for ([_][]const u8{ "end ", "reset ", "failed " }) |name| ends += std.mem.count(u8, h.end(.client).log.items, name);
+        try testing.expectEqual(@as(usize, 1), ends);
+        try testing.expectEqual(@as(usize, 0), c.live());
+        // Over one socket the server receives our reset only when it has room again.
+        h.end(.server).deaf = false;
+        try h.run();
+        if (how != .reset_beside_it) try testing.expectEqual(@as(?u62, if (how == .failed) code.message_error else code.request_cancelled), h.raw(.server, id).reset);
+    };
+}
+
 test "a client's GOAWAY, announced and final" {
     inline for (both) |T| {
         var h: Harness(T) = undefined;
