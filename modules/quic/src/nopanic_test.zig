@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! No-panic sweep: every parser over every input of one and two octets and over every prefix of
-//! valid inputs; every writer into every buffer length up to what it needs.
+//! valid inputs; every writer into every buffer length up to what it needs; a connection under short
+//! datagrams, and under every short payload behind its real keys.
 
 const std = @import("std");
 const testing = std.testing;
@@ -11,6 +12,8 @@ const tp = @import("transport_params.zig");
 const varint = @import("varint.zig");
 const types = @import("types.zig");
 const v = @import("quicgo_vectors.zig");
+const real = @import("sim/real.zig");
+const duo = @import("sim/duo.zig");
 const Frame = frame.Frame;
 
 const opts = [_]packet.Options{
@@ -165,4 +168,72 @@ test "every writer, into every shorter buffer, says so" {
     for (0..rl) |n| try testing.expectError(error.BufferTooShort, packet.writeRetry(out[0..n], .v1, "ab", "cd", "tok", 0));
     const vl = try packet.writeVersionNegotiation(&full, "ab", "cd", &.{ 1, 2 }, 0);
     for (0..vl) |n| try testing.expectError(error.BufferTooShort, packet.writeVersionNegotiation(out[0..n], "ab", "cd", &.{ 1, 2 }, 0));
+}
+
+test "a connection under every datagram of up to two octets, and every header with little behind it" {
+    const w: *real.World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(duo.Duo);
+    defer testing.allocator.destroy(d);
+    for ([_]bool{ false, true }) |connected| {
+        try d.init(testing.allocator, .{ .client = .{ .world = w } });
+        defer d.deinit();
+        if (connected) try d.connect() else _ = try d.send(0);
+        for ([_]u1{ 0, 1 }) |to| {
+            for (0..256) |a| {
+                var one = [1]u8{@intCast(a)};
+                d.hit(to, &one);
+            }
+            for (0..65536) |x| {
+                var two = [2]u8{ @intCast(x >> 8), @truncate(x) };
+                d.hit(to, &two);
+            }
+            // To the right connection ID, for each first octet and version, cut anywhere.
+            for ([_]u32{ 0, 1, 0x6b3343cf, 0xff000000 }) |version| for (0..256) |first| for ([_]usize{ 0, 1, 7, 14, 15, 23, 24, 25, 26, 45, 60, 1200 }) |n| {
+                var buf: [1200]u8 = @splat(0);
+                buf[0] = @intCast(first);
+                const cid = d.ends[to].c.local_cid.slice();
+                if (first & 0x80 == 0) @memcpy(buf[1..9], cid) else {
+                    std.mem.writeInt(u32, buf[1..5], version, .big);
+                    buf[5] = 8;
+                    @memcpy(buf[6..14], cid);
+                    buf[14] = 8;
+                    buf[25] = 0x40;
+                    buf[26] = 30;
+                }
+                d.hit(to, buf[0..n]);
+            };
+            // A Version Negotiation packet alone may end a client that has heard nothing.
+            if (connected) try testing.expect(!d.ends[to].c.isOver());
+        }
+        if (connected) try d.wait(100 * duo.ms);
+    }
+}
+
+test "a connection under every type of frame with little or nonsense behind it" {
+    const w: *real.World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(duo.Duo);
+    defer testing.allocator.destroy(d);
+    try d.init(testing.allocator, .{ .client = .{ .world = w } });
+    defer d.deinit();
+    try d.connect();
+    var closed: usize = 0;
+    // Two octet types are in the shortest encoding from 0x40 on.
+    for (0..0x44) |t| for ([_]u8{ 0, 1, 0x3f, 0x7f, 0xff }) |fill| for ([_]usize{ 0, 1, 2, 9, 40 }) |n| for ([_]u1{ 0, 1 }) |from| {
+        var raw: [42]u8 = @splat(fill);
+        const head: usize = if (t < 0x40) 1 else 2;
+        if (head == 1) raw[0] = @intCast(t) else raw[0..2].* = .{ 0x40, @intCast(t) };
+        try d.attack(from, &.{}, .{ .raw = raw[0 .. head + n] });
+        if (!d.ends[from ^ 1].c.isOver()) continue;
+        closed += 1;
+        while (d.ends[from ^ 1].c.event()) |_| {}
+        // The other one may never hear of it: then its idle timer ends it.
+        try d.wait(40_000 * duo.ms);
+        try testing.expect(d.client().finished() and d.server().finished());
+        d.deinit();
+        try d.init(testing.allocator, .{ .seed = closed, .client = .{ .world = w } });
+        try d.connect();
+    };
+    try testing.expect(closed > 500);
 }

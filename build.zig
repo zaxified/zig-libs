@@ -412,7 +412,7 @@ pub const module_list = [_]Module{
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
-    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{"quic-crypto"}, .test_deps = &.{ "testkit", "netsim" } },
+    .{ .name = "quic", .libs = &.{ "web", "net" }, .deps = &.{ "quic-crypto", "tlsserver", "tlsclient" }, .test_deps = &.{ "testkit", "netsim", "tlsresume" } }, // tlsserver, tlsclient: the handshake of a connection (`handshake.zig`); tlsresume (tests): the keys of session tickets
     .{ .name = "http3", .libs = &.{ "web", "net" }, .deps = &.{ "quic", "qpack" }, .test_deps = &.{"testkit"} }, // RFC 9114; sans-I/O, no dependency on `http`
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },

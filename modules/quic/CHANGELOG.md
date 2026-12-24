@@ -5,6 +5,42 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BREAKING** (before the first release): `Connection.finishStream` is `finish`. `init` refuses
+  (`InvalidConfig`) numbers of `Config` that no connection can work with; before, `glitch_rate` above 10^9 divided by
+  zero at the first useless frame, others were changed silently.
+- **2026-12-23** — **Fix**, `quic.Connection`: a client on version 1 goes on after a Version Negotiation when the server
+  sends no `version_information` (RFC 9368 §8); drops a server's Initial with a token; takes a Retry token of up to
+  1024 octets (was 512); looks for the reset tokens only of connection IDs it has used; CRYPTO that is left over when the
+  next level's keys come is a PROTOCOL_VIOLATION (RFC 9001 §4.1.3), and as much is buffered during the handshake as one
+  message may have. A probe goes past PINGs to the data behind them. The allowance for useless frames comes back at the
+  configured rate. `close` while a `closed` of the peer waits drops the events before it.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** `quic.Connection` before its first release: statements
+  without effect removed after mutation testing, and a test for each rule that had none.
+  `quic.handshake.Handshake.provideSignature` returns nothing: there was never anything to say.
+- **2026-12-23** — **ADDITIVE:** `Config.send_stream_share` (16 KiB): what each stream may hold even when others have filled
+  `send_conn_cap`. **Fix:** 16 streams whose data the peer did not take kept every other stream of the connection at 0 octets.
+- **2026-12-23** — **BUG FIX:** `SendBuffer.write` joined copied data across two chunks of the pool when the
+  allocator had put the second directly behind the first (`std.heap.smp_allocator` does, the testing
+  allocator never). Neither chunk was wiped or given back, and `Pool.deinit` failed its assertion.
+- **2026-12-23** — **Fix:** `Connection.transmit` counts each datagram of a batch against the amplification
+  limit; before, every one of them had the whole credit. A packet too short for its header protection is
+  padded before the next one is written behind it (an assertion failed, or the two overlapped).
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** an idle connection holds under 8 KiB: the CRYPTO streams of
+  the handshake go with it. Tests of `quic.Connection`: every network profile of the rig with 10 000
+  seeds, the attack scripts, memory, dead stack, constant time, a fuzz harness; `tools/interop.zig`
+  against quic-go, `example/main.zig` with a connection.
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** what is idle holds less: the smallest table of sent
+  packets has 8 places (was 32), the table of stream frames in flight is given back when it had more
+  than 8 (was 64).
+- **2026-12-23** — **ADDITIVE:** `quic.Connection`: one QUIC connection, client or server, without I/O.
+  `receive`, `transmit`, `handleTimeout`, `nextTimeout`; `notice` and `event`; streams that can be read,
+  written, lent, reset, stopped and given a priority. TLS 1.3 through `tlsserver` and `tlsclient`
+  (`quic.handshake`, usable on its own), packet protection keys with key update (`quic.keys`), 0-RTT,
+  session tickets, client certificates, versions 1 and 2, Retry and Version Negotiation at a client.
+  The module depends on `tlsserver` and `tlsclient` now.
+- **2026-12-23** — **ADDITIVE:** `quic.recovery.Recovery.wouldReceive` says what `packetReceived` would
+  say without changing anything, and `largestReceived` gives the number to decode the next one against:
+  a connection can process the frames of a packet before it records the packet.
 - **2026-12-23** — **ADDITIVE:** `quic.recovery.Recovery.probeTimeout`, the PTO with the peer's
   `max_ack_delay`. Documented: what `seed` must be, the range of the ACK delay parameters, up to how
   many packets in flight the bitmap of received numbers serves.

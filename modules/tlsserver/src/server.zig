@@ -2286,7 +2286,7 @@ pub const Server = struct {
         var at: usize = 0;
         while (at < data.len) {
             if (level != self.quicReadLevel()) return self.fail(error.UnexpectedMessage);
-            const n = @min(data.len - at, record.max_plaintext_len);
+            const n = @min(data.len - at, self.inbound.joiner.fragment_room);
             self.inbound.joiner.push(data[at..][0..n]) catch |err| return self.fail(err);
             at += n;
             while (self.inbound.joiner.next() catch |err| return self.fail(err)) |m| {
@@ -2378,6 +2378,18 @@ pub const Server = struct {
         if (self.quic_fed or self.state == .failed) return error.TransportParametersTooLate;
         if (bytes.len > std.math.maxInt(u16)) return error.TransportParametersTooLong;
         self.quic_params = bytes;
+    }
+
+    /// QUIC: `quicFeed` takes its input apart into pieces of at most
+    /// `octets` (1 to 2^14, a value outside becomes the nearest), so that the
+    /// joiner's buffer needs room for one piece beside the longest message
+    /// and not for a whole TLS record, which QUIC does not have:
+    /// `inbound.Joiner.bufferLenFor(max_message, octets)`. A client may cut
+    /// its messages as it likes whatever this is. Set before the first
+    /// `quicFeed`; without the call a buffer of `Joiner.bufferLen` is needed.
+    pub fn setQuicFragmentRoom(self: *Server, octets: usize) error{WrongTransport}!void {
+        if (self.config.quic == null) return error.WrongTransport;
+        self.inbound.joiner.fragment_room = std.math.clamp(octets, 1, record.max_plaintext_len);
     }
 
     /// QUIC: the data each NewSessionTicket carries for the QUIC stack (at
@@ -6582,6 +6594,59 @@ test "QUIC: transport parameters too late, too long, or on a TLS server are erro
     s = .init(&tls_cfg, &joiner, out);
     try testing.expectError(error.WrongTransport, s.setQuicTransportParameters("x"));
     try testing.expectEqual(null, s.quic_params);
+}
+
+test "QUIC: a small fragment room bounds the joiner, not the client's cuts" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const quic: Quic = .{ .transport_parameters = "TP" };
+    const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random(), .alpn_protocols = &.{"h3"}, .quic = &quic };
+    const max = 8192;
+    const room = 1024;
+    var joiner: [inbound.Joiner.bufferLenFor(max, room)]u8 = undefined;
+    var out: [8192]u8 = undefined;
+    const fits = try buildRecord(testing.allocator, .{ .alpn = &.{"h3"}, .quic_tp = "client", .pad_to = 4 + max });
+    defer testing.allocator.free(fits);
+    const over = try buildRecord(testing.allocator, .{ .alpn = &.{"h3"}, .quic_tp = "client", .pad_to = 4 + max + 1 });
+    defer testing.allocator.free(over);
+    try testing.expectEqual(@as(usize, 5 + 4 + max), fits.len);
+
+    // The longest hello whole, and in pieces longer and shorter than the room.
+    for ([_]usize{ 4 + max, 5000, room, 7 }) |cut| {
+        var s: Server = .init(&cfg, &joiner, &out);
+        try s.setQuicFragmentRoom(room);
+        var at: usize = 5;
+        while (at < fits.len) : (at += cut) {
+            const last = at + cut >= fits.len;
+            const r = try s.quicFeed(.initial, fits[at..@min(fits.len, at + cut)]);
+            try testing.expectEqual(last, r.transport_parameters != null);
+        }
+        try expectQuicParameters(&s, "TP");
+    }
+    var s: Server = .init(&cfg, &joiner, &out);
+    try s.setQuicFragmentRoom(room);
+    // More than the room behind an almost complete hello: it is what follows
+    // the hello that is refused, not its length.
+    _ = try s.quicFeed(.initial, fits[5 .. fits.len - 1]);
+    var rest: [3 * room]u8 = @splat(0);
+    rest[0] = fits[fits.len - 1];
+    try testing.expectError(error.UnexpectedMessage, s.quicFeed(.initial, &rest));
+    // One octet more is refused, from its header alone.
+    s = .init(&cfg, &joiner, &out);
+    try s.setQuicFragmentRoom(room);
+    try testing.expectError(error.HandshakeTooLarge, s.quicFeed(.initial, over[5..9]));
+    // Without the call this buffer is too small for any.
+    s = .init(&cfg, &joiner, &out);
+    try testing.expectError(error.HandshakeTooLarge, s.quicFeed(.initial, fits[5..]));
+    // The nearest value that makes sense.
+    try s.setQuicFragmentRoom(0);
+    try testing.expectEqual(@as(usize, 1), s.inbound.joiner.fragment_room);
+    try s.setQuicFragmentRoom(1 << 20);
+    try testing.expectEqual(@as(usize, 1 << 14), s.inbound.joiner.fragment_room);
+
+    const tls_cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .random = prng.random() };
+    s = .init(&tls_cfg, &joiner, &out);
+    try testing.expectError(error.WrongTransport, s.setQuicFragmentRoom(room));
+    try testing.expectEqual(@as(usize, 1 << 14), s.inbound.joiner.fragment_room);
 }
 
 test "minOutputLen counts the configured QUIC transport parameters" {

@@ -6,7 +6,7 @@
 
 **Scope:** core — rustls `quic` API and ngtcp2_crypto (surveyed 2026-09-30); raised from mvp 2026-09-30 with Retry integrity + QUIC v2
 
-**Audit:** review 2026-07-18 · mutation 2026-12-23 (188/199, 11 eq) · src de1ad2074156f27b
+**Audit:** review 2026-07-18 · mutation 2026-12-23 (195/206, 11 eq) · src 29cdf23d86bab7a5
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, QUIC_CRYPTO_FUZZ: header-protection remove / round trip, packet protection genuine-opened / flipped-refused for 3 AEADs, Initial secrets + key chain + Retry tag) · ct 2026-10-10 (ctgrind: 1-RTT traffic secret through key derivation, key update, seal/open and header protection; `aes` / `chacha` 4 in-file each — the RFC-mandated packet-number-length read in `remove` and the AEAD verdict, none a branch on a key; 2026-12-23 `suite`, the run-time suite API with all three AEADs, 14 in-file of the same two kinds, native and `CTGRIND_CPU=x86_64`) · panic 2026-12-22 (every pub entry point read; key-length `unreachable` / asserts and the packet-number-length assert are errors now; 2 LOW noted)
 **Performance:** not measured
@@ -243,10 +243,12 @@ Secrets go in by `*const` and secret results come out through an `out` pointer (
 `KeyUpdate`; `KeyUpdate.next_secret` may alias the input secret, so a ratchet can run in place; `Protection.seal` /
 `open` take the key as `*const [key_length]u8`). Every secret-touching entry point (the key derivations and key
 update, the header-protection masks, `seal`/`open`, `Keys.initInto`, `PacketKey.initNext`, `HeaderKey.init*` / `mask`) runs its body one frame down and then zeroes the stack that
-body dirtied (`src/burn.zig`: `burn.run`, with `kdf_burn` for derivations, `packet_burn` per packet, and
+body dirtied (`src/burn.zig`: `burn.run`, with `kdf_burn` for derivations, `packet_burn` for the one-shot packet functions, `keyed_burn` for
+`Keyed.seal` / `open`, whose key is expanded already, and
 `mask_burn` / `mask_chacha_burn` for a mask from an expanded key: 256 B on AES hardware, 8 KiB on the software backend,
 512 B for ChaCha20);
-`src/stackprobe_test.zig` goes red when a body outgrows its burn. The caller's own copies (the traffic secret it
+`src/stackprobe_test.zig` goes red when a body outgrows its burn. `keyed_burn` is a measured number (the table is in `burn.zig`), and the
+test at the end of `protection.zig` holds it to 1.4 times the deepest octet left; `QUIC_CRYPTO_DEPTH=1` prints the depths. The caller's own copies (the traffic secret it
 holds, the `PacketKeys`, `Keyed`, `PacketKey`, `HeaderKey` or `Keys` it receives) are the caller's to wipe.
 
 ## Verification
@@ -370,9 +372,17 @@ the stack probe is red; the burns of `initAes` (both key sizes): `aesct.initEncI
 holds pointers only. The same list run on a `-Dcpu=x86_64` build (std's software AES) gives the same verdicts, and `mask_burn` halved
 to 4 KiB is killed there.
 
+**Delta mutation 2026-12-23 (`keyed_burn`).** 7 mutants, one ReleaseFast schemata build: the clearing behind `Keyed.seal` / `open`
+left out, or 1 KiB (below the measured depth), or `keyed_burn` for an AEAD that was not measured, and the constant of the depth test
+at 1.5 KiB. 7 killed, 0 open.
+
 ## Backlog / deferred
 
-Nothing is open.
+- **What the clearing behind each packet costs (measured 2026-12-23, so that nobody does it a third time):** no clearing at
+  all would save 11.6 % of a full packet in `quic`'s `conn_bulk` and 6.8 % of a small request, against 4 KiB. `keyed_burn`
+  on x86_64 took 5.8 % and 3.4 % of it; the rest is the price of the rule.
+- **The one-shot `seal` / `open` on arm64 built for size** keep 4 KiB, and `Keyed` was measured to leave 4484 octets there.
+  `aesgcm` clears behind itself, so this may be covered; not measured.
 
 ## Anchoring
 

@@ -88,7 +88,8 @@ pub const SendBuffer = struct {
             const used = b.open_used;
             const n: u32 = @intCast(@min(want - done, pool.chunk_size - used));
             const last: ?*Piece = if (b.pieces.len != 0) b.pieces.at(b.pieces.len - 1) else null;
-            if (last != null and last.?.owned and last.?.ptr + @as(usize, @intCast(last.?.len)) == chunk + used) {
+            // `used`: a new chunk may lie directly behind the last one, and is its own piece all the same.
+            if (used != 0 and last != null and last.?.owned and last.?.ptr + @as(usize, @intCast(last.?.len)) == chunk + used) {
                 last.?.len += n;
             } else {
                 b.pieces.insert(pool, b.pieces.len, .{ .offset = b.end, .len = n, .ptr = chunk + used, .owned = true, .off = used }) catch |err| {

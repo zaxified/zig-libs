@@ -1,13 +1,17 @@
 # quic
 
-QUIC ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)) on the wire: everything that turns octets
-into values and back. Version 1 and version 2 ([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)).
+A QUIC connection ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), 9001, 9002), client or server, without
+I/O: datagrams and time go in, datagrams, one deadline and events come out. Version 1 and version 2
+([RFC 9369](https://www.rfc-editor.org/rfc/rfc9369)). Its parts, down to the wire codecs, can be used alone.
 
-**Status: codecs, streams and loss recovery.** No connection and no I/O. The connection and an endpoint are to
-be built on top; packet protection is the sibling `quic-crypto`.
+**Status: one connection over one path.** Not yet here: an endpoint for many connections (connection ID table,
+Retry and tokens of a server, sending stateless resets and Version Negotiation) and path validation, so a client whose
+address changes loses its connection.
 
 | Part | What it gives |
 |---|---|
+| `quic.Connection` | the whole: TLS 1.3 handshake, keys and key update, 0-RTT, streams, recovery, closing |
+| `quic.handshake`, `quic.keys` | its TLS behind a sink that knows no packets; its packet protection keys |
 | `quic.packet` | long, short, Retry and Version Negotiation headers, the walk over a coalesced datagram, unknown versions by the invariants of RFC 8999; writers for a packet built in place |
 | `quic.frame` | every frame of RFC 9000 §19: `parse`, `Frame.write`, `Frame.encodedLen`, ACK ranges without a list, header-only writers for STREAM and CRYPTO, `maxStreamData` / `maxCryptoData` |
 | `quic.rules` | which frame may stand in which packet type and from which side; ack-eliciting, probing, in flight |
@@ -21,8 +25,45 @@ be built on top; packet protection is the sibling `quic-crypto`.
 | `StreamId`, `Side`, `Dir`, `Ecn`, `Cid`, `TransportError`, `Instant`, `Address` | the shared types |
 
 The codecs allocate nothing; the streams allocate through the pool, `recovery` for its table of packets in flight,
-and both return `OutOfMemory`. Nothing panics on input: any octets give a value or an error. Parsed values
+and both return `OutOfMemory`; a connection closes when it has no memory for what the peer sends. Nothing panics on input: any octets give a value or an error. Parsed values
 borrow from the input.
+
+## Connection
+
+```zig
+var pool: quic.pool.Pool = .init(gpa, .{}); // one for all connections of a thread
+const config: quic.connection.Config = .{};
+var c: quic.Connection = undefined; // stays where it is: it holds keys
+try c.init(.{
+    .now = now,
+    .config = &config,
+    .tls = .{ .client = &tls_options }, // `tlsclient.quic.Options`; a server: `tlsserver.Config`
+    .pool = &pool,
+    .seed = &secure_random_32,
+    .local = local_address,
+    .remote = server_address,
+    .local_cid = my_cid,           // random, 8 octets for example
+    .original_dcid = first_dcid,   // random, 8 octets at least
+});
+defer c.deinit();
+
+// A datagram arrived, or the timer went off, or the application did something:
+c.receive(now, .{ .local = local_address, .remote = from, .ecn = ecn, .bytes = datagram }); // decrypted in place
+// then always the same four:
+while (c.transmit(now, &buf, 16)) |t| send(buf[0..t.len], t.segment_size, t.ecn); // GSO: one size, last shorter
+const deadline = c.nextTimeout(); // call `handleTimeout` then
+while (c.notice()) |n| ...        // connected, handshake_confirmed, signature_needed, new_token
+while (c.event()) |e| ...         // streams, then `closed`, the last one
+```
+
+- Nothing a peer does is an error of a call. It closes the connection, and `event` says why.
+- `openStream`, `write`, `writeBorrowed` (not copied), `finish`, `peek` and `consume` (not copied), `reset`,
+  `stopSending`, `setPriority`, `close`. Take every stream of a `stream_opened` with `acceptStream` until null.
+- **0-RTT is off** unless the TLS configuration of both sides asks for it. A server sets
+  `Quic.accept_early = config.acceptEarly()`. What `earlyData()` says to be early may be a replay; after
+  `early_data_rejected` every stream is gone and the request has to be sent again.
+- Bounds on what a peer can cost, the closing rules and the memory of a connection: [`SPEC.md`](SPEC.md)
+  § Connection. The third part of `example/main.zig` is a whole program with both sides.
 
 ## Errors, and what closes a connection
 
@@ -64,6 +105,8 @@ header's size does not depend on the payload's. `frame.writeStreamHeader` writes
 the data; `frame.maxStreamData(space, id, offset, explicit)` says how much data fits.
 
 ## Streams
+
+A connection drives these itself; this is their use without one.
 
 From [`example/main.zig`](example/main.zig), which builds and runs it:
 
@@ -156,7 +199,9 @@ key update.
 
 ## Tests and tools
 
-`scripts/modtest quic`; `QUIC_FUZZ=<runs>` for the fuzz driver. `tools/quicgo-vectors` rewrites
+`scripts/modtest quic`; `QUIC_FUZZ=<runs>` for the fuzz driver; `QUIC_CONN_SEEDS=<n>` for more seeds of two
+connections over the simulated networks. `zig build interop-quic` runs both sides against quic-go over UDP
+(`tools/quicgo-peer`, needs Go and quic-go in the module cache). `tools/quicgo-vectors` rewrites
 `src/quicgo_vectors.zig` (needs Go and quic-go in the module cache); `tools/ngtcp2-cubic` prints the
 window curves of `src/cubic_vectors.zig` (needs a C compiler and an ngtcp2 checkout); `tools/bench.zig` is
 `zig build bench-quic`.

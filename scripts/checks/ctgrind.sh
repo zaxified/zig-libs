@@ -292,6 +292,8 @@ declare -A TARGETS=(
     [tlsserver]="hs app ticket ech load"
     # ── 2026-10-10: ct-wave: QUIC 1-RTT traffic secret, packet + header protection ──
     [quic-crypto]="aes chacha suite"
+    # ── 2026-12-23: quic: the key ring of a connection, and two connections whole ──
+    [quic]="keys path"
     # ── 2026-10-10: ct-wave: Megolm ratchet + signing key, session export, sealed pickle ──
     [megolm]="msg skey pickle"
     [olm]="session account codec import"
@@ -440,6 +442,7 @@ declare -A MODES=(
     [dtls]="ReleaseFast"
     [tlsserver]="ReleaseFast"
     [quic-crypto]="ReleaseFast"
+    [quic]="ReleaseFast"
     [megolm]="ReleaseFast"
     [matrix-sas]="ReleaseFast"
     [matrix-backup]="ReleaseFast"
@@ -886,6 +889,8 @@ declare -A PATTERN=(
     [dtls/app12]='Connection[.]zig|Connection12[.]zig|record12[.]zig|prf12[.]zig|sig12[.]zig|messages12[.]zig|suite12[.]zig|messages[.]zig|record[.]zig|handshake[.]zig|suitehash[.]zig|burn[.]zig|root[.]zig'
     [quic-crypto/aes]='keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
     [quic-crypto/chacha]='keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
+    [quic/keys]='keys[.]zig|burn[.]zig|packet[.]zig|packet_number[.]zig|suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|version[.]zig'
+    [quic/path]='keys[.]zig|burn[.]zig|connection[.]zig|connection_ids[.]zig|connection_receive[.]zig|connection_send[.]zig|packet[.]zig|packet_number[.]zig|frame[.]zig|rules[.]zig|cursor[.]zig|varint[.]zig|types[.]zig|streams[.]zig|recv_buffer[.]zig|send_buffer[.]zig|pool[.]zig|flow[.]zig|range_set[.]zig|recovery[.]zig|recovery_path[.]zig|sent_packets[.]zig|ack_tracker[.]zig|congestion[.]zig|congestion_cubic[.]zig|pacer[.]zig|transport_params[.]zig|duo[.]zig|suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|version[.]zig'
     [quic-crypto/suite]='suite[.]zig|keyschedule[.]zig|protection[.]zig|headerprot[.]zig|burn[.]zig|root[.]zig|version[.]zig'
     [megolm/msg]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
     [megolm/skey]='session[.]zig|session_key[.]zig|ratchet[.]zig|cipher[.]zig|message[.]zig|pickle[.]zig|burn[.]zig|root[.]zig'
@@ -1374,6 +1379,8 @@ declare -A LABEL=(
     [tlsserver/load]='tlsserver CertKeyPair.fromPem P-256/P-384 (scalar base64 tainted)'
     [quic-crypto/aes]='quic-crypto keys+seal/open+HP AES (traffic secret tainted)'
     [quic-crypto/chacha]='quic-crypto keys+seal/open+HP ChaCha (traffic secret tainted)'
+    [quic/keys]='quic KeyRing: install, seal, open, key update (traffic secrets tainted)'
+    [quic/path]='quic two connections: receive, transmit, timers, events (every 1-RTT key tainted)'
     [quic-crypto/suite]='quic-crypto run-time suite: keys, seal/open, masks, next key (traffic secret tainted)'
     [megolm/msg]='megolm encrypt/decrypt (ratchet+signing key tainted)'
     [megolm/skey]='megolm SessionKey/Exported base64 round trip (ratchet tainted)'

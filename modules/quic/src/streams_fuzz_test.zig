@@ -15,6 +15,7 @@ const frame = @import("frame.zig");
 const streams_mod = @import("streams.zig");
 const transport_params = @import("transport_params.zig");
 const Pool = @import("pool.zig").Pool;
+const Neighbours = @import("sim/neighbours.zig").Neighbours;
 const TransportError = @import("error_code.zig").TransportError;
 const Streams = streams_mod.Streams;
 const Record = streams_mod.Record;
@@ -319,7 +320,9 @@ fn anyId(src: anytype, m: *const Model) u62 {
 }
 
 pub fn fuzzFrames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
-    var pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 2 });
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
+    var pool = Pool.init(near.allocator(), .{ .chunk_size = 1024, .max_free = 2 });
     defer pool.deinit();
     var s = Streams.init(&pool, .server, .{
         .max_data = 350,
@@ -578,6 +581,14 @@ fn writeSome(comptime S: type, src: *S, p: *Pair, side: u1, id: u64) !void {
     };
     h.written += took;
     if (took < n) Pa.mark(.short_write);
+    // All together keep to the cap and a share each, and nobody is refused its share.
+    const c = &e.s.config;
+    var streams: u64 = 0;
+    for (e.s.kinds) |k| for (k.list.items) |st| {
+        streams += 1;
+        if (st.id == id and took == 0 and st.send.held < @min(c.send_stream_share, c.send_stream_cap)) return error.ShareRefused;
+    };
+    if (e.s.held > c.send_conn_cap + streams * c.send_stream_share) return error.OverTheCap;
 }
 
 /// Octets the writer may lend: `pairOctet` repeats every 251, so one table per stream id serves.
@@ -696,9 +707,13 @@ pub fn fuzzPair(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
         .max_streams_uni = @intCast(1 + src.index(4)),
         .send_stream_cap = @intCast(700 + src.index(3000)),
         .send_conn_cap = 1500 + src.index(6000),
+        .send_stream_share = @intCast(src.index(900)),
     };
+    // The chunks of one end lie directly behind one another, those of the other never.
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
     for (&p.ends, 0..) |*e, i| {
-        e.pool = Pool.init(gpa, .{ .chunk_size = 1024, .max_free = 3 });
+        e.pool = Pool.init(if (i == 0) near.allocator() else gpa, .{ .chunk_size = 1024, .max_free = 3 });
         e.s = Streams.init(&e.pool, @fromBackingInt(@intCast(i)), config);
         e.lent = 0;
         e.returned = 0;
@@ -843,7 +858,9 @@ fn lossyPair(gpa: std.mem.Allocator, seed: u64) !void {
         .send_stream_cap = total,
         .send_conn_cap = total,
     };
-    var pools: [2]Pool = .{ Pool.init(gpa, .{}), Pool.init(gpa, .{}) };
+    var near: Neighbours = .init(gpa);
+    defer near.deinit();
+    var pools: [2]Pool = .{ Pool.init(near.allocator(), .{}), Pool.init(gpa, .{}) };
     defer for (&pools) |*p| p.deinit();
     var sender = Streams.init(&pools[0], .client, config);
     defer sender.deinit();

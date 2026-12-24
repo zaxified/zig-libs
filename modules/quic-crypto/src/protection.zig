@@ -166,6 +166,13 @@ pub fn Protection(comptime Aead: type) type {
             @hasDecl(Aead.Context, "decrypt") and
             @hasDecl(Aead.Context, "wipe");
 
+        /// `burn.keyed_burn` is measured with these three only; `Keyed` over another AEAD clears
+        /// what the one-shot functions do.
+        const keyed_burn = switch (Aead) {
+            aesgcm.Aes128Gcm, aesgcm.Aes256Gcm, chachapoly.ChaCha20Poly1305 => burn.keyed_burn,
+            else => burn.packet_burn,
+        };
+
         /// One packet-protection key (+ iv) with its AEAD key schedule kept
         /// between packets: `seal`/`open` are `Protection.seal`/`open` minus
         /// the per-packet key expansion and GHASH key setup (same bytes on
@@ -203,7 +210,7 @@ pub fn Protection(comptime Aead: type) type {
                 payload: []const u8,
                 out: []u8,
             ) ProtectionError!usize {
-                return burn.run(burn.packet_burn, ProtectionError!usize, sealBodyK, .{ self, packet_number, header, payload, out });
+                return burn.run(keyed_burn, ProtectionError!usize, sealBodyK, .{ self, packet_number, header, payload, out });
             }
 
             fn sealBodyK(
@@ -234,7 +241,7 @@ pub fn Protection(comptime Aead: type) type {
                 ciphertext: []const u8,
                 out: []u8,
             ) ProtectionError!usize {
-                return burn.run(burn.packet_burn, ProtectionError!usize, openBodyK, .{ self, packet_number, header, ciphertext, out });
+                return burn.run(keyed_burn, ProtectionError!usize, openBodyK, .{ self, packet_number, header, ciphertext, out });
             }
 
             fn openBodyK(
@@ -568,4 +575,70 @@ test "Keyed: RFC 9001 App. A.3 server Initial through the cached key" {
     var back: [rfc_server_payload.len]u8 = undefined;
     const m = try keyed.open(rfc_server_pn, &rfc_server_header, &rfc_server_ct, &back);
     try testing.expectEqualSlices(u8, &rfc_server_payload, back[0..m]);
+}
+
+/// The deepest octet that `sealBodyK` and `openBodyK` leave below their caller without a burn, over
+/// the lengths around the block and the strides of the AEADs and for a packet that is refused. What
+/// `chachapoly` has cleared itself does not count, nor does the return address that its clearing leaves
+/// below that in ReleaseSafe, where a call fills the buffer first. From the probe's own frame, so a few dozen too many.
+fn KeyedDepth(comptime Aead: type) type {
+    return struct {
+        const Keyed = Protection(Aead).Keyed;
+        const P = @import("testkit").stackprobe.Probe(.{ .window = 32 * 1024, .repeats = 1 });
+        const most = std.math.maxInt(u16);
+        const lengths = [_]usize{ 0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1200, 1452, most - 16 };
+        const headers = [_]usize{ 1, 22, 64 };
+        var keyed: Keyed = undefined;
+        var from: [most]u8 = @splat(0x5a);
+        var to: [most]u8 = undefined;
+        var header: [64]u8 = @splat(0xc3);
+
+        fn left(comptime label: []const u8, comptime f: anytype, h: usize, n: usize) !usize {
+            const r = try P.run(label, f, .{ h, n }, &.{}, .{ .burn = false, .residue = false });
+            if (r.burn_len == 0) return r.dirty_depth;
+            return if (r.residue_bytes <= 16) r.burn_top else r.residue_deepest;
+        }
+
+        fn sealIt(h: usize, n: usize) ProtectionError!usize {
+            return @call(.never_inline, Keyed.sealBodyK, .{ &keyed, 7, header[0..h], from[0 .. n - 16], &to });
+        }
+        fn openIt(h: usize, n: usize) ProtectionError!usize {
+            return @call(.never_inline, Keyed.openBodyK, .{ &keyed, 7, header[0..h], to[0..n], &from });
+        }
+
+        /// Seal, open, and open of a packet that does not authenticate.
+        fn measure() ![3]usize {
+            var key: [Aead.key_length]u8 = undefined;
+            for (&key, 0..) |*b, i| b.* = @truncate(i * 37 + 11);
+            Keyed.initInto(&keyed, &key, @splat(7));
+            defer keyed.wipe();
+            var deepest: [3]usize = @splat(0);
+            for (lengths) |len| for (headers) |h| {
+                const n = len + 16;
+                deepest[0] = @max(deepest[0], try left("Keyed.sealBodyK", sealIt, h, n));
+                try testing.expectEqual(n, try sealIt(h, n));
+                deepest[1] = @max(deepest[1], try left("Keyed.openBodyK", openIt, h, n));
+                try testing.expectEqual(len, try openIt(h, n));
+                to[n - 1] ^= 1;
+                try testing.expectError(error.DecryptionFailed, openIt(h, n));
+                deepest[2] = @max(deepest[2], try left("Keyed.openBodyK, refused", openIt, h, n));
+            };
+            return deepest;
+        }
+    };
+}
+
+// `QUIC_CRYPTO_DEPTH=1` prints the depths, in ReleaseSafe too: there an `undefined` frame is filled,
+// so what counts is the whole frame and not what was written.
+test "STACKPROBE: keyed_burn is 1.4 times what a packet leaves behind" {
+    const show = @import("testkit").getEnv("QUIC_CRYPTO_DEPTH") != null;
+    if (!show) try @import("testkit").stackprobe.skipUnlessOptimized();
+    var deepest: usize = 0;
+    inline for (.{ aesgcm.Aes128Gcm, aesgcm.Aes256Gcm, chachapoly.ChaCha20Poly1305 }, .{ "AES-128-GCM", "AES-256-GCM", "ChaCha20-Poly1305" }) |Aead, name| {
+        const x = try KeyedDepth(Aead).measure();
+        if (show) std.debug.print("DEPTH {s} {t}: seal {d}, open {d}, refused {d}\n", .{ name, @import("builtin").mode, x[0], x[1], x[2] });
+        for (x) |d| deepest = @max(deepest, d);
+    }
+    errdefer std.debug.print("a packet leaves {d} octets, the burn is {d}\n", .{ deepest, burn.keyed_burn });
+    try testing.expect(deepest * 14 <= burn.keyed_burn * 10);
 }
