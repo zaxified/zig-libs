@@ -166,6 +166,7 @@ pub const module_list = [_]Module{
     .{ .name = "benchkit", .libs = &.{"os"}, .test_deps = &.{"testkit"} }, // bench-only: handed to every tools/bench.zig (was testkit.bench until 2026-11-14)
     .{ .name = "fastmem", .libs = &.{"os"} },
     .{ .name = "clock", .libs = &.{"os"} },
+    .{ .name = "keyedhash", .libs = &.{ "storage", "format", "net" }, .test_deps = &.{"testkit"} }, // SipHash-1-3 map contexts for keys an outside party chooses
     .{ .name = "netaddr", .libs = &.{ "net", "web" }, .test_deps = &.{"testkit"}, .bench_deps = &.{"sort"}, .loopback = true },
     // `workerpool` is a TEST-only dep: `h2_server.Options.dispatcher` is an
     // injectable seam (a function pointer + a context pointer), so the
@@ -186,9 +187,9 @@ pub const module_list = [_]Module{
     .{ .name = "lz4", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "zstd", .libs = &.{ "format", "storage", "web" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "b64ct", "unitext", "deadline" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
-    .{ .name = "ramcache", .libs = &.{ "storage", "net" }, .test_deps = &.{"testkit"} },
+    .{ .name = "ramcache", .libs = &.{ "storage", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "router", .libs = &.{"web"}, .deps = &.{ "http", "regex" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
-    .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "abuseguard", .libs = &.{"web"}, .deps = &.{ "http", "netaddr", "ratelimit", "router", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "throttle", .libs = &.{"web"}, .deps = &.{ "router", "http", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     // Importable as @import("security-headers") — module names are plain
@@ -206,7 +207,7 @@ pub const module_list = [_]Module{
     .{ .name = "webhooksig", .libs = &.{"web"}, .deps = &.{ "router", "http", "b64ct" }, .test_deps = &.{"testkit"} },
     .{ .name = "tracecontext", .libs = &.{"web"}, .deps = &.{ "router", "http", "clock" }, .test_deps = &.{"testkit"} },
     // Importable as @import("aaa-gate") — hyphen OK, like security-headers.
-    .{ .name = "aaa-gate", .libs = &.{"web"}, .deps = &.{ "router", "http", "b64ct", "cookies", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "aaa-gate", .libs = &.{"web"}, .deps = &.{ "router", "http", "b64ct", "cookies", "clock", "keyedhash" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "resilience", .libs = &.{ "web", "net" }, .deps = &.{"clock"}, .test_deps = &.{"testkit"} },
     .{ .name = "acme", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "router", "entropy", "p256", "p384", "p521", "rsa", "netaddr", "x509", "datefmt", "keycodec" }, .test_deps = &.{ "testkit", "ocspcache" }, .loopback = true },
     // DNS-01 helpers + publishers for acme; a sibling so acme's consumers do not carry dns/procrun.
@@ -227,7 +228,7 @@ pub const module_list = [_]Module{
     .{ .name = "crc32c", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc64", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "proxyproto", .libs = &.{"net"}, .deps = &.{ "netaddr", "crc32c" }, .test_deps = &.{"testkit"} },
-    .{ .name = "kv", .libs = &.{"storage"}, .deps = &.{"clock"} },
+    .{ .name = "kv", .libs = &.{"storage"}, .deps = &.{ "clock", "keyedhash" } },
     .{ .name = "kvtree", .libs = &.{ "storage", "net" }, .deps = &.{ "kv", "crc32" }, .test_deps = &.{"testkit"}, .bench_deps = &.{"pagecache"} },
     .{ .name = "seglog", .libs = &.{"storage"}, .deps = &.{ "kv", "crc32c", "zstd" } }, // kv: the Storage seam + SimStorage crash sweep; crc32c: record checksums; zstd: seekable compression of closed segments
     .{ .name = "blobmsg", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
@@ -246,7 +247,7 @@ pub const module_list = [_]Module{
     .{ .name = "isis-dis", .libs = &.{"net"}, .deps = &.{"isis"} },
     .{ .name = "isis-lsdb", .libs = &.{"net"}, .deps = &.{"isis"}, .test_deps = &.{"testkit"} },
     .{ .name = "isis-flood", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb" } },
-    .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect" }, .test_deps = &.{"testkit"} },
+    .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "isis-sim", .libs = &.{"net"}, .deps = &.{ "netsim", "isis", "isis-lsdb", "isis-flood", "isis-spf", "isis-dis", "isis-adj" } },
     .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm" }, .test_deps = &.{"testkit"} }, // aesgcm: AesGcmChannel's AES-256-GCM (its key schedule is table-free on std's software AES backend)
     .{ .name = "tenantkex", .libs = &.{"crypto"}, .deps = &.{"noise"}, .test_deps = &.{"testkit"} },
@@ -266,7 +267,7 @@ pub const module_list = [_]Module{
     .{ .name = "shardstore", .libs = &.{"net"}, .deps = &.{"kvtree"} },
     .{ .name = "writebehind", .libs = &.{"net"}, .deps = &.{ "ramcache", "workerpool", "jobqueue", "kvtree" } },
     .{ .name = "pagecache", .libs = &.{"net"}, .deps = &.{ "kvtree", "ramcache" } },
-    .{ .name = "tsdb", .libs = &.{"storage"}, .deps = &.{ "kvtree", "regex" }, .test_deps = &.{"testkit"} },
+    .{ .name = "tsdb", .libs = &.{"storage"}, .deps = &.{ "kvtree", "regex", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "entropy", .libs = &.{ "crypto", "web" } },
     .{ .name = "wipealloc", .libs = &.{"crypto"} },
     .{ .name = "hashdigest", .libs = &.{ "crypto", "storage" }, .deps = &.{"sha2"}, .test_deps = &.{"testkit"} },
@@ -311,8 +312,8 @@ pub const module_list = [_]Module{
     .{ .name = "enip", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "bacnet", .libs = &.{"net"}, .deps = &.{ "netaddr", "websocket" }, .test_deps = &.{"testkit"} },
     .{ .name = "whois", .libs = &.{"net"}, .deps = &.{ "netaddr", "unitext", "deadline" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
-    .{ .name = "uci", .libs = &.{"os"}, .test_deps = &.{"testkit"}, .timing = true },
-    .{ .name = "mqtt", .libs = &.{"net"}, .deps = &.{"b64ct"}, .test_deps = &.{ "testkit", "websocket", "http", "tlsclient", "tlsserver" }, .loopback = true }, // websocket/http: the MQTT-over-WebSocket recipe test; tlsclient: the TLS case of tools/interop.zig; tlsserver (+ tlsclient): the TLS-listener recipe test (`TcpServer.secure`)
+    .{ .name = "uci", .libs = &.{"os"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"}, .timing = true },
+    .{ .name = "mqtt", .libs = &.{"net"}, .deps = &.{ "b64ct", "keyedhash" }, .test_deps = &.{ "testkit", "websocket", "http", "tlsclient", "tlsserver" }, .loopback = true }, // websocket/http: the MQTT-over-WebSocket recipe test; tlsclient: the TLS case of tools/interop.zig; tlsserver (+ tlsclient): the TLS-listener recipe test (`TcpServer.secure`)
     .{ .name = "snmp", .libs = &.{"net"}, .deps = &.{ "asn1ber", "aes192", "des" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "wireguard", .libs = &.{"net"}, .deps = &.{ "netlink", "genetlink", "chachapoly", "ct25519", "entropy", "netaddr", "b64ct", "clock", "wipealloc" }, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "tc", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"}, .netns = true, .timing = true },
@@ -323,8 +324,8 @@ pub const module_list = [_]Module{
     .{ .name = "upstream", .libs = &.{"web"}, .deps = &.{ "resilience", "probe" } },
     .{ .name = "jwt", .libs = &.{"web"}, .deps = &.{ "jsontext", "http", "router", "p256", "p384", "p521", "rsa", "ct25519", "b64ct", "sha2", "keycodec", "clock" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"}, .loopback = true },
     .{ .name = "rbac", .libs = &.{"web"} },
-    .{ .name = "xml", .libs = &.{ "web", "net" }, .test_deps = &.{"testkit"} },
-    .{ .name = "xmldsig", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "p256", "p384", "p521", "wipealloc" }, .test_deps = &.{"testkit"} },
+    .{ .name = "xml", .libs = &.{ "web", "net" }, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
+    .{ .name = "xmldsig", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "p256", "p384", "p521", "wipealloc", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "saml", .libs = &.{"web"}, .deps = &.{ "xmldsig", "xml", "xmlenc", "rsa", "p256", "x509", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "xmlenc", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "aescbc", "aeskw", "aes192", "aesgcm", "wipealloc", "jwe" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "aescbc", .libs = &.{ "web", "crypto" }, .deps = &.{"aesct"}, .test_deps = &.{ "testkit", "aes192" } }, // aesct: the key schedule (table-free on std's software AES backend); aes192: the AES-192 KAT/fuzz cases (the API is generic over the cipher type)
@@ -346,8 +347,8 @@ pub const module_list = [_]Module{
     .{ .name = "jsonshape", .libs = &.{"storage"}, .deps = &.{ "dataframe", "regex", "jsontext" }, .test_deps = &.{"testkit"} },
     .{ .name = "finstats", .libs = &.{"storage"}, .deps = &.{ "datefmt", "sort" }, .test_deps = &.{"testkit"} },
     .{ .name = "indicators", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
-    .{ .name = "dataframe", .libs = &.{"storage"}, .deps = &.{ "datefmt", "csvstream", "regex", "tz", "unitext", "jsontext", "sort" }, .test_deps = &.{ "testkit", "encoding", "bzip2" } }, // columnar dataframe
-    .{ .name = "arrow", .libs = &.{"storage"}, .deps = &.{ "dataframe", "zstd", "lz4" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // Apache Arrow IPC over dataframe, ZSTD and LZ4_FRAME body compression
+    .{ .name = "dataframe", .libs = &.{"storage"}, .deps = &.{ "datefmt", "csvstream", "regex", "tz", "unitext", "jsontext", "sort", "keyedhash" }, .test_deps = &.{ "testkit", "encoding", "bzip2" } }, // columnar dataframe
+    .{ .name = "arrow", .libs = &.{"storage"}, .deps = &.{ "dataframe", "zstd", "lz4", "keyedhash" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // Apache Arrow IPC over dataframe, ZSTD and LZ4_FRAME body compression
     .{ .name = "filestore", .libs = &.{"storage"}, .deps = &.{"clock"}, .test_deps = &.{"testkit"} },
     .{ .name = "jsontext", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "unitext", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
@@ -355,9 +356,9 @@ pub const module_list = [_]Module{
     .{ .name = "datefmt", .libs = &.{"format"}, .deps = &.{ "unitext", "localeid" }, .test_deps = &.{"testkit"} },
     .{ .name = "diagnostics", .libs = &.{"os"} },
     .{ .name = "json5", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
-    .{ .name = "ini", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
-    .{ .name = "yaml", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
-    .{ .name = "jinja", .libs = &.{"format"}, .deps = &.{ "unitext", "jsontext" }, .test_deps = &.{"testkit"} },
+    .{ .name = "ini", .libs = &.{"format"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
+    .{ .name = "yaml", .libs = &.{"format"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
+    .{ .name = "jinja", .libs = &.{"format"}, .deps = &.{ "unitext", "jsontext", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "cbor", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "protobuf", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "grpc", .libs = &.{"web"}, .deps = &.{ "http", "protobuf", "b64ct", "clock", "workerpool" }, .test_deps = &.{"testkit"} },
@@ -368,14 +369,14 @@ pub const module_list = [_]Module{
     .{ .name = "tz", .libs = &.{"format"}, .deps = &.{"datefmt"}, .test_deps = &.{"testkit"} },
     .{ .name = "pollworker", .libs = &.{"os"}, .deps = &.{"stopsignal"} },
     .{ .name = "ipcbus", .libs = &.{"os"}, .deps = &.{"framing"} },
-    .{ .name = "csvstream", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
+    .{ .name = "csvstream", .libs = &.{"format"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} },
     .{ .name = "csvsafe", .libs = &.{"format"}, .deps = &.{"csvstream"} },
     .{ .name = "numparse", .libs = &.{"format"}, .deps = &.{ "decimal", "localeid" } },
     .{ .name = "fontsubset", .libs = &.{"format"}, .deps = &.{"brotli"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
     .{ .name = "pdfwrite", .libs = &.{"format"}, .deps = &.{"fontsubset"}, .test_deps = &.{"testkit"} }, // PDF 1.7 writer: text in embedded fonts, lines, images, links, bookmarks
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "xlsx", .libs = &.{"format"}, .deps = &.{ "zipstream", "xml", "datefmt", "csvsafe", "unitext" }, .test_deps = &.{"testkit"} }, // XLSX workbooks, streamed; zipstream: the package; xml: its parts, read; datefmt: the calendar; csvsafe: which texts Excel would take for formulas; unitext: sheet names without case
-    .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
+    .{ .name = "hiertree", .libs = &.{"storage"}, .deps = &.{"keyedhash"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
     .{ .name = "chartscale", .libs = &.{"format"}, .deps = &.{ "decimal", "datefmt" }, .test_deps = &.{"testkit"} }, // chart axes: round ticks, band places, date steps, stacks, shares
     .{ .name = "labelsheet", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // where each label goes on a sheet of labels; common A4 sheets
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
@@ -465,7 +466,7 @@ pub const module_list = [_]Module{
     .{ .name = "olm", .libs = &.{"crypto"}, .deps = &.{ "doubleratchet", "aescbc", "b64ct", "entropy", "ct25519", "chachapoly" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-json", .libs = &.{ "format", "crypto" }, .deps = &.{ "jsontext", "ct25519", "netaddr" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-sas", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "entropy" }, .test_deps = &.{"testkit"} },
-    .{ .name = "matrix-client", .libs = &.{"web"}, .deps = &.{ "http", "matrix-json", "oauthdevice", "wipealloc" }, .test_deps = &.{"testkit"} },
+    .{ .name = "matrix-client", .libs = &.{"web"}, .deps = &.{ "http", "matrix-json", "oauthdevice", "wipealloc", "keyedhash" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-backup", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "aescbc", "aesct", "bech32", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-crypto", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"matrix-client"} }, // aes192: its `ctrXor` over aesct's AES-256; matrix-client (interop only): the way to a homeserver
     .{ .name = "omemo", .libs = &.{"crypto"}, .deps = &.{ "x3dh", "doubleratchet", "aescbc", "ct25519", "entropy", "xml", "b64ct" }, .test_deps = &.{"testkit"} },

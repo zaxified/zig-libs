@@ -24,7 +24,7 @@ pub const meta = .{
     .concurrency = .threadsafe,
     .model_after = "matrix-rust-sdk (matrix-sdk, matrix-sdk-base); Matrix specification v1.19",
     // wipealloc: answers that hold tokens.
-    .deps = .{ "http", "matrix-json", "oauthdevice", "wipealloc" },
+    .deps = .{ "http", "matrix-json", "oauthdevice", "wipealloc", "keyedhash" },
 };
 
 pub const api = @import("api.zig");

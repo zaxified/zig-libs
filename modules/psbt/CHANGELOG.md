@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, fix:** a PSBT whose record keys collide in `std`'s fixed hash made `parse` (and `combine`) cost the square of the record count (about a minute per MiB, estimated). Both now sort the keys and compare neighbours, O(n log n). Results and errors are unchanged.
 - **2026-12-23** — Fix: `TapTree.next` returns null for an `offset` past the end instead of overflowing; the doc comments state the index contracts and that `v2.outputAmount` is not range checked.
 - **2026-12-22** — **BEHAVIOURAL (no-panic sweep):** a hand-built `Psbt`/`Map` (both are plain public structs) no longer panics: `combine` of a version 0 PSBT without `UNSIGNED_TX` (or a VERSION that is neither 0 nor 2) returns `error.MissingRequiredField` instead of `unreachable`; `version()`, the sighash-type accessor and the BIP32 derivation decoder treat a record of the wrong length as absent instead of reading `value[0..4]` out of range; `extract` with more input maps than the transaction has inputs returns `error.MissingRequiredField`. `parse` output is unchanged.
 - **2026-11-21** — **Behaviour change: `combine` of two version 2 PSBTs merges `PSBT_GLOBAL_TX_MODIFIABLE` as Bitcoin Core does** (bits 0, 1 and the undefined bits ANDed, an absent field counting as 0; bit 2, SIGHASH_SINGLE, ORed) instead of keeping the first PSBT's byte. BIP370 does not specify the Combiner's rule.

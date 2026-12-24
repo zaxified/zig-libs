@@ -697,6 +697,7 @@ authoritative for the status.
 
 ## Backlog / deferred
 
+- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** `compactByKey` keys a map by the keys it takes from the records; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 - *BOUNCED (other):* Non-Linux targets: `meta.targets` is `.linux64` because `Storage.allocate` / `syncData` are raw Linux syscalls in `kv`'s `FsStorage`; tidwall/wal and rosedb are portable. Belongs to `kv`; waits for it.
 
 ## Anchoring

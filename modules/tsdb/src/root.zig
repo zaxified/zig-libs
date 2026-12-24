@@ -31,6 +31,7 @@
 //! anything, and this is the persistence layer they lack.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const kvtree = @import("kvtree");
 const regex = @import("regex");
 
@@ -55,7 +56,7 @@ pub const meta = .{
     // ordered range scans (kvtree's own lineage). No third-party
     // implementation was studied — see SPEC.md §Provenance.
     .model_after = "Prometheus TSDB / OpenTSDB composite (series, timestamp) row keys; LMDB-style ordered scans",
-    .deps = .{ "kvtree", "regex" },
+    .deps = .{ "kvtree", "regex", "keyedhash" },
 };
 
 pub const codec = @import("codec.zig");
@@ -136,7 +137,7 @@ pub const Db = struct {
     /// as a string — hits this before paying a tree descent, though the
     /// canonicalization itself (needed to make label order irrelevant) still
     /// runs on every call. Call `deinit` to free it.
-    series_cache: std.StringHashMapUnmanaged(SeriesId) = .empty,
+    series_cache: keyedhash.StringMap(SeriesId) = .empty,
     /// Retained scratch buffer for `sweepChunk`'s per-chunk delete list —
     /// `clearRetainingCapacity`'d and reused across chunks of one `sweep`
     /// call (and across calls) instead of a fresh `alloc`/`free` every
@@ -269,7 +270,7 @@ pub const Db = struct {
         // sentinel then sent a stored series into `new_ids.get(..).?` (sweep TS-2).
         const fresh = try arena.alloc(bool, specs.len);
         @memset(fresh, false);
-        var new_ids: std.StringHashMapUnmanaged(SeriesId) = .empty;
+        var new_ids: keyedhash.StringMap(SeriesId) = .empty;
         var new_order: std.ArrayList([]const u8) = .empty;
         for (specs, 0..) |s, i| {
             var k: std.ArrayList(u8) = .empty;
@@ -1246,7 +1247,7 @@ pub const Db = struct {
     }
 
     fn collectStrings(self: *Db, arena: Allocator, what: enum { metric, label_names, label_values }, want: []const u8) Error![][]const u8 {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var seen: keyedhash.StringMap(void) = .empty;
         defer seen.deinit(self.gpa);
         var out: std.ArrayList([]const u8) = .empty;
         var it = try self.seriesIteratorLocked();
@@ -1908,7 +1909,7 @@ pub const Db = struct {
 };
 
 /// Add `str` to `out` (copied onto `arena`) unless `seen` has it.
-fn noteString(gpa: Allocator, arena: Allocator, seen: *std.StringHashMapUnmanaged(void), out: *std.ArrayList([]const u8), str: []const u8) Error!void {
+fn noteString(gpa: Allocator, arena: Allocator, seen: *keyedhash.StringMap(void), out: *std.ArrayList([]const u8), str: []const u8) Error!void {
     if (seen.contains(str)) return;
     const copy = try arena.dupe(u8, str);
     try seen.put(gpa, copy, {});
@@ -5308,4 +5309,37 @@ test "audit: aggregate leaves empty buckets null whatever the output held, and w
     // the bucket count of a degenerate step is 0, never a division by zero
     try testing.expectEqual(@as(usize, 0), Db.bucketCount(0, 10, 0));
     try testing.expectEqual(@as(usize, 0), Db.bucketCount(0, 10, -5));
+}
+
+test "hash flooding: series chosen to collide in the id cache stay cheap" {
+    const gpa = testing.allocator;
+    for ([_]usize{ 1000, 2000 }) |n| {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const specs = try gpa.alloc(Db.SeriesSpec, n);
+        defer gpa.free(specs);
+        const ids = try gpa.alloc(SeriesId, n);
+        defer gpa.free(ids);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var index_key: std.ArrayList(u8) = .empty;
+        defer index_key.deinit(gpa);
+        try fx.db.indexKey(&index_key, "m00000000", &.{});
+        const at = std.mem.find(u8, index_key.items, "m00000000").? + 1;
+        var have: usize = 0;
+        var i: u64 = 0;
+        while (have < n) : (i += 1) {
+            var digits: [8]u8 = undefined;
+            _ = try std.mem.print(&digits, "{d:0>8}", .{i});
+            index_key.items[at..][0..8].* = digits;
+            // One probe chain under the unseeded Wyhash the cache used.
+            if (std.hash.Wyhash.hash(0, index_key.items) & 0xfff != 0) continue;
+            specs[have] = .{ .name = try arena.allocator().print("m{s}", .{digits}), .labels = &.{} };
+            have += 1;
+        }
+        keyedhash.test_compares = 0;
+        try fx.db.seriesIds(specs, ids);
+        for (specs, ids) |s, id| try testing.expectEqual(id, try fx.db.seriesId(s.name, s.labels));
+        try testing.expect(keyedhash.test_compares < 6 * n);
+    }
 }

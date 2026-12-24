@@ -48,6 +48,7 @@
 //! was read for the survey and the benchmark; none of its code is here.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 const names = @import("names.zig");
 const scan = @import("scan.zig");
@@ -91,7 +92,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "Python configparser / GLib GKeyFile / Go gopkg.in/ini.v1",
-    .deps = .{}, // std only
+    .deps = .{"keyedhash"},
 };
 
 // ── options ──────────────────────────────────────────────────────────────────
@@ -226,7 +227,7 @@ pub const Document = struct {
     /// of one name; its id is the index of its first section. `sec_next[i]` is
     /// the next section of i's group (`none_section` at the end); `sec_set`
     /// finds a group by name; `key_set` finds the last entry of a key in a group.
-    index_seed: u64,
+    index_key: keyedhash.Key,
     sec_next: []const u32,
     sec_set: SecSet,
     key_set: KeySet,
@@ -434,11 +435,11 @@ pub const Document = struct {
     }
 
     fn secCtx(self: *const Document) SecCtx {
-        return .{ .sections = self.sections, .fold = self.case_insensitive_sections, .seed = self.index_seed };
+        return .{ .sections = self.sections, .fold = self.case_insensitive_sections, .key = self.index_key };
     }
 
     fn keyCtx(self: *const Document) KeyCtx {
-        return .{ .fold = self.case_insensitive_keys, .seed = self.index_seed };
+        return .{ .fold = self.case_insensitive_keys, .key = self.index_key };
     }
 };
 
@@ -452,15 +453,16 @@ const nameEql = names.eql;
 const SecCtx = struct {
     sections: []const Section,
     fold: bool,
-    seed: u64,
+    key: keyedhash.Key,
 
     fn nameOf(self: SecCtx, k: anytype) []const u8 {
         return if (@TypeOf(k) == u32) self.sections[k].name else k;
     }
     pub fn hash(self: SecCtx, k: anytype) u64 {
-        return nameHash(self.seed, self.fold, self.nameOf(k));
+        return nameHash(self.key, 0, self.fold, self.nameOf(k));
     }
     pub fn eql(self: SecCtx, a: anytype, b: anytype) bool {
+        keyedhash.countCompare();
         return nameEql(self.fold, self.nameOf(a), self.nameOf(b));
     }
 };
@@ -474,16 +476,17 @@ const KeyQuery = struct { group: u32, key: []const u8 };
 
 const KeyCtx = struct {
     fold: bool,
-    seed: u64,
+    key: keyedhash.Key,
 
     fn parts(k: anytype) struct { u32, []const u8 } {
         return if (@TypeOf(k) == KeyRef) .{ k.group, k.entry.key } else .{ k.group, k.key };
     }
     pub fn hash(self: KeyCtx, k: anytype) u64 {
         const g, const key = parts(k);
-        return nameHash(self.seed +% @as(u64, g) *% 0x9E3779B97F4A7C15, self.fold, key);
+        return nameHash(self.key, g, self.fold, key);
     }
     pub fn eql(self: KeyCtx, a: anytype, b: anytype) bool {
+        keyedhash.countCompare();
         const ga, const ka = parts(a);
         const gb, const kb = parts(b);
         return ga == gb and nameEql(self.fold, ka, kb);
@@ -571,12 +574,11 @@ pub fn parseDiag(gpa: Allocator, text: []const u8, opts: Options, info: *ErrorIn
     var n_entries: usize = 0;
     for (out) |sc| n_entries += sc.entries.len;
     if (out.len >= none_section or n_entries >= none_section) return error.OutOfMemory;
-    // Per-document hash seed: addresses (ASLR) and the text length, so the
-    // table layout cannot be predicted from the file alone (sweep RV-IN-2).
-    const info_addr: usize = @intFromPtr(info);
-    const hseed = std.hash.Wyhash.hash(@intFromPtr(text.ptr) ^ (text.len *% 0x9E3779B97F4A7C15), std.mem.asBytes(&info_addr));
-    const sec_ctx: SecCtx = .{ .sections = out, .fold = opts.case_insensitive_sections, .seed = hseed };
-    const key_ctx: KeyCtx = .{ .fold = opts.case_insensitive_keys, .seed = hseed };
+    // Per-document hash key (`keyedhash.Key.local`), so
+    // the table layout cannot be computed from the file alone.
+    const hash_key: keyedhash.Key = .local();
+    const sec_ctx: SecCtx = .{ .sections = out, .fold = opts.case_insensitive_sections, .key = hash_key };
+    const key_ctx: KeyCtx = .{ .fold = opts.case_insensitive_keys, .key = hash_key };
     const sec_next = try a.alloc(u32, out.len);
     const tail = try gpa.alloc(u32, out.len); // scratch: last section of a group, by group id
     defer gpa.free(tail);
@@ -608,7 +610,7 @@ pub fn parseDiag(gpa: Allocator, text: []const u8, opts: Options, info: *ErrorIn
         .case_insensitive_sections = opts.case_insensitive_sections,
         .case_insensitive_keys = opts.case_insensitive_keys,
         .default_group = default_group,
-        .index_seed = hseed,
+        .index_key = hash_key,
         .sec_next = sec_next,
         .sec_set = sec_set,
         .key_set = key_set,
@@ -1027,4 +1029,36 @@ test "random INI-shaped text: the fuzz invariants over 3000 fixed-seed inputs" {
         }
         _ = try checkAllPresets(w.buffered());
     }
+}
+
+// 16 octets that `std.hash.Wyhash` sends to one value under every seed.
+fn collidingName(buf: *[16]u8, i: usize) []const u8 {
+    buf.* = "____0000____abcd".*;
+    buf[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
+    buf[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
+    var v = i;
+    var at: usize = 8;
+    while (at > 4) : (v /= 10) {
+        at -= 1;
+        buf[at] = '0' + @as(u8, @intCast(v % 10));
+    }
+    return buf;
+}
+
+test "hash flooding: names that collide under any Wyhash seed stay cheap" {
+    const gpa = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const n = 2000;
+    var buf: [16]u8 = undefined;
+    try text.appendSlice(gpa, "[s]\n");
+    for (0..n) |i| try text.print(gpa, "{s}=v\n", .{collidingName(&buf, i)});
+    for (0..n) |i| try text.print(gpa, "[{s}]\n", .{collidingName(&buf, i)});
+    keyedhash.test_compares = 0;
+    var doc = try parse(gpa, text.items, .{});
+    defer doc.deinit();
+    try testing.expect(keyedhash.test_compares < 4 * n);
+    var ed = try Editor.init(gpa, text.items, .{});
+    defer ed.deinit();
+    try testing.expect(keyedhash.test_compares < 8 * n);
 }

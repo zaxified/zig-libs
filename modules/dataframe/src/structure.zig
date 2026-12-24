@@ -6,6 +6,7 @@
 //! (MIT); the engines' documentation was read, no source.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const keys = @import("keys.zig");
@@ -46,7 +47,7 @@ fn checkRows(f: Frame) Error!void {
 }
 
 fn checkUniqueHashed(a: std.mem.Allocator, cols: []const Column) Error!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols) |c| {
         const gop = try seen.getOrPut(a, c.name);

@@ -166,6 +166,7 @@ The harness writes the conversation with its own encoder and draws only where an
 
 ## Backlog / deferred
 
+- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** The in-memory backend keys its map by service and account names; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 - ~~Search only the default collection~~ — done 2026-12-22 (see *Limits and refusals*); the interop program puts an item
   of the same id into the `session` collection through libsecret.
 - ~~**A store for tests**~~ — done 2026-12-22, see "A store for tests" below.

@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — the `Authorization` credentials syntax is read per RFC 9110 §11 / RFC 7235 §2.1 / RFC 7617 on the wire: 0 of 11 RFC-determinate variants answered wrongly (scheme case, runs of SP, HTAB, a suffixed token, colons in a Basic password, unpadded base64), against 3 for echo v5.4.0, 4 for fiber v2.52.16, 2 for fiber v3.6.1 and 2 of 5 for gin v1.12.0; fiber v2 and echo admit a TAB as the separator (`Bearer<TAB>token`, `Basic<TAB>…`), fiber v2 refuses `bearer` (tests `lead: Bearer scheme is case-insensitive …`, `lead: Basic over the wire …`; `tools/go_header_probe`) (measured 2026-10-25) · correctness — a request with two `Authorization` lines (or two lines of an API-key header) is denied whatever either holds; echo v5.4.0, fiber v2.52.16 and gin v1.12.0 admit a valid first line followed by a wrong one, and echo also lets a valid second line rescue an empty first one (fiber v3.6.1 refuses too) (test `lead: two Authorization headers (or two API-key headers) are denied …`; `tools/go_header_probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (471/510, 39 eq) · src 8151902e479e1bac
+**Audit:** review 2026-11-12 · mutation 2026-12-23 (475/514, 39 eq) · src 39c62ba7248808a4
 
 **Hardening:** fuzz 2026-10-17 (200,000-run budget per harness clean, AAA_GATE_FUZZ: bearer, api-key, query, bearer-value, client-key, basic, cookie, verify, throttle) · ct 2026-10-17 (ctgrind: verify/verifyApiKey/verifyBasic over tainted stored digests, in-file 2 each = the two verdicts) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; option contracts and `realm` checked at init in every mode)
 
@@ -102,12 +102,10 @@ Re-surveyed 2026-10-17 (first 2026-09-30) per `SURVEY-PLAYBOOK.md`; stars and ac
   CR/LF would make every 401 fail, a quote would break the quoted-string); a Basic user with `:` or an empty
   password; `throttle_max_keys` 0. `addToken`/`addApiKey`/`addBasicUser` return `error.InvalidArgument` for an
   empty credential or a `:` in the user. The checks look at lengths and the non-secret user name only.
-- **Seeded throttle hash.** The throttle map hashes with Wyhash keyed by a per-instance 64-bit seed, so peer-chosen
-  keys cannot be crafted to collide (Go's per-map hash seed, Rust's `RandomState`: hash-flooding resistance by
-  an unpredictable per-table key; `throttle_max_keys` stays the memory cap). The seed is one `io.random` draw
-  when `Options.io` is given; without an `io` it is the instance address, a process counter and the clock folded
-  through Wyhash (weaker against a peer that can read addresses); `Options.throttle_seed` pins one for
-  reproducible tests.
+- **Keyed throttle hash.** The throttle map hashes with SipHash-1-3 under a per-instance key (`keyedhash`), so
+  peer-chosen keys cannot be crafted to collide; `throttle_max_keys` stays the memory cap. The key is drawn with
+  `Options.io`; without an `io` it is `keyedhash.Key.local` (its limits there); `Options.throttle_seed` pins one for reproducible tests. The earlier seeded Wyhash
+  did not protect: some 16-octet keys collide under every seed.
 - **Cookie lookup** is `cookies.find` (`cookieValue` is an alias): the name compare is exact, a quoted `;` ends the
   pair, a pair without `=` is an empty value, which the key sources treat as absent.
 - Threadsafe; identity attached for downstream handlers; RFC 6750 challenge (401 +
@@ -181,6 +179,10 @@ skips without it.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
 - **Delta mutation 2026-11-25:** 3 mutants, 3 killed, 0 open.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `8151902e479e1bac` → `1a593709300cb3fe`.
+
+**Delta mutation 2026-12-23** (the choice of the throttle key source), ReleaseSafe: 1 mutants, 1 killed, 0 equivalent, 0 open. Source `1a593709300cb3fe` → `39c62ba7248808a4`.
 
 ## Performance
 

@@ -11,6 +11,7 @@
 //! `renameWith` takes any function meanwhile. Original work of the zig-libs authors (MIT).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const st = @import("structure.zig");
@@ -44,7 +45,7 @@ fn withNames(a: std.mem.Allocator, f: Frame, flags: []const bool, names: []const
     for (cols, flags, names) |*c, t, n| {
         if (t) c.name = n;
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols) |c| if ((try seen.getOrPut(a, c.name)).found_existing) return error.DuplicateColumn;
     const data = try a.alloc(ColumnData, cols.len);

@@ -13,6 +13,7 @@
 //! per aggregate that takes the slow path.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
 const dtype = @import("dtype.zig");
@@ -2237,7 +2238,7 @@ fn project(a: std.mem.Allocator, f: Frame, idxs: []const usize) Error!Frame {
 pub fn select(a: std.mem.Allocator, f: Frame, names: []const []const u8) sp.ColumnsError!Frame {
     const idxs = try a.alloc(usize, names.len);
     // A hash set, not a scan of the earlier names: `names` is spec data.
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     var lk = try Names.init(a, f, names.len);
     defer lk.deinit(a);

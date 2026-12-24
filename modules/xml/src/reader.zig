@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const root = @import("root.zig");
+const keyedhash = @import("keyedhash");
 const internal = root.internal;
 const TagParser = internal.TagParser;
 const isWs = internal.whitespace;
@@ -237,6 +238,8 @@ pub const Reader = struct {
                 .i = 0,
                 .a = undefined, // set for each tag: the arena moves with `self`
                 .opts = .{ .max_attributes = options.max_attributes, .max_name_len = options.max_name_len },
+                // The prefixes of the stream are the sender's choice.
+                .key = .local(),
                 .ids = .empty,
                 .borrow_values = true,
             },
@@ -746,18 +749,38 @@ pub const Reader = struct {
 
     // ── open elements ───────────────────────────────────────────────────────
 
+    /// Up to this many open bindings `findUri` does not hash.
+    const linear_bindings = 8;
+
     /// The URI of the innermost declaration of `prefix`.
     fn findUri(self: *const Reader, prefix: []const u8) ?Range {
         // Not `bindings`: growing the buckets for one can fail.
         if (self.buckets.len == 0) return null;
-        const hash = hashPrefix(prefix);
+        // A few bindings are walked, innermost first: cheaper than hashing the
+        // prefix of every element, and bounded whatever the prefixes are.
+        if (self.bindings.items.len <= linear_bindings) {
+            var i = self.bindings.items.len;
+            while (i > 0) {
+                i -= 1;
+                const b = self.bindings.items[i];
+                if (std.mem.eql(u8, self.opened(b.prefix), prefix)) return b.uri;
+            }
+            return null;
+        }
+        const hash = self.hashPrefix(prefix);
         var at = self.buckets[hash & (self.buckets.len - 1)];
         while (at) |i| {
             const b = self.bindings.items[i];
+            if (b.hash == hash) keyedhash.countCompare();
             if (b.hash == hash and std.mem.eql(u8, self.opened(b.prefix), prefix)) return b.uri;
             at = b.next;
         }
         return null;
+    }
+
+    /// Bucket hash of a namespace prefix.
+    fn hashPrefix(self: *const Reader, prefix: []const u8) u32 {
+        return @truncate(self.tag_parser.key.hash(prefix));
     }
 
     fn opened(self: *const Reader, r: Range) []const u8 {
@@ -783,7 +806,7 @@ pub const Reader = struct {
         for (decls) |d| {
             const prefix = try self.keep(d.prefix);
             const uri = try self.keep(d.uri);
-            try self.bindings.append(self.gpa, .{ .prefix = prefix, .uri = uri, .hash = hashPrefix(d.prefix), .next = null });
+            try self.bindings.append(self.gpa, .{ .prefix = prefix, .uri = uri, .hash = self.hashPrefix(d.prefix), .next = null });
         }
         const n = self.bindings.items.len;
         if (n > self.buckets.len) {
@@ -840,10 +863,6 @@ fn nameOf(raw: []const u8, prefix_len: usize, uri: []const u8) Name {
     };
 }
 
-fn hashPrefix(prefix: []const u8) u32 {
-    return @truncate(std.hash.Wyhash.hash(0, prefix));
-}
-
 /// Per `Run`: the bytes that stand for themselves and cannot start anything
 /// else, so a stretch of them needs no closer look.
 const plain_bytes: [4][256]bool = blk: {
@@ -856,3 +875,35 @@ const plain_bytes: [4][256]bool = blk: {
     }
     break :blk t;
 };
+
+test "Reader: the innermost declaration wins on both sides of the linear lookup" {
+    const gpa = std.testing.allocator;
+    const depth = 3 * Reader.linear_bindings;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    // Level i declares its own prefix and rebinds `p`.
+    for (0..depth) |i| try doc.print(gpa, "<p:e xmlns:p=\"urn:{d}\" xmlns:q{d}=\"urn:q{d}\"><q0:x/><p:y/>", .{ i, i, i });
+    for (0..depth) |_| try doc.print(gpa, "<p:z/></p:e>", .{});
+
+    var in: std.Io.Reader = .fixed(doc.items);
+    var r: Reader = .init(gpa, &in, .{});
+    defer r.deinit();
+    var level: usize = 0;
+    var seen: usize = 0;
+    var buf: [32]u8 = undefined;
+    while (true) switch (try r.next()) {
+        .end_of_document => break,
+        .element_start => |e| {
+            const local = e.name.local;
+            if (std.mem.eql(u8, local, "e")) level += 1;
+            const want = if (std.mem.eql(u8, local, "x")) "urn:q0" else try std.fmt.bufPrint(&buf, "urn:{d}", .{level - 1});
+            try std.testing.expectEqualStrings(want, e.name.uri);
+            seen += 1;
+        },
+        .element_end => |n| if (std.mem.eql(u8, n.local, "e")) {
+            level -= 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 4 * depth), seen);
+}

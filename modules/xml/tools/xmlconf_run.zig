@@ -7,7 +7,7 @@
 //
 //   modules/xml/tools/xmlconf_fetch.sh
 //   zig build-exe -O ReleaseSafe --dep xml -Mmain=modules/xml/tools/xmlconf_run.zig \
-//       -Mxml=modules/xml/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/xmlconf_run
+//       --dep keyedhash -Mxml=modules/xml/src/root.zig -Mkeyedhash=modules/keyedhash/src/root.zig --cache-dir <scratch>/zc -femit-bin=<scratch>/xmlconf_run
 //   <scratch>/xmlconf_run [suite dir]       # default: modules/xml/tools/xmlconf-suite/xmlconf
 //
 // Why a hand-written scanner and not `xml.parse` for the manifests: the

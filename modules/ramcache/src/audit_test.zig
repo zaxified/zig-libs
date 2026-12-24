@@ -6,6 +6,10 @@
 //! does not depend on the internal helper signatures.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
+
+/// A fixed hash key: placement and admission the same in every run.
+const test_key: keyedhash.Key = .{ .bytes = "ramcache-testkey".* };
 const testing = std.testing;
 const root = @import("root.zig");
 const Cache = root.Cache;
@@ -13,7 +17,7 @@ const Sharded = root.Sharded;
 const EvictReason = root.EvictReason;
 
 fn testCache(max_bytes: usize, max_entries: usize) Cache {
-    return Cache.init(testing.allocator, .{ .max_bytes = max_bytes, .max_entries = max_entries });
+    return Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = max_bytes, .max_entries = max_entries });
 }
 
 const Sink = struct {
@@ -112,7 +116,7 @@ test "sketch: put, pin hit and reserve each record a sample; a miss records none
 
 test "sketch OOM: the failed allocation is tried once, and the cache admits like a plain LRU" {
     var bl = Blocker{ .backing = testing.allocator };
-    var c = Cache.init(bl.allocator(), .{ .max_bytes = 1 << 20, .max_entries = 2 });
+    var c = Cache.init(bl.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 2 });
     defer c.deinit();
     var buf: [8]u8 = undefined;
     for (0..12) |i| {
@@ -162,7 +166,7 @@ test "replace stores the new generation; the old one is stale" {
 
 test "on_evict: a replace reports the outgoing value's own dirty bit; a replace over a borrow says .replaced" {
     var sink = Sink{};
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 16, .on_evict = Sink.hook, .on_evict_ctx = &sink });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .on_evict = Sink.hook, .on_evict_ctx = &sink });
     defer c.deinit();
     c.put("k", "v1", 0, 0, 0);
     c.put("k", "v2", 0, 0, 0); // v1 was dirty
@@ -184,7 +188,7 @@ test "on_evict: a replace reports the outgoing value's own dirty bit; a replace 
 test "TTL entries are always reachable from the expiry heap, whichever allocation fails" {
     for (0..16) |fi| {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fi });
-        var c = Cache.init(fa.allocator(), .{ .max_bytes = 1 << 20, .max_entries = 16 });
+        var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16 });
         defer c.deinit();
         c.put("k", "v", 0, 100, 0);
         c.put("k2", "v", 0, 100, 0);
@@ -215,7 +219,7 @@ test "pin: hit, miss, TTL-expired and generation-stale are counted and the stale
 }
 
 test "adaptive: get and pin feed the hit-rate sample on every outcome, and pin can start a climb" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 100, .adaptive_window = true });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 100, .adaptive_window = true });
     defer c.deinit();
     c.put("e", "v", 0, 5, 0);
     _ = c.get("e", 10, 0); // expired
@@ -238,7 +242,7 @@ test "adaptive: get and pin feed the hit-rate sample on every outcome, and pin c
 test "pin: a refused borrow (parking slot OOM) is still a counted miss" {
     for (0..14) |fi| {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fi });
-        var c = Cache.init(fa.allocator(), .{ .max_bytes = 1 << 20, .max_entries = 16, .adaptive_window = true });
+        var c = Cache.init(fa.allocator(), .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .adaptive_window = true });
         defer c.deinit();
         c.put("k", "v", 0, 0, 0);
         if (c.pin("k", 0, 0)) |b| c.release(b);
@@ -263,7 +267,7 @@ test "reserve: generation, dirty bit and stats are set before commit" {
 
 test "discard counts a removal; a doomed (borrowed) removal fires the hook, counts, and parks key-less" {
     var sink = Sink{};
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 100, .on_evict = Sink.hook, .on_evict_ctx = &sink });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 100, .on_evict = Sink.hook, .on_evict_ctx = &sink });
     defer c.deinit();
     const f = c.reserve("r", 2, 0, 0, 0).?;
     c.discard(f);
@@ -294,7 +298,7 @@ test "discard counts a removal; a doomed (borrowed) removal fires the hook, coun
 // ── expiry heap / idle ──────────────────────────────────────────────────────
 
 test "idle ttl: the heap files an entry under the EARLIER of write TTL and idle deadline" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 2, .idle_ttl_ns = 1000 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 2, .idle_ttl_ns = 1000 });
     defer c.deinit();
     c.put("a", "1", 0, 100, 0); // write deadline 100, idle deadline 1000
     c.put("b", "2", 0, 0, 0); // idle deadline 1000 only
@@ -306,7 +310,7 @@ test "idle ttl: the heap files an entry under the EARLIER of write TTL and idle 
 }
 
 test "idle ttl: a hit on a borrowed entry re-files its deadline at release" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 20, .max_entries = 16, .idle_ttl_ns = 100 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 20, .max_entries = 16, .idle_ttl_ns = 100 });
     defer c.deinit();
     c.put("a", "1", 0, 0, 0);
     const b = c.pin("a", 0, 0).?;
@@ -349,7 +353,7 @@ fn fillKeys(c: *Cache, n: usize) void {
 }
 
 test "adaptive window: a falling hit rate grows the window by the step, from probation first, up to 80 % and no further" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 102, .adaptive_window = true });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 102, .adaptive_window = true });
     defer c.deinit();
     fillKeys(&c, 102);
     var buf: [16]u8 = undefined;
@@ -392,7 +396,7 @@ test "adaptive window: a falling hit rate grows the window by the step, from pro
 
 test "adaptive window: a step that would cross 80 % is clipped to the room left" {
     // 112 entries: bound 88, the last step (quota 5) has room for 1
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 112, .adaptive_window = true });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 112, .adaptive_window = true });
     defer c.deinit();
     fillKeys(&c, 112);
     sampleTo(&c, 900);
@@ -412,7 +416,7 @@ test "adaptive window: a step that would cross 80 % is clipped to the room left"
 }
 
 test "adaptive window: the part of a step that cannot be realised is not added to the limit; protected entries follow once probation is empty" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
     defer c.deinit();
     fillKeys(&c, 5); // k4 in the window, k0..k3 in probation
     for (0..4) |i| {
@@ -432,7 +436,7 @@ test "adaptive window: the part of a step that cannot be realised is not added t
 
 test "adaptive window: sample length, restart threshold and decay" {
     // exactly 10 x max_entries lookups form a sample; the climb starts with the NEXT lookup
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
     defer c.deinit();
     for (0..1000) |_| _ = c.get("absent", 0, 0);
     try testing.expectEqual(@as(u64, 0), c.climbs);
@@ -440,7 +444,7 @@ test "adaptive window: sample length, restart threshold and decay" {
     try testing.expectEqual(@as(u64, 1), c.climbs);
 
     // a rate change of exactly 0.05 restarts the step at the full size, with the sign kept
-    var c2 = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
+    var c2 = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
     defer c2.deinit();
     c2.put("k0", "v", 0, 0, 0);
     sampleTo(&c2, 50);
@@ -448,7 +452,7 @@ test "adaptive window: sample length, restart threshold and decay" {
     try testing.expectEqual(@as(f64, -6.25), c2.hc_step);
 
     // a smaller change decays the step by 2 %
-    var c3 = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
+    var c3 = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 100, .adaptive_window = true });
     defer c3.deinit();
     c3.put("k0", "v", 0, 0, 0);
     sampleTo(&c3, 10);
@@ -463,7 +467,7 @@ test "adaptive window: off, or a zero-capacity cache, never samples or climbs" {
     try testing.expectEqual(@as(u64, 0), c.hc_misses);
     try testing.expectEqual(@as(u64, 0), c.hc_hits);
 
-    var z = Cache.init(testing.allocator, .{ .max_bytes = 1, .max_entries = 0, .adaptive_window = true });
+    var z = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1, .max_entries = 0, .adaptive_window = true });
     defer z.deinit();
     for (0..5) |_| _ = z.get("absent", 0, 0);
     try testing.expectEqual(@as(u64, 0), z.climbs);
@@ -472,7 +476,7 @@ test "adaptive window: off, or a zero-capacity cache, never samples or climbs" {
 // ── index tombstones ────────────────────────────────────────────────────────
 
 fn firstRebuildAt(live: usize) !struct { removals: u32, cap: u32 } {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 30, .max_entries = 4096 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 30, .max_entries = 4096 });
     defer c.deinit();
     var buf: [16]u8 = undefined;
     for (0..live + 1) |i| c.put(std.mem.print(&buf, "k{d}", .{i}) catch unreachable, "v", 0, 0, 0);
@@ -513,7 +517,7 @@ test "Sharded: a zero shard request means one shard; adaptive_window reaches eve
 }
 
 test "audit MED1: an uncommitted reservation is a miss for isDirty, markClean and markCleanIf" {
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 10, .max_entries = 8 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 10, .max_entries = 8 });
     defer c.deinit();
     c.put("k", "old", 0, 0, 0);
     // The flusher persisted "old"; before its ack lands a reserve replaces it.
@@ -532,11 +536,11 @@ test "audit MED1: an uncommitted reservation is a miss for isDirty, markClean an
 
 test "audit LOW4: freshness at the far ends of the clock saturates instead of trapping" {
     // Write TTL alone, then idle TTL alone: each predicate on its own.
-    var c = Cache.init(testing.allocator, .{ .max_bytes = 1 << 10, .max_entries = 8 });
+    var c = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 10, .max_entries = 8 });
     defer c.deinit();
     c.put("k", "v", std.math.minInt(i64) + 1, 10, 0);
     try testing.expect(c.get("k", std.math.maxInt(i64), 0) == null); // expired, no overflow
-    var i = Cache.init(testing.allocator, .{ .max_bytes = 1 << 10, .max_entries = 8, .idle_ttl_ns = 10 });
+    var i = Cache.init(testing.allocator, .{ .hash_key = test_key, .max_bytes = 1 << 10, .max_entries = 8, .idle_ttl_ns = 10 });
     defer i.deinit();
     i.put("k", "v", std.math.minInt(i64) + 1, 0, 0);
     try testing.expect(i.get("k", std.math.maxInt(i64), 0) == null);

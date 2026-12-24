@@ -68,6 +68,7 @@
 //! were replaced by the measurements they describe.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 
 pub const meta = .{
@@ -83,7 +84,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "OpenWRT UCI file format",
-    .deps = .{}, // std only
+    .deps = .{"keyedhash"},
 };
 
 // ── limits ──────────────────────────────────────────────────────────────────
@@ -555,7 +556,7 @@ const SecBuild = struct {
     /// probe in the fix commit). The model built is unchanged: this only
     /// accelerates the "does this key already exist" check `addOption` was
     /// already doing.
-    index: std.StringHashMapUnmanaged(usize),
+    index: keyedhash.StringMap(usize),
 };
 
 const Parser = struct {
@@ -576,7 +577,7 @@ const Parser = struct {
     /// U25), so none is final before the input ends.
     builds: std.ArrayList(SecBuild) = .empty,
     /// Named section -> index into `builds`.
-    by_name: std.StringHashMapUnmanaged(usize) = .empty,
+    by_name: keyedhash.StringMap(usize) = .empty,
     /// Index into `builds` of the section `option`/`list` lines go to.
     current: ?usize = null,
     finished: []Section = &.{},
@@ -1123,7 +1124,7 @@ pub fn serializeUnchecked(gpa: Allocator, pkg: *const Package) SerializeError![]
         try writeWord(gpa, &out, n);
         try out.append(gpa, '\n');
     }
-    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var names: keyedhash.StringMap(void) = .empty;
     defer names.deinit(gpa);
     for (pkg.sections, 0..) |*sec, i| {
         // Audit A1 U7 (write side): a section type/name real `uci` could
@@ -3120,4 +3121,32 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "hash flooding: section names and option keys chosen to collide stay cheap" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 1000, 2000 }) |n| {
+        var names: std.ArrayList(u8) = .empty;
+        defer names.deinit(gpa);
+        var opts: std.ArrayList(u8) = .empty;
+        defer opts.deinit(gpa);
+        try opts.appendSlice(gpa, "config t 'big'\n");
+        var have: usize = 0;
+        var i: u64 = 0;
+        var buf: [24]u8 = undefined;
+        while (have < n) : (i += 1) {
+            const name = try std.mem.print(&buf, "n{d}", .{i});
+            // One probe chain under the unseeded Wyhash the maps used.
+            if (std.hash.Wyhash.hash(0, name) & 0xfff != 0) continue;
+            try names.print(gpa, "config t '{s}'\n", .{name});
+            try opts.print(gpa, "\toption {s} 'v'\n", .{name});
+            have += 1;
+        }
+        try names.appendSlice(gpa, opts.items);
+        keyedhash.test_compares = 0;
+        var pkg = try parse(gpa, names.items);
+        defer pkg.deinit(gpa);
+        try std.testing.expectEqual(n + 1, pkg.sections.len);
+        try std.testing.expect(keyedhash.test_compares < 4 * n);
+    }
 }

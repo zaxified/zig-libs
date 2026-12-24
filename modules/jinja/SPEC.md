@@ -6,7 +6,7 @@
 
 **Scope:** core — Jinja2 3.1.6 (surveyed 2026-09-30, S3 pass 2026-11-13): faithful core and oracle-checked, now with `format`, `groupby`, `wordwrap`, `filesizeformat`, Unicode case mapping and the `sameas`/`callable` tests; remaining gaps listed in §6 and the builtin table in §6.1 (`urlize`, `pprint`, `random`, `attr`, the `lipsum` global, `{% trans %}`)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (590/635, 45 eq) · src f7a3156ea8bc1dfd
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (607/656, 49 eq) · src 4463ba3e2b948dab
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JINJA_FUZZ) · ct n/a — template engine (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable on template or context data; five inputs that cost time quadratic in their size or ran an empty loop 10**18 times are now linear)
 
@@ -410,6 +410,18 @@ the oracle (`host_*`, `shadow_*` corpus cases, Jinja2 3.1.6 with the same functi
 - **Differences:** D15 (no signature wrapping), D26 (bare built-ins are not first-class), D27 (printed form, Python function
   attributes), exceptions mapped to a fixed error set.
 
+**Colliding context data.** `unique` hashes values structurally under a key
+drawn per call (`keyedhash`), lists and maps included (a map's pair order does
+not count, as in `valueEql`; a shared slice is walked once). Integers beyond
+2^53 still share the hash of their `f64`, at most 1024 per value, because
+`valueEql` compares an int with a float through `f64`. A NaN equals nothing, so
+`unique` keeps every NaN item without looking it up. The reference (Jinja2 3.1.6)
+tests membership by object identity first, so there one NaN object listed twice
+comes out once and two NaN objects come out twice; values here have no identity
+and our output (every NaN kept) is what it was before. A NaN inside a list or map
+is still looked up: such items hash alike and are never equal, so n of them cost
+n^2/2 comparisons (context data only: JSON has no NaN).
+
 ## Verification
 
 The anchor is **Python Jinja2 3.1.6**, the reference implementation, and the
@@ -455,6 +467,10 @@ is not, so the two are not the same file.
   code points verbatim (now `\x85`, `\u2028`, `\xa0`… as CPython). Two of the run's mutants sat on
   code the fixes replaced and were dropped; 14 mutants over the fixes are all killed.
 - **Source re-pin 2026-12-23 (no run, `4bc554658759ea20` → `f7a3156ea8bc1dfd`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 18 mutants, 14 killed (2 as a hang), 4 equivalent, 0 open. Equivalent: the type tag of the structural hash (cost only, it keeps hashes of different types apart), the guard that skips empty slices (they are never memoized), and the two terms that keep a list's address key apart from a pair slice's (the two never share an address). Source `f7a3156ea8bc1dfd` → `01d854ce2fbf0fcf`.
+
+**Delta mutation 2026-12-23** (the NaN case of `unique`), ReleaseSafe: 3 mutants, 3 killed, 0 equivalent, 0 open. Source `01d854ce2fbf0fcf` → `4463ba3e2b948dab`.
 
 **Taking the anchor** (`tools/interop.zig` + `tools/reference.py`, a program, never
 built by `test-jinja`). It renders the corpus with the reference and captures
@@ -774,8 +790,8 @@ makes these bound tests rather than "it errored eventually" tests.
   gap, and a cache would make `Environment` mutable or add a lock paid by every
   consumer. Revisit only if a real profile shows recompilation.
 
-**Cost of `unique` (2026-12-23).** Lists, tuples and maps are equal by structure and the hash does not look inside them,
-so `unique` over many such items is quadratic. Keys that are numbers or strings, the usual case, are linear.
+**Cost of `unique` (2026-12-23).** The hash is structural (lists, tuples and maps included), so `unique` is linear,
+except over lists or maps that contain a NaN (§ Colliding context data).
 
 ## Backlog / deferred
 

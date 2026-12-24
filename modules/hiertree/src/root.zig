@@ -23,6 +23,7 @@
 //! deeper for the stack than a flat list.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const Allocator = std.mem.Allocator;
 
 pub const meta = .{
@@ -33,7 +34,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "the bound mode of tree grids (a key field and a parent field), the interval numbering of nested sets",
-    .deps = .{},
+    .deps = .{"keyedhash"},
 };
 
 /// The parent of a row, as the rows have it.
@@ -82,18 +83,6 @@ pub const Kind = enum(u8) {
     looped,
 };
 
-const SeededKeys = struct {
-    seed: u64,
-
-    pub fn hash(c: SeededKeys, k: []const u8) u64 {
-        return std.hash.Wyhash.hash(c.seed, k);
-    }
-
-    pub fn eql(_: SeededKeys, a: []const u8, b: []const u8) bool {
-        return std.mem.eql(u8, a, b);
-    }
-};
-
 /// Links of rows whose parents are known by key. A parent equal to no key is
 /// `.missing`, a null one `.none`; of equal keys the first row counts. Free it
 /// with `gpa`.
@@ -102,12 +91,12 @@ pub fn link(gpa: Allocator, keys: []const []const u8, parents: []const ?[]const 
     if (keys.len > max_rows) return error.TooManyRows;
     const out = try gpa.alloc(Link, keys.len);
     errdefer gpa.free(out);
-    // The keys may be chosen by whoever enters the rows. Seeded with an address
-    // (randomised by ASLR), so keys that collide cannot be prepared beforehand
-    // and turn this into quadratic work.
-    var at: std.HashMapUnmanaged([]const u8, u32, SeededKeys, std.hash_map.default_max_load_percentage) = .empty;
+    // The keys may be chosen by whoever enters the rows: keyed SipHash, the key
+    // from `keyedhash.Key.local`. A seeded `std` hash does
+    // not do, some keys collide under every seed.
+    var at: keyedhash.StringHashMap(u32) = .empty;
     defer at.deinit(gpa);
-    const context: SeededKeys = .{ .seed = @intFromPtr(out.ptr) };
+    const context: keyedhash.StringContext = .{ .key = .local() };
     try at.ensureTotalCapacityContext(gpa, @intCast(keys.len), context);
     for (keys, 0..) |k, i| {
         const e = at.getOrPutAssumeCapacityContext(k, context);
@@ -623,4 +612,36 @@ test "out of memory" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, S.all, .{});
+}
+
+// 16 octets that `std.hash.Wyhash` sends to one value under every seed.
+fn collidingName(buf: *[16]u8, i: usize) []const u8 {
+    buf.* = "____0000____abcd".*;
+    buf[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
+    buf[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
+    var v = i;
+    var at: usize = 8;
+    while (at > 4) : (v /= 10) {
+        at -= 1;
+        buf[at] = '0' + @as(u8, @intCast(v % 10));
+    }
+    return buf;
+}
+
+test "hash flooding: keys that collide under any Wyhash seed stay cheap" {
+    const gpa = std.testing.allocator;
+    const n = 2000;
+    const bufs = try gpa.alloc([16]u8, n);
+    defer gpa.free(bufs);
+    var keys: [n][]const u8 = undefined;
+    var parents: [n]?[]const u8 = undefined;
+    for (bufs, 0..) |*b, i| {
+        keys[i] = collidingName(b, i);
+        parents[i] = keys[0];
+    }
+    try std.testing.expectEqual(std.hash.Wyhash.hash(1, keys[0]), std.hash.Wyhash.hash(1, keys[1]));
+    keyedhash.test_compares = 0;
+    const links = try link(gpa, &keys, &parents);
+    defer gpa.free(links);
+    try std.testing.expect(keyedhash.test_compares < 4 * n);
 }

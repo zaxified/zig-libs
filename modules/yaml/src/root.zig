@@ -76,7 +76,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "YAML 1.2 spec (yaml.org/spec/1.2.2) + libyaml's scanner/parser staging",
-    .deps = .{}, // std only
+    .deps = .{"keyedhash"}, // std only
 };
 
 pub const scanner = @import("scanner.zig");

@@ -18,6 +18,7 @@
 //! row at the 1/2 load kept here). A seed never reaches a result: ids are first-seen.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const sort = @import("sort");
 const dtype = @import("dtype.zig");
 const ds = @import("value.zig");
@@ -401,7 +402,8 @@ pub const Table = struct {
 /// Make every name unique in place, in order: the first keeps its name, a later one
 /// becomes `name_2`, `name_3`, ... (`columnIndex` could only ever find the first).
 pub fn uniqueNames(a: std.mem.Allocator, cols: []ds.Column) Error!void {
-    var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    // Keyed: the names are data (a CSV header, and `pivot` makes them of cell values).
+    var seen: keyedhash.StringMap(u32) = .empty;
     defer seen.deinit(a);
     for (cols) |*c| {
         const gop = try seen.getOrPut(a, c.name);
@@ -520,6 +522,10 @@ fn factorizeIntsImpl(a: std.mem.Allocator, ints: []const i64, seed: u64, presize
 
 const prefetch_ahead = 12;
 
+/// Collision steps of the text factorizations on this thread, counted in test
+/// builds only: a test reads it to see that a caller takes this table.
+pub threadlocal var test_text_factorized: usize = 0;
+
 /// Dense ids over an extracted text column; `texts` must outlive the table.
 pub fn factorizeTexts(a: std.mem.Allocator, texts: []const []const u8) Error!Factors {
     try checkRows(texts.len);
@@ -564,6 +570,7 @@ pub fn factorizeTexts(a: std.mem.Allocator, texts: []const []const u8) Error!Fac
             try work.step();
         }
     }
+    if (@import("builtin").is_test) test_text_factorized += texts.len;
     const fs = try firsts.toOwnedSlice(a);
     return .{ .ids = ids, .firsts = fs, .table = .{ .byte_slots = slots, .text_mode = true, .texts = texts, .text_firsts = fs, .count = count, .seed = seed, .work = work } };
 }

@@ -23,6 +23,7 @@
 //! and `writeDocument` (`writer.zig`).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -37,7 +38,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "W3C XML 1.0 (5th ed.) + Namespaces in XML 1.0; hardened per OWASP XXE guidance",
-    .deps = .{},
+    .deps = .{"keyedhash"},
 };
 
 // ── namespace constants ─────────────────────────────────────────────────────
@@ -134,7 +135,7 @@ pub const NsScope = struct {
     /// Scope of the nearest ancestor that declares any namespace.
     outer: ?*const NsScope = null,
 
-    pub const PrefixIndex = std.StringHashMapUnmanaged([]const u8);
+    pub const PrefixIndex = std.HashMap([]const u8, []const u8, keyedhash.StringContext, std.hash_map.default_max_load_percentage);
 };
 
 /// The scope of an element that declares nothing and has no declaring
@@ -230,15 +231,17 @@ pub const Element = struct {
     fn inScopeNamespacesCounted(self: *const Element, alloc: std.mem.Allocator, probes: *usize) ![]NsDecl {
         var out: std.ArrayList(NsDecl) = .empty;
         errdefer out.deinit(alloc);
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        // Keyed: the prefixes are the document's choice.
+        const ctx: keyedhash.StringContext = .{ .key = .local() };
+        var seen: keyedhash.StringHashMap(void) = .empty;
         defer seen.deinit(alloc);
         var cur: ?*const Element = self;
         while (cur) |el| : (cur = el.parent) {
             for (el.ns_decls) |d| {
                 probes.* += 1;
-                if (seen.contains(d.prefix)) continue; // a nearer declaration already won
+                if (seen.containsContext(d.prefix, ctx)) continue; // a nearer declaration already won
                 if (d.prefix.len == 0 and d.uri.len == 0) continue; // undeclared default
-                try seen.put(alloc, d.prefix, {});
+                try seen.putContext(alloc, d.prefix, {}, ctx);
                 try out.append(alloc, d);
             }
         }
@@ -343,7 +346,11 @@ pub const Document = struct {
     version: []const u8,
     encoding: []const u8,
     standalone: ?bool,
-    ids: std.StringHashMapUnmanaged(*Element),
+    /// ID value -> element. For lookups and iteration only: the map lives in
+    /// the document's arena and cannot be written to.
+    ids: IdMap,
+
+    pub const IdMap = std.HashMap([]const u8, *Element, keyedhash.StringContext, std.hash_map.default_max_load_percentage);
 
     pub fn deinit(self: *Document) void {
         self.arena.deinit();
@@ -575,6 +582,7 @@ fn parseCounted(gpa: std.mem.Allocator, input: []const u8, options: Options, sta
         .i = 0,
         .a = a,
         .opts = options,
+        .key = .local(),
         .ids = .empty,
         .stats = stats,
     };
@@ -605,7 +613,8 @@ fn parseCounted(gpa: std.mem.Allocator, input: []const u8, options: Options, sta
         .version = version,
         .encoding = encoding,
         .standalone = standalone,
-        .ids = p.ids,
+        // The arena moves with the returned value, so the map keeps no allocator.
+        .ids = p.ids.promoteContext(.failing, .{ .key = p.key }),
     };
 }
 
@@ -729,14 +738,17 @@ const ExpandedName = struct {
     local: []const u8,
 
     const Context = struct {
-        pub fn hash(_: Context, k: ExpandedName) u64 {
-            var h = std.hash.Wyhash.init(0);
+        key: keyedhash.Key,
+
+        pub fn hash(self: Context, k: ExpandedName) u64 {
+            var h = self.key.hasher();
             h.update(k.uri);
             h.update(&[_]u8{0}); // separator: ("a","bc") must not hash as ("ab","c")
             h.update(k.local);
-            return h.final();
+            return h.finalInt();
         }
         pub fn eql(_: Context, a: ExpandedName, b: ExpandedName) bool {
+            keyedhash.countCompare();
             return std.mem.eql(u8, a.uri, b.uri) and std.mem.eql(u8, a.local, b.local);
         }
     };
@@ -749,7 +761,10 @@ const Parser = struct {
     i: usize,
     a: std.mem.Allocator,
     opts: Options,
-    ids: std.StringHashMapUnmanaged(*Element),
+    /// The key every table of this parse hashes under: the document chooses
+    /// the names, prefixes and IDs that go into them.
+    key: keyedhash.Key,
+    ids: keyedhash.StringHashMap(*Element),
     stack: std.ArrayList(Open) = .empty,
     stats: ?*Stats = null,
     /// A DOCTYPE declaration has been read (a document has at most one).
@@ -765,7 +780,7 @@ const Parser = struct {
     /// `.internal_entities`: name → replacement text (character references
     /// already expanded, per XML §4.5), or null for a declared external
     /// entity. First declaration wins (XML §4.2).
-    entities: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    entities: keyedhash.StringHashMap(?[]const u8) = .empty,
     /// Bytes produced by entity expansion so far, against
     /// `max_entity_expansion`.
     entity_bytes: usize = 0,
@@ -782,13 +797,13 @@ const Parser = struct {
     /// O(1) set over the O(d) rescan; both answer identically.
     fn nsAlreadyDeclared(
         self: *Parser,
-        seen: *std.StringHashMapUnmanaged(void),
+        seen: *keyedhash.StringHashMap(void),
         use_hash: bool,
         decls: []const NsDecl,
         pfx: []const u8,
     ) ParseError!bool {
         self.countCompare();
-        if (use_hash) return (try seen.getOrPut(self.a, pfx)).found_existing;
+        if (use_hash) return (try seen.getOrPutContext(self.a, pfx, .{ .key = self.key })).found_existing;
         for (decls) |d| {
             self.countCompare();
             if (std.mem.eql(u8, d.prefix, pfx)) return true;
@@ -1099,7 +1114,7 @@ const Parser = struct {
         // XML §4.6: the predefined five may be (re)declared; the built-in
         // meaning stays. XML §4.2: the first declaration of a name binds.
         if (predefinedEntity(name) != null) return;
-        const gop = try self.entities.getOrPut(self.a, name);
+        const gop = try self.entities.getOrPutContext(self.a, name, .{ .key = self.key });
         if (!gop.found_existing) gop.value_ptr.* = value;
     }
 
@@ -1140,7 +1155,7 @@ const Parser = struct {
     /// space, and `<` is not allowed. In content, `<` would be markup, which
     /// this text-only expander refuses.
     fn expandEntity(self: *Parser, name: []const u8, out: *std.ArrayList(u8), in_attr: bool, depth: u8, chain: *[16][]const u8) ParseError!void {
-        const entry = self.entities.get(name) orelse return error.UndefinedEntity;
+        const entry = self.entities.getContext(name, .{ .key = self.key }) orelse return error.UndefinedEntity;
         // Every reference costs at least one unit of the budget, even one
         // whose replacement text is empty: otherwise ten levels of ten
         // references to "" are 10^10 expansions that charge nothing.
@@ -1468,7 +1483,7 @@ const Parser = struct {
     /// constraints of Namespaces in XML 1.0) and real attributes, whose `uri`
     /// is left "" for the caller to resolve.
     pub fn splitAttrs(self: *Parser, list_gpa: std.mem.Allocator, raw: []const RawAttr, ns_decls: *std.ArrayList(NsDecl), attrs: *std.ArrayList(Attribute)) ParseError!void {
-        var seen_ns: std.StringHashMapUnmanaged(void) = .empty;
+        var seen_ns: keyedhash.StringHashMap(void) = .empty;
         defer seen_ns.deinit(self.a);
         const hash_ns = raw.len > dup_scan_threshold;
         for (raw) |ra| {
@@ -1513,10 +1528,11 @@ const Parser = struct {
         if (attrs.len > dup_scan_threshold) {
             var seen: ExpandedName.Set = .empty;
             defer seen.deinit(self.a);
-            try seen.ensureTotalCapacity(self.a, @intCast(attrs.len));
+            const ctx: ExpandedName.Context = .{ .key = self.key };
+            try seen.ensureTotalCapacityContext(self.a, @intCast(attrs.len), ctx);
             for (attrs) |at| {
                 self.countCompare();
-                const gop = seen.getOrPutAssumeCapacity(.{ .uri = at.uri, .local = at.local });
+                const gop = seen.getOrPutAssumeCapacityContext(.{ .uri = at.uri, .local = at.local }, ctx);
                 if (gop.found_existing) return error.DuplicateAttribute;
             }
         } else {
@@ -1544,11 +1560,13 @@ const Parser = struct {
         s.* = .{ .decls = el.ns_decls, .index = null, .outer = outer };
         if (el.ns_decls.len > dup_scan_threshold) {
             const ix = try self.a.create(NsScope.PrefixIndex);
-            ix.* = .empty;
-            try ix.ensureTotalCapacity(self.a, @intCast(el.ns_decls.len));
+            var map: keyedhash.StringHashMap([]const u8) = .empty;
+            const ctx: keyedhash.StringContext = .{ .key = self.key };
+            try map.ensureTotalCapacityContext(self.a, @intCast(el.ns_decls.len), ctx);
             // A prefix declared twice on one element was rejected above, so
             // there is exactly one entry per prefix and no first-wins tie.
-            for (el.ns_decls) |d| ix.putAssumeCapacity(d.prefix, d.uri);
+            for (el.ns_decls) |d| map.putAssumeCapacityContext(d.prefix, d.uri, ctx);
+            ix.* = map.promoteContext(.failing, ctx);
             s.index = ix;
         }
         el.ns_scope = s;
@@ -1568,7 +1586,7 @@ const Parser = struct {
                 }
             }
             if (!is_id) continue;
-            const gop = try self.ids.getOrPut(self.a, at.value);
+            const gop = try self.ids.getOrPutContext(self.a, at.value, .{ .key = self.key });
             if (gop.found_existing) return error.DuplicateId;
             gop.value_ptr.* = el;
         }
@@ -3282,4 +3300,91 @@ test "max_elements counts comments, processing instructions and CDATA sections t
         var doc = try parse(gpa, s, .{ .max_elements = 3 });
         doc.deinit();
     }
+}
+
+/// `count` distinct names that share the low 12 bits of the unseeded Wyhash
+/// these tables used, so that all of them fall into one probe chain.
+fn collidingNames(gpa: std.mem.Allocator, count: usize) ![][8]u8 {
+    const names = try gpa.alloc([8]u8, count);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < count) : (i += 1) {
+        var name: [8]u8 = undefined;
+        var x = i;
+        for (&name) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &name) & 0xfff != 0) continue;
+        names[have] = name;
+        have += 1;
+    }
+    return names;
+}
+
+test "hash flooding: IDs, prefixes and entity names chosen to collide stay cheap" {
+    const gpa = testing.allocator;
+    const n = 2000;
+    const names = try collidingNames(gpa, n);
+    defer gpa.free(names);
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+
+    try src.appendSlice(gpa, "<r>");
+    for (names) |x| try src.print(gpa, "<e id='{s}'/>", .{x});
+    try src.appendSlice(gpa, "</r>");
+    keyedhash.test_compares = 0;
+    var d = try parse(gpa, src.items, .{});
+    for (names) |x| try testing.expectEqualStrings("e", d.getElementById(&x).?.local);
+    try testing.expectEqual(@as(u32, n), d.ids.count());
+    try testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 2 * n);
+    d.deinit();
+
+    // Declarations of one element: the duplicate set, the prefix index and the
+    // in-scope walk.
+    src.clearRetainingCapacity();
+    try src.appendSlice(gpa, "<r");
+    for (names) |x| try src.print(gpa, " xmlns:{s}='u'", .{x});
+    try src.appendSlice(gpa, "/>");
+    keyedhash.test_compares = 0;
+    d = try parse(gpa, src.items, .{ .max_attributes = n });
+    for (names) |x| try testing.expectEqualStrings("u", d.root.resolveNs(&x).?);
+    const in_scope = try d.root.inScopeNamespaces(gpa);
+    gpa.free(in_scope);
+    try testing.expectEqual(@as(usize, n), in_scope.len);
+    try testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 2 * n);
+    d.deinit();
+
+    // Attribute names of one element.
+    src.clearRetainingCapacity();
+    try src.appendSlice(gpa, "<r");
+    for (names) |x| try src.print(gpa, " {s}=''", .{x});
+    try src.appendSlice(gpa, "/>");
+    keyedhash.test_compares = 0;
+    d = try parse(gpa, src.items, .{ .max_attributes = n });
+    try testing.expect(keyedhash.test_compares < n / 4);
+    d.deinit();
+
+    // Entity declarations.
+    src.clearRetainingCapacity();
+    try src.appendSlice(gpa, "<!DOCTYPE r [");
+    for (names) |x| try src.print(gpa, "<!ENTITY {s} ''>", .{x});
+    try src.appendSlice(gpa, "]><r/>");
+    keyedhash.test_compares = 0;
+    d = try parse(gpa, src.items, .{ .doctype = .internal_entities });
+    try testing.expect(keyedhash.test_compares < n / 4);
+    d.deinit();
+
+    // The streaming reader's bindings.
+    src.clearRetainingCapacity();
+    try src.appendSlice(gpa, "<r");
+    for (names) |x| try src.print(gpa, " xmlns:{s}='u'", .{x});
+    try src.appendSlice(gpa, "/>");
+    var input: std.Io.Reader = .fixed(src.items);
+    var r: Reader = .init(gpa, &input, .{ .max_attributes = n });
+    defer r.deinit();
+    while (try r.next() != .element_start) {}
+    keyedhash.test_compares = 0;
+    for (names) |x| try testing.expectEqualStrings("u", r.resolveNs(&x).?);
+    try testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 4 * n);
 }

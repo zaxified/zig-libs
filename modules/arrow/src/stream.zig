@@ -19,6 +19,7 @@
 //! never a crash.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const df = @import("dataframe");
 const fb = @import("fb.zig");
 const schema = @import("schema.zig");
@@ -193,7 +194,9 @@ const WDict = struct {
     values: WField,
     len: usize,
     /// Set for a categorical column stored as text: each distinct text's code.
-    lookup: ?std.StringHashMapUnmanaged(u32) = null,
+    lookup: ?keyedhash.StringHashMap(u32) = null,
+    /// `lookup`'s key: the texts are data.
+    lookup_key: keyedhash.Key = .{ .bytes = @splat(0) },
 };
 
 const Writer = struct {
@@ -338,12 +341,14 @@ const Writer = struct {
             else => {
                 // Text storage under a categorical declaration: the distinct texts, lexically
                 // ordered (what `dataframe` makes of a cast to categorical).
-                var map: std.StringHashMapUnmanaged(u32) = .empty;
+                var map: keyedhash.StringHashMap(u32) = .empty;
+                wd.lookup_key = .local();
+                const ctx: keyedhash.StringContext = .{ .key = wd.lookup_key };
                 var list: std.ArrayList([]const u8) = .empty;
                 for (0..rows) |r| switch (data.get(r)) {
                     .null => {},
                     .text => |t| {
-                        const gop = try map.getOrPut(w.arena, t);
+                        const gop = try map.getOrPutContext(w.arena, t, ctx);
                         if (!gop.found_existing) try list.append(w.arena, t);
                     },
                     else => return error.Unsupported,
@@ -355,7 +360,7 @@ const Writer = struct {
                 for (list.items, 0..) |t, i| {
                     try bytes.appendSlice(w.arena, t);
                     offs[i + 1] = bytes.items.len;
-                    map.getPtr(t).?.* = std.math.cast(u32, i) orelse return error.Unsupported;
+                    map.getPtrContext(t, ctx).?.* = std.math.cast(u32, i) orelse return error.Unsupported;
                 }
                 dict = .{ .offsets = offs, .bytes = bytes.items };
                 wd.len = list.items.len;
@@ -689,7 +694,7 @@ const Writer = struct {
                     if (v != .null) {
                         if (wd.lookup) |map| {
                             if (v != .text) return error.Unsupported;
-                            code = map.get(v.text) orelse return error.Unsupported;
+                            code = map.getContext(v.text, .{ .key = wd.lookup_key }) orelse return error.Unsupported;
                         } else code = wf.data.categorical.codes.values[row]; // non-null: the row and its code are valid
                     }
                     std.mem.writeInt(u32, bytes[i * 4 ..][0..4], code, .little);
@@ -1358,7 +1363,9 @@ const Reader = struct {
     a: Allocator,
     opts: ReadOptions,
     dicts: std.ArrayList(*RDict) = .empty,
-    by_id: std.AutoHashMapUnmanaged(i64, *RDict) = .empty,
+    /// Dictionary id -> dictionary. The ids are the file's: keyed by `key`.
+    by_id: keyedhash.AutoHashMap(i64, *RDict) = .empty,
+    key: keyedhash.Key,
     /// Made at the first zstd-compressed buffer (its tables come from the arena).
     zd: ?zstd.Decompressor = null,
     /// Bytes inflated so far, against `ReadOptions.max_body_bytes`.
@@ -1406,7 +1413,7 @@ const Reader = struct {
             rf.index = d.index;
             var vf = f;
             vf.dictionary = null;
-            if (r.by_id.get(d.id)) |rd| {
+            if (r.by_id.getContext(d.id, .{ .key = r.key })) |rd| {
                 if (rd.planning) return error.Malformed; // a dictionary inside its own values
                 if (r.in_dict > 0) rd.nested = true;
                 // Two fields sharing one dictionary, which Arrow allows: their value types
@@ -1431,7 +1438,7 @@ const Reader = struct {
                 .planning = true,
                 .nested = r.in_dict > 0,
             };
-            try r.by_id.put(r.a, d.id, rd);
+            try r.by_id.putContext(r.a, d.id, rd, .{ .key = r.key });
             r.in_dict += 1;
             rd.value = try r.plan(vf, &vctr, depth);
             r.in_dict -= 1;
@@ -1741,7 +1748,7 @@ const Reader = struct {
     fn takeDict(r: *Reader, msg: schema.Message, body: []const u8) Error!void {
         const h = msg.header orelse return error.Malformed;
         const db = ipc.decodeDictionaryBatch(r.a, h, body.len) catch |e| return noEos(e);
-        const d = r.by_id.get(db.id) orelse return error.Malformed;
+        const d = r.by_id.getContext(db.id, .{ .key = r.key }) orelse return error.Malformed;
         if (db.is_delta) {
             // A delta extends a dictionary; with none yet there is nothing to extend (Arrow
             // C++ `AddDictionaryDelta`, arrow-rs `update_dictionaries` refuse it too).
@@ -1779,7 +1786,7 @@ const Reader = struct {
     fn takeDictStream(r: *Reader, gpa: Allocator, msg: schema.Message, body: []const u8) Error!void {
         const h = msg.header orelse return error.Malformed;
         const first = ipc.decodeDictionaryBatch(r.a, h, body.len) catch |e| return noEos(e);
-        const d = r.by_id.get(first.id) orelse return error.Malformed;
+        const d = r.by_id.getContext(first.id, .{ .key = r.key }) orelse return error.Malformed;
         if (first.is_delta) {
             if (d.gens.items.len == 0) return error.Malformed; // nothing to extend
             if (d.nested) return error.Unsupported;
@@ -2550,20 +2557,32 @@ const Reader = struct {
         var bytes: std.ArrayList(u8) = .empty;
         try offs.append(r.a, 0);
         if (d.ordered) {
-            var seen: std.StringHashMapUnmanaged(u32) = .empty;
-            for (d.gens.items, live) |g, on| if (on) for (remap[@intCast(g.base)..][0..@intCast(g.len)], @as(usize, @intCast(g.base))..) |*m, k| {
-                const t = textAt(d.data, k) orelse {
-                    m.* = gone;
-                    continue;
-                };
-                const gop = try seen.getOrPut(r.a, t);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = @intCast(offs.items.len - 1);
-                    try bytes.appendSlice(r.a, t);
-                    try offs.append(r.a, bytes.items.len);
-                }
-                m.* = gop.value_ptr.*;
+            // First appearance keeps its place. Found by sorting the entries by
+            // text (stably, so the first of equal ones leads its run): the file
+            // chooses the texts, and a hash table of them could be made to
+            // cost the square of their number.
+            var order: std.ArrayList(u32) = .empty;
+            for (d.gens.items, live) |g, on| if (on) for (@as(usize, @intCast(g.base))..@as(usize, @intCast(g.base + g.len))) |k| {
+                if (textAt(d.data, k) != null) try order.append(r.a, @intCast(k));
             };
+            const sorted = try r.a.dupe(u32, order.items);
+            std.mem.sort(u32, sorted, d.data, lessEntry);
+            // `remap` holds each entry's first equal entry until the codes are given.
+            var first: u32 = 0;
+            var prev: ?[]const u8 = null;
+            for (sorted) |k| {
+                const t = textAt(d.data, k).?;
+                if (prev == null or !std.mem.eql(u8, prev.?, t)) first = k;
+                prev = t;
+                remap[k] = first;
+            }
+            for (order.items) |k| {
+                if (remap[k] == k) {
+                    try bytes.appendSlice(r.a, textAt(d.data, k).?);
+                    try offs.append(r.a, bytes.items.len);
+                    remap[k] = @intCast(offs.items.len - 2);
+                } else remap[k] = remap[remap[k]]; // the first one came before
+            }
         } else {
             var order: std.ArrayList(u32) = .empty;
             for (d.gens.items, live) |g, on| if (on) for (@as(usize, @intCast(g.base))..@as(usize, @intCast(g.base + g.len))) |k| {
@@ -2827,7 +2846,11 @@ fn textAt(data: ColumnData, k: usize) ?[]const u8 {
     };
 }
 
+/// Dictionary entry comparisons, counted in test builds only.
+threadlocal var test_compares: usize = 0;
+
 fn lessEntry(data: ColumnData, x: u32, y: u32) bool {
+    if (@import("builtin").is_test) test_compares += 1;
     return std.mem.order(u8, textAt(data, x).?, textAt(data, y).?) == .lt;
 }
 
@@ -3017,7 +3040,7 @@ fn decodedChildren(f: schema.Field) []const schema.Field {
 /// `error.Unsupported`. A Map reads as a list of its entries struct (the map tag is not
 /// kept), a run-end encoded column as its values' column.
 pub fn readStream(arena: Allocator, bytes: []const u8, opts: ReadOptions) Error!df.Frame {
-    var r: Reader = .{ .a = arena, .opts = opts, .replace = true };
+    var r: Reader = .{ .a = arena, .opts = opts, .replace = true, .key = .local() };
     var pos: usize = 0;
     const first = ipc.readMessage(bytes, &pos) catch |e| return noEos(e); // no schema
     if (first.msg.header_type != .schema) return error.Malformed;
@@ -3088,7 +3111,7 @@ pub fn openFile(arena: Allocator, bytes: []const u8, opts: ReadOptions) Error!Fi
     const fstart = fend - @as(usize, @intCast(flen));
     const footer = try fb.root(bytes[fstart..fend]);
     try schema.checkVersion(try footer.scalar(schema.MetadataVersion, 0, .v1));
-    var r: Reader = .{ .a = arena, .opts = opts };
+    var r: Reader = .{ .a = arena, .opts = opts, .key = .local() };
     const s = try schema.decodeSchema(arena, try footer.table(1) orelse return error.Malformed);
     r.big = s.big_endian;
     const top = try r.planAll(s);
@@ -3463,7 +3486,7 @@ pub const StreamReader = struct {
             .in = in,
             .state = std.heap.ArenaAllocator.init(gpa),
             .batch = std.heap.ArenaAllocator.init(gpa),
-            .r = .{ .a = undefined, .opts = opts, .replace = true },
+            .r = .{ .a = undefined, .opts = opts, .replace = true, .key = .local() },
             .top = undefined,
         };
         errdefer self.deinit();
@@ -3563,3 +3586,80 @@ pub const StreamReader = struct {
         return .{ .msg = msg, .body = try readOwned(a, self.in, body_len) };
     }
 };
+
+test "hash flooding: an ordered dictionary is deduplicated in n log n comparisons, first appearance kept" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const n = 4096;
+    // Entry i is the text of ((i / 2) * 1031) % (n / 2): every text twice, side
+    // by side, so a text's code is not the index of its first entry.
+    var bytes: std.ArrayList(u8) = .empty;
+    const offs = try a.alloc(usize, n + 1);
+    offs[0] = 0;
+    for (0..n) |i| {
+        try bytes.print(a, "{d:0>5}", .{((i / 2) * 1031) % (n / 2)});
+        offs[i + 1] = bytes.items.len;
+    }
+    const codes = try a.alloc(u32, n);
+    for (codes, 0..) |*c, i| c.* = @intCast(i);
+
+    const frame: df.Frame = .{
+        .columns = &.{.{ .name = "o", .type = .categorical }},
+        .data = &.{.{ .categorical = .{ .codes = .{ .values = codes }, .dict = .{ .offsets = offs, .bytes = bytes.items }, .ordered = true } }},
+        .len = n,
+    };
+    const stream = try writeStream(gpa, frame, .{});
+    defer gpa.free(stream);
+    test_compares = 0;
+    const back = try readStream(a, stream, .{});
+    // log2(4096) = 12
+    try std.testing.expect(test_compares >= n - 1 and test_compares <= 2 * 12 * n);
+    const c = back.data[0].categorical;
+    try std.testing.expectEqual(@as(usize, n / 2 + 1), c.dict.offsets.len);
+    for (c.codes.values, 0..) |code, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i / 2)), code);
+        const text = c.dict.bytes[c.dict.offsets[code]..c.dict.offsets[code + 1]];
+        try std.testing.expectEqualStrings(bytes.items[offs[i]..offs[i + 1]], text);
+    }
+}
+
+test "reader: an ordered dictionary with a null entry and a repeated one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // pyarrow 26.0.0, `new_stream` of one column: an int8 dictionary array,
+    // indices 0..4, ordered, values ["x", null, "b", "a", "b"].
+    const hex =
+        \\ffffffff980000001000000000000a000c000600050008000a000000000104000c000000080008000000040008000000
+        \\040000000100000014000000100018000800060007000c0010001400100000000000010514000000440000001c000000
+        \\0400000000000000010000006f000a000c000000080007000a000000000000010c00000008000c000800070008000000
+        \\00000001080000000400040004000000ffffffffa800000014000000000000000c0014000600050008000c000c000000
+        \\0002040014000000280000000000000008000a0000000400080000001000000000000a0018000c00040008000a000000
+        \\4c0000001000000005000000000000000000000003000000000000000000000001000000000000000800000000000000
+        \\180000000000000020000000000000000400000000000000000000000100000005000000000000000100000000000000
+        \\1d000000000000000000000001000000010000000200000003000000040000007862616200000000ffffffff88000000
+        \\14000000000000000c0016000600050008000c000c0000000003040018000000080000000000000000000a0018000c00
+        \\040008000a0000003c000000100000000500000000000000000000000200000000000000000000000000000000000000
+        \\000000000000000005000000000000000000000001000000050000000000000000000000000000000001020304000000
+        \\ffffffff00000000
+    ;
+    var clean: [hex.len]u8 = undefined;
+    var len: usize = 0;
+    for (hex) |ch| if (ch != '\n') {
+        clean[len] = ch;
+        len += 1;
+    };
+    var bytes: [hex.len / 2]u8 = undefined;
+    const back = try readStream(a, try std.fmt.hexToBytes(&bytes, clean[0..len]), .{});
+    const c = back.data[0].categorical;
+    try std.testing.expectEqual(@as(usize, 4), c.dict.offsets.len);
+    try std.testing.expectEqualStrings("xba", c.dict.bytes);
+    const want = [_]?[]const u8{ "x", null, "b", "a", "b" };
+    for (want, 0..) |w, r| {
+        const v = back.columnAt(0).get(r);
+        if (w) |t| try std.testing.expectEqualStrings(t, v.text) else try std.testing.expect(v == .null);
+    }
+}

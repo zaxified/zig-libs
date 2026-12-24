@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, fix:** the keydir used `std`'s fixed-seed hash, so keys chosen to collide made `put`, `get` and the replay at `open` cost the square of the key count. It is now keyed SipHash (`keyedhash`, new dependency), the key drawn per store from `Storage.io`, or from addresses when the storage has none. A compaction or merge writes records in log order (data file, offset), not in hash order; the outputs of the same store are the same from run to run. No API change.
 - **2026-12-11** — Added: `Options.preallocate` (default 0, off): reserve space ahead of the active data file and sync appends into it with a data-only sync; about 3x the durable puts per second on NVMe ext4 (`put_sync_100` 0.32x rosedb's time with 1 MiB, 1.0x without). The reservation is cut before a file is sealed and on `close`; after a crash `open` cuts it like any torn tail.
 
 - **2026-11-21** — **BEHAVIOURAL, not breaking:** `FsStorage.allocate` answers `false` and `syncData` falls back to the full `sync` when the file has no kernel descriptor (`EBADF`, the files of a simulated `Io`); before they failed (`AccessDenied` / `Unexpected`). Real files are unaffected.

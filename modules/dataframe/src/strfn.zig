@@ -10,6 +10,7 @@
 //! zig-libs authors (MIT); the engines' and Python's documentation was read, no source.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const regex = @import("knobs.zig").regex;
 const vm = @import("value.zig");
 const fm = @import("frame.zig");
@@ -570,7 +571,7 @@ pub fn splitColumns(a: std.mem.Allocator, f: Frame, spec: SplitSpec) StrError!Fr
 }
 
 fn checkNames(a: std.mem.Allocator, cols: []const Column) StrError!void {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: keyedhash.StringMap(void) = .empty;
     defer seen.deinit(a);
     for (cols) |c| if ((try seen.getOrPut(a, c.name)).found_existing) return error.DuplicateColumn;
 }
@@ -623,7 +624,7 @@ pub fn getDummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) StrError!Fr
     const ci = f.columnIndex(spec.col) orelse return error.NoSuchColumn;
     if (spec.sep.len == 0) return error.BadArgument;
     const src = f.columnAt(ci);
-    var set: std.StringHashMapUnmanaged(void) = .empty;
+    var set: keyedhash.StringMap(void) = .empty;
     defer set.deinit(a);
     for (0..f.len) |ri| {
         const v = src.get(ri);
@@ -653,7 +654,7 @@ pub fn getDummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) StrError!Fr
     const flags = try a.alloc(bool, f.len * width);
     defer a.free(flags);
     @memset(flags, false);
-    var index: std.StringHashMapUnmanaged(usize) = .empty;
+    var index: keyedhash.StringMap(usize) = .empty;
     defer index.deinit(a);
     for (toks, 0..) |tk, k| try index.put(a, tk, k);
     for (0..f.len) |ri| {

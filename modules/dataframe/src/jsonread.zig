@@ -35,6 +35,7 @@
 //! here: they are `jsonshape`'s (RFC 9535 queries, column key paths, depth and work limits).
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const dtype = @import("dtype.zig");
 const value = @import("value.zig");
 const frame_mod = @import("frame.zig");
@@ -534,7 +535,7 @@ const Walk = struct {
     opts: *const JsonReadOptions,
     discover: bool = true,
     names: std.ArrayList([]const u8) = .empty,
-    map: std.StringHashMapUnmanaged(usize) = .empty,
+    map: keyedhash.StringMap(usize) = .empty,
     /// Per column: row + 1 while it is set in the record being read.
     stamp: std.ArrayList(usize) = .empty,
     /// Per column: its entry in `rec`.
@@ -725,7 +726,7 @@ const Walk = struct {
                 _ = try next(&sc);
             }
             if (!found) return error.BadShape;
-            var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+            var seen_names: keyedhash.StringMap(void) = .empty;
             defer seen_names.deinit(w.a);
             for (names.items) |n| if ((try seen_names.getOrPut(w.a, n)).found_existing) return error.BadShape;
             w.split_names = names.items;
@@ -901,7 +902,7 @@ const Node = struct {
     /// Its objects' keys, in first-seen order, and their nodes.
     names: std.ArrayList([]const u8) = .empty,
     fields: std.ArrayList(u32) = .empty,
-    map: std.StringHashMapUnmanaged(u32) = .empty,
+    map: keyedhash.StringMap(u32) = .empty,
     /// Per field: the object it was last set in (repeats and gaps).
     stamp: std.ArrayList(u64) = .empty,
 
@@ -1287,7 +1288,7 @@ fn decodeMapColumn(a: std.mem.Allocator, src: frame_mod.ColumnData, rows: usize,
     var vs: std.ArrayList(Value) = .empty;
     var valid: std.ArrayList(u64) = .empty;
     var nulls: usize = 0;
-    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    var seen: keyedhash.StringMap(usize) = .empty;
     for (0..rows) |ri| {
         const cell = src.get(ri);
         const w = ri / 64;

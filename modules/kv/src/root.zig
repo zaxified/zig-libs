@@ -77,6 +77,7 @@
 //! lock is exclusive-only). The v0 keydir is an unordered hash map.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const clock_lib = @import("clock");
 const Allocator = std.mem.Allocator;
 
@@ -95,7 +96,7 @@ pub const meta = .{
     // blocked by a writer's fsync — see the module doc.
     .concurrency = .threadsafe,
     .model_after = "Bitcask / LMDB / xitdb; reliability = TigerBeetle VOPR",
-    .deps = .{"clock"}, // std + clock
+    .deps = .{ "clock", "keyedhash" }, // std + clock
 };
 
 pub const SimStorage = @import("sim.zig").SimStorage;
@@ -1265,6 +1266,10 @@ pub const BatchError = MutateError || error{
     BatchTooLarge,
 };
 
+fn emptyKeydir(store: Storage) keyedhash.StringMap(Db.Entry) {
+    return if (store.io) |io| .initKey(.random(io)) else .empty;
+}
+
 /// Embedded crash-consistent KV store. See the module doc for the durability
 /// contract, the corruption policy and the v0 concurrency model.
 pub const Db = struct {
@@ -1303,7 +1308,10 @@ pub const Db = struct {
     /// Handle of the held `<path>.lock` sidecar, or null with
     /// `LockPolicy.none`. Closing it releases the advisory lock.
     lock_file: ?Storage.Handle,
-    keydir: std.StringHashMapUnmanaged(Entry),
+    /// Hashed under a key of this `Db` (random from `Storage.io`, else from
+    /// addresses), never written to disk: callers often pass keys from the
+    /// network, and a data file can be somebody else's.
+    keydir: keyedhash.StringMap(Entry),
     /// Bytes occupied by overwritten/deleted records, all files (compaction
     /// would reclaim this much).
     dead_bytes: u64,
@@ -1412,7 +1420,7 @@ pub const Db = struct {
             .manifest_tmp = undefined,
             .lock_path = undefined,
             .lock_file = null,
-            .keydir = .empty,
+            .keydir = emptyKeydir(store),
             .dead_bytes = 0,
             .poisoned = false,
             .lock = .{ .io = store.io },
@@ -1563,7 +1571,7 @@ pub const Db = struct {
         self.freeFiles();
         self.freeKeydir();
         self.files = .empty;
-        self.keydir = .empty;
+        self.keydir = emptyKeydir(self.store);
         self.multi = false;
         self.next_file_id = 1;
         self.dead_bytes = 0;
@@ -3034,8 +3042,9 @@ pub const Db = struct {
 
         var new_end: u64 = header_len;
         var live_bytes: u64 = 0;
-        var it = self.keydir.iterator();
-        while (it.next()) |kv| {
+        const ordered = try self.inLogOrder();
+        defer self.gpa.free(ordered);
+        for (ordered) |kv| {
             const e = kv.value_ptr;
             if (!e.liveAt(now)) {
                 try expired.append(self.gpa, kv.key_ptr.*);
@@ -3177,8 +3186,9 @@ pub const Db = struct {
         defer if (!swapped) for (outs.items) |df| self.dropPending(df.id);
         try self.startOutput(&outs);
 
-        var it = self.keydir.iterator();
-        while (it.next()) |kv| {
+        const ordered = try self.inLogOrder();
+        defer self.gpa.free(ordered);
+        for (ordered) |kv| {
             const e = kv.value_ptr;
             if (!e.liveAt(now)) {
                 try expired.append(self.gpa, kv.key_ptr.*);
@@ -3317,6 +3327,24 @@ pub const Db = struct {
     }
 
     // ── internals ───────────────────────────────────────────────────────────
+
+    const KeydirEntry = keyedhash.StringMap(Entry).Map.Entry;
+
+    /// The keydir's entries by data file and offset. A compaction writes them
+    /// in this order: the keydir's own order follows a per-store random hash
+    /// key, and what reaches the storage must not.
+    fn inLogOrder(self: *Db) Allocator.Error![]KeydirEntry {
+        const out = try self.gpa.alloc(KeydirEntry, self.keydir.count());
+        var it = self.keydir.iterator();
+        for (out) |*slot| slot.* = it.next().?;
+        std.sort.pdq(KeydirEntry, out, {}, struct {
+            fn less(_: void, a: KeydirEntry, b: KeydirEntry) bool {
+                if (a.value_ptr.file.id != b.value_ptr.file.id) return a.value_ptr.file.id < b.value_ptr.file.id;
+                return a.value_ptr.off < b.value_ptr.off;
+            }
+        }.less);
+        return out;
+    }
 
     fn freeKeydir(self: *Db) void {
         var it = self.keydir.keyIterator();
@@ -9870,4 +9898,40 @@ test "mutation 2026-11-25: FsStorage allocate on a handle with no kernel descrip
     fs.files[h] = f;
     defer fs.files[h] = real;
     try testing.expect(!try st.allocate(h, 4096));
+}
+
+test "hash flooding: keys chosen to collide stay cheap, live and on replay" {
+    const gpa = testing.allocator;
+    var sim = SimStorage.init(gpa);
+    defer sim.deinit();
+    const n = 2000;
+    // Keys that share the low 12 bits of the unseeded Wyhash the keydir used.
+    const keys = try gpa.alloc([8]u8, n);
+    defer gpa.free(keys);
+    var have: usize = 0;
+    var i: u64 = 0;
+    while (have < n) : (i += 1) {
+        var key: [8]u8 = undefined;
+        var x = i;
+        for (&key) |*c| {
+            c.* = 'a' + @as(u8, @intCast(x % 26));
+            x /= 26;
+        }
+        if (std.hash.Wyhash.hash(0, &key) & 0xfff != 0) continue;
+        keys[have] = key;
+        have += 1;
+    }
+    keyedhash.test_compares = 0;
+    {
+        var db = try Db.open(gpa, sim.storage(), "db", .{});
+        defer db.close();
+        for (keys) |*key| try db.put(key, "v");
+        try testing.expectEqual(@as(usize, n), db.count());
+    }
+    var db = try Db.open(gpa, sim.storage(), "db", .{});
+    defer db.close();
+    for (keys) |*key| try testing.expect(db.exists(key));
+    // One lookup of each per replay and per `exists`; one chain would take
+    // about n^2 / 2.
+    try testing.expect(keyedhash.test_compares >= n and keyedhash.test_compares < 4 * n);
 }

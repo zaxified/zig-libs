@@ -8,6 +8,7 @@
 //! with one exception: a room that was encrypted stays so.
 
 const std = @import("std");
+const keyedhash = @import("keyedhash");
 const matrix_json = @import("matrix-json");
 const sync = @import("sync.zig");
 
@@ -35,14 +36,21 @@ const StateKey = struct {
     kind: []const u8,
     key: []const u8,
 
+    /// Keyed: event types and state keys are what the server, and through it
+    /// any member, chooses.
     const Context = struct {
-        pub fn hash(_: Context, k: StateKey) u64 {
-            var h: std.hash.Wyhash = .init(k.kind.len);
+        key: keyedhash.Key,
+
+        pub fn hash(self: Context, k: StateKey) u64 {
+            var h = self.key.hasher();
+            const len: u64 = k.kind.len;
+            h.update(std.mem.asBytes(&len));
             h.update(k.kind);
             h.update(k.key);
-            return h.final();
+            return h.finalInt();
         }
         pub fn eql(_: Context, a: StateKey, b: StateKey) bool {
+            keyedhash.countCompare();
             return std.mem.eql(u8, a.kind, b.kind) and std.mem.eql(u8, a.key, b.key);
         }
     };
@@ -53,7 +61,7 @@ pub const Room = struct {
     id: []const u8,
     membership: Membership,
     /// User ID → member. Those who left stay, so that their messages keep a name.
-    members: std.StringArrayHashMapUnmanaged(Member) = .empty,
+    members: keyedhash.StringArrayMap(Member) = .empty,
     /// Algorithm of `m.room.encryption`. Once set it never becomes null: a
     /// message for this room must not be sent in clear whatever the server says
     /// later. Empty: encrypted with an algorithm the event did not name. An
@@ -74,9 +82,9 @@ pub const Room = struct {
     invited_count: ?u64 = null,
     heroes: ?[]const []const u8 = null,
     /// Content of the current state events, as JSON text.
-    state: std.HashMapUnmanaged(StateKey, []const u8, StateKey.Context, std.hash_map.default_max_load_percentage) = .empty,
+    state: std.HashMap(StateKey, []const u8, StateKey.Context, std.hash_map.default_max_load_percentage),
     /// Folded display name → how many present members use it.
-    names: std.StringHashMapUnmanaged(usize) = .empty,
+    names: keyedhash.StringMap(usize) = .empty,
 
     /// Content of a state event other than `m.room.member`, or null (also for
     /// content that was not valid JSON text to begin with).
@@ -307,7 +315,7 @@ pub const Room = struct {
         // `apply` keeps members apart.
         if (std.mem.eql(u8, kind, "m.room.member")) return error.Corrupt;
         if (r.state.contains(.{ .kind = kind, .key = key })) return error.Corrupt;
-        try r.state.ensureUnusedCapacity(r.gpa, 1);
+        try r.state.ensureUnusedCapacity(1);
         const k = try r.gpa.dupe(u8, kind);
         errdefer r.gpa.free(k);
         const kk = try r.gpa.dupe(u8, key);
@@ -321,7 +329,7 @@ pub const Room = struct {
     fn deinit(r: *Room) void {
         r.clearState();
         r.members.deinit(r.gpa);
-        r.state.deinit(r.gpa);
+        r.state.deinit();
         r.names.deinit(r.gpa);
         if (r.encryption) |e| r.gpa.free(e);
         if (r.prev_batch) |p| r.gpa.free(p);
@@ -430,7 +438,7 @@ pub const Room = struct {
         }
         const text = try std.json.Stringify.valueAlloc(r.gpa, e.content, .{});
         errdefer r.gpa.free(text);
-        const slot = try r.state.getOrPut(r.gpa, .{ .kind = e.kind, .key = key });
+        const slot = try r.state.getOrPut(.{ .kind = e.kind, .key = key });
         if (slot.found_existing) {
             r.gpa.free(slot.value_ptr.*);
         } else {
@@ -483,7 +491,7 @@ pub const Room = struct {
         const slot = try r.names.getOrPut(r.gpa, name);
         if (!slot.found_existing) {
             slot.key_ptr.* = r.gpa.dupe(u8, name) catch |err| {
-                r.names.removeByPtr(slot.key_ptr);
+                r.names.map.removeByPtr(slot.key_ptr);
                 return err;
             };
             slot.value_ptr.* = 0;
@@ -496,7 +504,7 @@ pub const Room = struct {
         slot.value_ptr.* -= 1;
         if (slot.value_ptr.* != 0) return;
         const key = slot.key_ptr.*;
-        r.names.removeByPtr(slot.key_ptr);
+        r.names.map.removeByPtr(slot.key_ptr);
         r.gpa.free(key);
     }
 
@@ -679,7 +687,7 @@ pub const Rooms = struct {
     gpa: Allocator,
     own_user_id: []const u8,
     /// Room ID → room, in the order they came.
-    map: std.StringArrayHashMapUnmanaged(*Room) = .empty,
+    map: keyedhash.StringArrayMap(*Room) = .empty,
     /// `next_batch` of the last response applied: the `since` of the next request.
     next_batch: ?[]const u8 = null,
 
@@ -772,8 +780,34 @@ pub const Rooms = struct {
         try s.map.ensureUnusedCapacity(s.gpa, 1);
         const r = try s.gpa.create(Room);
         errdefer s.gpa.destroy(r);
-        r.* = .{ .gpa = s.gpa, .id = try s.gpa.dupe(u8, room_id), .membership = membership };
+        r.* = .{ .gpa = s.gpa, .id = try s.gpa.dupe(u8, room_id), .membership = membership, .state = .initContext(s.gpa, .{ .key = .local() }) };
         s.map.putAssumeCapacityNoClobber(r.id, r);
         return r;
     }
 };
+
+test "hash flooding: user IDs, state keys and display names chosen to collide stay cheap" {
+    const gpa = std.testing.allocator;
+    var s: Rooms = try .init(gpa, "@me:example.org");
+    defer s.deinit();
+    const r = try s.room("!r:example.org", .joined);
+    const n = 2000;
+    keyedhash.test_compares = 0;
+    var have: usize = 0;
+    var i: u64 = 0;
+    var buf: [32]u8 = undefined;
+    while (have < n) : (i += 1) {
+        const name = try std.mem.print(&buf, "n{d}", .{i});
+        // One probe chain under the unseeded Wyhash the name table used.
+        if (std.hash.Wyhash.hash(0, name) & 0xfff != 0) continue;
+        try r.countName(name);
+        // `countName` owns a copy of a new name.
+        have += 1;
+    }
+    for (0..n) |k| {
+        const user = try std.mem.print(&buf, "@u{d}:x", .{k});
+        try std.testing.expect(!r.members.contains(user));
+    }
+    try std.testing.expectEqual(@as(u32, n), r.names.count());
+    try std.testing.expect(keyedhash.test_compares < n);
+}

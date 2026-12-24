@@ -17,7 +17,8 @@ m=modules
 zig build-exe -OReleaseSafe -fllvm --cache-dir "$w/zc" -femit-bin="$w/bin/kvtree" \
   --dep kvtree -Mroot="$here/kvtree/corrupt.zig" \
   --dep kv --dep crc32 -Mkvtree=$m/kvtree/src/root.zig \
-  -Mkv=$m/kv/src/root.zig -Mcrc32=$m/crc32/src/root.zig
+  --dep clock --dep keyedhash -Mkv=$m/kv/src/root.zig -Mcrc32=$m/crc32/src/root.zig \
+  -Mclock=$m/clock/src/root.zig -Mkeyedhash=$m/keyedhash/src/root.zig
 (cd "$here/bbolt" && GOPROXY=off GOFLAGS=-mod=readonly go build -o "$w/bin/bbolt" .)
 gcc -O2 -Wall -o "$w/bin/lmdb" "$here/lmdb/main.c" /usr/lib/x86_64-linux-gnu/liblmdb.so.0
 for s in kvtree bbolt lmdb; do

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **SECURITY, fix:** topic levels, Shared Subscription group names or Subscription Identifiers chosen to collide in `std`'s fixed hash made SUBSCRIBE and PUBLISH cost the square of their number under the broker lock (anonymous clients too when no `authenticateFn` is set). These tables now use keyed SipHash (`keyedhash`, new dependency); `TcpServer.init` gives a broker without subscriptions a random key, under the broker lock. No API change.
 - **2026-12-14** — **Fix, SECURITY (broker): a take-over closed the old connection's transport under the registry spinlock.** On an `Io` that runs several tasks on one thread the close could suspend its task with the lock held, and the next task to want it spun on the thread the holder needed: the broker stopped. The transport is now closed after the lock is released, for 3.1.1 as for 5.0 (which is told DISCONNECT 0x8E first). NO API CHANGE.
   A client taking over a session could stop the broker on an `Io` that runs several tasks on one thread.
   Affected: tags v0.1.0 to 2026-12-11.

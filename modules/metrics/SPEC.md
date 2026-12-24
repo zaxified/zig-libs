@@ -260,6 +260,7 @@ network policy) rather than gating the whole router with `.all`.
 
 ## Backlog / deferred
 
+- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** The set of label values already emitted holds what the samples carry; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
 None open.
 
 ## Fuzzing

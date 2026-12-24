@@ -546,7 +546,7 @@ pub const StreamReader = struct {
         var arena: std.heap.ArenaAllocator = .init(alloc);
         defer arena.deinit();
         const fields = (try self.nextFieldsOpts(buf, arena.allocator(), .{})) orelse return null;
-        return try Header.init(alloc, fields);
+        return try Header.initKeyed(alloc, fields, .random(self.chunks.io));
     }
 };
 

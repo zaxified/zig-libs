@@ -573,3 +573,7 @@ Go. The card's `**Performance:**` line carries the figures and is authoritative.
 - **A cache for `crl.parse` across candidate attempts.** It needs an owner and an invalidation rule across candidates (a new API surface); the work is linear in the CRL per attempt and attempts are budgeted. The cost is not measured.
 - **`extensions.parseElement` on the shared `asn1ber` reader.** It is a bounds guard in front of std's `std.crypto.Certificate.der.Element.parse`, so it has to read a length exactly as std does (`0x80` as a zero-octet long form, the identifier octet opaque, at most four length octets, u32 offsets); no `asn1ber` policy reads lengths that way, and a guard that disagrees with the parser it guards would let through what it exists to stop.
 - **Caching `Memo` past 12 certificates** — a chain over 12 certificates is not a Web PKI shape (Go bounds a verification at 100 signature checks, Go `maxChainSignatureChecks`), the cost past the cap is a linear re-run of `parseShape` per scan, and raising `cap` only moves the cliff.
+
+## Backlog / deferred
+
+- **Open (2026-12-23): a map hashed by std's unseeded Wyhash.** Policy processing keys maps by the policy OIDs of a peer's certificate; if the keys can be chosen from outside, colliding ones make it quadratic. To do: move it to `keyedhash`, or state the bound (`scripts/checks/hash-maps-allow.tsv`).
