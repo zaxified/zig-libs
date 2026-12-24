@@ -911,6 +911,10 @@ kept their size, so the place of the code in the binary is the likely cause; tha
 
 - **A pseudo-header in a trailer section over HTTP/2 is dropped** (2026-12-23): RFC 9113 section 8.1 calls such a request
   malformed, so it should be a stream error (PROTOCOL_ERROR). `http3` does that already.
+- **No clock on an HTTP/2 request body** (2026-12-23): `h2_server` has no counterpart to `body_timeout`. A request whose
+  body stands still for ever holds its stream, and its handler if one reads it, until the read timeout of the connection
+  or `Dispatcher.stall_timeout_ms` ends the wait; other traffic on the connection keeps the first from running out. The
+  same for a response left open whose request never ends.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a
