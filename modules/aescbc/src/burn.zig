@@ -8,6 +8,8 @@
 //! burn. Copied from `hpke/src/burn.zig` (`stack` and `run` identical in
 //! every module).
 
+const builtin = @import("builtin");
+
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
     // Volatile 16-byte vector stores (`secureZero` is a volatile byte memset,
@@ -37,27 +39,49 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// Measured in ReleaseFast (`stackprobe_test.zig`): the one-shot
 /// AES-256 decrypt dirties 959 B (512 left residue to 959 B); was 4 KiB, a
 /// first guess that cost ~80 ns per call.
-pub const cbc_burn = if (soft) soft_burn else 1024;
+///
+/// A build for size leaves much more behind where AES-256 is decrypted: std's
+/// `AesDecryptCtx.decryptWide` (eight blocks at a time, unrolled by std) is
+/// inlined into the body and its block arrays are not reduced to registers there.
+/// On x86_64 ReleaseSmall the frame of `decrypt`'s body alone is 2.4 KiB.
+/// Measured (Zig 0.17.1,
+/// 2026-12-24, AES in hardware): the deepest octet below the burn's top that the
+/// body leaves without any burn, on 1000 or 1024 octets:
+///
+/// | AES-256 | x86_64 Small | arm64 Small | arm64 Fast |
+/// |---|--:|--:|--:|
+/// | `decrypt` | 3392 | 4208 | 928 |
+/// | `decryptCts` | 4064 | 4864 | 1120 |
+/// | `CtsDecryptor.decrypt` | 3697 | 4512 | 784 |
+/// | `Decryptor.update` | 3040 | 3856 | 593 |
+///
+/// (arm64 is Cortex-A72.) So a build for size clears 6 or 7 KiB, at least 1.4
+/// times the deepest, and arm64 ReleaseFast clears 1.5 KiB in `decrypt`, where
+/// 1 KiB was only 1.1 times the deepest. The other builds keep the sizes below,
+/// which are not this table's.
+pub const cbc_burn = if (soft) soft_burn else if (small) 6 * 1024 else if (arm_fast) 1536 else 1024;
 
 /// `Encryptor`/`Decryptor` `initInto`: the key schedule alone (measured clean
-/// at 512 B).
-pub const schedule_burn = if (soft) soft_burn else 512;
+/// at 512 B). A build for size runs `aesct`'s frames below this one and left
+/// round-key octets past 512 B in the `initInto` probes (needles 719 to 735 B
+/// below the region top, x86_64 ReleaseSmall, 2026-12-24), so 1.5 KiB there.
+pub const schedule_burn = if (soft) soft_burn else if (small) 1536 else 512;
 
 /// `Encryptor`/`Decryptor` `update`: the block loop over round keys held in
 /// the caller's struct (no key bytes in this frame, only plaintext blocks;
 /// measured clean at 512 B,, on the native CPU; at CI's
 /// `-Dcpu=x86_64_v3+aes+pclmul+adx` `Decryptor(Aes256).update` reaches 719 B
 /// from a burn top of 175 B, -- hence 1 KiB).
-pub const update_burn = if (soft) soft_burn else 1024;
+pub const update_burn = if (soft) soft_burn else if (small) 6 * 1024 else 1024;
 
 /// `encryptCts`/`decryptCts`: the one-shot body plus the stolen tail's two
 /// blocks (decryptCts measured 1359 B deep at a 1024 B burn).
-pub const cts_burn = if (soft) soft_burn else 1536;
+pub const cts_burn = if (soft) soft_burn else if (small) 7 * 1024 else 1536;
 
 /// `CtsEncryptor`/`CtsDecryptor` `encrypt`/`decrypt`: `cts_burn` minus the key
 /// schedule (the schedule lives in the caller's struct): the body plus the
 /// stolen tail's two blocks; sized by `stackprobe_test.zig`.
-pub const cts_keyed_burn = if (soft) soft_burn else 1024;
+pub const cts_keyed_burn = if (soft) soft_burn else if (small) 7 * 1024 else 1024;
 
 /// std's software AES backend (bitsliced rounds, packed keys in the context:
 /// 15 x 256 B for AES-256), the same test as `aesct.soft_backend`. There the
@@ -67,3 +91,5 @@ pub const cts_keyed_burn = if (soft) soft_burn else 1024;
 /// hardware keeps the tight sizes.
 const soft = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
 const soft_burn = 24 * 1024;
+const small = builtin.mode == .small;
+const arm_fast = builtin.cpu.arch == .aarch64 and builtin.mode == .fast;
