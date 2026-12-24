@@ -889,9 +889,6 @@ the move, and a server that only speaks HTTP/2 did not grow.
 
 ## Backlog / deferred
 
-- **A streamed body HTTP/2 has no memory for** (2026-12-23, by reading): the handler's read fails, but
-  if the handler ignores that and answers, the head goes out and the stream gets neither an end nor a reset. Over a
-  session without `pump` the core resets it (`finishJob`); HTTP/2 kept its octets.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a

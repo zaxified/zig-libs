@@ -26,6 +26,11 @@ const Probe = struct {
     /// The handler is about to read; the client's octets wait for it.
     reading: std.atomic.Value(u32) = .init(0),
     done: std.atomic.Value(u32) = .init(0),
+    starve: ?*Starve = null,
+    /// What the handler found after `end` had refused the status.
+    must_close: bool = false,
+    /// Allocations `Starve` refused.
+    refused: u32 = 0,
 
     fn onError(ctx: ?*anyopaque, _: Server.ErrorKind, _: ?anyerror, status: u16, _: ?std.Io.net.IpAddress) void {
         const p: *Probe = @ptrCast(@alignCast(ctx.?));
@@ -63,8 +68,19 @@ const Probe = struct {
         } else if (std.mem.eql(u8, what, "/end")) {
             rw.setStatus(101);
             rw.end() catch {};
+            p.must_close = rw.connectionMustClose();
             rw.setStatus(200);
             rw.writeAll("x") catch {};
+        } else if (std.mem.eql(u8, what, "/then-upgrade")) {
+            rw.setStatus(101);
+            rw.commitHead() catch {};
+            rw.upgrade("x-proto") catch {};
+        } else if (std.mem.eql(u8, what, "/upgraded")) {
+            try rw.upgrade("x-proto");
+            // Nothing is left to send, and saying so is not a failure.
+            try rw.end();
+        } else if (std.mem.eql(u8, what, "/read")) {
+            _ = try req.reader().discardRemaining();
         } else if (std.mem.eql(u8, what, "/detach")) {
             rw.setStatus(101);
             rw.detach();
@@ -85,6 +101,17 @@ const Probe = struct {
             return error.Boom;
         } else if (std.mem.eql(u8, what, "/unread")) {
             try rw.writeAll("enough");
+        } else if (std.mem.startsWith(u8, what, "/starve")) {
+            p.starve.?.armed.store(true, .release);
+            p.reading.store(1, .release);
+            var failed = false;
+            _ = req.reader().discardRemaining() catch {
+                failed = true;
+            };
+            if (!failed) return error.NotStarved;
+            if (std.mem.eql(u8, what, "/starve-204")) rw.setStatus(204);
+            if (std.mem.eql(u8, what, "/starve-propagate")) return error.ReadFailed;
+            if (std.mem.eql(u8, what, "/starve")) try rw.writeAll("fine");
         } else {
             try rw.writeAll("ok");
         }
@@ -92,13 +119,14 @@ const Probe = struct {
 };
 
 /// The paths whose handler sets a 1xx status by hand.
-const interim = [_][]const u8{ "/write", "/bare", "/propagate", "/swallow", "/flush", "/commit", "/end", "/detach", "/detach-body", "/trailers" };
+const interim = [_][]const u8{ "/write", "/bare", "/propagate", "/swallow", "/flush", "/commit", "/end", "/detach", "/detach-body", "/trailers", "/then-upgrade" };
 
 // ── HTTP/1.1 ────────────────────────────────────────────────────────────────
 
 fn overH1(p: *Probe, max_body: ?u64, wire: []const u8, out: *Writer) void {
     var in: Reader = .fixed(wire);
-    var head_buf: [1024]u8 = undefined;
+    var head_buf: [16 * 1024]u8 = undefined;
+    var gunzip_scratch: Server.GunzipScratch = undefined;
     var body_buf: [256]u8 = undefined;
     var response_buf: [64]u8 = undefined;
     var chunk_buf: [128]u8 = undefined;
@@ -107,6 +135,8 @@ fn overH1(p: *Probe, max_body: ?u64, wire: []const u8, out: *Writer) void {
         .handler = Probe.handler,
         .context = p,
         .max_body_bytes = max_body,
+        .max_decompressed_request_bytes = 2,
+        .max_request_line_bytes = 12_000,
         .on_error = Probe.onError,
         .on_error_ctx = p,
     }, &in, out, .{
@@ -115,12 +145,34 @@ fn overH1(p: *Probe, max_body: ?u64, wire: []const u8, out: *Writer) void {
         .response_body = &response_buf,
         .chunk = &chunk_buf,
         .trailers = &trailer_buf,
+        .gunzip = &gunzip_scratch,
     });
 }
 
 test "h1: the server's own answer to HEAD has the head of the answer and no content" {
     const Case = struct { wire: []const u8, status: []const u8, reason: []const u8, max_body: ?u64 = null, text: bool = false };
+    const long: [13_000]u8 = @splat('a');
+    var long_path: [9_100]u8 = undefined;
+    var long_line: [13_100]u8 = undefined;
+    const too_long_path = try std.mem.print(&long_path, "HEAD /{s} HTTP/1.1\r\nHost: t\r\n\r\n", .{long[0..9_000]});
+    const too_long_line = try std.mem.print(&long_line, "HEAD /{s} HTTP/1.1\r\nHost: t\r\n\r\n", .{&long});
+    const gzipped = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x01\x05\x00\xfa\xffhello\x86\xa6\x10\x36\x05\x00\x00\x00";
+    const bad = "Bad Request";
     for ([_]Case{
+        .{ .wire = too_long_path, .status = "414", .reason = "URI Too Long" },
+        // Over the request line bound, which is checked before the line is read.
+        .{ .wire = too_long_line, .status = "414", .reason = "URI Too Long", .text = true },
+        .{ .wire = "HEAD / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD x HTTP/1.1\r\nHost: t\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD ftp://t/ HTTP/1.1\r\nHost: t\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD http:/// HTTP/1.1\r\nHost: t\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD http://a/ HTTP/1.1\r\nHost: b\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD /%00 HTTP/1.1\r\nHost: t\r\n\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD /read HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", .status = "400", .reason = bad },
+        .{ .wire = "HEAD /read HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", .status = "413", .reason = "Content Too Large", .max_body = 8 },
+        .{ .wire = "HEAD /read HTTP/1.1\r\nHost: t\r\nContent-Encoding: gzip\r\nContent-Length: 28\r\n\r\n" ++ gzipped, .status = "413", .reason = "Content Too Large" },
         .{ .wire = "HEAD / HTTP/1.1\r\n\r\n", .status = "400", .reason = "Bad Request" },
         .{ .wire = "HEAD * HTTP/1.1\r\nHost: t\r\n\r\n", .status = "400", .reason = "Bad Request" },
         .{ .wire = "HEAD / HTTP/1.1\r\nHost: t\r\nContent-Encoding: br\r\nContent-Length: 1\r\n\r\nx", .status = "415", .reason = "Unsupported Media Type" },
@@ -175,6 +227,8 @@ const Staged = struct {
     parts: []const Part,
     at: usize = 0,
     off: usize = 0,
+    /// Milliseconds spent waiting for flags.
+    waited: u32 = 0,
     reader: Reader,
 
     fn init(parts: []const Part, buffer: []u8) Staged {
@@ -185,7 +239,13 @@ const Staged = struct {
         const s: *Staged = @alignCast(@fieldParentPtr("reader", r));
         while (s.at < s.parts.len) {
             const part = s.parts[s.at];
-            if (part.after) |flag| while (flag.load(.acquire) == 0) std.Thread.yield() catch {};
+            if (part.after) |flag| while (flag.load(.acquire) == 0) {
+                // A flag that never comes ends the input, and the test fails
+                // on what it sees instead of hanging.
+                if (s.waited == 10_000) return error.EndOfStream;
+                s.waited += 1;
+                testing.io.sleep(.fromMilliseconds(1), .awake) catch return error.ReadFailed;
+            };
             if (s.off == part.bytes.len) {
                 s.at += 1;
                 s.off = 0;
@@ -214,6 +274,41 @@ const Threads = struct {
     fn join(t: *Threads) void {
         for (t.list.items) |th| th.join();
         t.list.deinit(testing.allocator);
+    }
+};
+
+/// Refuses the block a 9 000-octet request body is collected in, once armed.
+/// The connection's receive buffer grows the same way, so the client fills it
+/// past that size before the request (a frame of an unknown type, which is
+/// ignored: RFC 9113 §4.1).
+/// `refused` says that it was asked for: without that a test passes or fails on
+/// whatever else happens to want as much.
+const Starve = struct {
+    armed: std.atomic.Value(bool) = .init(false),
+
+    refused: std.atomic.Value(u32) = .init(0),
+
+    const size = 16384;
+
+    fn allocator(s: *Starve) Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *Starve = @ptrCast(@alignCast(ctx));
+        if (len == size and alignment == .@"1" and s.armed.load(.acquire)) {
+            _ = s.refused.fetchAdd(1, .monotonic);
+            return null;
+        }
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, alignment, len, ra);
+    }
+    fn remap(_: *anyopaque, m: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, alignment, len, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, alignment, ra);
     }
 };
 
@@ -289,6 +384,9 @@ fn overH2(p: *Probe, send: Send, threaded: bool) !Seen {
     var first: std.ArrayList(u8) = .empty;
     try first.appendSlice(a, h2.preface);
     try h2.encodeSettings(a, &first, .{});
+    // 12 000 octets of type 0xfa on stream 0.
+    try first.appendSlice(a, &.{ 0, 0x2e, 0xe0, 0xfa, 0, 0, 0, 0, 0 });
+    try first.appendNTimes(a, 0, 12_000);
     var block: std.ArrayList(u8) = .empty;
     try enc.encodeBlock(&[_]F{
         .{ .name = ":method", .value = send.method },
@@ -303,6 +401,9 @@ fn overH2(p: *Probe, send: Send, threaded: bool) !Seen {
     var last: std.ArrayList(u8) = .empty;
     try h2.encodePing(a, &last, .{ 1, 2, 3, 4, 5, 6, 7, 8 }, false);
 
+    var starve: Starve = .{};
+    p.starve = &starve;
+    defer p.starve = null;
     var threads: Threads = .{};
     defer threads.join();
     var opts: h2_server.Options = .{
@@ -313,7 +414,8 @@ fn overH2(p: *Probe, send: Send, threaded: bool) !Seen {
         .max_body_bytes = send.max_body orelse 1 << 20,
         .stream_request = struct {
             fn open(_: ?*anyopaque, preview: h2_server.RequestPreview) bool {
-                return std.mem.eql(u8, preview.path(), "/late") or std.mem.eql(u8, preview.path(), "/unread");
+                return std.mem.startsWith(u8, preview.path(), "/starve") or
+                    std.mem.eql(u8, preview.path(), "/late") or std.mem.eql(u8, preview.path(), "/unread");
             }
         }.open,
     };
@@ -330,8 +432,27 @@ fn overH2(p: *Probe, send: Send, threaded: bool) !Seen {
     var in: Staged = .init(&parts, &buffer);
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+    h2_server.serve(starve.allocator(), opts, &in.reader, &out.writer);
+    p.refused = starve.refused.load(.monotonic);
     return Seen.of(out.written());
+}
+
+test "h1: upgrade sends its 101, and end after it is not a failure" {
+    var p: Probe = .{};
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    overH1(&p, null, "GET /upgraded HTTP/1.1\r\nHost: t\r\n\r\n", &out.writer);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "HTTP/1.1 101 "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "HTTP/1.1 "));
+    try testing.expectEqual(@as(u32, 0), p.errors.load(.monotonic));
+}
+
+test "h1: a response whose status was refused says the connection closes" {
+    var p: Probe = .{};
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    overH1(&p, null, "GET /end HTTP/1.1\r\nHost: t\r\n\r\n", &out.writer);
+    try testing.expect(p.must_close);
 }
 
 test "h2: the server's own answer to HEAD ends with its head, content-length included" {
@@ -380,5 +501,35 @@ test "h2: a response that fails while the request still arrives resets the strea
         const unread = try overH2(&q, .{ .method = "POST", .path = "/unread", .complete = false }, threaded);
         try testing.expect(unread.end);
         try unread.expectResets(&.{.no_error});
+    }
+}
+
+test "h2: a streamed body there is no memory for: the response gets an end or a reset, whatever the handler does" {
+    const body: [9000]u8 = @splat('b');
+    const Case = struct { path: []const u8, status: []const u8, end: bool, reset: h2.ErrorCode };
+    for ([_]bool{ false, true }) |threaded| for ([_]Case{
+        .{ .path = "/starve", .status = "200", .end = false, .reset = .internal_error },
+        // The answer was complete: nothing is wrong with it, only the request
+        // is not wanted any more.
+        .{ .path = "/starve-204", .status = "204", .end = true, .reset = .no_error },
+        .{ .path = "/starve-propagate", .status = "500", .end = true, .reset = .no_error },
+    }) |c| {
+        errdefer std.debug.print("path {s}, threaded {}\n", .{ c.path, threaded });
+        var p: Probe = .{};
+        const seen = try overH2(&p, .{ .method = "POST", .path = c.path, .complete = false, .body = &body }, threaded);
+        try testing.expectEqual(@as(u32, 1), p.refused);
+        try testing.expectEqualStrings(c.status, &seen.status);
+        try testing.expectEqual(c.end, seen.end);
+        try seen.expectResets(&.{c.reset});
+    };
+}
+
+test "h2: no frame on a stream the peer reset" {
+    for ([_]bool{ false, true }) |threaded| {
+        errdefer std.debug.print("threaded {}\n", .{threaded});
+        var p: Probe = .{};
+        const seen = try overH2(&p, .{ .method = "POST", .path = "/starve", .complete = false, .reset = true }, threaded);
+        try testing.expectEqual(@as(u32, 0), seen.heads);
+        try seen.expectResets(&.{});
     }
 }
