@@ -12197,3 +12197,42 @@ test "hash flooding: topic levels and group names chosen to collide stay cheap" 
     try testing.expectEqual(@as(usize, 0), idx.nodes);
     try testing.expect(keyedhash.test_compares >= 2 * n and keyedhash.test_compares < 8 * n);
 }
+
+test "TcpServer.init draws the tries' key only for a broker that holds no subscription" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    for ([_][]const u8{ "job/a", "$share/g/job/a" }) |filter| {
+        var b = Broker.init(testing.allocator, .{});
+        defer b.deinit();
+        const before = b.index.ctx.key.bytes;
+        _ = TcpServer.init(io, &b);
+        const drawn = b.index.ctx.key.bytes;
+        try testing.expect(!std.mem.eql(u8, &before, &drawn));
+        try testing.expectEqualSlices(u8, &drawn, &b.shared_index.ctx.key.bytes);
+
+        var tt = TestTransport{};
+        const conn = try connectClient(&b, &tt, "c", 60, 0);
+        try feedSubscribe(&b, conn, 1, &.{.{ .filter = filter }});
+        _ = TcpServer.init(io, &b);
+        try testing.expectEqualSlices(u8, &drawn, &b.index.ctx.key.bytes);
+    }
+}
+
+test "a shared subscription that runs out of memory leaves no group name behind" {
+    var saw_induced = false;
+    for (0..16) |k| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var b = Broker.init(failing.allocator(), .{});
+        defer b.deinit();
+        var conn: Connection = undefined;
+        const ref: SubRef = .{ .owner = .{ .conn = &conn }, .qos = .at_most_once };
+        failing.fail_index = failing.alloc_index + k;
+        b.indexAdd("$share/g/job/a", ref) catch {};
+        if (!failing.has_induced_failure) continue;
+        saw_induced = true;
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expectEqual(@as(?usize, null), b.findShared("$share/g/job/a"));
+        try b.indexAdd("$share/g/job/a", ref);
+    }
+    try testing.expect(saw_induced);
+}

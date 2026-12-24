@@ -2993,6 +2993,13 @@ test "LAN transit: a cheaper point-to-point link beats a dearer LAN arc; the che
         defer table.deinit();
         try testing.expectEqual(@as(u64, 40), table.lookup(b).?.metric);
     }
+    // the cheaper one first: the dearer one after it does not replace it
+    try insertReachLspRaw(&db, a, 3, &.{ .{ .nbr7 = pnOf(a), .metric = 40 }, .{ .nbr7 = pnOf(a), .metric = 50 } });
+    {
+        var table = try compute(testing.allocator, &db, a, 0);
+        defer table.deinit();
+        try testing.expectEqual(@as(u64, 40), table.lookup(b).?.metric);
+    }
 }
 
 test "the asymmetric-link count survives an empty table (local absent)" {
@@ -3084,6 +3091,21 @@ test "overload bit: an overloaded system is a destination but not a transit" {
     var t3 = try compute(testing.allocator, &db2, a, 0);
     defer t3.deinit();
     try testing.expectEqual(@as(u64, 10), t3.lookup(b).?.metric);
+}
+
+test "overload bit: a system whose only neighbour is overloaded has arcs out and none in" {
+    const a = sysId(0xA);
+    const b = sysId(0xB);
+    const c = sysId(0xC);
+    var db = lsdb.Lsdb.init(testing.allocator, cfgFor(a));
+    defer db.deinit();
+    try insertNode(&db, a, 1, linkSpec(&.{.{ .nbr = b, .metric = 10 }}));
+    try insertNode(&db, b, 1, .{ .reach = &.{ .{ .nbr = a, .metric = 10 }, .{ .nbr = c, .metric = 10 } }, .overload = true });
+    try insertNode(&db, c, 1, linkSpec(&.{.{ .nbr = b, .metric = 10 }}));
+    var t = try compute(testing.allocator, &db, a, 0);
+    defer t.deinit();
+    try testing.expectEqual(@as(u64, 10), t.lookup(b).?.metric);
+    try testing.expectEqual(@as(?Route, null), t.lookup(c));
 }
 
 test "overload bit: only fragment 0 counts, and a fully overloaded destination stays reachable" {
@@ -3520,18 +3542,18 @@ test "ECT mode: a bridge's priority comes from its lowest fragment that carries 
     const gpa = testing.allocator;
     // Diamond 1-{2,6}-7 (Figure 2's §11 fork): :2 says priority 0 in fragment 1 and 5 in fragment 3;
     // fragment 1 wins, so 1..7 still goes via :2. With fragment 1 saying 5, it goes via :6.
-    for ([_][2]u16{ .{ 0, 5 }, .{ 5, 0 } }) |pp| {
+    for ([_][2]u16{ .{ 0, 5 }, .{ 5, 0 } }) |pp| for ([_]bool{ false, true }) |rev| {
         var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(1)));
         defer db.deinit();
         try insertSpbNode(&db, fig2(1), 0, &.{ .{ .nbr = fig2(2), .spb = 1 }, .{ .nbr = fig2(6), .spb = 1 } }, 0);
         try insertSpbNode(&db, fig2(2), null, &.{ .{ .nbr = fig2(1), .spb = 1 }, .{ .nbr = fig2(7), .spb = 1 } }, 0);
-        try insertSpbNode(&db, fig2(2), pp[1], &.{}, 3);
-        try insertSpbNode(&db, fig2(2), pp[0], &.{}, 1);
+        // Either order of arrival.
+        for ([_]u8{ if (rev) 1 else 3, if (rev) 3 else 1 }) |frag| try insertSpbNode(&db, fig2(2), pp[@intFromBool(frag == 3)], &.{}, frag);
         try insertSpbNode(&db, fig2(6), 0, &.{ .{ .nbr = fig2(1), .spb = 1 }, .{ .nbr = fig2(7), .spb = 1 } }, 0);
         try insertSpbNode(&db, fig2(7), 0, &.{ .{ .nbr = fig2(2), .spb = 1 }, .{ .nbr = fig2(6), .spb = 1 } }, 0);
         const want = if (pp[0] == 0) fig2(2) else fig2(6);
         try testing.expectEqual(@as(?SystemId, want), try ectNextHop(gpa, &db, fig2(1), 0x0080C201, fig2(7)));
-    }
+    };
 }
 
 test "ECT mode: an unknown ECT-ALGORITHM and ECT with ECMP are refused" {

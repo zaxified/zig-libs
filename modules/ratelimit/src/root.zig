@@ -2720,3 +2720,10 @@ test "hash flooding: client keys that collide under any Wyhash seed stay cheap" 
         try std.testing.expect(keyedhash.test_compares < 4 * n);
     }
 }
+
+test "Limiter hashes under Options.hash_key when one is given" {
+    const key: keyedhash.Key = .{ .bytes = @splat(0x5a) };
+    var l: Limiter = .init(std.testing.allocator, .{ .rate_per_s = 1, .burst = 1, .key = .forwarded_ip, .hash_key = key });
+    defer l.deinit();
+    try std.testing.expectEqualSlices(u8, &key.bytes, &l.hash_key.bytes);
+}

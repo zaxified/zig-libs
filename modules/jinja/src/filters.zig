@@ -2366,4 +2366,12 @@ test "hash flooding: unique keeps lists, maps and colliding strings apart cheapl
         v = .{ .list = two };
     }
     _ = hasher.hash(v);
+    var m: Value = .{ .integer = 7 };
+    for (0..64) |_| {
+        const pairs = try a.alloc(value.Pair, 2);
+        pairs[0] = .{ .key = Value.str("a"), .value = m };
+        pairs[1] = .{ .key = Value.str("b"), .value = m };
+        m = .{ .map = .{ .pairs = pairs } };
+    }
+    _ = hasher.hash(m);
 }

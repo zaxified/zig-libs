@@ -3594,12 +3594,13 @@ test "hash flooding: an ordered dictionary is deduplicated in n log n comparison
     const a = arena_state.allocator();
 
     const n = 4096;
-    // Entry i is the text of (i * 2053) % (n / 2): every text twice.
+    // Entry i is the text of ((i / 2) * 1031) % (n / 2): every text twice, side
+    // by side, so a text's code is not the index of its first entry.
     var bytes: std.ArrayList(u8) = .empty;
     const offs = try a.alloc(usize, n + 1);
     offs[0] = 0;
     for (0..n) |i| {
-        try bytes.print(a, "{d:0>5}", .{(i * 2053) % (n / 2)});
+        try bytes.print(a, "{d:0>5}", .{((i / 2) * 1031) % (n / 2)});
         offs[i + 1] = bytes.items.len;
     }
     const codes = try a.alloc(u32, n);
@@ -3619,8 +3620,46 @@ test "hash flooding: an ordered dictionary is deduplicated in n log n comparison
     const c = back.data[0].categorical;
     try std.testing.expectEqual(@as(usize, n / 2 + 1), c.dict.offsets.len);
     for (c.codes.values, 0..) |code, i| {
-        try std.testing.expectEqual(@as(u32, @intCast(i % (n / 2))), code);
+        try std.testing.expectEqual(@as(u32, @intCast(i / 2)), code);
         const text = c.dict.bytes[c.dict.offsets[code]..c.dict.offsets[code + 1]];
         try std.testing.expectEqualStrings(bytes.items[offs[i]..offs[i + 1]], text);
+    }
+}
+
+test "reader: an ordered dictionary with a null entry and a repeated one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // pyarrow 26.0.0, `new_stream` of one column: an int8 dictionary array,
+    // indices 0..4, ordered, values ["x", null, "b", "a", "b"].
+    const hex =
+        \\ffffffff980000001000000000000a000c000600050008000a000000000104000c000000080008000000040008000000
+        \\040000000100000014000000100018000800060007000c0010001400100000000000010514000000440000001c000000
+        \\0400000000000000010000006f000a000c000000080007000a000000000000010c00000008000c000800070008000000
+        \\00000001080000000400040004000000ffffffffa800000014000000000000000c0014000600050008000c000c000000
+        \\0002040014000000280000000000000008000a0000000400080000001000000000000a0018000c00040008000a000000
+        \\4c0000001000000005000000000000000000000003000000000000000000000001000000000000000800000000000000
+        \\180000000000000020000000000000000400000000000000000000000100000005000000000000000100000000000000
+        \\1d000000000000000000000001000000010000000200000003000000040000007862616200000000ffffffff88000000
+        \\14000000000000000c0016000600050008000c000c0000000003040018000000080000000000000000000a0018000c00
+        \\040008000a0000003c000000100000000500000000000000000000000200000000000000000000000000000000000000
+        \\000000000000000005000000000000000000000001000000050000000000000000000000000000000001020304000000
+        \\ffffffff00000000
+    ;
+    var clean: [hex.len]u8 = undefined;
+    var len: usize = 0;
+    for (hex) |ch| if (ch != '\n') {
+        clean[len] = ch;
+        len += 1;
+    };
+    var bytes: [hex.len / 2]u8 = undefined;
+    const back = try readStream(a, try std.fmt.hexToBytes(&bytes, clean[0..len]), .{});
+    const c = back.data[0].categorical;
+    try std.testing.expectEqual(@as(usize, 4), c.dict.offsets.len);
+    try std.testing.expectEqualStrings("xba", c.dict.bytes);
+    const want = [_]?[]const u8{ "x", null, "b", "a", "b" };
+    for (want, 0..) |w, r| {
+        const v = back.columnAt(0).get(r);
+        if (w) |t| try std.testing.expectEqualStrings(t, v.text) else try std.testing.expect(v == .null);
     }
 }

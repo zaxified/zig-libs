@@ -1828,3 +1828,32 @@ test "parse: a repeated key is reported ahead of a later defect of the same map"
     offset = 0;
     try std.testing.expectError(error.DuplicateKey, parseMap(gpa, bytes[0..6], &offset));
 }
+
+test "parseMap: running out of memory past a repeated key reports OutOfMemory" {
+    const gpa = std.testing.allocator;
+    var map: std.ArrayList(u8) = .empty;
+    defer map.deinit(gpa);
+    // Two records with one key, then enough others to make the lists grow.
+    for (0..200) |i| try map.appendSlice(gpa, &.{ 2, 0xf0, @intCast(i -| 1), 0 });
+    try map.append(gpa, 0);
+    var saw_induced = false;
+    for (0..64) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var offset: usize = 0;
+        const result = parseMap(failing.allocator(), map.items, &offset);
+        if (failing.has_induced_failure) {
+            saw_induced = true;
+            try std.testing.expectError(error.OutOfMemory, result);
+        } else try std.testing.expectError(error.DuplicateKey, result);
+    }
+    try std.testing.expect(saw_induced);
+}
+
+test "mergeMaps keeps every record of the first map" {
+    const a = std.testing.allocator;
+    var ra = [_]Record{ .{ .keytype = 5, .keydata = &.{}, .value = &.{1} }, .{ .keytype = 5, .keydata = &.{}, .value = &.{2} } };
+    var rb = [_]Record{.{ .keytype = 5, .keydata = &.{}, .value = &.{3} }};
+    var merged = try mergeMaps(a, .{ .records = &ra }, .{ .records = &rb });
+    defer merged.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), merged.records.len);
+}

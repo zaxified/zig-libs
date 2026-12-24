@@ -1150,3 +1150,14 @@ test "hash flooding: names and categories from data do not go into std's fixed h
     try std.testing.expectEqual(@as(usize, n), keys.test_text_factorized);
     for (cells, 0..) |v, ri| try std.testing.expectEqualStrings(v.text, cat.get(ri).text);
 }
+
+test "encodeCategorical: a null cell is marked so and carries code 0" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cells = [_]Value{ .{ .text = "b" }, .null, .{ .text = "a" } };
+    const col = try columnFromCells(a, &cells);
+    const cat = try encodeCategorical(a, col, cells.len);
+    try std.testing.expect(cat.get(1) == .null);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0, 0 }, cat.categorical.codes.values);
+}
