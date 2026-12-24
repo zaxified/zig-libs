@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-23 · mutation 2026-12-24 (2487/2578, 91 eq) · src 33aa9cbe6500049c
 
-**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 9,000 seeds, each label reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
+**Hardening:** fuzz 2026-12-23 (QUIC_FUZZ: datagram walk, frames, transport parameters, packet numbers; 6,000,000 seeds, each label reached; streams: `quic-streams-frames` and `quic-streams-pair`; recovery with an arbitrary peer and clock; 520,000 seeds; `quic-connection`: a peer with the right keys that sends anything, 36,000 seeds on the reviewed code, each outcome reached; 2026-12-24 `quic-endpoint`: any datagram and any order of the owner's calls, 20,000 seeds, each label reached) · ct 2026-12-23 (memcheck, native and `cpu=x86_64`, `ctgrind_harness`: the key ring with the three suites, and two connections under tainted traffic secrets; no branch on a key, → *Verification of the connection*; 2026-12-24 the two keys of an endpoint, → *Verification of the endpoint*); stateless reset tokens are compared in constant time · dead stack 2026-12-23 (`testkit.stackprobe`, `connection_stackprobe_test`; 2026-12-24 `endpoint_stackprobe_test`) · panic 2026-12-23 (no-panic sweep in `nopanic_test`; every `unreachable` in the sources read; recovery at the ends of its types in `recovery_parts_test` and the fuzz driver; 2026-12-24 an endpoint, in the same sweep)
 
 **Performance:** not measured
 
@@ -868,7 +868,7 @@ columns is supposed to be cache misses, which were not measured: the 100,000 con
 - **Attacks** (`endpoint_attack_test.zig`): rows 2, 12, 13, 18 and 31, and names chosen to collide, each with somebody honest who notices nothing.
 - **Against quic-go**: three cases of `tools/interop.zig`, → *Verification of the connection*.
 - **Fuzz** `quic-endpoint` (`endpoint_fuzz_test.zig`): datagrams of any content, true ones changed, time that jumps, a server that starts again with nothing, keys exchanged, sockets full, an allocator that fails, and the owner's calls in any order
-  with handles and ids that are good, old or made up; every table against every other after each step (`town.audit`). 9,000 seeds in 62 s (ReleaseSafe), each label reached, clean. It found an endpoint whose `nextTimeout` stayed in the past once its time to close was over.
+  with handles and ids that are good, old or made up; every table against every other after each step (`town.audit`). 20,000 seeds in 72 s (ReleaseSafe), each label reached, clean. It found an endpoint whose `nextTimeout` stayed in the past once its time to close was over.
 - **Keys**: `ctgrind_harness` with both keys tainted, natively and for `cpu=x86_64`: 4 contexts, all the verdict of the AEAD. `endpoint_stackprobe_test` (ReleaseFast) finds nothing of the keys or the generator below any call, and 32 octets of
   neither in the endpoint's memory after `deinit`; the caller's keys are as they were.
 - **No panic**: every datagram of up to two octets, long headers with every kind of length, tokens of every length (`nopanic_test.zig`).
@@ -998,6 +998,9 @@ not change.
 
 - **Never:** a list of ACK ranges or any other allocation in a parser.
 - **Not now:** DATAGRAM (RFC 9221), ACK_FREQUENCY (a draft), qlog.
+- **Not yet, until a connection validates paths:** a client whose address or port changes. During the handshake its datagrams still reach their connection, by the
+  connection ID it was given, and the connection drops them (`dropped_address`): the handshake fails by its timer, and the client has to begin again. After the
+  handshake it is the same, and the connection ends by its idle timeout.
 
 ## Open
 
