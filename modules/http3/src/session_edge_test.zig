@@ -373,3 +373,72 @@ test "a PRIORITY_UPDATE of a request that never had a head is forgotten" {
         try testing.expectEqual(@as(usize, 0), h.ses(.server).updates.items.len);
     }
 }
+
+test "one readBody stops where the content-length does" {
+    inline for (both) |T| {
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, .{}, quiet(T));
+        defer h.deinit();
+        h.end(.server).read = false;
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        _ = try message(&bytes, &(post ++ [_]Field{field("content-length", "3")}), null);
+        for ("abcd") |o| try harness.frameOf(&bytes, gpa, 0x00, &.{o});
+        const id = try rawRequest(T, &h, bytes.items, false);
+        var out: [8]u8 = undefined;
+        try testing.expectEqual(3, try h.ses(.server).readBody(h.t(.server), id, &out, h.now));
+        try h.run();
+        try testing.expectEqual(@as(?u62, code.message_error), h.seen(.server, id).failed);
+    }
+}
+
+test "a stop met by the payload of a frame whose header is out is told without its event" {
+    inline for (both) |T| {
+        var config = quiet(T);
+        config.stream_buffer = 2048;
+        var h: Harness(T) = undefined;
+        try serverAlone(T, &h, .{}, config);
+        defer h.deinit();
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        const id = try rawRequest(T, &h, try message(&bytes, &get, null), true);
+        h.end(.client).deaf = true;
+        const s = h.ses(.server);
+        const q = h.t(.server);
+        try s.sendHead(q, id, &ok, false, h.now);
+        const body: [9000]u8 = @splat('r');
+        const took = try s.sendData(q, id, &body, false, h.now);
+        try testing.expect(took != 0 and took < body.len);
+        try h.run();
+        h.t(.client).stopSending(id, code.request_cancelled);
+        for (0..20) |_| _ = h.pair.step();
+        try testing.expectError(error.Stopped, s.sendData(q, id, body[took..], false, h.now));
+        var told = false;
+        while (s.next(q, h.now)) |event| {
+            if (event == .stopped) told = true;
+        }
+        try testing.expect(told);
+    }
+}
+
+test "a PRIORITY_UPDATE of a request that was rejected is forgotten" {
+    inline for (both) |T| {
+        var h: Harness(T) = undefined;
+        try h.init(gpa, .{ .client = null, .config = quiet(T) });
+        defer h.deinit();
+        const control = try h.control(.client);
+        try h.run();
+        h.ses(.server).shutdown(h.t(.server), .final);
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(gpa);
+        try harness.frameOf(&bytes, gpa, 0xf0700, "\x00u=1");
+        try h.write(.client, control, bytes.items);
+        try h.run();
+        try testing.expectEqual(@as(usize, 1), h.ses(.server).updates.items.len);
+        const id = try h.open(.client, .bidi);
+        try h.write(.client, id, "\x01");
+        try h.run();
+        try testing.expectEqual(@as(?u62, code.request_rejected), h.raw(.client, id).reset);
+        try testing.expectEqual(@as(usize, 0), h.ses(.server).updates.items.len);
+    }
+}

@@ -1080,12 +1080,12 @@ pub fn Session(comptime T: type) type {
         /// was. Null for anything else: `next` reads that.
         fn nextData(s: *Self, st: *Stream, bytes: []const u8) ?usize {
             _ = s;
-            var reader = st.reader;
+            // Behind a whole DATA frame the stream's reader holds nothing.
+            var reader: frame.Reader = .{};
             const fed = reader.feed(bytes);
             const h = fed.header orelse return null;
             if (h.type != frame.data or h.len == 0 or st.no_content) return null;
             if (st.content_length) |n| if (st.declared +| h.len > n) return null;
-            st.reader = reader;
             st.declared +|= h.len;
             st.left = h.len;
             return fed.used;
@@ -1244,13 +1244,9 @@ pub fn Session(comptime T: type) type {
             const o = &s.own[decoder_stream];
             const decoder = s.decoder orelse return;
             decoder.writeDecoderStream(&o.buf) catch return s.outOfMemory(q);
-            // Nobody is left to tell. Taken all the same, so that the decoder's own queue stays empty
-            // while the rest of what arrived is read.
-            if (s.closed != null) {
-                o.buf.clearRetainingCapacity();
-                o.at = 0;
-                return;
-            }
+            // Nobody is left to tell, and nothing of it is sent: taking it is what keeps the decoder's
+            // own queue from filling while the rest of what arrived is read.
+            if (s.closed != null) return;
             // The peer reads them too slowly, or not at all.
             if (o.buf.items.len - o.at > s.limits.max_decoder_backlog) s.fatal(q, code.excessive_load);
         }
