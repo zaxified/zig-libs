@@ -62,24 +62,27 @@ const off: session.Rate = .{ .burst = std.math.maxInt(u32), .per_second = 0 };
 
 test "row 19: requests cancelled before they are answered, again and again" {
     inline for (both) |T| {
-        for ([_]session.Rate{ .{ .burst = 100, .per_second = 10 }, off }) |rate| {
+        for ([_]bool{ false, true }) |provoked| for ([_]session.Rate{ .{ .burst = 100, .per_second = 10 }, off }) |rate| {
             var h: Harness(T) = undefined;
             try serverAlone(T, &h, .{ .resets = rate }, .{ .max_streams_bidi = 400 });
             defer h.deinit();
             var bytes: Bytes = .empty;
             defer bytes.deinit(gpa);
-            const request = try head(&bytes, &get);
+            // The client cancels, or makes the server do it: a body short of its content-length.
+            const request = try head(&bytes, if (provoked) &(post ++ [_]Field{field("content-length", "5")}) else &get);
             for (0..150) |_| {
                 const id = try h.open(.client, .bidi);
                 try h.write(.client, id, request);
-                h.t(.client).reset(id, code.request_cancelled);
-                h.t(.client).stopSending(id, code.request_cancelled);
+                if (provoked) h.finish(.client, id) else {
+                    h.t(.client).reset(id, code.request_cancelled);
+                    h.t(.client).stopSending(id, code.request_cancelled);
+                }
                 _ = try h.turn();
                 if (h.end(.server).code != null) break;
             }
             try h.run();
             try testing.expectEqual(if (rate.burst == 100) @as(?u62, code.excessive_load) else null, h.end(.server).code);
-        }
+        };
     }
 }
 

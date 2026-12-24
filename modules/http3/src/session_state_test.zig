@@ -875,6 +875,7 @@ test "a request reset by the client takes the answer with it" {
     }
 }
 
+// The peer's own reset and stop here; what it makes the server reset is in session_edge_test.zig.
 test "what counts as a request cancelled too often" {
     inline for (both) |T| {
         const limits: Limits = .{ .resets = .{ .burst = 2, .per_second = 0 } };

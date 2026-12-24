@@ -115,7 +115,7 @@ requests in a burst stay far below it (tested).
 
 | What a peer does | Bound (default) | At the bound |
 |---|---|---|
-| requests cancelled before an answer | `resets` 100, then 10/s | connection closed, H3_EXCESSIVE_LOAD |
+| requests lost before an answer: the peer cancels, or sends what the server has to give up (content-length, malformed head or trailers, trailers too large, too many blocked octets, no whole head; CVE-2025-8671 MadeYouReset) | `resets` 100, then 10/s | connection closed, H3_EXCESSIVE_LOAD |
 | a head that never comes (blocked sections included) | `head_timeout` 10 s | stream reset, H3_REQUEST_CANCELLED |
 | a body that stops | `body_timeout` 60 s from the last octet; waiting trailers included | stream reset |
 | a body nobody reads | `stuck_reader` 60 s with none taken | reading given up (`read_abandoned`) |

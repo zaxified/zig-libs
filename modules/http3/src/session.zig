@@ -88,7 +88,8 @@ pub const Limits = struct {
     head_timeout: u64 = 10 * second,
     /// Server: how long an unfinished request may bring nothing, waiting trailers included. 0: none.
     body_timeout: u64 = 60 * second,
-    /// Server: requests the peer cancels before they are answered.
+    /// Server: requests lost before they are answered by what the peer did: its reset or stop, or a
+    /// message of its that the server has to give up.
     resets: Rate = .{ .burst = 100, .per_second = 10 },
     /// Frames and streams that are allowed and of no use: empty, unknown, spare.
     glitches: Rate = .{ .burst = 1000, .per_second = 33 },
@@ -502,6 +503,12 @@ pub fn Session(comptime T: type) type {
             queue(st);
         }
 
+        /// The message is given up because of what the peer sent. A request lost so before it was
+        /// answered is one the peer cancelled, only with our own reset (CVE-2025-8671, MadeYouReset).
+        fn refuse(s: *Self, q: *T, st: *Stream, c: u62) void {
+            if (s.charge(q, st)) s.fail(q, st, c);
+        }
+
         /// A request cancelled before it was answered. False: the peer did that too often.
         fn charge(s: *Self, q: *T, st: *Stream) bool {
             if (s.side != .server or st.charged or st.fin_sent) return true;
@@ -855,7 +862,7 @@ pub fn Session(comptime T: type) type {
                         st.declared +|= h.len;
                         const too_much = if (st.content_length) |n| st.declared > n else false;
                         if (st.no_content or too_much) {
-                            s.fail(q, st, code.message_error);
+                            s.refuse(q, st, code.message_error);
                         } else {
                             st.left = h.len;
                             st.state = .data;
@@ -892,7 +899,7 @@ pub fn Session(comptime T: type) type {
                     return null;
                 },
                 error.BlockedBytesExceeded => {
-                    s.fail(q, st, code.excessive_load);
+                    s.refuse(q, st, code.excessive_load);
                     return null;
                 },
                 error.DecoderStreamBacklog => {
@@ -939,7 +946,7 @@ pub fn Session(comptime T: type) type {
             const kind: message.Kind = if (st.phase != .head) .trailers else if (s.side == .server) .request else .response;
             const m = message.check(kind, fields.fields) catch {
                 fields.deinit(s.gpa);
-                s.fail(q, st, code.message_error);
+                s.refuse(q, st, code.message_error);
                 return null;
             };
             switch (kind) {
@@ -975,7 +982,7 @@ pub fn Session(comptime T: type) type {
                 s.endReading(q, st, false);
                 return .{ .head_too_large = st.id };
             }
-            s.fail(q, st, code.excessive_load);
+            s.refuse(q, st, code.excessive_load);
             return null;
         }
 
@@ -986,11 +993,11 @@ pub fn Session(comptime T: type) type {
                 return null;
             }
             if (st.phase == .head) {
-                s.fail(q, st, if (s.side == .server) code.request_incomplete else code.message_error);
+                s.refuse(q, st, if (s.side == .server) code.request_incomplete else code.message_error);
                 return null;
             }
             if (!st.no_content) if (st.content_length) |n| if (n != st.declared) {
-                s.fail(q, st, code.message_error);
+                s.refuse(q, st, code.message_error);
                 return null;
             };
             s.endReading(q, st, true);

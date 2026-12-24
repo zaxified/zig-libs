@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX (security):** `Session`: a message the server gives up because of
+  what the client sent counts against `Limits.resets` like the client's own reset. Before, a
+  client could start handlers without end by sending requests the server had to reset
+  (MadeYouReset, CVE-2025-8671).
 - **2026-12-23** — **BUG FIX:** `Session`: a lack of memory while a head or trailer section
   is queued no longer leaves the QPACK encoder counting that section as sent.
 - **2026-12-23** — **BUG FIX:** `Session`: a PRIORITY_UPDATE that arrives before the
