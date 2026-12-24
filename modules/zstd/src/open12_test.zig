@@ -77,6 +77,9 @@ test "compressSequencesAndLiterals: every destination too small is dstSize_tooSm
 }
 
 test "a frame header that leaves no room for a block header is dstSize_tooSmall" {
+    // A content size of 8 bytes needs a length that 32 bits cannot say.
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    const literals: usize = @intCast(@as(u64, 1) << 33);
     // an 8-byte content size and a dictionary ID: 18 bytes of header
     var comp: frame.Compressor = .initEmpty(gpa);
     defer comp.deinit();
@@ -84,7 +87,7 @@ test "a frame header that leaves no room for a block header is dstSize_tooSmall"
     const opts: frame.Options = .{ .level = 3, .checksum = false, .dict = .{ .raw = .{ .bytes = @embedFile("testdata/zd-bytes.zdict") } }, .advanced = .{ .block_delimiters = .explicit } };
     var dst: [32]u8 = undefined;
     for (18..21) |cap| {
-        try std.testing.expectError(error.DstSizeTooSmall, comp.compressSequencesAndLiterals(dst[0..cap], &seqs, "abcd", 1 << 33, opts));
+        try std.testing.expectError(error.DstSizeTooSmall, comp.compressSequencesAndLiterals(dst[0..cap], &seqs, "abcd", literals, opts));
     }
 }
 

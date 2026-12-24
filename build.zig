@@ -1648,6 +1648,9 @@ pub fn build(b: *std.Build) void {
             \\        else => return,
             \\    }}
             \\    inline for (comptime std.meta.declarations(T)) |d| {{
+            \\        // A `pub var` has no value at compile time (keyedhash's thread-local test
+            \\        // counter, full CI 2026-12-24). Asking for its type analyses it.
+            \\        if (!@typeInfo(@TypeOf(&@field(T, d))).pointer.attrs.@"const") continue;
             \\        const f = @field(T, d);
             \\        _ = &f;
             \\        if (depth > 0 and @TypeOf(f) == type and !isStd(f)) refAll(f, depth - 1);

@@ -2967,7 +2967,9 @@ matrix-crypto	ReleaseFast	sealed	1	1	8b5848ada4ff8293	932d648a99ef499f
 # room +1 = one more step of memcpy over the opened text. std's software AES is the untainted control and the no-valgrind trap, as in
 # the rows of megolm and olm; valgrind stops counting at 1000.
 matrix-crypto	ReleaseFast	share	1	14	8b5848ada4ff8293	7bdbbe16b2f366d9	cpu=x86_64 trap=43
-matrix-crypto	ReleaseFast	receive	1	17	8b5848ada4ff8293	08df7fa7ede98eb4	cpu=x86_64 trap=1000
+# 2026-12-24 -- receive trap 1000 -> 999 (no -fvalgrind; claim and control rows unchanged), the same in full CI 51616169196 and here,
+#   below the cap now. The tables a peer fills moved to keyedhash that day; that they are the one context less is inferred, not shown.
+matrix-crypto	ReleaseFast	receive	1	17	8b5848ada4ff8293	08df7fa7ede98eb4	cpu=x86_64 trap=999
 matrix-crypto	ReleaseFast	room	1	28	8b5848ada4ff8293	124a775c5b19c24d	cpu=x86_64 control=20 trap=1000
 matrix-crypto	ReleaseFast	signing	1	66	8b5848ada4ff8293	19aab06911148179	cpu=x86_64
 matrix-crypto	ReleaseFast	sas	1	2	8b5848ada4ff8293	1f25bbe477f35e55	cpu=x86_64
