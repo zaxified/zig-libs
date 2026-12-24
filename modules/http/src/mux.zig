@@ -266,6 +266,8 @@ pub const Gate = struct {
     /// drain. Read without the lock by the two wait loops, which must not
     /// keep waiting for a peer nobody is reading from any more.
     gone: std.atomic.Value(bool) = .init(false),
+    /// `Mux.begin` ran: a first request was admitted.
+    begun: bool = false,
 
     // ── the parking variant (`Dispatcher.io` set; inert otherwise) ───────
     //
@@ -1000,10 +1002,14 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///
 /// Fields: `gpa: Allocator`, `gate: Gate`, `jobs: Jobs(StreamId)`,
 /// `req_index: u32`, and `opts` with the fields of the shared options
-/// (`h2_server.Options`).
+/// (`h2_server.Options`). The first `admit` clears a `server_name` or `alt_svc`
+/// that cannot go on the wire.
 ///
 /// Constants: `StreamId`, an unsigned integer of at most 62 bits, and
-/// `protocol: Server.Request.Protocol`.
+/// `protocol: Server.Request.Protocol`; `inline_handlers: bool`. False: the
+/// session has no `pump`, handlers never run on the owner's task, and
+/// `Options.dispatcher` is not optional. The first `admit` asserts it, so refuse
+/// such options where the connection is made.
 ///
 /// Functions. After the end of a stream or an `abort`, a call for it is
 /// allowed and does nothing (`.gone`, `.keep`); the same for the connection.
@@ -1048,7 +1054,7 @@ pub fn Mux(comptime Session: type) type {
         /// (`Gate.wait`), or, with no other task to do it, read the connection.
         /// **Must not be called holding the lock.**
         fn waitForPeer(s: *Session, seen: u32, stall: *Gate.Stall) error{ Closed, Canceled, Stalled }!void {
-            if (!s.gate.threaded) return if (Session.inline_handlers) s.pump() else unreachable;
+            if (Session.inline_handlers and !s.gate.threaded) return s.pump();
             return s.gate.wait(seen, stall);
         }
 
@@ -1072,9 +1078,38 @@ pub fn Mux(comptime Session: type) type {
             if (s.opts.on_error) |hook| hook(s.opts.on_error_ctx, kind, err, status, s.opts.peer);
         }
 
+        /// What is checked once per connection. `admit` does it: no response can
+        /// be written before a request was admitted, so no session can forget it.
+        ///
+        /// Everything in a response head is held to RFC 9113 §8.2.1, and almost
+        /// all of it is guaranteed before it gets here: header names and values
+        /// reach the framer through `setHeader`, which rejects
+        /// CR/LF/NUL/control bytes at set time and is the only way into the
+        /// table, and the rest are literals or generated (the date, the
+        /// content-length digits).
+        ///
+        /// `server_name` and `alt_svc` are the exception -- they come straight
+        /// from the caller -- so they are checked ONCE, here, instead of on every
+        /// field of every response. A value that cannot go on the wire is dropped
+        /// rather than refused: the header is optional, and a server that will
+        /// not start because its own banner is malformed helps nobody.
+        fn begin(s: *Session) void {
+            // A session without `pump` runs no handler itself: it needs
+            // `Options.dispatcher`.
+            std.debug.assert(Session.inline_handlers or s.gate.threaded);
+            s.gate.begun = true;
+            if (s.opts.server_name) |name| {
+                if (!h1.isValidFieldValue(name)) s.opts.server_name = null;
+            }
+            if (s.opts.alt_svc) |v| {
+                if (v.len == 0 or !h1.isValidFieldValue(v)) s.opts.alt_svc = null;
+            }
+        }
+
         /// Take a request in, once its head is decoded. On success the record owns
         /// `headers`.
         pub fn admit(s: *Session, id: StreamId, headers: hpack.HeaderList, how: Admission) error{OutOfMemory}!void {
+            if (!s.gate.begun) begin(s);
             // The incremental-request opt-in is decided HERE and only here —
             // the one moment at which "buffer the body first" and "run the
             // handler now" are still both possible.
@@ -1946,8 +1981,8 @@ pub fn Mux(comptime Session: type) type {
                 //   * names: `setHeader` is the only way into the header table and
                 //     rejects anything that is not a token; `ResponseWriter.lowerName`
                 //     lowercases what it hands over. The rest are literals in this file.
-                //   * values: `setHeader` rejects CR/LF/NUL/control bytes at set time, `checkedOptions`
-                //     holds `server_name` once per connection, and the others are
+                //   * values: `setHeader` rejects CR/LF/NUL/control bytes at set time, `begin`
+                //     holds `server_name` and `alt_svc` once per connection, and the others are
                 //     generated here (the date, the content-length digits).
                 //
                 // The assert is what keeps that a fact rather than a belief: it runs in

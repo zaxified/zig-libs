@@ -462,32 +462,10 @@ fn connOptions(opts: Options) h2.Connection.Options {
     };
 }
 
-/// Everything in a response head is held to RFC 9113 §8.2.1, and almost all of
-/// it is guaranteed before it gets here: header names and values reach the
-/// framer through `setHeader`, which rejects CR/LF/NUL/control bytes at set time and is the
-/// only way into the table, and the rest are literals or generated (the date,
-/// the content-length digits).
-///
-/// `server_name` is the exception -- it comes straight from the caller -- so it
-/// is checked ONCE, here, where a connection begins, instead of on every field
-/// of every response. A value that cannot go on the wire is dropped rather than
-/// refused: the header is optional, and a server that will not start because
-/// its own banner is malformed helps nobody.
-fn checkedOptions(opts: Options) Options {
-    var out = opts;
-    if (opts.server_name) |name| {
-        if (!h1.isValidFieldValue(name)) out.server_name = null;
-    }
-    if (opts.alt_svc) |v| {
-        if (v.len == 0 or !h1.isValidFieldValue(v)) out.alt_svc = null;
-    }
-    return out;
-}
-
 pub fn serve(gpa: Allocator, opts: Options, in: *Reader, out: *Writer) void {
     var s: Session = .{
         .gpa = gpa,
-        .opts = checkedOptions(opts),
+        .opts = opts,
         .in = in,
         .out = out,
         .gate = .init(opts.dispatcher),

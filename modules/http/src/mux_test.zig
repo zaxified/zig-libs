@@ -1246,3 +1246,34 @@ test "mux: which requests need an authority (RFC 9114, 4.3.1)" {
         try testing.expectEqual(c[1], got == .malformed);
     }
 }
+
+test "mux: a server_name or alt_svc that cannot go on the wire is dropped" {
+    for ([_]struct { []const u8, []const u8, Server.Handler, []const u8 }{
+        .{ "s\r\nx-evil: 1", "h3=\":1\"\r\nx-evil: 1", handlers.hello, "/" },
+        .{ "s\r\nx-evil: 1", "h3=\":1\"\r\nx-evil: 1", handlers.unreachable_, "/%00" }, // the server's own answer
+        .{ "s\x00", "", handlers.hello, "/" },
+        .{ "s\x00", "", handlers.unreachable_, "/%00" },
+    }) |c| {
+        errdefer std.debug.print("alt_svc {d} octets, {s}\n", .{ c[1].len, c[3] });
+        var probe: Probe = .{};
+        var threads: Threads = .{};
+        defer threads.join();
+        var opts = options(waiting, &probe);
+        opts.handler = c[2];
+        opts.server_name = c[0];
+        opts.alt_svc = c[1];
+        opts.dispatcher = threads.dispatcher();
+        var s: Conn = .init(testing.allocator, opts);
+        defer s.deinit();
+        defer Conn.core.drain(&s);
+        var fields = head("GET", "/", &.{})[0..4].*;
+        fields[3].value = c[3];
+        try s.request(0, &fields, .{ .complete = true });
+        try s.settle();
+        const o = s.out.getPtr(0).?;
+        try testing.expect(o.end);
+        for (o.head.?) |f| {
+            try testing.expect(!std.mem.eql(u8, f.name, "server") and !std.mem.eql(u8, f.name, "alt-svc"));
+        }
+    }
+}

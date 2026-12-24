@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** The check that drops a `server_name` or `alt_svc` with CR, LF or NUL moved from `h2_server` into the multiplexing core, where the first request of any session passes it.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** A handler that waits for room to send ends as soon as its job is given up: the multiplexing core asks before it offers octets, where only the HTTP/2 session did. HTTP/2 sends the same octets.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** New tests of the multiplexing core: a connection lost or a stream reset at each point of a response, a stream that cannot stay open, a request that no longer takes octets, and running out of memory; the HTTP/2 side of the seam directly.
 - **2026-12-23** — **ADDITIVE:** `http.mux`, the seam a protocol module serves requests through: `Mux(Session)` with a written contract that is checked when it is compiled. Not for applications. Its tests run one list of requests over HTTP/2 and over a second connection with the stream semantics of HTTP/3.
