@@ -26,7 +26,9 @@
 //! **Who calls.** One owner; no second thread, and not from inside a `Release`. Nothing blocks. After
 //! any other call, and before it waits for anything, the owner calls `event` until it gives null:
 //! that is also what makes a transport that had stopped reading go on. Where the transport is given
-//! input from outside, `event` is the first thing called after it.
+//! input from outside, `event` is the first thing called after it. So `event` has the last word: a
+//! loop that takes octets between the events (`Session.next` does, and may report nothing) ends only
+//! when `event` gives null right after the last of them, or it sleeps on input that is there.
 //!
 //! **Events.**
 //! - `stream_opened` comes before any other event of the stream. Take the streams with `acceptStream`

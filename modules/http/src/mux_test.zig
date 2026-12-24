@@ -316,7 +316,7 @@ const Conn = struct {
         return true;
     }
 
-    pub fn detach(s: *Conn, id: StreamId) bool {
+    pub fn detach(s: *Conn, id: StreamId, _: mux.Rest) bool {
         s.held();
         if (s.no_detach) return false;
         s.detached.append(s.gpa, id) catch return false;
@@ -423,6 +423,8 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io) ![]cons
         c.data(id, b);
     }
     if (!sc.open) try c.finish(id, sc.trailers);
+    try c.settle();
+    c.detachedStreams().close(id);
     try c.settle();
     // Every received octet was credited once: read, or thrown away.
     try testing.expectEqual(c.received, c.returned);
@@ -888,6 +890,105 @@ test "mux: a request reset in the same octets that end it does not stay open" {
     h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
     try testing.expectEqual(@as(u32, 1), probe.entered.load(.acquire));
     try testing.expectEqual(@as(u32, 0), T.hooks);
+}
+
+/// The second part of a connection's octets, written once the response is open.
+const Late = enum { nothing, end, trailers, body, over_cap };
+
+test "mux: a response left open over HTTP/2, and what still comes of the request" {
+    const T = struct {
+        var hooks: u32 = 0;
+        var last: bool = false;
+        var id: u62 = 0;
+
+        fn site(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            if (std.mem.eql(u8, req.path, "/last")) {
+                last = true;
+                return rw.writeAll("ok");
+            }
+            var four: [4]u8 = undefined;
+            try req.reader().readSliceAll(&four);
+            try rw.writeAll("open ");
+            rw.detach();
+            _ = Probe.of(req).entered.fetchAdd(1, .release);
+        }
+
+        fn idle(ctx: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+            const late: *const Late = @ptrCast(@alignCast(ctx.?));
+            hooks += 1;
+            if (d.count() == 0) return .proceed;
+            if (hooks == 1) d.push(id, "event ") catch @panic("open");
+            if (last or late.* == .nothing) {
+                d.push(id, "bye") catch @panic("still open");
+                d.close(id);
+            }
+            return .proceed;
+        }
+    };
+    const chunk: [16 * 1024]u8 = @splat('b');
+    for (std.enums.values(Late)) |late| {
+        errdefer std.debug.print("late: {t}\n", .{late});
+        T.hooks = 0;
+        T.last = false;
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var probe: Probe = .{};
+        var opts = h2Options(options(waiting, &probe));
+        opts.handler = T.site;
+        opts.on_detached_idle = T.idle;
+        opts.on_detached_idle_ctx = @constCast(&late);
+        opts.max_body_bytes = if (late == .over_cap) 20_000 else null;
+        opts.stream_request = struct {
+            fn posts(_: ?*anyopaque, p: mux.RequestPreview) bool {
+                return std.mem.eql(u8, p.path(), "/");
+            }
+        }.posts;
+        var peer: Peer = .init(.{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const id = try peer.conn.startStream(&peer.wire, head("POST", "/", &.{}), false);
+        T.id = id;
+        try peer.conn.sendData(&peer.wire, id, "somemore", false);
+        const cut = peer.wire.items.len;
+        switch (late) {
+            .nothing => {},
+            .end => try peer.conn.sendData(&peer.wire, id, "", true),
+            .trailers => try peer.conn.sendHeaders(&peer.wire, id, &.{.{ .name = "x-sum", .value = "3" }}, true),
+            .body, .over_cap => for (1..4) |i| try peer.conn.sendData(&peer.wire, id, &chunk, i == 3 and late == .body),
+        }
+        var second: ?u31 = null;
+        if (late != .nothing) second = try peer.conn.startStream(&peer.wire, get("/last", &.{}), true);
+        const sent = try arena.dupe(u8, peer.wire.items);
+        var buffer: [4096]u8 = undefined;
+        var in: Gated = .init(.{ sent[0..cut], sent[cut..] }, &probe.entered, 1, &buffer);
+        var out: Writer.Allocating = .init(arena);
+        h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+
+        const a = try peer.answer(arena, id, out.written());
+        // The end of the request is not asked for once it is there.
+        const stopped = late == .nothing or late == .over_cap;
+        try testing.expectEqualStrings(if (stopped) ":status=200 | open event bye | end | stop" else ":status=200 | open event bye | end", try a.text(arena));
+        var given: [2]usize = .{ 0, 0 };
+        var others: usize = 0;
+        for (peer.events.items) |ev| switch (ev) {
+            .window_update => |w| {
+                given[if (w.stream_id == 0) 0 else 1] += w.increment;
+                try testing.expect(w.stream_id == 0 or w.stream_id == id);
+            },
+            .headers => |h| others += @intFromBool(second != null and h.stream_id == second.?),
+            .goaway => |g| try testing.expectEqual(h2.ErrorCode.no_error, g.code),
+            else => {},
+        };
+        try testing.expectEqual(@intFromBool(second != null), others);
+        switch (late) {
+            // Three chunks do not fit into what the peer has left without some of it back.
+            .body => try testing.expect(given[0] >= chunk.len and given[1] >= chunk.len),
+            // The connection's window comes back all the same, the stream's up to the cap.
+            .over_cap => try testing.expect(given[0] >= chunk.len and given[1] <= 20_000),
+            else => try testing.expectEqual(@as(usize, 0), given[0] + given[1]),
+        }
+    }
 }
 
 test "mux: what a request no longer takes is dropped" {

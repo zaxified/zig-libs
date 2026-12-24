@@ -211,6 +211,7 @@ H3_REQUEST_REJECTED has started no handler, so it may be sent again.
 | a body the server collects | `max_body_bytes` 1 MiB; `limits.body_timeout` 60 s between octets | 413; reset |
 | a body the handler reads, not taken | `max_unread_stream` 64 KiB, `max_unread` 1 MiB; 4 KiB for every stream whatever the others have | the rest stays in the transport, the peer is slowed down |
 | … by a running handler that takes nothing, **while it holds up others** (`max_unread` is full, or the transport has no `per_stream_backpressure`) | `unread_timeout` 60 s | reset |
+| … by a running handler that takes nothing and holds back less than `max_unread`, over a transport with `per_stream_backpressure` | **not covered** | if that shuts the window all streams share, bodies of the others wait until the handler reads or returns: see below |
 | … by a request that waits for a handler: over a transport without `per_stream_backpressure`, or while a running handler has nothing left to read and no octet of any body comes in | `unread_timeout` 60 s | H3_REQUEST_REJECTED: it may be sent again |
 | a response the transport takes slower than it is written | `max_staged_stream` 64 KiB, `max_staged` 1 MiB; 4 KiB for every stream | the handler waits; `Detached.push` says `WouldBlock` |
 | a client that takes nothing of the octets that wait | `write_timeout` 60 s from the last one it took | reset |
@@ -224,7 +225,12 @@ of the requests behind them stay in the transport and can use up the window all 
 comes for those that run, and no handler gets free. The contract does not show that window, so the server goes by what
 it sees; a quiet upload or tunnel beside a request that waits looks the same, and then that request is rejected
 although it was in nobody's way. What a running handler leaves unread below `max_unread` may shut the window too:
-nothing ends that but the handler.
+nothing ends that but the handler. The contract has no number to go by, so the server cannot tell it from a handler that
+is only slow. **What to do about it when deploying:** make the transport's connection window at least the stream window
+times the requests that may be open, then no set of streams can use it up; or, where that is too much memory, lower
+`max_unread` to `max_unread_stream`, then one such handler fills it and the 60 s of `unread_timeout` run. Either way a
+handler that streams a body should have a deadline of its own and not wait for a database or another service with the
+body half read. HTTP/2 has the same gap, with its connection window.
 
 No clock runs on a handler, on a detached response nobody pushes to, or on a tunnel nobody uses: the application's
 deadlines are its own. A client that takes one octet every 59 s keeps its response, as over HTTP/2.
@@ -237,9 +243,9 @@ The contract shows no round trip time, hence the constant.
 handler may take it for where the connection was begun: with early data, or before the path was validated, the address
 can be forged, so nothing is to be granted because of it alone; and after a migration the client is elsewhere.
 
-**Leaving a response open** (`ResponseWriter.detach`) needs a request that is complete and a response that has begun,
-as over HTTP/2; otherwise the response ends. Over HTTP/3 the end of a GET may come later than its head, so a handler
-that `stream_request` starts early reads to the end before it detaches.
+**Leaving a response open** (`ResponseWriter.detach`) needs a response that has begun; otherwise it ends. The request may
+still arrive (the end of a GET may come later than its head): the client is asked to stop with H3_NO_ERROR, and neither
+what it sends all the same nor its reset touches the response.
 
 ### What a driver has to do
 

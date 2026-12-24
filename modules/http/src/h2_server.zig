@@ -601,9 +601,11 @@ const h2_detached = struct {
             s.conn.sendData(&s.wire, sid, "", true) catch break :blk;
             s.stageWire() catch {};
         }
-        for (s.detached.items, 0..) |open_id, i| {
-            if (open_id == sid) {
+        for (s.detached.items, 0..) |open, i| {
+            if (open.id == sid) {
                 _ = s.detached.swapRemove(i);
+                // The response is complete, the request is not (§8.1).
+                if (open.incomplete) s.stopReading(sid);
                 break;
             }
         }
@@ -650,11 +652,22 @@ const Session = struct {
     /// Streams a handler detached (`ResponseWriter.detach`): response open,
     /// request state already freed, DATA pushed through `Detached` between
     /// pumps. Single-task mode only; the dispatcher path never fills it.
-    detached: std.ArrayList(u31) = .empty,
+    detached: std.ArrayList(OpenResponse) = .empty,
     /// Detached streams the peer has reset, waiting for the embedder to
     /// collect them (`Detached.takeClosed`).
     detached_closed: std.ArrayList(u31) = .empty,
     gate: Gate,
+
+    /// A response left open, and what may still come of its request.
+    const OpenResponse = struct {
+        id: u31,
+        incomplete: bool,
+        /// Octets the stream window may still be given back for: beyond the
+        /// body cap the peer waits. The connection's window it always gets.
+        allowed: usize,
+        /// Stream credit owed and not worth a frame yet.
+        unsent: usize,
+    };
 
     fn deinit(s: *Session) void {
         for (s.jobs.values()) |*job| job.deinit(s.gpa);
@@ -991,6 +1004,12 @@ const Session = struct {
             if (hd.end_stream) job.complete = true;
             return;
         }
+        if (s.openResponse(hd.stream_id)) |open| {
+            // Trailers nobody waits for any more.
+            hd.headers.deinit(s.gpa);
+            if (hd.end_stream) open.incomplete = false;
+            return;
+        }
         // After our GOAWAY, a stream above its last-stream-id is one we said
         // we would not process (§6.8): refused (retryable elsewhere), so a
         // peer cannot keep a draining connection open with new streams.
@@ -1059,7 +1078,8 @@ const Session = struct {
             // Not ours to hold — a stream we reset, refused or already
             // finished. §6.9.1: account for it now or the shared window
             // shrinks by that much for the rest of the connection.
-            if (s.creditConn(d.data.len)) s.flushWire() catch {};
+            const staged = s.dropRest(d);
+            if (s.creditConn(d.data.len) or staged) s.flushWire() catch {};
             return;
         };
         job.owed += d.data.len;
@@ -1070,6 +1090,33 @@ const Session = struct {
         // here; padded uploads shrink the window slightly.
         if (!job.streaming) s.credit(d.stream_id, d.data.len);
         core.takeBody(s, job, d.data);
+    }
+
+    fn openResponse(s: *Session, id: u31) ?*OpenResponse {
+        for (s.detached.items) |*open| if (open.id == id) return open;
+        return null;
+    }
+
+    /// Octets of a request whose response was left open: nobody reads them, and
+    /// the stream's window is given back up to the body cap. (RST_STREAM, the
+    /// only way to say that no more is wanted, ends the response as well.)
+    /// Returns whether a frame was staged.
+    fn dropRest(s: *Session, d: @FieldType(h2.Event, "data")) bool {
+        const open = s.openResponse(d.stream_id) orelse return false;
+        if (d.end_stream) open.incomplete = false;
+        const n = @min(d.data.len, open.allowed);
+        open.allowed -= n;
+        open.unsent += n;
+        if (!open.incomplete) return false;
+        return s.grantRest(open);
+    }
+
+    fn grantRest(s: *Session, open: *OpenResponse) bool {
+        const avail: i64 = if (s.conn.stream(open.id)) |st| st.recv_window else 0;
+        if (!shouldSendCredit(open.unsent, s.conn.local_settings.initial_window_size, avail)) return false;
+        s.grant(open.id, open.unsent);
+        open.unsent = 0;
+        return true;
     }
 
     /// Return `n` octets of `id`'s outstanding credit (§6.9): the connection
@@ -1145,8 +1192,8 @@ const Session = struct {
     /// A peer reset landed on a detached stream: retire it and queue the id
     /// for the embedder (`Detached.takeClosed`). No-op for everything else.
     fn detachedReset(s: *Session, id: u31) void {
-        for (s.detached.items, 0..) |sid, i| {
-            if (sid != id) continue;
+        for (s.detached.items, 0..) |open, i| {
+            if (open.id != id) continue;
             _ = s.detached.swapRemove(i);
             // Report best-effort: if the append fails the embedder still
             // finds out at its next push (`error.StreamGone`).
@@ -1337,8 +1384,17 @@ const Session = struct {
     }
 
     /// The response of `id` stays open for `Detached`.
-    pub fn detach(s: *Session, id: u31) bool {
-        s.detached.append(s.gpa, id) catch return false;
+    pub fn detach(s: *Session, id: u31, rest: mux.Rest) bool {
+        s.detached.append(s.gpa, .{
+            .id = id,
+            .incomplete = rest.incomplete,
+            .allowed = std.math.cast(usize, rest.allowed orelse std.math.maxInt(usize)) orelse std.math.maxInt(usize),
+            // What the handler left unread goes with its record; the connection
+            // gets that back in `released`.
+            .unsent = if (s.jobs.getPtr(id)) |job| job.unsent + job.owed else 0,
+        }) catch return false;
+        const open = &s.detached.items[s.detached.items.len - 1];
+        if (open.incomplete and s.grantRest(open)) s.stageWire() catch {};
         return true;
     }
 };
@@ -6172,15 +6228,14 @@ test "mutation run 2: evict_idle_streams_on_capacity never evicts a COMPLETE str
     try testing.expectEqual(@as(u16, 200), peer.resp(sid3).status);
 }
 
-test "mutation run 2: detach is refused for an unfinished request and for a response that sent no head" {
+test "mutation run 2: detach works for an unfinished request and is refused for a response that sent no head" {
     const gpa = testing.allocator;
     const T = struct {
         var hook_calls: u32 = 0;
 
         fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
             if (std.mem.eql(u8, req.path, "/stream-detach")) {
-                // Request body still open: h2 cannot half-close the
-                // peer's side, so this stream must not be detached.
+                // Request body still open: what is left of it is dropped.
                 try rw.writer().writeAll("early");
                 try rw.flush();
             } else {
@@ -6190,10 +6245,12 @@ test "mutation run 2: detach is refused for an unfinished request and for a resp
             rw.detach();
         }
 
-        fn idle(_: ?*anyopaque, _: Detached) IdleVerdict {
+        fn idle(_: ?*anyopaque, d: Detached) IdleVerdict {
             hook_calls += 1;
+            open_streams = d.count();
             return .close;
         }
+        var open_streams: usize = 0;
     };
     T.hook_calls = 0;
     var peer: TestPeer = .init(gpa, .{});
@@ -6208,11 +6265,10 @@ test "mutation run 2: detach is refused for an unfinished request and for a resp
         .on_detached_idle = T.idle,
         .stream_request = streamRoutes,
     }, &out_buf);
-    // Neither stream was detached: the hook never ran, both responses
-    // ended normally.
-    try testing.expectEqual(@as(u32, 0), T.hook_calls);
+    try testing.expectEqual(@as(u32, 1), T.hook_calls);
+    try testing.expectEqual(@as(usize, 1), T.open_streams);
     try testing.expectEqualStrings("early", peer.resp(sid_open).body.items);
-    try testing.expect(peer.resp(sid_open).end);
+    try testing.expect(!peer.resp(sid_open).end);
     try testing.expectEqual(@as(u16, 204), peer.resp(sid_nohead).status);
     try testing.expect(peer.resp(sid_nohead).end);
 }

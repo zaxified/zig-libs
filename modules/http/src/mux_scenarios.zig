@@ -30,6 +30,8 @@ pub const Probe = struct {
     failed: std.atomic.Value(bool) = .init(false),
     /// The test lets a handler go on.
     go: std.atomic.Value(u32) = .init(0),
+    /// The response a handler left open. Whoever may push to it ends it.
+    left_open: std.atomic.Value(u64) = .init(0),
     /// Set by the test of the hooks: the gate they must be able to take.
     gate: ?*mux.Gate = null,
 
@@ -47,6 +49,13 @@ pub const Probe = struct {
     pub fn onConnState(ctx: ?*anyopaque, _: ?std.Io.net.IpAddress, _: Server.ConnState) void {
         const p: *Probe = @ptrCast(@alignCast(ctx.?));
         p.takeGate();
+    }
+
+    /// `on_detached_idle` over HTTP/2.
+    fn onIdle(ctx: ?*anyopaque, d: mux.Detached) mux.IdleVerdict {
+        const p: *Probe = @ptrCast(@alignCast(ctx.?));
+        d.close(@intCast(p.left_open.load(.monotonic)));
+        return .proceed;
     }
 
     /// Hangs if the caller holds it already.
@@ -175,6 +184,13 @@ pub const handlers = struct {
         try rw.writeAll("enough");
     }
 
+    pub fn leavesOpen(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        try rw.writeAll("early");
+        try rw.flush();
+        Probe.of(req).left_open.store(req.stream_id.?, .monotonic);
+        rw.detach();
+    }
+
     pub fn tunnel(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
         try rw.commitHead();
         _ = try req.reader().streamRemaining(rw.writer());
@@ -260,6 +276,8 @@ pub const scenarios = [_]Scenario{
     .{ .name = "a body over the cap", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" }, // HTTP/2 ends the connection instead
     .{ .name = "a body over the cap, more of it to come", .fields = head("POST", "/", &.{}), .body = &.{"123456789"}, .open = true, .handler = handlers.unreachable_, .set = set.small, .want = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end", .want_h3 = ":status=413 content-type=text/plain content-length=18 | Content Too Large\n | end | stop" },
     .{ .name = "an answer before the request ended", .fields = head("POST", "/", &.{}), .body = &.{"some"}, .open = true, .handler = handlers.ignores, .set = set.streaming, .want = ":status=200 content-length=6 | enough | end | stop" },
+    .{ .name = "a response left open", .fields = get("/", &.{}), .handler = handlers.leavesOpen, .want = ":status=200 | early | end" },
+    .{ .name = "a response left open before the request ended", .fields = head("POST", "/", &.{}), .body = &.{"some"}, .open = true, .handler = handlers.leavesOpen, .set = set.streaming, .want = ":status=200 | early | end | stop" },
     .{ .name = "a tunnel", .fields = &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "b.example:1" } }, .body = &.{ "ping ", "pong" }, .handler = handlers.tunnel, .set = set.connect, .want = ":status=200 | ping pong | end" },
     .{ .name = "a tunnel nobody allowed", .fields = &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "b.example:1" } }, .handler = handlers.unreachable_, .want = ":status=501 content-type=text/plain content-length=16 | Not Implemented\n | end" },
     .{ .name = "malformed: no path", .fields = &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":authority", .value = "a" } }, .handler = handlers.unreachable_, .want = "reset malformed" },
@@ -346,7 +364,10 @@ pub fn overH2(arena: Allocator, sc: Scenario, probe: *Probe, io: ?std.Io, dispat
     if (sc.trailers.len != 0) try peer.conn.sendHeaders(&peer.wire, id, sc.trailers, true);
     var in: Reader = .fixed(peer.wire.items);
     var out: Writer.Allocating = .init(arena);
-    h2_server.serve(testing.allocator, h2Options(opts), &in, &out.writer);
+    var with_hook = h2Options(opts);
+    with_hook.on_detached_idle = Probe.onIdle;
+    with_hook.on_detached_idle_ctx = probe;
+    h2_server.serve(testing.allocator, with_hook, &in, &out.writer);
     return (try peer.answer(arena, id, out.written())).text(arena);
 }
 

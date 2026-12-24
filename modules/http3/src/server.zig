@@ -1334,7 +1334,7 @@ pub fn ServerConnection(comptime T: type) type {
             return c.opts.on_detached != null;
         }
 
-        pub fn detach(c: *Self, id: StreamId) bool {
+        pub fn detach(c: *Self, id: StreamId, _: mux.Rest) bool {
             const o = c.find(id) orelse return false;
             if (o.ended or o.fin) return false;
             o.detached = true;

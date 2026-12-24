@@ -892,6 +892,13 @@ refuse options without a dispatcher where the connection is made; `abort` an ans
 and answers; `mux_test.zig` runs it over HTTP/2 and over a connection with these semantics, made for the test, and
 `http3` over its own server (`http.mux_scenarios`, in test builds only).
 
+**A response left open** (`ResponseWriter.detach`) needs one that has begun; the request may still arrive, because
+whether its end comes with its head is up to the network. Nobody reads the rest. HTTP/3 asks the peer to stop
+(H3_NO_ERROR, RFC 9114 section 4.1). HTTP/2 can only say so with an RST_STREAM that ends the response too, so it drops
+the octets and gives their window back: the connection's always, the stream's until `max_body_bytes` is used up; from
+there the peer waits, and the response goes on. When the response ends first, RST_STREAM(NO_ERROR) follows (RFC 9113
+section 8.1). There is no `body_timeout` over HTTP/2, for such a request as for any other.
+
 **Direction:** a protocol module may depend on `http`; `http` never imports `http3`.
 
 `Detached` calls through a table of functions, so that one type serves every protocol. That costs about 6 ns for each
@@ -902,6 +909,8 @@ kept their size, so the place of the code in the binary is the likely cause; tha
 
 ## Backlog / deferred
 
+- **A pseudo-header in a trailer section over HTTP/2 is dropped** (2026-12-23): RFC 9113 section 8.1 calls such a request
+  malformed, so it should be a stream error (PROTOCOL_ERROR). `http3` does that already.
 - **Interim responses from a handler over HTTP/2** (2026-12-23): there is no call for a `103 Early Hints` or a
   `100 Continue` of the handler's own; `ResponseWriter` has none on any protocol.
 - **No bound on how long received octets stay unread** (2026-12-23): a streaming handler that never reads holds up to a

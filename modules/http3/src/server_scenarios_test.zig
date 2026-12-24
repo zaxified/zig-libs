@@ -56,6 +56,11 @@ fn over(comptime T: type, arena: std.mem.Allocator, sc: scenarios.Scenario, prob
     const shared = scenarios.options(sc, probe);
     var options: server.Options = .{ .handler = shared.handler };
     inline for (@typeInfo(http.mux.Options).@"struct".field_names) |n| @field(options, n) = @field(shared, n);
+    options.on_detached = struct {
+        fn ends(_: ?*anyopaque, d: http.mux.Detached, e: server.DetachedEvent) void {
+            if (e == .open) d.close(e.open);
+        }
+    }.ends;
     var r: Rig(T) = undefined;
     try r.init(.{ .options = options, .threads = true, .io = io, .client = if (raw) null else .{} });
     defer r.deinit();

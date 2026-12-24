@@ -10,6 +10,7 @@ const server = @import("server.zig");
 const session = @import("session.zig");
 const code = @import("error_code.zig");
 const harness = @import("server_harness.zig");
+const raw = @import("session_harness.zig");
 const Rig = harness.Rig;
 const StreamsTransport = harness.both[0];
 const SocketModel = harness.both[1];
@@ -922,6 +923,70 @@ test "a detached response the client gives up is gone once" {
         try testing.expectError(error.StreamGone, p.streams.?.push(p.gone.items[0], "x"));
         try r.empty();
     }
+}
+
+test "a response left open before the request ended: its end may come late, never, or behind a long body" {
+    const Late = enum { nothing, end, body, over_cap, reset };
+    inline for (both) |T| for (std.enums.values(Late)) |late| {
+        errdefer std.debug.print("late: {t}, {s}\n", .{ late, @typeName(T) });
+        var p: Probe = .{};
+        defer p.deinit();
+        var o = p.options();
+        o.stream_request = always;
+        if (late == .over_cap) o.max_body_bytes = 1000;
+        var r: Rig(T) = undefined;
+        try r.init(.{ .options = o, .client = null });
+        defer r.deinit();
+        _ = try r.h.control(.client);
+        var octets: std.ArrayList(u8) = .empty;
+        defer octets.deinit(testing.allocator);
+        try raw.headersFrame(&octets, testing.allocator, &postTo("/events"));
+        const id = try r.h.open(.client, .bidi);
+        try r.h.write(.client, id, octets.items);
+        try r.run();
+        const n: u62 = @backingInt(id);
+        try testing.expectEqualSlices(u62, &.{n}, p.opened.items);
+        const x = r.h.raw(.client, id);
+        try testing.expectEqual(@as(?u62, code.no_error), x.stopped);
+        const chunk: [4000]u8 = @splat('b');
+        octets.clearRetainingCapacity();
+        for (0..100) |_| try raw.frameOf(&octets, testing.allocator, 0x00, &chunk);
+        switch (late) {
+            .nothing => {},
+            .end => r.h.finish(.client, id),
+            // It was told to stop; what the transport still takes of this goes nowhere.
+            .body, .over_cap => {
+                try r.h.write(.client, id, octets.items);
+                r.h.finish(.client, id);
+            },
+            .reset => r.h.t(.client).reset(id, code.no_error),
+        }
+        try r.run();
+        const d = p.streams.?;
+        try testing.expectEqual(@as(usize, 1), d.count());
+        const before = r.h.raw(.client, id).octets.items.len;
+        try d.push(n, "event");
+        try d.flush();
+        try r.run();
+        try testing.expectEqualStrings("\x00\x05event", r.h.raw(.client, id).octets.items[before..]);
+        try testing.expectEqual(@as(usize, 0), p.gone.items.len);
+        // The others go on, and nothing was charged to them.
+        const other = try r.h.open(.client, .bidi);
+        octets.clearRetainingCapacity();
+        try raw.headersFrame(&octets, testing.allocator, &get);
+        try r.h.write(.client, other, octets.items);
+        r.h.finish(.client, other);
+        try r.run();
+        try testing.expect(r.h.raw(.client, other).fin);
+        try testing.expectEqual(@as(usize, 0), r.conn.unread_total);
+        d.close(n);
+        try r.run();
+        try testing.expect(r.h.raw(.client, id).fin);
+        try testing.expectEqual(@as(?u62, null), r.h.raw(.client, id).reset);
+        try testing.expectEqualSlices(u62, &.{n}, p.gone.items);
+        try testing.expectEqual(@as(u32, 0), p.errors);
+        try r.empty();
+    };
 }
 
 test "without a hook for it no response stays open" {

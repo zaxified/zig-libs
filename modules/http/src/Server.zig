@@ -4975,6 +4975,9 @@ pub const ResponseWriter = struct {
     /// so a stray detach degrades to a truncated-looking close rather than
     /// a corrupted next response. The h2 dispatcher path ignores the flag
     /// and finishes normally.
+    ///
+    /// Over HTTP/2 and HTTP/3 the response has to have begun, or it ends. The
+    /// request may still be arriving: what is left of it is thrown away.
     pub fn detach(rw: *ResponseWriter) void {
         rw.detached = true;
     }
