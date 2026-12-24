@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! A request and its answer between two sessions, over a transport written here: two ends that see
-//! the same buffers. It is the smallest thing that meets the contract, without flow control; a real
-//! adapter keeps the octets of a QUIC connection in the same places.
+//! A request and its answer over a transport written here: two ends that see the same buffers. It is
+//! the smallest thing that meets the contract, without flow control; a real adapter keeps the octets
+//! of a QUIC connection in the same places. The client is a session, the server a `ServerConnection`
+//! with a handler as `http` has them for HTTP/1.1 and HTTP/2, on a thread of its own.
 
 const std = @import("std");
+const http = @import("http");
 const http3 = @import("http3");
 const transport = http3.transport;
 const StreamId = transport.StreamId;
@@ -122,6 +124,23 @@ const End = struct {
 
 const Session = http3.Session(End);
 
+fn hello(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+    std.debug.print("server got {s} {s}\n", .{ req.method_token, req.path });
+    try rw.setHeader("content-type", "text/plain");
+    try rw.writeAll("hello\n");
+}
+
+/// A thread for each request. A server has a pool that says no when it is full.
+fn spawn(_: ?*anyopaque, task: http.mux.Task) bool {
+    const thread = std.Thread.spawn(.{}, struct {
+        fn run(t: http.mux.Task) void {
+            t.func(t.ctx);
+        }
+    }.run, .{task}) catch return false;
+    thread.detach();
+    return true;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var wire: Wire = .{};
@@ -129,33 +148,26 @@ pub fn main(init: std.process.Init) !void {
     var server_end: End = .{ .wire = &wire, .side = .server };
     var client: Session = .init(gpa, .client, .{});
     defer client.deinit();
-    var server: Session = .init(gpa, .server, .{});
-    defer server.deinit();
+    var server: http3.ServerConnection(End) = undefined;
+    try server.init(gpa, .{ .handler = hello, .dispatcher = .{ .spawn = spawn } });
+    defer server.deinit(); // waits for the handlers
 
-    // Nanoseconds of a monotonic clock, from the caller; this example stands still.
-    const now: u64 = 0;
     _ = try client.request(&client_end, &.{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":authority", .value = "example.org" },
         .{ .name = ":path", .value = "/" },
-    }, true, now);
+    }, true, 0);
 
-    // A turn: give the session the transport's events, then take its own until null.
-    var done = false;
-    for (0..16) |_| {
-        while (server_end.event()) |e| server.handle(&server_end, e, now);
-        while (server.next(&server_end, now)) |e| switch (e) {
-            .head => |request| {
-                var fields = request.fields;
-                defer fields.deinit(gpa);
-                for (fields.fields) |f| std.debug.print("server got {s}: {s}\n", .{ f.name, f.value });
-                try server.sendHead(&server_end, request.id, &.{.{ .name = ":status", .value = "200" }}, false, now);
-                _ = try server.sendData(&server_end, request.id, "hello\n", true, now);
-            },
-            .failed, .closed => return error.Unexpected,
-            else => {},
-        };
+    while (true) {
+        // Nanoseconds of a monotonic clock, the same for both.
+        const now: u64 = @intCast(std.Io.Clock.awake.now(init.io).nanoseconds);
+
+        // The server's turn. A real one sleeps after `.wait` until input, `nextDeadline`, or
+        // `Options.wake`; here the client goes on meanwhile.
+        if (server.drive(&server_end, now) == .done) return error.Unexpected;
+
+        // The client's: give the session the transport's events, then take its own until null.
         while (client_end.event()) |e| client.handle(&client_end, e, now);
         while (client.next(&client_end, now)) |e| switch (e) {
             .head => |answer| {
@@ -171,11 +183,9 @@ pub fn main(init: std.process.Init) !void {
                     std.debug.print("client got {d} octets: {s}", .{ n, buf[0..n] });
                 }
             },
-            .end => done = true,
-            .failed, .closed => return error.Unexpected,
+            .end => return,
+            .failed, .reset, .closed => return error.Unexpected,
             else => {},
         };
-        if (done) return;
     }
-    return error.NoAnswer;
 }

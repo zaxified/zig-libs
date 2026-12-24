@@ -90,6 +90,24 @@ pub const Detached = struct {
     }
 };
 
+/// What may still come of a request whose response is left open.
+pub const Rest = struct {
+    /// The peer has not ended it.
+    incomplete: bool,
+    /// Octets its body may still have by `Options.max_body_bytes`. Null: any.
+    allowed: ?u64,
+    /// Octets its declared `content-length` still has to bring. Null: none was
+    /// declared.
+    remaining: ?u64,
+};
+
+/// `Options.server_name` or `alt_svc` as it can go on the wire: without white
+/// space around it. Null when nothing is left, or it holds CR, LF or NUL.
+pub fn usableValue(given: ?[]const u8) ?[]const u8 {
+    const value = std.mem.trim(u8, given orelse return null, " \t");
+    return if (value.len != 0 and h1.isValidFieldValue(value)) value else null;
+}
+
 /// What `Options.on_detached_idle` tells the serve loop to do next.
 pub const IdleVerdict = enum { proceed, close };
 
@@ -920,7 +938,7 @@ fn checkTransport(comptime S: type) void {
         .{ "publishIdle", fn (*S) void },
         .{ "server", fn (*S) ?*Server },
         .{ "canDetach", fn (*const S) bool },
-        .{ "detach", fn (*S, Id) bool },
+        .{ "detach", fn (*S, Id, Rest) bool },
     }) |f| checkFn(who, S, f[0], f[1]);
     if (S.inline_handlers) checkFn(who, S, "pump", fn (*S) error{Closed}!void);
 }
@@ -1078,6 +1096,11 @@ fn checkFn(comptime who: []const u8, comptime S: type, comptime name: []const u8
 ///     everything the handler wrote was taken. The job is removed next. From
 ///     then on the stream is the session's own: it hears of a reset without
 ///     `dropJob` and reports it in `takeClosed`;
+///   * the request need not be complete (`Rest`). Nobody will read what is left
+///     of it: a session where that can be said without ending the response is
+///     told `stopReading` right after `detach`. HTTP/2 cannot say it; it drops
+///     the octets, gives their window back, and no more of the stream's than
+///     `Rest.allowed`;
 ///   * nothing here wakes the owner for it. If the owner may be waiting, and has
 ///     to push to the stream or to count it as open, `detach` wakes it, and so
 ///     does `push` or `flush` when called from another task.
@@ -1143,12 +1166,8 @@ pub fn Mux(comptime Session: type) type {
             // `Options.dispatcher`.
             std.debug.assert(Session.inline_handlers or s.gate.threaded);
             s.gate.begun = true;
-            if (s.opts.server_name) |name| {
-                if (!h1.isValidFieldValue(name)) s.opts.server_name = null;
-            }
-            if (s.opts.alt_svc) |v| {
-                if (v.len == 0 or !h1.isValidFieldValue(v)) s.opts.alt_svc = null;
-            }
+            s.opts.server_name = usableValue(s.opts.server_name);
+            s.opts.alt_svc = usableValue(s.opts.alt_svc);
         }
 
         /// Take a request in, once its head is decoded. On success the record owns
@@ -1437,18 +1456,18 @@ pub fn Mux(comptime Session: type) type {
 
         /// Take stream `id` out of the request lifecycle with its response left
         /// open — the second half of `ResponseWriter.detach`. Returns false when
-        /// the stream cannot be detached (request not fully arrived, response
-        /// head never flushed, stream already dead), in which case the caller
-        /// finishes the response normally.
-        fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: StreamId) bool {
-            // Only a fully-arrived request can leave its stream open: h2 has no
-            // half-close of the peer's sending direction short of RST_STREAM,
-            // which would kill the response with it.
+        /// the stream cannot be detached (response head never flushed, stream
+        /// already dead), in which case the caller finishes the response
+        /// normally. The request may still be arriving: whether its end came
+        /// with the head is the network's doing, not the handler's. The rest of
+        /// it is thrown away. `body`: what the handler left of the body cap and of the
+        /// declared length.
+        fn detachJob(s: *Session, f: *Framer, rw: *Server.ResponseWriter, id: StreamId, body: *const StreamBody) bool {
             {
                 s.gate.lock();
                 defer s.gate.unlock();
                 const job = s.jobs.getPtr(id) orelse return false;
-                if (!job.complete or job.rst) return false;
+                if (job.rst) return false;
             }
             // Everything the handler wrote — head included — must reach the
             // wire now: nothing may stay held for an END_STREAM that is not
@@ -1461,9 +1480,17 @@ pub fn Mux(comptime Session: type) type {
             s.gate.lock();
             defer s.gate.unlock();
             // The owner may have ended the stream since the flush.
-            if (s.gate.threaded) if (s.jobs.getPtr(id)) |job| if (job.rst) return false;
-            if (!s.detach(id)) return false;
-            if (s.jobs.getPtr(id)) |job| job.dispatched = false;
+            const job = s.jobs.getPtr(id) orelse return false;
+            if (job.rst) return false;
+            const unread = job.unread().len;
+            const rest: Rest = .{
+                .incomplete = !job.complete,
+                .allowed = if (body.budget) |left| left -| unread else null,
+                .remaining = if (body.remaining) |left| left -| unread else null,
+            };
+            if (!s.detach(id, rest)) return false;
+            if (rest.incomplete and !Session.inline_handlers) s.stopReading(id);
+            job.dispatched = false;
             removeJob(s, id);
             return true;
         }
@@ -1500,7 +1527,10 @@ pub fn Mux(comptime Session: type) type {
                 // and does nothing for the others.
                 if (job.rst) {
                     _ = s.abort(id, .internal);
-                } else if (disp != .close and !job.complete and !job.over_cap) {
+                } else if ((disp != .close or !Session.inline_handlers) and !job.complete and !job.over_cap) {
+                    // (HTTP/2 drops the connection at once for `.close`; any
+                    // other owner has the open responses to finish first, and
+                    // would wait for the end of an upload nobody reads.)
                     s.stopReading(id);
                 }
                 // The handler has returned: nothing points into the job any more.
@@ -1812,7 +1842,7 @@ pub fn Mux(comptime Session: type) type {
             // cannot keep one, the flag is ignored and the response ends
             // normally — as `ResponseWriter.detach` documents.
             if (!failed and rw.detached and s.canDetach()) {
-                if (detachJob(s, &framer, rw, id)) return .keep;
+                if (detachJob(s, &framer, rw, id, &sb)) return .keep;
             }
             if (!failed) rw.end() catch {
                 failed = true; // e.g. body ≠ declared Content-Length
@@ -1881,6 +1911,17 @@ pub fn Mux(comptime Session: type) type {
         fn respondError(s: *Session, id: StreamId, status: u16) Disposition {
             s.gate.lock();
             defer s.gate.unlock();
+            // The job of the request is there until the answer is out.
+            const preview: RequestPreview = .{ .fields = s.jobs.getPtr(id).?.headers.fields };
+            return answer(s, id, status, preview.method() == .head);
+        }
+
+        /// The same for a request that never became a job: its head was too
+        /// large to read, say. The fields every answer of the server's own has
+        /// (`date`, `server`, `alt-svc`, `error_headers`) are on it too.
+        /// `head_only`: it is known to be a HEAD request. `on_error` is not
+        /// told. **Caller holds the gate.**
+        pub fn answer(s: *Session, id: StreamId, status: u16, head_only: bool) Disposition {
             const reason = Server.reasonPhrase(status);
             var status_buf: [8]u8 = undefined;
             var len_buf: [8]u8 = undefined;
@@ -1927,9 +1968,6 @@ pub fn Mux(comptime Session: type) type {
                 n += 1;
                 used += 1;
             }
-            // The job of the request is there until the answer is out.
-            const preview: RequestPreview = .{ .fields = s.jobs.getPtr(id).?.headers.fields };
-            const head_only = preview.method() == .head;
             return s.sendAnswer(id, fields[0..n], if (head_only) "" else body_text);
         }
 

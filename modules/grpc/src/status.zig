@@ -223,10 +223,18 @@ pub fn decodeMessageAlloc(gpa: std.mem.Allocator, value: []const u8) std.mem.All
     return gpa.realloc(buf, used.len) catch buf[0..used.len];
 }
 
+/// Whether `message[i]` goes out as it is. A space at either end does not: it
+/// would be white space around a field value, which is not part of the value
+/// (RFC 9110 §5.5) and is lost on the way.
+fn plain(message: []const u8, i: usize) bool {
+    if (message[i] == ' ' and (i == 0 or i == message.len - 1)) return false;
+    return unencoded(message[i]);
+}
+
 /// Encoded length of `message` — what `encodeMessage` will write.
 pub fn encodedMessageLen(message: []const u8) usize {
     var n: usize = 0;
-    for (message) |c| n += if (unencoded(c)) 1 else 3;
+    for (0..message.len) |i| n += if (plain(message, i)) 1 else 3;
     return n;
 }
 
@@ -238,8 +246,8 @@ pub fn encodedMessageLen(message: []const u8) usize {
 pub fn encodeMessage(message: []const u8, out: []u8) []u8 {
     const hex = "0123456789ABCDEF";
     var n: usize = 0;
-    for (message) |c| {
-        if (unencoded(c)) {
+    for (message, 0..) |c, i| {
+        if (plain(message, i)) {
             if (n >= out.len) break;
             out[n] = c;
             n += 1;
@@ -330,7 +338,11 @@ test "grpc-message: a malformed escape survives verbatim" {
 // escape with upper-case hex digits.
 test "grpc-message: the edges of the unencoded range, and upper-case hex" {
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(" $&~", encodeMessage(" $&~", &buf));
+    try testing.expectEqualStrings("a $&~", encodeMessage("a $&~", &buf));
+    // Spaces at the ends would not survive as part of a field value.
+    try testing.expectEqualStrings("%20  a b %20", encodeMessage("   a b  ", &buf));
+    try testing.expectEqualStrings("%20", encodeMessage(" ", &buf));
+    try testing.expectEqual(@as(usize, 12), encodedMessageLen("   a b  "));
     try testing.expectEqualStrings("%25", encodeMessage("%", &buf));
     try testing.expectEqualStrings("%1F%7F", encodeMessage("\x1f\x7f", &buf));
     try testing.expectEqualStrings("%AB%CD", encodeMessage("\xab\xcd", &buf));

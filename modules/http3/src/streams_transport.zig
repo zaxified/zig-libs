@@ -22,6 +22,9 @@ pub const Options = struct {
     /// Receive window of one stream, and of the connection.
     stream_buffer: u32 = 2048,
     connection_buffer: u32 = 16 << 10,
+    /// What a stream may write though the others filled the send buffer; `quic` allows 16 KiB. With 0 a
+    /// writer meets a shut window at once, with more its octets wait behind it in the buffer.
+    send_share: u32 = 0,
     max_streams_bidi: u32 = 100,
     max_streams_uni: u32 = 3,
     early_data: EarlyData = .none,
@@ -180,6 +183,7 @@ const PairOf = struct {
             .max_streams_uni = options.max_streams_uni,
             .send_stream_cap = options.stream_buffer,
             .send_conn_cap = options.connection_buffer,
+            .send_stream_share = options.send_share,
         };
         p.* = .{
             .pool = .init(gpa, .{}),

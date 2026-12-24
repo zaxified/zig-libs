@@ -2137,6 +2137,33 @@ test "h2 client: both directions live on one stream — send and receive interle
     try testing.expectEqual(@as(?hpack.HeaderList, null), s.trailers(sid));
 }
 
+test "h2 client: a download with more padding than a window holds ends (offline)" {
+    const gpa = testing.allocator;
+    var in: Reader = .fixed("");
+    var out_buf: [65536]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &in, &out, .{});
+    defer s.deinit();
+
+    const sid = try s.request(.get, "/padded", .{ .authority = "t" });
+    var peer: Peer = try .init(&out);
+    defer peer.deinit();
+    try peer.srv.conn.sendHeaders(&peer.srv.wire, sid, &ok_fields, false);
+    // Padding is charged to the windows, and the caller never sees it.
+    const frames = s.conn.local_settings.initial_window_size / 256 + 1000;
+    for (0..frames) |i| try h2.encodeData(gpa, &peer.srv.wire, sid, "xyz", .{ .pad = 255, .end_stream = i + 1 == frames });
+    try peer.toClient(&in);
+    var got: usize = 0;
+    var rbuf: [4096]u8 = undefined;
+    while (true) {
+        const n = try s.readBody(sid, &rbuf);
+        if (n == 0) break;
+        got += n;
+    }
+    try testing.expectEqual(@as(usize, 3 * frames), got);
+    s.release(sid);
+}
+
 test "h2 client: the response head is delivered long before any DATA (offline)" {
     const gpa = testing.allocator;
     var in: Reader = .fixed("");

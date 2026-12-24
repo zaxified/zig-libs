@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** a status message that begins or ends with a space arrives whole: that space goes out as `%20` (`encodeMessage`, `encodedMessageLen`). As white space around a field value it was dropped on the way, or refused by a strict peer.
+  Affected: tags 2026-08-14 to 2026-12-19.
+- **2026-12-23** — **BEHAVIOURAL (server):** SP and HTAB around the value of custom metadata are taken off before it is sent (`http` does it for every header and trailer; they are not part of a field value). Metadata that needs them goes under a `-bin` name.
+
 - **2026-12-23** — Docs: the buffer contracts of `metadata.encodeValue` and `web.Decoder.push`.
 
 - **2026-12-22** — **BREAKING (no-panic sweep):** `frame.encodeInto(out, message)` returns `error{ MessageTooLarge, WrongBufferSize }!void` (was `void`, with an `assert` on the buffer size and an unchecked `@intCast` of the length), and `frame.encodeAlloc` gains `error.MessageTooLarge` (a message over 4 GiB - 1 no longer fits the 4-byte prefix). **BEHAVIOURAL:** `Timeout.fromNanos` / `fromMillis` no longer overflow for a count near `maxInt(u64)` (rounding up is `ns / scale + 1` when there is a remainder); `Timeout.write` clamps a value above `Timeout.max_value` and returns the empty string for a buffer that cannot hold the wire form; `statusToError(.ok)` is `error.Unknown` and `ServerCall.fail(.ok, …)` records `.unknown` (was `unreachable` / an assert); `compression.compress` / `decompress` with `.identity` copy (were an assert); `statusDecodeMessage` / `statusEncodeMessage` fill a too-short `out` with what fits instead of asserting. Tests: the `sweep …` tests in `call.zig`, `status.zig`, `compress.zig`, `frame.zig`, `server_test.zig`. Delta mutation: see SPEC.

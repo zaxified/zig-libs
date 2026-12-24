@@ -2503,3 +2503,21 @@ test "sweep server: a handler that fails with status OK answers UNKNOWN, not a t
     const r = peer.resp(sid);
     try testing.expectEqualStrings("2", r.header("grpc-status").?);
 }
+
+test "a status message with spaces around it arrives whole" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "  indented: ", " ", "   ", "plain" }) |text| {
+        errdefer std.debug.print("message \"{s}\"\n", .{text});
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var router = defaultRouter();
+        try peer.conn.sendPreface(&peer.wire);
+        const req = try encodeReq(gpa, .{ .text = text, .count = 7 });
+        defer gpa.free(req);
+        const sid = try startCall(&peer, "/echo.Echo/Fail", &.{req});
+        try runOffline(&peer, &router);
+        var buf: [64]u8 = undefined;
+        const got = status_mod.decodeMessage(peer.resp(sid).header("grpc-message").?, &buf);
+        try testing.expectEqualStrings(text, got);
+    }
+}
