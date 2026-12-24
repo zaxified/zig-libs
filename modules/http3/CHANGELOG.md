@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **BUG FIX:** `Session`: a refused CONNECT may have trailers (the client
+  closed the connection with H3_FRAME_UNEXPECTED); a finished answer is no longer reset when
+  the client resets only its request.
 - **2026-12-23** — **BUG FIX:** `Session` with a QPACK dynamic table: after the peer closed,
   acknowledgments waiting to be sent no longer drop the heads and trailers read then (their
   memory was lost too). After a close of its own the session tells no `.head`.

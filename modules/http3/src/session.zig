@@ -151,7 +151,8 @@ pub fn Session(comptime T: type) type {
             writable: StreamId,
             /// The peer's transport has all we sent.
             delivered: StreamId,
-            /// The peer cancelled. Both directions are over.
+            /// The peer reset its side: nothing more is read. What we had finished (`end` given and
+            /// written) still goes; an unfinished message of ours is given up.
             reset: transport.StreamCode,
             /// The peer wants no more of what we send.
             stopped: transport.StreamCode,
@@ -487,7 +488,9 @@ pub fn Session(comptime T: type) type {
             if (st.read_over) return;
             if (!s.charge(q, st)) return;
             s.endReading(q, st, false);
-            if (!st.write_over) {
+            // An answer already finished still goes (RFC 9114 section 4.1.1: a cancel ends what is
+            // open); an unfinished one goes with the request.
+            if (!st.write_over and !st.fin_sent) {
                 q.reset(st.id, code.request_cancelled);
                 s.endWriting(st);
             }
@@ -974,8 +977,10 @@ pub fn Session(comptime T: type) type {
                 },
                 .response => if (m.status >= 200) {
                     st.phase = .body;
+                    // A CONNECT that was refused is an ordinary answer (RFC 9114 section 4.4).
+                    st.connect = st.connect and m.status < 300;
                     st.no_content = st.head_request or m.status == 204 or m.status == 304;
-                    if (!st.no_content and !(st.connect and m.status < 300)) st.content_length = m.content_length;
+                    if (!st.no_content and !st.connect) st.content_length = m.content_length;
                 },
             }
             st.told = true;
