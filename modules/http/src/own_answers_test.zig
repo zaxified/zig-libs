@@ -196,6 +196,24 @@ test "h1: the server's own answer to HEAD has the head of the answer and no cont
     }
 }
 
+test "h1: the 500 for unusable stream buffers is sent before the request is read, with its text" {
+    var p: Probe = .{};
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var in: Reader = .fixed("HEAD / HTTP/1.1\r\nHost: t\r\n\r\n");
+    var head_buf: [256]u8 = undefined;
+    var body_buf: [16]u8 = undefined;
+    var response_buf: [16]u8 = undefined;
+    Server.serveStream(.{ .handler = Probe.handler, .context = &p }, &in, &out.writer, .{
+        .head = &head_buf,
+        .request_body = &body_buf,
+        .response_body = &response_buf,
+        .chunk = &.{},
+    });
+    try testing.expectEqualStrings("500", out.written()[9..12]);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "\r\n\r\nInternal Server Error\n"));
+}
+
 test "h1: a 1xx a handler sets is never the final head" {
     for (interim) |path| {
         errdefer std.debug.print("path: {s}\n", .{path});

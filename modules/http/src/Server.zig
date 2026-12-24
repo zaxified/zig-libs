@@ -11554,6 +11554,9 @@ test "buffers_provider: nothing to lend is 503 and a closed connection, not a dr
 
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "hello"));
     try testing.expect(std.mem.find(u8, got, "503") != null);
+    // Refused before any request was read, so nobody knows its method: the
+    // text goes out.
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nService Unavailable\n"));
     // The one that was lent came back; the one that was refused was never
     // handed out, so it must not be released either.
     try testing.expectEqual(@as(usize, 1), cp.releases);

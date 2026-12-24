@@ -666,6 +666,12 @@ under *Anchoring*.
   1 equivalent, 0 open. The first run left two further survivors, closed with tests (a `chunked` head over a bounded
   stream; a gzip-labelled stream announced as empty). Equivalent: dropping the `synthetic` condition on the HEAD
   answer, because a network answer to HEAD already has an empty body and no decoder.
+- **Delta mutation 2026-12-23 of the four server defects** (the server's own answer to `HEAD` on both protocols, a 1xx
+  status set by a handler, no `RST_STREAM` on a closed stream, a body there is no memory for): 53 mutants, 51 killed,
+  2 equivalent, 0 open. The first run left five survivors of the chosen test files: one was killed by the full suite, two
+  by new assertions (the answers sent before the request is read keep their text: the 503 for no buffers, the 500 for
+  unusable ones). Equivalent: `head_only` on the refusal of the asterisk-form under `CONNECT` (never a `HEAD`), and on the
+  414 of a path that does not fit the buffer for dot segments (`checkOriginPath` bounds it first).
 - **Delta mutation 2026-12-23 of the split into `mux.zig` and `h2_server.zig`** (the lines that were written or changed:
   `Gate`, `drain`, `checkHead`'s new option, admission, dispatch, detach, the once-per-connection checks, the end of a
   connection, the results of the seam functions on both sides): 129 mutants, 122 killed, 7 equivalent, 0 open. The first
