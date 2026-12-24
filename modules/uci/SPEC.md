@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenWrt libuci / `uci` CLI (file codec, staged-delta replay, edit operations, `uci show`, atomic durable `commit` under the package `flock`, `import` and `import -m`, `batch`, `revert` down to an option, `save`, `-c -t -p -C -d -f`; a rename onto a name or key already in use as the binary performs it (the pair is held and merged as a reload would), and typed ucimap, hooks, `-S`, `-q`, `changes`, `-n/-N` consciously left out, see Compared with) (surveyed 2026-11-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-04 (692/729, 37 eq) · src 3249703f29a28214
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (700/737, 37 eq) · src 21437b5f1fe9ecb0
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, UCI_FUZZ) · ct n/a — OpenWrt config parsing (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: Editor growth capped at max_total_items, hashed lookups, `max_delta_work` → WorkLimitExceeded, linear delList/show, `max_show_len` → OutputTooLarge; delta audit 76/77 + 1 argued)
 
@@ -332,3 +332,5 @@ None open.
 - **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
 **What the tests actually contain.** (2026-10-04) `src/testdata/delta_capture.txt` (`tools/capture-delta.sh`): three scenarios of real `uci` commands — config, the delta file it wrote, `uci -X show` and `uci show` after — replayed by `applyDelta`/`Editor` and compared byte for byte; generated ids pinned to the binary's. Before that: `root.zig`'s "real uci capture" section asserts against verbatim `uci export` / `uci show` stdout captured from a real uci binary, which is what surfaced two symmetric escape bugs a round trip could not see; `src/testdata/grammar_capture.txt` (130 probe files, `tools/capture-grammar.sh`) pins the statement grammar — backslash, `;`, empty values, `package` — against the same binary's `uci show`; since 2026-10-06 the parser AND the serializer are anchored to libuci itself on 465 inputs (the 65 grammar probes + 400 seeded random configs, `tools/libuci_corpus.py` -> `zig build interop-uci -- --capture` -> `src/testdata/libuci_capture.zig`, replayed by `src/libuci_oracle_test.zig`): this module's model equals libuci's or both refuse (137 same, 316 both refuse, 0 value divergences), the 3 fail-open inputs are exactly the empty-word shape (U18) and the 9 refusals exactly the deliberate strictness errors, and libuci reads every text `serialize` writes back as the model it was written from
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 8 mutants, 8 killed, 0 equivalent, 0 open. Source `3249703f29a28214` → `21437b5f1fe9ecb0`.

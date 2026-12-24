@@ -6,7 +6,7 @@
 
 **Scope:** core — xmlsec 1.3.12 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-04 (157/162, 5 eq) · src 1d1b86cfa3c60565
+**Audit:** review 2026-09-03 · mutation 2026-12-04 (157/162, 5 eq) · src f7cd55ca32cb516b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, XMLDSIG_FUZZ) · ct n/a — public-key verification only: the key, document and signature are public; the one secret-adjacent buffer, a decrypted assertion canonicalized by `verify`, is wiped on release, not branched on · panic 2026-11-13 (sweep of every pub entry point: canonical-output cap against exclusive-C14N namespace re-rendering, O(1) rendered-namespace lookups, PrefixList cost per declaration)
 
@@ -240,6 +240,8 @@ element, prolog/epilog PIs and comments under `URI=""`, `#` and empty ids, uniqu
   Mutants over compile-time arguments (digest and hash types) are written as whole-expression runtime alternatives; a
   runtime switch inside a `comptime` argument is inert.
 - **Delta mutation 2026-11-25:** 1 mutant over the one changed guard, killed by the test its commit added.
+
+**Source re-pin 2026-12-23 (no run, `1d1b86cfa3c60565` → `f7cd55ca32cb516b`):** the change since the run is the move of its maps to the keyed ones (declarations and `init` calls, no logic of its own; the behaviour that changed is `keyedhash`, mutated there), so no mutant was run; the counts and their date are unchanged.
 - **Delta audit 2026-12-04** (`constantTimeEql` is `std.crypto.timing_safe.compare` after the length check, no longer a hand
   loop; the digest comparison is its only caller): 4 mutants (the length guard dropped and flipped, the verdict inverted, the
   byte order argument), 3 killed, 1 equivalent (`.big` to `.little`: two slices of equal length are equal in either byte

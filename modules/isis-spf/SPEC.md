@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd SPF (10.7, `isis_spf.c` behaviour) and holo-isis `spf.rs` (v0.9.0), ISO 10589 §7.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-22 (120/138, 18 eq) · src 94a37f1dd8491a6a
+**Audit:** review 2026-09-03 · mutation 2026-12-23 (137/156, 19 eq) · src 593440bde1f82b3a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_SPF_FUZZ) · ct n/a — SPF computation (keyword review, 2026-10-07) · panic 2026-12-22 (hand-built prefix lengths are refused; LAN expansion no longer quadratic in the database)
 
@@ -382,6 +382,8 @@ at most 24- and 32-bit terms; the `unreachable`s cover errors the passed options
 skip inside it), all killed.
 
 **Source re-pin 2026-12-23 (no run, `9786027787182d51` → `94a37f1dd8491a6a`):** comments only; no mutated line changed behaviour.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 18 mutants, 17 killed, 1 equivalent, 0 open. Equivalent: the guard that skips duplicate ids (they are unreachable phantom nodes, cost only). Source `94a37f1dd8491a6a` → `593440bde1f82b3a`.
 
 ## Backlog / deferred
 

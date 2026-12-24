@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation 2026-12-23 (21/21) · src 5c78a49fff5607ce
+**Audit:** review none · mutation 2026-12-23 (28/29, 1 eq) · src 519ab419b104cba0
 
 **Hardening:** fuzz none · ct n/a — the key guards processing time only, and SipHash has no secret-dependent branch · panic 2026-12-23 (no `assert`, `unreachable` or `@panic` outside a `@compileError` for a key type with padding)
 
@@ -65,3 +65,5 @@ the forwarding methods have no mutant.
 **Source re-pin 2026-12-23 (no run, `9d632d0a47cdbce2` → `88447dd53590b153`):** one fuzz test added.
 
 **Source re-pin 2026-12-23 (no run, `88447dd53590b153` → `5c78a49fff5607ce`):** parameter names only (`k` → `text`).
+
+**Delta mutation 2026-12-23** (the whole module again, with the one-pass `Key.hash`), ReleaseSafe, schemata: 29 mutants, 28 killed, 1 equivalent, 0 open. Equivalent: the tail load of the one-pass hash (cost only). Source `5c78a49fff5607ce` → `519ab419b104cba0`.

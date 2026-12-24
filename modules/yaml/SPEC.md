@@ -6,7 +6,7 @@
 
 **Scope:** core — libyaml 0.2.5 / libfyaml 1.0 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-11 (1037/1130, 93 eq) · src 2866472b9c7eb814
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (1042/1135, 93 eq) · src 3a22519a849eff5c
 
 **Hardening:** fuzz 2026-10-04 (240,000 runs clean (YAML_FUZZ)) · ct n/a — YAML parsing (keyword review, 2026-10-07) · panic 2026-11-25 (independent sweep of every pub entry point, YS-1..YS-8: `%TAG` handles in a hash map (20k directives 28 s → 0.15 s), per-document anchor table reset bounded, tab-only lines and collection keys no longer quadratic, the scanner's simple-key walk over live levels only, a total budget on resolved tag bytes in the `Parser` (`max(1 MiB, 16 × source)`), emit/`typed.toValue` past 4096 levels a checked panic, `valueEql` identity fast path; `src/sweep_test.zig`)
 
@@ -503,6 +503,8 @@ bare `Parser` and `max_heap_bytes = null`.
 ## Backlog / deferred
 
 None open.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 5 mutants, 5 killed, 0 equivalent, 0 open. Source `2866472b9c7eb814` → `3a22519a849eff5c`.
 
 ## Roadmap
 

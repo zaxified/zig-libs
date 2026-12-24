@@ -6,7 +6,7 @@
 
 **Scope:** core — Jinja2 3.1.6 (surveyed 2026-09-30, S3 pass 2026-11-13): faithful core and oracle-checked, now with `format`, `groupby`, `wordwrap`, `filesizeformat`, Unicode case mapping and the `sameas`/`callable` tests; remaining gaps listed in §6 and the builtin table in §6.1 (`urlize`, `pprint`, `random`, `attr`, the `lipsum` global, `{% trans %}`)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-22 (590/635, 45 eq) · src f7a3156ea8bc1dfd
+**Audit:** review 2026-09-02 · mutation 2026-12-23 (604/653, 49 eq) · src 01d854ce2fbf0fcf
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JINJA_FUZZ) · ct n/a — template engine (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable on template or context data; five inputs that cost time quadratic in their size or ran an empty loop 10**18 times are now linear)
 
@@ -461,6 +461,8 @@ is not, so the two are not the same file.
   code points verbatim (now `\x85`, `\u2028`, `\xa0`… as CPython). Two of the run's mutants sat on
   code the fixes replaced and were dropped; 14 mutants over the fixes are all killed.
 - **Source re-pin 2026-12-23 (no run, `4bc554658759ea20` → `f7a3156ea8bc1dfd`):** only comment lines under `src/` changed (limits and behaviour written down), so no mutant was run; the counts and their date are unchanged.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 18 mutants, 14 killed (2 as a hang), 4 equivalent, 0 open. Equivalent: the type tag of the structural hash (cost only, it keeps hashes of different types apart), the guard that skips empty slices (they are never memoized), and the two terms that keep a list's address key apart from a pair slice's (the two never share an address). Source `f7a3156ea8bc1dfd` → `01d854ce2fbf0fcf`.
 
 **Taking the anchor** (`tools/interop.zig` + `tools/reference.py`, a program, never
 built by `test-jinja`). It renders the corpus with the reference and captures

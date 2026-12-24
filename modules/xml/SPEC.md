@@ -6,7 +6,7 @@
 
 **Scope:** core — libxml2 2.15 / libexpat 2.8 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-23 (652/689, 37 eq) · src 061d89f1875b458a
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (663/701, 38 eq) · src 4f630c7ba4476d9d
 
 **Hardening:** fuzz 2026-12-23 (XML_FUZZ, 200,000 runs per harness clean, `xml-reader` added: random chunk sizes against `parse`) · ct n/a — XML parsing (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable is reachable from document, option or tree data; entity expansion, nesting and node counts are budgeted)
 
@@ -376,3 +376,5 @@ use `std.math.mul`/`add`; entity expansion is charged per byte (`chargeEntity`),
 UTF-16 and Latin-1 transcoding, DOCTYPE skipping and the tree walks are linear and iterative. No MED finding; two LOW
 notes were settled on 2026-12-23 (both fixed: `max_elements` counts comments, processing instructions and CDATA sections too,
 the writer checks the names of a hand-built tree). No source change, so no mutation run: the source hash is unchanged.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 12 mutants, 11 killed, 1 equivalent, 0 open. Equivalent: the bound of the linear namespace lookup (the hashed path gives the same answer). Source `061d89f1875b458a` → `4f630c7ba4476d9d`.

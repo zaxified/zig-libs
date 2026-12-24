@@ -6,7 +6,7 @@
 
 **Scope:** parity — Prometheus tsdb v3.15 as an embedded store (labelled series, `=`/`!=`/`=~`/`!~` matchers, label listing, retention by time and bytes, delete by range, compaction with Gorilla encoding, cardinality limit), against tsink, tstorage, VictoriaMetrics; deliberately not: WAL + in-memory head (every commit is durable instead — owner 2026-10-20), PromQL, exemplars/native histograms, mmap (kvtree's) (surveyed 2026-10-20; raised from core)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-15 (355/397, 42 eq) · src 13be69f843cc0e45
+**Audit:** review 2026-10-04 · mutation 2026-12-23 (357/399, 42 eq) · src d96eeb8684db02d3
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, TSDB_FUZZ) · ct n/a — time series store (keyword review, 2026-10-07) · panic 2026-10-30 (sweep of every pub entry point + blind review: on-disk counters/lengths checked at use, chunk options of 0 = default, retention chunk memory bounded, canonical form refused before work, series count valid across own commits; delta audit 39/39)
 
@@ -518,3 +518,5 @@ None open.
 - **Oracle n/a** — class C/D carries no anchor debt, so there is no oracle grade to give.
 
 **What the tests actually contain.** embedded time-series store; row-key shape Prometheus-like but no wire interop
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 2 mutants, 2 killed, 0 equivalent, 0 open. Source `13be69f843cc0e45` → `d96eeb8684db02d3`.

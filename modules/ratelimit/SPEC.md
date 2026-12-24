@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — golang.org/x/time v0.15.0 `rate`, the reference, gives a reservation's tokens back AGAIN on every repeated `CancelAt`: burst 3 at 1/s, `AllowN(t0, 3)`, `ReserveN(t0, 3)`, then the same reservation cancelled ten times with an `AllowN(t0, 3)` after each admitted 30 events at one instant against a burst of 3 (`tools/lead_probe`); this module zeroes a cancelled reservation, so a second cancel is a no-op (test "TokenBucket: reserveNAt honours max_wait; a second cancel is a no-op (deliberate x/time/rate divergence)") (measured 2026-10-24)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (268/287, 19 eq) · src ecba7375c78704ed
+**Audit:** review 2026-11-12 · mutation 2026-12-23 (269/288, 19 eq) · src dbf2c7cf662ad95b
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — token-bucket rate limit (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator sweep of every pub entry point: no data-reachable panic; `TokenBucket` config and a missing middleware/`on_connect` context are checked panics)
 
@@ -184,6 +184,8 @@ reports an all-green run with that suite missing. No interop step; the oracle is
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25** (`use_x_real_ip`, `clientIpWith` / `clientKeyWith`, `fromStd`): 24 mutants, 24 killed,
   0 open. New tests: `clientKey` honours `X-Real-IP` by default; `use_x_real_ip = false` reaches every key mode.
+
+**Delta mutation 2026-12-23** (the functions changed for keyed hashing against chosen keys), ReleaseSafe, schemata: 1 mutants, 1 killed, 0 equivalent, 0 open. Source `ecba7375c78704ed` → `dbf2c7cf662ad95b`.
 
 ## Performance
 
