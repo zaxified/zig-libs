@@ -715,7 +715,7 @@ pub fn checkHead(arena: Allocator, fields: []const hpack.Field, opts: struct {
     // §8.3.1: GET-family requests need :scheme and a non-empty :path.
     if (scheme == null or path_full == null or path_full.?.len == 0)
         return .malformed;
-    if (opts.needs_authority and (if (authority) |a| a.len == 0 else true)) {
+    if (opts.needs_authority and authority == null) {
         for ([_][]const u8{ "http", "https" }) |sc|
             if (std.ascii.eqlIgnoreCase(scheme.?, sc)) return .malformed;
     }

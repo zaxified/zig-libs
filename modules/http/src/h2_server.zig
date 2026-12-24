@@ -9084,3 +9084,91 @@ test "mutation 2026-11-28: PeerWatch over h2 (dispatcher): a stream reset or a c
         try testing.expect(probe.hook_ran.load(.acquire));
     }
 }
+
+// ── the seam: what `mux.zig` is told when something fails ───────────────────
+
+test "seam: a dead stream is gone, a lost connection is closed" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const a = try stageGet(&peer, "/a");
+    const b = try stageGet(&peer, "/b");
+    const c = try stageGet(&peer, "/c");
+
+    var in: Reader = .failing;
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const opts: Options = .{ .handler = undefined };
+    var s: Session = .{ .gpa = gpa, .opts = opts, .in = &in, .out = &out.writer, .gate = .init(null), .conn = .init(gpa, .server, connOptions(opts)) };
+    defer s.deinit();
+    try s.conn.recv(peer.wire.items, &s.wire, &s.events);
+    s.processEvents();
+    try testing.expectEqual(@as(usize, 3), s.jobs.count());
+
+    // A request given up for want of memory, its stream still open.
+    s.jobs.getPtr(a).?.rst = true;
+    try testing.expectEqual(Taken.gone, s.sendData(a, "x", false));
+    s.jobs.getPtr(a).?.rst = false;
+    // A stream there never was.
+    try testing.expectEqual(Taken.gone, s.sendData(99, "x", false));
+
+    // A refusal does not wait for the next read.
+    s.refuse(b);
+    var rst: std.ArrayList(u8) = .empty;
+    defer rst.deinit(gpa);
+    try h2.encodeRstStream(gpa, &rst, b, .refused_stream);
+    try testing.expect(std.mem.endsWith(u8, out.written(), rst.items));
+    try testing.expectEqual(Sent.gone, s.sendEnd(b));
+
+    // No memory for a frame: the connection cannot go on (its HPACK state).
+    s.wire.clearAndFree(gpa);
+    const fields = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
+    s.conn.gpa = testing.failing_allocator;
+    try testing.expectEqual(Sent.closed, s.sendFields(a, &fields, false));
+    try testing.expectEqual(Taken.closed, s.sendData(a, "x", false));
+    s.conn.gpa = gpa;
+
+    // The socket is gone.
+    var broken: Writer = .failing;
+    s.out = &broken;
+    try testing.expectEqual(Disposition.close, s.sendAnswer(c, &fields, "x"));
+    try testing.expectEqual(Disposition.close, s.abort(a, .malformed));
+    try testing.expectEqual(Disposition.close, s.abort(a, .internal));
+    s.gate.threaded = true; // with handlers on threads every frame goes out at once
+    try testing.expectEqual(Disposition.close, s.abort(a, .canceled));
+}
+
+test "detach: flush puts the pushed octets on the wire inside the hook" {
+    const gpa = testing.allocator;
+    const T = struct {
+        var id: u62 = 0;
+        var grown: usize = 0;
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            id = @intCast(req.stream_id.?);
+            try rw.writeAll("a");
+            rw.detach();
+        }
+
+        fn idle(ctx: ?*anyopaque, d: Detached) IdleVerdict {
+            const out: *Writer.Allocating = @ptrCast(@alignCast(ctx.?));
+            d.flush() catch return .close;
+            const before = out.written().len;
+            d.push(id, "event") catch return .close;
+            d.flush() catch return .close;
+            grown = out.written().len - before;
+            return .close;
+        }
+    };
+    T.grown = 0;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    _ = try stageGet(&peer, "/");
+    var in: Reader = .fixed(peer.wire.items);
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    serve(gpa, .{ .handler = T.handler, .on_detached_idle = T.idle, .on_detached_idle_ctx = &out }, &in, &out.writer);
+    try testing.expectEqual(@as(usize, 9 + "event".len), T.grown);
+}

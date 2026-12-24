@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** New tests of the multiplexing core: a connection lost or a stream reset at each point of a response, a stream that cannot stay open, a request that no longer takes octets, and running out of memory; the HTTP/2 side of the seam directly.
 - **2026-12-23** — **ADDITIVE:** `http.mux`, the seam a protocol module serves requests through: `Mux(Session)` with a written contract that is checked when it is compiled. Not for applications. Its tests run one list of requests over HTTP/2 and over a second connection with the stream semantics of HTTP/3.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** serving a request (dispatch, head, body, handler, response framer) moved from `h2_server` to `src/mux.zig`, generic over the session of a protocol; HTTP/2 framing stayed.
 - **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** the types of `h2_server` that are not about HTTP/2 (`Dispatcher`, `Task`, `Detached`, `IdleVerdict`, `StreamRequestFn`, `RequestPreview` and private ones) moved to `src/mux.zig`; `h2_server` keeps every public name as an alias of the same type.

@@ -64,6 +64,14 @@ const Conn = struct {
     woken: u32 = 0,
     requests: u32 = 0,
     going_away: bool = false,
+    /// `stopReading` calls.
+    stops: u32 = 0,
+    /// From here on the connection is lost.
+    lost: enum { nothing, fields, data, end } = .nothing,
+    /// The peer resets a stream as soon as it gets octets of it.
+    reset_on_data: bool = false,
+    /// No stream may stay open.
+    no_detach: bool = false,
 
     /// What the peer sees of one stream.
     const Out = struct {
@@ -183,6 +191,7 @@ const Conn = struct {
 
     pub fn sendFields(s: *Conn, id: StreamId, fields: []const F, end: bool) mux.Sent {
         s.held();
+        if (s.lost == .fields) return .closed;
         const o = s.writable(id) orelse return .gone;
         const copy = copyFields(s.gpa, fields) catch return .closed;
         (if (o.head == null) &o.head else &o.trailers).* = copy;
@@ -192,6 +201,7 @@ const Conn = struct {
 
     pub fn sendData(s: *Conn, id: StreamId, bytes: []const u8, end: bool) mux.Taken {
         s.held();
+        if (s.lost == .data) return .closed;
         const o = s.writable(id) orelse return .gone;
         const free = s.room - o.staged.items.len;
         if (free == 0) return .none;
@@ -199,11 +209,13 @@ const Conn = struct {
         const n = @min(bytes.len, @max(1, free / 2));
         o.staged.appendSlice(s.gpa, bytes[0..n]) catch return .closed;
         o.end = end and n == bytes.len;
+        if (s.reset_on_data) if (s.jobs.getPtr(id)) |job| job.kill();
         return .{ .some = n };
     }
 
     pub fn sendEnd(s: *Conn, id: StreamId) mux.Sent {
         s.held();
+        if (s.lost == .end) return .closed;
         const o = s.writable(id) orelse return .gone;
         o.end = true;
         return .ok;
@@ -230,6 +242,7 @@ const Conn = struct {
 
     pub fn stopReading(s: *Conn, id: StreamId) void {
         s.held();
+        s.stops += 1;
         if (s.out.getPtr(id)) |o| o.stop = .no_error;
     }
 
@@ -285,6 +298,7 @@ const Conn = struct {
 
     pub fn detach(s: *Conn, id: StreamId) bool {
         s.held();
+        if (s.no_detach) return false;
         s.detached.append(s.gpa, id) catch return false;
         return true;
     }
@@ -407,6 +421,8 @@ const Probe = struct {
     status: std.atomic.Value(u16) = .init(0),
     /// How a wait of the handler ended.
     failed: std.atomic.Value(bool) = .init(false),
+    /// The test lets a handler go on.
+    go: std.atomic.Value(u32) = .init(0),
     /// Set by the test of the hooks: the gate they must be able to take.
     gate: ?*mux.Gate = null,
 
@@ -511,6 +527,8 @@ fn overModel(arena: Allocator, sc: Scenario, probe: *Probe) ![]const u8 {
     // Every received octet was credited once: read, or thrown away.
     try testing.expectEqual(c.received, c.returned);
     try testing.expectEqual(@as(usize, 0), c.jobs.count());
+    // The peer is told to stop once.
+    try testing.expect(c.stops <= 1);
 
     const o = c.out.getPtr(id).?;
     return (Answer{
@@ -983,4 +1001,222 @@ test "mux: a response stays open for the owner, handlers on threads" {
     try testing.expectEqualStrings("open event two", o.body.items);
     try testing.expect(o.end and o.reset == null);
     try testing.expectEqual(@as(usize, 0), d.count());
+}
+
+/// Runs `handler` for one GET over the second protocol.
+fn oneOverModel(c: *Conn, threads: *Threads, probe: *Probe, handler: Server.Handler) !void {
+    var opts = options(waiting, probe);
+    opts.handler = handler;
+    opts.dispatcher = threads.dispatcher();
+    c.* = .init(testing.allocator, opts);
+    try c.request(0, get("/", &.{}), .{ .complete = true });
+}
+
+test "mux: a connection lost under a response ends for its owner too" {
+    const T = struct {
+        fn answers(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try rw.writeAll("x");
+            try rw.flush();
+        }
+    };
+    for ([_]@FieldType(Conn, "lost"){ .fields, .data, .end }) |at| {
+        errdefer std.debug.print("lost at {t}\n", .{at});
+        var probe: Probe = .{};
+        var threads: Threads = .{};
+        defer threads.join();
+        var c: Conn = undefined;
+        try oneOverModel(&c, &threads, &probe, T.answers);
+        defer c.deinit();
+        defer Conn.core.drain(&c);
+        c.lost = at;
+        try c.settle();
+        try testing.expect(c.gate.closing);
+        try testing.expectEqual(@as(u32, 1), c.woken);
+    }
+}
+
+test "mux: a stream reset before its end costs the connection nothing" {
+    const T = struct {
+        fn answers(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const p = Probe.of(req);
+            try rw.writeAll("x");
+            try rw.flush();
+            _ = p.entered.fetchAdd(1, .release);
+            until(&p.go, 1);
+        }
+    };
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var c: Conn = undefined;
+    try oneOverModel(&c, &threads, &probe, T.answers);
+    defer c.deinit();
+    defer Conn.core.drain(&c);
+    _ = try c.step();
+    until(&probe.entered, 1);
+    c.peerReset(0);
+    _ = probe.go.fetchAdd(1, .release);
+    try c.settle();
+    try testing.expect(!c.gate.closing);
+    try testing.expectEqual(@as(u32, 0), c.woken);
+    try testing.expectEqual(@as(usize, 0), c.jobs.count());
+}
+
+test "mux: a response that cannot stay open is ended" {
+    const T = struct {
+        fn opens(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try rw.writeAll("open");
+            rw.detach();
+        }
+    };
+    // Refused by the transport; and reset while its octets went out.
+    for ([_]bool{ true, false }) |refused| {
+        var probe: Probe = .{};
+        var threads: Threads = .{};
+        defer threads.join();
+        var c: Conn = undefined;
+        try oneOverModel(&c, &threads, &probe, T.opens);
+        defer c.deinit();
+        defer Conn.core.drain(&c);
+        c.no_detach = refused;
+        c.reset_on_data = !refused;
+        try c.settle();
+        try testing.expectEqual(@as(usize, 0), c.detached.items.len);
+        try testing.expect(c.out.getPtr(0).?.end);
+        try testing.expectEqual(@as(usize, 0), c.jobs.count());
+    }
+}
+
+test "mux: a request reset in the same octets that end it does not stay open" {
+    const T = struct {
+        var hooks: u32 = 0;
+
+        fn opens(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            try rw.writeAll("open");
+            try rw.flush();
+            _ = Probe.of(req).entered.fetchAdd(1, .release);
+            _ = req.reader().discardRemaining() catch {};
+            rw.detach();
+        }
+
+        fn idle(_: ?*anyopaque, _: mux.Detached) h2_server.IdleVerdict {
+            hooks += 1;
+            return .proceed;
+        }
+    };
+    T.hooks = 0;
+    var probe: Probe = .{};
+    var opts = h2Options(options(waiting, &probe));
+    opts.handler = T.opens;
+    opts.on_detached_idle = T.idle;
+    var peer: Peer = .init(.{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const id = try peer.conn.startStream(&peer.wire, head("POST", "/", &.{}), false);
+    const cut = peer.wire.items.len;
+    try peer.conn.sendData(&peer.wire, id, "", true);
+    try peer.conn.sendRstStream(&peer.wire, id, .cancel);
+    var buffer: [4096]u8 = undefined;
+    var in: Gated = .init(.{ peer.wire.items[0..cut], peer.wire.items[cut..] }, &probe.entered, 1, &buffer);
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    h2_server.serve(testing.allocator, opts, &in.reader, &out.writer);
+    try testing.expectEqual(@as(u32, 1), probe.entered.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), T.hooks);
+}
+
+test "mux: what a request no longer takes is dropped" {
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var opts = options(waiting, &probe);
+    opts.stream_request = null;
+    opts.max_body_bytes = 8;
+    opts.dispatcher = threads.dispatcher();
+    // Nothing is dispatched: there is no `step`.
+    var c: Conn = .init(testing.allocator, opts);
+    defer c.deinit();
+    const post = comptime head("POST", "/", &.{});
+    try c.request(0, post, .{ .complete = false });
+    c.data(0, "123456789");
+    c.data(0, "1");
+    try testing.expect(c.jobs.getPtr(0).?.over_cap);
+    try testing.expectEqual(@as(usize, 0), c.jobs.getPtr(0).?.body.items.len);
+
+    // Its handler has the body as it was.
+    try c.request(4, post, .{ .complete = false });
+    c.data(4, "ab");
+    c.jobs.getPtr(4).?.dispatched = true;
+    c.data(4, "cd");
+    try testing.expectEqualStrings("ab", c.jobs.getPtr(4).?.body.items);
+    c.jobs.getPtr(4).?.dispatched = false;
+
+    // The first trailer section counts.
+    try c.request(8, post, .{ .complete = false });
+    try c.finish(8, &.{.{ .name = "x-sum", .value = "1" }});
+    try c.finish(8, &.{.{ .name = "x-sum", .value = "2" }});
+    try testing.expectEqualStrings("1", c.jobs.getPtr(8).?.trailers.?.fields[0].value);
+}
+
+test "mux: out of memory sheds one request" {
+    var probe: Probe = .{};
+    var threads: Threads = .{};
+    defer threads.join();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    const post = comptime head("POST", "/", &.{});
+    for ([_]bool{ true, false }) |streaming| {
+        var opts = options(waiting, &probe);
+        if (!streaming) opts.stream_request = null;
+        opts.dispatcher = threads.dispatcher();
+        var c: Conn = .init(failing.allocator(), opts);
+        defer c.deinit();
+        try c.request(0, post, .{ .complete = false });
+        failing.fail_index = failing.alloc_index;
+        c.data(0, "body");
+        failing.fail_index = std.math.maxInt(usize);
+        const job = c.jobs.getPtr(0).?;
+        try testing.expectEqual(streaming, job.rst);
+        try testing.expectEqual(!streaming, job.over_cap);
+        try testing.expectEqual(@as(usize, 0), job.body.items.len);
+    }
+
+    // Not even the note for the handler's thread.
+    var opts = options(waiting, &probe);
+    opts.handler = handlers.hello;
+    opts.dispatcher = threads.dispatcher();
+    var c: Conn = .init(failing.allocator(), opts);
+    defer c.deinit();
+    defer Conn.core.drain(&c);
+    try c.request(0, get("/", &.{}), .{ .complete = true });
+    failing.fail_index = failing.alloc_index;
+    _ = try c.step();
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(@as(?Code, .request_rejected), c.out.getPtr(0).?.reset);
+    try testing.expectEqual(@as(usize, 0), c.jobs.count());
+    try testing.expectEqual(@as(u32, 0), c.requests);
+    // The connection is well.
+    try c.request(4, get("/", &.{}), .{ .complete = true });
+    try c.settle();
+    try testing.expectEqualStrings("hello", c.out.getPtr(4).?.body.items);
+}
+
+test "mux: Gate.wait leaves nobody counted as parked" {
+    var threads: Threads = .{};
+    defer threads.join();
+    var g: mux.Gate = .init(threads.dispatcher());
+    g.announce(); // what the waiter saw is out of date: it returns at once
+    var stall: mux.Gate.Stall = .{};
+    try g.wait(0, &stall);
+    try testing.expectEqual(@as(u32, 0), g.parked);
+}
+
+test "mux: which requests need an authority (RFC 9114, 4.3.1)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]struct { []const u8, bool }{ .{ "http", true }, .{ "https", true }, .{ "HTTPS", true }, .{ "coap", false } }) |c| {
+        const fields = [_]F{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = c[0] }, .{ .name = ":path", .value = "/" } };
+        const got = try mux.checkHead(arena_state.allocator(), &fields, .{ .allow_connect = false, .decode_gzip = false, .body_len = 0, .needs_authority = true });
+        errdefer std.debug.print("scheme {s}\n", .{c[0]});
+        try testing.expectEqual(c[1], got == .malformed);
+    }
 }
