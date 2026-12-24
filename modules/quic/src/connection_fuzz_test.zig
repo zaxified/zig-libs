@@ -322,8 +322,8 @@ const Run = struct {
         while (left != 0) {
             const x = c.peek(t.id) catch return;
             const n = @min(x.bytes.len, left);
-            if (!r.hostile) for (x.bytes[0..n], t.read..) |b, at| {
-                if (b != octet(t.id, at)) return error.WrongOctet;
+            if (!r.hostile) for (x.bytes[0..n], 0..) |b, i| {
+                if (b != octet(t.id, t.read + i)) return error.WrongOctet;
             };
             if (n == 0 and !x.fin) return;
             c.consume(t.id, n);
@@ -348,7 +348,7 @@ const Run = struct {
             0...6 => {
                 var buf: [3000]u8 = undefined;
                 const n = 1 + src.index(buf.len);
-                for (buf[0..n], t.written..) |*b, at| b.* = octet(t.id, at);
+                for (buf[0..n], 0..) |*b, i| b.* = octet(t.id, t.written + i);
                 const took = c.write(t.id, buf[0..n]) catch return;
                 if (took > n) return error.TookTooMuch;
                 trace("{d} writes {d} of {d} on {d}", .{ side, took, n, @backingInt(t.id) });

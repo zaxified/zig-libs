@@ -856,6 +856,8 @@ test "conn: the limits of the AEAD: our key changes in time or the connection en
     var x: Bench = try .connected(plain, null);
     defer x.deinit();
     const c = x.d.client();
+    // Without AES in hardware the client asked for ChaCha20-Poly1305, which has no such limit.
+    try c.keys.install(.write, .application, .aes_128_gcm_sha256, &@as([32]u8, @splat(7)));
     c.keys.sealed[3] = (1 << 23) - 64;
     c.keys.write_from = std.math.maxInt(u62);
     _ = try request(x.d, 10);
@@ -865,7 +867,7 @@ test "conn: the limits of the AEAD: our key changes in time or the connection en
     // Forgeries.
     var y: Bench = try .connected(plain, null);
     defer y.deinit();
-    y.d.server().keys.refused = quic_crypto.Suite.aes_128_gcm_sha256.integrityLimit();
+    y.d.server().keys.refused = y.d.server().keys.suite.integrityLimit();
     const bytes = try y.d.forge(0, &.{.ping}, .{ .pad_to = 60 });
     bytes[bytes.len - 1] ^= 1;
     y.d.hit(1, bytes);

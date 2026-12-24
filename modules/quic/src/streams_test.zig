@@ -1969,7 +1969,7 @@ test "octets nobody reads take credit, but the other streams go on" {
                 try flushOne(s, &p, 1000);
                 const before = limit;
                 for (p.frames[0..p.n]) |f| switch (f) {
-                    .max_data => |v| limit = v,
+                    .max_data => |v| limit = @intCast(v),
                     else => {},
                 };
                 if (limit == before) return error.Standstill;

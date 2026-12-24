@@ -576,6 +576,9 @@ connections of an endpoint and are not in the numbers.
 | server, before the first octet | 28 KB | |
 | client, waiting for the server | 100 KB | the engine of `tlsclient` alone 52,448 |
 
+Where the CPU has no AES instructions std keeps the key schedules bitsliced, and the tests hold other bounds: 17 KiB idle,
+68 KiB half open (65,762 measured on 32-bit x86, 22,000 of it keys before 1-RTT).
+
 After an answer of 100 000 octets the pool of each end kept 49 free chunks of 2 KiB. In the runs over the simulated
 network (small windows) no end ever held more than 330 KB, pool included. A chunk that held CRYPTO is wiped when it goes
 back if the pool was made for it (`Pool.wipe`).
@@ -598,14 +601,16 @@ runs (within 1 %):
 
 | | |
 |---|---|
-| `conn_bulk`: a full packet written, sealed, opened, read, its share of an ACK every second one | 1.41 us, 5,360 cycles: 6.5 Gbit/s |
-| `conn_requests`: a request of 60 octets on a stream of its own, its answer of 300 | 1.27 us, 4,830 cycles |
-| `conn_handshake`: both ends, Ed25519, X25519, objects made and freed | 0.49 ms |
+| `conn_bulk`: a full packet written, sealed, opened, read, its share of an ACK every second one | 1.35 us, 5,030 cycles: 6.8 Gbit/s |
+| `conn_requests`: a request of 60 octets on a stream of its own, its answer of 300 | 1.29 us, 4,740 cycles |
+| `conn_handshake`: both ends, Ed25519, X25519, objects made and freed | 0.50 ms |
 
-Where the time of `conn_bulk` goes: AES-GCM 29 %, clearing the stack below the AEAD and the header mask 9 %, copying 8 %,
-`Streams.writeFrames` 5 %, `onPacket` 4 %. The clearing is per packet (`quic-crypto` burns 4 KiB behind each seal and
-open); once per call of `receive` and `transmit` would be enough, but needs entry points there that leave it to
-the caller (-> *Backlog*).
+Where the time of `conn_bulk` goes: AES-GCM 31 %, copying 8 %, `onPacket` 5 %, `Streams.writeFrames` 5 %, clearing the stack below
+the AEAD and the header mask 5 %, the bench itself 8 %. The clearing is per packet: `quic-crypto` clears 2 KiB on x86_64 behind
+each seal and open, a size it holds against a measured depth (-> *Backlog* for what clearing nothing would give).
+
+The tables of packets and frames in flight start at 8 places so that an idle connection is small. Against 32 and 64 places that
+costs 0.2 % in `conn_bulk`, which is noise, and 1.8 % in `conn_requests`, where they grow and shrink with every request.
 
 ### Verification of the connection
 
@@ -625,9 +630,13 @@ the caller (-> *Backlog*).
   what the simulation had missed, both fixed before the first release: datagrams of one batch each had the whole
   amplification credit, so a server with a long flight could send more than three times what came; and a packet of
   one octet with another behind it was padded for its header protection after the other had its place.
+- **Blocks that touch** (`sim/neighbours.zig`): a pool whose chunks lie directly behind one another, as `std.heap.smp_allocator`
+  gives them and the testing allocator never does. Every other run of the simulation, one end of each fuzz run and the
+  models of the buffers use it, because two pointers that touch were once taken for one chunk (`SendBuffer.write`).
 - **Memory** as above; an allocation that fails at each step of a handshake with data ends in INTERNAL_ERROR or a
   failed `init`, never in a leak or a panic. After each key discard, key update and `deinit` the memory of the connection is
-  searched for 32 octets of every key it had.
+  searched for 32 octets of every key it had. The tables of packets and frames in flight start at 8 places: each grows under load
+  and is small again after it; where growing one fails, the packet goes with fewer frames, or the connection ends in INTERNAL_ERROR.
 - **Constant time** (`ctgrind_harness.zig`, native and `cpu=x86_64`): `KeyRing` for the three suites; two connections
   with tainted traffic secrets through `receive`, `transmit`, timers and events. No branch on a key: what is left is the
   packet number length in the header just unmasked and the verdict of the AEAD.
@@ -775,9 +784,9 @@ not change.
   half-open handshakes on (9 MB at the worst moment).
 - **A client with a session cache keeps its TLS object** (52 KB, and 20 KB of buffers) for its whole life, to read tickets. A smaller input buffer after the
   handshake, or a ticket reader of its own in `tlsclient`, would give most of it back.
-- **One clearing of the stack per call** instead of one behind each seal and open: about 9 % of a full packet
-  (→ *Speed*). Needs entry points in `quic-crypto` that leave the clearing to the caller, who then burns once at the
-  end of `receive` and `transmit`.
+- **The clearing of the stack behind each packet, measured to the end (2026-12-23):** none at all would save 11.6 % of a full
+  packet and 6.8 % of a small request, against 4 KiB a packet; that is the ceiling. One clearing per `transmit` call
+  gave 6 %, no more than the 2 KiB `quic-crypto` clears now on x86_64 (5.8 %, small requests 3.4 %), and would need a batch written first and sealed after.
 - **Compatible version negotiation** (RFC 9368 §2.3) — a server that prefers version 2 could change to it within the
   handshake; needs new Initial keys in the middle of it at both sides.
 - **Survey of stars and releases** for *Compared with*.

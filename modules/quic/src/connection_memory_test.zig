@@ -31,7 +31,12 @@ fn held(count: *const rigmod.Counting, s: *const real.Subject) usize {
     return count.live - test_only - free;
 }
 
-const Budget = struct { idle: usize = 8 * 1024, half_open: usize = 36 * 1024 };
+/// std's software AES keeps its key schedules bitsliced, eight times the size.
+const soft_aes = @sizeOf(quic_crypto.PacketKey) > 1024;
+const Budget = if (soft_aes)
+    struct { idle: usize = 17 * 1024, half_open: usize = 68 * 1024 }
+else
+    struct { idle: usize = 8 * 1024, half_open: usize = 36 * 1024 };
 
 test "conn: memory of an idle connection, and of a server in the middle of a handshake" {
     const budget: Budget = .{};
@@ -158,6 +163,146 @@ test "conn: no memory at any step: the connection ends with INTERNAL_ERROR, or n
     }
     if (testkit.getEnv("QUIC_SIM_STATS") != null) std.debug.print("no memory: {d} never began, {d} clients and {d} servers closed, {d} went on\n", .{ unborn, failed[0], failed[1], survived });
     try testing.expect(unborn > 5 and failed[0] > 5 and failed[1] > 5);
+}
+
+/// Fails one allocation of a connection and says what it was for. Nothing grows in place.
+const Growth = struct {
+    child: std.mem.Allocator,
+    c: ?*const Connection = null,
+    /// Counted from when `c` was set.
+    fail_at: usize = std.math.maxInt(usize),
+    n: usize = 0,
+    /// Only `transmit` makes the tables grow; a `write` may ask for blocks of the same size.
+    sending: bool = false,
+    failed: Kind = .none,
+
+    const Kind = enum { none, ring, frames, other };
+
+    fn allocator(g: *Growth) std.mem.Allocator {
+        return .{ .ptr = g, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const g: *Growth = @ptrCast(@alignCast(ctx));
+        if (g.c) |c| {
+            g.n += 1;
+            if (g.n - 1 == g.fail_at) {
+                const ring = &c.recovery.spaces[2].sent;
+                const frames = &c.streams.descs;
+                const frame_size = @sizeOf(@typeInfo(@TypeOf(frames.items)).pointer.child);
+                g.failed = if (!g.sending)
+                    .other
+                else if (ring.len == ring.ring.len and len == 2 * ring.ring.len * 32)
+                    .ring
+                else if (frames.items.len == frames.capacity and frames.capacity != 0 and len > frames.capacity * frame_size and len % frame_size == 0)
+                    .frames
+                else
+                    .other;
+                return null;
+            }
+        }
+        return g.child.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+        const g: *Growth = @ptrCast(@alignCast(ctx));
+        g.child.rawFree(mem, a, ra);
+    }
+};
+
+test "conn: the tables of packets and frames in flight grow under load, shrink after it, and may fail to grow" {
+    const w: *World = try .create(testing.allocator);
+    defer w.destroy();
+    const d = try testing.allocator.create(Duo);
+    defer testing.allocator.destroy(d);
+    // How often each kind of growth was refused.
+    var ring_failed: usize = 0;
+    var frames_failed: usize = 0;
+    var lived: usize = 0;
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("allocation {d}\n", .{at});
+        var g: Growth = .{ .child = testing.allocator, .fail_at = at };
+        try d.init(testing.allocator, .{ .client = .{ .world = w }, .allocators = .{ g.allocator(), null } });
+        defer d.deinit();
+        try d.connect();
+        try d.wait(2000 * ms);
+        const c = d.client();
+        const ring = &c.recovery.spaces[2].sent;
+        try testing.expectEqual(@as(usize, 8), ring.ring.len);
+        try testing.expect(c.streams.descs.capacity <= 8);
+        g.c = c;
+
+        var opened: [4]quic.StreamId = undefined;
+        var ids: []quic.StreamId = opened[0..0];
+        while (ids.len < opened.len) {
+            opened[ids.len] = c.openStream(.uni) catch break;
+            ids.len += 1;
+        }
+        const data: [400]u8 = @splat('g');
+        var most: [2]usize = .{ 0, 0 };
+        var written: usize = 0;
+        var read: usize = 0;
+        // No memory for the octets themselves is an error of the call, not of the connection.
+        for (0..6) |_| {
+            for (0..40) |_| for (ids) |id| {
+                written += c.write(id, &data) catch 0;
+            };
+            g.sending = true;
+            _ = try d.send(0);
+            g.sending = false;
+            most = .{ @max(most[0], ring.ring.len), @max(most[1], c.streams.descs.capacity) };
+            try d.deliver(1);
+            read += try readAll(d.server(), ids);
+            _ = try d.send(1);
+            try d.deliver(0);
+            d.now += 30 * ms;
+        }
+        g.c = null;
+        if (g.failed == .none) {
+            try testing.expect(most[0] >= 32 and most[1] >= 32);
+            try d.wait(5000 * ms);
+            try testing.expectEqual(@as(usize, 8), ring.ring.len);
+            try testing.expect(c.streams.descs.capacity <= 8);
+            break;
+        }
+        switch (g.failed) {
+            .ring => ring_failed += 1,
+            .frames => frames_failed += 1,
+            .none, .other => {},
+        }
+        // Without a place for the packet there is no packet. Without one for a frame the packet goes with
+        // the frames it has, and only a packet that would have none ends the connection.
+        if (g.failed == .ring) try testing.expect(c.isOver());
+        if (c.isOver()) {
+            try testing.expectEqual(@as(?quic.TransportError, .internal_error), d.fault(0));
+        } else {
+            for (0..40) |_| {
+                try d.wait(50 * ms);
+                read += try readAll(d.server(), ids);
+            }
+            try testing.expectEqual(written, read);
+            if (g.failed == .frames) lived += 1;
+        }
+        try d.wait(60_000 * ms);
+        try testing.expect(d.client().finished() and d.server().finished());
+    }
+    try testing.expect(ring_failed >= 2 and frames_failed >= 2 and lived >= 1);
+}
+
+fn readAll(c: *Connection, ids: []const quic.StreamId) !usize {
+    var n: usize = 0;
+    while (try c.acceptStream(.uni)) |_| {}
+    for (ids) |id| while (c.peek(id)) |r| {
+        if (r.bytes.len == 0) break;
+        n += r.bytes.len;
+        c.consume(id, r.bytes.len);
+    } else |_| {};
+    return n;
 }
 
 // ── keys ────────────────────────────────────────────────────────────────────
