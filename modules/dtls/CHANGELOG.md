@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-24** — Fix: arm64 ReleaseSmall left AES-256-GCM key octets below the 4 KiB clearing of the record protection calls (5.4 KiB measured); that build now clears 8 KiB. Other builds are unchanged.
 - **2026-12-23** — Docs: the contracts of `UseSrtp.profile` and `SessionTicket*.identity`.
 
 - **2026-12-22** — **BREAKING:** No-panic sweep: caller-contract checks that were `assert` / `unreachable` (undefined behaviour in ReleaseFast) or unchecked arithmetic are errors or saturate now.
