@@ -30,6 +30,8 @@ pub const Priority = struct { urgency: u3 = 3, incremental: bool = false };
 /// Frames of one packet, at most. It bounds what one `Record` keeps alive: the state for packets in
 /// flight is at most this many 32-octet entries for each packet the caller has not reported yet.
 pub const max_frames_per_packet = 64;
+/// Frames that a table keeps room for when nothing is in flight.
+const idle_descs = 8;
 
 /// A stream count above this cannot be written (§19.11).
 const max_stream_count = 1 << 60;
@@ -1328,7 +1330,7 @@ pub const Streams = struct {
             i = d.next;
         }
         // The table shrinks again when nothing is in flight.
-        if (s.desc_live == 0 and s.descs.capacity > max_frames_per_packet) {
+        if (s.desc_live == 0 and s.descs.capacity > idle_descs) {
             s.descs.clearAndFree(s.pool.gpa);
             s.desc_free = none;
         }

@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-23** — **NO CONSUMER-VISIBLE CHANGE:** what is idle holds less: the smallest table of sent
+  packets has 8 places (was 32), the table of stream frames in flight is given back when it had more
+  than 8 (was 64).
 - **2026-12-23** — **ADDITIVE:** `quic.Connection`: one QUIC connection, client or server, without I/O.
   `receive`, `transmit`, `handleTimeout`, `nextTimeout`; `notice` and `event`; streams that can be read,
   written, lent, reset, stopped and given a priority. TLS 1.3 through `tlsserver` and `tlsclient`

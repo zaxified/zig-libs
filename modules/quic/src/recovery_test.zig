@@ -876,7 +876,7 @@ test "packets with nothing but an ACK take no memory while one old packet stays 
         try s.r.packetSent(s.gpa, s.now, .application, .{ .number = try s.r.nextPacketNumber(.application), .size = 40, .ack_eliciting = false, .record = .{ .id = 0 } });
     }
     try testing.expectEqual(@as(usize, 1), s.r.spaces[2].sent.len);
-    try testing.expectEqual(@as(usize, 32), s.r.spaces[2].sent.ring.len);
+    try testing.expectEqual(@as(usize, 8), s.r.spaces[2].sent.ring.len);
 }
 
 test "skipped numbers: two never lie side by side, and the row never ends" {

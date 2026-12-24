@@ -56,8 +56,8 @@ pub fn SentPackets(comptime Record: type) type {
         }
 
         pub const empty: Self = .{};
-        /// The smallest ring, 1 KiB. A shrinking ring stops here.
-        pub const min_capacity = 32;
+        /// The smallest ring, 256 octets. A shrinking ring stops here: an idle connection keeps it.
+        pub const min_capacity = 8;
 
         pub fn deinit(s: *Self, gpa: Allocator) void {
             gpa.free(s.ring);
