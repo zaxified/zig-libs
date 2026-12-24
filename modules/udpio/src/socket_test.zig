@@ -676,6 +676,47 @@ fn receiveBusy(s: *Socket) !void {
     }
 }
 
+test "tryReceive: nothing queued is an empty answer, and what is queued comes back whole" {
+    for ([_]IpAddress{ ip4(1, 0), one6 }) |here| {
+        var rx = try bind(here, roomy);
+        defer rx.close(io);
+        var tx = try bind(here, .{});
+        defer tx.close(io);
+        var area: Area(4, 64) = .{};
+        try testing.expectEqual(@as(usize, 0), (try rx.tryReceive(area.batch())).len);
+        // Loopback delivers within the send, so no wait is needed here.
+        for ("abcdef") |*c| try tx.send(io, .{ .to = &withPort(here, portOf(rx.address())), .data = c[0..1], .ecn = .ect0 });
+        const first = try rx.tryReceive(area.batch());
+        try testing.expectEqual(@as(usize, 4), first.len);
+        for (first, "abcd") |*d, c| {
+            try testing.expectEqualSlices(u8, &.{c}, d.data);
+            try testing.expect(d.from.eql(&tx.address()));
+            try testing.expectEqual(root.Ecn.ect0, d.meta.ecn);
+            try testing.expect(!d.truncated and !d.control_truncated);
+        }
+        const second = try rx.tryReceive(area.batch());
+        try testing.expectEqual(@as(usize, 2), second.len);
+        for (second, "ef") |*d, c| try testing.expectEqualSlices(u8, &.{c}, d.data);
+        try testing.expectEqual(@as(usize, 0), (try rx.tryReceive(area.batch())).len);
+    }
+}
+
+test "tryReceive: a refusal has its name, and a socket without system calls is told apart" {
+    var gone = try bind(ip4(1, 0), .{});
+    const dead = gone.address();
+    gone.close(io);
+    var s = try bind(ip4(1, 0), .{});
+    defer s.close(io);
+    var peer: root.SockAddr = undefined;
+    const len = peer.set(dead);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(s.net.handle, &peer.any, len)));
+    var area: Area(1, 64) = .{};
+    try s.send(io, .{ .to = &dead, .data = "x" });
+    try testing.expectError(error.ConnectionRefused, s.tryReceive(area.batch()));
+    const plain = Socket.wrap(s.net, .{ .syscalls = false });
+    try testing.expectError(error.OptionUnsupported, plain.tryReceive(area.batch()));
+}
+
 test "receive is a cancelation point also when data is always queued" {
     var s = try bind(ip4(1, 0), .{});
     defer s.close(io);

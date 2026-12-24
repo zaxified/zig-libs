@@ -60,6 +60,8 @@ Program: `tools/bench.zig` and `tools/rust_bench/`.
   waits for it with `poll(2)` and `io.checkCancel` instead. The check is at `wrap`, not per call: per wait it cost up
   to a third of the receive side's CPU. Each slot has its own equal share of the caller's buffer;
   `std`'s `receiveManyTimeout` packs messages into one buffer and would truncate a GRO run.
+- `tryReceive` is that `recvmmsg` alone, for a caller that waits on more than one socket with its own `poll(2)`. It goes
+  through no `std.Io`, so it is no cancelation point.
 - `trySend` never waits and counts what left; `send` is `trySend` plus the wait. A multi-destination batch is not
   offered.
 - `send` calls `sendmsg`/`sendmmsg` itself: `std.Io`'s send treats EINVAL as a programmer bug and has no name for EIO,
